@@ -74,9 +74,12 @@ int borg_grl_fcntl(int fd, int cmd, int64_t arg) {
 }
 
 int borg_grl_setsockopt(int fd, int level, int name, const void *value, socklen_t len) {
-    if (level == GRL_SOL_SOCKET && name == GRL_REUSEADDR)
-        return setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, value, len);
-    if (level == IPPROTO_IPV6 && name == GRL_V6ONLY) name = IPV6_V6ONLY;
+    if (level == GRL_SOL_SOCKET) {
+        level = SOL_SOCKET;
+        if (name == GRL_REUSEADDR) name = SO_REUSEADDR;
+    } else if (level == IPPROTO_IPV6 && name == GRL_V6ONLY) {
+        name = IPV6_V6ONLY;
+    }
     return setsockopt(fd, level, name, value, len);
 }
 

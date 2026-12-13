@@ -5,6 +5,17 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- Switching to subagent threads from the subagent menu is much faster (12x-42x
+  faster team-roster loading, 5x-9x faster daemon snapshot streaming, and up to
+  16x faster warm thread switching): `team_roster_json` and `settings_json` no
+  longer replay every team member's context journal, `subscribe()` rewrites
+  single-segment journaled block frames into snapshot chunks in place over
+  2 MiB local IPC buffers and flushes immediately, `SubagentTreeDelta` snapshots
+  batch up to 32 agents per frame, in-team switches use compact session-scoped
+  `settings.get` without redundant `team.roster` RPCs, and the TUI skips
+  re-hydrating from `client.db` when an in-memory cached thread is already at
+  the latest sequence.
+
 - Fixed tool execution and durable storage on Intel macOS (`macos-x86_64`):
   - `BORG_SPAWN_PDEATHSIG` is now gated to Linux and Windows (`ffi_sys::pdeathsig_flag()`)
     so child tool workers, `exec`, MCP servers, and ACP processes no longer fail with

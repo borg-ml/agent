@@ -22,7 +22,7 @@ pub const FLAG_KEY_UPDATE: u64 = 4;
 // L1 frames served in a row before one waiting L2 frame gets a turn.
 const L1_BURST: u64 = 8;
 // Control is never coalesced or credit-limited, so its queue gets a fixed frame budget.
-const MAX_CONTROL_FRAMES: u64 = 1024;
+pub const MAX_CONTROL_FRAMES: u64 = 1024;
 
 pub enum MuxError: u8 {
     UnknownKind = 1,

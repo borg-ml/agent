@@ -941,7 +941,7 @@ impl DurableStore {
         max_rows: u32
     ) -> BorgError!EventPage {
         sid := session_cs(session);
-        mut cap := INITIAL_CAP;
+        mut cap: u64 = if max_rows > 16 { 524288 } else { INITIAL_CAP };
         loop {
             mut buf := u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
@@ -2099,6 +2099,74 @@ fn decode_snapshot(bytes: &[u8]) -> BorgError!JournalBlock[] {
         return corrupt("session snapshot");
     }
     out
+}
+
+// Raw RenderBlockCommit frame from the journal/snapshot before decoding into `Block`.
+pub struct RawJournalBlock {
+    pub seq: Seq,
+    pub created_ms: u64,
+    pub frame: u8[]
+}
+
+pub fn decode_raw_block(raw: &RawJournalBlock) -> BorgError!JournalBlock {
+    mut b := decode_frame(&raw.frame)?;
+    if raw.seq.u64() != 0 {
+        b.seq = raw.seq;
+    }
+    if (b.created_ms == 0) && (raw.created_ms > 0) {
+        b.created_ms = raw.created_ms;
+    }
+    b
+}
+
+fn decode_raw_snapshot(bytes: &[u8]) -> BorgError!RawJournalBlock[] {
+    mut c := Cursor::new(bytes);
+    magic := c.uint(4);
+    count := c.uint(4);
+    if c.bad || magic != SNAPSHOT_MAGIC.u64() {
+        return corrupt("session snapshot");
+    }
+    mut out: RawJournalBlock[] = [];
+    for _ in count {
+        frame := c.field() ?? return corrupt("session snapshot frame");
+        out.push(RawJournalBlock { seq: Seq(0), created_ms: 0, frame });
+    }
+    if !c.done() {
+        return corrupt("session snapshot");
+    }
+    out
+}
+
+// Raw journaled RenderBlockCommit frames for a session (snapshot + tail), avoiding full
+// Cap'n Proto decode + struct allocation when callers can rewrite frames into SnapshotChunks.
+pub fn restore_raw_block_frames(store: &DurableStore, session: &SessionId) -> BorgError!RawJournalBlock[] {
+    mut out: RawJournalBlock[] = [];
+    mut base := Seq(0);
+    match store.get_snapshot(session) {
+        s: Snapshot => {
+            out = decode_raw_snapshot(&s.bytes)?;
+            base = s.seq;
+        },
+        e: BorgError => {
+            if e.kind != .NotFound {
+                return e;
+            }
+        }
+    }
+    mut cursor := base;
+    loop {
+        page := store.read_event_kinds(session, cursor, EV_RENDER_BLOCK_COMMIT, EV_RENDER_BLOCK_COMMIT, 512)?;
+        for ev in page.events {
+            if ev.kind == EV_RENDER_BLOCK_COMMIT {
+                cms := if ev.created_ms > 0 { ev.created_ms.u64() } else { 0 };
+                out.push(RawJournalBlock { seq: ev.seq, created_ms: cms, frame: ev.payload });
+            }
+        }
+        if !page.more {
+            return out;
+        }
+        cursor = page.next_after;
+    }
 }
 
 // The session's blocks: the stored snapshot plus every block journaled after it.

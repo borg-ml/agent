@@ -1010,6 +1010,40 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
 
 // `accounts.list` (and the same members of `settings.get`): every lane's logins, by lane id,
 // and the custom providers.
+fn billing_label_from_lanes(lanes: &tui_settings::LaneView[], provider: &[u8]) -> u8[] {
+    idx := lane_index(provider);
+    if idx >= lanes.len() {
+        return u8[];
+    }
+    mut has_active := false;
+    mut is_api_key := false;
+    for a in &lanes[idx].accounts {
+        if a.active {
+            has_active = true;
+            is_api_key = a.kind == .ApiKey;
+            break;
+        }
+    }
+    if !has_active {
+        return u8[];
+    }
+    if is_api_key {
+        return "API key".bytes().copy();
+    }
+    lid := tui_settings::lane_id(idx).bytes();
+    if lid == "claude" { return "Claude sub".bytes().copy(); }
+    if lid == "openai" { return "Codex sub".bytes().copy(); }
+    if lid == "google" { return "Gemini sub".bytes().copy(); }
+    if lid == "opencode" { return "OpenCode Go".bytes().copy(); }
+    if lid == "glm" { return "GLM Coding Plan".bytes().copy(); }
+    if lid == "kimi" { return "Kimi Code".bytes().copy(); }
+    if lid == "qwen" { return "Qwen Coding Plan".bytes().copy(); }
+    if lid == "grok" { return "Grok Build".bytes().copy(); }
+    if lid == "muse" { return "Muse Code".bytes().copy(); }
+    if lid == "mistral-vibe" { return "Vibe sub".bytes().copy(); }
+    tui_settings::lane_label(idx).bytes().copy()
+}
+
 fn apply_accounts(values: &mut tui_settings::SettingsValues, v: &json::Value) {
     match v.get("lanes") {
         Some(l) => {
@@ -1849,6 +1883,7 @@ struct SavedThread {
     pub action_group_views: tui_widgets::ActionGroupUi[],
     pub older_blocks: CachedBlock[],
     loaded_history_cap: u64,
+    cached_seq: u64,
     pub turn_id: u64,
     pub turn_state: u16,
     pub turn_active: bool,
@@ -2188,6 +2223,7 @@ pub struct AppController {
     // Older unloaded cached blocks on resume (oldest -> newest), paged in on scroll-up.
     pub older_blocks: CachedBlock[],
     loaded_history_cap: u64,
+    hydrated_seq: u64,
     batch_hydrating: bool,
     // Preserves a draft (including image/paste attachments) cleared by the first Ctrl+C if a second Ctrl+C exits immediately.
     pub ctrl_c_cleared_draft: tui_select::DraftBundle?,
@@ -2304,6 +2340,7 @@ impl AppController {
             img_deferred: false,
             older_blocks: CachedBlock[],
             loaded_history_cap: INITIAL_HISTORY_BLOCKS,
+            hydrated_seq: 0,
             batch_hydrating: false,
             ctrl_c_cleared_draft: None,
             history_loaded: false,
@@ -2907,6 +2944,7 @@ impl AppController {
         self.model.focused_tool_bid = 0;
         self.older_blocks.clear();
         self.loaded_history_cap = INITIAL_HISTORY_BLOCKS;
+        self.hydrated_seq = 0;
         self.model.preserve_bottom_scroll = false;
         self.model.find = None;
         self.model.render_key = 0;
@@ -2965,6 +3003,7 @@ impl AppController {
             action_group_views: self.model.action_group_views.replace(tui_widgets::ActionGroupUi[]),
             older_blocks: self.older_blocks.replace(CachedBlock[]),
             loaded_history_cap: self.loaded_history_cap,
+            cached_seq: self.hydrated_seq,
             turn_id: self.turn_id,
             turn_state: self.turn_state,
             turn_active: self.model.turn_active,
@@ -3019,6 +3058,7 @@ impl AppController {
         self.model.action_group_views = snap.action_group_views;
         self.older_blocks = snap.older_blocks;
         self.loaded_history_cap = snap.loaded_history_cap;
+        self.hydrated_seq = snap.cached_seq;
         self.turn_id = snap.turn_id;
         self.turn_state = snap.turn_state;
         self.ended_turn_id = snap.ended_turn_id;
@@ -3131,19 +3171,39 @@ impl AppController {
             },
             None => {}
         }
-        // Always hydrate from client.db so blocks received while another thread was focused
-        // (including initial snapshots that finished after switching away) are never lost.
+        // Hydrate from client.db only when the restored in-memory thread is missing or behind
+        // client.db's last_applied_seq (blocks received while another thread was focused advance
+        // last_seq in borg_client, so any unseen delta/commit/snapshot triggers a fresh hydrate).
+        mut hydrated_now := false;
         if self.client != 0 {
-            self.hydrate(self.client);
+            mut up_to_date := false;
+            if restored && (self.hydrated_seq != 0) && ((self.model.items.len() != 0) || (self.older_blocks.len() != 0)) {
+                mut st := ffi_client::U32Out { val: 0 };
+                mut cur_seq := ffi_client::SizeOut { val: 0 };
+                unsafe {
+                    if ffi_client::borg_client_sync_state(self.client, target_sid.cptr(), &mut st, &mut cur_seq) == ffi_client::BORG_CLIENT_OK {
+                        up_to_date = cur_seq.val == self.hydrated_seq;
+                    }
+                }
+            }
+            if !up_to_date {
+                hydrated_now = self.hydrate(self.client) != 0;
+            }
         }
         if self.client != 0 {
             params := self.session_params();
-            self.call_rpc("settings.get", &params);
-            self.call_rpc("team.roster", &params);
+            if self.model.catalog_models.len() != 0 {
+                compact_params := self.compact_session_params();
+                self.call_rpc("settings.get", &compact_params);
+            } else {
+                self.call_rpc("settings.get", &params);
+            }
             self.call_rpc("goal.get", &params);
             self.call_rpc("plan.get", &params);
         }
-        self.seed_composer_history();
+        if !hydrated_now {
+            self.seed_composer_history();
+        }
         self.load_draft();
     }
 
@@ -6357,6 +6417,13 @@ impl AppController {
         jtext(json::Member[jm("session_id", js(&format_uuid(&self.session_id)))])
     }
 
+    fn compact_session_params(&self) -> u8[] {
+        if self.session_id.len() != 16 {
+            return "{\"compact\":true}".bytes().copy();
+        }
+        jtext(json::Member[jm("session_id", js(&format_uuid(&self.session_id))), jm("compact", json::Value::Bool(true))])
+    }
+
     // One piece of a reply, placed at its offset (a repeat is skipped). Once `total` bytes are in
     // (an empty reply included) it is parsed and delivered.
     fn rpc_chunk(&mut self, k: u64, offset: u64, total: u64, data: &[u8]) {
@@ -6816,7 +6883,14 @@ impl AppController {
         }
         match opt_text(v, "billing_label") {
             Some(bl) => { self.model.billing_label = bl; },
-            None => {}
+            None => {
+                if self.model.header.provider.len() != 0 {
+                    derived := billing_label_from_lanes(&self.model.settings.values.lanes, &self.model.header.provider);
+                    if derived.len() != 0 {
+                        self.model.billing_label = derived;
+                    }
+                }
+            }
         }
         match v.get("team") {
             Some(tm) => { self.apply_team_json(tm); },
@@ -6829,20 +6903,27 @@ impl AppController {
         match opt_texts(v, "models") {
             Some(m) => { self.model.models = m; },
             None => {
-                mut pinned := u8[][];
-                for p in &self.model.settings.values.pinned_models {
-                    pinned.push(p.copy());
-                }
-                if pinned.len() != 0 {
-                    self.model.models = pinned;
+                if self.model.models.len() == 0 {
+                    mut pinned := u8[][];
+                    for p in &self.model.settings.values.pinned_models {
+                        pinned.push(p.copy());
+                    }
+                    if pinned.len() != 0 {
+                        self.model.models = pinned;
+                    }
                 }
             }
         }
         self.apply_catalog_entries(v);
         self.refresh_ultrathink();
-        // Labels, margin, composer height, footer, hints, icons and cursor take effect at once.
-        self.model.render_key = 0;
-        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        // Only invalidate cached transcript wrapping when global layout/label settings arrived.
+        global_reply := v.get("horizontal_margin").is_some() || v.get("user_label").is_some() || v.get("icons").is_some() || v.get("diff_expansion").is_some();
+        if global_reply {
+            self.model.render_key = 0;
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        } else {
+            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_COMPOSER | tui_state::DIRTY_OVERLAY);
+        }
     }
 
     fn apply_catalog_entries(&mut self, v: &json::Value) {
@@ -9361,10 +9442,16 @@ impl AppController {
             if ev.session_id != self.session_id {
                 return;
             }
+            if ev.seq > self.hydrated_seq {
+                self.hydrated_seq = ev.seq;
+            }
             self.apply_commit(&ev.capnp);
         } else if t == ffi_client::BorgEventType::RenderBlockDelta.u32() {
             if ev.session_id != self.session_id {
                 return;
+            }
+            if ev.seq > self.hydrated_seq {
+                self.hydrated_seq = ev.seq;
             }
             self.apply_delta_bytes(&ev.capnp);
         } else if t == ffi_client::BorgEventType::SnapshotApplied.u32() {
@@ -9787,6 +9874,8 @@ impl AppController {
     }
 
     fn apply_tree_delta(&mut self, capnp: &[u8]) {
+        mut changed := false;
+        mut touched_focused := false;
         {
             m := decode_message(.SubagentTreeDelta, capnp) ?? return;
             {
@@ -9799,20 +9888,39 @@ impl AppController {
                     n := ups.get(k);
                     row := tui_widgets::TeamRow::basic(n.agent_id().copy(), n.name_bytes().copy(), n.model_bytes().copy(), n.state().u16(), n.summary_bytes().copy());
                     mut found := false;
+                    mut row_changed := false;
                     for j in self.model.team.len() {
                         if self.model.team[j].id == row.id {
-                            self.model.team[j].name = row.name.copy();
-                            if row.model.len() != 0 {
-                                self.model.team[j].model = row.model.copy();
+                            if (self.model.team[j].name != row.name)
+                                || ((row.model.len() != 0) && (self.model.team[j].model != row.model))
+                                || (self.model.team[j].state != row.state)
+                                || (self.model.team[j].summary != row.summary)
+                                || (self.model.team[j].waiting != row.waiting)
+                            {
+                                row_changed = true;
+                                self.model.team[j].name = row.name.copy();
+                                if row.model.len() != 0 {
+                                    self.model.team[j].model = row.model.copy();
+                                }
+                                self.model.team[j].state = row.state;
+                                self.model.team[j].summary = row.summary.copy();
+                                self.model.team[j].waiting = row.waiting;
                             }
-                            self.model.team[j].state = row.state;
-                            self.model.team[j].summary = row.summary.copy();
-                            self.model.team[j].waiting = row.waiting;
                             found = true;
+                            break;
                         }
                     }
                     if !found {
+                        row_changed = true;
+                        if row.id == self.session_id {
+                            touched_focused = true;
+                        }
                         self.model.team.push(row);
+                    } else if row_changed && (row.id == self.session_id) {
+                        touched_focused = true;
+                    }
+                    if row_changed {
+                        changed = true;
                     }
                 }
                 removed := d.removed();
@@ -9822,19 +9930,31 @@ impl AppController {
                     while j < self.model.team.len() {
                         if self.model.team[j].id == gone {
                             self.model.team.remove(j);
+                            changed = true;
                         } else {
                             j += 1;
                         }
                     }
                 }
-                self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
-                self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+                if changed {
+                    self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
+                    self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+                }
             }
         }
-        if (self.client != 0) && !self.rpc_pending("team.roster") {
+        if !changed || (self.client == 0) {
+            return;
+        }
+        if !self.rpc_pending("team.roster") && !self.rpc_pending("settings.get") {
             params := self.session_params();
             self.call_rpc("team.roster", &params);
-            if self.model.focused_subagent && !self.rpc_pending("settings.get") {
+        }
+        if self.model.focused_subagent && touched_focused && !self.rpc_pending("settings.get") {
+            if self.model.catalog_models.len() != 0 {
+                compact_params := self.compact_session_params();
+                self.call_rpc("settings.get", &compact_params);
+            } else {
+                params := self.session_params();
                 self.call_rpc("settings.get", &params);
             }
         }
@@ -9987,6 +10107,7 @@ impl AppController {
             }
             blocks = ptr.to_vec<ffi_client::BorgCachedBlock>(count.val);
         }
+        self.hydrated_seq = last.val;
         mut all := CachedBlock[];
         for b in &blocks {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
@@ -10030,21 +10151,25 @@ impl AppController {
         split := if total > keep { total - keep } else { 0 };
         self.older_blocks.clear();
         mut older_prompts := u8[][];
-        for i in split {
-            b := &blocks[i];
-            if let Some(p) = AppController::cached_block_prompt(&b.bytes) {
-                older_prompts.push(p);
-            }
-            self.older_blocks.push(CachedBlock { block_id: b.block_id, bytes: b.bytes.copy(), created_ms: b.created_ms });
-        }
+        mut latest_committed_ms: u64 = 0;
         // Snapshot prior items so re-hydrating preserves user expand states, fallback timestamps,
         // and any local optimistic items while rebuilding `items` strictly in `block_id` order.
         prior := self.model.items.replace(tui_widgets::Item[]);
         self.batch_hydrating = true;
         mut n: u64 = 0;
-        for i in split..total {
-            self.apply_cached_block_at(&blocks[i].bytes, blocks[i].block_id, blocks[i].created_ms);
-            n += 1;
+        for i, cb in blocks {
+            if cb.created_ms > latest_committed_ms {
+                latest_committed_ms = cb.created_ms;
+            }
+            if i < split {
+                if let Some(p) = AppController::cached_block_prompt(&cb.bytes) {
+                    older_prompts.push(p);
+                }
+                self.older_blocks.push(cb);
+            } else {
+                self.apply_cached_block_at(&cb.bytes, cb.block_id, cb.created_ms);
+                n += 1;
+            }
         }
         for old in &prior {
             if old.block_id != 0 {
@@ -10065,12 +10190,7 @@ impl AppController {
         // Keep any genuinely in-flight optimistic (block_id == 0) user prompt that has not been
         // committed yet. Check both visible items AND older paged-out prompts (including truncated
         // commits), and never resurrect a stale orphan below newer committed messages on reconnect.
-        mut latest_committed_ms: u64 = 0;
-        for b in &blocks {
-            if b.created_ms > latest_committed_ms {
-                latest_committed_ms = b.created_ms;
-            }
-        }
+        // `latest_committed_ms` was computed above before moving `bs[0..split]`.
         inflight := self.has_inflight_user_prompt();
         for old in prior {
             if (old.block_id == 0) && (old.kind == .User) {
@@ -10125,18 +10245,18 @@ impl AppController {
         }
         take := avail.min(max_blocks);
         start := avail - take;
-        mut slice := CachedBlock[];
-        for i in start..avail {
-            slice.push(CachedBlock { block_id: self.older_blocks[i].block_id, bytes: self.older_blocks[i].bytes.copy(), created_ms: self.older_blocks[i].created_ms });
-        }
+        mut rev_slice := CachedBlock[];
         while self.older_blocks.len() > start {
-            self.older_blocks.pop();
+            if let Some(cb) = self.older_blocks.pop() { rev_slice.push(cb); }
         }
         mut prepended := tui_widgets::Item[];
         mut img_blobs := u8[][];
         v_tools := self.model.settings.values.auto_expand_tools;
         v_think := self.model.settings.values.auto_expand_thinking;
-        for cb in &slice {
+        mut si := rev_slice.len();
+        while si > 0 {
+            si -= 1;
+            cb := &rev_slice[si];
             if self.model.find_block(cb.block_id).is_some() {
                 continue;
             }
@@ -11382,6 +11502,7 @@ impl Link {
                 self.fail(now);
                 return;
             }
+            net_tunnel::tune_local_ipc(fd);
             self.conn = net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd }));
             self.has_conn = true;
             self.transport_up = true;

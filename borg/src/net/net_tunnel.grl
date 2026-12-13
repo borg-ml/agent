@@ -40,6 +40,13 @@ const SOCK_CLOEXEC: i32 = 524288;
 const SOL_SOCKET: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
 const SO_ERROR: i32 = 4;
+@if target.os == .linux {
+    const SO_SNDBUF: i32 = 7;
+    const SO_RCVBUF: i32 = 8;
+} else {
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+}
 const IPPROTO_TCP: i32 = 6;
 const TCP_NODELAY: i32 = 1;
 const F_GETFL: i32 = 3;
@@ -347,9 +354,21 @@ fn set_nonblocking(fd: i32) -> bool {
     ok
 }
 
+// Raises local AF_UNIX socket buffers so large session snapshots drain in 1-2 rounds
+// instead of fragmenting across the default ~212 KB kernel buffer (best-effort).
+pub fn tune_local_ipc(fd: i32) {
+    if fd >= 0 {
+        set_int_opt(fd, SOL_SOCKET, SO_SNDBUF, 2097152);
+        set_int_opt(fd, SOL_SOCKET, SO_RCVBUF, 2097152);
+    }
+}
+
 fn set_int_opt(fd: i32, level: i32, name: i32, v: u64) -> bool {
     mut val := u8[0; 4];
-    val[0] = v.wrap_u8();
+    val[0] = (v & 255).wrap_u8();
+    val[1] = ((v >> 8) & 255).wrap_u8();
+    val[2] = ((v >> 16) & 255).wrap_u8();
+    val[3] = ((v >> 24) & 255).wrap_u8();
     rc := unsafe { c_setsockopt(fd, level, name, val.cptr(), 4) };
     rc == 0
 }

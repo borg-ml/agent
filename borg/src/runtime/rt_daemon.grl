@@ -954,6 +954,82 @@ fn enc_snap_begin(sid: &[u8], snap: u64, count: u64, base: u64) -> borg_proto::S
     own(b.bytes())
 }
 
+fn snap_rd32(buf: &[u8], off: u64) -> u64 {
+    buf[off].u64()
+        | (buf[off + 1].u64() << 8)
+        | (buf[off + 2].u64() << 16)
+        | (buf[off + 3].u64() << 24)
+}
+
+fn snap_rd64(buf: &[u8], off: u64) -> u64 {
+    snap_rd32(buf, off) | (snap_rd32(buf, off + 4) << 32)
+}
+
+fn snap_put32(buf: &mut u8[], off: u64, v: u64) {
+    buf[off] = (v & 255).wrap_u8();
+    buf[off + 1] = ((v >> 8) & 255).wrap_u8();
+    buf[off + 2] = ((v >> 16) & 255).wrap_u8();
+    buf[off + 3] = ((v >> 24) & 255).wrap_u8();
+}
+
+fn snap_put64(buf: &mut u8[], off: u64, v: u64) {
+    snap_put32(buf, off, v & 0xffffffff);
+    snap_put32(buf, off + 4, v >> 32);
+}
+
+// Rewrites a single-segment journaled `RenderBlockCommit` frame into a `SnapshotChunk` frame
+// in place: both root structs have identical layout (4 data words, 2 pointer words with
+// `sessionId` at ptr 0 and `block: RenderBlock` at ptr 1), so only the 32-byte root data
+// section changes. Returns `(true, block_id)` on success or `(false, 0)` to fall back.
+fn commit_frame_to_snap_chunk(frame: &mut u8[], raw_sid: &[u8], snap: u64, index: u64, ev_seq: u64, ev_created_ms: u64) -> (bool, u64) {
+    n := frame.len();
+    if (n < 64) || (n > borg_proto::MAX_FRAME_PAYLOAD) || (raw_sid.len() != 16) {
+        return (false, 0);
+    }
+    if snap_rd32(frame, 0) != 0 {
+        return (false, 0);
+    }
+    seg_words := snap_rd32(frame, 4);
+    if (seg_words < 7) || (8 + seg_words * 8 != n) {
+        return (false, 0);
+    }
+    // Root pointer at byte 8: struct pointer (low 2 bits == 0), offset == 0, dw == 4, pc == 2.
+    rp := snap_rd64(frame, 8);
+    if ((rp & 0xffffffff) != 0) || (((rp >> 32) & 0xffff) != 4) || (((rp >> 48) & 0xffff) != 2) {
+        return (false, 0);
+    }
+    // Pointer 0 (word 5, byte 48): `sessionId` 16-byte Data list pointer matching `raw_sid`.
+    p0 := snap_rd64(frame, 48);
+    if ((p0 & 3) != 1) || (((p0 >> 32) & 7) != 2) || ((p0 >> 35) != 16) {
+        return (false, 0);
+    }
+    lo := p0 & 0xffffffff;
+    p0_off := if (lo & 0x80000000) != 0 { (lo >> 2).i64() - 0x40000000 } else { (lo >> 2).i64() };
+    sid_word := 6 + p0_off;
+    if (sid_word < 0) || (sid_word.u64() + 2 > seg_words) {
+        return (false, 0);
+    }
+    sid_byte := 8 + sid_word.u64() * 8;
+    if frame[sid_byte..sid_byte + 16] != raw_sid {
+        return (false, 0);
+    }
+    // Pointer 1 (word 6, byte 56): `block: RenderBlock` must be present.
+    if snap_rd64(frame, 56) == 0 {
+        return (false, 0);
+    }
+    block_id := snap_rd64(frame, 16);
+    frame_seq := snap_rd64(frame, 24);
+    frame_created := snap_rd64(frame, 40);
+    seq := if ev_seq != 0 { ev_seq } else { frame_seq };
+    cms := if frame_created != 0 { frame_created } else { ev_created_ms };
+    snap_put32(frame, 16, snap & 0xffffffff);
+    snap_put32(frame, 20, index & 0xffffffff);
+    snap_put64(frame, 24, block_id);
+    snap_put64(frame, 32, seq);
+    snap_put64(frame, 40, cms);
+    (true, block_id)
+}
+
 fn enc_snap_chunk(sid: &[u8], snap: u64, index: u64, block_id: u64, seq: u64, created_ms: u64, block: &Block) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     m := borg_proto::SnapshotChunkBuilder::init_root(&mut b)?;
@@ -2096,6 +2172,35 @@ fn phase_state(p: &borg_state_machines::SubagentPhase) -> u16 {
             return borg_proto::TURN_STATE_IDLE;
         }
     }
+}
+
+struct TreeDeltaEntry {
+    agent: u8[],
+    parent: u8[],
+    name: u8[],
+    state: u16,
+    summary: u8[],
+    model: u8[]
+}
+
+fn enc_tree_delta_batch(root: &[u8], entries: &[TreeDeltaEntry]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SubagentTreeDeltaBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, root)?;
+    list := m.init_upserts(&mut b, entries.len())?;
+    for k, e in entries {
+        n := list.get(k)?;
+        n.set_agent_id(&mut b, &e.agent)?;
+        if e.parent.len() > 0 {
+            n.set_parent_id(&mut b, &e.parent)?;
+        }
+        n.set_name(&mut b, &e.name)?;
+        n.set_state(&mut b, ts(e.state))?;
+        n.set_summary(&mut b, &e.summary)?;
+        n.set_model(&mut b, &e.model)?;
+    }
+    b.finish(kind_u(.SubagentTreeDelta))?;
+    own(b.bytes())
 }
 
 fn enc_tree_delta(root: &[u8], agent: &[u8], parent: &[u8], name: &[u8], state: u16, summary: &[u8], model: &[u8]) -> borg_proto::Status!u8[] {
@@ -3300,6 +3405,7 @@ impl Daemon {
         mut interrupted_parent := false;
         mut goal_active_ms: u64 = 0;
         mut goal_resumed_ms: u64 = 0;
+        mut context_used: u64 = 0;
         mut has_saved_state := false;
         if let Some(raw) = read_file(&self.session_prefs_path(skey.bytes())) {
             if let Some(v) = prov_types::parse_json(&raw) {
@@ -3315,6 +3421,7 @@ impl Daemon {
                 interrupted_parent = jget_bool(&v, b"interrupted_by_parent");
                 goal_active_ms = jget_u64(&v, b"goal_active_ms", 0);
                 goal_resumed_ms = jget_u64(&v, b"goal_resumed_ms", 0);
+                context_used = jget_u64(&v, b"context_used", 0);
                 if let Some(uv) = v.get(b"usage") {
                     u_calls = jget_u64(uv, b"calls", 0);
                     u_in = jget_u64(uv, b"input", 0);
@@ -3364,7 +3471,7 @@ impl Daemon {
             baseline_effort: "".to_string(),
             acp_model: "".to_string(),
             acp_full: false,
-            context_used: 0,
+            context_used,
             acp_compaction: "".to_string(),
             acp_compaction_done: "".to_string(),
             acp_reports_compaction: false,
@@ -3428,6 +3535,13 @@ impl Daemon {
             jm("output", jint(s.usage_output)),
             jm("reasoning", jint(s.usage_reasoning))
         ]);
+        ctx_used := if s.context_used > 0 {
+            s.context_used
+        } else if s.history_loaded {
+            s.projector.total_tokens()
+        } else {
+            0
+        };
         text := json::to_text(&jobj(json::Member[
             jm("effort", jstr(s.effort.bytes())),
             jm("fast", jbool(s.fast)),
@@ -3438,6 +3552,7 @@ impl Daemon {
             jm("interrupted_by_parent", jbool(s.interrupted_by_parent)),
             jm("goal_active_ms", jint(s.goal_active_ms)),
             jm("goal_resumed_ms", jint(s.goal_resumed_ms)),
+            jm("context_used", jint(ctx_used)),
             jm("usage", usage_v)
         ]));
         mkdir_p(&path_join(self.cfg.data_dir.bytes(), b"session-prefs"));
@@ -4662,6 +4777,7 @@ impl Daemon {
             unsafe {
                 ffi_sys::borg_ipc_set_nonblocking(fd.val, 1);
             }
+            net_tunnel::tune_local_ipc(fd.val.wrap_i32());
             conn := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: fd.val.wrap_i32() }));
             id := self.next_peer;
             self.next_peer += 1;
@@ -5498,6 +5614,7 @@ impl Daemon {
         if !want_snapshot {
             if has_from && (from == cur) {
                 self.send_turn_state(i, si);
+                self.flush_peer(i);
                 return;
             }
             mut reason := borg_proto::RESYNC_REASON_SEQ_GAP;
@@ -5506,59 +5623,94 @@ impl Daemon {
             }
             payload := enc_resync(raw, reason, from) ?? u8[];
             self.send(i, .ResyncRequired, payload);
+            self.flush_peer(i);
             return;
         }
         incremental := has_from && (from > base_epoch) && (from <= cur);
-        mut ids := u64[];
-        mut seqs := u64[];
-        mut times := u64[];
-        mut blocks := Block[];
+        snap := self.next_snap;
+        self.next_snap += 1;
+        base := if incremental { from } else { 0 };
+        mut chunks := u8[][];
         if incremental {
+            mut idx: u64 = 0;
             for b in &self.sessions[si].blocks {
                 if b.last_seq > from {
-                    ids.push(b.block_id);
-                    seqs.push(b.last_seq);
-                    times.push(b.created_ms);
-                    blocks.push(clone_block(&b.block));
+                    chunk := enc_snap_chunk(raw, snap, idx, b.block_id, b.last_seq, b.created_ms, &b.block) ?? u8[];
+                    if chunk.len() > 0 {
+                        chunks.push(chunk);
+                        idx += 1;
+                    }
                 }
             }
         } else {
             sid := self.sessions[si].sid;
-            journal := rt_durable::restore_blocks(&self.store, &sid) ?? rt_durable::JournalBlock[];
-            for jb in &journal {
-                ids.push(jb.block_id.u64());
-                seqs.push(jb.seq.u64());
-                times.push(jb.created_ms);
-                blocks.push(clone_block(&jb.block));
-            }
+            raw_journal := rt_durable::restore_raw_block_frames(&self.store, &sid) ?? rt_durable::RawJournalBlock[];
+            mut has_live := false;
             for b in &self.sessions[si].blocks {
                 if b.open || b.mem_only {
-                    mut dup := false;
-                    for existing in &ids {
-                        if existing == b.block_id {
-                            dup = true;
-                            break;
-                        }
+                    has_live = true;
+                    break;
+                }
+            }
+            mut ids := u64[];
+            mut idx: u64 = 0;
+            for rjb in raw_journal {
+                mut frame := rjb.frame;
+                (fast_ok, bid) := commit_frame_to_snap_chunk(&mut frame, raw, snap, idx, rjb.seq.u64(), rjb.created_ms);
+                if fast_ok {
+                    if has_live {
+                        ids.push(bid);
                     }
-                    if !dup {
-                        ids.push(b.block_id);
-                        seqs.push(b.last_seq);
-                        times.push(b.created_ms);
-                        blocks.push(clone_block(&b.block));
+                    chunks.push(frame);
+                    idx += 1;
+                } else {
+                    match rt_durable::decode_raw_block(&rt_durable::RawJournalBlock { seq: rjb.seq, created_ms: rjb.created_ms, frame }) {
+                        jb: rt_durable::JournalBlock => {
+                            chunk := enc_snap_chunk(raw, snap, idx, jb.block_id.u64(), jb.seq.u64(), jb.created_ms, &jb.block) ?? u8[];
+                            if chunk.len() > 0 {
+                                if has_live {
+                                    ids.push(jb.block_id.u64());
+                                }
+                                chunks.push(chunk);
+                                idx += 1;
+                            }
+                        },
+                        e: BorgError => { _ := e; }
+                    }
+                }
+            }
+            if has_live {
+                for b in &self.sessions[si].blocks {
+                    if b.open || b.mem_only {
+                        mut dup := false;
+                        for existing in &ids {
+                            if existing == b.block_id {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if !dup {
+                            chunk := enc_snap_chunk(raw, snap, idx, b.block_id, b.last_seq, b.created_ms, &b.block) ?? u8[];
+                            if chunk.len() > 0 {
+                                ids.push(b.block_id);
+                                chunks.push(chunk);
+                                idx += 1;
+                            }
+                        }
                     }
                 }
             }
         }
-        snap := self.next_snap;
-        self.next_snap += 1;
-        base := if incremental { from } else { 0 };
-        self.send(i, .SnapshotBegin, enc_snap_begin(raw, snap, blocks.len(), base) ?? u8[]);
-        for k, b in &blocks {
-            self.send(i, .SnapshotChunk, enc_snap_chunk(raw, snap, k, ids[k], seqs[k], times[k], b) ?? u8[]);
+        self.send(i, .SnapshotBegin, enc_snap_begin(raw, snap, chunks.len(), base) ?? u8[]);
+        for chunk in chunks {
+            self.send(i, .SnapshotChunk, chunk);
         }
         self.send(i, .SnapshotEnd, enc_snap_end(raw, snap, cur) ?? u8[]);
         self.send_team_snapshot(i, si);
         self.send_turn_state(i, si);
+        // Push the snapshot onto the socket immediately before processing any RPCs
+        // queued behind SubscribeSession in the same read batch.
+        self.flush_peer(i);
     }
 
     // ---- the Cap'n Proto v2 command router -----------------------------------------------------
@@ -12585,21 +12737,46 @@ impl Daemon {
         ti := self.team_of(&sid) ?? return;
         root := self.subs[ti].session_of("/root") ?? return;
         agents := self.subs[ti].list_agents(None);
-        mut frames := u8[][];
+        mut entries := TreeDeltaEntry[];
         for a in &agents {
             if a.path == rt_subagents::ROOT_PATH {
                 continue;
             }
             if let Some(ai) = self.find_session(a.session.uuid.as_slice()) {
                 (st, ph_lbl, _, _) := self.session_team_status(ai, &a.phase);
-                match enc_tree_delta(root.uuid.as_slice(), &self.sessions[ai].raw, &self.sessions[ai].parent, a.path.bytes(), st, ph_lbl.bytes(), self.sessions[ai].model.bytes()) {
-                    payload: u8[] => { frames.push(payload); },
-                    _ => {}
-                }
+                entries.push(TreeDeltaEntry {
+                    agent: self.sessions[ai].raw.copy(),
+                    parent: self.sessions[ai].parent.copy(),
+                    name: a.path.bytes().copy(),
+                    state: st,
+                    summary: ph_lbl.bytes().copy(),
+                    model: self.sessions[ai].model.bytes().copy()
+                });
             }
         }
-        for payload in frames {
-            self.send(conn_i, .SubagentTreeDelta, payload);
+        if entries.len() == 0 {
+            return;
+        }
+        // Pack up to 32 agents per SubagentTreeDelta frame (matching schema $maxCount(32))
+        // instead of flooding the client with one frame and one RPC storm per subagent.
+        mut pos: u64 = 0;
+        while pos < entries.len() {
+            end := (pos + 32).min(entries.len());
+            match enc_tree_delta_batch(root.uuid.as_slice(), &entries[pos..end]) {
+                payload: u8[] => {
+                    self.send(conn_i, .SubagentTreeDelta, payload);
+                },
+                _ => {
+                    for k in pos..end {
+                        e := &entries[k];
+                        match enc_tree_delta(root.uuid.as_slice(), &e.agent, &e.parent, &e.name, e.state, &e.summary, &e.model) {
+                            payload: u8[] => { self.send(conn_i, .SubagentTreeDelta, payload); },
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            pos = end;
         }
     }
 
@@ -12624,7 +12801,6 @@ impl Daemon {
             mut active := (ph == "starting") || (ph == "running");
             mut waiting := (ph == "parked_on_watchers") || (ph == "awaiting_approval");
             if let Some(ai) = self.find_session(a.session.uuid.as_slice()) {
-                self.ensure_history(ai);
                 if self.sessions[ai].parent.len() > 0 {
                     parent_hex = uuid_text(&self.sessions[ai].parent);
                 }
@@ -12632,7 +12808,13 @@ impl Daemon {
                 eff = self.sessions[ai].effort.bytes().text();
                 fast = self.sessions[ai].fast;
                 ultrafast = self.sessions[ai].ultrafast;
-                ctx_used = if self.sessions[ai].context_used > 0 { self.sessions[ai].context_used } else { self.sessions[ai].projector.total_tokens() };
+                ctx_used = if self.sessions[ai].context_used > 0 {
+                    self.sessions[ai].context_used
+                } else if self.sessions[ai].history_loaded {
+                    self.sessions[ai].projector.total_tokens()
+                } else {
+                    0
+                };
                 (st2, ph2, act2, wait2) := self.session_team_status(ai, &a.phase);
                 st = st2;
                 ph = ph2;
@@ -17576,7 +17758,6 @@ impl Daemon {
             si_idx = x;
         }
         team := if has_si {
-            self.ensure_history(si_idx);
             self.team_roster_json(si_idx)
         } else { json::Value::Null };
         prefs := &self.settings.prefs;
@@ -17671,7 +17852,13 @@ impl Daemon {
         mut turn_id: u64 = 0;
         if has_si {
             s := &self.sessions[si_idx];
-            context_used = if s.context_used > 0 { s.context_used } else { s.projector.total_tokens() };
+            context_used = if s.context_used > 0 {
+                s.context_used
+            } else if s.history_loaded {
+                s.projector.total_tokens()
+            } else {
+                0
+            };
             turn_active = s.turn.active;
             turn_state = s.state;
             turn_id = s.turn.id;
@@ -17764,6 +17951,71 @@ impl Daemon {
             jm("billing_label", jstr(billing_label.bytes())),
             jm("team", team),
             jm("pending_prompts", if has_si { self.pending_prompts_json(si_idx) } else { json::Value::Array(json::Value[]) })
+        ])
+    }
+
+    // Lightweight session-scoped reply for `settings.get` with `compact: true` (used during
+    // in-team thread switches when the client already holds global prefs, accounts, and catalog).
+    pub fn session_settings_json(&mut self, si_idx: u64) -> json::Value {
+        team := self.team_roster_json(si_idx);
+        s := &self.sessions[si_idx];
+        provider := s.provider.bytes().text();
+        model := s.model.bytes().text();
+        mut effort := s.effort.bytes().text();
+        fast := s.fast;
+        ultrafast := s.ultrafast;
+        access := access_of(s.access);
+        context_used := if s.context_used > 0 {
+            s.context_used
+        } else if s.history_loaded {
+            s.projector.total_tokens()
+        } else {
+            0
+        };
+        turn_active := s.turn.active;
+        turn_state := s.state;
+        turn_id := s.turn.id;
+        watches_count := self.watchers.list_watchers(Some(s.sid)).len();
+        mut shells_count: u64 = 0;
+        for sh in &s.bg_shells {
+            if !sh.done { shells_count += 1; }
+        }
+        for c in &s.bg_cells {
+            if !c.done { shells_count += 1; }
+        }
+        (efforts, optional, fast_offered, ultra_offered) := self.effective_model_offers(provider.bytes(), model.bytes());
+        effort = self.clamp_model_effort(provider.bytes(), model.bytes(), effort.bytes());
+        mut context_max := model_context_window(model.bytes(), &self.settings.custom_providers);
+        if let Some(ce) = self.find_catalog_entry(provider.bytes(), model.bytes()) {
+            if ce.context_window > 0 {
+                context_max = ce.context_window;
+            }
+        }
+        if (self.sessions[si_idx].acp.len() > 0) && (self.sessions[si_idx].acp[0].client.context_size > 0) {
+            context_max = self.sessions[si_idx].acp[0].client.context_size;
+        }
+        jobj(json::Member[
+            jm("provider", jstr(provider.bytes())),
+            jm("model", jstr(model.bytes())),
+            jm("effort", jstr(effort.bytes())),
+            jm("efforts", strings_json(&efforts)),
+            jm("effort_optional", jbool(optional)),
+            jm("fast", jbool(fast)),
+            jm("ultrafast", jbool(ultrafast)),
+            jm("fast_offered", jbool(fast_offered)),
+            jm("ultrafast_offered", jbool(ultra_offered)),
+            jm("access", jint(access)),
+            jm("context_used", jint(context_used)),
+            jm("context_max", jint(context_max)),
+            jm("watches_count", jint(watches_count)),
+            jm("shells_count", jint(shells_count)),
+            jm("turn_active", jbool(turn_active)),
+            jm("turn_state", jint(turn_state.u64())),
+            jm("turn_id", jint(turn_id)),
+            jm("session_id", jstr(self.sessions[si_idx].key.bytes())),
+            jm("parent_session_id", if self.sessions[si_idx].parent.len() > 0 { jstr(uuid_text(&self.sessions[si_idx].parent).bytes()) } else { jstr(b"") }),
+            jm("team", team),
+            jm("pending_prompts", self.pending_prompts_json(si_idx))
         ])
     }
 
@@ -18632,6 +18884,11 @@ impl Daemon {
     fn settings_rpc(&mut self, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
         si := self.param_session(params);
         if method == b"settings.get" {
+            if jget_bool(params, b"compact") {
+                if let Some(si_idx) = self.param_session(params) {
+                    return self.session_settings_json(si_idx);
+                }
+            }
             if self.cfg.warm_acp {
                 mut needs_warm := true;
                 mut warm_cwd := jget_str(params, b"cwd").bytes().copy();
@@ -20117,7 +20374,17 @@ fn drain_outq(p: &mut Peer) {
             p.outq.push(o);
             continue;
         }
-        sent := match p.tunnel.send(o.lane, o.kind, o.stream, o.payload.copy()) {
+        full := if lane == 0 {
+            p.tunnel.sched.queued_frames(0) >= net_mux::MAX_CONTROL_FRAMES
+        } else {
+            p.tunnel.sched.queued_bytes(lane) + n > p.tunnel.sched.lane_cap
+        };
+        if full {
+            blocked[lane] = true;
+            p.outq.push(o);
+            continue;
+        }
+        sent := match p.tunnel.send(o.lane, o.kind, o.stream, o.payload) {
             e: net_mux::MuxError => {
                 false
             },
@@ -20125,7 +20392,6 @@ fn drain_outq(p: &mut Peer) {
         };
         if !sent {
             blocked[lane] = true;
-            p.outq.push(o);
             continue;
         }
         if lane > 0 {

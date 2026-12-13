@@ -805,8 +805,11 @@ fn mut_end(c: &Client, rc: i32) -> i32 {
     if rc != 0 { rc } else { BORG_CLIENT_ERR_DB }
 }
 
-fn block_put(c: &Client, sid: &[16]u8, block_id: u64, seq: u64, b: &[u8], created_ms: u64) -> i32 {
-    s := stmt_reset(c, client_sqlite::S_BLOCK_PUT);
+fn block_put_stmt(s: u64, sid: &[16]u8, block_id: u64, seq: u64, b: &[u8], created_ms: u64) -> i32 {
+    unsafe {
+        _ := client_sqlite::sqlite3_reset(s);
+        _ := client_sqlite::sqlite3_clear_bindings(s);
+    }
     bind_id16(s, 1, sid);
     unsafe {
         _ := client_sqlite::sqlite3_bind_int64(s, 2, block_id.i64());
@@ -815,6 +818,10 @@ fn block_put(c: &Client, sid: &[16]u8, block_id: u64, seq: u64, b: &[u8], create
     bind_blob_slice(s, 4, b, client_sqlite::SQLITE_STATIC);
     unsafe { _ := client_sqlite::sqlite3_bind_int64(s, 5, created_ms.i64()); }
     step_done(s)
+}
+
+fn block_put(c: &Client, sid: &[16]u8, block_id: u64, seq: u64, b: &[u8], created_ms: u64) -> i32 {
+    block_put_stmt(c.st[client_sqlite::S_BLOCK_PUT], sid, block_id, seq, b, created_ms)
 }
 
 fn seq_write(c: &Client, sid: &[16]u8, seq: u64) -> i32 {
@@ -1533,13 +1540,11 @@ fn on_snapshot_end<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
             bind_id16(st, 1, &sid);
             rc = step_done(st);
         }
+        put_s := c.st[client_sqlite::S_BLOCK_PUT];
         mut i: u64 = 0;
         while (rc == BORG_CLIENT_OK) && (i < count.u64()) {
-            bid := c.sess[sidx].snap[i].block_id;
-            bseq := c.sess[sidx].snap[i].seq;
-            bcms := c.sess[sidx].snap[i].created_ms;
-            bdata := c.sess[sidx].snap[i].data.copy();
-            rc = block_put(c, &sid, bid, bseq, bdata[..], bcms);
+            sb := &c.sess[sidx].snap[i];
+            rc = block_put_stmt(put_s, &sid, sb.block_id, sb.seq, sb.data[..], sb.created_ms);
             i += 1;
         }
         if rc == BORG_CLIENT_OK {
@@ -2373,14 +2378,13 @@ fn rx_process(c: &mut Client) -> i32 {
             if avail < flen {
                 break;
             }
-            mut wire := u8[];
-            wire.append(c.rx[off..off + flen]);
+            wire_off := off;
             off += flen;
             mut hdr := ffi_crypto::BorgFrameHeader {
                 seq: 0, payload_len: 0, version: 0, lane: 0, kind: 0, flags: 0, stream_id: 0
             };
             mut plen := ffi_crypto::SizeOut { val: 0 };
-            crc := unsafe { ffi_crypto::borg_aead_open(c.ch, wire[..], &mut hdr, &mut c.pt[0..ffi_crypto::BORG_FRAME_MAX_PAYLOAD], &mut plen) };
+            crc := unsafe { ffi_crypto::borg_aead_open(c.ch, c.rx[wire_off..wire_off + flen], &mut hdr, &mut c.pt[0..ffi_crypto::BORG_FRAME_MAX_PAYLOAD], &mut plen) };
             if crc != ffi_crypto::BORG_CRYPTO_OK {
                 rc = if crc == ffi_crypto::BORG_CRYPTO_ERR_AUTH {
                     BORG_CLIENT_ERR_AUTH
@@ -3384,8 +3388,7 @@ pub extern "C" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: 
             }
             c.epoch_started = c.now;
         }
-        mut sealed := u8[];
-        for _ in need { sealed.push(0); }
+        mut sealed := u8[0; need];
         mut n_out := ffi_crypto::SizeOut { val: 0 };
         src_rc := unsafe {
             ffi_crypto::borg_aead_seal(
@@ -4164,8 +4167,7 @@ pub extern "C" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_
     }
     c.view_sess_data = data;
     data_base := vec_addr(c.view_sess_data[..]);
-    mut raw := u8[];
-    for _ in n * SIZEOF_CACHED_SESSION { raw.push(0); }
+    mut raw := u8[0; n * SIZEOF_CACHED_SESSION];
     raw_base := vec_addr(raw[..]);
     for i in n {
         r := &rows[i];
@@ -4236,8 +4238,7 @@ pub extern "C" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_ad
     if n > 0 {
         c.view_blocks_data = data;
         data_base := vec_addr(c.view_blocks_data[..]);
-        mut raw := u8[];
-        for _ in n * SIZEOF_CACHED_BLOCK { raw.push(0); }
+        mut raw := u8[0; n * SIZEOF_CACHED_BLOCK];
         raw_base := vec_addr(raw[..]);
         for i in n {
             r := &rows[i];

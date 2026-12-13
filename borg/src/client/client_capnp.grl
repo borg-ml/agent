@@ -2,6 +2,8 @@ module client_capnp;
 
 use borg_proto;
 
+extern "C" lib "c" fn memcpy(dst: u64, src: u64, n: u64) -> u64;
+
 const BORG_CLIENT_OK: i32 = 0;
 const BORG_CLIENT_ERR_BUFFER: i32 = -4;
 const BORG_CLIENT_ERR_PROTOCOL: i32 = -8;
@@ -161,12 +163,9 @@ struct Arena {
     err: borg_proto::Status
 }
 
-fn arena_new() -> Arena {
-    mut b := u8[];
-    for _ in 8 {
-        b.push(0);
-    }
-    Arena { buf: b, used: 0, err: borg_proto::Status::OK }
+fn arena_new(cap_hint: u64) -> Arena {
+    cap := if cap_hint < 64 { 64 } else { cap_hint };
+    Arena { buf: u8[0; cap], used: 0, err: borg_proto::Status::OK }
 }
 
 fn ar_alloc(a: &mut Arena, words: u64) -> u64 {
@@ -180,8 +179,16 @@ fn ar_alloc(a: &mut Arena, words: u64) -> u64 {
     at := a.used;
     a.used += words;
     need := 8 + a.used * 8;
-    while a.buf.len() < need {
-        a.buf.push(0);
+    if need > a.buf.len() {
+        mut ncap := a.buf.len() * 2;
+        if ncap < need {
+            ncap = need;
+        }
+        mut nb := u8[0; ncap];
+        if a.buf.len() > 0 {
+            unsafe { _ := memcpy((&nb[0]).ptr().addr(), (&a.buf[0]).ptr().addr(), a.buf.len()); }
+        }
+        a.buf = nb;
     }
     at
 }
@@ -193,8 +200,11 @@ fn wr_ptr(a: &mut Arena, slot: u64, at: u64, ptype: u64, hi: u64) {
 }
 
 fn copy_bytes_into(dst: &mut u8[], dst_off: u64, src: &[u8], src_off: u64, n: u64) {
-    for i in n {
-        dst[dst_off + i] = src[src_off + i];
+    if n == 0 {
+        return;
+    }
+    unsafe {
+        _ := memcpy((&dst[dst_off]).ptr().addr(), (&src[src_off]).ptr().addr(), n);
     }
 }
 
@@ -360,18 +370,21 @@ fn read_variant_data(buf: &[u8]) -> (u64, u64)? {
     Some((cv.data, cv.data_words))
 }
 
-fn arena_finish(a_in: Arena, rc_in: borg_proto::Status) -> BlockOut {
+fn arena_finish_opt(a_in: Arena, rc_in: borg_proto::Status, revalidate: bool) -> BlockOut {
     mut a := a_in;
     mut rc := rc_in;
     if rc == borg_proto::Status::OK {
         rc = a.err;
     }
     if rc == borg_proto::Status::OK {
+        a.buf.truncate(8 + a.used * 8);
         put32(&mut a.buf, 0, 0);
         put32(&mut a.buf, 4, a.used);
-        match validate_rb(a.buf[..]) {
-            e: borg_proto::Status => { rc = e; },
-            _ => {}
+        if revalidate {
+            match validate_rb(a.buf[..]) {
+                e: borg_proto::Status => { rc = e; },
+                _ => {}
+            }
         }
     }
     if rc != borg_proto::Status::OK {
@@ -380,16 +393,21 @@ fn arena_finish(a_in: Arena, rc_in: borg_proto::Status) -> BlockOut {
     BlockOut { rc: BORG_CLIENT_OK, bytes: a.buf }
 }
 
+fn arena_finish(a_in: Arena, rc_in: borg_proto::Status) -> BlockOut {
+    arena_finish_opt(a_in, rc_in, true)
+}
+
 pub fn block_copy<a>(msg_buf: &a [u8], s: borg_proto::Struct<a>) -> BlockOut {
     view := parse_view(msg_buf) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
-    mut a := arena_new();
+    mut a := arena_new(msg_buf.len());
     root := ar_alloc(&mut a, 1);
     rc := if a.err != borg_proto::Status::OK {
         a.err
     } else {
         copy_struct(&mut a, msg_buf, &view, s.seg, s.data, s.data_words, s.ptr_count, root, 0)
     };
-    arena_finish(a, rc)
+    // Callers pass a RenderBlock from a message already validated by `borg_proto::decode_frame`.
+    arena_finish_opt(a, rc, false)
 }
 
 pub fn block_can_append(blk: &[u8]) -> bool {
@@ -424,7 +442,7 @@ pub fn block_append_text(blk: &[u8], add: &[u8]) -> BlockOut {
     }
     old := v.text_bytes(slot);
     view := parse_view(blk) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
-    mut a := arena_new();
+    mut a := arena_new(256);
     root := ar_alloc(&mut a, 1);
     rc := if a.err != borg_proto::Status::OK {
         a.err
@@ -436,7 +454,7 @@ pub fn block_append_text(blk: &[u8], add: &[u8]) -> BlockOut {
         put32(&mut a.buf, 4, a.used);
         mut slot_word: u64 = 0;
         mut got_slot := false;
-        match read_variant_ptrs(a.buf[..]) {
+        match read_variant_ptrs(a.buf[0..8 + a.used * 8]) {
             Some(ptrs) => {
                 slot_word = ptrs + slot;
                 got_slot = true;
@@ -465,7 +483,7 @@ pub fn block_set_tool_status(blk: &[u8], status: u16) -> BlockOut {
         return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
     }
     view := parse_view(blk) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
-    mut a := arena_new();
+    mut a := arena_new(256);
     root := ar_alloc(&mut a, 1);
     mut rc := if a.err != borg_proto::Status::OK {
         a.err
@@ -477,7 +495,7 @@ pub fn block_set_tool_status(blk: &[u8], status: u16) -> BlockOut {
         put32(&mut a.buf, 4, a.used);
         mut v_data: u64 = 0;
         mut v_dw: u64 = 0;
-        match read_variant_data(a.buf[..]) {
+        match read_variant_data(a.buf[0..8 + a.used * 8]) {
             Some(pair) => {
                 v_data = pair.0;
                 v_dw = pair.1;
