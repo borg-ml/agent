@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.14)
+## Unreleased (since 0.26.0)
+
+## 0.26.0 (2026-12-13)
 
 - Switching to subagent threads from the subagent menu is much faster (12x-42x
   faster team-roster loading, 5x-9x faster daemon snapshot streaming, and up to
