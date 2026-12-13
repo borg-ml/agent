@@ -564,7 +564,7 @@ pub struct HttpRequest {
 
 impl HttpRequest {
     // Header value by case-insensitive name.
-    pub fn header<a>(&a self, name: &[u8]) -> (&a string)? {
+    pub fn header(&self, name: &[u8]) -> (&string)? {
         for h in &self.headers {
             if same_ascii_ci(&h.name, name) {
                 return Some(&h.value);

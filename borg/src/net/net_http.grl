@@ -58,7 +58,7 @@ fn is_ows(c: u8) -> bool {
     (c == b' ') || (c == b'\t')
 }
 
-fn trim_ows<a>(s: &a [u8]) -> &a [u8] {
+fn trim_ows(s: &[u8]) -> &[u8] {
     mut lo: u64 = 0;
     mut hi := s.len();
     while (lo < hi) && is_ows(s[lo]) {

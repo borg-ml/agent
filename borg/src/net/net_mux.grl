@@ -123,7 +123,7 @@ fn check_frame(lane: u64, kind: u64, flags: u64, len: u64) -> MuxError!() {
 
 // Splits a blob into pieces that, with `overhead` bytes of per-chunk message framing, each fit
 // one L3 frame. An empty blob yields no pieces.
-pub fn bulk_chunks<a>(blob: &a [u8], overhead: u64) -> (&a [u8])[] {
+pub fn bulk_chunks(blob: &[u8], overhead: u64) -> (&[u8])[] {
     mut out := (&a [u8])[];
     if overhead >= borg_proto::BULK_MAX_PAYLOAD {
         return out;

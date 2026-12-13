@@ -826,7 +826,7 @@ fn strategy_of(v: &json::Value) -> u64? {
 }
 
 // A login's quota: the account object itself, or its nested `usage` object.
-fn usage_of<a>(acct: &a json::Value) -> &a json::Value {
+fn usage_of(acct: &json::Value) -> &json::Value {
     match acct.get("usage") {
         Some(u) => {
             if u.as_object().is_some() {
