@@ -557,12 +557,6 @@ impl CodeWorker {
         if self.running { self.proc.stderr_fd.wrap_i32() } else { -1 }
     }
 
-    // Starts a cell evaluation without blocking; drive it with `poll_eval`.
-    pub fn begin_eval(&mut self, code: &[u8], timeout_ms: u64) -> EvalRun {
-        rt := self.config.runtime.text();
-        self.begin_eval_as(rt.bytes(), code, timeout_ms)
-    }
-
     // `begin_eval` for an explicit `runtime_exec` runtime ("python", "javascript", "typescript").
     pub fn begin_eval_as(&mut self, runtime: &[u8], code: &[u8], timeout_ms: u64) -> EvalRun {
         mut out := blank_outcome();
@@ -1340,50 +1334,6 @@ fn with_say_field(schema_json: &[u8]) -> string {
         root = replace_member(&root, b"properties", json::Value::Object(ms));
     }
     json::to_text(&root)
-}
-
-// v1 `add_action_metadata`: puts `action`, `blocking` and `async` first in a tool's input schema
-// and drops `action` from `required`. Use it on any other model-facing tool (e.g. `await_watchers`).
-fn add_action_metadata(schema_json: &[u8]) -> string {
-    root := parse_schema(schema_json);
-    mut ms := json::Member[
-        member("action", json::Value::Object(json::Member[
-            member("type", json::Value::Str("string".to_string())),
-            member("minLength", tool_builtins::jint(1)),
-            member("maxLength", tool_builtins::jint(64)),
-            member("description", json::Value::Str(ACTION_FIELD.to_string()))
-        ])),
-        member("blocking", json::Value::Object(json::Member[
-            member("type", json::Value::Str("boolean".to_string())),
-            member("description", json::Value::Str(BLOCKING_FIELD.to_string()))
-        ])),
-        member("async", json::Value::Object(json::Member[
-            member("type", json::Value::Str("boolean".to_string())),
-            member("description", json::Value::Str(ASYNC_FIELD.to_string()))
-        ]))
-    ];
-    if let Some(props) = root.get(b"properties") {
-        if let Some(existing) = props.as_object() {
-            for m in existing {
-                if (m.key != "action") && (m.key != "blocking") && (m.key != "async") {
-                    ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
-                }
-            }
-        }
-    }
-    mut out := replace_member(&root, b"properties", json::Value::Object(ms));
-    if let Some(req) = root.get(b"required") {
-        mut kept := json::Value[];
-        if let Some(items) = req.as_array() {
-            for r in items {
-                if (r.as_str() ?? &"".to_string()) != "action" {
-                    kept.push(clone_value(r));
-                }
-            }
-        }
-        out = replace_member(&out, b"required", json::Value::Array(kept));
-    }
-    json::to_text(&out)
 }
 
 fn parse_schema(text: &[u8]) -> json::Value {

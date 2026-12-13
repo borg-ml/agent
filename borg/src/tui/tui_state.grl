@@ -303,22 +303,6 @@ impl ComposerState {
         return i;
     }
 
-    pub fn move_word_left(&mut self) -> bool {
-        to := self.word_left_boundary(self.cursor);
-        changed := to != self.cursor;
-        self.cursor = to;
-        self.preferred_column = None;
-        return changed;
-    }
-
-    pub fn move_word_right(&mut self) -> bool {
-        to := self.word_right_boundary(self.cursor);
-        changed := to != self.cursor;
-        self.cursor = to;
-        self.preferred_column = None;
-        return changed;
-    }
-
     // Shifts markers at or after `at` by an insertion of `n` bytes.
     fn shift_markers(&mut self, at: u64, n: u64) {
         for i in self.markers.len() {

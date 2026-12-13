@@ -2368,7 +2368,7 @@ fn pending_input_title(count: u64, expanded: bool, panel_w: u64) -> u8[] {
     return short;
 }
 
-fn compute_layout_cached(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) -> Layout {
+fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) -> Layout {
     c := cols.u64();
     r := rows.u64();
     margin := m.settings.values.horizontal_margin.min(c / 8);
@@ -2395,65 +2395,6 @@ fn compute_layout_cached(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut 
         };
     }
     content := composer_content_lines_cached(m, &s.composer.text, s.composer.cursor, composer_text_w(w), max_lines);
-    ch := (content + 2).min(sub(r, footer_h + 3).max(1));
-    footer_y := sub(r, footer_h);
-    composer_y := sub(footer_y, ch);
-    status_y := sub(composer_y, 1);
-    find_h: u64 = if m.find.is_some() { 1 } else { 0 };
-    avail_above := sub(status_y, find_h);
-    raw_ph := pending_input_height(&m.pending_prompts, w, m.pending_expanded);
-    ph := if (raw_ph > 0) && (avail_above > 1) { raw_ph.min(sub(avail_above, 1)) } else { 0 };
-    pending_y := sub(avail_above, ph);
-    transcript_h := if ph > 0 { pending_y } else if status_y >= 2 { status_y - 1 } else { status_y };
-    tw := if m.overflows && (w > 4) { w - 2 } else { w };
-    return Layout {
-        cols: cols, rows: rows, launch: false, x0: x0.u16(), w: w.u16(),
-        transcript_y: 0, transcript_h: transcript_h.u16(), text_w: tw.u16(),
-        pending_y: pending_y.u16(), pending_h: ph.u16(),
-        status_y: status_y.u16(), composer_x: x0.u16(), composer_w: w.u16(), composer_y: composer_y.u16(), composer_h: ch.u16(),
-        footer_y: footer_y.u16(), footer_h: footer_h.u16(), hero_y: 0, controls_y: 0
-    };
-}
-
-fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) -> Layout {
-    v := &m.settings.values;
-    c := cols.u64();
-    r := rows.u64();
-    margin := v.horizontal_margin.min(c / 8);
-    w := sub(c, margin * 2).max(1);
-    x0 := (c - w.min(c)) / 2;
-    max_lines := v.composer_max_height.max(1);
-    footer_h: u64 = if v.show_footer && (r > 4) { 1 } else { 0 };
-    launch := (m.items.len() == 0) && !m.focused_subagent && (m.pending_prompts.len() == 0);
-    if launch {
-        lw := tui_chrome::responsive_launch_width(w.u16()).u64().min(w);
-        content: u64 = if s.composer.text.len() == 0 {
-            1
-        } else {
-            cl := composer_layout(&s.composer.text, s.composer.cursor, launch_text_w(lw));
-            cl.lines.len().max(cl.cursor_row + 1).max(1).min(max_lines)
-        };
-        controls_h: u64 = 1;
-        ch := (content + 1).min(sub(r, 7 + controls_h).max(1));
-        area_h := sub(r, footer_h);
-        launch_h := (ch + 9 + controls_h).min(area_h);
-        ly := sub(area_h, launch_h) / 2;
-        lx := x0 + sub(w, lw) / 2;
-        return Layout {
-            cols: cols, rows: rows, launch: true, x0: x0.u16(), w: w.u16(),
-            transcript_y: 0, transcript_h: 0, text_w: w.u16(),
-            pending_y: area_h.u16(), pending_h: 0,
-            status_y: area_h.u16(), composer_x: lx.u16(), composer_w: lw.u16(), composer_y: (ly + 7).u16(), composer_h: ch.u16(),
-            footer_y: sub(r, footer_h).u16(), footer_h: footer_h.u16(), hero_y: ly.u16(), controls_y: (ly + 7 + ch + 1).u16()
-        };
-    }
-    content: u64 = if s.composer.text.len() == 0 {
-        1
-    } else {
-        cl := composer_layout(&s.composer.text, s.composer.cursor, composer_text_w(w));
-        cl.lines.len().max(cl.cursor_row + 1).max(1).min(max_lines)
-    };
-    // Status row, blank row and at least one transcript row stay above the composer.
     ch := (content + 2).min(sub(r, footer_h + 3).max(1));
     footer_y := sub(r, footer_h);
     composer_y := sub(footer_y, ch);
@@ -4509,7 +4450,7 @@ fn tooltip_clear_regions(r: tui_state::Rect, lay: Layout) -> u8 {
 }
 
 pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut Model) -> u8 {
-    lay := compute_layout_cached(grid.cols(), grid.rows(), s, m);
+    lay := compute_layout(grid.cols(), grid.rows(), s, m);
     if lay != m.layout {
         m.layout = lay;
         s.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
