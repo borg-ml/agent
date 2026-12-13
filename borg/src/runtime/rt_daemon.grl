@@ -5750,13 +5750,7 @@ impl Daemon {
                     }
                 }
             }
-            prov := self.sessions[si].provider.bytes().text();
-            model := self.sessions[si].model.bytes().text();
-            self.store.set_session_model(&sid, &prov, &model) ?? 0;
-            self.sessions[si].baseline_effort = "".to_string();
-            self.sessions[si].cache.frozen_prefix_key = "".to_string();
-            self.cancel_warm(si);
-            self.sessions[si].acp_model = "".to_string();
+            self.reset_session_route(si);
         }
         if m.has_effort() {
             self.sessions[si].effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), m.effort_bytes());
@@ -8889,13 +8883,7 @@ impl Daemon {
                 self.sessions[si].effort = ce.bytes().text();
                 self.sessions[si].turn.effort = ce;
             }
-            sid := self.sessions[si].sid;
-            sprov := self.sessions[si].provider.bytes().text();
-            self.store.set_session_model(&sid, &sprov, &model) ?? 0;
-            self.sessions[si].baseline_effort = "".to_string();
-            self.sessions[si].cache.frozen_prefix_key = "".to_string();
-            self.cancel_warm(si);
-            self.sessions[si].acp_model = "".to_string();
+            self.reset_session_route(si);
             self.broadcast_summary(si);
             self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{old} failed ({why.text()}); continuing this turn on {model}".bytes(), b"model_fallback");
             // The parent chose this child's model, so it hears about the switch too.
@@ -13103,14 +13091,7 @@ impl Daemon {
             }
             self.sessions[ti].provider = prov.text();
             self.sessions[ti].model = mdl.text();
-            sid := self.sessions[ti].sid;
-            prov_s := self.sessions[ti].provider.bytes().text();
-            mdl_s := self.sessions[ti].model.bytes().text();
-            self.store.set_session_model(&sid, &prov_s, &mdl_s) ?? 0;
-            self.sessions[ti].baseline_effort = "".to_string();
-            self.sessions[ti].cache.frozen_prefix_key = "".to_string();
-            self.cancel_warm(ti);
-            self.sessions[ti].acp_model = "".to_string();
+            self.reset_session_route(ti);
             changed_route = true;
         }
         cur_prov := self.sessions[ti].provider.bytes().copy();
@@ -16862,21 +16843,31 @@ impl Daemon {
         self.cfg.model = value.trim().text();
         if let Some(x) = si {
             self.sessions[x].model = value.trim().text();
-            sid := self.sessions[x].sid;
-            prov := self.sessions[x].provider.bytes().text();
-            model := self.sessions[x].model.bytes().text();
-            self.store.set_session_model(&sid, &prov, &model) ?? 0;
-            self.sessions[x].baseline_effort = "".to_string();
-            clamped := self.clamp_model_effort(prov.bytes(), model.bytes(), self.sessions[x].effort.bytes());
-            if clamped != self.sessions[x].effort {
-                self.sessions[x].effort = clamped;
-                self.save_session_prefs(x);
-            }
-            self.sessions[x].cache.frozen_prefix_key = "".to_string();
-            self.cancel_warm(x);
-            self.sessions[x].acp_model = "".to_string();
-            self.broadcast_summary(x);
+            self.session_route_changed(x);
         }
+    }
+
+    // Persists session `x`'s provider and model and drops state tied to its previous route.
+    fn reset_session_route(&mut self, x: u64) {
+        sid := self.sessions[x].sid;
+        prov := self.sessions[x].provider.bytes().text();
+        model := self.sessions[x].model.bytes().text();
+        self.store.set_session_model(&sid, &prov, &model) ?? 0;
+        self.sessions[x].baseline_effort = "".to_string();
+        self.sessions[x].cache.frozen_prefix_key = "".to_string();
+        self.cancel_warm(x);
+        self.sessions[x].acp_model = "".to_string();
+    }
+
+    // A settings change of session `x`'s route: the effort is clamped to what the new model offers.
+    fn session_route_changed(&mut self, x: u64) {
+        self.reset_session_route(x);
+        clamped := self.clamp_model_effort(self.sessions[x].provider.bytes(), self.sessions[x].model.bytes(), self.sessions[x].effort.bytes());
+        if clamped != self.sessions[x].effort {
+            self.sessions[x].effort = clamped;
+            self.save_session_prefs(x);
+        }
+        self.broadcast_summary(x);
     }
 
     // A settings write's effect on the running daemon and the session it names.
@@ -16904,20 +16895,7 @@ impl Daemon {
                         self.sessions[x].provider = inferred;
                     }
                 }
-                sid := self.sessions[x].sid;
-                prov := self.sessions[x].provider.bytes().text();
-                model := self.sessions[x].model.bytes().text();
-                self.store.set_session_model(&sid, &prov, &model) ?? 0;
-                self.sessions[x].baseline_effort = "".to_string();
-                clamped := self.clamp_model_effort(prov.bytes(), model.bytes(), self.sessions[x].effort.bytes());
-                if clamped != self.sessions[x].effort {
-                    self.sessions[x].effort = clamped;
-                    self.save_session_prefs(x);
-                }
-                self.sessions[x].cache.frozen_prefix_key = "".to_string();
-                self.cancel_warm(x);
-                self.sessions[x].acp_model = "".to_string();
-                self.broadcast_summary(x);
+                self.session_route_changed(x);
             }
             return;
         }
