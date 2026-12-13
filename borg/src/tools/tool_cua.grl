@@ -550,10 +550,10 @@ pub fn spawn_process(spec: &SpawnSpec) -> CuaError!ffi_sys::BorgProc {
     mut env_ptrs := u8[];
     unsafe {
         for b in &keep {
-            push_addr(&mut argv_ptrs, (&b[0]).ptr().addr() & 9223372036854775807);
+            push_addr(&mut argv_ptrs, (&b[0]).ptr().addr());
         }
         for b in &env_keep {
-            push_addr(&mut env_ptrs, (&b[0]).ptr().addr() & 9223372036854775807);
+            push_addr(&mut env_ptrs, (&b[0]).ptr().addr());
         }
     }
     push_addr(&mut argv_ptrs, 0);
