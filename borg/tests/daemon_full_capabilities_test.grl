@@ -977,6 +977,93 @@ fn test_background_waits(t: &mut Tally) {
     rm_rf(root.bytes());
 }
 
+// A provider for the wait tests: children whose prompt says ROLE_QUICK answer at once, ROLE_SLOW
+// children run `sleep 3` first, and after ROLE_PARENT_GO the parent runs one runtime_exec per step
+// (argv[1], JSON code strings) and logs each result as "<step>\t<json>" to argv[2].
+fn wait_provider_script() -> &'static str {
+    "import json, sys, threading, http.server\nSTEPS, LOG = json.loads(sys.argv[1]), sys.argv[2]\ndef text_of(c):\n    return c if isinstance(c, str) else \"\".join(b.get(\"text\", \"\") for b in c or [] if isinstance(b, dict) and b.get(\"type\") == \"text\")\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = \"HTTP/1.1\"\n    def log_message(self, *a):\n        pass\n    def do_POST(self):\n        n = int(self.headers.get(\"content-length\") or 0)\n        msgs = json.loads(self.rfile.read(n) or b\"{}\").get(\"messages\") or []\n        said = [text_of(m.get(\"content\")) if m.get(\"role\") == \"user\" else \"\" for m in msgs]\n        go = [i for i, s in enumerate(said) if \"ROLE_PARENT_GO\" in s]\n        results = [b for m in msgs[go[-1] if go else 0:] if isinstance(m.get(\"content\"), list) for b in m[\"content\"] if isinstance(b, dict) and b.get(\"type\") == \"tool_result\"]\n        block = {\"type\": \"text\", \"text\": \"ack\"}\n        if go:\n            if results:\n                with open(LOG, \"a\") as f:\n                    f.write(\"%d\\t%s\\n\" % (len(results), json.dumps(results[-1].get(\"content\"))))\n            if len(results) < len(STEPS):\n                block = {\"type\": \"tool_use\", \"id\": \"toolu_step%d\" % len(results), \"name\": \"runtime_exec\", \"input\": {\"code\": STEPS[len(results)], \"timeout_ms\": 60000}}\n        elif any(\"ROLE_SLOW\" in s for s in said):\n            block = {\"type\": \"text\", \"text\": \"SLOW_RESULT\"} if results else {\"type\": \"tool_use\", \"id\": \"toolu_slow\", \"name\": \"exec\", \"input\": {\"cmd\": \"sleep 3\"}}\n        elif any(\"ROLE_QUICK\" in s for s in said):\n            block = {\"type\": \"text\", \"text\": \"quick-done\"}\n        out = []\n        def ev(name, data):\n            out.append(\"event: %s\\ndata: %s\\n\\n\" % (name, json.dumps(data)))\n        ev(\"message_start\", {\"type\": \"message_start\", \"message\": {\"id\": \"msg_w\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"mock-model\", \"content\": [], \"stop_reason\": None, \"stop_sequence\": None, \"usage\": {\"input_tokens\": 1, \"output_tokens\": 1}}})\n        if block[\"type\"] == \"text\":\n            ev(\"content_block_start\", {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"\"}})\n            ev(\"content_block_delta\", {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": block[\"text\"]}})\n        else:\n            ev(\"content_block_start\", {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"tool_use\", \"id\": block[\"id\"], \"name\": block[\"name\"], \"input\": {}}})\n            ev(\"content_block_delta\", {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": json.dumps(block[\"input\"])}})\n        ev(\"content_block_stop\", {\"type\": \"content_block_stop\", \"index\": 0})\n        ev(\"message_delta\", {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\" if block[\"type\"] == \"text\" else \"tool_use\", \"stop_sequence\": None}, \"usage\": {\"output_tokens\": 5}})\n        ev(\"message_stop\", {\"type\": \"message_stop\"})\n        data = \"\".join(out).encode()\n        self.send_response(200)\n        self.send_header(\"content-type\", \"text/event-stream\")\n        self.send_header(\"content-length\", str(len(data)))\n        self.send_header(\"connection\", \"close\")\n        self.end_headers()\n        self.wfile.write(data)\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nprint(json.dumps({\"url\": \"http://127.0.0.1:%d\" % srv.server_address[1]}), flush=True)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nsys.stdin.read()\n"
+}
+
+// A long-lived parent with already-reported children: wait_agent blocks until a running child
+// finishes and returns only that child's result; await_watchers wakes when a child's report
+// arrives; results already delivered are not reported again.
+fn test_wait_events(t: &mut Tally) {
+    root := tmp_root("waitev");
+    script := f"{root}/wait_provider.py";
+    log := f"{root}/results.log";
+    write_text(&script, wait_provider_script());
+    mut args := string[];
+    args.push("[\"borg.wait_agent(timeout_ms=20000)\", \"borg.spawn_agent(task_name='slow2', message='ROLE_SLOW again')\\nw = borg.exec('sleep 30', async_=True)\\nborg.await_watchers(watch_ids=[w['watch_id']], timeout_ms=25000)\", \"borg.wait_agent(timeout_ms=1500)\"]".to_string());
+    args.push(log.bytes().text());
+    (child, hello) := start_script(&script, &args);
+    mut prov := child;
+    mut cfg := daemon_cfg(&root, &prov_types::text_of(&hello, b"url"));
+    cfg.permission = .FullAccess;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    pi := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"waitev", b"claude", b"mock-model").expect("create_session succeeds");
+    for name in &["q1", "q2", "q3", "q4"] {
+        _ := d.spawn_agent(pi, name.bytes(), b"ROLE_QUICK report", b"", b"").expect("spawn_agent succeeds");
+    }
+    mut deadline := now() + 30000;
+    while (now() < deadline) && any_busy(&d) {
+        d.step(5);
+    }
+    _ := d.spawn_agent(pi, b"slow", b"ROLE_SLOW report", b"", b"").expect("spawn_agent succeeds");
+    d.submit_prompt(pi, b"ROLE_PARENT_GO", false);
+    deadline = now() + 90000;
+    while (now() < deadline) && any_busy(&d) {
+        d.step(5);
+    }
+    results := fs::read(log.bytes()) ?? u8[];
+    mut steps := u8[][];
+    for k in 3 {
+        mut found := u8[];
+        for l in results.split(b"\n") {
+            if (found.len() == 0) && l.starts_with(f"{k + 1}\t".bytes()) {
+                found = l.copy();
+            }
+        }
+        steps.push(found);
+    }
+    check(t, contains(&steps[0], b"SLOW_RESULT") && !contains(&steps[0], b"quick-done") && (num_after(&steps[0], b"waited_ms") >= 1000), f"waitev: wait_agent blocks for the running child and returns only its result ({steps[0].text()})");
+    check(t, contains(&steps[1], b"input_pending") && (num_after(&steps[1], b"waited_ms") < 20000), f"waitev: a child's report wakes await_watchers ({steps[1].text()})");
+    check(t, (steps[2].len() > 0) && !contains(&steps[2], b"quick-done") && !contains(&steps[2], b"SLOW_RESULT"), f"waitev: results already delivered are not reported again ({steps[2].text()})");
+    d.shutdown();
+    prov.close(2000);
+    rm_rf(root.bytes());
+}
+
+fn any_busy(d: &rt_daemon::Daemon) -> bool {
+    for k in d.session_count() {
+        if d.session_busy(k) {
+            return true;
+        }
+    }
+    false
+}
+
+// The first number after `key` in `hay`, past its JSON quoting (0 when absent).
+fn num_after(hay: &[u8], key: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    if key.len() > hay.len() {
+        return 0;
+    }
+    for i in hay.len() - key.len() + 1 {
+        if hay[i..i + key.len()] == key {
+            mut j := i + key.len();
+            while (j < hay.len()) && ((hay[j] < b'0') || (hay[j] > b'9')) {
+                j += 1;
+            }
+            while (j < hay.len()) && (hay[j] >= b'0') && (hay[j] <= b'9') {
+                n = n * 10 + (hay[j] - b'0').u64();
+                j += 1;
+            }
+            return n;
+        }
+    }
+    n
+}
+
 // `borg.image` hands the model pixels (never as base64 text) and auto-shows to the human on
 // top-level sessions (depth 0) while defaulting to private (`show=False`) in subagents (depth > 0).
 // `show_image` (both via Code Mode and direct tool call) displays to the human AND attaches pixels.
@@ -2356,6 +2443,7 @@ fn main() -> u64 {
     test_extensions(&mut t, &mock);
     test_codemode(&mut t, &mock);
     test_background_waits(&mut t);
+    test_wait_events(&mut t);
     test_cell_images(&mut t);
     test_team(&mut t, &mock);
     test_team_image_and_disk_full(&mut t, &mock);

@@ -2395,13 +2395,6 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     }
     check(t, order == "message[INTERIM_PROGRESS_ALPHA: starting scan.]tool;message[INTERIM_PROGRESS_BETA: checking second m]tool;message[FINAL_REPORT_HEAD:detail-line-0123456789]", f"sub_uncap: ACP pre-tool progress is a message block before its call ({order})");
 
-    // 1. wait_agent returns full >14 KB final reply without 4,000 B cap or interim progress glue.
-    (wa_ok, wa_out) := d.dispatch_tool(pi, b"wait_agent", b"{}");
-    check(t, wa_ok, "sub_uncap: wait_agent succeeded");
-    check(t, wa_out.len() > 14000, f"sub_uncap: wait_agent uncapped length ({wa_out.len()} B)");
-    check(t, contains(wa_out.bytes(), b"FINAL_REPORT_HEAD:") && contains(wa_out.bytes(), b":FINAL_TAIL_SENTINEL_9999"), "sub_uncap: wait_agent contains head and tail sentinel");
-    check(t, !contains(wa_out.bytes(), b"INTERIM_PROGRESS_ALPHA") && !contains(wa_out.bytes(), b"INTERIM_PROGRESS_BETA"), "sub_uncap: wait_agent last_text excludes interim ACP progress updates");
-
     // 2. inspect_agent returns full final_text (no 4,000 B cap) and full messages[i].text (no 2,000 B cap)
     //    with \n\n paragraph separation across ACP tool boundaries.
     (ia_ok, ia_out) := d.dispatch_tool(pi, b"inspect_agent", b"{\"target\":\"/root/worker-long\",\"limit\":20}");
@@ -2504,8 +2497,8 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     }
     check(t, spin_until_idle(&mut c, &mut d, c64_idx, 15000), "sub_uncap: >64K subagent completed");
     check(t, spin_until_idle(&mut c, &mut d, pi, 15000), "sub_uncap: parent settled after >64K subagent");
-    (wa64_ok, wa64_out) := d.dispatch_tool(pi, b"wait_agent", b"{}");
-    check(t, wa64_ok && (wa64_out.len() > 70000) && contains(wa64_out.bytes(), b":OVER_64K_TAIL_SENTINEL"), f"sub_uncap: wait_agent not clipped at 65,536 B ({wa64_out.len()} B)");
+    (la64_ok, la64_out) := d.dispatch_tool(pi, b"list_agents", b"{}");
+    check(t, la64_ok && (la64_out.len() > 70000) && contains(la64_out.bytes(), b":OVER_64K_TAIL_SENTINEL"), f"sub_uncap: list_agents not clipped at 65,536 B ({la64_out.len()} B)");
     (ia64_ok, ia64_out) := d.dispatch_tool(pi, b"inspect_agent", b"{\"target\":\"/root/worker-64k\",\"limit\":10}");
     check(t, ia64_ok && (ia64_out.len() > 70000) && contains(ia64_out.bytes(), b":OVER_64K_TAIL_SENTINEL"), f"sub_uncap: inspect_agent not clipped at 65,536 B ({ia64_out.len()} B)");
 

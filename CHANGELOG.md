@@ -5,6 +5,20 @@ Git comparison.
 
 ## Unreleased (since 0.26.1)
 
+- `wait_agent` waits for new events again. Before, it returned at once
+  whenever any subagent had finished since the parent's last `wait_agent`,
+  even when that result had already reached the parent as a team message.
+  A turn the parent interrupted itself, or a child left at an approval
+  prompt, had the same effect. A parent with many finished children could
+  never block. Each answer also repeated every child's old final message.
+  Now a wait returns only what changed since the parent last heard from its
+  children: new results in full, a line per running child, and a count of
+  the rest.
+- `await_watchers` inside `runtime_exec` returns `input_pending` when a
+  subagent's report, a team message or a user message arrives for the
+  waiting session. A parent blocked on a background job now hears from a
+  finished child at once, instead of when the job ends or times out.
+
 ## 0.26.1 (2026-12-13)
 
 - Fixed `borgd.exe` startup on Windows (`STATUS_ENTRYPOINT_NOT_FOUND` /

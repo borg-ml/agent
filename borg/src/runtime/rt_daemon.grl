@@ -1759,7 +1759,10 @@ struct Session {
     turn_state_inferred: bool,
     // Monotonic generation bumped when a child settles or asks approval (`wait_agent` dedupe).
     done_gen: u64,
+    // The `done_gen` the parent already has: from a wait report or the child's report message.
     wait_seen_gen: u64,
+    // The newest pending steer a wait already returned on, so it ends only one wait.
+    wait_input_seen: string,
     // Cumulative session token usage counters (persisted in session-prefs).
     usage_calls: u64,
     usage_input: u64,
@@ -2646,7 +2649,7 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "spawn_agent".to_string(), description: "Start a subagent session under this one with its own turn; optionally set provider, model, effort, speed (standard/fast/ultrafast), and an initial durable goal. Use wait_agent to collect results (and results also arrive as team messages).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"speed\":{\"type\":\"string\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]},\"goal\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "configure_agent".to_string(), description: "Change an agent's or subagent's provider, model, reasoning effort, and/or speed tier (standard/fast/ultrafast). Omit target (or pass 'self') for this session, or pass a subagent path, name, session id, 'root', or 'director'.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"speed\":{\"type\":\"string\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "scout".to_string(), description: "Start a read-only bounded exploration subagent that cannot edit files or delegate. Inherits parent settings. If [scout] differs, use confirm_route=parent to inherit. Only confirm the exact proposed route with explicit human approval.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"confirm_route\":{\"type\":\"string\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "wait_agent".to_string(), description: "Wait for active subagents to finish, fail, request approval, or send a wake message. Returns a status line per direct child plus finished children's output.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"timeout_ms\":{\"type\":\"integer\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "wait_agent".to_string(), description: "Wait for active subagents to finish, fail, request approval, or send a wake message; returns at once when such an event is already unreported. Returns each new event (a finished child's full output), a status line per running child, and a count of children already reported.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"timeout_ms\":{\"type\":\"integer\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "inspect_agent".to_string(), description: "Inspect a subagent's provider, model, status, detail, and recent transcript messages.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"include_tools\":{\"type\":\"boolean\"}},\"required\":[\"target\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_agents".to_string(), description: "List this team's agents with their paths, provider, model, status, phase, detail, and latest output.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path_prefix\":{\"type\":\"string\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "interrupt_agent".to_string(), description: "Cancel a subagent's running turn.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}".to_string() });
@@ -2661,7 +2664,7 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "update_plan".to_string(), description: "Replace the ordered plan; reuse item ids to keep items.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"blocked\",\"awaiting_review\",\"completed\"]}},\"required\":[\"content\",\"status\"]}},\"expected_revision\":{\"type\":\"integer\"}},\"required\":[\"plan\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers and running background jobs (py-N/js-N cells, sh-N commands).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "stop_watcher".to_string(), description: "Stop one watcher, or kill a background job by its watch_id (py-N, js-N, sh-N).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_id\":{\"type\":\"string\"}},\"required\":[\"watch_id\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "await_watchers".to_string(), description: "Inside runtime_exec, block until one of the named background jobs (py-N, js-N, sh-N) or watchers finishes, or timeout_ms passes (capped to the cell's remaining timeout minus 5 s); all running jobs when watch_ids is omitted. Returns status (finished or timeout) and each watcher's state and result.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_ms\":{\"type\":\"integer\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "await_watchers".to_string(), description: "Inside runtime_exec, block until one of the named background jobs (py-N, js-N, sh-N) or watchers finishes, or timeout_ms passes (capped to the cell's remaining timeout minus 5 s); all running jobs when watch_ids is omitted. Also returns when new input (a subagent's report, a team message or the user) reaches the blocked session. Returns status (finished, input_pending or timeout) and each watcher's state and result.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_ms\":{\"type\":\"integer\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_extensions".to_string(), description: "List extension packages, their tools and the skill catalog.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "reload_extensions".to_string(), description: "Rescan project and user extensions and skills.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t
@@ -3492,6 +3495,7 @@ impl Daemon {
             turn_state_inferred,
             done_gen: 0,
             wait_seen_gen: 0,
+            wait_input_seen: "".to_string(),
             usage_calls: u_calls,
             usage_input: u_in,
             usage_cached: u_cached,
@@ -11011,7 +11015,7 @@ impl Daemon {
             mut active_keys := string[];
             for ci in self.sessions.len() {
                 if (self.sessions[ci].parent.len() > 0) && (self.sessions[ci].parent == raw) {
-                    if (self.sessions[ci].done_gen > self.sessions[ci].wait_seen_gen) || (self.sessions[ci].approvals.len() > 0) {
+                    if self.sessions[ci].done_gen > self.sessions[ci].wait_seen_gen {
                         has_unseen = true;
                     }
                     if self.sessions[ci].turn.active && (self.sessions[ci].approvals.len() == 0) {
@@ -11033,7 +11037,7 @@ impl Daemon {
                 limit = room;
                 wait.limit_note = f"the cell's remaining timeout minus 5 s, {room} ms";
             }
-            if has_unseen || (wait.watch_ids.len() == 0) {
+            if has_unseen || (wait.watch_ids.len() == 0) || (wait.foreground && self.has_new_input(si)) {
                 wait.deadline_ms = now;
             } else {
                 wait.deadline_ms = now + limit;
@@ -11132,17 +11136,24 @@ impl Daemon {
         now := mono_ms();
         if self.sessions[si].cell_waits[wi].kind == "await_watchers" {
             (any_done, items) := self.watch_status(si, &self.sessions[si].cell_waits[wi].watch_ids);
-            if !any_done && (now < self.sessions[si].cell_waits[wi].deadline_ms) {
+            // A message for the blocked model (such as a subagent's report) ends the wait too.
+            input := !any_done && self.sessions[si].cell_waits[wi].foreground && self.has_new_input(si);
+            if !any_done && !input && (now < self.sessions[si].cell_waits[wi].deadline_ms) {
                 return None;
             }
             wt := self.sessions[si].cell_waits.remove(wi);
             self.sync_wait_state(si);
+            if input {
+                self.mark_input_seen(si);
+            }
             mut ms := json::Member[
-                jm("status", jstr(if any_done { b"finished" } else { b"timeout" })),
+                jm("status", jstr(if any_done { b"finished" } else if input { b"input_pending" } else { b"timeout" })),
                 jm("watchers", json::Value::Array(items)),
                 jm("waited_ms", jint(now - wt.started_ms))
             ];
-            if !any_done {
+            if input {
+                ms.push(jm("note", jstr(b"New input arrived (a team message or the user); it reaches you when this runtime_exec call returns. The jobs keep running.")));
+            } else if !any_done {
                 ms.push(jm("note", jstr(f"Nothing finished within {wt.limit_note}; the jobs keep running.".bytes())));
             }
             return Some(jobj(ms));
@@ -11153,7 +11164,7 @@ impl Daemon {
             mut any_active := false;
             for ci in self.sessions.len() {
                 if (self.sessions[ci].parent.len() > 0) && (self.sessions[ci].parent == raw) {
-                    if (self.sessions[ci].done_gen > self.sessions[ci].wait_seen_gen) || (self.sessions[ci].approvals.len() > 0) {
+                    if self.sessions[ci].done_gen > self.sessions[ci].wait_seen_gen {
                         settled = true;
                     }
                     if self.sessions[ci].turn.active && (self.sessions[ci].approvals.len() == 0) {
@@ -11161,7 +11172,7 @@ impl Daemon {
                     }
                 }
             }
-            if self.sessions[si].cell_waits[wi].foreground && (self.sessions[si].turn.pending_steers.len() > 0) {
+            if self.sessions[si].cell_waits[wi].foreground && self.has_new_input(si) {
                 settled = true;
             }
             timed_out := !settled && any_active && (now >= self.sessions[si].cell_waits[wi].deadline_ms);
@@ -12920,6 +12931,9 @@ impl Daemon {
         }
     }
 
+    // What changed for `si`'s direct children since it last heard of them: each child that finished,
+    // failed, was interrupted or asked for approval since then (with its final output), the children
+    // still running, and a count of the rest. Marks all of it, and pending input, as reported.
     fn build_wait_agent_report(&mut self, si: u64, timed_out: bool) -> string {
         raw := self.sessions[si].raw.copy();
         mut children := u64[];
@@ -12931,25 +12945,77 @@ impl Daemon {
         if children.len() == 0 {
             return "No direct subagents exist for this session.".to_string();
         }
-        mut out := if timed_out { "wait_agent timed out.\n".to_string() } else { "".to_string() };
+        input := self.has_new_input(si);
+        self.mark_input_seen(si);
+        mut news := "".to_string();
+        mut busy := "".to_string();
+        mut earlier := string[];
         for ci in children {
+            fresh := self.sessions[ci].done_gen > self.sessions[ci].wait_seen_gen;
             // Seen even if a follow-up has it running again: a stale finish must not settle every later wait.
             self.sessions[ci].wait_seen_gen = self.sessions[ci].done_gen;
             st := self.agent_status_name(ci);
+            if !fresh && (st != "running") && (st != "awaiting_approval") {
+                earlier.push(st);
+                continue;
+            }
             path := self.sessions[ci].agent.bytes().text();
             prov := self.sessions[ci].provider.bytes().text();
             mdl := self.sessions[ci].model.bytes().text();
-            out.append(&f"- {path} [{st}] ({prov}/{mdl})");
-            if self.sessions[ci].last_turn_detail.len() > 0 && ((st == "failed") || (st == "interrupted")) {
-                out.append(&f": {self.sessions[ci].last_turn_detail}");
+            mut line := f"- {path} [{st}] ({prov}/{mdl})";
+            if fresh && (self.sessions[ci].last_turn_detail.len() > 0) && ((st == "failed") || (st == "interrupted")) {
+                line.append(&f": {self.sessions[ci].last_turn_detail}");
             }
-            out.append("\n");
-            if (self.sessions[ci].last_text.len() > 0) && ((st == "completed") || (st == "failed")) {
-                out.append(&self.sessions[ci].last_text);
-                out.append("\n");
+            line.append("\n");
+            if fresh && (self.sessions[ci].last_text.len() > 0) && ((st == "completed") || (st == "failed")) {
+                line.append(&self.sessions[ci].last_text);
+                line.append("\n");
+            }
+            if fresh {
+                news.append(&line);
+            } else {
+                busy.append(&line);
             }
         }
+        mut out := if timed_out { "wait_agent timed out.\n".to_string() } else { "".to_string() };
+        if news.len() == 0 {
+            out.append("No subagent finished, failed or asked for approval since you last heard from it.\n");
+        }
+        out.append(&news);
+        out.append(&busy);
+        if earlier.len() > 0 {
+            mut parts := string[];
+            for name in &["completed", "failed", "interrupted", "idle"] {
+                mut n: u64 = 0;
+                for e in &earlier {
+                    if e == name {
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    parts.push(f"{n} {name}");
+                }
+            }
+            counts := parts.join(", ");
+            out.append(&f"Already reported: {counts} (list_agents or inspect_agent has their results).\n");
+        }
+        if input {
+            out.append("New input arrived (a team message or the user); it reaches you when this call returns.\n");
+        }
         out.bytes().trim().text()
+    }
+
+    // A pending steer (team message or the user) that no wait has returned on yet.
+    fn has_new_input(&self, si: u64) -> bool {
+        n := self.sessions[si].turn.pending_steers.len();
+        (n > 0) && (self.sessions[si].turn.pending_steers[n - 1].id != self.sessions[si].wait_input_seen)
+    }
+
+    fn mark_input_seen(&mut self, si: u64) {
+        n := self.sessions[si].turn.pending_steers.len();
+        if n > 0 {
+            self.sessions[si].wait_input_seen = self.sessions[si].turn.pending_steers[n - 1].id.bytes().text();
+        }
     }
 
     fn start_wait_agent_tool(&mut self, si: u64, c: &prov_types::ToolCall) {
@@ -12972,7 +13038,7 @@ impl Daemon {
             }
         }
         started := mono_ms();
-        if has_unseen || (active_sids.len() == 0) {
+        if has_unseen || (active_sids.len() == 0) || self.has_new_input(si) {
             report := self.build_wait_agent_report(si, false);
             done := make_tool_card(c.id.bytes(), b"wait_agent", borg_proto::TOOL_STATUS_SUCCEEDED, b"waiting for subagents", b"", report.bytes(), None, Some(0));
             bid := self.block_open(si, turn, done);
@@ -13015,13 +13081,19 @@ impl Daemon {
     }
 
     fn report_to_parent(&mut self, si: u64, state: u16, detail: &[u8]) {
+        // The parent stopped this turn itself: nothing to report, now or in its next wait_agent.
         if self.sessions[si].interrupted_by_parent {
             self.sessions[si].interrupted_by_parent = false;
+            self.sessions[si].wait_seen_gen = self.sessions[si].done_gen;
             return;
         }
         // Never wake or inject a team message into the parent thread when the user directly
         // cancelled this subagent (parent isn't waiting in wait_agent) or chatted with it directly.
-        if (state == borg_proto::TURN_STATE_CANCELLED) || self.sessions[si].turn.user_direct {
+        if self.sessions[si].turn.user_direct {
+            self.sessions[si].wait_seen_gen = self.sessions[si].done_gen;
+            return;
+        }
+        if state == borg_proto::TURN_STATE_CANCELLED {
             return;
         }
         parent := self.sessions[si].parent.copy();
@@ -13040,7 +13112,22 @@ impl Daemon {
         } else if (state != borg_proto::TURN_STATE_CANCELLED) && (detail.len() > 0) {
             body.append(f"\n{detail.text()}");
         }
-        self.team_send(si, pi, body.bytes(), true, true) ?? "".to_string();
+        match self.team_send(si, pi, body.bytes(), true, true) {
+            id: string => {
+                // The message delivers this result, so a later wait_agent must not report it again.
+                // A wait_agent the parent's code is blocked in still reports it, as its answer.
+                mut cell_waits := false;
+                for cw in &self.sessions[pi].cell_waits {
+                    if cw.kind == "wait_agent" {
+                        cell_waits = true;
+                    }
+                }
+                if !cell_waits {
+                    self.sessions[si].wait_seen_gen = self.sessions[si].done_gen;
+                }
+            },
+            e: DaemonError => {}
+        }
     }
 
     // Journals a team message; `wake` starts the recipient's turn when idle and otherwise
