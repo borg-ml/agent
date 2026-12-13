@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.26.0)
 
+- Fixed `borgd.exe` startup on Windows (`STATUS_ENTRYPOINT_NOT_FOUND` /
+  `0xC0000139`): gated the POSIX `getrlimit`/`setrlimit` imports and
+  `raise_soft_limit` helper in `borgd_main.grl` to non-Windows targets so the
+  Windows PE import table no longer references absent `c.dll` symbols. This
+  release publishes the 0.26 minor changes (macOS Intel tool/storage fixes,
+  SQLite WAL / cold-boot / subagent-switching speedups, and `/resume` subagent
+  filtering) across Linux, macOS, and Windows.
+
 ## 0.26.0 (2026-12-13)
 
 - Switching to subagent threads from the subagent menu is much faster (12x-42x
