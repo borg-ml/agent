@@ -106,7 +106,6 @@ fn field_text(b: &[1024]u8) -> string {
 // What dictation can use on this host.
 pub struct RuntimeProbe {
     pub model_id: string,
-    pub model_name: string,
     pub accel: string,
     pub model_installed: bool,
     pub runtime_installed: bool,
@@ -158,11 +157,9 @@ fn audio_backend() -> (string, bool) {
 fn probe_from(rc: i32, rt: ffi_media::BorgDictRuntime) -> RuntimeProbe {
     (backend, available) := audio_backend();
     mut model_id := u8[];
-    mut model_name := u8[];
     mut accel := u8[];
     unsafe {
         model_id = ffi_media::borg_dict_model_id(rt.model).to_bytes();
-        model_name = ffi_media::borg_dict_model_name(rt.model).to_bytes();
         accel = ffi_media::borg_dict_accel_id(rt.accel).to_bytes();
     }
     mut error := "".to_string();
@@ -171,7 +168,6 @@ fn probe_from(rc: i32, rt: ffi_media::BorgDictRuntime) -> RuntimeProbe {
     }
     RuntimeProbe {
         model_id: model_id.text(),
-        model_name: model_name.text(),
         accel: accel.text(),
         model_installed: (rc == ffi_media::BORG_OK) && (rt.model_installed != 0),
         runtime_installed: (rc == ffi_media::BORG_OK) && (rt.runtime_installed != 0),

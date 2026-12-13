@@ -208,9 +208,7 @@ struct PushSlot {
 }
 
 pub struct RelayStats {
-    pub forwarded_frames: u64,
-    pub rejected: u64,
-    pub pushes: u64
+    pub forwarded_frames: u64
 }
 
 pub struct RelayServer {
@@ -415,7 +413,7 @@ impl RelayServer {
         }
         apns := net_push::ApnsSigner::new(copy_apns(&cfg.apns));
         fcm := net_push::FcmClient::new(copy_fcm(&cfg.fcm));
-        return RelayServer { listener: listener, tls_ctx: tls_ctx, cert_pem: cert_pem, cfg: cfg, hosts: HostRec[], conns: RConn[], pushes: PushSlot[], jti: jti.val, next_id: 1, next_chan: 1, now: net_tunnel::now_ms(), apns: apns, fcm: fcm, stats: RelayStats { forwarded_frames: 0, rejected: 0, pushes: 0 } };
+        return RelayServer { listener: listener, tls_ctx: tls_ctx, cert_pem: cert_pem, cfg: cfg, hosts: HostRec[], conns: RConn[], pushes: PushSlot[], jti: jti.val, next_id: 1, next_chan: 1, now: net_tunnel::now_ms(), apns: apns, fcm: fcm, stats: RelayStats { forwarded_frames: 0 } };
     }
 
     pub fn port(&self) -> u64 {
@@ -467,7 +465,6 @@ impl RelayServer {
     }
 
     fn reject(&mut self, i: u64, status: u64, what: &[u8]) {
-        self.stats.rejected += 1;
         self.conns[i].conn.send(error_body(status, what)[..]);
         self.conns[i].closing = true;
     }
@@ -533,7 +530,6 @@ impl RelayServer {
             mut t := tcp;
             if self.conns.len() >= self.cfg.max_conns {
                 t.close();
-                self.stats.rejected += 1;
                 continue;
             }
             mut s := net_tunnel::TlsStream::plain(t);
@@ -1022,7 +1018,6 @@ impl RelayServer {
             if slot.job.provider == .Fcm {
                 self.fcm.adopt(&slot.job);
             }
-            self.stats.pushes += 1;
             mut resp := u8[];
             if slot.job.ok {
                 resp = json_response(200, b"OK", f"{{\"ok\":true,\"sent\":true,\"status\":{slot.job.status}}}".bytes());

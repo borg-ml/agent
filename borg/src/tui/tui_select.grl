@@ -1265,8 +1265,7 @@ pub fn format_copy_notice(copied: &[u8]) -> u8[] {
 // A selection in the composer text, as byte offsets; empty when anchor == focus.
 pub struct ComposerSelection {
     pub anchor: u64,
-    pub focus: u64,
-    pub dragging: bool
+    pub focus: u64
 }
 
 fn char_floor(text: &[u8], pos: u64) -> u64 {
@@ -1279,7 +1278,7 @@ fn char_floor(text: &[u8], pos: u64) -> u64 {
 
 impl ComposerSelection {
     pub fn new() -> ComposerSelection {
-        return ComposerSelection { anchor: 0, focus: 0, dragging: false };
+        return ComposerSelection { anchor: 0, focus: 0 };
     }
     pub fn has_selection(&self) -> bool {
         return self.anchor != self.focus;
@@ -1302,7 +1301,6 @@ impl ComposerSelection {
     }
     pub fn clear(&mut self) {
         self.anchor = self.focus;
-        self.dragging = false;
     }
 }
 

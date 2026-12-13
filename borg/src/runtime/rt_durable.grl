@@ -226,7 +226,6 @@ pub struct SessionInfo {
     pub phase: string,
     pub head_seq: Seq,
     pub catalog_seq: u64,
-    pub snapshot_seq: Seq,
     pub title: string,
     pub title_frozen: bool,
     pub created_ms: i64,
@@ -292,7 +291,6 @@ pub struct SearchHit {
     pub session: SessionId,
     pub seq: Seq,
     pub kind: u32,
-    pub rank: f64,
     pub snippet: string
 }
 
@@ -339,7 +337,7 @@ fn parse_session_record(rec: &[u8]) -> BorgError!SessionInfo {
     phase := c.str();
     head := c.uint(8);
     catalog := c.uint(8);
-    snap := c.uint(8);
+    c.uint(8); // snapshot seq
     title := c.str();
     frozen := c.uint(1);
     created := c.uint(8).wrap_i64();
@@ -363,7 +361,6 @@ fn parse_session_record(rec: &[u8]) -> BorgError!SessionInfo {
         phase: phase,
         head_seq: Seq(head),
         catalog_seq: catalog,
-        snapshot_seq: Seq(snap),
         title: title,
         title_frozen: frozen != 0,
         created_ms: created,
@@ -413,7 +410,7 @@ fn parse_hit(rec: &[u8]) -> BorgError!SearchHit {
     sid := c.blob();
     seq := c.uint(8);
     kind := c.uint(4).wrap_u32();
-    rank := f64::from_bits(c.uint(8));
+    c.uint(8); // rank
     snippet := c.str();
     if !c.done() {
         return corrupt("SEARCH");
@@ -422,7 +419,6 @@ fn parse_hit(rec: &[u8]) -> BorgError!SearchHit {
         session: parse_session(&sid)?,
         seq: Seq(seq),
         kind: kind,
-        rank: rank,
         snippet: snippet,
     }
 }
@@ -1432,7 +1428,6 @@ pub struct EffectHandle {
     pub session: SessionId,
     pub turn: TurnId,
     pub tool_name: string,
-    pub replay_class: ReplayClass,
     pub state: EffectState,
     // The intent was already journaled under this effect id (an idempotent re-log).
     pub duplicate: bool,
@@ -1503,7 +1498,6 @@ pub fn effect_log_intent(
         session: SessionId { uuid: session.uuid },
         turn: turn,
         tool_name: tool_name.to_string(),
-        replay_class: replay_class,
         state: EffectState::IntentLogged(
             EffectKey { seq: Seq(res.seq), idempotent: replay_class.idempotent() }
         ),
@@ -1710,7 +1704,6 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
             session: parse_session(&sid)?,
             turn: parse_turn(&turn) ?? return corrupt("EFFECT turn id"),
             tool_name: tool,
-            replay_class: replay,
             state: fsm,
             duplicate: false,
             child: recorded,

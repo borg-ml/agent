@@ -1297,7 +1297,6 @@ struct CacheState {
     last_provider_ok_ms: u64,
     last_user_activity_ms: u64,
     warm_stream: prov_router::TurnStream[],
-    warm_count: u64,
     warm_inhibited: bool,
     usage_warm_refreshes: u64,
     idle_compacted_gen: u64
@@ -1316,7 +1315,6 @@ fn empty_cache_state() -> CacheState {
         last_provider_ok_ms: 0,
         last_user_activity_ms: 0,
         warm_stream: prov_router::TurnStream[],
-        warm_count: 0,
         warm_inhibited: false,
         usage_warm_refreshes: 0,
         idle_compacted_gen: 0
@@ -1383,7 +1381,6 @@ struct Turn {
     // Image blocks that go with this step's tool results (pixels a cell inspected with borg.image).
     result_images: rt_context::ContextPart[],
     call_index: u64,
-    tool_use: bool,
     saw_done: bool,
     // HTTP keepalives and usage reports are not model output.
     last_stream_output_ms: u64,
@@ -1478,7 +1475,6 @@ fn idle_turn() -> Turn {
         results: ToolResult[],
         result_images: rt_context::ContextPart[],
         call_index: 0,
-        tool_use: false,
         saw_done: false,
         last_stream_output_ms: 0,
         stream_wait_since_ms: 0,
@@ -3388,7 +3384,6 @@ impl Daemon {
                         phase: "idle".to_string(),
                         head_seq: Seq(0),
                         catalog_seq: 0,
-                        snapshot_seq: Seq(0),
                         title: if title.len() > 0 { title.text() } else { "".to_string() },
                         title_frozen: title.len() > 0,
                         created_ms: now,
@@ -3408,7 +3403,6 @@ impl Daemon {
                 phase: "idle".to_string(),
                 head_seq: Seq(0),
                 catalog_seq: 0,
-                snapshot_seq: Seq(0),
                 title: if title.len() > 0 { title.text() } else { "".to_string() },
                 title_frozen: title.len() > 0,
                 created_ms: now,
@@ -8247,7 +8241,6 @@ impl Daemon {
                 self.sessions[si].turn.saw_done = true;
                 if stop != .Cancelled {
                     self.sessions[si].cache.last_provider_ok_ms = mono_ms();
-                    self.sessions[si].cache.warm_count = 0;
                 }
                 use_tools := (stop == .ToolUse) && (self.sessions[si].turn.calls.len() > 0) && !self.is_acp(si);
                 self.finish_step(si, use_tools, stop == .Cancelled);
@@ -18090,7 +18083,6 @@ impl Daemon {
                 } else if done || ws.finished() {
                     ws.close();
                     self.sessions[si].cache.last_provider_ok_ms = now;
-                    self.sessions[si].cache.warm_count += 1;
                     self.sessions[si].cache.usage_warm_refreshes += 1;
                     self.save_session_prefs(si);
                 } else {

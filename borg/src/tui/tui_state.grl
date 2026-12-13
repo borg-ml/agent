@@ -85,7 +85,6 @@ pub struct ComposerState {
     pub next_image: u32,
     pub next_paste: u32,
     // The dictation button pulses while recording (30 fps only then).
-    pub dictation_pulse: bool,
     // Preferred visual column while moving vertically across lines.
     pub preferred_column: u64?,
     // Checkpointed undo/redo of the text and its tokens.
@@ -132,7 +131,6 @@ impl ComposerState {
             attachments: Attachment[],
             next_image: 1,
             next_paste: 1,
-            dictation_pulse: false,
             preferred_column: None,
             undo: ComposerUndo::new()
         };

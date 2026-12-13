@@ -3929,13 +3929,13 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     a.model.settings.values.effort = "high".bytes().copy();
     a.model.settings.values.fast = false;
     a.model.team.push(tui_widgets::TeamRow {
-        id: root_sid.copy(), parent_id: u8[], name: "/root".bytes().copy(),
+        id: root_sid.copy(), name: "/root".bytes().copy(),
         model: "claude-opus-5-5".bytes().copy(), effort: "high".bytes().copy(),
         fast: false, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().copy(),
         usage: u8[], is_root: true, is_director: true, waiting: false
     });
     a.model.team.push(tui_widgets::TeamRow {
-        id: child_sid.copy(), parent_id: root_sid.copy(), name: "/root/worker".bytes().copy(),
+        id: child_sid.copy(), name: "/root/worker".bytes().copy(),
         model: "gemini-4-neon".bytes().copy(), effort: "medium".bytes().copy(),
         fast: true, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().copy(),
         usage: u8[], is_root: false, is_director: false, waiting: false

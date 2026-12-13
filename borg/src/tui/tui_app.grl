@@ -3328,15 +3328,10 @@ impl AppController {
                             if sid_bytes.len() != 16 {
                                 continue;
                             }
-                            pid_bytes := match parse_uuid(&text_of(a, "parent_id")) {
-                                Some(u) => u,
-                                None => u8[]
-                            };
                             st := (opt_u64(a, "state") ?? 0).u16();
                             ctx := opt_u64(a, "context_used") ?? 0;
                             self.model.team.push(tui_widgets::TeamRow {
                                 id: sid_bytes,
-                                parent_id: pid_bytes,
                                 name: text_of(a, "path"),
                                 model: text_of(a, "model"),
                                 effort: text_of(a, "effort"),
@@ -6024,7 +6019,6 @@ impl AppController {
             self.model.dictation = state;
             self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
         }
-        self.state.composer.dictation_pulse = state == .Recording;
     }
 
     fn dictation_rest(&self) -> tui_state::DictState {
@@ -7928,7 +7922,6 @@ impl AppController {
                     }
                 } else {
                     self.state.composer_sel.set_cursor_select(off, off);
-                    self.state.composer_sel.dragging = true;
                     self.gesture = .ComposerSelecting;
                 }
                 self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
@@ -8064,7 +8057,6 @@ impl AppController {
                 self.state.composer_sel.extend_to(off);
                 self.state.composer.cursor = off;
                 self.state.composer.preferred_column = None;
-                self.state.composer_sel.dragging = false;
                 if !self.state.composer_sel.has_selection() {
                     self.state.composer_sel.clear();
                 } else if self.model.settings.values.auto_copy {

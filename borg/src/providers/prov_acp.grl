@@ -202,8 +202,7 @@ pub struct ToolRow {
 
 pub struct PlanEntry {
     pub content: string,
-    pub status: string,
-    pub priority: string
+    pub status: string
 }
 
 pub struct PermissionRequest {
@@ -887,7 +886,6 @@ impl AcpClient {
                                 PlanEntry {
                                     content: prov_types::text_of(e, "content"),
                                     status: prov_types::text_of(e, "status"),
-                                    priority: prov_types::text_of(e, "priority"),
                                 }
                             );
                         }
