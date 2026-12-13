@@ -310,6 +310,37 @@ fn path_join(a: &[u8], b: &[u8]) -> u8[] {
     out
 }
 
+// The image parts of an ACP prompt. An agent without image support also gets each picture as a
+// temporary file, named in `text`.
+fn acp_image_parts(images: &prov_types::ContentPart[], image_support: bool, text: &mut string) -> prov_types::ContentPart[] {
+    mut parts := prov_types::ContentPart[];
+    for idx, im in images {
+        match im {
+            .Image(ip) => {
+                if !image_support {
+                    if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
+                        ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
+                        fpath := path_join(&borg_paths::runtime_dir(), f"borg-acp-image-{mono_ms()}-{idx}.{ext}".bytes()).text();
+                        wrote_tmp := match fs::write(fpath.bytes(), &raw_img) {
+                            e: fs::Error => false,
+                            _ => true
+                        };
+                        if wrote_tmp {
+                            text.append(&f"\n[Attached image saved at: {fpath}]");
+                        }
+                    }
+                }
+                parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
+                    media_type: ip.media_type.bytes().text(),
+                    data: ip.data.bytes().text()
+                }));
+            },
+            _ => {}
+        }
+    }
+    parts
+}
+
 fn env_or(name: &[u8]) -> u8[] {
     match env::var(name) {
         Some(v) => {
@@ -9844,15 +9875,7 @@ impl Daemon {
         ctx := match self.tool_context(si) {
             x: tool_builtins::ToolContext => x,
             e: tool_builtins::ToolError => {
-                err := e.show();
-                if handle.len() > 0 {
-                    rt_durable::effect_settle(&self.store, &mut handle[0], false, b"", b"{\"ok\":false}") ?? ();
-                }
-                done := make_tool_card(c.id.bytes(), b"exec", borg_proto::TOOL_STATUS_FAILED, summary.bytes(), inp.bytes(), err.bytes(), None, Some(0));
-                self.block_replace(si, block, done);
-                self.block_commit(si, block);
-                self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: err, is_error: true });
-                self.sessions[si].turn.call_index += 1;
+                self.fail_exec_start(si, c, block, summary.bytes(), inp.bytes(), &mut handle, e.show());
                 return;
             }
         };
@@ -9890,17 +9913,38 @@ impl Daemon {
                 self.sessions[si].turn.phase = PH_EXEC;
             },
             e: tool_builtins::ToolError => {
-                err := e.show();
-                if handle.len() > 0 {
-                    rt_durable::effect_settle(&self.store, &mut handle[0], false, b"", b"{\"ok\":false}") ?? ();
-                }
-                done := make_tool_card(c.id.bytes(), b"exec", borg_proto::TOOL_STATUS_FAILED, summary.bytes(), inp.bytes(), err.bytes(), None, Some(0));
-                self.block_replace(si, block, done);
-                self.block_commit(si, block);
-                self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: err, is_error: true });
-                self.sessions[si].turn.call_index += 1;
+                self.fail_exec_start(si, c, block, summary.bytes(), inp.bytes(), &mut handle, e.show());
             }
         }
+    }
+
+    // Ends an exec call that never started: settles its effect and fails its card and result.
+    fn fail_exec_start(&mut self, si: u64, c: &prov_types::ToolCall, block: u64, summary: &[u8], inp: &[u8], handle: &mut rt_durable::EffectHandle[], err: string) {
+        if handle.len() > 0 {
+            rt_durable::effect_settle(&self.store, &mut handle[0], false, b"", b"{\"ok\":false}") ?? ();
+        }
+        done := make_tool_card(c.id.bytes(), b"exec", borg_proto::TOOL_STATUS_FAILED, summary, inp, err.bytes(), None, Some(0));
+        self.block_replace(si, block, done);
+        self.block_commit(si, block);
+        self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: err, is_error: true });
+        self.sessions[si].turn.call_index += 1;
+    }
+
+    // Settles a finished shell's effect and replaces its running card with the outcome.
+    fn commit_shell_card(&mut self, si: u64, sh: &mut BgShell, ok: bool, dur: u64) {
+        if sh.handle.len() > 0 {
+            outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
+            rt_durable::effect_settle(&self.store, &mut sh.handle[0], ok, b"", outcome.bytes()) ?? ();
+        }
+        status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
+        ec: i32? = Some(sh.exit_code.wrap_i32());
+        sh_detail := trunc_text(unwrap_shell_cmd(sh.cmd.bytes()).bytes(), 240).text();
+        sh_out := shell_outcome(sh.cmd.bytes(), &sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out, sh.stdout_dropped > 0);
+        done_sum := with_outcome(sh_detail.bytes(), sh_out.bytes());
+        out_prev := format_shell_output_preview(&sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out);
+        done := make_tool_card(sh.call_id.bytes(), b"exec", status, done_sum.bytes(), sh.cmd.bytes(), out_prev.bytes(), opt_i32(&ec), Some(dur.wrap_u32()));
+        self.block_replace(si, sh.block_id, done);
+        self.block_commit(si, sh.block_id);
     }
 
     fn poll_shell(sh: &mut BgShell, reaping: &mut ReapingProc[]) -> bool {
@@ -9978,19 +10022,7 @@ impl Daemon {
         mut sh := self.sessions[si].turn.running_shell.remove(0);
         dur := (mono_ms() - sh.started_ms).min(4294967295);
         (ok, content) := Daemon::format_shell_result(&sh, dur);
-        if sh.handle.len() > 0 {
-            outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
-            rt_durable::effect_settle(&self.store, &mut sh.handle[0], ok, b"", outcome.bytes()) ?? ();
-        }
-        status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-        ec: i32? = Some(sh.exit_code.wrap_i32());
-        sh_detail := trunc_text(unwrap_shell_cmd(sh.cmd.bytes()).bytes(), 240).text();
-        sh_out := shell_outcome(sh.cmd.bytes(), &sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out, sh.stdout_dropped > 0);
-        done_sum := with_outcome(sh_detail.bytes(), sh_out.bytes());
-        out_prev := format_shell_output_preview(&sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out);
-        done := make_tool_card(sh.call_id.bytes(), b"exec", status, done_sum.bytes(), sh.cmd.bytes(), out_prev.bytes(), opt_i32(&ec), Some(dur.wrap_u32()));
-        self.block_replace(si, sh.block_id, done);
-        self.block_commit(si, sh.block_id);
+        self.commit_shell_card(si, &mut sh, ok, dur);
         self.sessions[si].turn.results.push(ToolResult {
             id: sh.call_id,
             content: rt_context::truncate_tool_output(&content, 65536).content,
@@ -10015,19 +10047,7 @@ impl Daemon {
                 mut sh := self.sessions[si].bg_shells.remove(k);
                 dur := (mono_ms() - sh.started_ms).min(4294967295);
                 ok := !sh.timed_out && (sh.exit_code == 0);
-                if sh.handle.len() > 0 {
-                    outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
-                    rt_durable::effect_settle(&self.store, &mut sh.handle[0], ok, b"", outcome.bytes()) ?? ();
-                }
-                status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-                ec: i32? = Some(sh.exit_code.wrap_i32());
-                sh_detail := trunc_text(unwrap_shell_cmd(sh.cmd.bytes()).bytes(), 240).text();
-                sh_out := shell_outcome(sh.cmd.bytes(), &sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out, sh.stdout_dropped > 0);
-                done_sum := with_outcome(sh_detail.bytes(), sh_out.bytes());
-                out_prev := format_shell_output_preview(&sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out);
-                done := make_tool_card(sh.call_id.bytes(), b"exec", status, done_sum.bytes(), sh.cmd.bytes(), out_prev.bytes(), opt_i32(&ec), Some(dur.wrap_u32()));
-                self.block_replace(si, sh.block_id, done);
-                self.block_commit(si, sh.block_id);
+                self.commit_shell_card(si, &mut sh, ok, dur);
                 self.record_bg_finished(si, sh.id.bytes(), jobj(json::Member[
                     jm("watch_id", jstr(sh.id.bytes())),
                     jm("kind", jstr(b"shell")),
@@ -14181,36 +14201,18 @@ impl Daemon {
                     match ev {
                         .SetupDone(m) => {
                             if (w.state == WARM_INIT) && (m == "initialize") {
-                                servers := prov_acp::McpServerSpec[];
-                                prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
-                                match w.proc.start_new_session(w.cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(w.cwd.bytes())).bytes()) {
-                                    e: prov_router::NetError => {
-                                        _ := e;
-                                        ok = false;
-                                        break;
-                                    },
-                                    _ => {
-                                        w.state = WARM_SESSION;
-                                        w.started_ms = mono_ms();
-                                    }
+                                cwd := w.cwd.bytes().text();
+                                if !self.warm_acp_new_session(&mut w, cwd) {
+                                    ok = false;
+                                    break;
                                 }
                             } else if (w.state == WARM_SESSION) && (m == "session/new") {
                                 if (w.pending_cwd.len() > 0) && (w.pending_cwd != w.cwd) {
                                     next_cwd := w.pending_cwd.bytes().text();
                                     w.pending_cwd = "".to_string();
-                                    servers := prov_acp::McpServerSpec[];
-                                    prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
-                                    match w.proc.start_new_session(next_cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(next_cwd.bytes())).bytes()) {
-                                        e: prov_router::NetError => {
-                                            _ := e;
-                                            ok = false;
-                                            break;
-                                        },
-                                        _ => {
-                                            w.cwd = next_cwd;
-                                            w.state = WARM_SESSION;
-                                            w.started_ms = mono_ms();
-                                        }
+                                    if !self.warm_acp_new_session(&mut w, next_cwd) {
+                                        ok = false;
+                                        break;
                                     }
                                 } else {
                                     // Pre-select the configured Gemini model+effort while idle so the first turn pays 0ms.
@@ -14246,19 +14248,9 @@ impl Daemon {
                                     next_cwd := w.pending_cwd.bytes().text();
                                     w.pending_cwd = "".to_string();
                                     w.acp_model = "".to_string();
-                                    servers := prov_acp::McpServerSpec[];
-                                    prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
-                                    match w.proc.start_new_session(next_cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(next_cwd.bytes())).bytes()) {
-                                        e: prov_router::NetError => {
-                                            _ := e;
-                                            ok = false;
-                                            break;
-                                        },
-                                        _ => {
-                                            w.cwd = next_cwd;
-                                            w.state = WARM_SESSION;
-                                            w.started_ms = mono_ms();
-                                        }
+                                    if !self.warm_acp_new_session(&mut w, next_cwd) {
+                                        ok = false;
+                                        break;
                                     }
                                 } else {
                                     w.state = WARM_READY;
@@ -14288,6 +14280,22 @@ impl Daemon {
                 self.close_acp_async(&mut w.proc);
             }
         }
+    }
+
+    // Opens a session in `cwd` on a warm agent; false when the agent is gone.
+    fn warm_acp_new_session(&self, w: &mut WarmAcp, cwd: string) -> bool {
+        servers := prov_acp::McpServerSpec[];
+        prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
+        match w.proc.start_new_session(cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(cwd.bytes())).bytes()) {
+            e: prov_router::NetError => {
+                return false;
+            },
+            _ => {}
+        }
+        w.cwd = cwd;
+        w.state = WARM_SESSION;
+        w.started_ms = mono_ms();
+        true
     }
 
     fn acp_borg_bin(&self) -> string {
@@ -14441,31 +14449,7 @@ impl Daemon {
         } else {
             text.text()
         };
-        mut parts := prov_types::ContentPart[];
-        for idx, im in images {
-            match im {
-                .Image(ip) => {
-                    if !proc.client.image_support {
-                        if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
-                            ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
-                            fpath := path_join(&borg_paths::runtime_dir(), f"borg-acp-image-{mono_ms()}-{idx}.{ext}".bytes()).text();
-                            wrote_tmp := match fs::write(fpath.bytes(), &raw_img) {
-                                e: fs::Error => false,
-                                _ => true
-                            };
-                            if wrote_tmp {
-                                steer_text.append(&f"\n[Attached image saved at: {fpath}]");
-                            }
-                        }
-                    }
-                    parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
-                        media_type: ip.media_type.bytes().text(),
-                        data: ip.data.bytes().text()
-                    }));
-                },
-                _ => {}
-            }
-        }
+        parts := acp_image_parts(images, proc.client.image_support, &mut steer_text);
         r := proc.send_steer_parts(steer_text.bytes(), &parts);
         match r {
             e: prov_router::NetError => {
@@ -14565,6 +14549,25 @@ impl Daemon {
         self.acp_dispatch_prompt(si)
     }
 
+    // Moves a turn past a best-effort setup step (dropping the old model, setting the mode or the
+    // model) that failed or timed out.
+    fn acp_skip_setup_step(&mut self, si: u64, st: u8) {
+        if st == ACP_STAGE_WAIT_OLD_MODEL {
+            self.sessions[si].acp_model = "".to_string();
+        }
+        res := if st == ACP_STAGE_WAIT_OLD_MODEL {
+            if self.sessions[si].turn.acp_need_new_session { self.acp_start_session(si) } else { self.acp_advance_after_session(si) }
+        } else if st == ACP_STAGE_MODE {
+            self.acp_advance_after_mode(si)
+        } else {
+            self.acp_dispatch_prompt(si)
+        };
+        match res {
+            e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
+            _ => {}
+        }
+    }
+
     fn acp_dispatch_prompt(&mut self, si: u64) -> DaemonError!() {
         self.ensure_history(si);
         if self.sessions[si].acp.len() == 0 {
@@ -14583,31 +14586,7 @@ impl Daemon {
         } else {
             base_text
         };
-        mut parts := prov_types::ContentPart[];
-        for idx, im in &self.sessions[si].turn.acp_pending_images {
-            match im {
-                .Image(ip) => {
-                    if !proc.client.image_support {
-                        if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
-                            ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
-                            fpath := path_join(&borg_paths::runtime_dir(), f"borg-acp-image-{mono_ms()}-{idx}.{ext}".bytes()).text();
-                            wrote_tmp := match fs::write(fpath.bytes(), &raw_img) {
-                                e: fs::Error => false,
-                                _ => true
-                            };
-                            if wrote_tmp {
-                                prompt_text.append(&f"\n[Attached image saved at: {fpath}]");
-                            }
-                        }
-                    }
-                    parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
-                        media_type: ip.media_type.bytes().text(),
-                        data: ip.data.bytes().text()
-                    }));
-                },
-                _ => {}
-            }
-        }
+        parts := acp_image_parts(&self.sessions[si].turn.acp_pending_images, proc.client.image_support, &mut prompt_text);
         mut ordered := prov_types::ContentPart[];
         ordered.push(prov_types::ContentPart::Text(prompt_text));
         for pt in parts {
@@ -14899,27 +14878,8 @@ impl Daemon {
                 if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) {
                     st := self.sessions[si].turn.acp_stage;
                     if (st != ACP_STAGE_PROMPTED) && (st != ACP_STAGE_NONE) && (self.sessions[si].turn.acp_stage_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.acp_stage_deadline_ms) {
-                        if st == ACP_STAGE_WAIT_OLD_MODEL {
-                            self.sessions[si].acp_model = "".to_string();
-                            res := if self.sessions[si].turn.acp_need_new_session {
-                                self.acp_start_session(si)
-                            } else {
-                                self.acp_advance_after_session(si)
-                            };
-                            match res {
-                                e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
-                                _ => {}
-                            }
-                        } else if st == ACP_STAGE_MODE {
-                            match self.acp_advance_after_mode(si) {
-                                e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
-                                _ => {}
-                            }
-                        } else if st == ACP_STAGE_MODEL {
-                            match self.acp_dispatch_prompt(si) {
-                                e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
-                                _ => {}
-                            }
+                        if (st == ACP_STAGE_WAIT_OLD_MODEL) || (st == ACP_STAGE_MODE) || (st == ACP_STAGE_MODEL) {
+                            self.acp_skip_setup_step(si, st);
                         } else {
                             if self.sessions[si].acp.len() > 0 {
                                 mut timed := self.sessions[si].acp.remove(0);
@@ -15310,28 +15270,7 @@ impl Daemon {
                         _ => false
                     };
                     if is_err {
-                        if st == ACP_STAGE_WAIT_OLD_MODEL {
-                            self.sessions[si].acp_model = "".to_string();
-                            res := if self.sessions[si].turn.acp_need_new_session {
-                                self.acp_start_session(si)
-                            } else {
-                                self.acp_advance_after_session(si)
-                            };
-                            match res {
-                                e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
-                                _ => {}
-                            }
-                        } else if st == ACP_STAGE_MODE {
-                            match self.acp_advance_after_mode(si) {
-                                e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
-                                _ => {}
-                            }
-                        } else {
-                            match self.acp_dispatch_prompt(si) {
-                                e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
-                                _ => {}
-                            }
-                        }
+                        self.acp_skip_setup_step(si, st);
                         return;
                     }
                 }
