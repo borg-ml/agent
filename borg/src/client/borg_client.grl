@@ -2646,6 +2646,10 @@ fn db_open(c: &mut Client, path_addr: u64) -> i32 {
         return BORG_CLIENT_ERR_DB;
     }
     unsafe { _ := client_sqlite::sqlite3_busy_timeout(c.db, DB_BUSY_TIMEOUT_MS); }
+    // Closing leaves the WAL to the next writer's checkpoint instead of syncing both files on exit.
+    on: i32 = 1;
+    no_out: u64 = 0;
+    unsafe { _ := client_sqlite::sqlite3_db_config(c.db, client_sqlite::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, on, no_out); }
     pragmas := if c.memory_only {
         unsafe { "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;\0".cstr() }
     } else {

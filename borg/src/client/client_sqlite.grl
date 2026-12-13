@@ -15,6 +15,7 @@ pub const SQLITE_OPEN_READWRITE: i32 = 2;
 pub const SQLITE_OPEN_CREATE: i32 = 4;
 pub const SQLITE_OPEN_NOMUTEX: i32 = 0x8000;
 pub const SQLITE_PREPARE_PERSISTENT: u32 = 1;
+pub const SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE: i32 = 1006;
 
 pub const SQLITE_STATIC: u64 = 0;
 pub const SQLITE_TRANSIENT: u64 = 0xffffffffffffffff;
@@ -47,6 +48,7 @@ pub @c struct PtrOut {
 pub extern "C" lib "sqlite3" fn sqlite3_open_v2(filename: u64, pp_db: &mut PtrOut, flags: i32, z_vfs: u64) -> i32;
 pub extern "C" lib "sqlite3" fn sqlite3_close(db: u64) -> i32;
 pub extern "C" lib "sqlite3" fn sqlite3_busy_timeout(db: u64, ms: i32) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_db_config(db: u64, op: i32, ...) -> i32;
 pub extern "C" lib "sqlite3" fn sqlite3_exec(db: u64, sql: CStr, cb: u64, arg: u64, errmsg: u64) -> i32;
 pub extern "C" lib "sqlite3" fn sqlite3_errcode(db: u64) -> i32;
 pub extern "C" lib "sqlite3" fn sqlite3_changes(db: u64) -> i32;

@@ -44,6 +44,10 @@ Git comparison.
   opened stayed subscribed, so each TUI re-downloaded and rewrote all of them
   after a daemon restart and stored every running agent's output.
 
+- Quitting the terminal UI no longer waits up to two seconds on a busy
+  disk: closing the client cache skips its checkpoint, which the next writer
+  makes anyway.
+
 - Pooled provider connections no longer make an extra, uncached DNS lookup.
   Each new connection resolved the host directly and then again through the
   pool's DNS cache, so the cache saved nothing.
