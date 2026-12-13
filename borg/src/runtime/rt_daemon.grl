@@ -310,6 +310,32 @@ fn path_join(a: &[u8], b: &[u8]) -> u8[] {
     out
 }
 
+// A usage report for a lane Borg cannot read usage for.
+fn unsupported_usage(lane: &[u8], label: &[u8], billing: &[u8], session: json::Value) -> json::Value {
+    jobj(json::Member[
+        jm("lane", jstr(lane)),
+        jm("label", jstr(label)),
+        jm("billing", jstr(billing)),
+        jm("account", jstr(b"")),
+        jm("plan", jstr(b"")),
+        jm("email", jstr(b"")),
+        jm("available", jstr(b"unknown")),
+        jm("windows", json::Value::Array(json::Value[])),
+        jm("banked", json::Value::Array(json::Value[])),
+        jm("banked_count", jint(0)),
+        jm("usable_count", jint(0)),
+        jm("next_expires_at_ms", jint(0)),
+        jm("extra_usage_available", jbool(false)),
+        jm("detail", jstr(b"")),
+        jm("stale", jbool(false)),
+        jm("stale_error", jstr(b"")),
+        jm("last_known_ms", jint(0)),
+        jm("error", jstr(b"")),
+        jm("unsupported", jbool(true)),
+        jm("session", session)
+    ])
+}
+
 // The image parts of an ACP prompt. An agent without image support also gets each picture as a
 // temporary file, named in `text`.
 fn acp_image_parts(images: &prov_types::ContentPart[], image_support: bool, text: &mut string) -> prov_types::ContentPart[] {
@@ -18083,55 +18109,13 @@ impl Daemon {
         parsed := prov_auth::parse_lane(req_lane);
         let Some(lane) = parsed else {
             label := if req_lane.len() > 0 { req_lane.text() } else { "Unknown".to_string() };
-            return jobj(json::Member[
-                jm("lane", jstr(req_lane)),
-                jm("label", jstr(label.bytes())),
-                jm("billing", jstr(b"none")),
-                jm("account", jstr(b"")),
-                jm("plan", jstr(b"")),
-                jm("email", jstr(b"")),
-                jm("available", jstr(b"unknown")),
-                jm("windows", json::Value::Array(json::Value[])),
-                jm("banked", json::Value::Array(json::Value[])),
-                jm("banked_count", jint(0)),
-                jm("usable_count", jint(0)),
-                jm("next_expires_at_ms", jint(0)),
-                jm("extra_usage_available", jbool(false)),
-                jm("detail", jstr(b"")),
-                jm("stale", jbool(false)),
-                jm("stale_error", jstr(b"")),
-                jm("last_known_ms", jint(0)),
-                jm("error", jstr(b"")),
-                jm("unsupported", jbool(true)),
-                jm("session", sess_j)
-            ]);
+            return unsupported_usage(req_lane, label.bytes(), b"none", sess_j);
         };
         id := prov_auth::lane_id(lane).to_string();
         label := prov_auth::lane_label(lane).to_string();
         unsupported := (lane == .OpenRouter) || (lane == .Vercel) || (lane == .Grok) || (lane == .Muse);
         if unsupported {
-            return jobj(json::Member[
-                jm("lane", jstr(id.bytes())),
-                jm("label", jstr(label.bytes())),
-                jm("billing", jstr(b"api_key")),
-                jm("account", jstr(b"")),
-                jm("plan", jstr(b"")),
-                jm("email", jstr(b"")),
-                jm("available", jstr(b"unknown")),
-                jm("windows", json::Value::Array(json::Value[])),
-                jm("banked", json::Value::Array(json::Value[])),
-                jm("banked_count", jint(0)),
-                jm("usable_count", jint(0)),
-                jm("next_expires_at_ms", jint(0)),
-                jm("extra_usage_available", jbool(false)),
-                jm("detail", jstr(b"")),
-                jm("stale", jbool(false)),
-                jm("stale_error", jstr(b"")),
-                jm("last_known_ms", jint(0)),
-                jm("error", jstr(b"")),
-                jm("unsupported", jbool(true)),
-                jm("session", sess_j)
-            ]);
+            return unsupported_usage(id.bytes(), label.bytes(), b"api_key", sess_j);
         }
         mut fetch_err := "".to_string();
         match self.fetch_usage(id.bytes(), req_account, explicit) {
