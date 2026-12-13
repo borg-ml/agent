@@ -327,7 +327,7 @@ impl TeamRow {
 }
 
 pub const TEAM_TARGET_DIRECTOR: u8 = 0;
-pub const TEAM_TARGET_CHILD: u8 = 1;
+const TEAM_TARGET_CHILD: u8 = 1;
 pub const TEAM_TARGET_INACTIVE: u8 = 2;
 
 pub struct TeamVisibleRow {
@@ -399,7 +399,7 @@ pub const TURN_AWAITING_APPROVAL: u16 = 3;
 pub const TURN_AWAITING_INPUT: u16 = 4;
 pub const TURN_CANCELLING: u16 = 5;
 pub const TURN_COMPLETED: u16 = 6;
-pub const TURN_FAILED: u16 = 7;
+const TURN_FAILED: u16 = 7;
 pub const TURN_CANCELLED: u16 = 8;
 
 pub fn turn_state_name(s: u16) -> &'static str {
@@ -472,10 +472,10 @@ pub struct Layout {
     pub controls_y: u16
 }
 
-pub const DICTATION_COLS: u16 = 6;
-pub const PROMPT_COLS: u16 = 3;
+const DICTATION_COLS: u16 = 6;
+const PROMPT_COLS: u16 = 3;
 pub const SPLASH_VERSION: string = "0.25.14";
-pub const RELEASE_CHANNEL: string = "β";
+const RELEASE_CHANNEL: string = "β";
 // The launch logo glitches for 12 frames of 110 ms, then rests 5..20 s.
 pub const SPLASH_FRAME_MS: u64 = 110;
 pub const SPLASH_FRAMES: u64 = 12;
@@ -488,10 +488,10 @@ pub struct ByteRange {
 
 // `ultrathink` in the draft raises the next turn's reasoning: the word shows as a rainbow swept
 // by a lighter crest (one 1.6 s pass, then a rest) and this hint replaces the key hints.
-pub const ULTRATHINK_HINT: string = "Deeper reasoning requested for this turn";
-pub const SHIMMER_PASS_MS: u64 = 1600;
-pub const SHIMMER_INTERVAL_MS: u64 = 2400;
-pub const SHIMMER_FRAME_MS: u64 = 50;
+const ULTRATHINK_HINT: string = "Deeper reasoning requested for this turn";
+const SHIMMER_PASS_MS: u64 = 1600;
+const SHIMMER_INTERVAL_MS: u64 = 2400;
+const SHIMMER_FRAME_MS: u64 = 50;
 
 // A tool run's accordion state, keyed by the block id of the run's first call.
 pub struct RunUi {
@@ -508,7 +508,7 @@ pub struct ActionGroupUi {
 }
 
 // Per-segment metadata for incremental transcript rendering.
-pub struct RenderSegCache {
+struct RenderSegCache {
     first_block_id: u64,
     pub key: u64,
     pub span: tui_render::SegmentSpan

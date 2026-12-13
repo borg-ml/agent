@@ -516,7 +516,7 @@ impl UndoPointState {
 // ---- 4. Provider stream / retry ---------------------------------------------------------------
 
 // One forced refresh per request after a 401; then the login is broken, not the token.
-pub const MAX_AUTH_REFRESHES: u8 = 1;
+const MAX_AUTH_REFRESHES: u8 = 1;
 pub const MAX_STREAM_RETRIES: u8 = 4;
 
 pub struct StreamBudget {

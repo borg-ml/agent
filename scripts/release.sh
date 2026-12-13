@@ -134,12 +134,12 @@ replacements = [
     ),
     (
         "borg/src/bin/capture_main.grl",
-        r'(?m)^(pub const VERSION: string = "borg-capture )([^ ]+)( \(grail [^)]+\)";)$',
+        r'(?m)^(const VERSION: string = "borg-capture )([^ ]+)( \(grail [^)]+\)";)$',
         rf'\g<1>{target}\g<3>',
     ),
     (
         "borg/src/bin/relay_main.grl",
-        r'(?m)^(pub const VERSION: string = "borg-relay )([^"]+)(";)$',
+        r'(?m)^(const VERSION: string = "borg-relay )([^"]+)(";)$',
         rf'\g<1>{target}\g<3>',
     ),
     (
@@ -149,7 +149,7 @@ replacements = [
     ),
     (
         "borg/src/tools/tool_lsp.grl",
-        r'(?m)^(pub const CLIENT_VERSION: string = ")([^"]+)(";)$',
+        r'(?m)^(const CLIENT_VERSION: string = ")([^"]+)(";)$',
         rf'\g<1>{target}\g<3>',
     ),
     (

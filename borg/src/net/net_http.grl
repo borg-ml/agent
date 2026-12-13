@@ -9,9 +9,9 @@ use strings;
 pub const DEFAULT_MAX_HEAD: u64 = 65536;
 pub const DEFAULT_MAX_HEADERS: u64 = 128;
 pub const DEFAULT_MAX_BODY: u64 = 67108864;
-pub const DEFAULT_MAX_SSE_LINE: u64 = 8388608;
-pub const DEFAULT_MAX_WS_FRAME: u64 = 1048576;
-pub const MAX_CHUNK_LINE: u64 = 4096;
+const DEFAULT_MAX_SSE_LINE: u64 = 8388608;
+const DEFAULT_MAX_WS_FRAME: u64 = 1048576;
+const MAX_CHUNK_LINE: u64 = 4096;
 
 pub enum HttpError: u8 {
     Malformed = 1,

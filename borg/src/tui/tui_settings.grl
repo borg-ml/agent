@@ -10,7 +10,7 @@ use tui_signin;
 // on every event and frame; a change leaves as a typed `SettingsAction` for the host to apply and
 // persist. Choices show as applied at once and stay so until the host confirms them or 3 s pass.
 
-pub const MAX_WIDTH: u16 = 140;
+const MAX_WIDTH: u16 = 140;
 // Taller windows grow the panel for the rows they hold, up to this.
 const MAX_HEIGHT: u16 = 44;
 // Below this the panel cannot show a section and its description at all.
@@ -35,8 +35,8 @@ pub const SECTION_MODELS: u64 = 2;
 pub const SECTION_TRANSCRIPT: u64 = 3;
 pub const SECTION_NAMES: u64 = 4;
 pub const SECTION_APPEARANCE: u64 = 5;
-pub const SECTION_NOTIFICATIONS: u64 = 6;
-pub const SECTION_CAPTURE: u64 = 7;
+const SECTION_NOTIFICATIONS: u64 = 6;
+const SECTION_CAPTURE: u64 = 7;
 pub const SECTION_SYSTEM: u64 = 8;
 
 pub fn section_label(section: u64) -> &'static str {

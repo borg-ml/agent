@@ -54,15 +54,15 @@ const EINPROGRESS: i32 = 115;
 const SIGPIPE: i32 = 13;
 
 pub const POLLIN: u64 = 1;
-pub const POLLOUT: u64 = 4;
-pub const POLLERR: u64 = 8;
-pub const POLLHUP: u64 = 16;
+const POLLOUT: u64 = 4;
+const POLLERR: u64 = 8;
+const POLLHUP: u64 = 16;
 
 // Bytes a link lets the transport queue before it stops sealing more frames, so a control frame
 // enqueued later still overtakes the bulk not yet sealed.
-pub const DEFAULT_TX_BACKLOG: u64 = 16384;
+const DEFAULT_TX_BACKLOG: u64 = 16384;
 // Bytes read ahead of the consumer before a connection stops reading (backpressure).
-pub const MAX_RX_BUFFER: u64 = 4194304;
+const MAX_RX_BUFFER: u64 = 4194304;
 
 pub enum NetError: u8 {
     Resolve = 1,
@@ -275,7 +275,7 @@ pub fn ignore_sigpipe() {
 
 // ---- Addresses --------------------------------------------------------------------------------
 
-pub struct SockAddr {
+struct SockAddr {
     pub family: i32,
     pub bytes: u8[]
 }
@@ -1696,7 +1696,7 @@ impl Tunnel {
 
 // ---- Transports ---------------------------------------------------------------------------------
 
-pub enum Framing: u8 {
+enum Framing: u8 {
     Stream = 0,
     WsClient = 1,
     WsServer = 2

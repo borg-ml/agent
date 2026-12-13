@@ -37,19 +37,19 @@ extern "C" lib "c" as "memcpy" fn c_memcpy(dst: CMutPtr, src: CPtr, count: u64) 
 // crates/borg-display/src/control.rs MAX_REQUEST, newline included.
 pub const MAX_REQUEST: u64 = 262144;
 // Responses are bounded like the session helper's (contract §6.1).
-pub const MAX_RESPONSE: u64 = 8388608;
+const MAX_RESPONSE: u64 = 8388608;
 // Screenshots handed to a model are PNGs of at most 4 MiB (contract §6.2).
 pub const MAX_SCREENSHOT_PNG: u64 = 4194304;
 // Private-display ops get the 45 s deadline (contract §6.1).
-pub const PRIVATE_TIMEOUT_MS: u64 = 45000;
-pub const MAX_TEXT_CHARS: u64 = 16384;
-pub const MAX_KEYS_LEN: u64 = 64;
-pub const MIN_HOLD_MS: u64 = 20;
-pub const MAX_HOLD_MS: u64 = 10000;
-pub const MAX_SCROLL_PX: i64 = 10000;
-pub const SCROLL_NOTCH_PX: i64 = 120;
-pub const MAX_LAUNCH_ARGV: u64 = 256;
-pub const MAX_LAUNCH_WAIT_MS: u64 = 10000;
+const PRIVATE_TIMEOUT_MS: u64 = 45000;
+const MAX_TEXT_CHARS: u64 = 16384;
+const MAX_KEYS_LEN: u64 = 64;
+const MIN_HOLD_MS: u64 = 20;
+const MAX_HOLD_MS: u64 = 10000;
+const MAX_SCROLL_PX: i64 = 10000;
+const SCROLL_NOTCH_PX: i64 = 120;
+const MAX_LAUNCH_ARGV: u64 = 256;
+const MAX_LAUNCH_WAIT_MS: u64 = 10000;
 
 const POLLIN: u64 = 1;
 const POLLOUT: u64 = 4;
@@ -1047,7 +1047,7 @@ pub struct ClipboardTools {
     pub paste_argv: string[]
 }
 
-pub struct LaunchedApp {
+struct LaunchedApp {
     pub proc: ffi_sys::BorgProc,
     pub detached: bool
 }
@@ -2098,7 +2098,7 @@ fn key_codes(keys: &[u8]) -> CuaError!u64[] {
 
 // ---------- screenshot fitting ----------
 
-pub struct FittedPng {
+struct FittedPng {
     pub png: u8[],
     pub width: u32,
     pub height: u32,

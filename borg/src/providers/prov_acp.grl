@@ -11,11 +11,11 @@ module prov_acp;
 use json;
 use prov_types;
 
-pub const PROTOCOL_VERSION: u64 = 1;
-pub const MAX_CANCELED_REPLY_BYTES: u64 = 24576;
-pub const METHOD_NOT_FOUND: i64 = -32601;
-pub const INVALID_PARAMS: i64 = -32602;
-pub const TOOL_FAILED: i64 = -32000;
+const PROTOCOL_VERSION: u64 = 1;
+const MAX_CANCELED_REPLY_BYTES: u64 = 24576;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const TOOL_FAILED: i64 = -32000;
 
 // ---- JSON-RPC 2.0 framing ------------------------------------------------------------------
 

@@ -9,7 +9,7 @@ use tui_markdown;
 
 pub const NO_INDEX: u64 = 18446744073709551615;
 
-pub const MAX_COLLAPSED_PLAN_ITEMS: u64 = 5;
+const MAX_COLLAPSED_PLAN_ITEMS: u64 = 5;
 pub const RUN_VIEWPORT_MIN: u64 = 3;
 pub const RUN_VIEWPORT_MAX: u64 = 15;
 const MESSAGE_PAD: u64 = 2;

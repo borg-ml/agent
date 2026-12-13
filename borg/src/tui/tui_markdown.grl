@@ -430,7 +430,7 @@ fn emphasis(base: tui_term::Style, bold: bool, italic: bool, strike: bool) -> tu
 pub const SYNTAX_TYPE: tui_term::Color = tui_term::Color { kind: 2, r: 235, g: 203, b: 139 };
 pub const SYNTAX_FUNCTION: tui_term::Color = tui_term::Color { kind: 2, r: 143, g: 161, b: 179 };
 pub const SYNTAX_MACRO: tui_term::Color = tui_term::Color { kind: 2, r: 150, g: 181, b: 180 };
-pub const SYNTAX_PUNCT: tui_term::Color = tui_term::Color { kind: 2, r: 167, g: 173, b: 186 };
+const SYNTAX_PUNCT: tui_term::Color = tui_term::Color { kind: 2, r: 167, g: 173, b: 186 };
 pub const SYNTAX_TAG: tui_term::Color = tui_term::Color { kind: 2, r: 191, g: 97, b: 106 };
 
 pub enum Lang: u8 {
@@ -902,13 +902,13 @@ pub struct LineInfo {
     pub divider: u64
 }
 
-pub const LINE_TEXT: u8 = 0;
+const LINE_TEXT: u8 = 0;
 pub const LINE_CODE: u8 = 1;
 pub const LINE_DIFF: u8 = 2;
 pub const LINE_SPLIT_DIFF: u8 = 3;
 pub const LINE_DIFF_HEADER: u8 = 4;
 
-pub const CODE_GUTTER_WIDTH: u64 = 5;
+const CODE_GUTTER_WIDTH: u64 = 5;
 
 // Records `kind` for the rows `out` gained since `from`; rows after the first continue it.
 fn mark_rows(infos: &mut LineInfo[], from: u64, to: u64, kind: u8, gutter: u64, divider: u64) {
@@ -1210,8 +1210,8 @@ pub fn render_diff(src: &[u8], width: u64, out: &mut StyledLine[]) {
 
 // ---- width-aware diffs (OG rendering.rs) ----
 
-pub const SPLIT_DIFF_MIN_WIDTH: u64 = 120;
-pub const DIFF_NUMBER_WIDTH: u64 = 4;
+const SPLIT_DIFF_MIN_WIDTH: u64 = 120;
+const DIFF_NUMBER_WIDTH: u64 = 4;
 pub const INLINE_DIFF_PREVIEW_ROWS: u64 = 18;
 
 // A diff side without a line number (before the first hunk, or the absent side of a change).
@@ -2513,7 +2513,7 @@ fn plain_lines(src: &[u8], width: u64, out: &mut StyledLine[]) {
 
 // ---- tables (§3.9) ----
 
-pub enum Align: u8 {
+enum Align: u8 {
     Left = 0,
     Center = 1,
     Right = 2

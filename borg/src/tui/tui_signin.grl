@@ -6,7 +6,7 @@ use tui_qr;
 // ChatGPT's device code, and the field Claude and Gemini codes are pasted back into. Only one
 // sign-in runs at a time; it lives in Settings › Providers while the rest of Borg stays usable.
 
-pub const MAX_WIDTH: u16 = 100;
+const MAX_WIDTH: u16 = 100;
 
 pub struct SignIn {
     // Whether a sign-in runs, and the Settings provider (`tui_settings` lane index) it is for.

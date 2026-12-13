@@ -30,7 +30,7 @@ use borg_state_machines::TransitionError;
 
 // Journal event kind carrying a `RenderBlockCommit` frame (outside the FTS-indexed text kinds and
 // the store's reserved 16..22).
-pub const EV_RENDER_BLOCK_COMMIT: u32 = 32;
+const EV_RENDER_BLOCK_COMMIT: u32 = 32;
 
 const INITIAL_CAP: u64 = 4096;
 const NULL_LEN: u64 = 4294967295;
@@ -246,7 +246,7 @@ pub struct Event {
     pub payload: u8[]
 }
 
-pub struct EventPage {
+struct EventPage {
     pub events: Event[],
     pub next_after: Seq,
     pub more: bool
@@ -320,7 +320,7 @@ pub struct UndoRecord {
     pub manifest: u8[]
 }
 
-pub struct UndoSaved {
+struct UndoSaved {
     pub checkpoint_id: u64,
     pub seq: Seq
 }

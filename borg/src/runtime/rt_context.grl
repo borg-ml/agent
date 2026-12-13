@@ -16,15 +16,15 @@ use borg_state_machines;
 // compaction rewrites the history (never the prefix).
 
 // Journal event kinds owned by the context engine (above the store's reserved kinds).
-pub const EV_CONTEXT_MESSAGE: u32 = 40;
-pub const EV_CONTEXT_COMPACTION: u32 = 41;
-pub const EV_CONTEXT_MICROCOMPACT: u32 = 42;
-pub const EV_CONTEXT_SERVER_COMPACTION: u32 = 43;
+const EV_CONTEXT_MESSAGE: u32 = 40;
+const EV_CONTEXT_COMPACTION: u32 = 41;
+const EV_CONTEXT_MICROCOMPACT: u32 = 42;
+const EV_CONTEXT_SERVER_COMPACTION: u32 = 43;
 
-pub const CLEARED_TOOL_OUTPUT_MARKER: string = "[Tool output cleared during micro-compaction; original output remains in durable journal]";
+const CLEARED_TOOL_OUTPUT_MARKER: string = "[Tool output cleared during micro-compaction; original output remains in durable journal]";
 
-pub const SNAPSHOT_MAGIC: u32 = 1129860674; // "BCTX" little-endian
-pub const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_MAGIC: u32 = 1129860674; // "BCTX" little-endian
+const SNAPSHOT_VERSION: u32 = 1;
 pub const COMPACTION_NOTICE_CODE: string = "compaction_summary";
 
 // ---- Deterministic binary codec (u32/u64 little-endian, u32-length-prefixed bytes) -------------
@@ -483,8 +483,8 @@ pub fn truncate_tool_output(content: &str, max_bytes: u64) -> TruncatedOutput {
 
 // ---- Token estimation ---------------------------------------------------------------------------
 
-pub const IMAGE_TOKENS: u64 = 1600;
-pub const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
+const IMAGE_TOKENS: u64 = 1600;
+const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 
 // Deterministic estimate: one token per four bytes, rounded up.
 fn estimate_tokens(text: &[u8]) -> u64 {

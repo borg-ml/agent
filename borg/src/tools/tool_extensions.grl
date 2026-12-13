@@ -713,11 +713,11 @@ fn entries_to_json(entries: &TomlEntry[], depth: u64) -> json::Value {
 
 // ---------- manifest schema (§7.2) ----------
 
-pub const MANIFEST_VERSION: i64 = 1;
-pub const MAX_REGISTRATIONS: u64 = 256;
-pub const MAX_NAME_BYTES: u64 = 128;
-pub const MAX_DESCRIPTION_BYTES: u64 = 4096;
-pub const MAX_WORKFLOW_BYTES: u64 = 262144;
+const MANIFEST_VERSION: i64 = 1;
+const MAX_REGISTRATIONS: u64 = 256;
+const MAX_NAME_BYTES: u64 = 128;
+const MAX_DESCRIPTION_BYTES: u64 = 4096;
+const MAX_WORKFLOW_BYTES: u64 = 262144;
 
 // Ordered: a package may not request more access than policy allows.
 pub enum RuntimeAccess: u8 {
@@ -1883,8 +1883,8 @@ pub fn wire_names(m: &Manifest) -> ManifestError!string[] {
 
 // ---------- skills (§7.4) ----------
 
-pub const MAX_SKILL_BYTES: u64 = 524288;
-pub const MAX_SKILLS: u64 = 128;
+const MAX_SKILL_BYTES: u64 = 524288;
+const MAX_SKILLS: u64 = 128;
 
 pub struct Skill {
     pub name: string,

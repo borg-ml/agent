@@ -7,12 +7,12 @@ use vecs;
 use prov_types;
 use prov_router;
 
-pub const OPENROUTER_DEFAULT_BASE: string = "https://openrouter.ai/api/v1";
-pub const VERCEL_DEFAULT_BASE: string = "https://ai-gateway.vercel.sh/v1";
-pub const OPENCODE_GO_CATALOG_URL: string = "https://opencode.ai/zen/go/v1/models";
-pub const OPENCODE_ZEN_CATALOG_URL: string = "https://opencode.ai/zen/v1/models";
-pub const MISTRAL_VIBE_CATALOG_URL: string = "https://api.mistral.ai/v1/model-catalog?surface=vibe-code";
-pub const CODEX_MODELS_URL: string = "https://chatgpt.com/backend-api/codex/models";
+const OPENROUTER_DEFAULT_BASE: string = "https://openrouter.ai/api/v1";
+const VERCEL_DEFAULT_BASE: string = "https://ai-gateway.vercel.sh/v1";
+const OPENCODE_GO_CATALOG_URL: string = "https://opencode.ai/zen/go/v1/models";
+const OPENCODE_ZEN_CATALOG_URL: string = "https://opencode.ai/zen/v1/models";
+const MISTRAL_VIBE_CATALOG_URL: string = "https://api.mistral.ai/v1/model-catalog?surface=vibe-code";
+const CODEX_MODELS_URL: string = "https://chatgpt.com/backend-api/codex/models";
 // `client_version` is required, and the backend drops each model whose `minimal_client_version`
 // (a Codex CLI release) is above it. That gate tracks Codex's client features, not Borg's, so Borg
 // asks for every model and decides from each model's own facts what to offer.

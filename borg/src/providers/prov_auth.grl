@@ -16,8 +16,8 @@ use host;
 use ffi_sys;
 use prov_types;
 
-pub const CLAUDE_REFRESH_SKEW_MS: u64 = 300000;
-pub const OPENAI_REFRESH_SKEW_MS: u64 = 60000;
+const CLAUDE_REFRESH_SKEW_MS: u64 = 300000;
+const OPENAI_REFRESH_SKEW_MS: u64 = 60000;
 pub const LOCK_TIMEOUT_MS: u64 = 10000;
 // Claude Code's lock directories are stale once unrefreshed this long.
 const STALE_LOCK_SECS: u64 = 60;
@@ -430,7 +430,7 @@ fn claude_write_lock(dir: &[u8], timeout_ms: u64) -> AuthError!DirLock {
 // ---- Borg credential store (`<borg_home>/credentials.json`) --------------------------------
 
 // Flat JSON object; non-string members are preserved untouched.
-pub struct Store {
+struct Store {
     pub path: string,
     members: json::Member[]
 }

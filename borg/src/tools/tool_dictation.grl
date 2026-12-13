@@ -16,16 +16,16 @@ module tool_dictation;
 
 use ffi_media;
 
-pub const SAMPLE_RATE: u32 = 16000;
+const SAMPLE_RATE: u32 = 16000;
 // One VAD frame: 20 ms.
 pub const FRAME_SAMPLES: u64 = 320;
 pub const FRAME_BYTES: u64 = 640;
 // Five minutes of audio; listening stops (and transcribes) at the cap.
-pub const MAX_PCM_BYTES: u64 = 9600000;
+const MAX_PCM_BYTES: u64 = 9600000;
 // Audio kept around detected speech when trimming silence.
 pub const TRIM_PAD_MS: u64 = 200;
-pub const SERVER_STARTUP_MS: i32 = 30000;
-pub const TRANSCRIBE_TIMEOUT_MS: i32 = 60000;
+const SERVER_STARTUP_MS: i32 = 30000;
+const TRANSCRIBE_TIMEOUT_MS: i32 = 60000;
 
 pub enum DictState {
     Idle,

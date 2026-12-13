@@ -21,35 +21,35 @@ use process;
 use vecs;
 use borg_config;
 
-pub const VERSION: string = "borg-capture 0.25.14 (grail 0.5.1)";
+const VERSION: string = "borg-capture 0.25.14 (grail 0.5.1)";
 
-pub const HOLD_THRESHOLD_DEFAULT: u64 = 260;
-pub const HOLD_THRESHOLD_MIN: u64 = 100;
-pub const HOLD_THRESHOLD_MAX: u64 = 2000;
-pub const FPS_DEFAULT: u64 = 4;
-pub const FPS_MIN: u64 = 1;
-pub const FPS_MAX: u64 = 10;
-pub const MAX_FRAMES_DEFAULT: u64 = 8;
-pub const MAX_FRAMES_MIN: u64 = 2;
-pub const MAX_FRAMES_MAX: u64 = 16;
-pub const MAX_DURATION_MS: u64 = 10000;
-pub const CONTEXT_MAX_AGE_SECS: u64 = 15;
-pub const MAX_CONTEXT_FILE_BYTES: u64 = 32768;
-pub const MAX_CONTEXT_CMD_BYTES: u64 = 16384;
-pub const CONTEXT_CMD_TIMEOUT_MS: u64 = 2000;
-pub const CONTROL_TIMEOUT_MS: u64 = 200;
-pub const LOCK_RETRY_MS: u64 = 30;
-pub const WINDOW_INFO_TIMEOUT_MS: u64 = 250;
-pub const HUD_READY_TIMEOUT_MS: u64 = 2500;
-pub const SENT_LINGER_MS: u64 = 1350;
-pub const ERROR_LINGER_MS: u64 = 1600;
-pub const CLASSIFY_TICK_MS: u64 = 10;
-pub const RELEASE_POLL_MS: u64 = 15;
-pub const MIN_FRAME_INTERVAL_MS: u64 = 80;
-pub const DELIVERY_ATTEMPTS: u64 = 3;
-pub const DELIVERY_TIMEOUT_MS: u64 = 10000;
-pub const BORGD_START_MS: u64 = 5000;
-pub const CONTEXT_FILE_NAME: string = ".borg/capture-context.json";
+const HOLD_THRESHOLD_DEFAULT: u64 = 260;
+const HOLD_THRESHOLD_MIN: u64 = 100;
+const HOLD_THRESHOLD_MAX: u64 = 2000;
+const FPS_DEFAULT: u64 = 4;
+const FPS_MIN: u64 = 1;
+const FPS_MAX: u64 = 10;
+const MAX_FRAMES_DEFAULT: u64 = 8;
+const MAX_FRAMES_MIN: u64 = 2;
+const MAX_FRAMES_MAX: u64 = 16;
+const MAX_DURATION_MS: u64 = 10000;
+const CONTEXT_MAX_AGE_SECS: u64 = 15;
+const MAX_CONTEXT_FILE_BYTES: u64 = 32768;
+const MAX_CONTEXT_CMD_BYTES: u64 = 16384;
+const CONTEXT_CMD_TIMEOUT_MS: u64 = 2000;
+const CONTROL_TIMEOUT_MS: u64 = 200;
+const LOCK_RETRY_MS: u64 = 30;
+const WINDOW_INFO_TIMEOUT_MS: u64 = 250;
+const HUD_READY_TIMEOUT_MS: u64 = 2500;
+const SENT_LINGER_MS: u64 = 1350;
+const ERROR_LINGER_MS: u64 = 1600;
+const CLASSIFY_TICK_MS: u64 = 10;
+const RELEASE_POLL_MS: u64 = 15;
+const MIN_FRAME_INTERVAL_MS: u64 = 80;
+const DELIVERY_ATTEMPTS: u64 = 3;
+const DELIVERY_TIMEOUT_MS: u64 = 10000;
+const BORGD_START_MS: u64 = 5000;
+const CONTEXT_FILE_NAME: string = ".borg/capture-context.json";
 
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_write(fd: i32, buf: &[u8]) -> i64;
@@ -2282,7 +2282,7 @@ fn local_stamp() -> string {
     f"{year}{pad2(i32_at(&tm, 16) + 1)}{pad2(i32_at(&tm, 12))}-{pad2(i32_at(&tm, 8))}{pad2(i32_at(&tm, 4))}{pad2(i32_at(&tm, 0))}"
 }
 
-pub enum Cue: u8 {
+enum Cue: u8 {
     BurstStart = 0,
     RecordStart = 1,
     RecordStop = 2,
@@ -2593,7 +2593,7 @@ impl Rt {
 }
 
 // Runs a tool to completion while serving control requests; cancellation kills it.
-pub struct ToolResult {
+struct ToolResult {
     pub code: i64,
     pub out: u8[],
     pub err: u8[],
@@ -2794,7 +2794,7 @@ fn capture_burst_frame(rt: &mut Rt, burst_dir: &[u8], name: &[u8]) -> CapErr!str
     err(b"no screenshot tool found for multi-frame capture; install `dms` or `grim`")
 }
 
-pub enum BurstOutcome {
+enum BurstOutcome {
     Captured(Frame[]),
     FallbackStill,
     Cancelled

@@ -36,23 +36,23 @@ extern "C" lib "sqlite3" fn sqlite3_column_int64(st: u64, col: i32) -> i64;
 extern "C" lib "sqlite3" fn sqlite3_finalize(st: u64) -> i32;
 extern "C" lib "sqlite3" fn sqlite3_changes(db: u64) -> i32;
 
-pub const PEER_KIND_HELLO: u8 = 32;
+const PEER_KIND_HELLO: u8 = 32;
 pub const PEER_KIND_MESSAGE: u8 = 33;
 pub const PEER_KIND_ACK: u8 = 34;
 pub const PEER_KIND_DIRECTORY: u8 = 35;
-pub const PEER_EXTENSION_ID: string = "borg.peer";
-pub const PEER_ROLE: string = "peer";
-pub const PEER_PROTO: u64 = 1;
+const PEER_EXTENSION_ID: string = "borg.peer";
+const PEER_ROLE: string = "peer";
+const PEER_PROTO: u64 = 1;
 // InvokeExtension.payload carries at most 16384 bytes.
-pub const MAX_PEER_PAYLOAD: u64 = 16384;
-pub const PEER_PING_MS: u64 = 15000;
-pub const PEER_DEAD_MS: u64 = 45000;
-pub const BACKOFF_MIN_MS: u64 = 2000;
-pub const BACKOFF_MAX_MS: u64 = 60000;
-pub const DEFAULT_INSTANCE_LIMIT: u64 = 100;
+const MAX_PEER_PAYLOAD: u64 = 16384;
+const PEER_PING_MS: u64 = 15000;
+const PEER_DEAD_MS: u64 = 45000;
+const BACKOFF_MIN_MS: u64 = 2000;
+const BACKOFF_MAX_MS: u64 = 60000;
+const DEFAULT_INSTANCE_LIMIT: u64 = 100;
 pub const MAX_STATUS_TEXT_CHARS: u64 = 4000;
-pub const STALE_INSTANCE_GRACE_MS: u64 = 600000;
-pub const MAX_INSTANCES_PER_HOST: u64 = 512;
+const STALE_INSTANCE_GRACE_MS: u64 = 600000;
+const MAX_INSTANCES_PER_HOST: u64 = 512;
 
 const SQLITE_ROW: i32 = 100;
 const SQLITE_DONE: i32 = 101;

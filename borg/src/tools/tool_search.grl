@@ -12,12 +12,12 @@ use env;
 use json;
 use strings;
 
-pub const MAX_QUERY_CHARS: u64 = 400;
-pub const MAX_RESULTS: u64 = 20;
-pub const DEFAULT_RESULTS: u64 = 5;
-pub const MAX_DOMAIN_FILTERS: u64 = 20;
-pub const MAX_DOMAIN_CHARS: u64 = 255;
-pub const MAX_SNIPPET_CHARS: u64 = 2000;
+const MAX_QUERY_CHARS: u64 = 400;
+const MAX_RESULTS: u64 = 20;
+const DEFAULT_RESULTS: u64 = 5;
+const MAX_DOMAIN_FILTERS: u64 = 20;
+const MAX_DOMAIN_CHARS: u64 = 255;
+const MAX_SNIPPET_CHARS: u64 = 2000;
 pub const MAX_RESPONSE_BYTES: u64 = 8388608;
 
 pub enum Backend: u8 {

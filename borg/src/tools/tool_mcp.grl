@@ -17,17 +17,17 @@ use borg_config;
 use tool_builtins;
 use rt_context;
 
-pub const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
-pub const REQUEST_TIMEOUT_MS: u64 = 120000;
-pub const PROBE_TIMEOUT_MS: u64 = 5000;
+const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS: u64 = 120000;
+const PROBE_TIMEOUT_MS: u64 = 5000;
 pub const STARTUP_FAILURE_COOLDOWN_MS: u64 = 120000;
-pub const MAX_TOOL_PAGES: u64 = 100;
-pub const STDERR_TAIL_LINES: u64 = 10;
-pub const STDERR_TAIL_BYTES: u64 = 2048;
-pub const ERROR_TEXT_BYTES: u64 = 4096;
-pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
-pub const CURRENT_PROTOCOL_VERSION: string = "2026-07-28";
-pub const LEGACY_PROTOCOL_VERSION: string = "2024-11-05";
+const MAX_TOOL_PAGES: u64 = 100;
+const STDERR_TAIL_LINES: u64 = 10;
+const STDERR_TAIL_BYTES: u64 = 2048;
+const ERROR_TEXT_BYTES: u64 = 4096;
+const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+const CURRENT_PROTOCOL_VERSION: string = "2026-07-28";
+const LEGACY_PROTOCOL_VERSION: string = "2024-11-05";
 const MAX_REMEMBERED_FAILURES: u64 = 64;
 const STDERR_LINE_BYTES: u64 = 4096;
 const EXIT_DIAGNOSTIC_MS: u64 = 500;
@@ -482,7 +482,7 @@ pub enum McpEvent {
     Invalid(string)
 }
 
-pub enum ModernProbe {
+enum ModernProbe {
     Ready(string),
     Unsupported(string[]),
     Fallback
@@ -1053,7 +1053,7 @@ impl McpServerConn {
 
 // ---------- handshake and discovery ----------
 
-pub struct ListedTool {
+struct ListedTool {
     pub name: string,
     pub description: string,
     pub input_schema: json::Value

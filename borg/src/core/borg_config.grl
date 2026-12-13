@@ -2054,7 +2054,7 @@ pub fn save_config(path: &str, doc: &Toml) -> borg_types::BorgError!() {
 // ---- Settings writes --------------------------------------------------------------------------
 
 // One change a settings write makes to the document.
-pub struct SettingWrite {
+struct SettingWrite {
     pub path: string[],
     pub value: Toml,
     pub remove: bool

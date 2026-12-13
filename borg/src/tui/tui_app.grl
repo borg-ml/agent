@@ -663,7 +663,7 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
 // extension: an InvokeExtension whose action is the method and whose payload is the JSON params.
 // The reply comes back as BlobChunkEvt frames whose transferId is the command's clientCmdId,
 // `{"ok":true,"result":…}` or `{"ok":false,"error":"…"}`.
-pub const CONTROL_EXTENSION: string = "borg.control";
+const CONTROL_EXTENSION: string = "borg.control";
 // How often a running sign-in is polled; nothing polls otherwise.
 pub const LOGIN_POLL_MS: u64 = 400;
 
@@ -1584,7 +1584,7 @@ fn open_external(url: &[u8]) {
 
 // ---- the controller ----
 
-pub enum Gesture {
+enum Gesture {
     Idle,
     // Scrollbar thumb drag with the grab offset inside the thumb.
     ThumbDrag(u16),
@@ -1595,13 +1595,13 @@ pub enum Gesture {
     ComposerSelecting
 }
 
-pub const NOTICE_MS: u64 = 5000;
+const NOTICE_MS: u64 = 5000;
 // Clicks this close (on the same cell) count as a double or triple click.
-pub const MULTI_CLICK_MS: u64 = 400;
+const MULTI_CLICK_MS: u64 = 400;
 // A drag resting on the viewport's edge scrolls the selection this often.
-pub const AUTOSCROLL_MS: u64 = 50;
+const AUTOSCROLL_MS: u64 = 50;
 // A composer edit is saved as the cwd/session draft this long after the last keystroke.
-pub const DRAFT_SAVE_MS: u64 = 1000;
+const DRAFT_SAVE_MS: u64 = 1000;
 const NO_SHAPE: u64 = 255;
 
 // Models offered beside what borgd reports and the custom providers' models, aligned with OG:
@@ -1769,7 +1769,7 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
 }
 
 // A prompt waiting for its uploaded image blobs (and optional CreateSession) before dispatching.
-pub struct PendingUploadPrompt {
+struct PendingUploadPrompt {
     pub session_id: u8[],
     pub text: u8[],
     pub queue: bool,
@@ -1779,11 +1779,11 @@ pub struct PendingUploadPrompt {
     waiting_session: bool
 }
 
-pub const DOUBLE_CTRL_C_MS: u64 = 1000;
+const DOUBLE_CTRL_C_MS: u64 = 1000;
 pub const ESC_FLUSH_MS: u64 = 25;
-pub const SCROLL_KEY_LINES: u64 = 8;
+const SCROLL_KEY_LINES: u64 = 8;
 
-pub struct PendingBlob {
+struct PendingBlob {
     pub transfer_id: u8[],
     pub blob_id: u8[]
 }
@@ -1829,7 +1829,7 @@ struct ImageHit {
 
 pub const INITIAL_HISTORY_BLOCKS: u64 = 60;
 pub const HISTORY_PAGE_BLOCKS: u64 = 60;
-pub const IMAGE_SETTLE_MS: u64 = 80;
+const IMAGE_SETTLE_MS: u64 = 80;
 
 // Cached transcript/view state for fast switching between host/director and subagent threads.
 fn copy_byte_vecs(src: &u8[][]) -> u8[][] {
@@ -1840,7 +1840,7 @@ fn copy_byte_vecs(src: &u8[][]) -> u8[][] {
     out
 }
 
-pub struct SavedThread {
+struct SavedThread {
     pub session_id: u8[],
     pub items: tui_widgets::Item[],
     pub checkpoints: u64[],
@@ -1874,10 +1874,10 @@ pub struct SavedThread {
     pub pending_expanded: bool
 }
 
-pub const GIT_JOB_COMMIT: u8 = 1;
-pub const GIT_JOB_PUSH: u8 = 2;
-pub const GIT_JOB_PULL: u8 = 3;
-pub const GIT_JOB_STATUS: u8 = 4;
+const GIT_JOB_COMMIT: u8 = 1;
+const GIT_JOB_PUSH: u8 = 2;
+const GIT_JOB_PULL: u8 = 3;
+const GIT_JOB_STATUS: u8 = 4;
 
 // A non-blocking background git command (push, pull, or staged commit & push).
 pub struct GitJob {

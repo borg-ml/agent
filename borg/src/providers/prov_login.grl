@@ -687,7 +687,7 @@ fn exchange_claude_code(
 
 // ---- ChatGPT device login --------------------------------------------------------------------
 
-pub struct CodexDeviceLogin {
+struct CodexDeviceLogin {
     pub user_code: string,
     verification_url: string,
     device_auth_id: string,
@@ -701,7 +701,7 @@ pub struct CodexDeviceLogin {
     selection_at_start: string
 }
 
-pub enum DevicePoll {
+enum DevicePoll {
     Pending,
     Approved(prov_auth::CodexAuth)
 }
@@ -1031,7 +1031,7 @@ pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
 // line by line from its stdout and stderr.
 // ---- Mistral Vibe browser sign-in (PKCE + poll + exchange -> Vibe subscription key) ----------
 
-pub struct MistralVibeLogin {
+struct MistralVibeLogin {
     process_id: string,
     sign_in_url: string,
     poll_url: string,
@@ -1042,7 +1042,7 @@ pub struct MistralVibeLogin {
     deadline_ms: u64
 }
 
-pub enum MistralVibePoll {
+enum MistralVibePoll {
     Pending,
     Completed(string)
 }
@@ -1189,7 +1189,7 @@ pub fn fetch_mistral_vibe_whoami(
     json_answer(fetch("GET", &url, h, "", "Mistral Vibe account")?, "Mistral Vibe account")
 }
 
-pub struct VendorCliLogin {
+struct VendorCliLogin {
     pub lane: prov_auth::Lane,
     child: prov_router::Child
 }

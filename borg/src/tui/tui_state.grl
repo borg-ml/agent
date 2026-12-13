@@ -65,7 +65,7 @@ pub struct PasteMarker {
 }
 
 // Pasted text longer than this collapses into a `[Pasted Text N]` token (§3.11).
-pub const PASTE_COLLAPSE_CHARS: u64 = 1000;
+const PASTE_COLLAPSE_CHARS: u64 = 1000;
 pub const HISTORY_LIMIT: u64 = 200;
 
 pub struct ComposerState {
@@ -727,7 +727,7 @@ impl EditKind {
 }
 
 pub const UNDO_STEPS: u64 = 200;
-pub const UNDO_COALESCE_MS: u64 = 2000;
+const UNDO_COALESCE_MS: u64 = 2000;
 
 struct TokenRef {
     kind: AttachmentKind,
@@ -1101,7 +1101,7 @@ impl Rect {
     }
 }
 
-pub struct HitRegion {
+struct HitRegion {
     pub rect: Rect,
     pub target: HoverTarget
 }
@@ -1218,7 +1218,7 @@ impl ViewportState {
 // ---- stream pulse ----
 
 // Spinner glyphs (§0.2), 120 ms per frame, phase from wall-clock so all spinners agree.
-pub const SPINNER_FRAME_MS: u64 = 120;
+const SPINNER_FRAME_MS: u64 = 120;
 pub const SPINNER: [8]u32 = [10251, 10265, 10297, 10296, 10300, 10292, 10278, 10279];
 
 pub struct StreamPulse {

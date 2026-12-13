@@ -10,13 +10,13 @@ use rt_context;
 // Everything durable goes through borg_store (sessions, plan_items, journal events); nothing here
 // polls: each state change is pushed into `WatcherHub` and answered with exact notifications.
 
-pub const EV_GOAL: u32 = 50;
-pub const EV_PLAN_REVISION: u32 = 51;
-pub const EV_TEAM_MESSAGE: u32 = 52;
-pub const EV_TEAM_STATE: u32 = 53;
+const EV_GOAL: u32 = 50;
+const EV_PLAN_REVISION: u32 = 51;
+const EV_TEAM_MESSAGE: u32 = 52;
+const EV_TEAM_STATE: u32 = 53;
 
 pub const ROOT_PATH: string = "/root";
-pub const MAX_NAME_LEN: u64 = 64;
+const MAX_NAME_LEN: u64 = 64;
 pub const MAX_PLAN_CONTENT_CHARS: u64 = 500;
 
 fn err(kind: borg_types::ErrorKind, subject: &str, message: &str) -> borg_types::BorgError {
@@ -137,7 +137,7 @@ fn valid_agent_path(path: &[u8]) -> bool {
     true
 }
 
-pub struct AgentNode {
+struct AgentNode {
     pub session: borg_types::SessionId,
     pub parent: borg_types::SessionId?,
     pub path: string,

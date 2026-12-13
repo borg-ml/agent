@@ -2115,8 +2115,8 @@ pub fn find_program(name: &[u8]) -> string {
 }
 
 // Lines and bytes of a child's stderr kept for diagnostics.
-pub const STDERR_TAIL_LINES: u64 = 10;
-pub const STDERR_TAIL_BYTES: u64 = 2048;
+const STDERR_TAIL_LINES: u64 = 10;
+const STDERR_TAIL_BYTES: u64 = 2048;
 
 // A child with piped stdin/stdout, its own process group, and a parent-death signal; stdout is
 // read as newline-delimited lines. Stderr is discarded, or (`spawn_child_env`) piped into a bounded

@@ -18,14 +18,14 @@ use net_http;
 use net_tunnel;
 use net_push;
 
-pub const VERSION: string = "borg-relay 0.25.14";
-pub const MAX_PEER_BACKLOG: u64 = 8388608;
-pub const HTTP_IDLE_MS: u64 = 30000;
-pub const MAX_HOSTS: u64 = 4096;
-pub const MAX_ALLOWED_DEVICES: u64 = 256;
-pub const RELAY_PING_MS: u64 = 20000;
-pub const RELAY_IDLE_REAP_MS: u64 = 60000;
-pub const BROWSER_PROTOCOL: string = "borg-v2";
+const VERSION: string = "borg-relay 0.25.14";
+const MAX_PEER_BACKLOG: u64 = 8388608;
+const HTTP_IDLE_MS: u64 = 30000;
+const MAX_HOSTS: u64 = 4096;
+const MAX_ALLOWED_DEVICES: u64 = 256;
+const RELAY_PING_MS: u64 = 20000;
+const RELAY_IDLE_REAP_MS: u64 = 60000;
+const BROWSER_PROTOCOL: string = "borg-v2";
 
 const USAGE: string = "usage: borg-relay [options]
   --listen <addr:port>       listen address (default 0.0.0.0:8443)
@@ -74,7 +74,7 @@ pub fn default_config() -> RelayConfig {
     return RelayConfig { listen: net_tunnel::own(b"0.0.0.0:8443"), tls_cert: u8[], tls_key: u8[], ephemeral_tls: false, no_tls: false, max_conns: 1024, apns_enabled: false, apns: apns, fcm_enabled: false, fcm: fcm, push_per_minute: 30, push_timeout_ms: net_push::DEFAULT_TIMEOUT_MS };
 }
 
-pub enum Cli {
+enum Cli {
     Run(RelayConfig),
     Help,
     Version,

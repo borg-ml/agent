@@ -20,21 +20,21 @@ extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
 extern "C" lib "c" as "realpath" fn c_realpath(path: CStr, resolved: CMutPtr) -> u64;
 extern "C" lib "c" as "memcpy" fn c_memcpy(dst: CMutPtr, src: CPtr, count: u64) -> CMutPtr;
 
-pub const SIGTERM: i32 = 15;
-pub const SIGKILL: i32 = 9;
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
 const EAGAIN: u64 = 11;
 const EINTR: u64 = 4;
 
-pub const DEFAULT_READ_BYTES: u64 = 256 * 1024;
-pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
-pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-pub const DEFAULT_LIST_LIMIT: u64 = 200;
-pub const DEFAULT_SEARCH_LIMIT: u64 = 100;
-pub const MAX_LIMIT: u64 = 10000;
+const DEFAULT_READ_BYTES: u64 = 256 * 1024;
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_LIST_LIMIT: u64 = 200;
+const DEFAULT_SEARCH_LIMIT: u64 = 100;
+const MAX_LIMIT: u64 = 10000;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 120000;
 pub const MAX_EXEC_TIMEOUT_MS: u64 = 30 * 60 * 1000;
-pub const DEFAULT_EXEC_OUTPUT_BYTES: u64 = 64 * 1024;
-pub const MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_EXEC_OUTPUT_BYTES: u64 = 64 * 1024;
+const MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 pub const TERM_GRACE_MS: u64 = 500;
 pub const DEFAULT_IMAGE_DIM: u64 = 1568;
 pub const DEFAULT_IMAGE_BYTES: u64 = 3 * 1024 * 1024 + 768 * 1024;
@@ -325,7 +325,7 @@ fn write_atomic(path: &string, data: &[u8], mode: u32) -> ToolError!() {
 
 // ---------- read_file ----------
 
-pub struct ReadRequest {
+struct ReadRequest {
     pub path: string,
     // 1-based first line; 0 means 1.
     offset_line: u64,
@@ -335,7 +335,7 @@ pub struct ReadRequest {
     pub max_bytes: u64
 }
 
-pub struct ReadResult {
+struct ReadResult {
     pub path: string,
     pub content: string,
     total_bytes: u64,
@@ -419,14 +419,14 @@ fn read_file(ctx: &ToolContext, req: &ReadRequest) -> ToolError!ReadResult {
 
 // ---------- write_file ----------
 
-pub struct WriteRequest {
+struct WriteRequest {
     pub path: string,
     pub content: u8[],
     pub overwrite: bool,
     pub create_parent_dirs: bool
 }
 
-pub struct WriteResult {
+struct WriteResult {
     pub path: string,
     bytes_written: u64,
     pub created: bool,
@@ -479,14 +479,14 @@ fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
 
 // ---------- edit_file ----------
 
-pub struct EditRequest {
+struct EditRequest {
     pub path: string,
     pub old_text: u8[],
     pub new_text: u8[],
     replace_all: bool
 }
 
-pub struct EditResult {
+struct EditResult {
     pub path: string,
     replacements: u64,
     pub sha256: string,
@@ -552,7 +552,7 @@ pub struct ListEntry {
     pub size: u64
 }
 
-pub struct ListResult {
+struct ListResult {
     pub path: string,
     pub entries: ListEntry[],
     pub truncated: bool
@@ -641,7 +641,7 @@ pub struct SearchMatch {
     pub text: string
 }
 
-pub struct SearchResult {
+struct SearchResult {
     pub matches: SearchMatch[],
     pub truncated: bool,
     // "rg" or "native".

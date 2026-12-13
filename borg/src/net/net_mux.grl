@@ -8,21 +8,21 @@ pub const L0_CONTROL: u64 = 0;
 pub const L1_FOCUSED_LIVE: u64 = 1;
 pub const L2_BACKGROUND: u64 = 2;
 pub const L3_BULK: u64 = 3;
-pub const LANES: u64 = 4;
+const LANES: u64 = 4;
 
 // Wire header (BORG_FRAME_HEADER_LEN / BORG_FRAME_VERSION in borg_crypto.h). The header version
 // is the framing version; `borg_proto::PROTO_VERSION` versions the message schema inside.
-pub const HEADER_LEN: u64 = 16;
-pub const FRAME_VERSION: u64 = 1;
+const HEADER_LEN: u64 = 16;
+const FRAME_VERSION: u64 = 1;
 pub const FLAG_ZSTD: u64 = 1;
 pub const FLAG_FIN: u64 = 2;
 // Set by borg_crypto itself on the first frame of a new key epoch; never by callers.
 pub const FLAG_KEY_UPDATE: u64 = 4;
 
 // L1 frames served in a row before one waiting L2 frame gets a turn.
-pub const L1_BURST: u64 = 8;
+const L1_BURST: u64 = 8;
 // Control is never coalesced or credit-limited, so its queue gets a fixed frame budget.
-pub const MAX_CONTROL_FRAMES: u64 = 1024;
+const MAX_CONTROL_FRAMES: u64 = 1024;
 
 pub enum MuxError: u8 {
     UnknownKind = 1,

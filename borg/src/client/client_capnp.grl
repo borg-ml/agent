@@ -2,10 +2,10 @@ module client_capnp;
 
 use borg_proto;
 
-pub const BORG_CLIENT_OK: i32 = 0;
-pub const BORG_CLIENT_ERR_BUFFER: i32 = -4;
-pub const BORG_CLIENT_ERR_PROTOCOL: i32 = -8;
-pub const BORG_CLIENT_ERR_LIMIT: i32 = -11;
+const BORG_CLIENT_OK: i32 = 0;
+const BORG_CLIENT_ERR_BUFFER: i32 = -4;
+const BORG_CLIENT_ERR_PROTOCOL: i32 = -8;
+const BORG_CLIENT_ERR_LIMIT: i32 = -11;
 
 const ARENA_MAX_WORDS: u64 = (borg_proto::MAX_FRAME_PAYLOAD - 8) / 8;
 const COPY_DEPTH_MAX: u64 = 64;

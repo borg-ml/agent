@@ -37,8 +37,8 @@ fn bytes_of(s: &[u8]) -> u8[] {
     return s.copy();
 }
 
-pub const NO_OPTION: u64 = 18446744073709551615;
-pub const STATUS_SEPARATOR: string = " · ";
+const NO_OPTION: u64 = 18446744073709551615;
+const STATUS_SEPARATOR: string = " · ";
 
 // `s` cut to at most `w` cells, ending in `…` when it was cut.
 fn fit_width(s: &[u8], w: u64) -> u8[] {
@@ -325,7 +325,7 @@ pub fn resume_left_width(width: u64) -> u64 {
     return (width * 2 / 5).max(28).min(56);
 }
 
-pub const RESUME_TWO_PANE_MIN_COLS: u16 = 104;
+const RESUME_TWO_PANE_MIN_COLS: u16 = 104;
 
 // How long before `now_ms` the epoch-ms `ms` was: `just now`, `5m ago`, `3h ago`, `2d ago`.
 pub fn time_ago(ms: u64, now_ms: u64) -> u8[] {
@@ -1019,7 +1019,7 @@ fn base_name(path: &[u8]) -> &[u8] {
     return path[b..path.len()];
 }
 
-pub const MENTION_SCAN_LIMIT: u64 = 20000;
+const MENTION_SCAN_LIMIT: u64 = 20000;
 
 // Files under `root` for the `@` mention popup, as root-relative paths: breadth first (shallow
 // files first), generated trees skipped, at most MENTION_SCAN_LIMIT entries visited. Ranked
@@ -3151,13 +3151,13 @@ pub fn draw_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y
 
 // ---- running shimmer and ultrathink rainbow ----
 
-pub const SHIMMER_PADDING: u64 = 10;
-pub const SHIMMER_CYCLE_MS: u64 = 2000;
-pub const TOOL_SHIMMER_INTERVAL_MS: u64 = 4000;
-pub const STATUS_SHIMMER_PASS_MS: u64 = 3555;
-pub const STATUS_SHIMMER_INTERVAL_MS: u64 = 4740;
-pub const RAINBOW_PASS_MS: u64 = 1600;
-pub const RAINBOW_INTERVAL_MS: u64 = 2400;
+const SHIMMER_PADDING: u64 = 10;
+const SHIMMER_CYCLE_MS: u64 = 2000;
+const TOOL_SHIMMER_INTERVAL_MS: u64 = 4000;
+const STATUS_SHIMMER_PASS_MS: u64 = 3555;
+const STATUS_SHIMMER_INTERVAL_MS: u64 = 4740;
+const RAINBOW_PASS_MS: u64 = 1600;
+const RAINBOW_INTERVAL_MS: u64 = 2400;
 
 // ½(1 + cos(π·d/half)) in thousandths, for the integer crest distances the sweeps use.
 fn crest_tool(d: u64) -> u64 {

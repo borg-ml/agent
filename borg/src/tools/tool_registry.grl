@@ -359,8 +359,8 @@ fn gate(token: bool) -> CuaGate {
 
 // ---------- HumanConfirmationToken ----------
 
-pub const MIN_SECRET_LEN: u64 = 16;
-pub const MAX_CONFIRM_TTL_MS: i64 = 120000;
+const MIN_SECRET_LEN: u64 = 16;
+const MAX_CONFIRM_TTL_MS: i64 = 120000;
 
 pub enum ConfirmError {
     ShortSecret,
@@ -590,7 +590,7 @@ impl RegistryError {
     }
 }
 
-pub const MAX_TOOL_NAME: u64 = 128;
+const MAX_TOOL_NAME: u64 = 128;
 
 fn valid_tool_name(name: &[u8]) -> bool {
     if (name.len() == 0) || (name.len() > MAX_TOOL_NAME) {
