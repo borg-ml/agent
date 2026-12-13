@@ -74,7 +74,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 fn sid(n: u8) -> SessionId {
     noise: [10]u8 = [n; 10];
-    SessionId { uuid: Uuid::v7(1700000000000 + n.u64(), noise[0..10])! }
+    SessionId { uuid: Uuid::v7(1700000000000 + n.u64(), noise[0..10]).expect("v7 succeeds") }
 }
 
 fn pattern(n: u64, salt: u64) -> u8[] {
@@ -824,7 +824,7 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
         rejected(rs[c].handle.state.next(&EffectEvent::Retry)),
         "ambiguous effect cannot be blindly retried"
     );
-    mut retried := rs[a].handle.state.next(&EffectEvent::Retry)!;
+    mut retried := rs[a].handle.state.next(&EffectEvent::Retry).expect("next succeeds");
     check(t, retried.tag() == 0, "idempotent effect retries from its intent");
     // A human resolves the ambiguous one; it leaves the in-flight set.
     rt_durable::effect_settle(st, &mut rs[c].handle, false, b"", b"{\"resolved\":\"human\"}")?;
@@ -1055,7 +1055,7 @@ fn main() -> u64 {
         stamp = ffi_sys::borg_mono_ns();
     }
     dir := f"/tmp/borg-rt-durable-undo-{me.pid}-{stamp}";
-    mut st := DurableStore::open(dir.bytes())!;
+    mut st := DurableStore::open(dir.bytes()).expect("open succeeds");
     r1 := sessions(&mut t, &st);
     report(&mut t, "sessions", r1);
     r2 := events(&mut t, &st);

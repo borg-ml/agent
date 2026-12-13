@@ -159,7 +159,7 @@ fn start_mock(script: &str) -> (prov_router::Child, string) {
     argv.push("--port".to_string());
     argv.push("0".to_string());
     argv.push("--watch-stdin".to_string());
-    mut child := prov_router::spawn_child(&argv, b"")!;
+    mut child := prov_router::spawn_child(&argv, b"").expect("spawn_child succeeds");
     line := child.read_line(20000) ?? "".to_string();
     doc := prov_types::parse_json(line.bytes()) ?? json::Value::Null;
     (child, prov_types::text_of(&doc, b"url"))
@@ -547,9 +547,9 @@ fn send_prompt(c: &mut Client, sid: &[u8], text: &[u8]) -> u8[] {
 
 fn test_local(t: &mut Tally, mock: &str) {
     root := tmp_root("local");
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     check(t, fs::exists(f"{root}/cfg/device.key".bytes()) && fs::exists(f"{root}/cfg/psk".bytes()) && fs::exists(f"{root}/cfg/host.pub".bytes()), "local: day-1 provisioning wrote device.key, psk, host.pub");
-    mode := (fs::metadata(f"{root}/cfg/device.key".bytes())!).permissions() & 511;
+    mode := (fs::metadata(f"{root}/cfg/device.key".bytes()).expect("metadata succeeds")).permissions() & 511;
     check(t, mode == 384, "local: device.key is 0600");
     check(t, d.devices.len() == 1, "local: provisioned device registered");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
@@ -703,7 +703,7 @@ fn test_tools(t: &mut Tally) {
     fs::write(notes.bytes(), b"original\n") ?? ();
     mut cfg := daemon_cfg(&root, &url);
     cfg.permission = .Auto;
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "tools: client online");
@@ -814,7 +814,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.permission = .Auto;
     cfg.acp_cmd = f"python3 {rr}/tools/mock_providers/mock_acp.py acp --scenario cancel-omit-history";
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "acp: client online");
@@ -860,7 +860,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
         }
     }
     child_raw := u8[11, 22, 33, 44, 55, 66, 77, 88, 99, 100, 101, 102, 103, 104, 105, 106];
-    ci := d.create_session(&child_raw, f"{root}/ws".bytes(), b"subagent", b"claude", b"claude-opus-5-5")!;
+    ci := d.create_session(&child_raw, f"{root}/ws".bytes(), b"subagent", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
     before := c.count(.ApprovalRequested);
     send_prompt(&mut c, &sid, b"[[mock:permission]] list files");
     approval := spin_until_approval(&mut c, &mut d, before, 15000);
@@ -931,7 +931,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     send_prompt(&mut c, &bsid, b"check the workspace");
     check(t, spin_until_text(&mut c, &mut d, b"three files", 15000), "acp: background test prompt held open");
     stale := new_cmd();
-    old_stop := tui_app::encode_cancel_turn(&stale, &bsid, Some(99999))!;
+    old_stop := tui_app::encode_cancel_turn(&stale, &bsid, Some(99999)).expect("encode_cancel_turn succeeds");
     enqueue_raw(&mut c, .CancelTurn, &stale, &old_stop);
     check(t, (ack_status(spin_until_ack(&mut c, &mut d, &stale, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32()) && d.session_busy(bsi), "replayed cancellation for a different turn leaves this turn running");
     for queued in 2 {
@@ -960,10 +960,10 @@ fn test_acp(t: &mut Tally, mock: &str) {
         if queued == 1 {
             queued_cmd := send_prompt(&mut c, &bsid, redirect);
             check(t, ack_status(spin_until_ack(&mut c, &mut d, &queued_cmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: follow-up queued before Esc");
-            buf := tui_app::encode_cancel_turn(&steer_cmd, &bsid, None)!;
+            buf := tui_app::encode_cancel_turn(&steer_cmd, &bsid, None).expect("encode_cancel_turn succeeds");
             enqueue_raw(&mut c, .CancelTurn, &steer_cmd, &buf);
         } else {
-            buf := tui_app::encode_steer_turn(&steer_cmd, &bsid, 0, redirect)!;
+            buf := tui_app::encode_steer_turn(&steer_cmd, &bsid, 0, redirect).expect("encode_steer_turn succeeds");
             enqueue_raw(&mut c, .SteerTurn, &steer_cmd, &buf);
         }
         reply := json::to_text(&rpc_read(&mut mcp, &mut c, &mut d, 99));
@@ -1050,7 +1050,7 @@ fn rpc_read(r: &mut Rpc, c: &mut Client, d: &mut rt_daemon::Daemon, id: u64) -> 
 
 fn test_jsonrpc(t: &mut Tally, mock: &str) {
     root := tmp_root("rpc");
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "rpc: PQC client online");
@@ -1371,24 +1371,24 @@ fn test_relay_pairing(t: &mut Tally) {
     root := tmp_root("relay");
     (child, url) := start_mock(&write_tool_provider(&root));
     mut prov := child;
-    mut relay := relay_main::RelayServer::new(relay_cfg())!;
+    mut relay := relay_main::RelayServer::new(relay_cfg()).expect("new succeeds");
     ca := f"{root}/relay-ca.pem";
     fs::write(ca.bytes(), &relay.cert_pem) ?? ();
-    cctx := net_tunnel::tls_client_ctx(ca.bytes(), b"")!;
+    cctx := net_tunnel::tls_client_ctx(ca.bytes(), b"").expect("tls_client_ctx succeeds");
     addr := f"127.0.0.1:{relay.port()}";
     relay_url := f"wss://{addr}";
     mut cfg := daemon_cfg(&root, &url);
     cfg.relay_url = relay_url.bytes().text();
     cfg.relay_ca = ca.bytes().text();
     cfg.permission = .Auto;
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut deadline := now() + 10000;
     while !d.relay_online() && (now() < deadline) {
         d.step(5);
         relay.step(5);
     }
     check(t, d.relay_online() && (relay.hosts_online() == 1), "relay: borgd registered at borg-relay (/ws/host, DPoP)");
-    pu := d.create_pairing_uri(relay_url.bytes(), 300)!;
+    pu := d.create_pairing_uri(relay_url.bytes(), 300).expect("create_pairing_uri succeeds");
     check(t, pu.uri.starts_with("borg-pair://v2/") && (pu.ticket.len() == 43), "relay: pairing URI and 43-char relay ticket");
     mut info: ffi_push::BorgPairInfo;
     mut rc: i32 = 0;
@@ -1589,7 +1589,7 @@ fn test_recovery(t: &mut Tally, mock: &str) {
     root := tmp_root("recovery");
     mut cfg1 := daemon_cfg(&root, mock);
     cfg1.permission = .Auto;
-    mut d := rt_daemon::Daemon::start(cfg1)!;
+    mut d := rt_daemon::Daemon::start(cfg1).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     spin_until_ready(&mut c, &mut d, 10000);
@@ -1601,16 +1601,16 @@ fn test_recovery(t: &mut Tally, mock: &str) {
     (st0, seq0) := sync_of(&c, &sid);
     check(t, (st0 == ffi_client::BorgSyncState::Live.u32()) && (seq0 == d.session_view_seq(si)), "recovery: client LIVE at the daemon's view seq");
     sidv := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
-    mut dead := rt_durable::effect_log_intent(&d.store, "eff-dead-child", &sidv, borg_types::TurnId(77), "exec", .NonIdempotent, b"{\"cmd\":\"make deploy\"}", b"")!;
-    rt_durable::effect_mark_executing_as(&d.store, &mut dead, Some(rt_durable::ProcessIdentity { pid: 4194000, start_ticks: 123456, boot_id: boot_id() }))!;
-    rt_durable::effect_log_intent(&d.store, "eff-never-started", &sidv, borg_types::TurnId(77), "read_file", .Idempotent, b"{\"path\":\"README.md\"}", b"")!;
+    mut dead := rt_durable::effect_log_intent(&d.store, "eff-dead-child", &sidv, borg_types::TurnId(77), "exec", .NonIdempotent, b"{\"cmd\":\"make deploy\"}", b"").expect("effect_log_intent succeeds");
+    rt_durable::effect_mark_executing_as(&d.store, &mut dead, Some(rt_durable::ProcessIdentity { pid: 4194000, start_ticks: 123456, boot_id: boot_id() })).expect("effect_mark_executing_as succeeds");
+    rt_durable::effect_log_intent(&d.store, "eff-never-started", &sidv, borg_types::TurnId(77), "read_file", .Idempotent, b"{\"path\":\"README.md\"}", b"").expect("effect_log_intent succeeds");
     c.free();
     d.shutdown();
 
     // Restart on the same directories under Auto mode: reconcile classifies and flags the human-gated effect.
     mut cfg2 := daemon_cfg(&root, mock);
     cfg2.permission = .Auto;
-    mut d2 := rt_daemon::Daemon::start(cfg2)!;
+    mut d2 := rt_daemon::Daemon::start(cfg2).expect("start succeeds");
     si2 := d2.session_index(&sid) ?? 0;
     mut human := false;
     mut retried := false;
@@ -1673,12 +1673,12 @@ fn test_recovery(t: &mut Tally, mock: &str) {
 
 fn msg_hello() -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::HelloBuilder::init_root(&mut b)!;
-    m.set_proto_min(&mut b, 2)!;
-    m.set_proto_max(&mut b, 2)!;
-    m.set_platform(&mut b, borg_proto::Platform(borg_proto::PLATFORM_DESKTOP))!;
-    m.set_client_version(&mut b, b"e2e-direct")!;
-    b.finish(borg_proto::Kind::Hello.u8().u64())!;
+    m := borg_proto::HelloBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_proto_min(&mut b, 2).expect("set_proto_min succeeds");
+    m.set_proto_max(&mut b, 2).expect("set_proto_max succeeds");
+    m.set_platform(&mut b, borg_proto::Platform(borg_proto::PLATFORM_DESKTOP)).expect("set_platform succeeds");
+    m.set_client_version(&mut b, b"e2e-direct").expect("set_client_version succeeds");
+    b.finish(borg_proto::Kind::Hello.u8().u64()).expect("finish succeeds");
     own(b.bytes())
 }
 
@@ -1692,18 +1692,18 @@ fn test_direct(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.listen = "127.0.0.1:0".to_string();
     cfg.ephemeral_tls = true;
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     check(t, d.direct_port() != 0, "direct: TLS 1.3 listener bound");
     ca := f"{root}/direct-ca.pem";
     fs::write(ca.bytes(), &d.tls_cert_pem) ?? ();
-    cctx := net_tunnel::tls_client_ctx(ca.bytes(), b"")!;
+    cctx := net_tunnel::tls_client_ctx(ca.bytes(), b"").expect("tls_client_ctx succeeds");
     mut raw := read_cfg(&f"{root}/cfg", "device.key");
     mut h := ffi_crypto::PtrOut { val: 0 };
     unsafe {
         ffi_crypto::borg_identity_deserialize_private(&raw, &mut h);
     }
     keys := net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: h.val, psk: read_cfg(&f"{root}/cfg", "psk"), server_public: read_cfg(&f"{root}/cfg", "host.pub"), host_id: u8[], root_sha256: u8[] };
-    mut c := net_tunnel::TunnelClient::connect(f"127.0.0.1:{d.direct_port()}".bytes(), cctx, b"127.0.0.1", &keys, 3000)!;
+    mut c := net_tunnel::TunnelClient::connect(f"127.0.0.1:{d.direct_port()}".bytes(), cctx, b"127.0.0.1", &keys, 3000).expect("connect succeeds");
     mut deadline := now() + 10000;
     while !c.link.tunnel.established() && !c.link.closed && (now() < deadline) {
         c.step();
@@ -1765,7 +1765,7 @@ fn test_images_and_background_steer(t: &mut Tally) {
     mut prov := child;
     mut cfg := daemon_cfg(&root, &url);
     cfg.permission = .FullAccess;
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "img_bg: client online");
@@ -1781,20 +1781,20 @@ fn test_images_and_background_steer(t: &mut Tally) {
     }
     tid := new_cmd();
     scmd := new_cmd();
-    sbuf := tui_app::encode_start_blob_upload(&scmd, &tid, png.len(), &sha, b"image/png", b"[Image #1]")!;
+    sbuf := tui_app::encode_start_blob_upload(&scmd, &tid, png.len(), &sha, b"image/png", b"[Image #1]").expect("encode_start_blob_upload succeeds");
     enqueue_raw(&mut c, .StartBlobUpload, &scmd, &sbuf);
     ccmd := new_cmd();
-    cbuf := tui_app::encode_blob_chunk_cmd(&ccmd, &tid, 0, &png)!;
+    cbuf := tui_app::encode_blob_chunk_cmd(&ccmd, &tid, 0, &png).expect("encode_blob_chunk_cmd succeeds");
     enqueue_raw(&mut c, .BlobChunkCmd, &ccmd, &cbuf);
     fcmd := new_cmd();
-    fbuf := tui_app::encode_finish_blob_upload(&fcmd, &tid)!;
+    fbuf := tui_app::encode_finish_blob_upload(&fcmd, &tid).expect("encode_finish_blob_upload succeeds");
     enqueue_raw(&mut c, .FinishBlobUpload, &fcmd, &fbuf);
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &fcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: FinishBlobUpload accepted");
 
     mut atts := u8[][];
     atts.push(sha.copy());
     pcmd := new_cmd();
-    pbuf := tui_app::encode_send_prompt_attachments(&pcmd, &sid, b"[Image #1] describe this", &atts)!;
+    pbuf := tui_app::encode_send_prompt_attachments(&pcmd, &sid, b"[Image #1] describe this", &atts).expect("encode_send_prompt_attachments succeeds");
     enqueue_raw(&mut c, .SendPrompt, &pcmd, &pbuf);
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &pcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: SendPrompt with image accepted");
     check(t, spin_until_idle(&mut c, &mut d, si, 15000), "img_bg: image turn completed");
@@ -1814,13 +1814,13 @@ fn test_images_and_background_steer(t: &mut Tally) {
     }
     btid := new_cmd();
     bscmd := new_cmd();
-    bsbuf := tui_app::encode_start_blob_upload(&bscmd, &btid, trunc_png.len(), &bad_sha, b"image/png", b"[Image #2]")!;
+    bsbuf := tui_app::encode_start_blob_upload(&bscmd, &btid, trunc_png.len(), &bad_sha, b"image/png", b"[Image #2]").expect("encode_start_blob_upload succeeds");
     enqueue_raw(&mut c, .StartBlobUpload, &bscmd, &bsbuf);
     bccmd := new_cmd();
-    bcbuf := tui_app::encode_blob_chunk_cmd(&bccmd, &btid, 0, &trunc_png)!;
+    bcbuf := tui_app::encode_blob_chunk_cmd(&bccmd, &btid, 0, &trunc_png).expect("encode_blob_chunk_cmd succeeds");
     enqueue_raw(&mut c, .BlobChunkCmd, &bccmd, &bcbuf);
     bfcmd := new_cmd();
-    bfbuf := tui_app::encode_finish_blob_upload(&bfcmd, &btid)!;
+    bfbuf := tui_app::encode_finish_blob_upload(&bfcmd, &btid).expect("encode_finish_blob_upload succeeds");
     enqueue_raw(&mut c, .FinishBlobUpload, &bfcmd, &bfbuf);
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &bfcmd, 5000)) == borg_proto::ACK_STATUS_REJECTED.u32(), "img_bg: truncated PNG rejected on FinishBlobUpload");
 
@@ -1843,7 +1843,7 @@ fn test_images_and_background_steer(t: &mut Tally) {
 
     // Send SteerTurn while exec is mid-run: daemon must background exec (NOT kill it) and answer immediately.
     st_cmd := new_cmd();
-    st_buf := tui_app::encode_steer_turn(&st_cmd, &sid, 2, b"hey answer me while that runs")!;
+    st_buf := tui_app::encode_steer_turn(&st_cmd, &sid, 2, b"hey answer me while that runs").expect("encode_steer_turn succeeds");
     enqueue_raw(&mut c, .SteerTurn, &st_cmd, &st_buf);
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &st_cmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: SteerTurn accepted while exec running");
 
@@ -1901,7 +1901,7 @@ fn test_images_and_background_steer(t: &mut Tally) {
     // immediately (not wait until the active turn ends) and never emit a duplicate when the queued turn runs.
     img_before := count_image_refs(&c);
     qcmd := new_cmd();
-    qbuf := tui_app::encode_send_prompt_attachments(&qcmd, &sid, b"[Image #2] queued image while busy", &atts)!;
+    qbuf := tui_app::encode_send_prompt_attachments(&qcmd, &sid, b"[Image #2] queued image while busy", &atts).expect("encode_send_prompt_attachments succeeds");
     enqueue_raw(&mut c, .SendPrompt, &qcmd, &qbuf);
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &qcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: queued SendPrompt with 2nd image accepted while busy");
     spin(&mut c, &mut d, 150);
@@ -1956,7 +1956,7 @@ fn test_warm_acp_and_provider_config(t: &mut Tally, mock: &str) {
     cfg0.socket_path = f"{root_cfg}/run/borgd.sock";
     cfg0.workspace = f"{root_cfg}/ws";
     cfg0.provider_base = mock.bytes().text();
-    mut d0 := rt_daemon::Daemon::start(cfg0)!;
+    mut d0 := rt_daemon::Daemon::start(cfg0).expect("start succeeds");
     check(t, d0.cfg.provider == "claude", f"cfg_infer: agent.toml model overrides stale editor.toml provider (got {d0.cfg.provider})");
     check(t, d0.cfg.model == "claude-opus-5-5", f"cfg_infer: model is claude-opus-5-5 (got {d0.cfg.model})");
     d0.shutdown();
@@ -1971,7 +1971,7 @@ fn test_warm_acp_and_provider_config(t: &mut Tally, mock: &str) {
     cfg.acp_cmd = f"python3 {rr}/tools/mock_providers/mock_acp.py acp";
     cfg.warm_acp = true;
     fs::create_dir_all(f"{root}/ws2".bytes()) ?? ();
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut deadline := now() + 10000;
     while !d.warm_acp_ready() && (now() < deadline) {
         d.step(10);
@@ -2021,7 +2021,7 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.permission = .FullAccess;
     cfg.acp_cmd = f"python3 {script_path} acp --sock {root}/run/borgd.sock --sid-file {sid_file} --log {log_path}";
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "acp_img: client online");
@@ -2041,13 +2041,13 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
     hex_sha := net_tunnel::hex(&sha);
     tid := new_cmd();
     scmd := new_cmd();
-    sbuf := tui_app::encode_start_blob_upload(&scmd, &tid, png.len(), &sha, b"image/png", b"[Image #1]")!;
+    sbuf := tui_app::encode_start_blob_upload(&scmd, &tid, png.len(), &sha, b"image/png", b"[Image #1]").expect("encode_start_blob_upload succeeds");
     enqueue_raw(&mut c, .StartBlobUpload, &scmd, &sbuf);
     ccmd := new_cmd();
-    cbuf := tui_app::encode_blob_chunk_cmd(&ccmd, &tid, 0, &png)!;
+    cbuf := tui_app::encode_blob_chunk_cmd(&ccmd, &tid, 0, &png).expect("encode_blob_chunk_cmd succeeds");
     enqueue_raw(&mut c, .BlobChunkCmd, &ccmd, &cbuf);
     fcmd := new_cmd();
-    fbuf := tui_app::encode_finish_blob_upload(&fcmd, &tid)!;
+    fbuf := tui_app::encode_finish_blob_upload(&fcmd, &tid).expect("encode_finish_blob_upload succeeds");
     enqueue_raw(&mut c, .FinishBlobUpload, &fcmd, &fbuf);
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &fcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_img: blob upload accepted");
 
@@ -2171,7 +2171,7 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
     large_path := f"{root}/ws/large.png";
     fs::write(large_path.bytes(), &big_png) ?? panic("write large.png");
 
-    acp_sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid)! };
+    acp_sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid).expect("from_slice succeeds") };
     before_part_b_blocks := rt_durable::read_blocks(&d.store, &acp_sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
     mut before_part_b_imgs: u64 = 0;
     for blk in &before_part_b_blocks {
@@ -2321,7 +2321,7 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     mut cfg := daemon_cfg(&root, mock);
     cfg.permission = .FullAccess;
     cfg.acp_cmd = f"python3 {script_path} acp";
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "sub_uncap: client online");
@@ -2356,7 +2356,7 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     // 0. Progress text the agent streamed before each call is a message block ahead of that call.
     mut order := "".to_string();
     if let Some(child_raw) = rt_daemon::parse_uuid_text(rt_daemon::jget_str(&sp_v, b"session_id").bytes()) {
-        child_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&child_raw)! };
+        child_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&child_raw).expect("from_slice succeeds") };
         for blk in &(rt_durable::read_blocks(&d.store, &child_sid, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
             match &blk.block {
                 .Markdown(m) => {

@@ -131,7 +131,7 @@ fn claude_route(fast: bool) -> prov_anthropic::Route {
 fn claude_wire(model: &[u8], effort: &str, fast: bool) -> (json::Value, string) {
     req := request(model, prov_router::thinking_for("claude", &model.text(), effort));
     built := prov_anthropic::build_request(&req, &claude_route(fast));
-    (json::parse(&built.body)!, (built.header("anthropic-beta") ?? "").text())
+    (json::parse(&built.body).expect("parse succeeds"), (built.header("anthropic-beta") ?? "").text())
 }
 
 fn member(doc: &json::Value, path: &[u8]) -> string {
@@ -210,7 +210,7 @@ fn claude_suite(t: &mut Suite) {
         "claude: claude-3 has no thinking"
     );
     t.check(
-        prov_types::claude_caps("claude-opus-4-6")!.efforts.join(",") == "low,medium,high,max",
+        prov_types::claude_caps("claude-opus-4-6").expect("claude_caps succeeds").efforts.join(",") == "low,medium,high,max",
         "claude: four-effort ladder"
     );
     t.eq(
@@ -272,7 +272,7 @@ fn responses_suite(t: &mut Suite) {
     moved := prov_openai::build_responses_body(&high, &route);
     t.eq(&member(&moved, "reasoning.effort"), "high", "responses: baseline effort kept on top");
     t.check(
-        json::to_text(moved.get("input")!).ends_with(
+        json::to_text(moved.get("input").expect("get succeeds")).ends_with(
             "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}}]"
         ),
         "responses: configuration_update item"
@@ -295,7 +295,7 @@ fn responses_suite(t: &mut Suite) {
     t.check(
         (member(&api, "reasoning.experimental.persistent.deadline") == "24h")
             && (member(&api, "reasoning.effort") == "<none>")
-            && json::to_text(api.get("tools")!).contains("{\"type\":\"clock\"}"),
+            && json::to_text(api.get("tools").expect("get succeeds")).contains("{\"type\":\"clock\"}"),
         "responses: API key persistent reasoning is a deadline with the clock tool"
     );
     t.eq(
@@ -397,7 +397,7 @@ fn chat_suite(t: &mut Suite) {
     mut custom := prov_openai::chat_route(.Generic, "http://127.0.0.1:9", "k", string[]);
     custom.variants = json::parse(
         "{\"high\":{\"reasoning_effort\":\"high\",\"top_k\":4,\"model\":\"evil\"}}"
-    )!;
+    ).expect("parse succeeds");
     body := prov_openai::build_chat_body(
         &request("m", prov_router::thinking_for("custom", "m", "high")),
         &custom
@@ -493,7 +493,7 @@ fn lanes_suite(t: &mut Suite) {
         "claude openai google opencode glm kimi qwen openrouter vercel grok muse mistral-vibe ",
         "lanes: the twelve ids"
     );
-    t.check(prov_auth::parse_lane("opencode-go")! == .OpenCode, "lanes: opencode-go alias");
+    t.check(prov_auth::parse_lane("opencode-go").expect("parse_lane succeeds") == .OpenCode, "lanes: opencode-go alias");
     t.eq(
         prov_auth::key_registry(.Claude, .ApiKey).bytes(),
         "anthropic_key",
@@ -505,35 +505,35 @@ fn lanes_suite(t: &mut Suite) {
     prov_auth::write_secret_file(
         &f"{home}/.borg/credentials.json",
         "{\"opencode_account_default\":\"sk-first\"}"
-    )!;
-    mut m := prov_auth::AuthManager::load(env_for(&home))!;
+    ).expect("write_secret_file succeeds");
+    mut m := prov_auth::AuthManager::load(env_for(&home)).expect("load succeeds");
     t.eq(
         &names(&m.key_accounts(.OpenCode, .Subscription)),
         "default*",
         "keys: an unselected default key is the active login"
     );
-    m.add_key_account(.OpenCode, .Subscription, "work", "sk-work")!;
+    m.add_key_account(.OpenCode, .Subscription, "work", "sk-work").expect("add_key_account succeeds");
     t.eq(
         &names(&m.key_accounts(.OpenCode, .Subscription)),
         "default,work*",
         "keys: adding selects the new key"
     );
     t.eq(
-        &m.resolve(.OpenCodeGo, prov_auth::now_ms())!.expose_secret(),
+        &m.resolve(.OpenCodeGo, prov_auth::now_ms()).expect("resolve succeeds").expose_secret(),
         "sk-work",
         "keys: turns spend the selected key"
     );
-    m.switch_account(.OpenCode, .Subscription, "default", prov_auth::now_ms())!;
+    m.switch_account(.OpenCode, .Subscription, "default", prov_auth::now_ms()).expect("switch_account succeeds");
     t.eq(&m.lane_key("opencode").0, "sk-first", "keys: switching selects another key");
-    m.replace_key_account(.OpenCode, .Subscription, "default", "sk-first-2")!;
+    m.replace_key_account(.OpenCode, .Subscription, "default", "sk-first-2").expect("replace_key_account succeeds");
     t.eq(&m.lane_key("opencode").0, "sk-first-2", "keys: replace keeps the selection");
-    m.remove_account(.OpenCode, .Subscription, "default", 0)!;
+    m.remove_account(.OpenCode, .Subscription, "default", 0).expect("remove_account succeeds");
     t.eq(
         &names(&m.key_accounts(.OpenCode, .Subscription)),
         "work*",
         "keys: removing the selected key selects another"
     );
-    m.remove_account(.OpenCode, .Subscription, "work", 0)!;
+    m.remove_account(.OpenCode, .Subscription, "work", 0).expect("remove_account succeeds");
     t.check(
         (m.key_accounts(.OpenCode, .Subscription).len() == 0) && (
             m.lane_key("opencode").0.len() == 0
@@ -551,16 +551,16 @@ fn lanes_suite(t: &mut Suite) {
         "keys: login names are validated"
     );
 
-    m.add_key_account(.Kimi, .Subscription, "plan", "sk-kimi")!;
-    m.add_key_account(.Claude, .ApiKey, "team", "sk-ant-team")!;
-    m.switch_account(.Claude, .ApiKey, "team", prov_auth::now_ms())!;
-    keyed := m.resolve(.Claude, prov_auth::now_ms())!;
+    m.add_key_account(.Kimi, .Subscription, "plan", "sk-kimi").expect("add_key_account succeeds");
+    m.add_key_account(.Claude, .ApiKey, "team", "sk-ant-team").expect("add_key_account succeeds");
+    m.switch_account(.Claude, .ApiKey, "team", prov_auth::now_ms()).expect("switch_account succeeds");
+    keyed := m.resolve(.Claude, prov_auth::now_ms()).expect("resolve succeeds");
     t.check(
         (keyed.billing == .ApiKey) && (keyed.expose_secret() == "sk-ant-team"),
         "keys: a selected Anthropic key bills Claude turns"
     );
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
-    m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom")!)!;
+    m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");
     views := m.lane_views_json(prov_auth::now_ms());
     claude := lane_view(&views, "claude");
@@ -585,7 +585,7 @@ fn lanes_suite(t: &mut Suite) {
     mut secure := env_for(&home);
     secure.set("CLAUDE_SECURESTORAGE_CONFIG_DIR", &f"{home}/secure");
     secure.set("CLAUDE_CONFIG_DIR", &f"{home}/config");
-    pinned := prov_auth::AuthManager::load(secure)!;
+    pinned := prov_auth::AuthManager::load(secure).expect("load succeeds");
     t.eq(
         &pinned.claude_dir(),
         &f"{home}/secure",
@@ -606,7 +606,7 @@ fn lanes_suite(t: &mut Suite) {
         "/x/.codex/auth.borg-lock",
         "locks: v1 ChatGPT lock name"
     );
-    fs::remove_dir_all(&home);
+    fs::remove_dir_all(&home).ignore();
 }
 
 // ---- Children --------------------------------------------------------------------------------
@@ -622,7 +622,7 @@ fn child_suite(t: &mut Suite) {
         "",
         &string["BORG_T".text(), "HOME".text()],
         &string["set".text(), "".text()]
-    )!;
+    ).expect("spawn_child_env succeeds");
     t.eq(&(c.read_line(5000) ?? "".text()), "set-", "child: environment overridden and removed");
     for i in 500 {
         if c.poll_exit().is_some() {
@@ -735,8 +735,8 @@ fn stub_script() -> string {
 
 fn start_stub() -> (prov_router::Child, string) {
     argv := string["python3".text(), "-c".text(), stub_script()];
-    mut child := prov_router::spawn_child(&argv, "")!;
-    line := child.read_line(20000)!;
+    mut child := prov_router::spawn_child(&argv, "").expect("spawn_child succeeds");
+    line := child.read_line(20000).expect("read_line succeeds");
     doc := prov_types::parse_json(&line) ?? json::Value::Null;
     (child, prov_types::text_of(&doc, "url"))
 }
@@ -749,11 +749,11 @@ fn seen(base: &[u8]) -> json::Value {
         headers: prov_types::Header[],
         body: "".text(),
     };
-    mut conn := prov_router::send(&req, &prov_router::default_limits())!;
-    body := conn.read_body()!;
+    mut conn := prov_router::send(&req, &prov_router::default_limits()).expect("send succeeds");
+    body := conn.read_body().expect("read_body succeeds");
     conn.close();
-    doc := json::parse(&body)!;
-    prov_types::json_clone(doc.get("seen")!)
+    doc := json::parse(&body).expect("parse succeeds");
+    prov_types::json_clone(doc.get("seen").expect("get succeeds"))
 }
 
 // The last request whose path starts with `path`.
@@ -833,7 +833,7 @@ fn outcome(events: &prov_login::LoginEvent[]) -> string {
 // Sends one callback request to the login's loopback port and polls until it is answered: the
 // poll outcome and the reply's status line.
 fn callback(login: &mut prov_login::ClaudePkceLogin, port: u64, target: &[u8]) -> (string, string) {
-    mut client := socket::connect(&ip::parse("127.0.0.1")!, port, 2000)!;
+    mut client := socket::connect(&ip::parse("127.0.0.1").expect("parse succeeds"), port, 2000).expect("connect succeeds");
     client.write_all(f"GET {target.text()} HTTP/1.1\r\nHost: localhost\r\n\r\n".bytes());
     mut result := "waiting".text();
     for i in 1000 {
@@ -865,7 +865,7 @@ fn pkce_suite(t: &mut Suite) {
         "pkce: S256 challenge"
     );
     home := scratch_home("pkce");
-    mut login := prov_login::ClaudePkceLogin::begin(&f"{home}/claude", "", false, 0)!;
+    mut login := prov_login::ClaudePkceLogin::begin(&f"{home}/claude", "", false, 0).expect("begin succeeds");
     url := login.authorize_url.text();
     redirect := query_value(&url, "redirect_uri");
     port := redirect[
@@ -915,7 +915,7 @@ fn pkce_suite(t: &mut Suite) {
             && login.accept_pasted("code-without-state").is_none(),
         "paste: foreign text refused"
     );
-    pasted := prov_login::parse_pasted_code("http://localhost:4242/callback?code=a%2Fb&state=S")!;
+    pasted := prov_login::parse_pasted_code("http://localhost:4242/callback?code=a%2Fb&state=S").expect("parse_pasted_code succeeds");
     t.check((pasted.code == "a/b") && (pasted.state == "S"), "paste: landed address");
     mut headless := env_for(&home);
     t.check(prov_login::browser_elsewhere(&headless), "paste: headless host pastes");
@@ -934,7 +934,7 @@ fn login_suite(t: &mut Suite) {
     mut mgr := prov_login::LoginManager::new(env_for(&home), &base);
 
     // Claude, paste-only on a headless host.
-    started := first_status(&mgr.start("claude", "", now)!);
+    started := first_status(&mgr.start("claude", "", now).expect("start succeeds"));
     t.check(
         started.accepts_code
             && started
@@ -1000,20 +1000,20 @@ fn login_suite(t: &mut Suite) {
         ),
         "claude login: locks released"
     );
-    auth := prov_auth::AuthManager::load(env_for(&home))!;
+    auth := prov_auth::AuthManager::load(env_for(&home)).expect("load succeeds");
     t.eq(
         &auth.store_value("claude_subscription_config_dir"),
         &dir,
         "claude login: Borg-owned authority selected"
     );
-    t.eq(&auth.resolve(.Claude, now)!.expose_secret(), "sk-ant-oat-LOGIN", "claude login: usable");
+    t.eq(&auth.resolve(.Claude, now).expect("resolve succeeds").expose_secret(), "sk-ant-oat-LOGIN", "claude login: usable");
 
     // Inside the refresh skew the next turn refreshes first.
     prov_auth::write_secret_file(
         &f"{dir}/.credentials.json",
         &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-LOGIN\",\"refreshToken\":\"rt-LOGIN\",\"expiresAt\":{now + 60000},\"scopes\":[\"user:inference\",\"user:profile\"]}}}}"
-    )!;
-    fresh := prov_router::ensure_fresh_credential(&auth, .Claude, &base, now)!;
+    ).expect("write_secret_file succeeds");
+    fresh := prov_router::ensure_fresh_credential(&auth, .Claude, &base, now).expect("ensure_fresh_credential succeeds");
     t.eq(
         &fresh.expose_secret(),
         "sk-ant-oat-FRESH",
@@ -1026,7 +1026,7 @@ fn login_suite(t: &mut Suite) {
     );
 
     // ChatGPT device login into a named account.
-    device := first_status(&mgr.start("codex", "work", now)!);
+    device := first_status(&mgr.start("codex", "work", now).expect("start succeeds"));
     t.check(
         (device.user_code == "ABCD-1234")
             && (device.url == "https://auth.openai.com/codex/device")
@@ -1052,18 +1052,18 @@ fn login_suite(t: &mut Suite) {
         member(&codex, "last_refresh").ends_with("Z") && (mode_of(&file) == 384),
         "codex login: stamped 0600"
     );
-    after := prov_auth::AuthManager::load(env_for(&home))!;
+    after := prov_auth::AuthManager::load(env_for(&home)).expect("load succeeds");
     t.check(
         (after.store_value("openai_account_work") == file)
             && (after.openai_auth_file() == file)
             && (after.store_value("openai_auth_mode") == "subscription"),
         "codex login: registered and selected"
     );
-    t.eq(&after.resolve(.OpenAI, now)!.account_id, "acct-work", "codex login: usable");
+    t.eq(&after.resolve(.OpenAI, now).expect("resolve succeeds").account_id, "acct-work", "codex login: usable");
 
     // Usage and banked resets.
     t.check(
-        prov_login::fetch_claude_usage("sk-ant-oat-FRESH", &base)!.get("five_hour").is_some(),
+        prov_login::fetch_claude_usage("sk-ant-oat-FRESH", &base).expect("fetch_claude_usage succeeds").get("five_hour").is_some(),
         "usage: claude"
     );
     t.eq(
@@ -1073,20 +1073,20 @@ fn login_suite(t: &mut Suite) {
     );
     t.eq(
         &member(
-            &prov_login::redeem_claude_reset("t", "org-uuid", "cedar_ember", "", "", &base)!,
+            &prov_login::redeem_claude_reset("t", "org-uuid", "cedar_ember", "", "", &base).expect("redeem_claude_reset succeeds"),
             "redeemed"
         ),
         "true",
         "reset: redeemed"
     );
     t.eq(
-        &member(&prov_login::fetch_codex_usage("t", "acct-work", &base)!, "plan_type"),
+        &member(&prov_login::fetch_codex_usage("t", "acct-work", &base).expect("fetch_codex_usage succeeds"), "plan_type"),
         "pro",
         "usage: codex"
     );
 
     // Mistral Vibe browser PKCE sign-in into a named subscription account.
-    vibe_start := first_status(&mgr.start("mistral-vibe", "team", now)!);
+    vibe_start := first_status(&mgr.start("mistral-vibe", "team", now).expect("start succeeds"));
     t.check(
         vibe_start.url.ends_with("/vibe/authorize") && !vibe_start.accepts_code,
         "mistral-vibe login: sign_in_url shown"
@@ -1098,14 +1098,14 @@ fn login_suite(t: &mut Suite) {
         "connected:Connected Mistral Vibe subscription account team. Saved API credentials were kept.",
         "mistral-vibe login: exchanged and saved"
     );
-    after_vibe := prov_auth::AuthManager::load(env_for(&home))!;
+    after_vibe := prov_auth::AuthManager::load(env_for(&home)).expect("load succeeds");
     t.eq(
         &after_vibe.lane_key("mistral_vibe").0,
         "sk-vibe-exchanged",
         "mistral-vibe login: subscription key stored"
     );
     t.eq(
-        &member(&prov_login::fetch_mistral_vibe_whoami("sk-vibe-exchanged", &base)!, "plan_name"),
+        &member(&prov_login::fetch_mistral_vibe_whoami("sk-vibe-exchanged", &base).expect("fetch_mistral_vibe_whoami succeeds"), "plan_name"),
         "Le Chat Pro",
         "usage: mistral-vibe whoami"
     );
@@ -1182,7 +1182,7 @@ fn login_suite(t: &mut Suite) {
         "mistral-vibe login: PKCE verifier matches challenge"
     );
     t.check(stub.close(5000) == 0, "stub: exits on stdin EOF");
-    fs::remove_dir_all(&home);
+    fs::remove_dir_all(&home).ignore();
 }
 
 fn code_of_value(r: prov_auth::AuthError!json::Value) -> string {
@@ -1262,9 +1262,9 @@ fn catalog_and_vibe_suite(t: &mut Suite) {
     home := scratch_home("vibe-iso");
     mut env := env_for(&home);
     env.set("MISTRAL_API_KEY", "sk-payg-studio");
-    mut auth := prov_auth::AuthManager::load(env)!;
+    mut auth := prov_auth::AuthManager::load(env).expect("load succeeds");
     t.eq(&auth.lane_key("mistral_vibe").0, "", "mistral-vibe: ignores pay-as-you-go MISTRAL_API_KEY");
-    auth.add_key_account(.MistralVibe, .Subscription, "default", "sk-vibe-sub")!;
+    auth.add_key_account(.MistralVibe, .Subscription, "default", "sk-vibe-sub").expect("add_key_account succeeds");
     t.eq(&auth.lane_key("mistral_vibe").0, "sk-vibe-sub", "mistral-vibe: reads stored Vibe subscription key");
 }
 

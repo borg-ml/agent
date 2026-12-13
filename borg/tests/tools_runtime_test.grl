@@ -39,7 +39,7 @@ fn scratch() -> string {
     }
     dir := f"/tmp/borg-tools-runtime-{me.pid}";
     fs::remove_dir_all(dir.bytes()) ?? ();
-    fs::create_dir_all(f"{dir}/ws/sub".bytes())!;
+    fs::create_dir_all(f"{dir}/ws/sub".bytes()).expect("create_dir_all succeeds");
     dir
 }
 
@@ -154,7 +154,7 @@ fn file_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
         r3.ok && (str_of(&r3, b"text") == "alpha") && bool_of(&r3, b"truncated"),
         "read_file max_bytes cap"
     );
-    fs::write(f"{ws}/bin.dat".bytes(), b"ab\x00cd")!;
+    fs::write(f"{ws}/bin.dat".bytes(), b"ab\x00cd").expect("write succeeds");
     r4 := tool_builtins::dispatch_builtin(ctx, b"read_file", b"{\"path\":\"bin.dat\"}");
     check(
         t,
@@ -180,7 +180,7 @@ fn file_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
         (fs::read(f"{ws}/a/b/new.txt".bytes()) ?? u8[]) == b"alpha beta alpha\nline2\nline3\n",
         "ambiguous edit leaves the file"
     );
-    before := fs::read(f"{ws}/a/b/new.txt".bytes())!;
+    before := fs::read(f"{ws}/a/b/new.txt".bytes()).expect("read succeeds");
     e2 := tool_builtins::dispatch_builtin(
         ctx,
         b"edit_file",
@@ -241,7 +241,7 @@ fn file_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
     );
     d3 := tool_builtins::dispatch_builtin(ctx, b"read_file", b"{\"path\":\"/etc/hostname\"}");
     check(t, !d3.ok && d3.approval_required, "read outside the workspace needs approval");
-    fs::symlink(b"/tmp", f"{ws}/escape".bytes())!;
+    fs::symlink(b"/tmp", f"{ws}/escape".bytes()).expect("symlink succeeds");
     d4 := tool_builtins::dispatch_builtin(
         ctx,
         b"write_file",
@@ -260,10 +260,10 @@ fn file_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
 }
 
 fn list_search_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
-    fs::create_dir_all(f"{ws}/.git".bytes())!;
-    fs::write(f"{ws}/.git/HEAD".bytes(), b"needle in git\n")!;
-    fs::write(f"{ws}/sub/one.txt".bytes(), b"first\nthe needle here\n")!;
-    fs::write(f"{ws}/sub/two.txt".bytes(), b"needle again\nnope\nneedle third\n")!;
+    fs::create_dir_all(f"{ws}/.git".bytes()).expect("create_dir_all succeeds");
+    fs::write(f"{ws}/.git/HEAD".bytes(), b"needle in git\n").expect("write succeeds");
+    fs::write(f"{ws}/sub/one.txt".bytes(), b"first\nthe needle here\n").expect("write succeeds");
+    fs::write(f"{ws}/sub/two.txt".bytes(), b"needle again\nnope\nneedle third\n").expect("write succeeds");
     l1 := tool_builtins::dispatch_builtin(ctx, b"list_files", b"{\"path\":\".\"}");
     mut names := string[];
     if let Some(v) = l1.result.get(b"entries") {
@@ -418,7 +418,7 @@ fn image_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
     }
     png := ffi_media::take_buf(&mut buf);
     check(t, rc == 0 && png.len() > 8, "synthesized PNG");
-    fs::write(f"{ws}/img.png".bytes(), &png)!;
+    fs::write(f"{ws}/img.png".bytes(), &png).expect("write succeeds");
     i1 := tool_builtins::dispatch_builtin(ctx, b"inspect_image", b"{\"paths\":[\"img.png\"]}");
     text := json::to_text(&i1.result);
     check(
@@ -448,7 +448,7 @@ fn image_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
             check(t, false, f"inspect_image resize: {e.show()}");
         }
     }
-    fs::write(f"{ws}/fake.png".bytes(), b"not an image")!;
+    fs::write(f"{ws}/fake.png".bytes(), b"not an image").expect("write succeeds");
     i2 := tool_builtins::dispatch_builtin(ctx, b"inspect_image", b"{\"path\":\"fake.png\"}");
     check(t, !i2.ok, "inspect_image rejects non-images");
 }
@@ -458,7 +458,7 @@ fn value_text(o: &tool_codemode::EvalOutcome) -> string {
 }
 
 fn codemode_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
-    here := fs::current_dir()!.show();
+    here := fs::current_dir().expect("current_dir succeeds").show();
     config := tool_codemode::default_config(f"{here}/python/borg_worker.py".bytes(), ws.bytes());
     mut w := tool_codemode::CodeWorker::new(config);
     check(t, !w.is_running() && (w.rss_bytes() == 0), "worker starts lazily");
@@ -645,7 +645,7 @@ fn runtime_exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &stri
         "prompt listing respects its budget"
     );
 
-    here := fs::current_dir()!.show();
+    here := fs::current_dir().expect("current_dir succeeds").show();
     py := f"{here}/python/borg_worker.py";
     mut w := tool_codemode::CodeWorker::new(tool_codemode::config_for_runtime(b"python", py.bytes(), ws.bytes()));
     w.set_catalog(&tools);
@@ -688,7 +688,7 @@ fn main() {
     mut t := Tally { pass: 0, fail: 0 };
     dir := scratch();
     ws := f"{dir}/ws";
-    mut ctx := tool_builtins::new_context(ws.bytes(), tool_registry::PermissionMode::Auto)!;
+    mut ctx := tool_builtins::new_context(ws.bytes(), tool_registry::PermissionMode::Auto).expect("new_context succeeds");
     x0 := tool_builtins::dispatch_builtin(&ctx, b"exec", b"{\"cmd\":\"true\"}");
     check(&mut t, !x0.ok && x0.approval_required, "exec needs approval in Auto mode until granted");
     ctx.policy.grant(b"exec");

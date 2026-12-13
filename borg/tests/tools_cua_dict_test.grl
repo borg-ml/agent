@@ -862,8 +862,8 @@ fn cua_tests(t: &mut Tally) {
     check(t, sidecar.wayland_display.starts_with(b"borg-private-"), "sidecar wayland display name");
     check(t, sidecar.width == 1280 && sidecar.height == 960, "sidecar readiness size");
     check(t, sidecar.is_running(), "sidecar running");
-    verifier := tool_registry::ConfirmationVerifier::new(&secret())!;
-    approver := tool_registry::ConfirmationVerifier::new(&secret())!;
+    verifier := tool_registry::ConfirmationVerifier::new(&secret()).expect("new succeeds");
+    approver := tool_registry::ConfirmationVerifier::new(&secret()).expect("new succeeds");
     mut c: tool_cua::CuaClient;
     match sidecar.connect(b"sess-cua", verifier) {
         e: tool_cua::CuaError => {
@@ -879,12 +879,12 @@ fn cua_tests(t: &mut Tally) {
     check(t, c.width == 1280, "client learned the display size");
     none := obj(json::Member[]);
 
-    caps := c.execute(&tool_cua::call_ctx(b"c1"), b"capabilities", &none)!;
+    caps := c.execute(&tool_cua::call_ctx(b"c1"), b"capabilities", &none).expect("execute succeeds");
     check(t, json::to_text(&caps.result).contains("\"pointer_click\""), "capabilities lists ops");
-    health := c.execute(&tool_cua::call_ctx(b"c2"), b"health", &none)!;
+    health := c.execute(&tool_cua::call_ctx(b"c2"), b"health", &none).expect("execute succeeds");
     check(t, get_bool(&health.result, "healthy"), "health");
 
-    lw := c.execute(&tool_cua::call_ctx(b"c3"), b"list_windows", &none)!;
+    lw := c.execute(&tool_cua::call_ctx(b"c3"), b"list_windows", &none).expect("execute succeeds");
     text := json::to_text(&lw.result);
     check(
         t,
@@ -1078,7 +1078,7 @@ fn cua_tests(t: &mut Tally) {
             member("y", json::Value::Int(60))
         ]
     );
-    wrong := approver.approval_mac(&c.action_hash(b"p2", b"pointer_click", &other)!);
+    wrong := approver.approval_mac(&c.action_hash(b"p2", b"pointer_click", &other).expect("action_hash succeeds"));
     check(
         t,
         refused_with(
@@ -1091,7 +1091,7 @@ fn cua_tests(t: &mut Tally) {
         "confirmation for another action hash refused"
     );
     // Approved too long ago.
-    old := approver.approval_mac(&c.action_hash(b"p3", b"pointer_click", &pay)!);
+    old := approver.approval_mac(&c.action_hash(b"p3", b"pointer_click", &pay).expect("action_hash succeeds"));
     check(
         t,
         refused_with(
@@ -1103,7 +1103,7 @@ fn cua_tests(t: &mut Tally) {
         ),
         "expired confirmation refused"
     );
-    future := approver.approval_mac(&c.action_hash(b"p3b", b"pointer_click", &pay)!);
+    future := approver.approval_mac(&c.action_hash(b"p3b", b"pointer_click", &pay).expect("action_hash succeeds"));
     check(
         t,
         refused_with(
@@ -1116,7 +1116,7 @@ fn cua_tests(t: &mut Tally) {
         "future-dated confirmation refused"
     );
     check(t, count(&info(&mut c), "buttons") == before, "refused clicks never reached the display");
-    good := approver.approval_mac(&c.action_hash(b"p4", b"pointer_click", &pay)!);
+    good := approver.approval_mac(&c.action_hash(b"p4", b"pointer_click", &pay).expect("action_hash succeeds"));
     check(
         t,
         runs(&mut c, &confirmed("p4", good, wall_ms(), 60000), "pointer_click", &pay),
@@ -1262,7 +1262,7 @@ fn cua_tests(t: &mut Tally) {
         ),
         "close_window"
     );
-    lw2 := c.execute(&tool_cua::call_ctx(b"c15"), b"list_windows", &none)!;
+    lw2 := c.execute(&tool_cua::call_ctx(b"c15"), b"list_windows", &none).expect("execute succeeds");
     check(t, !json::to_text(&lw2.result).contains("\"Terminal\""), "closed window is gone");
     match c.execute(
         &tool_cua::call_ctx(b"c16"),
@@ -1380,8 +1380,8 @@ fn dictation_tests(t: &mut Tally) {
         "pure silence trims to nothing"
     );
 
-    wav := tool_dictation::encode_wav(&trimmed)!;
-    back := tool_dictation::decode_wav(&wav)!;
+    wav := tool_dictation::encode_wav(&trimmed).expect("encode_wav succeeds");
+    back := tool_dictation::decode_wav(&wav).expect("decode_wav succeeds");
     check(
         t,
         (back.format == 1) && (back.channels == 1) && (back.sample_rate == 16000) && (
@@ -1431,7 +1431,7 @@ fn dictation_tests(t: &mut Tally) {
     d.release();
     check(t, d.is(.Degraded), "release without weights degrades");
     check(t, d.reason().contains("not installed"), "degraded reason names the weights");
-    kept := tool_dictation::decode_wav(d.last_wav()) ?? tool_dictation::decode_wav(&wav)!;
+    kept := tool_dictation::decode_wav(d.last_wav()) ?? tool_dictation::decode_wav(&wav).expect("decode_wav succeeds");
     check(
         t,
         (d.last_wav().len() > 44) && (kept.data == trimmed),

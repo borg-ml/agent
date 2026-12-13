@@ -148,7 +148,7 @@ fn audio_backend() -> (string, bool) {
         b := ffi_media::borg_audio_backend_detect(.Auto);
         found = b.i32() != ffi_media::BorgAudioBackend::Auto.i32();
         if found {
-            name = ffi_media::borg_audio_backend_name(b).to_bytes();
+            name = ffi_media::borg_audio_backend_name(b).to_bytes() ?? u8[];
         }
     }
     (name.text(), found)
@@ -159,8 +159,8 @@ fn probe_from(rc: i32, rt: ffi_media::BorgDictRuntime) -> RuntimeProbe {
     mut model_id := u8[];
     mut accel := u8[];
     unsafe {
-        model_id = ffi_media::borg_dict_model_id(rt.model).to_bytes();
-        accel = ffi_media::borg_dict_accel_id(rt.accel).to_bytes();
+        model_id = ffi_media::borg_dict_model_id(rt.model).to_bytes() ?? u8[];
+        accel = ffi_media::borg_dict_accel_id(rt.accel).to_bytes() ?? u8[];
     }
     mut error := "".to_string();
     if rc != ffi_media::BORG_OK {

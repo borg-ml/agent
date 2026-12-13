@@ -36,15 +36,15 @@ fn rejected(b: &[u8]) -> bool {
 fn control_preempts_bulk_flood() {
     mut s := net_mux::Scheduler::new(1 << 30, 1 << 30);
     for i in 200 {
-        s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 9, 0, bytes_of(4096, 0xaa))!;
+        s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 9, 0, bytes_of(4096, 0xaa)).expect("enqueue succeeds");
     }
     for i in 3 {
         f := s.dequeue_next() ?? panic("bulk");
         assert(f.lane.u64() == net_mux::L3_BULK);
     }
-    s.enqueue(net_mux::L0_CONTROL, kind(.SteerTurn), 1, 0, bytes_of(40, 1))!;
-    s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.SendPrompt), 1, 0, bytes_of(40, 2))!;
-    s.enqueue(net_mux::L0_CONTROL, kind(.ApproveAction), 1, 0, bytes_of(40, 3))!;
+    s.enqueue(net_mux::L0_CONTROL, kind(.SteerTurn), 1, 0, bytes_of(40, 1)).expect("enqueue succeeds");
+    s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.SendPrompt), 1, 0, bytes_of(40, 2)).expect("enqueue succeeds");
+    s.enqueue(net_mux::L0_CONTROL, kind(.ApproveAction), 1, 0, bytes_of(40, 3)).expect("enqueue succeeds");
     a := s.dequeue_next() ?? panic("steer");
     b := s.dequeue_next() ?? panic("approve");
     c := s.dequeue_next() ?? panic("prompt");
@@ -63,11 +63,11 @@ fn lane_rules_and_bulk_cap() {
     assert(is_err(s.enqueue(net_mux::L0_CONTROL, kind(.Ping), 1, net_mux::FLAG_KEY_UPDATE, u8[]), .BadFlags));
     assert(is_err(s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 1, 0, bytes_of(4097, 0)), .TooLarge));
     assert(is_err(s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(65536, 0)), .TooLarge));
-    s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 1, 0, bytes_of(4096, 0))!;
-    s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(65535, 0))!;
+    s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 1, 0, bytes_of(4096, 0)).expect("enqueue succeeds");
+    s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(65535, 0)).expect("enqueue succeeds");
 
     blob := bytes_of(10000, 7);
-    n := s.enqueue_bulk(kind(.BlobChunkEvt), 4, blob[..])!;
+    n := s.enqueue_bulk(kind(.BlobChunkEvt), 4, blob[..]).expect("enqueue_bulk succeeds");
     assert(n == 3);
     assert(s.queued_frames(net_mux::L3_BULK) == 4);
     mut sizes := u64[];
@@ -96,14 +96,14 @@ fn header_parity_with_borg_crypto() {
     for i in 16 {
         assert(wire[i] == want[i]);
     }
-    back := net_mux::unpack_header(wire[..])!;
+    back := net_mux::unpack_header(wire[..]).expect("unpack_header succeeds");
     assert(back.seq == 0x0102030405060708 && back.stream_id == 0xbeef && back.payload_len == 0x0234);
     assert(back.flags == 3 && back.lane == 3 && back.kind == 17 && back.version == 1);
 
     // Key-update flag is accepted on receive; anything borg_aead_open rejects is rejected.
     mut ku := wire;
     ku[0] = 0x17;
-    assert(net_mux::unpack_header(ku[..])!.flags == 7);
+    assert(net_mux::unpack_header(ku[..]).expect("unpack_header succeeds").flags == 7);
     mut bad := wire;
     bad[0] = 0x23;
     assert(rejected(bad[..]));
@@ -127,14 +127,14 @@ fn window_accounting_and_backpressure() {
     l1 := net_mux::L1_FOCUSED_LIVE;
     delta := kind(.RenderBlockDelta);
     for i in 3 {
-        s.enqueue(l1, delta, 1, 0, bytes_of(4000, 1))!;
+        s.enqueue(l1, delta, 1, 0, bytes_of(4000, 1)).expect("enqueue succeeds");
     }
     assert(s.dequeue_next().is_some());
     assert(s.dequeue_next().is_some());
     assert(s.lane_credit(l1).tx_window == 2000);
     // L1 is out of credit: it must not block L2 or control, and nothing else is sendable.
-    s.enqueue(net_mux::L2_BACKGROUND, kind(.SessionSummary), 2, 0, bytes_of(500, 2))!;
-    s.enqueue(net_mux::L0_CONTROL, kind(.GrantCredit), 0, 0, bytes_of(24, 3))!;
+    s.enqueue(net_mux::L2_BACKGROUND, kind(.SessionSummary), 2, 0, bytes_of(500, 2)).expect("enqueue succeeds");
+    s.enqueue(net_mux::L0_CONTROL, kind(.GrantCredit), 0, 0, bytes_of(24, 3)).expect("enqueue succeeds");
     assert((s.dequeue_next() ?? panic("ctl")).lane.u64() == net_mux::L0_CONTROL);
     assert((s.dequeue_next() ?? panic("l2")).lane.u64() == net_mux::L2_BACKGROUND);
     assert(s.dequeue_next().is_none());
@@ -145,17 +145,17 @@ fn window_accounting_and_backpressure() {
 
     // Queue memory cap.
     for i in 5 {
-        s.enqueue(l1, delta, 1, 0, bytes_of(4000, 1))!;
+        s.enqueue(l1, delta, 1, 0, bytes_of(4000, 1)).expect("enqueue succeeds");
     }
     assert(is_err(s.enqueue(l1, delta, 1, 0, bytes_of(1, 1)), .QueueFull));
     assert(s.queued_bytes(l1) == 20000);
 
     // Receive window: the peer may not exceed it; consumption returns credit in half-window steps.
-    s.on_receive(l1, delta, 0, 6000)!;
+    s.on_receive(l1, delta, 0, 6000).expect("on_receive succeeds");
     assert(is_err(s.on_receive(l1, delta, 0, 4001), .FlowControl));
-    s.on_receive(l1, delta, 0, 4000)!;
+    s.on_receive(l1, delta, 0, 4000).expect("on_receive succeeds");
     assert(s.lane_credit(l1).rx_window == 0);
-    s.on_receive(net_mux::L0_CONTROL, kind(.Ping), 0, 100)!;
+    s.on_receive(net_mux::L0_CONTROL, kind(.Ping), 0, 100).expect("on_receive succeeds");
     assert(is_err(s.on_receive(net_mux::L0_CONTROL, delta, 0, 10), .LaneViolation));
     s.on_consumed(l1, 4000);
     assert(s.take_grant(l1) == 0);
@@ -168,12 +168,12 @@ fn window_accounting_and_backpressure() {
 fn l1_l2_fairness_is_bounded() {
     mut s := net_mux::Scheduler::new(1 << 30, 1 << 30);
     for i in 20 {
-        s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(10, 1))!;
+        s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(10, 1)).expect("enqueue succeeds");
     }
     for i in 2 {
-        s.enqueue(net_mux::L2_BACKGROUND, kind(.SubagentTreeDelta), 1, 0, bytes_of(10, 2))!;
+        s.enqueue(net_mux::L2_BACKGROUND, kind(.SubagentTreeDelta), 1, 0, bytes_of(10, 2)).expect("enqueue succeeds");
     }
-    s.enqueue(net_mux::L3_BULK, kind(.BlobChunkEvt), 1, 0, bytes_of(10, 3))!;
+    s.enqueue(net_mux::L3_BULK, kind(.BlobChunkEvt), 1, 0, bytes_of(10, 3)).expect("enqueue succeeds");
     mut lanes := u64[];
     while let Some(f) = s.dequeue_next() {
         lanes.push(f.lane.u64());
@@ -194,16 +194,16 @@ fn congested_summaries_coalesce() {
     mut s := net_mux::Scheduler::new(1 << 30, 1000);
     l2 := net_mux::L2_BACKGROUND;
     summary := kind(.SessionSummary);
-    s.enqueue(l2, summary, 7, 0, bytes_of(300, 1))!;
-    s.enqueue(l2, summary, 7, 0, bytes_of(300, 2))!;
+    s.enqueue(l2, summary, 7, 0, bytes_of(300, 1)).expect("enqueue succeeds");
+    s.enqueue(l2, summary, 7, 0, bytes_of(300, 2)).expect("enqueue succeeds");
     // Below half the cap nothing is coalesced.
     assert(s.queued_frames(l2) == 2);
-    s.enqueue(l2, summary, 8, 0, bytes_of(100, 3))!;
-    s.enqueue(l2, summary, 7, 0, bytes_of(200, 4))!;
+    s.enqueue(l2, summary, 8, 0, bytes_of(100, 3)).expect("enqueue succeeds");
+    s.enqueue(l2, summary, 7, 0, bytes_of(200, 4)).expect("enqueue succeeds");
     assert(s.queued_frames(l2) == 3);
     assert(s.queued_bytes(l2) == 600);
-    s.enqueue_superseding(l2, kind(.SubagentTreeDelta), 7, 0, bytes_of(50, 5))!;
-    s.enqueue_superseding(l2, kind(.SubagentTreeDelta), 7, 0, bytes_of(60, 6))!;
+    s.enqueue_superseding(l2, kind(.SubagentTreeDelta), 7, 0, bytes_of(50, 5)).expect("enqueue_superseding succeeds");
+    s.enqueue_superseding(l2, kind(.SubagentTreeDelta), 7, 0, bytes_of(60, 6)).expect("enqueue_superseding succeeds");
     assert(s.queued_frames(l2) == 4);
     mut fills := u64[];
     while let Some(f) = s.dequeue_next() {
@@ -211,8 +211,8 @@ fn congested_summaries_coalesce() {
     }
     assert(fills == u64[1, 4, 3, 6]);
     // Control frames are never coalesced away.
-    s.enqueue_superseding(net_mux::L0_CONTROL, kind(.CancelTurn), 1, 0, bytes_of(10, 1))!;
-    s.enqueue_superseding(net_mux::L0_CONTROL, kind(.CancelTurn), 1, 0, bytes_of(10, 2))!;
+    s.enqueue_superseding(net_mux::L0_CONTROL, kind(.CancelTurn), 1, 0, bytes_of(10, 1)).expect("enqueue_superseding succeeds");
+    s.enqueue_superseding(net_mux::L0_CONTROL, kind(.CancelTurn), 1, 0, bytes_of(10, 2)).expect("enqueue_superseding succeeds");
     assert(s.queued_frames(net_mux::L0_CONTROL) == 2);
 }
 

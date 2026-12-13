@@ -207,7 +207,7 @@ fn finder_at(c: &tui_qr::QrCode, x0: u64, y0: u64) -> bool {
 fn qr(st: &mut Stats) {
     // A symbol checked module for module against Nayuki's qrcodegen and decoded by zxing.
     known: u64[] = [33361791, 17120321, 24483677, 24501853, 24434525, 17157441, 33379711, 25600, 27021871, 7997978, 29739868, 32543302, 5713647, 28497810, 3555004, 6400758, 32791548, 68880, 33309008, 17110302, 24456703, 24433127, 24394954, 17132094, 33380487];
-    c := tui_qr::encode("https://borg.ml/pair".bytes())!;
+    c := tui_qr::encode("https://borg.ml/pair".bytes()).expect("encode succeeds");
     mut same := (c.version == 2) && (c.size == 25) && (c.mask == 4);
     for y in 25 {
         mut bits: u64 = 0;
@@ -223,7 +223,7 @@ fn qr(st: &mut Stats) {
     mut ok := true;
     for n in [1, 17, 18, 32, 100, 271, 272, 444, 1000, 2953] {
         data := payload(n);
-        code := tui_qr::encode(&data)!;
+        code := tui_qr::encode(&data).expect("encode succeeds");
         v := code.version;
         minimal := (tui_qr::byte_capacity(v) >= n) && ((v == 1) || (tui_qr::byte_capacity(v - 1) < n));
         last := code.size - 7;

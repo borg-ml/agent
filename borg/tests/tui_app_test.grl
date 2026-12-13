@@ -2438,20 +2438,20 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
 
     // 3. Non-blocking footer git commit & push + pull against a real temp git repo & bare remote.
     base := "/tmp/borg-tui-git-test".to_string();
-    _ := process::run(&args(&["rm", "-rf", &base]));
+    process::run(&args(&["rm", "-rf", &base])).ignore();
     remote := f"{base}/remote.git";
     work := f"{base}/work";
     work2 := f"{base}/work2";
-    _ := process::run(&args(&["mkdir", "-p", &base]));
-    _ := process::run(&args(&["git", "init", "--bare", &remote]));
-    _ := process::run(&args(&["git", "clone", &remote, &work]));
-    _ := process::run(&args(&["git", "-C", &work, "config", "user.name", "Test"]));
-    _ := process::run(&args(&["git", "-C", &work, "config", "user.email", "t@example.com"]));
-    _ := fs::write(f"{work}/a.txt".bytes(), b"v1\n");
-    _ := process::run(&args(&["git", "-C", &work, "add", "-A"]));
-    _ := process::run(&args(&["git", "-C", &work, "commit", "-m", "init"]));
-    _ := process::run(&args(&["git", "-C", &work, "push", "-u", "origin", "HEAD"]));
-    _ := fs::write(f"{work}/b.txt".bytes(), b"dirty change\n");
+    process::run(&args(&["mkdir", "-p", &base])).ignore();
+    process::run(&args(&["git", "init", "--bare", &remote])).ignore();
+    process::run(&args(&["git", "clone", &remote, &work])).ignore();
+    process::run(&args(&["git", "-C", &work, "config", "user.name", "Test"])).ignore();
+    process::run(&args(&["git", "-C", &work, "config", "user.email", "t@example.com"])).ignore();
+    fs::write(f"{work}/a.txt".bytes(), b"v1\n").ignore();
+    process::run(&args(&["git", "-C", &work, "add", "-A"])).ignore();
+    process::run(&args(&["git", "-C", &work, "commit", "-m", "init"])).ignore();
+    process::run(&args(&["git", "-C", &work, "push", "-u", "origin", "HEAD"])).ignore();
+    fs::write(f"{work}/b.txt".bytes(), b"dirty change\n").ignore();
     app.model.cwd = work.bytes().copy();
     app.git_enabled = true;
     app.git.invalidate(work.bytes());
@@ -2474,13 +2474,13 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
         !app.model.git_committing && (app.git_jobs.len() == 0) &&
         match &app.model.git { Some(g) => !g.dirty && (g.ahead == 0), None => false });
     // Push a commit from a second clone, then test non-blocking GitPull.
-    _ := process::run(&args(&["git", "clone", &remote, &work2]));
-    _ := process::run(&args(&["git", "-C", &work2, "config", "user.name", "Test"]));
-    _ := process::run(&args(&["git", "-C", &work2, "config", "user.email", "t@example.com"]));
-    _ := fs::write(f"{work2}/c.txt".bytes(), b"from remote\n");
-    _ := process::run(&args(&["git", "-C", &work2, "add", "-A"]));
-    _ := process::run(&args(&["git", "-C", &work2, "commit", "-m", "remote commit"]));
-    _ := process::run(&args(&["git", "-C", &work2, "push"]));
+    process::run(&args(&["git", "clone", &remote, &work2])).ignore();
+    process::run(&args(&["git", "-C", &work2, "config", "user.name", "Test"])).ignore();
+    process::run(&args(&["git", "-C", &work2, "config", "user.email", "t@example.com"])).ignore();
+    fs::write(f"{work2}/c.txt".bytes(), b"from remote\n").ignore();
+    process::run(&args(&["git", "-C", &work2, "add", "-A"])).ignore();
+    process::run(&args(&["git", "-C", &work2, "commit", "-m", "remote commit"])).ignore();
+    process::run(&args(&["git", "-C", &work2, "push"])).ignore();
     app.start_git_pull();
     check(st, "git pull starts asynchronously", app.model.git_pulling && (app.git_jobs.len() == 1));
     for _ in 120 {
@@ -2493,7 +2493,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     }
     check(st, "non-blocking git pull fetches remote file",
         !app.model.git_pulling && fs::exists(f"{work}/c.txt".bytes()));
-    _ := process::run(&args(&["rm", "-rf", &base]));
+    process::run(&args(&["rm", "-rf", &base])).ignore();
 
     // 4. Kitty protocol env fallback, viewport clamping, and overlay graphics clearing.
     check(st, "GHOSTTY_RESOURCES_DIR selects Kitty protocol",
@@ -3430,10 +3430,10 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
 
     // 3. Non-blocking async git status refresh spawns background job and populates model.git.
     base := "/tmp/borg-tui-async-git-test".to_string();
-    _ := process::run(&args(&["rm", "-rf", &base]));
-    _ := process::run(&args(&["mkdir", "-p", &base]));
-    _ := process::run(&args(&["git", "-C", &base, "init"]));
-    _ := fs::write(f"{base}/dirty.txt".bytes(), b"hi\n");
+    process::run(&args(&["rm", "-rf", &base])).ignore();
+    process::run(&args(&["mkdir", "-p", &base])).ignore();
+    process::run(&args(&["git", "-C", &base, "init"])).ignore();
+    fs::write(f"{base}/dirty.txt".bytes(), b"hi\n").ignore();
     app.model.cwd = base.bytes().copy();
     app.git_enabled = true;
     app.git.invalidate(base.bytes());
@@ -3444,12 +3444,12 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     while (app.git_jobs.len() != 0) && (tries < 200) {
         app.step_git_jobs(2010 + tries * 10);
         if app.git_jobs.len() != 0 {
-            _ := process::run(&args(&["sleep", "0.01"]));
+            process::run(&args(&["sleep", "0.01"])).ignore();
         }
         tries += 1;
     }
     check(st, "async git status populates model.git once background process finishes", app.git_jobs.len() == 0 && app.model.git.is_some());
-    _ := process::run(&args(&["rm", "-rf", &base]));
+    process::run(&args(&["rm", "-rf", &base])).ignore();
 }
 
 fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
@@ -3682,8 +3682,8 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     png_bytes := u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
     // Write valid PNG to temp file and paste its path so AppController::paste attaches it and flushes draft immediately!
     png_path := f"{dir}/shot.png";
-    _ := fs::create_dir_all(dir.bytes());
-    _ := fs::write(png_path.bytes(), &png_bytes);
+    fs::create_dir_all(dir.bytes()).ignore();
+    fs::write(png_path.bytes(), &png_bytes).ignore();
     d1.paste(png_path.bytes().copy());
     d1.paste(" look at nearby grass".bytes().copy());
     d1.tick(d1.draft_due_ms + 10);
@@ -3713,7 +3713,7 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     d2.feed_input(u8[3]);
     check(st, "second Ctrl+C restores image attachment before quit",
         d2.quit && (d2.state.composer.attachments.len() == 1) && (d2.state.composer.attachments[0].data == png_bytes));
-    _ := fs::remove_dir_all(dir.bytes());
+    fs::remove_dir_all(dir.bytes()).ignore();
 
     // 4. Default Fullscreen action inspector on click + live Code Mode stdout + Back to thread + Esc.
     mut ins := tui_app::AppController::new(100, 24);

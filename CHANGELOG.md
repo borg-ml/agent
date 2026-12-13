@@ -24,9 +24,9 @@ Git comparison.
   whenever the history replays a compaction block.
 
 - Local, CI and release builds all use the Grail commit pinned in
-  `borg/.grail-toolchain`, which is Grail 0.5.1. Local builds previously
-  used whatever `../grail` was at. `tools/grail-pin-check.sh` checks a
-  pin bump against every build path.
+  `borg/.grail-toolchain`, now Grail 0.6.0 plus 256 commits (66ed5092).
+  Local builds previously used whatever `../grail` was at.
+  `tools/grail-pin-check.sh` checks a pin bump against every build path.
 
 - The daemon no longer runs out of file descriptors after many sessions.
   Each session kept its idle Python and Bun workers, three pipes apiece,

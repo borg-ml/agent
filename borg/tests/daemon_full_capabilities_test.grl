@@ -146,7 +146,7 @@ fn start_mock(script: &str) -> (prov_router::Child, string) {
     argv.push("--port".to_string());
     argv.push("0".to_string());
     argv.push("--watch-stdin".to_string());
-    mut child := prov_router::spawn_child(&argv, b"")!;
+    mut child := prov_router::spawn_child(&argv, b"").expect("spawn_child succeeds");
     line := child.read_line(20000) ?? "".to_string();
     doc := prov_types::parse_json(line.bytes()) ?? json::Value::Null;
     (child, prov_types::text_of(&doc, b"url"))
@@ -585,7 +585,7 @@ fn start_script(path: &str, args: &string[]) -> (prov_router::Child, json::Value
     for a in args {
         argv.push(a.bytes().text());
     }
-    mut child := prov_router::spawn_child(&argv, b"")!;
+    mut child := prov_router::spawn_child(&argv, b"").expect("spawn_child succeeds");
     line := child.read_line(20000) ?? "".to_string();
     (child, prov_types::parse_json(line.bytes()) ?? json::Value::Null)
 }
@@ -683,12 +683,12 @@ fn test_config_search(t: &mut Tally, mock: &str) {
     cfg.provider = "".to_string();
     cfg.model = "".to_string();
     cfg.search_base = mock.to_string();
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     check(t, (d.cfg.provider == "claude") && (d.cfg.model == "model-from-config"), "config: default provider/model come from agent.toml when no flag set them");
     check(t, d.settings.compaction.idle_min_context_tokens == 123456, "config: user [compaction] threshold loaded");
     check(t, d.settings.compaction.after_answer, "config: project agent.toml overlays the user's [compaction]");
     raw := new_cmd();
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"cfg", b"", b"")!;
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"cfg", b"", b"").expect("create_session succeeds");
     (ok, out) := d.dispatch_tool(si, b"web_search", b"{\"query\":\"grail language\",\"max_results\":3,\"include_domains\":[\"example.org\"]}");
     check(t, ok && contains(out.bytes(), b"\"backend\":\"exa\""), f"search: Exa backend keyed from agent.toml answered ({out})");
     check(t, (count_of(out.bytes(), b"\"url\":") == 3) && contains(out.bytes(), b"example.org"), "search: max_results and include_domains honoured");
@@ -730,7 +730,7 @@ fn test_cua(t: &mut Tally) {
     mut prov := pchild;
     mut cfg := daemon_cfg(&root, &prov_types::text_of(&pinfo, b"url"));
     cfg.cua_socket = sock.bytes().text();
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "cua: client online");
@@ -807,7 +807,7 @@ fn test_extensions(t: &mut Tally, mock: &str) {
     uext := f"{root}/home/.config/borg/extensions/userext";
     write_text(&f"{uext}/blu.toml", "manifest_version = 1\nid = \"userext\"\nversion = \"1.0.0\"\n\n[workflows.ping]\nentrypoint = \"ping.py\"\nruntime = \"python\"\n\n[api.tools.ping]\nworkflow = \"ping\"\ndescription = \"Answer pong\"\n");
     write_text(&f"{uext}/ping.py", "print(\"pong\")\n");
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     names := d.tool_names();
     mut has_echo := false;
     mut has_ping := false;
@@ -819,7 +819,7 @@ fn test_extensions(t: &mut Tally, mock: &str) {
     notes := d.prompt_notes();
     check(t, contains(notes.bytes(), b"demo-skill") && contains(notes.bytes(), b"proj-skill"), "ext: extension and project skills summarised in the prefix");
     raw := new_cmd();
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"ext", b"", b"")!;
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"ext", b"", b"").expect("create_session succeeds");
     (ok, out) := d.dispatch_tool(si, b"ext__demo__echo", b"{\"text\":\"hi there\"}");
     check(t, ok && contains(out.bytes(), b"\"echo\":\"hi there\"") && contains(out.bytes(), f"{root}/ws".bytes()), f"ext: workflow ran in the session directory with its arguments ({out})");
     (pok, pout) := d.dispatch_tool(si, b"ext__userext__ping", b"{}");
@@ -861,9 +861,9 @@ fn test_codemode(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.search_base = mock.to_string();
     cfg.env.push(hdr("EXA_API_KEY", "exa-env-key"));
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     raw := new_cmd();
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"code", b"", b"")!;
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"code", b"", b"").expect("create_session succeeds");
     code := "borg.write('made.txt', 'from code mode' + chr(10))\\nborg.edit('notes.txt', 'original', 'changed')\\ns = borg.web_search(query='code mode search', max_results=2)\\ng = borg.create_goal(objective='ship wave 5d')\\np = borg.update_plan(plan=[{'content': 'wire tools', 'status': 'in_progress'}])\\n[s['backend'], len(s['results']), g['goal']['status'], p['revision'], borg.get_goal()['goal']['objective']]";
     mut body := "{\"code\":\"".to_string();
     body.append(code);
@@ -884,7 +884,7 @@ fn test_codemode(t: &mut Tally, mock: &str) {
     (e3, e3out) := d.dispatch_tool(si, b"python", b"{\"code\":\"r = borg.exec('sleep 30', async_=True)\\n[r['running'], borg.stop_watcher(watch_id=r['watch_id'])['stopped'], [w['watch_id'] for w in borg.list_watchers()['watchers'] if w.get('running')], borg.exec('echo quick')['stdout']]\"}");
     check(t, e3 && contains(e3out.bytes(), b"[true,true,[],\"quick\\n\"]"), f"codemode: async exec backgrounds at once, stop_watcher kills it, a quick exec still returns its output ({e3out})");
     // Each session owns its namespace: another session (e.g. a subagent) neither sees nor takes it.
-    si2 := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"code2", b"", b"")!;
+    si2 := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"code2", b"", b"").expect("create_session succeeds");
     (a1, _a1) := d.dispatch_tool(si, b"python", b"{\"code\":\"only_in_a = 1\"}");
     (b1, b1out) := d.dispatch_tool(si2, b"python", b"{\"code\":\"'only_in_a' in globals()\"}");
     check(t, a1 && b1 && contains(b1out.bytes(), b"\"value\":false"), f"codemode: a session does not see another session's globals ({b1out})");
@@ -923,8 +923,8 @@ fn test_background_waits(t: &mut Tally) {
     mut prov := child;
     mut cfg := daemon_cfg(&root, &prov_types::text_of(&hello, b"url"));
     cfg.permission = .FullAccess;
-    mut d := rt_daemon::Daemon::start(cfg)!;
-    si := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"bgwait", b"claude", b"mock-model")!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    si := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"bgwait", b"claude", b"mock-model").expect("create_session succeeds");
     d.submit_prompt(si, b"start the slow cell, then wait for it", false);
     deadline := now() + 60000;
     while d.session_busy(si) && (now() < deadline) {
@@ -964,9 +964,9 @@ fn test_cell_images(t: &mut Tally) {
     mut prov := child;
     mut cfg := daemon_cfg(&root, &prov_types::text_of(&hello, b"url"));
     cfg.permission = .FullAccess;
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     root_raw := new_cmd();
-    si := d.create_session(&root_raw, f"{root}/ws".bytes(), b"cellimg", b"claude", b"mock-model")!;
+    si := d.create_session(&root_raw, f"{root}/ws".bytes(), b"cellimg", b"claude", b"mock-model").expect("create_session succeeds");
     d.submit_prompt(si, b"look at dot.png", false);
     deadline := now() + 30000;
     while d.session_busy(si) && (now() < deadline) {
@@ -997,7 +997,7 @@ fn test_cell_images(t: &mut Tally) {
 
     // Verify top-level session committed 4 ImageRef blocks (step 0 auto-show, step 2 borg.show_image,
     // step 3 direct show_image, step 4 explicit show=True) and 0 for step 1 show=False.
-    root_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&root_raw)! };
+    root_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&root_raw).expect("from_slice succeeds") };
     root_blocks := rt_durable::read_blocks(&d.store, &root_sid, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
     mut root_imgs: u64 = 0;
     mut saw_cm_alt := false;
@@ -1019,7 +1019,7 @@ fn test_cell_images(t: &mut Tally) {
 
     // Now spawn a subagent (depth > 0) and run the exact same 5 steps: step 0 borg.image('dot.png')
     // must default to show=False (3 ImageRef blocks total instead of 4).
-    _ := fs::write(log.bytes(), b"");
+    fs::write(log.bytes(), b"").ignore();
     (sp_ok, sp_out) := tool(&mut d, si, "spawn_agent", "{\"task_name\":\"imgsub\",\"message\":\"inspect dot.png\"}");
     check(t, sp_ok && contains(sp_out.bytes(), b"/root/imgsub"), f"cellimg: spawned subagent ({sp_out})");
     sp_doc := prov_types::parse_json(sp_out.bytes()) ?? json::Value::Null;
@@ -1043,7 +1043,7 @@ fn test_cell_images(t: &mut Tally) {
     check(t, contains(&sub4, b"[images:1]") && contains(&sub4, b"\"shown\":true"),
         f"cellimg: subagent explicit borg.image(show=True) displays and attaches pixels ({sub4.text()})");
 
-    sub_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sub_raw)! };
+    sub_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sub_raw).expect("from_slice succeeds") };
     sub_blocks := rt_durable::read_blocks(&d.store, &sub_sid, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
     mut sub_imgs: u64 = 0;
     mut sub_explicit_alt := false;
@@ -1068,12 +1068,12 @@ fn test_cell_images(t: &mut Tally) {
 
 fn spawn_frame(sid: &[u8], cmd: &[u8], name: &[u8], prompt: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::SpawnSubagentBuilder::init_root(&mut b)!;
-    m.set_client_cmd_id(&mut b, cmd)!;
-    m.set_session_id(&mut b, sid)!;
-    m.set_task_name(&mut b, name)!;
-    m.set_prompt(&mut b, prompt)!;
-    b.finish(borg_proto::Kind::SpawnSubagent.u8().u64())!;
+    m := borg_proto::SpawnSubagentBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_client_cmd_id(&mut b, cmd).expect("set_client_cmd_id succeeds");
+    m.set_session_id(&mut b, sid).expect("set_session_id succeeds");
+    m.set_task_name(&mut b, name).expect("set_task_name succeeds");
+    m.set_prompt(&mut b, prompt).expect("set_prompt succeeds");
+    b.finish(borg_proto::Kind::SpawnSubagent.u8().u64()).expect("finish succeeds");
     b.bytes().copy()
 }
 
@@ -1083,7 +1083,7 @@ fn tool(d: &mut rt_daemon::Daemon, si: u64, name: &str, args: &str) -> (bool, st
 
 fn test_team(t: &mut Tally, mock: &str) {
     root := tmp_root("team");
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "team: client online");
@@ -1178,7 +1178,7 @@ fn test_team(t: &mut Tally, mock: &str) {
     d.shutdown();
 
     // Restart the daemon on the same SQLite WAL dir and verify the subagent tree survives.
-    mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     pi2 := d2.session_index(&sid) ?? 0;
     (r_ok, r_out) := tool(&mut d2, pi2, "list_agents", "{}");
     check(t, r_ok && contains(r_out.bytes(), b"\"path\":\"/root\"") && contains(r_out.bytes(), b"/root/worker1") && contains(r_out.bytes(), b"/root/worker2"), f"team: subagent tree restored across daemon restart ({r_out})");
@@ -1189,7 +1189,7 @@ fn test_team(t: &mut Tally, mock: &str) {
 fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     root := tmp_root("parity2");
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "parity2: client connected");
@@ -1278,7 +1278,7 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
 
     // 3. show_image with a real 1x1 GIF89a image (validating GIF/WebP format support).
     gif1 := u8[71,73,70,56,57,97,1,0,1,0,128,0,0,255,0,0,0,0,0,44,0,0,0,0,1,0,1,0,0,2,2,68,1,0,59];
-    _ := fs::write(f"{root}/ws/dot.gif".bytes(), &gif1);
+    fs::write(f"{root}/ws/dot.gif".bytes(), &gif1).ignore();
     (gi_ok, gi_out) := tool(&mut d, pi, "show_image", "{\"paths\":[\"dot.gif\"],\"caption\":\"red dot\"}");
     check(t, gi_ok && contains(gi_out.bytes(), b"\"width\":1") && contains(gi_out.bytes(), b"\"blob_id\""),
         f"parity2: show_image decodes GIF and stores blob ({gi_out})");
@@ -1298,14 +1298,14 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     fs::create_dir_all(ro_parent.bytes()) ?? ();
     fs::create_dir_all(f"{df_root}/run".bytes()) ?? ();
     fs::create_dir_all(f"{df_root}/ws".bytes()) ?? ();
-    _ := process::run(&[b"chmod".copy(), b"0555".copy(), ro_parent.bytes().copy()]);
+    process::run(&[b"chmod".copy(), b"0555".copy(), ro_parent.bytes().copy()]).ignore();
     mut df_cfg := daemon_cfg(&df_root, mock);
     df_cfg.data_dir = f"{ro_parent}/data";
     df_cfg.config_dir = f"{ro_parent}/cfg";
-    mut dd := rt_daemon::Daemon::start(df_cfg)!;
+    mut dd := rt_daemon::Daemon::start(df_cfg).expect("start succeeds");
     check(t, dd.is_disk_full() && dd.startup_memory_only, "diskfull: daemon boots cleanly into memory-only mode when data/config dirs are unwritable");
     df_sid := u8[42; 16];
-    df_si := dd.create_session(&df_sid, f"{df_root}/ws".bytes(), b"disk full test", b"claude", b"mock-model")!;
+    df_si := dd.create_session(&df_sid, f"{df_root}/ws".bytes(), b"disk full test", b"claude", b"mock-model").expect("create_session succeeds");
     // Model request MUST include explicit disk-full notice so the agent is aware and can address it!
     df_req := dd.turn_request(df_si);
     mut agent_notified := false;
@@ -1323,25 +1323,25 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     }
     check(t, agent_notified, "diskfull: turn_request injects disk-full notice directly into agent context");
     // show_image also works with zero disk I/O via in-memory blobs!
-    _ := fs::write(f"{df_root}/ws/dot.gif".bytes(), &gif1);
+    fs::write(f"{df_root}/ws/dot.gif".bytes(), &gif1).ignore();
     (df_im_ok, df_im_out) := tool(&mut dd, df_si, "show_image", "{\"paths\":[\"dot.gif\"]}");
     check(t, df_im_ok && contains(df_im_out.bytes(), b"\"blob_id\""), f"diskfull: show_image succeeds in memory-only mode ({df_im_out})");
     dd.shutdown();
-    _ := process::run(&[b"chmod".copy(), b"0700".copy(), ro_parent.bytes().copy()]);
+    process::run(&[b"chmod".copy(), b"0700".copy(), ro_parent.bytes().copy()]).ignore();
     rm_rf(df_root.bytes());
 }
 
 fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
     root := tmp_root("instant_effort_prompt");
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "instant_effort_prompt: client connected");
 
     // 1. gemini-4-neon clamps unsupported effort ("max") to "xhigh" and omits "max" from offers.
     gsid := u8[77; 16];
-    gsi := d.create_session(&gsid, f"{root}/ws".bytes(), b"gemini effort", b"gemini", b"gemini-4-neon")!;
+    gsi := d.create_session(&gsid, f"{root}/ws".bytes(), b"gemini effort", b"gemini", b"gemini-4-neon").expect("create_session succeeds");
     mut rpc := rpc_open(&f"{root}/run/borgd.sock");
     gkey := tui_app::format_uuid(&gsid);
     set_p := prov_types::parse_json(f"{{\"session_id\":\"{gkey.text()}\",\"key\":\"effort\",\"value\":\"max\"}}".bytes()) ?? json::Value::Null;
@@ -1352,7 +1352,7 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
 
     // 2. Pasting a > 4000-byte prompt preserves the full message (no 4000-byte notice truncation).
     lsid := u8[78; 16];
-    lsi := d.create_session(&lsid, f"{root}/ws".bytes(), b"long prompt", b"claude", b"mock-model")!;
+    lsi := d.create_session(&lsid, f"{root}/ws".bytes(), b"long prompt", b"claude", b"mock-model").expect("create_session succeeds");
     mut long_prompt := u8[];
     for _ in 1200 {
         long_prompt.append(b"0123456789");
@@ -1362,7 +1362,7 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
         d.submit_prompt(lsi, &long_prompt, false);
         d.cancel_turn(lsi, b"stop after commit");
     }
-    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&lsid)! };
+    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&lsid).expect("from_slice succeeds") };
     blocks := rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
     mut prompt_count: u64 = 0;
     for blk in &blocks {
@@ -1417,7 +1417,7 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
 
     // 4. Assistant Markdown blocks stamp model, effort, and non-standard priority tier (omitting standard tier).
     msid := u8[79; 16];
-    msi := d.create_session(&msid, f"{root}/ws".bytes(), b"meta fast", b"claude", b"claude-opus-5-5")!;
+    msi := d.create_session(&msid, f"{root}/ws".bytes(), b"meta fast", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
     mkey := tui_app::format_uuid(&msid);
     _ := rpc_call(&mut rpc, &mut c, &mut d, 10, "settings.set",
         prov_types::parse_json(f"{{\"session_id\":\"{mkey.text()}\",\"key\":\"effort\",\"value\":\"high\"}}".bytes()) ?? json::Value::Null);
@@ -1425,7 +1425,7 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
         prov_types::parse_json(f"{{\"session_id\":\"{mkey.text()}\",\"key\":\"fast\",\"value\":\"true\"}}".bytes()) ?? json::Value::Null);
     d.submit_prompt(msi, b"say hi", false);
     _ := spin_until_idle(&mut c, &mut d, msi, 5000);
-    msid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&msid)! };
+    msid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&msid).expect("from_slice succeeds") };
     mblocks := rt_durable::read_blocks(&d.store, &msid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
     mut fast_meta := "".to_string();
     for blk in &mblocks {
@@ -1465,14 +1465,14 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
 fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
     root := tmp_root("cancel_pending");
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     mut rpc := rpc_open(&f"{root}/run/borgd.sock");
 
     // 1. Cancel with pending queued human messages immediately starts a fresh turn with them
     // merged and records them durably in canonical model history (never losing user messages).
     sid := u8[81; 16];
-    si := d.create_session(&sid, f"{root}/ws".bytes(), b"cancel pending", b"claude", b"mock-model")!;
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"cancel pending", b"claude", b"mock-model").expect("create_session succeeds");
     d.submit_prompt(si, b"slow initial task", false);
     _ := tool(&mut d, si, "create_goal", "{\"objective\":\"finish the pending work\"}");
     d.submit_prompt(si, b"stop the release", false);
@@ -1525,9 +1525,9 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
     // 2. Subagent team.roster accurately settles completed subagents to inactive `idle_ready`
     // (never stuck `running`), and `interrupt_agent` hard-stops a subagent without auto-starting its queue.
     psid := u8[82; 16];
-    psi := d.create_session(&psid, f"{root}/ws".bytes(), b"team status", b"claude", b"mock-model")!;
+    psi := d.create_session(&psid, f"{root}/ws".bytes(), b"team status", b"claude", b"mock-model").expect("create_session succeeds");
     pkey := tui_app::format_uuid(&psid);
-    (ci, _) := d.spawn_agent(psi, b"worker_done", b"say hi", b"", b"")!;
+    (ci, _) := d.spawn_agent(psi, b"worker_done", b"say hi", b"", b"").expect("spawn_agent succeeds");
     wt0 := now();
     while (now() < wt0 + 4000) && d.session_busy(ci) {
         d.step(10);
@@ -1550,7 +1550,7 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
 
     // 3. `show_image` and `emit_blob_blocks` preserve full 2000x1200 display resolution (not 1568px).
     isid := u8[83; 16];
-    isi := d.create_session(&isid, f"{root}/ws".bytes(), b"hires img", b"claude", b"mock-model")!;
+    isi := d.create_session(&isid, f"{root}/ws".bytes(), b"hires img", b"claude", b"mock-model").expect("create_session succeeds");
     mut big_rgba := u8[90; 2000 * 1200 * 4];
     for p in 2000 * 1200 {
         big_rgba[p * 4 + 3] = 255;
@@ -1562,13 +1562,13 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
         brc = ffi_media::borg_img_encode_png(big_im, &mut big_png_buf);
     }
     big_png := if brc == 0 { ffi_media::take_buf(&mut big_png_buf) } else { u8[] };
-    _ := fs::write(f"{root}/ws/hires.png".bytes(), &big_png);
+    fs::write(f"{root}/ws/hires.png".bytes(), &big_png).ignore();
     (sh_ok, sh_out) := tool(&mut d, isi, "show_image", "{\"paths\":[\"hires.png\"]}");
     check(t, sh_ok && contains(sh_out.bytes(), b"\"width\":2000") && contains(sh_out.bytes(), b"\"height\":1200"),
         f"hires image: show_image preserves 2000x1200 without 1568px downscale ({sh_out})");
 
     // Extract blob_id from show_image output and verify emit_blob_blocks keeps full 2000x1200 too.
-    isid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&isid)! };
+    isid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&isid).expect("from_slice succeeds") };
     iblocks := rt_durable::read_blocks(&d.store, &isid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
     mut hex_blob := "".to_string();
     for blk in &iblocks {
@@ -1584,7 +1584,7 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
     check(t, hex_blob.len() == 64, "hires image: ImageRef block stored 2000x1200 blob");
     if hex_blob.len() == 64 {
         isid2 := u8[84; 16];
-        isi2 := d.create_session(&isid2, f"{root}/ws".bytes(), b"hires prompt", b"claude", b"mock-model")!;
+        isi2 := d.create_session(&isid2, f"{root}/ws".bytes(), b"hires prompt", b"claude", b"mock-model").expect("create_session succeeds");
         mut blob_list := string[];
         blob_list.push(hex_blob);
         d.submit_prompt_with_blobs(isi2, b"inspect hires", false, &blob_list, true);
@@ -1618,7 +1618,7 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
         }
         check(t, (sent_w > 0) && (sent_w <= 1568) && (sent_w.u64() * sent_h.u64() <= 1150000), f"hires image: request sends a model-sized JPEG ({sent_w}x{sent_h})");
         d.cancel_turn(isi2, b"stop after emit");
-        isid2_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&isid2)! };
+        isid2_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&isid2).expect("from_slice succeeds") };
         iblocks2 := rt_durable::read_blocks(&d.store, &isid2_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
         mut emit_hires_ok := false;
         for blk in &iblocks2 {
@@ -1644,15 +1644,15 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
 fn test_subagent_routing_and_acp_mcp_enrichment(t: &mut Tally, mock: &str) {
     root := tmp_root("sub_acp_mcp");
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     sid := u8[87; 16];
-    si := d.create_session(&sid, f"{root}/ws".bytes(), b"subagent routing", b"claude", b"mock-model")!;
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"subagent routing", b"claude", b"mock-model").expect("create_session succeeds");
     spin(&mut c, &mut d, 150);
 
     // 1. Subagent user-cancel and direct human turn must NOT wake/spam parent main thread.
-    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid)! };
-    (ci, _) := d.spawn_agent(si, b"worker-quiet", b"do background work", b"", b"")!;
+    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid).expect("from_slice succeeds") };
+    (ci, _) := d.spawn_agent(si, b"worker-quiet", b"do background work", b"", b"").expect("spawn_agent succeeds");
     spin(&mut c, &mut d, 1200);
     parent_blocks_before := (rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]).len();
     // Direct human turn on subagent (`submit_prompt` -> `user_prompt` -> `user_direct = true`).
@@ -1729,10 +1729,10 @@ fn test_subagent_routing_and_acp_mcp_enrichment(t: &mut Tally, mock: &str) {
 fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock: &str) {
     root := tmp_root("acp_enrich_live");
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     sid := u8[88; 16];
-    si := d.create_session(&sid, f"{root}/ws".bytes(), b"acp enrich", b"claude", b"mock-model")!;
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"acp enrich", b"claude", b"mock-model").expect("create_session succeeds");
     spin(&mut c, &mut d, 100);
     sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
 
@@ -1790,14 +1790,14 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
     check(t, ggok && contains(ggout.bytes(), b"\"created_ms\"") && contains(ggout.bytes(), b"\"updated_ms\""), f"goal_json exposes created_ms alongside updated_ms ({ggout})");
 
     // 3. Code Mode worker emits live output frames captured by EvalRun before completion.
-    rr := fs::current_dir()!.show();
+    rr := fs::current_dir().expect("current_dir succeeds").show();
     cfg := tool_codemode::default_config(f"{rr}/python/borg_worker.py".bytes(), f"{root}/ws".bytes());
     mut w := tool_codemode::CodeWorker::new(cfg);
     match w.start() {
         e: tool_builtins::ToolError => { check(t, false, f"worker start failed: {e.show()}"); },
         _ => {
             mut run := w.begin_eval_as(b"python", b"import time\nprint('live_chunk_1', flush=True)\ntime.sleep(0.15)\nprint('live_chunk_2', flush=True)", 10000);
-            ctx := tool_builtins::new_context(f"{root}/ws".bytes(), .FullAccess)!;
+            ctx := tool_builtins::new_context(f"{root}/ws".bytes(), .FullAccess).expect("new_context succeeds");
             mut saw_live_before_done := false;
             mut live_buf := u8[];
             mut deadline := now() + 5000;
@@ -1822,7 +1822,7 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
 
     // 4. Cross-workspace send_message defaults to steer and pushes directly into an active target session.
     peer_raw := u8[89; 16];
-    pi2 := d.create_session(&peer_raw, f"{root}/ws".bytes(), b"other workspace", b"claude", b"mock-model")!;
+    pi2 := d.create_session(&peer_raw, f"{root}/ws".bytes(), b"other workspace", b"claude", b"mock-model").expect("create_session succeeds");
     d.submit_prompt(si, b"busy target turn", false);
     check(t, d.session_busy(si), "target session active before peer push");
     target_addr := f"participant:{sid_obj.uuid.format()}";
@@ -1889,9 +1889,9 @@ fn test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(t: &mut Tal
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
     mut cfg := daemon_cfg(&root, mock);
     cfg.permission = .FullAccess;
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     sid := u8[91; 16];
-    si := d.create_session(&sid, f"{root}/ws".bytes(), b"root", b"claude", b"mock-model")!;
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"root", b"claude", b"mock-model").expect("create_session succeeds");
     sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
 
     // 1. update_plan emits a live structured `plan` notice block to the session journal.
@@ -1911,24 +1911,24 @@ fn test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(t: &mut Tal
     check(t, saw_plan_blk, "update_plan commits structured plan notice block");
 
     // 2. Subagent completed state & running-on-reboot resume + FullAccess recovery without approvals.
-    (ci_done, _) := d.spawn_agent(si, b"done_worker", b"finish quickly", b"", b"")!;
+    (ci_done, _) := d.spawn_agent(si, b"done_worker", b"finish quickly", b"", b"").expect("spawn_agent succeeds");
     wt := now();
     while (now() < wt + 5000) && d.session_busy(ci_done) {
         d.step(10);
     }
-    (ci_run, _) := d.spawn_agent(si, b"mid_worker", b"keep working", b"", b"")!;
-    mut dead_eff := rt_durable::effect_log_intent(&d.store, "eff-fullaccess-reboot", &sid_obj, borg_types::TurnId(9), "exec", .NonIdempotent, b"{\"cmd\":\"echo hi\"}", b"")!;
-    rt_durable::effect_mark_executing_as(&d.store, &mut dead_eff, Some(rt_durable::ProcessIdentity { pid: 4194001, start_ticks: 99999, boot_id: b"old-boot".text() }))!;
+    (ci_run, _) := d.spawn_agent(si, b"mid_worker", b"keep working", b"", b"").expect("spawn_agent succeeds");
+    mut dead_eff := rt_durable::effect_log_intent(&d.store, "eff-fullaccess-reboot", &sid_obj, borg_types::TurnId(9), "exec", .NonIdempotent, b"{\"cmd\":\"echo hi\"}", b"").expect("effect_log_intent succeeds");
+    rt_durable::effect_mark_executing_as(&d.store, &mut dead_eff, Some(rt_durable::ProcessIdentity { pid: 4194001, start_ticks: 99999, boot_id: b"old-boot".text() })).expect("effect_mark_executing_as succeeds");
     // An active goal between turns is resumable, but an explicit stop must survive restart.
     _ := tool(&mut d, si, "create_goal", "{\"objective\":\"finish the plan\"}");
     stop_id := u8[93; 16];
-    stopped := d.create_session(&stop_id, f"{root}/ws".bytes(), b"stop", b"claude", b"mock-model")!;
+    stopped := d.create_session(&stop_id, f"{root}/ws".bytes(), b"stop", b"claude", b"mock-model").expect("create_session succeeds");
     d.submit_prompt(stopped, b"work", false);
     _ := tool(&mut d, stopped, "create_goal", "{\"objective\":\"stay stopped\"}");
     d.cancel_turn(stopped, b"cancelled by user");
     // Recreate an older daemon's saved combination: idle, last turn cancelled, goal active.
     stale_id := u8[94; 16];
-    stale := d.create_session(&stale_id, f"{root}/ws".bytes(), b"old stop", b"claude", b"mock-model")!;
+    stale := d.create_session(&stale_id, f"{root}/ws".bytes(), b"old stop", b"claude", b"mock-model").expect("create_session succeeds");
     d.submit_prompt(stale, b"work", false);
     d.cancel_turn(stale, b"cancelled by user");
     _ := tool(&mut d, stale, "create_goal", "{\"objective\":\"do not restart\"}");
@@ -1942,7 +1942,7 @@ fn test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(t: &mut Tal
     // - mid_worker (phase="running") automatically resumes on boot!
     mut cfg2 := daemon_cfg(&root, mock);
     cfg2.permission = .FullAccess;
-    mut d2 := rt_daemon::Daemon::start(cfg2)!;
+    mut d2 := rt_daemon::Daemon::start(cfg2).expect("start succeeds");
     si2 := d2.session_index(&sid) ?? 0;
     check(t, d2.pending_approvals(si2) == 0, "FullAccess reboot recovery raises 0 approval prompts");
     check(t, d2.session_busy(si2), "restart continues an idle active goal");
@@ -1975,7 +1975,7 @@ fn test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(t: &mut Tal
 
     // 4. Active /goal auto-continues and auto-blocks after 3 idle continuation turns.
     gsid := u8[92; 16];
-    gsi := d2.create_session(&gsid, f"{root}/ws".bytes(), b"goal test", b"claude", b"mock-model")!;
+    gsi := d2.create_session(&gsid, f"{root}/ws".bytes(), b"goal test", b"claude", b"mock-model").expect("create_session succeeds");
     (cg_ok, _) := tool(&mut d2, gsi, "create_goal", "{\"objective\":\"finish goal loop\"}");
     check(t, cg_ok, "goal created for auto-continuation test");
     d2.submit_prompt(gsi, b"start goal", false);
@@ -2008,9 +2008,9 @@ fn test_subagent_config_and_goal_controls(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.provider = "claude".to_string();
     cfg.model = "claude-opus-5-5".to_string();
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     sid := u8[95; 16];
-    si := d.create_session(&sid, f"{root}/ws".bytes(), b"director", b"claude", b"claude-opus-5-5")!;
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"director", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
     // Spawn subagent `worker` with initial goal & fast tier.
     (sp_ok, sp_out) := tool(&mut d, si, "spawn_agent", "{\"task_name\":\"worker\",\"message\":\"say hi\",\"effort\":\"low\",\"speed\":\"fast\",\"goal\":\"initial worker goal\"}");
     check(t, sp_ok && contains(sp_out.bytes(), b"\"effort\":\"low\"") && contains(sp_out.bytes(), b"\"speed\":\"fast\"") && contains(sp_out.bytes(), b"initial worker goal"),
@@ -2089,10 +2089,10 @@ fn test_gemini_acp_compaction_start_and_end(t: &mut Tally, mock: &str) {
 
     mut cfg := daemon_cfg(&root, mock);
     cfg.acp_cmd = f"python3 {mock_py}";
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     sid := u8[93; 16];
-    si := d.create_session(&sid, f"{root}/ws".bytes(), b"gemini compact", b"gemini", b"gemini-4-neon")!;
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"gemini compact", b"gemini", b"gemini-4-neon").expect("create_session succeeds");
     spin(&mut c, &mut d, 100);
     sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
 
@@ -2174,10 +2174,10 @@ fn test_antigravity_compaction_shown(t: &mut Tally, mock: &str) {
     fs::write(mock_py.bytes(), script.bytes()) ?? panic("write mock_agy.py");
     mut cfg := daemon_cfg(&root, mock);
     cfg.acp_cmd = f"python3 {mock_py}";
-    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     sid := u8[94; 16];
-    si := d.create_session(&sid, f"{root}/ws".bytes(), b"agy compact", b"gemini", b"gemini-4-neon")!;
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"agy compact", b"gemini", b"gemini-4-neon").expect("create_session succeeds");
     spin(&mut c, &mut d, 100);
     sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
     // Turn 1 leaves 500k of 1M; turn 2 is held behind Borg's `/compact` and answers afterwards.

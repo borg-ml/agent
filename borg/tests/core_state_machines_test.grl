@@ -544,31 +544,31 @@ fn matrix_capture(t: &mut Tally) {
 
 fn turn_invariants(t: &mut Tally) {
     mut p := TurnPhase::Idle;
-    p = p.next(&.Start(TurnId(7)))!;
-    p = p.next(&.RequestSent)!;
-    p = p.next(&.ToolCalls(1))!;
-    p = p.next(&.ApprovalNeeded(approval(3)))!;
+    p = p.next(&.Start(TurnId(7))).expect("next succeeds");
+    p = p.next(&.RequestSent).expect("next succeeds");
+    p = p.next(&.ToolCalls(1)).expect("next succeeds");
+    p = p.next(&.ApprovalNeeded(approval(3))).expect("next succeeds");
     check(t, violation(p.next(&.ApprovalResolved(approval(4)))) == Violation::Mismatch.u8(), "turn: approval id must match");
-    p = p.next(&.ApprovalResolved(approval(3)))!;
-    p = p.next(&.ToolsDone)!;
-    p = p.next(&.RequestSent)!;
+    p = p.next(&.ApprovalResolved(approval(3))).expect("next succeeds");
+    p = p.next(&.ToolsDone).expect("next succeeds");
+    p = p.next(&.RequestSent).expect("next succeeds");
     // Steering preempts the stream but stays in the same turn.
-    p = p.next(&.Steer)!;
+    p = p.next(&.Steer).expect("next succeeds");
     check(t, p.tag() == 1 && (p.turn() ?? TurnId(0)) == TurnId(7), "turn: steer preempts the stream into Preparing of the same turn");
-    p = p.next(&.CompactNeeded)!;
-    p = p.next(&.Steer)!;
+    p = p.next(&.CompactNeeded).expect("next succeeds");
+    p = p.next(&.Steer).expect("next succeeds");
     check(t, p.tag() == 5 && (p.turn() ?? TurnId(0)) == TurnId(7), "turn: steer during compaction defers, same turn");
-    p = p.next(&.CompactDone)!;
-    p = p.next(&.RequestSent)!;
-    p = p.next(&.StreamEnded)!;
+    p = p.next(&.CompactDone).expect("next succeeds");
+    p = p.next(&.RequestSent).expect("next succeeds");
+    p = p.next(&.StreamEnded).expect("next succeeds");
     check(t, p.tag() == 6 && (p.turn() ?? TurnId(0)) == TurnId(7), "turn: completes with its id");
     check(t, violation(p.next(&.Start(TurnId(7)))) == Violation::StaleToken.u8(), "turn: a new turn id must increase");
     check(t, violation(p.next(&.Start(TurnId(3)))) == Violation::StaleToken.u8(), "turn: an older turn id is rejected");
     check(t, violation(TurnPhase::Streaming(TurnId(1)).next(&.ToolCalls(0))) == Violation::Empty.u8(), "turn: an empty tool batch is rejected");
     busy := TurnPhase::ExecutingTools(ToolBatch { turn: TurnId(2), pending: 3 });
-    steered := busy.next(&.Steer)!;
+    steered := busy.next(&.Steer).expect("next succeeds");
     check(t, steered.tag() == 3 && (steered.turn() ?? TurnId(0)) == TurnId(2), "turn: steer waits for running tools");
-    cancelled := busy.next(&.Cancel)!;
+    cancelled := busy.next(&.Cancel).expect("next succeeds");
     check(t, cancelled.tag() == 7 && (cancelled.turn() ?? TurnId(0)) == TurnId(2), "turn: cancel keeps the turn id");
 }
 
@@ -583,42 +583,42 @@ fn hint_of(s: &EffectState) -> u8 {
 
 fn effect_invariants(t: &mut Tally) {
     logged := EffectState::IntentLogged(key(false));
-    check(t, hint_of(&logged.next(&.Crash)!) == RecoveryHint::NeverStarted.u8(), "effect: intent-only crash never started");
+    check(t, hint_of(&logged.next(&.Crash).expect("next succeeds")) == RecoveryHint::NeverStarted.u8(), "effect: intent-only crash never started");
     side := EffectState::Executing(EffectRun { key: key(false), proc: Some(ProcId(9)) });
-    ambiguous := side.next(&.Crash)!;
+    ambiguous := side.next(&.Crash).expect("next succeeds");
     check(t, hint_of(&ambiguous) == RecoveryHint::Ambiguous.u8(), "effect: non-idempotent crash is ambiguous");
     check(t, violation(ambiguous.next(&.Retry)) == Violation::AmbiguousSideEffect.u8(), "effect: ambiguous effects are never retried");
-    reconciled := ambiguous.next(&.Reconcile(false))!;
+    reconciled := ambiguous.next(&.Reconcile(false)).expect("next succeeds");
     check(t, reconciled.tag() == 2, "effect: ambiguous effects settle by reconciliation");
     pure := EffectState::Executing(EffectRun { key: key(true), proc: None });
-    retry := pure.next(&.Crash)!;
+    retry := pure.next(&.Crash).expect("next succeeds");
     check(t, hint_of(&retry) == RecoveryHint::RetryIdempotent.u8(), "effect: idempotent crash is retryable");
-    again := retry.next(&.Retry)!;
+    again := retry.next(&.Retry).expect("next succeeds");
     check(t, again.tag() == 0 && again.key().seq == Seq(1), "effect: retry re-runs the same journal seq");
-    never := logged.next(&.Crash)!;
-    check(t, never.next(&.Retry)!.tag() == 0, "effect: never-started effects retry");
-    settled := side.next(&.Settle(true))!;
-    check(t, settled.next(&.Crash)!.tag() == 2, "effect: settlement survives recovery");
+    never := logged.next(&.Crash).expect("next succeeds");
+    check(t, never.next(&.Retry).expect("next succeeds").tag() == 0, "effect: never-started effects retry");
+    settled := side.next(&.Settle(true)).expect("next succeeds");
+    check(t, settled.next(&.Crash).expect("next succeeds").tag() == 2, "effect: settlement survives recovery");
 }
 
 // ---- 3. Undo ----------------------------------------------------------------------------------
 
 fn undo_invariants(t: &mut Tally) {
     stale := CasCheck { expected: digest(1), actual: digest(9) };
-    conflicted := UndoPointState::Active.next(&.Undo(stale))!;
+    conflicted := UndoPointState::Active.next(&.Undo(stale)).expect("next succeeds");
     match &conflicted {
         .Conflicted(d) => {
             check(t, d.direction == .Undo && d.expected.eq(&digest(1)) && d.actual.eq(&digest(9)), "undo: CAS mismatch records both hashes");
         },
         _ => { check(t, false, "undo: CAS mismatch conflicts"); }
     }
-    check(t, conflicted.next(&.Dismiss)!.tag() == 0, "undo: dismissing an undo conflict leaves the point active");
+    check(t, conflicted.next(&.Dismiss).expect("next succeeds").tag() == 0, "undo: dismissing an undo conflict leaves the point active");
     fresh := CasCheck { expected: digest(1), actual: digest(1) };
-    check(t, conflicted.next(&.Undo(fresh))!.tag() == 1, "undo: a resolved conflict can undo");
-    redo_conflict := UndoPointState::Undone.next(&.Redo(stale))!;
-    check(t, redo_conflict.next(&.Dismiss)!.tag() == 1, "undo: dismissing a redo conflict leaves the point undone");
-    check(t, redo_conflict.next(&.NewBranch)!.tag() == 3, "undo: a new branch supersedes a pending redo");
-    check(t, UndoPointState::Undone.next(&.Redo(fresh))!.tag() == 0, "undo: redo restores");
+    check(t, conflicted.next(&.Undo(fresh)).expect("next succeeds").tag() == 1, "undo: a resolved conflict can undo");
+    redo_conflict := UndoPointState::Undone.next(&.Redo(stale)).expect("next succeeds");
+    check(t, redo_conflict.next(&.Dismiss).expect("next succeeds").tag() == 1, "undo: dismissing a redo conflict leaves the point undone");
+    check(t, redo_conflict.next(&.NewBranch).expect("next succeeds").tag() == 3, "undo: a new branch supersedes a pending redo");
+    check(t, UndoPointState::Undone.next(&.Redo(fresh)).expect("next succeeds").tag() == 0, "undo: redo restores");
 }
 
 // ---- 4. Stream --------------------------------------------------------------------------------
@@ -632,24 +632,24 @@ fn fatal_kind(s: &StreamFsm) -> u8 {
 
 fn stream_invariants(t: &mut Tally) {
     mut s := StreamFsm::start();
-    s = s.next(&.Unauthorized)!;
-    s = s.next(&.AuthRefreshed)!;
-    s = s.next(&.Unauthorized)!;
+    s = s.next(&.Unauthorized).expect("next succeeds");
+    s = s.next(&.AuthRefreshed).expect("next succeeds");
+    s = s.next(&.Unauthorized).expect("next succeeds");
     check(t, fatal_kind(&s) == ErrorKind::Unauthorized.u8(), "stream: at most one auth refresh per request");
-    failed := StreamFsm::start().next(&.Unauthorized)!.next(&.AuthFailed)!;
+    failed := StreamFsm::start().next(&.Unauthorized).expect("next succeeds").next(&.AuthFailed).expect("next succeeds");
     check(t, fatal_kind(&failed) == ErrorKind::NeedsLogin.u8(), "stream: failed refresh needs login");
     mut r := StreamFsm::start();
     for i in MAX_STREAM_RETRIES.u64() {
-        r = r.next(&.Retryable(10))!;
+        r = r.next(&.Retryable(10)).expect("next succeeds");
         check(t, r.tag() == 3, "stream: retry backs off");
-        r = r.next(&.RetryTimer)!;
+        r = r.next(&.RetryTimer).expect("next succeeds");
     }
-    r = r.next(&.Retryable(10))!;
+    r = r.next(&.Retryable(10)).expect("next succeeds");
     check(t, fatal_kind(&r) == ErrorKind::Transient.u8(), "stream: retries are bounded");
-    mut live := StreamFsm::start().next(&.Connected)!;
-    live = live.next(&.Block)!;
-    check(t, fatal_kind(&live.next(&.Retryable(10))!) == ErrorKind::Transient.u8(), "stream: no replay after visible output");
-    check(t, live.next(&.Finished)!.tag() == 4, "stream: finishes");
+    mut live := StreamFsm::start().next(&.Connected).expect("next succeeds");
+    live = live.next(&.Block).expect("next succeeds");
+    check(t, fatal_kind(&live.next(&.Retryable(10)).expect("next succeeds")) == ErrorKind::Transient.u8(), "stream: no replay after visible output");
+    check(t, live.next(&.Finished).expect("next succeeds").tag() == 4, "stream: finishes");
 }
 
 // ---- 5. Worker --------------------------------------------------------------------------------
@@ -662,19 +662,19 @@ fn exit_cause(w: &WorkerFsm) -> u8 {
 }
 
 fn worker_invariants(t: &mut Tally) {
-    idle := WorkerFsm::Cold.next(&.Spawn(ProcId(4)))!.next(&.Ready(0))!;
-    check(t, idle.next(&.Tick(tick(599999, 1)))!.tag() == 2, "worker: idle below the eviction age stays");
-    check(t, exit_cause(&idle.next(&.Tick(tick(600000, 1)))!) == ExitCause::IdleEvicted.u8(), "worker: idle eviction");
-    check(t, exit_cause(&idle.next(&.Tick(tick(1, 2147483648)))!) == ExitCause::RssLimit.u8(), "worker: RSS limit evicts idle");
-    busy := idle.next(&.Run(WorkerRun { turn: TurnId(1), now_ms: 10 }))!;
-    check(t, busy.next(&.Tick(tick(99999999, 1)))!.tag() == 3, "worker: busy is never idle-evicted");
-    check(t, exit_cause(&busy.next(&.Tick(tick(20, 2147483648)))!) == ExitCause::RssLimit.u8(), "worker: RSS limit evicts busy");
-    cancelling := busy.next(&.Cancel(100))!;
-    check(t, cancelling.next(&.Tick(tick(3099, 1)))!.tag() == 4, "worker: cancel grace");
-    check(t, exit_cause(&cancelling.next(&.Tick(tick(3100, 1)))!) == ExitCause::Killed.u8(), "worker: killed after grace");
-    check(t, cancelling.next(&.Finish(200))!.tag() == 2, "worker: soft interrupt returns to idle");
-    dead := busy.next(&.Exit(ExitStatus { cause: .Crashed, code: -11 }))!;
-    check(t, dead.next(&.Spawn(ProcId(5)))!.tag() == 1, "worker: a dead worker respawns");
+    idle := WorkerFsm::Cold.next(&.Spawn(ProcId(4))).expect("next succeeds").next(&.Ready(0)).expect("next succeeds");
+    check(t, idle.next(&.Tick(tick(599999, 1))).expect("next succeeds").tag() == 2, "worker: idle below the eviction age stays");
+    check(t, exit_cause(&idle.next(&.Tick(tick(600000, 1))).expect("next succeeds")) == ExitCause::IdleEvicted.u8(), "worker: idle eviction");
+    check(t, exit_cause(&idle.next(&.Tick(tick(1, 2147483648))).expect("next succeeds")) == ExitCause::RssLimit.u8(), "worker: RSS limit evicts idle");
+    busy := idle.next(&.Run(WorkerRun { turn: TurnId(1), now_ms: 10 })).expect("next succeeds");
+    check(t, busy.next(&.Tick(tick(99999999, 1))).expect("next succeeds").tag() == 3, "worker: busy is never idle-evicted");
+    check(t, exit_cause(&busy.next(&.Tick(tick(20, 2147483648))).expect("next succeeds")) == ExitCause::RssLimit.u8(), "worker: RSS limit evicts busy");
+    cancelling := busy.next(&.Cancel(100)).expect("next succeeds");
+    check(t, cancelling.next(&.Tick(tick(3099, 1))).expect("next succeeds").tag() == 4, "worker: cancel grace");
+    check(t, exit_cause(&cancelling.next(&.Tick(tick(3100, 1))).expect("next succeeds")) == ExitCause::Killed.u8(), "worker: killed after grace");
+    check(t, cancelling.next(&.Finish(200)).expect("next succeeds").tag() == 2, "worker: soft interrupt returns to idle");
+    dead := busy.next(&.Exit(ExitStatus { cause: .Crashed, code: -11 })).expect("next succeeds");
+    check(t, dead.next(&.Spawn(ProcId(5))).expect("next succeeds").tag() == 1, "worker: a dead worker respawns");
 }
 
 // ---- 6. Subagent ------------------------------------------------------------------------------
@@ -682,17 +682,17 @@ fn worker_invariants(t: &mut Tally) {
 fn subagent_invariants(t: &mut Tally) {
     running := SubagentPhase::Running(TurnId(1));
     check(t, violation(running.next(&.Park([]))) == Violation::Empty.u8(), "subagent: parking needs a watcher");
-    parked := running.next(&.Park([watch(1), watch(2)]))!;
+    parked := running.next(&.Park([watch(1), watch(2)])).expect("next succeeds");
     check(t, violation(parked.next(&.WatcherDone(watch(3)))) == Violation::Mismatch.u8(), "subagent: unknown watcher");
-    one := parked.next(&.WatcherDone(watch(1)))!;
+    one := parked.next(&.WatcherDone(watch(1))).expect("next succeeds");
     match &one {
         .ParkedOnWatchers(ws) => { check(t, ws.len() == 1 && ws[0].eq(&watch(2)), "subagent: watcher removed"); },
         _ => { check(t, false, "subagent: still parked on the other watcher"); }
     }
-    check(t, one.next(&.WatcherDone(watch(2)))!.tag() == 4, "subagent: last watcher leaves it idle");
-    waiting := running.next(&.NeedApproval(approval(5)))!;
+    check(t, one.next(&.WatcherDone(watch(2))).expect("next succeeds").tag() == 4, "subagent: last watcher leaves it idle");
+    waiting := running.next(&.NeedApproval(approval(5))).expect("next succeeds");
     check(t, violation(waiting.next(&.Approved(approval(6)))) == Violation::Mismatch.u8(), "subagent: approval id must match");
-    resumed := waiting.next(&.Approved(approval(5)))!;
+    resumed := waiting.next(&.Approved(approval(5))).expect("next succeeds");
     match &resumed {
         .Running(turn) => { check(t, turn.u64() == 1, "subagent: approval resumes the same turn"); },
         _ => { check(t, false, "subagent: approval resumes running"); }
@@ -705,7 +705,7 @@ fn lease_invariants(t: &mut Tally) {
     check(t, violation(HeldLease::acquire("k", LeaseToken(5), LeaseToken(5), 0, 100)) == Violation::StaleToken.u8(), "lease: token must beat the fence");
     check(t, violation(HeldLease::acquire("k", LeaseToken(4), LeaseToken(5), 0, 100)) == Violation::StaleToken.u8(), "lease: older token rejected");
     check(t, violation(HeldLease::acquire("k", LeaseToken(6), LeaseToken(5), 0, 0)) == Violation::OutOfRange.u8(), "lease: ttl must be positive");
-    lease := HeldLease::acquire("session/a", LeaseToken(6), LeaseToken(5), 1000, 100)!;
+    lease := HeldLease::acquire("session/a", LeaseToken(6), LeaseToken(5), 1000, 100).expect("acquire succeeds");
     check(t, lease.key() == "session/a" && lease.token() == LeaseToken(6) && lease.expires_ms() == 1100, "lease: acquired");
     match lease.check(LeaseToken(6), 1099) {
         ok: () => { check(t, true, "lease: fenced write allowed"); },
@@ -713,14 +713,14 @@ fn lease_invariants(t: &mut Tally) {
     }
     check(t, violation(lease.check(LeaseToken(7), 1050)) == Violation::StaleToken.u8(), "lease: a newer holder fences this one out");
     check(t, violation(lease.check(LeaseToken(6), 1100)) == Violation::Expired.u8(), "lease: expired lease cannot write");
-    renewed := lease.renew(LeaseToken(6), 1050, 100)!;
+    renewed := lease.renew(LeaseToken(6), 1050, 100).expect("renew succeeds");
     check(t, renewed.token() == LeaseToken(6) && renewed.expires_ms() == 1150, "lease: same-token renewal extends");
-    bumped := renewed.renew(LeaseToken(8), 1100, 100)!;
+    bumped := renewed.renew(LeaseToken(8), 1100, 100).expect("renew succeeds");
     check(t, bumped.token() == LeaseToken(8), "lease: renewal may advance the token");
     check(t, violation(bumped.renew(LeaseToken(7), 1150, 100)) == Violation::StaleToken.u8(), "lease: renewal never goes backwards");
-    late := HeldLease::acquire("k", LeaseToken(2), LeaseToken(1), 0, 10)!;
+    late := HeldLease::acquire("k", LeaseToken(2), LeaseToken(1), 0, 10).expect("acquire succeeds");
     check(t, violation(late.renew(LeaseToken(2), 10, 10)) == Violation::Expired.u8(), "lease: expired lease cannot renew");
-    released := HeldLease::acquire("k", LeaseToken(3), LeaseToken(2), 0, 10)!;
+    released := HeldLease::acquire("k", LeaseToken(3), LeaseToken(2), 0, 10).expect("acquire succeeds");
     check(t, released.release() == LeaseToken(3), "lease: release names its token");
 }
 
@@ -730,7 +730,7 @@ fn tunnel_invariants(t: &mut Tally) {
     rekeying := TunnelState::Rekeying(AeadEpoch(4));
     check(t, violation(rekeying.next(&.RekeyDone(AeadEpoch(4)))) == Violation::EpochRegression.u8(), "tunnel: rekey must advance the epoch");
     check(t, violation(rekeying.next(&.RekeyDone(AeadEpoch(3)))) == Violation::EpochRegression.u8(), "tunnel: epoch never regresses");
-    match rekeying.next(&.RekeyDone(AeadEpoch(5)))! {
+    match rekeying.next(&.RekeyDone(AeadEpoch(5))).expect("next succeeds") {
         .Established(e) => { check(t, e.u64() == 5, "tunnel: rekeyed epoch"); },
         _ => { check(t, false, "tunnel: rekey establishes"); }
     }
@@ -816,11 +816,11 @@ fn route_sync_invariants(t: &mut Tally) {
         }
     }
     live := SyncCursor { state: .Live, last_seq: Seq(10) };
-    next := live.on_delta(Seq(11))!;
+    next := live.on_delta(Seq(11)).expect("on_delta succeeds");
     check(t, next.state == .Live && next.last_seq == Seq(11), "sync: in-order delta applies");
-    gap := live.on_delta(Seq(13))!;
+    gap := live.on_delta(Seq(13)).expect("on_delta succeeds");
     check(t, gap.state == .NeedsResync && gap.last_seq == Seq(10), "sync: a gap needs resync without advancing");
-    replay := live.on_delta(Seq(10))!;
+    replay := live.on_delta(Seq(10)).expect("on_delta succeeds");
     check(t, replay.state == .NeedsResync, "sync: a replayed seq needs resync");
     check(t, violation(gap.on_delta(Seq(11))) == Violation::Illegal.u8(), "sync: deltas apply only while live");
 }
@@ -852,25 +852,25 @@ fn auth_invariants(t: &mut Tally) {
                 err: TransitionError => { check(t, true, "auth: rejected"); }
             }
         }
-        chosen := s.next(&.UserSelected(api))!;
+        chosen := s.next(&.UserSelected(api)).expect("next succeeds");
         check(t, chosen.tag() == 1 && method_is(chosen.method(), .ApiKey), "auth: only an explicit choice switches billing");
     }
     keyed := AuthState::Ready(api);
     check(t, violation(keyed.next(&.Expiring)) == Violation::Illegal.u8(), "auth: API keys do not refresh");
-    check(t, keyed.next(&.Rejected)!.tag() == 4, "auth: a rejected API key needs login");
+    check(t, keyed.next(&.Rejected).expect("next succeeds").tag() == 4, "auth: a rejected API key needs login");
     check(t, violation(keyed.next(&.Found(sub(1)))) == Violation::Illegal.u8(), "auth: discovery does not switch API key to subscription either");
     ready := AuthState::Ready(sub(1000));
-    refreshing := ready.next(&.Rejected)!;
+    refreshing := ready.next(&.Rejected).expect("next succeeds");
     check(t, refreshing.tag() == 2, "auth: a 401 forces one refresh");
-    check(t, refreshing.next(&.Rejected)!.tag() == 4, "auth: a second rejection needs login");
-    match refreshing.next(&.Refreshed(9000))! {
+    check(t, refreshing.next(&.Rejected).expect("next succeeds").tag() == 4, "auth: a second rejection needs login");
+    match refreshing.next(&.Refreshed(9000)).expect("next succeeds") {
         .Ready(g) => { check(t, g.expires_ms == 9000 && g.method == .Subscription, "auth: refreshed grant"); },
         _ => { check(t, false, "auth: refresh returns ready"); }
     }
-    exhausted := ready.next(&.UsageLimit(5000))!;
+    exhausted := ready.next(&.UsageLimit(5000)).expect("next succeeds");
     check(t, violation(exhausted.next(&.LimitReset(4999))) == Violation::NotYet.u8(), "auth: usage limit holds until reset");
     check(t, violation(exhausted.next(&.Found(sub(2000)))) == Violation::Illegal.u8(), "auth: rediscovery does not lift a usage limit");
-    check(t, method_is(exhausted.next(&.LimitReset(5000))!.method(), .Subscription), "auth: reset returns to the same subscription");
+    check(t, method_is(exhausted.next(&.LimitReset(5000)).expect("next succeeds").method(), .Subscription), "auth: reset returns to the same subscription");
 }
 
 // ---- 13. Compaction ---------------------------------------------------------------------------
@@ -878,11 +878,11 @@ fn auth_invariants(t: &mut Tally) {
 fn compaction_invariants(t: &mut Tally) {
     running := CompactionState::Running(100);
     check(t, violation(running.next(&.Finish(100))) == Violation::NoProgress.u8(), "compaction: must shrink the context");
-    match running.next(&.Finish(30))! {
+    match running.next(&.Finish(30)).expect("next succeeds") {
         .Completed(r) => { check(t, r.before_tokens == 100 && r.after_tokens == 30, "compaction: result recorded"); },
         _ => { check(t, false, "compaction: completes"); }
     }
-    pending := CompactionState::Pending(100).next(&.Threshold(150))!;
+    pending := CompactionState::Pending(100).next(&.Threshold(150)).expect("next succeeds");
     match pending {
         .Pending(n) => { check(t, n == 150, "compaction: pressure updates while pending"); },
         _ => { check(t, false, "compaction: stays pending"); }
@@ -914,33 +914,33 @@ fn burst(mode: CaptureMode, evdev: bool, frames: u32, end: BurstEnd) -> Transiti
 fn capture_invariants(t: &mut Tally) {
     released := BurstEnd { ipc_stopped: false, still_held: false };
     // The borderline slow tap: auto mode, evdev release, one frame, button already up.
-    slow := burst(.Auto, true, 1, released)!;
+    slow := burst(.Auto, true, 1, released).expect("burst succeeds");
     check(t, slow.tag() == 1, "capture: slow tap falls back to region selection");
-    still := slow.next(&.RegionSelected)!;
+    still := slow.next(&.RegionSelected).expect("next succeeds");
     check(t, shot_of(&still) == 1, "capture: slow tap ends as a single-frame still in Preview");
-    check(t, burst(.Auto, true, 0, released)!.tag() == 1, "capture: zero-frame slow tap also selects a region");
-    ipc := burst(.Auto, true, 1, BurstEnd { ipc_stopped: true, still_held: false })!;
+    check(t, burst(.Auto, true, 0, released).expect("burst succeeds").tag() == 1, "capture: zero-frame slow tap also selects a region");
+    ipc := burst(.Auto, true, 1, BurstEnd { ipc_stopped: true, still_held: false }).expect("burst succeeds");
     check(t, shot_of(&ipc) == 1, "capture: IPC-stopped single frame previews as one image");
-    explicit := burst(.Multiframe, false, 1, released)!;
+    explicit := burst(.Multiframe, false, 1, released).expect("burst succeeds");
     check(t, shot_of(&explicit) == 1, "capture: explicit multiframe keeps its single frame");
-    held := burst(.Auto, true, 1, BurstEnd { ipc_stopped: false, still_held: true })!;
+    held := burst(.Auto, true, 1, BurstEnd { ipc_stopped: false, still_held: true }).expect("burst succeeds");
     check(t, shot_of(&held) == 1, "capture: held at the cutoff keeps its single frame");
-    real := burst(.Auto, true, 2, released)!;
+    real := burst(.Auto, true, 2, released).expect("burst succeeds");
     check(t, shot_of(&real) == 1002, "capture: two frames stay multiframe");
     check(t, violation(burst(.Multiframe, false, 0, released)) == Violation::Empty.u8(), "capture: an empty explicit burst has nothing to preview");
-    check(t, CaptureState::Idle.next(&.Start(CaptureStart { mode: .Still, held: true, evdev_release: true }))!.tag() == 1, "capture: still mode selects");
-    check(t, CaptureState::Idle.next(&.Start(CaptureStart { mode: .Auto, held: false, evdev_release: true }))!.tag() == 1, "capture: a tap selects");
-    sending := real.next(&.Submit)!;
-    kept := sending.next(&.SubmitFailed)!;
+    check(t, CaptureState::Idle.next(&.Start(CaptureStart { mode: .Still, held: true, evdev_release: true })).expect("next succeeds").tag() == 1, "capture: still mode selects");
+    check(t, CaptureState::Idle.next(&.Start(CaptureStart { mode: .Auto, held: false, evdev_release: true })).expect("next succeeds").tag() == 1, "capture: a tap selects");
+    sending := real.next(&.Submit).expect("next succeeds");
+    kept := sending.next(&.SubmitFailed).expect("next succeeds");
     check(t, shot_of(&kept) == 1002, "capture: a failed delivery keeps the shot");
-    check(t, sending.next(&.Delivered)!.tag() == 5, "capture: delivered dismisses");
+    check(t, sending.next(&.Delivered).expect("next succeeds").tag() == 5, "capture: delivered dismisses");
 }
 
 // ---- Core types -------------------------------------------------------------------------------
 
 fn type_checks(t: &mut Tally) {
     check(t, hex_encode(b"\x00\xab\xff") == "00abff", "hex: encode");
-    decoded := hex_decode("00ABff")!;
+    decoded := hex_decode("00ABff").expect("hex_decode succeeds");
     check(t, decoded.len() == 3 && decoded[1] == 171 && decoded[2] == 255, "hex: decode either case");
     match hex_decode("abc") {
         v: u8[] => { check(t, false, "hex: odd length rejected"); },
@@ -952,13 +952,13 @@ fn type_checks(t: &mut Tally) {
     }
 
     random: [10]u8 = [255; 10];
-    id := Uuid::v7(1765000000000, random[0..10])!;
+    id := Uuid::v7(1765000000000, random[0..10]).expect("v7 succeeds");
     check(t, id.is_v7() && id.version() == 7 && id.unix_ms() == 1765000000000, "uuid: v7 fields");
     text := id.format();
     check(t, text.len() == 36 && text.bytes()[14] == 55, "uuid: canonical form");
-    back := Uuid::parse_v7(&text)!;
+    back := Uuid::parse_v7(&text).expect("parse_v7 succeeds");
     check(t, back.eq(&id), "uuid: round trip");
-    upper := Uuid::parse("01890A5D-AC96-774B-BCCE-B302099A8057")!;
+    upper := Uuid::parse("01890A5D-AC96-774B-BCCE-B302099A8057").expect("parse succeeds");
     check(t, upper.format() == "01890a5d-ac96-774b-bcce-b302099a8057", "uuid: parse is case-insensitive, format is lowercase");
     match Uuid::parse_v7("550e8400-e29b-41d4-a716-446655440000") {
         u: Uuid => { check(t, false, "uuid: v4 is not v7"); },
@@ -970,20 +970,20 @@ fn type_checks(t: &mut Tally) {
     }
     check(t, !has_uuid(Uuid::v7(1 << 48, random[0..10])), "uuid: timestamp is 48 bits");
     check(t, !has_uuid(Uuid::v7(1, random[0..9])), "uuid: needs 10 random bytes");
-    check(t, Uuid::from_slice(id.as_slice())!.eq(&id) && !has_uuid(Uuid::from_slice(b"short")), "uuid: wire bytes");
+    check(t, Uuid::from_slice(id.as_slice()).expect("from_slice succeeds").eq(&id) && !has_uuid(Uuid::from_slice(b"short")), "uuid: wire bytes");
 
     d := digest(171);
-    check(t, Digest::from_hex(&d.hex())!.eq(&d), "digest: hex round trip");
+    check(t, Digest::from_hex(&d.hex()).expect("from_hex succeeds").eq(&d), "digest: hex round trip");
 
     for i, name in ["claude", "codex", "opencode-go", "openrouter", "vercel", "kimi", "glm", "qwen", "openai-compatible", "mistral", "antigravity", "grok"] {
-        k := ProviderKind::parse(name)!;
+        k := ProviderKind::parse(name).expect("parse succeeds");
         check(t, k.u8().u64() == i && k.name() == name, "provider: name round trip");
     }
     check(t, provider_code(ProviderKind::parse("openai")) == ProviderKind::Codex.u8() && provider_code(ProviderKind::parse("nope")) == 255, "provider: aliases");
     check(t, ProviderKind::Claude.has_subscription() && !ProviderKind::OpenRouter.has_subscription(), "provider: subscription routes");
     check(t, AuthMethod::ApiKey.bills_api() && !AuthMethod::Subscription.bills_api(), "auth method: API billing");
     for i, name in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
-        effort := ReasoningEffort::parse(name)!;
+        effort := ReasoningEffort::parse(name).expect("parse succeeds");
         check(t, effort.u8().u64() == i && effort.name() == name, "effort: name round trip");
     }
     check(t, effort_code(ReasoningEffort::parse("off")) == 0 && effort_code(ReasoningEffort::parse("ultra")) == 255, "effort: spellings");
@@ -1008,10 +1008,10 @@ fn type_checks(t: &mut Tally) {
 
 fn commit_round_trip(t: &mut Tally, block: &Block, what: &str) -> Block {
     session := SessionId { uuid: uuid(42) };
-    frame := encode_commit(&session, BlockId(3), Seq(17), TurnId(2), block)!;
-    commit := borg_proto::RenderBlockCommit::decode(borg_proto::Lane::L1Focused.u8().u64(), &frame)!;
+    frame := encode_commit(&session, BlockId(3), Seq(17), TurnId(2), block).expect("encode_commit succeeds");
+    commit := borg_proto::RenderBlockCommit::decode(borg_proto::Lane::L1Focused.u8().u64(), &frame).expect("decode succeeds");
     check(t, commit.block_id() == 3 && commit.seq() == 17 && commit.turn_id() == 2, what);
-    check(t, Uuid::from_slice(commit.session_id())!.eq(&session.uuid), what);
+    check(t, Uuid::from_slice(commit.session_id()).expect("from_slice succeeds").eq(&session.uuid), what);
     return Block::read(&commit.block());
 }
 

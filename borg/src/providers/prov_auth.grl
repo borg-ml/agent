@@ -354,7 +354,7 @@ fn lock_dirs(paths: &string[], timeout_ms: u64) -> AuthError!DirLock {
         mut reclaimed := false;
         for p in paths {
             if stale_lock(p) {
-                fs::remove_dir_all(p);
+                fs::remove_dir_all(p).ignore();
                 reclaimed = true;
             }
         }
@@ -371,7 +371,7 @@ impl DirLock {
     pub fn release(&self) {
         for i, p in &self.paths {
             if inode_of(p) == self.inodes[i] {
-                fs::remove_dir(p);
+                fs::remove_dir(p).ignore();
             }
         }
     }
@@ -2295,7 +2295,7 @@ impl AuthManager {
             owned_authority.append("/auth.json");
         }
         if accounts[removed].authority == owned_authority {
-            fs::remove_dir_all(&owned);
+            fs::remove_dir_all(&owned).ignore();
         }
         ()
     }

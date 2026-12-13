@@ -4196,12 +4196,12 @@ fn run_doctor(cli: Cli) -> u64 {
         drc = ffi_media::borg_dict_discover_env(&mut drt);
         b := ffi_media::borg_audio_backend_detect(ffi_media::BorgAudioBackend::Auto);
         if b.i32() != 0 {
-            audio_backend = ffi_media::borg_audio_backend_name(b).to_bytes().text();
+            audio_backend = (ffi_media::borg_audio_backend_name(b).to_bytes() ?? u8[]).text();
         }
     }
     mut model := "".to_string();
     unsafe {
-        model = ffi_media::borg_dict_model_id(drt.model).to_bytes().text();
+        model = (ffi_media::borg_dict_model_id(drt.model).to_bytes() ?? u8[]).text();
     }
     dict_ready := (drc == 0) && (drt.model_installed != 0) && (drt.runtime_installed != 0);
     sock := borgd_socket_path();

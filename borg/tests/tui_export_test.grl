@@ -276,7 +276,7 @@ fn test_modal_and_file_write(st: &mut Stats) {
         b: u8[] => b == "# Hello\n",
         e: fs::Error => false
     });
-    _ := fs::remove_dir_all("/tmp/borg-tui-export-test".bytes());
+    fs::remove_dir_all("/tmp/borg-tui-export-test".bytes()).ignore();
 }
 
 fn main() -> u64 {

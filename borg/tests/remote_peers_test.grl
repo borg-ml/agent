@@ -171,18 +171,18 @@ fn host_up(relay: &mut relay_main::RelayServer, host: &mut net_tunnel::RelayHost
 // ---- Test 1: relay pings idle WebSockets and reaps half-open ones -------------------------------
 
 fn test_relay_liveness(t: &mut Tally) {
-    mut relay := relay_main::RelayServer::new(tls_relay())!;
+    mut relay := relay_main::RelayServer::new(tls_relay()).expect("new succeeds");
     ca := scratch("liveness-ca.pem");
     fs::write(ca[..], relay.cert_pem[..]) ?? panic("write ca");
-    cctx := net_tunnel::tls_client_ctx(ca[..], b"")!;
+    cctx := net_tunnel::tls_client_ctx(ca[..], b"").expect("tls_client_ctx succeeds");
     addr := addr_of(relay.port());
     host := new_host();
     me := new_identity();
     mut skew: u64 = 0;
-    mut hl := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], dpop(host.identity, host.host_id[..])[..], net_tunnel::b64url(ticket_raw(&host)[..])[..], server_keys(&host), 3000)!;
+    mut hl := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], dpop(host.identity, host.host_id[..])[..], net_tunnel::b64url(ticket_raw(&host)[..])[..], server_keys(&host), 3000).expect("connect succeeds");
     check(t, host_up(&mut relay, &mut hl, net_tunnel::now_ms()), "liveness: host registered");
     path := ws_path(b"/ws/client/", host.host_id[..]);
-    mut pc := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], net_tunnel::b64url(ticket_raw(&host)[..])[..], &pairing_keys(&host, me), 3000)!;
+    mut pc := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], net_tunnel::b64url(ticket_raw(&host)[..])[..], &pairing_keys(&host, me), 3000).expect("connect_ws succeeds");
     mut deadline := net_tunnel::now_ms() + 15000;
     while !(pc.link.tunnel.established() && (hl.chans.len() == 1) && hl.chans[0].tunnel.established()) && (net_tunnel::now_ms() < deadline) {
         hl.step();
@@ -244,9 +244,9 @@ struct Upgraded {
 // subprotocols and the query string.
 fn browser_upgrade(relay: &mut relay_main::RelayServer, hl: &mut net_tunnel::RelayHost, addr: &[u8], cctx: u64, path: &[u8], protocols: &[u8]) -> Upgraded {
     before := hl.chans.len();
-    tcp := net_tunnel::TcpStream::connect(addr, 3000)!;
-    mut conn := net_tunnel::Conn::new(net_tunnel::TlsStream::client(tcp, cctx, b"127.0.0.1")!);
-    key := net_http::ws_key(net_tunnel::random_bytes(16)[..])!;
+    tcp := net_tunnel::TcpStream::connect(addr, 3000).expect("connect succeeds");
+    mut conn := net_tunnel::Conn::new(net_tunnel::TlsStream::client(tcp, cctx, b"127.0.0.1").expect("client succeeds"));
+    key := net_http::ws_key(net_tunnel::random_bytes(16)[..]).expect("ws_key succeeds");
     hs := net_http::Header[
         net_http::Header::new(b"Upgrade", b"websocket"),
         net_http::Header::new(b"Connection", b"Upgrade"),
@@ -254,7 +254,7 @@ fn browser_upgrade(relay: &mut relay_main::RelayServer, hl: &mut net_tunnel::Rel
         net_http::Header::new(b"Sec-WebSocket-Version", b"13"),
         net_http::Header::new(b"Sec-WebSocket-Protocol", protocols)
     ];
-    conn.send(net_http::write_request(b"GET", path, b"127.0.0.1", &hs, b"")![..]);
+    conn.send(net_http::write_request(b"GET", path, b"127.0.0.1", &hs, b"").expect("write_request succeeds")[..]);
     mut p := net_http::HttpParser::response();
     mut deadline := net_tunnel::now_ms() + 5000;
     while !p.head_complete() && !conn.is_dead() && (net_tunnel::now_ms() < deadline) {
@@ -288,14 +288,14 @@ fn browser_upgrade(relay: &mut relay_main::RelayServer, hl: &mut net_tunnel::Rel
 }
 
 fn test_browser_auth(t: &mut Tally) {
-    mut relay := relay_main::RelayServer::new(tls_relay())!;
+    mut relay := relay_main::RelayServer::new(tls_relay()).expect("new succeeds");
     ca := scratch("browser-ca.pem");
     fs::write(ca[..], relay.cert_pem[..]) ?? panic("write ca");
-    cctx := net_tunnel::tls_client_ctx(ca[..], b"")!;
+    cctx := net_tunnel::tls_client_ctx(ca[..], b"").expect("tls_client_ctx succeeds");
     addr := addr_of(relay.port());
     host := new_host();
     dev := new_identity();
-    mut hl := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], dpop(host.identity, host.host_id[..])[..], net_tunnel::b64url(ticket_raw(&host)[..])[..], server_keys(&host), 3000)!;
+    mut hl := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], dpop(host.identity, host.host_id[..])[..], net_tunnel::b64url(ticket_raw(&host)[..])[..], server_keys(&host), 3000).expect("connect succeeds");
     check(t, host_up(&mut relay, &mut hl, net_tunnel::now_ms()), "browser: host registered");
     hl.allow(net_tunnel::identity_public(dev)[..]);
     hl.step();
@@ -386,11 +386,11 @@ fn pair_uri(h: &Host, relay_url: &[u8]) -> u8[] {
 
 fn pong(nonce: u64) -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::PongBuilder::init_root(&mut b)!;
-    m.set_nonce(&mut b, nonce)!;
-    m.set_echo_sent_at_ms(&mut b, nonce)!;
-    m.set_server_time_ms(&mut b, nonce)!;
-    b.finish(borg_proto::Kind::Pong.u8().u64())!;
+    m := borg_proto::PongBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_nonce(&mut b, nonce).expect("set_nonce succeeds");
+    m.set_echo_sent_at_ms(&mut b, nonce).expect("set_echo_sent_at_ms succeeds");
+    m.set_server_time_ms(&mut b, nonce).expect("set_server_time_ms succeeds");
+    b.finish(borg_proto::Kind::Pong.u8().u64()).expect("finish succeeds");
     return own(b.bytes());
 }
 
@@ -426,8 +426,8 @@ impl World {
             }
             for f in frames {
                 if f.kind.u64() == borg_proto::Kind::Ping.u8().u64() {
-                    p := borg_proto::Ping::decode(f.lane.u64(), f.payload[..])!;
-                    self.host.chans[ci].tunnel.send(net_mux::L0_CONTROL, borg_proto::Kind::Pong.u8().u64(), 0, pong(p.nonce()))!;
+                    p := borg_proto::Ping::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
+                    self.host.chans[ci].tunnel.send(net_mux::L0_CONTROL, borg_proto::Kind::Pong.u8().u64(), 0, pong(p.nonce())).expect("send succeeds");
                     continue;
                 }
                 pf := rt_peers::unwrap_frame(&f) ?? continue;
@@ -505,7 +505,7 @@ fn order(v: &json::Value) -> string {
 }
 
 fn listing(a: &rt_peers::PeerManager, local: &rt_peers::Instance[], args: &[u8]) -> json::Value {
-    return a.list_instances(local, &json::parse(args)!) ?? json::Value::Null;
+    return a.list_instances(local, &json::parse(args).expect("parse succeeds")) ?? json::Value::Null;
 }
 
 fn admitted_count(w: &World, id: &string) -> u64 {
@@ -555,7 +555,7 @@ fn wake_hints(events: rt_peers::PeerEvent[], host: &[u8]) -> u64 {
 }
 
 fn test_peers(t: &mut Tally) {
-    relay := relay_main::RelayServer::new(plain_relay(b"127.0.0.1:0"))!;
+    relay := relay_main::RelayServer::new(plain_relay(b"127.0.0.1:0")).expect("new succeeds");
     port := relay.port();
     addr := addr_of(port);
     hb := new_host();
@@ -564,10 +564,10 @@ fn test_peers(t: &mut Tally) {
     ahex := net_tunnel::hex(net_tunnel::identity_device_id(ida)[..]).text();
     dir_a := scratch("peer-a");
     dir_b := scratch("peer-b");
-    hl := net_tunnel::RelayHost::connect(addr[..], 0, b"127.0.0.1", hb.host_id[..], dpop(hb.identity, hb.host_id[..])[..], net_tunnel::b64url(ticket_raw(&hb)[..])[..], server_keys(&hb), 3000)!;
+    hl := net_tunnel::RelayHost::connect(addr[..], 0, b"127.0.0.1", hb.host_id[..], dpop(hb.identity, hb.host_id[..])[..], net_tunnel::b64url(ticket_raw(&hb)[..])[..], server_keys(&hb), 3000).expect("connect succeeds");
     clock := net_tunnel::now_ms();
-    a := rt_peers::PeerManager::open(dir_a[..], ida, b"", clock)!;
-    b := rt_peers::PeerManager::open(dir_b[..], hb.identity, b"", clock)!;
+    a := rt_peers::PeerManager::open(dir_a[..], ida, b"", clock).expect("open succeeds");
+    b := rt_peers::PeerManager::open(dir_b[..], hb.identity, b"", clock).expect("open succeeds");
     mut w := World { relay, relay_up: true, port, host: hl, a, b, skew: 0, serving: true, admitted: rt_peers::PeerMessage[] };
     check(t, host_up(&mut w.relay, &mut w.host, w.now()), "peers: host B registered at the relay");
     mut b_local := rt_peers::Instance[inst(IB1, "alpha-worker", true, 0, 100, 0), inst(IB2, "exited-one", false, 0, 900, 50), inst(IB3, "ui-session", true, 1, 10, 0)];
@@ -580,7 +580,7 @@ fn test_peers(t: &mut Tally) {
     // Pair A with B from B's pairing URI; the first contact runs the PQC pairing handshake.
     mut relay_url := own(b"ws://");
     relay_url.append(addr[..]);
-    rec := rt_peers::peer_from_pair_uri(pair_uri(&hb, relay_url[..])[..], net_tunnel::wall_ms())!;
+    rec := rt_peers::peer_from_pair_uri(pair_uri(&hb, relay_url[..])[..], net_tunnel::wall_ms()).expect("peer_from_pair_uri succeeds");
     check(t, (rec.host_id_hex == bhex) && (rec.display_name == "peer-b") && (rec.relay_url.bytes() == relay_url[..]) && (rec.server_public_hex.len() == 0) && (rec.role == "peer"), "peers: pairing URI decoded into a peer record");
     match rt_peers::peer_from_pair_uri(b"borg-pair://v2/garbage", net_tunnel::wall_ms()) {
         e: rt_peers::PeerError => {
@@ -591,7 +591,7 @@ fn test_peers(t: &mut Tally) {
         }
     }
     mut now := w.now();
-    w.a.add_peer(rec, now)!;
+    w.a.add_peer(rec, now).expect("add_peer succeeds");
     mut deadline := net_tunnel::now_ms() + 15000;
     while !w.a.is_online(bhex.bytes()) && (net_tunnel::now_ms() < deadline) {
         w.round();
@@ -619,7 +619,7 @@ fn test_peers(t: &mut Tally) {
     limited := listing(&w.a, &al, b"{\"limit\":1}");
     check(t, (order(&limited) == "b3") && ((limited.get(b"truncated") ?? &json::Value::Null).as_bool() ?? false), "peers: limit truncates after ranking");
     check(t, order(&listing(&w.a, &al, b"{\"live\":true,\"cwd\":\"/work\"}")) == "b3,a1,b1", "peers: live and cwd filters");
-    match w.a.list_instances(&al, &json::parse(b"{\"bogus\":1}")!) {
+    match w.a.list_instances(&al, &json::parse(b"{\"bogus\":1}").expect("parse succeeds")) {
         e: rt_peers::PeerError => {
             check(t, true, "peers: unknown list_instances field refused");
         },
@@ -634,7 +634,7 @@ fn test_peers(t: &mut Tally) {
     // A durable message with wake: pending -> relayed -> admitted, then acknowledged.
     target := f"participant:{IB1}";
     now = w.now();
-    r1 := w.a.queue_message(IA.bytes(), target.bytes(), b"please run the suite", b"steer", true, b"", now)!;
+    r1 := w.a.queue_message(IA.bytes(), target.bytes(), b"please run the suite", b"steer", true, b"", now).expect("queue_message succeeds");
     check(t, (r1.status == "dispatched") && (state_of(&w.a, &r1.msg_id) == "relayed"), "peers: message persisted then relayed on the live link");
     deadline = net_tunnel::now_ms() + 5000;
     while (state_of(&w.a, &r1.msg_id) != "admitted") && (net_tunnel::now_ms() < deadline) {
@@ -662,7 +662,7 @@ fn test_peers(t: &mut Tally) {
         w.round();
     }
     check(t, state_of(&w.a, &r1.msg_id) == "acknowledged", "peers: failed after admitted refused; acknowledged kept against a stale admitted ack");
-    st := w.a.get_message_status(r1.msg_id.bytes(), true, 7, 3)!;
+    st := w.a.get_message_status(r1.msg_id.bytes(), true, 7, 3).expect("get_message_status succeeds");
     msg := st.get(b"message") ?? &json::Value::Null;
     page := (msg.get(b"text") ?? &json::Value::Null).as_str() ?? &"".to_string();
     check(t, (page.bytes() == b"run") && ((msg.get(b"next_text_offset_chars") ?? &json::Value::Null).as_i64() ?? 0) == 10, "peers: get_message_status pages the body");
@@ -671,7 +671,7 @@ fn test_peers(t: &mut Tally) {
 
     // In flight when the relay dies: B may have admitted it but A never sees the ack.
     now = w.now();
-    r2 := w.a.queue_message(IA.bytes(), target.bytes(), b"second", b"queue", false, b"", now)!;
+    r2 := w.a.queue_message(IA.bytes(), target.bytes(), b"second", b"queue", false, b"", now).expect("queue_message succeeds");
     w.serving = false;
     for k in 10 {
         w.round();
@@ -689,20 +689,20 @@ fn test_peers(t: &mut Tally) {
     check(t, !w.a.is_online(bhex.bytes()) && w.host.closed, "peers: relay restart drops both links");
     check(t, state_of(&w.a, &r2.msg_id) == "relayed", "peers: unacked message stays in flight");
     now = w.now();
-    r3 := w.a.queue_message(IA.bytes(), target.bytes(), b"third, while offline", b"steer", true, b"", now)!;
+    r3 := w.a.queue_message(IA.bytes(), target.bytes(), b"third, while offline", b"steer", true, b"", now).expect("queue_message succeeds");
     check(t, (r3.status == "queued_offline") && (state_of(&w.a, &r3.msg_id) == "pending"), "peers: offline message queued durably as pending");
     now = w.now();
-    w.a.queue_message(IA.bytes(), target.bytes(), b"fourth, while offline", b"steer", true, b"", now)!;
+    w.a.queue_message(IA.bytes(), target.bytes(), b"fourth, while offline", b"steer", true, b"", now).expect("queue_message succeeds");
     check(t, wake_hints(w.a.take_events(), bhex.bytes()) == 1, "peers: one push-wake hint per offline period");
     now = w.now();
-    r5 := w.a.queue_message(IA.bytes(), target.bytes(), b"never mind", b"queue", false, b"", now)!;
+    r5 := w.a.queue_message(IA.bytes(), target.bytes(), b"never mind", b"queue", false, b"", now).expect("queue_message succeeds");
     check(t, (w.a.recall(r5.msg_id.bytes()) ?? false) && (state_of(&w.a, &r5.msg_id) == "recalled") && !(w.a.recall(r1.msg_id.bytes()) ?? true), "peers: in-flight message recalled; delivered one cannot be");
     w.advance(9000);
     status := json::to_text(&w.a.status_json());
     check(t, contains(status.bytes(), b"\"online\":false") && !contains(status.bytes(), b"\"backoff_ms\":2000"), f"peers: reconnect attempts back off ({status})");
 
     // The relay returns on the same port; B re-registers and re-allows A.
-    w.relay = relay_main::RelayServer::new(plain_relay(addr[..]))!;
+    w.relay = relay_main::RelayServer::new(plain_relay(addr[..])).expect("new succeeds");
     w.relay_up = true;
     mut keys := server_keys(&hb);
     mut publics := u8[][];
@@ -710,7 +710,7 @@ fn test_peers(t: &mut Tally) {
         keys.clients.push(net_tunnel::PeerIdentity { device_id: c.device_id.copy(), public: c.public.copy() });
         publics.push(c.public.copy());
     }
-    w.host = net_tunnel::RelayHost::connect(addr[..], 0, b"127.0.0.1", hb.host_id[..], dpop(hb.identity, hb.host_id[..])[..], b"", keys, 3000)!;
+    w.host = net_tunnel::RelayHost::connect(addr[..], 0, b"127.0.0.1", hb.host_id[..], dpop(hb.identity, hb.host_id[..])[..], b"", keys, 3000).expect("connect succeeds");
     check(t, host_up(&mut w.relay, &mut w.host, w.now()), "peers: B back on the restarted relay");
     for p in &publics {
         w.host.allow(p[..]);
@@ -727,7 +727,7 @@ fn test_peers(t: &mut Tally) {
     check(t, (state_of(&w.a, &r2.msg_id) == "admitted") && (state_of(&w.a, &r3.msg_id) == "admitted"), "peers: outbox replayed after reconnect");
     check(t, (admitted_count(&w, &r2.msg_id) == 1) && (admitted_count(&w, &r3.msg_id) == 1) && (admitted_count(&w, &r5.msg_id) == 0) && (w.admitted.len() == 4), "peers: replay admitted every live message exactly once, none recalled");
     now = w.now();
-    sync := json::to_text(&w.a.force_sync(b"sess-1", true, now)!);
+    sync := json::to_text(&w.a.force_sync(b"sess-1", true, now).expect("force_sync succeeds"));
     check(t, contains(sync.bytes(), b"\"session_id\":\"sess-1\"") && contains(sync.bytes(), b"\"instances\":3") && contains(sync.bytes(), b"\"inbox_synced\":1") && contains(sync.bytes(), b"\"outbox_synced\":0"), f"peers: force_sync summary ({sync})");
 
     // A peer that stops answering is dropped after 45 s despite 15 s pings.
@@ -743,7 +743,7 @@ fn test_peers(t: &mut Tally) {
     // Durable state survives a restart of A.
     w.a.close();
     now = w.now();
-    w.a = rt_peers::PeerManager::open(dir_a[..], ida, b"", now)!;
+    w.a = rt_peers::PeerManager::open(dir_a[..], ida, b"", now).expect("open succeeds");
     check(t, (w.a.peers().len() == 1) && (state_of(&w.a, &r1.msg_id) == "acknowledged") && (state_of(&w.a, &r2.msg_id) == "admitted"), "peers: peers and outbox persist across restarts");
 
     w.a.close();
@@ -762,10 +762,10 @@ fn test_peers(t: &mut Tally) {
 // ---- Test 4: [remote] config and service units ------------------------------------------------
 
 fn test_config(t: &mut Tally) {
-    doc := borg_config::parse_toml("[remote]\nrelay_url = \"wss://relay.example:8443\"\nrelay_ca = \"/etc/borg/ca.pem\"\nlisten = \"0.0.0.0:7443\"\npush_url = \"https://relay.example:8443\"\n")!;
+    doc := borg_config::parse_toml("[remote]\nrelay_url = \"wss://relay.example:8443\"\nrelay_ca = \"/etc/borg/ca.pem\"\nlisten = \"0.0.0.0:7443\"\npush_url = \"https://relay.example:8443\"\n").expect("parse_toml succeeds");
     c := rt_peers::parse_remote_toml(&doc);
     check(t, (c.relay_url == "wss://relay.example:8443") && (c.relay_ca == "/etc/borg/ca.pem") && (c.listen == "0.0.0.0:7443") && (c.push_url == "https://relay.example:8443"), "config: [remote] parsed");
-    none := rt_peers::parse_remote_toml(&borg_config::parse_toml("model = \"x\"\n")!);
+    none := rt_peers::parse_remote_toml(&borg_config::parse_toml("model = \"x\"\n").expect("parse_toml succeeds"));
     check(t, (none.relay_url.len() == 0) && (none.push_url.len() == 0), "config: absent [remote] is empty");
     schemas := rt_peers::tool_schemas();
     mut parsed: u64 = 0;

@@ -36,7 +36,7 @@ pub fn new_uuid() -> borg_types::Uuid {
         ffi_sys::borg_csprng(&mut random);
         ms = ffi_sys::borg_wall_ms();
     }
-    borg_types::Uuid::v7(ms.u64(), &random)!
+    borg_types::Uuid::v7(ms.u64(), &random).expect("a wall-clock millisecond and ten random bytes form a v7 UUID")
 }
 
 fn now_ms() -> i64 {

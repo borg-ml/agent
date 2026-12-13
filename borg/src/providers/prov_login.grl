@@ -323,7 +323,7 @@ fn parse_callback(head: &[u8], state: &[u8]) -> Callback {
 
 impl LoopbackListener {
     pub fn bind() -> prov_auth::AuthError!LoopbackListener {
-        match socket::bind(&ip::parse("127.0.0.1")!, 0, false) {
+        match socket::bind(&ip::parse("127.0.0.1").expect("127.0.0.1 is an IPv4 address"), 0, false) {
             l: socket::Listener => {
                 port := l.port();
                 return LoopbackListener { listener: l, port, pending: PendingCallback[] };
@@ -1490,7 +1490,8 @@ impl LoginManager {
                     },
                     _ => {}
                 }
-                _ := auth.switch_account(.MistralVibe, .Subscription, &name, prov_auth::now_ms());
+                // The key is saved; if switching to it fails, the previous account stays active.
+                auth.switch_account(.MistralVibe, .Subscription, &name, prov_auth::now_ms()).ignore();
             },
             e: prov_auth::AuthError => {
                 return .Failed(e.message());

@@ -162,71 +162,71 @@ fn ticket_b64(h: &Host) -> u8[] {
 
 fn msg_hello() -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::HelloBuilder::init_root(&mut b)!;
-    m.set_proto_min(&mut b, 2)!;
-    m.set_proto_max(&mut b, 2)!;
-    m.set_platform(&mut b, borg_proto::Platform(borg_proto::PLATFORM_TUI))!;
-    m.set_client_version(&mut b, b"borg-test")!;
-    b.finish(kind(.Hello))!;
+    m := borg_proto::HelloBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_proto_min(&mut b, 2).expect("set_proto_min succeeds");
+    m.set_proto_max(&mut b, 2).expect("set_proto_max succeeds");
+    m.set_platform(&mut b, borg_proto::Platform(borg_proto::PLATFORM_TUI)).expect("set_platform succeeds");
+    m.set_client_version(&mut b, b"borg-test").expect("set_client_version succeeds");
+    b.finish(kind(.Hello)).expect("finish succeeds");
     return own(b.bytes());
 }
 
 fn msg_welcome(host_id: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::WelcomeBuilder::init_root(&mut b)!;
-    m.set_proto_version(&mut b, 2)!;
-    m.set_server_version(&mut b, b"borgd-test")!;
-    m.set_host_id(&mut b, host_id)!;
-    m.set_daemon_epoch(&mut b, 7)!;
-    b.finish(kind(.Welcome))!;
+    m := borg_proto::WelcomeBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_proto_version(&mut b, 2).expect("set_proto_version succeeds");
+    m.set_server_version(&mut b, b"borgd-test").expect("set_server_version succeeds");
+    m.set_host_id(&mut b, host_id).expect("set_host_id succeeds");
+    m.set_daemon_epoch(&mut b, 7).expect("set_daemon_epoch succeeds");
+    b.finish(kind(.Welcome)).expect("finish succeeds");
     return own(b.bytes());
 }
 
 fn msg_prompt(session: &[u8], text: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::SendPromptBuilder::init_root(&mut b)!;
-    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..])!;
-    m.set_session_id(&mut b, session)!;
-    m.set_text(&mut b, text)!;
-    b.finish(kind(.SendPrompt))!;
+    m := borg_proto::SendPromptBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..]).expect("set_client_cmd_id succeeds");
+    m.set_session_id(&mut b, session).expect("set_session_id succeeds");
+    m.set_text(&mut b, text).expect("set_text succeeds");
+    b.finish(kind(.SendPrompt)).expect("finish succeeds");
     return own(b.bytes());
 }
 
 fn msg_commit(session: &[u8], seq: u64) -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::RenderBlockCommitBuilder::init_root(&mut b)!;
-    m.set_session_id(&mut b, session)!;
-    m.set_block_id(&mut b, 41)!;
-    m.set_seq(&mut b, seq)!;
-    m.set_turn_id(&mut b, 3)!;
-    b.finish(kind(.RenderBlockCommit))!;
+    m := borg_proto::RenderBlockCommitBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_session_id(&mut b, session).expect("set_session_id succeeds");
+    m.set_block_id(&mut b, 41).expect("set_block_id succeeds");
+    m.set_seq(&mut b, seq).expect("set_seq succeeds");
+    m.set_turn_id(&mut b, 3).expect("set_turn_id succeeds");
+    b.finish(kind(.RenderBlockCommit)).expect("finish succeeds");
     return own(b.bytes());
 }
 
 fn msg_cancel(session: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::CancelTurnBuilder::init_root(&mut b)!;
-    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..])!;
-    m.set_session_id(&mut b, session)!;
-    m.set_has_turn_id(&mut b, true)!;
-    m.set_turn_id(&mut b, 3)!;
-    b.finish(kind(.CancelTurn))!;
+    m := borg_proto::CancelTurnBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..]).expect("set_client_cmd_id succeeds");
+    m.set_session_id(&mut b, session).expect("set_session_id succeeds");
+    m.set_has_turn_id(&mut b, true).expect("set_has_turn_id succeeds");
+    m.set_turn_id(&mut b, 3).expect("set_turn_id succeeds");
+    b.finish(kind(.CancelTurn)).expect("finish succeeds");
     return own(b.bytes());
 }
 
 fn msg_steer(session: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
-    m := borg_proto::SteerTurnBuilder::init_root(&mut b)!;
-    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..])!;
-    m.set_session_id(&mut b, session)!;
-    m.set_turn_id(&mut b, 3)!;
-    m.set_text(&mut b, b"focus on the tests")!;
-    b.finish(kind(.SteerTurn))!;
+    m := borg_proto::SteerTurnBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..]).expect("set_client_cmd_id succeeds");
+    m.set_session_id(&mut b, session).expect("set_session_id succeeds");
+    m.set_turn_id(&mut b, 3).expect("set_turn_id succeeds");
+    m.set_text(&mut b, b"focus on the tests").expect("set_text succeeds");
+    b.finish(kind(.SteerTurn)).expect("finish succeeds");
     return own(b.bytes());
 }
 
 fn send(t: &mut net_tunnel::Tunnel, k: u64, payload: u8[]) {
-    t.send(lane_of(k), k, 1, payload)!;
+    t.send(lane_of(k), k, 1, payload).expect("send succeeds");
 }
 
 // Waits (bounded) for the next inbound frame of a tunnel owned by a link the closure steps.
@@ -263,7 +263,7 @@ fn shuttle(a: &mut net_tunnel::Tunnel, b: &mut net_tunnel::Tunnel) {
 fn test_engine(t: &mut Tally) {
     host := new_host();
     me := new_identity();
-    mut c := net_tunnel::Tunnel::client(&pairing_keys(&host, me))!;
+    mut c := net_tunnel::Tunnel::client(&pairing_keys(&host, me)).expect("client succeeds");
     mut s := net_tunnel::Tunnel::server(&server_keys(&host));
     shuttle(&mut c, &mut s);
     check(t, c.established() && s.established() && c.pairing && s.pairing, "engine: pairing handshake");
@@ -279,7 +279,7 @@ fn test_engine(t: &mut Tally) {
 
     mut wrong_psk := pairing_keys(&host, me);
     wrong_psk.psk[0] = wrong_psk.psk[0] ^ 1;
-    mut c2 := net_tunnel::Tunnel::client(&wrong_psk)!;
+    mut c2 := net_tunnel::Tunnel::client(&wrong_psk).expect("client succeeds");
     mut s2 := net_tunnel::Tunnel::server(&server_keys(&host));
     shuttle(&mut c2, &mut s2);
     check(t, s2.state == .Failed && !c2.established(), "engine: wrong pairing PSK refused");
@@ -288,14 +288,14 @@ fn test_engine(t: &mut Tally) {
 
     mut wrong_root := pairing_keys(&host, me);
     wrong_root.root_sha256[5] = wrong_root.root_sha256[5] ^ 1;
-    mut c3 := net_tunnel::Tunnel::client(&wrong_root)!;
+    mut c3 := net_tunnel::Tunnel::client(&wrong_root).expect("client succeeds");
     mut s3 := net_tunnel::Tunnel::server(&server_keys(&host));
     shuttle(&mut c3, &mut s3);
     check(t, c3.state == .Failed && !s3.established(), "engine: QR root digest mismatch refused");
     c3.free();
     s3.free();
 
-    mut c4 := net_tunnel::Tunnel::client(&paired_keys(&host, me, net_tunnel::identity_public(host.identity)[..]))!;
+    mut c4 := net_tunnel::Tunnel::client(&paired_keys(&host, me, net_tunnel::identity_public(host.identity)[..])).expect("client succeeds");
     mut s4 := net_tunnel::Tunnel::server(&server_keys(&host));
     shuttle(&mut c4, &mut s4);
     check(t, s4.state == .Failed && s4.error == ffi_crypto::BORG_CRYPTO_ERR_AUTH, "engine: unpaired device refused on flags=0");
@@ -353,16 +353,16 @@ fn live(s: &mut net_tunnel::TunnelServer) -> &mut net_tunnel::Tunnel {
 
 fn test_direct(t: &mut Tally) {
     host := new_host();
-    tls := net_tunnel::tls_ephemeral(b"127.0.0.1")!;
+    tls := net_tunnel::tls_ephemeral(b"127.0.0.1").expect("tls_ephemeral succeeds");
     ca := write_tmp("direct-ca.pem", tls.cert_pem[..]);
-    cctx := net_tunnel::tls_client_ctx(ca[..], b"")!;
-    mut server := net_tunnel::TunnelServer::listen(b"127.0.0.1:0", tls.ctx, server_keys(&host))!;
+    cctx := net_tunnel::tls_client_ctx(ca[..], b"").expect("tls_client_ctx succeeds");
+    mut server := net_tunnel::TunnelServer::listen(b"127.0.0.1:0", tls.ctx, server_keys(&host)).expect("listen succeeds");
     check(t, server.port() != 0, "direct: OS-assigned port");
     me := new_identity();
     session := own(b"0123456789abcdef");
 
     // First contact from the QR: pairing handshake over TLS 1.3.
-    mut client := net_tunnel::TunnelClient::connect(addr_of(server.port())[..], cctx, b"127.0.0.1", &pairing_keys(&host, me), 3000)!;
+    mut client := net_tunnel::TunnelClient::connect(addr_of(server.port())[..], cctx, b"127.0.0.1", &pairing_keys(&host, me), 3000).expect("connect succeeds");
     mut deadline := net_tunnel::now_ms() + 15000;
     while !both_up(&server, &client) && !client.link.closed && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut client);
@@ -387,7 +387,7 @@ fn test_direct(t: &mut Tally) {
     while !got_hello && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut client);
         if let Some(f) = first_of(live(&mut server), kind(.Hello)) {
-            h := borg_proto::Hello::decode(f.lane.u64(), f.payload[..])!;
+            h := borg_proto::Hello::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_hello = (h.client_version_bytes() == b"borg-test") && (h.proto_max() == 2);
         }
     }
@@ -400,11 +400,11 @@ fn test_direct(t: &mut Tally) {
     while !(got_welcome && got_prompt) && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut client);
         if let Some(f) = first_of(client.tunnel(), kind(.Welcome)) {
-            w := borg_proto::Welcome::decode(f.lane.u64(), f.payload[..])!;
+            w := borg_proto::Welcome::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_welcome = w.host_id() == host.host_id[..];
         }
         if let Some(f) = first_of(live(&mut server), kind(.SendPrompt)) {
-            p := borg_proto::SendPrompt::decode(f.lane.u64(), f.payload[..])!;
+            p := borg_proto::SendPrompt::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_prompt = (p.text_bytes() == b"run the tests") && (p.session_id() == session[..]);
             send(live(&mut server), kind(.RenderBlockCommit), msg_commit(session[..], 12));
         }
@@ -415,7 +415,7 @@ fn test_direct(t: &mut Tally) {
     while !got_commit && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut client);
         if let Some(f) = first_of(client.tunnel(), kind(.RenderBlockCommit)) {
-            rc := borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..])!;
+            rc := borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_commit = (rc.seq() == 12) && (rc.block_id() == 41);
         }
     }
@@ -430,7 +430,7 @@ fn test_direct(t: &mut Tally) {
     check(t, server.links.len() == 0, "direct: clean shutdown reaped");
 
     // Reconnect as a paired client (flags = 0).
-    mut c2 := net_tunnel::TunnelClient::connect(addr_of(server.port())[..], cctx, b"127.0.0.1", &paired_keys(&host, me, server_public[..]), 3000)!;
+    mut c2 := net_tunnel::TunnelClient::connect(addr_of(server.port())[..], cctx, b"127.0.0.1", &paired_keys(&host, me, server_public[..]), 3000).expect("connect succeeds");
     deadline = net_tunnel::now_ms() + 15000;
     while !both_up(&server, &c2) && !c2.link.closed && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut c2);
@@ -457,7 +457,7 @@ fn test_direct(t: &mut Tally) {
     for i in 200 * 4000 {
         blob.push((i % 251).wrap_u8());
     }
-    chunks := c2.tunnel().send_blob(9, b"transfer-0000001", blob[..])!;
+    chunks := c2.tunnel().send_blob(9, b"transfer-0000001", blob[..]).expect("send_blob succeeds");
     check(t, chunks == 200, "direct: blob auto-chunked into 200 L3 frames");
     c2.step();
     send(c2.tunnel(), kind(.CancelTurn), msg_cancel(session[..]));
@@ -472,7 +472,7 @@ fn test_direct(t: &mut Tally) {
             order.push(f.kind.u64());
             if f.kind.u64() == kind(.BlobChunkCmd) {
                 check(t, f.payload.len() <= 4096, "direct: bulk frame within 4096 B");
-                bc := borg_proto::BlobChunkCmd::decode(f.lane.u64(), f.payload[..])!;
+                bc := borg_proto::BlobChunkCmd::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
                 rebuilt.append(bc.data());
                 fin_last = (f.flags.u64() & net_mux::FLAG_FIN) != 0;
             }
@@ -514,8 +514,8 @@ struct MiniReq {
 }
 
 fn mini_req(addr: &[u8], cctx: u64, req: &[u8]) -> MiniReq {
-    tcp := net_tunnel::TcpStream::connect(addr, 3000)!;
-    s := net_tunnel::TlsStream::client(tcp, cctx, b"127.0.0.1")!;
+    tcp := net_tunnel::TcpStream::connect(addr, 3000).expect("connect succeeds");
+    s := net_tunnel::TlsStream::client(tcp, cctx, b"127.0.0.1").expect("client succeeds");
     mut conn := net_tunnel::Conn::new(s);
     conn.send(req);
     return MiniReq { conn, parser: net_http::HttpParser::response(), done: false, status: 0, body: u8[] };
@@ -541,7 +541,7 @@ impl MiniReq {
 }
 
 fn get_req(path: &[u8]) -> u8[] {
-    return net_http::write_request(b"GET", path, b"127.0.0.1", &net_http::Header[], b"")!;
+    return net_http::write_request(b"GET", path, b"127.0.0.1", &net_http::Header[], b"").expect("write_request succeeds");
 }
 
 fn healthz(relay: &mut relay_main::RelayServer, cctx: u64) -> u8[] {
@@ -627,9 +627,9 @@ fn refused_status(relay: &mut relay_main::RelayServer, host: &mut net_tunnel::Re
 // ---- Test 2: borg-relay over loopback TLS 1.3 WSS -------------------------------------------------
 
 fn test_relay(t: &mut Tally) {
-    mut relay := relay_main::RelayServer::new(relay_cfg())!;
+    mut relay := relay_main::RelayServer::new(relay_cfg()).expect("new succeeds");
     ca := write_tmp("relay-ca.pem", relay.cert_pem[..]);
-    cctx := net_tunnel::tls_client_ctx(ca[..], b"")!;
+    cctx := net_tunnel::tls_client_ctx(ca[..], b"").expect("tls_client_ctx succeeds");
     addr := addr_of(relay.port());
     host := new_host();
     intruder := new_identity();
@@ -637,14 +637,14 @@ fn test_relay(t: &mut Tally) {
     check(t, contains(healthz(&mut relay, cctx)[..], b"{\"ok\":true,\"hosts\":0,\"clients\":0}"), "relay: /healthz empty");
 
     // Host admission: a DPoP from the wrong key, then a real one, then its replay.
-    mut bad := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], dpop(intruder, host.host_id[..])[..], b"", server_keys(&host), 3000)!;
+    mut bad := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], dpop(intruder, host.host_id[..])[..], b"", server_keys(&host), 3000).expect("connect succeeds");
     host_up(&mut relay, &mut bad);
     check(t, bad.http_status == 401, f"relay: host with forged DPoP refused ({bad.http_status})");
     bad.close();
     token := dpop(host.identity, host.host_id[..]);
-    mut hl := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], token[..], ticket_b64(&host)[..], server_keys(&host), 3000)!;
+    mut hl := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], token[..], ticket_b64(&host)[..], server_keys(&host), 3000).expect("connect succeeds");
     check(t, host_up(&mut relay, &mut hl), "relay: host registered with DPoP + pairing ticket");
-    mut replay := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], token[..], b"", server_keys(&host), 3000)!;
+    mut replay := net_tunnel::RelayHost::connect(addr[..], cctx, b"127.0.0.1", host.host_id[..], token[..], b"", server_keys(&host), 3000).expect("connect succeeds");
     host_up(&mut relay, &mut replay);
     check(t, replay.http_status == 401, f"relay: replayed host DPoP refused ({replay.http_status})");
     replay.close();
@@ -653,15 +653,15 @@ fn test_relay(t: &mut Tally) {
     // Client admission failures.
     me := new_identity();
     path := ws_path(b"/ws/client/", host.host_id[..]);
-    mut wrong := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], net_tunnel::b64url(net_tunnel::random_bytes(32)[..])[..], &pairing_keys(&host, me), 3000)!;
+    mut wrong := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], net_tunnel::b64url(net_tunnel::random_bytes(32)[..])[..], &pairing_keys(&host, me), 3000).expect("connect_ws succeeds");
     s1 := refused_status(&mut relay, &mut hl, &mut wrong);
     check(t, s1 == 403, f"relay: wrong X-Borg-Pair-Ticket refused with 403 ({s1})");
-    mut anon := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], b"", &pairing_keys(&host, me), 3000)!;
+    mut anon := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], b"", &pairing_keys(&host, me), 3000).expect("connect_ws succeeds");
     s2 := refused_status(&mut relay, &mut hl, &mut anon);
     check(t, s2 == 401, f"relay: unpaired device without ticket refused with 401 ({s2})");
 
     // First contact through the relay: the PQC pairing handshake runs end to end.
-    mut pc := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], ticket_b64(&host)[..], &pairing_keys(&host, me), 3000)!;
+    mut pc := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", path[..], dpop(me, host.host_id[..])[..], ticket_b64(&host)[..], &pairing_keys(&host, me), 3000).expect("connect_ws succeeds");
     check(t, attach(&mut relay, &mut hl, &mut pc), "relay: pairing handshake through the relay");
     ph := &pc.link.tunnel.paired_host;
     mut verified: i32 = -1;
@@ -685,7 +685,7 @@ fn test_relay(t: &mut Tally) {
             send(ht, kind(.Welcome), msg_welcome(host.host_id[..]));
         }
         if let Some(f) = first_of(ht, kind(.SendPrompt)) {
-            p := borg_proto::SendPrompt::decode(f.lane.u64(), f.payload[..])!;
+            p := borg_proto::SendPrompt::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             if p.text_bytes() == b"through the relay" {
                 got += 1;
                 send(ht, kind(.RenderBlockCommit), msg_commit(session[..], 77));
@@ -701,7 +701,7 @@ fn test_relay(t: &mut Tally) {
             welcome = true;
         }
         if let Some(f) = first_of(pc.tunnel(), kind(.RenderBlockCommit)) {
-            commit = borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..])!.seq() == 77;
+            commit = borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds").seq() == 77;
         }
     }
     check(t, (got == 2) && welcome && commit, "relay: Cap'n Proto v2 exchange end to end");
@@ -717,9 +717,9 @@ fn test_relay(t: &mut Tally) {
     // Paired reconnect with DPoP only (browser-style /ws?host= route), then its replay.
     ctoken := dpop(me, host.host_id[..]);
     qpath := ws_path(b"/ws?host=", host.host_id[..]);
-    mut rc := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", qpath[..], ctoken[..], b"", &paired_keys(&host, me, server_public[..]), 3000)!;
+    mut rc := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", qpath[..], ctoken[..], b"", &paired_keys(&host, me, server_public[..]), 3000).expect("connect_ws succeeds");
     check(t, attach(&mut relay, &mut hl, &mut rc) && !rc.link.tunnel.pairing, "relay: paired client reconnects with DPoP (flags=0)");
-    mut again := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", qpath[..], ctoken[..], b"", &paired_keys(&host, me, server_public[..]), 3000)!;
+    mut again := net_tunnel::TunnelClient::connect_ws(addr[..], cctx, b"127.0.0.1", qpath[..], ctoken[..], b"", &paired_keys(&host, me, server_public[..]), 3000).expect("connect_ws succeeds");
     s3 := refused_status(&mut relay, &mut hl, &mut again);
     check(t, s3 == 401, f"relay: replayed client DPoP refused with 401 ({s3})");
     rc.close();
@@ -774,8 +774,8 @@ fn mock_tls(name: &str, alpn: &[u8]) -> MockTls {
     key_name := f"{name}-key.pem";
     cert_file := write_tmp(&cert_name, cert[..cn.val]);
     key_file := write_tmp(&key_name, key[..kn.val]);
-    ctx := net_tunnel::tls_server_ctx(cert_file[..], key_file[..], alpn)!;
-    return MockTls { listener: net_tunnel::TcpListener::bind(b"127.0.0.1:0")!, ctx, cert_file, key_file };
+    ctx := net_tunnel::tls_server_ctx(cert_file[..], key_file[..], alpn).expect("tls_server_ctx succeeds");
+    return MockTls { listener: net_tunnel::TcpListener::bind(b"127.0.0.1:0").expect("bind succeeds"), ctx, cert_file, key_file };
 }
 
 fn mock_close(m: &mut MockTls) {
@@ -838,7 +838,7 @@ impl MockApns {
     fn step(&mut self) -> bool {
         mut progress := false;
         while let Some(tcp) = self.tls.listener.accept() {
-            s := net_tunnel::TlsStream::server(tcp, self.tls.ctx)!;
+            s := net_tunnel::TlsStream::server(tcp, self.tls.ctx).expect("server succeeds");
             self.conns.push(net_tunnel::Conn::new(s));
             self.bufs.push(u8[]);
             progress = true;
@@ -950,7 +950,7 @@ impl MockFcm {
     fn step(&mut self) -> bool {
         mut progress := false;
         while let Some(tcp) = self.tls.listener.accept() {
-            s := net_tunnel::TlsStream::server(tcp, self.tls.ctx)!;
+            s := net_tunnel::TlsStream::server(tcp, self.tls.ctx).expect("server succeeds");
             self.conns.push(net_tunnel::Conn::new(s));
             self.parsers.push(net_http::HttpParser::request());
             progress = true;
@@ -985,9 +985,9 @@ impl MockFcm {
                     }
                 }
                 if rc == 0 {
-                    resp = net_http::write_response(200, b"OK", &hs, b"{\"access_token\":\"ya29.test-token\",\"expires_in\":3599,\"token_type\":\"Bearer\"}")!;
+                    resp = net_http::write_response(200, b"OK", &hs, b"{\"access_token\":\"ya29.test-token\",\"expires_in\":3599,\"token_type\":\"Bearer\"}").expect("write_response succeeds");
                 } else {
-                    resp = net_http::write_response(401, b"Unauthorized", &hs, b"{}")!;
+                    resp = net_http::write_response(401, b"Unauthorized", &hs, b"{}").expect("write_response succeeds");
                 }
             } else {
                 self.seen.requests += 1;
@@ -1005,7 +1005,7 @@ impl MockFcm {
                     }
                 }
                 self.seen.ok = ok;
-                resp = net_http::write_response(200, b"OK", &hs, b"{\"name\":\"projects/borg-test/messages/1\"}")!;
+                resp = net_http::write_response(200, b"OK", &hs, b"{\"name\":\"projects/borg-test/messages/1\"}").expect("write_response succeeds");
             }
             self.conns[i].send(resp[..]);
             self.conns[i].close();
@@ -1082,7 +1082,7 @@ fn wake_matches(w: &ffi_push::BorgPushWakePayload, host_id: &[u8], kind: u8, seq
 
 fn push_post(relay: &mut relay_main::RelayServer, cctx: u64, token: &[u8], body: &[u8], m: &mut MockApns) -> MiniReq {
     hs := net_http::Header[net_tunnel::dpop_header(token), net_http::Header::new(b"Content-Type", b"application/json")];
-    req := net_http::write_request(b"POST", b"/push/wake", b"127.0.0.1", &hs, body)!;
+    req := net_http::write_request(b"POST", b"/push/wake", b"127.0.0.1", &hs, body).expect("write_request succeeds");
     mut r := mini_req(addr_of(relay.port())[..], cctx, req[..]);
     deadline := net_tunnel::now_ms() + 10000;
     while !r.done && (net_tunnel::now_ms() < deadline) {
@@ -1097,7 +1097,7 @@ fn test_push(t: &mut Tally) {
     host := new_host();
     device := net_tunnel::random_bytes(16);
     apns_token := net_tunnel::hex(net_tunnel::random_bytes(32)[..]);
-    blob := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_APPROVAL_NEEDED, 4242, 99))!;
+    blob := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_APPROVAL_NEEDED, 4242, 99)).expect("seal_wake succeeds");
     check(t, blob.len() == ffi_push::BORG_WAKE_B64_LEN, "push: sealed wake is 118 base64url chars");
     check(t, !contains(blob[..], b"4242") && (net_push::wake_host_id(blob[..]) ?? u8[]) == host.host_id, "push: blob exposes only the routing host id");
 
@@ -1105,11 +1105,11 @@ fn test_push(t: &mut Tally) {
     acfg := net_push::ApnsConfig { endpoint: ep(&apns.tls), key_pem: own(ec_key()), key_id: own(b"KEY1234567"), team_id: own(b"TEAM123456"), topic: own(b"dev.borg.app") };
     mut signer := net_push::ApnsSigner::new(acfg);
     now_sec := net_tunnel::wall_ms() / 1000;
-    j1 := signer.bearer(now_sec)!;
-    j2 := signer.bearer(now_sec + 60)!;
-    j3 := signer.bearer(now_sec + net_push::JWT_REFRESH_SEC + 1)!;
+    j1 := signer.bearer(now_sec).expect("bearer succeeds");
+    j2 := signer.bearer(now_sec + 60).expect("bearer succeeds");
+    j3 := signer.bearer(now_sec + net_push::JWT_REFRESH_SEC + 1).expect("bearer succeeds");
     check(t, (j1 == j2) && (j1 != j3), "push: APNs JWT cached for 50 minutes");
-    mut job := net_push::PushJob::apns(&mut signer, apns_token[..], blob[..], true, now_sec, 10000)!;
+    mut job := net_push::PushJob::apns(&mut signer, apns_token[..], blob[..], true, now_sec, 10000).expect("apns succeeds");
     run_apns(&mut job, &mut apns);
     check(t, job.done && job.ok && (job.status == 200) && (job.body == b"{}"), f"push: APNs HTTP/2 response parsed ({job.status})");
     check(t, (apns.seen.requests == 1) && apns.seen.ok, "push: APNs mock verified ES256 JWT, headers and payload");
@@ -1118,14 +1118,14 @@ fn test_push(t: &mut Tally) {
     mut fcm := MockFcm { tls: mock_tls("fcm", b"http/1.1"), conns: net_tunnel::Conn[], parsers: net_http::HttpParser[], seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::wake_payload(0, 0, 0, 0, 0) }, psk: host.psk.copy(), device: device.copy(), token: own(b"fcm-device-token_123:abc") };
     fcfg := net_push::FcmConfig { endpoint: ep(&fcm.tls), token_endpoint: ep(&fcm.tls), token_path: own(b"/token"), token_uri: own(net_push::FCM_TOKEN_URI.bytes()), key_pem: own(rsa_key()), client_email: own(b"relay@borg-test.iam.gserviceaccount.com"), project: own(b"borg-test") };
     mut fclient := net_push::FcmClient::new(fcfg);
-    blob2 := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_TURN_DONE, 7, 0))!;
-    mut fj := net_push::PushJob::fcm(&fclient, b"fcm-device-token_123:abc", blob2[..], now_sec, 10000)!;
+    blob2 := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_TURN_DONE, 7, 0)).expect("seal_wake succeeds");
+    mut fj := net_push::PushJob::fcm(&fclient, b"fcm-device-token_123:abc", blob2[..], now_sec, 10000).expect("fcm succeeds");
     run_fcm(&mut fj, &mut fcm);
     fclient.adopt(&fj);
     check(t, fj.done && fj.ok && (fj.status == 200), f"push: FCM HTTP/1.1 send succeeded ({fj.status})");
     check(t, (fcm.seen.token_requests == 1) && (fcm.seen.requests == 1) && fcm.seen.ok, "push: FCM mock verified RS256 assertion, bearer token and data-only payload");
     check(t, wake_matches(&fcm.seen.wake, host.host_id[..], ffi_push::BORG_WAKE_TURN_DONE, 7, 0), "push: FCM wake opened with exact fields");
-    mut fj2 := net_push::PushJob::fcm(&fclient, b"fcm-device-token_123:abc", blob2[..], now_sec, 10000)!;
+    mut fj2 := net_push::PushJob::fcm(&fclient, b"fcm-device-token_123:abc", blob2[..], now_sec, 10000).expect("fcm succeeds");
     run_fcm(&mut fj2, &mut fcm);
     check(t, fj2.ok && (fcm.seen.token_requests == 1) && (fcm.seen.requests == 2), "push: cached FCM access token reused");
 
@@ -1134,12 +1134,12 @@ fn test_push(t: &mut Tally) {
     rcfg.apns_enabled = true;
     rcfg.apns = net_push::ApnsConfig { endpoint: ep(&apns.tls), key_pem: own(ec_key()), key_id: own(b"KEY1234567"), team_id: own(b"TEAM123456"), topic: own(b"dev.borg.app") };
     rcfg.push_per_minute = 1;
-    mut relay := relay_main::RelayServer::new(rcfg)!;
+    mut relay := relay_main::RelayServer::new(rcfg).expect("new succeeds");
     ca := write_tmp("push-relay-ca.pem", relay.cert_pem[..]);
-    cctx := net_tunnel::tls_client_ctx(ca[..], b"")!;
-    mut hl := net_tunnel::RelayHost::connect(addr_of(relay.port())[..], cctx, b"127.0.0.1", host.host_id[..], dpop(host.identity, host.host_id[..])[..], b"", server_keys(&host), 3000)!;
+    cctx := net_tunnel::tls_client_ctx(ca[..], b"").expect("tls_client_ctx succeeds");
+    mut hl := net_tunnel::RelayHost::connect(addr_of(relay.port())[..], cctx, b"127.0.0.1", host.host_id[..], dpop(host.identity, host.host_id[..])[..], b"", server_keys(&host), 3000).expect("connect succeeds");
     check(t, host_up(&mut relay, &mut hl), "push: host online at relay");
-    blob3 := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_AGENT_BLOCKED, 31337, 0))!;
+    blob3 := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_AGENT_BLOCKED, 31337, 0)).expect("seal_wake succeeds");
     mut body := own(b"{\"platform\":\"apns\",\"token\":\"");
     body.append(apns_token[..]);
     body.append(b"\",\"device\":\"");

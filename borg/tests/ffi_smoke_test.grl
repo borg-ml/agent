@@ -1013,7 +1013,7 @@ fn media_calls(t: &mut Tally) {
         check(t, proto.i32() == ffi_media::BorgImgProtocol::Kitty.i32(), "img_detect kitty");
         check(
             t,
-            same(&ffi_media::borg_img_protocol_name(.Sixel).to_bytes(), b"sixel"),
+            same(&(ffi_media::borg_img_protocol_name(.Sixel).to_bytes() ?? u8[]), b"sixel"),
             "protocol name"
         );
         mut model := ffi_media::I32Out { val: -1 };
@@ -1022,7 +1022,7 @@ fn media_calls(t: &mut Tally) {
         check(t, ok && model.val == ffi_media::BorgDictModel::ParakeetV3.i32(), "dict model id");
         check(
             t,
-            same(&ffi_media::borg_dict_model_id(.ParakeetV2).to_bytes(), b"parakeet-v2"),
+            same(&(ffi_media::borg_dict_model_id(.ParakeetV2).to_bytes() ?? u8[]), b"parakeet-v2"),
             "dict model name"
         );
     }

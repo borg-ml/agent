@@ -7812,7 +7812,8 @@ impl Daemon {
                     summary := self.rich_offline_summary(si, split_idx);
                     key := self.sessions[si].key.bytes().text();
                     st := self.ctx_store;
-                    _ := self.sessions[si].projector.commit_compaction(st, &key, &summary, split_idx, through);
+                    // The agent has compacted its own context; a failed local commit keeps Borg's full history.
+                    self.sessions[si].projector.commit_compaction(st, &key, &summary, split_idx, through).ignore();
                 }
                 // Agents like Antigravity report the `/compact` request's own usage (the full
                 // history plus the summary), not the compacted size. Trust only a real drop; the

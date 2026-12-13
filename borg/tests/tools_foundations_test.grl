@@ -40,7 +40,7 @@ fn nibble(c: u8) -> u64 {
 }
 
 fn fixture(name: &str) -> u8[] {
-    fs::read(f"tests/fixtures/search/{name}".bytes())!
+    fs::read(f"tests/fixtures/search/{name}".bytes()).expect("read succeeds")
 }
 
 // ---------- HumanConfirmationToken ----------
@@ -49,7 +49,7 @@ fn fixture(name: &str) -> u8[] {
 // session "sess-1", call "call-9", op "click", secret 00..1f.
 fn confirm_tests(t: &mut Tally) {
     canon := "{\"element_id\":\"e42\",\"window_id\":\"pd:3\",\"x\":10}";
-    hash := tool_registry::action_hash(b"sess-1", b"call-9", b"click", canon.bytes())!;
+    hash := tool_registry::action_hash(b"sess-1", b"call-9", b"click", canon.bytes()).expect("action_hash succeeds");
     want_hash := unhex32(b"4a27287ab0d6fc7c5d22274c3c8a3c83bed86fe8d8114f9ee53dcd84b8a2c6b1");
     check(
         t,
@@ -60,7 +60,7 @@ fn confirm_tests(t: &mut Tally) {
     for i in 32 {
         secret.push(i.u8());
     }
-    mut v := tool_registry::ConfirmationVerifier::new(&secret)!;
+    mut v := tool_registry::ConfirmationVerifier::new(&secret).expect("new succeeds");
     mac := v.approval_mac(&hash);
     want_mac := unhex32(b"b2f6d27adef7f39c5dad00dd6ddb3c35154ad74d880c47e547cb797b7e686245");
     check(
@@ -120,7 +120,7 @@ fn confirm_tests(t: &mut Tally) {
     }
 
     // Mint, then consume for the exact action.
-    tok := tool_registry::verify_human_approval(&mut v, &hash, &mac, nonce, 1000, 60000)!;
+    tok := tool_registry::verify_human_approval(&mut v, &hash, &mac, nonce, 1000, 60000).expect("verify_human_approval succeeds");
     match tool_registry::consume_confirmation(tok, &hash, 2000) {
         n: [16]u8 => {
             check(t, n[0] == 9u8, "token consumed for its action");
@@ -140,7 +140,7 @@ fn confirm_tests(t: &mut Tally) {
     }
 
     // A token is bound to its action hash: the same args under another call id do not match.
-    other := tool_registry::action_hash(b"sess-1", b"call-10", b"click", canon.bytes())!;
+    other := tool_registry::action_hash(b"sess-1", b"call-10", b"click", canon.bytes()).expect("action_hash succeeds");
     other_tok := tool_registry::verify_human_approval(
         &mut v,
         &other,
@@ -148,7 +148,7 @@ fn confirm_tests(t: &mut Tally) {
         nonce,
         1000,
         60000
-    )!;
+    ).expect("verify_human_approval succeeds");
     match tool_registry::consume_confirmation(other_tok, &hash, 2000) {
         e: tool_registry::ConfirmError => {
             check(
@@ -163,7 +163,7 @@ fn confirm_tests(t: &mut Tally) {
     }
 
     // Expiry.
-    late := tool_registry::action_hash(b"sess-1", b"call-11", b"click", canon.bytes())!;
+    late := tool_registry::action_hash(b"sess-1", b"call-11", b"click", canon.bytes()).expect("action_hash succeeds");
     late_tok := tool_registry::verify_human_approval(
         &mut v,
         &late,
@@ -171,7 +171,7 @@ fn confirm_tests(t: &mut Tally) {
         nonce,
         1000,
         5000
-    )!;
+    ).expect("verify_human_approval succeeds");
     match tool_registry::consume_confirmation(late_tok, &late, 6000) {
         e: tool_registry::ConfirmError => {
             check(t, e.show() == "confirmation expired", "expired token rejected");
@@ -475,7 +475,7 @@ fn registry_tests(t: &mut Tally) {
 // ---------- web search ----------
 
 fn search_req(max: u64) -> tool_search::SearchRequest {
-    tool_search::new_request(b"  borg agent ", max, string[], string[])!
+    tool_search::new_request(b"  borg agent ", max, string[], string[]).expect("new_request succeeds")
 }
 
 fn mock_creds() -> tool_search::Credentials {
@@ -530,7 +530,7 @@ fn check_fixture(
             if request_id.len() == 0 {
                 ok = ok && (r.request_id == None);
             } else {
-                ok = ok && (r.request_id! == request_id);
+                ok = ok && (r.request_id.expect("request_id is present") == request_id);
             }
             check(t, ok, name);
         },
@@ -585,35 +585,35 @@ fn backend_of(file: &[u8]) -> tool_search::Backend {
 
 // requests.json pins method, path, headers and JSON body of each keyed request.
 fn request_tests(t: &mut Tally) {
-    spec := json::parse(&fixture("requests.json"))!;
+    spec := json::parse(&fixture("requests.json")).expect("parse succeeds");
     creds := mock_creds();
     req := search_req(3);
-    members := spec.as_object()!;
+    members := spec.as_object().expect("as_object succeeds");
     check(t, members.len() == 5, "requests.json has five backends");
     for m in members {
         want := &m.value;
         got := tool_search::build_request(backend_of(&m.key), &req, &creds, b"2.0.0");
-        mut ok := (got.method == want.get(b"method")!.as_str()!) && (
-            got.path() == want.get(b"path")!.as_str()!
+        mut ok := (got.method == want.get(b"method").expect("get succeeds").as_str().expect("as_str succeeds")) && (
+            got.path() == want.get(b"path").expect("get succeeds").as_str().expect("as_str succeeds")
         );
-        for h in want.get(b"headers")!.as_object()! {
-            ok = ok && (got.header(&h.key) ?? "".to_string()) == h.value.as_str()!;
+        for h in want.get(b"headers").expect("get succeeds").as_object().expect("as_object succeeds") {
+            ok = ok && (got.header(&h.key) ?? "".to_string()) == h.value.as_str().expect("as_str succeeds");
         }
-        wbody := want.get(b"body")!;
+        wbody := want.get(b"body").expect("get succeeds");
         if wbody.is_null() {
             ok = ok && (got.body == None);
         } else {
-            gbody := json::parse(body_of(&got).bytes())!;
+            gbody := json::parse(body_of(&got).bytes()).expect("parse succeeds");
             ok = ok && json::equal(&gbody, wbody);
         }
         check(t, ok, f"request matches requests.json[{m.key}]");
     }
     mcp := tool_search::build_request(.ExaMcp, &req, &creds, b"2.0.0");
-    mcp_body := json::parse(body_of(&mcp).bytes())!;
+    mcp_body := json::parse(body_of(&mcp).bytes()).expect("parse succeeds");
     check(
         t,
-        (mcp.header(b"user-agent")! == "borg/2.0.0") && (
-            mcp.header(b"accept")! == "application/json, text/event-stream"
+        (mcp.header(b"user-agent").expect("header succeeds") == "borg/2.0.0") && (
+            mcp.header(b"accept").expect("header succeeds") == "application/json, text/event-stream"
         ),
         "exa-mcp headers"
     );
@@ -754,7 +754,7 @@ fn response_tests(t: &mut Tally) {
 
 fn chain_tests(t: &mut Tally) {
     none := tool_search::Credentials::none();
-    keyless := tool_search::SearchChain::plan(.Auto, &none)!;
+    keyless := tool_search::SearchChain::plan(.Auto, &none).expect("plan succeeds");
     check(
         t,
         (keyless.routes().len() == 1)
@@ -762,7 +762,7 @@ fn chain_tests(t: &mut Tally) {
             && !keyless.federated(),
         "auto without keys is exa-mcp only"
     );
-    full := tool_search::SearchChain::plan(.Auto, &mock_creds())!;
+    full := tool_search::SearchChain::plan(.Auto, &mock_creds()).expect("plan succeeds");
     r := full.routes();
     check(
         t,
@@ -780,7 +780,7 @@ fn chain_tests(t: &mut Tally) {
     mut creds := tool_search::Credentials::none();
     creds.set(.Exa, b"k");
     creds.set(.Brave, b"k");
-    mut chain := tool_search::SearchChain::plan(.Only(.ExaMcp), &creds)!;
+    mut chain := tool_search::SearchChain::plan(.Only(.ExaMcp), &creds).expect("plan succeeds");
     mut step := chain.start();
     match step {
         .Try(b) => {
@@ -819,7 +819,7 @@ fn chain_tests(t: &mut Tally) {
     // Explicit scraping route: anomaly page falls back to a keyed backend.
     mut tav := tool_search::Credentials::none();
     tav.set(.Tavily, b"k");
-    mut ddg := tool_search::SearchChain::plan(.Only(.DuckDuckGo), &tav)!;
+    mut ddg := tool_search::SearchChain::plan(.Only(.DuckDuckGo), &tav).expect("plan succeeds");
     ddg.start();
     match ddg.on_result(parsed(.DuckDuckGo, "duckduckgo_anomaly.html", 5, &tav)) {
         .Try(b) => {
@@ -839,7 +839,7 @@ fn chain_tests(t: &mut Tally) {
     }
 
     // A non-retryable failure stops the chain.
-    mut stop := tool_search::SearchChain::plan(.Only(.Exa), &creds)!;
+    mut stop := tool_search::SearchChain::plan(.Only(.Exa), &creds).expect("plan succeeds");
     stop.start();
     match stop.on_result(tool_search::parse_response(.Exa, &search_req(5), &creds, 400, b"")) {
         .Failed(e) => {
@@ -854,7 +854,7 @@ fn chain_tests(t: &mut Tally) {
         }
     }
     // Missing preferred key: skipped with a warning; no keys at all: error.
-    mut skip := tool_search::SearchChain::plan(.Only(.Parallel), &creds)!;
+    mut skip := tool_search::SearchChain::plan(.Only(.Parallel), &creds).expect("plan succeeds");
     match skip.start() {
         .Try(b) => {
             check(
@@ -952,14 +952,14 @@ fn chain_tests(t: &mut Tally) {
         5,
         string["*.example.com/path".to_string()],
         string[]
-    )!;
+    ).expect("new_request succeeds");
     check(
         t,
         tool_search::domain_allowed(b"https://docs.example.com/x", &filtered)
             && !tool_search::domain_allowed(b"https://badexample.com/", &filtered),
         "include filter by host suffix"
     );
-    excluded := tool_search::new_request(b"q", 5, string[], string["example.com".to_string()])!;
+    excluded := tool_search::new_request(b"q", 5, string[], string["example.com".to_string()]).expect("new_request succeeds");
     check(
         t,
         !tool_search::domain_allowed(b"https://example.com/", &excluded)
@@ -1078,7 +1078,7 @@ version = 1
 
 fn manifest_tests(t: &mut Tally) {
     // The shipped packages parse under the strict schema.
-    native := manifest_ok(&fs::read(b"extensions/native/blu.toml")!)!;
+    native := manifest_ok(&fs::read(b"extensions/native/blu.toml").expect("read succeeds")).expect("manifest_ok succeeds");
     check(
         t,
         (native.id == "native")
@@ -1092,15 +1092,15 @@ fn manifest_tests(t: &mut Tally) {
             && (native.api.tools[0].effect == tool_extensions::EffectClass::AtMostOnce),
         "native tool"
     );
-    schema := json::parse(native.api.tools[0].input_schema.bytes())!;
+    schema := json::parse(native.api.tools[0].input_schema.bytes()).expect("parse succeeds");
     check(
         t,
-        (schema.get(b"type")!.as_str()! == "object") && (schema.get(b"required")!.len() == 2) && (
-            schema.get(b"properties")!.get(b"request_id")!.get(b"type")!.as_str()! == "string"
+        (schema.get(b"type").expect("get succeeds").as_str().expect("as_str succeeds") == "object") && (schema.get(b"required").expect("get succeeds").len() == 2) && (
+            schema.get(b"properties").expect("get succeeds").get(b"request_id").expect("get succeeds").get(b"type").expect("get succeeds").as_str().expect("as_str succeeds") == "string"
         ),
         "input_schema TOML tree becomes JSON Schema"
     );
-    names := tool_extensions::wire_names(&native)!;
+    names := tool_extensions::wire_names(&native).expect("wire_names succeeds");
     check(
         t,
         (names.len() == 1) && (names[0] == "ext__native__run"),
@@ -1115,7 +1115,7 @@ fn manifest_tests(t: &mut Tally) {
             check(t, true, "native package files");
         }
     }
-    surf := manifest_ok(&fs::read(b".borg/extensions/surf-lab/blu.toml")!)!;
+    surf := manifest_ok(&fs::read(b".borg/extensions/surf-lab/blu.toml").expect("read succeeds")).expect("manifest_ok succeeds");
     check(
         t,
         (surf.runtime_access == tool_extensions::RuntimeAccess::Trusted)
@@ -1123,11 +1123,11 @@ fn manifest_tests(t: &mut Tally) {
             && (surf.mcp[0].allowed_tools.len() > 10),
         "surf-lab MCP server"
     );
-    unreal := manifest_ok(&fs::read(b"extensions/unreal/blu.toml")!)!;
+    unreal := manifest_ok(&fs::read(b"extensions/unreal/blu.toml").expect("read succeeds")).expect("manifest_ok succeeds");
     check(t, (unreal.id == "unreal") && (unreal.workflows.len() == 1), "unreal blu.toml");
 
     // `borg capture` as a first-party package.
-    capture := manifest_ok(capture_manifest().bytes())!;
+    capture := manifest_ok(capture_manifest().bytes()).expect("manifest_ok succeeds");
     check(
         t,
         (capture.workflows[0].runtime == tool_extensions::WorkflowRuntime::Python)
@@ -1265,7 +1265,7 @@ fn manifest_tests(t: &mut Tally) {
     );
 
     native_ok := f"{MINIMAL}runtime_access = \"native\"\n[native]\nlibrary = \"lib/x.so\"\nsha256 = \"{sha256::hex_digest(b"x")}\"\nabi_version = 2\n";
-    native_pkg := manifest_ok(native_ok.bytes())!;
+    native_pkg := manifest_ok(native_ok.bytes()).expect("manifest_ok succeeds");
     check(
         t,
         !active(tool_extensions::activate(&native_pkg, false, &host("2.0.0"))),
@@ -1278,18 +1278,18 @@ fn toml_tests(t: &mut Tally) {
     match tool_extensions::parse_toml(text.bytes()) {
         doc: tool_extensions::TomlDoc => {
             mut ok := doc.entries.len() == 10;
-            ok = ok && match doc.get(b"title")! { .Str(s) => s == "café\tbar", _ => false };
-            ok = ok && match doc.get(b"raw")! { .Str(s) => s == "C:\\path", _ => false };
-            ok = ok && match doc.get(b"n")! { .Int(v) => v == 1000, _ => false };
-            ok = ok && match doc.get(b"h")! { .Int(v) => v == 255, _ => false };
-            ok = ok && match doc.get(b"f")! { .Float(v) => v == -2500.0, _ => false };
-            ok = ok && match doc.get(b"multi")! {
+            ok = ok && match doc.get(b"title").expect("get succeeds") { .Str(s) => s == "café\tbar", _ => false };
+            ok = ok && match doc.get(b"raw").expect("get succeeds") { .Str(s) => s == "C:\\path", _ => false };
+            ok = ok && match doc.get(b"n").expect("get succeeds") { .Int(v) => v == 1000, _ => false };
+            ok = ok && match doc.get(b"h").expect("get succeeds") { .Int(v) => v == 255, _ => false };
+            ok = ok && match doc.get(b"f").expect("get succeeds") { .Float(v) => v == -2500.0, _ => false };
+            ok = ok && match doc.get(b"multi").expect("get succeeds") {
                 .Str(s) => s == "line one\nline two",
                 _ => false
             };
-            ok = ok && match doc.get(b"list")! { .Array(items) => items.len() == 2, _ => false };
-            ok = ok && match doc.get(b"inline.b.c")! { .Str(s) => s == "x", _ => false };
-            ok = ok && match doc.get(b"quoted key.sub.ok")! { .Bool(b) => b, _ => false };
+            ok = ok && match doc.get(b"list").expect("get succeeds") { .Array(items) => items.len() == 2, _ => false };
+            ok = ok && match doc.get(b"inline.b.c").expect("get succeeds") { .Str(s) => s == "x", _ => false };
+            ok = ok && match doc.get(b"quoted key.sub.ok").expect("get succeeds") { .Bool(b) => b, _ => false };
             check(t, ok, "TOML values");
         },
         e: tool_extensions::TomlError => {
@@ -1325,10 +1325,10 @@ fn toml_tests(t: &mut Tally) {
 
 fn skill_tests(t: &mut Tally) {
     cargo := tool_extensions::parse_skill(
-        &fs::read(b"extensions/native/skills/cargo-lane/SKILL.md")!,
+        &fs::read(b"extensions/native/skills/cargo-lane/SKILL.md").expect("read succeeds"),
         b"cargo-lane",
         b"x"
-    )!;
+    ).expect("parse_skill succeeds");
     check(
         t,
         (cargo.name == "cargo-lane")
@@ -1336,7 +1336,7 @@ fn skill_tests(t: &mut Tally) {
             && cargo.body.starts_with("\n# Cargo native lane"),
         "SKILL.md front matter and body"
     );
-    plain := tool_extensions::parse_skill(b"# Just a body\n", b"dir-name", b"x")!;
+    plain := tool_extensions::parse_skill(b"# Just a body\n", b"dir-name", b"x").expect("parse_skill succeeds");
     check(
         t,
         (plain.name == "dir-name") && (plain.description == "Reusable agent workflow"),
@@ -1346,7 +1346,7 @@ fn skill_tests(t: &mut Tally) {
         b"---\nname: 'renamed'\ndescription:\n---\nbody\n",
         b"d",
         b"x"
-    )!;
+    ).expect("parse_skill succeeds");
     check(
         t,
         (quoted.name == "renamed") && (quoted.description == "Reusable agent workflow") && (
@@ -1371,7 +1371,7 @@ fn skill_tests(t: &mut Tally) {
     mut catalog := tool_extensions::Skill[];
     tool_extensions::add_skill(
         &mut catalog,
-        tool_extensions::parse_skill(b"---\nname: lint\ndescription: user\n---\n", b"lint", b"a")!
+        tool_extensions::parse_skill(b"---\nname: lint\ndescription: user\n---\n", b"lint", b"a").expect("parse_skill succeeds")
     );
     tool_extensions::add_skill(
         &mut catalog,
@@ -1379,7 +1379,7 @@ fn skill_tests(t: &mut Tally) {
             b"---\nname: lint\ndescription: project\n---\n",
             b"lint",
             b"b"
-        )!
+        ).expect("parse_skill succeeds")
     );
     check(
         t,
@@ -1404,15 +1404,15 @@ fn wire_tests(t: &mut Tally) {
     );
     check(
         t,
-        tool_extensions::version_req_matches(b">=0.9.5", b"2.0.0")!
-            && !tool_extensions::version_req_matches(b"^0.2", b"0.3.0")!,
+        tool_extensions::version_req_matches(b">=0.9.5", b"2.0.0").expect("version_req_matches succeeds")
+            && !tool_extensions::version_req_matches(b"^0.2", b"0.3.0").expect("version_req_matches succeeds"),
         "version requirements"
     );
     check(
         t,
-        tool_extensions::version_req_matches(b"~1.2", b"1.2.9")!
-            && !tool_extensions::version_req_matches(b">=1.2.3, <1.5", b"1.5.0")!
-            && tool_extensions::version_req_matches(b"1.2.3", b"1.9.0")!,
+        tool_extensions::version_req_matches(b"~1.2", b"1.2.9").expect("version_req_matches succeeds")
+            && !tool_extensions::version_req_matches(b">=1.2.3, <1.5", b"1.5.0").expect("version_req_matches succeeds")
+            && tool_extensions::version_req_matches(b"1.2.3", b"1.9.0").expect("version_req_matches succeeds"),
         "caret, tilde and ranges"
     );
 }

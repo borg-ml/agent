@@ -354,7 +354,7 @@ fn same_line(a: &tui_markdown::StyledLine, b: &tui_markdown::StyledLine) -> bool
 }
 
 fn stream(st: &mut Stats) {
-    doc := "# T\n\npara one **b**\n\n```c\nint x; /* c */\n\nint y;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\ntail [l](u) text";
+    doc := b"# T\n\npara one **b**\n\n```c\nint x; /* c */\n\nint y;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\ntail [l](u) text";
     whole := tui_markdown::render_markdown(doc, 30, tui_term::PLAIN, false);
     mut s := tui_markdown::MarkdownStream::new(30, tui_term::PLAIN, false);
     for k in doc.len() {

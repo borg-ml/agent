@@ -4664,7 +4664,7 @@ fn protocol_of(p: i32) -> ffi_media::BorgImgProtocol {
 }
 
 pub fn protocol_name(p: ffi_media::BorgImgProtocol) -> u8[] {
-    unsafe { ffi_media::borg_img_protocol_name(p).to_bytes() }
+    unsafe { (ffi_media::borg_img_protocol_name(p).to_bytes() ?? u8[]) }
 }
 
 // The escape bytes that draw an encoded image (PNG/JPEG/WebP/GIF) into `cols`×`rows` cells with

@@ -35,11 +35,11 @@ impl Suite {
     }
     fn read(&self, rel: &[u8]) -> u8[] {
         path := f"{self.root}/{rel.text()}";
-        fs::read(&path)!
+        fs::read(&path).expect("read succeeds")
     }
     fn doc(&self, rel: &[u8]) -> json::Value {
         data := self.read(rel);
-        json::parse(&data)!
+        json::parse(&data).expect("parse succeeds")
     }
 }
 
@@ -300,8 +300,8 @@ fn call_is(t: &mut Suite, o: &Outcome, i: u64, id: &[u8], name: &[u8], args: &[u
     c := &o.calls[i];
     t.eq(&c.id, id, &f"{label.text()} call {i} id");
     t.eq(&c.name, name, &f"{label.text()} call {i} name");
-    got := json::parse(&c.arguments)!;
-    want := json::parse(args)!;
+    got := json::parse(&c.arguments).expect("parse succeeds");
+    want := json::parse(args).expect("parse succeeds");
     t.check(prov_types::json_same(&got, &want), &f"{label.text()} call {i} arguments");
 }
 
@@ -329,7 +329,7 @@ fn http_fixture(t: &Suite, rel: &[u8], openai: bool) -> Outcome {
 // ---- Anthropic -----------------------------------------------------------------------------
 
 fn schema(text: &[u8]) -> json::Value {
-    json::parse(text)!
+    json::parse(text).expect("parse succeeds")
 }
 
 fn user_text(text: &[u8]) -> prov_types::Message {
@@ -635,7 +635,7 @@ fn openai_suite(t: &mut Suite) {
     };
     built := prov_openai::build_responses_request(&req, &route);
     t.eq(&built.url, "https://chatgpt.com/backend-api/codex/responses", "codex url");
-    body := json::parse(&built.body)!;
+    body := json::parse(&built.body).expect("parse succeeds");
     if let Some(want) = golden.get("body") {
         if !prov_types::json_same(&body, want) {
             println(f"  built: {built.body}");
@@ -790,7 +790,7 @@ fn openai_suite(t: &mut Suite) {
     go := prov_openai::build_chat_request(&go_req, &go_route);
     t.eq(&go.url, "https://opencode.ai/zen/go/v1/chat/completions", "opencode go url");
     t.eq(go.header("x-opencode-session") ?? "", "session-1", "opencode go session header");
-    go_body := json::parse(&go.body)!;
+    go_body := json::parse(&go.body).expect("parse succeeds");
     t.eq(&prov_types::text_of(&go_body, "model"), "kimi-k2", "opencode go model id");
 }
 
@@ -859,8 +859,8 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
     };
     mut cancelled := false;
     for record_text in &lines {
-        record := json::parse(record_text)!;
-        msg := record.get("msg")!;
+        record := json::parse(record_text).expect("parse succeeds");
+        msg := record.get("msg").expect("get succeeds");
         if prov_types::text_of(&record, "dir") == "out" {
             wire := json::to_text(msg);
             mut agent := prov_types::LineFeed::new();
@@ -882,7 +882,7 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
         } else if method == "session/new" {
             ours = client.new_session("/workspace", &borg_mcp(), "You are Borg.");
         } else if method == "session/set_model" {
-            ours = client.set_model(&prov_types::text_of(&params, "modelId"))!;
+            ours = client.set_model(&prov_types::text_of(&params, "modelId")).expect("set_model succeeds");
         } else if method == "session/set_mode" {
             ours = client.set_mode(&prov_types::text_of(&params, "modeId"));
         } else if method == "session/cancel" {
@@ -890,9 +890,9 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
             cancelled = true;
         } else if method == "session/prompt" {
             if cancelled {
-                ours = client.steer(steer)!;
+                ours = client.steer(steer).expect("steer succeeds");
             } else {
-                ours = client.prompt(&prompt_parts(&params))!;
+                ours = client.prompt(&prompt_parts(&params)).expect("prompt succeeds");
             }
         } else {
             // A reply to the agent's latest permission request, approved by the human.

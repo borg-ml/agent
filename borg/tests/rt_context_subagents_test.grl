@@ -254,7 +254,7 @@ fn prefix_cache(t: &mut Tally) {
 
     // Round trip through the snapshot codec keeps reasoning blobs verbatim.
     snap := p.encode_snapshot();
-    restored := rt_context::PromptProjector::decode_snapshot(make_prefix(1), 256, &snap)!;
+    restored := rt_context::PromptProjector::decode_snapshot(make_prefix(1), 256, &snap).expect("decode_snapshot succeeds");
     check(t, restored.projection() == p.projection(), "snapshot: codec round trip is byte-identical");
     check(t, thinking_of(&restored.history[37]) == "sig-call-9==|gAAAAcall-9opaque/+=", "thinking: survives snapshot");
 
@@ -299,26 +299,26 @@ fn compaction(t: &mut Tally, dir: &str) {
     for _ in 60 {
         long.append("context line for the compaction budget test\n");
     }
-    p.record(st, &sid, user(&long))!;
-    p.record(st, &sid, tool_use("c1", true))!;
-    p.record(st, &sid, tool_out("c1", &long))!;
-    p.record(st, &sid, rt_context::ContextMessage::text(.Assistant, "first answer"))!;
-    p.record(st, &sid, user("second question"))!;
+    p.record(st, &sid, user(&long)).expect("record succeeds");
+    p.record(st, &sid, tool_use("c1", true)).expect("record succeeds");
+    p.record(st, &sid, tool_out("c1", &long)).expect("record succeeds");
+    p.record(st, &sid, rt_context::ContextMessage::text(.Assistant, "first answer")).expect("record succeeds");
+    p.record(st, &sid, user("second question")).expect("record succeeds");
     mut both := tool_use("c2", false);
     both.parts.push(rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: "c3".to_string(), tool_name: "read_file".to_string(), args_json: "{}".to_string() }));
-    p.record(st, &sid, both)!;
-    p.record(st, &sid, tool_out("c2", &long))!;
-    p.record(st, &sid, tool_out("c3", "ok"))!;
-    p.record(st, &sid, rt_context::ContextMessage::text(.Assistant, "second answer"))!;
-    p.record(st, &sid, user("third question"))!;
-    p.record(st, &sid, tool_use("c4", true))!;
+    p.record(st, &sid, both).expect("record succeeds");
+    p.record(st, &sid, tool_out("c2", &long)).expect("record succeeds");
+    p.record(st, &sid, tool_out("c3", "ok")).expect("record succeeds");
+    p.record(st, &sid, rt_context::ContextMessage::text(.Assistant, "second answer")).expect("record succeeds");
+    p.record(st, &sid, user("third question")).expect("record succeeds");
+    p.record(st, &sid, tool_use("c4", true)).expect("record succeeds");
     check(t, p.history.len() == 11 && p.last_seq == 11, "compaction: 11 journaled messages");
 
     check(t, !rt_context::split_is_pair_safe(&p.history, 2), "split: use/output pair not separable");
     check(t, !rt_context::split_is_pair_safe(&p.history, 7), "split: multi-call batch not separable");
     check(t, rt_context::split_is_pair_safe(&p.history, 4), "split: turn boundary is safe");
     check(t, !rt_context::split_is_pair_safe(&p.history, 11), "split: pending call never dropped");
-    split := rt_context::plan_compaction_split(&p.history, 1)!;
+    split := rt_context::plan_compaction_split(&p.history, 1).expect("plan_compaction_split succeeds");
     check(t, split.index == 9, "split: keeps the latest user turn and its pending call");
     mut from4: u64 = 0;
     for k, m in &p.history {
@@ -326,17 +326,17 @@ fn compaction(t: &mut Tally, dir: &str) {
             from4 += rt_context::message_tokens(m);
         }
     }
-    big_keep := rt_context::plan_compaction_split(&p.history, from4)!;
+    big_keep := rt_context::plan_compaction_split(&p.history, from4).expect("plan_compaction_split succeeds");
     check(t, big_keep.index == 4 && big_keep.kept_tokens == from4, "split: honors keep_recent_tokens at a safe boundary");
-    check(t, rt_context::plan_compaction_split(&p.history, from4 + 1)!.index == 3, "split: more kept tokens move the split earlier");
+    check(t, rt_context::plan_compaction_split(&p.history, from4 + 1).expect("plan_compaction_split succeeds").index == 3, "split: more kept tokens move the split earlier");
     check(t, rt_context::split_is_pair_safe(&p.history, big_keep.index) && p.history[big_keep.index].role != .ToolResult, "split: chosen boundary is pair safe");
     check(t, rt_context::plan_compaction_split(&p.history, 1000000) == None, "split: nothing to compact when keeping everything");
     pending := [user("go"), tool_use("x", false), user("steer while x runs")];
-    pend := rt_context::plan_compaction_split(&pending, 1)!;
+    pend := rt_context::plan_compaction_split(&pending, 1).expect("plan_compaction_split succeeds");
     check(t, pend.index == 1, "split: uncompleted turn keeps its pending tool call");
 
     interrupted := [rt_context::ContextMessage::text(.CompactionSummary, "prior"), tool_use("lost", false), user("resume"), tool_use("done", false), tool_out("done", "ok"), tool_use("live", false)];
-    check(t, rt_context::plan_compaction_split(&interrupted, 1)!.index == 5, "split: an interrupted call cannot pin all future turns to the checkpoint");
+    check(t, rt_context::plan_compaction_split(&interrupted, 1).expect("plan_compaction_split succeeds").index == 5, "split: an interrupted call cannot pin all future turns to the checkpoint");
     delayed := [tool_use("slow", false), user("resume"), tool_use("done", false), tool_out("done", "ok"), tool_out("slow", "late")];
     check(t, !rt_context::split_is_pair_safe(&delayed, 4), "split: a late result still belongs to its original call");
     cfg := borg_config::CompactionConfig { after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100, budgets: borg_config::CompactionBudgetOverride[] };
@@ -347,10 +347,10 @@ fn compaction(t: &mut Tally, dir: &str) {
     check(t, failed(mgr.finish(10)), "fsm: finish without a run is illegal");
     before := p.total_tokens();
     check(t, before > 1600, "compaction: context over the soft trigger");
-    pressure := mgr.observe(before)!;
+    pressure := mgr.observe(before).expect("observe succeeds");
     check(t, pressure != .Nominal && mgr.state.tag() == 1, "fsm: threshold moves to Pending");
     prefix_before := p.prefix.bytes().copy();
-    commit := mgr.run(&mut p, st, &sid, "Summary: listed files, answered two questions.")!!;
+    commit := mgr.run(&mut p, st, &sid, "Summary: listed files, answered two questions.").expect("run succeeds").expect("run succeeds");
     check(t, mgr.state.tag() == 0, "fsm: completed and settled back to Nominal");
     check(t, commit.dropped_count == 9 && commit.after_tokens < commit.before_tokens, "compaction: dropped prefix history");
     check(t, p.history.len() == 3 && p.history[0].role == .CompactionSummary && p.history[0].seq == commit.event_seq, "compaction: one summary entry heads the history");
@@ -359,28 +359,28 @@ fn compaction(t: &mut Tally, dir: &str) {
     check(t, thinking_of(&p.history[2]) == "sig-c4==|gAAAAc4opaque/+=", "compaction: kept turn keeps its reasoning blobs");
     check(t, failed(p.commit_compaction(st, &sid, "bad", 3, 0)), "compaction: unsafe commit refused");
 
-    p.record(st, &sid, tool_out("c4", "late output"))!;
+    p.record(st, &sid, tool_out("c4", "late output")).expect("record succeeds");
     expected := p.projection();
     expected_len := p.history.len();
     close_store(st);
 
     st2 := open_store(dir);
-    mut back := rt_context::PromptProjector::restore(st2, &sid, make_prefix(1), 4096)!;
+    mut back := rt_context::PromptProjector::restore(st2, &sid, make_prefix(1), 4096).expect("restore succeeds");
     check(t, back.projection() == expected && back.history.len() == expected_len, "restore: identical context after reopen");
     check(t, back.compacted_through_seq == 9 && back.last_seq == commit.event_seq + 1, "restore: compaction boundary and head");
     check(t, back.history[0].role == .CompactionSummary, "restore: summary entry first");
     other := rt_context::StaticPrefix::new("A different system prompt", "", rt_context::ToolSchema[]);
-    changed := rt_context::PromptProjector::restore(st2, &sid, other, 4096)!;
+    changed := rt_context::PromptProjector::restore(st2, &sid, other, 4096).expect("restore succeeds");
     check(t, (changed.prefix.bytes() != back.prefix.bytes()) && (changed.history_bytes() == back.history_bytes()) && (changed.last_seq == back.last_seq), "restore: a changed static prefix preserves saved history and replay");
 
     check(t, rt_context::plan_compaction_split(&back.history, 1) == None, "split: never compact the previous checkpoint alone");
-    back.record(st2, &sid, tool_use("c5", false))!;
-    within := rt_context::plan_compaction_split(&back.history, 1)!;
+    back.record(st2, &sid, tool_use("c5", false)).expect("record succeeds");
+    within := rt_context::plan_compaction_split(&back.history, 1).expect("plan_compaction_split succeeds");
     check(t, within.index == 4, "split: fold completed work within a long turn but retain the pending call");
-    back.commit_compaction(st2, &sid, "Still working on question three", within.index, back.last_seq - 1)!;
-    back.record(st2, &sid, tool_out("c5", &long))!;
-    back.record(st2, &sid, tool_use("c6", false))!;
-    check(t, rt_context::plan_compaction_split(&back.history, 1)!.index == 3, "split: the same turn can compact again after the user prompt was summarized");
+    back.commit_compaction(st2, &sid, "Still working on question three", within.index, back.last_seq - 1).expect("commit_compaction succeeds");
+    back.record(st2, &sid, tool_out("c5", &long)).expect("record succeeds");
+    back.record(st2, &sid, tool_use("c6", false)).expect("record succeeds");
+    check(t, rt_context::plan_compaction_split(&back.history, 1).expect("plan_compaction_split succeeds").index == 3, "split: the same turn can compact again after the user prompt was summarized");
     close_store(st2);
 }
 
@@ -399,93 +399,93 @@ fn find_reason(ns: &rt_subagents::WakeupNotification[], reason: rt_subagents::Wa
 fn supervisor(t: &mut Tally, dir: &str) {
     st := open_store(dir);
     root := new_session();
-    mut sup := rt_subagents::SubagentSupervisor::new(st, root, "/tmp", "claude", "opus")!;
+    mut sup := rt_subagents::SubagentSupervisor::new(st, root, "/tmp", "claude", "opus").expect("new succeeds");
     sa := new_session();
     ssub := new_session();
     sb := new_session();
-    check(t, sup.spawn("/root", "a", sa)! == "/root/a", "tree: spawn /root/a");
-    check(t, sup.spawn("/root/a", "sub", ssub)! == "/root/a/sub", "tree: spawn nested /root/a/sub");
-    check(t, sup.spawn("/root", "b", sb)! == "/root/b", "tree: spawn /root/b");
+    check(t, sup.spawn("/root", "a", sa).expect("spawn succeeds") == "/root/a", "tree: spawn /root/a");
+    check(t, sup.spawn("/root/a", "sub", ssub).expect("spawn succeeds") == "/root/a/sub", "tree: spawn nested /root/a/sub");
+    check(t, sup.spawn("/root", "b", sb).expect("spawn succeeds") == "/root/b", "tree: spawn /root/b");
     check(t, failed(sup.spawn("/root", "a", new_session())), "tree: duplicate sibling refused");
     check(t, failed(sup.spawn("/root", "Bad!", new_session())), "tree: invalid name refused");
     check(t, failed(sup.spawn("/root/zz", "x", new_session())), "tree: unknown parent refused");
     check(t, failed(sup.spawn("/root/b", "again", sa)), "tree: session reuse (cycle) refused");
     check(t, failed(sup.spawn("root/b", "x", new_session())), "tree: malformed path refused");
-    stored := stored_session(st, &ssub)!;
+    stored := stored_session(st, &ssub).expect("stored_session succeeds");
     check(t, stored.team_path == "/root/a/sub" && stored.parent == sa.uuid.format() && stored.phase == "idle", "store: nested session persisted");
     check(t, sup.list_agents(None).len() == 4 && sup.list_agents(Some("/root/a".to_string())).len() == 2, "list_agents: prefix filter");
     check(t, sup.list_agents(Some("/root/a".to_string()))[1].depth == 2, "list_agents: depth");
 
     mut hub := rt_subagents::WatcherHub::new();
-    any_id := hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "any".to_string(), targets: [ssub, sb], aggregate: .Any })!;
-    all_id := hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "all".to_string(), targets: [ssub, sb], aggregate: .All })!;
+    any_id := hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "any".to_string(), targets: [ssub, sb], aggregate: .Any }).expect("register_agent_watch succeeds");
+    all_id := hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "all".to_string(), targets: [ssub, sb], aggregate: .All }).expect("register_agent_watch succeeds");
     check(t, hub.list_watchers(Some(root)).len() == 2, "watchers: registered");
 
     // sub settles: Any fires, All keeps waiting on b.
-    ph := sup.apply("/root/a/sub", &.Ready)!;
+    ph := sup.apply("/root/a/sub", &.Ready).expect("apply succeeds");
     ns := hub.on_subagent_phase(ssub, &ph);
     check(t, ns.len() == 1 && ns[0].reason == .WatcherSettled && has_watch(&ns[0].watch_id, any_id) && has_session(&ns[0].subject, ssub), "watchers: aggregate=Any settles on first target");
     ws := hub.list_watchers(None);
     check(t, ws.len() == 1 && ws[0].watch_id.eq(&all_id) && ws[0].pending == 1, "watchers: aggregate=All still pending one");
-    ph2 := sup.apply("/root/b", &.Run(borg_types::TurnId(1)))!;
+    ph2 := sup.apply("/root/b", &.Run(borg_types::TurnId(1))).expect("apply succeeds");
     check(t, hub.on_subagent_phase(sb, &ph2).len() == 0, "watchers: running target settles nothing");
-    check(t, sup.interrupt_agent("/root/b")!, "interrupt: running turn cancelled");
-    check(t, sup.phase_of("/root/b")!.tag() == 4 && !sup.interrupt_agent("/root/b")!, "interrupt: idle agent untouched");
-    ns2 := hub.on_subagent_phase(sb, &sup.phase_of("/root/b")!);
+    check(t, sup.interrupt_agent("/root/b").expect("interrupt_agent succeeds"), "interrupt: running turn cancelled");
+    check(t, sup.phase_of("/root/b").expect("phase_of succeeds").tag() == 4 && !sup.interrupt_agent("/root/b").expect("interrupt_agent succeeds"), "interrupt: idle agent untouched");
+    ns2 := hub.on_subagent_phase(sb, &sup.phase_of("/root/b").expect("phase_of succeeds"));
     check(t, ns2.len() == 1 && has_watch(&ns2[0].watch_id, all_id) && hub.list_watchers(None).len() == 0, "watchers: aggregate=All settles when every target is settled");
 
     // FSM: illegal transitions are refused and leave the phase alone.
-    sup.apply("/root/a", &.Run(borg_types::TurnId(2)))!;
+    sup.apply("/root/a", &.Run(borg_types::TurnId(2))).expect("apply succeeds");
     check(t, failed(sup.apply("/root/a", &.Ready)), "fsm: Ready while Running refused");
-    check(t, sup.phase_of("/root/a")!.tag() == 1, "fsm: phase unchanged after refusal");
+    check(t, sup.phase_of("/root/a").expect("phase_of succeeds").tag() == 1, "fsm: phase unchanged after refusal");
 
     // wait_agent wakes on AwaitingApproval.
     hub.wait_agent(root, [sa, sb]);
     check(t, hub.is_waiting(&root), "wait_agent: parked");
     approval := borg_types::ApprovalId { uuid: rt_subagents::new_uuid() };
-    ph3 := sup.apply("/root/a", &.NeedApproval(approval))!;
-    check(t, stored_session(st, &sa)!.phase == "waiting_approval", "store: approval phase persisted");
+    ph3 := sup.apply("/root/a", &.NeedApproval(approval)).expect("apply succeeds");
+    check(t, stored_session(st, &sa).expect("stored_session succeeds").phase == "waiting_approval", "store: approval phase persisted");
     ns3 := hub.on_subagent_phase(sa, &ph3);
     check(t, ns3.len() == 1 && ns3[0].reason == .ApprovalRequested && ns3[0].recipient.eq(&root) && has_approval(&ns3[0].approval, approval), "wait_agent: wakes on child AwaitingApproval");
     check(t, !hub.is_waiting(&root), "wait_agent: one-shot");
 
     // Recursive cancel: deepest first, and wait_agent wakes on Exited.
     hub.wait_agent(root, [ssub]);
-    killed := sup.kill_subtree("/root/a", .Stopped)!;
+    killed := sup.kill_subtree("/root/a", .Stopped).expect("kill_subtree succeeds");
     check(t, killed.len() == 2 && killed[0].eq(&ssub) && killed[1].eq(&sa), "kill: subtree deepest first");
     mut exits := rt_subagents::WakeupNotification[];
     for k in &killed {
-        for n in hub.on_subagent_phase(k.*, &sup.phase_of(&sup.path_of(k)!)!) {
+        for n in hub.on_subagent_phase(k.*, &sup.phase_of(&sup.path_of(k).expect("path_of succeeds")).expect("phase_of succeeds")) {
             exits.push(n);
         }
     }
     check(t, exits.len() == 1 && exits[0].reason == .ChildExited && has_session(&exits[0].subject, ssub), "wait_agent: wakes on child Exited");
-    check(t, sup.phase_of("/root/a/sub")!.tag() == 6 && stored_session(st, &sa)!.phase == "closed", "kill: exited and persisted closed");
+    check(t, sup.phase_of("/root/a/sub").expect("phase_of succeeds").tag() == 6 && stored_session(st, &sa).expect("stored_session succeeds").phase == "closed", "kill: exited and persisted closed");
     check(t, failed(sup.spawn("/root/a", "late", new_session())), "kill: exited parent takes no children");
     sc := new_session();
-    check(t, sup.spawn("/root", "c", sc)! == "/root/c", "tree: spawn another child after subtree exits");
+    check(t, sup.spawn("/root", "c", sc).expect("spawn succeeds") == "/root/c", "tree: spawn another child after subtree exits");
 
     // wait_agent wakes on a wake=true team message, not wake=false.
     mut bus := rt_subagents::TeamBus::new(st);
     hub.wait_agent(root, [sc]);
-    quiet := bus.send_message(sc, root, "fyi", false, .Queue, None)!;
+    quiet := bus.send_message(sc, root, "fyi", false, .Queue, None).expect("send_message succeeds");
     check(t, hub.on_team_message(root, quiet, false).len() == 0 && hub.is_waiting(&root), "wait_agent: wake=false message does not wake");
-    loud := bus.send_message(sc, root, "need you", true, .Steer, None)!;
+    loud := bus.send_message(sc, root, "need you", true, .Steer, None).expect("send_message succeeds");
     ns4 := hub.on_team_message(root, loud, true);
     check(t, ns4.len() == 1 && ns4[0].reason == .TeamMessage && has_uuid(&ns4[0].message_id, loud), "wait_agent: wakes on wake=true message");
 
     // A parked agent resumes when its watcher settles.
-    sup.apply("/root/c", &.Run(borg_types::TurnId(3)))!;
+    sup.apply("/root/c", &.Run(borg_types::TurnId(3))).expect("apply succeeds");
     park := rt_subagents::new_watch_id();
-    hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: park, owner_session: sc, label: "b done".to_string(), targets: [sb], aggregate: .Any })!;
-    sup.apply("/root/c", &.Park([park]))!;
-    check(t, sup.phase_of("/root/c")!.tag() == 2, "fsm: parked on watchers");
-    sup.apply("/root/b", &.Run(borg_types::TurnId(4)))!;
-    ph5 := sup.apply("/root/b", &.TurnDone)!;
+    hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: park, owner_session: sc, label: "b done".to_string(), targets: [sb], aggregate: .Any }).expect("register_agent_watch succeeds");
+    sup.apply("/root/c", &.Park([park])).expect("apply succeeds");
+    check(t, sup.phase_of("/root/c").expect("phase_of succeeds").tag() == 2, "fsm: parked on watchers");
+    sup.apply("/root/b", &.Run(borg_types::TurnId(4))).expect("apply succeeds");
+    ph5 := sup.apply("/root/b", &.TurnDone).expect("apply succeeds");
     ns5 := hub.on_subagent_phase(sb, &ph5);
     check(t, ns5.len() == 1 && ns5[0].recipient.eq(&sc), "watchers: parked owner notified");
-    sup.apply("/root/c", &.WatcherDone(watch_of(&ns5[0].watch_id)))!;
-    check(t, sup.phase_of("/root/c")!.tag() == 4, "fsm: watcher report returns parked agent to IdleReady");
+    sup.apply("/root/c", &.WatcherDone(watch_of(&ns5[0].watch_id))).expect("apply succeeds");
+    check(t, sup.phase_of("/root/c").expect("phase_of succeeds").tag() == 4, "fsm: watcher report returns parked agent to IdleReady");
 
     // External watches.
     exit_w := hub.register_external_watch(rt_subagents::ExternalWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "build".to_string(), notify_on: .Exit });
@@ -496,7 +496,7 @@ fn supervisor(t: &mut Tally, dir: &str) {
     check(t, hub.on_external_event(&attn_w, "warn", false).len() == 1 && hub.on_external_event(&attn_w, "error", false).len() == 1, "external: Attention reports every event");
     check(t, hub.list_watchers(Some(root)).len() == 1 && hub.stop_watcher(&attn_w) && !hub.stop_watcher(&attn_w), "watchers: stop_watcher");
     check(t, hub.list_watchers(None).len() == 0, "watchers: none left");
-    killed_all := sup.kill_subtree("/root", .Completed)!;
+    killed_all := sup.kill_subtree("/root", .Completed).expect("kill_subtree succeeds");
     check(t, killed_all.len() == 3 && killed_all[2].eq(&root), "kill: whole tree, root last");
     close_store(st);
 }
@@ -512,24 +512,24 @@ fn goals_plans(t: &mut Tally, dir: &str) {
     s := new_session();
     check(t, upsert(st, &s, "/root"), "goal: session");
     mut gm := rt_subagents::GoalPlanManager::new(st);
-    check(t, gm.get_goal(&s)! == None, "goal: none initially");
-    g := gm.create_goal(&s, "ship the runtime", Some(50000))!;
-    check(t, g.status == .Active && g.token_budget! == 50000, "goal: created active");
+    check(t, gm.get_goal(&s).expect("get_goal succeeds") == None, "goal: none initially");
+    g := gm.create_goal(&s, "ship the runtime", Some(50000)).expect("create_goal succeeds");
+    check(t, g.status == .Active && g.token_budget.expect("token_budget is present") == 50000, "goal: created active");
     check(t, failed(gm.create_goal(&s, "another", None)), "goal: second open goal refused");
-    gm.update_goal(&s, .Blocked, false)!;
+    gm.update_goal(&s, .Blocked, false).expect("update_goal succeeds");
     match gm.update_goal(&s, .Active, false) {
         _g: rt_subagents::Goal => { check(t, false, "goal: blocked resume needs authorization"); },
         e: borg_types::BorgError => { check(t, e.kind == .Conflict, "goal: blocked resume needs authorization"); }
     }
-    check(t, gm.update_goal(&s, .Active, true)!.status == .Active, "goal: authorized resume");
-    gm.update_goal(&s, .Complete, false)!;
+    check(t, gm.update_goal(&s, .Active, true).expect("update_goal succeeds").status == .Active, "goal: authorized resume");
+    gm.update_goal(&s, .Complete, false).expect("update_goal succeeds");
 
-    p1 := gm.update_plan(&s, &[item(None, "read references", .Completed), item(None, "write modules", .InProgress), item(None, "write tests", .Pending)], Some(0))!;
+    p1 := gm.update_plan(&s, &[item(None, "read references", .Completed), item(None, "write modules", .InProgress), item(None, "write tests", .Pending)], Some(0)).expect("update_plan succeeds");
     check(t, p1.revision == 1 && p1.items.len() == 3 && !p1.items[0].id.eq(&p1.items[1].id), "plan: new items get UUIDs");
     a := p1.items[0].id;
     b := p1.items[1].id;
     c := p1.items[2].id;
-    p2 := gm.update_plan(&s, &[item(Some(c), "write tests", .InProgress), item(Some(a), "read references", .Completed), item(Some(b), "write modules", .InProgress), item(None, "land", .Pending)], Some(1))!;
+    p2 := gm.update_plan(&s, &[item(Some(c), "write tests", .InProgress), item(Some(a), "read references", .Completed), item(Some(b), "write modules", .InProgress), item(None, "land", .Pending)], Some(1)).expect("update_plan succeeds");
     check(t, p2.revision == 2 && p2.items[0].id.eq(&c) && p2.items[1].id.eq(&a) && p2.items[2].id.eq(&b), "plan: reorder preserves exact UUIDs");
     check(t, p2.items[0].status == .InProgress && p2.items[2].status == .InProgress, "plan: several items in progress");
     match gm.update_plan(&s, &[item(Some(a), "x", .Pending)], Some(1)) {
@@ -567,15 +567,15 @@ fn goals_plans(t: &mut Tally, dir: &str) {
         },
         _p: rt_subagents::PlanSnapshot => { check(t, false, "plan: unknown id refused"); }
     }
-    p3 := gm.update_plan(&s, &[item(Some(c), "write tests", .Completed), item(Some(b), &wide, .AwaitingReview), item(Some(p2.items[3].id), "land", .Blocked)], Some(2))!;
+    p3 := gm.update_plan(&s, &[item(Some(c), "write tests", .Completed), item(Some(b), &wide, .AwaitingReview), item(Some(p2.items[3].id), "land", .Blocked)], Some(2)).expect("update_plan succeeds");
     check(t, p3.revision == 3 && p3.items.len() == 3 && p3.items[1].content.char_count() == 500, "plan: removal and 500-char content");
     close_store(st);
 
     st2 := open_store(dir);
     mut gm2 := rt_subagents::GoalPlanManager::new(st2);
-    g2 := gm2.get_goal(&s)!!;
-    check(t, g2.goal_id.eq(&g.goal_id) && g2.status == .Complete && g2.objective == "ship the runtime" && g2.token_budget! == 50000, "goal: reloaded after reopen");
-    p4 := gm2.get_plan(&s)!;
+    g2 := gm2.get_goal(&s).expect("get_goal succeeds").expect("get_goal succeeds");
+    check(t, g2.goal_id.eq(&g.goal_id) && g2.status == .Complete && g2.objective == "ship the runtime" && g2.token_budget.expect("token_budget is present") == 50000, "goal: reloaded after reopen");
+    p4 := gm2.get_plan(&s).expect("get_plan succeeds");
     check(t, p4.revision == 3 && p4.items.len() == 3 && p4.items[0].id.eq(&c) && p4.items[1].id.eq(&b) && p4.items[2].id.eq(&p2.items[3].id), "plan: reloaded from plan_items in order");
     check(t, p4.items[1].status == .AwaitingReview && p4.items[2].status == .Blocked && p4.items[1].content == wide, "plan: statuses and content reloaded");
     check(t, plan_failed(gm2.update_plan(&s, &[item(Some(a), "deleted item", .Pending)], Some(3))), "plan: deleted item id no longer known");
@@ -596,30 +596,30 @@ fn team_bus(t: &mut Tally, dir: &str) {
     bus.join(root);
     bus.join(x);
     bus.join(y);
-    steer := bus.send_message(root, x, "change course", true, .Steer, None)!;
-    queued := bus.send_message(root, x, "when you can", false, .Queue, None)!;
-    s1 := bus.get_message_status(&steer)!;
-    s2 := bus.get_message_status(&queued)!;
+    steer := bus.send_message(root, x, "change course", true, .Steer, None).expect("send_message succeeds");
+    queued := bus.send_message(root, x, "when you can", false, .Queue, None).expect("send_message succeeds");
+    s1 := bus.get_message_status(&steer).expect("get_message_status succeeds");
+    s2 := bus.get_message_status(&queued).expect("get_message_status succeeds");
     check(t, s1.state == .Delivered && s1.wake && s1.delivery == .Steer, "bus: steer delivered at once");
     check(t, s2.state == .Queued && !s2.wake && s2.delivery == .Queue, "bus: queue held");
-    reply := bus.send_message(x, root, "on it", false, .Queue, Some(steer))!;
-    check(t, has_uuid(&bus.get_message_status(&reply)!.reply_to, steer), "bus: reply_to recorded");
+    reply := bus.send_message(x, root, "on it", false, .Queue, Some(steer)).expect("send_message succeeds");
+    check(t, has_uuid(&bus.get_message_status(&reply).expect("get_message_status succeeds").reply_to, steer), "bus: reply_to recorded");
     check(t, failed(bus.send_message(x, root, "?", false, .Queue, Some(rt_subagents::new_uuid()))), "bus: reply_to unknown refused");
-    unread := bus.list_unread(&x, false)!;
+    unread := bus.list_unread(&x, false).expect("list_unread succeeds");
     check(t, unread.len() == 2 && unread[0].message_id.eq(&steer) && unread[1].body == "when you can", "bus: unread in order");
-    check(t, bus.get_message_status(&queued)!.state == .Delivered, "bus: reading delivers queued");
+    check(t, bus.get_message_status(&queued).expect("get_message_status succeeds").state == .Delivered, "bus: reading delivers queued");
     check(t, failed(bus.ack_message(&root, &steer)), "bus: only recipient acks");
-    bus.ack_message(&x, &steer)!;
-    check(t, bus.get_message_status(&steer)!.state == .Acked, "bus: acked");
-    check(t, bus.list_unread(&x, true)!.len() == 1 && bus.list_unread(&x, false)!.len() == 0, "bus: ack on read clears inbox");
-    sent := bus.broadcast_team(root, "all hands", .Queue)!;
-    check(t, sent.len() == 2 && !bus.get_message_status(&sent[0])!.wake && bus.get_message_status(&sent[1])!.to.eq(&y), "bus: broadcast to every other member");
+    bus.ack_message(&x, &steer).expect("ack_message succeeds");
+    check(t, bus.get_message_status(&steer).expect("get_message_status succeeds").state == .Acked, "bus: acked");
+    check(t, bus.list_unread(&x, true).expect("list_unread succeeds").len() == 1 && bus.list_unread(&x, false).expect("list_unread succeeds").len() == 0, "bus: ack on read clears inbox");
+    sent := bus.broadcast_team(root, "all hands", .Queue).expect("broadcast_team succeeds");
+    check(t, sent.len() == 2 && !bus.get_message_status(&sent[0]).expect("get_message_status succeeds").wake && bus.get_message_status(&sent[1]).expect("get_message_status succeeds").to.eq(&y), "bus: broadcast to every other member");
     close_store(st);
 
     st2 := open_store(dir);
-    back := rt_subagents::TeamBus::restore(st2, &[root, x, y])!;
-    check(t, back.get_message_status(&steer)!.state == .Acked && back.get_message_status(&queued)!.state == .Acked, "bus: delivery state durable");
-    check(t, back.get_message_status(&sent[1])!.state == .Queued && has_uuid(&back.get_message_status(&reply)!.reply_to, steer), "bus: messages durable");
+    back := rt_subagents::TeamBus::restore(st2, &[root, x, y]).expect("restore succeeds");
+    check(t, back.get_message_status(&steer).expect("get_message_status succeeds").state == .Acked && back.get_message_status(&queued).expect("get_message_status succeeds").state == .Acked, "bus: delivery state durable");
+    check(t, back.get_message_status(&sent[1]).expect("get_message_status succeeds").state == .Queued && has_uuid(&back.get_message_status(&reply).expect("get_message_status succeeds").reply_to, steer), "bus: messages durable");
     close_store(st2);
 }
 
@@ -631,7 +631,7 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
     mut p := rt_context::PromptProjector::new(make_prefix(1), 65536);
 
     // Record RedactedThinking + oversized old tool outputs + recent tool outputs.
-    p.record(st, &sid, user("investigate"))!;
+    p.record(st, &sid, user("investigate")).expect("record succeeds");
     mut asst := rt_context::ContextMessage {
         role: .Assistant,
         parts: [
@@ -641,23 +641,23 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
         ],
         seq: 0
     };
-    p.record(st, &sid, asst)!;
+    p.record(st, &sid, asst).expect("record succeeds");
     mut big := "".to_string();
     for _ in 4000 {
         big.append("abcdefghij");
     }
-    p.record(st, &sid, tool_out("old1", &big))!;
-    p.record(st, &sid, tool_use("new1", false))!;
-    p.record(st, &sid, tool_out("new1", "small recent"))!;
-    p.record(st, &sid, user("next"))!;
+    p.record(st, &sid, tool_out("old1", &big)).expect("record succeeds");
+    p.record(st, &sid, tool_use("new1", false)).expect("record succeeds");
+    p.record(st, &sid, tool_out("new1", "small recent")).expect("record succeeds");
+    p.record(st, &sid, user("next")).expect("record succeeds");
 
     // Micro-compaction declines when min_saved_tokens is not met (leaves cache prefix untouched).
-    none_mc := p.microcompact(st, &sid, 1, 999999, &string[])!;
+    none_mc := p.microcompact(st, &sid, 1, 999999, &string[]).expect("microcompact succeeds");
     check(t, none_mc.is_none(), "microcompact: declines below savings threshold without busting cache");
 
     // Micro-compaction clears old oversized output while keeping recent output intact.
-    mc_opt := p.microcompact(st, &sid, 1, 1000, &string[])!;
-    mc := mc_opt!;
+    mc_opt := p.microcompact(st, &sid, 1, 1000, &string[]).expect("microcompact succeeds");
+    mc := mc_opt.expect("mc_opt is present");
     check(t, (mc.cleared == 1) && (mc.saved_tokens >= 9000), "microcompact: clears old oversized tool output");
 
     // Commit a server-side encrypted compaction item replacing [0..5] and verify restore.
@@ -668,13 +668,13 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
         encrypted_content: "gAAAA_server_blob".to_string()
     };
     seq4 := p.history[4].seq;
-    committed := p.commit_server_compaction(st, &sid, srv, 5, seq4)!;
+    committed := p.commit_server_compaction(st, &sid, srv, 5, seq4).expect("commit_server_compaction succeeds");
     check(t, committed.dropped_count == 5, "server compaction: commits encrypted item");
     expected := p.projection();
     close_store(st);
 
     st2 := open_store(dir);
-    restored := rt_context::PromptProjector::restore(st2, &sid, make_prefix(1), 65536)!;
+    restored := rt_context::PromptProjector::restore(st2, &sid, make_prefix(1), 65536).expect("restore succeeds");
     check(t, restored.projection() == expected, "server compaction: snapshot & journal restore byte-identical");
     mut restored_enc := "".to_string();
     for part in &restored.history[0].parts {

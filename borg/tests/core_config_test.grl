@@ -91,7 +91,7 @@ subscriptions = [\"gpt-6-sol@xhigh\"]
 [a.b]
 c.d = true
 ";
-    doc := parse_toml(text)!;
+    doc := parse_toml(text).expect("parse_toml succeeds");
     check(t, str_at(&doc, "capabilities", "quoted key") == "tab\there \u{e9}", "toml: basic string escapes");
     match doc.get("top") {
         Some(v) => {
@@ -165,7 +165,7 @@ fn config_error(text: &str) -> string {
 }
 
 fn config_checks(t: &mut Tally) {
-    d := BorgConfig::parse("")!;
+    d := BorgConfig::parse("").expect("parse succeeds");
     c := d.capabilities;
     check(t, c.multiplayer && c.subagents && c.autonomous_team && c.shared_work && c.presence && c.cloud_sync && c.web_relay, "config: default-on capabilities");
     check(t, !c.claude_refusal_fallback, "config: default capability flags");
@@ -201,7 +201,7 @@ paid = [{ route = \"anthropic/claude-opus-5-5\", allow_api_billing = true }, \"g
 [custom_section]
 anything = 1
 ";
-    o := BorgConfig::parse(text)!;
+    o := BorgConfig::parse(text).expect("parse succeeds");
     check(t, !o.capabilities.multiplayer && !o.capabilities.subagents && !o.capabilities.cloud_sync, "config: capability overrides");
     check(t, o.capabilities.shared_work && o.capabilities.autonomous_team && o.capabilities.web_relay, "config: raw values are kept");
     e := o.capabilities.effective();
@@ -210,7 +210,7 @@ anything = 1
     check(t, o.compaction.after_answer && o.compaction.idle_before_cache_expiry && o.compaction.idle_min_context_tokens == 50000, "config: compaction overrides");
     check(t, o.warming == .Off && o.allow_project_mcp, "config: warming spellings and extensions");
     check(t, o.models.fallback.len() == 4 && o.models.chains.len() == 3, "config: models parsed");
-    routes := o.resolve_fallback()!;
+    routes := o.resolve_fallback().expect("resolve_fallback succeeds");
     check(t, routes.len() == 4, "config: chains expand and duplicates keep their first place");
     if routes.len() == 4 {
         check(t, routes[0].spec == "claude-opus-5-5@max" && routes[1].spec == "gpt-6-sol@xhigh", "config: expansion order");
@@ -231,16 +231,16 @@ anything = 1
     check(t, config_error("[warming]\nmode = \"sometimes\"") == "warming.mode", "config: unknown warming mode");
     check(t, config_error("[models]\nfallback = [1]") == "models.fallback", "config: route entries are strings or tables");
     check(t, config_error("x = 1.5") == "agent.toml", "config: syntax errors name the file");
-    cyc := BorgConfig::parse("[models]\nfallback = [\"chain:a\"]\n[models.chains]\na = [\"chain:b\"]\nb = [\"chain:a\"]")!;
+    cyc := BorgConfig::parse("[models]\nfallback = [\"chain:a\"]\n[models.chains]\na = [\"chain:b\"]\nb = [\"chain:a\"]").expect("parse succeeds");
     match cyc.resolve_fallback() {
         r: RouteEntry[] => { check(t, false, "config: self-including chains are rejected"); },
         err: BorgError => { check(t, err.subject == "models.chains.a", "config: self-including chains are rejected"); }
     }
-    scout := BorgConfig::parse("[scout]\nmodel = \" opencode-go/x \"\nfallback = [\"claude/a\", \"\"]")!;
+    scout := BorgConfig::parse("[scout]\nmodel = \" opencode-go/x \"\nfallback = [\"claude/a\", \"\"]").expect("parse succeeds");
     check(t, scout.scout.model == "opencode-go/x" && scout.scout.fallback.len() == 1 && scout.scout.fallback[0] == "claude/a", "config: [scout] model and fallback parsed");
     check(t, d.scout.model.len() == 0 && d.scout.fallback.len() == 0, "config: no scout model by default");
     check(t, config_error("[scout]\nfallback = [1]") == "scout.fallback", "config: scout fallback is strings");
-    unknown := BorgConfig::parse("[models]\nfallback = [\"chain:nope\"]")!;
+    unknown := BorgConfig::parse("[models]\nfallback = [\"chain:nope\"]").expect("parse succeeds");
     match unknown.resolve_fallback() {
         r: RouteEntry[] => { check(t, false, "config: unknown chain"); },
         err: BorgError => { check(t, err.kind == .Config, "config: unknown chain"); }
@@ -309,7 +309,7 @@ keys = [\"work\"]
 active_key = \"work\"
 models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_output = 8192, thinking = true }]
 ";
-    c := BorgConfig::parse(text)!;
+    c := BorgConfig::parse(text).expect("parse succeeds");
     p := &c.prefs;
     check(t, p.effort == "high" && p.fast && p.permission_mode == "manual" && p.access_index(1) == 2 && p.response_language == "de", "settings: agent and model preferences");
     check(t, p.pinned_models.len() == 2 && p.pinned_models[1] == "gpt-6-sol" && p.diff_expansion == 1 && p.ui_language == "es" && p.cursor == 2 && p.icons == "nerd", "settings: transcript and appearance preferences");
@@ -329,23 +329,23 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     cp := &c.custom_providers;
     check(t, cp.len() == 1 && cp[0].id == "myco" && cp[0].api_format == "openai" && cp[0].active_key == "work" && cp[0].models.len() == 1 && cp[0].models[0].context_window == 128000 && cp[0].models[0].thinking, "settings: [custom_providers.<id>]");
 
-    check(t, BorgConfig::parse("icons = \"nerd_font\"\n")!.prefs.icons == "nerd", "settings: the settings screen's own spellings load");
+    check(t, BorgConfig::parse("icons = \"nerd_font\"\n").expect("parse succeeds").prefs.icons == "nerd", "settings: the settings screen's own spellings load");
     check(t, config_error("refresh_fps = 0\n") == "refresh_fps", "settings: out-of-range number refused");
     check(t, config_error("cursor = \"wide\"\n") == "cursor", "settings: unknown choice refused");
     check(t, config_error("[custom_providers.x]\napi_format = \"soap\"\n") == "custom_providers.x.api_format", "settings: unknown api_format refused");
 
     // Serialization: the written text loads back to the same settings and is stable.
-    doc := parse_toml(text)!;
+    doc := parse_toml(text).expect("parse_toml succeeds");
     out := borg_config::toml_to_text(&doc);
-    again := parse_toml(&out)!;
+    again := parse_toml(&out).expect("parse_toml succeeds");
     check(t, borg_config::toml_to_text(&again) == out, "settings: serialization is stable");
-    c2 := BorgConfig::from_toml(&again)!;
+    c2 := BorgConfig::from_toml(&again).expect("from_toml succeeds");
     check(t, c2.prefs.user_label == "me \"quoted\"" && c2.prefs.pinned_models.len() == 2 && c2.mcp_servers.len() == 4 && c2.mcp_servers[1].headers.len() == 1 && c2.custom_providers[0].models[0].max_output == 8192 && c2.capture.get("target_workspace").is_some(), "settings: the serialized document loads the same settings");
     check(t, str_at(&again, "capture", "region_confirm") == "<not a string>", "settings: unknown capture keys survive a rewrite");
 
     added := borg_config::toml_set(&doc, &borg_config::dotted("mcp.added"), &borg_config::mcp_server_toml(&c.mcp_servers[1]));
     removed := borg_config::toml_remove(&added, &borg_config::dotted("mcp.docs"));
-    c3 := BorgConfig::from_toml(&parse_toml(&borg_config::toml_to_text(&removed))!)!;
+    c3 := BorgConfig::from_toml(&parse_toml(&borg_config::toml_to_text(&removed)).expect("parse_toml succeeds")).expect("from_toml succeeds");
     check(t, c3.mcp_servers.len() == 4 && c3.mcp_servers[0].name == "web" && c3.mcp_servers[3].name == "added" && c3.mcp_servers[3].url == "https://mcp.example.com", "settings: mcp servers are added and removed by path");
 
     // Atomic writes through settings keys (and the settings screen's aliases).
@@ -353,23 +353,23 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     path := f"{dir}/agent.toml";
     fs::create_dir_all(dir.bytes()) ?? ();
     fs::write(path.bytes(), b"# mine\nmodel = \"m\"\n\n[search]\nbackend = \"exa\"\n") ?? ();
-    borg_config::set_config_key(&path, "effort", "XHigh")!;
-    borg_config::set_config_key(&path, "response_streaming", "token")!;
-    borg_config::set_config_key(&path, "prevent_sleep", "lid")!;
-    borg_config::set_config_key(&path, "speed", "ultrafast")!;
-    borg_config::set_config_key(&path, "capture.region_confirm", "false")!;
-    borg_config::set_config_key(&path, "dictation.enabled", "on")!;
-    borg_config::set_config_key(&path, "access", "0")!;
+    borg_config::set_config_key(&path, "effort", "XHigh").expect("set_config_key succeeds");
+    borg_config::set_config_key(&path, "response_streaming", "token").expect("set_config_key succeeds");
+    borg_config::set_config_key(&path, "prevent_sleep", "lid").expect("set_config_key succeeds");
+    borg_config::set_config_key(&path, "speed", "ultrafast").expect("set_config_key succeeds");
+    borg_config::set_config_key(&path, "capture.region_confirm", "false").expect("set_config_key succeeds");
+    borg_config::set_config_key(&path, "dictation.enabled", "on").expect("set_config_key succeeds");
+    borg_config::set_config_key(&path, "access", "0").expect("set_config_key succeeds");
     written := fs::read_text(path.bytes()) ?? "".to_string();
-    w := BorgConfig::parse(&written)!;
+    w := BorgConfig::parse(&written).expect("parse succeeds");
     check(t, w.prefs.effort == "xhigh" && w.prefs.streaming_word && w.prefs.keep_awake == 2 && w.prefs.ultrafast && !w.prefs.fast, "settings: set_config_key writes typed values under their agent.toml keys");
     check(t, w.dictation.enabled && w.prefs.permission_mode == "full_access", "settings: tables and choices are written");
-    wdoc := parse_toml(&written)!;
+    wdoc := parse_toml(&written).expect("parse_toml succeeds");
     check(t, str_at(&wdoc, "search", "backend") == "exa" && str_at(&wdoc, "capture", "region_confirm") == "<not a string>", "settings: unrelated sections are preserved");
     check(t, write_fails(&path, "refresh_fps", "0") && write_fails(&path, "no_such_setting", "1") && write_fails(&path, "cursor", "wide"), "settings: invalid writes are refused");
     check(t, (fs::read_text(path.bytes()) ?? "".to_string()) == written, "settings: a refused write leaves the file untouched");
-    borg_config::set_config_key(&path, "effort", "")!;
-    cleared := BorgConfig::parse(&(fs::read_text(path.bytes()) ?? "".to_string()))!;
+    borg_config::set_config_key(&path, "effort", "").expect("set_config_key succeeds");
+    cleared := BorgConfig::parse(&(fs::read_text(path.bytes()) ?? "".to_string())).expect("parse succeeds");
     check(t, cleared.prefs.effort == "" && cleared.prefs.ultrafast, "settings: an empty text clears its key");
     fs::remove_dir_all(dir.bytes()) ?? ();
 }

@@ -222,8 +222,8 @@ fn start_mock(root: &[u8]) -> (prov_router::Child, string) {
     argv.push("--port".text());
     argv.push("0".text());
     argv.push("--watch-stdin".text());
-    mut child := prov_router::spawn_child(&argv, "")!;
-    line := child.read_line(20000)!;
+    mut child := prov_router::spawn_child(&argv, "").expect("spawn_child succeeds");
+    line := child.read_line(20000).expect("read_line succeeds");
     doc := prov_types::parse_json(&line) ?? json::Value::Null;
     (child, prov_types::text_of(&doc, "url"))
 }
@@ -231,10 +231,10 @@ fn start_mock(root: &[u8]) -> (prov_router::Child, string) {
 // ---- Transport and retry policy ------------------------------------------------------------
 
 fn transport_suite(t: &mut Suite) {
-    u := prov_router::parse_url("https://api.anthropic.com/v1/messages?beta=true")!;
+    u := prov_router::parse_url("https://api.anthropic.com/v1/messages?beta=true").expect("parse_url succeeds");
     t.check(u.tls && (u.port == 443) && (u.host == "api.anthropic.com"), "url: https defaults");
     t.eq(&u.target, "/v1/messages?beta=true", "url: target keeps the query");
-    v := prov_router::parse_url("http://127.0.0.1:8123")!;
+    v := prov_router::parse_url("http://127.0.0.1:8123").expect("parse_url succeeds");
     t.check(!v.tls && (v.port == 8123) && (v.target == "/"), "url: loopback http");
     match prov_router::parse_url("ftp://x") {
         e: prov_router::NetError => {
@@ -495,7 +495,7 @@ fn acp_drive(acp: &mut prov_router::AcpProcess, until: &[u8], approve: bool) -> 
                         },
                         Permission(req) => {
                             turn.permissions += 1;
-                            acp.answer_permission(&req, approve)!;
+                            acp.answer_permission(&req, approve).expect("answer_permission succeeds");
                         },
                         _ => {}
                     }
@@ -519,7 +519,7 @@ fn acp_suite(t: &mut Suite, root: &[u8]) {
         &acp_argv(root, "permission"),
         &cwd,
         prov_acp::antigravity()
-    )!;
+    ).expect("spawn_acp succeeds");
     match acp.setup("2.0.0", &cwd, &mcp_servers(), "Be terse.", "gemini-3-pro-high", 15000) {
         e: prov_router::NetError => {
             t.check(false, &f"acp setup: {e.message}");
@@ -528,7 +528,7 @@ fn acp_suite(t: &mut Suite, root: &[u8]) {
     }
     t.eq(&acp.client.session_id, "mock-session-1", "acp: session/new");
     t.check(acp.client.append_support && acp.client.image_support, "acp: initialize capabilities");
-    acp.prompt("run ls")!;
+    acp.prompt("run ls").expect("prompt succeeds");
     turn := acp_drive(&mut acp, "", true);
     t.check(turn.permissions == 1, "acp permission: callback raised");
     t.check(turn.tools >= 2, "acp permission: tool rows");
@@ -544,15 +544,15 @@ fn acp_suite(t: &mut Suite, root: &[u8]) {
         &acp_argv(root, "cancel-omit-history"),
         &cwd,
         prov_acp::antigravity()
-    )!;
-    steer.setup("2.0.0", &cwd, &mcp_servers(), "", "", 15000)!;
-    steer.prompt("summarize the workspace")!;
+    ).expect("spawn_acp succeeds");
+    steer.setup("2.0.0", &cwd, &mcp_servers(), "", "", 15000).expect("setup succeeds");
+    steer.prompt("summarize the workspace").expect("prompt succeeds");
     first := acp_drive(&mut steer, "build is green.", true);
     t.check(
         first.text.contains("The workspace has three files"),
         "acp steer: canceled step was shown"
     );
-    seen := steer.steer("Actually, just say done.", prov_router::STEER_DRAIN_MS)!;
+    seen := steer.steer("Actually, just say done.", prov_router::STEER_DRAIN_MS).expect("steer succeeds");
     mut cancelled := false;
     for ev in &seen {
         match ev {
@@ -602,12 +602,12 @@ fn acp_suite(t: &mut Suite, root: &[u8]) {
 
 fn search_suite(t: &mut Suite, url: &[u8]) {
     lim := limits();
-    req := tool_search::new_request("grail language", 5, string[], string[])!;
+    req := tool_search::new_request("grail language", 5, string[], string[]).expect("new_request succeeds");
     mut keyed := tool_search::Credentials::none();
     keyed.set(.Exa, "exa-key");
     keyed.set(.Brave, "brave-key");
     keyed.set(.Tavily, "tvly-key");
-    mut chain := tool_search::SearchChain::plan(.Auto, &keyed)!;
+    mut chain := tool_search::SearchChain::plan(.Auto, &keyed).expect("plan succeeds");
     t.check(chain.federated(), "search: several keys federate");
     match prov_router::execute_search_chain(&mut chain, &req, &keyed, "2.0.0", url, &lim) {
         r: tool_search::SearchResponse => {
@@ -623,8 +623,8 @@ fn search_suite(t: &mut Suite, url: &[u8]) {
     mut two := tool_search::Credentials::none();
     two.set(.Exa, "exa-key");
     two.set(.Brave, "brave-key");
-    failing := tool_search::new_request("[[mock:server_error]] grail", 3, string[], string[])!;
-    mut fallback := tool_search::SearchChain::plan(.Only(.Exa), &two)!;
+    failing := tool_search::new_request("[[mock:server_error]] grail", 3, string[], string[]).expect("new_request succeeds");
+    mut fallback := tool_search::SearchChain::plan(.Only(.Exa), &two).expect("plan succeeds");
     match prov_router::execute_search_chain(&mut fallback, &failing, &two, "2.0.0", url, &lim) {
         r: tool_search::SearchResponse => {
             t.eq(&r.backend, "brave", "search fallback: next route answered");
@@ -640,7 +640,7 @@ fn search_suite(t: &mut Suite, url: &[u8]) {
     }
 
     none := tool_search::Credentials::none();
-    mut keyless := tool_search::SearchChain::plan(.Auto, &none)!;
+    mut keyless := tool_search::SearchChain::plan(.Auto, &none).expect("plan succeeds");
     match prov_router::execute_search_chain(&mut keyless, &req, &none, "2.0.0", url, &lim) {
         r: tool_search::SearchResponse => {
             t.eq(&r.backend, "exa-mcp", "search keyless: exa-mcp");
@@ -651,7 +651,7 @@ fn search_suite(t: &mut Suite, url: &[u8]) {
         }
     }
 
-    mut ddg := tool_search::SearchChain::plan(.Only(.DuckDuckGo), &none)!;
+    mut ddg := tool_search::SearchChain::plan(.Only(.DuckDuckGo), &none).expect("plan succeeds");
     match prov_router::execute_search_chain(&mut ddg, &req, &none, "2.0.0", url, &lim) {
         r: tool_search::SearchResponse => {
             t.check(
@@ -668,7 +668,7 @@ fn search_suite(t: &mut Suite, url: &[u8]) {
 // ---- Credentials on temporary HOME directories ---------------------------------------------
 
 fn put_file(path: &[u8], text: &[u8]) {
-    prov_auth::write_secret_file(path, text)!;
+    prov_auth::write_secret_file(path, text).expect("write_secret_file succeeds");
 }
 
 fn read(path: &[u8]) -> string {
@@ -708,7 +708,7 @@ fn manager(home: &[u8], extra: &prov_types::Header[]) -> prov_auth::AuthManager 
     for h in extra {
         vars.set(&h.name, &h.value);
     }
-    prov_auth::AuthManager::load(vars)!
+    prov_auth::AuthManager::load(vars).expect("load succeeds")
 }
 
 fn code_of(r: prov_auth::AuthError!prov_auth::Credential) -> string {
@@ -740,20 +740,20 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
     none := prov_types::Header[];
     mut m := manager(&home, &none);
 
-    claude := m.resolve(.Claude, now)!;
+    claude := m.resolve(.Claude, now).expect("resolve succeeds");
     t.check(claude.billing == .Subscription, "auth: Claude subscription discovered");
     t.eq(&claude.expose_secret(), "sk-ant-oat-SECRET", "auth: Claude bearer");
     t.eq(&claude.source, &claude_file, "auth: Claude authority");
-    openai := m.resolve(.OpenAI, now)!;
+    openai := m.resolve(.OpenAI, now).expect("resolve succeeds");
     t.check(
         (openai.billing == .Subscription) && (openai.account_id == "acct-1"),
         "auth: ChatGPT subscription"
     );
-    go := m.resolve(.OpenCodeGo, now)!;
+    go := m.resolve(.OpenCodeGo, now).expect("resolve succeeds");
     t.eq(&go.expose_secret(), "oc-go-SECRET", "auth: OpenCode Go key");
 
     // Live OAuth route: the subscription bearer reaches the provider, never x-api-key.
-    route := prov_router::anthropic_route(&claude)!;
+    route := prov_router::anthropic_route(&claude).expect("anthropic_route succeeds");
     req := prov_router::with_base(prov_anthropic::build_request(&turn_request("hi"), &route), url);
     t.check(req.header("x-api-key").is_none(), "auth: subscription route has no x-api-key");
     (s, f) := run(.Anthropic, scenario(req, "normal"));
@@ -791,7 +791,7 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
     t.eq(&read(&claude_file), &before, "refresh: credentials untouched");
 
     // Serialized rotation: Claude Code's lock directories, compare-and-swap, atomic 0600 save.
-    held := prov_auth::claude_refresh_lock(&f"{home}/.claude", 1000)!;
+    held := prov_auth::claude_refresh_lock(&f"{home}/.claude", 1000).expect("claude_refresh_lock succeeds");
     t.check(
         fs::exists(&f"{home}/.claude/.oauth_refresh.lock") && fs::exists(&f"{home}/.claude.lock"),
         "rotation: v1 lock directories"
@@ -805,11 +805,11 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
             t.check(false, "rotation: second locker waits and fails");
         }
     }
-    posted := prov_auth::load_claude(&f"{home}/.claude")!;
+    posted := prov_auth::load_claude(&f"{home}/.claude").expect("load_claude succeeds");
     grant := prov_auth::parse_grant(
         "{\"access_token\":\"sk-ant-oat-NEW-SECRET\",\"refresh_token\":\"rt-NEW-SECRET\",\"expires_in\":3600,\"scope\":\"user:inference user:profile\"}"
-    )!;
-    rotated := prov_auth::store_claude_grant(&f"{home}/.claude", &posted, &grant, now)!;
+    ).expect("parse_grant succeeds");
+    rotated := prov_auth::store_claude_grant(&f"{home}/.claude", &posted, &grant, now).expect("store_claude_grant succeeds");
     held.release();
     t.check(rotated.expires_at_ms == now + 3600000, "rotation: new expiry");
     saved := read(&claude_file);
@@ -818,11 +818,11 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
         "rotation: unknown fields kept"
     );
     t.check(mode_of(&claude_file) == 384, "rotation: credentials are 0600");
-    again := prov_auth::claude_refresh_lock(&f"{home}/.claude", 50)!;
+    again := prov_auth::claude_refresh_lock(&f"{home}/.claude", 50).expect("claude_refresh_lock succeeds");
     stale := prov_auth::parse_grant(
         "{\"access_token\":\"sk-ant-oat-STALE-SECRET\",\"expires_in\":60}"
-    )!;
-    adopted := prov_auth::store_claude_grant(&f"{home}/.claude", &posted, &stale, now)!;
+    ).expect("parse_grant succeeds");
+    adopted := prov_auth::store_claude_grant(&f"{home}/.claude", &posted, &stale, now).expect("store_claude_grant succeeds");
     again.release();
     t.check(
         read(&claude_file).contains("sk-ant-oat-NEW-SECRET"),
@@ -832,24 +832,24 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
     t.eq(&code_of(m.resolve(.Claude, now)), "ok:subscription", "rotation: refreshed login usable");
 
     // Explicit API-key billing and day-1 API-key-only hosts.
-    m.update_store("claude_auth_mode", "api-key")!;
-    keyed := m.resolve(.Claude, now)!;
+    m.update_store("claude_auth_mode", "api-key").expect("update_store succeeds");
+    keyed := m.resolve(.Claude, now).expect("resolve succeeds");
     t.check(
         (keyed.billing == .ApiKey) && (keyed.source == "ANTHROPIC_API_KEY"),
         "auth: claude_auth_mode api-key"
     );
     t.check(mode_of(&f"{home}/.borg/credentials.json") == 384, "auth: store is 0600");
-    m.update_store("claude_auth_mode", "")!;
+    m.update_store("claude_auth_mode", "").expect("update_store succeeds");
     t.eq(&code_of(m.resolve(.Claude, now)), "ok:subscription", "auth: mode cleared");
     bare := f"{home}-bare";
-    fs::create_dir_all(&bare)!;
+    fs::create_dir_all(&bare).expect("create_dir_all succeeds");
     mut plain := manager(&bare, &none);
     t.eq(
         &code_of(plain.resolve(.Claude, now)),
         "ok:api-key",
         "auth: API-key-only host keeps working"
     );
-    plain.update_store("claude_auth_mode", "subscription")!;
+    plain.update_store("claude_auth_mode", "subscription").expect("update_store succeeds");
     t.eq(
         &code_of(plain.resolve(.Claude, now)),
         "not_configured",
@@ -862,9 +862,9 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
         &f"{work_dir}/.credentials.json",
         &claude_doc("sk-ant-oat-WORK-SECRET", "rt-work-SECRET", now + 3600000)
     );
-    m.update_store("claude_account_personal", &f"{home}/.claude")!;
-    m.select_account(.Claude, "work")!;
-    work := m.resolve(.Claude, now)!;
+    m.update_store("claude_account_personal", &f"{home}/.claude").expect("update_store succeeds");
+    m.select_account(.Claude, "work").expect("select_account succeeds");
+    work := m.resolve(.Claude, now).expect("resolve succeeds");
     t.check(
         (work.account == "work") && (work.expose_secret() == "sk-ant-oat-WORK-SECRET"),
         "accounts: switched to work"
@@ -880,8 +880,8 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
         }
     }
     t.check((accounts.len() == 2) && (listed == 2), "accounts: listing with active flag");
-    m.select_account(.Claude, "personal")!;
-    t.eq(&m.resolve(.Claude, now)!.account, "personal", "accounts: switched back");
+    m.select_account(.Claude, "personal").expect("select_account succeeds");
+    t.eq(&m.resolve(.Claude, now).expect("resolve succeeds").account, "personal", "accounts: switched back");
     t.eq(
         &code_of_unit(m.select_account(.Claude, "nobody")),
         "unknown_account",
@@ -903,8 +903,8 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
         "accounts: env override refuses"
     );
 
-    fs::remove_dir_all(&home);
-    fs::remove_dir_all(&bare);
+    fs::remove_dir_all(&home).ignore();
+    fs::remove_dir_all(&bare).ignore();
 }
 
 fn code_of_unit(r: prov_auth::AuthError!()) -> string {

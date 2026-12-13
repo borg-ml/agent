@@ -258,7 +258,7 @@ fn reasoning(st: &mut Stats) {
     check(st, "bold lead-ins separate from paragraphs", (b.len() == 5) && (b[0].plain() == "Planning") && has_span(&b[0], "Planning", head) && (b[1].plain() == "I will check.") && (b[2].plain() == "") && (b[3].plain() == "Checking layout") && (b[4].plain() == "Then measure.") && has_span(&b[4], "Then measure.", tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_ITALIC)));
     t := tui_markdown::bold_reasoning_thoughts("**A**\n\n**B**");
     check(st, "bold thoughts", (t.len() == 2) && (t[0] == "A") && (t[1] == "B") && (tui_markdown::bold_reasoning_thoughts("**A** text").len() == 0));
-    doc := "**Plan**\nfirst paragraph that is long enough to wrap around\n\nsecond **bold** bit\n- bullet\ntail";
+    doc := b"**Plan**\nfirst paragraph that is long enough to wrap around\n\nsecond **bold** bit\n- bullet\ntail";
     whole := tui_markdown::reasoning_lines(doc, 20);
     mut cache := tui_markdown::ReasoningCache::new();
     mut same := true;

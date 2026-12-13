@@ -46,7 +46,7 @@ fn scratch() -> string {
     }
     dir := f"/tmp/borg-mcp-lsp-{me.pid}";
     fs::remove_dir_all(dir.bytes()) ?? ();
-    fs::create_dir_all(f"{dir}/bin".bytes())!;
+    fs::create_dir_all(f"{dir}/bin".bytes()).expect("create_dir_all succeeds");
     dir
 }
 
@@ -114,7 +114,7 @@ fn mcp_naming_tests(t: &mut Tally) {
 }
 
 fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
-    fs::write(f"{dir}/fake_mcp.py".bytes(), FAKE_MCP.bytes())!;
+    fs::write(f"{dir}/fake_mcp.py".bytes(), FAKE_MCP.bytes()).expect("write succeeds");
     mut modern := server(dir, "fake-modern", "modern");
     modern.allowed_tools = string["map.generate", "mcp__fake_modern__fail", "img", "slow"];
     mut pinned := server(dir, "pinned", "pinned");
@@ -132,7 +132,7 @@ fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
     }
     joined := names.join(b",");
     check(t, joined == "mcp__fake_modern__map_generate,mcp__fake_modern__fail,mcp__fake_modern__img,mcp__fake_modern__slow,mcp__legacy_srv__echo,mcp__pinned__echo", &f"exposed tools: {joined}");
-    status := json::parse(rt.status_json(t0).bytes())!;
+    status := json::parse(rt.status_json(t0).bytes()).expect("parse succeeds");
     m := status_of(&status, b"fake-modern");
     check(t, tool_lsp::get_str(&m, b"protocol") == "2026-07-28", "-32022 renegotiates to 2026-07-28");
     l := status_of(&status, b"legacy srv");
@@ -166,12 +166,12 @@ fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
     launches := count_lines(f"{dir}/fail.log".bytes(), b"launched");
     rt.ensure_started(t0 + 1000);
     check(t, count_lines(f"{dir}/fail.log".bytes(), b"launched") == launches, "a failed spec is not relaunched inside the cooldown");
-    cooled := json::parse(rt.status_json(t0 + 1000).bytes())!;
+    cooled := json::parse(rt.status_json(t0 + 1000).bytes()).expect("parse succeeds");
     check(t, contains(tool_lsp::get_str(&status_of(&cooled, b"broken"), b"error").bytes(), b"not relaunched again until"), "the remembered failure is still reported");
     rt.ensure_started(t0 + tool_mcp::STARTUP_FAILURE_COOLDOWN_MS + 1000);
     check(t, count_lines(f"{dir}/fail.log".bytes(), b"launched") > launches, "the cooldown expires");
 
-    before := json::parse(rt.status_json(t0).bytes())!;
+    before := json::parse(rt.status_json(t0).bytes()).expect("parse succeeds");
     pid_before := pid_of(&before);
     mut polls := 0;
     mut cancel := || -> bool {
@@ -181,15 +181,15 @@ fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
     started := now_ms();
     r6 := rt.call_tool_with(b"mcp__fake_modern__slow", b"{}", t0, &mut cancel);
     check(t, !r6.ok && contains(r6.content.bytes(), b"cancelled") && (now_ms() - started < 5000), "a cancelled call returns promptly");
-    after := json::parse(rt.status_json(t0).bytes())!;
+    after := json::parse(rt.status_json(t0).bytes()).expect("parse succeeds");
     pid_after := pid_of(&after);
     check(t, (pid_after != 0) && (pid_after != pid_before), "a cancelled call restarts its server");
     r7 := rt.call_tool(b"mcp__fake_modern__map_generate", b"{}", t0);
     check(t, r7.ok, "the restarted server answers");
-    tools := json::parse(rt.tools_list_json(t0).bytes())!;
+    tools := json::parse(rt.tools_list_json(t0).bytes()).expect("parse succeeds");
     check(t, (tools.len() == 6) && contains(rt.tools_list_json(t0).bytes(), b"\"name\":\"mcp__legacy_srv__echo\",\"description\":\"Echo\""), "mcp_tools lists the definitions");
     rt.shutdown();
-    gone := json::parse(rt.status_json(t0).bytes())!;
+    gone := json::parse(rt.status_json(t0).bytes()).expect("parse succeeds");
     check(t, tool_lsp::get_str(&status_of(&gone, b"fake-modern"), b"state") != "running", "shutdown stops every server");
 }
 
@@ -371,9 +371,9 @@ fn write_exec(path: &string, data: &[u8]) {
 
 fn put(path: &string, text: &str) {
     if let Some(parent) = tool_lsp::parent_dir(path.bytes()) {
-        fs::create_dir_all(parent.bytes())!;
+        fs::create_dir_all(parent.bytes()).expect("create_dir_all succeeds");
     }
-    fs::write(path.bytes(), text.bytes())!;
+    fs::write(path.bytes(), text.bytes()).expect("write succeeds");
 }
 
 fn set_env(name: &str, value: &[u8]) {
@@ -531,7 +531,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     // Summarizer: a small report passes through; an oversized one is saved and summarized.
     home := f"{dir}/home";
     small := parse(b"{\"gopls\":{\"kind\":\"full\",\"items\":[]}}");
-    check(t, json::to_text(&tool_lsp::workspace_report_project(&small, home.bytes())!) == json::to_text(&small), "a small report is returned whole");
+    check(t, json::to_text(&tool_lsp::workspace_report_project(&small, home.bytes()).expect("workspace_report_project succeeds")) == json::to_text(&small), "a small report is returned whole");
     mut items := u8[];
     for i in 1000 {
         items.append(b"{\"severity\":2,\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":3}},\"message\":\"");
@@ -545,7 +545,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     big_text.append(&items);
     big_text.append(b"]}]},\"offline\":{\"unavailable\":true,\"error\":\"server unavailable\"}}");
     big := parse(&big_text);
-    projected := tool_lsp::workspace_report_project(&big, home.bytes())!;
+    projected := tool_lsp::workspace_report_project(&big, home.bytes()).expect("workspace_report_project succeeds");
     projected_text := json::to_text(&projected);
     saved := tool_lsp::get_str(&projected, b"full_report_path");
     check(t, contains(projected_text.bytes(), b"\"summarized\":true") && (projected_text.len() <= 32768), "an oversized report is summarized under 32 KiB");
@@ -553,7 +553,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     samples := projected.get(b"samples") ?? &json::Value::Null;
     first := samples.at(0) ?? &json::Value::Null;
     check(t, (tool_lsp::get_str(first, b"message") == "late error") && (samples.len() <= 12), "samples put errors first");
-    check(t, samples.len() > 1 && (tool_lsp::get_str(samples.at(1)!, b"message").len() == 512), "sample messages are capped at 512 characters");
+    check(t, samples.len() > 1 && (tool_lsp::get_str(samples.at(1).expect("at succeeds"), b"message").len() == 512), "sample messages are capped at 512 characters");
     counts := projected.get(b"diagnostic_counts") ?? &json::Value::Null;
     check(t, (int_of(counts, b"warnings") == 1000) && (int_of(counts, b"errors") == 1), "diagnostics are counted by severity");
     check(t, contains(projected_text.bytes(), b"\"offline\":{\"unavailable\":true,\"error\":\"server unavailable\"}") && contains(projected_text.bytes(), b"\"partialReason\":\"budget exhausted\""), "server metadata survives the summary");
@@ -585,7 +585,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     for p in get_env(b"PATH").bytes().split_byte(':') {
         python := f"{p.text()}/python3";
         if fs::exists(python.bytes()) {
-            fs::symlink(python.bytes(), f"{dir}/bin/python3".bytes())!;
+            fs::symlink(python.bytes(), f"{dir}/bin/python3".bytes()).expect("symlink succeeds");
             break;
         }
     }
@@ -702,7 +702,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     gone_args := f"{{\"path\":\"{gone}/x.go\"}}";
     g := run_tool(&mut pool, &ws, &home, "lsp_document_symbols", &gone_args, true, now);
     check(t, g.ok, "trusted sessions open other projects");
-    fs::remove_dir_all(gone.bytes())!;
+    fs::remove_dir_all(gone.bytes()).expect("remove_dir_all succeeds");
     check(t, pool.reap_idle(now) == 1, "a server whose root was deleted is reaped");
     st2 := run_tool(&mut pool, &ws, &home, "lsp_status", "", false, now);
     check(t, contains(st2.content.bytes(), b"\"recently_stopped\":[") && contains(st2.content.bytes(), b"workspace root no longer exists") && contains(st2.content.bytes(), b"stopped after being idle"), "lsp_status reports recent stops");
