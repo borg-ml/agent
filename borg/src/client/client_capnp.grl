@@ -392,6 +392,21 @@ pub fn block_copy<a>(msg_buf: &a [u8], s: borg_proto::Struct<a>) -> BlockOut {
     arena_finish(a, rc)
 }
 
+pub fn block_can_append(blk: &[u8]) -> bool {
+    m := borg_proto::Message::parse(blk) ?? return false;
+    rb := borg_proto::RenderBlock { s: m.root() };
+    which := rb.which();
+    if (which != borg_proto::RENDER_BLOCK_WHICH_MARKDOWN)
+        && (which != borg_proto::RENDER_BLOCK_WHICH_THINKING)
+        && (which != borg_proto::RENDER_BLOCK_WHICH_TOOL_CALL_CARD)
+    {
+        return false;
+    }
+    slot: u64 = if which == borg_proto::RENDER_BLOCK_WHICH_TOOL_CALL_CARD { 4 } else { 0 };
+    v := rb.s.read_struct(0);
+    slot < v.ptr_count
+}
+
 pub fn block_append_text(blk: &[u8], add: &[u8]) -> BlockOut {
     m := borg_proto::Message::parse(blk) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
     rb := borg_proto::RenderBlock { s: m.root() };

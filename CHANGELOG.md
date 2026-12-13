@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- Client cache streaming and command submission no longer block the UI on
+  per-token SQLite rewrites or outbox fsyncs: `borg_client` now coalesces
+  streaming text deltas in memory until commit/read/flush, drops
+  `PRAGMA synchronous=FULL` from outbox writes (keeping WAL
+  `synchronous=NORMAL`), and raises `client.db` page cache, mmap, and
+  autocheckpoint thresholds.
+
 - `borgd` storage no longer stalls the event loop on per-operation fsyncs
   or full-table context scans on boot: WAL commits stay at
   `synchronous=NORMAL`, checkpoints run every 30 s / 32 MiB instead of

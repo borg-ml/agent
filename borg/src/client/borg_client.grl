@@ -233,6 +233,17 @@ struct Session {
     snap_bytes: u64
 }
 
+struct PendingBlock {
+    sid: [16]u8,
+    block_id: u64,
+    seq: u64,
+    created_ms: u64,
+    base: u8[],
+    text: u8[]
+}
+
+const PENDING_FLUSH_MS: u64 = 2000;
+
 struct EvItem {
     e: BorgClientEvent,
     buf: u8[],
@@ -321,6 +332,8 @@ struct Client {
 
     // sync
     sess: Session[],
+    pending_blocks: PendingBlock[],
+    pending_flush_at: u64,
     has_focus: bool,
     focus_nonempty: bool,
     focus_id: [16]u8,
@@ -1418,6 +1431,8 @@ fn resync(c: &mut Client, sidx: u64, reason: i32, capnp: &[u8]) -> i32 {
     if (c.sess[sidx].snap_failures >= SNAP_MAX_FAILURES) || !c.welcomed {
         return BORG_CLIENT_OK;
     }
+    rsid := c.sess[sidx].id;
+    _ := flush_pending_session(c, &rsid);
     lseq := c.sess[sidx].last_seq;
     send_subscribe(c, sidx, true, lseq)
 }
@@ -1505,6 +1520,11 @@ fn on_snapshot_end<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
     sid := c.sess[sidx].id;
     sbase := c.sess[sidx].snap_base;
     count := c.sess[sidx].snap_count;
+    if sbase == 0 {
+        pending_drop_session(c, &sid);
+    } else {
+        _ := flush_pending_session(c, &sid);
+    }
     mut attempt: u64 = 0;
     while attempt < 2 {
         mut rc := mut_begin(c);
@@ -1617,6 +1637,116 @@ fn delta_block<a>(c: &Client, sid: &[16]u8, m: &borg_proto::Message<a>, r: &borg
     DeltaBlockRes { rc: out.rc, has_blk: out.rc == BORG_CLIENT_OK, bytes: out.bytes }
 }
 
+fn pending_find(c: &Client, sid: &[16]u8, block_id: u64) -> u64? {
+    for i in c.pending_blocks.len() {
+        if (c.pending_blocks[i].block_id == block_id) && id16_eq(&c.pending_blocks[i].sid, sid[..]) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn pending_drop_block(c: &mut Client, sid: &[16]u8, block_id: u64) {
+    mut i: u64 = 0;
+    while i < c.pending_blocks.len() {
+        if (c.pending_blocks[i].block_id == block_id) && id16_eq(&c.pending_blocks[i].sid, sid[..]) {
+            _ := c.pending_blocks.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if c.pending_blocks.len() == 0 {
+        c.pending_flush_at = 0;
+    }
+}
+
+fn pending_drop_session(c: &mut Client, sid: &[16]u8) {
+    mut i: u64 = 0;
+    while i < c.pending_blocks.len() {
+        if id16_eq(&c.pending_blocks[i].sid, sid[..]) {
+            _ := c.pending_blocks.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if c.pending_blocks.len() == 0 {
+        c.pending_flush_at = 0;
+    }
+}
+
+fn flush_pending_matching(c: &mut Client, one: bool, sid_filter: &[16]u8) -> i32 {
+    if (c.pending_blocks.len() == 0) || (c.db == 0) {
+        return BORG_CLIENT_OK;
+    }
+    mut indices := u64[];
+    for i in c.pending_blocks.len() {
+        if !one || id16_eq(&c.pending_blocks[i].sid, sid_filter[..]) {
+            indices.push(i);
+        }
+    }
+    if indices.len() == 0 {
+        return BORG_CLIENT_OK;
+    }
+    mut items := PendingBlock[];
+    mut k := indices.len();
+    while k > 0 {
+        k -= 1;
+        items.push(c.pending_blocks.remove(indices[k]));
+    }
+    if c.pending_blocks.len() == 0 {
+        c.pending_flush_at = 0;
+    }
+    was_batch := c.in_batch;
+    mut rc: i32 = BORG_CLIENT_OK;
+    mut attempt: u64 = 0;
+    while attempt < 2 {
+        rc = mut_begin(c);
+        mut j := items.len();
+        while (rc == BORG_CLIENT_OK) && (j > 0) {
+            j -= 1;
+            pb := &items[j];
+            merged := if pb.text.len() > 0 {
+                client_capnp::block_append_text(pb.base[..], pb.text[..])
+            } else {
+                client_capnp::BlockOut { rc: BORG_CLIENT_OK, bytes: pb.base.copy() }
+            };
+            if merged.rc != BORG_CLIENT_OK {
+                rc = merged.rc;
+                break;
+            }
+            rc = block_put(c, &pb.sid, pb.block_id, pb.seq, merged.bytes[..], pb.created_ms);
+            if rc == BORG_CLIENT_OK {
+                lseq := match sess_find_idx(c, pb.sid[..]) {
+                    Some(si) => c.sess[si].last_seq,
+                    None => pb.seq
+                };
+                rc = seq_write(c, &pb.sid, if lseq >= pb.seq { lseq } else { pb.seq });
+            }
+        }
+        rc = mut_end(c, rc);
+        if (rc == BORG_CLIENT_OK) || (attempt != 0) || (db_switch_to_memory(c) != BORG_CLIENT_OK) {
+            break;
+        }
+        attempt += 1;
+    }
+    if !was_batch {
+        crc := batch_commit(c);
+        if (rc == BORG_CLIENT_OK) && (crc != BORG_CLIENT_OK) {
+            rc = crc;
+        }
+    }
+    rc
+}
+
+fn flush_pending_session(c: &mut Client, sid: &[16]u8) -> i32 {
+    flush_pending_matching(c, true, sid)
+}
+
+fn flush_pending_all(c: &mut Client) -> i32 {
+    zero: [16]u8 = [0; 16];
+    flush_pending_matching(c, false, &zero)
+}
+
 fn on_live<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8]) -> i32 {
     commit := kind == borg_proto::Kind::RenderBlockCommit.u8();
     d := borg_proto::RenderBlockDelta::root(m);
@@ -1652,25 +1782,105 @@ fn on_live<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8]
         return resync(c, sidx, borg_proto::RESYNC_REASON_SEQ_GAP.i32(), "".bytes());
     }
     sid := c.sess[sidx].id;
+    if !commit && (d.op().u16() == borg_proto::DELTA_OP_APPEND_TEXT) {
+        if !d.has_text() {
+            return resync(c, sidx, borg_proto::RESYNC_REASON_UNSPECIFIED.i32(), "".bytes());
+        }
+        mut prc: i32 = BORG_CLIENT_OK;
+        match pending_find(c, &sid, block_id) {
+            Some(pi) => {
+                if d.has_block() {
+                    copied := client_capnp::block_copy(m.buf, d.block().s);
+                    prc = copied.rc;
+                    if (prc == BORG_CLIENT_OK) && !client_capnp::block_can_append(copied.bytes[..]) {
+                        prc = BORG_CLIENT_ERR_PROTOCOL;
+                    }
+                    if prc == BORG_CLIENT_OK {
+                        c.pending_blocks[pi].base = copied.bytes;
+                        c.pending_blocks[pi].text = u8[];
+                    }
+                }
+                if prc == BORG_CLIENT_OK {
+                    c.pending_blocks[pi].text.append(d.text_bytes());
+                    c.pending_blocks[pi].seq = seq;
+                }
+            },
+            None => {
+                mut base := u8[];
+                if d.has_block() {
+                    copied := client_capnp::block_copy(m.buf, d.block().s);
+                    prc = copied.rc;
+                    base = copied.bytes;
+                } else {
+                    cb := cached_block(c, &sid, block_id);
+                    prc = cb.rc;
+                    base = cb.bytes;
+                }
+                if (prc == BORG_CLIENT_OK) && !client_capnp::block_can_append(base[..]) {
+                    prc = BORG_CLIENT_ERR_PROTOCOL;
+                }
+                if prc == BORG_CLIENT_OK {
+                    mut txt := u8[];
+                    txt.append(d.text_bytes());
+                    c.pending_blocks.push(PendingBlock {
+                        sid,
+                        block_id,
+                        seq,
+                        created_ms: 0,
+                        base,
+                        text: txt
+                    });
+                }
+            }
+        }
+        if prc == BORG_CLIENT_ERR_NOMEM {
+            return prc;
+        }
+        if prc != BORG_CLIENT_OK {
+            return resync(c, sidx, borg_proto::RESYNC_REASON_UNSPECIFIED.i32(), "".bytes());
+        }
+        if c.pending_flush_at == 0 {
+            c.pending_flush_at = c.now.wrap_add(PENDING_FLUSH_MS);
+        }
+        c.sess[sidx].last_seq = seq;
+        c.stats.deltas_applied += 1;
+        mut e := ev_new(c, BORG_EV_RENDER_BLOCK_DELTA);
+        e.session_id = sid;
+        e.block_id = block_id;
+        e.seq = seq;
+        e.kind = kind.u32();
+        ev_push(c, e, capnp);
+        return BORG_CLIENT_OK;
+    }
     mut rc: i32 = BORG_CLIENT_OK;
     mut has_blk := false;
     mut blk := u8[];
     if commit {
-        if cm.has_block() {
-            copied := client_capnp::block_copy(m.buf, cm.block().s);
-            rc = copied.rc;
-            if rc == BORG_CLIENT_OK {
-                has_blk = true;
-                blk = copied.bytes;
+        pending_drop_block(c, &sid, block_id);
+        rc = flush_pending_session(c, &sid);
+        if rc == BORG_CLIENT_OK {
+            if cm.has_block() {
+                copied := client_capnp::block_copy(m.buf, cm.block().s);
+                rc = copied.rc;
+                if rc == BORG_CLIENT_OK {
+                    has_blk = true;
+                    blk = copied.bytes;
+                }
+            } else {
+                rc = BORG_CLIENT_ERR_PROTOCOL;
             }
-        } else {
-            rc = BORG_CLIENT_ERR_PROTOCOL;
         }
     } else {
-        dr := delta_block(c, &sid, m, &d);
-        rc = dr.rc;
-        has_blk = dr.has_blk;
-        blk = dr.bytes;
+        if d.op().u16() == borg_proto::DELTA_OP_REPLACE {
+            pending_drop_block(c, &sid, block_id);
+        }
+        rc = flush_pending_session(c, &sid);
+        if rc == BORG_CLIENT_OK {
+            dr := delta_block(c, &sid, m, &d);
+            rc = dr.rc;
+            has_blk = dr.has_blk;
+            blk = dr.bytes;
+        }
     }
     if rc == BORG_CLIENT_ERR_NOMEM {
         return rc;
@@ -2336,39 +2546,26 @@ fn enqueue_command_inner(c: &mut Client, kind_u32: u32, cmd_id: &[u8], has_cmd_i
         return BORG_CLIENT_ERR_ARG;
     }
     mut inserted: i32 = 0;
-    mut sync_full := !c.memory_only && (lane_u64 != 3);
     mut rc: i32 = BORG_CLIENT_OK;
     mut attempt: u64 = 0;
     while attempt < 2 {
-        rc = if sync_full { db_exec(c, unsafe { "PRAGMA synchronous=FULL\0".cstr() }) } else { BORG_CLIENT_OK };
-        if rc == BORG_CLIENT_OK {
-            s := stmt_reset(c, client_sqlite::S_OB_PUT);
-            bind_blob_slice(s, 1, cmd_id, client_sqlite::SQLITE_STATIC);
-            unsafe { _ := client_sqlite::sqlite3_bind_int(s, 2, kind_u32.i32()); }
-            bind_blob_slice(s, 3, capnp, client_sqlite::SQLITE_STATIC);
-            unsafe {
-                _ := client_sqlite::sqlite3_bind_int64(s, 4, now_ms.i64());
-                _ := client_sqlite::sqlite3_bind_int64(s, 5, c.owner_id);
-            }
-            rc = step_done(s);
-            if rc == BORG_CLIENT_OK {
-                inserted = unsafe { client_sqlite::sqlite3_changes(c.db) };
-            }
+        s := stmt_reset(c, client_sqlite::S_OB_PUT);
+        bind_blob_slice(s, 1, cmd_id, client_sqlite::SQLITE_STATIC);
+        unsafe { _ := client_sqlite::sqlite3_bind_int(s, 2, kind_u32.i32()); }
+        bind_blob_slice(s, 3, capnp, client_sqlite::SQLITE_STATIC);
+        unsafe {
+            _ := client_sqlite::sqlite3_bind_int64(s, 4, now_ms.i64());
+            _ := client_sqlite::sqlite3_bind_int64(s, 5, c.owner_id);
         }
+        rc = step_done(s);
         if rc == BORG_CLIENT_OK {
-            if sync_full && !c.memory_only {
-                _ := db_exec(c, unsafe { "PRAGMA synchronous=NORMAL\0".cstr() });
-            }
+            inserted = unsafe { client_sqlite::sqlite3_changes(c.db) };
             break;
         }
         switched := if attempt == 0 { db_switch_to_memory(c) } else { BORG_CLIENT_ERR_DB };
         if switched != BORG_CLIENT_OK {
-            if sync_full && !c.memory_only {
-                _ := db_exec(c, unsafe { "PRAGMA synchronous=NORMAL\0".cstr() });
-            }
             return rc;
         }
-        sync_full = false;
         attempt += 1;
     }
     if inserted == 0 {
@@ -2449,7 +2646,12 @@ fn db_open(c: &mut Client, path_addr: u64) -> i32 {
         return BORG_CLIENT_ERR_DB;
     }
     unsafe { _ := client_sqlite::sqlite3_busy_timeout(c.db, DB_BUSY_TIMEOUT_MS); }
-    if db_exec(c, unsafe { "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;\0".cstr() }) != BORG_CLIENT_OK {
+    pragmas := if c.memory_only {
+        unsafe { "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;\0".cstr() }
+    } else {
+        unsafe { "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456; PRAGMA cache_size=-32768; PRAGMA wal_autocheckpoint=8192; PRAGMA journal_size_limit=33554432;\0".cstr() }
+    };
+    if db_exec(c, pragmas) != BORG_CLIENT_OK {
         return BORG_CLIENT_ERR_DB;
     }
     v0 := db_read_user_version(c.db);
@@ -2613,6 +2815,9 @@ fn client_destroy(c: &mut Client) {
     if c.server_id != 0 {
         unsafe { ffi_crypto::borg_identity_free(c.server_id); }
         c.server_id = 0;
+    }
+    if (c.db != 0) && (c.pending_blocks.len() > 0) && (c.st[client_sqlite::S_BLOCK_PUT] != 0) {
+        _ := flush_pending_all(c);
     }
     if (c.db != 0) && !c.memory_only && c.ob_has_owned && (c.st[client_sqlite::S_OB_RELEASE] != 0) {
         if c.in_batch {
@@ -2833,6 +3038,8 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         frame_credit: 0,
         frame_lane: 0,
         sess: Session[],
+        pending_blocks: PendingBlock[],
+        pending_flush_at: 0,
         has_focus: false,
         focus_nonempty: false,
         focus_id: [0; 16],
@@ -3235,6 +3442,9 @@ pub extern "C" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
             return link_fail(c, BORG_CLIENT_ERR_LIMIT);
         }
         return BORG_CLIENT_OK;
+    }
+    if (c.pending_blocks.len() > 0) && (c.pending_flush_at != 0) && (now_ms >= c.pending_flush_at) {
+        _ := flush_pending_all(c);
     }
     if c.link == BORG_LINK_ONLINE {
         // Crypto completion alone does not open the outbox. Bound the entire startup
@@ -3813,6 +4023,7 @@ pub extern "C" fn borg_client_unsubscribe(c_addr: u64, session_id: u64, now_ms: 
     }
     c.now = now_ms;
     sid := c.sess[sidx].id;
+    _ := flush_pending_session(c, &sid);
     if set_subscribed(c, &sid, false) != BORG_CLIENT_OK {
         return BORG_CLIENT_ERR_DB;
     }
@@ -3988,6 +4199,7 @@ pub extern "C" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_ad
 
     sid_v := c_read_bytes(session_id, 16);
     sid := id16_from_slice(sid_v[..]);
+    _ := flush_pending_session(c, &sid);
     mut rows := BorgCachedBlock[];
     mut data := u8[];
     s := stmt_reset(c, client_sqlite::S_BLOCK_LIST);
