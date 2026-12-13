@@ -3038,17 +3038,10 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
     hits
 }
 
-pub struct Rect {
-    pub x: u16,
-    pub y: u16,
-    pub w: u16,
-    pub h: u16
-}
-
 // Places a `w`-wide COMMAND_PANEL_BG box for `body` rows directly above the anchor (below it when
 // there is no room above, shrunk to the larger side otherwise), clamped inside the screen, and
 // draws its border and title.
-fn tooltip_frame(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, w: u64, body: u64, title: &[u8], accent: tui_term::Color, c: u64, r: u64) -> Rect {
+fn tooltip_frame(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, w: u64, body: u64, title: &[u8], accent: tui_term::Color, c: u64, r: u64) -> tui_term::Rect {
     mut h := (body + 2).min(r);
     ay := anchor_y.u64().min(r - 1);
     mut y: u64 = 0;
@@ -3080,21 +3073,21 @@ fn tooltip_frame(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, w:
         grid.put_text(x.u16(), (y + dy).u16(), (x + w).u16(), "│", border);
         grid.put_text((x + w - 1).u16(), (y + dy).u16(), (x + w).u16(), "│", border);
     }
-    Rect { x: x.u16(), y: y.u16(), w: w.u16(), h: h.u16() }
+    tui_term::Rect { x: x.u16(), y: y.u16(), w: w.u16(), h: h.u16() }
 }
 
 // Writes `text` with `style` on body row `row` of a tooltip box.
-fn tooltip_line(grid: &mut tui_term::CellGrid, rect: &Rect, row: u64, text: &[u8], style: tui_term::Style) {
+fn tooltip_line(grid: &mut tui_term::CellGrid, rect: &tui_term::Rect, row: u64, text: &[u8], style: tui_term::Style) {
     x := rect.x.u64();
     grid.put_text((x + 2).u16(), (rect.y.u64() + 1 + row).u16(), (x + rect.w.u64() - 2).u16(), text, style);
 }
 
 // OG `text_tooltip`: wrapped text in a 24..80 wide box.
-pub fn draw_titled_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, title: &[u8], text: &[u8], accent: tui_term::Color, cols: u16, rows: u16) -> Rect {
+pub fn draw_titled_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, title: &[u8], text: &[u8], accent: tui_term::Color, cols: u16, rows: u16) -> tui_term::Rect {
     c := cols.u64().min(grid.cols().u64());
     r := rows.u64().min(grid.rows().u64());
     if (c < 6) || (r < 3) {
-        return Rect { x: 0, y: 0, w: 0, h: 0 };
+        return tui_term::Rect { .. };
     }
     tw := tui_term::text_width(title) + 4;
     w := (tui_term::text_width(text) + 4).max(tw).max(24).min(c.min(80));
@@ -3112,11 +3105,11 @@ pub struct StyledTooltipRow {
     pub attrs: u16
 }
 
-pub fn draw_styled_titled_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, title: &[u8], items: &StyledTooltipRow[], accent: tui_term::Color, cols: u16, rows: u16) -> Rect {
+pub fn draw_styled_titled_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, title: &[u8], items: &StyledTooltipRow[], accent: tui_term::Color, cols: u16, rows: u16) -> tui_term::Rect {
     c := cols.u64().min(grid.cols().u64());
     r := rows.u64().min(grid.rows().u64());
     if (c < 6) || (r < 3) || (items.len() == 0) {
-        return Rect { x: 0, y: 0, w: 0, h: 0 };
+        return tui_term::Rect { .. };
     }
     mut max_w := tui_term::text_width(title) + 4;
     for it in items {
@@ -3145,7 +3138,7 @@ pub fn draw_styled_titled_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, 
     rect
 }
 
-pub fn draw_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, text: &[u8], cols: u16, rows: u16) -> Rect {
+pub fn draw_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, text: &[u8], cols: u16, rows: u16) -> tui_term::Rect {
     draw_titled_hover_tooltip(grid, anchor_x, anchor_y, b"", text, tui_term::DARK_GRAY, cols, rows)
 }
 

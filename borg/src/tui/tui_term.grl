@@ -206,6 +206,20 @@ pub struct Cell {
 }
 
 const BLANK: Cell = Cell { codepoint: 32, fg: RESET, bg: RESET, attrs: 0, width: 1 };
+
+// A screen rectangle in cells; the default is empty at the origin.
+pub struct Rect {
+    pub x: u16 = 0,
+    pub y: u16 = 0,
+    pub w: u16 = 0,
+    pub h: u16 = 0
+}
+
+impl Rect {
+    pub fn contains(&self, x: u16, y: u16) -> bool {
+        (x >= self.x) && (y >= self.y) && (x.u64() < self.x.u64() + self.w.u64()) && (y.u64() < self.y.u64() + self.h.u64())
+    }
+}
 // What `prev` holds after a resize: unequal to every drawable cell, so the next diff repaints all.
 const STALE: Cell = Cell { codepoint: 4294967295, fg: RESET, bg: RESET, attrs: 65535, width: 1 };
 

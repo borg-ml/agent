@@ -244,7 +244,7 @@ fn test_modal_and_file_write(st: &mut Stats) {
 
     // Hovering a format pill highlights only that segment, and keyboard navigation clears hover.
     tui_export::draw_export_modal(&mut g, &mut modal);
-    mut md_hit: tui_chrome::Rect? = None;
+    mut md_hit: tui_term::Rect? = None;
     for h in &modal.hits {
         if h.kind == .FormatMd {
             md_hit = Some(h.rect);

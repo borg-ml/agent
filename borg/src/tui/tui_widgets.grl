@@ -612,15 +612,15 @@ pub struct Model {
     pub team_hover_row: u64,
     pub team_hover_open: bool,
     pub team_rows: TeamVisibleRow[],
-    pub team_box: tui_state::Rect,
+    pub team_box: tui_term::Rect,
     pub watch_rows: WatchRow[],
     pub shell_rows: ShellRow[],
     pub watch_menu_open: bool,
     pub shell_menu_open: bool,
     pub watch_hover_row: u64,
     pub shell_hover_row: u64,
-    pub watch_box: tui_state::Rect,
-    pub shell_box: tui_state::Rect,
+    pub watch_box: tui_term::Rect,
+    pub shell_box: tui_term::Rect,
     pub git_committing: bool,
     pub git_pushing: bool,
     pub git_pulling: bool,
@@ -637,7 +637,7 @@ pub struct Model {
     running_rows: u64[],
     image_rows: u64[],
     // Last drawn tooltip rect and hover target, so clearing/moving tooltips repaints only covered regions.
-    pub last_tooltip_rect: tui_state::Rect,
+    pub last_tooltip_rect: tui_term::Rect,
     last_tooltip_hover: tui_state::HoverTarget,
     // Cached composer line wrap reused between `compute_layout` and `draw_composer_text`.
     composer_cache_text: u8[],
@@ -724,15 +724,15 @@ impl Model {
             team_hover_row: tui_render::NO_INDEX,
             team_hover_open: false,
             team_rows: TeamVisibleRow[],
-            team_box: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
+            team_box: tui_term::Rect { .. },
             watch_rows: WatchRow[],
             shell_rows: ShellRow[],
             watch_menu_open: false,
             shell_menu_open: false,
             watch_hover_row: tui_render::NO_INDEX,
             shell_hover_row: tui_render::NO_INDEX,
-            watch_box: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
-            shell_box: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
+            watch_box: tui_term::Rect { .. },
+            shell_box: tui_term::Rect { .. },
             git_committing: false,
             git_pushing: false,
             git_pulling: false,
@@ -744,7 +744,7 @@ impl Model {
             render_next_link: 0,
             running_rows: u64[],
             image_rows: u64[],
-            last_tooltip_rect: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
+            last_tooltip_rect: tui_term::Rect { .. },
             last_tooltip_hover: .None,
             composer_cache_text: u8[],
             composer_cache_cursor: 0,
@@ -2112,7 +2112,7 @@ pub fn row_text(grid: &tui_term::CellGrid, y: u16) -> u8[] {
     out
 }
 
-fn draw_box(grid: &mut tui_term::CellGrid, r: tui_state::Rect, title: &[u8], title_style: tui_term::Style) {
+fn draw_box(grid: &mut tui_term::CellGrid, r: tui_term::Rect, title: &[u8], title_style: tui_term::Style) {
     if (r.w < 2) || (r.h < 2) {
         return;
     }
@@ -2139,10 +2139,10 @@ fn draw_box(grid: &mut tui_term::CellGrid, r: tui_state::Rect, title: &[u8], tit
     }
 }
 
-fn centered(cols: u16, rows: u16, w: u16, h: u16) -> tui_state::Rect {
+fn centered(cols: u16, rows: u16, w: u16, h: u16) -> tui_term::Rect {
     ww := w.min(cols);
     hh := h.min(rows);
-    tui_state::Rect { x: (cols - ww) / 2, y: (rows - hh) / 2, w: ww, h: hh }
+    tui_term::Rect { x: (cols - ww) / 2, y: (rows - hh) / 2, w: ww, h: hh }
 }
 
 // ---- layout ----
@@ -2402,21 +2402,21 @@ fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) 
 
 // The composer's text cells: chat text sits between the pad rows after ` › `; the launch
 // composer's also clears its rail.
-pub fn composer_text_rect(lay: Layout) -> tui_state::Rect {
+pub fn composer_text_rect(lay: Layout) -> tui_term::Rect {
     if lay.launch {
-        return tui_state::Rect { x: lay.composer_x + 4, y: lay.composer_y, w: launch_text_w(lay.composer_w.u64()).u16(), h: lay.composer_h.max(2) - 1 };
+        return tui_term::Rect { x: lay.composer_x + 4, y: lay.composer_y, w: launch_text_w(lay.composer_w.u64()).u16(), h: lay.composer_h.max(2) - 1 };
     }
-    tui_state::Rect { x: lay.composer_x + PROMPT_COLS, y: lay.composer_y + 1, w: composer_text_w(lay.composer_w.u64()).u16(), h: lay.composer_h.max(3) - 2 }
+    tui_term::Rect { x: lay.composer_x + PROMPT_COLS, y: lay.composer_y + 1, w: composer_text_w(lay.composer_w.u64()).u16(), h: lay.composer_h.max(3) - 2 }
 }
 
 // The microphone button: the right end of the composer's first text row (the launch composer's
 // first row).
-pub fn dictation_button(lay: Layout) -> tui_state::Rect? {
+pub fn dictation_button(lay: Layout) -> tui_term::Rect? {
     if (lay.composer_w <= DICTATION_COLS) || (lay.composer_h == 0) {
         return None;
     }
     y := if lay.launch { lay.composer_y } else { lay.composer_y + 1 };
-    Some(tui_state::Rect { x: lay.composer_x + lay.composer_w - DICTATION_COLS, y: y, w: DICTATION_COLS, h: 1 })
+    Some(tui_term::Rect { x: lay.composer_x + lay.composer_w - DICTATION_COLS, y: y, w: DICTATION_COLS, h: 1 })
 }
 
 // ---- transcript ----
@@ -2654,7 +2654,7 @@ fn push_transcript_hits(m: &Model, s: &mut tui_state::TuiState) {
         }
         e := m.rendered.meta[row].entry_idx;
         if e != tui_render::NO_INDEX {
-            s.viewport.push_hit(tui_state::Rect { x: lay.x0, y: lay.transcript_y + r.u16(), w: lay.text_w, h: 1 }, .Entry(e));
+            s.viewport.push_hit(tui_term::Rect { x: lay.x0, y: lay.transcript_y + r.u16(), w: lay.text_w, h: 1 }, .Entry(e));
         }
     }
     for run in &m.rendered.runs {
@@ -2662,11 +2662,11 @@ fn push_transcript_hits(m: &Model, s: &mut tui_state::TuiState) {
             break;
         }
         if run.header_row >= first {
-            s.viewport.push_hit(tui_state::Rect { x: lay.x0, y: lay.transcript_y + (run.header_row - first).u16(), w: lay.text_w, h: 1 }, .RunHeader(run.start_entry));
+            s.viewport.push_hit(tui_term::Rect { x: lay.x0, y: lay.transcript_y + (run.header_row - first).u16(), w: lay.text_w, h: 1 }, .RunHeader(run.start_entry));
         }
         for g in &run.groups {
             if (g.header_row >= first) && (g.header_row < first + h) {
-                s.viewport.push_hit(tui_state::Rect { x: lay.x0, y: lay.transcript_y + (g.header_row - first).u16(), w: lay.text_w, h: 1 }, .ActionGroupHeader(g.start_entry));
+                s.viewport.push_hit(tui_term::Rect { x: lay.x0, y: lay.transcript_y + (g.header_row - first).u16(), w: lay.text_w, h: 1 }, .ActionGroupHeader(g.start_entry));
             }
         }
     }
@@ -2676,11 +2676,11 @@ fn push_transcript_hits(m: &Model, s: &mut tui_state::TuiState) {
         }
         if (l.row >= first) && (l.start < lay.text_w.u64()) {
             w := (l.end.min(lay.text_w.u64()) - l.start).max(1);
-            s.viewport.push_hit(tui_state::Rect { x: lay.x0 + l.start.u16(), y: lay.transcript_y + (l.row - first).u16(), w: w.u16(), h: 1 }, .Link(l.id));
+            s.viewport.push_hit(tui_term::Rect { x: lay.x0 + l.start.u16(), y: lay.transcript_y + (l.row - first).u16(), w: w.u16(), h: 1 }, .Link(l.id));
         }
     }
     if m.scrollbar.visible {
-        s.viewport.push_hit(tui_state::Rect { x: m.scrollbar.x, y: m.scrollbar.track_y, w: 2, h: m.scrollbar.track_h }, .Scrollbar);
+        s.viewport.push_hit(tui_term::Rect { x: m.scrollbar.x, y: m.scrollbar.track_y, w: 2, h: m.scrollbar.track_h }, .Scrollbar);
     }
 }
 
@@ -2951,10 +2951,10 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
 
 fn push_pill_hits(m: &Model, s: &mut tui_state::TuiState) {
     for p in &m.pills {
-        s.viewport.push_hit(tui_state::Rect { x: p.x, y: p.y, w: p.w, h: p.h }, .StatusItem(p.kind.u8()));
+        s.viewport.push_hit(tui_term::Rect { x: p.x, y: p.y, w: p.w, h: p.h }, .StatusItem(p.kind.u8()));
     }
     if !m.layout.launch && (m.layout.pending_h > 0) {
-        s.viewport.push_hit(tui_state::Rect { x: m.layout.x0, y: m.layout.pending_y, w: m.layout.w, h: 1 }, .PendingHeader);
+        s.viewport.push_hit(tui_term::Rect { x: m.layout.x0, y: m.layout.pending_y, w: m.layout.w, h: 1 }, .PendingHeader);
     }
 }
 
@@ -3073,10 +3073,6 @@ fn draw_footer_row(grid: &mut tui_term::CellGrid, m: &mut Model, input: &tui_chr
     }
 }
 
-fn state_rect(r: tui_chrome::Rect) -> tui_state::Rect {
-    tui_state::Rect { x: r.x, y: r.y, w: r.w, h: r.h }
-}
-
 fn plan_tooltip_row_for(step: &PlanEntry) -> tui_chrome::StyledTooltipRow {
     mut line := u8[];
     mut fg := tui_term::WHITE;
@@ -3159,8 +3155,8 @@ fn plan_tooltip_rows(m: &Model) -> tui_chrome::StyledTooltipRow[] {
 
 // The hovered pill's tooltip (the launch buttons have none), or a hovered link's URL.
 // Returns the screen rectangle covered by the tooltip (h == 0 when none was drawn).
-fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState) -> tui_state::Rect {
-    empty := tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState) -> tui_term::Rect {
+    empty := tui_term::Rect { .. };
     (otag_tip, _) := top_overlay(s);
     if (otag_tip != 0) || m.team_hover_open || m.watch_menu_open || m.shell_menu_open || m.popup_open() {
         return empty;
@@ -3175,7 +3171,7 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
                     break;
                 }
                 if (l.id == id) && (l.row >= m.first_visible) && (l.url.len() != 0) {
-                    return state_rect(tui_chrome::draw_hover_tooltip(grid, lay.x0 + l.start.u16(), lay.transcript_y + (l.row - m.first_visible).u16(), &l.url, gc, gr));
+                    return tui_chrome::draw_hover_tooltip(grid, lay.x0 + l.start.u16(), lay.transcript_y + (l.row - m.first_visible).u16(), &l.url, gc, gr);
                 }
             }
             return empty;
@@ -3201,15 +3197,15 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
     for p in &m.pills {
         if (p.kind == kind) && (p.tooltip.len() != 0) {
             if kind == .Goal {
-                return state_rect(tui_chrome::draw_titled_hover_tooltip(grid, p.x, p.y, " Goal · left toggle · right clear ", &p.tooltip, tui_term::TODO_ORANGE, gc, gr));
+                return tui_chrome::draw_titled_hover_tooltip(grid, p.x, p.y, " Goal · left toggle · right clear ", &p.tooltip, tui_term::TODO_ORANGE, gc, gr);
             }
             if kind == .Plan {
                 prows := plan_tooltip_rows(m);
                 if prows.len() != 0 {
-                    return state_rect(tui_chrome::draw_styled_titled_tooltip(grid, p.x, p.y, " Plan ", &prows, tui_term::TODO_ORANGE, gc, gr));
+                    return tui_chrome::draw_styled_titled_tooltip(grid, p.x, p.y, " Plan ", &prows, tui_term::TODO_ORANGE, gc, gr);
                 }
             }
-            return state_rect(tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr));
+            return tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr);
         }
     }
     empty
@@ -3220,7 +3216,7 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
 // The composer's text rows from `tr` with the prompt marker at `marker_x`: placeholder, paste and
 // image tokens, the `ultrathink` rainbow and the composer selection. Returns the first visual
 // line shown (the well scrolls to keep the cursor in view).
-fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::TuiState, marker_x: u16, tr: tui_state::Rect, bg: tui_term::Color, launch: bool, cursor_free: bool) -> u64 {
+fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::TuiState, marker_x: u16, tr: tui_term::Rect, bg: tui_term::Color, launch: bool, cursor_free: bool) -> u64 {
     attention := m.approval.is_some();
     marker := if attention { " ! " } else { " › " };
     max_x := (tr.x.u64() + tr.w.u64()).min(grid.cols().u64()).u16();
@@ -3329,7 +3325,7 @@ fn push_composer_hits(m: &Model, s: &mut tui_state::TuiState, modal: bool) {
         return;
     }
     lay := m.layout;
-    s.viewport.push_hit(tui_state::Rect { x: lay.composer_x, y: lay.composer_y, w: lay.composer_w, h: lay.composer_h }, .Composer);
+    s.viewport.push_hit(tui_term::Rect { x: lay.composer_x, y: lay.composer_y, w: lay.composer_w, h: lay.composer_h }, .Composer);
     if m.picker.is_none() {
         match dictation_button(m.layout) {
             Some(r) => { s.viewport.push_hit(r, .Dictation); },
@@ -3341,7 +3337,7 @@ fn push_composer_hits(m: &Model, s: &mut tui_state::TuiState, modal: bool) {
 // Idle shows the microphone (also before dictation is set up: a click starts the enable flow),
 // preparing or transcribing shows dots, recording shows a stop square. Hovered, the label is
 // black on the state's colour.
-fn draw_dictation_button(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState, r: tui_state::Rect, bg: tui_term::Color) {
+fn draw_dictation_button(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState, r: tui_term::Rect, bg: tui_term::Color) {
     mut label := u8[];
     mut color := tui_term::BORG_ORANGE;
     match m.dictation {
@@ -3619,8 +3615,8 @@ fn draw_launch_controls(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_st
     max_x := x + w;
     bx := put_spans(grid, ax, y, max_x, &a);
     end := put_spans(grid, bx, y, max_x, &b);
-    s.viewport.push_hit(tui_state::Rect { x: ax, y: y, w: bx - ax, h: 1 }, .Hint(0));
-    s.viewport.push_hit(tui_state::Rect { x: bx + 3, y: y, w: sub(end.u64(), bx.u64() + 3).u16(), h: 1 }, .Hint(1));
+    s.viewport.push_hit(tui_term::Rect { x: ax, y: y, w: bx - ax, h: 1 }, .Hint(0));
+    s.viewport.push_hit(tui_term::Rect { x: bx + 3, y: y, w: sub(end.u64(), bx.u64() + 3).u16(), h: 1 }, .Hint(1));
 }
 
 // ---- overlays ----
@@ -3636,7 +3632,7 @@ fn risk_label(risk: u16) -> (u8[], tui_term::Style) {
     ("LOW".bytes().copy(), tui_term::fg(tui_term::GRAY))
 }
 
-fn panel_text(grid: &mut tui_term::CellGrid, r: tui_state::Rect, row: u16, text: &[u8], style: tui_term::Style) -> u16 {
+fn panel_text(grid: &mut tui_term::CellGrid, r: tui_term::Rect, row: u16, text: &[u8], style: tui_term::Style) -> u16 {
     if row + 1 >= r.h {
         return r.x + 2;
     }
@@ -3698,7 +3694,7 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
         hx = grid.put_text(hx, y, max_x, " approve", word);
     }
     if hx > b0_x {
-        s.viewport.push_hit(tui_state::Rect { x: b0_x, y: y, w: hx - b0_x, h: 1 }, .ApprovalBtn(0));
+        s.viewport.push_hit(tui_term::Rect { x: b0_x, y: y, w: hx - b0_x, h: 1 }, .ApprovalBtn(0));
     }
     hx = grid.put_text(hx, y, max_x, " · ", word);
     b1_x := hx;
@@ -3709,7 +3705,7 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
         hx = grid.put_text(hx, y, max_x, " this session", word);
     }
     if hx > b1_x {
-        s.viewport.push_hit(tui_state::Rect { x: b1_x, y: y, w: hx - b1_x, h: 1 }, .ApprovalBtn(1));
+        s.viewport.push_hit(tui_term::Rect { x: b1_x, y: y, w: hx - b1_x, h: 1 }, .ApprovalBtn(1));
     }
     hx = grid.put_text(hx, y, max_x, " · ", word);
     b2_x := hx;
@@ -3720,7 +3716,7 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
         hx = grid.put_text(hx, y, max_x, " deny", word);
     }
     if hx > b2_x {
-        s.viewport.push_hit(tui_state::Rect { x: b2_x, y: y, w: hx - b2_x, h: 1 }, .ApprovalBtn(2));
+        s.viewport.push_hit(tui_term::Rect { x: b2_x, y: y, w: hx - b2_x, h: 1 }, .ApprovalBtn(2));
     }
 }
 
@@ -4073,7 +4069,7 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::Tu
     ax := pill_x_for(m, .Agents, lay.x0).u64();
     bx := ax.min(sub(cols, w)).u16();
     by := sub(lay.status_y.u64(), h).u16();
-    box := tui_state::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
+    box := tui_term::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
     m.team_box = box;
     m.team_rows = visible;
     draw_box(grid, box, &title, st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
@@ -4119,7 +4115,7 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::Tu
             line := format_roster_row(&marker, &r.name, &r.model, &r.effort, &r.mode, &r.state_label, &r.usage, nw, mw, ew, mdw, sw, uw);
             put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
         }
-        s.viewport.push_hit(tui_state::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .TeamRow(idx.u32()));
+        s.viewport.push_hit(tui_term::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .TeamRow(idx.u32()));
     }
 }
 
@@ -4144,7 +4140,7 @@ fn draw_watch_menu(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
     ax := pill_x_for(m, .Watches, lay.x0).u64();
     bx := ax.min(sub(cols, w)).u16();
     by := sub(lay.footer_y.u64(), h).u16();
-    box := tui_state::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
+    box := tui_term::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
     m.watch_box = box;
     draw_box(grid, box, &title, st(tui_term::WATCH_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
     s.viewport.push_hit(box, .MenuBox);
@@ -4171,7 +4167,7 @@ fn draw_watch_menu(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
         line.append("  ");
         line.append(&dec(wr.pending));
         put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
-        s.viewport.push_hit(tui_state::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .WatchRow(k.u32()));
+        s.viewport.push_hit(tui_term::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .WatchRow(k.u32()));
     }
 }
 
@@ -4189,7 +4185,7 @@ fn draw_shell_menu(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
     ax := pill_x_for(m, .Shells, lay.x0).u64();
     bx := ax.min(sub(cols, w)).u16();
     by := sub(lay.footer_y.u64(), h).u16();
-    box := tui_state::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
+    box := tui_term::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
     m.shell_box = box;
     draw_box(grid, box, " Shells · click to inspect ".bytes(), st(tui_term::USER_LABEL_BLUE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
     s.viewport.push_hit(box, .MenuBox);
@@ -4206,7 +4202,7 @@ fn draw_shell_menu(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
         mut line := "  ".bytes().copy();
         line.append(&sh.label);
         put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
-        s.viewport.push_hit(tui_state::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .ShellRow(k.u32()));
+        s.viewport.push_hit(tui_term::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .ShellRow(k.u32()));
     }
 }
 
@@ -4349,7 +4345,7 @@ fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model, s: &mut 
         x := grid.put_text(r.x + 1, y, r.x + r.w - 1, if sel { " › " } else { "   " }, st(tui_term::BORG_ORANGE, bg, 0));
         grid.put_text(x, y, r.x + r.w - 1, &rows[idx], st(if sel || is_hov { tui_term::WHITE } else { tui_term::GRAY }, bg, 0));
         if idx < opt_count {
-            s.viewport.push_hit(tui_state::Rect { x: r.x + 1, y: y, w: r.w - 2, h: 1 }, .DictationRow(idx.u32()));
+            s.viewport.push_hit(tui_term::Rect { x: r.x + 1, y: y, w: r.w - 2, h: 1 }, .DictationRow(idx.u32()));
         }
     }
 }
@@ -4370,7 +4366,7 @@ fn overlay_is_modal(s: &tui_state::TuiState) -> bool {
 // Draws the dirty regions of `s` into `grid.next` and returns the region bits drawn (0 when the
 // state is clean: nothing is touched and the next diff writes zero bytes). The launch screen is
 // small and redraws whole; a chat redraws transcript, status/footer and composer separately.
-fn tooltip_clear_regions(r: tui_state::Rect, lay: Layout) -> u8 {
+fn tooltip_clear_regions(r: tui_term::Rect, lay: Layout) -> u8 {
     if (r.w == 0) || (r.h == 0) {
         return 0;
     }
@@ -4412,7 +4408,7 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
     }
     mut d := s.dirty.take();
     if overlay_is_full_screen(s) {
-        m.last_tooltip_rect = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        m.last_tooltip_rect = tui_term::Rect { .. };
         m.last_tooltip_hover = .None;
         if d.has(tui_state::DIRTY_FULL_REDRAW) {
             grid.fill(0, 0, grid.cols(), grid.rows(), tui_term::PLAIN);
@@ -4479,7 +4475,7 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
         m.last_tooltip_rect = tip_rect;
         m.last_tooltip_hover = if tip_rect.h > 0 { s.hover } else { .None };
     } else {
-        m.last_tooltip_rect = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        m.last_tooltip_rect = tui_term::Rect { .. };
         m.last_tooltip_hover = .None;
         grid.next.cursor.visible = false;
     }

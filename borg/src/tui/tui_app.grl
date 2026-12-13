@@ -1823,7 +1823,7 @@ pub struct ImgRenderEntry {
 }
 
 struct ImageHit {
-    rect: tui_state::Rect,
+    rect: tui_term::Rect,
     blob_id: u8[]
 }
 
@@ -2028,7 +2028,7 @@ fn fallback_commit_subject(names_out: &[u8]) -> u8[] {
     out
 }
 
-fn rect_contains(r: tui_state::Rect, x: u16, y: u16) -> bool {
+fn rect_contains(r: tui_term::Rect, x: u16, y: u16) -> bool {
     (r.w > 0) && (r.h > 0) && (x >= r.x) && (x < r.x + r.w) && (y >= r.y) && (y < r.y + r.h)
 }
 
@@ -3171,7 +3171,7 @@ impl AppController {
             self.model.watch_hover_row = tui_render::NO_INDEX;
             changed = true;
         }
-        self.model.watch_box = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.model.watch_box = tui_term::Rect { .. };
         if changed {
             self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
         }
@@ -3187,7 +3187,7 @@ impl AppController {
             self.model.shell_hover_row = tui_render::NO_INDEX;
             changed = true;
         }
-        self.model.shell_box = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.model.shell_box = tui_term::Rect { .. };
         if changed {
             self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
         }
@@ -3236,7 +3236,7 @@ impl AppController {
             changed = true;
         }
         self.model.team_selected = tui_render::NO_INDEX;
-        self.model.team_box = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.model.team_box = tui_term::Rect { .. };
         (tag, _) := tui_widgets::top_overlay(&self.state);
         if tag == 8 {
             self.state.close_overlay();
@@ -7551,7 +7551,7 @@ impl AppController {
                 if !over_agents_pill && !in_box && !in_bridge && (team_row == tui_render::NO_INDEX) {
                     self.model.team_hover_open = false;
                     self.model.team_hover_row = tui_render::NO_INDEX;
-                    self.model.team_box = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+                    self.model.team_box = tui_term::Rect { .. };
                     self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
                 }
             }
@@ -8712,7 +8712,7 @@ impl AppController {
         None
     }
 
-    fn rects_overlap(ax: u16, ay: u16, aw: u16, ah: u16, b: tui_state::Rect) -> bool {
+    fn rects_overlap(ax: u16, ay: u16, aw: u16, ah: u16, b: tui_term::Rect) -> bool {
         if (aw == 0) || (ah == 0) || (b.w == 0) || (b.h == 0) {
             return false;
         }
@@ -8776,7 +8776,7 @@ impl AppController {
         if self.model.popup_open() {
             match &self.model.picker {
                 Some(p) => {
-                    r := tui_state::Rect { x: p.frame.x, y: p.frame.y, w: p.frame.w, h: p.frame.h };
+                    r := tui_term::Rect { x: p.frame.x, y: p.frame.y, w: p.frame.w, h: p.frame.h };
                     if AppController::rects_overlap(x, y, w, h, r) {
                         return true;
                     }
@@ -8943,7 +8943,7 @@ impl AppController {
             h := if stretch { slot.rows } else { slot.rows.min(sub(ce.fit.rows.u64(), slot.skip_rows.u64()).u16()) };
             if (w != 0) && (h != 0) {
                 self.image_hits.push(ImageHit {
-                    rect: tui_state::Rect { x: slot.x, y: slot.y, w: w, h: h },
+                    rect: tui_term::Rect { x: slot.x, y: slot.y, w: w, h: h },
                     blob_id: ce.blob_id.copy()
                 });
             }

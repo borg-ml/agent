@@ -1088,21 +1088,8 @@ impl DictationSetup {
 
 // ---- viewport ----
 
-pub struct Rect {
-    pub x: u16,
-    pub y: u16,
-    pub w: u16,
-    pub h: u16
-}
-
-impl Rect {
-    pub fn contains(&self, x: u16, y: u16) -> bool {
-        (x >= self.x) && (y >= self.y) && (x.u64() < self.x.u64() + self.w.u64()) && (y.u64() < self.y.u64() + self.h.u64())
-    }
-}
-
 struct HitRegion {
-    pub rect: Rect,
+    pub rect: tui_term::Rect,
     pub target: HoverTarget
 }
 
@@ -1199,7 +1186,7 @@ impl ViewportState {
         self.hit_map.clear();
     }
 
-    pub fn push_hit(&mut self, rect: Rect, target: HoverTarget) {
+    pub fn push_hit(&mut self, rect: tui_term::Rect, target: HoverTarget) {
         self.hit_map.push(HitRegion { rect, target });
     }
 

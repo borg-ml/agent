@@ -410,8 +410,8 @@ fn state(st: &mut Stats) {
     check(st, "scrolling to the bottom follows the tail", s.viewport.follow_tail && (s.viewport.scroll == 0));
 
     s.viewport.begin_hits();
-    s.viewport.push_hit(tui_state::Rect { x: 0, y: 23, w: 80, h: 1 }, .StatusItem(1));
-    s.viewport.push_hit(tui_state::Rect { x: 10, y: 23, w: 5, h: 1 }, .Link(7));
+    s.viewport.push_hit(tui_term::Rect { x: 0, y: 23, w: 80, h: 1 }, .StatusItem(1));
+    s.viewport.push_hit(tui_term::Rect { x: 10, y: 23, w: 5, h: 1 }, .Link(7));
     s.pointer_at(12, 23);
     check(st, "last pushed hit region wins", s.hover == tui_state::HoverTarget::Link(7));
     s.dirty.take();

@@ -1642,7 +1642,7 @@ pub enum Target {
 }
 
 pub struct Hit {
-    pub rect: tui_state::Rect,
+    pub rect: tui_term::Rect,
     pub target: Target
 }
 
@@ -3088,7 +3088,7 @@ impl SettingsScreen {
         sidebar_need: u64 = if width >= 60 { SECTIONS * 2 - 1 } else { 0 };
         rows_need: u64 = if visible.len() == 0 { 0 } else { 2 + visible.len() * 2 - 1 };
         height := (BODY_CHROME.u64() + sidebar_need.max(rows_need)).min(MAX_HEIGHT.u64()).min(full_h.u64()).u16();
-        area := tui_state::Rect { x: (cols - width) / 2 + margin, y: (full_h - height) / 2, w: width - margin * 2, h: height };
+        area := tui_term::Rect { x: (cols - width) / 2 + margin, y: (full_h - height) / 2, w: width - margin * 2, h: height };
         right := area.x + area.w;
         if (area.w < 20) || (area.h < MIN_HEIGHT) {
             put(grid, area.x, area.y, cols, "Settings need a larger window · Esc to close", tui_term::fg(tui_term::SETTINGS_MUTED));
@@ -3123,7 +3123,7 @@ impl SettingsScreen {
         // The description and the keys take the bottom, with a blank row between them.
         footer_y := area.y + area.h - 1;
         description_y := footer_y - 4;
-        body := tui_state::Rect { x: area.x, y: rule_y + 2, w: area.w, h: description_y.max(rule_y + 3) - (rule_y + 3) };
+        body := tui_term::Rect { x: area.x, y: rule_y + 2, w: area.w, h: description_y.max(rule_y + 3) - (rule_y + 3) };
 
         sidebar: u16 = if area.w >= 60 { SIDEBAR_WIDTH } else { 0 };
         if sidebar > 0 {
@@ -3148,7 +3148,7 @@ impl SettingsScreen {
             }
         }
         indent: u16 = if sidebar > 0 { sidebar + 3 } else { 0 };
-        content := tui_state::Rect { x: body.x + indent, y: body.y, w: body.w - indent.min(body.w), h: body.h };
+        content := tui_term::Rect { x: body.x + indent, y: body.y, w: body.w - indent.min(body.w), h: body.h };
         content_right := content.x + content.w;
 
         // Heading.
@@ -3175,7 +3175,7 @@ impl SettingsScreen {
         }
 
         // Rows, scrolled to keep the selection in view.
-        list := tui_state::Rect { x: content.x, y: content.y + 2, w: content.w, h: content.h.max(2) - 2 };
+        list := tui_term::Rect { x: content.x, y: content.y + 2, w: content.w, h: content.h.max(2) - 2 };
         list_right := list.x + list.w;
         spacing: u64 = if list.h.u64() >= (visible.len() * 2).max(1) - 1 { 2 } else { 1 };
         capacity := ((list.h.u64() + spacing - 1) / spacing).max(1);
@@ -3289,7 +3289,7 @@ impl SettingsScreen {
     }
 
     fn push_hit(&mut self, x: u16, y: u16, w: u16, target: Target) {
-        self.hits.push(Hit { rect: tui_state::Rect { x: x, y: y, w: w, h: 1 }, target });
+        self.hits.push(Hit { rect: tui_term::Rect { x: x, y: y, w: w, h: 1 }, target });
     }
 
     fn render_control(&mut self, grid: &mut tui_term::CellGrid, r: &SettingRow, index: u64, y: u16, left: u16, right: u16, editing: bool, hovered: &(Target?)) -> tui_term::CursorState? {
@@ -3389,7 +3389,7 @@ impl SettingsScreen {
         None
     }
 
-    fn render_list(&mut self, grid: &mut tui_term::CellGrid, r: &SettingRow, y: u16, list: tui_state::Rect, bottom: u16, hovered: &(Target?)) {
+    fn render_list(&mut self, grid: &mut tui_term::CellGrid, r: &SettingRow, y: u16, list: tui_term::Rect, bottom: u16, hovered: &(Target?)) {
         let Control::Choice(c) = &r.control else {
             return;
         };
@@ -3407,7 +3407,7 @@ impl SettingsScreen {
         }
         top := if below >= height { y + 1 } else { y - height };
         grid.fill(x, top, w, height, st(tui_term::RESET, tui_term::SETTINGS_LIST_PANEL, 0));
-        self.hits.push(Hit { rect: tui_state::Rect { x: x, y: top, w: w, h: height }, target: .ListFrame });
+        self.hits.push(Hit { rect: tui_term::Rect { x: x, y: top, w: w, h: height }, target: .ListFrame });
         capacity := (height - 2).u64();
         first := self.list_at.max(capacity - 1) - (capacity - 1);
         mut slot: u64 = 0;
