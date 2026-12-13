@@ -21,10 +21,3 @@ required = false
 runtime = "python"
 entrypoint = "workflows/dispatch.py"
 description = "Discover Unreal project and engine configuration"
-
-[api]
-version = 1
-
-[api.commands.unreal]
-workflow = "discover"
-description = "Discover an Unreal engine and project; use project SKILL for lane commands"

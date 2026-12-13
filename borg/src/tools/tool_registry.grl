@@ -611,18 +611,17 @@ fn valid_tool_name(name: &[u8]) -> bool {
     true
 }
 
-// Each source owns a namespace: extension tools/commands are `ext__<id>__`/`extcmd__<id>__`, MCP
-// tools `mcp__<server>__`, and native tools may use none of those prefixes.
+// Each source owns a namespace: extension tools are `ext__<id>__`, MCP tools `mcp__<server>__`,
+// and native tools may use neither prefix.
 fn namespace_ok(name: &[u8], source: &ToolSource) -> bool {
-    ext := name.starts_with("ext__") || name.starts_with("extcmd__");
+    ext := name.starts_with("ext__");
     mcp := name.starts_with("mcp__");
     match source {
         .Native => {
             return !ext && !mcp;
         },
         .Extension(id) => {
-            return name.starts_with(f"ext__{id}__".bytes())
-                || name.starts_with(f"extcmd__{id}__".bytes());
+            return name.starts_with(f"ext__{id}__".bytes());
         },
         .Mcp(server) => {
             return name.starts_with(f"mcp__{server}__".bytes());

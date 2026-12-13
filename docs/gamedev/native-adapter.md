@@ -9,8 +9,8 @@ Host effects go through `borg_exec`, so a run needs Full Access or an approved
 workflow call.
 
 One workflow, `native`, takes a command-line style `arguments` string. It is
-exposed as the tool `ext__native__run` (which also takes a fresh `request_id`,
-because identical tool arguments replay) and the command `/ext:native:run`:
+exposed as the tool `ext__native__run`, which also takes a fresh `request_id`
+because identical tool arguments replay:
 
 ```text
 [--project DIR] [--target-dir DIR] [--build-dir DIR] [--reserve-disk-gib N] [--dry-run]
@@ -29,7 +29,7 @@ command watch (`notify_on=exit`). Toolchains never run outside the lane. The
 former Python CLI's `--probe-direct`, `wait` and `workspace gc` modes were
 removed; use `borg lane job wait` and `borg worktree --project ROOT gc`
 (dry-run) directly. The five preset commands (`/ext:native:cargo-test`, …)
-are replaced by `/ext:native:run <args>`. After reviewing any local
+are replaced by the `ext__native__run` tool. After reviewing any local
 differences, refresh an existing owned install with `borg extensions install
 ./extensions/native --project --force --json`; without `--force`, Borg retains
 the older installed files.
@@ -57,7 +57,7 @@ Defaults remain Cargo 24 GiB and CMake/ctest 6 GiB; do not use a cached-growth
 estimate for a cold/full build. This is an admission estimate, not a disk quota.
 
 ```text
-/ext:native:run --reserve-disk-gib 4 cargo check -p borg-core
+--reserve-disk-gib 4 cargo check -p borg-core
 ```
 
 Source/argv/env fingerprinting

@@ -1833,38 +1833,6 @@ pub fn mcp_server_name(id: &[u8], server: &[u8]) -> string {
     f"{id.text()}__{server.text()}"
 }
 
-pub enum WireKind: u8 {
-    Tool = 0,
-    Command = 1
-}
-
-pub struct WireName {
-    pub kind: WireKind,
-    pub extension: string,
-    pub name: string
-}
-
-// The first `__` after the prefix ends the id; both parts must be valid names.
-pub fn parse_wire_name(wire: &[u8]) -> WireName? {
-    mut kind := WireKind::Tool;
-    mut rest := wire;
-    if wire.starts_with(b"ext__") {
-        rest = &wire[5..];
-    } else if wire.starts_with(b"extcmd__") {
-        kind = WireKind::Command;
-        rest = &wire[8..];
-    } else {
-        return None;
-    }
-    sep := rest.find(b"__")?;
-    id := &rest[..sep];
-    name := &rest[sep + 2..];
-    if !valid_id(id) || !valid_api_name(name) {
-        return None;
-    }
-    WireName { kind, extension: id.text(), name: name.text() }
-}
-
 // The tool wire names a package registers; duplicates are an error.
 pub fn wire_names(m: &Manifest) -> ManifestError!string[] {
     mut out := string[];

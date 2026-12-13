@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- The bundled `native` and `unreal` extensions load again. Their manifests
+  still declared `[api.commands]` entries after Borg stopped accepting them,
+  so both packages were rejected. The native lane is the `ext__native__run`
+  tool; its skills no longer mention a `/ext:native:run` command.
+
 - Images returned by MCP tools now reach the model. Borg removed image
   blocks from MCP results and then dropped them; they are now attached like
   `show_image` pictures, scaled to the same limits, for direct tool calls and

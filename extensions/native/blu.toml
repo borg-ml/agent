@@ -31,7 +31,3 @@ description = "Adapter arguments as on a command line; raw Cargo/CMake/ctest fla
 [api.tools.run.input_schema.properties.request_id]
 type = "string"
 description = "Fresh value per submission: identical arguments replay the earlier result instead of submitting again."
-
-[api.commands.run]
-workflow = "native"
-description = "Submit a native lane job, e.g. /ext:native:run cargo test -p borg-agent-runtime"

@@ -10,9 +10,9 @@ session workspace. `borg call` invokes the session-scoped workflow: shell `cd`
 does not change its project default. Verify the submitted JobSpec `cwd` and
 target directory before treating a result as worktree evidence. The adapter is
 the `native` Blu workflow (`extensions/native/workflows/native.blu`), exposed
-as the tool `ext__native__run` and the command `/ext:native:run`. It takes one
-`arguments` string and needs no Python. As a tool, also pass a fresh
-`request_id`: identical tool arguments replay the earlier result.
+as the tool `ext__native__run`. It takes one `arguments` string and a fresh
+`request_id` (identical arguments replay the earlier result) and needs no
+Python.
 
 It plans `cargo check|build|test` with `-j` (at most 6, from MemAvailable with
 an 8 GiB reserve plus 2 GiB fixed job overhead), sets `CARGO_TARGET_DIR` to
@@ -25,10 +25,10 @@ lane RAM reservation; it cannot lower the 8 GiB admission floor. Raw Cargo
 flags go after `--`; test-harness flags need a second `--`.
 
 ```text
-/ext:native:run --project /absolute/worktree/root cargo test -p borg-agent-runtime -- -- --skip NAME
-/ext:native:run cargo check -- --workspace
-/ext:native:run --dry-run cargo build          # print the JobSpec only
-/ext:native:run postgres cargo test -p borg-agent-runtime
+--project /absolute/worktree/root cargo test -p borg-agent-runtime -- -- --skip NAME
+cargo check -- --workspace
+--dry-run cargo build          # print the JobSpec only
+postgres cargo test -p borg-agent-runtime
 ```
 
 The workflow submits one `borg lane job` and returns its ID immediately. Toolchains
@@ -48,7 +48,7 @@ creates a per-job database, and the job receives its URL as
 lease after the job ends, including after failure, timeout, or a failed
 pre-hook. A queued job holds nothing. A service administrator supplies
 `BORG_TEST_POSTGRES_ADMIN_URL` (no passwords; they are refused).
-`/ext:native:run service start` provisions an owned peer-auth `/tmp` cluster
+`ext__native__run` with `service start` provisions an owned peer-auth `/tmp` cluster
 and prints that URL. Never stop another agent's service. Service core admits
 one distinct lease owner at a time, so a second concurrent postgres job fails
 its pre-hook instead of queueing. See `docs/gamedev/native-adapter.md`.

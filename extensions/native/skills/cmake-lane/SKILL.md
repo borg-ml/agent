@@ -6,16 +6,16 @@ description: "Configure, build and ctest in a CMake worktree with bounded -j, pr
 # CMake/ctest native lane
 
 Use your own Abundance worktree (never edit or build the shared main checkout).
-From the worktree root, call the `native` Blu workflow through
-`/ext:native:run` (or the `ext__native__run` tool with a fresh `request_id`):
+From the worktree root, call the `native` Blu workflow through the
+`ext__native__run` tool with a fresh `request_id` and one of these `arguments`:
 
 ```text
-/ext:native:run cmake configure
-/ext:native:run cmake build --target worldgen-tests
-/ext:native:run ctest test --exclude-label slow
-/ext:native:run ctest test --label slow
-/ext:native:run ctest test --regex worldgen
-/ext:native:run ctest test            # full gate
+cmake configure
+cmake build --target worldgen-tests
+ctest test --exclude-label slow
+ctest test --label slow
+ctest test --regex worldgen
+ctest test            # full gate
 ```
 
 The adapter selects a worktree-private `build/`, Release (for native C++), and

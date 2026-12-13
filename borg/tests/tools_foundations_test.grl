@@ -439,11 +439,6 @@ fn registry_tests(t: &mut Tally) {
         registers(&mut r, def("ext__native__run", .Extension("native".to_string()))),
         "extension tool"
     );
-    check(
-        t,
-        registers(&mut r, def("extcmd__native__run", .Extension("native".to_string()))),
-        "extension command"
-    );
     check(t, registers(&mut r, def("mcp__borg__search", .Mcp("borg".to_string()))), "mcp tool");
     check(t, !registers(&mut r, def("read_file", .Native)), "collision rejected");
     check(
@@ -458,7 +453,7 @@ fn registry_tests(t: &mut Tally) {
     );
     check(t, !registers(&mut r, def("mcp__x__y", .Native)), "native in mcp namespace rejected");
     check(t, !registers(&mut r, def("bad name", .Native)), "invalid name rejected");
-    check(t, r.len() == 4, "four tools registered");
+    check(t, r.len() == 3, "three tools registered");
     match r.get(b"mcp__borg__search") {
         Some(d) => {
             match &d.source {
@@ -1128,6 +1123,8 @@ fn manifest_tests(t: &mut Tally) {
             && (surf.mcp[0].allowed_tools.len() > 10),
         "surf-lab MCP server"
     );
+    unreal := manifest_ok(&fs::read(b"extensions/unreal/blu.toml")!)!;
+    check(t, (unreal.id == "unreal") && (unreal.workflows.len() == 1), "unreal blu.toml");
 
     // `borg capture` as a first-party package.
     capture := manifest_ok(capture_manifest().bytes())!;
@@ -1400,27 +1397,6 @@ fn skill_tests(t: &mut Tally) {
 }
 
 fn wire_tests(t: &mut Tally) {
-    w := tool_extensions::parse_wire_name(b"ext__surf-lab__policy.train")!;
-    check(
-        t,
-        (w.kind == tool_extensions::WireKind::Tool) && (w.extension == "surf-lab") && (
-            w.name == "policy.train"
-        ),
-        "parse tool wire name"
-    );
-    c := tool_extensions::parse_wire_name(b"extcmd__capture__stop")!;
-    check(
-        t,
-        (c.kind == tool_extensions::WireKind::Command) && (c.extension == "capture"),
-        "parse command wire name"
-    );
-    check(
-        t,
-        (tool_extensions::parse_wire_name(b"mcp__x__y") == None) && (
-            tool_extensions::parse_wire_name(b"ext__bad id__x") == None
-        ),
-        "reject foreign wire names"
-    );
     check(
         t,
         tool_extensions::mcp_server_name(b"surf-lab", b"lab") == "surf-lab__lab",
