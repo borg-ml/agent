@@ -13,6 +13,7 @@ use tui_export;
 use tui_settings;
 use tui_qr;
 use ultrathink;
+use vecs;
 use borg_proto;
 use ffi_client;
 use ffi_crypto;
@@ -2087,6 +2088,12 @@ pub struct AppController {
     pub outbox: Outgoing[],
     // A session to subscribe to through `borg_client_subscribe`.
     pub subscribe: u8[],
+    // Sessions this TUI subscribed to, and those to unsubscribe from: the client engine keeps
+    // every subscription alive and replays it on each connect.
+    subscribed: u8[][],
+    unsubscribe: u8[][],
+    // Writes drafts and prompt history off the UI thread.
+    files: tui_select::FileWriter,
     // True whenever `session_id` or terminal focus changed and should be reported via FocusSession.
     focus_dirty: bool,
     // A prompt waiting for CreateSession's ack (and the CreateSession command id).
@@ -2224,6 +2231,9 @@ impl AppController {
             ended_block_id: 0,
             outbox: Outgoing[],
             subscribe: u8[],
+            subscribed: u8[][],
+            unsubscribe: u8[][],
+            files: tui_select::FileWriter::new(),
             focus_dirty: true,
             launch_prompt: false,
             pending_prompt: u8[],
@@ -2746,6 +2756,7 @@ impl AppController {
         if !self.history_loaded && (self.draft_dir.len() != 0) {
             self.history_loaded = true;
             dir := self.draft_dir.copy();
+            self.files.wait_for(&tui_select::prompt_history_path(&dir));
             loaded := tui_select::load_prompt_history(&dir);
             for h in &loaded {
                 self.push_composer_history_unique(h);
@@ -2759,6 +2770,38 @@ impl AppController {
         }
         for m in &msgs {
             self.push_composer_history_unique(m);
+        }
+    }
+
+    // Drops every subscription but `keep` when leaving a team, so the daemon stops streaming
+    // sessions this TUI no longer shows.
+    fn release_subscriptions(&mut self, keep: &[u8]) {
+        old := self.subscribed.replace(u8[][]);
+        for sid in old {
+            if sid == keep {
+                self.subscribed.push(sid);
+            } else {
+                self.unsubscribe.push(sid);
+            }
+        }
+    }
+
+    // Keeps only the opened session of the subscriptions earlier TUIs left in the shared cache.
+    pub fn drop_stale_subscriptions(&mut self, c: u64) {
+        mut rows := ffi_client::BorgCachedSession[];
+        unsafe {
+            mut ptr: CPtr = CPtr::null();
+            mut count := ffi_client::SizeOut { val: 0 };
+            if ffi_client::borg_client_cached_sessions(c, &mut ptr, &mut count) != ffi_client::BORG_CLIENT_OK {
+                return;
+            }
+            rows = ptr.to_vec<ffi_client::BorgCachedSession>(count.val);
+        }
+        for r in &rows {
+            sid := id16(r.session_id);
+            if (r.subscribed != 0) && (sid != self.session_id) {
+                self.unsubscribe.push(sid);
+            }
         }
     }
 
@@ -2783,6 +2826,7 @@ impl AppController {
         self.close_team_menu();
         self.close_watch_menu();
         self.close_shell_menu();
+        self.release_subscriptions(session);
         self.subscribe = session.copy();
         self.focus_dirty = true;
         self.reset_view();
@@ -2830,6 +2874,7 @@ impl AppController {
         self.close_team_menu();
         self.close_watch_menu();
         self.close_shell_menu();
+        self.release_subscriptions(b"");
         self.subscribe.clear();
         self.focus_dirty = true;
         if cwd.len() != 0 {
@@ -3752,8 +3797,31 @@ impl AppController {
         if self.draft_dir.len() == 0 {
             return;
         }
-        bundle := self.snapshot_composer_draft();
-        tui_select::save_draft_bundle(&self.draft_dir, &self.draft_name(), &bundle);
+        bytes := tui_select::draft_bundle_bytes(&self.snapshot_composer_draft());
+        path := tui_select::draft_path(&self.draft_dir, &self.draft_name());
+        if bytes.len() == 0 {
+            self.files.remove(&path);
+        } else {
+            self.files.write(&path, &bytes);
+        }
+    }
+
+    // A submitted prompt ends the draft and joins the saved prompt history.
+    fn submitted_draft(&mut self) {
+        if self.draft_dir.len() == 0 {
+            return;
+        }
+        self.draft_due_ms = 0;
+        draft := tui_select::draft_path(&self.draft_dir, &self.draft_name());
+        history := tui_select::prompt_history_path(&self.draft_dir);
+        bytes := tui_select::prompt_history_bytes(&self.state.composer.history);
+        self.files.remove(&draft);
+        self.files.write(&history, &bytes);
+    }
+
+    // Waits for draft and prompt history writes still on their way to disk.
+    pub fn flush_files(&self) {
+        self.files.wait_for(b"");
     }
 
     // Restores the draft (including image/paste attachments and markers) of the focused cwd/session into an empty composer.
@@ -3762,6 +3830,7 @@ impl AppController {
             return;
         }
         name := self.draft_name();
+        self.files.wait_for(&tui_select::draft_path(&self.draft_dir, &name));
         bundle := tui_select::load_draft_bundle(&self.draft_dir, &name) ?? return;
         self.restore_composer_draft(bundle);
     }
@@ -5966,11 +6035,7 @@ impl AppController {
             line := self.state.composer.text.copy();
             self.state.composer.submit();
             self.composer_changed();
-            if self.draft_dir.len() != 0 {
-                tui_select::clear_draft(&self.draft_dir, &self.draft_name());
-                self.draft_due_ms = 0;
-                tui_select::save_prompt_history(&self.draft_dir, &self.state.composer.history);
-            }
+            self.submitted_draft();
             self.run_slash(&line);
             return;
         }
@@ -5984,11 +6049,7 @@ impl AppController {
             }
         }
         self.composer_changed();
-        if self.draft_dir.len() != 0 {
-            tui_select::clear_draft(&self.draft_dir, &self.draft_name());
-            self.draft_due_ms = 0;
-            tui_select::save_prompt_history(&self.draft_dir, &self.state.composer.history);
-        }
+        self.submitted_draft();
         self.send_prompt_with_images(&text, !self.model.settings.values.steer_active, images);
     }
 
@@ -9163,7 +9224,8 @@ impl AppController {
                 text := self.state.composer.submit();
                 self.composer_changed();
                 if self.draft_dir.len() != 0 {
-                    tui_select::clear_draft(&self.draft_dir, &self.draft_name());
+                    path := tui_select::draft_path(&self.draft_dir, &self.draft_name());
+                    self.files.remove(&path);
                 }
                 self.send_prompt(&text, false);
             }
@@ -11058,10 +11120,24 @@ impl Link {
 
     fn flush_pending(&mut self, app: &mut AppController, now: u64) {
         c := self.client;
+        for sid in app.unsubscribe.replace(u8[][]) {
+            unsafe {
+                ffi_client::borg_client_unsubscribe(c, sid.cptr(), now);
+            }
+        }
         if app.subscribe.len() == 16 {
             sub := app.subscribe.replace(u8[]);
+            // Resume from the cached seq; the daemon sends only what changed since.
+            mut state := ffi_client::U32Out { val: 0 };
+            mut seq := ffi_client::SizeOut { val: 0 };
             unsafe {
-                ffi_client::borg_client_subscribe(c, sub.cptr(), 1, 0, now);
+                if ffi_client::borg_client_sync_state(c, sub.cptr(), &mut state, &mut seq) != ffi_client::BORG_CLIENT_OK {
+                    seq.val = 0;
+                }
+                ffi_client::borg_client_subscribe(c, sub.cptr(), if seq.val == 0 { 1 } else { 0 }, seq.val, now);
+            }
+            if !app.subscribed.contains(&sub) {
+                app.subscribed.push(sub);
             }
         }
         if app.focus_dirty {
@@ -11589,6 +11665,9 @@ pub fn run(opts: RunOptions) -> i32 {
             if !opts.wait_local { ffi_client::borg_client_start(opts.client, net_tunnel::wall_ms()); }
         }
     }
+    if opts.client != 0 {
+        app.drop_stale_subscriptions(opts.client);
+    }
     app.seed_composer_history();
     app.load_draft();
     if opts.prompt.len() != 0 {
@@ -11768,6 +11847,7 @@ pub fn run(opts: RunOptions) -> i32 {
     out.clear();
     tui_term::exit_modes(&mut out, opts.alt_screen);
     write_fd(1, &out);
+    app.flush_files();
     link.destroy();
     if opts.client != 0 {
         unsafe {

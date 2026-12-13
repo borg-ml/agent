@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- The terminal UI no longer freezes for seconds at a time while the disk is
+  busy or after borgd restarts. Drafts and prompt history are saved on a
+  background thread again instead of syncing to disk between keystrokes, and
+  each TUI follows only the sessions it shows. Before, every session ever
+  opened stayed subscribed, so each TUI re-downloaded and rewrote all of them
+  after a daemon restart and stored every running agent's output.
+
 - Pooled provider connections no longer make an extra, uncached DNS lookup.
   Each new connection resolved the host directly and then again through the
   pool's DNS cache, so the cache saved nothing.

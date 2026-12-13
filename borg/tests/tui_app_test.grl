@@ -896,6 +896,7 @@ fn paste_and_drafts(st: &mut Stats) {
     type_str(&mut d, "half a thought");
     check(st, "an edit schedules the draft save", (d.draft_due_ms == 2000) && (d.next_timeout(1000) == 1000));
     d.tick(2001);
+    d.flush_files();
     key0 := tui_select::draft_key("/w", "");
     check(st, "the draft is saved", (d.draft_due_ms == 0) && ((tui_select::load_draft(drafts.bytes(), &key0) ?? u8[]) == "half a thought"));
     mut e := tui_app::AppController::new(80, 24);
@@ -909,9 +910,11 @@ fn paste_and_drafts(st: &mut Stats) {
     other.load_draft();
     check(st, "drafts are per cwd", other.state.composer.is_empty());
     type_str(&mut e, "\r");
+    e.flush_files();
     check(st, "offline Enter retains the draft", (e.state.composer.text == "half a thought") && tui_select::load_draft(drafts.bytes(), &key0).is_some() && (e.outbox.len() == 0));
     e.model.header.sync = .Live;
     type_str(&mut e, "\r");
+    e.flush_files();
     check(st, "submitting clears the draft", tui_select::load_draft(drafts.bytes(), &key0).is_none());
     fs::remove_dir_all(dir.bytes()) ?? ();
 }
@@ -2644,7 +2647,7 @@ fn composer_wrap_drag_history_drafts(st: &mut Stats) {
     app.state.composer.clear();
     app.handle_event(key(.Up, 0));
     check(st, "Up recalls seeded .User prompt history", app.state.composer.text == "prior prompt");
-    tui_select::save_prompt_history(dir.bytes(), &app.state.composer.history);
+    fs::write_atomic(&tui_select::prompt_history_path(dir.bytes()), &tui_select::prompt_history_bytes(&app.state.composer.history)).ignore();
     mut app2 := tui_app::AppController::new(60, 24);
     app2.draft_dir = dir.bytes().copy();
     app2.seed_composer_history();
@@ -3687,6 +3690,7 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     d1.paste(png_path.bytes().copy());
     d1.paste(" look at nearby grass".bytes().copy());
     d1.tick(d1.draft_due_ms + 10);
+    d1.flush_files();
     // Simulate GPU reset / process death and reopen in a fresh AppController.
     mut d2 := tui_app::AppController::new(100, 24);
     d2.draft_dir = dir.bytes().copy();

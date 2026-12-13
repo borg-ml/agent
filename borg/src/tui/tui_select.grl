@@ -5,6 +5,9 @@ use process;
 use tui_markdown;
 use tui_term;
 use net_http;
+use rc;
+use sync;
+use thread;
 
 // Drag-to-copy selection for the transcript and the composer, the clipboard (system command plus
 // OSC 52), paste classification into collapsed chips, and per-cwd/session composer drafts. Ported
@@ -1768,7 +1771,7 @@ pub fn draft_key(cwd: &[u8], session_id: &[u8]) -> u8[] {
     out
 }
 
-fn draft_path(dir: &[u8], key: &[u8]) -> u8[] {
+pub fn draft_path(dir: &[u8], key: &[u8]) -> u8[] {
     mut name := key.copy();
     name.append(".draft");
     fs::join(dir, &name).to_bytes()
@@ -1843,15 +1846,14 @@ fn read_u32_le(data: &[u8], at: &mut u64) -> u32? {
     Some(v)
 }
 
-// Atomically persists a composer draft together with any image/paste attachments and markers.
-// A draft without attachments or markers is plain UTF-8; anything else is a bundle.
-pub fn save_draft_bundle(dir: &[u8], key: &[u8], b: &DraftBundle) -> bool {
+// The draft file's contents: plain UTF-8 without attachments or markers, else a bundle; empty
+// when there is nothing to keep.
+pub fn draft_bundle_bytes(b: &DraftBundle) -> u8[] {
     if (b.text.len() == 0) && (b.attachments.len() == 0) {
-        clear_draft(dir, key);
-        return true;
+        return u8[];
     }
     if (b.attachments.len() == 0) && (b.markers.len() == 0) {
-        return save_draft(dir, key, &b.text);
+        return b.text.copy();
     }
     mut buf := u8[];
     for ch in DRAFT_BUNDLE_MAGIC {
@@ -1878,15 +1880,7 @@ pub fn save_draft_bundle(dir: &[u8], key: &[u8], b: &DraftBundle) -> bool {
         push_u32_le(&mut buf, m.end.wrap_u32());
         push_u32_le(&mut buf, m.attachment.wrap_u32());
     }
-    match fs::create_dir_all(dir) {
-        e: fs::Error => { return false; },
-        _ => {}
-    }
-    match fs::write_atomic(&draft_path(dir, key), &buf) {
-        e: fs::Error => { return false; },
-        _ => {}
-    }
-    true
+    buf
 }
 
 // Loads a persisted draft: a bundle, or plain UTF-8 text.
@@ -1970,7 +1964,7 @@ pub fn clear_draft(dir: &[u8], key: &[u8]) {
     }
 }
 
-fn prompt_history_path(dir: &[u8]) -> u8[] {
+pub fn prompt_history_path(dir: &[u8]) -> u8[] {
     mut p := dir.copy();
     if (p.len() > 0) && (p[p.len() - 1] != b'/') {
         p.push(b'/');
@@ -1979,15 +1973,9 @@ fn prompt_history_path(dir: &[u8]) -> u8[] {
     p
 }
 
-// Persists recent composer prompts (oldest first, newline-delimited with backslash escapes).
-pub fn save_prompt_history(dir: &[u8], history: &u8[][]) -> bool {
-    if dir.len() == 0 {
-        return false;
-    }
-    match fs::create_dir_all(dir) {
-        e: fs::Error => { return false; },
-        _ => {}
-    }
+// The prompt history file: the last 100 prompts, oldest first, newline-delimited with backslash
+// escapes.
+pub fn prompt_history_bytes(history: &u8[][]) -> u8[] {
     start := if history.len() > 100 { history.len() - 100 } else { 0 };
     mut buf := u8[];
     for i in start..history.len() {
@@ -2011,11 +1999,7 @@ pub fn save_prompt_history(dir: &[u8], history: &u8[][]) -> bool {
         }
         buf.push(b'\n');
     }
-    match fs::write_atomic(&prompt_history_path(dir), &buf) {
-        e: fs::Error => { return false; },
-        _ => {}
-    }
-    true
+    buf
 }
 
 pub fn load_prompt_history(dir: &[u8]) -> u8[][] {
@@ -2061,4 +2045,152 @@ pub fn load_prompt_history(dir: &[u8]) -> u8[][] {
         return trimmed;
     }
     out
+}
+
+// ---- background file writes ----------------------------------------------------------------
+
+// Draft and prompt history files are written on one background thread so a slow disk never
+// stalls typing. A newer write to a path replaces a queued one.
+struct FileJob {
+    path: u8[],
+    data: u8[],
+    remove: bool
+}
+
+struct FileQueue {
+    jobs: FileJob[],
+    writing: u8[][]
+}
+
+struct FileShared {
+    queue: Mutex<FileQueue>,
+    wake: sync::Condition
+}
+
+pub struct FileWriter {
+    shared: rc::Arc<FileShared>,
+    started: bool,
+    failed: bool
+}
+
+fn run_file_jobs(jobs: &FileJob[]) {
+    for j in jobs {
+        if j.remove {
+            fs::remove_file(&j.path).ignore();
+            continue;
+        }
+        match fs::path(&j.path).parent() {
+            Some(p) => { fs::create_dir_all(&p.to_bytes()).ignore(); },
+            None => {}
+        }
+        fs::write_atomic(&j.path, &j.data).ignore();
+    }
+}
+
+fn take_file_jobs(q: &mut FileQueue, n: u64) -> FileJob[] {
+    jobs := q.jobs.replace(FileJob[]);
+    for j in &jobs {
+        q.writing.push(j.path.copy());
+    }
+    jobs
+}
+
+fn file_jobs_done(q: &mut FileQueue, n: u64) -> u64 {
+    q.writing.clear();
+    0
+}
+
+fn queue_file_job(q: &mut FileQueue, job: FileJob) -> u64 {
+    mut k: u64 = 0;
+    while k < q.jobs.len() {
+        if q.jobs[k].path == job.path {
+            q.jobs.remove(k);
+        } else {
+            k += 1;
+        }
+    }
+    q.jobs.push(job);
+    0
+}
+
+// Whether a write to `path` (any path when empty) is queued or running.
+fn file_pending(q: &FileQueue, path: &u8[]) -> bool {
+    for j in &q.jobs {
+        if (path.len() == 0) || (j.path == path) {
+            return true;
+        }
+    }
+    for w in &q.writing {
+        if (path.len() == 0) || (w == path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_waited(q: &mut FileQueue, path: u8[]) -> u64 {
+    0
+}
+
+impl FileWriter {
+    pub fn new() -> FileWriter {
+        FileWriter {
+            shared: rc::arc_new(FileShared { queue: Mutex::new(FileQueue { jobs: FileJob[], writing: u8[][] }), wake: sync::Condition::new() }),
+            started: false,
+            failed: false
+        }
+    }
+
+    fn start(&mut self) {
+        s := self.shared.clone();
+        mut cfg := thread::config();
+        cfg.name = "borg-files".text();
+        spawned := thread::spawn<u64>(cfg, |ctx: &thread::Ctx| -> u64 {
+            shared := s.get();
+            while true {
+                jobs := shared.wake.wait_with(&shared.queue, 0, |q: &FileQueue, n: &u64| -> bool { q.jobs.len() != 0 }, take_file_jobs);
+                run_file_jobs(&jobs);
+                shared.queue.lock_with(0, file_jobs_done);
+                shared.wake.notify_all();
+            }
+            return 0;
+        });
+        match spawned {
+            t: thread::Thread<u64> => {
+                t.detach();
+                self.started = true;
+            },
+            e: thread::Error => { self.failed = true; }
+        }
+    }
+
+    fn push(&mut self, job: FileJob) {
+        if !self.started && !self.failed {
+            self.start();
+        }
+        if self.failed {
+            run_file_jobs(&FileJob[job]);
+            return;
+        }
+        s := self.shared.get();
+        s.queue.lock_with(job, queue_file_job);
+        s.wake.notify_all();
+    }
+
+    pub fn write(&mut self, path: &[u8], data: &[u8]) {
+        self.push(FileJob { path: path.copy(), data: data.copy(), remove: false });
+    }
+
+    pub fn remove(&mut self, path: &[u8]) {
+        self.push(FileJob { path: path.copy(), data: u8[], remove: true });
+    }
+
+    // Waits until no write to `path` (any path when empty) is queued or running.
+    pub fn wait_for(&self, path: &[u8]) {
+        if !self.started {
+            return;
+        }
+        s := self.shared.get();
+        s.wake.wait_with(&s.queue, path.copy(), |q: &FileQueue, p: &u8[]| -> bool { !file_pending(q, p) }, file_waited);
+    }
 }
