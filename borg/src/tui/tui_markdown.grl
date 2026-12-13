@@ -217,12 +217,7 @@ fn emit(content: &StyledSpan[], gs: &Glyph[], a: u64, b0: u64, first: &StyledSpa
             b -= 1;
         }
     }
-    mut spans := StyledSpan[];
-    if on_first {
-        spans = copy_spans(first);
-    } else {
-        spans = copy_spans(cont);
-    }
+    mut spans := if on_first { copy_spans(first) } else { copy_spans(cont) };
     mut i := a;
     while i < b {
         si := gs[i].span;
@@ -1690,12 +1685,11 @@ fn split_pane(n: u64, marker: &[u8], text: &[u8], removed: bool, c: &mut SplitCt
     prefix.push(b' ');
     content_w := c.pane - c.pane.min(tui_term::text_width(&prefix));
     spans.push(span(&prefix, tui_term::Style { fg: color, bg: bg, attrs: tui_term::ATTR_BOLD }));
-    mut src_spans := StyledSpan[];
-    if removed {
-        src_spans = highlighted_source_spans(text, c.lang, &mut c.before_block, bg, tui_term::WHITE, content_w);
+    src_spans := if removed {
+        highlighted_source_spans(text, c.lang, &mut c.before_block, bg, tui_term::WHITE, content_w)
     } else {
-        src_spans = highlighted_source_spans(text, c.lang, &mut c.after_block, bg, tui_term::WHITE, content_w);
-    }
+        highlighted_source_spans(text, c.lang, &mut c.after_block, bg, tui_term::WHITE, content_w)
+    };
     for s in src_spans {
         spans.push(s);
     }
@@ -1715,12 +1709,11 @@ fn split_context_pane(n: u64, text: &[u8], after: bool, c: &mut SplitCtx, spans:
     prefix.append(" │   ");
     content_w := c.pane - c.pane.min(tui_term::text_width(&prefix));
     spans.push(span(&prefix, tui_term::fg(tui_term::DARK_GRAY)));
-    mut src_spans := StyledSpan[];
-    if after {
-        src_spans = highlighted_source_spans(text, c.lang, &mut c.after_block, tui_term::RESET, tui_term::GRAY, content_w);
+    src_spans := if after {
+        highlighted_source_spans(text, c.lang, &mut c.after_block, tui_term::RESET, tui_term::GRAY, content_w)
     } else {
-        src_spans = highlighted_source_spans(text, c.lang, &mut c.before_block, tui_term::RESET, tui_term::GRAY, content_w);
-    }
+        highlighted_source_spans(text, c.lang, &mut c.before_block, tui_term::RESET, tui_term::GRAY, content_w)
+    };
     for s in src_spans {
         spans.push(s);
     }

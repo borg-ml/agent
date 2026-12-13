@@ -520,12 +520,7 @@ pub fn snap_effort(requested: &[u8], allowed: &string[], fallback: &[u8]) -> str
         let Some(rank) = effort_rank(level) else {
             continue;
         };
-        mut gap: u64 = 0;
-        if rank > want {
-            gap = rank - want;
-        } else {
-            gap = want - rank;
-        }
+        gap: u64 = if rank > want { rank - want } else { want - rank };
         if (gap < best_gap) || ((gap == best_gap) && (rank > best_rank)) {
             best = level.text();
             best_gap = gap;

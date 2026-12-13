@@ -1005,12 +1005,11 @@ fn selection_range_for_point(point: SelectionPoint, ranges: &SelectionRowRange[]
         if r.entry != point.entry {
             continue;
         }
-        mut distance: u64 = 0;
-        if point.body_row < r.body_start {
-            distance = r.body_start - point.body_row;
+        distance: u64 = if point.body_row < r.body_start {
+            r.body_start - point.body_row
         } else {
-            distance = point.body_row - point.body_row.min(r.body_end());
-        }
+            point.body_row - point.body_row.min(r.body_end())
+        };
         if distance < best_distance {
             best_distance = distance;
             best = Some(r);

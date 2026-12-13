@@ -622,12 +622,11 @@ impl RelayServer {
 
     fn upgrade(&mut self, i: u64) -> bool {
         head := &self.conns[i].http.head;
-        mut resp := u8[];
-        if !head.has_token(b"sec-websocket-protocol", net_http::ws_protocol()) && head.has_token(b"sec-websocket-protocol", BROWSER_PROTOCOL.bytes()) {
-            resp = browser_upgrade(head);
+        mut resp := if !head.has_token(b"sec-websocket-protocol", net_http::ws_protocol()) && head.has_token(b"sec-websocket-protocol", BROWSER_PROTOCOL.bytes()) {
+            browser_upgrade(head)
         } else {
-            resp = net_http::accept_ws_upgrade(head) ?? u8[];
-        }
+            net_http::accept_ws_upgrade(head) ?? u8[]
+        };
         if resp.len() == 0 {
             self.reject(i, 400, b"bad websocket upgrade");
             return false;
@@ -1012,12 +1011,11 @@ impl RelayServer {
             if slot.job.provider == .Fcm {
                 self.fcm.adopt(&slot.job);
             }
-            mut resp := u8[];
-            if slot.job.ok {
-                resp = json_response(200, b"OK", f"{{\"ok\":true,\"sent\":true,\"status\":{slot.job.status}}}".bytes());
+            mut resp := if slot.job.ok {
+                json_response(200, b"OK", f"{{\"ok\":true,\"sent\":true,\"status\":{slot.job.status}}}".bytes())
             } else {
-                resp = json_response(502, b"Bad Gateway", f"{{\"ok\":false,\"sent\":false,\"status\":{slot.job.status}}}".bytes());
-            }
+                json_response(502, b"Bad Gateway", f"{{\"ok\":false,\"sent\":false,\"status\":{slot.job.status}}}".bytes())
+            };
             if let Some(i) = self.conn_index(slot.conn_id) {
                 self.conns[i].conn.send(resp[..]);
                 self.conns[i].waiting_push = false;

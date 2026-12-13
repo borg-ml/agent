@@ -851,16 +851,15 @@ pub fn reset_text(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
         return f"now ({when_text})";
     }
     minutes := (at_ms - now_ms) / 60000;
-    mut until := u8[];
-    if minutes < 60 {
-        until = cat(&[&dec(minutes), "m".bytes()]);
+    mut until := if minutes < 60 {
+        cat(&[&dec(minutes), "m".bytes()])
     } else if minutes < 1440 {
-        until = cat(&[&dec(minutes / 60), "h ".bytes(), &dec(minutes % 60), "m".bytes()]);
+        cat(&[&dec(minutes / 60), "h ".bytes(), &dec(minutes % 60), "m".bytes()])
     } else if minutes % 1440 < 60 {
-        until = cat(&[&dec(minutes / 1440), "d".bytes()]);
+        cat(&[&dec(minutes / 1440), "d".bytes()])
     } else {
-        until = cat(&[&dec(minutes / 1440), "d ".bytes(), &dec(minutes % 1440 / 60), "h".bytes()]);
-    }
+        cat(&[&dec(minutes / 1440), "d ".bytes(), &dec(minutes % 1440 / 60), "h".bytes()])
+    };
     f"in {until.text()} ({when_text})"
 }
 

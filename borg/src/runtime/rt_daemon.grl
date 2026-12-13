@@ -7074,12 +7074,11 @@ impl Daemon {
             return (prov_router::Family::Chat, prov_openai::build_chat_request(&wire_req, &croute), prov_auth::Billing::ApiKey, false);
         }
         if let Some(lane) = chat_lane(p.bytes()) {
-            mut key := "".to_string();
-            if p == "mistral" {
-                key = auth.env.get(b"MISTRAL_API_KEY");
+            mut key := if p == "mistral" {
+                auth.env.get(b"MISTRAL_API_KEY")
             } else {
-                key = auth.lane_key(lane_registry(p.bytes()).bytes()).0;
-            }
+                auth.lane_key(lane_registry(p.bytes()).bytes()).0
+            };
             if key.len() == 0 {
                 if p == "mistral-vibe" {
                     return derr(b"mistral-vibe: not connected; sign in or add a Vibe CLI key in Settings > Providers > Mistral Vibe");
