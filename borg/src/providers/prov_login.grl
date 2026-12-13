@@ -459,7 +459,7 @@ fn fetch(
     req := prov_types::HttpRequest {
         method: method.text(),
         url: url.text(),
-        headers: headers,
+        headers,
         body: body.text(),
     };
     mut limits := prov_router::default_limits();

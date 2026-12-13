@@ -47,7 +47,7 @@ pub struct Frame {
 // Header for `f` as borg_aead_seal writes it, at sequence number `seq`.
 pub fn frame_header(f: &Frame, seq: u64) -> borg_proto::FrameHeader {
     return borg_proto::FrameHeader {
-        seq: seq,
+        seq,
         stream_id: f.stream_id,
         payload_len: f.payload.len().wrap_u16(),
         flags: f.flags,
@@ -94,13 +94,13 @@ pub fn unpack_header(b: &[u8]) -> MuxError!borg_proto::FrameHeader {
         seq = seq | (b[8 + i].u64() << (i * 8));
     }
     return borg_proto::FrameHeader {
-        seq: seq,
+        seq,
         stream_id: (b[6].u64() | (b[7].u64() << 8)).wrap_u16(),
         payload_len: payload_len.wrap_u16(),
-        flags: flags,
-        lane: lane,
+        flags,
+        lane,
         kind: b[2],
-        version: version,
+        version,
     };
 }
 

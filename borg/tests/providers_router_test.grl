@@ -167,12 +167,12 @@ fn turn_request(text: &[u8]) -> prov_types::TurnRequest {
     mut content := prov_types::ContentPart[];
     content.push(prov_types::ContentPart::Text(text.text()));
     mut messages := prov_types::Message[];
-    messages.push(prov_types::Message { role: .User, content: content });
+    messages.push(prov_types::Message { role: .User, content });
     prov_types::TurnRequest {
         model: "mock-model".text(),
         system: "You are terse.".text(),
-        messages: messages,
-        tools: tools,
+        messages,
+        tools,
         thinking: prov_types::ThinkingConfig { mode: .Off, effort: "".text(), budget_tokens: 0 },
         max_tokens: 1024,
         cache: .Ephemeral,
@@ -440,8 +440,8 @@ fn mcp_servers() -> prov_acp::McpServerSpec[] {
         prov_acp::McpServerSpec {
             name: "borg_agent".text(),
             command: "/usr/bin/borg".text(),
-            args: args,
-            env: env,
+            args,
+            env,
         }
     );
     out

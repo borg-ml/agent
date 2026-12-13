@@ -505,7 +505,7 @@ impl Hpack {
                 if incremental {
                     self.add(name[..], value[..]);
                 }
-                out.push(net_http::Header { name: name, value: value });
+                out.push(net_http::Header { name, value });
             }
         }
         Some(out)

@@ -64,7 +64,7 @@ fn chr(c: u32) -> tui_term::KeyEvent {
 }
 
 fn mouse(kind: tui_term::MouseKind, x: u16, y: u16) -> tui_term::MouseEvent {
-    return tui_term::MouseEvent { kind: kind, button: .Left, x: x, y: y, mods: 0 };
+    return tui_term::MouseEvent { kind, button: .Left, x, y, mods: 0 };
 }
 
 fn no_emoji(s: &[u8]) -> bool {
@@ -312,7 +312,7 @@ fn model_menu(st: &mut Stats) {
 fn line(text: &[u8]) -> tui_markdown::StyledLine {
     mut spans := tui_markdown::StyledSpan[];
     spans.push(tui_markdown::StyledSpan { text: text.copy(), style: tui_term::PLAIN, link: 0 });
-    return tui_markdown::StyledLine { spans: spans, fill: tui_term::RESET };
+    return tui_markdown::StyledLine { spans, fill: tui_term::RESET };
 }
 
 fn find(st: &mut Stats) {

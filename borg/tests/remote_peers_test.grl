@@ -345,7 +345,7 @@ fn test_browser_auth(t: &mut Tally) {
 // ---- Test 3: two peers through an in-process relay --------------------------------------------
 
 fn inst(id: &str, name: &str, live: bool, attached: u64, activity: u64, exited: u64) -> rt_peers::Instance {
-    return rt_peers::Instance { id: id.to_string(), display_name: name.to_string(), host_id: "".to_string(), cwd: "/work".to_string(), title: f"{name} title", live: live, running: live, local: false, attached_viewers: attached, activity_at_ms: activity, exited_at_ms: exited };
+    return rt_peers::Instance { id: id.to_string(), display_name: name.to_string(), host_id: "".to_string(), cwd: "/work".to_string(), title: f"{name} title", live, running: live, local: false, attached_viewers: attached, activity_at_ms: activity, exited_at_ms: exited };
 }
 
 const IA: string = "0190f000-0000-7000-8000-0000000000a1";

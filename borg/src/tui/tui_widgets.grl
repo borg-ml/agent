@@ -18,7 +18,7 @@ use ffi_media;
 // ---- small text helpers ----
 
 fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
-    tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 }
+    tui_markdown::StyledSpan { text: text.copy(), style, link: 0 }
 }
 
 fn copy_line(l: &tui_markdown::StyledLine) -> tui_markdown::StyledLine {
@@ -26,11 +26,11 @@ fn copy_line(l: &tui_markdown::StyledLine) -> tui_markdown::StyledLine {
     for s in &l.spans {
         spans.push(tui_markdown::StyledSpan { text: s.text.copy(), style: s.style, link: s.link });
     }
-    tui_markdown::StyledLine { spans: spans, fill: l.fill }
+    tui_markdown::StyledLine { spans, fill: l.fill }
 }
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    tui_term::Style { fg: fg, bg: bg, attrs: attrs }
+    tui_term::Style { fg, bg, attrs }
 }
 
 fn dec(n: u64) -> u8[] {
@@ -2416,7 +2416,7 @@ pub fn dictation_button(lay: Layout) -> tui_term::Rect? {
         return None;
     }
     y := if lay.launch { lay.composer_y } else { lay.composer_y + 1 };
-    Some(tui_term::Rect { x: lay.composer_x + lay.composer_w - DICTATION_COLS, y: y, w: DICTATION_COLS, h: 1 })
+    Some(tui_term::Rect { x: lay.composer_x + lay.composer_w - DICTATION_COLS, y, w: DICTATION_COLS, h: 1 })
 }
 
 // ---- transcript ----
@@ -3099,7 +3099,7 @@ fn plan_tooltip_row_for(step: &PlanEntry) -> tui_chrome::StyledTooltipRow {
         attrs = tui_term::ATTR_BOLD;
     }
     line.append(&step.text);
-    tui_chrome::StyledTooltipRow { text: line, fg: fg, attrs: attrs }
+    tui_chrome::StyledTooltipRow { text: line, fg, attrs }
 }
 
 fn plan_tooltip_rows(m: &Model) -> tui_chrome::StyledTooltipRow[] {
@@ -3269,7 +3269,7 @@ fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_stat
         y := tr.y + r.u16();
         line := &cl.lines[li];
         start := cl.starts[li];
-        shown.push(tui_select::ColRange { start: start, end: start + line.len() });
+        shown.push(tui_select::ColRange { start, end: start + line.len() });
         // Split the visual line at paste/image tokens.
         mut x := tr.x;
         mut off: u64 = 0;
@@ -3514,7 +3514,7 @@ fn launch_button(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::Tu
     w := tui_term::text_width(label).min(grid.cols().u64()).u16();
     style := if is_hovered(s, kind) { st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD) } else { tui_term::fg(tui_term::GRAY) };
     put(grid, x, 1, x + w, label, style);
-    m.pills.push(tui_chrome::PillHit { x: x, y: 1, w: w, h: 1, kind: kind, tooltip: tui_chrome::pill_tooltip(kind, &tui_chrome::StatusInput::new()) });
+    m.pills.push(tui_chrome::PillHit { x, y: 1, w, h: 1, kind, tooltip: tui_chrome::pill_tooltip(kind, &tui_chrome::StatusInput::new()) });
 }
 
 // The OG launch screen: Resume and Settings at the top, the hero (logo, `agent`, channel and
@@ -3615,8 +3615,8 @@ fn draw_launch_controls(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_st
     max_x := x + w;
     bx := put_spans(grid, ax, y, max_x, &a);
     end := put_spans(grid, bx, y, max_x, &b);
-    s.viewport.push_hit(tui_term::Rect { x: ax, y: y, w: bx - ax, h: 1 }, .Hint(0));
-    s.viewport.push_hit(tui_term::Rect { x: bx + 3, y: y, w: sub(end.u64(), bx.u64() + 3).u16(), h: 1 }, .Hint(1));
+    s.viewport.push_hit(tui_term::Rect { x: ax, y, w: bx - ax, h: 1 }, .Hint(0));
+    s.viewport.push_hit(tui_term::Rect { x: bx + 3, y, w: sub(end.u64(), bx.u64() + 3).u16(), h: 1 }, .Hint(1));
 }
 
 // ---- overlays ----
@@ -3694,7 +3694,7 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
         hx = grid.put_text(hx, y, max_x, " approve", word);
     }
     if hx > b0_x {
-        s.viewport.push_hit(tui_term::Rect { x: b0_x, y: y, w: hx - b0_x, h: 1 }, .ApprovalBtn(0));
+        s.viewport.push_hit(tui_term::Rect { x: b0_x, y, w: hx - b0_x, h: 1 }, .ApprovalBtn(0));
     }
     hx = grid.put_text(hx, y, max_x, " · ", word);
     b1_x := hx;
@@ -3705,7 +3705,7 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
         hx = grid.put_text(hx, y, max_x, " this session", word);
     }
     if hx > b1_x {
-        s.viewport.push_hit(tui_term::Rect { x: b1_x, y: y, w: hx - b1_x, h: 1 }, .ApprovalBtn(1));
+        s.viewport.push_hit(tui_term::Rect { x: b1_x, y, w: hx - b1_x, h: 1 }, .ApprovalBtn(1));
     }
     hx = grid.put_text(hx, y, max_x, " · ", word);
     b2_x := hx;
@@ -3716,7 +3716,7 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
         hx = grid.put_text(hx, y, max_x, " deny", word);
     }
     if hx > b2_x {
-        s.viewport.push_hit(tui_term::Rect { x: b2_x, y: y, w: hx - b2_x, h: 1 }, .ApprovalBtn(2));
+        s.viewport.push_hit(tui_term::Rect { x: b2_x, y, w: hx - b2_x, h: 1 }, .ApprovalBtn(2));
     }
 }
 
@@ -4345,7 +4345,7 @@ fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model, s: &mut 
         x := grid.put_text(r.x + 1, y, r.x + r.w - 1, if sel { " › " } else { "   " }, st(tui_term::BORG_ORANGE, bg, 0));
         grid.put_text(x, y, r.x + r.w - 1, &rows[idx], st(if sel || is_hov { tui_term::WHITE } else { tui_term::GRAY }, bg, 0));
         if idx < opt_count {
-            s.viewport.push_hit(tui_term::Rect { x: r.x + 1, y: y, w: r.w - 2, h: 1 }, .DictationRow(idx.u32()));
+            s.viewport.push_hit(tui_term::Rect { x: r.x + 1, y, w: r.w - 2, h: 1 }, .DictationRow(idx.u32()));
         }
     }
 }

@@ -145,8 +145,8 @@ pub fn build_responses_request(
     body := build_responses_body(req, route);
     prov_types::HttpRequest {
         method: "POST".text(),
-        url: url,
-        headers: headers,
+        url,
+        headers,
         body: json::to_text(&body),
     }
 }
@@ -350,7 +350,7 @@ pub fn build_responses_compact_request(
     prov_types::HttpRequest {
         method: "POST".text(),
         url: "https://api.openai.com/v1/responses/compact".text(),
-        headers: headers,
+        headers,
         body: json::to_text(&body.value()),
     }
 }
@@ -559,7 +559,7 @@ impl ResponsesStream {
                     self.calls[i].arguments.append(&delta);
                     out.push(
                         .ToolCallArgsDelta(
-                            prov_types::ToolArgs { index: self.calls[i].output_index, delta: delta }
+                            prov_types::ToolArgs { index: self.calls[i].output_index, delta }
                         )
                     );
                 }
@@ -639,7 +639,7 @@ impl ResponsesStream {
         arguments.append(&prov_types::text_of(item, "arguments"));
         out.push(
             .ToolCallStart(
-                prov_types::ToolStart { index: index, id: call_id.text(), name: name.text() }
+                prov_types::ToolStart { index, id: call_id.text(), name: name.text() }
             )
         );
         self
@@ -682,7 +682,7 @@ impl ResponsesStream {
                 out.push(
                     .ThinkingBlockDone(
                         prov_types::ThinkingBlock {
-                            id: id,
+                            id,
                             text: summary,
                             signature: "".text(),
                             encrypted_content: encrypted,
@@ -765,9 +765,9 @@ impl ResponsesStream {
         out.push(
             .ToolCallDone(
                 prov_types::ToolCall {
-                    index: index,
+                    index,
                     id: call_id,
-                    name: name,
+                    name,
                     arguments: json::to_text(&args),
                 }
             )
@@ -1001,7 +1001,7 @@ pub fn build_chat_request(
     prov_types::HttpRequest {
         method: "POST".text(),
         url: chat_url(&base),
-        headers: headers,
+        headers,
         body: json::to_text(&body),
     }
 }
@@ -1558,7 +1558,7 @@ impl ChatStream {
         self.calls[slot].arguments.append(&args);
         if self.calls[slot].started {
             if args.len() > 0 {
-                out.push(.ToolCallArgsDelta(prov_types::ToolArgs { index: index, delta: args }));
+                out.push(.ToolCallArgsDelta(prov_types::ToolArgs { index, delta: args }));
             }
             return;
         }
@@ -1567,7 +1567,7 @@ impl ChatStream {
             out.push(
                 .ToolCallStart(
                     prov_types::ToolStart {
-                        index: index,
+                        index,
                         id: self.calls[slot].id.text(),
                         name: self.calls[slot].name.text(),
                     }
@@ -1577,7 +1577,7 @@ impl ChatStream {
                 out.push(
                     .ToolCallArgsDelta(
                         prov_types::ToolArgs {
-                            index: index,
+                            index,
                             delta: self.calls[slot].arguments.text(),
                         }
                     )

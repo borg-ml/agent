@@ -988,8 +988,8 @@ impl CodeWorker {
                 cwd = field_str(exec_args, b"workdir");
             }
             req := tool_builtins::ExecRequest {
-                cmd: cmd,
-                cwd: cwd,
+                cmd,
+                cwd,
                 timeout_ms: field_u64(exec_args, b"timeout_ms"),
                 max_output_bytes: field_u64(exec_args, b"max_output_bytes"),
             };

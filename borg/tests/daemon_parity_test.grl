@@ -1019,7 +1019,7 @@ fn chmod_exec(path: &str) {
 }
 
 fn login(name: &str, active: bool, headroom: i64, expires_ms: u64, used_s: u64) -> rt_daemon::LoginView {
-    rt_daemon::LoginView { name: name.to_string(), active: active, headroom: headroom, expires_ms: expires_ms, used_s: used_s }
+    rt_daemon::LoginView { name: name.to_string(), active, headroom, expires_ms, used_s }
 }
 
 // Automatic switching between subscription logins picks the login whose quota it should spend.

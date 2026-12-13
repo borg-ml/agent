@@ -852,7 +852,7 @@ impl JsonObject {
         JsonObject { members: json::Member[] }
     }
     pub fn set(&mut self, key: &[u8], value: json::Value) {
-        self.members.push(json::Member { key: key.text(), value: value });
+        self.members.push(json::Member { key: key.text(), value });
     }
     pub fn str(&mut self, key: &[u8], value: &[u8]) {
         self.set(key, jstr(value));

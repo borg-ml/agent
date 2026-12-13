@@ -101,7 +101,7 @@ fn click(s: &mut tui_settings::SettingsScreen, index: u32?, now_ms: u64) -> tui_
         },
         None => {}
     }
-    ev := tui_term::MouseEvent { kind: .Down, button: .Left, x: x, y: y, mods: 0 };
+    ev := tui_term::MouseEvent { kind: .Down, button: .Left, x, y, mods: 0 };
     return s.handle_mouse(&ev, index, now_ms);
 }
 
@@ -149,11 +149,11 @@ fn account(kind: tui_settings::AccountKind, name: &str, active: bool, used: u64)
         windows.push(window("5-hour", used));
     }
     return tui_settings::AccountView {
-        kind: kind,
+        kind,
         name: name.bytes().copy(),
-        active: active,
+        active,
         usage: kind == .Subscription,
-        windows: windows,
+        windows,
         usage_detail: u8[],
         banked_count: 0,
         banked: tui_settings::BankedReset[],

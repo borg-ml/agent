@@ -373,7 +373,7 @@ fn env_or(name: &[u8]) -> u8[] {
 // ---- JSON helpers -----------------------------------------------------------------------------
 
 pub fn jm(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 pub fn jobj(members: json::Member[]) -> json::Value {
@@ -2516,7 +2516,7 @@ fn clone_http_request(src: &prov_types::HttpRequest) -> prov_types::HttpRequest 
     prov_types::HttpRequest {
         method: src.method.bytes().text(),
         url: src.url.bytes().text(),
-        headers: headers,
+        headers,
         body: src.body.bytes().text()
     }
 }
@@ -4319,7 +4319,7 @@ impl Daemon {
             self.awake_retry_ms = mono_ms() + 600000;
             return;
         }
-        spec := tool_cua::SpawnSpec { argv: argv, env: string[], cwd: "".to_string(), stdin_pipe: false, stdout_pipe: false, die_with_parent: true };
+        spec := tool_cua::SpawnSpec { argv, env: string[], cwd: "".to_string(), stdin_pipe: false, stdout_pipe: false, die_with_parent: true };
         match tool_cua::spawn_process(&spec) {
             e: tool_cua::CuaError => { self.awake_retry_ms = mono_ms() + 60000; },
             proc: ffi_sys::BorgProc => {
@@ -4828,7 +4828,7 @@ impl Daemon {
         if thinking {
             self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: next, collapsed: false, duration_ms: None });
         } else {
-            self.sessions[si].blocks[bi].block = Block::Markdown(borg_types::MarkdownBlock { text: next, meta: meta });
+            self.sessions[si].blocks[bi].block = Block::Markdown(borg_types::MarkdownBlock { text: next, meta });
         }
         seq := self.next_seq(si);
         self.sessions[si].blocks[bi].last_seq = seq;
@@ -5278,7 +5278,7 @@ impl Daemon {
                 self.mark_disk_full(Some(si));
                 for seen in &self.mem_cmds {
                     if seen == key {
-                        return Some(rt_durable::CommandReply { seq: Seq(self.mem_cmd_seq), duplicate: true, status: status, reply: u8[] });
+                        return Some(rt_durable::CommandReply { seq: Seq(self.mem_cmd_seq), duplicate: true, status, reply: u8[] });
                     }
                 }
                 if self.mem_cmds.len() >= 4096 {
@@ -5286,7 +5286,7 @@ impl Daemon {
                 }
                 self.mem_cmds.push(key.bytes().text());
                 self.mem_cmd_seq += 1;
-                return Some(rt_durable::CommandReply { seq: Seq(self.mem_cmd_seq), duplicate: false, status: status, reply: u8[] });
+                return Some(rt_durable::CommandReply { seq: Seq(self.mem_cmd_seq), duplicate: false, status, reply: u8[] });
             }
         }
     }
@@ -5592,7 +5592,7 @@ impl Daemon {
                     }
                 }
                 status := rt_subagents::PlanStatus::parse(plan_status_name(it.status().u16()).bytes()) ?? rt_subagents::PlanStatus::Pending;
-                items.push(rt_subagents::PlanItemInput { id: id, content: it.content_bytes().text(), status: status });
+                items.push(rt_subagents::PlanItemInput { id, content: it.content_bytes().text(), status });
             }
         }
         si := match self.find_session(&raw) {
@@ -6482,7 +6482,7 @@ impl Daemon {
             self.collect_blob_parts(si, id, blobs, emit_blocks, &mut parts, &mut acp_images);
         }
         self.append_volatile_if_changed(si, &mut parts);
-        self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
+        self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
         if self.is_acp(si) {
             acp_used := self.effective_context_tokens(si);
@@ -6618,7 +6618,7 @@ impl Daemon {
                     },
                     .ToolUse(u) => {
                         input := prov_types::parse_json(u.args_json.bytes()) ?? jobj(json::Member[]);
-                        parts.push(prov_types::ContentPart::ToolUse(prov_types::ToolUsePart { id: u.call_id.bytes().text(), name: u.tool_name.bytes().text(), input: input }));
+                        parts.push(prov_types::ContentPart::ToolUse(prov_types::ToolUsePart { id: u.call_id.bytes().text(), name: u.tool_name.bytes().text(), input }));
                     },
                     .ToolOutput(o) => {
                         parts.push(prov_types::ContentPart::ToolResult(prov_types::ToolResultPart { tool_use_id: o.call_id.bytes().text(), content: o.content.bytes().text(), is_error: o.is_error }));
@@ -6648,7 +6648,7 @@ impl Daemon {
                     out[n - 1].content.push(part);
                 }
             } else {
-                out.push(prov_types::Message { role: role, content: parts });
+                out.push(prov_types::Message { role, content: parts });
             }
         }
         out
@@ -6881,7 +6881,7 @@ impl Daemon {
             model: self.sessions[si].model.bytes().text(),
             system: sys,
             messages: out_msgs,
-            tools: tools,
+            tools,
             thinking: prov_router::thinking_for(&self.provider_id(si), &self.sessions[si].model, &self.turn_effort(si)),
             // 0 = the model's own output limit.
             max_tokens: 0,
@@ -7922,7 +7922,7 @@ impl Daemon {
                 mut parts := rt_context::ContextPart[];
                 mut unused_acp := prov_types::ContentPart[];
                 _ := self.admit_queued_list(si, turn, &mut steered, &mut parts, &mut unused_acp);
-                self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
+                self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             } else {
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
@@ -8194,7 +8194,7 @@ impl Daemon {
                 self.note_visible_text(si, t.bytes());
                 if self.sessions[si].turn.text_block == 0 {
                     meta := self.assistant_meta(si);
-                    id := self.block_open(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: t.bytes().text(), meta: meta }));
+                    id := self.block_open(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: t.bytes().text(), meta }));
                     self.sessions[si].turn.text_block = id;
                 } else {
                     id := self.sessions[si].turn.text_block;
@@ -8360,7 +8360,7 @@ impl Daemon {
             _ => {}
         }
         dur := (mono_ms() - self.sessions[si].turn.thinking_ms).min(4294967295).wrap_u32();
-        self.block_replace(si, id, Block::Thinking(borg_types::ThinkingBlock { text: text, collapsed: true, duration_ms: Some(dur) }));
+        self.block_replace(si, id, Block::Thinking(borg_types::ThinkingBlock { text, collapsed: true, duration_ms: Some(dur) }));
         self.block_commit(si, id);
     }
 
@@ -8473,7 +8473,7 @@ impl Daemon {
             }
         }
         if parts.len() > 0 {
-            self.record(si, rt_context::ContextMessage { role: .Assistant, parts: parts, seq: 0 });
+            self.record(si, rt_context::ContextMessage { role: .Assistant, parts, seq: 0 });
         }
         self.sessions[si].turn.text = "".to_string();
         self.sessions[si].turn.step_text = "".to_string();
@@ -8510,7 +8510,7 @@ impl Daemon {
             mut parts := rt_context::ContextPart[];
             mut acp_images := prov_types::ContentPart[];
             (combined, _) := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
-            self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
+            self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
             self.sessions[si].turn.saw_done = false;
             self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             if self.is_acp(si) {
@@ -9675,7 +9675,7 @@ impl Daemon {
         }
         mut unused_acp := prov_types::ContentPart[];
         _ := self.admit_queued_list(si, turn, &mut batch, &mut parts, &mut unused_acp);
-        self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
+        self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
         self.broadcast_pending_update(si);
         self.open_stream(si);
@@ -9703,7 +9703,7 @@ impl Daemon {
                 parts.push(rt_context::ContextPart::Text(persistent));
             }
             self.append_volatile_if_changed(si, &mut parts);
-            self.record(si, rt_context::ContextMessage { role: .ToolResult, parts: parts, seq: 0 });
+            self.record(si, rt_context::ContextMessage { role: .ToolResult, parts, seq: 0 });
         }
     }
 
@@ -9746,7 +9746,7 @@ impl Daemon {
                 mut parts := rt_context::ContextPart[];
                 mut unused_acp := prov_types::ContentPart[];
                 _ := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut unused_acp);
-                self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
+                self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
                 steered = true;
             }
             bg_notes := self.drain_bg_notes(si);
@@ -9813,7 +9813,7 @@ impl Daemon {
             }
         }
         meta := self.assistant_meta(si);
-        self.commit_new(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta: meta }));
+        self.commit_new(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta }));
     }
 
     // Dispatches an approved turn tool: `exec` and `python` run non-blockingly so incoming user
@@ -10926,7 +10926,7 @@ impl Daemon {
             paths.push(resolve_path(&cwd, path.bytes()).text());
         }
         consequential := !is_coordination_tool(name.bytes()) && (name != "computer_use") && tool_registry::is_consequential_name(name.bytes());
-        call := tool_registry::ToolCall { tool: name.bytes().text(), effect: effect, paths: paths, consequential: consequential };
+        call := tool_registry::ToolCall { tool: name.bytes().text(), effect, paths, consequential };
         match policy.evaluate(&call) {
             .Allow => {
                 return Gate::Allow;
@@ -11420,7 +11420,7 @@ impl Daemon {
         } else if op == b"clipboard_get" {
             gate_op = "observe".to_string();
         }
-        tool_registry::CuaTarget { op: gate_op, private_display: true, resolvable: resolvable, element_name: name, element_role: "".to_string(), keys: keys }
+        tool_registry::CuaTarget { op: gate_op, private_display: true, resolvable, element_name: name, element_role: "".to_string(), keys }
     }
 
     fn computer_use(&mut self, call_id: &[u8], args: &json::Value, conf: tool_cua::Confirmation?) -> (bool, string) {
@@ -12984,7 +12984,7 @@ impl Daemon {
         self.bus.join(csid);
         mut targets := SessionId[];
         targets.push(csid);
-        self.watchers.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: sid, label: path.bytes().text(), targets: targets, aggregate: .Any }) ?? rt_subagents::new_watch_id();
+        self.watchers.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: sid, label: path.bytes().text(), targets, aggregate: .Any }) ?? rt_subagents::new_watch_id();
         self.tree_delta(ci);
         body := if is_scout {
             f"You are a scout subagent (read-only bounded exploration). Inspect the codebase and report back concisely with exact file paths, line numbers, and evidence. Do not edit project files, do not run destructive commands, and do not delegate or spawn further subagents.\n\n{prompt.text()}"
@@ -13240,7 +13240,7 @@ impl Daemon {
             for it in &p.items {
                 items.push(rt_subagents::PlanItemInput { id: Some(it.id), content: it.content.to_string(), status: it.status });
             }
-            items.push(rt_subagents::PlanItemInput { id: None, content: content, status: .Pending });
+            items.push(rt_subagents::PlanItemInput { id: None, content, status: .Pending });
             match self.goals.update_plan(&sid, &items, Some(p.revision)) {
                 snap: rt_subagents::PlanSnapshot => {
                     self.plan_notice(si, &snap);
@@ -13801,7 +13801,7 @@ impl Daemon {
                         if content.bytes().trim().len() == 0 {
                             return derr(b"each plan item needs its text in `content`");
                         }
-                        items.push(rt_subagents::PlanItemInput { id: id, content: content, status: status });
+                        items.push(rt_subagents::PlanItemInput { id, content, status });
                     }
                 }
             }
@@ -13945,7 +13945,7 @@ impl Daemon {
                 }
             }
             if cua {
-                conf = Some(tool_cua::Confirmation { mac: mac, approved_ms: now, ttl_ms: APPROVAL_TTL_MS.i64() });
+                conf = Some(tool_cua::Confirmation { mac, approved_ms: now, ttl_ms: APPROVAL_TTL_MS.i64() });
             }
         }
         r := match self.commit_cmd(si, cmd, kind_u(.ApproveAction), aid, 0) {
@@ -14905,7 +14905,7 @@ impl Daemon {
                         mut parts := rt_context::ContextPart[];
                         mut acp_images := prov_types::ContentPart[];
                         (combined, _) := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
-                        self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
+                        self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
                         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
                         match self.acp_prompt_with_images(si, combined.bytes(), &acp_images) {
                             e: DaemonError => {
@@ -16467,7 +16467,7 @@ impl Daemon {
             for a in &s.allowed_tools {
                 allowed.push(a.bytes().text());
             }
-            specs.push(tool_mcp::McpServerSpec { name: s.name.bytes().text(), enabled: s.enabled, command: s.command.bytes().text(), args: args, env_keys: keys, env_vals: vals, allowed_tools: allowed, config_error: s.config_error.bytes().text() });
+            specs.push(tool_mcp::McpServerSpec { name: s.name.bytes().text(), enabled: s.enabled, command: s.command.bytes().text(), args, env_keys: keys, env_vals: vals, allowed_tools: allowed, config_error: s.config_error.bytes().text() });
         }
         self.mcp.reconfigure(specs);
         self.mcp_tools = self.mcp.tool_schemas(mono_ms());
@@ -17937,7 +17937,7 @@ impl Daemon {
         Some(prov_types::HttpRequest {
             method: base.method.bytes().text(),
             url: base.url.bytes().text(),
-            headers: headers,
+            headers,
             body: raw.text()
         })
     }
@@ -18576,7 +18576,7 @@ impl Daemon {
             if let Some(e) = params.get(b"enabled") {
                 enabled = e.as_bool() ?? true;
             }
-            s := borg_config::McpServerConfig { name: name.bytes().text(), transport: transport, enabled: enabled, command: command, args: jget_strs(params, b"args"), env: json_pairs(params.get(b"env")), url: url, headers: json_pairs(params.get(b"headers")), timeout_ms: jget_u64(params, b"timeout_ms", 0), allowed_tools: jget_strs(params, b"allowed_tools"), config_error: "".to_string() };
+            s := borg_config::McpServerConfig { name: name.bytes().text(), transport, enabled, command, args: jget_strs(params, b"args"), env: json_pairs(params.get(b"env")), url, headers: json_pairs(params.get(b"headers")), timeout_ms: jget_u64(params, b"timeout_ms", 0), allowed_tools: jget_strs(params, b"allowed_tools"), config_error: "".to_string() };
             self.edit_user_config(&string["mcp".to_string(), name.bytes().text()], Some(borg_config::mcp_server_toml(&s)))?;
             self.load_mcp();
             self.rebuild_prefix();
@@ -19135,7 +19135,7 @@ fn clone_custom(cp: &borg_config::CustomProvider) -> borg_config::CustomProvider
     for m in &cp.models {
         models.push(borg_config::CustomModel { id: m.id.bytes().text(), name: m.name.bytes().text(), context_window: m.context_window, max_output: m.max_output, thinking: m.thinking });
     }
-    borg_config::CustomProvider { id: cp.id.bytes().text(), name: cp.name.bytes().text(), base_url: cp.base_url.bytes().text(), api_format: cp.api_format.bytes().text(), keys: copy_strings(&cp.keys), active_key: cp.active_key.bytes().text(), models: models }
+    borg_config::CustomProvider { id: cp.id.bytes().text(), name: cp.name.bytes().text(), base_url: cp.base_url.bytes().text(), api_format: cp.api_format.bytes().text(), keys: copy_strings(&cp.keys), active_key: cp.active_key.bytes().text(), models }
 }
 
 fn parse_digits(s: &[u8], off: u64, n: u64) -> i64? {
@@ -19779,7 +19779,7 @@ fn mcp_json_server(name: &string, s: &json::Value) -> borg_config::McpServerConf
     if (transport == "stdio") && (command.len() == 0) {
         error = f".borg/mcp.json: {name}.command is required";
     }
-    borg_config::McpServerConfig { name: name.bytes().text(), transport: transport, enabled: enabled, command: command, args: jget_strs(s, b"args"), env: json_pairs(s.get(b"env")), url: url, headers: json_pairs(s.get(b"headers")), timeout_ms: jget_u64(s, b"timeout_ms", 0), allowed_tools: jget_strs(s, b"allowed_tools"), config_error: error }
+    borg_config::McpServerConfig { name: name.bytes().text(), transport, enabled, command, args: jget_strs(s, b"args"), env: json_pairs(s.get(b"env")), url, headers: json_pairs(s.get(b"headers")), timeout_ms: jget_u64(s, b"timeout_ms", 0), allowed_tools: jget_strs(s, b"allowed_tools"), config_error: error }
 }
 
 fn drain_outq(p: &mut Peer) {
@@ -19825,8 +19825,8 @@ fn make_tool_card(call_id: &[u8], tool_name: &[u8], status: u16, summary: &[u8],
         summary: trunc_text(summary, 1000).text(),
         input_preview: trunc_text(input_preview, 8192).text(),
         output_preview: trunc_text(output_preview, 16384).text(),
-        exit_code: exit_code,
-        duration_ms: duration_ms
+        exit_code,
+        duration_ms
     })
 }
 

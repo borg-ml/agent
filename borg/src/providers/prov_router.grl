@@ -1717,7 +1717,7 @@ pub fn anthropic_route(cred: &prov_auth::Credential) -> prov_auth::AuthError!pro
     }
     prov_anthropic::Route {
         refusal_fallback: false,
-        auth: auth,
+        auth,
         base_url: "".text(),
         betas: string[],
         parent_agent_id: "".text(),
@@ -1756,7 +1756,7 @@ fn thinking(
     effort: &[u8],
     budget: u64
 ) -> prov_types::ThinkingConfig {
-    prov_types::ThinkingConfig { mode: mode, effort: effort.text(), budget_tokens: budget }
+    prov_types::ThinkingConfig { mode, effort: effort.text(), budget_tokens: budget }
 }
 
 // The thinking a turn on `provider`/`model` sends for the session's `effort` ("" = the provider's
@@ -1849,7 +1849,7 @@ pub fn ensure_claude_account_uuid(
     req := prov_types::HttpRequest {
         method: "GET".text(),
         url: rebase_url(claude_profile_url().bytes(), base),
-        headers: headers,
+        headers,
         body: "".text(),
     };
     limits := refresh_limits();
@@ -1901,7 +1901,7 @@ fn post_token(url: &[u8], body: &[u8], user_agent: &[u8], limits: &Limits) -> Ne
     req := prov_types::HttpRequest {
         method: "POST".text(),
         url: url.text(),
-        headers: headers,
+        headers,
         body: body.text(),
     };
     mut conn := send(&req, limits)?;
@@ -2152,7 +2152,7 @@ fn spawn_with(argv: &string[], cwd: &[u8], envp: &u8[][], stderr_mode: u32) -> N
             flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
             stdin_mode: ffi_sys::BORG_STDIO_PIPE,
             stdout_mode: ffi_sys::BORG_STDIO_PIPE,
-            stderr_mode: stderr_mode,
+            stderr_mode,
             rlimit_as_bytes: 0,
             rlimit_nofile: 0,
         };
@@ -2715,7 +2715,7 @@ fn fetch_search(
     http := prov_types::HttpRequest {
         method: sr.method.text(),
         url: rebase_url(&sr.url, base),
-        headers: headers,
+        headers,
         body: sr.body ?? "".text(),
     };
     mut bounded := limits.*;

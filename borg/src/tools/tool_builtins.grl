@@ -161,7 +161,7 @@ fn gate(
 ) -> ToolError!() {
     call := tool_registry::ToolCall {
         tool: tool.text(),
-        effect: effect,
+        effect,
         paths: [path.text()],
         consequential: false,
     };
@@ -920,7 +920,7 @@ pub fn spawn(argv: &string[], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys
             envp: CPtr::null(),
             cwd: cwd_ptr,
             flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
-            stdin_mode: stdin_mode,
+            stdin_mode,
             stdout_mode: ffi_sys::BORG_STDIO_PIPE,
             stderr_mode: ffi_sys::BORG_STDIO_PIPE,
             rlimit_as_bytes: 0,

@@ -545,7 +545,7 @@ impl Hl {
         if text.len() == 0 {
             return;
         }
-        st := tui_term::Style { fg: fg, bg: self.bg, attrs: attrs };
+        st := tui_term::Style { fg, bg: self.bg, attrs };
         n := self.out.len();
         if (n > 0) && (self.out[n - 1].style == st) {
             self.out[n - 1].text.append(text);
@@ -1163,12 +1163,12 @@ pub fn render_diff(src: &[u8], width: u64, out: &mut StyledLine[]) {
         mut new_col := spaces(w);
         if l[0] == b'+' {
             bg = tui_term::DIFF_ADDED_BG;
-            marker = span("+", tui_term::Style { fg: tui_term::LIGHT_GREEN, bg: bg, attrs: tui_term::ATTR_BOLD });
+            marker = span("+", tui_term::Style { fg: tui_term::LIGHT_GREEN, bg, attrs: tui_term::ATTR_BOLD });
             new_col = pad_num(new, w);
             new += 1;
         } else if l[0] == b'-' {
             bg = tui_term::DIFF_REMOVED_BG;
-            marker = span("−", tui_term::Style { fg: tui_term::LIGHT_RED, bg: bg, attrs: tui_term::ATTR_BOLD });
+            marker = span("−", tui_term::Style { fg: tui_term::LIGHT_RED, bg, attrs: tui_term::ATTR_BOLD });
             old_col = pad_num(old, w);
             old += 1;
         } else {
@@ -1177,7 +1177,7 @@ pub fn render_diff(src: &[u8], width: u64, out: &mut StyledLine[]) {
             old += 1;
             new += 1;
         }
-        row_muted := tui_term::Style { fg: tui_term::DARK_GRAY, bg: bg, attrs: 0 };
+        row_muted := tui_term::Style { fg: tui_term::DARK_GRAY, bg, attrs: 0 };
         mut first := StyledSpan[];
         mut cont := StyledSpan[];
         if has_hunks {
@@ -1195,7 +1195,7 @@ pub fn render_diff(src: &[u8], width: u64, out: &mut StyledLine[]) {
         cont.push(span("┊ ", row_muted));
         mut content := StyledSpan[];
         if lang == .Plain {
-            content.push(span(l[1..l.len()], tui_term::Style { fg: tui_term::GRAY, bg: bg, attrs: 0 }));
+            content.push(span(l[1..l.len()], tui_term::Style { fg: tui_term::GRAY, bg, attrs: 0 }));
         } else {
             content = highlight_line(l[1..l.len()], lang, bg, &mut in_block);
         }
@@ -1451,7 +1451,7 @@ fn highlighted_source_spans(text: &[u8], lang: Lang, in_block: &mut bool, bg: tu
     mut remaining := width;
     mut pieces := StyledSpan[];
     if lang == .Plain {
-        pieces.push(span(text, tui_term::Style { fg: fallback, bg: bg, attrs: 0 }));
+        pieces.push(span(text, tui_term::Style { fg: fallback, bg, attrs: 0 }));
     } else {
         pieces = highlight_line(text, lang, bg, in_block);
     }
@@ -1464,7 +1464,7 @@ fn highlighted_source_spans(text: &[u8], lang: Lang, in_block: &mut bool, bg: tu
         out.push(StyledSpan { text: t, style: p.style, link: 0 });
     }
     if remaining > 0 {
-        out.push(span(&spaces(remaining), tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 }));
+        out.push(span(&spaces(remaining), tui_term::Style { fg: tui_term::RESET, bg, attrs: 0 }));
     }
     out
 }
@@ -1638,11 +1638,11 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, compact: bool, out: &m
             prefix.push(b' ');
         }
         gutter_w := tui_term::text_width(&prefix);
-        gutter := StyledSpan[span(&prefix, tui_term::Style { fg: marker_color, bg: bg, attrs: tui_term::ATTR_BOLD })];
-        cont_spans := StyledSpan[span(&cont, tui_term::Style { fg: tui_term::DARK_GRAY, bg: bg, attrs: 0 })];
+        gutter := StyledSpan[span(&prefix, tui_term::Style { fg: marker_color, bg, attrs: tui_term::ATTR_BOLD })];
+        cont_spans := StyledSpan[span(&cont, tui_term::Style { fg: tui_term::DARK_GRAY, bg, attrs: 0 })];
         mut content := StyledSpan[];
         if lang == .Plain {
-            content.push(span(text, tui_term::Style { fg: tui_term::GRAY, bg: bg, attrs: 0 }));
+            content.push(span(text, tui_term::Style { fg: tui_term::GRAY, bg, attrs: 0 }));
         } else {
             content = highlight_line(text, lang, bg, &mut in_block);
         }
@@ -1684,7 +1684,7 @@ fn split_pane(n: u64, marker: &[u8], text: &[u8], removed: bool, c: &mut SplitCt
     prefix.append(marker);
     prefix.push(b' ');
     content_w := c.pane - c.pane.min(tui_term::text_width(&prefix));
-    spans.push(span(&prefix, tui_term::Style { fg: color, bg: bg, attrs: tui_term::ATTR_BOLD }));
+    spans.push(span(&prefix, tui_term::Style { fg: color, bg, attrs: tui_term::ATTR_BOLD }));
     src_spans := if removed {
         highlighted_source_spans(text, c.lang, &mut c.before_block, bg, tui_term::WHITE, content_w)
     } else {
@@ -2960,7 +2960,7 @@ fn render_blocks(src: &[u8], ctx: &mut Ctx) {
             }
             text := whole[0..end];
             ctx.begin_block();
-            render_paragraph(text.trim_end(), tui_term::Style { fg: accent, bg: ctx.base.bg, attrs: attrs }, &StyledSpan[], &StyledSpan[], ctx);
+            render_paragraph(text.trim_end(), tui_term::Style { fg: accent, bg: ctx.base.bg, attrs }, &StyledSpan[], &StyledSpan[], ctx);
             i += 1;
             continue;
         }

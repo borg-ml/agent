@@ -13,11 +13,11 @@ use tui_markdown;
 // ---- small helpers ----
 
 fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
-    tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 }
+    tui_markdown::StyledSpan { text: text.copy(), style, link: 0 }
 }
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    tui_term::Style { fg: fg, bg: bg, attrs: attrs }
+    tui_term::Style { fg, bg, attrs }
 }
 
 fn dec(n: u64) -> u8[] {

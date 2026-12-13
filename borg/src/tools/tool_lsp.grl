@@ -31,7 +31,7 @@ pub fn lsp_error(message: &[u8]) -> LspError {
 // ---------- JSON helpers ----------
 
 pub fn jm(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn jobj(members: json::Member[]) -> json::Value {
@@ -1124,7 +1124,7 @@ pub fn workspace_report_project(report: &json::Value, borg_home: &[u8]) -> LspEr
 const PATH_PROPERTY: string = "\"path\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Session-relative or absolute source path; trusted sessions may target another local project.\"}";
 
 fn schema(name: &str, description: &str, input_schema_json: string) -> rt_context::ToolSchema {
-    rt_context::ToolSchema { name: name.to_string(), description: description.to_string(), input_schema_json: input_schema_json }
+    rt_context::ToolSchema { name: name.to_string(), description: description.to_string(), input_schema_json }
 }
 
 pub fn is_lsp_tool(name: &[u8]) -> bool {

@@ -593,8 +593,8 @@ pub fn build_request_with_compaction(
     }
     prov_types::HttpRequest {
         method: "POST".text(),
-        url: url,
-        headers: headers,
+        url,
+        headers,
         body: raw.text(),
     }
 }
@@ -1356,7 +1356,7 @@ impl Stream {
             if let Some(v) = block.get("to") {
                 to = prov_types::text_of(v, "model");
             }
-            out.push(.Fallback(prov_types::FallbackPart { from: from, to: to }));
+            out.push(.Fallback(prov_types::FallbackPart { from, to }));
         } else if t == "compaction" {
             kind = .Compaction;
             content := prov_types::text_of(block, "content");
@@ -1375,7 +1375,7 @@ impl Stream {
         if kind.u8() == BlockKind::ToolUse.u8() {
             out.push(
                 .ToolCallStart(
-                    prov_types::ToolStart { index: index, id: id.text(), name: name.text() }
+                    prov_types::ToolStart { index, id: id.text(), name: name.text() }
                 )
             );
         }
@@ -1449,7 +1449,7 @@ impl Stream {
                 if part.len() > 0 {
                     self.blocks[index].partial_json.append(&part);
                     out.push(
-                        .ToolCallArgsDelta(prov_types::ToolArgs { index: index, delta: part })
+                        .ToolCallArgsDelta(prov_types::ToolArgs { index, delta: part })
                     );
                 }
             },
@@ -1524,9 +1524,9 @@ impl Stream {
         out.push(
             .ToolCallDone(
                 prov_types::ToolCall {
-                    index: index,
-                    id: id,
-                    name: name,
+                    index,
+                    id,
+                    name,
                     arguments: json::to_text(&input),
                 }
             )

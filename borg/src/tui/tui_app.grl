@@ -396,7 +396,7 @@ fn parse_plan(payload: &[u8]) -> tui_widgets::PlanEntry[] {
         }
         c := l[1];
         status := if (c == 120) || (c == 88) { tui_render::PLAN_COMPLETED } else if c == 126 { tui_render::PLAN_IN_PROGRESS } else if c == 33 { tui_render::PLAN_BLOCKED } else if c == 63 { tui_render::PLAN_AWAITING_REVIEW } else { tui_render::PLAN_PENDING };
-        out.push(tui_widgets::PlanEntry { text: l[3..l.len()].trim().copy(), status: status });
+        out.push(tui_widgets::PlanEntry { text: l[3..l.len()].trim().copy(), status });
     }
     out
 }
@@ -445,7 +445,7 @@ fn parse_plan_items_json(r: &json::Value, out: &mut tui_widgets::PlanEntry[]) ->
     for p in items {
         s := text_of(p, "status");
         status := if s == "completed" { tui_render::PLAN_COMPLETED } else if s == "in_progress" { tui_render::PLAN_IN_PROGRESS } else if s == "blocked" { tui_render::PLAN_BLOCKED } else if s == "awaiting_review" { tui_render::PLAN_AWAITING_REVIEW } else { tui_render::PLAN_PENDING };
-        out.push(tui_widgets::PlanEntry { text: text_of(p, "content"), status: status });
+        out.push(tui_widgets::PlanEntry { text: text_of(p, "content"), status });
     }
     true
 }
@@ -682,7 +682,7 @@ pub struct PendingRpc {
 }
 
 fn jm(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn js(s: &[u8]) -> json::Value {
@@ -909,15 +909,15 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
     }
     banked_count := opt_u64(u, "banked_count") ?? banked.len();
     return tui_settings::AccountView {
-        kind: kind,
+        kind,
         name: text_of(a, "name"),
         active: opt_bool(a, "active") ?? false,
-        usage: usage,
-        windows: windows,
-        usage_detail: usage_detail,
-        banked_count: banked_count,
-        banked: banked,
-        detail: detail
+        usage,
+        windows,
+        usage_detail,
+        banked_count,
+        banked,
+        detail
     };
 }
 
@@ -952,7 +952,7 @@ fn lane_view(l: &json::Value) -> tui_settings::LaneView {
             None => {}
         }
     }
-    tui_settings::LaneView { strategy: strategy_of(l) ?? tui_settings::STRATEGY_DRAIN, accounts: accounts }
+    tui_settings::LaneView { strategy: strategy_of(l) ?? tui_settings::STRATEGY_DRAIN, accounts }
 }
 
 fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
@@ -1002,8 +1002,8 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
         api_key: u8[],
         stored_key: stored,
         headers: object_text(p, "headers"),
-        models: models,
-        logins: logins
+        models,
+        logins
     };
 }
 
@@ -3717,7 +3717,7 @@ impl AppController {
         return tui_select::DraftBundle {
             text: self.state.composer.text.copy(),
             attachments: atts,
-            markers: markers,
+            markers,
             next_image: self.state.composer.next_image,
             next_paste: self.state.composer.next_paste
         };
@@ -6399,11 +6399,11 @@ impl AppController {
             blobs := opt_texts(x, "blobs") ?? u8[][];
             ic := opt_u64(x, "image_count") ?? blobs.len();
             next.push(tui_widgets::PendingPromptRow {
-                id: id,
+                id,
                 text: txt,
                 delivery: if deliv.len() != 0 { deliv } else { "steer".bytes().copy() },
                 image_count: ic,
-                blobs: blobs
+                blobs
             });
         }
         // borgd holds a steer back while it compacts or cannot preempt; a prompt it lists here is
@@ -6696,7 +6696,7 @@ impl AppController {
                                 continue;
                             }
                             out.push(tui_widgets::CatalogModel {
-                                id: id,
+                                id,
                                 provider: prov,
                                 label: text_of(item, "label"),
                                 detail: text_of(item, "detail")
@@ -8283,7 +8283,7 @@ impl AppController {
             }
         }
         if !found {
-            self.model.run_views.push(tui_widgets::RunUi { block_id: bid, expanded: true, scroll: to, follow: follow });
+            self.model.run_views.push(tui_widgets::RunUi { block_id: bid, expanded: true, scroll: to, follow });
         }
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
         true
@@ -11192,7 +11192,7 @@ impl Link {
                 self.fail(now);
                 return;
             }
-            self.conn = net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: fd }));
+            self.conn = net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd }));
             self.has_conn = true;
             self.transport_up = true;
             unsafe {

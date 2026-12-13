@@ -240,7 +240,7 @@ pub struct RenderedTranscript {
 // ---- helpers ----
 
 fn span(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
-    tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 }
+    tui_markdown::StyledSpan { text: text.copy(), style, link: 0 }
 }
 
 fn spaces(n: u64) -> u8[] {
@@ -256,7 +256,7 @@ fn copy_span(s: &tui_markdown::StyledSpan) -> tui_markdown::StyledSpan {
 }
 
 fn line_of(spans: tui_markdown::StyledSpan[]) -> tui_markdown::StyledLine {
-    tui_markdown::StyledLine { spans: spans, fill: tui_term::RESET }
+    tui_markdown::StyledLine { spans, fill: tui_term::RESET }
 }
 
 fn text_meta(entry: u64, line: &tui_markdown::StyledLine) -> LineMeta {
@@ -297,7 +297,7 @@ fn prefix_row(prefix: &tui_markdown::StyledSpan[], line: &tui_markdown::StyledLi
     if m.split_divider_col > 0 {
         m.split_divider_col += w;
     }
-    tui_markdown::StyledLine { spans: spans, fill: line.fill }
+    tui_markdown::StyledLine { spans, fill: line.fill }
 }
 
 fn truncate_cells(value: &[u8], width: u64) -> u8[] {
@@ -869,7 +869,7 @@ fn badge_header(label: &[u8], accent: tui_term::Color, bg: tui_term::Color) -> t
     t.append(label);
     t.push(b' ');
     return tui_markdown::StyledSpan[
-        span("  ", tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 }),
+        span("  ", tui_term::Style { fg: tui_term::RESET, bg, attrs: 0 }),
         span("▌", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 }),
         span(&t, tui_term::Style { fg: badge.text, bg: badge.bg, attrs: tui_term::ATTR_BOLD }),
         span("▐", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 })
@@ -935,7 +935,7 @@ fn render_message(o: &mut Out, idx: u64, entries: &RenderEntry[], end: u64, opts
     o.push(top, pad_meta(idx));
     mut label := e.label.copy();
     mut accent := tui_term::BORG_ORANGE;
-    mut text := tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 };
+    mut text := tui_term::Style { fg: tui_term::RESET, bg, attrs: 0 };
     if user && e.from_agent {
         accent = tui_term::SUBAGENT_PURPLE;
         text.fg = tui_term::SUBAGENT_PURPLE;
@@ -949,7 +949,7 @@ fn render_message(o: &mut Out, idx: u64, entries: &RenderEntry[], end: u64, opts
         label.append("borg");
     }
     mut head := badge_header(&label, accent, bg);
-    dim := tui_term::Style { fg: tui_term::DARK_GRAY, bg: bg, attrs: 0 };
+    dim := tui_term::Style { fg: tui_term::DARK_GRAY, bg, attrs: 0 };
     if e.meta.len() != 0 {
         mut t := spaces(2);
         t.append(&e.meta);
@@ -2518,7 +2518,7 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
             }
             spans.push(c);
         }
-        dst.lines.push(tui_markdown::StyledLine { spans: spans, fill: sl.fill });
+        dst.lines.push(tui_markdown::StyledLine { spans, fill: sl.fill });
         mut m := src.meta[k];
         if m.entry_idx != NO_INDEX {
             m.entry_idx = (m.entry_idx - sp.entry_start) + new_entry_base;

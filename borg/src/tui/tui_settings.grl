@@ -3337,7 +3337,7 @@ impl SettingsScreen {
                     style := if dots.len() == 0 { st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT_HOVER, 0) } else { st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0) };
                     grid.fill(start, y, right - start, 1, style);
                     put(grid, start, y, right, &display, style);
-                    return Some(tui_term::CursorState { x: (start + 1 + tui_term::text_width(&dots).u16()).min(right), y: y, visible: true });
+                    return Some(tui_term::CursorState { x: (start + 1 + tui_term::text_width(&dots).u16()).min(right), y, visible: true });
                 }
                 text := cat(&[value, "  ›".bytes()]);
                 start := (right.max(tui_term::text_width(&text).u16()) - tui_term::text_width(&text).u16()).max(left);
@@ -3384,7 +3384,7 @@ impl SettingsScreen {
         put(grid, field_x, y, right, &text, style);
         self.push_hit(field_x, y, field_w2, .Value(index));
         if editing {
-            return Some(tui_term::CursorState { x: (field_x + 1 + tui_term::text_width(&typed).u16()).min(right), y: y, visible: true });
+            return Some(tui_term::CursorState { x: (field_x + 1 + tui_term::text_width(&typed).u16()).min(right), y, visible: true });
         }
         None
     }
@@ -3448,7 +3448,7 @@ fn is_remove_active(id: SettingId) -> bool {
 }
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    tui_term::Style { fg: fg, bg: bg, attrs: attrs }
+    tui_term::Style { fg, bg, attrs }
 }
 
 fn bold(c: tui_term::Color) -> tui_term::Style {

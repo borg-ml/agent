@@ -86,7 +86,7 @@ fn key(code: tui_term::KeyCode, mods: u8) -> tui_term::TermEvent {
 }
 
 fn mouse(kind: tui_term::MouseKind, button: tui_term::MouseButton, x: u16, y: u16) -> tui_term::TermEvent {
-    return tui_term::TermEvent::Mouse(tui_term::MouseEvent { kind: kind, button: button, x: x, y: y, mods: 0 });
+    return tui_term::TermEvent::Mouse(tui_term::MouseEvent { kind, button, x, y, mods: 0 });
 }
 
 fn click(app: &mut tui_app::AppController, x: u16, y: u64) {
@@ -265,7 +265,7 @@ fn launch_88x56(st: &mut Stats) {
 }
 
 fn srow(id: u8, title: &[u8], cwd: &[u8], updated_ms: u64) -> tui_widgets::SessionRow {
-    return tui_widgets::SessionRow { session_id: u8[id; 16], parent_session_id: u8[], title: title.copy(), state: 0, unread: 0, pending: 0, cwd: cwd.copy(), model: u8[], updated_ms: updated_ms, prompt: u8[], response: u8[] };
+    return tui_widgets::SessionRow { session_id: u8[id; 16], parent_session_id: u8[], title: title.copy(), state: 0, unread: 0, pending: 0, cwd: cwd.copy(), model: u8[], updated_ms, prompt: u8[], response: u8[] };
 }
 
 // The launch column on a wide terminal caps at 84; Resume covers nearly the whole terminal with
@@ -2841,7 +2841,7 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
 fn encode_cached_user_block(text: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
-    r := borg_proto::RenderBlockBuilder { s: s };
+    r := borg_proto::RenderBlockBuilder { s };
     n := r.init_system_notice(&mut b) ?? panic("sn");
     n.set_code(&mut b, "user_prompt") ?? panic("code");
     n.set_text(&mut b, text) ?? panic("text");
@@ -3053,7 +3053,7 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
 fn encode_cached_goal_block(text: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
-    r := borg_proto::RenderBlockBuilder { s: s };
+    r := borg_proto::RenderBlockBuilder { s };
     n := r.init_system_notice(&mut b) ?? panic("sn");
     n.set_code(&mut b, "goal") ?? panic("code");
     n.set_text(&mut b, text) ?? panic("text");
@@ -3070,7 +3070,7 @@ fn encode_cached_goal_block(text: &[u8]) -> u8[] {
 fn encode_cached_markdown_block(text: &[u8], meta: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
-    rb := borg_proto::RenderBlockBuilder { s: s };
+    rb := borg_proto::RenderBlockBuilder { s };
     md := rb.init_markdown(&mut b) ?? panic("md");
     md.set_text(&mut b, text) ?? panic("text");
     if meta.len() != 0 {
@@ -3089,7 +3089,7 @@ fn encode_cached_markdown_block(text: &[u8], meta: &[u8]) -> u8[] {
 fn encode_cached_tool_block(call_id: &[u8], name: &[u8], summary: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
-    rb := borg_proto::RenderBlockBuilder { s: s };
+    rb := borg_proto::RenderBlockBuilder { s };
     tc := rb.init_tool_call_card(&mut b) ?? panic("tc");
     tc.set_call_id(&mut b, call_id) ?? panic("cid");
     tc.set_tool_name(&mut b, name) ?? panic("name");

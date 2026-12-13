@@ -1619,7 +1619,7 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
         fsm = EffectState::Executing(
             borg_state_machines::EffectRun {
                 key: EffectKey { seq: Seq(intent_seq), idempotent: replay.idempotent() },
-                proc: proc,
+                proc,
             }
         );
     }

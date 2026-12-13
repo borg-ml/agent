@@ -593,7 +593,7 @@ fn parse_control_request(line: &[u8]) -> string {
 // ---------------------------------------------------------------- JSON helpers
 
 fn jm(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn jobj(members: json::Member[]) -> json::Value {
@@ -862,7 +862,7 @@ fn spawn_flags(argv: &string[], envp: &string[], flags: u32, pipe_in: bool, pipe
             argv: av.cptr(),
             envp: CPtr::null(),
             cwd: CPtr::null(),
-            flags: flags,
+            flags,
             stdin_mode: ffi_sys::BORG_STDIO_NULL,
             stdout_mode: ffi_sys::BORG_STDIO_NULL,
             stderr_mode: ffi_sys::BORG_STDIO_NULL,

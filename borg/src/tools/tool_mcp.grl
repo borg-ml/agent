@@ -53,7 +53,7 @@ fn failed(message: &[u8]) -> McpError {
 // ---------- small helpers ----------
 
 fn jm(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn jobj(members: json::Member[]) -> json::Value {
@@ -753,7 +753,7 @@ pub fn spawn_stdio(argv: &string[], cwd: &[u8], env_keys: &string[], env_vals: &
             flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
             stdin_mode: ffi_sys::BORG_STDIO_PIPE,
             stdout_mode: ffi_sys::BORG_STDIO_PIPE,
-            stderr_mode: stderr_mode,
+            stderr_mode,
             rlimit_as_bytes: 0,
             rlimit_nofile: 0,
         };

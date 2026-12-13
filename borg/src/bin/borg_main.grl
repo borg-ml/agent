@@ -171,7 +171,7 @@ fn run_sibling(name: &[u8], rest: &u8[][]) -> u64 {
 // ---- borgd JSON-RPC (borgd.sock) ----
 
 fn jm(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn js(s: &[u8]) -> json::Value {
@@ -1210,17 +1210,17 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     };
     screen := process::var("BORG_TUI_SCREEN") ?? u8[];
     opts := tui_app::RunOptions {
-        client: client,
+        client,
         session_id: tui_app::parse_uuid(&cli.session) ?? u8[],
         resume_latest: cli.resume_latest,
-        target: target,
-        ca_file: ca_file,
+        target,
+        ca_file,
         prompt: cli.prompt.copy(),
         cwd: borg_paths::slash(cwd),
         alt_screen: screen != "inline",
-        pairing: pairing,
+        pairing,
         offline_reason: reason,
-        wait_local: wait_local,
+        wait_local,
         slash: slash.copy()
     };
     code := tui_app::run(opts);

@@ -364,7 +364,7 @@ fn clone_json(v: &json::Value) -> json::Value {
 }
 
 fn member(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn jstr(s: &[u8]) -> json::Value {
@@ -598,9 +598,9 @@ pub fn spawn_process(spec: &SpawnSpec) -> CuaError!ffi_sys::BorgProc {
             argv: argv_ptrs.cptr(),
             envp: env_ptr,
             cwd: cwd_ptr,
-            flags: flags,
-            stdin_mode: stdin_mode,
-            stdout_mode: stdout_mode,
+            flags,
+            stdin_mode,
+            stdout_mode,
             stderr_mode: ffi_sys::BORG_STDIO_INHERIT,
             rlimit_as_bytes: 0,
             rlimit_nofile: 0,
@@ -1230,7 +1230,7 @@ impl CuaClient {
         tool_registry::CuaTarget {
             op: op.to_string(),
             private_display: true,
-            resolvable: resolvable,
+            resolvable,
             element_name: name,
             element_role: ctx.element_role.text(),
             keys: keys.text(),

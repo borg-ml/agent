@@ -1216,7 +1216,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
 // ---- JSON formatting ----
 
 fn jm(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn jstr(s: &[u8]) -> json::Value {
@@ -1380,7 +1380,7 @@ pub fn format_transcript(entries: &[tui_render::RenderEntry], meta: &ExportSessi
 // ---- interactive Export Options modal ----
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    tui_term::Style { fg: fg, bg: bg, attrs: attrs }
+    tui_term::Style { fg, bg, attrs }
 }
 
 fn rect_contains(r: tui_term::Rect, x: u16, y: u16) -> bool {

@@ -675,7 +675,7 @@ fn fetch_get_with(url: &[u8], api_key: &[u8], extra: prov_types::Header[]) -> u8
     req := prov_types::HttpRequest {
         method: "GET".to_string(),
         url: url.text(),
-        headers: headers,
+        headers,
         body: "".to_string()
     };
     mut limits := prov_router::default_limits();

@@ -106,7 +106,7 @@ fn request(model: &[u8], thinking: prov_types::ThinkingConfig) -> prov_types::Tu
             }
         ],
         tools: prov_types::ToolSpec[],
-        thinking: thinking,
+        thinking,
         max_tokens: 0,
         cache: .Ephemeral,
         session_id: "s".text(),
@@ -122,7 +122,7 @@ fn claude_route(fast: bool) -> prov_anthropic::Route {
         base_url: "".text(),
         betas: string[],
         parent_agent_id: "".text(),
-        fast: fast,
+        fast,
         device_id: "".text(),
         account_uuid: "".text(),
     }

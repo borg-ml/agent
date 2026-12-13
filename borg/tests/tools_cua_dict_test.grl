@@ -74,7 +74,7 @@ fn dirname(path: &[u8]) -> u8[] {
 }
 
 fn member(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn jstr(s: &[u8]) -> json::Value {
@@ -800,7 +800,7 @@ fn runs(
 fn confirmed(call: &str, mac: [32]u8, approved_ms: i64, ttl_ms: i64) -> tool_cua::CallCtx {
     mut ctx := tool_cua::call_ctx(call.bytes());
     ctx.confirmation = Some(
-        tool_cua::Confirmation { mac: mac, approved_ms: approved_ms, ttl_ms: ttl_ms }
+        tool_cua::Confirmation { mac, approved_ms, ttl_ms }
     );
     ctx
 }

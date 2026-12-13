@@ -470,7 +470,7 @@ fn cards(st: &mut Stats) {
         } else if k == 3 {
             status = tui_render::PLAN_IN_PROGRESS;
         }
-        plan.steps.push(tui_render::PlanStepView { content: c, status: status });
+        plan.steps.push(tui_render::PlanStepView { content: c, status });
     }
     entries.push(plan);
     mut sub := tui_render::RenderEntry::new(.Subagent, "porting render");

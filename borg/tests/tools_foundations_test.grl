@@ -195,7 +195,7 @@ fn target(
     tool_registry::CuaTarget {
         op: op.to_string(),
         private_display: private,
-        resolvable: resolvable,
+        resolvable,
         element_name: name.to_string(),
         element_role: role.to_string(),
         keys: keys.to_string(),
@@ -324,7 +324,7 @@ fn classify_tests(t: &mut Tally) {
 fn call(tool: &str, effect: tool_registry::ToolEffectClass, path: &str) -> tool_registry::ToolCall {
     tool_registry::ToolCall {
         tool: tool.to_string(),
-        effect: effect,
+        effect,
         paths: string[path.to_string()],
         consequential: false,
     }
@@ -416,7 +416,7 @@ fn def(name: &str, source: tool_registry::ToolSource) -> tool_registry::ToolDef 
         description: "d".to_string(),
         input_schema: "{\"type\":\"object\"}".to_string(),
         effect: .ReadOnly,
-        source: source,
+        source,
     }
 }
 

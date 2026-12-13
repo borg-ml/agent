@@ -58,7 +58,7 @@ fn get_uuid(d: &mut rt_context::Dec) -> borg_types::Uuid? {
     for i in 16 {
         bytes[i] = d.u8()?;
     }
-    borg_types::Uuid { bytes: bytes }
+    borg_types::Uuid { bytes }
 }
 
 // ---- Subagent supervisor ------------------------------------------------------------------------

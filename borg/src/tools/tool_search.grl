@@ -345,7 +345,7 @@ fn jint(n: u64) -> json::Value {
 }
 
 fn member(key: &str, value: json::Value) -> json::Member {
-    json::Member { key: key.to_string(), value: value }
+    json::Member { key: key.to_string(), value }
 }
 
 fn jlist(items: &string[]) -> json::Value {

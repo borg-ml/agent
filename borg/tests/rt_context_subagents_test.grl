@@ -183,7 +183,7 @@ fn tool_use(call: &str, thinking: bool) -> rt_context::ContextMessage {
         parts.push(rt_context::ContextPart::Thinking(rt_context::ThinkingPart { text: "plan the call".to_string(), signature: f"sig-{call}==".to_string(), encrypted_content: f"gAAAA{call}opaque/+=".to_string() }));
     }
     parts.push(rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: call.to_string(), tool_name: "exec".to_string(), args_json: "{\"cmd\":\"ls\"}".to_string() }));
-    rt_context::ContextMessage { role: .Assistant, parts: parts, seq: 0 }
+    rt_context::ContextMessage { role: .Assistant, parts, seq: 0 }
 }
 
 fn tool_out(call: &str, content: &str) -> rt_context::ContextMessage {
@@ -509,7 +509,7 @@ fn supervisor(t: &mut Tally, dir: &str) {
 // ---- Goals and plans ----------------------------------------------------------------------------
 
 fn item(id: borg_types::Uuid?, content: &str, status: rt_subagents::PlanStatus) -> rt_subagents::PlanItemInput {
-    rt_subagents::PlanItemInput { id: id, content: content.to_string(), status: status }
+    rt_subagents::PlanItemInput { id, content: content.to_string(), status }
 }
 
 fn goals_plans(t: &mut Tally, dir: &str) {
