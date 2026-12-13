@@ -166,20 +166,6 @@ pub enum ItemKind: u8 {
     Compaction = 13
 }
 
-// Plan item status, the `PlanItemStatus` values of borg_proto.
-pub const PLAN_PENDING: u8 = 0;
-pub const PLAN_IN_PROGRESS: u8 = 1;
-pub const PLAN_BLOCKED: u8 = 2;
-pub const PLAN_AWAITING_REVIEW: u8 = 3;
-pub const PLAN_COMPLETED: u8 = 4;
-
-// Tool status, the `ToolStatus` values of borg_proto.
-pub const TOOL_PENDING: u16 = 0;
-pub const TOOL_RUNNING: u16 = 1;
-pub const TOOL_SUCCEEDED: u16 = 2;
-pub const TOOL_FAILED: u16 = 3;
-pub const TOOL_CANCELLED: u16 = 4;
-
 pub struct PlanEntry {
     pub text: u8[],
     pub status: u8
@@ -272,7 +258,7 @@ impl Item {
     // A tool still working, or reasoning still streaming: its header pulses and its timer runs.
     pub fn is_running(&self) -> bool {
         if self.kind == .Tool {
-            return (self.status == TOOL_PENDING) || (self.status == TOOL_RUNNING) || (self.status == tui_render::TOOL_BACKGROUND);
+            return (self.status == tui_render::TOOL_PENDING) || (self.status == tui_render::TOOL_RUNNING) || (self.status == tui_render::TOOL_BACKGROUND);
         }
         if self.kind == .Compaction {
             return (self.status == tui_render::COMPACT_RUNNING) && self.streaming;
@@ -1294,7 +1280,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
     mut output := if it.output.len() != 0 { it.output.copy() } else { extra_out };
     mut lang := u8[];
     mut status := it.status;
-    if (status == TOOL_RUNNING) && (it.text.starts_with("[background]") || (it.text.find("Running in background").is_some())) {
+    if (status == tui_render::TOOL_RUNNING) && (it.text.starts_with("[background]") || (it.text.find("Running in background").is_some())) {
         status = tui_render::TOOL_BACKGROUND;
         if detail.starts_with("[background] ") {
             detail = detail[13..detail.len()].copy();
@@ -1311,7 +1297,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         detail = it.label.copy();
         body = it.text.copy();
         output = u8[];
-        status = TOOL_SUCCEEDED;
+        status = tui_render::TOOL_SUCCEEDED;
         lang = "diff".bytes().copy();
         e := ext_of(&it.label);
         if e.len() != 0 {
@@ -1396,7 +1382,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         t := it.input.trim();
         lang = (if command { "command" } else if t.starts_with("{") || t.starts_with("[") { "json" } else { "text" }).bytes().copy();
     }
-    running := (status == TOOL_PENDING) || (status == TOOL_RUNNING) || (status == tui_render::TOOL_BACKGROUND);
+    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_BACKGROUND);
     if (outcome.len() == 0) && !running && it.has_exit && (it.exit_code != 0) {
         outcome = "exit ".bytes().copy();
         if it.exit_code < 0 {
@@ -1420,7 +1406,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
     v.kind = tool_kind(&it.label);
     v.output = output;
     v.status = status;
-    running := (status == TOOL_PENDING) || (status == TOOL_RUNNING) || (status == tui_render::TOOL_BACKGROUND);
+    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_BACKGROUND);
     if running || (it.elapsed_ms != 0) {
         v.started_ms = it.at_ms;
     }
@@ -2882,7 +2868,7 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
         if m.items[k].kind == .Plan {
             for p in &m.items[k].plan {
                 i.plan_total += 1;
-                if p.status == PLAN_COMPLETED {
+                if p.status == tui_render::PLAN_COMPLETED {
                     i.plan_done += 1;
                 }
             }
@@ -3096,19 +3082,19 @@ fn plan_tooltip_row_for(step: &PlanEntry) -> tui_chrome::StyledTooltipRow {
     mut line := u8[];
     mut fg := tui_term::WHITE;
     mut attrs: u16 = tui_term::ATTR_BOLD;
-    if step.status == PLAN_COMPLETED {
+    if step.status == tui_render::PLAN_COMPLETED {
         line.append("✓  ");
         fg = tui_term::DARK_GRAY;
         attrs = tui_term::ATTR_STRIKE;
-    } else if step.status == PLAN_IN_PROGRESS {
+    } else if step.status == tui_render::PLAN_IN_PROGRESS {
         line.append("●  ");
         fg = tui_term::TODO_ORANGE;
         attrs = tui_term::ATTR_BOLD;
-    } else if step.status == PLAN_BLOCKED {
+    } else if step.status == tui_render::PLAN_BLOCKED {
         line.append("⊘ blocked ·  ");
         fg = tui_term::YELLOW;
         attrs = 0;
-    } else if step.status == PLAN_AWAITING_REVIEW {
+    } else if step.status == tui_render::PLAN_AWAITING_REVIEW {
         line.append("◇ awaiting review ·  ");
         fg = tui_term::SUBAGENT_PURPLE;
         attrs = 0;
@@ -3142,12 +3128,12 @@ fn plan_tooltip_rows(m: &Model) -> tui_chrome::StyledTooltipRow[] {
     mut ordered := u64[];
     if !m.todo_status_expanded {
         for i in steps.len() {
-            if steps[i].status != PLAN_COMPLETED {
+            if steps[i].status != tui_render::PLAN_COMPLETED {
                 ordered.push(i);
             }
         }
         for i in steps.len() {
-            if steps[i].status == PLAN_COMPLETED {
+            if steps[i].status == tui_render::PLAN_COMPLETED {
                 ordered.push(i);
             }
         }

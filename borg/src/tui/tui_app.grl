@@ -393,12 +393,12 @@ fn parse_plan(payload: &[u8]) -> tui_widgets::PlanEntry[] {
         }
         if (l.len() < 3) || (l[0] != 91) || (l[2] != 93) {
             if l.len() != 0 {
-                out.push(tui_widgets::PlanEntry { text: l.copy(), status: tui_widgets::PLAN_PENDING });
+                out.push(tui_widgets::PlanEntry { text: l.copy(), status: tui_render::PLAN_PENDING });
             }
             continue;
         }
         c := l[1];
-        status := if (c == 120) || (c == 88) { tui_widgets::PLAN_COMPLETED } else if c == 126 { tui_widgets::PLAN_IN_PROGRESS } else if c == 33 { tui_widgets::PLAN_BLOCKED } else if c == 63 { tui_widgets::PLAN_AWAITING_REVIEW } else { tui_widgets::PLAN_PENDING };
+        status := if (c == 120) || (c == 88) { tui_render::PLAN_COMPLETED } else if c == 126 { tui_render::PLAN_IN_PROGRESS } else if c == 33 { tui_render::PLAN_BLOCKED } else if c == 63 { tui_render::PLAN_AWAITING_REVIEW } else { tui_render::PLAN_PENDING };
         out.push(tui_widgets::PlanEntry { text: l[3..l.len()].trim().copy(), status: status });
     }
     return out;
@@ -447,7 +447,7 @@ fn parse_plan_items_json(r: &json::Value, out: &mut tui_widgets::PlanEntry[]) ->
     let Some(items) = list.as_array() else { return false; };
     for p in items {
         s := text_of(p, "status");
-        status := if s == "completed" { tui_widgets::PLAN_COMPLETED } else if s == "in_progress" { tui_widgets::PLAN_IN_PROGRESS } else if s == "blocked" { tui_widgets::PLAN_BLOCKED } else if s == "awaiting_review" { tui_widgets::PLAN_AWAITING_REVIEW } else { tui_widgets::PLAN_PENDING };
+        status := if s == "completed" { tui_render::PLAN_COMPLETED } else if s == "in_progress" { tui_render::PLAN_IN_PROGRESS } else if s == "blocked" { tui_render::PLAN_BLOCKED } else if s == "awaiting_review" { tui_render::PLAN_AWAITING_REVIEW } else { tui_render::PLAN_PENDING };
         out.push(tui_widgets::PlanEntry { text: text_of(p, "content"), status: status });
     }
     return true;
@@ -524,7 +524,7 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
         it = tui_widgets::Item::tool(block_id, t.tool_name_bytes(), t.summary_bytes(), t.status().u16());
         it.input = t.input_preview_bytes().copy();
         it.output = t.output_preview_bytes().copy();
-        if (it.status == tui_widgets::TOOL_SUCCEEDED) && ((it.label == "update_plan") || (it.label == "mcp__borg_agent__update_plan")) {
+        if (it.status == tui_render::TOOL_SUCCEEDED) && ((it.label == "update_plan") || (it.label == "mcp__borg_agent__update_plan")) {
             // The plan notice already renders the snapshot. Keep failures and any extra output.
             match json::parse(t.output_preview_bytes()) {
                 v: json::Value => {
@@ -618,7 +618,7 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
             it = tui_widgets::Item::new(.Tool, block_id);
             it.label = "background".bytes().copy();
             it.text = n.text_bytes().copy();
-            it.status = if level == 2 { tui_widgets::TOOL_FAILED } else { tui_widgets::TOOL_SUCCEEDED };
+            it.status = if level == 2 { tui_render::TOOL_FAILED } else { tui_render::TOOL_SUCCEEDED };
         } else if n.code_bytes() == "plan" {
             it = plan_item_from_bytes(block_id, n.text_bytes());
         } else if n.code_bytes() == "goal" {
@@ -4743,7 +4743,7 @@ impl AppController {
         if it.kind != .Tool {
             return false;
         }
-        if (it.status != tui_widgets::TOOL_PENDING) && (it.status != tui_widgets::TOOL_RUNNING) {
+        if (it.status != tui_render::TOOL_PENDING) && (it.status != tui_render::TOOL_RUNNING) {
             return false;
         }
         return !it.text.starts_with("[background]") && it.text.find("Running in background").is_none();

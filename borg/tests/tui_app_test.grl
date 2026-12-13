@@ -170,7 +170,7 @@ fn transcript(app: &mut tui_app::AppController) {
     a.at_ms = 1700000060000;
     a.label = "opus".bytes().copy();
     app.model.items.push(a);
-    mut t := tui_widgets::Item::tool(3, "read_file", "src/main.rs", tui_widgets::TOOL_SUCCEEDED);
+    mut t := tui_widgets::Item::tool(3, "read_file", "src/main.rs", tui_render::TOOL_SUCCEEDED);
     t.at_ms = 1700000120000;
     t.elapsed_ms = 3000;
     app.model.items.push(t);
@@ -181,9 +181,9 @@ fn transcript(app: &mut tui_app::AppController) {
     d.text = "@@ -1,2 +1,2 @@\n let a = 1;\n-let b = 2;\n+let b = 3;\n".bytes().copy();
     app.model.items.push(d);
     mut p := tui_widgets::Item::new(.Plan, 6);
-    p.plan.push(tui_widgets::PlanEntry { text: "read".bytes().copy(), status: tui_widgets::PLAN_COMPLETED });
-    p.plan.push(tui_widgets::PlanEntry { text: "write".bytes().copy(), status: tui_widgets::PLAN_IN_PROGRESS });
-    p.plan.push(tui_widgets::PlanEntry { text: "test".bytes().copy(), status: tui_widgets::PLAN_PENDING });
+    p.plan.push(tui_widgets::PlanEntry { text: "read".bytes().copy(), status: tui_render::PLAN_COMPLETED });
+    p.plan.push(tui_widgets::PlanEntry { text: "write".bytes().copy(), status: tui_render::PLAN_IN_PROGRESS });
+    p.plan.push(tui_widgets::PlanEntry { text: "test".bytes().copy(), status: tui_render::PLAN_PENDING });
     app.model.items.push(p);
 }
 
@@ -367,18 +367,18 @@ fn chat_88x56(st: &mut Stats) {
 fn runs_and_cards(st: &mut Stats) {
     mut app := tui_app::AppController::new(80, 24);
     header(&mut app);
-    mut t1 := tui_widgets::Item::tool(10, "run", "cargo test", tui_widgets::TOOL_SUCCEEDED);
+    mut t1 := tui_widgets::Item::tool(10, "run", "cargo test", tui_render::TOOL_SUCCEEDED);
     t1.at_ms = 1700000120000;
     t1.input = "cargo test".bytes().copy();
     t1.output = "test result: ok".bytes().copy();
     t1.elapsed_ms = 65000;
     app.model.items.push(t1);
-    mut t2 := tui_widgets::Item::tool(11, "edit_file", "src/lib.rs", tui_widgets::TOOL_FAILED);
+    mut t2 := tui_widgets::Item::tool(11, "edit_file", "src/lib.rs", tui_render::TOOL_FAILED);
     t2.at_ms = 1700000190000;
     t2.elapsed_ms = 1000;
     app.model.items.push(t2);
     app.model.items.push(tui_widgets::Item::message(.Assistant, 13, "between"));
-    mut single := tui_widgets::Item::tool(12, "grep", "TODO", tui_widgets::TOOL_SUCCEEDED);
+    mut single := tui_widgets::Item::tool(12, "grep", "TODO", tui_render::TOOL_SUCCEEDED);
     single.output = "a.rs:1: TODO".bytes().copy();
     app.model.items.push(single);
     app.model.items.push(tui_widgets::Item::message(.Assistant, 15, "next"));
@@ -432,7 +432,7 @@ fn runs_and_cards(st: &mut Stats) {
     mut long := tui_app::AppController::new(80, 30);
     header(&mut long);
     for k in 14 {
-        mut t := tui_widgets::Item::tool(100 + k, "read", f"file{k}.rs".bytes(), tui_widgets::TOOL_SUCCEEDED);
+        mut t := tui_widgets::Item::tool(100 + k, "read", f"file{k}.rs".bytes(), tui_render::TOOL_SUCCEEDED);
         t.at_ms = 1700000000000;
         long.model.items.push(t);
     }
@@ -1698,7 +1698,7 @@ fn og_commands(st: &mut Stats) {
     app.run_slash("/plan");
     answer(&mut app, "plan.get", "{\"revision\":2,\"items\":[{\"content\":\"a\",\"status\":\"completed\"},{\"content\":\"write tests\",\"status\":\"pending\"}]}");
     p := &app.model.items[app.model.items.len() - 1];
-    check(st, "/plan shows the plan card", (p.kind == .Plan) && (p.plan.len() == 2) && (p.plan[0].status == tui_widgets::PLAN_COMPLETED));
+    check(st, "/plan shows the plan card", (p.kind == .Plan) && (p.plan.len() == 2) && (p.plan[0].status == tui_render::PLAN_COMPLETED));
 
     // /connect is the provider screen; naming a browser lane starts its sign-in.
     mut c := connected_app(100, 40);
@@ -2157,8 +2157,8 @@ fn export_flow(st: &mut Stats) {
     mut napp := scenario(100, 30);
     napp.model.items.clear();
     napp.session_id = sid();
-    napp.model.items.push(tui_widgets::Item::tool(901, "read", "a.txt:1\noutcome: 1 line", tui_widgets::TOOL_SUCCEEDED));
-    napp.model.items.push(tui_widgets::Item::tool(902, "read", "b.txt:1\noutcome: 1 line", tui_widgets::TOOL_SUCCEEDED));
+    napp.model.items.push(tui_widgets::Item::tool(901, "read", "a.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
+    napp.model.items.push(tui_widgets::Item::tool(902, "read", "b.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
     mut nb := borg_proto::Builder::new();
     nr := borg_proto::RenderBlockCommitBuilder::init_root(&mut nb) ?? panic("init");
     nr.set_session_id(&mut nb, &sid()) ?? panic("sid");
@@ -2176,8 +2176,8 @@ fn export_flow(st: &mut Stats) {
     nev.block_id = 78;
     nev.capnp = nb.bytes().copy();
     napp.ingest(&nev);
-    napp.model.items.push(tui_widgets::Item::tool(903, "read", "c.txt:1\noutcome: 1 line", tui_widgets::TOOL_SUCCEEDED));
-    napp.model.items.push(tui_widgets::Item::tool(904, "read", "d.txt:1\noutcome: 1 line", tui_widgets::TOOL_SUCCEEDED));
+    napp.model.items.push(tui_widgets::Item::tool(903, "read", "c.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
+    napp.model.items.push(tui_widgets::Item::tool(904, "read", "d.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
     frame(&mut napp, 3000);
     check(st, "legacy user_notice notice becomes an assistant message", (napp.model.items.len() == 5) && (napp.model.items[2].kind == .Assistant) && (napp.model.items[2].text == "halfway there"));
     check(st, "that message shows as plain text between the actions, not an @ You row", find_row(&napp, "halfway there").is_some() && find_row(&napp, "@ You").is_none() && find_row(&napp, "Noted").is_none());
@@ -2278,7 +2278,7 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     th.streaming = true;
     app.model.items.push(th);
     app.model.items.push(tui_widgets::Item::message(.Assistant, 41, "ok"));
-    mut bg := tui_widgets::Item::tool(42, "exec", "[background] sleep 5", tui_widgets::TOOL_RUNNING);
+    mut bg := tui_widgets::Item::tool(42, "exec", "[background] sleep 5", tui_render::TOOL_RUNNING);
     app.model.items.push(bg);
     app.state.pulse.frame = 2;
     app.set_turn(1, tui_widgets::TURN_RUNNING);
@@ -2296,7 +2296,7 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     mut fg_app := connected_app(100, 48);
     fg_app.session_id = sid();
     fg_app.model.settings.values.animations = false;
-    mut fg := tui_widgets::Item::tool(77, "exec", "sleep 30", tui_widgets::TOOL_RUNNING);
+    mut fg := tui_widgets::Item::tool(77, "exec", "sleep 30", tui_render::TOOL_RUNNING);
     fg.at_ms = 1700000000000;
     fg_app.model.items.push(fg);
     fg_app.set_turn(1, tui_widgets::TURN_RUNNING);
@@ -2316,8 +2316,8 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     mut run_app := connected_app(100, 48);
     run_app.session_id = sid();
     run_app.model.settings.values.animations = false;
-    run_app.model.items.push(tui_widgets::Item::tool(80, "read", "src/a.grl", tui_widgets::TOOL_SUCCEEDED));
-    run_app.model.items.push(tui_widgets::Item::tool(81, "execute", "bun test", tui_widgets::TOOL_RUNNING));
+    run_app.model.items.push(tui_widgets::Item::tool(80, "read", "src/a.grl", tui_render::TOOL_SUCCEEDED));
+    run_app.model.items.push(tui_widgets::Item::tool(81, "execute", "bun test", tui_render::TOOL_RUNNING));
     run_app.set_turn(2, tui_widgets::TURN_RUNNING);
     frame(&mut run_app, 1000);
     r_hdr := find_row(&run_app, "2 actions") ?? 0;
@@ -2373,7 +2373,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     child2 := tui_app::parse_uuid("00000000-0000-0000-0000-000000000003") ?? u8[3; 16];
     app.switch_session(&root_id);
     app.model.items.push(tui_widgets::Item::message(.User, 10, "host main message"));
-    mut sp_tool := tui_widgets::Item::tool(11, "spawn_agent", "worker1: audit store", tui_widgets::TOOL_SUCCEEDED);
+    mut sp_tool := tui_widgets::Item::tool(11, "spawn_agent", "worker1: audit store", tui_render::TOOL_SUCCEEDED);
     sp_tool.output = "{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"path\":\"/root/worker1\"}".bytes().copy();
     app.model.items.push(sp_tool);
     roster_json := "{\"root_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_path\":\"/root\",\"director_epoch\":0,\"agents\":[{\"session_id\":\"00000000-0000-0000-0000-000000000001\",\"parent_id\":\"\",\"path\":\"/root\",\"model\":\"gemini-4-neon\",\"effort\":\"high\",\"fast\":false,\"ultrafast\":false,\"state\":0,\"phase\":\"idle\",\"active\":false,\"waiting\":false,\"is_root\":true,\"is_director\":true,\"context_used\":12000},{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/worker1\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"fast\":true,\"ultrafast\":false,\"state\":2,\"phase\":\"running\",\"active\":true,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":4500},{\"session_id\":\"00000000-0000-0000-0000-000000000003\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/old_scout\",\"model\":\"gpt-6.2-sol\",\"effort\":\"medium\",\"fast\":false,\"ultrafast\":false,\"state\":6,\"phase\":\"done\",\"active\":false,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":900}]}";
@@ -2813,12 +2813,12 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     // 4. Rich tool call cards: read with line range + outcome, search matches, inline edit diff, and exit code.
     mut rt := scenario(100, 56);
     rt.model.items.clear();
-    mut it_read := tui_widgets::Item::tool(910, "read", "File src/engine_ui_canvas.grl:100-180\noutcome: 81 lines", tui_widgets::TOOL_SUCCEEDED);
+    mut it_read := tui_widgets::Item::tool(910, "read", "File src/engine_ui_canvas.grl:100-180\noutcome: 81 lines", tui_render::TOOL_SUCCEEDED);
     it_read.output = "fn draw() {}\n".bytes().copy();
-    mut it_search := tui_widgets::Item::tool(911, "search_files", "\"draw_field_hud\" in src/\noutcome: 7 matches", tui_widgets::TOOL_SUCCEEDED);
-    mut it_edit := tui_widgets::Item::tool(912, "edit_file", "src/hud.rs\noutcome: +3 -1", tui_widgets::TOOL_SUCCEEDED);
+    mut it_search := tui_widgets::Item::tool(911, "search_files", "\"draw_field_hud\" in src/\noutcome: 7 matches", tui_render::TOOL_SUCCEEDED);
+    mut it_edit := tui_widgets::Item::tool(912, "edit_file", "src/hud.rs\noutcome: +3 -1", tui_render::TOOL_SUCCEEDED);
     it_edit.input = "--- src/hud.rs\n+++ src/hud.rs\n@@ -1,1 +1,3 @@\n-old\n+a\n+b\n+c\n".bytes().copy();
-    mut it_fail := tui_widgets::Item::tool(913, "exec", "bun test", tui_widgets::TOOL_FAILED);
+    mut it_fail := tui_widgets::Item::tool(913, "exec", "bun test", tui_render::TOOL_FAILED);
     it_fail.has_exit = true;
     it_fail.exit_code = 1;
     rt.model.items.push(it_read);
@@ -2835,7 +2835,7 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     // Image reads display Viewed with no :1 range and no line count.
     mut iv := scenario(100, 30);
     iv.model.items.clear();
-    iv.model.items.push(tui_widgets::Item::tool(920, "read", ".work/taa_harness/zoom.png:1\noutcome: 1 line", tui_widgets::TOOL_SUCCEEDED));
+    iv.model.items.push(tui_widgets::Item::tool(920, "read", ".work/taa_harness/zoom.png:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
     frame(&mut iv, 2100);
     check(st, "image read renders as Viewed without :1 or line count", find_row(&iv, "Viewed").is_some() && find_row(&iv, ".work/taa_harness/zoom.png").is_some() && find_row(&iv, "zoom.png:1").is_none() && find_row(&iv, "1 line").is_none());
 }
@@ -3341,11 +3341,11 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     app.git_enabled = false;
     app.model.header.model = "claude-opus-5-5".bytes().copy();
     app.model.items.push(tui_widgets::Item::message(.User, 10, "Check [link-a](https://example.com/a)"));
-    mut t1 := tui_widgets::Item::tool(11, "read_file", "a.grl", tui_widgets::TOOL_SUCCEEDED);
+    mut t1 := tui_widgets::Item::tool(11, "read_file", "a.grl", tui_render::TOOL_SUCCEEDED);
     t1.output = "line 1\nline 2\n".bytes().copy();
     t1.elapsed_ms = 20;
     app.model.items.push(t1);
-    mut t2 := tui_widgets::Item::tool(12, "read_file", "b.grl", tui_widgets::TOOL_SUCCEEDED);
+    mut t2 := tui_widgets::Item::tool(12, "read_file", "b.grl", tui_render::TOOL_SUCCEEDED);
     t2.output = "line 3\nline 4\n".bytes().copy();
     t2.elapsed_ms = 30;
     app.model.items.push(t2);
@@ -3466,7 +3466,7 @@ fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
     wapp.set_turn(1, tui_widgets::TURN_RUNNING);
     mut wt := tui_widgets::Item::new(.Tool, 10);
     wt.label = "wait_agent".bytes().copy();
-    wt.status = tui_widgets::TOOL_RUNNING;
+    wt.status = tui_render::TOOL_RUNNING;
     wapp.model.items.push(wt);
     si_run := tui_widgets::status_input(&wapp.model, &wapp.state);
     check(st, "a stale wait_agent tool does not mask a running turn", si_run.state == .Busy);
@@ -3726,7 +3726,7 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     // 4. Default Fullscreen action inspector on click + live Code Mode stdout + Back to thread + Esc.
     mut ins := tui_app::AppController::new(100, 24);
     ins.model.items.push(tui_widgets::Item::message(.User, 1, "run build"));
-    mut cm := tui_widgets::Item::tool(2, "runtime_exec", "run tests", tui_widgets::TOOL_RUNNING);
+    mut cm := tui_widgets::Item::tool(2, "runtime_exec", "run tests", tui_render::TOOL_RUNNING);
     cm.input = "print('starting')\nborg.exec('just test')".bytes().copy();
     cm.output = "stdout line 1\n".bytes().copy();
     ins.model.items.push(cm);
@@ -3800,7 +3800,7 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     bgev.block_id = 50;
     bgev.capnp = bgb.bytes().copy();
     fold_app.ingest(&bgev);
-    check(st, "legacy background_done notice folds into completed background Tool", (fold_app.model.items.len() == 1) && (fold_app.model.items[0].kind == .Tool) && (fold_app.model.items[0].label == "background") && (fold_app.model.items[0].status == tui_widgets::TOOL_SUCCEEDED));
+    check(st, "legacy background_done notice folds into completed background Tool", (fold_app.model.items.len() == 1) && (fold_app.model.items[0].kind == .Tool) && (fold_app.model.items[0].label == "background") && (fold_app.model.items[0].status == tui_render::TOOL_SUCCEEDED));
 
     // 3. Stuck `◌ responding` clears when entering TURN_AWAITING_INPUT or when a later tool commits.
     mut resp := tui_app::AppController::new(100, 30);
@@ -3820,7 +3820,7 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     titem.label = "runtime_exec".bytes().copy();
     titem.text = "python".bytes().copy();
     titem.input = "borg.read(\"src/main.grl\")".bytes().copy();
-    titem.status = tui_widgets::TOOL_SUCCEEDED;
+    titem.status = tui_render::TOOL_SUCCEEDED;
     cm.model.items.push(titem);
     frame(&mut cm, 1000);
     check(st, "runtime_exec without action summarizes borg.read call", find_row(&cm, "Read").is_some() && find_row(&cm, "src/main.grl").is_some());
@@ -4060,7 +4060,7 @@ fn pre_tool_text_renders_as_a_message(st: &mut Stats) {
     header(&mut app);
     app.session_id = sid();
     app.model.header.sync = .Live;
-    app.model.items.push(tui_widgets::Item::tool(950, "exec", "ls", tui_widgets::TOOL_SUCCEEDED));
+    app.model.items.push(tui_widgets::Item::tool(950, "exec", "ls", tui_render::TOOL_SUCCEEDED));
     mut msg := tui_widgets::Item::message(.AgentMsg, 951, "Found three failing tests.");
     msg.label = "/root/scout".bytes().copy();
     app.model.items.push(msg);
@@ -4069,7 +4069,7 @@ fn pre_tool_text_renders_as_a_message(st: &mut Stats) {
     frame(&mut app, 1000);
     check(st, "narration streams as reasoning until borgd commits it", find_row(&app, "Reasoning").is_some());
     app.ingest(&commit_event(&sid(), 952, reply));
-    app.model.items.push(tui_widgets::Item::tool(953, "exec", "cargo test", tui_widgets::TOOL_SUCCEEDED));
+    app.model.items.push(tui_widgets::Item::tool(953, "exec", "cargo test", tui_render::TOOL_SUCCEEDED));
     frame(&mut app, 1100);
     team := find_row(&app, "Found three failing tests.") ?? 0;
     badge := find_row(&app, "▌ borg ▐") ?? 0;
