@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- `borgd` startup, streaming, and multi-session CPU usage are substantially
+  faster: `block_append` mutates in place instead of recopying the entire
+  message on every token, `drain_outq` drains in linear time, `find_session`
+  uses an O(1) hash table, idle sessions defer static-prefix and context-DB
+  hydration out of cold boot, `Daemon::step` avoids repeated full-session
+  scans and throttles idle cache-warming checks, and `SessionSummary`
+  broadcasts omit subagent sessions.
+
 - Client cache streaming and command submission no longer block the UI on
   per-token SQLite rewrites or outbox fsyncs: `borg_client` now coalesces
   streaming text deltas in memory until commit/read/flush, drops

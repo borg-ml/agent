@@ -971,8 +971,10 @@ impl TeamBus {
     }
 
     fn index_of(&self, id: &borg_types::Uuid) -> u64? {
-        for i, m in &self.messages {
-            if m.message_id.eq(id) {
+        mut i := self.messages.len();
+        while i > 0 {
+            i -= 1;
+            if self.messages[i].message_id.eq(id) {
                 return i;
             }
         }

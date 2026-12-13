@@ -1689,7 +1689,9 @@ struct Session {
     goal_active_ms: u64,
     goal_resumed_ms: u64,
     // Frozen prefix, append-only volatile tracking, and proactive cache-warming state.
-    cache: CacheState
+    cache: CacheState,
+    // True once the session row is known to exist in `ctx_store` (ensured lazily instead of on boot).
+    ctx_synced: bool
 }
 
 fn enc_summary(s: &Session) -> borg_proto::Status!u8[] {
@@ -2250,7 +2252,11 @@ pub struct Daemon {
     mem_cmds: string[],
     mem_blobs: MemBlob[],
     mem_blobs_bytes: u64,
-    model_images: ModelImage[]
+    model_images: ModelImage[],
+    // Open-addressed hash table (stores session index + 1; 0 = empty) for O(1) find_session.
+    session_hash: u64[],
+    // Next mono_ms timestamp to scan idle sessions in step_cache_warming.
+    cache_warm_scan_ms: u64
 }
 
 // A pre-started ACP agent's progress towards a ready session.
@@ -2782,7 +2788,9 @@ impl Daemon {
             mem_cmds: string[],
             mem_blobs: MemBlob[],
             mem_blobs_bytes: 0,
-            model_images: ModelImage[]
+            model_images: ModelImage[],
+            session_hash: u64[],
+            cache_warm_scan_ms: 0
         };
         d.init_self_update();
         match d.boot() {
@@ -3124,7 +3132,6 @@ impl Daemon {
 
     fn new_session(&self, info: &rt_durable::SessionInfo) -> Session {
         sid := info.session;
-        ctx_upsert(self.ctx_store, &sid, info.cwd.bytes(), info.provider.bytes(), info.model.bytes());
         skey := sid.uuid.format();
         mut title := info.title.bytes().text();
         if title.len() == 0 {
@@ -3196,7 +3203,7 @@ impl Daemon {
             blocks: LiveBlock[],
             turn: idle_turn(),
             queue: QueuedPrompt[],
-            projector: rt_context::PromptProjector::new(static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576),
+            projector: rt_context::PromptProjector::new(rt_context::StaticPrefix::new("", "", rt_context::ToolSchema[]), 1048576),
             history_loaded: false,
             compaction: [new_compaction(&self.settings.compaction)],
             approvals: Approval[],
@@ -3246,8 +3253,18 @@ impl Daemon {
             idle_goal_turns: 0,
             goal_active_ms,
             goal_resumed_ms,
-            cache: empty_cache_state()
+            cache: empty_cache_state(),
+            ctx_synced: false
         }
+    }
+
+    fn ensure_ctx_session(&mut self, si: u64) {
+        if self.sessions[si].ctx_synced {
+            return;
+        }
+        sid := self.sessions[si].sid;
+        ctx_upsert(self.ctx_store, &sid, self.sessions[si].cwd.bytes(), self.sessions[si].provider.bytes(), self.sessions[si].model.bytes());
+        self.sessions[si].ctx_synced = true;
     }
 
     fn session_prefs_path(&self, key: &[u8]) -> u8[] {
@@ -3368,7 +3385,7 @@ impl Daemon {
             };
             for info in &page.sessions {
                 s := self.new_session(info);
-                self.sessions.push(s);
+                self.push_session(s);
             }
             if !page.more || (page.sessions.len() == 0) {
                 break;
@@ -3378,17 +3395,67 @@ impl Daemon {
         ()
     }
 
-    fn find_session(&self, raw: &[u8]) -> u64? {
-        for i, s in &self.sessions {
-            if s.raw[..] == raw {
-                return Some(i);
-            }
+    fn hash_raw_id(raw: &[u8]) -> u64 {
+        mut h: u64 = 14695981039346656037;
+        for b in raw {
+            h = (h ^ b.u64()).wrap_mul(1099511628211);
         }
-        None
+        h ^ (h >> 33)
+    }
+
+    fn push_session(&mut self, s: Session) -> u64 {
+        idx := self.sessions.len();
+        self.sessions.push(s);
+        if (self.session_hash.len() == 0) || ((self.sessions.len() * 2) >= self.session_hash.len()) {
+            mut cap: u64 = 64;
+            while cap <= self.sessions.len() * 2 {
+                cap = cap * 2;
+            }
+            self.session_hash = u64[0; cap];
+            mask := cap - 1;
+            for i in self.sessions.len() {
+                mut slot := Daemon::hash_raw_id(&self.sessions[i].raw) & mask;
+                while self.session_hash[slot] != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                self.session_hash[slot] = i + 1;
+            }
+        } else {
+            mask := self.session_hash.len() - 1;
+            mut slot := Daemon::hash_raw_id(&self.sessions[idx].raw) & mask;
+            while self.session_hash[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.session_hash[slot] = idx + 1;
+        }
+        idx
+    }
+
+    fn find_session(&self, raw: &[u8]) -> u64? {
+        if (raw.len() != 16) || (self.session_hash.len() == 0) {
+            return None;
+        }
+        mask := self.session_hash.len() - 1;
+        mut slot := Daemon::hash_raw_id(raw) & mask;
+        loop {
+            entry := self.session_hash[slot];
+            if entry == 0 {
+                return None;
+            }
+            idx := entry - 1;
+            if self.sessions[idx].raw[..] == raw {
+                return Some(idx);
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     // Creates a durable session (id = the UUIDv7 that asked for it, so a replay is the same one).
     pub fn create_session(&mut self, raw_id: &[u8], cwd: &[u8], title: &[u8], provider: &[u8], model: &[u8]) -> DaemonError!u64 {
+        self.create_session_with_parent(raw_id, None, "/root", cwd, title, provider, model)
+    }
+
+    fn create_session_with_parent(&mut self, raw_id: &[u8], parent: SessionId?, team_path: &str, cwd: &[u8], title: &[u8], provider: &[u8], model: &[u8]) -> DaemonError!u64 {
         if let Some(i) = self.find_session(raw_id) {
             return i;
         }
@@ -3414,9 +3481,15 @@ impl Daemon {
         ct := c.text();
         pt := p.text();
         mt := m.text();
-        store_ok := match self.store.upsert_session(&sid, None, "/root", &ct, &pt, &mt) {
-            e: BorgError => false,
-            _ => true
+        store_ok := match &parent {
+            Some(ps) => match self.store.upsert_session(&sid, Some(ps), team_path, &ct, &pt, &mt) {
+                e: BorgError => false,
+                _ => true
+            },
+            None => match self.store.upsert_session(&sid, None, team_path, &ct, &pt, &mt) {
+                e: BorgError => false,
+                _ => true
+            }
         };
         if store_ok && (title.len() > 0) {
             tt := title.text();
@@ -3436,8 +3509,8 @@ impl Daemon {
         now := wall_ms().i64();
         info := stored ?? rt_durable::SessionInfo {
             session: sid,
-            parent: None,
-            team_path: "/root".to_string(),
+            parent,
+            team_path: team_path.to_string(),
             cwd: ct,
             provider: pt,
             model: mt,
@@ -3450,8 +3523,8 @@ impl Daemon {
             updated_ms: now
         };
         s := self.new_session(&info);
-        self.sessions.push(s);
-        idx := self.sessions.len() - 1;
+        idx := self.push_session(s);
+        self.ensure_ctx_session(idx);
         self.broadcast_summary(idx);
         if mem_fallback || self.disk_full {
             self.mark_disk_full(Some(idx));
@@ -3837,27 +3910,6 @@ impl Daemon {
 
     // ---- the poll(2) loop ----------------------------------------------------------------------
 
-    fn busy(&self) -> bool {
-        for s in &self.sessions {
-            if s.turn.active && ((s.turn.phase == Phase::Stream) || (s.turn.phase == Phase::Tools) || (s.turn.phase == Phase::Acp) || (s.turn.phase == Phase::Exec) || (s.turn.phase == Phase::Python) || (s.turn.phase == Phase::Compact)) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn has_live_bg(&self) -> bool {
-        for s in &self.sessions {
-            for sh in &s.bg_shells {
-                if !sh.done { return true; }
-            }
-            for c in &s.bg_cells {
-                if !c.done { return true; }
-            }
-        }
-        false
-    }
-
     // One poll(2) round (at most `timeout_ms`, 0 while a turn is streaming) and everything it made
     // ready. Returns false once the daemon is stopping.
     pub fn step(&mut self, timeout_ms: u64) -> bool {
@@ -3914,7 +3966,35 @@ impl Daemon {
                 timeout = timeout.min(1000);
             }
         }
+        mut running_io := false;
+        mut non_io := false;
+        mut any_bg := false;
         for s in &self.sessions {
+            if s.turn.active {
+                ph := s.turn.phase;
+                if (ph == Phase::Exec) || (ph == Phase::Python) {
+                    running_io = true;
+                } else if ph == Phase::Tools {
+                    non_io = true;
+                } else if ph == Phase::Acp {
+                    stage_due := (s.turn.acp_stage != AcpStage::Prompted) && (s.turn.acp_stage != AcpStage::Idle) && (s.turn.acp_stage_deadline_ms > 0) && (mono_ms() >= s.turn.acp_stage_deadline_ms);
+                    if (s.acp.len() == 0) || s.acp[0].has_queued() || stage_due || (s.turn.acp_cancelling && (s.turn.acp_cancel_deadline_ms > 0) && (mono_ms() >= s.turn.acp_cancel_deadline_ms)) {
+                        non_io = true;
+                    }
+                } else if ph == Phase::WaitAgent {
+                    if (s.turn.wait_deadline_ms > 0) && (mono_ms() >= s.turn.wait_deadline_ms) {
+                        non_io = true;
+                    }
+                } else if (ph == Phase::Compact) && (s.turn.compact.mode == CompactMode::AcpNative) {
+                    if (s.acp.len() == 0) || s.acp[0].has_queued() {
+                        non_io = true;
+                    }
+                } else if (ph == Phase::Stream) || (ph == Phase::Compact) {
+                    if (s.turn.stream.len() == 0) || s.turn.stream[0].has_pending() {
+                        non_io = true;
+                    }
+                }
+            }
             if s.turn.active && ((s.turn.phase == Phase::Acp) || ((s.turn.phase == Phase::Compact) && (s.turn.compact.mode == CompactMode::AcpNative))) && (s.acp.len() > 0) {
                 afd := s.acp[0].stdout_fd();
                 if afd >= 0 {
@@ -3992,6 +4072,7 @@ impl Daemon {
             }
             for sh in &s.bg_shells {
                 if !sh.done {
+                    any_bg = true;
                     if sh.out_open && (sh.proc.stdout_fd >= 0) {
                         fds.push(sh.proc.stdout_fd.wrap_i32());
                         ev.push(net_tunnel::POLLIN);
@@ -4004,6 +4085,7 @@ impl Daemon {
             }
             for c in &s.bg_cells {
                 if !c.done {
+                    any_bg = true;
                     sfd := c.worker.stdout_fd();
                     if sfd >= 0 {
                         fds.push(sfd);
@@ -4046,42 +4128,12 @@ impl Daemon {
         if self.warm_acp_deferred {
             timeout = 0;
         }
-        if self.busy() {
-            mut running_io := false;
-            mut non_io := false;
-            for s in &self.sessions {
-                if s.turn.active {
-                    if (s.turn.phase == Phase::Exec) || (s.turn.phase == Phase::Python) {
-                        running_io = true;
-                    } else if s.turn.phase == Phase::Tools {
-                        non_io = true;
-                    } else if s.turn.phase == Phase::Acp {
-                        stage_due := (s.turn.acp_stage != AcpStage::Prompted) && (s.turn.acp_stage != AcpStage::Idle) && (s.turn.acp_stage_deadline_ms > 0) && (mono_ms() >= s.turn.acp_stage_deadline_ms);
-                        if (s.acp.len() == 0) || s.acp[0].has_queued() || stage_due || (s.turn.acp_cancelling && (s.turn.acp_cancel_deadline_ms > 0) && (mono_ms() >= s.turn.acp_cancel_deadline_ms)) {
-                            non_io = true;
-                        }
-                    } else if s.turn.phase == Phase::WaitAgent {
-                        if (s.turn.wait_deadline_ms > 0) && (mono_ms() >= s.turn.wait_deadline_ms) {
-                            non_io = true;
-                        }
-                    } else if (s.turn.phase == Phase::Compact) && (s.turn.compact.mode == CompactMode::AcpNative) {
-                        if (s.acp.len() == 0) || s.acp[0].has_queued() {
-                            non_io = true;
-                        }
-                    } else if (s.turn.phase == Phase::Stream) || (s.turn.phase == Phase::Compact) {
-                        if (s.turn.stream.len() == 0) || s.turn.stream[0].has_pending() {
-                            non_io = true;
-                        }
-                    }
-                }
-            }
-            if non_io {
-                timeout = 0;
-            } else if running_io {
-                timeout = timeout.min(20);
-            }
+        if non_io {
+            timeout = 0;
+        } else if running_io {
+            timeout = timeout.min(20);
         }
-        if self.has_live_bg() {
+        if any_bg {
             timeout = timeout.min(25);
         }
         if self.relay.enabled && !self.relay.live {
@@ -4761,6 +4813,9 @@ impl Daemon {
     }
 
     fn broadcast_summary(&mut self, si: u64) {
+        if self.sessions[si].parent.len() > 0 {
+            return;
+        }
         payload := enc_summary(&self.sessions[si]) ?? u8[];
         self.to_all(.SessionSummary, &payload);
     }
@@ -4809,25 +4864,21 @@ impl Daemon {
 
     fn block_append(&mut self, si: u64, block_id: u64, text: &[u8]) {
         bi := self.live_index(si, block_id) ?? return;
-        mut next := "".to_string();
-        mut meta := "".to_string();
-        mut thinking := false;
-        match &self.sessions[si].blocks[bi].block {
+        chunk := text.text();
+        mut fallback := false;
+        match &mut self.sessions[si].blocks[bi].block {
             .Markdown(m) => {
-                next = m.text.bytes().text();
-                meta = m.meta.bytes().text();
+                m.text.append(&chunk);
             },
             .Thinking(t) => {
-                next = t.text.bytes().text();
-                thinking = true;
+                t.text.append(&chunk);
             },
-            _ => {}
+            _ => {
+                fallback = true;
+            }
         }
-        next.append(&text.text());
-        if thinking {
-            self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: next, collapsed: false, duration_ms: None });
-        } else {
-            self.sessions[si].blocks[bi].block = Block::Markdown(borg_types::MarkdownBlock { text: next, meta });
+        if fallback {
+            self.sessions[si].blocks[bi].block = Block::Markdown(borg_types::MarkdownBlock { text: chunk, meta: "".to_string() });
         }
         seq := self.next_seq(si);
         self.sessions[si].blocks[bi].last_seq = seq;
@@ -4844,17 +4895,17 @@ impl Daemon {
         bi := self.live_index(si, block_id) ?? return;
         match &mut self.sessions[si].blocks[bi].block {
             .ToolCall(tc) => {
-                mut next := tc.output_preview.bytes().copy();
-                next.append(text);
                 max_live: u64 = 24000;
-                if next.len() > max_live {
+                if tc.output_preview.len() + text.len() <= max_live {
+                    tc.output_preview.append(&text.to_text_lossy());
+                } else {
+                    mut next := tc.output_preview.bytes().copy();
+                    next.append(text);
                     mut start := next.len() - max_live;
                     while (start < next.len()) && ((next[start] & 192) == 128) {
                         start += 1;
                     }
                     tc.output_preview = next[start..next.len()].to_text_lossy();
-                } else {
-                    tc.output_preview = next.to_text_lossy();
                 }
             },
             _ => { return; }
@@ -5310,6 +5361,9 @@ impl Daemon {
             welcome := enc_welcome(&self.keys.host_id, self.epoch) ?? u8[];
             self.send(i, .Welcome, welcome);
             for si in self.sessions.len() {
+                if self.sessions[si].parent.len() > 0 {
+                    continue;
+                }
                 summary := enc_summary(&self.sessions[si]) ?? u8[];
                 self.send(i, .SessionSummary, summary);
             }
@@ -5503,6 +5557,9 @@ impl Daemon {
             }
         } else if k == kind_u(.ListSessions) {
             for si in self.sessions.len() {
+                if self.sessions[si].parent.len() > 0 {
+                    continue;
+                }
                 summary := enc_summary(&self.sessions[si]) ?? u8[];
                 self.send(i, .SessionSummary, summary);
             }
@@ -5603,6 +5660,7 @@ impl Daemon {
             self.ack(i, &cmd, borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), b"", 0, b"");
             return;
         }
+        self.ensure_ctx_session(si);
         sid := self.sessions[si].sid;
         mut text := u8[];
         mut kickoff := u8[];
@@ -6517,6 +6575,7 @@ impl Daemon {
         if self.sessions[si].history_loaded {
             return;
         }
+        self.ensure_ctx_session(si);
         projector := match rt_context::PromptProjector::restore(self.ctx_store, &self.sessions[si].key, static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576) {
             p: rt_context::PromptProjector => p,
             e: BorgError => rt_context::PromptProjector::new(static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576)
@@ -12527,6 +12586,8 @@ impl Daemon {
     // delivers non-preemptively (`steer` waits for the active step's end_turn; `queue` waits for
     // the whole turn).
     pub fn team_send(&mut self, from: u64, to: u64, body: &[u8], wake: bool, steer: bool) -> DaemonError!string {
+        self.ensure_ctx_session(from);
+        self.ensure_ctx_session(to);
         from_sid := self.sessions[from].sid;
         to_sid := self.sessions[to].sid;
         self.bus.join(from_sid);
@@ -12887,6 +12948,7 @@ impl Daemon {
             }
         }
         self.validate_subagent_model(&prov, &mdl)?;
+        self.ensure_ctx_session(si);
         if self.team_of(&sid) == None {
             sup := match rt_subagents::SubagentSupervisor::new(self.ctx_store, sid, &cwd, &self.sessions[si].provider, &self.sessions[si].model) {
                 s: rt_subagents::SubagentSupervisor => s,
@@ -12905,7 +12967,7 @@ impl Daemon {
             return derr(f"{path} already exists".bytes());
         }
         raw := new_uuid();
-        ci := self.create_session(&raw, cwd.bytes(), name, &prov, &mdl)?;
+        ci := self.create_session_with_parent(&raw, Some(sid), &path, cwd.bytes(), name, &prov, &mdl)?;
         csid := self.sessions[ci].sid;
         match self.subs[ti].spawn(&parent_path, &name.text(), csid) {
             p: string => {},
@@ -12913,9 +12975,6 @@ impl Daemon {
                 return berr("spawn", &e);
             }
         }
-        prov_s := prov.text();
-        mdl_s := mdl.text();
-        self.store.upsert_session(&csid, Some(&sid), &path, &cwd, &prov_s, &mdl_s) ?? 0;
         self.sessions[ci].agent = path.bytes().text();
         self.sessions[ci].parent = self.sessions[si].raw.copy();
         self.sessions[ci].is_scout = is_scout;
@@ -13113,6 +13172,7 @@ impl Daemon {
             ti := self.resolve_optional_target(si, jget_str(params, b"target").bytes())?;
             action := jget_str(params, b"action").bytes().trim().to_lower().text();
             objective := jget_str(params, b"objective");
+            self.ensure_ctx_session(ti);
             budget := jget_u64(params, b"token_budget", 0);
             b: u64? = if budget > 0 { Some(budget) } else { None };
             tsid := self.sessions[ti].sid;
@@ -13188,6 +13248,7 @@ impl Daemon {
             for it in &p.items {
                 items.push(rt_subagents::PlanItemInput { id: Some(it.id), content: it.content.to_string(), status: it.status });
             }
+            self.ensure_ctx_session(si);
             items.push(rt_subagents::PlanItemInput { id: None, content, status: .Pending });
             match self.goals.update_plan(&sid, &items, Some(p.revision)) {
                 snap: rt_subagents::PlanSnapshot => {
@@ -13640,6 +13701,7 @@ impl Daemon {
             if self.sessions[si].is_scout && (ti != si) {
                 return derr(b"scouts cannot set another agent's goal");
             }
+            self.ensure_ctx_session(ti);
             tsid := self.sessions[ti].sid;
             budget := jget_u64(args, b"token_budget", 0);
             b: u64? = if budget > 0 { Some(budget) } else { None };
@@ -13699,6 +13761,7 @@ impl Daemon {
             if status_opt.is_none() && obj_opt.is_none() && b_opt.is_none() {
                 return derr(b"update_goal requires at least one of status, objective, or token_budget");
             }
+            self.ensure_ctx_session(ti);
             authorize := ti != si;
             g := match self.goals.modify_goal(&tsid, status_opt, obj_opt, b_opt, false, authorize) {
                 x: rt_subagents::Goal => x,
@@ -13753,6 +13816,7 @@ impl Daemon {
                     }
                 }
             }
+            self.ensure_ctx_session(si);
             exp := jget_u64(args, b"expected_revision", 0);
             e: u64? = if exp > 0 { Some(exp) } else { None };
             match self.goals.update_plan(&sid, &items, e) {
@@ -16238,6 +16302,7 @@ impl Daemon {
         to_sid := self.sessions[si].sid;
         steer := m.delivery == "steer";
         self.bus.join(from_sid);
+        self.ensure_ctx_session(si);
         self.bus.join(to_sid);
         delivery := if steer { rt_subagents::Delivery::Steer } else { rt_subagents::Delivery::Queue };
         was_waiting := self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::WaitAgent);
@@ -17885,8 +17950,15 @@ impl Daemon {
 
     fn step_cache_warming(&mut self) {
         now := mono_ms();
+        scan_idle := now >= self.cache_warm_scan_ms;
+        if scan_idle {
+            self.cache_warm_scan_ms = now + 1000;
+        }
         mode := self.effective_warming_mode();
         for si in self.sessions.len() {
+            if !scan_idle && (self.sessions[si].cache.warm_stream.len() == 0) {
+                continue;
+            }
             if self.sessions[si].cache.warm_stream.len() > 0 {
                 mut ws := self.sessions[si].cache.warm_stream.remove(0);
                 events := ws.poll_step(&mut self.http_pool);
@@ -19724,21 +19796,23 @@ fn mcp_json_server(name: &string, s: &json::Value) -> borg_config::McpServerConf
 }
 
 fn drain_outq(p: &mut Peer) {
+    if p.outq.len() == 0 {
+        return;
+    }
     mut blocked := [false; 4];
-    mut i: u64 = 0;
-    while i < p.outq.len() {
-        lane := p.outq[i].lane;
+    old := p.outq.replace(Out[]);
+    for o in old {
+        lane := o.lane;
         if blocked[lane] {
-            i += 1;
+            p.outq.push(o);
             continue;
         }
-        n := p.outq[i].payload.len();
+        n := o.payload.len();
         if (lane > 0) && (p.credit[lane] < n) {
             blocked[lane] = true;
-            i += 1;
+            p.outq.push(o);
             continue;
         }
-        o := p.outq.remove(i);
         sent := match p.tunnel.send(o.lane, o.kind, o.stream, o.payload.copy()) {
             e: net_mux::MuxError => {
                 false
@@ -19746,9 +19820,8 @@ fn drain_outq(p: &mut Peer) {
             _ => true
         };
         if !sent {
-            p.outq.insert(i, o);
             blocked[lane] = true;
-            i += 1;
+            p.outq.push(o);
             continue;
         }
         if lane > 0 {
