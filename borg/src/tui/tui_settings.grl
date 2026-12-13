@@ -145,7 +145,7 @@ fn lane_banked_resets(lane: u64) -> bool {
 }
 
 // Claude and Gemini finish a sign-in from a code pasted back into the sign-in view.
-pub fn lane_accepts_code(lane: u64) -> bool {
+fn lane_accepts_code(lane: u64) -> bool {
     return (lane == LANE_CLAUDE) || (lane == LANE_GEMINI);
 }
 

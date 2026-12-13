@@ -71,7 +71,7 @@ pub struct CapErr {
     pub msg: string
 }
 
-pub fn err(msg: &[u8]) -> CapErr {
+fn err(msg: &[u8]) -> CapErr {
     CapErr { msg: msg.text() }
 }
 
@@ -181,7 +181,7 @@ pub fn default_cli() -> Cli {
     }
 }
 
-pub fn clamp(v: u64, lo: u64, hi: u64) -> u64 {
+fn clamp(v: u64, lo: u64, hi: u64) -> u64 {
     if v < lo {
         return lo;
     }
@@ -236,7 +236,7 @@ pub fn parse_args(args: &string[]) -> Parsed {
 // Parses the arguments after the program name over `base` (defaults + config + environment), so a
 // flag wins over every other source. Numeric flags clamp into their ranges; unknown flags, missing
 // values and malformed enumerations are errors.
-pub fn parse_args_over(base: Cli, args: &string[]) -> Parsed {
+fn parse_args_over(base: Cli, args: &string[]) -> Parsed {
     mut cli := base;
     mut i: u64 = 0;
     while i < args.len() {
@@ -396,7 +396,7 @@ pub fn usage() -> string {
     s
 }
 
-pub fn mode_name(m: Mode) -> string {
+fn mode_name(m: Mode) -> string {
     match m {
         Mode::Auto => "auto".to_string(),
         Mode::Still => "still".to_string(),
@@ -404,14 +404,14 @@ pub fn mode_name(m: Mode) -> string {
     }
 }
 
-pub fn delivery_name(d: Delivery) -> string {
+fn delivery_name(d: Delivery) -> string {
     match d {
         Delivery::Steer => "steer".to_string(),
         Delivery::Queue => "queue".to_string()
     }
 }
 
-pub fn hold_button_name(b: HoldButton) -> string {
+fn hold_button_name(b: HoldButton) -> string {
     match b {
         HoldButton::Forward => "forward".to_string(),
         HoldButton::Back => "back".to_string(),
@@ -432,7 +432,7 @@ fn home_dir() -> string {
     env::var(b"HOME") ?? "/tmp".to_string()
 }
 
-pub fn expand_tilde(raw: &[u8]) -> string {
+fn expand_tilde(raw: &[u8]) -> string {
     if raw == b"~" {
         return home_dir();
     }
@@ -449,7 +449,7 @@ fn is_dir(path: &[u8]) -> bool {
     }
 }
 
-pub fn screenshot_dir(cli: &Cli) -> string {
+fn screenshot_dir(cli: &Cli) -> string {
     if cli.dir.len() > 0 {
         return cli.dir.bytes().text();
     }
@@ -458,7 +458,7 @@ pub fn screenshot_dir(cli: &Cli) -> string {
 
 // ---------------------------------------------------------------- runtime dir & control (§7.2)
 
-pub fn current_uid() -> u32 {
+fn current_uid() -> u32 {
     mut u: u32 = 0;
     unsafe {
         u = c_getuid();
@@ -474,12 +474,12 @@ pub fn runtime_dir_for(xdg: &[u8], uid: u32) -> string {
     f"/tmp/borg-capture-{uid}"
 }
 
-pub fn runtime_dir() -> string {
+fn runtime_dir() -> string {
     xdg := env::var(b"XDG_RUNTIME_DIR") ?? "".to_string();
     runtime_dir_for(xdg.bytes(), current_uid())
 }
 
-pub fn borgd_socket_path() -> string {
+fn borgd_socket_path() -> string {
     sock := env::var(b"BORG_SOCKET") ?? "".to_string();
     if sock.len() > 0 {
         return sock;
@@ -504,7 +504,7 @@ pub enum Phase: u8 {
     Delivering = 5
 }
 
-pub fn phase_name(p: Phase) -> string {
+fn phase_name(p: Phase) -> string {
     match p {
         Phase::Starting => "starting".to_string(),
         Phase::CapturingStill => "capturing_still".to_string(),
@@ -571,7 +571,7 @@ pub struct ControlReply {
     pub action: string
 }
 
-pub fn parse_control_reply(line: &[u8]) -> ControlReply? {
+fn parse_control_reply(line: &[u8]) -> ControlReply? {
     let Some(v) = parse_json(line) else {
         return None;
     };
@@ -581,7 +581,7 @@ pub fn parse_control_reply(line: &[u8]) -> ControlReply? {
     Some(ControlReply { ok: jget_bool(&v, b"ok"), phase: jget_str(&v, b"phase"), action: jget_str(&v, b"action") })
 }
 
-pub fn control_reply_json(r: &ControlReply) -> json::Value {
+fn control_reply_json(r: &ControlReply) -> json::Value {
     jobj(json::Member[
         jm("ok", json::Value::Bool(r.ok)),
         jm("phase", jstr(r.phase.bytes())),
@@ -589,7 +589,7 @@ pub fn control_reply_json(r: &ControlReply) -> json::Value {
     ])
 }
 
-pub fn parse_control_request(line: &[u8]) -> string {
+fn parse_control_request(line: &[u8]) -> string {
     let Some(v) = parse_json(line) else {
         return "".to_string();
     };
@@ -598,23 +598,23 @@ pub fn parse_control_request(line: &[u8]) -> string {
 
 // ---------------------------------------------------------------- JSON helpers
 
-pub fn jm(key: &str, value: json::Value) -> json::Member {
+fn jm(key: &str, value: json::Value) -> json::Member {
     json::Member { key: key.to_string(), value: value }
 }
 
-pub fn jobj(members: json::Member[]) -> json::Value {
+fn jobj(members: json::Member[]) -> json::Value {
     json::Value::Object(members)
 }
 
-pub fn jstr(s: &[u8]) -> json::Value {
+fn jstr(s: &[u8]) -> json::Value {
     json::Value::Str(s.to_text_lossy())
 }
 
-pub fn jint(n: u64) -> json::Value {
+fn jint(n: u64) -> json::Value {
     json::Value::Int(n.i64())
 }
 
-pub fn jstrs(items: &string[]) -> json::Value {
+fn jstrs(items: &string[]) -> json::Value {
     mut out := json::Value[];
     for s in items {
         out.push(jstr(s.bytes()));
@@ -642,7 +642,7 @@ pub fn jget_str(v: &json::Value, key: &[u8]) -> string {
     "".to_string()
 }
 
-pub fn jget_bool(v: &json::Value, key: &[u8]) -> bool {
+fn jget_bool(v: &json::Value, key: &[u8]) -> bool {
     if let Some(x) = v.get(key) {
         if let Some(b) = x.as_bool() {
             return b;
@@ -660,7 +660,7 @@ pub fn jget_i64(v: &json::Value, key: &[u8], fallback: i64) -> i64 {
     fallback
 }
 
-pub fn jget_f64(v: &json::Value, key: &[u8], fallback: f64) -> f64 {
+fn jget_f64(v: &json::Value, key: &[u8], fallback: f64) -> f64 {
     if let Some(x) = v.get(key) {
         if let Some(n) = x.as_f64() {
             return n;
@@ -842,7 +842,7 @@ pub struct Child {
     pub exit_code: i64
 }
 
-pub fn no_child() -> Child {
+fn no_child() -> Child {
     p := ffi_sys::BorgProc {
         id: ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 },
         pgid: -1,
@@ -1027,7 +1027,7 @@ pub enum Acquire {
     Failed(string)
 }
 
-pub fn control_socket(dir: &[u8]) -> string {
+fn control_socket(dir: &[u8]) -> string {
     dir.text() + "/control.sock"
 }
 
@@ -1634,7 +1634,7 @@ pub fn build_prompt(
 }
 
 // Context hook environment (§7.3): BORG_CAPTURE_MODE|DIR|FILES|TARGET_*|WINDOW_*.
-pub fn context_env(is_multiframe: bool, dir: &[u8], frames: &Frame[], target: &Target, has_target: bool, window: &WindowInfo) -> string[] {
+fn context_env(is_multiframe: bool, dir: &[u8], frames: &Frame[], target: &Target, has_target: bool, window: &WindowInfo) -> string[] {
     mut envs := string[];
     for e in process::environment_entries() {
         if e.starts_with(b"BORG_CAPTURE_") {
@@ -1723,7 +1723,7 @@ pub fn clean_preview(raw: &[u8]) -> string {
     out.to_text_lossy()
 }
 
-pub fn parse_target(v: &json::Value) -> Target {
+fn parse_target(v: &json::Value) -> Target {
     mut t := empty_target();
     t.session_id = jget_str(v, b"session_id").to_lower();
     t.parent_session_id = jget_str(v, b"parent_session_id");
@@ -1767,7 +1767,7 @@ fn basename(path: &[u8]) -> string {
     path[start..end].text()
 }
 
-pub fn target_matches(t: &Target, needle: &[u8]) -> bool {
+fn target_matches(t: &Target, needle: &[u8]) -> bool {
     lower := needle.text().to_lower();
     if t.session_id.bytes().starts_with(lower.bytes()) {
         return true;
@@ -1869,7 +1869,7 @@ fn short_id(id: &[u8]) -> string {
     id[0..8].text()
 }
 
-pub fn target_title(t: &Target) -> string {
+fn target_title(t: &Target) -> string {
     if t.title.bytes().trim().len() > 0 {
         return t.title.bytes().trim().text();
     }
@@ -1926,7 +1926,7 @@ pub fn step_selection(selected: u64, delta: i64, n: u64) -> u64 {
     r.u64()
 }
 
-pub fn target_json(t: &Target) -> json::Value {
+fn target_json(t: &Target) -> json::Value {
     jobj(json::Member[
         jm("session_id", jstr(t.session_id.bytes())),
         jm("workspace", jstr(target_label(t).bytes())),
@@ -1961,7 +1961,7 @@ pub fn hud_item(t: &Target, focused: bool) -> HudItem {
     }
 }
 
-pub fn hud_targets_json(items: &HudItem[]) -> json::Value {
+fn hud_targets_json(items: &HudItem[]) -> json::Value {
     mut arr := json::Value[];
     for it in items {
         mut m := json::Member[
@@ -2055,7 +2055,7 @@ pub fn hud_sent_line(target: &HudItem, transcript: &[u8]) -> string {
     json::to_text(&jobj(m))
 }
 
-pub fn hud_close_line() -> string {
+fn hud_close_line() -> string {
     json::to_text(&jobj(json::Member[jm("close", json::Value::Bool(true))]))
 }
 
@@ -2204,7 +2204,7 @@ pub fn encode_prompt_command(r: &PromptRequest) -> borg_proto::Status!u8[] {
 
 // ---------------------------------------------------------------- environment helpers
 
-pub fn command_path(name: &[u8]) -> string {
+fn command_path(name: &[u8]) -> string {
     if name.contains(b"/") {
         if fs::exists(name) {
             return name.text();
@@ -2225,7 +2225,7 @@ pub fn command_path(name: &[u8]) -> string {
     "".to_string()
 }
 
-pub fn command_exists(name: &[u8]) -> bool {
+fn command_exists(name: &[u8]) -> bool {
     command_path(name).len() > 0
 }
 
@@ -2272,7 +2272,7 @@ fn i32_at(buf: &[u8], at: u64) -> i32 {
 }
 
 // Local time `YYYYmmdd-HHMMSS` for screenshot and burst names.
-pub fn local_stamp() -> string {
+fn local_stamp() -> string {
     secs := time::unix_seconds();
     mut tbuf := u8[];
     put_u64(&mut tbuf, secs);
@@ -2305,7 +2305,7 @@ fn cue_file(c: Cue) -> string {
 }
 
 // Fire-and-forget: the player is reaped by init when we exit (PDEATHSIG only on our death).
-pub fn play_cue(enabled: bool, c: Cue) {
+fn play_cue(enabled: bool, c: Cue) {
     if !enabled {
         return;
     }
@@ -2332,7 +2332,7 @@ pub fn play_cue(enabled: bool, c: Cue) {
     }
 }
 
-pub fn notify(enabled: bool, summary: &[u8], body: &[u8], critical: bool) {
+fn notify(enabled: bool, summary: &[u8], body: &[u8], critical: bool) {
     if !enabled || !command_exists(b"notify-send") {
         return;
     }
@@ -2353,7 +2353,7 @@ pub fn notify(enabled: bool, summary: &[u8], body: &[u8], critical: bool) {
     spawn(&argv, &none, false, false, false);
 }
 
-pub fn copy_to_clipboard(text: &[u8]) {
+fn copy_to_clipboard(text: &[u8]) {
     if (text.len() == 0) || !command_exists(b"wl-copy") {
         return;
     }
@@ -2674,7 +2674,7 @@ pub fn parse_dms_output(stdout: &[u8]) -> DmsResult {
     }
 }
 
-pub fn screenshot_backend(custom: &[u8]) -> string {
+fn screenshot_backend(custom: &[u8]) -> string {
     if custom.trim().len() > 0 {
         return "custom command".to_string();
     }
@@ -2870,7 +2870,7 @@ pub struct Pending {
     pub done: bool
 }
 
-pub fn borgd_send(sock: &[u8], id: u64, method: &[u8], params: json::Value) -> Pending {
+fn borgd_send(sock: &[u8], id: u64, method: &[u8], params: json::Value) -> Pending {
     mut p := Pending { fd: -1, buf: u8[], line: "".to_string(), done: true };
     sp := cstr_of(sock);
     mut out := ffi_sys::FdOut { val: -1 };
@@ -2980,7 +2980,7 @@ fn wait_pending(rt: &mut Rt, p: &mut Pending, timeout_ms: u64, cancellable: bool
     r
 }
 
-pub fn borgd_alive() -> bool {
+fn borgd_alive() -> bool {
     sp := cstr_of(borgd_socket_path().bytes());
     mut out := ffi_sys::FdOut { val: -1 };
     mut rc: i32 = 0;
@@ -3050,7 +3050,7 @@ pub fn workspace_dir(target: &[u8], home: &[u8]) -> string {
 }
 
 // The target for a workspace without a session: no id yet; delivery creates the session.
-pub fn new_session_target(dir: &[u8]) -> Target {
+fn new_session_target(dir: &[u8]) -> Target {
     mut t := empty_target();
     t.workspace = basename(dir);
     t.cwd = dir.text();
@@ -3059,7 +3059,7 @@ pub fn new_session_target(dir: &[u8]) -> Target {
     t
 }
 
-pub fn sessions_list_params(cli: &Cli) -> json::Value {
+fn sessions_list_params(cli: &Cli) -> json::Value {
     mut m := json::Member[jm("live", json::Value::Bool(true)), jm("top_level_first", json::Value::Bool(true))];
     if cli.target.len() > 0 {
         m.push(jm("match", jstr(cli.target.bytes())));
@@ -4369,7 +4369,7 @@ pub fn config_file(xdg_config_home: &[u8], home: &[u8]) -> string {
 }
 
 // The config file when it exists, else "".
-pub fn config_path() -> string {
+fn config_path() -> string {
     xdg := env::var(b"XDG_CONFIG_HOME") ?? "".to_string();
     p := config_file(xdg.bytes(), home_dir().bytes());
     if fs::exists(p.bytes()) {
@@ -4427,7 +4427,7 @@ fn delivery_of(v: &[u8]) -> Delivery? {
 
 // Applies an agent.toml document's `[capture]` table (and `steer_active`, the delivery default).
 // Returns false, leaving `cli` untouched, when the text is not valid TOML.
-pub fn apply_config(cli: &mut Cli, text: &str) -> bool {
+fn apply_config(cli: &mut Cli, text: &str) -> bool {
     mut doc := borg_config::Toml::Table([]);
     match borg_config::parse_toml(text) {
         d: borg_config::Toml => { doc = d; },
@@ -4524,7 +4524,7 @@ fn env_switch(value: &[u8], fallback: bool) -> bool {
 }
 
 // Applies BORG_CAPTURE_SCREENSHOT_COMMAND / _SOUNDS / _NOTIFICATIONS from `KEY=VALUE` entries.
-pub fn apply_env(cli: &mut Cli, entries: &string[]) {
+fn apply_env(cli: &mut Cli, entries: &string[]) {
     for e in entries {
         b := e.bytes();
         let Some(eq) = b.find(b"=") else {
@@ -4550,7 +4550,7 @@ pub fn resolve_cli(args: &string[], config_text: &str, env_entries: &string[], c
     parse_args_over(base, args)
 }
 
-pub fn process_env() -> string[] {
+fn process_env() -> string[] {
     mut out := string[];
     for e in process::environment_entries() {
         out.push(e.to_text_lossy());

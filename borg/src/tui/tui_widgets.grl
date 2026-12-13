@@ -18,12 +18,8 @@ use ffi_media;
 
 // ---- small text helpers ----
 
-pub fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
+fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
     return tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 };
-}
-
-fn line_of(spans: tui_markdown::StyledSpan[], fill: tui_term::Color) -> tui_markdown::StyledLine {
-    return tui_markdown::StyledLine { spans: spans, fill: fill };
 }
 
 fn copy_line(l: &tui_markdown::StyledLine) -> tui_markdown::StyledLine {
@@ -65,7 +61,7 @@ fn sub(a: u64, b: u64) -> u64 {
 }
 
 // `s` cut to at most `w` cells, ending in `…` when it was cut.
-pub fn fit_width(s: &[u8], w: u64) -> u8[] {
+fn fit_width(s: &[u8], w: u64) -> u8[] {
     if tui_term::text_width(s) <= w {
         return s.copy();
     }
@@ -839,7 +835,7 @@ pub fn pill_kind(code: u8) -> tui_chrome::PillKind {
     return kinds[code.u64().min(kinds.len() - 1)];
 }
 
-pub fn hovered_pill(s: &tui_state::TuiState) -> tui_chrome::PillKind? {
+fn hovered_pill(s: &tui_state::TuiState) -> tui_chrome::PillKind? {
     match s.hover {
         .StatusItem(k) => { return Some(pill_kind(k)); },
         _ => { return None; }
@@ -2329,7 +2325,7 @@ fn pending_row_display(p: &PendingPromptRow) -> u8[] {
     return out;
 }
 
-pub fn pending_input_height(prompts: &PendingPromptRow[], panel_w: u64, expanded: bool) -> u64 {
+fn pending_input_height(prompts: &PendingPromptRow[], panel_w: u64, expanded: bool) -> u64 {
     if prompts.len() == 0 {
         return 0;
     }
@@ -2423,7 +2419,7 @@ fn compute_layout_cached(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut 
     };
 }
 
-pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) -> Layout {
+fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) -> Layout {
     v := &m.settings.values;
     c := cols.u64();
     r := rows.u64();
@@ -2514,7 +2510,7 @@ pub struct Scrollbar {
 
 // §3.15: thumb height = max(6, track²/content) capped at the track, position proportional to the
 // scroll; hidden when the content fits.
-pub fn scrollbar_geometry(x: u16, track_y: u16, track_h: u16, content: u64, max_scroll: u64, first_visible: u64) -> Scrollbar {
+fn scrollbar_geometry(x: u16, track_y: u16, track_h: u16, content: u64, max_scroll: u64, first_visible: u64) -> Scrollbar {
     t := track_h.u64();
     if (content <= t) || (t == 0) {
         return Scrollbar { x: x, track_y: track_y, track_h: track_h, thumb_y: track_y, thumb_h: track_h, visible: false };
@@ -2781,7 +2777,7 @@ pub fn access_label(access: u64) -> &'static str {
     return "";
 }
 
-pub fn jump_visible(s: &tui_state::TuiState) -> bool {
+fn jump_visible(s: &tui_state::TuiState) -> bool {
     return !s.viewport.follow_tail && (s.viewport.scroll > 0);
 }
 
@@ -3535,7 +3531,7 @@ fn glitch_glyph(i: u64) -> u8[] {
 
 // OG `splash_logo_line`: `B O R G` in bold orange, one glyph per two columns; for the first 12
 // frames (110 ms each) of a pass one to four letters glitch into foreign glyphs and colours.
-pub fn splash_logo(elapsed_ms: u64, seed: u64) -> tui_markdown::StyledSpan[] {
+fn splash_logo(elapsed_ms: u64, seed: u64) -> tui_markdown::StyledSpan[] {
     phase := elapsed_ms / SPLASH_FRAME_MS;
     mut random := splitmix64(seed ^ phase.wrap_mul(11400714819323198485));
     roll := random % 100;
@@ -3708,7 +3704,7 @@ fn draw_launch_controls(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_st
 
 // ---- overlays ----
 
-pub fn risk_label(risk: u16) -> (u8[], tui_term::Style) {
+fn risk_label(risk: u16) -> (u8[], tui_term::Style) {
     if risk == 3 {
         return ("CRITICAL".bytes().copy(), tui_term::fg_attrs(tui_term::RED, tui_term::ATTR_BOLD));
     } else if risk == 2 {
@@ -4400,7 +4396,7 @@ fn draw_overlay(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state:
 
 // The settings screen over the whole terminal. Its hit regions go into the frame's hit map as
 // `HoverTarget::Settings(index)`, and the hovered one follows its target across the redraw.
-pub fn draw_settings_modal(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
+fn draw_settings_modal(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
     hover: u32? = match s.hover {
         .Settings(i) => Some(i),
         _ => None
@@ -4416,13 +4412,13 @@ pub fn draw_settings_modal(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut
 }
 
 // The running sign-in's QR code, link and pasted-code field over the whole terminal.
-pub fn draw_signin_modal(grid: &mut tui_term::CellGrid, m: &mut Model) {
+fn draw_signin_modal(grid: &mut tui_term::CellGrid, m: &mut Model) {
     m.settings.values.sign_in.render(grid);
 }
 
 // The enable-dictation steps as a list panel, with the step's explanation wrapped under the
 // options.
-pub fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
+fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
     d := &m.dictation_setup;
     mut rows := d.options();
     opt_count := rows.len();
@@ -4618,7 +4614,7 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
 // ---- mouse helpers (§4) ----
 
 // Lines per wheel event: clamp(ceil(viewport_h / 8), 1, 9).
-pub fn wheel_step_lines(viewport_h: u64) -> u64 {
+fn wheel_step_lines(viewport_h: u64) -> u64 {
     return ((viewport_h + 7) / 8).max(1).min(9);
 }
 
@@ -4747,7 +4743,7 @@ pub struct CellsFit {
 
 // Cells an image tile takes (§3.11): never upscaled, ≤ `max_rows` rows; 10×20 px cells assumed
 // when the terminal does not report its cell size.
-pub fn image_cells_px(w: u32, h: u32, max_cols: u32, max_rows: u32, cell_w: u32, cell_h: u32) -> CellsFit {
+fn image_cells_px(w: u32, h: u32, max_cols: u32, max_rows: u32, cell_w: u32, cell_h: u32) -> CellsFit {
     mut cols := ffi_media::U32Out { val: 0 };
     mut rows := ffi_media::U32Out { val: 0 };
     mut rc: i32 = 0;
@@ -4788,7 +4784,7 @@ fn detect_raw(req: &[u8], t: &[u8], tp: &[u8]) -> i32 {
     return p;
 }
 
-pub fn protocol_of(p: i32) -> ffi_media::BorgImgProtocol {
+fn protocol_of(p: i32) -> ffi_media::BorgImgProtocol {
     if p == 1 {
         return .Kitty;
     } else if p == 2 {

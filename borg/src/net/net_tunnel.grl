@@ -307,7 +307,7 @@ pub fn split_host_port(addr: &[u8]) -> (u8[], u8[])? {
 
 // Resolves numeric or DNS `host:port` through getaddrinfo (IPv4 and IPv6). An empty host or `*`
 // with `passive` is the wildcard bind address.
-pub fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
+fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
     (host, port) := split_host_port(addr) ?? return NetError::Resolve;
     if port.len() == 0 {
         return NetError::Resolve;
@@ -1702,7 +1702,7 @@ pub enum Framing: u8 {
     WsServer = 2
 }
 
-pub fn ws_mask() -> [4]u8 {
+fn ws_mask() -> [4]u8 {
     r := random_bytes(4);
     return [r[0], r[1], r[2], r[3]];
 }

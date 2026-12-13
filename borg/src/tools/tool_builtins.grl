@@ -349,7 +349,7 @@ pub struct ReadResult {
     pub next_offset_line: u64
 }
 
-pub fn read_file(ctx: &ToolContext, req: &ReadRequest) -> ToolError!ReadResult {
+fn read_file(ctx: &ToolContext, req: &ReadRequest) -> ToolError!ReadResult {
     abs := resolve(ctx, b"read_file", tool_registry::ToolEffectClass::ReadOnly, req.path.bytes())?;
     (found, data) := read_existing(&abs)?;
     if !found {
@@ -436,7 +436,7 @@ pub struct WriteResult {
     pub capture: PreEditCapture
 }
 
-pub fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
+fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
     abs := resolve(
         ctx,
         b"write_file",
@@ -509,7 +509,7 @@ fn occurrences(hay: &[u8], needle: &[u8]) -> u64[] {
     at
 }
 
-pub fn edit_file(ctx: &ToolContext, req: &EditRequest) -> ToolError!EditResult {
+fn edit_file(ctx: &ToolContext, req: &EditRequest) -> ToolError!EditResult {
     abs := resolve(
         ctx,
         b"edit_file",
@@ -579,7 +579,7 @@ fn kind_name(k: fs::Kind) -> string {
 
 // Sorted entries of `path` (recursively, depth-first, to `max_depth` levels when `recursive`),
 // skipping `.git`, at most `limit` of them.
-pub fn list_files(
+fn list_files(
     ctx: &ToolContext,
     path: &[u8],
     limit: u64,
@@ -650,7 +650,7 @@ pub struct SearchResult {
     pub engine: string
 }
 
-pub fn search_files(
+fn search_files(
     ctx: &ToolContext,
     pattern: &[u8],
     path: &[u8],
@@ -1035,7 +1035,7 @@ pub fn terminate(p: &ffi_sys::BorgProc, grace_ms: u64) -> (i64, i64) {
 }
 
 // Runs `argv` to completion or `timeout_ms`, capturing at most `cap` bytes of each stream.
-pub fn run_argv(argv: &string[], cwd: &[u8], timeout_ms: u64, cap: u64) -> ToolError!ProcOutput {
+fn run_argv(argv: &string[], cwd: &[u8], timeout_ms: u64, cap: u64) -> ToolError!ProcOutput {
     started := now_ms();
     p := spawn(argv, cwd, false)?;
     mut out := ProcOutput {
@@ -1400,7 +1400,7 @@ fn done(v: json::Value) -> BuiltinReply {
     }
 }
 
-pub fn jstr(s: &[u8]) -> json::Value {
+fn jstr(s: &[u8]) -> json::Value {
     json::Value::Str(s.to_text_lossy())
 }
 
@@ -1408,11 +1408,11 @@ pub fn jint(n: u64) -> json::Value {
     json::Value::Int(n.i64())
 }
 
-pub fn put(ms: &mut json::Member[], key: &str, v: json::Value) {
+fn put(ms: &mut json::Member[], key: &str, v: json::Value) {
     ms.push(json::Member { key: key.to_string(), value: v });
 }
 
-pub fn arg_str(args: &json::Value, key: &[u8]) -> string? {
+fn arg_str(args: &json::Value, key: &[u8]) -> string? {
     if let Some(v) = args.get(key) {
         if let Some(s) = v.as_str() {
             return Some(s.text());
@@ -1421,7 +1421,7 @@ pub fn arg_str(args: &json::Value, key: &[u8]) -> string? {
     None
 }
 
-pub fn arg_u64(args: &json::Value, key: &[u8], fallback: u64) -> u64 {
+fn arg_u64(args: &json::Value, key: &[u8], fallback: u64) -> u64 {
     if let Some(v) = args.get(key) {
         if let Some(n) = v.as_i64() {
             if n >= 0 {
@@ -1437,7 +1437,7 @@ pub fn arg_u64(args: &json::Value, key: &[u8], fallback: u64) -> u64 {
     fallback
 }
 
-pub fn arg_bool(args: &json::Value, key: &[u8], fallback: bool) -> bool {
+fn arg_bool(args: &json::Value, key: &[u8], fallback: bool) -> bool {
     if let Some(v) = args.get(key) {
         if let Some(b) = v.as_bool() {
             return b;

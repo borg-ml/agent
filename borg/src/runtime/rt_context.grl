@@ -490,7 +490,7 @@ pub const IMAGE_TOKENS: u64 = 1600;
 pub const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 
 // Deterministic estimate: one token per four bytes, rounded up.
-pub fn estimate_tokens(text: &[u8]) -> u64 {
+fn estimate_tokens(text: &[u8]) -> u64 {
     (text.len() + 3) / 4
 }
 
@@ -511,7 +511,7 @@ pub fn message_tokens(m: &ContextMessage) -> u64 {
     n
 }
 
-pub fn messages_tokens(messages: &ContextMessage[]) -> u64 {
+fn messages_tokens(messages: &ContextMessage[]) -> u64 {
     mut n: u64 = 0;
     for m in messages {
         n += message_tokens(m);
@@ -932,7 +932,7 @@ pub fn append_event(store: u64, session_id: &str, kind: u32, payload: &[u8], dur
 }
 
 // Every event of the session with seq > `after_seq`, oldest first.
-pub fn read_events(store: u64, session_id: &str, after_seq: u64) -> borg_types::BorgError!StoredEvent[] {
+fn read_events(store: u64, session_id: &str, after_seq: u64) -> borg_types::BorgError!StoredEvent[] {
     read_event_kinds(store, session_id, after_seq, None)
 }
 

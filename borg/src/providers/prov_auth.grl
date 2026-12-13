@@ -32,7 +32,7 @@ pub enum Provider: u8 {
     OpenCodeGo = 2
 }
 
-pub fn provider_name(p: Provider) -> &'static str {
+fn provider_name(p: Provider) -> &'static str {
     match p {
         .Claude => {
             return "claude";
@@ -421,7 +421,7 @@ pub fn claude_refresh_lock(dir: &[u8], timeout_ms: u64) -> AuthError!DirLock {
 }
 
 // The write lock serializing saves of a Claude authority: `<dir>/.storage-write.lock`.
-pub fn claude_write_lock(dir: &[u8], timeout_ms: u64) -> AuthError!DirLock {
+fn claude_write_lock(dir: &[u8], timeout_ms: u64) -> AuthError!DirLock {
     real := canonical_dir(dir)?;
     mut paths := string[];
     paths.push(f"{real}/.storage-write.lock");
@@ -436,7 +436,7 @@ pub struct Store {
     members: json::Member[]
 }
 
-pub fn load_store(path: &[u8]) -> AuthError!Store {
+fn load_store(path: &[u8]) -> AuthError!Store {
     let Some(data) = read_file(path) else {
         return Store { path: path.text(), members: json::Member[] };
     };
@@ -542,7 +542,7 @@ fn strings_of(v: &json::Value, key: &[u8]) -> string[] {
     out
 }
 
-pub fn claude_credentials_path(dir: &[u8]) -> string {
+fn claude_credentials_path(dir: &[u8]) -> string {
     f"{dir.text()}/.credentials.json"
 }
 
@@ -1387,7 +1387,7 @@ pub fn parse_lane(text: &[u8]) -> Lane? {
 }
 
 // Whether a subscription on this lane is connected by signing in with a browser.
-pub fn signs_in(lane: Lane) -> bool {
+fn signs_in(lane: Lane) -> bool {
     (lane == .Claude) || (lane == .Codex) || (lane == .Gemini) || (lane == .Grok) || (lane == .Muse) || (lane == .MistralVibe)
 }
 
@@ -1408,7 +1408,7 @@ pub enum AccountKind: u8 {
     ApiKey = 1
 }
 
-pub fn kind_name(kind: AccountKind) -> &'static str {
+fn kind_name(kind: AccountKind) -> &'static str {
     if kind == .Subscription {
         return "subscription";
     }
@@ -1524,7 +1524,7 @@ pub enum Strategy: u8 {
     SoonestReset = 2
 }
 
-pub fn strategy_id(s: Strategy) -> &'static str {
+fn strategy_id(s: Strategy) -> &'static str {
     match s {
         .Manual => {
             return "manual";

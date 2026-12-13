@@ -634,7 +634,7 @@ fn push_addr(out: &mut u8[], addr: u64) {
 }
 
 // SIGTERM to the child's group, SIGKILL after `grace_ms`, then reap. Idempotent on exited children.
-pub fn terminate_process(proc: &ffi_sys::BorgProc, grace_ms: u64) {
+fn terminate_process(proc: &ffi_sys::BorgProc, grace_ms: u64) {
     mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
     unsafe {
         if ffi_sys::borg_proc_try_wait(proc.id, &mut status) != 0 {
@@ -759,7 +759,7 @@ fn dirname(path: &[u8]) -> u8[] {
 
 // BORG_DISPLAY_BIN, then a `borg-display` next to this executable, then borg_cua_probe's answer
 // (which also searches PATH).
-pub fn discover_display_bin() -> string? {
+fn discover_display_bin() -> string? {
     if let Some(p) = process::var(b"BORG_DISPLAY_BIN") {
         if is_executable(&p) {
             return Some(p.text());
@@ -1027,7 +1027,7 @@ pub fn effective_gate(t: &tool_registry::CuaTarget) -> tool_registry::CuaGate {
 }
 
 // `borg_cua_canonical_args`: sorted keys, no whitespace, `confirmed`/`confirmation_token` dropped.
-pub fn canonical_args(args: &json::Value) -> CuaError!u8[] {
+fn canonical_args(args: &json::Value) -> CuaError!u8[] {
     text := json::to_text(args);
     mut buf: ffi_media::BorgBuf;
     mut rc: i32 = 0;
@@ -1916,7 +1916,7 @@ fn button_code(name: &string) -> CuaError!u64 {
 }
 
 // Linux evdev codes for one key name of a `ctrl+shift+t` chord.
-pub fn key_code(name: &[u8]) -> u64? {
+fn key_code(name: &[u8]) -> u64? {
     lower := name.to_lower();
     key_code_lower(&lower)
 }
@@ -2089,7 +2089,7 @@ fn key_code_lower(lower: &[u8]) -> u64? {
     }
 }
 
-pub fn key_codes(keys: &[u8]) -> CuaError!u64[] {
+fn key_codes(keys: &[u8]) -> CuaError!u64[] {
     mut out := u64[];
     for part in keys.split_byte('+') {
         let Some(code) = key_code(part) else {
@@ -2120,7 +2120,7 @@ fn png_size(data: &[u8]) -> (u32, u32) {
 
 // Returns `data` when it is at most `cap` bytes, else decodes it and re-encodes ever smaller
 // Lanczos downscales (aspect kept) until the PNG fits.
-pub fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
+fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
     if data.len() <= cap {
         (w, h) := png_size(data);
         return FittedPng { png: data.copy(), width: w, height: h, downscaled: false };

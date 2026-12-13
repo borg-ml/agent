@@ -610,7 +610,7 @@ fn push_cup(out: &mut u8[], x: u64, y: u64) {
 // gets one cursor move and one SGR delta, unchanged cells are skipped, and everything is wrapped
 // in a `?2026` synchronized update. Writes nothing at all when the frames are equal. Frames of
 // different sizes repaint every cell. Returns the number of cells written.
-pub fn diff_render(prev: &Frame, next: &Frame, out: &mut u8[]) -> u64 {
+fn diff_render(prev: &Frame, next: &Frame, out: &mut u8[]) -> u64 {
     cols := next.cols.u64();
     total := next.cells.len();
     same_size := (prev.cols == next.cols) && (prev.rows == next.rows) && (prev.cells.len() == total);

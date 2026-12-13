@@ -120,7 +120,7 @@ fn is_target(s: &[u8]) -> bool {
 }
 
 // Whether a comma-separated header list contains `token` (case-insensitive).
-pub fn list_has_token(list: &[u8], token: &[u8]) -> bool {
+fn list_has_token(list: &[u8], token: &[u8]) -> bool {
     for part in list.split_byte(44) {
         if eq_ignore_case(trim_ows(part), token) {
             return true;

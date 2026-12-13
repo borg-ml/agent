@@ -40,21 +40,21 @@ pub fn request_line(id: u64, method: &[u8], params: json::Value) -> string {
     line(o)
 }
 
-pub fn notification_line(method: &[u8], params: json::Value) -> string {
+fn notification_line(method: &[u8], params: json::Value) -> string {
     mut o := envelope();
     o.str("method", method);
     o.set("params", params);
     line(o)
 }
 
-pub fn result_line(id: &json::Value, result: json::Value) -> string {
+fn result_line(id: &json::Value, result: json::Value) -> string {
     mut o := envelope();
     o.set("id", prov_types::json_clone(id));
     o.set("result", result);
     line(o)
 }
 
-pub fn error_line(id: &json::Value, code: i64, message: &[u8]) -> string {
+fn error_line(id: &json::Value, code: i64, message: &[u8]) -> string {
     mut e := prov_types::JsonObject::new();
     e.set("code", .Int(code));
     e.str("message", message);
@@ -298,7 +298,7 @@ fn truncate_utf8(text: &[u8], max: u64) -> &[u8] {
     & text[..end]
 }
 
-pub fn steer_with_canceled_reply(steer: &[u8], canceled: &[u8]) -> string {
+fn steer_with_canceled_reply(steer: &[u8], canceled: &[u8]) -> string {
     shown := canceled.trim();
     if shown.len() == 0 {
         return steer.text();
@@ -1013,7 +1013,7 @@ fn permission_outcome(option: &[u8]) -> json::Value {
 
 // ---- MCP tool bridge (`borg __agent-mcp`, contract §4.3) -----------------------------------
 
-pub fn mcp_legacy_version() -> &'static str {
+fn mcp_legacy_version() -> &'static str {
     "2024-11-05"
 }
 

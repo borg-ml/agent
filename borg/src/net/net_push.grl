@@ -90,7 +90,7 @@ pub fn wake_host_id(b64: &[u8]) -> u8[]? {
 }
 
 // Device tokens are embedded in a path and JSON: only [A-Za-z0-9:_-] is accepted.
-pub fn valid_token(t: &[u8]) -> bool {
+fn valid_token(t: &[u8]) -> bool {
     if (t.len() == 0) || (t.len() > 4096) {
         return false;
     }
@@ -173,7 +173,7 @@ pub struct FcmConfig {
 }
 
 // RS256 OAuth2 JWT-bearer assertion for the service account.
-pub fn fcm_assertion(cfg: &FcmConfig, now_sec: u64) -> PushError!u8[] {
+fn fcm_assertion(cfg: &FcmConfig, now_sec: u64) -> PushError!u8[] {
     email := net_tunnel::cz(cfg.client_email[..]);
     aud := net_tunnel::cz(cfg.token_uri[..]);
     scope := net_tunnel::cz(FCM_SCOPE.bytes());
@@ -213,7 +213,7 @@ impl FcmClient {
 // ---- Payloads -------------------------------------------------------------------------------
 
 // APNs body: wake the app's extension; the only Borg data is the sealed blob.
-pub fn apns_payload(wake_b64: &[u8]) -> u8[] {
+fn apns_payload(wake_b64: &[u8]) -> u8[] {
     mut out := own(b"{\"aps\":{\"mutable-content\":1,\"content-available\":1},\"borg_wake\":\"");
     out.append(wake_b64);
     out.append(b"\"}");
@@ -221,7 +221,7 @@ pub fn apns_payload(wake_b64: &[u8]) -> u8[] {
 }
 
 // FCM HTTP v1 data-only message.
-pub fn fcm_payload(device_token: &[u8], wake_b64: &[u8]) -> u8[] {
+fn fcm_payload(device_token: &[u8], wake_b64: &[u8]) -> u8[] {
     mut out := own(b"{\"message\":{\"token\":\"");
     out.append(device_token);
     out.append(b"\",\"data\":{\"borg_wake\":\"");
@@ -283,7 +283,7 @@ pub fn hpack_literal(out: &mut u8[], name: &[u8], value: &[u8]) {
 
 // Complete client request: preface, SETTINGS (push disabled), HEADERS and one DATA frame on
 // stream 1.
-pub fn h2_request(method: &[u8], authority: &[u8], path: &[u8], headers: &net_http::Header[], body: &[u8]) -> u8[] {
+fn h2_request(method: &[u8], authority: &[u8], path: &[u8], headers: &net_http::Header[], body: &[u8]) -> u8[] {
     mut out := own(H2_PREFACE.bytes());
     out.append(h2_frame(H2_SETTINGS, 0, 0, b"\x00\x02\x00\x00\x00\x00")[..]);
     mut block := u8[];
@@ -305,7 +305,7 @@ pub fn h2_request(method: &[u8], authority: &[u8], path: &[u8], headers: &net_ht
     return out;
 }
 
-pub fn apns_request(authority: &[u8], device_token: &[u8], jwt: &[u8], topic: &[u8], high_priority: bool, wake_b64: &[u8]) -> u8[] {
+fn apns_request(authority: &[u8], device_token: &[u8], jwt: &[u8], topic: &[u8], high_priority: bool, wake_b64: &[u8]) -> u8[] {
     mut path := own(b"/3/device/");
     path.append(device_token);
     mut bearer := own(b"bearer ");

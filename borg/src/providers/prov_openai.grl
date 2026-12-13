@@ -5,13 +5,13 @@ use json;
 use strings;
 use prov_types;
 
-pub fn codex_url() -> &'static str {
+fn codex_url() -> &'static str {
     "https://chatgpt.com/backend-api/codex/responses"
 }
-pub fn api_url() -> &'static str {
+fn api_url() -> &'static str {
     "https://api.openai.com/v1/responses"
 }
-pub fn opencode_go_base_url() -> &'static str {
+fn opencode_go_base_url() -> &'static str {
     "https://opencode.ai/zen/go/v1"
 }
 
@@ -961,7 +961,7 @@ fn protected_field(key: &[u8]) -> bool {
     }
 }
 
-pub fn chat_url(base: &[u8]) -> string {
+fn chat_url(base: &[u8]) -> string {
     mut b := base.text();
     if b.ends_with("/chat/completions") {
         return b;

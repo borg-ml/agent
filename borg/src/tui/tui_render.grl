@@ -378,7 +378,7 @@ fn line_ranges_of(src: &[u8]) -> u8[][] {
 }
 
 // OG's elapsed readout: whole seconds and nothing under one (`4s`, `2m 05s`, `1h 03m`).
-pub fn format_elapsed(ms: u64) -> u8[] {
+fn format_elapsed(ms: u64) -> u8[] {
     secs := ms / 1000;
     mut out := u8[];
     if secs == 0 {
@@ -661,7 +661,7 @@ fn capitalize_first(s: &[u8]) -> u8[] {
 }
 
 // OG `tool_lifecycle_label`: progressive gerund + `…` while running, past tense when finished.
-pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
+fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
     norm := capitalize_first(name);
     if (norm == "Stop watch") || (norm == "Stopped watch") || (norm == "Stopping watch") {
         return (if complete { "Stopped watcher" } else { "Stopping watcher…" }).bytes().copy();
@@ -1518,7 +1518,7 @@ fn run_state(opts: &RenderOptions, start: u64) -> RunView? {
 
 // What forms an actions run: calls and reasoning, and the agent/peer messages exchanged mid-turn,
 // which are rows of the run rather than cards between runs.
-pub fn is_operation_entry(e: &RenderEntry) -> bool {
+fn is_operation_entry(e: &RenderEntry) -> bool {
     return (e.kind == .Tool) || (e.kind == .Thinking) || is_message_row(e);
 }
 
@@ -1617,7 +1617,7 @@ fn render_solo_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOpti
 
 // Whether two operation entries are the same kind of work so a consecutive run of them
 // folds into one counted inner action group (OG `borg_view::grouping::same_action_type`).
-pub fn same_action_type(left: &RenderEntry, right: &RenderEntry) -> bool {
+fn same_action_type(left: &RenderEntry, right: &RenderEntry) -> bool {
     if left.kind != right.kind {
         return false;
     }

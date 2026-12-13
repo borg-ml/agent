@@ -211,7 +211,7 @@ pub fn encode_steer_turn(cmd_id: &[u8], session: &[u8], turn_id: u64, text: &[u8
     return finish(&mut b, .SteerTurn);
 }
 
-pub fn encode_control_goal(cmd_id: &[u8], session: &[u8], action: u16, objective: &[u8]) -> borg_proto::Status!u8[] {
+fn encode_control_goal(cmd_id: &[u8], session: &[u8], action: u16, objective: &[u8]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::ControlGoalBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd_id)?;
@@ -281,7 +281,7 @@ pub fn encode_subscribe(session: &[u8], from_seq: u64?) -> borg_proto::Status!u8
     return finish(&mut b, .SubscribeSession);
 }
 
-pub fn encode_undo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_proto::Status!u8[] {
+fn encode_undo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::UndoToBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd_id)?;
@@ -290,7 +290,7 @@ pub fn encode_undo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_
     return finish(&mut b, .UndoTo);
 }
 
-pub fn encode_redo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_proto::Status!u8[] {
+fn encode_redo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::RedoToBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd_id)?;
@@ -299,7 +299,7 @@ pub fn encode_redo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_
     return finish(&mut b, .RedoTo);
 }
 
-pub fn encode_request_blob(transfer_id: &[u8], blob_id: &[u8]) -> borg_proto::Status!u8[] {
+fn encode_request_blob(transfer_id: &[u8], blob_id: &[u8]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::RequestBlobBuilder::init_root(&mut b)?;
     r.set_transfer_id(&mut b, transfer_id)?;
@@ -324,7 +324,7 @@ pub fn encode_switch_model(cmd_id: &[u8], session: &[u8], model: &[u8], effort: 
 }
 
 // ConfigureSession with only the non-empty fields set, so the session keeps the rest.
-pub fn encode_configure_session(cmd_id: &[u8], session: &[u8], provider: &[u8], model: &[u8], effort: &[u8]) -> borg_proto::Status!u8[] {
+fn encode_configure_session(cmd_id: &[u8], session: &[u8], provider: &[u8], model: &[u8], effort: &[u8]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::ConfigureSessionBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd_id)?;
@@ -342,7 +342,7 @@ pub fn encode_configure_session(cmd_id: &[u8], session: &[u8], provider: &[u8], 
 }
 
 // A call to a borgd extension: `action` with a JSON `payload`, the session when there is one.
-pub fn encode_invoke_extension(cmd_id: &[u8], session: &[u8], extension: &[u8], action: &[u8], payload: &[u8]) -> borg_proto::Status!u8[] {
+fn encode_invoke_extension(cmd_id: &[u8], session: &[u8], extension: &[u8], action: &[u8], payload: &[u8]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::InvokeExtensionBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd_id)?;
@@ -375,7 +375,7 @@ fn turn_state_detail(capnp: &[u8]) -> u8[] {
     return borg_proto::TurnStateChanged::root(&m).detail_bytes().copy();
 }
 
-pub fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::Status!borg_proto::Message<a> {
+fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::Status!borg_proto::Message<a> {
     info := borg_proto::message_info(kind_u64(kind)) ?? return borg_proto::Status::ERR_KIND;
     return borg_proto::decode_frame(kind_u64(kind), info.lane.u8().u64(), bytes);
 }
@@ -384,7 +384,7 @@ pub fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::
 
 // The `plan` extension widget payload: one item per line, `[x]` completed, `[~]` in progress,
 // `[!]` blocked, `[?]` awaiting review, `[ ]` pending.
-pub fn parse_plan(payload: &[u8]) -> tui_widgets::PlanEntry[] {
+fn parse_plan(payload: &[u8]) -> tui_widgets::PlanEntry[] {
     mut out := tui_widgets::PlanEntry[];
     for raw in payload.lines() {
         mut l := raw.trim();
@@ -504,7 +504,7 @@ fn is_active_turn_state(s: u16) -> bool {
     return (s == tui_widgets::TURN_QUEUED) || (s == tui_widgets::TURN_RUNNING) || (s == tui_widgets::TURN_AWAITING_APPROVAL) || (s == tui_widgets::TURN_AWAITING_INPUT) || (s == tui_widgets::TURN_CANCELLING);
 }
 
-pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64) -> tui_widgets::Item? {
+fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64) -> tui_widgets::Item? {
     w := rb.which();
     mut it := tui_widgets::Item::new(.Notice, block_id);
     if w == borg_proto::RENDER_BLOCK_WHICH_MARKDOWN {
@@ -1357,7 +1357,7 @@ fn banked_lines(out: &mut u8[], r: &json::Value, hint: bool, now_ms: u64, offset
 
 // The `/usage` card for a `usage.fetch` report (v1's layout): account limits, other logins on
 // the lane from `view`, and the session's token counts.
-pub fn usage_card(r: &json::Value, view: &tui_settings::LaneView, now_ms: u64, offset_s: i64) -> u8[] {
+fn usage_card(r: &json::Value, view: &tui_settings::LaneView, now_ms: u64, offset_s: i64) -> u8[] {
     lane := text_of(r, "lane");
     label := text_of(r, "label");
     width := usage_width(r);
@@ -1496,7 +1496,7 @@ fn report_heading(r: &json::Value) -> u8[] {
 
 // The "Banked resets" card for `/usage reset`, and the reset confirming would spend (None when
 // none can be redeemed now).
-pub fn reset_preview_card(r: &json::Value, now_ms: u64, offset_s: i64) -> (u8[], PendingReset?) {
+fn reset_preview_card(r: &json::Value, now_ms: u64, offset_s: i64) -> (u8[], PendingReset?) {
     none: PendingReset? = None;
     empty := json::Value[];
     resets := json_items(r, "banked") ?? &empty;
@@ -1549,7 +1549,7 @@ pub fn reset_preview_card(r: &json::Value, now_ms: u64, offset_s: i64) -> (u8[],
 }
 
 // The "Banked reset" card after a redeem: the result, then the windows as they are now.
-pub fn redeem_card(r: &json::Value, message: &[u8], now_ms: u64, offset_s: i64) -> u8[] {
+fn redeem_card(r: &json::Value, message: &[u8], now_ms: u64, offset_s: i64) -> u8[] {
     mut out := "Banked reset\n".bytes().copy();
     out.append(&report_heading(r));
     usage_line(&mut out, 16, "Result", message);
@@ -1610,7 +1610,7 @@ const NO_SHAPE: u64 = 255;
 // Models offered beside what borgd reports and the custom providers' models, aligned with OG:
 // Gemini 4 Neon on top (only Gemini model offered), then Claude, Codex, Muse Code, GLM, Kimi,
 // Qwen, Grok, and OpenRouter.
-pub fn frontier_models() -> u8[][] {
+fn frontier_models() -> u8[][] {
     mut out := u8[][];
     for m in [
         "gemini-4-neon",
@@ -10415,7 +10415,7 @@ fn line_end(text: &[u8], at: u64) -> u64 {
     return i;
 }
 
-pub fn basename(path: &[u8]) -> &[u8] {
+fn basename(path: &[u8]) -> &[u8] {
     mut end := path.len();
     while (end > 1) && (path[end - 1] == 47) {
         end -= 1;
@@ -11486,7 +11486,7 @@ pub fn flush_outbox(app: &mut AppController, c: u64, now: u64) -> u64 {
     return accepted;
 }
 
-pub fn flush_blobs(app: &mut AppController, c: u64, now: u64) -> u64 {
+fn flush_blobs(app: &mut AppController, c: u64, now: u64) -> u64 {
     mut sent: u64 = 0;
     while app.pending_blobs.len() != 0 {
         built := encode_request_blob(&app.pending_blobs[0].transfer_id, &app.pending_blobs[0].blob_id);

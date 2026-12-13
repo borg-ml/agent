@@ -62,7 +62,7 @@ fn kind_of(code: i32) -> ErrorKind {
 }
 
 // A store status as a `BorgError` whose subject is the operation; the message keeps the code.
-pub fn store_error(op: &str, code: i32) -> BorgError {
+fn store_error(op: &str, code: i32) -> BorgError {
     text := ffi_store::strerror(code).text();
     message := f"{text} (borg_store {code})";
     BorgError::about(kind_of(code), op, &message)
@@ -205,12 +205,6 @@ impl<a> Cursor<a> {
 
 fn put_u32(out: &mut u8[], v: u64) {
     for i in 4 {
-        out.push((v >> (8 * i)).wrap_u8());
-    }
-}
-
-fn put_u64(out: &mut u8[], v: u64) {
-    for i in 8 {
         out.push((v >> (8 * i)).wrap_u8());
     }
 }
@@ -1987,7 +1981,7 @@ pub fn read_blocks(
 }
 
 // The snapshot blob: magic, count, then length-prefixed RenderBlockCommit frames.
-pub fn encode_snapshot(session: &SessionId, blocks: &JournalBlock[]) -> BorgError!u8[] {
+fn encode_snapshot(session: &SessionId, blocks: &JournalBlock[]) -> BorgError!u8[] {
     mut out := u8[];
     put_u32(&mut out, SNAPSHOT_MAGIC.u64());
     put_u32(&mut out, blocks.len());
@@ -1998,7 +1992,7 @@ pub fn encode_snapshot(session: &SessionId, blocks: &JournalBlock[]) -> BorgErro
     out
 }
 
-pub fn decode_snapshot(bytes: &[u8]) -> BorgError!JournalBlock[] {
+fn decode_snapshot(bytes: &[u8]) -> BorgError!JournalBlock[] {
     mut c := Cursor::new(bytes);
     magic := c.uint(4);
     count := c.uint(4);

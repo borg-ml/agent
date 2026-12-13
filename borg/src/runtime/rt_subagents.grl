@@ -40,7 +40,7 @@ pub fn new_uuid() -> borg_types::Uuid {
     borg_types::Uuid::v7(ms.u64(), &random)!
 }
 
-pub fn now_ms() -> i64 {
+fn now_ms() -> i64 {
     mut ms: i64 = 0;
     unsafe {
         ms = ffi_sys::borg_wall_ms();
@@ -68,7 +68,7 @@ fn get_uuid(d: &mut rt_context::Dec) -> borg_types::Uuid? {
 
 // ---- Subagent supervisor ------------------------------------------------------------------------
 
-pub fn clone_phase(p: &borg_state_machines::SubagentPhase) -> borg_state_machines::SubagentPhase {
+fn clone_phase(p: &borg_state_machines::SubagentPhase) -> borg_state_machines::SubagentPhase {
     match p {
         .Starting => { return .Starting; },
         .Running(t) => { return .Running(t); },
@@ -87,7 +87,7 @@ pub fn clone_phase(p: &borg_state_machines::SubagentPhase) -> borg_state_machine
 }
 
 // borg_store's coarse session phase for a subagent phase.
-pub fn store_phase(p: &borg_state_machines::SubagentPhase) -> &'static str {
+fn store_phase(p: &borg_state_machines::SubagentPhase) -> &'static str {
     match p {
         .Running(_) | .Stopping => { return "running"; },
         .AwaitingApproval(_) => { return "waiting_approval"; },
@@ -123,7 +123,7 @@ pub fn valid_agent_name(name: &[u8]) -> bool {
 }
 
 // `/root` or `/root/<name>(/<name>)*`.
-pub fn valid_agent_path(path: &[u8]) -> bool {
+fn valid_agent_path(path: &[u8]) -> bool {
     if path == ROOT_PATH.bytes() {
         return true;
     }

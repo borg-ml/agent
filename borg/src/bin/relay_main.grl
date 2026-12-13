@@ -86,7 +86,7 @@ fn read_file(path: &[u8]) -> u8[]? {
 }
 
 // Parses the command line (`args[0]` is the program).
-pub fn parse_args(args: &string[]) -> Cli {
+fn parse_args(args: &string[]) -> Cli {
     mut cfg := default_config();
     mut i: u64 = 1;
     while i < args.len() {

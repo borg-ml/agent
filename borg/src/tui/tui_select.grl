@@ -112,7 +112,7 @@ impl TextSelection {
     }
 }
 
-pub fn point_le(a: TranscriptPoint, b: TranscriptPoint) -> bool {
+fn point_le(a: TranscriptPoint, b: TranscriptPoint) -> bool {
     return (a.row < b.row) || ((a.row == b.row) && (a.column <= b.column));
 }
 
@@ -928,7 +928,7 @@ pub fn apply_selection_to_grid(grid: &mut tui_term::CellGrid, viewport_x: u16, v
 
 // ---- logical offsets ----
 
-pub fn selection_line_selectable_width(line: &tui_markdown::StyledLine) -> u64 {
+fn selection_line_selectable_width(line: &tui_markdown::StyledLine) -> u64 {
     mut w: u64 = 0;
     for r in &selection_line_ranges(line) {
         w += r.end - r.end.min(r.start);
@@ -937,7 +937,7 @@ pub fn selection_line_selectable_width(line: &tui_markdown::StyledLine) -> u64 {
 }
 
 // Selectable cells before `column` on this row.
-pub fn selection_offset_for_column(line: &tui_markdown::StyledLine, column: u64) -> u64 {
+fn selection_offset_for_column(line: &tui_markdown::StyledLine, column: u64) -> u64 {
     mut offset: u64 = 0;
     for r in &selection_line_ranges(line) {
         if column <= r.start {
@@ -952,7 +952,7 @@ pub fn selection_offset_for_column(line: &tui_markdown::StyledLine, column: u64)
 }
 
 // The column of the `offset`-th selectable cell of this row (its end when past the last).
-pub fn selection_column_for_offset(line: &tui_markdown::StyledLine, offset: u64) -> u64 {
+fn selection_column_for_offset(line: &tui_markdown::StyledLine, offset: u64) -> u64 {
     ranges := selection_line_ranges(line);
     mut rest := offset;
     for r in &ranges {
@@ -992,7 +992,7 @@ fn logical_offset_for(lines: &tui_markdown::StyledLine[], range: SelectionRowRan
     return offset;
 }
 
-pub fn selection_range_for_point(point: SelectionPoint, ranges: &SelectionRowRange[]) -> SelectionRowRange? {
+fn selection_range_for_point(point: SelectionPoint, ranges: &SelectionRowRange[]) -> SelectionRowRange? {
     for i in ranges.len() {
         r := ranges[i];
         if (r.entry == point.entry) && (point.body_row >= r.body_start) && (point.body_row < r.body_end()) {
@@ -1424,7 +1424,7 @@ pub fn osc52_sequence(text: &[u8], tmux: bool) -> u8[]? {
     return Some(out);
 }
 
-pub fn is_remote_terminal(env: &process::Environment) -> bool {
+fn is_remote_terminal(env: &process::Environment) -> bool {
     return env.has("SSH_TTY") || env.has("SSH_CONNECTION");
 }
 
@@ -1588,7 +1588,7 @@ fn lower_ascii(s: &[u8]) -> u8[] {
     return out;
 }
 
-pub fn has_image_extension(path: &[u8]) -> bool {
+fn has_image_extension(path: &[u8]) -> bool {
     p := lower_ascii(path);
     return p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".webp") || p.ends_with(".gif");
 }

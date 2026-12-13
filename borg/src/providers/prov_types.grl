@@ -691,7 +691,7 @@ pub fn protocol_error(message: &[u8]) -> ProviderEvent {
 
 // 401 refreshes the credential and replays once; 408/429/5xx (incl. Anthropic 529) are
 // transient; everything else is fatal.
-pub fn classify_status(status: u64) -> HttpErrorClass {
+fn classify_status(status: u64) -> HttpErrorClass {
     if status == 401 {
         return .RefreshOnce;
     }

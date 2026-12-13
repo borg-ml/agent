@@ -922,7 +922,7 @@ fn valid_id(s: &[u8]) -> bool {
     true
 }
 
-pub fn valid_api_name(s: &[u8]) -> bool {
+fn valid_api_name(s: &[u8]) -> bool {
     if (s.len() == 0) || (s.len() > MAX_NAME_BYTES) {
         return false;
     }
@@ -973,7 +973,7 @@ fn safe_relative(s: &[u8]) -> bool {
 }
 
 // MAJOR.MINOR.PATCH[-pre][+build], numeric parts without leading zeros.
-pub fn parse_semver(s: &[u8]) -> (u64, u64, u64)? {
+fn parse_semver(s: &[u8]) -> (u64, u64, u64)? {
     mut core := s;
     if let Some(plus) = core.find(b"+") {
         core = &core[..plus];
@@ -1851,10 +1851,6 @@ pub fn activate(m: &Manifest, project: bool, host: &HostPolicy) -> Activation {
 
 pub fn tool_wire_name(id: &[u8], tool: &[u8]) -> string {
     f"ext__{id.text()}__{tool.text()}"
-}
-
-pub fn command_user_name(id: &[u8], command: &[u8]) -> string {
-    f"/ext:{id.text()}:{command.text()}"
 }
 
 pub fn mcp_server_name(id: &[u8], server: &[u8]) -> string {

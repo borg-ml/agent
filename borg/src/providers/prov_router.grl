@@ -1850,7 +1850,7 @@ pub fn claude_token_url() -> &'static str {
     "https://platform.claude.com/v1/oauth/token"
 }
 
-pub fn claude_profile_url() -> &'static str {
+fn claude_profile_url() -> &'static str {
     "https://api.anthropic.com/api/oauth/profile"
 }
 
@@ -2010,7 +2010,7 @@ fn pad2(n: u64) -> string {
     f"{n}"
 }
 
-pub fn refresh_openai(
+fn refresh_openai(
     auth: &prov_auth::AuthManager,
     token_url: &[u8],
     limits: &Limits,

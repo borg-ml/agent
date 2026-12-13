@@ -93,7 +93,7 @@ pub struct DaemonError {
     pub message: string
 }
 
-pub fn derr(message: &[u8]) -> DaemonError {
+fn derr(message: &[u8]) -> DaemonError {
     DaemonError { message: message.text() }
 }
 
@@ -101,7 +101,7 @@ fn berr(what: &str, e: &BorgError) -> DaemonError {
     DaemonError { message: f"{what}: {e.show()}" }
 }
 
-pub fn own(s: &[u8]) -> u8[] {
+fn own(s: &[u8]) -> u8[] {
     s.copy()
 }
 
@@ -119,11 +119,11 @@ pub fn mono_ms() -> u64 {
     net_tunnel::now_ms()
 }
 
-pub fn random_bytes(n: u64) -> u8[] {
+fn random_bytes(n: u64) -> u8[] {
     net_tunnel::random_bytes(n)
 }
 
-pub fn sha256(data: &[u8]) -> u8[] {
+fn sha256(data: &[u8]) -> u8[] {
     mut out := u8[0; 32];
     unsafe {
         ffi_media::borg_sha256(data, out.cptr_mut());
@@ -132,7 +132,7 @@ pub fn sha256(data: &[u8]) -> u8[] {
 }
 
 // Overwrites secret bytes in place before they are dropped.
-pub fn wipe(buf: &mut u8[]) {
+fn wipe(buf: &mut u8[]) {
     for i in buf.len() {
         buf[i] = 0;
     }
@@ -161,11 +161,11 @@ fn host_label() -> u8[] {
     own(buf[..n])
 }
 
-pub fn push_dec(out: &mut u8[], n: u64) {
+fn push_dec(out: &mut u8[], n: u64) {
     net_tunnel::push_dec(out, n);
 }
 
-pub fn dec(n: u64) -> string {
+fn dec(n: u64) -> string {
     mut out := u8[];
     push_dec(&mut out, n);
     out.text()
@@ -339,7 +339,7 @@ pub fn jint(n: u64) -> json::Value {
     json::Value::Int(n.i64())
 }
 
-pub fn jbool(b: bool) -> json::Value {
+fn jbool(b: bool) -> json::Value {
     json::Value::Bool(b)
 }
 
@@ -487,15 +487,15 @@ fn project_guidance(cwd: &[u8]) -> string {
     out
 }
 
-pub fn default_config_dir() -> string {
+fn default_config_dir() -> string {
     borg_paths::config_dir().text()
 }
 
-pub fn default_data_dir() -> string {
+fn default_data_dir() -> string {
     path_join(&borg_paths::data_dir(), b"borgd").text()
 }
 
-pub fn default_socket_path() -> string {
+fn default_socket_path() -> string {
     borg_paths::socket_path().text()
 }
 
@@ -625,7 +625,7 @@ pub fn free_identity(id: u64) {
     }
 }
 
-pub fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
+fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
     _ := mkdir_p(config_dir);
     root_key_path := path_join(config_dir, b"root.key");
     mut root: u64 = 0;
@@ -818,7 +818,7 @@ fn kind_u(k: borg_proto::Kind) -> u64 {
     k.u8().u64()
 }
 
-pub fn lane_of(kind: u64) -> u64 {
+fn lane_of(kind: u64) -> u64 {
     info := borg_proto::message_info(kind) ?? return 0;
     info.lane.u8().u64()
 }
@@ -1709,7 +1709,7 @@ pub struct Endpoint {
     pub addr: u8[]
 }
 
-pub fn parse_endpoint(url: &[u8]) -> Endpoint? {
+fn parse_endpoint(url: &[u8]) -> Endpoint? {
     mut rest := own(url);
     mut tls := true;
     mut port: u64 = 443;
@@ -2003,19 +2003,6 @@ fn uuid_v7_ms(u: &borg_types::Uuid) -> u64 {
         ms = (ms << 8) | u.bytes[i].u64();
     }
     ms
-}
-
-fn goal_json(g: &rt_subagents::Goal) -> json::Value {
-    created_v7 := uuid_v7_ms(&g.goal_id);
-    created_ms := if created_v7 != 0 { created_v7 } else { g.updated_ms.wrap_u64() };
-    mut ms := json::Member[jm("goal_id", jstr(g.goal_id.format().bytes())), jm("objective", jstr(g.objective.bytes())), jm("status", jstr(goal_status_name(g.status).bytes())), jm("created_ms", jint(created_ms)), jm("updated_ms", jint(g.updated_ms.wrap_u64()))];
-    match &g.token_budget {
-        Some(b) => {
-            ms.push(jm("token_budget", jint(b)));
-        },
-        None => {}
-    }
-    jobj(ms)
 }
 
 fn plan_json(p: &rt_subagents::PlanSnapshot) -> json::Value {

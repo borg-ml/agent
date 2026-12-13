@@ -7,21 +7,21 @@ use sha256;
 use net_http;
 use prov_types;
 
-pub fn oauth_url() -> &'static str {
+fn oauth_url() -> &'static str {
     "https://api.anthropic.com/v1/messages?beta=true"
 }
-pub fn default_base_url() -> &'static str {
+fn default_base_url() -> &'static str {
     "https://api.anthropic.com"
 }
-pub fn api_version() -> &'static str {
+fn api_version() -> &'static str {
     "2023-06-01"
 }
 // Claude Code wire identity this route is pinned to (contract §1.4).
 pub const CC_VERSION: string = "2.1.296";
-pub fn user_agent() -> &'static str {
+fn user_agent() -> &'static str {
     "claude-cli/2.1.296 (external, borg)"
 }
-pub fn oauth_betas() -> &'static str {
+fn oauth_betas() -> &'static str {
     "claude-code-20250219,oauth-2025-04-20"
 }
 
@@ -188,7 +188,7 @@ fn first_user_text(messages: &prov_types::Message[]) -> string {
     "".text()
 }
 
-pub fn fingerprint_text(text: &[u8]) -> string {
+fn fingerprint_text(text: &[u8]) -> string {
     units := utf8_to_utf16(text);
     mut sample := u8[];
     sample.append(b"59cf53e54c78");
@@ -208,7 +208,7 @@ pub fn fingerprint_text(text: &[u8]) -> string {
     hex[..3].text()
 }
 
-pub fn billing_system_text(messages: &prov_types::Message[], subagent: bool) -> string {
+fn billing_system_text(messages: &prov_types::Message[], subagent: bool) -> string {
     fp := fingerprint_text(first_user_text(messages).bytes());
     if subagent {
         return f"x-anthropic-billing-header: cc_version={CC_VERSION}.{fp}; cc_entrypoint=borg; cch=00000; cc_is_subagent=true;";
@@ -505,7 +505,7 @@ fn interleaved(model: &[u8]) -> bool {
 // Betas the request needs after the mandatory route ones, in order and without repeats: the
 // route's approved betas, interleaved thinking (every model but Claude 3), effort when the body
 // sends one, fast mode when it asks for it, and the 1-hour cache TTL the subscription route uses.
-pub fn effective_betas(req: &prov_types::TurnRequest, route: &Route) -> string[] {
+fn effective_betas(req: &prov_types::TurnRequest, route: &Route) -> string[] {
     mut out := string[];
     for b in &route.betas {
         push_unique(&mut out, b);

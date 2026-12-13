@@ -107,7 +107,7 @@ pub fn unpack_header(b: &[u8]) -> MuxError!borg_proto::FrameHeader {
 // ---- Admission ------------------------------------------------------------------------------
 
 // Kind/lane/size/flags rules every enqueued or received frame must satisfy.
-pub fn check_frame(lane: u64, kind: u64, flags: u64, len: u64) -> MuxError!() {
+fn check_frame(lane: u64, kind: u64, flags: u64, len: u64) -> MuxError!() {
     info := borg_proto::message_info(kind) ?? return MuxError::UnknownKind;
     if info.lane.u8().u64() != lane {
         return MuxError::LaneViolation;

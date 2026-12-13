@@ -62,7 +62,7 @@ pub fn worker_family(runtime: &[u8]) -> &'static str {
 }
 
 // borg_worker_bun.js next to the given borg_worker.py.
-pub fn bun_script_for(python_script: &[u8]) -> string {
+fn bun_script_for(python_script: &[u8]) -> string {
     mut cut: u64 = 0;
     for i in python_script.len() {
         if python_script[i] == 47 {
@@ -313,7 +313,7 @@ fn member(key: &str, v: json::Value) -> json::Member {
     json::Member { key: key.to_string(), value: v }
 }
 
-pub fn encode_frame(v: &json::Value) -> u8[] {
+fn encode_frame(v: &json::Value) -> u8[] {
     body := json::to_text(v);
     n := body.len();
     mut out := u8[];
@@ -1347,7 +1347,7 @@ fn with_say_field(schema_json: &[u8]) -> string {
 
 // v1 `add_action_metadata`: puts `action`, `blocking` and `async` first in a tool's input schema
 // and drops `action` from `required`. Use it on any other model-facing tool (e.g. `await_watchers`).
-pub fn add_action_metadata(schema_json: &[u8]) -> string {
+fn add_action_metadata(schema_json: &[u8]) -> string {
     root := parse_schema(schema_json);
     mut ms := json::Member[
         member("action", json::Value::Object(json::Member[
@@ -1433,7 +1433,7 @@ pub fn mcp_tool_json(t: &rt_context::ToolSchema) -> json::Value {
     ])
 }
 
-pub fn copy_tools(tools: &rt_context::ToolSchema[]) -> rt_context::ToolSchema[] {
+fn copy_tools(tools: &rt_context::ToolSchema[]) -> rt_context::ToolSchema[] {
     mut out := rt_context::ToolSchema[];
     for t in tools {
         out.push(rt_context::ToolSchema { name: t.name.text(), description: t.description.text(), input_schema_json: t.input_schema_json.text() });
@@ -1540,7 +1540,7 @@ pub fn temporary_worker_note(runtime: &[u8], busy_id: &[u8]) -> string {
 // ---- Code Mode system prompt and capability catalog ---------------------------------------------
 
 // The Code Mode block of the system prompt.
-pub fn code_mode_prompt() -> string {
+fn code_mode_prompt() -> string {
     "All tools on this harness run in code mode through `runtime_exec` (a persistent Python runtime by default, or Bun JavaScript/TypeScript via `runtime`). Include a short `action` summary first in every `runtime_exec` call so the live UI can display it while the code streams. The `borg` object is already preloaded in scope (do not `import borg`, and failures raise `borg.BorgError`). Variables, imports, and helper functions survive across calls. Batch related work into one terse Python `runtime_exec` call instead of spending a round-trip per action: read/search multiple files, run multi-file `borg.edit`/`borg.write` refactors, and verify with `borg.exec` or `borg.lsp_diagnostics` in a single turn using normal Python loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`). Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths, show=None, caption=None)` (inspect PNG/JPEG/WebP/GIF pixels without printing base64; automatically shows in the human's transcript on top-level sessions, pass `show=False` to inspect privately; subagents default to `show=False`), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm` and `cua.*` for desktop automation. Every capability named in the instructions or catalog below is called as `borg.<name>(**kwargs)` (for example `borg.get_goal()`, `borg.update_plan(...)`, `borg.spawn_agent(...)`, `borg.wait_agent()`, `borg.show_image(paths=[...])`, `borg.lsp_diagnostics(path=...)`). This is trusted user-authority execution, not a sandbox. Inside shell commands, `$BORG_AGENT_CLI` is the exact Borg executable when `borg` is not on PATH. Keep intermediate data in variables or files and print/return only concise results. `borg.show_image(paths=[...], caption=...)` both displays images in the human's transcript and attaches their pixels for you to inspect. Tool screenshots (`computer_use`) remain visible only to you unless shown with `borg.show_image` or `borg.image(..., show=True)`.".to_string()
 }
 
@@ -1559,12 +1559,12 @@ const BRIEF_ENUM_VALUES: u64 = 4;
 const NAME_MATCH: u64 = 8;
 
 // `name(field: type, optional?: type) — first sentence of the description`.
-pub fn signature(t: &rt_context::ToolSchema) -> string {
+fn signature(t: &rt_context::ToolSchema) -> string {
     render_signature(t, false)
 }
 
 // The prompt's form: at most four optional fields, long enums as `str`, no description.
-pub fn brief_signature(t: &rt_context::ToolSchema) -> string {
+fn brief_signature(t: &rt_context::ToolSchema) -> string {
     render_signature(t, true)
 }
 
@@ -1787,7 +1787,7 @@ fn ranked(tools: &rt_context::ToolSchema[], query: &[u8]) -> Ranked[] {
 
 // Capabilities ranked for `query` (name matches first, then description and field names), as
 // [{name, signature, description, input_schema}]; an empty query lists everything by name.
-pub fn capability_search(tools: &rt_context::ToolSchema[], query: &[u8], limit: u64) -> json::Value {
+fn capability_search(tools: &rt_context::ToolSchema[], query: &[u8], limit: u64) -> json::Value {
     mut items := json::Value[];
     for r in &ranked(tools, query) {
         if items.len() >= limit {

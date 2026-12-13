@@ -368,7 +368,7 @@ pub fn now_utc_timestamp() -> u8[] {
 
 // ---- filenames and paths ----
 
-pub fn format_extension(fmt: ExportFormat) -> u8[] {
+fn format_extension(fmt: ExportFormat) -> u8[] {
     match fmt {
         .Markdown => { return ".md".bytes().copy(); },
         .Json => { return ".json".bytes().copy(); }
@@ -680,7 +680,7 @@ fn secret_prefix_len(src: &[u8], at: u64) -> u64 {
     return 0;
 }
 
-pub fn sanitize_text(src: &[u8], home_dir: &[u8]) -> u8[] {
+fn sanitize_text(src: &[u8], home_dir: &[u8]) -> u8[] {
     mut home_len := home_dir.len();
     while (home_len > 1) && (home_dir[home_len - 1] == 47) {
         home_len -= 1;

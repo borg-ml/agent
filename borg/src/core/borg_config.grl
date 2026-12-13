@@ -1034,7 +1034,7 @@ impl BorgConfig {
 // credential store. MCP entries are read leniently: a malformed server keeps its error for status
 // instead of stopping the daemon.
 
-pub fn response_language_code(index: u64) -> &'static str {
+fn response_language_code(index: u64) -> &'static str {
     match index {
         0 => { return "auto"; },
         1 => { return "en"; },
@@ -1052,7 +1052,7 @@ pub fn response_language_code(index: u64) -> &'static str {
     }
 }
 
-pub fn ui_language_code(index: u64) -> &'static str {
+fn ui_language_code(index: u64) -> &'static str {
     match index {
         0 => { return "auto"; },
         1 => { return "en"; },
@@ -1736,7 +1736,7 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
     };
 }
 
-pub fn custom_providers_from_toml(root: &Toml) -> borg_types::BorgError!CustomProvider[] {
+fn custom_providers_from_toml(root: &Toml) -> borg_types::BorgError!CustomProvider[] {
     mut out: CustomProvider[] = [];
     table := root.get("custom_providers") ?? return out;
     match table {
@@ -2030,7 +2030,7 @@ pub fn load_toml_file(path: &str) -> borg_types::BorgError!Toml {
 
 // Writes `doc` to `path` atomically (a temporary file renamed over it), after checking the text
 // parses back.
-pub fn save_toml(path: &str, doc: &Toml) -> borg_types::BorgError!() {
+fn save_toml(path: &str, doc: &Toml) -> borg_types::BorgError!() {
     text := toml_to_text(doc);
     match parse_toml(&text) {
         d: Toml => {},
@@ -2107,7 +2107,7 @@ fn list_of(value: &str) -> string[] {
 // names it, `value` its text form. Aliases the screen sends (`response_streaming`,
 // `composer_cursor`, `prevent_sleep`, ...) land on their agent.toml keys; an empty text clears a
 // text setting.
-pub fn setting_writes(key: &str, value: &str) -> borg_types::BorgError!SettingWrite[] {
+fn setting_writes(key: &str, value: &str) -> borg_types::BorgError!SettingWrite[] {
     k := lowered(key);
     view: &str = value.trim();
     v := owned(view.bytes());

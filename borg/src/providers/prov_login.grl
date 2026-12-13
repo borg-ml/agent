@@ -110,7 +110,7 @@ pub fn pkce_challenge(verifier: &[u8]) -> string {
 
 // application/x-www-form-urlencoded as URL query builders write it: alphanumerics and `*-._`
 // stay, a space is `+`, every other byte is `%XX`.
-pub fn form_encode(text: &[u8]) -> string {
+fn form_encode(text: &[u8]) -> string {
     hex := "0123456789ABCDEF".bytes();
     mut out := u8[];
     for b in text {
@@ -652,7 +652,7 @@ fn exchange_grant(
 // Completes a Claude login with its code: the grant is exchanged and saved, then the account's
 // profile (plan, rate-limit tier, account binding) is recorded when the login can read it. A
 // profile that cannot be fetched leaves the saved login in place.
-pub fn exchange_claude_code(
+fn exchange_claude_code(
     login: &ClaudePkceLogin,
     code: &[u8],
     base: &[u8],
@@ -725,7 +725,7 @@ fn valid_user_code(code: &[u8]) -> bool {
 
 // Starts a device login for `file`: the code to approve at `verification_url`, polled at the
 // server's interval (1-60 s, 5 by default) for 15 minutes.
-pub fn begin_codex_device(
+fn begin_codex_device(
     file: &[u8],
     account: &[u8],
     selection: &[u8],
@@ -777,7 +777,7 @@ pub fn begin_codex_device(
 // Checks the approval once its interval has passed (HTTP 403/404 means not yet). Once approved,
 // the authorization code is exchanged and the login saved (0600, atomic) — unless the selected
 // authority (`selection`) changed since the login began.
-pub fn poll_codex_device(
+fn poll_codex_device(
     login: &mut CodexDeviceLogin,
     selection: &[u8],
     base: &[u8],
@@ -1057,7 +1057,7 @@ fn mistral_url_allowed(url: &[u8], base: &[u8]) -> bool {
     url.starts_with(origin) && ((url.len() == origin.len()) || (url[origin.len()] == '/'))
 }
 
-pub fn begin_mistral_vibe_login(
+fn begin_mistral_vibe_login(
     account: &[u8],
     base: &[u8],
     now_ms: u64
@@ -1097,7 +1097,7 @@ pub fn begin_mistral_vibe_login(
     }
 }
 
-pub fn poll_mistral_vibe_login(
+fn poll_mistral_vibe_login(
     login: &mut MistralVibeLogin,
     base: &[u8],
     now_ms: u64
@@ -1219,7 +1219,7 @@ fn vendor_login_argv(lane: prov_auth::Lane) -> string[]? {
     Some(argv)
 }
 
-pub fn begin_vendor_login(lane: prov_auth::Lane) -> prov_auth::AuthError!VendorCliLogin {
+fn begin_vendor_login(lane: prov_auth::Lane) -> prov_auth::AuthError!VendorCliLogin {
     let Some(argv) = vendor_login_argv(lane) else {
         return prov_auth::AuthError::Invalid(
             f"{prov_auth::lane_label(lane)} is not signed in through its CLI"
@@ -1315,7 +1315,7 @@ pub fn browser_elsewhere(env: &prov_auth::EnvVars) -> bool {
 
 // A progress line with its first `https://` word as the link and the word after "enter code " as
 // the code to enter.
-pub fn status_of_line(line: &[u8], accepts_code: bool) -> LoginStatus {
+fn status_of_line(line: &[u8], accepts_code: bool) -> LoginStatus {
     mut url := "".text();
     for word in line.split_whitespace() {
         if word.starts_with("https://") {

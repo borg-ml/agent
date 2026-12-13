@@ -298,7 +298,7 @@ impl InlineOut {
 
 // Parses inline markdown (bold, italic, strikethrough, code, links, escapes) into spans over
 // `base`. Link targets are appended to `links`; a span's `link` is `link_base` + its 1-based index.
-pub fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: u32) -> StyledSpan[] {
+fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: u32) -> StyledSpan[] {
     mut o := InlineOut { spans: StyledSpan[], buf: u8[], style: base, link: 0 };
     mut bold := false;
     mut italic := false;
@@ -2506,7 +2506,7 @@ pub fn diagnostic_lines(src: &[u8], width: u64) -> StyledLine[] {
 }
 
 // Command output and plain text: White, wrapped, no gutter.
-pub fn plain_lines(src: &[u8], width: u64, out: &mut StyledLine[]) {
+fn plain_lines(src: &[u8], width: u64, out: &mut StyledLine[]) {
     for r in &line_ranges(src) {
         wrap_spans(&StyledSpan[span(src[r.start..r.end], tui_term::fg(tui_term::WHITE))], width.max(1), &StyledSpan[], &StyledSpan[], tui_term::RESET, true, out);
     }

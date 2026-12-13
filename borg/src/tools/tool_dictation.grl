@@ -346,7 +346,7 @@ impl VadTracker {
 }
 
 // Byte range [start, end) of `pcm` holding speech, padded by `pad_ms`; None without speech.
-pub fn speech_bounds(pcm: &u8[], pad_ms: u64) -> (u64, u64)? {
+fn speech_bounds(pcm: &u8[], pad_ms: u64) -> (u64, u64)? {
     mut vad := VadTracker::new();
     mut first: u64? = None;
     mut last: u64 = 0;

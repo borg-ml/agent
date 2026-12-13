@@ -337,15 +337,6 @@ pub extern "C" lib "borg_crypto" fn borg_zstd_decompress(
     dst_len: &mut SizeOut
 ) -> i32;
 
-// The library's message for a status code.
-pub fn strerror(code: i32) -> u8[] {
-    mut text := u8[];
-    unsafe {
-        text = borg_crypto_strerror(code).to_bytes();
-    }
-    text
-}
-
 // The library version string ("borg_crypto 1.0.0").
 pub fn version() -> u8[] {
     mut text := u8[];

@@ -943,7 +943,7 @@ fn append_snippet(results: &mut SearchResult[], line: &[u8]) {
 
 // Label lines `Title:/URL:/Published:/Author:/Highlights:/Text:/Summary:`; `Title` starts a result,
 // highlight/text/summary values and unlabeled lines extend the snippet; results without a URL drop.
-pub fn parse_exa_mcp_text(text: &[u8]) -> SearchResult[] {
+fn parse_exa_mcp_text(text: &[u8]) -> SearchResult[] {
     mut results := SearchResult[];
     for line in text.lines() {
         if let Some(colon) = line.find(b":") {
@@ -1021,7 +1021,7 @@ fn hex_val(c: u8) -> u64? {
     None
 }
 
-pub fn percent_decode(s: &[u8]) -> u8[] {
+fn percent_decode(s: &[u8]) -> u8[] {
     mut out := u8[];
     mut i: u64 = 0;
     while i < s.len() {
@@ -1113,7 +1113,7 @@ fn find_element(html: &[u8], from: u64, class_name: &str) -> (u8[], u8[], u64)? 
     (html[open..tag_end].copy(), html[tag_end + 1..close].copy(), close)
 }
 
-pub fn parse_duckduckgo(body: &[u8]) -> SearchError!SearchResult[] {
+fn parse_duckduckgo(body: &[u8]) -> SearchError!SearchResult[] {
     if ddg_anomaly(body) {
         return failure(
             .DuckDuckGo,

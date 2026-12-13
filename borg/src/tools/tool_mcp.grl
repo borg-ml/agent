@@ -288,7 +288,7 @@ fn sanitize(name: &[u8], allow_dash: bool) -> string {
 }
 
 // A wire tool name with everything outside [A-Za-z0-9_-] replaced by `_`.
-pub fn normalize_tool_name(name: &[u8]) -> string {
+fn normalize_tool_name(name: &[u8]) -> string {
     sanitize(name, true)
 }
 
@@ -303,7 +303,7 @@ pub fn external_tool_name(server: &[u8], wire_tool: &[u8]) -> string {
 
 // An empty allowlist exposes everything; an entry matches the full name, the bare wire name, or
 // names the same tool once normalized.
-pub fn tool_allowed(spec: &McpServerSpec, full_name: &[u8], wire_name: &[u8]) -> bool {
+fn tool_allowed(spec: &McpServerSpec, full_name: &[u8], wire_name: &[u8]) -> bool {
     if spec.allowed_tools.len() == 0 {
         return true;
     }
@@ -528,7 +528,7 @@ fn modern_params(params: &json::Value, version: &[u8]) -> json::Value {
     jobj(members)
 }
 
-pub fn select_modern_version(supported: &string[]) -> string? {
+fn select_modern_version(supported: &string[]) -> string? {
     for v in supported {
         if v == CURRENT_PROTOCOL_VERSION {
             return Some(v.text());
@@ -551,7 +551,7 @@ fn string_list(v: &json::Value) -> string[] {
 
 // The outcome of a `server/discover` exchange: a usable modern version, the server's supported
 // list after -32022, or anything else (fall back to the legacy handshake).
-pub fn classify_discover(r: &McpResponse) -> ModernProbe {
+fn classify_discover(r: &McpResponse) -> ModernProbe {
     if let Some(error) = r.error.as_ref() {
         code := error.get(b"code") ?? return ModernProbe::Fallback;
         if (code.as_i64() ?? 0) != UNSUPPORTED_PROTOCOL_VERSION {
@@ -1109,7 +1109,7 @@ fn start_legacy(spec: &McpServerSpec) -> McpError!McpServerConn {
 }
 
 // Launches and handshakes one server (see the module comment for the negotiation).
-pub fn start_server(spec: &McpServerSpec) -> McpError!McpServerConn {
+fn start_server(spec: &McpServerSpec) -> McpError!McpServerConn {
     if spec.config_error.len() != 0 {
         return failed(f"MCP server `{spec.name}` is misconfigured: {spec.config_error}".bytes());
     }
@@ -1181,7 +1181,7 @@ fn tools_page(result: &json::Value, tools: &mut ListedTool[]) -> McpError!string
 
 // `tools/list` across pages: at most 100 pages under one 120 s deadline, a repeated cursor is an
 // error.
-pub fn list_tools(conn: &mut McpServerConn) -> McpError!ListedTool[] {
+fn list_tools(conn: &mut McpServerConn) -> McpError!ListedTool[] {
     deadline := tool_builtins::now_ms() + REQUEST_TIMEOUT_MS;
     mut never := || false;
     mut tools := ListedTool[];

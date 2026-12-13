@@ -303,7 +303,7 @@ fn is_hex_lower(c: u8) -> bool {
 }
 
 // Canonical lowercase `8-4-4-4-12` UUID text.
-pub fn is_uuid_text(s: &[u8]) -> bool {
+fn is_uuid_text(s: &[u8]) -> bool {
     if s.len() != 36 {
         return false;
     }

@@ -34,7 +34,7 @@ pub fn jm(key: &str, value: json::Value) -> json::Member {
     json::Member { key: key.to_string(), value: value }
 }
 
-pub fn jobj(members: json::Member[]) -> json::Value {
+fn jobj(members: json::Member[]) -> json::Value {
     json::Value::Object(members)
 }
 
@@ -101,7 +101,7 @@ pub fn get_str(v: &json::Value, key: &[u8]) -> string {
 }
 
 // The first `n` characters of `s` (a truncated trailing sequence is dropped).
-pub fn take_chars(s: &[u8], n: u64) -> string {
+fn take_chars(s: &[u8], n: u64) -> string {
     mut i: u64 = 0;
     mut count: u64 = 0;
     while (i < s.len()) && (count < n) {
@@ -341,7 +341,7 @@ pub fn spec_for_id(id: &[u8]) -> ServerSpec? {
 }
 
 // Whether `command` resolves: a path names a file, a bare name is searched on $PATH.
-pub fn command_available(command: &[u8]) -> bool {
+fn command_available(command: &[u8]) -> bool {
     if command.contains(b"/") {
         md := fs::metadata(command) ?? return false;
         return md.is_file();

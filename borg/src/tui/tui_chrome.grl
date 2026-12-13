@@ -43,7 +43,7 @@ pub const NO_OPTION: u64 = 18446744073709551615;
 pub const STATUS_SEPARATOR: string = " · ";
 
 // `s` cut to at most `w` cells, ending in `…` when it was cut.
-pub fn fit_width(s: &[u8], w: u64) -> u8[] {
+fn fit_width(s: &[u8], w: u64) -> u8[] {
     if tui_term::text_width(s) <= w {
         return s.copy();
     }
@@ -87,7 +87,7 @@ fn has_upper(s: &[u8]) -> bool {
 }
 
 // OG `fuzzy_matches`: every non-space needle character appears in order, case-insensitively.
-pub fn fuzzy_matches(hay: &[u8], needle: &[u8]) -> bool {
+fn fuzzy_matches(hay: &[u8], needle: &[u8]) -> bool {
     mut j: u64 = 0;
     for c in needle {
         if c == 32 {
@@ -238,7 +238,7 @@ pub enum IconStyle: u8 {
     Ascii = 2
 }
 
-pub fn icon_style_name(style: IconStyle) -> &'static str {
+fn icon_style_name(style: IconStyle) -> &'static str {
     if style == .NerdFont {
         return "Nerd Font";
     }
@@ -955,7 +955,7 @@ pub fn slash_command_needs_argument(command: &[u8]) -> bool {
 }
 
 // The one list of bindings, shared by the keybindings tooltip and the command palette.
-pub fn keybinding_reference() -> PickerOption[] {
+fn keybinding_reference() -> PickerOption[] {
     mut v := PickerOption[];
     keyrow(&mut v, "send", "Enter");
     keyrow(&mut v, "newline", "Shift+Enter");
@@ -1385,7 +1385,7 @@ pub fn parse_porcelain_v2(out: &[u8]) -> GitWorktreeStatus? {
 }
 
 // Runs git for `cwd` (no optional locks, output bounded to 256 KiB).
-pub fn read_git_status(cwd: &[u8]) -> GitWorktreeStatus? {
+fn read_git_status(cwd: &[u8]) -> GitWorktreeStatus? {
     mut argv := u8[][];
     argv.push(bytes_of("git"));
     argv.push(bytes_of("-C"));
@@ -1475,7 +1475,7 @@ impl GitStatusCache {
 }
 
 // OG `interactive_status_style`.
-pub fn interactive_style(hovered: bool, resting: tui_term::Color) -> tui_term::Style {
+fn interactive_style(hovered: bool, resting: tui_term::Color) -> tui_term::Style {
     if hovered {
         return st(tui_term::WHITE, tui_term::RESET, tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE);
     }
@@ -2293,7 +2293,7 @@ fn state_color(s: RunState) -> tui_term::Color {
 }
 
 // OG `permission_status_color`.
-pub fn access_color(access: &[u8]) -> tui_term::Color {
+fn access_color(access: &[u8]) -> tui_term::Color {
     if access == "manual approvals" {
         return tui_term::LIGHT_GREEN;
     }
@@ -2307,7 +2307,7 @@ pub fn access_color(access: &[u8]) -> tui_term::Color {
 }
 
 // Whole-second elapsed: `12s`, `1m 05s`, `2h 07m`.
-pub fn fmt_elapsed(ms: u64) -> u8[] {
+fn fmt_elapsed(ms: u64) -> u8[] {
     s := ms / 1000;
     mut out := u8[];
     if s < 60 {
@@ -2361,7 +2361,7 @@ pub fn fmt_goal_elapsed(ms: u64) -> u8[] {
 }
 
 // `128k`, `1.2M` token counts.
-pub fn fmt_tokens(n: u64) -> u8[] {
+fn fmt_tokens(n: u64) -> u8[] {
     mut out := u8[];
     if n >= 1000000 {
         out.append(&dec(n / 1000000));
@@ -2380,7 +2380,7 @@ pub fn fmt_tokens(n: u64) -> u8[] {
 }
 
 // OG `context_status`: `N% context left`, or `compaction imminent (N% left)` at 20% or less.
-pub fn context_label(input: &StatusInput) -> u8[] {
+fn context_label(input: &StatusInput) -> u8[] {
     if input.ctx_max == 0 {
         return u8[];
     }
@@ -2916,7 +2916,7 @@ fn hint_width(h: &Hint) -> u64 {
 }
 
 // OG `copy_notice_line`: `  notice  ` black on light green, bold. Returns the column after it.
-pub fn draw_copy_notice(grid: &mut tui_term::CellGrid, y: u16, cols: u16, notice: &[u8]) -> u16 {
+fn draw_copy_notice(grid: &mut tui_term::CellGrid, y: u16, cols: u16, notice: &[u8]) -> u16 {
     mut text := bytes_of("  ");
     text.append(notice);
     text.append("  ");

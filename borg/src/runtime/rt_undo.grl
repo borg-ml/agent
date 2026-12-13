@@ -97,7 +97,7 @@ fn put_image(out: &mut u8[], img: &FileImage) {
 
 // u32 magic, u64 turn_seq, u32 count, then per file: str path, pre image, post image; an image
 // is u8 existed, str sha256, u32 mode. Integers little-endian, str = u32 length + bytes.
-pub fn encode_manifest(turn_seq: Seq, files: &FileEntry[]) -> u8[] {
+fn encode_manifest(turn_seq: Seq, files: &FileEntry[]) -> u8[] {
     mut out := u8[];
     put_uint(&mut out, MANIFEST_MAGIC, 4);
     put_uint(&mut out, turn_seq.u64(), 8);
@@ -150,7 +150,7 @@ impl<a> Reader<a> {
     }
 }
 
-pub fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, FileEntry[]) {
+fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, FileEntry[]) {
     mut r := Reader { buf: bytes, pos: 0, bad: false };
     magic := r.uint(4);
     turn_seq := r.uint(8);
