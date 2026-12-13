@@ -7,6 +7,7 @@
 // respawn reported as `namespace_reset`), and shuts down without leaving processes behind.
 module tool_codemode;
 use ffi_sys;
+use host;
 use tool_builtins;
 use rt_context;
 use json;
@@ -813,114 +814,22 @@ impl CodeWorker {
         self.eval_with(ctx, code, timeout_ms, &mut none)
     }
 
-    // Runs one cell. `fallback` answers host operations other than the builtins and checkpoints
-    // (`borg_tool` calls arrive as ("borg_tool", {name, arguments})).
-    pub fn eval_with < F: FnMut(
-        &[u8],
-        &json::Value
-    ) -> HostReply > (
+    // Runs one cell to completion on the path the daemon polls. `fallback` answers host operations
+    // other than the builtins and checkpoints (`borg_tool` calls arrive as ("borg_tool",
+    // {name, arguments})).
+    pub fn eval_with<F: FnMut(&[u8], &json::Value) -> HostReply>(
         &mut self,
         ctx: &tool_builtins::ToolContext,
         code: &[u8],
         timeout_ms: u64,
         fallback: &mut F
     ) -> EvalOutcome {
-        mut out := blank_outcome();
-        started := tool_builtins::now_ms();
-        match self.start() {
-            e: tool_builtins::ToolError => {
-                out.error = e.show();
-                out.error_type = "WorkerStartError".to_string();
-                return out;
-            },
-            _ => {}
+        runtime := self.config.runtime.text();
+        mut run := self.begin_eval_as(runtime.bytes(), code, timeout_ms);
+        while !self.poll_eval(&mut run, ctx, fallback) {
+            host::sleep_ms(2);
         }
-        out.namespace_reset = self.reset_pending;
-        self.reset_pending = false;
-        id := self.next("e");
-        frame := json::Value::Object(
-            json::Member[
-                member("type", json::Value::Str("eval".to_string())),
-                member("id", json::Value::Str(id.text())),
-                member("code", json::Value::Str(code.to_text_lossy())),
-                member("runtime", json::Value::Str(self.config.runtime.text()))
-            ]
-        );
-        if !self.send(&frame) {
-            self.kill();
-            self.reset_pending = true;
-            out.error = "Code Mode worker control channel closed".to_string();
-            out.error_type = "WorkerCrashed".to_string();
-            out.worker_killed = true;
-            out.namespace_reset = true;
-            return out;
-        }
-        mut limit := timeout_ms;
-        if limit == 0 {
-            limit = DEFAULT_EVAL_TIMEOUT_MS;
-        }
-        mut deadline := started + limit;
-        mut cancel_sent := false;
-        loop {
-            match self.read_frame(deadline) {
-                .Frame(m) => {
-                    kind := field_str(&m, b"type");
-                    if kind == "host_call" {
-                        self.serve_host_call(ctx, &m, &mut out, fallback);
-                    } else if (kind == "result") && (field_str(&m, b"id") == id) {
-                        out.ok = field_bool(&m, b"ok");
-                        if let Some(v) = m.get(b"value") {
-                            out.value = clone_value(v);
-                        }
-                        out.stdout = field_str(&m, b"stdout");
-                        out.stderr = field_str(&m, b"stderr");
-                        out.error = field_str(&m, b"error");
-                        out.error_type = field_str(&m, b"error_type");
-                        out.cancelled = field_bool(&m, b"cancelled");
-                        out.execution_count = field_u64(&m, b"execution_count");
-                        out.rss_bytes = field_u64(&m, b"rss_bytes");
-                        break;
-                    }
-                },
-                .Timeout => {
-                    if !cancel_sent {
-                        cancel_sent = true;
-                        out.timed_out = true;
-                        cancel := json::Value::Object(
-                            json::Member[
-                                member("type", json::Value::Str("cancel".to_string())),
-                                member("target", json::Value::Str(id.text()))
-                            ]
-                        );
-                        if self.send(&cancel) {
-                            deadline = tool_builtins::now_ms() + self.config.cancel_grace_ms;
-                            continue;
-                        }
-                    }
-                    self.kill();
-                    self.reset_pending = true;
-                    out.ok = false;
-                    out.worker_killed = true;
-                    out.namespace_reset = true;
-                    out.error_type = "TimeoutError".to_string();
-                    out.error = f"cell exceeded {limit} ms and ignored cancellation; the worker was restarted";
-                    break;
-                },
-                .Eof => {
-                    self.crashed(&mut out, "the Code Mode worker exited");
-                    break;
-                },
-                .Bad(e) => {
-                    self.crashed(&mut out, f"Code Mode protocol error: {e}".bytes());
-                    break;
-                }
-            }
-        }
-        if out.timed_out && out.cancelled && (out.error_type.len() == 0) {
-            out.error_type = "cancelled".to_string();
-        }
-        out.duration_ms = tool_builtins::now_ms() - started;
-        out
+        run.outcome
     }
 
     fn crashed(&mut self, out: &mut EvalOutcome, why: &[u8]) {
