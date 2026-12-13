@@ -9563,6 +9563,18 @@ impl Daemon {
         self.apply_pending_steers(si);
     }
 
+    // Answers every call of the turn that has no result yet: the user's new message came first.
+    fn defer_unanswered_calls(&mut self, si: u64) {
+        n := self.sessions[si].turn.calls.len();
+        mut k := self.sessions[si].turn.results.len();
+        while k < n {
+            id := self.sessions[si].turn.calls[k].id.bytes().text();
+            self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
+            k += 1;
+        }
+        self.record_results(si);
+    }
+
     fn apply_pending_steers(&mut self, si: u64) {
         turn := self.sessions[si].turn.id;
         ph := self.sessions[si].turn.phase;
@@ -9608,25 +9620,11 @@ impl Daemon {
         } else if ph == Phase::Exec {
             // Move the running command to the background instead of killing it.
             self.background_running_shell(si, b"Command moved to background so you can answer the user's new message while it keeps running.");
-            n := self.sessions[si].turn.calls.len();
-            mut k := self.sessions[si].turn.results.len();
-            while k < n {
-                id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
-                k += 1;
-            }
-            self.record_results(si);
+            self.defer_unanswered_calls(si);
         } else if ph == Phase::Python {
             // Move the running Python cell to the background instead of killing it.
             self.background_running_cell(si, b"Python cell moved to background so you can answer the user's new message while it keeps running.");
-            n := self.sessions[si].turn.calls.len();
-            mut k := self.sessions[si].turn.results.len();
-            while k < n {
-                id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
-                k += 1;
-            }
-            self.record_results(si);
+            self.defer_unanswered_calls(si);
         } else if ph == Phase::WaitAgent {
             if self.sessions[si].turn.wait_block_id != 0 {
                 wcid := self.sessions[si].turn.wait_call_id.bytes().text();
@@ -9641,24 +9639,10 @@ impl Daemon {
             if wcid2.len() > 0 {
                 self.sessions[si].turn.results.push(ToolResult { id: wcid2, content: "interrupted: the user sent a new message".to_string(), is_error: false });
             }
-            n := self.sessions[si].turn.calls.len();
-            mut k := self.sessions[si].turn.results.len();
-            while k < n {
-                id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
-                k += 1;
-            }
-            self.record_results(si);
+            self.defer_unanswered_calls(si);
         } else if (ph == Phase::Tools) || (ph == Phase::Approval) {
             // Every announced call needs its result; unstarted calls are deferred cleanly.
-            n := self.sessions[si].turn.calls.len();
-            mut k := self.sessions[si].turn.results.len();
-            while k < n {
-                id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
-                k += 1;
-            }
-            self.record_results(si);
+            self.defer_unanswered_calls(si);
             mut ai: u64 = 0;
             while ai < self.sessions[si].approvals.len() {
                 if (self.sessions[si].approvals[ai].kind == 0) && (self.sessions[si].approvals[ai].turn == turn) {
@@ -11014,6 +10998,45 @@ impl Daemon {
         tool_builtins::new_context(self.sessions[si].cwd.bytes(), .FullAccess)
     }
 
+    // Runs a tool the daemon serves itself rather than through tool_builtins; None for any
+    // other name.
+    fn run_daemon_tool(&mut self, si: u64, c: &prov_types::ToolCall, name: &string, args: &json::Value, conf: tool_cua::Confirmation?) -> (bool, string, json::Value[])? {
+        no_images := json::Value[];
+        if (name == "python") || (name == tool_codemode::RUNTIME_EXEC_TOOL) {
+            (o, text) := self.run_runtime_exec(si, args);
+            return Some((o, text, no_images));
+        }
+        if name == "computer_use" {
+            (o, text) := self.computer_use(c.id.bytes(), args, conf);
+            return Some((o, text, no_images));
+        }
+        if name == "show_image" {
+            return Some(self.show_image_with_pixels(si, args));
+        }
+        if is_coordination_tool(name.bytes()) {
+            (o, text) := self.team_tool(si, name.bytes(), args);
+            return Some((o, text, no_images));
+        }
+        if (name == "list_extensions") || (name == "reload_extensions") {
+            if name == "reload_extensions" {
+                self.load_extensions();
+            }
+            return Some((true, json::to_text(&self.extensions_json()), no_images));
+        }
+        if name.starts_with("ext__") {
+            (o, text) := self.run_extension(si, name.bytes(), args);
+            return Some((o, text, no_images));
+        }
+        if tool_lsp::is_lsp_tool(name.bytes()) {
+            (o, text) := self.lsp_tool(si, name.bytes(), c.arguments.bytes());
+            return Some((o, text, no_images));
+        }
+        if name.starts_with("mcp__") {
+            return Some(self.mcp_call(name.bytes(), c.arguments.bytes()));
+        }
+        None
+    }
+
     // Executes a Borg tool invoked via the `borg_agent` MCP bridge (`borg __agent-mcp`) without
     // opening a duplicate ToolCallCard (ACP already renders a tool row for the MCP call).
     fn execute_mcp_bridge_tool(&mut self, si: u64, c: &prov_types::ToolCall, args: &json::Value) -> (ToolResult, json::Value[]) {
@@ -11024,49 +11047,13 @@ impl Daemon {
         if name == SEND_USER_MESSAGE_TOOL {
             return (self.send_user_message(si, c), json::Value[]);
         }
-        mut ok := false;
-        mut content := "".to_string();
-        mut imgs := json::Value[];
-        if (name == "python") || (name == tool_codemode::RUNTIME_EXEC_TOOL) {
-            (o, text) := self.run_runtime_exec(si, args);
-            ok = o;
-            content = text;
-        } else if name == "computer_use" {
-            (o, text) := self.computer_use(c.id.bytes(), args, None);
-            ok = o;
-            content = text;
-        } else if name == "show_image" {
-            (o, text, show_imgs) := self.show_image_with_pixels(si, args);
-            ok = o;
-            content = text;
-            imgs = show_imgs;
-        } else if is_coordination_tool(name.bytes()) {
-            (o, text) := self.team_tool(si, name.bytes(), args);
-            ok = o;
-            content = text;
-        } else if (name == "list_extensions") || (name == "reload_extensions") {
-            if name == "reload_extensions" {
-                self.load_extensions();
-            }
-            ok = true;
-            content = json::to_text(&self.extensions_json());
-        } else if name.starts_with("ext__") {
-            (o, text) := self.run_extension(si, name.bytes(), args);
-            ok = o;
-            content = text;
-        } else if tool_lsp::is_lsp_tool(name.bytes()) {
-            (o, text) := self.lsp_tool(si, name.bytes(), c.arguments.bytes());
-            ok = o;
-            content = text;
-        } else if name.starts_with("mcp__") {
-            (o, text, mcp_imgs) := self.mcp_call(name.bytes(), c.arguments.bytes());
-            ok = o;
-            content = text;
-            imgs = mcp_imgs;
-        } else {
-            return (ToolResult { id: c.id.bytes().text(), content: f"unsupported bridge tool {name}", is_error: true }, json::Value[]);
+        match self.run_daemon_tool(si, c, &name, args, None) {
+            Some(r) => {
+                (o, content, imgs) := r;
+                (ToolResult { id: c.id.bytes().text(), content, is_error: !o }, imgs)
+            },
+            None => (ToolResult { id: c.id.bytes().text(), content: f"unsupported bridge tool {name}", is_error: true }, json::Value[]),
         }
-        (ToolResult { id: c.id.bytes().text(), content, is_error: !ok }, imgs)
     }
 
     // Runs one tool call (after the permission gate) inside the durable effect sandwich, feeding
@@ -11110,46 +11097,15 @@ impl Daemon {
         mut imgs := json::Value[];
         mut exit: i32? = None;
         cwd := self.sessions[si].cwd.bytes().copy();
-        if (name == "python") || (name == tool_codemode::RUNTIME_EXEC_TOOL) {
-            (o, text) := self.run_runtime_exec(si, &args);
-            ok = o;
-            content = text;
-        } else if name == "computer_use" {
-            (o, text) := self.computer_use(c.id.bytes(), &args, conf);
-            ok = o;
-            content = text;
-        } else if name == "web_search" {
+        if name == "web_search" {
             (o, text) := self.web_search(&args);
             ok = o;
             content = text;
-        } else if name == "show_image" {
-            (o, text, show_imgs) := self.show_image_with_pixels(si, &args);
+        } else if let Some(r) = self.run_daemon_tool(si, c, &name, &args, conf) {
+            (o, text, served_imgs) := r;
             ok = o;
             content = text;
-            imgs = show_imgs;
-        } else if is_coordination_tool(name.bytes()) {
-            (o, text) := self.team_tool(si, name.bytes(), &args);
-            ok = o;
-            content = text;
-        } else if (name == "list_extensions") || (name == "reload_extensions") {
-            if name == "reload_extensions" {
-                self.load_extensions();
-            }
-            ok = true;
-            content = json::to_text(&self.extensions_json());
-        } else if name.starts_with("ext__") {
-            (o, text) := self.run_extension(si, name.bytes(), &args);
-            ok = o;
-            content = text;
-        } else if tool_lsp::is_lsp_tool(name.bytes()) {
-            (o, text) := self.lsp_tool(si, name.bytes(), c.arguments.bytes());
-            ok = o;
-            content = text;
-        } else if name.starts_with("mcp__") {
-            (o, text, mcp_imgs) := self.mcp_call(name.bytes(), c.arguments.bytes());
-            ok = o;
-            content = text;
-            imgs = mcp_imgs;
+            imgs = served_imgs;
         } else {
             match self.tool_context(si) {
                 ctx: tool_builtins::ToolContext => {
