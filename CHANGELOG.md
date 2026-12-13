@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.26.0)
+## Unreleased (since 0.26.1)
+
+## 0.26.1 (2026-12-13)
 
 - Fixed `borgd.exe` startup on Windows (`STATUS_ENTRYPOINT_NOT_FOUND` /
   `0xC0000139`): gated the POSIX `getrlimit`/`setrlimit` imports and
