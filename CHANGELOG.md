@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- Cold `borgd` startup is much faster (~20x faster on large histories with
+  hundreds of subagents): historical subagent turn states are inferred lazily
+  from the journal tail on demand instead of decoding every subagent's full
+  block history at boot, stdio MCP servers start on first non-ACP turn or
+  `mcp.status` instead of blocking daemon boot, and `borgd` opens its local
+  socket before incrementally resuming interrupted sessions on the event loop.
+
 - `/resume` and `borg resume` no longer show or resume into subagent
   sessions. The resume picker requests only top-level sessions from `borgd`
   (shrinking the payload ~9x), prunes legacy cached subagents without

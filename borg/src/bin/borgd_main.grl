@@ -303,6 +303,7 @@ fn start(given: Cli, raw_argv: &string[]) -> u64 {
         }
         cli.cfg.auto_update_borg = installed_borg_beside(cli.cfg.self_update_path.bytes());
     }
+    cli.cfg.defer_boot_work = true;
     raise_fd_limit();
     sigfd := install_signals();
     mut d := match rt_daemon::Daemon::start(cli.cfg) {

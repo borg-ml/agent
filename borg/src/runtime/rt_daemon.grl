@@ -467,6 +467,8 @@ pub struct DaemonConfig {
     pub auto_update_borg: string,
     // Pre-warm an idle `agy acp` process asynchronously on startup/connect for minimal Gemini TTFT.
     pub warm_acp: bool,
+    // Defer MCP server probing and interrupted-session resumption until after the local socket is open.
+    pub defer_boot_work: bool,
     // Credential discovery variables (HOME, *_API_KEY ...) layered over the process environment.
     pub env: prov_types::Header[]
 }
@@ -602,6 +604,7 @@ pub fn default_config() -> DaemonConfig {
         self_update_no_debounce: false,
         auto_update_borg: "".to_string(),
         warm_acp: false,
+        defer_boot_work: false,
         env: prov_types::Header[]
     }
 }
@@ -1671,6 +1674,7 @@ struct Session {
     // Last completed/failed/cancelled turn state and detail (for rich `list_agents`/`wait_agent`).
     last_turn_state: u16,
     last_turn_detail: string,
+    turn_state_inferred: bool,
     // Monotonic generation bumped when a child settles or asks approval (`wait_agent` dedupe).
     done_gen: u64,
     wait_seen_gen: u64,
@@ -2256,7 +2260,12 @@ pub struct Daemon {
     // Open-addressed hash table (stores session index + 1; 0 = empty) for O(1) find_session.
     session_hash: u64[],
     // Next mono_ms timestamp to scan idle sessions in step_cache_warming.
-    cache_warm_scan_ms: u64
+    cache_warm_scan_ms: u64,
+    // True once configured stdio MCP servers have been queried for tool schemas.
+    mcp_tools_loaded: bool,
+    // Deferred boot-time interrupted-session resumption cursor [boot_resume_idx .. boot_resume_end).
+    boot_resume_idx: u64,
+    boot_resume_end: u64
 }
 
 // A pre-started ACP agent's progress towards a ready session.
@@ -2790,7 +2799,10 @@ impl Daemon {
             mem_blobs_bytes: 0,
             model_images: ModelImage[],
             session_hash: u64[],
-            cache_warm_scan_ms: 0
+            cache_warm_scan_ms: 0,
+            mcp_tools_loaded: false,
+            boot_resume_idx: 0,
+            boot_resume_end: 0
         };
         d.init_self_update();
         match d.boot() {
@@ -2810,7 +2822,11 @@ impl Daemon {
         }
         self.load_pairings();
         self.open_peers();
-        self.load_mcp();
+        if self.cfg.defer_boot_work {
+            self.load_mcp_config();
+        } else {
+            self.load_mcp();
+        }
         self.load_extensions();
         self.load_model_catalog_cache();
         self.load_sessions()?;
@@ -2821,13 +2837,18 @@ impl Daemon {
         }
         self.bus = rt_subagents::TeamBus::restore(self.ctx_store, &members) ?? rt_subagents::TeamBus::new(self.ctx_store);
         self.recover();
-        self.resume_interrupted_on_boot();
         self.open_local()?;
         if self.cfg.listen.len() > 0 {
             self.open_direct()?;
         }
         if self.cfg.relay_url.len() > 0 {
             self.open_relay()?;
+        }
+        if self.cfg.defer_boot_work {
+            self.boot_resume_idx = 0;
+            self.boot_resume_end = self.sessions.len();
+        } else {
+            self.resume_interrupted_on_boot();
         }
         self.http_pool.warm_tls();
         if self.cfg.warm_acp {
@@ -3094,40 +3115,70 @@ impl Daemon {
 
     // ---- sessions ----------------------------------------------------------------------------
 
-    fn infer_turn_state_from_journal(&self, sid: &SessionId) -> (u16, string) {
-        blocks := rt_durable::read_blocks(&self.store, sid, borg_types::Seq(0)) ?? return (borg_proto::TURN_STATE_IDLE, "".to_string());
-        if blocks.len() == 0 {
-            return (borg_proto::TURN_STATE_IDLE, "".to_string());
-        }
-        mut saw_asst := false;
-        mut k := blocks.len();
-        while k > 0 {
-            k -= 1;
-            match &blocks[k].block {
-                .Notice(nb) => {
-                    if nb.code == "turn_failed" {
-                        return (borg_proto::TURN_STATE_FAILED, nb.text.bytes().text());
-                    }
-                    if nb.code == "turn_cancelled" {
-                        return (borg_proto::TURN_STATE_CANCELLED, nb.text.bytes().text());
-                    }
-                    if nb.code == "user_prompt" {
-                        if saw_asst {
-                            return (borg_proto::TURN_STATE_COMPLETED, "".to_string());
+    fn infer_turn_state_from_journal(&self, sid: &SessionId, next_turn: u64) -> (u16, string) {
+        // Scan the tail first so long subagent journals settle without decoding every historical block.
+        tail_from: u64 = if next_turn > 128 { next_turn - 128 } else { 0 };
+        mut pass: u64 = 0;
+        while pass < 2 {
+            from := if pass == 0 { tail_from } else { 0 };
+            pass += 1;
+            if (pass == 2) && (tail_from == 0) {
+                break;
+            }
+            blocks := rt_durable::read_blocks(&self.store, sid, borg_types::Seq(from)) ?? return (borg_proto::TURN_STATE_IDLE, "".to_string());
+            if blocks.len() == 0 {
+                if from == 0 {
+                    return (borg_proto::TURN_STATE_IDLE, "".to_string());
+                }
+                continue;
+            }
+            mut saw_asst := false;
+            mut k := blocks.len();
+            while k > 0 {
+                k -= 1;
+                match &blocks[k].block {
+                    .Notice(nb) => {
+                        if nb.code == "turn_failed" {
+                            return (borg_proto::TURN_STATE_FAILED, nb.text.bytes().text());
                         }
-                        break;
-                    }
-                },
-                .Markdown(_) => {
-                    saw_asst = true;
-                },
-                _ => {}
+                        if nb.code == "turn_cancelled" {
+                            return (borg_proto::TURN_STATE_CANCELLED, nb.text.bytes().text());
+                        }
+                        if nb.code == "user_prompt" {
+                            if saw_asst {
+                                return (borg_proto::TURN_STATE_COMPLETED, "".to_string());
+                            }
+                            return (borg_proto::TURN_STATE_IDLE, "".to_string());
+                        }
+                    },
+                    .Markdown(_) => {
+                        saw_asst = true;
+                    },
+                    _ => {}
+                }
+            }
+            if from == 0 {
+                if saw_asst {
+                    return (borg_proto::TURN_STATE_COMPLETED, "".to_string());
+                }
+                return (borg_proto::TURN_STATE_IDLE, "".to_string());
             }
         }
-        if saw_asst {
-            return (borg_proto::TURN_STATE_COMPLETED, "".to_string());
-        }
         (borg_proto::TURN_STATE_IDLE, "".to_string())
+    }
+
+    fn ensure_turn_state(&mut self, si: u64) {
+        if self.sessions[si].turn_state_inferred {
+            return;
+        }
+        self.sessions[si].turn_state_inferred = true;
+        sid := self.sessions[si].sid;
+        head := self.sessions[si].next_turn;
+        (inf_st, inf_det) := self.infer_turn_state_from_journal(&sid, head);
+        if inf_st != borg_proto::TURN_STATE_IDLE {
+            self.sessions[si].last_turn_state = inf_st;
+            self.sessions[si].last_turn_detail = inf_det;
+        }
     }
 
     fn new_session(&self, info: &rt_durable::SessionInfo) -> Session {
@@ -3179,13 +3230,7 @@ impl Daemon {
             }
         }
         was_running := (info.phase == "running") || (info.phase == "waiting") || (info.phase == "waiting_approval") || (info.phase == "queued");
-        if !has_saved_state && !was_running && (info.head_seq.u64() > 0) && info.parent.is_some() {
-            (inf_st, inf_det) := self.infer_turn_state_from_journal(&sid);
-            if inf_st != borg_proto::TURN_STATE_IDLE {
-                last_state = inf_st;
-                last_detail = inf_det;
-            }
-        }
+        turn_state_inferred := has_saved_state || was_running || (info.head_seq.u64() == 0) || info.parent.is_none();
         effort = self.clamp_model_effort(info.provider.bytes(), info.model.bytes(), effort.bytes());
         Session {
             sid,
@@ -3241,6 +3286,7 @@ impl Daemon {
             interrupted_by_parent: interrupted_parent,
             last_turn_state: last_state,
             last_turn_detail: last_detail,
+            turn_state_inferred,
             done_gen: 0,
             wait_seen_gen: 0,
             usage_calls: u_calls,
@@ -3568,55 +3614,64 @@ impl Daemon {
 
     // After a reboot or daemon crash, resume subagents that were mid-turn and root sessions with
     // an active /goal, and settle interrupted non-goal root sessions out of stale `running` phase.
+    fn resume_session_on_boot(&mut self, si: u64) -> bool {
+        was_running := self.sessions[si].was_running_on_boot;
+        // A crash between turns can leave an active goal idle. The saved goal clock
+        // avoids replaying the context journal of every idle session without a goal.
+        if self.sessions[si].archived || (!was_running && (self.sessions[si].goal_resumed_ms == 0)) {
+            return false;
+        }
+        self.sessions[si].was_running_on_boot = false;
+        if (self.sessions[si].approvals.len() > 0) || self.sessions[si].interrupted_by_parent {
+            self.stop_active_goal(si, .Paused);
+            if was_running {
+                self.mark_interrupted_by_restart(si);
+            }
+            return true;
+        }
+        // Repair older idle sessions whose stop didn't pause the goal. During a
+        // newer running turn last_turn_state still describes the previous turn.
+        if !was_running {
+            self.ensure_turn_state(si);
+        }
+        if !was_running && (self.sessions[si].last_turn_state == borg_proto::TURN_STATE_CANCELLED) {
+            self.stop_active_goal(si, .Paused);
+            return true;
+        }
+        if !was_running && (self.sessions[si].last_turn_state == borg_proto::TURN_STATE_FAILED) {
+            self.stop_active_goal(si, .Blocked);
+            return true;
+        }
+        if let Some(g) = self.active_goal(si) {
+            if !self.continue_goal(si, &g) && was_running {
+                // A blocked goal must not fall through to the generic child resume.
+                self.mark_interrupted_by_restart(si);
+            }
+            return true;
+        }
+        if !was_running {
+            return true;
+        }
+        if self.sessions[si].parent.len() == 16 {
+            resume_prompt := b"The previous turn was interrupted by a daemon restart or system reboot while in progress. The conversation above contains everything that was done. Continue from where you left off without repeating completed steps, and report back to your parent when finished.";
+            self.start_turn_with_blobs_direct(si, resume_prompt, &string[], false, false);
+            return true;
+        }
+        self.mark_interrupted_by_restart(si);
+        true
+    }
+
     fn resume_interrupted_on_boot(&mut self) {
         n := self.sessions.len();
         for si in n {
-            was_running := self.sessions[si].was_running_on_boot;
-            // A crash between turns can leave an active goal idle. The saved goal clock
-            // avoids replaying the context journal of every idle session without a goal.
-            if self.sessions[si].archived || (!was_running && (self.sessions[si].goal_resumed_ms == 0)) {
-                continue;
-            }
-            self.sessions[si].was_running_on_boot = false;
-            if (self.sessions[si].approvals.len() > 0) || self.sessions[si].interrupted_by_parent {
-                self.stop_active_goal(si, .Paused);
-                if was_running {
-                    self.mark_interrupted_by_restart(si);
-                }
-                continue;
-            }
-            // Repair older idle sessions whose stop didn't pause the goal. During a
-            // newer running turn last_turn_state still describes the previous turn.
-            if !was_running && (self.sessions[si].last_turn_state == borg_proto::TURN_STATE_CANCELLED) {
-                self.stop_active_goal(si, .Paused);
-                continue;
-            }
-            if !was_running && (self.sessions[si].last_turn_state == borg_proto::TURN_STATE_FAILED) {
-                self.stop_active_goal(si, .Blocked);
-                continue;
-            }
-            if let Some(g) = self.active_goal(si) {
-                if !self.continue_goal(si, &g) && was_running {
-                    // A blocked goal must not fall through to the generic child resume.
-                    self.mark_interrupted_by_restart(si);
-                }
-                continue;
-            }
-            if !was_running {
-                continue;
-            }
-            if self.sessions[si].parent.len() == 16 {
-                resume_prompt := b"The previous turn was interrupted by a daemon restart or system reboot while in progress. The conversation above contains everything that was done. Continue from where you left off without repeating completed steps, and report back to your parent when finished.";
-                self.start_turn_with_blobs_direct(si, resume_prompt, &string[], false, false);
-                continue;
-            }
-            self.mark_interrupted_by_restart(si);
+            _ := self.resume_session_on_boot(si);
         }
     }
 
     fn mark_interrupted_by_restart(&mut self, si: u64) {
         self.sessions[si].last_turn_state = borg_proto::TURN_STATE_CANCELLED;
         self.sessions[si].last_turn_detail = "interrupted by restart".to_string();
+        self.sessions[si].turn_state_inferred = true;
         self.save_session_prefs(si);
         turn := self.sessions[si].turn.id;
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, b"Turn interrupted by daemon restart.", b"turn_cancelled");
@@ -4125,7 +4180,7 @@ impl Daemon {
         if self.reaping.len() > 0 {
             timeout = timeout.min(25);
         }
-        if self.warm_acp_deferred {
+        if self.warm_acp_deferred || (self.boot_resume_idx < self.boot_resume_end) {
             timeout = 0;
         }
         if non_io {
@@ -4219,6 +4274,15 @@ impl Daemon {
             wfull := self.warm_acp_pending_full;
             self.ensure_warm_acp(&wcwd, wfull);
         }
+        if self.boot_resume_idx < self.boot_resume_end {
+            while self.boot_resume_idx < self.boot_resume_end {
+                si := self.boot_resume_idx;
+                self.boot_resume_idx += 1;
+                if self.resume_session_on_boot(si) {
+                    break;
+                }
+            }
+        }
         self.reap_peers();
         self.step_auto_update();
         self.step_keep_awake();
@@ -4268,6 +4332,9 @@ impl Daemon {
     // True when no session turn, queued follow-up, approval, subagent, watcher, dictation,
     // interactive login, pairing window, transfer, push, or unflushed peer buffer is active.
     pub fn is_idle_for_update(&self) -> bool {
+        if self.boot_resume_idx < self.boot_resume_end {
+            return false;
+        }
         for s in &self.sessions {
             if s.turn.active || (s.turn.pending_steers.len() > 0) || (s.queue.len() > 0) || (s.approvals.len() > 0) {
                 return false;
@@ -6490,6 +6557,9 @@ impl Daemon {
     }
 
     fn start_turn_with_blobs_direct(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool, user_direct: bool) {
+        if !self.mcp_tools_loaded && !self.is_acp(si) {
+            self.ensure_mcp_loaded();
+        }
         self.cancel_warm(si);
         self.sessions[si].cache.last_user_activity_ms = mono_ms();
         self.sessions[si].cache.warm_inhibited = false;
@@ -6709,7 +6779,7 @@ impl Daemon {
         out
     }
 
-    fn volatile_note_now(&self, si: u64) -> string {
+    fn volatile_note_now(&mut self, si: u64) -> string {
         mut volatile_notes := "".to_string();
         if self.is_disk_full() {
             volatile_notes.append(&self.disk_full_agent_note());
@@ -6853,7 +6923,7 @@ impl Daemon {
         out
     }
 
-    fn live_subagent_counts_note(&self, si: u64) -> string {
+    fn live_subagent_counts_note(&mut self, si: u64) -> string {
         raw := self.sessions[si].raw.copy();
         mut total: u64 = 0;
         mut running: u64 = 0;
@@ -6875,12 +6945,15 @@ impl Daemon {
                     }
                 } else if (self.watchers.list_watchers(Some(self.sessions[ci].sid)).len() > 0) || self.session_has_running_bg(ci) {
                     waiting += 1;
-                } else if self.sessions[ci].last_turn_state == borg_proto::TURN_STATE_FAILED {
-                    failed += 1;
-                } else if self.sessions[ci].last_turn_state == borg_proto::TURN_STATE_CANCELLED {
-                    interrupted += 1;
-                } else if self.sessions[ci].last_turn_state == borg_proto::TURN_STATE_COMPLETED {
-                    completed += 1;
+                } else {
+                    self.ensure_turn_state(ci);
+                    if self.sessions[ci].last_turn_state == borg_proto::TURN_STATE_FAILED {
+                        failed += 1;
+                    } else if self.sessions[ci].last_turn_state == borg_proto::TURN_STATE_CANCELLED {
+                        interrupted += 1;
+                    } else if self.sessions[ci].last_turn_state == borg_proto::TURN_STATE_COMPLETED {
+                        completed += 1;
+                    }
                 }
             }
         }
@@ -9123,6 +9196,7 @@ impl Daemon {
         }
         self.sessions[si].last_turn_state = state;
         self.sessions[si].last_turn_detail = detail.text();
+        self.sessions[si].turn_state_inferred = true;
         self.sessions[si].done_gen += 1;
         self.save_session_prefs(si);
         self.sessions[si].unread += 1;
@@ -12243,28 +12317,29 @@ impl Daemon {
     }
 
     // Single source of truth for a session's live team status `(turn_state, phase_label, working, waiting)`.
-    fn session_team_status(&self, ai: u64, phase: &borg_state_machines::SubagentPhase) -> (u16, string, bool, bool) {
-        s := &self.sessions[ai];
-        if s.approvals.len() > 0 {
+    fn session_team_status(&mut self, ai: u64, phase: &borg_state_machines::SubagentPhase) -> (u16, string, bool, bool) {
+        if self.sessions[ai].approvals.len() > 0 {
             return (borg_proto::TURN_STATE_AWAITING_APPROVAL, "awaiting_approval".to_string(), false, true);
         }
-        if s.turn.active {
+        if self.sessions[ai].turn.active {
             if self.session_is_blocking_wait(ai) {
                 return (borg_proto::TURN_STATE_AWAITING_INPUT, "waiting".to_string(), false, true);
             }
             return (borg_proto::TURN_STATE_RUNNING, "running".to_string(), true, false);
         }
-        if (self.watchers.list_watchers(Some(s.sid)).len() > 0) || self.session_has_running_bg(ai) {
+        sid := self.sessions[ai].sid;
+        if (self.watchers.list_watchers(Some(sid)).len() > 0) || self.session_has_running_bg(ai) {
             return (borg_proto::TURN_STATE_AWAITING_INPUT, "parked_on_watchers".to_string(), false, true);
         }
         ph := rt_subagents::phase_name(phase);
         if ph == "exited" {
             return (borg_proto::TURN_STATE_CANCELLED, "exited".to_string(), false, false);
         }
-        if s.last_turn_state == borg_proto::TURN_STATE_FAILED {
+        self.ensure_turn_state(ai);
+        if self.sessions[ai].last_turn_state == borg_proto::TURN_STATE_FAILED {
             return (borg_proto::TURN_STATE_FAILED, "failed".to_string(), false, false);
         }
-        if s.last_turn_state == borg_proto::TURN_STATE_CANCELLED {
+        if self.sessions[ai].last_turn_state == borg_proto::TURN_STATE_CANCELLED {
             return (borg_proto::TURN_STATE_CANCELLED, "stopped".to_string(), false, false);
         }
         (borg_proto::TURN_STATE_IDLE, "idle_ready".to_string(), false, false)
@@ -12345,15 +12420,14 @@ impl Daemon {
             mut waiting := (ph == "parked_on_watchers") || (ph == "awaiting_approval");
             if let Some(ai) = self.find_session(a.session.uuid.as_slice()) {
                 self.ensure_history(ai);
-                s := &self.sessions[ai];
-                if s.parent.len() > 0 {
-                    parent_hex = uuid_text(&s.parent);
+                if self.sessions[ai].parent.len() > 0 {
+                    parent_hex = uuid_text(&self.sessions[ai].parent);
                 }
-                mdl = s.model.bytes().text();
-                eff = s.effort.bytes().text();
-                fast = s.fast;
-                ultrafast = s.ultrafast;
-                ctx_used = if s.context_used > 0 { s.context_used } else { s.projector.total_tokens() };
+                mdl = self.sessions[ai].model.bytes().text();
+                eff = self.sessions[ai].effort.bytes().text();
+                fast = self.sessions[ai].fast;
+                ultrafast = self.sessions[ai].ultrafast;
+                ctx_used = if self.sessions[ai].context_used > 0 { self.sessions[ai].context_used } else { self.sessions[ai].projector.total_tokens() };
                 (st2, ph2, act2, wait2) := self.session_team_status(ai, &a.phase);
                 st = st2;
                 ph = ph2;
@@ -12429,21 +12503,21 @@ impl Daemon {
         jobj(json::Member[jm("shells", json::Value::Array(items))])
     }
 
-    fn agent_status_name(&self, si: u64) -> string {
-        s := &self.sessions[si];
-        if s.approvals.len() > 0 {
+    fn agent_status_name(&mut self, si: u64) -> string {
+        if self.sessions[si].approvals.len() > 0 {
             return "awaiting_approval".to_string();
         }
-        if s.turn.active {
+        if self.sessions[si].turn.active {
             return "running".to_string();
         }
-        if s.last_turn_state == borg_proto::TURN_STATE_FAILED {
+        self.ensure_turn_state(si);
+        if self.sessions[si].last_turn_state == borg_proto::TURN_STATE_FAILED {
             return "failed".to_string();
         }
-        if s.last_turn_state == borg_proto::TURN_STATE_CANCELLED {
+        if self.sessions[si].last_turn_state == borg_proto::TURN_STATE_CANCELLED {
             return "interrupted".to_string();
         }
-        if s.last_turn_state == borg_proto::TURN_STATE_COMPLETED {
+        if self.sessions[si].last_turn_state == borg_proto::TURN_STATE_COMPLETED {
             return "completed".to_string();
         }
         "idle".to_string()
@@ -16428,7 +16502,7 @@ impl Daemon {
     // `[mcp.*]` of the user's agent.toml, plus the project overlay's servers and
     // `<workspace>/.borg/mcp.json` when the user's own `[extensions] allow_project_mcp` opts in (a
     // project cannot opt itself in). Starts the enabled stdio servers and lists their tools.
-    fn load_mcp(&mut self) {
+    fn load_mcp_config(&mut self) {
         user := borg_config::load_toml_file(&self.user_config_path()) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
         mut servers := borg_config::mcp_servers_from_toml(&user);
         mut allow := false;
@@ -16476,13 +16550,33 @@ impl Daemon {
             specs.push(tool_mcp::McpServerSpec { name: s.name.bytes().text(), enabled: s.enabled, command: s.command.bytes().text(), args, env_keys: keys, env_vals: vals, allowed_tools: allowed, config_error: s.config_error.bytes().text() });
         }
         self.mcp.reconfigure(specs);
-        self.mcp_tools = self.mcp.tool_schemas(mono_ms());
+        self.mcp_tools = rt_context::ToolSchema[];
+        self.mcp_tools_loaded = false;
         self.mcp_servers = servers;
+    }
+
+    fn ensure_mcp_loaded(&mut self) {
+        if self.mcp_tools_loaded {
+            return;
+        }
+        self.mcp_tools_loaded = true;
+        if self.mcp_servers.len() > 0 {
+            self.mcp_tools = self.mcp.tool_schemas(mono_ms());
+            if self.mcp_tools.len() > 0 {
+                self.rebuild_prefix();
+            }
+        }
+    }
+
+    fn load_mcp(&mut self) {
+        self.load_mcp_config();
+        self.ensure_mcp_loaded();
     }
 
     // The call's result text and its image blocks, scaled as show_image scales so the provider
     // accepts them.
     fn mcp_call(&mut self, name: &[u8], args_json: &[u8]) -> (bool, string, json::Value[]) {
+        self.ensure_mcp_loaded();
         r := self.mcp.call_tool(name, args_json, mono_ms());
         mut imgs := json::Value[];
         for im in &r.images {
@@ -18558,6 +18652,7 @@ impl Daemon {
 
     fn services_rpc(&mut self, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
         if method == b"mcp.status" {
+            self.ensure_mcp_loaded();
             return self.mcp_status();
         }
         if method == b"mcp.reload" {
