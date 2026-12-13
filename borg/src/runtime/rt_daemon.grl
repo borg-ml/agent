@@ -3007,7 +3007,7 @@ impl Daemon {
         }
         mut psk := random_bytes(32);
         expires := wall_ms() + ttl * 1000;
-        mut info := ffi_push::pair_info();
+        mut info := ffi_push::BorgPairInfo { .. };
         root_sha := sha256(&self.keys.root_pub);
         for i in 16 {
             info.host_id[i] = self.keys.host_id[i];
@@ -15267,7 +15267,7 @@ impl Daemon {
             }
         }
         for k in targets {
-            mut p := ffi_push::wake_payload(kind, ffi_push::BORG_WAKE_PRIORITY_HIGH, self.sessions[si].view_seq, approval, wall_ms());
+            mut p := ffi_push::BorgPushWakePayload { kind, priority: ffi_push::BORG_WAKE_PRIORITY_HIGH, seq: self.sessions[si].view_seq, approval_id: approval, created_ms: wall_ms(), .. };
             for b in 16 {
                 p.host_id[b] = self.keys.host_id[b];
                 p.session_id[b] = self.sessions[si].raw[b];

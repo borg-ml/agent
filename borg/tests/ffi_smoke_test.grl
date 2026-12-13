@@ -772,7 +772,7 @@ fn push_calls(t: &mut Tally) {
         ffi_crypto::borg_random_bytes(&mut psk);
         ffi_crypto::borg_random_bytes(&mut device_id);
     }
-    mut info := ffi_push::pair_info();
+    mut info := ffi_push::BorgPairInfo { .. };
     info.expires_ms = 1900000000000;
     for i in 16 {
         info.host_id[i] = host_id[i];
@@ -842,7 +842,7 @@ fn push_calls(t: &mut Tally) {
         ffi_push::borg_pair_info_wipe(&mut info);
         check(t, info.psk[0] == 0 && info.psk[31] == 0 && info.expires_ms == 0, "pair_info_wipe");
 
-        mut wake := ffi_push::wake_payload(ffi_push::BORG_WAKE_TURN_DONE, ffi_push::BORG_WAKE_PRIORITY_NORMAL, 42, 0, 1700000000123);
+        mut wake := ffi_push::BorgPushWakePayload { kind: ffi_push::BORG_WAKE_TURN_DONE, priority: ffi_push::BORG_WAKE_PRIORITY_NORMAL, seq: 42, created_ms: 1700000000123, .. };
         for i in 16 {
             wake.host_id[i] = host_id[i];
             wake.session_id[i] = device_id[15 - i];
@@ -1089,7 +1089,7 @@ fn client_calls(t: &mut Tally, dir: &str) {
         private.len() == ffi_crypto::BORG_IDENTITY_PRIVATE_LEN,
         "client identity private form"
     );
-    mut cfg := ffi_client::config();
+    mut cfg := ffi_client::BorgClientConfig { .. };
     cfg.identity_private_len = private.len();
     cfg.server_identity_public_len = host_pub.len();
     cfg.jitter_seed = 7;
@@ -1179,7 +1179,7 @@ fn client_calls(t: &mut Tally, dir: &str) {
 
         // First contact from a QR: no host identity yet, so the client is unpaired and admits
         // itself to the relay with a pairing ticket.
-        mut qr := ffi_client::config();
+        mut qr := ffi_client::BorgClientConfig { .. };
         qr.identity_private_len = private.len();
         qr.platform = 5;
         qr.db_path = pairing_db.cptr();

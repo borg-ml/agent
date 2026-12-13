@@ -360,7 +360,7 @@ fn a_local(host_hex: &string) -> rt_peers::Instance[] {
 }
 
 fn pair_uri(h: &Host, relay_url: &[u8]) -> u8[] {
-    mut info := ffi_push::pair_info();
+    mut info := ffi_push::BorgPairInfo { .. };
     root_sha := sha256(h.root_pub[..]);
     for i in 16 {
         info.host_id[i] = h.host_id[i];

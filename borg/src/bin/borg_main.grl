@@ -1048,7 +1048,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
         unsafe {
             ffi_push::borg_pair_info_wipe(&mut info);
         }
-        mut cfgc := ffi_client::config();
+        mut cfgc := ffi_client::BorgClientConfig { .. };
         cfgc.identity_private_len = device.len();
         cfgc.platform = 5;
         unsafe {
@@ -1081,7 +1081,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
                     ffi_crypto::borg_identity_free(hid);
                 }
             }
-            mut cfgc := ffi_client::config();
+            mut cfgc := ffi_client::BorgClientConfig { .. };
             cfgc.identity_private_len = device.len();
             cfgc.server_identity_public_len = host.len();
             if (cli.connect.len() == 0) || cli.connect.starts_with("unix:") || borg_paths::local_path(&cli.connect) {
@@ -1119,7 +1119,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
             root_sha := meta[16..48].copy();
             host_id_hex = net_tunnel::hex(&host_id);
             pair_relay_url = read_file(&cfg, "relay.url");
-            mut cfgc := ffi_client::config();
+            mut cfgc := ffi_client::BorgClientConfig { .. };
             cfgc.identity_private_len = device.len();
             cfgc.platform = 5;
             unsafe {

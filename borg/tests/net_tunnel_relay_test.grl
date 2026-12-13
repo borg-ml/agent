@@ -1064,7 +1064,7 @@ fn run_fcm(job: &mut net_push::PushJob, m: &mut MockFcm) {
 }
 
 fn wake_payload(host_id: &[u8], kind: u8, seq: u64, approval: u64) -> ffi_push::BorgPushWakePayload {
-    mut p := ffi_push::wake_payload(kind, ffi_push::BORG_WAKE_PRIORITY_HIGH, seq, approval, 1700000000777);
+    mut p := ffi_push::BorgPushWakePayload { kind, priority: ffi_push::BORG_WAKE_PRIORITY_HIGH, seq, approval_id: approval, created_ms: 1700000000777, .. };
     for i in 16 {
         p.host_id[i] = host_id[i];
         p.session_id[i] = (0xa0 + i).wrap_u8();
@@ -1101,7 +1101,7 @@ fn test_push(t: &mut Tally) {
     check(t, blob.len() == ffi_push::BORG_WAKE_B64_LEN, "push: sealed wake is 118 base64url chars");
     check(t, !contains(blob[..], b"4242") && (net_push::wake_host_id(blob[..]) ?? u8[]) == host.host_id, "push: blob exposes only the routing host id");
 
-    mut apns := MockApns { tls: mock_tls("apns", b"h2"), conns: net_tunnel::Conn[], bufs: u8[][], seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::wake_payload(0, 0, 0, 0, 0) }, psk: host.psk.copy(), device: device.copy(), token: apns_token.copy() };
+    mut apns := MockApns { tls: mock_tls("apns", b"h2"), conns: net_tunnel::Conn[], bufs: u8[][], seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::BorgPushWakePayload { .. } }, psk: host.psk.copy(), device: device.copy(), token: apns_token.copy() };
     acfg := net_push::ApnsConfig { endpoint: ep(&apns.tls), key_pem: own(ec_key()), key_id: own(b"KEY1234567"), team_id: own(b"TEAM123456"), topic: own(b"dev.borg.app") };
     mut signer := net_push::ApnsSigner::new(acfg);
     now_sec := net_tunnel::wall_ms() / 1000;
@@ -1115,7 +1115,7 @@ fn test_push(t: &mut Tally) {
     check(t, (apns.seen.requests == 1) && apns.seen.ok, "push: APNs mock verified ES256 JWT, headers and payload");
     check(t, wake_matches(&apns.seen.wake, host.host_id[..], ffi_push::BORG_WAKE_APPROVAL_NEEDED, 4242, 99), "push: APNs wake opened with exact fields");
 
-    mut fcm := MockFcm { tls: mock_tls("fcm", b"http/1.1"), conns: net_tunnel::Conn[], parsers: net_http::HttpParser[], seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::wake_payload(0, 0, 0, 0, 0) }, psk: host.psk.copy(), device: device.copy(), token: own(b"fcm-device-token_123:abc") };
+    mut fcm := MockFcm { tls: mock_tls("fcm", b"http/1.1"), conns: net_tunnel::Conn[], parsers: net_http::HttpParser[], seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::BorgPushWakePayload { .. } }, psk: host.psk.copy(), device: device.copy(), token: own(b"fcm-device-token_123:abc") };
     fcfg := net_push::FcmConfig { endpoint: ep(&fcm.tls), token_endpoint: ep(&fcm.tls), token_path: own(b"/token"), token_uri: own(net_push::FCM_TOKEN_URI.bytes()), key_pem: own(rsa_key()), client_email: own(b"relay@borg-test.iam.gserviceaccount.com"), project: own(b"borg-test") };
     mut fclient := net_push::FcmClient::new(fcfg);
     blob2 := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_TURN_DONE, 7, 0)).expect("seal_wake succeeds");

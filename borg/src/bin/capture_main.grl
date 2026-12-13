@@ -856,8 +856,7 @@ fn spawn_flags(argv: &string[], envp: &string[], flags: u32, pipe_in: bool, pipe
             stdin_mode: ffi_sys::BORG_STDIO_NULL,
             stdout_mode: ffi_sys::BORG_STDIO_NULL,
             stderr_mode: ffi_sys::BORG_STDIO_NULL,
-            rlimit_as_bytes: 0,
-            rlimit_nofile: 0
+            ..
         };
         if envp.len() > 0 {
             opts.envp = ev.cptr();

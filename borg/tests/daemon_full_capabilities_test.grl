@@ -172,7 +172,7 @@ fn client_local(cfg_dir: &str, db: &str, sock: &str) -> Client {
     psk := read_cfg(cfg_dir, "psk");
     db_c := ffi_client::cstring(db.bytes());
     version := ffi_client::cstring(b"borg-e2e/1");
-    mut cfg := ffi_client::config();
+    mut cfg := ffi_client::BorgClientConfig { .. };
     cfg.identity_private_len = device.len();
     cfg.server_identity_public_len = host.len();
     cfg.platform = 5;

@@ -49,59 +49,28 @@ pub const BORG_JWT_MAX_LEN: u64 = 16384;
 // The decoded pairing QR. String fields are NUL-terminated ("" when absent); `psk` is secret:
 // wipe the record with borg_pair_info_wipe.
 pub @c struct BorgPairInfo {
-    pub version: u16,
-    pub suite: u16,
-    pub host_id: [16]u8,
-    pub root_pubkey_sha256: [32]u8,
-    pub psk: [32]u8,
-    pub expires_ms: u64,
-    pub relay_url: [256]u8,
-    pub lan_hint: [128]u8,
-    pub tailscale_hint: [128]u8,
-    pub host_label: [64]u8
+    pub version: u16 = BORG_PAIR_VERSION,
+    pub suite: u16 = BORG_PUSH_SUITE_STANDARD,
+    pub host_id: [16]u8 = [0; 16],
+    pub root_pubkey_sha256: [32]u8 = [0; 32],
+    pub psk: [32]u8 = [0; 32],
+    pub expires_ms: u64 = 0,
+    pub relay_url: [256]u8 = [0; 256],
+    pub lan_hint: [128]u8 = [0; 128],
+    pub tailscale_hint: [128]u8 = [0; 128],
+    pub host_label: [64]u8 = [0; 64]
 }
 
 pub @c struct BorgPushWakePayload {
-    pub version: u8,
-    pub kind: u8,
-    pub priority: u8,
-    pub reserved: u8,
-    pub host_id: [16]u8,
-    pub session_id: [16]u8,
-    pub seq: u64,
-    pub approval_id: u64,
-    pub created_ms: u64
-}
-
-// A pairing record of the current version and standard suite; every other field is zero.
-pub fn pair_info() -> BorgPairInfo {
-    BorgPairInfo {
-        version: BORG_PAIR_VERSION,
-        suite: BORG_PUSH_SUITE_STANDARD,
-        host_id: [0; 16],
-        root_pubkey_sha256: [0; 32],
-        psk: [0; 32],
-        expires_ms: 0,
-        relay_url: [0; 256],
-        lan_hint: [0; 128],
-        tailscale_hint: [0; 128],
-        host_label: [0; 64]
-    }
-}
-
-// A wake payload of the current version with zero host and session ids.
-pub fn wake_payload(kind: u8, priority: u8, seq: u64, approval_id: u64, created_ms: u64) -> BorgPushWakePayload {
-    BorgPushWakePayload {
-        version: BORG_WAKE_VERSION,
-        kind,
-        priority,
-        reserved: 0,
-        host_id: [0; 16],
-        session_id: [0; 16],
-        seq,
-        approval_id,
-        created_ms
-    }
+    pub version: u8 = BORG_WAKE_VERSION,
+    pub kind: u8 = 0,
+    pub priority: u8 = 0,
+    pub reserved: u8 = 0,
+    pub host_id: [16]u8 = [0; 16],
+    pub session_id: [16]u8 = [0; 16],
+    pub seq: u64 = 0,
+    pub approval_id: u64 = 0,
+    pub created_ms: u64 = 0
 }
 
 // `size_t *` out-parameter slot.

@@ -101,33 +101,33 @@ pub enum BorgEventType: u32 {
 
 // Zero fields select the documented defaults; every pointer is borrowed for the open call.
 pub @c struct BorgClientConfig {
-    pub db_path: CPtr,
-    pub identity_private: CPtr,
-    pub identity_private_len: u64,
-    pub server_identity_public: CPtr,
-    pub server_identity_public_len: u64,
-    pub root_public: CPtr,
-    pub root_public_len: u64,
-    pub server_cert_sig: CPtr,
-    pub server_cert_sig_len: u64,
-    pub psk: CPtr,
-    pub relay_host_id: CPtr,
-    pub client_version: CPtr,
-    pub device_name: CPtr,
-    pub jitter_seed: u64,
-    pub rekey_max_frames: u64,
-    pub rekey_max_bytes: u64,
-    pub rekey_interval_ms: u32,
-    pub backoff_base_ms: u32,
-    pub backoff_max_ms: u32,
-    pub connect_timeout_ms: u32,
-    pub dpop_ttl_ms: u32,
-    pub initial_credit: u32,
-    pub lane_queue_cap: [4]u32,
-    pub max_snapshot_bytes: u32,
-    pub render_caps: u32,
-    pub platform: u16,
-    pub suite: u16
+    pub db_path: CPtr = CPtr::null(),
+    pub identity_private: CPtr = CPtr::null(),
+    pub identity_private_len: u64 = 0,
+    pub server_identity_public: CPtr = CPtr::null(),
+    pub server_identity_public_len: u64 = 0,
+    pub root_public: CPtr = CPtr::null(),
+    pub root_public_len: u64 = 0,
+    pub server_cert_sig: CPtr = CPtr::null(),
+    pub server_cert_sig_len: u64 = 0,
+    pub psk: CPtr = CPtr::null(),
+    pub relay_host_id: CPtr = CPtr::null(),
+    pub client_version: CPtr = CPtr::null(),
+    pub device_name: CPtr = CPtr::null(),
+    pub jitter_seed: u64 = 0,
+    pub rekey_max_frames: u64 = 0,
+    pub rekey_max_bytes: u64 = 0,
+    pub rekey_interval_ms: u32 = 0,
+    pub backoff_base_ms: u32 = 0,
+    pub backoff_max_ms: u32 = 0,
+    pub connect_timeout_ms: u32 = 0,
+    pub dpop_ttl_ms: u32 = 0,
+    pub initial_credit: u32 = 0,
+    pub lane_queue_cap: [4]u32 = [0; 4],
+    pub max_snapshot_bytes: u32 = 0,
+    pub render_caps: u32 = 0,
+    pub platform: u16 = 0,
+    pub suite: u16 = 0
 }
 
 pub @c struct BorgClientEvent {
@@ -434,40 +434,6 @@ pub extern "C" lib "borg_client" fn borg_client_cached_blocks(
     count: &mut SizeOut,
     last_applied_seq: &mut SizeOut
 ) -> i32;
-
-// A configuration with every pointer null and every tunable at its default (zero); set
-// `db_path`, the identities and `psk` before opening.
-pub fn config() -> BorgClientConfig {
-    BorgClientConfig {
-        db_path: CPtr::null(),
-        identity_private: CPtr::null(),
-        identity_private_len: 0,
-        server_identity_public: CPtr::null(),
-        server_identity_public_len: 0,
-        root_public: CPtr::null(),
-        root_public_len: 0,
-        server_cert_sig: CPtr::null(),
-        server_cert_sig_len: 0,
-        psk: CPtr::null(),
-        relay_host_id: CPtr::null(),
-        client_version: CPtr::null(),
-        device_name: CPtr::null(),
-        jitter_seed: 0,
-        rekey_max_frames: 0,
-        rekey_max_bytes: 0,
-        rekey_interval_ms: 0,
-        backoff_base_ms: 0,
-        backoff_max_ms: 0,
-        connect_timeout_ms: 0,
-        dpop_ttl_ms: 0,
-        initial_credit: 0,
-        lane_queue_cap: [0; 4],
-        max_snapshot_bytes: 0,
-        render_caps: 0,
-        platform: 0,
-        suite: 0
-    }
-}
 
 // `text` plus the NUL terminator a `CStr` / string `CPtr` parameter needs.
 pub fn cstring(text: &[u8]) -> u8[] {

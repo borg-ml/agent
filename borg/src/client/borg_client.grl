@@ -102,33 +102,33 @@ const SIZEOF_CACHED_BLOCK: u64 = 40;
 // ---- C11 ABI structs (exact layout match with borg_client.h) ---------------
 
 @c struct BorgClientConfig {
-    db_path: u64,
-    identity_private: u64,
-    identity_private_len: u64,
-    server_identity_public: u64,
-    server_identity_public_len: u64,
-    root_public: u64,
-    root_public_len: u64,
-    server_cert_sig: u64,
-    server_cert_sig_len: u64,
-    psk: u64,
-    relay_host_id: u64,
-    client_version: u64,
-    device_name: u64,
-    jitter_seed: u64,
-    rekey_max_frames: u64,
-    rekey_max_bytes: u64,
-    rekey_interval_ms: u32,
-    backoff_base_ms: u32,
-    backoff_max_ms: u32,
-    connect_timeout_ms: u32,
-    dpop_ttl_ms: u32,
-    initial_credit: u32,
-    lane_queue_cap: [4]u32,
-    max_snapshot_bytes: u32,
-    render_caps: u32,
-    platform: u16,
-    suite: u16
+    db_path: u64 = 0,
+    identity_private: u64 = 0,
+    identity_private_len: u64 = 0,
+    server_identity_public: u64 = 0,
+    server_identity_public_len: u64 = 0,
+    root_public: u64 = 0,
+    root_public_len: u64 = 0,
+    server_cert_sig: u64 = 0,
+    server_cert_sig_len: u64 = 0,
+    psk: u64 = 0,
+    relay_host_id: u64 = 0,
+    client_version: u64 = 0,
+    device_name: u64 = 0,
+    jitter_seed: u64 = 0,
+    rekey_max_frames: u64 = 0,
+    rekey_max_bytes: u64 = 0,
+    rekey_interval_ms: u32 = 0,
+    backoff_base_ms: u32 = 0,
+    backoff_max_ms: u32 = 0,
+    connect_timeout_ms: u32 = 0,
+    dpop_ttl_ms: u32 = 0,
+    initial_credit: u32 = 0,
+    lane_queue_cap: [4]u32 = [0; 4],
+    max_snapshot_bytes: u32 = 0,
+    render_caps: u32 = 0,
+    platform: u16 = 0,
+    suite: u16 = 0
 }
 
 @c struct BorgClientEvent {
@@ -487,20 +487,6 @@ fn copy_stats(s: &BorgClientStats) -> BorgClientStats {
     mut out := zero_stats();
     unsafe { _ := memcpy((&mut out).mut_ptr().addr(), s.ptr().addr(), SIZEOF_STATS); }
     out
-}
-
-fn zero_config() -> BorgClientConfig {
-    BorgClientConfig {
-        db_path: 0, identity_private: 0, identity_private_len: 0,
-        server_identity_public: 0, server_identity_public_len: 0,
-        root_public: 0, root_public_len: 0, server_cert_sig: 0, server_cert_sig_len: 0,
-        psk: 0, relay_host_id: 0, client_version: 0, device_name: 0,
-        jitter_seed: 0, rekey_max_frames: 0, rekey_max_bytes: 0,
-        rekey_interval_ms: 0, backoff_base_ms: 0, backoff_max_ms: 0,
-        connect_timeout_ms: 0, dpop_ttl_ms: 0, initial_credit: 0,
-        lane_queue_cap: [0; 4], max_snapshot_bytes: 0, render_caps: 0,
-        platform: 0, suite: 0
-    }
 }
 
 fn def_u32(v: u32, d: u32) -> u32 {
@@ -2910,7 +2896,7 @@ pub extern "C" fn borg_client_new(cfg_addr: u64, out_addr: u64) -> i32 {
     if (cfg_addr == 0) || (out_addr == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
-    mut cfg := zero_config();
+    mut cfg := BorgClientConfig { .. };
     unsafe { _ := memcpy((&mut cfg).mut_ptr().addr(), cfg_addr, SIZEOF_CONFIG); }
     if (cfg.db_path == 0) || (cfg.identity_private == 0) || (cfg.server_identity_public == 0) || (cfg.psk == 0) {
         return BORG_CLIENT_ERR_ARG;
@@ -2922,7 +2908,7 @@ pub extern "C" fn borg_client_new_pairing(cfg_addr: u64, expected_host_id: u64, 
     if (cfg_addr == 0) || (out_addr == 0) || (expected_host_id == 0) || (expected_root_sha256 == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
-    mut cfg := zero_config();
+    mut cfg := BorgClientConfig { .. };
     unsafe { _ := memcpy((&mut cfg).mut_ptr().addr(), cfg_addr, SIZEOF_CONFIG); }
     if (cfg.db_path == 0) || (cfg.identity_private == 0) || (cfg.server_identity_public != 0) || (cfg.psk == 0) {
         return BORG_CLIENT_ERR_ARG;

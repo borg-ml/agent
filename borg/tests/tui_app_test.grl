@@ -1302,7 +1302,7 @@ fn identity_bytes(id: u64, private: bool) -> u8[] {
 }
 
 fn open(db: &[u8], private: &[u8], host: &[u8], psk: &[u8]) -> u64 {
-    mut cfg := ffi_client::config();
+    mut cfg := ffi_client::BorgClientConfig { .. };
     cfg.identity_private_len = private.len();
     cfg.server_identity_public_len = host.len();
     cfg.platform = 5;
