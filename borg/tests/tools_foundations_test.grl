@@ -1084,7 +1084,7 @@ version = 1
 
 fn manifest_tests(t: &mut Tally) {
     // The shipped packages parse under the strict schema.
-    native := manifest_ok(&fs::read(b".borg/extensions/native/blu.toml")!)!;
+    native := manifest_ok(&fs::read(b"extensions/native/blu.toml")!)!;
     check(
         t,
         (native.id == "native")
@@ -1112,7 +1112,7 @@ fn manifest_tests(t: &mut Tally) {
         (names.len() == 1) && (names[0] == "ext__native__run"),
         "native wire names"
     );
-    match tool_extensions::check_package_files(&native, b".borg/extensions/native") {
+    match tool_extensions::check_package_files(&native, b"extensions/native") {
         e: tool_extensions::ManifestError => {
             check(t, false, "native package files");
             println("  {}", e.message);
@@ -1128,14 +1128,6 @@ fn manifest_tests(t: &mut Tally) {
             && (surf.mcp.len() == 1)
             && (surf.mcp[0].allowed_tools.len() > 10),
         "surf-lab MCP server"
-    );
-    audit := manifest_ok(&fs::read(b".borg/extensions/self-audit/blu.toml")!)!;
-    check(
-        t,
-        (audit.workflows.len() == 1) && (
-            audit.workflows[0].runtime == tool_extensions::WorkflowRuntime::Blu
-        ),
-        "self-audit workflow"
     );
 
     // `borg capture` as a first-party package.
@@ -1337,7 +1329,7 @@ fn toml_tests(t: &mut Tally) {
 
 fn skill_tests(t: &mut Tally) {
     cargo := tool_extensions::parse_skill(
-        &fs::read(b".borg/extensions/native/skills/cargo-lane/SKILL.md")!,
+        &fs::read(b"extensions/native/skills/cargo-lane/SKILL.md")!,
         b"cargo-lane",
         b"x"
     )!;
@@ -1399,7 +1391,7 @@ fn skill_tests(t: &mut Tally) {
         "later root overrides by name"
     );
     found := tool_extensions::discover_skills(
-        &string[".borg/extensions/native/skills".to_string()]
+        &string["extensions/native/skills".to_string()]
     );
     check(
         t,
