@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- The daemon no longer runs out of file descriptors after many sessions.
+  Each session kept its idle Python and Bun workers, three pipes apiece,
+  until the daemon exited; after a few hundred sessions every command failed
+  with "errno 24". A worker idle for 30 minutes now stops, and the next
+  `runtime_exec` restarts it with `namespace_reset: true`. borgd also raises
+  its open-file soft limit to the hard limit at startup.
+
 - When a subagent switches models through `[models] fallback`, its parent
   now receives a team message naming the old and new models. Previously only
   the subagent was told.

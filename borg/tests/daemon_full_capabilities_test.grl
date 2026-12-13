@@ -893,6 +893,15 @@ fn test_codemode(t: &mut Tally, mock: &str) {
     check(t, a1 && b1 && contains(b1out.bytes(), b"\"value\":false"), f"codemode: a session does not see another session's globals ({b1out})");
     (a2, a2out) := d.dispatch_tool(si, b"python", b"{\"code\":\"only_in_a\"}");
     check(t, a2 && contains(a2out.bytes(), b"\"namespace_reset\":false"), f"codemode: a session keeps its namespace after another session ran ({a2out})");
+    // Sessions stay loaded, so an idle worker must be released rather than kept with its pipes.
+    (a3, _a3) := d.dispatch_tool(si, b"python", b"{\"code\":\"import os\\nopen('pid.txt', 'w').write(str(os.getpid()))\"}");
+    d.release_idle_code_workers(rt_daemon::mono_ms(), 0);
+    reap_deadline := now() + 2000;
+    while now() < reap_deadline {
+        d.step(5);
+    }
+    (a4, a4out) := d.dispatch_tool(si, b"python", b"{\"code\":\"import os\\ntry:\\n    os.kill(int(open('pid.txt').read()), 0)\\n    r = 'alive'\\nexcept ProcessLookupError:\\n    r = 'gone'\\n[r, 'only_in_a' in globals()]\"}");
+    check(t, a3 && a4 && contains(a4out.bytes(), b"[\"gone\",false]") && contains(a4out.bytes(), b"\"namespace_reset\":true"), f"codemode: an idle worker is stopped and reaped; the next call restarts it with namespace_reset ({a4out})");
     d.shutdown();
     rm_rf(root.bytes());
 }

@@ -1113,6 +1113,8 @@ pub struct Approval {
     cua: bool
 }
 
+const CODE_WORKER_IDLE_MS: u64 = 30 * 60 * 1000;
+
 struct ToolResult {
     id: string,
     content: string,
@@ -10149,6 +10151,7 @@ impl Daemon {
 
     fn return_code_worker(&mut self, si: u64, family: &[u8], temporary: bool, w: tool_codemode::CodeWorker) {
         mut ww := w;
+        ww.idle_since_ms = mono_ms();
         if temporary {
             ww.shutdown(1000);
             return;
@@ -16722,10 +16725,37 @@ impl Daemon {
             return;
         }
         self.lsp_reap_ms = now + 30000;
+        self.release_idle_code_workers(now, CODE_WORKER_IDLE_MS);
         self.lsp.reap_idle(now);
         idle := self.settings.lsp.idle_timeout_secs;
         if idle < rt_lsp::IDLE_TIMEOUT_MS / 1000 {
             self.lsp_release(idle);
+        }
+    }
+
+    // Sessions stay loaded for the daemon's lifetime, so their idle Code Mode workers (three pipes
+    // each) would pile up until spawns fail with EMFILE. Stop workers idle for `idle_ms`; the next
+    // call restarts one and reports namespace_reset.
+    pub fn release_idle_code_workers(&mut self, now: u64, idle_ms: u64) {
+        for si in self.sessions.len() {
+            for i in self.sessions[si].worker.len() {
+                if self.sessions[si].worker[i].is_running() && (now >= self.sessions[si].worker[i].idle_since_ms + idle_ms) {
+                    mut w := self.sessions[si].worker.remove(i);
+                    if let Some(bp) = w.detach_for_reap() {
+                        self.reap_proc_async(bp, 200);
+                    }
+                    self.sessions[si].worker.insert(i, w);
+                }
+            }
+            for i in self.sessions[si].bun_worker.len() {
+                if self.sessions[si].bun_worker[i].is_running() && (now >= self.sessions[si].bun_worker[i].idle_since_ms + idle_ms) {
+                    mut w := self.sessions[si].bun_worker.remove(i);
+                    if let Some(bp) = w.detach_for_reap() {
+                        self.reap_proc_async(bp, 200);
+                    }
+                    self.sessions[si].bun_worker.insert(i, w);
+                }
+            }
         }
     }
 
