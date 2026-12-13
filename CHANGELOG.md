@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- When a subagent switches models through `[models] fallback`, its parent
+  now receives a team message naming the old and new models. Previously only
+  the subagent was told.
+
 - Borg shows a wait notice after a minute without visible provider output.
   After five minutes without model output, Borg retries the unfinished step
   once on the same route. Tool arguments count as progress; keepalives don't.

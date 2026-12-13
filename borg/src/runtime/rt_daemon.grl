@@ -8905,6 +8905,12 @@ impl Daemon {
             self.sessions[si].acp_model = "".to_string();
             self.broadcast_summary(si);
             self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{old} failed ({why.text()}); continuing this turn on {model}".bytes(), b"model_fallback");
+            // The parent chose this child's model, so it hears about the switch too.
+            parent := self.sessions[si].parent.copy();
+            if let Some(pi) = self.find_session(&parent) {
+                path := self.sessions[si].agent.bytes().text();
+                self.team_send(si, pi, f"Subagent {path} switched from {old} to {model} after {why.text()} ([models] fallback).".bytes(), false, false) ?? "".to_string();
+            }
             self.open_stream(si);
             return true;
         }
