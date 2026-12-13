@@ -1392,7 +1392,7 @@ fn test_relay_pairing(t: &mut Tally) {
     check(t, d.relay_online() && (relay.hosts_online() == 1), "relay: borgd registered at borg-relay (/ws/host, DPoP)");
     pu := d.create_pairing_uri(relay_url.bytes(), 300)!;
     check(t, pu.uri.starts_with("borg-pair://v2/") && (pu.ticket.len() == 43), "relay: pairing URI and 43-char relay ticket");
-    mut info := ffi_push::BorgPairInfo { .. };
+    mut info: ffi_push::BorgPairInfo;
     mut rc: i32 = 0;
     unsafe {
         rc = ffi_push::borg_pair_decode_uri(pu.uri.bytes(), &mut info);

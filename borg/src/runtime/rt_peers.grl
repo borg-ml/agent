@@ -565,7 +565,7 @@ impl PeerRecord {
 
 // The peer named by a `borg-pair://v2/` URI (its pairing window must still be open).
 pub fn peer_from_pair_uri(uri: &[u8], now_wall_ms: u64) -> PeerError!PeerRecord {
-    mut info := ffi_push::BorgPairInfo { .. };
+    mut info: ffi_push::BorgPairInfo;
     mut rc: i32 = 0;
     unsafe {
         rc = ffi_push::borg_pair_decode_uri(uri, &mut info);

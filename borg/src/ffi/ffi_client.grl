@@ -441,14 +441,31 @@ pub fn config() -> BorgClientConfig {
     BorgClientConfig {
         db_path: CPtr::null(),
         identity_private: CPtr::null(),
+        identity_private_len: 0,
         server_identity_public: CPtr::null(),
+        server_identity_public_len: 0,
         root_public: CPtr::null(),
+        root_public_len: 0,
         server_cert_sig: CPtr::null(),
+        server_cert_sig_len: 0,
         psk: CPtr::null(),
         relay_host_id: CPtr::null(),
         client_version: CPtr::null(),
         device_name: CPtr::null(),
-        ..
+        jitter_seed: 0,
+        rekey_max_frames: 0,
+        rekey_max_bytes: 0,
+        rekey_interval_ms: 0,
+        backoff_base_ms: 0,
+        backoff_max_ms: 0,
+        connect_timeout_ms: 0,
+        dpop_ttl_ms: 0,
+        initial_credit: 0,
+        lane_queue_cap: [0; 4],
+        max_snapshot_bytes: 0,
+        render_caps: 0,
+        platform: 0,
+        suite: 0
     }
 }
 

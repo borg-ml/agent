@@ -608,11 +608,11 @@ pub enum StopReason: u8 {
 }
 
 pub struct UsageStats {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub reasoning_tokens: u64
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cache_read_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
+    pub reasoning_tokens: u64 = 0
 }
 
 pub enum HttpErrorClass: u8 {
