@@ -14774,25 +14774,24 @@ impl Daemon {
 
     fn on_acp_setup_done(&mut self, si: u64, method: &[u8]) {
         st := self.sessions[si].turn.acp_stage;
-        mut res: DaemonError!() = ();
-        if (st == AcpStage::Init) && (method == b"initialize") {
-            res = self.acp_start_session(si);
-        } else if (st == AcpStage::WaitOldSession) && (method == b"session/new") {
-            res = self.acp_start_session(si);
+        res := if ((st == AcpStage::Init) && (method == b"initialize")) || ((st == AcpStage::WaitOldSession) && (method == b"session/new")) {
+            self.acp_start_session(si)
         } else if (st == AcpStage::WaitOldModel) && (method == b"session/set_model") {
             if self.sessions[si].turn.acp_need_new_session {
-                res = self.acp_start_session(si);
+                self.acp_start_session(si)
             } else {
-                res = self.acp_advance_after_session(si);
+                self.acp_advance_after_session(si)
             }
         } else if (st == AcpStage::Session) && (method == b"session/new") {
-            res = self.acp_advance_after_session(si);
+            self.acp_advance_after_session(si)
         } else if (st == AcpStage::Mode) && (method == b"session/set_mode") {
-            res = self.acp_advance_after_mode(si);
+            self.acp_advance_after_mode(si)
         } else if (st == AcpStage::Model) && (method == b"session/set_model") {
             self.sessions[si].acp_model = self.sessions[si].turn.acp_pending_want_model.bytes().text();
-            res = self.acp_dispatch_prompt(si);
-        }
+            self.acp_dispatch_prompt(si)
+        } else {
+            ()
+        };
         match res {
             e: DaemonError => {
                 self.recover_turn(si, b"", e.message.bytes(), false, 0);
