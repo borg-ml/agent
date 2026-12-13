@@ -222,14 +222,14 @@ fn prefix_cache(t: &mut Tally) {
     b := make_prefix(1);
     check(t, a.bytes() == b.bytes() && a.fingerprint() == b.fingerprint(), "prefix: tool order does not change bytes");
     check(t, a.tools[0].name == "exec" && a.tools[2].name == "write_file", "prefix: tools sorted by name");
-    check(t, a.fingerprint().len() == 64 && starts_with(a.cache_key().bytes(), b"borg-"), "prefix: fingerprint and cache key");
+    check(t, a.fingerprint().len() == 64, "prefix: fingerprint");
     c := rt_context::StaticPrefix::new("You are Borg!", "Keep changes small.", rt_context::ToolSchema[]);
     check(t, c.fingerprint() != a.fingerprint(), "prefix: content change changes fingerprint");
 
     first_bytes := a.bytes().copy();
     first_fp := a.fingerprint().to_string();
     mut p := rt_context::PromptProjector::new(a, 256);
-    breakpoint := p.cache_breakpoint();
+    breakpoint := p.prefix.bytes().len();
     mut previous := p.projection();
     mut stable := true;
     mut append_only := true;
@@ -239,7 +239,7 @@ fn prefix_cache(t: &mut Tally) {
         p.push(tool_out(&f"call-{turn}", "a.txt\nb.txt"));
         p.push(rt_context::ContextMessage::text(.Assistant, &f"done with turn {turn}"));
         now := p.projection();
-        if p.prefix.bytes() != &first_bytes || p.prefix.fingerprint() != first_fp || p.cache_breakpoint() != breakpoint {
+        if p.prefix.bytes() != &first_bytes || p.prefix.fingerprint() != first_fp || p.prefix.bytes().len() != breakpoint {
             stable = false;
         }
         if now.len() <= previous.len() || !starts_with(&now, &previous) {
@@ -382,11 +382,6 @@ fn compaction(t: &mut Tally, dir: &str) {
     back.record(st2, &sid, tool_use("c6", false))!;
     check(t, rt_context::plan_compaction_split(&back.history, 1)!.index == 3, "split: the same turn can compact again after the user prompt was summarized");
     close_store(st2);
-
-    frame := rt_context::encode_compaction_block(&session, 7, commit.event_seq, 3, "Summary: listed files, answered two questions.")!;
-    decoded := rt_context::decode_compaction_block(&frame) ?? "".to_string();
-    check(t, decoded == "Summary: listed files, answered two questions.", "wire: CompactionSummary RenderBlock round trip");
-    check(t, rt_context::decode_compaction_block(b"not a frame") == None, "wire: garbage frame rejected");
 }
 
 // ---- Supervisor, FSM and watchers ---------------------------------------------------------------

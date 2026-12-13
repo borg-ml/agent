@@ -431,10 +431,6 @@ impl StaticPrefix {
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
-    // OpenAI `prompt_cache_key`: stable for a prefix, distinct across prefixes.
-    pub fn cache_key(&self) -> string {
-        "borg-" + self.fingerprint.bytes()[0..32].text()
-    }
     pub fn tokens(&self) -> u64 {
         estimate_tokens(&self.bytes)
     }
@@ -578,11 +574,6 @@ impl PromptProjector {
         mut out := self.prefix.bytes().copy();
         out.append(&self.history_bytes());
         out
-    }
-
-    // Byte offset of the cache breakpoint (end of the static prefix).
-    pub fn cache_breakpoint(&self) -> u64 {
-        self.prefix.bytes().len()
     }
 
     pub fn total_tokens(&self) -> u64 {
@@ -1282,27 +1273,3 @@ impl CompactionManager {
 
 // ---- Wire projection ----------------------------------------------------------------------------
 
-// A `RenderBlockCommit` frame carrying the compaction summary as a SystemNotice block with code
-// `compaction_summary` (the v2 wire schema has no dedicated variant).
-pub fn encode_compaction_block(session: &borg_types::SessionId, block_id: u64, seq: u64, turn: u64, summary: &str) -> borg_proto::Status!u8[] {
-    block := borg_types::Block::Notice(borg_types::NoticeBlock {
-        level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO),
-        text: summary.to_string(),
-        code: COMPACTION_NOTICE_CODE.to_string()
-    });
-    borg_types::encode_commit(session, borg_types::BlockId(block_id), borg_types::Seq(seq), borg_types::TurnId(turn), &block)
-}
-
-// The summary text of a compaction-summary frame; `None` for any other frame or block.
-pub fn decode_compaction_block(frame: &[u8]) -> string? {
-    commit := borg_proto::RenderBlockCommit::decode(borg_proto::Lane::L1Focused.u8().u64(), frame) ?? return None;
-    match borg_types::Block::read(&commit.block()) {
-        .Notice(n) => {
-            if n.code == COMPACTION_NOTICE_CODE {
-                return Some(n.text);
-            }
-        },
-        _ => {}
-    }
-    None
-}
