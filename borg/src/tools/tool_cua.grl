@@ -2091,9 +2091,13 @@ fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
     if rc != ffi_media::BORG_OK {
         return CuaError::Media(f"decoding the screenshot: {ffi_media::strerror(rc).text()}");
     }
+    defer {
+        unsafe {
+            ffi_media::borg_img_free(&mut src);
+        }
+    }
     mut scale := (cap.f64() * 0.9 / data.len().f64()).sqrt();
     mut attempt: u64 = 0;
-    mut result: CuaError!FittedPng = CuaError::Media("screenshot does not fit 4 MiB".to_string());
     while attempt < 8 {
         attempt += 1;
         mut w := (src.width.f64() * scale).u32();
@@ -2108,26 +2112,20 @@ fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
         mut buf: ffi_media::BorgBuf;
         mut rc2 := unsafe { ffi_media::borg_img_resize(src, w, h, .Lanczos3, &mut small) };
         if rc2 != ffi_media::BORG_OK {
-            result = CuaError::Media(f"resizing the screenshot: {ffi_media::strerror(rc2).text()}");
-            break;
+            return CuaError::Media(f"resizing the screenshot: {ffi_media::strerror(rc2).text()}");
         }
         unsafe {
             rc2 = ffi_media::borg_img_encode_png(small, &mut buf);
             ffi_media::borg_img_free(&mut small);
         }
         if rc2 != ffi_media::BORG_OK {
-            result = CuaError::Media(f"encoding the screenshot: {ffi_media::strerror(rc2).text()}");
-            break;
+            return CuaError::Media(f"encoding the screenshot: {ffi_media::strerror(rc2).text()}");
         }
         png := ffi_media::take_buf(&mut buf);
         if png.len() <= cap {
-            result = FittedPng { png, width: w, height: h, downscaled: true };
-            break;
+            return FittedPng { png, width: w, height: h, downscaled: true };
         }
         scale = scale * 0.75 * (cap.f64() / png.len().f64()).sqrt();
     }
-    unsafe {
-        ffi_media::borg_img_free(&mut src);
-    }
-    result
+    CuaError::Media("screenshot does not fit 4 MiB".to_string())
 }
