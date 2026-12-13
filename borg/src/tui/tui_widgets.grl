@@ -3847,6 +3847,27 @@ fn team_mode_label(fast: bool, ultrafast: bool) -> u8[] {
     return u8[];
 }
 
+// A subagent's row in the team panel.
+fn child_team_row(m: &Model, t: &TeamRow, waiting: bool, shortcut: u64) -> TeamVisibleRow {
+    mut nm := short_agent_name(&t.name);
+    if t.is_director {
+        nm.append(" · director");
+    }
+    TeamVisibleRow {
+        target_kind: TEAM_TARGET_CHILD,
+        session_id: t.id.copy(),
+        name: nm,
+        model: t.model.copy(),
+        effort: t.effort.copy(),
+        mode: team_mode_label(t.fast, t.ultrafast),
+        state_label: team_state_label(t).bytes().copy(),
+        usage: t.usage.copy(),
+        is_focused: m.focused_subagent && (m.focused_child_id == t.id),
+        is_waiting: waiting,
+        shortcut_idx: shortcut
+    }
+}
+
 pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
     mut out := TeamVisibleRow[];
     // Row 0: Host / director row.
@@ -3914,47 +3935,11 @@ pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
     }
     mut sc: u64 = 1;
     for idx in working_idx {
-        t := &m.team[idx];
-        mut nm := short_agent_name(&t.name);
-        if t.is_director {
-            nm.append(" · director");
-        }
-        foc := m.focused_subagent && (m.focused_child_id == t.id);
-        out.push(TeamVisibleRow {
-            target_kind: TEAM_TARGET_CHILD,
-            session_id: t.id.copy(),
-            name: nm,
-            model: t.model.copy(),
-            effort: t.effort.copy(),
-            mode: team_mode_label(t.fast, t.ultrafast),
-            state_label: team_state_label(t).bytes().copy(),
-            usage: t.usage.copy(),
-            is_focused: foc,
-            is_waiting: false,
-            shortcut_idx: sc
-        });
+        out.push(child_team_row(m, &m.team[idx], false, sc));
         sc += 1;
     }
     for idx in waiting_idx {
-        t := &m.team[idx];
-        mut nm := short_agent_name(&t.name);
-        if t.is_director {
-            nm.append(" · director");
-        }
-        foc := m.focused_subagent && (m.focused_child_id == t.id);
-        out.push(TeamVisibleRow {
-            target_kind: TEAM_TARGET_CHILD,
-            session_id: t.id.copy(),
-            name: nm,
-            model: t.model.copy(),
-            effort: t.effort.copy(),
-            mode: team_mode_label(t.fast, t.ultrafast),
-            state_label: team_state_label(t).bytes().copy(),
-            usage: t.usage.copy(),
-            is_focused: foc,
-            is_waiting: true,
-            shortcut_idx: sc
-        });
+        out.push(child_team_row(m, &m.team[idx], true, sc));
         sc += 1;
     }
     if inactive_idx.len() > 0 {
@@ -3975,25 +3960,7 @@ pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
         });
         if m.team_inactive_expanded {
             for idx in inactive_idx {
-                t := &m.team[idx];
-                mut nm := short_agent_name(&t.name);
-                if t.is_director {
-                    nm.append(" · director");
-                }
-                foc := m.focused_subagent && (m.focused_child_id == t.id);
-                out.push(TeamVisibleRow {
-                    target_kind: TEAM_TARGET_CHILD,
-                    session_id: t.id.copy(),
-                    name: nm,
-                    model: t.model.copy(),
-                    effort: t.effort.copy(),
-                    mode: team_mode_label(t.fast, t.ultrafast),
-                    state_label: team_state_label(t).bytes().copy(),
-                    usage: t.usage.copy(),
-                    is_focused: foc,
-                    is_waiting: false,
-                    shortcut_idx: sc
-                });
+                out.push(child_team_row(m, &m.team[idx], false, sc));
                 sc += 1;
             }
         }

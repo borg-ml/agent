@@ -3008,38 +3008,8 @@ impl AppController {
         return true;
     }
 
-    fn focus_session_in_team(&mut self, target_sid: &[u8], subagent: bool, name: &[u8]) {
-        if target_sid.len() != 16 {
-            return;
-        }
-        if (self.root_session_id.len() != 16) && (self.session_id.len() == 16) {
-            self.root_session_id = self.session_id.copy();
-        }
-        self.close_team_menu();
-        self.close_watch_menu();
-        self.close_shell_menu();
-        if self.session_id == target_sid {
-            self.model.focused_subagent = subagent;
-            self.model.focused_child_id = if subagent { target_sid.copy() } else { u8[] };
-            self.model.focused_agent_name = if subagent { name.copy() } else { u8[] };
-            self.model.back_to_director = if subagent {
-                if (self.director_path.len() != 0) && (self.director_path != "/root") {
-                    tui_widgets::short_agent_name(&self.director_path)
-                } else {
-                    "director".bytes().copy()
-                }
-            } else {
-                u8[]
-            };
-            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
-            return;
-        }
-        self.save_draft_now();
-        self.reset_composer_for_switch();
-        self.save_current_thread();
-        self.session_id = target_sid.copy();
-        self.subscribe = target_sid.copy();
-        self.focus_dirty = true;
+    // Marks `target_sid` as the focused subagent (or none) with its way back to the director.
+    fn set_team_focus(&mut self, target_sid: &[u8], subagent: bool, name: &[u8]) {
         self.model.focused_subagent = subagent;
         self.model.focused_child_id = if subagent { target_sid.copy() } else { u8[] };
         self.model.focused_agent_name = if subagent { name.copy() } else { u8[] };
@@ -3052,6 +3022,30 @@ impl AppController {
         } else {
             u8[]
         };
+    }
+
+    fn focus_session_in_team(&mut self, target_sid: &[u8], subagent: bool, name: &[u8]) {
+        if target_sid.len() != 16 {
+            return;
+        }
+        if (self.root_session_id.len() != 16) && (self.session_id.len() == 16) {
+            self.root_session_id = self.session_id.copy();
+        }
+        self.close_team_menu();
+        self.close_watch_menu();
+        self.close_shell_menu();
+        if self.session_id == target_sid {
+            self.set_team_focus(target_sid, subagent, name);
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            return;
+        }
+        self.save_draft_now();
+        self.reset_composer_for_switch();
+        self.save_current_thread();
+        self.session_id = target_sid.copy();
+        self.subscribe = target_sid.copy();
+        self.focus_dirty = true;
+        self.set_team_focus(target_sid, subagent, name);
         self.reset_thread_view();
         restored := self.restore_saved_thread(target_sid);
         mut live_state: u16? = None;

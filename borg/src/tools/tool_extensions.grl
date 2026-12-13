@@ -148,24 +148,6 @@ fn parse_key(text: &[u8], cur: &mut Cursor) -> TomlError!string[] {
     }
 }
 
-fn push_utf8(out: &mut u8[], cp: u64) {
-    if cp < 128 {
-        out.push(cp.u8());
-    } else if cp < 2048 {
-        out.push((192 | (cp >> 6)).u8());
-        out.push((128 | (cp & 63)).u8());
-    } else if cp < 65536 {
-        out.push((224 | (cp >> 12)).u8());
-        out.push((128 | ((cp >> 6) & 63)).u8());
-        out.push((128 | (cp & 63)).u8());
-    } else {
-        out.push((240 | (cp >> 18)).u8());
-        out.push((128 | ((cp >> 12) & 63)).u8());
-        out.push((128 | ((cp >> 6) & 63)).u8());
-        out.push((128 | (cp & 63)).u8());
-    }
-}
-
 fn hex_digit(c: u8) -> u64? {
     if (c >= '0') && (c <= '9') {
         return (c - '0').u64();
@@ -221,7 +203,7 @@ fn parse_escape(text: &[u8], cur: &mut Cursor, out: &mut u8[]) -> TomlError!() {
             if (cp > 0x10FFFF) || ((cp >= 0xD800) && (cp <= 0xDFFF)) {
                 return terr(cur, "invalid unicode scalar");
             }
-            push_utf8(out, cp);
+            out.push_char(cp.char());
         },
         _ => {
             return terr(cur, "invalid escape");

@@ -153,24 +153,6 @@ fn utf8_to_utf16(s: &[u8]) -> u16[] {
     out
 }
 
-fn push_utf8_scalar(out: &mut u8[], cp: u32) {
-    if cp < 0x80 {
-        out.push(cp.wrap_u8());
-    } else if cp < 0x800 {
-        out.push((0xC0 | (cp >> 6)).wrap_u8());
-        out.push((0x80 | (cp & 0x3F)).wrap_u8());
-    } else if cp < 0x10000 {
-        out.push((0xE0 | (cp >> 12)).wrap_u8());
-        out.push((0x80 | ((cp >> 6) & 0x3F)).wrap_u8());
-        out.push((0x80 | (cp & 0x3F)).wrap_u8());
-    } else {
-        out.push((0xF0 | (cp >> 18)).wrap_u8());
-        out.push((0x80 | ((cp >> 12) & 0x3F)).wrap_u8());
-        out.push((0x80 | ((cp >> 6) & 0x3F)).wrap_u8());
-        out.push((0x80 | (cp & 0x3F)).wrap_u8());
-    }
-}
-
 fn first_user_text(messages: &prov_types::Message[]) -> string {
     for m in messages {
         if m.role.u8() == prov_types::Role::User.u8() {
@@ -198,10 +180,9 @@ fn fingerprint_text(text: &[u8]) -> string {
             u = units[idx].u32();
         }
         if (u >= 0xD800) && (u <= 0xDFFF) {
-            push_utf8_scalar(&mut sample, 0xFFFD);
-        } else {
-            push_utf8_scalar(&mut sample, u);
+            u = 0xFFFD;
         }
+        sample.push_char(u.char());
     }
     sample.append(CC_VERSION.bytes());
     hex := sha256::hex_digest(&sample);
