@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.26.1)
 
+- Claude sessions no longer fail with "`compaction` blocks require a `compact_20260112`
+  strategy" after a server-side compaction: requests that don't enable the strategy
+  replay the summary as text instead of a native compaction block.
+
 - `wait_agent` waits for new events again. Before, it returned at once
   whenever any subagent had finished since the parent's last `wait_agent`,
   even when that result had already reached the parent as a team message.

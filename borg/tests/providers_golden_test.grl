@@ -1429,14 +1429,14 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
             && !built_a.body.contains("unsigned"),
         "anthropic: cross-provider isolation + compact_20260112 wire"
     );
-    // A later request that replays the compaction block without asking for another one still needs
-    // the beta, or the API rejects the `compaction` tag.
+    // A later request that doesn't enable the compaction strategy replays the summary as text: the
+    // API accepts a native `compaction` block only together with `compact_20260112`.
     replayed := prov_anthropic::build_request_with_compaction(&areq, &aroute, 0, "");
     t.check(
-        (replayed.header("anthropic-beta") ?? "").contains("compact-2026-01-12")
-            && replayed.body.contains("\"type\":\"compaction\"")
+        !replayed.body.contains("\"type\":\"compaction\"")
+            && replayed.body.contains("<conversation-summary>")
             && !replayed.body.contains("compact_20260112"),
-        "anthropic: a replayed compaction block keeps the compaction beta"
+        "anthropic: without the compaction strategy a compaction block replays as a text summary"
     );
     // Count cache_control markers: system + u2 (preceding user) + u3 (tail) = 3 (no tools in base_request)
     mut cc_count: u64 = 0;

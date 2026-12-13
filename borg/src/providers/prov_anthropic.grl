@@ -512,24 +512,6 @@ pub fn build_request(req: &prov_types::TurnRequest, route: &Route) -> prov_types
     build_request_with_compaction(req, route, 0, "")
 }
 
-// A replayed Claude compaction block is only accepted with the compaction beta, including on the
-// small requests right after a compaction that don't ask for another one.
-fn replays_compaction(req: &prov_types::TurnRequest) -> bool {
-    for m in &req.messages {
-        for part in &m.content {
-            match part {
-                Compaction(c) => {
-                    if (c.provider == "anthropic") && (c.content.len() > 0) {
-                        return true;
-                    }
-                },
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
 // Like `build_request`, optionally enabling Anthropic server-side compaction (`compact_20260112`)
 // when `compact_trigger_tokens > 0`.
 pub fn build_request_with_compaction(
@@ -539,7 +521,7 @@ pub fn build_request_with_compaction(
     compact_instructions: &[u8]
 ) -> prov_types::HttpRequest {
     mut extra_betas := effective_betas(req, route);
-    if (compact_trigger_tokens > 0) || replays_compaction(req) {
+    if compact_trigger_tokens > 0 {
         push_unique(&mut extra_betas, "compact-2026-01-12");
     }
     mut headers := prov_types::Header[];
@@ -643,7 +625,7 @@ fn contains(ids: &string[], id: &[u8]) -> bool {
 }
 
 // The wire block for one part, or None when it is dropped (unanswered tool_use).
-fn wire_block(part: &prov_types::ContentPart, answered: &string[]) -> prov_types::JsonObject? {
+fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compaction: bool) -> prov_types::JsonObject? {
     mut o := prov_types::JsonObject::new();
     match part {
         Text(text) => {
@@ -706,7 +688,9 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[]) -> prov_types
             return None;
         },
         Compaction(c) => {
-            if (c.provider == "anthropic") && (c.content.len() > 0) {
+            // A native compaction block is accepted only when the request also enables the
+            // compaction strategy; otherwise the summary travels as text.
+            if native_compaction && (c.provider == "anthropic") && (c.content.len() > 0) {
                 o.str("type", "compaction");
                 o.str("content", &c.content);
             } else if c.content.len() > 0 {
@@ -745,12 +729,12 @@ fn mark_last_cacheable(msg: &mut WireMessage, hour: bool) -> bool {
 
 // Messages with tool-result turns as `user`, unanswered tool_use dropped and consecutive
 // same-role turns merged (the API requires alternation).
-fn wire_messages(messages: &prov_types::Message[]) -> WireMessage[] {
+fn wire_messages(messages: &prov_types::Message[], native_compaction: bool) -> WireMessage[] {
     answered := answered_ids(messages);
     mut out := WireMessage[];
     for m in messages {
         for part in &m.content {
-            if let Some(block) = wire_block(part, &answered) {
+            if let Some(block) = wire_block(part, &answered, native_compaction) {
                 n := out.len();
                 if (n == 0) || (out[n - 1].role.u8() != m.role.u8()) {
                     out.push(
@@ -881,7 +865,7 @@ fn build_body_inner(
     if sends_fast(req, route) {
         body.str("speed", "fast");
     }
-    mut wire := wire_messages(&req.messages);
+    mut wire := wire_messages(&req.messages, compact_trigger_tokens > 0);
     if cache && (wire.len() > 0) {
         // Place up to 2 sliding conversation breakpoints (4 total with system + last tool):
         // one on the tail message and, for multi-turn histories (>= 5 alternating turns),
