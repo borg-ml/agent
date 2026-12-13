@@ -832,19 +832,9 @@ pub fn fetch_claude_usage(access_token: &[u8], base: &[u8]) -> prov_auth::AuthEr
 }
 
 // Redeems a banked Claude rate-limit reset (`program` such as `cedar_ember` or `juniper_tide`,
-// optionally a specific grant) for the login's organization.
+// optionally a specific grant) for the login's organization, with an idempotency `request_id`
+// sent when non-empty.
 pub fn redeem_claude_reset(
-    access_token: &[u8],
-    org_uuid: &[u8],
-    program: &[u8],
-    grant_id: &[u8],
-    base: &[u8]
-) -> prov_auth::AuthError!json::Value {
-    redeem_claude_reset_with_request(access_token, org_uuid, program, grant_id, "", base)
-}
-
-// `redeem_claude_reset` with an idempotency `request_id` (sent when non-empty).
-pub fn redeem_claude_reset_with_request(
     access_token: &[u8],
     org_uuid: &[u8],
     program: &[u8],

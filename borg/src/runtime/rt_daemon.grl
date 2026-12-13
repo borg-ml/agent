@@ -18254,7 +18254,7 @@ impl Daemon {
             }
         };
         req_id := if program == "cedar_ember" { uuid_text(&new_uuid()) } else { "".to_string() };
-        resp := match prov_login::redeem_claude_reset_with_request(cred.expose_secret().bytes(), login.organization_uuid.bytes(), program.bytes(), grant_id.bytes(), req_id.bytes(), &base) {
+        resp := match prov_login::redeem_claude_reset(cred.expose_secret().bytes(), login.organization_uuid.bytes(), program.bytes(), grant_id.bytes(), req_id.bytes(), &base) {
             v: json::Value => v,
             e: prov_auth::AuthError => {
                 return derr(e.message().bytes());

@@ -1067,13 +1067,13 @@ fn login_suite(t: &mut Suite) {
         "usage: claude"
     );
     t.eq(
-        &code_of_value(prov_login::redeem_claude_reset("t", "../x", "cedar_ember", "", &base)),
+        &code_of_value(prov_login::redeem_claude_reset("t", "../x", "cedar_ember", "", "", &base)),
         "invalid",
         "reset: organization validated"
     );
     t.eq(
         &member(
-            &prov_login::redeem_claude_reset("t", "org-uuid", "cedar_ember", "", &base)!,
+            &prov_login::redeem_claude_reset("t", "org-uuid", "cedar_ember", "", "", &base)!,
             "redeemed"
         ),
         "true",

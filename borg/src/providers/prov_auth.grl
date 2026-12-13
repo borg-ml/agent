@@ -50,13 +50,6 @@ pub enum Billing: u8 {
     ApiKey = 1
 }
 
-pub fn billing_name(b: Billing) -> &'static str {
-    if b == .Subscription {
-        return "subscription";
-    }
-    "api-key"
-}
-
 // Messages name providers, accounts and paths, never secrets.
 pub enum AuthError {
     NotConfigured(string),

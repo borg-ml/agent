@@ -714,7 +714,7 @@ fn manager(home: &[u8], extra: &prov_types::Header[]) -> prov_auth::AuthManager 
 fn code_of(r: prov_auth::AuthError!prov_auth::Credential) -> string {
     match r {
         c: prov_auth::Credential => {
-            return f"ok:{prov_auth::billing_name(c.billing)}";
+            return if c.billing == .Subscription { "ok:subscription".text() } else { "ok:api-key".text() };
         },
         e: prov_auth::AuthError => {
             return e.code().text();
