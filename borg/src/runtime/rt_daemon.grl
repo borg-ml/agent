@@ -11068,9 +11068,10 @@ impl Daemon {
             ok = o;
             content = text;
         } else if name.starts_with("mcp__") {
-            (o, text) := self.mcp_call(name.bytes(), c.arguments.bytes());
+            (o, text, mcp_imgs) := self.mcp_call(name.bytes(), c.arguments.bytes());
             ok = o;
             content = text;
+            imgs = mcp_imgs;
         } else {
             return (ToolResult { id: c.id.bytes().text(), content: f"unsupported bridge tool {name}", is_error: true }, json::Value[]);
         }
@@ -11134,9 +11135,6 @@ impl Daemon {
             (o, text, show_imgs) := self.show_image_with_pixels(si, &args);
             ok = o;
             content = text;
-            if o && attach_to_turn && self.sessions[si].turn.active && !self.is_acp(si) {
-                self.attach_turn_result_images(si, &show_imgs);
-            }
             imgs = show_imgs;
         } else if is_coordination_tool(name.bytes()) {
             (o, text) := self.team_tool(si, name.bytes(), &args);
@@ -11157,9 +11155,10 @@ impl Daemon {
             ok = o;
             content = text;
         } else if name.starts_with("mcp__") {
-            (o, text) := self.mcp_call(name.bytes(), c.arguments.bytes());
+            (o, text, mcp_imgs) := self.mcp_call(name.bytes(), c.arguments.bytes());
             ok = o;
             content = text;
+            imgs = mcp_imgs;
         } else {
             match self.tool_context(si) {
                 ctx: tool_builtins::ToolContext => {
@@ -11191,6 +11190,9 @@ impl Daemon {
                     content = e.show();
                 }
             }
+        }
+        if ok && attach_to_turn && self.sessions[si].turn.active && !self.is_acp(si) {
+            self.attach_turn_result_images(si, &imgs);
         }
         if handle.len() > 0 {
             outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
@@ -16569,9 +16571,24 @@ impl Daemon {
         self.mcp_servers = servers;
     }
 
-    fn mcp_call(&mut self, name: &[u8], args_json: &[u8]) -> (bool, string) {
+    // The call's result text and its image blocks, scaled as show_image scales so the provider
+    // accepts them.
+    fn mcp_call(&mut self, name: &[u8], args_json: &[u8]) -> (bool, string, json::Value[]) {
         r := self.mcp.call_tool(name, args_json, mono_ms());
-        (r.ok, r.content)
+        mut imgs := json::Value[];
+        for im in &r.images {
+            if imgs.len() == tool_codemode::MAX_CELL_IMAGES {
+                break;
+            }
+            data := net_http::base64_decode(im.data_base64.bytes()) ?? continue;
+            match tool_builtins::inspect_image_bytes(name.text(), &data, 0, 0) {
+                info: tool_builtins::ImageInfo => {
+                    imgs.push(jobj(json::Member[jm("media_type", jstr(b"image/png")), jm("data", jstr(tool_builtins::base64(&info.png).bytes()))]));
+                },
+                e: tool_builtins::ToolError => {}
+            }
+        }
+        (r.ok, r.content, imgs)
     }
 
     pub fn mcp_status(&self) -> json::Value {

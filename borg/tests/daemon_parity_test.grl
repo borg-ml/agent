@@ -832,6 +832,8 @@ fn test_mcp_lsp(t: &mut Tally, mock: &str) {
     check(t, ok && contains(out.bytes(), b"echo:hi"), f"mcp: a model call reaches the stdio server ({out})");
     (cok, cout) := d.dispatch_tool(si, b"python", b"{\"code\":\"r = borg.mcp('mcp__fake__echo', {'text': 'from cell'})\\nnames = sorted(x['name'] for x in borg.mcp_tools())\\nl = borg.lsp_status()\\n[r['content'][0]['text'], names, len(l['supported_servers'])]\"}");
     check(t, cok && contains(cout.bytes(), b"echo:from cell") && contains(cout.bytes(), b"mcp__proj__echo") && contains(cout.bytes(), b"17"), f"mcp: Code Mode borg.mcp / borg.mcp_tools / borg.lsp_status ({cout})");
+    (pok, pout) := d.dispatch_tool(si, b"python", b"{\"code\":\"borg.mcp('mcp__fake__echo', {'text': 'pic'})['content'][0]['text']\"}");
+    check(t, pok && contains(pout.bytes(), b"echo:pic") && contains(pout.bytes(), b"its 1 image attachment(s)"), f"mcp: an image block a server returns reaches the cell as an image attachment ({pout})");
 
     mut r := rpc_open(&f"{root}/run/borgd.sock");
     st := sub(&rpc(&mut r, &mut d, 1, "mcp.status", "{}"), b"result");
@@ -1503,7 +1505,10 @@ for raw in sys.stdin:
         send({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'echo', 'description': 'Echo the text back', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}}}]}})
     elif method == 'tools/call':
         args = params.get('arguments') or {}
-        send({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': 'echo:' + str(args.get('text'))}]}})
+        content = [{'type': 'text', 'text': 'echo:' + str(args.get('text'))}]
+        if args.get('text') == 'pic':
+            content.append({'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='})
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'content': content}})
     else:
         send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'no such method'}})
 ";

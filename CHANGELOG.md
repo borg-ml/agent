@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- Images returned by MCP tools now reach the model. Borg removed image
+  blocks from MCP results and then dropped them; they are now attached like
+  `show_image` pictures, scaled to the same limits, for direct tool calls and
+  for `borg.mcp` in Code Mode.
+
 - Claude sessions no longer fail with "Input tag 'compaction' … does not match"
   on the request after a server-side compaction: the compaction beta is now sent
   whenever the history replays a compaction block.
