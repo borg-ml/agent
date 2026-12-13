@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- `borgd` storage no longer stalls the event loop on per-operation fsyncs
+  or full-table context scans on boot: WAL commits stay at
+  `synchronous=NORMAL`, checkpoints run every 30 s / 32 MiB instead of
+  every 2 s, Linux directories set `FS_NOCOW_FL` where supported, a partial
+  index accelerates metadata/team/goal/compaction queries, block restore
+  filters by event kind, and `context/journal.db` skips spawning an unused
+  FTS indexer thread.
+
 - The terminal UI no longer freezes for seconds at a time while the disk is
   busy or after borgd restarts. Drafts and prompt history are saved on a
   background thread again instead of syncing to disk between keystrokes, and

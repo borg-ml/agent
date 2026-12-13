@@ -2422,16 +2422,16 @@ fn access_of(mode: tool_registry::PermissionMode) -> u64 {
 fn open_ctx_store(dir: &[u8]) -> u64 {
     _ := mkdir_p(dir);
     db := cz(&path_join(dir, b"journal.db"));
-    search := cz(&path_join(dir, b"search.db"));
+    no_search := cz(b"");
     blobs := cz(&path_join(dir, b"blobs"));
     mut st := ffi_store::PtrOut { val: 0 };
     unsafe {
-        ffi_store::borg_store_open(db.cstr(), search.cstr(), blobs.cstr(), 2, &mut st);
+        ffi_store::borg_store_open(db.cstr(), no_search.cstr(), blobs.cstr(), 2, &mut st);
     }
     if st.val == 0 {
         mem := cz(b":memory:");
         unsafe {
-            ffi_store::borg_store_open(mem.cstr(), mem.cstr(), mem.cstr(), 2, &mut st);
+            ffi_store::borg_store_open(mem.cstr(), no_search.cstr(), mem.cstr(), 2, &mut st);
         }
     }
     st.val

@@ -842,6 +842,57 @@ impl DurableStore {
         }
     }
 
+    // One page of events matching `kind_a` or `kind_b` with seq > `after`.
+    pub fn read_event_kinds(
+        &self,
+        session: &SessionId,
+        after: Seq,
+        kind_a: u32,
+        kind_b: u32,
+        max_rows: u32
+    ) -> BorgError!EventPage {
+        sid := session_cs(session);
+        mut cap := INITIAL_CAP;
+        loop {
+            mut buf := u8[0; cap];
+            mut len := ffi_store::SizeOut { val: 0 };
+            mut count := ffi_store::U32Out { val: 0 };
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_store::borg_store_read_event_kinds(
+                    self.handle,
+                    sid.cstr(),
+                    after.u64(),
+                    kind_a,
+                    kind_b,
+                    max_rows,
+                    &mut buf,
+                    &mut len,
+                    &mut count
+                );
+            }
+            if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
+                cap = grow(cap, len.val);
+                continue;
+            }
+            if rc != ffi_store::BORG_OK && rc != ffi_store::BORG_OK_MORE {
+                return store_error("read_event_kinds", rc);
+            }
+            body := buf[0..len.val];
+            mut page := EventPage {
+                events: [],
+                next_after: after,
+                more: rc == ffi_store::BORG_OK_MORE,
+            };
+            for s in records(body)? {
+                ev := parse_event(body[s.start..s.end])?;
+                page.next_after = ev.seq;
+                page.events.push(ev);
+            }
+            return page;
+        }
+    }
+
     // Appends the command event and records its idempotency key atomically. A retry with the same
     // key returns `duplicate` with the original seq/status and the cached reply.
     pub fn commit_command(
@@ -1913,7 +1964,7 @@ pub fn read_blocks(
     mut out: JournalBlock[] = [];
     mut cursor := after;
     loop {
-        page := store.read_events(session, cursor, 256, 0)?;
+        page := store.read_event_kinds(session, cursor, EV_RENDER_BLOCK_COMMIT, EV_RENDER_BLOCK_COMMIT, 512)?;
         for ev in &page.events {
             if ev.kind == EV_RENDER_BLOCK_COMMIT {
                 mut b := decode_frame(&ev.payload)?;

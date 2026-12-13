@@ -118,7 +118,7 @@ typedef struct BorgBlobInfo {
 typedef struct BorgStoreStats {
     uint64_t batches;          /* committed group-commit transactions */
     uint64_t ops;              /* write requests processed */
-    uint64_t barrier_batches;  /* batches committed with WAL fdatasync (synchronous=FULL) */
+    uint64_t barrier_batches;  /* batches containing at least one barrier op */
     uint64_t max_batch;
     uint64_t busy_errors;      /* SQLITE_BUSY/SQLITE_LOCKED observed anywhere */
     uint64_t checkpoints;      /* PASSIVE checkpoints run by the background checkpointer */
@@ -183,7 +183,7 @@ BORG_STORE_API int32_t borg_store_list_sessions(BorgStore *st, uint64_t after_ca
 /* ---- Events ------------------------------------------------------------------------- */
 /* Appends at head_seq + 1. durable_barrier != 0 (implied for COMMAND_COMMIT, EFFECT_INTENT,
  * EFFECT_OUTCOME and UNDO_CHECKPOINT kinds) makes the whole group-commit batch fdatasync
- * the WAL; other batches commit at synchronous=NORMAL. */
+ * barrier batches are tracked in BorgStoreStats while WAL commits run at synchronous=NORMAL. */
 BORG_STORE_API int32_t borg_store_append_event(BorgStore *st, const char *session_id,
                                                uint32_t kind, const char *turn_id_or_null,
                                                const uint8_t *payload, size_t payload_len,

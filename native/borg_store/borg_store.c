@@ -34,6 +34,10 @@
 #else
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #endif
 
 /* SQLite accepts UTF-8 directly; use wide paths for all other Windows I/O. */
@@ -99,10 +103,10 @@ static int open_read(const char *path) { return open(path, O_RDONLY | O_CLOEXEC)
 #define MAX_READERS 64
 #define SEARCH_READERS 2
 #ifndef CKPT_INTERVAL_MS
-#define CKPT_INTERVAL_MS 2000
+#define CKPT_INTERVAL_MS 30000
 #endif
 #ifndef CKPT_WAL_BYTES
-#define CKPT_WAL_BYTES (16ull << 20)
+#define CKPT_WAL_BYTES (32ull << 20)
 #endif
 #define FTS_SESSION_BATCH 256
 #define FTS_EVENT_BATCH 512
@@ -221,6 +225,7 @@ static const char *const JOURNAL_SCHEMA =
     " session_id TEXT NOT NULL REFERENCES sessions(session_id), seq INTEGER NOT NULL,"
     " kind INTEGER NOT NULL, turn_id TEXT NULL, created_ms INTEGER NOT NULL, payload BLOB NOT NULL,"
     " PRIMARY KEY (session_id, seq)) WITHOUT ROWID;"
+    "CREATE INDEX IF NOT EXISTS idx_events_kind_meta ON events(session_id, kind, seq) WHERE kind >= 41;"
     "CREATE TABLE IF NOT EXISTS commands ("
     " idempotency_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, committed_seq INTEGER NOT NULL,"
     " status INTEGER NOT NULL, reply_blob BLOB NOT NULL, created_ms INTEGER NOT NULL);"
@@ -387,7 +392,7 @@ static const char *const WRITER_SQL[W_COUNT] = {
 #define DEVICE_FMT "SSiBBBBSSbq"
 
 enum {
-    R_EVENTS, R_EVENT_KINDS, R_SESSION, R_SESSIONS, R_SNAPSHOT, R_INFLIGHT_ALL, R_INFLIGHT_SESSION,
+    R_EVENTS, R_EVENT_KINDS, R_EVENT_KINDS_META, R_SESSION, R_SESSIONS, R_SNAPSHOT, R_INFLIGHT_ALL, R_INFLIGHT_SESSION,
     R_UNDO_LIST, R_PLAN_LIST, R_DEVICE, R_DEVICES, R_BLOB_INFO, R_MAX_CATALOG,
     R_FTS_CHANGED, R_FTS_EVENTS, R_COUNT
 };
@@ -397,6 +402,9 @@ static const char *const READER_SQL[R_COUNT] = {
                  "WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
     [R_EVENT_KINDS] = "SELECT seq,kind,created_ms,turn_id,payload FROM events "
                       "WHERE session_id=?1 AND seq>?2 AND kind IN (?3,?4) ORDER BY seq LIMIT ?5",
+    [R_EVENT_KINDS_META] = "SELECT seq,kind,created_ms,turn_id,payload FROM events "
+                           "INDEXED BY idx_events_kind_meta "
+                           "WHERE session_id=?1 AND seq>?2 AND kind>=41 AND kind IN (?3,?4) ORDER BY seq LIMIT ?5",
     [R_SESSION] = "SELECT " SESSION_COLS " FROM sessions WHERE session_id=?1",
     [R_SESSIONS] = "SELECT " SESSION_COLS " FROM sessions WHERE catalog_seq>?1 "
                    "ORDER BY catalog_seq LIMIT ?2",
@@ -451,6 +459,7 @@ typedef struct Req {
     PostFn post;
     void *arg;
     int barrier;
+    bool no_savepoint;
     int32_t err;
     bool done;
     pthread_mutex_t mu;
@@ -500,7 +509,7 @@ struct BorgStore {
     sqlite3 *wdb;
     sqlite3_stmt *wstmt[W_COUNT];
     int64_t catalog_seq; /* writer-thread only */
-    bool sync_full;      /* writer-thread only */
+    bool fts_enabled;      /* writer-thread only */
 
     sqlite3 *ckpt_db;
     sqlite3 *fts_db;
@@ -622,8 +631,13 @@ static int32_t exec_sql(BorgStore *st, sqlite3 *db, const char *sql) {
 static int32_t apply_common_pragmas(BorgStore *st, sqlite3 *db) {
     const char *sql = atomic_load(&st->memory_only)
                           ? "PRAGMA busy_timeout=5000;PRAGMA temp_store=MEMORY;PRAGMA cache_size=-16384;"
+#if defined(__LP64__) || defined(_WIN64)
+                          : "PRAGMA busy_timeout=5000;PRAGMA temp_store=MEMORY;"
+                            "PRAGMA mmap_size=1073741824;PRAGMA cache_size=-65536;";
+#else
                           : "PRAGMA busy_timeout=5000;PRAGMA temp_store=MEMORY;"
                             "PRAGMA mmap_size=268435456;PRAGMA cache_size=-65536;";
+#endif
     return exec_sql(st, db, sql);
 }
 
@@ -904,13 +918,6 @@ static int32_t pool_open(BorgStore *st, Pool *p, const char *path, int n, const 
 /* ------------------------------------------------------------------------------------ */
 /* Group-commit writer                                                                  */
 
-static int32_t set_sync(BorgStore *st, bool full) {
-    if (atomic_load(&st->memory_only) || st->sync_full == full) return BORG_OK;
-    int32_t e = exec_sql(st, st->wdb, full ? "PRAGMA synchronous=FULL;" : "PRAGMA synchronous=NORMAL;");
-    if (e == BORG_OK) st->sync_full = full;
-    return e;
-}
-
 static bool wdb_err_is_disk_full(sqlite3 *db) {
     if (!db) return false;
     int base = sqlite3_errcode(db) & 0xff;
@@ -1016,7 +1023,6 @@ static int32_t store_failover_to_memory(BorgStore *st) {
     }
     sqlite3_close(st->wdb);
     st->wdb = mem_db;
-    st->sync_full = false;
     char *njuri = strdup(juri);
     if (njuri) {
         free(st->db_path);
@@ -1033,8 +1039,7 @@ static void process_batch(BorgStore *st, Req **batch, size_t n) {
     for (size_t i = 0; i < n; i++) barrier |= batch[i]->barrier != 0;
     for (int attempt = 0; attempt < 2; attempt++) {
         for (size_t i = 0; i < n; i++) batch[i]->err = BORG_OK;
-        int32_t e = set_sync(st, barrier);
-        if (e == BORG_OK) e = run(st, ws(st, W_BEGIN));
+        int32_t e = run(st, ws(st, W_BEGIN));
         if (e != BORG_OK) {
             if (attempt == 0 && !atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb) &&
                 store_failover_to_memory(st) == BORG_OK)
@@ -1043,25 +1048,50 @@ static void process_batch(BorgStore *st, Req **batch, size_t n) {
             break;
         }
         bool need_failover = false;
-        for (size_t i = 0; i < n; i++) {
-            Req *r = batch[i];
-            r->err = run(st, ws(st, W_SAVEPOINT));
-            if (r->err != BORG_OK) {
-                if (!atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb)) {
-                    need_failover = true;
-                    break;
-                }
-                continue;
-            }
+        bool single_failed = false;
+        if (n == 1) {
+            Req *r = batch[0];
             r->err = r->fn(st, r->arg);
             if (r->err != BORG_OK) {
                 if (!atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb)) {
                     need_failover = true;
-                    break;
+                } else {
+                    single_failed = true;
                 }
-                run(st, ws(st, W_ROLLBACK_TO));
             }
-            run(st, ws(st, W_RELEASE));
+        } else {
+            for (size_t i = 0; i < n; i++) {
+                Req *r = batch[i];
+                if (r->no_savepoint) {
+                    r->err = r->fn(st, r->arg);
+                    if (r->err != BORG_OK && !atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb)) {
+                        need_failover = true;
+                        break;
+                    }
+                    continue;
+                }
+                r->err = run(st, ws(st, W_SAVEPOINT));
+                if (r->err != BORG_OK) {
+                    if (!atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb)) {
+                        need_failover = true;
+                        break;
+                    }
+                    continue;
+                }
+                r->err = r->fn(st, r->arg);
+                if (r->err != BORG_OK) {
+                    if (!atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb)) {
+                        need_failover = true;
+                        break;
+                    }
+                    run(st, ws(st, W_ROLLBACK_TO));
+                }
+                run(st, ws(st, W_RELEASE));
+            }
+        }
+        if (single_failed) {
+            run(st, ws(st, W_ROLLBACK));
+            break;
         }
         if (need_failover) {
             run(st, ws(st, W_ROLLBACK));
@@ -1118,12 +1148,11 @@ static void *writer_main(void *arg) {
         pthread_mutex_unlock(&st->q_mu);
         process_batch(st, batch, n);
     }
-    set_sync(st, false);
     return NULL;
 }
 
-static int32_t submit(BorgStore *st, OpFn fn, PostFn post, void *arg, int barrier) {
-    Req r = {.fn = fn, .post = post, .arg = arg, .barrier = barrier};
+static int32_t submit_ex(BorgStore *st, OpFn fn, PostFn post, void *arg, int barrier, bool no_savepoint) {
+    Req r = {.fn = fn, .post = post, .arg = arg, .barrier = barrier, .no_savepoint = no_savepoint};
     if (pthread_mutex_init(&r.mu, NULL) != 0) return BORG_ERR_NOMEM;
     if (pthread_cond_init(&r.cv, NULL) != 0) {
         pthread_mutex_destroy(&r.mu);
@@ -1149,6 +1178,10 @@ static int32_t submit(BorgStore *st, OpFn fn, PostFn post, void *arg, int barrie
     pthread_cond_destroy(&r.cv);
     pthread_mutex_destroy(&r.mu);
     return r.err;
+}
+
+static int32_t submit(BorgStore *st, OpFn fn, PostFn post, void *arg, int barrier) {
+    return submit_ex(st, fn, post, arg, barrier, false);
 }
 
 static int wal_hook(void *ud, sqlite3 *db, const char *name, int frames) {
@@ -1733,7 +1766,7 @@ static void *ckpt_main(void *arg) {
         pthread_mutex_unlock(&st->bg_mu);
         int rc = sqlite3_wal_checkpoint_v2(st->ckpt_db, "main", SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
         if (rc == SQLITE_OK) atomic_fetch_add(&st->st_checkpoints, 1);
-        else map_rc(st, rc);
+        else if ((rc & 0xff) != SQLITE_BUSY) (void)map_rc(st, rc);
         pthread_mutex_lock(&st->bg_mu);
         last_ms = now;
         last_commits = commits;
@@ -2029,6 +2062,25 @@ static int32_t store_init(BorgStore *st, int readers) {
     st->mem_blob_init = true;
     bool mem = atomic_load(&st->memory_only);
     if (!mem && mkdir_p(st->blob_dir) != 0) return BORG_ERR_IO;
+#if defined(__linux__) && defined(FS_IOC_GETFLAGS) && defined(FS_IOC_SETFLAGS) && defined(FS_NOCOW_FL)
+    if (!mem) {
+        const char *slash = strrchr(st->db_path, '/');
+        if (slash && slash > st->db_path && (size_t)(slash - st->db_path) < STORE_PATH_MAX) {
+            char dir[STORE_PATH_MAX];
+            memcpy(dir, st->db_path, (size_t)(slash - st->db_path));
+            dir[slash - st->db_path] = '\0';
+            int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) {
+                int fl = 0;
+                if (ioctl(dfd, FS_IOC_GETFLAGS, &fl) == 0 && !(fl & FS_NOCOW_FL)) {
+                    fl |= FS_NOCOW_FL;
+                    (void)ioctl(dfd, FS_IOC_SETFLAGS, &fl);
+                }
+                close(dfd);
+            }
+        }
+    }
+#endif
 
     /* Writer connection: owns schema, WAL mode (or memory journal) and all writes. */
     int32_t e = open_db(st, st->db_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &st->wdb);
@@ -2063,33 +2115,35 @@ static int32_t store_init(BorgStore *st, int readers) {
     if ((e = pool_open(st, &st->jpool, st->db_path, readers, READER_SQL, R_COUNT, true)) != BORG_OK)
         return e;
 
-    /* search.db: written only by the tailer thread. */
-    e = open_db(st, st->search_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &st->fts_db);
-    if (e == BORG_OK)
-        e = exec_sql(st, st->fts_db,
-                     mem ? "PRAGMA journal_mode=MEMORY;PRAGMA synchronous=OFF;"
-                         : "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;");
-    if (e == BORG_OK) e = exec_sql(st, st->fts_db, SEARCH_SCHEMA);
-    for (int i = 0; e == BORG_OK && i < F_COUNT; i++) {
-        int rc = sqlite3_prepare_v3(st->fts_db, FTS_SQL[i], -1, SQLITE_PREPARE_PERSISTENT,
-                                    &st->fstmt[i], NULL);
-        if (rc != SQLITE_OK) e = map_rc(st, rc);
-    }
-    if (e != BORG_OK) return e;
-    if (sqlite3_prepare_v2(st->fts_db, "SELECT value FROM fts_meta WHERE key='catalog_cursor'", -1,
-                           &q, NULL) != SQLITE_OK)
-        return BORG_ERR_SQLITE;
-    if (sqlite3_step(q) == SQLITE_ROW) st->fts_cursor = (uint64_t)sqlite3_column_int64(q, 0);
-    sqlite3_finalize(q);
-    /* A rebuilt journal restarts catalog_seq: re-index from scratch rather than skip it. */
-    if (st->fts_cursor > (uint64_t)st->catalog_seq) {
-        e = exec_sql(st, st->fts_db, "DELETE FROM fts_messages;DELETE FROM fts_progress;DELETE FROM fts_meta;");
+    /* search.db: written only by the tailer thread (skipped when FTS is disabled). */
+    if (st->fts_enabled) {
+        e = open_db(st, st->search_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &st->fts_db);
+        if (e == BORG_OK)
+            e = exec_sql(st, st->fts_db,
+                         mem ? "PRAGMA journal_mode=MEMORY;PRAGMA synchronous=OFF;"
+                             : "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;");
+        if (e == BORG_OK) e = exec_sql(st, st->fts_db, SEARCH_SCHEMA);
+        for (int i = 0; e == BORG_OK && i < F_COUNT; i++) {
+            int rc = sqlite3_prepare_v3(st->fts_db, FTS_SQL[i], -1, SQLITE_PREPARE_PERSISTENT,
+                                        &st->fstmt[i], NULL);
+            if (rc != SQLITE_OK) e = map_rc(st, rc);
+        }
         if (e != BORG_OK) return e;
-        st->fts_cursor = 0;
+        if (sqlite3_prepare_v2(st->fts_db, "SELECT value FROM fts_meta WHERE key='catalog_cursor'", -1,
+                               &q, NULL) != SQLITE_OK)
+            return BORG_ERR_SQLITE;
+        if (sqlite3_step(q) == SQLITE_ROW) st->fts_cursor = (uint64_t)sqlite3_column_int64(q, 0);
+        sqlite3_finalize(q);
+        /* A rebuilt journal restarts catalog_seq: re-index from scratch rather than skip it. */
+        if (st->fts_cursor > (uint64_t)st->catalog_seq) {
+            e = exec_sql(st, st->fts_db, "DELETE FROM fts_messages;DELETE FROM fts_progress;DELETE FROM fts_meta;");
+            if (e != BORG_OK) return e;
+            st->fts_cursor = 0;
+        }
+        if ((e = pool_open(st, &st->spool, st->search_path, SEARCH_READERS, SEARCH_SQL, S_COUNT, false)) !=
+            BORG_OK)
+            return e;
     }
-    if ((e = pool_open(st, &st->spool, st->search_path, SEARCH_READERS, SEARCH_SQL, S_COUNT, false)) !=
-        BORG_OK)
-        return e;
 
     if (pthread_create(&st->writer_tid, NULL, writer_main, st) != 0) return BORG_ERR_NOMEM;
     st->writer_started = true;
@@ -2097,8 +2151,10 @@ static int32_t store_init(BorgStore *st, int readers) {
         if (pthread_create(&st->ckpt_tid, NULL, ckpt_main, st) != 0) return BORG_ERR_NOMEM;
         st->ckpt_started = true;
     }
-    if (pthread_create(&st->fts_tid, NULL, fts_main, st) != 0) return BORG_ERR_NOMEM;
-    st->fts_started = true;
+    if (st->fts_enabled) {
+        if (pthread_create(&st->fts_tid, NULL, fts_main, st) != 0) return BORG_ERR_NOMEM;
+        st->fts_started = true;
+    }
     return BORG_OK;
 }
 
@@ -2113,13 +2169,15 @@ int32_t borg_store_open(const char *db_path, const char *search_db_path, const c
     if (!out_store) return BORG_ERR_INVALID;
     *out_store = NULL;
     bool mem = valid_text(db_path) && strcmp(db_path, ":memory:") == 0;
-    if (!valid_text(db_path) || !valid_text(search_db_path) || !valid_text(blob_dir) ||
-        reader_count > MAX_READERS || (!mem && strcmp(db_path, search_db_path) == 0))
+    bool fts = valid_text(search_db_path);
+    if (!valid_text(db_path) || !valid_text(blob_dir) || reader_count > MAX_READERS ||
+        (fts && !mem && strcmp(db_path, search_db_path) == 0))
         return BORG_ERR_INVALID;
     if (reader_count <= 0) reader_count = mem ? 2 : 8;
     pthread_once(&g_sqlite_tuned, tune_sqlite);
     BorgStore *st = calloc(1, sizeof *st);
     if (!st) return BORG_ERR_NOMEM;
+    st->fts_enabled = fts;
     if (mem) {
         uint64_t id = atomic_fetch_add(&g_mem_store_seq, 1) + 1;
         char juri[96], suri[96];
@@ -2130,15 +2188,16 @@ int32_t borg_store_open(const char *db_path, const char *search_db_path, const c
         atomic_store(&st->mem_blobs_active, true);
         atomic_store(&st->degraded_disk_full, true);
         st->db_path = strdup(juri);
-        st->search_path = strdup(suri);
+        st->search_path = fts ? strdup(suri) : NULL;
         st->blob_dir = strdup(":memory:");
     } else {
         st->db_path = strdup(db_path);
-        st->search_path = strdup(search_db_path);
+        st->search_path = fts ? strdup(search_db_path) : NULL;
         st->blob_dir = strdup(blob_dir);
     }
-    int32_t e = (st->db_path && st->search_path && st->blob_dir) ? store_init(st, reader_count)
-                                                                 : BORG_ERR_NOMEM;
+    int32_t e = (st->db_path && (!fts || st->search_path) && st->blob_dir)
+                    ? store_init(st, reader_count)
+                    : BORG_ERR_NOMEM;
     if (e != BORG_OK) {
         store_destroy(st);
         return e;
@@ -2346,7 +2405,7 @@ int32_t borg_store_append_event(BorgStore *st, const char *session_id, uint32_t 
     if (!st || !valid_id(session_id) || (turn_id && !valid_id(turn_id)) || (!payload && payload_len))
         return BORG_ERR_INVALID;
     EventArg a = {.sid = session_id, .turn = turn_id, .kind = kind, .p = payload, .n = payload_len};
-    int32_t e = submit(st, op_event, NULL, &a, durable_barrier || barrier_kind(kind));
+    int32_t e = submit_ex(st, op_event, NULL, &a, durable_barrier || barrier_kind(kind), true);
     if (e == BORG_OK) fill_result(out, a.seq, 0, false);
     return e;
 }
@@ -2370,7 +2429,8 @@ int32_t borg_store_read_event_kinds(BorgStore *st, const char *session_id, uint6
         after_seq > INT64_MAX)
         return BORG_ERR_INVALID;
     int64_t limit = max_rows ? (int64_t)max_rows + 1 : -1;
-    return pool_query(st, &st->jpool, R_EVENT_KINDS, "QIqSB", true, max_rows, 0, out_buf, out_cap,
+    int stmt_id = (kind_a >= 41 && kind_b >= 41) ? R_EVENT_KINDS_META : R_EVENT_KINDS;
+    return pool_query(st, &st->jpool, stmt_id, "QIqSB", true, max_rows, 0, out_buf, out_cap,
                       out_len, out_count, "tiiii", session_id, (int64_t)after_seq,
                       (int64_t)kind_a, (int64_t)kind_b, limit);
 }
@@ -3189,6 +3249,11 @@ int32_t borg_store_search(BorgStore *st, const char *query, const char *session_
     if (!st || !valid_text(query) || (session_id && !valid_id(session_id)) || !out_len || !out_count ||
         (!out_buf && out_cap))
         return BORG_ERR_INVALID;
+    if (!st->fts_enabled) {
+        *out_len = 0;
+        *out_count = 0;
+        return BORG_OK;
+    }
     int64_t lim = limit ? (int64_t)limit + 1 : -1;
     return pool_query(st, &st->spool, S_SEARCH, "SQIdS", true, limit, 0, out_buf, out_cap, out_len,
                       out_count, "tti", query, session_id, lim);
@@ -3196,6 +3261,7 @@ int32_t borg_store_search(BorgStore *st, const char *query, const char *session_
 
 int32_t borg_store_search_wait(BorgStore *st, uint32_t timeout_ms) {
     if (!st) return BORG_ERR_INVALID;
+    if (!st->fts_enabled) return BORG_OK;
     int slot = pool_acquire(&st->jpool);
     sqlite3_stmt *s;
     uint64_t target = 0;
