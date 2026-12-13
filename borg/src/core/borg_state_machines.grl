@@ -104,18 +104,18 @@ pub enum TurnEvent {
 impl TurnEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Start(_) => { return 0; },
-            .RequestSent => { return 1; },
-            .ToolCalls(_) => { return 2; },
-            .ToolsDone => { return 3; },
-            .ApprovalNeeded(_) => { return 4; },
-            .ApprovalResolved(_) => { return 5; },
-            .CompactNeeded => { return 6; },
-            .CompactDone => { return 7; },
-            .StreamEnded => { return 8; },
-            .Steer => { return 9; },
-            .Cancel => { return 10; },
-            .Fail(_) => { return 11; }
+            .Start(_) => 0,
+            .RequestSent => 1,
+            .ToolCalls(_) => 2,
+            .ToolsDone => 3,
+            .ApprovalNeeded(_) => 4,
+            .ApprovalResolved(_) => 5,
+            .CompactNeeded => 6,
+            .CompactDone => 7,
+            .StreamEnded => 8,
+            .Steer => 9,
+            .Cancel => 10,
+            .Fail(_) => 11,
         }
     }
 }
@@ -123,29 +123,29 @@ impl TurnEvent {
 impl TurnPhase {
     pub fn tag(&self) -> u8 {
         match self {
-            .Idle => { return 0; },
-            .Preparing(_) => { return 1; },
-            .Streaming(_) => { return 2; },
-            .ExecutingTools(_) => { return 3; },
-            .WaitingApproval(_) => { return 4; },
-            .Compacting(_) => { return 5; },
-            .Completed(_) => { return 6; },
-            .Cancelled(_) => { return 7; },
-            .Failed(_) => { return 8; }
+            .Idle => 0,
+            .Preparing(_) => 1,
+            .Streaming(_) => 2,
+            .ExecutingTools(_) => 3,
+            .WaitingApproval(_) => 4,
+            .Compacting(_) => 5,
+            .Completed(_) => 6,
+            .Cancelled(_) => 7,
+            .Failed(_) => 8,
         }
     }
 
     pub fn turn(&self) -> borg_types::TurnId? {
         match self {
-            .Idle => { return None; },
-            .Preparing(t) => { return Some(t); },
-            .Streaming(t) => { return Some(t); },
-            .ExecutingTools(b) => { return Some(b.turn); },
-            .WaitingApproval(w) => { return Some(w.turn); },
-            .Compacting(t) => { return Some(t); },
-            .Completed(t) => { return Some(t); },
-            .Cancelled(t) => { return Some(t); },
-            .Failed(f) => { return Some(f.turn); }
+            .Idle => None,
+            .Preparing(t) => Some(t),
+            .Streaming(t) => Some(t),
+            .ExecutingTools(b) => Some(b.turn),
+            .WaitingApproval(w) => Some(w.turn),
+            .Compacting(t) => Some(t),
+            .Completed(t) => Some(t),
+            .Cancelled(t) => Some(t),
+            .Failed(f) => Some(f.turn),
         }
     }
 
@@ -315,19 +315,19 @@ pub enum EffectEvent {
 
 fn copy_proc(proc: &(borg_types::ProcId?)) -> borg_types::ProcId? {
     match proc {
-        Some(id) => { return Some(id); },
-        None => { return None; }
+        Some(id) => Some(id),
+        None => None,
     }
 }
 
 impl EffectEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Begin(_) => { return 0; },
-            .Settle(_) => { return 1; },
-            .Crash => { return 2; },
-            .Retry => { return 3; },
-            .Reconcile(_) => { return 4; }
+            .Begin(_) => 0,
+            .Settle(_) => 1,
+            .Crash => 2,
+            .Retry => 3,
+            .Reconcile(_) => 4,
         }
     }
 }
@@ -335,19 +335,19 @@ impl EffectEvent {
 impl EffectState {
     pub fn tag(&self) -> u8 {
         match self {
-            .IntentLogged(_) => { return 0; },
-            .Executing(_) => { return 1; },
-            .Settled(_) => { return 2; },
-            .Interrupted(_) => { return 3; }
+            .IntentLogged(_) => 0,
+            .Executing(_) => 1,
+            .Settled(_) => 2,
+            .Interrupted(_) => 3,
         }
     }
 
     pub fn key(&self) -> EffectKey {
         match self {
-            .IntentLogged(k) => { return EffectKey { seq: k.seq, idempotent: k.idempotent }; },
-            .Executing(r) => { return EffectKey { seq: r.key.seq, idempotent: r.key.idempotent }; },
-            .Settled(s) => { return EffectKey { seq: s.key.seq, idempotent: s.key.idempotent }; },
-            .Interrupted(i) => { return EffectKey { seq: i.key.seq, idempotent: i.key.idempotent }; }
+            .IntentLogged(k) => EffectKey { seq: k.seq, idempotent: k.idempotent },
+            .Executing(r) => EffectKey { seq: r.key.seq, idempotent: r.key.idempotent },
+            .Settled(s) => EffectKey { seq: s.key.seq, idempotent: s.key.idempotent },
+            .Interrupted(i) => EffectKey { seq: i.key.seq, idempotent: i.key.idempotent },
         }
     }
 
@@ -440,10 +440,10 @@ pub enum UndoEvent {
 impl UndoEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Undo(_) => { return 0; },
-            .Redo(_) => { return 1; },
-            .Dismiss => { return 2; },
-            .NewBranch => { return 3; }
+            .Undo(_) => 0,
+            .Redo(_) => 1,
+            .Dismiss => 2,
+            .NewBranch => 3,
         }
     }
 }
@@ -458,10 +458,10 @@ fn cas(direction: UndoDirection, check: &CasCheck, applied: UndoPointState) -> U
 impl UndoPointState {
     pub fn tag(&self) -> u8 {
         match self {
-            .Active => { return 0; },
-            .Undone => { return 1; },
-            .Conflicted(_) => { return 2; },
-            .Superseded => { return 3; }
+            .Active => 0,
+            .Undone => 1,
+            .Conflicted(_) => 2,
+            .Superseded => 3,
         }
     }
 
@@ -558,15 +558,15 @@ pub enum StreamEvent {
 impl StreamEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Connected => { return 0; },
-            .Block => { return 1; },
-            .Unauthorized => { return 2; },
-            .AuthRefreshed => { return 3; },
-            .AuthFailed => { return 4; },
-            .Retryable(_) => { return 5; },
-            .RetryTimer => { return 6; },
-            .Finished => { return 7; },
-            .FatalError(_) => { return 8; }
+            .Connected => 0,
+            .Block => 1,
+            .Unauthorized => 2,
+            .AuthRefreshed => 3,
+            .AuthFailed => 4,
+            .Retryable(_) => 5,
+            .RetryTimer => 6,
+            .Finished => 7,
+            .FatalError(_) => 8,
         }
     }
 }
@@ -585,12 +585,12 @@ impl StreamFsm {
 
     pub fn tag(&self) -> u8 {
         match self {
-            .Connecting(_) => { return 0; },
-            .Streaming(_) => { return 1; },
-            .RefreshingAuth(_) => { return 2; },
-            .BackingOff(_) => { return 3; },
-            .Done => { return 4; },
-            .Fatal(_) => { return 5; }
+            .Connecting(_) => 0,
+            .Streaming(_) => 1,
+            .RefreshingAuth(_) => 2,
+            .BackingOff(_) => 3,
+            .Done => 4,
+            .Fatal(_) => 5,
         }
     }
 
@@ -718,13 +718,13 @@ pub enum WorkerEvent {
 impl WorkerEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Spawn(_) => { return 0; },
-            .Ready(_) => { return 1; },
-            .Run(_) => { return 2; },
-            .Finish(_) => { return 3; },
-            .Cancel(_) => { return 4; },
-            .Exit(_) => { return 5; },
-            .Tick(_) => { return 6; }
+            .Spawn(_) => 0,
+            .Ready(_) => 1,
+            .Run(_) => 2,
+            .Finish(_) => 3,
+            .Cancel(_) => 4,
+            .Exit(_) => 5,
+            .Tick(_) => 6,
         }
     }
 }
@@ -736,12 +736,12 @@ fn evicted(cause: ExitCause) -> WorkerFsm {
 impl WorkerFsm {
     pub fn tag(&self) -> u8 {
         match self {
-            .Cold => { return 0; },
-            .Starting(_) => { return 1; },
-            .Idle(_) => { return 2; },
-            .Busy(_) => { return 3; },
-            .Cancelling(_) => { return 4; },
-            .Dead(_) => { return 5; }
+            .Cold => 0,
+            .Starting(_) => 1,
+            .Idle(_) => 2,
+            .Busy(_) => 3,
+            .Cancelling(_) => 4,
+            .Dead(_) => 5,
         }
     }
 
@@ -859,15 +859,15 @@ pub enum SubagentEvent {
 impl SubagentEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Run(_) => { return 0; },
-            .Ready => { return 1; },
-            .Park(_) => { return 2; },
-            .WatcherDone(_) => { return 3; },
-            .NeedApproval(_) => { return 4; },
-            .Approved(_) => { return 5; },
-            .TurnDone => { return 6; },
-            .Stop => { return 7; },
-            .Exit(_) => { return 8; }
+            .Run(_) => 0,
+            .Ready => 1,
+            .Park(_) => 2,
+            .WatcherDone(_) => 3,
+            .NeedApproval(_) => 4,
+            .Approved(_) => 5,
+            .TurnDone => 6,
+            .Stop => 7,
+            .Exit(_) => 8,
         }
     }
 }
@@ -875,13 +875,13 @@ impl SubagentEvent {
 impl SubagentPhase {
     pub fn tag(&self) -> u8 {
         match self {
-            .Starting => { return 0; },
-            .Running(_) => { return 1; },
-            .ParkedOnWatchers(_) => { return 2; },
-            .AwaitingApproval(_) => { return 3; },
-            .IdleReady => { return 4; },
-            .Stopping => { return 5; },
-            .Exited(_) => { return 6; }
+            .Starting => 0,
+            .Running(_) => 1,
+            .ParkedOnWatchers(_) => 2,
+            .AwaitingApproval(_) => 3,
+            .IdleReady => 4,
+            .Stopping => 5,
+            .Exited(_) => 6,
         }
     }
 
@@ -1062,11 +1062,11 @@ pub enum TunnelEvent {
 impl TunnelEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .HandshakeDone(_) => { return 0; },
-            .HandshakeFailed => { return 1; },
-            .StartRekey => { return 2; },
-            .RekeyDone(_) => { return 3; },
-            .Close => { return 4; }
+            .HandshakeDone(_) => 0,
+            .HandshakeFailed => 1,
+            .StartRekey => 2,
+            .RekeyDone(_) => 3,
+            .Close => 4,
         }
     }
 }
@@ -1074,10 +1074,10 @@ impl TunnelEvent {
 impl TunnelState {
     pub fn tag(&self) -> u8 {
         match self {
-            .Handshaking(_) => { return 0; },
-            .Established(_) => { return 1; },
-            .Rekeying(_) => { return 2; },
-            .Closed => { return 3; }
+            .Handshaking(_) => 0,
+            .Established(_) => 1,
+            .Rekeying(_) => 2,
+            .Closed => 3,
         }
     }
 
@@ -1139,29 +1139,29 @@ pub struct QosRule {
 impl Lane {
     pub fn from_wire(value: u8) -> Lane? {
         match value {
-            0 => { return Some(.Control); },
-            1 => { return Some(.FocusedLive); },
-            2 => { return Some(.Background); },
-            3 => { return Some(.Bulk); },
-            _ => { return None; }
+            0 => Some(.Control),
+            1 => Some(.FocusedLive),
+            2 => Some(.Background),
+            3 => Some(.Bulk),
+            _ => None,
         }
     }
 
     pub fn to_proto(self) -> borg_proto::Lane {
         match self {
-            .Control => { return .L0Control; },
-            .FocusedLive => { return .L1Focused; },
-            .Background => { return .L2BgSummary; },
-            .Bulk => { return .L3Bulk; }
+            .Control => .L0Control,
+            .FocusedLive => .L1Focused,
+            .Background => .L2BgSummary,
+            .Bulk => .L3Bulk,
         }
     }
 
     pub fn from_proto(lane: borg_proto::Lane) -> Lane {
         match lane {
-            .L0Control => { return .Control; },
-            .L1Focused => { return .FocusedLive; },
-            .L2BgSummary => { return .Background; },
-            .L3Bulk => { return .Bulk; }
+            .L0Control => .Control,
+            .L1Focused => .FocusedLive,
+            .L2BgSummary => .Background,
+            .L3Bulk => .Bulk,
         }
     }
 
@@ -1219,24 +1219,24 @@ pub enum SyncState: u8 {
 // `LINK_NEXT[from]`: bit `to` set when the transition is allowed.
 fn link_next(from: u32) -> u32 {
     match from {
-        0 => { return 2; },
-        1 => { return 55; },
-        2 => { return 59; },
-        3 => { return 49; },
-        4 => { return 3; },
-        5 => { return 1; },
-        _ => { return 0; }
+        0 => 2,
+        1 => 55,
+        2 => 59,
+        3 => 49,
+        4 => 3,
+        5 => 1,
+        _ => 0,
     }
 }
 
 // `SYNC_NEXT[from]`.
 fn sync_next(from: u32) -> u32 {
     match from {
-        0 => { return 6; },
-        1 => { return 13; },
-        2 => { return 11; },
-        3 => { return 3; },
-        _ => { return 0; }
+        0 => 6,
+        1 => 13,
+        2 => 11,
+        3 => 3,
+        _ => 0,
     }
 }
 
@@ -1253,13 +1253,13 @@ pub fn sync_transition_allowed(from: u32, to: u32) -> bool {
 impl RouteState {
     pub fn from_wire(value: u8) -> RouteState? {
         match value {
-            0 => { return Some(.Disconnected); },
-            1 => { return Some(.Dialing); },
-            2 => { return Some(.Handshaking); },
-            3 => { return Some(.Online); },
-            4 => { return Some(.Backoff); },
-            5 => { return Some(.AuthBlocked); },
-            _ => { return None; }
+            0 => Some(.Disconnected),
+            1 => Some(.Dialing),
+            2 => Some(.Handshaking),
+            3 => Some(.Online),
+            4 => Some(.Backoff),
+            5 => Some(.AuthBlocked),
+            _ => None,
         }
     }
 
@@ -1274,11 +1274,11 @@ impl RouteState {
 impl SyncState {
     pub fn from_wire(value: u8) -> SyncState? {
         match value {
-            0 => { return Some(.Detached); },
-            1 => { return Some(.SnapshotSync); },
-            2 => { return Some(.Live); },
-            3 => { return Some(.NeedsResync); },
-            _ => { return None; }
+            0 => Some(.Detached),
+            1 => Some(.SnapshotSync),
+            2 => Some(.Live),
+            3 => Some(.NeedsResync),
+            _ => None,
         }
     }
 
@@ -1332,13 +1332,13 @@ pub enum DictationEvent {
 impl DictationEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Start => { return 0; },
-            .Ready(_) => { return 1; },
-            .Stop => { return 2; },
-            .Transcribed => { return 3; },
-            .Cancel => { return 4; },
-            .Error(_) => { return 5; },
-            .Reset => { return 6; }
+            .Start => 0,
+            .Ready(_) => 1,
+            .Stop => 2,
+            .Transcribed => 3,
+            .Cancel => 4,
+            .Error(_) => 5,
+            .Reset => 6,
         }
     }
 }
@@ -1346,11 +1346,11 @@ impl DictationEvent {
 impl DictationState {
     pub fn tag(&self) -> u8 {
         match self {
-            .Idle => { return 0; },
-            .Warming => { return 1; },
-            .Recording(_) => { return 2; },
-            .Transcribing => { return 3; },
-            .Failed(_) => { return 4; }
+            .Idle => 0,
+            .Warming => 1,
+            .Recording(_) => 2,
+            .Transcribing => 3,
+            .Failed(_) => 4,
         }
     }
 
@@ -1436,13 +1436,13 @@ pub enum AuthEvent {
 impl AuthEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Found(_) => { return 0; },
-            .Expiring => { return 1; },
-            .Refreshed(_) => { return 2; },
-            .Rejected => { return 3; },
-            .UsageLimit(_) => { return 4; },
-            .LimitReset(_) => { return 5; },
-            .UserSelected(_) => { return 6; }
+            .Found(_) => 0,
+            .Expiring => 1,
+            .Refreshed(_) => 2,
+            .Rejected => 3,
+            .UsageLimit(_) => 4,
+            .LimitReset(_) => 5,
+            .UserSelected(_) => 6,
         }
     }
 }
@@ -1450,21 +1450,21 @@ impl AuthEvent {
 impl AuthState {
     pub fn tag(&self) -> u8 {
         match self {
-            .Unknown => { return 0; },
-            .Ready(_) => { return 1; },
-            .Refreshing(_) => { return 2; },
-            .Exhausted(_) => { return 3; },
-            .NeedsLogin(_) => { return 4; }
+            .Unknown => 0,
+            .Ready(_) => 1,
+            .Refreshing(_) => 2,
+            .Exhausted(_) => 3,
+            .NeedsLogin(_) => 4,
         }
     }
 
     pub fn method(&self) -> borg_types::AuthMethod? {
         match self {
-            .Unknown => { return None; },
-            .Ready(g) => { return Some(g.method); },
-            .Refreshing(g) => { return Some(g.method); },
-            .Exhausted(x) => { return Some(x.grant.method); },
-            .NeedsLogin(m) => { return Some(m); }
+            .Unknown => None,
+            .Ready(g) => Some(g.method),
+            .Refreshing(g) => Some(g.method),
+            .Exhausted(x) => Some(x.grant.method),
+            .NeedsLogin(m) => Some(m),
         }
     }
 
@@ -1578,11 +1578,11 @@ pub enum CompactionEvent {
 impl CompactionEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Threshold(_) => { return 0; },
-            .Start => { return 1; },
-            .Finish(_) => { return 2; },
-            .Skip(_) => { return 3; },
-            .Settle => { return 4; }
+            .Threshold(_) => 0,
+            .Start => 1,
+            .Finish(_) => 2,
+            .Skip(_) => 3,
+            .Settle => 4,
         }
     }
 }
@@ -1590,11 +1590,11 @@ impl CompactionEvent {
 impl CompactionState {
     pub fn tag(&self) -> u8 {
         match self {
-            .Nominal => { return 0; },
-            .Pending(_) => { return 1; },
-            .Running(_) => { return 2; },
-            .Completed(_) => { return 3; },
-            .Skipped(_) => { return 4; }
+            .Nominal => 0,
+            .Pending(_) => 1,
+            .Running(_) => 2,
+            .Completed(_) => 3,
+            .Skipped(_) => 4,
         }
     }
 
@@ -1694,14 +1694,14 @@ pub enum CaptureEvent {
 impl CaptureEvent {
     pub fn tag(&self) -> u8 {
         match self {
-            .Start(_) => { return 0; },
-            .Frame => { return 1; },
-            .BurstEnded(_) => { return 2; },
-            .RegionSelected => { return 3; },
-            .Cancel => { return 4; },
-            .Submit => { return 5; },
-            .Delivered => { return 6; },
-            .SubmitFailed => { return 7; }
+            .Start(_) => 0,
+            .Frame => 1,
+            .BurstEnded(_) => 2,
+            .RegionSelected => 3,
+            .Cancel => 4,
+            .Submit => 5,
+            .Delivered => 6,
+            .SubmitFailed => 7,
         }
     }
 }
@@ -1709,12 +1709,12 @@ impl CaptureEvent {
 impl CaptureState {
     pub fn tag(&self) -> u8 {
         match self {
-            .Idle => { return 0; },
-            .Selecting => { return 1; },
-            .Recording(_) => { return 2; },
-            .Preview(_) => { return 3; },
-            .Submitting(_) => { return 4; },
-            .Dismissed => { return 5; }
+            .Idle => 0,
+            .Selecting => 1,
+            .Recording(_) => 2,
+            .Preview(_) => 3,
+            .Submitting(_) => 4,
+            .Dismissed => 5,
         }
     }
 

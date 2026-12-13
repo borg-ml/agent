@@ -8657,8 +8657,8 @@ impl Daemon {
         }
         lane := prov_auth::parse_lane(self.provider_id(si).bytes())?;
         match lane {
-            .Claude | .Codex | .OpenCode | .Glm | .Kimi | .Qwen | .MistralVibe => { return Some(lane); },
-            _ => { return None; }
+            .Claude | .Codex | .OpenCode | .Glm | .Kimi | .Qwen | .MistralVibe => Some(lane),
+            _ => None,
         }
     }
 

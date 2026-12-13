@@ -147,12 +147,12 @@ pub enum ContextRole: u8 {
 impl ContextRole {
     pub fn from_u8(v: u8) -> ContextRole? {
         match v {
-            0 => { return Some(.System); },
-            1 => { return Some(.User); },
-            2 => { return Some(.Assistant); },
-            3 => { return Some(.ToolResult); },
-            4 => { return Some(.CompactionSummary); },
-            _ => { return None; }
+            0 => Some(.System),
+            1 => Some(.User),
+            2 => Some(.Assistant),
+            3 => Some(.ToolResult),
+            4 => Some(.CompactionSummary),
+            _ => None,
         }
     }
 }

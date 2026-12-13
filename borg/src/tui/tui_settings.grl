@@ -1114,18 +1114,18 @@ fn response_languages() -> u8[][] {
 
 fn response_language_code(index: u64) -> &'static str {
     match index {
-        0 => { return "auto"; },
-        1 => { return "en"; },
-        2 => { return "zh-Hans"; },
-        3 => { return "zh-Hant"; },
-        4 => { return "es"; },
-        5 => { return "pt-BR"; },
-        6 => { return "fr"; },
-        7 => { return "de"; },
-        8 => { return "ja"; },
-        9 => { return "ko"; },
-        10 => { return "ru"; },
-        _ => { return "ar"; }
+        0 => "auto",
+        1 => "en",
+        2 => "zh-Hans",
+        3 => "zh-Hant",
+        4 => "es",
+        5 => "pt-BR",
+        6 => "fr",
+        7 => "de",
+        8 => "ja",
+        9 => "ko",
+        10 => "ru",
+        _ => "ar",
     }
 }
 
@@ -1135,11 +1135,11 @@ fn ui_languages() -> u8[][] {
 
 fn ui_language_code(index: u64) -> &'static str {
     match index {
-        0 => { return "auto"; },
-        1 => { return "en"; },
-        2 => { return "zh-Hans"; },
-        3 => { return "es"; },
-        _ => { return "ru"; }
+        0 => "auto",
+        1 => "en",
+        2 => "zh-Hans",
+        3 => "es",
+        _ => "ru",
     }
 }
 
@@ -2141,41 +2141,41 @@ impl SettingsScreen {
         }
         on := index == 1;
         match r.id {
-            .Effort => { return Some(.SetEffort(option)); },
-            .Speed => { return Some(.SetSpeed(if option == "Ultrafast" { Speed::Ultrafast } else if option == "Fast" { Speed::Fast } else { Speed::Standard })); },
-            .Access => { return Some(.SetAccess(if index == 0 { Access::FullAccess } else if index == 1 { Access::Auto } else { Access::Manual })); },
-            .ResponseLanguage => { return Some(config("response_language", response_language_code(index).bytes())); },
-            .ActiveMessages => { return Some(config_bool("steer_active", index == 0)); },
-            .LaneStrategy(lane) => { return Some(.SetAccountStrategy(StrategyChange { lane, strategy: index })); },
-            .Streaming => { return Some(config("response_streaming", if on { "token" } else { "paragraph" })); },
-            .EditDiffs => { return Some(config("diff_expansion", if index == 0 { "expanded" } else if index == 1 { "collapsed" } else { "until_next_action" })); },
-            .ToolDetails => { return Some(config_bool("auto_expand_tools", on)); },
-            .Thinking => { return Some(config_bool("auto_expand_thinking", on)); },
-            .ToolClick => { return Some(config("tool_click", if on { "inline" } else { "fullscreen" })); },
-            .ActionDescriptors => { return Some(config_bool("action_descriptors", on)); },
-            .CompletionTimes => { return Some(config_bool("show_action_done_at", on)); },
-            .UiLanguage => { return Some(config("ui_language", ui_language_code(index).bytes())); },
-            .Cursor => { return Some(config("composer_cursor", if index == 0 { "underline" } else if index == 1 { "bar" } else { "block" })); },
-            .Icons => { return Some(config("icons", if on { "unicode" } else { "nerd_font" })); },
-            .Animations => { return Some(config_bool("running_sweeps", on)); },
-            .RefreshRate => { return Some(config_num("refresh_fps", refresh_rate(index))); },
-            .StreamingRefreshRate => { return Some(config_num("streaming_refresh_fps", refresh_rate(index))); },
-            .Footer => { return Some(config_bool("show_footer", on)); },
-            .KeyHints => { return Some(config_bool("key_hints", on)); },
-            .Notifications => { return Some(config("completion_notifications", alert_value(index).bytes())); },
-            .Sound => { return Some(config("completion_sound", alert_value(index).bytes())); },
-            .KeepAwake => { return Some(config("prevent_sleep", if index == 0 { "off" } else if index == 1 { "on" } else { "lid" })); },
-            .AutoCopy => { return Some(config_bool("auto_copy_selection", on)); },
-            .CaptureMode => { return Some(config("capture.mode", if index == 1 { "still" } else if index == 2 { "multiframe" } else { "auto" })); },
-            .CaptureHoldButton => { return Some(config("capture.hold_button", if index == 1 { "back" } else if index == 2 { "none" } else { "forward" })); },
-            .CaptureRegionConfirm => { return Some(config_bool("capture.region_confirm", on)); },
-            .CaptureMultiframeTarget => { return Some(config("capture.multiframe_target", if on { "window" } else { "full" })); },
-            .CaptureDictation => { return Some(config_bool("capture.dictation", on)); },
-            .CaptureSounds => { return Some(config_bool("capture.sounds", on)); },
-            .CaptureHud => { return Some(config_bool("capture.hud", on)); },
-            .CaptureScrollSwitch => { return Some(config("capture.scroll_switch", if index == 1 { "hud_only" } else if index == 2 { "off" } else { "global" })); },
-            .CaptureNotifications => { return Some(config_bool("capture.notifications", on)); },
-            _ => { return None; }
+            .Effort => Some(.SetEffort(option)),
+            .Speed => Some(.SetSpeed(if option == "Ultrafast" { Speed::Ultrafast } else if option == "Fast" { Speed::Fast } else { Speed::Standard })),
+            .Access => Some(.SetAccess(if index == 0 { Access::FullAccess } else if index == 1 { Access::Auto } else { Access::Manual })),
+            .ResponseLanguage => Some(config("response_language", response_language_code(index).bytes())),
+            .ActiveMessages => Some(config_bool("steer_active", index == 0)),
+            .LaneStrategy(lane) => Some(.SetAccountStrategy(StrategyChange { lane, strategy: index })),
+            .Streaming => Some(config("response_streaming", if on { "token" } else { "paragraph" })),
+            .EditDiffs => Some(config("diff_expansion", if index == 0 { "expanded" } else if index == 1 { "collapsed" } else { "until_next_action" })),
+            .ToolDetails => Some(config_bool("auto_expand_tools", on)),
+            .Thinking => Some(config_bool("auto_expand_thinking", on)),
+            .ToolClick => Some(config("tool_click", if on { "inline" } else { "fullscreen" })),
+            .ActionDescriptors => Some(config_bool("action_descriptors", on)),
+            .CompletionTimes => Some(config_bool("show_action_done_at", on)),
+            .UiLanguage => Some(config("ui_language", ui_language_code(index).bytes())),
+            .Cursor => Some(config("composer_cursor", if index == 0 { "underline" } else if index == 1 { "bar" } else { "block" })),
+            .Icons => Some(config("icons", if on { "unicode" } else { "nerd_font" })),
+            .Animations => Some(config_bool("running_sweeps", on)),
+            .RefreshRate => Some(config_num("refresh_fps", refresh_rate(index))),
+            .StreamingRefreshRate => Some(config_num("streaming_refresh_fps", refresh_rate(index))),
+            .Footer => Some(config_bool("show_footer", on)),
+            .KeyHints => Some(config_bool("key_hints", on)),
+            .Notifications => Some(config("completion_notifications", alert_value(index).bytes())),
+            .Sound => Some(config("completion_sound", alert_value(index).bytes())),
+            .KeepAwake => Some(config("prevent_sleep", if index == 0 { "off" } else if index == 1 { "on" } else { "lid" })),
+            .AutoCopy => Some(config_bool("auto_copy_selection", on)),
+            .CaptureMode => Some(config("capture.mode", if index == 1 { "still" } else if index == 2 { "multiframe" } else { "auto" })),
+            .CaptureHoldButton => Some(config("capture.hold_button", if index == 1 { "back" } else if index == 2 { "none" } else { "forward" })),
+            .CaptureRegionConfirm => Some(config_bool("capture.region_confirm", on)),
+            .CaptureMultiframeTarget => Some(config("capture.multiframe_target", if on { "window" } else { "full" })),
+            .CaptureDictation => Some(config_bool("capture.dictation", on)),
+            .CaptureSounds => Some(config_bool("capture.sounds", on)),
+            .CaptureHud => Some(config_bool("capture.hud", on)),
+            .CaptureScrollSwitch => Some(config("capture.scroll_switch", if index == 1 { "hud_only" } else if index == 2 { "off" } else { "global" })),
+            .CaptureNotifications => Some(config_bool("capture.notifications", on)),
+            _ => None,
         }
     }
 
@@ -2259,8 +2259,8 @@ impl SettingsScreen {
 
     fn removal_of(&self, id: SettingId) -> SettingsAction? {
         match removal(&self.values, id) {
-            Some(a) => { return Some(a); },
-            None => { return self.custom_removal(id); }
+            Some(a) => Some(a),
+            None => self.custom_removal(id),
         }
     }
 
@@ -3436,15 +3436,15 @@ impl SettingsScreen {
 
 fn hov(hovered: &(Target?), target: Target) -> bool {
     match hovered {
-        Some(t) => { return t.* == target; },
-        None => { return false; }
+        Some(t) => t.* == target,
+        None => false,
     }
 }
 
 fn is_remove_active(id: SettingId) -> bool {
     match id {
-        .LaneRemoveActive(_) => { return true; },
-        _ => { return false; }
+        .LaneRemoveActive(_) => true,
+        _ => false,
     }
 }
 

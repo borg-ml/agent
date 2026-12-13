@@ -1230,11 +1230,11 @@ fn tool_kind_marker(name: &[u8]) -> &'static [u8] {
     }
     verb := norm[0..end];
     match verb {
-        "Read" | "Reading" | "List" | "Listed" | "Listing" | "View" | "Viewed" | "Viewing" | "Open" | "Opened" | "Opening" | "Inspect" | "Inspected" | "Inspecting" | "Fetch" | "Fetched" | "Fetching" => { return "≡"; },
-        "Search" | "Searched" | "Searching" | "Find" | "Found" | "Finding" | "Grep" => { return "⌕"; },
-        "Write" | "Wrote" | "Writing" | "Edit" | "Edited" | "Editing" | "Update" | "Updated" | "Updating" | "Create" | "Created" | "Creating" | "Delete" | "Deleted" | "Deleting" | "Remove" | "Removed" | "Removing" | "Apply" | "Applied" | "Applying" | "Rename" | "Renamed" | "Renaming" | "Move" | "Moved" | "Moving" => { return "◈"; },
-        "Run" | "Ran" | "Running" | "Execute" | "Executed" | "Executing" | "Wait" | "Waiting" | "Send" | "Sent" | "Sending" | "Stop" | "Stopped" | "Stopping" | "Build" | "Built" | "Building" | "Test" | "Tested" | "Testing" => { return "›"; },
-        _ => { return "✓"; }
+        "Read" | "Reading" | "List" | "Listed" | "Listing" | "View" | "Viewed" | "Viewing" | "Open" | "Opened" | "Opening" | "Inspect" | "Inspected" | "Inspecting" | "Fetch" | "Fetched" | "Fetching" => "≡",
+        "Search" | "Searched" | "Searching" | "Find" | "Found" | "Finding" | "Grep" => "⌕",
+        "Write" | "Wrote" | "Writing" | "Edit" | "Edited" | "Editing" | "Update" | "Updated" | "Updating" | "Create" | "Created" | "Creating" | "Delete" | "Deleted" | "Deleting" | "Remove" | "Removed" | "Removing" | "Apply" | "Applied" | "Applying" | "Rename" | "Renamed" | "Renaming" | "Move" | "Moved" | "Moving" => "◈",
+        "Run" | "Ran" | "Running" | "Execute" | "Executed" | "Executing" | "Wait" | "Waiting" | "Send" | "Sent" | "Sending" | "Stop" | "Stopped" | "Stopping" | "Build" | "Built" | "Building" | "Test" | "Tested" | "Testing" => "›",
+        _ => "✓",
     }
 }
 

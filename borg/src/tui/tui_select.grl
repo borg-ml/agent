@@ -1642,8 +1642,8 @@ fn pasted_path(raw: &[u8]) -> u8[] {
 
 fn is_existing_file(path: &[u8]) -> bool {
     match fs::metadata(path) {
-        m: fs::Metadata => { return m.is_file(); },
-        e: fs::Error => { return false; }
+        m: fs::Metadata => m.is_file(),
+        e: fs::Error => false,
     }
 }
 

@@ -99,8 +99,8 @@ pub fn pad_to(s: &[u8], w: u64) -> u8[] {
 
 fn first_line(s: &[u8]) -> u8[] {
     match s.find("\n") {
-        Some(i) => { return s[0..i].copy(); },
-        None => { return s.copy(); }
+        Some(i) => s[0..i].copy(),
+        None => s.copy(),
     }
 }
 
@@ -786,16 +786,16 @@ impl Model {
 
     pub fn picker_kind(&self) -> tui_chrome::PickerKind? {
         match &self.picker {
-            Some(p) => { return Some(p.kind); },
-            None => { return None; }
+            Some(p) => Some(p.kind),
+            None => None,
         }
     }
 
     // Whether the open picker is the slash or `@` popup, which leaves typing in the composer.
     pub fn popup_open(&self) -> bool {
         match self.picker_kind() {
-            Some(k) => { return (k == .SlashComplete) || (k == .FileMention); },
-            None => { return false; }
+            Some(k) => (k == .SlashComplete) || (k == .FileMention),
+            None => false,
         }
     }
 }
@@ -818,8 +818,8 @@ pub fn pill_kind(code: u8) -> tui_chrome::PillKind {
 
 fn hovered_pill(s: &tui_state::TuiState) -> tui_chrome::PillKind? {
     match s.hover {
-        .StatusItem(k) => { return Some(pill_kind(k)); },
-        _ => { return None; }
+        .StatusItem(k) => Some(pill_kind(k)),
+        _ => None,
     }
 }
 
@@ -1073,10 +1073,10 @@ fn human_tool_detail(raw_name: &[u8], human_name: &[u8], text: &[u8]) -> u8[] {
 fn tool_kind(raw: &[u8]) -> u8 {
     norm := strip_borg_mcp_prefix(raw).to_lower();
     match &norm[..] {
-        "spawn_agent" | "invoke_subagent" | "scout" | "configure_agent" | "list_agents" | "interrupt_agent" | "send_message" | "followup_task" | "wait_agent" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" => { return tui_render::TOOL_KIND_DELEGATION; },
-        "watch" | "background" | "list_watchers" | "stop_watcher" | "await_watchers" => { return tui_render::TOOL_KIND_WATCH; },
-        "list_instances" | "get_message_status" => { return tui_render::TOOL_KIND_PEER; },
-        _ => { return tui_render::TOOL_KIND_PLAIN; }
+        "spawn_agent" | "invoke_subagent" | "scout" | "configure_agent" | "list_agents" | "interrupt_agent" | "send_message" | "followup_task" | "wait_agent" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" => tui_render::TOOL_KIND_DELEGATION,
+        "watch" | "background" | "list_watchers" | "stop_watcher" | "await_watchers" => tui_render::TOOL_KIND_WATCH,
+        "list_instances" | "get_message_status" => tui_render::TOOL_KIND_PEER,
+        _ => tui_render::TOOL_KIND_PLAIN,
     }
 }
 
@@ -1449,20 +1449,20 @@ fn is_operation_item(it: &Item) -> bool {
 
 fn item_kind_tag(k: ItemKind) -> u64 {
     match k {
-        .User => { return 1; },
-        .Assistant => { return 2; },
-        .Thinking => { return 3; },
-        .Tool => { return 4; },
-        .Diff => { return 5; },
-        .Plan => { return 6; },
-        .Goal => { return 7; },
-        .Error => { return 8; },
-        .Notice => { return 9; },
-        .Image => { return 10; },
-        .Checkpoint => { return 11; },
-        .AgentMsg => { return 13; },
-        .PeerMsg => { return 14; },
-        .Compaction => { return 15; }
+        .User => 1,
+        .Assistant => 2,
+        .Thinking => 3,
+        .Tool => 4,
+        .Diff => 5,
+        .Plan => 6,
+        .Goal => 7,
+        .Error => 8,
+        .Notice => 9,
+        .Image => 10,
+        .Checkpoint => 11,
+        .AgentMsg => 13,
+        .PeerMsg => 14,
+        .Compaction => 15,
     }
 }
 
@@ -3508,8 +3508,8 @@ fn center_spans(grid: &mut tui_term::CellGrid, x: u16, w: u16, y: u16, spans: &t
 
 fn is_hovered(s: &tui_state::TuiState, kind: tui_chrome::PillKind) -> bool {
     match hovered_pill(s) {
-        Some(k) => { return k == kind; },
-        None => { return false; }
+        Some(k) => k == kind,
+        None => false,
     }
 }
 
@@ -4218,16 +4218,16 @@ pub fn top_overlay(s: &tui_state::TuiState) -> (u8, u64) {
         return (0, 0);
     }
     match &s.overlays.items[n - 1] {
-        .ApprovalModal(_) => { return (1, 0); },
-        .CommandPalette(_) => { return (4, 0); },
-        .Chooser => { return (4, 0); },
-        .PairingQrModal => { return (7, 0); },
-        .TeamDrawer => { return (8, 0); },
-        .Settings => { return (9, 0); },
-        .SignIn => { return (10, 0); },
-        .DictationSetup => { return (11, 0); },
-        .Export => { return (12, 0); },
-        .None => { return (0, 0); }
+        .ApprovalModal(_) => (1, 0),
+        .CommandPalette(_) => (4, 0),
+        .Chooser => (4, 0),
+        .PairingQrModal => (7, 0),
+        .TeamDrawer => (8, 0),
+        .Settings => (9, 0),
+        .SignIn => (10, 0),
+        .DictationSetup => (11, 0),
+        .Export => (12, 0),
+        .None => (0, 0),
     }
 }
 

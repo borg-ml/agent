@@ -992,17 +992,17 @@ impl DictationSetup {
 
     pub fn title(&self) -> &'static str {
         match self.step {
-            .Model => { return "Enable dictation · choose a model"; },
-            .Accelerator => { return "Enable dictation · choose an accelerator"; },
-            .Icons => { return "Choose icon set"; }
+            .Model => "Enable dictation · choose a model",
+            .Accelerator => "Enable dictation · choose an accelerator",
+            .Icons => "Choose icon set",
         }
     }
 
     pub fn hint(&self) -> &'static str {
         match self.step {
-            .Model => { return "Local speech-to-text · the model downloads once, then transcription stays on-device"; },
-            .Accelerator => { return "NVIDIA/Vulkan builds run on your GPU; Automatic uses CPU here"; },
-            .Icons => { return "Choose the preview that renders correctly in this terminal"; }
+            .Model => "Local speech-to-text · the model downloads once, then transcription stays on-device",
+            .Accelerator => "NVIDIA/Vulkan builds run on your GPU; Automatic uses CPU here",
+            .Icons => "Choose the preview that renders correctly in this terminal",
         }
     }
 
@@ -1270,12 +1270,12 @@ impl StreamPulse {
 // repaint the overlay.
 fn hover_regions(t: HoverTarget) -> u8 {
     match t {
-        .None | .Composer | .MenuBox => { return 0; },
-        .StatusItem(_) | .Hint(_) | .PendingHeader => { return DIRTY_STATUS; },
-        .Link(_) => { return DIRTY_TRANSCRIPT; },
-        .Dictation => { return DIRTY_COMPOSER; },
-        .Settings(_) | .TeamRow(_) | .WatchRow(_) | .ShellRow(_) | .ApprovalBtn(_) | .DictationRow(_) => { return DIRTY_OVERLAY; },
-        _ => { return DIRTY_TRANSCRIPT; }
+        .None | .Composer | .MenuBox => 0,
+        .StatusItem(_) | .Hint(_) | .PendingHeader => DIRTY_STATUS,
+        .Link(_) => DIRTY_TRANSCRIPT,
+        .Dictation => DIRTY_COMPOSER,
+        .Settings(_) | .TeamRow(_) | .WatchRow(_) | .ShellRow(_) | .ApprovalBtn(_) | .DictationRow(_) => DIRTY_OVERLAY,
+        _ => DIRTY_TRANSCRIPT,
     }
 }
 

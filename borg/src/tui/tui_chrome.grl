@@ -591,8 +591,8 @@ impl PickerState {
 
     pub fn selected_id(&self) -> u8[] {
         match self.selected_option() {
-            Some(i) => { return self.options[i].id.copy(); },
-            None => { return u8[]; }
+            Some(i) => self.options[i].id.copy(),
+            None => u8[],
         }
     }
 
@@ -721,8 +721,8 @@ impl PickerState {
 
     pub fn hovered_option(&self) -> u64 {
         match &self.hovered {
-            Some(x) => { return x; },
-            None => { return NO_OPTION; }
+            Some(x) => x,
+            None => NO_OPTION,
         }
     }
 
@@ -1439,8 +1439,8 @@ impl GitStatusCache {
     pub fn peek(&self, cwd: &[u8]) -> GitWorktreeStatus? {
         i := self.index_of(cwd) ?? return None;
         match &self.entries[i].value {
-            Some(g) => { return Some(g.dup()); },
-            None => { return None; }
+            Some(g) => Some(g.dup()),
+            None => None,
         }
     }
 
@@ -2225,8 +2225,8 @@ impl StatusInput {
 
     pub fn is_hovered(&self, kind: PillKind) -> bool {
         match &self.hovered_pill {
-            Some(k) => { return k == kind; },
-            None => { return false; }
+            Some(k) => k == kind,
+            None => false,
         }
     }
 

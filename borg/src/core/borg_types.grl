@@ -333,44 +333,44 @@ pub enum ProviderKind: u8 {
 impl ProviderKind {
     pub fn name(self) -> &'static str {
         match self {
-            .Claude => { return "claude"; },
-            .Codex => { return "codex"; },
-            .OpenCodeGo => { return "opencode-go"; },
-            .OpenRouter => { return "openrouter"; },
-            .VercelGateway => { return "vercel"; },
-            .Kimi => { return "kimi"; },
-            .Glm => { return "glm"; },
-            .Qwen => { return "qwen"; },
-            .OpenAiCompat => { return "openai-compatible"; },
-            .Mistral => { return "mistral"; },
-            .Antigravity => { return "antigravity"; },
-            .Grok => { return "grok"; }
+            .Claude => "claude",
+            .Codex => "codex",
+            .OpenCodeGo => "opencode-go",
+            .OpenRouter => "openrouter",
+            .VercelGateway => "vercel",
+            .Kimi => "kimi",
+            .Glm => "glm",
+            .Qwen => "qwen",
+            .OpenAiCompat => "openai-compatible",
+            .Mistral => "mistral",
+            .Antigravity => "antigravity",
+            .Grok => "grok",
         }
     }
 
     pub fn parse(text: &str) -> ProviderKind? {
         match text {
-            "claude" => { return Some(.Claude); },
-            "codex" | "openai" => { return Some(.Codex); },
-            "opencode-go" | "opencode" => { return Some(.OpenCodeGo); },
-            "openrouter" => { return Some(.OpenRouter); },
-            "vercel" => { return Some(.VercelGateway); },
-            "kimi" => { return Some(.Kimi); },
-            "glm" => { return Some(.Glm); },
-            "qwen" => { return Some(.Qwen); },
-            "openai-compatible" => { return Some(.OpenAiCompat); },
-            "mistral" => { return Some(.Mistral); },
-            "antigravity" => { return Some(.Antigravity); },
-            "grok" => { return Some(.Grok); },
-            _ => { return None; }
+            "claude" => Some(.Claude),
+            "codex" | "openai" => Some(.Codex),
+            "opencode-go" | "opencode" => Some(.OpenCodeGo),
+            "openrouter" => Some(.OpenRouter),
+            "vercel" => Some(.VercelGateway),
+            "kimi" => Some(.Kimi),
+            "glm" => Some(.Glm),
+            "qwen" => Some(.Qwen),
+            "openai-compatible" => Some(.OpenAiCompat),
+            "mistral" => Some(.Mistral),
+            "antigravity" => Some(.Antigravity),
+            "grok" => Some(.Grok),
+            _ => None,
         }
     }
 
     // Whether the provider has an OAuth / plan subscription route Borg must keep billing on.
     pub fn has_subscription(self) -> bool {
         match self {
-            .Claude | .Codex | .OpenCodeGo | .Kimi | .Glm | .Qwen => { return true; },
-            _ => { return false; }
+            .Claude | .Codex | .OpenCodeGo | .Kimi | .Glm | .Qwen => true,
+            _ => false,
         }
     }
 }
@@ -397,10 +397,10 @@ pub enum PermissionMode: u8 {
 impl PermissionMode {
     pub fn parse(text: &str) -> PermissionMode? {
         match text {
-            "manual" => { return Some(.Manual); },
-            "auto" => { return Some(.Auto); },
-            "full_access" => { return Some(.FullAccess); },
-            _ => { return None; }
+            "manual" => Some(.Manual),
+            "auto" => Some(.Auto),
+            "full_access" => Some(.FullAccess),
+            _ => None,
         }
     }
 }
@@ -419,9 +419,9 @@ impl ToolEffectClass {
     // full access; Auto gates process execution and beyond; Manual gates every mutation.
     pub fn requires_approval(self, mode: PermissionMode) -> bool {
         match mode {
-            .Manual => { return self != .ReadOnly; },
-            .Auto => { return self.u8() >= ToolEffectClass::Exec.u8(); },
-            .FullAccess => { return self == .Consequential; }
+            .Manual => self != .ReadOnly,
+            .Auto => self.u8() >= ToolEffectClass::Exec.u8(),
+            .FullAccess => self == .Consequential,
         }
     }
 
@@ -444,26 +444,26 @@ pub enum ReasoningEffort: u8 {
 impl ReasoningEffort {
     pub fn name(self) -> &'static str {
         match self {
-            .None => { return "none"; },
-            .Minimal => { return "minimal"; },
-            .Low => { return "low"; },
-            .Medium => { return "medium"; },
-            .High => { return "high"; },
-            .XHigh => { return "xhigh"; },
-            .Max => { return "max"; }
+            .None => "none",
+            .Minimal => "minimal",
+            .Low => "low",
+            .Medium => "medium",
+            .High => "high",
+            .XHigh => "xhigh",
+            .Max => "max",
         }
     }
 
     pub fn parse(text: &str) -> ReasoningEffort? {
         match text {
-            "none" | "off" => { return Some(.None); },
-            "minimal" => { return Some(.Minimal); },
-            "low" => { return Some(.Low); },
-            "medium" => { return Some(.Medium); },
-            "high" => { return Some(.High); },
-            "xhigh" => { return Some(.XHigh); },
-            "max" => { return Some(.Max); },
-            _ => { return None; }
+            "none" | "off" => Some(.None),
+            "minimal" => Some(.Minimal),
+            "low" => Some(.Low),
+            "medium" => Some(.Medium),
+            "high" => Some(.High),
+            "xhigh" => Some(.XHigh),
+            "max" => Some(.Max),
+            _ => None,
         }
     }
 }
@@ -544,19 +544,19 @@ impl BlockKind {
     // `None` for a discriminant from a newer daemon; renderers show a placeholder.
     pub fn from_wire(which: u16) -> BlockKind? {
         match which {
-            0 => { return Some(.Markdown); },
-            1 => { return Some(.Thinking); },
-            2 => { return Some(.ToolCallCard); },
-            3 => { return Some(.DiffHunk); },
-            4 => { return Some(.ImageRef); },
-            5 => { return Some(.ApprovalCard); },
-            6 => { return Some(.SubagentTree); },
-            7 => { return Some(.UndoCheckpoint); },
-            8 => { return Some(.DictationStatus); },
-            9 => { return Some(.ConnectionHealth); },
-            10 => { return Some(.ExtensionWidget); },
-            11 => { return Some(.SystemNotice); },
-            _ => { return None; }
+            0 => Some(.Markdown),
+            1 => Some(.Thinking),
+            2 => Some(.ToolCallCard),
+            3 => Some(.DiffHunk),
+            4 => Some(.ImageRef),
+            5 => Some(.ApprovalCard),
+            6 => Some(.SubagentTree),
+            7 => Some(.UndoCheckpoint),
+            8 => Some(.DictationStatus),
+            9 => Some(.ConnectionHealth),
+            10 => Some(.ExtensionWidget),
+            11 => Some(.SystemNotice),
+            _ => None,
         }
     }
 }
@@ -632,13 +632,13 @@ pub enum Block {
 impl Block {
     pub fn which(&self) -> u16 {
         match self {
-            .Markdown(_) => { return BlockKind::Markdown.u16(); },
-            .Thinking(_) => { return BlockKind::Thinking.u16(); },
-            .ToolCall(_) => { return BlockKind::ToolCallCard.u16(); },
-            .ImageRef(_) => { return BlockKind::ImageRef.u16(); },
-            .UndoCheckpoint(_) => { return BlockKind::UndoCheckpoint.u16(); },
-            .Notice(_) => { return BlockKind::SystemNotice.u16(); },
-            .Opaque(w) => { return w; }
+            .Markdown(_) => BlockKind::Markdown.u16(),
+            .Thinking(_) => BlockKind::Thinking.u16(),
+            .ToolCall(_) => BlockKind::ToolCallCard.u16(),
+            .ImageRef(_) => BlockKind::ImageRef.u16(),
+            .UndoCheckpoint(_) => BlockKind::UndoCheckpoint.u16(),
+            .Notice(_) => BlockKind::SystemNotice.u16(),
+            .Opaque(w) => w,
         }
     }
 

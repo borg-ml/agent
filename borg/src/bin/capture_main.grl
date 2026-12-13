@@ -442,8 +442,8 @@ fn expand_tilde(raw: &[u8]) -> string {
 
 fn is_dir(path: &[u8]) -> bool {
     match fs::metadata(path) {
-        m: fs::Metadata => { return m.is_dir(); },
-        e: fs::Error => { return false; }
+        m: fs::Metadata => m.is_dir(),
+        e: fs::Error => false,
     }
 }
 
@@ -622,8 +622,8 @@ pub fn parse_json(text: &[u8]) -> json::Value? {
         return None;
     }
     match json::parse(t) {
-        e: json::Error => { return None; },
-        v: json::Value => { return Some(v); }
+        e: json::Error => None,
+        v: json::Value => Some(v),
     }
 }
 
@@ -3607,8 +3607,8 @@ fn run_context_command(rt: &mut Rt, cmd: &[u8], envs: &string[]) -> string {
 
 fn canonical(path: &[u8]) -> string {
     match fs::path(path).canonicalize() {
-        e: fs::Error => { return path.text(); },
-        p: fs::Path => { return p.show(); }
+        e: fs::Error => path.text(),
+        p: fs::Path => p.show(),
     }
 }
 

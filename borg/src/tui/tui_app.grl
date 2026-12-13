@@ -7753,8 +7753,8 @@ impl AppController {
 
     fn over_picker(&self, x: u16, y: u16) -> bool {
         match &self.model.picker {
-            Some(p) => { return p.inside(x, y); },
-            None => { return false; }
+            Some(p) => p.inside(x, y),
+            None => false,
         }
     }
 
@@ -10625,8 +10625,8 @@ fn env_or(name: &[u8]) -> u8[] {
 
 fn is_dir(path: &[u8]) -> bool {
     match fs::metadata(path) {
-        m: fs::Metadata => { return m.is_dir(); },
-        e: fs::Error => { return false; }
+        m: fs::Metadata => m.is_dir(),
+        e: fs::Error => false,
     }
 }
 

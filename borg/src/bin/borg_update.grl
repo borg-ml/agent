@@ -233,12 +233,12 @@ fn command(args: &u8[][]) -> u8[]? {
 fn platform() -> u8[]? {
     raw := command(&u8[][b"uname".copy(), b"-sm".copy()]) ?? return None;
     match raw.trim() {
-        b"Linux x86_64" => { return Some(b"x86_64-unknown-linux-gnu".copy()); },
-        b"Linux aarch64" => { return Some(b"aarch64-unknown-linux-gnu".copy()); },
-        b"Linux arm64" => { return Some(b"aarch64-unknown-linux-gnu".copy()); },
-        b"Darwin arm64" => { return Some(b"aarch64-apple-darwin".copy()); },
-        b"Darwin x86_64" => { return Some(b"x86_64-apple-darwin".copy()); },
-        _ => { return None; }
+        b"Linux x86_64" => Some(b"x86_64-unknown-linux-gnu".copy()),
+        b"Linux aarch64" => Some(b"aarch64-unknown-linux-gnu".copy()),
+        b"Linux arm64" => Some(b"aarch64-unknown-linux-gnu".copy()),
+        b"Darwin arm64" => Some(b"aarch64-apple-darwin".copy()),
+        b"Darwin x86_64" => Some(b"x86_64-apple-darwin".copy()),
+        _ => None,
     }
 }
 }

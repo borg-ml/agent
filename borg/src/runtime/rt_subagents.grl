@@ -84,22 +84,22 @@ fn clone_phase(p: &borg_state_machines::SubagentPhase) -> borg_state_machines::S
 // borg_store's coarse session phase for a subagent phase.
 fn store_phase(p: &borg_state_machines::SubagentPhase) -> &'static str {
     match p {
-        .Running(_) | .Stopping => { return "running"; },
-        .AwaitingApproval(_) => { return "waiting_approval"; },
-        .Exited(_) => { return "closed"; },
-        _ => { return "idle"; }
+        .Running(_) | .Stopping => "running",
+        .AwaitingApproval(_) => "waiting_approval",
+        .Exited(_) => "closed",
+        _ => "idle",
     }
 }
 
 pub fn phase_name(p: &borg_state_machines::SubagentPhase) -> &'static str {
     match p {
-        .Starting => { return "starting"; },
-        .Running(_) => { return "running"; },
-        .ParkedOnWatchers(_) => { return "parked_on_watchers"; },
-        .AwaitingApproval(_) => { return "awaiting_approval"; },
-        .IdleReady => { return "idle_ready"; },
-        .Stopping => { return "stopping"; },
-        .Exited(_) => { return "exited"; }
+        .Starting => "starting",
+        .Running(_) => "running",
+        .ParkedOnWatchers(_) => "parked_on_watchers",
+        .AwaitingApproval(_) => "awaiting_approval",
+        .IdleReady => "idle_ready",
+        .Stopping => "stopping",
+        .Exited(_) => "exited",
     }
 }
 
@@ -423,12 +423,12 @@ pub enum GoalStatus: u8 {
 impl GoalStatus {
     pub fn from_u8(v: u8) -> GoalStatus? {
         match v {
-            0 => { return Some(.Active); },
-            1 => { return Some(.Complete); },
-            2 => { return Some(.Blocked); },
-            3 => { return Some(.Paused); },
-            4 => { return Some(.Cleared); },
-            _ => { return None; }
+            0 => Some(.Active),
+            1 => Some(.Complete),
+            2 => Some(.Blocked),
+            3 => Some(.Paused),
+            4 => Some(.Cleared),
+            _ => None,
         }
     }
 }
@@ -494,21 +494,21 @@ pub enum PlanStatus: u8 {
 impl PlanStatus {
     pub fn name(self) -> &'static str {
         match self {
-            .Pending => { return "pending"; },
-            .InProgress => { return "in_progress"; },
-            .Blocked => { return "blocked"; },
-            .AwaitingReview => { return "awaiting_review"; },
-            .Completed => { return "completed"; }
+            .Pending => "pending",
+            .InProgress => "in_progress",
+            .Blocked => "blocked",
+            .AwaitingReview => "awaiting_review",
+            .Completed => "completed",
         }
     }
     pub fn parse(text: &[u8]) -> PlanStatus? {
         match text {
-            "pending" => { return Some(.Pending); },
-            "in_progress" => { return Some(.InProgress); },
-            "blocked" => { return Some(.Blocked); },
-            "awaiting_review" => { return Some(.AwaitingReview); },
-            "completed" => { return Some(.Completed); },
-            _ => { return None; }
+            "pending" => Some(.Pending),
+            "in_progress" => Some(.InProgress),
+            "blocked" => Some(.Blocked),
+            "awaiting_review" => Some(.AwaitingReview),
+            "completed" => Some(.Completed),
+            _ => None,
         }
     }
 }
@@ -831,10 +831,10 @@ pub enum DeliveryState: u8 {
 impl DeliveryState {
     pub fn from_u8(v: u8) -> DeliveryState? {
         match v {
-            0 => { return Some(.Queued); },
-            1 => { return Some(.Delivered); },
-            2 => { return Some(.Acked); },
-            _ => { return None; }
+            0 => Some(.Queued),
+            1 => Some(.Delivered),
+            2 => Some(.Acked),
+            _ => None,
         }
     }
 }
@@ -893,22 +893,22 @@ impl TeamMessage {
 
 fn opt_u64(v: &(u64?)) -> u64? {
     match v {
-        Some(x) => { return Some(x); },
-        None => { return None; }
+        Some(x) => Some(x),
+        None => None,
     }
 }
 
 fn opt_uuid(v: &(borg_types::Uuid?)) -> borg_types::Uuid? {
     match v {
-        Some(x) => { return Some(x.*); },
-        None => { return None; }
+        Some(x) => Some(x.*),
+        None => None,
     }
 }
 
 fn opt_approval(v: &(borg_types::ApprovalId?)) -> borg_types::ApprovalId? {
     match v {
-        Some(x) => { return Some(x.*); },
-        None => { return None; }
+        Some(x) => Some(x.*),
+        None => None,
     }
 }
 

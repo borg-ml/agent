@@ -583,10 +583,10 @@ impl WarmingMode {
         trimmed: &str = text.trim();
         lowered: string = trimmed.to_lower();
         match lowered {
-            "off" | "false" | "0" => { return Some(.Off); },
-            "streaming" | "on" | "true" | "1" => { return Some(.Streaming); },
-            "idle" => { return Some(.Idle); },
-            _ => { return None; }
+            "off" | "false" | "0" => Some(.Off),
+            "streaming" | "on" | "true" | "1" => Some(.Streaming),
+            "idle" => Some(.Idle),
+            _ => None,
         }
     }
 }
@@ -1036,30 +1036,30 @@ impl BorgConfig {
 
 fn response_language_code(index: u64) -> &'static str {
     match index {
-        0 => { return "auto"; },
-        1 => { return "en"; },
-        2 => { return "zh-Hans"; },
-        3 => { return "zh-Hant"; },
-        4 => { return "es"; },
-        5 => { return "pt-BR"; },
-        6 => { return "fr"; },
-        7 => { return "de"; },
-        8 => { return "ja"; },
-        9 => { return "ko"; },
-        10 => { return "ru"; },
-        11 => { return "ar"; },
-        _ => { return ""; }
+        0 => "auto",
+        1 => "en",
+        2 => "zh-Hans",
+        3 => "zh-Hant",
+        4 => "es",
+        5 => "pt-BR",
+        6 => "fr",
+        7 => "de",
+        8 => "ja",
+        9 => "ko",
+        10 => "ru",
+        11 => "ar",
+        _ => "",
     }
 }
 
 fn ui_language_code(index: u64) -> &'static str {
     match index {
-        0 => { return "auto"; },
-        1 => { return "en"; },
-        2 => { return "zh-Hans"; },
-        3 => { return "es"; },
-        4 => { return "ru"; },
-        _ => { return ""; }
+        0 => "auto",
+        1 => "en",
+        2 => "zh-Hans",
+        3 => "es",
+        4 => "ru",
+        _ => "",
     }
 }
 
@@ -1119,9 +1119,9 @@ fn join_words(words: &[&str]) -> string {
 // `true`/`false` and their switch-like spellings.
 fn parse_switch(text: &str) -> bool? {
     match lowered(text) {
-        "true" | "on" | "1" | "yes" | "enabled" => { return Some(true); },
-        "false" | "off" | "0" | "no" | "disabled" => { return Some(false); },
-        _ => { return None; }
+        "true" | "on" | "1" | "yes" | "enabled" => Some(true),
+        "false" | "off" | "0" | "no" | "disabled" => Some(false),
+        _ => None,
     }
 }
 
@@ -1151,8 +1151,8 @@ fn choice(root: &Toml, section: &str, key: &str, words: &[&str], fallback: u64) 
 
 fn text_or(root: &Toml, section: &str, key: &str, fallback: &str) -> borg_types::BorgError!string {
     match text_value(root, section, key)? {
-        Some(s) => { return s; },
-        None => { return fallback.to_string(); }
+        Some(s) => s,
+        None => fallback.to_string(),
     }
 }
 
@@ -1364,17 +1364,17 @@ impl Preferences {
 
 fn access_word(index: u64) -> &'static str {
     match index {
-        0 => { return "full_access"; },
-        1 => { return "auto"; },
-        _ => { return "manual"; }
+        0 => "full_access",
+        1 => "auto",
+        _ => "manual",
     }
 }
 
 fn icon_word(index: u64) -> &'static str {
     match index {
-        0 => { return "unicode"; },
-        1 => { return "ascii"; },
-        _ => { return "nerd"; }
+        0 => "unicode",
+        1 => "ascii",
+        _ => "nerd",
     }
 }
 
@@ -1782,8 +1782,8 @@ pub fn custom_provider_toml(p: &CustomProvider) -> Toml {
 
 fn is_table_node(v: &Toml) -> bool {
     match v {
-        .Table(_) => { return true; },
-        _ => { return false; }
+        .Table(_) => true,
+        _ => false,
     }
 }
 
