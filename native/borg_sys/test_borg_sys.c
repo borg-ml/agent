@@ -292,13 +292,19 @@ static void test_proc(void) {
     memset(&o, 0, sizeof o);
     o.path = "sh";
     o.argv = argv;
-    o.flags = BORG_SPAWN_PDEATHSIG;
     o.stdin_mode = BORG_STDIO_PIPE;
     o.stdout_mode = BORG_STDIO_PIPE;
     o.stderr_mode = BORG_STDIO_PIPE;
     o.rlimit_as_bytes = 1ull << 30;
     o.rlimit_nofile = 64;
     BorgProc p;
+#if defined(__linux__)
+    o.flags = BORG_SPAWN_PDEATHSIG;
+#else
+    o.flags = BORG_SPAWN_PDEATHSIG;
+    CHECK_RC(borg_proc_spawn(&o, &p), -ENOTSUP);
+    o.flags = 0;
+#endif
     CHECK_RC(borg_proc_spawn(&o, &p), 0);
     CHECK(p.pgid == (int64_t)p.id.pid);
     CHECK(getpgid((pid_t)p.id.pid) == (pid_t)p.id.pid);

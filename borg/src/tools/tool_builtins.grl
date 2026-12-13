@@ -908,7 +908,7 @@ pub fn spawn(argv: &string[], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys
             argv: ptrs.cptr(),
             envp: CPtr::null(),
             cwd: cwd_ptr,
-            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
+            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::pdeathsig_flag(),
             stdin_mode,
             stdout_mode: ffi_sys::BORG_STDIO_PIPE,
             stderr_mode: ffi_sys::BORG_STDIO_PIPE,

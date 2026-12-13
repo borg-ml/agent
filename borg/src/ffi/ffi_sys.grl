@@ -26,6 +26,21 @@ pub const BORG_STDIO_NULL: u32 = 2;
 pub const BORG_SPAWN_NEW_SESSION: u32 = 1;
 pub const BORG_SPAWN_PDEATHSIG: u32 = 2;
 
+// Returns BORG_SPAWN_PDEATHSIG on platforms whose borg_proc_spawn supports it
+// (Linux prctl PR_SET_PDEATHSIG, Windows JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+// and 0 elsewhere (macOS returns -ENOTSUP when the flag is set).
+pub fn pdeathsig_flag() -> u32 {
+    @if target.os == .linux {
+        return BORG_SPAWN_PDEATHSIG;
+    } else {
+        @if target.os == .windows {
+            return BORG_SPAWN_PDEATHSIG;
+        } else {
+            return 0;
+        }
+    }
+}
+
 // BorgExitStatus.state.
 pub const BORG_PROC_RUNNING: i32 = 0;
 pub const BORG_PROC_EXITED: i32 = 1;
@@ -257,7 +272,7 @@ pub fn run_capture(argv: &u8[][], env_entries: &u8[][]?, max_out: u64, max_err: 
             argv: arg_ptrs.cptr(),
             envp: env_ptr,
             cwd: CPtr::null(),
-            flags: BORG_SPAWN_PDEATHSIG,
+            flags: pdeathsig_flag(),
             stdin_mode: BORG_STDIO_NULL,
             stdout_mode: BORG_STDIO_PIPE,
             stderr_mode: BORG_STDIO_PIPE,

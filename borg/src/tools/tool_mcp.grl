@@ -640,7 +640,7 @@ pub fn spawn_stdio(argv: &string[], cwd: &[u8], env_keys: &string[], env_vals: &
             argv: argv_table.cptr(),
             envp: env_ptr,
             cwd: cwd_ptr,
-            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
+            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::pdeathsig_flag(),
             stdin_mode: ffi_sys::BORG_STDIO_PIPE,
             stdout_mode: ffi_sys::BORG_STDIO_PIPE,
             stderr_mode,

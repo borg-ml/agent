@@ -528,7 +528,7 @@ pub struct SpawnSpec {
     pub cwd: string,
     pub stdin_pipe: bool,
     pub stdout_pipe: bool,
-    // BORG_SPAWN_PDEATHSIG: the kernel kills the child if this process dies.
+    // Best-effort BORG_SPAWN_PDEATHSIG: on supported platforms, the kernel kills the child if this process dies.
     pub die_with_parent: bool
 }
 
@@ -560,7 +560,7 @@ pub fn spawn_process(spec: &SpawnSpec) -> CuaError!ffi_sys::BorgProc {
     push_addr(&mut env_ptrs, 0);
     mut flags := ffi_sys::BORG_SPAWN_NEW_SESSION;
     if spec.die_with_parent {
-        flags = flags | ffi_sys::BORG_SPAWN_PDEATHSIG;
+        flags = flags | ffi_sys::pdeathsig_flag();
     }
     mut stdin_mode := ffi_sys::BORG_STDIO_NULL;
     if spec.stdin_pipe {

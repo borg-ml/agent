@@ -818,7 +818,7 @@ fn no_child() -> Child {
 
 // Spawns `argv` (PATH-searched) in its own process group, dying with us. `envp` empty inherits.
 pub fn spawn(argv: &string[], envp: &string[], pipe_in: bool, pipe_out: bool, pipe_err: bool) -> Child {
-    spawn_flags(argv, envp, ffi_sys::BORG_SPAWN_PDEATHSIG, pipe_in, pipe_out, pipe_err)
+    spawn_flags(argv, envp, ffi_sys::pdeathsig_flag(), pipe_in, pipe_out, pipe_err)
 }
 
 fn spawn_flags(argv: &string[], envp: &string[], flags: u32, pipe_in: bool, pipe_out: bool, pipe_err: bool) -> Child {

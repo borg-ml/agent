@@ -1478,7 +1478,9 @@ static void test_python_worker(void) {
     o.path = "python3";
     o.argv = argv;
     o.cwd = g_tmp;
+#if defined(__linux__)
     o.flags = BORG_SPAWN_PDEATHSIG;
+#endif
     o.stdin_mode = BORG_STDIO_PIPE;
     o.stdout_mode = BORG_STDIO_PIPE;
     o.stderr_mode = BORG_STDIO_INHERIT;

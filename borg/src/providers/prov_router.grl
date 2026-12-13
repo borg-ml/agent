@@ -2148,7 +2148,7 @@ fn spawn_with(argv: &string[], cwd: &[u8], envp: &u8[][], stderr_mode: u32) -> N
             argv: table.cptr(),
             envp: env_ptr,
             cwd: cwd_ptr,
-            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
+            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::pdeathsig_flag(),
             stdin_mode: ffi_sys::BORG_STDIO_PIPE,
             stdout_mode: ffi_sys::BORG_STDIO_PIPE,
             stderr_mode,

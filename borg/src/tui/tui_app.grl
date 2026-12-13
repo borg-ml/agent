@@ -1923,7 +1923,7 @@ fn spawn_bg_cmd(argv: &u8[][], cwd: &[u8]) -> ffi_sys::BorgProc? {
             argv: ptrs.cptr(),
             envp: CPtr::null(),
             cwd: cwd_ptr,
-            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
+            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::pdeathsig_flag(),
             stdin_mode: ffi_sys::BORG_STDIO_NULL,
             stdout_mode: ffi_sys::BORG_STDIO_PIPE,
             stderr_mode: ffi_sys::BORG_STDIO_PIPE,
