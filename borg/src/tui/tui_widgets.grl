@@ -3363,21 +3363,11 @@ fn draw_dictation_button(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state
     put(grid, r.x, r.y, r.x + r.w, &label, style);
 }
 
-const RAINBOW: [7]tui_term::Color = [
-    tui_term::Color { kind: 2, r: 235, g: 95, b: 87 },
-    tui_term::Color { kind: 2, r: 245, g: 145, b: 70 },
-    tui_term::Color { kind: 2, r: 240, g: 200, b: 80 },
-    tui_term::Color { kind: 2, r: 120, g: 200, b: 120 },
-    tui_term::Color { kind: 2, r: 95, g: 165, b: 235 },
-    tui_term::Color { kind: 2, r: 125, g: 120, b: 225 },
-    tui_term::Color { kind: 2, r: 190, g: 115, b: 210 }
-];
-
 // The colour of letter `letter` of a `letters`-long keyword: its rainbow colour, lifted toward
 // white near the crest. `phase` is the time into the sweep interval; None draws it at rest. The
 // lift is 0.8 × ½(1 + cos(π·d/3)) at crest distance d, which is 8, 6, 2 and 0 tenths.
 pub fn ultrathink_color(letter: u64, letters: u64, phase: u64?) -> tui_term::Color {
-    base := RAINBOW[letter % 7];
+    base := tui_chrome::RAINBOW[letter % 7];
     mut tenths: u64 = 0;
     match &phase {
         Some(p) => {

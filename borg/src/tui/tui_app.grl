@@ -3137,7 +3137,8 @@ impl AppController {
         self.focus_host();
     }
 
-    fn clear_background_hover(&mut self) {
+    // Drops the hover on transcript entries, links, runs and the scrollbar.
+    fn clear_transcript_hover(&mut self) {
         if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || (self.model.hovered_action_group != tui_render::NO_INDEX) || self.model.scrollbar_hover {
             self.model.hovered_entry = tui_render::NO_INDEX;
             self.model.hovered_link = 0;
@@ -3146,6 +3147,10 @@ impl AppController {
             self.model.scrollbar_hover = false;
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
         }
+    }
+
+    fn clear_background_hover(&mut self) {
+        self.clear_transcript_hover();
         prev := self.state.hover;
         is_bg := match prev {
             .Entry(_) | .Link(_) | .RunHeader(_) | .ActionGroupHeader(_) | .Scrollbar | .StatusItem(_) | .Hint(_) | .Dictation | .PendingHeader => true,
@@ -3199,14 +3204,7 @@ impl AppController {
         self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
         self.model.team_hover_row = tui_render::NO_INDEX;
         self.model.team_selected = tui_render::NO_INDEX;
-        if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || (self.model.hovered_action_group != tui_render::NO_INDEX) || self.model.scrollbar_hover {
-            self.model.hovered_entry = tui_render::NO_INDEX;
-            self.model.hovered_link = 0;
-            self.model.hovered_run = tui_render::NO_INDEX;
-            self.model.hovered_action_group = tui_render::NO_INDEX;
-            self.model.scrollbar_hover = false;
-            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
-        }
+        self.clear_transcript_hover();
         if hover_only {
             self.model.team_hover_open = true;
             self.state.dirty.mark(tui_state::DIRTY_OVERLAY | tui_state::DIRTY_STATUS);

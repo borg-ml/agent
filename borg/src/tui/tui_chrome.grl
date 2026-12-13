@@ -3239,7 +3239,7 @@ pub fn status_shimmer_color(pos: u64, len: u64, phase_ms: u64) -> tui_term::Colo
     sunburst_color(crest_status(dist(pos + SHIMMER_PADDING, center)))
 }
 
-const RAINBOW: [7]tui_term::Color = [
+pub const RAINBOW: [7]tui_term::Color = [
     tui_term::Color { kind: 2, r: 235, g: 95, b: 87 },
     tui_term::Color { kind: 2, r: 245, g: 145, b: 70 },
     tui_term::Color { kind: 2, r: 240, g: 200, b: 80 },
