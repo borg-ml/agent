@@ -35,6 +35,7 @@ pub const BORG_ERR_STATE: i32 = -11;
 pub const BORG_ERR_BUSY: i32 = -12;
 pub const BORG_ERR_CONSTRAINT: i32 = -13;
 pub const BORG_ERR_TIMEOUT: i32 = -14;
+pub const BORG_ERR_DISK_FULL: i32 = -15;
 
 // Event kinds. Kinds 1..BORG_EV_TEXT_MAX carry UTF-8 text and are indexed into search.db.
 pub const BORG_EV_USER_TEXT: u32 = 1;
@@ -119,6 +120,13 @@ pub extern "C" lib "borg_store" fn borg_store_close(st: u64);
 pub extern "C" lib "borg_store" fn borg_store_strerror(code: i32) -> CStr;
 pub extern "C" lib "borg_store" fn borg_store_stats(st: u64, out: &mut BorgStoreStats) -> i32;
 pub extern "C" lib "borg_store" fn borg_store_is_degraded(st: u64) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_is_disk_full(st: u64) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_degraded_reason(
+    st: u64,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_last_error() -> CStr;
 
 // ---- Sessions
 pub extern "C" lib "borg_store" fn borg_store_upsert_session(
@@ -450,4 +458,9 @@ pub fn until_nul(buf: &[u8]) -> u8[] {
 // The library's message for a status code.
 pub fn strerror(code: i32) -> u8[] {
     unsafe { (borg_store_strerror(code).to_bytes() ?? u8[]) }
+}
+
+// Thread-local diagnostic message from the most recent failed borg_store_* call (empty if none).
+pub fn last_error() -> u8[] {
+    unsafe { (borg_store_last_error().to_bytes() ?? u8[]) }
 }

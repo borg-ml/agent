@@ -436,6 +436,39 @@ fn commit_texts(c: &Client) -> u8[] {
     out
 }
 
+fn decode_cached_notice(raw: &[u8]) -> u8[] {
+    m := borg_proto::Message::parse(raw) ?? return u8[];
+    rb := borg_proto::RenderBlock { s: m.root() };
+    match borg_types::Block::read(&rb) {
+        .Notice(n) => {
+            mut out := n.code.bytes().copy();
+            out.push(58);
+            out.append(n.text.bytes());
+            out.push(10);
+            return out;
+        },
+        _ => {}
+    }
+    u8[]
+}
+
+fn cached_notice_texts(c: &Client, sid: &[u8]) -> u8[] {
+    mut out := u8[];
+    mut ptr := CPtr::null();
+    mut count := ffi_client::SizeOut { val: 0 };
+    mut last := ffi_client::SizeOut { val: 0 };
+    rc := unsafe { ffi_client::borg_client_cached_blocks(c.c, sid.cptr(), &mut ptr, &mut count, &mut last) };
+    if (rc != ffi_client::BORG_CLIENT_OK) || (count.val == 0) {
+        return out;
+    }
+    rows := unsafe { ptr.to_vec<ffi_client::BorgCachedBlock>(count.val) };
+    for r in &rows {
+        raw := unsafe { r.block.to_vec<u8>(r.block_len) };
+        out.append(&decode_cached_notice(&raw));
+    }
+    out
+}
+
 fn new_cmd() -> u8[] {
     tui_app::new_cmd_id(rt_daemon::wall_ms())
 }
@@ -1292,7 +1325,8 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     d.shutdown();
     rm_rf(root.bytes());
 
-    // 4. Disk-full startup resilience + agent awareness: unwritable 0555 parent dir forces memory-only failover.
+    // 4a. Non-ENOSPC startup failure (unwritable 0555 parent dir -> EACCES): daemon enters memory-only
+    // mode, surfaces the real underlying error, and does NOT falsely claim "Disk full".
     df_root := tmp_root("diskfull");
     ro_parent := f"{df_root}/ro";
     fs::create_dir_all(ro_parent.bytes()) ?? ();
@@ -1303,32 +1337,118 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     df_cfg.data_dir = f"{ro_parent}/data";
     df_cfg.config_dir = f"{ro_parent}/cfg";
     mut dd := rt_daemon::Daemon::start(df_cfg).expect("start succeeds");
-    check(t, dd.is_disk_full() && dd.startup_memory_only, "diskfull: daemon boots cleanly into memory-only mode when data/config dirs are unwritable");
+    check(t, dd.is_storage_degraded() && dd.startup_memory_only && !dd.is_disk_full(),
+        "storage: 0555 parent dir enters memory-only mode without claiming disk_full");
+    dd_st := dd.status_json();
+    dd_serr := rt_daemon::jget_str(&dd_st, b"storage_error");
+    check(t, rt_daemon::jget_bool(&dd_st, b"storage_degraded")
+        && !rt_daemon::jget_bool(&dd_st, b"disk_full")
+        && contains(dd_serr.bytes(), b"EACCES"),
+        f"storage: status_json surfaces real EACCES error ({dd_serr})");
     df_sid := u8[42; 16];
-    df_si := dd.create_session(&df_sid, f"{df_root}/ws".bytes(), b"disk full test", b"claude", b"mock-model").expect("create_session succeeds");
-    // Model request MUST include explicit disk-full notice so the agent is aware and can address it!
+    df_si := dd.create_session(&df_sid, f"{df_root}/ws".bytes(), b"storage error test", b"claude", b"mock-model").expect("create_session succeeds");
+    // Model request MUST include the real storage error in memory-only mode, NOT "filesystem is full".
     df_req := dd.turn_request(df_si);
     mut agent_notified := false;
+    mut agent_false_disk_full := false;
     for msg in &df_req.messages {
         for part in &msg.content {
             match part {
                 .Text(tx) => {
-                    if contains(tx.bytes(), b"filesystem is full") && contains(tx.bytes(), b"memory-only mode") {
+                    if contains(tx.bytes(), b"memory-only mode") && contains(tx.bytes(), b"EACCES") {
                         agent_notified = true;
+                    }
+                    if contains(tx.bytes(), b"filesystem is full") || contains(tx.bytes(), b"Disk full") {
+                        agent_false_disk_full = true;
                     }
                 },
                 _ => {}
             }
         }
     }
-    check(t, agent_notified, "diskfull: turn_request injects disk-full notice directly into agent context");
+    check(t, agent_notified && !agent_false_disk_full,
+        "storage: turn_request surfaces real EACCES error in agent context without saying filesystem is full");
     // show_image also works with zero disk I/O via in-memory blobs!
     fs::write(f"{df_root}/ws/dot.gif".bytes(), &gif1).ignore();
     (df_im_ok, df_im_out) := tool(&mut dd, df_si, "show_image", "{\"paths\":[\"dot.gif\"]}");
-    check(t, df_im_ok && contains(df_im_out.bytes(), b"\"blob_id\""), f"diskfull: show_image succeeds in memory-only mode ({df_im_out})");
+    check(t, df_im_ok && contains(df_im_out.bytes(), b"\"blob_id\""), f"storage: show_image succeeds in memory-only mode ({df_im_out})");
     dd.shutdown();
     process::run(&[b"chmod".copy(), b"0700".copy(), ro_parent.bytes().copy()]).ignore();
     rm_rf(df_root.bytes());
+
+    // 4b. Non-directory data path (ENOTDIR): live PQC client receives the exact storage-unavailable
+    // notice (never "Disk full") and status_json exposes storage_error.
+    nd_root := tmp_root("notdir_storage");
+    fs::create_dir_all(f"{nd_root}/run".bytes()) ?? ();
+    fs::create_dir_all(f"{nd_root}/ws".bytes()) ?? ();
+    fs::write(f"{nd_root}/data_file".bytes(), b"blocker").ignore();
+    mut nd_cfg := daemon_cfg(&nd_root, mock);
+    nd_cfg.data_dir = f"{nd_root}/data_file";
+    mut nd := rt_daemon::Daemon::start(nd_cfg).expect("start succeeds");
+    check(t, nd.is_storage_degraded() && nd.startup_memory_only && !nd.is_disk_full(),
+        "storage: non-directory data_dir enters memory-only mode with !is_disk_full");
+    nd_st := nd.status_json();
+    nd_serr := rt_daemon::jget_str(&nd_st, b"storage_error");
+    check(t, rt_daemon::jget_bool(&nd_st, b"storage_degraded")
+        && !rt_daemon::jget_bool(&nd_st, b"disk_full")
+        && contains(nd_serr.bytes(), b"ENOTDIR"),
+        f"storage: status_json surfaces ENOTDIR ({nd_serr})");
+    mut nc := client_local(&f"{nd_root}/cfg", &f"{nd_root}/client.db", &f"{nd_root}/run/borgd.sock");
+    nc.start();
+    check(t, spin_until_ready(&mut nc, &mut nd, 10000), "storage: client connects to ENOTDIR memory-only daemon");
+    nd_sid := u8[43; 16];
+    _ := nd.create_session(&nd_sid, f"{nd_root}/ws".bytes(), b"notdir session", b"claude", b"mock-model").expect("create_session succeeds");
+    _ := subscribe(&mut nc, &mut nd, &nd_sid);
+    spin(&mut nc, &mut nd, 200);
+    nd_notices := cached_notice_texts(&nc, &nd_sid);
+    check(t, contains(&nd_notices, b"storage_degraded:")
+        && contains(&nd_notices, b"Storage unavailable")
+        && contains(&nd_notices, b"ENOTDIR")
+        && !contains(&nd_notices, b"Disk full"),
+        f"storage: client receives real ENOTDIR notice instead of Disk full ({nd_notices.to_text_lossy()})");
+    nc.free();
+    nd.shutdown();
+    rm_rf(nd_root.bytes());
+
+    // 4c. Genuine disk-full (ENOSPC / BORG_ERR_DISK_FULL) still reports "Disk full" and "filesystem is full".
+    gf_root := tmp_root("genuine_diskfull");
+    fs::create_dir_all(f"{gf_root}/ws".bytes()) ?? ();
+    mut gd := rt_daemon::Daemon::start(daemon_cfg(&gf_root, mock)).expect("start succeeds");
+    gd.record_storage_error(true, "open store: disk full (borg_store -15)");
+    check(t, gd.is_disk_full() && gd.is_storage_degraded(), "diskfull: genuine disk-full sets is_disk_full");
+    gd_st := gd.status_json();
+    check(t, rt_daemon::jget_bool(&gd_st, b"disk_full") && rt_daemon::jget_bool(&gd_st, b"storage_degraded"),
+        "diskfull: status_json reports disk_full=true for genuine out-of-space error");
+    mut gc := client_local(&f"{gf_root}/cfg", &f"{gf_root}/client.db", &f"{gf_root}/run/borgd.sock");
+    gc.start();
+    check(t, spin_until_ready(&mut gc, &mut gd, 10000), "diskfull: client connects to genuine disk-full daemon");
+    gf_sid := u8[44; 16];
+    gf_si := gd.create_session(&gf_sid, f"{gf_root}/ws".bytes(), b"genuine disk full", b"claude", b"mock-model").expect("create_session succeeds");
+    _ := subscribe(&mut gc, &mut gd, &gf_sid);
+    spin(&mut gc, &mut gd, 200);
+    gf_notices := cached_notice_texts(&gc, &gf_sid);
+    check(t, contains(&gf_notices, b"disk_full:")
+        && contains(&gf_notices, b"Disk full")
+        && contains(&gf_notices, b"memory-only mode"),
+        f"diskfull: client receives Disk full notice for genuine out-of-space ({gf_notices.to_text_lossy()})");
+    gf_req := gd.turn_request(gf_si);
+    mut gf_agent_ok := false;
+    for msg in &gf_req.messages {
+        for part in &msg.content {
+            match part {
+                .Text(tx) => {
+                    if contains(tx.bytes(), b"filesystem is full") && contains(tx.bytes(), b"memory-only mode") {
+                        gf_agent_ok = true;
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    check(t, gf_agent_ok, "diskfull: turn_request injects filesystem-is-full note for genuine disk-full");
+    gc.free();
+    gd.shutdown();
+    rm_rf(gf_root.bytes());
 }
 
 fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {

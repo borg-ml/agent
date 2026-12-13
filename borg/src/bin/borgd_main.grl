@@ -318,6 +318,25 @@ fn start(given: Cli, raw_argv: &string[]) -> u64 {
     sock := d.cfg.socket_path.bytes().text();
     host := net_tunnel::hex(&d.keys.host_id).text();
     println(f"borgd {rt_daemon::VERSION}: listening on {sock} (host {host})");
+    if d.is_storage_degraded() {
+        err := d.storage_error_text();
+        warn := if d.is_disk_full() {
+            if err.len() > 0 {
+                f"borgd: warning: disk full ({err}) — running in memory-only mode; durable persistence is paused\n"
+            } else {
+                "borgd: warning: disk full — running in memory-only mode; durable persistence is paused\n".to_string()
+            }
+        } else {
+            if err.len() > 0 {
+                f"borgd: warning: storage unavailable ({err}) — running in memory-only mode; durable persistence is paused\n"
+            } else {
+                "borgd: warning: storage unavailable — running in memory-only mode; durable persistence is paused\n".to_string()
+            }
+        };
+        unsafe {
+            _ := ffi_sys::borg_tty_write_all(2, warn.bytes());
+        }
+    }
     if d.direct_port() != 0 {
         println(f"borgd: direct TLS 1.3 listener on port {d.direct_port()}");
     }
@@ -449,6 +468,21 @@ fn status(cli: &Cli) -> u64 {
     rs := if relay { "connected" } else { "not connected" };
     println(f"  relay      {rs}");
     println(f"  recovered  {recovered} interrupted effect(s)");
+    if rt_daemon::jget_bool(r, b"storage_degraded") {
+        df := rt_daemon::jget_bool(r, b"disk_full");
+        serr := rt_daemon::jget_str(r, b"storage_error");
+        if df {
+            if serr.len() > 0 {
+                println(f"  storage    memory-only (disk full: {serr})");
+            } else {
+                println("  storage    memory-only (disk full)");
+            }
+        } else if serr.len() > 0 {
+            println(f"  storage    memory-only ({serr})");
+        } else {
+            println("  storage    memory-only (storage unavailable)");
+        }
+    }
     0
 }
 

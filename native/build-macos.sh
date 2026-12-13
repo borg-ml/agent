@@ -12,7 +12,8 @@ if [[ ${1:-} == prepare && $# == 3 ]]; then
     rename=(--redefine-sym __errno_location=_borg_grl_errno
             --redefine-sym ___errno_location=_borg_grl_errno)
     for fn in socket bind connect accept4 fcntl setsockopt getsockopt getpeername getsockname \
-              send sendto recvfrom getaddrinfo freeaddrinfo pthread_sigmask signalfd; do
+              send sendto recvfrom getaddrinfo freeaddrinfo pthread_sigmask signalfd \
+              stat lstat; do
         rename+=(--redefine-sym "_$fn=_borg_grl_$fn")
     done
     exec "${LLVM_OBJCOPY:-llvm-objcopy}" "${rename[@]}" "$2" "$3"

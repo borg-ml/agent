@@ -281,16 +281,22 @@ fn read_file(path: &[u8]) -> u8[]? {
     }
 }
 
-fn write_mode(path: &[u8], data: &[u8], mode: u32) -> bool {
+fn write_mode_rc(path: &[u8], data: &[u8], mode: u32) -> i32 {
     p := cz(path);
-    rc := unsafe { ffi_sys::borg_fs_write_atomic(p.cstr(), data, mode) };
-    rc == 0
+    unsafe { ffi_sys::borg_fs_write_atomic(p.cstr(), data, mode) }
+}
+
+fn write_mode(path: &[u8], data: &[u8], mode: u32) -> bool {
+    write_mode_rc(path, data, mode) == 0
+}
+
+fn mkdir_p_rc(path: &[u8]) -> i32 {
+    p := cz(path);
+    unsafe { ffi_sys::borg_fs_mkdir_p(p.cstr(), MODE_DIR) }
 }
 
 fn mkdir_p(path: &[u8]) -> bool {
-    p := cz(path);
-    rc := unsafe { ffi_sys::borg_fs_mkdir_p(p.cstr(), MODE_DIR) };
-    rc == 0
+    mkdir_p_rc(path) == 0
 }
 
 fn path_join(a: &[u8], b: &[u8]) -> u8[] {
@@ -2235,10 +2241,13 @@ pub struct Daemon {
     awake: ffi_sys::BorgProc[],
     awake_mode: u64,
     awake_retry_ms: u64,
-    // Disk-full resilience: memory-only fallback when journal/blob disk writes fail (ENOSPC/SQLITE_FULL).
+    // Storage resilience: memory-only fallback when durable store/filesystem writes fail.
+    // `storage_degraded` covers any storage failover; `disk_full` is reserved strictly for ENOSPC/EDQUOT/SQLITE_FULL.
+    storage_degraded: bool,
     disk_full: bool,
     pub startup_memory_only: bool,
-    disk_full_notified: u8[][],
+    storage_error: string,
+    storage_notified: u8[][],
     mem_cmd_seq: u64,
     // Cached Claude subscription attribution identity (avoid disk/profile I/O on every turn).
     claude_device_id: string,
@@ -2434,14 +2443,56 @@ fn access_of(mode: tool_registry::PermissionMode) -> u64 {
     }
 }
 
-fn open_ctx_store(dir: &[u8]) -> u64 {
-    _ := mkdir_p(dir);
+struct CtxStoreOpen {
+    handle: u64,
+    degraded: bool,
+    disk_full: bool,
+    error: string
+}
+
+fn store_degraded_reason_raw(handle: u64) -> string {
+    if handle == 0 {
+        return "".to_string();
+    }
+    mut buf := u8[0; 512];
+    mut len := ffi_store::SizeOut { val: 0 };
+    rc := unsafe { ffi_store::borg_store_degraded_reason(handle, &mut buf, &mut len) };
+    if (rc != ffi_store::BORG_OK) || (len.val == 0) {
+        return "".to_string();
+    }
+    n := if len.val < buf.len() { len.val } else { buf.len() };
+    buf[..n].to_text_lossy()
+}
+
+fn open_ctx_store(dir: &[u8]) -> CtxStoreOpen {
+    mk_rc := mkdir_p_rc(dir);
     db := cz(&path_join(dir, b"journal.db"));
     no_search := cz(b"");
     blobs := cz(&path_join(dir, b"blobs"));
     mut st := ffi_store::PtrOut { val: 0 };
-    unsafe {
-        ffi_store::borg_store_open(db.cstr(), no_search.cstr(), blobs.cstr(), 2, &mut st);
+    mut degraded := false;
+    mut disk_full := false;
+    mut error := "".to_string();
+    if mk_rc != 0 {
+        degraded = true;
+        disk_full = rt_durable::is_disk_full_errno(mk_rc);
+        dtxt := dir.to_text_lossy();
+        error = f"open context store ({dtxt}): mkdir_p failed: {rt_durable::describe_errno(mk_rc)}";
+    } else {
+        rc := unsafe { ffi_store::borg_store_open(db.cstr(), no_search.cstr(), blobs.cstr(), 2, &mut st) };
+        if (rc != ffi_store::BORG_OK) || (st.val == 0) {
+            degraded = true;
+            disk_full = rc == ffi_store::BORG_ERR_DISK_FULL;
+            why := ffi_store::strerror(rc).text();
+            detail := ffi_store::last_error().text();
+            dtxt := dir.to_text_lossy();
+            error = if detail.len() > 0 {
+                f"open context store ({dtxt}): {why}: {detail} (borg_store {rc})"
+            } else {
+                f"open context store ({dtxt}): {why} (borg_store {rc})"
+            };
+            st.val = 0;
+        }
     }
     if st.val == 0 {
         mem := cz(b":memory:");
@@ -2449,7 +2500,7 @@ fn open_ctx_store(dir: &[u8]) -> u64 {
             ffi_store::borg_store_open(mem.cstr(), no_search.cstr(), mem.cstr(), 2, &mut st);
         }
     }
-    st.val
+    CtxStoreOpen { handle: st.val, degraded, disk_full, error }
 }
 
 fn ctx_upsert(st: u64, s: &SessionId, cwd: &[u8], provider: &[u8], model: &[u8]) {
@@ -2626,10 +2677,19 @@ impl Daemon {
         }
         login := prov_login::LoginManager::new(env_of(&cfg), cfg.provider_base.bytes());
         data := cfg.data_dir.bytes().copy();
-        mut disk_full := !mkdir_p(&data);
+        mut storage_degraded := false;
+        mut disk_full := false;
+        mut storage_error := "".to_string();
+        data_mk_rc := mkdir_p_rc(&data);
+        if data_mk_rc != 0 {
+            storage_degraded = true;
+            disk_full = rt_durable::is_disk_full_errno(data_mk_rc);
+            storage_error = f"mkdir_p({cfg.data_dir}): {rt_durable::describe_errno(data_mk_rc)}";
+        }
         mut lock := ffi_sys::FdOut { val: -1 };
-        if !disk_full {
-            lock_path := cz(&path_join(&data, b"borgd.lock"));
+        if !storage_degraded {
+            lock_raw := path_join(&data, b"borgd.lock");
+            lock_path := cz(&lock_raw);
             mut open_rc: i32 = 0;
             mut try_rc: i32 = 0;
             unsafe {
@@ -2639,8 +2699,13 @@ impl Daemon {
                 }
             }
             if open_rc != 0 {
-                // Could not open/create lock file (e.g. ENOSPC or read-only filesystem): degrade to memory-only.
-                disk_full = true;
+                // Could not open/create lock file: degrade to memory-only and keep the exact errno.
+                storage_degraded = true;
+                if rt_durable::is_disk_full_errno(open_rc) {
+                    disk_full = true;
+                }
+                lp := lock_raw.to_text_lossy();
+                storage_error = f"borg_fs_flock_open({lp}): {rt_durable::describe_errno(open_rc)}";
                 lock.val = -1;
             } else if try_rc != 0 {
                 // Another borgd instance actively holds borgd.lock.
@@ -2652,7 +2717,7 @@ impl Daemon {
                 return derr(f"another borgd owns {cfg.data_dir} (borgd.lock)".bytes());
             }
         }
-        store := if disk_full {
+        store := if storage_degraded {
             match DurableStore::open_memory() {
                 s: DurableStore => s,
                 e: BorgError => {
@@ -2663,7 +2728,11 @@ impl Daemon {
             match DurableStore::open(&data) {
                 s: DurableStore => s,
                 e: BorgError => {
-                    disk_full = true;
+                    storage_degraded = true;
+                    if rt_durable::is_disk_full_error(&e) {
+                        disk_full = true;
+                    }
+                    storage_error = f"open store: {e.show()}";
                     match DurableStore::open_memory() {
                         ms: DurableStore => ms,
                         me: BorgError => {
@@ -2696,7 +2765,17 @@ impl Daemon {
         confirm_secret := secret.copy();
         wipe(&mut secret);
         epoch := read_epoch(&data);
-        ctx_store := open_ctx_store(&path_join(&data, b"context"));
+        ctx_open := open_ctx_store(&path_join(&data, b"context"));
+        ctx_store := ctx_open.handle;
+        if ctx_open.degraded {
+            storage_degraded = true;
+            if ctx_open.disk_full {
+                disk_full = true;
+            }
+            if storage_error.len() == 0 {
+                storage_error = ctx_open.error;
+            }
+        }
         mut d := Daemon {
             cfg,
             store,
@@ -2780,9 +2859,11 @@ impl Daemon {
             awake: ffi_sys::BorgProc[],
             awake_mode: 0,
             awake_retry_ms: 0,
+            storage_degraded,
             disk_full,
-            startup_memory_only: disk_full,
-            disk_full_notified: u8[][],
+            startup_memory_only: storage_degraded,
+            storage_error,
+            storage_notified: u8[][],
             mem_cmd_seq: 0,
             claude_device_id: "".to_string(),
             claude_account_cache: prov_types::Header[],
@@ -2904,14 +2985,23 @@ impl Daemon {
         free_identity(h);
         cfgdir := self.cfg.config_dir.bytes().copy();
         _ := mkdir_p(&device_dir(&cfgdir));
-        if !write_mode(&psk_path(&cfgdir, &id), psk, MODE_SECRET) {
-            self.disk_full = true;
+        psk_file := psk_path(&cfgdir, &id);
+        psk_rc := write_mode_rc(&psk_file, psk, MODE_SECRET);
+        if psk_rc != 0 {
+            pp := psk_file.to_text_lossy();
+            self.record_storage_error(
+                rt_durable::is_disk_full_errno(psk_rc),
+                &f"write_mode({pp}): {rt_durable::describe_errno(psk_rc)}"
+            );
         }
         dev := KnownDevice { device_id: id.copy(), public: own(public), psk: own(psk), name: name.text(), role: role.text(), push_provider: 0, push_token: u8[] };
         rec := device_record(&dev, &self.keys.root_pub);
         match self.store.upsert_device(&rec) {
             e: BorgError => {
-                self.disk_full = true;
+                self.record_storage_error(
+                    rt_durable::is_disk_full_error(&e),
+                    &f"upsert_device: {e.show()}"
+                );
             },
             _ => {}
         }
@@ -2949,11 +3039,17 @@ impl Daemon {
                 return derr(b"cannot generate the local device identity");
             }
             mut priv := identity_private(id);
-            ok := write_mode(&key_path, &priv, MODE_SECRET);
+            krc := write_mode_rc(&key_path, &priv, MODE_SECRET);
             wipe(&mut priv);
             psk = random_bytes(32);
-            if !ok || !write_mode(&psk_file, &psk, MODE_SECRET) {
-                self.disk_full = true;
+            prc := if krc == 0 { write_mode_rc(&psk_file, &psk, MODE_SECRET) } else { 0 };
+            if (krc != 0) || (prc != 0) {
+                rc := if krc != 0 { krc } else { prc };
+                fp := if krc != 0 { key_path.to_text_lossy() } else { psk_file.to_text_lossy() };
+                self.record_storage_error(
+                    rt_durable::is_disk_full_errno(rc),
+                    &f"write_mode({fp}): {rt_durable::describe_errno(rc)}"
+                );
                 free_identity(id);
                 wipe(&mut psk);
                 return ();
@@ -3527,13 +3623,23 @@ impl Daemon {
         ct := c.text();
         pt := p.text();
         mt := m.text();
+        mut store_err := "".to_string();
+        mut store_df := false;
         store_ok := match &parent {
             Some(ps) => match self.store.upsert_session(&sid, Some(ps), team_path, &ct, &pt, &mt) {
-                e: BorgError => false,
+                e: BorgError => {
+                    store_df = rt_durable::is_disk_full_error(&e);
+                    store_err = f"upsert_session: {e.show()}";
+                    false
+                },
                 _ => true
             },
             None => match self.store.upsert_session(&sid, None, team_path, &ct, &pt, &mt) {
-                e: BorgError => false,
+                e: BorgError => {
+                    store_df = rt_durable::is_disk_full_error(&e);
+                    store_err = f"upsert_session: {e.show()}";
+                    false
+                },
                 _ => true
             }
         };
@@ -3548,7 +3654,10 @@ impl Daemon {
                 i: rt_durable::SessionInfo => {
                     stored = Some(i);
                 },
-                e: BorgError => {}
+                e: BorgError => {
+                    store_df = rt_durable::is_disk_full_error(&e);
+                    store_err = f"get_session: {e.show()}";
+                }
             }
         }
         mem_fallback := stored.is_none();
@@ -3572,8 +3681,11 @@ impl Daemon {
         idx := self.push_session(s);
         self.ensure_ctx_session(idx);
         self.broadcast_summary(idx);
-        if mem_fallback || self.disk_full {
-            self.mark_disk_full(Some(idx));
+        if mem_fallback || self.is_storage_degraded() {
+            if mem_fallback {
+                self.record_storage_error(store_df, &store_err);
+            }
+            self.notify_storage_degraded(Some(idx));
         }
         idx
     }
@@ -4995,7 +5107,20 @@ impl Daemon {
     }
 
     pub fn is_disk_full(&self) -> bool {
-        if self.disk_full || self.store.is_degraded() {
+        if self.disk_full || self.store.is_disk_full() {
+            return true;
+        }
+        if self.ctx_store != 0 {
+            d := unsafe { ffi_store::borg_store_is_disk_full(self.ctx_store) };
+            if d != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_storage_degraded(&self) -> bool {
+        if self.storage_degraded || self.disk_full || self.store.is_degraded() {
             return true;
         }
         if self.ctx_store != 0 {
@@ -5007,8 +5132,46 @@ impl Daemon {
         false
     }
 
-    fn mark_disk_full(&mut self, si: u64?) {
-        self.disk_full = true;
+    pub fn storage_error_text(&self) -> string {
+        if self.storage_error.len() > 0 {
+            return self.storage_error.bytes().text();
+        }
+        r := self.store.degraded_reason();
+        if r.len() > 0 {
+            return r;
+        }
+        if self.ctx_store != 0 {
+            cr := store_degraded_reason_raw(self.ctx_store);
+            if cr.len() > 0 {
+                return cr;
+            }
+        }
+        "".to_string()
+    }
+
+    pub fn record_storage_error(&mut self, is_df: bool, err: &str) {
+        self.storage_degraded = true;
+        if is_df {
+            if !self.disk_full && (err.len() > 0) {
+                self.storage_error = err.to_string();
+            }
+            self.disk_full = true;
+        } else if (self.storage_error.len() == 0) && (err.len() > 0) {
+            self.storage_error = err.to_string();
+        }
+    }
+
+    fn notify_storage_degraded(&mut self, si: u64?) {
+        self.storage_degraded = true;
+        if self.is_disk_full() {
+            self.disk_full = true;
+        }
+        if self.storage_error.len() == 0 {
+            reason := self.storage_error_text();
+            if reason.len() > 0 {
+                self.storage_error = reason;
+            }
+        }
         let Some(idx) = si else {
             return;
         };
@@ -5016,18 +5179,32 @@ impl Daemon {
             return;
         }
         raw := self.sessions[idx].raw.copy();
-        for seen in &self.disk_full_notified {
+        for seen in &self.storage_notified {
             if seen[..] == raw[..] {
                 return;
             }
         }
-        self.disk_full_notified.push(raw);
+        self.storage_notified.push(raw);
         turn := self.sessions[idx].turn.id;
         id := self.new_block_id();
+        (notice_text, notice_code) := if self.is_disk_full() {
+            (
+                "Disk full — persistence paused, running in memory-only mode until space is freed.".to_string(),
+                "disk_full".to_string()
+            )
+        } else {
+            err := self.storage_error_text();
+            msg := if err.len() > 0 {
+                f"Storage unavailable ({err}) — running in memory-only mode; durable persistence is paused."
+            } else {
+                "Storage unavailable — running in memory-only mode; durable persistence is paused.".to_string()
+            };
+            (msg, "storage_degraded".to_string())
+        };
         blk := Block::Notice(borg_types::NoticeBlock {
             level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_WARNING),
-            text: "Disk full — persistence paused, running in memory-only mode until space is freed.".to_string(),
-            code: "disk_full".to_string()
+            text: notice_text,
+            code: notice_code
         });
         seq := self.next_seq(idx);
         now := wall_ms();
@@ -5042,7 +5219,8 @@ impl Daemon {
         match self.store.put_blob(data, mime) {
             h: string => { return h; },
             e: BorgError => {
-                self.mark_disk_full(si);
+                self.record_storage_error(rt_durable::is_disk_full_error(&e), &f"put_blob: {e.show()}");
+                self.notify_storage_degraded(si);
                 hex := net_tunnel::hex(&sha256(data)).text();
                 for mb in &self.mem_blobs {
                     if mb.sha == hex {
@@ -5087,10 +5265,14 @@ impl Daemon {
         self.sessions[si].blocks[bi].created_ms = created_ms;
         sid := self.sessions[si].sid;
         mut failed := false;
+        mut fail_df := false;
+        mut fail_err := "".to_string();
         jseq := match rt_durable::commit_block_at(&self.store, &sid, TurnId(turn), BlockId(block_id), &self.sessions[si].blocks[bi].block, created_ms) {
             sq: Seq => sq,
             e: BorgError => {
                 failed = true;
+                fail_df = rt_durable::is_disk_full_error(&e);
+                fail_err = f"commit_block: {e.show()}";
                 Seq(0)
             }
         };
@@ -5103,8 +5285,11 @@ impl Daemon {
         payload := borg_types::encode_commit_at(&sid, BlockId(block_id), Seq(seq), TurnId(turn), &self.sessions[si].blocks[bi].block, created_ms) ?? u8[];
         raw := self.sessions[si].raw.copy();
         self.to_subscribers(&raw, .RenderBlockCommit, &payload);
-        if failed || self.is_disk_full() {
-            self.mark_disk_full(Some(si));
+        if failed || self.is_storage_degraded() {
+            if failed {
+                self.record_storage_error(fail_df, &fail_err);
+            }
+            self.notify_storage_degraded(Some(si));
         }
         jseq.u64()
     }
@@ -5383,13 +5568,14 @@ impl Daemon {
         key := uuid_text(cmd);
         match self.store.commit_command(&key, &sid, kind.wrap_u32(), None, payload, status, b"") {
             r: rt_durable::CommandReply => {
-                if self.is_disk_full() {
-                    self.mark_disk_full(Some(si));
+                if self.is_storage_degraded() {
+                    self.notify_storage_degraded(Some(si));
                 }
                 return Some(r);
             },
             e: BorgError => {
-                self.mark_disk_full(Some(si));
+                self.record_storage_error(rt_durable::is_disk_full_error(&e), &f"commit_command: {e.show()}");
+                self.notify_storage_degraded(Some(si));
                 for seen in &self.mem_cmds {
                     if seen == key {
                         return Some(rt_durable::CommandReply { seq: Seq(self.mem_cmd_seq), duplicate: true, status, reply: u8[] });
@@ -6781,8 +6967,8 @@ impl Daemon {
 
     fn volatile_note_now(&mut self, si: u64) -> string {
         mut volatile_notes := "".to_string();
-        if self.is_disk_full() {
-            volatile_notes.append(&self.disk_full_agent_note());
+        if self.is_storage_degraded() {
+            volatile_notes.append(&self.storage_degraded_agent_note());
         }
         counts_note := self.live_subagent_counts_note(si);
         if counts_note.len() > 0 {
@@ -6900,11 +7086,19 @@ impl Daemon {
         self.sessions[si].cache.frozen_tools = tools;
     }
 
-    fn disk_full_agent_note(&self) -> string {
-        if self.startup_memory_only {
-            return "[System notice: Host filesystem is full (ENOSPC / SQLITE_FULL). Borg started in memory-only mode — durable persistence is paused until disk space is freed and borgd restarts. Make sure the user is aware and help inspect/free disk space (e.g. df -h, du) if needed.]".to_string();
+    fn storage_degraded_agent_note(&self) -> string {
+        if self.is_disk_full() {
+            if self.startup_memory_only {
+                return "[System notice: Host filesystem is full (ENOSPC / SQLITE_FULL). Borg started in memory-only mode — durable persistence is paused until disk space is freed and borgd restarts. Make sure the user is aware and help inspect/free disk space (e.g. df -h, du) if needed.]".to_string();
+            }
+            return "[System notice: Host filesystem is full (ENOSPC / SQLITE_FULL). Borg has switched to memory-only mode — durable persistence is paused until disk space is freed. Make sure the user is aware and help inspect/free disk space (e.g. df -h, du) if needed.]".to_string();
         }
-        "[System notice: Host filesystem is full (ENOSPC / SQLITE_FULL). Borg has switched to memory-only mode — durable persistence is paused until disk space is freed. Make sure the user is aware and help inspect/free disk space (e.g. df -h, du) if needed.]".to_string()
+        err := self.storage_error_text();
+        detail := if err.len() > 0 { f" ({err})" } else { "".to_string() };
+        if self.startup_memory_only {
+            return f"[System notice: Durable storage could not be opened at startup{detail}. Borg started in memory-only mode — durable persistence is paused until the storage issue is resolved and borgd restarts. Make sure the user is aware of the underlying error.]";
+        }
+        f"[System notice: Durable storage became unavailable{detail}. Borg has switched to memory-only mode — durable persistence is paused until the storage issue is resolved. Make sure the user is aware of the underlying error.]"
     }
 
     fn subagent_identity_appendix(&self, si: u64) -> string {
@@ -6989,9 +7183,9 @@ impl Daemon {
 
     fn turn_request_with_messages(&self, si: u64, msgs: prov_types::Message[], req_id: string) -> prov_types::TurnRequest {
         mut out_msgs := msgs;
-        // Emergency disk-full alert: inject immediately even before a new message is recorded.
-        if self.is_disk_full() && !self.sessions[si].cache.last_volatile_note.contains("filesystem is full") {
-            note := self.disk_full_agent_note();
+        // Emergency storage-degraded alert: inject immediately even before a new message is recorded.
+        if self.is_storage_degraded() && !self.sessions[si].cache.last_volatile_note.contains("memory-only mode") {
+            note := self.storage_degraded_agent_note();
             if (out_msgs.len() > 0) && (out_msgs[out_msgs.len() - 1].role == prov_types::Role::User) {
                 out_msgs[out_msgs.len() - 1].content.push(prov_types::ContentPart::Text(note));
             } else {
@@ -14522,8 +14716,8 @@ impl Daemon {
             self.sessions[si].acp_model = "".to_string();
             return self.acp_prompt_with_images(si, text, images);
         }
-        mut steer_text := if self.is_disk_full() {
-            f"{self.disk_full_agent_note()}\n\n{text.text()}"
+        mut steer_text := if self.is_storage_degraded() {
+            f"{self.storage_degraded_agent_note()}\n\n{text.text()}"
         } else {
             text.text()
         };
@@ -14659,8 +14853,8 @@ impl Daemon {
         } else {
             text.text()
         };
-        mut prompt_text := if self.is_disk_full() {
-            f"{self.disk_full_agent_note()}\n\n{base_text}"
+        mut prompt_text := if self.is_storage_degraded() {
+            f"{self.storage_degraded_agent_note()}\n\n{base_text}"
         } else {
             base_text
         };
@@ -15938,7 +16132,10 @@ impl Daemon {
             jm("relay_connected", jbool(self.relay_online())),
             jm("direct_port", jint(self.direct_port())),
             jm("recovered_effects", jint(self.recovered.len())),
-            jm("turns_completed", jint(self.turns_completed))
+            jm("turns_completed", jint(self.turns_completed)),
+            jm("storage_degraded", jbool(self.is_storage_degraded())),
+            jm("disk_full", jbool(self.is_disk_full())),
+            jm("storage_error", jstr(self.storage_error_text().bytes()))
         ])
     }
 
@@ -17286,7 +17483,7 @@ impl Daemon {
         }
         now := prov_auth::now_ms();
         self.catalog_fetched_ms = now;
-        if !self.is_disk_full() {
+        if !self.is_storage_degraded() {
             prov_catalog::save_cache(&self.model_catalog_cache_path(), now, &self.model_catalog);
         }
         eff := self.effective_catalog();

@@ -1015,6 +1015,139 @@ static void test_stress(int ops, bool strict) {
     printf("ok   concurrency stress (%s)\n", strict ? "strict: >=10k events/s, p99<15ms" : "reported only");
 }
 
+typedef struct {
+    sqlite3_file base;
+    sqlite3_file *real;
+} FullTestFile;
+
+static sqlite3_vfs *g_real_vfs = NULL;
+static _Atomic bool g_inject_sqlite_full = false;
+
+static int ft_close(sqlite3_file *f) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xClose(tf->real);
+}
+static int ft_read(sqlite3_file *f, void *buf, int amt, sqlite3_int64 off) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xRead(tf->real, buf, amt, off);
+}
+static int ft_write(sqlite3_file *f, const void *buf, int amt, sqlite3_int64 off) {
+    FullTestFile *tf = (FullTestFile *)f;
+    if (atomic_load(&g_inject_sqlite_full)) return SQLITE_FULL;
+    return tf->real->pMethods->xWrite(tf->real, buf, amt, off);
+}
+static int ft_truncate(sqlite3_file *f, sqlite3_int64 sz) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xTruncate(tf->real, sz);
+}
+static int ft_sync(sqlite3_file *f, int flags) {
+    FullTestFile *tf = (FullTestFile *)f;
+    if (atomic_load(&g_inject_sqlite_full)) return SQLITE_FULL;
+    return tf->real->pMethods->xSync(tf->real, flags);
+}
+static int ft_file_size(sqlite3_file *f, sqlite3_int64 *sz) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xFileSize(tf->real, sz);
+}
+static int ft_lock(sqlite3_file *f, int lvl) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xLock(tf->real, lvl);
+}
+static int ft_unlock(sqlite3_file *f, int lvl) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xUnlock(tf->real, lvl);
+}
+static int ft_check_reserved(sqlite3_file *f, int *out) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xCheckReservedLock(tf->real, out);
+}
+static int ft_file_control(sqlite3_file *f, int op, void *arg) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xFileControl(tf->real, op, arg);
+}
+static int ft_sector_size(sqlite3_file *f) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xSectorSize(tf->real);
+}
+static int ft_device_chars(sqlite3_file *f) {
+    FullTestFile *tf = (FullTestFile *)f;
+    return tf->real->pMethods->xDeviceCharacteristics(tf->real);
+}
+
+static const sqlite3_io_methods g_ft_methods = {
+    1, ft_close, ft_read, ft_write, ft_truncate, ft_sync, ft_file_size,
+    ft_lock, ft_unlock, ft_check_reserved, ft_file_control, ft_sector_size, ft_device_chars,
+    NULL, NULL, NULL, NULL, NULL, NULL
+};
+
+static int ft_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file, int flags, int *out_flags) {
+    (void)vfs;
+    FullTestFile *tf = (FullTestFile *)file;
+    tf->real = (sqlite3_file *)(tf + 1);
+    int rc = g_real_vfs->xOpen(g_real_vfs, name, tf->real, flags, out_flags);
+    if (rc == SQLITE_OK) tf->base.pMethods = &g_ft_methods;
+    return rc;
+}
+static int ft_delete(sqlite3_vfs *v, const char *n, int s) { (void)v; return g_real_vfs->xDelete(g_real_vfs, n, s); }
+static int ft_access(sqlite3_vfs *v, const char *n, int f, int *r) { (void)v; return g_real_vfs->xAccess(g_real_vfs, n, f, r); }
+static int ft_fullpath(sqlite3_vfs *v, const char *n, int no, char *o) { (void)v; return g_real_vfs->xFullPathname(g_real_vfs, n, no, o); }
+static int ft_rand(sqlite3_vfs *v, int nb, char *o) { (void)v; return g_real_vfs->xRandomness(g_real_vfs, nb, o); }
+static int ft_sleep(sqlite3_vfs *v, int us) { (void)v; return g_real_vfs->xSleep(g_real_vfs, us); }
+static int ft_time(sqlite3_vfs *v, double *t) { (void)v; return g_real_vfs->xCurrentTime(g_real_vfs, t); }
+
+static void test_sqlite_full_vfs(void) {
+    g_real_vfs = sqlite3_vfs_find(NULL);
+    CHECK(g_real_vfs != NULL);
+    sqlite3_vfs wrap = *g_real_vfs;
+    wrap.iVersion = 1;
+    wrap.szOsFile = (int)sizeof(FullTestFile) + g_real_vfs->szOsFile;
+    wrap.zName = "borg_full_test_vfs";
+    wrap.xOpen = ft_open;
+    wrap.xDelete = ft_delete;
+    wrap.xAccess = ft_access;
+    wrap.xFullPathname = ft_fullpath;
+    wrap.xRandomness = ft_rand;
+    wrap.xSleep = ft_sleep;
+    wrap.xCurrentTime = ft_time;
+    CHECK(sqlite3_vfs_register(&wrap, 1) == SQLITE_OK);
+
+    /* 1. Startup SQLITE_FULL -> BORG_ERR_DISK_FULL + descriptive last_error. */
+    char dir[1200], db[1300], blobs[1300];
+    snprintf(dir, sizeof dir, "%s/full_vfs", g_root);
+    CHECK(mkdir(dir, 0700) == 0);
+    snprintf(db, sizeof db, "%s/open_full.db", dir);
+    snprintf(blobs, sizeof blobs, "%s/blobs", dir);
+    atomic_store(&g_inject_sqlite_full, true);
+    BorgStore *st = NULL;
+    CHECK_RC(borg_store_open(db, "", blobs, 2, &st), BORG_ERR_DISK_FULL);
+    CHECK(st == NULL);
+    CHECK(strstr(borg_store_last_error(), "full") != NULL);
+
+    /* 2. Mid-session SQLITE_FULL -> seamless failover with borg_store_is_disk_full(st) == 1. */
+    atomic_store(&g_inject_sqlite_full, false);
+    snprintf(db, sizeof db, "%s/mid_full.db", dir);
+    OK(borg_store_open(db, "", blobs, 2, &st));
+    CHECK(borg_store_is_degraded(st) == 0 && borg_store_is_disk_full(st) == 0);
+    uint64_t cat = 0;
+    OK(borg_store_upsert_session(st, "full-s1", NULL, "/root", "/tmp", "claude", "opus", &cat));
+    atomic_store(&g_inject_sqlite_full, true);
+    BorgCommitResult r = {0};
+    const uint8_t p[] = "hit disk full";
+    OK(borg_store_append_event(st, "full-s1", 1, "t1", p, sizeof p - 1, 1, &r));
+    CHECK(r.seq == 1);
+    CHECK(borg_store_is_degraded(st) == 1);
+    CHECK(borg_store_is_disk_full(st) == 1);
+    char why[256] = "";
+    size_t wlen = 0;
+    OK(borg_store_degraded_reason(st, why, sizeof why, &wlen));
+    CHECK(wlen > 0 && strstr(why, "full") != NULL);
+    borg_store_close(st);
+
+    atomic_store(&g_inject_sqlite_full, false);
+    CHECK(sqlite3_vfs_register(g_real_vfs, 1) == SQLITE_OK);
+    CHECK(sqlite3_vfs_unregister(&wrap) == SQLITE_OK);
+}
+
 static void test_memory_only_store(void) {
     BorgStore *st = NULL;
     OK(borg_store_open(":memory:", ":memory:", ":memory:", 2, &st));
@@ -1047,8 +1180,31 @@ static void test_memory_only_store(void) {
     CHECK(refs == 0);
     CHECK_RC(borg_store_get_blob(st, sha, got, sizeof got, &got_len), BORG_ERR_NOT_FOUND);
     CHECK(borg_store_is_degraded(st) == 1);
+    CHECK(borg_store_is_disk_full(st) == 0);
+    char reason[256] = "dirty";
+    size_t rlen = 99;
+    OK(borg_store_degraded_reason(st, reason, sizeof reason, &rlen));
+    CHECK(rlen == 0 && reason[0] == '\0');
     borg_store_close(st);
-    printf("ok   memory-only store (sessions, events, commands, blobs, unref with zero disk I/O)\n");
+
+    /* Non-disk-full open failure (regular file blocking blob_dir -> ENOTDIR) must return
+     * BORG_ERR_IO (not BORG_ERR_DISK_FULL) and populate borg_store_last_error(). */
+    char block_path[1200], bad_db[1300], bad_blobs[1300];
+    snprintf(block_path, sizeof block_path, "%s/not_a_dir", g_root);
+    FILE *bf = fopen(block_path, "wb");
+    CHECK(bf != NULL);
+    fclose(bf);
+    snprintf(bad_db, sizeof bad_db, "%s/journal.db", block_path);
+    snprintf(bad_blobs, sizeof bad_blobs, "%s/blobs", block_path);
+    BorgStore *bad = NULL;
+    CHECK_RC(borg_store_open(bad_db, "", bad_blobs, 2, &bad), BORG_ERR_IO);
+    CHECK(bad == NULL);
+    const char *lerr = borg_store_last_error();
+    CHECK(lerr != NULL && strstr(lerr, "mkdir_p(") != NULL && strstr(lerr, "errno") != NULL);
+    CHECK(strcmp(borg_store_strerror(BORG_ERR_DISK_FULL), "disk full") == 0);
+    /* Genuine SQLITE_FULL on open must return BORG_ERR_DISK_FULL (distinct from BORG_ERR_IO). */
+    test_sqlite_full_vfs();
+    printf("ok   memory-only store + distinct open error reporting\n");
 }
 
 static void test_mid_session_db_writer_failover(void) {
@@ -1090,6 +1246,11 @@ static void test_mid_session_db_writer_failover(void) {
         OK(borg_store_append_event(st, "pre-s1", 1, "t2", p2, sizeof p2 - 1, 1, &r2));
         CHECK(r2.seq == 2);
         CHECK(borg_store_is_degraded(st) == 1);
+        CHECK(borg_store_is_disk_full(st) == 0);
+        char why[256] = "";
+        size_t wlen = 0;
+        OK(borg_store_degraded_reason(st, why, sizeof why, &wlen));
+        CHECK(wlen > 0 && strstr(why, "sqlite write failed:") != NULL);
         OK(borg_store_upsert_session(st, "post-s2", NULL, "/root", "/tmp", "claude", "opus", &cat));
         OK(borg_store_upsert_plan_item(st, "pre-s1", "item-1", 0, "Free disk space", "in_progress"));
         size_t len = 0;

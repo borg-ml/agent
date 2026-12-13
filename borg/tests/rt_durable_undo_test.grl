@@ -1075,6 +1075,19 @@ fn main() -> u64 {
     r9 := undo_redo(&mut t, &mut st, &dir);
     report(&mut t, "undo/redo", r9);
     st.close();
+    // DurableStore::open on a non-directory path surfaces exact ENOTDIR detail and !is_disk_full_error.
+    blocker := f"{dir}/not_a_dir";
+    fs::write(blocker.bytes(), b"x") ?? ();
+    mut open_enotdir := false;
+    match DurableStore::open(blocker.bytes()) {
+        bad_st: DurableStore => {},
+        e: BorgError => {
+            open_enotdir = (e.kind == .Io) && e.message.contains("ENOTDIR") && !rt_durable::is_disk_full_error(&e);
+        }
+    }
+    check(&mut t, open_enotdir, "DurableStore::open surfaces ENOTDIR without misclassifying as disk full");
+    check(&mut t, rt_durable::is_disk_full_errno(-28) && !rt_durable::is_disk_full_errno(-13) && !rt_durable::is_disk_full_errno(-20),
+        "is_disk_full_errno distinguishes ENOSPC from EACCES/ENOTDIR");
     fs::remove_dir_all(dir.bytes()) ?? ();
     check(&mut t, !fs::exists(dir.bytes()), "temp dir removed");
     println(f"rt_durable_undo_test: {t.passed} passed, {t.failed} failed");

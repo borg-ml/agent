@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -255,4 +256,23 @@ int borg_grl_signalfd(int fd, const sigset_t *set, int flags) {
     close(ends[1]);
     return -1;
 }
+
+/* Grail's Darwin runtime reads the 144-byte 64-bit-inode struct stat. On macOS
+ * x86_64, raw `_stat`/`_lstat` are legacy 32-bit-inode entry points (st_mode at
+ * offset 8, st_ino at offset 4). Compiling through <sys/stat.h> binds to
+ * `_stat$INODE64`/`_lstat$INODE64` on x86_64 and `_stat`/`_lstat` on arm64. */
+_Static_assert(sizeof(struct stat) == 144 &&
+               offsetof(struct stat, st_dev) == 0 &&
+               offsetof(struct stat, st_mode) == 4 &&
+               offsetof(struct stat, st_nlink) == 6 &&
+               offsetof(struct stat, st_ino) == 8 &&
+               offsetof(struct stat, st_uid) == 16 &&
+               offsetof(struct stat, st_gid) == 20 &&
+               offsetof(struct stat, st_atimespec) == 32 &&
+               offsetof(struct stat, st_mtimespec) == 48 &&
+               offsetof(struct stat, st_size) == 96,
+               "Grail Darwin struct stat layout");
+
+int borg_grl_stat(const char *path, struct stat *st) { return stat(path, st); }
+int borg_grl_lstat(const char *path, struct stat *st) { return lstat(path, st); }
 #endif

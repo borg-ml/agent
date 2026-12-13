@@ -1,6 +1,7 @@
 module rt_durable;
 use fs;
 use ffi_store;
+use ffi_sys;
 use borg_proto;
 use borg_types;
 use borg_state_machines;
@@ -38,6 +39,59 @@ const SNAPSHOT_MAGIC: u32 = 1314083394;
 
 // ---- Errors -----------------------------------------------------------------------------------
 
+@if target.os == .macos {
+    const ERRNO_EDQUOT: i32 = 69;
+    const ERRNO_ENAMETOOLONG: i32 = 63;
+}
+@if target.os == .linux {
+    const ERRNO_EDQUOT: i32 = 122;
+    const ERRNO_ENAMETOOLONG: i32 = 36;
+}
+@if target.os == .windows {
+    const ERRNO_EDQUOT: i32 = 0;
+    const ERRNO_ENAMETOOLONG: i32 = 38;
+}
+
+// True strictly for actual out-of-space / quota errnos (ENOSPC / EDQUOT), accepting either
+// positive errno or negated -errno from ffi_sys.
+pub fn is_disk_full_errno(rc: i32) -> bool {
+    e := if rc < 0 { -rc } else { rc };
+    (e == 28) || ((ERRNO_EDQUOT != 0) && (e == ERRNO_EDQUOT))
+}
+
+// Human-readable description for an OS errno (positive or negated -errno from ffi_sys).
+pub fn describe_errno(rc: i32) -> string {
+    e := if rc < 0 { -rc } else { rc };
+    if e == 1 { return "operation not permitted (EPERM, errno 1)".to_string(); }
+    if e == 2 { return "no such file or directory (ENOENT, errno 2)".to_string(); }
+    if e == 5 { return "I/O error (EIO, errno 5)".to_string(); }
+    if e == 12 { return "out of memory (ENOMEM, errno 12)".to_string(); }
+    if e == 13 { return "permission denied (EACCES, errno 13)".to_string(); }
+    if e == 17 { return "file exists (EEXIST, errno 17)".to_string(); }
+    if e == 20 { return "not a directory (ENOTDIR, errno 20)".to_string(); }
+    if e == 21 { return "is a directory (EISDIR, errno 21)".to_string(); }
+    if e == 22 { return "invalid argument (EINVAL, errno 22)".to_string(); }
+    if e == 24 { return "too many open files (EMFILE, errno 24)".to_string(); }
+    if e == 27 { return "file too large (EFBIG, errno 27)".to_string(); }
+    if e == 28 { return "no space left on device (ENOSPC, errno 28)".to_string(); }
+    if e == 30 { return "read-only file system (EROFS, errno 30)".to_string(); }
+    if (ERRNO_ENAMETOOLONG != 0) && (e == ERRNO_ENAMETOOLONG) {
+        return f"file name too long (ENAMETOOLONG, errno {e})";
+    }
+    if (ERRNO_EDQUOT != 0) && (e == ERRNO_EDQUOT) {
+        return f"disk quota exceeded (EDQUOT, errno {e})";
+    }
+    f"errno {e}"
+}
+
+// True when a `BorgError` produced by `DurableStore` represents an actual out-of-space failure.
+pub fn is_disk_full_error(e: &BorgError) -> bool {
+    e.message.contains("(borg_store -15)")
+        || e.message.contains("ENOSPC")
+        || e.message.contains("EDQUOT")
+        || e.message.contains("database or disk is full")
+}
+
 fn kind_of(code: i32) -> ErrorKind {
     if code == ffi_store::BORG_ERR_NOT_FOUND {
         return .NotFound;
@@ -51,7 +105,7 @@ fn kind_of(code: i32) -> ErrorKind {
     if code == ffi_store::BORG_ERR_INVALID || code == ffi_store::BORG_ERR_CONSTRAINT {
         return .Invalid;
     }
-    if code == ffi_store::BORG_ERR_IO {
+    if (code == ffi_store::BORG_ERR_IO) || (code == ffi_store::BORG_ERR_DISK_FULL) {
         return .Io;
     }
     if code == ffi_store::BORG_ERR_BUSY || code == ffi_store::BORG_ERR_TIMEOUT {
@@ -60,10 +114,16 @@ fn kind_of(code: i32) -> ErrorKind {
     .Internal
 }
 
-// A store status as a `BorgError` whose subject is the operation; the message keeps the code.
+// A store status as a `BorgError` whose subject is the operation; the message keeps the code
+// and any underlying OS/SQLite diagnostic from `borg_store_last_error`.
 fn store_error(op: &str, code: i32) -> BorgError {
     text := ffi_store::strerror(code).text();
-    message := f"{text} (borg_store {code})";
+    detail := ffi_store::last_error().text();
+    message := if detail.len() > 0 {
+        f"{text}: {detail} (borg_store {code})"
+    } else {
+        f"{text} (borg_store {code})"
+    };
     BorgError::about(kind_of(code), op, &message)
 }
 
@@ -457,11 +517,16 @@ impl Drop for DurableStore {
 impl DurableStore {
     // Opens (creating) `dir/journal.db`, `dir/search.db` and `dir/blobs`.
     pub fn open(dir: &[u8]) -> BorgError!DurableStore {
-        fs::create_dir_all(dir) ?? return BorgError::about(
-            .Io,
-            &dir.text(),
-            "cannot create store directory"
-        );
+        dir_c := cs(dir);
+        mrc := unsafe { ffi_sys::borg_fs_mkdir_p(dir_c.cstr(), 448) };
+        if mrc != 0 {
+            why := describe_errno(mrc);
+            return BorgError::about(
+                .Io,
+                &dir.text(),
+                &f"cannot create store directory: {why}"
+            );
+        }
         base := dir.text();
         db := cs(f"{base}/journal.db".bytes());
         search := cs(f"{base}/search.db".bytes());
@@ -474,7 +539,7 @@ impl DurableStore {
         DurableStore { handle: out.val }
     }
 
-    // Opens a zero-disk in-memory durable store (fallback when the filesystem is full/read-only).
+    // Opens a zero-disk in-memory durable store (fallback when durable storage cannot be opened).
     pub fn open_memory() -> BorgError!DurableStore {
         mem := cs(b":memory:");
         mut out := ffi_store::PtrOut { val: 0 };
@@ -485,13 +550,37 @@ impl DurableStore {
         DurableStore { handle: out.val }
     }
 
-    // True when the store opened :memory: or failed over mid-session due to disk-full / DB writer error.
+    // True when the store opened :memory: or failed over mid-session due to a storage error.
     pub fn is_degraded(&self) -> bool {
         if self.handle == 0 {
             return false;
         }
         d := unsafe { ffi_store::borg_store_is_degraded(self.handle) };
         d != 0
+    }
+
+    // True only when the store failed over due to an actual disk-full error (ENOSPC/EDQUOT/SQLITE_FULL).
+    pub fn is_disk_full(&self) -> bool {
+        if self.handle == 0 {
+            return false;
+        }
+        d := unsafe { ffi_store::borg_store_is_disk_full(self.handle) };
+        d != 0
+    }
+
+    // Underlying error that triggered mid-session failover (empty when none or opened :memory:).
+    pub fn degraded_reason(&self) -> string {
+        if self.handle == 0 {
+            return "".to_string();
+        }
+        mut buf := u8[0; 512];
+        mut len := ffi_store::SizeOut { val: 0 };
+        rc := unsafe { ffi_store::borg_store_degraded_reason(self.handle, &mut buf, &mut len) };
+        if (rc != ffi_store::BORG_OK) || (len.val == 0) {
+            return "".to_string();
+        }
+        n := if len.val < buf.len() { len.val } else { buf.len() };
+        buf[..n].to_text_lossy()
     }
 
     // Drains queued writes and releases the handle. Idempotent; also run on drop.

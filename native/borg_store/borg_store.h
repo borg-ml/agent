@@ -79,6 +79,7 @@ extern "C" {
 #define BORG_ERR_BUSY (-12)           /* SQLITE_BUSY/LOCKED surfaced (counted in stats) */
 #define BORG_ERR_CONSTRAINT (-13)
 #define BORG_ERR_TIMEOUT (-14)
+#define BORG_ERR_DISK_FULL (-15)      /* ENOSPC / EDQUOT / SQLITE_FULL */
 
 /* Event kinds. Kinds 1..BORG_EV_TEXT_MAX carry UTF-8 text and are indexed into search.db. */
 #define BORG_EV_USER_TEXT 1
@@ -140,8 +141,17 @@ BORG_STORE_API int32_t borg_store_open(const char *db_path, const char *search_d
 BORG_STORE_API void borg_store_close(BorgStore *st);
 BORG_STORE_API const char *borg_store_strerror(int32_t code);
 BORG_STORE_API int32_t borg_store_stats(BorgStore *st, BorgStoreStats *out);
-/* Returns 1 when the store opened :memory: or failed over to memory-only due to disk full/DB writer error. */
+/* Returns 1 when the store opened :memory: or failed over to memory-only due to a storage error. */
 BORG_STORE_API int32_t borg_store_is_degraded(const BorgStore *st);
+/* Returns 1 only when the store failed over due to an actual disk-full error (ENOSPC/EDQUOT/SQLITE_FULL). */
+BORG_STORE_API int32_t borg_store_is_disk_full(const BorgStore *st);
+/* Copies the underlying error string that triggered failover into out_buf (empty if none or opened :memory:).
+ * Always NUL-terminates when out_cap > 0; *out_len receives the copied byte length (excluding NUL),
+ * or the full message length when out_cap == 0. */
+BORG_STORE_API int32_t borg_store_degraded_reason(BorgStore *st, char *out_buf, size_t out_cap,
+                                                  size_t *out_len);
+/* Thread-local diagnostic string from the most recent failed borg_store_* call (empty if none). */
+BORG_STORE_API const char *borg_store_last_error(void);
 
 /* ---- Sessions (every mutation bumps the host-wide monotonic catalog_seq) ------------- */
 BORG_STORE_API int32_t borg_store_upsert_session(BorgStore *st, const char *session_id,

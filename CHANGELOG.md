@@ -5,6 +5,20 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- Fixed tool execution and durable storage on Intel macOS (`macos-x86_64`):
+  - `BORG_SPAWN_PDEATHSIG` is now gated to Linux and Windows (`ffi_sys::pdeathsig_flag()`)
+    so child tool workers, `exec`, MCP servers, and ACP processes no longer fail with
+    `-ENOTSUP` on macOS, and desktop packaging now runs an end-to-end tool-execution
+    (`exec` + `runtime_exec`) and durable-storage smoke test.
+  - Redirected Grail's macOS `_stat`/`_lstat` calls through `borg_libc_darwin.c`
+    so Intel macOS uses the 64-bit-inode `struct stat` (`$INODE64`) layout instead of
+    reading legacy 32-bit `st_ino` bits as `st_mode` (which made `fs::create_dir_all`
+    fail with `ENOTDIR` inside `DurableStore::open`).
+  - Reserved `"Disk full"` warnings strictly for actual out-of-space errors
+    (`ENOSPC` / `EDQUOT` / `SQLITE_FULL` / `BORG_ERR_DISK_FULL`) and surfaced the
+    exact underlying OS/SQLite error in notices, agent prompts, stderr startup logs,
+    and `daemon.status` (`storage_degraded`, `disk_full`, `storage_error`) whenever
+    storage degrades for any other reason.
 - `borg.image` and `show_image` accept a blob id as a path, such as the
   `png_blob` that `computer_use` returns, so private-display screenshots can be
   inspected and shown without saving a file first.
