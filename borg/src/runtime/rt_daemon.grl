@@ -3359,7 +3359,7 @@ impl Daemon {
         ct := c.text();
         pt := p.text();
         mt := m.text();
-        mut store_ok := match self.store.upsert_session(&sid, None, "/root", &ct, &pt, &mt) {
+        store_ok := match self.store.upsert_session(&sid, None, "/root", &ct, &pt, &mt) {
             e: BorgError => false,
             _ => true
         };
@@ -3367,47 +3367,32 @@ impl Daemon {
             tt := title.text();
             self.store.set_session_title(&sid, &tt, true) ?? 0;
         }
-        mut mem_fallback := !store_ok;
-        info := if store_ok {
+        // Without a stored row the session still runs, from memory.
+        mut stored: rt_durable::SessionInfo? = None;
+        if store_ok {
             match self.store.get_session(&sid) {
-                i: rt_durable::SessionInfo => i,
-                e: BorgError => {
-                    mem_fallback = true;
-                    now := wall_ms().i64();
-                    rt_durable::SessionInfo {
-                        session: sid,
-                        parent: None,
-                        team_path: "/root".to_string(),
-                        cwd: ct.bytes().text(),
-                        provider: pt.bytes().text(),
-                        model: mt.bytes().text(),
-                        phase: "idle".to_string(),
-                        head_seq: Seq(0),
-                        catalog_seq: 0,
-                        title: if title.len() > 0 { title.text() } else { "".to_string() },
-                        title_frozen: title.len() > 0,
-                        created_ms: now,
-                        updated_ms: now
-                    }
-                }
+                i: rt_durable::SessionInfo => {
+                    stored = Some(i);
+                },
+                e: BorgError => {}
             }
-        } else {
-            now := wall_ms().i64();
-            rt_durable::SessionInfo {
-                session: sid,
-                parent: None,
-                team_path: "/root".to_string(),
-                cwd: ct.bytes().text(),
-                provider: pt.bytes().text(),
-                model: mt.bytes().text(),
-                phase: "idle".to_string(),
-                head_seq: Seq(0),
-                catalog_seq: 0,
-                title: if title.len() > 0 { title.text() } else { "".to_string() },
-                title_frozen: title.len() > 0,
-                created_ms: now,
-                updated_ms: now
-            }
+        }
+        mem_fallback := stored.is_none();
+        now := wall_ms().i64();
+        info := stored ?? rt_durable::SessionInfo {
+            session: sid,
+            parent: None,
+            team_path: "/root".to_string(),
+            cwd: ct,
+            provider: pt,
+            model: mt,
+            phase: "idle".to_string(),
+            head_seq: Seq(0),
+            catalog_seq: 0,
+            title: title.text(),
+            title_frozen: title.len() > 0,
+            created_ms: now,
+            updated_ms: now
         };
         s := self.new_session(&info);
         self.sessions.push(s);
