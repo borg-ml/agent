@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- `borg.image` and `show_image` accept a blob id as a path, such as the
+  `png_blob` that `computer_use` returns, so private-display screenshots can be
+  inspected and shown without saving a file first.
+
 - Cold `borgd` startup is much faster (~20x faster on large histories with
   hundreds of subagents): historical subagent turn states are inferred lazily
   from the journal tail on demand instead of decoding every subagent's full

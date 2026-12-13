@@ -11596,7 +11596,7 @@ impl Daemon {
         }
         mut disps := tool_builtins::ImageInfo[];
         for p in &paths {
-            info := match tool_builtins::inspect_image(&ctx, p.bytes(), 4096, 16777216) {
+            info := match self.load_image(&ctx, p.bytes(), 4096, 16777216) {
                 im: tool_builtins::ImageInfo => im,
                 e: tool_builtins::ToolError => {
                     return (false, e.show(), json::Value[]);
@@ -11649,6 +11649,17 @@ impl Daemon {
         (true, json::to_text(&jobj(json::Member[jm("ok", jbool(true)), jm("images", json::Value::Array(shown)), jm("note", jstr(note.bytes()))])), model_imgs)
     }
 
+    // An image path may also be the blob id a tool returned (e.g. `png_blob` from `computer_use`),
+    // so private-display screenshots can be inspected and shown without a file.
+    fn load_image(&self, ctx: &tool_builtins::ToolContext, p: &[u8], max_dim: u64, max_bytes: u64) -> tool_builtins::ToolError!tool_builtins::ImageInfo {
+        if is_blob_id(p) {
+            if let Some(bytes) = self.store_get_blob(p.text()) {
+                return tool_builtins::inspect_image_bytes(p.text().to_string(), &bytes, max_dim, max_bytes);
+            }
+        }
+        tool_builtins::inspect_image(ctx, p, max_dim, max_bytes)
+    }
+
     fn code_inspect_image(&mut self, si: u64, ctx: &tool_builtins::ToolContext, args: &json::Value) -> tool_codemode::HostReply {
         mut paths := string[];
         if let Some(v) = args.get(b"paths") {
@@ -11688,7 +11699,7 @@ impl Daemon {
         if should_show {
             mut disps := tool_builtins::ImageInfo[];
             for p in &paths {
-                info := match tool_builtins::inspect_image(ctx, p.bytes(), 4096, 16777216) {
+                info := match self.load_image(ctx, p.bytes(), 4096, 16777216) {
                     im: tool_builtins::ImageInfo => im,
                     e: tool_builtins::ToolError => {
                         return tool_codemode::HostReply::Err(e.show());
@@ -11700,7 +11711,7 @@ impl Daemon {
             mut mods := tool_builtins::ImageInfo[];
             if custom_limits {
                 for p in &paths {
-                    info := match tool_builtins::inspect_image(ctx, p.bytes(), max_dim, max_bytes) {
+                    info := match self.load_image(ctx, p.bytes(), max_dim, max_bytes) {
                         im: tool_builtins::ImageInfo => im,
                         e: tool_builtins::ToolError => {
                             return tool_codemode::HostReply::Err(e.show());
@@ -11763,7 +11774,7 @@ impl Daemon {
         }
         mut infos := tool_builtins::ImageInfo[];
         for p in &paths {
-            info := match tool_builtins::inspect_image(ctx, p.bytes(), max_dim, max_bytes) {
+            info := match self.load_image(ctx, p.bytes(), max_dim, max_bytes) {
                 im: tool_builtins::ImageInfo => im,
                 e: tool_builtins::ToolError => {
                     return tool_codemode::HostReply::Err(e.show());
@@ -21401,4 +21412,17 @@ fn infer_provider_with_custom(customs: &borg_config::CustomProvider[], model: &[
         }
     }
     infer_builtin_provider(trimmed)
+}
+
+// A 64-character lowercase hex string: the form of a content-addressed blob id.
+fn is_blob_id(p: &[u8]) -> bool {
+    if p.len() != 64 {
+        return false;
+    }
+    for c in p {
+        if !(((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102))) {
+            return false;
+        }
+    }
+    true
 }
