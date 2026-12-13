@@ -23,7 +23,7 @@ use rt_durable::FileImage;
 // active/undone state live in the journal WAL, so undo history survives restarts.
 
 const MANIFEST_MAGIC: u64 = 827141442;
-const NULL_LEN: u64 = 4294967295;
+const NULL_LEN: u64 = u32::MAX.u64();
 
 pub struct FileEntry {
     pub path: string,

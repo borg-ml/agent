@@ -103,7 +103,7 @@ c.d = true
         None => { check(t, false, "toml: top-level key"); }
     }
     check(t, int_at(&doc, "numbers", "hex") == 255 && int_at(&doc, "numbers", "under") == 1000000, "toml: hex and underscores");
-    check(t, int_at(&doc, "numbers", "neg") == -42 && int_at(&doc, "numbers", "min") == -9223372036854775807 - 1, "toml: negative integers");
+    check(t, int_at(&doc, "numbers", "neg") == -42 && int_at(&doc, "numbers", "min") == i64::MIN, "toml: negative integers");
     models := doc.get("models") ?? &doc;
     match models.get("fallback") {
         Some(v) => {

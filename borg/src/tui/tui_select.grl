@@ -17,7 +17,7 @@ use net_http;
 // `selection_line_ranges` reduces a row to the visual column intervals that hold content; every
 // other operation (highlight, copy, logical offsets, word/line clicks) is built on those intervals.
 
-pub const MAX_COLUMN: u64 = 18446744073709551615;
+pub const MAX_COLUMN: u64 = u64::MAX;
 const SELECTION_AUTOSCROLL_LINES: u64 = 2;
 const OSC52_MAX_RAW_BYTES: u64 = 100000;
 const PASTE_COLLAPSE_CHARS: u64 = 1000;

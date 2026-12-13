@@ -260,7 +260,7 @@ impl Scheduler {
             return MuxError::LaneViolation;
         }
         check_frame(lane, kind, flags, payload.len())?;
-        if stream_id > 65535 {
+        if stream_id > u16::MAX.u64() {
             return MuxError::TooLarge;
         }
         len := payload.len();

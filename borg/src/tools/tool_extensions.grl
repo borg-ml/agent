@@ -377,7 +377,7 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
             let Some(d) = hex_digit(c) else {
                 return terr(cur, "invalid number");
             };
-            if (d >= base) || (v > (9223372036854775807 - d) / base) {
+            if (d >= base) || (v > (i64::MAX.u64() - d) / base) {
                 return terr(cur, "invalid number");
             }
             v = v * base + d;

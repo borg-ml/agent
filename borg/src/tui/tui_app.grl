@@ -10240,7 +10240,7 @@ impl AppController {
     // (no animation, no easing, no pending ESC, no notice expiry, no sign-in, no ultrathink)
     // never wakes.
     pub fn next_timeout(&self, now_ms: u64) -> i32 {
-        never: u64 = 18446744073709551615;
+        never: u64 = u64::MAX;
         mut due := self.state.pulse.next_wake_ms(now_ms, self.animate_child_spinner()) ?? never;
         if self.wheel.is_active() {
             due = due.min(self.wheel.next_due_ms_interval(now_ms, self.scroll_interval_ms()));
@@ -10749,7 +10749,7 @@ fn split_host_and_port(hostport: &[u8], default_port: u64, port_required: bool) 
             return None;
         }
         p := net_tunnel::parse_dec(hostport[close + 2..hostport.len()]) ?? return None;
-        if (p == 0) || (p > 65535) {
+        if (p == 0) || (p > u16::MAX.u64()) {
             return None;
         }
         return Some((bracketed, sni, p));
@@ -10770,7 +10770,7 @@ fn split_host_and_port(hostport: &[u8], default_port: u64, port_required: bool) 
             }
             host := hostport[0..pos].copy();
             p := net_tunnel::parse_dec(hostport[pos + 1..hostport.len()]) ?? return None;
-            if (p == 0) || (p > 65535) {
+            if (p == 0) || (p > u16::MAX.u64()) {
                 return None;
             }
             return Some((host.copy(), host, p));

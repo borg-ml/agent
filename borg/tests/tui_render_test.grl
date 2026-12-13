@@ -77,7 +77,7 @@ fn bar_col(s: &[u8]) -> u64 {
         col += tui_term::char_width(d.cp);
         i += d.len.max(1);
     }
-    return 18446744073709551615;
+    return u64::MAX;
 }
 
 fn diff_of(src: &[u8], width: u64, hint: &[u8]) -> tui_markdown::StyledLine[] {
@@ -157,11 +157,11 @@ fn diffs(st: &mut Stats) {
     for width in [100, 200] {
         rows := diff_of(multi, width, "rs");
         mut clean := true;
-        mut heading: u64 = 18446744073709551615;
+        mut heading: u64 = u64::MAX;
         for k, l in &rows {
             p := l.plain();
             clean = clean && !has(&p, "diff --git") && !has(&p, "index ") && !has(&p, "--- a/");
-            if (p.trim() == "src/tests.rs") && (heading == 18446744073709551615) {
+            if (p.trim() == "src/tests.rs") && (heading == u64::MAX) {
                 heading = k;
             }
         }

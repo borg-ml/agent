@@ -1210,7 +1210,7 @@ const DIFF_NUMBER_WIDTH: u64 = 4;
 pub const INLINE_DIFF_PREVIEW_ROWS: u64 = 18;
 
 // A diff side without a line number (before the first hunk, or the absent side of a change).
-const NO_LINE: u64 = 18446744073709551615;
+const NO_LINE: u64 = u64::MAX;
 
 fn truncate_cells(value: &[u8], width: u64) -> u8[] {
     if width == 0 {

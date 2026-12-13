@@ -108,7 +108,7 @@ impl Dec {
     // A store `str`/`bytes` field: u32 length (0xFFFFFFFF = SQL NULL, read as empty) + bytes.
     pub fn bytes(&mut self) -> u8[]? {
         n := self.u32()?;
-        if n == 4294967295 {
+        if n == u32::MAX {
             return u8[];
         }
         len := n.u64();

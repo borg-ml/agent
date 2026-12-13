@@ -23,7 +23,7 @@ const MAX_SEGMENTS: u64 = 5;
 // An optimistic choice is shown until the host confirms it, or this long.
 pub const PENDING_TTL_MS: u64 = 3000;
 // No option selected, no lane page open.
-pub const NONE: u64 = 18446744073709551615;
+pub const NONE: u64 = u64::MAX;
 const WELCOME_SIGN_IN: string = "Welcome to Borg. Sign in to any provider to start.";
 
 // ---- sections ----

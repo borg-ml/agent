@@ -41,7 +41,7 @@ pub const BORG_CLIENT_LANES: u64 = 4;
 pub const BORG_CLIENT_MAX_UNIT: u64 = 65567;
 pub const BORG_CLIENT_ID_LEN: u64 = 16;
 // borg_client_next_deadline_ms when no timer is armed.
-pub const BORG_CLIENT_NO_DEADLINE: u64 = 18446744073709551615;
+pub const BORG_CLIENT_NO_DEADLINE: u64 = u64::MAX;
 
 // The C API passes these as `uint32_t`: use `.u32()`.
 pub enum BorgLinkState: u32 {

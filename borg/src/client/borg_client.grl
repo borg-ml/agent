@@ -89,8 +89,6 @@ const SNAP_MAX_FAILURES: u32 = 3;
 const SNAP_MAX_BLOCKS: u32 = 1048576;
 const TOKEN_REFRESH_MAX: u64 = ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN;
 
-const U64_MAX: u64 = 0xffffffffffffffff;
-const I64_MAX: i64 = 9223372036854775807;
 
 // Exact C11 struct sizes from borg_client.h (verified against cc sizeof)
 const SIZEOF_CONFIG: u64 = 184;
@@ -1109,13 +1107,13 @@ fn outbox_refill(c: &mut Client) -> i32 {
             c.lanes[i].more = false;
         }
     }
-    mut cursor: i64 = I64_MAX;
+    mut cursor := i64::MAX;
     for i in 4 {
         if !c.lanes[i].more && (c.ob_cursor[i] < cursor) {
             cursor = c.ob_cursor[i];
         }
     }
-    if cursor == I64_MAX {
+    if cursor == i64::MAX {
         return BORG_CLIENT_OK;
     }
     while true {
@@ -3265,7 +3263,7 @@ pub extern "C" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
 
 pub extern "C" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
     if c_addr == 0 {
-        return U64_MAX;
+        return u64::MAX;
     }
     anchor: u64 = 0;
     c := client_ref(&anchor, c_addr);
@@ -3295,7 +3293,7 @@ pub extern "C" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
         }
         return t;
     }
-    U64_MAX
+    u64::MAX
 }
 
 pub extern "C" fn borg_client_poll_event(c_addr: u64, ev_addr: u64) -> i32 {
@@ -3399,7 +3397,7 @@ pub extern "C" fn borg_client_stats(c_addr: u64, out_addr: u64) -> i32 {
     mut st := copy_stats(&c.stats);
     for i in 4 {
         st.bytes_queued[i] = c.lanes[i].bytes;
-        st.rx_credit[i] = if i != 0 { c.rx_credit[i] } else { U64_MAX };
+        st.rx_credit[i] = if i != 0 { c.rx_credit[i] } else { u64::MAX };
     }
     st.srtt_ms = c.srtt;
     unsafe { _ := memcpy(out_addr, (&st).ptr().addr(), SIZEOF_STATS); }
@@ -3564,7 +3562,7 @@ pub extern "C" fn borg_client_approve_action(
     now_ms: u64,
     cmd_id_out: u64
 ) -> i32 {
-    if (c_addr == 0) || (session_id == 0) || (approval_id == 0) || (confirmation_token == 0) || (decision > 65535) {
+    if (c_addr == 0) || (session_id == 0) || (approval_id == 0) || (confirmation_token == 0) || (decision > u16::MAX.u32()) {
         return BORG_CLIENT_ERR_ARG;
     }
     anchor: u64 = 0;
@@ -3697,7 +3695,7 @@ pub extern "C" fn borg_client_register_push_token(
     now_ms: u64,
     cmd_id_out: u64
 ) -> i32 {
-    if (c_addr == 0) || (token_addr == 0) || (app_id_addr == 0) || (provider > 65535) {
+    if (c_addr == 0) || (token_addr == 0) || (app_id_addr == 0) || (provider > u16::MAX.u32()) {
         return BORG_CLIENT_ERR_ARG;
     }
     anchor: u64 = 0;

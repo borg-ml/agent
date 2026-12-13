@@ -914,7 +914,7 @@ fn all_digits(s: &[u8]) -> u64? {
 
 // ---- SHA-1 and Base64 (for the RFC 6455 handshake only) ------------------------------------
 
-const MASK32: u64 = 4294967295;
+const MASK32: u64 = u32::MAX.u64();
 
 fn rotl(x: u64, n: u64) -> u64 {
     ((x << n) | (x >> (32 - n))) & MASK32

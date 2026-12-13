@@ -11,7 +11,7 @@ use tui_chrome;
 // sanitization, plus an OG-styled interactive modal supporting file export, clipboard copy, and
 // opening in `$EDITOR` (with optional open-without-saving).
 
-pub const NO_HIT: u64 = 18446744073709551615;
+pub const NO_HIT: u64 = u64::MAX;
 
 const FOCUS_FILENAME: u64 = 0;
 const FOCUS_FORMAT: u64 = 1;

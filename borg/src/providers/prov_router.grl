@@ -152,7 +152,7 @@ pub fn parse_url(url: &[u8]) -> NetError!Url {
         };
         port = p;
     }
-    if (host.len() == 0) || (port == 0) || (port > 65535) {
+    if (host.len() == 0) || (port == 0) || (port > u16::MAX.u64()) {
         return net_error("bad_url", "URL has no host or an invalid port");
     }
     Url { tls, host, port, target }

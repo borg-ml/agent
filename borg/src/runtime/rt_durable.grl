@@ -33,7 +33,7 @@ use borg_state_machines::TransitionError;
 const EV_RENDER_BLOCK_COMMIT: u32 = 32;
 
 const INITIAL_CAP: u64 = 4096;
-const NULL_LEN: u64 = 4294967295;
+const NULL_LEN: u64 = u32::MAX.u64();
 const SNAPSHOT_MAGIC: u32 = 1314083394;
 
 // ---- Errors -----------------------------------------------------------------------------------

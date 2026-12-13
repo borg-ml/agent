@@ -37,7 +37,7 @@ fn bytes_of(s: &[u8]) -> u8[] {
     s.copy()
 }
 
-const NO_OPTION: u64 = 18446744073709551615;
+const NO_OPTION: u64 = u64::MAX;
 const STATUS_SEPARATOR: string = " · ";
 
 // `s` cut to at most `w` cells, ending in `…` when it was cut.

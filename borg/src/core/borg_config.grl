@@ -343,7 +343,7 @@ impl Reader {
         }
         if negative {
             if value == 9223372036854775808 {
-                return Toml::Int(-9223372036854775807 - 1);
+                return Toml::Int(i64::MIN);
             }
             return Toml::Int(0 - value.i64());
         }

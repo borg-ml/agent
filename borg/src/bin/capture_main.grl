@@ -701,7 +701,7 @@ fn close_fd(fd: i64) {
 pub fn poll_readable(fds: &i64[], timeout_ms: u64) -> bool[] {
     mut buf := u8[];
     for fd in fds {
-        v: u64 = if fd >= 0 { fd.u64() } else { 4294967295 };
+        v: u64 = if fd >= 0 { fd.u64() } else { u32::MAX.u64() };
         for i in 4 {
             buf.push(((v >> (i * 8)) & 255).wrap_u8());
         }

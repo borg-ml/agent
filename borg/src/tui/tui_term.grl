@@ -221,7 +221,7 @@ impl Rect {
     }
 }
 // What `prev` holds after a resize: unequal to every drawable cell, so the next diff repaints all.
-const STALE: Cell = Cell { codepoint: 4294967295, fg: RESET, bg: RESET, attrs: 65535, width: 1 };
+const STALE: Cell = Cell { codepoint: u32::MAX, fg: RESET, bg: RESET, attrs: u16::MAX, width: 1 };
 
 impl Cell {
     pub fn style(&self) -> Style {
@@ -1058,7 +1058,7 @@ impl InputParser {
 }
 
 // `parse_one` returns this for `CSI 200 ~` (6 bytes), which switches the parser into paste mode.
-const PASTE_START: u64 = 18446744073709551615;
+const PASTE_START: u64 = u64::MAX;
 
 // Parses one event at the start of `s`, pushing it to `out`; returns the bytes consumed, 0 when
 // `s` holds only the start of an event.
@@ -1392,8 +1392,8 @@ fn sgr_mouse(p: &[u8], press: bool) -> MouseEvent? {
     if (b & 16) != 0 {
         mods = mods | MOD_CTRL;
     }
-    x := (ps[1].v[0] - 1).min(65535).u16();
-    y := (ps[2].v[0] - 1).min(65535).u16();
+    x := (ps[1].v[0] - 1).min(u16::MAX.u32()).u16();
+    y := (ps[2].v[0] - 1).min(u16::MAX.u32()).u16();
     low := b & 3;
     mut ev := MouseEvent { kind: .Down, button: .None, x, y, mods };
     if (b & 128) != 0 {

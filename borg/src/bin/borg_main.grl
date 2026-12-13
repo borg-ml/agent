@@ -102,7 +102,7 @@ fn spawn(argv: &u8[][], detached: bool) -> ffi_sys::BorgProc? {
     mut ptrs := u8[];
     unsafe {
         for s in &strs {
-            le64(&mut ptrs, (&s[0]).ptr().addr() & 9223372036854775807);
+            le64(&mut ptrs, (&s[0]).ptr().addr());
         }
     }
     le64(&mut ptrs, 0);

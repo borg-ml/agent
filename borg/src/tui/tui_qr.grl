@@ -441,7 +441,7 @@ pub fn encode(data: &[u8]) -> QrCode? {
     g.function_patterns(ver);
     g.place(&interleave(&codewords(data, ver), ver));
     mut best: u64 = 0;
-    mut best_score: u64 = 18446744073709551615;
+    mut best_score: u64 = u64::MAX;
     for mask in 8 {
         g.apply_mask(mask);
         g.format(mask);
