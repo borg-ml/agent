@@ -662,30 +662,73 @@ int borg_img_fit(const borg_img *src, uint32_t max_cols, uint32_t max_rows, uint
 
 /* ---------- encoders ---------- */
 
+static void png_write_mem(png_structp png, png_bytep data, png_size_t len)
+{
+    sb_put((sbuf *)png_get_io_ptr(png), data, len);
+}
+
+static void png_flush_mem(png_structp png)
+{
+    (void)png;
+}
+
 int borg_img_encode_png(const borg_img *img, borg_buf *out)
 {
     if (!img || !img->rgba || !out)
         return BORG_E_INVAL;
     memset(out, 0, sizeof *out);
-    png_image im;
-    memset(&im, 0, sizeof im);
-    im.version = PNG_IMAGE_VERSION;
-    im.width = img->width;
-    im.height = img->height;
-    im.format = PNG_FORMAT_RGBA;
-    png_alloc_size_t size = 0;
-    if (!png_image_write_to_memory(&im, NULL, &size, 0, img->rgba, 0, NULL))
-        return BORG_E_FORMAT;
-    uint8_t *buf = malloc(size);
-    if (!buf)
+    volatile int opaque = 1;
+    size_t px = (size_t)img->width * img->height;
+    for (size_t i = 0; i < px; i++) {
+        if (img->rgba[i * 4 + 3] != 255) {
+            opaque = 0;
+            break;
+        }
+    }
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png)
         return BORG_E_NOMEM;
-    if (!png_image_write_to_memory(&im, buf, &size, 0, img->rgba, 0, NULL)) {
-        free(buf);
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_write_struct(&png, NULL);
+        return BORG_E_NOMEM;
+    }
+    size_t stride = (size_t)img->width * (opaque ? 3 : 4);
+    uint8_t *row = malloc(stride);
+    if (!row) {
+        png_destroy_write_struct(&png, &info);
+        return BORG_E_NOMEM;
+    }
+    sbuf s = {0};
+    if (setjmp(png_jmpbuf(png))) {
+        free(row);
+        png_destroy_write_struct(&png, &info);
+        free(s.d);
         return BORG_E_FORMAT;
     }
-    out->data = buf;
-    out->len = size;
-    return BORG_OK;
+    png_set_write_fn(png, &s, png_write_mem, png_flush_mem);
+    png_set_IHDR(png, info, img->width, img->height, 8,
+                 opaque ? PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_set_compression_level(png, 3);
+    png_write_info(png, info);
+    for (uint32_t y = 0; y < img->height; y++) {
+        const uint8_t *src = img->rgba + (size_t)y * img->width * 4;
+        if (opaque) {
+            for (uint32_t x = 0; x < img->width; x++) {
+                row[x * 3] = src[x * 4];
+                row[x * 3 + 1] = src[x * 4 + 1];
+                row[x * 3 + 2] = src[x * 4 + 2];
+            }
+        } else {
+            memcpy(row, src, stride);
+        }
+        png_write_row(png, row);
+    }
+    png_write_end(png, NULL);
+    free(row);
+    png_destroy_write_struct(&png, &info);
+    return sb_finish(&s, out);
 }
 
 int borg_img_encode_jpeg(const borg_img *img, int quality, borg_buf *out)

@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.27.0)
 
+- Terminal images render at the previous version's speed again: Kitty uploads
+  carry compressed PNG pixels through a fast libpng encoder (34 ms and ~4× fewer
+  bytes than raw RGBA for a large HiDPI screenshot), and `show_image`/`borg.image`
+  reuse an already-fitting PNG blob instead of re-encoding it at full resolution
+  (avoiding ~1 s per 3024×1964 screenshot).
+
 - OpenCode Go/Zen model reasoning ladders are now read from the catalog's
   `capabilities.reasoning.effort` field, with DeepSeek fallbacks matching the
   provider (DeepSeek V4.1 Flash: `low`/`high`/`max`; DeepSeek V4 Pro:

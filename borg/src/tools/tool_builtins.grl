@@ -1205,6 +1205,7 @@ pub fn inspect_image_bytes(
     }
     w := src.width.u64();
     h := src.height.u64();
+    is_png := format == "png";
     mut info := ImageInfo {
         path: shown,
         abs_path: "".to_string(),
@@ -1220,6 +1221,13 @@ pub fn inspect_image_bytes(
     mut failure := "".to_string();
     for attempt in 8 {
         (tw, th) := fit(w, h, limit);
+        if is_png && (tw == w) && (th == h) && (data.len() <= budget) {
+            // Keep an already-valid PNG as-is instead of decoding and re-encoding it at full size.
+            info.out_width = tw;
+            info.out_height = th;
+            info.png = data.copy();
+            break;
+        }
         mut buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
         unsafe {
             if (tw == w) && (th == h) {
