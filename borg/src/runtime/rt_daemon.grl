@@ -1811,6 +1811,8 @@ struct Session {
     bg_finished: json::Member[],
     next_shell_id: u64,
     pending_bg_notes: string[],
+    // Synthesized on boot when active_bg_jobs were running across a daemon restart (emitted once).
+    restart_bg_notice: string,
     // Read-only bounded exploration subagent (`scout`).
     is_scout: bool,
     // Suppresses redundant parent report when cancelled directly via `interrupt_agent`.
@@ -3481,6 +3483,8 @@ impl Daemon {
         mut ul_resume_goal := false;
         mut ul_resume_provider := "".to_string();
         mut ul_resume_model := "".to_string();
+        mut saved_bg_notes := string[];
+        mut restart_bg_notice := "".to_string();
         mut context_used: u64 = 0;
         mut has_saved_state := false;
         if let Some(raw) = read_file(&self.session_prefs_path(skey.bytes())) {
@@ -3501,6 +3505,36 @@ impl Daemon {
                 ul_resume_goal = jget_bool(&v, b"usage_limit_resume_goal");
                 ul_resume_provider = jget_str(&v, b"usage_limit_resume_provider");
                 ul_resume_model = jget_str(&v, b"usage_limit_resume_model");
+                for bn in jget_strs(&v, b"pending_bg_notes") {
+                    if bn.len() > 0 {
+                        saved_bg_notes.push(bn);
+                    }
+                }
+                if let Some(abj) = v.get(b"active_bg_jobs") {
+                    if let Some(items) = abj.as_array() {
+                        mut killed_list := "".to_string();
+                        for it in items {
+                            jid := jget_str(it, b"id");
+                            jkind := jget_str(it, b"kind");
+                            jsum := jget_str(it, b"summary");
+                            if jid.len() == 0 {
+                                continue;
+                            }
+                            if killed_list.len() > 0 {
+                                killed_list.append(", ");
+                            }
+                            if jsum.len() > 0 {
+                                killed_list.append(&f"{jid} ({jkind}: {jsum})");
+                            } else {
+                                killed_list.append(&f"{jid} ({jkind})");
+                            }
+                        }
+                        if killed_list.len() > 0 {
+                            restart_bg_notice = f"[restart] Daemon restarted while background job(s) were still running, so they were terminated and did not finish: {killed_list}. Do not assume they succeeded or wait on their old watch IDs; re-run them if still needed.";
+                            saved_bg_notes.push(restart_bg_notice.bytes().text());
+                        }
+                    }
+                }
                 context_used = jget_u64(&v, b"context_used", 0);
                 if let Some(uv) = v.get(b"usage") {
                     u_calls = jget_u64(uv, b"calls", 0);
@@ -3564,7 +3598,8 @@ impl Daemon {
             lsp_waits: LspWait[],
             bg_finished: json::Member[],
             next_shell_id: 1,
-            pending_bg_notes: string[],
+            pending_bg_notes: saved_bg_notes,
+            restart_bg_notice,
             is_scout: false,
             interrupted_by_parent: interrupted_parent,
             last_turn_state: last_state,
@@ -3628,6 +3663,28 @@ impl Daemon {
         } else {
             0
         };
+        mut active_jobs := json::Value[];
+        for sh in &s.bg_shells {
+            if !sh.done {
+                sum := trunc_text(unwrap_shell_cmd(sh.cmd.bytes()).bytes(), 160).text();
+                active_jobs.push(jobj(json::Member[
+                    jm("id", jstr(sh.id.bytes())),
+                    jm("kind", jstr(b"shell")),
+                    jm("summary", jstr(sum.bytes()))
+                ]));
+            }
+        }
+        for c in &s.bg_cells {
+            if !c.done {
+                lbl := if c.summary.len() > 0 { c.summary.bytes().text() } else { c.runtime.bytes().text() };
+                sum := trunc_text(lbl.bytes(), 160).text();
+                active_jobs.push(jobj(json::Member[
+                    jm("id", jstr(c.id.bytes())),
+                    jm("kind", jstr(c.runtime.bytes())),
+                    jm("summary", jstr(sum.bytes()))
+                ]));
+            }
+        }
         text := json::to_text(&jobj(json::Member[
             jm("effort", jstr(s.effort.bytes())),
             jm("fast", jbool(s.fast)),
@@ -3642,6 +3699,8 @@ impl Daemon {
             jm("usage_limit_resume_goal", jbool(s.usage_limit_resume_goal)),
             jm("usage_limit_resume_provider", jstr(s.usage_limit_resume_provider.bytes())),
             jm("usage_limit_resume_model", jstr(s.usage_limit_resume_model.bytes())),
+            jm("pending_bg_notes", strings_json(&s.pending_bg_notes)),
+            jm("active_bg_jobs", json::Value::Array(active_jobs)),
             jm("context_used", jint(ctx_used)),
             jm("usage", usage_v)
         ]));
@@ -3925,6 +3984,15 @@ impl Daemon {
                 mut a := self.new_approval(turn, f"Interrupted {tool} may have run".bytes(), text.bytes(), tool.bytes(), borg_proto::RISK_LEVEL_HIGH, 2, empty_call());
                 a.effect_id = effect.bytes().text();
                 self.sessions[si].approvals.push(a);
+            }
+        }
+        for si in self.sessions.len() {
+            if self.sessions[si].restart_bg_notice.len() > 0 {
+                msg := self.sessions[si].restart_bg_notice.bytes().copy();
+                self.sessions[si].restart_bg_notice = "".to_string();
+                turn := self.sessions[si].turn.id;
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, &msg, b"restart_bg_cancelled");
+                self.save_session_prefs(si);
             }
         }
     }
@@ -6988,6 +7056,9 @@ impl Daemon {
             }
             notes.append(&n);
         }
+        if notes.len() > 0 {
+            self.save_session_prefs(si);
+        }
         notes
     }
 
@@ -7055,8 +7126,13 @@ impl Daemon {
         if self.is_acp(si) {
             acp_used := self.effective_context_tokens(si);
             acp_limit := self.acp_compaction_soft_limit(si);
+            acp_prompt := if bg_notes.len() > 0 {
+                f"<background-updates>\n{bg_notes}\n</background-updates>\n\n{text.text()}"
+            } else {
+                text.text()
+            };
             if self.acp_silent_compactor(si) && self.acp_can_native_compact(si) && (acp_used >= acp_limit) {
-                self.sessions[si].turn.compact.acp_resume_text = text.text();
+                self.sessions[si].turn.compact.acp_resume_text = acp_prompt.bytes().text();
                 self.sessions[si].turn.compact.acp_resume_images = acp_images;
                 if self.maybe_start_compaction(si, false, true, false) && (self.sessions[si].turn.phase == Phase::Compact) {
                     return;
@@ -7071,7 +7147,7 @@ impl Daemon {
                 self.flush_peer(ci);
             }
             self.sessions[si].turn.phase = Phase::Acp;
-            match self.acp_prompt_with_images(si, text, &acp_images) {
+            match self.acp_prompt_with_images(si, acp_prompt.bytes(), &acp_images) {
                 e: DaemonError => {
                     self.recover_turn(si, b"", e.message.bytes(), false, 0);
                 },
@@ -10654,6 +10730,7 @@ impl Daemon {
         bid := sh.block_id;
         sid_label := sh.id.bytes().text();
         self.sessions[si].bg_shells.push(sh);
+        self.save_session_prefs(si);
         self.sessions[si].turn.results.push(ToolResult { id: cid, content: json::to_text(&res_doc), is_error: false });
         (true, bid, sid_label)
     }
@@ -10674,6 +10751,7 @@ impl Daemon {
         bid := cell.block_id;
         cid_label := cell.id.bytes().text();
         self.sessions[si].bg_cells.push(cell);
+        self.save_session_prefs(si);
         self.sessions[si].turn.results.push(ToolResult { id: cid, content: json::to_text(&res_doc), is_error: false });
         (true, bid, cid_label)
     }
@@ -11230,6 +11308,7 @@ impl Daemon {
                 err_tail := trunc_text(&sh.stderr, 500).text();
                 note := f"Background shell {sh.id} (`{sh.cmd}`) finished with exit {sh.exit_code}. stdout: {out_tail} stderr: {err_tail}";
                 self.sessions[si].pending_bg_notes.push(note.bytes().text());
+                self.save_session_prefs(si);
                 if self.sessions[si].parent.len() > 0 {
                     self.tree_delta(si);
                 }
@@ -11544,6 +11623,7 @@ impl Daemon {
                     bg_note.append(&f" Its {cell.run.outcome.images.len()} image attachment(s) were not attached because it finished in the background; inspect them again in a foreground call.");
                 }
                 self.sessions[si].pending_bg_notes.push(bg_note);
+                self.save_session_prefs(si);
                 fam := cell.family.bytes().copy();
                 self.return_code_worker(si, &fam, cell.temporary, cell.worker);
                 // Drop completed cell from bg_cells so active count decrements cleanly.
@@ -11969,6 +12049,7 @@ impl Daemon {
             jm("note", jstr(f"Still running after {elapsed} ms ({wt.limit_note}), so it moved to the background as {id} and keeps running. Wait for it with borg.await_watchers(watch_ids=['{id}']), check borg.list_watchers(), or stop it with borg.stop_watcher(watch_id='{id}'); its exit is also reported as a background notice.".bytes()))
         ]);
         self.sessions[si].bg_shells.push(sh);
+        self.save_session_prefs(si);
         Some(doc)
     }
 
@@ -12041,6 +12122,7 @@ impl Daemon {
             self.record_bg_finished(si, id, jobj(json::Member[jm("watch_id", jstr(id)), jm("kind", jstr(cell.family.bytes())), jm("running", jbool(false)), jm("ok", jbool(false)), jm("stopped", jbool(true))]));
             fam := cell.family.bytes().copy();
             self.return_code_worker(si, &fam, cell.temporary, cell.worker);
+            self.save_session_prefs(si);
             return true;
         }
         for k in self.sessions[si].bg_shells.len() {
@@ -12058,6 +12140,7 @@ impl Daemon {
             self.block_replace(si, sh.block_id, done);
             self.block_commit(si, sh.block_id);
             self.record_bg_finished(si, id, jobj(json::Member[jm("watch_id", jstr(id)), jm("kind", jstr(b"shell")), jm("running", jbool(false)), jm("ok", jbool(false)), jm("stopped", jbool(true)), jm("stdout", jstr(&trunc_text(&sh.stdout, 4000))), jm("stderr", jstr(&trunc_text(&sh.stderr, 2000)))]));
+            self.save_session_prefs(si);
             return true;
         }
         false
@@ -16908,6 +16991,7 @@ impl Daemon {
             worker: mc.worker, run: mc.run, started_ms: started, backgrounded: true,
             last_wait_ms: 0, handle: rt_durable::EffectHandle[], done: false
         });
+        self.save_session_prefs(si);
         self.reply_mcp_cell(si, mc.peer_id, mc.req_id, &doc, true, &json::Value[]);
         (bid, id)
     }

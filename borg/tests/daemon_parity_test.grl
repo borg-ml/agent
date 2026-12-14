@@ -1551,6 +1551,53 @@ fn test_usage_limit_auto_resume(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn test_restart_cancelled_bg_work_notes(t: &mut Tally, mock: &str) {
+    root := tmp_root("restart_bg");
+    write_claude_login(&root, prov_auth::now_ms() + 3600000);
+    mut cfg := daemon_cfg(&root, mock);
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    raw := u8[51, 62, 73, 84, 95, 16, 27, 38, 49, 50, 60, 70, 80, 90, 10, 20];
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"restart-bg", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+
+    // 1. Launch an async background python cell (`py-1`, "long build") and let the turn complete while it keeps running.
+    d.submit_prompt(si, b"RESTART_BG_PROBE launch-bg", false);
+    check(t, spin_idle(&mut d, si, 15000), "restart_bg: turn launching async cell completes");
+    // 2. Restart borgd while py-1 is still running (shutdown kills it; prefs retains active_bg_jobs).
+    d.shutdown();
+    mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("restart 1 succeeds");
+    j_boot := journal(&d2, &raw);
+    check(t, j_boot.text.contains("Daemon restarted while background job(s) were still running") && j_boot.text.contains("py-1") && j_boot.text.contains("long build"), "restart_bg: boot emits notice naming terminated bg job");
+    // 3. Restart a SECOND time before the next turn to verify idempotence (note survives without duplicating).
+    d2.shutdown();
+    mut d3 := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("restart 2 succeeds");
+    before_next := seen(mock).len();
+    d3.submit_prompt(0, b"RESTART_BG_PROBE follow-up", false);
+    check(t, spin_idle(&mut d3, 0, 15000), "restart_bg: follow-up turn completes");
+    reqs := seen(mock);
+    mut wire_body := "".to_string();
+    for k in before_next..reqs.len() {
+        if text_at(&reqs[k], b"path").starts_with("/v1/messages") {
+            wire_body = text_at(&reqs[k], b"body");
+        }
+    }
+    check(t, wire_body.contains("<background-updates>") && wire_body.contains("[restart]") && wire_body.contains("py-1") && wire_body.contains("long build"), "restart_bg: next turn receives structured restart-cancelled background note on the wire");
+    // 4. Subsequent turn does NOT inject the already-delivered restart note into the new message.
+    before_t3 := seen(mock).len();
+    d3.submit_prompt(0, b"RESTART_BG_PROBE third-turn", false);
+    check(t, spin_idle(&mut d3, 0, 15000), "restart_bg: third turn completes");
+    reqs3 := seen(mock);
+    mut last_t3 := "".to_string();
+    for k in before_t3..reqs3.len() {
+        if text_at(&reqs3[k], b"path").starts_with("/v1/messages") {
+            bdoc := body_of(&reqs3[k]);
+            last_t3 = last_of(&sub(&bdoc, b"messages"));
+        }
+    }
+    check(t, last_t3.contains("third-turn") && !last_t3.contains("[restart] Daemon restarted while background job(s)"), "restart_bg: restart note is delivered once and cleared from disk");
+    d3.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1573,6 +1620,7 @@ fn main() -> u64 {
     test_sota_compaction_reasoning_diff_and_warming(&mut t, &mock);
     test_background_compaction(&mut t, &mock);
     test_usage_limit_auto_resume(&mut t, &mock);
+    test_restart_cancelled_bg_work_notes(&mut t, &mock);
     mc.close(2000);
     rm_rf(scratch.bytes());
     println(f"daemon_parity_test: {t.passed} passed, {t.failed} failed");
@@ -1675,6 +1723,24 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(429, {'error': {'code': 'usage_limit_reached', 'resets_in_seconds': 1, 'message': 'Quota exhausted.'}})
             ev = [('response.output_text.delta', {'delta': 'RESUMED_AFTER_QUOTA_RESET <!-- GOAL_COMPLETE -->'}),
                   ('response.completed', {'response': {'id': 'resp_ul', 'usage': {'input_tokens': 100, 'output_tokens': 10, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens_details': {'reasoning_tokens': 0}}}})]
+            return self.send_body(200, 'text/event-stream', sse(ev))
+        if self.path.startswith('/v1/messages') and 'RESTART_BG_PROBE' in raw:
+            body = json.loads(raw)
+            has_tool_res = any(isinstance(m.get('content'), list) and any(isinstance(b, dict) and b.get('type') == 'tool_result' for b in m['content']) for m in body.get('messages') or [])
+            if not has_tool_res and 'launch-bg' in raw:
+                ev = [('message_start', {'type': 'message_start', 'message': {'id': 'msg_rbg', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 200, 'output_tokens': 1}}}),
+                      ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 'toolu_rbg1', 'name': 'runtime_exec', 'input': {}}}),
+                      ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': json.dumps({'action': 'long build', 'async': True, 'code': 'import time; time.sleep(30)'})}}),
+                      ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+                      ('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use', 'stop_sequence': None}, 'usage': {'output_tokens': 5}}),
+                      ('message_stop', {'type': 'message_stop'})]
+                return self.send_body(200, 'text/event-stream', sse(ev))
+            ev = [('message_start', {'type': 'message_start', 'message': {'id': 'msg_rbg2', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 200, 'output_tokens': 1}}}),
+                  ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}}),
+                  ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'noted.'}}),
+                  ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+                  ('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 5}}),
+                  ('message_stop', {'type': 'message_stop'})]
             return self.send_body(200, 'text/event-stream', sse(ev))
         if self.path.endswith('/v1/responses/compact'):
             return self.reply(200, {'id': 'resp_cmp_bg', 'output': [{'type': 'compaction', 'id': 'cmp_bg_1', 'encrypted_content': 'gAAAAAbgmock'}], 'usage': {'input_tokens': 500, 'output_tokens': 20}})

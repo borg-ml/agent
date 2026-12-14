@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- Restart-cancelled background work notes: `borgd` now persists active
+  background jobs (`sh-N`, `py-N`, `js-N`) and undelivered `<background-updates>`
+  in `session-prefs`. After a daemon restart (self-update, shutdown, or crash),
+  sessions that had running background jobs emit a warning notice and deliver a
+  structured `[restart]` `<background-updates>` note on the next HTTP or ACP
+  turn naming every terminated job ID and summary once (idempotent across
+  repeated restarts) so the agent never assumes terminated work succeeded.
 - Portable ACP/provider handoffs now use budgeted head+tail history selection
   scaled to the target model's context window (capped at 168 KiB): the user's
   new prompt is never shortened, the original request or latest compaction
