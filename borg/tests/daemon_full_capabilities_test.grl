@@ -1928,6 +1928,10 @@ fn test_subagent_routing_and_acp_mcp_enrichment(t: &mut Tally, mock: &str) {
     ])];
     mcp_line := srv.tool_result_with_images(&hc, b"{\"ok\":true}", &img_arr, false);
     check(t, contains(mcp_line.bytes(), b"\"type\":\"image\"") && contains(mcp_line.bytes(), b"\"mimeType\":\"image/png\"") && contains(mcp_line.bytes(), b"iVBORw0KGgo="), "McpServer::tool_result_with_images emits MCP image block for ACP");
+    empty_args := json::Value::Object(json::Member[]);
+    long_args := json::Value::Object(json::Member[json::Member { key: "timeout_ms".to_string(), value: json::Value::Int(660000) }]);
+    over_args := json::Value::Object(json::Member[json::Member { key: "timeout_ms".to_string(), value: json::Value::Int(9999999) }]);
+    check(t, prov_acp::call_rpc_timeout_ms(b"runtime_exec", &empty_args) == 1830000 && prov_acp::call_rpc_timeout_ms(b"runtime_exec", &long_args) == 690000 && prov_acp::call_rpc_timeout_ms(b"runtime_exec", &over_args) == 1830000 && prov_acp::call_rpc_timeout_ms(b"send_user_message", &empty_args) == 120000, "MCP bridge RPC timeout matches borgd 30m ceiling with headroom");
 
     c.free();
     d.shutdown();

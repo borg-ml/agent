@@ -1186,3 +1186,35 @@ impl McpServer {
         result_line(&call.request_id, o.value())
     }
 }
+
+const MCP_DEFAULT_RPC_TIMEOUT_MS: u64 = 120000;
+const MCP_LONG_RPC_TIMEOUT_MS: u64 = 1800000;
+const MCP_RPC_GRACE_MS: u64 = 30000;
+
+// Socket wait timeout for `borg __agent-mcp` forwarding `tools/call` to `borgd`.
+// Matches `borgd`'s 30-minute ceiling for Code Mode / watcher / subagent waits plus
+// RPC headroom so `borgd` enforces the real tool timeout instead of the bridge cutting off at 120s.
+pub fn call_rpc_timeout_ms(name: &[u8], arguments: &json::Value) -> u64 {
+    mut req: u64 = 0;
+    if let Some(f) = arguments.get("timeout_ms") {
+        if let Some(n) = f.as_i64() {
+            if n > 0 {
+                req = n.u64();
+            }
+        }
+    }
+    if req > 0 {
+        mut clamped := req;
+        if clamped > MCP_LONG_RPC_TIMEOUT_MS {
+            clamped = MCP_LONG_RPC_TIMEOUT_MS;
+        }
+        if clamped < MCP_DEFAULT_RPC_TIMEOUT_MS {
+            clamped = MCP_DEFAULT_RPC_TIMEOUT_MS;
+        }
+        return clamped + MCP_RPC_GRACE_MS;
+    }
+    if (name == b"runtime_exec") || (name == b"python") || (name == b"wait_agent") || (name == b"await_watchers") {
+        return MCP_LONG_RPC_TIMEOUT_MS + MCP_RPC_GRACE_MS;
+    }
+    MCP_DEFAULT_RPC_TIMEOUT_MS
+}

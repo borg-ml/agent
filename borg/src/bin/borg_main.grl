@@ -355,7 +355,8 @@ fn agent_mcp() -> u64 {
                     mut out_text := "".to_string();
                     mut is_err := true;
                     mut out_images := json::Value[];
-                    match local_rpc_at(&sock, "agent_mcp.call", params, 120000) {
+                    rpc_timeout_ms := prov_acp::call_rpc_timeout_ms(call.name.bytes(), &call.arguments);
+                    match local_rpc_at(&sock, "agent_mcp.call", params, rpc_timeout_ms) {
                         Some(reply) => {
                             if let Some(res) = reply.get("result") {
                                 out_text = prov_types::text_of(res, "content");

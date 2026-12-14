@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- `borg __agent-mcp` no longer cuts off long-running `runtime_exec`, `wait_agent`, and `await_watchers` calls at 120 seconds with `borgd did not answer agent_mcp.call`; its RPC wait timeout now tracks the call's `timeout_ms` up to `borgd`'s 30-minute ceiling (with 30 s headroom).
+
 ## 0.26.2 (2026-12-14)
 
 - Switching an active HTTP turn (Claude, Codex, etc.) mid-turn to Gemini/ACP
