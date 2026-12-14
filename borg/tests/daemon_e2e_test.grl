@@ -1763,8 +1763,10 @@ fn test_images_and_background_steer(t: &mut Tally) {
     root := tmp_root("img_bg");
     (child, url) := start_mock(&write_img_bg_provider(&root));
     mut prov := child;
+    rr := absolute(repo_root().bytes());
     mut cfg := daemon_cfg(&root, &url);
     cfg.permission = .FullAccess;
+    cfg.acp_cmd = f"python3 {rr}/tools/mock_providers/mock_acp.py acp";
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
@@ -1929,6 +1931,53 @@ fn test_images_and_background_steer(t: &mut Tally) {
     }
     check(t, (fs::read(marker_file.bytes()) ?? u8[]) == b"bg-finished\n", "img_bg: explicitly backgrounded exec finished without being killed");
     check(t, contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":0"), "img_bg: shells_count returned to 0 after explicit bg shell exited");
+
+    // 4. Switching an active HTTP turn mid-tool to Gemini (ACP) and steering must hand off cleanly
+    //    to ACP via canonical replay instead of calling HTTP build_http (`provider 'gemini' is not available`).
+    rm_rf(started_file.bytes());
+    rm_rf(marker_file.bytes());
+    send_prompt(&mut c, &sid, b"run slow job");
+    deadline = now() + 8000;
+    while !fs::exists(started_file.bytes()) && (now() < deadline) {
+        c.pump();
+        d.step(5);
+    }
+    check(t, fs::exists(started_file.bytes()) && !fs::exists(marker_file.bytes()), "img_bg: slow HTTP exec running before mid-turn Gemini switch");
+    sw_cmd := new_cmd();
+    mut sw_b := borg_proto::Builder::new();
+    sw_r := borg_proto::ConfigureSessionBuilder::init_root(&mut sw_b).expect("cfg init");
+    sw_r.set_client_cmd_id(&mut sw_b, &sw_cmd).expect("cfg cmd");
+    sw_r.set_session_id(&mut sw_b, &sid).expect("cfg sid");
+    sw_r.set_provider(&mut sw_b, b"gemini").expect("cfg prov");
+    sw_r.set_model(&mut sw_b, b"gemini-4-neon").expect("cfg model");
+    sw_b.finish(borg_proto::Kind::ConfigureSession.u8().u64()).expect("cfg finish");
+    enqueue_raw(&mut c, .ConfigureSession, &sw_cmd, sw_b.bytes());
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &sw_cmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: mid-turn ConfigureSession to gemini-4-neon accepted");
+    st_acp_cmd := new_cmd();
+    st_acp_buf := tui_app::encode_steer_turn(&st_acp_cmd, &sid, 5, b"switch subagents to neon").expect("encode_steer_turn succeeds");
+    enqueue_raw(&mut c, .SteerTurn, &st_acp_cmd, &st_acp_buf);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &st_acp_cmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: SteerTurn after mid-turn switch to gemini accepted");
+    check(t, spin_until_idle(&mut c, &mut d, si, 15000), "img_bg: mid-turn HTTP->ACP steered turn completed cleanly");
+    texts4 := commit_texts(&c);
+    check(t, contains(&texts4, b"Mock Antigravity reply to:") && contains(&texts4, b"switch subagents to neon") && !contains(&texts4, b"is not available on this borgd"), "img_bg: mid-turn switch to gemini handed off to ACP with canonical replay and no HTTP provider error");
+    deadline = now() + 5000;
+    while (!fs::exists(marker_file.bytes()) || contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1")) && (now() < deadline) {
+        c.pump();
+        d.step(10);
+    }
+    check(t, (fs::read(marker_file.bytes()) ?? u8[]) == b"bg-finished\n", "img_bg: backgrounded exec finished after HTTP->ACP steer handoff");
+
+    // 5. `[models] fallback` to an ACP route (`gemini-4-neon@high`) continues a failing HTTP turn
+    //    on ACP with canonical replay instead of skipping ACP routes.
+    d.settings.models.fallback.push(borg_config::RouteEntry { spec: "gemini-4-neon@high".to_string(), allow_api_billing: false });
+    fb_sid := create_session(&mut c, &mut d, &f"{root}/ws", "glm", "glm-5.3");
+    fb_si := d.session_index(&fb_sid) ?? 0;
+    subscribe(&mut c, &mut d, &fb_sid);
+    fb_cmd := send_prompt(&mut c, &fb_sid, b"fallback to neon cleanly");
+    _ := spin_until_ack(&mut c, &mut d, &fb_cmd, 5000);
+    check(t, spin_until_idle(&mut c, &mut d, fb_si, 15000), "img_bg: HTTP->ACP fallback turn completed");
+    texts5 := commit_texts(&c);
+    check(t, contains(&texts5, b"continuing this turn on gemini-4-neon") && contains(&texts5, b"Mock Antigravity reply to: fallback to neon cleanly"), "img_bg: fallback chain transitioned from failing HTTP route to gemini-4-neon via ACP");
 
     c.free();
     d.shutdown();

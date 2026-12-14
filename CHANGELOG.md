@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.26.1)
 
+- Switching an active HTTP turn (Claude, Codex, etc.) mid-turn to Gemini/ACP
+  and steering or continuing after tools/compaction now hands the turn off to
+  a fresh ACP session with canonical history replay instead of routing `gemini`
+  into the HTTP stream builder (`provider 'gemini' is not available on this
+  borgd`) and falling back to another model. In-flight route errors after a
+  mid-turn model switch continue on the newly chosen route, stale ACP processes
+  are closed when moving off ACP so returning to Gemini replays intervening
+  HTTP turns, and `[models] fallback` now supports falling over onto ACP routes
+  like `gemini-4-neon`.
 - Claude sessions no longer fail with "`compaction` blocks require a `compact_20260112`
   strategy" after a server-side compaction: requests that don't enable the strategy
   replay the summary as text instead of a native compaction block.
