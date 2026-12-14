@@ -1,6 +1,6 @@
 {
   "name": "borg-mobile",
-  "version": "0.26.2",
+  "version": "0.27.0",
   "private": true,
   "main": "expo-router/entry",
   "scripts": {

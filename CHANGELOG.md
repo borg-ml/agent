@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.26.2)
+## Unreleased (since 0.27.0)
+
+## 0.27.0 (2026-12-14)
 
 - Ordered ACP `say` and parallel `send_user_message` updates before the tool
   calls they introduce: `borgd` now reserves a pre-tool `block_id` (and caps
