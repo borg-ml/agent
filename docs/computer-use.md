@@ -7,8 +7,11 @@ No external provider agent runtime owns desktop control.
 ## Available
 
 Discover `computer_use` with `borg.tools("computer_use")` in code mode, then query `{"op":"capabilities"}`.
-Every operation, including observing private screen contents, requires Full
-Access or approval. Normal confirmation rules still apply to consequential
+`display: "private"` (the default) drives the isolated `borg-display` compositor described below;
+`display: "desktop"` drives the user's real desktop through the long-lived `borg-cua-linux` helper
+(binary: `borgd` `cua_bin`, `BORG_CUA_BIN`, a sibling `borg-cua-linux`, then `PATH`). Subagents may only
+use their private display; `display: "desktop"` is refused for them. Every operation, including observing
+private screen contents, requires Full Access or approval. Normal confirmation rules still apply to consequential
 application actions; approval to run code is not blanket permission to purchase,
 send, delete, or change security settings.
 
@@ -43,10 +46,12 @@ Linux requires the desktop session bus and AT-SPI2; the worker is the
 
 Consequential controls are gated in the dispatcher on every platform: after an
 observation, a `click` or `set_value` whose target name contains a word such as
-send, pay, delete, publish, install, password or permission is refused until the
-human has confirmed that exact action and the call repeats with `confirmed: true`
-(`cua.click(..., confirmed=True)` / `cua.click(..., {confirmed: true})`). Tool
-approval alone never satisfies this gate.
+send, pay, delete, publish, install, password or permission waits for the human's
+single-use confirmation token bound to that exact action (on the host desktop
+via `display: "desktop"`, `borgd` resolves the target from its own observation
+cache and raises the approval; a missing or stale `observation_id` fails closed,
+and `set_value` on a password field is refused to the model). Tool approval
+alone never satisfies this gate.
 
 ### Input injection contract (all platforms)
 

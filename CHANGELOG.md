@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.27.0)
 
+- `computer_use` can drive the user's real desktop again with `display: "desktop"` through the
+  `borg-cua-linux` helper (AT-SPI element tree with observation diffs, screenshots, semantic and
+  coordinate input), alongside the isolated private display: element actions target
+  `window_id`/`element_id`/`observation_id` from `observe`, consequential targets resolved from
+  borgd's own observation cache wait for the human's single-use confirmation token, stale
+  observations and password fields fail closed, and subagents stay restricted to their private
+  display.
+
 - Terminal images render at the previous version's speed again: Kitty uploads
   carry compressed PNG pixels through a fast libpng encoder (34 ms and ~4× fewer
   bytes than raw RGBA for a large HiDPI screenshot), and `show_image`/`borg.image`

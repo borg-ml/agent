@@ -698,6 +698,14 @@ fn tree_deltas(c: &Client) -> (u64, bool, u8[]) {
 
 // ---- scripts the suite runs ---------------------------------------------------------------------
 
+fn host_script(log: &str) -> u8[] {
+    "#!/usr/bin/env python3\nimport json, sys\nlog = \"" + log + "\"\nn = 0\nnodes = [\n    {\"id\": \"e1\", \"parent\": \"w1:1\", \"role\": \"push button\", \"name\": \"Run\", \"enabled\": True, \"focused\": False, \"showing\": True},\n    {\"id\": \"e2\", \"parent\": \"w1:1\", \"role\": \"push button\", \"name\": \"Send email\", \"enabled\": True, \"focused\": False, \"showing\": True},\n    {\"id\": \"e3\", \"parent\": \"w1:1\", \"role\": \"password text\", \"name\": \"Password\", \"enabled\": True, \"focused\": False, \"showing\": True},\n]\nfor line in sys.stdin:\n    req = json.loads(line)\n    op = req.get(\"op\")\n    if log:\n        with open(log, \"a\") as f:\n            f.write(json.dumps(req) + \"\\n\")\n    if op == \"capabilities\":\n        res = {\"platform\": \"linux\", \"backend\": \"AT-SPI2\", \"desktop_available\": True, \"operations\": [\"capabilities\", \"list_windows\", \"observe\", \"screenshot\", \"click\", \"set_value\", \"type_text\", \"key\", \"pointer_click\", \"scroll\", \"drag\", \"pointer_move\"]}\n    elif op == \"list_windows\":\n        res = {\"windows\": [{\"id\": \"w1:1\", \"title\": \"Notes\", \"application\": \"Notes\", \"active\": True, \"accessible\": True}, {\"id\": \"w1:2\", \"title\": \"Delete account\", \"application\": \"Mail\", \"active\": False, \"accessible\": True}], \"window_backend\": \"mock\"}\n    elif op in (\"observe\", \"click\", \"set_value\"):\n        n += 1\n        res = {\"window_id\": req.get(\"window_id\"), \"observation_id\": \"obs%d\" % n, \"truncated\": False, \"nodes\": nodes}\n        if op != \"observe\":\n            res[\"action\"] = op\n            res[\"dispatched\"] = True\n            res[\"tree_settled\"] = True\n    else:\n        res = {\"window_id\": req.get(\"window_id\", \"\"), \"observation_id\": \"obs0\"}\n    sys.stdout.write(json.dumps({\"ok\": True, \"result\": res}) + \"\\n\")\n    sys.stdout.flush()\n"
+}
+fn host_calls(log: &str, op: &str) -> u64 {
+    needle := f"\"op\": \"{op}\"";
+    count_of(&(fs::read(log.bytes()) ?? u8[]), needle.bytes())
+}
+
 fn display_script() -> &'static str {
     "import json, os, socket, sys, threading\npath, log = sys.argv[1], sys.argv[2]\nsrv = socket.socket(socket.AF_UNIX)\nsrv.bind(path)\nsrv.listen(4)\nthreading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()\nprint(json.dumps({\"ready\": True}), flush=True)\nwins = [{\"id\": 1, \"title\": \"Delete account\", \"app_id\": \"bank\", \"pid\": 11, \"bounds\": {\"x\": 0, \"y\": 0, \"width\": 400, \"height\": 600}, \"focused\": False},\n        {\"id\": 2, \"title\": \"Notes\", \"app_id\": \"notes\", \"pid\": 12, \"bounds\": {\"x\": 400, \"y\": 0, \"width\": 400, \"height\": 600}, \"focused\": True}]\nwhile True:\n    conn, _ = srv.accept()\n    f = conn.makefile(\"rwb\")\n    for line in f:\n        req = json.loads(line)\n        op = req.get(\"op\")\n        with open(log, \"a\") as out:\n            out.write(json.dumps(req) + \"\\n\")\n        if op == \"info\":\n            res = {\"width\": 800, \"height\": 600, \"hardware\": False}\n        elif op == \"windows\":\n            res = {\"windows\": wins}\n        else:\n            res = {}\n        f.write((json.dumps({\"ok\": True, \"result\": res}) + \"\\n\").encode())\n        f.flush()\n"
 }
@@ -820,6 +828,31 @@ fn test_cua(t: &mut Tally) {
     chord := d.request_tool(si, b"computer_use", b"{\"op\":\"key\",\"keys\":\"ctrl+enter\"}");
     check(t, chord.pending, "cua: a submit chord is gated even on the private display");
 
+    // Host desktop (`display: "desktop"`) through a mock borg-cua-linux helper: element names come
+    // from borgd's own observation cache, stale observations fail closed, and consequential
+    // targets still need the human's single-use token.
+    hlog := f"{root}/host.log";
+    fs::write(f"{root}/host.py".bytes(), host_script(hlog)) ?? ();
+    process::run(&[b"chmod".copy(), b"+x".copy(), f"{root}/host.py".bytes().copy()]).ignore();
+    d.cfg.cua_bin = f"{root}/host.py";
+    hcaps := d.request_tool(si, b"computer_use", b"{\"op\":\"capabilities\",\"display\":\"desktop\"}");
+    check(t, hcaps.ok && contains(hcaps.content.bytes(), b"AT-SPI2"), f"cua host: capabilities reach the desktop helper ({hcaps.content})");
+    hobs := d.request_tool(si, b"computer_use", b"{\"op\":\"observe\",\"display\":\"desktop\",\"window_id\":\"w1:1\"}");
+    check(t, hobs.ok && contains(hobs.content.bytes(), b"Send email") && contains(hobs.content.bytes(), b"obs1"), f"cua host: observe caches the accessibility tree ({hobs.content})");
+    hrun := d.request_tool(si, b"computer_use", b"{\"op\":\"click\",\"display\":\"desktop\",\"window_id\":\"w1:1\",\"element_id\":\"e1\",\"observation_id\":\"obs1\"}");
+    check(t, hrun.ok && !hrun.pending && (host_calls(&hlog, "click") == 1), f"cua host: clicking a harmless element runs ungated in Full Access ({hrun.content})");
+    hpay := d.request_tool(si, b"computer_use", b"{\"op\":\"click\",\"display\":\"desktop\",\"window_id\":\"w1:1\",\"element_id\":\"e2\",\"observation_id\":\"obs2\"}");
+    check(t, hpay.pending && (host_calls(&hlog, "click") == 1), "cua host: consequential click waits for the human");
+    a3 := spin_until_approval(&mut c, &mut d, 3, 5000);
+    (aid3, token3) := a3 ?? (u8[], u8[]);
+    hok := approve(&mut c, &sid, &aid3, &token3);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &hok, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "cua host: exact HMAC token accepted");
+    hres := d.tool_result(&aid3);
+    check(t, hres.is_some() && (host_calls(&hlog, "click") == 2), "cua host: approved click executed once through the helper");
+    hstale := d.request_tool(si, b"computer_use", b"{\"op\":\"click\",\"display\":\"desktop\",\"window_id\":\"w1:1\",\"element_id\":\"e2\",\"observation_id\":\"obs1\"}");
+    check(t, !hstale.ok && contains(hstale.content.bytes(), b"stale observation_id") && (host_calls(&hlog, "click") == 2), f"cua host: a stale observation fails closed ({hstale.content})");
+    hpw := d.request_tool(si, b"computer_use", b"{\"op\":\"set_value\",\"display\":\"desktop\",\"window_id\":\"w1:1\",\"element_id\":\"e3\",\"observation_id\":\"obs3\",\"text\":\"hunter2\"}");
+    check(t, !hpw.ok && contains(hpw.content.bytes(), b"must be done by the human") && (host_calls(&hlog, "set_value") == 0), f"cua host: password entry is refused to the human ({hpw.content})");
     c.free();
     d.shutdown();
     disp.close(2000);

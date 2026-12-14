@@ -22,6 +22,7 @@ use ffi_media;
 use ffi_sys;
 use fs;
 use json;
+use net_http;
 use process;
 use time;
 use tool_registry;
@@ -40,6 +41,8 @@ const MAX_RESPONSE: u64 = 8388608;
 pub const MAX_SCREENSHOT_PNG: u64 = 4194304;
 // Private-display ops get the 45 s deadline (contract §6.1).
 const PRIVATE_TIMEOUT_MS: u64 = 45000;
+// Host-desktop helper requests share the same 45 s deadline (contract §6.1).
+const HOST_TIMEOUT_MS: u64 = 45000;
 const MAX_TEXT_CHARS: u64 = 16384;
 const MAX_KEYS_LEN: u64 = 64;
 const MIN_HOLD_MS: u64 = 20;
@@ -759,6 +762,114 @@ fn discover_display_bin() -> string? {
     None
 }
 
+// BORG_CUA_BIN, then a `borg-cua-linux` next to this executable, then PATH.
+fn discover_host_bin() -> string? {
+    if let Some(p) = process::var("BORG_CUA_BIN") {
+        if is_executable(&p) {
+            return Some(p.text());
+        }
+    }
+    exe_dir := dirname(&process::executable());
+    sibling := f"{exe_dir.text()}/borg-cua-linux";
+    if is_executable(sibling.bytes()) {
+        return Some(sibling);
+    }
+    if let Some(paths) = process::var("PATH") {
+        for dir in paths.split_byte(':') {
+            if dir.len() == 0 {
+                continue;
+            }
+            cand := f"{dir.text()}/borg-cua-linux";
+            if is_executable(cand.bytes()) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+// The long-lived `borg-cua-linux` helper process for host-desktop computer use. Its NDJSON
+// protocol (stdin request line, stdout response line) is native/borg_cua_helpers/cua_helper.c;
+// responses are capped at 8 MiB like the private display's.
+struct HostCua {
+    proc: ffi_sys::BorgProc,
+    pending: u8[],
+    running: bool
+}
+
+fn start_host_with(bin_override: &[u8]) -> CuaError!HostCua {
+    mut bin := if bin_override.len() > 0 {
+        bin_override.text()
+    } else {
+        match discover_host_bin() {
+            Some(b) => b,
+            None => {
+                return CuaError::Spawn("borg-cua-linux not found (set BORG_CUA_BIN)".to_string());
+            }
+        }
+    };
+    if !is_executable(bin.bytes()) {
+        return CuaError::Spawn(f"{bin}: not executable".to_string());
+    }
+    spec := SpawnSpec {
+        argv: string[bin],
+        env: string[],
+        cwd: "".to_string(),
+        stdin_pipe: true,
+        stdout_pipe: true,
+        die_with_parent: true,
+    };
+    proc := spawn_process(&spec)?;
+    HostCua { proc, pending: u8[], running: true }
+}
+
+impl HostCua {
+    fn is_running(&mut self) -> bool {
+        if !self.running {
+            return false;
+        }
+        mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+        rc := unsafe { ffi_sys::borg_proc_try_wait(self.proc.id, &mut status) };
+        (rc == 0) && (status.state == ffi_sys::BORG_PROC_RUNNING)
+    }
+
+    fn call(&mut self, request: &json::Value) -> CuaError!json::Value {
+        line := encode_request(request)?;
+        deadline := now_ms() + HOST_TIMEOUT_MS;
+        write_all(self.proc.stdin_fd, &line, deadline, false)?;
+        resp_line := read_line(
+            self.proc.stdout_fd,
+            &mut self.pending,
+            MAX_RESPONSE,
+            deadline,
+            false,
+            "desktop computer-use response"
+        )?;
+        resp := match json::parse(&resp_line) {
+            e: json::Error => {
+                return CuaError::Protocol("desktop helper returned invalid JSON".to_string());
+            },
+            v: json::Value => v
+        };
+        if !arg_bool(&resp, "ok") {
+            return CuaError::Remote(
+                arg_str(&resp, "error") ?? "desktop helper request failed".to_string()
+            );
+        }
+        let Some(result) = resp.get("result") else {
+            return CuaError::Protocol("desktop helper response has no result".to_string());
+        };
+        clone_json(result)
+    }
+
+    fn close(&mut self) {
+        if self.running {
+            self.running = false;
+            terminate_process(&self.proc, 3000);
+        }
+    }
+}
+
 fn hex_id() -> string {
     mut raw := u8[0; 8];
     unsafe {
@@ -931,6 +1042,9 @@ pub struct CallCtx {
     pub call_id: string,
     pub element_name: string,
     pub element_role: string,
+    // Host-desktop target facts the daemon resolved before gating (host ops only).
+    pub resolvable: bool,
+    pub keys: string,
     pub confirmation: Confirmation?
 }
 
@@ -939,6 +1053,8 @@ pub fn call_ctx(call_id: &[u8]) -> CallCtx {
         call_id: call_id.text(),
         element_name: "".to_string(),
         element_role: "".to_string(),
+        resolvable: true,
+        keys: "".to_string(),
         confirmation: None,
     }
 }
@@ -1017,6 +1133,94 @@ pub struct CuaOutcome {
     pub png: u8[]
 }
 
+// The hash a human approves for `op` with `args` under `call_id` for `session_id`.
+pub fn action_hash_for(
+    session_id: &[u8],
+    call_id: &[u8],
+    op: &[u8],
+    args: &json::Value
+) -> CuaError![32]u8 {
+    canon := canonical_args(args)?;
+    match tool_registry::action_hash(session_id, call_id, op, &canon) {
+        e: tool_registry::ConfirmError => {
+            return CuaError::Invalid(e.show());
+        },
+        h: [32]u8 => {
+            return h;
+        }
+    }
+}
+
+// Refuses a gated op unless its confirmation verifies for exactly this action, then spends it.
+// Returns the consumed confirmation's nonce for the journal.
+fn authorize_action(
+    verifier: &mut tool_registry::ConfirmationVerifier,
+    session_id: &[u8],
+    ctx: &CallCtx,
+    op: &[u8],
+    args: &json::Value,
+    target: &tool_registry::CuaTarget
+) -> CuaError!(bool, [16]u8) {
+    gate := effective_gate(target);
+    match gate {
+        .Free => {
+            return (false, [0u8; 16]);
+        },
+        .HumanOnly => {
+            return CuaError::Refused("password entry requires a human".to_string());
+        },
+        .RequiresToken => {}
+    }
+    let Some(conf) = &ctx.confirmation else {
+        return CuaError::Refused(
+            f"`{op.text()}` on `{target.element_name}` is consequential and requires human confirmation"
+        );
+    };
+    hash := action_hash_for(session_id, ctx.call_id.bytes(), op, args)?;
+    now := wall_ms();
+    if conf.approved_ms > now {
+        return CuaError::Refused("confirmation is dated in the future".to_string());
+    }
+    mut nonce: [16]u8 = [0u8; 16];
+    mut raw := u8[0; 16];
+    unsafe {
+        ffi_sys::borg_csprng(&mut raw);
+    }
+    for i in 16 {
+        nonce[i] = raw[i];
+    }
+    mut token_ok := false;
+    mut consumed: [16]u8 = [0u8; 16];
+    mut why := "".to_string();
+    match tool_registry::verify_human_approval(
+        verifier,
+        &hash,
+        &conf.mac,
+        nonce,
+        conf.approved_ms,
+        conf.ttl_ms
+    ) {
+        e: tool_registry::ConfirmError => {
+            why = e.show();
+        },
+        tok: tool_registry::HumanConfirmationToken => {
+            match tool_registry::consume_confirmation(tok, &hash, now) {
+                e: tool_registry::ConfirmError => {
+                    why = e.show();
+                },
+                n: [16]u8 => {
+                    consumed = n;
+                    token_ok = true;
+                }
+            }
+        }
+    }
+    if !token_ok {
+        return CuaError::Refused(why);
+    }
+    (true, consumed)
+}
+
 pub struct CuaClient {
     conn: ControlConn,
     session_id: string,
@@ -1082,15 +1286,7 @@ fn operations() -> json::Value {
 impl CuaClient {
     // The hash a human approves for `op` with `args` under `call_id` (tool_registry::action_hash).
     pub fn action_hash(&self, call_id: &[u8], op: &[u8], args: &json::Value) -> CuaError![32]u8 {
-        canon := canonical_args(args)?;
-        match tool_registry::action_hash(self.session_id.bytes(), call_id, op, &canon) {
-            e: tool_registry::ConfirmError => {
-                return CuaError::Invalid(e.show());
-            },
-            h: [32]u8 => {
-                return h;
-            }
-        }
+        action_hash_for(self.session_id.bytes(), call_id, op, args)
     }
 
     // Refuses a gated op unless its confirmation verifies for exactly this action, then spends it.
@@ -1101,63 +1297,25 @@ impl CuaClient {
         args: &json::Value,
         target: &tool_registry::CuaTarget
     ) -> CuaError!() {
-        gate := effective_gate(target);
-        match gate {
-            .Free => {
-                return ();
-            },
-            .HumanOnly => {
-                return CuaError::Refused("password entry requires a human".to_string());
-            },
-            .RequiresToken => {}
-        }
-        let Some(conf) = &ctx.confirmation else {
-            return CuaError::Refused(
-                f"`{op.text()}` on `{target.element_name}` is consequential and requires human confirmation"
-            );
-        };
-        hash := self.action_hash(ctx.call_id.bytes(), op, args)?;
-        now := wall_ms();
-        if conf.approved_ms > now {
-            return CuaError::Refused("confirmation is dated in the future".to_string());
-        }
-        mut nonce: [16]u8 = [0u8; 16];
-        mut raw := u8[0; 16];
-        unsafe {
-            ffi_sys::borg_csprng(&mut raw);
-        }
-        for i in 16 {
-            nonce[i] = raw[i];
-        }
-        mut token_ok := false;
-        mut why := "".to_string();
-        match tool_registry::verify_human_approval(
+        match authorize_action(
             &mut self.verifier,
-            &hash,
-            &conf.mac,
-            nonce,
-            conf.approved_ms,
-            conf.ttl_ms
+            self.session_id.bytes(),
+            ctx,
+            op,
+            args,
+            target
         ) {
-            e: tool_registry::ConfirmError => {
-                why = e.show();
+            e: CuaError => {
+                return e;
             },
-            tok: tool_registry::HumanConfirmationToken => {
-                match tool_registry::consume_confirmation(tok, &hash, now) {
-                    e: tool_registry::ConfirmError => {
-                        why = e.show();
-                    },
-                    n: [16]u8 => {
-                        self.last_confirmation_nonce = n;
-                        token_ok = true;
-                    }
+            ok: (bool, [16]u8) => {
+                (consumed, n) := ok;
+                if consumed {
+                    self.last_confirmation_nonce = n;
                 }
+                return ();
             }
         }
-        if !token_ok {
-            return CuaError::Refused(why);
-        }
-        return ();
     }
 
     fn wire(&mut self, request: json::Member[]) -> CuaError!json::Value {
@@ -1799,6 +1957,140 @@ impl CuaClient {
         }
         self.apps = LaunchedApp[];
         self.conn.close();
+    }
+}
+
+// ---------- host desktop (borg-cua-linux) ----------
+
+// Splits the helper's `borg_attachments: [{media_type, data_base64}]` out of a result: the
+// returned JSON never carries base64 pixels (borgd stores the PNG as a blob instead).
+fn take_attachments(result: &json::Value) -> CuaError!(json::Value, u8[]) {
+    let Some(members) = result.as_object() else {
+        return (clone_json(result), u8[]);
+    };
+    mut out := json::Member[];
+    mut png := u8[];
+    for m in members {
+        if m.key == "borg_attachments" {
+            if let Some(items) = m.value.as_array() {
+                if items.len() > 0 {
+                    if let Some(b64) = items[0].get("data_base64") {
+                        if let Some(text) = b64.as_str() {
+                            let Some(decoded) = net_http::base64_decode(text.bytes()) else {
+                                return CuaError::Protocol(
+                                    "screenshot attachment is not valid base64".to_string()
+                                );
+                            };
+                            png = decoded;
+                        }
+                    }
+                }
+            }
+        } else {
+            out.push(json::Member { key: m.key.text(), value: clone_json(&m.value) });
+        }
+    }
+    (json::Value::Object(out), png)
+}
+
+// The host desktop helper (`borg-cua-linux`) and its confirmation verifier, the desktop
+// counterpart of CuaClient. Every request goes over the helper's NDJSON stdin/stdout pipe; the
+// helper owns AT-SPI/uinput input and captures the user's desktop only when asked.
+pub struct HostCuaClient {
+    host: HostCua,
+    session_id: string,
+    verifier: tool_registry::ConfirmationVerifier,
+    // Nonce of the last consumed confirmation, for the journal.
+    pub last_confirmation_nonce: [16]u8
+}
+
+// `bin` overrides discovery when non-empty (the daemon passes its configured helper path).
+pub fn host_attach(
+    bin: &[u8],
+    session_id: &[u8],
+    verifier: tool_registry::ConfirmationVerifier
+) -> CuaError!HostCuaClient {
+    if session_id.len() == 0 {
+        return CuaError::Invalid("session id is required".to_string());
+    }
+    host := start_host_with(bin)?;
+    HostCuaClient {
+        host,
+        session_id: session_id.text(),
+        verifier,
+        last_confirmation_nonce: [0u8; 16]
+    }
+}
+
+impl HostCuaClient {
+    pub fn alive(&mut self) -> bool {
+        self.host.is_running()
+    }
+
+    pub fn close(&mut self) {
+        self.host.close();
+    }
+
+    // Sends `request` to the helper without gating (daemon-side target resolution probes).
+    pub fn call_raw(&mut self, request: &json::Value) -> CuaError!json::Value {
+        self.host.call(request)
+    }
+
+    // Runs one host-desktop op. `ctx` carries the daemon's resolved target facts (element
+    // name/role for click/set_value/type_text/key, keys for `key`, resolvability for coordinate
+    // pointer_click) so gating here matches the gate the daemon already applied.
+    pub fn execute(
+        &mut self,
+        ctx: &CallCtx,
+        op: &[u8],
+        args: &json::Value
+    ) -> CuaError!CuaOutcome {
+        match op {
+            "capabilities"
+                | "list_windows"
+                | "observe"
+                | "screenshot"
+                | "click"
+                | "set_value"
+                | "type_text"
+                | "key"
+                | "pointer_click"
+                | "scroll"
+                | "drag"
+                | "pointer_move" => {}
+            _ => {
+                return CuaError::Invalid(f"unsupported desktop op {op.text()}");
+            }
+        }
+        target := tool_registry::CuaTarget {
+            op: op.text(),
+            private_display: false,
+            resolvable: ctx.resolvable,
+            element_name: ctx.element_name.text(),
+            element_role: ctx.element_role.text(),
+            keys: ctx.keys.text()
+        };
+        match authorize_action(
+            &mut self.verifier,
+            self.session_id.bytes(),
+            ctx,
+            op,
+            args,
+            &target
+        ) {
+            e: CuaError => {
+                return e;
+            },
+            ok: (bool, [16]u8) => {
+                (consumed, n) := ok;
+                if consumed {
+                    self.last_confirmation_nonce = n;
+                }
+            }
+        }
+        result := self.host.call(args)?;
+        (stripped, png) := take_attachments(&result)?;
+        CuaOutcome { result: stripped, png }
     }
 }
 

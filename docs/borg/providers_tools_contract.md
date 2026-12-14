@@ -461,12 +461,17 @@ Tool output (borgd `web_search`): `{backend, query, results:[{title,url,snippet,
 | Client | `tool_cua::CuaClient` in borgd: one owner connection to the display's control socket (§6.4), request ≤ 256 KiB, response ≤ 8 MiB, 45 s deadline per request |
 | Display | borgd `--cua-socket PATH` attaches to a running display; otherwise borgd starts `borg-display` on first use (binary: `BORG_DISPLAY_BIN` → `borg-display` next to the executable → `borg_cua_probe`, which also searches `PATH`) |
 | Private display | `borg-display` headless Smithay Wayland compositor (`crates/borg-display`); owner control socket NDJSON |
+| Host desktop | `display: "desktop"` spawns `borg-cua-linux` (`tool_cua::HostCuaClient`; binary: `borgd` `cua_bin` → `BORG_CUA_BIN` → `borg-cua-linux` next to the executable → `PATH`), one NDJSON stdin/stdout pipe per daemon, 45 s deadline per request, responses ≤ 8 MiB |
 
-`computer_use` drives only the private display; borgd has no desktop (AT-SPI/uinput) path.
+`computer_use` defaults to the isolated private display (`display: "private"`); `display: "desktop"` drives
+the user's real desktop through the AT-SPI/uinput helper (the native `observe`/`click`/`set_value`/`screenshot`/
+input ops below). Subagents (any session with a parent, and scouts) are refused `display: "desktop"` at the gate.
 
 ### 6.2 Operations (exact)
 
-`op` ∈ `capabilities, health, list_windows, launch, screenshot, pointer_move, pointer_click, scroll, drag, key, type_text, clipboard_get, clipboard_set, close_window` (`tool_cua::CuaClient::execute`); anything else ⇒ `unsupported op`.
+Private display: `op` ∈ `capabilities, health, list_windows, launch, screenshot, pointer_move, pointer_click, scroll, drag, key, type_text, clipboard_get, clipboard_set, close_window` (`tool_cua::CuaClient::execute`); anything else ⇒ `unsupported op`.
+
+Host desktop (`display: "desktop"`): `op` ∈ `capabilities, list_windows, observe, screenshot, click, set_value, type_text, key, pointer_click, scroll, drag, pointer_move` (`tool_cua::HostCuaClient::execute`; args and results are the helper's, documented in `docs/computer-use.md`; screenshots return their PNG as a borgd blob, never inline base64).
 
 | Op | Arguments | Semantics |
 |---|---|---|
@@ -490,7 +495,14 @@ Common: coordinates are display pixels, or relative to `window_id` when given; p
 
 ### 6.3 Accessibility tree and diff format (Linux)
 
-Not implemented in borgd: there is no `observe` op, element tree or observation diff; CUA targets are windows (§6.5).
+Private display: no `observe` op, element tree or observation diff; CUA targets are windows (§6.5).
+
+Host desktop: `observe {window_id, max_nodes?, since?, screenshot?}` returns the helper's element tree
+`{window_id, observation_id, truncated, coordinate_space, nodes|changed+removed, ...}`. borgd caches the
+latest observation per window (`HostObservation`) to resolve consequential targets: element actions use the
+observed element's name/role, `type_text`/`key` the focused element or window title, coordinates the window
+under the point (compositor geometry when reported, else the active window). A missing or stale
+`observation_id`/`element_id` is refused before the helper is called.
 
 ### 6.4 Private display `pd:` protocol (`borg-display`)
 
@@ -548,6 +560,12 @@ Classification table (**T** = requires the token; "name" = consequential word li
 | `drag` | window under the drop point matches | **T** |
 | `type_text` | focused window matches | **T** |
 | `key` | `ctrl/cmd+enter` or `ctrl/cmd+return` always; `enter`/`return`/`space`/`ctrl/cmd+s` while the focused window matches | **T** |
+| Host desktop (`display: "desktop"`): `click`, `set_value` | observed element's name/role (password text = human only) | **T**; `set_value` on a password field is refused to the model |
+| Host desktop: `pointer_click` | observed element (when element_id/observation_id given) or window under the point | **T** when named or unresolvable |
+| Host desktop: `drag` | window under the drop point | **T** when the name matches |
+| Host desktop: `type_text` | focused element/window | **T** when named or a password field |
+| Host desktop: `key` | focused element/window + chord | **T** for `ctrl/cmd+enter` or `ctrl/cmd+return`, or submit/save keys on a named target |
+| Host desktop: ungated ops | `capabilities`, `list_windows`, `observe`, `screenshot`, `scroll`, `pointer_move` | no; allowed with Full Access or by approval (classed like `exec`), never silently in Auto |
 | Non-CUA tools whose name matches, and `ConsequentialDesktop`/`ExternalSideEffect` effects | — | **T** via the same token type |
 
 ---
