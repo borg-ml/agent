@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.27.0)
 
+- Gemini/ACP reasoning rows now time only the reasoning itself: a thinking block's
+  duration ends at its last reasoning chunk instead of when the following answer
+  or tool-call card arrives, so the printed seconds no longer include silent time
+  spent producing the next action. The expanded actions scrollbox keeps a fixed
+  frame height while scrolling (its bottom "↓ more" row is reserved even at the
+  tail), and hovering the first action under a run header no longer highlights the
+  run header above it.
+
 - `computer_use` can drive the user's real desktop again with `display: "desktop"` through the
   `borg-cua-linux` helper (AT-SPI element tree with observation diffs, screenshots, semantic and
   coordinate input), alongside the isolated private display: element actions target

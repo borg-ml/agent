@@ -1950,7 +1950,8 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     hspans.push(span(&count, sty(tui_term::WHITE, tui_term::ATTR_BOLD)));
     hspans.push(span(&summary, tui_term::fg(tui_term::DARK_GRAY)));
     mut head := line_of(hspans);
-    mut hm := text_meta(a, &head);
+    // The header belongs to the run, not to its first action, so entry hover never lifts it.
+    mut hm := text_meta(NO_INDEX, &head);
     hm.content_start = 2;
     add_elapsed_tail(&mut head, &elapsed_between(started, ended, opts.now_ms), w, &mut hm);
     if running && opts.animate {
@@ -1976,10 +1977,18 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
         o.push(l, m);
     }
     content_end := o.lines.len();
-    if expanded && (offset + viewport < total) {
-        l := line_of(tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY)), span("↓ more", tui_term::fg(tui_term::DARK_GRAY))]);
-        m := text_meta(NO_INDEX, &l);
-        o.push(l, m);
+    // Keep the viewport frame height fixed while scrolling: a scrollable run always reserves its
+    // bottom row, showing "↓ more" when rows remain below and a blank gutter at the tail.
+    if expanded && (total > viewport) {
+        if offset + viewport < total {
+            l := line_of(tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY)), span("↓ more", tui_term::fg(tui_term::DARK_GRAY))]);
+            m := text_meta(NO_INDEX, &l);
+            o.push(l, m);
+        } else {
+            l := line_of(tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))]);
+            m := text_meta(NO_INDEX, &l);
+            o.push(l, m);
+        }
     }
     mut visible_tools := RowRange[];
     for tr in &tool_rows {

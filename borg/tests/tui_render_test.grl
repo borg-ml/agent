@@ -329,6 +329,7 @@ fn accordion(st: &mut Stats) {
     e3 := tui_render::render_transcript(&entries, &opts);
     r3 := &e3.runs[0];
     check(st, "following keeps the tail in view", (r3.offset == r3.total_rows - 6) && has(&e3.lines[r3.content_end - 1].plain(), "› Ran        just test"));
+    check(st, "the action scrollbox keeps one frame height while scrolling", (e3.lines.len() == e1.lines.len()) && (e3.lines[r3.content_end].plain() == "  │ "));
     opts.viewport_h = 100;
     e4 := tui_render::render_transcript(&entries, &opts);
     opts.viewport_h = 1;

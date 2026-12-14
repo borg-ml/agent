@@ -456,6 +456,13 @@ fn runs_and_cards(st: &mut Stats) {
         frame(&mut long, 1005 + k);
     }
     check(st, "the run scrolls to its top", find_row(&long, "▾ Read (14)").is_some() && find_row(&long, "file0.rs").is_some() && (long.model.rendered.runs[0].offset == 0));
+    // The run header keeps its own identity: hovering the first action below it lifts only that
+    // action, never the header row above it.
+    r_hdr := find_row(&long, "14 actions") ?? 0;
+    r_first := find_row(&long, "file0.rs") ?? 0;
+    hover(&mut long, 10, r_first);
+    frame(&mut long, 1012);
+    check(st, "hovering the first action under the run header never lifts the header", (cell_at(&long, 40, r_hdr).bg != tui_term::MESSAGE_HOVER_BG) && (cell_at(&long, 40, r_first).bg == tui_term::MESSAGE_HOVER_BG));
     long.wheel.cancel();
     for k in 10 {
         r0 := long.model.rendered.runs[0].content_start;

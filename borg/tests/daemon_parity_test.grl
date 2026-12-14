@@ -227,11 +227,12 @@ struct Journal {
     thinking: string,
     collapsed: bool,
     timed: bool,
+    duration_ms: u64,
     text: string
 }
 
 fn journal(d: &rt_daemon::Daemon, raw: &[u8]) -> Journal {
-    mut j := Journal { thinking: "".to_string(), collapsed: false, timed: false, text: "".to_string() };
+    mut j := Journal { thinking: "".to_string(), collapsed: false, timed: false, duration_ms: 0, text: "".to_string() };
     u := borg_types::Uuid::from_slice(raw) ?? return j;
     sid := borg_types::SessionId { uuid: u };
     rows := rt_durable::restore_blocks(&d.store, &sid) ?? rt_durable::JournalBlock[];
@@ -240,7 +241,7 @@ fn journal(d: &rt_daemon::Daemon, raw: &[u8]) -> Journal {
             .Thinking(tb) => {
                 j.thinking = tb.text.bytes().text();
                 j.collapsed = tb.collapsed;
-                j.timed = match &tb.duration_ms { Some(x) => true, None => false };
+                j.timed = match &tb.duration_ms { Some(x) => { j.duration_ms = x.u64(); true }, None => false };
             },
             .Markdown(m) => {
                 j.text.append(&m.text);
@@ -1629,6 +1630,53 @@ fn test_restart_cancelled_bg_work_notes(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+const ACP_TIMING_PY: string = "import json, sys, time
+sid = 'acp-timing-1'
+def send(o):
+    sys.stdout.write(json.dumps(o) + '\\n')
+    sys.stdout.flush()
+def upd(u):
+    send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': u}})
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    m = json.loads(raw)
+    mid = m.get('id')
+    meth = m.get('method', '')
+    if meth == 'initialize':
+        send({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'promptCapabilities': {}, '_meta': {'antigravity': {'systemPrompt': {'append': True}}}}}})
+    elif meth == 'session/new':
+        send({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid}})
+    elif meth == 'session/prompt':
+        upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'Thinking first. '}})
+        time.sleep(0.2)
+        upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'Settled.'}})
+        time.sleep(0.5)
+        upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Done.'}})
+        send({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})
+";
+
+// An ACP agent streams its thoughts, then spends time producing the following answer; the
+// reasoning duration must end with the last thought chunk, not when the answer arrives.
+fn test_acp_thinking_duration(t: &mut Tally, mock: &str) {
+    root := tmp_root("acp-think");
+    write_text(&f"{root}/acp_timing.py", ACP_TIMING_PY);
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "gemini".to_string();
+    cfg.model = "gemini-4-neon".to_string();
+    cfg.acp_cmd = f"python3 {root}/acp_timing.py";
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    raw := rt_daemon::new_uuid();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"acp-think", b"gemini", b"gemini-4-neon").expect("create_session succeeds");
+    d.submit_prompt(si, b"hello acp", false);
+    check(t, spin_idle(&mut d, si, 10000), "acp timing: turn completed");
+    j := journal(&d, &raw);
+    check(t, (j.thinking == "Thinking first. Settled.") && j.timed && (j.duration_ms >= 80) && (j.duration_ms < 450), f"acp timing: reasoning duration ends with the last thought, not the following output ({j.duration_ms} ms, {j.thinking})");
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1652,6 +1700,7 @@ fn main() -> u64 {
     test_background_compaction(&mut t, &mock);
     test_usage_limit_auto_resume(&mut t, &mock);
     test_restart_cancelled_bg_work_notes(&mut t, &mock);
+    test_acp_thinking_duration(&mut t, &mock);
     mc.close(2000);
     rm_rf(scratch.bytes());
     println(f"daemon_parity_test: {t.passed} passed, {t.failed} failed");

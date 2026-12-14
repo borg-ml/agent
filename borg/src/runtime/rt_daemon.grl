@@ -1604,9 +1604,11 @@ struct Turn {
     persistent_deadline_ms: u64,
     persistent_renewed_ms: u64,
     persistent_briefed: bool,
-    // The live Thinking block of the step (0 = none) and when it opened.
+    // The live Thinking block of the step (0 = none), when it opened, and when reasoning last
+    // produced output or its block explicitly finished.
     thinking_block: u64,
     thinking_ms: u64,
+    thinking_last_ms: u64,
     // Non-preemptive steers (subagent/team/peer messages) queued until the active step ends.
     pending_steers: QueuedPrompt[],
     // Active foreground non-blocking shell (`Phase::Exec`) or python cell (`Phase::Python`).
@@ -1696,6 +1698,7 @@ fn idle_turn() -> Turn {
         persistent_briefed: false,
         thinking_block: 0,
         thinking_ms: 0,
+        thinking_last_ms: 0,
         pending_steers: QueuedPrompt[],
         running_shell: BgShell[],
         running_cell: BgCell[],
@@ -9410,20 +9413,25 @@ impl Daemon {
                 }
                 self.sessions[si].turn.thinking.append(&t);
                 turn := self.sessions[si].turn.id;
+                now := mono_ms();
                 if self.sessions[si].turn.thinking_block == 0 {
                     id := self.block_open(si, turn, Block::Thinking(borg_types::ThinkingBlock { text: t.bytes().text(), collapsed: false, duration_ms: None }));
                     self.sessions[si].turn.thinking_block = id;
-                    self.sessions[si].turn.thinking_ms = mono_ms();
+                    self.sessions[si].turn.thinking_ms = now;
                 } else {
                     id := self.sessions[si].turn.thinking_block;
                     self.block_append(si, id, t.bytes());
                 }
+                self.sessions[si].turn.thinking_last_ms = now;
                 self.maybe_trigger_acp_steer_after_tool(si);
             },
             .ThinkingSignature(s) => {
                 self.sessions[si].turn.signature.append(&s);
             },
             .ThinkingBlockDone(tb) => {
+                if self.sessions[si].turn.thinking_block != 0 {
+                    self.sessions[si].turn.thinking_last_ms = mono_ms();
+                }
                 if tb.narration {
                     self.show_narration(si, tb.text.bytes());
                 }
@@ -9536,6 +9544,7 @@ impl Daemon {
         }
         if in_place {
             self.sessions[si].turn.thinking_block = 0;
+            self.sessions[si].turn.thinking_last_ms = 0;
             self.block_replace(si, id, message);
             self.block_commit(si, id);
         } else {
@@ -9556,6 +9565,8 @@ impl Daemon {
             return;
         }
         self.sessions[si].turn.thinking_block = 0;
+        mut end := self.sessions[si].turn.thinking_last_ms;
+        self.sessions[si].turn.thinking_last_ms = 0;
         bi := self.live_index(si, id) ?? return;
         mut text := "".to_string();
         match &self.sessions[si].blocks[bi].block {
@@ -9564,7 +9575,10 @@ impl Daemon {
             },
             _ => {}
         }
-        dur := (mono_ms() - self.sessions[si].turn.thinking_ms).min(u32::MAX.u64()).u32();
+        if end < self.sessions[si].turn.thinking_ms {
+            end = mono_ms();
+        }
+        dur := (end - self.sessions[si].turn.thinking_ms).min(u32::MAX.u64()).u32();
         self.block_replace(si, id, Block::Thinking(borg_types::ThinkingBlock { text, collapsed: true, duration_ms: Some(dur) }));
         self.block_commit(si, id);
     }
