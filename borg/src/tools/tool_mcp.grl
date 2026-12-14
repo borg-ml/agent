@@ -12,14 +12,25 @@ use json;
 use strings;
 use process;
 use hash;
+use env;
+use fs;
 use ffi_sys;
+use net_http;
 use borg_config;
+use prov_types;
+use prov_auth;
+use prov_router;
+use prov_login;
 use tool_builtins;
 use rt_context;
 
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS: u64 = 120000;
 const PROBE_TIMEOUT_MS: u64 = 5000;
+const HTTP_CONNECT_TIMEOUT_MS: u64 = 10000;
+const HTTP_DELETE_TIMEOUT_MS: u64 = 2000;
+const HTTP_OAUTH_REFRESH_SKEW_MS: u64 = 60000;
+const HTTP_OAUTH_LOGIN_TIMEOUT_MS: u64 = 600000;
 pub const STARTUP_FAILURE_COOLDOWN_MS: u64 = 120000;
 const MAX_TOOL_PAGES: u64 = 100;
 const STDERR_TAIL_LINES: u64 = 10;
@@ -27,6 +38,7 @@ const STDERR_TAIL_BYTES: u64 = 2048;
 const ERROR_TEXT_BYTES: u64 = 4096;
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const CURRENT_PROTOCOL_VERSION: string = "2026-07-28";
+const HTTP_PROTOCOL_VERSION: string = "2025-06-18";
 const LEGACY_PROTOCOL_VERSION: string = "2024-11-05";
 const MAX_REMEMBERED_FAILURES: u64 = 64;
 const STDERR_LINE_BYTES: u64 = 4096;
@@ -38,16 +50,32 @@ pub enum McpFault: u8 {
     Failed = 0,
     Timeout = 1,
     Cancelled = 2,
-    Closed = 3
+    Closed = 3,
+    AuthRequired = 4
 }
 
 pub struct McpError {
     pub fault: McpFault,
-    pub message: string
+    pub message: string,
+    pub www_resource_metadata: string,
+    pub www_scope: string
+}
+
+fn make_err(fault: McpFault, message: &[u8]) -> McpError {
+    McpError { fault, message: message.text(), www_resource_metadata: "".to_string(), www_scope: "".to_string() }
 }
 
 fn failed(message: &[u8]) -> McpError {
-    McpError { fault: McpFault::Failed, message: message.text() }
+    make_err(McpFault::Failed, message)
+}
+
+fn auth_required_err(message: &[u8], resource_metadata: &[u8], scope: &[u8]) -> McpError {
+    McpError {
+        fault: McpFault::AuthRequired,
+        message: message.text(),
+        www_resource_metadata: resource_metadata.text(),
+        www_scope: scope.text(),
+    }
 }
 
 // ---------- small helpers ----------
@@ -117,14 +145,33 @@ fn truncate_text(s: &[u8], max: u64) -> string {
 // `env` may set BORG_MCP_PROTOCOL = "auto" | "legacy".
 pub struct McpServerSpec {
     pub name: string,
+    // "stdio" (or "") or "http" (Streamable HTTP).
+    pub transport: string,
     pub enabled: bool,
     pub command: string,
     pub args: string[],
     pub env_keys: string[],
     pub env_vals: string[],
+    pub url: string,
+    pub header_keys: string[],
+    pub header_vals: string[],
+    pub timeout_ms: u64,
     pub allowed_tools: string[],
+    pub bearer_token_env: string,
+    pub oauth_enabled: bool,
+    pub oauth_client_id: string,
+    pub oauth_client_secret_env: string,
+    pub oauth_authorization_url: string,
+    pub oauth_token_url: string,
+    pub oauth_registration_url: string,
+    pub oauth_scopes: string[],
+    pub oauth_redirect_uri: string,
     // Why the entry is malformed; such a server reports this as its startup failure.
     pub config_error: string
+}
+
+pub fn is_http_spec(spec: &McpServerSpec) -> bool {
+    spec.transport == "http"
 }
 
 fn env_value(spec: &McpServerSpec, key: &[u8]) -> string? {
@@ -136,10 +183,12 @@ fn env_value(spec: &McpServerSpec, key: &[u8]) -> string? {
     None
 }
 
-// A launch-spec fingerprint: a changed command, argument or environment retries immediately.
+// A launch-spec fingerprint: a changed command, URL, headers, auth settings or env retries at once.
 fn spec_key(spec: &McpServerSpec) -> u64 {
     mut data := u8[];
     data.append(spec.name.bytes());
+    data.push(0);
+    data.append(spec.transport.bytes());
     data.push(0);
     data.append(spec.command.bytes());
     for a in &spec.args {
@@ -152,6 +201,34 @@ fn spec_key(spec: &McpServerSpec) -> u64 {
         data.push('=');
         data.append(spec.env_vals[i].bytes());
     }
+    data.push(3);
+    data.append(spec.url.bytes());
+    for i, k in &spec.header_keys {
+        data.push(4);
+        data.append(k.bytes());
+        data.push(':');
+        data.append(spec.header_vals[i].bytes());
+    }
+    data.push(5);
+    data.append(f"{spec.timeout_ms}".bytes());
+    data.push(6);
+    data.append(spec.bearer_token_env.bytes());
+    data.push(if spec.oauth_enabled { 1 } else { 0 });
+    data.append(spec.oauth_client_id.bytes());
+    data.push(7);
+    data.append(spec.oauth_client_secret_env.bytes());
+    data.push(8);
+    data.append(spec.oauth_authorization_url.bytes());
+    data.push(9);
+    data.append(spec.oauth_token_url.bytes());
+    data.push(10);
+    data.append(spec.oauth_registration_url.bytes());
+    for sc in &spec.oauth_scopes {
+        data.push(11);
+        data.append(sc.bytes());
+    }
+    data.push(12);
+    data.append(spec.oauth_redirect_uri.bytes());
     hash::fnv1a64(&data)
 }
 
@@ -567,7 +644,825 @@ impl McpProtocol {
     }
 }
 
-// ---------- stdio child ----------
+
+// ---------- HTTP MCP OAuth secret store, discovery & PKCE ----------
+
+pub struct McpOAuthToken {
+    pub url: string,
+    pub access_token: string,
+    pub refresh_token: string,
+    pub token_type: string,
+    pub expires_at_ms: u64,
+    pub scope: string,
+    pub client_id: string,
+    pub client_secret: string,
+    pub token_url: string,
+    pub authorization_url: string,
+    pub resource: string
+}
+
+fn mcp_oauth_store_path(borg_home: &[u8]) -> string {
+    f"{borg_home.text()}/mcp-oauth.json"
+}
+
+fn mcp_oauth_lock_path(borg_home: &[u8]) -> string {
+    f"{borg_home.text()}/mcp-oauth.lock"
+}
+
+fn get_u64(v: &json::Value, key: &[u8]) -> u64 {
+    if let Some(f) = v.get(key) {
+        if let Some(n) = f.as_i64() {
+            if n > 0 {
+                return n.u64();
+            }
+        }
+        if let Some(d) = f.as_f64() {
+            if d > 0.0 {
+                return d.u64();
+            }
+        }
+    }
+    0
+}
+
+fn token_to_json(t: &McpOAuthToken) -> json::Value {
+    mut ms := json::Member[
+        jm("url", jstr(t.url.bytes())),
+        jm("access_token", jstr(t.access_token.bytes())),
+        jm("token_type", jstr(t.token_type.bytes())),
+        jm("expires_at_ms", json::Value::Int(t.expires_at_ms.i64()))
+    ];
+    if t.refresh_token.len() > 0 {
+        ms.push(jm("refresh_token", jstr(t.refresh_token.bytes())));
+    }
+    if t.scope.len() > 0 {
+        ms.push(jm("scope", jstr(t.scope.bytes())));
+    }
+    if t.client_id.len() > 0 {
+        ms.push(jm("client_id", jstr(t.client_id.bytes())));
+    }
+    if t.client_secret.len() > 0 {
+        ms.push(jm("client_secret", jstr(t.client_secret.bytes())));
+    }
+    if t.token_url.len() > 0 {
+        ms.push(jm("token_url", jstr(t.token_url.bytes())));
+    }
+    if t.authorization_url.len() > 0 {
+        ms.push(jm("authorization_url", jstr(t.authorization_url.bytes())));
+    }
+    if t.resource.len() > 0 {
+        ms.push(jm("resource", jstr(t.resource.bytes())));
+    }
+    jobj(ms)
+}
+
+fn token_from_json(v: &json::Value) -> McpOAuthToken? {
+    url := get_str(v, b"url");
+    access := get_str(v, b"access_token");
+    if (url.len() == 0) || (access.len() == 0) {
+        return None;
+    }
+    mut ttype := get_str(v, b"token_type");
+    if ttype.len() == 0 {
+        ttype = "Bearer".to_string();
+    }
+    Some(McpOAuthToken {
+        url,
+        access_token: access,
+        refresh_token: get_str(v, b"refresh_token"),
+        token_type: ttype,
+        expires_at_ms: get_u64(v, b"expires_at_ms"),
+        scope: get_str(v, b"scope"),
+        client_id: get_str(v, b"client_id"),
+        client_secret: get_str(v, b"client_secret"),
+        token_url: get_str(v, b"token_url"),
+        authorization_url: get_str(v, b"authorization_url"),
+        resource: get_str(v, b"resource"),
+    })
+}
+
+fn read_oauth_store(path: &[u8]) -> json::Member[] {
+    raw := match fs::read(path) {
+        d: u8[] => d,
+        e: fs::Error => { _ := e; return json::Member[]; }
+    };
+    doc := prov_types::parse_json(&raw) ?? return json::Member[];
+    let Some(srv) = doc.get(b"servers") else {
+        return json::Member[];
+    };
+    let Some(ms) = srv.as_object() else {
+        return json::Member[];
+    };
+    mut out := json::Member[];
+    for m in ms {
+        out.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+    }
+    out
+}
+
+// Loads a stored OAuth token for `server` ONLY when its bound URL matches `expected_url`.
+pub fn load_oauth_token(borg_home: &[u8], server: &[u8], expected_url: &[u8]) -> McpOAuthToken? {
+    if (borg_home.len() == 0) || (server.len() == 0) || (expected_url.len() == 0) {
+        return None;
+    }
+    path := mcp_oauth_store_path(borg_home);
+    for m in read_oauth_store(path.bytes()) {
+        if m.key.bytes() == server {
+            let Some(tok) = token_from_json(&m.value) else {
+                return None;
+            };
+            if tok.url.bytes() == expected_url {
+                return Some(tok);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+pub fn has_oauth_token(borg_home: &[u8], server: &[u8], expected_url: &[u8]) -> bool {
+    load_oauth_token(borg_home, server, expected_url).is_some()
+}
+
+pub fn save_oauth_token(borg_home: &[u8], server: &[u8], tok: &McpOAuthToken) -> McpError!() {
+    if borg_home.len() == 0 {
+        return failed(b"borg_home is not configured for MCP OAuth token storage");
+    }
+    lock := match prov_auth::lock_file(mcp_oauth_lock_path(borg_home).bytes(), prov_auth::LOCK_TIMEOUT_MS) {
+        l: prov_auth::FileLock => l,
+        e: prov_auth::AuthError => { return failed(e.message().bytes()); }
+    };
+    defer lock.release();
+    path := mcp_oauth_store_path(borg_home);
+    mut entries := read_oauth_store(path.bytes());
+    mut updated := false;
+    for i in entries.len() {
+        if entries[i].key.bytes() == server {
+            entries[i].value = token_to_json(tok);
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        entries.push(json::Member { key: server.text(), value: token_to_json(tok) });
+    }
+    doc := jobj(json::Member[jm("servers", jobj(entries))]);
+    match prov_auth::write_secret_file(path.bytes(), json::to_text(&doc).bytes()) {
+        e: prov_auth::AuthError => failed(e.message().bytes()),
+        _ => ()
+    }
+}
+
+pub fn delete_oauth_token(borg_home: &[u8], server: &[u8]) -> McpError!bool {
+    if borg_home.len() == 0 {
+        return false;
+    }
+    lock := match prov_auth::lock_file(mcp_oauth_lock_path(borg_home).bytes(), prov_auth::LOCK_TIMEOUT_MS) {
+        l: prov_auth::FileLock => l,
+        e: prov_auth::AuthError => { return failed(e.message().bytes()); }
+    };
+    defer lock.release();
+    path := mcp_oauth_store_path(borg_home);
+    existing := read_oauth_store(path.bytes());
+    mut kept := json::Member[];
+    mut removed := false;
+    for m in existing {
+        if m.key.bytes() == server {
+            removed = true;
+        } else {
+            kept.push(m);
+        }
+    }
+    if !removed {
+        return false;
+    }
+    doc := jobj(json::Member[jm("servers", jobj(kept))]);
+    match prov_auth::write_secret_file(path.bytes(), json::to_text(&doc).bytes()) {
+        e: prov_auth::AuthError => failed(e.message().bytes()),
+        _ => true
+    }
+}
+
+fn has_loopback_prefix(url: &[u8], prefix: &[u8]) -> bool {
+    if !url.starts_with(prefix) {
+        return false;
+    }
+    if url.len() == prefix.len() {
+        return true;
+    }
+    next := url[prefix.len()];
+    (next == ':') || (next == '/') || (next == '?') || (next == '#')
+}
+
+// OAuth endpoints must use HTTPS, except loopback HTTP for local development/tests.
+pub fn safe_oauth_url(url: &[u8]) -> bool {
+    t := url.trim();
+    if t.starts_with(b"https://") && (t.len() > 8) {
+        return true;
+    }
+    has_loopback_prefix(t, b"http://127.0.0.1")
+        || has_loopback_prefix(t, b"http://localhost")
+        || has_loopback_prefix(t, b"http://[::1]")
+}
+
+// Splits `https://host:port/a/b?q=1#f` into `("https://host:port", "/a/b")`.
+fn origin_and_path(url: &[u8]) -> (string, string) {
+    let Some(sep) = url.find(b"://") else {
+        return ("".to_string(), "".to_string());
+    };
+    after := sep + 3;
+    mut slash := url.len();
+    mut cut := url.len();
+    mut i := after;
+    while i < url.len() {
+        b := url[i];
+        if (b == '?') || (b == '#') {
+            cut = i;
+            break;
+        }
+        if (b == '/') && (slash == url.len()) {
+            slash = i;
+        }
+        i += 1;
+    }
+    if slash >= cut {
+        return (url[0..cut].text(), "".to_string());
+    }
+    origin := url[0..slash].text();
+    mut path := url[slash..cut].text();
+    while (path.len() > 1) && (path.bytes()[path.len() - 1] == '/') {
+        path = path.bytes()[0..path.len() - 1].text();
+    }
+    (origin, path)
+}
+
+// Canonical RFC 8707 resource URL (without query/fragment).
+fn canonical_resource(url: &[u8]) -> string {
+    (origin, path) := origin_and_path(url);
+    if origin.len() == 0 {
+        return url.text();
+    }
+    if path.len() == 0 {
+        return origin;
+    }
+    f"{origin}{path}"
+}
+
+// Parses `WWW-Authenticate: Bearer resource_metadata="...", scope="...", error="..."`.
+pub fn parse_www_authenticate(header: &[u8]) -> (string, string, string) {
+    mut resource_metadata := "".to_string();
+    mut scope := "".to_string();
+    mut err_code := "".to_string();
+    mut i: u64 = 0;
+    while i < header.len() {
+        while (i < header.len()) && ((header[i] == ' ') || (header[i] == '	') || (header[i] == ',')) {
+            i += 1;
+        }
+        kstart := i;
+        while (i < header.len()) && (header[i] != '=') && (header[i] != ' ') && (header[i] != '	') && (header[i] != ',') {
+            i += 1;
+        }
+        if (i >= header.len()) || (header[i] != '=') {
+            // Skip auth scheme token such as `Bearer`.
+            continue;
+        }
+        key := header[kstart..i].to_lower();
+        i += 1;
+        mut val := u8[];
+        if (i < header.len()) && (header[i] == '"') {
+            i += 1;
+            while i < header.len() {
+                if (header[i] == 92) && (i + 1 < header.len()) {
+                    val.push(header[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if header[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                val.push(header[i]);
+                i += 1;
+            }
+        } else {
+            while (i < header.len()) && (header[i] != ',') && (header[i] != ' ') && (header[i] != '	') {
+                val.push(header[i]);
+                i += 1;
+            }
+        }
+        if key == b"resource_metadata" {
+            resource_metadata = val.to_text_lossy();
+        } else if key == b"scope" {
+            scope = val.to_text_lossy();
+        } else if key == b"error" {
+            err_code = val.to_text_lossy();
+        }
+    }
+    (resource_metadata, scope, err_code)
+}
+
+fn http_header(name: &[u8], value: &[u8]) -> prov_types::Header {
+    prov_types::Header { name: name.text(), value: value.text() }
+}
+
+fn fetch_oauth_http(method: &[u8], url: &[u8], headers: prov_types::Header[], body: &[u8], what: &[u8]) -> McpError!(u64, u8[]) {
+    req := prov_types::HttpRequest {
+        method: method.text(),
+        url: url.text(),
+        headers,
+        body: body.text(),
+    };
+    mut limits := prov_router::default_limits();
+    limits.connect_timeout_ms = HTTP_CONNECT_TIMEOUT_MS;
+    limits.read_timeout_ms = 30000;
+    limits.max_body = 1048576;
+    match prov_router::send(&req, &limits) {
+        c: prov_router::Connection => {
+            mut conn := c;
+            status := conn.status();
+            data := conn.read_body();
+            conn.close();
+            match data {
+                d: u8[] => (status, d),
+                e: prov_router::NetError => failed(f"{what.text()} response failed ({e.code}): {e.message}".bytes())
+            }
+        },
+        e: prov_router::NetError => failed(f"{what.text()} connection failed ({e.code}): {e.message}".bytes())
+    }
+}
+
+fn fetch_json_get(url: &[u8]) -> json::Value? {
+    if !safe_oauth_url(url) {
+        return None;
+    }
+    h := prov_types::Header[http_header(b"Accept", b"application/json")];
+    match fetch_oauth_http(b"GET", url, h, b"", b"OAuth discovery") {
+        ans: (u64, u8[]) => {
+            if (ans.0 < 200) || (ans.0 > 299) {
+                return None;
+            }
+            doc := prov_types::parse_json(&ans.1) ?? return None;
+            if doc.as_object().is_none() {
+                return None;
+            }
+            Some(doc)
+        },
+        e: McpError => { _ := e; None }
+    }
+}
+
+pub struct OAuthDiscovery {
+    pub authorization_url: string,
+    pub token_url: string,
+    pub registration_url: string,
+    pub resource: string,
+    pub scope: string
+}
+
+// Discovers OAuth 2.1 endpoints via RFC 9728 Protected Resource Metadata and RFC 8414 / OIDC
+// Authorization Server Metadata, applying any explicit config overrides from `spec`.
+pub fn discover_oauth(spec: &McpServerSpec, resource_metadata_hint: &[u8], scope_hint: &[u8]) -> McpError!OAuthDiscovery {
+    mut auth_url := spec.oauth_authorization_url.bytes().trim().text();
+    mut tok_url := spec.oauth_token_url.bytes().trim().text();
+    mut reg_url := spec.oauth_registration_url.bytes().trim().text();
+    mut resource := canonical_resource(spec.url.bytes());
+    mut prm_scopes := string[];
+    mut issuer := "".to_string();
+
+    if (auth_url.len() == 0) || (tok_url.len() == 0) {
+        (origin, path) := origin_and_path(spec.url.bytes());
+        if origin.len() == 0 {
+            return failed(f"MCP server `{spec.name}` has invalid URL `{spec.url}`".bytes());
+        }
+        mut prm_candidates := string[];
+        if (resource_metadata_hint.len() > 0) && safe_oauth_url(resource_metadata_hint) {
+            prm_candidates.push(resource_metadata_hint.text());
+        }
+        if (path.len() > 1) && (path != "/") {
+            prm_candidates.push(f"{origin}/.well-known/oauth-protected-resource{path}");
+        }
+        prm_candidates.push(f"{origin}/.well-known/oauth-protected-resource");
+        for cand in &prm_candidates {
+            if let Some(prm) = fetch_json_get(cand.bytes()) {
+                res_field := get_str(&prm, b"resource");
+                if res_field.len() > 0 {
+                    resource = res_field;
+                }
+                if let Some(as_list) = prm.get(b"authorization_servers") {
+                    for s in string_list(as_list) {
+                        if safe_oauth_url(s.bytes()) {
+                            issuer = s;
+                            break;
+                        }
+                    }
+                }
+                if let Some(sc_list) = prm.get(b"scopes_supported") {
+                    prm_scopes = string_list(sc_list);
+                }
+                if issuer.len() > 0 {
+                    break;
+                }
+            }
+        }
+        if issuer.len() == 0 {
+            issuer = origin;
+        }
+        (iss_origin, iss_path) := origin_and_path(issuer.bytes());
+        mut as_candidates := string[];
+        if (iss_path.len() > 1) && (iss_path != "/") {
+            as_candidates.push(f"{iss_origin}/.well-known/oauth-authorization-server{iss_path}");
+            as_candidates.push(f"{iss_origin}/.well-known/openid-configuration{iss_path}");
+            as_candidates.push(f"{iss_origin}{iss_path}/.well-known/openid-configuration");
+        }
+        as_candidates.push(f"{iss_origin}/.well-known/oauth-authorization-server");
+        as_candidates.push(f"{iss_origin}/.well-known/openid-configuration");
+        for cand in &as_candidates {
+            if let Some(meta) = fetch_json_get(cand.bytes()) {
+                if auth_url.len() == 0 {
+                    auth_url = get_str(&meta, b"authorization_endpoint");
+                }
+                if tok_url.len() == 0 {
+                    tok_url = get_str(&meta, b"token_endpoint");
+                }
+                if reg_url.len() == 0 {
+                    reg_url = get_str(&meta, b"registration_endpoint");
+                }
+                if (auth_url.len() > 0) && (tok_url.len() > 0) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (auth_url.len() == 0) || (tok_url.len() == 0) {
+        return failed(f"MCP server `{spec.name}` did not advertise OAuth authorization/token endpoints; configure [mcp.{spec.name}.oauth]".bytes());
+    }
+    if !safe_oauth_url(auth_url.bytes()) || !safe_oauth_url(tok_url.bytes()) {
+        return failed(f"MCP server `{spec.name}` OAuth endpoints must use https:// (or loopback http://)".bytes());
+    }
+    if (reg_url.len() > 0) && !safe_oauth_url(reg_url.bytes()) {
+        reg_url = "".to_string();
+    }
+    mut scope := "".to_string();
+    if spec.oauth_scopes.len() > 0 {
+        scope = spec.oauth_scopes.join(b" ");
+    } else if scope_hint.trim().len() > 0 {
+        scope = scope_hint.trim().text();
+    } else if prm_scopes.len() > 0 {
+        scope = prm_scopes.join(b" ");
+    }
+    OAuthDiscovery { authorization_url: auth_url, token_url: tok_url, registration_url: reg_url, resource, scope }
+}
+
+fn register_oauth_client(reg_url: &[u8], redirect_uri: &[u8], server: &[u8]) -> McpError!(string, string) {
+    body := jobj(json::Member[
+        jm("client_name", jstr(b"Borg Agent")),
+        jm("redirect_uris", json::Value::Array(json::Value[jstr(redirect_uri)])),
+        jm("grant_types", json::Value::Array(json::Value[jstr(b"authorization_code"), jstr(b"refresh_token")])),
+        jm("response_types", json::Value::Array(json::Value[jstr(b"code")])),
+        jm("token_endpoint_auth_method", jstr(b"none"))
+    ]);
+    headers := prov_types::Header[
+        http_header(b"Content-Type", b"application/json"),
+        http_header(b"Accept", b"application/json")
+    ];
+    (status, data) := fetch_oauth_http(b"POST", reg_url, headers, json::to_text(&body).bytes(), b"MCP OAuth dynamic client registration")?;
+    if (status < 200) || (status > 299) {
+        return failed(f"MCP server `{server.text()}` dynamic client registration failed (HTTP {status})".bytes());
+    }
+    doc := prov_types::parse_json(&data) ?? return failed(b"MCP OAuth dynamic client registration returned invalid JSON");
+    cid := get_str(&doc, b"client_id");
+    if cid.len() == 0 {
+        return failed(b"MCP OAuth dynamic client registration omitted client_id");
+    }
+    csec := get_str(&doc, b"client_secret");
+    (cid, csec)
+}
+
+fn parse_oauth_token_reply(
+    data: &[u8],
+    url: &[u8],
+    client_id: &[u8],
+    client_secret: &[u8],
+    token_url: &[u8],
+    auth_url: &[u8],
+    resource: &[u8],
+    fallback_refresh: &[u8],
+    fallback_scope: &[u8],
+    now_ms: u64
+) -> McpError!McpOAuthToken {
+    doc := prov_types::parse_json(data) ?? return failed(b"OAuth token endpoint returned invalid JSON");
+    access := get_str(&doc, b"access_token");
+    if access.len() == 0 {
+        return failed(b"OAuth token endpoint omitted access_token");
+    }
+    mut refresh := get_str(&doc, b"refresh_token");
+    if refresh.len() == 0 {
+        refresh = fallback_refresh.text();
+    }
+    mut ttype := get_str(&doc, b"token_type");
+    if ttype.len() == 0 {
+        ttype = "Bearer".to_string();
+    }
+    expires_in := get_u64(&doc, b"expires_in");
+    expires_at := if expires_in > 0 { now_ms + expires_in * 1000 } else { 0 };
+    mut scope := get_str(&doc, b"scope");
+    if scope.len() == 0 {
+        scope = fallback_scope.text();
+    }
+    McpOAuthToken {
+        url: url.text(),
+        access_token: access,
+        refresh_token: refresh,
+        token_type: ttype,
+        expires_at_ms: expires_at,
+        scope,
+        client_id: client_id.text(),
+        client_secret: client_secret.text(),
+        token_url: token_url.text(),
+        authorization_url: auth_url.text(),
+        resource: resource.text(),
+    }
+}
+
+fn refresh_oauth_token(borg_home: &[u8], server: &[u8], expected_url: &[u8], posted_refresh: &[u8], now_ms: u64) -> McpError!McpOAuthToken {
+    if borg_home.len() == 0 {
+        return failed(b"borg_home is not configured for MCP OAuth refresh");
+    }
+    lock := match prov_auth::lock_file(mcp_oauth_lock_path(borg_home).bytes(), prov_auth::LOCK_TIMEOUT_MS) {
+        l: prov_auth::FileLock => l,
+        e: prov_auth::AuthError => { return failed(e.message().bytes()); }
+    };
+    defer lock.release();
+    let Some(stored) = load_oauth_token(borg_home, server, expected_url) else {
+        return auth_required_err(f"MCP server `{server.text()}` requires OAuth sign-in".bytes(), b"", b"");
+    };
+    // Compare-and-swap: adopt a sibling's already-rotated or freshly extended token.
+    if (posted_refresh.len() > 0) && (stored.refresh_token.bytes() != posted_refresh) && (stored.access_token.len() > 0) {
+        if (stored.expires_at_ms == 0) || (now_ms + HTTP_OAUTH_REFRESH_SKEW_MS < stored.expires_at_ms) {
+            return stored;
+        }
+    }
+    if (stored.refresh_token.len() == 0) || (stored.token_url.len() == 0) {
+        return auth_required_err(f"MCP server `{server.text()}` OAuth token expired; run /mcp login {server.text()}".bytes(), b"", stored.scope.bytes());
+    }
+    if !safe_oauth_url(stored.token_url.bytes()) {
+        return failed(f"MCP server `{server.text()}` stored token_url is invalid".bytes());
+    }
+    mut form := f"grant_type=refresh_token&refresh_token={prov_login::form_encode(stored.refresh_token.bytes())}";
+    if stored.client_id.len() > 0 {
+        form = f"{form}&client_id={prov_login::form_encode(stored.client_id.bytes())}";
+    }
+    if stored.client_secret.len() > 0 {
+        form = f"{form}&client_secret={prov_login::form_encode(stored.client_secret.bytes())}";
+    }
+    if stored.resource.len() > 0 {
+        form = f"{form}&resource={prov_login::form_encode(stored.resource.bytes())}";
+    }
+    headers := prov_types::Header[
+        http_header(b"Content-Type", b"application/x-www-form-urlencoded"),
+        http_header(b"Accept", b"application/json")
+    ];
+    (status, data) := fetch_oauth_http(b"POST", stored.token_url.bytes(), headers, form.bytes(), b"MCP OAuth refresh")?;
+    if (status == 400) || (status == 401) || (status == 403) {
+        return auth_required_err(f"MCP server `{server.text()}` OAuth refresh rejected (HTTP {status}); run /mcp login {server.text()}".bytes(), b"", stored.scope.bytes());
+    }
+    if (status < 200) || (status > 299) {
+        return failed(f"MCP server `{server.text()}` OAuth refresh failed (HTTP {status})".bytes());
+    }
+    fresh := parse_oauth_token_reply(
+        &data,
+        expected_url,
+        stored.client_id.bytes(),
+        stored.client_secret.bytes(),
+        stored.token_url.bytes(),
+        stored.authorization_url.bytes(),
+        stored.resource.bytes(),
+        stored.refresh_token.bytes(),
+        stored.scope.bytes(),
+        now_ms
+    )?;
+    // Write under the already-held lock.
+    path := mcp_oauth_store_path(borg_home);
+    mut entries := read_oauth_store(path.bytes());
+    mut replaced := false;
+    for i in entries.len() {
+        if entries[i].key.bytes() == server {
+            entries[i].value = token_to_json(&fresh);
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        entries.push(json::Member { key: server.text(), value: token_to_json(&fresh) });
+    }
+    doc := jobj(json::Member[jm("servers", jobj(entries))]);
+    match prov_auth::write_secret_file(path.bytes(), json::to_text(&doc).bytes()) {
+        e: prov_auth::AuthError => { return failed(e.message().bytes()); },
+        _ => {}
+    }
+    fresh
+}
+
+pub enum McpOAuthPoll {
+    Waiting,
+    Completed(string),
+    Failed(string)
+}
+
+// Non-blocking PKCE browser OAuth flow for one remote HTTP MCP server.
+pub struct McpOAuthFlow {
+    pub server: string,
+    pub url: string,
+    pub authorize_url: string,
+    pub redirect_uri: string,
+    borg_home: string,
+    verifier: string,
+    state: string,
+    token_url: string,
+    client_id: string,
+    client_secret: string,
+    resource: string,
+    scope: string,
+    deadline_ms: u64,
+    loopback: prov_login::LoopbackListener[]
+}
+
+impl McpOAuthFlow {
+    pub fn begin(
+        borg_home: &[u8],
+        spec: &McpServerSpec,
+        resource_metadata_hint: &[u8],
+        scope_hint: &[u8],
+        now_ms: u64
+    ) -> McpError!McpOAuthFlow {
+        if !is_http_spec(spec) {
+            return failed(f"MCP server `{spec.name}` is not an HTTP server".bytes());
+        }
+        if spec.url.len() == 0 {
+            return failed(f"MCP server `{spec.name}` has no URL".bytes());
+        }
+        disc := discover_oauth(spec, resource_metadata_hint, scope_hint)?;
+        mut loopback := prov_login::LoopbackListener[];
+        mut redirect := spec.oauth_redirect_uri.bytes().trim().text();
+        if redirect.len() == 0 {
+            l := match prov_login::LoopbackListener::bind() {
+                b: prov_login::LoopbackListener => b,
+                e: prov_auth::AuthError => { return failed(e.message().bytes()); }
+            };
+            redirect = f"http://127.0.0.1:{l.port}/callback";
+            loopback.push(l);
+        }
+        mut client_id := spec.oauth_client_id.bytes().trim().text();
+        mut client_secret := "".to_string();
+        if spec.oauth_client_secret_env.len() > 0 {
+            client_secret = (env::var(&spec.oauth_client_secret_env) ?? "".to_string()).bytes().trim().text();
+        }
+        if client_id.len() == 0 {
+            if disc.registration_url.len() == 0 {
+                for l in loopback.replace(prov_login::LoopbackListener[]) {
+                    l.close();
+                }
+                return failed(f"MCP server `{spec.name}` requires oauth.client_id (dynamic client registration is not advertised)".bytes());
+            }
+            match register_oauth_client(disc.registration_url.bytes(), redirect.bytes(), spec.name.bytes()) {
+                pair: (string, string) => {
+                    client_id = pair.0;
+                    if client_secret.len() == 0 {
+                        client_secret = pair.1;
+                    }
+                },
+                e: McpError => {
+                    for l in loopback.replace(prov_login::LoopbackListener[]) {
+                        l.close();
+                    }
+                    return e;
+                }
+            }
+        }
+        verifier := match prov_login::random_token() {
+            v: string => v,
+            e: prov_auth::AuthError => {
+                for l in loopback.replace(prov_login::LoopbackListener[]) { l.close(); }
+                return failed(e.message().bytes());
+            }
+        };
+        state := match prov_login::random_token() {
+            st: string => st,
+            e: prov_auth::AuthError => {
+                for l in loopback.replace(prov_login::LoopbackListener[]) { l.close(); }
+                return failed(e.message().bytes());
+            }
+        };
+        challenge := prov_login::pkce_challenge(verifier.bytes());
+        sep := if disc.authorization_url.contains("?") { "&" } else { "?" };
+        mut auth_url := f"{disc.authorization_url}{sep}response_type=code&client_id={prov_login::form_encode(client_id.bytes())}&redirect_uri={prov_login::form_encode(redirect.bytes())}&code_challenge={prov_login::form_encode(challenge.bytes())}&code_challenge_method=S256&state={prov_login::form_encode(state.bytes())}";
+        if disc.scope.len() > 0 {
+            auth_url = f"{auth_url}&scope={prov_login::form_encode(disc.scope.bytes())}";
+        }
+        if disc.resource.len() > 0 {
+            auth_url = f"{auth_url}&resource={prov_login::form_encode(disc.resource.bytes())}";
+        }
+        McpOAuthFlow {
+            server: spec.name.bytes().text(),
+            url: spec.url.bytes().text(),
+            authorize_url: auth_url,
+            redirect_uri: redirect,
+            borg_home: borg_home.text(),
+            verifier,
+            state,
+            token_url: disc.token_url,
+            client_id,
+            client_secret,
+            resource: disc.resource,
+            scope: disc.scope,
+            deadline_ms: now_ms + HTTP_OAUTH_LOGIN_TIMEOUT_MS,
+            loopback,
+        }
+    }
+
+    fn exchange_code(&mut self, code: &[u8], now_ms: u64) -> McpOAuthPoll {
+        self.close();
+        mut form := f"grant_type=authorization_code&code={prov_login::form_encode(code)}&redirect_uri={prov_login::form_encode(self.redirect_uri.bytes())}&client_id={prov_login::form_encode(self.client_id.bytes())}&code_verifier={prov_login::form_encode(self.verifier.bytes())}";
+        if self.client_secret.len() > 0 {
+            form = f"{form}&client_secret={prov_login::form_encode(self.client_secret.bytes())}";
+        }
+        if self.resource.len() > 0 {
+            form = f"{form}&resource={prov_login::form_encode(self.resource.bytes())}";
+        }
+        headers := prov_types::Header[
+            http_header(b"Content-Type", b"application/x-www-form-urlencoded"),
+            http_header(b"Accept", b"application/json")
+        ];
+        (status, data) := match fetch_oauth_http(b"POST", self.token_url.bytes(), headers, form.bytes(), b"MCP OAuth token exchange") {
+            ans: (u64, u8[]) => ans,
+            e: McpError => { return .Failed(e.message); }
+        };
+        if (status < 200) || (status > 299) {
+            return .Failed(f"MCP server `{self.server}` OAuth code exchange rejected (HTTP {status})");
+        }
+        tok := match parse_oauth_token_reply(
+            &data,
+            self.url.bytes(),
+            self.client_id.bytes(),
+            self.client_secret.bytes(),
+            self.token_url.bytes(),
+            self.authorize_url.bytes(),
+            self.resource.bytes(),
+            b"",
+            self.scope.bytes(),
+            now_ms
+        ) {
+            t: McpOAuthToken => t,
+            e: McpError => { return .Failed(e.message); }
+        };
+        match save_oauth_token(self.borg_home.bytes(), self.server.bytes(), &tok) {
+            e: McpError => .Failed(e.message),
+            _ => .Completed(f"Authenticated MCP server `{self.server}` (stored in Borg secret store).")
+        }
+    }
+
+    pub fn poll(&mut self, now_ms: u64) -> McpOAuthPoll {
+        if now_ms >= self.deadline_ms {
+            self.close();
+            return .Failed(f"OAuth sign-in for MCP server `{self.server}` expired; start again");
+        }
+        if self.loopback.len() == 0 {
+            return .Waiting;
+        }
+        ev := self.loopback[0].poll(self.state.bytes(), now_ms);
+        match ev {
+            .Waiting => .Waiting,
+            .Denied => {
+                self.close();
+                .Failed(f"OAuth sign-in for MCP server `{self.server}` was denied")
+            },
+            .Code(c) => self.exchange_code(c.code.bytes(), now_ms)
+        }
+    }
+
+    pub fn submit_code(&mut self, text: &[u8], now_ms: u64) -> McpOAuthPoll {
+        if now_ms >= self.deadline_ms {
+            self.close();
+            return .Failed(f"OAuth sign-in for MCP server `{self.server}` expired; start again");
+        }
+        let Some(pasted) = prov_login::parse_pasted_code(text) else {
+            return .Failed("Paste the callback URL (?code=...&state=...) or code#state from this sign-in.".to_string());
+        };
+        if !prov_login::same_secret(pasted.state.bytes(), self.state.bytes()) {
+            return .Failed("That callback state does not match this MCP OAuth sign-in.".to_string());
+        }
+        self.exchange_code(pasted.code.bytes(), now_ms)
+    }
+
+    pub fn close(&mut self) {
+        for l in self.loopback.replace(prov_login::LoopbackListener[]) {
+            l.close();
+        }
+    }
+}
+
+// ---------- stdio child and Streamable HTTP transport ----------
 
 fn cstring(text: &[u8]) -> u8[] {
     mut out := text.copy();
@@ -675,7 +1570,17 @@ pub struct McpServerConn {
     out_buf: u8[],
     err_buf: u8[],
     stderr_tail: string[],
-    in_private_key: bool
+    in_private_key: bool,
+    pub is_http: bool,
+    http_url: string,
+    pub http_session_id: string,
+    pub http_protocol_version: string,
+    http_header_keys: string[],
+    http_header_vals: string[],
+    http_timeout_ms: u64,
+    http_bearer_token_env: string,
+    http_oauth_enabled: bool,
+    http_borg_home: string
 }
 
 enum Line {
@@ -695,7 +1600,46 @@ impl McpServerConn {
             err_buf: u8[],
             stderr_tail: string[],
             in_private_key: false,
+            is_http: false,
+            http_url: "".to_string(),
+            http_session_id: "".to_string(),
+            http_protocol_version: "".to_string(),
+            http_header_keys: string[],
+            http_header_vals: string[],
+            http_timeout_ms: 0,
+            http_bearer_token_env: "".to_string(),
+            http_oauth_enabled: false,
+            http_borg_home: "".to_string(),
         }
+    }
+
+    pub fn http(spec: &McpServerSpec, borg_home: &[u8]) -> McpServerConn {
+        mut hk := string[];
+        mut hv := string[];
+        for i, k in &spec.header_keys {
+            hk.push(k.bytes().text());
+            hv.push(spec.header_vals[i].bytes().text());
+        }
+        mut c := McpServerConn::idle(spec.name.bytes());
+        c.is_http = true;
+        c.http_url = spec.url.bytes().text();
+        c.http_header_keys = hk;
+        c.http_header_vals = hv;
+        c.http_timeout_ms = spec.timeout_ms;
+        c.http_bearer_token_env = spec.bearer_token_env.bytes().text();
+        c.http_oauth_enabled = spec.oauth_enabled;
+        c.http_borg_home = borg_home.text();
+        c
+    }
+
+    pub fn protocol_version(&self) -> string {
+        if self.is_http {
+            if self.http_protocol_version.len() > 0 {
+                return self.http_protocol_version.bytes().text();
+            }
+            return HTTP_PROTOCOL_VERSION.bytes().text();
+        }
+        self.proto.version()
     }
 
     pub fn spawn(spec: &McpServerSpec) -> McpError!McpServerConn {
@@ -814,7 +1758,7 @@ impl McpServerConn {
 
     fn closed_error(&mut self) -> McpError {
         (_, diag) := self.exit_diagnostics();
-        McpError { fault: McpFault::Closed, message: f"MCP server `{self.name}` closed its stdout{diag}" }
+        make_err(McpFault::Closed, f"MCP server `{self.name}` closed its stdout{diag}".bytes())
     }
 
     pub fn write_line(&mut self, line: &[u8]) -> McpError!() {
@@ -822,14 +1766,14 @@ impl McpServerConn {
             return failed(f"outgoing MCP message exceeded {MAX_MESSAGE_BYTES} bytes".bytes());
         }
         if !self.running {
-            return McpError { fault: McpFault::Closed, message: f"MCP server `{self.name}` is not running" };
+            return make_err(McpFault::Closed, f"MCP server `{self.name}` is not running".bytes());
         }
         if !tool_builtins::write_all_fd(self.proc.stdin_fd, line) {
             (exited, diag) := self.exit_diagnostics();
             if exited {
-                return McpError { fault: McpFault::Closed, message: f"MCP server `{self.name}` closed its stdout{diag}" };
+                return make_err(McpFault::Closed, f"MCP server `{self.name}` closed its stdout{diag}".bytes());
             }
-            return McpError { fault: McpFault::Closed, message: f"failed writing to MCP server `{self.name}`{diag}" };
+            return make_err(McpFault::Closed, f"failed writing to MCP server `{self.name}`{diag}".bytes());
         }
         ()
     }
@@ -887,7 +1831,7 @@ impl McpServerConn {
                 line := self.proto.cancelled(id);
                 self.write_line(&line) ?? ();
                 self.close();
-                return McpError { fault: McpFault::Cancelled, message: "MCP request cancelled".to_string() };
+                return make_err(McpFault::Cancelled, b"MCP request cancelled");
             }
             mut dropped: u64 = 0;
             open := tool_builtins::drain_fd(self.proc.stdout_fd, &mut self.out_buf, 2 * MAX_MESSAGE_BYTES + 65536, &mut dropped);
@@ -903,14 +1847,419 @@ impl McpServerConn {
             }
             now := tool_builtins::now_ms();
             if now >= deadline {
-                return McpError { fault: McpFault::Timeout, message: f"MCP server `{self.name}` timed out handling `{method.text()}`" };
+                return make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.text()}`".bytes());
             }
             tool_builtins::wait_fds(&[self.proc.stdout_fd, self.proc.stderr_fd], 1, (deadline - now).min(50));
         }
     }
 
+    fn has_explicit_auth_header(&self) -> bool {
+        for k in &self.http_header_keys {
+            if net_http::eq_ignore_case(k.bytes(), b"authorization") {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Resolves centralized auth for an HTTP MCP request: static Authorization header (pass-through),
+    // bearer_token_env, or Borg-stored OAuth token (auto-refreshed before expiry).
+    // Returns `(auth_header_value, used_oauth, refresh_token)`.
+    fn resolve_http_auth(&self, now_ms: u64) -> McpError!(string, bool, string) {
+        if self.has_explicit_auth_header() {
+            return ("".to_string(), false, "".to_string());
+        }
+        if self.http_bearer_token_env.len() > 0 {
+            val := (env::var(&self.http_bearer_token_env) ?? "".to_string()).bytes().trim().text();
+            if val.len() == 0 {
+                return failed(f"MCP server `{self.name}` requires env var `{self.http_bearer_token_env}`".bytes());
+            }
+            return (f"Bearer {val}", false, "".to_string());
+        }
+        if let Some(t) = load_oauth_token(self.http_borg_home.bytes(), self.name.bytes(), self.http_url.bytes()) {
+            mut tok := t;
+            if (tok.expires_at_ms > 0) && (now_ms + HTTP_OAUTH_REFRESH_SKEW_MS >= tok.expires_at_ms) && (tok.refresh_token.len() > 0) && (tok.token_url.len() > 0) {
+                tok = refresh_oauth_token(self.http_borg_home.bytes(), self.name.bytes(), self.http_url.bytes(), tok.refresh_token.bytes(), now_ms)?;
+            }
+            return (f"{tok.token_type} {tok.access_token}", true, tok.refresh_token);
+        }
+        ("".to_string(), false, "".to_string())
+    }
+
+    fn build_http_headers(&self, auth_val: &[u8], for_post: bool) -> prov_types::Header[] {
+        mut headers := prov_types::Header[];
+        if for_post {
+            headers.push(http_header(b"Content-Type", b"application/json"));
+            headers.push(http_header(b"Accept", b"application/json, text/event-stream"));
+        }
+        if self.http_protocol_version.len() > 0 {
+            headers.push(http_header(b"MCP-Protocol-Version", self.http_protocol_version.bytes()));
+        }
+        if self.http_session_id.len() > 0 {
+            headers.push(http_header(b"Mcp-Session-Id", self.http_session_id.bytes()));
+        }
+        for i, k in &self.http_header_keys {
+            if net_http::eq_ignore_case(k.bytes(), b"host")
+                || net_http::eq_ignore_case(k.bytes(), b"content-length")
+                || net_http::eq_ignore_case(k.bytes(), b"transfer-encoding")
+                || net_http::eq_ignore_case(k.bytes(), b"connection") {
+                continue;
+            }
+            headers.push(http_header(k.bytes(), self.http_header_vals[i].bytes()));
+        }
+        if auth_val.len() > 0 {
+            headers.push(http_header(b"Authorization", auth_val));
+        }
+        headers
+    }
+
+    fn http_read_cancellable<F: FnMut() -> bool>(&self, conn: &mut prov_router::Connection, method: &[u8], deadline: u64, cancel: &mut F) -> McpError!u8[] {
+        mut body := u8[];
+        loop {
+            if cancel() {
+                conn.close();
+                return make_err(McpFault::Cancelled, b"MCP request cancelled");
+            }
+            match conn.read_chunk_nowait() {
+                p: prov_router::ChunkPoll => {
+                    match p {
+                        .Data(d) => {
+                            if body.len() + d.len() > MAX_MESSAGE_BYTES {
+                                conn.close();
+                                return failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes());
+                            }
+                            body.append(&d);
+                        },
+                        .End => {
+                            return body;
+                        },
+                        .WouldBlock => {
+                            now := tool_builtins::now_ms();
+                            if now >= deadline {
+                                conn.close();
+                                return make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.text()}`".bytes());
+                            }
+                            conn.wait_readable((deadline - now).min(50));
+                        }
+                    }
+                },
+                e: prov_router::NetError => {
+                    conn.close();
+                    return failed(f"MCP server `{self.name}` failed reading `{method.text()}` ({e.code}): {scrub_secrets(e.message.bytes())}".bytes());
+                }
+            }
+        }
+    }
+
+    fn http_post_reply_best_effort(&self, reply: &[u8], auth_val: &[u8]) {
+        req := prov_types::HttpRequest {
+            method: "POST".to_string(),
+            url: self.http_url.bytes().text(),
+            headers: self.build_http_headers(auth_val, true),
+            body: reply.trim().text(),
+        };
+        mut limits := prov_router::default_limits();
+        limits.connect_timeout_ms = HTTP_DELETE_TIMEOUT_MS;
+        limits.read_timeout_ms = HTTP_DELETE_TIMEOUT_MS;
+        limits.max_body = 65536;
+        match prov_router::send(&req, &limits) {
+            c: prov_router::Connection => {
+                mut conn := c;
+                conn.close();
+            },
+            e: prov_router::NetError => { _ := e; }
+        }
+    }
+
+    fn http_read_sse<F: FnMut() -> bool>(&self, conn: &mut prov_router::Connection, expected_id: u64, method: &[u8], deadline: u64, auth_val: &[u8], cancel: &mut F) -> McpError!McpResponse {
+        mut sse := net_http::SseParser::new();
+        sse.max_line = MAX_MESSAGE_BYTES;
+        loop {
+            if cancel() {
+                conn.close();
+                return make_err(McpFault::Cancelled, b"MCP request cancelled");
+            }
+            while let Some(ev) = sse.next() {
+                data := ev.data.trim();
+                if (data.len() == 0) || (data == b"[DONE]") {
+                    continue;
+                }
+                match self.proto.on_line(data) {
+                    .Response(r) => {
+                        if r.id == expected_id {
+                            conn.close();
+                            return r;
+                        }
+                    },
+                    .Reply(answer) => {
+                        self.http_post_reply_best_effort(&answer, auth_val);
+                    },
+                    .Ignored => {},
+                    .Invalid(_) => {}
+                }
+            }
+            match conn.read_chunk_nowait() {
+                p: prov_router::ChunkPoll => {
+                    match p {
+                        .Data(d) => {
+                            match sse.feed(&d) {
+                                e: net_http::HttpError => {
+                                    _ := e;
+                                    conn.close();
+                                    return failed(f"MCP server `{self.name}` emitted malformed SSE stream".bytes());
+                                },
+                                _ => {}
+                            }
+                        },
+                        .End => {
+                            // Flush any trailing event that lacked a final blank line.
+                            sse.feed(b"\n\n").ignore();
+                            while let Some(ev) = sse.next() {
+                                data := ev.data.trim();
+                                if (data.len() == 0) || (data == b"[DONE]") {
+                                    continue;
+                                }
+                                match self.proto.on_line(data) {
+                                    .Response(r) => {
+                                        if r.id == expected_id {
+                                            conn.close();
+                                            return r;
+                                        }
+                                    },
+                                    _ => {}
+                                }
+                            }
+                            conn.close();
+                            return failed(f"MCP server `{self.name}` SSE stream ended without a response to `{method.text()}`".bytes());
+                        },
+                        .WouldBlock => {
+                            now := tool_builtins::now_ms();
+                            if now >= deadline {
+                                conn.close();
+                                return make_err(McpFault::Timeout, f"MCP server `{self.name}` timed out handling `{method.text()}`".bytes());
+                            }
+                            conn.wait_readable((deadline - now).min(50));
+                        }
+                    }
+                },
+                e: prov_router::NetError => {
+                    conn.close();
+                    return failed(f"MCP server `{self.name}` SSE read failed for `{method.text()}` ({e.code}): {scrub_secrets(e.message.bytes())}".bytes());
+                }
+            }
+        }
+    }
+
+    fn parse_http_json_response(&self, body: &[u8], expected_id: u64, method: &[u8]) -> McpError!McpResponse {
+        trimmed := body.trim();
+        if trimmed.len() == 0 {
+            return failed(f"MCP server `{self.name}` returned an empty body for `{method.text()}`".bytes());
+        }
+        if trimmed[0] == '[' {
+            arr := json::parse(trimmed) ?? return failed(f"MCP server `{self.name}` emitted invalid JSON".bytes());
+            let Some(items) = arr.as_array() else {
+                return failed(f"MCP server `{self.name}` emitted invalid JSON batch".bytes());
+            };
+            for it in items {
+                line := json::to_text(it);
+                match self.proto.on_line(line.bytes()) {
+                    .Response(r) => {
+                        if r.id == expected_id {
+                            return r;
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            return failed(f"MCP server `{self.name}` batch response omitted id {expected_id}".bytes());
+        }
+        match self.proto.on_line(trimmed) {
+            .Response(r) => {
+                if r.id == expected_id {
+                    return r;
+                }
+                failed(f"MCP server `{self.name}` answered with mismatched id {r.id}".bytes())
+            },
+            .Invalid(why) => failed(f"MCP server `{self.name}` emitted {why}".bytes()),
+            _ => failed(f"MCP server `{self.name}` returned no JSON-RPC response for `{method.text()}`".bytes())
+        }
+    }
+
+    // One Streamable HTTP POST exchange. Returns `(status, www_authenticate, response_opt)`.
+    fn http_exchange_once<F: FnMut() -> bool>(&mut self, has_id: bool, expected_id: u64, payload: &[u8], method: &[u8], timeout_ms: u64, auth_val: &[u8], cancel: &mut F) -> McpError!(u64, string, McpResponse?) {
+        if cancel() {
+            return make_err(McpFault::Cancelled, b"MCP request cancelled");
+        }
+        req := prov_types::HttpRequest {
+            method: "POST".to_string(),
+            url: self.http_url.bytes().text(),
+            headers: self.build_http_headers(auth_val, true),
+            body: payload.trim().text(),
+        };
+        mut limits := prov_router::default_limits();
+        limits.connect_timeout_ms = HTTP_CONNECT_TIMEOUT_MS.min(timeout_ms.max(1000));
+        limits.read_timeout_ms = timeout_ms;
+        limits.max_body = MAX_MESSAGE_BYTES;
+        mut conn := match prov_router::send(&req, &limits) {
+            c: prov_router::Connection => c,
+            e: prov_router::NetError => {
+                return failed(f"MCP server `{self.name}` HTTP request `{method.text()}` failed ({e.code}): {scrub_secrets(e.message.bytes())}".bytes());
+            }
+        };
+        status := conn.status();
+        www_auth := conn.header(b"www-authenticate");
+        sid_hdr := conn.header(b"mcp-session-id");
+        if sid_hdr.len() > 0 {
+            self.http_session_id = sid_hdr;
+        }
+        if (status == 401) || (status == 403) || (status == 404) {
+            conn.close();
+            return (status, www_auth, None);
+        }
+        if (status == 202) || (status == 204) {
+            conn.close();
+            return (status, www_auth, None);
+        }
+        deadline := tool_builtins::now_ms() + timeout_ms;
+        if (status < 200) || (status > 299) {
+            err_body := match conn.read_body() {
+                d: u8[] => d,
+                e: prov_router::NetError => { _ := e; u8[] }
+            };
+            conn.close();
+            snippet := scrub_secrets(truncate_text(&err_body, 512).bytes());
+            if snippet.len() > 0 {
+                return failed(f"MCP server `{self.name}` returned HTTP {status} for `{method.text()}`: {snippet}".bytes());
+            }
+            return failed(f"MCP server `{self.name}` returned HTTP {status} for `{method.text()}`".bytes());
+        }
+        if !has_id {
+            conn.close();
+            return (status, www_auth, None);
+        }
+        ct := conn.header(b"content-type").bytes().to_lower();
+        if ct.contains(b"text/event-stream") {
+            r := self.http_read_sse(&mut conn, expected_id, method, deadline, auth_val, cancel)?;
+            return (status, www_auth, Some(r));
+        }
+        body := self.http_read_cancellable(&mut conn, method, deadline, cancel)?;
+        conn.close();
+        r := self.parse_http_json_response(&body, expected_id, method)?;
+        (status, www_auth, Some(r))
+    }
+
+    // Streamable HTTP POST with centralized Borg OAuth injection + single 401 refresh-and-retry.
+    fn http_post_auth<F: FnMut() -> bool>(&mut self, has_id: bool, expected_id: u64, payload: &[u8], method: &[u8], timeout_ms: u64, cancel: &mut F) -> McpError!(u64, McpResponse?) {
+        now := prov_auth::now_ms();
+        (auth_val, used_oauth, refresh_tok) := self.resolve_http_auth(now)?;
+        first := self.http_exchange_once(has_id, expected_id, payload, method, timeout_ms, auth_val.bytes(), cancel)?;
+        mut status := first.0;
+        mut www_auth := first.1;
+        mut resp := first.2;
+        if (status == 401) && used_oauth && (refresh_tok.len() > 0) {
+            fresh := refresh_oauth_token(self.http_borg_home.bytes(), self.name.bytes(), self.http_url.bytes(), refresh_tok.bytes(), prov_auth::now_ms())?;
+            retry_auth := f"{fresh.token_type} {fresh.access_token}";
+            retry := self.http_exchange_once(has_id, expected_id, payload, method, timeout_ms, retry_auth.bytes(), cancel)?;
+            status = retry.0;
+            www_auth = retry.1;
+            resp = retry.2;
+        }
+        if status == 401 {
+            (res_meta, scope, _) := parse_www_authenticate(www_auth.bytes());
+            return auth_required_err(
+                f"MCP server `{self.name}` requires authentication; run /mcp login {self.name}".bytes(),
+                res_meta.bytes(),
+                scope.bytes()
+            );
+        }
+        if status == 403 {
+            (res_meta, scope, err_code) := parse_www_authenticate(www_auth.bytes());
+            if (err_code == "insufficient_scope") || (res_meta.len() > 0) || (scope.len() > 0) {
+                return auth_required_err(
+                    f"MCP server `{self.name}` requires additional OAuth scopes; run /mcp login {self.name}".bytes(),
+                    res_meta.bytes(),
+                    scope.bytes()
+                );
+            }
+            return failed(f"MCP server `{self.name}` denied access (HTTP 403) for `{method.text()}`".bytes());
+        }
+        (status, resp)
+    }
+
+    fn http_initialize(&mut self) -> McpError!() {
+        self.proto.mode = McpMode::Legacy;
+        self.http_session_id = "".to_string();
+        self.http_protocol_version = "".to_string();
+        (id, line) := self.proto.raw_request(
+            "initialize",
+            jobj(json::Member[
+                jm("protocolVersion", jstr(HTTP_PROTOCOL_VERSION.bytes())),
+                jm("capabilities", jobj(json::Member[])),
+                jm("clientInfo", client_info())
+            ])
+        );
+        mut never := || false;
+        timeout := if self.http_timeout_ms > 0 { self.http_timeout_ms } else { REQUEST_TIMEOUT_MS };
+        (status, resp_opt) := self.http_post_auth(true, id, &line, b"initialize", timeout, &mut never)?;
+        if status == 404 {
+            return failed(f"MCP server `{self.name}` endpoint `{self.http_url}` returned HTTP 404".bytes());
+        }
+        let Some(r) = resp_opt else {
+            return failed(f"MCP server `{self.name}` returned no initialize response".bytes());
+        };
+        if let Some(e) = r.error.as_ref() {
+            return failed(f"MCP server `{self.name}` returned an error for initialize: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}".bytes());
+        }
+        mut ver := HTTP_PROTOCOL_VERSION.bytes().text();
+        if let Some(res) = r.result.as_ref() {
+            sv := get_str(res, b"protocolVersion");
+            if sv.len() > 0 {
+                ver = sv;
+            }
+        }
+        self.http_protocol_version = ver;
+        note := self.proto.notify("notifications/initialized", jobj(json::Member[]));
+        _ := self.http_post_auth(false, 0, &note, b"notifications/initialized", timeout, &mut never)?;
+        self.running = true;
+        ()
+    }
+
+    fn http_request<F: FnMut() -> bool>(&mut self, method: &str, params: json::Value, timeout_ms: u64, cancel: &mut F) -> McpError!json::Value {
+        eff_timeout := if self.http_timeout_ms > 0 { self.http_timeout_ms } else { timeout_ms };
+        had_session := self.http_session_id.len() > 0;
+        (id, line) := self.proto.request(method, clone_value(&params));
+        first := self.http_post_auth(true, id, &line, method.bytes(), eff_timeout, cancel)?;
+        mut status := first.0;
+        mut resp_opt := first.1;
+        // Streamable HTTP 404 with an existing Mcp-Session-Id means the remote session expired: re-initialize once.
+        if (status == 404) && had_session {
+            self.http_initialize()?;
+            (id2, line2) := self.proto.request(method, params);
+            retry := self.http_post_auth(true, id2, &line2, method.bytes(), eff_timeout, cancel)?;
+            status = retry.0;
+            resp_opt = retry.1;
+        }
+        if status == 404 {
+            return failed(f"MCP server `{self.name}` endpoint returned HTTP 404 for `{method}`".bytes());
+        }
+        let Some(r) = resp_opt else {
+            return failed(f"MCP server `{self.name}` returned no JSON-RPC response for `{method}`".bytes());
+        };
+        if let Some(e) = r.error.as_ref() {
+            text := json::to_text(e);
+            return failed(f"MCP server `{self.name}` returned an error for {method}: {truncate_text(text.bytes(), ERROR_TEXT_BYTES)}".bytes());
+        }
+        match r.result {
+            Some(v) => v,
+            None => failed(b"MCP response is missing result")
+        }
+    }
+
     // One request: its result, or an error naming the method.
     pub fn request<F: FnMut() -> bool>(&mut self, method: &str, params: json::Value, timeout_ms: u64, cancel: &mut F) -> McpError!json::Value {
+        if self.is_http {
+            return self.http_request(method, params, timeout_ms, cancel);
+        }
         (id, line) := self.proto.request(method, params);
         self.write_line(&line)?;
         r := self.await_response(id, method.bytes(), tool_builtins::now_ms() + timeout_ms, cancel)?;
@@ -924,9 +2273,37 @@ impl McpServerConn {
         }
     }
 
-    // Kills the process group, reaps it and closes the pipes. Idempotent.
+    // Kills the process group (stdio) or sends best-effort DELETE session teardown (HTTP). Idempotent.
     pub fn close(&mut self) {
         if !self.running {
+            return;
+        }
+        if self.is_http {
+            if self.http_session_id.len() > 0 {
+                auth_val := match self.resolve_http_auth(prov_auth::now_ms()) {
+                    a: (string, bool, string) => a.0,
+                    e: McpError => { _ := e; "".to_string() }
+                };
+                req := prov_types::HttpRequest {
+                    method: "DELETE".to_string(),
+                    url: self.http_url.bytes().text(),
+                    headers: self.build_http_headers(auth_val.bytes(), false),
+                    body: "".to_string(),
+                };
+                mut limits := prov_router::default_limits();
+                limits.connect_timeout_ms = HTTP_DELETE_TIMEOUT_MS;
+                limits.read_timeout_ms = HTTP_DELETE_TIMEOUT_MS;
+                limits.max_body = 65536;
+                match prov_router::send(&req, &limits) {
+                    c: prov_router::Connection => {
+                        mut conn := c;
+                        conn.close();
+                    },
+                    e: prov_router::NetError => { _ := e; }
+                }
+            }
+            self.running = false;
+            self.http_session_id = "".to_string();
             return;
         }
         self.drain_stderr();
@@ -991,17 +2368,29 @@ fn start_legacy(spec: &McpServerSpec) -> McpError!McpServerConn {
     }
     if problem.len() != 0 {
         conn.close();
-        return McpError { fault, message: f"failed to initialize MCP server `{spec.name}`: {problem}" };
+        return make_err(fault, f"failed to initialize MCP server `{spec.name}`: {problem}".bytes());
     }
     note := conn.proto.notify("notifications/initialized", jobj(json::Member[]));
     conn.write_line(&note)?;
     conn
 }
 
+fn start_http_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerConn {
+    if spec.url.len() == 0 {
+        return failed(f"MCP server `{spec.name}` is missing a url".bytes());
+    }
+    mut conn := McpServerConn::http(spec, borg_home);
+    conn.http_initialize()?;
+    conn
+}
+
 // Launches and handshakes one server (see the module comment for the negotiation).
-fn start_server(spec: &McpServerSpec) -> McpError!McpServerConn {
+fn start_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerConn {
     if spec.config_error.len() != 0 {
         return failed(f"MCP server `{spec.name}` is misconfigured: {spec.config_error}".bytes());
+    }
+    if is_http_spec(spec) {
+        return start_http_server(spec, borg_home);
     }
     if let Some(mode) = env_value(spec, b"BORG_MCP_PROTOCOL") {
         if mode == "legacy" {
@@ -1080,16 +2469,25 @@ fn list_tools(conn: &mut McpServerConn) -> McpError!ListedTool[] {
     for page in MAX_TOOL_PAGES {
         now := tool_builtins::now_ms();
         if now >= deadline {
-            return McpError { fault: McpFault::Timeout, message: "MCP tool discovery timed out".to_string() };
+            return make_err(McpFault::Timeout, b"MCP tool discovery timed out");
         }
-        (id, line) := conn.proto.tools_list(cursor.bytes());
-        conn.write_line(&line)?;
-        r := conn.await_response(id, b"tools/list", deadline, &mut never)?;
-        if let Some(e) = r.error.as_ref() {
-            return failed(f"MCP server `{conn.name}` returned an error for tools/list: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}".bytes());
-        }
-        let Some(result) = r.result else {
-            return failed(b"MCP response is missing result");
+        result := if conn.is_http {
+            mut params := json::Member[];
+            if cursor.len() != 0 {
+                params.push(jm("cursor", jstr(cursor.bytes())));
+            }
+            conn.http_request("tools/list", jobj(params), deadline - now, &mut never)?
+        } else {
+            (id, line) := conn.proto.tools_list(cursor.bytes());
+            conn.write_line(&line)?;
+            r := conn.await_response(id, b"tools/list", deadline, &mut never)?;
+            if let Some(e) = r.error.as_ref() {
+                return failed(f"MCP server `{conn.name}` returned an error for tools/list: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}".bytes());
+            }
+            match r.result {
+                Some(res) => res,
+                None => { return failed(b"MCP response is missing result"); }
+            }
         };
         next := tools_page(&result, &mut tools)?;
         if next.len() == 0 {
@@ -1135,6 +2533,7 @@ struct StartupFailure {
     key: u64,
     server: string,
     error: string,
+    auth_required: bool,
     at_ms: u64
 }
 
@@ -1143,14 +2542,18 @@ struct McpSlot {
     key: u64,
     conn: McpServerConn,
     // The last startup or transport error ("" while healthy).
-    error: string
+    error: string,
+    auth_required: bool,
+    www_resource_metadata: string,
+    www_scope: string
 }
 
 // The external MCP servers of one daemon.
 pub struct McpRuntime {
     slots: McpSlot[],
     tools: McpTool[],
-    failures: StartupFailure[]
+    failures: StartupFailure[],
+    borg_home: string
 }
 
 // The text blocks of an `isError: true` result, joined by newlines.
@@ -1216,16 +2619,61 @@ impl Drop for McpServerConn {
 
 impl McpRuntime {
     pub fn new(specs: McpServerSpec[]) -> McpRuntime {
-        mut rt := McpRuntime { slots: McpSlot[], tools: McpTool[], failures: StartupFailure[] };
+        mut rt := McpRuntime { slots: McpSlot[], tools: McpTool[], failures: StartupFailure[], borg_home: "".to_string() };
         rt.install(specs);
         rt
+    }
+
+    pub fn set_borg_home(&mut self, path: &[u8]) {
+        self.borg_home = path.text();
+    }
+
+    pub fn clear_failure_for(&mut self, server: &[u8]) {
+        for i in self.slots.len() {
+            if self.slots[i].spec.name.bytes() == server {
+                key := self.slots[i].key;
+                self.forget(key);
+                self.slots[i].error = "".to_string();
+                self.slots[i].auth_required = false;
+            }
+        }
+    }
+
+    pub fn disconnect_server(&mut self, server: &[u8]) {
+        for i in self.slots.len() {
+            if self.slots[i].spec.name.bytes() == server {
+                key := self.slots[i].key;
+                self.slots[i].conn.close();
+                self.drop_tools(i);
+                self.forget(key);
+                self.slots[i].error = "".to_string();
+                self.slots[i].auth_required = false;
+            }
+        }
+    }
+
+    pub fn oauth_hints_for(&self, server: &[u8]) -> (string, string) {
+        for s in &self.slots {
+            if s.spec.name.bytes() == server {
+                return (s.www_resource_metadata.bytes().text(), s.www_scope.bytes().text());
+            }
+        }
+        ("".to_string(), "".to_string())
     }
 
     fn install(&mut self, specs: McpServerSpec[]) {
         for s in specs {
             key := spec_key(&s);
             conn := McpServerConn::idle(s.name.bytes());
-            self.slots.push(McpSlot { spec: s, key, conn, error: "".to_string() });
+            self.slots.push(McpSlot {
+                spec: s,
+                key,
+                conn,
+                error: "".to_string(),
+                auth_required: false,
+                www_resource_metadata: "".to_string(),
+                www_scope: "".to_string(),
+            });
         }
     }
 
@@ -1249,7 +2697,7 @@ impl McpRuntime {
         self.install(specs);
     }
 
-    fn remembered(&self, key: u64, now_ms: u64) -> string? {
+    fn remembered(&self, key: u64, now_ms: u64) -> (string, bool)? {
         for f in &self.failures {
             if f.key != key {
                 continue;
@@ -1261,7 +2709,10 @@ impl McpRuntime {
             if age >= STARTUP_FAILURE_COOLDOWN_MS {
                 return None;
             }
-            return Some(f"{f.error} (recorded {age / 1000}s ago; not relaunched again until {(STARTUP_FAILURE_COOLDOWN_MS - age) / 1000}s from now)");
+            if f.auth_required {
+                return Some((f.error.bytes().text(), true));
+            }
+            return Some((f"{f.error} (recorded {age / 1000}s ago; not relaunched again until {(STARTUP_FAILURE_COOLDOWN_MS - age) / 1000}s from now)", false));
         }
         None
     }
@@ -1277,7 +2728,7 @@ impl McpRuntime {
         }
     }
 
-    fn remember(&mut self, key: u64, server: &[u8], error: &[u8], now_ms: u64) {
+    fn remember(&mut self, key: u64, server: &[u8], error: &[u8], auth_required: bool, now_ms: u64) {
         self.forget(key);
         while self.failures.len() >= MAX_REMEMBERED_FAILURES {
             mut oldest: u64 = 0;
@@ -1288,7 +2739,7 @@ impl McpRuntime {
             }
             self.failures.remove(oldest);
         }
-        self.failures.push(StartupFailure { key, server: server.text(), error: error.text(), at_ms: now_ms });
+        self.failures.push(StartupFailure { key, server: server.text(), error: error.text(), auth_required, at_ms: now_ms });
     }
 
     fn drop_tools(&mut self, server: u64) {
@@ -1304,7 +2755,7 @@ impl McpRuntime {
 
     // Handshakes slot `i` and registers its allowed tools; a duplicate full name fails the server.
     fn launch(&mut self, i: u64) -> McpError!() {
-        mut conn := start_server(&self.slots[i].spec)?;
+        mut conn := start_server(&self.slots[i].spec, self.borg_home.bytes())?;
         listed := list_tools(&mut conn)?;
         mut added := McpTool[];
         for t in listed {
@@ -1337,8 +2788,9 @@ impl McpRuntime {
 
     fn start_slot(&mut self, i: u64, now_ms: u64) {
         key := self.slots[i].key;
-        if let Some(why) = self.remembered(key, now_ms) {
-            self.slots[i].error = why;
+        if let Some(rem) = self.remembered(key, now_ms) {
+            self.slots[i].error = rem.0;
+            self.slots[i].auth_required = rem.1;
             return;
         }
         self.slots[i].conn.close();
@@ -1347,11 +2799,20 @@ impl McpRuntime {
             e: McpError => {
                 error := truncate_text(e.message.bytes(), 2048);
                 name := self.slots[i].spec.name.text();
-                self.remember(key, name.bytes(), error.bytes(), now_ms);
+                auth_req := e.fault == McpFault::AuthRequired;
+                if e.www_resource_metadata.len() > 0 {
+                    self.slots[i].www_resource_metadata = e.www_resource_metadata;
+                }
+                if e.www_scope.len() > 0 {
+                    self.slots[i].www_scope = e.www_scope;
+                }
+                self.remember(key, name.bytes(), error.bytes(), auth_req, now_ms);
                 self.slots[i].error = error;
+                self.slots[i].auth_required = auth_req;
             },
             _ => {
                 self.slots[i].error = "".to_string();
+                self.slots[i].auth_required = false;
                 self.forget(key);
             }
         }
@@ -1454,6 +2915,17 @@ impl McpRuntime {
                         self.slots[server].conn.close();
                         self.slots[server].error = e.message.text();
                     },
+                    .AuthRequired => {
+                        if e.www_resource_metadata.len() > 0 {
+                            self.slots[server].www_resource_metadata = e.www_resource_metadata;
+                        }
+                        if e.www_scope.len() > 0 {
+                            self.slots[server].www_scope = e.www_scope;
+                        }
+                        self.slots[server].conn.close();
+                        self.slots[server].error = e.message.text();
+                        self.slots[server].auth_required = true;
+                    },
                     _ => {}
                 }
                 call_error(e.message.bytes())
@@ -1471,23 +2943,41 @@ impl McpRuntime {
                     tools += 1;
                 }
             }
+            mut error := s.error.text();
+            mut auth_req := s.auth_required;
+            if !s.conn.is_running() {
+                if let Some(rem) = self.remembered(s.key, now_ms) {
+                    error = rem.0;
+                    auth_req = auth_req || rem.1;
+                }
+            }
             mut state := "not_started";
             if !s.spec.enabled {
                 state = "disabled";
             } else if s.conn.is_running() {
                 state = "running";
-            } else if s.error.len() != 0 {
+            } else if auth_req {
+                state = "auth_required";
+            } else if error.len() != 0 {
                 state = "failed";
             }
-            mut members := json::Member[jm("name", jstr(s.spec.name.bytes())), jm("enabled", json::Value::Bool(s.spec.enabled)), jm("state", jstr(state.bytes())), jm("tools", json::Value::Int(tools.i64()))];
-            if s.conn.is_running() {
-                members.push(jm("protocol", jstr(s.conn.proto.version().bytes())));
-                members.push(jm("pid", json::Value::Int(s.conn.pid().i64())));
+            transport := if is_http_spec(&s.spec) { "http" } else { "stdio" };
+            mut members := json::Member[
+                jm("name", jstr(s.spec.name.bytes())),
+                jm("transport", jstr(transport.bytes())),
+                jm("enabled", json::Value::Bool(s.spec.enabled)),
+                jm("state", jstr(state.bytes())),
+                jm("tools", json::Value::Int(tools.i64())),
+                jm("auth_required", json::Value::Bool(auth_req))
+            ];
+            if is_http_spec(&s.spec) {
+                authed := has_oauth_token(self.borg_home.bytes(), s.spec.name.bytes(), s.spec.url.bytes());
+                members.push(jm("authenticated", json::Value::Bool(authed)));
             }
-            mut error := s.error.text();
-            if !s.conn.is_running() {
-                if let Some(why) = self.remembered(s.key, now_ms) {
-                    error = why;
+            if s.conn.is_running() {
+                members.push(jm("protocol", jstr(s.conn.protocol_version().bytes())));
+                if !s.conn.is_http {
+                    members.push(jm("pid", json::Value::Int(s.conn.pid().i64())));
                 }
             }
             if error.len() != 0 {

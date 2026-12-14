@@ -5,6 +5,18 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- Centralized HTTP MCP OAuth gateway: `borgd` now connects remote Streamable
+  HTTP MCP servers (`[mcp.<name>]` / `[mcp.servers.<name>]` / `.borg/mcp.json`
+  with `url`, optional `headers`, `bearer_token_env`, and `oauth = true` or
+  `[mcp.<name>.oauth]`), supporting JSON and `text/event-stream` SSE responses,
+  `Mcp-Session-Id` persistence, automatic re-initialization on expired sessions,
+  and cancellable calls. OAuth 2.1 + PKCE sign-in (`mcp.auth.start/poll/code/cancel/logout`
+  RPCs and `/mcp login|code|cancel|logout|reload` in the TUI) supports RFC 9728
+  Protected Resource Metadata, RFC 8414/OIDC discovery, RFC 7591 Dynamic Client
+  Registration, and automatic token refresh with `0600` locked credential
+  storage in `~/.borg/mcp-oauth.json` bound to each server's canonical URL —
+  keeping OAuth tokens out of `agent.toml` and ACP provider subprocesses while
+  exposing remote MCP tools across native turns, Code Mode, and ACP.
 - Restart-cancelled background work notes: `borgd` now persists active
   background jobs (`sh-N`, `py-N`, `js-N`) and undelivered `<background-updates>`
   in `session-prefs`. After a daemon restart (self-update, shutdown, or crash),

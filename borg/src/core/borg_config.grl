@@ -1436,6 +1436,17 @@ pub struct McpServerConfig {
     // 0 = the client's default.
     pub timeout_ms: u64,
     pub allowed_tools: string[],
+    // Optional env var carrying a static Bearer token for HTTP MCP servers.
+    pub bearer_token_env: string,
+    // Centralized Borg-managed OAuth 2.1 + PKCE settings for HTTP MCP servers.
+    pub oauth_enabled: bool,
+    pub oauth_client_id: string,
+    pub oauth_client_secret_env: string,
+    pub oauth_authorization_url: string,
+    pub oauth_token_url: string,
+    pub oauth_registration_url: string,
+    pub oauth_scopes: string[],
+    pub oauth_redirect_uri: string,
     // Why the entry is malformed ("" when it is not).
     pub config_error: string
 }
@@ -1455,6 +1466,62 @@ fn pairs_of(node: &Toml, out: &mut KeyValue[]) -> bool {
     }
 }
 
+fn parse_mcp_oauth(node: &Toml, s: &mut McpServerConfig, base: &str) -> bool {
+    match node {
+        .Table(entries) => {
+            s.oauth_enabled = true;
+            for e in entries {
+                key: &str = &e.key;
+                mut ok := false;
+                match &e.value {
+                    .Bool(b) => {
+                        if key == "enabled" {
+                            s.oauth_enabled = b;
+                            ok = true;
+                        }
+                    },
+                    .Str(text) => {
+                        if key == "client_id" {
+                            s.oauth_client_id = owned(text.bytes());
+                            ok = true;
+                        } else if key == "client_secret_env" {
+                            s.oauth_client_secret_env = owned(text.bytes());
+                            ok = true;
+                        } else if key == "authorization_url" {
+                            s.oauth_authorization_url = owned(text.bytes());
+                            ok = true;
+                        } else if key == "token_url" {
+                            s.oauth_token_url = owned(text.bytes());
+                            ok = true;
+                        } else if key == "registration_url" {
+                            s.oauth_registration_url = owned(text.bytes());
+                            ok = true;
+                        } else if key == "redirect_uri" {
+                            s.oauth_redirect_uri = owned(text.bytes());
+                            ok = true;
+                        }
+                    },
+                    .Arr(_) => {
+                        if key == "scopes" {
+                            ok = strings_of(&e.value, &mut s.oauth_scopes);
+                        }
+                    },
+                    _ => {}
+                }
+                if !ok {
+                    s.config_error = f"{base}.oauth.{key} is not a valid setting";
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {
+            s.config_error = f"{base}.oauth is not a valid setting";
+            return false;
+        }
+    }
+}
+
 fn mcp_server(name: &str, node: &Toml, base: &str) -> McpServerConfig {
     mut s := McpServerConfig {
         name: name.to_string(),
@@ -1467,6 +1534,15 @@ fn mcp_server(name: &str, node: &Toml, base: &str) -> McpServerConfig {
         headers: [],
         timeout_ms: 0,
         allowed_tools: [],
+        bearer_token_env: "".to_string(),
+        oauth_enabled: false,
+        oauth_client_id: "".to_string(),
+        oauth_client_secret_env: "".to_string(),
+        oauth_authorization_url: "".to_string(),
+        oauth_token_url: "".to_string(),
+        oauth_registration_url: "".to_string(),
+        oauth_scopes: [],
+        oauth_redirect_uri: "".to_string(),
         config_error: "".to_string()
     };
     match node {
@@ -1479,6 +1555,9 @@ fn mcp_server(name: &str, node: &Toml, base: &str) -> McpServerConfig {
                         if key == "enabled" {
                             s.enabled = b;
                             ok = true;
+                        } else if key == "oauth" {
+                            s.oauth_enabled = b;
+                            ok = true;
                         }
                     },
                     .Str(text) => {
@@ -1490,6 +1569,9 @@ fn mcp_server(name: &str, node: &Toml, base: &str) -> McpServerConfig {
                             ok = true;
                         } else if key == "transport" {
                             s.transport = lowered(text);
+                            ok = true;
+                        } else if key == "bearer_token_env" {
+                            s.bearer_token_env = owned(text.bytes());
                             ok = true;
                         }
                     },
@@ -1511,6 +1593,11 @@ fn mcp_server(name: &str, node: &Toml, base: &str) -> McpServerConfig {
                             ok = pairs_of(&e.value, &mut s.env);
                         } else if key == "headers" {
                             ok = pairs_of(&e.value, &mut s.headers);
+                        } else if key == "oauth" {
+                            if !parse_mcp_oauth(&e.value, &mut s, base) {
+                                return s;
+                            }
+                            ok = true;
                         }
                     }
                 }
@@ -1539,6 +1626,8 @@ fn mcp_server(name: &str, node: &Toml, base: &str) -> McpServerConfig {
     } else if s.transport == "http" {
         if s.url.len() == 0 {
             s.config_error = f"{base}.url is required";
+        } else if !s.url.starts_with("http://") && !s.url.starts_with("https://") {
+            s.config_error = f"{base}.url must start with http:// or https://";
         }
     } else {
         s.config_error = f"{base}.transport must be stdio or http";
@@ -1614,6 +1703,38 @@ pub fn mcp_server_toml(s: &McpServerConfig) -> Toml {
     }
     if s.allowed_tools.len() > 0 {
         entries.push(TomlEntry { key: "allowed_tools".to_string(), value: strings_toml(&s.allowed_tools) });
+    }
+    if s.bearer_token_env.len() > 0 {
+        entries.push(TomlEntry { key: "bearer_token_env".to_string(), value: Toml::Str(owned(s.bearer_token_env.bytes())) });
+    }
+    has_oauth_fields := (s.oauth_client_id.len() > 0) || (s.oauth_client_secret_env.len() > 0) || (s.oauth_authorization_url.len() > 0) || (s.oauth_token_url.len() > 0) || (s.oauth_registration_url.len() > 0) || (s.oauth_scopes.len() > 0) || (s.oauth_redirect_uri.len() > 0);
+    if has_oauth_fields {
+        mut oe: TomlEntry[] = [];
+        oe.push(TomlEntry { key: "enabled".to_string(), value: Toml::Bool(s.oauth_enabled) });
+        if s.oauth_client_id.len() > 0 {
+            oe.push(TomlEntry { key: "client_id".to_string(), value: Toml::Str(owned(s.oauth_client_id.bytes())) });
+        }
+        if s.oauth_client_secret_env.len() > 0 {
+            oe.push(TomlEntry { key: "client_secret_env".to_string(), value: Toml::Str(owned(s.oauth_client_secret_env.bytes())) });
+        }
+        if s.oauth_authorization_url.len() > 0 {
+            oe.push(TomlEntry { key: "authorization_url".to_string(), value: Toml::Str(owned(s.oauth_authorization_url.bytes())) });
+        }
+        if s.oauth_token_url.len() > 0 {
+            oe.push(TomlEntry { key: "token_url".to_string(), value: Toml::Str(owned(s.oauth_token_url.bytes())) });
+        }
+        if s.oauth_registration_url.len() > 0 {
+            oe.push(TomlEntry { key: "registration_url".to_string(), value: Toml::Str(owned(s.oauth_registration_url.bytes())) });
+        }
+        if s.oauth_scopes.len() > 0 {
+            oe.push(TomlEntry { key: "scopes".to_string(), value: strings_toml(&s.oauth_scopes) });
+        }
+        if s.oauth_redirect_uri.len() > 0 {
+            oe.push(TomlEntry { key: "redirect_uri".to_string(), value: Toml::Str(owned(s.oauth_redirect_uri.bytes())) });
+        }
+        entries.push(TomlEntry { key: "oauth".to_string(), value: Toml::Table(oe) });
+    } else if s.oauth_enabled {
+        entries.push(TomlEntry { key: "oauth".to_string(), value: Toml::Bool(true) });
     }
     entries.push(TomlEntry { key: "enabled".to_string(), value: Toml::Bool(s.enabled) });
     Toml::Table(entries)

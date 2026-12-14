@@ -9,9 +9,13 @@ use json;
 use process;
 use ffi_sys;
 use borg_config;
+use prov_types;
+use prov_auth;
+use prov_router;
 use tool_mcp;
 use tool_lsp;
 use rt_lsp;
+use tool_builtins;
 
 extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
 
@@ -72,12 +76,26 @@ fn count_lines(path: &[u8], line: &[u8]) -> u64 {
 fn server(dir: &string, name: &str, mode: &str) -> tool_mcp::McpServerSpec {
     tool_mcp::McpServerSpec {
         name: name.to_string(),
+        transport: "stdio".to_string(),
         enabled: true,
         command: "python3".to_string(),
         args: string[f"{dir}/fake_mcp.py", mode.to_string()],
         env_keys: string["MCP_LOG"],
         env_vals: string[f"{dir}/{mode}.log"],
+        url: "".to_string(),
+        header_keys: string[],
+        header_vals: string[],
+        timeout_ms: 0,
         allowed_tools: string[],
+        bearer_token_env: "".to_string(),
+        oauth_enabled: false,
+        oauth_client_id: "".to_string(),
+        oauth_client_secret_env: "".to_string(),
+        oauth_authorization_url: "".to_string(),
+        oauth_token_url: "".to_string(),
+        oauth_registration_url: "".to_string(),
+        oauth_scopes: string[],
+        oauth_redirect_uri: "".to_string(),
         config_error: "".to_string(),
     }
 }
@@ -713,11 +731,282 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     check(t, (last.len() == 1) && !alive(last[0]), "shutdown_all stops every server");
 }
 
+
+fn http_spec(name: &str, url: &str) -> tool_mcp::McpServerSpec {
+    tool_mcp::McpServerSpec {
+        name: name.to_string(),
+        transport: "http".to_string(),
+        enabled: true,
+        command: "".to_string(),
+        args: string[],
+        env_keys: string[],
+        env_vals: string[],
+        url: url.to_string(),
+        header_keys: string["X-Custom".to_string()],
+        header_vals: string["borg-gw".to_string()],
+        timeout_ms: 15000,
+        allowed_tools: string[],
+        bearer_token_env: "".to_string(),
+        oauth_enabled: true,
+        oauth_client_id: "".to_string(),
+        oauth_client_secret_env: "".to_string(),
+        oauth_authorization_url: "".to_string(),
+        oauth_token_url: "".to_string(),
+        oauth_registration_url: "".to_string(),
+        oauth_scopes: string[],
+        oauth_redirect_uri: "".to_string(),
+        config_error: "".to_string(),
+    }
+}
+
+fn http_get_simple(url: &[u8]) -> (u64, string) {
+    req := prov_types::HttpRequest {
+        method: "GET".to_string(),
+        url: url.text(),
+        headers: prov_types::Header[],
+        body: "".to_string(),
+    };
+    match prov_router::send(&req, &prov_router::default_limits()) {
+        c: prov_router::Connection => {
+            mut conn := c;
+            st := conn.status();
+            body := conn.read_body() ?? u8[];
+            conn.close();
+            (st, body.to_text_lossy())
+        },
+        e: prov_router::NetError => { _ := e; (0, "".to_string()) }
+    }
+}
+
+fn mcp_http_oauth_tests(t: &mut Tally, dir: &string) {
+    (rm, sc, ec) := tool_mcp::parse_www_authenticate(b"Bearer realm=\"mcp\", resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\", scope=\"tools:read tools:write\", error=\"insufficient_scope\"");
+    check(t, (rm == "https://mcp.example.com/.well-known/oauth-protected-resource/mcp") && (sc == "tools:read tools:write") && (ec == "insufficient_scope"), "http mcp: parses WWW-Authenticate resource_metadata, scope, and error");
+    check(t, tool_mcp::safe_oauth_url(b"https://auth.example.com/token") && tool_mcp::safe_oauth_url(b"http://127.0.0.1:9999/token") && !tool_mcp::safe_oauth_url(b"http://evil.example.com/token") && !tool_mcp::safe_oauth_url(b"file:///etc/passwd"), "http mcp: rejects insecure non-loopback OAuth URLs");
+
+    script := f"{dir}/fake_http_mcp.py";
+    fs::write(script.bytes(), FAKE_HTTP_MCP.bytes()).expect("write succeeds");
+    mut argv := string["python3".to_string(), script];
+    mut srv := prov_router::spawn_child(&argv, b"").expect("spawn mock http mcp");
+    defer srv.close(2000);
+    line := srv.read_line(10000).expect("mock http mcp port");
+    info := prov_types::parse_json(line.bytes()).expect("parse mock info");
+    base := prov_types::text_of(&info, b"url");
+    mcp_url := f"{base}/mcp";
+    borg_home := f"{dir}/borg-home";
+    fs::create_dir_all(borg_home.bytes()).expect("mkdir borg_home");
+
+    mut rt := tool_mcp::McpRuntime::new(tool_mcp::McpServerSpec[http_spec("remote", &mcp_url)]);
+    rt.set_borg_home(borg_home.bytes());
+    t0 := now_ms();
+
+    schemas0 := rt.tool_schemas(t0);
+    st0 := json::parse(rt.status_json(t0).bytes()).expect("parse status0");
+    r0 := status_of(&st0, b"remote");
+    (hint_rm, hint_sc) := rt.oauth_hints_for(b"remote");
+    check(t, (schemas0.len() == 0) && (tool_lsp::get_str(&r0, b"state") == "auth_required") && contains(hint_rm.bytes(), b"/.well-known/oauth-protected-resource/mcp") && (hint_sc == "tools:read"), &f"http mcp: 401 marks auth_required and captures RFC 9728 hints ({rt.status_json(t0)})");
+
+    spec := http_spec("remote", &mcp_url);
+    mut flow := tool_mcp::McpOAuthFlow::begin(borg_home.bytes(), &spec, hint_rm.bytes(), hint_sc.bytes(), prov_auth::now_ms()).expect("oauth begin");
+    check(t, contains(flow.authorize_url.bytes(), b"code_challenge_method=S256") && contains(flow.authorize_url.bytes(), b"client_id=dcr-client-1") && contains(flow.authorize_url.bytes(), b"resource="), &f"http mcp: PKCE authorize URL includes DCR client_id, S256 challenge, and RFC 8707 resource ({flow.authorize_url})");
+
+    (ast, cb_url) := http_get_simple(flow.authorize_url.bytes());
+    check(t, (ast == 200) && contains(cb_url.bytes(), b"http://127.0.0.1:"), &f"http mcp: mock authorize approved ({ast} {cb_url})");
+    mut done_ok := false;
+    deadline_cb := now_ms() + 5000;
+    while now_ms() < deadline_cb {
+        match flow.poll(prov_auth::now_ms()) {
+            .Completed(_) => { done_ok = true; break; },
+            .Failed(why) => { println(f"FAIL oauth poll: {why}"); break; },
+            .Waiting => {
+                tool_builtins::wait_fds(&[], 0, 10);
+            }
+        }
+    }
+    check(t, done_ok && tool_mcp::has_oauth_token(borg_home.bytes(), b"remote", mcp_url.bytes()), "http mcp: loopback PKCE exchanges code and persists token in Borg secret store");
+    check(t, !tool_mcp::has_oauth_token(borg_home.bytes(), b"remote", f"{base}/evil".bytes()), "http mcp: stored OAuth token is strictly bound to server URL");
+
+    rt.clear_failure_for(b"remote");
+    schemas1 := rt.tool_schemas(t0 + 100);
+    st1 := json::parse(rt.status_json(t0 + 100).bytes()).expect("parse status1");
+    r1 := status_of(&st1, b"remote");
+    check(t, (schemas1.len() == 3) && (tool_lsp::get_str(&r1, b"state") == "running") && (tool_lsp::get_str(&r1, b"protocol") == "2025-06-18"), &f"http mcp: connects and lists tools after OAuth ({rt.status_json(t0 + 100)})");
+
+    jres := rt.call_tool(b"mcp__remote__echo_json", b"{\"msg\":\"hello\"}", t0 + 100);
+    check(t, jres.ok && contains(jres.content.bytes(), b"json:hello:tok-1:borg-gw"), &f"http mcp: JSON tool call carries OAuth bearer and custom header ({jres.content})");
+
+    sres := rt.call_tool(b"mcp__remote__echo_sse", b"{\"msg\":\"stream\"}", t0 + 100);
+    check(t, sres.ok && contains(sres.content.bytes(), b"sse:stream:sid-1"), &f"http mcp: SSE tool call streams response and preserves Mcp-Session-Id ({sres.content})");
+
+    _ := http_get_simple(f"{base}/_expire_session".bytes());
+    r_reinit := rt.call_tool(b"mcp__remote__echo_json", b"{\"msg\":\"after404\"}", t0 + 100);
+    check(t, r_reinit.ok && contains(r_reinit.content.bytes(), b"json:after404:tok-1:borg-gw"), &f"http mcp: 404 session expiry triggers transparent re-initialize ({r_reinit.content})");
+
+    _ := http_get_simple(f"{base}/_expire_token".bytes());
+    r_ref := rt.call_tool(b"mcp__remote__echo_json", b"{\"msg\":\"refreshed\"}", t0 + 100);
+    check(t, r_ref.ok && contains(r_ref.content.bytes(), b"json:refreshed:tok-2:borg-gw"), &f"http mcp: 401 triggers automatic refresh_token rotation and retry ({r_ref.content})");
+    tok_after := tool_mcp::load_oauth_token(borg_home.bytes(), b"remote", mcp_url.bytes()).expect("refreshed token stored");
+    check(t, (tok_after.access_token == "tok-2") && (tok_after.refresh_token == "ref-2"), "http mcp: rotated access_token and refresh_token persisted");
+
+    rt.shutdown();
+    (_, stats_txt) := http_get_simple(f"{base}/_stats".bytes());
+    check(t, contains(stats_txt.bytes(), b"\"deletes\": 1") || contains(stats_txt.bytes(), b"\"deletes\":1"), &f"http mcp: shutdown sends DELETE session teardown ({stats_txt})");
+}
+
+const FAKE_HTTP_MCP: string = "import base64, hashlib, http.server, json, sys, threading, urllib.parse, urllib.request
+state = {'session': 0, 'active_sid': None, 'valid_tok': 'tok-1', 'valid_ref': 'ref-1', 'pkce': {}, 'deletes': 0}
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, code, body, ct='application/json', headers=None):
+        data = body.encode('utf-8') if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header('Content-Type', ct)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Connection', 'close')
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path)
+        origin = f'http://127.0.0.1:{self.server.server_port}'
+        if p.path == '/.well-known/oauth-protected-resource/mcp':
+            self._send(200, json.dumps({'resource': f'{origin}/mcp', 'authorization_servers': [origin], 'scopes_supported': ['tools:read']}))
+            return
+        if p.path == '/.well-known/oauth-authorization-server':
+            self._send(200, json.dumps({
+                'issuer': origin,
+                'authorization_endpoint': f'{origin}/authorize',
+                'token_endpoint': f'{origin}/token',
+                'registration_endpoint': f'{origin}/register',
+                'code_challenge_methods_supported': ['S256']
+            }))
+            return
+        if p.path == '/authorize':
+            q = urllib.parse.parse_qs(p.query)
+            code = 'code-ok-1'
+            state['pkce'][code] = {
+                'challenge': q.get('code_challenge', [''])[0],
+                'redirect': q.get('redirect_uri', [''])[0],
+                'client_id': q.get('client_id', [''])[0],
+                'resource': q.get('resource', [''])[0],
+            }
+            cb = q['redirect_uri'][0] + '?code=' + code + '&state=' + urllib.parse.quote(q['state'][0])
+            def _visit(u=cb):
+                try:
+                    urllib.request.urlopen(u, timeout=5).read()
+                except Exception:
+                    pass
+            threading.Thread(target=_visit, daemon=True).start()
+            self._send(200, cb, ct='text/plain')
+            return
+        if p.path == '/_expire_session':
+            state['active_sid'] = 'expired'
+            self._send(200, '{}')
+            return
+        if p.path == '/_expire_token':
+            state['valid_tok'] = 'tok-2'
+            self._send(200, '{}')
+            return
+        if p.path == '/_stats':
+            self._send(200, json.dumps({'deletes': state['deletes']}))
+            return
+        self._send(404, '{}')
+
+    def do_DELETE(self):
+        if self.path == '/mcp' and self.headers.get('Mcp-Session-Id'):
+            state['deletes'] += 1
+        self._send(204, b'')
+
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length') or '0')
+        raw = self.rfile.read(n).decode('utf-8') if n else ''
+        origin = f'http://127.0.0.1:{self.server.server_port}'
+        if self.path == '/register':
+            doc = json.loads(raw)
+            self._send(201, json.dumps({'client_id': 'dcr-client-1', 'redirect_uris': doc.get('redirect_uris', [])}))
+            return
+        if self.path == '/token':
+            q = urllib.parse.parse_qs(raw)
+            gt = q.get('grant_type', [''])[0]
+            if gt == 'authorization_code':
+                code = q.get('code', [''])[0]
+                ver = q.get('code_verifier', [''])[0]
+                rec = state['pkce'].get(code)
+                expected = base64.urlsafe_b64encode(hashlib.sha256(ver.encode()).digest()).rstrip(b'=').decode()
+                if not rec or rec['challenge'] != expected:
+                    self._send(400, json.dumps({'error': 'invalid_grant'}))
+                    return
+                self._send(200, json.dumps({'access_token': 'tok-1', 'refresh_token': 'ref-1', 'token_type': 'Bearer', 'expires_in': 3600, 'scope': 'tools:read'}))
+                return
+            if gt == 'refresh_token':
+                if q.get('refresh_token', [''])[0] != state['valid_ref']:
+                    self._send(400, json.dumps({'error': 'invalid_grant'}))
+                    return
+                state['valid_tok'] = 'tok-2'
+                state['valid_ref'] = 'ref-2'
+                self._send(200, json.dumps({'access_token': 'tok-2', 'refresh_token': 'ref-2', 'token_type': 'Bearer', 'expires_in': 3600, 'scope': 'tools:read'}))
+                return
+            self._send(400, '{}')
+            return
+        if self.path == '/mcp':
+            auth = self.headers.get('Authorization', '')
+            if auth != 'Bearer ' + state['valid_tok']:
+                self._send(401, json.dumps({'error': 'unauthorized'}), headers={
+                    'WWW-Authenticate': f'Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\", scope=\"tools:read\"'
+                })
+                return
+            msg = json.loads(raw)
+            method = msg.get('method', '')
+            rid = msg.get('id')
+            if method == 'initialize':
+                state['session'] += 1
+                sid = f'sid-{state[\"session\"]}'
+                state['active_sid'] = sid
+                self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2025-06-18', 'capabilities': {}, 'serverInfo': {'name': 'fake-http', 'version': '1'}}}), headers={'Mcp-Session-Id': sid})
+                return
+            if method == 'notifications/initialized':
+                self._send(202, b'')
+                return
+            sid = self.headers.get('Mcp-Session-Id', '')
+            if sid != state['active_sid']:
+                self._send(404, json.dumps({'error': 'session expired'}))
+                return
+            if method == 'tools/list':
+                self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [
+                    {'name': 'echo_json', 'description': 'JSON echo'},
+                    {'name': 'echo_sse', 'description': 'SSE echo'},
+                    {'name': 'ping', 'description': 'Ping'}
+                ]}}))
+                return
+            if method == 'tools/call':
+                params = msg.get('params') or {}
+                tname = params.get('name')
+                arg = (params.get('arguments') or {}).get('msg', '')
+                tok = auth.split(' ', 1)[1]
+                hdr_x = self.headers.get('X-Custom', '')
+                if tname == 'echo_sse':
+                    payload = json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': f'sse:{arg}:{sid}'}]}})
+                    sse = f'event: message\\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}}\\n\\nevent: message\\ndata: {payload}\\n\\n'
+                    self._send(200, sse, ct='text/event-stream')
+                    return
+                self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': f'json:{arg}:{tok}:{hdr_x}'}]}}))
+                return
+        self._send(404, '{}')
+
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+print(json.dumps({'url': f'http://127.0.0.1:{srv.server_port}'}), flush=True)
+srv.serve_forever()
+";
+
 pub fn main() {
     mut t := Tally { pass: 0, fail: 0 };
     dir := scratch();
     mcp_naming_tests(&mut t);
     mcp_runtime_tests(&mut t, &dir);
+    mcp_http_oauth_tests(&mut t, &dir);
     lsp_unit_tests(&mut t, &dir);
     lsp_pool_tests(&mut t, &dir);
     fs::remove_dir_all(dir.bytes()) ?? ();

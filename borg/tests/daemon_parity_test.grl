@@ -838,10 +838,40 @@ fn test_mcp_lsp(t: &mut Tally, mock: &str) {
     st := sub(&rpc(&mut r, &mut d, 1, "mcp.status", "{}"), b"result");
     fake := server_row(&st, "fake");
     check(t, rt_daemon::jget_bool(&fake, b"connected") && (rt_daemon::jget_u64(&fake, b"tool_count", 0) == 1) && (text_at(&fake, b"transport") == "stdio"), f"mcp.status: the server is connected ({json::to_text(&st)})");
-    added := sub(&rpc(&mut r, &mut d, 2, "mcp.add", "{\"name\":\"web\",\"transport\":\"http\",\"url\":\"https://mcp.example.com\"}"), b"result");
+    // Centralized HTTP MCP OAuth gateway through borgd: mcp.add -> auth_required ->
+    // mcp.auth.start -> mcp.auth.code -> connected -> direct + Code Mode tool calls ->
+    // secrets isolated in ~/.borg/mcp-oauth.json (never in agent.toml) -> logout -> remove.
+    http_py := f"{root}/http_mcp.py";
+    write_text(&http_py, "import base64, hashlib, http.server, json, urllib.parse\npkce = {}\nclass H(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def _s(self, c, b, ct='application/json', h=None):\n        d = b.encode() if isinstance(b, str) else b\n        self.send_response(c); self.send_header('Content-Type', ct); self.send_header('Content-Length', str(len(d))); self.send_header('Connection', 'close')\n        for k, v in (h or {}).items(): self.send_header(k, v)\n        self.end_headers()\n        if d: self.wfile.write(d)\n    def do_GET(self):\n        p = urllib.parse.urlparse(self.path); o = f'http://127.0.0.1:{self.server.server_port}'\n        if p.path == '/.well-known/oauth-protected-resource/mcp':\n            return self._s(200, json.dumps({'resource': f'{o}/mcp', 'authorization_servers': [o], 'scopes_supported': ['mcp:tools']}))\n        if p.path == '/.well-known/oauth-authorization-server':\n            return self._s(200, json.dumps({'issuer': o, 'authorization_endpoint': f'{o}/auth', 'token_endpoint': f'{o}/tok', 'registration_endpoint': f'{o}/reg'}))\n        if p.path == '/auth':\n            q = urllib.parse.parse_qs(p.query)\n            pkce['c1'] = q.get('code_challenge', [''])[0]\n            return self._s(200, q['redirect_uri'][0] + '?code=c1&state=' + urllib.parse.quote(q['state'][0]), 'text/plain')\n        self._s(404, '{}')\n    def do_DELETE(self):\n        self._s(204, b'')\n    def do_POST(self):\n        n = int(self.headers.get('Content-Length') or '0'); raw = self.rfile.read(n).decode() if n else ''\n        o = f'http://127.0.0.1:{self.server.server_port}'\n        if self.path == '/reg':\n            return self._s(201, json.dumps({'client_id': 'daemon-cid'}))\n        if self.path == '/tok':\n            q = urllib.parse.parse_qs(raw); ver = q.get('code_verifier', [''])[0]\n            exp = base64.urlsafe_b64encode(hashlib.sha256(ver.encode()).digest()).rstrip(b'=').decode()\n            if pkce.get(q.get('code', [''])[0]) != exp: return self._s(400, '{}')\n            return self._s(200, json.dumps({'access_token': 'daemon-secret-tok', 'refresh_token': 'daemon-ref-1', 'expires_in': 3600}))\n        if self.path == '/mcp':\n            if self.headers.get('Authorization') != 'Bearer daemon-secret-tok':\n                return self._s(401, '{}', h={'WWW-Authenticate': f'Bearer resource_metadata=\"{o}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp:tools\"'})\n            m = json.loads(raw); meth = m.get('method'); rid = m.get('id')\n            if meth == 'initialize': return self._s(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2025-06-18', 'capabilities': {}}}), h={'Mcp-Session-Id': 'dsid-1'})\n            if meth == 'notifications/initialized': return self._s(202, b'')\n            if meth == 'tools/list': return self._s(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'ping', 'description': 'Remote ping'}]}}))\n            if meth == 'tools/call':\n                who = ((m.get('params') or {}).get('arguments') or {}).get('who', '')\n                return self._s(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': f'remote-pong:{who}'}]}}))\n        self._s(404, '{}')\nsrv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)\nprint(json.dumps({'url': f'http://127.0.0.1:{srv.server_port}'}), flush=True)\nsrv.serve_forever()\n");
+    (mut http_child, http_base) := start_script(&http_py);
+    defer http_child.close(2000);
+    http_url := f"{http_base}/mcp";
+    added := sub(&rpc(&mut r, &mut d, 2, "mcp.add", &f"{{\"name\":\"web\",\"transport\":\"http\",\"url\":\"{http_url}\",\"oauth\":true}}"), b"result");
     web := server_row(&added, "web");
-    check(t, (text_at(&web, b"transport") == "http") && !rt_daemon::jget_bool(&web, b"connected") && contains(text_at(&web, b"error").bytes(), b"not supported"), "mcp.add: an http server is persisted and reported, not silently dropped");
+    check(t, (text_at(&web, b"transport") == "http") && !rt_daemon::jget_bool(&web, b"connected") && (text_at(&web, b"state") == "auth_required") && (text_at(&web, b"auth_state") == "required"), f"mcp.add: an http oauth server reports auth_required ({json::to_text(&web)})");
     check(t, contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[mcp.web]"), "mcp.add: written to agent.toml");
+
+    started_auth := sub(&rpc(&mut r, &mut d, 21, "mcp.auth.start", "{\"name\":\"web\"}"), b"result");
+    auth_url := text_at(&started_auth, b"authorize_url");
+    check(t, rt_daemon::jget_bool(&started_auth, b"started") && contains(auth_url.bytes(), b"code_challenge_method=S256"), f"mcp.auth.start: returns PKCE authorize URL ({json::to_text(&started_auth)})");
+    // Simulate user approving on another device and pasting callback URL via mcp.auth.code.
+    mut auth_req := prov_types::HttpRequest { method: "GET".to_string(), url: auth_url, headers: prov_types::Header[], body: "".to_string() };
+    mut aconn := prov_router::send(&auth_req, &prov_router::default_limits()).expect("mock auth approve");
+    cb_url := (aconn.read_body() ?? u8[]).to_text_lossy();
+    aconn.close();
+    coded := sub(&rpc(&mut r, &mut d, 22, "mcp.auth.code", &f"{{\"code\":\"{cb_url}\"}}"), b"result");
+    check(t, rt_daemon::jget_bool(&coded, b"ok") && !rt_daemon::jget_bool(&coded, b"active"), f"mcp.auth.code: completes OAuth exchange ({json::to_text(&coded)})");
+    st_authed := sub(&rpc(&mut r, &mut d, 23, "mcp.status", "{}"), b"result");
+    web_live := server_row(&st_authed, "web");
+    check(t, rt_daemon::jget_bool(&web_live, b"connected") && (text_at(&web_live, b"auth_state") == "authenticated") && (rt_daemon::jget_u64(&web_live, b"tool_count", 0) == 1), f"mcp.status: HTTP OAuth server connects after sign-in ({json::to_text(&web_live)})");
+    (hok, hout) := d.dispatch_tool(si, b"mcp__web__ping", b"{\"who\":\"direct\"}");
+    check(t, hok && contains(hout.bytes(), b"remote-pong:direct"), f"mcp: direct model call reaches authenticated HTTP MCP server ({hout})");
+    (hcok, hcout) := d.dispatch_tool(si, b"python", b"{\"code\":\"borg.mcp('mcp__web__ping', {'who': 'codemode'})['content'][0]['text']\"}");
+    check(t, hcok && contains(hcout.bytes(), b"remote-pong:codemode"), f"mcp: Code Mode borg.mcp reaches centralized HTTP MCP server ({hcout})");
+    check(t, !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"daemon-secret-tok") && contains(read_text(&f"{root}/home/.borg/mcp-oauth.json").bytes(), b"daemon-secret-tok"), "mcp: OAuth tokens stay in Borg secret store, never in agent.toml");
+    logged_out := sub(&rpc(&mut r, &mut d, 24, "mcp.auth.logout", "{\"name\":\"web\"}"), b"result");
+    web_out := server_row(&logged_out, "web");
+    check(t, !rt_daemon::jget_bool(&web_out, b"connected") && !contains(read_text(&f"{root}/home/.borg/mcp-oauth.json").bytes(), b"daemon-secret-tok"), f"mcp.auth.logout: deletes stored token and disconnects ({json::to_text(&web_out)})");
     removed := sub(&rpc(&mut r, &mut d, 3, "mcp.remove", "{\"name\":\"web\"}"), b"result");
     check(t, (server_row(&removed, "web").get(b"name").is_none()) && !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[mcp.web]"), "mcp.remove: gone from status and agent.toml");
     reloaded := sub(&rpc(&mut r, &mut d, 4, "mcp.reload", "{}"), b"result");

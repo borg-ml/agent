@@ -2386,11 +2386,14 @@ pub struct Daemon {
     // Mistral Vibe), persisted in `<data_dir>/model_catalog_cache.json`.
     model_catalog: prov_catalog::ModelEntry[],
     catalog_fetched_ms: u64,
-    // External MCP servers: every configured entry (http and malformed ones too, for status),
-    // the runtime of the stdio ones and the tools they expose.
+    // External MCP servers: every configured entry (stdio, Streamable HTTP, and malformed),
+    // the centralized runtime (including Borg-owned OAuth), active PKCE sign-in, and tools.
     mcp: tool_mcp::McpRuntime,
     mcp_servers: borg_config::McpServerConfig[],
     mcp_tools: rt_context::ToolSchema[],
+    mcp_auth: tool_mcp::McpOAuthFlow[],
+    mcp_auth_events: json::Value[],
+    mcp_auth_poll_ms: u64,
     // The native language-server pool and when idle servers are next released.
     lsp: rt_lsp_worker::Worker,
     lsp_reap_ms: u64,
@@ -3015,6 +3018,9 @@ impl Daemon {
             mcp: tool_mcp::McpRuntime::new(tool_mcp::McpServerSpec[]),
             mcp_servers: borg_config::McpServerConfig[],
             mcp_tools: rt_context::ToolSchema[],
+            mcp_auth: tool_mcp::McpOAuthFlow[],
+            mcp_auth_events: json::Value[],
+            mcp_auth_poll_ms: 0,
             lsp: rt_lsp_worker::Worker::new(),
             lsp_reap_ms: mono_ms() + 30000,
             lsp_roots: string[],
@@ -4669,6 +4675,7 @@ impl Daemon {
         self.step_pushes();
         self.step_dictation();
         self.step_login();
+        self.step_mcp_auth();
         self.step_peers();
         self.step_lsp();
         self.expire_pairings();
@@ -4756,7 +4763,7 @@ impl Daemon {
         if (self.pushes.len() > 0) || (self.uploads.len() > 0) {
             return false;
         }
-        if (self.dict.len() > 0) || (self.login.active_lane().len() > 0) || (self.login_events.len() > 0) {
+        if (self.dict.len() > 0) || (self.login.active_lane().len() > 0) || (self.login_events.len() > 0) || (self.mcp_auth.len() > 0) || (self.mcp_auth_events.len() > 0) {
             return false;
         }
         if (self.pairings.len() > 0) || (self.tool_results.len() > 0) || (self.mcp_cells.len() > 0) || (self.reaping.len() > 0) || (self.auto_update.len() > 0) {
@@ -17830,25 +17837,10 @@ impl Daemon {
         }
         mut specs := tool_mcp::McpServerSpec[];
         for s in &servers {
-            if s.transport != "stdio" {
-                continue;
-            }
-            mut keys := string[];
-            mut vals := string[];
-            for kv in &s.env {
-                keys.push(kv.key.bytes().text());
-                vals.push(kv.value.bytes().text());
-            }
-            mut args := string[];
-            for a in &s.args {
-                args.push(a.bytes().text());
-            }
-            mut allowed := string[];
-            for a in &s.allowed_tools {
-                allowed.push(a.bytes().text());
-            }
-            specs.push(tool_mcp::McpServerSpec { name: s.name.bytes().text(), enabled: s.enabled, command: s.command.bytes().text(), args, env_keys: keys, env_vals: vals, allowed_tools: allowed, config_error: s.config_error.bytes().text() });
+            specs.push(mcp_spec_of(s));
         }
+        bh := self.borg_home();
+        self.mcp.set_borg_home(&bh);
         self.mcp.reconfigure(specs);
         self.mcp_tools = rt_context::ToolSchema[];
         self.mcp_tools_loaded = false;
@@ -17903,12 +17895,16 @@ impl Daemon {
             mut state := "not_started".to_string();
             mut count: u64 = 0;
             mut error := s.config_error.bytes().text();
+            mut auth_required := false;
+            mut authenticated := false;
             if let Some(list) = runtime.get(b"servers") {
                 if let Some(items) = list.as_array() {
                     for it in items {
                         if jget_str(it, b"name") == s.name {
                             state = jget_str(it, b"state");
                             count = jget_u64(it, b"tools", 0);
+                            auth_required = jget_bool(it, b"auth_required");
+                            authenticated = jget_bool(it, b"authenticated");
                             if error.len() == 0 {
                                 error = jget_str(it, b"error");
                             }
@@ -17916,21 +17912,42 @@ impl Daemon {
                     }
                 }
             }
-            if s.transport == "http" {
-                state = "unsupported".to_string();
-                if error.len() == 0 {
-                    error = "HTTP MCP servers are not supported by this borgd; configure a stdio server".to_string();
-                }
-            }
             if !s.enabled {
                 state = "disabled".to_string();
             }
+            mut auth_state := "none".to_string();
+            if s.transport == "http" {
+                pending := (self.mcp_auth.len() > 0) && (self.mcp_auth[0].server == s.name);
+                if pending {
+                    auth_state = "pending".to_string();
+                } else if authenticated {
+                    auth_state = "authenticated".to_string();
+                } else if auth_required || (state == "auth_required") {
+                    auth_state = "required".to_string();
+                }
+            }
+            oauth_cfg := s.oauth_enabled || (s.oauth_client_id.len() > 0) || (s.oauth_authorization_url.len() > 0) || (s.oauth_token_url.len() > 0);
             live := state == "running";
             if live {
                 connected += 1;
                 tools += count;
             }
-            rows.push(jobj(json::Member[jm("name", jstr(s.name.bytes())), jm("transport", jstr(s.transport.bytes())), jm("enabled", jbool(s.enabled)), jm("state", jstr(state.bytes())), jm("connected", jbool(live)), jm("tool_count", jint(count)), jm("error", jstr(error.bytes()))]));
+            mut row := json::Member[
+                jm("name", jstr(s.name.bytes())),
+                jm("transport", jstr(s.transport.bytes())),
+                jm("enabled", jbool(s.enabled)),
+                jm("state", jstr(state.bytes())),
+                jm("connected", jbool(live)),
+                jm("tool_count", jint(count)),
+                jm("error", jstr(error.bytes())),
+                jm("auth_state", jstr(auth_state.bytes())),
+                jm("auth_required", jbool(auth_required || (state == "auth_required"))),
+                jm("oauth_configured", jbool(oauth_cfg))
+            ];
+            if s.url.len() > 0 {
+                row.push(jm("url", jstr(s.url.bytes())));
+            }
+            rows.push(jobj(row));
         }
         mut summary := "No MCP servers configured".to_string();
         if self.mcp_servers.len() > 0 {
@@ -18124,6 +18141,53 @@ impl Daemon {
             }
             self.login_events.push(v);
         }
+    }
+
+    fn finish_mcp_auth_outcome(&mut self, server: &[u8], outcome: tool_mcp::McpOAuthPoll) {
+        match outcome {
+            .Waiting => {},
+            .Completed(msg) => {
+                while self.mcp_auth.len() > 0 {
+                    mut f := self.mcp_auth.remove(0);
+                    f.close();
+                }
+                self.mcp.clear_failure_for(server);
+                self.mcp_tools_loaded = false;
+                self.ensure_mcp_loaded();
+                self.rebuild_prefix();
+                self.mcp_auth_events.push(jobj(json::Member[
+                    jm("type", jstr(b"succeeded")),
+                    jm("server", jstr(server)),
+                    jm("text", jstr(msg.bytes()))
+                ]));
+            },
+            .Failed(msg) => {
+                while self.mcp_auth.len() > 0 {
+                    mut f := self.mcp_auth.remove(0);
+                    f.close();
+                }
+                self.mcp_auth_events.push(jobj(json::Member[
+                    jm("type", jstr(b"failed")),
+                    jm("server", jstr(server)),
+                    jm("text", jstr(msg.bytes())),
+                    jm("error", jstr(msg.bytes()))
+                ]));
+            }
+        }
+    }
+
+    fn step_mcp_auth(&mut self) {
+        if self.mcp_auth.len() == 0 {
+            return;
+        }
+        now := mono_ms();
+        if now < self.mcp_auth_poll_ms {
+            return;
+        }
+        self.mcp_auth_poll_ms = now + 250;
+        server := self.mcp_auth[0].server.bytes().text();
+        outcome := self.mcp_auth[0].poll(prov_auth::now_ms());
+        self.finish_mcp_auth_outcome(server.bytes(), outcome);
     }
 
     // ---- borg.control: settings, accounts, sign-in, usage, MCP, LSP, remote ------------------------
@@ -20045,7 +20109,11 @@ impl Daemon {
         }
         if method == b"mcp.reload" {
             self.reload_settings();
-            self.load_mcp();
+            self.load_mcp_config();
+            for s in &self.mcp_servers {
+                self.mcp.clear_failure_for(s.name.bytes());
+            }
+            self.ensure_mcp_loaded();
             self.rebuild_prefix();
             return self.mcp_status();
         }
@@ -20069,11 +20137,36 @@ impl Daemon {
             if (transport == "http") && (url.len() == 0) {
                 return derr(b"an http MCP server needs a url");
             }
+            if (transport == "http") && !url.starts_with("http://") && !url.starts_with("https://") {
+                return derr(b"an http MCP server url must start with http:// or https://");
+            }
             mut enabled := true;
             if let Some(e) = params.get(b"enabled") {
                 enabled = e.as_bool() ?? true;
             }
-            s := borg_config::McpServerConfig { name: name.bytes().text(), transport, enabled, command, args: jget_strs(params, b"args"), env: json_pairs(params.get(b"env")), url, headers: json_pairs(params.get(b"headers")), timeout_ms: jget_u64(params, b"timeout_ms", 0), allowed_tools: jget_strs(params, b"allowed_tools"), config_error: "".to_string() };
+            mut s := borg_config::McpServerConfig {
+                name: name.bytes().text(),
+                transport,
+                enabled,
+                command,
+                args: jget_strs(params, b"args"),
+                env: json_pairs(params.get(b"env")),
+                url,
+                headers: json_pairs(params.get(b"headers")),
+                timeout_ms: jget_u64(params, b"timeout_ms", 0),
+                allowed_tools: jget_strs(params, b"allowed_tools"),
+                bearer_token_env: jget_str(params, b"bearer_token_env"),
+                oauth_enabled: false,
+                oauth_client_id: "".to_string(),
+                oauth_client_secret_env: "".to_string(),
+                oauth_authorization_url: "".to_string(),
+                oauth_token_url: "".to_string(),
+                oauth_registration_url: "".to_string(),
+                oauth_scopes: string[],
+                oauth_redirect_uri: "".to_string(),
+                config_error: "".to_string()
+            };
+            apply_mcp_oauth_json(&mut s, params.get(b"oauth"));
             self.edit_user_config(&string["mcp".to_string(), name.bytes().text()], Some(borg_config::mcp_server_toml(&s)))?;
             self.load_mcp();
             self.rebuild_prefix();
@@ -20090,9 +20183,132 @@ impl Daemon {
             if !known {
                 return derr(f"no MCP server named {name} in {file}".bytes());
             }
+            if (self.mcp_auth.len() > 0) && (self.mcp_auth[0].server == name) {
+                mut f := self.mcp_auth.remove(0);
+                f.close();
+            }
+            bh := self.borg_home();
+            tool_mcp::delete_oauth_token(&bh, name.bytes()).ignore();
             self.edit_user_config(&string["mcp".to_string(), name.bytes().text()], None)?;
             self.edit_user_config(&string["mcp".to_string(), "servers".to_string(), name.bytes().text()], None)?;
             self.load_mcp();
+            self.rebuild_prefix();
+            return self.mcp_status();
+        }
+        if method == b"mcp.auth.start" {
+            name := jget_str(params, b"name").bytes().trim().text();
+            if name.len() == 0 {
+                return derr(b"mcp.auth.start needs a server name");
+            }
+            if self.mcp_auth.len() > 0 {
+                return derr(f"Finish or cancel the active MCP OAuth sign-in for `{self.mcp_auth[0].server}` first.".bytes());
+            }
+            mut found: borg_config::McpServerConfig[] = [];
+            for s in &self.mcp_servers {
+                if s.name == name {
+                    found.push(clone_mcp(s));
+                    break;
+                }
+            }
+            if found.len() == 0 {
+                return derr(f"unknown MCP server `{name}`".bytes());
+            }
+            if found[0].transport != "http" {
+                return derr(f"MCP server `{name}` uses stdio transport, not HTTP OAuth".bytes());
+            }
+            spec := mcp_spec_of(&found[0]);
+            (res_meta, scope_hint) := self.mcp.oauth_hints_for(name.bytes());
+            bh := self.borg_home();
+            flow := match tool_mcp::McpOAuthFlow::begin(&bh, &spec, res_meta.bytes(), scope_hint.bytes(), prov_auth::now_ms()) {
+                fl: tool_mcp::McpOAuthFlow => fl,
+                e: tool_mcp::McpError => {
+                    return derr(e.message.bytes());
+                }
+            };
+            auth_url := flow.authorize_url.bytes().text();
+            redir := flow.redirect_uri.bytes().text();
+            line := f"Open {auth_url} to authenticate MCP server `{name}` (expires in 10 minutes). On another device, run `/mcp code <callback-url>` after approving.";
+            self.mcp_auth.push(flow);
+            self.mcp_auth_poll_ms = 0;
+            ev := jobj(json::Member[
+                jm("type", jstr(b"status")),
+                jm("server", jstr(name.bytes())),
+                jm("text", jstr(line.bytes())),
+                jm("url", jstr(auth_url.bytes())),
+                jm("accepts_code", jbool(true))
+            ]);
+            return jobj(json::Member[
+                jm("started", jbool(true)),
+                jm("server", jstr(name.bytes())),
+                jm("authorize_url", jstr(auth_url.bytes())),
+                jm("redirect_uri", jstr(redir.bytes())),
+                jm("accepts_code", jbool(true)),
+                jm("events", json::Value::Array(json::Value[ev]))
+            ]);
+        }
+        if method == b"mcp.auth.poll" {
+            self.mcp_auth_poll_ms = 0;
+            self.step_mcp_auth();
+            events := self.mcp_auth_events.replace(json::Value[]);
+            active := self.mcp_auth.len() > 0;
+            srv := if active { self.mcp_auth[0].server.bytes().text() } else { "".to_string() };
+            return jobj(json::Member[
+                jm("active", jbool(active)),
+                jm("server", jstr(srv.bytes())),
+                jm("events", json::Value::Array(events))
+            ]);
+        }
+        if method == b"mcp.auth.code" {
+            if self.mcp_auth.len() == 0 {
+                return derr(b"no MCP OAuth sign-in is active");
+            }
+            code := jget_str(params, b"code");
+            srv := self.mcp_auth[0].server.bytes().text();
+            outcome := self.mcp_auth[0].submit_code(code.bytes(), prov_auth::now_ms());
+            self.finish_mcp_auth_outcome(srv.bytes(), outcome);
+            events := self.mcp_auth_events.replace(json::Value[]);
+            active := self.mcp_auth.len() > 0;
+            return jobj(json::Member[
+                jm("ok", jbool(true)),
+                jm("active", jbool(active)),
+                jm("server", jstr(srv.bytes())),
+                jm("events", json::Value::Array(events))
+            ]);
+        }
+        if method == b"mcp.auth.cancel" {
+            mut srv := "".to_string();
+            while self.mcp_auth.len() > 0 {
+                mut f := self.mcp_auth.remove(0);
+                srv = f.server.bytes().text();
+                f.close();
+            }
+            if srv.len() > 0 {
+                self.mcp_auth_events.push(jobj(json::Member[
+                    jm("type", jstr(b"cancelled")),
+                    jm("server", jstr(srv.bytes())),
+                    jm("text", jstr(f"Cancelled MCP OAuth sign-in for `{srv}`.".bytes()))
+                ]));
+            }
+            events := self.mcp_auth_events.replace(json::Value[]);
+            return jobj(json::Member[jm("ok", jbool(true)), jm("events", json::Value::Array(events))]);
+        }
+        if method == b"mcp.auth.logout" {
+            name := jget_str(params, b"name").bytes().trim().text();
+            if name.len() == 0 {
+                return derr(b"mcp.auth.logout needs a server name");
+            }
+            if (self.mcp_auth.len() > 0) && (self.mcp_auth[0].server == name) {
+                mut f := self.mcp_auth.remove(0);
+                f.close();
+            }
+            bh := self.borg_home();
+            match tool_mcp::delete_oauth_token(&bh, name.bytes()) {
+                e: tool_mcp::McpError => { return derr(e.message.bytes()); },
+                _ => {}
+            }
+            self.mcp.disconnect_server(name.bytes());
+            self.mcp_tools_loaded = false;
+            self.mcp_tools = rt_context::ToolSchema[];
             self.rebuild_prefix();
             return self.mcp_status();
         }
@@ -20280,6 +20496,10 @@ impl Daemon {
         wipe(&mut self.confirm_secret);
         self.dict_cancel();
         self.login.cancel();
+        while self.mcp_auth.len() > 0 {
+            mut f := self.mcp_auth.remove(0);
+            f.close();
+        }
         self.mcp.shutdown();
         self.lsp.shutdown_all();
         while self.peers.len() > 0 {
@@ -21222,8 +21442,91 @@ fn copy_strings(items: &string[]) -> string[] {
     out
 }
 
+fn apply_mcp_oauth_json(s: &mut borg_config::McpServerConfig, node: (&json::Value)?) {
+    let Some(v) = node else {
+        return;
+    };
+    if let Some(b) = v.as_bool() {
+        s.oauth_enabled = b;
+        return;
+    }
+    if v.as_object().is_some() {
+        s.oauth_enabled = true;
+        if let Some(en) = v.get(b"enabled") {
+            s.oauth_enabled = en.as_bool() ?? true;
+        }
+        s.oauth_client_id = jget_str(v, b"client_id");
+        s.oauth_client_secret_env = jget_str(v, b"client_secret_env");
+        s.oauth_authorization_url = jget_str(v, b"authorization_url");
+        s.oauth_token_url = jget_str(v, b"token_url");
+        s.oauth_registration_url = jget_str(v, b"registration_url");
+        s.oauth_scopes = jget_strs(v, b"scopes");
+        s.oauth_redirect_uri = jget_str(v, b"redirect_uri");
+    }
+}
+
+fn mcp_spec_of(s: &borg_config::McpServerConfig) -> tool_mcp::McpServerSpec {
+    mut keys := string[];
+    mut vals := string[];
+    for kv in &s.env {
+        keys.push(kv.key.bytes().text());
+        vals.push(kv.value.bytes().text());
+    }
+    mut hkeys := string[];
+    mut hvals := string[];
+    for kv in &s.headers {
+        hkeys.push(kv.key.bytes().text());
+        hvals.push(kv.value.bytes().text());
+    }
+    tool_mcp::McpServerSpec {
+        name: s.name.bytes().text(),
+        transport: s.transport.bytes().text(),
+        enabled: s.enabled,
+        command: s.command.bytes().text(),
+        args: copy_strings(&s.args),
+        env_keys: keys,
+        env_vals: vals,
+        url: s.url.bytes().text(),
+        header_keys: hkeys,
+        header_vals: hvals,
+        timeout_ms: s.timeout_ms,
+        allowed_tools: copy_strings(&s.allowed_tools),
+        bearer_token_env: s.bearer_token_env.bytes().text(),
+        oauth_enabled: s.oauth_enabled,
+        oauth_client_id: s.oauth_client_id.bytes().text(),
+        oauth_client_secret_env: s.oauth_client_secret_env.bytes().text(),
+        oauth_authorization_url: s.oauth_authorization_url.bytes().text(),
+        oauth_token_url: s.oauth_token_url.bytes().text(),
+        oauth_registration_url: s.oauth_registration_url.bytes().text(),
+        oauth_scopes: copy_strings(&s.oauth_scopes),
+        oauth_redirect_uri: s.oauth_redirect_uri.bytes().text(),
+        config_error: s.config_error.bytes().text(),
+    }
+}
+
 fn clone_mcp(s: &borg_config::McpServerConfig) -> borg_config::McpServerConfig {
-    borg_config::McpServerConfig { name: s.name.bytes().text(), transport: s.transport.bytes().text(), enabled: s.enabled, command: s.command.bytes().text(), args: copy_strings(&s.args), env: copy_pairs(&s.env), url: s.url.bytes().text(), headers: copy_pairs(&s.headers), timeout_ms: s.timeout_ms, allowed_tools: copy_strings(&s.allowed_tools), config_error: s.config_error.bytes().text() }
+    borg_config::McpServerConfig {
+        name: s.name.bytes().text(),
+        transport: s.transport.bytes().text(),
+        enabled: s.enabled,
+        command: s.command.bytes().text(),
+        args: copy_strings(&s.args),
+        env: copy_pairs(&s.env),
+        url: s.url.bytes().text(),
+        headers: copy_pairs(&s.headers),
+        timeout_ms: s.timeout_ms,
+        allowed_tools: copy_strings(&s.allowed_tools),
+        bearer_token_env: s.bearer_token_env.bytes().text(),
+        oauth_enabled: s.oauth_enabled,
+        oauth_client_id: s.oauth_client_id.bytes().text(),
+        oauth_client_secret_env: s.oauth_client_secret_env.bytes().text(),
+        oauth_authorization_url: s.oauth_authorization_url.bytes().text(),
+        oauth_token_url: s.oauth_token_url.bytes().text(),
+        oauth_registration_url: s.oauth_registration_url.bytes().text(),
+        oauth_scopes: copy_strings(&s.oauth_scopes),
+        oauth_redirect_uri: s.oauth_redirect_uri.bytes().text(),
+        config_error: s.config_error.bytes().text()
+    }
 }
 
 fn json_pairs(v: (&json::Value)?) -> borg_config::KeyValue[] {
@@ -21277,7 +21580,35 @@ fn mcp_json_server(name: &string, s: &json::Value) -> borg_config::McpServerConf
     if (transport == "stdio") && (command.len() == 0) {
         error = f".borg/mcp.json: {name}.command is required";
     }
-    borg_config::McpServerConfig { name: name.bytes().text(), transport, enabled, command, args: jget_strs(s, b"args"), env: json_pairs(s.get(b"env")), url, headers: json_pairs(s.get(b"headers")), timeout_ms: jget_u64(s, b"timeout_ms", 0), allowed_tools: jget_strs(s, b"allowed_tools"), config_error: error }
+    if (transport == "http") && (url.len() == 0) {
+        error = f".borg/mcp.json: {name}.url is required";
+    } else if (transport == "http") && !url.starts_with("http://") && !url.starts_with("https://") {
+        error = f".borg/mcp.json: {name}.url must start with http:// or https://";
+    }
+    mut cfg := borg_config::McpServerConfig {
+        name: name.bytes().text(),
+        transport,
+        enabled,
+        command,
+        args: jget_strs(s, b"args"),
+        env: json_pairs(s.get(b"env")),
+        url,
+        headers: json_pairs(s.get(b"headers")),
+        timeout_ms: jget_u64(s, b"timeout_ms", 0),
+        allowed_tools: jget_strs(s, b"allowed_tools"),
+        bearer_token_env: jget_str(s, b"bearer_token_env"),
+        oauth_enabled: false,
+        oauth_client_id: "".to_string(),
+        oauth_client_secret_env: "".to_string(),
+        oauth_authorization_url: "".to_string(),
+        oauth_token_url: "".to_string(),
+        oauth_registration_url: "".to_string(),
+        oauth_scopes: string[],
+        oauth_redirect_uri: "".to_string(),
+        config_error: error
+    };
+    apply_mcp_oauth_json(&mut cfg, s.get(b"oauth"));
+    cfg
 }
 
 fn drain_outq(p: &mut Peer) {

@@ -115,16 +115,33 @@ deny = ["n", "esc"]
 undo = ["ctrl+z"] # composer edits
 redo = ["ctrl+y", "ctrl+shift+z"]
 
-# Add any local stdio MCP server as a provider-neutral tool extension. Borg
-# starts enabled servers for the active session and exposes them to Codex,
-# Claude, and the native harness. Empty allowed_tools exposes every
-# tool advertised by the server.
+# Add any local stdio or remote Streamable HTTP MCP server as a provider-neutral
+# tool extension. Borg hosts all MCP connections centrally in borgd and exposes
+# them to native turns, Code Mode, and ACP providers via `borg_agent` without
+# leaking OAuth tokens or headers to provider subprocesses. Empty allowed_tools
+# exposes every tool advertised by the server.
 #
 # [mcp.servers.docs]
 # command = "npx"
 # args = ["-y", "@example/docs-mcp"]
 # env = { DOCS_TOKEN = "replace-me" }
 # allowed_tools = ["search", "read"]
+#
+# Remote Streamable HTTP MCP server with Borg-managed OAuth 2.1 + PKCE
+# (RFC 9728 / RFC 8414 discovery + RFC 7591 dynamic client registration;
+# tokens are stored mode 0600 in ~/.borg/mcp-oauth.json and auto-refreshed):
+#
+# [mcp.servers.linear]
+# url = "https://mcp.linear.app/mcp"
+# oauth = true
+# # Or override OAuth endpoints / client_id / scopes explicitly:
+# # [mcp.servers.linear.oauth]
+# # client_id = "my-client-id"
+# # client_secret_env = "LINEAR_OAUTH_CLIENT_SECRET"
+# # scopes = ["read", "write"]
+# #
+# # Or pass a static bearer token from an environment variable:
+# # bearer_token_env = "LINEAR_API_TOKEN"
 #
 # [mcp.servers.experimental]
 # enabled = false

@@ -237,7 +237,7 @@ enum RawRead {
     WouldBlock
 }
 
-enum ChunkPoll {
+pub enum ChunkPoll {
     Data(u8[]),
     End,
     WouldBlock
@@ -685,7 +685,11 @@ impl Connection {
         tls_failure(self.tls, "TLS read")
     }
 
-    fn read_chunk_nowait(&mut self) -> NetError!ChunkPoll {
+    pub fn wait_readable(&self, timeout_ms: u64) -> bool {
+        wait_fd(self.fd, POLLIN | POLLHUP | POLLERR, timeout_ms)
+    }
+
+    pub fn read_chunk_nowait(&mut self) -> NetError!ChunkPoll {
         loop {
             pending := self.parser.take_body();
             if pending.len() > 0 {

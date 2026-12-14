@@ -300,6 +300,12 @@ env = { TOKEN = \"t\" }
 url = \"https://mcp.example.com\"
 headers = { Authorization = \"Bearer x\" }
 timeout_ms = 5000
+bearer_token_env = \"WEB_MCP_TOKEN\"
+
+[mcp.web.oauth]
+client_id = \"cid-1\"
+client_secret_env = \"WEB_OAUTH_SECRET\"
+scopes = [\"tools:read\", \"tools:write\"]
 
 [mcp.broken]
 args = 7
@@ -329,7 +335,7 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     check(t, c.lsp.enabled && c.lsp.idle_timeout_secs == 120, "settings: [lsp]");
     m := &c.mcp_servers;
     check(t, m.len() == 4 && m[0].name == "docs" && m[0].transport == "stdio" && m[0].args.len() == 1 && m[0].env[0].key == "TOKEN" && m[0].config_error.len() == 0, "settings: a stdio [mcp.<name>] server");
-    check(t, m[1].transport == "http" && m[1].url == "https://mcp.example.com" && m[1].headers[0].value == "Bearer x" && m[1].timeout_ms == 5000, "settings: an http [mcp.<name>] server");
+    check(t, m[1].transport == "http" && m[1].url == "https://mcp.example.com" && m[1].headers[0].value == "Bearer x" && m[1].timeout_ms == 5000 && m[1].bearer_token_env == "WEB_MCP_TOKEN" && m[1].oauth_enabled && m[1].oauth_client_id == "cid-1" && m[1].oauth_client_secret_env == "WEB_OAUTH_SECRET" && m[1].oauth_scopes.len() == 2, "settings: an http [mcp.<name>] server with bearer_token_env and oauth");
     check(t, m[2].config_error == "mcp.broken.args is not a valid setting" && m[3].name == "legacy" && m[3].command == "legacy-mcp", "settings: a malformed server keeps its error; [mcp.servers.*] is still read");
     cp := &c.custom_providers;
     check(t, cp.len() == 1 && cp[0].id == "myco" && cp[0].api_format == "openai" && cp[0].active_key == "work" && cp[0].models.len() == 1 && cp[0].models[0].context_window == 128000 && cp[0].models[0].thinking, "settings: [custom_providers.<id>]");
@@ -351,7 +357,11 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     added := borg_config::toml_set(&doc, &borg_config::dotted("mcp.added"), &borg_config::mcp_server_toml(&c.mcp_servers[1]));
     removed := borg_config::toml_remove(&added, &borg_config::dotted("mcp.docs"));
     c3 := BorgConfig::from_toml(&parse_toml(&borg_config::toml_to_text(&removed)).expect("parse_toml succeeds")).expect("from_toml succeeds");
-    check(t, c3.mcp_servers.len() == 4 && c3.mcp_servers[0].name == "web" && c3.mcp_servers[3].name == "added" && c3.mcp_servers[3].url == "https://mcp.example.com", "settings: mcp servers are added and removed by path");
+    check(t, c3.mcp_servers.len() == 4 && c3.mcp_servers[0].name == "web" && c3.mcp_servers[3].name == "added" && c3.mcp_servers[3].url == "https://mcp.example.com" && c3.mcp_servers[3].oauth_enabled && c3.mcp_servers[3].oauth_client_id == "cid-1" && c3.mcp_servers[3].bearer_token_env == "WEB_MCP_TOKEN", "settings: mcp servers and oauth settings round-trip by path");
+    bad_scheme := BorgConfig::parse("[mcp.bad]\nurl = \"file:///etc/passwd\"\n").expect("parse succeeds");
+    check(t, bad_scheme.mcp_servers.len() == 1 && bad_scheme.mcp_servers[0].config_error == "mcp.bad.url must start with http:// or https://", "settings: http mcp rejects non-http(s) url schemes");
+    short_oauth := BorgConfig::parse("[mcp.linear]\nurl = \"https://mcp.linear.app/mcp\"\noauth = true\n").expect("parse succeeds");
+    check(t, short_oauth.mcp_servers.len() == 1 && short_oauth.mcp_servers[0].oauth_enabled && short_oauth.mcp_servers[0].config_error.len() == 0, "settings: oauth = true shorthand parses cleanly");
 
     // Atomic writes through settings keys (and the settings screen's aliases).
     dir := f"/tmp/borg-core-config-{host::now_ms()}";

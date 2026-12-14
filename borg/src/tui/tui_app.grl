@@ -2161,6 +2161,7 @@ pub struct AppController {
     pub browser: bool,
     // When the running sign-in is polled next (0: no poll due).
     pub login_poll_ms: u64,
+    pub mcp_auth_poll_ms: u64,
     // A `/usage` report is on its way; `reset_preview` when it is for `/usage reset`.
     usage_pending: bool,
     reset_preview: bool,
@@ -2299,6 +2300,7 @@ impl AppController {
             first_run: false,
             browser: false,
             login_poll_ms: 0,
+            mcp_auth_poll_ms: 0,
             usage_pending: false,
             reset_preview: false,
             reset_pending: None,
@@ -4056,7 +4058,7 @@ impl AppController {
         } else if (cmd == "/login") || (cmd == "/connect") {
             self.login_command(&arg, cmd == "/connect");
         } else if cmd == "/mcp" {
-            self.rpc("mcp.status", json::Member[]);
+            self.mcp_command(&arg);
         } else if cmd == "/extensions" {
             self.rpc("extensions.list", json::Member[]);
         } else if cmd == "/lsp" {
@@ -6506,8 +6508,14 @@ impl AppController {
             self.apply_catalog_entries(result);
         } else if method.starts_with("dictation.") {
             self.dictation_reply(method, result);
-        } else if (method == "mcp.status") || (method == "lsp.status") || (method == "remote.status") {
-            self.status_reply(method, result);
+        } else if (method == "mcp.status") || (method == "mcp.reload") || (method == "mcp.auth.logout") || (method == "lsp.status") || (method == "remote.status") {
+            if method.starts_with("mcp.") {
+                self.status_reply("mcp.status".bytes(), result);
+            } else {
+                self.status_reply(method, result);
+            }
+        } else if method.starts_with("mcp.auth.") {
+            self.mcp_auth_reply(method, result);
         } else if method == "pair.create" {
             self.pair_reply(result);
         } else if method == "sessions.list" {
@@ -7572,6 +7580,14 @@ impl AppController {
         self.step_git_jobs(now_ms);
         self.refresh_git_async(now_ms);
         self.autoscroll_step(now_ms);
+        if (self.mcp_auth_poll_ms != 0) && (now_ms >= self.mcp_auth_poll_ms) {
+            self.mcp_auth_poll_ms = 0;
+            if !self.rpc_pending("mcp.auth.poll") {
+                if self.call_rpc("mcp.auth.poll", "{}").len() == 0 {
+                    self.notice("MCP sign-in interrupted: borgd is not connected", true);
+                }
+            }
+        }
         if (self.login_poll_ms == 0) || (now_ms < self.login_poll_ms) {
             return;
         }
@@ -7624,6 +7640,100 @@ impl AppController {
     }
 
     // ---- MCP, LSP, remote and pairing ----
+
+    fn mcp_command(&mut self, arg: &[u8]) {
+        t := arg.trim();
+        if t.len() == 0 {
+            self.rpc("mcp.status", json::Member[]);
+            return;
+        }
+        if t == "reload" {
+            self.rpc("mcp.reload", json::Member[]);
+            return;
+        }
+        if t == "cancel" {
+            self.mcp_auth_poll_ms = 0;
+            self.rpc("mcp.auth.cancel", json::Member[]);
+            return;
+        }
+        if t.starts_with("login ") {
+            name := t[6..].trim();
+            if name.len() == 0 {
+                self.notice("Usage: /mcp login <server>", true);
+                return;
+            }
+            self.rpc("mcp.auth.start", json::Member[jm("name", js(name))]);
+            return;
+        }
+        if t.starts_with("code ") {
+            code := t[5..].trim();
+            if code.len() == 0 {
+                self.notice("Usage: /mcp code <callback-url-or-code>", true);
+                return;
+            }
+            self.rpc("mcp.auth.code", json::Member[jm("code", js(code))]);
+            return;
+        }
+        if t.starts_with("logout ") {
+            name := t[7..].trim();
+            if name.len() == 0 {
+                self.notice("Usage: /mcp logout <server>", true);
+                return;
+            }
+            self.rpc("mcp.auth.logout", json::Member[jm("name", js(name))]);
+            return;
+        }
+        self.notice("Usage: /mcp [reload | login <server> | code <callback> | cancel | logout <server>]", true);
+    }
+
+    fn mcp_auth_reply(&mut self, method: &[u8], r: &json::Value) {
+        if method == "mcp.auth.cancel" {
+            self.mcp_auth_poll_ms = 0;
+            self.notice("MCP sign-in cancelled", false);
+            return;
+        }
+        if method == "mcp.auth.start" {
+            url := text_of(r, "authorize_url");
+            if self.browser && (url.len() != 0) {
+                open_external(&url);
+            }
+            self.mcp_auth_poll_ms = self.now_ms + LOGIN_POLL_MS;
+        }
+        mut done := false;
+        match r.get("events") {
+            Some(evs) => {
+                match evs.as_array() {
+                    Some(items) => {
+                        for e in items {
+                            kind := text_of(e, "type");
+                            msg := text_of(e, "text");
+                            if kind == "succeeded" {
+                                done = true;
+                                self.mcp_auth_poll_ms = 0;
+                                self.notice(&msg, false);
+                                self.rpc("mcp.status", json::Member[]);
+                            } else if kind == "failed" {
+                                done = true;
+                                self.mcp_auth_poll_ms = 0;
+                                self.notice(&msg, true);
+                            } else if msg.len() != 0 {
+                                self.notice(&msg, false);
+                            }
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        if !done && (method == "mcp.auth.poll") {
+            if opt_bool(r, "active") ?? false {
+                self.mcp_auth_poll_ms = self.now_ms + LOGIN_POLL_MS;
+            } else {
+                self.mcp_auth_poll_ms = 0;
+            }
+        }
+    }
 
     fn status_reply(&mut self, method: &[u8], r: &json::Value) {
         mcp := method == "mcp.status";
@@ -10597,6 +10707,9 @@ impl AppController {
         }
         if self.login_poll_ms != 0 {
             due = due.min(self.login_poll_ms);
+        }
+        if self.mcp_auth_poll_ms != 0 {
+            due = due.min(self.mcp_auth_poll_ms);
         }
         if self.composer_shown() && self.model.shimmer_wake_ms(now_ms).is_some() {
             iv := self.frame_interval_ms();
