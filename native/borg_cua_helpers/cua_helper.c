@@ -124,7 +124,8 @@ static jv *capabilities(cua_helper *h, cua_error *e) {
     jv *limitations = cua_window_capabilities(&backend, &window_capture);
     jv *operations = jv_arr();
     static const char *const base_ops[] = {"capabilities", "list_windows", "observe", "screenshot", "click",
-                                           "set_value", NULL};
+                                           "set_value", "perform_secondary_action", "select_text", "list_apps",
+                                           "launch_app", NULL};
     push_strs(operations, base_ops);
     char *grim = cua_which("grim");
     bool desktop_capture = grim && cua_env_set("WAYLAND_DISPLAY");
@@ -133,7 +134,8 @@ static jv *capabilities(cua_helper *h, cua_error *e) {
         jv_push(limitations, jv_str("Desktop screenshots need grim on a Wayland compositor with wlr-screencopy."));
     if (missing.n == 0) {
         static const char *const input_ops[] = {"type_text", "key", "pointer_click", "scroll", "drag",
-                                                "pointer_move", NULL};
+                                                "pointer_move", "paste", "key_down", "key_up", "type_characters",
+                                                "drag_handle", NULL};
         push_strs(operations, input_ops);
         jv_push(limitations, jv_str("Input injection focuses the target window through the compositor when it lists "
                                     "the window (pass restore_focus=true to hand focus back afterwards) and refuses "
@@ -274,6 +276,14 @@ jv *cua_dispatch(cua_helper *h, const jv *args, cua_error *e) {
     }
     if (!strcmp(op, "observe")) return cua_observe(h, args, e);
     if (!strcmp(op, "click") || !strcmp(op, "set_value")) return cua_mutate(h, args, e);
+    if (!strcmp(op, "perform_secondary_action")) return cua_secondary_action(h, args, e);
+    if (!strcmp(op, "select_text")) return cua_select_text(h, args, e);
+    if (!strcmp(op, "paste")) return cua_paste(h, args, e);
+    if (!strcmp(op, "key_down") || !strcmp(op, "key_up")) return cua_key_hold(h, args, e);
+    if (!strcmp(op, "type_characters")) return cua_type_characters(h, args, e);
+    if (!strcmp(op, "drag_handle")) return cua_drag_handle(h, args, e);
+    if (!strcmp(op, "list_apps")) return cua_list_apps(args, e);
+    if (!strcmp(op, "launch_app")) return cua_launch_app(args, e);
     if (!strcmp(op, "type_text") || !strcmp(op, "key") || !strcmp(op, "pointer_click") || !strcmp(op, "scroll") ||
         !strcmp(op, "drag") || !strcmp(op, "pointer_move")) {
         if (private_window) return cua_private_inject(h, args, e);

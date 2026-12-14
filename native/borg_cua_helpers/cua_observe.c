@@ -651,3 +651,169 @@ jv *cua_mutate(cua_helper *h, const jv *args, cua_error *e) {
     free(window_ref);
     return result;
 }
+
+
+/* ---- secondary actions and text selection --------------------------------- */
+
+jv *cua_secondary_action(cua_helper *h, const jv *args, cua_error *e) {
+    const char *wid = cua_window_id(args, e);
+    if (!wid) return NULL;
+    char *window_ref = NULL;
+    const jv *entry = NULL;
+    if (!cua_resolve_window(h, wid, &window_ref, &entry, e)) return NULL;
+    char *obj = cua_target(h, args, window_ref, e);
+    if (!obj) {
+        free(window_ref);
+        return NULL;
+    }
+    const char *action = jv_getstr(args, "action");
+    if (!action || !*action) {
+        free(obj);
+        free(window_ref);
+        cua_fail(e, "action is required");
+        return NULL;
+    }
+    cua_strv names = {0};
+    if (!A->action_names(CTX, obj, &names, e)) {
+        cua_strv_free(&names);
+        free(obj);
+        free(window_ref);
+        return NULL;
+    }
+    int index = -1;
+    for (size_t i = 0; i < names.n && index < 0; i++)
+        if (!strcasecmp(names.items[i], action)) index = (int)i;
+    if (index < 0) {
+        sbuf b = {0};
+        for (size_t i = 0; i < names.n; i++) {
+            if (i) sbuf_puts(&b, ", ");
+            sbuf_puts(&b, names.items[i]);
+        }
+        cua_fail(e, "element has no secondary action \"%s\" (available: %s)", action, b.len ? b.data : "none");
+        sbuf_free(&b);
+        cua_strv_free(&names);
+        free(obj);
+        free(window_ref);
+        return NULL;
+    }
+    cua_strv_free(&names);
+    /* Consume the observation BEFORE issuing an effect. */
+    cua_observation_drop(h, wid);
+    bool ok = false;
+    if (!A->do_action(CTX, obj, index, &ok, e)) {
+        free(obj);
+        free(window_ref);
+        return NULL;
+    }
+    free(obj);
+    if (!ok) {
+        cua_fail(e, "AT-SPI action was rejected");
+        free(window_ref);
+        return NULL;
+    }
+    bool restored = cua_restore_focus(h, args);
+    jv *extra = jv_obj();
+    jv_set(extra, "restored_focus", jv_bool(restored));
+    jv_set(extra, "secondary_action", jv_str(action));
+    jv *result = cua_settle_and_snapshot(h, window_ref, wid, "perform_secondary_action", extra, e);
+    free(window_ref);
+    return result;
+}
+
+/* Character (code point) offset of a byte offset inside valid UTF-8. */
+static int cp_offset(const char *s, size_t byte_off) {
+    size_t n = 0;
+    for (size_t i = 0; i < byte_off;) {
+        size_t l = cua_utf8_seq_len((const unsigned char *)s + i, byte_off - i);
+        i += l ? l : 1;
+        n++;
+    }
+    return (int)n;
+}
+
+/* First occurrence of `needle` in `hay` whose immediate context matches prefix/suffix. */
+static const char *find_with_context(const char *hay, const char *needle, const char *prefix, const char *suffix) {
+    size_t plen = prefix ? strlen(prefix) : 0, slen = suffix ? strlen(suffix) : 0, hlen = strlen(hay);
+    for (const char *p = strstr(hay, needle); p; p = strstr(p + 1, needle)) {
+        size_t off = (size_t)(p - hay), nlen = strlen(needle);
+        if (plen && (off < plen || strncmp(p - plen, prefix, plen))) continue;
+        if (slen && (off + nlen + slen > hlen || strncmp(p + nlen, suffix, slen))) continue;
+        return p;
+    }
+    return NULL;
+}
+
+jv *cua_select_text(cua_helper *h, const jv *args, cua_error *e) {
+    const char *wid = cua_window_id(args, e);
+    if (!wid) return NULL;
+    char *window_ref = NULL;
+    const jv *entry = NULL;
+    if (!cua_resolve_window(h, wid, &window_ref, &entry, e)) return NULL;
+    char *obj = cua_target(h, args, window_ref, e);
+    if (!obj) {
+        free(window_ref);
+        return NULL;
+    }
+    unsigned sel_role = 0;
+    if (A->role(CTX, obj, &sel_role, e) && sel_role == CUA_ROLE_PASSWORD_TEXT) {
+        free(obj);
+        free(window_ref);
+        cua_fail(e, "password entry requires a human");
+        return NULL;
+    }
+    const jv *tv = jv_get(args, "text");
+    if (!tv || tv->kind != JV_STR || !*tv->str) {
+        free(obj);
+        free(window_ref);
+        cua_fail(e, "text is required");
+        return NULL;
+    }
+    const char *selection = jv_getstr(args, "selection_type");
+    if (!selection || !*selection) selection = "text";
+    if (strcmp(selection, "text") && strcmp(selection, "cursor_before") && strcmp(selection, "cursor_after")) {
+        free(obj);
+        free(window_ref);
+        cua_fail(e, "selection_type must be text, cursor_before or cursor_after");
+        return NULL;
+    }
+    char *content = NULL;
+    if (!A->text(CTX, obj, &content, e)) {
+        if (!e->msg) cua_fail(e, "element has no text");
+        free(obj);
+        free(window_ref);
+        return NULL;
+    }
+    const char *found = find_with_context(content, tv->str, jv_getstr(args, "prefix"), jv_getstr(args, "suffix"));
+    if (!found) {
+        free(content);
+        free(obj);
+        free(window_ref);
+        cua_fail(e, "text was not found in the element");
+        return NULL;
+    }
+    int start = cp_offset(content, (size_t)(found - content));
+    int end = start + (int)cua_utf8_chars(tv->str, strlen(tv->str));
+    free(content);
+    cua_observation_drop(h, wid);
+    bool ok = false;
+    if (!strcmp(selection, "text")) {
+        if (!A->set_selection) cua_fail(e, "this accessibility backend cannot select text");
+        else if (A->set_selection(CTX, obj, start, end, &ok, e) && !ok) cua_fail(e, "AT-SPI rejected the selection");
+    } else {
+        int offset = !strcmp(selection, "cursor_before") ? start : end;
+        if (!A->set_caret) cua_fail(e, "this accessibility backend cannot move the caret");
+        else if (A->set_caret(CTX, obj, offset, &ok, e) && !ok) cua_fail(e, "AT-SPI rejected the caret move");
+    }
+    free(obj);
+    if (!ok || e->msg) {
+        free(window_ref);
+        return NULL;
+    }
+    bool restored = cua_restore_focus(h, args);
+    jv *extra = jv_obj();
+    jv_set(extra, "restored_focus", jv_bool(restored));
+    jv_set(extra, "selection", jv_str(selection));
+    jv *r = cua_settle_and_snapshot(h, window_ref, wid, "select_text", extra, e);
+    free(window_ref);
+    return r;
+}

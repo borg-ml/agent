@@ -308,7 +308,9 @@ static bool m_actions(void *c, const char *ref, cua_strv *out, cua_error *e) {
     (void)c;
     mnode *m = mfind(ref);
     if (!m || !m->actions) return cua_fail(e, "no actions");
-    cua_strv_push(out, m->actions);
+    char *copy = cua_strdup(m->actions);
+    for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) cua_strv_push(out, tok);
+    free(copy);
     return true;
 }
 static bool m_do(void *c, const char *ref, int index, bool *ok, cua_error *e) {
@@ -327,9 +329,26 @@ static bool m_set(void *c, const char *ref, const char *text, bool *ok, cua_erro
     return true;
 }
 
+static int mock_sel_start = -1, mock_sel_end = -1, mock_caret = -1;
+static bool m_set_sel(void *c, const char *ref, int start, int end, bool *ok, cua_error *e) {
+    (void)c;
+    if (!mfind(ref)) return mgone(ref, e);
+    mock_sel_start = start;
+    mock_sel_end = end;
+    *ok = true;
+    return true;
+}
+static bool m_set_caret(void *c, const char *ref, int offset, bool *ok, cua_error *e) {
+    (void)c;
+    if (!mfind(ref)) return mgone(ref, e);
+    mock_caret = offset;
+    *ok = true;
+    return true;
+}
+
 static cua_a11y_backend MOCK_BACKEND = {
     NULL, m_connect, m_destroy, m_apps, m_children, m_count, m_parent, m_pid, m_name, m_role, m_state,
-    m_ifaces, m_extents, m_text, m_actions, m_do, m_set,
+    m_ifaces, m_extents, m_text, m_actions, m_do, m_set, m_set_sel, m_set_caret,
 };
 
 /* ---- helpers -------------------------------------------------------------- */
@@ -615,6 +634,144 @@ static void test_windows_observe(cua_helper *h) {
     free(pw_id);
     free(entry_id);
     free(label_id);
+}
+
+static void test_secondary_select_apps(cua_helper *h) {
+    jv *r = rpc(h, "{\"op\":\"list_windows\"}");
+    char *wid = cua_strdup(jv_getstr(jv_get(res(r), "windows")->items[0], "id"));
+    jv_free(r);
+    /* entry gets a second action so secondary actions can be selected */
+    mfind("app|/entry")->actions = "activate,menu";
+
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    CHECK(ok(r), "%s", errmsg(r));
+    char *obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    const jv *nodes = jv_get(res(r), "nodes");
+    char *btn_id = cua_strdup(jv_getstr(node_named(nodes, "Bump"), "id"));
+    char *entry_id = cua_strdup(jv_getstr(node_named(nodes, "Name"), "id"));
+    char *pw_id = cua_strdup(jv_getstr(node_named(nodes, "Password"), "id"));
+    const jv *btn_actions = jv_get(node_named(nodes, "Bump"), "actions");
+    CHECK(btn_actions && btn_actions->n == 1 && !strcmp(btn_actions->items[0]->str, "click"), "single action");
+    jv_free(r);
+
+    /* secondary action: needs the latest observation and a known action name */
+    r = rpcf(h, "{\"op\":\"perform_secondary_action\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"stale\",\"action\":\"activate\"}", wid, entry_id);
+    CHECK(!ok(r) && strstr(errmsg(r), "stale observation_id"), "%s", errmsg(r));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"perform_secondary_action\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"action\":\"explode\"}", wid, entry_id, obs);
+    CHECK(!ok(r) && strstr(errmsg(r), "no secondary action \"explode\"") && strstr(errmsg(r), "activate, menu"), "%s", errmsg(r));
+    jv_free(r);
+    int before = mock_clicks;
+    r = rpcf(h, "{\"op\":\"perform_secondary_action\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"action\":\"Menu\"}", wid, entry_id, obs);
+    CHECK(ok(r) && mock_clicks == before + 1 && !strcmp(jv_getstr(res(r), "action"), "perform_secondary_action") &&
+              !strcmp(jv_getstr(res(r), "secondary_action"), "Menu"), "%s", errmsg(r));
+    CHECK(ok(r) && jv_get(res(r), "nodes") != NULL, "secondary action returns the settled tree");
+    jv_free(r);
+    /* the observation was consumed */
+    r = rpcf(h, "{\"op\":\"perform_secondary_action\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"action\":\"menu\"}", wid, entry_id, obs);
+    CHECK(!ok(r) && strstr(errmsg(r), "stale observation_id"), "%s", errmsg(r));
+    jv_free(r);
+
+    /* select_text: byte offsets become character offsets, context filters candidates */
+    mfind("app|/entry")->text = "hello world hello";
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    free(obs);
+    obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    free(entry_id);
+    entry_id = cua_strdup(jv_getstr(node_named(jv_get(res(r), "nodes"), "Name"), "id"));
+    free(pw_id);
+    pw_id = cua_strdup(jv_getstr(node_named(jv_get(res(r), "nodes"), "Password"), "id"));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"select_text\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"text\":\"world\",\"prefix\":\"llo \"}", wid, entry_id, obs);
+    CHECK(ok(r) && (mock_sel_start == 6) && (mock_sel_end == 11) && !strcmp(jv_getstr(res(r), "selection"), "text"), "select by prefix: %s", errmsg(r));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    free(obs);
+    obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"select_text\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"text\":\"hello\",\"prefix\":\"world \"}", wid, entry_id, obs);
+    CHECK(ok(r) && (mock_sel_start == 12) && (mock_sel_end == 17), "second occurrence via prefix: %s", errmsg(r));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    free(obs);
+    obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"select_text\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"text\":\"hello\",\"selection_type\":\"cursor_after\"}", wid, entry_id, obs);
+    CHECK(ok(r) && (mock_caret == 5), "cursor_after: %s (caret %d)", errmsg(r), mock_caret);
+    jv_free(r);
+    mfind("app|/entry")->text = "h\xc3\xa9llo";
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    free(obs);
+    obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"select_text\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"text\":\"llo\"}", wid, entry_id, obs);
+    CHECK(ok(r) && (mock_sel_start == 2) && (mock_sel_end == 5), "unicode offsets are characters: %s (%d..%d)", errmsg(r), mock_sel_start, mock_sel_end);
+    jv_free(r);
+    mfind("app|/entry")->text = "hello world hello";
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    free(obs);
+    obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    free(obs);
+    obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"select_text\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"text\":\"missing\"}", wid, entry_id, obs);
+    CHECK(!ok(r) && !strcmp(errmsg(r), "text was not found in the element"), "%s", errmsg(r));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    free(obs);
+    obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"select_text\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"text\":\"x\",\"selection_type\":\"blocks\"}", wid, entry_id, obs);
+    CHECK(!ok(r) && strstr(errmsg(r), "selection_type must be"), "%s", errmsg(r));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"observe\",\"window_id\":\"%s\"}", wid);
+    free(obs);
+    obs = cua_strdup(jv_getstr(res(r), "observation_id"));
+    jv_free(r);
+    r = rpcf(h, "{\"op\":\"select_text\",\"window_id\":\"%s\",\"element_id\":\"%s\",\"observation_id\":\"%s\",\"text\":\"hunter2\"}", wid, pw_id, obs);
+    CHECK(!ok(r) && !strcmp(errmsg(r), "password entry requires a human"), "%s", errmsg(r));
+    jv_free(r);
+    (void)btn_id;
+    free(obs);
+    free(btn_id);
+    free(entry_id);
+    free(pw_id);
+    /* apps: desktop files in XDG_DATA_HOME are listed and launched by path */
+    char tmpl[] = "/tmp/borg-cua-apps-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL, "temp dir");
+    if (dir) {
+        char apps[512], path[600];
+        snprintf(apps, sizeof apps, "%s/applications", dir);
+        mkdir(apps, 0755);
+        snprintf(path, sizeof path, "%s/demo.desktop", apps);
+        FILE *f = fopen(path, "w");
+        if (f) {
+            fputs("[Desktop Entry]\nType=Application\nName=Demo Editor\nExec=true --flag %U\n", f);
+            fclose(f);
+        }
+        setenv("XDG_DATA_HOME", dir, 1);
+        r = rpc(h, "{\"op\":\"list_apps\"}");
+        const jv *arr = jv_get(res(r), "apps");
+        bool found = false;
+        for (size_t i = 0; arr && i < arr->n; i++)
+            found |= !strcmp(jv_getstr(arr->items[i], "id"), "demo.desktop") &&
+                     !strcmp(jv_getstr(arr->items[i], "name"), "Demo Editor");
+        CHECK(ok(r) && found, "list_apps finds the desktop entry: %s", errmsg(r));
+        jv_free(r);
+        r = rpc(h, "{\"op\":\"launch_app\",\"app\":\"demo\"}");
+        CHECK(ok(r) && jv_is_true(jv_get(res(r), "launched")), "launch_app by id: %s", errmsg(r));
+        jv_free(r);
+        r = rpc(h, "{\"op\":\"launch_app\",\"app\":\"no such app\"}");
+        CHECK(!ok(r) && strstr(errmsg(r), "no desktop application matches"), "%s", errmsg(r));
+        jv_free(r);
+        unsetenv("XDG_DATA_HOME");
+    }
+    free(wid);
+    mfind("app|/entry")->actions = "activate";
+    mfind("app|/entry")->text = "abc";
 }
 
 static void test_keys(void) {
@@ -1041,6 +1198,7 @@ int main(int argc, char **argv) {
     test_protocol(h);
     test_capabilities(h);
     test_windows_observe(h);
+    test_secondary_select_apps(h);
     test_launch_env(h);
     test_display(h, self);
     cua_helper_free(h);

@@ -52,6 +52,9 @@ typedef struct cua_a11y_backend {
     bool (*action_names)(void *ctx, const char *ref, cua_strv *out, cua_error *e);
     bool (*do_action)(void *ctx, const char *ref, int index, bool *ok, cua_error *e);
     bool (*set_text)(void *ctx, const char *ref, const char *text, bool *ok, cua_error *e);
+    /* org.a11y.atspi.Text: selection [start, end) in characters, or caret offset. */
+    bool (*set_selection)(void *ctx, const char *ref, int start, int end, bool *ok, cua_error *e);
+    bool (*set_caret)(void *ctx, const char *ref, int offset, bool *ok, cua_error *e);
 } cua_a11y_backend;
 
 /* AT-SPI2 over the accessibility bus (libdbus), or a stub that reports why

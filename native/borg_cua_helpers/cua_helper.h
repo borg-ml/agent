@@ -59,6 +59,13 @@ typedef struct cua_helper {
     cua_app *apps;
     size_t napps;
     char *private_pointer;
+    /* key_down/key_up: codes held across calls */
+    uint16_t held_codes[32];
+    size_t nheld_codes;
+    /* drag_handle state across calls */
+    bool dragging;
+    double drag_x, drag_y;
+    uint16_t drag_button;
 } cua_helper;
 
 /* backend: NULL installs the AT-SPI2 backend (owned); otherwise borrowed. */
@@ -91,6 +98,8 @@ const char *cua_handle_ref(cua_helper *h, const char *id);
 jv *cua_windows(cua_helper *h, cua_error *e);
 jv *cua_observe(cua_helper *h, const jv *args, cua_error *e);
 jv *cua_mutate(cua_helper *h, const jv *args, cua_error *e);
+jv *cua_secondary_action(cua_helper *h, const jv *args, cua_error *e);
+jv *cua_select_text(cua_helper *h, const jv *args, cua_error *e);
 /* The validated element ref of an element_id + observation_id pair (malloc'd). */
 char *cua_target(cua_helper *h, const jv *args, const char *window_ref, cua_error *e);
 jv *cua_settle_and_snapshot(cua_helper *h, const char *window_ref, const char *wid, const char *op, jv *extra,
@@ -109,6 +118,12 @@ jv *cua_compositor_public(const jv *entry);
 void cua_correlate(jv *accessible, const jv *listed, jv *matches);
 jv *cua_screenshot(cua_helper *h, const jv *scope, const char *window_id, cua_error *e);
 jv *cua_inject(cua_helper *h, const jv *args, cua_error *e);
+jv *cua_paste(cua_helper *h, const jv *args, cua_error *e);
+jv *cua_key_hold(cua_helper *h, const jv *args, cua_error *e);
+jv *cua_type_characters(cua_helper *h, const jv *args, cua_error *e);
+jv *cua_drag_handle(cua_helper *h, const jv *args, cua_error *e);
+jv *cua_list_apps(const jv *args, cua_error *e);
+jv *cua_launch_app(const jv *args, cua_error *e);
 bool cua_input_requirements(cua_strv *missing);
 const char *cua_typing_tool(void);
 jv *cua_window_capabilities(const char **backend, bool *window_capture);

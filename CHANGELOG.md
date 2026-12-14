@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.27.0)
 
+- Desktop `computer_use` covers the rest of the `@oai/sky` surface through the same
+  `borg-cua-linux` helper: `perform_secondary_action`, `select_text` (AT-SPI text selection and
+  caret placement by character offset), clipboard-restoring `paste`, `key_down`/`key_up`,
+  `type_characters`, `drag_handle` (press/move/release with optional screenshots) and
+  `list_apps`/`launch_app` (desktop entries, detached exec). `borgd --cua-bin PATH` selects the
+  helper binary.
+
 - Gemini/ACP reasoning rows now time only the reasoning itself: a thinking block's
   duration ends at its last reasoning chunk instead of when the following answer
   or tool-call card arrives, so the printed seconds no longer include silent time

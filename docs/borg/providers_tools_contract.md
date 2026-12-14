@@ -471,7 +471,7 @@ input ops below). Subagents (any session with a parent, and scouts) are refused 
 
 Private display: `op` ∈ `capabilities, health, list_windows, launch, screenshot, pointer_move, pointer_click, scroll, drag, key, type_text, clipboard_get, clipboard_set, close_window` (`tool_cua::CuaClient::execute`); anything else ⇒ `unsupported op`.
 
-Host desktop (`display: "desktop"`): `op` ∈ `capabilities, list_windows, observe, screenshot, click, set_value, type_text, key, pointer_click, scroll, drag, pointer_move` (`tool_cua::HostCuaClient::execute`; args and results are the helper's, documented in `docs/computer-use.md`; screenshots return their PNG as a borgd blob, never inline base64).
+Host desktop (`display: "desktop"`): `op` ∈ `capabilities, list_windows, observe, screenshot, click, set_value, perform_secondary_action, select_text, paste, type_text, key, key_down, key_up, type_characters, pointer_click, scroll, drag, drag_handle, pointer_move, list_apps, launch_app` (`tool_cua::HostCuaClient::execute`; args and results are the helper's, documented in `docs/computer-use.md`; screenshots return their PNG as a borgd blob, never inline base64). `borgd --cua-bin PATH` or `cua_bin` in the daemon config overrides helper discovery.
 
 | Op | Arguments | Semantics |
 |---|---|---|
@@ -560,12 +560,14 @@ Classification table (**T** = requires the token; "name" = consequential word li
 | `drag` | window under the drop point matches | **T** |
 | `type_text` | focused window matches | **T** |
 | `key` | `ctrl/cmd+enter` or `ctrl/cmd+return` always; `enter`/`return`/`space`/`ctrl/cmd+s` while the focused window matches | **T** |
-| Host desktop (`display: "desktop"`): `click`, `set_value` | observed element's name/role (password text = human only) | **T**; `set_value` on a password field is refused to the model |
+| Host desktop (`display: "desktop"`): `click`, `set_value`, `perform_secondary_action`, `select_text` | observed element's name/role (password text = human only) | **T**; `set_value`/`select_text` on a password field is refused to the model |
+| Host desktop: `paste`, `type_characters` | focused element/window (or active window for `type_characters`) | **T** when named or a password field |
 | Host desktop: `pointer_click` | observed element (when element_id/observation_id given) or window under the point | **T** when named or unresolvable |
 | Host desktop: `drag` | window under the drop point | **T** when the name matches |
 | Host desktop: `type_text` | focused element/window | **T** when named or a password field |
-| Host desktop: `key` | focused element/window + chord | **T** for `ctrl/cmd+enter` or `ctrl/cmd+return`, or submit/save keys on a named target |
-| Host desktop: ungated ops | `capabilities`, `list_windows`, `observe`, `screenshot`, `scroll`, `pointer_move` | no; allowed with Full Access or by approval (classed like `exec`), never silently in Auto |
+| Host desktop: `key`, `key_down`, `key_up` | focused element/window + chord | **T** for `ctrl/cmd+enter` or `ctrl/cmd+return`, or submit/save keys on a named target |
+| Host desktop: `drag_handle` | window under the point (active window for `end`) | **T** when the name matches |
+| Host desktop: ungated ops | `capabilities`, `list_windows`, `observe`, `screenshot`, `scroll`, `pointer_move`, `list_apps`, `launch_app` | no; allowed with Full Access or by approval (classed like `exec`), never silently in Auto |
 | Non-CUA tools whose name matches, and `ConsequentialDesktop`/`ExternalSideEffect` effects | — | **T** via the same token type |
 
 ---

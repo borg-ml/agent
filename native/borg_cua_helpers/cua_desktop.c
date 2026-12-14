@@ -2,6 +2,8 @@
  * wlr foreign-toplevel), screenshots (grim / dms / niri / ImageMagick) and
  * input injection (evdev uinput, wtype / xdotool). */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/uinput.h>
@@ -666,47 +668,54 @@ static clipboard clipboard_save(void) {
 
 /* wl-copy forks a child that serves the selection and keeps inherited fds
  * open, so it gets /dev/null for output and only the parent is awaited. */
-static void clipboard_restore(clipboard *c) {
-    const char *set[] = {"wl-copy", "--type", c->mime, NULL};
+static bool clipboard_put(const char *mime, const char *data, size_t len) {
+    const char *set[] = {"wl-copy", "--type", mime, NULL};
     static const char *const clear[] = {"wl-copy", "--clear", NULL};
-    const char *const *argv = c->state == CLIP_SAVED ? set : c->state == CLIP_EMPTY ? clear : NULL;
+    const char *const *argv = mime ? set : clear;
     int in[2];
-    if (argv && pipe2(in, O_CLOEXEC) == 0) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            int null = open("/dev/null", O_RDWR);
-            dup2(in[0], 0);
-            if (null >= 0) {
-                dup2(null, 1);
-                dup2(null, 2);
-            }
-            for (int fd = 3; fd < 1024; fd++) close(fd);
-            setsid();
-            execvp(argv[0], (char *const *)argv);
-            _exit(127);
+    if (pipe2(in, O_CLOEXEC) != 0) return false;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+        dup2(in[0], 0);
+        if (null >= 0) {
+            dup2(null, 1);
+            dup2(null, 2);
         }
-        close(in[0]);
-        int64_t deadline = cua_now_ms() + 1000;
-        if (pid > 0) {
-            fcntl(in[1], F_SETFL, O_NONBLOCK);
-            size_t done = 0;
-            while (done < c->len && cua_now_ms() < deadline) {
-                ssize_t n = write(in[1], c->data + done, c->len - done);
-                if (n > 0) done += (size_t)n;
-                else if (n < 0 && errno != EAGAIN && errno != EINTR) break;
-                else cua_sleep_ms(5);
-            }
-        }
-        close(in[1]);
-        while (pid > 0 && waitpid(pid, NULL, WNOHANG) == 0) {
-            if (cua_now_ms() >= deadline) {
-                kill(pid, SIGKILL);
-                waitpid(pid, NULL, 0);
-                break;
-            }
-            cua_sleep_ms(5);
-        }
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        setsid();
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
     }
+    close(in[0]);
+    int64_t deadline = cua_now_ms() + 1000;
+    bool ok = pid > 0;
+    if (ok) {
+        fcntl(in[1], F_SETFL, O_NONBLOCK);
+        size_t done = 0;
+        while (done < len && cua_now_ms() < deadline) {
+            ssize_t n = write(in[1], data + done, len - done);
+            if (n > 0) done += (size_t)n;
+            else if (n < 0 && errno != EAGAIN && errno != EINTR) break;
+            else cua_sleep_ms(5);
+        }
+        ok = done == len;
+    }
+    close(in[1]);
+    while (pid > 0 && waitpid(pid, NULL, WNOHANG) == 0) {
+        if (cua_now_ms() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+            break;
+        }
+        cua_sleep_ms(5);
+    }
+    return ok;
+}
+
+static void clipboard_restore(clipboard *c) {
+    if (c->state == CLIP_SAVED) clipboard_put(c->mime, c->data, c->len);
+    else if (c->state == CLIP_EMPTY) clipboard_put(NULL, NULL, 0);
     free(c->mime);
     free(c->data);
 }
@@ -1466,4 +1475,420 @@ done:
     free(window_ref);
     free(element);
     return result;
+}
+
+
+/* ---- paste, key_down/key_up, type_characters, drag_handle ---------------- */
+
+/* Focuses the target window (when one is given) and returns its cloned
+ * compositor entry; *window_ref is set for accessible windows. */
+static jv *focus_for_inject(cua_helper *h, const jv *args, char **window_ref, const char **wid, cua_error *e) {
+    *wid = cua_window_id(args, e);
+    if (!*wid) return NULL;
+    const jv *found = NULL;
+    *window_ref = NULL;
+    if (!cua_resolve_window(h, *wid, window_ref, &found, e)) return NULL;
+    jv *entry = found ? jv_clone(found) : jv_clone(jv_get(h->accessible_compositor, *wid));
+    if (!input_device(h, e) || !focus_window(h, entry, *window_ref, e)) {
+        jv_free(entry);
+        free(*window_ref);
+        *window_ref = NULL;
+        return NULL;
+    }
+    return entry;
+}
+
+jv *cua_paste(cua_helper *h, const jv *args, cua_error *e) {
+    const char *text;
+    if (!cua_text_arg(args, &text, e)) return NULL;
+    if (!have("wl-copy") || !have("wl-paste"))
+        return cua_fail(e, "paste needs wl-copy and wl-paste on PATH"), NULL;
+    char *window_ref = NULL;
+    const char *wid = NULL;
+    jv *entry = focus_for_inject(h, args, &window_ref, &wid, e);
+    if (!entry) return NULL;
+    cua_observation_drop(h, wid);
+    clipboard saved = clipboard_save();
+    jv *result = NULL;
+    if (!clipboard_put("text/plain;charset=utf-8", text, strlen(text))) {
+        cua_fail(e, "wl-copy did not accept the text");
+    } else {
+        cua_sleep_ms(30);
+        bool ok = press(h, 29, true, e) && press(h, letter_code('v'), true, e) && press(h, letter_code('v'), false, e) &&
+                  press(h, 29, false, e);
+        if (!ok && !e->msg) cua_fail(e, "uinput write failed: %s", strerror(errno));
+        if (ok) {
+            jv *extra = jv_obj();
+            jv_set(extra, "pasted", jv_int((long long)strlen(text)));
+            jv_set(extra, "restored_focus", jv_bool(cua_restore_focus(h, args)));
+            if (window_ref) {
+                result = cua_settle_and_snapshot(h, window_ref, wid, "paste", extra, e);
+                extra = NULL;
+            } else {
+                cua_sleep_ms(50);
+                result = jv_obj();
+                jv_set(result, "window_id", jv_str(wid));
+                jv_set(result, "action", jv_str("paste"));
+                jv_set(result, "dispatched", jv_bool(true));
+                jv_set(result, "accessible", jv_bool(false));
+                jv_merge(result, extra);
+                extra = NULL;
+            }
+            jv_free(extra);
+        }
+    }
+    clipboard_restore(&saved);
+    jv_free(entry);
+    free(window_ref);
+    return result;
+}
+
+static void held_remove(cua_helper *h, const uint16_t *codes, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        for (size_t i = 0; i < h->nheld_codes; i++) {
+            if (h->held_codes[i] == codes[k]) {
+                h->held_codes[i] = h->held_codes[--h->nheld_codes];
+                break;
+            }
+        }
+    }
+}
+
+jv *cua_key_hold(cua_helper *h, const jv *args, cua_error *e) {
+    const char *op = jv_getstr(args, "op");
+    bool down = !strcmp(op, "key_down");
+    uint16_t mods[8], key;
+    size_t nmods;
+    if (!cua_parse_keys(jv_get(args, "keys"), mods, &nmods, &key, e)) return NULL;
+    char *window_ref = NULL;
+    const char *wid = NULL;
+    jv *entry = focus_for_inject(h, args, &window_ref, &wid, e);
+    if (!entry) return NULL;
+    cua_observation_drop(h, wid);
+    bool ok = true;
+    if (down) {
+        for (size_t i = 0; i < nmods && ok; i++) ok = press(h, mods[i], true, e);
+        if (ok) ok = press(h, key, true, e);
+        if (ok) {
+            for (size_t i = 0; i < nmods && h->nheld_codes < 32; i++) h->held_codes[h->nheld_codes++] = mods[i];
+            if (h->nheld_codes < 32) h->held_codes[h->nheld_codes++] = key;
+        }
+    } else {
+        ok = press(h, key, false, e);
+        for (size_t i = nmods; i-- > 0;) ok = press(h, mods[i], false, e) && ok;
+        held_remove(h, mods, nmods);
+        held_remove(h, &key, 1);
+    }
+    if (!ok && !e->msg) cua_fail(e, "uinput write failed: %s", strerror(errno));
+    jv *result = NULL;
+    if (ok) {
+        jv *extra = jv_obj();
+        jv_set(extra, "keys", jv_clone(jv_get(args, "keys")));
+        jv_set(extra, "held", jv_bool(down));
+        jv_set(extra, "restored_focus", jv_bool(cua_restore_focus(h, args)));
+        if (window_ref) {
+            result = cua_settle_and_snapshot(h, window_ref, wid, op, extra, e);
+            extra = NULL;
+        } else {
+            cua_sleep_ms(30);
+            result = jv_obj();
+            jv_set(result, "window_id", jv_str(wid));
+            jv_set(result, "action", jv_str(op));
+            jv_set(result, "dispatched", jv_bool(true));
+            jv_set(result, "accessible", jv_bool(false));
+            jv_merge(result, extra);
+            extra = NULL;
+        }
+        jv_free(extra);
+    }
+    jv_free(entry);
+    free(window_ref);
+    return result;
+}
+
+/* Printable keys at the current focus, without activating any window. */
+jv *cua_type_characters(cua_helper *h, const jv *args, cua_error *e) {
+    (void)h;
+    const char *text;
+    if (!cua_text_arg(args, &text, e)) return NULL;
+    if (!jv_is_null(jv_get(args, "window_id"))) {
+        const char *wid = cua_window_id(args, e);
+        if (!wid) return NULL;
+    }
+    size_t n = cua_utf8_chars(text, strlen(text));
+    if (n && !type_with_tool(text, e)) return NULL;
+    jv *r = jv_obj();
+    jv_set(r, "typed", jv_int((long long)n));
+    return r;
+}
+
+jv *cua_drag_handle(cua_helper *h, const jv *args, cua_error *e) {
+    const char *action = jv_getstr(args, "action");
+    if (!action) return cua_fail(e, "action is required (start, move_to or end)"), NULL;
+    double x, y;
+    if (!strcmp(action, "end")) {
+        bool was = h->dragging;
+        if (was) press(h, h->drag_button, false, e);
+        h->dragging = false;
+        jv *r = jv_obj();
+        jv_set(r, "dragging", jv_bool(false));
+        jv_set(r, "released", jv_bool(was));
+        return r;
+    }
+    if (strcmp(action, "start") && strcmp(action, "move_to"))
+        return cua_fail(e, "action must be start, move_to or end"), NULL;
+    if (strcmp(action, "move_to") && !jv_as_num(jv_get(args, "x"), &x))
+        return cua_fail(e, "x is required"), NULL;
+    if (strcmp(action, "move_to") && !jv_as_num(jv_get(args, "y"), &y))
+        return cua_fail(e, "y is required"), NULL;
+    if (!strcmp(action, "move_to") && (!jv_as_num(jv_get(args, "x"), &x) || !jv_as_num(jv_get(args, "y"), &y)))
+        return cua_fail(e, "x and y are required"), NULL;
+    if (!input_device(h, e) || !screen_size(h, e) || !move_abs(h, x, y, e)) return NULL;
+    if (!strcmp(action, "start")) {
+        uint16_t button;
+        if (!cua_button_code(jv_get(args, "button"), &button, e)) return NULL;
+        if (h->dragging) press(h, h->drag_button, false, e);
+        if (!press(h, button, true, e)) return cua_fail(e, "uinput write failed: %s", strerror(errno)), NULL;
+        h->dragging = true;
+        h->drag_x = x;
+        h->drag_y = y;
+        h->drag_button = button;
+    } else if (!h->dragging) {
+        return cua_fail(e, "drag_handle must be started before moving"), NULL;
+    }
+    h->drag_x = x;
+    h->drag_y = y;
+    jv *r = jv_obj();
+    jv *pt = jv_obj();
+    jv_set(pt, "x", jv_num(x));
+    jv_set(pt, "y", jv_num(y));
+    jv_set(r, "point", pt);
+    jv_set(r, "dragging", jv_bool(true));
+    if (jv_truthy(jv_get(args, "screenshot"))) {
+        size_t len = 0;
+        int w = 0, hgt = 0;
+        double scale = 1;
+        char *png = desktop_png(&len, &w, &hgt, &scale, e);
+        if (!png) {
+            jv_free(r);
+            return NULL;
+        }
+        jv_set(r, "width", jv_int(w));
+        jv_set(r, "height", jv_int(hgt));
+        jv_set(r, "borg_attachments", cua_attachment(png, len));
+        free(png);
+    }
+    return r;
+}
+
+/* ---- application discovery and launch ------------------------------------ */
+
+typedef struct {
+    char *id, *name, *exec;
+} desktop_entry;
+
+static void parse_desktop_entry(const char *path, const char *id, desktop_entry *out) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[2048];
+    bool in_entry = false, application = false, hidden = false;
+    char name[512] = "", exec[1536] = "";
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (line[0] == '[') {
+            in_entry = !strcmp(line, "[Desktop Entry]");
+            continue;
+        }
+        if (!in_entry) continue;
+        if (!strncmp(line, "Name=", 5)) snprintf(name, sizeof name, "%.*s", (int)(sizeof name - 1), line + 5);
+        else if (!strncmp(line, "Exec=", 5)) snprintf(exec, sizeof exec, "%.*s", (int)(sizeof exec - 1), line + 5);
+        else if (!strncmp(line, "Type=", 5)) application = !strcmp(line + 5, "Application");
+        else if (!strncmp(line, "NoDisplay=", 10)) hidden = !strcmp(line + 10, "true");
+        else if (!strncmp(line, "Hidden=", 7)) hidden = !strcmp(line + 7, "true");
+    }
+    fclose(f);
+    if (!application || hidden || !name[0] || !exec[0]) return;
+    out->id = cua_strdup(id);
+    out->name = cua_strdup(name);
+    out->exec = cua_strdup(exec);
+}
+
+static void scan_app_dir(const char *dir, desktop_entry **list, size_t *n) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d));) {
+        size_t len = strlen(e->d_name);
+        if (len < 8 || strcmp(e->d_name + len - 8, ".desktop")) continue;
+        if (*n >= 4096) break;
+        char path[1200];
+        snprintf(path, sizeof path, "%.800s/%.390s", dir, e->d_name);
+        desktop_entry ent = {0};
+        parse_desktop_entry(path, e->d_name, &ent);
+        if (!ent.id) continue;
+        bool dup = false;
+        for (size_t i = 0; i < *n && !dup; i++) dup = !strcmp((*list)[i].id, ent.id);
+        if (dup) {
+            free(ent.id);
+            free(ent.name);
+            free(ent.exec);
+            continue;
+        }
+        *list = cua_realloc(*list, (*n + 1) * sizeof **list);
+        (*list)[(*n)++] = ent;
+    }
+    closedir(d);
+}
+
+static desktop_entry *desktop_entries(size_t *count) {
+    desktop_entry *list = NULL;
+    *count = 0;
+    const char *home = getenv("HOME");
+    char data_home[1024] = "";
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg && *xdg) snprintf(data_home, sizeof data_home, "%.900s", xdg);
+    else if (home && *home) snprintf(data_home, sizeof data_home, "%.900s/.local/share", home);
+    char dirs[6][1024];
+    size_t nd = 0;
+    if (data_home[0]) {
+        snprintf(dirs[nd++], 1024, "%.900s/applications", data_home);
+        snprintf(dirs[nd++], 1024, "%.900s/flatpak/exports/share/applications", data_home);
+    }
+    snprintf(dirs[nd++], 1024, "/usr/local/share/applications");
+    snprintf(dirs[nd++], 1024, "/usr/share/applications");
+    snprintf(dirs[nd++], 1024, "/var/lib/flatpak/exports/share/applications");
+    for (size_t i = 0; i < nd; i++) scan_app_dir(dirs[i], &list, count);
+    return list;
+}
+
+jv *cua_list_apps(const jv *args, cua_error *e) {
+    (void)args;
+    (void)e;
+    size_t n = 0;
+    desktop_entry *list = desktop_entries(&n);
+    jv *arr = jv_arr();
+    for (size_t i = 0; i < n; i++) {
+        jv *o = jv_obj();
+        jv_set(o, "id", jv_str(list[i].id));
+        jv_set(o, "name", jv_str(list[i].name));
+        jv_push(arr, o);
+        free(list[i].id);
+        free(list[i].name);
+        free(list[i].exec);
+    }
+    free(list);
+    jv *r = jv_obj();
+    jv_set(r, "apps", arr);
+    return r;
+}
+
+static const desktop_entry *find_app(desktop_entry *list, size_t n, const char *app) {
+    char want[512];
+    snprintf(want, sizeof want, "%.*s", (int)(sizeof want - 1), app);
+    size_t wl = strlen(want);
+    if (wl > 8 && !strcmp(want + wl - 8, ".desktop")) want[wl - 8] = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *id = list[i].id;
+        size_t il = strlen(id);
+        if (!strcasecmp(id, app) || (il > 8 && !strcasecmp(id, want))) return &list[i];
+    }
+    for (size_t i = 0; i < n; i++)
+        if (!strcasecmp(list[i].name, app)) return &list[i];
+    for (size_t i = 0; i < n; i++)
+        if (strcasestr(list[i].name, app)) return &list[i];
+    return NULL;
+}
+
+/* Splits a desktop Exec line into argv (quotes respected, field codes dropped). */
+static size_t split_exec(const char *exec, char **argv, size_t max) {
+    size_t n = 0;
+    const char *p = exec;
+    while (*p && n + 1 < max) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        sbuf b = {0};
+        while (*p && *p != ' ' && *p != '\t') {
+            if (*p == '"' || *p == '\'') {
+                char q = *p++;
+                while (*p && *p != q) {
+                    if (*p == '\\' && p[1]) p++;
+                    sbuf_putc(&b, *p++);
+                }
+                if (*p == q) p++;
+            } else if (*p == '\\' && p[1]) {
+                sbuf_putc(&b, p[1]);
+                p += 2;
+            } else {
+                sbuf_putc(&b, *p++);
+            }
+        }
+        char *tok = sbuf_take(&b);
+        if (tok[0] == '%' && tok[1] && !tok[2]) {
+            free(tok);
+            continue;
+        }
+        argv[n++] = tok;
+    }
+    argv[n] = NULL;
+    return n;
+}
+
+jv *cua_launch_app(const jv *args, cua_error *e) {
+    const char *app = jv_getstr(args, "app");
+    if (!app || !*app) return cua_fail(e, "app is required"), NULL;
+    char *argv_buf[64];
+    size_t argc = 0;
+    if (strchr(app, '/')) {
+        argv_buf[argc++] = cua_strdup(app);
+        argv_buf[argc] = NULL;
+    } else {
+        size_t n = 0;
+        desktop_entry *list = desktop_entries(&n);
+        const desktop_entry *ent = find_app(list, n, app);
+        if (!ent) {
+            for (size_t i = 0; i < n; i++) {
+                free(list[i].id);
+                free(list[i].name);
+                free(list[i].exec);
+            }
+            free(list);
+            return cua_fail(e, "no desktop application matches \"%s\"; use list_apps", app), NULL;
+        }
+        argc = split_exec(ent->exec, argv_buf, 64);
+        if (!argc) {
+            for (size_t i = 0; i < n; i++) {
+                free(list[i].id);
+                free(list[i].name);
+                free(list[i].exec);
+            }
+            free(list);
+            return cua_fail(e, "the application's Exec line is empty"), NULL;
+        }
+        /* keep argv alive after list is freed */
+        for (size_t i = 0; i < n; i++) {
+            free(list[i].id);
+            free(list[i].name);
+            free(list[i].exec);
+        }
+        free(list);
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+        if (null >= 0) {
+            dup2(null, 0);
+            dup2(null, 1);
+            dup2(null, 2);
+        }
+        setsid();
+        execvp(argv_buf[0], (char *const *)argv_buf);
+        _exit(127);
+    }
+    for (size_t i = 0; i < argc; i++) free(argv_buf[i]);
+    if (pid < 0) return cua_fail(e, "cannot fork: %s", strerror(errno)), NULL;
+    jv *r = jv_obj();
+    jv_set(r, "launched", jv_bool(true));
+    jv_set(r, "pid", jv_int((long long)pid));
+    jv_set(r, "app", jv_str(app));
+    return r;
 }

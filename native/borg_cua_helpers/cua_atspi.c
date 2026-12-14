@@ -508,6 +508,21 @@ static bool atspi_set_text(void *vctx, const char *ref, const char *text, bool *
                       ok, e, "unexpected SetTextContents reply");
 }
 
+static bool atspi_set_selection(void *vctx, const char *ref, int start, int end, bool *ok, cua_error *e) {
+    dbus_int32_t sel = 0, s = start, t = end;
+    DBusMessage *reply = call(vctx, ref, "org.a11y.atspi.Text", "SetSelection", e, DBUS_TYPE_INT32, &sel,
+                              DBUS_TYPE_INT32, &s, DBUS_TYPE_INT32, &t, DBUS_TYPE_INVALID);
+    return bool_reply(reply, ok, e, "unexpected SetSelection reply");
+}
+
+static bool atspi_set_caret(void *vctx, const char *ref, int offset, bool *ok, cua_error *e) {
+    dbus_int32_t o = offset;
+    DBusMessage *reply = call(vctx, ref, "org.a11y.atspi.Text", "SetCaretOffset", e, DBUS_TYPE_INT32, &o,
+                              DBUS_TYPE_INVALID);
+    return bool_reply(reply, ok, e, "unexpected SetCaretOffset reply");
+}
+
+
 cua_a11y_backend *cua_atspi_backend_new(void) {
     cua_a11y_backend *b = cua_calloc(1, sizeof *b);
     atspi_ctx *c = cua_calloc(1, sizeof *c);
@@ -528,6 +543,8 @@ cua_a11y_backend *cua_atspi_backend_new(void) {
     b->action_names = atspi_action_names;
     b->do_action = atspi_do_action;
     b->set_text = atspi_set_text;
+    b->set_selection = atspi_set_selection;
+    b->set_caret = atspi_set_caret;
     return b;
 }
 

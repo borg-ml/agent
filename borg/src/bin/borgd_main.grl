@@ -51,6 +51,8 @@ Usage:
       --search-base URL          web_search endpoint override (mocks, gateways)
       --cua-socket PATH          borg-display control socket for computer_use
                                  (default: start a private display on first use)
+      --cua-bin PATH             borg-cua-linux helper for desktop computer_use
+                                 (default: BORG_CUA_BIN, sibling binary, PATH)
       --acp-cmd CMD              ACP agent command for gemini sessions
       --push-url URL             relay whose /push/wake dispatches wakes
       --workspace DIR            default session working directory
@@ -90,7 +92,7 @@ fn parse(args: &string[]) -> Cli {
     }
     while i < args.len() {
         a := args[i].bytes().text();
-        takes := (a == "--data-dir") || (a == "--config-dir") || (a == "--socket") || (a == "--listen") || (a == "--tls-cert") || (a == "--tls-key") || (a == "--relay") || (a == "--relay-ca") || (a == "--provider-base") || (a == "--provider") || (a == "--model") || (a == "--acp-cmd") || (a == "--push-url") || (a == "--workspace") || (a == "--ttl-secs") || (a == "--search-base") || (a == "--cua-socket");
+        takes := (a == "--data-dir") || (a == "--config-dir") || (a == "--socket") || (a == "--listen") || (a == "--tls-cert") || (a == "--tls-key") || (a == "--relay") || (a == "--relay-ca") || (a == "--provider-base") || (a == "--provider") || (a == "--model") || (a == "--acp-cmd") || (a == "--push-url") || (a == "--workspace") || (a == "--ttl-secs") || (a == "--search-base") || (a == "--cua-socket") || (a == "--cua-bin");
         if takes {
             if i + 1 >= args.len() {
                 cli.error = f"{a} needs a value";
@@ -131,6 +133,8 @@ fn parse(args: &string[]) -> Cli {
                 cli.cfg.search_base = v;
             } else if a == "--cua-socket" {
                 cli.cfg.cua_socket = v;
+            } else if a == "--cua-bin" {
+                cli.cfg.cua_bin = v;
             } else {
                 cli.ttl = net_tunnel::parse_dec(v.bytes()) ?? 0;
             }

@@ -314,7 +314,9 @@ pub fn classify_cua(t: &CuaTarget) -> CuaGate {
             | "launch"
             | "start_display"
             | "stop_display"
-            | "attach_display" => {
+            | "attach_display"
+            | "list_apps"
+            | "launch_app" => {
             return CuaGate::Free;
         },
         "set_value" => {
@@ -323,10 +325,19 @@ pub fn classify_cua(t: &CuaTarget) -> CuaGate {
             }
             return gate(named);
         },
-        "click" => {
+        "click" | "perform_secondary_action" => {
             return gate(named);
         },
-        "drag" => {
+        "select_text" => {
+            if password {
+                return CuaGate::HumanOnly;
+            }
+            return gate(named);
+        },
+        "paste" | "type_characters" => {
+            return gate(named || password);
+        },
+        "drag" | "drag_handle" => {
             return gate(scan_words(&t.element_name, true));
         },
         "pointer_click" => {
@@ -335,7 +346,7 @@ pub fn classify_cua(t: &CuaTarget) -> CuaGate {
         "type_text" => {
             return gate(named || password);
         },
-        "key" => {
+        "key" | "key_down" | "key_up" => {
             keys := t.keys.to_lower();
             submit := (keys == "enter") || (keys == "return") || (keys == "space");
             chord := (keys == "ctrl+enter") || (keys == "cmd+enter") || (keys == "ctrl+return") || (

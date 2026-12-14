@@ -35,6 +35,24 @@ Linux requires the desktop session bus and AT-SPI2; the worker is the
   Handles are checked against the window ancestry and observed state. An attempted
   effect consumes its observation. Results contain a new tree and a bounded
   tree-settling indicator, **not** a guarantee of application-level completion.
+- `perform_secondary_action {window_id, element_id, observation_id, action}`: invoke a named AT-SPI
+  action from the observed element's `actions` list (e.g. a context menu open action).
+- `select_text {window_id, element_id, observation_id, text, prefix?, suffix?, selection_type?}`:
+  select `text` (or place the caret before/after it with `cursor_before`/`cursor_after`) inside an
+  editable element's AT-SPI text. `prefix`/`suffix` disambiguate repeated occurrences; offsets are
+  Unicode characters. Password fields are refused to the model.
+- `paste {window_id, text}`: save the clipboard, put `text` on it with `wl-copy`, press Ctrl+V in the
+  focused target window, then restore the previous clipboard contents.
+- `key_down {window_id, keys}` / `key_up {window_id, keys}`: press or release a key/chord across
+  calls (held keys are released by the same chord's `key_up`, and on helper exit).
+- `type_characters {text}`: type printable text at the current focus without activating a window.
+- `drag_handle {action: start|move_to|end, x?, y?, button?, screenshot?}`: press the mouse button at
+  `start`, move with `move_to` (optionally returning a desktop screenshot) and release with `end`.
+  When desktop input injection is unavailable (no `/dev/uinput` or no wayland/x11 tool) the input ops
+  are omitted from `capabilities.operations`.
+- `list_apps`: enumerate installed desktop entries (`XDG_DATA_HOME`, `/usr/share/applications`,
+  flatpak exports) as `{id, name}`. `launch_app {app, path | id | name}`: spawn one detached from
+  the desktop entry's `Exec` line (never through a shell).
 - `screenshot` requires an explicit scope. `scope: "desktop"` uses `grim` and
   captures the entire visible desktop. `scope: "window"` with `window_id`
   captures one compositor-listed window (see below). Both return bounded inline

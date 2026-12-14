@@ -2057,7 +2057,16 @@ impl HostCuaClient {
                 | "pointer_click"
                 | "scroll"
                 | "drag"
-                | "pointer_move" => {}
+                | "pointer_move"
+                | "perform_secondary_action"
+                | "select_text"
+                | "paste"
+                | "key_down"
+                | "key_up"
+                | "type_characters"
+                | "drag_handle"
+                | "list_apps"
+                | "launch_app" => {}
             _ => {
                 return CuaError::Invalid(f"unsupported desktop op {op.text()}");
             }
