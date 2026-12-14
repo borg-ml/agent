@@ -633,9 +633,10 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compac
             o.str("text", text);
         },
         Image(img) => {
+            mime := prov_types::effective_image_mime(&img.media_type, &img.data);
             mut source := prov_types::JsonObject::new();
             source.str("type", "base64");
-            source.str("media_type", &img.media_type);
+            source.str("media_type", &mime);
             source.str("data", &img.data);
             o.str("type", "image");
             o.set("source", source.value());

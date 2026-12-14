@@ -1534,6 +1534,33 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
     ];
     croute := prov_openai::chat_route(.OpenRouter, "https://openrouter.ai/api/v1", "k", string[]);
     built_c := prov_openai::build_chat_request(&creq, &croute);
+    // 5. Image MIME magic-byte relabeling before send (Anthropic + OpenAI Responses + Chat).
+    // JPEG header (FF D8 FF E0) mislabeled as image/png; WebP header (RIFF....WEBP) mislabeled as image/jpeg.
+    jpeg_b64 := "/9j/4AAQSkZJRg==".text();
+    webp_b64 := "UklGRhIAAABXRUJQ".text();
+    gif_b64 := "R0lGODlhAQABAAAA".text();
+    png_b64 := "iVBORw0KGgoAAAANSUhEUg==".text();
+    t.check(prov_types::effective_image_mime("image/png", &jpeg_b64) == "image/jpeg", "mime: relabels JPEG bytes mislabeled as PNG");
+    t.check(prov_types::effective_image_mime("image/jpeg", &webp_b64) == "image/webp", "mime: relabels WebP bytes mislabeled as JPEG");
+    t.check(prov_types::effective_image_mime("image/png", &gif_b64) == "image/gif", "mime: relabels GIF bytes mislabeled as PNG");
+    t.check(prov_types::effective_image_mime("image/jpeg", &png_b64) == "image/png", "mime: relabels PNG bytes mislabeled as JPEG");
+    mut ireq := base_request("claude-opus-5-5");
+    ireq.messages = prov_types::Message[
+        prov_types::Message {
+            role: .User,
+            content: prov_types::ContentPart[
+                .Image(prov_types::ImagePart { media_type: "image/png".text(), data: jpeg_b64.bytes().text() }),
+                .Image(prov_types::ImagePart { media_type: "image/jpeg".text(), data: webp_b64.bytes().text() })
+            ]
+        }
+    ];
+    ia := prov_anthropic::build_request(&ireq, &aroute);
+    t.check(ia.body.contains("\"media_type\":\"image/jpeg\"") && ia.body.contains("\"media_type\":\"image/webp\""), "anthropic: relabels image media_type from magic bytes");
+    ir := prov_openai::build_responses_request(&ireq, &oroute);
+    t.check(ir.body.contains("data:image/jpeg;base64,/9j/") && ir.body.contains("data:image/webp;base64,UklG"), "openai responses: relabels image data URL from magic bytes");
+    ic := prov_openai::build_chat_request(&ireq, &croute);
+    t.check(ic.body.contains("data:image/jpeg;base64,/9j/") && ic.body.contains("data:image/webp;base64,UklG"), "openai chat: relabels image data URL from magic bytes");
+
     t.check(
         built_c.body.contains("\"reasoning_content\":\"active-thought\"")
             && !built_c.body.contains("old-thought")

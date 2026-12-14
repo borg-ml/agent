@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- Image blocks are now relabeled from their actual magic bytes (PNG, JPEG, GIF,
+  WebP) before every Anthropic, OpenAI Responses/Chat, and ACP send (including
+  replayed history and tool-result images), and decodable non-wire formats such
+  as BMP/TIFF/ICO are always transcoded to JPEG/PNG instead of being sent under
+  a mismatched `image/png` media type.
 - Background compaction is now enabled by default (`[compaction] background = true`,
   `background_threshold_percent = 65`, overridable via `BORG_BACKGROUND_COMPACTION`):
   once an active native HTTP turn (Claude, Codex/OpenAI, OpenCode, custom providers)

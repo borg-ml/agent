@@ -43,7 +43,8 @@ fn contains(ids: &string[], id: &[u8]) -> bool {
 }
 
 fn data_url(img: &prov_types::ImagePart) -> string {
-    f"data:{img.media_type};base64,{img.data}"
+    mime := prov_types::effective_image_mime(&img.media_type, &img.data);
+    f"data:{mime};base64,{img.data}"
 }
 
 // A Borg effort as the Responses API names it: `ultra`, Borg's step above max, is `max`, and

@@ -342,8 +342,9 @@ fn acp_image_parts(images: &prov_types::ContentPart[], image_support: bool, text
         match im {
             .Image(ip) => {
                 if !image_support {
+                    mime := prov_types::effective_image_mime(ip.media_type.bytes(), ip.data.bytes());
                     if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
-                        ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
+                        ext := if mime == "image/jpeg" { "jpg" } else if mime == "image/webp" { "webp" } else if mime == "image/gif" { "gif" } else { "png" };
                         fpath := path_join(&borg_paths::runtime_dir(), f"borg-acp-image-{mono_ms()}-{idx}.{ext}".bytes()).text();
                         wrote_tmp := match fs::write(fpath.bytes(), &raw_img) {
                             e: fs::Error => false,
@@ -355,7 +356,7 @@ fn acp_image_parts(images: &prov_types::ContentPart[], image_support: bool, text
                     }
                 }
                 parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
-                    media_type: ip.media_type.bytes().text(),
+                    media_type: prov_types::effective_image_mime(ip.media_type.bytes(), ip.data.bytes()),
                     data: ip.data.bytes().text()
                 }));
             },
@@ -6797,10 +6798,11 @@ impl Daemon {
             }
             src = small;
         }
+        wire_ok := prov_types::sniff_image_mime(bytes).is_some();
         mut buf: ffi_media::BorgBuf;
         unsafe {
             rc = ffi_media::borg_img_encode_jpeg(src, 90, &mut buf);
-            if (rc == ffi_media::BORG_E_FORMAT) && (scale < 1.0) {
+            if (rc == ffi_media::BORG_E_FORMAT) && ((scale < 1.0) || !wire_ok) {
                 rc = ffi_media::borg_img_encode_png(src, &mut buf);
             }
             ffi_media::borg_img_free(&mut src);
@@ -6809,7 +6811,7 @@ impl Daemon {
             return None;
         }
         out := ffi_media::take_buf(&mut buf);
-        if (scale >= 1.0) && (out.len() >= bytes.len()) {
+        if wire_ok && (scale >= 1.0) && (out.len() >= bytes.len()) {
             return None;
         }
         Some(out)
@@ -6871,19 +6873,7 @@ impl Daemon {
     }
 
     fn detect_mime(bytes: &[u8]) -> string {
-        if (bytes.len() >= 8) && (bytes[0] == 137) && (bytes[1] == b'P') && (bytes[2] == b'N') && (bytes[3] == b'G') {
-            return "image/png".to_string();
-        }
-        if (bytes.len() >= 3) && (bytes[0] == 255) && (bytes[1] == 216) && (bytes[2] == 255) {
-            return "image/jpeg".to_string();
-        }
-        if (bytes.len() >= 4) && (bytes[0] == b'G') && (bytes[1] == b'I') && (bytes[2] == b'F') && (bytes[3] == b'8') {
-            return "image/gif".to_string();
-        }
-        if (bytes.len() >= 12) && (bytes[0] == b'R') && (bytes[1] == b'I') && (bytes[2] == b'F') && (bytes[3] == b'F') && (bytes[8] == b'W') && (bytes[9] == b'E') && (bytes[10] == b'B') && (bytes[11] == b'P') {
-            return "image/webp".to_string();
-        }
-        "image/png".to_string()
+        prov_types::sniff_image_mime(bytes) ?? "image/png".to_string()
     }
 
     // Attaches uploaded image blobs to the durable context message and ACP prompt parts,
@@ -12486,7 +12476,10 @@ impl Daemon {
             }
             png := net_http::base64_decode(b64.bytes()) ?? u8[];
             if png.len() > 0 {
-                mime := jget_str(im, b"media_type");
+                mime := prov_types::sniff_image_mime(&png) ?? {
+                    decl := jget_str(im, b"media_type");
+                    if decl.len() > 0 { decl } else { "image/png".to_string() }
+                };
                 sha := self.store_put_blob(&png, &mime, Some(si));
                 self.sessions[si].turn.result_images.push(rt_context::ContextPart::ImageRef(rt_context::ImageRefPart { blob_sha256: sha, media_type: mime }));
             }

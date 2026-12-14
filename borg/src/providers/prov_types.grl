@@ -24,6 +24,85 @@ pub struct ImagePart {
     pub data: string
 }
 
+// Sniffs PNG, JPEG, GIF, or WebP from raw image magic bytes.
+pub fn sniff_image_mime(bytes: &[u8]) -> string? {
+    if (bytes.len() >= 8)
+        && (bytes[0] == 137) && (bytes[1] == 80) && (bytes[2] == 78) && (bytes[3] == 71)
+        && (bytes[4] == 13) && (bytes[5] == 10) && (bytes[6] == 26) && (bytes[7] == 10) {
+        return Some("image/png".text());
+    }
+    if (bytes.len() >= 3) && (bytes[0] == 255) && (bytes[1] == 216) && (bytes[2] == 255) {
+        return Some("image/jpeg".text());
+    }
+    if (bytes.len() >= 6)
+        && (bytes[0] == 71) && (bytes[1] == 73) && (bytes[2] == 70) && (bytes[3] == 56)
+        && ((bytes[4] == 55) || (bytes[4] == 57)) && (bytes[5] == 97) {
+        return Some("image/gif".text());
+    }
+    if (bytes.len() >= 12)
+        && (bytes[0] == 82) && (bytes[1] == 73) && (bytes[2] == 70) && (bytes[3] == 70)
+        && (bytes[8] == 87) && (bytes[9] == 69) && (bytes[10] == 66) && (bytes[11] == 80) {
+        return Some("image/webp".text());
+    }
+    None
+}
+
+fn b64_val(c: u8) -> u8? {
+    if (c >= 65) && (c <= 90) { return Some(c - 65); }
+    if (c >= 97) && (c <= 122) { return Some(c - 71); }
+    if (c >= 48) && (c <= 57) { return Some(c + 4); }
+    if (c == 43) || (c == 45) { return Some(62); }
+    if (c == 47) || (c == 95) { return Some(63); }
+    None
+}
+
+// Decodes up to the first 12 raw bytes of a base64 payload to sniff image magic bytes in O(1).
+pub fn sniff_image_mime_base64(data: &[u8]) -> string? {
+    mut vals := u8[];
+    for b in data {
+        if (b == 32) || (b == 9) || (b == 10) || (b == 13) {
+            continue;
+        }
+        if b == 61 {
+            break;
+        }
+        v := b64_val(b) ?? return None;
+        vals.push(v);
+        if vals.len() == 16 {
+            break;
+        }
+    }
+    mut raw := u8[];
+    mut i: u64 = 0;
+    while i + 1 < vals.len() {
+        a := vals[i].u64();
+        b := vals[i + 1].u64();
+        raw.push(((a << 2) | (b >> 4)).wrap_u8());
+        if i + 2 < vals.len() {
+            c := vals[i + 2].u64();
+            raw.push((((b & 15) << 4) | (c >> 2)).wrap_u8());
+            if i + 3 < vals.len() {
+                d := vals[i + 3].u64();
+                raw.push((((c & 3) << 6) | d).wrap_u8());
+            }
+        }
+        i += 4;
+    }
+    sniff_image_mime(&raw)
+}
+
+// Relabels an image's declared MIME type from its actual base64 magic bytes whenever recognized,
+// preventing provider rejections (e.g. Anthropic HTTP 400) from mislabeled or replayed images.
+pub fn effective_image_mime(declared: &[u8], base64_data: &[u8]) -> string {
+    if let Some(m) = sniff_image_mime_base64(base64_data) {
+        return m;
+    }
+    if declared.len() > 0 {
+        return declared.text();
+    }
+    "image/png".text()
+}
+
 pub struct ToolUsePart {
     pub id: string,
     pub name: string,

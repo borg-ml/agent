@@ -474,10 +474,11 @@ impl AcpClient {
             for part in images {
                 match part {
                     Image(img) => {
+                        mime := prov_types::effective_image_mime(&img.media_type, &img.data);
                         mut o := prov_types::JsonObject::new();
                         o.str("type", "image");
                         o.str("data", &img.data);
-                        o.str("mimeType", &img.media_type);
+                        o.str("mimeType", &mime);
                         prompt.push(o.value());
                     },
                     _ => {}
@@ -1164,10 +1165,7 @@ impl McpServer {
         for im in images {
             data := prov_types::text_of(im, "data");
             if data.len() > 0 {
-                mut mime := prov_types::text_of(im, "media_type");
-                if mime.len() == 0 {
-                    mime = "image/png".to_string();
-                }
+                mime := prov_types::effective_image_mime(&prov_types::text_of(im, "media_type"), &data);
                 mut ib := prov_types::JsonObject::new();
                 ib.str("type", "image");
                 ib.str("data", &data);
