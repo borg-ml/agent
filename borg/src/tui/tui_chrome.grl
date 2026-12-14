@@ -1110,6 +1110,18 @@ pub fn default_efforts_for(model: &[u8]) -> u8[][] {
         }
         return v;
     }
+    if contains_ci(&m, b"deepseek") {
+        if contains_ci(&m, b"deepseek-v4-pro") {
+            for e in ["high", "max"] {
+                v.push(bytes_of(e));
+            }
+        } else {
+            for e in ["low", "high", "max"] {
+                v.push(bytes_of(e));
+            }
+        }
+        return v;
+    }
     for e in ["low", "medium", "high", "xhigh", "max"] {
         v.push(bytes_of(e));
     }

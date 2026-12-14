@@ -20878,6 +20878,15 @@ fn model_offers(provider: &[u8], model: &[u8]) -> (string[], bool, bool, bool) {
     if (p == "glm") || (p == "qwen") || (p == "grok") || (p == "openrouter") || (p == "vercel") {
         return (string["low", "medium", "high"], true, false, false);
     }
+    if (p == "opencode-go") || (p == "opencode") {
+        ml := model.trim().to_lower();
+        if ml.find(b"deepseek-v4-pro").is_some() {
+            return (string["high", "max"], true, false, false);
+        }
+        if ml.find(b"deepseek").is_some() {
+            return (string["low", "high", "max"], true, false, false);
+        }
+    }
     (string[], true, false, false)
 }
 

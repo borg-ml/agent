@@ -1557,6 +1557,16 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
     check(t, contains(stxt.bytes(), b"\"effort\":\"xhigh\"") && !contains(stxt.bytes(), b"\"max\""),
         f"effort: gemini-4-neon clamps max to xhigh and omits max ({stxt})");
 
+    // OpenCode Go DeepSeek offers low/high/max and clamps stale xhigh to max.
+    dsid := u8[76; 16];
+    dsi := d.create_session(&dsid, f"{root}/ws".bytes(), b"deepseek effort", b"opencode-go", b"opencode-go/deepseek-v4.1-flash").expect("create_session succeeds");
+    dkey := tui_app::format_uuid(&dsid);
+    dset := prov_types::parse_json(f"{{\"session_id\":\"{dkey.text()}\",\"key\":\"effort\",\"value\":\"xhigh\"}}".bytes()) ?? json::Value::Null;
+    dres := rpc_call(&mut rpc, &mut c, &mut d, 2, "settings.set", dset);
+    dtxt := json::to_text(&dres);
+    check(t, contains(dtxt.bytes(), b"\"effort\":\"max\"") && contains(dtxt.bytes(), b"\"low\"") && contains(dtxt.bytes(), b"\"high\"") && !contains(dtxt.bytes(), b"\"xhigh\""),
+        f"effort: opencode-go deepseek clamps xhigh to max and offers low/high/max ({dtxt})");
+
     // 2. Pasting a > 4000-byte prompt preserves the full message (no 4000-byte notice truncation).
     lsid := u8[78; 16];
     lsi := d.create_session(&lsid, f"{root}/ws".bytes(), b"long prompt", b"claude", b"mock-model").expect("create_session succeeds");

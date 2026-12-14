@@ -149,15 +149,31 @@ fn parse_string_list(obj: &json::Value, key: &[u8]) -> string[] {
 }
 
 fn parse_reasoning(model: &json::Value) -> (string[], bool) {
-    let Some(r) = model.get("reasoning") else {
-        return (string[], false);
-    };
-    efforts := parse_string_list(r, b"supported_efforts");
-    mandatory := match r.get("mandatory") {
-        Some(v) => v.as_bool() ?? false,
-        None => false
-    };
-    (efforts, mandatory)
+    if let Some(r) = model.get("reasoning") {
+        efforts := parse_string_list(r, b"supported_efforts");
+        mandatory := match r.get("mandatory") {
+            Some(v) => v.as_bool() ?? false,
+            None => false
+        };
+        if (efforts.len() > 0) || mandatory {
+            return (efforts, mandatory);
+        }
+    }
+    // OpenCode catalogs advertise per-model reasoning under `capabilities.reasoning`:
+    // `{supported, toggle, effort: [...]}`.
+    if let Some(caps) = model.get("capabilities") {
+        if let Some(r) = caps.get("reasoning") {
+            mut supported := true;
+            if let Some(v) = r.get("supported") {
+                supported = v.as_bool() ?? true;
+            }
+            if !supported {
+                return (string[], false);
+            }
+            return (parse_string_list(r, b"effort"), false);
+        }
+    }
+    (string[], false)
 }
 
 fn parse_image_support(model: &json::Value) -> i8 {

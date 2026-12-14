@@ -3053,6 +3053,28 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
     }
     check(st, "/effort picker for gemini-4-neon never suggests max", !has_max);
 
+    // DeepSeek models on OpenCode Go offer low/high/max (no xhigh) and clamp stale xhigh to max.
+    mut ds := tui_app::AppController::new(88, 56);
+    ds.session_id = sid();
+    ds.model.header.model = "claude-opus-5-5".bytes().copy();
+    ds.model.settings.values.model = "claude-opus-5-5".bytes().copy();
+    ds.model.settings.values.effort = "xhigh".bytes().copy();
+    ds.switch_model_for("opencode-go", "opencode-go/deepseek-v4.1-flash@xhigh");
+    check(st, "switch to opencode-go deepseek clamps xhigh to max", ds.model.settings.values.effort == "max");
+    ds.run_slash("/effort");
+    mut has_xhigh := false;
+    match &ds.model.picker {
+        Some(pk) => {
+            for o in &pk.options {
+                if o.id == "xhigh" {
+                    has_xhigh = true;
+                }
+            }
+        },
+        None => {}
+    }
+    check(st, "/effort picker for deepseek-v4.1-flash omits xhigh", !has_xhigh);
+
     // 4. Paste normalizes CRLF / CR to LF before inserting or creating paste chips.
     mut pa := tui_app::AppController::new(88, 56);
     pa.paste("one\r\ntwo\rthree".bytes().copy());

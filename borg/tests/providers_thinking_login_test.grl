@@ -1225,12 +1225,13 @@ fn catalog_and_vibe_suite(t: &mut Suite) {
     );
 
     // 3. OpenCode Go & Zen parsers: prefixes opencode-go/ vs opencode/, extracts wire route & free flag, filters non-chat.
-    go_raw := "{\"data\":[{\"id\":\"glm-5.3\",\"name\":\"GLM-5.3\",\"type\":\"chat\",\"recommended_api\":\"chat-completions\",\"api\":{\"chat-completions\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1/\"}},\"modalities\":{\"input\":[\"text\"]}},{\"id\":\"gpt-6-luna\",\"name\":\"GPT-6 Luna\",\"type\":\"chat\",\"recommended_api\":\"responses\",\"api\":{\"responses\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1\"}}},{\"id\":\"claude-haiku-5-5\",\"name\":\"Claude Haiku 5.5\",\"type\":\"chat\",\"recommended_api\":\"messages\",\"api\":{\"messages\":{\"base_url\":\"https://opencode.ai/inference/go/anthropic/v1\"}}},{\"id\":\"text-embedding-3-small\",\"type\":\"embedding\"}]}";
+    go_raw := "{\"data\":[{\"id\":\"glm-5.3\",\"name\":\"GLM-5.3\",\"type\":\"chat\",\"recommended_api\":\"chat-completions\",\"api\":{\"chat-completions\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1/\"}},\"modalities\":{\"input\":[\"text\"]}},{\"id\":\"gpt-6-luna\",\"name\":\"GPT-6 Luna\",\"type\":\"chat\",\"recommended_api\":\"responses\",\"api\":{\"responses\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1\"}}},{\"id\":\"claude-haiku-5-5\",\"name\":\"Claude Haiku 5.5\",\"type\":\"chat\",\"recommended_api\":\"messages\",\"api\":{\"messages\":{\"base_url\":\"https://opencode.ai/inference/go/anthropic/v1\"}}},{\"id\":\"deepseek-v4.1-flash\",\"name\":\"DeepSeek V4.1 Flash\",\"type\":\"chat\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"effort\":[\"low\",\"high\",\"max\"]}},\"recommended_api\":\"chat-completions\",\"api\":{\"chat-completions\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1\"}}},{\"id\":\"text-embedding-3-small\",\"type\":\"embedding\"}]}";
     go_entries := prov_catalog::parse_opencode_models(go_raw.bytes(), true);
-    t.check(go_entries.len() == 3, "catalog: opencode-go filters embedding and keeps chat routes");
+    t.check(go_entries.len() == 4, "catalog: opencode-go filters embedding and keeps chat routes");
     mut found_resp := false;
     mut found_msg := false;
     mut found_text_only := false;
+    mut found_ds_efforts := false;
     for e in &go_entries {
         if (e.id == "opencode-go/gpt-6-luna") && (e.recommended_api == "responses") && (e.api_base_url == "https://opencode.ai/inference/go/openai/v1") {
             found_resp = true;
@@ -1241,8 +1242,12 @@ fn catalog_and_vibe_suite(t: &mut Suite) {
         if (e.id == "opencode-go/glm-5.3") && (e.supports_images == 0) {
             found_text_only = true;
         }
+        if (e.id == "opencode-go/deepseek-v4.1-flash") && (e.efforts.join(",") == "low,high,max") {
+            found_ds_efforts = true;
+        }
     }
     t.check(found_resp && found_msg && found_text_only, "catalog: opencode-go wire routes & modalities");
+    t.check(found_ds_efforts, "catalog: opencode-go reads capabilities.reasoning.effort");
 
     zen_raw := "{\"data\":[{\"id\":\"big-pickle\",\"name\":\"Big Pickle\",\"type\":\"chat\",\"recommended_api\":\"chat-completions\",\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},{\"id\":\"jev-1.13\",\"type\":\"decision\",\"recommended_api\":\"systemone\"}]}";
     zen_entries := prov_catalog::parse_opencode_models(zen_raw.bytes(), false);

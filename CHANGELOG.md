@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.27.0)
 
+- OpenCode Go/Zen model reasoning ladders are now read from the catalog's
+  `capabilities.reasoning.effort` field, with DeepSeek fallbacks matching the
+  provider (DeepSeek V4.1 Flash: `low`/`high`/`max`; DeepSeek V4 Pro:
+  `high`/`max`). Unsupported levels such as `xhigh` are no longer offered in
+  `/effort` or the settings screen and are clamped to the nearest supported
+  level (`xhigh` → `max`) in the session footer and daemon settings.
+
 ## 0.27.0 (2026-12-14)
 
 - Ordered ACP `say` and parallel `send_user_message` updates before the tool

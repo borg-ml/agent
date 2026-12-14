@@ -323,7 +323,7 @@ Anthropic-style `cache_control` markers only on OpenRouter for `anthropic/*`, `g
 
 ### 3.2 OpenCode Go native routing
 
-* Catalog `GET https://opencode.ai/zen/go/v1/models` → `data[].{id, recommended_api, api.<kind>.base_url}`; Borg ids are `opencode-go/<id>`.
+* Catalog `GET https://opencode.ai/zen/go/v1/models` → `data[].{id, recommended_api, api.<kind>.base_url, capabilities.reasoning.{supported,effort}}`; reasoning ladders come from `capabilities.reasoning.effort` when supported; Borg ids are `opencode-go/<id>`.
 * `recommended_api == "responses"` ⇒ Responses (§2.4) at `<api.responses.base_url | https://opencode.ai/zen/go/v1>/responses`; `"messages"` ⇒ Anthropic Messages (§1.5); otherwise Chat Completions. Zen models route the same way.
 * Usage: `GET https://opencode.ai/zen/go/v1/usage` (Bearer, `accept: application/json`) → `usage.{rolling,weekly,monthly}.{percent,status("ok"),resetsAt RFC3339}`; a status other than `ok` is exhausted.
 
