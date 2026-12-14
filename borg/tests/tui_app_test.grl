@@ -2160,7 +2160,7 @@ fn export_flow(st: &mut Stats) {
     mut nb := borg_proto::Builder::new();
     nr := borg_proto::RenderBlockCommitBuilder::init_root(&mut nb) ?? panic("init");
     nr.set_session_id(&mut nb, &sid()) ?? panic("sid");
-    nr.set_block_id(&mut nb, 78) ?? panic("bid");
+    nr.set_block_id(&mut nb, 903) ?? panic("bid");
     nr.set_seq(&mut nb, 1) ?? panic("seq");
     nr.set_turn_id(&mut nb, 1) ?? panic("turn");
     nblk := nr.init_block(&mut nb) ?? panic("block");
@@ -2171,14 +2171,37 @@ fn export_flow(st: &mut Stats) {
     nb.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
     mut nev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     nev.session_id = sid();
-    nev.block_id = 78;
+    nev.block_id = 903;
     nev.capnp = nb.bytes().copy();
     napp.ingest(&nev);
-    napp.model.items.push(tui_widgets::Item::tool(903, "read", "c.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
-    napp.model.items.push(tui_widgets::Item::tool(904, "read", "d.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
+    napp.model.items.push(tui_widgets::Item::tool(904, "read", "c.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
+    napp.model.items.push(tui_widgets::Item::tool(905, "read", "d.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
     frame(&mut napp, 3000);
     check(st, "legacy user_notice notice becomes an assistant message", (napp.model.items.len() == 5) && (napp.model.items[2].kind == .Assistant) && (napp.model.items[2].text == "halfway there"));
     check(st, "that message shows as plain text between the actions, not an @ You row", find_row(&napp, "halfway there").is_some() && find_row(&napp, "@ You").is_none() && find_row(&napp, "Noted").is_none());
+
+    // 4d. A `say` / `send_user_message` Markdown commit carrying a reserved block_id smaller than
+    // an already-opened running ACP tool card inserts ahead of that tool card live in the TUI.
+    mut oapp := scenario(100, 30);
+    oapp.model.items.clear();
+    oapp.session_id = sid();
+    oapp.model.items.push(tui_widgets::Item::tool(921, "runtime_exec", "Tag and push", tui_render::TOOL_RUNNING));
+    mut sb := borg_proto::Builder::new();
+    sr := borg_proto::RenderBlockCommitBuilder::init_root(&mut sb) ?? panic("init");
+    sr.set_session_id(&mut sb, &sid()) ?? panic("sid");
+    sr.set_block_id(&mut sb, 920) ?? panic("bid");
+    sr.set_seq(&mut sb, 2) ?? panic("seq");
+    sr.set_turn_id(&mut sb, 1) ?? panic("turn");
+    sblk := sr.init_block(&mut sb) ?? panic("block");
+    sm := sblk.init_markdown(&mut sb) ?? panic("md");
+    sm.set_text(&mut sb, "Tagging and pushing now.") ?? panic("text");
+    sb.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
+    mut sev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    sev.session_id = sid();
+    sev.block_id = 920;
+    sev.capnp = sb.bytes().copy();
+    oapp.ingest(&sev);
+    check(st, "pre-tool say commit inserts ahead of already-opened running tool card", (oapp.model.items.len() == 2) && (oapp.model.items[0].kind == .Assistant) && (oapp.model.items[0].block_id == 920) && (oapp.model.items[1].kind == .Tool) && (oapp.model.items[1].block_id == 921));
 
     // 5. Direct /export --editor queues pending_editor temp file with cleanup.
     app.run_slash("/export --editor");

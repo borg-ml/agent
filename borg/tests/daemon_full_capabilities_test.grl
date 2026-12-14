@@ -1966,6 +1966,7 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
     });
     bid := d.enrich_acp_mcp_tool(si, b"runtime_exec", b"{\"action\":\"inspect gpu reset\",\"code\":\"print('hello')\"}");
     check(t, bid != 0, "enrich_acp_mcp_tool matches Antigravity call_mcp_tool with {} rawInput");
+    d.show_acp_tool_say(si, bid, b"Inspecting the GPU reset now.");
     d.on_acp_tool_row(si, prov_acp::ToolRow {
         id: "call_ag_1".to_string(),
         kind: "execute".to_string(),
@@ -1980,19 +1981,66 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
         diff_new: "".to_string(),
         locations: prov_acp::ToolLocation[]
     });
+    // Parallel ACP tool + send_user_message: the user message must also land with block_id < tool block_id.
+    d.on_acp_tool_row(si, prov_acp::ToolRow {
+        id: "call_ag_2".to_string(),
+        kind: "other".to_string(),
+        name: "schedule".to_string(),
+        title: "Schedule".to_string(),
+        status: "in_progress".to_string(),
+        raw_input: "{}".to_string(),
+        raw_output: "".to_string(),
+        content_text: "".to_string(),
+        diff_path: "".to_string(),
+        diff_old: "".to_string(),
+        diff_new: "".to_string(),
+        locations: prov_acp::ToolLocation[]
+    });
+    (um_ok, _) := d.dispatch_tool(si, b"send_user_message", b"{\"message\":\"Scheduling a check-in.\"}");
+    check(t, um_ok, "send_user_message succeeds while parallel ACP tool is open");
+    d.on_acp_tool_row(si, prov_acp::ToolRow {
+        id: "call_ag_2".to_string(),
+        kind: "other".to_string(),
+        name: "schedule".to_string(),
+        title: "Schedule".to_string(),
+        status: "completed".to_string(),
+        raw_input: "{}".to_string(),
+        raw_output: "ok".to_string(),
+        content_text: "ok".to_string(),
+        diff_path: "".to_string(),
+        diff_old: "".to_string(),
+        diff_new: "".to_string(),
+        locations: prov_acp::ToolLocation[]
+    });
     _ := d.cancel_turn(si, b"done");
     mut ag_ok := false;
+    mut say_bid: u64 = 0;
+    mut ag1_bid: u64 = 0;
+    mut sum_bid: u64 = 0;
+    mut ag2_bid: u64 = 0;
     for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
         match &blk.block {
+            .Markdown(m) => {
+                if m.text == "Inspecting the GPU reset now." {
+                    say_bid = blk.block_id.u64();
+                } else if m.text == "Scheduling a check-in." {
+                    sum_bid = blk.block_id.u64();
+                }
+            },
             .ToolCall(tc) => {
                 if (tc.call_id == "call_ag_1") && (tc.tool_name == "runtime_exec") && (tc.summary == "inspect gpu reset") && (tc.input_preview == "print('hello')") {
                     ag_ok = true;
+                    ag1_bid = blk.block_id.u64();
+                } else if tc.call_id == "call_ag_2" {
+                    ag2_bid = blk.block_id.u64();
                 }
             },
             _ => {}
         }
     }
     check(t, ag_ok, "Antigravity call_mcp_tool completion with {} rawInput preserves enriched runtime_exec action");
+    check(t, (say_bid != 0) && (ag1_bid != 0) && (say_bid < ag1_bid), f"runtime_exec say block_id ({say_bid}) precedes its ACP tool block_id ({ag1_bid})");
+    check(t, (sum_bid != 0) && (ag2_bid != 0) && (sum_bid < ag2_bid), f"parallel send_user_message block_id ({sum_bid}) precedes its ACP tool block_id ({ag2_bid})");
 
     // 2. goal.get exposes created_ms from UUIDv7 goal_id alongside updated_ms.
     (gok, _) := tool(&mut d, si, "create_goal", "{\"objective\":\"track runtime\"}");

@@ -1444,6 +1444,7 @@ struct LspWait {
 
 struct AcpToolBlock {
     call_id: string,
+    pre_block_id: u64,
     block_id: u64,
     started_ms: u64,
     tool_name: string,
@@ -5604,8 +5605,25 @@ impl Daemon {
     }
 
     fn commit_new(&mut self, si: u64, turn: u64, block: Block) -> u64 {
-        id := self.new_block_id();
-        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn, block, last_seq: 0, created_ms: wall_ms(), open: true, mem_only: false });
+        self.commit_new_at(si, turn, block, 0, 0)
+    }
+
+    fn commit_new_at(&mut self, si: u64, turn: u64, block: Block, explicit_id: u64, created_ms_cap: u64) -> u64 {
+        id := if explicit_id != 0 { explicit_id } else { self.new_block_id() };
+        now := wall_ms();
+        created_ms := if (created_ms_cap != 0) && (created_ms_cap < now) { created_ms_cap } else { now };
+        lb := LiveBlock { block_id: id, turn, block, last_seq: 0, created_ms, open: true, mem_only: false };
+        mut ins := self.sessions[si].blocks.len();
+        if explicit_id != 0 {
+            while (ins > 0) && (self.sessions[si].blocks[ins - 1].block_id > id) {
+                ins -= 1;
+            }
+        }
+        if ins == self.sessions[si].blocks.len() {
+            self.sessions[si].blocks.push(lb);
+        } else {
+            self.sessions[si].blocks.insert(ins, lb);
+        }
         self.block_commit(si, id)
     }
 
@@ -11055,7 +11073,12 @@ impl Daemon {
         if msg.bytes().trim().len() == 0 {
             return ToolResult { id: c.id.bytes().text(), content: "send_user_message needs a non-empty string `message`.".to_string(), is_error: true };
         }
-        self.show_user_text(si, msg.bytes());
+        (pre_bid, cap_ms) := if self.sessions[si].turn.active && (self.sessions[si].turn.acp_tools.len() > 0) {
+            self.take_tail_acp_pre_block_id(si)
+        } else {
+            (0, 0)
+        };
+        self.show_user_text_at(si, msg.bytes(), pre_bid, cap_ms);
         ToolResult { id: c.id.bytes().text(), content: "Message delivered to user.".to_string(), is_error: false }
     }
 
@@ -11063,14 +11086,35 @@ impl Daemon {
     // message, unless it repeats the message right above it in this turn (the same words also
     // written as text before the call). Either way the user just read it: a progress update.
     fn show_user_text(&mut self, si: u64, text: &[u8]) {
+        self.show_user_text_at(si, text, 0, 0);
+    }
+
+    pub fn show_acp_tool_say(&mut self, si: u64, acp_bid: u64, text: &[u8]) {
+        if text.trim().len() == 0 {
+            return;
+        }
+        (pre_bid, cap_ms) := if acp_bid != 0 {
+            self.take_acp_pre_block_id(si, acp_bid)
+        } else {
+            (0, 0)
+        };
+        self.show_user_text_at(si, text, pre_bid, cap_ms);
+    }
+
+    fn show_user_text_at(&mut self, si: u64, text: &[u8], explicit_id: u64, created_ms_cap: u64) {
         if text.trim().len() == 0 {
             return;
         }
         self.reset_visible_update_clock(si);
         turn := self.sessions[si].turn.id;
-        n := self.sessions[si].blocks.len();
-        if (n > 0) && (self.sessions[si].blocks[n - 1].turn == turn) {
-            match &self.sessions[si].blocks[n - 1].block {
+        mut ins := self.sessions[si].blocks.len();
+        if explicit_id != 0 {
+            while (ins > 0) && (self.sessions[si].blocks[ins - 1].block_id > explicit_id) {
+                ins -= 1;
+            }
+        }
+        if (ins > 0) && (self.sessions[si].blocks[ins - 1].turn == turn) {
+            match &self.sessions[si].blocks[ins - 1].block {
                 .Markdown(m) => {
                     if m.text.bytes().trim() == text.trim() {
                         return;
@@ -11080,7 +11124,67 @@ impl Daemon {
             }
         }
         meta := self.assistant_meta(si);
-        self.commit_new(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta }));
+        self.commit_new_at(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta }), explicit_id, created_ms_cap);
+    }
+
+    fn take_acp_pre_block_id(&mut self, si: u64, target_block_id: u64) -> (u64, u64) {
+        if target_block_id == 0 {
+            return (0, 0);
+        }
+        mut k := self.sessions[si].turn.acp_tools.len();
+        while k > 0 {
+            k -= 1;
+            if (self.sessions[si].turn.acp_tools[k].block_id == target_block_id) && (self.sessions[si].turn.acp_tools[k].pre_block_id != 0) {
+                pre := self.sessions[si].turn.acp_tools[k].pre_block_id;
+                self.sessions[si].turn.acp_tools[k].pre_block_id = 0;
+                cap := match self.live_index(si, target_block_id) {
+                    Some(bi) => self.sessions[si].blocks[bi].created_ms,
+                    None => 0
+                };
+                return (pre, cap);
+            }
+        }
+        (0, 0)
+    }
+
+    fn take_tail_acp_pre_block_id(&mut self, si: u64) -> (u64, u64) {
+        turn := self.sessions[si].turn.id;
+        mut best_acp: u64? = None;
+        mut best_cap: u64 = 0;
+        mut bi := self.sessions[si].blocks.len();
+        while bi > 0 {
+            bi -= 1;
+            b := &self.sessions[si].blocks[bi];
+            if !b.open || (b.turn != turn) {
+                break;
+            }
+            mut matched: u64? = None;
+            for k, at in &self.sessions[si].turn.acp_tools {
+                if !at.terminal && (at.block_id == b.block_id) {
+                    matched = Some(k);
+                    break;
+                }
+            }
+            match matched {
+                Some(k) => {
+                    if self.sessions[si].turn.acp_tools[k].pre_block_id != 0 {
+                        best_acp = Some(k);
+                        best_cap = b.created_ms;
+                    }
+                },
+                None => {
+                    break;
+                }
+            }
+        }
+        match best_acp {
+            Some(k) => {
+                pre := self.sessions[si].turn.acp_tools[k].pre_block_id;
+                self.sessions[si].turn.acp_tools[k].pre_block_id = 0;
+                (pre, best_cap)
+            },
+            None => (0, 0)
+        }
     }
 
     // Dispatches an approved turn tool: `exec` and `python` run non-blockingly so incoming user
@@ -16353,6 +16457,14 @@ impl Daemon {
             self.block_replace(si, bid, card);
             return bid;
         }
+        mut k2 := self.sessions[si].turn.acp_tools.len();
+        while k2 > 0 {
+            k2 -= 1;
+            at := &self.sessions[si].turn.acp_tools[k2];
+            if !at.terminal && (at.block_id != 0) && (at.pre_block_id != 0) && acp_tool_matches_mcp_name(at, &low_target) {
+                return at.block_id;
+            }
+        }
         if self.sessions[si].turn.pending_mcp_inputs.len() >= 16 {
             self.sessions[si].turn.pending_mcp_inputs.remove(0);
         }
@@ -16515,6 +16627,7 @@ impl Daemon {
         loc_end: u64? = if row.locations.len() > 0 { opt_u64(&row.locations[0].end_line) } else { None };
         mut at := AcpToolBlock {
             call_id: cid.bytes().text(),
+            pre_block_id: 0,
             block_id: 0,
             started_ms: mono_ms(),
             tool_name: tname,
@@ -16554,10 +16667,12 @@ impl Daemon {
         turn := self.sessions[si].turn.id;
         dur: u32? = if terminal { Some(0) } else { None };
         card := make_tool_card(cid.bytes(), eff_name.bytes(), status, summ.bytes(), inp.bytes(), outp.bytes(), ec, dur);
+        pre_bid := if !terminal { self.new_block_id() } else { 0 };
         bid := self.block_open(si, turn, card);
         if terminal {
             self.block_commit(si, bid);
         }
+        at.pre_block_id = pre_bid;
         at.block_id = bid;
         self.sessions[si].turn.acp_tools.push(at);
         self.sync_wait_state(si);
@@ -16924,7 +17039,7 @@ impl Daemon {
         mcp_name := jget_str(params, b"name");
         raw_args_json := json::to_text(&args_v);
         acp_bid := self.enrich_acp_mcp_tool(si, if mcp_name.len() > 0 { mcp_name.bytes() } else { b"runtime_exec" }, raw_args_json.bytes());
-        self.show_user_text(si, ra.say.bytes());
+        self.show_acp_tool_say(si, acp_bid, ra.say.bytes());
         fam := tool_codemode::worker_family(ra.runtime.bytes()).to_string();
         (w0, temp, tnote) := self.take_code_worker(si, ra.runtime.bytes());
         mut w := w0;

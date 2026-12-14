@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- Ordered ACP `say` and parallel `send_user_message` updates before the tool
+  calls they introduce: `borgd` now reserves a pre-tool `block_id` (and caps
+  `created_ms`) when opening ACP tool cards so `runtime_exec(say=...)` and
+  parallel `send_user_message` blocks commit ahead of their tool call, and the
+  TUI inserts blocks in canonical `block_id` order live (matching `borg_client`
+  and `@borg/client`).
 - Built on Grail `0.7.0` (first pre-1.0 stabilization release): migrated Borg's
   runtime, providers, tools, client library, and desktop cross-builds to Grail
   `0.7.0` (`&str` JSON/env APIs, linear socket handles, `<no_block>` mutex

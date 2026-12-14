@@ -9446,13 +9446,13 @@ impl AppController {
                             self.settle_running_compactions(settle_ms);
                         }
                         is_compact_running := (it.kind == .Compaction) && (it.status == tui_render::COMPACT_RUNNING) && it.streaming;
-                        self.model.items.push(it);
+                        ins := self.insert_item_ordered(it);
                         if is_compact_running && !self.batch_hydrating {
                             self.state.set_streaming(true);
                         }
-                        if is_non_asst && (self.model.items.len() >= 2) {
+                        if is_non_asst && (ins > 0) {
                             mut prev_k: u64 = 0;
-                            while prev_k + 1 < self.model.items.len() {
+                            while prev_k < ins {
                                 if (self.model.items[prev_k].kind == .Assistant) && self.model.items[prev_k].streaming {
                                     self.model.items[prev_k].streaming = false;
                                     self.model.items[prev_k].touch();
@@ -9472,6 +9472,54 @@ impl AppController {
             self.reindex_checkpoints();
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
         }
+    }
+
+    // Inserts a new transcript item in canonical `block_id` order (matching borg_client SQLite
+    // and `@borg/client`), so messages committed with a reserved pre-tool `block_id` appear above
+    // the already-opened running tool card they introduced. Local items (`block_id == 0`) append.
+    fn insert_item_ordered(&mut self, it: tui_widgets::Item) -> u64 {
+        bid := it.block_id;
+        mut ins := self.model.items.len();
+        if bid != 0 {
+            while ins > 0 {
+                prev_bid := self.model.items[ins - 1].block_id;
+                if (prev_bid != 0) && (prev_bid > bid) {
+                    ins -= 1;
+                } else if prev_bid == 0 {
+                    mut scan := ins - 1;
+                    mut found_greater := false;
+                    while scan > 0 {
+                        scan -= 1;
+                        sb := self.model.items[scan].block_id;
+                        if sb != 0 {
+                            found_greater = sb > bid;
+                            break;
+                        }
+                    }
+                    if found_greater {
+                        ins -= 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if ins == self.model.items.len() {
+            self.model.items.push(it);
+        } else {
+            self.model.items.insert(ins, it);
+            match &self.model.focused_tool_idx {
+                Some(f) => {
+                    if f >= ins {
+                        self.model.focused_tool_idx = Some(f + 1);
+                    }
+                },
+                None => {}
+            }
+        }
+        ins
     }
 
     fn reindex_checkpoints(&mut self) {
@@ -9800,7 +9848,7 @@ impl AppController {
                     mut it := tui_widgets::Item::message(.Assistant, id, d.text_bytes());
                     it.streaming = active;
                     it.at_ms = self.wall_ms();
-                    self.model.items.push(it);
+                    _ := self.insert_item_ordered(it);
                 }
             }
             if active && !bg_tool && !self.turn_active() {
