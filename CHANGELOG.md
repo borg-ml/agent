@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.27.0)
+## Unreleased (since 0.27.1)
+
+## 0.27.1 (2026-12-14)
 
 - Desktop `computer_use` covers the rest of the `@oai/sky` surface through the same
   `borg-cua-linux` helper: `perform_secondary_action`, `select_text` (AT-SPI text selection and
