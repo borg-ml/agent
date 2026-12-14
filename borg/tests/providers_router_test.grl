@@ -275,6 +275,15 @@ fn transport_suite(t: &mut Suite) {
         .RateLimited(r) => { t.check(r.code == "rate_limit_error", "429: a short Retry-After stays transient"); },
         _ => { t.check(false, "429: a short Retry-After stays transient"); }
     }
+    oai_wait := prov_openai::extract_reset_wait_secs(b"{\"error\":{\"code\":\"usage_limit_reached\",\"resets_in_seconds\":120}}", 1000);
+    t.check(oai_wait == 120, "openai 429: extracts resets_in_seconds");
+    oai_at := prov_openai::extract_reset_wait_secs(b"{\"error\":{\"code\":\"usage_limit_reached\",\"resets_at\":1600}}", 1000);
+    t.check(oai_at == 600, "openai 429: extracts resets_at delta");
+    oai_lim := prov_router::usage_limit(prov_types::http_error_event(429, b"", b"usage_limit_reached", b"limit"), 429, b"", b"", 120, 1000);
+    match oai_lim {
+        .RateLimited(r) => { t.check((r.code == "usage_limit_reached") && (r.retry_after_secs == 120), "429: explicit usage_limit_reached keeps reset wait even under 10m"); },
+        _ => { t.check(false, "429: explicit usage_limit_reached keeps reset wait"); }
+    }
     t.eq(&prov_router::rfc3339(1767225600000), "2026-01-01T00:00:00Z", "rfc3339");
 }
 

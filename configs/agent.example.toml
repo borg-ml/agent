@@ -183,6 +183,14 @@ check_interval_hours = 24
 # added since the cut verbatim; an in-flight prepare is adopted instead of
 # starting over. BORG_BACKGROUND_COMPACTION overrides `background` per process.
 #
+# When a turn exhausts its account usage limit and all account/model fallbacks,
+# Borg schedules a durable auto-resume for when the quota window resets (within
+# 24 hours), reactivating any goal that was blocked by the limit.
+# BORG_USAGE_LIMIT_AUTO_RESUME overrides this per process.
+#
+# [models]
+# usage_limit_auto_resume = true
+
 # [compaction]
 # background = true
 # background_threshold_percent = 65

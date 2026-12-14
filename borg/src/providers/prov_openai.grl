@@ -394,6 +394,32 @@ pub fn parse_responses_compact_usage(body: &[u8]) -> prov_types::UsageStats? {
     Some(responses_usage(u))
 }
 
+// Extracts a quota-reset wait in seconds from OpenAI/Codex 429 JSON (`resets_in_seconds` or `resets_at`).
+pub fn extract_reset_wait_secs(body: &[u8], now_secs: u64) -> u64 {
+    let Some(doc) = prov_types::parse_json(body) else {
+        return 0;
+    };
+    if let Some(err) = doc.get("error") {
+        in_s := prov_types::uint_of(err, "resets_in_seconds") ?? 0;
+        if in_s > 0 {
+            return in_s;
+        }
+        at_s := prov_types::uint_of(err, "resets_at") ?? 0;
+        if at_s > now_secs {
+            return at_s - now_secs;
+        }
+    }
+    in_s := prov_types::uint_of(&doc, "resets_in_seconds") ?? 0;
+    if in_s > 0 {
+        return in_s;
+    }
+    at_s := prov_types::uint_of(&doc, "resets_at") ?? 0;
+    if at_s > now_secs {
+        return at_s - now_secs;
+    }
+    0
+}
+
 // ---- Errors --------------------------------------------------------------------------------
 
 // Non-2xx body `{"error":{"message","type","code"}}`; the code falls back to the type.

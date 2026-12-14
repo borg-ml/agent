@@ -1491,6 +1491,66 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn test_usage_limit_auto_resume(t: &mut Tally, mock: &str) {
+    root := tmp_root("ul_resume");
+    prov_auth::write_secret_file(&f"{root}/home/.borg/credentials.json", "{\"openai_key_account_default\":\"sk-openai-ul-test\"}") ?? ();
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "openai".to_string();
+    cfg.model = "gpt-5".to_string();
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    raw := u8[31, 42, 53, 64, 75, 86, 97, 18, 29, 30, 40, 50, 60, 70, 80, 90];
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"ul-resume", b"openai", b"gpt-5").expect("create_session succeeds");
+    mut r := rpc_open(&f"{root}/run/borgd.sock");
+    sid_str := rt_daemon::uuid_text(&raw);
+
+    // 1. Create an active goal and trigger a 429 usage_limit_reached (resets_in_seconds: 1).
+    _ := rpc(&mut r, &mut d, 1, "goal.control", &f"{{\"action\":\"set\",\"objective\":\"Finish UL_AUTO_RESUME_PROBE\",\"session_id\":\"{sid_str}\"}}");
+    check(t, spin_idle(&mut d, si, 10000), "ul_resume: initial usage-limited turn settles to failed/idle");
+    j1 := journal(&d, &raw);
+    check(t, j1.text.contains("will automatically resume after quota resets"), "ul_resume: schedules auto-resume notice");
+
+    // 2. Restart borgd while armed to prove the timer survives daemon restart!
+    rpc_close(&r);
+    d.shutdown();
+    mut cfg2 := daemon_cfg(&root, mock);
+    cfg2.provider = "openai".to_string();
+    cfg2.model = "gpt-5".to_string();
+    mut d2 := rt_daemon::Daemon::start(cfg2).expect("restart succeeds");
+    si2: u64 = 0;
+    dl := now() + 6000;
+    mut resumed := false;
+    while now() < dl {
+        d2.step(20);
+        j2 := journal(&d2, &raw);
+        if j2.text.contains("RESUMED_AFTER_QUOTA_RESET") && !d2.session_busy(si2) {
+            resumed = true;
+            break;
+        }
+    }
+    check(t, resumed, "ul_resume: durable timer fires after restart and completes resumed turn");
+    mut r2 := rpc_open(&f"{root}/run/borgd.sock");
+    g_resp := rpc(&mut r2, &mut d2, 2, "goal.get", &f"{{\"session_id\":\"{sid_str}\"}}");
+    g_body := json::to_text(&g_resp);
+    check(t, g_body.contains("complete"), "ul_resume: reactivated blocked goal and completed it");
+
+    // 3. Cancel clears a scheduled usage-limit auto-resume.
+    raw2 := u8[41, 52, 63, 74, 85, 96, 17, 28, 39, 40, 50, 60, 70, 80, 90, 10];
+    si_c := d2.create_session(&raw2, f"{root}/ws".bytes(), b"ul-cancel", b"openai", b"gpt-5").expect("create_session succeeds");
+    d2.submit_prompt(si_c, b"UL_AUTO_RESUME_PROBE ul-cancel", false);
+    check(t, spin_idle(&mut d2, si_c, 10000), "ul_resume: second usage-limited turn settles");
+    _ := d2.cancel_turn(si_c, b"cancelled");
+    wait_end := now() + 1800;
+    while now() < wait_end {
+        d2.step(20);
+    }
+    jc := journal(&d2, &raw2);
+    check(t, !jc.text.contains("RESUMED_AFTER_QUOTA_RESET"), "ul_resume: cancel clears scheduled auto-resume");
+
+    rpc_close(&r2);
+    d2.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1512,6 +1572,7 @@ fn main() -> u64 {
     test_agent_mcp_bridge(&mut t, &mock);
     test_sota_compaction_reasoning_diff_and_warming(&mut t, &mock);
     test_background_compaction(&mut t, &mock);
+    test_usage_limit_auto_resume(&mut t, &mock);
     mc.close(2000);
     rm_rf(scratch.bytes());
     println(f"daemon_parity_test: {t.passed} passed, {t.failed} failed");
@@ -1604,6 +1665,16 @@ class H(http.server.BaseHTTPRequestHandler):
                 ev.append(('content_block_stop', {'type': 'content_block_stop', 'index': i}))
             ev += [('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': {'output_tokens': 5}}),
                    ('message_stop', {'type': 'message_stop'})]
+            return self.send_body(200, 'text/event-stream', sse(ev))
+        if self.path.endswith('/responses') and 'UL_AUTO_RESUME_PROBE' in raw:
+            if not hasattr(self.server, 'ul_hits'):
+                self.server.ul_hits = {}
+            tag = 'cancel' if 'ul-cancel' in raw else 'resume'
+            self.server.ul_hits[tag] = self.server.ul_hits.get(tag, 0) + 1
+            if self.server.ul_hits[tag] == 1:
+                return self.reply(429, {'error': {'code': 'usage_limit_reached', 'resets_in_seconds': 1, 'message': 'Quota exhausted.'}})
+            ev = [('response.output_text.delta', {'delta': 'RESUMED_AFTER_QUOTA_RESET <!-- GOAL_COMPLETE -->'}),
+                  ('response.completed', {'response': {'id': 'resp_ul', 'usage': {'input_tokens': 100, 'output_tokens': 10, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens_details': {'reasoning_tokens': 0}}}})]
             return self.send_body(200, 'text/event-stream', sse(ev))
         if self.path.endswith('/v1/responses/compact'):
             return self.reply(200, {'id': 'resp_cmp_bg', 'output': [{'type': 'compaction', 'id': 'cmp_bg_1', 'encrypted_content': 'gAAAAAbgmock'}], 'usage': {'input_tokens': 500, 'output_tokens': 20}})

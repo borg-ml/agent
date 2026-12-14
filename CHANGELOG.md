@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- Usage-limit auto-resume (`[models] usage_limit_auto_resume = true`, default on,
+  `BORG_USAGE_LIMIT_AUTO_RESUME` override): when a turn exhausts its account usage
+  limit and all account/model fallbacks with a known reset time within 24 hours
+  (Anthropic unified reset headers, `Retry-After`, or OpenAI/Codex `resets_in_seconds`
+  / `resets_at`), `borgd` persists a durable auto-resume timer in `session-prefs`,
+  automatically resumes the turn once the quota window resets (including across
+  daemon restarts), and reactivates any `/goal` that was blocked by the limit.
+  Sending a message, cancelling, archiving, switching routes, or clearing the goal
+  disarms the timer.
 - Image blocks are now relabeled from their actual magic bytes (PNG, JPEG, GIF,
   WebP) before every Anthropic, OpenAI Responses/Chat, and ACP send (including
   replayed history and tool-result images), and decodable non-wire formats such

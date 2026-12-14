@@ -694,7 +694,8 @@ pub struct RouteChain {
 
 pub struct ModelsConfig {
     pub fallback: RouteEntry[],
-    pub chains: RouteChain[]
+    pub chains: RouteChain[],
+    pub usage_limit_auto_resume: bool
 }
 
 // `[scout]`: the model scout subagents run on (empty: the caller's default) and its fallbacks.
@@ -858,7 +859,7 @@ impl BorgConfig {
             compaction: CompactionConfig { background: true, background_threshold_percent: 65, after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
             warming: .Idle,
             allow_project_mcp: false,
-            models: ModelsConfig { fallback: [], chains: [] },
+            models: ModelsConfig { fallback: [], chains: [], usage_limit_auto_resume: true },
             scout: ScoutConfig { model: "".to_string(), fallback: string[] },
             prefs: Preferences::defaults(),
             capture: Toml::Table(TomlEntry[]),
@@ -960,7 +961,7 @@ impl BorgConfig {
             },
             warming: warming_mode,
             allow_project_mcp: flag(root, "extensions", "allow_project_mcp", d.allow_project_mcp)?,
-            models: ModelsConfig { fallback: fallback, chains: chains },
+            models: ModelsConfig { fallback: fallback, chains: chains, usage_limit_auto_resume: flag(root, "models", "usage_limit_auto_resume", d.models.usage_limit_auto_resume)? },
             scout: ScoutConfig { model: trimmed(&scout_model), fallback: scout_fallback },
             prefs: Preferences::from_toml(root)?,
             capture: copy_toml(root.get("capture") ?? &Toml::Table(TomlEntry[])),

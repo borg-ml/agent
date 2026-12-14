@@ -930,7 +930,8 @@ pub fn usage_limit(ev: prov_types::ProviderEvent, status: u64, unified_status: &
     if rejected && (reset > now_secs) {
         wait = reset - now_secs;
     }
-    if wait < 600 {
+    already_limit := event_code(&ev) == "usage_limit_reached";
+    if !already_limit && (wait < 600) {
         return ev;
     }
     mut msg := "This account's usage limit is reached".to_string();
@@ -1236,8 +1237,12 @@ impl TurnStream {
                     body := conn.read_body() ?? u8[];
                     conn.close();
                     retry_after := conn.header("retry-after");
-                    secs := retry_after.trim().parse_u64() ?? 0;
-                    ev := usage_limit(self.error_event(status, &retry_after, &body), status, conn.header("anthropic-ratelimit-unified-status").bytes(), conn.header("anthropic-ratelimit-unified-reset").bytes(), secs, prov_auth::now_ms() / 1000);
+                    now_s := prov_auth::now_ms() / 1000;
+                    mut secs := retry_after.trim().parse_u64() ?? 0;
+                    if (secs == 0) && (status == 429) && (self.family != .Anthropic) {
+                        secs = prov_openai::extract_reset_wait_secs(&body, now_s);
+                    }
+                    ev := usage_limit(self.error_event(status, &retry_after, &body), status, conn.header("anthropic-ratelimit-unified-status").bytes(), conn.header("anthropic-ratelimit-unified-reset").bytes(), secs, now_s);
                     if let Some(d) = self
                         .policy
                         .delay_ms(self.attempts, status, secs, &event_code(&ev)) {
@@ -1637,8 +1642,12 @@ impl TurnStream {
                                     status := self.status;
                                     body := self.err_body.replace(u8[]);
                                     self.conn.close();
-                                    secs := retry_after.trim().parse_u64() ?? 0;
-                                    ev := usage_limit(self.error_event(status, &retry_after, &body), status, self.conn.header("anthropic-ratelimit-unified-status").bytes(), self.conn.header("anthropic-ratelimit-unified-reset").bytes(), secs, prov_auth::now_ms() / 1000);
+                                    now_s := prov_auth::now_ms() / 1000;
+                                    mut secs := retry_after.trim().parse_u64() ?? 0;
+                                    if (secs == 0) && (status == 429) && (self.family != .Anthropic) {
+                                        secs = prov_openai::extract_reset_wait_secs(&body, now_s);
+                                    }
+                                    ev := usage_limit(self.error_event(status, &retry_after, &body), status, self.conn.header("anthropic-ratelimit-unified-status").bytes(), self.conn.header("anthropic-ratelimit-unified-reset").bytes(), secs, now_s);
                                     self.schedule_retry_or_fail(status, secs, ev, &mut out);
                                     return out;
                                 }

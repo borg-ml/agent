@@ -1839,6 +1839,11 @@ struct Session {
     // Pause-aware goal elapsed tracking (persisted in session-prefs).
     goal_active_ms: u64,
     goal_resumed_ms: u64,
+    // Durable usage-limit auto-resume schedule (wall-clock ms; 0 = unarmed).
+    usage_limit_resume_at_ms: u64,
+    usage_limit_resume_goal: bool,
+    usage_limit_resume_provider: string,
+    usage_limit_resume_model: string,
     // Frozen prefix, append-only volatile tracking, and proactive cache-warming state.
     cache: CacheState,
     // Session-owned speculative background compaction state (survives normal turn completion).
@@ -3472,6 +3477,10 @@ impl Daemon {
         mut interrupted_parent := false;
         mut goal_active_ms: u64 = 0;
         mut goal_resumed_ms: u64 = 0;
+        mut ul_resume_at_ms: u64 = 0;
+        mut ul_resume_goal := false;
+        mut ul_resume_provider := "".to_string();
+        mut ul_resume_model := "".to_string();
         mut context_used: u64 = 0;
         mut has_saved_state := false;
         if let Some(raw) = read_file(&self.session_prefs_path(skey.bytes())) {
@@ -3488,6 +3497,10 @@ impl Daemon {
                 interrupted_parent = jget_bool(&v, b"interrupted_by_parent");
                 goal_active_ms = jget_u64(&v, b"goal_active_ms", 0);
                 goal_resumed_ms = jget_u64(&v, b"goal_resumed_ms", 0);
+                ul_resume_at_ms = jget_u64(&v, b"usage_limit_resume_at_ms", 0);
+                ul_resume_goal = jget_bool(&v, b"usage_limit_resume_goal");
+                ul_resume_provider = jget_str(&v, b"usage_limit_resume_provider");
+                ul_resume_model = jget_str(&v, b"usage_limit_resume_model");
                 context_used = jget_u64(&v, b"context_used", 0);
                 if let Some(uv) = v.get(b"usage") {
                     u_calls = jget_u64(uv, b"calls", 0);
@@ -3570,6 +3583,10 @@ impl Daemon {
             idle_goal_turns: 0,
             goal_active_ms,
             goal_resumed_ms,
+            usage_limit_resume_at_ms: ul_resume_at_ms,
+            usage_limit_resume_goal: ul_resume_goal,
+            usage_limit_resume_provider: ul_resume_provider,
+            usage_limit_resume_model: ul_resume_model,
             cache: empty_cache_state(),
             bg_compact: empty_bg_compact_state(),
             ctx_synced: false
@@ -3621,6 +3638,10 @@ impl Daemon {
             jm("interrupted_by_parent", jbool(s.interrupted_by_parent)),
             jm("goal_active_ms", jint(s.goal_active_ms)),
             jm("goal_resumed_ms", jint(s.goal_resumed_ms)),
+            jm("usage_limit_resume_at_ms", jint(s.usage_limit_resume_at_ms)),
+            jm("usage_limit_resume_goal", jbool(s.usage_limit_resume_goal)),
+            jm("usage_limit_resume_provider", jstr(s.usage_limit_resume_provider.bytes())),
+            jm("usage_limit_resume_model", jstr(s.usage_limit_resume_model.bytes())),
             jm("context_used", jint(ctx_used)),
             jm("usage", usage_v)
         ]));
@@ -4520,6 +4541,13 @@ impl Daemon {
         if self.pairings.len() > 0 {
             timeout = timeout.min(1000);
         }
+        now_wall := wall_ms();
+        for s in &self.sessions {
+            if !s.archived && !s.turn.active && (s.usage_limit_resume_at_ms > 0) {
+                rem := if s.usage_limit_resume_at_ms > now_wall { s.usage_limit_resume_at_ms - now_wall } else { 0 };
+                timeout = timeout.min(rem.min(1000));
+            }
+        }
         if self.update_exe.len() > 0 {
             now := mono_ms();
             if self.update_candidate_ready {
@@ -4565,6 +4593,7 @@ impl Daemon {
         self.step_warm_acp();
         self.step_cache_warming();
         self.step_bg_compactions();
+        self.step_usage_limit_resumes();
         self.step_bg_shells();
         self.step_bg_cells();
         self.step_mcp_cells();
@@ -6322,6 +6351,7 @@ impl Daemon {
             self.sessions[si].archived = m.archived();
             if m.archived() {
                 self.cancel_bg_compaction(si);
+                self.clear_usage_limit_resume(si);
             }
             self.store.set_session_phase(&sid, if m.archived() { "closed" } else { "idle" }) ?? 0;
         }
@@ -6974,6 +7004,7 @@ impl Daemon {
             self.ensure_mcp_loaded();
         }
         self.cancel_warm(si);
+        self.clear_usage_limit_resume(si);
         self.sessions[si].cache.last_user_activity_ms = mono_ms();
         self.sessions[si].cache.warm_inhibited = false;
         id := self.sessions[si].next_turn;
@@ -9637,7 +9668,123 @@ impl Daemon {
                 return;
             }
         }
+        if prov_router::quota_exhausted(code) && (retry_after_secs > 0) {
+            self.arm_usage_limit_resume(si, retry_after_secs);
+        }
         self.fail_turn(si, why);
+    }
+
+    fn effective_usage_limit_auto_resume(&self) -> bool {
+        mut env_v := self.auth_env().get(b"BORG_USAGE_LIMIT_AUTO_RESUME");
+        if env_v.len() == 0 {
+            env_v = env::var("BORG_USAGE_LIMIT_AUTO_RESUME") ?? "".to_string();
+        }
+        low := env_v.bytes().trim().to_lower();
+        if (low == b"0") || (low == b"false") || (low == b"off") {
+            return false;
+        }
+        if (low == b"1") || (low == b"true") || (low == b"on") {
+            return true;
+        }
+        self.settings.models.usage_limit_auto_resume
+    }
+
+    fn clear_usage_limit_resume(&mut self, si: u64) {
+        had := (self.sessions[si].usage_limit_resume_at_ms > 0) || self.sessions[si].usage_limit_resume_goal;
+        self.sessions[si].usage_limit_resume_at_ms = 0;
+        self.sessions[si].usage_limit_resume_goal = false;
+        self.sessions[si].usage_limit_resume_provider = "".to_string();
+        self.sessions[si].usage_limit_resume_model = "".to_string();
+        if had {
+            self.save_session_prefs(si);
+        }
+    }
+
+    fn arm_usage_limit_resume(&mut self, si: u64, retry_after_secs: u64) {
+        if !self.effective_usage_limit_auto_resume() || self.sessions[si].archived || self.sessions[si].is_scout {
+            return;
+        }
+        // Only arm windows within 24 hours.
+        if (retry_after_secs == 0) || (retry_after_secs > 86400) {
+            return;
+        }
+        wait_ms := retry_after_secs * 1000;
+        cushion := (wait_ms / 5).min(5000);
+        resume_at := wall_ms() + wait_ms + cushion;
+        had_goal := self.active_goal(si).is_some();
+        self.sessions[si].usage_limit_resume_at_ms = resume_at;
+        self.sessions[si].usage_limit_resume_goal = had_goal;
+        self.sessions[si].usage_limit_resume_provider = self.provider_id(si);
+        self.sessions[si].usage_limit_resume_model = self.sessions[si].model.bytes().text();
+        self.save_session_prefs(si);
+        h := retry_after_secs / 3600;
+        m := (retry_after_secs % 3600) / 60;
+        span := if h > 0 {
+            f"{h}h {m}m"
+        } else if m > 0 {
+            f"{m}m"
+        } else {
+            f"{retry_after_secs}s"
+        };
+        turn := self.sessions[si].turn.id;
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Usage limit reached; will automatically resume after quota resets (~{span}). Send a message, switch model, or cancel to clear.".bytes(), b"usage_limit_scheduled");
+    }
+
+    fn step_usage_limit_resumes(&mut self) {
+        if !self.effective_usage_limit_auto_resume() {
+            for si in self.sessions.len() {
+                if self.sessions[si].usage_limit_resume_at_ms > 0 {
+                    self.clear_usage_limit_resume(si);
+                }
+            }
+            return;
+        }
+        now := wall_ms();
+        for si in self.sessions.len() {
+            at := self.sessions[si].usage_limit_resume_at_ms;
+            if (at == 0) || (now < at) {
+                continue;
+            }
+            if self.sessions[si].turn.active {
+                continue;
+            }
+            had_goal := self.sessions[si].usage_limit_resume_goal;
+            want_prov := self.sessions[si].usage_limit_resume_provider.bytes().text();
+            want_model := self.sessions[si].usage_limit_resume_model.bytes().text();
+            self.clear_usage_limit_resume(si);
+            // Ignore archived sessions, changed routes, or timers overdue by more than 24 hours.
+            if self.sessions[si].archived || (now > at + 86400000) {
+                continue;
+            }
+            if (want_prov.len() > 0) && ((want_prov != self.provider_id(si)) || (want_model != self.sessions[si].model)) {
+                continue;
+            }
+            if had_goal {
+                sid := self.sessions[si].sid;
+                cur_opt: rt_subagents::Goal? = match self.goals.get_goal(&sid) {
+                    x: rt_subagents::Goal? => x,
+                    e: BorgError => { _ := e; None }
+                };
+                if let Some(cur) = cur_opt {
+                    if cur.status == .Blocked {
+                        match self.goals.modify_goal(&sid, Some(.Active), None, None, false, true) {
+                            g: rt_subagents::Goal => {
+                                self.sync_goal_clock(si, &g, false);
+                                self.goal_notice(si, &g);
+                                self.tree_delta(si);
+                            },
+                            e: BorgError => { _ := e; }
+                        }
+                    }
+                }
+            }
+            turn := self.sessions[si].next_turn;
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, b"Quota reset window reached; automatically resuming turn.", b"usage_limit_resumed");
+            self.start_turn_with_blobs_direct(si, b"The provider usage limit has reset. Resume the interrupted work from where it stopped.", &string[], false, false);
+            if had_goal {
+                self.sessions[si].turn.is_goal_continuation = true;
+            }
+        }
     }
 
     // Points a Claude refusal at the opt-in fallback model that could have answered it.
@@ -10316,6 +10463,7 @@ impl Daemon {
         }
         self.cancel_warm(si);
         self.cancel_bg_compaction_inflight(si);
+        self.clear_usage_limit_resume(si);
         self.cancel_mcp_cells_for(si, why);
         if !self.sessions[si].turn.active {
             if pending_human.len() > 0 {
@@ -14333,6 +14481,9 @@ impl Daemon {
                 }
             };
             is_new := (action == "set") || (action == "create");
+            if g.status != .Active {
+                self.clear_usage_limit_resume(ti);
+            }
             self.sync_goal_clock(ti, &g, is_new);
             self.goal_notice(ti, &g);
             self.tree_delta(ti);
@@ -18097,6 +18248,7 @@ impl Daemon {
         self.sessions[x].cache.frozen_prefix_key = "".to_string();
         self.cancel_warm(x);
         self.cancel_bg_compaction(x);
+        self.clear_usage_limit_resume(x);
         if !self.is_acp(x) && (self.sessions[x].turn.phase != Phase::Acp) {
             self.close_acp_session(x);
         } else {
