@@ -1631,7 +1631,7 @@ pub fn parse_manifest(text: &[u8]) -> ManifestError!Manifest {
             return merr(f"unknown table `{t.join(".")}`");
         }
     }
-    if doc.get(b"manifest_version") == None {
+    if doc.get("manifest_version") == None {
         return merr("missing required field `manifest_version`".to_string());
     }
     if int_or(&doc, b"manifest_version", 0)? != MANIFEST_VERSION {
@@ -1743,7 +1743,8 @@ fn read_file(path: &[u8]) -> u8[]? {
         d: u8[] => {
             return d;
         },
-        _ => {
+        e: fs::Error => {
+            _ := e;
             return None;
         }
     }
@@ -1952,10 +1953,10 @@ pub fn add_skill(catalog: &mut Skill[], skill: Skill) -> bool {
 pub fn discover_skills(roots: &string[]) -> Skill[] {
     mut catalog := Skill[];
     for root in roots {
-        mut dirs := match fs::list_dir(root.bytes()) { n: u8[][] => n, _ => u8[][] };
+        mut dirs := fs::list_dir(root.bytes()) ?? u8[][];
         dirs.sort();
         for dir in &dirs {
-            p := fs::join(root.bytes(), dir).join(b"SKILL.md");
+            p := fs::join(root.bytes(), dir).join("SKILL.md");
             let Some(data) = read_file(p.bytes()) else {
                 continue;
             };
@@ -1963,7 +1964,7 @@ pub fn discover_skills(roots: &string[]) -> Skill[] {
                 s: Skill => {
                     add_skill(&mut catalog, s);
                 },
-                _ => {}
+                e: ManifestError => { _ := e; }
             }
         }
     }

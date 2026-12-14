@@ -235,7 +235,8 @@ fn installed_borg_beside(borgd: &[u8]) -> string {
 }
 
 fn env_disabled(name: &[u8]) -> bool {
-    let Some(v) = env::var(name) else {
+    k := name.to_str() ?? return false;
+    let Some(v) = env::var(k) else {
         return false;
     };
     t := v.bytes().trim().to_lower();
@@ -243,7 +244,8 @@ fn env_disabled(name: &[u8]) -> bool {
 }
 
 fn env_u64(name: &[u8]) -> u64? {
-    let Some(v) = env::var(name) else {
+    k := name.to_str() ?? return None;
+    let Some(v) = env::var(k) else {
         return None;
     };
     net_tunnel::parse_dec(v.bytes().trim())
@@ -285,7 +287,7 @@ fn reexec(exe: &[u8], raw_argv: &string[]) {
         unsafe {
             c_execv(path_c.cstr(), ptrs.cptr());
         }
-        time::sleep_ms(100);
+        time::sleep_ms(100).ignore();
     }
 }
 
@@ -427,7 +429,7 @@ fn handoff(cli: &Cli) -> u64 {
         println("borgd: not running; nothing to hand off");
         return 0;
     };
-    let Some(r) = v.get(b"result") else {
+    let Some(r) = v.get("result") else {
         print_value(&v);
         return 1;
     };
@@ -450,7 +452,7 @@ fn status(cli: &Cli) -> u64 {
         }
         return 1;
     };
-    let Some(r) = v.get(b"result") else {
+    let Some(r) = v.get("result") else {
         print_value(&v);
         return 1;
     };
@@ -498,7 +500,7 @@ fn pair(cli: &Cli) -> u64 {
         println(f"borgd pair: borgd is not running ({s}); start it with `borgd`");
         return 1;
     };
-    let Some(r) = v.get(b"result") else {
+    let Some(r) = v.get("result") else {
         e := rt_daemon::jget_str(&v, b"error");
         println(f"borgd pair: {e}");
         return 1;
@@ -529,7 +531,7 @@ fn summary_of(sock: &[u8], method: &[u8]) -> (bool, string) {
     let Some(v) = rpc(sock, method, rt_daemon::jobj(json::Member[])) else {
         return (false, "borgd did not answer".to_string());
     };
-    match v.get(b"result") {
+    match v.get("result") {
         Some(r) => {
             s := rt_daemon::jget_str(r, b"summary");
             return (true, if s.len() > 0 { s } else { "ok".to_string() });
@@ -601,7 +603,7 @@ fn doctor(cli: &Cli) -> u64 {
     mut asked := false;
     if running {
         if let Some(v) = rpc(&sock, b"dictation.ensure", rt_daemon::jobj(json::Member[])) {
-            if let Some(r) = v.get(b"result") {
+            if let Some(r) = v.get("result") {
                 asked = true;
                 dict_ok = rt_daemon::jget_bool(r, b"ready");
                 backend := rt_daemon::jget_str(r, b"backend");
@@ -674,7 +676,7 @@ fn main() -> u64 {
         return 0;
     }
     if cli.command == "version" {
-        println(f"borgd {rt_daemon::VERSION} (grail 0.5.1)");
+        println(f"borgd {rt_daemon::VERSION} (grail 0.7.0)");
         return 0;
     }
     if cli.command == "status" {

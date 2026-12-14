@@ -21,7 +21,7 @@ use process;
 use vecs;
 use borg_config;
 
-const VERSION: string = "borg-capture 0.26.2 (grail 0.5.1)";
+const VERSION: string = "borg-capture 0.26.2 (grail 0.7.0)";
 
 const HOLD_THRESHOLD_DEFAULT: u64 = 260;
 const HOLD_THRESHOLD_MIN: u64 = 100;
@@ -426,7 +426,7 @@ pub fn evdev_button(b: HoldButton) -> string {
 }
 
 fn home_dir() -> string {
-    env::var(b"HOME") ?? "/tmp".to_string()
+    env::var("HOME") ?? "/tmp".to_string()
 }
 
 fn expand_tilde(raw: &[u8]) -> string {
@@ -468,16 +468,16 @@ pub fn runtime_dir_for(xdg: &[u8], uid: u32) -> string {
 }
 
 fn runtime_dir() -> string {
-    xdg := env::var(b"XDG_RUNTIME_DIR") ?? "".to_string();
+    xdg := env::var("XDG_RUNTIME_DIR") ?? "".to_string();
     runtime_dir_for(xdg.bytes(), current_uid())
 }
 
 fn borgd_socket_path() -> string {
-    sock := env::var(b"BORG_SOCKET") ?? "".to_string();
+    sock := env::var("BORG_SOCKET") ?? "".to_string();
     if sock.len() > 0 {
         return sock;
     }
-    xdg := env::var(b"XDG_RUNTIME_DIR") ?? "".to_string();
+    xdg := env::var("XDG_RUNTIME_DIR") ?? "".to_string();
     if xdg.len() > 0 {
         return xdg + "/borg/borgd.sock";
     }
@@ -627,7 +627,8 @@ pub fn parse_json(text: &[u8]) -> json::Value? {
 }
 
 pub fn jget_str(v: &json::Value, key: &[u8]) -> string {
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return "".to_string();
+    if let Some(x) = v.get(k) {
         if let Some(s) = x.as_str() {
             return s.bytes().text();
         }
@@ -636,7 +637,8 @@ pub fn jget_str(v: &json::Value, key: &[u8]) -> string {
 }
 
 fn jget_bool(v: &json::Value, key: &[u8]) -> bool {
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return false;
+    if let Some(x) = v.get(k) {
         if let Some(b) = x.as_bool() {
             return b;
         }
@@ -645,7 +647,8 @@ fn jget_bool(v: &json::Value, key: &[u8]) -> bool {
 }
 
 pub fn jget_i64(v: &json::Value, key: &[u8], fallback: i64) -> i64 {
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return fallback;
+    if let Some(x) = v.get(k) {
         if let Some(n) = x.as_i64() {
             return n;
         }
@@ -654,7 +657,8 @@ pub fn jget_i64(v: &json::Value, key: &[u8], fallback: i64) -> i64 {
 }
 
 fn jget_f64(v: &json::Value, key: &[u8], fallback: f64) -> f64 {
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return fallback;
+    if let Some(x) = v.get(k) {
         if let Some(n) = x.as_f64() {
             return n;
         }
@@ -712,7 +716,7 @@ pub fn poll_readable(fds: &i64[], timeout_ms: u64) -> bool[] {
     }
     mut out := bool[];
     if fds.len() == 0 {
-        time::sleep_ms(timeout_ms);
+        time::sleep_ms(timeout_ms).ignore();
         return out;
     }
     n := unsafe { c_poll(buf.cptr_mut(), fds.len(), timeout_ms.i32()) };
@@ -787,7 +791,7 @@ pub fn write_all(fd: i64, data: &[u8], timeout_ms: u64) -> bool {
             if now_ms() >= deadline {
                 return false;
             }
-            time::sleep_ms(1);
+            time::sleep_ms(1).ignore();
         }
     }
     true
@@ -936,7 +940,7 @@ impl Child {
             }
             deadline := now_ms() + grace_ms;
             while self.running && (now_ms() < deadline) {
-                time::sleep_ms(5);
+                time::sleep_ms(5).ignore();
                 self.pump();
             }
             if self.running {
@@ -945,7 +949,7 @@ impl Child {
                 }
                 deadline2 := now_ms() + 500;
                 while self.running && (now_ms() < deadline2) {
-                    time::sleep_ms(5);
+                    time::sleep_ms(5).ignore();
                     self.pump();
                 }
             }
@@ -2161,7 +2165,7 @@ fn command_path(name: &[u8]) -> string {
         }
         return "".to_string();
     }
-    path := env::var(b"PATH") ?? "".to_string();
+    path := env::var("PATH") ?? "".to_string();
     for dir in path.bytes().split_byte(':') {
         if dir.len() == 0 {
             continue;
@@ -2182,7 +2186,7 @@ fn command_exists(name: &[u8]) -> bool {
 // A native helper: `$<env_var>`, beside this executable, the repo's native/dist/bin (dev builds in
 // borg/build), then PATH.
 pub fn helper_path(name: &[u8], env_var: &[u8]) -> string {
-    if let Some(v) = env::var(env_var) {
+    if let Some(v) = env::var(env_var.to_str() ?? "") {
         if fs::exists(v.bytes()) {
             return v;
         }
@@ -2316,7 +2320,7 @@ fn copy_to_clipboard(text: &[u8]) {
     c.close_stdin();
     deadline := now_ms() + 1000;
     while c.running && (now_ms() < deadline) {
-        time::sleep_ms(10);
+        time::sleep_ms(10).ignore();
         c.pump();
     }
 }
@@ -2888,7 +2892,7 @@ pub fn parse_borgd_reply(line: &[u8]) -> BorgdReply {
         return r;
     };
     r.answered = true;
-    if let Some(e) = v.get(b"error") {
+    if let Some(e) = v.get("error") {
         if let Some(s) = e.as_str() {
             r.error = s.bytes().text();
         } else {
@@ -2901,7 +2905,7 @@ pub fn parse_borgd_reply(line: &[u8]) -> BorgdReply {
         }
         return r;
     }
-    if let Some(res) = v.get(b"result") {
+    if let Some(res) = v.get("result") {
         r.result = json::parse(json::to_text(res).bytes()) ?? json::Value::Null;
         r.ok = true;
         r.error = "".to_string();
@@ -3096,7 +3100,7 @@ fn deliver(rt: &mut Rt, req: &PromptRequest) -> CapErr!i64 {
             return CapErr { msg: "borgd rejected the prompt: " + reply.error };
         }
         last = reply.error;
-        time::sleep_ms(200);
+        time::sleep_ms(200).ignore();
     }
     CapErr { msg: last }
 }
@@ -3140,7 +3144,7 @@ pub fn terminal_exec_argv(term: &[u8], borg_bin: &[u8], session_id: &[u8], cwd: 
 
 fn resolve_terminal(explicit: &mut bool) -> string {
     explicit.* = false;
-    if let Some(v) = env::var(b"BORG_CAPTURE_TERMINAL") {
+    if let Some(v) = env::var("BORG_CAPTURE_TERMINAL") {
         t := v.bytes().trim();
         if (t == b"0") || (t == b"none") || (t == b"off") || (t == b"false") {
             return "".to_string();
@@ -3154,11 +3158,11 @@ fn resolve_terminal(explicit: &mut bool) -> string {
             return t.text();
         }
     }
-    has_display := ((env::var(b"WAYLAND_DISPLAY") ?? "".to_string()).len() > 0) || ((env::var(b"DISPLAY") ?? "".to_string()).len() > 0);
+    has_display := ((env::var("WAYLAND_DISPLAY") ?? "".to_string()).len() > 0) || ((env::var("DISPLAY") ?? "".to_string()).len() > 0);
     if !has_display {
         return "".to_string();
     }
-    if let Some(t) = env::var(b"TERMINAL") {
+    if let Some(t) = env::var("TERMINAL") {
         p := command_path(t.bytes().trim());
         if p.len() > 0 {
             return p;
@@ -3190,7 +3194,7 @@ fn open_session_window(rt: &mut Rt, session_id: &[u8], cwd: &[u8]) -> bool {
     }
     argv := terminal_exec_argv(term.bytes(), borg_bin.bytes(), session_id, cwd);
     none := string[];
-    if !explicit && ((env::var(b"NIRI_SOCKET") ?? "".to_string()).len() > 0) && command_exists(b"niri") {
+    if !explicit && ((env::var("NIRI_SOCKET") ?? "".to_string()).len() > 0) && command_exists(b"niri") {
         mut nargv := string["niri".to_string(), "msg".to_string(), "action".to_string(), "spawn".to_string(), "--".to_string()];
         for a in &argv {
             nargv.push(a.bytes().text());
@@ -3385,12 +3389,12 @@ impl Dict {
                 };
                 if jget_str(&v, b"event") == "level" {
                     self.level = jget_f64(&v, b"value", 0.0);
-                } else if let Some(res) = v.get(b"result") {
+                } else if let Some(res) = v.get("result") {
                     rid := jget_str(res, b"recording_id");
                     if rid.len() > 0 {
                         self.recording_id = rid;
                     }
-                } else if let Some(e) = v.get(b"error") {
+                } else if let Some(e) = v.get("error") {
                     s := jget_str(&v, b"error");
                     self.error = if s.len() > 0 { s } else { json::to_text(e) };
                 }
@@ -3548,7 +3552,7 @@ fn hud_thumbnail(rt_dir: &[u8], frame: &[u8]) -> string {
 
 fn query_window_start() -> Child {
     none := string[];
-    if (env::var(b"NIRI_SOCKET") ?? "".to_string()).len() == 0 || !command_exists(b"niri") {
+    if (env::var("NIRI_SOCKET") ?? "".to_string()).len() == 0 || !command_exists(b"niri") {
         return no_child();
     }
     spawn(&string["niri".to_string(), "msg".to_string(), "-j".to_string(), "focused-window".to_string()], &none, false, true, false)
@@ -3616,7 +3620,7 @@ pub fn launch(dir: &[u8]) -> CapErr!Launch {
     match try_acquire(dir) {
         Acquire::Owner(i) => { return Launch::Owner(i); },
         Acquire::Held => {
-            time::sleep_ms(LOCK_RETRY_MS);
+            time::sleep_ms(LOCK_RETRY_MS).ignore();
             if let Some(reply) = send_control(dir, b"toggle") {
                 return Launch::Toggled(reply);
             }
@@ -3763,7 +3767,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
             e: CapErr => {
                 if rt.hud_live() {
                     rt.hud_send(hud_error_line(e.msg.bytes()).bytes());
-                    time::sleep_ms(ERROR_LINGER_MS);
+                    time::sleep_ms(ERROR_LINGER_MS).ignore();
                 }
                 return e;
             },
@@ -4296,7 +4300,7 @@ pub fn config_file(xdg_config_home: &[u8], home: &[u8]) -> string {
 
 // The config file when it exists, else "".
 fn config_path() -> string {
-    xdg := env::var(b"XDG_CONFIG_HOME") ?? "".to_string();
+    xdg := env::var("XDG_CONFIG_HOME") ?? "".to_string();
     p := config_file(xdg.bytes(), home_dir().bytes());
     if fs::exists(p.bytes()) {
         return p;

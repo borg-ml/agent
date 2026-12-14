@@ -2145,10 +2145,10 @@ impl FileWriter {
         s := self.shared.clone();
         mut cfg := thread::config();
         cfg.name = "borg-files".text();
-        spawned := thread::spawn<u64>(cfg, |ctx: &thread::Ctx| -> u64 {
+        spawned := thread::spawn<u64>(cfg, [move s] |ctx: &thread::Ctx| -> u64 {
             shared := s.get();
             while true {
-                jobs := shared.wake.wait_with(&shared.queue, 0, |q: &FileQueue, n: &u64| -> bool { q.jobs.len() != 0 }, take_file_jobs);
+                jobs := shared.wake.wait_with(&shared.queue, 0, |q: &FileQueue, n: &u64| -> bool { q.jobs.len() != 0 }, take_file_jobs) ?? FileJob[];
                 run_file_jobs(&jobs);
                 shared.queue.lock_with(0, file_jobs_done);
                 shared.wake.notify_all();
@@ -2191,6 +2191,6 @@ impl FileWriter {
             return;
         }
         s := self.shared.get();
-        s.wake.wait_with(&s.queue, path.copy(), |q: &FileQueue, p: &u8[]| -> bool { !file_pending(q, p) }, file_waited);
+        s.wake.wait_with(&s.queue, path.copy(), |q: &FileQueue, p: &u8[]| -> bool { !file_pending(q, p) }, file_waited).ignore();
     }
 }

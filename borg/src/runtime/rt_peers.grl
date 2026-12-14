@@ -200,7 +200,8 @@ fn jtext_or_null(s: &[u8]) -> json::Value {
 
 // A string field of at most `max_chars` characters.
 fn field_text(v: &json::Value, key: &[u8], max_chars: u64) -> string? {
-    f := v.get(key) ?? return None;
+    k := key.to_str() ?? return None;
+    f := v.get(k) ?? return None;
     s := f.as_str() ?? return None;
     if s.char_count() > max_chars {
         return None;
@@ -209,12 +210,14 @@ fn field_text(v: &json::Value, key: &[u8], max_chars: u64) -> string? {
 }
 
 fn field_bool(v: &json::Value, key: &[u8]) -> bool? {
-    f := v.get(key) ?? return None;
+    k := key.to_str() ?? return None;
+    f := v.get(k) ?? return None;
     f.as_bool()
 }
 
 fn field_u64(v: &json::Value, key: &[u8]) -> u64? {
-    f := v.get(key) ?? return None;
+    k := key.to_str() ?? return None;
+    f := v.get(k) ?? return None;
     n := f.as_i64() ?? return None;
     if n < 0 {
         return None;
@@ -1970,7 +1973,7 @@ impl PeerManager {
 }
 
 fn directory_rows(v: &json::Value, host: &[u8]) -> Instance[]? {
-    list := v.get(b"instances") ?? return None;
+    list := v.get("instances") ?? return None;
     arr := list.as_array() ?? return None;
     mut rows := Instance[];
     for item in arr {
@@ -1986,7 +1989,7 @@ fn parse_message(v: &json::Value, msg_id: &[u8], peer: &[u8]) -> PeerMessage? {
     delivery := field_text(v, b"delivery", 8) ?? return None;
     wake := field_bool(v, b"wake") ?? return None;
     reply := field_text(v, b"reply_to", 36) ?? return None;
-    attachments := (v.get(b"attachments") ?? return None).as_array() ?? return None;
+    attachments := (v.get("attachments") ?? return None).as_array() ?? return None;
     if !is_uuid_text(from.bytes()) || !is_uuid_text(to.bytes()) || (text.trim().len() == 0) || (attachments.len() != 0) {
         return None;
     }

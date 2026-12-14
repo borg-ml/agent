@@ -100,7 +100,7 @@ pub enum Incoming {
     Failure(RpcFailure)
 }
 
-fn member(doc: &json::Value, key: &[u8]) -> json::Value {
+fn member(doc: &json::Value, key: &str) -> json::Value {
     if let Some(v) = doc.get(key) {
         return prov_types::json_clone(v);
     }

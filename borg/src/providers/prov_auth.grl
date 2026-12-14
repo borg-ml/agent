@@ -277,7 +277,7 @@ pub fn lock_file(path: &[u8], timeout_ms: u64) -> AuthError!FileLock {
             }
             return AuthError::Locked(f"{path.text()} is held by another process");
         }
-        time::sleep_ms(10);
+        time::sleep_ms(10).ignore();
     }
 }
 
@@ -362,7 +362,7 @@ fn lock_dirs(paths: &string[], timeout_ms: u64) -> AuthError!DirLock {
             if mono_ms() >= deadline {
                 return AuthError::Locked(f"{names} is held by another process");
             }
-            time::sleep_ms(10);
+            time::sleep_ms(10).ignore();
         }
     }
 }
@@ -495,7 +495,7 @@ pub struct ClaudeOAuth {
     pub organization_uuid: string
 }
 
-fn number_of(v: &json::Value, key: &[u8]) -> u64 {
+fn number_of(v: &json::Value, key: &str) -> u64 {
     if let Some(x) = v.get(key) {
         if let Some(n) = x.as_i64() {
             if n > 0 {
@@ -511,7 +511,7 @@ fn number_of(v: &json::Value, key: &[u8]) -> u64 {
     0
 }
 
-fn strings_of(v: &json::Value, key: &[u8]) -> string[] {
+fn strings_of(v: &json::Value, key: &str) -> string[] {
     mut out := string[];
     if let Some(list) = v.get(key) {
         for i in list.len() {
@@ -685,7 +685,7 @@ fn put_member(members: &mut json::Member[], key: &[u8], value: json::Value) {
     members.push(json::Member { key: key.text(), value });
 }
 
-fn object_members(doc: &json::Value, key: &[u8]) -> json::Member[] {
+fn object_members(doc: &json::Value, key: &str) -> json::Member[] {
     mut out := json::Member[];
     if let Some(v) = doc.get(key) {
         if let Some(members) = v.as_object() {
@@ -1908,7 +1908,7 @@ impl AuthManager {
             data = read_file(&source) ?? u8[];
         }
         if let Some(doc) = prov_types::parse_json(&data) {
-            if let Some(obj) = doc.get(entry) {
+            if let Some(obj) = doc.get(entry.to_str() ?? "") {
                 key := prov_types::text_of(obj, "key");
                 if key.len() > 0 {
                     return (key, source);
@@ -2538,7 +2538,8 @@ fn status_of(r: AuthError!()) -> string {
         e: AuthError => {
             return status_code(&e);
         },
-        _ => {
+        ok: () => {
+            _ := ok;
             return "ready".text();
         }
     }

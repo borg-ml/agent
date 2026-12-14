@@ -177,7 +177,7 @@ fn seen(mock: &str) -> json::Value[] {
     body := conn.read_body() ?? u8[];
     conn.close();
     doc := prov_types::parse_json(&body) ?? return out;
-    if let Some(list) = doc.get(b"seen") {
+    if let Some(list) = doc.get("seen") {
         if let Some(items) = list.as_array() {
             for it in items {
                 out.push(prov_types::json_clone(it));
@@ -192,7 +192,8 @@ fn text_at(v: &json::Value, key: &[u8]) -> string {
 }
 
 fn sub(v: &json::Value, key: &[u8]) -> json::Value {
-    match v.get(key) {
+    k := key.to_str() ?? return json::Value::Null;
+    match v.get(k) {
         Some(x) => prov_types::json_clone(x),
         None => json::Value::Null
     }
@@ -674,7 +675,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, (text_at(&s, b"provider") == "claude") && (text_at(&s, b"model") == "claude-opus-5-5") && (sub(&s, b"efforts").len() == 5), "settings.get: the envelope's session names provider, model and efforts");
     check(t, (rt_daemon::jget_bool(&s, b"fast_offered")) && !rt_daemon::jget_bool(&s, b"effort_optional") && (rt_daemon::jget_u64(&s, b"access", 9) == 0), "settings.get: speed, mandatory thinking and access");
     check(t, (sub(&s, b"lanes").len() == 12) && rt_daemon::jget_bool(&s, b"has_any_credentials"), "settings.get: twelve lanes and the Claude login");
-    check(t, (rt_daemon::jget_u64(&s, b"refresh_fps", 0) == 120) && s.get(b"capture").is_some() && s.get(b"utc_offset_s").is_some() && sub(&s, b"dictation").get(b"missing").is_some(), "settings.get: appearance, capture, dictation and clock");
+    check(t, (rt_daemon::jget_u64(&s, b"refresh_fps", 0) == 120) && s.get("capture").is_some() && s.get("utc_offset_s").is_some() && sub(&s, b"dictation").get("missing").is_some(), "settings.get: appearance, capture, dictation and clock");
     check(t, (text_at(&s, b"mcp_summary") == "No MCP servers configured") && (text_at(&s, b"lsp_summary").len() > 0) && contains(text_at(&s, b"remote_summary").bytes(), b"paired device"), "settings.get: service summaries");
 
     e := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"effort\",\"value\":\"max\"}", &raw);
@@ -721,10 +722,10 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(cl_usage.bytes(), b"\"usage\":{\"five_hour\":{\"utilization\":"), "usage: live Claude usage joins accounts.list");
     check(t, contains(cl_usage.bytes(), b"\"windows\":[{\"label\":\"5-hour\",\"used_percent\":42,") && contains(cl_usage.bytes(), b"\"banked_count\":1"), f"usage: normalized TUI windows and banked resets ({cl_usage})");
     rr := control_ok(&mut ctl, &mut d, t, "usage.redeem_reset", "{\"lane\":\"claude\"}", &none);
-    check(t, rr.get(b"lanes").is_some(), "usage.redeem_reset: TUI call without explicit program redeems usable banked grant");
+    check(t, rr.get("lanes").is_some(), "usage.redeem_reset: TUI call without explicit program redeems usable banked grant");
 
     de := control_ok(&mut ctl, &mut d, t, "dictation.ensure", "", &none);
-    check(t, de.get(b"ready").is_some() && de.get(b"accel").is_some() && de.get(b"gpu").is_some() && de.get(b"hotkey").is_some() && !rt_daemon::jget_bool(&de, b"enabled"), "dictation.ensure: the shared contract");
+    check(t, de.get("ready").is_some() && de.get("accel").is_some() && de.get("gpu").is_some() && de.get("hotkey").is_some() && !rt_daemon::jget_bool(&de, b"enabled"), "dictation.ensure: the shared contract");
     di := control_ok(&mut ctl, &mut d, t, "dictation.install", "{\"backend\":\"parakeet\",\"model\":\"parakeet-tdt\"}", &none);
     check(t, rt_daemon::jget_bool(&di, b"enabled") && (text_at(&di, b"model") == "parakeet-tdt") && contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[dictation]\nenabled = true"), "dictation.install: persisted and enabled");
 
@@ -759,7 +760,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     pg := control_ok(&mut ctl, &mut d, t, "plan.get", "", &raw);
     check(t, contains(json::to_text(&pg).bytes(), b"\"content\":\"write tests\",\"status\":\"pending\""), "plan.get: the plan");
     cm := control_ok(&mut ctl, &mut d, t, "session.compact", "", &raw);
-    check(t, cm.get(b"compacted").is_some(), "session.compact: answers whether it compacted");
+    check(t, cm.get("compacted").is_some(), "session.compact: answers whether it compacted");
 
     // The same calls on the local JSON-RPC socket.
     mut r := rpc_open(&f"{root}/run/borgd.sock");
@@ -791,7 +792,7 @@ fn has_tool(d: &rt_daemon::Daemon, name: &str) -> bool {
 }
 
 fn server_row(status: &json::Value, name: &str) -> json::Value {
-    if let Some(list) = status.get(b"servers") {
+    if let Some(list) = status.get("servers") {
         if let Some(items) = list.as_array() {
             for s in items {
                 if prov_types::text_of(s, b"name") == name {
@@ -873,7 +874,7 @@ fn test_mcp_lsp(t: &mut Tally, mock: &str) {
     web_out := server_row(&logged_out, "web");
     check(t, !rt_daemon::jget_bool(&web_out, b"connected") && !contains(read_text(&f"{root}/home/.borg/mcp-oauth.json").bytes(), b"daemon-secret-tok"), f"mcp.auth.logout: deletes stored token and disconnects ({json::to_text(&web_out)})");
     removed := sub(&rpc(&mut r, &mut d, 3, "mcp.remove", "{\"name\":\"web\"}"), b"result");
-    check(t, (server_row(&removed, "web").get(b"name").is_none()) && !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[mcp.web]"), "mcp.remove: gone from status and agent.toml");
+    check(t, (server_row(&removed, "web").get("name").is_none()) && !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[mcp.web]"), "mcp.remove: gone from status and agent.toml");
     reloaded := sub(&rpc(&mut r, &mut d, 4, "mcp.reload", "{}"), b"result");
     check(t, rt_daemon::jget_bool(&server_row(&reloaded, "proj"), b"connected"), "mcp.reload: servers come back");
 
@@ -1111,19 +1112,19 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
 
     // 2. Identical content rewrite and non-executable content must NOT trigger self-update.
     check(t, d.is_idle_for_update(), "daemon starts idle for update");
-    time::sleep_ms(30);
+    time::sleep_ms(30).ignore();
     check(t, d.step(10), "unchanged exe keeps running");
     check(t, !d.update_ready, "unchanged exe does not set update_ready");
 
     write_text(&fake_exe, "#!/bin/sh\necho borgd-v1\n");
     chmod_exec(&fake_exe);
-    time::sleep_ms(30);
+    time::sleep_ms(30).ignore();
     check(t, d.step(10), "identical rewrite keeps running");
     check(t, !d.update_ready, "identical rewrite does not trigger update");
 
     write_text(&fake_exe, "not-an-executable-header");
     chmod_exec(&fake_exe);
-    time::sleep_ms(30);
+    time::sleep_ms(30).ignore();
     check(t, d.step(10), "invalid header keeps running");
     check(t, !d.update_ready, "invalid header does not trigger update");
 
@@ -1136,7 +1137,7 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     check(t, !d.is_idle_for_update(), "active pairing window blocks idle self-update");
     write_text(&fake_exe, "#!/bin/sh\necho borgd-v2-updated\n");
     chmod_exec(&fake_exe);
-    time::sleep_ms(30);
+    time::sleep_ms(30).ignore();
     check(t, d.step(10), "daemon stays running while busy");
     check(t, !d.update_ready, "update_ready deferred while busy");
 

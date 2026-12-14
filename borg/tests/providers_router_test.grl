@@ -921,7 +921,8 @@ fn code_of_unit(r: prov_auth::AuthError!()) -> string {
         e: prov_auth::AuthError => {
             return e.code().text();
         },
-        _ => {
+        ok: () => {
+            _ := ok;
             return "ok".text();
         }
     }

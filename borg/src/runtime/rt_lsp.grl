@@ -166,10 +166,10 @@ impl LspClient {
         params := tool_lsp::initialize_params(spec, root, self_pid());
         match c.request("initialize", params, remaining(deadline, INITIALIZE_TIMEOUT_MS)) {
             result: json::Value => {
-                if let Some(caps) = result.get(b"capabilities") {
-                    if let Some(dp) = caps.get(b"diagnosticProvider") {
+                if let Some(caps) = result.get("capabilities") {
+                    if let Some(dp) = caps.get("diagnosticProvider") {
                         c.pull = dp.as_object().is_some();
-                        if let Some(w) = dp.get(b"workspaceDiagnostics") {
+                        if let Some(w) = dp.get("workspaceDiagnostics") {
                             c.workspace_pull = w.as_bool() ?? false;
                         }
                     }
@@ -270,7 +270,7 @@ impl LspClient {
     // Records publications and answers server-to-client requests. True when `message` was one.
     fn absorb(&mut self, message: &json::Value) -> LspError!bool {
         self.docs.capture(message);
-        if message.get(b"method").is_none() {
+        if message.get("method").is_none() {
             return false;
         }
         if let Some(reply) = tool_lsp::server_request_reply(message) {
@@ -304,17 +304,17 @@ impl LspClient {
             if self.absorb(&message)? {
                 continue;
             }
-            let Some(rid) = message.get(b"id") else {
+            let Some(rid) = message.get("id") else {
                 continue;
             };
             if (rid.as_i64() ?? -1) != id.i64() {
                 continue;
             }
             self.pending = 0;
-            if let Some(e) = message.get(b"error") {
+            if let Some(e) = message.get("error") {
                 return err(f"{method} failed: {json::to_text(e)}".bytes());
             }
-            if let Some(result) = message.get(b"result") {
+            if let Some(result) = message.get("result") {
                 return tool_lsp::clone_value(result);
             }
             return json::Value::Null;
@@ -614,7 +614,8 @@ fn args_object(args_json: &[u8], allowed: &[&str]) -> LspError!json::Value {
 
 // A string argument ("" when absent and not required).
 fn arg_string(args: &json::Value, key: &[u8], required: bool) -> LspError!string {
-    let Some(v) = args.get(key) else {
+    k := key.to_str() ?? return "".to_string();
+    let Some(v) = args.get(k) else {
         if required {
             return err(f"missing field `{key.text()}`".bytes());
         }
@@ -626,7 +627,8 @@ fn arg_string(args: &json::Value, key: &[u8], required: bool) -> LspError!string
 
 // A required integer argument of at least `minimum`, or `fallback` when optional and absent.
 fn arg_count(args: &json::Value, key: &[u8], minimum: i64, fallback: u64, required: bool) -> LspError!u64 {
-    let Some(v) = args.get(key) else {
+    k := key.to_str() ?? return fallback;
+    let Some(v) = args.get(k) else {
         if required {
             return err(f"missing field `{key.text()}`".bytes());
         }
@@ -778,7 +780,7 @@ impl LspPool {
         if mine.len() == 0 {
             return err(b"no language server is active; provide a representative source path to initialize one");
         }
-        err(f"no language server is active; {mine.join(b", ")} stopped earlier in this session. Provide a representative source path (for example one under {last_root}) to start it again".bytes())
+        err(f"no language server is active; {mine.join(", ")} stopped earlier in this session. Provide a representative source path (for example one under {last_root}) to start it again".bytes())
     }
 
     fn status(&mut self, caller: &Caller, session_root: &[u8], now_ms: u64) -> json::Value {
@@ -958,7 +960,7 @@ impl LspPool {
         }
         if reasons.len() != 0 {
             tool_lsp::set_member(&mut result, "partial", json::Value::Bool(true));
-            tool_lsp::set_member(&mut result, "partialReason", jstr(reasons.join(b"; ").bytes()));
+            tool_lsp::set_member(&mut result, "partialReason", jstr(reasons.join("; ").bytes()));
             tool_lsp::set_member(&mut result, "documentsScanned", jint(scanned));
             tool_lsp::set_member(&mut result, "documentsDiscovered", jint(total));
         }

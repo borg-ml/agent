@@ -86,7 +86,7 @@ fn obj(members: json::Member[]) -> json::Value {
 }
 
 fn get_i64(v: &json::Value, key: &str) -> i64 {
-    let Some(f) = v.get(key.bytes()) else {
+    let Some(f) = v.get(key) else {
         return -1;
     };
     if let Some(n) = f.as_i64() {
@@ -96,14 +96,14 @@ fn get_i64(v: &json::Value, key: &str) -> i64 {
 }
 
 fn get_f64(v: &json::Value, key: &str) -> f64 {
-    let Some(f) = v.get(key.bytes()) else {
+    let Some(f) = v.get(key) else {
         return -1.0;
     };
     f.as_f64() ?? -1.0
 }
 
 fn get_str(v: &json::Value, key: &str) -> string {
-    let Some(f) = v.get(key.bytes()) else {
+    let Some(f) = v.get(key) else {
         return "".to_string();
     };
     let Some(s) = f.as_str() else {
@@ -113,7 +113,7 @@ fn get_str(v: &json::Value, key: &str) -> string {
 }
 
 fn get_bool(v: &json::Value, key: &str) -> bool {
-    let Some(f) = v.get(key.bytes()) else {
+    let Some(f) = v.get(key) else {
         return false;
     };
     f.as_bool() == Some(true)
@@ -149,7 +149,7 @@ fn send_all(fd: i64, data: &[u8]) -> bool {
         }
         if n <= 0 {
             if n < 0 {
-                time::sleep_ms(1);
+                time::sleep_ms(1).ignore();
                 continue;
             }
             return false;
@@ -322,7 +322,7 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
             return ok(obj(json::Member[member("closing", json::Value::Int(id.i64()))]));
         },
         "pointer_move" => {
-            if req.get(b"dx") != None {
+            if req.get("dx") != None {
                 m.px = m.px + get_f64(req, "dx");
                 m.py = m.py + get_f64(req, "dy");
             } else {
@@ -400,7 +400,7 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
             mut w := m.width.u32();
             mut h := m.height.u32();
             mut noise := true;
-            if req.get(b"window") != None {
+            if req.get("window") != None {
                 if find_window(m, req) == None {
                     return fail("unknown or closed window; list windows again");
                 }
@@ -519,7 +519,7 @@ fn mock_display(args: &string[]) {
         }
         i += 2;
     }
-    runtime := process::var(b"XDG_RUNTIME_DIR") ?? dirname(&dirname(control.bytes()));
+    runtime := process::var("XDG_RUNTIME_DIR") ?? dirname(&dirname(control.bytes()));
     wayland := f"{runtime.text()}/{socket}";
     control_fd := listen(control.bytes());
     wayland_fd := listen(wayland.bytes());
@@ -701,10 +701,10 @@ fn mock_display(args: &string[]) {
 // A Wayland client stand-in: connects to $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY, announces
 // `title \t XDG_SESSION_TYPE \t DISPLAY`, and stays until the display or a signal ends it.
 fn mock_app(title: &string) {
-    runtime := process::var(b"XDG_RUNTIME_DIR") ?? u8[];
-    display := process::var(b"WAYLAND_DISPLAY") ?? u8[];
-    session := process::var(b"XDG_SESSION_TYPE") ?? u8[];
-    x11 := process::var(b"DISPLAY") ?? b"-".copy();
+    runtime := process::var("XDG_RUNTIME_DIR") ?? u8[];
+    display := process::var("WAYLAND_DISPLAY") ?? u8[];
+    session := process::var("XDG_SESSION_TYPE") ?? u8[];
+    x11 := process::var("DISPLAY") ?? b"-".copy();
     path := cstring(f"{runtime.text()}/{display.text()}".bytes());
     mut out := ffi_sys::FdOut { val: -1 };
     mut rc: i32 = 0;
@@ -739,14 +739,14 @@ fn secret() -> u8[] {
 fn info(c: &mut tool_cua::CuaClient) -> json::Value {
     out := c.execute(&tool_cua::call_ctx(b"info"), b"capabilities", &obj(json::Member[]))
         ?? return json::Value::Null;
-    let Some(d) = out.result.get(b"display") else {
+    let Some(d) = out.result.get("display") else {
         return json::Value::Null;
     };
     json::parse(json::to_text(d).bytes()) ?? json::Value::Null
 }
 
 fn count(v: &json::Value, key: &str) -> u64 {
-    let Some(f) = v.get(key.bytes()) else {
+    let Some(f) = v.get(key) else {
         return 0;
     };
     f.len()
@@ -839,7 +839,8 @@ fn cua_tests(t: &mut Tally) {
                 "request under the cap is one line"
             );
         },
-        _ => {
+        e: tool_cua::CuaError => {
+            _ := e;
             check(t, false, "request under the cap is one line");
         }
     }
@@ -926,7 +927,7 @@ fn cua_tests(t: &mut Tally) {
         },
         out: tool_cua::CuaOutcome => {
             app_pid = get_i64(&out.result, "pid");
-            let Some(w) = out.result.get(b"window") else {
+            let Some(w) = out.result.get("window") else {
                 check(t, false, "launch window");
                 return;
             };
@@ -951,7 +952,7 @@ fn cua_tests(t: &mut Tally) {
     );
     st := info(&mut c);
     check(t, count(&st, "buttons") == 2, "click is one press and one release");
-    if let Some(p) = st.get(b"pointer") {
+    if let Some(p) = st.get("pointer") {
         check(t, (get_i64(p, "x") == 10) && (get_i64(p, "y") == 20), "click lands at the point");
     }
 
@@ -961,7 +962,7 @@ fn cua_tests(t: &mut Tally) {
     );
     check(t, runs(&mut c, &tool_cua::call_ctx(b"c7"), "key", &keys), "key ctrl+s");
     st2 := info(&mut c);
-    if let Some(list) = st2.get(b"keys") {
+    if let Some(list) = st2.get("keys") {
         let Some(ks) = list.as_array() else {
             check(t, false, "key log");
             return;
@@ -997,7 +998,7 @@ fn cua_tests(t: &mut Tally) {
         json::Member[member("dy", json::Value::Int(240)), member("dx", json::Value::Int(-30))]
     );
     check(t, runs(&mut c, &tool_cua::call_ctx(b"c9"), "scroll", &scroll), "scroll");
-    axes := json::to_text(info(&mut c).get(b"axes") ?? &json::Value::Null);
+    axes := json::to_text(info(&mut c).get("axes") ?? &json::Value::Null);
     check(t, axes == "[{\"dx\":-1,\"dy\":2}]", "scroll px become notches");
 
     // Screenshots: a small window shot passes through; the full display (incompressible noise,
@@ -1124,7 +1125,7 @@ fn cua_tests(t: &mut Tally) {
     );
     st3 := info(&mut c);
     check(t, count(&st3, "buttons") == before + 2, "confirmed click delivered");
-    if let Some(p) = st3.get(b"pointer") {
+    if let Some(p) = st3.get("pointer") {
         check(
             t,
             (get_i64(p, "x") == 950) && (get_i64(p, "y") == 160),
@@ -1282,7 +1283,7 @@ fn cua_tests(t: &mut Tally) {
     check(t, (app_pid > 0) && !fs::alive(app_pid.u64()), "launched app terminated on close");
     deadline := mono_ms() + 3000;
     while sidecar.is_running() && (mono_ms() < deadline) {
-        time::sleep_ms(10);
+        time::sleep_ms(10).ignore();
     }
     check(t, !sidecar.is_running(), "display exits when the owner disconnects");
     sidecar.stop();

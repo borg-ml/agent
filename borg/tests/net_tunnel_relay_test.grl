@@ -811,9 +811,11 @@ fn header_of(hs: &net_http::Header[], name: &[u8]) -> u8[] {
 fn json_field(v: &json::Value, a: &[u8], b: &[u8]) -> u8[] {
     mut cur := v;
     if a.len() > 0 {
-        cur = v.get(a) ?? return u8[];
+        ka := a.to_str() ?? return u8[];
+        cur = v.get(ka) ?? return u8[];
     }
-    f := cur.get(b) ?? return u8[];
+    kb := b.to_str() ?? return u8[];
+    f := cur.get(kb) ?? return u8[];
     if let Some(s) = f.as_str() {
         return own(s.bytes());
     }
@@ -992,7 +994,7 @@ impl MockFcm {
             } else {
                 self.seen.requests += 1;
                 v := json::parse(body[..]) ?? json::Value::Null;
-                msg := v.get(b"message") ?? &json::Value::Null;
+                msg := v.get("message") ?? &json::Value::Null;
                 wake := json_field(msg, b"data", b"borg_wake");
                 mut ok := (target[..] == b"/v1/projects/borg-test/messages:send") && (auth[..] == b"Bearer ya29.test-token");
                 ok = ok && (json_field(msg, b"", b"token") == self.token) && (wake.len() == 118);

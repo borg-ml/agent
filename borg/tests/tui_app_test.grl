@@ -1491,7 +1491,8 @@ fn param(app: &tui_app::AppController, method: &[u8], key: &[u8]) -> u8[] {
     for c in calls(app) {
         if c.method == method {
             v := json::parse(&c.payload) ?? panic("params");
-            out = match v.get(key) {
+            k := key.to_str() ?? "";
+            out = match v.get(k) {
                 Some(x) => match x.as_str() { Some(s) => s.bytes().copy(), None => json::to_text(x).bytes().copy() },
                 None => u8[]
             };
@@ -2469,7 +2470,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
         if app.git_jobs.len() == 0 {
             break;
         }
-        time::sleep_ms(20);
+        time::sleep_ms(20).ignore();
         tms += 20;
         app.tick(tms);
     }
@@ -2490,7 +2491,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
         if app.git_jobs.len() == 0 {
             break;
         }
-        time::sleep_ms(20);
+        time::sleep_ms(20).ignore();
         tms += 20;
         app.tick(tms);
     }

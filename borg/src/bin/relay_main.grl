@@ -572,9 +572,10 @@ impl RelayServer {
         mut bad := false;
         match fed {
             e: net_http::HttpError => {
+                _ := e;
                 bad = true;
             },
-            _ => {}
+            ok: () => { _ := ok; }
         }
         if bad {
             self.reject(i, 400, b"bad request");
@@ -798,9 +799,10 @@ impl RelayServer {
         mut bad := false;
         match fed {
             e: net_http::WsError => {
+                _ := e;
                 bad = true;
             },
-            _ => {}
+            ok: () => { _ := ok; }
         }
         if bad {
             self.conns[i].closing = true;
@@ -1103,7 +1105,8 @@ impl RelayServer {
 }
 
 fn json_str(v: &json::Value, key: &[u8]) -> u8[] {
-    f := v.get(key) ?? return u8[];
+    k := key.to_str() ?? return u8[];
+    f := v.get(k) ?? return u8[];
     s := f.as_str() ?? return u8[];
     net_tunnel::own(s.bytes())
 }

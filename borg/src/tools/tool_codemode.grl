@@ -282,7 +282,8 @@ fn blank_outcome() -> EvalOutcome {
 }
 
 fn field_str(m: &json::Value, key: &[u8]) -> string {
-    if let Some(v) = m.get(key) {
+    k := key.to_str() ?? return "".to_string();
+    if let Some(v) = m.get(k) {
         if let Some(s) = v.as_str() {
             return s.text();
         }
@@ -291,7 +292,8 @@ fn field_str(m: &json::Value, key: &[u8]) -> string {
 }
 
 fn field_u64(m: &json::Value, key: &[u8]) -> u64 {
-    if let Some(v) = m.get(key) {
+    k := key.to_str() ?? return 0;
+    if let Some(v) = m.get(k) {
         if let Some(n) = v.as_i64() {
             if n >= 0 {
                 return n.u64();
@@ -302,7 +304,8 @@ fn field_u64(m: &json::Value, key: &[u8]) -> u64 {
 }
 
 fn field_bool(m: &json::Value, key: &[u8]) -> bool {
-    if let Some(v) = m.get(key) {
+    k := key.to_str() ?? return false;
+    if let Some(v) = m.get(k) {
         return v.as_bool() ?? false;
     }
     false
@@ -727,7 +730,7 @@ impl CodeWorker {
                         }
                     } else if (kind == "result") && (field_str(&m, b"id") == run.id) {
                         run.outcome.ok = field_bool(&m, b"ok");
-                        if let Some(v) = m.get(b"value") {
+                        if let Some(v) = m.get("value") {
                             run.outcome.value = clone_value(v);
                         }
                         run.outcome.stdout = field_str(&m, b"stdout");
@@ -854,14 +857,14 @@ impl CodeWorker {
     ) {
         op := field_str(m, b"operation");
         empty := json::Value::Object(json::Member[]);
-        args := m.get(b"arguments") ?? &empty;
+        args := m.get("arguments") ?? &empty;
         mut is_exec := op == "exec";
         mut exec_args := args;
         if op == "borg_tool" {
             name := field_str(args, b"name");
             if name == "exec" {
                 is_exec = true;
-                exec_args = args.get(b"arguments") ?? &empty;
+                exec_args = args.get("arguments") ?? &empty;
             }
         }
         if is_exec && (run.pending_exec.len() == 0) {
@@ -949,12 +952,12 @@ impl CodeWorker {
         call_id := field_str(m, b"id");
         op := field_str(m, b"operation");
         empty := json::Value::Object(json::Member[]);
-        args := m.get(b"arguments") ?? &empty;
+        args := m.get("arguments") ?? &empty;
         mut reply := HostReply::Unhandled;
         mut called := op.text();
         if op == "borg_tool" {
             name := field_str(args, b"name");
-            inner := args.get(b"arguments") ?? &empty;
+            inner := args.get("arguments") ?? &empty;
             called = name.text();
             // `exec` and `inspect_image` go to the caller first: a host with an event loop runs
             // `exec` without blocking, and the daemon handles `inspect_image` auto-show policy.
@@ -1000,7 +1003,7 @@ impl CodeWorker {
         what := if op == "borg_tool" { f"Borg capability `{called}`" } else { f"host operation `{op}`" };
         match reply {
             .Defer => {
-                inner := if op == "borg_tool" { args.get(b"arguments") ?? &empty } else { args };
+                inner := if op == "borg_tool" { args.get("arguments") ?? &empty } else { args };
                 self.deferred.push(DeferredCall { id: call_id, name: called, args: clone_value(inner), token: 0 });
                 return;
             },
@@ -1076,7 +1079,7 @@ impl CodeWorker {
         if key.len() == 0 {
             return HostReply::Err("runtime_checkpoint needs a non-empty `key`".to_string());
         }
-        state := args.get(b"state") ?? &json::Value::Null;
+        state := args.get("state") ?? &json::Value::Null;
         for c in &mut self.checkpoints {
             if c.key == key {
                 c.value = clone_value(state);
@@ -1163,11 +1166,11 @@ impl CodeWorker {
             return report;
         }
         mut answered := false;
-        match self.command(b"shutdown", json::Member[], timeout_ms) {
-            m: json::Value => {
-                answered = field_bool(&m, b"ok");
-            },
-            _ => {}
+        if let Some(m) = (match self.command(b"shutdown", json::Member[], timeout_ms) {
+            v: json::Value => Some(v),
+            e: tool_builtins::ToolError => { _ := e; None }
+        }) {
+            answered = field_bool(&m, b"ok");
         }
         if !self.running {
             return report;
@@ -1220,7 +1223,7 @@ pub fn runtime_exec_tool() -> rt_context::ToolSchema {
 
 fn with_say_field(schema_json: &[u8]) -> string {
     mut root := parse_schema(schema_json);
-    if let Some(props) = root.get(b"properties") {
+    if let Some(props) = root.get("properties") {
         mut ms := json::Member[];
         if let Some(existing) = props.as_object() {
             for m in existing {
@@ -1420,7 +1423,7 @@ fn brief_signature(t: &rt_context::ToolSchema) -> string {
 fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
     schema := parse_schema(t.input_schema_json.bytes());
     mut required := string[];
-    if let Some(req) = schema.get(b"required") {
+    if let Some(req) = schema.get("required") {
         if let Some(items) = req.as_array() {
             for r in items {
                 if let Some(s) = r.as_str() {
@@ -1431,7 +1434,7 @@ fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
     }
     empty := json::Member[];
     mut props := &empty;
-    if let Some(p) = schema.get(b"properties") {
+    if let Some(p) = schema.get("properties") {
         if let Some(ms) = p.as_object() {
             props = ms;
         }
@@ -1465,7 +1468,7 @@ fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
         for m in props {
             if m.key.bytes() == field.bytes() {
                 mut long_enum := false;
-                if let Some(e) = m.value.get(b"enum") {
+                if let Some(e) = m.value.get("enum") {
                     long_enum = e.len() > BRIEF_ENUM_VALUES;
                 }
                 kind = if brief && long_enum { "str".to_string() } else { type_name(&m.value) };
@@ -1474,7 +1477,7 @@ fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
         mark := if optional { "?" } else { "" };
         rendered.push(f"{field}{mark}: {kind}");
     }
-    fields := rendered.join(b", ").text();
+    fields := rendered.join(", ").text();
     summary := first_sentence(t.description.bytes());
     if brief || (summary.len() == 0) {
         return f"{t.name}({fields})";
@@ -1483,19 +1486,19 @@ fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
 }
 
 fn type_name(p: &json::Value) -> string {
-    if let Some(e) = p.get(b"enum") {
+    if let Some(e) = p.get("enum") {
         if let Some(values) = e.as_array() {
             mut parts := string[];
             for v in values {
                 parts.push(json::to_text(v));
             }
-            return parts.join(b"|").text();
+            return parts.join("|").text();
         }
     }
-    if let Some(t) = p.get(b"type") {
+    if let Some(t) = p.get("type") {
         if let Some(kind) = t.as_str() {
             if kind.bytes() == b"array" {
-                if let Some(items) = p.get(b"items") {
+                if let Some(items) = p.get("items") {
                     return f"{type_name(items)}[]";
                 }
                 return "any[]".to_string();
@@ -1520,7 +1523,7 @@ fn type_name(p: &json::Value) -> string {
                     }
                 }
             }
-            return parts.join(b"|").text();
+            return parts.join("|").text();
         }
     }
     "any".to_string()
@@ -1583,7 +1586,7 @@ fn score(t: &rt_context::ToolSchema, term: &[u8]) -> u64 {
     }
     schema := parse_schema(t.input_schema_json.bytes());
     mut fields := u8[];
-    if let Some(p) = schema.get(b"properties") {
+    if let Some(p) = schema.get("properties") {
         if let Some(ms) = p.as_object() {
             for m in ms {
                 for c in m.key.bytes() {
@@ -1677,7 +1680,7 @@ pub fn prompt_listing(tools: &rt_context::ToolSchema[], budget: u64) -> string {
     if listed.len() == total {
         head = f"All {total} Borg capabilities (call as `borg.<name>(**kwargs)`; full descriptions/fields via `borg.tools(\"query\")`)";
     }
-    body := listed.join(b"\n").text();
+    body := listed.join("\n").text();
     f"{head}:\n{body}"
 }
 
@@ -1748,7 +1751,7 @@ fn builtin_reply(
 // model as image blocks of the cell's result instead of text in the cell.
 fn take_pixels(result: &json::Value, out: &mut EvalOutcome) -> json::Value {
     mut items := json::Value[];
-    if let Some(list) = result.get(b"images") {
+    if let Some(list) = result.get("images") {
         if let Some(arr) = list.as_array() {
             for im in arr {
                 data := field_str(im, b"png_base64");

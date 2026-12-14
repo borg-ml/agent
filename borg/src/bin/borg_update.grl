@@ -116,10 +116,10 @@ fn win_command(args: &u8[][], env: &process::Environment) -> u8[]? {
 
 fn install_windows(curl: &[u8], tag: &[u8], asset: &[u8]) -> bool {
     mut env := process::environment();
-    env.set(b"BORG_UPDATE_EXE", &process::executable());
-    env.set(b"BORG_UPDATE_TAG", tag);
-    env.set(b"BORG_UPDATE_ASSET", asset);
-    env.set(b"BORG_UPDATE_CURL", curl);
+    env.set("BORG_UPDATE_EXE", &process::executable());
+    env.set("BORG_UPDATE_TAG", tag);
+    env.set("BORG_UPDATE_ASSET", asset);
+    env.set("BORG_UPDATE_CURL", curl);
     shell := system_tool(b"WindowsPowerShell\\v1.0\\powershell.exe") ?? return false;
     args := u8[][shell, b"-NoLogo".copy(), b"-NoProfile".copy(), b"-NonInteractive".copy(), b"-Command".copy(), INSTALL_WINDOWS.bytes().copy()];
     _ := win_command(&args, &env) ?? return false;
@@ -130,7 +130,7 @@ const EXT: string = "zip";
 fn curl_path() -> u8[]? { return system_tool(b"curl.exe"); }
 
 fn system_tool(name: &[u8]) -> u8[]? {
-    mut path := process::var(b"SystemRoot") ?? return None;
+    mut path := process::var("SystemRoot") ?? return None;
     path.append(b"\\System32\\");
     path.append(name);
     Some(path)
@@ -222,7 +222,8 @@ fn command(args: &u8[][]) -> u8[]? {
             status := r.show_status();
             println(f"borg update: {status} {detail}");
         },
-        _ => {
+        e: process::Error => {
+            _ := e;
             name := args[0].to_text_lossy();
             println(f"borg update: could not run {name}");
         }
@@ -266,10 +267,10 @@ fn triplet(v: &[u8]) -> u64[]? {
 }
 
 fn has_asset(release: &json::Value, name: &[u8]) -> bool {
-    assets := release.get(b"assets") ?? return false;
+    assets := release.get("assets") ?? return false;
     for i in assets.len() {
         node := assets.at(i) ?? continue;
-        value := node.get(b"name") ?? continue;
+        value := node.get("name") ?? continue;
         s := value.as_str() ?? continue;
         if s.bytes() == name { return true; }
     }
@@ -277,7 +278,7 @@ fn has_asset(release: &json::Value, name: &[u8]) -> bool {
 }
 
 fn release_tag(release: &json::Value) -> u8[] {
-    v := release.get(b"tag_name") ?? return u8[];
+    v := release.get("tag_name") ?? return u8[];
     s := v.as_str() ?? return u8[];
     s.bytes().copy()
 }
@@ -289,7 +290,7 @@ pub fn run(current: &[u8], check: bool) -> u8[]? {
     raw := command(&u8[][curl.copy(), b"--disable".copy(), b"--fail".copy(), b"--silent".copy(), b"--show-error".copy(), b"--location".copy(), b"--proto".copy(), b"=https".copy(), b"--proto-redir".copy(), b"=https".copy(), b"--connect-timeout".copy(), b"10".copy(), b"--max-time".copy(), b"30".copy(), b"--max-filesize".copy(), b"1048576".copy(), b"https://api.github.com/repos/borg-ml/agent/releases/latest".copy()]) ?? return None;
     release := match json::parse(&raw) {
         r: json::Value => r,
-        _ => { println("borg update: invalid GitHub release metadata"); return None; }
+        e: json::Error => { _ := e; println("borg update: invalid GitHub release metadata"); return None; }
     };
     tag := release_tag(&release);
     if !tag.starts_with(b"v") { println("borg update: invalid release tag"); return None; }

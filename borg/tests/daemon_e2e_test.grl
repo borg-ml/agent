@@ -836,7 +836,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     check(t, count_of(&texts, b"The workspace has three files") == 1, "acp: CANCELED step shown once, never replayed");
     mut dedup := false;
     if let Some(st) = d.acp_call(si, b"_mock/state") {
-        if let Some(cont) = st.get(b"continuity") {
+        if let Some(cont) = st.get("continuity") {
             if let Some(items) = cont.as_array() {
                 for it in items {
                     dedup = rt_daemon::jget_bool(it, b"deduplicated");
@@ -851,7 +851,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     // `end_turn` without sending `session/cancel`, then continue the same turn cleanly.
     mut cancels_before: u64 = 0;
     if let Some(st0) = d.acp_call(si, b"_mock/state") {
-        if let Some(ss) = st0.get(b"sessions") {
+        if let Some(ss) = st0.get("sessions") {
             if let Some(ms) = ss.as_object() {
                 for m in ms {
                     cancels_before += rt_daemon::jget_u64(&m.value, b"cancels", 0);
@@ -882,7 +882,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     check(t, contains(&after_texts, b"subagent finished hero assets"), "acp: queued subagent steer delivered as follow-up session/prompt");
     mut cancels_after: u64 = 0;
     if let Some(st1) = d.acp_call(si, b"_mock/state") {
-        if let Some(ss) = st1.get(b"sessions") {
+        if let Some(ss) = st1.get("sessions") {
             if let Some(ms) = ss.as_object() {
                 for m in ms {
                     cancels_after += rt_daemon::jget_u64(&m.value, b"cancels", 0);
@@ -912,7 +912,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     check(t, contains(&after_texts2, b"Mock Antigravity reply to: follow up without cancelling tool"), "acp: deferred human steer answered after tool finished");
     mut cancels_after2: u64 = 0;
     if let Some(st2) = d.acp_call(si, b"_mock/state") {
-        if let Some(ss) = st2.get(b"sessions") {
+        if let Some(ss) = st2.get("sessions") {
             if let Some(ms) = ss.as_object() {
                 for m in ms {
                     cancels_after2 += rt_daemon::jget_u64(&m.value, b"cancels", 0);
@@ -1059,25 +1059,25 @@ fn test_jsonrpc(t: &mut Tally, mock: &str) {
     subscribe(&mut c, &mut d, &sid);
     mut r := rpc_open(&f"{root}/run/borgd.sock");
     st := rpc_call(&mut r, &mut c, &mut d, 1, "daemon.status", rt_daemon::jobj(json::Member[]));
-    res := st.get(b"result") ?? &json::Value::Null;
+    res := st.get("result") ?? &json::Value::Null;
     check(t, rt_daemon::jget_bool(res, b"ok") && (rt_daemon::jget_u64(res, b"pid", 0) == rt_daemon::self_pid()) && (rt_daemon::jget_u64(res, b"sessions", 0) == 1) && (rt_daemon::jget_u64(res, b"clients", 0) == 1), "rpc: daemon.status beside a live PQC client");
     check(t, rt_daemon::jget_str(res, b"host_id").len() == 32, "rpc: status names the host id");
     mid := rt_daemon::uuid_text(&new_cmd());
     params := rt_daemon::jobj(json::Member[rt_daemon::jm("session_id", rt_daemon::jstr(rt_daemon::uuid_text(&sid).bytes())), rt_daemon::jm("message_id", rt_daemon::jstr(mid.bytes())), rt_daemon::jm("text", rt_daemon::jstr(b"captured screenshot note")), rt_daemon::jm("attachments", json::Value::Array(json::Value[])), rt_daemon::jm("delivery", rt_daemon::jstr(b"queue"))]);
     p1 := rpc_call(&mut r, &mut c, &mut d, 2, "session.prompt", prov_types::json_clone(&params));
-    r1 := p1.get(b"result") ?? &json::Value::Null;
+    r1 := p1.get("result") ?? &json::Value::Null;
     check(t, rt_daemon::jget_bool(r1, b"ok") && !rt_daemon::jget_bool(r1, b"duplicate"), "rpc: session.prompt accepted");
     p2 := rpc_call(&mut r, &mut c, &mut d, 3, "session.prompt", params);
-    r2 := p2.get(b"result") ?? &json::Value::Null;
+    r2 := p2.get("result") ?? &json::Value::Null;
     check(t, rt_daemon::jget_bool(r2, b"duplicate") && (rt_daemon::jget_u64(r2, b"seq", 0) == rt_daemon::jget_u64(r1, b"seq", 1)), "rpc: same message_id is a duplicate with the original seq");
     check(t, spin_until_idle(&mut c, &mut d, si, 15000), "rpc: prompted turn completed");
     texts := commit_texts(&c);
     check(t, count_of(&texts, b"captured screenshot note") == 1, "rpc: prompt recorded exactly once");
     check(t, d.turns_completed == 1, "rpc: exactly one turn ran");
     dc := rpc_call(&mut r, &mut c, &mut d, 4, "dictation.cancel", rt_daemon::jobj(json::Member[rt_daemon::jm("recording_id", rt_daemon::jstr(b"none"))]));
-    check(t, rt_daemon::jget_bool(dc.get(b"result") ?? &json::Value::Null, b"ok"), "rpc: dictation.cancel ok");
+    check(t, rt_daemon::jget_bool(dc.get("result") ?? &json::Value::Null, b"ok"), "rpc: dictation.cancel ok");
     pc := rpc_call(&mut r, &mut c, &mut d, 5, "pair.create", rt_daemon::jobj(json::Member[rt_daemon::jm("ttl_secs", rt_daemon::jint(60))]));
-    pr := pc.get(b"result") ?? &json::Value::Null;
+    pr := pc.get("result") ?? &json::Value::Null;
     check(t, rt_daemon::jget_str(pr, b"uri").starts_with("borg-pair://v2/") && (rt_daemon::jget_u64(pr, b"expires_ms", 0) > rt_daemon::wall_ms()), "rpc: pair.create minted a borg-pair URI");
     bad := rpc_call(&mut r, &mut c, &mut d, 6, "no.such.method", rt_daemon::jobj(json::Member[]));
     check(t, rt_daemon::jget_str(&bad, b"error").len() > 0, "rpc: unknown methods answer an error");
@@ -2129,7 +2129,7 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
         ])
     );
     unsafe { ffi_sys::borg_fd_close(steer_rpc.fd); }
-    check(t, steer_res.get(b"error").is_none(), f"acp_img: image steer RPC accepted ({json::to_text(&steer_res)})");
+    check(t, steer_res.get("error").is_none(), f"acp_img: image steer RPC accepted ({json::to_text(&steer_res)})");
 
     // Turn must complete promptly via session/cancel -> session/prompt while the shell keeps running.
     check(t, spin_until_idle(&mut c, &mut d, si, 15000), "acp_img: image-steered ACP turn completed");
@@ -2141,15 +2141,15 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
     log_raw := fs::read(log_path.bytes()) ?? u8[];
     log_v := prov_types::parse_json(&log_raw) ?? json::Value::Null;
     // Check MCP reply did NOT swallow the image steer and DID background the cell cleanly.
-    mcp_rep_txt := match log_v.get(b"mcp_reply") {
+    mcp_rep_txt := match log_v.get("mcp_reply") {
         Some(v) => json::to_text(v),
         None => "".to_string()
     };
     check(t, contains(mcp_rep_txt.bytes(), b"running_in_background"), "acp_img: MCP reply backgrounded runtime_exec");
     check(t, !contains(mcp_rep_txt.bytes(), b"incoming_messages") && !contains(mcp_rep_txt.bytes(), b"look at this screenshot"), "acp_img: MCP reply did not swallow image steer text");
-    mcp_has_imgs := match log_v.get(b"mcp_reply") {
-        Some(v) => match v.get(b"result") {
-            Some(r) => r.get(b"images").is_some(),
+    mcp_has_imgs := match log_v.get("mcp_reply") {
+        Some(v) => match v.get("result") {
+            Some(r) => r.get("images").is_some(),
             None => false
         },
         None => false
@@ -2161,7 +2161,7 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
     // Verify second ACP session/prompt carried BOTH steer text and inline PNG image block.
     mut prompt2_has_text := false;
     mut prompt2_has_img := false;
-    if let Some(prompts) = log_v.get(b"prompts") {
+    if let Some(prompts) = log_v.get("prompts") {
         if let Some(pa) = prompts.as_array() {
             if pa.len() >= 2 {
                 if let Some(blocks) = pa[1].as_array() {
@@ -2245,10 +2245,10 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
             ]))
         ])
     );
-    large_res := match large_rep.get(b"result") { Some(v) => v, None => &large_rep };
+    large_res := match large_rep.get("result") { Some(v) => v, None => &large_rep };
     large_content := rt_daemon::jget_str(large_res, b"content");
     check(t, contains(large_content.bytes(), b"\"abs_path\"") && contains(large_content.bytes(), large_path.bytes()), f"acp_img: large borg.image returns abs_path ({large_content})");
-    check(t, large_res.get(b"images").is_none(), "acp_img: >7500B ACP MCP image block omitted");
+    check(t, large_res.get("images").is_none(), "acp_img: >7500B ACP MCP image block omitted");
     check(t, contains(large_content.bytes(), b"acp_image_note") && contains(large_content.bytes(), b"read_file") && contains(large_content.bytes(), b"abs_path"), "acp_img: oversized ACP image reply directs model to read_file on abs_path");
 
     small_rep := rpc_call(
@@ -2266,10 +2266,10 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
             ]))
         ])
     );
-    small_res := match small_rep.get(b"result") { Some(v) => v, None => &small_rep };
+    small_res := match small_rep.get("result") { Some(v) => v, None => &small_rep };
     small_content := rt_daemon::jget_str(small_res, b"content");
     check(t, contains(small_content.bytes(), b"\"abs_path\"") && contains(small_content.bytes(), small_path.bytes()) && contains(small_content.bytes(), b"\"shown\":true"), "acp_img: small borg.image returns abs_path and auto-shows on top-level ACP");
-    check(t, small_res.get(b"images").is_some(), "acp_img: <=7500B ACP MCP image still attached");
+    check(t, small_res.get("images").is_some(), "acp_img: <=7500B ACP MCP image still attached");
     check(t, !contains(small_content.bytes(), b"acp_image_note"), "acp_img: <=7500B ACP MCP image has no omission note");
 
     // Explicit show=False suppresses transcript ImageRef emission on top-level ACP.
@@ -2288,9 +2288,9 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
             ]))
         ])
     );
-    priv_res := match priv_rep.get(b"result") { Some(v) => v, None => &priv_rep };
+    priv_res := match priv_rep.get("result") { Some(v) => v, None => &priv_rep };
     priv_content := rt_daemon::jget_str(priv_res, b"content");
-    check(t, contains(priv_content.bytes(), b"\"shown\":false") && priv_res.get(b"images").is_some(), "acp_img: borg.image(show=False) marks shown=false and still attaches <=7500B image");
+    check(t, contains(priv_content.bytes(), b"\"shown\":false") && priv_res.get("images").is_some(), "acp_img: borg.image(show=False) marks shown=false and still attaches <=7500B image");
 
     // A blob id (as `computer_use` returns in `png_blob`) works as an image path, so private-display
     // screenshots can be inspected without a file.
@@ -2309,7 +2309,7 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
             ]))
         ])
     );
-    blob_res := match blob_rep.get(b"result") { Some(v) => v, None => &blob_rep };
+    blob_res := match blob_rep.get("result") { Some(v) => v, None => &blob_rep };
     blob_content := rt_daemon::jget_str(blob_res, b"content");
     check(t, contains(blob_content.bytes(), b"blob-ok"), f"acp_img: borg.image accepts a blob id as its path ({blob_content})");
 
@@ -2330,9 +2330,9 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
             ]))
         ])
     );
-    show_small_res := match show_small_rep.get(b"result") { Some(v) => v, None => &show_small_rep };
+    show_small_res := match show_small_rep.get("result") { Some(v) => v, None => &show_small_rep };
     show_small_content := rt_daemon::jget_str(show_small_res, b"content");
-    check(t, contains(show_small_content.bytes(), b"\"abs_path\"") && contains(show_small_content.bytes(), small_path.bytes()) && show_small_res.get(b"images").is_some() && !contains(show_small_content.bytes(), b"acp_image_note"),
+    check(t, contains(show_small_content.bytes(), b"\"abs_path\"") && contains(show_small_content.bytes(), small_path.bytes()) && show_small_res.get("images").is_some() && !contains(show_small_content.bytes(), b"acp_image_note"),
         f"acp_img: borg.show_image <=7500B attaches inline image and abs_path ({show_small_content})");
 
     show_large_rep := rpc_call(
@@ -2351,9 +2351,9 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
         ])
     );
     unsafe { ffi_sys::borg_fd_close(img_rpc.fd); }
-    show_large_res := match show_large_rep.get(b"result") { Some(v) => v, None => &show_large_rep };
+    show_large_res := match show_large_rep.get("result") { Some(v) => v, None => &show_large_rep };
     show_large_content := rt_daemon::jget_str(show_large_res, b"content");
-    check(t, contains(show_large_content.bytes(), b"\"abs_path\"") && contains(show_large_content.bytes(), large_path.bytes()) && show_large_res.get(b"images").is_none() && contains(show_large_content.bytes(), b"acp_image_note") && contains(show_large_content.bytes(), b"read_file"),
+    check(t, contains(show_large_content.bytes(), b"\"abs_path\"") && contains(show_large_content.bytes(), large_path.bytes()) && show_large_res.get("images").is_none() && contains(show_large_content.bytes(), b"acp_image_note") && contains(show_large_content.bytes(), b"read_file"),
         f"acp_img: borg.show_image >7500B omits oversized MCP block and guides read_file on abs_path ({show_large_content})");
 
     // Verify transcript ImageRef delta across Part B on top-level ACP session:
@@ -2454,7 +2454,7 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     check(t, !contains(ia_final.bytes(), b"INTERIM_PROGRESS_ALPHA"), "sub_uncap: inspect_agent final_text excludes interim progress");
     mut msg_has_sep := false;
     mut msg_has_tail := false;
-    if let Some(msgs) = ia_v.get(b"messages") {
+    if let Some(msgs) = ia_v.get("messages") {
         if let Some(arr) = msgs.as_array() {
             for m in arr {
                 if rt_daemon::jget_str(m, b"role") == "assistant" {
@@ -2477,7 +2477,7 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     check(t, la_ok, "sub_uncap: list_agents succeeded");
     la_v := prov_types::parse_json(la_out.bytes()) ?? json::Value::Null;
     mut la_has_tail := false;
-    if let Some(agents) = la_v.get(b"agents") {
+    if let Some(agents) = la_v.get("agents") {
         if let Some(arr) = agents.as_array() {
             for a in arr {
                 if rt_daemon::jget_str(a, b"path") == "/root/worker-long" {
@@ -2498,7 +2498,7 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     lu_v := prov_types::parse_json(lu_out.bytes()) ?? json::Value::Null;
     mut rtp_msg_id := "".to_string();
     mut rtp_has_tail := false;
-    if let Some(msgs) = lu_v.get(b"messages") {
+    if let Some(msgs) = lu_v.get("messages") {
         if let Some(arr) = msgs.as_array() {
             for m in arr {
                 body := rt_daemon::jget_str(m, b"body");

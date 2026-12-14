@@ -674,7 +674,7 @@ fn search_files(
                 return ToolError::Invalid(f"search failed: {output.stderr.to_text_lossy()}");
             }
         },
-        _ => {}
+        e: ToolError => { _ := e; }
     }
     native_search(ctx, pattern, &abs, cap)
 }
@@ -1343,7 +1343,8 @@ fn put(ms: &mut json::Member[], key: &str, v: json::Value) {
 }
 
 fn arg_str(args: &json::Value, key: &[u8]) -> string? {
-    if let Some(v) = args.get(key) {
+    k := key.to_str() ?? return None;
+    if let Some(v) = args.get(k) {
         if let Some(s) = v.as_str() {
             return Some(s.text());
         }
@@ -1352,7 +1353,8 @@ fn arg_str(args: &json::Value, key: &[u8]) -> string? {
 }
 
 fn arg_u64(args: &json::Value, key: &[u8], fallback: u64) -> u64 {
-    if let Some(v) = args.get(key) {
+    k := key.to_str() ?? return fallback;
+    if let Some(v) = args.get(k) {
         if let Some(n) = v.as_i64() {
             if n >= 0 {
                 return n.u64();
@@ -1368,7 +1370,8 @@ fn arg_u64(args: &json::Value, key: &[u8], fallback: u64) -> u64 {
 }
 
 fn arg_bool(args: &json::Value, key: &[u8], fallback: bool) -> bool {
-    if let Some(v) = args.get(key) {
+    k := key.to_str() ?? return fallback;
+    if let Some(v) = args.get(k) {
         if let Some(b) = v.as_bool() {
             return b;
         }
@@ -1614,7 +1617,7 @@ fn do_exec(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
 
 fn do_image(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     mut paths := string[];
-    if let Some(v) = args.get(b"paths") {
+    if let Some(v) = args.get("paths") {
         if let Some(items) = v.as_array() {
             for item in items {
                 if let Some(s) = item.as_str() {

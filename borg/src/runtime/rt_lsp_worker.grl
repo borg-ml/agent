@@ -1,10 +1,12 @@
 // LSP initialization and workspace walks can wait minutes. Keep a single pool and a
 // long-lived spawning thread (on Linux the servers die when their parent thread exits).
+// The pool is checked out of its Mutex without holding the lock across blocking LSP I/O.
 module rt_lsp_worker;
 use rt_lsp;
 use tool_builtins;
 use chan;
 use rc;
+use sync;
 use thread;
 
 type Results = rc::Arc<chan::Channel<rt_lsp::LspToolResult>>;
@@ -29,9 +31,14 @@ impl Pending {
     }
 }
 
+struct PoolSlot {
+    pool: rt_lsp::LspPool?
+}
+
 struct Shared {
     queue: chan::Channel<Request>,
-    pool: Mutex<rt_lsp::LspPool>
+    pool: Mutex<PoolSlot>,
+    ready: sync::Condition
 }
 
 pub struct Worker {
@@ -39,18 +46,42 @@ pub struct Worker {
     started: bool
 }
 
-fn execute(pool: &mut rt_lsp::LspPool, r: &Request) -> rt_lsp::LspToolResult {
-    pool.execute_tool(r.name.bytes(), r.args.bytes(), r.root.bytes(), r.home.bytes(), r.trusted, tool_builtins::now_ms())
+fn take_pool(slot: &mut PoolSlot, _: u64) -> rt_lsp::LspPool? {
+    slot.pool.replace(None)
 }
 
-fn stop(p: &mut rt_lsp::LspPool, n: u64) -> u64 {
-    p.shutdown_all();
-    n
+fn put_pool(slot: &mut PoolSlot, p: rt_lsp::LspPool) -> u64 {
+    slot.pool = Some(p);
+    0
+}
+
+fn pool_present(slot: &PoolSlot, _: &u64) -> bool {
+    slot.pool.is_some()
+}
+
+fn checkout_wait(shared: &Shared) -> rt_lsp::LspPool? {
+    shared.ready.wait_with(&shared.pool, 0, pool_present, take_pool) ?? None
+}
+
+fn checkout_now(shared: &Shared) -> rt_lsp::LspPool? {
+    shared.pool.lock_with(0, take_pool)
+}
+
+fn checkin(shared: &Shared, p: rt_lsp::LspPool) {
+    _ := shared.pool.lock_with(p, put_pool);
+    shared.ready.notify_all();
 }
 
 impl Worker {
     pub fn new() -> Worker {
-        Worker { shared: rc::arc_new(Shared { queue: chan::bounded<Request>(32), pool: Mutex::new(rt_lsp::LspPool::new()) }), started: false }
+        Worker {
+            shared: rc::arc_new(Shared {
+                queue: chan::bounded<Request>(32),
+                pool: Mutex::new(PoolSlot { pool: Some(rt_lsp::LspPool::new()) }),
+                ready: sync::Condition::new(),
+            }),
+            started: false,
+        }
     }
 
     pub fn submit(&mut self, token: u64, name: string, args: string, root: string, home: string, trusted: bool) -> Pending? {
@@ -58,15 +89,23 @@ impl Worker {
             s := self.shared.clone();
             mut cfg := thread::config();
             cfg.name = "borg-lsp".text();
-            t := thread::spawn<u64>(cfg, |ctx: &thread::Ctx| -> u64 {
+            t := thread::spawn<u64>(cfg, [move s] |ctx: &thread::Ctx| -> u64 {
                 shared := s.get();
-                while let Some(r) = shared.queue.recv() {
+                loop {
+                    let Some(r) = (shared.queue.recv() ?? None) else { break; };
                     if shared.queue.is_closed() { break; }
                     if r.reply.strong_count() == 1 { continue; }
-                    result := shared.pool.lock_with(&r, execute);
-                    r.reply.get().send(result);
+                    let Some(pool) = checkout_wait(shared) else { break; };
+                    mut p := pool;
+                    result := p.execute_tool(r.name.bytes(), r.args.bytes(), r.root.bytes(), r.home.bytes(), r.trusted, tool_builtins::now_ms());
+                    checkin(shared, p);
+                    r.reply.get().send(result).ignore();
                 }
-                shared.pool.lock_with(0, stop);
+                if let Some(pool) = checkout_wait(shared) {
+                    mut p := pool;
+                    p.shutdown_all();
+                    checkin(shared, p);
+                }
                 return 0;
             }) ?? return None;
             t.detach();
@@ -80,17 +119,32 @@ impl Worker {
 
     // Settings, explicit release and housekeeping must never queue behind a scan.
     pub fn execute_tool(&self, name: &[u8], args: &[u8], root: &[u8], home: &[u8], trusted: bool, now: u64) -> rt_lsp::LspToolResult {
-        self.shared.get().pool.try_lock_with(0, |p: &mut rt_lsp::LspPool, n: u64| -> rt_lsp::LspToolResult {
-            p.execute_tool(name, args, root, home, trusted, now)
-        }) ?? rt_lsp::LspToolResult { ok: false, content: "Language server busy".text() }
+        shared := self.shared.get();
+        let Some(pool) = checkout_now(shared) else {
+            return rt_lsp::LspToolResult { ok: false, content: "Language server busy".text() };
+        };
+        mut p := pool;
+        out := p.execute_tool(name, args, root, home, trusted, now);
+        checkin(shared, p);
+        out
     }
 
     pub fn reap_idle(&self, now: u64) {
-        self.shared.get().pool.try_lock_with(now, |p: &mut rt_lsp::LspPool, n: u64| -> u64 { p.reap_idle(n) });
+        shared := self.shared.get();
+        if let Some(pool) = checkout_now(shared) {
+            mut p := pool;
+            _ := p.reap_idle(now);
+            checkin(shared, p);
+        }
     }
 
     pub fn shutdown_all(&self) {
-        self.shared.get().queue.close();
-        self.shared.get().pool.try_lock_with(0, stop);
+        shared := self.shared.get();
+        shared.queue.close();
+        if let Some(pool) = checkout_now(shared) {
+            mut p := pool;
+            p.shutdown_all();
+            checkin(shared, p);
+        }
     }
 }

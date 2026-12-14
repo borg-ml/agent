@@ -707,7 +707,8 @@ fn jtext(members: json::Member[]) -> u8[] {
 }
 
 fn opt_text(v: &json::Value, key: &[u8]) -> u8[]? {
-    f := v.get(key) ?? return None;
+    k := key.to_str() ?? return None;
+    f := v.get(k) ?? return None;
     s := f.as_str() ?? return None;
     Some(s.bytes().copy())
 }
@@ -717,12 +718,14 @@ fn text_of(v: &json::Value, key: &[u8]) -> u8[] {
 }
 
 fn opt_bool(v: &json::Value, key: &[u8]) -> bool? {
-    f := v.get(key) ?? return None;
+    k := key.to_str() ?? return None;
+    f := v.get(k) ?? return None;
     f.as_bool()
 }
 
 fn opt_u64(v: &json::Value, key: &[u8]) -> u64? {
-    f := v.get(key) ?? return None;
+    k := key.to_str() ?? return None;
+    f := v.get(k) ?? return None;
     n := f.as_i64() ?? return None;
     if n < 0 {
         return None;
@@ -731,7 +734,8 @@ fn opt_u64(v: &json::Value, key: &[u8]) -> u64? {
 }
 
 fn opt_texts(v: &json::Value, key: &[u8]) -> u8[][]? {
-    f := v.get(key) ?? return None;
+    k := key.to_str() ?? return None;
+    f := v.get(k) ?? return None;
     items := f.as_array() ?? return None;
     mut out := u8[][];
     for it in items {
@@ -773,7 +777,8 @@ fn set_texts(dst: &mut u8[][], v: &json::Value, key: &[u8]) {
 
 // An object member as JSON text (custom headers, request bodies); empty when absent.
 fn object_text(v: &json::Value, key: &[u8]) -> u8[] {
-    f := v.get(key) ?? return u8[];
+    k := key.to_str() ?? return u8[];
+    f := v.get(k) ?? return u8[];
     if f.as_object().is_none() {
         return u8[];
     }
@@ -1271,7 +1276,8 @@ fn usage_line(out: &mut u8[], width: u64, label: &[u8], value: &[u8]) {
 }
 
 fn json_items<a>(v: &a json::Value, key: &[u8]) -> &a json::Value[]? {
-    f := v.get(key) ?? return None;
+    k := key.to_str() ?? return None;
+    f := v.get(k) ?? return None;
     f.as_array()
 }
 
@@ -11067,7 +11073,8 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
 // ---- paths ----
 
 fn env_or(name: &[u8]) -> u8[] {
-    process::var(name) ?? u8[]
+    k := name.to_str() ?? return u8[];
+    process::var(k) ?? u8[]
 }
 
 fn is_dir(path: &[u8]) -> bool {

@@ -221,7 +221,7 @@ pub fn parse_pasted_code(text: &[u8]) -> PastedCode? {
 // ---- Loopback callback -----------------------------------------------------------------------
 
 struct PendingCallback {
-    stream: socket::Stream,
+    stream: net_tunnel::TcpStream,
     buf: u8[],
     deadline_ms: u64
 }
@@ -242,12 +242,12 @@ enum Callback {
 // The browser's redirect target: `127.0.0.1:0`, loopback peers only, each request's head bounded
 // to 8 KiB and 5 s, never blocking the caller.
 pub struct LoopbackListener {
-    listener: socket::Listener,
+    listener: net_tunnel::TcpListener,
     pub port: u64,
     pending: PendingCallback[]
 }
 
-fn respond(stream: &socket::Stream, accepted: bool) {
+fn respond(stream: &net_tunnel::TcpStream, accepted: bool) {
     mut status := "400 Bad Request";
     mut body := "Login callback was not accepted.\n";
     if accepted {
@@ -255,7 +255,7 @@ fn respond(stream: &socket::Stream, accepted: bool) {
         body = "Callback received. Return to Borg to finish login.\n";
     }
     reply := f"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}";
-    stream.write_all(reply.bytes());
+    _ := host::write_fd(stream.fd.u64(), reply.bytes());
 }
 
 // Only an origin-form `GET /callback` with one code, one state and at most one error; the state
@@ -323,13 +323,14 @@ fn parse_callback(head: &[u8], state: &[u8]) -> Callback {
 
 impl LoopbackListener {
     pub fn bind() -> prov_auth::AuthError!LoopbackListener {
-        match socket::bind(&ip::parse("127.0.0.1").expect("127.0.0.1 is an IPv4 address"), 0, false) {
-            l: socket::Listener => {
-                port := l.port();
+        match net_tunnel::TcpListener::bind(b"127.0.0.1:0") {
+            l: net_tunnel::TcpListener => {
+                port := l.port;
                 return LoopbackListener { listener: l, port, pending: PendingCallback[] };
             },
-            e: io::Error => {
-                return prov_auth::AuthError::Io(f"cannot bind the login callback: {e.show()}");
+            e: net_tunnel::NetError => {
+                _ := e;
+                return prov_auth::AuthError::Io("cannot bind the login callback".text());
             }
         }
     }
@@ -337,35 +338,33 @@ impl LoopbackListener {
     // Accepts and advances callback requests without blocking: this login's code, its denial, or
     // `Waiting`. Every other request is answered 400 and collection continues.
     pub fn poll(&mut self, state: &[u8], now_ms: u64) -> CallbackPoll {
-        while prov_router::wait_fd(self.listener.fd, prov_router::POLLIN, 0) {
-            match self.listener.accept(1) {
-                s: socket::Stream => {
-                    mut loopback := false;
-                    if let Some(peer) = s.peer() {
-                        loopback = peer.is_loopback();
-                    }
-                    if loopback {
-                        self
-                            .pending
-                            .push(
-                                PendingCallback {
-                                    stream: s,
-                                    buf: u8[],
-                                    deadline_ms: now_ms + HEADER_TIMEOUT_MS,
-                                }
-                            );
-                    } else {
-                        s.close();
-                    }
-                },
-                e: io::Error => {
-                    break;
-                }
+        while (self.listener.fd >= 0) && prov_router::wait_fd(self.listener.fd.u64(), prov_router::POLLIN, 0) {
+            let Some(mut s) = self.listener.accept() else {
+                break;
+            };
+            tmp := unsafe { socket::stream_from_raw_fd(s.fd.u64()) };
+            mut loopback := false;
+            if let Some(peer) = tmp.peer() {
+                loopback = peer.is_loopback();
+            }
+            _ := tmp.into_raw_fd();
+            if loopback {
+                self
+                    .pending
+                    .push(
+                        PendingCallback {
+                            stream: s,
+                            buf: u8[],
+                            deadline_ms: now_ms + HEADER_TIMEOUT_MS,
+                        }
+                    );
+            } else {
+                s.close();
             }
         }
         mut i: u64 = 0;
         while i < self.pending.len() {
-            fd := self.pending[i].stream.fd;
+            fd := self.pending[i].stream.fd.u64();
             mut closed := false;
             while prov_router::wait_fd(fd, prov_router::POLLIN, 0) {
                 room := MAX_HEADER_BYTES - self.pending[i].buf.len();
@@ -391,7 +390,7 @@ impl LoopbackListener {
                     now_ms >= self.pending[i].deadline_ms
                 );
                 if closed || over {
-                    done := self.pending.remove(i);
+                    mut done := self.pending.remove(i);
                     respond(&done.stream, false);
                     done.stream.close();
                 } else {
@@ -399,7 +398,7 @@ impl LoopbackListener {
                 }
                 continue;
             }
-            done := self.pending.remove(i);
+            mut done := self.pending.remove(i);
             callback := parse_callback(&done.buf[..end], state);
             match callback {
                 Reject => {
@@ -422,10 +421,12 @@ impl LoopbackListener {
     }
 
     pub fn close(self) {
-        for p in self.pending {
-            p.stream.close();
+        mut me := self;
+        for p in me.pending.replace(PendingCallback[]) {
+            mut x := p;
+            x.stream.close();
         }
-        self.listener.close();
+        me.listener.close();
     }
 }
 
@@ -1448,7 +1449,7 @@ impl LoginManager {
             e: prov_auth::AuthError => {
                 return .Failed(e.message());
             },
-            _ => {}
+            ok: () => { _ := ok; }
         }
         match self.auth() {
             a: prov_auth::AuthManager => {
@@ -1457,7 +1458,7 @@ impl LoginManager {
                     e: prov_auth::AuthError => {
                         return .Failed(e.message());
                     },
-                    _ => {}
+                    ok: () => { _ := ok; }
                 }
             },
             e: prov_auth::AuthError => {
@@ -1488,7 +1489,7 @@ impl LoginManager {
                     e: prov_auth::AuthError => {
                         return .Failed(e.message());
                     },
-                    _ => {}
+                    ok: () => { _ := ok; }
                 }
                 // The key is saved; if switching to it fails, the previous account stays active.
                 auth.switch_account(.MistralVibe, .Subscription, &name, prov_auth::now_ms()).ignore();
@@ -1508,13 +1509,13 @@ impl LoginManager {
                     e: prov_auth::AuthError => {
                         return .Failed(e.message());
                     },
-                    _ => {}
+                    ok: () => { _ := ok; }
                 }
                 match auth.register_login(.OpenAI, &login.account, &login.file) {
                     e: prov_auth::AuthError => {
                         return .Failed(e.message());
                     },
-                    _ => {}
+                    ok: () => { _ := ok; }
                 }
             },
             e: prov_auth::AuthError => {
@@ -1661,7 +1662,7 @@ impl LoginManager {
                         v.close();
                         return events;
                     },
-                    _ => {}
+                    ok: () => { _ := ok; }
                 }
                 self.active = .Vendor(v);
             },

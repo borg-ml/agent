@@ -15,7 +15,8 @@ fn is_err(r: net_mux::MuxError!(), want: net_mux::MuxError) -> bool {
         e: net_mux::MuxError => {
             return e == want;
         },
-        _ => {
+        ok: () => {
+            _ := ok;
             return false;
         }
     }

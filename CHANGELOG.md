@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- Built on Grail `0.7.0` (first pre-1.0 stabilization release): migrated Borg's
+  runtime, providers, tools, client library, and desktop cross-builds to Grail
+  `0.7.0` (`&str` JSON/env APIs, linear socket handles, `<no_block>` mutex
+  checkout in the LSP worker, `from_exposed` pointer helpers, and platform
+  `borg_ipc_set_nonblocking`).
 - Centralized HTTP MCP OAuth gateway: `borgd` now connects remote Streamable
   HTTP MCP servers (`[mcp.<name>]` / `[mcp.servers.<name>]` / `.borg/mcp.json`
   with `url`, optional `headers`, `bearer_token_env`, and `oauth = true` or

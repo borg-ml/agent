@@ -113,7 +113,7 @@ fn cli_tests(t: &mut Tally) {
     check(t, n.has_note && n.note == "  look here " && !n.dictation, "--note skips dictation");
     check(t, parse_ok(&["--hold-button", "none"]).hold_button == capture_main::HoldButton::Off, "--hold-button none");
     check(t, parse_ok(&["--mode", "still"]).mode == capture_main::Mode::Still, "--mode still");
-    home := env::var(b"HOME") ?? "".to_string();
+    home := env::var("HOME") ?? "".to_string();
     check(t, parse_ok(&["--dir", "~/caps"]).dir == home + "/caps", "--dir expands ~");
     check(t, parse_ok(&["stop"]).command == capture_main::Command::Stop, "stop subcommand");
     check(t, parse_ok(&["cancel"]).command == capture_main::Command::Cancel, "cancel subcommand");
@@ -148,7 +148,7 @@ fn config_tests(t: &mut Tally) {
     full := "steer_active = false\n\n[capture]\nmode = \"still\"\nhold_button = \"back\"\nhold_threshold_ms = 5000\nregion_confirm = false\nmultiframe_target = \"window\"\nmultiframe_fps = 6\nmultiframe_max_frames = 1\nmultiframe_max_duration_secs = 20\ndictation = false\nsounds = false\nnotifications = false\nhud = false\nscroll_switch = \"hud_only\"\ncontext_max_age_secs = 0\nscreenshot_dir = \"~/caps\"\nscreenshot_command = \"shot {output}\"\ntarget_workspace = \"agent\"\ncontext_command = \"echo ctx\"\n";
     mut ok := false;
     c := resolve(&[], full, &[], &mut ok);
-    home := env::var(b"HOME") ?? "".to_string();
+    home := env::var("HOME") ?? "".to_string();
     check(t, ok, "config: valid agent.toml parses");
     check(t, c.mode == capture_main::Mode::Still && c.hold_button == capture_main::HoldButton::Back, "config: mode / hold_button");
     check(t, c.hold_threshold_ms == 2000 && c.max_frames == 2 && c.fps == 6 && c.max_duration_ms == 20000, "config: numbers clamp like their flags");
@@ -322,14 +322,14 @@ fn cross_process_tests(t: &mut Tally) {
     mut owner := capture_main::spawn(&string[exe.to_text_lossy()], &env_s, false, true, false);
     deadline := now_ms() + 3000;
     while !fs::exists((dir + "/control.sock").bytes()) && (now_ms() < deadline) {
-        time::sleep_ms(5);
+        time::sleep_ms(5).ignore();
     }
     r1 := capture_main::send_control(dir.bytes(), b"status");
     check(t, reply_is(r1, "recording", "status"), "cross-process status");
     r2 := capture_main::send_control(dir.bytes(), b"toggle");
     check(t, reply_is(r2, "recording", "stopping_dictation"), "cross-process toggle stops dictation");
     while owner.running && (now_ms() < deadline + 2000) {
-        time::sleep_ms(5);
+        time::sleep_ms(5).ignore();
         owner.pump();
     }
     check(t, !owner.running && owner.exit_code == 0, "owner saw the stop and exited");
@@ -340,7 +340,7 @@ fn cross_process_tests(t: &mut Tally) {
 
 // CAPTURE_TEST_ROLE=serve: own the instance in Recording until a toggle arrives.
 fn serve_role() -> u64 {
-    dir := env::var(b"CAPTURE_TEST_DIR") ?? "".to_string();
+    dir := env::var("CAPTURE_TEST_DIR") ?? "".to_string();
     mut inst := capture_main::idle_instance();
     match capture_main::try_acquire(dir.bytes()) {
         capture_main::Acquire::Owner(i) => { inst = i; },
@@ -354,7 +354,7 @@ fn serve_role() -> u64 {
             inst.release();
             return 0;
         }
-        time::sleep_ms(2);
+        time::sleep_ms(2).ignore();
     }
     inst.release();
     4
@@ -565,7 +565,7 @@ fn target(id: &str, ws: &str, parent: &str, viewers: i64, focus: &str, activity:
     t.attached_viewers = viewers;
     t.last_focus_at = focus.to_string();
     t.activity_at = activity.to_string();
-    t.cwd = ("/home/u/" + ws).to_string();
+    t.cwd = f"/home/u/{ws}";
     t
 }
 
@@ -821,8 +821,8 @@ fn delivery_tests(t: &mut Tally) {
 // CAPTURE_TEST_SOCK, logging `method message_id text` lines to CAPTURE_TEST_LOG. The first
 // session.prompt connection is dropped unanswered to force a retry.
 fn borgd_role() -> u64 {
-    sock := env::var(b"CAPTURE_TEST_SOCK") ?? "".to_string();
-    log := env::var(b"CAPTURE_TEST_LOG") ?? "".to_string();
+    sock := env::var("CAPTURE_TEST_SOCK") ?? "".to_string();
+    log := env::var("CAPTURE_TEST_LOG") ?? "".to_string();
     sp := sock + "\0";
     mut lfd := ffi_sys::FdOut { val: -1 };
     unsafe {
@@ -871,7 +871,7 @@ fn borgd_role() -> u64 {
                 id := capture_main::jget_i64(&v, b"id", 0);
                 method := capture_main::jget_str(&v, b"method");
                 mut params := json::Value::Null;
-                if let Some(p) = v.get(b"params") {
+                if let Some(p) = v.get("params") {
                     params = capture_main::parse_json(json::to_text(p).bytes()) ?? json::Value::Null;
                 }
                 mut reply := "".to_string();
@@ -966,7 +966,7 @@ fn spawn_role(role: &str, root: &[u8], args: &string[], extra_env: &string[]) ->
         }
         env_s.push(e.to_text_lossy());
     }
-    env_s.push("CAPTURE_TEST_ROLE=" + role);
+    env_s.push(f"CAPTURE_TEST_ROLE={role.text()}");
     env_s.push("XDG_RUNTIME_DIR=" + root.text());
     env_s.push("XDG_CONFIG_HOME=" + root.text() + "/config");
     env_s.push("CAPTURE_TEST_SOCK=" + root.text() + "/borg/borgd.sock");
@@ -992,7 +992,7 @@ fn wait_phase(dir: &[u8], phase: &str, timeout_ms: u64) -> bool {
                 return true;
             }
         }
-        time::sleep_ms(10);
+        time::sleep_ms(10).ignore();
     }
     false
 }
@@ -1000,7 +1000,7 @@ fn wait_phase(dir: &[u8], phase: &str, timeout_ms: u64) -> bool {
 fn wait_exit(c: &mut capture_main::Child, timeout_ms: u64) -> bool {
     deadline := now_ms() + timeout_ms;
     while (c.running || !c.out_eof) && (now_ms() < deadline) {
-        time::sleep_ms(5);
+        time::sleep_ms(5).ignore();
         c.pump();
     }
     !c.running
@@ -1013,7 +1013,7 @@ fn e2e_tests(t: &mut Tally) {
     mut borgd := spawn_role("borgd", root.bytes(), &string[], &string[]);
     deadline := now_ms() + 3000;
     while !fs::exists((root + "/borg/borgd.sock").bytes()) && (now_ms() < deadline) {
-        time::sleep_ms(5);
+        time::sleep_ms(5).ignore();
     }
     capture_dir := root + "/borg/capture";
 
@@ -1098,19 +1098,19 @@ fn e2e_tests(t: &mut Tally) {
     check(t, log3.contains("session.create " + ws + " ") && log3.contains("look here"), "e2e: borgd auto-started and session.create got the workspace cwd");
     mut waited_term: u64 = 0;
     while !fs::exists(term_log.bytes()) && (waited_term < 2000) {
-        time::sleep_ms(10);
+        time::sleep_ms(10).ignore();
         waited_term += 10;
     }
     tlog := (fs::read_text(term_log.bytes()) ?? "".to_string());
     check(t, tlog.contains("-e /bin/true --session 0190f0e0-1234-7abc-8def-0123456789ad"), "e2e: unattached delivery opened terminal attached to the new session");
     fs::write((root + "/borg/borgd.sock.stop").bytes(), b"") ?? ();
-    time::sleep_ms(100);
+    time::sleep_ms(100).ignore();
     fs::remove_dir_all(root.bytes()) ?? ();
     return;
 }
 
 fn main() -> u64 {
-    role := env::var(b"CAPTURE_TEST_ROLE") ?? "".to_string();
+    role := env::var("CAPTURE_TEST_ROLE") ?? "".to_string();
     if role == "serve" {
         return serve_role();
     }

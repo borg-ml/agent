@@ -367,7 +367,8 @@ fn acp_image_parts(images: &prov_types::ContentPart[], image_support: bool, text
 }
 
 fn env_or(name: &[u8]) -> u8[] {
-    match env::var(name) {
+    k := name.to_str() ?? return u8[];
+    match env::var(k) {
         Some(v) => {
             return v.bytes().copy();
         },
@@ -400,7 +401,8 @@ fn jbool(b: bool) -> json::Value {
 }
 
 pub fn jget_str(v: &json::Value, key: &[u8]) -> string {
-    if let Some(f) = v.get(key) {
+    k := key.to_str() ?? return "".to_string();
+    if let Some(f) = v.get(k) {
         if let Some(s) = f.as_str() {
             return s.bytes().text();
         }
@@ -409,7 +411,8 @@ pub fn jget_str(v: &json::Value, key: &[u8]) -> string {
 }
 
 pub fn jget_u64(v: &json::Value, key: &[u8], fallback: u64) -> u64 {
-    if let Some(f) = v.get(key) {
+    k := key.to_str() ?? return fallback;
+    if let Some(f) = v.get(k) {
         if let Some(n) = f.as_i64() {
             if n >= 0 {
                 return n.u64();
@@ -420,7 +423,8 @@ pub fn jget_u64(v: &json::Value, key: &[u8], fallback: u64) -> u64 {
 }
 
 pub fn jget_bool(v: &json::Value, key: &[u8]) -> bool {
-    if let Some(f) = v.get(key) {
+    k := key.to_str() ?? return false;
+    if let Some(f) = v.get(k) {
         if let Some(b) = f.as_bool() {
             return b;
         }
@@ -2296,7 +2300,8 @@ fn enc_tree_delta(root: &[u8], agent: &[u8], parent: &[u8], name: &[u8], state: 
 }
 
 fn jget_f64(v: &json::Value, key: &[u8]) -> f64 {
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return 0.0;
+    if let Some(x) = v.get(k) {
         if let Some(f) = x.as_f64() {
             return f;
         }
@@ -2306,7 +2311,8 @@ fn jget_f64(v: &json::Value, key: &[u8]) -> f64 {
 
 fn jget_strs(v: &json::Value, key: &[u8]) -> string[] {
     mut out := string[];
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return out;
+    if let Some(x) = v.get(k) {
         if let Some(items) = x.as_array() {
             for it in items {
                 if let Some(s) = it.as_str() {
@@ -3274,7 +3280,7 @@ impl Daemon {
         raw := read_file(&self.pairing_file()) ?? return;
         v := prov_types::parse_json(&raw) ?? return;
         now := wall_ms();
-        if let Some(ws) = v.get(b"windows") {
+        if let Some(ws) = v.get("windows") {
             if let Some(items) = ws.as_array() {
                 for it in items {
                     psk := net_tunnel::unhex(jget_str(it, b"psk").bytes()) ?? continue;
@@ -3499,7 +3505,7 @@ impl Daemon {
                 fast = jget_bool(&v, b"fast");
                 ultrafast = jget_bool(&v, b"ultrafast");
                 access = permission_of(jget_u64(&v, b"access", access_of(access)));
-                if v.get(b"last_turn_state").is_some() {
+                if v.get("last_turn_state").is_some() {
                     last_state = jget_u64(&v, b"last_turn_state", 0).wrap_u16();
                     has_saved_state = true;
                 }
@@ -3516,7 +3522,7 @@ impl Daemon {
                         saved_bg_notes.push(bn);
                     }
                 }
-                if let Some(abj) = v.get(b"active_bg_jobs") {
+                if let Some(abj) = v.get("active_bg_jobs") {
                     if let Some(items) = abj.as_array() {
                         mut killed_list := "".to_string();
                         for it in items {
@@ -3542,7 +3548,7 @@ impl Daemon {
                     }
                 }
                 context_used = jget_u64(&v, b"context_used", 0);
-                if let Some(uv) = v.get(b"usage") {
+                if let Some(uv) = v.get("usage") {
                     u_calls = jget_u64(uv, b"calls", 0);
                     u_in = jget_u64(uv, b"input", 0);
                     u_cached = jget_u64(uv, b"cached", 0);
@@ -6841,7 +6847,7 @@ impl Daemon {
                                 }
                             }
                         },
-                        _ => {}
+                        e: tool_builtins::ToolError => { _ := e; }
                     }
                 }
             }
@@ -7016,7 +7022,7 @@ impl Daemon {
                         }
                     }
                 },
-                _ => {}
+                e: tool_builtins::ToolError => { _ := e; }
             }
             if !decoded_ok {
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Skipped corrupted or truncated attached image so the conversation stays usable.", b"invalid_image");
@@ -7738,7 +7744,7 @@ impl Daemon {
         }
         if let Some(lane) = chat_lane(p.bytes()) {
             mut key := if p == "mistral" {
-                auth.env.get(b"MISTRAL_API_KEY")
+                auth.env.get("MISTRAL_API_KEY")
             } else {
                 auth.lane_key(lane_registry(p.bytes()).bytes()).0
             };
@@ -7750,10 +7756,10 @@ impl Daemon {
             }
             mut ep := lane_endpoint(p.bytes()).to_string();
             if p == "openrouter" {
-                ov := auth.env.get(b"BORG_OPENROUTER_BASE_URL");
+                ov := auth.env.get("BORG_OPENROUTER_BASE_URL");
                 if ov.trim().len() > 0 { ep = ov.trim().text(); }
             } else if p == "vercel" {
-                ov := auth.env.get(b"BORG_VERCEL_BASE_URL");
+                ov := auth.env.get("BORG_VERCEL_BASE_URL");
                 if ov.trim().len() > 0 { ep = ov.trim().text(); }
             }
             mut efforts := string[];
@@ -8125,7 +8131,7 @@ impl Daemon {
     }
 
     fn effective_background_compaction(&self) -> bool {
-        mut env_v := self.auth_env().get(b"BORG_BACKGROUND_COMPACTION");
+        mut env_v := self.auth_env().get("BORG_BACKGROUND_COMPACTION");
         if env_v.len() == 0 {
             env_v = env::var("BORG_BACKGROUND_COMPACTION") ?? "".to_string();
         }
@@ -8140,7 +8146,7 @@ impl Daemon {
     }
 
     fn anthropic_server_compaction_enabled(&self) -> bool {
-        mut anth_srv := self.auth_env().get(b"BORG_ANTHROPIC_SERVER_COMPACTION");
+        mut anth_srv := self.auth_env().get("BORG_ANTHROPIC_SERVER_COMPACTION");
         if anth_srv.len() == 0 {
             anth_srv = env::var("BORG_ANTHROPIC_SERVER_COMPACTION") ?? "".to_string();
         }
@@ -8827,7 +8833,8 @@ impl Daemon {
                         }
                         return false;
                     },
-                    _ => {
+                    ok: () => {
+                        _ := ok;
                         self.sessions[si].acp.push(proc);
                         self.sessions[si].turn.compact.mode = CompactMode::AcpNative;
                         self.sessions[si].turn.phase = Phase::Compact;
@@ -9645,7 +9652,7 @@ impl Daemon {
                     e: DaemonError => {
                         self.recover_turn(si, b"", e.message.bytes(), false, 0);
                     },
-                    _ => {}
+                    ok: () => { _ := ok; }
                 }
             } else {
                 self.open_stream(si);
@@ -9758,7 +9765,7 @@ impl Daemon {
     }
 
     fn effective_usage_limit_auto_resume(&self) -> bool {
-        mut env_v := self.auth_env().get(b"BORG_USAGE_LIMIT_AUTO_RESUME");
+        mut env_v := self.auth_env().get("BORG_USAGE_LIMIT_AUTO_RESUME");
         if env_v.len() == 0 {
             env_v = env::var("BORG_USAGE_LIMIT_AUTO_RESUME") ?? "".to_string();
         }
@@ -9942,7 +9949,7 @@ impl Daemon {
             if let Some(ui) = self.find_usage_idx(id.bytes(), n.bytes()) {
                 d := &self.usage[ui].data;
                 mut worst: i64 = -1;
-                if let Some(ws) = d.get(b"windows") {
+                if let Some(ws) = d.get("windows") {
                     if let Some(arr) = ws.as_array() {
                         for w in arr {
                             used := jget_u64(w, b"used_percent", 0).i64();
@@ -11327,7 +11334,7 @@ impl Daemon {
     fn make_worker_config(&self, si: u64, runtime: &[u8]) -> tool_codemode::WorkerConfig {
         mut wc := tool_codemode::config_for_runtime(runtime, self.cfg.worker_script.bytes(), self.sessions[si].cwd.bytes());
         wc.python = self.cfg.python.bytes().text();
-        if let Some(bun_bin) = env::var(b"BORG_BUN_RUNTIME") {
+        if let Some(bun_bin) = env::var("BORG_BUN_RUNTIME") {
             if bun_bin.bytes().trim().len() > 0 {
                 wc.bun = bun_bin.bytes().trim().text();
             }
@@ -11524,7 +11531,7 @@ impl Daemon {
                 return tool_codemode::HostReply::Defer;
             }
             empty := jobj(json::Member[]);
-            inner := hargs.get(b"arguments") ?? &empty;
+            inner := hargs.get("arguments") ?? &empty;
             if (op == b"borg_tool") && (nested == "inspect_image") {
                 return me.code_inspect_image(si, ctx, inner);
             }
@@ -11793,7 +11800,7 @@ impl Daemon {
             }
             (_, known) := self.watch_status(si, &wait.watch_ids);
             for it in &known {
-                if it.get(b"error").is_some() {
+                if it.get("error").is_some() {
                     return f"await_watchers: unknown watch_id `{jget_str(it, b"watch_id")}` (see list_watchers)";
                 }
             }
@@ -12423,7 +12430,7 @@ impl Daemon {
                     ok = reply.ok;
                     if reply.ok {
                         content = json::to_text(&reply.result);
-                        if let Some(code) = reply.result.get(b"exit_code") {
+                        if let Some(code) = reply.result.get("exit_code") {
                             if let Some(n) = code.as_i64() {
                                 exit = Some(n.wrap_i32());
                                 ok = n == 0;
@@ -12749,7 +12756,7 @@ impl Daemon {
             }
         };
         mut paths := string[];
-        if let Some(v) = args.get(b"paths") {
+        if let Some(v) = args.get("paths") {
             match v {
                 .Array(arr) => {
                     for el in arr {
@@ -12840,7 +12847,7 @@ impl Daemon {
 
     fn code_inspect_image(&mut self, si: u64, ctx: &tool_builtins::ToolContext, args: &json::Value) -> tool_codemode::HostReply {
         mut paths := string[];
-        if let Some(v) = args.get(b"paths") {
+        if let Some(v) = args.get("paths") {
             if let Some(arr) = v.as_array() {
                 for el in arr {
                     if let Some(s) = el.as_str() {
@@ -12860,7 +12867,7 @@ impl Daemon {
         }
         is_top_level := self.sessions[si].parent.len() == 0;
         mut should_show := is_top_level;
-        if let Some(v) = args.get(b"show") {
+        if let Some(v) = args.get("show") {
             match v {
                 .Bool(b) => { should_show = b; },
                 .Null => { should_show = is_top_level; },
@@ -13321,14 +13328,14 @@ impl Daemon {
         argv.push(t.entrypoint.bytes().copy());
         mut env := process::environment();
         for h in &self.cfg.env {
-            env.set(h.name.bytes(), h.value.bytes());
+            env.set(&h.name, h.value.bytes());
         }
-        env.set(b"BORG_TOOL_NAME", name);
-        env.set(b"BORG_TOOL_ARGS", json::to_text(args).bytes());
-        env.set(b"BORG_EXTENSION_ID", t.ext_id.bytes());
-        env.set(b"BORG_EXTENSION_DIR", t.dir.bytes());
-        env.set(b"BORG_SESSION_ID", self.sessions[si].key.bytes());
-        env.set(b"BORG_WORKDIR", self.sessions[si].cwd.bytes());
+        env.set("BORG_TOOL_NAME", name);
+        env.set("BORG_TOOL_ARGS", json::to_text(args).bytes());
+        env.set("BORG_EXTENSION_ID", t.ext_id.bytes());
+        env.set("BORG_EXTENSION_DIR", t.dir.bytes());
+        env.set("BORG_SESSION_ID", self.sessions[si].key.bytes());
+        env.set("BORG_WORKDIR", self.sessions[si].cwd.bytes());
         env_all := env.all();
         match ffi_sys::run_capture(&argv, Some(&env_all), 4194304, 65536) {
             Some(o) => {
@@ -13598,12 +13605,13 @@ impl Daemon {
                 payload: u8[] => {
                     self.send(conn_i, .SubagentTreeDelta, payload);
                 },
-                _ => {
+                e: borg_proto::Status => {
+                    _ := e;
                     for k in pos..end {
-                        e := &entries[k];
-                        match enc_tree_delta(root.uuid.as_slice(), &e.agent, &e.parent, &e.name, e.state, &e.summary, &e.model) {
+                        en := &entries[k];
+                        match enc_tree_delta(root.uuid.as_slice(), &en.agent, &en.parent, &en.name, en.state, &en.summary, &en.model) {
                             payload: u8[] => { self.send(conn_i, .SubagentTreeDelta, payload); },
-                            _ => {}
+                            pe: borg_proto::Status => { _ := pe; }
                         }
                     }
                 }
@@ -14178,10 +14186,10 @@ impl Daemon {
         };
         now := prov_auth::now_ms();
         if (p == b"claude") || (p == b"anthropic") {
-            return auth.accounts(.Claude, now).len() > 0 || (auth.env.get(b"ANTHROPIC_API_KEY").len() > 0);
+            return auth.accounts(.Claude, now).len() > 0 || (auth.env.get("ANTHROPIC_API_KEY").len() > 0);
         }
         if (p == b"openai") || (p == b"codex") {
-            return auth.accounts(.OpenAI, now).len() > 0 || (auth.env.get(b"OPENAI_API_KEY").len() > 0);
+            return auth.accounts(.OpenAI, now).len() > 0 || (auth.env.get("OPENAI_API_KEY").len() > 0);
         }
         if p == b"opencode-go" {
             return auth.lane_key(b"opencode").0.len() > 0;
@@ -14976,7 +14984,7 @@ impl Daemon {
             mut parsed_uid: Uuid? = None;
             match Uuid::parse(&mid_str) {
                 u: Uuid => { parsed_uid = Some(u); },
-                _ => {}
+                e: borg_types::ParseError => { _ := e; }
             }
             if let Some(uid) = parsed_uid {
                 if let Some(m) = self.bus.get_message_full(&uid) {
@@ -15001,7 +15009,7 @@ impl Daemon {
                     }
                     if jget_bool(args, b"include_message") {
                         off := jget_u64(args, b"text_offset_chars", 0);
-                        has_lim := match args.get(b"text_limit_chars") {
+                        has_lim := match args.get("text_limit_chars") {
                             Some(v) => match v {
                                 .Null => false,
                                 _ => true
@@ -15167,7 +15175,7 @@ impl Daemon {
         }
         if name == b"update_plan" {
             mut items := rt_subagents::PlanItemInput[];
-            if let Some(list) = args.get(b"plan") {
+            if let Some(list) = args.get("plan") {
                 if let Some(entries) = list.as_array() {
                     for it in entries {
                         mut id: Uuid? = None;
@@ -15664,14 +15672,14 @@ impl Daemon {
     }
 
     fn acp_borg_bin(&self) -> string {
-        if let Some(v) = env::var(b"BORG_AGENT_MCP_BIN") {
+        if let Some(v) = env::var("BORG_AGENT_MCP_BIN") {
             if (v.len() > 0) && fs::exists(v.bytes()) {
                 return v;
             }
         }
         sibling := borg_paths::sibling(b"borg");
         if fs::exists(&sibling) { return sibling.text(); }
-        if let Some(path) = env::var(b"PATH") {
+        if let Some(path) = env::var("PATH") {
             name := borg_paths::exe_name(b"borg");
             for pdir in path.bytes().split_byte(if borg_paths::windows() { ';' } else { ':' }) {
                 if pdir.len() == 0 { continue; }
@@ -15784,7 +15792,8 @@ impl Daemon {
                 self.sessions[si].acp_model = "".to_string();
                 return derr(f"ACP steer: {e.message}".bytes());
             },
-            _ => {
+            ok: () => {
+                _ := ok;
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].turn.acp_stage = AcpStage::Prompted;
                 self.sessions[si].turn.acp_stage_deadline_ms = 0;
@@ -15891,7 +15900,7 @@ impl Daemon {
         };
         match res {
             e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
-            _ => {}
+            ok: () => { _ := ok; }
         }
     }
 
@@ -15927,7 +15936,8 @@ impl Daemon {
                 self.sessions[si].acp_model = "".to_string();
                 return derr(f"ACP prompt: {e.message}".bytes());
             },
-            _ => {
+            ok: () => {
+                _ := ok;
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].turn.acp_stage = AcpStage::Prompted;
                 self.sessions[si].turn.acp_stage_deadline_ms = 0;
@@ -15992,7 +16002,7 @@ impl Daemon {
                             sid := self.sessions[si].sid;
                             self.bus.ack_message(&sid, &uid) ?? ();
                         },
-                        _ => {}
+                        e: borg_types::ParseError => { _ := e; }
                     }
                 }
             }
@@ -16221,7 +16231,7 @@ impl Daemon {
             e: DaemonError => {
                 self.recover_turn(si, b"", e.message.bytes(), false, 0);
             },
-            _ => {}
+            ok: () => { _ := ok; }
         }
     }
 
@@ -16886,7 +16896,7 @@ impl Daemon {
                 return;
             }
         };
-        args_v := match params.get(b"arguments") {
+        args_v := match params.get("arguments") {
             Some(a) => prov_types::json_clone(a),
             None => jobj(json::Member[])
         };
@@ -17175,7 +17185,7 @@ impl Daemon {
         if method != "agent_mcp.call" {
             return false;
         }
-        params := match v.get(b"params") {
+        params := match v.get("params") {
             Some(x) => prov_types::json_clone(x),
             None => jobj(json::Member[])
         };
@@ -17184,7 +17194,7 @@ impl Daemon {
             return false;
         }
         mut id := json::Value::Null;
-        if let Some(x) = v.get(b"id") {
+        if let Some(x) = v.get("id") {
             id = prov_types::json_clone(x);
         }
         self.start_mcp_runtime_exec(i, id, &params);
@@ -17199,11 +17209,11 @@ impl Daemon {
             }
         };
         mut id := json::Value::Null;
-        if let Some(x) = v.get(b"id") {
+        if let Some(x) = v.get("id") {
             id = prov_types::json_clone(x);
         }
         method := jget_str(&v, b"method");
-        params := match v.get(b"params") {
+        params := match v.get("params") {
             Some(x) => prov_types::json_clone(x),
             None => jobj(json::Member[])
         };
@@ -17290,7 +17300,7 @@ impl Daemon {
                                         noted = true;
                                     }
                                 },
-                                _ => {}
+                                e: tool_builtins::ToolError => { _ := e; }
                             }
                         }
                     }
@@ -17308,7 +17318,7 @@ impl Daemon {
             return jobj(json::Member[jm("ok", jbool(true)), jm("duplicate", jbool(r.duplicate)), jm("seq", jint(r.seq.u64())), jm("session_id", jstr(self.sessions[si].key.bytes())), jm("attached_viewers", jint(self.attached_viewers(&self.sessions[si].raw))), jm("pending_prompts", self.pending_prompts_json(si))]);
         }
         if method == b"sessions.list" {
-            include_subs := match params.get(b"include_subagents") {
+            include_subs := match params.get("include_subagents") {
                 Some(v) => v.as_bool() ?? true,
                 None => true
             };
@@ -17431,7 +17441,7 @@ impl Daemon {
             if name.len() == 0 {
                 return derr(b"missing tool name");
             }
-            args_v := match params.get(b"arguments") {
+            args_v := match params.get("arguments") {
                 Some(a) => prov_types::json_clone(a),
                 None => jobj(json::Member[])
             };
@@ -17789,7 +17799,7 @@ impl Daemon {
             parts.push(f"peers unavailable: {self.peer_error}");
         }
         jobj(json::Member[
-            jm("summary", jstr(parts.join(b", ").bytes())),
+            jm("summary", jstr(parts.join(", ").bytes())),
             jm("host_id", jstr(&net_tunnel::hex(&self.keys.host_id))),
             jm("relay_url", jstr(self.cfg.relay_url.bytes())),
             jm("relay_online", jbool(self.relay_online())),
@@ -17897,7 +17907,7 @@ impl Daemon {
             mut error := s.config_error.bytes().text();
             mut auth_required := false;
             mut authenticated := false;
-            if let Some(list) = runtime.get(b"servers") {
+            if let Some(list) = runtime.get("servers") {
                 if let Some(items) = list.as_array() {
                     for it in items {
                         if jget_str(it, b"name") == s.name {
@@ -18028,7 +18038,7 @@ impl Daemon {
             r := self.lsp.execute_tool(b"lsp_release_idle", args.bytes(), root.bytes(), &home, false, now);
             if r.ok {
                 if let Some(v) = prov_types::parse_json(r.content.bytes()) {
-                    if let Some(list) = v.get(b"released") {
+                    if let Some(list) = v.get("released") {
                         released += list.len();
                     }
                 }
@@ -18088,7 +18098,7 @@ impl Daemon {
             r := self.lsp.execute_tool(b"lsp_status", b"{}", root.bytes(), &home, false, now);
             if !r.ok { busy = true; break; }
             v := prov_types::parse_json(r.content.bytes()) ?? continue;
-            if let Some(ws) = v.get(b"active_workspaces") {
+            if let Some(ws) = v.get("active_workspaces") {
                 if let Some(items) = ws.as_array() {
                     for w in items {
                         key := json::to_text(w);
@@ -18491,7 +18501,7 @@ impl Daemon {
                 }
             }
             if id == "google" {
-                ag_email := valid_antigravity_email(auth.env.get(b"BORG_ANTIGRAVITY_ACCOUNT_EMAIL").bytes());
+                ag_email := valid_antigravity_email(auth.env.get("BORG_ANTIGRAVITY_ACCOUNT_EMAIL").bytes());
                 if ag_email.len() > 0 {
                     ms.push(jm("email", jstr(ag_email.bytes())));
                 }
@@ -18620,9 +18630,9 @@ impl Daemon {
         auth := self.auth()?;
         base := self.cfg.provider_base.bytes().copy();
         or_key := auth.lane_key(b"openrouter").0;
-        or_base := auth.env.get(b"BORG_OPENROUTER_BASE_URL");
+        or_base := auth.env.get("BORG_OPENROUTER_BASE_URL");
         vc_key := auth.lane_key(b"vercel").0;
-        vc_base := auth.env.get(b"BORG_VERCEL_BASE_URL");
+        vc_base := auth.env.get("BORG_VERCEL_BASE_URL");
         mv_key := auth.lane_key(b"mistral_vibe").0;
         // The ChatGPT/Codex subscription lists its models for the signed-in account.
         match prov_router::ensure_fresh_credential(&auth, .OpenAI, &base, prov_auth::now_ms()) {
@@ -18726,14 +18736,14 @@ impl Daemon {
         mut any := false;
         if let Some(items) = lanes.as_array() {
             for l in items {
-                if let Some(accts) = l.get(b"accounts") {
+                if let Some(accts) = l.get("accounts") {
                     any = any || (accts.len() > 0);
                 }
             }
         }
         if let Some(items) = customs.as_array() {
             for c in items {
-                if let Some(keys) = c.get(b"keys") {
+                if let Some(keys) = c.get("keys") {
                     any = any || (keys.len() > 0);
                 }
             }
@@ -19051,7 +19061,7 @@ impl Daemon {
             }
             cp.api_format = format;
         }
-        if let Some(list) = params.get(b"models") {
+        if let Some(list) = params.get("models") {
             mut models := borg_config::CustomModel[];
             if let Some(items) = list.as_array() {
                 for m in items {
@@ -19369,7 +19379,7 @@ impl Daemon {
         // For ChatGPT/Codex: when banked resets are advertised, fetch detailed credit rows too.
         if provider == .OpenAI {
             mut avail_cnt: u64 = 0;
-            if let Some(rc) = data.get(b"rate_limit_reset_credits") {
+            if let Some(rc) = data.get("rate_limit_reset_credits") {
                 avail_cnt = jget_u64(rc, b"available_count", 0);
             }
             if avail_cnt > 0 {
@@ -19396,7 +19406,7 @@ impl Daemon {
     // ---- Proactive Prompt Cache Warming --------------------------------------------------------
 
     fn effective_warming_mode(&self) -> borg_config::WarmingMode {
-        mut env_v := self.auth_env().get(b"BORG_CACHE_WARMING");
+        mut env_v := self.auth_env().get("BORG_CACHE_WARMING");
         if env_v.len() == 0 {
             env_v = env::var("BORG_CACHE_WARMING") ?? "".to_string();
         }
@@ -19422,7 +19432,7 @@ impl Daemon {
         if self.is_acp(si) || s.cache.warm_inhibited || (s.cache.last_http_req.len() == 0) || s.cache.last_http_thinking_budget {
             return (0, 0, 0, 0);
         }
-        mut override_raw := self.auth_env().get(b"BORG_CACHE_WARM_DELAY_MS");
+        mut override_raw := self.auth_env().get("BORG_CACHE_WARM_DELAY_MS");
         if override_raw.len() == 0 {
             override_raw = env::var("BORG_CACHE_WARM_DELAY_MS") ?? "".to_string();
         }
@@ -19663,7 +19673,7 @@ impl Daemon {
         if let Some(auth) = match self.auth() { a: prov_auth::AuthManager => Some(a), e: DaemonError => None } {
             if lane == .Gemini {
                 active_acct = "agy".to_string();
-                email = valid_antigravity_email(auth.env.get(b"BORG_ANTIGRAVITY_ACCOUNT_EMAIL").bytes());
+                email = valid_antigravity_email(auth.env.get("BORG_ANTIGRAVITY_ACCOUNT_EMAIL").bytes());
             } else if let Some(op) = prov_auth::oauth_provider(lane) {
                 for a in auth.accounts(op, now) {
                     if a.active {
@@ -19707,12 +19717,12 @@ impl Daemon {
         mut last_known_ms: u64 = 0;
         if let Some(idx) = entry_idx {
             u := &self.usage[idx];
-            if let Some(ws) = u.data.get(b"windows") {
+            if let Some(ws) = u.data.get("windows") {
                 if let Some(arr) = ws.as_array() {
                     for item in arr { windows.push(prov_types::json_clone(item)); }
                 }
             }
-            if let Some(bs) = u.data.get(b"banked") {
+            if let Some(bs) = u.data.get("banked") {
                 if let Some(arr) = bs.as_array() {
                     for item in arr { banked.push(prov_types::json_clone(item)); }
                 }
@@ -19763,7 +19773,7 @@ impl Daemon {
     fn pick_banked_reset(&self, lane_id: &[u8], account: &[u8]) -> (string, string)? {
         for u in &self.usage {
             if (u.lane.bytes() == lane_id) && ((account.len() == 0) || (u.account.bytes() == account)) {
-                if let Some(bs) = u.data.get(b"banked") {
+                if let Some(bs) = u.data.get("banked") {
                     if let Some(items) = bs.as_array() {
                         for b in items {
                             if jget_bool(b, b"usable_now") {
@@ -20141,7 +20151,7 @@ impl Daemon {
                 return derr(b"an http MCP server url must start with http:// or https://");
             }
             mut enabled := true;
-            if let Some(e) = params.get(b"enabled") {
+            if let Some(e) = params.get("enabled") {
                 enabled = e.as_bool() ?? true;
             }
             mut s := borg_config::McpServerConfig {
@@ -20150,9 +20160,9 @@ impl Daemon {
                 enabled,
                 command,
                 args: jget_strs(params, b"args"),
-                env: json_pairs(params.get(b"env")),
+                env: json_pairs(params.get("env")),
                 url,
-                headers: json_pairs(params.get(b"headers")),
+                headers: json_pairs(params.get("headers")),
                 timeout_ms: jget_u64(params, b"timeout_ms", 0),
                 allowed_tools: jget_strs(params, b"allowed_tools"),
                 bearer_token_env: jget_str(params, b"bearer_token_env"),
@@ -20166,7 +20176,7 @@ impl Daemon {
                 oauth_redirect_uri: "".to_string(),
                 config_error: "".to_string()
             };
-            apply_mcp_oauth_json(&mut s, params.get(b"oauth"));
+            apply_mcp_oauth_json(&mut s, params.get("oauth"));
             self.edit_user_config(&string["mcp".to_string(), name.bytes().text()], Some(borg_config::mcp_server_toml(&s)))?;
             self.load_mcp();
             self.rebuild_prefix();
@@ -20648,7 +20658,7 @@ fn control_params(payload: &[u8], session: &[u8]) -> json::Value? {
         params = prov_types::parse_json(payload)?;
     }
     members := params.as_object()?;
-    if (session.len() != 16) || params.get(b"session_id").is_some() {
+    if (session.len() != 16) || params.get("session_id").is_some() {
         return Some(prov_types::json_clone(&params));
     }
     mut ms := json::Member[];
@@ -20662,7 +20672,8 @@ fn control_params(payload: &[u8], session: &[u8]) -> json::Value? {
 // A parameter as the text settings take: strings as is, booleans and numbers spelled out, string
 // arrays comma-joined.
 fn param_text(v: &json::Value, key: &[u8]) -> string {
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return "".to_string();
+    if let Some(x) = v.get(k) {
         if let Some(s) = x.as_str() {
             return s.text();
         }
@@ -20673,7 +20684,7 @@ fn param_text(v: &json::Value, key: &[u8]) -> string {
             return f"{n}";
         }
         if x.as_array().is_some() {
-            return jget_strs(v, key).join(b",");
+            return jget_strs(v, key).join(",");
         }
     }
     "".to_string()
@@ -20692,7 +20703,7 @@ fn auth_ok(r: prov_auth::AuthError!()) -> DaemonError!() {
         e: prov_auth::AuthError => {
             return derr(e.message().bytes());
         },
-        _ => {}
+        ok: () => { _ := ok; }
     }
     ()
 }
@@ -20797,7 +20808,7 @@ fn active_billing_label(provider: &[u8], lanes: &json::Value) -> string {
             billing := jget_str(l, b"billing");
             mut has_active := false;
             mut active_kind := "".to_string();
-            if let Some(accts) = l.get(b"accounts") {
+            if let Some(accts) = l.get("accounts") {
                 if let Some(list) = accts.as_array() {
                     for a in list {
                         if jget_bool(a, b"active") {
@@ -20964,10 +20975,12 @@ fn claude_window_label(raw: &[u8]) -> string {
 }
 
 fn push_usage_window(out: &mut json::Value[], label: &[u8], w: &json::Value, pct_key: &[u8], reset_key: &[u8]) {
-    if let Some(pv) = w.get(pct_key) {
+    pk := pct_key.to_str() ?? return;
+    rk := reset_key.to_str() ?? "";
+    if let Some(pv) = w.get(pk) {
         if let Some(pct) = clamp_percent(pv) {
             mut resets: u64 = 0;
-            if let Some(rv) = w.get(reset_key) {
+            if let Some(rv) = w.get(rk) {
                 resets = parse_timestamp_ms(rv);
             }
             out.push(jobj(json::Member[jm("label", jstr(label)), jm("used_percent", jint(pct)), jm("resets_at_ms", jint(resets))]));
@@ -21107,25 +21120,25 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
     mut exhausted := false;
 
     if lane == b"claude" {
-        limits := match raw.get(b"rate_limits") {
+        limits := match raw.get("rate_limits") {
             Some(rl) => if rl.as_object().is_some() { rl } else { raw },
             None => raw
         };
-        if let Some(w) = limits.get(b"five_hour") {
+        if let Some(w) = limits.get("five_hour") {
             push_usage_window(&mut windows, b"5-hour", w, b"utilization", b"resets_at");
-            if let Some(pv) = w.get(b"utilization") {
+            if let Some(pv) = w.get("utilization") {
                 if (clamp_percent(pv) ?? 0) >= 100 { exhausted = true; }
             }
         }
-        if let Some(w) = limits.get(b"seven_day") {
+        if let Some(w) = limits.get("seven_day") {
             push_usage_window(&mut windows, b"Weekly", w, b"utilization", b"resets_at");
-            if let Some(pv) = w.get(b"utilization") {
+            if let Some(pv) = w.get("utilization") {
                 if (clamp_percent(pv) ?? 0) >= 100 { exhausted = true; }
             }
         }
-        if let Some(w) = limits.get(b"seven_day_opus") { push_usage_window(&mut windows, b"Weekly · Opus", w, b"utilization", b"resets_at"); }
-        if let Some(w) = limits.get(b"seven_day_sonnet") { push_usage_window(&mut windows, b"Weekly · Sonnet", w, b"utilization", b"resets_at"); }
-        if let Some(scoped) = limits.get(b"model_scoped") {
+        if let Some(w) = limits.get("seven_day_opus") { push_usage_window(&mut windows, b"Weekly · Opus", w, b"utilization", b"resets_at"); }
+        if let Some(w) = limits.get("seven_day_sonnet") { push_usage_window(&mut windows, b"Weekly · Sonnet", w, b"utilization", b"resets_at"); }
+        if let Some(scoped) = limits.get("model_scoped") {
             if let Some(items) = scoped.as_array() {
                 for s in items {
                     name := jget_str(s, b"display_name");
@@ -21135,16 +21148,16 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
                 }
             }
         }
-        if let Some(eu) = limits.get(b"extra_usage") {
+        if let Some(eu) = limits.get("extra_usage") {
             extra_avail = jget_bool(eu, b"is_enabled") && !jget_bool(eu, b"spend_limit_reached");
         }
         if exhausted && !extra_avail && (detail.len() == 0) {
             detail = "Claude subscription usage is exhausted".to_string();
         }
-        if let Some(j) = limits.get(b"juniper_tide") {
+        if let Some(j) = limits.get("juniper_tide") {
             if jget_bool(j, b"eligible") && (jget_str(j, b"arm") == "reset") && jget_bool(j, b"available") {
                 mut exp: u64 = 0;
-                if let Some(ev) = j.get(b"weekly_resets_at") {
+                if let Some(ev) = j.get("weekly_resets_at") {
                     exp = parse_timestamp_ms(ev);
                 }
                 if (exp > 0) && ((next_exp == 0) || (exp < next_exp)) { next_exp = exp; }
@@ -21162,25 +21175,25 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
                 usable_cnt += 1;
             }
         }
-        if let Some(c) = limits.get(b"cedar_ember") {
+        if let Some(c) = limits.get("cedar_ember") {
             next_id := jget_str(c, b"next_grant_id");
             mut cooldown: u64 = 0;
-            if let Some(cv) = c.get(b"cooldown_until") {
+            if let Some(cv) = c.get("cooldown_until") {
                 cooldown = parse_timestamp_ms(cv);
             }
             in_cooldown := (cooldown > 0) && (cooldown > now_ms);
-            if let Some(gs) = c.get(b"grants") {
+            if let Some(gs) = c.get("grants") {
                 if let Some(items) = gs.as_array() {
                     for g in items {
                         gid := jget_str(g, b"id").bytes().trim().text();
                         left := jget_u64(g, b"resets_left", 0);
                         if (gid.len() == 0) || (left == 0) { continue; }
                         mut exp: u64 = 0;
-                        if let Some(ev) = g.get(b"ends_at") { exp = parse_timestamp_ms(ev); }
+                        if let Some(ev) = g.get("ends_at") { exp = parse_timestamp_ms(ev); }
                         if (exp > 0) && (exp <= now_ms) { continue; }
                         paused := jget_bool(g, b"paused");
                         req_limit := jget_bool(g, b"use_requires_limit");
-                        server_usable := match g.get(b"usable_now") {
+                        server_usable := match g.get("usable_now") {
                             Some(v) => v.as_bool() ?? !paused,
                             None => !paused
                         };
@@ -21225,31 +21238,31 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
         if plan.len() == 0 {
             plan = jget_str(raw, b"plan_type");
         }
-        limits := match raw.get(b"rate_limit") {
+        limits := match raw.get("rate_limit") {
             Some(rl) => if rl.as_object().is_some() { rl } else { raw },
             None => raw
         };
-        if let Some(w) = limits.get(b"primary_window") {
+        if let Some(w) = limits.get("primary_window") {
             lbl := codex_window_label(w, b"5-hour");
             push_usage_window(&mut windows, lbl.bytes(), w, b"used_percent", b"reset_at");
-            if let Some(pv) = w.get(b"used_percent") {
+            if let Some(pv) = w.get("used_percent") {
                 if (clamp_percent(pv) ?? 0) >= 100 { exhausted = true; }
             }
         }
-        if let Some(w) = limits.get(b"secondary_window") {
+        if let Some(w) = limits.get("secondary_window") {
             lbl := codex_window_label(w, b"Weekly");
             push_usage_window(&mut windows, lbl.bytes(), w, b"used_percent", b"reset_at");
-            if let Some(pv) = w.get(b"used_percent") {
+            if let Some(pv) = w.get("used_percent") {
                 if (clamp_percent(pv) ?? 0) >= 100 { exhausted = true; }
             }
         }
-        if let Some(rc_doc) = raw.get(b"reset_credits") {
-            if let Some(credits) = rc_doc.get(b"credits") {
+        if let Some(rc_doc) = raw.get("reset_credits") {
+            if let Some(credits) = rc_doc.get("credits") {
                 if let Some(items) = credits.as_array() {
                     for cr in items {
                         if jget_str(cr, b"status") != "available" { continue; }
                         mut exp: u64 = 0;
-                        if let Some(ev) = cr.get(b"expires_at") { exp = parse_timestamp_ms(ev); }
+                        if let Some(ev) = cr.get("expires_at") { exp = parse_timestamp_ms(ev); }
                         if (exp > 0) && (exp <= now_ms) { continue; }
                         cid := jget_str(cr, b"id");
                         t := jget_str(cr, b"title");
@@ -21272,11 +21285,11 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
             }
         }
         if (total == 0) {
-            if let Some(rc) = raw.get(b"rate_limit_reset_credits") {
+            if let Some(rc) = raw.get("rate_limit_reset_credits") {
                 ac := jget_u64(rc, b"available_count", 0);
                 if ac > 0 {
                     mut exp: u64 = 0;
-                    if let Some(ev) = rc.get(b"next_expires_at") { exp = parse_timestamp_ms(ev); }
+                    if let Some(ev) = rc.get("next_expires_at") { exp = parse_timestamp_ms(ev); }
                     total = ac;
                     usable_cnt = ac;
                     next_exp = exp;
@@ -21294,9 +21307,9 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
             }
         }
     } else if lane == b"google" {
-        if let Some(cmd) = raw.get(b"command") {
-            if let Some(data) = cmd.get(b"data") {
-                if let Some(groups) = data.get(b"groups") {
+        if let Some(cmd) = raw.get("command") {
+            if let Some(data) = cmd.get("data") {
+                if let Some(groups) = data.get("groups") {
                     if let Some(garr) = groups.as_array() {
                         for grp in garr {
                             gname := jget_str(grp, b"name");
@@ -21307,7 +21320,7 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
                             } else {
                                 gname.bytes().text()
                             };
-                            if let Some(bs) = grp.get(b"buckets") {
+                            if let Some(bs) = grp.get("buckets") {
                                 if let Some(barr) = bs.as_array() {
                                     for b in barr {
                                         wkind := jget_str(b, b"window");
@@ -21324,10 +21337,10 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
                                             }
                                         };
                                         full_lbl := if gpref.len() > 0 { f"{gpref} · {wlbl}" } else { wlbl };
-                                        if let Some(rf) = b.get(b"remaining_fraction") {
+                                        if let Some(rf) = b.get("remaining_fraction") {
                                             if let Some(pct) = fraction_to_used_percent(rf) {
                                                 mut resets: u64 = 0;
-                                                if let Some(rt) = b.get(b"reset_time") {
+                                                if let Some(rt) = b.get("reset_time") {
                                                     resets = parse_timestamp_ms(rt);
                                                 }
                                                 windows.push(jobj(json::Member[
@@ -21347,24 +21360,24 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
             }
         }
     } else if lane == b"opencode" {
-        uobj := match raw.get(b"usage") {
+        uobj := match raw.get("usage") {
             Some(u) => if u.as_object().is_some() { u } else { raw },
             None => raw
         };
-        if let Some(w) = uobj.get(b"rolling") {
+        if let Some(w) = uobj.get("rolling") {
             push_usage_window(&mut windows, b"Rolling", w, b"percent", b"resetsAt");
             st := jget_str(w, b"status");
-            if ((st.len() > 0) && (st != "ok")) || ((w.get(b"percent").and_then(|pv| clamp_percent(pv)) ?? 0) >= 100) { exhausted = true; }
+            if ((st.len() > 0) && (st != "ok")) || ((w.get("percent").and_then(|pv| clamp_percent(pv)) ?? 0) >= 100) { exhausted = true; }
         }
-        if let Some(w) = uobj.get(b"weekly") {
+        if let Some(w) = uobj.get("weekly") {
             push_usage_window(&mut windows, b"Weekly", w, b"percent", b"resetsAt");
             st := jget_str(w, b"status");
-            if ((st.len() > 0) && (st != "ok")) || ((w.get(b"percent").and_then(|pv| clamp_percent(pv)) ?? 0) >= 100) { exhausted = true; }
+            if ((st.len() > 0) && (st != "ok")) || ((w.get("percent").and_then(|pv| clamp_percent(pv)) ?? 0) >= 100) { exhausted = true; }
         }
-        if let Some(w) = uobj.get(b"monthly") {
+        if let Some(w) = uobj.get("monthly") {
             push_usage_window(&mut windows, b"Monthly", w, b"percent", b"resetsAt");
             st := jget_str(w, b"status");
-            if ((st.len() > 0) && (st != "ok")) || ((w.get(b"percent").and_then(|pv| clamp_percent(pv)) ?? 0) >= 100) { exhausted = true; }
+            if ((st.len() > 0) && (st != "ok")) || ((w.get("percent").and_then(|pv| clamp_percent(pv)) ?? 0) >= 100) { exhausted = true; }
         }
     }
 
@@ -21375,15 +21388,15 @@ fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
     } else {
         "available"
     };
-    if raw.get(b"windows").is_none() { ms.push(jm("windows", json::Value::Array(windows))); }
-    if raw.get(b"banked").is_none() { ms.push(jm("banked", json::Value::Array(banked))); }
-    if raw.get(b"banked_count").is_none() { ms.push(jm("banked_count", jint(total))); }
-    if raw.get(b"usable_count").is_none() { ms.push(jm("usable_count", jint(usable_cnt))); }
-    if raw.get(b"next_expires_at_ms").is_none() { ms.push(jm("next_expires_at_ms", jint(next_exp))); }
-    if raw.get(b"extra_usage_available").is_none() { ms.push(jm("extra_usage_available", jbool(extra_avail))); }
-    if (plan.len() > 0) && raw.get(b"plan").is_none() { ms.push(jm("plan", jstr(plan.bytes()))); }
-    if (detail.len() > 0) && raw.get(b"detail").is_none() { ms.push(jm("detail", jstr(detail.bytes()))); }
-    if raw.get(b"available").is_none() { ms.push(jm("available", jstr(avail.bytes()))); }
+    if raw.get("windows").is_none() { ms.push(jm("windows", json::Value::Array(windows))); }
+    if raw.get("banked").is_none() { ms.push(jm("banked", json::Value::Array(banked))); }
+    if raw.get("banked_count").is_none() { ms.push(jm("banked_count", jint(total))); }
+    if raw.get("usable_count").is_none() { ms.push(jm("usable_count", jint(usable_cnt))); }
+    if raw.get("next_expires_at_ms").is_none() { ms.push(jm("next_expires_at_ms", jint(next_exp))); }
+    if raw.get("extra_usage_available").is_none() { ms.push(jm("extra_usage_available", jbool(extra_avail))); }
+    if (plan.len() > 0) && raw.get("plan").is_none() { ms.push(jm("plan", jstr(plan.bytes()))); }
+    if (detail.len() > 0) && raw.get("detail").is_none() { ms.push(jm("detail", jstr(detail.bytes()))); }
+    if raw.get("available").is_none() { ms.push(jm("available", jstr(avail.bytes()))); }
     jobj(ms)
 }
 
@@ -21452,7 +21465,7 @@ fn apply_mcp_oauth_json(s: &mut borg_config::McpServerConfig, node: (&json::Valu
     }
     if v.as_object().is_some() {
         s.oauth_enabled = true;
-        if let Some(en) = v.get(b"enabled") {
+        if let Some(en) = v.get("enabled") {
             s.oauth_enabled = en.as_bool() ?? true;
         }
         s.oauth_client_id = jget_str(v, b"client_id");
@@ -21549,9 +21562,9 @@ fn project_mcp_servers(workspace: &[u8]) -> borg_config::McpServerConfig[] {
     mut out := borg_config::McpServerConfig[];
     raw := read_file(&path_join(workspace, b".borg/mcp.json")) ?? return out;
     v := prov_types::parse_json(&raw) ?? return out;
-    mut key := b"mcpServers";
-    if v.get(b"mcpServers").is_none() {
-        key = b"servers";
+    mut key := "mcpServers";
+    if v.get("mcpServers").is_none() {
+        key = "servers";
     }
     if let Some(table) = v.get(key) {
         if let Some(members) = table.as_object() {
@@ -21573,7 +21586,7 @@ fn mcp_json_server(name: &string, s: &json::Value) -> borg_config::McpServerConf
         transport = "http".to_string();
     }
     mut enabled := !jget_bool(s, b"disabled");
-    if let Some(e) = s.get(b"enabled") {
+    if let Some(e) = s.get("enabled") {
         enabled = e.as_bool() ?? enabled;
     }
     mut error := "".to_string();
@@ -21591,9 +21604,9 @@ fn mcp_json_server(name: &string, s: &json::Value) -> borg_config::McpServerConf
         enabled,
         command,
         args: jget_strs(s, b"args"),
-        env: json_pairs(s.get(b"env")),
+        env: json_pairs(s.get("env")),
         url,
-        headers: json_pairs(s.get(b"headers")),
+        headers: json_pairs(s.get("headers")),
         timeout_ms: jget_u64(s, b"timeout_ms", 0),
         allowed_tools: jget_strs(s, b"allowed_tools"),
         bearer_token_env: jget_str(s, b"bearer_token_env"),
@@ -21607,7 +21620,7 @@ fn mcp_json_server(name: &string, s: &json::Value) -> borg_config::McpServerConf
         oauth_redirect_uri: "".to_string(),
         config_error: error
     };
-    apply_mcp_oauth_json(&mut cfg, s.get(b"oauth"));
+    apply_mcp_oauth_json(&mut cfg, s.get("oauth"));
     cfg
 }
 
@@ -21712,7 +21725,7 @@ fn first_json_str(v: &json::Value, keys: &[&str]) -> string {
 
 fn first_json_u64(v: &json::Value, keys: &[&str]) -> u64? {
     for k in keys {
-        if let Some(val) = v.get(k.bytes()) {
+        if let Some(val) = v.get(k) {
             if let Some(i) = val.as_i64() {
                 if i >= 0 {
                     return Some(i.u64());
@@ -22340,7 +22353,7 @@ fn tool_start_view(cwd: &[u8], name: &[u8], args: &json::Value, raw_args: &[u8])
             return (trunc_text(d.bytes(), 200).text(), trunc_text(raw_args, 4096).text());
         }
     } else if name == b"update_plan" {
-        if let Some(steps) = args.get(b"steps") {
+        if let Some(steps) = args.get("steps") {
             if let Some(arr) = steps.as_array() {
                 return (f"{arr.len()} steps", trunc_text(raw_args, 4096).text());
             }
@@ -22436,7 +22449,7 @@ fn tool_done_view(cwd: &[u8], name: &[u8], args: &json::Value, start_detail: &[u
     } else if name == b"search_files" {
         if let Some(v) = prov_types::parse_json(content) {
             trunc := jget_bool(&v, b"truncated");
-            if let Some(arr_v) = v.get(b"matches") {
+            if let Some(arr_v) = v.get("matches") {
                 if let Some(arr) = arr_v.as_array() {
                     n := arr.len();
                     more := if trunc { "+" } else { "" };
@@ -22457,7 +22470,7 @@ fn tool_done_view(cwd: &[u8], name: &[u8], args: &json::Value, start_detail: &[u
     } else if name == b"list_files" {
         if let Some(v) = prov_types::parse_json(content) {
             trunc := jget_bool(&v, b"truncated");
-            if let Some(arr_v) = v.get(b"entries") {
+            if let Some(arr_v) = v.get("entries") {
                 if let Some(arr) = arr_v.as_array() {
                     n := arr.len();
                     more := if trunc { "+" } else { "" };
@@ -22486,7 +22499,7 @@ fn tool_done_view(cwd: &[u8], name: &[u8], args: &json::Value, start_detail: &[u
         outcome = f"+{lines}";
     } else if name == b"web_search" {
         if let Some(v) = prov_types::parse_json(content) {
-            if let Some(arr_v) = v.get(b"results") {
+            if let Some(arr_v) = v.get("results") {
                 if let Some(arr) = arr_v.as_array() {
                     n := arr.len();
                     outcome = if n == 0 { "no results".to_string() } else if n == 1 { "1 result".to_string() } else { f"{n} results" };
@@ -22518,17 +22531,17 @@ fn tool_done_view(cwd: &[u8], name: &[u8], args: &json::Value, start_detail: &[u
         }
     } else if name.starts_with(b"lsp_") {
         if let Some(v) = prov_types::parse_json(content) {
-            if let Some(dv) = v.get(b"diagnostics") {
+            if let Some(dv) = v.get("diagnostics") {
                 if let Some(arr) = dv.as_array() {
                     n := arr.len();
                     outcome = if n == 0 { "clean".to_string() } else if n == 1 { "1 diagnostic".to_string() } else { f"{n} diagnostics" };
                 }
-            } else if let Some(rv) = v.get(b"locations") {
+            } else if let Some(rv) = v.get("locations") {
                 if let Some(arr) = rv.as_array() {
                     n := arr.len();
                     outcome = if n == 0 { "none".to_string() } else if n == 1 { "1 match".to_string() } else { f"{n} matches" };
                 }
-            } else if let Some(sv) = v.get(b"symbols") {
+            } else if let Some(sv) = v.get("symbols") {
                 if let Some(arr) = sv.as_array() {
                     n := arr.len();
                     outcome = if n == 0 { "none".to_string() } else if n == 1 { "1 symbol".to_string() } else { f"{n} symbols" };
@@ -22683,10 +22696,10 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
     raw_kind := at.tool_name.bytes().to_lower();
     mut raw_nm := acp_effective_mcp_name(at.raw_name.bytes(), at.title.bytes(), at.raw_input.bytes());
     raw_parsed := if at.raw_input.len() > 0 { prov_types::parse_json(at.raw_input.bytes()) ?? jobj(json::Member[]) } else { jobj(json::Member[]) };
-    args := match raw_parsed.get(b"Arguments") {
+    args := match raw_parsed.get("Arguments") {
         Some(inner) => prov_types::json_clone(inner),
-        None => match raw_parsed.get(b"arguments") {
-            Some(inner) => if raw_parsed.get(b"ToolName").is_some() || raw_parsed.get(b"ServerName").is_some() { prov_types::json_clone(inner) } else { prov_types::json_clone(&raw_parsed) },
+        None => match raw_parsed.get("arguments") {
+            Some(inner) => if raw_parsed.get("ToolName").is_some() || raw_parsed.get("ServerName").is_some() { prov_types::json_clone(inner) } else { prov_types::json_clone(&raw_parsed) },
             None => prov_types::json_clone(&raw_parsed)
         }
     };
@@ -22821,9 +22834,9 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
             mut to := false;
             if at.raw_output.len() > 0 {
                 if let Some(ov) = prov_types::parse_json(at.raw_output.bytes()) {
-                    if let Some(ec) = ov.get(b"exit_code") {
+                    if let Some(ec) = ov.get("exit_code") {
                         if let Some(n) = ec.as_i64() { exit_code = Some(n.wrap_i32()); }
-                    } else if let Some(ec2) = ov.get(b"exitCode") {
+                    } else if let Some(ec2) = ov.get("exitCode") {
                         if let Some(n) = ec2.as_i64() { exit_code = Some(n.wrap_i32()); }
                     }
                     s1 := jget_str(&ov, b"stdout");

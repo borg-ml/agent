@@ -101,7 +101,7 @@ fn server(dir: &string, name: &str, mode: &str) -> tool_mcp::McpServerSpec {
 }
 
 fn status_of(status: &json::Value, name: &[u8]) -> json::Value {
-    if let Some(servers) = status.get(b"servers") {
+    if let Some(servers) = status.get("servers") {
         if let Some(list) = servers.as_array() {
             for s in list {
                 if tool_lsp::get_str(s, b"name").bytes() == name {
@@ -115,7 +115,7 @@ fn status_of(status: &json::Value, name: &[u8]) -> json::Value {
 
 fn pid_of(status: &json::Value) -> i64 {
     s := status_of(status, b"fake-modern");
-    if let Some(p) = s.get(b"pid") {
+    if let Some(p) = s.get("pid") {
         return p.as_i64() ?? 0;
     }
     0
@@ -148,7 +148,7 @@ fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
     for s in &schemas {
         names.push(s.name.text());
     }
-    joined := names.join(b",");
+    joined := names.join(",");
     check(t, joined == "mcp__fake_modern__map_generate,mcp__fake_modern__fail,mcp__fake_modern__img,mcp__fake_modern__slow,mcp__legacy_srv__echo,mcp__pinned__echo", &f"exposed tools: {joined}");
     status := json::parse(rt.status_json(t0).bytes()).expect("parse succeeds");
     m := status_of(&status, b"fake-modern");
@@ -416,7 +416,7 @@ fn parse(text: &[u8]) -> json::Value {
 }
 
 fn first_message(report: &json::Value) -> string {
-    if let Some(items) = report.get(b"items") {
+    if let Some(items) = report.get("items") {
         if let Some(first) = items.at(0) {
             return tool_lsp::get_str(first, b"message");
         }
@@ -430,10 +430,10 @@ fn alive(pid: i64) -> bool {
 
 fn pids(status: &json::Value) -> i64[] {
     mut out := i64[];
-    if let Some(list) = status.get(b"active_workspaces") {
+    if let Some(list) = status.get("active_workspaces") {
         if let Some(items) = list.as_array() {
             for w in items {
-                if let Some(p) = w.get(b"pid") {
+                if let Some(p) = w.get("pid") {
                     out.push(p.as_i64() ?? 0);
                 }
             }
@@ -443,7 +443,8 @@ fn pids(status: &json::Value) -> i64[] {
 }
 
 fn int_of(v: &json::Value, key: &[u8]) -> i64 {
-    if let Some(f) = v.get(key) {
+    k := key.to_str() ?? return 0;
+    if let Some(f) = v.get(k) {
         return f.as_i64() ?? 0;
     }
     0
@@ -568,11 +569,11 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     saved := tool_lsp::get_str(&projected, b"full_report_path");
     check(t, contains(projected_text.bytes(), b"\"summarized\":true") && (projected_text.len() <= 32768), "an oversized report is summarized under 32 KiB");
     check(t, saved.starts_with(f"{home}/diagnostics/") && ((fs::read(saved.bytes()) ?? u8[]) == json::to_text(&big).bytes()), "the full report is preserved on disk");
-    samples := projected.get(b"samples") ?? &json::Value::Null;
+    samples := projected.get("samples") ?? &json::Value::Null;
     first := samples.at(0) ?? &json::Value::Null;
     check(t, (tool_lsp::get_str(first, b"message") == "late error") && (samples.len() <= 12), "samples put errors first");
     check(t, samples.len() > 1 && (tool_lsp::get_str(samples.at(1).expect("at succeeds"), b"message").len() == 512), "sample messages are capped at 512 characters");
-    counts := projected.get(b"diagnostic_counts") ?? &json::Value::Null;
+    counts := projected.get("diagnostic_counts") ?? &json::Value::Null;
     check(t, (int_of(counts, b"warnings") == 1000) && (int_of(counts, b"errors") == 1), "diagnostics are counted by severity");
     check(t, contains(projected_text.bytes(), b"\"offline\":{\"unavailable\":true,\"error\":\"server unavailable\"}") && contains(projected_text.bytes(), b"\"partialReason\":\"budget exhausted\""), "server metadata survives the summary");
 
@@ -581,7 +582,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     mut strict := 0;
     for s in &schemas {
         v := parse(s.input_schema_json.bytes());
-        if let Some(a) = v.get(b"additionalProperties") {
+        if let Some(a) = v.get("additionalProperties") {
             if !(a.as_bool() ?? true) {
                 strict += 1;
             }
@@ -626,7 +627,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
 
     s0 := run_tool(&mut pool, &ws, &home, "lsp_status", "", false, now);
     v0 := parse(s0.content.bytes());
-    check(t, s0.ok && ((v0.get(b"supported_servers") ?? &json::Value::Null).len() == 17) && ((v0.get(b"active_servers") ?? &json::Value::Null).len() == 0), "lsp_status before any server");
+    check(t, s0.ok && ((v0.get("supported_servers") ?? &json::Value::Null).len() == 17) && ((v0.get("active_servers") ?? &json::Value::Null).len() == 0), "lsp_status before any server");
     check(t, contains(s0.content.bytes(), b"\"id\":\"rust-analyzer\",\"command\":\"rust-analyzer\",\"language\":\"rust\",\"extensions\":[\"rs\"],\"available\":true"), "fake servers on PATH are available");
     bad := run_tool(&mut pool, &ws, &home, "lsp_status", "{\"x\":1}", false, now);
     check(t, !bad.ok && contains(bad.content.bytes(), b"unknown field `x`"), "undeclared arguments are rejected");
@@ -668,12 +669,12 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     saved := tool_lsp::get_str(&wv, b"full_report_path");
     full := parse(&(fs::read(saved.bytes()) ?? u8[]));
     check(t, wd.ok && (wd.content.len() <= 32768) && contains(wd.content.bytes(), b"\"summarized\":true"), &f"an oversized workspace pass is summarized: {wd.content.len()}");
-    rust := full.get(b"rust-analyzer") ?? &json::Value::Null;
-    rust_items := rust.get(b"items") ?? &json::Value::Null;
+    rust := full.get("rust-analyzer") ?? &json::Value::Null;
+    rust_items := rust.get("items") ?? &json::Value::Null;
     check(t, (rust_items.len() == 1) && (first_message(rust_items.at(0) ?? &json::Value::Null) == "pull: fn lib() {}"), "workspace/diagnostic -32601 falls back to a document walk");
-    go_items := (full.get(b"gopls") ?? &json::Value::Null).get(b"items") ?? &json::Value::Null;
+    go_items := (full.get("gopls") ?? &json::Value::Null).get("items") ?? &json::Value::Null;
     check(t, (go_items.len() == 10) && !contains(json::to_text(&full).bytes(), b"skip.go"), "the walk covers the sources and skips generated trees");
-    samples := wv.get(b"samples") ?? &json::Value::Null;
+    samples := wv.get("samples") ?? &json::Value::Null;
     check(t, int_of(samples.at(0) ?? &json::Value::Null, b"severity") == 1, "workspace samples put errors first");
 
     started := now_ms();
@@ -704,7 +705,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     keep := run_tool(&mut pool, &ws, &home, "lsp_release_idle", "{\"idle_seconds\":3600}", false, now);
     check(t, contains(keep.content.bytes(), b"\"released\":[]") && (count_lines(keep.content.bytes(), b"") == 1) && contains(keep.content.bytes(), b"recent analysis"), "recently used servers are kept");
     rel := run_tool(&mut pool, &ws, &home, "lsp_release_idle", "{\"idle_seconds\":0}", false, now + 1000);
-    check(t, rel.ok && ((parse(rel.content.bytes()).get(b"released") ?? &json::Value::Null).len() == 4), "idle servers (and the failed pyright slot) are released");
+    check(t, rel.ok && ((parse(rel.content.bytes()).get("released") ?? &json::Value::Null).len() == 4), "idle servers (and the failed pyright slot) are released");
     check(t, !live.any(|p| alive(p.*)), "released servers are stopped");
     check(t, (fs::read_dir(f"{home}/lsp-preambles".bytes()) ?? fs::WalkEntry[]).len() == 0, "clangd preamble storage is removed");
     none := run_tool(&mut pool, &ws, &home, "lsp_workspace_symbols", "{\"query\":\"x\"}", false, now);

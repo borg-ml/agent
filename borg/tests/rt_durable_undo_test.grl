@@ -56,7 +56,7 @@ fn report(t: &mut Tally, what: &str, r: BorgError!()) {
             t.failed += 1;
             println(f"FAIL {what}: {e.show()}");
         },
-        _ => {}
+        ok: () => { _ := ok; }
     }
 }
 
@@ -110,7 +110,8 @@ fn failed_with<T>(r: BorgError!T, kind: ErrorKind) -> bool {
         e: BorgError => {
             return e.kind == kind;
         },
-        _ => {
+        v: T => {
+            _ := v;
             return false;
         }
     }
@@ -549,7 +550,7 @@ fn kill_and_reap(proc: &ffi_sys::BorgProc) -> bool {
             if status.state != ffi_sys::BORG_PROC_RUNNING {
                 break;
             }
-            time::sleep_ms(10);
+            time::sleep_ms(10).ignore();
         }
     }
     status.state == ffi_sys::BORG_PROC_SIGNALED && status.code == 9
@@ -588,10 +589,12 @@ fn present<T>(v: &(T?)) -> bool {
 
 fn rejected(r: borg_state_machines::TransitionError!EffectState) -> bool {
     match r {
-        borg_state_machines::TransitionError => {
+        e: borg_state_machines::TransitionError => {
+            _ := e;
             return true;
         },
-        _ => {
+        s: EffectState => {
+            _ := s;
             return false;
         }
     }

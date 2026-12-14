@@ -137,7 +137,8 @@ fn claude_wire(model: &[u8], effort: &str, fast: bool) -> (json::Value, string) 
 fn member(doc: &json::Value, path: &[u8]) -> string {
     mut at := prov_types::json_clone(doc);
     for key in path.split(".") {
-        let Some(next) = at.get(key) else {
+        k := key.to_str() ?? return "<none>".text();
+        let Some(next) = at.get(k) else {
             return "<none>".text();
         };
         cloned := prov_types::json_clone(next);
@@ -465,7 +466,8 @@ fn code_of(r: prov_auth::AuthError!()) -> string {
         e: prov_auth::AuthError => {
             return e.code().text();
         },
-        _ => {
+        ok: () => {
+            _ := ok;
             return "ok".text();
         }
     }
@@ -834,7 +836,7 @@ fn outcome(events: &prov_login::LoginEvent[]) -> string {
 // poll outcome and the reply's status line.
 fn callback(login: &mut prov_login::ClaudePkceLogin, port: u64, target: &[u8]) -> (string, string) {
     mut client := socket::connect(&ip::parse("127.0.0.1").expect("parse succeeds"), port, 2000).expect("connect succeeds");
-    client.write_all(f"GET {target.text()} HTTP/1.1\r\nHost: localhost\r\n\r\n".bytes());
+    client.write_all(f"GET {target.text()} HTTP/1.1\r\nHost: localhost\r\n\r\n".bytes()).ignore();
     mut result := "waiting".text();
     for i in 1000 {
         match login.poll_callback(0) {
@@ -848,13 +850,13 @@ fn callback(login: &mut prov_login::ClaudePkceLogin, port: u64, target: &[u8]) -
             },
             Waiting => {}
         }
-        if prov_router::wait_fd(client.fd, prov_router::POLLIN, 0) {
+        if prov_router::wait_fd(client.fd(), prov_router::POLLIN, 0) {
             break;
         }
         host::sleep_ms(2);
     }
-    reply := client.read_all(1000);
-    client.close();
+    reply := client.read_all(1000) ?? u8[];
+    client.close().ignore();
     (result, reply[..(reply.find("\r\n") ?? reply.len())].text())
 }
 
@@ -1190,7 +1192,8 @@ fn code_of_value(r: prov_auth::AuthError!json::Value) -> string {
         e: prov_auth::AuthError => {
             return e.code().text();
         },
-        _ => {
+        v: json::Value => {
+            _ := v;
             return "ok".text();
         }
     }

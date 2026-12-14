@@ -355,11 +355,11 @@ struct Client {
 // ---- Low-level helpers -----------------------------------------------------
 
 fn client_mut<a>(_anchor: &a u64, addr: u64) -> &a mut Client {
-    unsafe { return addr.mut_ptr<Client>().as_mut(); }
+    unsafe { return from_exposed<Client>(addr).as_mut(); }
 }
 
 fn client_ref<a>(_anchor: &a u64, addr: u64) -> &a Client {
-    unsafe { return addr.ptr<Client>().as_ref(); }
+    unsafe { return from_exposed<Client>(addr).as_ref(); }
 }
 
 fn vec_addr(v: &[u8]) -> u64 {
@@ -373,7 +373,7 @@ fn c_read_bytes(addr: u64, len: u64) -> u8[] {
     if (addr == 0) || (len == 0) {
         return u8[];
     }
-    unsafe { addr.ptr<u8>().to_vec(len) }
+    unsafe { from_exposed<u8>(addr).to_vec(len) }
 }
 
 fn c_read_cstr_bytes(addr: u64) -> u8[] {
@@ -384,7 +384,7 @@ fn c_read_cstr_bytes(addr: u64) -> u8[] {
     if n == 0 {
         return u8[];
     }
-    unsafe { addr.ptr<u8>().to_vec(n) }
+    unsafe { from_exposed<u8>(addr).to_vec(n) }
 }
 
 fn c_write_bytes(dst: u64, src: &[u8]) {
@@ -396,13 +396,13 @@ fn c_write_bytes(dst: u64, src: &[u8]) {
 
 fn c_write_u64(dst: u64, v: u64) {
     if dst != 0 {
-        unsafe { dst.mut_ptr<u64>().write(v); }
+        unsafe { from_exposed<u64>(dst).write(v); }
     }
 }
 
 fn c_write_u32(dst: u64, v: u32) {
     if dst != 0 {
-        unsafe { dst.mut_ptr<u32>().write(v); }
+        unsafe { from_exposed<u32>(dst).write(v); }
     }
 }
 
@@ -3180,8 +3180,8 @@ pub extern "C" fn borg_client_free(c_addr: u64) {
     if c_addr == 0 {
         return;
     }
-    mut client := unsafe { c_addr.mut_ptr<Client>().read() };
-    unsafe { c_addr.mut_ptr<Client>().free(); }
+    mut client := unsafe { from_exposed<Client>(c_addr).read() };
+    unsafe { from_exposed<Client>(c_addr).free(); }
     client_destroy(&mut client);
 }
 

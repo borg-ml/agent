@@ -897,7 +897,8 @@ pub fn jint(n: u64) -> json::Value {
 
 // String member `key` of an object, or "" when absent or not a string.
 pub fn text_of(v: &json::Value, key: &[u8]) -> string {
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return "".text();
+    if let Some(x) = v.get(k) {
         if let Some(s) = x.as_str() {
             return s.text();
         }
@@ -907,7 +908,8 @@ pub fn text_of(v: &json::Value, key: &[u8]) -> string {
 
 // Non-negative integer member `key`, or None.
 pub fn uint_of(v: &json::Value, key: &[u8]) -> u64? {
-    if let Some(x) = v.get(key) {
+    k := key.to_str() ?? return None;
+    if let Some(x) = v.get(k) {
         if let Some(n) = x.as_i64() {
             if n >= 0 {
                 return Some(n.u64());

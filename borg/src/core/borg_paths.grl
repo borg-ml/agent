@@ -47,30 +47,30 @@ pub fn local_path(path: &[u8]) -> bool {
     fs::path(path).is_absolute() || path.starts_with(b"./") || (windows() && (path.starts_with(b"\\") || path.starts_with(b".\\")))
 }
 
-fn variable(name: &[u8]) -> u8[] {
+fn variable(name: &str) -> u8[] {
     slash(process::var(name) ?? u8[])
 }
 
 pub fn home() -> u8[] {
-    h := variable(b"HOME");
+    h := variable("HOME");
     if h.len() > 0 { return h; }
     @if target.os == .windows {
-        profile := variable(b"USERPROFILE");
+        profile := variable("USERPROFILE");
         if profile.len() > 0 { return profile; }
-        mut drive := variable(b"HOMEDRIVE");
-        path := variable(b"HOMEPATH");
+        mut drive := variable("HOMEDRIVE");
+        path := variable("HOMEPATH");
         if (drive.len() > 0) && (path.len() > 0) {
             drive.append(&path);
             return drive;
         }
-        return variable(b"LOCALAPPDATA");
+        return variable("LOCALAPPDATA");
     } else {
         return b"/tmp".copy();
     }
 }
 
 pub fn config_home() -> u8[] {
-    base := variable(b"XDG_CONFIG_HOME");
+    base := variable("XDG_CONFIG_HOME");
     if base.len() > 0 { return base; }
     fs::join(&home(), b".config").bytes
 }
@@ -80,7 +80,7 @@ pub fn config_dir() -> u8[] {
 }
 
 pub fn data_dir() -> u8[] {
-    mut base := variable(b"XDG_DATA_HOME");
+    mut base := variable("XDG_DATA_HOME");
     if base.len() == 0 { base = fs::join(&home(), b".local/share").bytes; }
     fs::join(&base, b"borg/v2").bytes
 }
@@ -88,10 +88,10 @@ pub fn data_dir() -> u8[] {
 extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
 
 pub fn runtime_dir() -> u8[] {
-    xdg := variable(b"XDG_RUNTIME_DIR");
+    xdg := variable("XDG_RUNTIME_DIR");
     if xdg.len() > 0 { return fs::join(&xdg, b"borg").bytes; }
     @if target.os == .windows {
-        mut base := variable(b"LOCALAPPDATA");
+        mut base := variable("LOCALAPPDATA");
         if base.len() == 0 { base = fs::join(&home(), b"AppData/Local").bytes; }
         return fs::join(&base, b"borg").bytes;
     } else {

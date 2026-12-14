@@ -92,7 +92,8 @@ pub fn set_member(v: &mut json::Value, key: &str, value: json::Value) {
 }
 
 pub fn get_str(v: &json::Value, key: &[u8]) -> string {
-    if let Some(f) = v.get(key) {
+    k := key.to_str() ?? return "".to_string();
+    if let Some(f) = v.get(k) {
         if let Some(s) = f.as_str() {
             return s.text();
         }
@@ -211,17 +212,17 @@ pub fn notification(method: &str, params: json::Value) -> json::Value {
 // The client's answer to a server-to-client request: one `null` per `workspace/configuration`
 // item, `null` for everything else (`window/workDoneProgress/create`, `client/registerCapability`).
 pub fn server_request_reply(message: &json::Value) -> json::Value? {
-    if message.get(b"method").is_none() {
+    if message.get("method").is_none() {
         return None;
     }
-    let Some(id) = message.get(b"id") else {
+    let Some(id) = message.get("id") else {
         return None;
     };
     mut result := json::Value::Null;
     if get_str(message, b"method") == "workspace/configuration" {
         mut nulls := json::Value[];
-        if let Some(params) = message.get(b"params") {
-            if let Some(items) = params.get(b"items") {
+        if let Some(params) = message.get("params") {
+            if let Some(items) = params.get("items") {
                 for i in items.len() {
                     nulls.push(json::Value::Null);
                 }
@@ -868,11 +869,11 @@ impl LspDocState {
         if get_str(message, b"method") != "textDocument/publishDiagnostics" {
             return;
         }
-        params := message.get(b"params") ?? return;
+        params := message.get("params") ?? return;
         path := file_uri_to_path(get_str(params, b"uri").bytes()) ?? return;
         current := self.version(path.bytes()) ?? return;
         mut versioned := false;
-        if let Some(v) = params.get(b"version") {
+        if let Some(v) = params.get("version") {
             if !v.is_null() {
                 versioned = true;
                 if (v.as_i64() ?? -1) != current {
@@ -884,7 +885,7 @@ impl LspDocState {
             return;
         }
         mut items := json::Value::Array(json::Value[]);
-        if let Some(d) = params.get(b"diagnostics") {
+        if let Some(d) = params.get("diagnostics") {
             items = clone_value(d);
         }
         self.drop_published(path.bytes());
@@ -907,7 +908,7 @@ impl LspDocState {
 // ---------- workspace diagnostics summarizer ----------
 
 fn severity_rank(sample: &json::Value) -> u64 {
-    if let Some(v) = sample.get(b"severity") {
+    if let Some(v) = sample.get("severity") {
         if let Some(n) = v.as_i64() {
             return n.u64();
         }
@@ -915,17 +916,17 @@ fn severity_rank(sample: &json::Value) -> u64 {
     5
 }
 
-fn position_of(item: &json::Value, edge: &[u8]) -> json::Value {
+fn position_of(item: &json::Value, edge: &str) -> json::Value {
     mut line := json::Value::Null;
     mut character := json::Value::Null;
-    if let Some(range) = item.get(b"range") {
+    if let Some(range) = item.get("range") {
         if let Some(p) = range.get(edge) {
-            if let Some(n) = p.get(b"line") {
+            if let Some(n) = p.get("line") {
                 if (n.as_i64() ?? -1) >= 0 {
                     line = clone_value(n);
                 }
             }
-            if let Some(n) = p.get(b"character") {
+            if let Some(n) = p.get("character") {
                 if (n.as_i64() ?? -1) >= 0 {
                     character = clone_value(n);
                 }
@@ -943,18 +944,18 @@ struct Tally {
 
 fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally) {
     mut uri := inherited_uri.text();
-    if let Some(u) = report.get(b"uri") {
+    if let Some(u) = report.get("uri") {
         t.documents += 1;
         if let Some(s) = u.as_str() {
             uri = s.text();
         }
     }
-    if let Some(items) = report.get(b"items") {
+    if let Some(items) = report.get("items") {
         if let Some(list) = items.as_array() {
             for item in list {
-                if item.get(b"message").is_some() && item.get(b"range").is_some() {
+                if item.get("message").is_some() && item.get("range").is_some() {
                     mut severity: u64 = 0;
-                    if let Some(v) = item.get(b"severity") {
+                    if let Some(v) = item.get("severity") {
                         n := v.as_i64() ?? 0;
                         if (n >= 1) && (n <= 4) {
                             severity = n.u64();
@@ -967,7 +968,7 @@ fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally
                             json::Member[
                                 jm("uri", jstr(take_chars(uri.bytes(), 1024).bytes())),
                                 jm("severity", if severity == 0 { json::Value::Null } else { jint(severity) }),
-                                jm("range", jobj(json::Member[jm("start", position_of(item, b"start")), jm("end", position_of(item, b"end"))])),
+                                jm("range", jobj(json::Member[jm("start", position_of(item, "start")), jm("end", position_of(item, "end"))])),
                                 jm("message", jstr(take_chars(get_str(item, b"message").bytes(), 512).bytes()))
                             ]
                         );
@@ -991,7 +992,7 @@ fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally
             }
         }
     }
-    if let Some(related) = report.get(b"relatedDocuments") {
+    if let Some(related) = report.get("relatedDocuments") {
         if let Some(members) = related.as_object() {
             for m in members {
                 collect_diagnostics(&m.value, m.key.bytes(), t);
@@ -1004,7 +1005,7 @@ fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally
 fn server_metadata(report: &json::Value) -> json::Value {
     mut out := json::Member[];
     for key in ["kind", "unavailable", "partial", "partialReason", "failedDocuments", "documentsScanned", "documentsDiscovered", "compilationContext", "error", "message"] {
-        if let Some(v) = report.get(key.bytes()) {
+        if let Some(v) = report.get(key) {
             text := json::to_text(v);
             if text.len() > 1024 {
                 out.push(jm(key, jobj(json::Member[jm("truncated", json::Value::Bool(true)), jm("detail", jstr(take_chars(text.bytes(), 512).bytes()))])));

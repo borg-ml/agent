@@ -130,7 +130,8 @@ fn join_detail(ctx: u64, extra: &[u8]) -> string {
 
 fn parse_string_list(obj: &json::Value, key: &[u8]) -> string[] {
     mut out := string[];
-    let Some(val) = obj.get(key) else {
+    k := key.to_str() ?? return out;
+    let Some(val) = obj.get(k) else {
         return out;
     };
     let Some(arr) = val.as_array() else {
@@ -359,13 +360,13 @@ fn opencode_api_route(model: &json::Value) -> (string, string) {
         return (rec, "".to_string());
     };
     if rec.len() > 0 {
-        if let Some(spec) = api.get(rec.bytes()) {
+        if let Some(spec) = api.get(rec) {
             base := trim_slash(prov_types::text_of(spec, "base_url").bytes());
             return (rec, base);
         }
     }
     for kind in ["chat-completions", "responses", "messages"] {
-        if let Some(spec) = api.get(kind.bytes()) {
+        if let Some(spec) = api.get(kind) {
             base := trim_slash(prov_types::text_of(spec, "base_url").bytes());
             return (kind.to_string(), base);
         }

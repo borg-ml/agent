@@ -125,7 +125,8 @@ fn confirm_tests(t: &mut Tally) {
         n: [16]u8 => {
             check(t, n[0] == 9u8, "token consumed for its action");
         },
-        _ => {
+        e: tool_registry::ConfirmError => {
+            _ := e;
             check(t, false, "token consumed for its action");
         }
     }
@@ -454,7 +455,7 @@ fn registry_tests(t: &mut Tally) {
     check(t, !registers(&mut r, def("mcp__x__y", .Native)), "native in mcp namespace rejected");
     check(t, !registers(&mut r, def("bad name", .Native)), "invalid name rejected");
     check(t, r.len() == 3, "three tools registered");
-    match r.get(b"mcp__borg__search") {
+    match r.get("mcp__borg__search") {
         Some(d) => {
             match &d.source {
                 .Mcp(s) => {
@@ -469,7 +470,7 @@ fn registry_tests(t: &mut Tally) {
             check(t, false, "mcp lookup");
         }
     }
-    check(t, r.get(b"missing") == None, "unknown tool");
+    check(t, r.get("missing") == None, "unknown tool");
 }
 
 // ---------- web search ----------
@@ -593,13 +594,13 @@ fn request_tests(t: &mut Tally) {
     for m in members {
         want := &m.value;
         got := tool_search::build_request(backend_of(&m.key), &req, &creds, b"2.0.0");
-        mut ok := (got.method == want.get(b"method").expect("get succeeds").as_str().expect("as_str succeeds")) && (
-            got.path() == want.get(b"path").expect("get succeeds").as_str().expect("as_str succeeds")
+        mut ok := (got.method == want.get("method").expect("get succeeds").as_str().expect("as_str succeeds")) && (
+            got.path() == want.get("path").expect("get succeeds").as_str().expect("as_str succeeds")
         );
-        for h in want.get(b"headers").expect("get succeeds").as_object().expect("as_object succeeds") {
+        for h in want.get("headers").expect("get succeeds").as_object().expect("as_object succeeds") {
             ok = ok && (got.header(&h.key) ?? "".to_string()) == h.value.as_str().expect("as_str succeeds");
         }
-        wbody := want.get(b"body").expect("get succeeds");
+        wbody := want.get("body").expect("get succeeds");
         if wbody.is_null() {
             ok = ok && (got.body == None);
         } else {
@@ -633,7 +634,8 @@ fn is_retryable(r: tool_search::SearchError!tool_search::SearchResponse) -> bool
         e: tool_search::SearchError => {
             return e.retryable;
         },
-        _ => {
+        ok: tool_search::SearchResponse => {
+            _ := ok;
             return false;
         }
     }
@@ -678,7 +680,8 @@ fn response_tests(t: &mut Tally) {
         r: tool_search::SearchResponse => {
             check(t, r.results.len() == 4, "max_results caps results");
         },
-        _ => {
+        e: tool_search::SearchError => {
+            _ := e;
             check(t, false, "max_results caps results");
         }
     }
@@ -994,7 +997,8 @@ fn chain_tests(t: &mut Tally) {
                 }
             }
         },
-        _ => {
+        e: tool_search::SearchError => {
+            _ := e;
             check(t, false, "keyless spelling");
         }
     }
@@ -1095,8 +1099,8 @@ fn manifest_tests(t: &mut Tally) {
     schema := json::parse(native.api.tools[0].input_schema.bytes()).expect("parse succeeds");
     check(
         t,
-        (schema.get(b"type").expect("get succeeds").as_str().expect("as_str succeeds") == "object") && (schema.get(b"required").expect("get succeeds").len() == 2) && (
-            schema.get(b"properties").expect("get succeeds").get(b"request_id").expect("get succeeds").get(b"type").expect("get succeeds").as_str().expect("as_str succeeds") == "string"
+        (schema.get("type").expect("get succeeds").as_str().expect("as_str succeeds") == "object") && (schema.get("required").expect("get succeeds").len() == 2) && (
+            schema.get("properties").expect("get succeeds").get("request_id").expect("get succeeds").get("type").expect("get succeeds").as_str().expect("as_str succeeds") == "string"
         ),
         "input_schema TOML tree becomes JSON Schema"
     );
@@ -1278,18 +1282,18 @@ fn toml_tests(t: &mut Tally) {
     match tool_extensions::parse_toml(text.bytes()) {
         doc: tool_extensions::TomlDoc => {
             mut ok := doc.entries.len() == 10;
-            ok = ok && match doc.get(b"title").expect("get succeeds") { .Str(s) => s == "café\tbar", _ => false };
-            ok = ok && match doc.get(b"raw").expect("get succeeds") { .Str(s) => s == "C:\\path", _ => false };
-            ok = ok && match doc.get(b"n").expect("get succeeds") { .Int(v) => v == 1000, _ => false };
-            ok = ok && match doc.get(b"h").expect("get succeeds") { .Int(v) => v == 255, _ => false };
-            ok = ok && match doc.get(b"f").expect("get succeeds") { .Float(v) => v == -2500.0, _ => false };
-            ok = ok && match doc.get(b"multi").expect("get succeeds") {
+            ok = ok && match doc.get("title").expect("get succeeds") { .Str(s) => s == "café\tbar", _ => false };
+            ok = ok && match doc.get("raw").expect("get succeeds") { .Str(s) => s == "C:\\path", _ => false };
+            ok = ok && match doc.get("n").expect("get succeeds") { .Int(v) => v == 1000, _ => false };
+            ok = ok && match doc.get("h").expect("get succeeds") { .Int(v) => v == 255, _ => false };
+            ok = ok && match doc.get("f").expect("get succeeds") { .Float(v) => v == -2500.0, _ => false };
+            ok = ok && match doc.get("multi").expect("get succeeds") {
                 .Str(s) => s == "line one\nline two",
                 _ => false
             };
-            ok = ok && match doc.get(b"list").expect("get succeeds") { .Array(items) => items.len() == 2, _ => false };
-            ok = ok && match doc.get(b"inline.b.c").expect("get succeeds") { .Str(s) => s == "x", _ => false };
-            ok = ok && match doc.get(b"quoted key.sub.ok").expect("get succeeds") { .Bool(b) => b, _ => false };
+            ok = ok && match doc.get("list").expect("get succeeds") { .Array(items) => items.len() == 2, _ => false };
+            ok = ok && match doc.get("inline.b.c").expect("get succeeds") { .Str(s) => s == "x", _ => false };
+            ok = ok && match doc.get("quoted key.sub.ok").expect("get succeeds") { .Bool(b) => b, _ => false };
             check(t, ok, "TOML values");
         },
         e: tool_extensions::TomlError => {

@@ -909,12 +909,12 @@ impl PushJob {
             mut token := u8[];
             mut ttl: u64 = 0;
             v := json::parse(self.job.body[..]) ?? json::Value::Null;
-            if let Some(t) = v.get(b"access_token") {
+            if let Some(t) = v.get("access_token") {
                 if let Some(s) = t.as_str() {
                     token = own(s.bytes());
                 }
             }
-            if let Some(e) = v.get(b"expires_in") {
+            if let Some(e) = v.get("expires_in") {
                 ttl = (e.as_i64() ?? 0).wrap_u64();
             }
             if !token_chars_ok(token[..]) {

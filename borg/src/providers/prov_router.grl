@@ -818,7 +818,7 @@ fn reserved_header(name: &[u8]) -> bool {
 fn connect_tcp_addr(addr: &ip::Ip, url: &Url, timeout_ms: u64) -> NetError!socket::Stream {
     match socket::connect(addr, url.port, timeout_ms) {
         s: socket::Stream => {
-            set_tcp_nodelay(s.fd);
+            set_tcp_nodelay(s.fd());
             return s;
         },
         e: io::Error => {
@@ -872,7 +872,7 @@ fn open_connection_fresh(
     };
     stream := connect_tcp_addr(&addr, url, limits.connect_timeout_ms)?;
     mut conn := Connection::closed();
-    conn.fd = stream.fd;
+    conn.fd = stream.into_raw_fd();
     conn.open = true;
     conn.keep_alive = keep_alive;
     conn.read_timeout_ms = limits.read_timeout_ms;
@@ -1251,7 +1251,7 @@ impl TurnStream {
                         .policy
                         .delay_ms(self.attempts, status, secs, &event_code(&ev)) {
                         self.delays_ms.push(d);
-                        time::sleep_ms(d);
+                        time::sleep_ms(d).ignore();
                         continue;
                     }
                     out.push(ev);
@@ -1260,7 +1260,7 @@ impl TurnStream {
                 e: NetError => {
                     if let Some(d) = self.policy.delay_ms(self.attempts, 0, 0, "") {
                         self.delays_ms.push(d);
-                        time::sleep_ms(d);
+                        time::sleep_ms(d).ignore();
                         continue;
                     }
                     out.push(prov_types::connection_lost(&f"{e.code}: {e.message}"));

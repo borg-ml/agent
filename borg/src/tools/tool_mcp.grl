@@ -117,7 +117,8 @@ fn clone_value(v: &json::Value) -> json::Value {
 }
 
 fn get_str(v: &json::Value, key: &[u8]) -> string {
-    if let Some(f) = v.get(key) {
+    k := key.to_str() ?? return "".to_string();
+    if let Some(f) = v.get(k) {
         if let Some(s) = f.as_str() {
             return s.text();
         }
@@ -520,20 +521,20 @@ fn string_list(v: &json::Value) -> string[] {
 // list after -32022, or anything else (fall back to the legacy handshake).
 fn classify_discover(r: &McpResponse) -> ModernProbe {
     if let Some(error) = r.error.as_ref() {
-        code := error.get(b"code") ?? return ModernProbe::Fallback;
+        code := error.get("code") ?? return ModernProbe::Fallback;
         if (code.as_i64() ?? 0) != UNSUPPORTED_PROTOCOL_VERSION {
             return ModernProbe::Fallback;
         }
         mut supported := string[];
-        if let Some(data) = error.get(b"data") {
-            if let Some(list) = data.get(b"supported") {
+        if let Some(data) = error.get("data") {
+            if let Some(list) = data.get("supported") {
                 supported = string_list(list);
             }
         }
         return ModernProbe::Unsupported(supported);
     }
     result := r.result.as_ref() ?? return ModernProbe::Fallback;
-    versions := result.get(b"supportedVersions") ?? return ModernProbe::Fallback;
+    versions := result.get("supportedVersions") ?? return ModernProbe::Fallback;
     if versions.as_array().is_none() {
         return ModernProbe::Fallback;
     }
@@ -615,8 +616,8 @@ impl McpProtocol {
         if v.as_object().is_none() {
             return McpEvent::Invalid("message is not a JSON object".to_string());
         }
-        if v.get(b"method").is_some() {
-            let Some(id) = v.get(b"id") else {
+        if v.get("method").is_some() {
+            let Some(id) = v.get("id") else {
                 return McpEvent::Ignored;
             };
             mut reply := json::Member[jm("jsonrpc", jstr(b"2.0")), jm("id", clone_value(id))];
@@ -627,7 +628,7 @@ impl McpProtocol {
             }
             return McpEvent::Reply(line_of(&jobj(reply)));
         }
-        let Some(idv) = v.get(b"id") else {
+        let Some(idv) = v.get("id") else {
             return McpEvent::Ignored;
         };
         id := idv.as_i64() ?? return McpEvent::Ignored;
@@ -635,9 +636,9 @@ impl McpProtocol {
             return McpEvent::Ignored;
         }
         mut r := McpResponse { id: id.u64(), result: None, error: None };
-        if let Some(e) = v.get(b"error") {
+        if let Some(e) = v.get("error") {
             r.error = Some(clone_value(e));
-        } else if let Some(res) = v.get(b"result") {
+        } else if let Some(res) = v.get("result") {
             r.result = Some(clone_value(res));
         }
         McpEvent::Response(r)
@@ -670,7 +671,8 @@ fn mcp_oauth_lock_path(borg_home: &[u8]) -> string {
 }
 
 fn get_u64(v: &json::Value, key: &[u8]) -> u64 {
-    if let Some(f) = v.get(key) {
+    k := key.to_str() ?? return 0;
+    if let Some(f) = v.get(k) {
         if let Some(n) = f.as_i64() {
             if n > 0 {
                 return n.u64();
@@ -747,7 +749,7 @@ fn read_oauth_store(path: &[u8]) -> json::Member[] {
         e: fs::Error => { _ := e; return json::Member[]; }
     };
     doc := prov_types::parse_json(&raw) ?? return json::Member[];
-    let Some(srv) = doc.get(b"servers") else {
+    let Some(srv) = doc.get("servers") else {
         return json::Member[];
     };
     let Some(ms) = srv.as_object() else {
@@ -1048,7 +1050,7 @@ pub fn discover_oauth(spec: &McpServerSpec, resource_metadata_hint: &[u8], scope
                 if res_field.len() > 0 {
                     resource = res_field;
                 }
-                if let Some(as_list) = prm.get(b"authorization_servers") {
+                if let Some(as_list) = prm.get("authorization_servers") {
                     for s in string_list(as_list) {
                         if safe_oauth_url(s.bytes()) {
                             issuer = s;
@@ -1056,7 +1058,7 @@ pub fn discover_oauth(spec: &McpServerSpec, resource_metadata_hint: &[u8], scope
                         }
                     }
                 }
-                if let Some(sc_list) = prm.get(b"scopes_supported") {
+                if let Some(sc_list) = prm.get("scopes_supported") {
                     prm_scopes = string_list(sc_list);
                 }
                 if issuer.len() > 0 {
@@ -1105,11 +1107,11 @@ pub fn discover_oauth(spec: &McpServerSpec, resource_metadata_hint: &[u8], scope
     }
     mut scope := "".to_string();
     if spec.oauth_scopes.len() > 0 {
-        scope = spec.oauth_scopes.join(b" ");
+        scope = spec.oauth_scopes.join(" ");
     } else if scope_hint.trim().len() > 0 {
         scope = scope_hint.trim().text();
     } else if prm_scopes.len() > 0 {
-        scope = prm_scopes.join(b" ");
+        scope = prm_scopes.join(" ");
     }
     OAuthDiscovery { authorization_url: auth_url, token_url: tok_url, registration_url: reg_url, resource, scope }
 }
@@ -1725,7 +1727,7 @@ impl McpServerConn {
                 parts.push(t.text());
             }
         }
-        truncate_text(parts.join(b"; ").bytes(), STDERR_TAIL_BYTES)
+        truncate_text(parts.join("; ").bytes(), STDERR_TAIL_BYTES)
     }
 
     // Why the server stopped answering: its exit status (waiting briefly for a closing process)
@@ -2432,7 +2434,7 @@ fn start_server(spec: &McpServerSpec, borg_home: &[u8]) -> McpError!McpServerCon
 
 // Appends one `tools/list` page; answers its `nextCursor` ("" on the last page).
 fn tools_page(result: &json::Value, tools: &mut ListedTool[]) -> McpError!string {
-    list := result.get(b"tools") ?? return failed(b"MCP tools/list response is missing tools");
+    list := result.get("tools") ?? return failed(b"MCP tools/list response is missing tools");
     items := list.as_array() ?? return failed(b"MCP tools/list response is missing tools");
     for t in items {
         name := get_str(t, b"name");
@@ -2440,12 +2442,12 @@ fn tools_page(result: &json::Value, tools: &mut ListedTool[]) -> McpError!string
             return failed(b"MCP tool is missing a nonempty name");
         }
         mut schema := jobj(json::Member[jm("type", jstr(b"object")), jm("properties", jobj(json::Member[]))]);
-        if let Some(s) = t.get(b"inputSchema") {
+        if let Some(s) = t.get("inputSchema") {
             schema = clone_value(s);
         }
         tools.push(ListedTool { name, description: get_str(t, b"description"), input_schema: schema });
     }
-    let Some(next) = result.get(b"nextCursor") else {
+    let Some(next) = result.get("nextCursor") else {
         return "".to_string();
     };
     if next.is_null() {
@@ -2559,10 +2561,10 @@ pub struct McpRuntime {
 // The text blocks of an `isError: true` result, joined by newlines.
 fn error_text(result: &json::Value) -> string {
     mut parts := string[];
-    if let Some(content) = result.get(b"content") {
+    if let Some(content) = result.get("content") {
         if let Some(blocks) = content.as_array() {
             for b in blocks {
-                if let Some(t) = b.get(b"text") {
+                if let Some(t) = b.get("text") {
                     if let Some(s) = t.as_str() {
                         parts.push(s.text());
                     }
@@ -2570,7 +2572,7 @@ fn error_text(result: &json::Value) -> string {
             }
         }
     }
-    parts.join(b"\n")
+    parts.join("\n")
 }
 
 // Moves `{type: "image", data, mimeType}` content blocks out of `result` into `images`.
@@ -2591,8 +2593,8 @@ fn lift_images(result: &json::Value, images: &mut McpImage[]) -> json::Value {
         }
         for b in blocks {
             if get_str(b, b"type") == "image" {
-                if let Some(data) = b.get(b"data") {
-                    if let Some(mime) = b.get(b"mimeType") {
+                if let Some(data) = b.get("data") {
+                    if let Some(mime) = b.get("mimeType") {
                         if data.as_str().is_some() && mime.as_str().is_some() {
                             images.push(McpImage { media_type: get_str(b, b"mimeType"), data_base64: get_str(b, b"data") });
                             continue;
@@ -2608,7 +2610,7 @@ fn lift_images(result: &json::Value, images: &mut McpImage[]) -> json::Value {
 }
 
 fn same_spec(a: &McpServerSpec, b: &McpServerSpec) -> bool {
-    (spec_key(a) == spec_key(b)) && (a.enabled == b.enabled) && (a.allowed_tools.join(b"\n") == b.allowed_tools.join(b"\n")) && (a.config_error == b.config_error)
+    (spec_key(a) == spec_key(b)) && (a.enabled == b.enabled) && (a.allowed_tools.join("\n") == b.allowed_tools.join("\n")) && (a.config_error == b.config_error)
 }
 
 impl Drop for McpServerConn {
@@ -2894,7 +2896,7 @@ impl McpRuntime {
         outcome := self.slots[server].conn.request("tools/call", params, REQUEST_TIMEOUT_MS, cancel);
         match outcome {
             result: json::Value => {
-                if let Some(flag) = result.get(b"isError") {
+                if let Some(flag) = result.get("isError") {
                     if flag.as_bool() ?? false {
                         text := error_text(&result);
                         return call_error(f"MCP tool `{wire}` failed: {truncate_text(text.bytes(), ERROR_TEXT_BYTES)}".bytes());

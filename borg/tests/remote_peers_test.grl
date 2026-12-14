@@ -478,9 +478,9 @@ impl World {
 }
 
 fn delivery_state(v: &json::Value) -> string? {
-    d := v.get(b"deliveries") ?? return None;
+    d := v.get("deliveries") ?? return None;
     first := d.at(0) ?? return None;
-    s := first.get(b"state") ?? return None;
+    s := first.get("state") ?? return None;
     text := s.as_str() ?? return None;
     return Some(text.bytes().text());
 }
@@ -493,9 +493,9 @@ fn state_of(a: &rt_peers::PeerManager, id: &string) -> string {
 // The last two characters of every listed instance id, in order.
 fn order(v: &json::Value) -> string {
     mut out := u8[];
-    arr := (v.get(b"instances") ?? return "".to_string()).as_array() ?? return "".to_string();
+    arr := (v.get("instances") ?? return "".to_string()).as_array() ?? return "".to_string();
     for i in arr {
-        id := (i.get(b"id") ?? return "".to_string()).as_str() ?? return "".to_string();
+        id := (i.get("id") ?? return "".to_string()).as_str() ?? return "".to_string();
         if out.len() > 0 {
             out.push(44);
         }
@@ -617,7 +617,7 @@ fn test_peers(t: &mut Tally) {
     check(t, order(&listing(&w.a, &al, b"{\"query\":\"/WORK\"}")) == "b3,a1,b1", "peers: query on working directory");
     check(t, order(&listing(&w.a, &al, b"{\"attached\":true}")) == "b3", "peers: attached filter lists only open windows");
     limited := listing(&w.a, &al, b"{\"limit\":1}");
-    check(t, (order(&limited) == "b3") && ((limited.get(b"truncated") ?? &json::Value::Null).as_bool() ?? false), "peers: limit truncates after ranking");
+    check(t, (order(&limited) == "b3") && ((limited.get("truncated") ?? &json::Value::Null).as_bool() ?? false), "peers: limit truncates after ranking");
     check(t, order(&listing(&w.a, &al, b"{\"live\":true,\"cwd\":\"/work\"}")) == "b3,a1,b1", "peers: live and cwd filters");
     match w.a.list_instances(&al, &json::parse(b"{\"bogus\":1}").expect("parse succeeds")) {
         e: rt_peers::PeerError => {
@@ -663,11 +663,11 @@ fn test_peers(t: &mut Tally) {
     }
     check(t, state_of(&w.a, &r1.msg_id) == "acknowledged", "peers: failed after admitted refused; acknowledged kept against a stale admitted ack");
     st := w.a.get_message_status(r1.msg_id.bytes(), true, 7, 3).expect("get_message_status succeeds");
-    msg := st.get(b"message") ?? &json::Value::Null;
-    page := (msg.get(b"text") ?? &json::Value::Null).as_str() ?? &"".to_string();
-    check(t, (page.bytes() == b"run") && ((msg.get(b"next_text_offset_chars") ?? &json::Value::Null).as_i64() ?? 0) == 10, "peers: get_message_status pages the body");
-    ev := ((st.get(b"deliveries") ?? &json::Value::Null).at(0) ?? &json::Value::Null).get(b"evidence") ?? &json::Value::Null;
-    check(t, ((ev.get(b"acknowledgment_recorded") ?? &json::Value::Null).as_bool() ?? false) && ((ev.get(b"durably_admitted") ?? &json::Value::Null).as_bool() ?? false), "peers: delivery evidence");
+    msg := st.get("message") ?? &json::Value::Null;
+    page := (msg.get("text") ?? &json::Value::Null).as_str() ?? &"".to_string();
+    check(t, (page.bytes() == b"run") && ((msg.get("next_text_offset_chars") ?? &json::Value::Null).as_i64() ?? 0) == 10, "peers: get_message_status pages the body");
+    ev := ((st.get("deliveries") ?? &json::Value::Null).at(0) ?? &json::Value::Null).get("evidence") ?? &json::Value::Null;
+    check(t, ((ev.get("acknowledgment_recorded") ?? &json::Value::Null).as_bool() ?? false) && ((ev.get("durably_admitted") ?? &json::Value::Null).as_bool() ?? false), "peers: delivery evidence");
 
     // In flight when the relay dies: B may have admitted it but A never sees the ack.
     now = w.now();
@@ -771,7 +771,7 @@ fn test_config(t: &mut Tally) {
     mut parsed: u64 = 0;
     for s in &schemas {
         v := json::parse(s.input_schema_json.bytes()) ?? json::Value::Null;
-        if let Some(p) = v.get(b"properties") {
+        if let Some(p) = v.get("properties") {
             parsed += p.len().min(1);
         }
     }

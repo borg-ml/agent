@@ -142,7 +142,7 @@ fn wait(proc: &ffi_sys::BorgProc) -> u64 {
         if st.state == ffi_sys::BORG_PROC_SIGNALED {
             return 128 + (st.code.wrap_u64() & 127);
         }
-        time::sleep_ms(20);
+        time::sleep_ms(20).ignore();
     }
 }
 
@@ -177,7 +177,8 @@ fn js(s: &[u8]) -> json::Value {
 }
 
 fn field_text(v: &json::Value, key: &[u8]) -> u8[] {
-    match v.get(key) {
+    k := key.to_str() ?? return u8[];
+    match v.get(k) {
         Some(f) => {
             match f.as_str() {
                 Some(s) => { return s.bytes().copy(); },
@@ -190,7 +191,8 @@ fn field_text(v: &json::Value, key: &[u8]) -> u8[] {
 }
 
 fn field_u64(v: &json::Value, key: &[u8]) -> u64 {
-    match v.get(key) {
+    k := key.to_str() ?? return 0;
+    match v.get(k) {
         Some(f) => {
             match f.as_i64() {
                 Some(n) => { return n.max(0).u64(); },
@@ -203,7 +205,8 @@ fn field_u64(v: &json::Value, key: &[u8]) -> u64 {
 }
 
 fn field_bool(v: &json::Value, key: &[u8]) -> bool {
-    match v.get(key) {
+    k := key.to_str() ?? return false;
+    match v.get(k) {
         Some(f) => { return f.as_bool() ?? false; },
         None => {}
     }
@@ -1057,7 +1060,7 @@ fn update(rest: &u8[][]) -> u64 {
         println("borg update: local daemon did not confirm the forced handoff");
         return 1;
     };
-    let Some(result) = reply.get(b"result") else {
+    let Some(result) = reply.get("result") else {
         reason := field_text(&reply, b"error").to_text_lossy();
         println(f"borg update: forced handoff failed ({reason}); the local daemon still upgrades when idle");
         return 1;
@@ -1087,7 +1090,7 @@ fn start_borgd(cfg: &[u8]) -> bool {
         if fs::exists(&device) && fs::exists(&host) && fs::exists(&psk) {
             return true;
         }
-        time::sleep_ms(10);
+        time::sleep_ms(10).ignore();
     }
     false
 }
@@ -1458,7 +1461,7 @@ fn main() -> u64 {
     cli := tui_app::parse_cli(&args);
     match cli.command {
         .Help => { help(); return 0; },
-        .Version => { println(f"borg {VERSION} (grail 0.5.1)"); return 0; },
+        .Version => { println(f"borg {VERSION} (grail 0.7.0)"); return 0; },
         .Error => {
             e := text(&cli.error);
             println(f"borg: {e} (see borg --help)");

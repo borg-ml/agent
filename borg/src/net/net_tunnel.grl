@@ -27,7 +27,6 @@ extern "C" lib "c" as "getsockname" fn c_getsockname(fd: i32, addr: CMutPtr, len
 extern "C" blocking lib "c" as "poll" fn c_poll(fds: CMutPtr, n: u64, timeout_ms: i32) -> i32;
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_write(fd: i32, buf: &[u8]) -> i64;
-extern "C" lib "c" as "fcntl" fn c_fcntl(fd: i32, cmd: i32, arg: i64) -> i32;
 extern "C" lib "c" as "close" fn c_close(fd: i32) -> i32;
 extern "C" lib "c" as "signal" fn c_signal(sig: i32, handler: u64) -> u64;
 extern "C" blocking lib "c" as "getaddrinfo" fn c_getaddrinfo(node: CPtr, service: CPtr, hints: CPtr, res: &mut ffi_tls::SizeOut) -> i32;
@@ -49,9 +48,6 @@ const SO_ERROR: i32 = 4;
 }
 const IPPROTO_TCP: i32 = 6;
 const TCP_NODELAY: i32 = 1;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const O_NONBLOCK: i64 = 2048;
 const AI_PASSIVE: u8 = 1;
 const SIGPIPE: i32 = 13;
 
@@ -322,7 +318,7 @@ fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
     mut out := SockAddr[];
     mut at := res.val;
     while (at != 0) && (out.len() < 16) {
-        ai := unsafe { at.ptr<u8>().to_vec(48) };
+        ai := unsafe { from_exposed<u8>(at).to_vec(48) };
         family := (ai[4].u64() | (ai[5].u64() << 8)).wrap_i32();
         alen := ai[16].u64() | (ai[17].u64() << 8);
         mut sa_ptr: u64 = 0;
@@ -332,7 +328,7 @@ fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
             next = next | (ai[40 + i].u64() << (i * 8));
         }
         if ((family == AF_INET) || (family == AF_INET6)) && (sa_ptr != 0) && (alen <= 28) {
-            out.push(SockAddr { family, bytes: unsafe { sa_ptr.ptr<u8>().to_vec(alen) } });
+            out.push(SockAddr { family, bytes: unsafe { from_exposed<u8>(sa_ptr).to_vec(alen) } });
         }
         at = next;
     }
@@ -346,12 +342,7 @@ fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
 }
 
 fn set_nonblocking(fd: i32) -> bool {
-    mut ok := false;
-    unsafe {
-        flags := c_fcntl(fd, F_GETFL, 0);
-        ok = (flags >= 0) && (c_fcntl(fd, F_SETFL, flags.i64() | O_NONBLOCK) == 0);
-    }
-    ok
+    (unsafe { ffi_sys::borg_ipc_set_nonblocking(fd.i64(), 1) }) == 0
 }
 
 // Raises local AF_UNIX socket buffers so large session snapshots drain in 1-2 rounds

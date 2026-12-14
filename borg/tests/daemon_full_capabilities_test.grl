@@ -661,7 +661,7 @@ fn spin_until(c: &mut Client, d: &mut rt_daemon::Daemon, turns: u64, ms: u64) ->
 }
 
 fn result_text(v: &json::Value) -> string {
-    if let Some(r) = v.get(b"result") {
+    if let Some(r) = v.get("result") {
         return json::to_text(r);
     }
     "".to_string()
@@ -2023,7 +2023,7 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
                     }
                 }
                 if !run.done {
-                    time::sleep_ms(10);
+                    time::sleep_ms(10).ignore();
                 }
             }
             check(t, run.done && run.outcome.ok && saw_live_before_done && contains(&live_buf, b"live_chunk_2"), "Code Mode EvalRun streams live stdout chunks before cell completes");
@@ -2255,7 +2255,7 @@ fn test_subagent_config_and_goal_controls(t: &mut Tally, mock: &str) {
     mut wsid := "".to_string();
     match json::parse(sp_out.bytes()) {
         sp_j: json::Value => {
-            if let Some(sv) = sp_j.get(b"session_id") {
+            if let Some(sv) = sp_j.get("session_id") {
                 if let Some(ss) = sv.as_str() {
                     wsid = ss.to_string();
                 }
@@ -2274,8 +2274,8 @@ fn test_subagent_config_and_goal_controls(t: &mut Tally, mock: &str) {
     ]);
     so_rep := json::to_text(&rpc_call(&mut rpc, &mut c, &mut d, 955, "settings.set", so_params));
     check(t, contains(so_rep.bytes(), b"\"effort\":\"low\""), f"session_only settings.set updates subagent effort ({so_rep})");
-    root_eff := match d.settings_json(Some(si)).get(b"effort") { Some(v) => v.as_str() ?? "", None => "" };
-    glob_eff := match d.settings_json(None).get(b"effort") { Some(v) => v.as_str() ?? "", None => "" };
+    root_eff := match d.settings_json(Some(si)).get("effort") { Some(v) => v.as_str() ?? "", None => "" };
+    glob_eff := match d.settings_json(None).get("effort") { Some(v) => v.as_str() ?? "", None => "" };
     check(t, (root_eff != "low") && (glob_eff != "low"), f"session_only settings.set leaves root ({root_eff}) and global ({glob_eff}) default effort unchanged");
 
     // followup_task with effort override reconfigures subagent before waking.

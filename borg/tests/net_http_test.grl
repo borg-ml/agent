@@ -24,7 +24,8 @@ fn http_err(r: net_http::HttpError!(), want: net_http::HttpError) -> bool {
         e: net_http::HttpError => {
             return e == want;
         },
-        _ => {
+        ok: () => {
+            _ := ok;
             return false;
         }
     }
@@ -35,7 +36,8 @@ fn ws_err(r: net_http::WsError!(), want: net_http::WsError) -> bool {
         e: net_http::WsError => {
             return e == want;
         },
-        _ => {
+        ok: () => {
+            _ := ok;
             return false;
         }
     }
@@ -44,9 +46,11 @@ fn ws_err(r: net_http::WsError!(), want: net_http::WsError) -> bool {
 fn http_failed<T>(r: net_http::HttpError!T) -> bool {
     match r {
         e: net_http::HttpError => {
+            _ := e;
             return true;
         },
-        _ => {
+        v: T => {
+            _ := v;
             return false;
         }
     }
@@ -55,9 +59,11 @@ fn http_failed<T>(r: net_http::HttpError!T) -> bool {
 fn ws_failed<T>(r: net_http::WsError!T) -> bool {
     match r {
         e: net_http::WsError => {
+            _ := e;
             return true;
         },
-        _ => {
+        v: T => {
+            _ := v;
             return false;
         }
     }

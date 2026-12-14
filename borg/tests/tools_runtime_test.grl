@@ -44,11 +44,13 @@ fn scratch() -> string {
 }
 
 fn reply_get<a>(r: &a tool_builtins::BuiltinReply, key: &[u8]) -> (&a json::Value)? {
-    r.result.get(key)
+    k := key.to_str() ?? return None;
+    r.result.get(k)
 }
 
 fn str_of(r: &tool_builtins::BuiltinReply, key: &[u8]) -> string {
-    if let Some(v) = r.result.get(key) {
+    k := key.to_str() ?? return "".to_string();
+    if let Some(v) = r.result.get(k) {
         if let Some(s) = v.as_str() {
             return s.text();
         }
@@ -57,7 +59,8 @@ fn str_of(r: &tool_builtins::BuiltinReply, key: &[u8]) -> string {
 }
 
 fn int_of(r: &tool_builtins::BuiltinReply, key: &[u8]) -> i64 {
-    if let Some(v) = r.result.get(key) {
+    k := key.to_str() ?? return -999;
+    if let Some(v) = r.result.get(k) {
         if let Some(n) = v.as_i64() {
             return n;
         }
@@ -66,7 +69,8 @@ fn int_of(r: &tool_builtins::BuiltinReply, key: &[u8]) -> i64 {
 }
 
 fn bool_of(r: &tool_builtins::BuiltinReply, key: &[u8]) -> bool {
-    if let Some(v) = r.result.get(key) {
+    k := key.to_str() ?? return false;
+    if let Some(v) = r.result.get(k) {
         return v.as_bool() ?? false;
     }
     false
@@ -266,9 +270,9 @@ fn list_search_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &strin
     fs::write(f"{ws}/sub/two.txt".bytes(), b"needle again\nnope\nneedle third\n").expect("write succeeds");
     l1 := tool_builtins::dispatch_builtin(ctx, b"list_files", b"{\"path\":\".\"}");
     mut names := string[];
-    if let Some(v) = l1.result.get(b"entries") {
+    if let Some(v) = l1.result.get("entries") {
         for e in v.as_array() ?? &json::Value[] {
-            if let Some(p) = e.get(b"path") {
+            if let Some(p) = e.get("path") {
                 names.push((p.as_str() ?? &"".to_string()).text());
             }
         }
@@ -308,7 +312,7 @@ fn list_search_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &strin
     text := json::to_text(&s1.result);
     check(t, s1.ok && !contains(text.bytes(), b".git"), "search_files skips .git");
     mut count: u64 = 0;
-    if let Some(v) = s1.result.get(b"matches") {
+    if let Some(v) = s1.result.get("matches") {
         count = v.len();
     }
     check(t, count == 3, "search_files finds every literal match");
@@ -323,7 +327,7 @@ fn list_search_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &strin
         b"{\"pattern\":\"needle (again|third)\",\"path\":\"sub\"}"
     );
     mut c2: u64 = 0;
-    if let Some(v) = s2.result.get(b"matches") {
+    if let Some(v) = s2.result.get("matches") {
         c2 = v.len();
     }
     check(t, s2.ok && (c2 == 2), "search_files pattern search");
@@ -496,7 +500,7 @@ fn codemode_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) 
         + "try:\n    borg.mcp('x')\n    unhandled = False\nexcept BorgError:\n    unhandled = True\n"
         + "borg.checkpoint('k', {'n': 7})\n"
         + "[first, borg.read('cm/a.txt')['text'], listed, shown, both[0]['text'], both[1]['stdout'], found, denied, unhandled, borg.restore('k')]";
-    b1 := w.eval(ctx, code.bytes(), 30000);
+    b1 := w.eval(ctx, &code, 30000);
     check(t, b1.ok, f"host-call cell runs: {b1.error}");
     want := "[\"hello world\",\"hello grail\",[\"cm/a.txt\"],\"hello grail\",\"hello grail\",\"batched\\n\",[1],true,true,{\"n\":7}]";
     check(
@@ -576,7 +580,7 @@ fn codemode_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) 
     // Commands on the live worker.
     match w.command(b"stats", json::Member[], 5000) {
         m: json::Value => {
-            pid_ok := (m.get(b"pid") ?? &json::Value::Null).as_i64() ?? 0;
+            pid_ok := (m.get("pid") ?? &json::Value::Null).as_i64() ?? 0;
             check(t, pid_ok.u64() == w.pid, "stats answers with the worker pid");
         },
         e: tool_builtins::ToolError => {
@@ -608,12 +612,12 @@ fn schema_tool(name: &str, desc: &str, schema: &str) -> rt_context::ToolSchema {
 fn runtime_exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
     tool := tool_codemode::runtime_exec_tool();
     schema := json::parse(tool.input_schema_json.bytes()) ?? json::Value::Null;
-    props := schema.get(b"properties") ?? &json::Value::Null;
+    props := schema.get("properties") ?? &json::Value::Null;
     check(
         t,
-        (tool.name == "runtime_exec") && props.get(b"code").is_some() && props.get(b"action").is_some()
-            && props.get(b"blocking").is_some() && props.get(b"async").is_some()
-            && props.get(b"say").is_some() && props.get(b"runtime").is_some(),
+        (tool.name == "runtime_exec") && props.get("code").is_some() && props.get("action").is_some()
+            && props.get("blocking").is_some() && props.get("async").is_some()
+            && props.get("say").is_some() && props.get("runtime").is_some(),
         f"runtime_exec schema carries code/runtime/action/blocking/async/say: {tool.input_schema_json}"
     );
     a1 := tool_codemode::parse_runtime_exec(&(json::parse(b"{\"code\":\"1\",\"blocking\":true,\"async\":true}") ?? json::Value::Null));
