@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- `borg __agent-mcp` now multiplexes stdin and in-flight `agent_mcp.call`
+  sockets non-blockingly and handles `notifications/cancelled` immediately by
+  closing the cancelled RPC socket (so `borgd` drops the wait and frees its
+  worker), preventing a single timed-out or long-running MCP tool call from
+  wedging subsequent `runtime_exec` or `send_user_message` calls. Foreground
+  `wait_agent`, `await_watchers`, and blocking `exec` waits under ACP sessions
+  also cap each wait window at 150 s so they return cleanly before Antigravity's
+  180 s MCP tool-call deadline.
+
 ## 0.26.2 (2026-12-14)
 
 - `borg __agent-mcp` no longer cuts off long-running `runtime_exec`,

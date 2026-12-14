@@ -875,6 +875,91 @@ class AcpSteerTest(LiveCase):
                     chunks_after.append(upd["content"].get("text", ""))
         self.assertNotIn(omitted.strip(), "".join(chunks_after), "agent did not repeat the canceled step")
 
+    def test_agent_mcp_nonblocking_and_cancel(self):
+        """`borg __agent-mcp` must not block subsequent calls or ignore notifications/cancelled."""
+        import threading
+
+        sock_path = str(self.root / "mock-mcp.sock")
+        call1_eof = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(8)
+
+        def handle(conn):
+            try:
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                req = json.loads(buf.split(b"\n", 1)[0])
+                if req["method"] == "agent_mcp.tools":
+                    reply = {"id": req["id"], "result": {"tools": [
+                        {"name": "runtime_exec", "description": "run", "inputSchema": {"type": "object"}},
+                        {"name": "send_user_message", "description": "say", "inputSchema": {"type": "object"}},
+                    ]}}
+                    conn.sendall((json.dumps(reply) + "\n").encode())
+                    return
+                if req["params"]["name"] == "runtime_exec":
+                    conn.settimeout(5.0)
+                    if conn.recv(16) == b"":
+                        call1_eof.set()
+                    return
+                reply = {"id": req["id"], "result": {"content": "sent ok", "is_error": False}}
+                conn.sendall((json.dumps(reply) + "\n").encode())
+            finally:
+                conn.close()
+
+        def accept_loop():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                    threading.Thread(target=handle, args=(c,), daemon=True).start()
+                except OSError:
+                    break
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        env = os.environ.copy()
+        env["BORG_AGENT_MCP_SOCKET"] = sock_path
+        env["BORG_AGENT_MCP_SESSION"] = "sess-cancel"
+        proc = subprocess.Popen(
+            [str(BIN_DIR / "borg"), "__agent-mcp"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+        try:
+            def send(obj):
+                proc.stdin.write((json.dumps(obj) + "\n").encode())
+                proc.stdin.flush()
+
+            send({"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {}})
+            self.assertIn("result", json.loads(proc.stdout.readline()))
+
+            send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": "runtime_exec", "arguments": {"code": "wait"}}})
+            time.sleep(0.05)
+
+            t0 = time.monotonic()
+            send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": {"name": "send_user_message", "arguments": {"message": "hi"}}})
+            r2 = json.loads(proc.stdout.readline())
+            self.assertEqual(r2["id"], 2)
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+            send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+            self.assertTrue(call1_eof.wait(1.0), "cancelled MCP call must close its borgd RPC socket")
+
+            send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": "send_user_message", "arguments": {"message": "after"}}})
+            r3 = json.loads(proc.stdout.readline())
+            self.assertEqual(r3["id"], 3)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+            srv.close()
+
 
 class CaptureDeliveryTest(LiveCase):
     """3: the compiled borg-capture against the live borgd.sock: dry run, delivery, dedup, cancel."""

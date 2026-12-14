@@ -19,8 +19,6 @@ use prov_acp;
 use prov_types;
 use borg_update;
 
-extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
-
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
 
@@ -312,6 +310,94 @@ fn fetch_mcp_tools(sock: &[u8], session_id: &[u8]) -> prov_acp::McpTool[] {
     out
 }
 
+struct PendingMcpCall {
+    call: prov_acp::HostCall,
+    req_key: string,
+    sock: net_tunnel::TcpStream,
+    tx: u8[],
+    tx_off: u64,
+    rx: u8[],
+    deadline_ms: u64
+}
+
+fn start_mcp_call(sock_path: &[u8], sid: &[u8], call: &prov_acp::HostCall) -> (net_tunnel::TcpStream, u8[], u64, u64)? {
+    params := json::Value::Object(json::Member[
+        jm("session_id", js(sid)),
+        jm("name", js(call.name.bytes())),
+        jm("arguments", prov_types::json_clone(&call.arguments))
+    ]);
+    sock := tui_app::cstring(sock_path);
+    mut fd := ffi_sys::FdOut { val: -1 };
+    rc := unsafe { ffi_sys::borg_ipc_connect(sock.cstr(), &mut fd) };
+    if (rc != 0) || (fd.val < 0) {
+        return None;
+    }
+    _ := unsafe { ffi_sys::borg_ipc_set_nonblocking(fd.val, 1) };
+    mut s := net_tunnel::TcpStream { fd: fd.val.wrap_i32() };
+    mut line := json::to_text(&json::Value::Object(json::Member[
+        jm("id", json::Value::Int(1)),
+        jm("method", js(b"agent_mcp.call")),
+        jm("params", params)
+    ])).bytes().copy();
+    line.push(b'\n');
+    mut off: u64 = 0;
+    while off < line.len() {
+        r := s.write(&line[off..]);
+        if r.st == .Ok {
+            off += r.n;
+        } else if r.st == .WantWrite {
+            break;
+        } else {
+            s.close();
+            return None;
+        }
+    }
+    now := unsafe { ffi_sys::borg_mono_ms() };
+    rpc_timeout_ms := prov_acp::call_rpc_timeout_ms(call.name.bytes(), &call.arguments);
+    Some((s, line, off, now + rpc_timeout_ms))
+}
+
+fn emit_mcp_rpc_reply(srv: &prov_acp::McpServer, call: &prov_acp::HostCall, raw: &[u8]) -> bool {
+    mut out_text := "".to_string();
+    mut is_err := true;
+    mut out_images := json::Value[];
+    match json::parse(raw) {
+        reply: json::Value => {
+            if let Some(res) = reply.get("result") {
+                out_text = prov_types::text_of(res, "content");
+                is_err = field_bool(res, "is_error");
+                if let Some(arr_v) = res.get("images") {
+                    if let Some(arr) = arr_v.as_array() {
+                        for im in arr {
+                            out_images.push(prov_types::json_clone(im));
+                        }
+                    }
+                }
+            } else if let Some(err) = reply.get("error") {
+                out_text = match err.as_str() {
+                    Some(s) => s.bytes().text(),
+                    None => json::to_text(err)
+                };
+            } else {
+                out_text = "borgd returned an empty reply".to_string();
+            }
+        },
+        e: json::Error => {
+            _ := e;
+            out_text = "borgd returned invalid JSON for agent_mcp.call".to_string();
+        }
+    }
+    reply_line := srv.tool_result_with_images(call, out_text.bytes(), &out_images, is_err);
+    write_stdout_line(reply_line.bytes())
+}
+
+fn close_pending_calls(pending: &mut PendingMcpCall[]) {
+    for i in pending.len() {
+        pending[i].sock.close();
+    }
+    pending.clear();
+}
+
 fn agent_mcp() -> u64 {
     sock := match process::var("BORG_AGENT_MCP_SOCKET") {
         Some(v) => if v.len() > 0 { v } else { tui_app::borgd_socket() },
@@ -320,75 +406,164 @@ fn agent_mcp() -> u64 {
     sid := process::var("BORG_AGENT_MCP_SESSION") ?? u8[];
     tools := fetch_mcp_tools(&sock, &sid);
     mut srv := prov_acp::McpServer::new("borg_agent", VERSION.bytes(), tools);
+    _ := unsafe { ffi_sys::borg_ipc_set_nonblocking(0, 1) };
+    stdin_s := net_tunnel::TcpStream { fd: 0 };
+    mut pending := PendingMcpCall[];
     mut buf := u8[];
     mut chunk := u8[0; 16384];
+    mut rx_chunk := u8[0; 65536];
+    mut stdin_eof := false;
     loop {
-        n := unsafe { c_read(0, &mut chunk) };
-        if n <= 0 {
+        mut fds := i32[];
+        mut events := u64[];
+        if !stdin_eof {
+            fds.push(0);
+            events.push(net_tunnel::POLLIN);
+        }
+        for i in pending.len() {
+            fds.push(pending[i].sock.fd);
+            mut ev := net_tunnel::POLLIN;
+            if pending[i].tx_off < pending[i].tx.len() {
+                ev = ev | net_tunnel::POLLOUT;
+            }
+            events.push(ev);
+        }
+        if fds.len() == 0 {
             break;
         }
-        buf.append(&chunk[0..n.u64()]);
-        loop {
-            let Some(nl) = buf.find("\n") else {
-                break;
-            };
-            mut line := buf[0..nl].copy();
-            if (line.len() > 0) && (line[line.len() - 1] == b'\r') {
-                line.pop();
+        revents := net_tunnel::poll_fds(&fds, &events, 200);
+        if !stdin_eof && (revents[0] != 0) {
+            loop {
+                r := stdin_s.read(&mut chunk);
+                if r.st == .Ok {
+                    buf.append(&chunk[0..r.n]);
+                } else if r.st == .WantRead {
+                    break;
+                } else {
+                    stdin_eof = true;
+                    break;
+                }
             }
-            buf = buf[nl + 1..buf.len()].copy();
-            if line.trim().len() == 0 {
+            loop {
+                let Some(nl) = buf.find("\n") else {
+                    break;
+                };
+                mut line := buf[0..nl].copy();
+                if (line.len() > 0) && (line[line.len() - 1] == b'\r') {
+                    line.pop();
+                }
+                buf = buf[nl + 1..buf.len()].copy();
+                if line.trim().len() == 0 {
+                    continue;
+                }
+                match srv.handle(&line) {
+                    .Reply(r) => {
+                        if !write_stdout_line(r.bytes()) {
+                            close_pending_calls(&mut pending);
+                            return 0;
+                        }
+                    },
+                    .Call(call) => {
+                        match start_mcp_call(&sock, &sid, &call) {
+                            Some(started) => {
+                                (s, tx, tx_off, deadline_ms) := started;
+                                req_key := json::to_text(&call.request_id);
+                                pending.push(PendingMcpCall {
+                                    call,
+                                    req_key,
+                                    sock: s,
+                                    tx,
+                                    tx_off,
+                                    rx: u8[],
+                                    deadline_ms
+                                });
+                            },
+                            None => {
+                                empty_imgs := json::Value[];
+                                reply_line := srv.tool_result_with_images(&call, b"borgd did not answer agent_mcp.call", &empty_imgs, true);
+                                if !write_stdout_line(reply_line.bytes()) {
+                                    close_pending_calls(&mut pending);
+                                    return 0;
+                                }
+                            }
+                        }
+                    },
+                    .Cancel(req_id) => {
+                        key := json::to_text(&req_id);
+                        mut j: u64 = 0;
+                        while j < pending.len() {
+                            if pending[j].req_key == key {
+                                mut cancelled := pending.remove(j);
+                                cancelled.sock.close();
+                            } else {
+                                j += 1;
+                            }
+                        }
+                    },
+                    .Ignore => {}
+                }
+            }
+            if stdin_eof {
+                close_pending_calls(&mut pending);
+                break;
+            }
+        }
+        now := unsafe { ffi_sys::borg_mono_ms() };
+        mut k: u64 = 0;
+        while k < pending.len() {
+            mut failed := false;
+            mut done := false;
+            while pending[k].tx_off < pending[k].tx.len() {
+                off := pending[k].tx_off;
+                w := pending[k].sock.write(&pending[k].tx[off..]);
+                if w.st == .Ok {
+                    pending[k].tx_off += w.n;
+                } else if w.st == .WantWrite {
+                    break;
+                } else {
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed {
+                loop {
+                    r := pending[k].sock.read(&mut rx_chunk);
+                    if r.st == .Ok {
+                        pending[k].rx.append(&rx_chunk[0..r.n]);
+                        if pending[k].rx.find("\n").is_some() {
+                            done = true;
+                            break;
+                        }
+                    } else if r.st == .WantRead {
+                        break;
+                    } else {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if done {
+                mut p := pending.remove(k);
+                p.sock.close();
+                end := p.rx.find("\n") ?? p.rx.len();
+                if !emit_mcp_rpc_reply(&srv, &p.call, &p.rx[0..end]) {
+                    close_pending_calls(&mut pending);
+                    return 0;
+                }
                 continue;
             }
-            match srv.handle(&line) {
-                .Reply(r) => {
-                    if !write_stdout_line(r.bytes()) {
-                        return 0;
-                    }
-                },
-                .Call(call) => {
-                    params := json::Value::Object(json::Member[
-                        jm("session_id", js(&sid)),
-                        jm("name", js(call.name.bytes())),
-                        jm("arguments", prov_types::json_clone(&call.arguments))
-                    ]);
-                    mut out_text := "".to_string();
-                    mut is_err := true;
-                    mut out_images := json::Value[];
-                    rpc_timeout_ms := prov_acp::call_rpc_timeout_ms(call.name.bytes(), &call.arguments);
-                    match local_rpc_at(&sock, "agent_mcp.call", params, rpc_timeout_ms) {
-                        Some(reply) => {
-                            if let Some(res) = reply.get("result") {
-                                out_text = prov_types::text_of(res, "content");
-                                is_err = field_bool(res, "is_error");
-                                if let Some(arr_v) = res.get("images") {
-                                    if let Some(arr) = arr_v.as_array() {
-                                        for im in arr {
-                                            out_images.push(prov_types::json_clone(im));
-                                        }
-                                    }
-                                }
-                            } else if let Some(err) = reply.get("error") {
-                                out_text = match err.as_str() {
-                                    Some(s) => s.bytes().text(),
-                                    None => json::to_text(err)
-                                };
-                            } else {
-                                out_text = "borgd returned an empty reply".to_string();
-                            }
-                        },
-                        None => {
-                            out_text = "borgd did not answer agent_mcp.call".to_string();
-                        }
-                    }
-                    reply_line := srv.tool_result_with_images(&call, out_text.bytes(), &out_images, is_err);
-                    if !write_stdout_line(reply_line.bytes()) {
-                        return 0;
-                    }
-                },
-                .Cancel(_) => {},
-                .Ignore => {}
+            if failed || (now > pending[k].deadline_ms) {
+                mut p := pending.remove(k);
+                p.sock.close();
+                empty_imgs := json::Value[];
+                reply_line := srv.tool_result_with_images(&p.call, b"borgd did not answer agent_mcp.call", &empty_imgs, true);
+                if !write_stdout_line(reply_line.bytes()) {
+                    close_pending_calls(&mut pending);
+                    return 0;
+                }
+                continue;
             }
+            k += 1;
         }
     }
     0

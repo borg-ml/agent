@@ -11052,6 +11052,10 @@ impl Daemon {
             }
             wait.foreground = !backgrounded;
             wait.limit_note = f"timeout_ms {limit}";
+            if wait.foreground && (self.is_acp(si) || (self.sessions[si].turn.phase == Phase::Acp)) && (limit > 150000) {
+                limit = 150000;
+                wait.limit_note = "the 150 s MCP wait window; call await_watchers again to keep waiting".to_string();
+            }
             if limit > room {
                 limit = room;
                 wait.limit_note = f"the cell's remaining timeout minus 5 s, {room} ms";
@@ -11085,6 +11089,10 @@ impl Daemon {
             wait.foreground = !backgrounded;
             wait.watch_ids = active_keys;
             wait.limit_note = f"timeout_ms {limit}";
+            if wait.foreground && (self.is_acp(si) || (self.sessions[si].turn.phase == Phase::Acp)) && (limit > 150000) {
+                limit = 150000;
+                wait.limit_note = "the 150 s MCP wait window; subagents keep running — call wait_agent again to keep waiting".to_string();
+            }
             if limit > room {
                 limit = room;
                 wait.limit_note = f"the cell's remaining timeout minus 5 s, {room} ms";
@@ -11142,6 +11150,10 @@ impl Daemon {
             wait.limit_note = f"the cell's remaining timeout minus 5 s, {room} ms; give runtime_exec a larger timeout_ms to wait longer";
         }
         wait.foreground = blocking && !backgrounded;
+        if wait.foreground && (self.is_acp(si) || (self.sessions[si].turn.phase == Phase::Acp)) && (limit > 150000) {
+            limit = 150000;
+            wait.limit_note = "the 150 s MCP wait window (command moves to background; use await_watchers to keep waiting)".to_string();
+        }
         wait.deadline_ms = now + limit;
         wait.shell.push(BgShell {
             id: "".to_string(),
