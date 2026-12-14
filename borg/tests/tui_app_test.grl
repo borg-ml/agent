@@ -2835,12 +2835,12 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     check(st, "image read renders as Viewed without :1 or line count", find_row(&iv, "Viewed").is_some() && find_row(&iv, ".work/taa_harness/zoom.png").is_some() && find_row(&iv, "zoom.png:1").is_none() && find_row(&iv, "1 line").is_none());
 }
 
-fn encode_cached_user_block(text: &[u8]) -> u8[] {
+fn encode_cached_notice_block(code: &[u8], text: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
     r := borg_proto::RenderBlockBuilder { s };
     n := r.init_system_notice(&mut b) ?? panic("sn");
-    n.set_code(&mut b, "user_prompt") ?? panic("code");
+    n.set_code(&mut b, code) ?? panic("code");
     n.set_text(&mut b, text) ?? panic("text");
     mut out := b.bytes().copy();
     words := ((out.len() - 8) / 8).u32();
@@ -2850,6 +2850,10 @@ fn encode_cached_user_block(text: &[u8]) -> u8[] {
     out[6] = ((words >> 16) & 255).u8();
     out[7] = ((words >> 24) & 255).u8();
     return out;
+}
+
+fn encode_cached_user_block(text: &[u8]) -> u8[] {
+    encode_cached_notice_block("user_prompt", text)
 }
 
 fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
@@ -4009,13 +4013,49 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     check(st, "/goal in subagent view creates local goal card on subagent", (a.model.items.len() > 0) && (a.model.items[a.model.items.len() - 1].kind == .Goal) && (a.model.items[a.model.items.len() - 1].text == "finish subagent task"));
     check(st, "/goal in subagent view enqueues ControlGoal command", (a.outbox.len() > 0) && (a.outbox[a.outbox.len() - 1].kind == borg_proto::Kind::ControlGoal.u32()));
 
-    // 5. A working subagent's status row keeps the agents pill (the team menu) at a half-screen width.
+    // 5. A working subagent's status row keeps both the agents pill and clickable goal pill at 88 columns.
     a.model.team[1].state = tui_widgets::TURN_RUNNING;
     a.now_ms = 1000;
     a.set_turn(a.turn_id, tui_widgets::TURN_RUNNING);
     a.resize(88, 32);
     frame(&mut a, 754000);
     check(st, "the agents pill stays on a subagent's status row at 88 columns", pill(&a, .Agents).is_some());
+    gp_opt := pill(&a, .Goal);
+    check(st, "the goal pill stays visible on a subagent's status row at 88 columns", gp_opt.is_some());
+    if let Some(gp) = gp_opt {
+        a.outbox.clear();
+        click(&mut a, gp.x + 1, gp.y.u64());
+        check(st, "clicking subagent goal pill pauses subagent goal", (a.outbox.len() > 0) && (goal_action(&a) == borg_proto::GOAL_ACTION_PAUSE) && tui_widgets::status_input(&a.model, &a.state).goal_status.starts_with("▮▮ paused /goal"));
+    }
+
+    // 6. Hydrating a subagent snapshot with >INITIAL_HISTORY_BLOCKS preserves both a goal.get-hydrated
+    //    Goal item and an older open Goal notice without resurrecting a cleared older goal.
+    msg_bytes := encode_cached_user_block("step output");
+    goal_bytes := encode_cached_notice_block("goal", "Goal active: old spawned subagent goal");
+    cleared_bytes := encode_cached_notice_block("goal", "Goal cleared: old spawned subagent goal");
+    mut blocks_a := tui_app::CachedBlock[];
+    for bi in 65 {
+        blocks_a.push(tui_app::CachedBlock { block_id: bi + 1, bytes: msg_bytes.copy(), created_ms: 1000 + bi });
+    }
+    a.hydrate_cached_blocks(blocks_a);
+    check(st, "hydrate preserves prior open goal.get item when snapshot tail has >60 blocks", tui_widgets::status_input(&a.model, &a.state).goal_status.starts_with("▮▮ paused /goal") && (tui_widgets::status_input(&a.model, &a.state).goal_objective == "finish subagent task"));
+    a.model.items.clear();
+    mut blocks_b := tui_app::CachedBlock[];
+    blocks_b.push(tui_app::CachedBlock { block_id: 1, bytes: goal_bytes.copy(), created_ms: 1000 });
+    for bi in 65 {
+        blocks_b.push(tui_app::CachedBlock { block_id: bi + 2, bytes: msg_bytes.copy(), created_ms: 1002 + bi });
+    }
+    a.hydrate_cached_blocks(blocks_b);
+    check(st, "hydrate recovers older open goal notice parked above the 60-block tail", tui_widgets::status_input(&a.model, &a.state).goal_status.starts_with("▶ active /goal") && (tui_widgets::status_input(&a.model, &a.state).goal_objective == "old spawned subagent goal"));
+    a.model.items.clear();
+    mut blocks_c := tui_app::CachedBlock[];
+    blocks_c.push(tui_app::CachedBlock { block_id: 1, bytes: goal_bytes.copy(), created_ms: 1000 });
+    blocks_c.push(tui_app::CachedBlock { block_id: 2, bytes: cleared_bytes.copy(), created_ms: 1001 });
+    for bi in 65 {
+        blocks_c.push(tui_app::CachedBlock { block_id: bi + 3, bytes: msg_bytes.copy(), created_ms: 1002 + bi });
+    }
+    a.hydrate_cached_blocks(blocks_c);
+    check(st, "hydrate does not resurrect a cleared older goal", tui_widgets::status_input(&a.model, &a.state).goal_status.len() == 0);
 }
 
 fn compaction_start_end_and_resume_regressions(st: &mut Stats) {

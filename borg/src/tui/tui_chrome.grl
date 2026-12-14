@@ -2735,7 +2735,9 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
             g.append(&input.goal_status);
             g.append(" /goal");
         }
-        segs.push(value_seg(input, .Goal, &g, tui_term::TODO_ORANGE, 300));
+        // An active/paused goal pill is both a live run-mode indicator and the pause/resume/clear
+        // mouse control, so it outlasts informational pills on crowded subagent status rows.
+        segs.push(value_seg(input, .Goal, &g, tui_term::TODO_ORANGE, 910));
     }
     if input.model.len() > 0 {
         segs.push(value_seg(input, .Model, &input.model, tui_term::GRAY, 900));

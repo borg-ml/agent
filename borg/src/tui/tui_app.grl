@@ -9457,6 +9457,10 @@ impl AppController {
         } else if t == ffi_client::BorgEventType::SnapshotApplied.u32() {
             if (ev.session_id == self.session_id) && (self.client != 0) {
                 self.hydrate(self.client);
+                if (self.session_id.len() == 16) && !self.rpc_pending("goal.get") {
+                    params := self.session_params();
+                    self.call_rpc("goal.get", &params);
+                }
             }
         } else if t == ffi_client::BorgEventType::ApprovalRequested.u32() {
             self.apply_approval(ev);
@@ -10116,23 +10120,27 @@ impl AppController {
         self.hydrate_cached_blocks(all)
     }
 
-    fn cached_block_prompt(bytes: &[u8]) -> u8[]? {
-        m := borg_proto::Message::parse(bytes) ?? return None;
+    fn cached_block_older_notice(bytes: &[u8], block_id: u64, created_ms: u64) -> (u8[]?, tui_widgets::Item?) {
+        m := borg_proto::Message::parse(bytes) ?? return (None, None);
         rb := borg_proto::RenderBlock { s: m.root() };
         if rb.which() != borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
-            return None;
+            return (None, None);
         }
-        m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return None;
+        m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return (None, None);
         {
             n := rb.system_notice();
             if n.code_bytes() == "user_prompt" {
                 t := n.text_bytes();
                 if t.len() != 0 {
-                    return Some(t.copy());
+                    return (Some(t.copy()), None);
                 }
+            } else if n.code_bytes() == "goal" {
+                mut g := goal_item(block_id, n.text_bytes());
+                g.at_ms = created_ms;
+                return (None, Some(g));
             }
         }
-        None
+        (None, None)
     }
 
     fn decode_cached_item(bytes: &[u8], block_id: u64, wnow: u64) -> tui_widgets::Item? {
@@ -10151,6 +10159,7 @@ impl AppController {
         split := if total > keep { total - keep } else { 0 };
         self.older_blocks.clear();
         mut older_prompts := u8[][];
+        mut older_goal: tui_widgets::Item? = None;
         mut latest_committed_ms: u64 = 0;
         // Snapshot prior items so re-hydrating preserves user expand states, fallback timestamps,
         // and any local optimistic items while rebuilding `items` strictly in `block_id` order.
@@ -10162,8 +10171,12 @@ impl AppController {
                 latest_committed_ms = cb.created_ms;
             }
             if i < split {
-                if let Some(p) = AppController::cached_block_prompt(&cb.bytes) {
+                (op, og) := AppController::cached_block_older_notice(&cb.bytes, cb.block_id, cb.created_ms);
+                if let Some(p) = op {
                     older_prompts.push(p);
+                }
+                if let Some(g) = og {
+                    older_goal = Some(g);
                 }
                 self.older_blocks.push(cb);
             } else {
@@ -10192,7 +10205,12 @@ impl AppController {
         // commits), and never resurrect a stale orphan below newer committed messages on reconnect.
         // `latest_committed_ms` was computed above before moving `bs[0..split]`.
         inflight := self.has_inflight_user_prompt();
+        mut prior_open_goal: tui_widgets::Item? = None;
         for old in prior {
+            if (old.kind == .Goal) && (old.status != tui_render::GOAL_COMPLETE) && (old.status != tui_render::GOAL_CLEARED) {
+                prior_open_goal = Some(old);
+                continue;
+            }
             if (old.block_id == 0) && (old.kind == .User) {
                 mut matched := false;
                 for cur in &self.model.items {
@@ -10211,6 +10229,23 @@ impl AppController {
                 }
                 if !matched && (inflight || (latest_committed_ms == 0) || (old.at_ms >= latest_committed_ms)) {
                     self.model.items.push(old);
+                }
+            }
+        }
+        // Keep an open session goal visible when the goal notice sits above the recent tail window
+        // (or was hydrated by `goal.get` right before `SnapshotApplied` ran `hydrate`).
+        if self.latest_goal_index().is_none() {
+            match prior_open_goal {
+                Some(pg) => { self.model.items.push(pg); },
+                None => {
+                    match older_goal {
+                        Some(og) => {
+                            if (og.status != tui_render::GOAL_COMPLETE) && (og.status != tui_render::GOAL_CLEARED) {
+                                self.model.items.push(og);
+                            }
+                        },
+                        None => {}
+                    }
                 }
             }
         }

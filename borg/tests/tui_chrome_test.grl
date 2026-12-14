@@ -560,6 +560,15 @@ fn status(st: &mut Stats) {
     check(st, "focused subagent status bar shows to <name>, director, and ← director pill",
         stxt.find("to explorer").is_some() && stxt.find("director lead").is_some() &&
         (bi != 999) && (cells_text(&sgrid, shits[bi].x, 0, shits[bi].w).find("← director").is_some()));
+    // Narrow subagent status bar keeps the interactive Goal pill alongside Agents, to <name>, and ← director.
+    sub.agents_running = 1;
+    sub.agents_total = 2;
+    sub.goal_status = "active".bytes().copy();
+    sub.fast = true;
+    mut sgrid_n := tui_term::CellGrid::new(96, 2);
+    shits_n := tui_chrome::draw_active_status_bar(&mut sgrid_n, 0, &sub);
+    check(st, "narrow focused subagent status bar keeps Goal, Agents, and ← director pills",
+        hit_of(&shits_n, .Goal).is_some() && hit_of(&shits_n, .Agents).is_some() && hit_of(&shits_n, .BackToDirector).is_some());
 }
 
 fn dist(a: u64, b: u64) -> u64 {

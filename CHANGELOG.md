@@ -36,6 +36,12 @@ Git comparison.
   caught one of its calls running, so fast calls, or a burst replayed after
   switching back from a subagent, left it folded while the older run stayed
   open. Collapsing it by hand still sticks.
+- TUI: the `/goal` pill no longer drops off a subagent's status row or
+  disappears after snapshot hydration. Its status-row priority now outlasts
+  the informational pills (`model`, `effort`, `access`, `fast`, `director`)
+  alongside the agents pill, `hydrate_cached_blocks` preserves an open goal
+  when the goal notice lies above the 60-block initial tail window, and
+  `SnapshotApplied` re-syncs `goal.get`.
 - TUI: the agents pill (the team menu) no longer drops off the status row
   while viewing a subagent. A subagent's row also carries `to <name>` and the
   back button, so on a narrow terminal, or once the status read `running 12m`,
