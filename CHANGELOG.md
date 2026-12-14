@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.26.1)
+## Unreleased (since 0.26.2)
+
+## 0.26.2 (2026-12-14)
 
 - Switching an active HTTP turn (Claude, Codex, etc.) mid-turn to Gemini/ACP
   and steering or continuing after tools/compaction now hands the turn off to

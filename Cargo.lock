@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "borg-display"
-version = "0.26.1"
+version = "0.26.2"
 dependencies = [
  "anyhow",
  "calloop",
