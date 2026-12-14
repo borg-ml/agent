@@ -15622,115 +15622,52 @@ impl Daemon {
         f"{prefix.system_prompt}\n\n{cm}\n\nUse Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, and external MCP tools. To inspect local image files (PNG/JPEG/WebP/GIF) yourself, use Antigravity's native `read_file` tool with the file's absolute path (do NOT use `borg.image`, because Antigravity offloads MCP image results over ~8 KB to disk and drops their pixels). Use `borg.show_image(...)` to display images to the human in the transcript (it also returns `abs_path` and attaches images <= 7.5 KB inline; for larger images inspect `abs_path` with `read_file`). ALWAYS use Borg's `borg.spawn_agent`, `borg.scout`, `borg.wait_agent`, `borg.inspect_agent`, `borg.list_agents`, `borg.interrupt_agent`, and `borg.send_message` — NOT Antigravity's built-in `invoke_subagent` or `/swarm`. Do not use Antigravity's own mutation tools in place of Borg approvals. Keep the user informed throughout multi-step work: send a brief 1-2 sentence update with borg_agent's `send_user_message` or `runtime_exec`'s `say` field before your first tool call and whenever ~4 tool calls or ~45 seconds pass without one, and always respond directly when `<incoming-messages>` or `incoming_messages` delivers a new user message." + self.session_instructions(cwd)
     }
 
-    // Builds a bounded canonical conversation replay for a fresh ACP session (matching legacy v1's
-    // 168 KiB byte budget below Antigravity's 192,000-byte `<USER_REQUEST>` truncation limit).
-    fn build_acp_canonical_replay(&self, si: u64, latest_text: &[u8], include_last: bool) -> string {
-        hist := &self.sessions[si].projector.history;
-        if !include_last && (hist.len() <= 1) {
-            return latest_text.text();
-        }
-        if hist.len() == 0 {
-            return latest_text.text();
-        }
-        if include_last && (hist.len() == 1) && (hist[0].role == .User) && (latest_text.len() == 0) {
-            mut first := "".to_string();
-            for part in &hist[0].parts {
-                match part {
-                    .Text(t) => {
-                        if t.len() > 0 {
-                            if first.len() > 0 { first.append("\n"); }
-                            first.append(t);
-                        }
-                    },
-                    _ => {}
-                }
-            }
-            if first.bytes().trim().len() > 0 {
-                return first;
-            }
-        }
-        header := "Borg canonical provider context v2. The history below is a read-only, provider-neutral projection of durable Borg state; answer the current request normally.\n";
-        // Reserve room for header + newest user message + framing; stay under 168 KiB.
-        budget: u64 = 172032;
-        tail_bytes := if latest_text.len() > 0 {
-            latest_text
-        } else {
-            b"Continue this turn from the recorded conversation and tool outputs above and complete the current request."
+    // Builds a budgeted portable handoff for a fresh ACP session, scaled to the target model's
+    // context window (capped at 168 KiB below Antigravity's 192,000-byte `<USER_REQUEST>` limit).
+    // Preserves active goal/plan, anchors the original request or latest compaction summary,
+    // keeps recent turns & tool outcomes newest-first, and never shortens `latest_text`.
+    fn build_acp_canonical_replay(&mut self, si: u64, latest_text: &[u8], include_last: bool) -> string {
+        win := self.session_context_window(si);
+        win_bytes := (win * 60 / 100) * 3;
+        budget := win_bytes.min(172032).max(8192);
+        sid := self.sessions[si].sid;
+        mut goal_txt := "".to_string();
+        g_opt: rt_subagents::Goal? = match self.goals.get_goal(&sid) {
+            x: rt_subagents::Goal? => x,
+            e: BorgError => { _ := e; None }
         };
-        latest_doc := jobj(json::Member[jm("role", jstr(b"user")), jm("content", jstr(tail_bytes))]);
-        latest_line := f"<borg-message>{json::to_text(&latest_doc)}</borg-message>";
-        mut lines := string[];
-        mut total: u64 = header.len() + latest_line.len() + 2;
-        // Walk prior history newest-first so recent context is always preserved.
-        mut idx := if include_last { hist.len() } else { hist.len() - 1 };
-        mut omitted := false;
-        while idx > 0 {
-            idx -= 1;
-            m := &hist[idx];
-            role := if m.role == .Assistant { "assistant" } else { "user" };
-            mut content := "".to_string();
-            if m.role == .CompactionSummary {
-                content.append("<conversation-summary>\n");
+        if let Some(g) = g_opt {
+            if (g.status == .Active) || (g.status == .Paused) || (g.status == .Blocked) {
+                goal_txt = g.objective.bytes().text();
             }
-            mut img_count: u64 = 0;
-            for part in &m.parts {
-                match part {
-                    .Text(t) => {
-                        if t.len() > 0 {
-                            if content.len() > 0 { content.append("\n"); }
-                            content.append(t);
-                        }
-                    },
-                    .ToolUse(u) => {
-                        if content.len() > 0 { content.append("\n"); }
-                        content.append(&f"[tool_call {u.tool_name}: {trunc_text(u.args_json.bytes(), 400).text()}]");
-                    },
-                    .ToolOutput(o) => {
-                        if content.len() > 0 { content.append("\n"); }
-                        content.append(&f"[tool_result: {trunc_text(o.content.bytes(), 600).text()}]");
-                    },
-                    .ServerCompaction(c) => {
-                        if content.len() > 0 { content.append("\n"); }
-                        if c.content.len() > 0 {
-                            content.append(&c.content);
-                        } else {
-                            content.append("[server-compacted earlier context]");
-                        }
-                    },
-                    .ImageRef(_) => {
-                        img_count += 1;
-                    },
-                    _ => {}
+        }
+        mut plan_txt := "".to_string();
+        match self.goals.get_plan(&sid) {
+            snap: rt_subagents::PlanSnapshot => {
+                for it in &snap.items {
+                    st := match it.status {
+                        .Pending => "pending",
+                        .InProgress => "in_progress",
+                        .Completed => "completed",
+                        .Blocked => "blocked",
+                        .AwaitingReview => "awaiting_review"
+                    };
+                    if plan_txt.len() > 0 {
+                        plan_txt.append("\n");
+                    }
+                    plan_txt.append(&f"- [{st}] {it.content}");
                 }
-            }
-            if img_count > 0 {
-                if content.len() > 0 { content.append("\n\n"); }
-                content.append(&f"[{img_count} historical image(s) not replayed]");
-            }
-            if content.bytes().trim().len() == 0 {
-                continue;
-            }
-            doc := jobj(json::Member[jm("role", jstr(role.bytes())), jm("content", jstr(content.bytes()))]);
-            line := f"<borg-message>{json::to_text(&doc)}</borg-message>";
-            if total + line.len() + 1 > budget {
-                omitted = true;
-                break;
-            }
-            total += line.len() + 1;
-            lines.push(line);
+            },
+            e: BorgError => { _ := e; }
         }
-        mut out := header.to_string();
-        if omitted {
-            out.append("<borg-message>{\"role\":\"user\",\"content\":\"[earlier conversation history omitted to fit ACP input budget]\"}</borg-message>\n");
-        }
-        mut k := lines.len();
-        while k > 0 {
-            k -= 1;
-            out.append(&lines[k]);
-            out.append("\n");
-        }
-        out.append(&latest_line);
-        out
+        rt_context::render_portable_handoff(
+            &self.sessions[si].projector.history,
+            include_last,
+            latest_text,
+            budget,
+            &goal_txt,
+            &plan_txt
+        )
     }
 
     fn acp_send_steer_with_images(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[]) -> DaemonError!() {

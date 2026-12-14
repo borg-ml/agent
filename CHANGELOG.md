@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- Portable ACP/provider handoffs now use budgeted head+tail history selection
+  scaled to the target model's context window (capped at 168 KiB): the user's
+  new prompt is never shortened, the original request or latest compaction
+  summary is anchored at the head (with properly closed `<conversation-summary>`
+  tags), active `/goal` and `/plan` state travel in `<borg-state>`, recent turns
+  and tool error outcomes fill the remaining budget newest-first, and any
+  skipped middle span reports exact message and tool-call counts.
 - Usage-limit auto-resume (`[models] usage_limit_auto_resume = true`, default on,
   `BORG_USAGE_LIMIT_AUTO_RESUME` override): when a turn exhausts its account usage
   limit and all account/model fallbacks with a known reset time within 24 hours

@@ -1,4 +1,5 @@
 module rt_context;
+use json;
 use sha256;
 use vecs;
 use ffi_store;
@@ -1269,6 +1270,274 @@ impl CompactionManager {
         self.settle()?;
         Some(commit)
     }
+}
+
+// ---- Portable handoff projection ----------------------------------------------------------------
+
+fn handoff_json_line(role: &str, content: &str) -> string {
+    doc := json::Value::Object(json::Member[
+        json::Member { key: "role".to_string(), value: json::Value::Str(role.to_string()) },
+        json::Member { key: "content".to_string(), value: json::Value::Str(content.to_string()) }
+    ]);
+    f"<borg-message>{json::to_text(&doc)}</borg-message>"
+}
+
+fn handoff_render_body(m: &ContextMessage, max_body_bytes: u64) -> string {
+    mut content := "".to_string();
+    if m.role == .CompactionSummary {
+        content.append("<conversation-summary>
+");
+    }
+    mut img_count: u64 = 0;
+    for part in &m.parts {
+        match part {
+            .Text(t) => {
+                if t.len() > 0 {
+                    if content.len() > 0 { content.append("
+"); }
+                    content.append(t);
+                }
+            },
+            .ToolUse(u) => {
+                if content.len() > 0 { content.append("
+"); }
+                args := truncate_tool_output(&u.args_json, 400).content;
+                content.append(&f"[tool_call {u.tool_name}: {args}]");
+            },
+            .ToolOutput(o) => {
+                if content.len() > 0 { content.append("
+"); }
+                body := truncate_tool_output(&o.content, 600).content;
+                if o.is_error {
+                    content.append(&f"[tool_result (error): {body}]");
+                } else {
+                    content.append(&f"[tool_result: {body}]");
+                }
+            },
+            .ServerCompaction(c) => {
+                if content.len() > 0 { content.append("
+"); }
+                if c.content.len() > 0 {
+                    content.append(&c.content);
+                } else {
+                    content.append("[server-compacted earlier context]");
+                }
+            },
+            .Fallback(f) => {
+                if content.len() > 0 { content.append("
+"); }
+                content.append(&f"[fallback: {f.from} -> {f.to}]");
+            },
+            .ImageRef(_) => {
+                img_count += 1;
+            },
+            _ => {}
+        }
+    }
+    if img_count > 0 {
+        if content.len() > 0 { content.append("
+
+"); }
+        content.append(&f"[{img_count} historical image(s) not replayed]");
+    }
+    if m.role == .CompactionSummary {
+        content.append("
+</conversation-summary>");
+    }
+    if content.bytes().trim().len() == 0 {
+        return "".to_string();
+    }
+    if (max_body_bytes > 0) && (content.len() > max_body_bytes) {
+        return truncate_tool_output(&content, max_body_bytes).content;
+    }
+    content
+}
+
+fn handoff_tool_call_count(m: &ContextMessage) -> u64 {
+    mut n: u64 = 0;
+    for part in &m.parts {
+        match part {
+            .ToolUse(_) => { n += 1; },
+            _ => {}
+        }
+    }
+    n
+}
+
+// Projects canonical conversation history into a budgeted portable handoff for a fresh ACP or
+// switched provider session. Never shortens `latest_text`; anchors the latest compaction summary
+// or original user request at the head, preserves active goal/plan state, fills the remaining
+// byte budget newest-first so recent turns and tool outcomes stay intact, and reports an explicit
+// omission summary for any skipped middle span.
+pub fn render_portable_handoff(
+    hist: &ContextMessage[],
+    include_last: bool,
+    latest_text: &[u8],
+    budget_bytes: u64,
+    active_goal: &str,
+    active_plan: &str
+) -> string {
+    if !include_last && (hist.len() <= 1) {
+        return latest_text.text();
+    }
+    if hist.len() == 0 {
+        return latest_text.text();
+    }
+    if include_last && (hist.len() == 1) && (hist[0].role == .User) && (latest_text.len() == 0) {
+        mut first := "".to_string();
+        for part in &hist[0].parts {
+            match part {
+                .Text(t) => {
+                    if t.len() > 0 {
+                        if first.len() > 0 { first.append("
+"); }
+                        first.append(t);
+                    }
+                },
+                _ => {}
+            }
+        }
+        if first.bytes().trim().len() > 0 {
+            return first;
+        }
+    }
+    header := "Borg canonical provider context v2. The history below is a read-only, provider-neutral projection of durable Borg state; answer the current request normally.
+";
+    tail_bytes := if latest_text.len() > 0 {
+        latest_text
+    } else {
+        b"Continue this turn from the recorded conversation and tool outputs above and complete the current request."
+    };
+    latest_line := handoff_json_line("user", &tail_bytes.text());
+    mut total: u64 = header.len() + latest_line.len() + 2;
+
+    mut state_line := "".to_string();
+    if (active_goal.len() > 0) || (active_plan.len() > 0) {
+        mut sb := "".to_string();
+        if active_goal.len() > 0 {
+            sb.append(&f"Active goal: {active_goal}");
+        }
+        if active_plan.len() > 0 {
+            if sb.len() > 0 { sb.append("
+"); }
+            sb.append(&f"Active plan:
+{active_plan}");
+        }
+        capped_state := truncate_tool_output(&sb, 4096).content;
+        cand := handoff_json_line("user", &f"<borg-state>
+{capped_state}
+</borg-state>");
+        if total + cand.len() + 1 <= budget_bytes {
+            state_line = cand;
+            total += state_line.len() + 1;
+        }
+    }
+
+    end := if include_last { hist.len() } else { hist.len() - 1 };
+    // Anchor at the latest CompactionSummary if present, otherwise the first non-empty User message.
+    mut anchor_idx: u64 = end;
+    for i in end {
+        if hist[i].role == .CompactionSummary {
+            anchor_idx = i;
+        }
+    }
+    if anchor_idx == end {
+        for i in end {
+            if is_user_turn(&hist[i]) && (handoff_render_body(&hist[i], 0).len() > 0) {
+                anchor_idx = i;
+                break;
+            }
+        }
+    }
+
+    per_msg_cap := (budget_bytes / 3).min(49152).max(2048);
+    mut anchor_line := "".to_string();
+    mut has_anchor := false;
+    mut avail_after_header := if budget_bytes > total { budget_bytes - total } else { 0 };
+    if anchor_idx < end {
+        anchor_cap := if (end - anchor_idx) > 1 {
+            (avail_after_header / 4).min(24576).max(1024).min(per_msg_cap)
+        } else {
+            per_msg_cap
+        };
+        abody := handoff_render_body(&hist[anchor_idx], anchor_cap);
+        if abody.len() > 0 {
+            arole := if hist[anchor_idx].role == .Assistant { "assistant" } else { "user" };
+            aline := handoff_json_line(arole, &abody);
+            if total + aline.len() + 1 <= budget_bytes {
+                anchor_line = aline;
+                has_anchor = true;
+                total += anchor_line.len() + 1;
+            }
+        }
+    }
+
+    // Reserve room for an omission notice in case middle messages must be dropped.
+    omission_reserve: u64 = 200;
+    tail_stop := if has_anchor { anchor_idx + 1 } else { 0 };
+    mut tail_lines := string[];
+    mut first_kept_idx := end;
+    mut idx := end;
+    mut hit_budget := false;
+    while idx > tail_stop {
+        idx -= 1;
+        body := handoff_render_body(&hist[idx], per_msg_cap);
+        if body.len() == 0 {
+            continue;
+        }
+        role := if hist[idx].role == .Assistant { "assistant" } else { "user" };
+        line := handoff_json_line(role, &body);
+        need_reserve := if idx > tail_stop { omission_reserve } else { 0 };
+        if total + line.len() + 1 + need_reserve > budget_bytes {
+            hit_budget = true;
+            break;
+        }
+        total += line.len() + 1;
+        tail_lines.push(line);
+        first_kept_idx = idx;
+    }
+
+    mut omitted_msgs: u64 = 0;
+    mut omitted_tools: u64 = 0;
+    if hit_budget && (first_kept_idx > tail_stop) {
+        for k in tail_stop..first_kept_idx {
+            if handoff_render_body(&hist[k], 256).len() > 0 {
+                omitted_msgs += 1;
+                omitted_tools += handoff_tool_call_count(&hist[k]);
+            }
+        }
+    }
+
+    mut out := header.to_string();
+    if state_line.len() > 0 {
+        out.append(&state_line);
+        out.append("
+");
+    }
+    if has_anchor {
+        out.append(&anchor_line);
+        out.append("
+");
+    }
+    if omitted_msgs > 0 {
+        note := if omitted_tools > 0 {
+            f"[{omitted_msgs} middle message(s) omitted ({omitted_tools} tool call(s)) to fit handoff budget; full transcript remains queryable via query_history]"
+        } else {
+            f"[{omitted_msgs} middle message(s) omitted to fit handoff budget; full transcript remains queryable via query_history]"
+        };
+        out.append(&handoff_json_line("user", &note));
+        out.append("
+");
+    }
+    mut k := tail_lines.len();
+    while k > 0 {
+        k -= 1;
+        out.append(&tail_lines[k]);
+        out.append("
+");
+    }
+    out.append(&latest_line);
+    out
 }
 
 // ---- Wire projection ----------------------------------------------------------------------------

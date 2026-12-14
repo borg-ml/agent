@@ -705,6 +705,41 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
     check(t, (b_haiku.context_window == 100000) && (b_haiku.reserve_output == 15000) && (k_haiku == 10000), "budget: honors provider/model context_window cap");
     (b_opus, k_opus) := rt_context::TokenBudget::for_model_window(&cfg, "claude", "claude-opus-5-5", 1000000);
     check(t, (b_opus.context_window == 1000000) && (b_opus.reserve_output == 120000) && (k_opus == 64000), "budget: scales 1M window reserve & tail sensibly");
+
+    // Budgeted portable handoff: preserves original request + active goal/plan + newest turns + full new prompt,
+    // closes <conversation-summary>, distinguishes tool errors, and reports omitted middle span.
+    mut big_mid := "".to_string();
+    for _ in 80 {
+        big_mid.append("middle-log-chunk-0123456789 ");
+    }
+    mut h := rt_context::ContextMessage[];
+    h.push(user("ORIGINAL_OBJECTIVE_ANCHOR: refactor auth cleanly"));
+    h.push(rt_context::ContextMessage::text(.Assistant, "Starting refactor."));
+    h.push(tool_use("c_mid", false));
+    h.push(tool_out("c_mid", &big_mid));
+    h.push(user(&f"mid-turn-a {big_mid}"));
+    h.push(rt_context::ContextMessage::text(.Assistant, &f"mid-reply-a {big_mid}"));
+    h.push(user("RECENT_TURN_KEEP: finish token refresh"));
+    h.push(rt_context::ContextMessage {
+        role: .ToolResult,
+        parts: [rt_context::ContextPart::ToolOutput(rt_context::ToolOutputPart { call_id: "c_err".to_string(), content: "exit 1: ECONNREFUSED".to_string(), is_error: true, truncated: false })],
+        seq: 0
+    });
+    long_new := "NEW_PROMPT_MUST_NEVER_BE_SHORTENED: verify refresh retries on 401";
+    rendered := rt_context::render_portable_handoff(&h, true, long_new.bytes(), 4200, "Ship auth refactor", "- [in_progress] Verify refresh");
+    check(t, rendered.contains("ORIGINAL_OBJECTIVE_ANCHOR"), "handoff: anchors original request even when budget overflows");
+    check(t, rendered.contains("RECENT_TURN_KEEP") && rendered.contains("[tool_result (error): exit 1: ECONNREFUSED]"), "handoff: keeps recent turns and marks tool errors");
+    check(t, rendered.contains(long_new), "handoff: never shortens latest prompt");
+    check(t, rendered.contains("Ship auth refactor") && rendered.contains("Verify refresh"), "handoff: carries active goal and plan state");
+    check(t, rendered.contains("middle message(s) omitted") && rendered.contains("tool call(s)"), "handoff: reports omitted middle span and tool count");
+
+    // When a CompactionSummary exists, it becomes the head anchor and closes </conversation-summary>.
+    mut hc := rt_context::ContextMessage[];
+    hc.push(user("OLD_PRE_COMPACT_MSG"));
+    hc.push(rt_context::ContextMessage::text(.CompactionSummary, "COMPACT_ANCHOR_SUMMARY"));
+    hc.push(user("POST_COMPACT_TURN"));
+    rc := rt_context::render_portable_handoff(&hc, true, b"next step", 8192, "", "");
+    check(t, rc.contains("<conversation-summary>") && rc.contains("</conversation-summary>") && rc.contains("COMPACT_ANCHOR_SUMMARY") && rc.contains("POST_COMPACT_TURN") && !rc.contains("OLD_PRE_COMPACT_MSG"), "handoff: anchors at latest CompactionSummary and closes tag");
 }
 
 fn main() -> u64 {
