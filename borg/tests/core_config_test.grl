@@ -170,7 +170,7 @@ fn config_checks(t: &mut Tally) {
     check(t, c.multiplayer && c.subagents && c.autonomous_team && c.shared_work && c.presence && c.cloud_sync && c.web_relay, "config: default-on capabilities");
     check(t, !c.claude_refusal_fallback, "config: default capability flags");
     check(t, d.prompt_append == "" && d.updates.auto_install && d.updates.check_interval_hours == 24, "config: prompt and updates defaults");
-    check(t, !d.compaction.after_answer && d.compaction.idle_before_cache_expiry && d.compaction.idle_min_context_tokens == 200000, "config: compaction defaults");
+    check(t, d.compaction.background && d.compaction.background_threshold_percent == 65 && !d.compaction.after_answer && d.compaction.idle_before_cache_expiry && d.compaction.idle_min_context_tokens == 200000, "config: compaction defaults");
     check(t, d.warming == .Idle && !d.allow_project_mcp, "config: warming and extension defaults");
     check(t, d.models.fallback.len() == 0 && d.models.chains.len() == 0, "config: no fallback chain");
 
@@ -186,6 +186,8 @@ append = \"Be terse.\"
 auto_install = false
 check_interval_hours = 6
 [compaction]
+background = false
+background_threshold_percent = 70
 after_answer = true
 idle_min_context_tokens = 50_000
 [warming]
@@ -207,7 +209,7 @@ anything = 1
     e := o.capabilities.effective();
     check(t, !e.shared_work && !e.presence && !e.autonomous_team && !e.web_relay, "config: dependent features follow their parents");
     check(t, o.prompt_append == "Be terse." && !o.updates.auto_install && o.updates.check_interval_hours == 6, "config: prompt and updates overrides");
-    check(t, o.compaction.after_answer && o.compaction.idle_before_cache_expiry && o.compaction.idle_min_context_tokens == 50000, "config: compaction overrides");
+    check(t, !o.compaction.background && o.compaction.background_threshold_percent == 70 && o.compaction.after_answer && o.compaction.idle_before_cache_expiry && o.compaction.idle_min_context_tokens == 50000, "config: compaction overrides");
     check(t, o.warming == .Off && o.allow_project_mcp, "config: warming spellings and extensions");
     check(t, o.models.fallback.len() == 4 && o.models.chains.len() == 3, "config: models parsed");
     routes := o.resolve_fallback().expect("resolve_fallback succeeds");
@@ -228,6 +230,8 @@ anything = 1
     check(t, config_error("[capabilities]\nmultiplayer = \"yes\"") == "capabilities.multiplayer", "config: wrong type names its path");
     check(t, config_error("capabilities = 1") == "capabilities", "config: a section must be a table");
     check(t, config_error("[updates]\ncheck_interval_hours = -1") == "updates.check_interval_hours", "config: counts are non-negative");
+    check(t, config_error("[compaction]\nbackground_threshold_percent = 0") == "compaction.background_threshold_percent", "config: background threshold lower bound");
+    check(t, config_error("[compaction]\nbackground_threshold_percent = 100") == "compaction.background_threshold_percent", "config: background threshold upper bound");
     check(t, config_error("[warming]\nmode = \"sometimes\"") == "warming.mode", "config: unknown warming mode");
     check(t, config_error("[models]\nfallback = [1]") == "models.fallback", "config: route entries are strings or tables");
     check(t, config_error("x = 1.5") == "agent.toml", "config: syntax errors name the file");

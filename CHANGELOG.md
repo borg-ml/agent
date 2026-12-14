@@ -5,6 +5,16 @@ Git comparison.
 
 ## Unreleased (since 0.26.2)
 
+- Background compaction is now enabled by default (`[compaction] background = true`,
+  `background_threshold_percent = 65`, overridable via `BORG_BACKGROUND_COMPACTION`):
+  once an active native HTTP turn (Claude, Codex/OpenAI, OpenCode, custom providers)
+  crosses 65% of its compaction limit with a meaningful pair-safe cut, `borgd`
+  prepares a compaction checkpoint asynchronously on the cached prefix while the
+  turn keeps working. When context later reaches the compaction limit or `/compact`
+  runs, a ready checkpoint swaps in instantaneously while preserving every post-cut
+  message verbatim, and an in-flight background prepare is promoted into `Phase::Compact`
+  instead of starting over. OpenAI API-key `/v1/responses/compact` also runs
+  non-blockingly on `http_pool` in both background and foreground compaction.
 - `borg __agent-mcp` now multiplexes stdin and in-flight `agent_mcp.call`
   sockets non-blockingly and handles `notifications/cancelled` immediately by
   closing the cancelled RPC socket (so `borgd` drops the wait and frees its

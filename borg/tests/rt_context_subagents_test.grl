@@ -339,7 +339,7 @@ fn compaction(t: &mut Tally, dir: &str) {
     check(t, rt_context::plan_compaction_split(&interrupted, 1).expect("plan_compaction_split succeeds").index == 5, "split: an interrupted call cannot pin all future turns to the checkpoint");
     delayed := [tool_use("slow", false), user("resume"), tool_use("done", false), tool_out("done", "ok"), tool_out("slow", "late")];
     check(t, !rt_context::split_is_pair_safe(&delayed, 4), "split: a late result still belongs to its original call");
-    cfg := borg_config::CompactionConfig { after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100, budgets: borg_config::CompactionBudgetOverride[] };
+    cfg := borg_config::CompactionConfig { background: true, background_threshold_percent: 65, after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100, budgets: borg_config::CompactionBudgetOverride[] };
     budget := rt_context::TokenBudget::new(&cfg, 3000, 1000);
     check(t, budget.usable() == 2000 && budget.soft_limit() == 1600 && budget.hard_limit() == 1900, "budget: limits");
     check(t, budget.pressure(50) == .Nominal && budget.pressure(1700) == .Soft && budget.pressure(1950) == .Hard, "budget: pressure");
@@ -694,6 +694,8 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
         context_window_tokens: 100000
     };
     cfg := borg_config::CompactionConfig {
+        background: true,
+        background_threshold_percent: 65,
         after_answer: false,
         idle_before_cache_expiry: true,
         idle_min_context_tokens: 200000,

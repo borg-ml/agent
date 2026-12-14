@@ -645,6 +645,8 @@ pub struct CompactionBudgetOverride {
 }
 
 pub struct CompactionConfig {
+    pub background: bool,
+    pub background_threshold_percent: u64,
     pub after_answer: bool,
     pub idle_before_cache_expiry: bool,
     pub idle_min_context_tokens: u64,
@@ -853,7 +855,7 @@ impl BorgConfig {
             capabilities: Capabilities::defaults(),
             prompt_append: "".to_string(),
             updates: UpdateConfig { auto_install: true, check_interval_hours: 24 },
-            compaction: CompactionConfig { after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
+            compaction: CompactionConfig { background: true, background_threshold_percent: 65, after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
             warming: .Idle,
             allow_project_mcp: false,
             models: ModelsConfig { fallback: [], chains: [] },
@@ -942,11 +944,19 @@ impl BorgConfig {
                 auto_install: flag(root, "updates", "auto_install", d.updates.auto_install)?,
                 check_interval_hours: count(root, "updates", "check_interval_hours", d.updates.check_interval_hours)?
             },
-            compaction: CompactionConfig {
-                after_answer: flag(root, "compaction", "after_answer", d.compaction.after_answer)?,
-                idle_before_cache_expiry: flag(root, "compaction", "idle_before_cache_expiry", d.compaction.idle_before_cache_expiry)?,
-                idle_min_context_tokens: count(root, "compaction", "idle_min_context_tokens", d.compaction.idle_min_context_tokens)?,
-                budgets: compaction_budgets_from_toml(root)?
+            compaction: {
+                bg_pct := count(root, "compaction", "background_threshold_percent", d.compaction.background_threshold_percent)?;
+                if (bg_pct == 0) || (bg_pct >= 100) {
+                    return wrong_type("compaction.background_threshold_percent", "an integer between 1 and 99");
+                }
+                CompactionConfig {
+                    background: flag(root, "compaction", "background", d.compaction.background)?,
+                    background_threshold_percent: bg_pct,
+                    after_answer: flag(root, "compaction", "after_answer", d.compaction.after_answer)?,
+                    idle_before_cache_expiry: flag(root, "compaction", "idle_before_cache_expiry", d.compaction.idle_before_cache_expiry)?,
+                    idle_min_context_tokens: count(root, "compaction", "idle_min_context_tokens", d.compaction.idle_min_context_tokens)?,
+                    budgets: compaction_budgets_from_toml(root)?
+                }
             },
             warming: warming_mode,
             allow_project_mcp: flag(root, "extensions", "allow_project_mcp", d.allow_project_mcp)?,

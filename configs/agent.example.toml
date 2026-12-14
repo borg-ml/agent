@@ -176,7 +176,16 @@ check_interval_hours = 24
 # `after_answer = true` compacts right after the answer instead, so the next
 # message starts on a small context without waiting for the summary.
 #
+# Background compaction prepares a checkpoint asynchronously once an active
+# turn crosses `background_threshold_percent` (default 65%) of the compaction
+# limit, while the turn keeps working. When compaction is due or `/compact`
+# runs, the ready checkpoint swaps in immediately while keeping every message
+# added since the cut verbatim; an in-flight prepare is adopted instead of
+# starting over. BORG_BACKGROUND_COMPACTION overrides `background` per process.
+#
 # [compaction]
+# background = true
+# background_threshold_percent = 65
 # idle_before_cache_expiry = true
 # idle_min_context_tokens = 200000
 # after_answer = false

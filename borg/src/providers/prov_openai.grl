@@ -382,6 +382,17 @@ pub fn parse_responses_compact_response(body: &[u8]) -> prov_types::CompactionPa
     None
 }
 
+// Extracts usage statistics from a `/v1/responses/compact` JSON response when present.
+pub fn parse_responses_compact_usage(body: &[u8]) -> prov_types::UsageStats? {
+    let Some(doc) = prov_types::parse_json(body) else {
+        return None;
+    };
+    let Some(u) = doc.get("usage") else {
+        return None;
+    };
+    Some(responses_usage(u))
+}
+
 // ---- Errors --------------------------------------------------------------------------------
 
 // Non-2xx body `{"error":{"message","type","code"}}`; the code falls back to the type.

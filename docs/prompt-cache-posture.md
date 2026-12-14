@@ -57,10 +57,14 @@ server-side retention.
   the prefix changed would defeat the affinity it exists to provide.
 - **One request shape per turn.** Every request a native turn sends, compaction
   included, is built from one template: system prompt, tools, cache key, session
-  identity and turn routing. Compaction first asks for its checkpoint on the
-  request the provider last cached, with the instruction appended, and falls back
-  to the bounded text fold only after a length refusal, when the history leaves
-  no room for the checkpoint, or when the reply is unusable.
+  identity and turn routing. Background compaction (on by default via
+  `[compaction] background = true` at `background_threshold_percent = 65`) prepares
+  the checkpoint asynchronously against that same cached prefix once an active
+  turn reaches 65% of its compaction limit, swaps it in instantaneously when
+  compaction is due or `/compact` runs while keeping post-cut messages verbatim,
+  and promotes an in-flight prepare rather than starting a second pass. Compaction
+  falls back to the bounded text fold only after a length refusal, when the history
+  leaves no room for the checkpoint, or when the reply is unusable.
 - **Deterministic separators.** Audited across every adapter: the only
   whitespace introduced on the request path is constant (a double newline
   between hoisted system parts and between instruction blocks). No timestamp,

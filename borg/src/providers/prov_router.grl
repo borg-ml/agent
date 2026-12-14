@@ -997,7 +997,8 @@ fn event_code(ev: &prov_types::ProviderEvent) -> string {
 pub enum Family: u8 {
     Anthropic = 0,
     Responses = 1,
-    Chat = 2
+    Chat = 2,
+    ResponsesCompact = 3
 }
 
 enum StreamPhase: u8 {
@@ -1034,6 +1035,7 @@ pub struct TurnStream {
     url_host: string,
     url_port: u64,
     err_body: u8[],
+    compact_body: u8[],
     done: bool,
     pub attempts: u64,
     pub status: u64,
@@ -1069,6 +1071,7 @@ pub fn start_turn(
         url_host: "".text(),
         url_port: 0,
         err_body: u8[],
+        compact_body: u8[],
         done: false,
         attempts: 0,
         status: 0,
@@ -1086,6 +1089,7 @@ impl TurnStream {
     pub fn close(&mut self) {
         self.conn.close();
         self.req_bytes.clear();
+        self.compact_body.clear();
         self.req_off = 0;
         self.phase = .Done;
         self.done = true;
@@ -1165,6 +1169,11 @@ impl TurnStream {
             },
             .Chat => {
                 self.chat.push(chunk, out);
+            },
+            .ResponsesCompact => {
+                if self.compact_body.len() + chunk.len() <= self.limits.max_body {
+                    self.compact_body.append(chunk);
+                }
             }
         }
     }
@@ -1179,6 +1188,18 @@ impl TurnStream {
             },
             .Chat => {
                 self.chat.finish(out);
+            },
+            .ResponsesCompact => {
+                if let Some(u) = prov_openai::parse_responses_compact_usage(&self.compact_body) {
+                    out.push(.UsageUpdate(u));
+                }
+                if let Some(part) = prov_openai::parse_responses_compact_response(&self.compact_body) {
+                    out.push(.CompactionBlock(part));
+                    out.push(.TurnDone(.EndTurn));
+                } else {
+                    out.push(prov_types::protocol_error("responses compact returned no compaction item"));
+                }
+                self.compact_body.clear();
             }
         }
     }

@@ -1270,11 +1270,65 @@ enum Phase {
 // How a running compaction shrinks the context (Off when none is running).
 enum CompactMode {
     Off,
+    OpenAiApiServer,
     CodexServer,
     InPlace,
     TextFold,
     AnthropicServer,
     AcpNative
+}
+
+// Session-owned speculative background compaction lifecycle.
+enum BgCompactPhase {
+    Off,
+    Preparing,
+    Ready
+}
+
+struct BgCompactState {
+    phase: BgCompactPhase,
+    mode: CompactMode,
+    family: prov_router::Family,
+    provider: string,
+    model: string,
+    split_index: u64,
+    through_seq: u64,
+    cut_last_seq: u64,
+    compacted_through_seq: u64,
+    dropped_tokens_est: u64,
+    kept_hist_at_cut_est: u64,
+    used_at_cut: u64,
+    stream: prov_router::TurnStream[],
+    text: string,
+    server: rt_context::ServerCompactionPart[],
+    step_usage: prov_types::UsageStats,
+    failed_turn_id: u64,
+    no_split_history_len: u64,
+    started_ms: u64
+}
+
+fn empty_bg_compact_state() -> BgCompactState {
+    BgCompactState {
+        phase: BgCompactPhase::Off,
+        mode: CompactMode::Off,
+        family: .Anthropic,
+        provider: "".to_string(),
+        model: "".to_string(),
+        split_index: 0,
+        through_seq: 0,
+        cut_last_seq: 0,
+        compacted_through_seq: 0,
+        dropped_tokens_est: 0,
+        kept_hist_at_cut_est: 0,
+        used_at_cut: 0,
+        stream: prov_router::TurnStream[],
+        text: "".to_string(),
+        server: rt_context::ServerCompactionPart[],
+        step_usage: prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
+        failed_turn_id: 0,
+        no_split_history_len: 0,
+        started_ms: 0
+    }
 }
 
 
@@ -1786,6 +1840,8 @@ struct Session {
     goal_resumed_ms: u64,
     // Frozen prefix, append-only volatile tracking, and proactive cache-warming state.
     cache: CacheState,
+    // Session-owned speculative background compaction state (survives normal turn completion).
+    bg_compact: BgCompactState,
     // True once the session row is known to exist in `ctx_store` (ensured lazily instead of on boot).
     ctx_synced: bool
 }
@@ -3514,6 +3570,7 @@ impl Daemon {
             goal_active_ms,
             goal_resumed_ms,
             cache: empty_cache_state(),
+            bg_compact: empty_bg_compact_state(),
             ctx_synced: false
         }
     }
@@ -4337,6 +4394,19 @@ impl Daemon {
                     timeout = timeout.min(w);
                 }
             }
+            if (s.bg_compact.phase == BgCompactPhase::Preparing) && (s.bg_compact.stream.len() > 0) {
+                bfd := s.bg_compact.stream[0].poll_fd();
+                if bfd >= 0 {
+                    fds.push(bfd);
+                    ev.push(s.bg_compact.stream[0].poll_events());
+                }
+                if s.bg_compact.stream[0].has_pending() {
+                    timeout = 0;
+                } else {
+                    w := s.bg_compact.stream[0].poll_wait_ms(host::now_ms());
+                    timeout = timeout.min(w);
+                }
+            }
             for sh in &s.turn.running_shell {
                 if sh.out_open && (sh.proc.stdout_fd >= 0) {
                     fds.push(sh.proc.stdout_fd.wrap_i32());
@@ -4493,6 +4563,7 @@ impl Daemon {
         }
         self.step_warm_acp();
         self.step_cache_warming();
+        self.step_bg_compactions();
         self.step_bg_shells();
         self.step_bg_cells();
         self.step_mcp_cells();
@@ -6248,6 +6319,9 @@ impl Daemon {
         }
         if m.has_archived() {
             self.sessions[si].archived = m.archived();
+            if m.archived() {
+                self.cancel_bg_compaction(si);
+            }
             self.store.set_session_phase(&sid, if m.archived() { "closed" } else { "idle" }) ?? 0;
         }
         if self.cfg.warm_acp && self.is_acp(si) && (self.sessions[si].acp.len() == 0) {
@@ -7921,7 +7995,7 @@ impl Daemon {
         }
     }
 
-    fn commit_server_compaction_item(&mut self, si: u64, split_index: u64, through_seq: u64, item: rt_context::ServerCompactionPart) -> bool {
+    fn commit_server_compaction_item(&mut self, si: u64, split_index: u64, through_seq: u64, item: rt_context::ServerCompactionPart, bg: bool) -> bool {
         key := self.sessions[si].key.bytes().text();
         st := self.ctx_store;
         res := self.sessions[si].projector.commit_server_compaction(st, &key, item, split_index, through_seq);
@@ -7932,7 +8006,12 @@ impl Daemon {
                 self.sessions[si].cache.last_volatile_note = "".to_string();
                 self.sessions[si].turn.persistent_briefed = false;
                 turn := self.sessions[si].turn.id;
-                self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Server-compacted {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens; encrypted reasoning continuity preserved).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
+                msg := if bg {
+                    f"Server-compacted {done.dropped_count} earlier messages in background ({done.before_tokens} -> {done.after_tokens} tokens; encrypted reasoning continuity preserved)."
+                } else {
+                    f"Server-compacted {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens; encrypted reasoning continuity preserved)."
+                };
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, msg.bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                 return true;
             },
             e: BorgError => {
@@ -7941,74 +8020,189 @@ impl Daemon {
         }
     }
 
-    // Standalone OpenAI API-key `/v1/responses/compact` call returning an encrypted compaction item.
-    fn try_openai_api_server_compact(&mut self, si: u64, split_idx: u64) -> rt_context::ServerCompactionPart? {
-        auth := self.auth() ?? return None;
-        base := self.cfg.provider_base.bytes().copy();
-        cred := fresh_credential(&auth, .OpenAI, &base, prov_auth::now_ms(), "OpenAI") ?? return None;
-        if cred.billing != .ApiKey {
-            return None;
+    fn effective_background_compaction(&self) -> bool {
+        mut env_v := self.auth_env().get(b"BORG_BACKGROUND_COMPACTION");
+        if env_v.len() == 0 {
+            env_v = env::var("BORG_BACKGROUND_COMPACTION") ?? "".to_string();
         }
-        route := prov_router::responses_route(&cred) ?? return None;
-        msgs := self.history_slice(si, split_idx);
-        if msgs.len() == 0 {
-            return None;
+        low := env_v.bytes().trim().to_lower();
+        if (low == b"0") || (low == b"false") || (low == b"off") {
+            return false;
         }
-        self.ensure_frozen_prefix(si);
-        rid := uuid_text(&new_uuid());
-        req := self.turn_request_with_messages(si, msgs, f"compact-api-{rid}");
-        mut http := prov_openai::build_responses_compact_request(&req, &route);
-        if base.len() > 0 {
-            http = prov_router::with_base(http, &base);
+        if (low == b"1") || (low == b"true") || (low == b"on") {
+            return true;
         }
-        mut limits := prov_router::default_limits();
-        limits.connect_timeout_ms = 5000;
-        limits.read_timeout_ms = 15000;
-        mut conn := match prov_router::send(&http, &limits) {
-            c: prov_router::Connection => c,
-            e: prov_router::NetError => { _ := e; return None; }
-        };
-        if conn.status() != 200 {
-            conn.close();
-            return None;
-        }
-        body := match conn.read_body() {
-            b: u8[] => b,
-            e: prov_router::NetError => { _ := e; conn.close(); return None; }
-        };
-        conn.close();
-        parsed := prov_openai::parse_responses_compact_response(&body) ?? return None;
-        Some(rt_context::ServerCompactionPart {
-            provider: parsed.provider,
-            id: parsed.id,
-            content: parsed.content,
-            encrypted_content: parsed.encrypted_content
-        })
+        self.settings.compaction.background
     }
 
-    fn launch_compaction_stream(&mut self, si: u64, mode: CompactMode) -> bool {
+    fn anthropic_server_compaction_enabled(&self) -> bool {
+        mut anth_srv := self.auth_env().get(b"BORG_ANTHROPIC_SERVER_COMPACTION");
+        if anth_srv.len() == 0 {
+            anth_srv = env::var("BORG_ANTHROPIC_SERVER_COMPACTION") ?? "".to_string();
+        }
+        (anth_srv != "0") && (anth_srv != "false")
+    }
+
+    fn cancel_bg_compaction(&mut self, si: u64) {
+        while self.sessions[si].bg_compact.stream.len() > 0 {
+            mut s := self.sessions[si].bg_compact.stream.remove(0);
+            if !s.finished() {
+                s.close();
+            }
+        }
+        self.sessions[si].bg_compact = empty_bg_compact_state();
+    }
+
+    fn cancel_bg_compaction_inflight(&mut self, si: u64) {
+        if self.sessions[si].bg_compact.phase == BgCompactPhase::Preparing {
+            self.cancel_bg_compaction(si);
+        }
+    }
+
+    fn fail_bg_compaction(&mut self, si: u64, turn_id: u64) {
+        self.cancel_bg_compaction(si);
+        self.sessions[si].bg_compact.failed_turn_id = turn_id;
+    }
+
+    fn absorb_bg_compact_usage(&mut self, si: u64, u: prov_types::UsageStats) {
+        is_anth := self.sessions[si].bg_compact.family == .Anthropic;
+        uncached := if is_anth {
+            u.input_tokens
+        } else if u.input_tokens >= u.cache_read_tokens {
+            u.input_tokens - u.cache_read_tokens
+        } else {
+            0
+        };
+        p_in := self.sessions[si].bg_compact.step_usage.input_tokens;
+        p_out := self.sessions[si].bg_compact.step_usage.output_tokens;
+        p_cr := self.sessions[si].bg_compact.step_usage.cache_read_tokens;
+        p_cw := self.sessions[si].bg_compact.step_usage.cache_write_tokens;
+        p_re := self.sessions[si].bg_compact.step_usage.reasoning_tokens;
+        prev_unc := if is_anth {
+            p_in
+        } else if p_in >= p_cr {
+            p_in - p_cr
+        } else {
+            0
+        };
+        prev_any := (p_in + p_out + p_cr + p_cw + p_re) > 0;
+        now_any := (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens + u.reasoning_tokens) > 0;
+        if !prev_any && now_any {
+            self.sessions[si].usage_calls += 1;
+        }
+        if uncached > prev_unc { self.sessions[si].usage_input += uncached - prev_unc; }
+        if u.cache_read_tokens > p_cr { self.sessions[si].usage_cached += u.cache_read_tokens - p_cr; }
+        if u.cache_write_tokens > p_cw { self.sessions[si].usage_cache_write += u.cache_write_tokens - p_cw; }
+        if u.output_tokens > p_out { self.sessions[si].usage_output += u.output_tokens - p_out; }
+        if u.reasoning_tokens > p_re { self.sessions[si].usage_reasoning += u.reasoning_tokens - p_re; }
+        self.sessions[si].bg_compact.step_usage = u;
+    }
+
+    fn bg_compact_matches(&self, si: u64) -> bool {
+        if !self.effective_background_compaction() || self.is_acp(si) {
+            return false;
+        }
+        bg := &self.sessions[si].bg_compact;
+        if bg.phase == BgCompactPhase::Off {
+            return false;
+        }
+        if (bg.provider != self.provider_id(si)) || (bg.model != self.sessions[si].model) {
+            return false;
+        }
+        hist := &self.sessions[si].projector.history;
+        if self.sessions[si].projector.compacted_through_seq != bg.compacted_through_seq {
+            return false;
+        }
+        if (bg.split_index == 0) || (bg.split_index > hist.len()) {
+            return false;
+        }
+        if hist[bg.split_index - 1].seq != bg.cut_last_seq {
+            return false;
+        }
+        rt_context::split_is_pair_safe(hist, bg.split_index)
+    }
+
+    fn bg_compact_fits(&mut self, si: u64, budget: &rt_context::TokenBudget, summary_tokens: u64) -> bool {
+        soft := budget.soft_limit();
+        if soft == 0 {
+            return false;
+        }
+        used_now := self.effective_context_tokens(si);
+        prefix_tok := self.sessions[si].projector.prefix.tokens();
+        bg_split := self.sessions[si].bg_compact.split_index;
+        bg_dropped_est := self.sessions[si].bg_compact.dropped_tokens_est;
+        bg_kept_hist_est := self.sessions[si].bg_compact.kept_hist_at_cut_est;
+        bg_used_at_cut := self.sessions[si].bg_compact.used_at_cut;
+        mut kept_tail_est: u64 = 0;
+        for k, m in &self.sessions[si].projector.history {
+            if k >= bg_split {
+                kept_tail_est += rt_context::message_tokens(m);
+            }
+        }
+        est_after := prefix_tok + summary_tokens + kept_tail_est;
+        hist_est_at_cut := bg_dropped_est + bg_kept_hist_est;
+        hist_used_at_cut := if bg_used_at_cut > prefix_tok { bg_used_at_cut - prefix_tok } else { 0 };
+        kept_hist_scaled := if hist_est_at_cut > 0 {
+            (hist_used_at_cut * bg_kept_hist_est) / hist_est_at_cut
+        } else {
+            bg_kept_hist_est
+        };
+        tail_growth := if used_now > bg_used_at_cut { used_now - bg_used_at_cut } else { 0 };
+        projected_after := prefix_tok + kept_hist_scaled + summary_tokens + tail_growth;
+        (est_after < soft) && (projected_after < soft)
+    }
+
+    fn build_compaction_stream_request(
+        &mut self,
+        si: u64,
+        split_idx: u64,
+        mode: CompactMode,
+        allow_retry: bool
+    ) -> (prov_router::Family, prov_types::HttpRequest, prov_router::RetryPolicy)? {
         self.ensure_frozen_prefix(si);
-        split_idx := self.sessions[si].turn.compact.split_index;
         compact_rid := uuid_text(&new_uuid());
-        mut req_opt: prov_types::TurnRequest? = None;
+        no_retry := prov_router::RetryPolicy { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0, max_retry_after_ms: 0 };
+        if mode == CompactMode::OpenAiApiServer {
+            p := self.provider_id(si);
+            if (p != "openai") && (p != "codex") {
+                return None;
+            }
+            auth := self.auth() ?? return None;
+            base := self.cfg.provider_base.bytes().copy();
+            cred := fresh_credential(&auth, .OpenAI, &base, prov_auth::now_ms(), "OpenAI") ?? return None;
+            if cred.billing != .ApiKey {
+                return None;
+            }
+            route := prov_router::responses_route(&cred) ?? return None;
+            msgs := self.history_slice(si, split_idx);
+            if msgs.len() == 0 {
+                return None;
+            }
+            req := self.turn_request_with_messages(si, msgs, f"compact-api-{compact_rid}");
+            mut http := prov_openai::build_responses_compact_request(&req, &route);
+            if base.len() > 0 {
+                http = prov_router::with_base(http, &base);
+            }
+            return Some((prov_router::Family::ResponsesCompact, http, no_retry));
+        }
         if mode == CompactMode::AnthropicServer {
             p := self.provider_id(si);
             if (p != "claude") && (p != "anthropic") {
-                return false;
+                return None;
             }
             mut msgs := self.history_slice(si, split_idx);
             if msgs.len() == 0 {
-                return false;
+                return None;
             }
             // Ensure trailing user message for Anthropic alternation if split ends on assistant.
             if msgs[msgs.len() - 1].role == .Assistant {
                 msgs.push(prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("Compact conversation context.".to_string())] });
             }
             req := self.turn_request_with_messages(si, msgs, f"compact-anth-{compact_rid}");
-            auth := self.auth() ?? return false;
+            auth := self.auth() ?? return None;
             base := self.cfg.provider_base.bytes().copy();
-            cred := fresh_credential(&auth, .Claude, &base, prov_auth::now_ms(), "Claude") ?? return false;
-            mut route := prov_router::anthropic_route(&cred) ?? return false;
+            cred := fresh_credential(&auth, .Claude, &base, prov_auth::now_ms(), "Claude") ?? return None;
+            mut route := prov_router::anthropic_route(&cred) ?? return None;
             route.fast = self.sessions[si].fast || self.sessions[si].ultrafast;
             route.refusal_fallback = !self.sessions[si].is_scout && self.settings.capabilities.effective().claude_refusal_fallback;
             if cred.billing == .Subscription {
@@ -8022,25 +8216,13 @@ impl Daemon {
             if base.len() > 0 {
                 http = prov_router::with_base(http, &base);
             }
-            mut limits := prov_router::default_limits();
-            limits.connect_timeout_ms = 10000;
-            limits.read_timeout_ms = 120000;
-            policy := prov_router::RetryPolicy { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0, max_retry_after_ms: 0 };
-            self.sessions[si].turn.family = .Anthropic;
-            self.sessions[si].turn.compact.mode = CompactMode::AnthropicServer;
-            self.sessions[si].turn.compact.text = "".to_string();
-            self.sessions[si].turn.compact.server.clear();
-            self.sessions[si].turn.step_usage = prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 };
-            self.sessions[si].turn.stream.clear();
-            self.sessions[si].turn.stream.push(prov_router::start_turn(.Anthropic, http, policy, limits));
-            self.sessions[si].turn.phase = Phase::Compact;
-            self.sessions[si].turn.saw_done = false;
-            return true;
+            return Some((prov_router::Family::Anthropic, http, no_retry));
         }
+        mut req_opt: prov_types::TurnRequest? = None;
         if mode == CompactMode::CodexServer {
             mut msgs := self.history_slice(si, split_idx);
             if msgs.len() == 0 {
-                return false;
+                return None;
             }
             mut trig_parts := prov_types::ContentPart[];
             trig_parts.push(.CompactionTrigger);
@@ -8049,7 +8231,7 @@ impl Daemon {
         } else if mode == CompactMode::InPlace {
             mut msgs := self.history_slice(si, split_idx);
             if msgs.len() == 0 {
-                return false;
+                return None;
             }
             mut ask := prov_types::ContentPart[];
             ask.push(.Text(IN_PLACE_COMPACTION_PROMPT.bytes().text()));
@@ -8077,33 +8259,371 @@ impl Daemon {
             });
         }
         let Some(req) = req_opt else {
-            return false;
+            return None;
         };
         match self.build_http_for_req(si, req) {
             tup: (prov_router::Family, prov_types::HttpRequest, prov_auth::Billing, bool) => {
                 (family, http, billing, _) := tup;
                 if (mode == CompactMode::CodexServer) && ((family != .Responses) || (billing != prov_auth::Billing::Subscription)) {
-                    return false;
+                    return None;
                 }
-                mut limits := prov_router::default_limits();
-                limits.connect_timeout_ms = 10000;
-                limits.read_timeout_ms = 120000;
-                policy := prov_router::RetryPolicy { max_attempts: 2, base_delay_ms: 500, max_delay_ms: 4000, max_retry_after_ms: 10000 };
-                self.sessions[si].turn.family = family;
-                self.sessions[si].turn.compact.mode = mode;
-                self.sessions[si].turn.compact.text = "".to_string();
-                self.sessions[si].turn.compact.server.clear();
-                self.sessions[si].turn.step_usage = prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 };
-                self.sessions[si].turn.stream.clear();
-                self.sessions[si].turn.stream.push(prov_router::start_turn(family, http, policy, limits));
-                self.sessions[si].turn.phase = Phase::Compact;
-                self.sessions[si].turn.saw_done = false;
-                return true;
+                policy := if allow_retry {
+                    prov_router::RetryPolicy { max_attempts: 2, base_delay_ms: 500, max_delay_ms: 4000, max_retry_after_ms: 10000 }
+                } else {
+                    no_retry
+                };
+                Some((family, http, policy))
             },
             e: DaemonError => {
-                return false;
+                _ := e;
+                None
             }
         }
+    }
+
+    fn launch_compaction_stream(&mut self, si: u64, mode: CompactMode) -> bool {
+        split_idx := self.sessions[si].turn.compact.split_index;
+        let Some(built) = self.build_compaction_stream_request(si, split_idx, mode, true) else {
+            return false;
+        };
+        (family, http, policy) := built;
+        mut limits := prov_router::default_limits();
+        limits.connect_timeout_ms = 10000;
+        limits.read_timeout_ms = 120000;
+        self.sessions[si].turn.family = family;
+        self.sessions[si].turn.compact.mode = mode;
+        self.sessions[si].turn.compact.text = "".to_string();
+        self.sessions[si].turn.compact.server.clear();
+        self.sessions[si].turn.step_usage = prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 };
+        self.sessions[si].turn.stream.clear();
+        self.sessions[si].turn.stream.push(prov_router::start_turn(family, http, policy, limits));
+        self.sessions[si].turn.phase = Phase::Compact;
+        self.sessions[si].turn.saw_done = false;
+        true
+    }
+
+    fn launch_bg_compaction_stream(&mut self, si: u64, mode: CompactMode) -> bool {
+        split_idx := self.sessions[si].bg_compact.split_index;
+        let Some(built) = self.build_compaction_stream_request(si, split_idx, mode, false) else {
+            return false;
+        };
+        (family, http, policy) := built;
+        mut limits := prov_router::default_limits();
+        limits.connect_timeout_ms = 10000;
+        limits.read_timeout_ms = 120000;
+        while self.sessions[si].bg_compact.stream.len() > 0 {
+            mut old := self.sessions[si].bg_compact.stream.remove(0);
+            if !old.finished() {
+                old.close();
+            }
+        }
+        self.sessions[si].bg_compact.phase = BgCompactPhase::Preparing;
+        self.sessions[si].bg_compact.mode = mode;
+        self.sessions[si].bg_compact.family = family;
+        self.sessions[si].bg_compact.text = "".to_string();
+        self.sessions[si].bg_compact.server.clear();
+        self.sessions[si].bg_compact.step_usage = prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 };
+        self.sessions[si].bg_compact.stream.push(prov_router::start_turn(family, http, policy, limits));
+        true
+    }
+
+    fn maybe_start_background_compaction(&mut self, si: u64) {
+        if !self.effective_background_compaction() || self.is_acp(si) || self.sessions[si].archived {
+            return;
+        }
+        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase == Phase::Compact) {
+            return;
+        }
+        if self.sessions[si].compaction.len() == 0 {
+            return;
+        }
+        if self.sessions[si].bg_compact.phase != BgCompactPhase::Off {
+            return;
+        }
+        turn_id := self.sessions[si].turn.id;
+        if (self.sessions[si].bg_compact.failed_turn_id != 0) && (self.sessions[si].bg_compact.failed_turn_id == turn_id) {
+            return;
+        }
+        (budget, keep_recent) := self.sync_compaction_budget(si);
+        soft_limit := budget.soft_limit();
+        pct := self.settings.compaction.background_threshold_percent;
+        if (soft_limit == 0) || (pct == 0) || (pct >= 100) {
+            return;
+        }
+        bg_trigger := (soft_limit * pct) / 100;
+        used := self.effective_context_tokens(si);
+        if (bg_trigger == 0) || (used < bg_trigger) {
+            return;
+        }
+        hist_len := self.sessions[si].projector.history.len();
+        if (self.sessions[si].bg_compact.no_split_history_len != 0) && (self.sessions[si].bg_compact.no_split_history_len == hist_len) {
+            return;
+        }
+        planned := rt_context::plan_compaction_split(&self.sessions[si].projector.history, keep_recent);
+        let Some(split) = planned else {
+            self.sessions[si].bg_compact.no_split_history_len = hist_len;
+            return;
+        };
+        hist_tok := split.dropped_tokens + split.kept_tokens;
+        prefix_tok := self.sessions[si].projector.prefix.tokens();
+        kept_at_cut_est := prefix_tok + split.kept_tokens;
+        hist_used := if used > prefix_tok { used - prefix_tok } else { 0 };
+        kept_hist_scaled := if hist_tok > 0 { (hist_used * split.kept_tokens) / hist_tok } else { split.kept_tokens };
+        kept_at_cut_scaled := prefix_tok + kept_hist_scaled;
+        est_summary := (soft_limit / 10).min(1500);
+        // Only prepare when the cut frees a meaningful slice of history and leaves room below soft_limit.
+        if (hist_tok == 0) || (split.dropped_tokens * 4 < hist_tok) || (kept_at_cut_est + est_summary >= soft_limit) || (kept_at_cut_scaled + est_summary >= soft_limit) {
+            self.sessions[si].bg_compact.no_split_history_len = hist_len;
+            return;
+        }
+        mut through: u64 = 0;
+        for k, m in &self.sessions[si].projector.history {
+            if (k < split.index) && (m.seq > through) {
+                through = m.seq;
+            }
+        }
+        cut_last_seq := self.sessions[si].projector.history[split.index - 1].seq;
+        compacted_through := self.sessions[si].projector.compacted_through_seq;
+        prov := self.provider_id(si);
+        self.sessions[si].bg_compact.provider = prov.bytes().text();
+        self.sessions[si].bg_compact.model = self.sessions[si].model.bytes().text();
+        self.sessions[si].bg_compact.split_index = split.index;
+        self.sessions[si].bg_compact.through_seq = through;
+        self.sessions[si].bg_compact.cut_last_seq = cut_last_seq;
+        self.sessions[si].bg_compact.compacted_through_seq = compacted_through;
+        self.sessions[si].bg_compact.dropped_tokens_est = split.dropped_tokens;
+        self.sessions[si].bg_compact.kept_hist_at_cut_est = split.kept_tokens;
+        self.sessions[si].bg_compact.used_at_cut = used;
+        self.sessions[si].bg_compact.no_split_history_len = 0;
+        self.sessions[si].bg_compact.started_ms = mono_ms();
+        mut launched := false;
+        bounded_only := split.dropped_tokens >= budget.usable();
+        if !bounded_only && ((prov == "openai") || (prov == "codex")) {
+            launched = self.launch_bg_compaction_stream(si, CompactMode::OpenAiApiServer);
+            if !launched {
+                launched = self.launch_bg_compaction_stream(si, CompactMode::CodexServer);
+            }
+        }
+        if !launched && !bounded_only && ((prov == "claude") || (prov == "anthropic")) && (used >= 50000) && self.anthropic_server_compaction_enabled() {
+            launched = self.launch_bg_compaction_stream(si, CompactMode::AnthropicServer);
+        }
+        if !launched && !bounded_only {
+            launched = self.launch_bg_compaction_stream(si, CompactMode::InPlace);
+        }
+        if !launched {
+            launched = self.launch_bg_compaction_stream(si, CompactMode::TextFold);
+        }
+        if !launched {
+            self.fail_bg_compaction(si, turn_id);
+        }
+    }
+
+    fn finish_bg_compaction(&mut self, si: u64, ok: bool) {
+        while self.sessions[si].bg_compact.stream.len() > 0 {
+            mut s := self.sessions[si].bg_compact.stream.remove(0);
+            if !s.finished() {
+                s.close();
+            }
+        }
+        if !self.bg_compact_matches(si) || self.sessions[si].archived {
+            self.cancel_bg_compaction(si);
+            return;
+        }
+        mode := self.sessions[si].bg_compact.mode;
+        mut ready := false;
+        if ok {
+            if ((mode == CompactMode::OpenAiApiServer) || (mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && (self.sessions[si].bg_compact.server.len() > 0) {
+                ready = true;
+            } else if (mode != CompactMode::AnthropicServer) && (mode != CompactMode::OpenAiApiServer) {
+                txt := self.sessions[si].bg_compact.text.bytes().trim().text();
+                if txt.len() > 0 {
+                    self.sessions[si].bg_compact.text = txt;
+                    ready = true;
+                }
+            }
+        }
+        if ready {
+            self.sessions[si].bg_compact.phase = BgCompactPhase::Ready;
+            return;
+        }
+        if (mode == CompactMode::OpenAiApiServer) && self.launch_bg_compaction_stream(si, CompactMode::CodexServer) {
+            return;
+        }
+        if ((mode == CompactMode::OpenAiApiServer) || (mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && self.launch_bg_compaction_stream(si, CompactMode::InPlace) {
+            return;
+        }
+        if ((mode == CompactMode::OpenAiApiServer) || (mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer) || (mode == CompactMode::InPlace)) && self.launch_bg_compaction_stream(si, CompactMode::TextFold) {
+            return;
+        }
+        tid := self.sessions[si].turn.id;
+        self.fail_bg_compaction(si, tid);
+    }
+
+    fn step_bg_compactions(&mut self) {
+        if !self.effective_background_compaction() {
+            for si in self.sessions.len() {
+                if self.sessions[si].bg_compact.phase != BgCompactPhase::Off {
+                    self.cancel_bg_compaction(si);
+                }
+            }
+            return;
+        }
+        for si in self.sessions.len() {
+            if self.sessions[si].bg_compact.phase != BgCompactPhase::Preparing {
+                continue;
+            }
+            if !self.bg_compact_matches(si) || self.sessions[si].archived {
+                self.cancel_bg_compaction(si);
+                continue;
+            }
+            if self.sessions[si].bg_compact.stream.len() == 0 {
+                tid := self.sessions[si].turn.id;
+                self.fail_bg_compaction(si, tid);
+                continue;
+            }
+            mut stream := self.sessions[si].bg_compact.stream.remove(0);
+            events := stream.poll_step(&mut self.http_pool);
+            self.sessions[si].bg_compact.stream.push(stream);
+            mut settled := false;
+            for ev in events {
+                if self.sessions[si].bg_compact.phase != BgCompactPhase::Preparing {
+                    settled = true;
+                    break;
+                }
+                match ev {
+                    .TextDelta(t) => {
+                        self.sessions[si].bg_compact.text.append(&t);
+                    },
+                    .CompactionBlock(cb) => {
+                        self.sessions[si].bg_compact.server.push(rt_context::ServerCompactionPart {
+                            provider: cb.provider,
+                            id: cb.id,
+                            content: cb.content,
+                            encrypted_content: cb.encrypted_content
+                        });
+                    },
+                    .UsageUpdate(u) => {
+                        self.absorb_bg_compact_usage(si, u);
+                    },
+                    .TurnDone(_) => {
+                        self.finish_bg_compaction(si, true);
+                        settled = true;
+                        break;
+                    },
+                    .ProviderError(_) | .RateLimited(_) => {
+                        self.finish_bg_compaction(si, false);
+                        settled = true;
+                        break;
+                    },
+                    _ => {}
+                }
+            }
+            if !settled
+                && (self.sessions[si].bg_compact.phase == BgCompactPhase::Preparing)
+                && (self.sessions[si].bg_compact.stream.len() > 0)
+                && self.sessions[si].bg_compact.stream[0].finished() {
+                self.finish_bg_compaction(si, false);
+            }
+        }
+    }
+
+    // Applies a ready background compaction immediately or promotes an in-flight one into
+    // `Phase::Compact` so work already done is not thrown away. Returns false when nothing usable
+    // is available (cleaning up stale state) so normal foreground compaction can proceed.
+    fn try_adopt_bg_compaction(
+        &mut self,
+        si: u64,
+        budget: &rt_context::TokenBudget,
+        used: u64,
+        resume_stream: bool,
+        force_overflow: bool
+    ) -> bool {
+        if !self.bg_compact_matches(si) {
+            self.cancel_bg_compaction(si);
+            return false;
+        }
+        phase := self.sessions[si].bg_compact.phase;
+        if phase == BgCompactPhase::Ready {
+            mode := self.sessions[si].bg_compact.mode;
+            is_srv := ((mode == CompactMode::OpenAiApiServer) || (mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && (self.sessions[si].bg_compact.server.len() > 0);
+            summary_tok := if is_srv {
+                c := &self.sessions[si].bg_compact.server[0];
+                4 + (c.content.len() + 3) / 4 + (c.encrypted_content.len() + 3) / 4
+            } else {
+                rt_context::message_tokens(&rt_context::ContextMessage::text(.CompactionSummary, &self.sessions[si].bg_compact.text))
+            };
+            if !self.bg_compact_fits(si, budget, summary_tok) {
+                self.cancel_bg_compaction(si);
+                return false;
+            }
+            split_idx := self.sessions[si].bg_compact.split_index;
+            through := self.sessions[si].bg_compact.through_seq;
+            was_active := self.sessions[si].turn.active;
+            if !was_active {
+                id := self.sessions[si].next_turn;
+                self.sessions[si].next_turn += 1;
+                self.sessions[si].turn.id = id;
+            }
+            mut committed := false;
+            if is_srv {
+                item := self.sessions[si].bg_compact.server.remove(0);
+                self.cancel_bg_compaction(si);
+                committed = self.commit_server_compaction_item(si, split_idx, through, item, true);
+            } else {
+                txt := self.sessions[si].bg_compact.text.bytes().text();
+                self.cancel_bg_compaction(si);
+                committed = self.commit_text_compaction(si, split_idx, through, &txt, b"Background-compacted");
+            }
+            if committed && !was_active {
+                self.save_session_prefs(si);
+            }
+            return committed;
+        }
+        if (phase == BgCompactPhase::Preparing) && (self.sessions[si].bg_compact.stream.len() > 0) {
+            est_summary := (budget.soft_limit() / 10).min(1500);
+            if !self.bg_compact_fits(si, budget, est_summary) {
+                self.cancel_bg_compaction(si);
+                return false;
+            }
+            was_active := self.sessions[si].turn.active;
+            if !was_active {
+                id := self.sessions[si].next_turn;
+                self.sessions[si].next_turn += 1;
+                self.sessions[si].turn.active = true;
+                self.sessions[si].turn.id = id;
+            }
+            self.cancel_warm(si);
+            stream := self.sessions[si].bg_compact.stream.remove(0);
+            family := self.sessions[si].bg_compact.family;
+            mode := self.sessions[si].bg_compact.mode;
+            split_idx := self.sessions[si].bg_compact.split_index;
+            through := self.sessions[si].bg_compact.through_seq;
+            txt := self.sessions[si].bg_compact.text.bytes().text();
+            step_usage := self.sessions[si].bg_compact.step_usage;
+            mut srv := rt_context::ServerCompactionPart[];
+            while self.sessions[si].bg_compact.server.len() > 0 {
+                srv.push(self.sessions[si].bg_compact.server.remove(0));
+            }
+            self.sessions[si].bg_compact = empty_bg_compact_state();
+            self.sessions[si].turn.family = family;
+            self.sessions[si].turn.compact.mode = mode;
+            self.sessions[si].turn.compact.split_index = split_idx;
+            self.sessions[si].turn.compact.through_seq = through;
+            self.sessions[si].turn.compact.resume_stream = resume_stream;
+            self.sessions[si].turn.compact.force_overflow = force_overflow;
+            self.sessions[si].turn.compact.start_emitted = false;
+            self.sessions[si].turn.compact.text = txt;
+            self.sessions[si].turn.compact.server = srv;
+            self.sessions[si].turn.step_usage = step_usage;
+            self.sessions[si].turn.stream.clear();
+            self.sessions[si].turn.stream.push(stream);
+            self.sessions[si].turn.phase = Phase::Compact;
+            self.sessions[si].turn.saw_done = false;
+            self.emit_compaction_started(si, used);
+            return true;
+        }
+        self.cancel_bg_compaction(si);
+        false
     }
 
     fn maybe_start_compaction(&mut self, si: u64, manual: bool, resume_stream: bool, force_overflow: bool) -> bool {
@@ -8121,6 +8641,13 @@ impl Daemon {
         soft_limit := if is_acp { self.acp_compaction_soft_limit(si) } else { budget.soft_limit() };
         if !manual && !force_overflow && (used < soft_limit) {
             return false;
+        }
+        // Adopt a ready (instant swap) or in-flight background compaction before micro-compaction
+        // or starting a fresh foreground pass.
+        if !is_acp && (self.sessions[si].bg_compact.phase != BgCompactPhase::Off) {
+            if self.try_adopt_bg_compaction(si, &budget, used, resume_stream, force_overflow) {
+                return true;
+            }
         }
         // Tier 1: Cheapest reduction first (durable micro-compaction of old tool outputs).
         if !manual && !force_overflow && !is_acp {
@@ -8171,6 +8698,7 @@ impl Daemon {
                     self.sessions[si].turn.id = id;
                 }
                 self.cancel_warm(si);
+                self.cancel_bg_compaction(si);
                 self.sessions[si].turn.compact.split_index = split_idx;
                 self.sessions[si].turn.compact.through_seq = through;
                 self.sessions[si].turn.compact.resume_stream = resume_stream;
@@ -8230,6 +8758,7 @@ impl Daemon {
             self.sessions[si].turn.id = id;
         }
         self.cancel_warm(si);
+        self.cancel_bg_compaction(si);
 
         prov := self.provider_id(si);
         mut launched := false;
@@ -8237,28 +8766,15 @@ impl Daemon {
         // transcript directly instead of sending that prefix to each full-history route.
         bounded_only := force_overflow || (split.dropped_tokens >= budget.usable());
         if !bounded_only && ((prov == "openai") || (prov == "codex")) {
-            // Try OpenAI API-key `/v1/responses/compact` when on API billing; subscription uses
+            // Non-blocking OpenAI API-key `/v1/responses/compact`; subscription uses
             // streaming `compaction_trigger` below.
-            if let Some(api_item) = self.try_openai_api_server_compact(si, split.index) {
-                self.emit_compaction_started(si, used);
-                if !was_active {
-                    self.sessions[si].turn.active = false;
-                    self.sessions[si].turn.phase = Phase::Idle;
-                }
-                ok := self.commit_server_compaction_item(si, split.index, through, api_item);
-                self.sessions[si].turn.compact.start_emitted = false;
-                if !was_active {
-                    self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
-                }
-                return ok;
+            launched = self.launch_compaction_stream(si, CompactMode::OpenAiApiServer);
+            if !launched {
+                launched = self.launch_compaction_stream(si, CompactMode::CodexServer);
             }
-            launched = self.launch_compaction_stream(si, CompactMode::CodexServer);
         }
-        if !launched && !bounded_only && ((prov == "claude") || (prov == "anthropic")) && (used >= 50000) {
-            anth_srv := env::var("BORG_ANTHROPIC_SERVER_COMPACTION") ?? "".to_string();
-            if (anth_srv != "0") && (anth_srv != "false") {
-                launched = self.launch_compaction_stream(si, CompactMode::AnthropicServer);
-            }
+        if !launched && !bounded_only && ((prov == "claude") || (prov == "anthropic")) && (used >= 50000) && self.anthropic_server_compaction_enabled() {
+            launched = self.launch_compaction_stream(si, CompactMode::AnthropicServer);
         }
         if !launched && !bounded_only {
             launched = self.launch_compaction_stream(si, CompactMode::InPlace);
@@ -8340,10 +8856,10 @@ impl Daemon {
             }
         } else {
             if ok {
-                if ((mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && (self.sessions[si].turn.compact.server.len() > 0) {
+                if ((mode == CompactMode::OpenAiApiServer) || (mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && (self.sessions[si].turn.compact.server.len() > 0) {
                     item := self.sessions[si].turn.compact.server.remove(0);
-                    committed = self.commit_server_compaction_item(si, split_idx, through, item);
-                } else if mode != CompactMode::AnthropicServer {
+                    committed = self.commit_server_compaction_item(si, split_idx, through, item, false);
+                } else if (mode != CompactMode::AnthropicServer) && (mode != CompactMode::OpenAiApiServer) {
                     txt := self.sessions[si].turn.compact.text.bytes().trim().text();
                     if txt.len() > 0 {
                         committed = self.commit_text_compaction(si, split_idx, through, &txt, b"Compacted");
@@ -8351,10 +8867,13 @@ impl Daemon {
                 }
             }
             if !committed {
-                if ((mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && self.launch_compaction_stream(si, CompactMode::InPlace) {
+                if (mode == CompactMode::OpenAiApiServer) && self.launch_compaction_stream(si, CompactMode::CodexServer) {
                     return;
                 }
-                if ((mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer) || (mode == CompactMode::InPlace)) && self.launch_compaction_stream(si, CompactMode::TextFold) {
+                if ((mode == CompactMode::OpenAiApiServer) || (mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && self.launch_compaction_stream(si, CompactMode::InPlace) {
+                    return;
+                }
+                if ((mode == CompactMode::OpenAiApiServer) || (mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer) || (mode == CompactMode::InPlace)) && self.launch_compaction_stream(si, CompactMode::TextFold) {
                     return;
                 }
                 if force_overflow {
@@ -8760,6 +9279,9 @@ impl Daemon {
             },
             .UsageUpdate(u) => {
                 self.absorb_step_usage(si, u);
+                if self.sessions[si].turn.phase == Phase::Stream {
+                    self.maybe_start_background_compaction(si);
+                }
             },
             .RateLimited(r) => {
                 self.recover_turn(si, r.code.bytes(), f"rate limited ({r.code}): {r.message}".bytes(), true, r.retry_after_secs);
@@ -8981,6 +9503,9 @@ impl Daemon {
         self.retire_stream(si);
         self.sessions[si].turn.retries = 0;
         self.sessions[si].turn.compacted = false;
+        if !cancelled {
+            self.maybe_start_background_compaction(si);
+        }
         if use_tools {
             self.sessions[si].turn.phase = Phase::Tools;
             self.sessions[si].turn.call_index = 0;
@@ -9800,6 +10325,7 @@ impl Daemon {
             self.stop_active_goal(si, .Paused);
         }
         self.cancel_warm(si);
+        self.cancel_bg_compaction_inflight(si);
         self.cancel_mcp_cells_for(si, why);
         if !self.sessions[si].turn.active {
             if pending_human.len() > 0 {
@@ -17510,6 +18036,13 @@ impl Daemon {
                 self.settings = fc.borg;
                 self.search_backend = fc.search_backend;
                 self.search_keys = fc.search_keys;
+                if !self.effective_background_compaction() {
+                    for si in self.sessions.len() {
+                        if self.sessions[si].bg_compact.phase != BgCompactPhase::Off {
+                            self.cancel_bg_compaction(si);
+                        }
+                    }
+                }
             },
             e: DaemonError => {}
         }
@@ -17570,6 +18103,7 @@ impl Daemon {
         self.sessions[x].baseline_effort = "".to_string();
         self.sessions[x].cache.frozen_prefix_key = "".to_string();
         self.cancel_warm(x);
+        self.cancel_bg_compaction(x);
         if !self.is_acp(x) && (self.sessions[x].turn.phase != Phase::Acp) {
             self.close_acp_session(x);
         } else {
@@ -19547,6 +20081,7 @@ impl Daemon {
                 mut ws := self.sessions[si].cache.warm_stream.remove(0);
                 ws.close();
             }
+            self.cancel_bg_compaction(si);
         }
         while self.mcp_cells.len() > 0 {
             mut mc := self.mcp_cells.remove(0);
