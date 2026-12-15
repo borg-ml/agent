@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.27.1)
+## Unreleased (since 0.27.2)
+
+## 0.27.2 (2026-12-15)
 
 - `borg update`, `borg status`, `borg doctor`, `borgd status`, and the TUI now detect when the
   running local `borgd` differs from the installed `borg` version instead of silently reconnecting
