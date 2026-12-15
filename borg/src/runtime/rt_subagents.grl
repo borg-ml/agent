@@ -643,7 +643,7 @@ impl GoalPlanManager {
         &mut self,
         session: &borg_types::SessionId,
         status: GoalStatus?,
-        objective: &str?,
+        objective: (&str)?,
         token_budget: u64?,
         clear_budget: bool,
         authorize_resume: bool

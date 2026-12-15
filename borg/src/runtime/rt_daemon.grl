@@ -15147,7 +15147,7 @@ impl Daemon {
                 } else {
                     return derr(b"goal.control action must be set, pause, resume, complete, blocked, or clear");
                 };
-                obj_opt: &str? = if objective.len() > 0 { Some(&objective) } else { None };
+                obj_opt: (&str)? = if objective.len() > 0 { Some(&objective) } else { None };
                 match self.goals.modify_goal(&tsid, Some(st), obj_opt, b, false, true) {
                     x: rt_subagents::Goal => x,
                     e: BorgError => { return berr("goal", &e); }
@@ -15711,7 +15711,7 @@ impl Daemon {
                     return derr(b"status must be active, paused, complete, blocked, or cleared");
                 }
             }
-            obj_opt: &str? = if obj.len() > 0 { Some(&obj) } else { None };
+            obj_opt: (&str)? = if obj.len() > 0 { Some(&obj) } else { None };
             b_opt: u64? = if budget > 0 { Some(budget) } else { None };
             if status_opt.is_none() && obj_opt.is_none() && b_opt.is_none() {
                 return derr(b"update_goal requires at least one of status, objective, or token_budget");

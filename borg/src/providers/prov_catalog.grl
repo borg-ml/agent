@@ -177,7 +177,7 @@ fn parse_reasoning(model: &json::Value) -> (string[], bool) {
 }
 
 fn parse_image_support(model: &json::Value) -> i8 {
-    mut mods: &json::Value? = None;
+    mut mods: (&json::Value)? = None;
     if let Some(m) = model.get("modalities") {
         if let Some(inp) = m.get("input") {
             if inp.as_array().is_some() {

@@ -1275,7 +1275,7 @@ fn usage_line(out: &mut u8[], width: u64, label: &[u8], value: &[u8]) {
     out.append(value);
 }
 
-fn json_items<a>(v: &a json::Value, key: &[u8]) -> &a json::Value[]? {
+fn json_items<a>(v: &a json::Value, key: &[u8]) -> (&a json::Value[])? {
     k := key.to_str() ?? return None;
     f := v.get(k) ?? return None;
     f.as_array()

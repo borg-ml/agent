@@ -238,7 +238,7 @@ fn cap_poll_push(fds: &mut u8[], fd: i64) {
 
 // Runs `argv` with blocking stdout/stderr pipes (avoiding Grail's O_NONBLOCK host::pipe, which
 // causes child processes like Wayland wl-paste to hit EAGAIN and silently truncate large images).
-pub fn run_capture(argv: &u8[][], env_entries: &u8[][]?, max_out: u64, max_err: u64) -> CaptureOutput? {
+pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err: u64) -> CaptureOutput? {
     if argv.len() == 0 {
         return None;
     }
@@ -378,7 +378,7 @@ pub fn run_capture(argv: &u8[][], env_entries: &u8[][]?, max_out: u64, max_err: 
 // Runs `argv` feeding `stdin_data` directly into a blocking stdin pipe (with stdout/stderr
 // redirected to /dev/null so clipboard daemons like wl-copy/xclip exit cleanly without hanging),
 // returning true iff all bytes were written and the child exited with status 0.
-pub fn run_feed_stdin(argv: &u8[][], env_entries: &u8[][]?, stdin_data: &[u8]) -> bool {
+pub fn run_feed_stdin(argv: &u8[][], env_entries: (&u8[][])?, stdin_data: &[u8]) -> bool {
     if argv.len() == 0 {
         return false;
     }

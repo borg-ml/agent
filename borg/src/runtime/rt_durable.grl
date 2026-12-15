@@ -611,7 +611,7 @@ impl DurableStore {
     pub fn upsert_session(
         &self,
         session: &SessionId,
-        parent: &SessionId?,
+        parent: (&SessionId)?,
         team_path: &str,
         cwd: &str,
         provider: &str,
@@ -1216,7 +1216,7 @@ impl DurableStore {
     }
 
     // Up to `limit` hits for an FTS5 MATCH query, best (lowest bm25) first.
-    pub fn search(&self, query: &str, session: &SessionId?, limit: u32) -> BorgError!SearchHit[] {
+    pub fn search(&self, query: &str, session: (&SessionId)?, limit: u32) -> BorgError!SearchHit[] {
         q := cs(query.bytes());
         mut sc := u8[];
         if let Some(s) = session {
@@ -1818,7 +1818,7 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
 // Classifies every unsettled effect (of `session`, or all sessions) after a restart.
 pub fn reconcile_inflight(
     store: &DurableStore,
-    session: &SessionId?
+    session: (&SessionId)?
 ) -> BorgError!RecoveredEffect[] {
     mut sc := u8[];
     if let Some(s) = session {

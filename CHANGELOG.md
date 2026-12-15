@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.1)
 
+- Source builds now use Grail 0.8.0. The build scripts select the pinned compiler automatically.
+
 ## 0.27.1 (2026-12-14)
 
 - Desktop `computer_use` covers the rest of the `@oai/sky` surface through the same
