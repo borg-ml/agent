@@ -1622,6 +1622,20 @@ fn rpc_client(st: &mut Stats) {
     welcome(&mut prompt);
     answer(&mut prompt, "settings.get", "{\"has_any_credentials\":false}");
     check(st, "a prompt run (no first-run flag) never opens Settings", tui_widgets::top_overlay(&prompt.state).0 == 0);
+
+    // Local daemon version mismatch surfaces a warning notice once and clears on match.
+    mut vm := connected_app(100, 30);
+    vm.local_daemon = true;
+    vm.client_version = "0.27.1".bytes().copy();
+    welcome(&mut vm);
+    answer(&mut vm, "daemon.status", "{\"version\":\"0.25.14\",\"self_update_enabled\":false}");
+    notice_s := vm.model.notice.to_text_lossy();
+    check(st, "stale local daemon shows mismatch warning notice", vm.model.notice_warn && notice_s.contains("0.25.14") && notice_s.contains("0.27.1") && notice_s.contains("self-update disabled"));
+    vm.model.notice.clear();
+    vm.model.notice_warn = false;
+    vm.call_rpc("daemon.status", "{}");
+    answer(&mut vm, "daemon.status", "{\"version\":\"0.27.1\",\"self_update_enabled\":true}");
+    check(st, "matching local daemon version shows no mismatch warning", !vm.model.notice_warn && (vm.model.notice.len() == 0));
 }
 
 fn notice_event(session: &[u8], block_id: u64, code: &[u8], text: &[u8]) -> tui_app::ClientEvent {

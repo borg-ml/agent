@@ -2254,7 +2254,13 @@ pub struct AppController {
     // True when an in-flight `sessions.list` RPC requested `include_subagents: false`.
     sessions_list_top_only: bool,
     // Deferred `borg resume` (latest top-level session) waiting for authoritative `sessions.list`.
-    pending_resume_latest: bool
+    pending_resume_latest: bool,
+    // True when connected to the local borgd socket (enables client/daemon version check).
+    pub local_daemon: bool,
+    // Version of the running `borg` client binary (empty in unit tests).
+    pub client_version: u8[],
+    // Last mismatched daemon version warned about so repeated connects do not spam.
+    version_mismatch_warned: u8[]
 }
 
 impl AppController {
@@ -2361,7 +2367,10 @@ impl AppController {
             tool_return_follow_tail: true,
             sessions_synced: false,
             sessions_list_top_only: false,
-            pending_resume_latest: false
+            pending_resume_latest: false,
+            local_daemon: false,
+            client_version: u8[],
+            version_mismatch_warned: u8[]
         }
     }
 
@@ -6524,6 +6533,8 @@ impl AppController {
             self.mcp_auth_reply(method, result);
         } else if method == "pair.create" {
             self.pair_reply(result);
+        } else if method == "daemon.status" {
+            self.daemon_status_reply(result);
         } else if method == "sessions.list" {
             self.apply_session_list(result);
         } else if method == "goal.get" {
@@ -7021,6 +7032,34 @@ impl AppController {
         jtext(m)
     }
 
+    fn daemon_status_reply(&mut self, result: &json::Value) {
+        if !self.local_daemon || (self.client_version.len() == 0) {
+            return;
+        }
+        ver := text_of(result, "version");
+        if ver.len() == 0 {
+            return;
+        }
+        if ver == self.client_version {
+            self.version_mismatch_warned.clear();
+            return;
+        }
+        if self.version_mismatch_warned == ver {
+            return;
+        }
+        self.version_mismatch_warned = ver.copy();
+        ver_s := ver.to_text_lossy();
+        cli_s := self.client_version.to_text_lossy();
+        hint := if borg_paths::windows() { "taskkill /IM borgd.exe /F" } else { "pkill -x borgd" };
+        msg := if opt_bool(result, "self_update_enabled") == Some(false) {
+            f"Local borgd is running {ver_s} (client is {cli_s}) with self-update disabled — restart borgd (`{hint}`)"
+        } else {
+            f"Local borgd is running {ver_s} (client is {cli_s}) — run `borg update --force` or `{hint}`"
+        };
+        self.notice(msg.bytes(), true);
+        self.notice_until_ms = self.now_ms + 30000;
+    }
+
     fn on_link_ready(&mut self) {
         if self.connected() {
             if self.pending_default_model.len() != 0 {
@@ -7034,6 +7073,9 @@ impl AppController {
         }
         params := self.settings_get_params();
         self.call_rpc("settings.get", &params);
+        if self.local_daemon && (self.client_version.len() != 0) {
+            self.call_rpc("daemon.status", "{}");
+        }
         if self.pending_resume_latest {
             self.request_top_level_sessions();
         }
@@ -11408,7 +11450,9 @@ pub struct RunOptions {
     pub offline_reason: u8[],
     pub wait_local: bool,
     // A slash command to run once the TUI is up (`borg login` opens `/login`).
-    pub slash: u8[]
+    pub slash: u8[],
+    // Client binary version for local daemon mismatch detection.
+    pub client_version: u8[]
 }
 
 fn poll_add_events(fds: &mut u8[], fd: i64, events: u64) {
@@ -12065,6 +12109,8 @@ pub fn run(opts: RunOptions) -> i32 {
     app.model.connecting = opts.client != 0;
     app.model.splash_seed = net_tunnel::wall_ms();
     app.client = opts.client;
+    app.local_daemon = opts.target.kind == .Local;
+    app.client_version = opts.client_version.copy();
     app.first_run = opts.prompt.len() == 0;
     app.browser = (env_or("DISPLAY").len() != 0) || (env_or("WAYLAND_DISPLAY").len() != 0);
     app.system_clipboard = true;

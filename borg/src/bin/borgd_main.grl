@@ -465,13 +465,21 @@ fn status(cli: &Cli) -> u64 {
         return 0;
     }
     pid := rt_daemon::jget_u64(r, b"pid", 0);
+    ver := rt_daemon::jget_str(r, b"version");
     host := rt_daemon::jget_str(r, b"host_id");
     sessions := rt_daemon::jget_u64(r, b"sessions", 0);
     clients := rt_daemon::jget_u64(r, b"clients", 0);
     relay := rt_daemon::jget_bool(r, b"relay_connected");
     recovered := rt_daemon::jget_u64(r, b"recovered_effects", 0);
     s := text(&sock);
-    println(f"borgd: running (pid {pid}, {s})");
+    if ver.len() > 0 {
+        println(f"borgd: running {ver} (pid {pid}, {s})");
+        if ver != rt_daemon::VERSION {
+            println(f"  warning    running borgd {ver} differs from installed {rt_daemon::VERSION} — restart borgd");
+        }
+    } else {
+        println(f"borgd: running (pid {pid}, {s})");
+    }
     println(f"  host id    {host}");
     println(f"  sessions   {sessions}");
     println(f"  clients    {clients}");

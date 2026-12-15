@@ -266,6 +266,16 @@ fn triplet(v: &[u8]) -> u64[]? {
     Some(fields)
 }
 
+pub fn compare_versions(a: &[u8], b: &[u8]) -> i64? {
+    va := triplet(a) ?? return None;
+    vb := triplet(b) ?? return None;
+    for i in 3 {
+        if va[i] < vb[i] { return Some(-1); }
+        if va[i] > vb[i] { return Some(1); }
+    }
+    Some(0)
+}
+
 fn has_asset(release: &json::Value, name: &[u8]) -> bool {
     assets := release.get("assets") ?? return false;
     for i in assets.len() {
@@ -324,7 +334,7 @@ pub fn run(current: &[u8], check: bool) -> u8[]? {
         } else {
             if !install_unix(&triple, &tag, asset.bytes()) { return None; }
         }
-        println(f"Updated Borg to {version}. New clients will use it; the local daemon upgrades when idle.");
+        println(f"Updated Borg to {version}.");
     } else {
         println(f"Borg {version} is available. Run `borg update` to install it.");
     }

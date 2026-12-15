@@ -1113,6 +1113,12 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
 
     // 2. Identical content rewrite and non-executable content must NOT trigger self-update.
     check(t, d.is_idle_for_update(), "daemon starts idle for update");
+    mut srpc := rpc_open(&f"{root}/run/borgd.sock");
+    st_idle := rpc(&mut srpc, &mut d, 1, "daemon.status", "{}");
+    st_idle_txt := json::to_text(&st_idle);
+    check(t, contains(st_idle_txt.bytes(), b"\"self_update_enabled\":true") && contains(st_idle_txt.bytes(), b"\"idle_for_update\":true"), f"daemon.status reports self_update_enabled and idle_for_update ({st_idle_txt})");
+    ho_cur := rpc(&mut srpc, &mut d, 2, "daemon.update.handoff", "{}");
+    check(t, contains(json::to_text(&ho_cur).bytes(), b"\"status\":\"current\""), f"handoff reports current before replacement ({json::to_text(&ho_cur)})");
     time::sleep_ms(30).ignore();
     check(t, d.step(10), "unchanged exe keeps running");
     check(t, !d.update_ready, "unchanged exe does not set update_ready");
@@ -1138,15 +1144,20 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     check(t, !d.is_idle_for_update(), "active pairing window blocks idle self-update");
     write_text(&fake_exe, "#!/bin/sh\necho borgd-v2-updated\n");
     chmod_exec(&fake_exe);
+    ho_busy := rpc(&mut srpc, &mut d, 3, "daemon.update.handoff", "{}");
+    check(t, contains(json::to_text(&ho_busy).bytes(), b"\"status\":\"busy\""), f"handoff defers with busy while work is active ({json::to_text(&ho_busy)})");
+    check(t, !d.update_ready, "busy handoff does not set update_ready");
     time::sleep_ms(30).ignore();
     check(t, d.step(10), "daemon stays running while busy");
     check(t, !d.update_ready, "update_ready deferred while busy");
 
-    // 4. Once busy work clears, the next step immediately sets update_ready and stops cleanly.
+    // 4. Once busy work clears, daemon.update.handoff triggers an immediate idle restart.
     d.pairings.clear();
     check(t, d.is_idle_for_update(), "daemon becomes idle after work clears");
-    check(t, !d.step(10), "daemon stops cleanly once idle with ready update");
+    ho_go := rpc(&mut srpc, &mut d, 4, "daemon.update.handoff", "{}");
+    check(t, contains(json::to_text(&ho_go).bytes(), b"\"status\":\"restarting\""), f"idle handoff restarts immediately ({json::to_text(&ho_go)})");
     check(t, d.update_ready, "update_ready set on idle handoff");
+    rpc_close(&srpc);
 
     d.shutdown();
     rm_rf(root.bytes());

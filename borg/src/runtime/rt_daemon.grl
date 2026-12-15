@@ -569,11 +569,24 @@ fn default_worker_script() -> string {
         return over.text();
     }
     exe := process::executable();
-    d := borg_paths::dir_of(&exe);
-    for rel in [b"../share/borg/python/borg_worker.py", b"../../python/borg_worker.py", b"../python/borg_worker.py", b"python/borg_worker.py"] {
-        p := path_join(&d, rel);
-        if fs::exists(&p) {
-            return p.text();
+    mut dirs := u8[][borg_paths::dir_of(&exe)];
+    // Resolve symlinks (e.g. Homebrew or ~/bin/borgd -> <prefix>/bin/borgd on macOS where
+    // _NSGetExecutablePath retains the symlink path).
+    match fs::path(&exe).canonicalize() {
+        canon: fs::Path => {
+            cd := borg_paths::dir_of(&canon.to_bytes());
+            if (cd.len() > 0) && (cd != dirs[0]) {
+                dirs.push(cd);
+            }
+        },
+        e: fs::Error => {}
+    }
+    for d in &dirs {
+        for rel in [b"../share/borg/python/borg_worker.py", b"../../python/borg_worker.py", b"../python/borg_worker.py", b"python/borg_worker.py"] {
+            p := path_join(d, rel);
+            if fs::exists(&p) {
+                return p.text();
+            }
         }
     }
     "python/borg_worker.py".to_string()
@@ -1815,6 +1828,11 @@ struct Session {
     // This session's persistent Code Mode workers (Python, Bun) while no cell holds them.
     worker: tool_codemode::CodeWorker[],
     bun_worker: tool_codemode::CodeWorker[],
+    // Tracks Code Mode startup failures so a session whose Python/Bun runtimes cannot start
+    // falls back automatically to native tools (exec, read_file, list_files, search_files, etc.).
+    code_mode_py_failed: bool,
+    code_mode_bun_failed: bool,
+    code_mode_fallback: bool,
     // Nested waits of this session's cells, and the results of recently finished background jobs
     // (id -> summary) for `await_watchers`.
     cell_waits: CellWait[],
@@ -3672,6 +3690,9 @@ impl Daemon {
             bg_cells: BgCell[],
             worker: tool_codemode::CodeWorker[],
             bun_worker: tool_codemode::CodeWorker[],
+            code_mode_py_failed: false,
+            code_mode_bun_failed: false,
+            code_mode_fallback: false,
             cell_waits: CellWait[],
             lsp_waits: LspWait[],
             bg_finished: json::Member[],
@@ -7455,17 +7476,43 @@ impl Daemon {
         out
     }
 
+    fn use_direct_tools(&self, si: u64) -> bool {
+        if self.sessions[si].code_mode_fallback {
+            return true;
+        }
+        py_wc := self.make_worker_config(si, b"python");
+        bun_wc := self.make_worker_config(si, b"javascript");
+        !tool_codemode::runtime_likely_available(&py_wc) && !tool_codemode::runtime_likely_available(&bun_wc)
+    }
+
+    fn prefix_key(&self, si: u64) -> string {
+        scout_tag := if self.sessions[si].is_scout { "1" } else { "0" };
+        fb_tag := if self.use_direct_tools(si) { "1" } else { "0" };
+        f"{self.provider_id(si)}|{scout_tag}|{fb_tag}|{self.sessions[si].agent}"
+    }
+
     fn compute_prefix_pair(&self, si: u64) -> (string, prov_types::ToolSpec[]) {
         prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
         scout := self.sessions[si].is_scout;
         flat := self.flat_capabilities(scout);
+        direct := self.use_direct_tools(si);
         mut tools := prov_types::ToolSpec[];
-        re_tool := tool_codemode::runtime_exec_tool();
-        tools.push(prov_types::ToolSpec {
-            name: re_tool.name,
-            description: re_tool.description,
-            input_schema: prov_types::parse_json(re_tool.input_schema_json.bytes()) ?? jobj(json::Member[])
-        });
+        if direct {
+            for t in &flat {
+                tools.push(prov_types::ToolSpec {
+                    name: t.name.bytes().text(),
+                    description: t.description.bytes().text(),
+                    input_schema: prov_types::parse_json(t.input_schema_json.bytes()) ?? jobj(json::Member[])
+                });
+            }
+        } else {
+            re_tool := tool_codemode::runtime_exec_tool();
+            tools.push(prov_types::ToolSpec {
+                name: re_tool.name,
+                description: re_tool.description,
+                input_schema: prov_types::parse_json(re_tool.input_schema_json.bytes()) ?? jobj(json::Member[])
+            });
+        }
         for t in &prefix.tools {
             if t.name == SEND_USER_MESSAGE_TOOL {
                 tools.push(prov_types::ToolSpec {
@@ -7479,7 +7526,11 @@ impl Daemon {
         tools.sort_by(|a, b| a.name < b.name);
         mut sys := prefix.system_prompt.bytes().text();
         sys.append("\n\n");
-        sys.append(&tool_codemode::code_mode_instructions(&flat));
+        if direct {
+            sys.append("Code Mode runtimes (Python/Bun) are unavailable in this session. Call the provided native tools directly (`exec`, `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, etc.) instead of `runtime_exec`.");
+        } else {
+            sys.append(&tool_codemode::code_mode_instructions(&flat));
+        }
         ident := self.subagent_identity_appendix(si);
         if ident.len() > 0 {
             sys.append(&ident);
@@ -7505,8 +7556,7 @@ impl Daemon {
     }
 
     fn ensure_frozen_prefix(&mut self, si: u64) {
-        scout_tag := if self.sessions[si].is_scout { "1" } else { "0" };
-        key := f"{self.provider_id(si)}|{scout_tag}|{self.sessions[si].agent}";
+        key := self.prefix_key(si);
         if (self.sessions[si].cache.frozen_prefix_key == key) && (self.sessions[si].cache.frozen_system.len() > 0) {
             return;
         }
@@ -7622,8 +7672,7 @@ impl Daemon {
                 out_msgs.push(prov_types::Message { role: prov_types::Role::User, content: prov_types::ContentPart[.Text(note)] });
             }
         }
-        scout_tag := if self.sessions[si].is_scout { "1" } else { "0" };
-        want_key := f"{self.provider_id(si)}|{scout_tag}|{self.sessions[si].agent}";
+        want_key := self.prefix_key(si);
         (sys, tools) := if (self.sessions[si].cache.frozen_prefix_key == want_key) && (self.sessions[si].cache.frozen_system.len() > 0) {
             (self.sessions[si].cache.frozen_system.bytes().text(), Daemon::clone_tool_specs(&self.sessions[si].cache.frozen_tools))
         } else {
@@ -11514,10 +11563,19 @@ impl Daemon {
     fn make_worker_config(&self, si: u64, runtime: &[u8]) -> tool_codemode::WorkerConfig {
         mut wc := tool_codemode::config_for_runtime(runtime, self.cfg.worker_script.bytes(), self.sessions[si].cwd.bytes());
         wc.python = self.cfg.python.bytes().text();
-        if let Some(bun_bin) = env::var("BORG_BUN_RUNTIME") {
-            if bun_bin.bytes().trim().len() > 0 {
-                wc.bun = bun_bin.bytes().trim().text();
+        mut bun_over := "".to_string();
+        for h in &self.cfg.env {
+            if h.name == "BORG_BUN_RUNTIME" {
+                bun_over = h.value.bytes().trim().text();
             }
+        }
+        if bun_over.len() == 0 {
+            if let Some(bun_bin) = env::var("BORG_BUN_RUNTIME") {
+                bun_over = bun_bin.bytes().trim().text();
+            }
+        }
+        if bun_over.len() > 0 {
+            wc.bun = bun_over;
         }
         wc
     }
@@ -11743,8 +11801,27 @@ impl Daemon {
         }
         self.record_captures(si, &cell.run.outcome.captures);
         self.attach_turn_result_images(si, &cell.run.outcome.images);
+        mut note := cell.temp_note.bytes().text();
+        if !cell.run.outcome.ok && (cell.run.outcome.error_type == "WorkerStartError") {
+            other_fam := if cell.family == "javascript" { b"python" } else { b"javascript" };
+            if cell.family == "javascript" {
+                self.sessions[si].code_mode_bun_failed = true;
+            } else {
+                self.sessions[si].code_mode_py_failed = true;
+            }
+            other_failed := if cell.family == "javascript" { self.sessions[si].code_mode_py_failed } else { self.sessions[si].code_mode_bun_failed };
+            other_wc := self.make_worker_config(si, other_fam);
+            if other_failed || !tool_codemode::runtime_likely_available(&other_wc) {
+                self.sessions[si].code_mode_fallback = true;
+                self.sessions[si].cache.frozen_prefix_key = "".to_string();
+                self.sessions[si].cache.frozen_system = "".to_string();
+                self.sessions[si].cache.frozen_tools = prov_types::ToolSpec[];
+                if note.len() > 0 { note.append(" "); }
+                note.append("Code Mode runtimes could not start; direct native tools (exec, read_file, list_files, search_files, write_file, edit_file, etc.) are now enabled for this session. Call them directly instead of runtime_exec.");
+            }
+        }
         out := &cell.run.outcome;
-        doc := tool_codemode::outcome_json(out, cell.runtime.bytes(), cell.temp_note.bytes());
+        doc := tool_codemode::outcome_json(out, cell.runtime.bytes(), note.bytes());
         ok := out.ok;
         content := json::to_text(&doc);
         if cell.handle.len() > 0 {
@@ -17830,7 +17907,9 @@ impl Daemon {
             jm("turns_completed", jint(self.turns_completed)),
             jm("storage_degraded", jbool(self.is_storage_degraded())),
             jm("disk_full", jbool(self.is_disk_full())),
-            jm("storage_error", jstr(self.storage_error_text().bytes()))
+            jm("storage_error", jstr(self.storage_error_text().bytes())),
+            jm("self_update_enabled", jbool(self.update_exe.len() > 0)),
+            jm("idle_for_update", jbool(self.is_idle_for_update()))
         ])
     }
 
@@ -17838,7 +17917,7 @@ impl Daemon {
         if method == b"daemon.status" {
             return self.status_json();
         }
-        if method == b"daemon.update.force" {
+        if (method == b"daemon.update.force") || (method == b"daemon.update.handoff") {
             if self.conns[i].wire != Wire::Local { return derr(b"local socket required"); }
             if self.update_exe.len() == 0 { return derr(b"daemon self-update is disabled"); }
             path := self.update_exe.bytes().copy();
@@ -17846,6 +17925,9 @@ impl Daemon {
             hash := read_executable_hash(&path) ?? return derr(b"cannot read replacement daemon");
             if hash == self.update_base_hash {
                 return jobj(json::Member[jm("status", jstr(b"current"))]);
+            }
+            if (method == b"daemon.update.handoff") && !self.is_idle_for_update() {
+                return jobj(json::Member[jm("status", jstr(b"busy"))]);
             }
             self.update_ready = true;
             self.stopping = true;

@@ -958,6 +958,40 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
     mut sock_detail := sock.copy();
     sock_detail.append(if alive { " (accepting)" } else { " (not running)" });
     check(&mut checks, "borgd socket", alive, false, &sock_detail);
+    if alive {
+        if let Some(st) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 3000) {
+            if let Some(r) = st.get("result") {
+                dver := field_text(r, "version");
+                if dver.len() != 0 {
+                    ver_ok := dver == VERSION.bytes();
+                    dver_s := text(&dver);
+                    hint := restart_daemon_hint();
+                    ver_detail := if ver_ok {
+                        dver.copy()
+                    } else {
+                        f"{dver_s} (client is {VERSION}; run `borg update --force` or `{hint}`)".bytes().copy()
+                    };
+                    check(&mut checks, "borgd version", ver_ok, false, &ver_detail);
+                }
+                degraded := field_bool(r, "storage_degraded");
+                df := field_bool(r, "disk_full");
+                serr := field_text(r, "storage_error");
+                serr_s := text(&serr);
+                st_detail := if !degraded {
+                    "durable".bytes().copy()
+                } else if df && (serr.len() != 0) {
+                    f"memory-only (disk full: {serr_s})".bytes().copy()
+                } else if df {
+                    "memory-only (disk full)".bytes().copy()
+                } else if serr.len() != 0 {
+                    f"memory-only ({serr_s})".bytes().copy()
+                } else {
+                    "memory-only (storage unavailable)".bytes().copy()
+                };
+                check(&mut checks, "borgd storage", !degraded, false, &st_detail);
+            }
+        }
+    }
     cfg := tui_app::config_dir();
     have_dev := read_file(&cfg, "device.key").len() != 0;
     have_psk := read_file(&cfg, "psk").len() == 32;
@@ -1029,10 +1063,44 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
 
 // ---- borg status ----
 
+fn restart_daemon_hint() -> &'static str {
+    if borg_paths::windows() { "taskkill /IM borgd.exe /F" } else { "pkill -x borgd" }
+}
+
 fn status() -> u64 {
     sock := tui_app::borgd_socket();
     if tui_app::socket_alive(&sock) {
         s := text(&sock);
+        if let Some(st) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 3000) {
+            if let Some(r) = st.get("result") {
+                dver := field_text(r, "version");
+                if dver.len() != 0 {
+                    dver_s := text(&dver);
+                    println(f"borgd: running {dver_s} ({s})");
+                    if dver != VERSION.bytes() {
+                        hint := restart_daemon_hint();
+                        println(f"  warning: client is {VERSION}, local borgd is {dver_s} — run `borg update --force` or `{hint}`");
+                    }
+                } else {
+                    println(f"borgd: running ({s})");
+                }
+                if field_bool(r, "storage_degraded") {
+                    df := field_bool(r, "disk_full");
+                    serr := field_text(r, "storage_error");
+                    serr_s := text(&serr);
+                    if df && (serr.len() != 0) {
+                        println(f"  warning: storage is memory-only (disk full: {serr_s})");
+                    } else if df {
+                        println("  warning: storage is memory-only (disk full)");
+                    } else if serr.len() != 0 {
+                        println(f"  warning: storage is memory-only ({serr_s})");
+                    } else {
+                        println("  warning: storage is memory-only (storage unavailable)");
+                    }
+                }
+                return 0;
+            }
+        }
         println(f"borgd: running ({s})");
         return 0;
     }
@@ -1051,22 +1119,101 @@ fn update(rest: &u8[][]) -> u64 {
         else { println("Usage: borg update [--check|--force]"); return 2; }
     }
     if force && check { println("borg update: --check and --force cannot be combined"); return 2; }
-    _ := borg_update::run(VERSION.bytes(), check) ?? return 1;
-    if !force { return 0; }
+    installed := borg_update::run(VERSION.bytes(), check) ?? return 1;
+    installed_s := installed.to_text_lossy();
+    hint := restart_daemon_hint();
     sock := tui_app::borgd_socket();
-    if !tui_app::socket_alive(&sock) { return 0; }
-    params := json::Value::Object(json::Member[]);
-    let Some(reply) = local_rpc_at(&sock, b"daemon.update.force", params, 5000) else {
-        println("borg update: local daemon did not confirm the forced handoff");
-        return 1;
-    };
-    let Some(result) = reply.get("result") else {
-        reason := field_text(&reply, b"error").to_text_lossy();
-        println(f"borg update: forced handoff failed ({reason}); the local daemon still upgrades when idle");
-        return 1;
-    };
-    if field_text(result, b"status") == b"restarting" { println("Restarting the local daemon; busy work may be interrupted."); }
-    else { println("The local daemon has no pending binary update."); }
+    if !tui_app::socket_alive(&sock) {
+        if !check && (installed != VERSION.bytes()) {
+            println(f"New clients and borgd will use {installed_s} on next launch.");
+        }
+        return 0;
+    }
+    mut running_ver := u8[];
+    if let Some(st) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 3000) {
+        if let Some(r) = st.get("result") {
+            running_ver = field_text(r, "version");
+        }
+    }
+    running_s := running_ver.to_text_lossy();
+    if check {
+        if (running_ver.len() != 0) && (running_ver != VERSION.bytes()) {
+            println(f"Note: local borgd is still running {running_s} (installed: {VERSION}). Restart it with `borg update --force` or `{hint}`.");
+        }
+        return 0;
+    }
+    if force {
+        params := json::Value::Object(json::Member[]);
+        let Some(reply) = local_rpc_at(&sock, b"daemon.update.force", params, 5000) else {
+            println(f"borg update: local daemon did not confirm the forced handoff; restart it manually with `{hint}`.");
+            return 1;
+        };
+        let Some(result) = reply.get("result") else {
+            reason := field_text(&reply, b"error").to_text_lossy();
+            println(f"borg update: forced handoff failed ({reason}). Restart borgd manually with `{hint}`, then reopen borg.");
+            return 1;
+        };
+        if field_text(result, b"status") == b"restarting" {
+            println("Restarting the local daemon; busy work may be interrupted.");
+        } else if (running_ver.len() != 0) && (running_ver != installed) {
+            println(f"borg update: local borgd is still running {running_s} (installed: {installed_s}); restart it manually with `{hint}`.");
+            return 1;
+        } else {
+            println("The local daemon has no pending binary update.");
+        }
+        return 0;
+    }
+    if (running_ver.len() != 0) && (running_ver == installed) {
+        return 0;
+    }
+    // Try an immediate idle-safe handoff so `borg update && borg` does not connect to a stale
+    // daemon, and so stuck daemons (such as <= 0.25.14 with broken stat/self-update) are caught.
+    if let Some(reply) = local_rpc_at(&sock, b"daemon.update.handoff", json::Value::Object(json::Member[]), 5000) {
+        if let Some(result) = reply.get("result") {
+            st := field_text(result, b"status");
+            if st == b"restarting" {
+                if running_ver.len() != 0 {
+                    println(f"Restarting idle local borgd ({running_s} -> {installed_s}).");
+                } else {
+                    println(f"Restarting idle local borgd to {installed_s}.");
+                }
+                return 0;
+            }
+            if st == b"busy" {
+                println(f"Local borgd is still running {running_s} (active work in progress); it will upgrade to {installed_s} when idle, or run `borg update --force`.");
+                return 0;
+            }
+            if (running_ver.len() != 0) && (running_ver != installed) {
+                println(f"Warning: local borgd is running {running_s} from a different path than this {installed_s} install. Restart it with `{hint}` to use {installed_s}.");
+            }
+            return 0;
+        }
+        reason := field_text(&reply, b"error");
+        reason_s := reason.to_text_lossy();
+        if reason.starts_with(b"unknown method") {
+            // Older daemon without `daemon.update.handoff`: <= 0.25.14 on Intel macOS cannot
+            // self-restart because of the 32-bit struct stat bug.
+            if borg_update::compare_versions(&running_ver, b"0.26.0") == Some(-1) {
+                println(f"Warning: local borgd is still running {running_s} (installed: {installed_s}) and may not self-restart automatically. Run `{hint}`, then reopen borg.");
+            } else if running_ver.len() != 0 {
+                println(f"Local borgd is still running {running_s}; it upgrades when idle, or run `borg update --force` / `{hint}`.");
+            } else {
+                println("New clients will use it; the local daemon upgrades when idle.");
+            }
+            return 0;
+        }
+        if running_ver.len() != 0 {
+            println(f"Warning: local borgd is still running {running_s} (installed: {installed_s}) and cannot self-restart ({reason_s}). Run `{hint}`, then reopen borg.");
+        } else {
+            println(f"Warning: local borgd cannot self-restart ({reason_s}). Run `{hint}`, then reopen borg.");
+        }
+        return 0;
+    }
+    if running_ver.len() != 0 {
+        println(f"Warning: local borgd is still running {running_s} (installed: {installed_s}) and did not confirm handoff. Run `{hint}`, then reopen borg.");
+    } else {
+        println("New clients will use it; the local daemon upgrades when idle.");
+    }
     0
 }
 
@@ -1423,7 +1570,8 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
         pairing,
         offline_reason: reason,
         wait_local,
-        slash: slash.copy()
+        slash: slash.copy(),
+        client_version: VERSION.bytes().copy()
     };
     code := tui_app::run(opts);
     if opened.from_pair_uri && (client != 0) {

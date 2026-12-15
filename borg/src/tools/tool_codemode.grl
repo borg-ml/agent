@@ -6,7 +6,10 @@
 // caller handler), enforces timeouts (soft `cancel` frame, then a process-group kill and a lazy
 // respawn reported as `namespace_reset`), and shuts down without leaving processes behind.
 module tool_codemode;
+use borg_paths;
+use env;
 use ffi_sys;
+use fs;
 use host;
 use tool_builtins;
 use rt_context;
@@ -62,14 +65,158 @@ pub fn worker_family(runtime: &[u8]) -> &'static str {
 }
 
 // borg_worker_bun.js next to the given borg_worker.py.
-fn bun_script_for(python_script: &[u8]) -> string {
+pub fn bun_script_for(python_script: &[u8]) -> string {
     mut cut: u64 = 0;
     for i in python_script.len() {
-        if python_script[i] == b'/' {
+        if (python_script[i] == b'/') || (python_script[i] == b'\\') {
             cut = i + 1;
         }
     }
     f"{python_script[0..cut].text()}borg_worker_bun.js"
+}
+
+fn has_path_sep(p: &[u8]) -> bool {
+    for b in p {
+        if (b == b'/') || (b == b'\\') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_exec_file(p: &[u8]) -> bool {
+    meta := fs::metadata(p) ?? return false;
+    meta.is_file() && (borg_paths::windows() || ((meta.permissions() & 73) != 0))
+}
+
+pub fn script_exists(script: &[u8], cwd: &[u8]) -> bool {
+    if script.len() == 0 {
+        return false;
+    }
+    if fs::path(script).is_absolute() || (cwd.len() == 0) {
+        return fs::exists(script);
+    }
+    joined := fs::join(cwd, script).to_bytes();
+    fs::exists(&joined) || fs::exists(script)
+}
+
+fn candidate_bins(runtime: &[u8], configured: &[u8]) -> string[] {
+    mut out := string[];
+    if configured.len() > 0 {
+        out.push(configured.text());
+    }
+    // Only probe standard fallback locations when using a bare default executable name
+    // (never bypass an explicit path configured via --python, BORG_BUN_RUNTIME, or tests).
+    if (configured.len() == 0) || has_path_sep(configured) {
+        return out;
+    }
+    home := borg_paths::home();
+    mut extras := string[];
+    if runtime == b"javascript" {
+        if home.len() > 0 {
+            if borg_paths::windows() {
+                extras.push(fs::join(&home, ".bun/bin/bun.exe").to_bytes().text());
+            } else {
+                extras.push(fs::join(&home, ".bun/bin/bun").to_bytes().text());
+                extras.push(fs::join(&home, ".local/bin/bun").to_bytes().text());
+            }
+        }
+        if !borg_paths::windows() {
+            extras.push("/opt/homebrew/bin/bun".to_string());
+            extras.push("/usr/local/bin/bun".to_string());
+        }
+    } else {
+        @if target.os == .macos {
+            extras.push("/opt/homebrew/bin/python3".to_string());
+            extras.push("/usr/local/bin/python3".to_string());
+            extras.push("/Library/Frameworks/Python.framework/Versions/Current/bin/python3".to_string());
+        } else {
+            @if target.os == .linux {
+                extras.push("/usr/local/bin/python3".to_string());
+                extras.push("/usr/bin/python3".to_string());
+                if home.len() > 0 {
+                    extras.push(fs::join(&home, ".local/bin/python3").to_bytes().text());
+                }
+            } else {
+                @if target.os == .windows {
+                    if configured == b"python.exe" {
+                        extras.push("python3.exe".to_string());
+                    }
+                }
+            }
+        }
+    }
+    for e in extras {
+        if !has_path_sep(e.bytes()) || is_exec_file(e.bytes()) {
+            mut dup := false;
+            for prev in &out {
+                if prev == &e {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+fn on_path(name: &[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    if has_path_sep(name) {
+        return is_exec_file(name);
+    }
+    path_raw := match env::var("PATH") {
+        Some(v) => v.bytes().copy(),
+        None => if borg_paths::windows() { u8[] } else { b"/usr/local/bin:/usr/bin:/bin".copy() }
+    };
+    sep: u8 = if borg_paths::windows() { b';' } else { b':' };
+    mut start: u64 = 0;
+    while start <= path_raw.len() {
+        mut end := start;
+        while (end < path_raw.len()) && (path_raw[end] != sep) {
+            end += 1;
+        }
+        dir := path_raw[start..end];
+        if dir.len() > 0 {
+            cand := fs::join(dir, name).to_bytes();
+            if is_exec_file(&cand) {
+                return true;
+            }
+            if borg_paths::windows() && !name.to_lower().ends_with(b".exe") {
+                mut with_exe := name.copy();
+                with_exe.append(b".exe");
+                cand_exe := fs::join(dir, &with_exe).to_bytes();
+                if is_exec_file(&cand_exe) {
+                    return true;
+                }
+            }
+        }
+        if end >= path_raw.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    false
+}
+
+// Fast non-spawning check: does `cfg` have both a worker script and a candidate runtime binary?
+pub fn runtime_likely_available(cfg: &WorkerConfig) -> bool {
+    if !script_exists(cfg.script.bytes(), cfg.cwd.bytes()) {
+        return false;
+    }
+    primary := if cfg.runtime == "javascript" { cfg.bun.bytes() } else { cfg.python.bytes() };
+    cands := candidate_bins(cfg.runtime.bytes(), primary);
+    for c in &cands {
+        if on_path(c.bytes()) {
+            return true;
+        }
+    }
+    false
 }
 
 // The worker config serving `runtime` ("python", "javascript" or "typescript"); `python_script` is
@@ -364,24 +511,18 @@ impl CodeWorker {
         self.running
     }
 
-    // Spawns the worker and waits for its `hello`. A no-op while running.
-    pub fn start(&mut self) -> tool_builtins::ToolError!() {
-        if self.running {
-            return ();
-        }
-        mut argv := string[self.config.python.text(), "-B", self.config.script.text()];
+    fn start_with_bin(&mut self, bin: &[u8]) -> tool_builtins::ToolError!() {
+        mut argv := string[bin.text(), "-B", self.config.script.text()];
         if self.config.runtime == "javascript" {
-            argv = string[self.config.bun.text(), self.config.script.text()];
+            argv = string[bin.text(), self.config.script.text()];
         }
+        self.stderr_log = u8[];
+        self.stderr_dropped = 0;
         p := tool_builtins::spawn(&argv, self.config.cwd.bytes(), true)?;
         self.pid = p.id.pid.u64();
         self.proc = p;
         self.running = true;
         self.rbuf = u8[];
-        if self.started_before {
-            self.reset_pending = true;
-        }
-        self.started_before = true;
         deadline := tool_builtins::now_ms() + self.config.hello_timeout_ms;
         loop {
             match self.read_frame(deadline) {
@@ -408,6 +549,46 @@ impl CodeWorker {
                 }
             }
         }
+    }
+
+    // Spawns the worker and waits for its `hello`. A no-op while running.
+    pub fn start(&mut self) -> tool_builtins::ToolError!() {
+        if self.running {
+            return ();
+        }
+        if !script_exists(self.config.script.bytes(), self.config.cwd.bytes()) {
+            return tool_builtins::ToolError::Io(
+                f"Code Mode worker script not found: {self.config.script}"
+            );
+        }
+        primary := if self.config.runtime == "javascript" { self.config.bun.bytes().copy() } else { self.config.python.bytes().copy() };
+        cands := candidate_bins(self.config.runtime.bytes(), &primary);
+        mut first_err: tool_builtins::ToolError? = None;
+        for cand in &cands {
+            match self.start_with_bin(cand.bytes()) {
+                e: tool_builtins::ToolError => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                },
+                _ => {
+                    if self.config.runtime == "javascript" {
+                        self.config.bun = cand.bytes().text();
+                    } else {
+                        self.config.python = cand.bytes().text();
+                    }
+                    if self.started_before {
+                        self.reset_pending = true;
+                    }
+                    self.started_before = true;
+                    return ();
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return e;
+        }
+        tool_builtins::ToolError::Io("Code Mode runtime executable not configured".to_string())
     }
 
     // The worker's resident set size, 0 when it is not running.

@@ -983,6 +983,66 @@ fn test_codemode(t: &mut Tally, mock: &str) {
     check(t, a3 && a4 && contains(a4out.bytes(), b"[\"gone\",false]") && contains(a4out.bytes(), b"\"namespace_reset\":true"), f"codemode: an idle worker is stopped and reaped; the next call restarts it with namespace_reset ({a4out})");
     d.shutdown();
     rm_rf(root.bytes());
+
+    // Fallback when neither Python nor Bun can start:
+    // (a) When neither runtime binary exists up front, the session immediately exposes native tools.
+    root_miss := tmp_root("code-miss");
+    mut cfg_miss := daemon_cfg(&root_miss, mock);
+    cfg_miss.python = "/nonexistent/borg-no-python".to_string();
+    cfg_miss.env.push(hdr("BORG_BUN_RUNTIME", "/nonexistent/borg-no-bun"));
+    mut dm := rt_daemon::Daemon::start(cfg_miss).expect("start succeeds");
+    sim := dm.create_session(&new_cmd(), f"{root_miss}/ws".bytes(), b"miss", b"", b"").expect("create_session succeeds");
+    req_m := dm.turn_request(sim);
+    mut has_exec_m := false;
+    mut has_re_m := false;
+    for ts in &req_m.tools {
+        if ts.name == "exec" { has_exec_m = true; }
+        if ts.name == "runtime_exec" { has_re_m = true; }
+    }
+    check(t, has_exec_m && !has_re_m, "codemode fallback: missing runtimes expose native exec instead of runtime_exec");
+    dm.shutdown();
+    rm_rf(root_miss.bytes());
+
+    // (b) When python exists as a failing stub (e.g. macOS xcrun stub) and bun is absent,
+    // WorkerStartError triggers same-turn fallback so the next tool call runs native exec.
+    root_fb := tmp_root("code-fb");
+    stub_py := if fs::exists(b"/bin/false") { "/bin/false".to_string() } else { "/usr/bin/false".to_string() };
+    fb_script := f"{root_fb}/steps_provider.py";
+    fb_log := f"{root_fb}/results.log";
+    write_text(&fb_script, steps_provider_script());
+    mut fb_args := string[];
+    fb_args.push("[{\"name\": \"runtime_exec\", \"input\": {\"code\": \"1+1\"}}, {\"name\": \"exec\", \"input\": {\"cmd\": \"echo native-fallback-ok\"}}]".to_string());
+    fb_args.push(fb_log.bytes().text());
+    (fb_child, fb_hello) := start_script(&fb_script, &fb_args);
+    mut fb_prov := fb_child;
+    mut cfg_fb := daemon_cfg(&root_fb, &prov_types::text_of(&fb_hello, b"url"));
+    cfg_fb.python = stub_py.bytes().text();
+    cfg_fb.env.push(hdr("BORG_BUN_RUNTIME", "/nonexistent/borg-no-bun"));
+    mut dfb := rt_daemon::Daemon::start(cfg_fb).expect("start succeeds");
+    sifb := dfb.create_session(&new_cmd(), f"{root_fb}/ws".bytes(), b"fb", b"claude", b"mock-model").expect("create_session succeeds");
+    req_before := dfb.turn_request(sifb);
+    mut before_has_re := false;
+    for ts in &req_before.tools {
+        if ts.name == "runtime_exec" { before_has_re = true; }
+    }
+    check(t, before_has_re, "codemode fallback: starts in Code Mode when stub binary exists");
+    dfb.submit_prompt(sifb, b"run fallback check", false);
+    fb_deadline := now() + 30000;
+    while dfb.session_busy(sifb) && (now() < fb_deadline) {
+        dfb.step(5);
+    }
+    req_after := dfb.turn_request(sifb);
+    mut after_has_exec := false;
+    mut after_has_re := false;
+    for ts in &req_after.tools {
+        if ts.name == "exec" { after_has_exec = true; }
+        if ts.name == "runtime_exec" { after_has_re = true; }
+    }
+    fb_out := fs::read(fb_log.bytes()) ?? u8[];
+    check(t, after_has_exec && !after_has_re && contains(&fb_out, b"WorkerStartError") && contains(&fb_out, b"direct native tools") && contains(&fb_out, b"native-fallback-ok"), f"codemode fallback: WorkerStartError enables native exec in the same turn ({fb_out.to_text_lossy()})");
+    dfb.shutdown();
+    fb_prov.close(2000);
+    rm_rf(root_fb.bytes());
 }
 
 // A provider that answers with one tool call per step (argv[1], JSON) and logs each tool result's

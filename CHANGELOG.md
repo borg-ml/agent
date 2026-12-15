@@ -5,6 +5,17 @@ Git comparison.
 
 ## Unreleased (since 0.27.1)
 
+- `borg update`, `borg status`, `borg doctor`, `borgd status`, and the TUI now detect when the
+  running local `borgd` differs from the installed `borg` version instead of silently reconnecting
+  to a stale daemon. `borg update` now triggers an immediate idle-safe `daemon.update.handoff`
+  restart on healthy daemons and prints explicit manual restart instructions (`pkill -x borgd` /
+  `taskkill /IM borgd.exe /F`) when an older or self-update-disabled daemon cannot restart itself.
+- Hardened Code Mode worker discovery and added automatic native-tool fallback:
+  `default_worker_script` resolves symlinked `borgd` binaries, `bun_script_for` handles Windows
+  backslashes, default `python3`/`bun` startup probes standard install locations when the default
+  `PATH` binary is missing or exits at startup (e.g., macOS Xcode CLT stubs or `~/.bun/bin`), and
+  sessions automatically fall back to direct native tools (`exec`, `read_file`, `list_files`,
+  `search_files`, `write_file`, `edit_file`, etc.) when neither Python nor Bun can start.
 - Source builds now use Grail 0.8.0. The build scripts select the pinned compiler automatically.
 
 ## 0.27.1 (2026-12-14)
