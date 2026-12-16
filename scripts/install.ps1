@@ -155,8 +155,11 @@ try {
         # Refresh bundled runtime from the freshly downloaded archive so reinstalls upgrade cleanly.
         $extractedBin = Join-Path $extractDir 'bin'
         if (Test-Path $extractedBin) {
-            Stop-Process -Name borgd -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 300
+            Stop-Process -Name borgd,borg-relay,borg-capture -Force -ErrorAction SilentlyContinue
+            for ($w = 0; $w -lt 50; $w++) {
+                if (-not (Get-Process -Name borgd,borg-relay,borg-capture -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 100
+            }
             $cliRename = Join-Path $extractedBin 'borg-cli.exe'
             $cliTarget = Join-Path $extractedBin 'borg.exe'
             if ((Test-Path $cliRename) -and -not (Test-Path $cliTarget)) {
