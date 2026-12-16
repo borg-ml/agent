@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.27.2)
+## Unreleased (since 0.27.3)
+
+## 0.27.3 (2026-12-16)
 
 - Added T3-grade multi-device onboarding and background service commands:
   - `scripts/install.ps1` (Windows PowerShell 5.1+/7+ with SHA-256 verification, `REG_EXPAND_SZ`-safe User `PATH` updates, and `WM_SETTINGCHANGE` broadcast) and `scripts/install.sh` (macOS + Linux x86_64).
