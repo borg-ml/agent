@@ -1156,6 +1156,19 @@ fn test_peers(t: &mut Tally, mock: &str) {
     ex3_out := text_at(&ex3, b"stdout");
     check(t, rt_daemon::jget_bool(&ex3, b"ok") && (ex3_out.len() == 28000), f"remote.exec: streams >16 KiB chunked output intact (len={ex3_out.len()})");
 
+    // Exceed INITIAL_CREDIT (4 MiB) across multiple remote.exec calls on one live peer link so
+    // PeerLink must replenish GrantCredit continuously rather than stalling L1 replies forever.
+    mut big_ok := true;
+    for r_i in 3 {
+        ex_big := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 36 + r_i, "remote.exec", "{\"peer\":\"host-c\",\"cmd\":\"python3 -c 'print(\\\"M\\\" * 1800000, end=\\\"\\\")'\"}"), b"result");
+        if !rt_daemon::jget_bool(&ex_big, b"ok") || (text_at(&ex_big, b"stdout").len() != 1800000) {
+            big_ok = false;
+            break;
+        }
+    }
+    ex_after := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 39, "remote.exec", "{\"peer\":\"host-c\",\"cmd\":\"printf credit-ok\"}"), b"result");
+    check(t, big_ok && rt_daemon::jget_bool(&ex_after, b"ok") && (text_at(&ex_after, b"stdout") == "credit-ok"), f"remote.exec: PeerLink returns GrantCredit past 4 MiB INITIAL_CREDIT ({json::to_text(&ex_after)})");
+
     // Bidirectional reverse exec: host C executes on host D over the already-open inbound tunnel.
     d_host_hex := net_tunnel::hex(&d.keys.host_id).text();
     mut rc_rev := rpc_open(&f"{root_c}/run/borgd.sock");

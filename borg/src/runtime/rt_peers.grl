@@ -867,6 +867,28 @@ fn proto_ping(now_ms: u64) -> u8[] {
     net_tunnel::own(b.bytes())
 }
 
+const PEER_CREDIT_STEP: u64 = 1048576;
+
+fn proto_grant_credit(lane: u64, bytes: u64, frames: u64) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::GrantCreditBuilder::init_root(&mut b) ?? return u8[];
+    m.set_lane(&mut b, lane.wrap_u16()) ?? return u8[];
+    m.set_credit_bytes(&mut b, bytes.wrap_u32()) ?? return u8[];
+    m.set_credit_frames(&mut b, frames.wrap_u32()) ?? return u8[];
+    b.finish(borg_proto::Kind::GrantCredit.u8().u64()) ?? return u8[];
+    net_tunnel::own(b.bytes())
+}
+
+fn welcome_initial_credit(lane: u64, payload: &[u8]) -> u64 {
+    w := borg_proto::Welcome::decode(lane, payload) ?? return 0;
+    w.initial_credit_bytes().u64()
+}
+
+fn decode_grant_credit(lane: u64, payload: &[u8]) -> (u64, u64) {
+    g := borg_proto::GrantCredit::decode(lane, payload) ?? return (0, 0);
+    (g.lane().u64(), g.credit_bytes().u64())
+}
+
 // ---- Instances and the peer directory -------------------------------------------------------
 
 pub struct Instance {
@@ -1285,7 +1307,10 @@ struct PeerLink {
     route_cursor: u64,
     route_tries: u64,
     active_route: string,
-    active_addr: string
+    active_addr: string,
+    rx_consumed: u64[],
+    rx_frames: u64[],
+    credit_step: u64
 }
 
 impl PeerLink {
@@ -1299,6 +1324,9 @@ impl PeerLink {
             c.shutdown();
         }
         self.online = false;
+        self.rx_consumed = u64[0, 0, 0, 0];
+        self.rx_frames = u64[0, 0, 0, 0];
+        self.credit_step = PEER_CREDIT_STEP;
     }
 
     fn pump(&mut self) {
@@ -1331,9 +1359,40 @@ impl PeerLink {
 
     fn take_frames(&mut self) -> PeerFrame[] {
         mut out := PeerFrame[];
-        while let Some(f) = self.conn[0].tunnel.recv() {
-            if let Some(pf) = unwrap_frame(&f) {
+        loop {
+            f := self.conn[0].tunnel.recv() ?? break;
+            k := f.kind.u64();
+            if k == borg_proto::Kind::Welcome.u8().u64() {
+                ic := welcome_initial_credit(f.lane.u64(), f.payload[..]);
+                if ic > 0 {
+                    mut step := ic / 2;
+                    if step < 65536 {
+                        step = 65536;
+                    }
+                    if step > PEER_CREDIT_STEP {
+                        step = PEER_CREDIT_STEP;
+                    }
+                    self.credit_step = step;
+                }
+            } else if k == borg_proto::Kind::GrantCredit.u8().u64() {
+                (l, gbytes) := decode_grant_credit(f.lane.u64(), f.payload[..]);
+                if (l >= 1) && (l <= 3) && (gbytes > 0) {
+                    self.conn[0].tunnel.sched.grant_tx(l, gbytes);
+                }
+            } else if let Some(pf) = unwrap_frame(&f) {
                 out.push(pf);
+            }
+            li := f.lane.u64();
+            if (li >= 1) && (li <= 3) {
+                self.rx_consumed[li] += f.payload.len();
+                self.rx_frames[li] += 1;
+                if self.rx_consumed[li] >= self.credit_step {
+                    bytes := self.rx_consumed[li];
+                    frames := self.rx_frames[li];
+                    self.rx_consumed[li] = 0;
+                    self.rx_frames[li] = 0;
+                    self.send_proto(net_mux::L0_CONTROL, .GrantCredit, proto_grant_credit(li, bytes, frames));
+                }
             }
         }
         out
@@ -1352,7 +1411,7 @@ impl PeerLink {
 }
 
 fn new_link(peer: PeerRecord, now_ms: u64) -> PeerLink {
-    PeerLink { peer, conn: net_tunnel::TunnelLink[], online: false, backoff_ms: BACKOFF_MIN_MS, next_attempt_ms: now_ms, last_rx_ms: now_ms, last_ping_ms: now_ms, frames_rx: 0, next_flush_ms: now_ms, wake_hinted: false, last_error: "".to_string(), route_cursor: 0, route_tries: 0, active_route: "".to_string(), active_addr: "".to_string() }
+    PeerLink { peer, conn: net_tunnel::TunnelLink[], online: false, backoff_ms: BACKOFF_MIN_MS, next_attempt_ms: now_ms, last_rx_ms: now_ms, last_ping_ms: now_ms, frames_rx: 0, next_flush_ms: now_ms, wake_hinted: false, last_error: "".to_string(), route_cursor: 0, route_tries: 0, active_route: "".to_string(), active_addr: "".to_string(), rx_consumed: u64[0, 0, 0, 0], rx_frames: u64[0, 0, 0, 0], credit_step: PEER_CREDIT_STEP }
 }
 
 struct Endpoint {

@@ -160,7 +160,8 @@ pub fn main() -> u64 {
     check(&mut t, !net_xfer::safe_rel_path(b"../escape"), "safe_rel_path: rejects parent traversal");
     check(&mut t, !net_xfer::safe_rel_path(b"a/../b"), "safe_rel_path: rejects embedded ..");
     check(&mut t, !net_xfer::safe_rel_path(b"/abs/path"), "safe_rel_path: rejects leading slash");
-    check(&mut t, !net_xfer::safe_rel_path(b"C:drive"), "safe_rel_path: rejects colon");
+    check(&mut t, !net_xfer::safe_rel_path_for_os(b"C:drive", true), "safe_rel_path_for_os(win): rejects colon");
+    check(&mut t, net_xfer::safe_rel_path_for_os(b"pkg/libtraceevent-1:1.9.1-1-x86_64.pkg.tar.zst", false), "safe_rel_path_for_os(posix): allows colon in filename");
     check(&mut t, net_xfer::normalize_slashes(b"C:\\Users\\foo\\") == b"C:/Users/foo", "normalize_slashes: converts backslashes and trims trailing slash");
 
     // 3. Live TLS 1.3 pinned push, 0-byte file, directory sync, resume-skip, pull, bad token, wrong cert
