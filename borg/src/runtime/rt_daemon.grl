@@ -18319,6 +18319,10 @@ impl Daemon {
             return jobj(json::Member[jm("ok", jbool(true)), jm("session_id", jstr(self.sessions[si].key.bytes()))]);
         }
         if method == b"pair.create" {
+            if jget_bool(params, b"auto_enable") && (self.direct_port() == 0) && (self.cfg.relay_url.len() == 0) {
+                cfg_p := jobj(json::Member[jm("listen", jstr(b"auto")), jm("persist", jbool(true))]);
+                _ := self.configure_remote(&cfg_p)?;
+            }
             u := self.create_pairing_uri_opts(
                 jget_str(params, b"relay_url").bytes(),
                 jget_str(params, b"lan_hint").bytes(),
@@ -21514,6 +21518,40 @@ impl Daemon {
                 e: rt_peers::PeerError => json::Value::Null
             };
             return jobj(json::Member[jm("peers", self.peers[0].status_json()), jm("instances", instances)]);
+        }
+        if method == b"remote.run" {
+            raw_target := jget_str(params, b"target").bytes().trim().text();
+            msg := jget_str(params, b"message");
+            cwd := jget_str(params, b"cwd");
+            if raw_target.len() == 0 {
+                return derr(b"remote.run needs target (peer name, host:<peer>, or participant:<id>)");
+            }
+            if msg.bytes().trim().len() == 0 {
+                return derr(b"remote.run needs a non-empty message");
+            }
+            target := if raw_target.starts_with("host:") || raw_target.starts_with("participant:") || parse_uuid_text(raw_target.bytes()).is_some() {
+                raw_target
+            } else {
+                f"host:{raw_target}"
+            };
+            from_id := if self.sessions.len() > 0 {
+                f"participant:{self.sessions[0].key}"
+            } else {
+                f"participant:{uuid_text(&self.keys.host_id)}"
+            };
+            match self.peers[0].queue_message_opts(from_id.bytes(), target.bytes(), msg.bytes(), b"steer", true, b"", cwd.bytes(), mono_ms()) {
+                r: rt_peers::PeerReceipt => {
+                    return jobj(json::Member[
+                        jm("ok", jbool(true)),
+                        jm("message_id", jstr(r.msg_id.bytes())),
+                        jm("status", jstr(r.status.bytes())),
+                        jm("target", jstr(target.bytes()))
+                    ]);
+                },
+                e: rt_peers::PeerError => {
+                    return derr(e.message.bytes());
+                }
+            }
         }
         derr(f"unknown method {method.text()}".bytes())
     }

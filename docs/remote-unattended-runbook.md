@@ -2,35 +2,38 @@
 
 ## Connect another computer
 
-Remote access is served by `borgd`, the daemon that owns every session on the
-host. Start it with a relay registration, a direct listener, or both:
+The quickest way to enable remote access on any Linux, macOS, or Windows host is:
 
 ```sh
-borgd --relay wss://RELAY_HOST:PORT --listen HOST:PORT
+borg up
 ```
 
-`--relay` registers at a `borg-relay` over WSS (`--relay-ca` names a CA bundle
-for a private relay). `--listen` opens a direct TLS 1.3 listener for a LAN or
-Tailscale address, with a self-signed ML-DSA-65 certificate unless
-`--tls-cert` and `--tls-key` are given. The borgd that `borg` starts on demand
-has neither, so Borg Remote is off until you start borgd this way.
+`borg up` starts `borgd` if needed, enables a direct TLS 1.3 listener live
+(persisted under `[remote]` in `agent.toml` without restarting `borgd` or
+interrupting active sessions), installs the OS background service (`borg service
+install`), verifies reachability, auto-detects Tailscale and non-virtual LAN
+addresses, and prints a single-use pairing URI + QR code. Pass `--relay
+wss://RELAY_HOST:PORT` if you also want relay fallback outside Tailscale/LAN, or
+`borg down` to turn remote access off without stopping local sessions.
 
-Then pair each device:
+On the other computer, run:
 
 ```sh
-borg remote pair
+borg connect '<borg-pair://v2/...>'
 ```
 
-It prints a single-use `borg-pair://v2` URI and its QR code (`--relay URL`
-overrides the relay it names; `--ttl SECS` the window, 600 seconds by default
-and at most 3600). Scan it with the Borg app, or run `borg --pair <uri>` on the
-other computer. To make another borgd a peer host for cross-host agent
-messaging, run `borg remote enroll <uri> --name "My laptop"` there instead.
+`borg connect` enrolls the host as a peer, verifies the live Hybrid PQC
+handshake (automatically failing over across Tailscale -> LAN -> relay with no
+manual CA setup needed for direct ephemeral TLS links), and prints actionable
+4-stage diagnostics if the host cannot be reached. Pass `--tui` to attach a
+remote TUI directly, or run tasks immediately on an idle peer host with
+`borg remote run <host> "<prompt>"` (or `followup_task(target="host:<host>")`).
 
-`borg remote status` prints the host ID, the relay and whether it is online,
-the direct port, and the number of paired devices and peers; it says remote
-access is off when borgd has neither a relay nor a listener.
-`borg remote peers` lists the peer hosts and their instances.
+`borgd` also loads `[remote]` (`listen`, `relay_url`, `relay_ca`, `push_url`)
+from `agent.toml` on startup; CLI flags (`borgd --relay ... --listen ...`)
+override config values when supplied. `borg remote status` reports Tailscale,
+LAN, direct, relay errors, paired devices, and per-peer routes; `borg remote
+peers` lists enrolled peer hosts and their instances.
 
 ## Paired devices
 
@@ -56,10 +59,14 @@ connection to the relay; it does not require an internet-facing inbound port.
 
 ## Keep borgd running
 
-borgd runs until SIGINT/SIGTERM and has no idle exit, but Borg installs no
-service: nothing restarts it after a crash, logout or reboot. Run it under your
-own login service (for example a systemd user service with lingering enabled)
-with the `--relay` or `--listen` options above.
+`borg service install` (also run automatically by `borg up`) installs a
+platform-native background service for `borgd`:
+
+- **Linux:** `~/.config/systemd/user/borgd.service` (`systemd --user`, `Restart=always`, and automatic `loginctl enable-linger` attempt).
+- **macOS:** `~/Library/LaunchAgents/ml.borg.borgd.plist` (`KeepAlive`, `RunAtLoad`, `ProcessType=Interactive`).
+- **Windows:** Zero-UAC windowless Task Scheduler task `BorgAgentDaemon` (`conhost.exe --headless`, `LogonTrigger` + 1-minute watchdog trigger, battery-safe).
+
+Manage it with `borg service status`, `borg service restart`, and `borg service uninstall`.
 
 When idle, borgd re-execs itself with the same arguments once its binary is
 replaced (`--no-self-update` disables this; `borgd handoff` forces it,

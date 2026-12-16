@@ -1,0 +1,455 @@
+// Cross-platform background service manager for `borgd` (`borg service install|status|restart|uninstall`).
+//
+// - Linux:   systemd --user unit (~/.config/systemd/user/borgd.service) + linger check/enable
+// - macOS:   launchd LaunchAgent (~/Library/LaunchAgents/ml.borg.borgd.plist)
+// - Windows: windowless LeastPrivilege Task Scheduler task (`BorgAgentDaemon`) using
+//            `conhost.exe --headless "<borgd.exe>"` with LogonTrigger + 1-minute watchdog trigger.
+module borg_service;
+
+use fs;
+use json;
+use process;
+use borg_paths;
+use ffi_sys;
+use tui_app;
+
+extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
+
+pub const LINUX_UNIT_NAME: string = "borgd.service";
+pub const MACOS_LABEL: string = "ml.borg.borgd";
+pub const WINDOWS_TASK_NAME: string = "BorgAgentDaemon";
+
+pub struct ServiceStatus {
+    pub platform: string,
+    pub manager: string,
+    pub supported: bool,
+    pub installed: bool,
+    pub enabled: bool,
+    pub active: bool,
+    pub linger: string,
+    pub unit_path: string,
+    pub borgd_path: string,
+    pub detail: string,
+    pub hint: string
+}
+
+fn empty_status() -> ServiceStatus {
+    ServiceStatus {
+        platform: "".to_string(),
+        manager: "".to_string(),
+        supported: false,
+        installed: false,
+        enabled: false,
+        active: false,
+        linger: "".to_string(),
+        unit_path: "".to_string(),
+        borgd_path: "".to_string(),
+        detail: "".to_string(),
+        hint: "".to_string()
+    }
+}
+
+fn is_macos() -> bool {
+    if borg_paths::windows() {
+        return false;
+    }
+    fs::exists(b"/System/Library/CoreServices/SystemVersion.plist")
+}
+
+fn run_out(argv: &u8[][], timeout_ms: u64) -> (bool, i32, string, string) {
+    let Some(cap) = ffi_sys::run_capture_timeout(argv, None, 65536, 32768, timeout_ms) else {
+        return (false, -1, "".to_string(), "could not launch command".to_string());
+    };
+    ok := (cap.state == ffi_sys::BORG_PROC_EXITED) && (cap.code == 0);
+    (ok, cap.code, cap.stdout.to_text_lossy(), cap.stderr.to_text_lossy())
+}
+
+fn has_cmd(name: &[u8]) -> bool {
+    argv := u8[][name.copy(), b"--version".copy()];
+    ffi_sys::run_capture_timeout(&argv, None, 4096, 4096, 1500).is_some()
+}
+
+pub fn borgd_binary_path() -> string {
+    p := borg_paths::sibling("borgd");
+    if borg_paths::windows() {
+        // Native backslash path for Task Scheduler XML.
+        mut out := u8[];
+        for b in &p {
+            out.push(if b == b'/' { b'\\' } else { b });
+        }
+        return out.to_text_lossy();
+    }
+    p.to_text_lossy()
+}
+
+fn xml_escape(s: &[u8]) -> string {
+    mut out := u8[];
+    for b in s {
+        if b == b'&' {
+            out.append(b"&amp;");
+        } else if b == b'<' {
+            out.append(b"&lt;");
+        } else if b == b'>' {
+            out.append(b"&gt;");
+        } else if b == b'"' {
+            out.append(b"&quot;");
+        } else if b == b'\'' {
+            out.append(b"&apos;");
+        } else {
+            out.push(b);
+        }
+    }
+    out.to_text_lossy()
+}
+
+fn quote_systemd(s: &[u8]) -> string {
+    mut out := u8[];
+    out.push(b'"');
+    for b in s {
+        if (b == b'"') || (b == b'\\') {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    out.push(b'"');
+    out.to_text_lossy()
+}
+
+// Encodes ASCII/UTF-8 text as UTF-16LE with BOM (required by `schtasks.exe /Create /XML`).
+pub fn utf16le_bom(s: &[u8]) -> u8[] {
+    mut out := u8[0xFF, 0xFE];
+    mut i: u64 = 0;
+    while i < s.len() {
+        b0 := s[i].u64();
+        mut cp: u64 = 0;
+        if b0 < 0x80 {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0) == 0xC0) && (i + 1 < s.len()) {
+            cp = ((b0 & 0x1F) << 6) | (s[i + 1].u64() & 0x3F);
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0) && (i + 2 < s.len()) {
+            cp = ((b0 & 0x0F) << 12) | ((s[i + 1].u64() & 0x3F) << 6) | (s[i + 2].u64() & 0x3F);
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0) && (i + 3 < s.len()) {
+            cp = ((b0 & 0x07) << 18) | ((s[i + 1].u64() & 0x3F) << 12) | ((s[i + 2].u64() & 0x3F) << 6) | (s[i + 3].u64() & 0x3F);
+            i += 4;
+        } else {
+            cp = 0xFFFD;
+            i += 1;
+        }
+        if cp <= 0xFFFF {
+            out.push((cp & 0xFF).wrap_u8());
+            out.push(((cp >> 8) & 0xFF).wrap_u8());
+        } else {
+            v := cp - 0x10000;
+            hi := 0xD800 + (v >> 10);
+            lo := 0xDC00 + (v & 0x3FF);
+            out.push((hi & 0xFF).wrap_u8());
+            out.push(((hi >> 8) & 0xFF).wrap_u8());
+            out.push((lo & 0xFF).wrap_u8());
+            out.push(((lo >> 8) & 0xFF).wrap_u8());
+        }
+    }
+    out
+}
+
+pub fn render_linux_unit(borgd_path: &str, path_env: &str) -> string {
+    exec_line := quote_systemd(borgd_path.bytes());
+    mut env_block := "".to_string();
+    if path_env.len() > 0 {
+        qp := quote_systemd(path_env.bytes());
+        env_block = f"Environment=\"PATH={qp[1..qp.len() - 1]}\"\n";
+    }
+    f"[Unit]\nDescription=Borg Agent Daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_line}\nRestart=always\nRestartSec=3\nKillMode=process\nOOMPolicy=continue\n{env_block}\n[Install]\nWantedBy=default.target\n"
+}
+
+pub fn render_macos_plist(borgd_path: &str, path_env: &str, log_dir: &str) -> string {
+    bd := xml_escape(borgd_path.bytes());
+    ld := xml_escape(log_dir.bytes());
+    mut env_xml := "".to_string();
+    if path_env.len() > 0 {
+        pe := xml_escape(path_env.bytes());
+        env_xml = f"  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>{pe}</string>\n  </dict>\n";
+    }
+    f"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{MACOS_LABEL}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{bd}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>ThrottleInterval</key>\n  <integer>5</integer>\n  <key>ProcessType</key>\n  <string>Interactive</string>\n{env_xml}  <key>StandardOutPath</key>\n  <string>{ld}/borgd.log</string>\n  <key>StandardErrorPath</key>\n  <string>{ld}/borgd.log</string>\n</dict>\n</plist>\n"
+}
+
+pub fn render_windows_task_xml(borgd_path: &str) -> string {
+    bd := xml_escape(borgd_path.bytes());
+    f"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n  <RegistrationInfo>\r\n    <Description>Borg Agent Daemon</Description>\r\n  </RegistrationInfo>\r\n  <Triggers>\r\n    <LogonTrigger>\r\n      <Enabled>true</Enabled>\r\n    </LogonTrigger>\r\n    <TimeTrigger>\r\n      <Repetition>\r\n        <Interval>PT1M</Interval>\r\n        <StopAtDurationEnd>false</StopAtDurationEnd>\r\n      </Repetition>\r\n      <StartBoundary>2026-01-01T00:00:00</StartBoundary>\r\n      <Enabled>true</Enabled>\r\n    </TimeTrigger>\r\n  </Triggers>\r\n  <Principals>\r\n    <Principal id=\"Author\">\r\n      <LogonType>InteractiveToken</LogonType>\r\n      <RunLevel>LeastPrivilege</RunLevel>\r\n    </Principal>\r\n  </Principals>\r\n  <Settings>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n    <AllowHardTerminate>true</AllowHardTerminate>\r\n    <StartWhenAvailable>true</StartWhenAvailable>\r\n    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n    <Enabled>true</Enabled>\r\n    <Hidden>true</Hidden>\r\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n    <Priority>5</Priority>\r\n  </Settings>\r\n  <Actions Context=\"Author\">\r\n    <Exec>\r\n      <Command>conhost.exe</Command>\r\n      <Arguments>--headless &quot;{bd}&quot;</Arguments>\r\n    </Exec>\r\n  </Actions>\r\n</Task>\r\n"
+}
+
+fn linux_unit_path() -> u8[] {
+    home := borg_paths::home();
+    base := process::var("XDG_CONFIG_HOME") ?? fs::join(&home, ".config").to_bytes();
+    dir := fs::join(&base, "systemd/user").to_bytes();
+    fs::join(&dir, LINUX_UNIT_NAME).to_bytes()
+}
+
+fn macos_plist_path() -> u8[] {
+    home := borg_paths::home();
+    dir := fs::join(&home, "Library/LaunchAgents").to_bytes();
+    fs::join(&dir, f"{MACOS_LABEL}.plist").to_bytes()
+}
+
+fn windows_task_xml_path() -> u8[] {
+    base := process::var("LOCALAPPDATA") ?? borg_paths::home();
+    dir := fs::join(&base, "Borg").to_bytes();
+    fs::join(&dir, "borgd-task.xml").to_bytes()
+}
+
+fn write_file_atomic(path: &[u8], data: &[u8]) -> bool {
+    dir := borg_paths::dir_of(path);
+    dir_c := tui_app::cstring(&dir);
+    _ := unsafe { ffi_sys::borg_fs_mkdir_p(dir_c.cstr(), 448) };
+    p_c := tui_app::cstring(path);
+    rc := unsafe { ffi_sys::borg_fs_write_atomic(p_c.cstr(), data, 384) };
+    rc == 0
+}
+
+fn check_linux_linger() -> string {
+    user := process::var("USER") ?? u8[];
+    if user.len() == 0 {
+        return "unknown".to_string();
+    }
+    argv := u8[][b"loginctl".copy(), b"show-user".copy(), user, b"-p".copy(), b"Linger".copy(), b"--value".copy()];
+    (ok, _, out, _) := run_out(&argv, 2000);
+    if !ok {
+        return "unknown".to_string();
+    }
+    val := out.bytes().trim().to_text_lossy();
+    if val.len() == 0 { "unknown".to_string() } else { val }
+}
+
+pub fn query_status() -> ServiceStatus {
+    mut st := empty_status();
+    st.borgd_path = borgd_binary_path();
+    if borg_paths::windows() {
+        st.platform = "windows".to_string();
+        st.manager = "schtasks".to_string();
+        st.supported = true;
+        st.unit_path = windows_task_xml_path().to_text_lossy();
+        argv := u8[][b"schtasks.exe".copy(), b"/Query".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy(), b"/FO".copy(), b"LIST".copy()];
+        (ok, _, out, _) := run_out(&argv, 3000);
+        st.installed = ok;
+        st.enabled = ok;
+        if ok {
+            st.active = tui_app::socket_alive(&tui_app::borgd_socket());
+            st.detail = if st.active { "task installed, borgd running".to_string() } else { "task installed, borgd stopped".to_string() };
+        } else {
+            st.detail = "not installed".to_string();
+        }
+        return st;
+    }
+    if is_macos() {
+        st.platform = "macos".to_string();
+        st.manager = "launchd".to_string();
+        st.supported = true;
+        p := macos_plist_path();
+        st.unit_path = p.to_text_lossy();
+        st.installed = fs::exists(&p);
+        st.enabled = st.installed;
+        st.active = tui_app::socket_alive(&tui_app::borgd_socket());
+        st.detail = if st.installed {
+            if st.active { "LaunchAgent installed, borgd running".to_string() } else { "LaunchAgent installed, borgd stopped".to_string() }
+        } else {
+            "not installed".to_string()
+        };
+        return st;
+    }
+    st.platform = "linux".to_string();
+    st.manager = "systemd-user".to_string();
+    p := linux_unit_path();
+    st.unit_path = p.to_text_lossy();
+    st.supported = has_cmd(b"systemctl");
+    if !st.supported {
+        st.detail = "systemctl not available".to_string();
+        return st;
+    }
+    st.installed = fs::exists(&p);
+    st.linger = check_linux_linger();
+    en_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"is-enabled".copy(), LINUX_UNIT_NAME.bytes().copy()];
+    (en_ok, _, _, _) := run_out(&en_argv, 2000);
+    st.enabled = en_ok;
+    ac_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"is-active".copy(), LINUX_UNIT_NAME.bytes().copy()];
+    (ac_ok, _, _, _) := run_out(&ac_argv, 2000);
+    st.active = ac_ok || tui_app::socket_alive(&tui_app::borgd_socket());
+    if st.installed {
+        if ac_ok {
+            st.detail = "systemd --user active".to_string();
+        } else if st.active {
+            st.detail = "unit installed (borgd running unmanaged; run `borg service restart` to hand over)".to_string();
+        } else {
+            st.detail = "unit installed, inactive".to_string();
+        }
+        if st.linger == "no" {
+            user := (process::var("USER") ?? b"$USER".copy()).to_text_lossy();
+            st.hint = f"Enable linger so borgd survives logout/reboot: sudo loginctl enable-linger {user}";
+        }
+    } else {
+        st.detail = "not installed".to_string();
+    }
+    st
+}
+
+// Installs the OS background service. If `start_if_stopped` is true and borgd is not already running,
+// starts the service immediately without disturbing an existing active borgd session.
+pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
+    bd := borgd_binary_path();
+    path_env := (process::var("PATH") ?? u8[]).to_text_lossy();
+    already_running := tui_app::socket_alive(&tui_app::borgd_socket());
+    if borg_paths::windows() {
+        xml_path := windows_task_xml_path();
+        xml_utf8 := render_windows_task_xml(&bd);
+        xml_bytes := utf16le_bom(xml_utf8.bytes());
+        if !write_file_atomic(&xml_path, &xml_bytes) {
+            mut st := query_status();
+            st.detail = "failed to write Task Scheduler XML".to_string();
+            return (false, st);
+        }
+        create_argv := u8[][b"schtasks.exe".copy(), b"/Create".copy(), b"/XML".copy(), xml_path.copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy(), b"/F".copy()];
+        (ok, _, _, err) := run_out(&create_argv, 5000);
+        if !ok {
+            mut st := query_status();
+            st.detail = f"schtasks /Create failed: {err.bytes().trim().to_text_lossy()}";
+            return (false, st);
+        }
+        if start_if_stopped && !already_running {
+            run_argv := u8[][b"schtasks.exe".copy(), b"/Run".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy()];
+            _ := run_out(&run_argv, 4000);
+        }
+        return (true, query_status());
+    }
+    if is_macos() {
+        plist_path := macos_plist_path();
+        home := borg_paths::home();
+        log_dir := fs::join(&home, "Library/Logs/Borg").to_bytes();
+        log_dir_c := tui_app::cstring(&log_dir);
+        _ := unsafe { ffi_sys::borg_fs_mkdir_p(log_dir_c.cstr(), 448) };
+        content := render_macos_plist(&bd, &path_env, &log_dir.to_text_lossy());
+        if !write_file_atomic(&plist_path, content.bytes()) {
+            mut st := query_status();
+            st.detail = "failed to write LaunchAgent plist".to_string();
+            return (false, st);
+        }
+        if start_if_stopped && !already_running {
+            uid := unsafe { c_getuid() };
+            dom := f"gui/{uid}";
+            boot_argv := u8[][b"launchctl".copy(), b"bootstrap".copy(), dom.bytes().copy(), plist_path.copy()];
+            _ := run_out(&boot_argv, 4000);
+        }
+        return (true, query_status());
+    }
+    if !has_cmd(b"systemctl") {
+        return (false, query_status());
+    }
+    unit_path := linux_unit_path();
+    content := render_linux_unit(&bd, &path_env);
+    if !write_file_atomic(&unit_path, content.bytes()) {
+        mut st := query_status();
+        st.detail = "failed to write systemd user unit".to_string();
+        return (false, st);
+    }
+    reload_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"daemon-reload".copy()];
+    (rok, _, _, rerr) := run_out(&reload_argv, 4000);
+    if !rok {
+        mut st := query_status();
+        st.detail = f"systemctl --user daemon-reload failed: {rerr.bytes().trim().to_text_lossy()}";
+        return (false, st);
+    }
+    en_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"enable".copy(), LINUX_UNIT_NAME.bytes().copy()];
+    _ := run_out(&en_argv, 4000);
+    if start_if_stopped && !already_running {
+        st_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"start".copy(), LINUX_UNIT_NAME.bytes().copy()];
+        _ := run_out(&st_argv, 4000);
+    }
+    // Best-effort non-interactive linger enable so borgd stays up unattended after logout/reboot.
+    if check_linux_linger() == "no" {
+        user := process::var("USER") ?? u8[];
+        if user.len() > 0 {
+            ling_argv := u8[][b"loginctl".copy(), b"enable-linger".copy(), user];
+            _ := run_out(&ling_argv, 3000);
+        }
+    }
+    (true, query_status())
+}
+
+pub fn restart() -> (bool, ServiceStatus) {
+    if borg_paths::windows() {
+        end_argv := u8[][b"schtasks.exe".copy(), b"/End".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy()];
+        _ := run_out(&end_argv, 3000);
+        kill_argv := u8[][b"taskkill.exe".copy(), b"/IM".copy(), b"borgd.exe".copy(), b"/F".copy()];
+        _ := run_out(&kill_argv, 3000);
+        run_argv := u8[][b"schtasks.exe".copy(), b"/Run".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy()];
+        (ok, _, _, err) := run_out(&run_argv, 4000);
+        mut st := query_status();
+        if !ok {
+            st.detail = f"schtasks /Run failed: {err.bytes().trim().to_text_lossy()}";
+        }
+        return (ok, st);
+    }
+    if is_macos() {
+        uid := unsafe { c_getuid() };
+        target := f"gui/{uid}/{MACOS_LABEL}";
+        ks_argv := u8[][b"launchctl".copy(), b"kickstart".copy(), b"-k".copy(), target.bytes().copy()];
+        (ok, _, _, err) := run_out(&ks_argv, 4000);
+        mut st := query_status();
+        if !ok {
+            st.detail = f"launchctl kickstart failed: {err.bytes().trim().to_text_lossy()}";
+        }
+        return (ok, st);
+    }
+    if !has_cmd(b"systemctl") {
+        return (false, query_status());
+    }
+    argv := u8[][b"systemctl".copy(), b"--user".copy(), b"restart".copy(), LINUX_UNIT_NAME.bytes().copy()];
+    (ok, _, _, err) := run_out(&argv, 5000);
+    mut st := query_status();
+    if !ok {
+        st.detail = f"systemctl --user restart failed: {err.bytes().trim().to_text_lossy()}";
+    }
+    (ok, st)
+}
+
+pub fn uninstall() -> (bool, ServiceStatus) {
+    if borg_paths::windows() {
+        del_argv := u8[][b"schtasks.exe".copy(), b"/Delete".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy(), b"/F".copy()];
+        _ := run_out(&del_argv, 4000);
+        fs::remove_file(&windows_task_xml_path()).ignore();
+        return (true, query_status());
+    }
+    if is_macos() {
+        p := macos_plist_path();
+        uid := unsafe { c_getuid() };
+        dom := f"gui/{uid}";
+        bo_argv := u8[][b"launchctl".copy(), b"bootout".copy(), dom.bytes().copy(), p.copy()];
+        _ := run_out(&bo_argv, 4000);
+        fs::remove_file(&p).ignore();
+        return (true, query_status());
+    }
+    if has_cmd(b"systemctl") {
+        dis_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"disable".copy(), b"--now".copy(), LINUX_UNIT_NAME.bytes().copy()];
+        _ := run_out(&dis_argv, 4000);
+        fs::remove_file(&linux_unit_path()).ignore();
+        rel_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"daemon-reload".copy()];
+        _ := run_out(&rel_argv, 4000);
+    }
+    (true, query_status())
+}
+
+pub fn status_json(st: &ServiceStatus) -> json::Value {
+    json::Value::Object(json::Member[
+        json::Member { key: "platform".to_string(), value: json::Value::Str(st.platform.bytes().text()) },
+        json::Member { key: "manager".to_string(), value: json::Value::Str(st.manager.bytes().text()) },
+        json::Member { key: "supported".to_string(), value: json::Value::Bool(st.supported) },
+        json::Member { key: "installed".to_string(), value: json::Value::Bool(st.installed) },
+        json::Member { key: "enabled".to_string(), value: json::Value::Bool(st.enabled) },
+        json::Member { key: "active".to_string(), value: json::Value::Bool(st.active) },
+        json::Member { key: "linger".to_string(), value: json::Value::Str(st.linger.bytes().text()) },
+        json::Member { key: "unit_path".to_string(), value: json::Value::Str(st.unit_path.bytes().text()) },
+        json::Member { key: "borgd_path".to_string(), value: json::Value::Str(st.borgd_path.bytes().text()) },
+        json::Member { key: "detail".to_string(), value: json::Value::Str(st.detail.bytes().text()) },
+        json::Member { key: "hint".to_string(), value: json::Value::Str(st.hint.bytes().text()) }
+    ])
+}

@@ -4,6 +4,35 @@ Borg Agent is a local-first coding agent built in **Grail** (the commit pinned i
 
 > **Looking for Borg `v0.24` (Rust)?** The frozen v0.24 Rust codebase (`v0.24.3` + post-release fixes) is archived on the [`legacy-agent`](https://github.com/borg-ml/agent/tree/legacy-agent) branch, tag `legacy-v1`, and [`borg-ml/legacy-agent`](https://github.com/borg-ml/legacy-agent).
 
+## Install
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/borg-ml/agent/main/scripts/install.ps1 | iex
+```
+
+**macOS and Linux (x86_64):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/borg-ml/agent/main/scripts/install.sh | sh
+```
+
+Both installers verify SHA-256 checksums, unpack the runtime automatically, and update `PATH` (preserving `REG_EXPAND_SZ` and broadcasting `WM_SETTINGCHANGE` on Windows).
+
+### Connect another computer (Tailscale / LAN / Relay)
+
+1. On the host machine:
+   ```sh
+   borg up
+   ```
+   Starts `borgd`, enables direct Hybrid PQC-authenticated TLS live (zero restart, persisted to `[remote]` in `agent.toml`), installs the OS background service (`systemd --user` / `LaunchAgent` / windowless Windows Task Scheduler), verifies reachability, detects Tailscale and LAN addresses, and prints a single-use `borg connect '...'` command + QR code.
+2. On the other computer:
+   ```sh
+   borg connect '<borg-pair://v2/...>'
+   ```
+   Enrolls the peer, completes and verifies the live Hybrid PQC handshake (preferring Tailscale -> LAN -> Relay with automatic failover and zero CA cert setup for direct links), and lets you run remote tasks right away (`borg remote run <host> "<prompt>"` or `followup_task(target="host:<host>")`, even when the peer has zero open TUI windows). Pass `--tui` to attach a remote TUI directly.
+
 ## Repository layout
 
 | Path | Description |

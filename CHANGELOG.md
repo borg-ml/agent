@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.27.2)
 
+- Added T3-grade multi-device onboarding and background service commands:
+  - `scripts/install.ps1` (Windows PowerShell 5.1+/7+ with SHA-256 verification, `REG_EXPAND_SZ`-safe User `PATH` updates, and `WM_SETTINGCHANGE` broadcast) and `scripts/install.sh` (macOS + Linux x86_64).
+  - `borg up` / `borg down`: one-command live remote enable/disable (zero `borgd` restart, `[remote]` persistence, live reachability check, automatic background service install, and QR + `borg connect` output).
+  - `borg connect <uri>`: one-command peer linking (or `--tui` remote TUI attach) with live Hybrid PQC handshake verification and 4-stage actionable failure diagnostics.
+  - `borg service install|status|restart|uninstall`: cross-platform background daemon management (Linux `systemd --user` + linger, macOS `LaunchAgent`, Windows zero-UAC windowless `conhost.exe --headless` Task Scheduler).
+  - `borg remote run <peer> <prompt>` CLI command and automatic direct-listener enablement on `borg pair` / TUI `/pair`.
 - Added `host:<peer>` remote session auto-spawning: `list_instances` now includes enrolled peer
   hosts (`peers` with `target: "host:<name>"`) even when a peer has zero open sessions, and
   `followup_task` / `send_message` with `target: "host:<peer>"` (optional `cwd`) durably spawns

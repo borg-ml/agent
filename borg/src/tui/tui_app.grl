@@ -4065,7 +4065,7 @@ impl AppController {
             self.toggle_dictation();
         } else if cmd == "/pair" {
             self.state.open_overlay(.PairingQrModal);
-            self.rpc("pair.create", json::Member[]);
+            self.rpc("pair.create", json::Member[json::Member { key: "auto_enable".to_string(), value: json::Value::Bool(true) }]);
         } else if cmd == "/settings" {
             self.open_settings(false);
         } else if (cmd == "/usage") || (cmd == "/status") {
@@ -10950,7 +10950,11 @@ pub enum CliCommand: u8 {
     Error = 8,
     Remote = 9,
     Login = 10,
-    Update = 11
+    Update = 11,
+    Up = 12,
+    Down = 13,
+    Connect = 14,
+    Service = 15
 }
 
 pub struct Cli {
@@ -11027,8 +11031,24 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
     while i < args.len() {
         a := args[i].copy();
         // Subcommands that pass everything after them through.
-        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "remote") || (a == "login") || (a == "update")) {
-            c.command = if a == "capture" { .Capture } else if a == "remote" { .Remote } else if a == "update" { .Update } else { .Login };
+        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "remote") || (a == "login") || (a == "update") || (a == "up") || (a == "down") || (a == "connect") || (a == "service")) {
+            c.command = if a == "capture" {
+                .Capture
+            } else if a == "remote" {
+                .Remote
+            } else if a == "update" {
+                .Update
+            } else if a == "up" {
+                .Up
+            } else if a == "down" {
+                .Down
+            } else if a == "connect" {
+                .Connect
+            } else if a == "service" {
+                .Service
+            } else {
+                .Login
+            };
             for k in (i + 1)..args.len() {
                 c.rest.push(args[k].copy());
             }

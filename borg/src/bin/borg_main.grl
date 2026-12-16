@@ -16,6 +16,7 @@ use ffi_media;
 use ffi_push;
 use net_tunnel;
 use net_endpoints;
+use borg_service;
 use prov_acp;
 use prov_types;
 use borg_update;
@@ -37,11 +38,15 @@ Usage:
   borg --pair <borg-pair://v2/..> first contact with a host from its pairing URI
   borg --db <path>                client cache database
   borg login [PROVIDER]           open Settings › Providers to sign in (claude, openai, ...)
-  borg pair [--json]              create a pairing URI on the local borgd and show its QR code
+  borg up [OPTIONS]               enable remote access (Tailscale/LAN/relay), service & pairing
+  borg down [--json]              disable remote access on this host
+  borg connect [URI] [OPTIONS]    connect to another Borg host (or enable this host with no URI)
+  borg service <cmd> [--json]     background service: install, status, restart, uninstall
+  borg pair [--json]              enable direct remote if off, create pairing URI & QR code
   borg pair --decode <uri> [--json]   show what a pairing URI contains
-  borg remote <command> [--json]  remote access: status, enroll, sync, pair, peers, unpair
-  borg doctor [--json]            check libraries, terminal and borgd
-  borg status                     is the local borgd running?
+  borg remote <command> [--json]  remote access: status, enroll, run, sync, pair, peers, unpair
+  borg doctor [--json]            check libraries, terminal, network and borgd
+  borg status                     local borgd, remote access and background service status
   borg update [--check|--force]   install the latest release; --force interrupts busy local work
   borg capture [ARGS...]          run borg-capture
   borg --version | --help
@@ -592,15 +597,688 @@ fn call_borgd(label: &str, method: &[u8], params: json::Value) -> json::Value? {
     None
 }
 
-// A pairing URI as a scannable QR code above the URI itself.
+// Ensures local borgd is running and answering `daemon.status` (auto-starts it if needed).
+fn ensure_borgd_ready(label: &str) -> bool {
+    sock := tui_app::borgd_socket();
+    if tui_app::socket_alive(&sock) {
+        return true;
+    }
+    cfg := tui_app::config_dir();
+    if !start_borgd(&cfg) {
+        // start_borgd waits for provisioning files; also accept a live socket directly.
+        if !tui_app::socket_alive(&sock) {
+            s := text(&sock);
+            println(f"{label}: could not start borgd ({s}); run `borg doctor`");
+            return false;
+        }
+    }
+    for _ in 50 {
+        if let Some(v) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 1000) {
+            if v.get("result").is_some() {
+                return true;
+            }
+        }
+        time::sleep_ms(100).ignore();
+    }
+    s := text(&sock);
+    println(f"{label}: borgd did not become ready ({s}); run `borg doctor`");
+    false
+}
+
+// A pairing URI as a scannable QR code above copy-paste connect commands.
 fn show_pairing(r: &json::Value) {
     uri := field_text(r, "uri");
-    print(text(&tui_qr::terminal_text(&uri)));
-    println("Scan the QR code with the Borg app, or paste this single-use pairing URI on the new device:");
     u := text(&uri);
-    println(f"  {u}");
-    exp := field_u64(r, "expires_ms");
-    println(f"Expires at {exp} (unix ms). Connect with: borg --pair <uri>");
+    ts := text(&field_text(r, "tailscale_hint"));
+    lan := text(&field_text(r, "lan_hint"));
+    relay := text(&field_text(r, "relay_url"));
+    print(text(&tui_qr::terminal_text(&uri)));
+    if (ts.len() != 0) || (lan.len() != 0) || (relay.len() != 0) {
+        println("Advertised routes:");
+        if ts.len() != 0 {
+            println(f"  tailscale   tls://{ts}");
+        }
+        if (lan.len() != 0) && (lan != ts) {
+            println(f"  lan         tls://{lan}");
+        }
+        if relay.len() != 0 {
+            println(f"  relay       {relay}");
+        }
+    }
+    println("");
+    println("Link from another Borg computer (peer agents + remote tasks):");
+    println(f"  borg connect '{u}'");
+    println("Or attach a remote TUI directly:");
+    println(f"  borg connect --tui '{u}'");
+    println("");
+    println(f"Single-use URI (10m TTL): {u}");
+}
+
+fn print_remote_status(r: &json::Value) {
+    summary := text(&field_text(r, "summary"));
+    host := text(&field_text(r, "host_id"));
+    label := text(&field_text(r, "host_label"));
+    relay_url := text(&field_text(r, "relay_url"));
+    relay_ok := field_bool(r, "relay_online");
+    online := if relay_ok { "online" } else { "offline" };
+    relay_err := text(&field_text(r, "relay_error"));
+    port := field_u64(r, "direct_port");
+    direct_url := text(&field_text(r, "direct_url"));
+    direct_err := text(&field_text(r, "direct_error"));
+    ts_on := field_bool(r, "tailscale_online");
+    ts_ip := text(&field_text(r, "tailscale_ip"));
+    ts_dns := text(&field_text(r, "tailscale_dns"));
+    ts_hint := text(&field_text(r, "tailscale_hint"));
+    lan_hint := text(&field_text(r, "lan_hint"));
+    devices := field_u64(r, "paired_devices");
+    peers := match r.get("peers") { Some(p) => p.len(), None => 0 };
+    println(f"remote: {summary}");
+    if label.len() != 0 {
+        println(f"  host            {label} ({host})");
+    } else {
+        println(f"  host id         {host}");
+    }
+    if ts_on && (ts_ip.len() != 0) {
+        if ts_dns.len() != 0 {
+            println(f"  tailscale       online ({ts_ip}, {ts_dns})");
+        } else {
+            println(f"  tailscale       online ({ts_ip})");
+        }
+    } else {
+        println("  tailscale       not detected (install Tailscale for cross-network direct access)");
+    }
+    if port != 0 {
+        if direct_url.len() != 0 {
+            println(f"  direct          {direct_url} (port {port})");
+        } else {
+            println(f"  direct port     {port}");
+        }
+        if (ts_hint.len() != 0) && (lan_hint.len() != 0) && (ts_hint != lan_hint) {
+            println(f"  lan direct      tls://{lan_hint}");
+        }
+    } else if direct_err.len() != 0 {
+        println(f"  direct          error: {direct_err}");
+    }
+    if relay_url.len() != 0 {
+        if !relay_ok && (relay_err.len() != 0) {
+            println(f"  relay           {relay_url} ({online}: {relay_err})");
+        } else {
+            println(f"  relay           {relay_url} ({online})");
+        }
+    }
+    println(f"  paired devices  {devices}");
+    println(f"  peers           {peers}");
+    if let Some(p_arr) = r.get("peers") {
+        if let Some(rows) = p_arr.as_array() {
+            for row in rows {
+                pname := text(&field_text(row, "display_name"));
+                pid := text(&field_text(row, "host_id"));
+                pon := field_bool(row, "online");
+                proute := text(&field_text(row, "active_route"));
+                paddr := text(&field_text(row, "active_addr"));
+                perr := text(&field_text(row, "last_error"));
+                tag := if pname.len() != 0 { pname } else { pid };
+                if pon {
+                    println(f"    - {tag}: online via {proute} ({paddr})");
+                } else if perr.len() != 0 {
+                    println(f"    - {tag}: offline ({perr})");
+                } else {
+                    println(f"    - {tag}: offline");
+                }
+            }
+        }
+    }
+}
+
+// ---- borg service ----
+
+fn service_usage() {
+    println("usage: borg service <install|status|restart|uninstall> [--json]
+
+Manage the OS background service for borgd:
+  install    install and enable the background service (systemd --user / LaunchAgent / Task Scheduler)
+  status     show background service state and linger/startup status
+  restart    restart the managed borgd service
+  uninstall  stop and remove the background service");
+}
+
+fn print_service_status(st: &borg_service::ServiceStatus) {
+    println(f"service ({st.platform}/{st.manager}): {st.detail}");
+    if st.unit_path.len() != 0 {
+        println(f"  unit      {st.unit_path}");
+    }
+    if st.borgd_path.len() != 0 {
+        println(f"  borgd     {st.borgd_path}");
+    }
+    if st.linger.len() != 0 {
+        println(f"  linger    {st.linger}");
+    }
+    if st.hint.len() != 0 {
+        println(f"  hint      {st.hint}");
+    }
+}
+
+fn service_cmd(rest: &u8[][]) -> u64 {
+    mut sub := "status".bytes().copy();
+    mut json_out := false;
+    mut saw_sub := false;
+    for a in rest {
+        if (a == "--help") || (a == "-h") || (a == "help") {
+            service_usage();
+            return 0;
+        }
+        if a == "--json" {
+            json_out = true;
+            continue;
+        }
+        if a.starts_with("-") {
+            o := text(a);
+            println(f"borg service: unknown option {o} (see borg service --help)");
+            return 2;
+        }
+        if !saw_sub {
+            sub = a.copy();
+            saw_sub = true;
+        } else {
+            w := text(a);
+            println(f"borg service: unexpected argument {w}");
+            return 2;
+        }
+    }
+    mut ok := true;
+    mut st := borg_service::query_status();
+    if sub == "status" {
+        // already queried
+    } else if sub == "install" {
+        (rok, rst) := borg_service::install(true);
+        ok = rok;
+        st = rst;
+    } else if sub == "restart" {
+        (rok, rst) := borg_service::restart();
+        ok = rok;
+        st = rst;
+    } else if sub == "uninstall" {
+        (rok, rst) := borg_service::uninstall();
+        ok = rok;
+        st = rst;
+    } else {
+        s := text(&sub);
+        println(f"borg service: unknown command {s} (see borg service --help)");
+        return 2;
+    }
+    if json_out {
+        println(json::to_text(&borg_service::status_json(&st)));
+    } else {
+        print_service_status(&st);
+    }
+    if ok { 0 } else { 1 }
+}
+
+// ---- borg up / down / connect ----
+
+fn up_usage() {
+    println("usage: borg up [OPTIONS]
+
+Enable remote access on this host (live, without restarting borgd), ensure the background
+service is installed, verify reachability, and print a single-use pairing code.
+
+Options:
+  --listen <host:port>   direct TLS listener (default: auto -> 0.0.0.0:9443)
+  --no-direct            do not open a direct TLS listener
+  --relay <ws|wss://..>  register with a borg-relay
+  --no-relay             clear any configured relay
+  --ca <pem-path>        CA bundle for a private wss:// relay
+  --no-service           do not install/configure the OS background service
+  --no-pair              skip creating a pairing URI / QR code
+  --ttl <secs>           pairing window lifetime in seconds (default: 600)
+  --json                 machine-readable output");
+}
+
+fn up_cmd(rest: &u8[][]) -> u64 {
+    mut want_direct := true;
+    mut listen := "auto".bytes().copy();
+    mut has_relay := false;
+    mut relay := u8[];
+    mut has_ca := false;
+    mut ca := u8[];
+    mut want_service := true;
+    mut want_pair := true;
+    mut ttl: u64 = 0;
+    mut json_out := false;
+    mut i: u64 = 0;
+    while i < rest.len() {
+        a := rest[i].copy();
+        i += 1;
+        if (a == "--help") || (a == "-h") || (a == "help") {
+            up_usage();
+            return 0;
+        }
+        if a == "--json" { json_out = true; continue; }
+        if a == "--direct" { want_direct = true; continue; }
+        if a == "--no-direct" { want_direct = false; listen = u8[]; continue; }
+        if a == "--no-relay" { has_relay = true; relay = u8[]; continue; }
+        if a == "--service" { want_service = true; continue; }
+        if a == "--no-service" { want_service = false; continue; }
+        if a == "--no-pair" { want_pair = false; continue; }
+        if a == "--yes" { continue; }
+        if (a == "--listen") || (a == "--relay") || (a == "--ca") || (a == "--ttl") {
+            if i >= rest.len() {
+                f := text(&a);
+                println(f"borg up: {f} needs a value");
+                return 2;
+            }
+            v := rest[i].copy();
+            i += 1;
+            if a == "--listen" {
+                want_direct = true;
+                listen = v;
+            } else if a == "--relay" {
+                has_relay = true;
+                relay = v;
+            } else if a == "--ca" {
+                has_ca = true;
+                ca = v;
+            } else {
+                let Some(s) = net_tunnel::parse_dec(&v) else {
+                    println("borg up: --ttl needs a number of seconds");
+                    return 2;
+                };
+                ttl = s;
+            }
+            continue;
+        }
+        w := text(&a);
+        println(f"borg up: unknown argument {w} (see borg up --help)");
+        return 2;
+    }
+    if !ensure_borgd_ready("borg up") {
+        return 1;
+    }
+    mut params := json::Member[
+        jm("listen", js(&listen)),
+        jm("persist", json::Value::Bool(true))
+    ];
+    if has_relay {
+        params.push(jm("relay_url", js(&relay)));
+    }
+    if has_ca {
+        params.push(jm("relay_ca", js(&ca)));
+    }
+    let Some(mut status_reply) = call_borgd("borg up", b"remote.configure", json::Value::Object(params)) else {
+        return 1;
+    };
+    if status_reply.get("result").is_none() {
+        return 1;
+    }
+
+    // Ensure background service (non-fatal if unsupported e.g. container without systemd).
+    mut svc_status := borg_service::query_status();
+    if want_service && svc_status.supported && !svc_status.installed {
+        (_, installed_st) := borg_service::install(false);
+        svc_status = installed_st;
+    }
+
+    // Live reachability verification: never exit green on a dead listener or offline relay.
+    mut reachable := true;
+    mut diag := "".to_string();
+    mut dp: u64 = 0;
+    mut active_relay := u8[];
+    mut online := false;
+    if let Some(st0) = status_reply.get("result") {
+        dp = field_u64(st0, "direct_port");
+        active_relay = field_text(st0, "relay_url");
+        online = field_bool(st0, "relay_online");
+    }
+    if want_direct {
+        if dp == 0 {
+            reachable = false;
+            diag = "direct TLS listener failed to bind".to_string();
+        } else {
+            probe_addr := f"127.0.0.1:{dp}";
+            match net_tunnel::TcpStream::connect(probe_addr.bytes(), 1500) {
+                s: net_tunnel::TcpStream => { mut sc := s; sc.close(); },
+                e: net_tunnel::NetError => {
+                    reachable = false;
+                    why := net_tunnel::net_error_text(e);
+                    diag = f"direct listener on port {dp} did not accept local probe ({why})";
+                }
+            }
+        }
+    }
+    if active_relay.len() != 0 {
+        mut tries: u64 = 0;
+        while !online && (tries < 48) {
+            time::sleep_ms(250).ignore();
+            tries += 1;
+            if let Some(poll_v) = local_rpc(b"remote.status", json::Value::Object(json::Member[])) {
+                if poll_v.get("result").is_some() {
+                    status_reply = poll_v;
+                    if let Some(r2) = status_reply.get("result") {
+                        online = field_bool(r2, "relay_online");
+                    }
+                }
+            }
+        }
+        if !online {
+            reachable = false;
+            mut rerr := "".to_string();
+            if let Some(r2) = status_reply.get("result") {
+                rerr = text(&field_text(r2, "relay_error"));
+            }
+            rurl := text(&active_relay);
+            diag = if rerr.len() != 0 {
+                f"relay {rurl} is offline: {rerr}"
+            } else {
+                f"relay {rurl} did not come online within 12s"
+            };
+        }
+    }
+    let Some(st) = status_reply.get("result") else {
+        return 1;
+    };
+
+    mut pair_v := json::Value::Null;
+    mut has_pair := false;
+    if want_pair && reachable {
+        mut pp := json::Member[];
+        if ttl > 0 {
+            pp.push(jm("ttl_secs", json::Value::Int(ttl.i64())));
+        }
+        if let Some(pv) = local_rpc(b"pair.create", json::Value::Object(pp)) {
+            if let Some(pr) = pv.get("result") {
+                pair_v = pv;
+                has_pair = true;
+            }
+        }
+    }
+
+    if json_out {
+        mut out := json::Member[
+            jm("ok", json::Value::Bool(reachable)),
+            jm("error", js(diag.bytes())),
+            jm("service", borg_service::status_json(&svc_status))
+        ];
+        if let Some(pr) = pair_v.get("result") {
+            out.push(jm("uri", js(&field_text(pr, "uri"))));
+            out.push(jm("tailscale_hint", js(&field_text(pr, "tailscale_hint"))));
+            out.push(jm("lan_hint", js(&field_text(pr, "lan_hint"))));
+        }
+        out.push(jm("direct_port", json::Value::Int(dp.i64())));
+        out.push(jm("direct_url", js(&field_text(st, "direct_url"))));
+        out.push(jm("relay_url", js(&field_text(st, "relay_url"))));
+        out.push(jm("relay_online", json::Value::Bool(field_bool(st, "relay_online"))));
+        out.push(jm("relay_error", js(&field_text(st, "relay_error"))));
+        out.push(jm("tailscale_online", json::Value::Bool(field_bool(st, "tailscale_online"))));
+        out.push(jm("tailscale_ip", js(&field_text(st, "tailscale_ip"))));
+        println(json::to_text(&json::Value::Object(out)));
+        return if reachable { 0 } else { 1 };
+    }
+
+    if !reachable {
+        println("Borg Remote could not verify reachability:");
+        println(f"  problem   {diag}");
+        println("");
+        print_remote_status(st);
+        println("");
+        println("Next steps:");
+        println("  - Check `borg remote status` and `borg doctor`");
+        if active_relay.len() != 0 {
+            println("  - Ensure the relay is running and reachable, or run `borg up --no-relay` for direct Tailscale/LAN");
+        }
+        return 1;
+    }
+
+    println("Borg Remote is ready");
+    print_remote_status(st);
+    if svc_status.supported {
+        println(f"  service         {svc_status.detail}");
+        if svc_status.hint.len() != 0 {
+            println(f"  service hint    {svc_status.hint}");
+        }
+    }
+    if has_pair {
+        if let Some(pr) = pair_v.get("result") {
+            println("");
+            show_pairing(pr);
+        }
+    }
+    0
+}
+
+fn down_cmd(rest: &u8[][]) -> u64 {
+    mut json_out := false;
+    for a in rest {
+        if (a == "--help") || (a == "-h") {
+            println("usage: borg down [--json]
+
+Disable remote access (direct listener and relay) on this host without stopping local sessions.");
+            return 0;
+        }
+        if a == "--json" {
+            json_out = true;
+        } else {
+            w := text(a);
+            println(f"borg down: unknown argument {w}");
+            return 2;
+        }
+    }
+    params := json::Value::Object(json::Member[
+        jm("enabled", json::Value::Bool(false)),
+        jm("persist", json::Value::Bool(true))
+    ]);
+    let Some(reply) = call_borgd("borg down", b"remote.configure", params) else {
+        return 1;
+    };
+    let Some(r) = reply.get("result") else {
+        return 1;
+    };
+    if json_out {
+        println(json::to_text(r));
+    } else {
+        println("Borg Remote disabled (local sessions untouched). Re-enable anytime with `borg up`.");
+    }
+    0
+}
+
+fn connect_usage() {
+    println("usage: borg connect [borg-pair://v2/...] [OPTIONS]
+
+Link this computer to another Borg host and verify the live Hybrid PQC connection.
+With no URI, enables remote access on this host (same as `borg up`).
+
+Options:
+  --name <label>   friendly name for the remote peer host
+  --tui            open the Borg TUI directly against the remote host instead of enrolling as a peer
+  --ca <pem-path>  optional TLS CA bundle for a private wss:// relay
+  --wait <secs>    seconds to wait for the live peer handshake (default: 15)
+  --json           machine-readable output");
+}
+
+fn connect_cmd(rest: &u8[][]) -> u64 {
+    mut uri := u8[];
+    mut name := u8[];
+    mut as_tui := false;
+    mut ca_file := u8[];
+    mut wait_secs: u64 = 15;
+    mut json_out := false;
+    mut i: u64 = 0;
+    while i < rest.len() {
+        a := rest[i].copy();
+        i += 1;
+        if (a == "--help") || (a == "-h") || (a == "help") {
+            connect_usage();
+            return 0;
+        }
+        if a == "--tui" { as_tui = true; continue; }
+        if a == "--json" { json_out = true; continue; }
+        if (a == "--name") || (a == "--ca") || (a == "--wait") {
+            if i >= rest.len() {
+                f := text(&a);
+                println(f"borg connect: {f} needs a value");
+                return 2;
+            }
+            v := rest[i].copy();
+            i += 1;
+            if a == "--name" {
+                name = v;
+            } else if a == "--ca" {
+                ca_file = v;
+            } else {
+                let Some(s) = net_tunnel::parse_dec(&v) else {
+                    println("borg connect: --wait needs a number of seconds");
+                    return 2;
+                };
+                wait_secs = s.max(1).min(120);
+            }
+            continue;
+        }
+        if !a.starts_with("-") && (uri.len() == 0) {
+            uri = a;
+            continue;
+        }
+        w := text(&a);
+        println(f"borg connect: unexpected argument {w} (see borg connect --help)");
+        return 2;
+    }
+    // Bare `borg connect` brings this host online (like `t3 connect`).
+    if uri.len() == 0 {
+        return up_cmd(rest);
+    }
+    if !uri.starts_with(ffi_push::BORG_PAIR_URI_PREFIX.bytes()) {
+        println("borg connect: expected a borg-pair://v2/... URI (run `borg up` on the other machine)");
+        return 2;
+    }
+    if as_tui {
+        mut c := tui_app::Cli { command: .Tui, session: u8[], resume_latest: false, connect: u8[], ca_file, pair_uri: uri, db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
+        return tui(&c, "");
+    }
+    if !ensure_borgd_ready("borg connect") {
+        return 1;
+    }
+    mut params := json::Member[jm("pair_uri", js(&uri))];
+    if name.len() != 0 {
+        params.push(jm("name", js(&name)));
+    }
+    let Some(en_reply) = call_borgd("borg connect", b"remote.enroll", json::Value::Object(params)) else {
+        return 1;
+    };
+    let Some(en) = en_reply.get("result") else {
+        return 1;
+    };
+    host_id := field_text(en, "host_id");
+    host_id_s := text(&host_id);
+    disp := text(&field_text(en, "display_name"));
+    label := if disp.len() != 0 { disp } else { host_id_s.bytes().text() };
+
+    // Poll until the peer completes Hybrid PQC pairing and comes online!
+    mut online := false;
+    mut paired := false;
+    mut route := "".to_string();
+    mut addr := "".to_string();
+    mut last_err := "".to_string();
+    mut ts_addr := "".to_string();
+    mut direct_addr := "".to_string();
+    mut relay_url := "".to_string();
+    max_polls := wait_secs * 4;
+    mut polls: u64 = 0;
+    while polls <= max_polls {
+        if let Some(pr_v) = local_rpc(b"remote.peers", json::Value::Object(json::Member[])) {
+            if let Some(res) = pr_v.get("result") {
+                if let Some(arr_v) = res.get("peers") {
+                    if let Some(rows) = arr_v.as_array() {
+                        for row in rows {
+                            if field_text(row, "host_id") == host_id {
+                                online = field_bool(row, "online");
+                                paired = field_bool(row, "paired");
+                                route = text(&field_text(row, "active_route"));
+                                addr = text(&field_text(row, "active_addr"));
+                                last_err = text(&field_text(row, "last_error"));
+                                ts_addr = text(&field_text(row, "tailscale_addr"));
+                                direct_addr = text(&field_text(row, "direct_addr"));
+                                relay_url = text(&field_text(row, "relay_url"));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if online && paired {
+            break;
+        }
+        if polls == max_polls {
+            break;
+        }
+        time::sleep_ms(250).ignore();
+        polls += 1;
+    }
+
+    if online && paired {
+        _ := local_rpc(b"remote.sync", json::Value::Object(json::Member[jm("send_pending", json::Value::Bool(true))]));
+        if json_out {
+            out := json::Value::Object(json::Member[
+                jm("ok", json::Value::Bool(true)),
+                jm("host_id", js(&host_id)),
+                jm("display_name", js(label.bytes())),
+                jm("online", json::Value::Bool(true)),
+                jm("paired", json::Value::Bool(true)),
+                jm("route", js(route.bytes())),
+                jm("addr", js(addr.bytes())),
+                jm("target", js(f"host:{label}".bytes()))
+            ]);
+            println(json::to_text(&out));
+        } else {
+            println(f"Connected to {label} via {route} ({addr})");
+            println(f"  host id    {host_id_s}");
+            println(f"  target     host:{label}");
+            println(f"  run task   borg remote run {label} '<prompt>'");
+        }
+        return 0;
+    }
+
+    // 4-stage actionable diagnosis on failure (modeled on T3 Connect diagnostics).
+    ep := net_endpoints::detect();
+    if json_out {
+        out := json::Value::Object(json::Member[
+            jm("ok", json::Value::Bool(false)),
+            jm("host_id", js(&host_id)),
+            jm("display_name", js(label.bytes())),
+            jm("online", json::Value::Bool(online)),
+            jm("paired", json::Value::Bool(paired)),
+            jm("last_route", js(route.bytes())),
+            jm("last_addr", js(addr.bytes())),
+            jm("last_error", js(last_err.bytes())),
+            jm("local_tailscale_online", json::Value::Bool(ep.tailscale_online))
+        ]);
+        println(json::to_text(&out));
+        return 1;
+    }
+    println(f"Could not connect to {label} within {wait_secs}s (enrolled; borgd will keep retrying).");
+    println("");
+    println("Connection diagnosis:");
+    println("  1. Local borgd    ok");
+    if ep.tailscale_online {
+        println(f"  2. Local network  Tailscale online ({ep.tailscale_ip})");
+    } else {
+        println("  2. Local network  Tailscale offline/not installed");
+    }
+    println("  3. Peer routes");
+    if ts_addr.len() != 0 { println(f"       tailscale    tls://{ts_addr}"); }
+    if direct_addr.len() != 0 { println(f"       lan/direct   tls://{direct_addr}"); }
+    if relay_url.len() != 0 { println(f"       relay        {relay_url}"); }
+    if last_err.len() != 0 {
+        println(f"  4. Last error     {last_err}");
+    } else {
+        println("  4. Last error     handshake timed out");
+    }
+    println("");
+    println("Suggested fixes:");
+    if (ts_addr.len() != 0) && !ep.tailscale_online {
+        println("  - Sign into Tailscale on this machine so it can reach the peer's Tailscale IP directly.");
+    }
+    println(f"  - On {label}, verify `borg remote status` shows the direct listener or relay online.");
+    println("  - If the 10-minute pairing code expired, run `borg up` on the other machine for a fresh code.");
+    1
 }
 
 // ---- borg remote ----
@@ -609,8 +1287,9 @@ fn remote_usage() {
     println("usage: borg remote <command> [--json]
 
 Commands:
-  status                                   relay, direct listener, paired devices and peers
+  status                                   relay, direct listener, Tailscale/LAN, paired devices and peers
   enroll <borg-pair://v2/...> [--name L]   enroll another host as a remote peer
+  run <peer> <prompt...> [--cwd DIR]       spawn & run a task on a paired peer host
   sync [--session <id>] [--send-pending]   refresh peer discovery, retry pending messages
   pair [--relay <url>] [--ttl <secs>]      create a pairing URI and show its QR code
   peers                                    enrolled peer hosts and their instances
@@ -638,6 +1317,7 @@ fn remote(rest: &u8[][]) -> u64 {
     mut ttl := u8[];
     mut device := u8[];
     mut peer := u8[];
+    mut cwd := u8[];
     mut i: u64 = 1;
     while i < rest.len() {
         a := rest[i].copy();
@@ -658,7 +1338,7 @@ fn remote(rest: &u8[][]) -> u64 {
             Some(e) => (a[0..e].copy(), Some(a[e + 1..a.len()].copy())),
             None => (a.copy(), None)
         };
-        takes := (flag == "--name") || (flag == "--session") || (flag == "--relay") || (flag == "--ttl") || (flag == "--device") || (flag == "--peer");
+        takes := (flag == "--name") || (flag == "--session") || (flag == "--relay") || (flag == "--ttl") || (flag == "--device") || (flag == "--peer") || (flag == "--cwd");
         if !takes {
             f := text(&flag);
             println(f"borg remote: unknown option {f} (see borg remote --help)");
@@ -687,6 +1367,8 @@ fn remote(rest: &u8[][]) -> u64 {
             ttl = value;
         } else if flag == "--device" {
             device = value;
+        } else if flag == "--cwd" {
+            cwd = value;
         } else {
             peer = value;
         }
@@ -704,6 +1386,24 @@ fn remote(rest: &u8[][]) -> u64 {
         params.push(jm("pair_uri", js(&words[0])));
         if name.len() != 0 {
             params.push(jm("name", js(&name)));
+        }
+    } else if sub == "run" {
+        if words.len() < 2 {
+            println("usage: borg remote run <peer> <prompt...> [--cwd <dir>] [--json]");
+            return 2;
+        }
+        mut prompt_buf := u8[];
+        for wi in 1..words.len() {
+            if wi > 1 {
+                prompt_buf.push(b' ');
+            }
+            prompt_buf.append(&words[wi]);
+        }
+        method = "remote.run".bytes().copy();
+        params.push(jm("target", js(&words[0])));
+        params.push(jm("message", js(&prompt_buf)));
+        if cwd.len() != 0 {
+            params.push(jm("cwd", js(&cwd)));
         }
     } else if sub == "sync" {
         method = "remote.sync".bytes().copy();
@@ -740,7 +1440,7 @@ fn remote(rest: &u8[][]) -> u64 {
         println(f"borg remote: unknown command {s} (see borg remote --help)");
         return 2;
     }
-    if (words.len() != 0) && (sub != "enroll") {
+    if (words.len() != 0) && (sub != "enroll") && (sub != "run") {
         w := text(&words[0]);
         println(f"borg remote: unexpected argument {w}");
         return 2;
@@ -756,77 +1456,12 @@ fn remote(rest: &u8[][]) -> u64 {
     } else if sub == "pair" {
         show_pairing(r);
     } else if sub == "status" {
-        summary := text(&field_text(r, "summary"));
-        host := text(&field_text(r, "host_id"));
-        label := text(&field_text(r, "host_label"));
-        relay_url := text(&field_text(r, "relay_url"));
-        relay_ok := field_bool(r, "relay_online");
-        online := if relay_ok { "online" } else { "offline" };
-        relay_err := text(&field_text(r, "relay_error"));
-        port := field_u64(r, "direct_port");
-        direct_url := text(&field_text(r, "direct_url"));
-        direct_err := text(&field_text(r, "direct_error"));
-        ts_on := field_bool(r, "tailscale_online");
-        ts_ip := text(&field_text(r, "tailscale_ip"));
-        ts_dns := text(&field_text(r, "tailscale_dns"));
-        ts_hint := text(&field_text(r, "tailscale_hint"));
-        lan_hint := text(&field_text(r, "lan_hint"));
-        devices := field_u64(r, "paired_devices");
-        peers := match r.get("peers") { Some(p) => p.len(), None => 0 };
-        println(f"remote: {summary}");
-        if label.len() != 0 {
-            println(f"  host            {label} ({host})");
-        } else {
-            println(f"  host id         {host}");
-        }
-        if ts_on && (ts_ip.len() != 0) {
-            if ts_dns.len() != 0 {
-                println(f"  tailscale       online ({ts_ip}, {ts_dns})");
-            } else {
-                println(f"  tailscale       online ({ts_ip})");
-            }
-        }
-        if port != 0 {
-            if direct_url.len() != 0 {
-                println(f"  direct          {direct_url} (port {port})");
-            } else {
-                println(f"  direct port     {port}");
-            }
-            if (ts_hint.len() != 0) && (lan_hint.len() != 0) && (ts_hint != lan_hint) {
-                println(f"  lan direct      tls://{lan_hint}");
-            }
-        } else if direct_err.len() != 0 {
-            println(f"  direct          error: {direct_err}");
-        }
-        if relay_url.len() != 0 {
-            if !relay_ok && (relay_err.len() != 0) {
-                println(f"  relay           {relay_url} ({online}: {relay_err})");
-            } else {
-                println(f"  relay           {relay_url} ({online})");
-            }
-        }
-        println(f"  paired devices  {devices}");
-        println(f"  peers           {peers}");
-        if let Some(p_arr) = r.get("peers") {
-            if let Some(rows) = p_arr.as_array() {
-                for row in rows {
-                    pname := text(&field_text(row, "display_name"));
-                    pid := text(&field_text(row, "host_id"));
-                    pon := field_bool(row, "online");
-                    proute := text(&field_text(row, "active_route"));
-                    paddr := text(&field_text(row, "active_addr"));
-                    perr := text(&field_text(row, "last_error"));
-                    tag := if pname.len() != 0 { pname } else { pid };
-                    if pon {
-                        println(f"    - {tag}: online via {proute} ({paddr})");
-                    } else if perr.len() != 0 {
-                        println(f"    - {tag}: offline ({perr})");
-                    } else {
-                        println(f"    - {tag}: offline");
-                    }
-                }
-            }
-        }
+        print_remote_status(r);
+    } else if sub == "run" {
+        mid := text(&field_text(r, "message_id"));
+        st_s := text(&field_text(r, "status"));
+        tgt := text(&field_text(r, "target"));
+        println(f"Sent task to {tgt} ({st_s}, message_id: {mid})");
     } else {
         println(json::to_pretty(r));
     }
@@ -866,8 +1501,11 @@ grok, muse or mistral-vibe.");
 
 fn pair(cli: &tui_app::Cli) -> u64 {
     if cli.decode.len() == 0 {
-        // Without a URI: a fresh one from the local borgd, as a QR code to scan.
-        let Some(reply) = call_borgd("borg pair", "pair.create", json::Value::Object(json::Member[])) else {
+        // Without a URI: ensure borgd is up, auto-enable direct remote if off, and print QR + connect command.
+        if !ensure_borgd_ready("borg pair") {
+            return 1;
+        }
+        let Some(reply) = call_borgd("borg pair", "pair.create", json::Value::Object(json::Member[jm("auto_enable", json::Value::Bool(true))])) else {
             return 1;
         };
         let Some(r) = reply.get("result") else {
@@ -1152,6 +1790,16 @@ fn status() -> u64 {
                     } else {
                         println("  warning: storage is memory-only (storage unavailable)");
                     }
+                }
+                if let Some(rv) = local_rpc_at(&sock, b"remote.status", json::Value::Object(json::Member[]), 2500) {
+                    if let Some(rr) = rv.get("result") {
+                        rsum := text(&field_text(rr, "summary"));
+                        println(f"remote: {rsum}");
+                    }
+                }
+                svc := borg_service::query_status();
+                if svc.supported {
+                    println(f"service: {svc.detail}");
                 }
                 return 0;
             }
@@ -1698,6 +2346,10 @@ fn main() -> u64 {
         .Status => { return status(); },
         .Capture => { return run_sibling("borg-capture", &cli.rest); },
         .Remote => { return remote(&cli.rest); },
+        .Up => { return up_cmd(&cli.rest); },
+        .Down => { return down_cmd(&cli.rest); },
+        .Connect => { return connect_cmd(&cli.rest); },
+        .Service => { return service_cmd(&cli.rest); },
         .Update => { return update(&cli.rest); },
         .Login => { return login(&cli); },
         .Tui => { return tui(&cli, ""); }
