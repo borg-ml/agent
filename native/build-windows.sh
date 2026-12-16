@@ -33,7 +33,7 @@ dll borg_crypto borg_crypto/borg_crypto.c -lcrypto -lzstd
 dll borg_push borg_push/borg_push.c -lcrypto
 dll borg_tls borg_tls/borg_tls.c -lssl -lcrypto -lws2_32
 dll borg_media borg_media/borg_{img,dict,cua}.c -lpng -ljpeg -lwebp -lgif -lws2_32
-dll borg_sys -DBORG_SYS_BUILD_SHARED borg_sys/borg_sys_win32.c -lbcrypt -lcrypt32 -ladvapi32
+dll borg_sys -DBORG_SYS_BUILD_SHARED borg_sys/borg_sys_win32.c -lbcrypt -lcrypt32 -ladvapi32 -lws2_32
 dll c borg_sys/borg_libc_win32.c -lws2_32 -ladvapi32 -lntdll
 
 # Grail imports sqlite3.dll. Link the store to the same instance, not a

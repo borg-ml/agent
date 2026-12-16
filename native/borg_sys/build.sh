@@ -44,11 +44,11 @@ case "$mode" in
     mkdir -p "$OUT/win32"
     $W -std=c11 -O2 -Wall -Wextra -Werror -DBORG_SYS_BUILD_SHARED -c borg_sys_win32.c -o "$OUT/win32/borg_sys.o"
     $W -shared "$OUT/win32/borg_sys.o" -o "$OUT/win32/borg_sys.dll" \
-      -Wl,--out-implib,"$OUT/win32/libborg_sys.dll.a" -lbcrypt -lcrypt32 -ladvapi32
+      -Wl,--out-implib,"$OUT/win32/libborg_sys.dll.a" -lbcrypt -lcrypt32 -ladvapi32 -lws2_32
     $W -std=c11 -O2 -Wall -Wextra -Werror -c borg_sys_win32.c -o "$OUT/win32/borg_sys_static.o"
     x86_64-w64-mingw32-ar rcs "$OUT/win32/libborg_sys.a" "$OUT/win32/borg_sys_static.o"
     $W -std=c11 -O2 -Wall -Wextra -Werror test_borg_sys.c "$OUT/win32/libborg_sys.a" \
-      -o "$OUT/win32/test_borg_sys.exe" -lbcrypt -lcrypt32 -ladvapi32
+      -o "$OUT/win32/test_borg_sys.exe" -lbcrypt -lcrypt32 -ladvapi32 -lws2_32
     if command -v wine >/dev/null 2>&1; then
       WINEDEBUG=-all WINEPREFIX=${WINEPREFIX:-$PWD/$OUT/wineprefix} wine "$OUT/win32/test_borg_sys.exe"
     fi

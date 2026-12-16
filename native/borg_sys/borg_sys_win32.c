@@ -1,10 +1,11 @@
 /* borg_sys Win32 implementation. See borg_sys.h for the ABI.
- * Link: bcrypt, crypt32, advapi32. */
+ * Link: bcrypt, crypt32, advapi32, ws2_32. */
 #ifndef _WIN32_WINNT
 #  define _WIN32_WINNT 0x0A00
 #endif
 #define WIN32_LEAN_AND_MEAN
 #define PSAPI_VERSION 2
+#include <winsock2.h>
 #include <windows.h>
 #include <bcrypt.h>
 #include <dpapi.h>
@@ -47,10 +48,14 @@ static int werr(DWORD e) {
     case ERROR_ALREADY_EXISTS: return -EEXIST;
     case ERROR_NOT_ENOUGH_MEMORY:
     case ERROR_OUTOFMEMORY: return -ENOMEM;
-    case ERROR_INVALID_HANDLE: return -EBADF;
+    case ERROR_INVALID_HANDLE:
+    case WSAEBADF:
+    case WSAENOTSOCK: return -EBADF;
     case ERROR_INVALID_PARAMETER:
-    case ERROR_INVALID_NAME: return -EINVAL;
-    case ERROR_LOCK_VIOLATION: return -EWOULDBLOCK;
+    case ERROR_INVALID_NAME:
+    case WSAEINVAL: return -EINVAL;
+    case ERROR_LOCK_VIOLATION:
+    case WSAEWOULDBLOCK: return -EWOULDBLOCK;
     case ERROR_IO_PENDING:
     case ERROR_IO_INCOMPLETE:
     case ERROR_NO_DATA:
@@ -91,8 +96,15 @@ static wchar_t *wcat(const wchar_t *a, const wchar_t *b) {
 
 uint32_t borg_sys_abi_version(void) { return BORG_SYS_ABI_VERSION; }
 
+static int is_socket(BorgFd fd) {
+    if (fd <= 2) return 0;
+    int type = 0, len = sizeof(type);
+    return getsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_TYPE, (char *)&type, &len) == 0;
+}
+
 int borg_fd_close(BorgFd fd) {
     if (fd == BORG_FD_INVALID || fd == 0) return -EBADF;
+    if (is_socket(fd)) return closesocket((SOCKET)(uintptr_t)fd) == 0 ? 0 : werr((DWORD)WSAGetLastError());
     return CloseHandle(H(fd)) ? 0 : last_err();
 }
 
@@ -1079,6 +1091,10 @@ int borg_ipc_connect(const char *path, BorgFd *out_fd) {
 }
 
 int borg_ipc_set_nonblocking(BorgFd fd, int enabled) {
+    if (is_socket(fd)) {
+        u_long mode = enabled ? 1 : 0;
+        return ioctlsocket((SOCKET)(uintptr_t)fd, FIONBIO, &mode) == 0 ? 0 : werr((DWORD)WSAGetLastError());
+    }
     DWORD mode = PIPE_READMODE_BYTE | (enabled ? PIPE_NOWAIT : PIPE_WAIT);
     return SetNamedPipeHandleState(H(fd), &mode, NULL, NULL) ? 0 : last_err();
 }

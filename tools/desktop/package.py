@@ -248,11 +248,22 @@ def verify_tool_execution(daemon, version):
             'ANTHROPIC_API_KEY': 'sk-ant-smoke-test',
         })
 
+        relay_bin = Path(daemon).with_name('borg-relay.exe' if windows else 'borg-relay')
+        relay_proc = None
+        relay_log = root / 'relay.log'
+        relay_url = None
+        if relay_bin.is_file():
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(('127.0.0.1', 0))
+                relay_port = s.getsockname()[1]
+            relay_url = f'ws://127.0.0.1:{relay_port}'
+
         daemon_cmd = [
             str(daemon),
             '--data-dir', str(data),
             '--config-dir', str(cfg),
             '--socket', sock_path,
+            '--listen', '127.0.0.1:0',
             '--provider', 'claude',
             '--model', 'mock-model',
             '--provider-base', mock.url,
@@ -260,7 +271,28 @@ def verify_tool_execution(daemon, version):
             '--no-warm-acp',
             '--no-self-update',
         ]
-        with open(log_path, 'wb') as log_file:
+        if relay_url:
+            daemon_cmd.extend(['--relay', relay_url])
+
+        with open(log_path, 'wb') as log_file, open(relay_log, 'wb') as relay_log_file:
+            if relay_url:
+                relay_proc = subprocess.Popen(
+                    [str(relay_bin), '--no-tls', '--listen', f'127.0.0.1:{relay_port}'],
+                    env=env, stdout=relay_log_file, stderr=subprocess.STDOUT,
+                )
+                ready_deadline = time.monotonic() + 5.0
+                while time.monotonic() < ready_deadline:
+                    if relay_proc.poll() is not None:
+                        raise SystemExit(f'smoke borg-relay exited with {relay_proc.returncode}{_dump_log(relay_log)}')
+                    try:
+                        with socket.create_connection(('127.0.0.1', relay_port), timeout=0.2):
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    _stop_daemon(relay_proc)
+                    raise SystemExit(f'smoke borg-relay did not open port {relay_port}{_dump_log(relay_log)}')
+
             proc = subprocess.Popen(daemon_cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
             try:
                 status = None
@@ -273,7 +305,8 @@ def verify_tool_execution(daemon, version):
                     )
                     if probe.returncode == 0 and probe.stdout.strip():
                         status = json.loads(probe.stdout)
-                        break
+                        if not relay_url or status.get('relay_connected'):
+                            break
                     time.sleep(0.25)
                 if not status or not status.get('ok'):
                     raise SystemExit(f'smoke borgd did not become ready: {status!r}{_dump_log(log_path)}')
@@ -281,12 +314,16 @@ def verify_tool_execution(daemon, version):
                     raise SystemExit(f'smoke borgd version mismatch: {status!r}')
                 if status.get('storage_degraded') or status.get('memory_only') or status.get('disk_full'):
                     raise SystemExit(f'smoke borgd started in degraded/memory-only storage: {status!r}{_dump_log(log_path)}')
+                if not status.get('direct_port'):
+                    raise SystemExit(f'smoke borgd did not bind --listen TCP port: {status!r}{_dump_log(log_path)}')
+                if relay_url and not status.get('relay_connected'):
+                    raise SystemExit(f'smoke borgd did not connect to {relay_url}: {status!r}{_dump_log(log_path)}{_dump_log(relay_log)}')
                 journal = data / 'journal.db'
                 if not journal.is_file() or journal.stat().st_size == 0:
                     raise SystemExit(f'smoke borgd did not create on-disk journal.db in {data}{_dump_log(log_path)}')
 
                 if windows:
-                    print('smoke: verified durable storage and local IPC on Windows', flush=True)
+                    print('smoke: verified durable storage, local IPC, direct TCP listener, and relay connection on Windows', flush=True)
                     return
 
                 created = _local_rpc(sock_path, 'session.create', {
@@ -352,6 +389,8 @@ def verify_tool_execution(daemon, version):
                 print('smoke: verified durable storage, exec (df -h), and runtime_exec (Python worker + borg.exec)', flush=True)
             finally:
                 _stop_daemon(proc)
+                if relay_proc is not None:
+                    _stop_daemon(relay_proc)
 
 
 def verify(cli, daemon, version):

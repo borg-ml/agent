@@ -2,6 +2,7 @@
 #if defined(_WIN32)
 /* Windows section: run natively or under Wine (build.sh win32-test). */
 #include "borg_sys.h"
+#include <winsock2.h>
 #include <windows.h>
 #include <errno.h>
 #include <stdio.h>
@@ -128,6 +129,34 @@ int main(void) {
     borg_fd_close(c);
     borg_fd_close(s);
     CHECK_RC(borg_ipc_close_listener(l), 0);
+
+    printf("== ipc: winsock nonblocking\n");
+    WSADATA wsa;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(ls != INVALID_SOCKET);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(ls, (struct sockaddr *)&sa, sizeof sa) == 0);
+    int slen = sizeof sa;
+    CHECK(getsockname(ls, (struct sockaddr *)&sa, &slen) == 0);
+    CHECK(listen(ls, 4) == 0);
+    CHECK_RC(borg_ipc_set_nonblocking((BorgFd)(uintptr_t)ls, 1), 0);
+    CHECK(accept(ls, NULL, NULL) == INVALID_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK);
+    SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(cs != INVALID_SOCKET);
+    CHECK(connect(cs, (struct sockaddr *)&sa, sizeof sa) == 0);
+    SOCKET as = accept(ls, NULL, NULL);
+    CHECK(as != INVALID_SOCKET);
+    CHECK_RC(borg_ipc_set_nonblocking((BorgFd)(uintptr_t)cs, 1), 0);
+    CHECK(recv(cs, buf, sizeof buf, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+    CHECK_RC(borg_ipc_set_nonblocking((BorgFd)(uintptr_t)cs, 0), 0);
+    CHECK_RC(borg_fd_close((BorgFd)(uintptr_t)as), 0);
+    CHECK_RC(borg_fd_close((BorgFd)(uintptr_t)cs), 0);
+    CHECK_RC(borg_fd_close((BorgFd)(uintptr_t)ls), 0);
+    WSACleanup();
 
     printf("== fs: mkdir_p + write_atomic + flock\n");
     CHECK_RC(borg_fs_mkdir_p(dir, 0700), 0);

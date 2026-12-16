@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.27.2)
 
+- Fixed Windows TCP/remote networking (`borgd --relay`, `borgd --listen`, `borg --connect`,
+  `borg --pair`, `borg remote enroll`, and non-blocking provider TLS sockets): `borg_ipc_set_nonblocking`
+  and `borg_fd_close` in `borg_sys_win32.c` now detect Winsock sockets and call `ioctlsocket(FIONBIO)` /
+  `closesocket()` instead of calling `SetNamedPipeHandleState` / `CloseHandle` on sockets. Added a
+  Win32 Winsock nonblocking unit test and direct-listener/relay smoke checks to desktop packaging.
 - Fixed Gemini / Antigravity ACP sessions getting permanently wedged after hitting Antigravity's
   24 MiB (`25,165,824` B) inline media request budget (`mediaresolve: request inline media budget
   exceeded`). `prov_acp` now detects Antigravity's text-streamed `⚠ agent executor error:` before
