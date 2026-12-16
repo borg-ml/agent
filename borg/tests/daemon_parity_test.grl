@@ -1040,6 +1040,7 @@ fn test_peers(t: &mut Tally, mock: &str) {
     // Live remote.configure + zero-CA direct PQC-TLS pairing (no --relay-ca needed).
     root_c := tmp_root("peer-c-zero-ca");
     mut cfg_c := daemon_cfg(&root_c, mock);
+    cfg_c.env.push(hdr("ANTHROPIC_API_KEY", "sk-ant-api-peer"));
     mut c := rt_daemon::Daemon::start(cfg_c).expect("start C succeeds");
     mut rc_rpc := rpc_open(&f"{root_c}/run/borgd.sock");
     cfg_res := sub(&rpc(&mut rc_rpc, &mut c, 1, "remote.configure", "{\"listen\":\"127.0.0.1:0\",\"persist\":true}"), b"result");
@@ -1068,6 +1069,32 @@ fn test_peers(t: &mut Tally, mock: &str) {
         d_online = contains(json::to_text(&sub(&pr_d, b"peers")).bytes(), b"\"online\":true");
     }
     check(t, d_online, "peers: zero-CA direct PQC-TLS pairing goes online via ephemeral TLS");
+    // Host C currently has 0 open sessions; D should still see host-c in list_instances().peers
+    // and auto-spawn a remote session on C via followup_task(target="host:host-c").
+    draw := rt_daemon::new_uuid();
+    di := d.create_session(&draw, f"{root_d}/ws".bytes(), b"peer-d-caller", b"claude", b"claude-opus-5-5").expect("create D session");
+    d_list := instances_of(&mut d, di);
+    check(t, contains(d_list.bytes(), b"\"target\":\"host:host-c\""), f"peers: list_instances advertises enrolled peer host even with 0 remote sessions ({d_list})");
+    c_before_sessions := rt_daemon::jget_u64(&c.status_json(), b"sessions", 0);
+    c_before_turns := c.turns_completed;
+    (sp_ok, sp_out) := d.dispatch_tool(di, b"followup_task", b"{\"target\":\"host:host-c\",\"message\":\"run remote check on host-c\"}");
+    check(t, sp_ok && contains(sp_out.bytes(), b"\"peer\":true"), f"peers: followup_task to host:<peer> queued ({sp_out})");
+    dl_spawn := now() + 15000;
+    while ((rt_daemon::jget_u64(&c.status_json(), b"sessions", 0) == c_before_sessions) || (c.turns_completed == c_before_turns)) && (now() < dl_spawn) {
+        c.step(5);
+        d.step(5);
+    }
+    c_after_sessions := rt_daemon::jget_u64(&c.status_json(), b"sessions", 0);
+    check(t, (c_after_sessions > c_before_sessions) && (c.turns_completed > c_before_turns), "peers: host:<peer> auto-spawns a fresh session on idle peer host and runs its turn");
+    // Verify C pushed the newly spawned session back into D's instance directory.
+    mut saw_spawned := false;
+    dl_dir := now() + 5000;
+    while !saw_spawned && (now() < dl_dir) {
+        c.step(5);
+        d.step(5);
+        saw_spawned = contains(instances_of(&mut d, di).bytes(), b"run remote check on host-c");
+    }
+    check(t, saw_spawned, "peers: newly spawned remote session is immediately pushed to caller's list_instances");
     rpc_close(&rd_rpc);
     mut rc_off := rpc_open(&f"{root_c}/run/borgd.sock");
     off_res := sub(&rpc(&mut rc_off, &mut c, 3, "remote.configure", "{\"enabled\":false,\"persist\":true}"), b"result");

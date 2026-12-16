@@ -151,13 +151,13 @@ pub fn tool_schemas() -> rt_context::ToolSchema[] {
     rt_context::ToolSchema[
         rt_context::ToolSchema {
             name: "list_instances".to_string(),
-            description: "Discover Borg agent instances on this host and on paired peer hosts. live: the instance answers right now (a peer row is live only while its host's peer link is up); running: a turn is in progress; attached_viewers: windows open on it (attachment \"attached\"); stale: a peer row the newest directory sync no longer refreshes. Ranked attached UI, live, running, local, newest. Use participant:<id> with send_message or followup_task.".to_string(),
+            description: "Discover Borg agent instances on this host and on paired peer hosts, plus enrolled peer hosts in `peers`. live: the instance answers right now (a peer row is live only while its host's peer link is up); running: a turn is in progress; attached_viewers: windows open on it (attachment \"attached\"); stale: a peer row the newest directory sync no longer refreshes. Use participant:<id> for an existing session or host:<peer_name_or_id> with followup_task/send_message to spawn a new session on a paired peer host.".to_string(),
             input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive substring of the display name, title or working directory, or an id prefix.\"},\"host_id\":{\"type\":\"string\",\"description\":\"Only instances owned by this host (32 hex digits).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows (default 100).\"},\"include_stale\":{\"type\":\"boolean\",\"description\":\"Also list peer rows the directory stopped refreshing.\"},\"live\":{\"type\":\"boolean\",\"description\":\"Only instances reachable right now.\"},\"running\":{\"type\":\"boolean\",\"description\":\"Only instances with a turn in progress.\"},\"attached\":{\"type\":\"boolean\",\"description\":\"Only instances open in a window.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Only instances in this working directory.\"},\"include_exited\":{\"type\":\"boolean\",\"description\":\"Also list exited instances.\"}}}".to_string()
         },
         rt_context::ToolSchema {
             name: "followup_task".to_string(),
-            description: "Send a message that starts or steers the target's turn (send_message with wake=true); optionally reconfigure a local target agent's provider, model, effort, or speed first. The target is an agent path, a session id or participant:<id> from list_instances; peer hosts receive it through the durable peer outbox.".to_string(),
-            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"steer\",\"queue\"]},\"reply_to_message_id\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"speed\":{\"type\":\"string\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]}},\"required\":[\"target\",\"message\"]}".to_string()
+            description: "Send a message that starts or steers the target's turn (send_message with wake=true); optionally reconfigure a local target agent's provider, model, effort, or speed first. The target is an agent path, a session id, participant:<id> from list_instances, or host:<peer_name_or_id> to spawn a fresh session on a paired peer host (optional `cwd`); peer hosts receive it through the durable peer outbox.".to_string(),
+            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"steer\",\"queue\"]},\"reply_to_message_id\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"speed\":{\"type\":\"string\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]}},\"required\":[\"target\",\"message\"]}".to_string()
         },
         rt_context::ToolSchema {
             name: "get_message_status".to_string(),
@@ -1184,7 +1184,8 @@ pub struct PeerMessage {
     pub text: string,
     pub delivery: string,
     pub wake: bool,
-    pub reply_to: string
+    pub reply_to: string,
+    pub cwd: string
 }
 
 pub enum InboundPeerAction {
@@ -1506,13 +1507,55 @@ impl PeerManager {
         out
     }
 
-    // v1 `list_instances` over the daemon's sessions (`local`) plus the peer directory.
-    pub fn list_instances(&self, local: &Instance[], args: &json::Value) -> PeerError!json::Value {
-        filter := InstanceFilter::parse(args)?;
-        self.directory.list_instances(local, &filter, &self.online_hosts())
+    // Matches `host:<display_name_or_host_id_prefix>` case-insensitively to an enrolled peer's host_id_hex.
+    pub fn resolve_peer_host(&self, spec: &[u8]) -> string? {
+        mut q := spec.trim();
+        if q.starts_with(b"host:") {
+            q = q[5..].trim();
+        }
+        if q.len() == 0 {
+            return None;
+        }
+        q_low := ascii_lower(q);
+        // Exact host_id or display_name first.
+        for l in &self.links {
+            if (ascii_lower(l.peer.host_id_hex.bytes()) == q_low) || (ascii_lower(l.peer.display_name.bytes()) == q_low) {
+                return Some(l.peer.host_id_hex.bytes().text());
+            }
+        }
+        // Prefix match on host_id or display_name (only when unambiguous).
+        mut hit := "".to_string();
+        mut count: u64 = 0;
+        for l in &self.links {
+            hid := ascii_lower(l.peer.host_id_hex.bytes());
+            dn := ascii_lower(l.peer.display_name.bytes());
+            if ((hid.len() >= q_low.len()) && (hid[..q_low.len()] == q_low)) || ((dn.len() >= q_low.len()) && (dn[..q_low.len()] == q_low)) {
+                hit = l.peer.host_id_hex.bytes().text();
+                count += 1;
+            }
+        }
+        if count == 1 {
+            return Some(hit);
+        }
+        None
     }
 
-    fn directory_frames(&self) -> PeerFrame[] {
+    // v1 `list_instances` over the daemon's sessions (`local`) plus the peer directory and enrolled peer hosts.
+    pub fn list_instances(&self, local: &Instance[], args: &json::Value) -> PeerError!json::Value {
+        filter := InstanceFilter::parse(args)?;
+        base := self.directory.list_instances(local, &filter, &self.online_hosts());
+        if let Some(entries) = base.as_object() {
+            mut members := json::Member[];
+            for e in entries {
+                members.push(json::Member { key: e.key.bytes().text(), value: clone_json(&e.value) });
+            }
+            members.push(jm("peers", self.status_json()));
+            return json::Value::Object(members);
+        }
+        base
+    }
+
+    pub fn directory_frames(&self) -> PeerFrame[] {
         mut out := PeerFrame[];
         mut batch := json::Value[];
         mut size: u64 = 0;
@@ -1540,10 +1583,21 @@ impl PeerManager {
 
     // Persists the message first, then sends it at once when the peer's link is up.
     pub fn queue_message(&mut self, from_participant: &[u8], to_participant: &[u8], text: &[u8], delivery: &[u8], wake: bool, reply_to: &[u8], now_ms: u64) -> PeerError!PeerReceipt {
+        self.queue_message_opts(from_participant, to_participant, text, delivery, wake, reply_to, b"", now_ms)
+    }
+
+    pub fn queue_message_opts(&mut self, from_participant: &[u8], to_participant: &[u8], text: &[u8], delivery: &[u8], wake: bool, reply_to: &[u8], cwd: &[u8], now_ms: u64) -> PeerError!PeerReceipt {
         from := participant_id(from_participant) ?? return perr("from_participant must be a session id");
-        to := participant_id(to_participant) ?? return perr("to_participant must be a session id");
-        host := self.directory.host_of(to.bytes()) ?? return perr("no paired peer host reports that participant");
-        li := self.link_index(host.bytes()) ?? return perr("the participant's host is not a paired peer");
+        mut to := "".to_string();
+        mut host := "".to_string();
+        if to_participant.trim().starts_with(b"host:") {
+            host = self.resolve_peer_host(to_participant) ?? return perr("unknown paired peer host (check `borg remote peers`)");
+            to = f"host:{host}";
+        } else {
+            to = participant_id(to_participant) ?? return perr("to_participant must be a session id or host:<peer>");
+            host = self.directory.host_of(to.bytes()) ?? return perr("no paired peer host reports that participant");
+        }
+        li := self.link_index(host.bytes()) ?? return perr("the target host is not a paired peer");
         if (delivery != b"steer") && (delivery != b"queue") {
             return perr("delivery must be steer or queue");
         }
@@ -1556,7 +1610,7 @@ impl PeerManager {
             return perr("message must not be empty");
         }
         msg_id := uuid_text(net_tunnel::uuid_v7()[..]);
-        body := json::Value::Object(json::Member[
+        mut fields := json::Member[
             jm("msg_id", js(msg_id.bytes())),
             jm("from_participant", js(from.bytes())),
             jm("to_participant", js(to.bytes())),
@@ -1565,7 +1619,11 @@ impl PeerManager {
             jm("wake", jb(wake)),
             jm("reply_to", js(reply.bytes())),
             jm("attachments", json::Value::Array(json::Value[]))
-        ]);
+        ];
+        if cwd.trim().len() > 0 {
+            fields.push(jm("cwd", js(cwd.trim())));
+        }
+        body := json::Value::Object(fields);
         payload := json::to_text(&body);
         if payload.len() > MAX_PEER_PAYLOAD {
             return perr("message is too large for a peer frame (16 KiB)");
@@ -1665,10 +1723,13 @@ impl PeerManager {
                 return;
             }
         };
-        mut known := false;
-        for i in &self.local {
-            if i.id == m.to_participant {
-                known = true;
+        is_host_spawn := is_host_target(m.to_participant.bytes());
+        mut known := is_host_spawn;
+        if !known {
+            for i in &self.local {
+                if i.id == m.to_participant {
+                    known = true;
+                }
             }
         }
         if !known {
@@ -1798,9 +1859,11 @@ impl PeerManager {
         mut rows := json::Value[];
         for l in &self.links {
             pending := self.store.count_in_flight(l.peer.host_id_hex.bytes()) ?? 0;
+            target_label := if l.peer.display_name.len() > 0 { f"host:{l.peer.display_name}" } else { f"host:{l.peer.host_id_hex}" };
             rows.push(json::Value::Object(json::Member[
                 jm("host_id", js(l.peer.host_id_hex.bytes())),
                 jm("display_name", js(l.peer.display_name.bytes())),
+                jm("target", js(target_label.bytes())),
                 jm("tailscale_addr", js(l.peer.tailscale_addr.bytes())),
                 jm("direct_addr", js(l.peer.direct_addr.bytes())),
                 jm("relay_url", js(l.peer.relay_url.bytes())),
@@ -2074,15 +2137,57 @@ fn directory_rows(v: &json::Value, host: &[u8]) -> Instance[]? {
     rows
 }
 
+fn ascii_lower(s: &[u8]) -> u8[] {
+    mut out := u8[];
+    for b in s {
+        if (b >= b'A') && (b <= b'Z') {
+            out.push(b + 32);
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn clone_json(v: &json::Value) -> json::Value {
+    match v {
+        .Null => json::Value::Null,
+        .Bool(b) => json::Value::Bool(b),
+        .Int(n) => json::Value::Int(n),
+        .Float(x) => json::Value::Float(x),
+        .Str(s) => json::Value::Str(s.bytes().text()),
+        .Array(items) => {
+            mut out := json::Value[];
+            for it in items {
+                out.push(clone_json(it));
+            }
+            json::Value::Array(out)
+        },
+        .Object(entries) => {
+            mut out := json::Member[];
+            for e in entries {
+                out.push(json::Member { key: e.key.bytes().text(), value: clone_json(&e.value) });
+            }
+            json::Value::Object(out)
+        }
+    }
+}
+
+pub fn is_host_target(s: &[u8]) -> bool {
+    (s.len() == 37) && s.starts_with(b"host:") && is_host_hex(s[5..])
+}
+
 fn parse_message(v: &json::Value, msg_id: &[u8], peer: &[u8]) -> PeerMessage? {
     from := field_text(v, b"from_participant", 36) ?? return None;
-    to := field_text(v, b"to_participant", 36) ?? return None;
+    to := field_text(v, b"to_participant", 40) ?? return None;
     text := field_text(v, b"text", MAX_PEER_PAYLOAD) ?? return None;
     delivery := field_text(v, b"delivery", 8) ?? return None;
     wake := field_bool(v, b"wake") ?? return None;
     reply := field_text(v, b"reply_to", 36) ?? return None;
+    cwd := field_text(v, b"cwd", 1024) ?? "".to_string();
     attachments := (v.get("attachments") ?? return None).as_array() ?? return None;
-    if !is_uuid_text(from.bytes()) || !is_uuid_text(to.bytes()) || (text.trim().len() == 0) || (attachments.len() != 0) {
+    to_ok := is_uuid_text(to.bytes()) || is_host_target(to.bytes());
+    if !is_uuid_text(from.bytes()) || !to_ok || (text.trim().len() == 0) || (attachments.len() != 0) {
         return None;
     }
     if (delivery != "steer") && (delivery != "queue") {
@@ -2091,5 +2196,5 @@ fn parse_message(v: &json::Value, msg_id: &[u8], peer: &[u8]) -> PeerMessage? {
     if (reply.len() > 0) && !is_uuid_text(reply.bytes()) {
         return None;
     }
-    Some(PeerMessage { msg_id: msg_id.text(), peer_host_hex: peer.text(), from_participant: from, to_participant: to, text, delivery, wake, reply_to: reply })
+    Some(PeerMessage { msg_id: msg_id.text(), peer_host_hex: peer.text(), from_participant: from, to_participant: to, text, delivery, wake, reply_to: reply, cwd })
 }

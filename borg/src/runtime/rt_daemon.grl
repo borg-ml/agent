@@ -15768,9 +15768,9 @@ impl Daemon {
                     return jobj(json::Member[jm("message_id", jstr(id.bytes()))]);
                 },
                 None => {
-                    // `participant:<id>` (or a bare session id) this host does not have: a peer's.
+                    // `participant:<id>`, `host:<peer>`, or a bare session id this host does not have: a peer's.
                     t: &[u8] = target.bytes();
-                    if t.starts_with(b"participant:") || parse_uuid_text(t).is_some() {
+                    if t.starts_with(b"participant:") || t.starts_with(b"host:") || parse_uuid_text(t).is_some() {
                         return self.peer_send(si, args, wake);
                     }
                     return derr(b"unknown target");
@@ -18585,7 +18585,10 @@ impl Daemon {
         for ev in events {
             match ev {
                 .Admit(m) => {
-                    self.admit_peer_message(&m);
+                    if self.admit_peer_message(&m) {
+                        local := self.local_instances();
+                        self.peers[0].set_local_instances(local);
+                    }
                 },
                 .OfflineWakeNeeded(host) => {}
             }
@@ -18601,10 +18604,13 @@ impl Daemon {
         local := self.local_instances();
         self.peers[0].set_local_instances(local);
         actions := self.peers[0].on_inbound_frame(&host, pf.kind, &pf.payload, mono_ms());
+        mut spawned := false;
         for a in actions {
             match a {
                 .AdmitMessage(m) => {
-                    self.admit_peer_message(&m);
+                    if self.admit_peer_message(&m) {
+                        spawned = true;
+                    }
                 },
                 .Reply(r) => {
                     wire := rt_peers::wrap_frame(&r) ?? continue;
@@ -18612,15 +18618,37 @@ impl Daemon {
                 }
             }
         }
+        if spawned {
+            local2 := self.local_instances();
+            self.peers[0].set_local_instances(local2);
+            for df in self.peers[0].directory_frames() {
+                wire := rt_peers::wrap_frame(&df) ?? continue;
+                self.send(i, .InvokeExtension, wire);
+            }
+        }
     }
 
-    // An admitted peer message lands in the recipient's team inbox; `wake` starts (or steers) its
-    // turn exactly as a local team message does.
-    fn admit_peer_message(&mut self, m: &rt_peers::PeerMessage) {
-        raw := parse_uuid_text(m.to_participant.bytes()) ?? return;
-        si := self.find_session(&raw) ?? return;
-        from_raw := parse_uuid_text(m.from_participant.bytes()) ?? return;
-        from_sid := sid_of(&from_raw) ?? return;
+    // An admitted peer message lands in the recipient's team inbox; `host:<id>` auto-spawns a
+    // fresh session on this host first so idle peer hosts with 0 open sessions can still accept
+    // remote tasks. Returns true when a new session was created.
+    fn admit_peer_message(&mut self, m: &rt_peers::PeerMessage) -> bool {
+        mut spawned := false;
+        mut si: u64 = 0;
+        if rt_peers::is_host_target(m.to_participant.bytes()) {
+            cwd := if m.cwd.len() > 0 { m.cwd.bytes().copy() } else { self.cfg.workspace.bytes().copy() };
+            title := trunc_text(m.text.bytes(), 64);
+            raw_new := new_uuid();
+            si = match self.create_session(&raw_new, &cwd, &title, b"", b"") {
+                idx: u64 => idx,
+                e: DaemonError => { return false; }
+            };
+            spawned = true;
+        } else {
+            raw := parse_uuid_text(m.to_participant.bytes()) ?? return false;
+            si = self.find_session(&raw) ?? return false;
+        }
+        from_raw := parse_uuid_text(m.from_participant.bytes()) ?? return spawned;
+        from_sid := sid_of(&from_raw) ?? return spawned;
         to_sid := self.sessions[si].sid;
         steer := m.delivery == "steer";
         self.bus.join(from_sid);
@@ -18638,14 +18666,16 @@ impl Daemon {
             e: BorgError => {}
         }
         target_active := self.sessions[si].turn.active;
-        if m.wake || (target_active && (steer || was_waiting)) {
+        if m.wake || spawned || (target_active && (steer || was_waiting)) {
             text := f"[peer message from participant:{m.from_participant} on host {m.peer_host_hex}]\n{m.text}";
             push_steer := steer || was_waiting || (target_active && m.wake);
             self.submit_message_with_blobs(si, text.bytes(), push_steer, false, &string[], true, b"peer_message", b"", bus_id.bytes());
         }
+        spawned
     }
 
-    // `send_message` / `followup_task` to a participant on a paired peer host.
+    // `send_message` / `followup_task` to a participant on a paired peer host, or `host:<peer>`
+    // to spawn a fresh session on that peer host.
     fn peer_send(&mut self, si: u64, args: &json::Value, wake: bool) -> DaemonError!json::Value {
         if self.peers.len() == 0 {
             return derr(f"cross-instance messaging is unavailable: {self.peer_error}".bytes());
@@ -18656,7 +18686,8 @@ impl Daemon {
         }
         from := f"participant:{self.sessions[si].key}";
         target := jget_str(args, b"target");
-        match self.peers[0].queue_message(from.bytes(), target.bytes(), jget_str(args, b"message").bytes(), delivery.bytes(), wake, jget_str(args, b"reply_to_message_id").bytes(), mono_ms()) {
+        cwd := jget_str(args, b"cwd");
+        match self.peers[0].queue_message_opts(from.bytes(), target.bytes(), jget_str(args, b"message").bytes(), delivery.bytes(), wake, jget_str(args, b"reply_to_message_id").bytes(), cwd.bytes(), mono_ms()) {
             r: rt_peers::PeerReceipt => {
                 return jobj(json::Member[jm("message_id", jstr(r.msg_id.bytes())), jm("status", jstr(r.status.bytes())), jm("peer", jbool(true))]);
             },

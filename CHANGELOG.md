@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.27.2)
 
+- Added `host:<peer>` remote session auto-spawning: `list_instances` now includes enrolled peer
+  hosts (`peers` with `target: "host:<name>"`) even when a peer has zero open sessions, and
+  `followup_task` / `send_message` with `target: "host:<peer>"` (optional `cwd`) durably spawns
+  and wakes a fresh session on the target peer host and immediately publishes it back to the
+  caller's instance directory.
 - Fixed Windows `cmd.exe` / PowerShell / Windows Terminal rejecting `borg` with `TERM is
   dumb/unknown` when `TERM` is unset: `rich_tui_allowed_for_os` now allows an empty `TERM` on
   Windows (where `borg_tty_enter_raw` enables VT processing directly).
