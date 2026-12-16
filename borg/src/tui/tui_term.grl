@@ -479,7 +479,19 @@ pub fn push_cursor_shape(out: &mut u8[], shape: CursorShape) {
     out.append(" q");
 }
 
-// `TERM` in {"", dumb, unknown} or `BORG_TUI` in {plain, off, false, 0} refuses the rich TUI.
+// `TERM` in {dumb, unknown} (or "" on Unix; Windows consoles/PowerShell/WT do not set TERM
+// by default and enable VT processing via borg_tty_enter_raw) or `BORG_TUI` in
+// {plain, off, false, 0} refuses the rich TUI.
+pub fn rich_tui_allowed_for_os(term: &[u8], borg_tui: &[u8], is_windows: bool) -> bool {
+    if !is_windows && (term.len() == 0) {
+        return false;
+    }
+    if (term == "dumb") || (term == "unknown") {
+        return false;
+    }
+    !((borg_tui == "plain") || (borg_tui == "off") || (borg_tui == "false") || (borg_tui == "0"))
+}
+
 pub fn rich_tui_allowed(term: &[u8], borg_tui: &[u8]) -> bool {
     if (term.len() == 0) || (term == "dumb") || (term == "unknown") {
         return false;

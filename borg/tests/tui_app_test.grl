@@ -2293,6 +2293,7 @@ fn cli(st: &mut Stats) {
     check(st, "unknown flag", tui_app::parse_cli(&args(&["--frobnicate"])).command == .Error);
     c8 := tui_app::parse_cli(&args(&["remote", "enroll", "borg-pair://v2/x", "--name", "laptop", "--json"]));
     check(st, "remote passes its args through", (c8.command == .Remote) && (c8.rest.len() == 5) && (c8.rest[0] == "enroll") && !c8.json);
+    check(st, "windows empty TERM allows rich TUI", tui_term::rich_tui_allowed_for_os(b"", b"", true) && !tui_term::rich_tui_allowed_for_os(b"", b"", false) && !tui_term::rich_tui_allowed_for_os(b"dumb", b"", true));
     c9 := tui_app::parse_cli(&args(&["login", "claude"]));
     check(st, "login passes the provider through", (c9.command == .Login) && (c9.rest.len() == 1) && (c9.rest[0] == "claude"));
     check(st, "missing value", tui_app::parse_cli(&args(&["--db"])).command == .Error);

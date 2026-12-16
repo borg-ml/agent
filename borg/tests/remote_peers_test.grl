@@ -16,6 +16,7 @@ use borg_config;
 use net_http;
 use net_mux;
 use net_tunnel;
+use net_endpoints;
 use relay_main;
 use rt_peers;
 
@@ -776,6 +777,29 @@ fn test_config(t: &mut Tally) {
         }
     }
     check(t, (schemas.len() == 3) && (parsed == 3) && (schemas[2].name == "get_message_status"), "config: tool schemas are valid JSON");
+
+    // Endpoint discovery parsers & wildcard pairing hint resolution.
+    mut ep := net_endpoints::empty();
+    net_endpoints::parse_tailscale_status_json(
+        b"{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"arch.tail.ts.net.\",\"TailscaleIPs\":[\"100.87.185.35\",\"fd7a::1\"]},\"Peer\":{\"k1\":{\"HostName\":\"BigBorgus\",\"DNSName\":\"bigborgus.tail.ts.net.\",\"OS\":\"windows\",\"Online\":true,\"TailscaleIPs\":[\"100.115.149.12\"]}}}",
+        &mut ep
+    );
+    check(t, ep.tailscale_online && (ep.tailscale_ip == "100.87.185.35") && (ep.tailscale_dns == "arch.tail.ts.net") && (ep.tailscale_peers.len() == 1) && ep.tailscale_peers[0].online, "endpoints: tailscale status JSON parsed");
+    net_endpoints::parse_linux_ip_addr(
+        b"2: eno1    inet 192.168.0.161/24 brd 192.168.0.255 scope global eno1\n3: docker0 inet 172.17.0.1/16 scope global docker0\n4: br-86ac0f404aa1 inet 172.18.0.1/16 scope global br-86ac0f404aa1\n5: tailscale0 inet 100.87.185.35/32 scope global tailscale0\n",
+        &mut ep.lan_ips
+    );
+    check(t, (ep.lan_ips.len() == 1) && (ep.lan_ips[0] == "192.168.0.161"), "endpoints: linux ip parser filters docker/bridges/tailscale");
+    mut win_ips := string[];
+    net_endpoints::parse_windows_ipconfig(
+        b"Ethernet adapter vEthernet (WSL):\r\n   IPv4 Address. . . . . . . . . . . : 172.24.0.1\r\n\r\nWireless LAN adapter Wi-Fi:\r\n   IPv4 Address. . . . . . . . . . . : 192.168.0.71(Preferred)\r\n",
+        &mut win_ips
+    );
+    check(t, (win_ips.len() == 1) && (win_ips[0] == "192.168.0.71"), "endpoints: windows ipconfig parser filters vEthernet/WSL");
+    (lan_h, ts_h) := net_endpoints::resolve_pairing_hints(b"0.0.0.0:0", 9443, &ep);
+    check(t, (lan_h == "192.168.0.161:9443") && (ts_h == "100.87.185.35:9443"), "endpoints: wildcard listen resolves real LAN + Tailscale hints");
+    (loop_h, loop_ts) := net_endpoints::resolve_pairing_hints(b"127.0.0.1:0", 45678, &ep);
+    check(t, (loop_h == "127.0.0.1:45678") && (loop_ts.len() == 0), "endpoints: explicit non-wildcard host keeps host with bound port");
 }
 
 fn main() -> u64 {

@@ -56,7 +56,7 @@ typedef struct {
     size_t alpn_len;
 } Ctx;
 
-struct BorgTlsClientCtx { Ctx base; };
+struct BorgTlsClientCtx { Ctx base; int skip_verify; };
 struct BorgTlsServerCtx { Ctx base; };
 
 typedef struct {
@@ -329,6 +329,28 @@ BorgTlsClientCtx *borg_tls_client_ctx_new(const char *ca_file_or_null,
         fail_thread("cannot load system CA store");
         goto fail;
     }
+    if (c->alpn && SSL_CTX_set_alpn_protos(c->ssl_ctx, c->alpn, (unsigned)c->alpn_len) != 0) {
+        fail_thread("cannot set ALPN protocols");
+        goto fail;
+    }
+    return cc;
+fail:
+    ctx_release(c);
+    return NULL;
+}
+
+BorgTlsClientCtx *borg_tls_client_ctx_new_unverified(const unsigned char *alpn_wire_or_null,
+                                                     size_t alpn_len)
+{
+    ERR_clear_error();
+    BorgTlsClientCtx *cc = (BorgTlsClientCtx *)ctx_alloc(sizeof *cc);
+    if (!cc)
+        return NULL;
+    cc->skip_verify = 1;
+    Ctx *c = &cc->base;
+    if (!ctx_init(c, TLS_client_method(), TLS1_3_VERSION, alpn_wire_or_null, alpn_len))
+        goto fail;
+    SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
     if (c->alpn && SSL_CTX_set_alpn_protos(c->ssl_ctx, c->alpn, (unsigned)c->alpn_len) != 0) {
         fail_thread("cannot set ALPN protocols");
         goto fail;
@@ -641,15 +663,19 @@ BorgTlsConn *borg_tls_connect_fd(BorgTlsClientCtx *ctx, int fd, const char *sni_
     if (!c)
         return NULL;
     SSL_set_connect_state(c->ssl);
-    SSL_set_hostflags(c->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
-                                  X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
-    int ok = is_ip_literal(sni_hostname) ? set_peer_ip(c->ssl, sni_hostname)
-                                         : SSL_set_tlsext_host_name(c->ssl, sni_hostname) &&
-                                               set_peer_dns(c->ssl, sni_hostname);
-    if (!ok) {
-        fail_thread("cannot set peer name '%s'", sni_hostname);
-        borg_tls_free(c);
-        return NULL;
+    if (!ctx->skip_verify) {
+        SSL_set_hostflags(c->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
+                                      X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+        int ok = is_ip_literal(sni_hostname) ? set_peer_ip(c->ssl, sni_hostname)
+                                             : SSL_set_tlsext_host_name(c->ssl, sni_hostname) &&
+                                                   set_peer_dns(c->ssl, sni_hostname);
+        if (!ok) {
+            fail_thread("cannot set peer name '%s'", sni_hostname);
+            borg_tls_free(c);
+            return NULL;
+        }
+    } else if (!is_ip_literal(sni_hostname)) {
+        SSL_set_tlsext_host_name(c->ssl, sni_hostname);
     }
     return c;
 }

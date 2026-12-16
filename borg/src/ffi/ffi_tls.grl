@@ -41,6 +41,10 @@ pub extern "C" lib "borg_tls" fn borg_tls_client_ctx_new(
     alpn_len: u64,
     min_tls13: i32
 ) -> u64;
+pub extern "C" lib "borg_tls" fn borg_tls_client_ctx_new_unverified(
+    alpn_wire_or_null: CPtr,
+    alpn_len: u64
+) -> u64;
 pub extern "C" lib "borg_tls" fn borg_tls_client_ctx_free(ctx: u64);
 
 // ---- Server context

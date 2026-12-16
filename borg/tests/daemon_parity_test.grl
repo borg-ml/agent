@@ -1036,6 +1036,48 @@ fn test_peers(t: &mut Tally, mock: &str) {
     un := rpc(&mut rb, &mut b, 1, "remote.unpair", &f"{{\"device_id\":\"{ahost}\"}}");
     check(t, rt_daemon::jget_bool(&sub(&un, b"result"), b"ok") && (b.devices.len() == 1), "remote.unpair: B revokes A's device");
     rpc_close(&rb);
+
+    // Live remote.configure + zero-CA direct PQC-TLS pairing (no --relay-ca needed).
+    root_c := tmp_root("peer-c-zero-ca");
+    mut cfg_c := daemon_cfg(&root_c, mock);
+    mut c := rt_daemon::Daemon::start(cfg_c).expect("start C succeeds");
+    mut rc_rpc := rpc_open(&f"{root_c}/run/borgd.sock");
+    cfg_res := sub(&rpc(&mut rc_rpc, &mut c, 1, "remote.configure", "{\"listen\":\"127.0.0.1:0\",\"persist\":true}"), b"result");
+    c_port := rt_daemon::jget_u64(&cfg_res, b"direct_port", 0);
+    check(t, c_port > 0, "remote.configure: enables direct TLS listener live without restart");
+    pc := sub(&rpc(&mut rc_rpc, &mut c, 2, "pair.create", "{}"), b"result");
+    pc_uri := text_at(&pc, b"uri");
+    pc_lan := text_at(&pc, b"lan_hint");
+    check(t, pc_lan == f"127.0.0.1:{c_port}", f"pair.create: resolves actual bound port ({pc_lan})");
+    rpc_close(&rc_rpc);
+
+    root_d := tmp_root("peer-d-zero-ca");
+    mut cfg_d := daemon_cfg(&root_d, mock);
+    // Intentionally leave cfg_d.relay_ca empty to prove zero-CA direct PQC-TLS works.
+    mut d := rt_daemon::Daemon::start(cfg_d).expect("start D succeeds");
+    mut rd_rpc := rpc_open(&f"{root_d}/run/borgd.sock");
+    _ := rpc(&mut rd_rpc, &mut d, 1, "remote.enroll", &f"{{\"pair_uri\":\"{pc_uri}\",\"name\":\"host-c\"}}");
+    mut d_online := false;
+    dl_zero := now() + 15000;
+    while !d_online && (now() < dl_zero) {
+        for _ in 20 {
+            c.step(5);
+            d.step(5);
+        }
+        pr_d := sub(&rpc(&mut rd_rpc, &mut d, 2, "remote.peers", "{}"), b"result");
+        d_online = contains(json::to_text(&sub(&pr_d, b"peers")).bytes(), b"\"online\":true");
+    }
+    check(t, d_online, "peers: zero-CA direct PQC-TLS pairing goes online via ephemeral TLS");
+    rpc_close(&rd_rpc);
+    mut rc_off := rpc_open(&f"{root_c}/run/borgd.sock");
+    off_res := sub(&rpc(&mut rc_off, &mut c, 3, "remote.configure", "{\"enabled\":false,\"persist\":true}"), b"result");
+    check(t, rt_daemon::jget_u64(&off_res, b"direct_port", 1) == 0, "remote.configure: enabled=false closes direct listener live");
+    rpc_close(&rc_off);
+    c.shutdown();
+    d.shutdown();
+    rm_rf(root_c.bytes());
+    rm_rf(root_d.bytes());
+
     a.shutdown();
     b.shutdown();
     rm_rf(root_a.bytes());

@@ -236,9 +236,8 @@ fn cap_poll_push(fds: &mut u8[], fd: i64) {
     cap_poll_push_ev(fds, fd, 1);
 }
 
-// Runs `argv` with blocking stdout/stderr pipes (avoiding Grail's O_NONBLOCK host::pipe, which
-// causes child processes like Wayland wl-paste to hit EAGAIN and silently truncate large images).
-pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err: u64) -> CaptureOutput? {
+// Runs `argv` with blocking stdout/stderr pipes and a wall-clock timeout (`timeout_ms == 0` = no limit).
+pub fn run_capture_timeout(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err: u64, timeout_ms: u64) -> CaptureOutput? {
     if argv.len() == 0 {
         return None;
     }
@@ -284,13 +283,31 @@ pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err
     if rc != 0 {
         return None;
     }
+    mut deadline: u64 = 0;
+    if timeout_ms > 0 {
+        unsafe { deadline = borg_mono_ms() + timeout_ms; }
+    }
     mut out := u8[];
     mut err := u8[];
     mut out_fd := proc.stdout_fd;
     mut err_fd := proc.stderr_fd;
     mut truncated := false;
+    mut timed_out := false;
     mut buf := u8[0; 32768];
     while (out_fd >= 0) || (err_fd >= 0) {
+        mut poll_ms: i32 = 100;
+        if deadline > 0 {
+            mut now: u64 = 0;
+            unsafe { now = borg_mono_ms(); }
+            if now >= deadline {
+                timed_out = true;
+                break;
+            }
+            rem := deadline - now;
+            if rem < 100 {
+                poll_ms = rem.i32();
+            }
+        }
         mut pfds := u8[];
         mut out_idx: u64 = 99;
         mut err_idx: u64 = 99;
@@ -305,7 +322,7 @@ pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err
             cap_poll_push(&mut pfds, err_fd);
             nfds += 1;
         }
-        ready := unsafe { c_sys_poll(pfds.cptr_mut(), nfds, 100) };
+        ready := unsafe { c_sys_poll(pfds.cptr_mut(), nfds, poll_ms) };
         if ready <= 0 {
             continue;
         }
@@ -354,6 +371,26 @@ pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err
             }
         }
     }
+    if out_fd >= 0 {
+        unsafe { borg_fd_close(out_fd); }
+    }
+    if err_fd >= 0 {
+        unsafe { borg_fd_close(err_fd); }
+    }
+    if timed_out {
+        unsafe { borg_proc_signal_group(proc.id, proc.pgid, 9); }
+        mut st := BorgExitStatus { state: BORG_PROC_RUNNING, code: 0 };
+        for _ in 50 {
+            mut wrc: i32 = 0;
+            unsafe { wrc = borg_proc_try_wait(proc.id, &mut st); }
+            if (wrc != 0) || (st.state != BORG_PROC_RUNNING) {
+                break;
+            }
+            mut dummy := u8[0; 8];
+            unsafe { c_sys_poll(dummy.cptr_mut(), 0, 2); }
+        }
+        return None;
+    }
     mut st := BorgExitStatus { state: BORG_PROC_RUNNING, code: 0 };
     mut spins: u64 = 0;
     while spins < 5000 {
@@ -361,6 +398,14 @@ pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err
         unsafe { wrc = borg_proc_try_wait(proc.id, &mut st); }
         if (wrc != 0) || (st.state != BORG_PROC_RUNNING) {
             break;
+        }
+        if deadline > 0 {
+            mut now: u64 = 0;
+            unsafe { now = borg_mono_ms(); }
+            if now >= deadline {
+                unsafe { borg_proc_signal_group(proc.id, proc.pgid, 9); }
+                return None;
+            }
         }
         mut dummy := u8[0; 8];
         unsafe { c_sys_poll(dummy.cptr_mut(), 0, 2); }
@@ -373,6 +418,12 @@ pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err
         code: st.code,
         truncated
     })
+}
+
+// Runs `argv` with blocking stdout/stderr pipes (avoiding Grail's O_NONBLOCK host::pipe, which
+// causes child processes like Wayland wl-paste to hit EAGAIN and silently truncate large images).
+pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err: u64) -> CaptureOutput? {
+    run_capture_timeout(argv, env_entries, max_out, max_err, 0)
 }
 
 // Runs `argv` feeding `stdin_data` directly into a blocking stdin pipe (with stdout/stderr

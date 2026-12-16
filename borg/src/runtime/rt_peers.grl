@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS peers(
   display_name TEXT NOT NULL,
   relay_url TEXT NOT NULL,
   direct_addr TEXT NOT NULL,
+  tailscale_addr TEXT NOT NULL DEFAULT '',
   root_sha256_hex TEXT NOT NULL,
   psk_hex TEXT NOT NULL,
   server_public_hex TEXT NOT NULL,
@@ -461,6 +462,7 @@ pub struct PeerRecord {
     pub display_name: string,
     pub relay_url: string,
     pub direct_addr: string,
+    pub tailscale_addr: string,
     root_sha256_hex: string,
     psk_hex: string,
     pub server_public_hex: string,
@@ -475,6 +477,7 @@ impl PeerRecord {
             display_name: self.display_name.bytes().text(),
             relay_url: self.relay_url.bytes().text(),
             direct_addr: self.direct_addr.bytes().text(),
+            tailscale_addr: self.tailscale_addr.bytes().text(),
             root_sha256_hex: self.root_sha256_hex.bytes().text(),
             psk_hex: self.psk_hex.bytes().text(),
             server_public_hex: self.server_public_hex.bytes().text(),
@@ -496,6 +499,7 @@ pub fn peer_from_pair_uri(uri: &[u8], now_wall_ms: u64) -> PeerError!PeerRecord 
         display_name: nul_text(&info.host_label),
         relay_url: nul_text(&info.relay_url),
         direct_addr: nul_text(&info.lan_hint),
+        tailscale_addr: nul_text(&info.tailscale_hint),
         root_sha256_hex: net_tunnel::hex(&info.root_pubkey_sha256).text(),
         psk_hex: net_tunnel::hex(&info.psk).text(),
         server_public_hex: "".to_string(),
@@ -590,6 +594,8 @@ impl PeerStore {
         }
         store := PeerStore { db: h.val };
         store.exec(SCHEMA.bytes())?;
+        // Migrate pre-existing peers.db files that lack `tailscale_addr`.
+        store.exec(b"ALTER TABLE peers ADD COLUMN tailscale_addr TEXT NOT NULL DEFAULT ''") ?? ();
         store
     }
 
@@ -625,9 +631,9 @@ impl PeerStore {
     }
 
     pub fn put_peer(&self, p: &PeerRecord) -> PeerError!() {
-        st := self.prepare(b"INSERT INTO peers(host_id_hex, display_name, relay_url, direct_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(host_id_hex) DO UPDATE SET display_name = excluded.display_name, relay_url = excluded.relay_url, direct_addr = excluded.direct_addr, root_sha256_hex = excluded.root_sha256_hex, psk_hex = excluded.psk_hex, server_public_hex = excluded.server_public_hex, role = excluded.role")?;
-        st.text(1, p.host_id_hex.bytes()).text(2, p.display_name.bytes()).text(3, p.relay_url.bytes()).text(4, p.direct_addr.bytes());
-        st.text(5, p.root_sha256_hex.bytes()).text(6, p.psk_hex.bytes()).text(7, p.server_public_hex.bytes()).text(8, p.role.bytes()).int(9, p.added_at_ms);
+        st := self.prepare(b"INSERT INTO peers(host_id_hex, display_name, relay_url, direct_addr, tailscale_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(host_id_hex) DO UPDATE SET display_name = excluded.display_name, relay_url = excluded.relay_url, direct_addr = excluded.direct_addr, tailscale_addr = excluded.tailscale_addr, root_sha256_hex = excluded.root_sha256_hex, psk_hex = excluded.psk_hex, server_public_hex = excluded.server_public_hex, role = excluded.role")?;
+        st.text(1, p.host_id_hex.bytes()).text(2, p.display_name.bytes()).text(3, p.relay_url.bytes()).text(4, p.direct_addr.bytes()).text(5, p.tailscale_addr.bytes());
+        st.text(6, p.root_sha256_hex.bytes()).text(7, p.psk_hex.bytes()).text(8, p.server_public_hex.bytes()).text(9, p.role.bytes()).int(10, p.added_at_ms);
         st.row()?;
         ()
     }
@@ -640,10 +646,10 @@ impl PeerStore {
     }
 
     pub fn peers(&self) -> PeerError!PeerRecord[] {
-        st := self.prepare(b"SELECT host_id_hex, display_name, relay_url, direct_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms FROM peers ORDER BY added_at_ms, host_id_hex")?;
+        st := self.prepare(b"SELECT host_id_hex, display_name, relay_url, direct_addr, tailscale_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms FROM peers ORDER BY added_at_ms, host_id_hex")?;
         mut out := PeerRecord[];
         while st.row()? {
-            out.push(PeerRecord { host_id_hex: st.col_text(0), display_name: st.col_text(1), relay_url: st.col_text(2), direct_addr: st.col_text(3), root_sha256_hex: st.col_text(4), psk_hex: st.col_text(5), server_public_hex: st.col_text(6), role: st.col_text(7), added_at_ms: st.col_u64(8) });
+            out.push(PeerRecord { host_id_hex: st.col_text(0), display_name: st.col_text(1), relay_url: st.col_text(2), direct_addr: st.col_text(3), tailscale_addr: st.col_text(4), root_sha256_hex: st.col_text(5), psk_hex: st.col_text(6), server_public_hex: st.col_text(7), role: st.col_text(8), added_at_ms: st.col_u64(9) });
         }
         out
     }
@@ -1201,6 +1207,26 @@ pub struct PeerReceipt {
     pub status: string
 }
 
+struct PeerRoute {
+    name: string,
+    addr: string,
+    via_relay: bool
+}
+
+fn peer_routes(p: &PeerRecord) -> PeerRoute[] {
+    mut out := PeerRoute[];
+    if p.tailscale_addr.len() > 0 {
+        out.push(PeerRoute { name: "tailscale".to_string(), addr: p.tailscale_addr.bytes().text(), via_relay: false });
+    }
+    if (p.direct_addr.len() > 0) && (p.direct_addr != p.tailscale_addr) {
+        out.push(PeerRoute { name: "direct".to_string(), addr: p.direct_addr.bytes().text(), via_relay: false });
+    }
+    if p.relay_url.len() > 0 {
+        out.push(PeerRoute { name: "relay".to_string(), addr: p.relay_url.bytes().text(), via_relay: true });
+    }
+    out
+}
+
 struct PeerLink {
     peer: PeerRecord,
     conn: net_tunnel::TunnelLink[],
@@ -1212,7 +1238,11 @@ struct PeerLink {
     frames_rx: u64,
     next_flush_ms: u64,
     wake_hinted: bool,
-    last_error: string
+    last_error: string,
+    route_cursor: u64,
+    route_tries: u64,
+    active_route: string,
+    active_addr: string
 }
 
 impl PeerLink {
@@ -1279,7 +1309,7 @@ impl PeerLink {
 }
 
 fn new_link(peer: PeerRecord, now_ms: u64) -> PeerLink {
-    PeerLink { peer, conn: net_tunnel::TunnelLink[], online: false, backoff_ms: BACKOFF_MIN_MS, next_attempt_ms: now_ms, last_rx_ms: now_ms, last_ping_ms: now_ms, frames_rx: 0, next_flush_ms: now_ms, wake_hinted: false, last_error: "".to_string() }
+    PeerLink { peer, conn: net_tunnel::TunnelLink[], online: false, backoff_ms: BACKOFF_MIN_MS, next_attempt_ms: now_ms, last_rx_ms: now_ms, last_ping_ms: now_ms, frames_rx: 0, next_flush_ms: now_ms, wake_hinted: false, last_error: "".to_string(), route_cursor: 0, route_tries: 0, active_route: "".to_string(), active_addr: "".to_string() }
 }
 
 struct Endpoint {
@@ -1339,6 +1369,7 @@ pub struct PeerManager {
     host_hex: string,
     relay_ca: string,
     tls_ctx: u64,
+    tls_ctx_direct: u64,
     pub directory: PeerDirectory,
     links: PeerLink[],
     local: Instance[],
@@ -1347,7 +1378,7 @@ pub struct PeerManager {
 
 impl PeerManager {
     // Opens `<data_dir>/peers.db`; `identity` (borrowed) signs DPoP tokens and the tunnel
-    // handshakes; `relay_ca` (may be empty) verifies wss:// relays and direct TLS listeners.
+    // handshakes; `relay_ca` (may be empty) verifies wss:// relays (and direct TLS when set).
     pub fn open(data_dir: &[u8], identity: u64, relay_ca: &[u8], now_ms: u64) -> PeerError!PeerManager {
         fs::create_dir_all(data_dir) ?? return perr("cannot create the peers data directory");
         mut path := net_tunnel::own(data_dir);
@@ -1357,7 +1388,7 @@ impl PeerManager {
         for p in store.peers()? {
             links.push(new_link(p, now_ms));
         }
-        PeerManager { store, identity, host_hex: net_tunnel::hex(net_tunnel::identity_device_id(identity)[..]).text(), relay_ca: relay_ca.text(), tls_ctx: 0, directory: PeerDirectory::new(), links, local: Instance[], events: PeerEvent[] }
+        PeerManager { store, identity, host_hex: net_tunnel::hex(net_tunnel::identity_device_id(identity)[..]).text(), relay_ca: relay_ca.text(), tls_ctx: 0, tls_ctx_direct: 0, directory: PeerDirectory::new(), links, local: Instance[], events: PeerEvent[] }
     }
 
     pub fn close(&mut self) {
@@ -1366,6 +1397,8 @@ impl PeerManager {
         }
         net_tunnel::tls_client_ctx_free(self.tls_ctx);
         self.tls_ctx = 0;
+        net_tunnel::tls_client_ctx_free(self.tls_ctx_direct);
+        self.tls_ctx_direct = 0;
         self.store.close();
     }
 
@@ -1401,8 +1434,8 @@ impl PeerManager {
         if (psk.len() != 32) || (root.len() != 32) {
             return perr("peer needs a 32-byte PSK and root digest");
         }
-        if (rec.relay_url.len() == 0) && (rec.direct_addr.len() == 0) {
-            return perr("peer needs a relay URL or a direct address");
+        if (rec.relay_url.len() == 0) && (rec.direct_addr.len() == 0) && (rec.tailscale_addr.len() == 0) {
+            return perr("peer needs a Tailscale, LAN direct, or relay address");
         }
         self.store.put_peer(&rec)?;
         if let Some(i) = self.link_index(rec.host_id_hex.bytes()) {
@@ -1768,6 +1801,11 @@ impl PeerManager {
             rows.push(json::Value::Object(json::Member[
                 jm("host_id", js(l.peer.host_id_hex.bytes())),
                 jm("display_name", js(l.peer.display_name.bytes())),
+                jm("tailscale_addr", js(l.peer.tailscale_addr.bytes())),
+                jm("direct_addr", js(l.peer.direct_addr.bytes())),
+                jm("relay_url", js(l.peer.relay_url.bytes())),
+                jm("active_route", jtext_or_null(l.active_route.bytes())),
+                jm("active_addr", jtext_or_null(l.active_addr.bytes())),
                 jm("paired", jb(l.peer.server_public_hex.len() > 0)),
                 jm("online", jb(l.online)),
                 jm("backoff_ms", ju(l.backoff_ms)),
@@ -1781,8 +1819,30 @@ impl PeerManager {
     // ---- links ----------------------------------------------------------------------------
 
     fn link_down(&mut self, li: u64, now_ms: u64, why: &str) {
+        was_online := self.links[li].online;
         self.links[li].drop_conn();
         self.links[li].last_error = why.to_string();
+        routes := peer_routes(&self.links[li].peer);
+        if routes.len() > 1 {
+            if was_online {
+                // Re-try highest-priority route (Tailscale -> LAN -> Relay) first on reconnect.
+                self.links[li].route_cursor = 0;
+                self.links[li].route_tries = 0;
+                self.links[li].next_attempt_ms = now_ms + 400;
+            } else {
+                self.links[li].route_cursor = (self.links[li].route_cursor + 1) % routes.len();
+                self.links[li].route_tries += 1;
+                if self.links[li].route_tries < routes.len() {
+                    // Rapid failover across alternate routes before backing off.
+                    self.links[li].next_attempt_ms = now_ms + 300;
+                    return;
+                }
+                self.links[li].route_tries = 0;
+                self.links[li].next_attempt_ms = now_ms + self.links[li].backoff_ms;
+                self.links[li].backoff_ms = (self.links[li].backoff_ms * 2).min(BACKOFF_MAX_MS);
+            }
+            return;
+        }
         self.links[li].next_attempt_ms = now_ms + self.links[li].backoff_ms;
         self.links[li].backoff_ms = (self.links[li].backoff_ms * 2).min(BACKOFF_MAX_MS);
     }
@@ -1792,6 +1852,17 @@ impl PeerManager {
             self.tls_ctx = net_tunnel::tls_client_ctx(self.relay_ca.bytes(), b"") ?? 0;
         }
         self.tls_ctx
+    }
+
+    // Direct Tailscale/LAN links wrap an inner Hybrid PQC mutual-auth tunnel (SLH-DSA root digest
+    // + X25519MLKEM768), so ephemeral self-signed outer TLS certs need no WebPKI CA unless
+    // `--relay-ca` was explicitly supplied.
+    fn tls_ctx_direct(&mut self) -> u64 {
+        if self.tls_ctx_direct == 0 {
+            verify := self.relay_ca.len() > 0;
+            self.tls_ctx_direct = net_tunnel::tls_client_ctx_opts(self.relay_ca.bytes(), b"", verify) ?? 0;
+        }
+        self.tls_ctx_direct
     }
 
     fn dpop(&self, host_id: &[u8]) -> u8[] {
@@ -1816,15 +1887,21 @@ impl PeerManager {
             keys.host_id = host_id.copy();
             keys.root_sha256 = net_tunnel::unhex(p.root_sha256_hex.bytes()) ?? u8[];
         }
-        via_relay := p.relay_url.len() > 0;
-        mut url := p.direct_addr.bytes().copy();
-        if via_relay {
-            url = p.relay_url.bytes().copy();
+        routes := peer_routes(&p);
+        if routes.len() == 0 {
+            self.link_down(li, now_ms, "no peer routes configured");
+            return;
         }
+        ridx := self.links[li].route_cursor % routes.len();
+        route := &routes[ridx];
+        via_relay := route.via_relay;
+        url := route.addr.bytes().copy();
+        self.links[li].active_route = route.name.bytes().text();
+        self.links[li].active_addr = route.addr.bytes().text();
         ep := match parse_endpoint(url[..]) {
             Some(e) => e,
             None => {
-                self.link_down(li, now_ms, "bad peer address");
+                self.link_down(li, now_ms, &f"bad {route.name} address: {route.addr}");
                 return;
             }
         };
@@ -1839,19 +1916,21 @@ impl PeerManager {
         mut tcp := match net_tunnel::TcpStream::open(ep.addr[..]) {
             e: net_tunnel::NetError => {
                 t.free();
-                self.link_down(li, now_ms, "connect failed");
+                why := net_tunnel::net_error_text(e);
+                self.link_down(li, now_ms, &f"{route.name} ({route.addr}): {why}");
                 return;
             },
             s: net_tunnel::TcpStream => s
         };
         mut stream := net_tunnel::TlsStream::plain(tcp);
         if ep.tls {
-            ctx := self.tls_ctx();
+            ctx := if via_relay { self.tls_ctx() } else { self.tls_ctx_direct() };
             stream = match net_tunnel::TlsStream::client(tcp, ctx, ep.host[..]) {
                 e: net_tunnel::NetError => {
                     tcp.close();
                     t.free();
-                    self.link_down(li, now_ms, "TLS setup failed");
+                    why := net_tunnel::net_error_text(e);
+                    self.link_down(li, now_ms, &f"{route.name} ({route.addr}): {why}");
                     return;
                 },
                 s: net_tunnel::TlsStream => s
@@ -1899,6 +1978,7 @@ impl PeerManager {
         }
         self.links[li].online = true;
         self.links[li].backoff_ms = BACKOFF_MIN_MS;
+        self.links[li].route_tries = 0;
         self.links[li].wake_hinted = false;
         self.links[li].last_error = "".to_string();
         self.links[li].send_proto(net_mux::L0_CONTROL, .Hello, proto_hello());
@@ -1924,7 +2004,19 @@ impl PeerManager {
             }
             self.links[li].pump();
             if self.links[li].closed() {
-                self.link_down(li, now_ms, "link closed");
+                st := self.links[li].conn[0].http_status;
+                rname := self.links[li].active_route.bytes().text();
+                raddr := self.links[li].active_addr.bytes().text();
+                why := if (st == 503) || (st == 404) {
+                    f"{rname} ({raddr}): peer host offline on relay (HTTP {st})"
+                } else if (st == 401) || (st == 403) {
+                    f"{rname} ({raddr}): relay rejected auth/pairing ticket (HTTP {st})"
+                } else if st != 0 {
+                    f"{rname} ({raddr}): relay returned HTTP {st}"
+                } else {
+                    f"{rname} ({raddr}): link closed"
+                };
+                self.link_down(li, now_ms, &why);
                 continue;
             }
             self.links[li].note_rx(now_ms);

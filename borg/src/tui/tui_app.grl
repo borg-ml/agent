@@ -11560,7 +11560,11 @@ impl Link {
         mut ctx: u64 = 0;
         mut tls_err := u8[];
         if target.tls && (target.kind != .Local) {
-            match net_tunnel::tls_client_ctx(ca_file, b"") {
+            // Direct Tailscale/LAN links authenticate the host inside Borg's Hybrid PQC tunnel
+            // (SLH-DSA root digest + X25519MLKEM768), so ephemeral self-signed outer TLS certs
+            // work without --ca unless the user explicitly supplied a CA bundle.
+            verify := (target.kind != .Direct) || (ca_file.len() > 0);
+            match net_tunnel::tls_client_ctx_opts(ca_file, b"", verify) {
                 h: u64 => { ctx = h; },
                 e: net_tunnel::NetError => {
                     tls_err = "cannot create TLS client context (check --ca)".bytes().copy();

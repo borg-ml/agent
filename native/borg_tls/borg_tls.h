@@ -68,6 +68,11 @@ BORG_TLS_API int borg_tls_last_error(const BorgTlsConn *conn, char *buf, size_t 
 BORG_TLS_API BorgTlsClientCtx *borg_tls_client_ctx_new(const char *ca_file_or_null,
                                                        const unsigned char *alpn_wire_or_null,
                                                        size_t alpn_len, int min_tls13);
+/* Client TLS 1.3 context that skips outer WebPKI peer certificate verification.
+ * Use ONLY when an inner mutual-authentication layer (Borg Remote v2 Hybrid PQC
+ * tunnel with SLH-DSA root digest / pinned server identity) authenticates the peer. */
+BORG_TLS_API BorgTlsClientCtx *borg_tls_client_ctx_new_unverified(
+    const unsigned char *alpn_wire_or_null, size_t alpn_len);
 BORG_TLS_API void borg_tls_client_ctx_free(BorgTlsClientCtx *ctx);
 
 /* ---- Server context ---------------------------------------------------- */

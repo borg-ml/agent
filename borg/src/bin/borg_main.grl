@@ -15,6 +15,7 @@ use ffi_sys;
 use ffi_media;
 use ffi_push;
 use net_tunnel;
+use net_endpoints;
 use prov_acp;
 use prov_types;
 use borg_update;
@@ -757,21 +758,75 @@ fn remote(rest: &u8[][]) -> u64 {
     } else if sub == "status" {
         summary := text(&field_text(r, "summary"));
         host := text(&field_text(r, "host_id"));
+        label := text(&field_text(r, "host_label"));
         relay_url := text(&field_text(r, "relay_url"));
-        online := if field_bool(r, "relay_online") { "online" } else { "offline" };
+        relay_ok := field_bool(r, "relay_online");
+        online := if relay_ok { "online" } else { "offline" };
+        relay_err := text(&field_text(r, "relay_error"));
         port := field_u64(r, "direct_port");
+        direct_url := text(&field_text(r, "direct_url"));
+        direct_err := text(&field_text(r, "direct_error"));
+        ts_on := field_bool(r, "tailscale_online");
+        ts_ip := text(&field_text(r, "tailscale_ip"));
+        ts_dns := text(&field_text(r, "tailscale_dns"));
+        ts_hint := text(&field_text(r, "tailscale_hint"));
+        lan_hint := text(&field_text(r, "lan_hint"));
         devices := field_u64(r, "paired_devices");
         peers := match r.get("peers") { Some(p) => p.len(), None => 0 };
         println(f"remote: {summary}");
-        println(f"  host id         {host}");
-        if relay_url.len() != 0 {
-            println(f"  relay           {relay_url} ({online})");
+        if label.len() != 0 {
+            println(f"  host            {label} ({host})");
+        } else {
+            println(f"  host id         {host}");
+        }
+        if ts_on && (ts_ip.len() != 0) {
+            if ts_dns.len() != 0 {
+                println(f"  tailscale       online ({ts_ip}, {ts_dns})");
+            } else {
+                println(f"  tailscale       online ({ts_ip})");
+            }
         }
         if port != 0 {
-            println(f"  direct port     {port}");
+            if direct_url.len() != 0 {
+                println(f"  direct          {direct_url} (port {port})");
+            } else {
+                println(f"  direct port     {port}");
+            }
+            if (ts_hint.len() != 0) && (lan_hint.len() != 0) && (ts_hint != lan_hint) {
+                println(f"  lan direct      tls://{lan_hint}");
+            }
+        } else if direct_err.len() != 0 {
+            println(f"  direct          error: {direct_err}");
+        }
+        if relay_url.len() != 0 {
+            if !relay_ok && (relay_err.len() != 0) {
+                println(f"  relay           {relay_url} ({online}: {relay_err})");
+            } else {
+                println(f"  relay           {relay_url} ({online})");
+            }
         }
         println(f"  paired devices  {devices}");
         println(f"  peers           {peers}");
+        if let Some(p_arr) = r.get("peers") {
+            if let Some(rows) = p_arr.as_array() {
+                for row in rows {
+                    pname := text(&field_text(row, "display_name"));
+                    pid := text(&field_text(row, "host_id"));
+                    pon := field_bool(row, "online");
+                    proute := text(&field_text(row, "active_route"));
+                    paddr := text(&field_text(row, "active_addr"));
+                    perr := text(&field_text(row, "last_error"));
+                    tag := if pname.len() != 0 { pname } else { pid };
+                    if pon {
+                        println(f"    - {tag}: online via {proute} ({paddr})");
+                    } else if perr.len() != 0 {
+                        println(f"    - {tag}: offline ({perr})");
+                    } else {
+                        println(f"    - {tag}: offline");
+                    }
+                }
+            }
+        }
     } else {
         println(json::to_pretty(r));
     }
@@ -941,7 +996,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
     }
     term := process::var("TERM") ?? u8[];
     borg_tui := process::var("BORG_TUI") ?? u8[];
-    rich := tui_term::rich_tui_allowed(&term, &borg_tui);
+    rich := tui_term::rich_tui_allowed_for_os(&term, &borg_tui, borg_paths::windows());
     mut tty_detail := "stdin ".bytes().copy();
     tty_detail.append(if tty_in == 1 { "tty" } else { "not a tty" });
     tty_detail.append(", stdout ");
@@ -1392,7 +1447,30 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
         pair_host_id = vec_of(&info.host_id);
         pair_root_sha = vec_of(&info.root_pubkey_sha256);
         pair_psk = vec_of(&info.psk);
-        pair_relay_url = until_nul(&info.relay_url);
+        uri_relay := until_nul(&info.relay_url);
+        uri_lan := until_nul(&info.lan_hint);
+        uri_ts := until_nul(&info.tailscale_hint);
+        if uri_ts.len() != 0 {
+            ep := net_endpoints::detect();
+            if ep.tailscale_online || ((uri_relay.len() == 0) && (uri_lan.len() == 0)) {
+                mut u := "tls://".bytes().copy();
+                u.append(&uri_ts);
+                pair_relay_url = u;
+            }
+        }
+        if (pair_relay_url.len() == 0) && (uri_lan.len() != 0) && (uri_relay.len() == 0) {
+            mut u := "tls://".bytes().copy();
+            u.append(&uri_lan);
+            pair_relay_url = u;
+        }
+        if pair_relay_url.len() == 0 {
+            pair_relay_url = uri_relay;
+        }
+        if (pair_relay_url.len() == 0) && (uri_lan.len() != 0) {
+            mut u := "tls://".bytes().copy();
+            u.append(&uri_lan);
+            pair_relay_url = u;
+        }
         host_id_hex = net_tunnel::hex(&pair_host_id);
         from_pair_uri = true;
         unsafe {
@@ -1513,7 +1591,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
 fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     term := process::var("TERM") ?? u8[];
     borg_tui := process::var("BORG_TUI") ?? u8[];
-    if !tui_term::rich_tui_allowed(&term, &borg_tui) {
+    if !tui_term::rich_tui_allowed_for_os(&term, &borg_tui, borg_paths::windows()) {
         println("borg: this terminal cannot run the TUI (TERM is dumb/unknown or BORG_TUI is off)");
         return 2;
     }

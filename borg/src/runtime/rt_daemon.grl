@@ -28,6 +28,7 @@ use borg_state_machines;
 use net_http;
 use net_mux;
 use net_tunnel;
+use net_endpoints;
 use net_push;
 use rt_durable;
 use rt_undo;
@@ -871,7 +872,10 @@ pub struct PairWindow {
 pub struct PairingUri {
     pub uri: string,
     pub expires_ms: u64,
-    pub ticket: string
+    pub ticket: string,
+    pub relay_url: string,
+    pub lan_hint: string,
+    pub tailscale_hint: string
 }
 
 fn fill(dst: &mut [u8], src: &[u8]) {
@@ -1945,6 +1949,7 @@ struct RelayLink {
     upgrading: bool,
     online: bool,
     http_status: u64,
+    last_error: string,
     next_attempt_ms: u64,
     backoff_ms: u64
 }
@@ -2011,6 +2016,7 @@ fn new_relay_link() -> RelayLink {
         upgrading: false,
         online: false,
         http_status: 0,
+        last_error: "".to_string(),
         next_attempt_ms: 0,
         backoff_ms: RELAY_BACKOFF_MIN_MS
     }
@@ -2035,7 +2041,8 @@ struct FileConfig {
     provider_explicit: bool,
     model: string,
     search_backend: string,
-    search_keys: prov_types::Header[]
+    search_keys: prov_types::Header[],
+    remote: rt_peers::RemoteConfig
 }
 
 fn toml_copy(v: &borg_config::Toml) -> borg_config::Toml {
@@ -2160,7 +2167,8 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
             keys.push(prov_types::Header { name: b.name(), value: v });
         }
     }
-    FileConfig { borg, provider: toml_text(&root, "", "provider"), provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys }
+    remote := rt_peers::parse_remote_toml(&root);
+    FileConfig { borg, provider: toml_text(&root, "", "provider"), provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys, remote }
 }
 
 // ---- extensions --------------------------------------------------------------------------------
@@ -2498,6 +2506,9 @@ pub struct Daemon {
     peers: rt_peers::PeerManager[],
     peer_error: string,
     peer_sync_ms: u64,
+    direct_error: string,
+    endpoints: net_endpoints::DetectedEndpoints,
+    endpoints_at_ms: u64,
     // Idle self-update watcher state (`update_ready` is set when `run()` stops to exec the new binary).
     update_exe: string,
     update_base_size: u64,
@@ -2952,6 +2963,18 @@ impl Daemon {
         if fc.borg.prefs.permission_mode.len() > 0 {
             cfg.permission = permission_of(fc.borg.prefs.access_index(0));
         }
+        if (cfg.listen.len() == 0) && (fc.remote.listen.len() > 0) {
+            cfg.listen = fc.remote.listen.bytes().text();
+        }
+        if (cfg.relay_url.len() == 0) && (fc.remote.relay_url.len() > 0) {
+            cfg.relay_url = fc.remote.relay_url.bytes().text();
+        }
+        if (cfg.relay_ca.len() == 0) && (fc.remote.relay_ca.len() > 0) {
+            cfg.relay_ca = fc.remote.relay_ca.bytes().text();
+        }
+        if (cfg.push_url.len() == 0) && (fc.remote.push_url.len() > 0) {
+            cfg.push_url = fc.remote.push_url.bytes().text();
+        }
         login := prov_login::LoginManager::new(env_of(&cfg), cfg.provider_base.bytes());
         data := cfg.data_dir.bytes().copy();
         mut storage_degraded := false;
@@ -3124,6 +3147,9 @@ impl Daemon {
             peers: rt_peers::PeerManager[],
             peer_error: "".to_string(),
             peer_sync_ms: 0,
+            direct_error: "".to_string(),
+            endpoints: net_endpoints::empty(),
+            endpoints_at_ms: 0,
             update_exe: "".to_string(),
             update_base_size: 0,
             update_base_mtime_ms: 0,
@@ -3202,7 +3228,11 @@ impl Daemon {
         self.recover();
         self.open_local()?;
         if self.cfg.listen.len() > 0 {
-            self.open_direct()?;
+            if self.cfg.listen == "auto" {
+                self.open_direct_auto()?;
+            } else {
+                self.open_direct()?;
+            }
         }
         if self.cfg.relay_url.len() > 0 {
             self.open_relay()?;
@@ -3404,7 +3434,20 @@ impl Daemon {
     }
 
     // A fresh single-use pairing window and its `borg-pair://v2/` URI (the QR payload).
+    fn cached_endpoints(&mut self, refresh: bool) -> net_endpoints::DetectedEndpoints {
+        now := mono_ms();
+        if refresh || (self.endpoints_at_ms == 0) || (now >= self.endpoints_at_ms + 10000) {
+            self.endpoints = net_endpoints::detect();
+            self.endpoints_at_ms = now;
+        }
+        net_endpoints::clone_endpoints(&self.endpoints)
+    }
+
     pub fn create_pairing_uri(&mut self, relay_url: &[u8], ttl_secs: u64) -> DaemonError!PairingUri {
+        self.create_pairing_uri_opts(relay_url, b"", b"", ttl_secs)
+    }
+
+    pub fn create_pairing_uri_opts(&mut self, relay_url: &[u8], lan_override: &[u8], ts_override: &[u8], ttl_secs: u64) -> DaemonError!PairingUri {
         mut ttl := ttl_secs;
         if ttl == 0 {
             ttl = PAIR_TTL_DEFAULT_SECS;
@@ -3428,8 +3471,25 @@ impl Daemon {
         if relay.len() == 0 {
             relay = self.cfg.relay_url.bytes().copy();
         }
+        mut lan_hint := lan_override.text();
+        mut ts_hint := ts_override.text();
+        dp := self.direct_port();
+        if (dp > 0) && (lan_hint.len() == 0) && (ts_hint.len() == 0) {
+            mut need_detect := true;
+            if let Some(parts) = net_tunnel::split_host_port(self.cfg.listen.bytes()) {
+                (h, _) := parts;
+                if !net_endpoints::is_wildcard_host(&h) {
+                    need_detect = false;
+                }
+            }
+            ep := if need_detect { self.cached_endpoints(false) } else { net_endpoints::empty() };
+            (l, ts) := net_endpoints::resolve_pairing_hints(self.cfg.listen.bytes(), dp, &ep);
+            lan_hint = l;
+            ts_hint = ts;
+        }
         fill(&mut info.relay_url, &relay);
-        fill(&mut info.lan_hint, self.cfg.listen.bytes());
+        fill(&mut info.lan_hint, lan_hint.bytes());
+        fill(&mut info.tailscale_hint, ts_hint.bytes());
         fill(&mut info.host_label, &host_label());
         mut out := u8[0; 1024];
         mut n := ffi_push::SizeOut { val: 0 };
@@ -3448,7 +3508,7 @@ impl Daemon {
         self.pairings.push(PairWindow { psk, ticket: ticket.copy(), expires_ms: expires });
         self.save_pairings();
         self.relay_sync_ticket();
-        PairingUri { uri: uri.text(), expires_ms: expires, ticket: ticket.text() }
+        PairingUri { uri: uri.text(), expires_ms: expires, ticket: ticket.text(), relay_url: relay.text(), lan_hint, tailscale_hint: ts_hint }
     }
 
     // Revokes every open pairing window (`pair rotate`).
@@ -4232,7 +4292,48 @@ impl Daemon {
             }
         }
         self.tls_ctx = ctx;
+        self.direct_error = "".to_string();
         ()
+    }
+
+    fn open_direct_auto(&mut self) -> DaemonError!() {
+        self.cfg.listen = "0.0.0.0:9443".to_string();
+        match self.open_direct() {
+            e: DaemonError => {
+                self.cfg.listen = "0.0.0.0:0".to_string();
+                self.open_direct()?;
+            },
+            _ => {}
+        }
+        ()
+    }
+
+    fn close_direct(&mut self) {
+        while self.direct.len() > 0 {
+            mut l := self.direct.remove(0);
+            l.close();
+        }
+        if self.tls_ctx != 0 {
+            net_tunnel::tls_server_ctx_free(self.tls_ctx);
+            self.tls_ctx = 0;
+        }
+        self.tls_cert_pem = u8[];
+        for i in self.conns.len() {
+            if self.conns[i].wire == Wire::Direct {
+                self.conns[i].closed = true;
+            }
+        }
+    }
+
+    fn close_relay_full(&mut self) {
+        self.relay_down();
+        if self.relay.ctx != 0 {
+            net_tunnel::tls_client_ctx_free(self.relay.ctx);
+            self.relay.ctx = 0;
+        }
+        self.relay.enabled = false;
+        self.relay.last_error = "".to_string();
+        self.relay.http_status = 0;
     }
 
     pub fn direct_port(&self) -> u64 {
@@ -4286,10 +4387,25 @@ impl Daemon {
         now := mono_ms();
         self.relay.next_attempt_ms = now + self.relay.backoff_ms;
         self.relay.backoff_ms = (self.relay.backoff_ms * 2).min(RELAY_BACKOFF_MAX_MS);
-        tcp := net_tunnel::TcpStream::open(&self.relay.addr) ?? return;
+        mut tcp := match net_tunnel::TcpStream::open(&self.relay.addr) {
+            s: net_tunnel::TcpStream => s,
+            e: net_tunnel::NetError => {
+                why := net_tunnel::net_error_text(e);
+                self.relay.last_error = f"{self.cfg.relay_url}: {why}";
+                return;
+            }
+        };
         mut stream := net_tunnel::TlsStream::plain(tcp);
         if self.relay.tls {
-            stream = net_tunnel::TlsStream::client(tcp, self.relay.ctx, &self.relay.sni) ?? return;
+            stream = match net_tunnel::TlsStream::client(tcp, self.relay.ctx, &self.relay.sni) {
+                s: net_tunnel::TlsStream => s,
+                e: net_tunnel::NetError => {
+                    tcp.close();
+                    why := net_tunnel::net_error_text(e);
+                    self.relay.last_error = f"{self.cfg.relay_url}: {why}";
+                    return;
+                }
+            };
         }
         mut conn := net_tunnel::Conn::pending(stream);
         mut path := own(b"/ws/host/");
@@ -4301,7 +4417,14 @@ impl Daemon {
             extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", &ticket));
         }
         key := net_http::ws_key(&random_bytes(16)) ?? u8[];
-        req := net_tunnel::ws_upgrade_request(&self.relay.authority, &path, &key, &extra) ?? return;
+        req := match net_tunnel::ws_upgrade_request(&self.relay.authority, &path, &key, &extra) {
+            r: u8[] => r,
+            e: net_tunnel::NetError => {
+                conn.close();
+                self.relay.last_error = f"{self.cfg.relay_url}: websocket upgrade build failed";
+                return;
+            }
+        };
         conn.send(&req);
         self.relay.conn = conn;
         self.relay.live = true;
@@ -4351,6 +4474,7 @@ impl Daemon {
 
     fn relay_on_online(&mut self) {
         self.relay.online = true;
+        self.relay.last_error = "".to_string();
         self.relay.backoff_ms = RELAY_BACKOFF_MIN_MS;
         mut publics := u8[][];
         for d in &self.devices {
@@ -4377,6 +4501,7 @@ impl Daemon {
         }
         match self.relay.ws.feed(data) {
             e: net_http::WsError => {
+                self.relay.last_error = "relay websocket framing error".to_string();
                 self.relay_down();
                 return;
             },
@@ -4439,6 +4564,14 @@ impl Daemon {
                         self.relay.http_status = self.relay.upgrade.status;
                         self.relay.upgrading = false;
                         if !self.relay.upgrade.ok {
+                            st := self.relay.http_status;
+                            self.relay.last_error = if (st == 401) || (st == 403) {
+                                f"relay rejected host auth (HTTP {st}; check system clock)"
+                            } else if st != 0 {
+                                f"relay upgrade rejected (HTTP {st})"
+                            } else {
+                                "relay upgrade rejected".to_string()
+                            };
                             self.relay_down();
                             return;
                         }
@@ -4451,6 +4584,13 @@ impl Daemon {
             }
         }
         if self.relay.live && self.relay.conn.is_dead() {
+            if self.relay.last_error.len() == 0 {
+                self.relay.last_error = if self.relay.upgrading {
+                    f"{self.cfg.relay_url}: connection closed before websocket upgrade (check host/port/TLS)"
+                } else {
+                    f"{self.cfg.relay_url}: connection closed"
+                };
+            }
             self.relay_down();
         }
     }
@@ -18009,6 +18149,7 @@ impl Daemon {
             jm("devices", jint(self.devices.len())),
             jm("pairing_windows", jint(self.pairings.len())),
             jm("relay_connected", jbool(self.relay_online())),
+            jm("relay_error", jstr(self.relay.last_error.bytes())),
             jm("direct_port", jint(self.direct_port())),
             jm("recovered_effects", jint(self.recovered.len())),
             jm("turns_completed", jint(self.turns_completed)),
@@ -18178,8 +18319,23 @@ impl Daemon {
             return jobj(json::Member[jm("ok", jbool(true)), jm("session_id", jstr(self.sessions[si].key.bytes()))]);
         }
         if method == b"pair.create" {
-            u := self.create_pairing_uri(jget_str(params, b"relay_url").bytes(), jget_u64(params, b"ttl_secs", 0))?;
-            return jobj(json::Member[jm("uri", jstr(u.uri.bytes())), jm("expires_ms", jint(u.expires_ms)), jm("host_id", jstr(&net_tunnel::hex(&self.keys.host_id)))]);
+            u := self.create_pairing_uri_opts(
+                jget_str(params, b"relay_url").bytes(),
+                jget_str(params, b"lan_hint").bytes(),
+                jget_str(params, b"tailscale_hint").bytes(),
+                jget_u64(params, b"ttl_secs", 0)
+            )?;
+            direct := if u.tailscale_hint.len() > 0 { u.tailscale_hint.bytes().text() } else { u.lan_hint.bytes().text() };
+            direct_url := if direct.len() > 0 { f"tls://{direct}" } else { "".to_string() };
+            return jobj(json::Member[
+                jm("uri", jstr(u.uri.bytes())),
+                jm("expires_ms", jint(u.expires_ms)),
+                jm("host_id", jstr(&net_tunnel::hex(&self.keys.host_id))),
+                jm("relay_url", jstr(u.relay_url.bytes())),
+                jm("lan_hint", jstr(u.lan_hint.bytes())),
+                jm("tailscale_hint", jstr(u.tailscale_hint.bytes())),
+                jm("direct_url", jstr(direct_url.bytes()))
+            ]);
         }
         if method == b"pair.revoke" {
             self.revoke_pairings();
@@ -18541,7 +18697,7 @@ impl Daemon {
         }
     }
 
-    fn remote_status(&self) -> json::Value {
+    fn remote_status_with(&self, ep: &net_endpoints::DetectedEndpoints) -> json::Value {
         mut peers := json::Value::Array(json::Value[]);
         mut online: u64 = 0;
         mut total: u64 = 0;
@@ -18556,15 +18712,23 @@ impl Daemon {
                 }
             }
         }
+        dp := self.direct_port();
+        (lan_hint, ts_hint) := net_endpoints::resolve_pairing_hints(self.cfg.listen.bytes(), dp, ep);
+        best_direct := if ts_hint.len() > 0 { ts_hint.bytes().text() } else { lan_hint.bytes().text() };
+        direct_url := if best_direct.len() > 0 { f"tls://{best_direct}" } else { "".to_string() };
         mut parts := string[];
+        if dp > 0 {
+            if best_direct.len() > 0 {
+                parts.push(f"direct {best_direct}");
+            } else {
+                parts.push(f"direct :{dp}");
+            }
+        }
         if self.cfg.relay_url.len() > 0 {
             parts.push(if self.relay_online() { "relay online".to_string() } else { "relay offline".to_string() });
         }
-        if self.direct_port() > 0 {
-            parts.push(f"direct :{self.direct_port()}");
-        }
-        if (self.cfg.relay_url.len() == 0) && (self.direct_port() == 0) {
-            parts.push("off: borgd runs without --relay or --listen, so paired devices cannot connect".to_string());
+        if (self.cfg.relay_url.len() == 0) && (dp == 0) {
+            parts.push("off: run `borg up` to enable direct/Tailscale remote access".to_string());
         }
         parts.push(f"{self.devices.len()} paired device(s)");
         if total > 0 {
@@ -18573,15 +18737,155 @@ impl Daemon {
         if self.peer_error.len() > 0 {
             parts.push(f"peers unavailable: {self.peer_error}");
         }
+        mut lan_json := json::Value[];
+        for ip in &ep.lan_ips {
+            lan_json.push(jstr(ip.bytes()));
+        }
         jobj(json::Member[
             jm("summary", jstr(parts.join(", ").bytes())),
             jm("host_id", jstr(&net_tunnel::hex(&self.keys.host_id))),
+            jm("host_label", jstr(&host_label())),
             jm("relay_url", jstr(self.cfg.relay_url.bytes())),
             jm("relay_online", jbool(self.relay_online())),
-            jm("direct_port", jint(self.direct_port())),
+            jm("relay_error", jstr(self.relay.last_error.bytes())),
+            jm("relay_http_status", jint(self.relay.http_status)),
+            jm("direct_listen", jstr(self.cfg.listen.bytes())),
+            jm("direct_port", jint(dp)),
+            jm("direct_addr", jstr(best_direct.bytes())),
+            jm("direct_url", jstr(direct_url.bytes())),
+            jm("direct_error", jstr(self.direct_error.bytes())),
+            jm("lan_hint", jstr(lan_hint.bytes())),
+            jm("tailscale_hint", jstr(ts_hint.bytes())),
+            jm("tailscale_online", jbool(ep.tailscale_online)),
+            jm("tailscale_ip", jstr(ep.tailscale_ip.bytes())),
+            jm("tailscale_dns", jstr(ep.tailscale_dns.bytes())),
+            jm("lan_ips", json::Value::Array(lan_json)),
             jm("paired_devices", jint(self.devices.len())),
             jm("peers", peers)
         ])
+    }
+
+    fn remote_status(&self) -> json::Value {
+        self.remote_status_with(&self.endpoints)
+    }
+
+    fn remote_status_live(&mut self, refresh: bool) -> json::Value {
+        ep := self.cached_endpoints(refresh);
+        self.remote_status_with(&ep)
+    }
+
+    // Live-reconfigures direct TLS listener and/or relay without restarting borgd or dropping
+    // local sessions, and atomically persists `[remote]` to the user's agent.toml.
+    fn configure_remote(&mut self, params: &json::Value) -> DaemonError!json::Value {
+        has_enabled := params.get("enabled").is_some();
+        disable := has_enabled && !jget_bool(params, b"enabled");
+        has_listen := params.get("listen").is_some();
+        has_relay := params.get("relay_url").is_some();
+        has_ca := params.get("relay_ca").is_some();
+        has_push := params.get("push_url").is_some();
+        persist := match params.get("persist") {
+            Some(v) => v.as_bool() ?? true,
+            None => true
+        };
+
+        mut want_listen := self.cfg.listen.bytes().text();
+        mut want_relay := self.cfg.relay_url.bytes().text();
+        mut want_ca := self.cfg.relay_ca.bytes().text();
+        mut want_push := self.cfg.push_url.bytes().text();
+        if disable {
+            want_listen = "".to_string();
+            want_relay = "".to_string();
+        } else {
+            if has_listen {
+                want_listen = jget_str(params, b"listen").bytes().trim().text();
+            }
+            if has_relay {
+                want_relay = jget_str(params, b"relay_url").bytes().trim().text();
+            }
+            if has_ca {
+                want_ca = jget_str(params, b"relay_ca").bytes().trim().text();
+            }
+            if has_push {
+                want_push = jget_str(params, b"push_url").bytes().trim().text();
+            }
+        }
+
+        if disable || has_listen {
+            if want_listen.len() == 0 {
+                self.close_direct();
+                self.cfg.listen = "".to_string();
+                self.direct_error = "".to_string();
+            } else if (want_listen == "auto") && (self.direct_port() > 0) {
+                self.direct_error = "".to_string();
+            } else if (want_listen != self.cfg.listen) || (self.direct_port() == 0) {
+                prev_listen := self.cfg.listen.bytes().text();
+                self.close_direct();
+                self.cfg.listen = want_listen.bytes().text();
+                mut open_err := "".to_string();
+                if want_listen == "auto" {
+                    match self.open_direct_auto() {
+                        e: DaemonError => { open_err = e.message; },
+                        _ => {}
+                    }
+                } else {
+                    match self.open_direct() {
+                        e: DaemonError => { open_err = e.message; },
+                        _ => {}
+                    }
+                }
+                if open_err.len() > 0 {
+                    self.direct_error = open_err.bytes().text();
+                    self.cfg.listen = prev_listen;
+                    return derr(open_err.bytes());
+                }
+            }
+        }
+
+        if has_ca {
+            self.cfg.relay_ca = want_ca.bytes().text();
+        }
+        if has_push {
+            self.cfg.push_url = want_push.bytes().text();
+        }
+        if disable || has_relay || has_ca {
+            if want_relay.len() == 0 {
+                self.close_relay_full();
+                self.cfg.relay_url = "".to_string();
+            } else if (want_relay != self.cfg.relay_url) || !self.relay.enabled || has_ca {
+                self.close_relay_full();
+                self.cfg.relay_url = want_relay.bytes().text();
+                match self.open_relay() {
+                    e: DaemonError => {
+                        self.relay.last_error = e.message.bytes().text();
+                        return e;
+                    },
+                    _ => {}
+                }
+            }
+        }
+
+        if persist {
+            mut entries := borg_config::TomlEntry[];
+            if self.cfg.listen.len() > 0 {
+                entries.push(borg_config::TomlEntry { key: "listen".to_string(), value: borg_config::Toml::Str(self.cfg.listen.bytes().text()) });
+            }
+            if self.cfg.relay_url.len() > 0 {
+                entries.push(borg_config::TomlEntry { key: "relay_url".to_string(), value: borg_config::Toml::Str(self.cfg.relay_url.bytes().text()) });
+            }
+            if self.cfg.relay_ca.len() > 0 {
+                entries.push(borg_config::TomlEntry { key: "relay_ca".to_string(), value: borg_config::Toml::Str(self.cfg.relay_ca.bytes().text()) });
+            }
+            if self.cfg.push_url.len() > 0 {
+                entries.push(borg_config::TomlEntry { key: "push_url".to_string(), value: borg_config::Toml::Str(self.cfg.push_url.bytes().text()) });
+            }
+            if entries.len() == 0 {
+                self.edit_user_config(&string["remote".to_string()], None)?;
+            } else {
+                self.edit_user_config(&string["remote".to_string()], Some(borg_config::Toml::Table(entries)))?;
+            }
+        }
+
+        self.remote_status_live(true)
     }
 
     // ---- external MCP servers (tool_mcp) ----------------------------------------------------------
@@ -21105,7 +21409,10 @@ impl Daemon {
             return jobj(json::Member[jm("released", jint(released)), jm("status", self.lsp_status())]);
         }
         if method == b"remote.status" {
-            return self.remote_status();
+            return self.remote_status_live(true);
+        }
+        if method == b"remote.configure" {
+            return self.configure_remote(params);
         }
         if method == b"remote.unpair" {
             device := jget_str(params, b"device_id");

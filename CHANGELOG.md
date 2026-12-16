@@ -5,6 +5,17 @@ Git comparison.
 
 ## Unreleased (since 0.27.2)
 
+- Fixed Windows `cmd.exe` / PowerShell / Windows Terminal rejecting `borg` with `TERM is
+  dumb/unknown` when `TERM` is unset: `rich_tui_allowed_for_os` now allows an empty `TERM` on
+  Windows (where `borg_tty_enter_raw` enables VT processing directly).
+- Made direct Tailscale/LAN remote connections work out of the box without a relay or CA file:
+  direct `tls://` and peer links now authenticate the host via Borg's inner Hybrid PQC tunnel
+  (`SLH-DSA` root digest + `X25519MLKEM768`) over ephemeral TLS 1.3; `net_endpoints` discovers
+  Tailscale and non-virtual LAN IPv4 addresses (filtering Docker/VM bridges) and populates real
+  `tailscale_hint` + `lan_hint` in `borg-pair://v2` URIs; `rt_peers` performs rapid 3-route
+  failover (`tailscale` -> `direct` -> `relay`); `borgd` loads `[remote]` from `agent.toml` on
+  startup and supports live `remote.configure` hot-reconfiguration without restarting or dropping
+  sessions; and `remote.status` / `borg remote status` surface exact relay and peer errors.
 - Fixed Windows TCP/remote networking (`borgd --relay`, `borgd --listen`, `borg --connect`,
   `borg --pair`, `borg remote enroll`, and non-blocking provider TLS sockets): `borg_ipc_set_nonblocking`
   and `borg_fd_close` in `borg_sys_win32.c` now detect Winsock sockets and call `ioctlsocket(FIONBIO)` /
