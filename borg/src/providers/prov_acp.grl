@@ -264,6 +264,10 @@ pub struct AcpClient {
     // prefix held back while it still matches.
     replay_guard: string,
     replay_held: string,
+    // Trailing `⚠ agent executor error: ...` chunk held until `end_turn` confirms it was an
+    // executor failure rather than assistant prose.
+    pending_executor_error: string,
+    executor_error_flushed: bool,
     pub history: HistoryEntry[]
 }
 
@@ -282,6 +286,27 @@ fn session_params(session_id: &[u8]) -> prov_types::JsonObject {
 
 fn has_prefix(text: &[u8], prefix: &[u8]) -> bool {
     (prefix.len() <= text.len()) && (&text[..prefix.len()] == prefix)
+}
+
+// Extracts the error text from Antigravity's `\n⚠ agent executor error: ...\n` chunk; empty if not one.
+fn extract_executor_error(text: &[u8]) -> string {
+    trimmed := text.trim();
+    if has_prefix(trimmed, "⚠ agent executor error:".bytes())
+        || has_prefix(trimmed, "⚠ mediaresolve:".bytes()) {
+        warn := "⚠ ".bytes();
+        return trimmed[warn.len()..].text();
+    }
+    "".text()
+}
+
+fn classify_acp_executor_error(msg: &[u8]) -> &'static str {
+    lo := msg.to_lower();
+    if lo.find(b"inline media budget").is_some()
+        || lo.find(b"request media exceeds").is_some()
+        || (lo.find(b"mediaresolve").is_some() && lo.find(b"exceed").is_some()) {
+        return "acp_media_budget";
+    }
+    "acp_executor_error"
 }
 
 // UTF-8-safe prefix of at most `max` bytes.
@@ -334,6 +359,8 @@ impl AcpClient {
             canceled_reply: "".text(),
             replay_guard: "".text(),
             replay_held: "".text(),
+            pending_executor_error: "".text(),
+            executor_error_flushed: false,
             history: HistoryEntry[],
         }
     }
@@ -493,6 +520,8 @@ impl AcpClient {
         self.turn_text = "".text();
         self.step_text = "".text();
         self.step_break = false;
+        self.pending_executor_error = "".text();
+        self.executor_error_flushed = false;
         request_line(id, "session/prompt", p.value())
     }
 
@@ -552,6 +581,7 @@ impl AcpClient {
         step := self.step_text.replace("".text());
         self.turn_text.append(&step);
         self.step_break = false;
+        self.executor_error_flushed = false;
     }
 
     // Passes visible text through the replay guard; returns what may be shown.
@@ -593,6 +623,14 @@ impl AcpClient {
         }
         self.step_text.append(&text);
         out.push(.Provider(.TextDelta(text)));
+    }
+
+    fn flush_pending_executor_error(&mut self, out: &mut AcpEvent[]) {
+        held := self.pending_executor_error.replace("".text());
+        if held.len() > 0 {
+            self.executor_error_flushed = true;
+            self.visible(held, out);
+        }
     }
 
     pub fn handle(&mut self, text: &[u8], out: &mut AcpEvent[]) {
@@ -640,19 +678,41 @@ impl AcpClient {
             self.prompt_id = 0;
             held := self.release_replay();
             self.visible(held, out);
+            pending_err := self.pending_executor_error.replace("".text());
             let Some(r) = result else {
+                if pending_err.len() > 0 {
+                    self.visible(pending_err, out);
+                }
                 self.commit_step();
                 self.commit_turn();
                 return true;
             };
             stop := prov_types::text_of(r, "stopReason");
             if stop == "end_turn" {
+                mut exec_err := extract_executor_error(pending_err.bytes());
+                if (exec_err.len() == 0) && !self.executor_error_flushed {
+                    exec_err = extract_executor_error(self.step_text.bytes());
+                    if exec_err.len() > 0 {
+                        self.step_text = "".text();
+                    }
+                }
+                if exec_err.len() > 0 {
+                    self.canceled_reply = "".text();
+                    self.commit_step();
+                    self.commit_turn();
+                    code := classify_acp_executor_error(exec_err.bytes());
+                    out.push(.Provider(prov_types::failure(.Fatal, code, exec_err.bytes())));
+                    return false;
+                }
                 // A later turn finished normally: an earlier canceled reply is no longer news.
                 self.canceled_reply = "".text();
                 self.commit_step();
                 self.commit_turn();
                 out.push(.Provider(.TurnDone(.EndTurn)));
             } else {
+                if (stop != "cancelled") && (pending_err.len() > 0) {
+                    self.visible(pending_err, out);
+                }
                 // The interrupted step is CANCELED: kept out of history, carried by the steer.
                 self.canceled_reply = self.step_text.replace("".text());
                 self.commit_turn();
@@ -719,6 +779,8 @@ impl AcpClient {
             self.canceled_reply = "".text();
             self.replay_guard = "".text();
             self.replay_held = "".text();
+            self.pending_executor_error = "".text();
+            self.executor_error_flushed = false;
             self.history.clear();
             if let Some(modes) = r.get("modes") {
                 self.current_mode = prov_types::text_of(modes, "currentModeId");
@@ -755,10 +817,16 @@ impl AcpClient {
         }
         match kind.bytes() {
             "agent_message_chunk" => {
+                self.flush_pending_executor_error(out);
                 shown := self.unreplayed(&delta);
-                self.visible(shown, out);
+                if extract_executor_error(shown.bytes()).len() > 0 {
+                    self.pending_executor_error = shown;
+                } else {
+                    self.visible(shown, out);
+                }
             },
             "agent_thought_chunk" => {
+                self.flush_pending_executor_error(out);
                 if self.step_text.len() > 0 {
                     self.step_break = true;
                 }
@@ -767,6 +835,7 @@ impl AcpClient {
                 }
             },
             "tool_call" | "tool_call_update" => {
+                self.flush_pending_executor_error(out);
                 held := self.release_replay();
                 self.visible(held, out);
                 self.commit_step();

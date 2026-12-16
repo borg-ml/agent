@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.27.2)
 
+- Fixed Gemini / Antigravity ACP sessions getting permanently wedged after hitting Antigravity's
+  24 MiB (`25,165,824` B) inline media request budget (`mediaresolve: request inline media budget
+  exceeded`). `prov_acp` now detects Antigravity's text-streamed `⚠ agent executor error:` before
+  `end_turn` as a provider error instead of a completed turn (preventing bogus assistant messages
+  and repeated `/goal` retries into a poisoned session), `rt_daemon` automatically resets poisoned
+  ACP sessions onto a fresh canonical handoff (and closes them on terminal failure or failed
+  `/compact`), and Borg proactively triggers `/compact` between turns once cumulative ACP inline
+  media reaches 16 MiB.
+
 ## 0.27.2 (2026-12-15)
 
 - `borg update`, `borg status`, `borg doctor`, `borgd status`, and the TUI now detect when the

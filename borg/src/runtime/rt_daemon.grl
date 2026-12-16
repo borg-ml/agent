@@ -73,6 +73,11 @@ const INITIAL_CREDIT: u64 = 4194304;
 const APPROVAL_TTL_MS: u64 = 120000;
 // Re-opens of one step after transient provider failures, beyond the stream's own connect retries.
 const MAX_STEP_RETRIES: u64 = 6;
+// Antigravity (`agy acp`) enforces a 24 MiB (`25,165,824` B) inline media budget across active
+// messages since the last compaction. Trigger `/compact` proactively between turns at 16 MiB,
+// counting ~768 KiB per native `read_file` image view.
+const ACP_MEDIA_SOFT_LIMIT: u64 = 16 * 1024 * 1024;
+const ACP_READ_IMAGE_ESTIMATE_BYTES: u64 = 768 * 1024;
 // Persistent reasoning (`persistent` effort): each turn's time budget and how often it renews.
 const PERSISTENT_BUDGET_MS: u64 = 86400000;
 const PERSISTENT_REFRESH_MS: u64 = 43200000;
@@ -1822,6 +1827,8 @@ struct Session {
     // context peak a silent compactor's drop is measured from (`acp_silent_compactor`).
     acp_reports_compaction: bool,
     acp_peak_context: u64,
+    // Estimated inline media bytes accumulated in the live ACP session since last compaction/reset.
+    acp_media_bytes: u64,
     // Commands and Python cells moved to the background when the user sent a message mid-run.
     bg_shells: BgShell[],
     bg_cells: BgCell[],
@@ -3686,6 +3693,7 @@ impl Daemon {
             acp_compaction_done: "".to_string(),
             acp_reports_compaction: false,
             acp_peak_context: 0,
+            acp_media_bytes: 0,
             bg_shells: BgShell[],
             bg_cells: BgCell[],
             worker: tool_codemode::CodeWorker[],
@@ -7087,6 +7095,19 @@ impl Daemon {
         lo.find(b"process image").is_some() || lo.find(b"invalid image").is_some() || lo.find(b"corrupt image").is_some() || lo.find(b"could not decode image").is_some()
     }
 
+    fn contains_media_budget_error(why: &[u8]) -> bool {
+        lo := why.to_lower();
+        lo.find(b"inline media budget").is_some()
+            || lo.find(b"request media exceeds").is_some()
+            || (lo.find(b"mediaresolve").is_some() && lo.find(b"exceed").is_some())
+    }
+
+    fn is_poisoned_acp_error(code: &[u8], why: &[u8]) -> bool {
+        (code == b"acp_media_budget")
+            || Daemon::contains_media_budget_error(why)
+            || Daemon::contains_image_error(why)
+    }
+
     fn detect_mime(bytes: &[u8]) -> string {
         prov_types::sniff_image_mime(bytes) ?? "image/png".to_string()
     }
@@ -7248,7 +7269,7 @@ impl Daemon {
             } else {
                 text.text()
             };
-            if self.acp_silent_compactor(si) && self.acp_can_native_compact(si) && (acp_used >= acp_limit) {
+            if self.acp_can_native_compact(si) && ((self.acp_silent_compactor(si) && (acp_used >= acp_limit)) || self.acp_media_over_soft_limit(si)) {
                 self.sessions[si].turn.compact.acp_resume_text = acp_prompt.bytes().text();
                 self.sessions[si].turn.compact.acp_resume_images = acp_images;
                 if self.maybe_start_compaction(si, false, true, false) && (self.sessions[si].turn.phase == Phase::Compact) {
@@ -8022,6 +8043,10 @@ impl Daemon {
         (self.sessions[si].acp.len() > 0)
             && !self.sessions[si].acp_reports_compaction
             && self.sessions[si].acp[0].client.agent_name.bytes().find(b"Antigravity").is_some()
+    }
+
+    fn acp_media_over_soft_limit(&self, si: u64) -> bool {
+        self.is_acp(si) && (self.sessions[si].acp_media_bytes >= ACP_MEDIA_SOFT_LIMIT)
     }
 
     // Antigravity (`agy acp`) compacts silently at about half its advertised window (~512k of 1M)
@@ -8875,13 +8900,14 @@ impl Daemon {
         (budget, keep_recent) := self.sync_compaction_budget(si);
         used := self.effective_context_tokens(si);
         is_acp := self.is_acp(si);
+        media_pressure := self.acp_media_over_soft_limit(si);
         // An ACP agent owns its context: Borg sends `/compact` only when the user asks, except to
-        // one that compacts silently (`acp_silent_compactor`), so its compaction is shown.
-        if is_acp && !manual && !self.acp_silent_compactor(si) {
+        // one that compacts silently (`acp_silent_compactor`) or nears the inline media cap.
+        if is_acp && !manual && !media_pressure && !self.acp_silent_compactor(si) {
             return false;
         }
         soft_limit := if is_acp { self.acp_compaction_soft_limit(si) } else { budget.soft_limit() };
-        if !manual && !force_overflow && (used < soft_limit) {
+        if !manual && !force_overflow && !media_pressure && (used < soft_limit) {
             return false;
         }
         // Adopt a ready (instant swap) or in-flight background compaction before micro-compaction
@@ -9070,6 +9096,7 @@ impl Daemon {
                 after_tok := if (reported > 0) && (reported < before_tok) { reported } else { 0 };
                 self.sessions[si].context_used = after_tok;
                 self.sessions[si].acp_peak_context = after_tok;
+                self.sessions[si].acp_media_bytes = 0;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
                 self.sessions[si].turn.persistent_briefed = false;
                 now := mono_ms();
@@ -9094,6 +9121,9 @@ impl Daemon {
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, msg.bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                 committed = true;
             } else {
+                if Daemon::is_poisoned_acp_error(b"", err_msg) {
+                    self.close_acp_session(si);
+                }
                 why := if err_msg.len() > 0 { err_msg } else { b"ACP compaction failed; full history preserved" };
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"Context compaction failed ({why.text()}).".bytes(), b"compaction_failed");
             }
@@ -9652,6 +9682,7 @@ impl Daemon {
                     turn := self.sessions[si].turn.id;
                     self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"The agent compacted its context ({prev} -> {used} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                     self.sessions[si].acp_peak_context = used;
+                    self.sessions[si].acp_media_bytes = 0;
                 } else if used > prev {
                     self.sessions[si].acp_peak_context = used;
                 }
@@ -9853,7 +9884,21 @@ impl Daemon {
             return;
         }
         acp := self.is_acp(si);
-        if !acp && !self.sessions[si].turn.omit_images && Daemon::contains_image_error(why) {
+        if acp && !self.sessions[si].turn.omit_images && Daemon::is_poisoned_acp_error(code, why) {
+            media_budget := (code == b"acp_media_budget") || Daemon::contains_media_budget_error(why);
+            recovery_prompt := self.acp_media_recovery_prompt(si, media_budget);
+            self.sessions[si].turn.omit_images = true;
+            self.drop_step(si);
+            msg := if media_budget {
+                b"ACP session exceeded its inline media budget; resetting to a fresh ACP session and continuing."
+            } else {
+                b"ACP session rejected an image in history; resetting to a fresh ACP session and continuing."
+            };
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, msg, b"turn_retry");
+            self.handoff_turn_to_acp(si, recovery_prompt.bytes(), &prov_types::ContentPart[], true);
+            return;
+        }
+        if !acp && !self.sessions[si].turn.omit_images && (Daemon::contains_image_error(why) || Daemon::contains_media_budget_error(why)) {
             self.sessions[si].turn.omit_images = true;
             self.drop_step(si);
             self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Provider rejected an image in conversation history; retrying without images.", b"turn_retry");
@@ -10443,11 +10488,15 @@ impl Daemon {
         }
         turn := self.sessions[si].turn.id;
         self.cancel_mcp_cells_for(si, why);
-        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.prompting() || ((self.sessions[si].turn.acp_stage != AcpStage::Idle) && (self.sessions[si].turn.acp_stage != AcpStage::Prompted))) {
+        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.prompting() || ((self.sessions[si].turn.acp_stage != AcpStage::Idle) && (self.sessions[si].turn.acp_stage != AcpStage::Prompted)) || Daemon::is_poisoned_acp_error(b"", why) || self.sessions[si].turn.omit_images) {
             mut proc := self.sessions[si].acp.remove(0);
-            proc.send_cancel() ?? ();
+            if proc.client.prompting() {
+                proc.send_cancel() ?? ();
+            }
             self.close_acp_async(&mut proc);
             self.sessions[si].acp_model = "".to_string();
+            self.sessions[si].acp_peak_context = 0;
+            self.sessions[si].acp_media_bytes = 0;
         }
         self.clear_acp_turn_state(si);
         self.sessions[si].turn.acp_cancelling = false;
@@ -16437,15 +16486,19 @@ impl Daemon {
             text.text()
         };
         parts := acp_image_parts(images, proc.client.image_support, &mut steer_text);
+        added_media := acp_parts_media_bytes(&parts);
         r := proc.send_steer_parts(steer_text.bytes(), &parts);
         match r {
             e: prov_router::NetError => {
                 self.close_acp_async(&mut proc);
                 self.sessions[si].acp_model = "".to_string();
+                self.sessions[si].acp_peak_context = 0;
+                self.sessions[si].acp_media_bytes = 0;
                 return derr(f"ACP steer: {e.message}".bytes());
             },
             ok: () => {
                 _ := ok;
+                self.sessions[si].acp_media_bytes += added_media;
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].turn.acp_stage = AcpStage::Prompted;
                 self.sessions[si].turn.acp_stage_deadline_ms = 0;
@@ -16471,6 +16524,7 @@ impl Daemon {
             _ => {
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].acp_peak_context = 0;
+                self.sessions[si].acp_media_bytes = 0;
                 self.sessions[si].turn.acp_need_new_session = false;
                 self.sessions[si].turn.acp_stage = AcpStage::Session;
                 self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
@@ -16576,6 +16630,7 @@ impl Daemon {
             base_text
         };
         parts := acp_image_parts(&self.sessions[si].turn.acp_pending_images, proc.client.image_support, &mut prompt_text);
+        added_media := acp_parts_media_bytes(&parts);
         mut ordered := prov_types::ContentPart[];
         ordered.push(prov_types::ContentPart::Text(prompt_text));
         for pt in parts {
@@ -16586,10 +16641,13 @@ impl Daemon {
             e: prov_router::NetError => {
                 self.close_acp_async(&mut proc);
                 self.sessions[si].acp_model = "".to_string();
+                self.sessions[si].acp_peak_context = 0;
+                self.sessions[si].acp_media_bytes = 0;
                 return derr(f"ACP prompt: {e.message}".bytes());
             },
             ok: () => {
                 _ := ok;
+                self.sessions[si].acp_media_bytes += added_media;
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].turn.acp_stage = AcpStage::Prompted;
                 self.sessions[si].turn.acp_stage_deadline_ms = 0;
@@ -16720,6 +16778,46 @@ impl Daemon {
             self.close_acp_async(&mut proc);
             self.sessions[si].acp_model = "".to_string();
         }
+        self.sessions[si].acp_peak_context = 0;
+        self.sessions[si].acp_media_bytes = 0;
+    }
+
+    fn acp_media_recovery_prompt(&self, si: u64, media_budget: bool) -> string {
+        mut out := if media_budget {
+            "Your previous ACP session exceeded its inline media request budget (24 MiB) and was reset to a fresh session with canonical text history (inline media budget is now 0). Continue this turn without repeating already-completed work; inspect only the specific images you need right now (a few at a time) so cumulative inline media stays well below 24 MiB.".to_string()
+        } else {
+            "Your previous ACP session rejected an image in conversation history and was reset to a fresh session without inline images. Continue completing this turn.".to_string()
+        };
+        total := self.sessions[si].turn.acp_tools.len();
+        if total > 0 {
+            start := if total > 12 { total - 12 } else { 0 };
+            mut lines := "".to_string();
+            for k in start..total {
+                at := &self.sessions[si].turn.acp_tools[k];
+                label := if at.summary.len() > 0 {
+                    at.summary.bytes().text()
+                } else if at.title.len() > 0 {
+                    at.title.bytes().text()
+                } else if at.raw_name.len() > 0 {
+                    at.raw_name.bytes().text()
+                } else {
+                    at.tool_name.bytes().text()
+                };
+                if label.len() == 0 {
+                    continue;
+                }
+                entry := f"- {trunc_text(label.bytes(), 140).text()}\n";
+                if lines.len() + entry.len() > 1600 {
+                    break;
+                }
+                lines.append(&entry);
+            }
+            if lines.len() > 0 {
+                out.append("\n\nTools already started/completed in this turn before the session reset:\n");
+                out.append(&lines);
+            }
+        }
+        out
     }
 
     fn has_acp_approval(&self, si: u64) -> bool {
@@ -16787,6 +16885,7 @@ impl Daemon {
         if fresh_acp {
             // A new agent process starts from an empty context: not a compaction.
             self.sessions[si].acp_peak_context = 0;
+            self.sessions[si].acp_media_bytes = 0;
         }
         self.sessions[si].turn.acp_pending_want_model = "".to_string();
         self.sessions[si].turn.acp_need_new_session = false;
@@ -17131,7 +17230,11 @@ impl Daemon {
                     self.sessions[si].turn.acp_tools[idx].loc_end_line = opt_u64(&row.locations[0].end_line);
                 }
             }
+            was_terminal := self.sessions[si].turn.acp_tools[idx].terminal;
             self.sessions[si].turn.acp_tools[idx].terminal = terminal;
+            if !was_terminal && terminal && (status == borg_proto::TOOL_STATUS_SUCCEEDED) && acp_tool_read_image(&self.sessions[si].turn.acp_tools[idx]) {
+                self.sessions[si].acp_media_bytes += ACP_READ_IMAGE_ESTIMATE_BYTES;
+            }
             bid := self.sessions[si].turn.acp_tools[idx].block_id;
             (eff_name, summ, inp, outp0, ec) := format_acp_tool_block(&cwd_bytes, &self.sessions[si].turn.acp_tools[idx], status);
             mut outp := outp0;
@@ -17220,6 +17323,9 @@ impl Daemon {
         if terminal {
             self.block_commit(si, bid);
         }
+        if terminal && (status == borg_proto::TOOL_STATUS_SUCCEEDED) && acp_tool_read_image(&at) {
+            self.sessions[si].acp_media_bytes += ACP_READ_IMAGE_ESTIMATE_BYTES;
+        }
         at.pre_block_id = pre_bid;
         at.block_id = bid;
         self.sessions[si].turn.acp_tools.push(at);
@@ -17280,6 +17386,7 @@ impl Daemon {
         if c.status == "completed" {
             // The size after compaction is unknown until the agent's next usage report.
             self.sessions[si].context_used = 0;
+            self.sessions[si].acp_media_bytes = 0;
             now := mono_ms();
             elapsed_s := if (started > 0) && (now >= started) { (now - started) / 1000 } else { 0 };
             msg := if (before > 0) && (elapsed_s > 0) {
@@ -23243,6 +23350,41 @@ fn is_image_path(path: &[u8]) -> bool {
         || low.ends_with(b".gif") || low.ends_with(b".bmp") || low.ends_with(b".tga") || low.ends_with(b".exr")
         || low.ends_with(b".hdr") || low.ends_with(b".ico") || low.ends_with(b".svg") || low.ends_with(b".avif")
         || low.ends_with(b".tif") || low.ends_with(b".tiff")
+}
+
+fn acp_parts_media_bytes(parts: &prov_types::ContentPart[]) -> u64 {
+    mut total: u64 = 0;
+    for pt in parts {
+        match pt {
+            .Image(ip) => { total += ip.data.len(); },
+            _ => {}
+        }
+    }
+    total
+}
+
+fn acp_tool_read_image(at: &AcpToolBlock) -> bool {
+    if at.content_text.bytes().to_lower().find(b"binary file of type image/").is_some() {
+        return true;
+    }
+    raw_kind := at.tool_name.bytes().to_lower();
+    raw_nm := acp_effective_mcp_name(at.raw_name.bytes(), at.title.bytes(), at.raw_input.bytes());
+    is_read := (raw_kind == b"read") || (raw_nm == b"read_file") || (raw_nm == b"view_file") || (raw_nm == b"read");
+    if !is_read {
+        return false;
+    }
+    if (at.loc_path.len() > 0) && is_image_path(at.loc_path.bytes()) {
+        return true;
+    }
+    if at.raw_input.len() > 0 {
+        if let Some(v) = prov_types::parse_json(at.raw_input.bytes()) {
+            p := first_json_str(&v, &["Path", "path", "file_path", "filePath", "AbsolutePath", "TargetFile", "uri"]);
+            if (p.len() > 0) && is_image_path(p.bytes()) {
+                return true;
+            }
+        }
+    }
+    is_image_path(at.title.bytes())
 }
 
 fn strip_mcp_tool_prefix(s: &[u8]) -> u8[] {

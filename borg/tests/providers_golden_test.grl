@@ -1137,6 +1137,86 @@ fn acp_suite(t: &mut Suite) {
         }
     }
     t.check(refused, "acp unsupported client method is -32601");
+
+    // Antigravity streams `⚠ agent executor error: ... mediaresolve: request inline media budget exceeded`
+    // as an agent_message_chunk followed by stopReason=end_turn: classify as acp_media_budget ProviderError
+    // without leaking a visible TextDelta or TurnDone.
+    mut err_client := prov_acp::AcpClient::new(prov_acp::antigravity());
+    mut err_ev := prov_acp::AcpEvent[];
+    _ := err_client.initialize("test");
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"Antigravity ACP Server\"}}}",
+        &mut err_ev
+    );
+    _ := err_client.new_session("/tmp", &prov_acp::McpServerSpec[], "");
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-err\"}}",
+        &mut err_ev
+    );
+    err_ev.clear();
+    _ := err_client.prompt(&prov_types::ContentPart[prov_types::ContentPart::Text("inspect screenshots".text())]).expect("prompt");
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-err\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"\\n⚠ agent executor error: generating and executing: resolving message[255] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\\n\"}}}}",
+        &mut err_ev
+    );
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}",
+        &mut err_ev
+    );
+    mut saw_budget_err := false;
+    mut saw_err_text := false;
+    mut saw_err_done := false;
+    for e in &err_ev {
+        match e {
+            Provider(p) => {
+                match p {
+                    ProviderError(f) => {
+                        if (f.code == "acp_media_budget") && f.message.contains("25165824") {
+                            saw_budget_err = true;
+                        }
+                    },
+                    TextDelta(_) => { saw_err_text = true; },
+                    TurnDone(_) => { saw_err_done = true; },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    t.check(saw_budget_err && !saw_err_text && !saw_err_done, "acp mediaresolve executor error emits acp_media_budget ProviderError without TextDelta/TurnDone");
+
+    // Mentioning `⚠ agent executor error:` followed by more prose must flush normally as TextDelta + TurnDone.
+    err_ev.clear();
+    _ := err_client.prompt(&prov_types::ContentPart[prov_types::ContentPart::Text("explain bug".text())]).expect("prompt");
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-err\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"⚠ agent executor error: example\"}}}}",
+        &mut err_ev
+    );
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-err\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\" was fixed.\"}}}}",
+        &mut err_ev
+    );
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}",
+        &mut err_ev
+    );
+    mut prose_txt := "".text();
+    mut prose_done := false;
+    mut prose_err := false;
+    for e in &err_ev {
+        match e {
+            Provider(p) => {
+                match p {
+                    TextDelta(s) => { prose_txt.append(s); },
+                    TurnDone(.EndTurn) => { prose_done = true; },
+                    ProviderError(_) => { prose_err = true; },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    t.check(prose_done && !prose_err && (prose_txt == "⚠ agent executor error: example was fixed."), "acp executor error guard flushes normal prose");
 }
 
 fn mcp_suite(t: &mut Suite) {
