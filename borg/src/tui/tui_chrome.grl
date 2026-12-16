@@ -2289,10 +2289,13 @@ fn state_word(s: RunState) -> &'static str {
     "ready"
 }
 
-// OG `session_status_color`: running peach, attention yellow, failed/offline light red, waiting/ready gray.
+// Running peach, waiting cool cyan-teal (distinct from ready gray), attention yellow, offline light red.
 fn state_color(s: RunState) -> tui_term::Color {
     if s == .Busy {
         return tui_term::RUNNING_STATUS_PEACH;
+    }
+    if s == .Waiting {
+        return tui_term::SUBAGENT_WAITING;
     }
     if (s == .Stopping) || (s == .Starting) {
         return tui_term::YELLOW;
@@ -2420,6 +2423,12 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
                 t.append("The daemon is offline · /doctor to diagnose");
             } else if input.approval {
                 t.append("Waiting for your approval");
+            } else if input.state == .Waiting {
+                if (input.shells_count > 0) || (input.watches_count > 0) {
+                    t.append("Waiting on background tasks or watchers");
+                } else {
+                    t.append("Waiting for subagents or events");
+                }
             } else if input.state == .Starting {
                 t.append("Getting ready…");
             } else if input.state == .Stopping {
@@ -2642,7 +2651,7 @@ fn status_seg(input: &StatusInput) -> Seg {
         lattrs = tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE;
     }
     spans.push(sp(label.bytes(), st(fgc, tui_term::RESET, lattrs)));
-    if (input.state == .Busy) && !waiting && (input.elapsed_ms >= 1000) {
+    if ((input.state == .Busy) || (waiting && !input.offline && !input.approval)) && (input.elapsed_ms >= 1000) {
         mut e := bytes_of(" ");
         e.append(&fmt_elapsed(input.elapsed_ms));
         spans.push(sp(&e, st(fgc, tui_term::RESET, attrs)));

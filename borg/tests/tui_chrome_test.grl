@@ -624,6 +624,20 @@ fn main() -> u64 {
     status(&mut st);
     tooltip(&mut st);
     animation(&mut st);
+    {
+        mut wi := tui_chrome::StatusInput::new();
+        wi.state = .Waiting;
+        wi.shells_count = 1;
+        wi.elapsed_ms = 12000;
+        mut wg := tui_term::CellGrid::new(80, 1);
+        _ := tui_chrome::draw_active_status_bar(&mut wg, 0, &wi);
+        wtext := row_text(&wg, 0);
+        check(&mut st, "waiting statusline renders ◔ waiting with elapsed timer", wtext.find("◔ waiting 12s").is_some());
+        wpos := wtext.find("waiting") ?? 0;
+        check(&mut st, "waiting statusline uses distinct SUBAGENT_WAITING color", (wpos > 0) && (wg.get(wpos.u16(), 0).fg == tui_term::SUBAGENT_WAITING));
+        wtip := tui_chrome::pill_tooltip(.Status, &wi);
+        check(&mut st, "waiting tooltip explains background wait", wtip.find("Waiting on background").is_some());
+    }
     println(f"tui_chrome_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

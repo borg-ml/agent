@@ -1287,7 +1287,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             detail = u8[];
         }
     }
-    lower := it.label.to_lower();
+    lower := strip_borg_mcp_prefix(&it.label).to_lower();
     mcp_tool := detail.to_lower();
     // A code cell's output is whatever the script printed, never an edit to preview inline.
     code_cell := (lower == "python") || (lower == "runtime_exec") || ((lower == "execute") && (mcp_tool.starts_with("mcp tool runtime_exec") || mcp_tool.starts_with("mcp tool python")));
@@ -2856,7 +2856,7 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     } else if (m.watches_count > 0) || (m.shells_count > 0) {
         i.state = .Waiting;
     }
-    if (i.state == .Busy) && (m.turn_started_ms != 0) && (m.now_ms > m.turn_started_ms) {
+    if ((i.state == .Busy) || ((i.state == .Waiting) && m.turn_active)) && (m.turn_started_ms != 0) && (m.now_ms > m.turn_started_ms) {
         i.elapsed_ms = m.now_ms - m.turn_started_ms;
     }
     i.spinner_frame = s.pulse.frame;
@@ -4096,13 +4096,19 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::Tu
         r := &m.team_rows[idx];
         ry := box.y + 2 + k.u16();
         hovered := active_hl == idx;
-        mut row_st := st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, 0);
+        mut row_st := st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0);
         if hovered {
             row_st = st(tui_term::BLACK, tui_term::SUBAGENT_PURPLE, tui_term::ATTR_BOLD);
         } else if r.is_focused {
             row_st = st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
         } else if r.is_waiting {
             row_st = st(tui_term::SUBAGENT_WAITING, tui_term::COMMAND_PANEL_BG, 0);
+        } else if (r.state_label == "working") || (r.state_label == "starting") {
+            row_st = st(tui_term::RUNNING_STATUS_PEACH, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
+        } else if r.state_label == "approval" {
+            row_st = st(tui_term::YELLOW, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
+        } else if r.target_kind == TEAM_TARGET_INACTIVE {
+            row_st = st(tui_term::DARK_GRAY, tui_term::COMMAND_PANEL_BG, 0);
         }
         grid.fill(box.x + 1, ry, sub(box.w.u64(), 2).u16(), 1, row_st);
         if r.target_kind == TEAM_TARGET_INACTIVE {

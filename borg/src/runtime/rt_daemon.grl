@@ -11137,6 +11137,27 @@ impl Daemon {
         (true, bid, sid_label)
     }
 
+    fn best_cell_summary(action: &[u8], prev_summary: &[u8], code: &[u8], runtime: &[u8]) -> string {
+        act := action.trim();
+        if act.len() > 0 {
+            return trunc_text(act, 120).text();
+        }
+        mut prev := prev_summary.trim();
+        if prev.starts_with(b"[background] ") {
+            prev = prev[13..].trim();
+        }
+        pl := prev.to_lower();
+        generic := (pl.len() == 0) || (pl == b"python") || (pl == b"javascript") || (pl == b"typescript") || (pl == b"runtime_exec") || (pl == b"mcp tool runtime_exec") || (pl == b"mcp tool python") || (pl == b"[background]");
+        if !generic {
+            return trunc_text(prev, 120).text();
+        }
+        line := first_meaningful_code_line(code);
+        if line.len() > 0 {
+            return trunc_text(line.bytes(), 120).text();
+        }
+        if runtime.len() > 0 { runtime.text() } else { "python".to_string() }
+    }
+
     fn background_running_cell(&mut self, si: u64, note: &[u8]) -> (bool, u64, string) {
         if self.sessions[si].turn.running_cell.len() == 0 {
             return (false, 0, "".to_string());
@@ -11144,7 +11165,8 @@ impl Daemon {
         mut cell := self.sessions[si].turn.running_cell.remove(0);
         cell.backgrounded = true;
         self.background_cell_waits(si, &cell.worker);
-        label := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { cell.runtime.bytes().text() };
+        label := Daemon::best_cell_summary(cell.args.action.bytes(), cell.summary.bytes(), cell.code.bytes(), cell.runtime.bytes());
+        cell.summary = label.bytes().text();
         bg_summary := f"[background] {label}";
         card := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, bg_summary.bytes(), cell.code.bytes(), b"", None, None);
         self.block_replace(si, cell.block_id, card);
@@ -12114,7 +12136,7 @@ impl Daemon {
                 }
                 dur := (mono_ms() - cell.started_ms).min(u32::MAX.u64()).u32();
                 status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-                py_sum := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { "python".to_string() };
+                py_sum := Daemon::best_cell_summary(cell.args.action.bytes(), cell.summary.bytes(), cell.code.bytes(), cell.runtime.bytes());
                 mut py_out := format_shell_output_preview(cell.run.outcome.stdout.bytes(), cell.run.outcome.stderr.bytes(), None, false);
                 if cell.run.outcome.error.len() > 0 {
                     if py_out.len() > 0 { py_out.append("\n"); }
@@ -17942,23 +17964,31 @@ impl Daemon {
         mut bid := mc.acp_block_id;
         mut cid := id.bytes().text();
         mut out := "".to_string();
+        mut prev_sum := "".to_string();
         if let Some(bi) = self.live_index(si, bid) {
             match &self.sessions[si].blocks[bi].block {
-                .ToolCall(tc) => { out = tc.output_preview.bytes().text(); },
+                .ToolCall(tc) => {
+                    out = tc.output_preview.bytes().text();
+                    prev_sum = tc.summary.bytes().text();
+                },
                 _ => {}
             }
         }
         for i in self.sessions[si].turn.acp_tools.len() {
             if (bid != 0) && (self.sessions[si].turn.acp_tools[i].block_id == bid) {
                 cid = self.sessions[si].turn.acp_tools[i].call_id.bytes().text();
+                if prev_sum.len() == 0 {
+                    prev_sum = self.sessions[si].turn.acp_tools[i].summary.bytes().text();
+                }
                 self.sessions[si].turn.acp_tools[i].terminal = true;
                 self.sessions[si].turn.acp_tools[i].block_id = 0;
                 break;
             }
         }
-        summary := if mc.args.action.len() > 0 { mc.args.action.bytes().text() } else { mc.args.runtime.bytes().text() };
+        tname := if mc.tool_name.len() > 0 { mc.tool_name.bytes().text() } else { "runtime_exec".to_string() };
+        summary := Daemon::best_cell_summary(mc.args.action.bytes(), prev_sum.bytes(), mc.args.code.bytes(), mc.args.runtime.bytes());
         label := f"[background] {summary}";
-        card := make_tool_card(cid.bytes(), mc.tool_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, label.bytes(), mc.args.code.bytes(), out.bytes(), None, None);
+        card := make_tool_card(cid.bytes(), tname.bytes(), borg_proto::TOOL_STATUS_RUNNING, label.bytes(), mc.args.code.bytes(), out.bytes(), None, None);
         if bid == 0 {
             bid = self.block_open(si, mc.turn_id, card);
         } else {
@@ -17968,7 +17998,7 @@ impl Daemon {
         doc := tool_codemode::background_json(id.bytes(), mc.args.runtime.bytes(), &mc.run, note);
         started := mc.run.started_ms;
         self.sessions[si].bg_cells.push(BgCell {
-            id: id.bytes().text(), turn_id: mc.turn_id, call_id: cid, tool_name: mc.tool_name,
+            id: id.bytes().text(), turn_id: mc.turn_id, call_id: cid, tool_name: tname,
             block_id: bid, summary, code: mc.args.code.bytes().text(), runtime: mc.args.runtime.bytes().text(),
             family: mc.family, temporary: mc.temporary, temp_note: mc.temp_note, args: mc.args,
             worker: mc.worker, run: mc.run, started_ms: started, backgrounded: true,

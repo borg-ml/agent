@@ -1242,6 +1242,17 @@ fn tool_running(t: &ToolCallView) -> bool {
     (t.status == TOOL_PENDING) || (t.status == TOOL_RUNNING)
 }
 
+fn tool_waiting(t: &ToolCallView) -> bool {
+    if !tool_running(t) {
+        return false;
+    }
+    if (t.source == "wait_agent") || (t.source == "await_watchers") {
+        return true;
+    }
+    ln := t.name.to_lower();
+    ln.starts_with("wait") || ln.starts_with("await")
+}
+
 fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
     if t.status == TOOL_FAILED {
         return "!";
@@ -1251,6 +1262,9 @@ fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
     }
     if t.status == TOOL_BACKGROUND {
         return "↗";
+    }
+    if tool_waiting(t) {
+        return "◔";
     }
     if tool_running(t) {
         return "◇";
@@ -1290,9 +1304,14 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     } else if t.status == TOOL_BACKGROUND {
         glyph_style = tui_term::fg(tui_term::USER_LABEL_BLUE);
         name_style = sty(tui_term::USER_LABEL_BLUE, tui_term::ATTR_BOLD);
+    } else if tool_waiting(t) {
+        glyph_style = tui_term::fg(tui_term::SUBAGENT_WAITING);
+        name_style = sty(tui_term::SUBAGENT_WAITING, tui_term::ATTR_BOLD);
     } else if let Some(c) = tool_kind_color(t) {
         glyph_style = tui_term::fg(c);
         name_style = sty(c, tui_term::ATTR_BOLD);
+    } else if tool_running(t) {
+        glyph_style = tui_term::fg(tui_term::RUNNING_STATUS_PEACH);
     }
     mut spans := tui_markdown::StyledSpan[span(prefix, tui_term::fg(gutter_color))];
     if !nested && (time.len() != 0) {
@@ -1305,10 +1324,16 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     spans.push(span(&g, glyph_style));
     complete := !tool_running(t) && (t.status != TOOL_BACKGROUND);
     shown_name := tool_lifecycle_label(&t.name, complete);
+    is_wait := tool_waiting(t);
+    is_fg_run := tool_running(t) && !is_wait;
     suffix: &[u8] = if t.status == TOOL_CANCELLED {
         " · User interrupted"
     } else if t.status == TOOL_BACKGROUND {
         " · Running in background"
+    } else if is_wait {
+        " · Waiting"
+    } else if is_fg_run {
+        " · Running"
     } else {
         b""
     };
@@ -1339,6 +1364,10 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
         spans.push(span(suffix, tui_term::fg(tui_term::RED)));
     } else if t.status == TOOL_BACKGROUND {
         spans.push(span(suffix, tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
+    } else if is_wait {
+        spans.push(span(suffix, tui_term::fg(tui_term::SUBAGENT_WAITING)));
+    } else if is_fg_run {
+        spans.push(span(suffix, tui_term::fg(tui_term::RUNNING_STATUS_PEACH)));
     }
     mut line := line_of(clip_spans(&spans, width));
     if hovered {
@@ -1754,6 +1783,9 @@ struct InnerGroupRow {
 fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &RenderOptions) {
     w := opts.width;
     mut running := false;
+    mut fg_working := false;
+    mut fg_waiting := false;
+    mut bg_count: u64 = 0;
     mut failed := false;
     mut started: u64 = 0;
     mut ended: u64 = 0;
@@ -1768,6 +1800,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
         } else if ek.kind == .Thinking {
             if ek.running {
                 running = true;
+                fg_working = true;
             }
             if (ek.started_ms != 0) && ((started == 0) || (ek.started_ms < started)) {
                 started = ek.started_ms;
@@ -1779,8 +1812,14 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             ended = ended.max(end);
         } else {
             t := &ek.tool;
-            if tool_running(t) {
+            if tool_waiting(t) {
                 running = true;
+                fg_waiting = true;
+            } else if tool_running(t) {
+                running = true;
+                fg_working = true;
+            } else if t.status == TOOL_BACKGROUND {
+                bg_count += 1;
             }
             if t.status == TOOL_FAILED {
                 failed = true;
@@ -1795,7 +1834,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             ended = ended.max(end);
         }
     }
-    if running {
+    if running || (bg_count > 0) {
         ended = 0;
     }
     state := run_state(opts, a);
@@ -1919,11 +1958,34 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     header_row := o.lines.len();
     mut glyph: &[u8] = "✓ ";
     mut glyph_style := tui_term::fg(tui_term::DARK_GRAY);
-    if running {
+    mut state_tag := u8[];
+    mut state_style := tui_term::fg(tui_term::DARK_GRAY);
+    if fg_working {
         glyph = "◇ ";
+        glyph_style = tui_term::fg(tui_term::RUNNING_STATUS_PEACH);
+        state_tag.append(" · running");
+        state_style = tui_term::fg(tui_term::RUNNING_STATUS_PEACH);
+    } else if fg_waiting {
+        glyph = "◔ ";
+        glyph_style = tui_term::fg(tui_term::SUBAGENT_WAITING);
+        state_tag.append(" · waiting");
+        state_style = tui_term::fg(tui_term::SUBAGENT_WAITING);
+    } else if bg_count > 0 {
+        glyph = "↗ ";
+        glyph_style = tui_term::fg(tui_term::USER_LABEL_BLUE);
+        state_tag.append(" · ");
+        tui_term::push_dec(&mut state_tag, bg_count);
+        state_tag.append(" in background");
+        state_style = tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT);
     } else if failed {
         glyph = "! ";
         glyph_style = tui_term::fg(tui_term::RED);
+    }
+    mut bg_extra := u8[];
+    if running && (bg_count > 0) {
+        bg_extra.append(" · ");
+        tui_term::push_dec(&mut bg_extra, bg_count);
+        bg_extra.append(" in background");
     }
     mut tri: &[u8] = "▸ ";
     if expanded {
@@ -1948,13 +2010,19 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     }
     hspans.push(span(glyph, glyph_style));
     hspans.push(span(&count, sty(tui_term::WHITE, tui_term::ATTR_BOLD)));
+    if state_tag.len() != 0 {
+        hspans.push(span(&state_tag, state_style));
+    }
+    if bg_extra.len() != 0 {
+        hspans.push(span(&bg_extra, tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
+    }
     hspans.push(span(&summary, tui_term::fg(tui_term::DARK_GRAY)));
     mut head := line_of(hspans);
     // The header belongs to the run, not to its first action, so entry hover never lifts it.
     mut hm := text_meta(NO_INDEX, &head);
     hm.content_start = 2;
     add_elapsed_tail(&mut head, &elapsed_between(started, ended, opts.now_ms), w, &mut hm);
-    if running && opts.animate {
+    if (running || (bg_count > 0)) && opts.animate {
         apply_running_pulse(&mut head, opts.pulse_phase_ms);
     }
     o.push(head, hm);

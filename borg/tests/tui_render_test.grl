@@ -682,6 +682,43 @@ fn main() -> u64 {
     cards(&mut st);
     rich_tool_outcomes(&mut st);
     live_reasoning_and_fullscreen_codemode(&mut st);
+    {
+        // Distinct foreground running vs waiting vs backgrounded tool rows and action-run headers.
+        mut tv_run := tui_render::ToolCallView::new("Run".bytes(), "cargo test".bytes(), "command".bytes(), b"");
+        tv_run.status = tui_render::TOOL_RUNNING;
+        tv_run.started_ms = 1000;
+        mut tv_wait := tui_render::ToolCallView::new("Wait on release".bytes(), b"", "python".bytes(), b"");
+        tv_wait.source = "await_watchers".bytes().copy();
+        tv_wait.status = tui_render::TOOL_RUNNING;
+        tv_wait.started_ms = 1000;
+        mut tv_bg := tui_render::ToolCallView::new("Smoke test keep_awake".bytes(), b"", "python".bytes(), b"");
+        tv_bg.status = tui_render::TOOL_BACKGROUND;
+        tv_bg.started_ms = 1000;
+        mut tv_done := tui_render::ToolCallView::new("Read".bytes(), "src/a.grl".bytes(), "text".bytes(), b"");
+        tv_done.status = tui_render::TOOL_SUCCEEDED;
+        tv_done.started_ms = 1000;
+        tv_done.ended_ms = 1500;
+
+        mut opts := tui_render::RenderOptions::new(100);
+        opts.now_ms = 5000;
+
+        // Run containing only a done + backgrounded action shows ↗ N in background (not ✓).
+        bg_entries := tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_done), tui_render::RenderEntry::tool(tv_bg)];
+        bg_out := tui_render::render_transcript(&bg_entries, &opts);
+        bg_hdr := bg_out.lines[bg_out.runs[0].header_row].plain();
+        check(&mut st, "action run with backgrounded action shows in-background header", has(&bg_hdr, "↗ 2 actions · 1 in background") && !has(&bg_hdr, "✓"));
+
+        // Solo waiting tool shows ◔ and · Waiting; solo running tool shows ◇ and · Running.
+        w_entries := tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_wait)];
+        w_out := tui_render::render_transcript(&w_entries, &opts);
+        w_line := w_out.lines[0].plain();
+        check(&mut st, "waiting tool renders ◔ and · Waiting", has(&w_line, "◔") && has(&w_line, "· Waiting"));
+
+        r_entries := tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_run)];
+        r_out := tui_render::render_transcript(&r_entries, &opts);
+        r_line := r_out.lines[0].plain();
+        check(&mut st, "foreground running tool renders ◇ and · Running", has(&r_line, "◇") && has(&r_line, "· Running"));
+    }
     println(f"tui_render_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

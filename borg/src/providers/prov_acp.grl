@@ -1175,8 +1175,16 @@ impl McpServer {
             "tools/call" => {
                 name := prov_types::text_of(&r.params, "name");
                 mut known := false;
+                mut keeps_action := (name == "runtime_exec") || (name == "python");
                 for t in &self.tools {
-                    known = known || (t.name == name);
+                    if t.name == name {
+                        known = true;
+                        if let Some(props) = t.input_schema.get("properties") {
+                            if props.get("action").is_some() {
+                                keeps_action = true;
+                            }
+                        }
+                    }
                 }
                 if !known {
                     return .Reply(error_line(&r.id, INVALID_PARAMS, &f"unknown tool {name}"));
@@ -1185,7 +1193,7 @@ impl McpServer {
                 if let Some(a) = r.params.get("arguments") {
                     if let Some(members) = a.as_object() {
                         for m in members {
-                            if m.key != "action" {
+                            if keeps_action || (m.key != "action") {
                                 args.set(&m.key, prov_types::json_clone(&m.value));
                             }
                         }

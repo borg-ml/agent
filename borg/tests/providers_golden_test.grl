@@ -1253,8 +1253,8 @@ fn mcp_suite(t: &mut Suite) {
         Call(call) => {
             t.eq(
                 &json::to_text(&call.arguments),
-                "{\"code\":\"1\"}",
-                "mcp tools/call strips action"
+                "{\"action\":\"run\",\"code\":\"1\"}",
+                "mcp tools/call preserves action for runtime_exec"
             );
             ok := server.tool_result(&call, "{\"value\":1}", false);
             t.eq(
