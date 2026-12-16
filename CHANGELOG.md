@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.27.3)
+## Unreleased (since 0.27.4)
+
+## 0.27.4 (2026-12-16)
 
 - Fixed backgrounded `runtime_exec` actions losing their description (turning into bare `"python"`): `prov_acp` now preserves `action` for tools declaring it (`runtime_exec`/`python`), `rt_daemon` preserves `action` / prior card summary / first meaningful code line across `background_mcp_cell`, `background_running_cell`, and `step_bg_cells`, and `tui_widgets` strips MCP prefixes when rendering code cells.
 - Made running vs. waiting vs. backgrounded states clearly distinct across the TUI: `.Waiting` now uses the cyan-teal `SUBAGENT_WAITING` color (instead of flat gray identical to `ready`), shows live elapsed time during active waits and an accurate waiting tooltip, foreground tool rows distinguish `◇ … · Running` (peach) vs. `◔ … · Waiting` (cyan-teal) vs. `↗ … · Running in background` (blue), action-run headers display `· running` / `· waiting` / `· N in background` instead of showing a `✓` checkmark while background actions are still running, and team roster rows distinguish working (peach), waiting (cyan-teal), and inactive (gray).
