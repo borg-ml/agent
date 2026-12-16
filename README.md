@@ -31,7 +31,7 @@ Both installers verify SHA-256 checksums, unpack the runtime automatically, and 
    ```sh
    borg connect '<borg-pair://v2/...>'
    ```
-   Enrolls the peer, completes and verifies the live Hybrid PQC handshake (preferring Tailscale -> LAN -> Relay with automatic failover and zero CA cert setup for direct links), and lets you run remote tasks right away (`borg remote run <host> "<prompt>"` or `followup_task(target="host:<host>")`, even when the peer has zero open TUI windows). Pass `--tui` to attach a remote TUI directly.
+   Enrolls the peer, completes and verifies the live Hybrid PQC handshake (preferring Tailscale -> LAN -> Relay with automatic failover and zero CA cert setup for direct links), and lets you run remote shell commands (`borg remote exec <host> '<cmd>'` or `borg.exec(cmd, host="<host>")` — no OpenSSH setup required) and remote agent tasks (`borg remote run <host> "<prompt>"` or `followup_task(target="host:<host>")`, even when the peer has zero open TUI windows) right away. Pass `--tui` to attach a remote TUI directly.
 
 ## Repository layout
 

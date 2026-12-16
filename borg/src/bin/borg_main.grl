@@ -579,6 +579,25 @@ fn agent_mcp() -> u64 {
 }
 
 // A borgd call for a subcommand: the reply when it carries a `result`, or None after saying why.
+fn call_borgd_timeout(label: &str, method: &[u8], params: json::Value, timeout_ms: u64) -> json::Value? {
+    sock := tui_app::borgd_socket();
+    let Some(v) = local_rpc_at(&sock, method, params, timeout_ms) else {
+        s := text(&sock);
+        println(f"{label}: borgd is not running or timed out ({s}); start it with `borgd`");
+        return None;
+    };
+    if v.get("result").is_some() {
+        return Some(v);
+    }
+    mut e := field_text(&v, "error");
+    if e.len() == 0 {
+        e = "no reply".bytes().copy();
+    }
+    et := text(&e);
+    println(f"{label}: {et}");
+    None
+}
+
 fn call_borgd(label: &str, method: &[u8], params: json::Value) -> json::Value? {
     let Some(v) = local_rpc(method, params) else {
         s := text(&tui_app::borgd_socket());
@@ -725,6 +744,9 @@ fn print_remote_status(r: &json::Value) {
             }
         }
     }
+    if r.get("allow_peer_exec").is_some() && !field_bool(r, "allow_peer_exec") {
+        println("  peer exec       disabled (enable with `borg up --exec`)");
+    }
     println(f"  paired devices  {devices}");
     println(f"  peers           {peers}");
     if let Some(p_arr) = r.get("peers") {
@@ -849,6 +871,7 @@ Options:
   --ca <pem-path>        CA bundle for a private wss:// relay
   --keep-awake <mode>    sleep prevention while running or remote is up: lid (default), on, off
   --no-keep-awake        do not change the keep_awake setting
+  --exec / --no-exec     allow (default) or disable remote shell execution from paired peers
   --no-service           do not install/configure the OS background service
   --no-pair              skip creating a pairing URI / QR code
   --ttl <secs>           pairing window lifetime in seconds (default: 600)
@@ -866,6 +889,8 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     mut want_pair := true;
     mut keep_awake_arg := "auto".bytes().copy();
     mut set_keep_awake := true;
+    mut set_allow_exec := false;
+    mut allow_exec_val := true;
     mut ttl: u64 = 0;
     mut json_out := false;
     mut i: u64 = 0;
@@ -884,6 +909,8 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         if a == "--no-service" { want_service = false; continue; }
         if a == "--no-pair" { want_pair = false; continue; }
         if a == "--no-keep-awake" { set_keep_awake = false; continue; }
+        if a == "--exec" { set_allow_exec = true; allow_exec_val = true; continue; }
+        if a == "--no-exec" { set_allow_exec = true; allow_exec_val = false; continue; }
         if a == "--yes" { continue; }
         if (a == "--listen") || (a == "--relay") || (a == "--ca") || (a == "--ttl") || (a == "--keep-awake") {
             if i >= rest.len() {
@@ -937,6 +964,9 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     }
     if set_keep_awake {
         params.push(jm("keep_awake", js(&keep_awake_arg)));
+    }
+    if set_allow_exec {
+        params.push(jm("allow_peer_exec", json::Value::Bool(allow_exec_val)));
     }
     let Some(mut status_reply) = call_borgd("borg up", b"remote.configure", json::Value::Object(params)) else {
         return 1;
@@ -1265,6 +1295,7 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
             println(f"Connected to {label} via {route} ({addr})");
             println(f"  host id    {host_id_s}");
             println(f"  target     host:{label}");
+            println(f"  run shell  borg remote exec {label} '<cmd>'");
             println(f"  run task   borg remote run {label} '<prompt>'");
         }
         return 0;
@@ -1323,6 +1354,8 @@ fn remote_usage() {
 Commands:
   status                                   relay, direct listener, Tailscale/LAN, paired devices and peers
   enroll <borg-pair://v2/...> [--name L]   enroll another host as a remote peer
+  exec <peer> [--cwd D] [--shell S] [--timeout S] [--] <cmd...>
+                                           run a shell command directly on a paired peer (no SSH)
   run <peer> <prompt...> [--cwd DIR]       spawn & run a task on a paired peer host
   sync [--session <id>] [--send-pending]   refresh peer discovery, retry pending messages
   pair [--relay <url>] [--ttl <secs>]      create a pairing URI and show its QR code
@@ -1336,10 +1369,16 @@ fn remote(rest: &u8[][]) -> u64 {
         return 2;
     }
     sub := rest[0].copy();
-    for a in rest {
-        if (a == "--help") || (a == "-h") || (a == "help") {
-            remote_usage();
-            return 0;
+    if (sub == "--help") || (sub == "-h") || (sub == "help") {
+        remote_usage();
+        return 0;
+    }
+    if sub != "exec" {
+        for a in rest {
+            if (a == "--help") || (a == "-h") || (a == "help") {
+                remote_usage();
+                return 0;
+            }
         }
     }
     mut json_out := false;
@@ -1352,10 +1391,25 @@ fn remote(rest: &u8[][]) -> u64 {
     mut device := u8[];
     mut peer := u8[];
     mut cwd := u8[];
+    mut shell := u8[];
+    mut timeout_secs: u64 = 120;
+    mut literal := false;
     mut i: u64 = 1;
     while i < rest.len() {
         a := rest[i].copy();
         i += 1;
+        if literal || ((sub == "exec") && (words.len() >= 2)) {
+            words.push(a);
+            continue;
+        }
+        if a == "--" {
+            literal = true;
+            continue;
+        }
+        if (sub == "exec") && ((a == "--help") || (a == "-h")) && (words.len() < 2) {
+            remote_usage();
+            return 0;
+        }
         if a == "--json" {
             json_out = true;
             continue;
@@ -1372,7 +1426,7 @@ fn remote(rest: &u8[][]) -> u64 {
             Some(e) => (a[0..e].copy(), Some(a[e + 1..a.len()].copy())),
             None => (a.copy(), None)
         };
-        takes := (flag == "--name") || (flag == "--session") || (flag == "--relay") || (flag == "--ttl") || (flag == "--device") || (flag == "--peer") || (flag == "--cwd");
+        takes := (flag == "--name") || (flag == "--session") || (flag == "--relay") || (flag == "--ttl") || (flag == "--device") || (flag == "--peer") || (flag == "--cwd") || (flag == "--shell") || (flag == "--timeout");
         if !takes {
             f := text(&flag);
             println(f"borg remote: unknown option {f} (see borg remote --help)");
@@ -1403,6 +1457,14 @@ fn remote(rest: &u8[][]) -> u64 {
             device = value;
         } else if flag == "--cwd" {
             cwd = value;
+        } else if flag == "--shell" {
+            shell = value;
+        } else if flag == "--timeout" {
+            let Some(secs) = net_tunnel::parse_dec(&value) else {
+                println("borg remote: --timeout needs a number of seconds");
+                return 2;
+            };
+            timeout_secs = if secs == 0 { 1 } else { secs };
         } else {
             peer = value;
         }
@@ -1421,6 +1483,57 @@ fn remote(rest: &u8[][]) -> u64 {
         if name.len() != 0 {
             params.push(jm("name", js(&name)));
         }
+    } else if sub == "exec" {
+        if words.len() < 2 {
+            println("usage: borg remote exec <peer> [--cwd <dir>] [--shell auto|powershell|cmd|sh|bash] [--timeout <secs>] [--json] [--] <cmd...>");
+            return 2;
+        }
+        mut cmd_buf := u8[];
+        for wi in 1..words.len() {
+            if wi > 1 {
+                cmd_buf.push(b' ');
+            }
+            cmd_buf.append(&words[wi]);
+        }
+        timeout_ms := timeout_secs * 1000;
+        mut ep := json::Member[
+            jm("peer", js(&words[0])),
+            jm("cmd", js(&cmd_buf)),
+            jm("timeout_ms", json::Value::Int(timeout_ms.i64()))
+        ];
+        if cwd.len() != 0 {
+            ep.push(jm("cwd", js(&cwd)));
+        }
+        if shell.len() != 0 {
+            ep.push(jm("shell", js(&shell)));
+        }
+        let Some(reply) = call_borgd_timeout("borg remote exec", b"remote.exec", json::Value::Object(ep), timeout_ms + 15000) else {
+            return 1;
+        };
+        let Some(r) = reply.get("result") else {
+            return 1;
+        };
+        if json_out {
+            println(json::to_text(r));
+        } else {
+            out := field_text(r, "stdout");
+            err := field_text(r, "stderr");
+            if out.len() != 0 {
+                unsafe { ffi_sys::borg_tty_write_all(1, &out); }
+            }
+            if err.len() != 0 {
+                unsafe { ffi_sys::borg_tty_write_all(2, &err); }
+            }
+            if field_bool(r, "timed_out") {
+                println(f"borg remote exec: command timed out after {timeout_secs}s");
+                return 124;
+            }
+        }
+        code := match r.get("exit_code") {
+            Some(x) => x.as_i64() ?? 0,
+            None => 0
+        };
+        return if code < 0 { 1 } else if code > 255 { 1 } else { code.u64() };
     } else if sub == "run" {
         if words.len() < 2 {
             println("usage: borg remote run <peer> <prompt...> [--cwd <dir>] [--json]");

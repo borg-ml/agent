@@ -5,6 +5,7 @@
 // `dispatch_builtin` is the JSON-in/JSON-out surface whose operation names match the Code Mode
 // host operations of python/borg_sdk.py.
 module tool_builtins;
+use borg_paths;
 use ffi_sys;
 use ffi_media;
 use tool_registry;
@@ -1080,6 +1081,26 @@ pub struct ExecRequest {
 
 // `/bin/sh -c cmd` in the workspace (or `cwd` inside it), supervised as `run_argv`.
 // Spawns `/bin/sh -c cmd` in the workspace non-blockingly, returning `(proc, timeout_ms, cap)`.
+// Builds OS-appropriate shell argv (`auto`/`powershell`/`cmd`/`sh`/`bash`).
+// On Windows, defaults to UTF-8 PowerShell so remote & local commands work natively without /bin/sh.
+pub fn shell_argv(cmd: &str, shell: &str) -> string[] {
+    if borg_paths::windows() {
+        if shell == "cmd" {
+            return string["cmd.exe".to_string(), "/d".to_string(), "/s".to_string(), "/c".to_string(), cmd.bytes().text()];
+        }
+        if (shell == "sh") || (shell == "bash") {
+            return string[shell.bytes().text(), "-c".to_string(), cmd.bytes().text()];
+        }
+        wrapped := f"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); {cmd}";
+        exe := if shell == "pwsh" { "pwsh.exe".to_string() } else { "powershell.exe".to_string() };
+        return string[exe, "-NoProfile".to_string(), "-NonInteractive".to_string(), "-ExecutionPolicy".to_string(), "Bypass".to_string(), "-Command".to_string(), wrapped];
+    }
+    if shell == "bash" {
+        return string["/bin/bash".to_string(), "-c".to_string(), cmd.bytes().text()];
+    }
+    string["/bin/sh".to_string(), "-c".to_string(), cmd.bytes().text()]
+}
+
 pub fn spawn_exec(ctx: &ToolContext, req: &ExecRequest) -> ToolError!(ffi_sys::BorgProc, u64, u64) {
     if req.cmd.len() == 0 {
         return invalid(b"cmd must not be empty");
@@ -1097,7 +1118,7 @@ pub fn spawn_exec(ctx: &ToolContext, req: &ExecRequest) -> ToolError!(ffi_sys::B
     if req.max_output_bytes != 0 {
         cap = req.max_output_bytes;
     }
-    argv := string["/bin/sh".to_string(), "-c", req.cmd.text()];
+    argv := shell_argv(&req.cmd, "auto");
     proc := spawn(&argv, abs.bytes(), false)?;
     (proc, timeout.min(MAX_EXEC_TIMEOUT_MS).max(1), cap.min(MAX_EXEC_OUTPUT_BYTES))
 }
@@ -1119,7 +1140,7 @@ pub fn exec_cmd(ctx: &ToolContext, req: &ExecRequest) -> ToolError!ProcOutput {
     if req.max_output_bytes != 0 {
         cap = req.max_output_bytes;
     }
-    argv := string["/bin/sh".to_string(), "-c", req.cmd.text()];
+    argv := shell_argv(&req.cmd, "auto");
     run_argv(
         &argv,
         abs.bytes(),

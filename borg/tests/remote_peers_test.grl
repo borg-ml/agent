@@ -440,7 +440,8 @@ impl World {
                         },
                         .Reply(r) => {
                             rt_peers::send_frame(&mut self.host.chans[ci].tunnel, &r);
-                        }
+                        },
+                        .Forward(_) => {}
                     }
                 }
             }
@@ -534,6 +535,9 @@ fn only_ack(actions: rt_peers::InboundPeerAction[], state: &[u8]) -> bool {
                 } else {
                     others += 1;
                 }
+            },
+            .Forward(_) => {
+                others += 1;
             }
         }
     }
@@ -549,7 +553,8 @@ fn wake_hints(events: rt_peers::PeerEvent[], host: &[u8]) -> u64 {
                     n += 1;
                 }
             },
-            .Admit(m) => {}
+            .Admit(m) => {},
+            .Frame(_) => {}
         }
     }
     return n;

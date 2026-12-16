@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.27.4)
 
+- Added native SSH-free remote shell execution over Borg's paired Hybrid PQC peer tunnel:
+  - `borg remote exec <peer> [--cwd DIR] [--shell auto|powershell|pwsh|cmd|sh|bash] [--timeout SECS] [--json] [--] <cmd...>` executes commands directly on paired peer hosts (Linux, macOS, Windows) with streamed stdout/stderr, preserved exit codes, and zero OpenSSH server or `authorized_keys` setup.
+  - Code Mode `borg.exec(cmd, host="<peer>", ...)` and local `remote.exec` async RPC dispatch bidirectionally over live outbound or inbound paired tunnels; `borg up --no-exec` / `--exec` (`[remote] allow_peer_exec`) lets hosts opt out or re-enable live.
+  - Fixed Windows local & remote `exec` shell dispatch in `tool_builtins::shell_argv` to run UTF-8 PowerShell (`powershell.exe` / `pwsh.exe`) or `cmd.exe` natively instead of `/bin/sh`.
+
 ## 0.27.4 (2026-12-16)
 
 - Fixed backgrounded `runtime_exec` actions losing their description (turning into bare `"python"`): `prov_acp` now preserves `action` for tools declaring it (`runtime_exec`/`python`), `rt_daemon` preserves `action` / prior card summary / first meaningful code line across `background_mcp_cell`, `background_running_cell`, and `step_bg_cells`, and `tui_widgets` strips MCP prefixes when rendering code cells.

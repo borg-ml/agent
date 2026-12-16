@@ -461,6 +461,8 @@ pub struct DaemonConfig {
     pub acp_cmd: string,
     // `https://relay` whose `/push/wake` dispatches sealed wakes ("" = the relay URL, if any).
     pub push_url: string,
+    // Whether paired peer hosts may execute commands directly via `borg remote exec` / `borg.exec(host=...)`.
+    pub allow_peer_exec: bool,
     pub no_local_provision: bool,
     pub provider: string,
     pub model: string,
@@ -620,6 +622,7 @@ pub fn default_config() -> DaemonConfig {
         provider_idle_timeout_ms: 300000,
         acp_cmd: "".to_string(),
         push_url: "".to_string(),
+        allow_peer_exec: true,
         no_local_provision: false,
         // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-5 / gpt-6.2-sol / gemini-4-neon).
         provider: "".to_string(),
@@ -1562,6 +1565,49 @@ struct ReapingProc {
     proc: ffi_sys::BorgProc,
     kill_at_ms: u64,
     killed: bool
+}
+
+// A non-blocking remote command running on this host on behalf of an authenticated paired peer.
+struct PeerExecJob {
+    conn_id: u64,
+    peer_host: string,
+    req_id: string,
+    proc: ffi_sys::BorgProc,
+    stdout: u8[],
+    stderr: u8[],
+    out_open: bool,
+    err_open: bool,
+    out_dropped: u64,
+    err_dropped: u64,
+    out_sent: u64,
+    err_sent: u64,
+    cap: u64,
+    started_ms: u64,
+    deadline_ms: u64,
+    exited: bool,
+    exited_at: u64,
+    exit_code: i64,
+    timed_out: bool
+}
+
+// An in-flight `remote.exec` or Code Mode `borg.exec(..., host=...)` waiting on a paired peer.
+struct PendingRemoteExec {
+    req_id: string,
+    peer_host: string,
+    peer_name: string,
+    rpc_peer_id: u64,
+    rpc_req_id: json::Value,
+    cell_token: u64,
+    stdout: u8[],
+    stderr: u8[],
+    done: bool,
+    ok: bool,
+    exit_code: i64,
+    timed_out: bool,
+    duration_ms: u64,
+    error: string,
+    started_ms: u64,
+    deadline_ms: u64
 }
 
 // Non-blocking `agent_mcp.call` (`runtime_exec`/`python`) driven from `Daemon::step()`.
@@ -2548,9 +2594,11 @@ pub struct Daemon {
     warm_acp_deferred: bool,
     warm_acp_pending_cwd: string,
     warm_acp_pending_full: bool,
-    // Non-blocking child process reaper and async `agent_mcp.call` Code Mode cells.
+    // Non-blocking child process reaper, async `agent_mcp.call` cells, and paired-peer remote execs.
     reaping: ReapingProc[],
     mcp_cells: PendingMcpCell[],
+    peer_exec_jobs: PeerExecJob[],
+    remote_execs: PendingRemoteExec[],
     mem_cmds: string[],
     mem_blobs: MemBlob[],
     mem_blobs_bytes: u64,
@@ -2822,7 +2870,7 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "edit_file".to_string(), description: "Replace exact text in a workspace file.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_files".to_string(), description: "List workspace entries.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"recursive\":{\"type\":\"boolean\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "search_files".to_string(), description: "Search file contents with a regular expression.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "exec".to_string(), description: "Run a shell command in the workspace.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "exec".to_string(), description: "Run a shell command in the workspace (or on a paired peer host via `host`).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"shell\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "python".to_string(), description: "Run a Code Mode cell in the persistent Python worker.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "web_search".to_string(), description: "Search the web; returns titles, URLs and snippets.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"},\"include_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"exclude_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"query\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "show_image".to_string(), description: "Display one or more workspace PNG/JPEG/WebP/GIF images in the human's transcript and attach their pixels for you to inspect.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"caption\":{\"type\":\"string\"}},\"required\":[\"paths\"]}".to_string() });
@@ -2975,6 +3023,9 @@ impl Daemon {
         }
         if (cfg.push_url.len() == 0) && (fc.remote.push_url.len() > 0) {
             cfg.push_url = fc.remote.push_url.bytes().text();
+        }
+        if !fc.remote.allow_peer_exec {
+            cfg.allow_peer_exec = false;
         }
         login := prov_login::LoginManager::new(env_of(&cfg), cfg.provider_base.bytes());
         data := cfg.data_dir.bytes().copy();
@@ -3185,6 +3236,8 @@ impl Daemon {
             warm_acp_pending_full: false,
             reaping: ReapingProc[],
             mcp_cells: PendingMcpCell[],
+            peer_exec_jobs: PeerExecJob[],
+            remote_execs: PendingRemoteExec[],
             mem_cmds: string[],
             mem_blobs: MemBlob[],
             mem_blobs_bytes: 0,
@@ -4821,8 +4874,18 @@ impl Daemon {
                 ev.push(net_tunnel::POLLIN);
             }
         }
-        if self.mcp_cells.len() > 0 {
-            timeout = timeout.min(20);
+        for j in &self.peer_exec_jobs {
+            if j.out_open && (j.proc.stdout_fd >= 0) {
+                fds.push(j.proc.stdout_fd.wrap_i32());
+                ev.push(net_tunnel::POLLIN);
+            }
+            if j.err_open && (j.proc.stderr_fd >= 0) {
+                fds.push(j.proc.stderr_fd.wrap_i32());
+                ev.push(net_tunnel::POLLIN);
+            }
+        }
+        if (self.mcp_cells.len() > 0) || (self.peer_exec_jobs.len() > 0) || (self.remote_execs.len() > 0) {
+            timeout = timeout.min(15);
         }
         if self.reaping.len() > 0 {
             timeout = timeout.min(25);
@@ -4920,6 +4983,7 @@ impl Daemon {
         self.step_login();
         self.step_mcp_auth();
         self.step_peers();
+        self.step_peer_execs();
         self.step_lsp();
         self.expire_pairings();
         for i in self.conns.len() {
@@ -12391,6 +12455,31 @@ impl Daemon {
         if name != b"exec" {
             return f"`{name.text()}` cannot be waited for inside a cell";
         }
+        remote_host := jget_str(args, b"host").bytes().trim().text();
+        if remote_host.len() > 0 {
+            cmd := jget_str(args, b"cmd");
+            mut cwd_rel := jget_str(args, b"workdir");
+            if cwd_rel.len() == 0 {
+                cwd_rel = jget_str(args, b"cwd");
+            }
+            shell := jget_str(args, b"shell");
+            explicit := jget_u64(args, b"timeout_ms", 0);
+            mut lim := if explicit > 0 { explicit } else { 120000 };
+            if (room > 0) && (lim > room) {
+                lim = room;
+            }
+            max_out := jget_u64(args, b"max_output_bytes", 2097152);
+            match self.start_remote_exec(remote_host.bytes(), cmd.bytes(), cwd_rel.bytes(), shell.bytes(), lim, max_out, 0, json::Value::Null, token) {
+                rid: string => {},
+                e: DaemonError => { return e.message; }
+            }
+            wait.kind = "remote_exec".to_string();
+            wait.foreground = !backgrounded;
+            wait.deadline_ms = now + lim + 10000;
+            wait.limit_note = f"timeout_ms {lim}";
+            self.sessions[si].cell_waits.push(wait);
+            return "".to_string();
+        }
         ctx := match self.tool_context(si) {
             c: tool_builtins::ToolContext => c,
             e: tool_builtins::ToolError => {
@@ -12539,6 +12628,33 @@ impl Daemon {
             }
             return Some(jobj(ms));
         }
+        if self.sessions[si].cell_waits[wi].kind == "remote_exec" {
+            re := self.take_finished_remote_exec(token) ?? return None;
+            self.sessions[si].cell_waits.remove(wi);
+            if !re.ok {
+                return Some(jobj(json::Member[
+                    jm("ok", jbool(false)),
+                    jm("host", jstr(re.peer_name.bytes())),
+                    jm("host_id", jstr(re.peer_host.bytes())),
+                    jm("exit_code", json::Value::Int(re.exit_code)),
+                    jm("timed_out", jbool(re.timed_out)),
+                    jm("duration_ms", jint(re.duration_ms)),
+                    jm("stdout", jstr(&re.stdout)),
+                    jm("stderr", jstr(&re.stderr)),
+                    jm("error", jstr(re.error.bytes()))
+                ]));
+            }
+            return Some(jobj(json::Member[
+                jm("ok", jbool(true)),
+                jm("host", jstr(re.peer_name.bytes())),
+                jm("host_id", jstr(re.peer_host.bytes())),
+                jm("exit_code", json::Value::Int(re.exit_code)),
+                jm("timed_out", jbool(re.timed_out)),
+                jm("duration_ms", jint(re.duration_ms)),
+                jm("stdout", jstr(&re.stdout)),
+                jm("stderr", jstr(&re.stderr))
+            ]));
+        }
         finished := Daemon::poll_shell(&mut self.sessions[si].cell_waits[wi].shell[0], &mut self.reaping);
         if !finished && (now < self.sessions[si].cell_waits[wi].deadline_ms) {
             return None;
@@ -12606,6 +12722,9 @@ impl Daemon {
                     continue;
                 }
                 mut wt := self.sessions[si].cell_waits.remove(k);
+                if wt.kind == "remote_exec" {
+                    self.drop_remote_exec_cell(wt.token);
+                }
                 while wt.shell.len() > 0 {
                     sh := wt.shell.remove(0);
                     if !sh.done {
@@ -18178,20 +18297,24 @@ impl Daemon {
             }
         };
         method := jget_str(&v, b"method");
-        if method != "agent_mcp.call" {
-            return false;
-        }
         params := match v.get("params") {
             Some(x) => prov_types::json_clone(x),
             None => jobj(json::Member[])
         };
-        name := jget_str(&params, b"name");
-        if (name != "python") && (name != tool_codemode::RUNTIME_EXEC_TOOL) {
-            return false;
-        }
         mut id := json::Value::Null;
         if let Some(x) = v.get("id") {
             id = prov_types::json_clone(x);
+        }
+        if method == "remote.exec" {
+            self.start_remote_exec_rpc(i, id, &params);
+            return true;
+        }
+        if method != "agent_mcp.call" {
+            return false;
+        }
+        name := jget_str(&params, b"name");
+        if (name != "python") && (name != tool_codemode::RUNTIME_EXEC_TOOL) {
+            return false;
         }
         self.start_mcp_runtime_exec(i, id, &params);
         true
@@ -18682,7 +18805,10 @@ impl Daemon {
                         self.peers[0].set_local_instances(local);
                     }
                 },
-                .OfflineWakeNeeded(host) => {}
+                .OfflineWakeNeeded(host) => {},
+                .Frame(fe) => {
+                    self.on_forwarded_peer_frame(0, fe.host_id.bytes(), &fe.frame);
+                }
             }
         }
     }
@@ -18707,6 +18833,10 @@ impl Daemon {
                 .Reply(r) => {
                     wire := rt_peers::wrap_frame(&r) ?? continue;
                     self.send(i, .InvokeExtension, wire);
+                },
+                .Forward(f) => {
+                    cid := self.conns[i].id;
+                    self.on_forwarded_peer_frame(cid, &host, &f);
                 }
             }
         }
@@ -18820,6 +18950,491 @@ impl Daemon {
         }
     }
 
+
+    // ---- native peer shell execution (`borg remote exec` / `borg.exec(..., host=...)`) ----------
+
+    fn send_peer_frame_to(&mut self, conn_id: u64, peer_host: &[u8], f: &rt_peers::PeerFrame) -> bool {
+        if conn_id != 0 {
+            for k in self.conns.len() {
+                if (self.conns[k].id == conn_id) && !self.conns[k].closed && self.conns[k].has_tunnel {
+                    wire := rt_peers::wrap_frame(f) ?? return false;
+                    self.send(k, .InvokeExtension, wire);
+                    self.flush_peer(k);
+                    return true;
+                }
+            }
+        }
+        if (self.peers.len() > 0) && self.peers[0].send_peer_frame(peer_host, f) {
+            return true;
+        }
+        for k in self.conns.len() {
+            if !self.conns[k].closed && self.conns[k].has_tunnel && (self.conns[k].device_id.len() == 16) {
+                if net_tunnel::hex(&self.conns[k].device_id) == peer_host {
+                    wire := rt_peers::wrap_frame(f) ?? return false;
+                    self.send(k, .InvokeExtension, wire);
+                    self.flush_peer(k);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn device_name_for(&self, dev_id: &[u8]) -> string {
+        for d in &self.devices {
+            if d.device_id == dev_id {
+                return d.name.bytes().text();
+            }
+        }
+        "".to_string()
+    }
+
+    // Resolves a peer name or host_id prefix across outbound enrolled links and live inbound paired tunnels.
+    // Returns `(host_id_hex, display_name, inbound_conn_id)` where `inbound_conn_id == 0` uses outbound `peers[0]`.
+    fn resolve_live_peer(&self, spec: &[u8]) -> DaemonError!(string, string, u64) {
+        mut q := spec.trim().text();
+        if q.starts_with("host:") {
+            stripped := q.bytes()[5..].trim().text();
+            q = stripped;
+        }
+        if q.len() == 0 {
+            return derr(b"remote.exec needs a peer name or host id");
+        }
+        q_low := q.to_lower();
+        mut known_offline := "".to_string();
+        if self.peers.len() > 0 {
+            if let Some(hid) = self.peers[0].resolve_peer_host(q.bytes()) {
+                dname := self.peers[0].peer_display_name(hid.bytes());
+                if self.peers[0].is_peer_online(hid.bytes()) {
+                    return (hid, dname, 0);
+                }
+                known_offline = dname;
+            }
+        }
+        // Fallback: live inbound paired peer tunnel (`conns`).
+        mut hit_hid := "".to_string();
+        mut hit_name := "".to_string();
+        mut hit_cid: u64 = 0;
+        mut hits: u64 = 0;
+        for c in &self.conns {
+            if c.closed || !c.has_tunnel || (c.device_id.len() != 16) {
+                continue;
+            }
+            hid := net_tunnel::hex(&c.device_id).text();
+            dname := self.device_name_for(&c.device_id);
+            hid_l := hid.to_lower();
+            dn_l := dname.to_lower();
+            if (hid_l == q_low) || ((dn_l.len() > 0) && (dn_l == q_low)) {
+                label := if dname.len() > 0 { dname } else { hid.bytes().text() };
+                return (hid, label, c.id);
+            }
+            if ((hid_l.len() >= q_low.len()) && (hid_l[..q_low.len()] == q_low)) || ((dn_l.len() >= q_low.len()) && (dn_l[..q_low.len()] == q_low)) {
+                hit_hid = hid;
+                hit_name = if dname.len() > 0 { dname } else { hit_hid.bytes().text() };
+                hit_cid = c.id;
+                hits += 1;
+            }
+        }
+        if hits == 1 {
+            return (hit_hid, hit_name, hit_cid);
+        }
+        if known_offline.len() > 0 {
+            return derr(f"peer `{known_offline}` is offline (check `borg remote status`)".bytes());
+        }
+        derr(f"unknown or offline peer `{q}` (see `borg remote peers`)".bytes())
+    }
+
+    fn on_forwarded_peer_frame(&mut self, conn_id: u64, peer_host: &[u8], f: &rt_peers::PeerFrame) {
+        if f.kind == rt_peers::PEER_KIND_EXEC_REQ {
+            self.handle_peer_exec_req(conn_id, peer_host, &f.payload);
+        } else if f.kind == rt_peers::PEER_KIND_EXEC_CHUNK {
+            self.handle_peer_exec_chunk(peer_host, &f.payload);
+        } else if f.kind == rt_peers::PEER_KIND_EXEC_RES {
+            self.handle_peer_exec_res(peer_host, &f.payload);
+        }
+    }
+
+    fn send_exec_res_frame(&mut self, conn_id: u64, peer_host: &[u8], req_id: &[u8], ok: bool, exit_code: i64, timed_out: bool, duration_ms: u64, out_dropped: u64, err_dropped: u64, err: &[u8]) {
+        doc := jobj(json::Member[
+            jm("req_id", jstr(req_id)),
+            jm("ok", jbool(ok)),
+            jm("exit_code", json::Value::Int(exit_code)),
+            jm("timed_out", jbool(timed_out)),
+            jm("duration_ms", jint(duration_ms)),
+            jm("stdout_dropped", jint(out_dropped)),
+            jm("stderr_dropped", jint(err_dropped)),
+            jm("error", jstr(err))
+        ]);
+        payload := json::to_text(&doc).bytes().copy();
+        frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_EXEC_RES, payload };
+        self.send_peer_frame_to(conn_id, peer_host, &frame);
+    }
+
+    fn handle_peer_exec_req(&mut self, conn_id: u64, peer_host: &[u8], payload: &[u8]) {
+        v := match json::parse(payload) {
+            x: json::Value => x,
+            e: json::Error => { return; }
+        };
+        req_id := jget_str(&v, b"req_id");
+        if req_id.len() == 0 {
+            return;
+        }
+        if !self.cfg.allow_peer_exec {
+            self.send_exec_res_frame(conn_id, peer_host, req_id.bytes(), false, -1, false, 0, 0, 0, b"remote shell execution is disabled on this host (enable with `borg up --exec`)");
+            return;
+        }
+        cmd := jget_str(&v, b"cmd");
+        if cmd.len() == 0 {
+            self.send_exec_res_frame(conn_id, peer_host, req_id.bytes(), false, -1, false, 0, 0, 0, b"cmd must not be empty");
+            return;
+        }
+        mut cwd := jget_str(&v, b"cwd").bytes().trim().text();
+        if cwd.len() == 0 {
+            cwd = self.cfg.workspace.bytes().text();
+        }
+        mut shell := jget_str(&v, b"shell").bytes().trim().text();
+        if shell.len() == 0 {
+            shell = "auto".to_string();
+        }
+        mut timeout_ms := jget_u64(&v, b"timeout_ms", 120000);
+        if timeout_ms == 0 {
+            timeout_ms = 120000;
+        }
+        if timeout_ms > tool_builtins::MAX_EXEC_TIMEOUT_MS {
+            timeout_ms = tool_builtins::MAX_EXEC_TIMEOUT_MS;
+        }
+        mut cap := jget_u64(&v, b"max_output_bytes", 2097152);
+        if cap == 0 {
+            cap = 2097152;
+        }
+        if cap > 8388608 {
+            cap = 8388608;
+        }
+        argv := tool_builtins::shell_argv(&cmd, &shell);
+        proc := match tool_builtins::spawn(&argv, cwd.bytes(), false) {
+            p: ffi_sys::BorgProc => p,
+            e: tool_builtins::ToolError => {
+                self.send_exec_res_frame(conn_id, peer_host, req_id.bytes(), false, -1, false, 0, 0, 0, e.show().bytes());
+                return;
+            }
+        };
+        now := mono_ms();
+        self.peer_exec_jobs.push(PeerExecJob {
+            conn_id,
+            peer_host: peer_host.text(),
+            req_id,
+            proc,
+            stdout: u8[],
+            stderr: u8[],
+            out_open: true,
+            err_open: true,
+            out_dropped: 0,
+            err_dropped: 0,
+            out_sent: 0,
+            err_sent: 0,
+            cap,
+            started_ms: now,
+            deadline_ms: now + timeout_ms,
+            exited: false,
+            exited_at: 0,
+            exit_code: -1,
+            timed_out: false
+        });
+    }
+
+    fn flush_peer_exec_stream(&mut self, conn_id: u64, peer_host: &[u8], req_id: &[u8], stream: &[u8], buf: &mut u8[]) -> u64 {
+        mut sent: u64 = 0;
+        while buf.len() > 0 {
+            n := if buf.len() > 8192 { 8192 } else { buf.len() };
+            mut slice := u8[];
+            slice.append(&buf[0..n]);
+            if n == buf.len() {
+                buf.clear();
+            } else {
+                rem := buf[n..buf.len()].copy();
+                buf.clear();
+                buf.append(&rem);
+            }
+            b64 := net_http::base64_encode(&slice);
+            doc := jobj(json::Member[
+                jm("req_id", jstr(req_id)),
+                jm("stream", jstr(stream)),
+                jm("data_b64", jstr(&b64))
+            ]);
+            frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_EXEC_CHUNK, payload: json::to_text(&doc).bytes().copy() };
+            self.send_peer_frame_to(conn_id, peer_host, &frame);
+            sent += slice.len();
+        }
+        sent
+    }
+
+    fn drain_peer_exec_job(job: &mut PeerExecJob) {
+        if job.out_open {
+            rem := if job.cap > job.out_sent { job.cap - job.out_sent } else { 0 };
+            job.out_open = tool_builtins::drain_fd(job.proc.stdout_fd, &mut job.stdout, rem, &mut job.out_dropped);
+        }
+        if job.err_open {
+            rem := if job.cap > job.err_sent { job.cap - job.err_sent } else { 0 };
+            job.err_open = tool_builtins::drain_fd(job.proc.stderr_fd, &mut job.stderr, rem, &mut job.err_dropped);
+        }
+    }
+
+    fn step_peer_execs(&mut self) {
+        now := mono_ms();
+        // 1. Advance commands running locally for remote peers.
+        mut k: u64 = 0;
+        while k < self.peer_exec_jobs.len() {
+            Daemon::drain_peer_exec_job(&mut self.peer_exec_jobs[k]);
+            if self.peer_exec_jobs[k].stdout.len() > 0 {
+                cid := self.peer_exec_jobs[k].conn_id;
+                ph := self.peer_exec_jobs[k].peer_host.bytes().copy();
+                rid := self.peer_exec_jobs[k].req_id.bytes().copy();
+                mut tmp := self.peer_exec_jobs[k].stdout.copy();
+                self.peer_exec_jobs[k].stdout.clear();
+                sent := self.flush_peer_exec_stream(cid, &ph, &rid, b"stdout", &mut tmp);
+                self.peer_exec_jobs[k].out_sent += sent;
+            }
+            if self.peer_exec_jobs[k].stderr.len() > 0 {
+                cid := self.peer_exec_jobs[k].conn_id;
+                ph := self.peer_exec_jobs[k].peer_host.bytes().copy();
+                rid := self.peer_exec_jobs[k].req_id.bytes().copy();
+                mut tmp := self.peer_exec_jobs[k].stderr.copy();
+                self.peer_exec_jobs[k].stderr.clear();
+                sent := self.flush_peer_exec_stream(cid, &ph, &rid, b"stderr", &mut tmp);
+                self.peer_exec_jobs[k].err_sent += sent;
+            }
+            if !self.peer_exec_jobs[k].exited {
+                (done, code, _) := tool_builtins::try_wait(&self.peer_exec_jobs[k].proc);
+                if done {
+                    self.peer_exec_jobs[k].exited = true;
+                    self.peer_exec_jobs[k].exited_at = now;
+                    self.peer_exec_jobs[k].exit_code = code;
+                }
+            }
+            mut finish := (self.peer_exec_jobs[k].exited && !self.peer_exec_jobs[k].out_open && !self.peer_exec_jobs[k].err_open) || (self.peer_exec_jobs[k].exited && (now >= self.peer_exec_jobs[k].exited_at + 250));
+            if !self.peer_exec_jobs[k].exited && (now >= self.peer_exec_jobs[k].deadline_ms) {
+                self.peer_exec_jobs[k].timed_out = true;
+                self.peer_exec_jobs[k].exited = true;
+                self.peer_exec_jobs[k].exit_code = -1;
+                finish = true;
+            }
+            if !finish {
+                k += 1;
+                continue;
+            }
+            mut job := self.peer_exec_jobs.remove(k);
+            if job.out_open {
+                rem := if job.cap > job.out_sent { job.cap - job.out_sent } else { 0 };
+                tool_builtins::drain_fd(job.proc.stdout_fd, &mut job.stdout, rem, &mut job.out_dropped);
+            }
+            if job.err_open {
+                rem := if job.cap > job.err_sent { job.cap - job.err_sent } else { 0 };
+                tool_builtins::drain_fd(job.proc.stderr_fd, &mut job.stderr, rem, &mut job.err_dropped);
+            }
+            if job.stdout.len() > 0 {
+                self.flush_peer_exec_stream(job.conn_id, job.peer_host.bytes(), job.req_id.bytes(), b"stdout", &mut job.stdout);
+            }
+            if job.stderr.len() > 0 {
+                self.flush_peer_exec_stream(job.conn_id, job.peer_host.bytes(), job.req_id.bytes(), b"stderr", &mut job.stderr);
+            }
+            tool_builtins::close_fd(job.proc.stdout_fd);
+            tool_builtins::close_fd(job.proc.stderr_fd);
+            if job.timed_out {
+                Daemon::reap_proc_into(&mut self.reaping, &job.proc, tool_builtins::TERM_GRACE_MS);
+            } else if tool_builtins::group_alive(job.proc.pgid) {
+                tool_builtins::signal_group(&job.proc, 9);
+            }
+            dur := if now >= job.started_ms { now - job.started_ms } else { 0 };
+            self.send_exec_res_frame(job.conn_id, job.peer_host.bytes(), job.req_id.bytes(), true, job.exit_code, job.timed_out, dur, job.out_dropped, job.err_dropped, b"");
+        }
+
+        // 2. Advance pending outbound `remote.exec` calls (timeouts + RPC replies).
+        k = 0;
+        while k < self.remote_execs.len() {
+            if !self.remote_execs[k].done && (now >= self.remote_execs[k].deadline_ms) {
+                self.remote_execs[k].done = true;
+                self.remote_execs[k].ok = false;
+                self.remote_execs[k].timed_out = true;
+                self.remote_execs[k].duration_ms = if now >= self.remote_execs[k].started_ms { now - self.remote_execs[k].started_ms } else { 0 };
+                self.remote_execs[k].error = f"remote exec on `{self.remote_execs[k].peer_name}` timed out waiting for reply";
+            }
+            if self.remote_execs[k].rpc_peer_id != 0 {
+                if !self.peer_alive(self.remote_execs[k].rpc_peer_id) {
+                    self.remote_execs.remove(k);
+                    continue;
+                }
+                if self.remote_execs[k].done {
+                    re := self.remote_execs.remove(k);
+                    if re.ok {
+                        res := jobj(json::Member[
+                            jm("ok", jbool(true)),
+                            jm("peer", jstr(re.peer_name.bytes())),
+                            jm("host_id", jstr(re.peer_host.bytes())),
+                            jm("exit_code", json::Value::Int(re.exit_code)),
+                            jm("timed_out", jbool(re.timed_out)),
+                            jm("duration_ms", jint(re.duration_ms)),
+                            jm("stdout", jstr(&re.stdout)),
+                            jm("stderr", jstr(&re.stderr))
+                        ]);
+                        reply := json::to_text(&jobj(json::Member[jm("id", re.rpc_req_id), jm("result", res)]));
+                        self.send_json_line_to_peer(re.rpc_peer_id, reply.bytes());
+                    } else {
+                        reply := json::to_text(&jobj(json::Member[jm("id", re.rpc_req_id), jm("error", jstr(re.error.bytes()))]));
+                        self.send_json_line_to_peer(re.rpc_peer_id, reply.bytes());
+                    }
+                    continue;
+                }
+            }
+            k += 1;
+        }
+    }
+
+    fn handle_peer_exec_chunk(&mut self, peer_host: &[u8], payload: &[u8]) {
+        v := match json::parse(payload) {
+            x: json::Value => x,
+            e: json::Error => { return; }
+        };
+        req_id := jget_str(&v, b"req_id");
+        stream := jget_str(&v, b"stream");
+        b64 := jget_str(&v, b"data_b64");
+        raw := net_http::base64_decode(b64.bytes()) ?? return;
+        for k in self.remote_execs.len() {
+            if (self.remote_execs[k].req_id == req_id) && (self.remote_execs[k].peer_host.bytes() == peer_host) && !self.remote_execs[k].done {
+                if stream == "stderr" {
+                    if self.remote_execs[k].stderr.len() < 8388608 {
+                        self.remote_execs[k].stderr.append(&raw);
+                    }
+                } else {
+                    if self.remote_execs[k].stdout.len() < 8388608 {
+                        self.remote_execs[k].stdout.append(&raw);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    fn handle_peer_exec_res(&mut self, peer_host: &[u8], payload: &[u8]) {
+        v := match json::parse(payload) {
+            x: json::Value => x,
+            e: json::Error => { return; }
+        };
+        req_id := jget_str(&v, b"req_id");
+        ok := jget_bool(&v, b"ok");
+        exit_code := match v.get("exit_code") {
+            Some(x) => x.as_i64() ?? -1,
+            None => -1
+        };
+        timed_out := jget_bool(&v, b"timed_out");
+        dur := jget_u64(&v, b"duration_ms", 0);
+        err := jget_str(&v, b"error");
+        for k in self.remote_execs.len() {
+            if (self.remote_execs[k].req_id == req_id) && (self.remote_execs[k].peer_host.bytes() == peer_host) && !self.remote_execs[k].done {
+                self.remote_execs[k].done = true;
+                self.remote_execs[k].ok = ok;
+                self.remote_execs[k].exit_code = exit_code;
+                self.remote_execs[k].timed_out = timed_out;
+                self.remote_execs[k].duration_ms = dur;
+                self.remote_execs[k].error = err;
+                return;
+            }
+        }
+    }
+
+    fn take_finished_remote_exec(&mut self, cell_token: u64) -> PendingRemoteExec? {
+        for k in self.remote_execs.len() {
+            if (self.remote_execs[k].cell_token == cell_token) && self.remote_execs[k].done {
+                return Some(self.remote_execs.remove(k));
+            }
+        }
+        None
+    }
+
+    fn drop_remote_exec_cell(&mut self, cell_token: u64) {
+        mut k: u64 = 0;
+        while k < self.remote_execs.len() {
+            if self.remote_execs[k].cell_token == cell_token {
+                self.remote_execs.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    fn start_remote_exec(&mut self, spec: &[u8], cmd: &[u8], cwd: &[u8], shell: &[u8], timeout_ms: u64, max_output_bytes: u64, rpc_peer_id: u64, rpc_req_id: json::Value, cell_token: u64) -> DaemonError!string {
+        if cmd.len() == 0 {
+            return derr(b"remote.exec needs a non-empty cmd");
+        }
+        (peer_host, peer_name, inbound_cid) := self.resolve_live_peer(spec)?;
+        mut lim := if timeout_ms > 0 { timeout_ms } else { 120000 };
+        if lim > tool_builtins::MAX_EXEC_TIMEOUT_MS {
+            lim = tool_builtins::MAX_EXEC_TIMEOUT_MS;
+        }
+        mut cap := if max_output_bytes > 0 { max_output_bytes } else { 2097152 };
+        if cap > 8388608 {
+            cap = 8388608;
+        }
+        req_id := uuid_text(&new_uuid());
+        doc := jobj(json::Member[
+            jm("req_id", jstr(req_id.bytes())),
+            jm("cmd", jstr(cmd)),
+            jm("cwd", jstr(cwd)),
+            jm("shell", jstr(if shell.len() > 0 { shell } else { b"auto" })),
+            jm("timeout_ms", jint(lim)),
+            jm("max_output_bytes", jint(cap))
+        ]);
+        frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_EXEC_REQ, payload: json::to_text(&doc).bytes().copy() };
+        if !self.send_peer_frame_to(inbound_cid, peer_host.bytes(), &frame) {
+            return derr(f"could not send command to peer `{peer_name}` (link went offline)".bytes());
+        }
+        now := mono_ms();
+        self.remote_execs.push(PendingRemoteExec {
+            req_id: req_id.bytes().text(),
+            peer_host,
+            peer_name,
+            rpc_peer_id,
+            rpc_req_id,
+            cell_token,
+            stdout: u8[],
+            stderr: u8[],
+            done: false,
+            ok: false,
+            exit_code: -1,
+            timed_out: false,
+            duration_ms: 0,
+            error: "".to_string(),
+            started_ms: now,
+            deadline_ms: now + lim + 10000
+        });
+        req_id
+    }
+
+    fn start_remote_exec_rpc(&mut self, i: u64, req_id: json::Value, params: &json::Value) {
+        mut peer := jget_str(params, b"peer").bytes().trim().text();
+        if peer.len() == 0 {
+            peer = jget_str(params, b"host").bytes().trim().text();
+        }
+        if peer.len() == 0 {
+            peer = jget_str(params, b"target").bytes().trim().text();
+        }
+        cmd := jget_str(params, b"cmd");
+        mut cwd := jget_str(params, b"cwd");
+        if cwd.len() == 0 {
+            cwd = jget_str(params, b"workdir");
+        }
+        shell := jget_str(params, b"shell");
+        timeout_ms := jget_u64(params, b"timeout_ms", 120000);
+        max_out := jget_u64(params, b"max_output_bytes", 2097152);
+        pid := self.conns[i].id;
+        match self.start_remote_exec(peer.bytes(), cmd.bytes(), cwd.bytes(), shell.bytes(), timeout_ms, max_out, pid, prov_types::json_clone(&req_id), 0) {
+            rid: string => {},
+            e: DaemonError => {
+                reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("error", jstr(e.message.bytes()))]));
+                self.send_json_line_to_peer(pid, reply.bytes());
+            }
+        }
+    }
+
     fn remote_status_with(&self, ep: &net_endpoints::DetectedEndpoints) -> json::Value {
         mut peers := json::Value::Array(json::Value[]);
         mut online: u64 = 0;
@@ -18886,6 +19501,7 @@ impl Daemon {
             jm("paired_devices", jint(self.devices.len())),
             jm("keep_awake", jstr(Daemon::keep_awake_label(self.settings.prefs.keep_awake).bytes())),
             jm("keep_awake_active", jbool(self.keep_awake_active())),
+            jm("allow_peer_exec", jbool(self.cfg.allow_peer_exec)),
             jm("peers", peers)
         ])
     }
@@ -18908,6 +19524,7 @@ impl Daemon {
         has_relay := params.get("relay_url").is_some();
         has_ca := params.get("relay_ca").is_some();
         has_push := params.get("push_url").is_some();
+        has_allow_exec := params.get("allow_peer_exec").is_some();
         persist := match params.get("persist") {
             Some(v) => v.as_bool() ?? true,
             None => true
@@ -18972,6 +19589,9 @@ impl Daemon {
         if has_push {
             self.cfg.push_url = want_push.bytes().text();
         }
+        if has_allow_exec {
+            self.cfg.allow_peer_exec = jget_bool(params, b"allow_peer_exec");
+        }
         if disable || has_relay || has_ca {
             if want_relay.len() == 0 {
                 self.close_relay_full();
@@ -19002,6 +19622,9 @@ impl Daemon {
             }
             if self.cfg.push_url.len() > 0 {
                 entries.push(borg_config::TomlEntry { key: "push_url".to_string(), value: borg_config::Toml::Str(self.cfg.push_url.bytes().text()) });
+            }
+            if !self.cfg.allow_peer_exec {
+                entries.push(borg_config::TomlEntry { key: "allow_peer_exec".to_string(), value: borg_config::Toml::Bool(false) });
             }
             if entries.len() == 0 {
                 self.edit_user_config(&string["remote".to_string()], None)?;
@@ -21683,6 +22306,12 @@ impl Daemon {
     // releases the store and the lock. Idempotent.
     pub fn shutdown(&mut self) {
         self.stopping = true;
+        while self.peer_exec_jobs.len() > 0 {
+            job := self.peer_exec_jobs.remove(0);
+            tool_builtins::terminate(&job.proc, 200);
+            tool_builtins::close_fd(job.proc.stdout_fd);
+            tool_builtins::close_fd(job.proc.stderr_fd);
+        }
         for si in self.sessions.len() {
             while self.sessions[si].acp.len() > 0 {
                 mut proc := self.sessions[si].acp.remove(0);

@@ -625,6 +625,46 @@ fn rpc(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64, method: &str, params: &s
     rpc_read(r, d, id)
 }
 
+
+fn rpc_two(r: &mut Rpc, d1: &mut rt_daemon::Daemon, d2: &mut rt_daemon::Daemon, id: u64, method: &str, params: &str) -> json::Value {
+    line := f"{{\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}\n";
+    unsafe {
+        ffi_sys::borg_tty_write_all(r.fd, line.bytes());
+    }
+    deadline := now() + 20000;
+    mut chunk := u8[0; 65536];
+    while now() < deadline {
+        d1.step(5);
+        d2.step(5);
+        s := net_tunnel::TcpStream { fd: r.fd.wrap_i32() };
+        rd := s.read(&mut chunk);
+        if rd.st == .Ok {
+            r.buf.append(&chunk[..rd.n]);
+        }
+        loop {
+            mut nl: u64 = 0;
+            mut found := false;
+            for k, b in &r.buf {
+                if b == 10 {
+                    nl = k;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                break;
+            }
+            one := r.buf[..nl].copy();
+            r.buf = r.buf[nl + 1..].copy();
+            v := prov_types::parse_json(&one) ?? continue;
+            if rt_daemon::jget_u64(&v, b"id", 0) == id {
+                return v;
+            }
+        }
+    }
+    json::Value::Null
+}
+
 fn rpc_read(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64) -> json::Value {
     deadline := now() + 10000;
     mut chunk := u8[0; 65536];
@@ -1102,6 +1142,40 @@ fn test_peers(t: &mut Tally, mock: &str) {
         saw_spawned = contains(instances_of(&mut d, di).bytes(), b"run remote check on host-c");
     }
     check(t, saw_spawned, "peers: newly spawned remote session is immediately pushed to caller's list_instances");
+    // Native SSH-free peer exec over the live zero-CA PQC-TLS tunnel (no SSH server required).
+    ex1 := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 30, "remote.exec", "{\"peer\":\"host-c\",\"cmd\":\"printf hello-stdout; printf hello-stderr >&2\"}"), b"result");
+    check(t, rt_daemon::jget_bool(&ex1, b"ok") && (text_at(&ex1, b"stdout") == "hello-stdout") && (text_at(&ex1, b"stderr") == "hello-stderr") && (rt_daemon::jget_u64(&ex1, b"exit_code", 99) == 0), f"remote.exec: stdout/stderr/exit_code over PQC tunnel ({json::to_text(&ex1)})");
+
+    // Non-zero exit code + explicit cwd outside caller workspace.
+    ex2 := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 31, "remote.exec", &f"{{\"peer\":\"host-c\",\"cwd\":\"{root_c}/ws\",\"cmd\":\"pwd && exit 42\"}}"), b"result");
+    ex2_code := match ex2.get("exit_code") { Some(x) => x.as_i64() ?? -1, None => -1 };
+    check(t, rt_daemon::jget_bool(&ex2, b"ok") && (ex2_code == 42) && contains(text_at(&ex2, b"stdout").bytes(), f"{root_c}/ws".bytes()), f"remote.exec: preserves non-zero exit code and cwd ({json::to_text(&ex2)})");
+
+    // Chunked output > 24 KiB across multiple PEER_KIND_EXEC_CHUNK frames (16 KiB frame cap).
+    ex3 := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 32, "remote.exec", "{\"peer\":\"host-c\",\"cmd\":\"python3 -c 'print(\\\"X\\\" * 28000, end=\\\"\\\")'\"}"), b"result");
+    ex3_out := text_at(&ex3, b"stdout");
+    check(t, rt_daemon::jget_bool(&ex3, b"ok") && (ex3_out.len() == 28000), f"remote.exec: streams >16 KiB chunked output intact (len={ex3_out.len()})");
+
+    // Bidirectional reverse exec: host C executes on host D over the already-open inbound tunnel.
+    d_host_hex := net_tunnel::hex(&d.keys.host_id).text();
+    mut rc_rev := rpc_open(&f"{root_c}/run/borgd.sock");
+    ex_rev := sub(&rpc_two(&mut rc_rev, &mut c, &mut d, 40, "remote.exec", &f"{{\"peer\":\"{d_host_hex}\",\"cmd\":\"printf reverse-ok\"}}"), b"result");
+    check(t, rt_daemon::jget_bool(&ex_rev, b"ok") && (text_at(&ex_rev, b"stdout") == "reverse-ok"), f"remote.exec: works bidirectionally over inbound paired tunnel ({json::to_text(&ex_rev)})");
+
+    // Opt-out via remote.configure allow_peer_exec=false refuses remote.exec cleanly.
+    dis_res := sub(&rpc(&mut rc_rev, &mut c, 41, "remote.configure", "{\"allow_peer_exec\":false,\"persist\":true}"), b"result");
+    check(t, !rt_daemon::jget_bool(&dis_res, b"allow_peer_exec"), "remote.configure: allow_peer_exec=false updates status");
+    ex_denied := rpc_two(&mut rd_rpc, &mut d, &mut c, 33, "remote.exec", "{\"peer\":\"host-c\",\"cmd\":\"echo nope\"}");
+    check(t, contains(text_at(&ex_denied, b"error").bytes(), b"disabled"), f"remote.exec: rejected when allow_peer_exec=false ({json::to_text(&ex_denied)})");
+    en_res := sub(&rpc(&mut rc_rev, &mut c, 42, "remote.configure", "{\"allow_peer_exec\":true,\"persist\":true}"), b"result");
+    check(t, rt_daemon::jget_bool(&en_res, b"allow_peer_exec"), "remote.configure: allow_peer_exec=true re-enables peer exec");
+    rpc_close(&rc_rev);
+
+    // Code Mode `borg.exec(..., host="host-c")` routes transparently over the PQC peer tunnel.
+    d_sid_txt := rt_daemon::uuid_text(&draw);
+    cm_res := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 34, "agent_mcp.call", &f"{{\"session_id\":\"{d_sid_txt}\",\"name\":\"runtime_exec\",\"arguments\":{{\"action\":\"remote exec\",\"code\":\"r = borg.exec('printf codemode-peer-ok', host='host-c'); print(r['stdout'], r['exit_code'], r['host'])\"}}}}"), b"result");
+    cm_content := text_at(&cm_res, b"content");
+    check(t, !rt_daemon::jget_bool(&cm_res, b"is_error") && contains(cm_content.bytes(), b"codemode-peer-ok 0 host-c"), f"Code Mode borg.exec(host=...): executes on paired peer ({cm_content})");
     rpc_close(&rd_rpc);
     mut rc_off := rpc_open(&f"{root_c}/run/borgd.sock");
     off_res := sub(&rpc(&mut rc_off, &mut c, 3, "remote.configure", "{\"enabled\":false,\"persist\":true}"), b"result");

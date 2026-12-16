@@ -92,6 +92,7 @@ class _Calls:
         return self.call("borg_tool", {"name": name, "arguments": _tool_arguments(arguments, fields)})
 
     def exec(self, command=None, **kwargs):
+        """Run a shell command locally, or on a paired peer via `host="BigBorgus"` (optional `shell`, `cwd`, `timeout_ms`)."""
         return self.tool("exec", _exec_arguments(command, kwargs))
 
     sh = exec

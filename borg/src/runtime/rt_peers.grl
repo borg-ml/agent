@@ -40,6 +40,11 @@ const PEER_KIND_HELLO: u8 = 32;
 pub const PEER_KIND_MESSAGE: u8 = 33;
 pub const PEER_KIND_ACK: u8 = 34;
 pub const PEER_KIND_DIRECTORY: u8 = 35;
+pub const PEER_KIND_EXEC_REQ: u8 = 36;
+pub const PEER_KIND_EXEC_RES: u8 = 37;
+pub const PEER_KIND_EXEC_CHUNK: u8 = 38;
+pub const PEER_KIND_TRANSFER_REQ: u8 = 39;
+pub const PEER_KIND_TRANSFER_RES: u8 = 40;
 const PEER_EXTENSION_ID: string = "borg.peer";
 const PEER_ROLE: string = "peer";
 const PEER_PROTO: u64 = 1;
@@ -117,7 +122,8 @@ pub struct RemoteConfig {
     pub relay_url: string,
     pub relay_ca: string,
     pub listen: string,
-    pub push_url: string
+    pub push_url: string,
+    pub allow_peer_exec: bool
 }
 
 fn toml_text(table: &borg_config::Toml, key: &str) -> string {
@@ -131,14 +137,23 @@ fn toml_text(table: &borg_config::Toml, key: &str) -> string {
     "".to_string()
 }
 
-// The `[remote]` table of agent.toml (absent keys are empty).
+fn toml_bool(table: &borg_config::Toml, key: &str, default_val: bool) -> bool {
+    v := table.get(key) ?? return default_val;
+    match v {
+        .Bool(b) => b,
+        _ => default_val
+    }
+}
+
+// The `[remote]` table of agent.toml (absent keys are empty; allow_peer_exec defaults to true).
 pub fn parse_remote_toml(doc: &borg_config::Toml) -> RemoteConfig {
-    mut cfg := RemoteConfig { relay_url: "".to_string(), relay_ca: "".to_string(), listen: "".to_string(), push_url: "".to_string() };
+    mut cfg := RemoteConfig { relay_url: "".to_string(), relay_ca: "".to_string(), listen: "".to_string(), push_url: "".to_string(), allow_peer_exec: true };
     remote := doc.get("remote") ?? return cfg;
     cfg.relay_url = toml_text(remote, "relay_url");
     cfg.relay_ca = toml_text(remote, "relay_ca");
     cfg.listen = toml_text(remote, "listen");
     cfg.push_url = toml_text(remote, "push_url");
+    cfg.allow_peer_exec = toml_bool(remote, "allow_peer_exec", true);
     cfg
 }
 
@@ -759,11 +774,29 @@ fn kind_action(kind: u8) -> &'static str {
     if kind == PEER_KIND_ACK {
         return "ack";
     }
+    if kind == PEER_KIND_DIRECTORY {
+        return "directory";
+    }
+    if kind == PEER_KIND_EXEC_REQ {
+        return "exec_req";
+    }
+    if kind == PEER_KIND_EXEC_RES {
+        return "exec_res";
+    }
+    if kind == PEER_KIND_EXEC_CHUNK {
+        return "exec_chunk";
+    }
+    if kind == PEER_KIND_TRANSFER_REQ {
+        return "transfer_req";
+    }
+    if kind == PEER_KIND_TRANSFER_RES {
+        return "transfer_res";
+    }
     "directory"
 }
 
 fn action_kind(action: &[u8]) -> u8? {
-    for k in 4 {
+    for k in 9 {
         kind := (PEER_KIND_HELLO.u64() + k).wrap_u8();
         if action == kind_action(kind).bytes() {
             return Some(kind);
@@ -1192,14 +1225,23 @@ pub enum InboundPeerAction {
     // Admit with team_send semantics (`wake` starts the turn; `delivery` steer or queue).
     AdmitMessage(PeerMessage),
     // A frame to send back on the tunnel the inbound frame arrived on.
-    Reply(PeerFrame)
+    Reply(PeerFrame),
+    // An exec or file-transfer frame handled directly by the daemon.
+    Forward(PeerFrame)
+}
+
+pub struct PeerFrameEvent {
+    pub host_id: string,
+    pub frame: PeerFrame
 }
 
 pub enum PeerEvent {
     // A message waits for an unreachable peer: dispatch a push wake to it.
     OfflineWakeNeeded(string),
     // A message arrived on a link this manager dialed.
-    Admit(PeerMessage)
+    Admit(PeerMessage),
+    // An exec or file-transfer frame arrived on a link this manager dialed.
+    Frame(PeerFrameEvent)
 }
 
 pub struct PeerReceipt {
@@ -1540,6 +1582,41 @@ impl PeerManager {
         None
     }
 
+    pub fn peer_display_name(&self, host: &[u8]) -> string {
+        match self.link_index(host) {
+            Some(i) => {
+                if self.links[i].peer.display_name.len() > 0 {
+                    self.links[i].peer.display_name.bytes().text()
+                } else {
+                    self.links[i].peer.host_id_hex.bytes().text()
+                }
+            },
+            None => host.text()
+        }
+    }
+
+    pub fn is_peer_online(&self, host: &[u8]) -> bool {
+        li := self.link_index(host) ?? return false;
+        self.links[li].online
+    }
+
+    // Sends a `PeerFrame` immediately over the live dialed tunnel to `host`.
+    pub fn send_peer_frame(&mut self, host: &[u8], f: &PeerFrame) -> bool {
+        li := self.link_index(host) ?? return false;
+        if !self.links[li].online {
+            return false;
+        }
+        self.links[li].send(f);
+        true
+    }
+
+    // Returns `(tailscale_addr, direct_addr, active_addr)` for an enrolled peer.
+    pub fn peer_endpoints(&self, host: &[u8]) -> (string, string, string)? {
+        li := self.link_index(host) ?? return None;
+        p := &self.links[li].peer;
+        Some((p.tailscale_addr.bytes().text(), p.direct_addr.bytes().text(), self.links[li].active_addr.bytes().text()))
+    }
+
     // v1 `list_instances` over the daemon's sessions (`local`) plus the peer directory and enrolled peer hosts.
     pub fn list_instances(&self, local: &Instance[], args: &json::Value) -> PeerError!json::Value {
         filter := InstanceFilter::parse(args)?;
@@ -1676,6 +1753,10 @@ impl PeerManager {
         }
         v := json::parse(payload) ?? return out;
         if v.as_object().is_none() {
+            return out;
+        }
+        if kind >= PEER_KIND_EXEC_REQ {
+            out.push(InboundPeerAction::Forward(PeerFrame { kind, payload: payload.copy() }));
             return out;
         }
         if kind == PEER_KIND_MESSAGE {
@@ -2111,6 +2192,9 @@ impl PeerManager {
                         },
                         .Reply(r) => {
                             self.links[li].send(&r);
+                        },
+                        .Forward(f) => {
+                            self.events.push(PeerEvent::Frame(PeerFrameEvent { host_id: host.bytes().text(), frame: f }));
                         }
                     }
                 }
