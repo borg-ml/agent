@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.3)
 
+- Fixed `borg service install` / `borg up` failing with `schtasks /Create failed: ERROR: Access is denied.` on non-elevated Windows accounts by scoping `<LogonTrigger>` and `<Principal id="Author">` to the current `<UserId>` (`DOMAIN\User` / `whoami.exe`), ordering `<StartBoundary>` before `<Repetition>`, and setting explicit `System32\conhost.exe` + `<WorkingDirectory>`.
+
 ## 0.27.3 (2026-12-16)
 
 - Added T3-grade multi-device onboarding and background service commands:

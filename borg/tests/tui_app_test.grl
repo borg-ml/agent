@@ -2307,9 +2307,9 @@ fn cli(st: &mut Stats) {
     check(st, "linux service unit renders ExecStart and Restart", lu.contains("ExecStart=\"/usr/local/bin/borgd\"") && lu.contains("Restart=always"));
     mp := borg_service::render_macos_plist("/opt/borg/borgd", "/opt/borg", "/tmp/logs");
     check(st, "macos plist renders LaunchAgent", mp.contains("ml.borg.borgd") && mp.contains("<true/>"));
-    wx := borg_service::render_windows_task_xml("C:\\Users\\a\\AppData\\Local\\Borg\\runtime\\bin\\borgd.exe");
+    wx := borg_service::render_windows_task_xml("C:\\Users\\a\\AppData\\Local\\Borg\\runtime\\bin\\borgd.exe", "PC\\alice", "C:\\Users\\a", "C:\\Windows\\System32\\conhost.exe");
     wb := borg_service::utf16le_bom(wx.bytes());
-    check(st, "windows task xml renders windowless conhost + UTF-16LE BOM", wx.contains("conhost.exe") && wx.contains("--headless") && wx.contains("LeastPrivilege") && (wb.len() > 4) && (wb[0] == 0xFF) && (wb[1] == 0xFE));
+    check(st, "windows task xml renders user-scoped logon trigger + windowless conhost + UTF-16LE BOM", wx.contains("conhost.exe") && wx.contains("--headless") && wx.contains("LeastPrivilege") && wx.contains("<UserId>PC\\alice</UserId>") && wx.contains("<WorkingDirectory>C:\\Users\\a</WorkingDirectory>") && (wb.len() > 4) && (wb[0] == 0xFF) && (wb[1] == 0xFE));
     c9 := tui_app::parse_cli(&args(&["login", "claude"]));
     check(st, "login passes the provider through", (c9.command == .Login) && (c9.rest.len() == 1) && (c9.rest[0] == "claude"));
     check(st, "missing value", tui_app::parse_cli(&args(&["--db"])).command == .Error);

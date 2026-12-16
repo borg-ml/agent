@@ -175,9 +175,62 @@ pub fn render_macos_plist(borgd_path: &str, path_env: &str, log_dir: &str) -> st
     f"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{MACOS_LABEL}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{bd}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>ThrottleInterval</key>\n  <integer>5</integer>\n  <key>ProcessType</key>\n  <string>Interactive</string>\n{env_xml}  <key>StandardOutPath</key>\n  <string>{ld}/borgd.log</string>\n  <key>StandardErrorPath</key>\n  <string>{ld}/borgd.log</string>\n</dict>\n</plist>\n"
 }
 
-pub fn render_windows_task_xml(borgd_path: &str) -> string {
+fn windows_user_id() -> string {
+    dom := (process::var("USERDOMAIN") ?? u8[]).trim().to_text_lossy();
+    usr := (process::var("USERNAME") ?? u8[]).trim().to_text_lossy();
+    if (dom.len() > 0) && (usr.len() > 0) {
+        return f"{dom}\\{usr}";
+    }
+    argv := u8[][b"whoami.exe".copy()];
+    (ok, _, out, _) := run_out(&argv, 2000);
+    if ok {
+        w := out.bytes().trim().to_text_lossy();
+        if w.len() > 0 {
+            return w;
+        }
+    }
+    usr
+}
+
+fn windows_conhost_path() -> string {
+    root := (process::var("SystemRoot") ?? (process::var("WINDIR") ?? b"C:\\Windows".copy())).trim().to_text_lossy();
+    if root.len() > 0 {
+        return f"{root}\\System32\\conhost.exe";
+    }
+    "conhost.exe".to_string()
+}
+
+fn windows_home_dir() -> string {
+    if let Some(up) = process::var("USERPROFILE") {
+        t := up.trim().to_text_lossy();
+        if t.len() > 0 {
+            return t;
+        }
+    }
+    h := borg_paths::home();
+    mut out := u8[];
+    for b in &h {
+        out.push(if b == b'/' { b'\\' } else { b });
+    }
+    out.to_text_lossy()
+}
+
+pub fn render_windows_task_xml(borgd_path: &str, user_id: &str, home_dir: &str, conhost_path: &str) -> string {
     bd := xml_escape(borgd_path.bytes());
-    f"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n  <RegistrationInfo>\r\n    <Description>Borg Agent Daemon</Description>\r\n  </RegistrationInfo>\r\n  <Triggers>\r\n    <LogonTrigger>\r\n      <Enabled>true</Enabled>\r\n    </LogonTrigger>\r\n    <TimeTrigger>\r\n      <Repetition>\r\n        <Interval>PT1M</Interval>\r\n        <StopAtDurationEnd>false</StopAtDurationEnd>\r\n      </Repetition>\r\n      <StartBoundary>2026-01-01T00:00:00</StartBoundary>\r\n      <Enabled>true</Enabled>\r\n    </TimeTrigger>\r\n  </Triggers>\r\n  <Principals>\r\n    <Principal id=\"Author\">\r\n      <LogonType>InteractiveToken</LogonType>\r\n      <RunLevel>LeastPrivilege</RunLevel>\r\n    </Principal>\r\n  </Principals>\r\n  <Settings>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n    <AllowHardTerminate>true</AllowHardTerminate>\r\n    <StartWhenAvailable>true</StartWhenAvailable>\r\n    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n    <Enabled>true</Enabled>\r\n    <Hidden>true</Hidden>\r\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n    <Priority>5</Priority>\r\n  </Settings>\r\n  <Actions Context=\"Author\">\r\n    <Exec>\r\n      <Command>conhost.exe</Command>\r\n      <Arguments>--headless &quot;{bd}&quot;</Arguments>\r\n    </Exec>\r\n  </Actions>\r\n</Task>\r\n"
+    ch := if conhost_path.len() > 0 { xml_escape(conhost_path.bytes()) } else { "conhost.exe".to_string() };
+    uid_xml := if user_id.len() > 0 {
+        u := xml_escape(user_id.bytes());
+        f"      <UserId>{u}</UserId>\r\n"
+    } else {
+        "".to_string()
+    };
+    wd_xml := if home_dir.len() > 0 {
+        hd := xml_escape(home_dir.bytes());
+        f"      <WorkingDirectory>{hd}</WorkingDirectory>\r\n"
+    } else {
+        "".to_string()
+    };
+    f"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n  <RegistrationInfo>\r\n    <Description>Borg Agent Daemon</Description>\r\n  </RegistrationInfo>\r\n  <Triggers>\r\n    <LogonTrigger>\r\n{uid_xml}    </LogonTrigger>\r\n    <TimeTrigger>\r\n      <StartBoundary>2000-01-01T00:00:00</StartBoundary>\r\n      <Repetition>\r\n        <Interval>PT1M</Interval>\r\n      </Repetition>\r\n    </TimeTrigger>\r\n  </Triggers>\r\n  <Principals>\r\n    <Principal id=\"Author\">\r\n{uid_xml}      <LogonType>InteractiveToken</LogonType>\r\n      <RunLevel>LeastPrivilege</RunLevel>\r\n    </Principal>\r\n  </Principals>\r\n  <Settings>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n    <Priority>5</Priority>\r\n  </Settings>\r\n  <Actions Context=\"Author\">\r\n    <Exec>\r\n      <Command>{ch}</Command>\r\n      <Arguments>--headless &quot;{bd}&quot;</Arguments>\r\n{wd_xml}    </Exec>\r\n  </Actions>\r\n</Task>\r\n"
 }
 
 fn linux_unit_path() -> u8[] {
@@ -301,7 +354,10 @@ pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
     already_running := tui_app::socket_alive(&tui_app::borgd_socket());
     if borg_paths::windows() {
         xml_path := windows_task_xml_path();
-        xml_utf8 := render_windows_task_xml(&bd);
+        uid := windows_user_id();
+        hd := windows_home_dir();
+        ch := windows_conhost_path();
+        xml_utf8 := render_windows_task_xml(&bd, &uid, &hd, &ch);
         xml_bytes := utf16le_bom(xml_utf8.bytes());
         if !write_file_atomic(&xml_path, &xml_bytes) {
             mut st := query_status();
