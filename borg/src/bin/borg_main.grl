@@ -706,6 +706,25 @@ fn print_remote_status(r: &json::Value) {
             println(f"  relay           {relay_url} ({online})");
         }
     }
+    ka := text(&field_text(r, "keep_awake"));
+    ka_active := field_bool(r, "keep_awake_active");
+    if ka.len() != 0 {
+        if ka == "off" {
+            println("  keep awake      off");
+        } else if ka_active {
+            println(f"  keep awake      {ka} (active)");
+        } else {
+            println(f"  keep awake      {ka} (standby)");
+        }
+        if (ka == "lid") && borg_paths::windows() {
+            if let Some(do_nothing) = borg_service::query_windows_lid_ac_do_nothing() {
+                if !do_nothing {
+                    println("  lid note        Windows AC lid-close is set to Sleep; to stay reachable with lid closed run:");
+                    println("                  powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0; powercfg /setactive SCHEME_CURRENT");
+                }
+            }
+        }
+    }
     println(f"  paired devices  {devices}");
     println(f"  peers           {peers}");
     if let Some(p_arr) = r.get("peers") {
@@ -828,6 +847,8 @@ Options:
   --relay <ws|wss://..>  register with a borg-relay
   --no-relay             clear any configured relay
   --ca <pem-path>        CA bundle for a private wss:// relay
+  --keep-awake <mode>    sleep prevention while running or remote is up: lid (default), on, off
+  --no-keep-awake        do not change the keep_awake setting
   --no-service           do not install/configure the OS background service
   --no-pair              skip creating a pairing URI / QR code
   --ttl <secs>           pairing window lifetime in seconds (default: 600)
@@ -843,6 +864,8 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     mut ca := u8[];
     mut want_service := true;
     mut want_pair := true;
+    mut keep_awake_arg := "auto".bytes().copy();
+    mut set_keep_awake := true;
     mut ttl: u64 = 0;
     mut json_out := false;
     mut i: u64 = 0;
@@ -860,8 +883,9 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         if a == "--service" { want_service = true; continue; }
         if a == "--no-service" { want_service = false; continue; }
         if a == "--no-pair" { want_pair = false; continue; }
+        if a == "--no-keep-awake" { set_keep_awake = false; continue; }
         if a == "--yes" { continue; }
-        if (a == "--listen") || (a == "--relay") || (a == "--ca") || (a == "--ttl") {
+        if (a == "--listen") || (a == "--relay") || (a == "--ca") || (a == "--ttl") || (a == "--keep-awake") {
             if i >= rest.len() {
                 f := text(&a);
                 println(f"borg up: {f} needs a value");
@@ -878,6 +902,13 @@ fn up_cmd(rest: &u8[][]) -> u64 {
             } else if a == "--ca" {
                 has_ca = true;
                 ca = v;
+            } else if a == "--keep-awake" {
+                if (v != "off") && (v != "on") && (v != "lid") {
+                    println("borg up: --keep-awake must be off, on, or lid");
+                    return 2;
+                }
+                set_keep_awake = true;
+                keep_awake_arg = v;
             } else {
                 let Some(s) = net_tunnel::parse_dec(&v) else {
                     println("borg up: --ttl needs a number of seconds");
@@ -903,6 +934,9 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     }
     if has_ca {
         params.push(jm("relay_ca", js(&ca)));
+    }
+    if set_keep_awake {
+        params.push(jm("keep_awake", js(&keep_awake_arg)));
     }
     let Some(mut status_reply) = call_borgd("borg up", b"remote.configure", json::Value::Object(params)) else {
         return 1;

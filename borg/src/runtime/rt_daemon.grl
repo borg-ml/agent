@@ -2525,8 +2525,9 @@ pub struct Daemon {
     // The running background `borg update` (at most one) and when the next one starts.
     auto_update: ffi_sys::BorgProc[],
     auto_update_next_ms: u64,
-    // The sleep inhibitor held while a turn runs (`keep_awake`), its mode and the next retry.
+    // The sleep inhibitor held while a turn runs or remote access is enabled (`keep_awake`).
     awake: ffi_sys::BorgProc[],
+    awake_native_handle: u64,
     awake_mode: u64,
     awake_retry_ms: u64,
     // Storage resilience: memory-only fallback when durable store/filesystem writes fail.
@@ -3165,6 +3166,7 @@ impl Daemon {
             auto_update: ffi_sys::BorgProc[],
             auto_update_next_ms: mono_ms() + AUTO_UPDATE_FIRST_MS,
             awake: ffi_sys::BorgProc[],
+            awake_native_handle: 0,
             awake_mode: 0,
             awake_retry_ms: 0,
             storage_degraded,
@@ -5055,15 +5057,44 @@ impl Daemon {
         }
     }
 
-    // Holds a sleep inhibitor while any turn runs: `keep_awake` on blocks idle sleep, lid also
-    // blocks the lid switch (systemd-inhibit; caffeinate on macOS).
+    fn keep_awake_label(mode: u64) -> string {
+        if mode == 2 { "lid".to_string() } else if mode == 1 { "on".to_string() } else { "off".to_string() }
+    }
+
+    fn keep_awake_active(&self) -> bool {
+        (self.awake_native_handle != 0) || (self.awake.len() > 0)
+    }
+
+    fn release_keep_awake_native(&mut self) {
+        if self.awake_native_handle != 0 {
+            h := self.awake_native_handle;
+            self.awake_native_handle = 0;
+            _ := unsafe { ffi_sys::borg_sleep_inhibit_end(h) };
+        }
+    }
+
+    // Holds a sleep inhibitor while any turn runs or remote access (`borg up`) is active:
+    // `keep_awake = "on"` blocks idle sleep / Modern Standby; `"lid"` also blocks lid-close sleep
+    // (Linux: systemd-inhibit / gnome-session-inhibit; macOS: caffeinate -i/-is;
+    //  Windows: native PowerCreateRequest SystemRequired + ExecutionRequired + AwayModeRequired).
     fn step_keep_awake(&mut self) {
         mode := self.settings.prefs.keep_awake;
         mut busy := false;
         for s in &self.sessions {
             busy = busy || s.turn.active;
         }
-        want := busy && (mode != 0) && !self.stopping;
+        remote_active := (self.direct_port() > 0) || self.relay.enabled;
+        want := (busy || remote_active) && (mode != 0) && !self.stopping;
+        if self.awake_native_handle != 0 {
+            if !want || (self.awake_mode != mode) {
+                self.release_keep_awake_native();
+                if !want {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
         if self.awake.len() > 0 {
             (done, _, _) := tool_builtins::try_wait(&self.awake[0]);
             if done {
@@ -5072,21 +5103,46 @@ impl Daemon {
             } else if !want || (self.awake_mode != mode) {
                 proc := self.awake.remove(0);
                 self.reap_proc_async(proc, 200);
+                if !want {
+                    return;
+                }
+            } else {
+                return;
             }
-            return;
         }
         if !want || (mono_ms() < self.awake_retry_ms) {
+            return;
+        }
+        // Try native OS inhibitor first (Windows PowerCreateRequest + SetThreadExecutionState).
+        flags := ffi_sys::BORG_SLEEP_INHIBIT_SYSTEM | (if mode == 2 { ffi_sys::BORG_SLEEP_INHIBIT_LID } else { 0u32 });
+        why := if remote_active && !busy { "Borg Remote is listening for connections" } else { "A Borg turn is running" };
+        mut why_c := why.bytes().copy();
+        why_c.push(0);
+        mut h_out := ffi_sys::PtrOut { val: 0 };
+        nrc := unsafe { ffi_sys::borg_sleep_inhibit_begin(flags, why_c.cstr(), &mut h_out) };
+        if (nrc == 0) && (h_out.val != 0) {
+            self.awake_native_handle = h_out.val;
+            self.awake_mode = mode;
+            return;
+        }
+        if (nrc != 0) && borg_paths::windows() {
+            self.awake_retry_ms = mono_ms() + 60000;
             return;
         }
         mut argv := string[];
         inhibit := prov_router::find_program(b"systemd-inhibit");
         if fs::exists(inhibit.bytes()) {
             what := if mode == 2 { "--what=idle:sleep:handle-lid-switch" } else { "--what=idle:sleep" };
-            argv = string[inhibit, what.to_string(), "--who=Borg".to_string(), "--why=A Borg turn is running".to_string(), "--mode=block".to_string(), "sleep".to_string(), "infinity".to_string()];
+            argv = string[inhibit, what.to_string(), "--who=Borg".to_string(), f"--why={why}", "--mode=block".to_string(), "sleep".to_string(), "infinity".to_string()];
         } else {
-            caf := prov_router::find_program(b"caffeinate");
-            if fs::exists(caf.bytes()) {
-                argv = string[caf, (if mode == 2 { "-is" } else { "-i" }).to_string()];
+            gnome := prov_router::find_program(b"gnome-session-inhibit");
+            if fs::exists(gnome.bytes()) {
+                argv = string[gnome, "--inhibit".to_string(), "suspend:idle".to_string(), "--reason".to_string(), why.to_string(), "sleep".to_string(), "infinity".to_string()];
+            } else {
+                caf := prov_router::find_program(b"caffeinate");
+                if fs::exists(caf.bytes()) {
+                    argv = string[caf, (if mode == 2 { "-is" } else { "-i" }).to_string()];
+                }
             }
         }
         if argv.len() == 0 {
@@ -18157,7 +18213,9 @@ impl Daemon {
             jm("disk_full", jbool(self.is_disk_full())),
             jm("storage_error", jstr(self.storage_error_text().bytes())),
             jm("self_update_enabled", jbool(self.update_exe.len() > 0)),
-            jm("idle_for_update", jbool(self.is_idle_for_update()))
+            jm("idle_for_update", jbool(self.is_idle_for_update())),
+            jm("keep_awake", jstr(Daemon::keep_awake_label(self.settings.prefs.keep_awake).bytes())),
+            jm("keep_awake_active", jbool(self.keep_awake_active()))
         ])
     }
 
@@ -18796,6 +18854,8 @@ impl Daemon {
             jm("tailscale_dns", jstr(ep.tailscale_dns.bytes())),
             jm("lan_ips", json::Value::Array(lan_json)),
             jm("paired_devices", jint(self.devices.len())),
+            jm("keep_awake", jstr(Daemon::keep_awake_label(self.settings.prefs.keep_awake).bytes())),
+            jm("keep_awake_active", jbool(self.keep_awake_active())),
             jm("peers", peers)
         ])
     }
@@ -18919,6 +18979,37 @@ impl Daemon {
                 self.edit_user_config(&string["remote".to_string()], Some(borg_config::Toml::Table(entries)))?;
             }
         }
+
+        if params.get("keep_awake").is_some() {
+            ka_raw := jget_str(params, b"keep_awake").bytes().trim().text();
+            mut next_ka := self.settings.prefs.keep_awake;
+            mut ka_changed := false;
+            if ka_raw == "auto" {
+                if next_ka == 0 {
+                    next_ka = 2;
+                    ka_changed = true;
+                }
+            } else if ka_raw == "off" {
+                next_ka = 0;
+                ka_changed = true;
+            } else if ka_raw == "on" {
+                next_ka = 1;
+                ka_changed = true;
+            } else if ka_raw == "lid" {
+                next_ka = 2;
+                ka_changed = true;
+            } else if ka_raw.len() > 0 {
+                return derr(b"remote.configure keep_awake must be off, on, lid, or auto");
+            }
+            if ka_changed {
+                self.settings.prefs.keep_awake = next_ka;
+                if persist {
+                    self.edit_user_config(&string["keep_awake".to_string()], Some(borg_config::Toml::Str(Daemon::keep_awake_label(next_ka))))?;
+                }
+            }
+        }
+        self.awake_retry_ms = 0;
+        self.step_keep_awake();
 
         self.remote_status_live(true)
     }
@@ -21637,6 +21728,7 @@ impl Daemon {
             mut w := self.warm_acp.remove(0);
             w.proc.close();
         }
+        self.release_keep_awake_native();
         while self.awake.len() > 0 {
             a := self.awake.remove(0);
             tool_builtins::terminate(&a, 200);

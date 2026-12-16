@@ -568,6 +568,7 @@ int borg_proc_inspect(uint32_t pid, BorgProcId *out_id) {
     if (rc) return rc;
     if ((rc = proc_stat_raw(pid, &start, &state))) return rc;
     if (state == 'Z' || state == 'X') return -ESRCH;
+    memset(out_id, 0, sizeof *out_id);
     out_id->pid = pid;
     out_id->start_ticks = start;
     out_id->boot_hash = boot;
@@ -1438,3 +1439,18 @@ int borg_keychain_delete(const char *service, const char *account) {
     return kc_mutate(service, account, NULL, 0);
 }
 #endif
+
+/* ========================================================= sleep inhibit */
+int borg_sleep_inhibit_begin(uint32_t flags, const char *reason, uint64_t *out_handle) {
+    (void)reason;
+    if (!out_handle) return -EINVAL;
+    *out_handle = 0;
+    if (!(flags & BORG_SLEEP_INHIBIT_SYSTEM) ||
+        (flags & ~(uint32_t)(BORG_SLEEP_INHIBIT_SYSTEM | BORG_SLEEP_INHIBIT_LID)))
+        return -EINVAL;
+    return -ENOTSUP;
+}
+
+int borg_sleep_inhibit_end(uint64_t handle) {
+    return handle == 0 ? 0 : -EINVAL;
+}

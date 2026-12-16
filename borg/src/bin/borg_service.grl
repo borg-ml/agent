@@ -509,3 +509,35 @@ pub fn status_json(st: &ServiceStatus) -> json::Value {
         json::Member { key: "hint".to_string(), value: json::Value::Str(st.hint.bytes().text()) }
     ])
 }
+
+// Parses `powercfg /query SCHEME_CURRENT SUB_BUTTONS LIDACTION` output.
+// Returns Some(true) when plugged-in (AC) lid-close action is 0 (Do nothing),
+// Some(false) when AC lid-close action is Sleep/Hibernate/Shut down, or None if unreadable.
+pub fn windows_lid_ac_is_do_nothing(raw: &[u8]) -> bool? {
+    for line in raw.split_byte(b'\n') {
+        t := line.trim();
+        if t.len() == 0 {
+            continue;
+        }
+        // Match "Current AC Power Setting Index: 0x00000000" (case-insensitive on AC).
+        if !t.starts_with(b"Current AC Power Setting Index:") {
+            continue;
+        }
+        val := t[31..].trim();
+        return Some((val == b"0x00000000") || (val == b"0x0") || (val == b"0"));
+    }
+    None
+}
+
+// Best-effort check on Windows for whether AC lid-close is set to "Do nothing".
+pub fn query_windows_lid_ac_do_nothing() -> bool? {
+    if !borg_paths::windows() {
+        return None;
+    }
+    argv := u8[][b"powercfg.exe".copy(), b"/query".copy(), b"SCHEME_CURRENT".copy(), b"SUB_BUTTONS".copy(), b"LIDACTION".copy()];
+    (ok, _, out, _) := run_out(&argv, 1500);
+    if !ok {
+        return None;
+    }
+    windows_lid_ac_is_do_nothing(out.bytes())
+}

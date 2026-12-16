@@ -178,6 +178,18 @@ int main(void) {
     borg_fd_close(la);
     borg_fd_close(lb);
 
+    printf("== sleep_inhibit\n");
+    uint64_t sh = 0;
+    CHECK_RC(borg_sleep_inhibit_begin(0, "bad", &sh), -EINVAL);
+    CHECK_RC(borg_sleep_inhibit_begin(BORG_SLEEP_INHIBIT_SYSTEM, "test active", &sh), 0);
+    CHECK(sh != 0);
+    CHECK_RC(borg_sleep_inhibit_end(sh), 0);
+    sh = 0;
+    CHECK_RC(borg_sleep_inhibit_begin(BORG_SLEEP_INHIBIT_SYSTEM | BORG_SLEEP_INHIBIT_LID, "test lid", &sh), 0);
+    CHECK(sh != 0);
+    CHECK_RC(borg_sleep_inhibit_end(sh), 0);
+    CHECK_RC(borg_sleep_inhibit_end(0), 0);
+
     printf("== keychain: DPAPI store\n");
     char appdata[MAX_PATH + 32];
     snprintf(appdata, sizeof appdata, "%sborg_sys_test_%lu", tmp, GetCurrentProcessId());
@@ -800,6 +812,16 @@ int main(void) {
     test_ipc();
     test_fs();
     test_keychain();
+    {
+        printf("== sleep_inhibit\n");
+        uint64_t sh = 123;
+        CHECK_RC(borg_sleep_inhibit_begin(0, "bad", &sh), -EINVAL);
+        CHECK(sh == 0);
+        CHECK_RC(borg_sleep_inhibit_begin(BORG_SLEEP_INHIBIT_SYSTEM, "posix", &sh), -ENOTSUP);
+        CHECK(sh == 0);
+        CHECK_RC(borg_sleep_inhibit_end(0), 0);
+        CHECK_RC(borg_sleep_inhibit_end(1), -EINVAL);
+    }
     test_winch();
     test_tty();
     char cmd[300];

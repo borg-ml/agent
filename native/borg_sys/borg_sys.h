@@ -214,6 +214,17 @@ BORG_API int borg_keychain_get(const char *service, const char *account,
                                void *out_buf, size_t out_cap, size_t *out_len);
 BORG_API int borg_keychain_delete(const char *service, const char *account);
 
+/* -------------------------------------------------------- sleep inhibit */
+/* Flags for borg_sleep_inhibit_begin:
+ *   BORG_SLEEP_INHIBIT_SYSTEM (1): prevent idle sleep / Modern Standby suspend.
+ *   BORG_SLEEP_INHIBIT_LID    (2): also request away-mode / lid-close stay-awake where supported.
+ * Returns 0 and writes an opaque handle (> 0) to *out_handle, or -ENOTSUP on
+ * platforms that manage sleep inhibition via external helpers (Linux/macOS). */
+#define BORG_SLEEP_INHIBIT_SYSTEM 1u
+#define BORG_SLEEP_INHIBIT_LID    2u
+BORG_API int borg_sleep_inhibit_begin(uint32_t flags, const char *reason, uint64_t *out_handle);
+BORG_API int borg_sleep_inhibit_end(uint64_t handle);
+
 #ifdef __cplusplus
 }
 #endif

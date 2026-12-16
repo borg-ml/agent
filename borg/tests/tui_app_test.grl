@@ -2310,6 +2310,8 @@ fn cli(st: &mut Stats) {
     wx := borg_service::render_windows_task_xml("C:\\Users\\a\\AppData\\Local\\Borg\\runtime\\bin\\borgd.exe", "PC\\alice", "C:\\Users\\a", "C:\\Windows\\System32\\conhost.exe");
     wb := borg_service::utf16le_bom(wx.bytes());
     check(st, "windows task xml renders user-scoped logon trigger + windowless conhost + UTF-16LE BOM", wx.contains("conhost.exe") && wx.contains("--headless") && wx.contains("LeastPrivilege") && wx.contains("<UserId>PC\\alice</UserId>") && wx.contains("<WorkingDirectory>C:\\Users\\a</WorkingDirectory>") && (wb.len() > 4) && (wb[0] == 0xFF) && (wb[1] == 0xFE));
+    check(st, "windows powercfg AC lid action Do nothing parses true", borg_service::windows_lid_ac_is_do_nothing(b"    Current AC Power Setting Index: 0x00000000\r\n    Current DC Power Setting Index: 0x00000001\r\n") == Some(true));
+    check(st, "windows powercfg AC lid action Sleep parses false", borg_service::windows_lid_ac_is_do_nothing(b"    Current AC Power Setting Index: 0x00000001\r\n") == Some(false));
     c9 := tui_app::parse_cli(&args(&["login", "claude"]));
     check(st, "login passes the provider through", (c9.command == .Login) && (c9.rest.len() == 1) && (c9.rest[0] == "claude"));
     check(st, "missing value", tui_app::parse_cli(&args(&["--db"])).command == .Error);

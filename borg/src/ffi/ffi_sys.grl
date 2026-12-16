@@ -170,6 +170,12 @@ pub extern "C" lib "borg_sys" fn borg_keychain_get(
 ) -> i32;
 pub extern "C" lib "borg_sys" fn borg_keychain_delete(service: CStr, account: CStr) -> i32;
 
+// ---- Sleep inhibition (Windows native PowerCreateRequest / SetThreadExecutionState; -ENOTSUP on POSIX)
+pub const BORG_SLEEP_INHIBIT_SYSTEM: u32 = 1;
+pub const BORG_SLEEP_INHIBIT_LID: u32 = 2;
+pub extern "C" lib "borg_sys" fn borg_sleep_inhibit_begin(flags: u32, reason: CStr, out_handle: &mut PtrOut) -> i32;
+pub extern "C" lib "borg_sys" fn borg_sleep_inhibit_end(handle: u64) -> i32;
+
 extern "C" lib "c" as "poll" fn c_sys_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_sys_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_sys_write(fd: i32, buf: &[u8]) -> i64;

@@ -1364,3 +1364,88 @@ int borg_keychain_delete(const char *service, const char *account) {
     if (rc) return rc;
     return kc_mutate(service, account, NULL, 0);
 }
+
+/* ========================================================= sleep inhibit */
+typedef struct {
+    HANDLE req;
+    uint32_t set_mask;
+    int used_es;
+} WinSleepGuard;
+
+/* Dynamically resolve PowerCreateRequest / PowerSetRequest / PowerClearRequest from kernel32.dll
+ * so both MinGW UCRT64/CLANGARM64 and older SDK headers compile cleanly without extra link libs. */
+typedef HANDLE (WINAPI *FnPowerCreateRequest)(REASON_CONTEXT *);
+typedef BOOL (WINAPI *FnPowerSetClearRequest)(HANDLE, POWER_REQUEST_TYPE);
+
+int borg_sleep_inhibit_begin(uint32_t flags, const char *reason, uint64_t *out_handle) {
+    if (!out_handle) return -EINVAL;
+    *out_handle = 0;
+    if (!(flags & BORG_SLEEP_INHIBIT_SYSTEM) ||
+        (flags & ~(uint32_t)(BORG_SLEEP_INHIBIT_SYSTEM | BORG_SLEEP_INHIBIT_LID)))
+        return -EINVAL;
+
+    WinSleepGuard *g = calloc(1, sizeof *g);
+    if (!g) return -ENOMEM;
+
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    FnPowerCreateRequest p_create = k32 ? (FnPowerCreateRequest)(void *)GetProcAddress(k32, "PowerCreateRequest") : NULL;
+    FnPowerSetClearRequest p_set = k32 ? (FnPowerSetClearRequest)(void *)GetProcAddress(k32, "PowerSetRequest") : NULL;
+    if (p_create && p_set) {
+        wchar_t *wreason = wide((reason && *reason) ? reason : "Borg is running active work");
+        if (wreason) {
+            REASON_CONTEXT ctx;
+            memset(&ctx, 0, sizeof ctx);
+            ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+            ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+            ctx.Reason.SimpleReasonString = wreason;
+            HANDLE h = p_create(&ctx);
+            free(wreason);
+            if (h && h != INVALID_HANDLE_VALUE) {
+                /* 1 = PowerRequestSystemRequired, 2 = PowerRequestAwayModeRequired,
+                 * 3 = PowerRequestExecutionRequired (Modern Standby S0ix). */
+                if (p_set(h, (POWER_REQUEST_TYPE)1)) g->set_mask |= 1u << 1;
+                if (p_set(h, (POWER_REQUEST_TYPE)3)) g->set_mask |= 1u << 3;
+                if ((flags & BORG_SLEEP_INHIBIT_LID) && p_set(h, (POWER_REQUEST_TYPE)2))
+                    g->set_mask |= 1u << 2;
+                if (g->set_mask) {
+                    g->req = h;
+                } else {
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    EXECUTION_STATE es = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
+    if (flags & BORG_SLEEP_INHIBIT_LID) es |= ES_AWAYMODE_REQUIRED;
+    if (SetThreadExecutionState(es) != 0) {
+        g->used_es = 1;
+    }
+
+    if (!g->req && !g->used_es) {
+        free(g);
+        return -EIO;
+    }
+    *out_handle = (uint64_t)(uintptr_t)g;
+    return 0;
+}
+
+int borg_sleep_inhibit_end(uint64_t handle) {
+    if (!handle) return 0;
+    WinSleepGuard *g = (WinSleepGuard *)(uintptr_t)handle;
+    if (g->req) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        FnPowerSetClearRequest p_clear = k32 ? (FnPowerSetClearRequest)(void *)GetProcAddress(k32, "PowerClearRequest") : NULL;
+        if (p_clear) {
+            for (int t = 1; t <= 3; t++) {
+                if (g->set_mask & (1u << t)) p_clear(g->req, (POWER_REQUEST_TYPE)t);
+            }
+        }
+        CloseHandle(g->req);
+    }
+    if (g->used_es) {
+        SetThreadExecutionState(ES_CONTINUOUS);
+    }
+    free(g);
+    return 0;
+}

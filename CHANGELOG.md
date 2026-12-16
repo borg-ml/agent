@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.3)
 
+- Added native Windows sleep and lid-close prevention (`borg_sleep_inhibit_begin` / `borg_sleep_inhibit_end` in `borg_sys_win32.c` using kernel-scoped `PowerCreateRequest` with `PowerRequestSystemRequired`, `PowerRequestExecutionRequired` for Modern Standby S0ix, and `PowerRequestAwayModeRequired`, plus `SetThreadExecutionState`), added `gnome-session-inhibit` fallback on Linux, extended `keep_awake` to stay active whenever remote access (`borg up`) is enabled as well as during running turns, added `borg up --keep-awake <lid|on|off>` / `--no-keep-awake` (auto-enabling `lid` from `off` on `borg up`), and surfaced live `keep_awake` state plus a Windows AC lid-close `powercfg` tip in `borg up` / `borg remote status`.
+
 - Fixed `borg service install` / `borg up` failing with `schtasks /Create failed: ERROR: Access is denied.` on non-elevated Windows accounts by scoping `<LogonTrigger>` and `<Principal id="Author">` to the current `<UserId>` (`DOMAIN\User` / `whoami.exe`), ordering `<StartBoundary>` before `<Repetition>`, and setting explicit `System32\conhost.exe` + `<WorkingDirectory>`.
 
 ## 0.27.3 (2026-12-16)

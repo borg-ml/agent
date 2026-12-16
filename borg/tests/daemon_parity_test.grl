@@ -1043,9 +1043,16 @@ fn test_peers(t: &mut Tally, mock: &str) {
     cfg_c.env.push(hdr("ANTHROPIC_API_KEY", "sk-ant-api-peer"));
     mut c := rt_daemon::Daemon::start(cfg_c).expect("start C succeeds");
     mut rc_rpc := rpc_open(&f"{root_c}/run/borgd.sock");
-    cfg_res := sub(&rpc(&mut rc_rpc, &mut c, 1, "remote.configure", "{\"listen\":\"127.0.0.1:0\",\"persist\":true}"), b"result");
+    cfg_res := sub(&rpc(&mut rc_rpc, &mut c, 1, "remote.configure", "{\"listen\":\"127.0.0.1:0\",\"persist\":true,\"keep_awake\":\"auto\"}"), b"result");
     c_port := rt_daemon::jget_u64(&cfg_res, b"direct_port", 0);
     check(t, c_port > 0, "remote.configure: enables direct TLS listener live without restart");
+    check(t, text_at(&cfg_res, b"keep_awake") == "lid", "remote.configure: keep_awake=auto upgrades off -> lid");
+    ka_on := sub(&rpc(&mut rc_rpc, &mut c, 10, "remote.configure", "{\"keep_awake\":\"on\",\"persist\":true}"), b"result");
+    check(t, text_at(&ka_on, b"keep_awake") == "on", "remote.configure: keep_awake=on updates live");
+    ka_auto_keep := sub(&rpc(&mut rc_rpc, &mut c, 11, "remote.configure", "{\"keep_awake\":\"auto\",\"persist\":true}"), b"result");
+    check(t, text_at(&ka_auto_keep, b"keep_awake") == "on", "remote.configure: keep_awake=auto preserves explicit on");
+    ka_off := sub(&rpc(&mut rc_rpc, &mut c, 12, "remote.configure", "{\"keep_awake\":\"off\",\"persist\":true}"), b"result");
+    check(t, (text_at(&ka_off, b"keep_awake") == "off") && !rt_daemon::jget_bool(&ka_off, b"keep_awake_active"), "remote.configure: keep_awake=off disables sleep inhibitor");
     pc := sub(&rpc(&mut rc_rpc, &mut c, 2, "pair.create", "{}"), b"result");
     pc_uri := text_at(&pc, b"uri");
     pc_lan := text_at(&pc, b"lan_hint");

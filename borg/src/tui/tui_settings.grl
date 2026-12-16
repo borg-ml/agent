@@ -1244,7 +1244,7 @@ fn setting_rows(v: &SettingsValues) -> SettingRow[] {
     rows.push(row(.Dictation, SECTION_SYSTEM, "Dictation", "Choose local speech recognition, accelerator and icons without starting the microphone.", action("Configure…")));
     rows.push(row(.Notifications, SECTION_NOTIFICATIONS, "Desktop notification", "Show a desktop notification when Borg finishes a turn.", choice(&["Off", "When unfocused", "Always"], v.notifications)));
     rows.push(row(.Sound, SECTION_NOTIFICATIONS, "Sound", "Play a sound when Borg finishes a turn.", choice(&["Off", "When unfocused", "Always"], v.sound)));
-    rows.push(row(.KeepAwake, SECTION_SYSTEM, "Keep computer awake", "Stop the computer from sleeping while Borg is working.", choice(&["Off", "On", "Even with lid closed"], v.keep_awake)));
+    rows.push(row(.KeepAwake, SECTION_SYSTEM, "Keep computer awake", "Stop the computer from sleeping while Borg is working or remote access is enabled.", choice(&["Off", "On", "Even with lid closed"], v.keep_awake)));
     rows.push(row(.AutoCopy, SECTION_SYSTEM, "Copy on select", "Copy text to the clipboard as soon as you select it with the mouse.", toggle(v.auto_copy)));
     rows.push(row(.KeyHints, SECTION_APPEARANCE, "Shortcut numbers", "Show numbered Ctrl/Cmd shortcuts on the status controls.", toggle(v.key_hints)));
     rows.push(row(.LanguageServers, SECTION_SYSTEM, "Language servers", "See which language servers Borg can use for code navigation and diagnostics.",
