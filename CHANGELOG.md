@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.27.4)
+## Unreleased (since 0.27.5)
+
+## 0.27.5 (2026-12-16)
 
 - Added wire-speed, PQC-authenticated file and directory transfer (`borg remote cp`):
   - `borg remote cp [--no-resume] [--quiet] [--json] <src> <dst>` pushes or pulls files and recursive directory trees (`<peer>:<path>`, preserving Windows drive letters like `C:\...`) without OpenSSH or SFTP.
