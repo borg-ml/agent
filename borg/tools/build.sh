@@ -166,11 +166,13 @@ case "$cmd" in
     }
     libdir="$prefix/lib"
     mkdir -p "$libdir"
-    if [ -f "$REPO_ROOT/native/dist/lib/libborg_client.so" ]; then
-      install -m 0755 "$REPO_ROOT/native/dist/lib/libborg_client.so" "$libdir/libborg_client.so.new"
-      mv -f "$libdir/libborg_client.so.new" "$libdir/libborg_client.so"
-      echo "Installed $libdir/libborg_client.so"
-    fi
+    for so in "$REPO_ROOT"/native/dist/lib/*.so; do
+      [ -f "$so" ] || continue
+      name="$(basename "$so")"
+      install -m 0755 "$so" "$libdir/$name.new"
+      mv -f "$libdir/$name.new" "$libdir/$name"
+      echo "Installed $libdir/$name"
+    done
     for b in borg borgd borg-relay borg-capture; do
       install_atomic "$BORG_OUT_DIR/$b" "$b"
     done

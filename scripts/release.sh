@@ -336,6 +336,14 @@ publish_github_release() {
   mkdir -p -- "$stage"
   run_build cargo build --release -p borg-display --locked
   ./borg/tools/build.sh install --release "$stage"
+  for b in borg borgd borg-relay borg-capture; do
+    if [ -x "$stage/bin/$b" ]; then
+      ldd_out="$(ldd "$stage/bin/$b")"
+      if printf '%s\n' "$ldd_out" | grep -qE "not found|$repo_root/native/dist/lib"; then
+        die "staged $b has unresolved or checkout-local shared library:\n$ldd_out"
+      fi
+    fi
+  done
   tarball=borg-x86_64-unknown-linux-gnu.tar.gz
   tar -C "$stage" -czf "$work/$tarball" bin lib share
   (cd "$work" && sha256sum "$tarball" > "$tarball.sha256")

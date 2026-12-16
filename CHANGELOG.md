@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Fixed Linux release tarball and `just install` missing `lib/libborg_tls.so` (which caused `error while loading shared libraries: libborg_tls.so` on clean Linux machines outside the build checkout), and added a release-staging `ldd` guard in `scripts/release.sh`.
+
 ## 0.27.5 (2026-12-16)
 
 - Added wire-speed, PQC-authenticated file and directory transfer (`borg remote cp`):
