@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.27.4)
 
+- Added wire-speed, PQC-authenticated file and directory transfer (`borg remote cp`):
+  - `borg remote cp [--no-resume] [--quiet] [--json] <src> <dst>` pushes or pulls files and recursive directory trees (`<peer>:<path>`, preserving Windows drive letters like `C:\...`) without OpenSSH or SFTP.
+  - Control plane (`PEER_KIND_TRANSFER_REQ`/`RES`, `remote.transfer` RPC) exchanges an ephemeral ML-DSA-65 TLS 1.3 certificate PEM and single-use 256-bit CSPRNG token over the paired Hybrid PQC tunnel; data streams directly over cert-pinned TLS 1.3 (`X25519MLKEM768` + `AES-256-GCM`) in 256 KiB frames preferring LAN Ethernet first with automatic Tailscale fallback (>260 MiB/s), atomic `.borg-part` -> rename writes, and idempotent crash-safe resume-skip.
+
 - Added native SSH-free remote shell execution over Borg's paired Hybrid PQC peer tunnel:
   - `borg remote exec <peer> [--cwd DIR] [--shell auto|powershell|pwsh|cmd|sh|bash] [--timeout SECS] [--json] [--] <cmd...>` executes commands directly on paired peer hosts (Linux, macOS, Windows) with streamed stdout/stderr, preserved exit codes, and zero OpenSSH server or `authorized_keys` setup.
   - Code Mode `borg.exec(cmd, host="<peer>", ...)` and local `remote.exec` async RPC dispatch bidirectionally over live outbound or inbound paired tunnels; `borg up --no-exec` / `--exec` (`[remote] allow_peer_exec`) lets hosts opt out or re-enable live.

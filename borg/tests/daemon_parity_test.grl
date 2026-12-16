@@ -1171,6 +1171,20 @@ fn test_peers(t: &mut Tally, mock: &str) {
     check(t, rt_daemon::jget_bool(&en_res, b"allow_peer_exec"), "remote.configure: allow_peer_exec=true re-enables peer exec");
     rpc_close(&rc_rev);
 
+    // PQC control-plane transfer negotiation (`remote.transfer` over zero-CA PQC tunnel).
+    xf_res := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 35, "remote.transfer", "{\"peer\":\"host-c\",\"mode\":\"push\",\"path\":\"/tmp/xfer-dst\"}"), b"result");
+    xf_port := rt_daemon::jget_u64(&xf_res, b"port", 0);
+    xf_tok := text_at(&xf_res, b"token_hex");
+    xf_pem := text_at(&xf_res, b"cert_pem");
+    check(t, rt_daemon::jget_bool(&xf_res, b"ok") && (xf_port > 0) && (xf_tok.len() == 64) && contains(xf_pem.bytes(), b"BEGIN CERTIFICATE"), f"remote.transfer: opens ephemeral port with 256-bit token and pinned ML-DSA-65 cert ({xf_port}, tok={xf_tok.len()}, pem={xf_pem.len()})");
+    // Ensure allow_peer_exec=false also blocks remote.transfer.
+    mut rc_xf := rpc_open(&f"{root_c}/run/borgd.sock");
+    _ := rpc(&mut rc_xf, &mut c, 43, "remote.configure", "{\"allow_peer_exec\":false,\"persist\":false}");
+    xf_den := rpc_two(&mut rd_rpc, &mut d, &mut c, 36, "remote.transfer", "{\"peer\":\"host-c\",\"mode\":\"pull\",\"path\":\"/tmp/x\"}");
+    check(t, contains(text_at(&xf_den, b"error").bytes(), b"disabled"), f"remote.transfer: blocked when allow_peer_exec=false ({json::to_text(&xf_den)})");
+    _ := rpc(&mut rc_xf, &mut c, 44, "remote.configure", "{\"allow_peer_exec\":true,\"persist\":false}");
+    rpc_close(&rc_xf);
+
     // Code Mode `borg.exec(..., host="host-c")` routes transparently over the PQC peer tunnel.
     d_sid_txt := rt_daemon::uuid_text(&draw);
     cm_res := sub(&rpc_two(&mut rd_rpc, &mut d, &mut c, 34, "agent_mcp.call", &f"{{\"session_id\":\"{d_sid_txt}\",\"name\":\"runtime_exec\",\"arguments\":{{\"action\":\"remote exec\",\"code\":\"r = borg.exec('printf codemode-peer-ok', host='host-c'); print(r['stdout'], r['exit_code'], r['host'])\"}}}}"), b"result");

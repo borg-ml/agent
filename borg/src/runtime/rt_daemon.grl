@@ -28,6 +28,7 @@ use borg_state_machines;
 use net_http;
 use net_mux;
 use net_tunnel;
+use net_xfer;
 use net_endpoints;
 use net_push;
 use rt_durable;
@@ -1610,6 +1611,17 @@ struct PendingRemoteExec {
     deadline_ms: u64
 }
 
+// An in-flight `remote.transfer` waiting for the peer to open an ephemeral TLS 1.3 data port.
+struct PendingRemoteTransfer {
+    req_id: string,
+    peer_host: string,
+    peer_name: string,
+    rpc_peer_id: u64,
+    rpc_req_id: json::Value,
+    started_ms: u64,
+    deadline_ms: u64
+}
+
 // Non-blocking `agent_mcp.call` (`runtime_exec`/`python`) driven from `Daemon::step()`.
 struct PendingMcpCell {
     peer_id: u64,
@@ -2599,6 +2611,10 @@ pub struct Daemon {
     mcp_cells: PendingMcpCell[],
     peer_exec_jobs: PeerExecJob[],
     remote_execs: PendingRemoteExec[],
+    xfer_tls_ctx: u64,
+    xfer_cert_pem: u8[],
+    xfers: net_xfer::ServerTransfer[],
+    remote_xfers: PendingRemoteTransfer[],
     mem_cmds: string[],
     mem_blobs: MemBlob[],
     mem_blobs_bytes: u64,
@@ -3238,6 +3254,10 @@ impl Daemon {
             mcp_cells: PendingMcpCell[],
             peer_exec_jobs: PeerExecJob[],
             remote_execs: PendingRemoteExec[],
+            xfer_tls_ctx: 0,
+            xfer_cert_pem: u8[],
+            xfers: net_xfer::ServerTransfer[],
+            remote_xfers: PendingRemoteTransfer[],
             mem_cmds: string[],
             mem_blobs: MemBlob[],
             mem_blobs_bytes: 0,
@@ -4884,7 +4904,19 @@ impl Daemon {
                 ev.push(net_tunnel::POLLIN);
             }
         }
-        if (self.mcp_cells.len() > 0) || (self.peer_exec_jobs.len() > 0) || (self.remote_execs.len() > 0) {
+        for x in &self.xfers {
+            xfd := x.poll_fd();
+            if xfd >= 0 {
+                fds.push(xfd);
+                ev.push(x.poll_events());
+            }
+            if x.has_pending() {
+                timeout = 0;
+            } else {
+                timeout = timeout.min(15);
+            }
+        }
+        if (self.mcp_cells.len() > 0) || (self.peer_exec_jobs.len() > 0) || (self.remote_execs.len() > 0) || (self.remote_xfers.len() > 0) {
             timeout = timeout.min(15);
         }
         if self.reaping.len() > 0 {
@@ -4984,6 +5016,7 @@ impl Daemon {
         self.step_mcp_auth();
         self.step_peers();
         self.step_peer_execs();
+        self.step_xfers();
         self.step_lsp();
         self.expire_pairings();
         for i in self.conns.len() {
@@ -18309,6 +18342,10 @@ impl Daemon {
             self.start_remote_exec_rpc(i, id, &params);
             return true;
         }
+        if method == "remote.transfer" {
+            self.start_remote_transfer_rpc(i, id, &params);
+            return true;
+        }
         if method != "agent_mcp.call" {
             return false;
         }
@@ -19051,6 +19088,10 @@ impl Daemon {
             self.handle_peer_exec_chunk(peer_host, &f.payload);
         } else if f.kind == rt_peers::PEER_KIND_EXEC_RES {
             self.handle_peer_exec_res(peer_host, &f.payload);
+        } else if f.kind == rt_peers::PEER_KIND_TRANSFER_REQ {
+            self.handle_peer_transfer_req(conn_id, peer_host, &f.payload);
+        } else if f.kind == rt_peers::PEER_KIND_TRANSFER_RES {
+            self.handle_peer_transfer_res(peer_host, &f.payload);
         }
     }
 
@@ -19432,6 +19473,282 @@ impl Daemon {
                 reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("error", jstr(e.message.bytes()))]));
                 self.send_json_line_to_peer(pid, reply.bytes());
             }
+        }
+    }
+
+
+    // ---- wire-speed PQC-authenticated file/directory transfer (`borg remote cp`) --------------
+
+    fn ensure_xfer_tls(&mut self) -> bool {
+        if (self.xfer_tls_ctx != 0) && (self.xfer_cert_pem.len() > 0) {
+            return true;
+        }
+        match net_tunnel::tls_ephemeral(net_xfer::XFER_SNI.bytes()) {
+            t: net_tunnel::EphemeralTls => {
+                self.xfer_tls_ctx = t.ctx;
+                self.xfer_cert_pem = t.cert_pem;
+                true
+            },
+            e: net_tunnel::NetError => false
+        }
+    }
+
+    fn send_transfer_err_frame(&mut self, conn_id: u64, peer_host: &[u8], req_id: &[u8], err: &[u8]) {
+        doc := jobj(json::Member[
+            jm("req_id", jstr(req_id)),
+            jm("ok", jbool(false)),
+            jm("error", jstr(err))
+        ]);
+        frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_TRANSFER_RES, payload: json::to_text(&doc).bytes().copy() };
+        self.send_peer_frame_to(conn_id, peer_host, &frame);
+    }
+
+    fn handle_peer_transfer_req(&mut self, conn_id: u64, peer_host: &[u8], payload: &[u8]) {
+        v := match json::parse(payload) {
+            x: json::Value => x,
+            e: json::Error => { return; }
+        };
+        req_id := jget_str(&v, b"req_id");
+        if req_id.len() == 0 {
+            return;
+        }
+        if !self.cfg.allow_peer_exec {
+            self.send_transfer_err_frame(conn_id, peer_host, req_id.bytes(), b"remote file transfer is disabled on this host (enable with `borg up --exec`)");
+            return;
+        }
+        if self.xfers.len() >= 8 {
+            self.send_transfer_err_frame(conn_id, peer_host, req_id.bytes(), b"too many concurrent file transfers on this host");
+            return;
+        }
+        mode := jget_str(&v, b"mode");
+        if (mode != "push") && (mode != "pull") {
+            self.send_transfer_err_frame(conn_id, peer_host, req_id.bytes(), b"transfer mode must be push or pull");
+            return;
+        }
+        mut path := jget_str(&v, b"path").bytes().trim().text();
+        if path.len() == 0 {
+            path = self.cfg.workspace.bytes().text();
+        }
+        resume := match v.get("resume") {
+            Some(x) => x.as_bool() ?? true,
+            None => true
+        };
+        if !self.ensure_xfer_tls() {
+            self.send_transfer_err_frame(conn_id, peer_host, req_id.bytes(), b"cannot create ephemeral TLS 1.3 transfer identity");
+            return;
+        }
+        mut tok := u8[0; 32];
+        rc := unsafe { ffi_sys::borg_csprng(&mut tok) };
+        if rc != 0 {
+            self.send_transfer_err_frame(conn_id, peer_host, req_id.bytes(), b"CSPRNG unavailable for transfer token");
+            return;
+        }
+        loopback_only := self.cfg.listen.starts_with("127.0.0.1");
+        bind_addr := if loopback_only { "127.0.0.1:0".to_string() } else { "0.0.0.0:0".to_string() };
+        now := mono_ms();
+        started := match net_xfer::ServerTransfer::start(req_id.bytes().text(), mode == "push", path.bytes(), resume, &tok, bind_addr.bytes(), self.xfer_tls_ctx, now) {
+            x: (net_xfer::ServerTransfer, u64) => x,
+            err: string => {
+                self.send_transfer_err_frame(conn_id, peer_host, req_id.bytes(), err.bytes());
+                return;
+            }
+        };
+        (xfer, port) := started;
+        self.xfers.push(xfer);
+
+        mut lan_json := json::Value[];
+        mut ts_ip := "".to_string();
+        if loopback_only {
+            lan_json.push(jstr(b"127.0.0.1"));
+        } else {
+            ep := self.cached_endpoints(false);
+            for ip in &ep.lan_ips {
+                lan_json.push(jstr(ip.bytes()));
+            }
+            if ep.tailscale_online && (ep.tailscale_ip.len() > 0) {
+                ts_ip = ep.tailscale_ip.bytes().text();
+            }
+        }
+        tok_hex := net_tunnel::hex(&tok);
+        doc := jobj(json::Member[
+            jm("req_id", jstr(req_id.bytes())),
+            jm("ok", jbool(true)),
+            jm("port", jint(port)),
+            jm("token_hex", jstr(&tok_hex)),
+            jm("cert_pem", jstr(&self.xfer_cert_pem)),
+            jm("sni", jstr(net_xfer::XFER_SNI.bytes())),
+            jm("lan_ips", json::Value::Array(lan_json)),
+            jm("tailscale_ip", jstr(ts_ip.bytes()))
+        ]);
+        frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_TRANSFER_RES, payload: json::to_text(&doc).bytes().copy() };
+        self.send_peer_frame_to(conn_id, peer_host, &frame);
+    }
+
+    fn push_unique_addr(addrs: &mut string[], host: &[u8], port: u64) {
+        h := host.trim();
+        if (h.len() == 0) || (h == b"0.0.0.0") || (h == b"::") || (h == b"*") {
+            return;
+        }
+        cand := if h.find(":").is_some() { f"[{h.text()}]:{port}" } else { f"{h.text()}:{port}" };
+        for existing in addrs {
+            if existing.bytes() == cand.bytes() {
+                return;
+            }
+        }
+        addrs.push(cand);
+    }
+
+    fn handle_peer_transfer_res(&mut self, peer_host: &[u8], payload: &[u8]) {
+        v := match json::parse(payload) {
+            x: json::Value => x,
+            e: json::Error => { return; }
+        };
+        req_id := jget_str(&v, b"req_id");
+        mut idx: u64 = 0;
+        mut found := false;
+        for k in self.remote_xfers.len() {
+            if (self.remote_xfers[k].req_id == req_id) && (self.remote_xfers[k].peer_host.bytes() == peer_host) {
+                idx = k;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return;
+        }
+        rx := self.remote_xfers.remove(idx);
+        if !jget_bool(&v, b"ok") {
+            err := jget_str(&v, b"error");
+            msg := if err.len() > 0 { err } else { "peer refused file transfer".to_string() };
+            reply := json::to_text(&jobj(json::Member[jm("id", rx.rpc_req_id), jm("error", jstr(msg.bytes()))]));
+            self.send_json_line_to_peer(rx.rpc_peer_id, reply.bytes());
+            return;
+        }
+        port := jget_u64(&v, b"port", 0);
+        tok_hex := jget_str(&v, b"token_hex");
+        cert_pem := jget_str(&v, b"cert_pem");
+        mut sni := jget_str(&v, b"sni");
+        if sni.len() == 0 {
+            sni = net_xfer::XFER_SNI.bytes().text();
+        }
+        // Build ordered unique candidate addresses: LAN first (full Ethernet wire speed), then
+        // Tailscale, then the host IP of our existing direct/active peer tunnel as fallback.
+        mut addrs := string[];
+        for lip in jget_strs(&v, b"lan_ips") {
+            Daemon::push_unique_addr(&mut addrs, lip.bytes(), port);
+        }
+        ts_ip := jget_str(&v, b"tailscale_ip");
+        if ts_ip.len() > 0 {
+            Daemon::push_unique_addr(&mut addrs, ts_ip.bytes(), port);
+        }
+        if self.peers.len() > 0 {
+            if let Some(eps) = self.peers[0].peer_endpoints(peer_host) {
+                (ep_ts, ep_dir, ep_act) := eps;
+                if let Some(hp) = net_tunnel::split_host_port(ep_dir.bytes()) {
+                    Daemon::push_unique_addr(&mut addrs, &hp.0, port);
+                }
+                if let Some(hp) = net_tunnel::split_host_port(ep_act.bytes()) {
+                    Daemon::push_unique_addr(&mut addrs, &hp.0, port);
+                }
+                if let Some(hp) = net_tunnel::split_host_port(ep_ts.bytes()) {
+                    Daemon::push_unique_addr(&mut addrs, &hp.0, port);
+                }
+            }
+        }
+        mut addrs_json := json::Value[];
+        for a in &addrs {
+            addrs_json.push(jstr(a.bytes()));
+        }
+        res := jobj(json::Member[
+            jm("ok", jbool(true)),
+            jm("peer", jstr(rx.peer_name.bytes())),
+            jm("host_id", jstr(rx.peer_host.bytes())),
+            jm("port", jint(port)),
+            jm("token_hex", jstr(tok_hex.bytes())),
+            jm("cert_pem", jstr(cert_pem.bytes())),
+            jm("sni", jstr(sni.bytes())),
+            jm("addrs", json::Value::Array(addrs_json))
+        ]);
+        reply := json::to_text(&jobj(json::Member[jm("id", rx.rpc_req_id), jm("result", res)]));
+        self.send_json_line_to_peer(rx.rpc_peer_id, reply.bytes());
+    }
+
+    fn start_remote_transfer_rpc(&mut self, i: u64, req_id: json::Value, params: &json::Value) {
+        mut peer := jget_str(params, b"peer").bytes().trim().text();
+        if peer.len() == 0 {
+            peer = jget_str(params, b"host").bytes().trim().text();
+        }
+        mode := jget_str(params, b"mode").bytes().trim().text();
+        path := jget_str(params, b"path");
+        resume := match params.get("resume") {
+            Some(x) => x.as_bool() ?? true,
+            None => true
+        };
+        pid := self.conns[i].id;
+        if (mode != "push") && (mode != "pull") {
+            reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("error", jstr(b"remote.transfer mode must be push or pull"))]));
+            self.send_json_line_to_peer(pid, reply.bytes());
+            return;
+        }
+        resolved := match self.resolve_live_peer(peer.bytes()) {
+            x: (string, string, u64) => x,
+            e: DaemonError => {
+                reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("error", jstr(e.message.bytes()))]));
+                self.send_json_line_to_peer(pid, reply.bytes());
+                return;
+            }
+        };
+        (peer_host, peer_name, inbound_cid) := resolved;
+        rid := uuid_text(&new_uuid());
+        doc := jobj(json::Member[
+            jm("req_id", jstr(rid.bytes())),
+            jm("mode", jstr(mode.bytes())),
+            jm("path", jstr(path.bytes())),
+            jm("resume", jbool(resume))
+        ]);
+        frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_TRANSFER_REQ, payload: json::to_text(&doc).bytes().copy() };
+        if !self.send_peer_frame_to(inbound_cid, peer_host.bytes(), &frame) {
+            reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("error", jstr(f"could not reach peer `{peer_name}`".bytes()))]));
+            self.send_json_line_to_peer(pid, reply.bytes());
+            return;
+        }
+        now := mono_ms();
+        self.remote_xfers.push(PendingRemoteTransfer {
+            req_id: rid,
+            peer_host,
+            peer_name,
+            rpc_peer_id: pid,
+            rpc_req_id: req_id,
+            started_ms: now,
+            deadline_ms: now + 15000
+        });
+    }
+
+    fn step_xfers(&mut self) {
+        now := mono_ms();
+        mut k: u64 = 0;
+        while k < self.xfers.len() {
+            self.xfers[k].step(now);
+            if self.xfers[k].is_done() {
+                self.xfers.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        k = 0;
+        while k < self.remote_xfers.len() {
+            if !self.peer_alive(self.remote_xfers[k].rpc_peer_id) {
+                self.remote_xfers.remove(k);
+                continue;
+            }
+            if now >= self.remote_xfers[k].deadline_ms {
+                rx := self.remote_xfers.remove(k);
+                msg := f"timed out waiting for transfer channel from `{rx.peer_name}`";
+                reply := json::to_text(&jobj(json::Member[jm("id", rx.rpc_req_id), jm("error", jstr(msg.bytes()))]));
+                self.send_json_line_to_peer(rx.rpc_peer_id, reply.bytes());
+                continue;
+            }
+            k += 1;
         }
     }
 
@@ -22311,6 +22628,14 @@ impl Daemon {
             tool_builtins::terminate(&job.proc, 200);
             tool_builtins::close_fd(job.proc.stdout_fd);
             tool_builtins::close_fd(job.proc.stderr_fd);
+        }
+        while self.xfers.len() > 0 {
+            mut x := self.xfers.remove(0);
+            x.close();
+        }
+        if self.xfer_tls_ctx != 0 {
+            net_tunnel::tls_server_ctx_free(self.xfer_tls_ctx);
+            self.xfer_tls_ctx = 0;
         }
         for si in self.sessions.len() {
             while self.sessions[si].acp.len() > 0 {

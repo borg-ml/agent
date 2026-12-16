@@ -15,6 +15,7 @@ use ffi_sys;
 use ffi_media;
 use ffi_push;
 use net_tunnel;
+use net_xfer;
 use net_endpoints;
 use borg_service;
 use prov_acp;
@@ -1296,6 +1297,7 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
             println(f"  host id    {host_id_s}");
             println(f"  target     host:{label}");
             println(f"  run shell  borg remote exec {label} '<cmd>'");
+            println(f"  copy files borg remote cp <src> {label}:<dst>");
             println(f"  run task   borg remote run {label} '<prompt>'");
         }
         return 0;
@@ -1356,6 +1358,7 @@ Commands:
   enroll <borg-pair://v2/...> [--name L]   enroll another host as a remote peer
   exec <peer> [--cwd D] [--shell S] [--timeout S] [--] <cmd...>
                                            run a shell command directly on a paired peer (no SSH)
+  cp [--no-resume] [--quiet] <src> <dst>   wire-speed TLS 1.3 file/dir copy (<peer>:<path>)
   run <peer> <prompt...> [--cwd DIR]       spawn & run a task on a paired peer host
   sync [--session <id>] [--send-pending]   refresh peer discovery, retry pending messages
   pair [--relay <url>] [--ttl <secs>]      create a pairing URI and show its QR code
@@ -1383,6 +1386,8 @@ fn remote(rest: &u8[][]) -> u64 {
     }
     mut json_out := false;
     mut send_pending := false;
+    mut no_resume := false;
+    mut quiet_out := false;
     mut words := u8[][];
     mut name := u8[];
     mut session := u8[];
@@ -1416,6 +1421,14 @@ fn remote(rest: &u8[][]) -> u64 {
         }
         if a == "--send-pending" {
             send_pending = true;
+            continue;
+        }
+        if a == "--no-resume" {
+            no_resume = true;
+            continue;
+        }
+        if (a == "--quiet") || (a == "-q") {
+            quiet_out = true;
             continue;
         }
         if !a.starts_with("--") {
@@ -1483,6 +1496,95 @@ fn remote(rest: &u8[][]) -> u64 {
         if name.len() != 0 {
             params.push(jm("name", js(&name)));
         }
+    } else if sub == "cp" {
+        if words.len() != 2 {
+            println("usage: borg remote cp [--no-resume] [--quiet] [--json] <src> <dst>");
+            println("  Push: borg remote cp /local/path <peer>:/remote/path");
+            println("  Pull: borg remote cp <peer>:/remote/path /local/path");
+            return 2;
+        }
+        s_spec := net_xfer::parse_remote_spec(&words[0]);
+        d_spec := net_xfer::parse_remote_spec(&words[1]);
+        if s_spec.is_remote == d_spec.is_remote {
+            println("borg remote cp: exactly one of <src> or <dst> must be <peer>:<path>");
+            return 2;
+        }
+        is_push := d_spec.is_remote;
+        peer_name := if is_push { d_spec.peer.bytes().copy() } else { s_spec.peer.bytes().copy() };
+        rem_path := if is_push { d_spec.path.bytes().copy() } else { s_spec.path.bytes().copy() };
+        loc_path := if is_push { words[0].copy() } else { words[1].copy() };
+        mode_s := if is_push { "push".bytes().copy() } else { "pull".bytes().copy() };
+        tp := json::Value::Object(json::Member[
+            jm("peer", js(&peer_name)),
+            jm("mode", js(&mode_s)),
+            jm("path", js(&rem_path)),
+            jm("resume", json::Value::Bool(!no_resume))
+        ]);
+        let Some(reply) = call_borgd_timeout("borg remote cp", b"remote.transfer", tp, 20000) else {
+            return 1;
+        };
+        let Some(r) = reply.get("result") else {
+            return 1;
+        };
+        tok_hex := field_text(r, "token_hex");
+        let Some(tok_raw) = net_tunnel::unhex(&tok_hex) else {
+            println("borg remote cp: peer returned invalid transfer token");
+            return 1;
+        };
+        cert_pem := field_text(r, "cert_pem");
+        mut sni := field_text(r, "sni");
+        if sni.len() == 0 {
+            sni = net_xfer::XFER_SNI.bytes().copy();
+        }
+        mut addrs := string[];
+        if let Some(av) = r.get("addrs") {
+            if let Some(arr) = av.as_array() {
+                for it in arr {
+                    if let Some(s) = it.as_str() {
+                        addrs.push(s.bytes().text());
+                    }
+                }
+            }
+        }
+        show_prog := !json_out && !quiet_out;
+        sum := if is_push {
+            net_xfer::run_push(&loc_path, &addrs, &cert_pem, &sni, &tok_raw, show_prog)
+        } else {
+            net_xfer::run_pull(&loc_path, !no_resume, &addrs, &cert_pem, &sni, &tok_raw, show_prog)
+        };
+        if json_out {
+            out := json::Value::Object(json::Member[
+                jm("ok", json::Value::Bool(sum.ok)),
+                jm("mode", js(&mode_s)),
+                jm("peer", js(&field_text(r, "peer"))),
+                jm("host_id", js(&field_text(r, "host_id"))),
+                jm("addr", js(sum.addr.bytes())),
+                jm("cipher", js(sum.cipher.bytes())),
+                jm("files", json::Value::Int(sum.files.i64())),
+                jm("bytes", json::Value::Int(sum.bytes.i64())),
+                jm("skipped_files", json::Value::Int(sum.skipped_files.i64())),
+                jm("skipped_bytes", json::Value::Int(sum.skipped_bytes.i64())),
+                jm("duration_ms", json::Value::Int(sum.duration_ms.i64())),
+                jm("error", js(sum.error.bytes()))
+            ]);
+            println(json::to_text(&out));
+            return if sum.ok { 0 } else { 1 };
+        }
+        if !sum.ok {
+            println(f"borg remote cp: {sum.error}");
+            return 1;
+        }
+        dur_ms := if sum.duration_ms > 0 { sum.duration_ms } else { 1 };
+        mbps10 := (sum.bytes * 10000) / (dur_ms * 1048576);
+        secs10 := dur_ms / 100;
+        dir_word := if is_push { "to" } else { "from" };
+        plabel := text(&field_text(r, "peer"));
+        mut skip_note := "".to_string();
+        if sum.skipped_files > 0 {
+            skip_note = f", skipped {sum.skipped_files} unchanged ({net_xfer::fmt_bytes(sum.skipped_bytes)})";
+        }
+        println(f"Copied {sum.files} file(s) ({net_xfer::fmt_bytes(sum.bytes)}) {dir_word} {plabel} via {sum.addr} in {secs10 / 10}.{secs10 % 10}s ({mbps10 / 10}.{mbps10 % 10} MiB/s){skip_note}");
+        return 0;
     } else if sub == "exec" {
         if words.len() < 2 {
             println("usage: borg remote exec <peer> [--cwd <dir>] [--shell auto|powershell|cmd|sh|bash] [--timeout <secs>] [--json] [--] <cmd...>");

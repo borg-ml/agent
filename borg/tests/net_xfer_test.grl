@@ -1,0 +1,240 @@
+module net_xfer_test;
+
+use fs;
+use env;
+use time;
+use ffi_sys;
+use net_tunnel;
+use net_xfer;
+
+struct Tally {
+    passed: u64,
+    failed: u64
+}
+
+fn check(t: &mut Tally, cond: bool, msg: &str) {
+    if cond {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL: {msg}");
+    }
+}
+
+fn run_server_mode(args: &string[]) -> u64 {
+    // args: [exe, "--serve", mode, base_path, resume_01, tok_hex, ready_file]
+    if args.len() < 7 {
+        return 2;
+    }
+    mode_push := args[2] == "push";
+    base_path := args[3].bytes();
+    resume := args[4] == "1";
+    tok := net_tunnel::unhex(args[5].bytes()) ?? return 3;
+    ready_file := args[6].bytes();
+
+    eph := match net_tunnel::tls_ephemeral(net_xfer::XFER_SNI.bytes()) {
+        t: net_tunnel::EphemeralTls => t,
+        e: net_tunnel::NetError => { return 4; }
+    };
+    now := unsafe { ffi_sys::borg_mono_ms() };
+    started := match net_xfer::ServerTransfer::start("test".to_string(), mode_push, base_path, resume, &tok, b"127.0.0.1:0", eph.ctx, now) {
+        x: (net_xfer::ServerTransfer, u64) => x,
+        err: string => {
+            net_tunnel::tls_server_ctx_free(eph.ctx);
+            return 5;
+        }
+    };
+    (mut xfer, port) := started;
+    meta := f"{port}\n{eph.cert_pem.text()}";
+    fs::write_atomic(ready_file, meta.bytes()) ?? ();
+
+    deadline := now + 15000;
+    while !xfer.is_done() {
+        cur := unsafe { ffi_sys::borg_mono_ms() };
+        if cur >= deadline {
+            break;
+        }
+        fd := xfer.poll_fd();
+        if (fd >= 0) && !xfer.has_pending() {
+            mut fds := i32[];
+            mut ev := u64[];
+            fds.push(fd);
+            ev.push(xfer.poll_events());
+            _ := net_tunnel::poll_fds(&fds, &ev, 20);
+        }
+        xfer.step(unsafe { ffi_sys::borg_mono_ms() });
+    }
+    xfer.close();
+    net_tunnel::tls_server_ctx_free(eph.ctx);
+    0
+}
+
+fn spawn_server(exe: &str, mode: &str, base: &str, resume: bool, tok_hex: &str, ready_file: &str) -> (ffi_sys::BorgProc, u64, u8[]) {
+    fs::remove_file(ready_file.bytes()).ignore();
+    mut argv := u8[][];
+    argv.push(f"{exe}\0".bytes().copy());
+    argv.push("--serve\0".bytes().copy());
+    argv.push(f"{mode}\0".bytes().copy());
+    argv.push(f"{base}\0".bytes().copy());
+    argv.push(if resume { "1\0".bytes().copy() } else { "0\0".bytes().copy() });
+    argv.push(f"{tok_hex}\0".bytes().copy());
+    argv.push(f"{ready_file}\0".bytes().copy());
+    mut ptrs := u8[];
+    for a in &argv {
+        w := a.data_addr();
+        for k in 8 {
+            ptrs.push(((w >> (8 * k)) & 255).u8());
+        }
+    }
+    for k in 8 {
+        ptrs.push(0);
+    }
+    mut proc: ffi_sys::BorgProc;
+    unsafe {
+        opts := ffi_sys::BorgSpawnOpts {
+            path: argv[0].cptr(),
+            argv: ptrs.cptr(),
+            envp: CPtr::null(),
+            cwd: CPtr::null(),
+            flags: ffi_sys::BORG_SPAWN_NEW_SESSION,
+            stdin_mode: ffi_sys::BORG_STDIO_NULL,
+            stdout_mode: ffi_sys::BORG_STDIO_NULL,
+            stderr_mode: ffi_sys::BORG_STDIO_NULL,
+            rlimit_as_bytes: 0,
+            rlimit_nofile: 0
+        };
+        _ := ffi_sys::borg_proc_spawn(opts, &mut proc);
+    }
+    mut port: u64 = 0;
+    mut cert := u8[];
+    for _ in 200 {
+        if fs::exists(ready_file.bytes()) {
+            raw := fs::read(ready_file.bytes()) ?? u8[];
+            if let Some(nl) = raw.find("\n") {
+                port = net_tunnel::parse_dec(&raw[0..nl]) ?? 0;
+                cert = raw[nl + 1..raw.len()].copy();
+                break;
+            }
+        }
+        time::sleep_ms(10).ignore();
+    }
+    (proc, port, cert)
+}
+
+fn wait_server(proc: &ffi_sys::BorgProc) {
+    mut st := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+    for _ in 200 {
+        rc := unsafe { ffi_sys::borg_proc_try_wait(proc.id, &mut st) };
+        if (rc != 0) || (st.state != ffi_sys::BORG_PROC_RUNNING) {
+            return;
+        }
+        time::sleep_ms(10).ignore();
+    }
+    unsafe { ffi_sys::borg_proc_signal_group(proc.id, proc.pgid, 9); }
+}
+
+pub fn main() -> u64 {
+    net_tunnel::ignore_sigpipe();
+    args := env::args();
+    if (args.len() >= 2) && (args[1] == "--serve") {
+        return run_server_mode(&args);
+    }
+    exe := args[0].bytes().text();
+
+    mut t := Tally { passed: 0, failed: 0 };
+
+    // 1. parse_remote_spec unit tests (Windows drive letters vs <peer>:<path>)
+    s1 := net_xfer::parse_remote_spec(b"C:\\Users\\thesd\\file.txt");
+    check(&mut t, !s1.is_remote && (s1.path == "C:\\Users\\thesd\\file.txt"), "parse_remote_spec: Windows C:\\ path is local");
+    s2 := net_xfer::parse_remote_spec(b"d:/Games/GTA6");
+    check(&mut t, !s2.is_remote, "parse_remote_spec: Windows d:/ path is local");
+    s3 := net_xfer::parse_remote_spec(b"BigBorgus:C:\\Users\\thesd\\file.txt");
+    check(&mut t, s3.is_remote && (s3.peer == "BigBorgus") && (s3.path == "C:\\Users\\thesd\\file.txt"), "parse_remote_spec: peer:C:\\... parses peer and Windows path");
+    s4 := net_xfer::parse_remote_spec(b"./dir/weird:name");
+    check(&mut t, !s4.is_remote, "parse_remote_spec: slash before colon is local");
+    s5 := net_xfer::parse_remote_spec(b"archlinux:/home/shulgin/abundance");
+    check(&mut t, s5.is_remote && (s5.peer == "archlinux") && (s5.path == "/home/shulgin/abundance"), "parse_remote_spec: Unix remote path");
+
+    // 2. safe_rel_path & normalize_slashes unit tests
+    check(&mut t, net_xfer::safe_rel_path(b"sub/dir/file.dat"), "safe_rel_path: normal nested path ok");
+    check(&mut t, !net_xfer::safe_rel_path(b"../escape"), "safe_rel_path: rejects parent traversal");
+    check(&mut t, !net_xfer::safe_rel_path(b"a/../b"), "safe_rel_path: rejects embedded ..");
+    check(&mut t, !net_xfer::safe_rel_path(b"/abs/path"), "safe_rel_path: rejects leading slash");
+    check(&mut t, !net_xfer::safe_rel_path(b"C:drive"), "safe_rel_path: rejects colon");
+    check(&mut t, net_xfer::normalize_slashes(b"C:\\Users\\foo\\") == b"C:/Users/foo", "normalize_slashes: converts backslashes and trims trailing slash");
+
+    // 3. Live TLS 1.3 pinned push, 0-byte file, directory sync, resume-skip, pull, bad token, wrong cert
+    mut rnd := u8[0; 8];
+    unsafe { ffi_sys::borg_csprng(&mut rnd); }
+    root := f"/tmp/borg-net-xfer-test-{net_tunnel::hex(&rnd).text()}";
+    src_dir := f"{root}/src";
+    dst_dir := f"{root}/dst";
+    pull_dir := f"{root}/pulled";
+    fs::create_dir_all(f"{src_dir}/nested".bytes()) ?? ();
+    fs::create_dir_all(f"{src_dir}/empty_sub".bytes()) ?? ();
+    mut big_data := u8[];
+    for i in 600000 {
+        big_data.push(((i * 31 + 7) & 255).u8());
+    }
+    fs::write(f"{src_dir}/big.bin".bytes(), &big_data) ?? ();
+    fs::write(f"{src_dir}/zero.bin".bytes(), b"") ?? ();
+    fs::write(f"{src_dir}/nested/hello.txt".bytes(), b"hello-nested") ?? ();
+    fs::write(f"{src_dir}/ignore.borg-part".bytes(), b"stray-part") ?? ();
+
+    mut tok := u8[0; 32];
+    unsafe { ffi_sys::borg_csprng(&mut tok); }
+    tok_hex := net_tunnel::hex(&tok).text();
+    ready := f"{root}/ready.txt";
+
+    // 3a. Push directory
+    (p1, port1, cert1) := spawn_server(&exe, "push", &dst_dir, true, &tok_hex, &ready);
+    check(&mut t, (port1 > 0) && (cert1.len() > 200), "server bound ephemeral port and ML-DSA-65 cert");
+    addrs1 := string[f"127.0.0.1:{port1}"];
+    sum1 := net_xfer::run_push(src_dir.bytes(), &addrs1, &cert1, net_xfer::XFER_SNI.bytes(), &tok, false);
+    wait_server(&p1);
+    check(&mut t, sum1.ok && (sum1.files == 3) && (sum1.bytes == 600012) && (sum1.skipped_files == 0), f"push dir: copied 3 files including 0-byte, ignored .borg-part (ok={sum1.ok} files={sum1.files} bytes={sum1.bytes} err={sum1.error})");
+    check(&mut t, !fs::exists(f"{dst_dir}/ignore.borg-part".bytes()), "push dir: .borg-part not transferred");
+    check(&mut t, fs::exists(f"{dst_dir}/empty_sub".bytes()) && fs::exists(f"{dst_dir}/zero.bin".bytes()), "push dir: empty dir and 0-byte file preserved");
+    got_big := fs::read(f"{dst_dir}/big.bin".bytes()) ?? u8[];
+    check(&mut t, got_big == big_data, "push dir: 600 KB binary file byte-exact");
+
+    // 3b. Resume push skips all 3 unchanged files
+    (p2, port2, cert2) := spawn_server(&exe, "push", &dst_dir, true, &tok_hex, &ready);
+    addrs2 := string[f"127.0.0.1:{port2}"];
+    sum2 := net_xfer::run_push(src_dir.bytes(), &addrs2, &cert2, net_xfer::XFER_SNI.bytes(), &tok, false);
+    wait_server(&p2);
+    check(&mut t, sum2.ok && (sum2.files == 0) && (sum2.skipped_files == 3), f"resume push: skipped all 3 unchanged files (files={sum2.files} skip={sum2.skipped_files})");
+
+    // 3c. Pull directory + verify contents
+    (p3, port3, cert3) := spawn_server(&exe, "pull", &dst_dir, true, &tok_hex, &ready);
+    addrs3 := string[f"127.0.0.1:{port3}"];
+    sum3 := net_xfer::run_pull(pull_dir.bytes(), true, &addrs3, &cert3, net_xfer::XFER_SNI.bytes(), &tok, false);
+    wait_server(&p3);
+    check(&mut t, sum3.ok && (sum3.files == 3) && (sum3.bytes == 600012), f"pull dir: copied 3 files byte-exact (ok={sum3.ok} files={sum3.files} err={sum3.error})");
+    got_pull := fs::read(f"{pull_dir}/big.bin".bytes()) ?? u8[];
+    check(&mut t, got_pull == big_data, "pull dir: 600 KB binary file byte-exact");
+
+    // 3d. Bad token rejected cleanly
+    mut bad_tok := tok.copy();
+    bad_tok[0] = bad_tok[0] ^ 255;
+    (p4, port4, cert4) := spawn_server(&exe, "push", &dst_dir, true, &tok_hex, &ready);
+    addrs4 := string[f"127.0.0.1:{port4}"];
+    sum4 := net_xfer::run_push(src_dir.bytes(), &addrs4, &cert4, net_xfer::XFER_SNI.bytes(), &bad_tok, false);
+    wait_server(&p4);
+    check(&mut t, !sum4.ok, "security: wrong 256-bit token rejected");
+
+    // 3e. Wrong pinned TLS certificate rejected during TLS 1.3 handshake before auth
+    (p5, port5, cert5) := spawn_server(&exe, "push", &dst_dir, true, &tok_hex, &ready);
+    addrs5 := string[f"127.0.0.1:{port5}"];
+    // Use cert1 (different ephemeral ML-DSA-65 key) to prove pinning rejects MITM/wrong cert!
+    sum5 := net_xfer::run_push(src_dir.bytes(), &addrs5, &cert1, net_xfer::XFER_SNI.bytes(), &tok, false);
+    wait_server(&p5);
+    check(&mut t, !sum5.ok, f"security: wrong pinned TLS cert rejected before sending token ({sum5.error})");
+
+    fs::remove_dir_all(root.bytes()).ignore();
+    println(f"net_xfer_test: {t.passed} passed, {t.failed} failed");
+    if t.failed != 0 {
+        return 1;
+    }
+    0
+}

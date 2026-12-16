@@ -1,0 +1,1565 @@
+module net_xfer;
+
+// Wire-speed, PQC-authenticated TLS 1.3 file & directory transfer (`borg remote cp`).
+//
+// Security model:
+//   1. Control plane (`PEER_KIND_TRANSFER_REQ`/`RES`) runs over Borg's already-paired Hybrid PQC
+//      tunnel (`X25519MLKEM768` + PSK + ML-DSA-65).
+//   2. The target host binds an ephemeral TCP port, sends its ML-DSA-65 ephemeral TLS 1.3
+//      certificate PEM (`CN/SAN = borg-xfer.local`) and a single-use 256-bit CSPRNG token over
+//      the PQC control tunnel.
+//   3. The client pins that exact certificate with `net_tunnel::tls_client_ctx` (preventing any
+//      MITM before sending a single application byte), connects directly over LAN (fastest) or
+//      Tailscale, and presents the 256-bit single-use token inside TLS 1.3.
+//   4. Data streams in 256 KiB binary frames (`[u8 kind][u32 len_be][payload]`) directly between
+//      OS file descriptors and OpenSSL AES-256-GCM — saturating 1-2.5 Gbps Ethernet with ~1 MiB
+//      constant RAM and atomic `.borg-part` -> rename file completion for crash-safe resume.
+
+use fs;
+use host;
+use io;
+use borg_paths;
+use process;
+use ffi_sys;
+use net_tunnel;
+
+pub const XFER_SNI: string = "borg-xfer.local";
+pub const CHUNK_SIZE: u64 = 262144;
+pub const MAX_FRAME_LEN: u64 = 524288;
+
+const XFER_AUTH: u8 = 1;
+const XFER_AUTH_OK: u8 = 2;
+const XFER_ROOT: u8 = 3;
+const XFER_DIR: u8 = 4;
+const XFER_FILE_META: u8 = 5;
+const XFER_FILE_SKIP: u8 = 6;
+const XFER_FILE_ACCEPT: u8 = 7;
+const XFER_DATA: u8 = 8;
+const XFER_FILE_END: u8 = 9;
+const XFER_FILE_ACK: u8 = 10;
+const XFER_DONE: u8 = 11;
+const XFER_ERR: u8 = 12;
+
+const ST_LISTEN: u64 = 0;
+const ST_HANDSHAKE: u64 = 1;
+const ST_WAIT_AUTH: u64 = 2;
+const ST_PUSH_WAIT_ROOT: u64 = 3;
+const ST_PUSH_IDLE: u64 = 4;
+const ST_PUSH_FILE: u64 = 5;
+const ST_PULL_NEXT: u64 = 6;
+const ST_PULL_WAIT_DECISION: u64 = 7;
+const ST_PULL_STREAM: u64 = 8;
+const ST_PULL_WAIT_ACK: u64 = 9;
+const ST_FLUSH_CLOSE: u64 = 10;
+const ST_DONE: u64 = 11;
+
+pub struct RemoteSpec {
+    pub is_remote: bool,
+    pub peer: string,
+    pub path: string
+}
+
+// Parses `<peer>:<path>` while treating Windows drive letters (`C:\...`, `D:/...`) and paths with
+// slashes before `:` as local paths.
+pub fn parse_remote_spec(raw: &[u8]) -> RemoteSpec {
+    mut colon: u64 = 0;
+    mut found := false;
+    for i in raw.len() {
+        b := raw[i];
+        if (b == b'/') || (b == b'\\') {
+            break;
+        }
+        if b == b':' {
+            colon = i;
+            found = true;
+            break;
+        }
+    }
+    if !found || (colon == 0) {
+        return RemoteSpec { is_remote: false, peer: "".to_string(), path: raw.text() };
+    }
+    if colon == 1 {
+        c := raw[0];
+        if ((c >= b'A') && (c <= b'Z')) || ((c >= b'a') && (c <= b'z')) {
+            return RemoteSpec { is_remote: false, peer: "".to_string(), path: raw.text() };
+        }
+    }
+    RemoteSpec {
+        is_remote: true,
+        peer: raw[0..colon].text(),
+        path: raw[colon + 1..raw.len()].text()
+    }
+}
+
+pub fn normalize_slashes(p: &[u8]) -> u8[] {
+    mut out := u8[];
+    for b in p {
+        out.push(if b == b'\\' { b'/' } else { b });
+    }
+    while (out.len() > 1) && (out[out.len() - 1] == b'/') {
+        if (out.len() == 3) && (out[1] == b':') {
+            break;
+        }
+        out.pop();
+    }
+    out
+}
+
+pub fn safe_rel_path(rel: &[u8]) -> bool {
+    if rel.len() == 0 {
+        return true;
+    }
+    if (rel[0] == b'/') || (rel[0] == b'\\') {
+        return false;
+    }
+    mut seg_start: u64 = 0;
+    for i in rel.len() + 1 {
+        is_sep := (i == rel.len()) || (rel[i] == b'/') || (rel[i] == b'\\');
+        if !is_sep {
+            if (rel[i] == 0) || (rel[i] == b':') {
+                return false;
+            }
+            continue;
+        }
+        seg_len := i - seg_start;
+        if seg_len == 0 {
+            return false;
+        }
+        if (seg_len == 2) && (rel[seg_start] == b'.') && (rel[seg_start + 1] == b'.') {
+            return false;
+        }
+        seg_start = i + 1;
+    }
+    true
+}
+
+fn join_path(base: &[u8], rel: &[u8]) -> u8[] {
+    if rel.len() == 0 {
+        return normalize_slashes(base);
+    }
+    mut out := normalize_slashes(base);
+    if (out.len() > 0) && (out[out.len() - 1] != b'/') {
+        out.push(b'/');
+    }
+    for b in rel {
+        out.push(if b == b'\\' { b'/' } else { b });
+    }
+    out
+}
+
+fn parent_dir(path: &[u8]) -> u8[] {
+    norm := normalize_slashes(path);
+    mut i := norm.len();
+    while i > 0 {
+        i -= 1;
+        if norm[i] == b'/' {
+            if i == 0 {
+                return b"/".copy();
+            }
+            if (i == 2) && (norm[1] == b':') {
+                return norm[0..3].copy();
+            }
+            return norm[0..i].copy();
+        }
+    }
+    u8[]
+}
+
+fn base_name(path: &[u8]) -> u8[] {
+    norm := normalize_slashes(path);
+    mut i := norm.len();
+    while i > 0 {
+        i -= 1;
+        if norm[i] == b'/' {
+            return norm[i + 1..norm.len()].copy();
+        }
+    }
+    norm
+}
+
+fn cstr_bytes(s: &[u8]) -> u8[] {
+    mut out := s.copy();
+    out.push(0);
+    out
+}
+
+pub fn mkdir_p(path: &[u8]) -> bool {
+    if path.len() == 0 {
+        return true;
+    }
+    norm := normalize_slashes(path);
+    cs := cstr_bytes(&norm);
+    rc := unsafe { ffi_sys::borg_fs_mkdir_p(cs.cstr(), 493) };
+    rc == 0
+}
+
+fn atomic_replace(tmp: &[u8], dst: &[u8]) -> bool {
+    if borg_paths::windows() && fs::exists(dst) {
+        fs::remove_file(dst).ignore();
+    }
+    match fs::rename(tmp, dst) {
+        () => true,
+        e: fs::Error => false
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    mut diff: u8 = 0;
+    for i in a.len() {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    diff == 0
+}
+
+fn put_u16(out: &mut u8[], v: u64) {
+    out.push(((v >> 8) & 255).u8());
+    out.push((v & 255).u8());
+}
+
+fn put_u32(out: &mut u8[], v: u64) {
+    out.push(((v >> 24) & 255).u8());
+    out.push(((v >> 16) & 255).u8());
+    out.push(((v >> 8) & 255).u8());
+    out.push((v & 255).u8());
+}
+
+fn put_u64(out: &mut u8[], v: u64) {
+    out.push(((v >> 56) & 255).u8());
+    out.push(((v >> 48) & 255).u8());
+    out.push(((v >> 40) & 255).u8());
+    out.push(((v >> 32) & 255).u8());
+    out.push(((v >> 24) & 255).u8());
+    out.push(((v >> 16) & 255).u8());
+    out.push(((v >> 8) & 255).u8());
+    out.push((v & 255).u8());
+}
+
+fn get_u16(b: &[u8], off: u64) -> u64 {
+    (b[off].u64() << 8) | b[off + 1].u64()
+}
+
+fn get_u32(b: &[u8], off: u64) -> u64 {
+    (b[off].u64() << 24) | (b[off + 1].u64() << 16) | (b[off + 2].u64() << 8) | b[off + 3].u64()
+}
+
+fn get_u64(b: &[u8], off: u64) -> u64 {
+    (b[off].u64() << 56) | (b[off + 1].u64() << 48) | (b[off + 2].u64() << 40) | (b[off + 3].u64() << 32) |
+    (b[off + 4].u64() << 24) | (b[off + 5].u64() << 16) | (b[off + 6].u64() << 8) | b[off + 7].u64()
+}
+
+fn push_frame(out: &mut u8[], kind: u8, payload: &[u8]) {
+    out.push(kind);
+    put_u32(out, payload.len());
+    if payload.len() > 0 {
+        out.append(payload);
+    }
+}
+
+fn encode_root(is_dir: bool, name: &[u8], total_files: u64, total_bytes: u64) -> u8[] {
+    mut p := u8[];
+    p.push(if is_dir { 1 } else { 0 });
+    put_u64(&mut p, total_files);
+    put_u64(&mut p, total_bytes);
+    put_u16(&mut p, name.len());
+    p.append(name);
+    p
+}
+
+fn encode_file_meta(size: u64, mtime_sec: i64, rel: &[u8]) -> u8[] {
+    mut p := u8[];
+    put_u64(&mut p, size);
+    put_u64(&mut p, mtime_sec.wrap_u64());
+    put_u16(&mut p, rel.len());
+    p.append(rel);
+    p
+}
+
+fn encode_done(files: u64, bytes: u64, skipped_files: u64, skipped_bytes: u64) -> u8[] {
+    mut p := u8[];
+    put_u64(&mut p, files);
+    put_u64(&mut p, bytes);
+    put_u64(&mut p, skipped_files);
+    put_u64(&mut p, skipped_bytes);
+    p
+}
+
+fn should_resume_skip(dst: &[u8], expected_size: u64, src_mtime_sec: i64) -> bool {
+    md := fs::metadata(dst) ?? return false;
+    if !md.is_file() {
+        return false;
+    }
+    if md.size != expected_size {
+        return false;
+    }
+    // Completed files are written atomically via `.borg-part` -> rename, so a matching byte size
+    // whose mtime is not older than the source (2s skew tolerance) is already intact.
+    (md.modified.seconds + 2) >= src_mtime_sec
+}
+
+// ---- Tree collector (iterative, unsorted host::list_dir for speed on large trees) --------------
+
+pub struct TreeFile {
+    pub abs_path: u8[],
+    pub rel_path: u8[],
+    pub size: u64,
+    pub mtime_sec: i64
+}
+
+pub struct TreePlan {
+    pub is_dir: bool,
+    pub root_name: u8[],
+    pub dirs: u8[][],
+    pub files: TreeFile[],
+    pub total_bytes: u64
+}
+
+fn strip_trailing_slash(s: &[u8]) -> u8[] {
+    mut end := s.len();
+    while (end > 0) && ((s[end - 1] == b'/') || (s[end - 1] == b'\\')) {
+        end -= 1;
+    }
+    s[0..end].copy()
+}
+
+fn ends_with(hay: &[u8], needle: &[u8]) -> bool {
+    if hay.len() < needle.len() {
+        return false;
+    }
+    hay[hay.len() - needle.len()..hay.len()] == needle
+}
+
+pub fn collect_tree(root: &[u8]) -> string!TreePlan {
+    norm := normalize_slashes(root);
+    md := match fs::metadata(&norm) {
+        m: fs::Metadata => m,
+        e: fs::Error => { return f"cannot stat `{norm.text()}`: {e.show()}"; }
+    };
+    rname := base_name(&norm);
+    if md.is_file() {
+        mut files := TreeFile[];
+        files.push(TreeFile { abs_path: norm, rel_path: u8[], size: md.size, mtime_sec: md.modified.seconds });
+        return TreePlan { is_dir: false, root_name: rname, dirs: u8[][], files, total_bytes: md.size };
+    }
+    if !md.is_dir() {
+        return f"`{norm.text()}` is neither a regular file nor a directory";
+    }
+    mut dirs := u8[][];
+    mut files := TreeFile[];
+    mut total_bytes: u64 = 0;
+    mut stack_abs := u8[][];
+    mut stack_rel := u8[][];
+    stack_abs.push(norm);
+    stack_rel.push(u8[]);
+    while stack_abs.len() > 0 {
+        cur_abs := stack_abs.pop().expect("stack non-empty");
+        cur_rel := stack_rel.pop().expect("stack non-empty");
+        raw_names := host::list_dir(&cur_abs);
+        for raw in raw_names {
+            nm := strip_trailing_slash(&raw);
+            if (nm.len() == 0) || (nm == b".") || (nm == b"..") || ends_with(&nm, b".borg-part") {
+                continue;
+            }
+            child_abs := join_path(&cur_abs, &nm);
+            child_rel := if cur_rel.len() == 0 { nm.copy() } else { join_path(&cur_rel, &nm) };
+            cmd := match fs::symlink_metadata(&child_abs) {
+                m: fs::Metadata => m,
+                e: fs::Error => { continue; }
+            };
+            if cmd.is_dir() {
+                dirs.push(child_rel.copy());
+                stack_abs.push(child_abs);
+                stack_rel.push(child_rel);
+            } else if cmd.is_file() {
+                total_bytes += cmd.size;
+                files.push(TreeFile { abs_path: child_abs, rel_path: child_rel, size: cmd.size, mtime_sec: cmd.modified.seconds });
+            }
+        }
+    }
+    TreePlan { is_dir: true, root_name: rname, dirs, files, total_bytes }
+}
+
+// ---- Server-side non-blocking transfer (embedded in borgd's event loop) ------------------------
+
+pub struct ServerTransfer {
+    pub id: string,
+    pub mode_push: bool,
+    pub base_path: u8[],
+    pub resume: bool,
+    pub token: u8[],
+    pub expires_ms: u64,
+    pub last_io_ms: u64,
+    pub state: u64,
+    pub listener: net_tunnel::TcpListener[],
+    pub tls: net_tunnel::TlsStream[],
+    tls_ctx: u64,
+    rx: u8[],
+    rx_off: u64,
+    tx: u8[],
+    tx_off: u64,
+    // Push receive state
+    dst_root: u8[],
+    single_target: u8[],
+    src_is_dir: bool,
+    cur_dst: u8[],
+    cur_tmp: u8[],
+    file_fd: u64,
+    file_open: bool,
+    cur_expected: u64,
+    cur_written: u64,
+    // Pull send state
+    pull_dirs: u8[][],
+    pull_dir_idx: u64,
+    pull_files: TreeFile[],
+    pull_file_idx: u64,
+    // Counters
+    pub files_copied: u64,
+    pub bytes_copied: u64,
+    pub files_skipped: u64,
+    pub bytes_skipped: u64
+}
+
+impl ServerTransfer {
+    pub fn start(id: string, mode_push: bool, base_path: &[u8], resume: bool, token: &[u8], bind_addr: &[u8], tls_ctx: u64, now_ms: u64) -> string!(ServerTransfer, u64) {
+        l := match net_tunnel::TcpListener::bind(bind_addr) {
+            x: net_tunnel::TcpListener => x,
+            e: net_tunnel::NetError => { return f"cannot bind transfer listener on {bind_addr.text()}"; }
+        };
+        port := l.port;
+        mut listeners := net_tunnel::TcpListener[];
+        listeners.push(l);
+        st := ServerTransfer {
+            id,
+            mode_push,
+            base_path: normalize_slashes(base_path),
+            resume,
+            token: token.copy(),
+            expires_ms: now_ms + 30000,
+            last_io_ms: now_ms,
+            state: ST_LISTEN,
+            listener: listeners,
+            tls: net_tunnel::TlsStream[],
+            tls_ctx,
+            rx: u8[],
+            rx_off: 0,
+            tx: u8[],
+            tx_off: 0,
+            dst_root: u8[],
+            single_target: u8[],
+            src_is_dir: false,
+            cur_dst: u8[],
+            cur_tmp: u8[],
+            file_fd: 0,
+            file_open: false,
+            cur_expected: 0,
+            cur_written: 0,
+            pull_dirs: u8[][],
+            pull_dir_idx: 0,
+            pull_files: TreeFile[],
+            pull_file_idx: 0,
+            files_copied: 0,
+            bytes_copied: 0,
+            files_skipped: 0,
+            bytes_skipped: 0
+        };
+        (st, port)
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.state == ST_DONE
+    }
+
+    pub fn poll_fd(&self) -> i32 {
+        if self.state == ST_LISTEN {
+            if self.listener.len() > 0 {
+                return self.listener[0].fd;
+            }
+            return -1;
+        }
+        if self.tls.len() > 0 {
+            return self.tls[0].tcp.fd;
+        }
+        -1
+    }
+
+    pub fn poll_events(&self) -> u64 {
+        if self.state == ST_LISTEN {
+            return net_tunnel::POLLIN;
+        }
+        mut ev := net_tunnel::POLLIN;
+        if (self.tx_off < self.tx.len()) || (self.state == ST_PULL_STREAM) || (self.state == ST_HANDSHAKE) {
+            ev = ev | net_tunnel::POLLOUT;
+        }
+        ev
+    }
+
+    pub fn has_pending(&self) -> bool {
+        if self.state == ST_DONE {
+            return false;
+        }
+        if (self.tx_off < self.tx.len()) || (self.state == ST_PULL_STREAM) || (self.state == ST_PULL_NEXT) {
+            return true;
+        }
+        if (self.tls.len() > 0) && (self.tls[0].pending() > 0) {
+            return true;
+        }
+        false
+    }
+
+    fn close_file(&mut self, remove_partial: bool) {
+        if self.file_open {
+            host::close(self.file_fd);
+            self.file_open = false;
+            self.file_fd = 0;
+            if remove_partial && (self.cur_tmp.len() > 0) {
+                fs::remove_file(&self.cur_tmp).ignore();
+            }
+        }
+        self.cur_tmp.clear();
+        self.cur_dst.clear();
+    }
+
+    pub fn close(&mut self) {
+        self.close_file(true);
+        while self.listener.len() > 0 {
+            mut l := self.listener.remove(0);
+            l.close();
+        }
+        while self.tls.len() > 0 {
+            mut t := self.tls.remove(0);
+            t.close();
+        }
+        self.state = ST_DONE;
+    }
+
+    fn fail(&mut self, msg: &[u8]) {
+        self.close_file(true);
+        push_frame(&mut self.tx, XFER_ERR, msg);
+        self.state = ST_FLUSH_CLOSE;
+    }
+
+    fn flush_tx(&mut self) -> bool {
+        if self.tls.len() == 0 {
+            return false;
+        }
+        while self.tx_off < self.tx.len() {
+            r := self.tls[0].write(&self.tx[self.tx_off..]);
+            if r.st == .Ok {
+                self.tx_off += r.n;
+            } else if (r.st == .WantWrite) || (r.st == .WantRead) {
+                break;
+            } else {
+                return false;
+            }
+        }
+        if self.tx_off >= self.tx.len() {
+            self.tx.clear();
+            self.tx_off = 0;
+        } else if self.tx_off >= 262144 {
+            rem := self.tx[self.tx_off..self.tx.len()].copy();
+            self.tx = rem;
+            self.tx_off = 0;
+        }
+        true
+    }
+
+    fn pump_rx(&mut self) -> bool {
+        if self.tls.len() == 0 {
+            return false;
+        }
+        mut buf := u8[0; 262144];
+        mut loops: u64 = 0;
+        while (loops < 8) && ((self.rx.len() - self.rx_off) < 1048576) {
+            r := self.tls[0].read(&mut buf);
+            if r.st == .Ok {
+                self.rx.append(&buf[0..r.n]);
+                loops += 1;
+            } else if (r.st == .WantRead) || (r.st == .WantWrite) {
+                break;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn take_frame(&mut self) -> (bool, u8, u8[]) {
+        avail := self.rx.len() - self.rx_off;
+        if avail < 5 {
+            return (false, 0, u8[]);
+        }
+        kind := self.rx[self.rx_off];
+        plen := get_u32(&self.rx, self.rx_off + 1);
+        if plen > MAX_FRAME_LEN {
+            self.fail(b"frame exceeds max size");
+            return (false, 0, u8[]);
+        }
+        if avail < (5 + plen) {
+            return (false, 0, u8[]);
+        }
+        payload := self.rx[self.rx_off + 5..self.rx_off + 5 + plen].copy();
+        self.rx_off += 5 + plen;
+        if self.rx_off == self.rx.len() {
+            self.rx.clear();
+            self.rx_off = 0;
+        } else if self.rx_off >= 262144 {
+            rem := self.rx[self.rx_off..self.rx.len()].copy();
+            self.rx = rem;
+            self.rx_off = 0;
+        }
+        (true, kind, payload)
+    }
+
+    fn on_auth(&mut self, payload: &[u8]) {
+        if (payload.len() != self.token.len()) || !ct_eq(payload, &self.token) {
+            self.close();
+            return;
+        }
+        push_frame(&mut self.tx, XFER_AUTH_OK, b"");
+        if self.mode_push {
+            self.state = ST_PUSH_WAIT_ROOT;
+            return;
+        }
+        // Pull mode: scan tree up front and send XFER_ROOT.
+        match collect_tree(&self.base_path) {
+            plan: TreePlan => {
+                root_p := encode_root(plan.is_dir, &plan.root_name, plan.files.len(), plan.total_bytes);
+                push_frame(&mut self.tx, XFER_ROOT, &root_p);
+                self.pull_dirs = plan.dirs;
+                self.pull_dir_idx = 0;
+                self.pull_files = plan.files;
+                self.pull_file_idx = 0;
+                self.state = ST_PULL_NEXT;
+            },
+            err: string => {
+                self.fail(err.bytes());
+            }
+        }
+    }
+
+    fn on_push_frame(&mut self, kind: u8, payload: &[u8]) {
+        if kind == XFER_ERR {
+            self.close();
+            return;
+        }
+        if self.state == ST_PUSH_WAIT_ROOT {
+            if (kind != XFER_ROOT) || (payload.len() < 19) {
+                self.fail(b"expected XFER_ROOT");
+                return;
+            }
+            self.src_is_dir = payload[0] != 0;
+            nlen := get_u16(payload, 17);
+            if payload.len() != (19 + nlen) {
+                self.fail(b"malformed XFER_ROOT");
+                return;
+            }
+            src_name := payload[19..19 + nlen].copy();
+            if self.src_is_dir {
+                self.dst_root = self.base_path.copy();
+                if !mkdir_p(&self.dst_root) {
+                    self.fail(f"cannot create directory `{self.dst_root.text()}`".bytes());
+                    return;
+                }
+            } else {
+                mut dst_is_dir := false;
+                if let Some(md) = (match fs::metadata(&self.base_path) { m: fs::Metadata => Some(m), e: fs::Error => None }) {
+                    dst_is_dir = md.is_dir();
+                }
+                if dst_is_dir && (src_name.len() > 0) && safe_rel_path(&src_name) {
+                    self.single_target = join_path(&self.base_path, &src_name);
+                } else {
+                    self.single_target = self.base_path.copy();
+                    pdir := parent_dir(&self.single_target);
+                    if (pdir.len() > 0) && !mkdir_p(&pdir) {
+                        self.fail(f"cannot create parent directory `{pdir.text()}`".bytes());
+                        return;
+                    }
+                }
+            }
+            self.state = ST_PUSH_IDLE;
+            return;
+        }
+        if self.state == ST_PUSH_IDLE {
+            if kind == XFER_DIR {
+                if !safe_rel_path(payload) {
+                    self.fail(b"unsafe relative directory path");
+                    return;
+                }
+                dir := join_path(&self.dst_root, payload);
+                if !mkdir_p(&dir) {
+                    self.fail(f"cannot create directory `{dir.text()}`".bytes());
+                    return;
+                }
+                return;
+            }
+            if kind == XFER_FILE_META {
+                if payload.len() < 18 {
+                    self.fail(b"malformed XFER_FILE_META");
+                    return;
+                }
+                fsize := get_u64(payload, 0);
+                mtime := get_u64(payload, 8).wrap_i64();
+                rlen := get_u16(payload, 16);
+                if payload.len() != (18 + rlen) {
+                    self.fail(b"malformed XFER_FILE_META length");
+                    return;
+                }
+                rel := payload[18..18 + rlen].copy();
+                if !safe_rel_path(&rel) {
+                    self.fail(b"unsafe relative file path");
+                    return;
+                }
+                target := if self.src_is_dir { join_path(&self.dst_root, &rel) } else { self.single_target.copy() };
+                pdir := parent_dir(&target);
+                if (pdir.len() > 0) && !mkdir_p(&pdir) {
+                    self.fail(f"cannot create parent directory `{pdir.text()}`".bytes());
+                    return;
+                }
+                if self.resume && should_resume_skip(&target, fsize, mtime) {
+                    self.files_skipped += 1;
+                    self.bytes_skipped += fsize;
+                    mut sp := u8[];
+                    put_u64(&mut sp, fsize);
+                    push_frame(&mut self.tx, XFER_FILE_SKIP, &sp);
+                    return;
+                }
+                mut tmp := target.copy();
+                tmp.append(b".borg-part");
+                ans := host::open(&tmp, 1);
+                if let Some(code) = io::errno_of(ans) {
+                    self.fail(f"cannot open `{tmp.text()}` for write (errno {code})".bytes());
+                    return;
+                }
+                self.file_fd = ans;
+                self.file_open = true;
+                self.cur_dst = target;
+                self.cur_tmp = tmp;
+                self.cur_expected = fsize;
+                self.cur_written = 0;
+                self.state = ST_PUSH_FILE;
+                push_frame(&mut self.tx, XFER_FILE_ACCEPT, b"");
+                return;
+            }
+            if kind == XFER_DONE {
+                dp := encode_done(self.files_copied, self.bytes_copied, self.files_skipped, self.bytes_skipped);
+                push_frame(&mut self.tx, XFER_DONE, &dp);
+                self.state = ST_FLUSH_CLOSE;
+                return;
+            }
+            self.fail(b"unexpected frame during push");
+            return;
+        }
+        if self.state == ST_PUSH_FILE {
+            if kind == XFER_DATA {
+                if payload.len() > 0 {
+                    w := host::write_fd(self.file_fd, payload);
+                    if w != payload.len() {
+                        self.fail(f"disk write failed on `{self.cur_dst.text()}`".bytes());
+                        return;
+                    }
+                    self.cur_written += w;
+                }
+                return;
+            }
+            if kind == XFER_FILE_END {
+                if self.cur_written != self.cur_expected {
+                    self.fail(f"size mismatch on `{self.cur_dst.text()}`: got {self.cur_written}, expected {self.cur_expected}".bytes());
+                    return;
+                }
+                cc := host::close(self.file_fd);
+                self.file_open = false;
+                self.file_fd = 0;
+                if cc != 0 {
+                    fs::remove_file(&self.cur_tmp).ignore();
+                    self.fail(f"close failed on `{self.cur_dst.text()}`".bytes());
+                    return;
+                }
+                if !atomic_replace(&self.cur_tmp, &self.cur_dst) {
+                    fs::remove_file(&self.cur_tmp).ignore();
+                    self.fail(f"rename failed on `{self.cur_dst.text()}`".bytes());
+                    return;
+                }
+                self.files_copied += 1;
+                self.bytes_copied += self.cur_written;
+                self.cur_tmp.clear();
+                self.cur_dst.clear();
+                self.state = ST_PUSH_IDLE;
+                push_frame(&mut self.tx, XFER_FILE_ACK, b"");
+                return;
+            }
+            self.fail(b"unexpected frame during file receive");
+        }
+    }
+
+    fn advance_pull(&mut self) {
+        if self.state == ST_PULL_NEXT {
+            while (self.pull_dir_idx < self.pull_dirs.len()) && ((self.tx.len() - self.tx_off) < 524288) {
+                d := self.pull_dirs[self.pull_dir_idx].copy();
+                self.pull_dir_idx += 1;
+                push_frame(&mut self.tx, XFER_DIR, &d);
+            }
+            if self.pull_dir_idx < self.pull_dirs.len() {
+                return;
+            }
+            if self.pull_file_idx >= self.pull_files.len() {
+                dp := encode_done(self.files_copied, self.bytes_copied, self.files_skipped, self.bytes_skipped);
+                push_frame(&mut self.tx, XFER_DONE, &dp);
+                self.state = ST_FLUSH_CLOSE;
+                return;
+            }
+            f := &self.pull_files[self.pull_file_idx];
+            meta := encode_file_meta(f.size, f.mtime_sec, &f.rel_path);
+            push_frame(&mut self.tx, XFER_FILE_META, &meta);
+            self.state = ST_PULL_WAIT_DECISION;
+            return;
+        }
+        if self.state == ST_PULL_STREAM {
+            mut chunks: u64 = 0;
+            while (chunks < 16) && ((self.tx.len() - self.tx_off) < 1048576) {
+                data := host::read_fd(self.file_fd, CHUNK_SIZE);
+                if data.len() == 0 {
+                    self.close_file(false);
+                    push_frame(&mut self.tx, XFER_FILE_END, b"");
+                    self.state = ST_PULL_WAIT_ACK;
+                    return;
+                }
+                push_frame(&mut self.tx, XFER_DATA, &data);
+                self.cur_written += data.len();
+                chunks += 1;
+            }
+        }
+    }
+
+    fn on_pull_frame(&mut self, kind: u8, payload: &[u8]) {
+        if kind == XFER_ERR {
+            self.close();
+            return;
+        }
+        if self.state == ST_PULL_WAIT_DECISION {
+            if kind == XFER_FILE_SKIP {
+                fsize := self.pull_files[self.pull_file_idx].size;
+                self.files_skipped += 1;
+                self.bytes_skipped += fsize;
+                self.pull_file_idx += 1;
+                self.state = ST_PULL_NEXT;
+                return;
+            }
+            if kind == XFER_FILE_ACCEPT {
+                abs := self.pull_files[self.pull_file_idx].abs_path.copy();
+                ans := host::open(&abs, 0);
+                if let Some(code) = io::errno_of(ans) {
+                    self.fail(f"cannot open `{abs.text()}` for read (errno {code})".bytes());
+                    return;
+                }
+                self.file_fd = ans;
+                self.file_open = true;
+                self.cur_written = 0;
+                self.state = ST_PULL_STREAM;
+                return;
+            }
+            self.fail(b"expected XFER_FILE_ACCEPT or XFER_FILE_SKIP");
+            return;
+        }
+        if self.state == ST_PULL_WAIT_ACK {
+            if kind == XFER_FILE_ACK {
+                self.files_copied += 1;
+                self.bytes_copied += self.cur_written;
+                self.pull_file_idx += 1;
+                self.state = ST_PULL_NEXT;
+                return;
+            }
+            self.fail(b"expected XFER_FILE_ACK");
+        }
+    }
+
+    pub fn step(&mut self, now_ms: u64) {
+        if self.state == ST_DONE {
+            return;
+        }
+        if self.state == ST_LISTEN {
+            if now_ms >= self.expires_ms {
+                self.close();
+                return;
+            }
+            if self.listener.len() == 0 {
+                self.close();
+                return;
+            }
+            if let Some(tcp) = self.listener[0].accept() {
+                // Single-use listener: close immediately once one client connects.
+                mut l := self.listener.remove(0);
+                l.close();
+                match net_tunnel::TlsStream::server(tcp, self.tls_ctx) {
+                    t: net_tunnel::TlsStream => {
+                        self.tls.push(t);
+                        self.state = ST_HANDSHAKE;
+                        self.last_io_ms = now_ms;
+                    },
+                    e: net_tunnel::NetError => {
+                        self.close();
+                        return;
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+        if self.state == ST_HANDSHAKE {
+            if now_ms >= self.last_io_ms + 15000 {
+                self.close();
+                return;
+            }
+            r := self.tls[0].handshake();
+            if r.st == .Ok {
+                self.state = ST_WAIT_AUTH;
+                self.last_io_ms = now_ms;
+            } else if (r.st != .WantRead) && (r.st != .WantWrite) {
+                self.close();
+                return;
+            } else {
+                return;
+            }
+        }
+        // Stall watchdog (60s with zero I/O progress).
+        if now_ms >= self.last_io_ms + 60000 {
+            self.close();
+            return;
+        }
+        before_tx := self.tx_off;
+        before_rx := self.rx.len();
+        if !self.flush_tx() {
+            self.close();
+            return;
+        }
+        if self.state == ST_FLUSH_CLOSE {
+            if self.tx_off >= self.tx.len() {
+                self.close();
+            }
+            return;
+        }
+        if !self.pump_rx() {
+            self.close();
+            return;
+        }
+        mut handled: u64 = 0;
+        while (handled < 32) && (self.state != ST_FLUSH_CLOSE) && (self.state != ST_DONE) {
+            (got, kind, payload) := self.take_frame();
+            if !got {
+                break;
+            }
+            handled += 1;
+            if self.state == ST_WAIT_AUTH {
+                if kind == XFER_AUTH {
+                    self.on_auth(&payload);
+                } else {
+                    self.close();
+                    return;
+                }
+            } else if self.mode_push {
+                self.on_push_frame(kind, &payload);
+            } else {
+                self.on_pull_frame(kind, &payload);
+            }
+        }
+        if !self.mode_push && ((self.state == ST_PULL_NEXT) || (self.state == ST_PULL_STREAM)) {
+            self.advance_pull();
+        }
+        if !self.flush_tx() {
+            self.close();
+            return;
+        }
+        if (self.state == ST_FLUSH_CLOSE) && (self.tx_off >= self.tx.len()) {
+            self.close();
+            return;
+        }
+        if (self.tx_off != before_tx) || (self.rx.len() != before_rx) || (handled > 0) {
+            self.last_io_ms = now_ms;
+        }
+    }
+}
+
+// ---- Client-side wire-speed streaming transfer (`borg remote cp`) ------------------------------
+
+pub struct XferSummary {
+    pub ok: bool,
+    pub files: u64,
+    pub bytes: u64,
+    pub skipped_files: u64,
+    pub skipped_bytes: u64,
+    pub duration_ms: u64,
+    pub addr: string,
+    pub cipher: string,
+    pub error: string
+}
+
+fn err_summary(msg: string) -> XferSummary {
+    XferSummary { ok: false, files: 0, bytes: 0, skipped_files: 0, skipped_bytes: 0, duration_ms: 0, addr: "".to_string(), cipher: "".to_string(), error: msg }
+}
+
+struct ClientConn {
+    tls: net_tunnel::TlsStream,
+    ctx: u64,
+    rx: u8[],
+    rx_off: u64,
+    addr: string,
+    cipher: string
+}
+
+impl ClientConn {
+    fn close(&mut self) {
+        self.tls.close();
+        net_tunnel::tls_client_ctx_free(self.ctx);
+        self.ctx = 0;
+    }
+
+    fn wait_io(&self, want_write: bool, timeout_ms: u64) {
+        mut fds := i32[];
+        mut ev := u64[];
+        fds.push(self.tls.tcp.fd);
+        ev.push(if want_write { net_tunnel::POLLOUT } else { net_tunnel::POLLIN });
+        _ := net_tunnel::poll_fds(&fds, &ev, timeout_ms);
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> bool {
+        mut off: u64 = 0;
+        while off < data.len() {
+            r := self.tls.write(&data[off..]);
+            if r.st == .Ok {
+                off += r.n;
+            } else if r.st == .WantWrite {
+                self.wait_io(true, 5000);
+            } else if r.st == .WantRead {
+                self.wait_io(false, 5000);
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn send_frame(&mut self, kind: u8, payload: &[u8]) -> bool {
+        mut head := u8[];
+        head.push(kind);
+        put_u32(&mut head, payload.len());
+        if !self.write_all(&head) {
+            return false;
+        }
+        if payload.len() > 0 {
+            return self.write_all(payload);
+        }
+        true
+    }
+
+    fn read_frame(&mut self) -> string!(u8, u8[]) {
+        mut buf := u8[0; 262144];
+        loop {
+            avail := self.rx.len() - self.rx_off;
+            if avail >= 5 {
+                kind := self.rx[self.rx_off];
+                plen := get_u32(&self.rx, self.rx_off + 1);
+                if plen > MAX_FRAME_LEN {
+                    return "remote sent oversized transfer frame".to_string();
+                }
+                if avail >= (5 + plen) {
+                    payload := self.rx[self.rx_off + 5..self.rx_off + 5 + plen].copy();
+                    self.rx_off += 5 + plen;
+                    if self.rx_off == self.rx.len() {
+                        self.rx.clear();
+                        self.rx_off = 0;
+                    } else if self.rx_off >= 262144 {
+                        rem := self.rx[self.rx_off..self.rx.len()].copy();
+                        self.rx = rem;
+                        self.rx_off = 0;
+                    }
+                    return (kind, payload);
+                }
+            }
+            r := self.tls.read(&mut buf);
+            if r.st == .Ok {
+                self.rx.append(&buf[0..r.n]);
+            } else if r.st == .WantRead {
+                self.wait_io(false, 5000);
+            } else if r.st == .WantWrite {
+                self.wait_io(true, 5000);
+            } else {
+                return "transfer connection closed unexpectedly".to_string();
+            }
+        }
+    }
+}
+
+fn connect_pinned(addrs: &string[], cert_pem: &[u8], sni: &[u8], token: &[u8]) -> string!ClientConn {
+    if addrs.len() == 0 {
+        return "peer returned no reachable transfer addresses".to_string();
+    }
+    if cert_pem.len() == 0 {
+        return "peer returned no TLS certificate for transfer".to_string();
+    }
+    // Pin exact PQC-delivered ML-DSA-65 certificate via a short-lived temp CA file.
+    mut rnd := u8[0; 8];
+    unsafe { ffi_sys::borg_csprng(&mut rnd); }
+    rhex := net_tunnel::hex(&rnd).text();
+    tmp_raw := process::var("TMPDIR") ?? process::var("TEMP") ?? process::var("TMP") ?? b"/tmp".copy();
+    tmp_dir := normalize_slashes(&tmp_raw).text();
+    ca_path := f"{tmp_dir}/borg-xfer-ca-{rhex}.pem";
+    match fs::write(ca_path.bytes(), cert_pem) {
+        () => {},
+        e: fs::Error => { return f"cannot write temp CA file `{ca_path}`: {e.show()}"; }
+    }
+    ctx_res := net_tunnel::tls_client_ctx(ca_path.bytes(), b"");
+    fs::remove_file(ca_path.bytes()).ignore();
+    ctx := match ctx_res {
+        c: u64 => c,
+        e: net_tunnel::NetError => { return "failed to initialize pinned TLS 1.3 client context".to_string(); }
+    };
+    mut last_err := "connection failed".to_string();
+    for idx, addr in addrs {
+        tmo := if (idx + 1) < addrs.len() { 1500 } else { 5000 };
+        tcp := match net_tunnel::TcpStream::connect(addr.bytes(), tmo) {
+            s: net_tunnel::TcpStream => s,
+            e: net_tunnel::NetError => {
+                last_err = f"{addr}: {net_tunnel::net_error_text(e)}";
+                continue;
+            }
+        };
+        mut tls := match net_tunnel::TlsStream::client(tcp, ctx, sni) {
+            t: net_tunnel::TlsStream => t,
+            e: net_tunnel::NetError => {
+                last_err = f"{addr}: TLS attach failed";
+                continue;
+            }
+        };
+        mut hs_ok := false;
+        deadline := unsafe { ffi_sys::borg_mono_ms() } + 8000;
+        loop {
+            hr := tls.handshake();
+            if hr.st == .Ok {
+                hs_ok = true;
+                break;
+            }
+            now := unsafe { ffi_sys::borg_mono_ms() };
+            if now >= deadline {
+                last_err = f"{addr}: TLS handshake timed out";
+                break;
+            }
+            if (hr.st == .WantRead) || (hr.st == .WantWrite) {
+                mut fds := i32[];
+                mut ev := u64[];
+                fds.push(tls.tcp.fd);
+                ev.push(if hr.st == .WantWrite { net_tunnel::POLLOUT } else { net_tunnel::POLLIN });
+                _ := net_tunnel::poll_fds(&fds, &ev, 500);
+                continue;
+            }
+            lerr := tls.last_error().text();
+            last_err = if lerr.len() > 0 { f"{addr}: TLS verify failed ({lerr})" } else { f"{addr}: TLS handshake failed" };
+            break;
+        }
+        if !hs_ok {
+            tls.close();
+            continue;
+        }
+        cipher := tls.cipher().text();
+        mut conn := ClientConn { tls, ctx, rx: u8[], rx_off: 0, addr: addr.bytes().text(), cipher };
+        if !conn.send_frame(XFER_AUTH, token) {
+            conn.close();
+            return f"{addr}: failed to send transfer auth token";
+        }
+        match conn.read_frame() {
+            x: (u8, u8[]) => {
+                (k, p) := x;
+                if k == XFER_AUTH_OK {
+                    return conn;
+                }
+                if k == XFER_ERR {
+                    conn.close();
+                    return p.text();
+                }
+                conn.close();
+                return "peer rejected transfer token".to_string();
+            },
+            e: string => {
+                conn.close();
+                return f"{addr}: auth failed ({e})";
+            }
+        }
+    }
+    net_tunnel::tls_client_ctx_free(ctx);
+    f"could not connect to transfer listener ({last_err})"
+}
+
+pub fn fmt_bytes(b: u64) -> string {
+    if b >= 1073741824 {
+        gb10 := (b * 10) / 1073741824;
+        return f"{gb10 / 10}.{gb10 % 10} GiB";
+    }
+    if b >= 1048576 {
+        mb10 := (b * 10) / 1048576;
+        return f"{mb10 / 10}.{mb10 % 10} MiB";
+    }
+    if b >= 1024 {
+        kb10 := (b * 10) / 1024;
+        return f"{kb10 / 10}.{kb10 % 10} KiB";
+    }
+    f"{b} B"
+}
+
+fn emit_progress(show: bool, last_ms: &mut u64, started_ms: u64, done_bytes: u64, total_bytes: u64, copied_bytes: u64, files_done: u64, total_files: u64) {
+    if !show {
+        return;
+    }
+    now := unsafe { ffi_sys::borg_mono_ms() };
+    if (now < (last_ms.* + 250)) && (done_bytes < total_bytes) {
+        return;
+    }
+    last_ms.* = now;
+    elapsed := if now > started_ms { now - started_ms } else { 1 };
+    mbps10 := (copied_bytes * 10000) / (elapsed * 1048576);
+    pct := if total_bytes > 0 { (done_bytes * 100) / total_bytes } else { 100 };
+    line := f"\r  {fmt_bytes(done_bytes)} / {fmt_bytes(total_bytes)} ({pct}%) · {mbps10 / 10}.{mbps10 % 10} MiB/s · {files_done}/{total_files} files   ";
+    unsafe { ffi_sys::borg_tty_write_all(2, line.bytes()); }
+}
+
+pub fn run_push(local_src: &[u8], addrs: &string[], cert_pem: &[u8], sni: &[u8], token: &[u8], show_progress: bool) -> XferSummary {
+    plan := match collect_tree(local_src) {
+        p: TreePlan => p,
+        e: string => { return err_summary(e); }
+    };
+    started := unsafe { ffi_sys::borg_mono_ms() };
+    mut conn := match connect_pinned(addrs, cert_pem, sni, token) {
+        c: ClientConn => c,
+        e: string => { return err_summary(e); }
+    };
+    root_p := encode_root(plan.is_dir, &plan.root_name, plan.files.len(), plan.total_bytes);
+    if !conn.send_frame(XFER_ROOT, &root_p) {
+        conn.close();
+        return err_summary("failed to send transfer root".to_string());
+    }
+    for d in &plan.dirs {
+        if !conn.send_frame(XFER_DIR, d) {
+            conn.close();
+            return err_summary(f"failed to send dir `{d.text()}`");
+        }
+    }
+    mut last_prog := started;
+    mut done_bytes: u64 = 0;
+    mut copied_bytes: u64 = 0;
+    mut files_done: u64 = 0;
+    for f in &plan.files {
+        meta := encode_file_meta(f.size, f.mtime_sec, &f.rel_path);
+        if !conn.send_frame(XFER_FILE_META, &meta) {
+            conn.close();
+            return err_summary(f"failed to send metadata for `{f.abs_path.text()}`");
+        }
+        (dk, dp) := match conn.read_frame() {
+            x: (u8, u8[]) => x,
+            e: string => { conn.close(); return err_summary(e); }
+        };
+        if dk == XFER_ERR {
+            conn.close();
+            return err_summary(dp.text());
+        }
+        if dk == XFER_FILE_SKIP {
+            done_bytes += f.size;
+            files_done += 1;
+            emit_progress(show_progress, &mut last_prog, started, done_bytes, plan.total_bytes, copied_bytes, files_done, plan.files.len());
+            continue;
+        }
+        if dk != XFER_FILE_ACCEPT {
+            conn.close();
+            return err_summary("unexpected protocol reply to file metadata".to_string());
+        }
+        fd := host::open(&f.abs_path, 0);
+        if let Some(code) = io::errno_of(fd) {
+            conn.send_frame(XFER_ERR, f"cannot read `{f.abs_path.text()}`".bytes());
+            conn.close();
+            return err_summary(f"cannot open `{f.abs_path.text()}` (errno {code})");
+        }
+        loop {
+            chunk := host::read_fd(fd, CHUNK_SIZE);
+            if chunk.len() == 0 {
+                break;
+            }
+            if !conn.send_frame(XFER_DATA, &chunk) {
+                host::close(fd);
+                conn.close();
+                return err_summary(f"write failed while streaming `{f.abs_path.text()}`");
+            }
+            done_bytes += chunk.len();
+            copied_bytes += chunk.len();
+            emit_progress(show_progress, &mut last_prog, started, done_bytes, plan.total_bytes, copied_bytes, files_done, plan.files.len());
+        }
+        host::close(fd);
+        if !conn.send_frame(XFER_FILE_END, b"") {
+            conn.close();
+            return err_summary("failed to send file end marker".to_string());
+        }
+        (ak, ap) := match conn.read_frame() {
+            x: (u8, u8[]) => x,
+            e: string => { conn.close(); return err_summary(e); }
+        };
+        if ak == XFER_ERR {
+            conn.close();
+            return err_summary(ap.text());
+        }
+        if ak != XFER_FILE_ACK {
+            conn.close();
+            return err_summary("missing file ack from peer".to_string());
+        }
+        files_done += 1;
+        emit_progress(show_progress, &mut last_prog, started, done_bytes, plan.total_bytes, copied_bytes, files_done, plan.files.len());
+    }
+    if !conn.send_frame(XFER_DONE, b"") {
+        conn.close();
+        return err_summary("failed to finalize transfer".to_string());
+    }
+    (fk, fp) := match conn.read_frame() {
+        x: (u8, u8[]) => x,
+        e: string => { conn.close(); return err_summary(e); }
+    };
+    addr := conn.addr.bytes().text();
+    cipher := conn.cipher.bytes().text();
+    conn.close();
+    if show_progress {
+        unsafe { ffi_sys::borg_tty_write_all(2, b"\n"); }
+    }
+    if fk == XFER_ERR {
+        return err_summary(fp.text());
+    }
+    if (fk != XFER_DONE) || (fp.len() != 32) {
+        return err_summary("malformed transfer completion frame".to_string());
+    }
+    now := unsafe { ffi_sys::borg_mono_ms() };
+    XferSummary {
+        ok: true,
+        files: get_u64(&fp, 0),
+        bytes: get_u64(&fp, 8),
+        skipped_files: get_u64(&fp, 16),
+        skipped_bytes: get_u64(&fp, 24),
+        duration_ms: if now >= started { now - started } else { 0 },
+        addr,
+        cipher,
+        error: "".to_string()
+    }
+}
+
+pub fn run_pull(local_dst: &[u8], resume: bool, addrs: &string[], cert_pem: &[u8], sni: &[u8], token: &[u8], show_progress: bool) -> XferSummary {
+    started := unsafe { ffi_sys::borg_mono_ms() };
+    mut conn := match connect_pinned(addrs, cert_pem, sni, token) {
+        c: ClientConn => c,
+        e: string => { return err_summary(e); }
+    };
+    (rk, rp) := match conn.read_frame() {
+        x: (u8, u8[]) => x,
+        e: string => { conn.close(); return err_summary(e); }
+    };
+    if rk == XFER_ERR {
+        conn.close();
+        return err_summary(rp.text());
+    }
+    if (rk != XFER_ROOT) || (rp.len() < 19) {
+        conn.close();
+        return err_summary("expected XFER_ROOT from peer".to_string());
+    }
+    src_is_dir := rp[0] != 0;
+    total_files := get_u64(&rp, 1);
+    total_bytes := get_u64(&rp, 9);
+    nlen := get_u16(&rp, 17);
+    if rp.len() != (19 + nlen) {
+        conn.close();
+        return err_summary("malformed XFER_ROOT from peer".to_string());
+    }
+    src_name := rp[19..19 + nlen].copy();
+    norm_dst := normalize_slashes(local_dst);
+    mut dst_root := norm_dst.copy();
+    mut single_target := norm_dst.copy();
+    if src_is_dir {
+        if !mkdir_p(&dst_root) {
+            conn.send_frame(XFER_ERR, b"cannot create local destination directory");
+            conn.close();
+            return err_summary(f"cannot create directory `{dst_root.text()}`");
+        }
+    } else {
+        mut dst_is_dir := false;
+        if let Some(md) = (match fs::metadata(&norm_dst) { m: fs::Metadata => Some(m), e: fs::Error => None }) {
+            dst_is_dir = md.is_dir();
+        }
+        if dst_is_dir && (src_name.len() > 0) && safe_rel_path(&src_name) {
+            single_target = join_path(&norm_dst, &src_name);
+        } else {
+            pdir := parent_dir(&single_target);
+            if (pdir.len() > 0) && !mkdir_p(&pdir) {
+                conn.send_frame(XFER_ERR, b"cannot create local parent directory");
+                conn.close();
+                return err_summary(f"cannot create parent directory `{pdir.text()}`");
+            }
+        }
+    }
+
+    mut last_prog := started;
+    mut done_bytes: u64 = 0;
+    mut copied_bytes: u64 = 0;
+    mut files_copied: u64 = 0;
+    mut skipped_files: u64 = 0;
+    mut skipped_bytes: u64 = 0;
+    loop {
+        (k, p) := match conn.read_frame() {
+            x: (u8, u8[]) => x,
+            e: string => { conn.close(); return err_summary(e); }
+        };
+        if k == XFER_ERR {
+            conn.close();
+            return err_summary(p.text());
+        }
+        if k == XFER_DIR {
+            if !safe_rel_path(&p) {
+                conn.send_frame(XFER_ERR, b"unsafe relative path");
+                conn.close();
+                return err_summary("peer sent unsafe relative directory path".to_string());
+            }
+            dir := join_path(&dst_root, &p);
+            if !mkdir_p(&dir) {
+                conn.send_frame(XFER_ERR, b"cannot create directory");
+                conn.close();
+                return err_summary(f"cannot create directory `{dir.text()}`");
+            }
+            continue;
+        }
+        if k == XFER_FILE_META {
+            if p.len() < 18 {
+                conn.close();
+                return err_summary("malformed XFER_FILE_META".to_string());
+            }
+            fsize := get_u64(&p, 0);
+            mtime := get_u64(&p, 8).wrap_i64();
+            rlen := get_u16(&p, 16);
+            if p.len() != (18 + rlen) {
+                conn.close();
+                return err_summary("malformed XFER_FILE_META length".to_string());
+            }
+            rel := p[18..18 + rlen].copy();
+            if !safe_rel_path(&rel) {
+                conn.send_frame(XFER_ERR, b"unsafe relative file path");
+                conn.close();
+                return err_summary("peer sent unsafe relative file path".to_string());
+            }
+            target := if src_is_dir { join_path(&dst_root, &rel) } else { single_target.copy() };
+            pdir := parent_dir(&target);
+            if (pdir.len() > 0) && !mkdir_p(&pdir) {
+                conn.send_frame(XFER_ERR, b"cannot create parent directory");
+                conn.close();
+                return err_summary(f"cannot create parent directory `{pdir.text()}`");
+            }
+            if resume && should_resume_skip(&target, fsize, mtime) {
+                skipped_files += 1;
+                skipped_bytes += fsize;
+                done_bytes += fsize;
+                mut sp := u8[];
+                put_u64(&mut sp, fsize);
+                if !conn.send_frame(XFER_FILE_SKIP, &sp) {
+                    conn.close();
+                    return err_summary("failed to send skip frame".to_string());
+                }
+                emit_progress(show_progress, &mut last_prog, started, done_bytes, total_bytes, copied_bytes, files_copied + skipped_files, total_files);
+                continue;
+            }
+            mut tmp := target.copy();
+            tmp.append(b".borg-part");
+            fd := host::open(&tmp, 1);
+            if let Some(code) = io::errno_of(fd) {
+                conn.send_frame(XFER_ERR, b"cannot open destination file");
+                conn.close();
+                return err_summary(f"cannot open `{tmp.text()}` for write (errno {code})");
+            }
+            if !conn.send_frame(XFER_FILE_ACCEPT, b"") {
+                host::close(fd);
+                fs::remove_file(&tmp).ignore();
+                conn.close();
+                return err_summary("failed to accept file".to_string());
+            }
+            mut written: u64 = 0;
+            loop {
+                (dk, dp) := match conn.read_frame() {
+                    x: (u8, u8[]) => x,
+                    e: string => {
+                        host::close(fd);
+                        fs::remove_file(&tmp).ignore();
+                        conn.close();
+                        return err_summary(e);
+                    }
+                };
+                if dk == XFER_DATA {
+                    if dp.len() > 0 {
+                        w := host::write_fd(fd, &dp);
+                        if w != dp.len() {
+                            host::close(fd);
+                            fs::remove_file(&tmp).ignore();
+                            conn.send_frame(XFER_ERR, b"local disk write failed");
+                            conn.close();
+                            return err_summary(f"disk write failed on `{target.text()}`");
+                        }
+                        written += w;
+                        done_bytes += w;
+                        copied_bytes += w;
+                        emit_progress(show_progress, &mut last_prog, started, done_bytes, total_bytes, copied_bytes, files_copied + skipped_files, total_files);
+                    }
+                } else if dk == XFER_FILE_END {
+                    break;
+                } else if dk == XFER_ERR {
+                    host::close(fd);
+                    fs::remove_file(&tmp).ignore();
+                    conn.close();
+                    return err_summary(dp.text());
+                } else {
+                    host::close(fd);
+                    fs::remove_file(&tmp).ignore();
+                    conn.close();
+                    return err_summary("unexpected frame while receiving file data".to_string());
+                }
+            }
+            cc := host::close(fd);
+            if (cc != 0) || (written != fsize) {
+                fs::remove_file(&tmp).ignore();
+                conn.send_frame(XFER_ERR, b"file size mismatch or close failed");
+                conn.close();
+                return err_summary(f"incomplete file `{target.text()}` ({written}/{fsize} bytes)");
+            }
+            if !atomic_replace(&tmp, &target) {
+                fs::remove_file(&tmp).ignore();
+                conn.send_frame(XFER_ERR, b"rename failed");
+                conn.close();
+                return err_summary(f"rename failed for `{target.text()}`");
+            }
+            files_copied += 1;
+            if !conn.send_frame(XFER_FILE_ACK, b"") {
+                conn.close();
+                return err_summary("failed to send file ack".to_string());
+            }
+            emit_progress(show_progress, &mut last_prog, started, done_bytes, total_bytes, copied_bytes, files_copied + skipped_files, total_files);
+            continue;
+        }
+        if k == XFER_DONE {
+            addr := conn.addr.bytes().text();
+            cipher := conn.cipher.bytes().text();
+            conn.close();
+            if show_progress {
+                unsafe { ffi_sys::borg_tty_write_all(2, b"\n"); }
+            }
+            now := unsafe { ffi_sys::borg_mono_ms() };
+            return XferSummary {
+                ok: true,
+                files: files_copied,
+                bytes: copied_bytes,
+                skipped_files,
+                skipped_bytes,
+                duration_ms: if now >= started { now - started } else { 0 },
+                addr,
+                cipher,
+                error: "".to_string()
+            };
+        }
+        conn.close();
+        return err_summary("unexpected protocol frame during pull".to_string());
+    }
+}
