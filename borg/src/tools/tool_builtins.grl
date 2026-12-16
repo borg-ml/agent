@@ -1081,24 +1081,85 @@ pub struct ExecRequest {
 
 // `/bin/sh -c cmd` in the workspace (or `cwd` inside it), supervised as `run_argv`.
 // Spawns `/bin/sh -c cmd` in the workspace non-blockingly, returning `(proc, timeout_ms, cap)`.
-// Builds OS-appropriate shell argv (`auto`/`powershell`/`cmd`/`sh`/`bash`).
-// On Windows, defaults to UTF-8 PowerShell so remote & local commands work natively without /bin/sh.
-pub fn shell_argv(cmd: &str, shell: &str) -> string[] {
-    if borg_paths::windows() {
+// Encodes UTF-8 bytes to UTF-16LE Base64 for PowerShell's `-EncodedCommand`.
+// Eliminates all CreateProcessW/cmd quote, newline, `$var`, and pipe escaping hazards on Windows.
+pub fn ps_encoded_command(utf8: &[u8]) -> string {
+    mut u16le := u8[];
+    mut i: u64 = 0;
+    while i < utf8.len() {
+        b0 := utf8[i].u64();
+        mut cp: u64 = 65533;
+        if b0 < 128 {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 224) == 192) && ((i + 1) < utf8.len()) {
+            cp = ((b0 & 31) << 6) | (utf8[i + 1].u64() & 63);
+            i += 2;
+        } else if ((b0 & 240) == 224) && ((i + 2) < utf8.len()) {
+            cp = ((b0 & 15) << 12) | ((utf8[i + 1].u64() & 63) << 6) | (utf8[i + 2].u64() & 63);
+            i += 3;
+        } else if ((b0 & 248) == 240) && ((i + 3) < utf8.len()) {
+            cp = ((b0 & 7) << 18) | ((utf8[i + 1].u64() & 63) << 12) | ((utf8[i + 2].u64() & 63) << 6) | (utf8[i + 3].u64() & 63);
+            i += 4;
+        } else {
+            i += 1;
+        }
+        if cp <= 65535 {
+            u16le.push((cp & 255).u8());
+            u16le.push(((cp >> 8) & 255).u8());
+        } else {
+            v := cp - 65536;
+            hi := 55296 + (v >> 10);
+            lo := 56320 + (v & 1023);
+            u16le.push((hi & 255).u8());
+            u16le.push(((hi >> 8) & 255).u8());
+            u16le.push((lo & 255).u8());
+            u16le.push(((lo >> 8) & 255).u8());
+        }
+    }
+    tbl := b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    mut out := u8[];
+    mut k: u64 = 0;
+    while k < u16le.len() {
+        a := u16le[k].u64();
+        has_b := (k + 1) < u16le.len();
+        has_c := (k + 2) < u16le.len();
+        b := if has_b { u16le[k + 1].u64() } else { 0 };
+        c := if has_c { u16le[k + 2].u64() } else { 0 };
+        n := (a << 16) | (b << 8) | c;
+        out.push(tbl[(n >> 18) & 63]);
+        out.push(tbl[(n >> 12) & 63]);
+        out.push(if has_b { tbl[(n >> 6) & 63] } else { b'=' });
+        out.push(if has_c { tbl[n & 63] } else { b'=' });
+        k += 3;
+    }
+    out.text()
+}
+
+// Builds OS-appropriate shell argv (`auto`/`powershell`/`pwsh`/`cmd`/`sh`/`bash`).
+// On Windows, defaults to UTF-8 PowerShell via `-EncodedCommand` (UTF-16LE Base64) so quotes,
+// newlines, pipes, and `$variables` never break under CreateProcessW or headless execution.
+pub fn shell_argv_for_os(cmd: &str, shell: &str, is_windows: bool) -> string[] {
+    if is_windows {
         if shell == "cmd" {
             return string["cmd.exe".to_string(), "/d".to_string(), "/s".to_string(), "/c".to_string(), cmd.bytes().text()];
         }
         if (shell == "sh") || (shell == "bash") {
             return string[shell.bytes().text(), "-c".to_string(), cmd.bytes().text()];
         }
-        wrapped := f"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); {cmd}";
+        wrapped := f"try {{ [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) }} catch {{}}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); {cmd}";
+        enc := ps_encoded_command(wrapped.bytes());
         exe := if shell == "pwsh" { "pwsh.exe".to_string() } else { "powershell.exe".to_string() };
-        return string[exe, "-NoProfile".to_string(), "-NonInteractive".to_string(), "-ExecutionPolicy".to_string(), "Bypass".to_string(), "-Command".to_string(), wrapped];
+        return string[exe, "-NoProfile".to_string(), "-NonInteractive".to_string(), "-ExecutionPolicy".to_string(), "Bypass".to_string(), "-EncodedCommand".to_string(), enc];
     }
     if shell == "bash" {
         return string["/bin/bash".to_string(), "-c".to_string(), cmd.bytes().text()];
     }
     string["/bin/sh".to_string(), "-c".to_string(), cmd.bytes().text()]
+}
+
+pub fn shell_argv(cmd: &str, shell: &str) -> string[] {
+    shell_argv_for_os(cmd, shell, borg_paths::windows())
 }
 
 pub fn spawn_exec(ctx: &ToolContext, req: &ExecRequest) -> ToolError!(ffi_sys::BorgProc, u64, u64) {

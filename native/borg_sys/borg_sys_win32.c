@@ -781,7 +781,9 @@ int borg_proc_spawn(const BorgSpawnOpts *opts, BorgProc *out_proc) {
     si.lpAttributeList = attrs;
     DWORD cflags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT |
                    CREATE_NEW_PROCESS_GROUP;
-    if (opts->flags & BORG_SPAWN_NEW_SESSION) cflags |= DETACHED_PROCESS;
+    if (opts->flags & BORG_SPAWN_NEW_SESSION) {
+        cflags |= (modes[1] != BORG_STDIO_INHERIT && modes[2] != BORG_STDIO_INHERIT) ? CREATE_NO_WINDOW : DETACHED_PROCESS;
+    }
     if (!CreateProcessW(exe, cmd, NULL, NULL, nlist ? TRUE : FALSE, cflags, env, cwd, &si.StartupInfo, &pi)) {
         rc = last_err();
         goto out;

@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Fixed Windows remote/local PowerShell execution (`tool_builtins::shell_argv`) to pass UTF-16LE Base64 `-EncodedCommand` with console-safe UTF-8 setup (preventing silent failures on detached sessions, quotes, newlines, and `$variables`), updated `borg_proc_spawn` on Windows (`borg_sys_win32.c`) to use `CREATE_NO_WINDOW` for piped/null children so headless commands never flash a console window, and added a Linux `ufw` firewall hint in `borg up` / `borg remote status` when `/etc/ufw/ufw.conf` has `ENABLED=yes`.
+
 - Fixed Linux release tarball and `just install` missing `lib/libborg_tls.so` (which caused `error while loading shared libraries: libborg_tls.so` on clean Linux machines outside the build checkout), and added a release-staging `ldd` guard in `scripts/release.sh`.
 
 ## 0.27.5 (2026-12-16)

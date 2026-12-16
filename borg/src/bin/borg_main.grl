@@ -716,6 +716,9 @@ fn print_remote_status(r: &json::Value) {
         if (ts_hint.len() != 0) && (lan_hint.len() != 0) && (ts_hint != lan_hint) {
             println(f"  lan direct      tls://{lan_hint}");
         }
+        if !borg_paths::windows() && borg_service::query_linux_ufw_enabled() {
+            println(f"  firewall note   ufw is enabled — allow peers with: sudo ufw allow {port}/tcp (or: sudo ufw allow from <peer-ip>)");
+        }
     } else if direct_err.len() != 0 {
         println(f"  direct          error: {direct_err}");
     }

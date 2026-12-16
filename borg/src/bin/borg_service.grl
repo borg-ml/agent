@@ -541,3 +541,25 @@ pub fn query_windows_lid_ac_do_nothing() -> bool? {
     }
     windows_lid_ac_is_do_nothing(out.bytes())
 }
+
+// Parses `/etc/ufw/ufw.conf` (world-readable without root) and returns true when `ENABLED=yes`.
+pub fn ufw_conf_enabled(raw: &[u8]) -> bool {
+    for line in raw.split_byte(b'\n') {
+        t := line.trim();
+        if (t.len() == 0) || (t[0] == b'#') {
+            continue;
+        }
+        if (t == b"ENABLED=yes") || (t == b"ENABLED=YES") || (t == b"ENABLED=\"yes\"") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn query_linux_ufw_enabled() -> bool {
+    if borg_paths::windows() || is_macos() {
+        return false;
+    }
+    raw := fs::read(b"/etc/ufw/ufw.conf") ?? return false;
+    ufw_conf_enabled(&raw)
+}

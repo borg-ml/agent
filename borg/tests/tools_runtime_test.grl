@@ -688,6 +688,16 @@ fn runtime_exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &stri
     check(t, report.clean, "the Bun worker shuts down cleanly");
 }
 
+fn shell_argv_tests(t: &mut Tally) {
+    check(t, tool_builtins::ps_encoded_command(b"hi") == "aABpAA==", "ps_encoded_command: ASCII UTF-16LE base64");
+    w_ps := tool_builtins::shell_argv_for_os("Write-Output 'ok'", "auto", true);
+    check(t, (w_ps.len() == 7) && (w_ps[0] == "powershell.exe") && (w_ps[5] == "-EncodedCommand") && (w_ps[6].len() > 20), "shell_argv_for_os: Windows uses PowerShell -EncodedCommand");
+    w_cmd := tool_builtins::shell_argv_for_os("dir", "cmd", true);
+    check(t, (w_cmd.len() == 5) && (w_cmd[0] == "cmd.exe") && (w_cmd[4] == "dir"), "shell_argv_for_os: Windows cmd mode");
+    u_sh := tool_builtins::shell_argv_for_os("echo ok", "auto", false);
+    check(t, (u_sh.len() == 3) && (u_sh[0] == "/bin/sh"), "shell_argv_for_os: Unix /bin/sh mode");
+}
+
 fn main() {
     mut t := Tally { pass: 0, fail: 0 };
     dir := scratch();
@@ -702,6 +712,7 @@ fn main() {
     image_tests(&mut t, &ctx, &ws);
     codemode_tests(&mut t, &ctx, &ws);
     runtime_exec_tests(&mut t, &ctx, &ws);
+    shell_argv_tests(&mut t);
     fs::remove_dir_all(dir.bytes()) ?? ();
     println("tools_runtime_test: {} passed, {} failed", t.pass, t.fail);
     if t.fail != 0 {
