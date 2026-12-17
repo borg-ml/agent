@@ -12468,7 +12468,7 @@ impl Daemon {
             trusted := self.sessions[si].access == .FullAccess;
             input := json::to_text(args);
             home := self.borg_home().text();
-            job := self.lsp.submit(token, name.text(), input.bytes().text(), cwd.text(), home, trusted) ?? return "language server queue unavailable".text();
+            job := self.lsp.submit(token, name.text(), input.bytes().text(), cwd.text(), home, trusted, room) ?? return "language server queue unavailable".text();
             self.note_lsp_root(&cwd);
             id := uuid_text(&new_uuid());
             (summary, view) := tool_start_view(&cwd, name, args, input.bytes());

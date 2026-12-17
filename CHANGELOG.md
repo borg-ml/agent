@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Workspace diagnostics count queue time toward the 90-second limit. Stalled language-server pipes no longer hold the caller indefinitely.
+
 - Open published HTML explicitly with `/html` in the terminal or its heading in the graphical client. The optional Linux viewer runs locally, never during replay.
 
 - The optional graphical client displays inline images from saved and live transcripts, including plots from local cells.

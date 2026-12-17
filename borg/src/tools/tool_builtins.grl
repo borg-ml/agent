@@ -793,8 +793,13 @@ pub struct ProcOutput {
 // Non-blocking read of everything available on `fd`: appends up to `cap` bytes into `buf` and counts
 // the rest in `dropped`. Answers false at EOF or on a hard error.
 pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
+    drain_fd_until(fd, buf, cap, dropped, 0)
+}
+
+pub fn drain_fd_until(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64, deadline: u64) -> bool {
     mut chunk := u8[0; 65536];
     loop {
+        if deadline != 0 && now_ms() >= deadline { return true; }
         n := unsafe { c_read(fd.i32(), &mut chunk) };
         if n == 0 {
             return false;
@@ -818,6 +823,10 @@ pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
 
 // Writes all of `data` to the non-blocking `fd`, waiting for room; false on a broken pipe.
 pub fn write_all_fd(fd: i64, data: &[u8]) -> bool {
+    write_all_fd_until(fd, data, 0)
+}
+
+pub fn write_all_fd_until(fd: i64, data: &[u8], deadline: u64) -> bool {
     mut off: u64 = 0;
     while off < data.len() {
         n := unsafe { c_write(fd.i32(), &data[off..data.len()]) };
@@ -829,7 +838,13 @@ pub fn write_all_fd(fd: i64, data: &[u8]) -> bool {
         if (e != ffi_sys::EAGAIN) && (e != ffi_sys::EINTR) {
             return false;
         }
-        wait_fds(&[fd], 4, 10);
+        if deadline == 0 {
+            wait_fds(&[fd], 4, 10);
+        } else {
+            now := now_ms();
+            if now >= deadline { return false; }
+            wait_fds(&[fd], 4, (deadline - now).min(10));
+        }
     }
     true
 }

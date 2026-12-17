@@ -20,7 +20,7 @@ const PUBLISHED_DIAGNOSTICS_TIMEOUT_MS: u64 = 15000;
 pub const IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const PRESSURE_IDLE_TIMEOUT_MS: u64 = 60000;
 const MIN_AVAILABLE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-const WORKSPACE_DIAGNOSTICS_BUDGET_MS: u64 = 90000;
+pub const WORKSPACE_DIAGNOSTICS_BUDGET_MS: u64 = 90000;
 const MAX_WORKSPACE_FILES: u64 = 4096;
 const MAX_REMEMBERED_REAPS: u64 = 8;
 pub const DEFAULT_RELEASE_IDLE_SECONDS: u64 = 60;
@@ -98,6 +98,7 @@ enum Incoming {
 struct LspClient {
     proc: ffi_sys::BorgProc,
     running: bool,
+    workspace_deadline: u64,
     decoder: tool_lsp::FrameDecoder,
     next_id: u64,
     // The request whose answer we stopped waiting for (0 when none).
@@ -115,6 +116,7 @@ impl LspClient {
         LspClient {
             proc: idle_proc(),
             running: false,
+            workspace_deadline: 0,
             decoder: tool_lsp::FrameDecoder::new(),
             next_id: 1,
             pending: 0,
@@ -131,6 +133,7 @@ impl LspClient {
     // 0 = none).
     fn start(spec: &tool_lsp::ServerSpec, root: &[u8], borg_home: &[u8], deadline: u64) -> LspError!LspClient {
         mut c := LspClient::idle();
+        c.workspace_deadline = deadline;
         c.clangd = spec.private_preamble;
         c.language_id = spec.language_id.text();
         mut keys := string[];
@@ -219,8 +222,11 @@ impl LspClient {
 
     fn send(&mut self, message: &json::Value) -> LspError!() {
         frame := tool_lsp::encode_frame(message);
-        if !tool_builtins::write_all_fd(self.proc.stdin_fd, &frame) {
-            return err(b"language server closed stdin");
+        deadline := tool_builtins::now_ms() + remaining(self.workspace_deadline, REQUEST_TIMEOUT_MS);
+        if !tool_builtins::write_all_fd_until(self.proc.stdin_fd, &frame, deadline) {
+            // A partial Content-Length frame leaves this stream unusable.
+            self.kill();
+            return err(b"language server stdin closed or write timed out");
         }
         ()
     }
@@ -232,6 +238,7 @@ impl LspClient {
     // The next message, or Timeout at `deadline`.
     fn read_message(&mut self, deadline: u64) -> LspError!Incoming {
         loop {
+            if tool_builtins::now_ms() >= deadline { return Incoming::Timeout; }
             match self.decoder.next() {
                 .Message(v) => {
                     return Incoming::Message(v);
@@ -242,7 +249,7 @@ impl LspClient {
                 .Pending => {}
             }
             mut dropped: u64 = 0;
-            open := tool_builtins::drain_fd(self.proc.stdout_fd, &mut self.decoder.buf, tool_lsp::MAX_FRAME_BYTES + 65536, &mut dropped);
+            open := tool_builtins::drain_fd_until(self.proc.stdout_fd, &mut self.decoder.buf, tool_lsp::MAX_FRAME_BYTES + 65536, &mut dropped, deadline);
             if dropped != 0 {
                 return err(f"language server message exceeds {tool_lsp::MAX_FRAME_BYTES} bytes".bytes());
             }
@@ -414,7 +421,7 @@ fn skipped_for_budget_report() -> json::Value {
             jm("status", jstr(b"skipped")),
             jm("items", json::Value::Array(json::Value[])),
             jm("partial", json::Value::Bool(true)),
-            jm("partialReason", jstr(f"time budget of {WORKSPACE_DIAGNOSTICS_BUDGET_MS / 1000}s exhausted during workspace diagnostics; query this workspace directly".bytes()))
+            jm("partialReason", jstr(b"workspace diagnostics time budget exhausted; query this workspace directly"))
         ]
     )
 }
@@ -534,7 +541,8 @@ struct Caller {
     owner: string,
     policy: tool_lsp::LspPathPolicy,
     scope: string,
-    borg_home: string
+    borg_home: string,
+    workspace_deadline: u64
 }
 
 fn is_ready(s: &SlotState) -> bool {
@@ -973,7 +981,7 @@ impl LspPool {
             reasons.push(f"workspace scan limited to {MAX_WORKSPACE_FILES} files");
         }
         if exhausted {
-            reasons.push(f"time budget of {WORKSPACE_DIAGNOSTICS_BUDGET_MS / 1000}s exhausted after {scanned} of {total} discovered files");
+            reasons.push(f"workspace diagnostics time budget exhausted after {scanned} of {total} discovered files");
         }
         if reasons.len() != 0 {
             tool_lsp::set_member(&mut result, "partial", json::Value::Bool(true));
@@ -985,7 +993,7 @@ impl LspPool {
     }
 
     fn workspace_diagnostics(&mut self, caller: &Caller, session_root: &[u8], path: &[u8], now_ms: u64) -> LspError!json::Value {
-        deadline := tool_builtins::now_ms() + WORKSPACE_DIAGNOSTICS_BUDGET_MS;
+        deadline := caller.workspace_deadline;
         mut bootstrap: (u64, Document)? = None;
         if path.len() != 0 {
             doc := self.resolve(caller, session_root, path)?;
@@ -1007,6 +1015,7 @@ impl LspPool {
             let Some(spec) = tool_lsp::spec_for_id(self.slots[i].server_id.bytes()) else {
                 continue;
             };
+            self.slots[i].client.workspace_deadline = deadline;
             if let Some(b) = bootstrap.as_ref() {
                 if b.0 == i {
                     mut problem := "".to_string();
@@ -1125,19 +1134,27 @@ impl LspPool {
     // Runs one `lsp_*` tool for a session rooted at `workspace_root`. Trusted sessions may name
     // any local path; others stay inside their workspace.
     pub fn execute_tool(&mut self, name: &[u8], args_json: &[u8], workspace_root: &[u8], borg_home: &[u8], trusted: bool, now_ms: u64) -> LspToolResult {
+        self.execute_until(name, args_json, workspace_root, borg_home, trusted, now_ms, 0)
+    }
+
+    pub fn execute_until(&mut self, name: &[u8], args_json: &[u8], workspace_root: &[u8], borg_home: &[u8], trusted: bool, now_ms: u64, deadline: u64) -> LspToolResult {
+        // Reserve time for projection and delivery of a partial report before the hard cutoff.
+        workspace_deadline := if deadline == 0 { tool_builtins::now_ms() + WORKSPACE_DIAGNOSTICS_BUDGET_MS }
+            else { deadline - remaining(deadline, 250) };
         session_root := tool_builtins::realpath(workspace_root) ?? workspace_root.text();
         mut policy := tool_lsp::LspPathPolicy::SessionWorkspace(session_root.text());
         if trusted {
             policy = tool_lsp::LspPathPolicy::Unrestricted;
         }
         scope := policy.scope_key();
-        caller := Caller { owner: session_root.text(), policy, scope, borg_home: borg_home.text() };
+        caller := Caller { owner: session_root.text(), policy, scope, borg_home: borg_home.text(), workspace_deadline };
         started := tool_builtins::now_ms();
         outcome := self.run(name, args_json, &caller, session_root.bytes(), now_ms);
         elapsed := tool_builtins::now_ms() - started;
         // Slots used by this call were stamped `now_ms` on entry; idleness counts from its end.
         if name != b"lsp_status" {
             for i in self.slots.len() {
+                self.slots[i].client.workspace_deadline = 0;
                 if self.slots[i].owners.contains(&caller.owner) && (self.slots[i].last_used_ms == now_ms) {
                     self.slots[i].last_used_ms = now_ms + elapsed;
                 }

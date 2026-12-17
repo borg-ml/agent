@@ -17,17 +17,23 @@ struct Request {
     root: string,
     home: string,
     trusted: bool,
+    deadline: u64,
     reply: Results
 }
 
 pub struct Pending {
     pub token: u64,
+    deadline: u64,
     reply: Results
 }
 
 impl Pending {
     pub fn poll(&self) -> rt_lsp::LspToolResult? {
-        self.reply.get().try_recv()
+        if let Some(result) = self.reply.get().try_recv() { return Some(result); }
+        if self.deadline != 0 && tool_builtins::now_ms() >= self.deadline {
+            return Some(rt_lsp::LspToolResult { ok: false, content: "Workspace diagnostics timed out (including queue time)".text() });
+        }
+        None
     }
 }
 
@@ -71,7 +77,11 @@ impl Worker {
         }
     }
 
-    pub fn submit(&mut self, token: u64, name: string, args: string, root: string, home: string, trusted: bool) -> Pending? {
+    pub fn submit(&mut self, token: u64, name: string, args: string, root: string, home: string, trusted: bool, room_ms: u64) -> Pending? {
+        // One budget from submission, including time behind another caller's scan.
+        deadline := if name == "lsp_workspace_diagnostics" {
+            tool_builtins::now_ms() + room_ms.min(rt_lsp::WORKSPACE_DIAGNOSTICS_BUDGET_MS)
+        } else { 0 };
         if !self.started {
             s := self.shared.clone();
             mut cfg := thread::config();
@@ -84,7 +94,12 @@ impl Worker {
                     if r.reply.strong_count() == 1 { continue; }
                     let Some(pool) = checkout_wait(shared) else { break; };
                     mut p := pool;
-                    result := p.execute_tool(r.name.bytes(), r.args.bytes(), r.root.bytes(), r.home.bytes(), r.trusted, tool_builtins::now_ms());
+                    now := tool_builtins::now_ms();
+                    if r.reply.strong_count() == 1 || (r.deadline != 0 && now >= r.deadline) {
+                        checkin(shared, p);
+                        continue;
+                    }
+                    result := p.execute_until(r.name.bytes(), r.args.bytes(), r.root.bytes(), r.home.bytes(), r.trusted, now, r.deadline);
                     checkin(shared, p);
                     r.reply.get().send(result).ignore();
                 }
@@ -99,9 +114,9 @@ impl Worker {
             self.started = true;
         }
         reply := rc::Arc::new(chan::bounded<rt_lsp::LspToolResult>(1));
-        r := Request { name, args, root, home, trusted, reply: reply.clone() };
+        r := Request { name, args, root, home, trusted, deadline, reply: reply.clone() };
         self.shared.get().queue.try_send(r) ?? return None;
-        Some(Pending { token, reply })
+        Some(Pending { token, deadline, reply })
     }
 
     // Settings, explicit release and housekeeping must never queue behind a scan.
