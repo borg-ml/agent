@@ -2,7 +2,7 @@
 
 `borg ui` runs `borg-ui` next to `borg`. No SDL installation is needed for
 `borg`, the TUI or `borgd`. With the normal Borg build prerequisites and
-`native/dist/lib` in place, install SDL3 and HarfBuzz 15.2
+`native/dist/lib` in place, install SDL3, GLib (GIO) and HarfBuzz 15.2
 (including `harfbuzz-raster`) development files and build this
 one extra binary from the repository root:
 
@@ -32,7 +32,10 @@ If delivery is uncertain, check the list before retrying. Select an existing ses
 and open with Enter or click. Escape returns to the
 session list or quits. The transcript tracks fractional wheel deltas directly
 and eases whole notches. Set `BORG_UI_REDUCED_MOTION=1` for immediate
-scrolling. Scroll with Up/Down, Page Up/Down or the wheel;
+scrolling. At startup, if the `org.gnome.desktop.interface` settings schema
+is installed, the client also respects disabled animations and scales its
+controls and type together with `text-scaling-factor`. Zoom-in is limited
+by the space available for the minimum 360 × 320 layout. Scroll with Up/Down, Page Up/Down or the wheel;
 End follows new messages. The conversation includes published code and cell results.
 Click a tool heading to expand or collapse its read-only preview, including
 unified diffs for native edits. Tool text is never a runnable cell.

@@ -3,6 +3,7 @@ use ffi_media;
 use ui_geometry;
 use ui_type;
 use host;
+use ui_preferences;
 
 // SDL3 SDL_Event: keyboard scancode and mouse button share offset 24.
 @c pub struct Event {
@@ -66,7 +67,6 @@ extern "C" lib "SDL3" fn SDL_GetTicksNS() -> u64;
 extern "C" lib "SDL3" as "SDL_SetRenderClipRect" fn clip_to(r: u64, rect: &mut Clip) -> u8;
 extern "C" lib "SDL3" fn SDL_SetRenderClipRect(r: u64, rect: CPtr) -> u8;
 pub fn ticks() -> u64 { unsafe { SDL_GetTicksNS() } }
-pub fn reduced_motion() -> bool { host::env("BORG_UI_REDUCED_MOTION") == "1" }
 extern "C" lib "SDL3" fn SDL_SetRenderScale(r: u64, x: f32, y: f32) -> u8;
 extern "C" lib "SDL3" fn SDL_SetRenderDrawColor(r: u64, red: u8, green: u8, blue: u8, alpha: u8) -> u8;
 extern "C" lib "SDL3" fn SDL_RenderFillRect(r: u64, rect: &mut Box) -> u8;
@@ -101,6 +101,7 @@ struct Label {
 
 pub struct Window {
     handle: u64, renderer: u64,
+    pub prefs: ui_preferences::Preferences,
     pub width: i64 = 960, pub height: i64 = 640, pub scale: f64 = 1.0,
     font: u8[], mono: u8[], fallback: u8[], labels: Label[], next: u64 = 0
 }
@@ -149,7 +150,7 @@ impl Window {
                 return None;
             }
             SDL_SetWindowMinimumSize(w, 360, 320);
-            Some(Window { handle: w, renderer: r, mono: monospace(&font), font, fallback: alternate(), labels: [], .. })
+            Some(Window { handle: w, renderer: r, prefs: ui_preferences::read(), mono: monospace(&font), font, fallback: alternate(), labels: [], .. })
         }
     }
 
@@ -168,9 +169,13 @@ impl Window {
         unsafe {
             mut w := Dimension { value: 0 };
             mut h := Dimension { value: 0 };
-            s := SDL_GetWindowDisplayScale(self.handle).f64();
+            base := SDL_GetWindowDisplayScale(self.handle).f64();
             ok := SDL_GetRenderOutputSize(self.renderer, &mut w, &mut h);
-            if ok != 0 && w.value > 0 && h.value > 0 && s > 0.0 {
+            if ok != 0 && w.value > 0 && h.value > 0 && base > 0.0 {
+                // Grow controls with the type. Near minimum size keep the draft
+                // and review controls reachable rather than cropping them.
+                fit := (w.value.f64() / 360.0).min(h.value.f64() / 320.0);
+                s := (base * self.prefs.zoom).min(fit.max(base));
                 self.scale = s;
                 self.width = (w.value.f64() / s).i64();
                 self.height = (h.value.f64() / s).i64();

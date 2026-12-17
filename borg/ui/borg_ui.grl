@@ -112,7 +112,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     mut editing := false;
     mut cell := ui_composer::new(borg_types::Uuid::nil());
     mut review := ui_review::new();
-    reduced := ui_window::reduced_motion();
+    reduced := w.prefs.reduced;
     mut reader := ui_reading::new();
     mut viewer := client_html::new();
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
