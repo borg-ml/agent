@@ -1217,6 +1217,39 @@ fn acp_suite(t: &mut Suite) {
         }
     }
     t.check(prose_done && !prose_err && (prose_txt == "⚠ agent executor error: example was fixed."), "acp executor error guard flushes normal prose");
+
+    // Antigravity streams `⚠ Individual quota reached...` before end_turn: classify as usage_limit_reached.
+    err_ev.clear();
+    _ := err_client.prompt(&prov_types::ContentPart[prov_types::ContentPart::Text("keep going".text())]).expect("prompt");
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-err\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 68h23m10s.\\n\"}}}}",
+        &mut err_ev
+    );
+    err_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}",
+        &mut err_ev
+    );
+    mut saw_quota_err := false;
+    mut saw_quota_text := false;
+    mut saw_quota_done := false;
+    for e in &err_ev {
+        match e {
+            Provider(p) => {
+                match p {
+                    ProviderError(f) => {
+                        if (f.code == "usage_limit_reached") && f.message.contains("68h23m10s") {
+                            saw_quota_err = true;
+                        }
+                    },
+                    TextDelta(_) => { saw_quota_text = true; },
+                    TurnDone(_) => { saw_quota_done = true; },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    t.check(saw_quota_err && !saw_quota_text && !saw_quota_done, "acp quota warning emits usage_limit_reached ProviderError without TextDelta/TurnDone");
 }
 
 fn mcp_suite(t: &mut Suite) {

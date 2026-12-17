@@ -288,11 +288,12 @@ fn has_prefix(text: &[u8], prefix: &[u8]) -> bool {
     (prefix.len() <= text.len()) && (&text[..prefix.len()] == prefix)
 }
 
-// Extracts the error text from Antigravity's `\n⚠ agent executor error: ...\n` chunk; empty if not one.
+// Extracts the error text from Antigravity's trailing `\n⚠ ...\n` executor/quota chunk; empty if not one.
 fn extract_executor_error(text: &[u8]) -> string {
     trimmed := text.trim();
     if has_prefix(trimmed, "⚠ agent executor error:".bytes())
-        || has_prefix(trimmed, "⚠ mediaresolve:".bytes()) {
+        || has_prefix(trimmed, "⚠ mediaresolve:".bytes())
+        || has_prefix(trimmed, "⚠ Individual quota reached".bytes()) {
         warn := "⚠ ".bytes();
         return trimmed[warn.len()..].text();
     }
@@ -305,6 +306,9 @@ fn classify_acp_executor_error(msg: &[u8]) -> &'static str {
         || lo.find(b"request media exceeds").is_some()
         || (lo.find(b"mediaresolve").is_some() && lo.find(b"exceed").is_some()) {
         return "acp_media_budget";
+    }
+    if lo.find(b"individual quota reached").is_some() {
+        return "usage_limit_reached";
     }
     "acp_executor_error"
 }

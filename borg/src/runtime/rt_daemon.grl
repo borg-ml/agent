@@ -1880,6 +1880,8 @@ struct Session {
     acp_model: string,
     // The default `agy` ACP agent was started with `--dangerously-skip-permissions`.
     acp_full: bool,
+    // `Daemon.acp_auth_gen` at which the session's live ACP process was started/adopted.
+    acp_auth_gen: u64,
     // Last reported input/cached token count from provider usage updates.
     context_used: u64,
     // The ACP agent's own compaction in progress and the last one shown, by `compactionId`.
@@ -2606,6 +2608,10 @@ pub struct Daemon {
     warm_acp_deferred: bool,
     warm_acp_pending_cwd: string,
     warm_acp_pending_full: bool,
+    // Bumped whenever Antigravity/Gemini credentials change (explicit login or on-disk change)
+    // so warm and per-session `agy acp` processes do not keep using a cached previous account.
+    acp_auth_gen: u64,
+    acp_auth_sig: string,
     // Non-blocking child process reaper, async `agent_mcp.call` cells, and paired-peer remote execs.
     reaping: ReapingProc[],
     mcp_cells: PendingMcpCell[],
@@ -2646,6 +2652,7 @@ struct WarmAcp {
     full: bool,
     acp_cmd: string,
     acp_model: string,
+    auth_gen: u64,
     started_ms: u64
 }
 
@@ -3250,6 +3257,8 @@ impl Daemon {
             warm_acp_deferred: false,
             warm_acp_pending_cwd: "".to_string(),
             warm_acp_pending_full: false,
+            acp_auth_gen: 1,
+            acp_auth_sig: "".to_string(),
             reaping: ReapingProc[],
             mcp_cells: PendingMcpCell[],
             peer_exec_jobs: PeerExecJob[],
@@ -3269,6 +3278,7 @@ impl Daemon {
             boot_resume_end: 0
         };
         d.init_self_update();
+        d.acp_auth_sig = d.antigravity_auth_sig();
         match d.boot() {
             e: DaemonError => {
                 d.shutdown();
@@ -3823,6 +3833,7 @@ impl Daemon {
             baseline_effort: "".to_string(),
             acp_model: "".to_string(),
             acp_full: false,
+            acp_auth_gen: 0,
             context_used,
             acp_compaction: "".to_string(),
             acp_compaction_done: "".to_string(),
@@ -8325,6 +8336,7 @@ impl Daemon {
 
     fn acp_can_native_compact(&self, si: u64) -> bool {
         (self.sessions[si].acp.len() > 0)
+            && (self.sessions[si].acp_auth_gen == self.acp_auth_gen)
             && self.sessions[si].acp[0].client.supports_compact
             && (self.sessions[si].acp[0].client.session_id.len() > 0)
             && !self.sessions[si].acp[0].client.prompting()
@@ -9250,6 +9262,7 @@ impl Daemon {
                     }
                 }
             }
+            self.refresh_acp_auth(false);
             if self.acp_can_native_compact(si) && ((used > 0) || (self.sessions[si].projector.history.len() > 0)) {
                 was_active := self.sessions[si].turn.active;
                 if !was_active {
@@ -10242,6 +10255,10 @@ impl Daemon {
         if prov_router::quota_exhausted(code) && (retry_after_secs > 0) {
             self.arm_usage_limit_resume(si, retry_after_secs);
         }
+        if acp && prov_router::quota_exhausted(code) {
+            self.close_acp_session(si);
+            self.close_warm_acp();
+        }
         self.fail_turn(si, why);
     }
 
@@ -10812,6 +10829,9 @@ impl Daemon {
         self.clear_acp_turn_state(si);
         self.sessions[si].turn.active = false;
         self.sessions[si].turn.phase = Phase::Idle;
+        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_auth_gen != self.acp_auth_gen) {
+            self.close_acp_session(si);
+        }
         mut ai: u64 = 0;
         while ai < self.sessions[si].approvals.len() {
             if (self.sessions[si].approvals[ai].kind != 2) && (self.sessions[si].approvals[ai].turn == turn) {
@@ -16556,17 +16576,116 @@ impl Daemon {
         }
     }
 
+    // Non-secret SHA-256 fingerprint of the signed-in Antigravity identity. Hashes `auth_method`,
+    // `id_token_email`, and `token.refresh_token` when present so routine `access_token` refreshes
+    // for the same account do not recycle healthy `agy acp` processes.
+    fn antigravity_auth_sig(&self) -> string {
+        mut home := self.auth_env().get(b"HOME");
+        if home.len() == 0 {
+            home = borg_paths::home().text();
+        }
+        tok_path := fs::join(home.bytes(), b".gemini/antigravity-cli/antigravity-oauth-token").bytes;
+        match fs::metadata(&tok_path) {
+            meta: fs::Metadata => {
+                if meta.is_file() {
+                    if meta.size() <= 65536 {
+                        match fs::read(&tok_path) {
+                            raw: u8[] => {
+                                if let Some(doc) = prov_types::parse_json(&raw) {
+                                    method := jget_str(&doc, b"auth_method");
+                                    email := jget_str(&doc, b"id_token_email");
+                                    mut refresh := "".to_string();
+                                    if let Some(tok) = doc.get("token") {
+                                        refresh = jget_str(tok, b"refresh_token");
+                                    }
+                                    if (email.len() > 0) || (refresh.len() > 0) {
+                                        mut buf := own(b"v1");
+                                        buf.push(0);
+                                        buf.append(method.bytes());
+                                        buf.push(0);
+                                        buf.append(email.bytes());
+                                        buf.push(0);
+                                        buf.append(refresh.bytes());
+                                        return f"tok:{net_tunnel::hex(&sha256(&buf)).text()}";
+                                    }
+                                }
+                                mut buf := own(b"raw");
+                                buf.push(0);
+                                buf.append(&raw);
+                                return f"tok:{net_tunnel::hex(&sha256(&buf)).text()}";
+                            },
+                            e: fs::Error => { _ := e; }
+                        }
+                    }
+                    return f"tok_meta:{meta.size()}:{meta.modified.seconds}:{meta.modified.nanos}";
+                }
+            },
+            e: fs::Error => { _ := e; }
+        }
+        // Fallback when Antigravity stores its token in an OS keyring instead of the JSON file.
+        state_path := fs::join(home.bytes(), b".gemini/antigravity-cli/cache/acp-auth-state.json").bytes;
+        match fs::metadata(&state_path) {
+            meta: fs::Metadata => {
+                if meta.is_file() {
+                    if meta.size() <= 65536 {
+                        raw := fs::read(&state_path) ?? u8[];
+                        return f"state:{meta.size()}:{meta.modified.seconds}:{meta.modified.nanos}:{net_tunnel::hex(&sha256(&raw)).text()}";
+                    }
+                    return f"state_meta:{meta.size()}:{meta.modified.seconds}:{meta.modified.nanos}";
+                }
+            },
+            e: fs::Error => { _ := e; }
+        }
+        "".to_string()
+    }
+
+    // Detects Antigravity/Gemini credential changes (or forces invalidation after `login.start`
+    // completes for Gemini). Closes the warm standby and idle session ACP processes immediately;
+    // active sessions keep running and recycle at turn end or on their next prompt/steer.
+    fn refresh_acp_auth(&mut self, force: bool) {
+        sig := self.antigravity_auth_sig();
+        if !force && (sig == self.acp_auth_sig) {
+            return;
+        }
+        self.acp_auth_sig = sig;
+        self.acp_auth_gen += 1;
+        self.warm_acp_unavailable = false;
+        if (self.warm_acp.len() > 0) && (self.warm_acp[0].auth_gen != self.acp_auth_gen) {
+            self.close_warm_acp();
+        }
+        for si in self.sessions.len() {
+            if !self.sessions[si].turn.active && (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_auth_gen != self.acp_auth_gen) {
+                self.close_acp_session(si);
+            }
+            if self.sessions[si].usage_limit_resume_at_ms > 0 {
+                p := self.sessions[si].usage_limit_resume_provider.bytes();
+                if (p == b"gemini") || (p == b"acp") || (p == b"antigravity") {
+                    self.clear_usage_limit_resume(si);
+                }
+            }
+        }
+        gid := prov_auth::lane_id(.Gemini).bytes();
+        if let Some(ui) = self.find_usage_idx(gid, b"") {
+            self.usage.remove(ui);
+        }
+    }
+
     // Starts or retargets one non-blocking standby ACP process so the first Gemini turn skips
     // `spawn` + `initialize` + `session/new` without delaying daemon or TUI startup.
     fn ensure_warm_acp(&mut self, cwd: &[u8], full: bool) {
-        if !self.cfg.warm_acp || self.warm_acp_unavailable {
+        if !self.cfg.warm_acp {
+            return;
+        }
+        self.refresh_acp_auth(false);
+        if self.warm_acp_unavailable {
             return;
         }
         target_cwd := if cwd.len() > 0 { cwd.text() } else { self.cfg.workspace.bytes().text() };
         if self.warm_acp.len() > 0 {
             same_cmd := self.warm_acp[0].acp_cmd == self.cfg.acp_cmd;
             same_full := (self.cfg.acp_cmd.len() > 0) || (self.warm_acp[0].full == full);
-            if !same_cmd || !same_full {
+            same_auth := self.warm_acp[0].auth_gen == self.acp_auth_gen;
+            if !same_cmd || !same_full || !same_auth {
                 self.close_warm_acp();
             } else {
                 st := self.warm_acp[0].state;
@@ -16626,6 +16745,7 @@ impl Daemon {
             full,
             acp_cmd: self.cfg.acp_cmd.bytes().text(),
             acp_model: "".to_string(),
+            auth_gen: self.acp_auth_gen,
             started_ms: mono_ms(),
         });
     }
@@ -16840,7 +16960,9 @@ impl Daemon {
     }
 
     fn acp_send_steer_with_images(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[]) -> DaemonError!() {
-        if self.sessions[si].acp.len() == 0 {
+        self.refresh_acp_auth(false);
+        if (self.sessions[si].acp.len() == 0) || (self.sessions[si].acp_auth_gen != self.acp_auth_gen) {
+            self.close_acp_session(si);
             return self.acp_prompt_with_images(si, text, images);
         }
         mut proc := self.sessions[si].acp.remove(0);
@@ -17148,6 +17270,7 @@ impl Daemon {
             self.close_acp_async(&mut proc);
             self.sessions[si].acp_model = "".to_string();
         }
+        self.sessions[si].acp_auth_gen = 0;
         self.sessions[si].acp_peak_context = 0;
         self.sessions[si].acp_media_bytes = 0;
     }
@@ -17218,6 +17341,7 @@ impl Daemon {
     }
 
     fn acp_prompt_with_images_opts(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[], include_last: bool) -> DaemonError!() {
+        self.refresh_acp_auth(false);
         self.sessions[si].turn.step_provider = self.provider_id(si);
         self.sessions[si].turn.step_model = self.sessions[si].model.bytes().text();
         // Without `--acp-cmd` the agent is Antigravity's `agy`, whose permission flag is fixed at
@@ -17228,6 +17352,9 @@ impl Daemon {
             mut old := self.sessions[si].acp.remove(0);
             self.close_acp_async(&mut old);
             self.sessions[si].acp_model = "".to_string();
+        }
+        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_auth_gen != self.acp_auth_gen) {
+            self.close_acp_session(si);
         }
         // Defensive invariant: never send `session/prompt` to a process that still has an in-flight prompt.
         if (self.sessions[si].acp.len() > 0) && self.sessions[si].acp[0].client.prompting() {
@@ -17271,12 +17398,16 @@ impl Daemon {
             if self.warm_acp.len() > 0 {
                 same_cmd := self.warm_acp[0].acp_cmd == self.cfg.acp_cmd;
                 same_full := (self.cfg.acp_cmd.len() > 0) || (self.warm_acp[0].full == full);
-                if same_cmd && same_full {
+                same_auth := self.warm_acp[0].auth_gen == self.acp_auth_gen;
+                if !same_auth {
+                    self.close_warm_acp();
+                } else if same_cmd && same_full {
                     adopted_warm = true;
                     mut w := self.warm_acp.remove(0);
                     need_sess := (servers.len() > 0) || (w.cwd.bytes() != cwd);
                     self.sessions[si].acp.push(w.proc);
                     self.sessions[si].acp_full = full;
+                    self.sessions[si].acp_auth_gen = w.auth_gen;
                     self.sessions[si].acp_model = if need_sess { "".to_string() } else { w.acp_model };
                     if w.state == WarmState::Init {
                         self.sessions[si].turn.acp_stage = AcpStage::Init;
@@ -17319,6 +17450,7 @@ impl Daemon {
                 }
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].acp_full = full;
+                self.sessions[si].acp_auth_gen = self.acp_auth_gen;
                 self.sessions[si].acp_model = "".to_string();
                 self.sessions[si].turn.acp_stage = AcpStage::Init;
                 self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
@@ -20314,15 +20446,20 @@ impl Daemon {
     fn push_login_events(&mut self, events: &prov_login::LoginEvent[]) {
         for ev in events {
             mut v := login_event_json(ev);
-            if (jget_str(&v, b"type") == "succeeded") && (self.login_account.len() > 0) {
-                mut ms := json::Member[];
-                if let Some(members) = v.as_object() {
-                    for m in members {
-                        ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
-                    }
+            if jget_str(&v, b"type") == "succeeded" {
+                if prov_auth::parse_lane(self.login_lane.bytes()) == Some(.Gemini) {
+                    self.refresh_acp_auth(true);
                 }
-                ms.push(jm("account", jstr(self.login_account.bytes())));
-                v = jobj(ms);
+                if self.login_account.len() > 0 {
+                    mut ms := json::Member[];
+                    if let Some(members) = v.as_object() {
+                        for m in members {
+                            ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
+                        }
+                    }
+                    ms.push(jm("account", jstr(self.login_account.bytes())));
+                    v = jobj(ms);
+                }
             }
             self.login_events.push(v);
         }
@@ -21414,6 +21551,7 @@ impl Daemon {
         now := prov_auth::now_ms();
         id := prov_auth::lane_id(lane).to_string();
         if lane == .Gemini {
+            self.refresh_acp_auth(false);
             if !explicit {
                 if let Some(i) = self.find_usage_idx(id.bytes(), b"") {
                     if (self.usage[i].attempted_ms > 0) && (now < self.usage[i].attempted_ms + 60000) {
