@@ -64,6 +64,22 @@ The TUI retries available LAN, Tailscale and secure relay routes for that same h
 redirects a remote prompt to a local session. Caches and drafts are separate per host.
 For a shortcut, use `borg --peer <32-hex-host-id> resume <session-uuid>` (see `borg remote peers`).
 
+### Review and run a local cell
+
+In a live session on the daemon host, type `/cell python print(6 * 7)` or use
+`javascript` or `typescript` for Bun. `/cell` alone loads the latest published
+code into the editor. Enter requests a review; **it does not run the code**.
+Check the directory and the entire source (Page Down for more), then press F5
+on the last page to run once, or Esc to edit. `/cell stop` interrupts the
+running cell and resets its worker. No model turn is required.
+
+**Only run trusted code.** This is unsandboxed host execution with your local
+account's privileges, not agent tool approvals. Source and bounded output are
+shared with session readers. Python and Bun keep separate temporary state
+per session, not the agent's state. Idle eviction, cancellation and restarts
+can clear variables. Reviewing a cell, opening history or reconnecting never
+executes it. A cell can be up to 16 KiB. Markdown fences are not cells.
+
 ## Repository layout
 
 | Path | Description |

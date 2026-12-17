@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- In a local terminal session, `/cell` edits the latest published code. Enter reviews, F5 runs once and `/cell stop` cancels.
+
 - The local daemon now supports reviewed Python and Bun cells in separate per-session workers. Output and results are shared with the session. A Run confirmation is single-use and cannot be replayed on reconnect.
 
 - Refreshing a long terminal session keeps the goal in the status bar without repeating the objective at the bottom of the conversation. Scroll back to see the original goal.

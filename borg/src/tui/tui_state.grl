@@ -470,9 +470,8 @@ impl ComposerState {
     }
 
     // The text to send: `[Pasted Text N]` tokens expanded to what was pasted, `[Image N]` tokens
-    // kept (their attachments go through `take_attachments`). The raw text is recorded in history
-    // and the composer is empty afterwards.
-    pub fn submit(&mut self) -> u8[] {
+    // kept (their attachments go through `take_attachments`).
+    pub fn expanded(&self) -> u8[] {
         mut sent := u8[];
         mut at: u64 = 0;
         for m in &self.markers {
@@ -483,6 +482,12 @@ impl ComposerState {
             }
         }
         sent.append(self.text[at..self.text.len()]);
+        sent
+    }
+
+    // Record the raw text in history, then empty the composer.
+    pub fn submit(&mut self) -> u8[] {
+        sent := self.expanded();
         text := self.text.replace(u8[]);
         if text.len() != 0 {
             if self.history.len() == HISTORY_LIMIT {
