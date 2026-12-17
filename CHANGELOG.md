@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Fixed new TUI session and command UUIDv7 IDs encoding machine uptime instead of Unix milliseconds. Existing session IDs still work.
+
 - Fixed inline images rendering as low-resolution half-blocks in Sixel-capable terminals whose `TERM` is set to `xterm-256color` without `TERM_PROGRAM` (such as `foot` on Omarchy): when no explicit `BORG_IMAGE_PROTOCOL` is set and environment detection falls back to `halfblocks`, the TUI now sends a Primary Device Attributes query (`CSI c`) and upgrades to Sixel when the reply advertises attribute `4` (reusing `borg_img_detect`). Also added vertical slice cropping for partially scrolled Sixel tiles, invalidated vacated cells when cell-backed tiles move or close so stale Sixel pixels do not ghost, and skipped re-emitting unchanged Sixel payloads on unrelated status/spinner frames.
 
 - Restored managed dictation setup: `dictation.install` (TUI setup / `borg dictation install [--model M] [--accel A]`) now runs `borg/tools/dictation-install.py`, which downloads the pinned parakeet.cpp v0.5.0 runtimes (CPU, NVIDIA CUDA 12, Vulkan) and the parakeet-tdt GGUF model into `$XDG_DATA_HOME/borg/dictation/<model>/`, verifying each by SHA-256, and records the choice in `[dictation]`; `borg dictation status` shows readiness. A failed action inside an action-run turns the run's header glyph into a red `!` only while that header is inside the visible transcript window; the stored line keeps its normal glyph, so the exclamation does not stick permanently once the run scrolls out of view.

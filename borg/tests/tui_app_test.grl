@@ -942,8 +942,14 @@ fn keys_and_slash(st: &mut Stats) {
     check(st, "no command sent by newline keys", app.outbox.len() == 0);
 
     // Enter without a session: CreateSession first, the prompt goes out on its ack.
+    before := unsafe { ffi_sys::borg_wall_ms() };
     type_str(&mut app, "\r");
     check(st, "first prompt creates a session", (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::CreateSession.u8().u32()));
+    // The daemon adopts the command ID as the durable session ID.
+    mut epoch_ms := 0u64;
+    for i in 0..6 { epoch_ms = (epoch_ms << 8) | app.outbox[0].cmd_id[i].u64(); }
+    after := unsafe { ffi_sys::borg_wall_ms() };
+    check(st, "session UUIDv7 uses Unix milliseconds, not frame time", (before.u64() <= epoch_ms) && (epoch_ms <= after.u64()));
     check(st, "composer cleared on submit", app.state.composer.is_empty());
     type_str(&mut app, "second\r");
     check(st, "a second Enter cannot replace the pending first prompt", (app.state.composer.text == "second") && (app.outbox.len() == 1) && (app.pending_prompt == "a\nb\nc\nd"));

@@ -2459,7 +2459,7 @@ impl AppController {
         self.redo_stack.clear();
         if self.session_id.len() != 16 {
             // First prompt of a new session: create it, send the prompt on its ack.
-            id := new_cmd_id(self.now_ms.max(1));
+            id := new_cmd_id(self.wall_ms().max(1));
             self.pending_prompt = text.copy();
             self.pending_create = id.copy();
             cwd := self.model.cwd.copy();
@@ -2470,7 +2470,7 @@ impl AppController {
             return;
         }
         if (text.len() > 60000) && (self.client != 0) {
-            mid := new_cmd_id(self.now_ms.max(1));
+            mid := new_cmd_id(self.wall_ms().max(1));
             delivery := if self.turn_active() && !queue { "steer" } else { "queue" };
             params := json::to_text(&json::Value::Object(json::Member[
                 jm("session_id", js(&format_uuid(&self.session_id))),
@@ -2485,7 +2485,7 @@ impl AppController {
                 return;
             }
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         if self.turn_active() && !queue {
             r := encode_steer_turn(&id, &self.session_id, self.turn_id, text);
             self.push_cmd(.SteerTurn, id, r);
@@ -2519,9 +2519,9 @@ impl AppController {
             lbl := tui_select::image_chip_label(img.number.u64());
             labels.push(lbl.copy());
             sha := sha256_bytes(&img.data);
-            tid := new_cmd_id(self.now_ms.max(1));
+            tid := new_cmd_id(self.wall_ms().max(1));
             mime := detect_image_mime(&img.data);
-            sid := new_cmd_id(self.now_ms.max(1));
+            sid := new_cmd_id(self.wall_ms().max(1));
             sr := encode_start_blob_upload(&sid, &tid, img.data.len(), &sha, mime.bytes(), &lbl);
             if !self.push_cmd(.StartBlobUpload, sid, sr) {
                 continue;
@@ -2529,12 +2529,12 @@ impl AppController {
             mut off: u64 = 0;
             while off < img.data.len() {
                 end := (off + 3500).min(img.data.len());
-                cid := new_cmd_id(self.now_ms.max(1));
+                cid := new_cmd_id(self.wall_ms().max(1));
                 cr := encode_blob_chunk_cmd(&cid, &tid, off, img.data[off..end]);
                 self.push_cmd(.BlobChunkCmd, cid, cr);
                 off = end;
             }
-            fid := new_cmd_id(self.now_ms.max(1));
+            fid := new_cmd_id(self.wall_ms().max(1));
             fr := encode_finish_blob_upload(&fid, &tid);
             if self.push_cmd(.FinishBlobUpload, fid.copy(), fr) {
                 self.cache_blob(&sha, &img.data);
@@ -2575,7 +2575,7 @@ impl AppController {
         if self.session_id.len() != 16 {
             waiting_session = true;
             if self.pending_create.len() == 0 {
-                id := new_cmd_id(self.now_ms.max(1));
+                id := new_cmd_id(self.wall_ms().max(1));
                 self.pending_create = id.copy();
                 cwd := self.model.cwd.copy();
                 r := encode_create_session(&id, &cwd, "", "");
@@ -2610,7 +2610,7 @@ impl AppController {
                     for bid in &p.blob_ids {
                         hex_blobs.push(js(&net_tunnel::hex(bid)));
                     }
-                    mid := new_cmd_id(self.now_ms.max(1));
+                    mid := new_cmd_id(self.wall_ms().max(1));
                     params := json::to_text(&json::Value::Object(json::Member[
                         jm("session_id", js(&format_uuid(&target_sid))),
                         jm("message_id", js(&format_uuid(&mid))),
@@ -2623,7 +2623,7 @@ impl AppController {
                     }
                 }
                 if !dispatched {
-                    id := new_cmd_id(self.now_ms.max(1));
+                    id := new_cmd_id(self.wall_ms().max(1));
                     r := encode_send_prompt_attachments(&id, &target_sid, &p.text, &p.blob_ids);
                     self.push_cmd(.SendPrompt, id, r);
                 }
@@ -2648,7 +2648,7 @@ impl AppController {
         if !self.turn_active() {
             self.pending_uploads.clear();
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         t: u64? = if self.turn_id != 0 { Some(self.turn_id) } else { None };
         r := encode_cancel_turn(&id, &self.session_id, t);
         if self.push_cmd(.CancelTurn, id, r) {
@@ -2666,7 +2666,7 @@ impl AppController {
         approval_id := a.approval_id.copy();
         token := a.token.copy();
         self.model.approval = None;
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_approve_action(&id, &session, &approval_id, decision, &token);
         self.push_cmd(.ApproveAction, id, r);
         self.close_overlay_tag(1);
@@ -2686,7 +2686,7 @@ impl AppController {
         if !self.require_session() {
             return;
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_undo_to(&id, &self.session_id, cp);
         if self.push_cmd(.UndoTo, id, r) {
             self.redo_stack.push(cp.copy());
@@ -2702,7 +2702,7 @@ impl AppController {
             self.notice("Nothing to redo", false);
             return;
         };
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_redo_to(&id, &self.session_id, &cp);
         if self.push_cmd(.RedoTo, id, r) {
             self.notice("restoring the undone turn", false);
@@ -2768,7 +2768,7 @@ impl AppController {
             Some(at) => (spec[0..at].copy(), spec[at + 1..spec.len()].copy()),
             None => (spec.copy(), u8[])
         };
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := if provider.len() != 0 {
             encode_configure_session(&id, &self.session_id, provider, &model, &effort)
         } else {
@@ -4216,7 +4216,7 @@ impl AppController {
                 self.pending_goal = objective.copy();
                 self.upsert_goal_local(tui_render::GOAL_ACTIVE, &objective, self.wall_ms(), 0);
                 if self.pending_create.len() == 0 {
-                    cid := new_cmd_id(self.now_ms.max(1));
+                    cid := new_cmd_id(self.wall_ms().max(1));
                     self.pending_create = cid.copy();
                     cwd := self.model.cwd.copy();
                     cr := encode_create_session(&cid, &cwd, "", "");
@@ -4230,7 +4230,7 @@ impl AppController {
                 return;
             }
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_control_goal(&id, &self.session_id, action, &objective);
         self.push_cmd(.ControlGoal, id, r);
         // Optimistic pill/card state update so left-toggle and right-clear respond immediately.
@@ -7174,7 +7174,7 @@ impl AppController {
         if self.session_id.len() != 16 {
             return;
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_configure_session(&id, &self.session_id, provider, model, effort);
         self.push_cmd(.ConfigureSession, id, r);
     }
@@ -10235,7 +10235,7 @@ impl AppController {
                 if text.len() != 0 {
                     mut sent_rpc := false;
                     if (text.len() > 60000) && (self.client != 0) {
-                        mid := new_cmd_id(self.now_ms.max(1));
+                        mid := new_cmd_id(self.wall_ms().max(1));
                         params := json::to_text(&json::Value::Object(json::Member[
                             jm("session_id", js(&format_uuid(&self.session_id))),
                             jm("message_id", js(&format_uuid(&mid))),
@@ -10245,14 +10245,14 @@ impl AppController {
                         sent_rpc = self.call_rpc("session.prompt", params.bytes()).len() != 0;
                     }
                     if !sent_rpc {
-                        id := new_cmd_id(self.now_ms.max(1));
+                        id := new_cmd_id(self.wall_ms().max(1));
                         r := encode_send_prompt(&id, &self.session_id, &text);
                         self.push_cmd(.SendPrompt, id, r);
                     }
                 }
                 gobj := self.pending_goal.replace(u8[]);
                 if gobj.len() != 0 {
-                    gid := new_cmd_id(self.now_ms.max(1));
+                    gid := new_cmd_id(self.wall_ms().max(1));
                     gr := encode_control_goal(&gid, &self.session_id, borg_proto::GOAL_ACTION_SET, &gobj);
                     self.push_cmd(.ControlGoal, gid, gr);
                 }
