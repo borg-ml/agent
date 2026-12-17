@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Open published HTML explicitly with `/html` in the terminal or its heading in the graphical client. The optional Linux viewer runs locally, never during replay.
+
 - The optional graphical client displays inline images from saved and live transcripts, including plots from local cells.
 
 - Local Python and Bun cells can publish inline PNG plots with `show_image(bytes, caption)`. The plots persist in the transcript without being attached to later model requests.

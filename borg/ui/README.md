@@ -37,6 +37,10 @@ discards the cell draft. Ctrl+Shift+. stops a cell, not a model turn.
 sandbox. Source and output are shared in the session. Use DejaVu Sans Mono
 or Noto Sans Mono for code; the application falls back to its main face.
 
+Click a published HTML heading to open the document locally in the
+[optional isolated viewer](../../docs/image-delivery.md). It never opens
+on replay. Without this helper the source is still readable.
+
 Visible transcript images (including cell plots) load from verified session
 blobs up to 4 MiB. The client requests one blob at a time and retains up to
 12 fitted textures per window. Larger or missing images show the caption.

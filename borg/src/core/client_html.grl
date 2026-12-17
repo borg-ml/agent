@@ -1,0 +1,54 @@
+module client_html;
+use borg_artifact;
+use borg_paths;
+use ffi_sys;
+use fs;
+
+// One explicit local viewer per client, never invoked while replaying blocks.
+pub struct Viewer {
+    child: ffi_sys::BorgProc?,
+    data: u8[],
+    sent: u64 = 0,
+    deadline: u64 = 0
+}
+
+pub fn new() -> Viewer { Viewer { child: None, data: [], .. } }
+
+impl Viewer {
+    pub fn delay(&self) -> u64 {
+        if self.data.len() > 0 { return 10; }
+        if self.child.is_some() { return 500; }
+        u64::MAX
+    }
+
+    pub fn open(&mut self, html: &[u8]) -> &static str {
+        if self.child.is_some() { return "Close the current HTML window first"; }
+        if !borg_artifact::valid(html) { return "Invalid HTML source"; }
+        path := borg_paths::sibling(b"borg-html");
+        if !fs::path(&path).is_absolute() || !fs::exists(&path) { return "Install borg-html beside this client to open HTML"; }
+        self.child = ffi_sys::spawn_feed(&u8[][path, b"--view".copy()], None, ffi_sys::pdeathsig_flag());
+        if self.child.is_none() { return "Cannot start borg-html"; }
+        self.data = html.copy();
+        self.sent = 0;
+        self.deadline = unsafe { ffi_sys::borg_mono_ms() } + 5000;
+        self.poll()
+    }
+
+    pub fn poll(&mut self) -> &static str {
+        let Some(p) = self.child.as_ref() else { return ""; };
+        mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+        rc := unsafe { ffi_sys::borg_proc_try_wait(p.id, &mut status) };
+        done := rc != 0 || status.state != ffi_sys::BORG_PROC_RUNNING;
+        if self.data.len() > 0 {
+            n := if done || unsafe { ffi_sys::borg_mono_ms() } > self.deadline { -1 } else { ffi_sys::feed(p.stdin_fd, self.data[self.sent..]) };
+            if n > 0 { self.sent += n.u64(); }
+            if n >= 0 && self.sent < self.data.len() { return ""; }
+            unsafe { ffi_sys::borg_fd_close(p.stdin_fd); }
+            self.data.clear();
+        }
+        if !done { return ""; }
+        self.child = None;
+        if rc == 0 && status.state == ffi_sys::BORG_PROC_EXITED && status.code == 0 { return ""; }
+        "Cannot open isolated HTML; check the local display and borg-html installation"
+    }
+}

@@ -8,6 +8,7 @@ use ui_sessions;
 use ui_composer;
 use ui_review;
 use borg_types;
+use client_html;
 
 const TEXT: u32 = 0xe4e9ef;
 const MUTED: u32 = 0x97a5b5;
@@ -60,9 +61,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     mut cell := ui_composer::new(borg_types::Uuid::nil());
     mut review := ui_review::new();
     mut reader := ui_reading::new();
+    mut viewer := client_html::new();
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     loop {
         if !app.pump() { return false; }
+        problem := viewer.poll();
+        if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
         if app.dirty {
             if reading {
                 width := w.width;
@@ -161,7 +165,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
                 block := reader.heading(e.x.i64(), e.y.i64(), w.width);
-                if block != 0 && !drafts[draft].composing() { editing = cell.edit(app, block); }
+                if block != 0 && !drafts[draft].composing() {
+                    if let Some(m) = app.transcript.get(app.transcript.locate(block)) {
+                        if m.block_id == block && m.language == "html" {
+                            app.error = viewer.open(m.text.bytes()).to_string();
+                        } else { editing = cell.edit(app, block); }
+                    }
+                }
                 else if e.x < 112.0 && e.y < 50.0 && !app.pending { reading = false; }
                 else { drafts[draft].click(app, e.x.i64(), e.y.i64(), w.scale); }
                 app.dirty = true;

@@ -17,6 +17,7 @@ use ultrathink;
 use vecs;
 use borg_proto;
 use borg_artifact;
+use client_html;
 use ffi_client;
 use ffi_crypto;
 use ffi_sys;
@@ -623,7 +624,7 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
             lang := borg_artifact::language(n.code_bytes());
             it.label = lang.bytes().copy();
             it.input = n.text_bytes().copy();
-            it.text = if lang == "html" { "html · source only\n".bytes().copy() } else { f"{lang} · /cell to edit latest\n".bytes().copy() };
+            it.text = if lang == "html" { "html · /html to open latest locally\n".bytes().copy() } else { f"{lang} · /cell to edit latest\n".bytes().copy() };
             it.text.append(&it.input);
         } else if n.code_bytes() == "cell.result.v1" {
             it.label = n.code_bytes().copy();
@@ -2260,6 +2261,7 @@ pub struct AppController {
     pub client: u64,
     // `borg.control` calls awaiting their replies.
     cell: UserCell,
+    viewer: client_html::Viewer,
     pub rpcs: PendingRpc[],
     // An interactive run without a prompt: Settings opens on Providers when borgd has no login.
     pub first_run: bool,
@@ -2414,6 +2416,7 @@ impl AppController {
             now_ms: 0,
             client: 0,
             cell: empty_cell(),
+            viewer: client_html::new(),
             rpcs: PendingRpc[],
             first_run: false,
             browser: false,
@@ -4182,6 +4185,20 @@ impl AppController {
     // ---- slash commands (§6) ----
 
     pub fn run_slash(&mut self, line: &[u8]) {
+        if line.trim() == "/html" {
+            mut i := self.model.items.len();
+            while i > 0 {
+                i -= 1;
+                it := &self.model.items[i];
+                if it.kind == .Notice && it.block_id != 0 && it.label == "html" {
+                    problem := self.viewer.open(&it.input);
+                    if problem.len() != 0 { self.notice(problem.bytes(), true); }
+                    return;
+                }
+            }
+            self.notice("No published HTML in this session", true);
+            return;
+        }
         if line.trim().starts_with("/cell") { self.cell_command(line); return; }
         text := line.trim();
         (cmd, arg) := match text.find(" ") {
@@ -7950,6 +7967,8 @@ impl AppController {
 
     // Timers that send something: the running sign-in's poll. Idle, nothing is due.
     pub fn tick(&mut self, now_ms: u64) {
+        problem := self.viewer.poll();
+        if problem.len() != 0 { self.notice(problem.bytes(), true); }
         self.now_ms = now_ms;
         if self.parser.has_pending() {
             if (self.esc_due_ms != 0) && (now_ms >= self.esc_due_ms) {
@@ -11190,6 +11209,7 @@ impl AppController {
         never: u64 = u64::MAX;
         mut due := self.state.pulse.next_wake_ms(now_ms, self.animate_child_spinner()) ?? never;
         if self.cell.deadline != 0 { due = due.min(self.cell.deadline); }
+        if self.viewer.delay() != never { due = due.min(now_ms + self.viewer.delay()); }
         if self.wheel.is_active() {
             due = due.min(self.wheel.next_due_ms_interval(now_ms, self.scroll_interval_ms()));
         }

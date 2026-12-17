@@ -43,6 +43,16 @@ not permission to open HTML in a normal browser. Preview has a timeout but no
 separate memory quota. No GTK or WebKit dependency is linked into the CLI,
 terminal or daemon.
 
+For interactive viewing install the same pair beside `borg` or `borg-ui` on
+the **client**. `/html` opens the latest published HTML in the terminal
+session; in the graphical client click the document heading. Neither replay
+nor reconnect opens a viewer. A client supports one viewer at a time. Closing
+it discards any local interaction state. The document source remains readable
+without the helper or display, including over SSH. Interactive viewing shares
+the local Wayland socket or local X11 display (not forwarded X11); unlike
+private preview, this depends on the desktop's own isolation. Prefer Wayland
+where available. Do not enter secrets into untrusted documents.
+
 ## Showing images to the user
 
 `show_image({"paths":["/absolute/path/capture.png"],"caption":"Optional caption"})`

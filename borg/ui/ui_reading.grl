@@ -49,7 +49,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     code := msg.language.len() != 0;
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
     role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
-    title := if msg.language == "result" { "Cell output".text() } else if msg.language == "html" { "HTML   ·   Source".text() } else if code { f"{msg.language}   ·   Edit cell" } else { role.text() };
+    title := if msg.language == "result" { "Cell output".text() } else if msg.language == "html" { "HTML   ·   Open isolated view".text() } else if code { f"{msg.language}   ·   Edit cell" } else { role.text() };
     rows.push(Row { code, block: msg.block_id, start: 0, text: title, heading: true, user: msg.user, .. });
     mut first: u64 = 0;
     while first < b.len() {

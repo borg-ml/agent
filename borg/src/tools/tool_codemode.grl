@@ -843,7 +843,7 @@ impl CodeWorker {
         mut pe := run.pending_exec.remove(0);
         preview := pe.html.len() > 0;
         if preview && pe.proc.stdin_fd >= 0 {
-            n := tool_builtins::write_some(pe.proc.stdin_fd, pe.html[pe.written..]);
+            n := ffi_sys::feed(pe.proc.stdin_fd, pe.html[pe.written..]);
             if n > 0 { pe.written += n.u64(); }
             if n < 0 || pe.written == pe.html.len() {
                 tool_builtins::close_fd(pe.proc.stdin_fd);
