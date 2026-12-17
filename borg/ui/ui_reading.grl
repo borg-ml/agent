@@ -1,0 +1,122 @@
+module ui_reading;
+use ui_type;
+use ui_window;
+use ui_transcript;
+
+// Cache only the screenful at the anchor. With follow on the anchor is the
+// end of the newest block. Otherwise it is a stable block and byte position.
+struct Row { block: u64, start: u64, text: string, heading: bool, user: bool }
+
+pub struct Reader {
+    rows: Row[],
+    pub follow: bool = true,
+    block: u64 = 0,
+    offset: u64 = 0,
+    revision: u64 = 0,
+    width: i64 = 0,
+    height: i64 = 0,
+    scale: f64 = 0.0,
+    pub step: i64 = 0
+}
+
+pub fn new() -> Reader {
+    Reader { rows: [], .. }
+}
+
+// Start the next bounded fragment on a code point, preferring a hard break.
+fn end_at(b: &[u8], first: u64) -> u64 {
+    if b.len() - first <= 4096 { return b.len(); }
+    mut i := first + 4096;
+    while i > first + 3072 && b[i - 1] != 10 { i -= 1; }
+    if b[i - 1] == 10 { return i; }
+    i = first + 4096;
+    while i > first && (b[i] & 192) == 128 { i -= 1; }
+    i
+}
+
+fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, width: i64) {
+    b := msg.text.bytes();
+    style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
+    role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
+    rows.push(Row { block: msg.block_id, start: 0, text: role.text(), heading: true, user: msg.user });
+    mut first: u64 = 0;
+    while first < b.len() {
+        end := end_at(b, first);
+        lines := ui_type::layout(&w.font, b[first..end], style, width.f64() * w.scale);
+        if lines.len() == 0 {
+            rows.push(Row { block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user });
+        }
+        for l in &lines {
+            start := first + l.start;
+            if start == end && end < b.len() { continue; }
+            rows.push(Row { block: msg.block_id, start: start + 1, text: b[start..(first + l.end)].text(), heading: false, user: msg.user });
+        }
+        first = end;
+    }
+}
+
+impl Reader {
+    // Locate the block in O(log n), then only shape neighboring messages.
+    fn rebuild(&mut self, w: &ui_window::Window, t: &ui_transcript::Transcript, width: i64, height: i64) {
+        self.width = width;
+        self.height = height;
+        self.scale = w.scale;
+        self.revision = t.revision;
+        self.rows.clear();
+        if t.len() == 0 || height < 24 || width < 1 { return; }
+        capacity := (height / 24).u64();
+        mut at := if self.follow { t.len() - 1 } else { t.locate(self.block).min(t.len() - 1) };
+        mut batch := Row[];
+        append(&mut batch, w, &t.get(at).expect("anchor"), width);
+        mut index := batch.len().i64() - capacity.i64();
+        if !self.follow {
+            index = 0;
+            for i in batch.len() {
+                if batch[i].start <= self.offset { index = i.i64(); }
+            }
+        }
+        index += self.step;
+        self.step = 0;
+        mut next := at + 1;
+        while index < 0 && at > 0 {
+            at -= 1;
+            mut previous := Row[];
+            append(&mut previous, w, &t.get(at).expect("older"), width);
+            index += previous.len().i64();
+            for r in batch { previous.push(r); }
+            batch = previous;
+        }
+        index = index.max(0);
+        while next < t.len() && batch.len() < index.u64() + capacity {
+            append(&mut batch, w, &t.get(next).expect("newer"), width);
+            next += 1;
+        }
+        self.follow = next == t.len() && index.u64() + capacity >= batch.len();
+        start := index.u64().min(batch.len() - batch.len().min(capacity));
+        self.block = batch[start].block;
+        self.offset = batch[start].start;
+        mut j: u64 = 0;
+        for r in batch {
+            if j >= start && j < start + capacity { self.rows.push(r); }
+            j += 1;
+        }
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, bottom: i64) {
+        width := (w.width - 48).min(780);
+        left := (w.width - width) / 2;
+        height := bottom - 64;
+        if self.step != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
+            self.rebuild(w, t, width, height);
+        }
+        for i in self.rows.len() {
+            row := &self.rows[i];
+            y := 81 + i.i64() * 24;
+            if row.heading {
+                w.label(left, y, width, &row.text, if row.user { 0x97a5b5 } else { 0x76dfc2 }, 13.0, 600.0);
+            } else {
+                w.label(left, y, width, &row.text, 0xe4e9ef, 15.0, 400.0);
+            }
+        }
+    }
+}

@@ -1,5 +1,7 @@
 module ui_window;
 use ui_geometry;
+use ui_type;
+use host;
 
 // SDL3 SDL_Event: keyboard scancode and mouse button share offset 24.
 @c pub struct Event {
@@ -14,6 +16,7 @@ use ui_geometry;
     pad: [92]u8
 }
 
+@c struct Dimension { value: i32 }
 @c struct Box { x: f32, y: f32, w: f32, h: f32 }
 extern "C" lib "SDL3" fn SDL_Init(flags: u32) -> u8;
 extern "C" lib "SDL3" fn SDL_CreateWindow(title: CStr, w: i32, h: i32, flags: u64) -> u64;
@@ -24,26 +27,77 @@ extern "C" lib "SDL3" fn SDL_Quit();
 extern "C" lib "SDL3" fn SDL_SetRenderScale(r: u64, x: f32, y: f32) -> u8;
 extern "C" lib "SDL3" fn SDL_SetRenderDrawColor(r: u64, red: u8, green: u8, blue: u8, alpha: u8) -> u8;
 extern "C" lib "SDL3" fn SDL_RenderFillRect(r: u64, rect: &mut Box) -> u8;
-extern "C" lib "SDL3" fn SDL_RenderDebugText(r: u64, x: f32, y: f32, text: CStr) -> u8;
+extern "C" lib "SDL3" fn SDL_GetWindowDisplayScale(window: u64) -> f32;
+extern "C" lib "SDL3" fn SDL_GetRenderOutputSize(r: u64, w: &mut Dimension, h: &mut Dimension) -> u8;
+extern "C" lib "SDL3" fn SDL_SetWindowMinimumSize(w: u64, x: i32, y: i32) -> u8;
+extern "C" lib "SDL3" fn SDL_ConvertEventToRenderCoordinates(r: u64, e: &mut Event) -> u8;
+extern "C" lib "SDL3" fn SDL_CreateTexture(r: u64, format: u32, access: i32, w: i32, h: i32) -> u64;
+extern "C" lib "SDL3" fn SDL_UpdateTexture(t: u64, rect: CPtr, pixels: CPtr, pitch: i32) -> u8;
+extern "C" lib "SDL3" fn SDL_SetTextureBlendMode(t: u64, blend: u32) -> u8;
+extern "C" lib "SDL3" fn SDL_SetTextureColorMod(t: u64, red: u8, green: u8, blue: u8) -> u8;
+extern "C" lib "SDL3" fn SDL_DestroyTexture(t: u64);
+extern "C" lib "SDL3" fn SDL_RenderTexture(r: u64, t: u64, src: &mut Box, dst: &mut Box) -> u8;
 extern "C" lib "SDL3" fn SDL_RenderPresent(r: u64) -> u8;
 extern "C" lib "SDL3" fn SDL_WaitEventTimeout(e: &mut Event, ms: i32) -> u8;
 
-pub struct Window { handle: u64, renderer: u64 }
+struct Label {
+    text: string, px: f64, weight: f64, texture: u64,
+    w: i64, h: i64, left: i64, top: i64
+}
+
+pub struct Window {
+    handle: u64, renderer: u64,
+    pub width: i64 = 960, pub height: i64 = 640, pub scale: f64 = 1.0,
+    pub font: u8[], labels: Label[], next: u64 = 0
+}
+
+fn face() -> u8[] {
+    path := host::env("BORG_UI_FONT");
+    if path.len() > 0 { return host::read_file(&path); }
+    for p in ["/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"] {
+        data := host::read_file(p);
+        if data.len() > 0 { return data; }
+    }
+    []
+}
 
 impl Window {
     pub fn open() -> Window? {
+        font := face();
+        if font.len() == 0 { println("Set BORG_UI_FONT to a readable outline font path."); return None; }
+
         @assert(size_of<Event>() == 128, "SDL_Event ABI");
         unsafe {
             if SDL_Init(0x20) == 0 { return None; }
-            w := SDL_CreateWindow("Borg | Sessions\0".cstr(), 960, 640, 0);
+            w := SDL_CreateWindow("Borg | Sessions\0".cstr(), 960, 640, 0x2020);
             r := if w == 0 { 0 } else { SDL_CreateRenderer(w, CPtr::null()) };
             if r == 0 {
                 if w != 0 { SDL_DestroyWindow(w); }
                 SDL_Quit();
                 return None;
             }
-            Some(Window { handle: w, renderer: r })
+            SDL_SetWindowMinimumSize(w, 360, 320);
+            Some(Window { handle: w, renderer: r, font, labels: [], .. })
         }
+    }
+
+    pub fn resize(&mut self) {
+        unsafe {
+            mut w := Dimension { value: 0 };
+            mut h := Dimension { value: 0 };
+            s := SDL_GetWindowDisplayScale(self.handle).f64();
+            ok := SDL_GetRenderOutputSize(self.renderer, &mut w, &mut h);
+            if ok != 0 && w.value > 0 && h.value > 0 && s > 0.0 {
+                self.scale = s;
+                self.width = (w.value.f64() / s).i64();
+                self.height = (h.value.f64() / s).i64();
+                SDL_SetRenderScale(self.renderer, s.f32(), s.f32());
+            }
+        }
+    }
+
+    pub fn coordinates(&self, e: &mut Event) -> bool {
+        unsafe { SDL_ConvertEventToRenderCoordinates(self.renderer, e) != 0 }
     }
 
     pub fn close(&self) {
@@ -64,20 +118,51 @@ impl Window {
         unsafe { SDL_RenderFillRect(self.renderer, &mut box); }
     }
 
-    // Temporary SDL text only. Keep raw UTF-8 in the session model.
-    pub fn label(&self, x: i64, y: i64, width: i64, text: &str, rgb: u32) {
-        mut line := u8[];
-        for b in text.bytes() {
-            if (b & 192) == 128 { continue; }
-            if line.len() >= (width / 16).u64() { break; }
-            line.push(if b < 32 { b' ' } else if b > 126 { b'?' } else { b });
+    // Cap resident rows even if a session streams indefinitely. Tint at draw
+    // time so focus and hover changes do not cause reshaping.
+    fn cached(&mut self, text: &str, style: ui_type::Style) -> u64? {
+        for i in self.labels.len() {
+            l := &self.labels[i];
+            if l.px == style.px && l.weight == style.weight && l.text == text { return Some(i); }
         }
-        line.push(0);
-        self.color(rgb);
+        run := ui_type::raster_with_boxes(&self.font, text.bytes(), style) ?? return None;
+        if run.rgba.len() > 1048576 { return None; }
         unsafe {
-            SDL_SetRenderScale(self.renderer, 2.0, 2.0);
-            SDL_RenderDebugText(self.renderer, (x / 2).f32(), (y / 2).f32(), line.cstr());
-            SDL_SetRenderScale(self.renderer, 1.0, 1.0);
+            tex := SDL_CreateTexture(self.renderer, 0x16762004, 0, run.w.i32(), run.h.i32());
+            if tex == 0 { return None; }
+            if SDL_UpdateTexture(tex, CPtr::null(), run.rgba.cptr(), (run.w * 4).i32()) == 0 || SDL_SetTextureBlendMode(tex, 1) == 0 {
+                SDL_DestroyTexture(tex);
+                return None;
+            }
+            label := Label { text: text.text(), px: style.px, weight: style.weight, texture: tex,
+                w: run.w, h: run.h, left: run.left, top: run.top };
+            if self.labels.len() < 128 {
+                self.labels.push(label);
+                return Some(self.labels.len() - 1);
+            }
+            slot := self.next;
+            SDL_DestroyTexture(self.labels[slot].texture);
+            self.labels[slot] = label;
+            self.next = (slot + 1) % self.labels.len();
+            Some(slot)
+        }
+    }
+
+    pub fn label(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64) {
+        if width <= 0 || text.len() == 0 { return; }
+        s := self.scale;
+        style := ui_type::Style { px: s * size, weight, tabular: false };
+        i := self.cached(text, style) ?? return;
+        l := &self.labels[i];
+        left := (x.f64() * s).round() + l.left.f64();
+        top := (baseline.f64() * s).round() - l.top.f64();
+        w := l.w.f64().min(((x + width).f64() * s).round() - left);
+        if w <= 0.0 { return; }
+        mut src := Box { x: 0.0, y: 0.0, w: w.f32(), h: l.h.f32() };
+        mut dst := Box { x: (left / s).f32(), y: (top / s).f32(), w: (w / s).f32(), h: (l.h.f64() / s).f32() };
+        unsafe {
+            SDL_SetTextureColorMod(l.texture, (rgb >> 16).wrap_u8(), (rgb >> 8).wrap_u8(), rgb.wrap_u8());
+            SDL_RenderTexture(self.renderer, l.texture, &mut src, &mut dst);
         }
     }
 

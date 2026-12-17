@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- The optional native client now shows live, scrollable user and assistant text. It uses Grail UI text layout and needs HarfBuzz 15.2 and its raster library.
+
 - `borg ui` opens an optional native window to browse, resume and switch local sessions. Plain `borg` still opens the terminal client.
 
 - Terminal Markdown now renders code spans, emphasis and automatic links without allocating temporary copies of their delimiters or URLs.

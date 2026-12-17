@@ -6,6 +6,7 @@ use borg_types;
 use ffi_client;
 use ffi_sys;
 use net_tunnel;
+use ui_transcript;
 
 fn open_client() -> u64 {
     dir := borg_paths::config_dir();
@@ -36,8 +37,7 @@ pub struct Row {
     pub id: borg_types::Uuid,
     pub title: string,
     pub cwd: string,
-    pub model: string,
-    pub prompt: string
+    pub model: string
 }
 
 pub struct Browser {
@@ -46,6 +46,7 @@ pub struct Browser {
     gen: u64 = 0,
     buffer: u8[],
     pub rows: Row[],
+    pub transcript: ui_transcript::Transcript,
     pub cursor: u64 = 0,
     pub active: borg_types::Uuid,
     pub online: bool = false,
@@ -61,7 +62,7 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
     m := borg_proto::Message::parse(data) ?? return None;
     s := borg_proto::SessionSummary::root(&m);
     Some(Row { id, title: if s.title_bytes().len() == 0 { id.format() } else { s.title().to_string() },
-        cwd: s.cwd().to_string(), model: s.model().to_string(), prompt: s.preview().to_string() })
+        cwd: s.cwd().to_string(), model: s.model().to_string() })
 }
 
 impl Browser {
@@ -77,7 +78,7 @@ impl Browser {
             }
         }
         Some(Browser { client: c, conn: connection(-1), buffer: u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
-            rows: Row[], active: borg_types::Uuid::nil(), .. })
+            rows: Row[], transcript: ui_transcript::Transcript::new(), active: borg_types::Uuid::nil(), .. })
     }
 
     pub fn close(&mut self) {
@@ -100,6 +101,7 @@ impl Browser {
             if ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now) != 0 { return false; }
             if ffi_client::borg_client_focus(c, sid, now) != 0 { return false; }
         }
+        self.transcript.clear();
         self.active = id;
         self.live = false;
         self.dirty = true;
@@ -182,7 +184,12 @@ impl Browser {
                     summaries = true;
                 } else if e.type == ffi_client::BorgEventType::SyncState.u32() && e.session_id == self.active.bytes {
                     self.live = e.state == ffi_client::BorgSyncState::Live.u32();
+                    if self.live && !self.transcript.load(c, &self.active) { return false; }
                     self.dirty = true;
+                } else if self.live && e.session_id == self.active.bytes {
+                    before := self.transcript.revision;
+                    self.transcript.update(&e);
+                    if before != self.transcript.revision { self.dirty = true; }
                 }
             }
             if self.conn.fd() >= 0 {

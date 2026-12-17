@@ -1,0 +1,122 @@
+module ui_transcript;
+use borg_proto;
+use borg_types;
+use ffi_client;
+
+pub struct Message {
+    pub block_id: u64,
+    pub user: bool,
+    pub text: string,
+    pub streaming: bool
+}
+
+// Plain conversation only. Neither tool output nor thinking is a chat message.
+fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
+    if block.has_markdown() {
+        return Some(Message { block_id: id, user: false, text: block.markdown().text().to_string(), streaming });
+    }
+    if block.has_system_notice() {
+        notice := block.system_notice();
+        user := notice.code_bytes() == "user_prompt";
+        // Older daemons stored assistant messages as user_notice.
+        if user || notice.code_bytes() == "user_notice" {
+            return Some(Message { block_id: id, user, text: notice.text().to_string(), streaming: false });
+        }
+    }
+    None
+}
+
+fn cached(id: u64, bytes: &[u8]) -> Message? {
+    m := borg_proto::Message::parse(bytes) ?? return None;
+    m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return None;
+    message(id, borg_proto::RenderBlock { s: m.root() }, false)
+}
+
+pub struct Transcript {
+    rows: Message[],
+    pub revision: u64 = 0,
+    through: u64 = 0
+}
+
+impl Transcript {
+    pub fn new() -> Transcript {
+        Transcript { rows: Message[], .. }
+    }
+
+    pub fn len(&self) -> u64 { self.rows.len() }
+
+    // Oldest first. Callers may keep the result across pumps and session switches.
+    pub fn get(&self, index: u64) -> Message? {
+        if index >= self.rows.len() { return None; }
+        m := &self.rows[index];
+        Some(Message { block_id: m.block_id, user: m.user, text: m.text.to_string(), streaming: m.streaming })
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.through = 0;
+        self.revision += 1;
+    }
+
+    // The engine returns blocks in block_id order, valid until the next cache call.
+    pub fn load(&mut self, client: u64, id: &borg_types::Uuid) -> bool {
+        mut ptr: CPtr = CPtr::null();
+        mut n := ffi_client::SizeOut { val: 0 };
+        mut last := ffi_client::SizeOut { val: 0 };
+        mut blocks := ffi_client::BorgCachedBlock[];
+        unsafe {
+            if ffi_client::borg_client_cached_blocks(client, id.as_slice().cptr(), &mut ptr, &mut n, &mut last) != 0 { return false; }
+            if n.val > 0 { blocks = ptr.to_vec<ffi_client::BorgCachedBlock>(n.val); }
+        }
+        self.clear();
+        self.through = last.val;
+        for b in &blocks {
+            bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
+            if let Some(row) = cached(b.block_id, &bytes) { self.rows.push(row); }
+        }
+        true
+    }
+
+    // A commit can finish an earlier block after newer messages have arrived.
+    pub fn locate(&self, id: u64) -> u64 {
+        mut lo: u64 = 0;
+        mut hi := self.rows.len();
+        while lo < hi {
+            mid := lo + (hi - lo) / 2;
+            if self.rows[mid].block_id < id { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    pub fn update(&mut self, e: &ffi_client::BorgClientEvent) {
+        commit := e.type == ffi_client::BorgEventType::RenderBlockCommit.u32();
+        if !commit && e.type != ffi_client::BorgEventType::RenderBlockDelta.u32() { return; }
+        // A cache read may already include later events queued in this pump.
+        if e.seq <= self.through { return; }
+        self.through = e.seq;
+        bytes := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
+        self.apply(e.block_id, commit, &bytes);
+    }
+
+    fn apply(&mut self, id: u64, commit: bool, bytes: &[u8]) {
+        m := borg_proto::Message::parse(bytes) ?? return;
+        at := self.locate(id);
+        found := at < self.rows.len() && self.rows[at].block_id == id;
+        delta := borg_proto::RenderBlockDelta::root(&m);
+        if commit || delta.has_block() {
+            block := if commit { borg_proto::RenderBlockCommit::root(&m).block() } else { delta.block() };
+            if let Some(row) = message(id, block, !commit) {
+                if found { self.rows[at] = row; } else { self.rows.insert(at, row); }
+                self.revision += 1;
+            } else {
+                if found { self.rows.remove(at); self.revision += 1; }
+                return;
+            }
+        } else if !found { return; }
+        if !commit && delta.op().u16() == borg_proto::DELTA_OP_APPEND_TEXT {
+            self.rows[at].text.append(delta.text());
+            self.rows[at].streaming = true;
+            self.revision += 1;
+        }
+    }
+}

@@ -2,74 +2,125 @@ module borg_ui;
 use env;
 use ui_window;
 use ui_geometry;
+use ui_rows;
+use ui_reading;
 use ui_sessions;
 
-const PAGE: u64 = 8;
-const TEXT: u32 = 0xeaf1f6;
-const MUTED: u32 = 0x9bb2c7;
-const ACCENT: u32 = 0x6ce6c2;
+const TEXT: u32 = 0xe4e9ef;
+const MUTED: u32 = 0x97a5b5;
+const ACCENT: u32 = 0x76dfc2;
+const BG: u32 = 0x101317;
+const EDGE: u32 = 0x282e36;
 
-fn row_rect(index: u64) -> ui_geometry::Rect {
-    ui_geometry::Rect { x: 16, y: 68 + (index % PAGE).i64() * 52, w: 928, h: 48 }
+fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w: width, h: height }
 }
 
-fn draw(w: &ui_window::Window, app: &ui_sessions::Browser) {
-    w.fill(ui_geometry::Rect { x: 0, y: 0, w: 960, h: 640 }, 0x101721);
+fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui_rows::View {
+    width := w.width;
+    height := w.height;
     count := app.rows.len();
     position := (app.cursor + 1).min(count);
-    w.label(28, 26, 640, f"BORG  /  LOCAL SESSIONS  {position} of {count}", TEXT);
-    w.label(690, 26, 250, if app.online { "Connected" } else { "Connecting..." }, ACCENT);
-    if app.online && count == 0 { w.label(28, 86, 904, "No sessions. Start one in the terminal with borg.", MUTED); }
-    first := app.cursor / PAGE * PAGE;
-    for i in first..(first + PAGE).min(count) {
+    list := ui_rows::reveal(rect(12, 60, width - 24, height - 108), 62, count, first, app.cursor);
+    w.fill(rect(0, 0, width + 1, height + 1), BG);
+    w.label(24, 33, 78, "Sessions", TEXT, 18.0, 600.0);
+    w.label(114, 33, 94, f"{position} of {count}", MUTED, 13.0, 450.0);
+    w.label(width - 113, 32, 102, if app.online { "Connected" } else { "Connecting…" }, ACCENT, 13.0, 500.0);
+    w.fill(rect(0, 49, width, 1), EDGE);
+    if app.online && count == 0 { w.label(24, 94, width - 48, "No sessions. Start one in the terminal with borg.", MUTED, 14.0, 400.0); }
+    for i in list.first..list.end {
         row := &app.rows[i];
-        r := row_rect(i);
-        w.fill(r, if i == app.cursor { 0x2c485f } else { 0x192432 });
-        if row.id.eq(&app.active) {
-            w.label(28, r.y + 16, 96, if app.live { "LIVE" } else { "SYNC" }, ACCENT);
+        r := ui_rows::row(list, i) ?? continue;
+        active := row.id.eq(&app.active);
+        if i == app.cursor {
+            w.fill(r, 0x202b34);
+            w.fill(rect(r.x, r.y + 9, 2, r.h - 18), ACCENT);
         }
-        w.label(128, r.y + 16, 496, &row.title, TEXT);
-        w.label(640, r.y + 16, 288, &row.model, MUTED);
+        room := if width >= 660 { width - 296 } else { width - 122 };
+        w.label(26, r.y + 25, room, &row.title, TEXT, 15.0, 550.0);
+        w.label(26, r.y + 46, width - 52, &row.cwd, MUTED, 13.0, 400.0);
+        if width >= 660 { w.label(width - 248, r.y + 25, 168, &row.model, MUTED, 13.0, 450.0); }
+        if active { w.label(width - 65, r.y + 25, 48, if app.live { "Live" } else { "Sync" }, ACCENT, 13.0, 550.0); }
     }
-    if count > 0 {
-        row := &app.rows[app.cursor];
-        w.label(28, 504, 904, &row.cwd, MUTED);
-        if row.prompt.len() > 0 {
-            w.label(28, 534, 904, &row.prompt, TEXT);
-        } else {
-            w.label(28, 534, 904, &row.title, TEXT);
-        }
-        w.label(28, 564, 904, &row.id.format(), MUTED);
-    }
-    w.label(28, 606, 904, "Up/Down  Select     Enter or click  Resume     Esc  Quit", ACCENT);
+    w.fill(rect(0, height - 44, width, 1), EDGE);
+    w.label(24, height - 17, width - 48, "↑ ↓   Select      Enter   Open      Esc   Quit", MUTED, 13.0, 450.0);
     w.present();
+    list
 }
 
-fn browse(w: &ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
+fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
+    w.resize();
+    mut reading := false;
+    mut reader := ui_reading::new();
+    mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     loop {
         if !app.pump() { return false; }
         if app.dirty {
-            draw(w, app);
+            if reading {
+                width := w.width;
+                height := w.height;
+                w.fill(rect(0, 0, width + 1, height + 1), BG);
+                w.label(24, 32, 84, "‹  Sessions", ACCENT, 14.0, 500.0);
+                if app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id) {
+                    w.label(122, 33, width - 218, &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
+                }
+                status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
+                w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
+                w.fill(rect(0, 49, width, 1), EDGE);
+                reader.paint(w, &app.transcript, height - 48);
+                if app.live && app.transcript.len() == 0 { w.label(24, 88, width - 48, "No messages yet", MUTED, 15.0, 400.0); }
+                w.fill(rect(0, height - 44, width, 1), EDGE);
+                w.label(24, height - 17, width - 48, "↑ ↓   Scroll      End   Latest      Esc   Sessions", MUTED, 13.0, 450.0);
+                w.present();
+            } else { list = draw(w, app, list.first); }
             app.dirty = false;
         }
-        let Some(e) = ui_window::wait(if app.online && !app.active.is_nil() && !app.live { 16 } else { 80 }) else { continue; };
-        if e.kind == 0x100 || e.kind == 0x210 { return true; } // Quit or close requested
-        if e.kind == 0x204 { app.dirty = true; } // Exposed
-        if e.kind == 0x300 { // Key down: Escape, Up, Down, Return
+        event := ui_window::wait(if app.online && !app.active.is_nil() && !app.live { 16 } else { 80 }) ?? continue;
+        mut e := event;
+        if e.kind == 0x100 || e.kind == 0x210 { return true; }
+        if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
+            w.resize();
+            app.dirty = true;
+        }
+        if reading {
+            if e.kind == 0x403 {
+                // Wheel vertical delta overlays button.x; direction overlays button.y.
+                reader.step = if e.x > 0.0 { -3 } else if e.x < 0.0 { 3 } else { 0 };
+                if e.y != 0.0 { reader.step = -reader.step; }
+                app.dirty = true;
+            }
+            if e.kind == 0x300 {
+                if e.code == 41 { reading = false; }
+                if e.code == 82 || e.code == 75 { reader.step = if e.code == 82 { -1 } else { -8 }; }
+                if e.code == 81 || e.code == 78 { reader.step = if e.code == 81 { 1 } else { 8 }; }
+                if e.code == 77 { reader = ui_reading::new(); }
+                app.dirty = true;
+            }
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) && e.x < 112.0 && e.y < 50.0 {
+                reading = false;
+                app.dirty = true;
+            }
+            continue;
+        }
+        if e.kind == 0x300 {
             if e.code == 41 { return true; }
             if e.code == 82 && app.cursor > 0 { app.cursor -= 1; }
             if e.code == 81 && app.cursor + 1 < app.rows.len() { app.cursor += 1; }
-            if e.code == 40 && !app.resume() { return false; }
+            if e.code == 40 && app.online && app.cursor < app.rows.len() {
+                if !app.resume() { return false; }
+                reading = true;
+                reader = ui_reading::new();
+            }
             app.dirty = true;
         }
-        if e.kind == 0x401 && (e.code & 255) == 1 {
-            first := app.cursor / PAGE * PAGE;
-            for i in first..(first + PAGE).min(app.rows.len()) {
-                if ui_geometry::contains(row_rect(i), e.x.i64(), e.y.i64()) {
-                    app.cursor = i;
-                    app.dirty = true;
+        if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+            if let Some(i) = ui_rows::hit(list, e.x.i64(), e.y.i64()) {
+                app.cursor = i;
+                app.dirty = true;
+                if app.online {
                     if !app.resume() { return false; }
-                    break;
+                    reading = true;
+                    reader = ui_reading::new();
                 }
             }
         }
@@ -87,12 +138,13 @@ fn main() -> u64 {
         return 1;
     };
     mut app := browser;
-    let Some(w) = ui_window::Window::open() else {
+    let Some(window) = ui_window::Window::open() else {
         app.close();
         println("borg ui: cannot open SDL3 window");
         return 1;
     };
-    ok := browse(&w, &mut app);
+    mut w := window;
+    ok := browse(&mut w, &mut app);
     w.close();
     app.close();
     if !ok { println("borg ui: session sync failed; run `borg doctor`"); return 1; }
