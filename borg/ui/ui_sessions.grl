@@ -9,6 +9,7 @@ use ffi_sys;
 use net_tunnel;
 use ui_transcript;
 use ui_images;
+use ui_attachment;
 
 fn open_client() -> u64 {
     dir := borg_paths::config_dir();
@@ -71,6 +72,7 @@ pub struct Browser {
     pub live: bool = false,
     pub running: bool = false,
     pub pending: bool = false,
+    upload: ui_attachment::Upload? = None,
     pub creating: bool = false,
     pub error: string,
     pub review_cwd: string,
@@ -263,8 +265,33 @@ impl Browser {
 
     // Bind to the editor's session, never to a mutable list index. Success means
     // queued: keep the draft until pending clears without an error.
-    pub fn send(&mut self, target: borg_types::Uuid, text: &str) -> bool {
-        self.submit(target, text, false)
+    pub fn send(&mut self, target: borg_types::Uuid, text: &str, image: &ui_attachment::Image) -> bool {
+        if image.bytes.len() == 0 { return self.submit(target, text, false); }
+        if self.pending || text.bytes().find(b"\x00").is_some() { return false; }
+        self.upload = Some(ui_attachment::begin(target, text, image));
+        self.advance(true, "")
+    }
+
+    fn advance(&mut self, start: bool, receipt: &str) -> bool {
+        mut upload := self.upload.take() ?? return false;
+        if upload.session.is_nil() || !self.active.eq(&upload.session) || !self.online || !self.live || self.conn.failed ||
+            !self.know_turn || self.running || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
+            return self.fail("Wait for a live, idle session to send an image");
+        }
+        if upload.finishing {
+            if receipt != borg_types::hex_encode(&upload.hash) { return self.fail("Unexpected image receipt"); }
+            body := ffi_client::cstring(upload.text.bytes());
+            mut cmd := u8[0; 16];
+            rc := unsafe { ffi_client::borg_client_send_prompt(self.client, upload.session.as_slice().cptr(),
+                body.cstr(), upload.hash.cptr(), 1, net_tunnel::wall_ms(), cmd.cptr_mut()) };
+            return self.queued(rc, &cmd, false);
+        }
+        cmd := net_tunnel::uuid_v7();
+        (kind, wire) := upload.encode(&cmd, start) ?? return self.fail("Cannot encode image upload");
+        rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, kind, cmd.cptr(), &wire, net_tunnel::wall_ms()) };
+        if !self.queued(rc, &cmd, false) { return false; }
+        self.upload = Some(upload);
+        true
     }
 
     pub fn stop(&mut self, target: borg_types::Uuid) -> bool {
@@ -433,6 +460,7 @@ impl Browser {
     // retire the handle before reconnecting and restore only the subscription.
     fn uncertain(&mut self) -> bool {
         self.approvals.clear();
+        self.upload = None;
         self.conn.failed = true;
         self.close();
         self.online = false;
@@ -579,9 +607,14 @@ impl Browser {
                     if e.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() ||
                         (self.cell && (self.accepted || e.ack_status != borg_proto::ACK_STATUS_ACCEPTED.u32())) {
                         self.pending = false;
+                        self.upload = None;
                         self.creating = false;
                         self.cancel_review();
                         self.fail(&rejection(&e));
+                    } else if self.upload.is_some() {
+                        self.pending = false;
+                        if e.ack_status != borg_proto::ACK_STATUS_ACCEPTED.u32() { return self.uncertain(); }
+                        if !self.advance(false, &rejection(&e)) { return self.client != 0; }
                     } else if self.creating {
                         if e.result_id != self.command { return self.uncertain(); }
                         self.pending = false;

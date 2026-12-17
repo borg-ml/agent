@@ -1,0 +1,156 @@
+module ui_attachment;
+use ffi_media;
+use ffi_sys;
+use ffi_client;
+use borg_proto;
+use borg_types;
+use net_tunnel;
+use sha256;
+
+const LIMIT: u64 = 2097152;
+
+// Linux: pin first, without opening devices, following links or blocking on pipes.
+@c struct How { flags: u64, mode: u64, resolve: u64 }
+@c struct Stat { mask: u32, block: u32, attrs: u64, links: u32, uid: u32, gid: u32,
+    mode: u16, pad: u16, inode: u64, size: u64, tail: [26]u64 }
+@c struct Fs { kind: u64, rest: [31]u64 }
+extern "C" lib "c" as "syscall" fn openat2(n: i64, dir: i64, path: CStr, how: &mut How, size: u64) -> i64;
+extern "C" lib "c" fn statx(fd: i32, path: CStr, flags: i32, mask: u32, out: &mut Stat) -> i32;
+extern "C" lib "c" fn fstatfs(fd: i32, out: &mut Fs) -> i32;
+extern "C" lib "c" fn getuid() -> u32;
+extern "C" lib "c" as "open" fn open_fd(path: CStr, flags: i32) -> i32;
+extern "C" lib "c" as "read" fn read_fd(fd: i32, buf: &mut [u8]) -> i64;
+
+fn local(path: &[u8]) -> u8[] {
+    if !path.starts_with(b"/") || path.starts_with(b"//") || path.len() >= 4096 || !path.is_utf8() { return []; }
+    for b in path { if b < 32 || b == 127 { return []; } }
+    p := ffi_client::cstring(path);
+    unsafe {
+        // O_PATH | O_CLOEXEC, RESOLVE_NO_SYMLINKS. Fail closed on older kernels.
+        mut how := How { flags: 0x280000, mode: 0, resolve: 4 };
+        pin := openat2(437, -100, p.cstr(), &mut how, 24);
+        if pin < 0 { return []; }
+        defer ffi_sys::borg_fd_close(pin);
+        mut fs: Fs;
+        if fstatfs(pin.i32(), &mut fs) != 0 { return []; }
+        // ext, btrfs, xfs, tmpfs, overlayfs. Exclude virtual and network mounts.
+        if fs.kind != 0xef53 && fs.kind != 0x9123683e && fs.kind != 0x58465342 && fs.kind != 0x1021994 && fs.kind != 0x794c7630 { return []; }
+        mut s: Stat;
+        if statx(pin.i32(), "\0".cstr(), 0x1000, 0x20f, &mut s) != 0 { return []; }
+        if (s.mask & 0x20f) != 0x20f ||
+            (s.mode & 0xf012) != 0x8000 || s.uid != getuid() || s.links != 1 || s.size == 0 || s.size > LIMIT { return []; }
+        name := ffi_client::cstring(f"/proc/self/fd/{pin}".bytes());
+        fd := open_fd(name.cstr(), 0x80800);
+        if fd < 0 { return []; }
+        defer ffi_sys::borg_fd_close(fd.i64());
+        mut bytes := u8[0; s.size];
+        if read_fd(fd, &mut bytes) != s.size.i64() { return []; }
+        bytes
+    }
+}
+
+// Advance one command per matched ACK: no cross-lane Finish before the last chunk.
+pub struct Upload {
+    pub session: borg_types::Uuid,
+    pub text: string,
+    transfer: u8[],
+    pub hash: u8[],
+    data: u8[],
+    jpeg: bool,
+    offset: u64 = 0,
+    pub finishing: bool = false
+}
+
+pub fn begin(session: borg_types::Uuid, text: &str, img: &Image) -> Upload {
+    Upload { session, text: if text.bytes().trim().len() == 0 { "Attached image.".text() } else { text.text() },
+        transfer: net_tunnel::uuid_v7(), hash: sha256::digest(&img.bytes), data: img.bytes.copy(), jpeg: img.jpeg, .. }
+}
+
+impl Upload {
+    pub fn encode(&mut self, cmd: &[u8], start: bool) -> borg_proto::Status!(u32, u8[]) {
+        mut b := borg_proto::Builder::new();
+        mut kind := borg_proto::Kind::StartBlobUpload.u8();
+        if start {
+            r := borg_proto::StartBlobUploadBuilder::init_root(&mut b)?;
+            r.set_client_cmd_id(&mut b, cmd)?;
+            r.set_transfer_id(&mut b, &self.transfer)?;
+            r.set_total_len(&mut b, self.data.len())?;
+            r.set_sha256(&mut b, &self.hash)?;
+            r.set_mime(&mut b, if self.jpeg { b"image/jpeg" } else { b"image/png" })?;
+        } else if self.offset < self.data.len() {
+            kind = borg_proto::Kind::BlobChunkCmd.u8();
+            end := (self.offset + net_tunnel::BLOB_CHUNK_DATA).min(self.data.len());
+            r := borg_proto::BlobChunkCmdBuilder::init_root(&mut b)?;
+            r.set_client_cmd_id(&mut b, cmd)?;
+            r.set_transfer_id(&mut b, &self.transfer)?;
+            r.set_offset(&mut b, self.offset)?;
+            r.set_data(&mut b, self.data[self.offset..end])?;
+            self.offset = end;
+        } else {
+            kind = borg_proto::Kind::FinishBlobUpload.u8();
+            r := borg_proto::FinishBlobUploadBuilder::init_root(&mut b)?;
+            r.set_client_cmd_id(&mut b, cmd)?;
+            r.set_transfer_id(&mut b, &self.transfer)?;
+            self.finishing = true;
+        }
+        b.finish(kind.u64())?;
+        (kind.u32(), b.bytes().copy())
+    }
+}
+
+pub struct Image {
+    pub bytes: u8[] = [],
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub jpeg: bool = false
+}
+
+fn pair(data: &[u8], i: u64) -> u64 {
+    (data[i].u64() << 8) | data[i+1].u64()
+}
+
+// Apply the smaller interactive budget before the general decoder allocates RGBA.
+fn fits(data: &[u8], jpeg: bool) -> bool {
+    if !jpeg {
+        if data.len() < 33 || data[12..16] != b"IHDR" { return false; }
+        width := pair(data, 16) * 65536 + pair(data, 18);
+        height := pair(data, 20) * 65536 + pair(data, 22);
+        return width * height <= 16000000;
+    }
+    mut i: u64 = 2;
+    while i + 4 <= data.len() {
+        if data[i] != 255 { return false; }
+        i += 1;
+        if data[i] == 255 { continue; }
+        marker := data[i];
+        i += 1;
+        n := pair(data, i);
+        if n < 2 || i + n > data.len() { return false; }
+        if marker >= 0xc0 && marker <= 0xc2 {
+            return n >= 8 && pair(data, i+3) * pair(data, i+5) <= 16000000;
+        }
+        if marker == 0xda || marker == 0xd9 { return false; }
+        i += n;
+    }
+    false
+}
+
+// Keep only pixels: do not upload paths, EXIF or arbitrary trailing bytes.
+pub fn load(path: &[u8]) -> Image? {
+    bytes := local(path);
+    jpeg := bytes.starts_with(b"\xff\xd8\xff") && bytes.ends_with(b"\xff\xd9");
+    if !jpeg && !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.ends_with(b"IEND\xaeB\x60\x82")) { return None; }
+    if !fits(&bytes, jpeg) { return None; }
+    unsafe {
+        mut img: ffi_media::BorgImg;
+        if ffi_media::borg_img_decode(&bytes, &mut img) != 0 { return None; }
+        defer ffi_media::borg_img_free(&mut img);
+        if img.width.u64() * img.height.u64() > 16000000 { return None; }
+        mut buf: ffi_media::BorgBuf;
+        rc := if jpeg { ffi_media::borg_img_encode_jpeg(img, 92, &mut buf) } else { ffi_media::borg_img_encode_png(img, &mut buf) };
+        if rc != 0 { return None; }
+        defer ffi_media::borg_buf_free(&mut buf);
+        if buf.len == 0 || buf.len > LIMIT { return None; }
+        Some(Image { bytes: buf.data.to_vec<u8>(buf.len), width: img.width, height: img.height, jpeg })
+    }
+}

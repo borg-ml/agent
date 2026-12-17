@@ -61,7 +61,15 @@ saved desktop text into the composer for review. It does not import commands
 starting with `/`, send a prompt, or remove the desktop copy. Clear it from
 the desktop if you switch clients. Turning recovery off does not erase files.
 If delivery is unknown after a disconnect, inspect the transcript before
-resending. Use the TUI for attachments.
+resending.
+
+Drop one trusted local PNG or JPEG into chat to attach it to that session’s
+in-memory draft (Linux 5.6+, user-owned regular files only, no symlinks).
+The client decodes and re-encodes the pixels without file metadata. Both
+input and output must fit 2 MiB; the image must fit 16 megapixels.
+Ctrl+Delete removes the image. **Ctrl+Enter** or **Send** uploads and sends
+it when the session is idle. A drop or plain Enter alone never uploads.
+If sending fails after upload, the daemon may already have the image.
 
 **Approvals:** Open the marked session and press F8 in live chat. Check the
 session, risk, tool and request text. Page Down advances; Home restarts.

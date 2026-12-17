@@ -22,7 +22,8 @@ use ui_access;
     pad: [90]u8
 }
 
-@c struct TextInput { header: [3]u64, text: CStr }
+// SDL3 text input data at offset 24; drop file data at offset 40 (64-bit).
+@c struct TextInput { header: [3]u64, text: CStr, source: u64, path: CStr }
 extern "C" lib "SDL3" as "SDL_memcpy" fn copy_input(dst: &mut TextInput, src: Event, n: u64) -> CMutPtr;
 extern "C" lib "SDL3" fn SDL_StartTextInput(w: u64) -> u8;
 extern "C" lib "SDL3" fn SDL_StopTextInput(w: u64) -> u8;
@@ -330,6 +331,16 @@ impl Window {
     }
     pub fn unclip(&self) {
         unsafe { SDL_SetRenderClipRect(self.renderer, CPtr::null()); }
+    }
+
+    pub fn drop_path(&self, e: Event) -> u8[] {
+        if e.kind != 0x1000 { return []; }
+        unsafe {
+            if SDL_GetKeyboardFocus() != self.handle || SDL_GetWindowID(self.handle) != e.window { return []; }
+            mut file: TextInput;
+            copy_input(&mut file, e, size_of<TextInput>());
+            file.path.to_bytes() ?? []
+        }
     }
 
     pub fn fresh_key(&self, e: &Event, after: u64) -> bool {

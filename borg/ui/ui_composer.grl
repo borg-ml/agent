@@ -1,5 +1,6 @@
 module ui_composer;
 use ui_edit;
+use ui_attachment;
 use ui_geometry;
 use ui_type;
 use ui_window;
@@ -11,6 +12,7 @@ pub struct Composer {
     editor: ui_edit::Editor,
     pub runtime: string,
     sent: bool = false,
+    image: ui_attachment::Image = ui_attachment::Image { .. },
     rejected: bool = false,
     first: u64 = 0,
     lines: ui_type::Line[],
@@ -62,9 +64,19 @@ impl Composer {
     pub fn cancel(&mut self) { self.editor.cancel(); }
     pub fn composing(&self) -> bool { self.editor.marked().len() > 0 }
 
+    pub fn attach(&mut self, app: &mut ui_sessions::Browser, path: &[u8]) {
+        if self.composing() || app.pending || !self.matches(&app.active) { return; }
+        if self.image.bytes.len() != 0 { app.error = "Remove the current image first".text(); }
+        else if let Some(image) = ui_attachment::load(path) {
+            self.image = image;
+            app.error = "".text();
+        } else { app.error = "Drop one local PNG or JPEG up to 2 MiB".text(); }
+        app.dirty = true;
+    }
+
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool) -> i64 {
         if self.sent && !app.pending {
-            if app.error.len() == 0 { self.editor = ui_edit::multiline(); }
+            if app.error.len() == 0 { self.editor = ui_edit::multiline(); self.image = ui_attachment::Image { .. }; }
             self.sent = false;
         }
         width := (w.width - 48).min(780);
@@ -102,6 +114,12 @@ impl Composer {
         if code {
             w.label(x, self.top - 20, width, &f"{self.runtime}   ·   Tab changes runtime", 0x76dfc2, 13.0, 550.0);
         }
+        if self.image.bytes.len() != 0 {
+            format := if self.image.jpeg { "JPEG" } else { "PNG" };
+            badge := f"{format}  {self.image.width}×{self.image.height}   ·   Ctrl+Delete   Remove";
+            w.label(x, self.top - 20, width, &badge, 0x76dfc2, 13.0, 550.0);
+            w.describe(.Label, &badge, "", false, x, self.top - 38, width, 22);
+        }
         if display.len() == 0 {
             w.label(x + 3, self.top + 16, width - 90, if code { "Enter code…" } else { "Message Borg…" }, 0x97a5b5, 15.0, 400.0);
         }
@@ -118,18 +136,20 @@ impl Composer {
             else { w.label(x, y + 16, width - 80, &display[l.start..l.end].text(), 0xe4e9ef, 15.0, 400.0); }
             if focused && i == focus && !app.pending { w.fill(rect(x + edge(l, caret, s), y + 2, 1, 17), 0x76dfc2); }
         }
-        action := if app.pending { "Pending" } else if code { "Review" } else if app.running { "Steer" } else { "Send" };
+        action := if app.pending { "Pending" } else if code { "Review" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { "Steer" } else { "Send" };
         w.describe(.Button, action, "", false, x+width-58, height-70, 60, 22);
         w.label(x + width - 58, height - 55, 60, action, 0x76dfc2, 14.0, 550.0);
         if app.error.len() > 0 {
             w.label(x, height - 17, width, &app.error, 0xffb28a, 13.0, 450.0);
+        } else if self.image.bytes.len() > 0 && !app.pending {
+            w.label(x, height - 17, width, if app.running { "Wait for this turn to finish to send an image" } else { "Ctrl+Enter   Send with image    Ctrl+Delete   Remove" }, 0x97a5b5, 13.0, 450.0);
         } else if self.rejected || self.lines.len() == 0 {
             w.label(x, height - 17, width, "Invalid edit or over 4096 bytes", 0xffb28a, 13.0, 450.0);
         } else {
             hint := if code { "Ctrl+Enter   Review      Esc   Discard cell" } else if app.transcript.running_cell() != 0 { "Ctrl+Shift+.   Stop cell      F5   Edit cell" } else if app.running { "Ctrl+.   Stop      Enter   Steer" } else { "Enter   Send    Shift+Enter   New line    Ctrl+Shift+P   Actions    F5   Edit cell    Esc   Sessions" };
             w.label(x, height - 17, width, hint, 0x97a5b5, 13.0, 450.0);
         }
-        if code { self.top - 43 } else { self.top - 17 }
+        if code || self.image.bytes.len() > 0 { self.top - 43 } else { self.top - 17 }
     }
 
     pub fn input(&mut self, kind: u32, bytes: &[u8]) {
@@ -142,7 +162,7 @@ impl Composer {
                 app.review(self.id, &self.runtime, &self.editor.text().text());
                 return;
             }
-            self.sent = app.send(self.id, &self.editor.text().text());
+            self.sent = app.send(self.id, &self.editor.text().text(), &self.image);
         }
     }
 
@@ -165,8 +185,16 @@ impl Composer {
                 return;
             }
         }
-        if code == 40 { self.submit(app); return; }
+        if code == 40 {
+            if self.image.bytes.len() == 0 || (ctrl && (mods & 0xf03) == 0) { self.submit(app); }
+            return;
+        }
         if ctrl {
+            if code == 76 && self.image.bytes.len() != 0 {
+                self.image = ui_attachment::Image { .. };
+                app.error = "".text();
+                return;
+            }
             if code == 55 {
                 if (mods & 3) != 0 { app.stop_cell(self.id, app.transcript.running_cell()); }
                 else if self.runtime.len() == 0 { app.stop(self.id); }

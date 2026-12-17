@@ -359,6 +359,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
                 continue;
             }
+            if e.kind == 0x1000 {
+                if reader.target == 0 { drafts[draft].attach(app, &w.drop_path(e)); }
+                continue;
+            }
             if e.kind == 0x303 || e.kind == 0x302 {
                 if !app.pending {
                     kind := e.kind;
