@@ -14,7 +14,8 @@ pub struct TailscalePeer {
     pub dns_name: string,
     pub os: string,
     pub ip: string,
-    pub online: bool
+    pub online: bool,
+    pub same_owner: bool
 }
 
 pub struct DetectedEndpoints {
@@ -43,7 +44,8 @@ pub fn clone_endpoints(ep: &DetectedEndpoints) -> DetectedEndpoints {
             dns_name: p.dns_name.bytes().text(),
             os: p.os.bytes().text(),
             ip: p.ip.bytes().text(),
-            online: p.online
+            online: p.online,
+            same_owner: p.same_owner
         });
     }
     mut lans := string[];
@@ -231,7 +233,9 @@ pub fn parse_tailscale_status_json(raw: &[u8], ep: &mut DetectedEndpoints) {
     };
     state := jstr(&doc, "BackendState");
     ep.tailscale_online = state == "Running";
+    mut owner: i64 = 0;
     if let Some(self_v) = doc.get("Self") {
+        if let Some(id) = self_v.get("UserID") { owner = id.as_i64() ?? 0; }
         ip := first_ipv4_in_array(self_v, "TailscaleIPs");
         if ip.len() > 0 {
             ep.tailscale_ip = ip;
@@ -257,7 +261,11 @@ pub fn parse_tailscale_status_json(raw: &[u8], ep: &mut DetectedEndpoints) {
                     dns_name: trim_dot(jstr(p, "DNSName").bytes()),
                     os: jstr(p, "OS"),
                     ip,
-                    online: jbool(p, "Online")
+                    online: jbool(p, "Online"),
+                    same_owner: (owner > 0) && match p.get("UserID") {
+                        Some(id) => (id.as_i64() ?? 0) == owner,
+                        None => false
+                    }
                 });
             }
         }
@@ -374,6 +382,26 @@ fn run_small(argv: &u8[][]) -> u8[]? {
         return None;
     }
     Some(cap.stdout)
+}
+
+// A name is never sufficient authorization. Taildrop additionally restricts transfers to
+// the user's own devices. Treat colliding names (including offline peers) as ambiguous.
+pub fn device_ip(ep: &DetectedEndpoints, name: &[u8]) -> string? {
+    if !ep.tailscale_online || !is_tailscale_ipv4(ep.tailscale_ip.bytes()) || (name.len() == 0) { return None; }
+    wanted := ascii_lower(trim_dot(name).bytes());
+    if wanted.len() == 0 { return None; }
+    own_dns := ascii_lower(ep.tailscale_dns.bytes());
+    if (wanted == own_dns) || (wanted == own_dns[..own_dns.find(".") ?? own_dns.len()]) || (wanted == ep.tailscale_ip.bytes()) { return None; }
+    mut found := "".to_string();
+    for p in &ep.tailscale_peers {
+        dns := ascii_lower(p.dns_name.bytes());
+        end := dns.find(".") ?? dns.len();
+        if (wanted != p.ip.bytes()) && (wanted != ascii_lower(p.hostname.bytes())) && (wanted != dns) && (wanted != dns[..end]) { continue; }
+        if (found.len() != 0) || !p.same_owner || !p.online || !is_tailscale_ipv4(p.ip.bytes()) || (p.ip == ep.tailscale_ip) { return None; }
+        found = p.ip.bytes().text();
+    }
+    if found.len() == 0 { return None; }
+    Some(found)
 }
 
 fn detect_tailscale(ep: &mut DetectedEndpoints) {

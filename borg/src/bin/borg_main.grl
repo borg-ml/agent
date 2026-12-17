@@ -43,7 +43,8 @@ Usage:
   borg login [PROVIDER]           open Settings › Providers to sign in (claude, openai, ...)
   borg up [OPTIONS]               enable remote access (Tailscale/LAN/relay), service & pairing
   borg down [--json]              disable remote access on this host
-  borg connect [URI] [OPTIONS]    connect to another Borg host (or enable this host with no URI)
+  borg connect [HOST|URI] [OPTIONS]  accept an invite, reconnect, or enable this host if omitted
+  borg pair --to <device>         invite one of your Tailscale devices without copying a secret
   borg service <cmd> [--json]     background service: install, status, restart, uninstall
   borg pair [--json]              enable direct remote if off, create pairing URI & QR code
   borg pair --decode <uri> [--json]   show what a pairing URI contains
@@ -1152,17 +1153,201 @@ Disable remote access (direct listener and relay) on this host without stopping 
 }
 
 fn connect_usage() {
-    println("usage: borg connect [borg-pair://v2/...] [OPTIONS]
+    println("usage: borg connect [DEVICE | borg-pair://v2/...] [OPTIONS]
 
 Link this computer to another Borg host and verify the live Hybrid PQC connection.
-With no URI, enables remote access on this host (same as `borg up`).
+On your laptop: borg pair --to desktop   (grants access to this laptop)
+On your desktop: borg connect laptop     (accepts the invitation via Taildrop)
+With no arguments, enables remote access on this host (same as `borg up`).
 
 Options:
   --name <label>   friendly name for the remote peer host
   --tui            open the Borg TUI directly against the remote host instead of enrolling as a peer
   --ca <pem-path>  optional TLS CA bundle for a private wss:// relay
-  --wait <secs>    seconds to wait for the live peer handshake (default: 15)
+  --wait <secs>    seconds to wait (device: 90; URI: 15)
   --json           machine-readable output");
+}
+
+// A named invite goes through same-account Taildrop. No PSK on stdout, in argv,
+// in the user's clipboard or in a temporary file. The ordinary pairing handshake
+// still has to prove the host identity before the receiver reports success.
+fn same_device(ep: &net_endpoints::DetectedEndpoints, target: &[u8]) -> string? {
+    if let Some(ip) = net_endpoints::device_ip(ep, target) { return Some(ip); }
+    println("Borg: choose an online device on your own Tailscale account. If names repeat, use the IP.");
+    for p in &ep.tailscale_peers {
+        if p.same_owner && p.online && net_endpoints::is_tailscale_ipv4(p.ip.bytes()) {
+            label := device_label(&p.dns_name, &p.ip);
+            println(f"  {label}   {p.ip}");
+        }
+    }
+    None
+}
+
+fn device_label(dns: &str, ip: &str) -> string {
+    s := dns.bytes();
+    end := s.find(".") ?? s.len();
+    if (end == 0) || (s[0] == b'-') { return ip.bytes().text(); }
+    for c in s[..end] {
+        if !(((c >= b'a') && (c <= b'z')) || ((c >= b'0') && (c <= b'9')) || (c == b'-')) { return ip.bytes().text(); }
+    }
+    s[..end].text()
+}
+
+fn invite_name(from: &str, to: &str, expiry: u64) -> string {
+    f"borg-v2-{from}-{to}-{expiry}.pair"
+}
+
+fn direct_match(addr: &[u8], ip: &str) -> bool {
+    (host, port) := net_tunnel::split_host_port(addr) ?? return false;
+    n := net_tunnel::parse_dec(&port) ?? return false;
+    (host == ip.bytes()) && (n > 0) && (n <= 65535)
+}
+
+fn send_invite(target: &[u8], json_out: bool) -> u64 {
+    ep := net_endpoints::detect();
+    dst := same_device(&ep, target) ?? return 1;
+    if !ensure_borgd_ready("borg pair") { return 1; }
+    args := json::Value::Object(json::Member[jm("auto_enable", json::Value::Bool(true)), jm("ttl_secs", json::Value::Int(600))]);
+    reply := call_borgd("borg pair", "pair.create", args) ?? return 1;
+    let Some(r) = reply.get("result") else { return 1; };
+    if !direct_match(&field_text(r, "tailscale_hint"), &ep.tailscale_ip) {
+        println("borg pair: the direct listener is not on Tailscale. Check `borg remote status`.");
+        return 1;
+    }
+    expiry := field_u64(r, "expires_ms");
+    filename := invite_name(&ep.tailscale_ip, &dst, expiry);
+    argv := u8[][b"tailscale".copy(), b"file".copy(), b"cp".copy(), f"--name={filename}".bytes().copy(), b"-".copy(), f"{dst}:".bytes().copy()];
+    if !ffi_sys::run_feed_stdin(&argv, None, &field_text(r, "uri")) {
+        println("borg pair: delivery failed. Check `tailscale file cp --targets` and that Taildrop is enabled.");
+        return 1;
+    }
+    src := device_label(&ep.tailscale_dns, &ep.tailscale_ip);
+    if json_out {
+        println(json::to_text(&json::Value::Object(json::Member[jm("sent", json::Value::Bool(true)), jm("to", js(dst.bytes())), jm("connect", js(src.bytes())), jm("expires_ms", json::Value::Int(expiry.i64()))])));
+    } else {
+        println(f"Invitation sent to {dst}. On that device, run within 10 minutes:  borg connect {src}");
+    }
+    0
+}
+
+// `tailscale file get` drains the entire inbox. Ask the user's local tailscaled
+// for just this pair's newest unexpired file, and remove it only after pairing.
+fn inbox(method: &[u8], filename: &[u8]) -> u8[]? {
+    mut path := b"/localapi/v0/files/".copy();
+    path.append(filename);
+    argv := u8[][b"tailscale".copy(), b"debug".copy(), b"localapi".copy(), method.copy(), path];
+    out := ffi_sys::run_capture_timeout(&argv, None, 262144, 1024, 3000) ?? return None;
+    if (out.state != ffi_sys::BORG_PROC_EXITED) || (out.code != 0) { return None; }
+    Some(out.stdout)
+}
+
+fn latest_invite(files: &[u8], src: &str, dst: &str, now: u64) -> u64 {
+    doc := match json::parse(files) {
+        v: json::Value => v,
+        e: json::Error => { return 0; }
+    };
+    let Some(rows) = doc.as_array() else { return 0; };
+    prefix := f"borg-v2-{src}-{dst}-";
+    mut best: u64 = 0;
+    for row in rows {
+        f := field_text(row, "Name");
+        if (f.len() != prefix.len() + 18) || !f.starts_with(prefix.bytes()) || !f.ends_with(".pair") { continue; }
+        expiry := net_tunnel::parse_dec(&f[prefix.len()..f.len()-5]) ?? 0;
+        if (expiry > now) && (expiry <= now + 660000) && (expiry > best) { best = expiry; }
+    }
+    best
+}
+
+// Do not follow fallback routes on first contact: the requested Tailnet IP is
+// what binds this anonymous inbox entry to the named machine.
+fn checked_invite(raw: &[u8], src: &str, expiry: u64) -> (u8[], u8[])? {
+    if raw.len() > 1024 { return None; }
+    mut info: ffi_push::BorgPairInfo;
+    if unsafe { ffi_push::borg_pair_decode_uri(raw.trim(), &mut info) } != ffi_push::BORG_PUSH_OK { return None; }
+    mut n := ffi_push::SizeOut { val: 0 };
+    mut uri := u8[0; 1024];
+    host_id := net_tunnel::hex(&info.host_id);
+    ok := (info.expires_ms == expiry) && (expiry > net_tunnel::wall_ms()) && direct_match(&until_nul(&info.tailscale_hint), src);
+    info.lan_hint[0] = 0;
+    info.relay_url[0] = 0;
+    rc := unsafe { ffi_push::borg_pair_encode_uri(info, &mut uri, &mut n) };
+    unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
+    if !ok || (rc != ffi_push::BORG_PUSH_OK) { return None; }
+    Some((uri[..n.val].copy(), host_id))
+}
+
+fn receive_invite(ep: &net_endpoints::DetectedEndpoints, src: &str, seconds: u64, silent: bool) -> (u8[], u8[], string)? {
+    dst := device_label(&ep.tailscale_dns, &ep.tailscale_ip);
+    deadline := unsafe { ffi_sys::borg_mono_ms() } + seconds * 1000;
+    mut prompted := false;
+    loop {
+        let Some(files) = inbox("GET", "") else {
+            println("borg connect: cannot open Taildrop. Check `tailscale status` and `tailscale debug localapi --help`.");
+            return None;
+        };
+        expiry := latest_invite(&files, src, &ep.tailscale_ip, net_tunnel::wall_ms());
+        if expiry > 0 {
+            file := invite_name(src, &ep.tailscale_ip, expiry);
+            if let Some(raw) = inbox("GET", file.bytes()) {
+                if let Some(result) = checked_invite(&raw, src, expiry) {
+                    (uri, host) := result;
+                    return Some((uri, host, file));
+                }
+            }
+            println("borg connect: invite expired or did not match this device. Request a new invite.");
+            return None;
+        }
+        if !prompted && !silent {
+            println(f"Waiting for {src}. On that computer run:  borg pair --to {dst}");
+            prompted = true;
+        }
+        if unsafe { ffi_sys::borg_mono_ms() } >= deadline {
+            println(f"No invite received. Run `borg pair --to {dst}` there first, then retry here.");
+            return None;
+        }
+        time::sleep_ms(800).ignore();
+    }
+}
+
+// Reuse enrolled peers by friendly name or endpoint without replacing their pin.
+fn known_peer(name: &[u8], ip: &str, id: &[u8]) -> (u8[], string)? {
+    reply := local_rpc("remote.peers", json::Value::Object(json::Member[])) ?? return None;
+    let Some(r) = reply.get("result") else { return None; };
+    let Some(peers) = r.get("peers") else { return None; };
+    let Some(rows) = peers.as_array() else { return None; };
+    mut found := u8[];
+    mut label := "".to_string();
+    for row in rows {
+        host := field_text(row, "host_id");
+        alias := field_text(row, "display_name");
+        if ((id.len() != 0) && (host == id)) || ((name.len() != 0) && ((alias == name) || (host == name))) || ((ip.len() != 0) && direct_match(&field_text(row, "tailscale_addr"), ip)) {
+            if found.len() != 0 { return None; }
+            found = host;
+            label = text(&alias);
+        }
+    }
+    Some((found, label))
+}
+
+fn by_device(target: &[u8], name: &[u8], wait_secs: u64, json_out: bool) -> u64 {
+    if !ensure_borgd_ready("borg connect") { return 1; }
+    let Some(existing) = known_peer(target, "", "") else { println("borg connect: cannot resolve peer; check `borg remote peers`."); return 1; };
+    (id, label) := existing;
+    if id.len() > 0 { return verify_peer(&id, &label, wait_secs, json_out, ""); }
+    ep := net_endpoints::detect();
+    ip := same_device(&ep, target) ?? return 1;
+    let Some(previous) = known_peer("", &ip, "") else { println("borg connect: ambiguous device. Use its paired name."); return 1; };
+    (stored, alias) := previous;
+    if stored.len() > 0 { return verify_peer(&stored, &alias, wait_secs, json_out, ""); }
+    (uri, invited, file) := receive_invite(&ep, &ip, wait_secs, json_out) ?? return 1;
+    check := net_endpoints::detect();
+    if (check.tailscale_ip != ep.tailscale_ip) || ((net_endpoints::device_ip(&check, target) ?? return 1) != ip) { return 1; }
+    (pinned, _) := known_peer(name, &ip, &invited) ?? return 1;
+    if pinned.len() != 0 {
+        println("borg connect: that host or name is already enrolled. Check `borg remote peers`.");
+        return 1;
+    }
+    enroll(&uri, if name.len() == 0 { target } else { name }, wait_secs, json_out, &file)
 }
 
 fn connect_cmd(rest: &u8[][]) -> u64 {
@@ -1171,6 +1356,7 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
     mut as_tui := false;
     mut ca_file := u8[];
     mut wait_secs: u64 = 15;
+    mut wait_set := false;
     mut json_out := false;
     mut i: u64 = 0;
     while i < rest.len() {
@@ -1200,6 +1386,7 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
                     return 2;
                 };
                 wait_secs = s.max(1).min(120);
+                wait_set = true;
             }
             continue;
         }
@@ -1216,8 +1403,11 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
         return up_cmd(rest);
     }
     if !uri.starts_with(ffi_push::BORG_PAIR_URI_PREFIX.bytes()) {
-        println("borg connect: expected a borg-pair://v2/... URI (run `borg up` on the other machine)");
-        return 2;
+        if as_tui || (ca_file.len() != 0) || uri.find(":").is_some() {
+            println("borg connect: use a device name alone, or a pairing URI for --tui / --ca.");
+            return 2;
+        }
+        return by_device(&uri, &name, if wait_set { wait_secs } else { 90 }, json_out);
     }
     if as_tui {
         mut c := tui_app::Cli { command: .Tui, session: u8[], resume_latest: false, peer: u8[], connect: u8[], ca_file, pair_uri: uri, db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
@@ -1226,9 +1416,13 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
     if !ensure_borgd_ready("borg connect") {
         return 1;
     }
-    mut params := json::Member[jm("pair_uri", js(&uri))];
+    enroll(&uri, &name, wait_secs, json_out, "")
+}
+
+fn enroll(uri: &[u8], name: &[u8], wait_secs: u64, json_out: bool, file: &str) -> u64 {
+    mut params := json::Member[jm("pair_uri", js(uri))];
     if name.len() != 0 {
-        params.push(jm("name", js(&name)));
+        params.push(jm("name", js(name)));
     }
     let Some(en_reply) = call_borgd("borg connect", b"remote.enroll", json::Value::Object(params)) else {
         return 1;
@@ -1237,9 +1431,14 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
         return 1;
     };
     host_id := field_text(en, "host_id");
-    host_id_s := text(&host_id);
     disp := text(&field_text(en, "display_name"));
-    label := if disp.len() != 0 { disp } else { host_id_s.bytes().text() };
+    verify_peer(&host_id, &disp, wait_secs, json_out, file)
+}
+
+fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &str) -> u64 {
+    host_id := id.copy();
+    host_id_s := text(id);
+    label := if display.len() != 0 { display.bytes().text() } else { host_id_s.bytes().text() };
 
     // Poll until the peer completes Hybrid PQC pairing and comes online!
     mut online := false;
@@ -1285,7 +1484,8 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
     }
 
     if online && paired {
-        _ := local_rpc(b"remote.sync", json::Value::Object(json::Member[jm("send_pending", json::Value::Bool(true))]));
+        if file.len() != 0 { _ := inbox("DELETE", file.bytes()); }
+        _ := local_rpc(b"remote.sync", json::Value::Object(json::Member[]));
         if json_out {
             out := json::Value::Object(json::Member[
                 jm("ok", json::Value::Bool(true)),
@@ -1755,6 +1955,7 @@ grok, muse or mistral-vibe.");
 // ---- borg pair ----
 
 fn pair(cli: &tui_app::Cli) -> u64 {
+    if cli.rest.len() != 0 { return send_invite(&cli.rest[0], cli.json); }
     if cli.decode.len() == 0 {
         // Without a URI: ensure borgd is up, auto-enable direct remote if off, and print QR + connect command.
         if !ensure_borgd_ready("borg pair") {

@@ -22,6 +22,20 @@ Both installers verify SHA-256 checksums, unpack the runtime automatically, and 
 
 ### Connect another computer (Tailscale / LAN / Relay)
 
+**Two of your computers on the same Tailscale account:** to control `laptop` from `desktop`,
+use the device names from `tailscale status`. On the computer **granting access**, run
+`borg pair --to desktop`. On the computer **receiving access**, run `borg connect laptop`.
+You can start on the receiving side: it waits 90 seconds and prints the command for the other machine.
+Only invite a computer you trust to control this host. This enables direct Borg access if it is off.
+
+No secret to copy. The invite expires in ten minutes. Both machines need the Tailscale CLI and
+Taildrop, and the receiver needs `tailscale debug localapi` access to the Taildrop inbox. The
+receiver checks the named Tailscale route, completes the usual authenticated handshake and removes
+only that invitation. Repeating `borg connect laptop` checks the saved peer, not a new pairing.
+Use `--name my-laptop` on first connect to choose a friendly name.
+
+**QR code or manual alternative** (phones, LAN, relay, or no Taildrop):
+
 1. On the host machine:
    ```sh
    borg up
@@ -35,9 +49,8 @@ Both installers verify SHA-256 checksums, unpack the runtime automatically, and 
 
 ### Share a running session between two computers
 
-Pair once **in each direction** using `borg up` on the computer that will host sessions and
-`borg connect '<single-use URI>' --name desktop` on the other. Swap computers, use a fresh URI,
-and choose a different name, e.g. `laptop`. Use ordinary `connect`, not `connect --tui`.
+Pair once **in each direction** if both computers should host sessions. Repeat the steps above
+with the computers swapped. Use ordinary `connect`, not `connect --tui`.
 Only pair trusted machines: pairing grants control of the host, not read-only viewing.
 
 1. Open `borg` on either computer and start a session as usual.

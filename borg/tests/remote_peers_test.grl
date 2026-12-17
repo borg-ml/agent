@@ -786,10 +786,20 @@ fn test_config(t: &mut Tally) {
     // Endpoint discovery parsers & wildcard pairing hint resolution.
     mut ep := net_endpoints::empty();
     net_endpoints::parse_tailscale_status_json(
-        b"{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"arch.tail.ts.net.\",\"TailscaleIPs\":[\"100.87.185.35\",\"fd7a::1\"]},\"Peer\":{\"k1\":{\"HostName\":\"BigBorgus\",\"DNSName\":\"bigborgus.tail.ts.net.\",\"OS\":\"windows\",\"Online\":true,\"TailscaleIPs\":[\"100.115.149.12\"]}}}",
+        b"{\"BackendState\":\"Running\",\"Self\":{\"UserID\":7,\"DNSName\":\"arch.tail.ts.net.\",\"TailscaleIPs\":[\"100.87.185.35\",\"fd7a::1\"]},\"Peer\":{\"k1\":{\"UserID\":7,\"HostName\":\"BigBorgus\",\"DNSName\":\"bigborgus.tail.ts.net.\",\"OS\":\"windows\",\"Online\":true,\"TailscaleIPs\":[\"100.115.149.12\"]}}}",
         &mut ep
     );
     check(t, ep.tailscale_online && (ep.tailscale_ip == "100.87.185.35") && (ep.tailscale_dns == "arch.tail.ts.net") && (ep.tailscale_peers.len() == 1) && ep.tailscale_peers[0].online, "endpoints: tailscale status JSON parsed");
+    check(t, (net_endpoints::device_ip(&ep, b"BIGBORGUS") ?? "".to_string()) == "100.115.149.12", "pairing: resolve online device on same account");
+    mut other := net_endpoints::empty();
+    net_endpoints::parse_tailscale_status_json(
+        b"{\"BackendState\":\"Running\",\"Self\":{\"UserID\":7,\"TailscaleIPs\":[\"100.64.0.1\"]},\"Peer\":{\"other\":{\"UserID\":9,\"HostName\":\"BigBorgus\",\"Online\":true,\"TailscaleIPs\":[\"100.64.0.2\"]}}}",
+        &mut other
+    );
+    check(t, net_endpoints::device_ip(&other, b"100.64.0.2").is_none(), "pairing: refuse another account even by IP");
+    mut mixed := net_endpoints::clone_endpoints(&ep);
+    mixed.tailscale_peers.push(other.tailscale_peers.pop().expect("second device"));
+    check(t, net_endpoints::device_ip(&mixed, b"BigBorgus").is_none(), "pairing: refuse duplicate names across accounts");
     net_endpoints::parse_linux_ip_addr(
         b"2: eno1    inet 192.168.0.161/24 brd 192.168.0.255 scope global eno1\n3: docker0 inet 172.17.0.1/16 scope global docker0\n4: br-86ac0f404aa1 inet 172.18.0.1/16 scope global br-86ac0f404aa1\n5: tailscale0 inet 100.87.185.35/32 scope global tailscale0\n",
         &mut ep.lan_ips

@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Pair computers on your own Tailscale account without transferring a secret by hand: `borg pair --to desktop` on the laptop and `borg connect laptop` on the desktop. Reconnect by name without pairing again. The manual URI and QR paths still work.
+
 - Recording undo for Code Mode edits no longer temporarily replaces or removes the edited file. Concurrent builds and file watchers see only the published edit.
 
 - `borg.lsp_status()` no longer waits behind another session’s workspace scan. When the language server pool is busy it returns the supported servers and `busy: true` immediately; active server details are unavailable until the pool is free.

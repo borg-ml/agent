@@ -11208,7 +11208,7 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                 i += 1;
                 continue;
             }
-            takes := (name == "--peer") || (name == "--session") || (name == "--connect") || (name == "--ca") || (name == "--pair") || (name == "--db") || (name == "--decode");
+            takes := ((c.command == .Pair) && (name == "--to")) || (name == "--peer") || (name == "--session") || (name == "--connect") || (name == "--ca") || (name == "--pair") || (name == "--db") || (name == "--decode");
             if !takes {
                 mut msg := "unknown option ".bytes().copy();
                 msg.append(&name);
@@ -11227,7 +11227,10 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                     value = args[i].copy();
                 }
             }
-            if name == "--session" {
+            if name == "--to" {
+                if (value.len() == 0) || value.starts_with("-") || (c.rest.len() != 0) { return cli_error("pair --to needs one Tailscale device"); }
+                c.rest.push(value);
+            } else if name == "--session" {
                 if parse_uuid(&value).is_none() {
                     mut msg := "--session needs a UUID, got ".bytes().copy();
                     msg.append(&value);
@@ -11256,6 +11259,9 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
         }
         words.push(a);
         i += 1;
+    }
+    if (c.command == .Pair) && (c.rest.len() != 0) && ((c.decode.len() != 0) || (words.len() != 0)) {
+        return cli_error("pair --to cannot decode a pairing URI");
     }
     if c.command == .Pair && (c.decode.len() == 0) && (words.len() == 1) {
         c.decode = words.pop() ?? u8[];
