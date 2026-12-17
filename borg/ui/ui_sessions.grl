@@ -51,6 +51,13 @@ pub struct Browser {
     pub active: borg_types::Uuid,
     pub online: bool = false,
     pub live: bool = false,
+    pub running: bool = false,
+    pub pending: bool = false,
+    pub error: string,
+    turn: u64 = 0,
+    know_turn: bool = false,
+    command: [16]u8 = [0; 16],
+    deadline: u64 = 0,
     pub dirty: bool = true
 }
 
@@ -78,7 +85,7 @@ impl Browser {
             }
         }
         Some(Browser { client: c, conn: connection(-1), buffer: u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
-            rows: Row[], transcript: ui_transcript::Transcript::new(), active: borg_types::Uuid::nil(), .. })
+            rows: Row[], transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(), .. })
     }
 
     pub fn close(&mut self) {
@@ -86,8 +93,89 @@ impl Browser {
         unsafe { ffi_client::borg_client_free(self.client); }
     }
 
+    fn fail(&mut self, reason: &str) -> bool {
+        self.error = reason.to_string();
+        self.dirty = true;
+        false
+    }
+
+    // Bind to the editor's session, never to a mutable list index. Success means
+    // queued: keep the draft until pending clears without an error.
+    pub fn send(&mut self, target: borg_types::Uuid, text: &str) -> bool {
+        self.submit(target, text, false)
+    }
+
+    pub fn stop(&mut self, target: borg_types::Uuid) -> bool {
+        self.submit(target, "", true)
+    }
+
+    fn submit(&mut self, target: borg_types::Uuid, text: &str, stop: bool) -> bool {
+        if self.pending { return false; }
+        if target.is_nil() || !self.active.eq(&target) || !self.online || !self.live || !self.know_turn ||
+            unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
+            return self.fail("Session is not ready");
+        }
+        if stop && (!self.running || self.turn == 0) { return self.fail("No active turn"); }
+        if !stop && (text.bytes().trim().len() == 0 || text.bytes().find(b"\x00").is_some()) {
+            return self.fail("Enter non-empty text without NUL");
+        }
+        if text.bytes().len() > 60000 { return self.fail("Message exceeds 60000 bytes"); }
+        now := net_tunnel::wall_ms();
+        body := ffi_client::cstring(text.bytes());
+        mut cmd := u8[0; 16];
+        rc := unsafe {
+            sid := target.as_slice().cptr();
+            if stop {
+                ffi_client::borg_client_cancel_turn(self.client, sid, 1, self.turn, now, cmd.cptr_mut())
+            } else if self.running {
+                ffi_client::borg_client_steer_turn(self.client, sid, self.turn, body.cstr(), now, cmd.cptr_mut())
+            } else {
+                ffi_client::borg_client_send_prompt(self.client, sid, body.cstr(), CPtr::null(), 0, now, cmd.cptr_mut())
+            }
+        };
+        if rc != 0 {
+            // The engine may have inserted the command before a lane refill failed.
+            mut count := ffi_client::U32Out { val: 0 };
+            status := unsafe { ffi_client::borg_client_outbox_count(self.client, &mut count) };
+            if status != 0 || count.val != 0 {
+                self.uncertain();
+                return false;
+            }
+            return self.fail("Could not queue command");
+        }
+        for i in 16 { self.command[i] = cmd[i]; }
+        self.deadline = net_tunnel::now_ms() + 15000;
+        self.pending = true;
+        self.error = "".to_string();
+        self.dirty = true;
+        true
+    }
+
+    // Even an in-memory outbox replays on Welcome. On uncertain delivery,
+    // retire the handle before reconnecting and restore only the subscription.
+    fn uncertain(&mut self) -> bool {
+        self.conn.failed = true;
+        self.close();
+        self.online = false;
+        self.live = false;
+        self.running = false;
+        self.know_turn = false;
+        self.pending = false;
+        self.fail("Delivery unknown. Check the transcript before sending again.");
+        self.client = open_client();
+        if self.client == 0 { return false; }
+        now := net_tunnel::wall_ms();
+        unsafe {
+            c := self.client;
+            sid := self.active.as_slice().cptr();
+            ffi_client::borg_client_set_route(c, ffi_client::BorgRoute::LocalIpc.u32(), 1);
+            ffi_client::borg_client_subscribe(c, sid, 1, 0, now) == 0 &&
+                ffi_client::borg_client_focus(c, sid, now) == 0 && ffi_client::borg_client_start(c, now) == 0
+        }
+    }
+
     pub fn resume(&mut self) -> bool {
-        if !self.online || self.cursor >= self.rows.len() { return true; }
+        if self.pending || !self.online || self.cursor >= self.rows.len() { return true; }
         id := self.rows[self.cursor].id;
         if self.active.eq(&id) { return true; }
         now := net_tunnel::wall_ms();
@@ -101,6 +189,9 @@ impl Browser {
             if ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now) != 0 { return false; }
             if ffi_client::borg_client_focus(c, sid, now) != 0 { return false; }
         }
+        self.know_turn = false;
+        self.running = false;
+        self.error = "".to_string();
         self.transcript.clear();
         self.active = id;
         self.live = false;
@@ -148,6 +239,7 @@ impl Browser {
     }
 
     pub fn pump(&mut self) -> bool {
+        if self.client == 0 { return false; }
         now := net_tunnel::wall_ms();
         c := self.client;
         mut summaries := false;
@@ -172,6 +264,9 @@ impl Browser {
                 } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
                     self.conn.failed = true; // Never flush a retired generation.
                     if self.conn.fd() >= 0 { self.conn.close(); }
+                    if self.pending { return self.uncertain(); }
+                    self.know_turn = false;
+                    self.running = false;
                     self.online = false;
                     self.live = false;
                     self.dirty = true;
@@ -179,6 +274,16 @@ impl Browser {
                     return false;
                 } else if e.type == ffi_client::BorgEventType::Welcome.u32() {
                     self.online = true;
+                    self.dirty = true;
+                } else if e.type == ffi_client::BorgEventType::CommandAck.u32() && self.pending && e.cmd_id == self.command {
+                    if e.ack_status > borg_proto::ACK_STATUS_REJECTED.u32() { return self.uncertain(); }
+                    self.pending = false;
+                    if e.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() { self.fail("Daemon rejected command"); }
+                    self.dirty = true;
+                } else if e.type == ffi_client::BorgEventType::TurnStateChanged.u32() && e.session_id == self.active.bytes {
+                    self.know_turn = true;
+                    self.turn = e.turn_id;
+                    self.running = e.state >= borg_proto::TURN_STATE_QUEUED.u32() && e.state <= borg_proto::TURN_STATE_CANCELLING.u32();
                     self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::SessionSummary.u32() {
                     summaries = true;
@@ -192,6 +297,7 @@ impl Browser {
                     if before != self.transcript.revision { self.dirty = true; }
                 }
             }
+            if self.pending && net_tunnel::now_ms() >= self.deadline { return self.uncertain(); }
             if self.conn.fd() >= 0 {
                 mut n := ffi_client::SizeOut { val: 0 };
                 while ffi_client::borg_client_poll_transmit(c, now, &mut self.buffer, &mut n) == 0 {

@@ -16,6 +16,40 @@ use host;
     pad: [92]u8
 }
 
+@c struct TextInput { header: [3]u64, text: CStr }
+extern "C" lib "SDL3" as "SDL_memcpy" fn copy_input(dst: &mut TextInput, src: Event, n: u64) -> CMutPtr;
+extern "C" lib "SDL3" fn SDL_StartTextInput(w: u64) -> u8;
+extern "C" lib "SDL3" fn SDL_StopTextInput(w: u64) -> u8;
+extern "C" lib "SDL3" fn SDL_GetClipboardText() -> CStr;
+extern "C" lib "SDL3" fn SDL_SetClipboardText(text: CStr) -> u8;
+extern "C" lib "SDL3" fn SDL_free(mem: CStr);
+
+// SDL owns event text until the next poll. Never read the union as a
+// pointer for other event kinds (e.g. scancodes at the same offset).
+pub fn input(e: Event) -> u8[] {
+    if e.kind != 0x302 && e.kind != 0x303 { return []; }
+    unsafe {
+        mut v: TextInput;
+        copy_input(&mut v, e, size_of<TextInput>());
+        v.text.to_bytes() ?? []
+    }
+}
+
+pub fn copied() -> u8[] {
+    unsafe {
+        p := SDL_GetClipboardText();
+        defer SDL_free(p);
+        p.to_bytes() ?? []
+    }
+}
+
+pub fn copy(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    mut data := text.copy();
+    data.push(0);
+    unsafe { SDL_SetClipboardText(data.cstr()) != 0 }
+}
+
 @c struct Dimension { value: i32 }
 @c struct Box { x: f32, y: f32, w: f32, h: f32 }
 extern "C" lib "SDL3" fn SDL_Init(flags: u32) -> u8;
@@ -78,6 +112,12 @@ impl Window {
             }
             SDL_SetWindowMinimumSize(w, 360, 320);
             Some(Window { handle: w, renderer: r, font, labels: [], .. })
+        }
+    }
+
+    pub fn typing(&self, on: bool) {
+        unsafe {
+            if on { SDL_StartTextInput(self.handle); } else { SDL_StopTextInput(self.handle); }
         }
     }
 

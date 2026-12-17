@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- `borg ui` now sends, steers and stops turns in the selected session. It keeps unsent drafts separate while switching sessions and warns if a disconnect leaves delivery unknown.
+
 - The optional native client now shows live, scrollable user and assistant text. It uses Grail UI text layout and needs HarfBuzz 15.2 and its raster library.
 
 - `borg ui` opens an optional native window to browse, resume and switch local sessions. Plain `borg` still opens the terminal client.

@@ -5,6 +5,7 @@ use ui_geometry;
 use ui_rows;
 use ui_reading;
 use ui_sessions;
+use ui_composer;
 
 const TEXT: u32 = 0xe4e9ef;
 const MUTED: u32 = 0x97a5b5;
@@ -51,6 +52,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui
 fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     w.resize();
     mut reading := false;
+    mut drafts := ui_composer::Composer[];
+    mut draft: u64 = 0;
     mut reader := ui_reading::new();
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     loop {
@@ -67,22 +70,32 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
                 w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
                 w.fill(rect(0, 49, width, 1), EDGE);
-                reader.paint(w, &app.transcript, height - 48);
+                bottom := drafts[draft].paint(w, app);
+                reader.paint(w, &app.transcript, bottom);
                 if app.live && app.transcript.len() == 0 { w.label(24, 88, width - 48, "No messages yet", MUTED, 15.0, 400.0); }
-                w.fill(rect(0, height - 44, width, 1), EDGE);
-                w.label(24, height - 17, width - 48, "↑ ↓   Scroll      End   Latest      Esc   Sessions", MUTED, 13.0, 450.0);
                 w.present();
             } else { list = draw(w, app, list.first); }
             app.dirty = false;
         }
         event := ui_window::wait(if app.online && !app.active.is_nil() && !app.live { 16 } else { 80 }) ?? continue;
         mut e := event;
-        if e.kind == 0x100 || e.kind == 0x210 { return true; }
+        if e.kind == 0x100 || e.kind == 0x210 {
+            if app.pending { continue; }
+            return true;
+        }
         if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
             w.resize();
             app.dirty = true;
         }
         if reading {
+            if e.kind == 0x303 || e.kind == 0x302 {
+                if !app.pending {
+                    kind := e.kind;
+                    drafts[draft].input(kind, &ui_window::input(e));
+                    app.dirty = true;
+                }
+                continue;
+            }
             if e.kind == 0x403 {
                 // Wheel vertical delta overlays button.x; direction overlays button.y.
                 reader.step = if e.x > 0.0 { -3 } else if e.x < 0.0 { 3 } else { 0 };
@@ -90,15 +103,23 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 app.dirty = true;
             }
             if e.kind == 0x300 {
-                if e.code == 41 { reading = false; }
+                if e.code == 41 && !app.pending {
+                    if drafts[draft].composing() { drafts[draft].cancel(); } else { reading = false; }
+                }
+                drafts[draft].key(app, e.code, e.y.to_bits());
                 if e.code == 82 || e.code == 75 { reader.step = if e.code == 82 { -1 } else { -8 }; }
                 if e.code == 81 || e.code == 78 { reader.step = if e.code == 81 { 1 } else { 8 }; }
                 if e.code == 77 { reader = ui_reading::new(); }
                 app.dirty = true;
             }
-            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) && e.x < 112.0 && e.y < 50.0 {
-                reading = false;
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                if e.x < 112.0 && e.y < 50.0 && !app.pending { reading = false; }
+                else { drafts[draft].click(app, e.x.i64(), e.y.i64(), w.scale); }
                 app.dirty = true;
+            }
+            if !reading {
+                drafts[draft].cancel();
+                w.typing(false);
             }
             continue;
         }
@@ -106,23 +127,25 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             if e.code == 41 { return true; }
             if e.code == 82 && app.cursor > 0 { app.cursor -= 1; }
             if e.code == 81 && app.cursor + 1 < app.rows.len() { app.cursor += 1; }
-            if e.code == 40 && app.online && app.cursor < app.rows.len() {
-                if !app.resume() { return false; }
-                reading = true;
-                reader = ui_reading::new();
-            }
+            if e.code == 40 && app.online && app.cursor < app.rows.len() { reading = true; }
             app.dirty = true;
         }
         if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
             if let Some(i) = ui_rows::hit(list, e.x.i64(), e.y.i64()) {
                 app.cursor = i;
                 app.dirty = true;
-                if app.online {
-                    if !app.resume() { return false; }
-                    reading = true;
-                    reader = ui_reading::new();
-                }
+                reading = app.online;
             }
+        }
+        if reading {
+            if !app.resume() { return false; }
+            reader = ui_reading::new();
+            draft = drafts.len();
+            for i in drafts.len() {
+                if drafts[i].matches(&app.active) { draft = i; break; }
+            }
+            if draft == drafts.len() { drafts.push(ui_composer::new(app.active)); }
+            w.typing(true);
         }
     }
 }
