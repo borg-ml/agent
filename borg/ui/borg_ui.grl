@@ -75,6 +75,22 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     list
 }
 
+fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::Browser,
+    cell: &mut ui_composer::Composer, viewer: &mut client_html::Viewer) -> bool {
+    if block == 0 || app.pending { return false; }
+    if app.transcript.toggle(block) {
+        reader.focus(block);
+        return false;
+    }
+    i := app.transcript.locate(block);
+    if i >= app.transcript.len() || app.transcript.view(i).block_id != block { return false; }
+    if app.transcript.view(i).language == "html" {
+        app.error = viewer.open(app.transcript.view(i).text.bytes()).to_string();
+        return false;
+    }
+    cell.edit(app, block)
+}
+
 fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     w.resize();
     mut reading := false;
@@ -122,8 +138,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
                 w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
                 w.divider(49, EDGE);
-                bottom := if editing { cell.paint(w, app) } else { drafts[draft].paint(w, app) };
+                bottom := if editing { cell.paint(w, app, true) } else { drafts[draft].paint(w, app, reader.target == 0) };
                 reader.paint(w, app, bottom);
+                if reader.target != 0 && !editing && app.error.len() == 0 {
+                    x := (width - (width - 48).min(780)) / 2;
+                    w.fill(rect(x, height - 33, width - 2 * x, 30), BG);
+                    hint := if !reader.visible() { "Tab   Next heading    Esc   Draft" }
+                        else { "Enter   Open / toggle    Esc   Draft    Tab / Shift+Tab   Next / previous    Ctrl+C   Copy text" };
+                    w.label(x, height - 17, width - 2 * x, hint, ACCENT, 13.0, 450.0);
+                }
                 if app.live && app.transcript.len() == 0 { w.label(24, 88, width - 48, "No messages yet", MUTED, 15.0, 400.0); }
                 w.present();
             } else { list = draw(w, app, &mut search, list.first); }
@@ -218,6 +241,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 if !app.pending {
                     kind := e.kind;
                     reader.clear_selection();
+                    reader.target = 0;
                     drafts[draft].input(kind, &ui_window::input(e));
                     app.dirty = true;
                 }
@@ -236,6 +260,21 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 app.dirty = true;
             }
             if e.kind == 0x300 {
+                mods := e.y.to_bits();
+                if e.code == 43 && (mods & 0xfc0) == 0 && !app.pending && !drafts[draft].composing() {
+                    reader.cycle(&app.transcript, (mods & 3) != 0);
+                    app.dirty = true;
+                    continue;
+                }
+                if reader.target != 0 && (e.code == 40 || e.code == 41) {
+                    if e.code == 41 { reader.target = 0; }
+                    else if (mods & 0xfc3) == 0 && !drafts[draft].composing() && reader.visible() {
+                        block := reader.target;
+                        editing = activate(block, &mut reader, app, &mut cell, &mut viewer);
+                    }
+                    app.dirty = true;
+                    continue;
+                }
                 if e.code == 41 && !app.pending {
                     if drafts[draft].composing() { drafts[draft].cancel(); } else { reading = false; }
                 }
@@ -244,23 +283,28 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 }
                 if e.code == 6 && (e.y.to_bits() & 0xc0) != 0 && !drafts[draft].composing() && reader.copy(&app.transcript) { continue; }
                 if e.code == 62 || e.code == 76 || e.code == 79 || e.code == 80 || (e.code >= 4 && e.code <= 56) { reader.clear_selection(); }
-                drafts[draft].key(app, e.code, e.y.to_bits());
-                if (e.code == 82 && !drafts[draft].multiline()) || e.code == 75 { reader.step = if e.code == 82 { -1 } else { -8 }; }
-                if (e.code == 81 && !drafts[draft].multiline()) || e.code == 78 { reader.step = if e.code == 81 { 1 } else { 8 }; }
+                if reader.target != 0 && e.code != 55 {
+                    if e.code == 6 && (mods & 0xc0) != 0 && reader.visible() {
+                        i := app.transcript.locate(reader.target);
+                        if i < app.transcript.len() {
+                            m := app.transcript.view(i);
+                            if m.block_id == reader.target && (m.detail.len() == 0 || m.expanded) {
+                                ui_window::copy(m.text.bytes());
+                            }
+                        }
+                    }
+                } else { drafts[draft].key(app, e.code, mods); }
+                if (e.code == 82 && (reader.target != 0 || !drafts[draft].multiline())) || e.code == 75 { reader.step = if e.code == 82 { -1 } else { -8 }; }
+                if (e.code == 81 && (reader.target != 0 || !drafts[draft].multiline())) || e.code == 78 { reader.step = if e.code == 81 { 1 } else { 8 }; }
                 if e.code == 77 { reader = ui_reading::new(); }
                 app.dirty = true;
             }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
                 reader.clear_selection();
+                reader.target = 0;
                 block := reader.heading(e.x.i64(), e.y.i64(), w.width);
                 if block != 0 && !drafts[draft].composing() {
-                    if app.transcript.toggle(block) {
-                        reader.focus(block);
-                    } else if let Some(m) = app.transcript.get(app.transcript.locate(block)) {
-                        if m.block_id == block && m.language == "html" {
-                            app.error = viewer.open(m.text.bytes()).to_string();
-                        } else { editing = cell.edit(app, block); }
-                    }
+                    editing = activate(block, &mut reader, app, &mut cell, &mut viewer);
                 }
                 else if e.x < 112.0 && e.y < 50.0 && !app.pending { reading = false; }
                 else if !reader.select(e.x.i64(), e.y.i64(), w.width, true) { drafts[draft].click(app, e.x.i64(), e.y.i64(), w.scale); }

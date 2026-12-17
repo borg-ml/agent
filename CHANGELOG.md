@@ -7,6 +7,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- Navigate graphical tool and artifact headings with Tab or Shift+Tab. Enter opens, Ctrl+C copies source or expanded details, and Esc returns to the draft.
+
 - `borg ui` now uses an optional second outline font for missing characters, including Japanese with Noto Sans CJK. Set `BORG_UI_FALLBACK` to override it.
 
 - Show bursts of arriving text sooner in `borg ui`, backing off after 200 ms of quiet.

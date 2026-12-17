@@ -60,7 +60,7 @@ impl Composer {
     pub fn cancel(&mut self) { self.editor.cancel(); }
     pub fn composing(&self) -> bool { self.editor.marked().len() > 0 }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser) -> i64 {
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool) -> i64 {
         if self.sent && !app.pending {
             if app.error.len() == 0 { self.editor = ui_edit::multiline(); }
             self.sent = false;
@@ -110,7 +110,7 @@ impl Composer {
             }
             if code { w.code(x, y + 16, width - 80, &display[l.start..l.end].text(), 0xe4e9ef); }
             else { w.label(x, y + 16, width - 80, &display[l.start..l.end].text(), 0xe4e9ef, 15.0, 400.0); }
-            if i == focus && !app.pending { w.fill(rect(x + edge(l, caret, s), y + 2, 1, 17), 0x76dfc2); }
+            if focused && i == focus && !app.pending { w.fill(rect(x + edge(l, caret, s), y + 2, 1, 17), 0x76dfc2); }
         }
         action := if app.pending { "Pending" } else if code { "Review" } else if app.running { "Steer" } else { "Send" };
         w.label(x + width - 58, height - 55, 60, action, 0x76dfc2, 14.0, 550.0);

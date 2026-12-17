@@ -27,6 +27,9 @@ session list or quits. Scroll with Up/Down, Page Up/Down or the wheel;
 End follows new messages. The conversation includes published code and cell results.
 Click a tool heading to expand or collapse its read-only preview, including
 unified diffs for native edits. Tool text is never a runnable cell.
+Tab and Shift+Tab cycle tool, diff, published cell and HTML headings.
+Enter activates the focused heading. Ctrl+C copies the whole source or
+expanded preview. Esc returns focus to the draft.
 Drag to select visible transcript text; Ctrl+C copies the original text
 without headings, images or extra newlines from visual wrapping.
 Enter sends the draft (or steers a running turn); Ctrl+. stops that turn.
