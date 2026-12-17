@@ -4259,6 +4259,7 @@ impl AppController {
             self.upsert_goal_local(tui_render::GOAL_COMPLETE, "", 0, 0);
         } else if objective.len() != 0 {
             self.upsert_goal_local(tui_render::GOAL_ACTIVE, &objective, self.wall_ms(), 0);
+            if let Some(k) = self.latest_goal_index() { self.model.items[k].status_only = false; }
         }
     }
 
@@ -4313,7 +4314,11 @@ impl AppController {
         is_open := (status == "active") || (status == "paused") || (status == "blocked");
         if is_open {
             gst := if status == "paused" { tui_render::GOAL_PAUSED } else if status == "blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
+            missing := self.latest_goal_index().is_none();
             self.upsert_goal_local(gst, &objective, started_ms, if gst == tui_render::GOAL_ACTIVE { 0 } else { ended_ms });
+            if missing {
+                if let Some(k) = self.latest_goal_index() { self.model.items[k].status_only = true; }
+            }
         } else if ((status == "complete") || (status == "cleared")) && self.latest_goal_index().is_some() {
             gst := if status == "cleared" { tui_render::GOAL_CLEARED } else { tui_render::GOAL_COMPLETE };
             self.upsert_goal_local(gst, &objective, started_ms, ended_ms);
@@ -9472,6 +9477,7 @@ impl AppController {
                 // from commits/snapshots while preserving any existing timestamp when absent.
                 mut it := item;
                 it.expanded = self.model.items[i].expanded;
+                it.status_only = self.model.items[i].status_only;
                 if (it.at_ms == 0) && (self.model.items[i].at_ms != 0) {
                     it.at_ms = self.model.items[i].at_ms;
                 }
@@ -9507,6 +9513,7 @@ impl AppController {
                             // OG `upsert_goal`: a new status or objective moves the card to the end of
                             // the transcript, so a completed goal shows crossed out where it finished.
                             to_tail = !same_obj || (it.status != self.model.items[k].status);
+                            it.status_only = !to_tail && self.model.items[k].status_only;
                             is_term := (it.status == tui_render::GOAL_COMPLETE) || (it.status == tui_render::GOAL_CLEARED);
                             if same_obj && (prev_start != 0) {
                                 if is_term && (it.at_ms > prev_start) {
@@ -10514,20 +10521,27 @@ impl AppController {
                 }
             }
         }
-        // Keep an open session goal visible when the goal notice sits above the recent tail window
-        // (or was hydrated by `goal.get` right before `SnapshotApplied` ran `hydrate`).
+        // A goal outside the loaded page supplies the pill, not a new transcript entry.
+        // Keep its original block id so paging back restores it at its actual position.
         if self.latest_goal_index().is_none() {
-            match prior_open_goal {
-                Some(pg) => { self.model.items.push(pg); },
-                None => {
-                    match older_goal {
-                        Some(og) => {
-                            if (og.status != tui_render::GOAL_COMPLETE) && (og.status != tui_render::GOAL_CLEARED) {
-                                self.model.items.push(og);
-                            }
-                        },
-                        None => {}
-                    }
+            mut fallback := older_goal;
+            if let Some(pg) = prior_open_goal {
+                match &fallback {
+                    Some(g) => {
+                        if pg.block_id == g.block_id || (pg.block_id == 0 && pg.text == g.text && pg.status == g.status) {
+                            mut current := pg;
+                            current.block_id = g.block_id;
+                            fallback = Some(current);
+                        }
+                    },
+                    None => { fallback = Some(pg); }
+                }
+            }
+            if let Some(g) = fallback {
+                if (g.status != tui_render::GOAL_COMPLETE) && (g.status != tui_render::GOAL_CLEARED) {
+                    mut status := g;
+                    status.status_only = true;
+                    self.model.items.push(status);
                 }
             }
         }
@@ -10574,7 +10588,12 @@ impl AppController {
         while si > 0 {
             si -= 1;
             cb := &rev_slice[si];
-            if self.model.find_block(cb.block_id).is_some() {
+            if let Some(k) = self.model.find_block(cb.block_id) {
+                if self.model.items[k].status_only {
+                    mut original := self.model.items.remove(k);
+                    original.status_only = false;
+                    prepended.push(original);
+                }
                 continue;
             }
             match AppController::decode_cached_item(&cb.bytes, cb.block_id, cb.created_ms) {

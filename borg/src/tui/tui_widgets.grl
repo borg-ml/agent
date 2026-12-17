@@ -188,6 +188,7 @@ pub struct Item {
     pub has_exit: bool,
     pub expanded: bool,
     pub streaming: bool,
+    pub status_only: bool,
     pub img_w: u32,
     pub img_h: u32,
     pub plan: PlanEntry[],
@@ -215,6 +216,7 @@ impl Item {
             has_exit: false,
             expanded: false,
             streaming: false,
+            status_only: false,
             img_w: 0,
             img_h: 0,
             plan: PlanEntry[],
@@ -1572,7 +1574,7 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
     }
     for i, it in &m.items {
         k := it.kind;
-        if (k == .Checkpoint) || ((k == .Tool) && is_user_message_call(it)) {
+        if it.status_only || (k == .Checkpoint) || ((k == .Tool) && is_user_message_call(it)) {
             continue;
         }
         out.push(build_entry_for_item(m, i, last_call, width));
@@ -1837,7 +1839,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
         if ((k == .Tool) || (k == .Diff)) && !is_user_message_call(it) {
             last_call = i;
         }
-        if (k == .Checkpoint) || ((k == .Tool) && is_user_message_call(it)) {
+        if it.status_only || (k == .Checkpoint) || ((k == .Tool) && is_user_message_call(it)) {
             continue;
         }
         items.push(i);

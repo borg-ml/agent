@@ -2771,7 +2771,7 @@ fn goal_ui_controls(st: &mut Stats) {
     mut app := connected_app(100, 28);
     app.session_id = sid();
     app.model.items.push(tui_widgets::Item::message(.User, 1, "start"));
-    // Silent goal.get hydration populates the pill & card without opening the picker.
+    // A silent goal.get refresh supplies the pill without creating a transcript entry.
     app.run_slash("/goal");
     app.goal_picker_requested = false;
     answer(&mut app, "goal.get", "{\"goal\":{\"objective\":\"ship v2 cleanly\",\"status\":\"active\",\"updated_ms\":1000}}");
@@ -2791,6 +2791,7 @@ fn goal_ui_controls(st: &mut Stats) {
 
     // Left-click on Goal pill immediately toggles paused -> active; second click toggles active -> paused.
     frame(&mut app, 100);
+    check(st, "silent goal refresh adds no transcript entry", app.model.item_of(1).is_none());
     mut gx: u16 = 0;
     mut gy: u16 = 0;
     mut found_pill := false;
@@ -4202,6 +4203,19 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     }
     a.hydrate_cached_blocks(blocks_b);
     check(st, "hydrate recovers older open goal notice parked above the 60-block tail", tui_widgets::status_input(&a.model, &a.state).goal_status.starts_with("▶ active /goal") && (tui_widgets::status_input(&a.model, &a.state).goal_objective == "old spawned subagent goal"));
+    frame(&mut a, 501);
+    mut shown: u64 = 0;
+    for i in a.model.items.len() {
+        if let Some(idx) = a.model.item_of(i) { if a.model.items[idx].kind == .Goal { shown += 1; } }
+    }
+    check(st, "a paged-out goal stays in the status bar, not the newest transcript page", shown == 0);
+    a.load_all_older_history();
+    frame(&mut a, 502);
+    shown = 0;
+    for i in a.model.items.len() {
+        if let Some(idx) = a.model.item_of(i) { if a.model.items[idx].kind == .Goal { shown += 1; } }
+    }
+    check(st, "paging back shows the goal once at its original position", (shown == 1) && (a.model.items[0].kind == .Goal));
     a.model.items.clear();
     mut blocks_c := tui_app::CachedBlock[];
     blocks_c.push(tui_app::CachedBlock { block_id: 1, bytes: goal_bytes.copy(), created_ms: 1000 });

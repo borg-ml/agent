@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Refreshing a long terminal session keeps the goal in the status bar without repeating the objective at the bottom of the conversation. Scroll back to see the original goal.
+
 - Code Mode can publish Python, JavaScript, TypeScript and HTML source with `borg.show_code` and `borg.show_html`. Both clients can read it after a restart. Publishing or resuming does not execute it.
 - `borg resume` and `--session` no longer put first-run sign-in in front of saved conversations.
 
