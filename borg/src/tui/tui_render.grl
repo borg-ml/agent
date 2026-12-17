@@ -21,6 +21,8 @@ pub const TOOL_SUCCEEDED: u16 = 2;
 pub const TOOL_FAILED: u16 = 3;
 pub const TOOL_CANCELLED: u16 = 4;
 pub const TOOL_BACKGROUND: u16 = 5;
+// A waiting action moved to the background by an interrupt/steer: parked, not working.
+pub const TOOL_INACTIVE: u16 = 6;
 
 // Plan item status, the `PlanItemStatus` values of borg_proto.
 pub const PLAN_PENDING: u8 = 0;
@@ -213,6 +215,10 @@ pub struct ToolRunRange {
     pub viewport_h: u64,
     pub expanded: bool,
     pub running: bool,
+    // Some action in the run failed. The header shows `!` only while the run's header row is
+    // inside the visible transcript window (applied at draw time by tui_widgets); stored lines
+    // keep the normal glyph so the exclamation never sticks once the run scrolls out of view.
+    pub failed: bool,
     pub tools: RowRange[],
     pub groups: ActionGroupRange[]
 }
@@ -1263,6 +1269,9 @@ fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
     if t.status == TOOL_BACKGROUND {
         return "↗";
     }
+    if t.status == TOOL_INACTIVE {
+        return "○";
+    }
     if tool_waiting(t) {
         return "◔";
     }
@@ -1304,6 +1313,9 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     } else if t.status == TOOL_BACKGROUND {
         glyph_style = tui_term::fg(tui_term::USER_LABEL_BLUE);
         name_style = sty(tui_term::USER_LABEL_BLUE, tui_term::ATTR_BOLD);
+    } else if t.status == TOOL_INACTIVE {
+        glyph_style = tui_term::fg(tui_term::DARK_GRAY);
+        name_style = sty(tui_term::GRAY, 0);
     } else if tool_waiting(t) {
         glyph_style = tui_term::fg(tui_term::SUBAGENT_WAITING);
         name_style = sty(tui_term::SUBAGENT_WAITING, tui_term::ATTR_BOLD);
@@ -1322,7 +1334,7 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     mut g := tool_glyph(t).copy();
     g.push(b' ');
     spans.push(span(&g, glyph_style));
-    complete := !tool_running(t) && (t.status != TOOL_BACKGROUND);
+    complete := !tool_running(t) && (t.status != TOOL_BACKGROUND) && (t.status != TOOL_INACTIVE);
     shown_name := tool_lifecycle_label(&t.name, complete);
     is_wait := tool_waiting(t);
     is_fg_run := tool_running(t) && !is_wait;
@@ -1330,6 +1342,8 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
         " · User interrupted"
     } else if t.status == TOOL_BACKGROUND {
         " · Running in background"
+    } else if t.status == TOOL_INACTIVE {
+        " · inactive"
     } else if is_wait {
         " · Waiting"
     } else if is_fg_run {
@@ -1364,6 +1378,8 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
         spans.push(span(suffix, tui_term::fg(tui_term::RED)));
     } else if t.status == TOOL_BACKGROUND {
         spans.push(span(suffix, tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
+    } else if t.status == TOOL_INACTIVE {
+        spans.push(span(suffix, tui_term::fg(tui_term::DARK_GRAY)));
     } else if is_wait {
         spans.push(span(suffix, tui_term::fg(tui_term::SUBAGENT_WAITING)));
     } else if is_fg_run {
@@ -1786,6 +1802,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     mut fg_working := false;
     mut fg_waiting := false;
     mut bg_count: u64 = 0;
+    mut inactive_count: u64 = 0;
     mut failed := false;
     mut started: u64 = 0;
     mut ended: u64 = 0;
@@ -1820,12 +1837,17 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
                 fg_working = true;
             } else if t.status == TOOL_BACKGROUND {
                 bg_count += 1;
+            } else if t.status == TOOL_INACTIVE {
+                inactive_count += 1;
             }
             if t.status == TOOL_FAILED {
                 failed = true;
             }
             if (t.started_ms != 0) && ((started == 0) || (t.started_ms < started)) {
                 started = t.started_ms;
+            }
+            if t.status == TOOL_INACTIVE {
+                continue;
             }
             mut end := t.ended_ms;
             if end == 0 {
@@ -1977,10 +1999,16 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
         tui_term::push_dec(&mut state_tag, bg_count);
         state_tag.append(" in background");
         state_style = tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT);
-    } else if failed {
-        glyph = "! ";
-        glyph_style = tui_term::fg(tui_term::RED);
+    } else if inactive_count > 0 {
+        glyph = "○ ";
+        glyph_style = tui_term::fg(tui_term::DARK_GRAY);
+        state_tag.append(" · ");
+        tui_term::push_dec(&mut state_tag, inactive_count);
+        state_tag.append(" inactive");
+        state_style = tui_term::fg(tui_term::DARK_GRAY);
     }
+    // A failed action does not bake an exclamation into the stored header: tui_widgets swaps the
+    // glyph to `!` only while the header is inside the visible scroll window.
     mut bg_extra := u8[];
     if running && (bg_count > 0) {
         bg_extra.append(" · ");
@@ -2081,7 +2109,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             }
         }
     }
-    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row, content_start, content_end, total_rows: total, offset, viewport_h: viewport, expanded, running, tools: visible_tools, groups: visible_groups });
+    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row, content_start, content_end, total_rows: total, offset, viewport_h: viewport, expanded, running, failed, tools: visible_tools, groups: visible_groups });
 }
 
 // ---- cards ----
@@ -2652,6 +2680,7 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
             viewport_h: r.viewport_h,
             expanded: r.expanded,
             running: r.running,
+            failed: r.failed,
             tools,
             groups
         });

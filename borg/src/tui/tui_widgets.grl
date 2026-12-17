@@ -555,6 +555,7 @@ pub struct Model {
     pub dictation_setup: tui_state::DictationSetup,
     pub export_modal: tui_export::ExportModalState,
     pub cwd: u8[],
+    pub peer_label: u8[],
     pub home: u8[],
     pub now_ms: u64,
     // Wall clock (unix ms) for transcript timers and running elapsed labels.
@@ -679,6 +680,7 @@ impl Model {
             dictation_setup: tui_state::DictationSetup::new(true, false, "", .Unicode),
             export_modal: tui_export::ExportModalState::new(),
             cwd: u8[],
+            peer_label: u8[],
             home: u8[],
             now_ms: 0,
             wall_ms: 0,
@@ -1284,6 +1286,14 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         if detail.starts_with("[background] ") {
             detail = detail[13..detail.len()].copy();
         } else if detail == "[background]" {
+            detail = u8[];
+        }
+    }
+    if (status == tui_render::TOOL_RUNNING) && it.text.starts_with("[inactive]") {
+        status = tui_render::TOOL_INACTIVE;
+        if detail.starts_with("[inactive] ") {
+            detail = detail[11..detail.len()].copy();
+        } else if detail == "[inactive]" {
             detail = u8[];
         }
     }
@@ -2041,6 +2051,28 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
 }
 
 // Whether transcript row `row` is the header of something running (it pulses).
+// A run header whose run contains a failed action, drawn while it is inside the visible window.
+fn failed_header(m: &Model, row: u64) -> bool {
+    for rr in &m.rendered.runs {
+        if (rr.header_row == row) && rr.failed {
+            return true;
+        }
+    }
+    false
+}
+
+// Swaps a run header's leading status glyph to a red `!` in the drawn copy of the line.
+fn mark_failed_header(line: &mut tui_markdown::StyledLine) {
+    for k in line.spans.len() {
+        t := &line.spans[k].text;
+        if (t == "✓ ") || (t == "◇ ") || (t == "◔ ") || (t == "↗ ") || (t == "○ ") || (t == "! ") {
+            line.spans[k].text = "! ".bytes().copy();
+            line.spans[k].style = tui_term::fg(tui_term::RED);
+            return;
+        }
+    }
+}
+
 fn running_header(m: &Model, row: u64) -> bool {
     for rr in &m.running_rows {
         if rr.* == row {
@@ -2533,7 +2565,11 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
     for r in r0..content_end {
         row := first + r;
         y := lay.transcript_y + r.u16();
-        if pulse && running_header(m, row) {
+        if failed_header(m, row) {
+            mut l := copy_line(&m.rendered.lines[row]);
+            mark_failed_header(&mut l);
+            draw_line_clip(grid, lay.x0, y, lay.w, lay.text_w, &l);
+        } else if pulse && running_header(m, row) {
             mut l := copy_line(&m.rendered.lines[row]);
             tui_render::replace_activity_glyph(&mut l, spin);
             tui_render::apply_running_pulse(&mut l, m.now_ms);
@@ -2930,6 +2966,11 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     i.billing_label = billing_for_active(m, &i.model);
     i.watches_count = m.watches_count;
     i.shells_count = m.shells_count;
+    if m.peer_label.len() != 0 {
+        label := m.peer_label.to_text_lossy();
+        model := i.model.to_text_lossy();
+        i.model = f"@{label} · {model}".bytes().copy();
+    }
     i.cwd = m.cwd.copy();
     i.home = m.home.copy();
     i.git = match &m.git { Some(g) => Some(g.dup()), None => None };
@@ -4653,25 +4694,30 @@ pub fn image_cells(w: u32, h: u32, max_cols: u32, max_rows: u32) -> CellsFit {
 }
 
 // The graphics protocol to use: `requested` (kitty|iterm2|sixel|halfblock) or detected from
-// TERM / TERM_PROGRAM; half-block when nothing better is known.
+// TERM / TERM_PROGRAM (and an optional DA1 reply); half-block when nothing better is known.
 pub fn detect_image_protocol(requested: &[u8], term: &[u8], term_program: &[u8]) -> ffi_media::BorgImgProtocol {
+    detect_image_protocol_with_da1(requested, term, term_program, u8[])
+}
+
+pub fn detect_image_protocol_with_da1(requested: &[u8], term: &[u8], term_program: &[u8], da1: &[u8]) -> ffi_media::BorgImgProtocol {
     mut req := requested.copy();
     req.push(0);
     mut t := term.copy();
     t.push(0);
     mut tp := term_program.copy();
     tp.push(0);
-    protocol_of(detect_raw(&req, &t, &tp))
+    protocol_of(detect_raw(&req, &t, &tp, da1))
 }
 
-// Each argument is NUL-terminated; a lone NUL is absent.
-fn detect_raw(req: &[u8], t: &[u8], tp: &[u8]) -> i32 {
+// Each string argument is NUL-terminated; a lone NUL is absent.
+fn detect_raw(req: &[u8], t: &[u8], tp: &[u8], da1: &[u8]) -> i32 {
     mut p: i32 = 0;
     unsafe {
         a := if req.len() > 1 { req.cptr() } else { CPtr::null() };
         b := if t.len() > 1 { t.cptr() } else { CPtr::null() };
         c := if tp.len() > 1 { tp.cptr() } else { CPtr::null() };
-        p = ffi_media::borg_img_detect(a, b, c, CPtr::null(), 0).i32();
+        d := if da1.len() != 0 { da1.cptr() } else { CPtr::null() };
+        p = ffi_media::borg_img_detect(a, b, c, d, da1.len()).i32();
     }
     p
 }
@@ -4703,6 +4749,52 @@ pub fn render_image_px(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, ro
         return (u8[], CellsFit { cols: 0, rows: 0 });
     }
     (ffi_media::take_buf(&mut buf), CellsFit { cols: oc.val, rows: orow.val })
+}
+
+// Renders the visible vertical slice `[skip_rows .. skip_rows + vis_rows)` of a fitted Sixel
+// tile so partially scrolled images clip cleanly instead of vanishing.
+pub fn render_sixel_crop_px(data: &[u8], cols: u32, full_rows: u32, skip_rows: u32, vis_rows: u32, cell_w: u32, cell_h: u32) -> (u8[], CellsFit) {
+    empty := CellsFit { cols: 0, rows: 0 };
+    if (data.len() == 0) || (vis_rows == 0) {
+        return (u8[], empty);
+    }
+    cw := cell_w.max(1);
+    ch := cell_h.max(1);
+    mut src := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
+    mut fitted := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
+    mut oc := ffi_media::U32Out { val: 0 };
+    mut orow := ffi_media::U32Out { val: 0 };
+    mut buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_img_decode(data, &mut src);
+        if rc != ffi_media::BORG_OK {
+            return (u8[], empty);
+        }
+        rc = ffi_media::borg_img_fit(src, cols.max(1), full_rows.max(1), cw, ch, .Lanczos3, &mut fitted, &mut oc, &mut orow);
+        ffi_media::borg_img_free(&mut src);
+        if rc != ffi_media::BORG_OK {
+            return (u8[], empty);
+        }
+        fw := fitted.width.u64();
+        fh := fitted.height.u64();
+        sy := skip_rows.u64() * ch.u64();
+        if sy >= fh {
+            ffi_media::borg_img_free(&mut fitted);
+            return (u8[], CellsFit { cols: oc.val, rows: orow.val });
+        }
+        sh := (vis_rows.u64() * ch.u64()).min(fh - sy).max(1);
+        stride := fw * 4;
+        all := fitted.rgba.to_vec<u8>(fh * stride);
+        ffi_media::borg_img_free(&mut fitted);
+        mut slice := all[(sy * stride)..((sy + sh) * stride)].copy();
+        sub_img := ffi_media::BorgImg { width: fw.u32(), height: sh.u32(), rgba: slice.cptr_mut() };
+        rc = ffi_media::borg_img_encode_sixel(sub_img, 256, 1310740, &mut buf);
+        if rc != ffi_media::BORG_OK {
+            return (u8[], empty);
+        }
+        return (ffi_media::take_buf(&mut buf), CellsFit { cols: oc.val, rows: orow.val });
+    }
 }
 
 pub fn image_escape(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32) -> u8[] {

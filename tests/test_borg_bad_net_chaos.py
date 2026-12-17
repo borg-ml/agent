@@ -17,16 +17,23 @@ loopback TCP ChaosProxy that injects:
 
 import base64
 import ctypes
+import fcntl
 import hashlib
 import heapq
 import json
 import os
+import pty
 import random
+import re
 import select
 import socket
+import sqlite3
 import ssl
 import struct
+import subprocess
 import sys
+import termios
+from pathlib import Path
 import threading
 import time
 import unittest
@@ -324,6 +331,94 @@ class BadInternetChaosTest(LiveCase):
         px = ChaosProxy("127.0.0.1", upstream_port, **kwargs)
         self.proxies.append(px)
         return px
+
+    def test_paired_session_shared_by_two_windows(self):
+        mock = self.start_mock()
+
+        def machine(name):
+            root = self.root / name
+            for sub in ('rt', 'cfg', 'data'):
+                (root / sub).mkdir(parents=True)
+            env = dict(self.env, XDG_RUNTIME_DIR=str(root / 'rt'), XDG_CONFIG_HOME=str(root / 'cfg'),
+                       XDG_DATA_HOME=str(root / 'data'), TERM='xterm-256color')
+            self.spawn(name, [str(BIN_DIR / 'borgd'), '--listen', '127.0.0.1:0', '--ephemeral-tls',
+                              '--provider', 'claude', '--model', 'mock-model', '--provider-base', mock,
+                              '--workspace', str(self.root / 'ws')], env=env)
+            self.wait_log(name, 'listening on')
+            return env
+
+        def daemon(env, command):
+            sock = Path(env['XDG_RUNTIME_DIR']) / 'borg' / 'borgd.sock'
+            return json.loads(subprocess.check_output([BIN_DIR / 'borgd', command, '--socket', sock, '--json'],
+                                                      env=env, timeout=10))
+
+        def window(env, *args):
+            fd, slave = pty.openpty()
+            self.addCleanup(os.close, fd)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 35, 128, 0, 0))
+            proc = subprocess.Popen([BIN_DIR / 'borg', *args], env=env, cwd=self.root / 'ws',
+                                    stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            os.close(slave)
+            self.procs.append((proc, open(os.devnull, 'rb')))
+            return fd
+
+        def expect(fd, text):
+            data = bytearray()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if select.select([fd], [], [], 0.1)[0]:
+                    try:
+                        data.extend(os.read(fd, 65536))
+                    except OSError:
+                        break
+                    if text in data:
+                        return
+            plain = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', data).decode(errors='replace')
+            self.fail(f'missing {text!r}: {plain[-1800:]}')
+
+        def completed(env, count):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if daemon(env, 'status')['turns_completed'] == count:
+                    return
+                time.sleep(0.05)
+            self.assertEqual(daemon(env, 'status')['turns_completed'], count)
+
+        pc, laptop = machine('pc'), machine('laptop')
+        for host, guest, label in [(pc, laptop, 'Desktop'), (laptop, pc, 'Notebook')]:
+            uri = daemon(host, 'pair')['uri']
+            result = subprocess.run([BIN_DIR / 'borg', 'connect', uri, '--name', label], env=guest,
+                                    capture_output=True, timeout=22)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # Interrupt the primary path while both windows are open. The second
+            # endpoint is also loopback: exercise route selection without a VPN.
+            proxy = self.make_proxy(daemon(host, 'status')['direct_port'])
+            registry = Path(guest['XDG_DATA_HOME']) / 'borg/v2/borgd/peers.db'
+            with sqlite3.connect(registry) as db:
+                db.execute('UPDATE peers SET tailscale_addr=direct_addr, direct_addr=?',
+                           (f'127.0.0.1:{proxy.port}',))
+            owner = window(host, 'originalprompt')
+            expect(owner, b'deterministic.')
+            viewer = window(guest)
+            expect(viewer, b'ready')
+            os.write(viewer, b'\x12')
+            expect(viewer, label.encode())
+            os.write(viewer, b'\r')
+            expect(viewer, b'originalprompt')
+            os.write(viewer, b'originalprompt\r')
+            expect(viewer, b'deterministic.')
+            os.write(viewer, b'guestprompt\r')
+            expect(owner, b'guestprompt')
+            completed(host, 2)
+            self.assertGreater(proxy.bytes_s2c, 0)
+            proxy.set_blackout(True)
+            os.write(owner, b'ownerreply\r')
+            expect(viewer, b'ownerreply')
+            completed(host, 3)
+            os.write(viewer, b'afterreconnect\r')
+            expect(owner, b'afterreconnect')
+            completed(host, 4)
+            self.assertEqual(daemon(host, 'status')['sessions'], 1)
 
     def _start_relay_and_borgd(self):
         mock = self.start_mock()

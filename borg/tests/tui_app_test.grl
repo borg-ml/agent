@@ -942,8 +942,14 @@ fn keys_and_slash(st: &mut Stats) {
     check(st, "no command sent by newline keys", app.outbox.len() == 0);
 
     // Enter without a session: CreateSession first, the prompt goes out on its ack.
+    before := unsafe { ffi_sys::borg_wall_ms() };
     type_str(&mut app, "\r");
     check(st, "first prompt creates a session", (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::CreateSession.u8().u32()));
+    // The daemon adopts the command ID as the durable session ID.
+    mut epoch_ms := 0u64;
+    for i in 0..6 { epoch_ms = (epoch_ms << 8) | app.outbox[0].cmd_id[i].u64(); }
+    after := unsafe { ffi_sys::borg_wall_ms() };
+    check(st, "session UUIDv7 uses Unix milliseconds, not frame time", (before.u64() <= epoch_ms) && (epoch_ms <= after.u64()));
     check(st, "composer cleared on submit", app.state.composer.is_empty());
     type_str(&mut app, "second\r");
     check(st, "a second Enter cannot replace the pending first prompt", (app.state.composer.text == "second") && (app.outbox.len() == 1) && (app.pending_prompt == "a\nb\nc\nd"));
@@ -2242,6 +2248,10 @@ fn export_flow(st: &mut Stats) {
 }
 
 fn cli(st: &mut Stats) {
+    pick := tui_app::parse_cli(&args(&["--peer", "0123456789abcdef0123456789abcdef", "resume", "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b"]));
+    check(st, "resume keeps host and session paired", (pick.peer == "0123456789abcdef0123456789abcdef") && (pick.session == "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b"));
+    check(st, "peer command cannot stop local borgd", tui_app::parse_cli(&args(&["--peer", "0123456789abcdef0123456789abcdef", "down"])).command == .Error);
+    check(st, "peer cannot reuse local cache", tui_app::parse_cli(&args(&["--peer", "0123456789abcdef0123456789abcdef", "--db", "client.db"])).command == .Error);
     c0 := tui_app::parse_cli(&args(&[]));
     check(st, "bare borg opens the TUI", (c0.command == .Tui) && (c0.prompt.len() == 0));
     c1 := tui_app::parse_cli(&args(&["fix", "the", "build"]));
@@ -2351,6 +2361,16 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     spin := tui_chrome::spinner_frame_glyph(app.state.pulse.frame);
     check(st, "live reasoning shows braille spinner", row(&app, r_th).find(spin.bytes()).is_some() && row(&app, r_th).find("◇").is_none());
     check(st, "backgrounded tool shows braille spinner and label", row(&app, r_bg).find(spin.bytes()).is_some() && row(&app, r_bg).find("Running in background").is_some() && row(&app, r_bg).find("[background]").is_none());
+    mut in_app := connected_app(100, 48);
+    in_app.session_id = sid();
+    mut inact := tui_widgets::Item::tool(43, "runtime_exec", "[inactive] Waiting for build…", tui_render::TOOL_RUNNING);
+    inact.at_ms = 1700000000000;
+    in_app.model.items.push(inact);
+    in_app.state.pulse.frame = 2;
+    in_app.set_turn(1, tui_widgets::TURN_RUNNING);
+    frame(&mut in_app, 2100);
+    r_in := find_row(&in_app, " · inactive") ?? 9999;
+    check(st, "backgrounded waiting tool renders inactive without spinner", r_in < 9999 && row(&in_app, r_in).find("○").is_some() && row(&in_app, r_in).find("Waiting for build…").is_some() && row(&in_app, r_in).find(spin.bytes()).is_none() && row(&in_app, r_in).find("Running in background").is_none() && row(&in_app, r_in).find("[inactive]").is_none());
 
     // Running foreground tool: right-click opens Action menu with "Send to background" first,
     // accepting invokes `shells.background` with its block_id, and `/background` targets the active action.
@@ -2573,7 +2593,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     png1 := u8[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,254,146,239,0,0,0,0,73,69,78,68,174,66,96,130];
     kapp.state.viewport.follow_tail = false;
     bid := u8[7; 32];
-    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png1 });
+    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png1.copy() });
     mut kim := tui_widgets::Item::new(.Image, 50);
     kim.img_w = 800;
     kim.img_h = 800;
@@ -2590,6 +2610,33 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     out2 := frame(&mut kapp, 3010);
     check(st, "opening an overlay clears Kitty graphics and suppresses redrawing over modal",
         !kapp.kitty_drawn && out2.find("\x1b_Ga=d,d=a,q=2\x1b\\").is_some());
+
+    // DA1 attribute 4 upgrades a half-block fallback (e.g. foot with TERM=xterm-256color) to Sixel,
+    // skips redundant Sixel re-emits when unrelated cells change, and clears on overlay.
+    mut sapp := tui_app::AppController::new(80, 14);
+    sapp.state.viewport.follow_tail = false;
+    sapp.img_probe_pending = true;
+    sapp.feed_input("\x1b[?62;4;22;28;52c");
+    check(st, "DA1 reply with attribute 4 switches fallback to Sixel",
+        !sapp.img_probe_pending && (sapp.img_proto == .Sixel));
+    sapp.blob_cache.push(tui_app::BlobEntry { blob_id: u8[7; 32], data: png1 });
+    mut sim := tui_widgets::Item::new(.Image, 50);
+    sim.img_w = 800;
+    sim.img_h = 800;
+    sim.ref_id = u8[7; 32];
+    sim.text = "tall.png".bytes().copy();
+    sapp.model.items.push(sim);
+    sout1 := frame(&mut sapp, 3020);
+    check(st, "Sixel emits DCS q payload even when vertically clipped",
+        sout1.find("\x1bP0;1;0q").is_some());
+    sapp.state.dirty.mark(tui_state::DIRTY_STATUS);
+    sout_idle := frame(&mut sapp, 3030);
+    check(st, "unrelated status repaint does not re-emit Sixel payload",
+        sout_idle.find("\x1bP0;1;0q").is_none());
+    sapp.open_palette();
+    sout2 := frame(&mut sapp, 3040);
+    check(st, "opening an overlay suppresses Sixel over modal",
+        sout2.find("\x1bP0;1;0q").is_none());
 }
 
 // Model menu exposes OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode, and Mistral Vibe

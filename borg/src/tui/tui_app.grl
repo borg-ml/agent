@@ -2,6 +2,7 @@ module tui_app;
 use process;
 use fs;
 use borg_paths;
+use rt_peers;
 use json;
 use tui_term;
 use tui_state;
@@ -1854,6 +1855,8 @@ pub struct ImgRenderEntry {
     pub proto: ffi_media::BorgImgProtocol,
     pub cols: u16,
     pub full_rows: u16,
+    pub skip_rows: u16,
+    pub vis_rows: u16,
     pub cell_w: u32,
     pub cell_h: u32,
     kitty_id: u32,
@@ -2145,6 +2148,7 @@ pub struct AppController {
     redo_stack: u8[][],
     // Image blob requests, in-flight downloads, and decoded-ready raw blob cache.
     pub img_proto: ffi_media::BorgImgProtocol,
+    pub img_probe_pending: bool,
     pending_blobs: PendingBlob[],
     pub blob_rx: BlobRx[],
     pub blob_cache: BlobEntry[],
@@ -2153,6 +2157,9 @@ pub struct AppController {
     pub clipboard: u8[],
     pub tmux: bool,
     pub quit: bool,
+    pub next_host: u8[],
+    peer_id: u8[],
+    pub hosts: rt_peers::HostLabel[],
     pub redraws: u64,
     pub last_ctrl_c_ms: u64,
     notice_until_ms: u64,
@@ -2220,6 +2227,7 @@ pub struct AppController {
     last_kitty_key: u64,
     // Cached rendered image escapes / Kitty image IDs (bounded to 16 entries).
     pub img_cache: ImgRenderEntry[],
+    prev_img_rects: tui_term::Rect[],
     image_hits: ImageHit[],
     pressed_image: u8[],
     pending_image: u8[],
@@ -2296,6 +2304,7 @@ impl AppController {
             pending_uploads: PendingUploadPrompt[],
             redo_stack: u8[][],
             img_proto: .Halfblock,
+            img_probe_pending: false,
             pending_blobs: PendingBlob[],
             blob_rx: BlobRx[],
             blob_cache: BlobEntry[],
@@ -2303,6 +2312,9 @@ impl AppController {
             clipboard: u8[],
             tmux: false,
             quit: false,
+            next_host: u8[],
+            peer_id: u8[],
+            hosts: rt_peers::HostLabel[],
             redraws: 0,
             last_ctrl_c_ms: 0,
             notice_until_ms: 0,
@@ -2346,6 +2358,7 @@ impl AppController {
             kitty_drawn: false,
             last_kitty_key: 0,
             img_cache: ImgRenderEntry[],
+            prev_img_rects: tui_term::Rect[],
             image_hits: ImageHit[],
             pressed_image: u8[],
             pending_image: u8[],
@@ -2453,7 +2466,7 @@ impl AppController {
         self.redo_stack.clear();
         if self.session_id.len() != 16 {
             // First prompt of a new session: create it, send the prompt on its ack.
-            id := new_cmd_id(self.now_ms.max(1));
+            id := new_cmd_id(self.wall_ms().max(1));
             self.pending_prompt = text.copy();
             self.pending_create = id.copy();
             cwd := self.model.cwd.copy();
@@ -2464,7 +2477,7 @@ impl AppController {
             return;
         }
         if (text.len() > 60000) && (self.client != 0) {
-            mid := new_cmd_id(self.now_ms.max(1));
+            mid := new_cmd_id(self.wall_ms().max(1));
             delivery := if self.turn_active() && !queue { "steer" } else { "queue" };
             params := json::to_text(&json::Value::Object(json::Member[
                 jm("session_id", js(&format_uuid(&self.session_id))),
@@ -2479,7 +2492,7 @@ impl AppController {
                 return;
             }
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         if self.turn_active() && !queue {
             r := encode_steer_turn(&id, &self.session_id, self.turn_id, text);
             self.push_cmd(.SteerTurn, id, r);
@@ -2513,9 +2526,9 @@ impl AppController {
             lbl := tui_select::image_chip_label(img.number.u64());
             labels.push(lbl.copy());
             sha := sha256_bytes(&img.data);
-            tid := new_cmd_id(self.now_ms.max(1));
+            tid := new_cmd_id(self.wall_ms().max(1));
             mime := detect_image_mime(&img.data);
-            sid := new_cmd_id(self.now_ms.max(1));
+            sid := new_cmd_id(self.wall_ms().max(1));
             sr := encode_start_blob_upload(&sid, &tid, img.data.len(), &sha, mime.bytes(), &lbl);
             if !self.push_cmd(.StartBlobUpload, sid, sr) {
                 continue;
@@ -2523,12 +2536,12 @@ impl AppController {
             mut off: u64 = 0;
             while off < img.data.len() {
                 end := (off + 3500).min(img.data.len());
-                cid := new_cmd_id(self.now_ms.max(1));
+                cid := new_cmd_id(self.wall_ms().max(1));
                 cr := encode_blob_chunk_cmd(&cid, &tid, off, img.data[off..end]);
                 self.push_cmd(.BlobChunkCmd, cid, cr);
                 off = end;
             }
-            fid := new_cmd_id(self.now_ms.max(1));
+            fid := new_cmd_id(self.wall_ms().max(1));
             fr := encode_finish_blob_upload(&fid, &tid);
             if self.push_cmd(.FinishBlobUpload, fid.copy(), fr) {
                 self.cache_blob(&sha, &img.data);
@@ -2569,7 +2582,7 @@ impl AppController {
         if self.session_id.len() != 16 {
             waiting_session = true;
             if self.pending_create.len() == 0 {
-                id := new_cmd_id(self.now_ms.max(1));
+                id := new_cmd_id(self.wall_ms().max(1));
                 self.pending_create = id.copy();
                 cwd := self.model.cwd.copy();
                 r := encode_create_session(&id, &cwd, "", "");
@@ -2604,7 +2617,7 @@ impl AppController {
                     for bid in &p.blob_ids {
                         hex_blobs.push(js(&net_tunnel::hex(bid)));
                     }
-                    mid := new_cmd_id(self.now_ms.max(1));
+                    mid := new_cmd_id(self.wall_ms().max(1));
                     params := json::to_text(&json::Value::Object(json::Member[
                         jm("session_id", js(&format_uuid(&target_sid))),
                         jm("message_id", js(&format_uuid(&mid))),
@@ -2617,7 +2630,7 @@ impl AppController {
                     }
                 }
                 if !dispatched {
-                    id := new_cmd_id(self.now_ms.max(1));
+                    id := new_cmd_id(self.wall_ms().max(1));
                     r := encode_send_prompt_attachments(&id, &target_sid, &p.text, &p.blob_ids);
                     self.push_cmd(.SendPrompt, id, r);
                 }
@@ -2642,7 +2655,7 @@ impl AppController {
         if !self.turn_active() {
             self.pending_uploads.clear();
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         t: u64? = if self.turn_id != 0 { Some(self.turn_id) } else { None };
         r := encode_cancel_turn(&id, &self.session_id, t);
         if self.push_cmd(.CancelTurn, id, r) {
@@ -2660,7 +2673,7 @@ impl AppController {
         approval_id := a.approval_id.copy();
         token := a.token.copy();
         self.model.approval = None;
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_approve_action(&id, &session, &approval_id, decision, &token);
         self.push_cmd(.ApproveAction, id, r);
         self.close_overlay_tag(1);
@@ -2680,7 +2693,7 @@ impl AppController {
         if !self.require_session() {
             return;
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_undo_to(&id, &self.session_id, cp);
         if self.push_cmd(.UndoTo, id, r) {
             self.redo_stack.push(cp.copy());
@@ -2696,7 +2709,7 @@ impl AppController {
             self.notice("Nothing to redo", false);
             return;
         };
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_redo_to(&id, &self.session_id, &cp);
         if self.push_cmd(.RedoTo, id, r) {
             self.notice("restoring the undone turn", false);
@@ -2762,7 +2775,7 @@ impl AppController {
             Some(at) => (spec[0..at].copy(), spec[at + 1..spec.len()].copy()),
             None => (spec.copy(), u8[])
         };
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := if provider.len() != 0 {
             encode_configure_session(&id, &self.session_id, provider, &model, &effort)
         } else {
@@ -2874,6 +2887,7 @@ impl AppController {
         }
         self.save_draft_now();
         self.reset_composer_for_switch();
+        self.pending_resume_latest = false;
         self.session_id = session.copy();
         self.root_session_id = session.copy();
         self.director_session_id = session.copy();
@@ -4210,7 +4224,7 @@ impl AppController {
                 self.pending_goal = objective.copy();
                 self.upsert_goal_local(tui_render::GOAL_ACTIVE, &objective, self.wall_ms(), 0);
                 if self.pending_create.len() == 0 {
-                    cid := new_cmd_id(self.now_ms.max(1));
+                    cid := new_cmd_id(self.wall_ms().max(1));
                     self.pending_create = cid.copy();
                     cwd := self.model.cwd.copy();
                     cr := encode_create_session(&cid, &cwd, "", "");
@@ -4224,7 +4238,7 @@ impl AppController {
                 return;
             }
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_control_goal(&id, &self.session_id, action, &objective);
         self.push_cmd(.ControlGoal, id, r);
         // Optimistic pill/card state update so left-toggle and right-clear respond immediately.
@@ -4502,16 +4516,29 @@ impl AppController {
     pub fn open_resume_picker(&mut self) {
         // Request only top-level sessions so subagents are never shown and payload stays small.
         self.request_top_level_sessions();
-        self.show_picker(tui_chrome::PickerState::new(.Resume, "Resume session", self.resume_options()));
+        title := if self.peer_id.len() == 0 { "Resume session".bytes().copy() } else {
+            label := self.model.peer_label.to_text_lossy();
+            f"Resume on {label}".bytes().copy()
+        };
+        self.show_picker(tui_chrome::PickerState::new(.Resume, &title, self.resume_options()));
     }
 
     // Resume rows, most recent first: the current directory's sessions, then the rest (OG
     // sections). The focused session is left out.
     fn resume_options(&self) -> tui_chrome::PickerOption[] {
+        mut opts := tui_chrome::PickerOption[];
+        for host in &self.hosts {
+            if host.id.bytes() == self.peer_id { continue; }
+            label := if host.name.len() == 0 { host.id.bytes().text() } else { host.name.bytes().text() };
+            mut row := tui_chrome::PickerOption::new(f"host:{host.id}".bytes(), f"Connect to {label}".bytes(), host.id.bytes());
+            row.category = "Other computers".bytes().copy();
+            row.preview = f"Browse sessions on **{label}**. Prompts and tools run on that computer. Switching computers leaves running sessions in place.".bytes().copy();
+            opts.push(row);
+        }
         // While connected and waiting for borgd's first authoritative top-level sessions.list,
         // hold off on showing unverified legacy client.db rows (which may include historical subagents).
         if self.connected() && !self.sessions_synced && (self.client != 0) {
-            return tui_chrome::PickerOption[];
+            return opts;
         }
         now := self.wall_ms();
         mut order := u64[];
@@ -4535,7 +4562,6 @@ impl AppController {
             }
             order.insert(at, i);
         }
-        mut opts := tui_chrome::PickerOption[];
         for i in order {
             s := &self.model.sessions[i];
             title := if s.title.len() != 0 { s.title.copy() } else if s.prompt.len() != 0 { s.prompt.copy() } else { "untitled".bytes().copy() };
@@ -5098,6 +5124,15 @@ impl AppController {
                 self.run_slash(&id);
             }
         } else if kind == .Resume {
+            if id.starts_with("host:") {
+                if (self.pending_create.len() != 0) || (self.pending_uploads.len() != 0) || (self.outbox.len() != 0) {
+                    self.notice("Finish sending before switching computers", true);
+                    return;
+                }
+                self.next_host = id[5..].copy();
+                self.quit = true;
+                return;
+            }
             match parse_uuid(&id) {
                 Some(sid) => { self.resume_session_id(&sid); },
                 None => {}
@@ -5320,8 +5355,28 @@ impl AppController {
                     self.focus_dirty = true;
                 }
             },
-            .Unknown(_) => {}
+            .Unknown(seq) => {
+                if self.img_probe_pending && (self.img_proto == .Halfblock) {
+                    self.apply_da1_reply(&seq);
+                }
+            }
         }
+    }
+
+    fn apply_da1_reply(&mut self, seq: &[u8]) {
+        if (seq.len() < 4) || (seq[0] != 27) || (seq[1] != b'[') || (seq[2] != b'?') || (seq[seq.len() - 1] != b'c') {
+            return;
+        }
+        self.img_probe_pending = false;
+        p := tui_widgets::detect_image_protocol_with_da1(u8[], u8[], u8[], seq);
+        if p == self.img_proto {
+            return;
+        }
+        self.img_proto = p;
+        self.img_cache.clear();
+        self.last_kitty_key = 0;
+        self.img_dirty = true;
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -7076,7 +7131,7 @@ impl AppController {
         if self.local_daemon && (self.client_version.len() != 0) {
             self.call_rpc("daemon.status", "{}");
         }
-        if self.pending_resume_latest {
+        if self.pending_resume_latest || ((self.model.picker_kind() ?? tui_chrome::PickerKind::Model) == .Resume) {
             self.request_top_level_sessions();
         }
         (tag, _) := tui_widgets::top_overlay(&self.state);
@@ -7148,7 +7203,7 @@ impl AppController {
         if self.session_id.len() != 16 {
             return;
         }
-        id := new_cmd_id(self.now_ms.max(1));
+        id := new_cmd_id(self.wall_ms().max(1));
         r := encode_configure_session(&id, &self.session_id, provider, model, effort);
         self.push_cmd(.ConfigureSession, id, r);
     }
@@ -9114,9 +9169,9 @@ impl AppController {
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
     }
 
-    fn find_img_cache(&self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16, cw: u32, ch: u32) -> u64? {
+    fn find_img_cache(&self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16, skip_rows: u16, vis_rows: u16, cw: u32, ch: u32) -> u64? {
         for i, e in &self.img_cache {
-            if (e.proto == proto) && (e.cols == cols) && (e.full_rows == full_rows) && (e.cell_w == cw) && (e.cell_h == ch) && (e.blob_id == bid) {
+            if (e.proto == proto) && (e.cols == cols) && (e.full_rows == full_rows) && (e.skip_rows == skip_rows) && (e.vis_rows == vis_rows) && (e.cell_w == cw) && (e.cell_h == ch) && (e.blob_id == bid) {
                 return Some(i);
             }
         }
@@ -9222,7 +9277,10 @@ impl AppController {
             if bid.len() == 0 {
                 continue;
             }
-            mut idx := self.find_img_cache(&bid, self.img_proto, slot.cols, slot.full_rows, cw, ch);
+            sixel_crop := (self.img_proto == .Sixel) && ((slot.skip_rows != 0) || (slot.rows != slot.full_rows));
+            key_skip := if sixel_crop { slot.skip_rows } else { 0u16 };
+            key_rows := if sixel_crop { slot.rows } else { slot.full_rows };
+            mut idx := self.find_img_cache(&bid, self.img_proto, slot.cols, slot.full_rows, key_skip, key_rows, cw, ch);
             mut tx_bytes := u8[];
             mut evict_kitty_id: u32 = 0;
             if idx.is_none() {
@@ -9256,6 +9314,8 @@ impl AppController {
                         proto: .Kitty,
                         cols: slot.cols,
                         full_rows: slot.full_rows,
+                        skip_rows: 0,
+                        vis_rows: slot.full_rows,
                         cell_w: cw,
                         cell_h: ch,
                         kitty_id: kid,
@@ -9266,7 +9326,11 @@ impl AppController {
                     });
                     idx = Some(self.img_cache.len() - 1);
                 } else {
-                    (esc, fit) := tui_widgets::render_image_px(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32(), cw, ch);
+                    (esc, fit) := if sixel_crop {
+                        tui_widgets::render_sixel_crop_px(&self.blob_cache[bi].data, slot.cols.u32(), slot.full_rows.u32(), slot.skip_rows.u32(), slot.rows.u32(), cw, ch)
+                    } else {
+                        tui_widgets::render_image_px(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32(), cw, ch)
+                    };
                     if esc.len() == 0 {
                         continue;
                     }
@@ -9279,6 +9343,8 @@ impl AppController {
                         proto: self.img_proto,
                         cols: slot.cols,
                         full_rows: slot.full_rows,
+                        skip_rows: key_skip,
+                        vis_rows: key_rows,
                         cell_w: cw,
                         cell_h: ch,
                         kitty_id: 0,
@@ -9336,7 +9402,7 @@ impl AppController {
                     pos = if end < esc.len() { end + 1 } else { end };
                     src_row += 1;
                 }
-            } else if (slot.skip_rows == 0) && (slot.rows == slot.full_rows) {
+            } else if (self.img_proto == .Sixel) || ((slot.skip_rows == 0) && (slot.rows == slot.full_rows)) {
                 out.append("\x1b[");
                 tui_term::push_dec(out, slot.y.u64() + 1);
                 out.push(b';');
@@ -9353,10 +9419,14 @@ impl AppController {
             w := if stretch { slot.cols } else { slot.cols.min(ce.fit.cols.u16()) };
             h := if stretch { slot.rows } else { slot.rows.min(sub(ce.fit.rows.u64(), slot.skip_rows.u64()).u16()) };
             if (w != 0) && (h != 0) {
+                r := tui_term::Rect { x: slot.x, y: slot.y, w: w, h: h };
                 self.image_hits.push(ImageHit {
-                    rect: tui_term::Rect { x: slot.x, y: slot.y, w: w, h: h },
+                    rect: r,
                     blob_id: ce.blob_id.copy()
                 });
+                if self.img_proto != .Kitty {
+                    self.prev_img_rects.push(r);
+                }
             }
         }
         if any {
@@ -9615,7 +9685,7 @@ impl AppController {
                 self.notice("Not sent — draft kept. Press Enter once connected.", true);
             }
             self.fail_rpcs("connection to borgd lost");
-            if !self.model.connecting && self.pending_resume_latest {
+            if !self.model.connecting && self.pending_resume_latest && (self.peer_id.len() == 0) {
                 self.pending_resume_latest = false;
                 self.resume_latest_top_level();
             }
@@ -10194,7 +10264,7 @@ impl AppController {
                 if text.len() != 0 {
                     mut sent_rpc := false;
                     if (text.len() > 60000) && (self.client != 0) {
-                        mid := new_cmd_id(self.now_ms.max(1));
+                        mid := new_cmd_id(self.wall_ms().max(1));
                         params := json::to_text(&json::Value::Object(json::Member[
                             jm("session_id", js(&format_uuid(&self.session_id))),
                             jm("message_id", js(&format_uuid(&mid))),
@@ -10204,14 +10274,14 @@ impl AppController {
                         sent_rpc = self.call_rpc("session.prompt", params.bytes()).len() != 0;
                     }
                     if !sent_rpc {
-                        id := new_cmd_id(self.now_ms.max(1));
+                        id := new_cmd_id(self.wall_ms().max(1));
                         r := encode_send_prompt(&id, &self.session_id, &text);
                         self.push_cmd(.SendPrompt, id, r);
                     }
                 }
                 gobj := self.pending_goal.replace(u8[]);
                 if gobj.len() != 0 {
-                    gid := new_cmd_id(self.now_ms.max(1));
+                    gid := new_cmd_id(self.wall_ms().max(1));
                     gr := encode_control_goal(&gid, &self.session_id, borg_proto::GOAL_ACTION_SET, &gobj);
                     self.push_cmd(.ControlGoal, gid, gr);
                 }
@@ -10656,28 +10726,45 @@ impl AppController {
             tui_widgets::draw(&mut self.grid, &mut self.state, &mut self.model);
             extra_pages += 1;
         }
-        self.grid.render(out);
-        if (out.len() != start) || img_redraw {
-            self.img_dirty = false;
-            (otag, _) := tui_widgets::top_overlay(&self.state);
-            // Modal overlays hide every placement. Floating panels mask standalone Kitty tiles
-            // themselves, but overlapping card attachments must be removed and restored.
-            overlay_blocks := (otag != 0) && (otag != 8);
-            mut kkey: u64 = if overlay_blocks { 1 } else { 2 };
-            if !overlay_blocks {
-                kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
-                for sl in &self.model.image_slots {
-                    if sl.on_card && self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
-                        continue;
-                    }
-                    layer: u64 = if sl.on_card { 1 } else { 0 };
-                    kkey = (kkey ^ (sl.item * 2 + layer)).wrap_mul(1099511628211);
-                    kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
-                    kkey = (kkey ^ ((sl.full_rows.u64() << 16) | sl.skip_rows.u64())).wrap_mul(1099511628211);
+        (otag, _) := tui_widgets::top_overlay(&self.state);
+        // Modal overlays hide every placement. Floating panels mask standalone Kitty tiles
+        // themselves, but overlapping card attachments and cell-backed graphics must clear/restore.
+        overlay_blocks := (otag != 0) && (otag != 8);
+        non_kitty := self.img_proto != .Kitty;
+        mut kkey: u64 = if overlay_blocks { 1 } else { 2 };
+        if !overlay_blocks {
+            kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
+            for sl in &self.model.image_slots {
+                if (non_kitty || sl.on_card) && self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
+                    continue;
+                }
+                layer: u64 = if sl.on_card { 1 } else { 0 };
+                kkey = (kkey ^ (sl.item * 2 + layer)).wrap_mul(1099511628211);
+                kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
+                kkey = (kkey ^ ((sl.full_rows.u64() << 16) | sl.skip_rows.u64())).wrap_mul(1099511628211);
+            }
+        }
+        layout_changed := img_redraw || (kkey != self.last_kitty_key);
+        if non_kitty && layout_changed && (self.prev_img_rects.len() != 0) {
+            for r in &self.prev_img_rects {
+                self.grid.invalidate_rect(r.x, r.y, r.w, r.h);
+            }
+        }
+        mut prev_touched := false;
+        if non_kitty && !layout_changed && (self.prev_img_rects.len() != 0) {
+            for r in &self.prev_img_rects {
+                if self.grid.rect_has_diff(r.x, r.y, r.w, r.h) {
+                    prev_touched = true;
+                    break;
                 }
             }
-            if img_redraw || (kkey != self.last_kitty_key) || (self.img_proto != .Kitty) {
+        }
+        self.grid.render(out);
+        if (out.len() != start) || img_redraw || (non_kitty && layout_changed) {
+            self.img_dirty = false;
+            if layout_changed || (non_kitty && prev_touched) {
                 self.image_hits.clear();
+                self.prev_img_rects.clear();
                 self.last_kitty_key = kkey;
                 clear_kitty := (self.img_proto == .Kitty) && self.kitty_drawn;
                 if !overlay_blocks && (self.model.image_slots.len() != 0) {
@@ -10961,6 +11048,7 @@ pub struct Cli {
     pub command: CliCommand,
     pub session: u8[],
     pub resume_latest: bool,
+    pub peer: u8[],
     pub connect: u8[],
     pub ca_file: u8[],
     pub pair_uri: u8[],
@@ -11018,14 +11106,14 @@ pub fn format_uuid(id: &[u8]) -> u8[] {
 }
 
 fn cli_error(msg: &[u8]) -> Cli {
-    mut c := Cli { command: .Error, session: u8[], resume_latest: false, connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
+    mut c := Cli { command: .Error, session: u8[], resume_latest: false, peer: u8[], connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
     c.command = .Error;
     c
 }
 
 // Parses `borg` arguments (without argv[0]).
 pub fn parse_cli(args: &u8[][]) -> Cli {
-    mut c := Cli { command: .Tui, session: u8[], resume_latest: false, connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
+    mut c := Cli { command: .Tui, session: u8[], resume_latest: false, peer: u8[], connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
     mut words := u8[][];
     mut i: u64 = 0;
     while i < args.len() {
@@ -11052,6 +11140,7 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
             for k in (i + 1)..args.len() {
                 c.rest.push(args[k].copy());
             }
+            if c.peer.len() != 0 { return cli_error("--peer only supports interactive sessions"); }
             return c;
         }
         if (words.len() == 0) && (c.command == .Tui) && (a == "resume") && (c.session.len() == 0) && !c.resume_latest {
@@ -11120,7 +11209,7 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                 i += 1;
                 continue;
             }
-            takes := (name == "--session") || (name == "--connect") || (name == "--ca") || (name == "--pair") || (name == "--db") || (name == "--decode");
+            takes := (name == "--peer") || (name == "--session") || (name == "--connect") || (name == "--ca") || (name == "--pair") || (name == "--db") || (name == "--decode");
             if !takes {
                 mut msg := "unknown option ".bytes().copy();
                 msg.append(&name);
@@ -11146,6 +11235,9 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                     return cli_error(&msg);
                 }
                 c.session = value;
+            } else if name == "--peer" {
+                if (value.len() != 32) || net_tunnel::unhex(&value).is_none() { return cli_error("--peer needs a 32-digit host ID (borg remote peers)"); }
+                c.peer = value;
             } else if name == "--connect" {
                 c.connect = value;
             } else if name == "--ca" {
@@ -11176,6 +11268,9 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
             return cli_error(&msg);
         }
         c.prompt = words.join(" ");
+    }
+    if (c.peer.len() != 0) && ((c.command != .Tui) || (c.connect.len() != 0) || (c.pair_uri.len() != 0) || (c.db.len() != 0) || (c.prompt.len() != 0)) {
+        return cli_error("--peer opens a paired host; use --session UUID or pick a session interactively");
     }
     c
 }
@@ -11270,6 +11365,7 @@ pub enum TransportKind: u8 {
 }
 
 pub struct ConnectTarget {
+    pub tailscale: bool,
     pub kind: TransportKind,
     pub tls: bool,
     pub socket_path: u8[],
@@ -11281,6 +11377,7 @@ pub struct ConnectTarget {
 
 pub fn local_target(sock: &[u8]) -> ConnectTarget {
     ConnectTarget {
+        tailscale: false,
         kind: .Local,
         tls: false,
         socket_path: sock.copy(),
@@ -11445,6 +11542,7 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
         }
     }
     Some(ConnectTarget {
+        tailscale: false,
         kind,
         tls,
         socket_path: u8[],
@@ -11458,10 +11556,14 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
 // ---- the tty loop ----
 
 pub struct RunOptions {
+    pub hosts: rt_peers::HostLabel[],
+    pub peer_id: u8[],
+    pub peer_label: u8[],
+    pub cache_path: u8[],
     pub client: u64,
     pub session_id: u8[],
     pub resume_latest: bool,
-    pub target: ConnectTarget,
+    pub targets: ConnectTarget[],
     pub ca_file: u8[],
     pub prompt: u8[],
     pub cwd: u8[],
@@ -11563,7 +11665,8 @@ fn dummy_conn() -> net_tunnel::Conn {
 // direct TLS 1.3 (`tls://`/`tcp://`), or the thin relay (`wss://`/`ws://`).
 struct Link {
     client: u64,
-    target: ConnectTarget,
+    targets: ConnectTarget[],
+    ca_file: u8[],
     tls_ctx: u64,
     tls_error: u8[],
     has_conn: bool,
@@ -11576,7 +11679,25 @@ struct Link {
 }
 
 impl Link {
-    fn new(client: u64, target: ConnectTarget, ca_file: &[u8]) -> Link {
+    fn new(client: u64, targets: ConnectTarget[], ca_file: &[u8]) -> Link {
+        (ctx, tls_err) := Link::tls_context(&targets[0], ca_file);
+        Link {
+            client,
+            targets,
+            ca_file: ca_file.copy(),
+            tls_ctx: ctx,
+            tls_error: tls_err,
+            has_conn: false,
+            conn: dummy_conn(),
+            ws_upgrading: false,
+            ws_upgrader: net_tunnel::WsUpgrader::new(u8[]),
+            ws_dec: net_http::WsDecoder::client(),
+            transport_up: false,
+            gen: 0
+        }
+    }
+
+    fn tls_context(target: &ConnectTarget, ca_file: &[u8]) -> (u64, u8[]) {
         mut ctx: u64 = 0;
         mut tls_err := u8[];
         if target.tls && (target.kind != .Local) {
@@ -11591,23 +11712,12 @@ impl Link {
                 }
             }
         }
-        Link {
-            client,
-            target,
-            tls_ctx: ctx,
-            tls_error: tls_err,
-            has_conn: false,
-            conn: dummy_conn(),
-            ws_upgrading: false,
-            ws_upgrader: net_tunnel::WsUpgrader::new(u8[]),
-            ws_dec: net_http::WsDecoder::client(),
-            transport_up: false,
-            gen: 0
-        }
+        (ctx, tls_err)
     }
 
-    fn route_id(&self) -> u32 {
-        match self.target.kind {
+    fn route_id(target: &ConnectTarget) -> u32 {
+        if target.tailscale { return ffi_client::BorgRoute::Tailscale.u32(); }
+        match target.kind {
             .Local => ffi_client::BorgRoute::LocalIpc.u32(),
             .Direct => ffi_client::BorgRoute::DirectLan.u32(),
             .Relay => ffi_client::BorgRoute::ThinRelay.u32()
@@ -11716,7 +11826,7 @@ impl Link {
                 if rc != ffi_client::BORG_CLIENT_OK {
                     break;
                 }
-                if self.target.kind != .Relay {
+                if self.targets[0].kind != .Relay {
                     self.conn.send(buf[0..n.val]);
                 } else {
                     self.conn.send(&net_tunnel::ws_message(true, .Binary, buf[0..n.val]));
@@ -11745,12 +11855,12 @@ impl Link {
     }
 
     fn dial_remote_stream(&mut self) -> net_tunnel::TlsStream? {
-        tcp := net_tunnel::TcpStream::open(&self.target.addr) ?? return None;
-        if self.target.tls {
+        tcp := net_tunnel::TcpStream::open(&self.targets[0].addr) ?? return None;
+        if self.targets[0].tls {
             if self.tls_ctx == 0 {
                 return None;
             }
-            return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.target.sni) {
+            return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.targets[0].sni) {
                 s: net_tunnel::TlsStream => Some(s),
                 e: net_tunnel::NetError => {
                     None
@@ -11762,13 +11872,27 @@ impl Link {
 
     fn dial(&mut self, gen: u64, route: u32, now: u64) {
         self.close();
+        // The engine owns retry order and generation fencing. Never reuse a direct
+        // TLS context for a relay: the latter must verify its outer certificate.
+        if route != Link::route_id(&self.targets[0]) {
+            for i in 1..self.targets.len() {
+                if Link::route_id(&self.targets[i]) == route {
+                    self.destroy();
+                    self.targets.swap(0, i);
+                    (ctx, err) := Link::tls_context(&self.targets[0], &self.ca_file);
+                    self.tls_ctx = ctx;
+                    self.tls_error = err;
+                    break;
+                }
+            }
+        }
         self.gen = gen;
-        if route != self.route_id() {
+        if route != Link::route_id(&self.targets[0]) {
             self.fail(now);
             return;
         }
-        if self.target.kind == .Local {
-            (fd, _) := dial_local(&self.target.socket_path);
+        if self.targets[0].kind == .Local {
+            (fd, _) := dial_local(&self.targets[0].socket_path);
             if fd < 0 {
                 self.fail(now);
                 return;
@@ -11786,7 +11910,7 @@ impl Link {
             self.fail(now);
             return;
         };
-        if self.target.kind == .Direct {
+        if self.targets[0].kind == .Direct {
             self.conn = net_tunnel::Conn::pending(stream);
             self.has_conn = true;
             self.ws_upgrading = false;
@@ -11830,7 +11954,7 @@ impl Link {
                 return;
             }
         };
-        ws_req := net_tunnel::ws_upgrade_request(&self.target.authority, &self.target.ws_path, &key, &extra);
+        ws_req := net_tunnel::ws_upgrade_request(&self.targets[0].authority, &self.targets[0].ws_path, &key, &extra);
         req := match ws_req {
             r: u8[] => r,
             e: net_tunnel::NetError => {
@@ -11916,7 +12040,7 @@ impl Link {
             return;
         }
         self.conn.pump();
-        if self.target.kind != .Relay {
+        if self.targets[0].kind != .Relay {
             if !self.transport_up && self.conn.established() {
                 self.transport_up = true;
                 unsafe {
@@ -12078,6 +12202,13 @@ fn launch_editor(path: &[u8]) -> u8[] {
     }
 }
 
+fn resume_note(app: &AppController, sid: &[u8]) -> string {
+    session := format_uuid(sid).to_text_lossy();
+    host := app.peer_id.to_text_lossy();
+    prefix := if host.len() == 0 { "borg".to_string() } else { f"borg --peer {host}" };
+    f"\nCopy and paste the line below to resume:\n{prefix} resume {session}"
+}
+
 fn sync_tty_exit_cleanup(exit_seq: &[u8], app: &AppController, last_sid: &mut u8[], armed: &mut bool) {
     cur := if app.root_session_id.len() == 16 { app.root_session_id.copy() } else { app.session_id.copy() };
     if armed.* && (cur[..] == last_sid[..]) {
@@ -12088,8 +12219,8 @@ fn sync_tty_exit_cleanup(exit_seq: &[u8], app: &AppController, last_sid: &mut u8
     last_sid.append(&cur);
     mut note := u8[];
     if cur.len() == 16 {
-        sid_s := format_uuid(&cur).to_text_lossy();
-        note = f"\nCopy and paste the line below to resume:\nborg resume {sid_s}\n".bytes().copy();
+        note = resume_note(app, &cur).bytes().copy();
+        note.push(10);
     }
     unsafe {
         ffi_sys::borg_tty_set_exit_cleanup(exit_seq, &note);
@@ -12108,7 +12239,7 @@ fn min_timeout(a: i32, b: i32) -> i32 {
 
 // Runs the TUI on the controlling tty until /quit, Ctrl+D or a double Ctrl+C. Returns the exit
 // code. While idle the loop blocks in poll(2) with no timeout and draws nothing.
-pub fn run(opts: RunOptions) -> i32 {
+pub fn run(opts: RunOptions, next_host: &mut u8[]) -> i32 {
     net_tunnel::ignore_sigpipe();
     mut handle := ffi_sys::PtrOut { val: 0 };
     rc := unsafe { ffi_sys::borg_tty_enter_raw(ffi_sys::BORG_FD_INVALID, &mut handle) };
@@ -12124,8 +12255,13 @@ pub fn run(opts: RunOptions) -> i32 {
     size := tm.size;
     mut app := AppController::new(size.cols, size.rows);
     app.set_cell_pixels(tm.cell_w, tm.cell_h, tm.cell_known);
-    app.img_proto = detect_image_protocol_with_env(&env_or("BORG_IMAGE_PROTOCOL"), &env_or("TERM"), &env_or("TERM_PROGRAM"), &env_or("GHOSTTY_RESOURCES_DIR"), &env_or("KITTY_WINDOW_ID"), &env_or("WEZTERM_PANE"));
+    req_proto := env_or("BORG_IMAGE_PROTOCOL");
+    app.img_proto = detect_image_protocol_with_env(&req_proto, &env_or("TERM"), &env_or("TERM_PROGRAM"), &env_or("GHOSTTY_RESOURCES_DIR"), &env_or("KITTY_WINDOW_ID"), &env_or("WEZTERM_PANE"));
+    app.img_probe_pending = (req_proto.len() == 0) && (app.img_proto == .Halfblock);
     app.tmux = env_or("TMUX").len() != 0;
+    app.hosts = opts.hosts;
+    app.peer_id = opts.peer_id;
+    app.model.peer_label = opts.peer_label;
     app.model.cwd = opts.cwd.copy();
     app.model.home = borg_paths::home();
     app.model.header.workspace = basename(&opts.cwd).copy();
@@ -12133,24 +12269,23 @@ pub fn run(opts: RunOptions) -> i32 {
     app.model.connecting = opts.client != 0;
     app.model.splash_seed = net_tunnel::wall_ms();
     app.client = opts.client;
-    app.local_daemon = opts.target.kind == .Local;
+    app.local_daemon = opts.targets[0].kind == .Local;
     app.client_version = opts.client_version.copy();
-    app.first_run = opts.prompt.len() == 0;
+    app.first_run = (opts.prompt.len() == 0) && (app.hosts.len() == 0) && (app.peer_id.len() == 0);
     app.browser = (env_or("DISPLAY").len() != 0) || (env_or("WAYLAND_DISPLAY").len() != 0);
     app.system_clipboard = true;
-    app.git_enabled = true;
+    app.git_enabled = app.local_daemon;
     // Drafts live beside the client cache: `<data dir>/drafts/`.
-    db := default_db();
-    match fs::path(&db).parent() {
+    match fs::path(&opts.cache_path).parent() {
         Some(p) => {
             app.draft_dir = fs::join(&p.to_bytes(), "drafts").to_bytes();
-            if (opts.target.kind == .Local) && (opts.target.socket_path == borgd_socket()) {
+            if (opts.targets[0].kind == .Local) && (opts.targets[0].socket_path == borgd_socket()) {
                 app.local_catalog_path = fs::join(&p.to_bytes(), "borgd/model_catalog_cache.json").to_bytes();
             }
         },
         None => {}
     }
-    mut link := Link::new(opts.client, opts.target, &opts.ca_file);
+    mut link := Link::new(opts.client, opts.targets, &opts.ca_file);
     app.now_ms = mono_ms();
     if opts.offline_reason.len() != 0 {
         app.notice(&opts.offline_reason, true);
@@ -12162,7 +12297,7 @@ pub fn run(opts: RunOptions) -> i32 {
         if opts.session_id.len() == 16 {
             app.switch_session(&opts.session_id);
         } else if opts.resume_latest {
-            if opts.offline_reason.len() == 0 {
+            if (opts.offline_reason.len() == 0) || (app.peer_id.len() != 0) {
                 // Wait for borgd's top-level sessions.list so `borg resume` never resumes a subagent.
                 app.pending_resume_latest = true;
             } else {
@@ -12170,7 +12305,9 @@ pub fn run(opts: RunOptions) -> i32 {
             }
         }
         unsafe {
-            ffi_client::borg_client_set_route(opts.client, link.route_id(), 1);
+            for alt in &link.targets {
+                ffi_client::borg_client_set_route(opts.client, Link::route_id(alt), 1);
+            }
             if !opts.wait_local { ffi_client::borg_client_start(opts.client, net_tunnel::wall_ms()); }
         }
     }
@@ -12198,6 +12335,9 @@ pub fn run(opts: RunOptions) -> i32 {
     mut cleanup_armed := false;
     mut out := u8[];
     tui_term::enter_modes(&mut out, opts.alt_screen);
+    if app.img_probe_pending {
+        out.append("\x1b[c");
+    }
     write_fd(1, &out);
     sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
     mut input := u8[0; 65536];
@@ -12241,6 +12381,7 @@ pub fn run(opts: RunOptions) -> i32 {
             sz := tm2.size;
             app.grid = tui_term::CellGrid::new(sz.cols, sz.rows);
             app.img_cache.clear();
+            app.prev_img_rects.clear();
             app.kitty_drawn = false;
             app.last_kitty_key = 0;
             app.img_dirty = true;
@@ -12255,7 +12396,7 @@ pub fn run(opts: RunOptions) -> i32 {
         now_ns := mono_ns();
         now := now_ns / 1000000;
         wnow := net_tunnel::wall_ms();
-        if waiting && ((now >= boot_deadline) || socket_alive(&link.target.socket_path)) {
+        if waiting && ((now >= boot_deadline) || socket_alive(&link.targets[0].socket_path)) {
             waiting = false;
             unsafe { ffi_client::borg_client_start(opts.client, wnow); }
         }
@@ -12367,9 +12508,10 @@ pub fn run(opts: RunOptions) -> i32 {
         ffi_sys::borg_tty_leave_raw(handle.val);
     }
     resume_sid := if app.root_session_id.len() == 16 { app.root_session_id.copy() } else { app.session_id.copy() };
-    if resume_sid.len() == 16 {
-        sid_s := format_uuid(&resume_sid).to_text_lossy();
-        println(f"\nCopy and paste the line below to resume:\nborg resume {sid_s}");
+    if app.next_host.len() != 0 {
+        next_host.append(&app.next_host);
+    } else if resume_sid.len() == 16 {
+        println(resume_note(&app, &resume_sid));
     }
     0
 }
