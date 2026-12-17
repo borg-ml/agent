@@ -7,6 +7,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- The graphical transcript now indexes large individual messages and lays out nearby fragments instead of reshaping the entire block on each scroll.
+
 - Drag across graphical transcript text and press Ctrl+C to copy source without headings or line breaks introduced by wrapping.
 
 - Workspace diagnostics count queue time toward the 90-second limit. Stalled language-server pipes no longer hold the caller indefinitely.

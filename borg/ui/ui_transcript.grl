@@ -14,7 +14,38 @@ pub struct Message {
     pub streaming: bool,
     pub blob: [32]u8 = [0; 32],
     // Zero for text, one for caption-only, otherwise reserved image lines.
-    pub image_rows: u64 = 0
+    pub image_rows: u64 = 0,
+    // Byte starts after the first fragment. Common short messages need none.
+    pub cuts: u64[] = []
+}
+
+impl Message {
+    // Only the unfinished tail can change on append. Prefer a hard break,
+    // keeping CRLF together. Never split a UTF-8 code point.
+    fn index_tail(&mut self) {
+        if self.image_rows != 0 { return; }
+        b := self.text.bytes();
+        mut start := if self.cuts.len() == 0 { 0 } else { self.cuts[self.cuts.len() - 1] };
+        while b.len() - start > 4096 {
+            mut end := start + 1024;
+            while end < start + 4096 && b[end - 1] != 10 { end += 1; }
+            if b[end - 1] == 13 && b[end] == 10 { end -= 1; }
+            while (b[end] & 192) == 128 { end -= 1; }
+            self.cuts.push(end);
+            start = end;
+        }
+    }
+
+    // Reader offsets reserve zero for a heading, then count bytes from one.
+    pub fn fragment(&self, offset: u64) -> u64 {
+        mut lo: u64 = 0;
+        mut hi := self.cuts.len();
+        while lo < hi {
+            mid := lo + (hi - lo) / 2;
+            if self.cuts[mid] < offset { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
 }
 
 // Only conversation and explicitly published sources. Neither tool output nor thinking is a chat message.
@@ -68,6 +99,8 @@ impl Transcript {
 
     pub fn len(&self) -> u64 { self.rows.len() }
 
+    pub fn view(&self, index: u64) -> &Message { &self.rows[index] }
+
     // Oldest first. Callers may keep the result across pumps and session switches.
     pub fn get(&self, index: u64) -> Message? {
         if index >= self.rows.len() { return None; }
@@ -98,6 +131,7 @@ impl Transcript {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
             if let Some(row) = cached(b.block_id, &bytes) {
                 self.rows.push(row);
+                self.rows[self.rows.len() - 1].index_tail();
                 m := &self.rows[self.rows.len() - 1];
                 if m.language == "result" { self.running = if m.text.starts_with("Running · ") { m.block_id } else { 0 }; }
             }
@@ -182,5 +216,6 @@ impl Transcript {
             self.rows[at].streaming = true;
             self.revision += 1;
         }
+        self.rows[at].index_tail();
     }
 }

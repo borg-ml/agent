@@ -43,18 +43,7 @@ pub fn new() -> Reader {
     Reader { rows: [], fixed: Point { .. }, head: Point { .. }, .. }
 }
 
-// Start the next bounded fragment on a code point, preferring a hard break.
-fn end_at(b: &[u8], first: u64) -> u64 {
-    if b.len() - first <= 4096 { return b.len(); }
-    mut i := first + 4096;
-    while i > first + 3072 && b[i - 1] != 10 { i -= 1; }
-    if b[i - 1] == 10 { return i; }
-    i = first + 4096;
-    while i > first && (b[i] & 192) == 128 { i -= 1; }
-    i
-}
-
-fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, width: i64) {
+fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64) {
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image".text() } else { msg.text.to_string() };
         rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, .. });
@@ -67,32 +56,33 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     b := msg.text.bytes();
     code := msg.language.len() != 0;
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
-    role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
-    title := if msg.language == "result" { "Cell output".text() } else if msg.language == "html" { "HTML   ·   Open isolated view".text() } else if code { f"{msg.language}   ·   Edit cell" } else { role.text() };
-    rows.push(Row { code, block: msg.block_id, start: 0, text: title, heading: true, user: msg.user, .. });
-    mut first: u64 = 0;
-    while first < b.len() {
-        end := end_at(b, first);
-        lines := if code { ui_type::layout(&w.mono, b[first..end], style, width.f64() * w.scale) }
-            else { ui_type::layout(&w.font, b[first..end], style, width.f64() * w.scale) };
-        if lines.len() == 0 {
-            rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
-        }
-        for shaped in lines {
-            mut l := shaped;
-            start := first + l.start;
-            if start == end && end < b.len() { continue; }
-            // The reader anchors in the block, ui_edit addresses one visual row.
-            for i in l.clusters.len() {
-                l.clusters[i].start -= l.start;
-                l.clusters[i].end -= l.start;
-            }
-            l.end -= l.start;
-            l.start = 0;
-            rows.push(Row { code, block: msg.block_id, start: start + 1, text: b[start..(start + l.end)].text(), heading: false, user: msg.user, line: l, .. });
-        }
-        first = end;
+    if part == 0 {
+        role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
+        title := if msg.language == "result" { "Cell output".text() } else if msg.language == "html" { "HTML   ·   Open isolated view".text() } else if code { f"{msg.language}   ·   Edit cell" } else { role.text() };
+        rows.push(Row { code, block: msg.block_id, start: 0, text: title, heading: true, user: msg.user, .. });
     }
+    first := if part == 0 { 0 } else { msg.cuts[part - 1] };
+    end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
+    if first == end { return; }
+    lines := if code { ui_type::layout(&w.mono, b[first..end], style, width.f64() * w.scale) }
+        else { ui_type::layout(&w.font, b[first..end], style, width.f64() * w.scale) };
+    if lines.len() == 0 {
+        rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
+    }
+    for shaped in lines {
+        mut l := shaped;
+        start := first + l.start;
+        if start == end && end < b.len() { continue; }
+        // The reader anchors in the block, ui_edit addresses one visual row.
+        for i in l.clusters.len() {
+            l.clusters[i].start -= l.start;
+            l.clusters[i].end -= l.start;
+        }
+        l.end -= l.start;
+        l.start = 0;
+        rows.push(Row { code, block: msg.block_id, start: start + 1, text: b[start..(start + l.end)].text(), heading: false, user: msg.user, line: l, .. });
+    }
+
 }
 
 impl Reader {
@@ -107,7 +97,11 @@ impl Reader {
         capacity := (height / 24).u64();
         mut at := if self.follow { t.len() - 1 } else { t.locate(self.block).min(t.len() - 1) };
         mut batch := Row[];
-        append(&mut batch, w, &t.get(at).expect("anchor"), width);
+        msg := t.view(at);
+        mut part := if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
+        append(&mut batch, w, msg, part, width);
+        mut last := at;
+        mut tail := part;
         mut index := batch.len().i64() - capacity.i64();
         if !self.follow {
             index = 0;
@@ -117,21 +111,23 @@ impl Reader {
         }
         index += self.step;
         self.step = 0;
-        mut next := at + 1;
-        while index < 0 && at > 0 {
-            at -= 1;
+        while index < 0 && (at > 0 || part > 0) {
+            if part > 0 { part -= 1; }
+            else { at -= 1; part = t.view(at).cuts.len(); }
             mut previous := Row[];
-            append(&mut previous, w, &t.get(at).expect("older"), width);
+            append(&mut previous, w, t.view(at), part, width);
             index += previous.len().i64();
             for r in batch { previous.push(r); }
             batch = previous;
         }
         index = index.max(0);
-        while next < t.len() && batch.len() < index.u64() + capacity {
-            append(&mut batch, w, &t.get(next).expect("newer"), width);
-            next += 1;
+        while batch.len() < index.u64() + capacity {
+            if tail < t.view(last).cuts.len() { tail += 1; }
+            else if last + 1 < t.len() { last += 1; tail = 0; }
+            else { break; }
+            append(&mut batch, w, t.view(last), tail, width);
         }
-        self.follow = next == t.len() && index.u64() + capacity >= batch.len();
+        self.follow = last + 1 == t.len() && tail == t.view(last).cuts.len() && index.u64() + capacity >= batch.len();
         start := index.u64().min(batch.len() - batch.len().min(capacity));
         self.block = batch[start].block;
         self.offset = batch[start].start;
