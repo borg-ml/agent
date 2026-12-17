@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Fixed switching a session's model/provider carrying over the previous route's reported `context_used`: the stale count is now cleared when the route changes, so a large context reported by the previous provider (e.g. a 1M-window ACP model) no longer pushes the new model straight over its background-compaction threshold. Also added the `deepseek-v4` family to the built-in context-window fallback (1,000,000 tokens, matching the model catalog) instead of defaulting to 200,000.
+
 - A waiting action (a `runtime_exec` cell parked in `await_watchers`, `wait_agent` or a blocking `exec`) that is moved to the background by an interrupt, a steer or auto-backgrounding is now shown as **inactive** in the TUI — a grey `○ … · inactive` row with no spinner and no `Running in background` label — instead of turning into a blue background spinner. The daemon marks the card summary `[inactive]` and the TUI maps it to `TOOL_INACTIVE`; action-run headers count such rows as `· N inactive`.
 
 - Fixed outbound daemon-to-daemon peer links (`rt_peers::PeerLink`) stalling permanently on L1–L3 frames (including `borg remote exec`, `borg remote cp` setup, and peer messages) after receiving 4 MiB (`INITIAL_CREDIT`) from a paired host: `PeerLink` now returns `GrantCredit` on consumed L1–L3 bytes (and honors `Welcome.initial_credit_bytes` and inbound `GrantCredit`).

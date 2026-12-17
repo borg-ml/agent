@@ -20537,6 +20537,9 @@ impl Daemon {
         self.store.set_session_model(&sid, &prov, &model) ?? 0;
         self.sessions[x].baseline_effort = "".to_string();
         self.sessions[x].cache.frozen_prefix_key = "".to_string();
+        // The previous route's reported context (another provider's tokenizer/window) must not
+        // budget the new model: keep only the history estimate until the new route reports usage.
+        self.sessions[x].context_used = 0;
         self.cancel_warm(x);
         self.cancel_bg_compaction(x);
         self.clear_usage_limit_resume(x);
@@ -23045,6 +23048,9 @@ fn model_context_window(model: &[u8], custom: &borg_config::CustomProvider[]) ->
     }
     if m.starts_with(b"gpt-6") {
         return 400000;
+    }
+    if m.starts_with(b"deepseek-v4") || m.starts_with(b"deepseek/deepseek-v4") {
+        return 1000000;
     }
     200000
 }
