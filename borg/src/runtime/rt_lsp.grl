@@ -612,6 +612,23 @@ fn args_object(args_json: &[u8], allowed: &[&str]) -> LspError!json::Value {
     v
 }
 
+pub fn busy_status(args_json: &[u8], workspace_root: &[u8]) -> LspToolResult {
+    match args_object(args_json, &[]) {
+        e: LspError => { return LspToolResult { ok: false, content: e.message }; },
+        _ => {}
+    }
+    root := tool_builtins::realpath(workspace_root) ?? workspace_root.text();
+    report := jobj(json::Member[
+        jm("root", jstr(root.bytes())),
+        jm("busy", json::Value::Bool(true)),
+        jm("note", jstr(b"Active servers and workspaces are unavailable while the language server pool is busy.")),
+        jm("active_servers", json::Value::Array(json::Value[])),
+        jm("active_workspaces", json::Value::Array(json::Value[])),
+        jm("supported_servers", tool_lsp::supported_servers_json())
+    ]);
+    LspToolResult { ok: true, content: json::to_text(&report) }
+}
+
 // A string argument ("" when absent and not required).
 fn arg_string(args: &json::Value, key: &[u8], required: bool) -> LspError!string {
     k := key.to_str() ?? return "".to_string();

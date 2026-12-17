@@ -108,6 +108,7 @@ impl Worker {
     pub fn execute_tool(&self, name: &[u8], args: &[u8], root: &[u8], home: &[u8], trusted: bool, now: u64) -> rt_lsp::LspToolResult {
         shared := self.shared.get();
         let Some(pool) = checkout_now(shared) else {
+            if name == b"lsp_status" { return rt_lsp::busy_status(args, root); }
             return rt_lsp::LspToolResult { ok: false, content: "Language server busy".text() };
         };
         mut p := pool;

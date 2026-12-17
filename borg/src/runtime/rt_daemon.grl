@@ -14471,7 +14471,8 @@ impl Daemon {
         c := prov_types::ToolCall { index: 0, id: uuid_text(&new_uuid()), name: name.text(), arguments: json::to_text(args) };
         match self.gate_call(si, &c, 3) {
             .Allow => {
-                if name.starts_with(b"lsp_") && tool_lsp::is_lsp_tool(name) {
+                // Status uses the same non-waiting pool checkout as settings, not the scan queue.
+                if name.starts_with(b"lsp_") && (name != b"lsp_status") && tool_lsp::is_lsp_tool(name) {
                     return tool_codemode::HostReply::Defer;
                 }
                 (r, imgs) := self.execute_tool_with_images(si, &c, None, false);
@@ -20467,6 +20468,7 @@ impl Daemon {
             r := self.lsp.execute_tool(b"lsp_status", b"{}", root.bytes(), &home, false, now);
             if !r.ok { busy = true; break; }
             v := prov_types::parse_json(r.content.bytes()) ?? continue;
+            if jget_bool(&v, b"busy") { busy = true; break; }
             if let Some(ws) = v.get("active_workspaces") {
                 if let Some(items) = ws.as_array() {
                     for w in items {

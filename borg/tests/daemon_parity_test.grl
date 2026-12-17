@@ -933,6 +933,8 @@ fn test_mcp_lsp(t: &mut Tally, mock: &str) {
     models := sub(&rpc(&mut picker, &mut d, 1, "models.list", "{}"), b"result");
     settings := sub(&rpc(&mut picker, &mut d, 2, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&other)}\"}}"), b"result");
     check(t, (sub(&models, b"model_entries").len() > 0) && (text_at(&settings, b"model") == "claude-opus-5-5"), "lsp: a new client gets models and settings during a scan");
+    status := sub(&rpc(&mut picker, &mut d, 3, "agent_mcp.call", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&other)}\",\"name\":\"runtime_exec\",\"arguments\":{{\"code\":\"s = borg.lsp_status(); print(s.get('busy'), len(s['supported_servers']))\"}}}}"), b"result");
+    check(t, contains(text_at(&status, b"content").bytes(), b"True 17"), "lsp: another session's cell gets status while the scan is busy");
     rpc_close(&picker);
     d.submit_prompt(oi, b"hello", false);
     check(t, spin_idle(&mut d, oi, 5000) && contains(journal(&d, &other).text.bytes(), b"Thought it through."), "lsp: another turn completes during a scan");

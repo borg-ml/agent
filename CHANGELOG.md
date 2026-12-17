@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- `borg.lsp_status()` no longer waits behind another session’s workspace scan. When the language server pool is busy it returns the supported servers and `busy: true` immediately; active server details are unavailable until the pool is free.
+
 - Fixed the TUI getting stuck on `running` when a background cell called another tool after the answer. Late tool updates still appear in the transcript without restarting the finished turn.
 
 - Agents can resume their own paused goals without losing progress. Blocked, complete and cleared goals still require authorization. Refused updates now report the actual state, and the TUI no longer describes failed or cancelled calls as successful.
