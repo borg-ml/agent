@@ -2,6 +2,7 @@ module ui_window;
 use ffi_media;
 use ui_geometry;
 use ui_type;
+use ui_fonts;
 use host;
 use ui_preferences;
 
@@ -108,19 +109,19 @@ pub struct Window {
 
 fn face() -> u8[] {
     path := host::env("BORG_UI_FONT");
-    if path.len() > 0 { return host::read_file(&path); }
+    if path.len() > 0 { return ui_fonts::read(&path); }
     for p in ["/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"] {
-        data := host::read_file(p);
+        data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
-    []
+    ui_fonts::installed(false)
 }
 
 fn alternate() -> u8[] {
     path := host::env("BORG_UI_FALLBACK");
-    if path.len() > 0 { return host::read_file(&path); }
+    if path.len() > 0 { return ui_fonts::read(&path); }
     for p in ["/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"] {
-        data := host::read_file(p);
+        data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
     []
@@ -128,9 +129,11 @@ fn alternate() -> u8[] {
 
 fn monospace(font: &[u8]) -> u8[] {
     for p in ["/usr/share/fonts/TTF/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"] {
-        data := host::read_file(p);
+        data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
+    matched := ui_fonts::installed(true);
+    if matched.len() > 0 { return matched; }
     font.copy()
 }
 

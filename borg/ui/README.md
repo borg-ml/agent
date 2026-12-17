@@ -72,7 +72,10 @@ blobs up to 4 MiB. The client requests one blob at a time and retains up to
 12 fitted textures per window. Larger or missing images show the caption.
 
 Set `BORG_UI_FONT` to a trusted outline font file to override Adwaita Sans
-or DejaVu Sans. For missing clusters the UI also looks for Noto Sans CJK
+or DejaVu Sans. On Linux, `BORG_UI_FONTCONFIG=1` enables `/usr/bin/fc-match`
+as a last resort when the usual UI or monospace font paths are absent. Use
+only with trusted local font configuration. An explicit `BORG_UI_FONT`
+still takes precedence. For missing clusters the UI also looks for Noto Sans CJK
 Regular in `/usr/share/fonts/{noto-cjk,opentype/noto}`. Set `BORG_UI_FALLBACK`
 to choose another trusted outline font (face zero). Wrapping currently handles
 left-to-right text. Unsupported glyphs retain the missing-glyph box. The v2 client uses an in-memory
