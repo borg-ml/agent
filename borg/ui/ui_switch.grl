@@ -1,0 +1,66 @@
+module ui_switch;
+use borg_types;
+use ui_edit;
+use ui_sessions;
+use ui_type;
+use ui_window;
+
+@no_alloc fn fold(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+// Fold ASCII only, preserving exact UTF-8 matches without copying either field.
+@no_alloc fn contains(text: &[u8], query: &[u8]) -> bool {
+    if query.len() > text.len() { return false; }
+    for i in (text.len() - query.len() + 1) {
+        mut j: u64 = 0;
+        while j < query.len() && fold(text[i + j]) == fold(query[j]) { j += 1; }
+        if j == query.len() { return true; }
+    }
+    false
+}
+
+pub struct Search {
+    pub open: bool = false,
+    pub query: ui_edit::Editor,
+    pub hits: u64[],
+    pub cursor: u64 = 0,
+    focus: borg_types::Uuid
+}
+
+pub fn new() -> Search {
+    Search { query: ui_edit::empty(), hits: [], focus: borg_types::Uuid::nil(), .. }
+}
+
+impl Search {
+    // Keep the highlighted identity when live summaries reorder the list.
+    pub fn refresh(&mut self, app: &ui_sessions::Browser) {
+        self.cursor = 0;
+        self.hits.clear();
+        q := self.query.text();
+        for i in app.rows.len() {
+            row := &app.rows[i];
+            if q.len() == 0 || contains(row.title.bytes(), q) || contains(row.cwd.bytes(), q) {
+                if row.id.eq(&self.focus) { self.cursor = self.hits.len(); }
+                self.hits.push(i);
+            }
+        }
+        if self.hits.len() > 0 { self.focus = app.rows[self.hits[self.cursor]].id; }
+    }
+
+    pub fn begin(&mut self, app: &ui_sessions::Browser) {
+        self.open = true;
+        if app.cursor < app.rows.len() { self.focus = app.rows[app.cursor].id; }
+    }
+
+    pub fn key(&mut self, code: u32, app: &ui_sessions::Browser, w: &ui_window::Window) {
+        if code == 42 {
+            style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
+            lines := ui_type::layout(&w.font, self.query.text(), style, 4096.0);
+            self.query.delete(&lines, false);
+        }
+        if code == 82 && self.cursor > 0 { self.cursor -= 1; }
+        if code == 81 && self.cursor + 1 < self.hits.len() { self.cursor += 1; }
+        if self.cursor < self.hits.len() { self.focus = app.rows[self.hits[self.cursor]].id; }
+    }
+}

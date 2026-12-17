@@ -5,6 +5,7 @@ use ui_geometry;
 use ui_rows;
 use ui_reading;
 use ui_sessions;
+use ui_switch;
 use ui_composer;
 use ui_review;
 use borg_types;
@@ -22,28 +23,41 @@ fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
 
 fn new_button(width: i64) -> ui_geometry::Rect { rect(width - 190, 10, 174, 30) }
 
-fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui_rows::View {
+fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search, first: u64) -> ui_rows::View {
     width := w.width;
     height := w.height;
-    count := app.rows.len();
-    position := (app.cursor + 1).min(count);
-    list := ui_rows::reveal(rect(12, 60, width - 24, height - 108), 62, count, first, app.cursor);
+    if search.open { search.refresh(app); }
+    count := if search.open { search.hits.len() } else { app.rows.len() };
+    cursor := if search.open { search.cursor } else { app.cursor };
+    position := (cursor + 1).min(count);
+    list := ui_rows::reveal(rect(12, 60, width - 24, height - 108), 62, count, first, cursor);
     w.fill(rect(0, 0, width + 1, height + 1), BG);
-    w.label(24, 33, 98, "Sessions", TEXT, 20.0, 600.0);
-    if width >= 430 { w.label(128, 33, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
-    button := new_button(width);
-    if app.online && width >= 540 { w.label(button.x - 96, 31, 92, "Connected", ACCENT, 13.0, 500.0); }
-    ready := app.online && !app.creating;
-    w.fill(button, if ready { 0x20443e } else { 0x202b34 });
-    action := if app.creating { "Creating…" } else if !app.online { "Connecting…" } else { "+ New session    Ctrl+N" };
-    w.label(button.x + 12, 30, button.w - 20, action, if ready { ACCENT } else { MUTED }, 13.0, 550.0);
+    if search.open {
+        w.fill(rect(12, 8, width - 24, 34), 0x202b34);
+        display := search.query.display();
+        if display.len() == 0 { w.label(24, 31, width - 150, "Find by title or directory…", MUTED, 15.0, 400.0); }
+        else { w.label(24, 31, width - 150, &display.text(), TEXT, 15.0, 400.0); }
+        w.label(width - 112, 31, 94, f"{position} of {count}", ACCENT, 13.0, 500.0);
+    } else {
+        w.label(24, 33, 98, "Sessions", TEXT, 20.0, 600.0);
+        if width >= 430 { w.label(128, 33, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
+        button := new_button(width);
+        if app.online && width >= 540 { w.label(button.x - 96, 31, 92, "Connected", ACCENT, 13.0, 500.0); }
+        ready := app.online && !app.creating;
+        w.fill(button, if ready { 0x20443e } else { 0x202b34 });
+        action := if app.creating { "Creating…" } else if !app.online { "Connecting…" } else { "+ New session    Ctrl+N" };
+        w.label(button.x + 12, 30, button.w - 20, action, if ready { ACCENT } else { MUTED }, 13.0, 550.0);
+    }
     w.divider(49, EDGE);
-    if app.online && count == 0 { w.label(24, 94, width - 48, "No local sessions yet.", MUTED, 14.0, 400.0); }
+    if app.online && count == 0 {
+        w.label(24, 94, width - 48, if search.open { "No matches" } else { "No local sessions yet." }, MUTED, 14.0, 400.0);
+    }
     for i in list.first..list.end {
-        row := &app.rows[i];
+        index := if search.open { search.hits[i] } else { i };
+        row := &app.rows[index];
         r := ui_rows::row(list, i) ?? continue;
         active := row.id.eq(&app.active);
-        if i == app.cursor {
+        if i == cursor {
             w.fill(r, 0x202b34);
             w.fill(rect(r.x, r.y + 9, 2, r.h - 18), ACCENT);
         }
@@ -54,8 +68,9 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui
         if active { w.label(width - 65, r.y + 25, 48, if app.live { "Live" } else { "Sync" }, ACCENT, 13.0, 550.0); }
     }
     w.divider(height - 44, EDGE);
-    if app.error.len() > 0 { w.label(24, height - 17, width - 48, &app.error, 0xffb28a, 13.0, 450.0); }
-    else { w.label(24, height - 17, width - 48, "↑ ↓   Select      Enter   Open      Esc   Quit", MUTED, 13.0, 450.0); }
+    if search.open { w.label(24, height - 17, width - 48, "↑ ↓   Select    Enter   Open    Esc   Cancel", MUTED, 13.0, 450.0); }
+    else if app.error.len() > 0 { w.label(24, height - 17, width - 48, &app.error, 0xffb28a, 13.0, 450.0); }
+    else { w.label(24, height - 17, width - 48, "Ctrl+K   Find    ↑ ↓   Select    Enter   Open    Esc   Quit", MUTED, 13.0, 450.0); }
     w.present();
     list
 }
@@ -64,6 +79,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     w.resize();
     mut reading := false;
     mut opening := false;
+    mut search := ui_switch::new();
     mut drafts := ui_composer::Composer[];
     mut draft: u64 = 0;
     mut editing := false;
@@ -89,7 +105,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
         problem := viewer.poll();
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
         if app.dirty {
-            if reading {
+            if reading && !search.open {
                 width := w.width;
                 height := w.height;
                 w.fill(rect(0, 0, width + 1, height + 1), BG);
@@ -110,7 +126,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 reader.paint(w, app, bottom);
                 if app.live && app.transcript.len() == 0 { w.label(24, 88, width - 48, "No messages yet", MUTED, 15.0, 400.0); }
                 w.present();
-            } else { list = draw(w, app, list.first); }
+            } else { list = draw(w, app, &mut search, list.first); }
             app.dirty = false;
         }
         event := ui_window::wait(if app.online && !app.active.is_nil() && !app.live { 16 } else { 80 }) ?? continue;
@@ -122,6 +138,47 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
         if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
             w.resize();
             app.dirty = true;
+        }
+        // A held Enter used to open a session must never submit its existing draft.
+        if e.kind == 0x300 && (e.code == 40 || e.code == 41) && e.repeat != 0 && !editing { continue; }
+        if search.open {
+            if e.kind != 0x300 && e.kind != 0x302 && e.kind != 0x303 && e.kind != 0x401 { continue; }
+            app.dirty = true;
+            if e.kind == 0x302 || e.kind == 0x303 {
+                if e.kind == 0x302 { search.query.mark(&ui_window::input(e)); }
+                else { search.query.insert(&ui_window::input(e)); }
+                continue;
+            }
+            if search.query.marked().len() != 0 {
+                if e.kind == 0x300 && e.code == 41 { search.query.cancel(); }
+                continue;
+            }
+            if e.kind == 0x300 && e.code == 41 && e.repeat == 0 {
+                search = ui_switch::new();
+                if !reading { w.typing(false); }
+                continue;
+            }
+            if e.kind == 0x300 { search.key(e.code, app, w); }
+            click := e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e);
+            if click {
+                let Some(i) = ui_rows::hit(list, e.x.i64(), e.y.i64()) else { continue; };
+                search.cursor = i;
+            }
+            if (click || (e.kind == 0x300 && e.code == 40)) && app.online && !app.pending && search.cursor < search.hits.len() {
+                app.cursor = search.hits[search.cursor];
+                search = ui_switch::new();
+                reading = false;
+                opening = true;
+            }
+            continue;
+        }
+        if e.kind == 0x300 && e.code == 14 && e.repeat == 0 && (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0xf03) == 0 &&
+            !app.creating && !app.pending && !editing && (!reading || !drafts[draft].composing()) {
+            search.begin(app);
+            reader.dragging = false;
+            if !reading { w.typing(true); }
+            app.dirty = true;
+            continue;
         }
         if reading {
             if editing && app.reviewing() {
@@ -239,7 +296,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
 fn main() -> u64 {
     args := env::args();
     if args.len() != 1 {
-        println("Usage: borg ui\nBrowse local sessions. Ctrl+N to create, Up/Down to select, Enter or click to resume, Esc to quit.");
+        println("Usage: borg ui\nBrowse local sessions. Ctrl+K to find, Ctrl+N to create, Up/Down to select, Enter or click to resume, Esc to quit.");
         return if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { 0 } else { 2 };
     }
     let Some(browser) = ui_sessions::Browser::open() else {
