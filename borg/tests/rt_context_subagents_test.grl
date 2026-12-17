@@ -613,7 +613,9 @@ fn team_bus(t: &mut Tally, dir: &str) {
     check(t, bus.get_message_status(&steer).expect("get_message_status succeeds").state == .Acked, "bus: acked");
     check(t, bus.list_unread(&x, true).expect("list_unread succeeds").len() == 1 && bus.list_unread(&x, false).expect("list_unread succeeds").len() == 0, "bus: ack on read clears inbox");
     sent := bus.broadcast_team(root, "all hands", .Queue).expect("broadcast_team succeeds");
-    check(t, sent.len() == 2 && !bus.get_message_status(&sent[0]).expect("get_message_status succeeds").wake && bus.get_message_status(&sent[1]).expect("get_message_status succeeds").to.eq(&y), "bus: broadcast to every other member");
+    sent0 := bus.get_message_status(&sent[0]).expect("get_message_status succeeds");
+    sent1 := bus.get_message_status(&sent[1]).expect("get_message_status succeeds");
+    check(t, sent.len() == 2 && !sent0.wake && sent1.to.eq(&y), "bus: broadcast to every other member");
     close_store(st);
 
     st2 := open_store(dir);
