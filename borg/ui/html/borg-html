@@ -1,0 +1,41 @@
+#!/bin/sh -p
+# No network, profile, host bus, devices or working tree in either mode.
+set -eu
+PATH=/usr/bin:/bin
+export PATH
+ulimit -c 0
+[ "$#" = 1 ] || exit 2
+helper=$(dirname "$(readlink -f -- "$0")")/borg-html-gtk
+case $1 in
+    --preview)
+        set -- --dir /tmp/.X11-unix --dir /var/lib/xkb --setenv GDK_BACKEND x11 \
+            /usr/bin/xvfb-run -a -w 0 -s '-screen 0 1024x768x24 -extension GLX' /renderer --preview ;;
+    --view)
+        if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            case $WAYLAND_DISPLAY in */*) exit 2;; esac
+            socket=${XDG_RUNTIME_DIR:?}/$WAYLAND_DISPLAY
+            [ -S "$socket" ] || exit 2
+            set -- --ro-bind "$socket" /tmp/runtime/display --setenv WAYLAND_DISPLAY display \
+                --setenv GDK_BACKEND wayland /renderer --view
+        else
+            case ${DISPLAY:-} in :[0-9]*) ;; *) exit 2;; esac
+            n=${DISPLAY#:}; n=${n%.0}
+            case $n in *[!0-9]*) exit 2;; esac
+            socket=/tmp/.X11-unix/X$n
+            [ -S "$socket" ] || exit 2
+            set -- --ro-bind "$socket" "$socket" --setenv DISPLAY ":$n" --setenv GDK_BACKEND x11 /renderer --view
+            auth=${XAUTHORITY:-$HOME/.Xauthority}
+            if [ -f "$auth" ]; then set -- --ro-bind "$auth" /tmp/home/.Xauthority "$@"; fi
+        fi ;;
+    *) exit 2 ;;
+esac
+exec /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
+    --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
+    --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+    --ro-bind "$helper" /renderer --dev /dev --proc /proc --tmpfs /tmp --chdir /tmp \
+    --dir /sys/block --dir /sys/dev --dir /sys/bus --dir /sys/devices --dir /sys/class \
+    --perms 0700 --dir /tmp/home --perms 0700 --dir /tmp/runtime \
+    --setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/runtime \
+    --setenv LANG C.UTF-8 --setenv NO_AT_BRIDGE 1 --setenv GSETTINGS_BACKEND memory \
+    --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv WEBKIT_DISABLE_DMABUF_RENDERER 1 \
+    --setenv __EGL_VENDOR_LIBRARY_FILENAMES /usr/share/glvnd/egl_vendor.d/50_mesa.json "$@"

@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- `borg.preview_html(html)` returns a private screenshot to the model, document height and console messages with the optional Linux WebKit helper. Publishing source remains separate.
+
 - The optional graphical client can now edit, review, run and stop local Python and Bun cells without replacing the chat draft.
 
 - In a local terminal session, `/cell` edits the latest published code. Enter reviews, F5 runs once and `/cell stop` cancels.

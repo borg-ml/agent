@@ -18,6 +18,31 @@ source, not a screenshot. Each accepts up to 48 KiB of UTF-8 without control
 characters other than tabs and line breaks. Source is part of shared session
 history. Do not publish credentials. This does not turn Markdown into live code.
 
+## Previewing self-contained HTML (optional Linux helper)
+
+`borg.preview_html(html)` (Bun: `await borg.preview_html(html)`) returns
+`height` (document pixels, at least the viewport height) and up to 24 console
+lines as untrusted metadata. The model receives the visible 1024 × 768 PNG
+separately. This samples once about 400 ms after load. It does not publish an
+artifact. Use `borg.show_html(html)` separately for a durable user-facing copy.
+Both accept up to 48 KiB. Keep inline scripts and styles self-contained.
+
+On a Linux system with merged `/usr`, WebKitGTK 4.1 ≥ 2.42 development files,
+`pkg-config`, `cc`, Bubblewrap with nested user namespaces and `--perms`,
+`xvfb-run`, Xvfb and `xauth`, build both helper files together:
+
+```sh
+borg/ui/html/build.sh borg/build
+```
+
+Install `borg-html` and `borg-html-gtk` next to `borgd`. Preview uses a private
+X server and network namespace, temporary storage, an ephemeral WebKit session
+and a sandboxed opaque iframe with no host bridge. The helper cannot use
+remote resources or workspace paths. Missing isolation support is an error,
+not permission to open HTML in a normal browser. Preview has a timeout but no
+separate memory quota. No GTK or WebKit dependency is linked into the CLI,
+terminal or daemon.
+
 ## Showing images to the user
 
 `show_image({"paths":["/absolute/path/capture.png"],"caption":"Optional caption"})`

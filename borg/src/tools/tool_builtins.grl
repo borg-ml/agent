@@ -816,6 +816,15 @@ pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
     }
 }
 
+// Nonblocking write: zero means try again, negative means broken pipe.
+pub fn write_some(fd: i64, data: &[u8]) -> i64 {
+    n := unsafe { c_write(fd.i32(), data) };
+    if n >= 0 { return n; }
+    e := ffi_sys::errno();
+    if e == ffi_sys::EAGAIN || e == ffi_sys::EINTR { return 0; }
+    -1
+}
+
 // Writes all of `data` to the non-blocking `fd`, waiting for room; false on a broken pipe.
 pub fn write_all_fd(fd: i64, data: &[u8]) -> bool {
     mut off: u64 = 0;

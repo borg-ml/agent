@@ -129,6 +129,10 @@ class _Calls:
         """Publish source for review without executing it."""
         return self.tool("show_code", {"runtime": runtime, "code": code})
 
+    def preview_html(self, html):
+        """Inspect an isolated screenshot and return document height and untrusted console messages. Does not publish."""
+        return self.call("preview_html", {"html": html})
+
     def show_html(self, html):
         """Publish a self-contained HTML document, not a model preview."""
         return self.tool("show_html", {"html": html})
