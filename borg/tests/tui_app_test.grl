@@ -2583,7 +2583,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     png1 := u8[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,254,146,239,0,0,0,0,73,69,78,68,174,66,96,130];
     kapp.state.viewport.follow_tail = false;
     bid := u8[7; 32];
-    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png1 });
+    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png1.copy() });
     mut kim := tui_widgets::Item::new(.Image, 50);
     kim.img_w = 800;
     kim.img_h = 800;
@@ -2600,6 +2600,33 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     out2 := frame(&mut kapp, 3010);
     check(st, "opening an overlay clears Kitty graphics and suppresses redrawing over modal",
         !kapp.kitty_drawn && out2.find("\x1b_Ga=d,d=a,q=2\x1b\\").is_some());
+
+    // DA1 attribute 4 upgrades a half-block fallback (e.g. foot with TERM=xterm-256color) to Sixel,
+    // skips redundant Sixel re-emits when unrelated cells change, and clears on overlay.
+    mut sapp := tui_app::AppController::new(80, 14);
+    sapp.state.viewport.follow_tail = false;
+    sapp.img_probe_pending = true;
+    sapp.feed_input("\x1b[?62;4;22;28;52c");
+    check(st, "DA1 reply with attribute 4 switches fallback to Sixel",
+        !sapp.img_probe_pending && (sapp.img_proto == .Sixel));
+    sapp.blob_cache.push(tui_app::BlobEntry { blob_id: u8[7; 32], data: png1 });
+    mut sim := tui_widgets::Item::new(.Image, 50);
+    sim.img_w = 800;
+    sim.img_h = 800;
+    sim.ref_id = u8[7; 32];
+    sim.text = "tall.png".bytes().copy();
+    sapp.model.items.push(sim);
+    sout1 := frame(&mut sapp, 3020);
+    check(st, "Sixel emits DCS q payload even when vertically clipped",
+        sout1.find("\x1bP0;1;0q").is_some());
+    sapp.state.dirty.mark(tui_state::DIRTY_STATUS);
+    sout_idle := frame(&mut sapp, 3030);
+    check(st, "unrelated status repaint does not re-emit Sixel payload",
+        sout_idle.find("\x1bP0;1;0q").is_none());
+    sapp.open_palette();
+    sout2 := frame(&mut sapp, 3040);
+    check(st, "opening an overlay suppresses Sixel over modal",
+        sout2.find("\x1bP0;1;0q").is_none());
 }
 
 // Model menu exposes OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode, and Mistral Vibe

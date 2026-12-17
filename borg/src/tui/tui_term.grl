@@ -783,6 +783,55 @@ impl CellGrid {
         self.dirty_rows = bool[true; rows.u64()];
         true
     }
+    // Marks `[x..x+w, y..y+h)` stale so `render` repaints background cells over cleared
+    // cell-backed terminal graphics (Sixel, iTerm2, half-blocks).
+    pub fn invalidate_rect(&mut self, x: u16, y: u16, w: u16, h: u16) {
+        cols := self.next.cols.u64();
+        rows := self.next.rows.u64();
+        if (self.prev.cells.len() != cols * rows) || (self.dirty_rows.len() != rows) {
+            return;
+        }
+        x0 := x.u64().min(cols);
+        x1 := (x.u64() + w.u64()).min(cols);
+        y0 := y.u64().min(rows);
+        y1 := (y.u64() + h.u64()).min(rows);
+        if (x0 >= x1) || (y0 >= y1) {
+            return;
+        }
+        for ry in y0..y1 {
+            self.dirty_rows[ry] = true;
+            row_start := ry * cols;
+            for cx in x0..x1 {
+                self.prev.cells[row_start + cx] = STALE;
+            }
+        }
+    }
+    // True when the next `render` will overwrite at least one cell inside `[x..x+w, y..y+h)`.
+    pub fn rect_has_diff(&self, x: u16, y: u16, w: u16, h: u16) -> bool {
+        cols := self.next.cols.u64();
+        rows := self.next.rows.u64();
+        if (self.prev.cells.len() != cols * rows) || (self.dirty_rows.len() != rows) {
+            return true;
+        }
+        x0 := x.u64().min(cols);
+        x1 := (x.u64() + w.u64()).min(cols);
+        y0 := y.u64().min(rows);
+        y1 := (y.u64() + h.u64()).min(rows);
+        for ry in y0..y1 {
+            if !self.dirty_rows[ry] {
+                continue;
+            }
+            row_start := ry * cols;
+            for cx in x0..x1 {
+                i := row_start + cx;
+                c := self.next.cells[i];
+                if (c.width != 0) && (self.prev.cells[i] != c) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     pub fn render(&mut self, out: &mut u8[]) -> u64 {
         cols := self.next.cols.u64();
         rows := self.next.rows.u64();

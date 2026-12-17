@@ -1854,6 +1854,8 @@ pub struct ImgRenderEntry {
     pub proto: ffi_media::BorgImgProtocol,
     pub cols: u16,
     pub full_rows: u16,
+    pub skip_rows: u16,
+    pub vis_rows: u16,
     pub cell_w: u32,
     pub cell_h: u32,
     kitty_id: u32,
@@ -2145,6 +2147,7 @@ pub struct AppController {
     redo_stack: u8[][],
     // Image blob requests, in-flight downloads, and decoded-ready raw blob cache.
     pub img_proto: ffi_media::BorgImgProtocol,
+    pub img_probe_pending: bool,
     pending_blobs: PendingBlob[],
     pub blob_rx: BlobRx[],
     pub blob_cache: BlobEntry[],
@@ -2220,6 +2223,7 @@ pub struct AppController {
     last_kitty_key: u64,
     // Cached rendered image escapes / Kitty image IDs (bounded to 16 entries).
     pub img_cache: ImgRenderEntry[],
+    prev_img_rects: tui_term::Rect[],
     image_hits: ImageHit[],
     pressed_image: u8[],
     pending_image: u8[],
@@ -2296,6 +2300,7 @@ impl AppController {
             pending_uploads: PendingUploadPrompt[],
             redo_stack: u8[][],
             img_proto: .Halfblock,
+            img_probe_pending: false,
             pending_blobs: PendingBlob[],
             blob_rx: BlobRx[],
             blob_cache: BlobEntry[],
@@ -2346,6 +2351,7 @@ impl AppController {
             kitty_drawn: false,
             last_kitty_key: 0,
             img_cache: ImgRenderEntry[],
+            prev_img_rects: tui_term::Rect[],
             image_hits: ImageHit[],
             pressed_image: u8[],
             pending_image: u8[],
@@ -5320,8 +5326,28 @@ impl AppController {
                     self.focus_dirty = true;
                 }
             },
-            .Unknown(_) => {}
+            .Unknown(seq) => {
+                if self.img_probe_pending && (self.img_proto == .Halfblock) {
+                    self.apply_da1_reply(&seq);
+                }
+            }
         }
+    }
+
+    fn apply_da1_reply(&mut self, seq: &[u8]) {
+        if (seq.len() < 4) || (seq[0] != 27) || (seq[1] != b'[') || (seq[2] != b'?') || (seq[seq.len() - 1] != b'c') {
+            return;
+        }
+        self.img_probe_pending = false;
+        p := tui_widgets::detect_image_protocol_with_da1(u8[], u8[], u8[], seq);
+        if p == self.img_proto {
+            return;
+        }
+        self.img_proto = p;
+        self.img_cache.clear();
+        self.last_kitty_key = 0;
+        self.img_dirty = true;
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -9114,9 +9140,9 @@ impl AppController {
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
     }
 
-    fn find_img_cache(&self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16, cw: u32, ch: u32) -> u64? {
+    fn find_img_cache(&self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16, skip_rows: u16, vis_rows: u16, cw: u32, ch: u32) -> u64? {
         for i, e in &self.img_cache {
-            if (e.proto == proto) && (e.cols == cols) && (e.full_rows == full_rows) && (e.cell_w == cw) && (e.cell_h == ch) && (e.blob_id == bid) {
+            if (e.proto == proto) && (e.cols == cols) && (e.full_rows == full_rows) && (e.skip_rows == skip_rows) && (e.vis_rows == vis_rows) && (e.cell_w == cw) && (e.cell_h == ch) && (e.blob_id == bid) {
                 return Some(i);
             }
         }
@@ -9222,7 +9248,10 @@ impl AppController {
             if bid.len() == 0 {
                 continue;
             }
-            mut idx := self.find_img_cache(&bid, self.img_proto, slot.cols, slot.full_rows, cw, ch);
+            sixel_crop := (self.img_proto == .Sixel) && ((slot.skip_rows != 0) || (slot.rows != slot.full_rows));
+            key_skip := if sixel_crop { slot.skip_rows } else { 0u16 };
+            key_rows := if sixel_crop { slot.rows } else { slot.full_rows };
+            mut idx := self.find_img_cache(&bid, self.img_proto, slot.cols, slot.full_rows, key_skip, key_rows, cw, ch);
             mut tx_bytes := u8[];
             mut evict_kitty_id: u32 = 0;
             if idx.is_none() {
@@ -9256,6 +9285,8 @@ impl AppController {
                         proto: .Kitty,
                         cols: slot.cols,
                         full_rows: slot.full_rows,
+                        skip_rows: 0,
+                        vis_rows: slot.full_rows,
                         cell_w: cw,
                         cell_h: ch,
                         kitty_id: kid,
@@ -9266,7 +9297,11 @@ impl AppController {
                     });
                     idx = Some(self.img_cache.len() - 1);
                 } else {
-                    (esc, fit) := tui_widgets::render_image_px(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32(), cw, ch);
+                    (esc, fit) := if sixel_crop {
+                        tui_widgets::render_sixel_crop_px(&self.blob_cache[bi].data, slot.cols.u32(), slot.full_rows.u32(), slot.skip_rows.u32(), slot.rows.u32(), cw, ch)
+                    } else {
+                        tui_widgets::render_image_px(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32(), cw, ch)
+                    };
                     if esc.len() == 0 {
                         continue;
                     }
@@ -9279,6 +9314,8 @@ impl AppController {
                         proto: self.img_proto,
                         cols: slot.cols,
                         full_rows: slot.full_rows,
+                        skip_rows: key_skip,
+                        vis_rows: key_rows,
                         cell_w: cw,
                         cell_h: ch,
                         kitty_id: 0,
@@ -9336,7 +9373,7 @@ impl AppController {
                     pos = if end < esc.len() { end + 1 } else { end };
                     src_row += 1;
                 }
-            } else if (slot.skip_rows == 0) && (slot.rows == slot.full_rows) {
+            } else if (self.img_proto == .Sixel) || ((slot.skip_rows == 0) && (slot.rows == slot.full_rows)) {
                 out.append("\x1b[");
                 tui_term::push_dec(out, slot.y.u64() + 1);
                 out.push(b';');
@@ -9353,10 +9390,14 @@ impl AppController {
             w := if stretch { slot.cols } else { slot.cols.min(ce.fit.cols.u16()) };
             h := if stretch { slot.rows } else { slot.rows.min(sub(ce.fit.rows.u64(), slot.skip_rows.u64()).u16()) };
             if (w != 0) && (h != 0) {
+                r := tui_term::Rect { x: slot.x, y: slot.y, w: w, h: h };
                 self.image_hits.push(ImageHit {
-                    rect: tui_term::Rect { x: slot.x, y: slot.y, w: w, h: h },
+                    rect: r,
                     blob_id: ce.blob_id.copy()
                 });
+                if self.img_proto != .Kitty {
+                    self.prev_img_rects.push(r);
+                }
             }
         }
         if any {
@@ -10656,28 +10697,45 @@ impl AppController {
             tui_widgets::draw(&mut self.grid, &mut self.state, &mut self.model);
             extra_pages += 1;
         }
-        self.grid.render(out);
-        if (out.len() != start) || img_redraw {
-            self.img_dirty = false;
-            (otag, _) := tui_widgets::top_overlay(&self.state);
-            // Modal overlays hide every placement. Floating panels mask standalone Kitty tiles
-            // themselves, but overlapping card attachments must be removed and restored.
-            overlay_blocks := (otag != 0) && (otag != 8);
-            mut kkey: u64 = if overlay_blocks { 1 } else { 2 };
-            if !overlay_blocks {
-                kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
-                for sl in &self.model.image_slots {
-                    if sl.on_card && self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
-                        continue;
-                    }
-                    layer: u64 = if sl.on_card { 1 } else { 0 };
-                    kkey = (kkey ^ (sl.item * 2 + layer)).wrap_mul(1099511628211);
-                    kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
-                    kkey = (kkey ^ ((sl.full_rows.u64() << 16) | sl.skip_rows.u64())).wrap_mul(1099511628211);
+        (otag, _) := tui_widgets::top_overlay(&self.state);
+        // Modal overlays hide every placement. Floating panels mask standalone Kitty tiles
+        // themselves, but overlapping card attachments and cell-backed graphics must clear/restore.
+        overlay_blocks := (otag != 0) && (otag != 8);
+        non_kitty := self.img_proto != .Kitty;
+        mut kkey: u64 = if overlay_blocks { 1 } else { 2 };
+        if !overlay_blocks {
+            kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
+            for sl in &self.model.image_slots {
+                if (non_kitty || sl.on_card) && self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
+                    continue;
+                }
+                layer: u64 = if sl.on_card { 1 } else { 0 };
+                kkey = (kkey ^ (sl.item * 2 + layer)).wrap_mul(1099511628211);
+                kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
+                kkey = (kkey ^ ((sl.full_rows.u64() << 16) | sl.skip_rows.u64())).wrap_mul(1099511628211);
+            }
+        }
+        layout_changed := img_redraw || (kkey != self.last_kitty_key);
+        if non_kitty && layout_changed && (self.prev_img_rects.len() != 0) {
+            for r in &self.prev_img_rects {
+                self.grid.invalidate_rect(r.x, r.y, r.w, r.h);
+            }
+        }
+        mut prev_touched := false;
+        if non_kitty && !layout_changed && (self.prev_img_rects.len() != 0) {
+            for r in &self.prev_img_rects {
+                if self.grid.rect_has_diff(r.x, r.y, r.w, r.h) {
+                    prev_touched = true;
+                    break;
                 }
             }
-            if img_redraw || (kkey != self.last_kitty_key) || (self.img_proto != .Kitty) {
+        }
+        self.grid.render(out);
+        if (out.len() != start) || img_redraw || (non_kitty && layout_changed) {
+            self.img_dirty = false;
+            if layout_changed || (non_kitty && prev_touched) {
                 self.image_hits.clear();
+                self.prev_img_rects.clear();
                 self.last_kitty_key = kkey;
                 clear_kitty := (self.img_proto == .Kitty) && self.kitty_drawn;
                 if !overlay_blocks && (self.model.image_slots.len() != 0) {
@@ -12124,7 +12182,9 @@ pub fn run(opts: RunOptions) -> i32 {
     size := tm.size;
     mut app := AppController::new(size.cols, size.rows);
     app.set_cell_pixels(tm.cell_w, tm.cell_h, tm.cell_known);
-    app.img_proto = detect_image_protocol_with_env(&env_or("BORG_IMAGE_PROTOCOL"), &env_or("TERM"), &env_or("TERM_PROGRAM"), &env_or("GHOSTTY_RESOURCES_DIR"), &env_or("KITTY_WINDOW_ID"), &env_or("WEZTERM_PANE"));
+    req_proto := env_or("BORG_IMAGE_PROTOCOL");
+    app.img_proto = detect_image_protocol_with_env(&req_proto, &env_or("TERM"), &env_or("TERM_PROGRAM"), &env_or("GHOSTTY_RESOURCES_DIR"), &env_or("KITTY_WINDOW_ID"), &env_or("WEZTERM_PANE"));
+    app.img_probe_pending = (req_proto.len() == 0) && (app.img_proto == .Halfblock);
     app.tmux = env_or("TMUX").len() != 0;
     app.model.cwd = opts.cwd.copy();
     app.model.home = borg_paths::home();
@@ -12198,6 +12258,9 @@ pub fn run(opts: RunOptions) -> i32 {
     mut cleanup_armed := false;
     mut out := u8[];
     tui_term::enter_modes(&mut out, opts.alt_screen);
+    if app.img_probe_pending {
+        out.append("\x1b[c");
+    }
     write_fd(1, &out);
     sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
     mut input := u8[0; 65536];
@@ -12241,6 +12304,7 @@ pub fn run(opts: RunOptions) -> i32 {
             sz := tm2.size;
             app.grid = tui_term::CellGrid::new(sz.cols, sz.rows);
             app.img_cache.clear();
+            app.prev_img_rects.clear();
             app.kitty_drawn = false;
             app.last_kitty_key = 0;
             app.img_dirty = true;
