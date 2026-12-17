@@ -119,7 +119,7 @@ impl Composer {
         } else if self.rejected || self.lines.len() == 0 {
             w.label(x, height - 17, width, "Invalid edit or over 4096 bytes", 0xffb28a, 13.0, 450.0);
         } else {
-            hint := if code { "Ctrl+Enter   Review      Esc   Discard cell" } else if app.transcript.running_cell() != 0 { "Ctrl+Shift+.   Stop cell      F5   Edit cell" } else if app.running { "Ctrl+.   Stop      Enter   Steer" } else { "Enter   Send      Shift+Enter   New line      F5   Edit cell      Esc   Sessions" };
+            hint := if code { "Ctrl+Enter   Review      Esc   Discard cell" } else if app.transcript.running_cell() != 0 { "Ctrl+Shift+.   Stop cell      F5   Edit cell" } else if app.running { "Ctrl+.   Stop      Enter   Steer" } else { "Enter   Send    Shift+Enter   New line    Ctrl+Shift+P   Actions    F5   Edit cell    Esc   Sessions" };
             w.label(x, height - 17, width, hint, 0x97a5b5, 13.0, 450.0);
         }
         if code { self.top - 43 } else { self.top - 17 }

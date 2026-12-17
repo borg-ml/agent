@@ -20,8 +20,15 @@ For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 In the session list, press Ctrl+N or click **+ New session** to start in
 Borg's launch directory with the daemon defaults. Press Ctrl+K in the picker
 or chat to filter sessions by title or directory (ASCII case-insensitive).
-Up/Down select, Enter opens and Esc returns with your draft intact. If delivery is uncertain,
-check the list before retrying. Select an existing session with Up/Down
+
+Press **Ctrl+Shift+P** in the session list or chat to find an action by
+name or shortcut. The list offers session search and creation; chat offers
+session search, transcript navigation and the cell editor. For example, type
+`follow` and press Enter to follow the newest messages. Up/Down select,
+Enter opens and Esc returns with your draft and focus intact. The picker
+cannot send a draft, run a cell or approve a request.
+
+If delivery is uncertain, check the list before retrying. Select an existing session with Up/Down
 and open with Enter or click. Escape returns to the
 session list or quits. Scroll with Up/Down, Page Up/Down or the wheel;
 End follows new messages. The conversation includes published code and cell results.
