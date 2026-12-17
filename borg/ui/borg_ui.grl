@@ -139,9 +139,16 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             if e.kind == 0x303 || e.kind == 0x302 {
                 if !app.pending {
                     kind := e.kind;
+                    reader.clear_selection();
                     drafts[draft].input(kind, &ui_window::input(e));
                     app.dirty = true;
                 }
+                continue;
+            }
+            if reader.dragging && (e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1)) {
+                if e.kind == 0x400 && (e.code & 1) == 0 { reader.dragging = false; continue; }
+                if w.coordinates(&mut e) && reader.select(e.x.i64(), e.y.i64(), w.width, false) { app.dirty = true; }
+                if e.kind == 0x402 { reader.dragging = false; }
                 continue;
             }
             if e.kind == 0x403 {
@@ -157,6 +164,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 if e.code == 62 && e.repeat == 0 && !drafts[draft].composing() {
                     editing = cell.edit(app, 0);
                 }
+                if e.code == 6 && (e.y.to_bits() & 0xc0) != 0 && !drafts[draft].composing() && reader.copy(&app.transcript) { continue; }
+                if e.code == 62 || e.code == 76 || e.code == 79 || e.code == 80 || (e.code >= 4 && e.code <= 56) { reader.clear_selection(); }
                 drafts[draft].key(app, e.code, e.y.to_bits());
                 if e.code == 82 || e.code == 75 { reader.step = if e.code == 82 { -1 } else { -8 }; }
                 if e.code == 81 || e.code == 78 { reader.step = if e.code == 81 { 1 } else { 8 }; }
@@ -164,6 +173,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 app.dirty = true;
             }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                reader.clear_selection();
                 block := reader.heading(e.x.i64(), e.y.i64(), w.width);
                 if block != 0 && !drafts[draft].composing() {
                     if let Some(m) = app.transcript.get(app.transcript.locate(block)) {
@@ -173,7 +183,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                     }
                 }
                 else if e.x < 112.0 && e.y < 50.0 && !app.pending { reading = false; }
-                else { drafts[draft].click(app, e.x.i64(), e.y.i64(), w.scale); }
+                else if !reader.select(e.x.i64(), e.y.i64(), w.width, true) { drafts[draft].click(app, e.x.i64(), e.y.i64(), w.scale); }
                 app.dirty = true;
             }
             if !reading {

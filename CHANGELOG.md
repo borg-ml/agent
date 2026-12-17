@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Drag across graphical transcript text and press Ctrl+C to copy source without headings or line breaks introduced by wrapping.
+
 - Workspace diagnostics count queue time toward the 90-second limit. Stalled language-server pipes no longer hold the caller indefinitely.
 
 - Open published HTML explicitly with `/html` in the terminal or its heading in the graphical client. The optional Linux viewer runs locally, never during replay.

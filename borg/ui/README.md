@@ -8,7 +8,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=6f563b670a7afb0028be965af47d03e779e18f8d \
+git clone --revision=3207b184697dda98da5d14950a585e153d6ead7b \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/text/src" -o borg/build/borg-ui borg/ui/borg_ui.grl
@@ -20,6 +20,8 @@ For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 Select with Up/Down and open with Enter or click. Escape returns to the
 session list or quits. Scroll with Up/Down, Page Up/Down or the wheel;
 End follows new messages. The conversation includes published code and cell results.
+Drag to select visible transcript text; Ctrl+C copies the original text
+without headings, images or extra newlines from visual wrapping.
 Enter sends the draft (or steers a running turn); Ctrl+. stops that turn.
 The composer accepts one paragraph up to 4096 UTF-8 bytes. Use Ctrl+A/C/X/V
 for selection and clipboard, Shift+Left/Right to extend, and click to place

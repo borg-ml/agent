@@ -1,15 +1,34 @@
 module ui_reading;
 use ui_type;
+use ui_edit;
+use ui_geometry;
 use ui_window;
 use ui_transcript;
 use ui_sessions;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
-struct Row { block: u64, start: u64, text: string, heading: bool, user: bool, code: bool, picture: bool = false }
+struct Row {
+    block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
+    picture: bool = false,
+    line: ui_type::Line = ui_type::Line { start: 0, end: 0, advance: 0.0, clusters: [] }
+}
+
+@copy struct Point { block: u64 = 0, byte: u64 = 0 }
+fn before(a: Point, b: Point) -> bool { a.block < b.block || (a.block == b.block && a.byte < b.byte) }
+
+fn edge(line: &ui_type::Line, at: u64, scale: f64) -> i64 {
+    for c in &line.clusters {
+        if at <= c.start { return (c.x / scale).round().i64(); }
+    }
+    (line.advance / scale).round().i64()
+}
 
 pub struct Reader {
     rows: Row[],
+    fixed: Point,
+    head: Point,
+    pub dragging: bool = false,
     pub follow: bool = true,
     block: u64 = 0,
     offset: u64 = 0,
@@ -21,7 +40,7 @@ pub struct Reader {
 }
 
 pub fn new() -> Reader {
-    Reader { rows: [], .. }
+    Reader { rows: [], fixed: Point { .. }, head: Point { .. }, .. }
 }
 
 // Start the next bounded fragment on a code point, preferring a hard break.
@@ -41,7 +60,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
         rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, .. });
         if msg.image_rows == 1 { return; }
         for i in msg.image_rows {
-            rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".text(), heading: false, user: false, picture: true });
+            rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".text(), heading: false, user: false, picture: true, .. });
         }
         return;
     }
@@ -59,10 +78,18 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
         if lines.len() == 0 {
             rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
         }
-        for l in &lines {
+        for shaped in lines {
+            mut l := shaped;
             start := first + l.start;
             if start == end && end < b.len() { continue; }
-            rows.push(Row { code, block: msg.block_id, start: start + 1, text: b[start..(first + l.end)].text(), heading: false, user: msg.user, .. });
+            // The reader anchors in the block, ui_edit addresses one visual row.
+            for i in l.clusters.len() {
+                l.clusters[i].start -= l.start;
+                l.clusters[i].end -= l.start;
+            }
+            l.end -= l.start;
+            l.start = 0;
+            rows.push(Row { code, block: msg.block_id, start: start + 1, text: b[start..(start + l.end)].text(), heading: false, user: msg.user, line: l, .. });
         }
         first = end;
     }
@@ -115,6 +142,38 @@ impl Reader {
         }
     }
 
+    pub fn clear_selection(&mut self) {
+        self.dragging = false;
+        self.fixed = self.head;
+    }
+
+    pub fn select(&mut self, x: i64, y: i64, width: i64, start: bool) -> bool {
+        left := (width - self.width) / 2;
+        if start {
+            if y < 64 || x < left || x >= left + self.width || ((y - 64) / 24).u64() >= self.rows.len() { return false; }
+        }
+        if self.rows.len() == 0 { return false; }
+        row := &self.rows[((y - 64).max(0) / 24).u64().min(self.rows.len() - 1)];
+        if row.heading || row.picture || row.text.len() != row.line.end { return false; }
+        mut hit := ui_edit::multiline();
+        if row.text.len() != 0 && !hit.insert(row.text.bytes()) { return false; }
+        hit.click(&row.line, (x - left).f64() * self.scale, false);
+        p := Point { block: row.block, byte: row.start - 1 + hit.caret() };
+        if start { self.fixed = p; self.dragging = true; }
+        moved := p.block != self.head.block || p.byte != self.head.byte;
+        self.head = p;
+        start || moved
+    }
+
+    pub fn copy(&self, t: &ui_transcript::Transcript) -> bool {
+        if self.fixed.block == self.head.block && self.fixed.byte == self.head.byte { return false; }
+        forward := before(self.fixed, self.head);
+        a := if forward { self.fixed } else { self.head };
+        b := if forward { self.head } else { self.fixed };
+        ui_window::copy(&t.selected(a.block, a.byte, b.block, b.byte));
+        true
+    }
+
     pub fn heading(&self, x: i64, y: i64, width: i64) -> u64 {
         left := (width - self.width) / 2;
         if y < 64 || x < left || x >= left + self.width { return 0; }
@@ -132,6 +191,9 @@ impl Reader {
         if self.step != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
             self.rebuild(w, t, width, height);
         }
+        forward := before(self.fixed, self.head);
+        a := if forward { self.fixed } else { self.head };
+        b := if forward { self.head } else { self.fixed };
         mut count: u64 = 0;
         for i in self.rows.len() {
             row := &self.rows[i];
@@ -147,6 +209,16 @@ impl Reader {
                 continue;
             }
             y := 81 + i.i64() * 24;
+            if row.block >= a.block && row.block <= b.block && (a.block != b.block || a.byte != b.byte) {
+                if !row.heading && !row.picture {
+                    first := row.start - 1;
+                    lo := if a.block == row.block { a.byte.max(first) - first } else { 0 };
+                    hi := if b.block == row.block { b.byte.max(first) - first } else { row.line.end };
+                    x := edge(&row.line, lo, w.scale);
+                    end := edge(&row.line, hi, w.scale).min(width);
+                    if end > x { w.fill(ui_geometry::Rect { x: left + x, y: y - 16, w: end - x, h: 22 }, 0x34516a); }
+                }
+            }
             if row.heading {
                 w.label(left, y, width, &row.text, if row.user { 0x97a5b5 } else { 0x76dfc2 }, 13.0, 600.0);
             } else if row.code {
