@@ -382,6 +382,24 @@ fn exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext) {
     x5 := tool_builtins::dispatch_builtin(ctx, b"exec", b"{\"cmd\":\"pwd\",\"cwd\":\"/\"}");
     check(t, !x5.ok, "exec cwd outside the workspace is denied");
 
+    @if target.os == .linux {
+        // A multibyte character crosses the first chunk; quoted text spans the second.
+        pad := u8[b'x'; 65534];
+        large := tool_builtins::ExecRequest {
+            cmd: f"#{pad.text()}雪\ncat <<'END'\n{pad.text()}$0\nEND\necho \"$0:$#\"; exit 7",
+            cwd: "".to_string(), timeout_ms: 5000, max_output_bytes: 100000,
+        };
+        nul := tool_builtins::dispatch_builtin(ctx, b"exec", b"{\"cmd\":\"true\\u0000false\"}");
+        check(t, !nul.ok, "exec never runs a truncated command");
+        match tool_builtins::exec_cmd(ctx, &large) {
+            out: tool_builtins::ProcOutput => {
+                expected := f"{pad.text()}$0\n/bin/sh:0\n";
+                check(t, (out.exit_code == 7) && (out.stdout == expected.bytes()), "long shell command preserves source and arguments");
+            },
+            e: tool_builtins::ToolError => { check(t, false, f"long shell command: {e.show()}"); }
+        }
+    }
+
     // Timeout: a group of sleepers (one ignoring SIGTERM) is torn down promptly.
     mut command := "sleep 30 & trap '' TERM; sleep 30; wait".to_string();
     @if target.os == .linux {

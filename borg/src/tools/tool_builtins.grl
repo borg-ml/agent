@@ -891,6 +891,10 @@ pub fn spawn(argv: &string[], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys
     }
     mut cargs := u8[][];
     for a in argv {
+        // A truncated chunk must never be joined to the next one.
+        for b in a.bytes() {
+            if b == 0 { return invalid(b"process argument must not contain NUL"); }
+        }
         cargs.push(cstring(a.bytes()));
     }
     mut ptrs := u8[];
@@ -1175,10 +1179,26 @@ pub fn shell_argv_for_os(cmd: &str, shell: &str, is_windows: bool) -> string[] {
         exe := if shell == "pwsh" { "pwsh.exe".to_string() } else { "powershell.exe".to_string() };
         return string[exe, "-NoProfile".to_string(), "-NonInteractive".to_string(), "-ExecutionPolicy".to_string(), "Bypass".to_string(), "-EncodedCommand".to_string(), enc];
     }
-    if shell == "bash" {
-        return string["/bin/bash".to_string(), "-c".to_string(), cmd.bytes().text()];
+    exe := if shell == "bash" { "/bin/bash" } else { "/bin/sh" };
+    @if target.os == .linux {
+        // execve limits each argument to 32 pages including the NUL. Keep
+        // stdin and $0 unchanged. Only positional references go into the
+        // wrapper; parse the original source once, with no extra parameters.
+        if cmd.bytes().len() >= 131072 {
+            mut argv := string[exe.to_string(), "-c".to_string(), "".to_string(), exe.to_string()];
+            mut script := "eval \"set --;".to_string();
+            mut at := 0;
+            while at < cmd.bytes().len() {
+                end := utf8_floor(cmd.bytes(), at + 65536);
+                argv.push(cmd.bytes()[at..end].text());
+                script = script + f"${{{argv.len() - 4}}}";
+                at = end;
+            }
+            argv[2] = script + "\"";
+            return argv;
+        }
     }
-    string["/bin/sh".to_string(), "-c".to_string(), cmd.bytes().text()]
+    string[exe.to_string(), "-c".to_string(), cmd.bytes().text()]
 }
 
 pub fn shell_argv(cmd: &str, shell: &str) -> string[] {
