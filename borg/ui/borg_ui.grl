@@ -5,6 +5,7 @@ use ui_geometry;
 use ui_rows;
 use ui_reading;
 use ui_sessions;
+use ui_drafts;
 use ui_switch;
 use ui_switch::Action;
 use ui_composer;
@@ -111,7 +112,7 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     cell.edit(app, block)
 }
 
-fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
+fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut ui_drafts::Store) -> bool {
     w.resize();
     mut reading := false;
     mut opening := false;
@@ -127,6 +128,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     mut viewer := client_html::new();
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     loop {
+        if drafts.len() > 0 { store.observe(drafts[draft].text()); }
         if !app.pump() { return false; }
         if !reading && (app.take_created() || (opening && app.online && app.cursor < app.rows.len())) {
             reading = true;
@@ -136,7 +138,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             for i in drafts.len() {
                 if drafts[i].matches(&app.active) { draft = i; break; }
             }
-            if draft == drafts.len() { drafts.push(ui_composer::new(app.active)); }
+            fresh := draft == drafts.len();
+            saved := store.switch(app.active, fresh);
+            if fresh { drafts.push(ui_composer::new(app.active)); }
+            if saved.len() != 0 { drafts[draft].restore(&saved); }
             w.typing(true);
         }
         opening = false;
@@ -182,6 +187,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
                 w.divider(49, EDGE);
                 bottom := if editing { cell.paint(w, app, true) } else { drafts[draft].paint(w, app, reader.target == 0) };
+                store.observe(drafts[draft].text());
                 reader.paint(w, app, bottom);
                 if reader.target != 0 && !editing && app.error.len() == 0 {
                     x := (width - (width - 48).min(780)) / 2;
@@ -441,6 +447,17 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     }
 }
 
+fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
+    mut store := ui_drafts::new(false);
+    if !ui_drafts::enabled() { return browse(w, app, &mut store); }
+    mut lease := ui_drafts::lock() ?? return browse(w, app, &mut store);
+    store.enabled = lease.lock(true, true) ?? false;
+    ok := browse(w, app, &mut store);
+    store.flush();
+    lease.close().ignore();
+    ok
+}
+
 fn main() -> u64 {
     args := env::args();
     if args.len() != 1 {
@@ -458,7 +475,7 @@ fn main() -> u64 {
         return 1;
     };
     mut w := window;
-    ok := browse(&mut w, &mut app);
+    ok := run(&mut w, &mut app);
     w.close();
     app.close();
     if !ok { println("borg ui: session sync failed; run `borg doctor`"); return 1; }

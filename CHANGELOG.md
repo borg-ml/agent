@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Set `BORG_UI_DRAFTS=1` for local desktop chat text recovery after closing a window. Resume the same session in the terminal and use `/recover` to review a copy without sending it.
+
 - Keep commands to paired machines working after a long file transfer. The receiving daemon now returns data credit instead of leaving commands queued while the link still shows online. Update and restart the receiving `borgd` when convenient; the fix is in the tunnel implementation.
 
 - `await_watchers` can retrieve results from recently finished Python and Bun cells, including failed cells, instead of reporting an unknown job.

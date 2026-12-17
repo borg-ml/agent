@@ -940,6 +940,7 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/queue", "send after the current turn finishes", "");
     cmd(&mut v, "/steer", "send now and redirect the current turn", "");
     cmd(&mut v, "/team", "view subagents, or steer the running ones", "");
+    cmd(&mut v, "/recover", "copy saved desktop chat text into an empty local draft", "");
     cmd(&mut v, "/cell", "edit latest cell, review python|javascript|typescript <code>, or stop", "");
     cmd(&mut v, "/background", "send the currently running action to the background", "");
     cmd(&mut v, "/interrupt", "interrupt the current turn", "");

@@ -50,7 +50,16 @@ Shift+Enter inserts a newline. Up/Down move within a multiline draft;
 Page Up/Down still scroll the transcript. The composer accepts up to
 4096 UTF-8 bytes including pasted line breaks. Use Ctrl+A/C/X/V
 for selection and clipboard, Shift+Left/Right to extend, and click to place
-the caret. Drafts are per session, in memory only, and clear on acknowledgement.
+the caret. Chat drafts are per session, kept in memory by default, and clear on acknowledgement.
+
+Set `BORG_UI_DRAFTS=1` for best-effort recovery of **chat text only** (not
+images, code edits or IME preedit). One local window at a time can save and
+restore plaintext snapshots in the private `borg/v2/desktop-drafts` directory
+under XDG data home. The most recent edits can be lost on a crash. In a
+terminal, `borg resume SESSION_ID` then `/recover` copies this session's
+saved desktop text into the composer for review. It does not import commands
+starting with `/`, send a prompt, or remove the desktop copy. Clear it from
+the desktop if you switch clients. Turning recovery off does not erase files.
 If delivery is unknown after a disconnect, inspect the transcript before
 resending. Use the TUI for attachments.
 

@@ -1,0 +1,76 @@
+module ui_drafts;
+use fs;
+use host;
+use tui_select;
+use borg_types;
+use ui_window;
+
+extern "C" lib "c" fn umask(mode: u32) -> u32;
+extern "C" lib "c" fn mkdir(path: CStr, mode: u32) -> i32;
+
+// Keep recovery files private and don't let two windows race to replace them.
+fn prepare() -> bool {
+    dir := tui_select::desktop_drafts();
+    name := f"{dir.text()}\0";
+    unsafe {
+        umask(0o077);
+        mkdir(name.cstr(), 0o700);
+    }
+    tui_select::private_desktop_dir()
+}
+
+pub fn lock() -> fs::Error!fs::File {
+    fs::open(&tui_select::desktop_drafts())
+}
+
+pub fn enabled() -> bool {
+    if host::env("BORG_UI_DRAFTS") != "1" { return false; }
+    base := host::env("XDG_DATA_HOME");
+    if base.len() != 0 { return base.starts_with(b"/") && prepare(); }
+    host::env("HOME").starts_with(b"/") && prepare()
+}
+
+pub struct Store {
+    pub enabled: bool,
+    files: tui_select::FileWriter,
+    path: u8[],
+    text: u8[],
+    due: u64 = 0
+}
+
+pub fn new(enabled: bool) -> Store {
+    Store { enabled, files: tui_select::FileWriter::new(), path: [], text: [], .. }
+}
+
+impl Store {
+    pub fn switch(&mut self, id: borg_types::Uuid, restore: bool) -> u8[] {
+        if !self.enabled { return []; }
+        self.save();
+        self.path = tui_select::draft_path(&tui_select::desktop_drafts(), id.format().bytes());
+        self.text.clear();
+        if !restore { return []; }
+        self.files.wait_for(&self.path);
+        self.text = tui_select::desktop_text(&self.path) ?? [];
+        self.text.copy()
+    }
+
+    pub fn observe(&mut self, text: &[u8]) {
+        if !self.enabled || self.path.len() == 0 { return; }
+        now := ui_window::ticks();
+        if text != self.text[..] {
+            self.text = text.copy();
+            if self.due == 0 { self.due = now + 350000000; }
+            if text.len() == 0 { self.save(); }
+        }
+        if self.due > 0 && now >= self.due { self.save(); }
+    }
+
+    fn save(&mut self) {
+        if self.due == 0 { return; }
+        if self.text.len() == 0 { self.files.remove(&self.path); }
+        else { self.files.write(&self.path, &self.text); }
+        self.due = 0;
+    }
+
+    pub fn flush(&mut self) { self.save(); self.files.wait_for(b""); }
+}

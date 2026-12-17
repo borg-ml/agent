@@ -1,5 +1,6 @@
 module tui_select;
 use ffi_sys;
+use borg_paths;
 use fs;
 use process;
 use tui_markdown;
@@ -1769,6 +1770,29 @@ pub fn draft_key(cwd: &[u8], session_id: &[u8]) -> u8[] {
     out.push(b'-');
     push_hex(&mut out, fnv1a(cwd, 14695981039346656037));
     out
+}
+
+// Desktop chat text is a separate recovery copy, never a terminal draft bundle.
+pub fn desktop_drafts() -> u8[] {
+    fs::join(&borg_paths::data_dir(), b"desktop-drafts").bytes
+}
+
+pub fn private_desktop_dir() -> bool {
+    dir := desktop_drafts();
+    if !fs::path(&dir).is_absolute() { return false; }
+    md := fs::symlink_metadata(&dir) ?? return false;
+    md.is_dir() && md.permissions() == 0o700
+}
+
+pub fn desktop_text(path: &[u8]) -> u8[]? {
+    if !private_desktop_dir() { return None; }
+    md := fs::symlink_metadata(path) ?? return None;
+    if md.nlink() != 1 || (md.permissions() & 0o077) != 0 { return None; }
+    if !md.is_file() || md.size() == 0 || md.size() > 4096 { return None; }
+    text := fs::read(path) ?? return None;
+    if text.len() != md.size() || !text.is_utf8() { return None; }
+    for b in &text { if (b < 32 && b != 10 && b != 9) || b == 127 { return None; } }
+    Some(text)
 }
 
 pub fn draft_path(dir: &[u8], key: &[u8]) -> u8[] {

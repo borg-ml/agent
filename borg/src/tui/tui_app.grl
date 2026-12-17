@@ -4199,6 +4199,25 @@ impl AppController {
             self.notice("No published HTML in this session", true);
             return;
         }
+        if line.trim() == "/recover" {
+            if !self.local_daemon || self.peer_id.len() != 0 || self.session_id.len() != 16 || !self.state.composer.is_empty() {
+                self.notice("Recover into an empty draft in a local session", true);
+                return;
+            }
+            path := tui_select::draft_path(&tui_select::desktop_drafts(), &format_uuid(&self.session_id));
+            let Some(saved) = tui_select::desktop_text(&path) else {
+                self.notice("No saved desktop text for this session", true);
+                return;
+            };
+            if saved.trim().starts_with("/") {
+                self.notice("Draft starts with a slash. Review it in the desktop client.", true);
+                return;
+            }
+            self.state.type_text(&saved);
+            self.edited(.Discrete);
+            self.notice("Copied desktop text only. Check for prior delivery before sending.", false);
+            return;
+        }
         if line.trim().starts_with("/cell") { self.cell_command(line); return; }
         text := line.trim();
         (cmd, arg) := match text.find(" ") {
