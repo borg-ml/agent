@@ -1,0 +1,100 @@
+module borg_ui;
+use env;
+use ui_window;
+use ui_geometry;
+use ui_sessions;
+
+const PAGE: u64 = 8;
+const TEXT: u32 = 0xeaf1f6;
+const MUTED: u32 = 0x9bb2c7;
+const ACCENT: u32 = 0x6ce6c2;
+
+fn row_rect(index: u64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x: 16, y: 68 + (index % PAGE).i64() * 52, w: 928, h: 48 }
+}
+
+fn draw(w: &ui_window::Window, app: &ui_sessions::Browser) {
+    w.fill(ui_geometry::Rect { x: 0, y: 0, w: 960, h: 640 }, 0x101721);
+    count := app.rows.len();
+    position := (app.cursor + 1).min(count);
+    w.label(28, 26, 640, f"BORG  /  LOCAL SESSIONS  {position} of {count}", TEXT);
+    w.label(690, 26, 250, if app.online { "Connected" } else { "Connecting..." }, ACCENT);
+    if app.online && count == 0 { w.label(28, 86, 904, "No sessions. Start one in the terminal with borg.", MUTED); }
+    first := app.cursor / PAGE * PAGE;
+    for i in first..(first + PAGE).min(count) {
+        row := &app.rows[i];
+        r := row_rect(i);
+        w.fill(r, if i == app.cursor { 0x2c485f } else { 0x192432 });
+        if row.id.eq(&app.active) {
+            w.label(28, r.y + 16, 96, if app.live { "LIVE" } else { "SYNC" }, ACCENT);
+        }
+        w.label(128, r.y + 16, 496, &row.title, TEXT);
+        w.label(640, r.y + 16, 288, &row.model, MUTED);
+    }
+    if count > 0 {
+        row := &app.rows[app.cursor];
+        w.label(28, 504, 904, &row.cwd, MUTED);
+        if row.prompt.len() > 0 {
+            w.label(28, 534, 904, &row.prompt, TEXT);
+        } else {
+            w.label(28, 534, 904, &row.title, TEXT);
+        }
+        w.label(28, 564, 904, &row.id.format(), MUTED);
+    }
+    w.label(28, 606, 904, "Up/Down  Select     Enter or click  Resume     Esc  Quit", ACCENT);
+    w.present();
+}
+
+fn browse(w: &ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
+    loop {
+        if !app.pump() { return false; }
+        if app.dirty {
+            draw(w, app);
+            app.dirty = false;
+        }
+        let Some(e) = ui_window::wait(if app.online && !app.active.is_nil() && !app.live { 16 } else { 80 }) else { continue; };
+        if e.kind == 0x100 || e.kind == 0x210 { return true; } // Quit or close requested
+        if e.kind == 0x204 { app.dirty = true; } // Exposed
+        if e.kind == 0x300 { // Key down: Escape, Up, Down, Return
+            if e.code == 41 { return true; }
+            if e.code == 82 && app.cursor > 0 { app.cursor -= 1; }
+            if e.code == 81 && app.cursor + 1 < app.rows.len() { app.cursor += 1; }
+            if e.code == 40 && !app.resume() { return false; }
+            app.dirty = true;
+        }
+        if e.kind == 0x401 && (e.code & 255) == 1 {
+            first := app.cursor / PAGE * PAGE;
+            for i in first..(first + PAGE).min(app.rows.len()) {
+                if ui_geometry::contains(row_rect(i), e.x.i64(), e.y.i64()) {
+                    app.cursor = i;
+                    app.dirty = true;
+                    if !app.resume() { return false; }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn main() -> u64 {
+    args := env::args();
+    if args.len() != 1 {
+        println("Usage: borg ui\nBrowse local sessions. Up/Down to select, Enter or click to resume, Esc to quit.");
+        return if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { 0 } else { 2 };
+    }
+    let Some(browser) = ui_sessions::Browser::open() else {
+        println("borg ui: cannot open the local client; run `borg doctor`");
+        return 1;
+    };
+    mut app := browser;
+    let Some(w) = ui_window::Window::open() else {
+        app.close();
+        println("borg ui: cannot open SDL3 window");
+        return 1;
+    };
+    ok := browse(&w, &mut app);
+    w.close();
+    app.close();
+    if !ok { println("borg ui: session sync failed; run `borg doctor`"); return 1; }
+    0
+}

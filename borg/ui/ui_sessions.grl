@@ -1,0 +1,201 @@
+module ui_sessions;
+use fs;
+use borg_paths;
+use borg_proto;
+use borg_types;
+use ffi_client;
+use ffi_sys;
+use net_tunnel;
+
+fn open_client() -> u64 {
+    dir := borg_paths::config_dir();
+    mut key := fs::read(&fs::join(&dir, b"device.key").bytes) ?? return 0;
+    host := fs::read(&fs::join(&dir, b"host.pub").bytes) ?? return 0;
+    mut psk := fs::read(&fs::join(&dir, b"psk").bytes) ?? return 0;
+    if key.len() == 0 || host.len() == 0 || psk.len() != 32 { return 0; }
+    mut out := ffi_client::PtrOut { val: 0 };
+    mut cfg := ffi_client::BorgClientConfig { platform: borg_proto::PLATFORM_DESKTOP, .. };
+    cfg.identity_private_len = key.len();
+    cfg.server_identity_public_len = host.len();
+    // Never replay the shell's outbox or inherit its subscriptions.
+    unsafe {
+        cfg.db_path = b":memory:\0".cptr();
+        cfg.client_version = b"borg-ui\0".cptr();
+        cfg.identity_private = key.cptr();
+        cfg.server_identity_public = host.cptr();
+        cfg.psk = psk.cptr();
+        rc := ffi_client::borg_client_new(cfg, &mut out);
+        for i in key.len() { key[i] = 0; }
+        for i in psk.len() { psk[i] = 0; }
+        if rc != 0 { return 0; }
+    }
+    out.val
+}
+
+pub struct Row {
+    pub id: borg_types::Uuid,
+    pub title: string,
+    pub cwd: string,
+    pub model: string,
+    pub prompt: string
+}
+
+pub struct Browser {
+    client: u64,
+    conn: net_tunnel::Conn,
+    gen: u64 = 0,
+    buffer: u8[],
+    pub rows: Row[],
+    pub cursor: u64 = 0,
+    pub active: borg_types::Uuid,
+    pub online: bool = false,
+    pub live: bool = false,
+    pub dirty: bool = true
+}
+
+fn connection(fd: i32) -> net_tunnel::Conn {
+    net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd }))
+}
+
+fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
+    m := borg_proto::Message::parse(data) ?? return None;
+    s := borg_proto::SessionSummary::root(&m);
+    Some(Row { id, title: if s.title_bytes().len() == 0 { id.format() } else { s.title().to_string() },
+        cwd: s.cwd().to_string(), model: s.model().to_string(), prompt: s.preview().to_string() })
+}
+
+impl Browser {
+    pub fn open() -> Browser? {
+        net_tunnel::ignore_sigpipe();
+        c := open_client();
+        if c == 0 { return None; }
+        unsafe {
+            ffi_client::borg_client_set_route(c, ffi_client::BorgRoute::LocalIpc.u32(), 1);
+            if ffi_client::borg_client_start(c, net_tunnel::wall_ms()) != 0 {
+                ffi_client::borg_client_free(c);
+                return None;
+            }
+        }
+        Some(Browser { client: c, conn: connection(-1), buffer: u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
+            rows: Row[], active: borg_types::Uuid::nil(), .. })
+    }
+
+    pub fn close(&mut self) {
+        if self.conn.fd() >= 0 { self.conn.close(); }
+        unsafe { ffi_client::borg_client_free(self.client); }
+    }
+
+    pub fn resume(&mut self) -> bool {
+        if !self.online || self.cursor >= self.rows.len() { return true; }
+        id := self.rows[self.cursor].id;
+        if self.active.eq(&id) { return true; }
+        now := net_tunnel::wall_ms();
+        c := self.client;
+        mut state := ffi_client::U32Out { val: 0 };
+        mut seq := ffi_client::SizeOut { val: 0 };
+        unsafe {
+            if !self.active.is_nil() && ffi_client::borg_client_unsubscribe(c, self.active.as_slice().cptr(), now) != 0 { return false; }
+            sid := id.as_slice().cptr();
+            if ffi_client::borg_client_sync_state(c, sid, &mut state, &mut seq) != 0 { return false; }
+            if ffi_client::borg_client_subscribe(c, sid, if seq.val == 0 { 1 } else { 0 }, seq.val, now) != 0 { return false; }
+            if ffi_client::borg_client_focus(c, sid, now) != 0 { return false; }
+        }
+        self.active = id;
+        self.live = false;
+        self.dirty = true;
+        true
+    }
+
+    // Welcome streams summaries. Read the engine's ordered view once per batch.
+    fn refresh(&mut self) -> bool {
+        mut ptr: CPtr = CPtr::null();
+        mut n := ffi_client::SizeOut { val: 0 };
+        mut cached := ffi_client::BorgCachedSession[];
+        unsafe {
+            if ffi_client::borg_client_cached_sessions(self.client, &mut ptr, &mut n) != 0 { return false; }
+            if n.val > 0 { cached = ptr.to_vec<ffi_client::BorgCachedSession>(n.val); }
+        }
+        selected := if self.cursor < self.rows.len() { self.rows[self.cursor].id } else { borg_types::Uuid::nil() };
+        self.rows.clear();
+        self.cursor = 0;
+        for row in &cached {
+            if row.archived != 0 || row.summary_len == 0 { continue; }
+            data := unsafe { row.summary.to_vec<u8>(row.summary_len) };
+            id := borg_types::Uuid { bytes: row.session_id };
+            if let Some(item) = summary(&data, id) {
+                if id.eq(&selected) { self.cursor = self.rows.len(); }
+                self.rows.push(item);
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn dial(&mut self, gen: u64, now: u64) {
+        self.gen = gen;
+        sock := ffi_client::cstring(&borg_paths::socket_path());
+        mut fd := ffi_sys::FdOut { val: -1 };
+        unsafe {
+            if ffi_sys::borg_ipc_connect(sock.cstr(), &mut fd) != 0 {
+                ffi_client::borg_client_transport_failed(self.client, gen, ffi_client::BorgTransportError::Io.u32(), now);
+                return;
+            }
+            self.conn = connection(fd.val.i32());
+            ffi_client::borg_client_transport_connected(self.client, gen, now);
+        }
+    }
+
+    pub fn pump(&mut self) -> bool {
+        now := net_tunnel::wall_ms();
+        c := self.client;
+        mut summaries := false;
+        unsafe {
+            ffi_client::borg_client_tick(c, now);
+            if self.conn.fd() >= 0 {
+                // Bound work per SDL wake and reuse the transmit buffer for reads.
+                for _ in 16 {
+                    read := self.conn.s.read(&mut self.buffer);
+                    if read.st == .WantRead { break; }
+                    if read.st != .Ok {
+                        ffi_client::borg_client_transport_failed(c, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
+                        break;
+                    }
+                    if ffi_client::borg_client_transport_recv(c, self.gen, self.buffer[..read.n], now) != 0 { break; }
+                }
+            }
+            mut e: ffi_client::BorgClientEvent;
+            while ffi_client::borg_client_poll_event(c, &mut e) == 0 {
+                if e.type == ffi_client::BorgEventType::Dial.u32() {
+                    self.dial(e.link_gen, now);
+                } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
+                    self.conn.failed = true; // Never flush a retired generation.
+                    if self.conn.fd() >= 0 { self.conn.close(); }
+                    self.online = false;
+                    self.live = false;
+                    self.dirty = true;
+                } else if e.type == ffi_client::BorgEventType::LinkState.u32() && e.state == ffi_client::BorgLinkState::AuthBlocked.u32() {
+                    return false;
+                } else if e.type == ffi_client::BorgEventType::Welcome.u32() {
+                    self.online = true;
+                    self.dirty = true;
+                } else if e.type == ffi_client::BorgEventType::SessionSummary.u32() {
+                    summaries = true;
+                } else if e.type == ffi_client::BorgEventType::SyncState.u32() && e.session_id == self.active.bytes {
+                    self.live = e.state == ffi_client::BorgSyncState::Live.u32();
+                    self.dirty = true;
+                }
+            }
+            if self.conn.fd() >= 0 {
+                mut n := ffi_client::SizeOut { val: 0 };
+                while ffi_client::borg_client_poll_transmit(c, now, &mut self.buffer, &mut n) == 0 {
+                    self.conn.send(self.buffer[..n.val]);
+                }
+                self.conn.flush_tx();
+                if self.conn.failed {
+                    ffi_client::borg_client_transport_failed(c, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
+                }
+            }
+        }
+        !summaries || self.refresh()
+    }
+}

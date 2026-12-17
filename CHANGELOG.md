@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- `borg ui` opens an optional native window to browse, resume and switch local sessions. Plain `borg` still opens the terminal client.
+
 - Terminal Markdown now renders code spans, emphasis and automatic links without allocating temporary copies of their delimiters or URLs.
 
 - Pair computers on your own Tailscale account without transferring a secret by hand: `borg pair --to desktop` on the laptop and `borg connect laptop` on the desktop. Reconnect by name without pairing again. The manual URI and QR paths still work.

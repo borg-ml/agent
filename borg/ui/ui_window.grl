@@ -1,0 +1,93 @@
+module ui_window;
+use ui_geometry;
+
+// SDL3 SDL_Event: keyboard scancode and mouse button share offset 24.
+@c pub struct Event {
+    pub kind: u32,
+    reserved: u32,
+    timestamp: u64,
+    window: u32,
+    device: u32,
+    pub code: u32,
+    pub x: f32,
+    pub y: f32,
+    pad: [92]u8
+}
+
+@c struct Box { x: f32, y: f32, w: f32, h: f32 }
+extern "C" lib "SDL3" fn SDL_Init(flags: u32) -> u8;
+extern "C" lib "SDL3" fn SDL_CreateWindow(title: CStr, w: i32, h: i32, flags: u64) -> u64;
+extern "C" lib "SDL3" fn SDL_CreateRenderer(window: u64, name: CPtr) -> u64;
+extern "C" lib "SDL3" fn SDL_DestroyRenderer(r: u64);
+extern "C" lib "SDL3" fn SDL_DestroyWindow(w: u64);
+extern "C" lib "SDL3" fn SDL_Quit();
+extern "C" lib "SDL3" fn SDL_SetRenderScale(r: u64, x: f32, y: f32) -> u8;
+extern "C" lib "SDL3" fn SDL_SetRenderDrawColor(r: u64, red: u8, green: u8, blue: u8, alpha: u8) -> u8;
+extern "C" lib "SDL3" fn SDL_RenderFillRect(r: u64, rect: &mut Box) -> u8;
+extern "C" lib "SDL3" fn SDL_RenderDebugText(r: u64, x: f32, y: f32, text: CStr) -> u8;
+extern "C" lib "SDL3" fn SDL_RenderPresent(r: u64) -> u8;
+extern "C" lib "SDL3" fn SDL_WaitEventTimeout(e: &mut Event, ms: i32) -> u8;
+
+pub struct Window { handle: u64, renderer: u64 }
+
+impl Window {
+    pub fn open() -> Window? {
+        @assert(size_of<Event>() == 128, "SDL_Event ABI");
+        unsafe {
+            if SDL_Init(0x20) == 0 { return None; }
+            w := SDL_CreateWindow("Borg | Sessions\0".cstr(), 960, 640, 0);
+            r := if w == 0 { 0 } else { SDL_CreateRenderer(w, CPtr::null()) };
+            if r == 0 {
+                if w != 0 { SDL_DestroyWindow(w); }
+                SDL_Quit();
+                return None;
+            }
+            Some(Window { handle: w, renderer: r })
+        }
+    }
+
+    pub fn close(&self) {
+        unsafe {
+            SDL_DestroyRenderer(self.renderer);
+            SDL_DestroyWindow(self.handle);
+            SDL_Quit();
+        }
+    }
+
+    fn color(&self, rgb: u32) {
+        unsafe { SDL_SetRenderDrawColor(self.renderer, (rgb >> 16).wrap_u8(), (rgb >> 8).wrap_u8(), rgb.wrap_u8(), 255); }
+    }
+
+    pub fn fill(&self, rect: ui_geometry::Rect, rgb: u32) {
+        self.color(rgb);
+        mut box := Box { x: rect.x.f32(), y: rect.y.f32(), w: rect.w.f32(), h: rect.h.f32() };
+        unsafe { SDL_RenderFillRect(self.renderer, &mut box); }
+    }
+
+    // Temporary SDL text only. Keep raw UTF-8 in the session model.
+    pub fn label(&self, x: i64, y: i64, width: i64, text: &str, rgb: u32) {
+        mut line := u8[];
+        for b in text.bytes() {
+            if (b & 192) == 128 { continue; }
+            if line.len() >= (width / 16).u64() { break; }
+            line.push(if b < 32 { b' ' } else if b > 126 { b'?' } else { b });
+        }
+        line.push(0);
+        self.color(rgb);
+        unsafe {
+            SDL_SetRenderScale(self.renderer, 2.0, 2.0);
+            SDL_RenderDebugText(self.renderer, (x / 2).f32(), (y / 2).f32(), line.cstr());
+            SDL_SetRenderScale(self.renderer, 1.0, 1.0);
+        }
+    }
+
+    pub fn present(&self) {
+        unsafe { SDL_RenderPresent(self.renderer); }
+    }
+}
+
+pub fn wait(ms: i32) -> Event? {
+    mut event: Event;
+    if unsafe { SDL_WaitEventTimeout(&mut event, ms) } == 0 { return None; }
+    Some(event)
+}

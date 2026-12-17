@@ -33,6 +33,7 @@ fn help() {
 
 Usage:
   borg [PROMPT]                   open the TUI (and send PROMPT)
+  borg ui                         open the optional native session browser
   borg resume [UUID]              resume the latest session (or a specific UUID)
   borg --session <uuid>           open a session
   borg --peer <host-id>          browse paired sessions, or append resume <UUID>
@@ -157,7 +158,7 @@ fn wait(proc: &ffi_sys::BorgProc) -> u64 {
     }
 }
 
-fn run_sibling(name: &[u8], rest: &u8[][]) -> u64 {
+fn run_sibling(name: &[u8], rest: &[u8[]]) -> u64 {
     path := borg_paths::sibling(name);
     if !fs::exists(&path) {
         n := text(name);
@@ -2951,6 +2952,12 @@ fn main() -> u64 {
     }
     if (args.len() > 0) && (args[0] == "__agent-mcp") {
         return agent_mcp();
+    }
+    if (args.len() > 0) && (args[0] == "ui") {
+        if (args.len() == 1) && fs::exists(&borg_paths::sibling("borg-ui")) && !ensure_borgd_ready("borg ui") {
+            return 1;
+        }
+        return run_sibling("borg-ui", args[1..]);
     }
     if (args.len() > 0) && (args[0] == "dictation") {
         mut drest := u8[][];
