@@ -44,7 +44,7 @@ pub enum Violation: u8 {
     OutOfRange = 10
 }
 
-pub struct TransitionError {
+@copy pub struct TransitionError {
     pub machine: Machine,
     pub state: u8,
     pub event: u8,
@@ -57,23 +57,23 @@ fn reject(machine: Machine, state: u8, event: u8, violation: Violation) -> Trans
 
 // ---- 1. Turn lifecycle ------------------------------------------------------------------------
 
-pub struct ToolBatch {
+@copy pub struct ToolBatch {
     pub turn: borg_types::TurnId,
     pub pending: u32
 }
 
-pub struct ApprovalWait {
+@copy pub struct ApprovalWait {
     pub turn: borg_types::TurnId,
     pub pending: u32,
     pub approval: borg_types::ApprovalId
 }
 
-pub struct TurnFailure {
+@copy pub struct TurnFailure {
     pub turn: borg_types::TurnId,
     pub kind: borg_types::ErrorKind
 }
 
-pub enum TurnPhase {
+@copy pub enum TurnPhase {
     Idle,
     Preparing(borg_types::TurnId),
     Streaming(borg_types::TurnId),
@@ -85,7 +85,7 @@ pub enum TurnPhase {
     Failed(TurnFailure)
 }
 
-pub enum TurnEvent {
+@copy pub enum TurnEvent {
     Start(borg_types::TurnId),
     RequestSent,
     ToolCalls(u32),
@@ -266,17 +266,17 @@ impl TurnPhase {
 
 // ---- 2. Effect sandwich (pi-durable) ----------------------------------------------------------
 
-pub struct EffectKey {
+@copy pub struct EffectKey {
     pub seq: borg_types::Seq,
     pub idempotent: bool
 }
 
-pub struct EffectRun {
+@copy pub struct EffectRun {
     pub key: EffectKey,
     pub proc: borg_types::ProcId?
 }
 
-pub struct Settlement {
+@copy pub struct Settlement {
     pub key: EffectKey,
     pub ok: bool
 }
@@ -291,19 +291,19 @@ pub enum RecoveryHint: u8 {
     Ambiguous = 2
 }
 
-pub struct Interruption {
+@copy pub struct Interruption {
     pub key: EffectKey,
     pub hint: RecoveryHint
 }
 
-pub enum EffectState {
+@copy pub enum EffectState {
     IntentLogged(EffectKey),
     Executing(EffectRun),
     Settled(Settlement),
     Interrupted(Interruption)
 }
 
-pub enum EffectEvent {
+@copy pub enum EffectEvent {
     Begin(borg_types::ProcId?),
     Settle(bool),
     // The daemon restarted and found this effect in the journal.
@@ -410,25 +410,25 @@ pub enum UndoDirection: u8 {
 
 // The compare-and-swap guard: the restore only runs when the file on disk still hashes to what
 // the undo point recorded.
-pub struct CasCheck {
+@copy pub struct CasCheck {
     pub expected: borg_types::Digest,
     pub actual: borg_types::Digest
 }
 
-pub struct ConflictDiff {
+@copy pub struct ConflictDiff {
     pub direction: UndoDirection,
     pub expected: borg_types::Digest,
     pub actual: borg_types::Digest
 }
 
-pub enum UndoPointState {
+@copy pub enum UndoPointState {
     Active,
     Undone,
     Conflicted(ConflictDiff),
     Superseded
 }
 
-pub enum UndoEvent {
+@copy pub enum UndoEvent {
     Undo(CasCheck),
     Redo(CasCheck),
     // Abandon a conflicted restore, returning to where it started.
@@ -519,22 +519,22 @@ impl UndoPointState {
 const MAX_AUTH_REFRESHES: u8 = 1;
 pub const MAX_STREAM_RETRIES: u8 = 4;
 
-pub struct StreamBudget {
+@copy pub struct StreamBudget {
     pub auth_refreshes: u8,
     pub retries: u8
 }
 
-pub struct BlockState {
+@copy pub struct BlockState {
     pub budget: StreamBudget,
     pub blocks: u32
 }
 
-pub struct Backoff {
+@copy pub struct Backoff {
     pub budget: StreamBudget,
     pub delay_ms: u64
 }
 
-pub enum StreamFsm {
+@copy pub enum StreamFsm {
     Connecting(StreamBudget),
     Streaming(BlockState),
     RefreshingAuth(StreamBudget),
@@ -543,7 +543,7 @@ pub enum StreamFsm {
     Fatal(borg_types::ErrorKind)
 }
 
-pub enum StreamEvent {
+@copy pub enum StreamEvent {
     Connected,
     Block,
     Unauthorized,
@@ -653,18 +653,18 @@ impl StreamFsm {
 
 // ---- 5. Python code-mode worker supervision ---------------------------------------------------
 
-pub struct WorkerLimits {
+@copy pub struct WorkerLimits {
     pub idle_evict_ms: i64,
     pub rss_limit_bytes: u64,
     pub cancel_grace_ms: i64
 }
 
-pub struct IdleWorker {
+@copy pub struct IdleWorker {
     pub pid: borg_types::ProcId,
     pub since_ms: i64
 }
 
-pub struct BusyWorker {
+@copy pub struct BusyWorker {
     pub pid: borg_types::ProcId,
     pub turn: borg_types::TurnId,
     pub since_ms: i64
@@ -680,12 +680,12 @@ pub enum ExitCause: u8 {
 }
 
 // `code` is the process status for `Exited`/`Crashed`; supervisor-initiated causes carry 0.
-pub struct ExitStatus {
+@copy pub struct ExitStatus {
     pub cause: ExitCause,
     pub code: i32
 }
 
-pub enum WorkerFsm {
+@copy pub enum WorkerFsm {
     Cold,
     Starting(borg_types::ProcId),
     Idle(IdleWorker),
@@ -694,18 +694,18 @@ pub enum WorkerFsm {
     Dead(ExitStatus)
 }
 
-pub struct WorkerRun {
+@copy pub struct WorkerRun {
     pub turn: borg_types::TurnId,
     pub now_ms: i64
 }
 
-pub struct WorkerTick {
+@copy pub struct WorkerTick {
     pub now_ms: i64,
     pub rss_bytes: u64,
     pub limits: WorkerLimits
 }
 
-pub enum WorkerEvent {
+@copy pub enum WorkerEvent {
     Spawn(borg_types::ProcId),
     Ready(i64),
     Run(WorkerRun),
@@ -829,7 +829,7 @@ pub enum ExitReason: u8 {
     Crashed = 3
 }
 
-pub struct ApprovalPause {
+@copy pub struct ApprovalPause {
     pub turn: borg_types::TurnId,
     pub approval: borg_types::ApprovalId
 }
@@ -976,7 +976,7 @@ impl SubagentPhase {
 // A lease this process holds. The fields are private: a `HeldLease` exists only when the fencing
 // token was newer than every token seen for the key, and renewal only extends it while it is
 // unexpired and the store's token has not gone backwards.
-@move pub struct HeldLease {
+pub struct HeldLease {
     key: string,
     token: borg_types::LeaseToken,
     expires_ms: i64
@@ -1038,20 +1038,20 @@ impl HeldLease {
 
 // ---- 8. PQC tunnel handshake & rekey ----------------------------------------------------------
 
-pub distinct AeadEpoch = u64;
+@copy pub distinct AeadEpoch = u64;
 
-pub struct HandshakeHandle {
+@copy pub struct HandshakeHandle {
     pub id: u64
 }
 
-pub enum TunnelState {
+@copy pub enum TunnelState {
     Handshaking(HandshakeHandle),
     Established(AeadEpoch),
     Rekeying(AeadEpoch),
     Closed
 }
 
-pub enum TunnelEvent {
+@copy pub enum TunnelEvent {
     HandshakeDone(AeadEpoch),
     HandshakeFailed,
     StartRekey,
@@ -1127,7 +1127,7 @@ pub enum Lane: u8 {
     Bulk = 3
 }
 
-pub struct QosRule {
+@copy pub struct QosRule {
     pub lane: Lane,
     // Largest frame payload the lane may emit; bulk frames stay small so a higher lane waits at
     // most one 4 KiB frame.
@@ -1292,7 +1292,7 @@ impl SyncState {
 
 // Per-session apply cursor. A live delta must be exactly `last_seq + 1`; anything else (gap or
 // replay) moves the session to `NeedsResync` without advancing, as `borg_client.grl` does.
-pub struct SyncCursor {
+@copy pub struct SyncCursor {
     pub state: SyncState,
     pub last_seq: borg_types::Seq
 }
@@ -1311,7 +1311,7 @@ impl SyncCursor {
 
 // ---- 11. Dictation ----------------------------------------------------------------------------
 
-pub enum DictationState {
+@copy pub enum DictationState {
     Idle,
     Warming,
     Recording(i64),
@@ -1319,7 +1319,7 @@ pub enum DictationState {
     Failed(borg_types::ErrorKind)
 }
 
-pub enum DictationEvent {
+@copy pub enum DictationEvent {
     Start,
     Ready(i64),
     Stop,
@@ -1402,17 +1402,17 @@ impl DictationState {
 // ---- 12. Provider auth ------------------------------------------------------------------------
 
 // `expires_ms == 0` means the credential does not expire (API keys, endpoints).
-pub struct AuthGrant {
+@copy pub struct AuthGrant {
     pub method: borg_types::AuthMethod,
     pub expires_ms: i64
 }
 
-pub struct Exhaustion {
+@copy pub struct Exhaustion {
     pub grant: AuthGrant,
     pub resets_at_ms: i64
 }
 
-pub enum AuthState {
+@copy pub enum AuthState {
     Unknown,
     Ready(AuthGrant),
     Refreshing(AuthGrant),
@@ -1420,7 +1420,7 @@ pub enum AuthState {
     NeedsLogin(borg_types::AuthMethod)
 }
 
-pub enum AuthEvent {
+@copy pub enum AuthEvent {
     // Credential discovery found a usable credential.
     Found(AuthGrant),
     Expiring,
@@ -1554,12 +1554,12 @@ pub enum SkipReason: u8 {
     Cancelled = 3
 }
 
-pub struct CompactionResult {
+@copy pub struct CompactionResult {
     pub before_tokens: u64,
     pub after_tokens: u64
 }
 
-pub enum CompactionState {
+@copy pub enum CompactionState {
     Nominal,
     Pending(u64),
     Running(u64),
@@ -1567,7 +1567,7 @@ pub enum CompactionState {
     Skipped(SkipReason)
 }
 
-pub enum CompactionEvent {
+@copy pub enum CompactionEvent {
     Threshold(u64),
     Start,
     Finish(u64),
@@ -1647,7 +1647,7 @@ pub enum CaptureMode: u8 {
     Multiframe = 2
 }
 
-pub struct CaptureStart {
+@copy pub struct CaptureStart {
     pub mode: CaptureMode,
     // Auto mode: the hold button stayed down past the hold threshold.
     pub held: bool,
@@ -1655,22 +1655,22 @@ pub struct CaptureStart {
     pub evdev_release: bool
 }
 
-pub struct Burst {
+@copy pub struct Burst {
     pub frames: u32,
     pub auto_release: bool
 }
 
-pub struct BurstEnd {
+@copy pub struct BurstEnd {
     pub ipc_stopped: bool,
     pub still_held: bool
 }
 
-pub struct Shot {
+@copy pub struct Shot {
     pub frames: u32,
     pub multiframe: bool
 }
 
-pub enum CaptureState {
+@copy pub enum CaptureState {
     Idle,
     // Interactive region selection for a still.
     Selecting,
@@ -1680,7 +1680,7 @@ pub enum CaptureState {
     Dismissed
 }
 
-pub enum CaptureEvent {
+@copy pub enum CaptureEvent {
     Start(CaptureStart),
     Frame,
     BurstEnded(BurstEnd),

@@ -31,7 +31,7 @@ pub enum Provider: u8 {
     OpenCodeGo = 2
 }
 
-fn provider_name(p: Provider) -> &'static str {
+fn provider_name(p: Provider) -> &static str {
     match p {
         .Claude => {
             return "claude";
@@ -63,7 +63,7 @@ pub enum AuthError {
 }
 
 impl AuthError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &static str {
         match self {
             NotConfigured(m) => {
                 return "not_configured";
@@ -244,7 +244,7 @@ pub fn write_secret_file(path: &[u8], data: &[u8]) -> AuthError!() {
 }
 
 // An exclusive advisory lock (flock) on a lock file, held until `release`.
-pub struct FileLock {
+@copy pub struct FileLock {
     fd: i64
 }
 
@@ -609,10 +609,10 @@ impl ClaudeOAuth {
     }
 }
 
-pub fn claude_client_id() -> &'static str {
+pub fn claude_client_id() -> &static str {
     "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 }
-pub fn openai_client_id() -> &'static str {
+pub fn openai_client_id() -> &static str {
     "app_EMoamEEZ73f0CkXaXp7hrann"
 }
 
@@ -1224,7 +1224,7 @@ pub fn all_lanes() -> Lane[] {
 }
 
 // Storage id, shared with the credential store keys.
-pub fn lane_id(lane: Lane) -> &'static str {
+pub fn lane_id(lane: Lane) -> &static str {
     match lane {
         .Claude => {
             return "claude";
@@ -1265,7 +1265,7 @@ pub fn lane_id(lane: Lane) -> &'static str {
     }
 }
 
-pub fn lane_label(lane: Lane) -> &'static str {
+pub fn lane_label(lane: Lane) -> &static str {
     match lane {
         .Claude => {
             return "Claude";
@@ -1374,7 +1374,7 @@ pub enum AccountKind: u8 {
     ApiKey = 1
 }
 
-fn kind_name(kind: AccountKind) -> &'static str {
+fn kind_name(kind: AccountKind) -> &static str {
     if kind == .Subscription {
         return "subscription";
     }
@@ -1398,7 +1398,7 @@ pub fn parse_kind(text: &[u8]) -> AccountKind? {
 // The key registry that keeps a lane's `kind` logins as keys, or "" when that kind is not a key
 // on the lane: subscription keys for OpenCode Go and the coding plans, pay-per-use API keys for
 // Claude, ChatGPT, OpenRouter and Vercel.
-pub fn key_registry(lane: Lane, kind: AccountKind) -> &'static str {
+pub fn key_registry(lane: Lane, kind: AccountKind) -> &static str {
     if kind == .Subscription {
         match lane {
             .OpenCode => {
@@ -1441,7 +1441,7 @@ pub fn key_registry(lane: Lane, kind: AccountKind) -> &'static str {
 }
 
 // The environment variable that overrides a key registry's stored keys.
-fn key_env(registry: &[u8]) -> &'static str {
+fn key_env(registry: &[u8]) -> &static str {
     match registry {
         "opencode" => {
             return "OPENCODE_GO_API_KEY";
@@ -1490,7 +1490,7 @@ pub enum Strategy: u8 {
     SoonestReset = 2
 }
 
-fn strategy_id(s: Strategy) -> &'static str {
+fn strategy_id(s: Strategy) -> &static str {
     match s {
         .Manual => {
             return "manual";
@@ -1534,7 +1534,7 @@ fn kv(key: &[u8], value: &[u8]) -> prov_types::Header {
 }
 
 // The variable that pins a provider's selected authority over every stored selection.
-fn override_env(provider: Provider) -> &'static str {
+fn override_env(provider: Provider) -> &static str {
     if provider == .Claude {
         return "BORG_CLAUDE_CONFIG_DIR";
     }
@@ -1960,7 +1960,7 @@ impl AuthManager {
         }
     }
 
-    fn selection_key(provider: Provider) -> &'static str {
+    fn selection_key(provider: Provider) -> &static str {
         if provider == .Claude {
             return "claude_subscription_config_dir";
         }
@@ -2371,7 +2371,7 @@ impl AuthManager {
 
     // How the lane's next turn bills: "subscription", "api_key", or "none" for a coding plan that
     // is not the active one.
-    pub fn billing_of(&self, lane: Lane, now: u64) -> &'static str {
+    pub fn billing_of(&self, lane: Lane, now: u64) -> &static str {
         if plan_lane(lane) {
             plan := or_default(
                 self.env.get("BORG_SUBSCRIPTION"),

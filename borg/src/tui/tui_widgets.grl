@@ -402,7 +402,7 @@ pub const TURN_COMPLETED: u16 = 6;
 const TURN_FAILED: u16 = 7;
 pub const TURN_CANCELLED: u16 = 8;
 
-pub fn turn_state_name(s: u16) -> &'static str {
+pub fn turn_state_name(s: u16) -> &static str {
     if s == TURN_QUEUED {
         return "queued";
     } else if s == TURN_RUNNING {
@@ -424,7 +424,7 @@ pub fn turn_state_name(s: u16) -> &'static str {
 }
 
 // Where an image tile was laid out this frame, for the app to place with a graphics protocol.
-pub struct ImageSlot {
+@copy pub struct ImageSlot {
     pub item: u64,
     pub on_card: bool,
     pub x: u16,
@@ -447,7 +447,7 @@ pub struct PendingPromptRow {
 
 // The frame's geometry. `x0`/`w` are the content column inside the horizontal margin; on the
 // launch screen `composer_*` is the centered composer and the transcript is empty.
-pub struct Layout {
+@copy pub struct Layout {
     pub cols: u16,
     pub rows: u16,
     pub launch: bool,
@@ -481,7 +481,7 @@ pub const SPLASH_FRAME_MS: u64 = 110;
 pub const SPLASH_FRAMES: u64 = 12;
 
 // A byte range `[start, end)` of the composer text.
-pub struct ByteRange {
+@copy pub struct ByteRange {
     pub start: u64,
     pub end: u64
 }
@@ -494,7 +494,7 @@ const SHIMMER_INTERVAL_MS: u64 = 2400;
 const SHIMMER_FRAME_MS: u64 = 50;
 
 // A tool run's accordion state, keyed by the block id of the run's first call.
-pub struct RunUi {
+@copy pub struct RunUi {
     pub block_id: u64,
     pub expanded: bool,
     pub scroll: u64,
@@ -502,13 +502,13 @@ pub struct RunUi {
 }
 
 // An inner same-type action group's explicit expansion override, keyed by its first block id.
-pub struct ActionGroupUi {
+@copy pub struct ActionGroupUi {
     pub block_id: u64,
     pub expanded: bool
 }
 
 // Per-segment metadata for incremental transcript rendering.
-struct RenderSegCache {
+@copy struct RenderSegCache {
     first_block_id: u64,
     pub key: u64,
     pub span: tui_render::SegmentSpan
@@ -2207,7 +2207,7 @@ pub struct ComposerLayout {
     pub cursor_col: u64
 }
 
-struct WrapTok {
+@copy struct WrapTok {
     bs: u64,
     be: u64,
     w: u64,
@@ -2471,7 +2471,7 @@ pub fn dictation_button(lay: Layout) -> tui_term::Rect? {
 
 // ---- transcript ----
 
-pub struct Scrollbar {
+@copy pub struct Scrollbar {
     pub x: u16,
     pub track_y: u16,
     pub track_h: u16,
@@ -2740,7 +2740,7 @@ fn push_transcript_hits(m: &Model, s: &mut tui_state::TuiState) {
 
 // ---- status row, footer and tooltips (tui_chrome) ----
 
-pub fn access_label(access: u64) -> &'static str {
+pub fn access_label(access: u64) -> &static str {
     if access == 0 {
         return "full access";
     }
@@ -3842,7 +3842,7 @@ pub fn short_agent_name(path: &[u8]) -> u8[] {
     path.copy()
 }
 
-fn team_state_label(t: &TeamRow) -> &'static str {
+fn team_state_label(t: &TeamRow) -> &static str {
     if (t.state == TURN_AWAITING_APPROVAL) || (t.summary == "awaiting_approval") {
         return "approval";
     }
@@ -4560,7 +4560,7 @@ pub const SCROLL_FRAME_MS: u64 = 16;
 // Queued wheel scroll, eased over 16 ms frames: ceil(remaining / 8) lines a frame, 1..8.
 // Positive is up. `step_at` advances by elapsed 16 ms frames so high-Hz wakeups never over-step
 // and slow frames catch up cleanly instead of leaving a scroll backlog.
-pub struct WheelEasing {
+@copy pub struct WheelEasing {
     pub remaining: i64,
     pub last_ms: u64
 }
@@ -4672,7 +4672,7 @@ impl WheelEasing {
 
 // ---- terminal images (§3.11) ----
 
-pub struct CellsFit {
+@copy pub struct CellsFit {
     pub cols: u32,
     pub rows: u32
 }

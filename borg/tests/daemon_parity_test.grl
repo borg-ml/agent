@@ -22,7 +22,7 @@ use rt_daemon;
 
 extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
 
-struct Tally {
+@copy struct Tally {
     passed: u64,
     failed: u64
 }

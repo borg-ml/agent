@@ -15,7 +15,7 @@ use prov_auth;
 use prov_router;
 use tool_search;
 
-struct Suite {
+@copy struct Suite {
     passed: u64,
     failed: u64
 }
@@ -63,7 +63,7 @@ fn absolute(path: &[u8]) -> string {
     }
 }
 
-fn normal_text() -> &'static str {
+fn normal_text() -> &static str {
     "Hello from the Borg mock provider. This reply is deterministic."
 }
 

@@ -13,7 +13,7 @@ use borg_config;
 use rt_context;
 use rt_subagents;
 
-@move struct Tally {
+struct Tally {
     passed: u64,
     failed: u64
 }

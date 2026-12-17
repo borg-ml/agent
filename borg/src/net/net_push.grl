@@ -391,7 +391,7 @@ fn huffman_digits(data: &[u8]) -> u8[]? {
     Some(out)
 }
 
-struct HpackCursor {
+@copy struct HpackCursor {
     pos: u64
 }
 

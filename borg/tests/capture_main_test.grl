@@ -15,7 +15,7 @@ use env;
 use time;
 use process;
 
-@move struct Tally {
+struct Tally {
     passed: u64,
     failed: u64
 }

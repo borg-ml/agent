@@ -2011,7 +2011,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
 
 // ---- borg status ----
 
-fn restart_daemon_hint() -> &'static str {
+fn restart_daemon_hint() -> &static str {
     if borg_paths::windows() { "taskkill /IM borgd.exe /F" } else { "pkill -x borgd" }
 }
 

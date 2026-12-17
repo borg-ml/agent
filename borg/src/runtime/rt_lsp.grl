@@ -544,7 +544,7 @@ fn is_ready(s: &SlotState) -> bool {
     }
 }
 
-fn state_label(s: &SlotState) -> &'static str {
+fn state_label(s: &SlotState) -> &static str {
     match s {
         .NotStarted => "not_started",
         .Ready => "ready",

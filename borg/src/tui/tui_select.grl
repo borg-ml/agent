@@ -30,12 +30,12 @@ const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 52428800;
 // ---- types ----
 
 // Half-open visual column interval `[start, end)` (or a byte range, for the composer).
-pub struct ColRange {
+@copy pub struct ColRange {
     pub start: u64,
     pub end: u64
 }
 
-pub struct TranscriptPoint {
+@copy pub struct TranscriptPoint {
     pub row: u64,
     pub column: u64
 }
@@ -43,7 +43,7 @@ pub struct TranscriptPoint {
 // Rows `[start, end)` of the flattened transcript that render entry `entry`, whose first row is
 // row `body_start` of that entry's own body. Entries whose body maps stably to text use logical
 // offsets, so a released selection follows its text across rewraps.
-pub struct SelectionRowRange {
+@copy pub struct SelectionRowRange {
     pub entry: u64,
     pub start: u64,
     pub end: u64,
@@ -66,7 +66,7 @@ impl SelectionRowRange {
 // A selection endpoint anchored to an entry rather than an absolute row: `body_row`/`column` within
 // the entry body, and (when `uses_logical_offsets`) `offset`, the count of selectable cells before
 // the point, so the endpoint survives resize, rewrap and streaming growth.
-pub struct SelectionPoint {
+@copy pub struct SelectionPoint {
     pub entry: u64,
     pub offset: u64,
     pub body_row: u64,
@@ -74,7 +74,7 @@ pub struct SelectionPoint {
     pub uses_logical_offsets: bool
 }
 
-pub struct TextSelection {
+@copy pub struct TextSelection {
     pub anchor: SelectionPoint,
     pub focus: SelectionPoint,
     pub active_drag: bool,
@@ -82,7 +82,7 @@ pub struct TextSelection {
 }
 
 // The ordered endpoints of a resolved selection.
-pub struct ResolvedSelection {
+@copy pub struct ResolvedSelection {
     pub start: TranscriptPoint,
     pub end: TranscriptPoint
 }
@@ -122,7 +122,7 @@ fn point_le(a: TranscriptPoint, b: TranscriptPoint) -> bool {
 // ---- text helpers ----
 
 // One grapheme-ish cluster: a code point plus the zero-width marks that follow it.
-struct Cluster {
+@copy struct Cluster {
     start: u64,
     end: u64,
     width: u64
@@ -1265,7 +1265,7 @@ pub fn format_copy_notice(copied: &[u8]) -> u8[] {
 // ---- composer selection ----
 
 // A selection in the composer text, as byte offsets; empty when anchor == focus.
-pub struct ComposerSelection {
+@copy pub struct ComposerSelection {
     pub anchor: u64,
     pub focus: u64
 }
@@ -1815,7 +1815,7 @@ pub struct DraftAttachment {
     pub data: u8[]
 }
 
-pub struct DraftMarker {
+@copy pub struct DraftMarker {
     pub start: u64,
     pub end: u64,
     pub attachment: u64
@@ -2087,17 +2087,12 @@ fn run_file_jobs(jobs: &FileJob[]) {
     }
 }
 
-fn take_file_jobs(q: &mut FileQueue, n: u64) -> FileJob[] {
+fn take_file_jobs(q: &mut FileQueue) -> FileJob[] {
     jobs := q.jobs.replace(FileJob[]);
     for j in &jobs {
         q.writing.push(j.path.copy());
     }
     jobs
-}
-
-fn file_jobs_done(q: &mut FileQueue, n: u64) -> u64 {
-    q.writing.clear();
-    0
 }
 
 fn queue_file_job(q: &mut FileQueue, job: FileJob) -> u64 {
@@ -2114,7 +2109,7 @@ fn queue_file_job(q: &mut FileQueue, job: FileJob) -> u64 {
 }
 
 // Whether a write to `path` (any path when empty) is queued or running.
-fn file_pending(q: &FileQueue, path: &u8[]) -> bool {
+fn file_pending(q: &FileQueue, path: &[u8]) -> bool {
     for j in &q.jobs {
         if (path.len() == 0) || (j.path == path) {
             return true;
@@ -2128,14 +2123,10 @@ fn file_pending(q: &FileQueue, path: &u8[]) -> bool {
     false
 }
 
-fn file_waited(q: &mut FileQueue, path: u8[]) -> u64 {
-    0
-}
-
 impl FileWriter {
     pub fn new() -> FileWriter {
         FileWriter {
-            shared: rc::arc_new(FileShared { queue: Mutex::new(FileQueue { jobs: FileJob[], writing: u8[][] }), wake: sync::Condition::new() }),
+            shared: rc::Arc::new(FileShared { queue: Mutex::new(FileQueue { jobs: FileJob[], writing: u8[][] }), wake: sync::Condition::new() }),
             started: false,
             failed: false
         }
@@ -2148,9 +2139,9 @@ impl FileWriter {
         spawned := thread::spawn<u64>(cfg, [move s] |ctx: &thread::Ctx| -> u64 {
             shared := s.get();
             while true {
-                jobs := shared.wake.wait_with(&shared.queue, 0, |q: &FileQueue, n: &u64| -> bool { q.jobs.len() != 0 }, take_file_jobs) ?? FileJob[];
+                jobs := shared.wake.wait(&shared.queue, |q| q.jobs.len() != 0, |q| take_file_jobs(q)) ?? FileJob[];
                 run_file_jobs(&jobs);
-                shared.queue.lock_with(0, file_jobs_done);
+                shared.queue.lock(|q| { q.writing.clear(); });
                 shared.wake.notify_all();
             }
             return 0;
@@ -2173,7 +2164,7 @@ impl FileWriter {
             return;
         }
         s := self.shared.get();
-        s.queue.lock_with(job, queue_file_job);
+        s.queue.lock([move job] |q| queue_file_job(q, job));
         s.wake.notify_all();
     }
 
@@ -2191,6 +2182,6 @@ impl FileWriter {
             return;
         }
         s := self.shared.get();
-        s.wake.wait_with(&s.queue, path.copy(), |q: &FileQueue, p: &u8[]| -> bool { !file_pending(q, p) }, file_waited).ignore();
+        s.wake.wait(&s.queue, |q| !file_pending(q, path), |q| {}).ignore();
     }
 }

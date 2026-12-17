@@ -36,7 +36,7 @@ use rt_durable::ProcessIdentity;
 use rt_undo::UndoEngine;
 use rt_undo::UndoOutcome;
 
-@move struct Tally {
+struct Tally {
     passed: u64,
     failed: u64
 }

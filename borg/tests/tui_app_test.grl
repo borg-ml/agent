@@ -25,7 +25,7 @@ use ffi_sys;
 // Proto v2 commands (the approval token echoed byte for byte), a real borg_client cache, and
 // `borg` CLI parsing.
 
-struct Stats {
+@copy struct Stats {
     passed: u64,
     failed: u64
 }

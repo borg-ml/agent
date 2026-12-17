@@ -324,7 +324,7 @@ fn has_at(s: &[u8], at: u64, prefix: &[u8]) -> bool {
     (at + prefix.len() <= s.len()) && (s[at..at + prefix.len()] == prefix)
 }
 
-fn kind_name(kind: u8) -> &'static str {
+fn kind_name(kind: u8) -> &static str {
     match kind {
         1 => "anthropic-key",
         2 => "openai-key",

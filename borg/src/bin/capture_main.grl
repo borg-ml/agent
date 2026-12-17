@@ -1239,7 +1239,7 @@ pub enum Classify: u8 {
     Multiframe = 2
 }
 
-pub struct HoldClassifier {
+@copy pub struct HoldClassifier {
     threshold_ms: u64,
     pub started_ms: u64,
     pub result: Classify
@@ -1280,7 +1280,7 @@ pub enum BurstStep: u8 {
     Cancel = 5
 }
 
-pub struct Burst {
+@copy pub struct Burst {
     use_release: bool,
     pub interval_ms: u64,
     pub max_duration_ms: u64,
@@ -2351,7 +2351,7 @@ pub fn format_delivery_notification(workspace: &[u8], frames: u64, transcript: &
 
 // ---------------------------------------------------------------- the running capture
 
-@move struct Rt {
+struct Rt {
     cli: Cli,
     inst: Instance,
     sigfd: i64,
@@ -3210,7 +3210,7 @@ fn open_session_window(rt: &mut Rt, session_id: &[u8], cwd: &[u8]) -> bool {
 // ---------------------------------------------------------------- dictation
 
 // borgd's `dictation.*` when borgd runs, else in-process ffi_media (parakeet server + recorder).
-@move struct Dict {
+struct Dict {
     via_borgd: bool,
     ensure: Pending,
     stream: Pending,

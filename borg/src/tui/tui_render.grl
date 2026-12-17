@@ -143,7 +143,7 @@ impl RenderEntry {
 }
 
 // Per-run accordion state, keyed by the run's first entry index.
-pub struct RunView {
+@copy pub struct RunView {
     pub start: u64,
     pub expanded: bool,
     // Rows scrolled from the top of the nested viewport; ignored while `follow` keeps the tail.
@@ -152,7 +152,7 @@ pub struct RunView {
 }
 
 // Explicit expansion override for an inner same-type action group, keyed by its first entry index.
-pub struct ActionGroupView {
+@copy pub struct ActionGroupView {
     pub start: u64,
     pub expanded: bool
 }
@@ -187,14 +187,14 @@ pub struct LinkSpan {
     pub url: u8[]
 }
 
-pub struct RowRange {
+@copy pub struct RowRange {
     pub entry_idx: u64,
     pub start: u64,
     pub end: u64
 }
 
 // One visible inner same-type action group header inside an expanded tool run.
-pub struct ActionGroupRange {
+@copy pub struct ActionGroupRange {
     pub start_entry: u64,
     pub end_entry: u64,
     pub header_row: u64,
@@ -225,7 +225,7 @@ pub struct ToolRunRange {
 
 // What one output row is. `diff_kind` 0 none, 1 unified, 2 split; `content_start..content_end`
 // are the cells of copyable content (after gutters, before a right-aligned elapsed tail).
-pub struct LineMeta {
+@copy pub struct LineMeta {
     pub entry_idx: u64,
     pub is_code_gutter: bool,
     pub diff_kind: u8,
@@ -1228,7 +1228,7 @@ fn render_thinking(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions)
 
 // ---- tools ----
 
-fn tool_kind_marker(name: &[u8]) -> &'static [u8] {
+fn tool_kind_marker(name: &[u8]) -> &static [u8] {
     norm := capitalize_first(name);
     mut end := norm.len();
     if let Some(sp) = norm.find(" ") {
@@ -1259,7 +1259,7 @@ fn tool_waiting(t: &ToolCallView) -> bool {
     ln.starts_with("wait") || ln.starts_with("await")
 }
 
-fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
+fn tool_glyph(t: &ToolCallView) -> &static [u8] {
     if t.status == TOOL_FAILED {
         return "!";
     }
@@ -1788,7 +1788,7 @@ fn render_run_entry(c: &mut Rows, k: u64, ek: &RenderEntry, prefix: &[u8], cw: u
     }
 }
 
-struct InnerGroupRow {
+@copy struct InnerGroupRow {
     start_entry: u64,
     end_entry: u64,
     row_in_c: u64,
@@ -2455,7 +2455,7 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
 // Ranges within a `RenderedTranscript` produced by one top-level segment (either one standalone
 // entry or a run of consecutive operation entries). Used for O(1) incremental streaming updates
 // and cached segment splicing without re-parsing unchanged markdown/diffs.
-pub struct SegmentSpan {
+@copy pub struct SegmentSpan {
     pub seg_line_start: u64,
     content_line_start: u64,
     pub line_end: u64,

@@ -46,36 +46,23 @@ pub struct Worker {
     started: bool
 }
 
-fn take_pool(slot: &mut PoolSlot, _: u64) -> rt_lsp::LspPool? {
-    slot.pool.replace(None)
-}
-
-fn put_pool(slot: &mut PoolSlot, p: rt_lsp::LspPool) -> u64 {
-    slot.pool = Some(p);
-    0
-}
-
-fn pool_present(slot: &PoolSlot, _: &u64) -> bool {
-    slot.pool.is_some()
-}
-
 fn checkout_wait(shared: &Shared) -> rt_lsp::LspPool? {
-    shared.ready.wait_with(&shared.pool, 0, pool_present, take_pool) ?? None
+    shared.ready.wait(&shared.pool, |slot| slot.pool.is_some(), |slot| slot.pool.replace(None)) ?? None
 }
 
 fn checkout_now(shared: &Shared) -> rt_lsp::LspPool? {
-    shared.pool.lock_with(0, take_pool)
+    shared.pool.lock(|slot| slot.pool.replace(None))
 }
 
 fn checkin(shared: &Shared, p: rt_lsp::LspPool) {
-    _ := shared.pool.lock_with(p, put_pool);
+    shared.pool.lock([move p] |slot| { slot.pool = Some(p); });
     shared.ready.notify_all();
 }
 
 impl Worker {
     pub fn new() -> Worker {
         Worker {
-            shared: rc::arc_new(Shared {
+            shared: rc::Arc::new(Shared {
                 queue: chan::bounded<Request>(32),
                 pool: Mutex::new(PoolSlot { pool: Some(rt_lsp::LspPool::new()) }),
                 ready: sync::Condition::new(),
@@ -111,7 +98,7 @@ impl Worker {
             t.detach();
             self.started = true;
         }
-        reply := rc::arc_new(chan::bounded<rt_lsp::LspToolResult>(1));
+        reply := rc::Arc::new(chan::bounded<rt_lsp::LspToolResult>(1));
         r := Request { name, args, root, home, trusted, reply: reply.clone() };
         self.shared.get().queue.try_send(r) ?? return None;
         Some(Pending { token, reply })

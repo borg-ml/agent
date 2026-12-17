@@ -342,7 +342,7 @@ pub enum DeliveryState: u8 {
 }
 
 impl DeliveryState {
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &static str {
         match self {
             .Pending => {
                 return "pending";
@@ -568,7 +568,7 @@ pub struct LinkedReply {
 }
 
 // Durable peer registry, outbox and inbound dedup set in `<data_dir>/peers.db`.
-pub struct PeerStore {
+@copy pub struct PeerStore {
     db: u64
 }
 
@@ -818,7 +818,7 @@ pub struct PeerFrame {
     pub payload: u8[]
 }
 
-fn kind_action(kind: u8) -> &'static str {
+fn kind_action(kind: u8) -> &static str {
     if kind == PEER_KIND_HELLO {
         return "hello";
     }

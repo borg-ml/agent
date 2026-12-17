@@ -4,13 +4,13 @@ module prov_openai;
 use json;
 use prov_types;
 
-fn codex_url() -> &'static str {
+fn codex_url() -> &static str {
     "https://chatgpt.com/backend-api/codex/responses"
 }
-fn api_url() -> &'static str {
+fn api_url() -> &static str {
     "https://api.openai.com/v1/responses"
 }
-fn opencode_go_base_url() -> &'static str {
+fn opencode_go_base_url() -> &static str {
     "https://opencode.ai/zen/go/v1"
 }
 
@@ -75,7 +75,7 @@ fn wire_effort(req: &prov_types::TurnRequest) -> string {
 }
 
 // The Responses `service_tier` of a speed: fast runs at priority.
-pub fn service_tier(speed: prov_types::Speed) -> &'static str {
+pub fn service_tier(speed: prov_types::Speed) -> &static str {
     match speed {
         .Standard => {
             return "";

@@ -38,7 +38,7 @@ pub enum TomlFault: u8 {
     Unsupported = 6
 }
 
-pub struct TomlError {
+@copy pub struct TomlError {
     pub fault: TomlFault,
     pub offset: u64
 }
@@ -591,7 +591,7 @@ impl WarmingMode {
     }
 }
 
-pub struct Capabilities {
+@copy pub struct Capabilities {
     pub multiplayer: bool,
     pub subagents: bool,
     pub autonomous_team: bool,
@@ -631,7 +631,7 @@ impl Capabilities {
     }
 }
 
-pub struct UpdateConfig {
+@copy pub struct UpdateConfig {
     pub auto_install: bool,
     pub check_interval_hours: u64
 }
@@ -1045,7 +1045,7 @@ impl BorgConfig {
 // credential store. MCP entries are read leniently: a malformed server keeps its error for status
 // instead of stopping the daemon.
 
-fn response_language_code(index: u64) -> &'static str {
+fn response_language_code(index: u64) -> &static str {
     match index {
         0 => "auto",
         1 => "en",
@@ -1063,7 +1063,7 @@ fn response_language_code(index: u64) -> &'static str {
     }
 }
 
-fn ui_language_code(index: u64) -> &'static str {
+fn ui_language_code(index: u64) -> &static str {
     match index {
         0 => "auto",
         1 => "en",
@@ -1373,7 +1373,7 @@ impl Preferences {
     }
 }
 
-fn access_word(index: u64) -> &'static str {
+fn access_word(index: u64) -> &static str {
     match index {
         0 => "full_access",
         1 => "auto",
@@ -1381,7 +1381,7 @@ fn access_word(index: u64) -> &'static str {
     }
 }
 
-fn icon_word(index: u64) -> &'static str {
+fn icon_word(index: u64) -> &static str {
     match index {
         0 => "unicode",
         1 => "ascii",
@@ -1411,7 +1411,7 @@ impl DictationSettings {
     }
 }
 
-pub struct LspSettings {
+@copy pub struct LspSettings {
     pub enabled: bool,
     pub idle_timeout_secs: u64
 }

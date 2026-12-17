@@ -18,7 +18,7 @@ use net_push;
 use relay_main;
 use json;
 
-@move struct Tally {
+struct Tally {
     passed: u64,
     failed: u64
 }
@@ -742,16 +742,16 @@ fn test_relay(t: &mut Tally) {
 // ---- Test 3: push-wake over real TLS 1.3 HTTP/2 and HTTP/1.1 to in-process mock providers ---------
 
 // Test-only provider keys (never used outside this file).
-fn ec_key() -> &'static [u8] {
+fn ec_key() -> &static [u8] {
     return b"-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgRNZFULVfGfNCgWEj\nBT1fCsVRU0Gz85DjrY6+t2sKiXWhRANCAAT/SBelsoao3pTY5akCyoLuBj7jeL8Y\n3NdYv1qKzPM2q49N2jHNMKzXkGemuG8ZhnCwE/KblBfWrgXfLHoYTkzg\n-----END PRIVATE KEY-----\n";
 }
-fn ec_pub() -> &'static [u8] {
+fn ec_pub() -> &static [u8] {
     return b"-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE/0gXpbKGqN6U2OWpAsqC7gY+43i/\nGNzXWL9aiszzNquPTdoxzTCs15BnprhvGYZwsBPym5QX1q4F3yx6GE5M4A==\n-----END PUBLIC KEY-----\n";
 }
-fn rsa_key() -> &'static [u8] {
+fn rsa_key() -> &static [u8] {
     return b"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC/Synec8VwtYYp\nM+yxylwBcgqOSExWATAIavaWhWTlPDZuz71vqUTk7/SVprD+VlPAc3DA3d8MkKvT\nTkCn1Dv/un2CVnB3HNp8OixWyTB1ffMP8cvJ723n3aX4v+xve+lYTZ72oJN8L5Pf\nLByd34Llz0jOvwxHGnv5WPyacgO9Vk8QYFm47+dZTHW32OMk2/aoDV2CNin41L5Y\nsw/9bY18LykZ4YnC4DURcXq8PEyfIumoRJLpQBSBbbRBk8DUNHI2U9UP4x86EwGg\nMoTGQRuCjuTEEJiHoTjKQ4vYwbSmHdhdgRhUAivo7YB7TsNjtChNn+iAzwswZZu3\n2vh3LVpBAgMBAAECggEAAizS/MFI+12egq9aF0RTHDvDlCXY+Ftz/RsIeUX4pom8\nleVheguOO4GCh+2HqTt/r2dUxxpDeo+dhbujFn5UxtZI5w6kjqfxeybxvRWNJW7I\n5Qlep4nlQ1wwWZnz4T7b4++FHugwXNN/ccD/igFYBEa1n0x80Z8xGa5/kfwTYS4b\n0VeklqIUelSdcUcDXk136ifUWKwYfdIKN//HkRz+OAh6wdu1xM/sm1bHZf7/aGA5\nhEtTi0+7/ip7BPNLw0f+GVjLGNTYx8ghxPk+tHOx4F1IivKBgEALYCSzdayOWCIN\n84l90Jwm8tEfWalvgmmub5hOtmuPBa2J3oz3ffK5IQKBgQDxb5HJVErWJXJ2t1vP\nttQl2nWgaAfJ1jbviySFyt5zXweAguatpEBNdG4kfNvd7sDOUqAxWWf9s3cgBY9v\nTUj4Sfw7dNoe91EZj8JaL0mV4YL94dQKQMgbh11AhiilfElyoYWgwbzc9ijTKVWB\nOw+sgbDF7kKJw5m2F2EsNrB6HwKBgQDK1ULOQzTYNlOCOEPnKFKh59couYh3Zb31\nss/vlAiP/VW6AcZC2WLaRw840ZaPX/6EdQ9QucZPtqtBRKMRez9Imq45D2ZMB9A8\nHl2ZNie7z8BEJS84Vf4kOGOUm/uIt7BPQH/wfNR5V2nZWsNQnTB1JiTZuKbu7r3N\nUckNNcBfnwKBgQCZoOrdd1ufZHivfgFX7PiVlasfhNLf5gVS6/EziWF/fEqjxafP\neiLIpnunkCO/1rqtDvqMLF31m4sDv0YEBuOVyk5L7xEUfz8FyupaxJhIXRUjQ93P\nIGW0zq/R7QxUMP/zh0AmiOEKoUBdDYIxF0nj9Sps6C1CyEo5Cit1HN+y9QKBgDQN\nxQZQQxiV4JqTvAFv3L0GVbZy3u3dY4HRsQGIGSZy2nRRDkOLrI3eHK71QtFqzlPK\nAvMxqg49D/hBGCRdX+FPKRUluZgbjTpQhK7UMiBF8c7LSDIKB53eBthVq5jro0jD\ngdIDBzhY0aZhX6ypmo0GDAEAHX9GL9moepN0Tvl7AoGAfRcHaDMHfDdnseVh7t5A\n1bT+hmIS+yX089A5scNxtI288ZPd/H4XkyRW6nkxBFCkJDYi/xDWXDcw0CSb3OYe\nGI0gQpTatHvBVwhDrHjwHk+vA3Qz99iyx1sDO7hhEELjv93OT+GQRtU+ybox/b0H\ns6tABGzizXY+Jvxr1m9/i/E=\n-----END PRIVATE KEY-----\n";
 }
-fn rsa_pub() -> &'static [u8] {
+fn rsa_pub() -> &static [u8] {
     return b"-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv0sp3nPFcLWGKTPsscpc\nAXIKjkhMVgEwCGr2loVk5Tw2bs+9b6lE5O/0laaw/lZTwHNwwN3fDJCr005Ap9Q7\n/7p9glZwdxzafDosVskwdX3zD/HLye9t592l+L/sb3vpWE2e9qCTfC+T3ywcnd+C\n5c9Izr8MRxp7+Vj8mnIDvVZPEGBZuO/nWUx1t9jjJNv2qA1dgjYp+NS+WLMP/W2N\nfC8pGeGJwuA1EXF6vDxMnyLpqESS6UAUgW20QZPA1DRyNlPVD+MfOhMBoDKExkEb\ngo7kxBCYh6E4ykOL2MG0ph3YXYEYVAIr6O2Ae07DY7QoTZ/ogM8LMGWbt9r4dy1a\nQQIDAQAB\n-----END PUBLIC KEY-----\n";
 }
 

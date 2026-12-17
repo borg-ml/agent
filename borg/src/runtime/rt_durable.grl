@@ -185,7 +185,7 @@ fn le(buf: &[u8], at: u64, n: u64) -> u64 {
     v
 }
 
-struct Span {
+@copy struct Span {
     start: u64,
     end: u64
 }
@@ -324,7 +324,7 @@ pub struct Snapshot {
     pub bytes: u8[]
 }
 
-pub struct BlobInfo {
+@copy pub struct BlobInfo {
     pub raw_size: u64,
     pub stored_size: u64,
     pub ref_count: u64,
@@ -504,7 +504,7 @@ fn parse_undo(rec: &[u8]) -> BorgError!UndoRecord {
 
 // ---- DurableStore -----------------------------------------------------------------------------
 
-@move pub struct DurableStore {
+pub struct DurableStore {
     handle: u64
 }
 
@@ -1445,7 +1445,7 @@ pub enum ReplayClass: u8 {
 }
 
 impl ReplayClass {
-    pub fn wire(self) -> &'static str {
+    pub fn wire(self) -> &static str {
         match self {
             .Pure => {
                 return "pure";
@@ -1861,7 +1861,7 @@ pub fn reconcile_inflight(
 
 // ---- Fenced leases ----------------------------------------------------------------------------
 
-@move pub struct DurableLease {
+pub struct DurableLease {
     owner: string,
     ttl_ms: u64,
     held: HeldLease

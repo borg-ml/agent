@@ -23,54 +23,54 @@ const HEADER_TIMEOUT_MS: u64 = 5000;
 const MAX_HEADER_BYTES: u64 = 8192;
 const MAX_CODE_BYTES: u64 = 8192;
 
-fn claude_authorize_url() -> &'static str {
+fn claude_authorize_url() -> &static str {
     "https://claude.com/cai/oauth/authorize"
 }
 // Where Claude shows the code to paste when the browser cannot reach a loopback port.
-fn claude_paste_redirect() -> &'static str {
+fn claude_paste_redirect() -> &static str {
     "https://platform.claude.com/oauth/code/callback"
 }
-fn claude_profile_url() -> &'static str {
+fn claude_profile_url() -> &static str {
     "https://api.anthropic.com/api/oauth/profile"
 }
-fn claude_usage_url() -> &'static str {
+fn claude_usage_url() -> &static str {
     "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&at_wall=1&skip_spend=1"
 }
-fn claude_scopes() -> &'static str {
+fn claude_scopes() -> &static str {
     "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
 }
-fn codex_usercode_url() -> &'static str {
+fn codex_usercode_url() -> &static str {
     "https://auth.openai.com/api/accounts/deviceauth/usercode"
 }
-fn codex_device_token_url() -> &'static str {
+fn codex_device_token_url() -> &static str {
     "https://auth.openai.com/api/accounts/deviceauth/token"
 }
-fn codex_verification_url() -> &'static str {
+fn codex_verification_url() -> &static str {
     "https://auth.openai.com/codex/device"
 }
-fn codex_device_redirect() -> &'static str {
+fn codex_device_redirect() -> &static str {
     "https://auth.openai.com/deviceauth/callback"
 }
-fn codex_usage_url() -> &'static str {
+fn codex_usage_url() -> &static str {
     "https://chatgpt.com/backend-api/wham/usage"
 }
-fn codex_reset_credits_url() -> &'static str {
+fn codex_reset_credits_url() -> &static str {
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 }
-fn opencode_go_usage_url() -> &'static str {
+fn opencode_go_usage_url() -> &static str {
     "https://opencode.ai/zen/go/v1/usage"
 }
-fn mistral_vibe_sign_in_url() -> &'static str {
+fn mistral_vibe_sign_in_url() -> &static str {
     "https://console.mistral.ai/api/vibe/sign-in"
 }
-fn mistral_vibe_console_origin() -> &'static str {
+fn mistral_vibe_console_origin() -> &static str {
     "https://console.mistral.ai"
 }
-fn mistral_vibe_whoami_url() -> &'static str {
+fn mistral_vibe_whoami_url() -> &static str {
     "https://chat.mistral.ai/api/vibe/whoami"
 }
 
-fn paste_rejected() -> &'static str {
+fn paste_rejected() -> &static str {
     "That text is not from this sign-in. Paste the code or address from the newest link."
 }
 
@@ -1348,7 +1348,7 @@ impl LoginManager {
     }
 
     // The lane signing in, or "" when idle.
-    pub fn active_lane(&self) -> &'static str {
+    pub fn active_lane(&self) -> &static str {
         match &self.active {
             Idle => {
                 return "";

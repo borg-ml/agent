@@ -176,7 +176,7 @@ pub fn unhex(text: &[u8]) -> u8[]? {
     Some(out)
 }
 
-fn b64url_alphabet() -> &'static [u8] {
+fn b64url_alphabet() -> &static [u8] {
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 }
 
@@ -447,7 +447,7 @@ pub enum IoStatus: u8 {
     Error = 4
 }
 
-pub struct Io {
+@copy pub struct Io {
     pub st: IoStatus,
     pub n: u64
 }
@@ -456,7 +456,7 @@ fn io(st: IoStatus, n: u64) -> Io {
     Io { st, n }
 }
 
-pub struct TcpListener {
+@copy pub struct TcpListener {
     pub fd: i32,
     pub port: u64
 }
@@ -514,7 +514,7 @@ impl TcpListener {
     }
 }
 
-pub struct TcpStream {
+@copy pub struct TcpStream {
     pub fd: i32
 }
 
@@ -728,7 +728,7 @@ fn tls_io(rc: i32, n: u64) -> Io {
 }
 
 // A TCP stream with optional TLS (`ssl` 0 = plaintext, e.g. behind a reverse proxy).
-pub struct TlsStream {
+@copy pub struct TlsStream {
     pub tcp: TcpStream,
     ssl: u64,
     pub ready: bool

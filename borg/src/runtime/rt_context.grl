@@ -875,14 +875,14 @@ impl PromptProjector {
     }
 }
 
-pub struct CompactionCommit {
+@copy pub struct CompactionCommit {
     pub event_seq: u64,
     pub dropped_count: u64,
     pub before_tokens: u64,
     pub after_tokens: u64
 }
 
-pub struct MicrocompactResult {
+@copy pub struct MicrocompactResult {
     pub cleared: u64,
     pub saved_tokens: u64
 }
@@ -971,7 +971,7 @@ pub enum Pressure: u8 {
     Hard = 2
 }
 
-pub struct TokenBudget {
+@copy pub struct TokenBudget {
     pub context_window: u64,
     pub reserve_output: u64,
     // Trigger ratios of the usable window, in percent.
@@ -1060,7 +1060,7 @@ impl TokenBudget {
     }
 }
 
-pub struct CompactionSplit {
+@copy pub struct CompactionSplit {
     // `messages[0..index]` are compacted; `messages[index..]` are kept verbatim.
     pub index: u64,
     pub dropped_tokens: u64,
@@ -1201,7 +1201,7 @@ fn transition(e: borg_state_machines::TransitionError) -> borg_types::BorgError 
 }
 
 // Drives `borg_state_machines::CompactionState` from token pressure.
-pub struct CompactionManager {
+@copy pub struct CompactionManager {
     pub budget: TokenBudget,
     pub keep_recent_tokens: u64,
     pub state: borg_state_machines::CompactionState

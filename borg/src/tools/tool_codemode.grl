@@ -57,7 +57,7 @@ pub fn default_config(script: &[u8], cwd: &[u8]) -> WorkerConfig {
 }
 
 // "javascript" for the JavaScript/TypeScript runtimes (one Bun worker serves both), else "python".
-pub fn worker_family(runtime: &[u8]) -> &'static str {
+pub fn worker_family(runtime: &[u8]) -> &static str {
     if (runtime == b"javascript") || (runtime == b"typescript") {
         return "javascript";
     }
@@ -373,7 +373,7 @@ pub struct EvalOutcome {
     pub images: json::Value[]
 }
 
-pub struct ShutdownReport {
+@copy pub struct ShutdownReport {
     // The worker answered `shutdown` and exited 0 by itself.
     pub clean: bool,
     pub exit_code: i64,

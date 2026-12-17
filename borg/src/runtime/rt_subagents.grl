@@ -82,7 +82,7 @@ fn clone_phase(p: &borg_state_machines::SubagentPhase) -> borg_state_machines::S
 }
 
 // borg_store's coarse session phase for a subagent phase.
-fn store_phase(p: &borg_state_machines::SubagentPhase) -> &'static str {
+fn store_phase(p: &borg_state_machines::SubagentPhase) -> &static str {
     match p {
         .Running(_) | .Stopping => "running",
         .AwaitingApproval(_) => "waiting_approval",
@@ -91,7 +91,7 @@ fn store_phase(p: &borg_state_machines::SubagentPhase) -> &'static str {
     }
 }
 
-pub fn phase_name(p: &borg_state_machines::SubagentPhase) -> &'static str {
+pub fn phase_name(p: &borg_state_machines::SubagentPhase) -> &static str {
     match p {
         .Starting => "starting",
         .Running(_) => "running",
@@ -492,7 +492,7 @@ pub enum PlanStatus: u8 {
 }
 
 impl PlanStatus {
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> &static str {
         match self {
             .Pending => "pending",
             .InProgress => "in_progress",
@@ -919,7 +919,7 @@ fn bool_u8(b: bool) -> u8 {
     0
 }
 
-pub struct MessageStatus {
+@copy pub struct MessageStatus {
     pub message_id: borg_types::Uuid,
     pub to: borg_types::SessionId,
     pub state: DeliveryState,

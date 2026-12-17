@@ -8,7 +8,7 @@ use tui_chrome;
 // keyboard/mouse navigation, the `@` scan, Resume's pane split, thread find, porcelain v2 parsing,
 // collision-free status/footer pills at half-screen widths, tooltip clamping and the sweep colors.
 
-struct Stats {
+@copy struct Stats {
     passed: u64,
     failed: u64
 }

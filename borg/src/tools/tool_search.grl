@@ -137,7 +137,7 @@ impl Backend {
     }
 }
 
-pub enum Choice {
+@copy pub enum Choice {
     Auto,
     Only(Backend)
 }

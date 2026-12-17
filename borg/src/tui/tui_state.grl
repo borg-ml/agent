@@ -17,7 +17,7 @@ pub const DIRTY_OVERLAY: u8 = 8;
 pub const DIRTY_CURSOR: u8 = 16;
 pub const DIRTY_FULL_REDRAW: u8 = 32;
 
-pub struct DirtyRegions {
+@copy pub struct DirtyRegions {
     pub bits: u8
 }
 
@@ -58,7 +58,7 @@ pub struct Attachment {
 }
 
 // Where a token sits in the composer text, byte range `[start, end)`.
-pub struct PasteMarker {
+@copy pub struct PasteMarker {
     pub start: u64,
     pub end: u64,
     pub attachment: u64
@@ -707,7 +707,7 @@ impl EditKind {
 pub const UNDO_STEPS: u64 = 200;
 const UNDO_COALESCE_MS: u64 = 2000;
 
-struct TokenRef {
+@copy struct TokenRef {
     kind: AttachmentKind,
     number: u32
 }
@@ -841,7 +841,7 @@ impl OverlayStack {
     }
 }
 
-pub enum HoverTarget {
+@copy pub enum HoverTarget {
     None,
     // A status/footer pill or chrome button: the `tui_chrome::PillKind` code.
     StatusItem(u8),
@@ -893,13 +893,13 @@ pub enum IconStyle: u8 {
 }
 
 impl IconStyle {
-    pub fn dictation(self) -> &'static str {
+    pub fn dictation(self) -> &static str {
         if self == .NerdFont { "\u{f036c}" } else if self == .Ascii { "mic" } else { "🎤" }
     }
-    pub fn settings(self) -> &'static str {
+    pub fn settings(self) -> &static str {
         if self == .NerdFont { "\u{f013}" } else if self == .Ascii { "*" } else { "⚙" }
     }
-    pub fn search(self) -> &'static str {
+    pub fn search(self) -> &static str {
         if self == .NerdFont { "\u{f002}" } else if self == .Ascii { "/" } else { "⌕" }
     }
     // The set's name followed by its microphone, settings and search glyphs, as the icon
@@ -968,7 +968,7 @@ impl DictationSetup {
         DictationSetup { step: .Model, selected, model: u8[], accelerator: u8[], record, gpu, icons }
     }
 
-    pub fn title(&self) -> &'static str {
+    pub fn title(&self) -> &static str {
         match self.step {
             .Model => "Enable dictation · choose a model",
             .Accelerator => "Enable dictation · choose an accelerator",
@@ -976,7 +976,7 @@ impl DictationSetup {
         }
     }
 
-    pub fn hint(&self) -> &'static str {
+    pub fn hint(&self) -> &static str {
         match self.step {
             .Model => "Local speech-to-text · the model downloads once, then transcription stays on-device",
             .Accelerator => "NVIDIA/Vulkan builds run on your GPU; Automatic uses CPU here",
@@ -1066,7 +1066,7 @@ impl DictationSetup {
 
 // ---- viewport ----
 
-struct HitRegion {
+@copy struct HitRegion {
     pub rect: tui_term::Rect,
     pub target: HoverTarget
 }
@@ -1186,7 +1186,7 @@ impl ViewportState {
 const SPINNER_FRAME_MS: u64 = 120;
 pub const SPINNER: [8]u32 = [10251, 10265, 10297, 10296, 10300, 10292, 10278, 10279];
 
-pub struct StreamPulse {
+@copy pub struct StreamPulse {
     pub streaming: bool,
     pub warming: bool,
     pub frame: u8
@@ -1278,7 +1278,7 @@ impl TuiState {
 
     // A finished dictation: any selection is dropped and the text lands at the composer cursor
     // as one undo step. Returns the notice to show.
-    pub fn insert_dictation(&mut self, text: &[u8], now_ms: u64) -> &'static str {
+    pub fn insert_dictation(&mut self, text: &[u8], now_ms: u64) -> &static str {
         if self.viewport.selection.is_some() {
             self.viewport.selection = None;
             self.dirty.mark(DIRTY_TRANSCRIPT);

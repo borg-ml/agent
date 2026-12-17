@@ -2616,7 +2616,7 @@ fn set_subscribed(c: &mut Client, sid: &[16]u8, on: bool) -> i32 {
 
 // ---- Lifecycle (db_open, load_paired, client_open, client_destroy) ---------
 
-struct VerOut {
+@copy struct VerOut {
     rc: i32,
     ver: i32
 }

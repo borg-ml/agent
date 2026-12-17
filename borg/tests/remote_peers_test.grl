@@ -20,7 +20,7 @@ use net_endpoints;
 use relay_main;
 use rt_peers;
 
-@move struct Tally {
+struct Tally {
     passed: u64,
     failed: u64
 }

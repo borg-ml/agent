@@ -300,7 +300,7 @@ fn extract_executor_error(text: &[u8]) -> string {
     "".text()
 }
 
-fn classify_acp_executor_error(msg: &[u8]) -> &'static str {
+fn classify_acp_executor_error(msg: &[u8]) -> &static str {
     lo := msg.to_lower();
     if lo.find(b"inline media budget").is_some()
         || lo.find(b"request media exceeds").is_some()
@@ -1084,7 +1084,7 @@ fn permission_outcome(option: &[u8]) -> json::Value {
 
 // ---- MCP tool bridge (`borg __agent-mcp`, contract §4.3) -----------------------------------
 
-fn mcp_legacy_version() -> &'static str {
+fn mcp_legacy_version() -> &static str {
     "2024-11-05"
 }
 

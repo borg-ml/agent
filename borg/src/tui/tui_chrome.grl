@@ -236,7 +236,7 @@ pub enum IconStyle: u8 {
     Ascii = 2
 }
 
-fn icon_style_name(style: IconStyle) -> &'static str {
+fn icon_style_name(style: IconStyle) -> &static str {
     if style == .NerdFont {
         return "Nerd Font";
     }
@@ -246,7 +246,7 @@ fn icon_style_name(style: IconStyle) -> &'static str {
     "ASCII"
 }
 
-pub fn settings_glyph(style: IconStyle) -> &'static str {
+pub fn settings_glyph(style: IconStyle) -> &static str {
     if style == .NerdFont {
         return "\u{f013}";
     }
@@ -256,7 +256,7 @@ pub fn settings_glyph(style: IconStyle) -> &'static str {
     "*"
 }
 
-pub fn search_glyph(style: IconStyle) -> &'static str {
+pub fn search_glyph(style: IconStyle) -> &static str {
     if style == .NerdFont {
         return "\u{f002}";
     }
@@ -267,7 +267,7 @@ pub fn search_glyph(style: IconStyle) -> &'static str {
 }
 
 // The dictation microphone: a one-cell glyph in every style, never the double-width emoji.
-pub fn mic_glyph(style: IconStyle, recording: bool) -> &'static str {
+pub fn mic_glyph(style: IconStyle, recording: bool) -> &static str {
     if style == .NerdFont {
         return "\u{f036c}";
     }
@@ -283,7 +283,7 @@ pub fn mic_glyph(style: IconStyle, recording: bool) -> &'static str {
     "mic"
 }
 
-pub fn spinner_frame_glyph(frame: u8) -> &'static str {
+pub fn spinner_frame_glyph(frame: u8) -> &static str {
     f := frame % 8;
     if f == 0 { return "⠋"; }
     if f == 1 { return "⠙"; }
@@ -296,7 +296,7 @@ pub fn spinner_frame_glyph(frame: u8) -> &'static str {
 }
 
 // OG `activity_glyph`: ready `○`, running one of eight braille frames (120 ms each), otherwise `●`.
-pub fn status_glyph(busy: bool, spinner_frame: u8, offline: bool) -> &'static str {
+pub fn status_glyph(busy: bool, spinner_frame: u8, offline: bool) -> &static str {
     if offline {
         return "●";
     }
@@ -420,7 +420,7 @@ impl PickerOption {
     }
 }
 
-pub struct PickerHit {
+@copy pub struct PickerHit {
     pub x: u16,
     pub y: u16,
     pub w: u16,
@@ -428,7 +428,7 @@ pub struct PickerHit {
     pub option_idx: u64
 }
 
-pub enum PickerAction {
+@copy pub enum PickerAction {
     Idle,
     Redraw,
     Accept(u64),
@@ -1520,13 +1520,13 @@ pub fn git_status_spans(g: &GitWorktreeStatus, hovered: bool) -> tui_markdown::S
 // ---- thread find ----
 
 // One match: a transcript row and its `[col_start, col_end)` cells.
-pub struct FindMatch {
+@copy pub struct FindMatch {
     pub row: u64,
     pub col_start: u64,
     pub col_end: u64
 }
 
-pub enum FindAction {
+@copy pub enum FindAction {
     Idle,
     Redraw,
     Close
@@ -2273,7 +2273,7 @@ fn seg(text: &[u8], style: tui_term::Style, kind: PillKind, prio: u64) -> Seg {
     Seg { spans, kind, clickable: true, prio }
 }
 
-fn state_word(s: RunState) -> &'static str {
+fn state_word(s: RunState) -> &static str {
     if s == .Busy {
         return "running";
     }

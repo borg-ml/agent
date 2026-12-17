@@ -7,7 +7,7 @@ use ffi_sys;
 use net_tunnel;
 use net_xfer;
 
-struct Tally {
+@copy struct Tally {
     passed: u64,
     failed: u64
 }

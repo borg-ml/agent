@@ -39,7 +39,7 @@ const SECTION_NOTIFICATIONS: u64 = 6;
 const SECTION_CAPTURE: u64 = 7;
 pub const SECTION_SYSTEM: u64 = 8;
 
-pub fn section_label(section: u64) -> &'static str {
+pub fn section_label(section: u64) -> &static str {
     if section == SECTION_AGENT { return "Agent"; }
     if section == SECTION_PROVIDERS { return "Providers"; }
     if section == SECTION_MODELS { return "Models"; }
@@ -51,7 +51,7 @@ pub fn section_label(section: u64) -> &'static str {
     "System"
 }
 
-fn section_summary(section: u64) -> &'static str {
+fn section_summary(section: u64) -> &static str {
     if section == SECTION_AGENT { return "Model, reasoning and how Borg works"; }
     if section == SECTION_PROVIDERS { return "Logins, API keys, quota and custom endpoints"; }
     if section == SECTION_MODELS { return "Pinned models and the fallback chain"; }
@@ -79,7 +79,7 @@ pub const LANE_GROK: u64 = 9;
 pub const LANE_MUSE: u64 = 10;
 pub const LANE_MISTRAL_VIBE: u64 = 11;
 
-pub fn lane_label(lane: u64) -> &'static str {
+pub fn lane_label(lane: u64) -> &static str {
     if lane == LANE_CLAUDE { return "Claude"; }
     if lane == LANE_CODEX { return "ChatGPT"; }
     if lane == LANE_GEMINI { return "Gemini"; }
@@ -95,7 +95,7 @@ pub fn lane_label(lane: u64) -> &'static str {
 }
 
 // The credential-store id, shared with `borg login` and the daemon.
-pub fn lane_id(lane: u64) -> &'static str {
+pub fn lane_id(lane: u64) -> &static str {
     if lane == LANE_CLAUDE { return "claude"; }
     if lane == LANE_CODEX { return "openai"; }
     if lane == LANE_GEMINI { return "google"; }
@@ -152,7 +152,7 @@ pub const STRATEGY_MANUAL: u64 = 0;
 pub const STRATEGY_HEADROOM: u64 = 1;
 pub const STRATEGY_DRAIN: u64 = 2;
 
-pub fn strategy_id(strategy: u64) -> &'static str {
+pub fn strategy_id(strategy: u64) -> &static str {
     if strategy == STRATEGY_MANUAL { return "manual"; }
     if strategy == STRATEGY_HEADROOM { return "headroom"; }
     "drain"
@@ -431,17 +431,17 @@ impl SettingsValues {
 
 // ---- rows ----
 
-pub struct At {
+@copy pub struct At {
     pub lane: u64,
     pub index: u64
 }
 
-pub struct KeyAt {
+@copy pub struct KeyAt {
     pub lane: u64,
     pub kind: AccountKind
 }
 
-pub enum SettingId {
+@copy pub enum SettingId {
     ProviderAdd,
     ProviderEntry(u64),
     ProviderBack,
@@ -593,7 +593,7 @@ pub struct Connect {
     pub account: u8[]
 }
 
-pub struct StrategyChange {
+@copy pub struct StrategyChange {
     pub lane: u64,
     pub strategy: u64
 }
@@ -746,7 +746,7 @@ fn plural(count: u64, noun: &str) -> u8[] {
     cat(&[&dec(count), " ".bytes(), noun.bytes(), "s".bytes()])
 }
 
-fn month(m: u64) -> &'static str {
+fn month(m: u64) -> &static str {
     if m == 1 { return "Jan"; }
     if m == 2 { return "Feb"; }
     if m == 3 { return "Mar"; }
@@ -785,7 +785,7 @@ fn when(unix_ms: u64, offset_s: i64, clock: bool) -> u8[] {
 
 // ---- usage formatting (`/usage` cards and the providers page) ----
 
-fn weekday(day: i64) -> &'static str {
+fn weekday(day: i64) -> &static str {
     w := (day + 4) % 7;
     if w == 0 { return "Sun"; }
     if w == 1 { return "Mon"; }
@@ -1111,7 +1111,7 @@ fn response_languages() -> u8[][] {
     options(&["Auto", "English", "Simplified Chinese", "Traditional Chinese", "Spanish", "Portuguese (Brazil)", "French", "German", "Japanese", "Korean", "Russian", "Arabic"])
 }
 
-fn response_language_code(index: u64) -> &'static str {
+fn response_language_code(index: u64) -> &static str {
     match index {
         0 => "auto",
         1 => "en",
@@ -1132,7 +1132,7 @@ fn ui_languages() -> u8[][] {
     options(&["Automatic", "English", "简体中文", "Español", "Русский"])
 }
 
-fn ui_language_code(index: u64) -> &'static str {
+fn ui_language_code(index: u64) -> &static str {
     match index {
         0 => "auto",
         1 => "en",
@@ -1164,7 +1164,7 @@ fn refresh_index(fps: u64) -> u64 {
     NONE
 }
 
-fn alert_value(index: u64) -> &'static str {
+fn alert_value(index: u64) -> &static str {
     if index == 0 { "off" } else if index == 2 { "always" } else { "unfocused" }
 }
 
@@ -1176,7 +1176,7 @@ fn efforts_choice(efforts: &u8[][], current: &[u8], optional: bool) -> Control {
     .Choice(Choice { options: dup(efforts), selected: position(efforts, current), disabled })
 }
 
-fn either(cond: bool, a: &'static str, b: &'static str) -> &'static str {
+fn either(cond: bool, a: &static str, b: &static str) -> &static str {
     if cond { a } else { b }
 }
 
@@ -1304,7 +1304,7 @@ fn overview_rows(v: &SettingsValues, out: &mut SettingRow[]) {
     }
 }
 
-fn strategy_hint(strategy: u64) -> &'static str {
+fn strategy_hint(strategy: u64) -> &static str {
     if strategy == STRATEGY_MANUAL {
         return "Manual keeps the subscription you pick until you pick another.";
     }
@@ -1623,13 +1623,13 @@ impl ProviderEditor {
     }
 }
 
-pub struct OptionAt {
+@copy pub struct OptionAt {
     pub row: u64,
     pub option: u64
 }
 
 // What a hit region does: rows and options are positions among the visible rows.
-pub enum Target {
+@copy pub enum Target {
     Close,
     Section(u64),
     Row(u64),
@@ -1641,12 +1641,12 @@ pub enum Target {
     ListOption(u64)
 }
 
-pub struct Hit {
+@copy pub struct Hit {
     pub rect: tui_term::Rect,
     pub target: Target
 }
 
-struct Pending {
+@copy struct Pending {
     id: SettingId,
     index: u64,
     at_ms: u64
@@ -1730,7 +1730,7 @@ fn opens_key_replace(v: &SettingsValues, id: SettingId) -> bool {
 }
 
 // The route checks a fallback entry must pass before it is written.
-fn route_error(spec: &[u8]) -> &'static str {
+fn route_error(spec: &[u8]) -> &static str {
     for c in spec {
         if (c == b' ') || (c == b'\t') {
             return "a route has no spaces";

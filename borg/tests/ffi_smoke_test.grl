@@ -12,7 +12,7 @@ use ffi_media;
 use ffi_push;
 use ffi_client;
 
-@move struct Tally {
+struct Tally {
     passed: u64,
     failed: u64
 }

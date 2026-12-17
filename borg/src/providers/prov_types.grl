@@ -210,7 +210,7 @@ pub struct ModelCaps {
     pub fast: bool
 }
 
-pub fn claude_default_effort() -> &'static str {
+pub fn claude_default_effort() -> &static str {
     "medium"
 }
 
@@ -681,7 +681,7 @@ pub enum StopReason: u8 {
     Cancelled = 3
 }
 
-pub struct UsageStats {
+@copy pub struct UsageStats {
     pub input_tokens: u64 = 0,
     pub output_tokens: u64 = 0,
     pub cache_read_tokens: u64 = 0,

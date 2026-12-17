@@ -1158,7 +1158,7 @@ fn enc_protocol_error(code: u16, fatal: bool, message: &[u8], offending: u64) ->
 // ---- Runtime state ----------------------------------------------------------------------------
 
 // How a client reaches the daemon.
-enum Wire {
+@copy enum Wire {
     Local,
     Direct,
     Relay
@@ -1289,7 +1289,7 @@ struct ToolResult {
 }
 
 // What a turn is doing between event-loop steps.
-enum Phase {
+@copy enum Phase {
     Idle,
     Stream,
     Tools,
@@ -1302,7 +1302,7 @@ enum Phase {
 }
 
 // How a running compaction shrinks the context (Off when none is running).
-enum CompactMode {
+@copy enum CompactMode {
     Off,
     OpenAiApiServer,
     CodexServer,
@@ -1313,7 +1313,7 @@ enum CompactMode {
 }
 
 // Session-owned speculative background compaction lifecycle.
-enum BgCompactPhase {
+@copy enum BgCompactPhase {
     Off,
     Preparing,
     Ready
@@ -1548,7 +1548,7 @@ fn empty_cache_state() -> CacheState {
 }
 
 // How far an ACP turn's setup has got before its prompt is sent.
-enum AcpStage {
+@copy enum AcpStage {
     Idle,
     Init,
     WaitOldSession,
@@ -2295,7 +2295,7 @@ enum Gate {
     Ask(Approval)
 }
 
-fn goal_status_name(s: rt_subagents::GoalStatus) -> &'static str {
+fn goal_status_name(s: rt_subagents::GoalStatus) -> &static str {
     match s {
         .Active => "active",
         .Complete => "complete",
@@ -2637,7 +2637,7 @@ pub struct Daemon {
 }
 
 // A pre-started ACP agent's progress towards a ready session.
-enum WarmState {
+@copy enum WarmState {
     Init,
     Session,
     Ready,
@@ -3000,7 +3000,7 @@ fn read_epoch(data_dir: &[u8]) -> u64 {
     next
 }
 
-fn recovery_name(a: rt_durable::RecoveryAction) -> &'static str {
+fn recovery_name(a: rt_durable::RecoveryAction) -> &static str {
     match a {
         .StillRunning => "still_running",
         .AutoRetry => "auto_retry",
@@ -23078,7 +23078,7 @@ fn chat_lane(p: &[u8]) -> prov_openai::ChatLane? {
 }
 
 // The credential-store key registry a lane's turns spend (prov_auth::key_registry).
-fn lane_registry(p: &[u8]) -> &'static str {
+fn lane_registry(p: &[u8]) -> &static str {
     match p {
         "kimi" => "kimi",
         "glm" => "glm",
@@ -23089,7 +23089,7 @@ fn lane_registry(p: &[u8]) -> &'static str {
     }
 }
 
-fn lane_endpoint(p: &[u8]) -> &'static str {
+fn lane_endpoint(p: &[u8]) -> &static str {
     match p {
         "kimi" => "https://api.kimi.com/coding/v1",
         "glm" => "https://api.z.ai/api/coding/paas/v4",
@@ -25383,7 +25383,7 @@ fn clone_block(b: &Block) -> Block {
     }
 }
 
-fn plan_status_name(v: u16) -> &'static str {
+fn plan_status_name(v: u16) -> &static str {
     if v == borg_proto::PLAN_ITEM_STATUS_IN_PROGRESS {
         return "in_progress";
     }

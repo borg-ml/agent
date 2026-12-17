@@ -10,7 +10,7 @@ use tool_registry;
 use tool_search;
 use tool_extensions;
 
-struct Tally {
+@copy struct Tally {
     pass: u64,
     fail: u64
 }

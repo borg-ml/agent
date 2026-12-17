@@ -986,7 +986,7 @@ pub fn sha1(data: &[u8]) -> u8[] {
     out
 }
 
-fn b64_alphabet() -> &'static [u8] {
+fn b64_alphabet() -> &static [u8] {
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 }
 
@@ -1077,7 +1077,7 @@ pub enum WsError: u8 {
 }
 
 // Sec-WebSocket-Protocol spoken by Borg.
-pub fn ws_protocol() -> &'static [u8] {
+pub fn ws_protocol() -> &static [u8] {
     b"borg.v2"
 }
 

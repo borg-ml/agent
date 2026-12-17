@@ -207,7 +207,7 @@ struct PushSlot {
     job: net_push::PushJob
 }
 
-pub struct RelayStats {
+@copy pub struct RelayStats {
     pub forwarded_frames: u64
 }
 

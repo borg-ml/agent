@@ -19,7 +19,7 @@ use prov_login;
 use prov_catalog;
 use ultrathink;
 
-struct Suite {
+@copy struct Suite {
     passed: u64,
     failed: u64
 }
@@ -835,7 +835,7 @@ fn outcome(events: &prov_login::LoginEvent[]) -> string {
 // Sends one callback request to the login's loopback port and polls until it is answered: the
 // poll outcome and the reply's status line.
 fn callback(login: &mut prov_login::ClaudePkceLogin, port: u64, target: &[u8]) -> (string, string) {
-    mut client := socket::connect(&ip::parse("127.0.0.1").expect("parse succeeds"), port, 2000).expect("connect succeeds");
+    mut client := socket::connect(&ip::Ip::parse("127.0.0.1").expect("parse succeeds"), port, 2000).expect("connect succeeds");
     client.write_all(f"GET {target.text()} HTTP/1.1\r\nHost: localhost\r\n\r\n".bytes()).ignore();
     mut result := "waiting".text();
     for i in 1000 {
