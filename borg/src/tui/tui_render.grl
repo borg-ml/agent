@@ -215,6 +215,10 @@ pub struct ToolRunRange {
     pub viewport_h: u64,
     pub expanded: bool,
     pub running: bool,
+    // Some action in the run failed. The header shows `!` only while the run's header row is
+    // inside the visible transcript window (applied at draw time by tui_widgets); stored lines
+    // keep the normal glyph so the exclamation never sticks once the run scrolls out of view.
+    pub failed: bool,
     pub tools: RowRange[],
     pub groups: ActionGroupRange[]
 }
@@ -2003,14 +2007,9 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
         state_tag.append(" inactive");
         state_style = tui_term::fg(tui_term::DARK_GRAY);
     }
-    // A failure in the group is a quiet count beside the normal glyph, never an exclamation that
-    // replaces the whole group's state; the status row keeps a persistent failed count too.
-    mut failed_tag := u8[];
-    if failed_count > 0 {
-        failed_tag.append(" · ");
-        tui_term::push_dec(&mut failed_tag, failed_count);
-        failed_tag.append(" failed");
-    }
+    // A failed action does not bake an exclamation into the stored header: tui_widgets swaps the
+    // glyph to `!` while the header is inside the visible scroll window, and the status row's
+    // persistent `! N failed` pill reports the failure once the run scrolls out of view.
     mut bg_extra := u8[];
     if running && (bg_count > 0) {
         bg_extra.append(" · ");
@@ -2042,9 +2041,6 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     hspans.push(span(&count, sty(tui_term::WHITE, tui_term::ATTR_BOLD)));
     if state_tag.len() != 0 {
         hspans.push(span(&state_tag, state_style));
-    }
-    if failed_tag.len() != 0 {
-        hspans.push(span(&failed_tag, tui_term::fg(tui_term::LIGHT_RED)));
     }
     if bg_extra.len() != 0 {
         hspans.push(span(&bg_extra, tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
@@ -2114,7 +2110,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             }
         }
     }
-    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row, content_start, content_end, total_rows: total, offset, viewport_h: viewport, expanded, running, tools: visible_tools, groups: visible_groups });
+    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row, content_start, content_end, total_rows: total, offset, viewport_h: viewport, expanded, running, failed: failed_count > 0, tools: visible_tools, groups: visible_groups });
 }
 
 // ---- cards ----
@@ -2685,6 +2681,7 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
             viewport_h: r.viewport_h,
             expanded: r.expanded,
             running: r.running,
+            failed: r.failed,
             tools,
             groups
         });

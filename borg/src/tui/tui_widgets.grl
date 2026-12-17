@@ -2072,6 +2072,28 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
 }
 
 // Whether transcript row `row` is the header of something running (it pulses).
+// A run header whose run contains a failed action, drawn while it is inside the visible window.
+fn failed_header(m: &Model, row: u64) -> bool {
+    for rr in &m.rendered.runs {
+        if (rr.header_row == row) && rr.failed {
+            return true;
+        }
+    }
+    false
+}
+
+// Swaps a run header's leading status glyph to a red `!` in the drawn copy of the line.
+fn mark_failed_header(line: &mut tui_markdown::StyledLine) {
+    for k in line.spans.len() {
+        t := &line.spans[k].text;
+        if (t == "✓ ") || (t == "◇ ") || (t == "◔ ") || (t == "↗ ") || (t == "○ ") || (t == "! ") {
+            line.spans[k].text = "! ".bytes().copy();
+            line.spans[k].style = tui_term::fg(tui_term::RED);
+            return;
+        }
+    }
+}
+
 fn running_header(m: &Model, row: u64) -> bool {
     for rr in &m.running_rows {
         if rr.* == row {
@@ -2564,7 +2586,11 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
     for r in r0..content_end {
         row := first + r;
         y := lay.transcript_y + r.u16();
-        if pulse && running_header(m, row) {
+        if failed_header(m, row) {
+            mut l := copy_line(&m.rendered.lines[row]);
+            mark_failed_header(&mut l);
+            draw_line_clip(grid, lay.x0, y, lay.w, lay.text_w, &l);
+        } else if pulse && running_header(m, row) {
             mut l := copy_line(&m.rendered.lines[row]);
             tui_render::replace_activity_glyph(&mut l, spin);
             tui_render::apply_running_pulse(&mut l, m.now_ms);
