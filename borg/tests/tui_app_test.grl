@@ -2351,6 +2351,16 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     spin := tui_chrome::spinner_frame_glyph(app.state.pulse.frame);
     check(st, "live reasoning shows braille spinner", row(&app, r_th).find(spin.bytes()).is_some() && row(&app, r_th).find("◇").is_none());
     check(st, "backgrounded tool shows braille spinner and label", row(&app, r_bg).find(spin.bytes()).is_some() && row(&app, r_bg).find("Running in background").is_some() && row(&app, r_bg).find("[background]").is_none());
+    mut in_app := connected_app(100, 48);
+    in_app.session_id = sid();
+    mut inact := tui_widgets::Item::tool(43, "runtime_exec", "[inactive] Waiting for build…", tui_render::TOOL_RUNNING);
+    inact.at_ms = 1700000000000;
+    in_app.model.items.push(inact);
+    in_app.state.pulse.frame = 2;
+    in_app.set_turn(1, tui_widgets::TURN_RUNNING);
+    frame(&mut in_app, 2100);
+    r_in := find_row(&in_app, " · inactive") ?? 9999;
+    check(st, "backgrounded waiting tool renders inactive without spinner", r_in < 9999 && row(&in_app, r_in).find("○").is_some() && row(&in_app, r_in).find("Waiting for build…").is_some() && row(&in_app, r_in).find(spin.bytes()).is_none() && row(&in_app, r_in).find("Running in background").is_none() && row(&in_app, r_in).find("[inactive]").is_none());
 
     // Running foreground tool: right-click opens Action menu with "Send to background" first,
     // accepting invokes `shells.background` with its block_id, and `/background` targets the active action.

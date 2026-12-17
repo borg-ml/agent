@@ -1287,6 +1287,14 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             detail = u8[];
         }
     }
+    if (status == tui_render::TOOL_RUNNING) && it.text.starts_with("[inactive]") {
+        status = tui_render::TOOL_INACTIVE;
+        if detail.starts_with("[inactive] ") {
+            detail = detail[11..detail.len()].copy();
+        } else if detail == "[inactive]" {
+            detail = u8[];
+        }
+    }
     lower := strip_borg_mcp_prefix(&it.label).to_lower();
     mcp_tool := detail.to_lower();
     // A code cell's output is whatever the script printed, never an edit to preview inline.

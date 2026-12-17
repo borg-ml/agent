@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- A waiting action (a `runtime_exec` cell parked in `await_watchers`, `wait_agent` or a blocking `exec`) that is moved to the background by an interrupt, a steer or auto-backgrounding is now shown as **inactive** in the TUI — a grey `○ … · inactive` row with no spinner and no `Running in background` label — instead of turning into a blue background spinner. The daemon marks the card summary `[inactive]` and the TUI maps it to `TOOL_INACTIVE`; action-run headers count such rows as `· N inactive`.
+
 - Fixed outbound daemon-to-daemon peer links (`rt_peers::PeerLink`) stalling permanently on L1–L3 frames (including `borg remote exec`, `borg remote cp` setup, and peer messages) after receiving 4 MiB (`INITIAL_CREDIT`) from a paired host: `PeerLink` now returns `GrantCredit` on consumed L1–L3 bytes (and honors `Welcome.initial_credit_bytes` and inbound `GrantCredit`).
 
 - Fixed `borg remote cp` (`net_xfer::safe_rel_path`) rejecting POSIX filenames containing colons (such as Arch package epochs `pkg-1:1.9.1.pkg.tar.zst` or timestamps): colons are now rejected only on Windows targets (`safe_rel_path_for_os`) where drive prefixes and NTFS alternate data streams are unsafe.

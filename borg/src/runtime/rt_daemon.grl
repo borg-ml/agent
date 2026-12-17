@@ -11260,11 +11260,12 @@ impl Daemon {
             return (false, 0, "".to_string());
         }
         mut cell := self.sessions[si].turn.running_cell.remove(0);
+        was_waiting := self.cell_parked_in_wait(si, &cell.worker);
         cell.backgrounded = true;
         self.background_cell_waits(si, &cell.worker);
         label := Daemon::best_cell_summary(cell.args.action.bytes(), cell.summary.bytes(), cell.code.bytes(), cell.runtime.bytes());
         cell.summary = label.bytes().text();
-        bg_summary := f"[background] {label}";
+        bg_summary := if was_waiting { f"[inactive] {label}" } else { f"[background] {label}" };
         card := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, bg_summary.bytes(), cell.code.bytes(), b"", None, None);
         self.block_replace(si, cell.block_id, card);
         res_doc := tool_codemode::background_json(cell.id.bytes(), cell.runtime.bytes(), &cell.run, note);
@@ -12779,6 +12780,25 @@ impl Daemon {
             }
         }
         self.sync_wait_state(si);
+    }
+
+    // True when the cell is currently parked in a wait (await_watchers, wait_agent, or a blocking
+    // exec). A waiting action that is moved to the background (interrupt, steer, auto-background)
+    // keeps that meaning in the TUI: shown inactive rather than as a background spinner.
+    fn cell_parked_in_wait(&self, si: u64, w: &tool_codemode::CodeWorker) -> bool {
+        for d in &w.deferred {
+            for wt in &self.sessions[si].cell_waits {
+                if wt.token == d.token {
+                    if (wt.kind == "await_watchers") || (wt.kind == "wait_agent") {
+                        return true;
+                    }
+                    if (wt.kind == "exec") && wt.foreground {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     // The cell is parked in `await_watchers` or a `blocking=True` exec, so it stays in the foreground.
@@ -18138,8 +18158,9 @@ impl Daemon {
             }
         }
         tname := if mc.tool_name.len() > 0 { mc.tool_name.bytes().text() } else { "runtime_exec".to_string() };
+        was_waiting := self.cell_parked_in_wait(si, &mc.worker);
         summary := Daemon::best_cell_summary(mc.args.action.bytes(), prev_sum.bytes(), mc.args.code.bytes(), mc.args.runtime.bytes());
-        label := f"[background] {summary}";
+        label := if was_waiting { f"[inactive] {summary}" } else { f"[background] {summary}" };
         card := make_tool_card(cid.bytes(), tname.bytes(), borg_proto::TOOL_STATUS_RUNNING, label.bytes(), mc.args.code.bytes(), out.bytes(), None, None);
         if bid == 0 {
             bid = self.block_open(si, mc.turn_id, card);
