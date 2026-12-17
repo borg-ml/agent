@@ -2,15 +2,16 @@
 
 `borg ui` runs `borg-ui` next to `borg`. No SDL installation is needed for
 `borg`, the TUI or `borgd`. With the normal Borg build prerequisites and
-`native/dist/lib` in place, install SDL3, GLib (GIO) and HarfBuzz 15.2
+`native/dist/lib` in place, install SDL3, GLib 2.74+ (GIO) and HarfBuzz 15.2
 (including `harfbuzz-raster`) development files and build this
 one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=dc1b0ba19139417e3bd2373ccf8115eba3f4ebca \
+git clone --revision=3f1d0815ca57c5c96e8a262b2c8476c21ed3db0c \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
+  --module-root "$work/grail-ui/access/src" \
   --module-root "$work/grail-ui/text/src" -o borg/build/borg-ui borg/ui/borg_ui.grl
 borg/build/borg ui
 ```
@@ -78,6 +79,14 @@ on replay. Without this helper the source is still readable.
 Visible transcript images (including cell plots) load from verified session
 blobs up to 4 MiB. The client requests one blob at a time and retains up to
 12 fitted textures per window. Larger or missing images show the caption.
+
+On Linux x86-64 with GLib 2.74+, set `BORG_UI_ACCESSKIT` to the absolute
+path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/3f1d081/access).
+This loads native code. With desktop accessibility enabled it exposes session
+names and paths, visible conversation and review lines, controls, draft values
+and keyboard focus to local assistive technology via AT-SPI. The bridge is
+read-only; use the keyboard for commands. It does not expose text ranges or
+provide remote clicks, decisions or edits. Without it the UI works as before.
 
 Set `BORG_UI_FONT` to a trusted outline font file to override Adwaita Sans
 or DejaVu Sans. On Linux, `BORG_UI_FONTCONFIG=1` enables `/usr/bin/fc-match`

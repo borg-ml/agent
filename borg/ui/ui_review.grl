@@ -70,6 +70,10 @@ impl Review {
             w.label(x, 91, width, "Source and output shared in session.", 0xffb28a, 14.0, 450.0);
         }
         w.label(x, 116, width, "Escaped: non-ASCII, controls, backslashes", 0x97a5b5, 13.0, 400.0);
+        if w.accessible {
+            warning := if self.serial != 0 { "Approval request. Request text is untrusted." } else { "Runs locally as you. Not sandboxed. Source and output shared in session." };
+            w.describe(.Heading, warning, "", false, x, 12, width, 104);
+        }
         end := (self.start + 4096).min(self.bytes.len());
         part := self.bytes[self.start..end];
         style := ui_type::Style { px: 14.0 * w.scale, weight: 400.0, tabular: false };
@@ -81,6 +85,9 @@ impl Review {
             y := 150 + i.i64() * 22;
             offset := self.start + l.start;
             if offset > 0 && self.bytes[offset - 1] != 10 { w.label(x, y, 16, "↪", 0x97a5b5, 13.0, 400.0); }
+            if w.accessible && l.end > l.start {
+                w.describe(.Label, &part[l.start..l.end].text(), "", false, x+16, y-16, width-16, 22);
+            }
             if l.advance > (width - 16).f64() * w.scale || !w.code(x + 16, y, width - 16, &part[l.start..l.end].text(), 0xe4e9ef) { ok = false; }
         }
         self.shown = ok && count == lines.len() && end == self.bytes.len();
@@ -90,6 +97,7 @@ impl Review {
             else if self.shown { "F9   Deny    F10   Allow once    Esc   Back" }
             else { "PgDn   Next    Home   Restart    Esc   Back" }
         } else if !ok { "Cannot display review   ·   Esc   Edit" } else if self.shown { "F5   Run once      Home   Restart      Esc   Edit" } else { "PgDn   Next      Home   Restart      Esc   Edit" };
+        w.describe(.Status, hint, "", true, x, w.height-40, width, 28);
         w.label(x, w.height - 22, width, hint, 0x76dfc2, 14.0, 550.0);
     }
 }

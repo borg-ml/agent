@@ -11,6 +11,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- `borg ui` can publish a read-only accessibility tree and keyboard focus on Linux x86-64. See `borg/ui/README.md` for the optional `BORG_UI_ACCESSKIT` adapter.
+
 - Review a pending request with F8 in a live `borg ui` session. After paging through the full request, F9 denies or F10 allows once. Esc dismisses without deciding.
 
 - Missing standard font files no longer abort `borg ui`. On Linux `BORG_UI_FONTCONFIG=1` tries installed UI and monospaced faces if the usual paths are absent.

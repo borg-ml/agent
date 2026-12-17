@@ -5,6 +5,7 @@ use ui_type;
 use ui_fonts;
 use host;
 use ui_preferences;
+use ui_access;
 
 // SDL3 SDL_Event: keyboard scancode and mouse button share offset 24.
 @c pub struct Event {
@@ -105,6 +106,8 @@ struct Label {
 pub struct Window {
     handle: u64, renderer: u64,
     pub prefs: ui_preferences::Preferences,
+    access: ui_access::Bridge?,
+    pub accessible: bool = false,
     pub width: i64 = 960, pub height: i64 = 640, pub scale: f64 = 1.0,
     font: u8[], mono: u8[], fallback: u8[], labels: Label[], next: u64 = 0
 }
@@ -155,7 +158,8 @@ impl Window {
                 return None;
             }
             SDL_SetWindowMinimumSize(w, 360, 320);
-            Some(Window { handle: w, renderer: r, prefs: ui_preferences::read(), mono: monospace(&font), font, fallback: alternate(), labels: [], .. })
+            access := ui_access::open(&host::env("BORG_UI_ACCESSKIT").text());
+            Some(Window { handle: w, renderer: r, access, prefs: ui_preferences::read(), mono: monospace(&font), font, fallback: alternate(), labels: [], .. })
         }
     }
 
@@ -193,7 +197,8 @@ impl Window {
         unsafe { SDL_ConvertEventToRenderCoordinates(self.renderer, e) != 0 }
     }
 
-    pub fn close(&self) {
+    pub fn close(&mut self) {
+        if let Some(b) = &mut self.access { b.close(); }
         unsafe {
             SDL_DestroyRenderer(self.renderer);
             SDL_DestroyWindow(self.handle);
@@ -332,8 +337,32 @@ impl Window {
             unsafe { SDL_GetKeyboardFocus() == self.handle && SDL_GetWindowID(self.handle) == e.window }
     }
 
-    pub fn present(&self) -> bool {
-        unsafe { SDL_RenderPresent(self.renderer) != 0 }
+    pub fn requested(&self) -> bool {
+        if let Some(b) = &self.access { return b.requested(); }
+        false
+    }
+
+    pub fn begin(&mut self, title: &str) {
+        if let Some(b) = &mut self.access {
+            self.accessible = b.begin(title, unsafe { SDL_GetKeyboardFocus() == self.handle });
+        }
+    }
+
+    pub fn describe(&mut self, role: ui_access::Role, name: &str, value: &str, focused: bool, x: i64, y: i64, width: i64, height: i64) {
+        if !self.accessible { return; }
+        if let Some(b) = &mut self.access {
+            s := self.scale;
+            b.item(role, name, value, focused, x.f64()*s, y.f64()*s, width.f64()*s, height.f64()*s);
+        }
+    }
+
+    pub fn present(&mut self) -> bool {
+        ok := unsafe { SDL_RenderPresent(self.renderer) != 0 };
+        if self.accessible {
+            if let Some(b) = &mut self.access { b.finish(); }
+            self.accessible = false;
+        }
+        ok
     }
 }
 

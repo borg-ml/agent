@@ -92,6 +92,10 @@ impl Composer {
         self.count = count;
         self.first = if focus >= count { focus + 1 - count } else { 0 };
         self.top = height - 49 - count.i64() * 22;
+        if w.accessible {
+            name := if code { "Code" } else { "Message" };
+            w.describe(.Editor, name, &display.text(), focused, x, self.top, width-80, count.i64()*22);
+        }
         w.fill(rect(x - 10, self.top - 8, width + 20, count.i64() * 22 + 16), 0x1d252e);
         if code {
             w.label(x, self.top - 20, width, &f"{self.runtime}   ·   Tab changes runtime", 0x76dfc2, 13.0, 550.0);
@@ -113,6 +117,7 @@ impl Composer {
             if focused && i == focus && !app.pending { w.fill(rect(x + edge(l, caret, s), y + 2, 1, 17), 0x76dfc2); }
         }
         action := if app.pending { "Pending" } else if code { "Review" } else if app.running { "Steer" } else { "Send" };
+        w.describe(.Button, action, "", false, x+width-58, height-70, 60, 22);
         w.label(x + width - 58, height - 55, 60, action, 0x76dfc2, 14.0, 550.0);
         if app.error.len() > 0 {
             w.label(x, height - 17, width, &app.error, 0xffb28a, 13.0, 450.0);

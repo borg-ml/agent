@@ -319,6 +319,10 @@ impl Reader {
                 continue;
             }
             y := 81 - self.shift + i.i64() * 24;
+            if w.accessible && row.text.len() > 0 {
+                w.describe(if row.heading { .Heading } else { .Label }, &row.text, "",
+                    row.heading && self.target != 0 && row.block == self.target, left, y-17, width, 24);
+            }
             if row.block >= a.block && row.block <= b.block && (a.block != b.block || a.byte != b.byte) {
                 if !row.heading && !row.picture {
                     first := row.start - 1;

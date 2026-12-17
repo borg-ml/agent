@@ -40,6 +40,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if actions { w.label(24, 31, 22, ">", ACCENT, 16.0, 600.0); }
         x: i64 = if actions { 46 } else { 24 };
         prompt := if actions { "Find an action or shortcut…" } else { "Find by title or directory…" };
+        if w.accessible { w.describe(.Editor, prompt, &display.text(), count == 0, 12, 8, width - 24, 34); }
         if display.len() == 0 { w.label(x, 31, width - x - 126, prompt, MUTED, 15.0, 400.0); }
         else { w.label(x, 31, width - x - 126, &display.text(), TEXT, 15.0, 400.0); }
         w.label(width - 112, 31, 94, f"{position} of {count}", ACCENT, 13.0, 500.0);
@@ -51,6 +52,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         ready := app.online && !app.creating;
         w.fill(button, if ready { 0x20443e } else { 0x202b34 });
         action := if app.creating { "Creating…" } else if !app.online { "Connecting…" } else { "+ New session    Ctrl+N" };
+        w.describe(.Button, action, "", count == 0, button.x, button.y, button.w, button.h);
         w.label(button.x + 12, 30, button.w - 20, action, if ready { ACCENT } else { MUTED }, 13.0, 550.0);
     }
     w.divider(49, EDGE);
@@ -66,12 +68,17 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         }
         if actions {
             item := search.actions[index];
+            if w.accessible { w.describe(.Option, &f"{item.title}   {item.hint}", "", i == cursor, r.x, r.y, r.w, r.h); }
             w.label(26, r.y + 28, width - 160, item.title, TEXT, 15.0, 500.0);
             w.label(width - 124, r.y + 28, 100, item.hint, ACCENT, 14.0, 500.0);
             continue;
         }
         row := &app.rows[index];
         active := row.id.eq(&app.active);
+        if w.accessible {
+            state := if app.first_approval(&row.id).is_some() { "Approval requested" } else if active { "Current" } else { "" };
+            w.describe(.Option, &f"{row.title}, {row.cwd}, {row.model} {state}", "", i == cursor, r.x, r.y, r.w, r.h);
+        }
         room := if width >= 660 { width - 296 } else { width - 122 };
         w.label(26, r.y + 25, room, &row.title, TEXT, 15.0, 550.0);
         if app.first_approval(&row.id).is_some() {
@@ -135,8 +142,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
         opening = false;
         problem := viewer.poll();
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
+        if w.requested() { app.dirty = true; }
         if reader.animate() { app.dirty = true; }
         if app.dirty {
+            w.begin(if search.open { "Borg search" } else if !reading { "Borg sessions" }
+                else if consent.serial != 0 { "Borg approval review" } else if app.reviewing() { "Borg code review" } else { "Borg conversation" });
             if reading && !search.open {
                 width := w.width;
                 height := w.height;
@@ -167,6 +177,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                     w.label(122, 33, width - 218, &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
                 }
                 status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
+                w.describe(.Button, "Sessions", "", false, 24, 16, 84, 22);
+                w.describe(.Status, status, "", false, width-66, 16, 60, 22);
                 w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
                 w.divider(49, EDGE);
                 bottom := if editing { cell.paint(w, app, true) } else { drafts[draft].paint(w, app, reader.target == 0) };
@@ -190,6 +202,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             if app.pending { continue; }
             return true;
         }
+        if e.kind == 0x20e || e.kind == 0x20f { app.dirty = true; }
         if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
             w.resize();
             app.dirty = true;
