@@ -7,6 +7,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- Keep graphical separators one physical pixel thick at fractional scales. The session heading uses a larger optical size on supporting variable fonts.
+
 - Paste multiline drafts into the graphical composer or use Shift+Enter to add a line. Up/Down move vertically inside wrapped drafts without scrolling the transcript.
 
 - Start a local session from the graphical picker with Ctrl+N or **+ New session**. The client waits for the exact session ID and never replays an uncertain creation automatically.

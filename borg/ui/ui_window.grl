@@ -89,7 +89,7 @@ impl Image {
 }
 
 struct Label {
-    text: string, code: bool, px: f64, weight: f64, texture: u64,
+    text: string, code: bool, px: f64, weight: f64, optical_pt: f64, texture: u64,
     w: i64, h: i64, left: i64, top: i64
 }
 
@@ -175,8 +175,21 @@ impl Window {
     }
 
     pub fn fill(&self, rect: ui_geometry::Rect, rgb: u32) {
+        self.physical(ui_geometry::pixels(rect, self.scale), rgb);
+    }
+
+    pub fn divider(&self, y: i64, rgb: u32) {
+        self.physical(ui_geometry::Rect {
+            x: 0, y: ui_geometry::pixel(y.f64(), self.scale),
+            w: ui_geometry::pixel((self.width + 1).f64(), self.scale), h: 1
+        }, rgb);
+    }
+
+    fn physical(&self, rect: ui_geometry::Rect, rgb: u32) {
         self.color(rgb);
-        mut box := Box { x: rect.x.f32(), y: rect.y.f32(), w: rect.w.f32(), h: rect.h.f32() };
+        s := self.scale;
+        mut box := Box { x: (rect.x.f64()/s).f32(), y: (rect.y.f64()/s).f32(),
+            w: (rect.w.f64()/s).f32(), h: (rect.h.f64()/s).f32() };
         unsafe { SDL_RenderFillRect(self.renderer, &mut box); }
     }
 
@@ -185,7 +198,7 @@ impl Window {
     fn cached(&mut self, text: &str, style: ui_type::Style, code: bool) -> u64? {
         for i in self.labels.len() {
             l := &self.labels[i];
-            if l.code == code && l.px == style.px && l.weight == style.weight && l.text == text { return Some(i); }
+            if l.code == code && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text { return Some(i); }
         }
         run := if code { ui_type::raster_with_boxes(&self.mono, text.bytes(), style) ?? return None }
             else { ui_type::raster_with_boxes(&self.font, text.bytes(), style) ?? return None };
@@ -197,7 +210,7 @@ impl Window {
                 SDL_DestroyTexture(tex);
                 return None;
             }
-            label := Label { code, text: text.text(), px: style.px, weight: style.weight, texture: tex,
+            label := Label { code, text: text.text(), px: style.px, weight: style.weight, optical_pt: style.optical_pt, texture: tex,
                 w: run.w, h: run.h, left: run.left, top: run.top };
             if self.labels.len() < 128 {
                 self.labels.push(label);
@@ -223,7 +236,9 @@ impl Window {
         if text.len() == 0 { return true; }
         if width <= 0 { return false; }
         s := self.scale;
-        style := ui_type::Style { px: s * size, weight, tabular: false };
+        // Only display headings opt in. Body and code must match their laid-out runs.
+        optical_pt := if size >= 20.0 && !code { size * 0.75 } else { 0.0 };
+        style := ui_type::Style { px: s * size, weight, tabular: false, optical_pt };
         i := self.cached(text, style, code) ?? return false;
         l := &self.labels[i];
         left := (x.f64() * s).round() + l.left.f64();

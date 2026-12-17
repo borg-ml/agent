@@ -29,15 +29,15 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui
     position := (app.cursor + 1).min(count);
     list := ui_rows::reveal(rect(12, 60, width - 24, height - 108), 62, count, first, app.cursor);
     w.fill(rect(0, 0, width + 1, height + 1), BG);
-    w.label(24, 33, 78, "Sessions", TEXT, 18.0, 600.0);
-    if width >= 430 { w.label(114, 33, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
+    w.label(24, 33, 98, "Sessions", TEXT, 20.0, 600.0);
+    if width >= 430 { w.label(128, 33, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
     button := new_button(width);
     if app.online && width >= 540 { w.label(button.x - 96, 31, 92, "Connected", ACCENT, 13.0, 500.0); }
     ready := app.online && !app.creating;
     w.fill(button, if ready { 0x20443e } else { 0x202b34 });
     action := if app.creating { "Creating…" } else if !app.online { "Connecting…" } else { "+ New session    Ctrl+N" };
     w.label(button.x + 12, 30, button.w - 20, action, if ready { ACCENT } else { MUTED }, 13.0, 550.0);
-    w.fill(rect(0, 49, width, 1), EDGE);
+    w.divider(49, EDGE);
     if app.online && count == 0 { w.label(24, 94, width - 48, "No local sessions yet.", MUTED, 14.0, 400.0); }
     for i in list.first..list.end {
         row := &app.rows[i];
@@ -53,7 +53,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui
         if width >= 660 { w.label(width - 248, r.y + 25, 168, &row.model, MUTED, 13.0, 450.0); }
         if active { w.label(width - 65, r.y + 25, 48, if app.live { "Live" } else { "Sync" }, ACCENT, 13.0, 550.0); }
     }
-    w.fill(rect(0, height - 44, width, 1), EDGE);
+    w.divider(height - 44, EDGE);
     if app.error.len() > 0 { w.label(24, height - 17, width - 48, &app.error, 0xffb28a, 13.0, 450.0); }
     else { w.label(24, height - 17, width - 48, "↑ ↓   Select      Enter   Open      Esc   Quit", MUTED, 13.0, 450.0); }
     w.present();
@@ -105,7 +105,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 }
                 status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
                 w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
-                w.fill(rect(0, 49, width, 1), EDGE);
+                w.divider(49, EDGE);
                 bottom := if editing { cell.paint(w, app) } else { drafts[draft].paint(w, app) };
                 reader.paint(w, app, bottom);
                 if app.live && app.transcript.len() == 0 { w.label(24, 88, width - 48, "No messages yet", MUTED, 15.0, 400.0); }
