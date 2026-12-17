@@ -268,6 +268,25 @@ fn test_engine(t: &mut Tally) {
     shuttle(&mut c, &mut s);
     check(t, c.established() && s.established() && c.pairing && s.pairing, "engine: pairing handshake");
     check(t, s.peer_device == net_tunnel::identity_device_id(me), "engine: server learns paired client");
+    // Fill a small data window. Ping/Hello can still pass on lane 0 even
+    // if a non-control command is stuck indefinitely behind the first.
+    session := net_tunnel::uuid_v7();
+    lane := lane_of(kind(.SendPrompt));
+    packet := msg_prompt(&session, b"one");
+    window := packet.len();
+    c.sched = net_mux::Scheduler::new(window, 65536);
+    s.sched = net_mux::Scheduler::new(window, 65536);
+    send(&mut c, kind(.SendPrompt), packet);
+    send(&mut c, kind(.SendPrompt), msg_prompt(&session, b"two"));
+    shuttle(&mut c, &mut s);
+    check(t, lane != 0 && s.recv().is_some() && s.inbox.len() == 0, "engine: second command waits for credit");
+    if let Some(f) = first_of(&mut c, kind(.GrantCredit)) {
+        g := borg_proto::GrantCredit::decode(f.lane.u64(), f.payload[..]).expect("credit");
+        check(t, g.lane().u64() == lane && g.credit_bytes().u64() == window && g.credit_frames() == 1, "engine: replenish exact lane and bytes");
+        c.sched.grant_tx(g.lane().u64(), g.credit_bytes().u64());
+    }
+    shuttle(&mut c, &mut s);
+    check(t, first_of(&mut s, kind(.SendPrompt)).is_some(), "engine: server credit releases the next command");
     send(&mut c, kind(.Hello), msg_hello());
     wire := c.poll_transmit() ?? u8[];
     s.feed(wire[..]);

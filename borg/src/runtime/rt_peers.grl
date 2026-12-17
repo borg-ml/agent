@@ -923,16 +923,6 @@ fn proto_ping(now_ms: u64) -> u8[] {
 
 const PEER_CREDIT_STEP: u64 = 1048576;
 
-fn proto_grant_credit(lane: u64, bytes: u64, frames: u64) -> u8[] {
-    mut b := borg_proto::Builder::new();
-    m := borg_proto::GrantCreditBuilder::init_root(&mut b) ?? return u8[];
-    m.set_lane(&mut b, lane.wrap_u16()) ?? return u8[];
-    m.set_credit_bytes(&mut b, bytes.wrap_u32()) ?? return u8[];
-    m.set_credit_frames(&mut b, frames.wrap_u32()) ?? return u8[];
-    b.finish(borg_proto::Kind::GrantCredit.u8().u64()) ?? return u8[];
-    net_tunnel::own(b.bytes())
-}
-
 fn welcome_initial_credit(lane: u64, payload: &[u8]) -> u64 {
     w := borg_proto::Welcome::decode(lane, payload) ?? return 0;
     w.initial_credit_bytes().u64()
@@ -1445,7 +1435,7 @@ impl PeerLink {
                     frames := self.rx_frames[li];
                     self.rx_consumed[li] = 0;
                     self.rx_frames[li] = 0;
-                    self.send_proto(net_mux::L0_CONTROL, .GrantCredit, proto_grant_credit(li, bytes, frames));
+                    self.send_proto(net_mux::L0_CONTROL, .GrantCredit, net_tunnel::proto_grant_credit(li, bytes, frames));
                 }
             }
         }
@@ -1719,8 +1709,7 @@ impl PeerManager {
         if !self.links[li].online {
             return false;
         }
-        self.links[li].send(f);
-        true
+        self.links[li].send(f)
     }
 
     // Returns `(tailscale_addr, direct_addr, active_addr)` for an enrolled peer.

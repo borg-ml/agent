@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Keep commands to paired machines working after a long file transfer. The receiving daemon now returns data credit instead of leaving commands queued while the link still shows online. Update and restart the receiving `borgd` when convenient; the fix is in the tunnel implementation.
+
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
 - Navigate graphical tool and artifact headings with Tab or Shift+Tab. Enter opens, Ctrl+C copies source or expanded details, and Esc returns to the draft.

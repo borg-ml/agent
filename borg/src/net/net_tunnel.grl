@@ -1155,6 +1155,7 @@ pub struct Tunnel {
     keys_clients: PeerIdentity[],
     pub frames_tx: u64,
     pub frames_rx: u64,
+    grant_frames: [4]u64,
     pub rekeys: u64,
     rekey_pending: bool
 }
@@ -1174,6 +1175,16 @@ pub fn uuid_v7() -> u8[] {
 // BlobChunkCmd.data carries at most 4000 bytes; with its framing one chunk stays within the
 // 4096-byte L3 cap.
 pub const BLOB_CHUNK_DATA: u64 = 4000;
+
+pub fn proto_grant_credit(lane: u64, bytes: u64, frames: u64) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::GrantCreditBuilder::init_root(&mut b) ?? return u8[];
+    m.set_lane(&mut b, lane.wrap_u16()) ?? return u8[];
+    m.set_credit_bytes(&mut b, bytes.wrap_u32()) ?? return u8[];
+    m.set_credit_frames(&mut b, frames.wrap_u32()) ?? return u8[];
+    b.finish(borg_proto::Kind::GrantCredit.u8().u64()) ?? return u8[];
+    own(b.bytes())
+}
 
 fn blob_chunk(transfer_id: &[u8], offset: u64, data: &[u8]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
@@ -1221,6 +1232,7 @@ impl Tunnel {
             keys_clients: PeerIdentity[],
             frames_tx: 0,
             frames_rx: 0,
+            grant_frames: [0; 4],
             rekeys: 0,
             rekey_pending: false,
         }
@@ -1528,8 +1540,24 @@ impl Tunnel {
             _ => {}
         }
         self.sched.on_consumed(lane, n.val);
-        // Peers do not meter their sends with GrantCredit, so reopen the receive window locally.
-        _ := self.sched.take_grant(lane);
+        // Dialers send grants at the negotiated interval. Acceptors also have
+        // to free the dialer's transmit window: reopening only our local
+        // receive window strands commands after 1 GiB while ping still works.
+        grant := self.sched.take_grant(lane);
+        if self.server && lane != net_mux::L0_CONTROL {
+            self.grant_frames[lane] += 1;
+            if grant > 0 {
+                msg := proto_grant_credit(lane, grant, self.grant_frames[lane]);
+                self.grant_frames[lane] = 0;
+                match self.send(net_mux::L0_CONTROL, borg_proto::Kind::GrantCredit.u8().u64(), 0, msg) {
+                    e: net_mux::MuxError => {
+                        self.fail(ffi_crypto::BORG_CRYPTO_ERR_FORMAT);
+                        return;
+                    },
+                    _ => {}
+                }
+            }
+        }
         self.frames_rx += 1;
         self.inbox.push(Inbound { lane: hdr.lane, kind: hdr.kind, stream_id: hdr.stream_id, flags: hdr.flags | key_update, seq: hdr.seq, payload });
     }
