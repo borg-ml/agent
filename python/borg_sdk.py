@@ -125,6 +125,14 @@ class _Calls:
             arguments["caption"] = caption
         return self.call("inspect_image", arguments)
 
+    def show_code(self, code, runtime="python"):
+        """Publish source for review without executing it."""
+        return self.tool("show_code", {"runtime": runtime, "code": code})
+
+    def show_html(self, html):
+        """Publish a self-contained HTML document, not a model preview."""
+        return self.tool("show_html", {"html": html})
+
     def show_image(self, *paths, caption=None, **kwargs):
         """Show images in the human's transcript and attach their pixels for you to inspect: show_image('a.png') or show_image(paths=[...])."""
         extra = kwargs.pop("paths", ())

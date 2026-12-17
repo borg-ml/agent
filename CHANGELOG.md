@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Code Mode can publish Python, JavaScript, TypeScript and HTML source with `borg.show_code` and `borg.show_html`. Both clients can read it after a restart. Publishing or resuming does not execute it.
+- `borg resume` and `--session` no longer put first-run sign-in in front of saved conversations.
+
 - `borg ui` now sends, steers and stops turns in the selected session. It keeps unsent drafts separate while switching sessions and warns if a disconnect leaves delivery unknown.
 
 - The optional native client now shows live, scrollable user and assistant text. It uses Grail UI text layout and needs HarfBuzz 15.2 and its raster library.

@@ -38,7 +38,8 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     b := msg.text.bytes();
     style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
     role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
-    rows.push(Row { block: msg.block_id, start: 0, text: role.text(), heading: true, user: msg.user });
+    title := if msg.language.len() > 0 { f"{msg.language}   ·   Source only" } else { role.text() };
+    rows.push(Row { block: msg.block_id, start: 0, text: title, heading: true, user: msg.user });
     mut first: u64 = 0;
     while first < b.len() {
         end := end_at(b, first);

@@ -1,26 +1,29 @@
 module ui_transcript;
 use borg_proto;
+use borg_artifact;
 use borg_types;
 use ffi_client;
 
 pub struct Message {
     pub block_id: u64,
     pub user: bool,
+    pub language: &static str = "",
     pub text: string,
     pub streaming: bool
 }
 
-// Plain conversation only. Neither tool output nor thinking is a chat message.
+// Only conversation and explicitly published sources. Neither tool output nor thinking is a chat message.
 fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
     if block.has_markdown() {
-        return Some(Message { block_id: id, user: false, text: block.markdown().text().to_string(), streaming });
+        return Some(Message { block_id: id, user: false, text: block.markdown().text().to_string(), streaming, .. });
     }
     if block.has_system_notice() {
         notice := block.system_notice();
         user := notice.code_bytes() == "user_prompt";
         // Older daemons stored assistant messages as user_notice.
-        if user || notice.code_bytes() == "user_notice" {
-            return Some(Message { block_id: id, user, text: notice.text().to_string(), streaming: false });
+        language := borg_artifact::language(notice.code_bytes());
+        if user || language.len() > 0 || notice.code_bytes() == "user_notice" {
+            return Some(Message { block_id: id, user, language, text: notice.text().to_string(), streaming: false });
         }
     }
     None
@@ -49,7 +52,7 @@ impl Transcript {
     pub fn get(&self, index: u64) -> Message? {
         if index >= self.rows.len() { return None; }
         m := &self.rows[index];
-        Some(Message { block_id: m.block_id, user: m.user, text: m.text.to_string(), streaming: m.streaming })
+        Some(Message { block_id: m.block_id, user: m.user, language: m.language, text: m.text.to_string(), streaming: m.streaming })
     }
 
     pub fn clear(&mut self) {

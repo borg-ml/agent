@@ -16,6 +16,7 @@ use tui_qr;
 use ultrathink;
 use vecs;
 use borg_proto;
+use borg_artifact;
 use ffi_client;
 use ffi_crypto;
 use ffi_sys;
@@ -618,6 +619,12 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
             it.label = "background".bytes().copy();
             it.text = n.text_bytes().copy();
             it.status = if level == 2 { tui_render::TOOL_FAILED } else { tui_render::TOOL_SUCCEEDED };
+        } else if borg_artifact::language(n.code_bytes()).len() > 0 {
+            lang := borg_artifact::language(n.code_bytes());
+            it.label = lang.bytes().copy();
+            it.input = n.text_bytes().copy();
+            it.text = f"{lang} · source only\n".bytes().copy();
+            it.text.append(&it.input);
         } else if n.code_bytes() == "plan" {
             it = plan_item_from_bytes(block_id, n.text_bytes());
         } else if n.code_bytes() == "goal" {
@@ -12276,7 +12283,7 @@ pub fn run(opts: RunOptions, next_host: &mut u8[]) -> i32 {
     app.client = opts.client;
     app.local_daemon = opts.targets[0].kind == .Local;
     app.client_version = opts.client_version.copy();
-    app.first_run = (opts.prompt.len() == 0) && (app.hosts.len() == 0) && (app.peer_id.len() == 0);
+    app.first_run = (opts.session_id.len() == 0) && !opts.resume_latest && (opts.prompt.len() == 0) && (app.hosts.len() == 0) && (app.peer_id.len() == 0);
     app.browser = (env_or("DISPLAY").len() != 0) || (env_or("WAYLAND_DISPLAY").len() != 0);
     app.system_clipboard = true;
     app.git_enabled = app.local_daemon;

@@ -1,0 +1,27 @@
+module borg_artifact;
+use strings;
+
+// Notice text is exact UTF-8 source, not Markdown, a path or an execution request.
+// Old clients can still display it. Unknown versions never enable actions.
+pub fn marker(runtime: &[u8]) -> &static str {
+    if runtime == "python" { return "cell.v1.python"; }
+    if runtime == "javascript" { return "cell.v1.javascript"; }
+    if runtime == "typescript" { return "cell.v1.typescript"; }
+    ""
+}
+
+pub fn language(code: &[u8]) -> &static str {
+    if code == "cell.v1.python" { return "python"; }
+    if code == "cell.v1.javascript" { return "javascript"; }
+    if code == "cell.v1.typescript" { return "typescript"; }
+    if code == "html.v1" { return "html"; }
+    ""
+}
+
+pub fn valid(source: &[u8]) -> bool {
+    if source.len() > 49152 || source.trim().len() == 0 { return false; }
+    for b in source {
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { return false; }
+    }
+    true
+}

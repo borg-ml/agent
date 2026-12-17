@@ -24,6 +24,7 @@ use ffi_media;
 use ffi_push;
 use borg_proto;
 use borg_types;
+use borg_artifact;
 use borg_state_machines;
 use net_http;
 use net_mux;
@@ -2889,6 +2890,8 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "exec".to_string(), description: "Run a shell command in the workspace (or on a paired peer host via `host`).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"shell\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "python".to_string(), description: "Run a Code Mode cell in the persistent Python worker.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "web_search".to_string(), description: "Search the web; returns titles, URLs and snippets.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"},\"include_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"exclude_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"query\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "show_code".to_string(), description: "Publish a source cell in the transcript without running it. Up to 48 KiB.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"python\",\"javascript\",\"typescript\"]}},\"required\":[\"code\",\"runtime\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "show_html".to_string(), description: "Publish self-contained HTML source in the transcript, not a model preview. Up to 48 KiB.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"html\":{\"type\":\"string\"}},\"required\":[\"html\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "show_image".to_string(), description: "Display one or more workspace PNG/JPEG/WebP/GIF images in the human's transcript and attach their pixels for you to inspect.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"caption\":{\"type\":\"string\"}},\"required\":[\"paths\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "computer_use".to_string(), description: "Drive a desktop. display=\"private\" (default) uses the isolated borg-display compositor; display=\"desktop\" uses the user's desktop through borg-cua-linux (capabilities, list_windows, observe, screenshot, click, set_value, perform_secondary_action, select_text, paste, key, key_down, key_up, type_text, type_characters, pointer_click, scroll, drag, drag_handle, pointer_move, list_apps, launch_app; element actions need window_id/element_id/observation_id from observe; observe returns the accessibility tree and optionally a screenshot). The private display adds health, launch, clipboard_get, clipboard_set, close_window. Prefer desktop for real apps; test apps and games on the private display. Consequential actions wait for the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"display\":{\"type\":\"string\"},\"window_id\":{\"type\":\"string\"},\"element_id\":{\"type\":\"string\"},\"observation_id\":{\"type\":\"string\"},\"since\":{\"type\":\"string\"},\"max_nodes\":{\"type\":\"integer\"},\"screenshot\":{\"type\":\"boolean\"},\"screenshot_scope\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"},\"from_x\":{\"type\":\"number\"},\"from_y\":{\"type\":\"number\"},\"to_x\":{\"type\":\"number\"},\"to_y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"keys\":{\"type\":\"string\"},\"hold_ms\":{\"type\":\"integer\"},\"hold_keys\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"coordinate_space\":{\"type\":\"string\"},\"restore_focus\":{\"type\":\"boolean\"},\"steps\":{\"type\":\"integer\"},\"duration_ms\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\"},\"app\":{\"type\":\"string\"},\"selection_type\":{\"type\":\"string\"},\"prefix\":{\"type\":\"string\"},\"suffix\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"}},\"required\":[\"op\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "spawn_agent".to_string(), description: "Start a subagent session under this one with its own turn; optionally set provider, model, effort, speed (standard/fast/ultrafast), and an initial durable goal. Use wait_agent to collect results (and results also arrive as team messages).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"speed\":{\"type\":\"string\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]},\"goal\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
@@ -13037,6 +13040,19 @@ impl Daemon {
         if name == "computer_use" {
             (o, text) := self.computer_use(c.id.bytes(), args, conf);
             return Some((o, text, no_images));
+        }
+        if name == "show_code" || name == "show_html" {
+            html := name == "show_html";
+            marker := if html { "html.v1" } else { borg_artifact::marker(jget_str(args, b"runtime").bytes()) };
+            if marker.len() == 0 { return Some((false, "Expected python, javascript or typescript".to_string(), no_images)); }
+            source := jget_str(args, if html { b"html" } else { b"code" });
+            if !borg_artifact::valid(source.bytes()) {
+                return Some((false, "Expected non-blank source up to 48 KiB without control characters".to_string(), no_images));
+            }
+            turn := self.sessions[si].turn.id;
+            seq := self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, source.bytes(), marker.bytes());
+            if seq == 0 { return Some((false, "Displayed but not saved: journal write failed".to_string(), no_images)); }
+            return Some((true, "Published source without execution".to_string(), no_images));
         }
         if name == "show_image" {
             return Some(self.show_image_with_pixels(si, args));
@@ -25178,7 +25194,7 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
     is_search := (raw_kind == b"search") || (raw_nm == b"search_files") || (raw_nm == b"grep") || (raw_nm == b"grep_search") || (raw_nm == b"find_by_name") || (raw_nm == b"glob");
     is_edit := (at.diff_path.len() > 0) || (raw_kind == b"edit") || (raw_kind == b"write") || (raw_nm == b"edit_file") || (raw_nm == b"write_file") || (raw_nm == b"replace_file_content") || (raw_nm == b"multi_replace_file_content") || (raw_nm == b"write_to_file");
     is_exec := (raw_kind == b"execute") || (raw_nm == b"run_command") || (raw_nm == b"exec") || (raw_nm == b"bash") || (raw_nm == b"shell");
-    is_borg_mcp := (raw_nm.len() > 0) && ((raw_nm == b"spawn_agent") || (raw_nm == b"scout") || (raw_nm == b"configure_agent") || (raw_nm == b"wait_agent") || (raw_nm == b"inspect_agent") || (raw_nm == b"send_message") || (raw_nm == b"broadcast_team") || (raw_nm == b"list_agents") || (raw_nm == b"interrupt_agent") || (raw_nm == b"list_unread_team_messages") || (raw_nm == b"acknowledge_team_message") || (raw_nm == b"show_image") || (raw_nm == b"computer_use") || (raw_nm == b"python") || (raw_nm == b"runtime_exec") || (raw_nm == b"get_goal") || (raw_nm == b"create_goal") || (raw_nm == b"update_goal") || (raw_nm == b"get_plan") || (raw_nm == b"update_plan") || (raw_nm == b"list_watchers") || (raw_nm == b"stop_watcher") || (raw_nm == b"invoke_subagent"));
+    is_borg_mcp := (raw_nm.len() > 0) && ((raw_nm == b"spawn_agent") || (raw_nm == b"scout") || (raw_nm == b"configure_agent") || (raw_nm == b"wait_agent") || (raw_nm == b"inspect_agent") || (raw_nm == b"send_message") || (raw_nm == b"broadcast_team") || (raw_nm == b"list_agents") || (raw_nm == b"interrupt_agent") || (raw_nm == b"list_unread_team_messages") || (raw_nm == b"acknowledge_team_message") || (raw_nm == b"show_code") || (raw_nm == b"show_html") || (raw_nm == b"show_image") || (raw_nm == b"computer_use") || (raw_nm == b"python") || (raw_nm == b"runtime_exec") || (raw_nm == b"get_goal") || (raw_nm == b"create_goal") || (raw_nm == b"update_goal") || (raw_nm == b"get_plan") || (raw_nm == b"update_plan") || (raw_nm == b"list_watchers") || (raw_nm == b"stop_watcher") || (raw_nm == b"invoke_subagent"));
     mut eff_name := if is_borg_mcp { raw_nm.text() } else if (at.tool_name.len() > 0) && (raw_kind != b"other") && (raw_kind != b"tool") { at.tool_name.bytes().text() } else if raw_nm.len() > 0 { raw_nm.text() } else if at.tool_name.len() > 0 { at.tool_name.bytes().text() } else { "tool".to_string() };
     mut detail := at.title.bytes().text();
     mut outcome := "".to_string();
@@ -25423,6 +25439,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
     if (name == b"read_file") || (name == b"list_files") || (name == b"search_files") {
         return .ReadOnly;
     }
+    if (name == b"show_code") || (name == b"show_html") { return .ReadOnly; }
     if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"await_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
         return .ReadOnly;
     }
