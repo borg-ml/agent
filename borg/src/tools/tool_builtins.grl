@@ -110,11 +110,12 @@ pub fn new_context(root: &[u8], mode: tool_registry::PermissionMode) -> ToolErro
     }
 }
 
-// What the undo engine needs about a file before a mutation: whether it existed, its bytes and
+// What the undo engine needs before a mutation: whether the file existed, its mode, bytes and
 // their SHA-256 (hex, empty when the file did not exist).
 pub struct PreEditCapture {
     pub path: string,
     pub existed: bool,
+    pub mode: u32,
     pub bytes: u8[],
     pub sha256: string
 }
@@ -274,16 +275,9 @@ fn read_existing(path: &string) -> ToolError!(bool, u8[]) {
     (true, data)
 }
 
-fn capture_of(path: &string, existed: bool, data: &[u8]) -> PreEditCapture {
-    if !existed {
-        return PreEditCapture {
-            path: path.text(),
-            existed: false,
-            bytes: u8[],
-            sha256: "".to_string(),
-        };
-    }
-    PreEditCapture { path: path.text(), existed: true, bytes: data.copy(), sha256: sha_hex(data) }
+fn capture_of(path: &string, existed: bool, data: u8[], mode: u32) -> PreEditCapture {
+    sha256 := if existed { sha_hex(&data) } else { "".to_string() };
+    PreEditCapture { path: path.text(), existed, mode: if existed { mode } else { 0 }, bytes: data, sha256 }
 }
 
 fn push_all(out: &mut u8[], data: &[u8]) {
@@ -451,8 +445,9 @@ fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
             }
         }
     }
-    capture := capture_of(&abs, exists, &prior_bytes);
-    write_atomic(&abs, &req.content, file_mode(&abs))?;
+    mode := file_mode(&abs);
+    capture := capture_of(&abs, exists, prior_bytes, mode);
+    write_atomic(&abs, &req.content, mode)?;
     WriteResult {
         path: display_path(ctx, abs.bytes()),
         bytes_written: req.content.len(),
@@ -524,8 +519,9 @@ fn edit_file(ctx: &ToolContext, req: &EditRequest) -> ToolError!EditResult {
         from = h.* + req.old_text.len();
     }
     push_all(&mut out, &data[from..data.len()]);
-    capture := capture_of(&abs, true, &data);
-    write_atomic(&abs, &out, file_mode(&abs))?;
+    mode := file_mode(&abs);
+    capture := capture_of(&abs, true, data, mode);
+    write_atomic(&abs, &out, mode)?;
     EditResult { path: shown, replacements: hits.len(), sha256: sha_hex(&out), capture }
 }
 

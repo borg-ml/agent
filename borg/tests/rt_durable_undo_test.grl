@@ -880,14 +880,17 @@ fn undo_redo(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!() {
     // One turn: create A, modify B (bytes and mode), delete C.
     mut eng := UndoEngine::new();
     eng.begin_turn_capture();
-    eng.capture_pre(st, &a)?;
-    eng.capture_pre(st, &b)?;
     eng.capture_pre(st, &c)?;
     check(
         t,
         write_file(&a, b"a created\n", 384) && write_file(&b, b"b modified\n", 420),
         "turn edits"
     );
+    // The worker's pre-images arrive after publication. A later edit cannot replace the first.
+    eng.capture_pre_bytes(st, &a, false, b"", 0)?;
+    eng.capture_pre_bytes(st, &b, true, b_orig, 416)?;
+    eng.capture_pre_bytes(st, &b, true, b"intermediate", 420)?;
+    check(t, file_is(&a, b"a created\n", 384) && file_is(&b, b"b modified\n", 420), "capture kept published files");
     fs::remove_file(c.bytes()) ?? return BorgError::new(.Io, "rm c");
     eng.capture_post(st, &a)?;
     eng.capture_post(st, &b)?;

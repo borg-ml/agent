@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Recording undo for Code Mode edits no longer temporarily replaces or removes the edited file. Concurrent builds and file watchers see only the published edit.
+
 - `borg.lsp_status()` no longer waits behind another session’s workspace scan. When the language server pool is busy it returns the supported servers and `busy: true` immediately; active server details are unavailable until the pool is free.
 
 - Fixed the TUI getting stuck on `running` when a background cell called another tool after the answer. Late tool updates still appear in the transcript without restarting the finished turn.

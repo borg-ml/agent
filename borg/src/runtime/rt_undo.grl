@@ -226,14 +226,33 @@ impl UndoEngine {
         self.pending.len()
     }
 
-    // Records `path`'s pre-edit image (bytes into the CAS, existence, mode). The first capture of
-    // a path in a turn wins.
-    pub fn capture_pre(&mut self, store: &DurableStore, path: &str) -> BorgError!() {
+    // Only the first pre-image of a path in a turn owns a blob reference.
+    fn has_pre(&self, path: &str) -> bool {
         for p in &self.pending {
-            if p.path == path {
-                return ();
-            }
+            if p.path == path { return true; }
         }
+        false
+    }
+
+    // A worker has already published its edit. Snapshot the supplied bytes without
+    // restoring them over the live file, even briefly.
+    pub fn capture_pre_bytes(
+        &mut self,
+        store: &DurableStore,
+        path: &str,
+        existed: bool,
+        data: &[u8],
+        mode: u32
+    ) -> BorgError!() {
+        if self.has_pre(path) { return (); }
+        sha256 := if existed { store.put_blob(data, "application/octet-stream")? } else { "".to_string() };
+        pre := FileImage { existed, sha256, mode };
+        self.pending.push(Pending { path: path.to_string(), pre, post: None });
+        ()
+    }
+
+    pub fn capture_pre(&mut self, store: &DurableStore, path: &str) -> BorgError!() {
+        if self.has_pre(path) { return (); }
         img := store.snapshot_file(path)?;
         self.pending.push(Pending { path: path.to_string(), pre: img, post: None });
         ()
