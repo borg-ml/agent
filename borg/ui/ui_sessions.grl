@@ -56,6 +56,7 @@ pub struct Browser {
     pub live: bool = false,
     pub running: bool = false,
     pub pending: bool = false,
+    pub creating: bool = false,
     pub error: string,
     pub review_cwd: string,
     pub review_runtime: string,
@@ -141,6 +142,43 @@ impl Browser {
         self.error = reason.to_string();
         self.dirty = true;
         false
+    }
+
+    pub fn create(&mut self) {
+        if self.pending || self.creating { return; }
+        if !self.online || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
+            self.fail("Not connected");
+            return;
+        }
+        path := match fs::current_dir() {
+            p: fs::Path => borg_paths::slash(p.bytes),
+            e: fs::Error => { self.fail("Cannot read current directory"); return; }
+        };
+        if path.len() == 0 || !path.is_utf8() { self.fail("Invalid current directory"); return; }
+        cwd := ffi_client::cstring(&path);
+        mut cmd := u8[0; 16];
+        unset := CPtr::null();
+        rc := unsafe { ffi_client::borg_client_create_session(self.client, cwd.cptr(), unset, unset, unset, unset,
+            net_tunnel::wall_ms(), cmd.cptr_mut()) };
+        self.creating = true;
+        if !self.queued(rc, &cmd, false) { self.creating = false; }
+    }
+
+    // Summary and ACK can arrive in either order. Never open by list position alone.
+    pub fn take_created(&mut self) -> bool {
+        if !self.creating || self.pending { return false; }
+        if self.online {
+            for i in self.rows.len() {
+                if self.rows[i].id.bytes == self.command {
+                    self.cursor = i;
+                    self.creating = false;
+                    return true;
+                }
+            }
+            if net_tunnel::now_ms() < self.deadline { return false; }
+        }
+        self.creating = false;
+        self.fail("Session created. Restart the UI to refresh.")
     }
 
     // Bind to the editor's session, never to a mutable list index. Success means
@@ -321,7 +359,9 @@ impl Browser {
         self.running = false;
         self.know_turn = false;
         self.pending = false;
-        self.fail("Delivery unknown. Check the transcript before sending again.");
+        self.fail(if self.creating { "Creation uncertain. Check sessions before retrying." }
+            else { "Delivery unknown. Check the transcript before sending again." });
+        self.creating = false;
         self.client = open_client();
         if self.client == 0 { return false; }
         now := net_tunnel::wall_ms();
@@ -329,8 +369,8 @@ impl Browser {
             c := self.client;
             sid := self.active.as_slice().cptr();
             ffi_client::borg_client_set_route(c, ffi_client::BorgRoute::LocalIpc.u32(), 1);
-            ffi_client::borg_client_subscribe(c, sid, 1, 0, now) == 0 &&
-                ffi_client::borg_client_focus(c, sid, now) == 0 && ffi_client::borg_client_start(c, now) == 0
+            (self.active.is_nil() || (ffi_client::borg_client_subscribe(c, sid, 1, 0, now) == 0 &&
+                ffi_client::borg_client_focus(c, sid, now) == 0)) && ffi_client::borg_client_start(c, now) == 0
         }
     }
 
@@ -444,8 +484,12 @@ impl Browser {
                     if e.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() ||
                         (self.cell && (self.accepted || e.ack_status != borg_proto::ACK_STATUS_ACCEPTED.u32())) {
                         self.pending = false;
+                        self.creating = false;
                         self.cancel_review();
                         self.fail(&rejection(&e));
+                    } else if self.creating {
+                        if e.result_id != self.command { return self.uncertain(); }
+                        self.pending = false;
                     } else if !self.review_target.is_nil() {
                         self.accepted = true;
                         if !self.finish_review() {

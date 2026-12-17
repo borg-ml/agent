@@ -17,7 +17,10 @@ borg/build/borg ui
 
 For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 `borg` and `borgd`. The launcher starts the local daemon if needed.
-Select with Up/Down and open with Enter or click. Escape returns to the
+In the session list, press Ctrl+N or click **+ New session** to start in
+Borg's launch directory with the daemon defaults. If delivery is uncertain,
+check the list before retrying. Select an existing session with Up/Down
+and open with Enter or click. Escape returns to the
 session list or quits. Scroll with Up/Down, Page Up/Down or the wheel;
 End follows new messages. The conversation includes published code and cell results.
 Drag to select visible transcript text; Ctrl+C copies the original text

@@ -20,6 +20,8 @@ fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w: width, h: height }
 }
 
+fn new_button(width: i64) -> ui_geometry::Rect { rect(width - 190, 10, 174, 30) }
+
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui_rows::View {
     width := w.width;
     height := w.height;
@@ -28,10 +30,15 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui
     list := ui_rows::reveal(rect(12, 60, width - 24, height - 108), 62, count, first, app.cursor);
     w.fill(rect(0, 0, width + 1, height + 1), BG);
     w.label(24, 33, 78, "Sessions", TEXT, 18.0, 600.0);
-    w.label(114, 33, 94, f"{position} of {count}", MUTED, 13.0, 450.0);
-    w.label(width - 113, 32, 102, if app.online { "Connected" } else { "Connecting…" }, ACCENT, 13.0, 500.0);
+    if width >= 430 { w.label(114, 33, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
+    button := new_button(width);
+    if app.online && width >= 540 { w.label(button.x - 96, 31, 92, "Connected", ACCENT, 13.0, 500.0); }
+    ready := app.online && !app.creating;
+    w.fill(button, if ready { 0x20443e } else { 0x202b34 });
+    action := if app.creating { "Creating…" } else if !app.online { "Connecting…" } else { "+ New session    Ctrl+N" };
+    w.label(button.x + 12, 30, button.w - 20, action, if ready { ACCENT } else { MUTED }, 13.0, 550.0);
     w.fill(rect(0, 49, width, 1), EDGE);
-    if app.online && count == 0 { w.label(24, 94, width - 48, "No sessions. Start one in the terminal with borg.", MUTED, 14.0, 400.0); }
+    if app.online && count == 0 { w.label(24, 94, width - 48, "No local sessions yet.", MUTED, 14.0, 400.0); }
     for i in list.first..list.end {
         row := &app.rows[i];
         r := ui_rows::row(list, i) ?? continue;
@@ -47,7 +54,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui
         if active { w.label(width - 65, r.y + 25, 48, if app.live { "Live" } else { "Sync" }, ACCENT, 13.0, 550.0); }
     }
     w.fill(rect(0, height - 44, width, 1), EDGE);
-    w.label(24, height - 17, width - 48, "↑ ↓   Select      Enter   Open      Esc   Quit", MUTED, 13.0, 450.0);
+    if app.error.len() > 0 { w.label(24, height - 17, width - 48, &app.error, 0xffb28a, 13.0, 450.0); }
+    else { w.label(24, height - 17, width - 48, "↑ ↓   Select      Enter   Open      Esc   Quit", MUTED, 13.0, 450.0); }
     w.present();
     list
 }
@@ -55,6 +63,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, first: u64) -> ui
 fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     w.resize();
     mut reading := false;
+    mut opening := false;
     mut drafts := ui_composer::Composer[];
     mut draft: u64 = 0;
     mut editing := false;
@@ -65,6 +74,18 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     loop {
         if !app.pump() { return false; }
+        if !reading && (app.take_created() || (opening && app.online && app.cursor < app.rows.len())) {
+            reading = true;
+            if !app.resume() { return false; }
+            reader = ui_reading::new();
+            draft = drafts.len();
+            for i in drafts.len() {
+                if drafts[i].matches(&app.active) { draft = i; break; }
+            }
+            if draft == drafts.len() { drafts.push(ui_composer::new(app.active)); }
+            w.typing(true);
+        }
+        opening = false;
         problem := viewer.poll();
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
         if app.dirty {
@@ -192,29 +213,25 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             }
             continue;
         }
+        if app.creating { continue; }
         if e.kind == 0x300 {
             if e.code == 41 { return true; }
+            mods := e.y.to_bits();
+            if e.code == 17 && e.repeat == 0 && (mods & 0xc0) != 0 && (mods & 0xf03) == 0 { app.create(); }
             if e.code == 82 && app.cursor > 0 { app.cursor -= 1; }
             if e.code == 81 && app.cursor + 1 < app.rows.len() { app.cursor += 1; }
-            if e.code == 40 && app.online && app.cursor < app.rows.len() { reading = true; }
+            if e.code == 40 && app.online && app.cursor < app.rows.len() { opening = true; }
             app.dirty = true;
         }
         if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
-            if let Some(i) = ui_rows::hit(list, e.x.i64(), e.y.i64()) {
+            if ui_geometry::contains(new_button(w.width), e.x.i64(), e.y.i64()) {
+                // SDL_MouseButtonEvent.clicks is byte 26. Ignore double-click tails.
+                if app.online && ((e.code >> 16) & 255) == 1 { app.create(); }
+            } else if let Some(i) = ui_rows::hit(list, e.x.i64(), e.y.i64()) {
                 app.cursor = i;
                 app.dirty = true;
-                reading = app.online;
+                opening = app.online;
             }
-        }
-        if reading {
-            if !app.resume() { return false; }
-            reader = ui_reading::new();
-            draft = drafts.len();
-            for i in drafts.len() {
-                if drafts[i].matches(&app.active) { draft = i; break; }
-            }
-            if draft == drafts.len() { drafts.push(ui_composer::new(app.active)); }
-            w.typing(true);
         }
     }
 }
@@ -222,7 +239,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
 fn main() -> u64 {
     args := env::args();
     if args.len() != 1 {
-        println("Usage: borg ui\nBrowse local sessions. Up/Down to select, Enter or click to resume, Esc to quit.");
+        println("Usage: borg ui\nBrowse local sessions. Ctrl+N to create, Up/Down to select, Enter or click to resume, Esc to quit.");
         return if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { 0 } else { 2 };
     }
     let Some(browser) = ui_sessions::Browser::open() else {

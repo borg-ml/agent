@@ -7,6 +7,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- Start a local session from the graphical picker with Ctrl+N or **+ New session**. The client waits for the exact session ID and never replays an uncertain creation automatically.
+
 - The graphical transcript now indexes large individual messages and lays out nearby fragments instead of reshaping the entire block on each scroll.
 
 - Drag across graphical transcript text and press Ctrl+C to copy source without headings or line breaks introduced by wrapping.
