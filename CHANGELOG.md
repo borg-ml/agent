@@ -7,6 +7,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- Show bursts of arriving text sooner in `borg ui`, backing off after 200 ms of quiet.
+
 - Click a tool heading in `borg ui` to inspect its status, input, output and native edit diffs. Hidden tool text stays out of transcript copies.
 
 - Ctrl+K searches local sessions by title or directory in the graphical client. Escape returns to the current draft.

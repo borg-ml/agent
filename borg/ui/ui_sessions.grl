@@ -440,6 +440,15 @@ impl Browser {
         }
     }
 
+    // SDL wakes immediately on input, but not on local IPC. Poll closely during
+    // bursts, then back off even if the model or a tool is still busy.
+    pub fn wait_ms(&self) -> i32 {
+        if self.conn.fd() < 0 { return 80; }
+        if net_tunnel::now_ms() < self.conn.last_rx_ms + 200 { return 6; }
+        if self.pending || (self.online && !self.active.is_nil() && !self.live) { return 16; }
+        80
+    }
+
     pub fn pump(&mut self) -> bool {
         if self.client == 0 { return false; }
         now := net_tunnel::wall_ms();
@@ -456,6 +465,7 @@ impl Browser {
                         ffi_client::borg_client_transport_failed(c, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
                         break;
                     }
+                    self.conn.last_rx_ms = net_tunnel::now_ms();
                     if ffi_client::borg_client_transport_recv(c, self.gen, self.buffer[..read.n], now) != 0 { break; }
                 }
             }

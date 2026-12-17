@@ -129,7 +129,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             } else { list = draw(w, app, &mut search, list.first); }
             app.dirty = false;
         }
-        event := ui_window::wait(if app.online && !app.active.is_nil() && !app.live { 16 } else { 80 }) ?? continue;
+        event := ui_window::wait(app.wait_ms()) ?? continue;
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
             if app.pending { continue; }
