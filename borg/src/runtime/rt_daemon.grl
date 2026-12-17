@@ -13901,8 +13901,7 @@ impl Daemon {
         }
     }
 
-    fn emit_transcript_image(&mut self, si: u64, info: &tool_builtins::ImageInfo, caption: &string) -> string {
-        turn := self.sessions[si].turn.id;
+    fn emit_transcript_image(&mut self, si: u64, turn: u64, info: &tool_builtins::ImageInfo, caption: &string) -> string {
         hex_id := self.store_put_blob(&info.png, "image/png", Some(si));
         bid := net_tunnel::unhex(hex_id.bytes()) ?? u8[0; 32];
         alt := if caption.len() > 0 { caption.bytes().text() } else { info.path.bytes().text() };
@@ -13964,7 +13963,7 @@ impl Daemon {
         mut model_imgs := json::Value[];
         mut attached_count: u64 = 0;
         for disp in &disps {
-            hex_id := self.emit_transcript_image(si, disp, &caption);
+            hex_id := self.emit_transcript_image(si, self.sessions[si].turn.id, disp, &caption);
             mut b64 := "".to_string();
             mut attached := false;
             if attached_count < tool_codemode::MAX_CELL_IMAGES {
@@ -14077,7 +14076,7 @@ impl Daemon {
             }
             for i in disps.len() {
                 disp := &disps[i];
-                hex_id := self.emit_transcript_image(si, disp, &caption);
+                hex_id := self.emit_transcript_image(si, self.sessions[si].turn.id, disp, &caption);
                 mut out_w := disp.out_width;
                 mut out_h := disp.out_height;
                 mut b64 := "".to_string();
@@ -20719,6 +20718,10 @@ impl Daemon {
             self.block_replace(si, id, output);
             if !self.sessions[si].cells.running {
                 self.block_commit(si, id);
+                images := self.sessions[si].cells.images.replace(tool_builtins::ImageInfo[]);
+                for image in &images {
+                    self.emit_transcript_image(si, 0, image, &image.path);
+                }
                 self.sessions[si].cell_block = 0;
             }
         }

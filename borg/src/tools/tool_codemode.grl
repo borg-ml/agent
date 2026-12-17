@@ -391,7 +391,9 @@ pub struct EvalOutcome {
     pub captures: tool_builtins::PreEditCapture[],
     // Pixels the cell inspected with `borg.image` or `borg.show_image` ({media_type, data: base64}),
     // for the caller to attach to the result as image blocks.
-    pub images: json::Value[]
+    pub images: json::Value[],
+    // User-cell display data is never part of model-visible `images`.
+    pub cell_images: json::Value
 }
 
 @copy pub struct ShutdownReport {
@@ -448,6 +450,7 @@ fn blank_outcome() -> EvalOutcome {
         host_calls: 0,
         captures: tool_builtins::PreEditCapture[],
         images: json::Value[],
+        cell_images: json::Value::Null,
     }
 }
 
@@ -786,7 +789,8 @@ impl CodeWorker {
                 member("type", json::Value::Str("eval".to_string())),
                 member("id", json::Value::Str(id.text())),
                 member("code", json::Value::Str(code.to_text_lossy())),
-                member("runtime", json::Value::Str(runtime.text()))
+                member("runtime", json::Value::Str(runtime.text())),
+                member("user_cell", json::Value::Bool(self.deny_host))
             ]
         );
         if !self.send(&frame) {
@@ -963,6 +967,11 @@ impl CodeWorker {
                         run.outcome.ok = field_bool(&m, b"ok");
                         if let Some(v) = m.get("value") {
                             run.outcome.value = clone_value(v);
+                        }
+                        if self.deny_host && run.outcome.ok {
+                            if let Some(images) = m.get("cell_images") {
+                                run.outcome.cell_images = clone_value(images);
+                            }
                         }
                         run.outcome.stdout = field_str(&m, b"stdout");
                         run.outcome.stderr = field_str(&m, b"stderr");

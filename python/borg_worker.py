@@ -15,6 +15,7 @@ import ast
 import base64
 import builtins
 import contextlib
+import contextvars
 import io
 import json
 import os
@@ -369,6 +370,26 @@ def _json_value(value):
         return repr(value)
 
 
+# User cells publish only inline PNGs, never the agent SDK's path-based host call.
+_CELL_IMAGES: "contextvars.ContextVar[list | None]" = contextvars.ContextVar("cell_images", default=None)
+
+
+def _show_image(data, caption=""):
+    images = _CELL_IMAGES.get()
+    if images is None:
+        raise RuntimeError("show_image requires a running user cell")
+    if isinstance(data, io.BytesIO):
+        data = data.getbuffer()
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError("show_image expects PNG bytes, not a path")
+    if not isinstance(caption, str) or len(caption.encode()) > 512:
+        raise ValueError("image caption must be a string up to 512 UTF-8 bytes")
+    size = memoryview(data).nbytes
+    if len(images) >= 4 or size + sum(i[0] for i in images) > 4 * 1024 * 1024:
+        raise ValueError("cell images exceed 4 images or 4 MiB")
+    images.append((size, {"data": base64.b64encode(bytes(data)).decode("ascii"), "caption": caption}))
+
+
 def cmd_eval(message):
     global EXECUTION_COUNT
     cell_id = message.get("id")
@@ -384,6 +405,10 @@ def cmd_eval(message):
         sys.stdout, sys.stderr = previous
         return {"ok": False, "error_type": "RuntimeMismatch", "stdout": "", "stderr": "", "duration_ms": 0,
                 "error": f"runtime {runtime!r} needs the Bun worker; this is the Python worker"}
+    images = []
+    if message.get("user_cell"):
+        NAMESPACE["show_image"] = _show_image
+        _CELL_IMAGES.set(images)
     try:
         try:
             CANCEL.in_user = True
@@ -395,6 +420,9 @@ def cmd_eval(message):
     except BaseException as error:
         response = {"ok": False, "error_type": type(error).__name__, "error": _format_exception(error)}
     finally:
+        if message.get("user_cell"):
+            _CELL_IMAGES.set(None)
+            NAMESPACE.pop("show_image", None)
         sys.stdout, sys.stderr = previous
     for capture in (out, err):
         capture.flush()
@@ -403,6 +431,9 @@ def cmd_eval(message):
     response["duration_ms"] = int((time.monotonic() - started) * 1000)
     if response["ok"]:
         response["value"] = _json_value(response["value"])
+        if images:
+            response["cell_images"] = [image for _, image in images]
+    images.clear()
     return response
 
 
@@ -606,7 +637,8 @@ EXECUTION_COUNT = 0
 BUSY = threading.Event()
 CURRENT = {"id": None}
 CANCEL = _Cancel()
-WRITER = BRIDGE = NAMESPACE = None
+WRITER = BRIDGE = None
+NAMESPACE = {}
 
 
 def main(argv=None):

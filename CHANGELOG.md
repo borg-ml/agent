@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Local Python and Bun cells can publish inline PNG plots with `show_image(bytes, caption)`. The plots persist in the transcript without being attached to later model requests.
+
 - `borg.preview_html(html)` returns a private screenshot to the model, document height and console messages with the optional Linux WebKit helper. Publishing source remains separate.
 
 - The optional graphical client can now edit, review, run and stop local Python and Bun cells without replacing the chat draft.

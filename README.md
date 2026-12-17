@@ -80,6 +80,13 @@ per session, not the agent's state. Idle eviction, cancellation and restarts
 can clear variables. Reviewing a cell, opening history or reconnecting never
 executes it. A cell can be up to 16 KiB. Markdown fences are not cells.
 
+For a plot, call `show_image(png_bytes, "caption")` **inside the cell**.
+Pass Python bytes or a `BytesIO` (for example from `fig.savefig(buf,
+format="png")`), or a Bun `Buffer` or `Uint8Array`. This accepts PNG data,
+not paths, up to four images and 4 MiB total. Successful runs publish the
+images to session readers without attaching them to model requests.
+This is separate from the agent SDK's path-based `borg.show_image`.
+
 ## Repository layout
 
 | Path | Description |

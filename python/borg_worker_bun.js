@@ -340,6 +340,20 @@ function formatError(error) {
   return error && error.message && !text.includes(error.message) ? `${error.name}: ${error.message}\n${text}` : text;
 }
 
+// Keep late timers from publishing into the next evaluation.
+const cellImages = new (require("node:async_hooks").AsyncLocalStorage)();
+function showImage(data, caption = "") {
+  const cell = current;
+  if (!cell || cellImages.getStore() !== cell.id) throw new Error("show_image requires a running user cell");
+  if (!require("node:util").types.isUint8Array(data)) throw new TypeError("show_image expects PNG bytes, not a path");
+  if (typeof caption !== "string" || Buffer.byteLength(caption) > 512)
+    throw new Error("image caption must be a string up to 512 UTF-8 bytes");
+  if (cell.images.length >= 4 || data.byteLength + cell.imageBytes > 4 * 1024 * 1024)
+    throw new Error("cell images exceed 4 images or 4 MiB");
+  cell.images.push({data: Buffer.from(data).toString("base64"), caption});
+  cell.imageBytes += data.byteLength;
+}
+
 async function cmdEval(message) {
   const id = message.id;
   const runtime = message.runtime === "typescript" ? "typescript" : "javascript";
@@ -350,7 +364,13 @@ async function cmdEval(message) {
   current = {id, out: new Capture("stdout", id), err: new Capture("stderr", id), cancel};
   let body;
   try {
-    const value = await Promise.race([execute(message.code || "", runtime), cancelled]);
+    if (message.user_cell) {
+      context.show_image = showImage;
+      current.images = [];
+      current.imageBytes = 0;
+    }
+    const run = () => execute(message.code || "", runtime);
+    const value = await Promise.race([message.user_cell ? cellImages.run(current.id, run) : run(), cancelled]);
     body = {ok: true, value: jsonSafe(value)};
   } catch (error) {
     const isCancel = error instanceof BorgCancelledError;
@@ -358,6 +378,10 @@ async function cmdEval(message) {
       error: formatError(error), ...(isCancel ? {cancelled: true} : {})};
   }
   const cell = current;
+  if (message.user_cell) {
+    delete context.show_image;
+    if (body.ok && cell.images.length) body.cell_images = cell.images;
+  }
   current = null;
   for (const [callId, waiter] of pending) {
     pending.delete(callId);

@@ -8,6 +8,8 @@ use chan;
 use rc;
 use sync;
 use json;
+use net_http;
+use net_tunnel;
 
 struct Job {
     config: tool_codemode::WorkerConfig,
@@ -21,6 +23,7 @@ struct Update {
     stderr: string,
     value: string,
     error: string,
+    images: tool_builtins::ImageInfo[],
     done: bool,
     reset: bool
 }
@@ -41,12 +44,13 @@ pub struct Cells {
     pub stderr: string,
     pub value: string,
     pub error: string,
+    pub images: tool_builtins::ImageInfo[],
     pub namespace_reset: bool = false
 }
 
 impl Cells {
     pub fn new() -> Cells {
-        Cells { pool: Supervisor[], runtime: "".to_string(), stdout: "".to_string(),
+        Cells { pool: Supervisor[], images: tool_builtins::ImageInfo[], runtime: "".to_string(), stdout: "".to_string(),
             stderr: "".to_string(), value: "".to_string(), error: "".to_string(), .. }
     }
 
@@ -84,6 +88,7 @@ impl Cells {
         self.stderr = "".to_string();
         self.value = "".to_string();
         self.error = "".to_string();
+        self.images.clear();
         self.namespace_reset = false;
         "".to_string()
     }
@@ -98,6 +103,11 @@ impl Cells {
         self.value = update.value;
         self.error = update.error;
         self.namespace_reset = update.reset;
+        if update.done && s.cancel.lock(|flag| flag.*) {
+            self.error = "Cancelled".to_string();
+        } else {
+            self.images = update.images;
+        }
         self.running = !update.done;
         true
     }
@@ -154,11 +164,38 @@ fn bounded(text: &str) -> string {
 }
 
 fn failed(reason: string) -> Update {
-    Update { stdout: "".to_string(), stderr: "".to_string(), value: "".to_string(), error: reason, done: true, reset: false }
+    Update { images: tool_builtins::ImageInfo[], stdout: "".to_string(), stderr: "".to_string(), value: "".to_string(), error: reason, done: true, reset: false }
 }
 
 fn cancelled(s: &Shared) -> bool {
     s.jobs.is_closed() || s.cancel.lock(|flag| flag.*)
+}
+
+// Bound dimensions before decoding. Only the supervisor decodes and resizes.
+fn display_images(v: &json::Value, s: &Shared, deadline: u64) -> tool_builtins::ImageInfo[]? {
+    items := v.as_array() ?? return None;
+    if items.len() > 4 { return None; }
+    mut images := tool_builtins::ImageInfo[];
+    mut input_left: u64 = 4 * 1024 * 1024;
+    mut output_left := input_left;
+    for item in items {
+        if cancelled(s) || tool_builtins::now_ms() >= deadline { break; }
+        caption := (item.get("caption") ?? return None).as_str() ?? return None;
+        encoded := (item.get("data") ?? return None).as_str() ?? return None;
+        for b in caption.bytes() { if b < 32 || b == 127 { return None; } }
+        if caption.bytes().len() > 512 || encoded.len() > ((input_left + 2) / 3) * 4 { return None; }
+        png := net_http::base64_decode(encoded.bytes()) ?? return None;
+        if png.len() > input_left || png.len() < 33 || png[..16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" { return None; }
+        w := net_tunnel::get_be32(png[16..20]);
+        h := net_tunnel::get_be32(png[20..24]);
+        if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 16777216 || output_left == 0 { return None; }
+        input_left -= png.len();
+        label := if caption.len() == 0 { "Cell image".to_string() } else { f"Cell image: {caption}" };
+        info := tool_builtins::inspect_image_bytes(label, &png, 0, output_left) ?? return None;
+        output_left -= info.png.len();
+        images.push(info);
+    }
+    Some(images)
 }
 
 fn evaluate(s: &Shared, worker: &mut tool_codemode::CodeWorker, runtime: &[u8], code: &[u8], deadline: u64) -> Update {
@@ -185,16 +222,26 @@ fn evaluate(s: &Shared, worker: &mut tool_codemode::CodeWorker, runtime: &[u8], 
         n := run.outcome.stdout.len() + run.outcome.stderr.len();
         if n != sent {
             sent = n;
-            preview := Update { stdout: bounded(&run.outcome.stdout), stderr: bounded(&run.outcome.stderr),
+            preview := Update { images: tool_builtins::ImageInfo[], stdout: bounded(&run.outcome.stdout), stderr: bounded(&run.outcome.stderr),
                 value: "".to_string(), error: "".to_string(), done: false, reset: run.outcome.namespace_reset };
             s.latest.lock([move preview] |slot| { slot.* = Some(preview); });
         }
         tool_builtins::wait_fds(&[worker.stdout_fd().i64(), worker.stderr_fd().i64()], 1, 10);
     }
     out := run.outcome;
-    mut result := Update { stdout: bounded(&out.stdout), stderr: bounded(&out.stderr), value: "".to_string(),
+    mut result := Update { images: tool_builtins::ImageInfo[], stdout: bounded(&out.stdout), stderr: bounded(&out.stderr), value: "".to_string(),
         error: bounded(&out.error), done: true, reset: out.namespace_reset };
     if out.ok {
+        match &out.cell_images {
+            .Null => {},
+            _ => {
+                images := display_images(&out.cell_images, s, deadline);
+                if cancelled(s) { result.error = "Cancelled".to_string(); }
+                else if out.timed_out || tool_builtins::now_ms() >= deadline { result.error = "Timed out".to_string(); }
+                else if let Some(valid) = images { result.images = valid; }
+                else { result.error = "Invalid or oversized inline PNG".to_string(); }
+            }
+        }
         value := json::to_text(&out.value);
         result.value = if value.len() <= 65536 { value } else { "\"[value exceeds 64 KiB]\"".to_string() };
     } else if result.error.len() == 0 {
