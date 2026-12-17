@@ -2047,6 +2047,72 @@ fn test_warm_acp_and_provider_config(t: &mut Tally, mock: &str) {
     c.free();
     d.shutdown();
     rm_rf(root.bytes());
+
+    // 3. Antigravity OAuth credential changes invalidate both the warm standby and idle session
+    // ACP processes (so a cached previous account cannot stay pinned after re-login), while
+    // routine access_token refreshes for the same account keep the process alive, and a terminal
+    // `⚠ Individual quota reached` releases the exhausted process for the next prompt.
+    aroot := tmp_root("acp_auth_recycle");
+    agy_dir := f"{aroot}/home/.gemini/antigravity-cli";
+    fs::create_dir_all(agy_dir.bytes()) ?? ();
+    tok_file := f"{agy_dir}/antigravity-oauth-token";
+    boot_file := f"{aroot}/boots.log";
+    fs::write(tok_file.bytes(), b"{\"auth_method\":\"consumer\",\"id_token_email\":\"old@example.com\",\"token\":{\"access_token\":\"at1\",\"refresh_token\":\"rt-old\",\"expiry\":\"2026-12-17T02:00:00Z\"}}") ?? panic("write tok old");
+    auth_mock := f"{aroot}/mock_acp_auth.py";
+    auth_script := "import json, os, sys\ntok_path, boot_path = sys.argv[1], sys.argv[2]\nemail = 'none'\nboot_id = 0\nsid = 's-auth'\ndef send(o):\n    sys.stdout.write(json.dumps(o) + '\\n')\n    sys.stdout.flush()\ndef chunk(t):\n    send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':t}}}})\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid, meth = m.get('id'), m.get('method', '')\n    if meth == 'initialize':\n        with open(boot_path, 'a', encoding='utf-8') as bf:\n            bf.write('b\\n')\n        boot_id = len(open(boot_path, 'r', encoding='utf-8').read().splitlines())\n        if os.path.exists(tok_path):\n            email = json.load(open(tok_path, 'r', encoding='utf-8')).get('id_token_email', 'none')\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'Antigravity ACP Server'},'agentCapabilities':{'_meta':{'antigravity':{'systemPrompt':{'append':True}}}}}})\n    elif meth == 'session/new':\n        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'models':{'currentModelId':'gemini-4-neon','availableModels':[{'modelId':'gemini-4-neon'}]}}})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        txt = ' '.join(p.get('text', '') for p in (m.get('params') or {}).get('prompt', []) if isinstance(p, dict))\n        if txt.strip().endswith('TRIGGER_QUOTA'):\n            chunk('\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 10h.\\n')\n        else:\n            has_prev = '1' if 'MARKER_TURN_ONE' in txt else '0'\n            chunk(f'AUTH_REPLY acct={email} boot={boot_id} prev={has_prev}')\n        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
+    fs::write(auth_mock.bytes(), auth_script.bytes()) ?? panic("write mock_acp_auth");
+    mut acfg := daemon_cfg(&aroot, mock);
+    acfg.acp_cmd = f"python3 {auth_mock} {tok_file} {boot_file}";
+    acfg.warm_acp = true;
+    mut ad := rt_daemon::Daemon::start(acfg).expect("start auth daemon");
+    deadline = now() + 10000;
+    while !ad.warm_acp_ready() && (now() < deadline) {
+        ad.step(10);
+    }
+    mut ac := client_local(&f"{aroot}/cfg", &f"{aroot}/client.db", &f"{aroot}/run/borgd.sock");
+    ac.start();
+    check(t, spin_until_ready(&mut ac, &mut ad, 10000), "acp_auth: client online");
+    asid := create_session(&mut ac, &mut ad, &f"{aroot}/ws", "gemini", "gemini-4-neon");
+    asi := ad.session_index(&asid) ?? 0;
+    subscribe(&mut ac, &mut ad, &asid);
+    deadline = now() + 5000;
+    while !ad.warm_acp_ready() && (now() < deadline) {
+        ac.pump();
+        ad.step(10);
+    }
+    check(t, ad.warm_acp_ready(), "acp_auth: warm standby booted under old account (boot 1)");
+    // Switch account externally while warm standby is ready, right before the session prompts.
+    fs::write(tok_file.bytes(), b"{\"auth_method\":\"consumer\",\"id_token_email\":\"new@example.com\",\"token\":{\"access_token\":\"at2\",\"refresh_token\":\"rt-new\",\"expiry\":\"2026-12-17T03:00:00Z\"}}") ?? panic("write tok new");
+    pc1 := send_prompt(&mut ac, &asid, b"hello MARKER_TURN_ONE");
+    _ := spin_until_ack(&mut ac, &mut ad, &pc1, 5000);
+    check(t, spin_until_idle(&mut ac, &mut ad, asi, 15000), "acp_auth: turn 1 idle");
+    at1 := commit_texts(&ac);
+    check(t, contains(&at1, b"AUTH_REPLY acct=new@example.com boot=2"), "acp_auth: stale warm standby discarded, turn 1 uses new account");
+    check(t, !contains(&at1, b"acct=old@example.com"), "acp_auth: turn 1 did not use old account");
+    // Routine access_token/expiry refresh for the same account must reuse boot 2.
+    fs::write(tok_file.bytes(), b"{\"auth_method\":\"consumer\",\"id_token_email\":\"new@example.com\",\"token\":{\"access_token\":\"at3-refreshed\",\"refresh_token\":\"rt-new\",\"expiry\":\"2026-12-17T04:00:00Z\"}}") ?? panic("write tok refresh");
+    pc2 := send_prompt(&mut ac, &asid, b"second turn same account");
+    _ := spin_until_ack(&mut ac, &mut ad, &pc2, 5000);
+    check(t, spin_until_idle(&mut ac, &mut ad, asi, 15000), "acp_auth: turn 2 idle");
+    check(t, contains(&commit_texts(&ac), b"AUTH_REPLY acct=new@example.com boot=2 prev=0"), "acp_auth: access_token refresh preserves existing ACP process");
+    // Switching to a third account recycles the session's live ACP process with canonical replay.
+    fs::write(tok_file.bytes(), b"{\"auth_method\":\"consumer\",\"id_token_email\":\"third@example.com\",\"token\":{\"access_token\":\"at4\",\"refresh_token\":\"rt-third\",\"expiry\":\"2026-12-17T05:00:00Z\"}}") ?? panic("write tok third");
+    pc3 := send_prompt(&mut ac, &asid, b"third turn switched");
+    _ := spin_until_ack(&mut ac, &mut ad, &pc3, 5000);
+    check(t, spin_until_idle(&mut ac, &mut ad, asi, 15000), "acp_auth: turn 3 idle");
+    check(t, contains(&commit_texts(&ac), b"AUTH_REPLY acct=third@example.com boot=3 prev=1"), "acp_auth: account switch recycles session ACP process with history replay");
+    // Terminal quota warning releases the exhausted process so the next turn spawns fresh (boot 4).
+    pc4 := send_prompt(&mut ac, &asid, b"TRIGGER_QUOTA");
+    _ := spin_until_ack(&mut ac, &mut ad, &pc4, 5000);
+    check(t, spin_until_idle(&mut ac, &mut ad, asi, 15000), "acp_auth: quota turn idle");
+    check(t, !has_markdown_commit(&ac, b"Individual quota reached"), "acp_auth: quota warning did not commit as assistant markdown");
+    pc5 := send_prompt(&mut ac, &asid, b"after quota");
+    _ := spin_until_ack(&mut ac, &mut ad, &pc5, 5000);
+    check(t, spin_until_idle(&mut ac, &mut ad, asi, 15000), "acp_auth: post-quota turn idle");
+    check(t, contains(&commit_texts(&ac), b"AUTH_REPLY acct=third@example.com boot=4 prev=1"), "acp_auth: quota error closed exhausted ACP process for next turn");
+    ac.free();
+    ad.shutdown();
+    rm_rf(aroot.bytes());
 }
 
 
