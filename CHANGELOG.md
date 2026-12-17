@@ -18,6 +18,8 @@ Git comparison.
 
 - Pair computers on your own Tailscale account without transferring a secret by hand: `borg pair --to desktop` on the laptop and `borg connect laptop` on the desktop. Reconnect by name without pairing again. The manual URI and QR paths still work.
 
+- Linux shell timeouts now stop nested jobs, including commands run by GNU `timeout`, even if the shell exits first. Cleanup stays inside the command's session and requires kernel pidfd support.
+
 - Recording undo for Code Mode edits no longer temporarily replaces or removes the edited file. Concurrent builds and file watchers see only the published edit.
 
 - `borg.lsp_status()` no longer waits behind another session’s workspace scan. When the language server pool is busy it returns the supported servers and `busy: true` immediately; active server details are unavailable until the pool is free.

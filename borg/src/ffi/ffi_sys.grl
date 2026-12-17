@@ -127,6 +127,7 @@ pub extern "C" lib "borg_sys" fn borg_proc_spawn(
     out_proc: &mut BorgProc
 ) -> i32;
 pub extern "C" lib "borg_sys" fn borg_proc_signal_group(id: BorgProcId, pgid: i64, sig: i32) -> i32;
+pub extern "C" lib "borg_sys" fn borg_proc_signal_subjobs(id: BorgProcId, sig: i32) -> i32;
 pub extern "C" lib "borg_sys" fn borg_proc_try_wait(
     id: BorgProcId,
     out_status: &mut BorgExitStatus

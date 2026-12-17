@@ -1569,6 +1569,7 @@ const AUTO_UPDATE_FIRST_MS: u64 = 60000;
 struct ReapingProc {
     proc: ffi_sys::BorgProc,
     kill_at_ms: u64,
+    jobs: bool,
     killed: bool
 }
 
@@ -10696,10 +10697,11 @@ impl Daemon {
             return;
         }
         sig: i32 = if grace_ms == 0 { 9 } else { 15 };
+        jobs := tool_builtins::signal_subjobs(proc, sig);
         tool_builtins::signal_group(proc, sig);
-        (done2, _, _) := tool_builtins::try_wait(proc);
-        if done2 {
-            return;
+        if !jobs {
+            (done2, _, _) := tool_builtins::try_wait(proc);
+            if done2 { return; }
         }
         reaping.push(ReapingProc {
             proc: ffi_sys::BorgProc {
@@ -10714,6 +10716,7 @@ impl Daemon {
                 stderr_fd: -1
             },
             kill_at_ms: mono_ms() + grace_ms,
+            jobs: jobs,
             killed: grace_ms == 0
         });
     }
@@ -10726,6 +10729,13 @@ impl Daemon {
         now := mono_ms();
         mut k: u64 = 0;
         while k < self.reaping.len() {
+            if self.reaping[k].jobs && !self.reaping[k].killed {
+                if now < self.reaping[k].kill_at_ms {
+                    k += 1;
+                    continue;
+                }
+                tool_builtins::signal_subjobs(&self.reaping[k].proc, 9);
+            }
             (done, _, _) := tool_builtins::try_wait(&self.reaping[k].proc);
             if done {
                 self.reaping.remove(k);

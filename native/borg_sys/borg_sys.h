@@ -156,6 +156,11 @@ BORG_API int borg_proc_spawn(const BorgSpawnOpts *opts, BorgProc *out_proc);
  * SIGCONT/SIGSTOP -> -ENOTSUP, the rest terminate the whole Job Object and
  * borg_proc_try_wait then reports BORG_PROC_SIGNALED(sig). */
 BORG_API int borg_proc_signal_group(const BorgProcId *id, int64_t pgid, int sig);
+#if defined(__linux__)
+/* Signal other groups of an unreaped child session leader (TERM/KILL only).
+ * Returns the number of processes signalled via pidfd, or a negative errno. */
+BORG_API int borg_proc_signal_subjobs(const BorgProcId *id, int sig);
+#endif
 
 enum { BORG_PROC_RUNNING = 0, BORG_PROC_EXITED = 1, BORG_PROC_SIGNALED = 2 };
 typedef struct {

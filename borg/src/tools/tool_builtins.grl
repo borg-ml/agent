@@ -952,6 +952,16 @@ pub fn signal_group(p: &ffi_sys::BorgProc, sig: i32) {
     }
 }
 
+// A separate job group in the shell's own session needs its own TERM and KILL.
+// Keep the child waitable between signals: even a zombie still pins the session id.
+pub fn signal_subjobs(p: &ffi_sys::BorgProc, sig: i32) -> bool {
+    @if target.os == .linux {
+        return unsafe { ffi_sys::borg_proc_signal_subjobs(p.id, sig) > 0 };
+    } else {
+        return false;
+    }
+}
+
 // True while any process of group `pgid` is alive.
 pub fn group_alive(pgid: i64) -> bool {
     if pgid <= 1 {
@@ -964,17 +974,19 @@ pub fn group_alive(pgid: i64) -> bool {
 // SIGTERM, a grace period, then SIGKILL; reaps the leader and kills any straggler in the group.
 // Answers the leader's (exit code, signal).
 pub fn terminate(p: &ffi_sys::BorgProc, grace_ms: u64) -> (i64, i64) {
+    jobs := signal_subjobs(p, SIGTERM);
     signal_group(p, SIGTERM);
     deadline := now_ms() + grace_ms;
     mut status: (bool, i64, i64) = (false, 0, 0);
     loop {
-        status = try_wait(p);
+        if !jobs { status = try_wait(p); }
         if status.0 || (now_ms() >= deadline) {
             break;
         }
         wait_fds(&[], 1, 5);
     }
     if !status.0 {
+        if jobs { signal_subjobs(p, SIGKILL); }
         signal_group(p, SIGKILL);
         hard := now_ms() + 5000;
         loop {

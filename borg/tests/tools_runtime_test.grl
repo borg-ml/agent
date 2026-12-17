@@ -383,8 +383,13 @@ fn exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext) {
     check(t, !x5.ok, "exec cwd outside the workspace is denied");
 
     // Timeout: a group of sleepers (one ignoring SIGTERM) is torn down promptly.
+    mut command := "sleep 30 & trap '' TERM; sleep 30; wait".to_string();
+    @if target.os == .linux {
+        // A child in its own group, like GNU timeout, survives a signal to the shell group.
+        command = "python3 -c 'import os,signal,time; os.setpgrp(); signal.signal(signal.SIGTERM,signal.SIG_IGN); print(os.getpid(),flush=True); time.sleep(6)' & sleep 30 & trap '' TERM; sleep 30; wait".to_string();
+    }
     req := tool_builtins::ExecRequest {
-        cmd: "sleep 30 & trap '' TERM; sleep 30; wait".to_string(),
+        cmd: command,
         cwd: "".to_string(),
         timeout_ms: 300,
         max_output_bytes: 0,
@@ -396,11 +401,20 @@ fn exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext) {
             check(t, out.timed_out, "exec timeout reported");
             check(t, took < 3000, f"exec timeout is prompt ({took} ms)");
             // A killed child can still be visible until the kernel and its reaper finish.
+            mut job: i64 = 0;
+            @if target.os == .linux {
+                pid := json::parse(&out.stdout) ?? json::Value::Null;
+                job = pid.as_i64() ?? 0;
+                check(t, (job > 1) && (job != out.pgid), "nested job started in its own group");
+            }
             deadline := tool_builtins::now_ms() + 500;
-            while tool_builtins::group_alive(out.pgid) && (tool_builtins::now_ms() < deadline) {
+            while (tool_builtins::group_alive(out.pgid) || tool_builtins::group_alive(job)) && (tool_builtins::now_ms() < deadline) {
                 tool_builtins::wait_fds(&[], 1, 5);
             }
             check(t, !tool_builtins::group_alive(out.pgid), "exec timeout kills the whole process group");
+            @if target.os == .linux {
+                check(t, !tool_builtins::group_alive(job), "exec timeout kills nested jobs");
+            }
         },
         e: tool_builtins::ToolError => {
             check(t, false, f"exec timeout run: {e.show()}");

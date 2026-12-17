@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #if defined(__linux__)
+#  include <dirent.h>
 #  include <sys/prctl.h>
 #  include <sys/random.h>
 #  include <sys/syscall.h>
@@ -589,6 +590,47 @@ int borg_proc_verify_alive(const BorgProcId *id) {
     if (rc) return rc;
     return now.start_ticks == id->start_ticks ? 1 : 0;
 }
+
+#if defined(__linux__)
+/* A shell can create more process groups (notably through GNU timeout). The
+ * caller keeps our direct child unreaped until escalation, so its session ID
+ * stays reserved even if the shell exits on TERM. Never follow a new session. */
+int borg_proc_signal_subjobs(const BorgProcId *id, int sig) {
+    if (!id || id->pid <= 1 || id->pid > INT_MAX || (sig != SIGTERM && sig != SIGKILL))
+        return -EINVAL;
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+    pid_t sid = (pid_t)id->pid;
+    siginfo_t info;
+    if (waitid(P_PID, id->pid, &info, WEXITED | WNOHANG | WNOWAIT)) return neg_errno();
+    uint64_t boot, start;
+    char state;
+    if (boot_hash(&boot) || boot != id->boot_hash ||
+        proc_stat_raw(id->pid, &start, &state) || start != id->start_ticks) return -ESRCH;
+    if (getsid(sid) != sid || sid == getsid(0)) return -EPERM;
+    DIR *dir = opendir("/proc");
+    if (!dir) return neg_errno();
+    int sent = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        char *end;
+        long n = strtol(entry->d_name, &end, 10);
+        if (*end || n <= 1 || n > INT_MAX || n == sid) continue;
+        pid_t pid = (pid_t)n;
+        if (getsid(pid) != sid || getpgid(pid) == sid) continue;
+        /* Recheck membership after pinning: never signal a reused numeric PID. */
+        int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+        if (fd < 0) continue;
+        if (getsid(pid) == sid && getpgid(pid) != sid &&
+            syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) == 0) sent++;
+        close(fd);
+    }
+    closedir(dir);
+    return sent;
+#else
+    return -ENOTSUP;
+#endif
+}
+#endif
 
 static int allowed_group_signal(int sig) {
     return sig == SIGINT || sig == SIGTERM || sig == SIGKILL || sig == SIGHUP || sig == SIGQUIT ||
