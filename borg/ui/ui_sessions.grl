@@ -8,6 +8,7 @@ use ffi_client;
 use ffi_sys;
 use net_tunnel;
 use ui_transcript;
+use ui_images;
 
 fn open_client() -> u64 {
     dir := borg_paths::config_dir();
@@ -47,6 +48,7 @@ pub struct Browser {
     gen: u64 = 0,
     buffer: u8[],
     pub rows: Row[],
+    pub images: ui_images::Cache,
     pub transcript: ui_transcript::Transcript,
     pub cursor: u64 = 0,
     pub active: borg_types::Uuid,
@@ -118,13 +120,18 @@ impl Browser {
                 return None;
             }
         }
-        Some(Browser { client: c, conn: connection(-1), buffer: u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
+        Some(Browser { images: ui_images::Cache::new(), client: c, conn: connection(-1), buffer: u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
             review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: u8[],
             review_cwd: "".to_string(), review_runtime: "".to_string(), review_code: "".to_string(),
             rows: Row[], transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(), .. })
     }
 
+    pub fn fetch_image(&mut self, blob: [32]u8) {
+        if self.online && self.live { self.images.fetch(self.client, blob); }
+    }
+
     pub fn close(&mut self) {
+        self.images.reset();
         self.cancel_review();
         if self.conn.fd() >= 0 { self.conn.close(); }
         unsafe { ffi_client::borg_client_free(self.client); }
@@ -292,7 +299,10 @@ impl Browser {
 
     fn append_chunk(&mut self, wire: &[u8]) -> bool {
         part := borg_proto::BlobChunkEvt::decode(borg_proto::Lane::L3Bulk.u8().u64(), wire) ?? return false;
-        if part.transfer_id() != self.command[..] { return true; }
+        if !self.pending || self.review_target.is_nil() || part.transfer_id() != self.command[..] {
+            if self.images.receive(part) { self.dirty = true; }
+            return true;
+        }
         n := part.total_len();
         if n > 131072 || (self.total != 0 && self.total != n) || part.offset() != self.reply.len() ||
             part.data().len() == 0 || self.reply.len() + part.data().len() > n { return false; }
@@ -328,6 +338,7 @@ impl Browser {
         if self.pending || !self.online || self.cursor >= self.rows.len() { return true; }
         id := self.rows[self.cursor].id;
         if self.active.eq(&id) { return true; }
+        self.images.reset();
         self.cancel_review();
         now := net_tunnel::wall_ms();
         c := self.client;
@@ -413,6 +424,7 @@ impl Browser {
                 if e.type == ffi_client::BorgEventType::Dial.u32() {
                     self.dial(e.link_gen, now);
                 } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
+                    self.images.reset();
                     self.conn.failed = true; // Never flush a retired generation.
                     if self.conn.fd() >= 0 { self.conn.close(); }
                     if self.pending { return self.uncertain(); }
@@ -444,7 +456,7 @@ impl Browser {
                         self.pending = false;
                     }
                     self.dirty = true;
-                } else if e.type == ffi_client::BorgEventType::BlobChunk.u32() && self.pending && !self.review_target.is_nil() {
+                } else if e.type == ffi_client::BorgEventType::BlobChunk.u32() {
                     if !self.chunk(&e) {
                         self.cancel_review();
                         self.fail("Invalid cell review");
@@ -467,6 +479,7 @@ impl Browser {
                     if before != self.transcript.revision { self.dirty = true; }
                 }
             }
+            if self.images.expire() { self.dirty = true; }
             if self.pending && net_tunnel::now_ms() >= self.deadline { return self.uncertain(); }
             if self.token.len() != 0 && !self.reviewing() {
                 self.cancel_review();

@@ -1,4 +1,5 @@
 module ui_window;
+use ffi_media;
 use ui_geometry;
 use ui_type;
 use host;
@@ -75,6 +76,17 @@ extern "C" lib "SDL3" fn SDL_DestroyTexture(t: u64);
 extern "C" lib "SDL3" fn SDL_RenderTexture(r: u64, t: u64, src: &mut Box, dst: &mut Box) -> u8;
 extern "C" lib "SDL3" fn SDL_RenderPresent(r: u64) -> u8;
 extern "C" lib "SDL3" fn SDL_WaitEventTimeout(e: &mut Event, ms: i32) -> u8;
+
+// Owned by the SDL renderer until explicitly evicted.
+@copy pub struct Image { texture: u64 = 0, width: u32 = 0, height: u32 = 0 }
+
+impl Image {
+    pub fn missing() -> Image { Image { .. } }
+
+    pub fn release(&self) {
+        if self.texture != 0 { unsafe { SDL_DestroyTexture(self.texture); } }
+    }
+}
 
 struct Label {
     text: string, code: bool, px: f64, weight: f64, texture: u64,
@@ -224,6 +236,41 @@ impl Window {
             SDL_SetTextureColorMod(l.texture, (rgb >> 16).wrap_u8(), (rgb >> 8).wrap_u8(), rgb.wrap_u8());
             SDL_RenderTexture(self.renderer, l.texture, &mut src, &mut dst) != 0
         }
+    }
+
+    pub fn decode(&self, bytes: &[u8]) -> Image {
+        mut src := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
+        mut fit := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
+        mut cols := ffi_media::U32Out { val: 0 };
+        mut rows := ffi_media::U32Out { val: 0 };
+        unsafe {
+            if ffi_media::borg_img_decode(bytes, &mut src) != 0 { return Image { .. }; }
+            rc := ffi_media::borg_img_fit(src, 1024, 480, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
+            ffi_media::borg_img_free(&mut src);
+            if rc != 0 { return Image { .. }; }
+            width := fit.width;
+            height := fit.height;
+            pixels := fit.rgba.to_vec<u8>(width.u64() * height.u64() * 4);
+            ffi_media::borg_img_free(&mut fit);
+            texture := SDL_CreateTexture(self.renderer, 0x16762004, 0, width.i32(), height.i32());
+            if texture == 0 { return Image { .. }; }
+            if SDL_UpdateTexture(texture, CPtr::null(), pixels.cptr(), width.i32() * 4) == 0 || SDL_SetTextureBlendMode(texture, 1) == 0 {
+                SDL_DestroyTexture(texture);
+                return Image { .. };
+            }
+            Image { texture, width, height }
+        }
+    }
+
+    pub fn picture(&self, image: Image, x: i64, y: i64, width: i64, height: i64, bottom: i64) {
+        if image.texture == 0 { return; }
+        s := (width.f64() / image.width.f64()).min(height.f64() / image.height.f64()).min(1.0);
+        top := y.max(64);
+        end := (y.f64() + image.height.f64() * s).min(bottom.f64());
+        if end <= top.f64() { return; }
+        mut src := Box { x: 0.0, y: ((top - y).f64() / s).f32(), w: image.width.f32(), h: ((end - top.f64()) / s).f32() };
+        mut dst := Box { x: x.f32(), y: top.f32(), w: (image.width.f64() * s).f32(), h: (end - top.f64()).f32() };
+        unsafe { SDL_RenderTexture(self.renderer, image.texture, &mut src, &mut dst); }
     }
 
     pub fn present(&self) {

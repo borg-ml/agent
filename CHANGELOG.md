@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- The optional graphical client displays inline images from saved and live transcripts, including plots from local cells.
+
 - Local Python and Bun cells can publish inline PNG plots with `show_image(bytes, caption)`. The plots persist in the transcript without being attached to later model requests.
 
 - `borg.preview_html(html)` returns a private screenshot to the model, document height and console messages with the optional Linux WebKit helper. Publishing source remains separate.

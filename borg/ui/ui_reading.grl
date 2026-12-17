@@ -2,10 +2,11 @@ module ui_reading;
 use ui_type;
 use ui_window;
 use ui_transcript;
+use ui_sessions;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
-struct Row { block: u64, start: u64, text: string, heading: bool, user: bool, code: bool }
+struct Row { block: u64, start: u64, text: string, heading: bool, user: bool, code: bool, picture: bool = false }
 
 pub struct Reader {
     rows: Row[],
@@ -35,24 +36,33 @@ fn end_at(b: &[u8], first: u64) -> u64 {
 }
 
 fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, width: i64) {
+    if msg.image_rows > 0 {
+        caption := if msg.text.len() == 0 { "Image".text() } else { msg.text.to_string() };
+        rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, .. });
+        if msg.image_rows == 1 { return; }
+        for i in msg.image_rows {
+            rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".text(), heading: false, user: false, picture: true });
+        }
+        return;
+    }
     b := msg.text.bytes();
     code := msg.language.len() != 0;
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
     role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
     title := if msg.language == "result" { "Cell output".text() } else if msg.language == "html" { "HTML   ·   Source".text() } else if code { f"{msg.language}   ·   Edit cell" } else { role.text() };
-    rows.push(Row { code, block: msg.block_id, start: 0, text: title, heading: true, user: msg.user });
+    rows.push(Row { code, block: msg.block_id, start: 0, text: title, heading: true, user: msg.user, .. });
     mut first: u64 = 0;
     while first < b.len() {
         end := end_at(b, first);
         lines := if code { ui_type::layout(&w.mono, b[first..end], style, width.f64() * w.scale) }
             else { ui_type::layout(&w.font, b[first..end], style, width.f64() * w.scale) };
         if lines.len() == 0 {
-            rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user });
+            rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
         }
         for l in &lines {
             start := first + l.start;
             if start == end && end < b.len() { continue; }
-            rows.push(Row { code, block: msg.block_id, start: start + 1, text: b[start..(first + l.end)].text(), heading: false, user: msg.user });
+            rows.push(Row { code, block: msg.block_id, start: start + 1, text: b[start..(first + l.end)].text(), heading: false, user: msg.user, .. });
         }
         first = end;
     }
@@ -113,15 +123,29 @@ impl Reader {
         0
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, bottom: i64) {
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64) {
         width := (w.width - 48).min(780);
         left := (w.width - width) / 2;
         height := bottom - 64;
+        app.images.prepare(w);
+        t := &app.transcript;
         if self.step != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
             self.rebuild(w, t, width, height);
         }
+        mut count: u64 = 0;
         for i in self.rows.len() {
             row := &self.rows[i];
+            if row.picture {
+                if (i == 0 || row.start == 1) && count < 12 {
+                    count += 1;
+                    let Some(m) = app.transcript.get(app.transcript.locate(row.block)) else { continue; };
+                    if let Some(img) = app.images.find(m.blob) {
+                        top := 64 + (i.i64() + 1 - row.start.i64()) * 24;
+                        w.picture(img, left, top, width, m.image_rows.i64() * 24, bottom);
+                    } else { app.fetch_image(m.blob); }
+                }
+                continue;
+            }
             y := 81 + i.i64() * 24;
             if row.heading {
                 w.label(left, y, width, &row.text, if row.user { 0x97a5b5 } else { 0x76dfc2 }, 13.0, 600.0);

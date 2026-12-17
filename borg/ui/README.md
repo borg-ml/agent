@@ -37,6 +37,10 @@ discards the cell draft. Ctrl+Shift+. stops a cell, not a model turn.
 sandbox. Source and output are shared in the session. Use DejaVu Sans Mono
 or Noto Sans Mono for code; the application falls back to its main face.
 
+Visible transcript images (including cell plots) load from verified session
+blobs up to 4 MiB. The client requests one blob at a time and retains up to
+12 fitted textures per window. Larger or missing images show the caption.
+
 Set `BORG_UI_FONT` to a trusted outline font file to override Adwaita Sans
 or DejaVu Sans. Wrapping currently handles left-to-right text. Unsupported
 glyphs show the font's missing-glyph box. The v2 client uses an in-memory

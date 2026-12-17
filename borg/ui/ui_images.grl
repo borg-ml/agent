@@ -1,0 +1,100 @@
+module ui_images;
+use borg_proto;
+use ffi_client;
+use net_tunnel;
+use sha256;
+use ui_window;
+
+use ui_transcript;
+
+fn request(id: &[u8], blob: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::RequestBlobBuilder::init_root(&mut b)?;
+    r.set_transfer_id(&mut b, id)?;
+    r.set_blob_id(&mut b, blob)?;
+    r.set_has_max_len(&mut b, true)?;
+    r.set_max_len(&mut b, ui_transcript::IMAGE_LIMIT)?;
+    b.finish(borg_proto::Kind::RequestBlob.u8().u64())?;
+    b.bytes().copy()
+}
+
+struct Entry { blob: [32]u8, image: ui_window::Image }
+
+// One request at a time. Keep misses in the same small LRU to avoid
+// repeatedly requesting a missing or invalid image on each paint.
+pub struct Cache {
+    entries: Entry[],
+    id: u8[],
+    blob: [32]u8 = [0; 32],
+    data: u8[],
+    total: u64 = 0,
+    deadline: u64 = 0
+}
+
+impl Cache {
+    pub fn new() -> Cache { Cache { entries: [], id: [], data: [], .. } }
+
+    pub fn reset(&mut self) {
+        self.id.clear();
+        self.data.clear();
+        self.total = 0;
+        self.deadline = 0;
+    }
+
+    pub fn fetch(&mut self, client: u64, blob: [32]u8) {
+        if self.id.len() > 0 { return; }
+        id := net_tunnel::uuid_v7();
+        wire := request(&id, blob[..]) ?? return;
+        rc := unsafe { ffi_client::borg_client_enqueue_command(client, borg_proto::Kind::RequestBlob.u8().u32(),
+            CPtr::null(), &wire, net_tunnel::wall_ms()) };
+        if rc != 0 { return; }
+        self.id = id;
+        self.blob = blob;
+        self.deadline = net_tunnel::now_ms() + 15000;
+    }
+
+    pub fn receive<a>(&mut self, part: borg_proto::BlobChunkEvt<a>) -> bool {
+        if self.deadline == 0 || self.id != part.transfer_id() { return false; }
+        n := part.total_len();
+        if n > ui_transcript::IMAGE_LIMIT || (self.total != 0 && self.total != n) || part.offset() != self.data.len() ||
+            part.data().len() == 0 || self.data.len() + part.data().len() > n {
+            self.data.clear();
+        } else {
+            self.total = n;
+            self.data.append(part.data());
+            if self.data.len() < n { return false; }
+        }
+        self.deadline = 0;
+        true
+    }
+
+    pub fn expire(&mut self) -> bool {
+        if self.deadline == 0 || net_tunnel::now_ms() < self.deadline { return false; }
+        self.deadline = 0;
+        self.data.clear();
+        true
+    }
+
+    pub fn prepare(&mut self, w: &ui_window::Window) {
+        if self.id.len() == 0 || self.deadline != 0 { return; }
+        mut image := ui_window::Image::missing();
+        if self.total > 0 && self.total == self.data.len() && sha256::digest(&self.data) == self.blob[..] {
+            image = w.decode(&self.data);
+        }
+        if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
+        self.entries.push(Entry { blob: self.blob, image });
+        self.reset();
+    }
+
+    pub fn find(&mut self, blob: [32]u8) -> ui_window::Image? {
+        for i in self.entries.len() {
+            if self.entries[i].blob == blob {
+                e := self.entries.remove(i);
+                image := e.image;
+                self.entries.push(e);
+                return Some(image);
+            }
+        }
+        None
+    }
+}

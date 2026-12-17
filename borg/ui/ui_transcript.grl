@@ -4,16 +4,32 @@ use borg_artifact;
 use borg_types;
 use ffi_client;
 
+pub const IMAGE_LIMIT: u64 = 4194304;
+
 pub struct Message {
     pub block_id: u64,
     pub user: bool,
     pub language: &static str = "",
     pub text: string,
-    pub streaming: bool
+    pub streaming: bool,
+    pub blob: [32]u8 = [0; 32],
+    // Zero for text, one for caption-only, otherwise reserved image lines.
+    pub image_rows: u64 = 0
 }
 
 // Only conversation and explicitly published sources. Neither tool output nor thinking is a chat message.
 fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
+    if block.has_image_ref() {
+        im := block.image_ref();
+        mut row := Message { block_id: id, user: false, text: im.alt().to_string(), streaming, .. };
+        if im.byte_len() > IMAGE_LIMIT || im.blob_id().len() != 32 {
+            row.image_rows = 1;
+            return Some(row);
+        }
+        for i in 32 { row.blob[i] = im.blob_id()[i]; }
+        row.image_rows = if im.height() == 0 { 12 } else { ((im.height().u64() + 23) / 24).min(12).max(2) };
+        return Some(row);
+    }
     if block.has_markdown() {
         return Some(Message { block_id: id, user: false, text: block.markdown().text().to_string(), streaming, .. });
     }
@@ -22,11 +38,11 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         user := notice.code_bytes() == "user_prompt";
         // Older daemons stored assistant messages as user_notice.
         if notice.code_bytes() == "cell.result.v1" {
-            return Some(Message { block_id: id, user: false, language: "result", text: notice.text().to_string(), streaming });
+            return Some(Message { block_id: id, user: false, language: "result", text: notice.text().to_string(), streaming, .. });
         }
         language := borg_artifact::language(notice.code_bytes());
         if user || language.len() > 0 || notice.code_bytes() == "user_notice" {
-            return Some(Message { block_id: id, user, language, text: notice.text().to_string(), streaming: false });
+            return Some(Message { block_id: id, user, language, text: notice.text().to_string(), streaming: false, .. });
         }
     }
     None
@@ -56,7 +72,7 @@ impl Transcript {
     pub fn get(&self, index: u64) -> Message? {
         if index >= self.rows.len() { return None; }
         m := &self.rows[index];
-        Some(Message { block_id: m.block_id, user: m.user, language: m.language, text: m.text.to_string(), streaming: m.streaming })
+        Some(Message { block_id: m.block_id, user: m.user, language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows })
     }
 
     pub fn clear(&mut self) {
