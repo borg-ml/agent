@@ -21,6 +21,9 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         notice := block.system_notice();
         user := notice.code_bytes() == "user_prompt";
         // Older daemons stored assistant messages as user_notice.
+        if notice.code_bytes() == "cell.result.v1" {
+            return Some(Message { block_id: id, user: false, language: "result", text: notice.text().to_string(), streaming });
+        }
         language := borg_artifact::language(notice.code_bytes());
         if user || language.len() > 0 || notice.code_bytes() == "user_notice" {
             return Some(Message { block_id: id, user, language, text: notice.text().to_string(), streaming: false });
@@ -38,7 +41,8 @@ fn cached(id: u64, bytes: &[u8]) -> Message? {
 pub struct Transcript {
     rows: Message[],
     pub revision: u64 = 0,
-    through: u64 = 0
+    through: u64 = 0,
+    running: u64 = 0
 }
 
 impl Transcript {
@@ -58,6 +62,7 @@ impl Transcript {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.through = 0;
+        self.running = 0;
         self.revision += 1;
     }
 
@@ -75,12 +80,31 @@ impl Transcript {
         self.through = last.val;
         for b in &blocks {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
-            if let Some(row) = cached(b.block_id, &bytes) { self.rows.push(row); }
+            if let Some(row) = cached(b.block_id, &bytes) {
+                self.rows.push(row);
+                m := &self.rows[self.rows.len() - 1];
+                if m.language == "result" { self.running = if m.text.starts_with("Running · ") { m.block_id } else { 0 }; }
+            }
         }
         true
     }
 
     // A commit can finish an earlier block after newer messages have arrived.
+    pub fn latest_cell(&self, block: u64) -> u64? {
+        mut i := if block == 0 { self.len() } else { (self.locate(block) + 1).min(self.len()) };
+        while i > 0 {
+            i -= 1;
+            msg := &self.rows[i];
+            if block != 0 && msg.block_id != block { break; }
+            if borg_artifact::marker(msg.language.bytes()).len() > 0 { return Some(i); }
+        }
+        None
+    }
+
+    pub fn language(&self, i: u64) -> string { self.rows[i].language.text() }
+
+    pub fn running_cell(&self) -> u64 { self.running }
+
     pub fn locate(&self, id: u64) -> u64 {
         mut lo: u64 = 0;
         mut hi := self.rows.len();
@@ -108,8 +132,10 @@ impl Transcript {
         delta := borg_proto::RenderBlockDelta::root(&m);
         if commit || delta.has_block() {
             block := if commit { borg_proto::RenderBlockCommit::root(&m).block() } else { delta.block() };
+            if self.running == id { self.running = 0; }
             if let Some(row) = message(id, block, !commit) {
                 if found { self.rows[at] = row; } else { self.rows.insert(at, row); }
+                if !commit && self.rows[at].language == "result" && self.rows[at].text.starts_with("Running · ") { self.running = id; }
                 self.revision += 1;
             } else {
                 if found { self.rows.remove(at); self.revision += 1; }

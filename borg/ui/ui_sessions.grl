@@ -1,5 +1,6 @@
 module ui_sessions;
 use fs;
+use json;
 use borg_paths;
 use borg_proto;
 use borg_types;
@@ -54,11 +55,44 @@ pub struct Browser {
     pub running: bool = false,
     pub pending: bool = false,
     pub error: string,
+    pub review_cwd: string,
+    pub review_runtime: string,
+    pub review_code: string,
+    review_target: borg_types::Uuid,
+    token: string,
+    expires: u64 = 0,
+    cell: bool = false,
+    accepted: bool = false,
+    total: u64 = 0,
+    reply: u8[],
     turn: u64 = 0,
     know_turn: bool = false,
     command: [16]u8 = [0; 16],
     deadline: u64 = 0,
     pub dirty: bool = true
+}
+
+fn encode_cell(cmd: &[u8], target: borg_types::Uuid, action: &str, payload: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::InvokeExtensionBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd)?;
+    r.set_session_id(&mut b, target.as_slice())?;
+    r.set_extension_id(&mut b, b"borg.user_cell")?;
+    r.set_action(&mut b, action.bytes())?;
+    r.set_payload(&mut b, payload)?;
+    b.finish(borg_proto::Kind::InvokeExtension.u8().u64())?;
+    b.bytes().copy()
+}
+
+fn rejection(e: &ffi_client::BorgClientEvent) -> string {
+    wire := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
+    rejection_text(&wire)
+}
+
+fn rejection_text(wire: &[u8]) -> string {
+    ack := borg_proto::CommandAck::decode(borg_proto::Lane::L0Control.u8().u64(), wire) ?? return "Daemon rejected command".to_string();
+    if ack.message().len() == 0 { return "Daemon rejected command".to_string(); }
+    ack.message().to_string()
 }
 
 fn connection(fd: i32) -> net_tunnel::Conn {
@@ -85,10 +119,13 @@ impl Browser {
             }
         }
         Some(Browser { client: c, conn: connection(-1), buffer: u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
+            review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: u8[],
+            review_cwd: "".to_string(), review_runtime: "".to_string(), review_code: "".to_string(),
             rows: Row[], transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(), .. })
     }
 
     pub fn close(&mut self) {
+        self.cancel_review();
         if self.conn.fd() >= 0 { self.conn.close(); }
         unsafe { ffi_client::borg_client_free(self.client); }
     }
@@ -133,6 +170,10 @@ impl Browser {
                 ffi_client::borg_client_send_prompt(self.client, sid, body.cstr(), CPtr::null(), 0, now, cmd.cptr_mut())
             }
         };
+        self.queued(rc, &cmd, false)
+    }
+
+    fn queued(&mut self, rc: i32, cmd: &[u8], cell: bool) -> bool {
         if rc != 0 {
             // The engine may have inserted the command before a lane refill failed.
             mut count := ffi_client::U32Out { val: 0 };
@@ -143,12 +184,121 @@ impl Browser {
             }
             return self.fail("Could not queue command");
         }
+        self.cancel_review();
+        self.cell = cell;
+        self.accepted = false;
         for i in 16 { self.command[i] = cmd[i]; }
         self.deadline = net_tunnel::now_ms() + 15000;
         self.pending = true;
         self.error = "".to_string();
         self.dirty = true;
         true
+    }
+
+    fn invoke(&mut self, target: borg_types::Uuid, action: &str, payload: &[u8]) -> bool {
+        if self.pending { return false; }
+        if target.is_nil() || !self.active.eq(&target) || !self.online || !self.live || self.conn.failed ||
+            unsafe { ffi_client::borg_client_ready(self.client) } != 1 { return self.fail("Session is not ready"); }
+        cmd := net_tunnel::uuid_v7();
+        data := encode_cell(&cmd, target, action, payload) ?? return self.fail("Cannot encode cell command");
+        rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
+            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+        self.queued(rc, &cmd, true)
+    }
+
+    pub fn review(&mut self, target: borg_types::Uuid, language: &str, source: &str) -> bool {
+        if self.pending { return false; }
+        self.cancel_review();
+        if language != "python" && language != "javascript" && language != "typescript" {
+            return self.fail("Unsupported cell runtime");
+        }
+        if source.bytes().len() > 16384 || source.bytes().trim().len() == 0 || source.bytes().find(b"\0").is_some() {
+            return self.fail("Expected nonempty cell without NUL, up to 16384 bytes");
+        }
+        if !self.invoke(target, &f"review.{language}", source.bytes()) { return false; }
+        self.review_target = target;
+        self.review_runtime = language.to_string();
+        self.review_code = source.to_string();
+        self.expires = net_tunnel::now_ms() + 120000;
+        true
+    }
+
+    pub fn reviewing(&self) -> bool {
+        self.token.len() != 0 && self.review_target.eq(&self.active) && self.online && self.live &&
+            !self.conn.failed && net_tunnel::now_ms() < self.expires
+    }
+
+    pub fn cancel_review(&mut self) {
+        // An in-flight request still needs its ACK to retire the outbox entry.
+        if self.accepted { self.pending = false; }
+        self.token = "".to_string();
+        self.review_target = borg_types::Uuid::nil();
+        self.review_code = "".to_string();
+        self.review_runtime = "".to_string();
+        self.review_cwd = "".to_string();
+        self.total = 0;
+        self.reply.clear();
+        self.dirty = true;
+    }
+
+    // Only an explicit Run after displaying the exact review may consume this token.
+    pub fn run_review(&mut self, target: borg_types::Uuid) -> bool {
+        if self.pending { return false; }
+        if !self.reviewing() || !target.eq(&self.review_target) {
+            self.cancel_review();
+            return self.fail("Review the cell again before running");
+        }
+        token := self.token.replace("".to_string());
+        self.cancel_review();
+        self.invoke(target, "run", token.bytes())
+    }
+
+    pub fn stop_cell(&mut self, target: borg_types::Uuid, block: u64) -> bool {
+        if self.pending { return false; }
+        if block == 0 { return self.fail("No running cell"); }
+        self.invoke(target, "stop", f"{block}".bytes())
+    }
+
+    // ACK and blob use different lanes and can arrive in either order.
+    fn finish_review(&mut self) -> bool {
+        if !self.accepted || self.total == 0 || self.reply.len() != self.total { return true; }
+        doc := json::parse(&self.reply) ?? return false;
+        self.accept_review(&doc)
+    }
+
+    fn accept_review(&mut self, doc: &json::Value) -> bool {
+        ok := doc.get("ok") ?? return false;
+        if !(ok.as_bool() ?? false) { return false; }
+        result := doc.get("result") ?? return false;
+        runtime := (result.get("runtime") ?? return false).as_str() ?? return false;
+        code := (result.get("code") ?? return false).as_str() ?? return false;
+        cwd := (result.get("cwd") ?? return false).as_str() ?? return false;
+        token := (result.get("token") ?? return false).as_str() ?? return false;
+        id := borg_types::Uuid::parse(token) ?? return false;
+        if id.is_nil() || cwd.len() == 0 || cwd.bytes().find(b"\0").is_some() || runtime != self.review_runtime ||
+            code != self.review_code || !self.review_target.eq(&self.active) { return false; }
+        self.review_cwd = cwd.to_string();
+        self.token = token.to_string();
+        self.reply.clear();
+        self.pending = false;
+        self.dirty = true;
+        true
+    }
+
+    fn chunk(&mut self, e: &ffi_client::BorgClientEvent) -> bool {
+        wire := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
+        self.append_chunk(&wire)
+    }
+
+    fn append_chunk(&mut self, wire: &[u8]) -> bool {
+        part := borg_proto::BlobChunkEvt::decode(borg_proto::Lane::L3Bulk.u8().u64(), wire) ?? return false;
+        if part.transfer_id() != self.command[..] { return true; }
+        n := part.total_len();
+        if n > 131072 || (self.total != 0 && self.total != n) || part.offset() != self.reply.len() ||
+            part.data().len() == 0 || self.reply.len() + part.data().len() > n { return false; }
+        self.total = n;
+        self.reply.append(part.data());
+        self.finish_review()
     }
 
     // Even an in-memory outbox replays on Welcome. On uncertain delivery,
@@ -178,6 +328,7 @@ impl Browser {
         if self.pending || !self.online || self.cursor >= self.rows.len() { return true; }
         id := self.rows[self.cursor].id;
         if self.active.eq(&id) { return true; }
+        self.cancel_review();
         now := net_tunnel::wall_ms();
         c := self.client;
         mut state := ffi_client::U32Out { val: 0 };
@@ -265,6 +416,7 @@ impl Browser {
                     self.conn.failed = true; // Never flush a retired generation.
                     if self.conn.fd() >= 0 { self.conn.close(); }
                     if self.pending { return self.uncertain(); }
+                    self.cancel_review();
                     self.know_turn = false;
                     self.running = false;
                     self.online = false;
@@ -277,9 +429,26 @@ impl Browser {
                     self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::CommandAck.u32() && self.pending && e.cmd_id == self.command {
                     if e.ack_status > borg_proto::ACK_STATUS_REJECTED.u32() { return self.uncertain(); }
-                    self.pending = false;
-                    if e.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() { self.fail("Daemon rejected command"); }
+                    if e.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() ||
+                        (self.cell && (self.accepted || e.ack_status != borg_proto::ACK_STATUS_ACCEPTED.u32())) {
+                        self.pending = false;
+                        self.cancel_review();
+                        self.fail(&rejection(&e));
+                    } else if !self.review_target.is_nil() {
+                        self.accepted = true;
+                        if !self.finish_review() {
+                            self.cancel_review();
+                            self.fail("Invalid cell review");
+                        }
+                    } else {
+                        self.pending = false;
+                    }
                     self.dirty = true;
+                } else if e.type == ffi_client::BorgEventType::BlobChunk.u32() && self.pending && !self.review_target.is_nil() {
+                    if !self.chunk(&e) {
+                        self.cancel_review();
+                        self.fail("Invalid cell review");
+                    }
                 } else if e.type == ffi_client::BorgEventType::TurnStateChanged.u32() && e.session_id == self.active.bytes {
                     self.know_turn = true;
                     self.turn = e.turn_id;
@@ -289,6 +458,7 @@ impl Browser {
                     summaries = true;
                 } else if e.type == ffi_client::BorgEventType::SyncState.u32() && e.session_id == self.active.bytes {
                     self.live = e.state == ffi_client::BorgSyncState::Live.u32();
+                    if !self.live { self.cancel_review(); }
                     if self.live && !self.transcript.load(c, &self.active) { return false; }
                     self.dirty = true;
                 } else if self.live && e.session_id == self.active.bytes {
@@ -298,6 +468,10 @@ impl Browser {
                 }
             }
             if self.pending && net_tunnel::now_ms() >= self.deadline { return self.uncertain(); }
+            if self.token.len() != 0 && !self.reviewing() {
+                self.cancel_review();
+                self.fail("Cell review expired");
+            }
             if self.conn.fd() >= 0 {
                 mut n := ffi_client::SizeOut { val: 0 };
                 while ffi_client::borg_client_poll_transmit(c, now, &mut self.buffer, &mut n) == 0 {

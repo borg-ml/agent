@@ -13,7 +13,9 @@ use host;
     pub code: u32,
     pub x: f32,
     pub y: f32,
-    pad: [92]u8
+    down: u8,
+    pub repeat: u8,
+    pad: [90]u8
 }
 
 @c struct TextInput { header: [3]u64, text: CStr }
@@ -75,14 +77,14 @@ extern "C" lib "SDL3" fn SDL_RenderPresent(r: u64) -> u8;
 extern "C" lib "SDL3" fn SDL_WaitEventTimeout(e: &mut Event, ms: i32) -> u8;
 
 struct Label {
-    text: string, px: f64, weight: f64, texture: u64,
+    text: string, code: bool, px: f64, weight: f64, texture: u64,
     w: i64, h: i64, left: i64, top: i64
 }
 
 pub struct Window {
     handle: u64, renderer: u64,
     pub width: i64 = 960, pub height: i64 = 640, pub scale: f64 = 1.0,
-    pub font: u8[], labels: Label[], next: u64 = 0
+    pub font: u8[], pub mono: u8[], labels: Label[], next: u64 = 0
 }
 
 fn face() -> u8[] {
@@ -93,6 +95,14 @@ fn face() -> u8[] {
         if data.len() > 0 { return data; }
     }
     []
+}
+
+fn monospace(font: &[u8]) -> u8[] {
+    for p in ["/usr/share/fonts/TTF/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"] {
+        data := host::read_file(p);
+        if data.len() > 0 { return data; }
+    }
+    font.copy()
 }
 
 impl Window {
@@ -111,7 +121,7 @@ impl Window {
                 return None;
             }
             SDL_SetWindowMinimumSize(w, 360, 320);
-            Some(Window { handle: w, renderer: r, font, labels: [], .. })
+            Some(Window { handle: w, renderer: r, mono: monospace(&font), font, labels: [], .. })
         }
     }
 
@@ -160,12 +170,13 @@ impl Window {
 
     // Cap resident rows even if a session streams indefinitely. Tint at draw
     // time so focus and hover changes do not cause reshaping.
-    fn cached(&mut self, text: &str, style: ui_type::Style) -> u64? {
+    fn cached(&mut self, text: &str, style: ui_type::Style, code: bool) -> u64? {
         for i in self.labels.len() {
             l := &self.labels[i];
-            if l.px == style.px && l.weight == style.weight && l.text == text { return Some(i); }
+            if l.code == code && l.px == style.px && l.weight == style.weight && l.text == text { return Some(i); }
         }
-        run := ui_type::raster_with_boxes(&self.font, text.bytes(), style) ?? return None;
+        run := if code { ui_type::raster_with_boxes(&self.mono, text.bytes(), style) ?? return None }
+            else { ui_type::raster_with_boxes(&self.font, text.bytes(), style) ?? return None };
         if run.rgba.len() > 1048576 { return None; }
         unsafe {
             tex := SDL_CreateTexture(self.renderer, 0x16762004, 0, run.w.i32(), run.h.i32());
@@ -174,7 +185,7 @@ impl Window {
                 SDL_DestroyTexture(tex);
                 return None;
             }
-            label := Label { text: text.text(), px: style.px, weight: style.weight, texture: tex,
+            label := Label { code, text: text.text(), px: style.px, weight: style.weight, texture: tex,
                 w: run.w, h: run.h, left: run.left, top: run.top };
             if self.labels.len() < 128 {
                 self.labels.push(label);
@@ -189,20 +200,29 @@ impl Window {
     }
 
     pub fn label(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64) {
-        if width <= 0 || text.len() == 0 { return; }
+        self.draw(x, baseline, width, text, rgb, size, weight, false);
+    }
+
+    pub fn code(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32) -> bool {
+        self.draw(x, baseline, width, text, rgb, 14.0, 400.0, true)
+    }
+
+    fn draw(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64, code: bool) -> bool {
+        if text.len() == 0 { return true; }
+        if width <= 0 { return false; }
         s := self.scale;
         style := ui_type::Style { px: s * size, weight, tabular: false };
-        i := self.cached(text, style) ?? return;
+        i := self.cached(text, style, code) ?? return false;
         l := &self.labels[i];
         left := (x.f64() * s).round() + l.left.f64();
         top := (baseline.f64() * s).round() - l.top.f64();
         w := l.w.f64().min(((x + width).f64() * s).round() - left);
-        if w <= 0.0 { return; }
+        if w <= 0.0 { return false; }
         mut src := Box { x: 0.0, y: 0.0, w: w.f32(), h: l.h.f32() };
         mut dst := Box { x: (left / s).f32(), y: (top / s).f32(), w: (w / s).f32(), h: (l.h.f64() / s).f32() };
         unsafe {
             SDL_SetTextureColorMod(l.texture, (rgb >> 16).wrap_u8(), (rgb >> 8).wrap_u8(), rgb.wrap_u8());
-            SDL_RenderTexture(self.renderer, l.texture, &mut src, &mut dst);
+            SDL_RenderTexture(self.renderer, l.texture, &mut src, &mut dst) != 0
         }
     }
 

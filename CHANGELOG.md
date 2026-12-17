@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- The optional graphical client can now edit, review, run and stop local Python and Bun cells without replacing the chat draft.
+
 - In a local terminal session, `/cell` edits the latest published code. Enter reviews, F5 runs once and `/cell stop` cancels.
 
 - The local daemon now supports reviewed Python and Bun cells in separate per-session workers. Output and results are shared with the session. A Run confirmation is single-use and cannot be replayed on reconnect.

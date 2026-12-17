@@ -6,6 +6,8 @@ use ui_rows;
 use ui_reading;
 use ui_sessions;
 use ui_composer;
+use ui_review;
+use borg_types;
 
 const TEXT: u32 = 0xe4e9ef;
 const MUTED: u32 = 0x97a5b5;
@@ -54,6 +56,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     mut reading := false;
     mut drafts := ui_composer::Composer[];
     mut draft: u64 = 0;
+    mut editing := false;
+    mut cell := ui_composer::new(borg_types::Uuid::nil());
+    mut review := ui_review::new();
     mut reader := ui_reading::new();
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     loop {
@@ -63,6 +68,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 width := w.width;
                 height := w.height;
                 w.fill(rect(0, 0, width + 1, height + 1), BG);
+                if app.reviewing() {
+                    review.paint(w, app);
+                    w.present();
+                    app.dirty = false;
+                    continue;
+                }
                 w.label(24, 32, 84, "‹  Sessions", ACCENT, 14.0, 500.0);
                 if app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id) {
                     w.label(122, 33, width - 218, &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
@@ -70,7 +81,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
                 w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
                 w.fill(rect(0, 49, width, 1), EDGE);
-                bottom := drafts[draft].paint(w, app);
+                bottom := if editing { cell.paint(w, app) } else { drafts[draft].paint(w, app) };
                 reader.paint(w, &app.transcript, bottom);
                 if app.live && app.transcript.len() == 0 { w.label(24, 88, width - 48, "No messages yet", MUTED, 15.0, 400.0); }
                 w.present();
@@ -88,6 +99,39 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             app.dirty = true;
         }
         if reading {
+            if editing && app.reviewing() {
+                if e.kind == 0x300 && e.repeat == 0 {
+                    if e.code == 41 { app.cancel_review(); }
+                    if e.code == 74 || e.code == 78 { review.page(e.code == 74); }
+                    if e.code == 62 && review.shown && (e.y.to_bits() & 0xfc3) == 0 {
+                        if app.run_review(app.active) {
+                            editing = false;
+                            reader = ui_reading::new();
+                        }
+                    }
+                    app.dirty = true;
+                }
+                continue;
+            }
+            if editing {
+                if e.kind == 0x300 && e.code == 41 {
+                    if app.pending { app.cancel_review(); }
+                    else if cell.composing() { cell.cancel(); }
+                    else { editing = false; }
+                } else if !app.pending {
+                    review = ui_review::new();
+                    if e.kind == 0x303 || e.kind == 0x302 {
+                        kind := e.kind;
+                        cell.input(kind, &ui_window::input(e));
+                    } else if e.kind == 0x300 {
+                        cell.key(app, e.code, e.y.to_bits());
+                    } else if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                        cell.click(app, e.x.i64(), e.y.i64(), w.scale);
+                    }
+                }
+                app.dirty = true;
+                continue;
+            }
             if e.kind == 0x303 || e.kind == 0x302 {
                 if !app.pending {
                     kind := e.kind;
@@ -106,6 +150,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 if e.code == 41 && !app.pending {
                     if drafts[draft].composing() { drafts[draft].cancel(); } else { reading = false; }
                 }
+                if e.code == 62 && e.repeat == 0 && !drafts[draft].composing() {
+                    editing = cell.edit(app, 0);
+                }
                 drafts[draft].key(app, e.code, e.y.to_bits());
                 if e.code == 82 || e.code == 75 { reader.step = if e.code == 82 { -1 } else { -8 }; }
                 if e.code == 81 || e.code == 78 { reader.step = if e.code == 81 { 1 } else { 8 }; }
@@ -113,7 +160,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 app.dirty = true;
             }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
-                if e.x < 112.0 && e.y < 50.0 && !app.pending { reading = false; }
+                block := reader.heading(e.x.i64(), e.y.i64(), w.width);
+                if block != 0 && !drafts[draft].composing() { editing = cell.edit(app, block); }
+                else if e.x < 112.0 && e.y < 50.0 && !app.pending { reading = false; }
                 else { drafts[draft].click(app, e.x.i64(), e.y.i64(), w.scale); }
                 app.dirty = true;
             }

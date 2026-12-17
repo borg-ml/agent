@@ -5,7 +5,7 @@ use ui_transcript;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
-struct Row { block: u64, start: u64, text: string, heading: bool, user: bool }
+struct Row { block: u64, start: u64, text: string, heading: bool, user: bool, code: bool }
 
 pub struct Reader {
     rows: Row[],
@@ -36,21 +36,23 @@ fn end_at(b: &[u8], first: u64) -> u64 {
 
 fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, width: i64) {
     b := msg.text.bytes();
-    style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
+    code := msg.language.len() != 0;
+    style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
     role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
-    title := if msg.language.len() > 0 { f"{msg.language}   ·   Source only" } else { role.text() };
-    rows.push(Row { block: msg.block_id, start: 0, text: title, heading: true, user: msg.user });
+    title := if msg.language == "result" { "Cell output".text() } else if msg.language == "html" { "HTML   ·   Source".text() } else if code { f"{msg.language}   ·   Edit cell" } else { role.text() };
+    rows.push(Row { code, block: msg.block_id, start: 0, text: title, heading: true, user: msg.user });
     mut first: u64 = 0;
     while first < b.len() {
         end := end_at(b, first);
-        lines := ui_type::layout(&w.font, b[first..end], style, width.f64() * w.scale);
+        lines := if code { ui_type::layout(&w.mono, b[first..end], style, width.f64() * w.scale) }
+            else { ui_type::layout(&w.font, b[first..end], style, width.f64() * w.scale) };
         if lines.len() == 0 {
-            rows.push(Row { block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user });
+            rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user });
         }
         for l in &lines {
             start := first + l.start;
             if start == end && end < b.len() { continue; }
-            rows.push(Row { block: msg.block_id, start: start + 1, text: b[start..(first + l.end)].text(), heading: false, user: msg.user });
+            rows.push(Row { code, block: msg.block_id, start: start + 1, text: b[start..(first + l.end)].text(), heading: false, user: msg.user });
         }
         first = end;
     }
@@ -103,6 +105,14 @@ impl Reader {
         }
     }
 
+    pub fn heading(&self, x: i64, y: i64, width: i64) -> u64 {
+        left := (width - self.width) / 2;
+        if y < 64 || x < left || x >= left + self.width { return 0; }
+        i := ((y - 64) / 24).u64();
+        if i < self.rows.len() && self.rows[i].heading && self.rows[i].code { return self.rows[i].block; }
+        0
+    }
+
     pub fn paint(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, bottom: i64) {
         width := (w.width - 48).min(780);
         left := (w.width - width) / 2;
@@ -115,6 +125,8 @@ impl Reader {
             y := 81 + i.i64() * 24;
             if row.heading {
                 w.label(left, y, width, &row.text, if row.user { 0x97a5b5 } else { 0x76dfc2 }, 13.0, 600.0);
+            } else if row.code {
+                w.code(left, y, width, &row.text, 0xd9dfeb);
             } else {
                 w.label(left, y, width, &row.text, 0xe4e9ef, 15.0, 400.0);
             }
