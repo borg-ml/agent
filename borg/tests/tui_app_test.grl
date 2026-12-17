@@ -2873,6 +2873,28 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     frame(&mut app, 1600);
     check(st, "trailing delta after TURN_COMPLETED does not re-arm running", !app.turn_active() && !app.model.turn_active && row(&app, sy).find("ready").is_some());
 
+    // A background cell may open and finish a nested tool after the turn has ended.
+    for status in u16[borg_proto::TOOL_STATUS_RUNNING, borg_proto::TOOL_STATUS_SUCCEEDED] {
+        mut b := borg_proto::Builder::new();
+        r := borg_proto::RenderBlockDeltaBuilder::init_root(&mut b) ?? panic("init");
+        r.set_session_id(&mut b, &sid()) ?? panic("sid");
+        r.set_block_id(&mut b, 803) ?? panic("bid");
+        r.set_op(&mut b, borg_proto::DeltaOp(borg_proto::DELTA_OP_REPLACE)) ?? panic("op");
+        slot := r.init_block(&mut b) ?? panic("slot");
+        tc := slot.init_tool_call_card(&mut b) ?? panic("tc");
+        tc.set_call_id(&mut b, "nested") ?? panic("cid");
+        tc.set_tool_name(&mut b, "get_plan") ?? panic("name");
+        tc.set_summary(&mut b, "get plan") ?? panic("sum");
+        tc.set_status(&mut b, borg_proto::ToolStatus(status)) ?? panic("status");
+        b.finish(borg_proto::Kind::RenderBlockDelta.u8().u64()) ?? panic("finish");
+        mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockDelta.u32());
+        ev.session_id = sid();
+        ev.capnp = b.bytes().copy();
+        app.ingest(&ev);
+        nested := app.model.find_block(803) ?? panic("missing nested tool");
+        check(st, "a nested tool updates its card without restarting the completed turn", (app.model.items[nested].status == status) && !app.turn_active() && !app.model.turn_active);
+    }
+
     // 2. Backgrounded tool output while TURN_IDLE does NOT promote turn_active.
     mut bg := scenario(100, 30);
     bg.session_id = sid();

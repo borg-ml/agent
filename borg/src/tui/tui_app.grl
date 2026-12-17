@@ -9792,9 +9792,7 @@ impl AppController {
                 if (ctid != 0) && (self.turn_id != 0) && (ctid > self.turn_id) && (rb.which() != borg_proto::RENDER_BLOCK_WHICH_MARKDOWN) {
                     adopt_running = true;
                 } else if let Some(idx) = self.model.find_block(cbid) {
-                    if AppController::is_foreground_running_tool(&self.model.items[idx]) {
-                        adopt_running = true;
-                    }
+                    adopt_running = self.can_adopt_live_activity() && AppController::is_foreground_running_tool(&self.model.items[idx]);
                 }
             }
         }
@@ -9994,7 +9992,8 @@ impl AppController {
                             self.state.set_streaming(true);
                         } else if self.model.items[i].is_running() {
                             fg_running := AppController::is_foreground_running_tool(&self.model.items[i]);
-                            if fg_running && !self.turn_active() {
+                            // A background cell can open a nested tool even after the turn ended.
+                            if active && fg_running && !self.turn_active() {
                                 self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
                             }
                             self.state.set_streaming(true);
