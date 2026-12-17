@@ -856,7 +856,7 @@ impl BorgConfig {
             capabilities: Capabilities::defaults(),
             prompt_append: "".to_string(),
             updates: UpdateConfig { auto_install: true, check_interval_hours: 24 },
-            compaction: CompactionConfig { background: true, background_threshold_percent: 65, after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
+            compaction: CompactionConfig { background: true, background_threshold_percent: 90, after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
             warming: .Idle,
             allow_project_mcp: false,
             models: ModelsConfig { fallback: [], chains: [], usage_limit_auto_resume: true },

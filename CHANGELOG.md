@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Background compaction now starts preparing a checkpoint at 90% rather than 65% of the usable context budget. Output reserves, the point where history is replaced, and explicit `background_threshold_percent` settings are unchanged.
+
 - Background shell notifications now distinguish a timeout or terminating signal from a normal exit instead of reporting `exit -1`.
 
 - **Grail 0.9.0 toolchain:** bumped `borg/.grail-toolchain` from `2841a85d7` to `9db606e17` (Grail 0.9.0) and bound the `get_message_status` results in `rt_context_subagents_test.grl` before calling `.wake`/`.to.eq` (0.9 rejects field access through a method-call temporary in that expression).

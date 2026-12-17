@@ -58,9 +58,9 @@ server-side retention.
 - **One request shape per turn.** Every request a native turn sends, compaction
   included, is built from one template: system prompt, tools, cache key, session
   identity and turn routing. Background compaction (on by default via
-  `[compaction] background = true` at `background_threshold_percent = 65`) prepares
+  `[compaction] background = true` at `background_threshold_percent = 90`) prepares
   the checkpoint asynchronously against that same cached prefix once an active
-  turn reaches 65% of its compaction limit, swaps it in instantaneously when
+  turn reaches 90% of its compaction limit, swaps it in instantaneously when
   compaction is due or `/compact` runs while keeping post-cut messages verbatim,
   and promotes an in-flight prepare rather than starting a second pass. Compaction
   falls back to the bounded text fold only after a length refusal, when the history
