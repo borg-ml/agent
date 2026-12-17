@@ -2248,6 +2248,10 @@ fn export_flow(st: &mut Stats) {
 }
 
 fn cli(st: &mut Stats) {
+    pick := tui_app::parse_cli(&args(&["--peer", "0123456789abcdef0123456789abcdef", "resume", "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b"]));
+    check(st, "resume keeps host and session paired", (pick.peer == "0123456789abcdef0123456789abcdef") && (pick.session == "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b"));
+    check(st, "peer command cannot stop local borgd", tui_app::parse_cli(&args(&["--peer", "0123456789abcdef0123456789abcdef", "down"])).command == .Error);
+    check(st, "peer cannot reuse local cache", tui_app::parse_cli(&args(&["--peer", "0123456789abcdef0123456789abcdef", "--db", "client.db"])).command == .Error);
     c0 := tui_app::parse_cli(&args(&[]));
     check(st, "bare borg opens the TUI", (c0.command == .Tui) && (c0.prompt.len() == 0));
     c1 := tui_app::parse_cli(&args(&["fix", "the", "build"]));

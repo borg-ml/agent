@@ -2,6 +2,7 @@ module tui_app;
 use process;
 use fs;
 use borg_paths;
+use rt_peers;
 use json;
 use tui_term;
 use tui_state;
@@ -2156,6 +2157,9 @@ pub struct AppController {
     pub clipboard: u8[],
     pub tmux: bool,
     pub quit: bool,
+    pub next_host: u8[],
+    peer_id: u8[],
+    pub hosts: rt_peers::HostLabel[],
     pub redraws: u64,
     pub last_ctrl_c_ms: u64,
     notice_until_ms: u64,
@@ -2308,6 +2312,9 @@ impl AppController {
             clipboard: u8[],
             tmux: false,
             quit: false,
+            next_host: u8[],
+            peer_id: u8[],
+            hosts: rt_peers::HostLabel[],
             redraws: 0,
             last_ctrl_c_ms: 0,
             notice_until_ms: 0,
@@ -2880,6 +2887,7 @@ impl AppController {
         }
         self.save_draft_now();
         self.reset_composer_for_switch();
+        self.pending_resume_latest = false;
         self.session_id = session.copy();
         self.root_session_id = session.copy();
         self.director_session_id = session.copy();
@@ -4508,16 +4516,29 @@ impl AppController {
     pub fn open_resume_picker(&mut self) {
         // Request only top-level sessions so subagents are never shown and payload stays small.
         self.request_top_level_sessions();
-        self.show_picker(tui_chrome::PickerState::new(.Resume, "Resume session", self.resume_options()));
+        title := if self.peer_id.len() == 0 { "Resume session".bytes().copy() } else {
+            label := self.model.peer_label.to_text_lossy();
+            f"Resume on {label}".bytes().copy()
+        };
+        self.show_picker(tui_chrome::PickerState::new(.Resume, &title, self.resume_options()));
     }
 
     // Resume rows, most recent first: the current directory's sessions, then the rest (OG
     // sections). The focused session is left out.
     fn resume_options(&self) -> tui_chrome::PickerOption[] {
+        mut opts := tui_chrome::PickerOption[];
+        for host in &self.hosts {
+            if host.id.bytes() == self.peer_id { continue; }
+            label := if host.name.len() == 0 { host.id.bytes().text() } else { host.name.bytes().text() };
+            mut row := tui_chrome::PickerOption::new(f"host:{host.id}".bytes(), f"Connect to {label}".bytes(), host.id.bytes());
+            row.category = "Other computers".bytes().copy();
+            row.preview = f"Browse sessions on **{label}**. Prompts and tools run on that computer. Switching computers leaves running sessions in place.".bytes().copy();
+            opts.push(row);
+        }
         // While connected and waiting for borgd's first authoritative top-level sessions.list,
         // hold off on showing unverified legacy client.db rows (which may include historical subagents).
         if self.connected() && !self.sessions_synced && (self.client != 0) {
-            return tui_chrome::PickerOption[];
+            return opts;
         }
         now := self.wall_ms();
         mut order := u64[];
@@ -4541,7 +4562,6 @@ impl AppController {
             }
             order.insert(at, i);
         }
-        mut opts := tui_chrome::PickerOption[];
         for i in order {
             s := &self.model.sessions[i];
             title := if s.title.len() != 0 { s.title.copy() } else if s.prompt.len() != 0 { s.prompt.copy() } else { "untitled".bytes().copy() };
@@ -5104,6 +5124,15 @@ impl AppController {
                 self.run_slash(&id);
             }
         } else if kind == .Resume {
+            if id.starts_with("host:") {
+                if (self.pending_create.len() != 0) || (self.pending_uploads.len() != 0) || (self.outbox.len() != 0) {
+                    self.notice("Finish sending before switching computers", true);
+                    return;
+                }
+                self.next_host = id[5..].copy();
+                self.quit = true;
+                return;
+            }
             match parse_uuid(&id) {
                 Some(sid) => { self.resume_session_id(&sid); },
                 None => {}
@@ -7102,7 +7131,7 @@ impl AppController {
         if self.local_daemon && (self.client_version.len() != 0) {
             self.call_rpc("daemon.status", "{}");
         }
-        if self.pending_resume_latest {
+        if self.pending_resume_latest || ((self.model.picker_kind() ?? tui_chrome::PickerKind::Model) == .Resume) {
             self.request_top_level_sessions();
         }
         (tag, _) := tui_widgets::top_overlay(&self.state);
@@ -9656,7 +9685,7 @@ impl AppController {
                 self.notice("Not sent — draft kept. Press Enter once connected.", true);
             }
             self.fail_rpcs("connection to borgd lost");
-            if !self.model.connecting && self.pending_resume_latest {
+            if !self.model.connecting && self.pending_resume_latest && (self.peer_id.len() == 0) {
                 self.pending_resume_latest = false;
                 self.resume_latest_top_level();
             }
@@ -11019,6 +11048,7 @@ pub struct Cli {
     pub command: CliCommand,
     pub session: u8[],
     pub resume_latest: bool,
+    pub peer: u8[],
     pub connect: u8[],
     pub ca_file: u8[],
     pub pair_uri: u8[],
@@ -11076,14 +11106,14 @@ pub fn format_uuid(id: &[u8]) -> u8[] {
 }
 
 fn cli_error(msg: &[u8]) -> Cli {
-    mut c := Cli { command: .Error, session: u8[], resume_latest: false, connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
+    mut c := Cli { command: .Error, session: u8[], resume_latest: false, peer: u8[], connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
     c.command = .Error;
     c
 }
 
 // Parses `borg` arguments (without argv[0]).
 pub fn parse_cli(args: &u8[][]) -> Cli {
-    mut c := Cli { command: .Tui, session: u8[], resume_latest: false, connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
+    mut c := Cli { command: .Tui, session: u8[], resume_latest: false, peer: u8[], connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
     mut words := u8[][];
     mut i: u64 = 0;
     while i < args.len() {
@@ -11110,6 +11140,7 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
             for k in (i + 1)..args.len() {
                 c.rest.push(args[k].copy());
             }
+            if c.peer.len() != 0 { return cli_error("--peer only supports interactive sessions"); }
             return c;
         }
         if (words.len() == 0) && (c.command == .Tui) && (a == "resume") && (c.session.len() == 0) && !c.resume_latest {
@@ -11178,7 +11209,7 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                 i += 1;
                 continue;
             }
-            takes := (name == "--session") || (name == "--connect") || (name == "--ca") || (name == "--pair") || (name == "--db") || (name == "--decode");
+            takes := (name == "--peer") || (name == "--session") || (name == "--connect") || (name == "--ca") || (name == "--pair") || (name == "--db") || (name == "--decode");
             if !takes {
                 mut msg := "unknown option ".bytes().copy();
                 msg.append(&name);
@@ -11204,6 +11235,9 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                     return cli_error(&msg);
                 }
                 c.session = value;
+            } else if name == "--peer" {
+                if (value.len() != 32) || net_tunnel::unhex(&value).is_none() { return cli_error("--peer needs a 32-digit host ID (borg remote peers)"); }
+                c.peer = value;
             } else if name == "--connect" {
                 c.connect = value;
             } else if name == "--ca" {
@@ -11234,6 +11268,9 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
             return cli_error(&msg);
         }
         c.prompt = words.join(" ");
+    }
+    if (c.peer.len() != 0) && ((c.command != .Tui) || (c.connect.len() != 0) || (c.pair_uri.len() != 0) || (c.db.len() != 0) || (c.prompt.len() != 0)) {
+        return cli_error("--peer opens a paired host; use --session UUID or pick a session interactively");
     }
     c
 }
@@ -11328,6 +11365,7 @@ pub enum TransportKind: u8 {
 }
 
 pub struct ConnectTarget {
+    pub tailscale: bool,
     pub kind: TransportKind,
     pub tls: bool,
     pub socket_path: u8[],
@@ -11339,6 +11377,7 @@ pub struct ConnectTarget {
 
 pub fn local_target(sock: &[u8]) -> ConnectTarget {
     ConnectTarget {
+        tailscale: false,
         kind: .Local,
         tls: false,
         socket_path: sock.copy(),
@@ -11503,6 +11542,7 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
         }
     }
     Some(ConnectTarget {
+        tailscale: false,
         kind,
         tls,
         socket_path: u8[],
@@ -11516,10 +11556,14 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
 // ---- the tty loop ----
 
 pub struct RunOptions {
+    pub hosts: rt_peers::HostLabel[],
+    pub peer_id: u8[],
+    pub peer_label: u8[],
+    pub cache_path: u8[],
     pub client: u64,
     pub session_id: u8[],
     pub resume_latest: bool,
-    pub target: ConnectTarget,
+    pub targets: ConnectTarget[],
     pub ca_file: u8[],
     pub prompt: u8[],
     pub cwd: u8[],
@@ -11621,7 +11665,8 @@ fn dummy_conn() -> net_tunnel::Conn {
 // direct TLS 1.3 (`tls://`/`tcp://`), or the thin relay (`wss://`/`ws://`).
 struct Link {
     client: u64,
-    target: ConnectTarget,
+    targets: ConnectTarget[],
+    ca_file: u8[],
     tls_ctx: u64,
     tls_error: u8[],
     has_conn: bool,
@@ -11634,7 +11679,25 @@ struct Link {
 }
 
 impl Link {
-    fn new(client: u64, target: ConnectTarget, ca_file: &[u8]) -> Link {
+    fn new(client: u64, targets: ConnectTarget[], ca_file: &[u8]) -> Link {
+        (ctx, tls_err) := Link::tls_context(&targets[0], ca_file);
+        Link {
+            client,
+            targets,
+            ca_file: ca_file.copy(),
+            tls_ctx: ctx,
+            tls_error: tls_err,
+            has_conn: false,
+            conn: dummy_conn(),
+            ws_upgrading: false,
+            ws_upgrader: net_tunnel::WsUpgrader::new(u8[]),
+            ws_dec: net_http::WsDecoder::client(),
+            transport_up: false,
+            gen: 0
+        }
+    }
+
+    fn tls_context(target: &ConnectTarget, ca_file: &[u8]) -> (u64, u8[]) {
         mut ctx: u64 = 0;
         mut tls_err := u8[];
         if target.tls && (target.kind != .Local) {
@@ -11649,23 +11712,12 @@ impl Link {
                 }
             }
         }
-        Link {
-            client,
-            target,
-            tls_ctx: ctx,
-            tls_error: tls_err,
-            has_conn: false,
-            conn: dummy_conn(),
-            ws_upgrading: false,
-            ws_upgrader: net_tunnel::WsUpgrader::new(u8[]),
-            ws_dec: net_http::WsDecoder::client(),
-            transport_up: false,
-            gen: 0
-        }
+        (ctx, tls_err)
     }
 
-    fn route_id(&self) -> u32 {
-        match self.target.kind {
+    fn route_id(target: &ConnectTarget) -> u32 {
+        if target.tailscale { return ffi_client::BorgRoute::Tailscale.u32(); }
+        match target.kind {
             .Local => ffi_client::BorgRoute::LocalIpc.u32(),
             .Direct => ffi_client::BorgRoute::DirectLan.u32(),
             .Relay => ffi_client::BorgRoute::ThinRelay.u32()
@@ -11774,7 +11826,7 @@ impl Link {
                 if rc != ffi_client::BORG_CLIENT_OK {
                     break;
                 }
-                if self.target.kind != .Relay {
+                if self.targets[0].kind != .Relay {
                     self.conn.send(buf[0..n.val]);
                 } else {
                     self.conn.send(&net_tunnel::ws_message(true, .Binary, buf[0..n.val]));
@@ -11803,12 +11855,12 @@ impl Link {
     }
 
     fn dial_remote_stream(&mut self) -> net_tunnel::TlsStream? {
-        tcp := net_tunnel::TcpStream::open(&self.target.addr) ?? return None;
-        if self.target.tls {
+        tcp := net_tunnel::TcpStream::open(&self.targets[0].addr) ?? return None;
+        if self.targets[0].tls {
             if self.tls_ctx == 0 {
                 return None;
             }
-            return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.target.sni) {
+            return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.targets[0].sni) {
                 s: net_tunnel::TlsStream => Some(s),
                 e: net_tunnel::NetError => {
                     None
@@ -11820,13 +11872,27 @@ impl Link {
 
     fn dial(&mut self, gen: u64, route: u32, now: u64) {
         self.close();
+        // The engine owns retry order and generation fencing. Never reuse a direct
+        // TLS context for a relay: the latter must verify its outer certificate.
+        if route != Link::route_id(&self.targets[0]) {
+            for i in 1..self.targets.len() {
+                if Link::route_id(&self.targets[i]) == route {
+                    self.destroy();
+                    self.targets.swap(0, i);
+                    (ctx, err) := Link::tls_context(&self.targets[0], &self.ca_file);
+                    self.tls_ctx = ctx;
+                    self.tls_error = err;
+                    break;
+                }
+            }
+        }
         self.gen = gen;
-        if route != self.route_id() {
+        if route != Link::route_id(&self.targets[0]) {
             self.fail(now);
             return;
         }
-        if self.target.kind == .Local {
-            (fd, _) := dial_local(&self.target.socket_path);
+        if self.targets[0].kind == .Local {
+            (fd, _) := dial_local(&self.targets[0].socket_path);
             if fd < 0 {
                 self.fail(now);
                 return;
@@ -11844,7 +11910,7 @@ impl Link {
             self.fail(now);
             return;
         };
-        if self.target.kind == .Direct {
+        if self.targets[0].kind == .Direct {
             self.conn = net_tunnel::Conn::pending(stream);
             self.has_conn = true;
             self.ws_upgrading = false;
@@ -11888,7 +11954,7 @@ impl Link {
                 return;
             }
         };
-        ws_req := net_tunnel::ws_upgrade_request(&self.target.authority, &self.target.ws_path, &key, &extra);
+        ws_req := net_tunnel::ws_upgrade_request(&self.targets[0].authority, &self.targets[0].ws_path, &key, &extra);
         req := match ws_req {
             r: u8[] => r,
             e: net_tunnel::NetError => {
@@ -11974,7 +12040,7 @@ impl Link {
             return;
         }
         self.conn.pump();
-        if self.target.kind != .Relay {
+        if self.targets[0].kind != .Relay {
             if !self.transport_up && self.conn.established() {
                 self.transport_up = true;
                 unsafe {
@@ -12136,6 +12202,13 @@ fn launch_editor(path: &[u8]) -> u8[] {
     }
 }
 
+fn resume_note(app: &AppController, sid: &[u8]) -> string {
+    session := format_uuid(sid).to_text_lossy();
+    host := app.peer_id.to_text_lossy();
+    prefix := if host.len() == 0 { "borg".to_string() } else { f"borg --peer {host}" };
+    f"\nCopy and paste the line below to resume:\n{prefix} resume {session}"
+}
+
 fn sync_tty_exit_cleanup(exit_seq: &[u8], app: &AppController, last_sid: &mut u8[], armed: &mut bool) {
     cur := if app.root_session_id.len() == 16 { app.root_session_id.copy() } else { app.session_id.copy() };
     if armed.* && (cur[..] == last_sid[..]) {
@@ -12146,8 +12219,8 @@ fn sync_tty_exit_cleanup(exit_seq: &[u8], app: &AppController, last_sid: &mut u8
     last_sid.append(&cur);
     mut note := u8[];
     if cur.len() == 16 {
-        sid_s := format_uuid(&cur).to_text_lossy();
-        note = f"\nCopy and paste the line below to resume:\nborg resume {sid_s}\n".bytes().copy();
+        note = resume_note(app, &cur).bytes().copy();
+        note.push(10);
     }
     unsafe {
         ffi_sys::borg_tty_set_exit_cleanup(exit_seq, &note);
@@ -12166,7 +12239,7 @@ fn min_timeout(a: i32, b: i32) -> i32 {
 
 // Runs the TUI on the controlling tty until /quit, Ctrl+D or a double Ctrl+C. Returns the exit
 // code. While idle the loop blocks in poll(2) with no timeout and draws nothing.
-pub fn run(opts: RunOptions) -> i32 {
+pub fn run(opts: RunOptions, next_host: &mut u8[]) -> i32 {
     net_tunnel::ignore_sigpipe();
     mut handle := ffi_sys::PtrOut { val: 0 };
     rc := unsafe { ffi_sys::borg_tty_enter_raw(ffi_sys::BORG_FD_INVALID, &mut handle) };
@@ -12186,6 +12259,9 @@ pub fn run(opts: RunOptions) -> i32 {
     app.img_proto = detect_image_protocol_with_env(&req_proto, &env_or("TERM"), &env_or("TERM_PROGRAM"), &env_or("GHOSTTY_RESOURCES_DIR"), &env_or("KITTY_WINDOW_ID"), &env_or("WEZTERM_PANE"));
     app.img_probe_pending = (req_proto.len() == 0) && (app.img_proto == .Halfblock);
     app.tmux = env_or("TMUX").len() != 0;
+    app.hosts = opts.hosts;
+    app.peer_id = opts.peer_id;
+    app.model.peer_label = opts.peer_label;
     app.model.cwd = opts.cwd.copy();
     app.model.home = borg_paths::home();
     app.model.header.workspace = basename(&opts.cwd).copy();
@@ -12193,24 +12269,23 @@ pub fn run(opts: RunOptions) -> i32 {
     app.model.connecting = opts.client != 0;
     app.model.splash_seed = net_tunnel::wall_ms();
     app.client = opts.client;
-    app.local_daemon = opts.target.kind == .Local;
+    app.local_daemon = opts.targets[0].kind == .Local;
     app.client_version = opts.client_version.copy();
-    app.first_run = opts.prompt.len() == 0;
+    app.first_run = (opts.prompt.len() == 0) && (app.hosts.len() == 0) && (app.peer_id.len() == 0);
     app.browser = (env_or("DISPLAY").len() != 0) || (env_or("WAYLAND_DISPLAY").len() != 0);
     app.system_clipboard = true;
-    app.git_enabled = true;
+    app.git_enabled = app.local_daemon;
     // Drafts live beside the client cache: `<data dir>/drafts/`.
-    db := default_db();
-    match fs::path(&db).parent() {
+    match fs::path(&opts.cache_path).parent() {
         Some(p) => {
             app.draft_dir = fs::join(&p.to_bytes(), "drafts").to_bytes();
-            if (opts.target.kind == .Local) && (opts.target.socket_path == borgd_socket()) {
+            if (opts.targets[0].kind == .Local) && (opts.targets[0].socket_path == borgd_socket()) {
                 app.local_catalog_path = fs::join(&p.to_bytes(), "borgd/model_catalog_cache.json").to_bytes();
             }
         },
         None => {}
     }
-    mut link := Link::new(opts.client, opts.target, &opts.ca_file);
+    mut link := Link::new(opts.client, opts.targets, &opts.ca_file);
     app.now_ms = mono_ms();
     if opts.offline_reason.len() != 0 {
         app.notice(&opts.offline_reason, true);
@@ -12222,7 +12297,7 @@ pub fn run(opts: RunOptions) -> i32 {
         if opts.session_id.len() == 16 {
             app.switch_session(&opts.session_id);
         } else if opts.resume_latest {
-            if opts.offline_reason.len() == 0 {
+            if (opts.offline_reason.len() == 0) || (app.peer_id.len() != 0) {
                 // Wait for borgd's top-level sessions.list so `borg resume` never resumes a subagent.
                 app.pending_resume_latest = true;
             } else {
@@ -12230,7 +12305,9 @@ pub fn run(opts: RunOptions) -> i32 {
             }
         }
         unsafe {
-            ffi_client::borg_client_set_route(opts.client, link.route_id(), 1);
+            for alt in &link.targets {
+                ffi_client::borg_client_set_route(opts.client, Link::route_id(alt), 1);
+            }
             if !opts.wait_local { ffi_client::borg_client_start(opts.client, net_tunnel::wall_ms()); }
         }
     }
@@ -12319,7 +12396,7 @@ pub fn run(opts: RunOptions) -> i32 {
         now_ns := mono_ns();
         now := now_ns / 1000000;
         wnow := net_tunnel::wall_ms();
-        if waiting && ((now >= boot_deadline) || socket_alive(&link.target.socket_path)) {
+        if waiting && ((now >= boot_deadline) || socket_alive(&link.targets[0].socket_path)) {
             waiting = false;
             unsafe { ffi_client::borg_client_start(opts.client, wnow); }
         }
@@ -12431,9 +12508,10 @@ pub fn run(opts: RunOptions) -> i32 {
         ffi_sys::borg_tty_leave_raw(handle.val);
     }
     resume_sid := if app.root_session_id.len() == 16 { app.root_session_id.copy() } else { app.session_id.copy() };
-    if resume_sid.len() == 16 {
-        sid_s := format_uuid(&resume_sid).to_text_lossy();
-        println(f"\nCopy and paste the line below to resume:\nborg resume {sid_s}");
+    if app.next_host.len() != 0 {
+        next_host.append(&app.next_host);
+    } else if resume_sid.len() == 16 {
+        println(resume_note(&app, &resume_sid));
     }
     0
 }

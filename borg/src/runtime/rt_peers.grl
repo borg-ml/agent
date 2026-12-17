@@ -593,13 +593,26 @@ fn outbox_row(st: &Stmt) -> OutboxRow {
     }
 }
 
+pub struct HostLabel {
+    pub id: string,
+    pub name: string
+}
+
+pub struct PeerAttachment {
+    pub name: string,
+    pub routes: u8[][],
+    pub has_lan: bool,
+    pub host: u8[],
+    pub psk: u8[]
+}
+
 impl PeerStore {
-    pub fn open(path: &[u8]) -> PeerError!PeerStore {
+    fn open_db(path: &[u8], flags: i32) -> PeerError!PeerStore {
         mut h := Handle { val: 0 };
         mut rc: i32 = 0;
         z := net_tunnel::cz(path);
         unsafe {
-            rc = sqlite3_open_v2(z.cstr(), &mut h, SQLITE_OPEN_READWRITE_CREATE, CPtr::null());
+            rc = sqlite3_open_v2(z.cstr(), &mut h, flags, CPtr::null());
         }
         if rc != 0 {
             unsafe {
@@ -607,7 +620,48 @@ impl PeerStore {
             }
             return perr("cannot open peers.db");
         }
-        store := PeerStore { db: h.val };
+        PeerStore { db: h.val }
+    }
+
+    // A TUI must not run the daemon's schema migration or reset pending message retries.
+    pub fn reader(path: &[u8]) -> PeerError!PeerStore {
+        PeerStore::open_db(path, 1) // SQLITE_OPEN_READONLY
+    }
+
+    pub fn paired_hosts(&self) -> PeerError!HostLabel[] {
+        st := self.prepare(b"SELECT host_id_hex, display_name FROM peers WHERE server_public_hex <> '' ORDER BY display_name, host_id_hex")?;
+        mut out := HostLabel[];
+        while st.row()? {
+            out.push(HostLabel { id: st.col_text(0), name: st.col_text(1) });
+        }
+        out
+    }
+
+    pub fn attachment(&self, id: &[u8]) -> PeerError!PeerAttachment {
+        st := self.prepare(b"SELECT display_name, direct_addr, tailscale_addr, relay_url, server_public_hex, psk_hex FROM peers WHERE host_id_hex = ?1 AND server_public_hex <> ''")?;
+        st.text(1, id);
+        if !st.row()? { return perr("host not paired"); }
+        host := net_tunnel::unhex(st.col_text(4).bytes()) ?? u8[];
+        key := net_tunnel::identity_from_public(&host);
+        if key == 0 { return perr("invalid peer identity"); }
+        actual := net_tunnel::hex(&net_tunnel::identity_device_id(key));
+        unsafe { ffi_crypto::borg_identity_free(key); }
+        if actual != id { return perr("peer identity mismatch"); }
+        mut routes := u8[][];
+        for col in 1..3 {
+            addr := st.col_text(col.i32());
+            if addr.len() != 0 { routes.push(f"tls://{addr}".bytes().copy()); }
+        }
+        relay := st.col_text(3);
+        if relay.starts_with("wss://") { routes.push(relay.bytes().copy()); }
+        if routes.len() == 0 { return perr("peer has no secure route"); }
+        psk := net_tunnel::unhex(st.col_text(5).bytes()) ?? u8[];
+        if psk.len() != 32 { return perr("invalid peer pairing"); }
+        PeerAttachment { name: st.col_text(0), routes, has_lan: st.col_text(1).len() > 0, host, psk }
+    }
+
+    pub fn open(path: &[u8]) -> PeerError!PeerStore {
+        store := PeerStore::open_db(path, SQLITE_OPEN_READWRITE_CREATE)?;
         store.exec(SCHEMA.bytes())?;
         // Migrate pre-existing peers.db files that lack `tailscale_addr`.
         store.exec(b"ALTER TABLE peers ADD COLUMN tailscale_addr TEXT NOT NULL DEFAULT ''") ?? ();

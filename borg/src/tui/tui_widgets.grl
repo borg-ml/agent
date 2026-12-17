@@ -555,6 +555,7 @@ pub struct Model {
     pub dictation_setup: tui_state::DictationSetup,
     pub export_modal: tui_export::ExportModalState,
     pub cwd: u8[],
+    pub peer_label: u8[],
     pub home: u8[],
     pub now_ms: u64,
     // Wall clock (unix ms) for transcript timers and running elapsed labels.
@@ -679,6 +680,7 @@ impl Model {
             dictation_setup: tui_state::DictationSetup::new(true, false, "", .Unicode),
             export_modal: tui_export::ExportModalState::new(),
             cwd: u8[],
+            peer_label: u8[],
             home: u8[],
             now_ms: 0,
             wall_ms: 0,
@@ -2964,6 +2966,11 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     i.billing_label = billing_for_active(m, &i.model);
     i.watches_count = m.watches_count;
     i.shells_count = m.shells_count;
+    if m.peer_label.len() != 0 {
+        label := m.peer_label.to_text_lossy();
+        model := i.model.to_text_lossy();
+        i.model = f"@{label} · {model}".bytes().copy();
+    }
     i.cwd = m.cwd.copy();
     i.home = m.home.copy();
     i.git = match &m.git { Some(g) => Some(g.dup()), None => None };

@@ -33,6 +33,24 @@ Both installers verify SHA-256 checksums, unpack the runtime automatically, and 
    ```
    Enrolls the peer, completes and verifies the live Hybrid PQC handshake (preferring Tailscale -> LAN -> Relay with automatic failover and zero CA cert setup for direct links), and lets you run remote shell commands (`borg remote exec <host> '<cmd>'` or `borg.exec(cmd, host="<host>")`), copy files/directories at wire speed (`borg remote cp <src> <host>:<dst>` — zero OpenSSH/SFTP setup required) and remote agent tasks (`borg remote run <host> "<prompt>"` or `followup_task(target="host:<host>")`, even when the peer has zero open TUI windows) right away. Pass `--tui` to attach a remote TUI directly.
 
+### Share a running session between two computers
+
+Pair once **in each direction** using `borg up` on the computer that will host sessions and
+`borg connect '<single-use URI>' --name desktop` on the other. Swap computers, use a fresh URI,
+and choose a different name, e.g. `laptop`. Use ordinary `connect`, not `connect --tui`.
+Only pair trusted machines: pairing grants control of the host, not read-only viewing.
+
+1. Open `borg` on either computer and start a session as usual.
+2. Open `borg` on the other computer, press **Ctrl+R** (or `/resume`), choose **Connect to desktop**
+   or **Connect to laptop**, then select the session. The status bar identifies the remote host.
+3. Send prompts from either window. To return, press **Ctrl+R** and choose **Connect to this computer**.
+
+The original machine owns the conversation, provider login, tools and files. Keep it awake and
+reachable. Ethernet and Wi-Fi work together if the router allows the two devices to communicate.
+The TUI retries available LAN, Tailscale and secure relay routes for that same host; it never
+redirects a remote prompt to a local session. Caches and drafts are separate per host.
+For a shortcut, use `borg --peer <32-hex-host-id> resume <session-uuid>` (see `borg remote peers`).
+
 ## Repository layout
 
 | Path | Description |

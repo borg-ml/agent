@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- **Shared sessions:** Ctrl+R or `/resume` now lets you choose a paired computer and join a running session from another window. `borg --peer <host-id> resume <session-uuid>` reconnects directly. The TUI keeps caches and drafts separate by host and retries available LAN, Tailscale and secure relay routes.
+
 - Fixed new TUI session and command UUIDv7 IDs encoding machine uptime instead of Unix milliseconds. Existing session IDs still work.
 
 - Fixed inline images rendering as low-resolution half-blocks in Sixel-capable terminals whose `TERM` is set to `xterm-256color` without `TERM_PROGRAM` (such as `foot` on Omarchy): when no explicit `BORG_IMAGE_PROTOCOL` is set and environment detection falls back to `halfblocks`, the TUI now sends a Primary Device Attributes query (`CSI c`) and upgrades to Sixel when the reply advertises attribute `4` (reusing `borg_img_detect`). Also added vertical slice cropping for partially scrolled Sixel tiles, invalidated vacated cells when cell-backed tiles move or close so stale Sixel pixels do not ghost, and skipped re-emitting unchanged Sixel payloads on unrelated status/spinner frames.
