@@ -74,7 +74,9 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         active := row.id.eq(&app.active);
         room := if width >= 660 { width - 296 } else { width - 122 };
         w.label(26, r.y + 25, room, &row.title, TEXT, 15.0, 550.0);
-        w.label(26, r.y + 46, width - 52, &row.cwd, MUTED, 13.0, 400.0);
+        if app.first_approval(&row.id).is_some() {
+            w.label(26, r.y + 46, width - 52, "Approval requested   ·   Open chat to review", 0xffb28a, 13.0, 550.0);
+        } else { w.label(26, r.y + 46, width - 52, &row.cwd, MUTED, 13.0, 400.0); }
         if width >= 660 { w.label(width - 248, r.y + 25, 168, &row.model, MUTED, 13.0, 450.0); }
         if active { w.label(width - 65, r.y + 25, 48, if app.live { "Live" } else { "Sync" }, ACCENT, 13.0, 550.0); }
     }
@@ -112,6 +114,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     mut editing := false;
     mut cell := ui_composer::new(borg_types::Uuid::nil());
     mut review := ui_review::new();
+    mut consent := ui_review::new();
     reduced := w.prefs.reduced;
     mut reader := ui_reading::new();
     mut viewer := client_html::new();
@@ -138,6 +141,19 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 width := w.width;
                 height := w.height;
                 w.fill(rect(0, 0, width + 1, height + 1), BG);
+                if consent.serial != 0 {
+                    if app.current(consent.serial) && consent.presented != u64::MAX {
+                        consent.paint(w, app);
+                        if w.present() { consent.presented = ui_window::ticks(); }
+                        else { consent.presented = u64::MAX; }
+                    } else {
+                        consent.presented = u64::MAX;
+                        w.label(24, 48, width - 48, "Review invalidated   ·   Esc   Back", 0xffb28a, 15.0, 550.0);
+                        w.present();
+                    }
+                    app.dirty = false;
+                    continue;
+                }
                 if app.reviewing() {
                     review.paint(w, app);
                     w.present();
@@ -145,7 +161,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                     continue;
                 }
                 w.label(24, 32, 84, "‹  Sessions", ACCENT, 14.0, 500.0);
-                if app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id) {
+                if !editing && app.first_approval(&app.active).is_some() {
+                    w.label(122, 33, width - 196, "F8   Review approval", 0xffb28a, 15.0, 550.0);
+                } else if app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id) {
                     w.label(122, 33, width - 218, &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
                 }
                 status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
@@ -179,6 +197,26 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
         if e.kind == 0x401 || e.kind == 0x300 { reader.interrupt(); }
         // Held picker keys must not edit, submit or dismiss the view they open.
         if e.kind == 0x300 && (e.code == 40 || e.code == 41) && e.repeat != 0 { continue; }
+        if consent.serial != 0 {
+            // Never hand a stale key to the draft or to the next request in the queue.
+            if e.kind == 0x300 && e.code == 41 {
+                consent = ui_review::new();
+                app.dirty = true;
+            } else if e.kind == 0x203 || e.kind == 0x209 || e.kind == 0x20f || !app.current(consent.serial) {
+                consent.presented = u64::MAX;
+                app.dirty = true;
+            } else if consent.presented != 0 && w.fresh_key(&e, consent.presented) {
+                if e.code == 74 || e.code == 78 {
+                    consent.page(e.code == 74);
+                    app.dirty = true;
+                } else if consent.shown && (e.code == 66 || e.code == 67) {
+                    app.decide(consent.serial, e.code == 67);
+                    consent = ui_review::new();
+                    app.dirty = true;
+                }
+            }
+            continue;
+        }
         mut action := Action::Idle;
         if search.open {
             if e.kind != 0x300 && e.kind != 0x302 && e.kind != 0x303 && e.kind != 0x401 { continue; }
@@ -231,6 +269,16 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 if e.code == 17 && (mods & 3) == 0 && !reading { action = Action::Create; }
             }
             if reading {
+                if e.code == 65 && w.fresh_key(&e, 0) {
+                    if let Some(i) = app.first_approval(&app.active) {
+                        if app.current(app.approvals[i].serial) {
+                            reader.dragging = false;
+                            consent = ui_review::approval(&app.approvals[i]);
+                            app.dirty = true;
+                        }
+                    }
+                    continue;
+                }
                 if e.code == 41 { action = Action::Back; }
                 if e.code == 43 && (mods & 0xfc0) == 0 { action = if (mods & 3) != 0 { Action::Previous } else { Action::Next }; }
                 if e.code == 62 && e.repeat == 0 { action = Action::Cell; }

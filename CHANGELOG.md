@@ -11,6 +11,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- Review a pending request with F8 in a live `borg ui` session. After paging through the full request, F9 denies or F10 allows once. Esc dismisses without deciding.
+
 - Missing standard font files no longer abort `borg ui`. On Linux `BORG_UI_FONTCONFIG=1` tries installed UI and monospaced faces if the usual paths are absent.
 
 - The optional Linux desktop client reads GNOME text scaling and animation preferences at launch. It now builds with GIO; the terminal and daemon do not require it.

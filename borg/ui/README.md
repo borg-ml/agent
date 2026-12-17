@@ -51,7 +51,15 @@ Page Up/Down still scroll the transcript. The composer accepts up to
 for selection and clipboard, Shift+Left/Right to extend, and click to place
 the caret. Drafts are per session, in memory only, and clear on acknowledgement.
 If delivery is unknown after a disconnect, inspect the transcript before
-resending. Use the TUI for approvals and attachments.
+resending. Use the TUI for attachments.
+
+**Approvals:** Open the marked session and press F8 in live chat. Check the
+session, risk, tool and request text. Page Down advances; Home restarts.
+Only on the last page can you press F9 to deny or F10 to allow once.
+Esc goes back without deciding; Enter never decides. Open each pending
+request separately. Losing focus or reconnecting invalidates the review.
+If request text may be truncated or cannot be displayed, the GUI does not
+offer a decision. Check the action independently before proceeding.
 
 Click an Edit cell heading, or press F5 in chat to edit the latest source
 (default Python if none). The multiline cell editor is independent of your

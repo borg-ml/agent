@@ -23,16 +23,32 @@ pub struct Review {
     bytes: u8[],
     start: u64 = 0,
     next: u64 = 0,
-    pub shown: bool = false
+    pub shown: bool = false,
+    pub serial: u64 = 0,
+    pub presented: u64 = 0
 }
 
 pub fn new() -> Review { Review { bytes: [], .. } }
+
+pub fn approval(a: &ui_sessions::Approval) -> Review {
+    mut r := new();
+    r.serial = a.serial;
+    risk := if a.risk == 0 { "Low" } else if a.risk == 1 { "Medium" } else if a.risk == 2 { "High" } else { "Critical" };
+    r.bytes.append(f"Session: {a.session.format()}\nTurn: {a.turn}   Risk: {risk}\nTool: ".bytes());
+    literal(&mut r.bytes, &a.tool, false);
+    r.bytes.append("\nRequest: ");
+    literal(&mut r.bytes, &a.title, false);
+    r.bytes.append("\nDetails:\n");
+    literal(&mut r.bytes, &a.detail, true);
+    r
+}
 
 impl Review {
     pub fn page(&mut self, home: bool) {
         if home { self.start = 0; }
         else if !self.shown && self.next > self.start { self.start = self.next; }
         self.shown = false;
+        self.presented = 0;
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser) {
@@ -44,9 +60,15 @@ impl Review {
         }
         width := (w.width - 48).min(780);
         x := (w.width - width) / 2;
-        w.label(x, 34, width, &f"Review   /   {app.review_runtime}", 0xe4e9ef, 18.0, 600.0);
-        w.label(x, 67, width, "Runs locally as you. Not sandboxed.", 0xffb28a, 15.0, 550.0);
-        w.label(x, 91, width, "Source and output shared in session.", 0xffb28a, 14.0, 450.0);
+        if self.serial != 0 {
+            w.label(x, 34, width, "Approval request", 0xe4e9ef, 18.0, 600.0);
+            w.label(x, 67, width, "Review before allowing this action.", 0xffb28a, 15.0, 550.0);
+            w.label(x, 91, width, "Request text is untrusted.", 0xffb28a, 14.0, 450.0);
+        } else {
+            w.label(x, 34, width, &f"Review   /   {app.review_runtime}", 0xe4e9ef, 18.0, 600.0);
+            w.label(x, 67, width, "Runs locally as you. Not sandboxed.", 0xffb28a, 15.0, 550.0);
+            w.label(x, 91, width, "Source and output shared in session.", 0xffb28a, 14.0, 450.0);
+        }
         w.label(x, 116, width, "Escaped: non-ASCII, controls, backslashes", 0x97a5b5, 13.0, 400.0);
         end := (self.start + 4096).min(self.bytes.len());
         part := self.bytes[self.start..end];
@@ -63,7 +85,11 @@ impl Review {
         }
         self.shown = ok && count == lines.len() && end == self.bytes.len();
         self.next = if !ok { self.start } else if count < lines.len() { self.start + lines[count].start } else { end };
-        hint := if !ok { "Cannot display review   ·   Esc   Edit" } else if self.shown { "F5   Run once      Home   Restart      Esc   Edit" } else { "PgDn   Next      Home   Restart      Esc   Edit" };
+        hint := if self.serial != 0 {
+            if !ok { "Cannot display request   ·   Esc   Back" }
+            else if self.shown { "F9   Deny    F10   Allow once    Esc   Back" }
+            else { "PgDn   Next    Home   Restart    Esc   Back" }
+        } else if !ok { "Cannot display review   ·   Esc   Edit" } else if self.shown { "F5   Run once      Home   Restart      Esc   Edit" } else { "PgDn   Next      Home   Restart      Esc   Edit" };
         w.label(x, w.height - 22, width, hint, 0x76dfc2, 14.0, 550.0);
     }
 }

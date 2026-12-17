@@ -63,6 +63,8 @@ extern "C" lib "SDL3" fn SDL_CreateRenderer(window: u64, name: CPtr) -> u64;
 extern "C" lib "SDL3" fn SDL_DestroyRenderer(r: u64);
 extern "C" lib "SDL3" fn SDL_DestroyWindow(w: u64);
 extern "C" lib "SDL3" fn SDL_Quit();
+extern "C" lib "SDL3" fn SDL_GetKeyboardFocus() -> u64;
+extern "C" lib "SDL3" fn SDL_GetWindowID(w: u64) -> u32;
 extern "C" lib "SDL3" fn SDL_GetTicksNS() -> u64;
 @c struct Clip { x: i32, y: i32, w: i32, h: i32 }
 extern "C" lib "SDL3" as "SDL_SetRenderClipRect" fn clip_to(r: u64, rect: &mut Clip) -> u8;
@@ -325,8 +327,13 @@ impl Window {
         unsafe { SDL_SetRenderClipRect(self.renderer, CPtr::null()); }
     }
 
-    pub fn present(&self) {
-        unsafe { SDL_RenderPresent(self.renderer); }
+    pub fn fresh_key(&self, e: &Event, after: u64) -> bool {
+        e.kind == 0x300 && e.repeat == 0 && (e.y.to_bits() & 0xfc3) == 0 && e.timestamp > after &&
+            unsafe { SDL_GetKeyboardFocus() == self.handle && SDL_GetWindowID(self.handle) == e.window }
+    }
+
+    pub fn present(&self) -> bool {
+        unsafe { SDL_RenderPresent(self.renderer) != 0 }
     }
 }
 

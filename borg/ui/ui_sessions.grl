@@ -42,7 +42,22 @@ pub struct Row {
     pub model: string
 }
 
+pub struct Approval {
+    pub session: borg_types::Uuid,
+    pub id: borg_types::Uuid,
+    pub serial: u64,
+    pub turn: u64,
+    pub risk: u16,
+    pub tool: string,
+    pub title: string,
+    pub detail: string,
+    token: u8[],
+    expires: u64
+}
+
 pub struct Browser {
+    pub approvals: Approval[] = [],
+    serial: u64 = 0,
     client: u64,
     conn: net_tunnel::Conn,
     gen: u64 = 0,
@@ -102,6 +117,11 @@ fn connection(fd: i32) -> net_tunnel::Conn {
     net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd }))
 }
 
+fn resolved(data: &[u8]) -> bool {
+    m := borg_proto::Message::parse(data) ?? return false;
+    borg_proto::SessionSummary::root(&m).pending_approvals() == 0
+}
+
 fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
     m := borg_proto::Message::parse(data) ?? return None;
     s := borg_proto::SessionSummary::root(&m);
@@ -125,6 +145,66 @@ impl Browser {
             review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: u8[],
             review_cwd: "".to_string(), review_runtime: "".to_string(), review_code: "".to_string(),
             rows: Row[], transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(), .. })
+    }
+
+    // Welcome replays requests for all sessions. Copy the event before polling again.
+    fn request(&mut self, e: &ffi_client::BorgClientEvent) -> bool {
+        if !self.online || self.gen != e.link_gen { return true; }
+        wire := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
+        self.decode_request(e, &wire)
+    }
+
+    fn decode_request(&mut self, e: &ffi_client::BorgClientEvent, wire: &[u8]) -> bool {
+        a := borg_proto::ApprovalRequested::decode(borg_proto::Lane::L0Control.u8().u64(), wire) ?? return false;
+        session := borg_types::Uuid { bytes: e.session_id };
+        id := borg_types::Uuid { bytes: e.approval_id };
+        if session.is_nil() || id.is_nil() || session.as_slice() != a.session_id() || id.as_slice() != a.approval_id() ||
+            a.turn_id() != e.turn_id || a.risk().u16().u32() != e.risk || a.expires_at_ms() != e.expires_at_ms ||
+            a.confirmation_token().len() != 32 || a.risk().u16() > borg_proto::RISK_LEVEL_CRITICAL ||
+            a.title_bytes().len() == 0 || a.detail_bytes().len() == 0 { return false; }
+        if a.expires_at_ms() <= net_tunnel::wall_ms() { return true; }
+        for i in self.approvals.len() {
+            p := &self.approvals[i];
+            if !p.session.eq(&session) || !p.id.eq(&id) { continue; }
+            if p.turn == a.turn_id() && p.risk == a.risk().u16() && p.expires == a.expires_at_ms() &&
+                p.token[..] == a.confirmation_token() && p.title == a.title() && p.tool == a.tool_name() && p.detail == a.detail() { return true; }
+            self.approvals.remove(i);
+            return false;
+        }
+        // v2 truncates at a UTF-8 boundary without a flag. Never grant a clipped request.
+        if a.title_bytes().len() >= 247 || a.tool_name_bytes().len() >= 117 || a.detail_bytes().len() >= 7997 ||
+            self.approvals.len() >= 256 { return false; }
+        self.serial += 1;
+        self.approvals.push(Approval { session, id, serial: self.serial, turn: a.turn_id(), risk: a.risk().u16(),
+            tool: a.tool_name().to_string(), title: a.title().to_string(), detail: a.detail().to_string(),
+            token: a.confirmation_token().copy(), expires: a.expires_at_ms() });
+        self.dirty = true;
+        true
+    }
+
+    pub fn first_approval(&self, session: &borg_types::Uuid) -> u64? {
+        for i in self.approvals.len() {
+            if self.approvals[i].session.eq(session) { return Some(i); }
+        }
+        None
+    }
+
+    pub fn current(&self, serial: u64) -> bool {
+        if !self.online || !self.live || self.conn.failed || self.pending || self.reviewing() { return false; }
+        i := self.first_approval(&self.active) ?? return false;
+        self.approvals[i].serial == serial && self.approvals[i].expires > net_tunnel::wall_ms()
+    }
+
+    pub fn decide(&mut self, serial: u64, allow: bool) {
+        if !self.current(serial) || unsafe { ffi_client::borg_client_ready(self.client) != 1 ||
+            ffi_client::borg_client_link_gen(self.client) != self.gen } { return; }
+        i := self.first_approval(&self.active) ?? return;
+        a := &self.approvals[i];
+        decision := if allow { borg_proto::APPROVAL_DECISION_APPROVE_ONCE } else { borg_proto::APPROVAL_DECISION_DENY };
+        mut cmd := u8[0; 16];
+        rc := unsafe { ffi_client::borg_client_approve_action(self.client, a.session.as_slice().cptr(), a.id.as_slice().cptr(),
+            decision.u32(), &a.token, CPtr::null(), net_tunnel::wall_ms(), cmd.cptr_mut()) };
+        if self.queued(rc, &cmd, false) { self.approvals.remove(i); }
     }
 
     pub fn fetch_image(&mut self, blob: [32]u8) {
@@ -352,6 +432,7 @@ impl Browser {
     // Even an in-memory outbox replays on Welcome. On uncertain delivery,
     // retire the handle before reconnecting and restore only the subscription.
     fn uncertain(&mut self) -> bool {
+        self.approvals.clear();
         self.conn.failed = true;
         self.close();
         self.online = false;
@@ -475,6 +556,7 @@ impl Browser {
                     self.dial(e.link_gen, now);
                 } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
                     self.images.reset();
+                    self.approvals.clear();
                     self.conn.failed = true; // Never flush a retired generation.
                     if self.conn.fd() >= 0 { self.conn.close(); }
                     if self.pending { return self.uncertain(); }
@@ -487,8 +569,11 @@ impl Browser {
                 } else if e.type == ffi_client::BorgEventType::LinkState.u32() && e.state == ffi_client::BorgLinkState::AuthBlocked.u32() {
                     return false;
                 } else if e.type == ffi_client::BorgEventType::Welcome.u32() {
+                    self.approvals.clear();
                     self.online = true;
                     self.dirty = true;
+                } else if e.type == ffi_client::BorgEventType::ApprovalRequested.u32() {
+                    if !self.request(&e) && !self.pending { self.fail("Cannot verify approval request. Check the session in the TUI."); }
                 } else if e.type == ffi_client::BorgEventType::CommandAck.u32() && self.pending && e.cmd_id == self.command {
                     if e.ack_status > borg_proto::ACK_STATUS_REJECTED.u32() { return self.uncertain(); }
                     if e.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() ||
@@ -521,6 +606,13 @@ impl Browser {
                     self.running = e.state >= borg_proto::TURN_STATE_QUEUED.u32() && e.state <= borg_proto::TURN_STATE_CANCELLING.u32();
                     self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::SessionSummary.u32() {
+                    sid := borg_types::Uuid { bytes: e.session_id };
+                    if self.first_approval(&sid).is_some() {
+                        data := e.capnp.to_vec<u8>(e.capnp_len);
+                        if resolved(&data) {
+                            while let Some(i) = self.first_approval(&sid) { self.approvals.remove(i); }
+                        }
+                    }
                     summaries = true;
                 } else if e.type == ffi_client::BorgEventType::SyncState.u32() && e.session_id == self.active.bytes {
                     self.live = e.state == ffi_client::BorgSyncState::Live.u32();
@@ -531,6 +623,14 @@ impl Browser {
                     before := self.transcript.revision;
                     self.transcript.update(&e);
                     if before != self.transcript.revision { self.dirty = true; }
+                }
+            }
+            if self.approvals.len() > 0 {
+                time := net_tunnel::wall_ms();
+                mut i := self.approvals.len();
+                while i > 0 {
+                    i -= 1;
+                    if self.approvals[i].expires <= time { self.approvals.remove(i); self.dirty = true; }
                 }
             }
             if self.images.expire() { self.dirty = true; }
