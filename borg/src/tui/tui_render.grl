@@ -664,7 +664,14 @@ fn capitalize_first(s: &[u8]) -> u8[] {
     out
 }
 
-// OG `tool_lifecycle_label`: progressive gerund + `…` while running, past tense when finished.
+fn tool_display_label(t: &ToolCallView) -> u8[] {
+    if (t.status == TOOL_FAILED) || (t.status == TOOL_CANCELLED) {
+        return capitalize_first(&t.name);
+    }
+    tool_lifecycle_label(&t.name, t.status == TOOL_SUCCEEDED)
+}
+
+// Progressive gerund + `…` while running, past tense on success.
 fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
     norm := capitalize_first(name);
     if (norm == "Stop watch") || (norm == "Stopped watch") || (norm == "Stopping watch") {
@@ -1334,11 +1341,12 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     mut g := tool_glyph(t).copy();
     g.push(b' ');
     spans.push(span(&g, glyph_style));
-    complete := !tool_running(t) && (t.status != TOOL_BACKGROUND) && (t.status != TOOL_INACTIVE);
-    shown_name := tool_lifecycle_label(&t.name, complete);
+    shown_name := tool_display_label(t);
     is_wait := tool_waiting(t);
     is_fg_run := tool_running(t) && !is_wait;
-    suffix: &[u8] = if t.status == TOOL_CANCELLED {
+    suffix: &[u8] = if t.status == TOOL_FAILED {
+        " · Failed"
+    } else if t.status == TOOL_CANCELLED {
         " · User interrupted"
     } else if t.status == TOOL_BACKGROUND {
         " · Running in background"
@@ -1374,7 +1382,7 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     } else {
         spans.push(span(&shown_name, name_style));
     }
-    if t.status == TOOL_CANCELLED {
+    if (t.status == TOOL_FAILED) || (t.status == TOOL_CANCELLED) {
         spans.push(span(suffix, tui_term::fg(tui_term::RED)));
     } else if t.status == TOOL_BACKGROUND {
         spans.push(span(suffix, tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
@@ -1727,8 +1735,7 @@ fn action_group_label_text(e: &RenderEntry) -> u8[] {
     if is_message_row(e) {
         return message_sender_name(e);
     }
-    complete := !entry_is_live(e);
-    tool_lifecycle_label(&e.tool.name, complete)
+    tool_display_label(&e.tool)
 }
 
 fn render_run_entry(c: &mut Rows, k: u64, ek: &RenderEntry, prefix: &[u8], cw: u64, opts: &RenderOptions) {

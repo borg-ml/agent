@@ -1389,14 +1389,29 @@ fn test_team(t: &mut Tally, mock: &str) {
     check(t, c2.is_some() && (d.session_agent_path(c2 ?? 0) == "/root/worker2"), "team: SpawnSubagent ack names the new /root/worker2 session");
     check(t, spin_until(&mut c, &mut d, want, 20000), f"team: worker2 ran and reported back ({d.turns_completed}/{want})");
 
-    (gok, gout) := tool(&mut d, pi, "create_goal", "{\"objective\":\"finish the wave\"}");
+    (gok, gout) := tool(&mut d, pi, "create_goal", "{\"objective\":\"finish the wave\",\"token_budget\":50000}");
     check(t, gok && contains(gout.bytes(), b"\"status\":\"active\""), "team: create_goal");
-    (bok, bout) := tool(&mut d, pi, "update_goal", "{\"status\":\"blocked\"}");
-    check(t, bok && contains(bout.bytes(), b"blocked"), "team: update_goal blocked");
-    (rok, rout) := tool(&mut d, pi, "update_goal", "{\"status\":\"active\"}");
-    check(t, !rok && contains(rout.bytes(), b"authorize_resume"), f"team: the model cannot resume a blocked goal ({rout})");
+    (paused, pause_out) := tool(&mut d, pi, "update_goal", "{\"status\":\"paused\"}");
+    check(t, paused && contains(pause_out.bytes(), b"\"status\":\"paused\""), "team: pause goal");
+    (resumed, resume_out) := tool(&mut d, pi, "update_goal", "{\"status\":\"active\"}");
+    before := prov_types::parse_json(pause_out.bytes()).expect("pause response");
+    after := prov_types::parse_json(resume_out.bytes()).expect("resume response");
+    pg := before.get("goal").expect("paused goal");
+    rg := after.get("goal").expect("resumed goal");
+    check(t, resumed && (rt_daemon::jget_str(rg, b"status") == "active")
+        && (rt_daemon::jget_str(rg, b"goal_id") == rt_daemon::jget_str(pg, b"goal_id"))
+        && (rt_daemon::jget_str(rg, b"objective") == "finish the wave") && (rt_daemon::jget_u64(rg, b"token_budget", 0) == 50000)
+        && (rt_daemon::jget_u64(rg, b"active_ms", 0) >= rt_daemon::jget_u64(pg, b"active_ms", 0))
+        && (rt_daemon::jget_u64(rg, b"tokens_used", 0) == rt_daemon::jget_u64(pg, b"tokens_used", 0)), "team: model resumes the same paused goal with its accounting");
+    for state in &["blocked", "complete", "cleared"] {
+        (set_ok, _) := tool(&mut d, pi, "update_goal", &f"{{\"status\":\"{state}\"}}");
+        (pause_ok, _) := tool(&mut d, pi, "update_goal", "{\"status\":\"paused\"}");
+        (rok, rout) := tool(&mut d, pi, "update_goal", "{\"status\":\"active\"}");
+        check(t, set_ok && !pause_ok && !rok && contains(rout.bytes(), state.bytes()) && contains(rout.bytes(), b"/goal resume"),
+            f"team: model cannot resume a {state} goal directly or via paused ({rout})");
+    }
     (gg, ggout) := tool(&mut d, pi, "get_goal", "{}");
-    check(t, gg && contains(ggout.bytes(), b"finish the wave") && contains(ggout.bytes(), b"blocked"), "team: get_goal");
+    check(t, gg && contains(ggout.bytes(), b"\"goal\":null"), "team: refused resume leaves the goal cleared");
     (pok, pout) := tool(&mut d, pi, "update_plan", "{\"plan\":[{\"content\":\"a\",\"status\":\"pending\"},{\"content\":\"b\",\"status\":\"in_progress\"}]}");
     check(t, pok && contains(pout.bytes(), b"\"revision\":1"), "team: update_plan revision 1");
     (stale, _x) := tool(&mut d, pi, "update_plan", "{\"plan\":[],\"expected_revision\":7}");

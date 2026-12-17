@@ -103,6 +103,9 @@ fn derr(message: &[u8]) -> DaemonError {
 }
 
 fn berr(what: &str, e: &BorgError) -> DaemonError {
+    if what == e.subject {
+        return DaemonError { message: e.show() };
+    }
     DaemonError { message: f"{what}: {e.show()}" }
 }
 
@@ -2295,19 +2298,9 @@ enum Gate {
     Ask(Approval)
 }
 
-fn goal_status_name(s: rt_subagents::GoalStatus) -> &static str {
-    match s {
-        .Active => "active",
-        .Complete => "complete",
-        .Blocked => "blocked",
-        .Paused => "paused",
-        .Cleared => "cleared"
-    }
-}
-
 // The transcript notice (code `goal`) of a goal change; clients read the status word after "Goal ".
 fn goal_text(g: &rt_subagents::Goal) -> u8[] {
-    f"Goal {goal_status_name(g.status)}: {g.objective}".bytes().copy()
+    f"Goal {g.status.name()}: {g.objective}".bytes().copy()
 }
 
 fn uuid_v7_ms(u: &borg_types::Uuid) -> u64 {
@@ -2911,7 +2904,7 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "acknowledge_team_message".to_string(), description: "Acknowledge one unread team message by message_id or all unread messages with all=true.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "get_goal".to_string(), description: "Read this session's (or a target agent's) durable goal.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "create_goal".to_string(), description: "Create or replace this session's (or a target agent's) durable goal; wakes an idle target subagent.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"},\"replace\":{\"type\":\"boolean\"}},\"required\":[\"objective\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "update_goal".to_string(), description: "Update this session's (or a target agent's) durable goal status (active/paused/complete/blocked/cleared), objective, and/or token_budget.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"paused\",\"complete\",\"blocked\",\"cleared\"]},\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "update_goal".to_string(), description: "Update this session's (or a target agent's) durable goal status, objective, and/or token_budget. Set status to active to resume a paused goal. For your own blocked, complete, or cleared goal, ask the user to run /goal resume instead.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"paused\",\"complete\",\"blocked\",\"cleared\"]},\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "get_plan".to_string(), description: "Read this session's ordered plan.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "update_plan".to_string(), description: "Replace the ordered plan; reuse item ids to keep items.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"blocked\",\"awaiting_review\",\"completed\"]}},\"required\":[\"content\",\"status\"]}},\"expected_revision\":{\"type\":\"integer\"}},\"required\":[\"plan\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers and running background jobs (py-N/js-N cells, sh-N commands).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
@@ -6048,11 +6041,6 @@ impl Daemon {
                     self.sessions[si].goal_active_ms += now - resumed;
                 }
                 self.sessions[si].goal_resumed_ms = 0;
-            } else if self.sessions[si].goal_active_ms == 0 {
-                created := uuid_v7_ms(&g.goal_id);
-                if (created != 0) && (now > created) {
-                    self.sessions[si].goal_active_ms = now - created;
-                }
             }
         }
         self.save_session_prefs(si);
@@ -6069,17 +6057,9 @@ impl Daemon {
             if (created != 0) && (now > created) {
                 return now - created;
             }
-            return s.goal_active_ms;
         }
-        if s.goal_active_ms != 0 {
-            return s.goal_active_ms;
-        }
-        created := uuid_v7_ms(&g.goal_id);
-        upd := g.updated_ms.wrap_u64();
-        if (created != 0) && (upd > created) {
-            return upd - created;
-        }
-        0
+        // Zero is valid for an immediate pause; later edits must not count paused time.
+        s.goal_active_ms
     }
 
     fn goal_json_for(&self, si: u64, g: &rt_subagents::Goal) -> json::Value {
@@ -6089,7 +6069,7 @@ impl Daemon {
         mut ms := json::Member[
             jm("goal_id", jstr(g.goal_id.format().bytes())),
             jm("objective", jstr(g.objective.bytes())),
-            jm("status", jstr(goal_status_name(g.status).bytes())),
+            jm("status", jstr(g.status.name().bytes())),
             jm("created_ms", jint(created_ms)),
             jm("updated_ms", jint(g.updated_ms.wrap_u64())),
             jm("active_ms", jint(elapsed_ms)),

@@ -421,6 +421,16 @@ pub enum GoalStatus: u8 {
 }
 
 impl GoalStatus {
+    pub fn name(self) -> &static str {
+        match self {
+            .Active => "active",
+            .Complete => "complete",
+            .Blocked => "blocked",
+            .Paused => "paused",
+            .Cleared => "cleared"
+        }
+    }
+
     pub fn from_u8(v: u8) -> GoalStatus? {
         match v {
             0 => Some(.Active),
@@ -634,7 +644,6 @@ impl GoalPlanManager {
         self.save_goal(Goal { goal_id: new_uuid(), session_id: session.*, objective: objective.to_string(), status: .Active, token_budget, updated_ms: now_ms() })
     }
 
-    // A Blocked (or Complete) goal returns to Active only with `authorize_resume`.
     pub fn update_goal(&mut self, session: &borg_types::SessionId, status: GoalStatus, authorize_resume: bool) -> borg_types::BorgError!Goal {
         self.modify_goal(session, Some(status), None, None, false, authorize_resume)
     }
@@ -650,8 +659,10 @@ impl GoalPlanManager {
     ) -> borg_types::BorgError!Goal {
         current := self.get_goal(session)? ?? return err(.NotFound, "goal", "session has no goal");
         next_status := status ?? current.status;
-        if (next_status == .Active) && (current.status != .Active) && !authorize_resume {
-            return err(.Conflict, "goal", "resuming a blocked goal needs authorize_resume");
+        // Paused is model-resumable, so entering it needs the same permission as entering Active.
+        if !authorize_resume && ((next_status == .Active) || (next_status == .Paused))
+            && (current.status != .Active) && (current.status != .Paused) {
+            return err(.Conflict, "goal", &f"status is {current.status.name()}; ask the user to run /goal resume");
         }
         mut next_obj := current.objective;
         if let Some(obj) = objective {

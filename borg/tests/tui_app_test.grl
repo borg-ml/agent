@@ -395,8 +395,8 @@ fn runs_and_cards(st: &mut Stats) {
     click(&mut app, 10, head);
     frame(&mut app, 1002);
     h2 := find_row(&app, "2 actions") ?? 0;
-    check(st, "click opens the accordion", row(&app, h2).starts_with("  ▾ 22:15 · ! 2 actions") && row(&app, h2 + 1).starts_with("  │ › Ran        cargo test") && row(&app, h2 + 2).starts_with("  │ ! Edited     src/lib.rs"));
-    check(st, "failed call LightRed bold", (cell_at(&app, col_of(&app, h2 + 2, "Edited"), h2 + 2).fg == tui_term::LIGHT_RED) && bold(cell_at(&app, col_of(&app, h2 + 2, "Edited"), h2 + 2)));
+    check(st, "click opens the accordion", row(&app, h2).starts_with("  ▾ 22:15 · ! 2 actions") && row(&app, h2 + 1).starts_with("  │ › Ran        cargo test") && row(&app, h2 + 2).starts_with("  │ ! Edit       src/lib.rs · Failed"));
+    check(st, "failed call LightRed bold", (cell_at(&app, col_of(&app, h2 + 2, "Edit"), h2 + 2).fg == tui_term::LIGHT_RED) && bold(cell_at(&app, col_of(&app, h2 + 2, "Edit"), h2 + 2)));
     click(&mut app, 10, h2 + 1);
     frame(&mut app, 1003);
     check(st, "clicking a call inside the run expands its body", app.model.items[0].expanded && find_row(&app, "test result: ok").is_some());
