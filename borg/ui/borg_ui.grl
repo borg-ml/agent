@@ -112,6 +112,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
     mut editing := false;
     mut cell := ui_composer::new(borg_types::Uuid::nil());
     mut review := ui_review::new();
+    reduced := ui_window::reduced_motion();
     mut reader := ui_reading::new();
     mut viewer := client_html::new();
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
@@ -131,6 +132,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
         opening = false;
         problem := viewer.poll();
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
+        if reader.animate() { app.dirty = true; }
         if app.dirty {
             if reading && !search.open {
                 width := w.width;
@@ -163,7 +165,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             } else { list = draw(w, app, &mut search, list.first); }
             app.dirty = false;
         }
-        event := ui_window::wait(app.wait_ms()) ?? continue;
+        ms := if reader.moving() { app.wait_ms().min(6) } else { app.wait_ms() };
+        event := ui_window::wait(ms) ?? continue;
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
             if app.pending { continue; }
@@ -173,6 +176,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             w.resize();
             app.dirty = true;
         }
+        if e.kind == 0x401 || e.kind == 0x300 { reader.interrupt(); }
         // Held picker keys must not edit, submit or dismiss the view they open.
         if e.kind == 0x300 && (e.code == 40 || e.code == 41) && e.repeat != 0 { continue; }
         mut action := Action::Idle;
@@ -306,9 +310,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
             }
             if e.kind == 0x403 {
                 // Wheel vertical delta overlays button.x; direction overlays button.y.
-                reader.step = if e.x > 0.0 { -3 } else if e.x < 0.0 { 3 } else { 0 };
-                if e.y != 0.0 { reader.step = -reader.step; }
-                app.dirty = true;
+                delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
+                if reader.wheel(delta, reduced) { app.dirty = true; }
+                continue;
             }
             if e.kind == 0x300 {
                 mods := e.y.to_bits();

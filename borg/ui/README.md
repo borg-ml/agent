@@ -8,7 +8,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=b4a125df342c8c770fa6cd6026e41c7421b0898a \
+git clone --revision=dc1b0ba19139417e3bd2373ccf8115eba3f4ebca \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/text/src" -o borg/build/borg-ui borg/ui/borg_ui.grl
@@ -30,7 +30,9 @@ cannot send a draft, run a cell or approve a request.
 
 If delivery is uncertain, check the list before retrying. Select an existing session with Up/Down
 and open with Enter or click. Escape returns to the
-session list or quits. Scroll with Up/Down, Page Up/Down or the wheel;
+session list or quits. The transcript tracks fractional wheel deltas directly
+and eases whole notches. Set `BORG_UI_REDUCED_MOTION=1` for immediate
+scrolling. Scroll with Up/Down, Page Up/Down or the wheel;
 End follows new messages. The conversation includes published code and cell results.
 Click a tool heading to expand or collapse its read-only preview, including
 unified diffs for native edits. Tool text is never a runnable cell.

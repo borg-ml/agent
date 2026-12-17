@@ -11,6 +11,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- `borg ui` follows precise wheel deltas and eases whole wheel steps. Set `BORG_UI_REDUCED_MOTION=1` to disable easing.
+
 - In `borg ui`, Ctrl+Shift+P finds actions by name or shortcut in the session list and transcript. The picker can open the cell editor but cannot run code.
 
 - Navigate graphical tool and artifact headings with Tab or Shift+Tab. Enter opens, Ctrl+C copies source or expanded details, and Esc returns to the draft.

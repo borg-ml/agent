@@ -61,6 +61,12 @@ extern "C" lib "SDL3" fn SDL_CreateRenderer(window: u64, name: CPtr) -> u64;
 extern "C" lib "SDL3" fn SDL_DestroyRenderer(r: u64);
 extern "C" lib "SDL3" fn SDL_DestroyWindow(w: u64);
 extern "C" lib "SDL3" fn SDL_Quit();
+extern "C" lib "SDL3" fn SDL_GetTicksNS() -> u64;
+@c struct Clip { x: i32, y: i32, w: i32, h: i32 }
+extern "C" lib "SDL3" as "SDL_SetRenderClipRect" fn clip_to(r: u64, rect: &mut Clip) -> u8;
+extern "C" lib "SDL3" fn SDL_SetRenderClipRect(r: u64, rect: CPtr) -> u8;
+pub fn ticks() -> u64 { unsafe { SDL_GetTicksNS() } }
+pub fn reduced_motion() -> bool { host::env("BORG_UI_REDUCED_MOTION") == "1" }
 extern "C" lib "SDL3" fn SDL_SetRenderScale(r: u64, x: f32, y: f32) -> u8;
 extern "C" lib "SDL3" fn SDL_SetRenderDrawColor(r: u64, red: u8, green: u8, blue: u8, alpha: u8) -> u8;
 extern "C" lib "SDL3" fn SDL_RenderFillRect(r: u64, rect: &mut Box) -> u8;
@@ -301,6 +307,14 @@ impl Window {
         mut src := Box { x: 0.0, y: ((top - y).f64() / s).f32(), w: image.width.f32(), h: ((end - top.f64()) / s).f32() };
         mut dst := Box { x: x.f32(), y: top.f32(), w: (image.width.f64() * s).f32(), h: (end - top.f64()).f32() };
         unsafe { SDL_RenderTexture(self.renderer, image.texture, &mut src, &mut dst); }
+    }
+
+    pub fn clip_rows(&self, top: i64, height: i64) {
+        mut bounds := Clip { x: 0, y: top.i32(), w: self.width.i32(), h: height.i32() };
+        unsafe { clip_to(self.renderer, &mut bounds); }
+    }
+    pub fn unclip(&self) {
+        unsafe { SDL_SetRenderClipRect(self.renderer, CPtr::null()); }
     }
 
     pub fn present(&self) {
