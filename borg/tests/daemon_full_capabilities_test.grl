@@ -1081,6 +1081,8 @@ fn test_background_waits(t: &mut Tally) {
     second := if lines.len() >= 2 { lines[1].copy() } else { u8[] };
     check(t, contains(&second, b"temporary worker") && contains(&second, b"\"status\":\"finished\"") && contains(&second, b"slow-done"), f"bgwait: await_watchers from the temporary worker waited for py-1 and returned its result ({second.text()})");
     check(t, !contains(&second, b"running_in_background") && !contains(&second, b"not available"), "bgwait: the waiting cell stayed in the foreground past the auto-background delay");
+    (again, result) := d.dispatch_tool(si, b"python", b"{\"code\":\"borg.await_watchers(watch_ids=['py-1'], timeout_ms=500)\"}");
+    check(t, again && contains(result.bytes(), b"slow-done"), f"bgwait: already finished cell still has a result ({result})");
     d.shutdown();
     prov.close(2000);
     rm_rf(root.bytes());

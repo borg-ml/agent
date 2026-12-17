@@ -12488,7 +12488,8 @@ impl Daemon {
             }
             (_, known) := self.watch_status(si, &wait.watch_ids);
             for it in &known {
-                if it.get("error").is_some() {
+                // Finished cells also carry an error field, even on success.
+                if it.get("kind").is_none() && it.get("error").is_some() {
                     return f"await_watchers: unknown watch_id `{jget_str(it, b"watch_id")}` (see list_watchers)";
                 }
             }
