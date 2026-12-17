@@ -261,10 +261,7 @@ fn find_from(s: &[u8], from: u64, delim: &[u8]) -> u64? {
     if from >= s.len() {
         return None;
     }
-    match s[from..s.len()].find(delim) {
-        Some(k) => Some(from + k),
-        None => None,
-    }
+    Some(from + s[from..].find(delim)?)
 }
 
 // Accumulates text under a changing style and cuts a span whenever the style changes.
@@ -308,8 +305,8 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
         }
         if b == b'`' {
             k := run_len(s, i, 96);
-            ticks := s[i..i + k].copy();
-            if let Some(close) = find_from(s, i + k, &ticks) {
+            ticks := s[i..i + k];
+            if let Some(close) = find_from(s, i + k, ticks) {
                 mut lo := i + k;
                 mut hi := close;
                 if (hi - lo >= 2) && (s[lo] == b' ') && (s[hi - 1] == b' ') {
@@ -323,7 +320,7 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
                 i = close + k;
                 continue;
             }
-            o.buf.append(&ticks);
+            o.buf.append(ticks);
             i += k;
             continue;
         }
@@ -338,13 +335,12 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
             }
             mut used: u64 = 0;
             if k >= 2 {
-                delim := s[i..i + 2].copy();
-                if bold || (next_alnum || ((i + 2 < n) && (s[i + 2] != b' '))) && find_from(s, i + 2, &delim).is_some() {
+                if bold || (next_alnum || ((i + 2 < n) && (s[i + 2] != b' '))) && find_from(s, i + 2, s[i..i + 2]).is_some() {
                     bold = !bold;
                     used = 2;
                 }
             }
-            if (k - used >= 1) && (used < k) {
+            if used < k {
                 at := i + used;
                 if italic || ((at + 1 < n) && (s[at + 1] != b' ') && find_from(s, at + 1, s[at..at + 1]).is_some()) {
                     italic = !italic;
@@ -387,12 +383,12 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
         }
         if (b == b'<') && (i + 1 < n) && (s[i + 1..n].starts_with("http") || s[i + 1..n].starts_with("file:")) {
             if let Some(end) = find_from(s, i + 1, ">") {
-                url := s[i + 1..end].copy();
+                url := s[i + 1..end];
                 links.push(url.copy());
                 id := link_base + links.len().u32();
                 saved := o.style;
                 o.set(tui_term::Style { fg: tui_term::LIGHT_BLUE, bg: saved.bg, attrs: saved.attrs | tui_term::ATTR_UNDERLINE }, id);
-                o.buf.append(&url);
+                o.buf.append(url);
                 o.set(saved, 0);
                 i = end + 1;
                 continue;
