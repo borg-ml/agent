@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- The local daemon now supports reviewed Python and Bun cells in separate per-session workers. Output and results are shared with the session. A Run confirmation is single-use and cannot be replayed on reconnect.
+
 - Refreshing a long terminal session keeps the goal in the status bar without repeating the objective at the bottom of the conversation. Scroll back to see the original goal.
 
 - Code Mode can publish Python, JavaScript, TypeScript and HTML source with `borg.show_code` and `borg.show_html`. Both clients can read it after a restart. Publishing or resuming does not execute it.

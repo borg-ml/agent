@@ -49,6 +49,7 @@ use ultrathink;
 use tool_registry;
 use tool_builtins;
 use tool_codemode;
+use tool_cells;
 use tool_dictation;
 use tool_search;
 use tool_cua;
@@ -1175,7 +1176,40 @@ struct Out {
     payload: u8[]
 }
 
+fn append_cell_output(text: &mut string, title: &str, bytes: &[u8]) {
+    if bytes.len() == 0 { return; }
+    text.append(title);
+    mut part := trunc_text(bytes, 14000);
+    for i in part.len() {
+        if (part[i] < 32 && part[i] != 10 && part[i] != 9) || part[i] == 127 { part[i] = 32; }
+    }
+    text.append(&part.text());
+    if part.len() < bytes.len() { text.append("\n[truncated]"); }
+}
+
+fn cell_result(s: &Session, now: u64) -> Block {
+    c := &s.cells;
+    state := if c.running { "Running" } else if c.error == "Cancelled" { "Cancelled" } else if c.error.len() != 0 { "Failed" } else { "Completed" };
+    mut text := f"{state} · {c.runtime} · {now - s.cell_started} ms";
+    if c.namespace_reset { text.append(" · namespace reset"); }
+    append_cell_output(&mut text, "\n", c.stdout.bytes());
+    append_cell_output(&mut text, "\nstderr\n", c.stderr.bytes());
+    if c.value != "null" { append_cell_output(&mut text, "\n→ ", c.value.bytes()); }
+    append_cell_output(&mut text, "\n", c.error.bytes());
+    Block::Notice(borg_types::NoticeBlock { level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO), text, code: "cell.result.v1".to_string() })
+}
+
+struct CellReview {
+    session: u8[],
+    cwd: string,
+    runtime: string,
+    code: string,
+    token: string,
+    expires: u64
+}
+
 struct Peer {
+    review: CellReview?,
     id: u64,
     wire: Wire,
     conn: net_tunnel::Conn,
@@ -1209,6 +1243,7 @@ fn dummy_conn() -> net_tunnel::Conn {
 
 fn new_peer(id: u64, wire: Wire, conn: net_tunnel::Conn, chan: u64) -> Peer {
     Peer {
+        review: None,
         id,
         wire,
         conn,
@@ -1843,6 +1878,10 @@ struct Secret {
 }
 
 struct Session {
+    cells: tool_cells::Cells,
+    cell_block: u64,
+    cell_started: u64,
+    cell_updated: u64,
     sid: SessionId,
     raw: u8[],
     key: string,
@@ -3795,6 +3834,10 @@ impl Daemon {
         turn_state_inferred := has_saved_state || was_running || (info.head_seq.u64() == 0) || info.parent.is_none();
         effort = self.clamp_model_effort(info.provider.bytes(), info.model.bytes(), effort.bytes());
         Session {
+            cells: tool_cells::Cells::new(),
+            cell_block: 0,
+            cell_started: 0,
+            cell_updated: 0,
             sid,
             raw: sid.uuid.as_slice().copy(),
             key: sid.uuid.format(),
@@ -4740,6 +4783,7 @@ impl Daemon {
         mut non_io := false;
         mut any_bg := false;
         for s in &self.sessions {
+            if s.cells.running { timeout = timeout.min(25); }
             if s.turn.active {
                 ph := s.turn.phase;
                 if (ph == Phase::Exec) || (ph == Phase::Python) {
@@ -5016,6 +5060,7 @@ impl Daemon {
         self.step_usage_limit_resumes();
         self.step_bg_shells();
         self.step_bg_cells();
+        self.step_user_cells();
         self.step_mcp_cells();
         self.step_reaping();
         self.step_pushes();
@@ -6400,6 +6445,7 @@ impl Daemon {
             }
         } else if k == kind_u(.FocusSession) {
             m := borg_proto::FocusSession::decode(lane, p) ?? return;
+            self.conns[i].review = None;
             self.conns[i].has_focus = true;
             sid := m.session_id();
             if sid == u8[0; 16] {
@@ -20449,6 +20495,10 @@ impl Daemon {
     // call restarts one and reports namespace_reset.
     pub fn release_idle_code_workers(&mut self, now: u64, idle_ms: u64) {
         for si in self.sessions.len() {
+            if self.sessions[si].cell_block == 0 && self.sessions[si].cell_updated != 0 && now >= self.sessions[si].cell_updated + idle_ms {
+                self.sessions[si].cells.shutdown();
+                self.sessions[si].cell_updated = 0;
+            }
             for i in self.sessions[si].worker.len() {
                 if self.sessions[si].worker[i].is_running() && (now >= self.sessions[si].worker[i].idle_since_ms + idle_ms) {
                     mut w := self.sessions[si].worker.remove(i);
@@ -20593,6 +20643,87 @@ impl Daemon {
     // InvokeExtension: `borg.peer` frames from a paired peer host, and `borg.control` calls. A
     // control call runs `rpc_call`; its `{"ok":true,"result":..}` / `{"ok":false,"error":..}` answer
     // streams back as BlobChunkEvt frames (transferId = the command id), then the command is acked.
+    // Local IPC gives same-user authority, not a sandbox. Review grants a short-lived,
+    // one-shot capability on this connection. Outbox replay cannot start another job.
+    fn user_cell(&mut self, i: u64, cmd: &[u8], sid: &[u8], action: &[u8], data: &[u8]) -> string {
+        if self.conns[i].wire != Wire::Local || !self.conns[i].welcomed || sid.len() != 16 ||
+            self.conns[i].focus != sid || !self.conns[i].subscribed(sid) {
+            return "Cells need a focused session on the local daemon".to_string();
+        }
+        si := self.find_session(sid) ?? return "Unknown session".to_string();
+        if action == "stop" {
+            block := self.sessions[si].cell_block;
+            if block == 0 || data != f"{block}".bytes() || !self.sessions[si].cells.cancel() {
+                return "That cell is no longer running".to_string();
+            }
+            return "".to_string();
+        }
+        prior := self.conns[i].review.replace(None);
+        if self.sessions[si].archived || self.sessions[si].cells.running {
+            return "Session archived or cell already running".to_string();
+        }
+        now := mono_ms();
+        if action.starts_with("review.") {
+            lang := action[7..];
+            if borg_artifact::marker(lang).len() == 0 || !data.is_utf8() || !borg_artifact::valid(data) {
+                return "Invalid cell language or source".to_string();
+            }
+            token := uuid_text(&new_uuid());
+            cwd := self.sessions[si].cwd.to_string();
+            result := jobj(json::Member[jm("token", jstr(token.bytes())), jm("code", jstr(data)),
+                jm("cwd", jstr(cwd.bytes())), jm("runtime", jstr(lang))]);
+            self.conns[i].review = Some(CellReview { session: sid.copy(), cwd, code: data.text(), runtime: lang.text(), token, expires: now + 120000 });
+            self.control_blob(i, cmd, jobj(json::Member[jm("ok", jbool(true)), jm("result", result)]));
+            return "".to_string();
+        }
+        review := prior ?? return "Review the source again".to_string();
+        if action != "run" || review.session != sid || data != review.token.bytes() || now >= review.expires ||
+            review.cwd != self.sessions[si].cwd { return "Cell review expired or changed".to_string(); }
+        if self.is_storage_degraded() { return "Cannot save the run".to_string(); }
+        mut active: u64 = 0;
+        for s in &self.sessions { if s.cells.running { active += 1; } }
+        if active >= 8 { return "Too many active cells".to_string(); }
+        marker := borg_artifact::marker(review.runtime.bytes());
+        mut saved := false;
+        mut k := self.sessions[si].blocks.len();
+        while k > 0 {
+            k -= 1;
+            if let Block::Notice(n) = &self.sessions[si].blocks[k].block {
+                if n.code == marker {
+                    saved = n.text == review.code && !self.sessions[si].blocks[k].mem_only;
+                    break;
+                }
+            }
+        }
+        if !saved && self.notice(si, 0, borg_proto::NOTICE_LEVEL_INFO, review.code.bytes(), marker.bytes()) == 0 {
+            return "Could not save source".to_string();
+        }
+        cfg := self.make_worker_config(si, review.runtime.bytes());
+        error := self.sessions[si].cells.start(cfg, review.runtime.bytes(), review.code.bytes(), 120000, true);
+        if error.len() != 0 { return error; }
+        self.sessions[si].cell_started = now;
+        self.sessions[si].cell_updated = now;
+        output := cell_result(&self.sessions[si], now);
+        id := self.block_open(si, 0, output);
+        self.sessions[si].cell_block = id;
+        "".to_string()
+    }
+
+    fn step_user_cells(&mut self) {
+        now := mono_ms();
+        for si in self.sessions.len() {
+            id := self.sessions[si].cell_block;
+            if id == 0 || now < self.sessions[si].cell_updated + 40 || !self.sessions[si].cells.poll() { continue; }
+            self.sessions[si].cell_updated = now;
+            output := cell_result(&self.sessions[si], now);
+            self.block_replace(si, id, output);
+            if !self.sessions[si].cells.running {
+                self.block_commit(si, id);
+                self.sessions[si].cell_block = 0;
+            }
+        }
+    }
+
     fn on_invoke(&mut self, i: u64, f: &net_tunnel::Inbound) {
         if let Some(pf) = rt_peers::unwrap_frame(f) {
             self.on_peer_frame(i, pf);
@@ -20600,6 +20731,15 @@ impl Daemon {
         }
         m := borg_proto::InvokeExtension::decode(f.lane.u64(), &f.payload) ?? return;
         cmd := own(m.client_cmd_id());
+        if m.extension_id_bytes() == b"borg.user_cell" {
+            error := self.user_cell(i, &cmd, m.session_id(), m.action_bytes(), m.payload());
+            if error.len() > 0 {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_INVALID_TOKEN, error.bytes());
+            } else {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, 0, b"", 0, b"");
+            }
+            return;
+        }
         if m.extension_id_bytes() != b"borg.control" {
             self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_UNKNOWN_KIND, b"unknown extension");
             return;
@@ -20626,16 +20766,20 @@ impl Daemon {
                 body = jobj(json::Member[jm("ok", jbool(false)), jm("error", jstr(b"payload must be a JSON object"))]);
             }
         }
+        self.control_blob(i, &cmd, body);
+        self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, 0, b"", 0, b"");
+    }
+
+    fn control_blob(&mut self, i: u64, cmd: &[u8], body: json::Value) {
         text := json::to_text(&body);
         data := text.bytes();
         total := data.len();
         mut off: u64 = 0;
         while off < total {
             n := (total - off).min(net_tunnel::BLOB_CHUNK_DATA);
-            self.send(i, .BlobChunkEvt, enc_blob_chunk(&cmd, off, total, &data[off..off + n]) ?? u8[]);
+            self.send(i, .BlobChunkEvt, enc_blob_chunk(cmd, off, total, &data[off..off + n]) ?? u8[]);
             off += n;
         }
-        self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, 0, b"", 0, b"");
     }
 
     // The session a control call names (`session_id`: UUID text or 32 hex digits).

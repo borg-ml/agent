@@ -1,0 +1,204 @@
+// One instance per session. Local, trusted user execution, not a sandbox.
+// Nothing starts until the caller confirms this exact source and runtime.
+module tool_cells;
+use tool_codemode;
+use tool_builtins;
+use thread;
+use chan;
+use rc;
+use sync;
+use json;
+
+struct Job {
+    config: tool_codemode::WorkerConfig,
+    runtime: string,
+    code: string,
+    deadline: u64
+}
+
+struct Update {
+    stdout: string,
+    stderr: string,
+    value: string,
+    error: string,
+    done: bool,
+    reset: bool
+}
+
+struct Shared {
+    jobs: chan::Channel<Job>,
+    cancel: Mutex<bool>,
+    latest: Mutex<Update?>
+}
+
+type Supervisor = rc::Arc<Shared>;
+
+pub struct Cells {
+    pool: Supervisor[],
+    pub runtime: string,
+    pub running: bool = false,
+    pub stdout: string,
+    pub stderr: string,
+    pub value: string,
+    pub error: string,
+    pub namespace_reset: bool = false
+}
+
+impl Cells {
+    pub fn new() -> Cells {
+        Cells { pool: Supervisor[], runtime: "".to_string(), stdout: "".to_string(),
+            stderr: "".to_string(), value: "".to_string(), error: "".to_string(), .. }
+    }
+
+    // Empty means accepted. Refusals never change the current or last result.
+    pub fn start(&mut self, config: tool_codemode::WorkerConfig, runtime: &[u8], code: &[u8],
+        timeout_ms: u64, confirmed: bool) -> string {
+        if !confirmed { return "Explicit user confirmation required".to_string(); }
+        if self.running { return "A cell is already running".to_string(); }
+        if runtime != "python" && runtime != "javascript" && runtime != "typescript" {
+            return "Expected python, javascript or typescript".to_string();
+        }
+        if code.len() > 16384 || code.trim().len() == 0 || !code.is_utf8() { return "Invalid cell source".to_string(); }
+        if self.pool.len() == 0 {
+            empty: Update? = None;
+            s := rc::Arc::new(Shared { jobs: chan::bounded<Job>(1), cancel: Mutex::new(false), latest: Mutex::new(empty) });
+            peer := s.clone();
+            mut cfg := thread::config();
+            cfg.name = "borg-cells".text();
+            t := thread::spawn<u64>(cfg, [move peer] |ctx: &thread::Ctx| -> u64 {
+                supervise(peer.get());
+                0
+            }) ?? return "Cannot start cell supervisor".to_string();
+            t.detach();
+            self.pool.push(s);
+        }
+        limit := if timeout_ms == 0 { 120000 } else { timeout_ms.min(1800000) };
+        job := Job { config, runtime: runtime.text(),
+            code: code.text(), deadline: tool_builtins::now_ms() + limit };
+        s := self.pool[0].get();
+        s.cancel.lock(|flag| { flag.* = false; });
+        s.jobs.try_send(job) ?? return "Cell supervisor unavailable".to_string();
+        self.running = true;
+        self.runtime = runtime.text();
+        self.stdout = "".to_string();
+        self.stderr = "".to_string();
+        self.value = "".to_string();
+        self.error = "".to_string();
+        self.namespace_reset = false;
+        "".to_string()
+    }
+
+    // Consume at most one snapshot. Slow readers skip previews, never the result.
+    pub fn poll(&mut self) -> bool {
+        if !self.running { return false; }
+        s := self.pool[0].get();
+        let Some(update) = (s.latest.try_lock(|slot| slot.replace(None)) ?? None) else { return false; };
+        self.stdout = update.stdout;
+        self.stderr = update.stderr;
+        self.value = update.value;
+        self.error = update.error;
+        self.namespace_reset = update.reset;
+        self.running = !update.done;
+        true
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        if !self.running { return false; }
+        self.pool[0].get().cancel.lock(|flag| { flag.* = true; });
+        true
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.pool.len() != 0 {
+            self.pool[0].get().jobs.close();
+            self.pool.clear();
+        }
+        self.running = false;
+    }
+}
+
+impl Drop for Cells {
+    fn drop(&mut self) { self.shutdown(); }
+}
+
+// Keep the spawning thread alive for both interpreters. Startup waits for hello
+// and kill waits for reap; neither may run on the daemon thread.
+fn supervise(s: &Shared) {
+    mut workers := tool_codemode::CodeWorker[];
+    loop {
+        let Some(job) = (s.jobs.recv() ?? None) else { break; };
+        if s.jobs.is_closed() { break; }
+        cfg := job.config;
+        mut i: u64 = 0;
+        while i < workers.len() && workers[i].config.runtime != cfg.runtime { i += 1; }
+        changed := i < workers.len() && (workers[i].config.cwd != cfg.cwd || workers[i].config.script != cfg.script);
+        if i == workers.len() {
+            workers.push(tool_codemode::CodeWorker::new(cfg));
+        } else if changed {
+            workers[i].kill();
+            workers[i] = tool_codemode::CodeWorker::new(cfg);
+        }
+        workers[i].deny_host = true;
+        mut result := evaluate(s, &mut workers[i], job.runtime.bytes(), job.code.bytes(), job.deadline);
+        if changed { result.reset = true; }
+        s.latest.lock([move result] |slot| { slot.* = Some(result); });
+    }
+    for i in workers.len() { workers[i].kill(); }
+}
+
+fn bounded(text: &str) -> string {
+    if text.bytes().len() <= 65536 { return text.to_string(); }
+    mut prefix := text.bytes()[..65512].to_text_lossy();
+    prefix.append("\n[truncated]");
+    prefix
+}
+
+fn failed(reason: string) -> Update {
+    Update { stdout: "".to_string(), stderr: "".to_string(), value: "".to_string(), error: reason, done: true, reset: false }
+}
+
+fn cancelled(s: &Shared) -> bool {
+    s.jobs.is_closed() || s.cancel.lock(|flag| flag.*)
+}
+
+fn evaluate(s: &Shared, worker: &mut tool_codemode::CodeWorker, runtime: &[u8], code: &[u8], deadline: u64) -> Update {
+    if cancelled(s) { return failed("Cancelled".to_string()); }
+    ctx := tool_builtins::new_context(worker.config.cwd.bytes(), .Manual) ?? return failed("Invalid workspace".to_string());
+    match worker.start() {
+        e: tool_builtins::ToolError => { return failed(bounded(&e.show())); },
+        _ => {}
+    }
+    if cancelled(s) { return failed("Cancelled".to_string()); }
+    now := tool_builtins::now_ms();
+    if now >= deadline { return failed("Timed out".to_string()); }
+    mut run := worker.begin_eval_as(runtime, code, deadline - now);
+    mut deny := |op: &[u8], args: &json::Value| -> tool_codemode::HostReply { .Err("Host tools disabled".to_string()) };
+    mut sent: u64 = 0;
+    while !worker.poll_eval(&mut run, &ctx, &mut deny) {
+        stop := cancelled(s);
+        if stop || tool_builtins::now_ms() >= deadline {
+            worker.kill();
+            run.outcome.namespace_reset = true;
+            run.outcome.error = if stop { "Cancelled".to_string() } else { "Timed out".to_string() };
+            break;
+        }
+        n := run.outcome.stdout.len() + run.outcome.stderr.len();
+        if n != sent {
+            sent = n;
+            preview := Update { stdout: bounded(&run.outcome.stdout), stderr: bounded(&run.outcome.stderr),
+                value: "".to_string(), error: "".to_string(), done: false, reset: run.outcome.namespace_reset };
+            s.latest.lock([move preview] |slot| { slot.* = Some(preview); });
+        }
+        tool_builtins::wait_fds(&[worker.stdout_fd().i64(), worker.stderr_fd().i64()], 1, 10);
+    }
+    out := run.outcome;
+    mut result := Update { stdout: bounded(&out.stdout), stderr: bounded(&out.stderr), value: "".to_string(),
+        error: bounded(&out.error), done: true, reset: out.namespace_reset };
+    if out.ok {
+        value := json::to_text(&out.value);
+        result.value = if value.len() <= 65536 { value } else { "\"[value exceeds 64 KiB]\"".to_string() };
+    } else if result.error.len() == 0 {
+        result.error = bounded(&out.error_type);
+    }
+    result
+}

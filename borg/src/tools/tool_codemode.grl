@@ -389,6 +389,8 @@ enum Read {
 
 pub struct CodeWorker {
     pub config: WorkerConfig,
+    // Local user cells: no host dispatch, including the builtins served before fallback.
+    pub deny_host: bool,
     proc: ffi_sys::BorgProc,
     running: bool,
     started_before: bool,
@@ -480,6 +482,7 @@ impl CodeWorker {
     pub fn new(config: WorkerConfig) -> CodeWorker {
         CodeWorker {
             config,
+            deny_host: false,
             proc: ffi_sys::BorgProc {
                 id: ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 },
                 pgid: -1,
@@ -903,10 +906,21 @@ impl CodeWorker {
                 .Frame(m) => {
                     kind := field_str(&m, b"type");
                     if kind == "host_call" {
-                        self.serve_host_call_async(ctx, &m, run, fallback);
+                        if self.deny_host {
+                            self.send_host_reply(field_str(&m, b"id"), HostReply::Err("Host tools are disabled for user cells".to_string()), b"");
+                        } else {
+                            self.serve_host_call_async(ctx, &m, run, fallback);
+                        }
                     } else if (kind == "output") && (field_str(&m, b"id") == run.id) {
                         txt := field_str(&m, b"text");
-                        if txt.len() > 0 {
+                        if self.deny_host {
+                            // Preserve separate bounded previews until the final result replaces them.
+                            if field_str(&m, b"stream") == "stderr" {
+                                if run.outcome.stderr.len() + txt.len() <= 65536 { run.outcome.stderr.append(&txt); }
+                            } else if run.outcome.stdout.len() + txt.len() <= 65536 {
+                                run.outcome.stdout.append(&txt);
+                            }
+                        } else if txt.len() > 0 {
                             run.push_live_output(txt.bytes());
                         }
                     } else if (kind == "result") && (field_str(&m, b"id") == run.id) {
