@@ -11934,7 +11934,14 @@ impl Daemon {
                 ]));
                 out_tail := trunc_text(&sh.stdout, 1000).text();
                 err_tail := trunc_text(&sh.stderr, 500).text();
-                note := f"Background shell {sh.id} (`{sh.cmd}`) finished with exit {sh.exit_code}. stdout: {out_tail} stderr: {err_tail}";
+                outcome := if sh.timed_out {
+                    f"timed out after {dur} ms"
+                } else if sh.signal != 0 {
+                    f"terminated by signal {sh.signal}"
+                } else {
+                    f"finished with exit {sh.exit_code}"
+                };
+                note := f"Background shell {sh.id} (`{sh.cmd}`) {outcome}. stdout: {out_tail} stderr: {err_tail}";
                 self.sessions[si].pending_bg_notes.push(note.bytes().text());
                 self.save_session_prefs(si);
                 if self.sessions[si].parent.len() > 0 {

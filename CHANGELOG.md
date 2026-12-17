@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Background shell notifications now distinguish a timeout or terminating signal from a normal exit instead of reporting `exit -1`.
+
 - **Grail 0.9.0 toolchain:** bumped `borg/.grail-toolchain` from `2841a85d7` to `9db606e17` (Grail 0.9.0) and bound the `get_message_status` results in `rt_context_subagents_test.grl` before calling `.wake`/`.to.eq` (0.9 rejects field access through a method-call temporary in that expression).
 
 - **Shared sessions:** Ctrl+R or `/resume` now lets you choose a paired computer and join a running session from another window. `borg --peer <host-id> resume <session-uuid>` reconnects directly. The TUI keeps caches and drafts separate by host and retries available LAN, Tailscale and secure relay routes.
