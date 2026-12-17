@@ -4,7 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
-n- Build Borg with Grail `27add3cdc`. Updated the generated protocol codec, worker synchronization and explicit copy semantics without changing the wire format.
+
+- Build Borg with Grail `27add3cdc`. Updated the generated protocol codec, worker synchronization and explicit copy semantics without changing the wire format.
 
 - Background compaction now starts preparing a checkpoint at 90% rather than 65% of the usable context budget. Output reserves, the point where history is replaced, and explicit `background_threshold_percent` settings are unchanged.
 
