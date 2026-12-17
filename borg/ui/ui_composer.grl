@@ -14,6 +14,8 @@ pub struct Composer {
     rejected: bool = false,
     first: u64 = 0,
     lines: ui_type::Line[],
+    layout_scale: f64 = 0.0,
+    display: u8[] = [],
     top: i64 = 0,
     left: i64 = 0,
     width: i64 = 0,
@@ -21,7 +23,7 @@ pub struct Composer {
 }
 
 pub fn new(id: borg_types::Uuid) -> Composer {
-    Composer { id, runtime: "".to_string(), editor: ui_edit::empty(), lines: [], .. }
+    Composer { id, runtime: "".to_string(), editor: ui_edit::multiline(), lines: [], .. }
 }
 
 fn edge(line: &ui_type::Line, index: u64, scale: f64) -> i64 {
@@ -60,7 +62,7 @@ impl Composer {
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser) -> i64 {
         if self.sent && !app.pending {
-            if app.error.len() == 0 { self.editor = ui_edit::empty(); }
+            if app.error.len() == 0 { self.editor = ui_edit::multiline(); }
             self.sent = false;
         }
         width := (w.width - 48).min(780);
@@ -69,11 +71,16 @@ impl Composer {
         s := w.scale;
         code := self.runtime.len() > 0;
         style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * s, weight: 400.0, tabular: false };
-        display := self.editor.display();
-        self.width = width;
+        // New transcript output should not reshape an unchanged draft.
+        if self.layout_scale != s || self.width != width || self.composing() || self.display[..] != self.editor.text() {
+            self.display = self.editor.display();
+            self.layout_scale = s;
+            self.width = width;
+            self.lines = if code { ui_type::layout(&w.mono, &self.display, style, (width - 86).f64() * s) }
+                else { ui_type::layout(&w.font, &self.display, style, (width - 86).f64() * s) };
+        }
+        display := self.display[..];
         self.left = x;
-        self.lines = if code { ui_type::layout(&w.mono, &display, style, (width - 86).f64() * s) }
-            else { ui_type::layout(&w.font, &display, style, (width - 86).f64() * s) };
         a := self.editor.anchor();
         b := self.editor.caret();
         marked := self.composing();
@@ -111,9 +118,9 @@ impl Composer {
         if app.error.len() > 0 {
             w.label(x, height - 17, width, &app.error, 0xffb28a, 13.0, 450.0);
         } else if self.rejected || self.lines.len() == 0 {
-            w.label(x, height - 17, width, if code { "Invalid edit or over 4096 bytes" } else { "Use one LTR paragraph, up to 4096 bytes" }, 0xffb28a, 13.0, 450.0);
+            w.label(x, height - 17, width, "Invalid edit or over 4096 bytes", 0xffb28a, 13.0, 450.0);
         } else {
-            hint := if code { "Ctrl+Enter   Review      Esc   Discard cell" } else if app.transcript.running_cell() != 0 { "Ctrl+Shift+.   Stop cell      F5   Edit cell" } else if app.running { "Ctrl+.   Stop      Enter   Steer" } else { "Enter   Send      F5   Edit cell      Esc   Sessions" };
+            hint := if code { "Ctrl+Enter   Review      Esc   Discard cell" } else if app.transcript.running_cell() != 0 { "Ctrl+Shift+.   Stop cell      F5   Edit cell" } else if app.running { "Ctrl+.   Stop      Enter   Steer" } else { "Enter   Send      Shift+Enter   New line      F5   Edit cell      Esc   Sessions" };
             w.label(x, height - 17, width, hint, 0x97a5b5, 13.0, 450.0);
         }
         if code { self.top - 43 } else { self.top - 17 }
@@ -133,12 +140,20 @@ impl Composer {
         }
     }
 
+    pub fn multiline(&self) -> bool { self.lines.len() > 1 || self.composing() }
+
     pub fn key(&mut self, app: &mut ui_sessions::Browser, code: u32, mods: u32) {
         if app.pending || self.composing() { return; }
         ctrl := (mods & 0xc0) != 0;
+        if code == 40 && !ctrl && (self.runtime.len() > 0 || (mods & 3) != 0) {
+            self.input(0x303, "\n");
+            return;
+        }
+        if (code == 81 || code == 82) && self.multiline() {
+            self.editor.vertical(&self.lines, code == 81, (mods & 3) != 0);
+            return;
+        }
         if self.runtime.len() > 0 {
-            if code == 40 && !ctrl { self.input(0x303, "\n"); return; }
-            if code == 81 || code == 82 { self.editor.vertical(&self.lines, code == 81, (mods & 3) != 0); return; }
             if code == 43 {
                 self.runtime = if self.runtime == "python" { "javascript".text() } else if self.runtime == "javascript" { "typescript".text() } else { "python".text() };
                 return;

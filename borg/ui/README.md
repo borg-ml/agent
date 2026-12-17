@@ -26,11 +26,13 @@ End follows new messages. The conversation includes published code and cell resu
 Drag to select visible transcript text; Ctrl+C copies the original text
 without headings, images or extra newlines from visual wrapping.
 Enter sends the draft (or steers a running turn); Ctrl+. stops that turn.
-The composer accepts one paragraph up to 4096 UTF-8 bytes. Use Ctrl+A/C/X/V
+Shift+Enter inserts a newline. Up/Down move within a multiline draft;
+Page Up/Down still scroll the transcript. The composer accepts up to
+4096 UTF-8 bytes including pasted line breaks. Use Ctrl+A/C/X/V
 for selection and clipboard, Shift+Left/Right to extend, and click to place
 the caret. Drafts are per session, in memory only, and clear on acknowledgement.
 If delivery is unknown after a disconnect, inspect the transcript before
-resending. Use the TUI for tools, approvals, attachments and new sessions.
+resending. Use the TUI for tools, approvals and attachments.
 
 Click an Edit cell heading, or press F5 in chat to edit the latest source
 (default Python if none). The multiline cell editor is independent of your
