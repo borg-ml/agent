@@ -1722,29 +1722,6 @@ fn is_codemode_label(raw: &[u8]) -> bool {
     (norm == "runtime_exec") || (norm == "python")
 }
 
-// Rendered transcript row of the item with index `item_idx` (its first row), or none when that
-// item has no visible row (collapsed away or not rendered yet).
-pub fn row_of_item(m: &Model, item_idx: u64) -> u64? {
-    for r in &m.rendered.rows {
-        if (r.entry_idx < m.entry_items.len()) && (m.entry_items[r.entry_idx] == item_idx) {
-            return Some(r.start);
-        }
-    }
-    None
-}
-
-// Index of the newest failed tool item in the transcript, or none when every action succeeded.
-pub fn last_failed_item(m: &Model) -> u64? {
-    mut k := m.items.len();
-    while k > 0 {
-        k -= 1;
-        if (m.items[k].kind == .Tool) && (m.items[k].status == tui_render::TOOL_FAILED) {
-            return Some(k);
-        }
-    }
-    None
-}
-
 pub fn resolve_focused_tool(m: &Model) -> u64? {
     if m.focused_tool_bid != 0 {
         for i, it in &m.items {
@@ -2987,13 +2964,6 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     i.billing_label = billing_for_active(m, &i.model);
     i.watches_count = m.watches_count;
     i.shells_count = m.shells_count;
-    mut failed_count: u64 = 0;
-    for it in &m.items {
-        if (it.kind == .Tool) && (it.status == tui_render::TOOL_FAILED) {
-            failed_count += 1;
-        }
-    }
-    i.failed_count = failed_count;
     i.cwd = m.cwd.copy();
     i.home = m.home.copy();
     i.git = match &m.git { Some(g) => Some(g.dup()), None => None };
