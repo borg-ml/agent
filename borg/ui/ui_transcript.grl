@@ -16,7 +16,9 @@ pub struct Message {
     // Zero for text, one for caption-only, otherwise reserved image lines.
     pub image_rows: u64 = 0,
     // Byte starts after the first fragment. Common short messages need none.
-    pub cuts: u64[] = []
+    pub cuts: u64[] = [],
+    pub detail: string = "".to_string(),
+    pub expanded: bool = false
 }
 
 impl Message {
@@ -36,6 +38,10 @@ impl Message {
         }
     }
 
+    pub fn last_part(&self) -> u64 {
+        if self.detail.len() > 0 && !self.expanded { 0 } else { self.cuts.len() }
+    }
+
     // Reader offsets reserve zero for a heading, then count bytes from one.
     pub fn fragment(&self, offset: u64) -> u64 {
         mut lo: u64 = 0;
@@ -48,8 +54,41 @@ impl Message {
     }
 }
 
-// Only conversation and explicitly published sources. Neither tool output nor thinking is a chat message.
+// Tool and diff previews stay distinct from runnable sources. Never surface thinking.
 fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
+    if block.has_tool_call_card() {
+        c := block.tool_call_card();
+        status := c.status().u16();
+        state := if status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
+            else if status == borg_proto::TOOL_STATUS_SUCCEEDED { "Done" }
+            else if status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
+            else if status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" } else { "Pending" };
+        mut title := f"{c.tool_name()}   ·   {state}";
+        if c.has_exit_code() { title.append(&f"   ·   exit {c.exit_code()}"); }
+        if c.has_duration_ms() { title.append(&f"   ·   {c.duration_ms()} ms"); }
+        mut text := if c.input_preview().len() > 0 && c.input_preview().starts_with(c.summary()) && c.input_preview() != c.summary() {
+            "".text()
+        } else { c.summary().to_string() };
+        if c.input_preview().len() > 0 && c.input_preview() != c.summary() {
+            if text.len() != 0 { text.append("\n"); }
+            text.append("Input\n");
+            text.append(c.input_preview());
+        }
+        if c.output_preview().len() > 0 {
+            if text.len() != 0 { text.append("\n"); }
+            text.append("Output\n");
+            text.append(c.output_preview());
+        }
+        if c.input_preview().starts_with("--- ") {
+            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, streaming, .. });
+        }
+        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, streaming, .. });
+    }
+    if block.has_diff_hunk() {
+        d := block.diff_hunk();
+        return Some(Message { block_id: id, user: false, language: "diff", text: d.unified().to_string(),
+            detail: f"Diff   ·   {d.path()}", streaming, .. });
+    }
     if block.has_image_ref() {
         im := block.image_ref();
         mut row := Message { block_id: id, user: false, text: im.alt().to_string(), streaming, .. };
@@ -153,6 +192,14 @@ impl Transcript {
 
     pub fn language(&self, i: u64) -> string { self.rows[i].language.text() }
 
+    pub fn toggle(&mut self, id: u64) -> bool {
+        i := self.locate(id);
+        if i >= self.rows.len() || self.rows[i].block_id != id || self.rows[i].detail.len() == 0 { return false; }
+        self.rows[i].expanded = !self.rows[i].expanded;
+        self.revision += 1;
+        true
+    }
+
     pub fn running_cell(&self) -> u64 { self.running }
 
     // Copy source bytes, preserving hard breaks but not visual wraps or UI labels.
@@ -163,7 +210,7 @@ impl Transcript {
         mut out := u8[];
         for i in lo..(hi + 1) {
             row := &self.rows[i];
-            if row.image_rows > 0 { continue; }
+            if row.image_rows > 0 || (row.detail.len() != 0 && !row.expanded) { continue; }
             a := if i == lo { start } else { 0 };
             b := if i == hi { end } else { row.text.len() };
             if b < a || b > row.text.len() { return []; }
@@ -203,7 +250,11 @@ impl Transcript {
             block := if commit { borg_proto::RenderBlockCommit::root(&m).block() } else { delta.block() };
             if self.running == id { self.running = 0; }
             if let Some(row) = message(id, block, !commit) {
-                if found { self.rows[at] = row; } else { self.rows.insert(at, row); }
+                if found {
+                    expanded := self.rows[at].expanded;
+                    self.rows[at] = row;
+                    self.rows[at].expanded = expanded;
+                } else { self.rows.insert(at, row); }
                 if !commit && self.rows[at].language == "result" && self.rows[at].text.starts_with("Running · ") { self.running = id; }
                 self.revision += 1;
             } else {

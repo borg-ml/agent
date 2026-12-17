@@ -11,6 +11,7 @@ use ui_sessions;
 struct Row {
     block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
     picture: bool = false,
+    tint: u32 = 0,
     line: ui_type::Line = ui_type::Line { start: 0, end: 0, advance: 0.0, clusters: [] }
 }
 
@@ -44,6 +45,14 @@ pub fn new() -> Reader {
 }
 
 fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64) {
+    if msg.detail.len() > 0 {
+        if part == 0 {
+            prefix := if msg.expanded { "−" } else { "+" };
+            rows.push(Row { code: true, block: msg.block_id, start: 0, text: f"{prefix}   {msg.detail}",
+                heading: true, user: false, tint: 0xb2bfcd, .. });
+        }
+        if !msg.expanded { return; }
+    }
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image".text() } else { msg.text.to_string() };
         rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, .. });
@@ -56,7 +65,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     b := msg.text.bytes();
     code := msg.language.len() != 0;
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
-    if part == 0 {
+    if part == 0 && msg.detail.len() == 0 {
         role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
         title := if msg.language == "result" { "Cell output".text() } else if msg.language == "html" { "HTML   ·   Open isolated view".text() } else if code { f"{msg.language}   ·   Edit cell" } else { role.text() };
         rows.push(Row { code, block: msg.block_id, start: 0, text: title, heading: true, user: msg.user, .. });
@@ -80,7 +89,13 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
         }
         l.end -= l.start;
         l.start = 0;
-        rows.push(Row { code, block: msg.block_id, start: start + 1, text: b[start..(start + l.end)].text(), heading: false, user: msg.user, line: l, .. });
+        text := b[start..(start + l.end)].text();
+        mut tint: u32 = 0;
+        if msg.language == "diff" {
+            if text.starts_with("+") { tint = 0x76dfc2; }
+            if text.starts_with("-") { tint = 0xff9c9c; }
+        }
+        rows.push(Row { code, block: msg.block_id, start: start + 1, text, heading: false, user: msg.user, line: l, tint, .. });
     }
 
 }
@@ -98,7 +113,7 @@ impl Reader {
         mut at := if self.follow { t.len() - 1 } else { t.locate(self.block).min(t.len() - 1) };
         mut batch := Row[];
         msg := t.view(at);
-        mut part := if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
+        mut part := if msg.detail.len() > 0 && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
         append(&mut batch, w, msg, part, width);
         mut last := at;
         mut tail := part;
@@ -113,7 +128,7 @@ impl Reader {
         self.step = 0;
         while index < 0 && (at > 0 || part > 0) {
             if part > 0 { part -= 1; }
-            else { at -= 1; part = t.view(at).cuts.len(); }
+            else { at -= 1; part = t.view(at).last_part(); }
             mut previous := Row[];
             append(&mut previous, w, t.view(at), part, width);
             index += previous.len().i64();
@@ -122,12 +137,12 @@ impl Reader {
         }
         index = index.max(0);
         while batch.len() < index.u64() + capacity {
-            if tail < t.view(last).cuts.len() { tail += 1; }
+            if tail < t.view(last).last_part() { tail += 1; }
             else if last + 1 < t.len() { last += 1; tail = 0; }
             else { break; }
             append(&mut batch, w, t.view(last), tail, width);
         }
-        self.follow = last + 1 == t.len() && tail == t.view(last).cuts.len() && index.u64() + capacity >= batch.len();
+        self.follow = last + 1 == t.len() && tail == t.view(last).last_part() && index.u64() + capacity >= batch.len();
         start := index.u64().min(batch.len() - batch.len().min(capacity));
         self.block = batch[start].block;
         self.offset = batch[start].start;
@@ -136,6 +151,16 @@ impl Reader {
             if j >= start && j < start + capacity { self.rows.push(r); }
             j += 1;
         }
+    }
+
+    pub fn focus(&mut self, block: u64) {
+        // Keep the clicked heading in the same place as details expand below it.
+        for i in self.rows.len() {
+            if self.rows[i].block == block { self.step = -i.i64(); break; }
+        }
+        self.block = block;
+        self.offset = 0;
+        self.follow = false;
     }
 
     pub fn clear_selection(&mut self) {
@@ -216,9 +241,9 @@ impl Reader {
                 }
             }
             if row.heading {
-                w.label(left, y, width, &row.text, if row.user { 0x97a5b5 } else { 0x76dfc2 }, 13.0, 600.0);
+                w.label(left, y, width, &row.text, if row.tint != 0 { row.tint } else if row.user { 0x97a5b5 } else { 0x76dfc2 }, 13.0, 600.0);
             } else if row.code {
-                w.code(left, y, width, &row.text, 0xd9dfeb);
+                w.code(left, y, width, &row.text, if row.tint == 0 { 0xd9dfeb } else { row.tint });
             } else {
                 w.label(left, y, width, &row.text, 0xe4e9ef, 15.0, 400.0);
             }

@@ -7,6 +7,8 @@ Git comparison.
 
 - Run Linux shell scripts longer than 128 KiB without hitting the per-argument limit. Reject embedded NUL bytes instead of silently running a truncated command.
 
+- Click a tool heading in `borg ui` to inspect its status, input, output and native edit diffs. Hidden tool text stays out of transcript copies.
+
 - Ctrl+K searches local sessions by title or directory in the graphical client. Escape returns to the current draft.
 
 - Keep graphical separators one physical pixel thick at fractional scales. The session heading uses a larger optical size on supporting variable fonts.

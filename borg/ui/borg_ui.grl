@@ -254,7 +254,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
                 reader.clear_selection();
                 block := reader.heading(e.x.i64(), e.y.i64(), w.width);
                 if block != 0 && !drafts[draft].composing() {
-                    if let Some(m) = app.transcript.get(app.transcript.locate(block)) {
+                    if app.transcript.toggle(block) {
+                        reader.focus(block);
+                    } else if let Some(m) = app.transcript.get(app.transcript.locate(block)) {
                         if m.block_id == block && m.language == "html" {
                             app.error = viewer.open(m.text.bytes()).to_string();
                         } else { editing = cell.edit(app, block); }
