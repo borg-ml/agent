@@ -1799,7 +1799,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     mut fg_waiting := false;
     mut bg_count: u64 = 0;
     mut inactive_count: u64 = 0;
-    mut failed := false;
+    mut failed_count: u64 = 0;
     mut started: u64 = 0;
     mut ended: u64 = 0;
     mut first_time := u8[];
@@ -1837,7 +1837,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
                 inactive_count += 1;
             }
             if t.status == TOOL_FAILED {
-                failed = true;
+                failed_count += 1;
             }
             if (t.started_ms != 0) && ((started == 0) || (t.started_ms < started)) {
                 started = t.started_ms;
@@ -2002,9 +2002,14 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
         tui_term::push_dec(&mut state_tag, inactive_count);
         state_tag.append(" inactive");
         state_style = tui_term::fg(tui_term::DARK_GRAY);
-    } else if failed {
-        glyph = "! ";
-        glyph_style = tui_term::fg(tui_term::RED);
+    }
+    // A failure in the group is a quiet count beside the normal glyph, never an exclamation that
+    // replaces the whole group's state; the status row keeps a persistent failed count too.
+    mut failed_tag := u8[];
+    if failed_count > 0 {
+        failed_tag.append(" · ");
+        tui_term::push_dec(&mut failed_tag, failed_count);
+        failed_tag.append(" failed");
     }
     mut bg_extra := u8[];
     if running && (bg_count > 0) {
@@ -2037,6 +2042,9 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     hspans.push(span(&count, sty(tui_term::WHITE, tui_term::ATTR_BOLD)));
     if state_tag.len() != 0 {
         hspans.push(span(&state_tag, state_style));
+    }
+    if failed_tag.len() != 0 {
+        hspans.push(span(&failed_tag, tui_term::fg(tui_term::LIGHT_RED)));
     }
     if bg_extra.len() != 0 {
         hspans.push(span(&bg_extra, tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));

@@ -2116,7 +2116,8 @@ pub enum PillKind: u8 {
     Shells = 18,
     GitCommit = 19,
     GitPush = 20,
-    GitPull = 21
+    GitPull = 21,
+    Failed = 22
 }
 
 pub enum RunState: u8 {
@@ -2162,6 +2163,7 @@ pub struct StatusInput {
     pub billing_label: u8[],
     pub shells_count: u64,
     pub watches_count: u64,
+    pub failed_count: u64,
     pub todos_open: u64,
     pub cwd: u8[],
     pub home: u8[],
@@ -2213,6 +2215,7 @@ impl StatusInput {
             billing_label: u8[],
             shells_count: 0,
             watches_count: 0,
+            failed_count: 0,
             todos_open: 0,
             cwd: u8[],
             home: u8[],
@@ -2558,7 +2561,8 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
         .Settings => { t.append("Settings (/settings)"); },
         .Resume => { t.append("Resume a saved session (Ctrl+R)"); },
         .BackToDirector => { if input.focused_tool { t.append("Return to the thread (Esc)"); } else { t.append("Return to the director thread (/main)"); } },
-        .JumpToBottom => { t.append("Jump to the latest message"); },
+        .JumpToBottom => { t.append("Jump to the latest message"); }
+        .Failed => { t.append(&dec(input.failed_count)); t.append(if input.failed_count == 1 { " failed action in this session · click to jump to it" } else { " failed actions in this session · click to jump to the latest" }); },
         .KeyHints => { t.append("Keybindings and commands (Tab or ?)"); }
     }
     t
@@ -2734,6 +2738,14 @@ fn cwd_display(input: &StatusInput) -> u8[] {
 fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
     mut segs := Seg[];
     segs.push(status_seg(input));
+    if input.failed_count > 0 {
+        // Persistent failure indicator: stays on the status row even when the failed run has
+        // scrolled far off screen. Click jumps to the latest failure.
+        mut f := bytes_of("! ");
+        f.append(&dec(input.failed_count));
+        f.append(if input.failed_count == 1 { " failed" } else { " failed" });
+        segs.push(value_seg(input, .Failed, &f, tui_term::LIGHT_RED, 960));
+    }
     if !launch && (input.agents_total > 0) {
         segs.push(agents_seg(input));
     }

@@ -189,6 +189,11 @@ case "$cmd" in
         echo "Installed $pydir/$py"
       fi
     done
+    if [ -f "$REPO_ROOT/borg/tools/dictation-install.py" ]; then
+      install -m 0755 "$REPO_ROOT/borg/tools/dictation-install.py" "$pydir/dictation-install.py.new"
+      mv -f "$pydir/dictation-install.py.new" "$pydir/dictation-install.py"
+      echo "Installed $pydir/dictation-install.py"
+    fi
     ;;
   *)
     echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|install [--release] [PREFIX]}" >&2

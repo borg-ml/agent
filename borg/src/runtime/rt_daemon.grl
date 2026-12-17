@@ -17951,6 +17951,59 @@ impl Daemon {
         self.dict_rec = "".to_string();
     }
 
+    // Downloads and verifies the managed parakeet.cpp runtime(s) and GGUF model in the background.
+    // The installer is borg/tools/dictation-install.py (installed beside the python worker); it
+    // writes into $XDG_DATA_HOME/borg/dictation/<model>/ where native/borg_media discovers it.
+    fn dictation_installer_script(&self) -> string {
+        over := env::var("BORG_DICTATION_INSTALLER") ?? "".to_string();
+        if over.len() > 0 {
+            return over;
+        }
+        exe := process::executable();
+        rels := [b"../share/borg/python/dictation-install.py".copy(), b"../../borg/tools/dictation-install.py".copy(), b"borg/tools/dictation-install.py".copy(), b"../tools/dictation-install.py".copy()];
+        for rel in &rels {
+            mut cand := borg_paths::dir_of(&exe);
+            cand.append(b"/");
+            cand.append(rel);
+            if fs::exists(&cand) {
+                return cand.text();
+            }
+        }
+        "".to_string()
+    }
+
+    fn start_dictation_install(&self, model: &[u8], backend: &[u8]) {
+        script := self.dictation_installer_script();
+        if script.len() == 0 {
+            return;
+        }
+        m := if model.len() > 0 { model.text() } else { "parakeet-v2".to_string() };
+        accel := if backend.len() > 0 { backend.text() } else { "auto".to_string() };
+        // Installs the CPU runtime plus the NVIDIA/Vulkan builds and the GGUF model; the
+        // installer (borg/tools/dictation-install.py) verifies every download by SHA-256.
+        mut logdir := env::var("XDG_CACHE_HOME") ?? "".to_string();
+        if logdir.len() == 0 {
+            logdir = borg_paths::home().text();
+            logdir.append("/.cache");
+        }
+        logdir.append("/borg/dictation");
+        _ := mkdir_p(&logdir);
+        mut log := logdir.copy();
+        log.append(b"/install.log");
+        py := if fs::exists(&b"/usr/bin/python3".copy()) { "/usr/bin/python3".to_string() } else { "python3".to_string() };
+        cmd := f"exec </dev/null >/dev/null 2>&1; (setsid {py} \"$1\" --model \"$2\" --accel all >>\"$3\" 2>&1 </dev/null &)";
+        argv := [b"/bin/sh".copy(), b"-c".copy(), cmd.bytes().copy(), b"sh".copy(), script.bytes().copy(), m.bytes().copy(), log.copy()];
+        match process::spawn(&argv) {
+            c: process::Child => {
+                match c.wait() {
+                    s: process::Status => {}
+                    e: process::Error => {}
+                }
+            },
+            e: process::Error => {}
+        }
+    }
+
     fn dictation_probe(&self) -> tool_dictation::RuntimeProbe {
         ds := &self.settings.dictation;
         tool_dictation::probe_runtime_configured(ds.model.bytes(), ds.backend.bytes())
@@ -18724,6 +18777,7 @@ impl Daemon {
             if model.len() > 0 {
                 self.write_setting(b"dictation.model", model.bytes())?;
             }
+            self.start_dictation_install(model.bytes(), backend.bytes());
             return self.dictation_json();
         }
         if method.starts_with(b"settings.") || method.starts_with(b"accounts.") || method.starts_with(b"login.") || method.starts_with(b"usage.") || method.starts_with(b"models.") {

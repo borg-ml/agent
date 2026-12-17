@@ -8815,6 +8815,15 @@ impl AppController {
                 self.state.viewport.follow_tail = true;
                 self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
             },
+            .Failed => {
+                if let Some(item_idx) = tui_widgets::last_failed_item(&self.model) {
+                    if let Some(row) = tui_widgets::row_of_item(&self.model, item_idx) {
+                        self.state.viewport.follow_tail = false;
+                        self.state.viewport.scroll = row.saturating_sub(2);
+                    }
+                }
+                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+            },
             .Status => {
                 if self.turn_active() {
                     self.cancel_turn();

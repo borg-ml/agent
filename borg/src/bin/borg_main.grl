@@ -47,6 +47,7 @@ Usage:
   borg pair --decode <uri> [--json]   show what a pairing URI contains
   borg remote <command> [--json]  remote access: status, enroll, run, sync, pair, peers, unpair
   borg doctor [--json]            check libraries, terminal, network and borgd
+  borg dictation [status|install] local dictation runtime/model status or install
   borg status                     local borgd, remote access and background service status
   borg update [--check|--force]   install the latest release; --force interrupts busy local work
   borg capture [ARGS...]          run borg-capture
@@ -2573,6 +2574,104 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     code.wrap_u64() & 255
 }
 
+// ---- borg dictation ----
+//
+// Managed local dictation (parakeet.cpp): status from borgd, install the runtime(s) and GGUF model
+// through borg/tools/dictation-install.py, then record that choice in the daemon's settings.
+fn dictation_installer_script() -> string {
+    over := process::var("BORG_DICTATION_INSTALLER") ?? u8[];
+    if over.len() > 0 {
+        return over.text();
+    }
+    exe := process::executable();
+    rels := [b"../share/borg/python/dictation-install.py".copy(), b"../../borg/tools/dictation-install.py".copy(), b"borg/tools/dictation-install.py".copy()];
+    for rel in &rels {
+        mut path := borg_paths::dir_of(&exe);
+        path.append(b"/");
+        path.append(rel);
+        if fs::exists(&path) {
+            return path.text();
+        }
+    }
+    "".to_string()
+}
+
+fn dictation_cmd(rest: &u8[][]) -> u64 {
+    mut sub := if rest.len() > 0 { rest[0].text() } else { "status".to_string() };
+    if (sub == "-h") || (sub == "--help") {
+        println("Usage: borg dictation [status | install [--model parakeet-v2|parakeet-v3|lightweight] [--accel auto|nvidia|vulkan|all]]");
+        return 0;
+    }
+    if (sub == "install") {
+        mut model := "parakeet-v2".to_string();
+        mut accel := "all".to_string();
+        mut i: u64 = 1;
+        while i < rest.len() {
+            a := rest[i].text();
+            if (a == "--model") && (i + 1 < rest.len()) {
+                model = rest[i + 1].text();
+                i += 2;
+            } else if (a == "--accel") && (i + 1 < rest.len()) {
+                accel = rest[i + 1].text();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        script := dictation_installer_script();
+        if script.len() == 0 {
+            println("borg: dictation-install.py not found (set BORG_DICTATION_INSTALLER)");
+            return 1;
+        }
+        py := if fs::exists(&b"/usr/bin/python3".copy()) { "/usr/bin/python3".to_string() } else { "python3".to_string() };
+        mut argv := u8[][py.bytes().copy(), script.bytes().copy(), b"--model".copy(), model.bytes().copy(), b"--accel".copy(), accel.bytes().copy()];
+        let Some(p) = spawn(&argv, false) else {
+            println("borg: could not start the dictation installer");
+            return 1;
+        };
+        rc := wait(&p);
+        if rc != 0 {
+            println("borg: dictation installer failed");
+            return rc;
+        }
+        // Record the choice in agent.toml through borgd when it is running.
+        params := json::Value::Object(json::Member[jm("model", json::Value::Str(model)), jm("backend", json::Value::Str(if accel == "all" { "auto".to_string() } else { accel }))]);
+        match local_rpc("dictation.install", params) {
+            Some(v) => {
+                match v.get("result") {
+                    Some(r) => { println(text(&json::to_text(r).bytes())); }
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        sub = "status".to_string();
+    }
+    if (sub == "status") || (sub == "ensure") {
+        match local_rpc("dictation.ensure", json::Value::Object(json::Member[])) {
+            Some(v) => {
+                match v.get("result") {
+                    Some(r) => {
+                        println(text(&json::to_text(r).bytes()));
+                        return if field_bool(r, "ready") { 0 } else { 1 };
+                    },
+                    None => {
+                        etxt := text(&field_text(&v, b"error"));
+                        println(f"borgd: {etxt}");
+                        return 1;
+                    }
+                }
+            },
+            None => {
+                println("borgd is not running");
+                return 1;
+            }
+        }
+    }
+    println("Usage: borg dictation [status | install [--model M] [--accel A]]");
+    2
+}
+
 fn main() -> u64 {
     all := env::args();
     mut args := u8[][];
@@ -2583,6 +2682,13 @@ fn main() -> u64 {
     }
     if (args.len() > 0) && (args[0] == "__agent-mcp") {
         return agent_mcp();
+    }
+    if (args.len() > 0) && (args[0] == "dictation") {
+        mut drest := u8[][];
+        for i in 1..args.len() {
+            drest.push(args[i].copy());
+        }
+        return dictation_cmd(&drest);
     }
     cli := tui_app::parse_cli(&args);
     match cli.command {
