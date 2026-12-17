@@ -76,8 +76,7 @@ impl Composer {
             self.display = self.editor.display();
             self.layout_scale = s;
             self.width = width;
-            self.lines = if code { ui_type::layout(&w.mono, &self.display, style, (width - 86).f64() * s) }
-                else { ui_type::layout(&w.font, &self.display, style, (width - 86).f64() * s) };
+            self.lines = w.layout(code, &self.display, style, (width - 86).f64() * s);
         }
         display := self.display[..];
         self.left = x;

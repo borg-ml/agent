@@ -56,7 +56,7 @@ impl Search {
     pub fn key(&mut self, code: u32, app: &ui_sessions::Browser, w: &ui_window::Window) {
         if code == 42 {
             style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
-            lines := ui_type::layout(&w.font, self.query.text(), style, 4096.0);
+            lines := w.layout(false, self.query.text(), style, 4096.0);
             self.query.delete(&lines, false);
         }
         if code == 82 && self.cursor > 0 { self.cursor -= 1; }

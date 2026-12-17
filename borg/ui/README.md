@@ -8,7 +8,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=d115e78123031cf4e7269f7bc331016cdff18de2 \
+git clone --revision=b4a125df342c8c770fa6cd6026e41c7421b0898a \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/text/src" -o borg/build/borg-ui borg/ui/borg_ui.grl
@@ -57,6 +57,8 @@ blobs up to 4 MiB. The client requests one blob at a time and retains up to
 12 fitted textures per window. Larger or missing images show the caption.
 
 Set `BORG_UI_FONT` to a trusted outline font file to override Adwaita Sans
-or DejaVu Sans. Wrapping currently handles left-to-right text. Unsupported
-glyphs show the font's missing-glyph box. The v2 client uses an in-memory
+or DejaVu Sans. For missing clusters the UI also looks for Noto Sans CJK
+Regular in `/usr/share/fonts/{noto-cjk,opentype/noto}`. Set `BORG_UI_FALLBACK`
+to choose another trusted outline font (face zero). Wrapping currently handles
+left-to-right text. Unsupported glyphs retain the missing-glyph box. The v2 client uses an in-memory
 cache. Switching unsubscribes the old session and focuses the new one.

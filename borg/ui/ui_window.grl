@@ -96,13 +96,23 @@ struct Label {
 pub struct Window {
     handle: u64, renderer: u64,
     pub width: i64 = 960, pub height: i64 = 640, pub scale: f64 = 1.0,
-    pub font: u8[], pub mono: u8[], labels: Label[], next: u64 = 0
+    font: u8[], mono: u8[], fallback: u8[], labels: Label[], next: u64 = 0
 }
 
 fn face() -> u8[] {
     path := host::env("BORG_UI_FONT");
     if path.len() > 0 { return host::read_file(&path); }
     for p in ["/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"] {
+        data := host::read_file(p);
+        if data.len() > 0 { return data; }
+    }
+    []
+}
+
+fn alternate() -> u8[] {
+    path := host::env("BORG_UI_FALLBACK");
+    if path.len() > 0 { return host::read_file(&path); }
+    for p in ["/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"] {
         data := host::read_file(p);
         if data.len() > 0 { return data; }
     }
@@ -133,8 +143,13 @@ impl Window {
                 return None;
             }
             SDL_SetWindowMinimumSize(w, 360, 320);
-            Some(Window { handle: w, renderer: r, mono: monospace(&font), font, labels: [], .. })
+            Some(Window { handle: w, renderer: r, mono: monospace(&font), font, fallback: alternate(), labels: [], .. })
         }
+    }
+
+    pub fn layout(&self, code: bool, text: &[u8], style: ui_type::Style, width: f64) -> ui_type::Line[] {
+        face := if code { &self.mono } else { &self.font };
+        ui_type::layout_with_fallback(face, &self.fallback, text, style, width)
     }
 
     pub fn typing(&self, on: bool) {
@@ -200,8 +215,8 @@ impl Window {
             l := &self.labels[i];
             if l.code == code && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text { return Some(i); }
         }
-        run := if code { ui_type::raster_with_boxes(&self.mono, text.bytes(), style) ?? return None }
-            else { ui_type::raster_with_boxes(&self.font, text.bytes(), style) ?? return None };
+        face := if code { &self.mono } else { &self.font };
+        run := ui_type::raster_with_fallback(face, &self.fallback, text.bytes(), style) ?? return None;
         if run.rgba.len() > 1048576 { return None; }
         unsafe {
             tex := SDL_CreateTexture(self.renderer, 0x16762004, 0, run.w.i32(), run.h.i32());

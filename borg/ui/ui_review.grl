@@ -51,7 +51,7 @@ impl Review {
         end := (self.start + 4096).min(self.bytes.len());
         part := self.bytes[self.start..end];
         style := ui_type::Style { px: 14.0 * w.scale, weight: 400.0, tabular: false };
-        lines := ui_type::layout(&w.mono, part, style, (width - 20).f64() * w.scale);
+        lines := w.layout(true, part, style, (width - 20).f64() * w.scale);
         count := lines.len().min(((w.height - 180).max(0) / 22).u64());
         mut ok := count > 0;
         for i in count {

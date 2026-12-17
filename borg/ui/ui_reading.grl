@@ -73,8 +73,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     first := if part == 0 { 0 } else { msg.cuts[part - 1] };
     end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
     if first == end { return; }
-    lines := if code { ui_type::layout(&w.mono, b[first..end], style, width.f64() * w.scale) }
-        else { ui_type::layout(&w.font, b[first..end], style, width.f64() * w.scale) };
+    lines := w.layout(code, b[first..end], style, width.f64() * w.scale);
     if lines.len() == 0 {
         rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
     }
