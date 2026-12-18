@@ -3055,7 +3055,7 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
         } else {
             sh.append(" shells");
         }
-        segs.push(value_seg(input, .Shells, &sh, tui_term::USER_LABEL_BLUE, 250));
+        segs.push(value_seg(input, .Shells, &sh, tui_term::USER_LABEL_BLUE, 280));
     }
     if input.watches_count > 0 {
         mut w := dec(input.watches_count);
@@ -3064,7 +3064,7 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
         } else {
             w.append(" watchers");
         }
-        segs.push(value_seg(input, .Watches, &w, tui_term::WATCH_PURPLE, 200));
+        segs.push(value_seg(input, .Watches, &w, tui_term::WATCH_PURPLE, 260));
     }
     if input.todos_open > 0 {
         mut td := dec(input.todos_open);
@@ -3073,7 +3073,7 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
         } else {
             td.append(" to-dos");
         }
-        segs.push(value_seg(input, .Plan, &td, tui_term::TODO_ORANGE, 280));
+        segs.push(value_seg(input, .Plan, &td, tui_term::TODO_ORANGE, 240));
     }
     if input.cwd.len() > 0 {
         segs.push(value_seg(input, .Cwd, &cwd_display(input), tui_term::GRAY, 1000));

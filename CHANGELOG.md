@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Native chat headers keep the selected billing login visible when an approval or team action appears; TUI footer action tokens follow legacy order and drop before billing.
 - Custom-provider saves reject reserved `used_` key names like other key writes; `borg accounts` rejects subscription kind for custom providers and explains why environment logins cannot be removed.
 - `borg accounts` adds a daemon-backed CLI for listing accounts (`--json`), selecting/removing built-in or custom-provider logins, switching strategy, refreshing quota, and previewing/confirming banked resets (`--confirm`).
 - The mobile app adds Accounts & usage from the inbox header: saved and environment logins, custom-provider keys, per-login quota, usage refresh and switching with refusal explanations. The shared TypeScript client exposes `callControl` for `borg.control` replies.

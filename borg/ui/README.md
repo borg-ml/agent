@@ -26,8 +26,9 @@ or chat to filter sessions by title or directory (ASCII case-insensitive).
 On wide layouts the chat header names the selected billing login reported by
 the daemon when you open a session and while the turn runs, including Claude,
 ChatGPT, OpenCode Go, coding-plan/API-key lanes, Mistral Vibe and custom
-providers. Change the selection here or check other logins in the terminal
-with `/login`.
+providers. It stays visible when an approval or team action appears on the
+header row; the action or session title gives up width first. Change the
+selection here or check other logins in the terminal with `/login`.
 Press **Ctrl+Shift+P** and choose **Accounts and usage** when connected to
 open the account overlay. It lists every built-in provider and each
 OpenAI/Anthropic-compatible custom provider you configured. Up/Down,

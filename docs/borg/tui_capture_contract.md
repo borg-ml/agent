@@ -169,7 +169,9 @@ Right-aligned metadata: `billing · N shells · N watchers · N to-dos · cwd ·
 billing LightMagenta (click → provider settings), shells USER_LABEL_BLUE (click → shell menu), watchers WATCH_PURPLE (click → watcher table
 WATCHER STATE EVENTS; click a running row stops it), to-dos TODO_ORANGE (click → plan tooltip), cwd Gray (click → directory picker, `/dir`),
 branch (dirty: click = commit+push; clean: git picker), `↑N` click = push, `↓N` click = pull, `⚙` DarkGray (click = settings);
-all hover-underline. The path is never ellipsized; settings, watchers, billing, then git drop first.
+all hover-underline. Billing leads and stays visible when action tokens appear; interactive tokens
+follow it in legacy order (shells, watchers, to-dos). The path is never ellipsized; settings, to-dos,
+watchers, shells, billing, then git drop first.
 
 ### 2.3 Copy/notice line
 Copy notices: `"  {notice}  "` Black on LightGreen bold, 5 s. Other notices Gray (Yellow for warnings) in the footer.

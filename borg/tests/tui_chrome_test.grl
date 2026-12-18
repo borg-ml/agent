@@ -537,6 +537,31 @@ fn status(st: &mut Stats) {
     wf := tui_chrome::draw_active_footer(&mut wide, 3, &busy);
     ft := row_text(&wide, 3);
     check(st, "wide footer shows billing, watchers, path, git, hints", (ft.find("max sub · 2 watchers · ~/agent · main").is_some()) && (ft.find("interrupt esc").is_some()) && hit_of(&wf, .KeyHints).is_some());
+    // Legacy footer rule: billing leads and stays visible; interactive action tokens follow it
+    // and give up their space first when a new action appears.
+    mut actions := input_full();
+    actions.billing_label = "API key · $ANTHROPIC_API_KEY".bytes().copy();
+    actions.shells_count = 2;
+    actions.watches_count = 3;
+    actions.todos_open = 4;
+    actions.hint_context = .Busy;
+    for cols in u16[100, 80, 72, 64] {
+        mut ag := tui_term::CellGrid::new(cols, 2);
+        ah := tui_chrome::draw_active_footer(&mut ag, 1, &actions);
+        at := row_text(&ag, 1);
+        mut bi := hit_of(&ah, .Billing) ?? 999;
+        check(st, &f"billing stays visible when actions appear at {cols} cols".bytes().copy(), (bi != 999) && (at.find("API key · $ANTHROPIC_API_KEY").is_some()));
+    }
+    mut order := input_full();
+    order.billing_label = "max sub".bytes().copy();
+    order.shells_count = 1;
+    order.watches_count = 2;
+    order.todos_open = 3;
+    // At a width where one action token still fits, legacy keeps shells before watchers/to-dos.
+    mut og := tui_term::CellGrid::new(44, 2);
+    _ := tui_chrome::draw_active_footer(&mut og, 1, &order);
+    ot := row_text(&og, 1);
+    check(st, "action tokens follow legacy precedence after billing", (ot.find("max sub").is_some()) && (ot.find("1 shell").is_some()) && (ot.find("2 watchers").is_none()) && (ot.find("3 to-dos").is_none()));
     mut note := input_full();
     note.copy_notice = "Copied response".bytes().copy();
     mut ng := tui_term::CellGrid::new(80, 2);
