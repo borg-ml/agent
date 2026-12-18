@@ -1869,22 +1869,20 @@ impl SettingsScreen {
         }
     }
 
-    // Open a key-based provider page with its login name set and the add-key row ready for input.
-    pub fn start_named_key_entry(&mut self, lane: u64, name: &[u8]) -> bool {
+    // Open a provider page with its login name set and an add-key row ready for input.
+    pub fn start_named_key_entry(&mut self, lane: u64, name: &[u8], prefer_api_key: bool) -> bool {
         self.set_lane_name(lane, name);
         self.show_lane(lane);
         rows := self.rows(0);
         mut target := SettingId::ProviderAdd;
         mut picked := false;
-        mut subscription := false;
         for r in &rows {
             match r.id {
                 .LaneSaveKey(k) => {
                     if k.lane == lane {
-                        if !picked || ((k.kind == .Subscription) && !subscription) {
+                        if !picked || ((k.kind == .ApiKey) == prefer_api_key) {
                             target = r.id;
                             picked = true;
-                            subscription = k.kind == .Subscription;
                         }
                     }
                 },

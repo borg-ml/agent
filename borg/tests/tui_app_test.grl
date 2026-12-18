@@ -1918,6 +1918,11 @@ fn sign_in_flow(st: &mut Stats) {
     mut later := connected_app(100, 50);
     later.run_slash("/login google --account work");
     check(st, "named login refuses lanes without named logins", count_calls(&later, "login.start") == 0 && later.model.notice == "This provider does not support named logins.");
+    mut api := connected_app(100, 50);
+    api.run_slash("/login claude --api-key --account work");
+    check(st, "/login --api-key starts the API-key prompt on a subscription lane", api.model.settings.open_lane() == tui_settings::LANE_CLAUDE && api.model.settings.is_editing() && (api.model.notice == "Paste the key for this login and press Enter."));
+    type_str(&mut api, "sk-ant-work\r");
+    check(st, "/login --api-key saves the typed key as an API key", param(&api, "accounts.add_key", "lane") == "claude" && param(&api, "accounts.add_key", "kind") == "api_key" && param(&api, "accounts.add_key", "account") == "work" && param(&api, "accounts.add_key", "api_key") == "sk-ant-work");
 }
 
 fn dictation(st: &mut Stats) {

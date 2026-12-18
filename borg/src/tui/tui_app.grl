@@ -7930,10 +7930,16 @@ impl AppController {
         }
         mut provider := arg;
         mut account := u8[];
-        if let Some(at) = arg.find(" --account ") {
-            provider = arg[0..at];
-            account = arg[at + 11..arg.len()].trim().copy();
+        mut want_api_key := false;
+        if let Some(at) = provider.find(" --account ") {
+            account = provider[at + 11..provider.len()].trim().copy();
+            provider = provider[0..at];
         }
+        if let Some(at) = provider.find(" --api-key") {
+            want_api_key = true;
+            provider = provider[0..at];
+        }
+        provider = provider.trim();
         self.open_settings(true);
         if provider.len() != 0 {
             lane := lane_index(provider);
@@ -7943,18 +7949,24 @@ impl AppController {
                 self.notice(&msg, true);
             } else if account.len() != 0 && !tui_settings::valid_login_name(&account) {
                 self.notice(tui_settings::NAME_RULE, true);
-            } else if account.len() != 0 && tui_settings::lane_named_login(lane) {
+            } else if (account.len() != 0 && !want_api_key && tui_settings::lane_named_login(lane)) {
                 self.start_login(lane, &account);
-            } else if account.len() != 0 {
-                if self.model.settings.start_named_key_entry(lane, &account) {
-                    self.notice("Paste the key for this login and press Enter.", false);
-                } else {
+            } else if (account.len() != 0 || want_api_key) {
+                if self.model.settings.start_named_key_entry(lane, &account, want_api_key) {
+                    if account.len() != 0 {
+                        self.notice("Paste the key for this login and press Enter.", false);
+                    } else {
+                        self.notice("Paste the key and press Enter.", false);
+                    }
+                } else if (account.len() != 0) && !want_api_key {
                     self.notice("This provider does not support named logins.", true);
+                } else {
+                    self.notice("This provider does not support saved keys.", true);
                 }
             } else if connect && tui_settings::lane_signs_in(lane) {
                 self.start_login(lane, "");
             } else if connect {
-                if self.model.settings.start_named_key_entry(lane, "") {
+                if self.model.settings.start_named_key_entry(lane, "", false) {
                     self.notice("Paste the key for this login and press Enter.", false);
                 } else {
                     self.model.settings.show_lane(lane);

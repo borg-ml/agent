@@ -43,7 +43,7 @@ Usage:
   borg --ca <pem-path>            TLS CA certificate for remote --connect (or BORG_TLS_CA)
   borg --pair <borg-pair://v2/..> first contact with a host from its pairing URI
   borg --db <path>                client cache database
-  borg login [PROVIDER] [--account NAME]  sign in to a provider or enter its key (claude, openai, ...)
+  borg login [PROVIDER] [--api-key] [--account NAME]  sign in or enter a provider key
   borg accounts [--json] [list|use|remove|strategy|refresh|reset]  manage connected logins and quota
   borg up [OPTIONS]               enable remote access (Tailscale/LAN/relay), service & pairing
   borg down [--json]              disable remote access on this host
@@ -1944,19 +1944,25 @@ fn login(cli: &tui_app::Cli) -> u64 {
     mut lane := u8[];
     mut account := u8[];
     mut has_account := false;
+    mut want_api_key := false;
     mut i: u64 = 0;
     while i < cli.rest.len() {
         a := cli.rest[i].copy();
         i += 1;
         if (a == "--help") || (a == "-h") {
-            println("usage: borg login [PROVIDER] [--account NAME]
+            println("usage: borg login [PROVIDER] [--api-key] [--account NAME]
 
 Opens Settings › Providers in the TUI, where each provider signs in with a browser (a QR code
 and link for another device, a device code, or a pasted code) or an API key. PROVIDER starts
 its connection flow: a browser sign-in for claude, openai, google, grok, muse or mistral-vibe,
-or the key prompt for opencode, glm, kimi, qwen, openrouter or vercel. --account NAME names a
-browser sign-in or the saved key login being added.");
+or the key prompt for opencode, glm, kimi, qwen, openrouter or vercel. --api-key starts the
+saved-key prompt for the provider, and --account NAME names a browser sign-in or the saved key
+login being added.");
             return 0;
+        }
+        if a == "--api-key" {
+            want_api_key = true;
+            continue;
         }
         if a == "--account" {
             if i >= cli.rest.len() {
@@ -1984,6 +1990,10 @@ browser sign-in or the saved key login being added.");
         }
         lane = a;
     }
+    if want_api_key && lane.len() == 0 {
+        println("borg login: --api-key needs a provider: borg login claude --api-key");
+        return 2;
+    }
     if has_account {
         if lane.len() == 0 {
             println("borg login: --account needs a provider: borg login claude --account NAME");
@@ -2002,6 +2012,9 @@ browser sign-in or the saved key login being added.");
     if lane.len() != 0 {
         slash.push(b' ');
         slash.append(&lane);
+    }
+    if want_api_key {
+        slash.append(" --api-key");
     }
     if has_account {
         slash.append(" --account ");
