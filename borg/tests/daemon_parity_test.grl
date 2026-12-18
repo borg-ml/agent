@@ -1045,6 +1045,22 @@ fn test_control(t: &mut Tally, mock: &str) {
     control(&mut ctl, &mut d, t, "accounts.custom_key.switch", "{\"provider_id\":\"myco\",\"name\":\"work\"}", &none);
     cr := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.remove", "{\"provider_id\":\"myco\",\"name\":\"alt\"}", &none);
     check(t, contains(json::to_text(&cr).bytes(), b"\"name\":\"work\",\"active\":true") && !contains(json::to_text(&cr).bytes(), b"\"alt\""), "accounts: switching and removing custom keys");
+    // A failed config write must not delete (or strand) custom-key secrets: removing a key,
+    // adding one, clearing auth, or removing the provider all fail cleanly and can be retried.
+    cfg_text := read_text(&f"{root}/cfg/agent.toml");
+    rm_rf(f"{root}/cfg/agent.toml".bytes());
+    fs::create_dir_all(f"{root}/cfg/agent.toml".bytes()) ?? ();
+    failed_rm := control(&mut ctl, &mut d, t, "accounts.custom_key.remove", "{\"provider_id\":\"myco\",\"name\":\"work\"}", &none);
+    failed_add := control(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco\",\"name\":\"alt2\",\"api_key\":\"sk-rollback2\"}", &none);
+    failed_clear := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"original\":\"myco\",\"id\":\"myco\",\"name\":\"MyCo\",\"base_url\":\"https://api.myco.dev/v1\",\"replace_auth\":true}", &none);
+    failed_rmp := control(&mut ctl, &mut d, t, "accounts.custom_provider.remove", "{\"id\":\"myco\"}", &none);
+    cred_after_fail := read_text(&f"{root}/home/.borg/credentials.json");
+    rm_rf(f"{root}/cfg/agent.toml".bytes());
+    write_text(&f"{root}/cfg/agent.toml", &cfg_text);
+    check(t, !rt_daemon::jget_bool(&failed_rm, b"ok") && contains(cred_after_fail.bytes(), b"custom_provider_myco_key_work"), "accounts: a failed config write does not delete a removed custom key's secret");
+    check(t, !rt_daemon::jget_bool(&failed_add, b"ok") && !contains(cred_after_fail.bytes(), b"sk-rollback2") && !contains(cred_after_fail.bytes(), b"custom_provider_myco_key_alt2"), "accounts: a failed config write does not strand an added custom key's secret");
+    check(t, !rt_daemon::jget_bool(&failed_clear, b"ok") && contains(cred_after_fail.bytes(), b"custom_provider_myco_key_work"), "accounts: a failed config write does not delete keys cleared by replace_auth");
+    check(t, !rt_daemon::jget_bool(&failed_rmp, b"ok") && contains(cred_after_fail.bytes(), b"custom_provider_myco_key_work"), "accounts: a failed config write does not delete a removed provider's secrets");
     builtin_cp := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"id\":\"claude\",\"name\":\"Shadow\",\"base_url\":\"https://evil.invalid/v1\"}", &none);
     check(t, !rt_daemon::jget_bool(&builtin_cp, b"ok") && contains(text_at(&builtin_cp, b"error").bytes(), b"reserved for a built-in provider"), "accounts: a custom provider cannot take a built-in provider id");
     reserved_cp := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"id\":\"badname\",\"name\":\"Bad\",\"base_url\":\"https://api.bad.dev/v1\",\"api_key\":\"sk-bad\",\"key_name\":\"used_work\"}", &none);

@@ -21981,6 +21981,13 @@ impl Daemon {
         auth_ok(auth.update_store(slot, value))
     }
 
+    fn secret_value(&self, slot: &[u8]) -> string {
+        match self.auth() {
+            a: prov_auth::AuthManager => a.store_value(slot),
+            e: DaemonError => "".to_string()
+        }
+    }
+
     fn save_custom_provider(&mut self, params: &json::Value) -> DaemonError!() {
         id := jget_str(params, b"id").bytes().trim().to_lower().text();
         if !borg_config::valid_provider_id(&id) {
@@ -22092,15 +22099,56 @@ impl Daemon {
             old_path := string["custom_providers".to_string(), original.bytes().text()];
             return self.edit_user_config(&old_path, None);
         }
+        // Back up every secret this save replaces so a failed config write restores them
+        // instead of leaving the saved provider pointing at deleted keys.
+        mut backup_slots := string[];
+        mut backup_values := string[];
         if replace_auth {
             for k in &old_keys {
-                self.store_secret(prov_auth::custom_key_slot(id.bytes(), k.bytes()).bytes(), b"")?;
+                slot := prov_auth::custom_key_slot(id.bytes(), k.bytes());
+                backup_slots.push(slot.bytes().text());
+                backup_values.push(self.secret_value(slot.bytes()));
             }
         }
         if key.len() > 0 {
-            self.store_secret(prov_auth::custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes())?;
+            slot := prov_auth::custom_key_slot(id.bytes(), key_name.bytes());
+            mut already := false;
+            for backed in &backup_slots {
+                if backed.bytes() == slot.bytes() { already = true; }
+            }
+            if !already {
+                backup_slots.push(slot.bytes().text());
+                backup_values.push(self.secret_value(slot.bytes()));
+            }
         }
-        self.put_custom(&cp)
+        if replace_auth {
+            for k in &old_keys {
+                match self.store_secret(prov_auth::custom_key_slot(id.bytes(), k.bytes()).bytes(), b"") {
+                    e: DaemonError => {
+                        for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
+                        return e;
+                    },
+                    _ => {}
+                }
+            }
+        }
+        if key.len() > 0 {
+            match self.store_secret(prov_auth::custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes()) {
+                e: DaemonError => {
+                    for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
+                    return e;
+                },
+                _ => {}
+            }
+        }
+        match self.put_custom(&cp) {
+            e: DaemonError => {
+                for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
+                return e;
+            },
+            _ => {}
+        }
+        ()
     }
 
     fn custom_key_call(&mut self, method: &[u8], params: &json::Value) -> DaemonError!() {
@@ -22116,11 +22164,23 @@ impl Daemon {
             if key.len() == 0 {
                 return derr(b"the key cannot be empty");
             }
-            self.store_secret(slot.bytes(), key.bytes())?;
+            old_secret := self.secret_value(slot.bytes());
+            match self.store_secret(slot.bytes(), key.bytes()) {
+                e: DaemonError => { return e; },
+                _ => {}
+            }
             if !cp.keys.contains(&name) {
                 cp.keys.push(name.bytes().text());
             }
             cp.active_key = name;
+            match self.put_custom(&cp) {
+                e: DaemonError => {
+                    self.store_secret(slot.bytes(), old_secret.bytes()).ignore();
+                    return e;
+                },
+                _ => {}
+            }
+            return ();
         } else if method == b"accounts.custom_key.switch" {
             if !cp.keys.contains(&name) {
                 return derr(f"{cp.name} has no key named {name}".bytes());
@@ -22136,11 +22196,23 @@ impl Daemon {
             if at == cp.keys.len() {
                 return derr(f"{cp.name} has no key named {name}".bytes());
             }
+            old_secret := self.secret_value(slot.bytes());
             cp.keys.remove(at);
-            self.store_secret(slot.bytes(), b"")?;
             if cp.active_key == name {
                 cp.active_key = if cp.keys.len() > 0 { cp.keys[0].bytes().text() } else { "".to_string() };
             }
+            match self.store_secret(slot.bytes(), b"") {
+                e: DaemonError => { return e; },
+                _ => {}
+            }
+            match self.put_custom(&cp) {
+                e: DaemonError => {
+                    self.store_secret(slot.bytes(), old_secret.bytes()).ignore();
+                    return e;
+                },
+                _ => {}
+            }
+            return ();
         } else {
             return derr(b"unknown custom key method");
         }
@@ -22164,11 +22236,31 @@ impl Daemon {
         if method == b"accounts.custom_provider.remove" {
             id := jget_str(params, b"id");
             cp := self.find_custom(id.bytes()) ?? return derr(f"unknown custom provider {id}".bytes());
+            mut backup_slots := string[];
+            mut backup_values := string[];
             for k in &cp.keys {
-                self.store_secret(prov_auth::custom_key_slot(cp.id.bytes(), k.bytes()).bytes(), b"")?;
+                slot := prov_auth::custom_key_slot(cp.id.bytes(), k.bytes());
+                backup_slots.push(slot.bytes().text());
+                backup_values.push(self.secret_value(slot.bytes()));
+            }
+            for backed in &backup_slots {
+                match self.store_secret(backed.bytes(), b"") {
+                    e: DaemonError => {
+                        for i, restore_slot in &backup_slots { self.store_secret(restore_slot.bytes(), backup_values[i].bytes()).ignore(); }
+                        return e;
+                    },
+                    _ => {}
+                }
             }
             path := string["custom_providers".to_string(), cp.id.bytes().text()];
-            return self.edit_user_config(&path, None);
+            match self.edit_user_config(&path, None) {
+                e: DaemonError => {
+                    for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
+                    return e;
+                },
+                _ => {}
+            }
+            return ();
         }
         lane_name := jget_str(params, b"lane");
         lane := prov_auth::parse_lane(lane_name.bytes()) ?? return derr(f"unknown provider {lane_name}".bytes());

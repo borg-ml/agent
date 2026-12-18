@@ -4,6 +4,9 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Removing or replacing a custom provider key no longer deletes its secret before the
+  config write: a failed save restores the credential store and leaves the provider
+  unchanged, so the operation can be retried.
 - Muse subscription models now offer Muse Ember 1.1 beside Wonder, Wonder Full and Spark 1.3, the latest version of each Meta model family.
 - Muse subscription sessions now run in borgd through `muse acp` instead of failing with “provider `muse` is not available on this borgd”, with per-model thinking tiers from Meta's live catalog (minimal through max, Spark 1.2 stopping at xhigh; no none or ultra).
 - Client commands (prompts, steers and interrupts) no longer stay stranded after a client database falls back to memory when the disk is full: the in-memory outbox's sequence counter stays ahead of existing send cursors, so newly queued commands are transmitted and acknowledged again instead of sitting queued forever.
