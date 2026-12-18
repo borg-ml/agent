@@ -2767,6 +2767,41 @@ fn composer_wrap_drag_history_drafts(st: &mut Stats) {
     match fs::remove_dir_all(dir) { e: fs::Error => {}, _ => {} }
 }
 
+fn goal_collapse_and_expand(st: &mut Stats) {
+    mut app := connected_app(100, 32);
+    app.session_id = sid();
+    app.ingest(&notice_event(&sid(), 77, b"goal", b"goal-preview-01 first line\ngoal-preview-02 second line\ngoal-preview-03 third line\ngoal-preview-04 fourth line\ngoal-preview-05 fifth line\ngoal-preview-06 sixth line\ngoal-preview-07 seventh line\ngoal-preview-08 eighth line"));
+    frame(&mut app, 1000);
+    check(st, "long Goal card opens collapsed to a four-row preview",
+        (app.model.items.len() == 1) && (app.model.items[0].kind == .Goal) && !app.model.items[0].expanded
+        && find_row(&app, "goal-preview-04").is_some() && find_row(&app, "goal-preview-05").is_none()
+        && find_row(&app, "goal-preview-08").is_none() && find_row(&app, "+ 4 more lines · click to expand").is_some());
+    hint_y := find_row(&app, "click to expand") ?? 0;
+    click(&mut app, 5, hint_y);
+    frame(&mut app, 1010);
+    check(st, "clicking a collapsed Goal card expands the full objective",
+        app.model.items[0].expanded && find_row(&app, "goal-preview-08").is_some()
+        && find_row(&app, "− show less").is_some() && find_row(&app, "click to expand").is_none());
+    app.state.hover = .None;
+    app.handle_event(key(.Char(111), tui_term::MOD_CTRL));
+    frame(&mut app, 1020);
+    check(st, "Ctrl+O collapses a long Goal card again",
+        !app.model.items[0].expanded && find_row(&app, "goal-preview-08").is_none()
+        && find_row(&app, "+ 4 more lines · click to expand").is_some());
+    si := tui_widgets::status_input(&app.model, &app.state);
+    tt := tui_chrome::pill_tooltip(.Goal, &si);
+    check(st, "Goal pill tooltip previews a long objective",
+        (si.goal_objective.len() > 160) && (tt.len() < si.goal_objective.len())
+        && tt.find("…").is_some() && tt.find("goal-preview-08").is_none());
+    mut short := connected_app(100, 28);
+    short.session_id = sid();
+    short.ingest(&notice_event(&sid(), 78, b"goal", b"Goal active: ship the small fix"));
+    frame(&mut short, 1000);
+    check(st, "short Goal card stays fully visible without a collapse hint",
+        (short.model.items.len() == 1) && !short.model.items[0].expanded
+        && find_row(&short, "ship the small fix").is_some() && find_row(&short, "click to expand").is_none());
+}
+
 fn goal_ui_controls(st: &mut Stats) {
     mut app := connected_app(100, 28);
     app.session_id = sid();
@@ -4392,6 +4427,7 @@ fn main() -> u64 {
     dynamic_model_menu_and_vibe(&mut st);
     composer_wrap_drag_history_drafts(&mut st);
     goal_ui_controls(&mut st);
+    goal_collapse_and_expand(&mut st);
     turn_state_sync_never_shows_ready_while_streaming(&mut st);
     scroll_perf_kitty_cache_and_lazy_resume(&mut st);
     usage_and_resets(&mut st);

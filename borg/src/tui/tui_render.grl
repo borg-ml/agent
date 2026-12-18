@@ -10,6 +10,7 @@ use tui_markdown;
 pub const NO_INDEX: u64 = u64::MAX;
 
 const MAX_COLLAPSED_PLAN_ITEMS: u64 = 5;
+const MAX_COLLAPSED_GOAL_LINES: u64 = 4;
 pub const RUN_VIEWPORT_MIN: u64 = 3;
 pub const RUN_VIEWPORT_MAX: u64 = 15;
 const MESSAGE_PAD: u64 = 2;
@@ -2152,9 +2153,11 @@ fn card_hang(line: &[u8]) -> u64 {
     indent
 }
 
-fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::Style) {
+// Appends at most `max_rows` wrapped card rows (0 = all) and returns the full wrapped row count.
+fn card_text_limit(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::Style, max_rows: u64) -> u64 {
     pad := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
     tw := width - width.min(4);
+    mut total: u64 = 0;
     for l in &line_ranges_of(text) {
         mut hang := card_hang(l);
         if hang * 2 > tw {
@@ -2165,6 +2168,10 @@ fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::St
         mut rows := tui_markdown::StyledLine[];
         tui_markdown::wrap_spans(&tui_markdown::StyledSpan[span(l, style)], width - width.min(2), &pad, &tui_markdown::StyledSpan[span(&cont, tui_term::PLAIN)], tui_term::RESET, true, &mut rows);
         for k, r in &rows {
+            total += 1;
+            if (max_rows != 0) && (total > max_rows) {
+                continue;
+            }
             mut m := text_meta(idx, r);
             m.content_start = 2;
             if k > 0 {
@@ -2173,6 +2180,11 @@ fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::St
             o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&r.spans), fill: r.fill }, m);
         }
     }
+    total
+}
+
+fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::Style) {
+    _ := card_text_limit(o, idx, text, width, style, 0);
 }
 
 // A notice or error is an activity row (OG): `  HH:MM  text`, gray, or red for an error, which
@@ -2353,7 +2365,25 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
         if (e.status == GOAL_COMPLETE) || (e.status == GOAL_CLEARED) {
             st = sty(tui_term::DARK_GRAY, tui_term::ATTR_STRIKE);
         }
-        card_text(o, idx, &e.text, w, st);
+        total := card_text_limit(o, idx, &e.text, w, st, if e.expanded { 0 } else { MAX_COLLAPSED_GOAL_LINES });
+        if total > MAX_COLLAPSED_GOAL_LINES {
+            mut hint := u8[];
+            if e.expanded {
+                hint.append("    − show less");
+            } else {
+                rest := total - MAX_COLLAPSED_GOAL_LINES;
+                hint.append("    + ");
+                tui_term::push_dec(&mut hint, rest);
+                hint.append(" more line");
+                if rest != 1 {
+                    hint.append("s");
+                }
+                hint.append(" · click to expand");
+            }
+            l := line_of(tui_markdown::StyledSpan[span(&hint, tui_term::fg(tui_term::DARK_GRAY))]);
+            m := text_meta(idx, &l);
+            o.push(l, m);
+        }
     } else if e.kind == .Compaction {
         mut title := u8[];
         mut badge := u8[];

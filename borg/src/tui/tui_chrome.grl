@@ -2548,7 +2548,7 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
         },
         .Goal => {
             if input.goal_objective.len() != 0 {
-                t.append(&input.goal_objective);
+                t.append(&fit_width(&input.goal_objective, 160));
             } else {
                 t.append("Goal ");
                 t.append(&input.goal_status);

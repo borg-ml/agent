@@ -1532,6 +1532,7 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
     } else if k == .Goal {
         e = tui_render::RenderEntry::new(.Goal, &it.text);
         e.status = it.status;
+        e.expanded = it.expanded;
         active_goal := it.status == tui_render::GOAL_ACTIVE;
         if active_goal || (it.elapsed_ms != 0) {
             e.started_ms = it.at_ms;

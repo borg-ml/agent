@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 - `/usage <provider> <account>` now reports a named login on OpenCode Go, the GLM/Kimi/Qwen coding plans and Mistral Vibe as well as Claude/ChatGPT without switching the selection; lanes without named logins refuse an account name.
+- Long Goal cards in the terminal transcript now open collapsed to a four-row preview with a count and click-to-expand hint; click, Ctrl+O or the entry menu toggles the full objective, short goals stay fully visible, and the Goal pill tooltip previews long objectives.
 - Fallback chains resolve explicit `provider/model` routes correctly and reject a route that names no known model or provider instead of silently skipping it; the shipped examples use the real OpenCode Go `deepseek-v4.1-flash` model id.
 - Native chat headers keep the selected billing login visible when an approval or team action appears (compacting the F8 approval label when constrained, with its full accessible name); TUI footer action tokens follow legacy order and drop before billing.
 - Custom-provider saves reject reserved `used_` key names like other key writes; `borg accounts` rejects subscription kind for custom providers and explains why environment logins cannot be removed.

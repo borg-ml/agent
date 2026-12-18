@@ -5373,7 +5373,7 @@ impl AppController {
         }
         copy_label := if kind == .Goal { "Copy goal" } else if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) { "Copy details" } else { "Copy message" };
         opts.push(tui_chrome::PickerOption::new("copy", copy_label, ""));
-        if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
+        if (kind == .Goal) || (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
             opts.push(tui_chrome::PickerOption::new("toggle", if self.model.items[i].expanded { "Collapse" } else { "Expand" }, ""));
         }
         if self.checkpoint_before(i).len() != 0 {
@@ -6507,7 +6507,7 @@ impl AppController {
         while k > 0 {
             k -= 1;
             kind := self.model.items[k].kind;
-            if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
+            if (kind == .Goal) || (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
                 self.toggle_item(k);
                 return;
             }
@@ -9008,7 +9008,9 @@ impl AppController {
                             return;
                         }
                         kind := self.model.items[i].kind;
-                        if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
+                        if kind == .Goal {
+                            self.toggle_item(i);
+                        } else if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
                             if !self.model.settings.values.tool_click_inline {
                                 if self.item_is_inspectable(i) {
                                     self.open_tool_inspector(i);
