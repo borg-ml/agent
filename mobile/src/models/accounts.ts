@@ -93,7 +93,8 @@ function parseAccount(raw: unknown): AccountRow | undefined {
   if (!isObj(raw)) return undefined;
   const name = str(raw, "name");
   if (name.length === 0) return undefined;
-  const kind: AccountKind = str(raw, "kind") === "api_key" ? "api_key" : "subscription";
+  const rawKind = str(raw, "kind");
+  const kind: AccountKind = rawKind === "api_key" || rawKind === "api-key" ? "api_key" : "subscription";
   const usageRaw = isObj(raw.usage) ? raw.usage : undefined;
   const windows = parseWindows(usageRaw);
   const banked: BankedResetRow[] = [];

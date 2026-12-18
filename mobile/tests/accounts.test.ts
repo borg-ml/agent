@@ -38,6 +38,10 @@ describe("accounts model", () => {
     expect(JSON.stringify(m)).not.toContain("masked");
     expect(JSON.stringify(m)).not.toContain("sk-");
     expect(defaultLaneId(m)).toBe("claude");
+    const legacy = parseAccountsModel({ lanes: [{ lane: "openai", label: "ChatGPT", billing: "api_key", strategy: "manual", accounts: [{ kind: "api-key", name: "work", active: true }] }] }).lanes[0]!;
+    expect(legacy.accounts[0]!.kind).toBe("api_key");
+    expect(switchCall(legacy, legacy.accounts[0]!)).toEqual({ method: "accounts.switch", params: { lane: "openai", kind: "api_key", account: "work" } });
+    expect(accountSummary(legacy.accounts[0]!)).toBe("API key · pay per use");
   });
 
   test("reports remaining quota, statuses and summaries", () => {
