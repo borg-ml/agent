@@ -28,7 +28,7 @@ use tui_settings;
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
 
-const VERSION: string = "0.27.5";
+const VERSION: string = "0.28.0";
 
 fn help() {
     println(f"borg {VERSION} - Borg terminal client

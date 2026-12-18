@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.27.5)
+## Unreleased (since 0.28.0)
+
+## 0.28.0 (2026-12-18)
 - Removing or replacing a custom provider key no longer deletes its secret before the
   config write: a failed save restores the credential store and leaves the provider
   unchanged, so the operation can be retried.
