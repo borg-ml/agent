@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Reject login names that collide with the saved strategy or key rotation timestamps.
+
 - Automatic login selection ignores failed or stale usage and elapsed reset windows. Replacing a login clears the old limits and cooldown, and rotation skips spent plans.
 
 - The terminal billing label follows the login actually serving a running Claude or Codex turn, even after another session changes the selection.

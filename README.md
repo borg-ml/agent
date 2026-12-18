@@ -64,6 +64,22 @@ The TUI retries available LAN, Tailscale and secure relay routes for that same h
 redirects a remote prompt to a local session. Caches and drafts are separate per host.
 For a shortcut, use `borg --peer <32-hex-host-id> resume <session-uuid>` (see `borg remote peers`).
 
+### Choose a subscription
+
+Click the billing label in the terminal or enter `/login codex` or `/login claude`.
+The filled dot marks the selection for new turns. To check a different login
+without selecting it, include its full name: `/usage codex Work Team`.
+The picker compares saved subscriptions in the background. Failed reads show
+an error, and stale limits are not used to pick a better login.
+
+Choose **Manual** under **Switching** to stay on one subscription. **Most
+headroom** favors the most remaining capacity, keeping the current login
+within 15 percentage points. **Soonest reset** favors allowance expiring
+first. These strategies switch between subscription logins, not to API keys.
+A running Claude or Codex turn keeps its login across tool calls even if you
+change the selection in another session. Its footer shows that login until
+the turn ends or an automatic quota switch moves it.
+
 ### Review and run a local cell
 
 Use `/cell copy` or `/html copy` to copy the latest published source of that

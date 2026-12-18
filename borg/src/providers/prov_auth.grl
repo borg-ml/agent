@@ -1149,7 +1149,8 @@ pub struct AccountInfo {
 // Valid account name: 1-40 printable ASCII, starts alphanumeric, none of `/\:*?"<>|`, no trailing
 // space or `.`, no double space (contract §0.2).
 pub fn valid_account_name(name: &[u8]) -> bool {
-    if (name.len() == 0) || (name.len() > 40) {
+    // The strategy shares this prefix with account slots in credentials.json.
+    if (name.len() == 0) || (name.len() > 40) || (name == "strategy") {
         return false;
     }
     first := name[0];
@@ -2196,8 +2197,8 @@ impl AuthManager {
         key: &[u8]
     ) -> AuthError!() {
         registry := AuthManager::key_registry_for(lane, kind)?;
-        if !valid_account_name(name) {
-            return AuthError::Invalid(f"invalid login name {name.text()}");
+        if !valid_account_name(name) || name.starts_with("used_") {
+            return AuthError::Invalid(f"Invalid login name {name.text()}; strategy and the used_ prefix are reserved");
         }
         secret := key.trim();
         if secret.len() == 0 {

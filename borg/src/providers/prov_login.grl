@@ -1395,7 +1395,7 @@ impl LoginManager {
                 "named accounts are supported only for Claude, ChatGPT, and Mistral Vibe".text()
             );
         }
-        if (account.len() > 0) && !prov_auth::valid_account_name(account) {
+        if (account.len() > 0) && (!prov_auth::valid_account_name(account) || ((lane == .MistralVibe) && account.starts_with(b"used_"))) {
             return prov_auth::AuthError::Invalid(f"invalid login name {account.text()}");
         }
         auth := self.auth()?;
