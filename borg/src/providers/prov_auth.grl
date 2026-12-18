@@ -1794,6 +1794,21 @@ impl AuthManager {
         named
     }
 
+    // The environment override's own display name when it pins an authority other than
+    // ordinary discovery; None when unset or when it just names the default path.
+    fn environment_authority_name(&self, provider: Provider) -> string? {
+        env_name := override_env(provider);
+        pinned := self.env.get(env_name.bytes());
+        if pinned.len() == 0 {
+            return None;
+        }
+        default_authority := if provider == .Claude { self.default_claude_dir() } else { self.default_openai_file() };
+        if pinned == default_authority {
+            return None;
+        }
+        Some(f"${env_name}")
+    }
+
     fn account_name(&self, provider: Provider, authority: &[u8]) -> string {
         owned := f"{self.borg_home}/accounts/{provider_name(provider)}/";
         if authority.starts_with(owned.bytes()) {
@@ -1808,9 +1823,13 @@ impl AuthManager {
                 }
             }
         }
-        env_name := override_env(provider);
-        if (self.env.get(env_name.bytes()) == authority) && (self.named_logins(provider).len() > 0) {
-            return f"${env_name}";
+        match self.environment_authority_name(provider) {
+            Some(alias) => {
+                if self.env.get(override_env(provider).bytes()) == authority {
+                    return alias;
+                }
+            },
+            None => {}
         }
         "default".text()
     }
@@ -2231,23 +2250,40 @@ impl AuthManager {
         }
         active := self.authority(provider);
         named := self.named_logins(provider);
-        if named.len() == 0 {
-            (status, plan) := self.account_status(provider, &active, now);
-            out.push(
-                AccountInfo {
-                    provider,
-                    name: "default".text(),
-                    authority: active.text(),
-                    active: true,
-                    env: false,
-                    plan,
-                    status,
-                }
-            );
-            return out;
-        }
         env_name := override_env(provider);
         pinned := self.env.get(env_name.bytes());
+        if named.len() == 0 {
+            (status, plan) := self.account_status(provider, &active, now);
+            match self.environment_authority_name(provider) {
+                Some(alias) => {
+                    out.push(
+                        AccountInfo {
+                            provider,
+                            name: alias,
+                            authority: active.text(),
+                            active: true,
+                            env: true,
+                            plan,
+                            status,
+                        }
+                    );
+                },
+                None => {
+                    out.push(
+                        AccountInfo {
+                            provider,
+                            name: "default".text(),
+                            authority: active.text(),
+                            active: true,
+                            env: false,
+                            plan,
+                            status,
+                        }
+                    );
+                }
+            }
+            return out;
+        }
         mut env_matched := false;
         for n in named {
             authority := self.named_authority(provider, &n);

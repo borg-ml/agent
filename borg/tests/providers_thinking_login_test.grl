@@ -754,6 +754,27 @@ fn lanes_suite(t: &mut Suite) {
         "oauth env: an environment pin matching a saved login marks that named login active"
     );
     matched_env.select_account(.Claude, b"work").expect("select the pinned named login succeeds");
+    single_home := scratch_home("oauth_single_env");
+    prov_auth::write_secret_file(&f"{single_home}/external/.credentials.json", ext_json.bytes()).expect("write single external login succeeds");
+    prov_auth::write_secret_file(&f"{single_home}/.claude/.credentials.json", ext_json.bytes()).expect("write single default login succeeds");
+    mut single_vars := env_for(&single_home);
+    single_vars.set("BORG_CLAUDE_CONFIG_DIR", &f"{single_home}/external");
+    mut single_env := prov_auth::AuthManager::load(single_vars).expect("load single env succeeds");
+    single_accounts := single_env.accounts(.Claude, now_ms);
+    t.check(
+        (single_accounts.len() == 1) && (single_accounts[0].name == "$BORG_CLAUDE_CONFIG_DIR") && single_accounts[0].active && single_accounts[0].env
+            && (single_env.resolve(.Claude, now_ms).expect("resolve single env succeeds").account == "$BORG_CLAUDE_CONFIG_DIR"),
+        "oauth env: an external pin with no named logins appears as its environment login"
+    );
+    mut default_vars := env_for(&single_home);
+    default_vars.set("BORG_CLAUDE_CONFIG_DIR", &f"{single_home}/.claude");
+    mut default_env := prov_auth::AuthManager::load(default_vars).expect("load default env succeeds");
+    default_accounts := default_env.accounts(.Claude, now_ms);
+    t.check(
+        (default_accounts.len() == 1) && (default_accounts[0].name == "default") && !default_accounts[0].env
+            && (default_env.resolve(.Claude, now_ms).expect("resolve default env succeeds").account == "default"),
+        "oauth env: a pin naming the default path keeps the default login identity"
+    );
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");
