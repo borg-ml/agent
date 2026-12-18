@@ -314,7 +314,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             continue;
         }
         if terminal.visible {
-            if e.kind == 0x300 || e.kind == 0x303 { terminal.event(w, e); }
+            if terminal.select(w, &mut e) { app.dirty = true; }
+            else if e.kind == 0x300 || e.kind == 0x303 { terminal.event(w, e); }
             continue;
         }
         if e.kind == 0x401 || e.kind == 0x300 { reader.interrupt(); }

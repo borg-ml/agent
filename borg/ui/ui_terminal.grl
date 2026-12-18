@@ -28,6 +28,7 @@ impl Terminal {
         if !self.enabled { return false; }
         if self.visible {
             self.visible = false;
+            if let Some(s) = &mut self.shell { s.screen.clear_selection(); }
             self.returned = u64::MAX;
             if let Some(s) = &self.shell { if s.pty.done { self.close(); } }
             return true;
@@ -74,6 +75,25 @@ impl Terminal {
                 s.screen.drain();
             }
             return self.visible && (bytes.len() > 0 || s.pty.done);
+        }
+        false
+    }
+
+    pub fn select(&mut self, w: &ui_window::Window, e: &mut ui_window::Event) -> bool {
+        if let Some(s) = &mut self.shell {
+            if e.kind == 0x20f { s.screen.dragging = false; return false; }
+            if self.presented == 0 || !w.focused_event(e, self.presented) { return false; }
+            if e.kind == 0x300 && e.code == 6 && (e.y.to_bits() & 3) != 0 &&
+                (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0xf00) == 0 {
+                if e.repeat == 0 { s.screen.copy(); }
+                return true;
+            }
+            start := e.kind == 0x401 && (e.code & 255) == 1;
+            if !start && (!s.screen.dragging || (e.kind != 0x400 && e.kind != 0x402)) { return false; }
+            if e.kind == 0x400 && (e.code & 1) == 0 { s.screen.dragging = false; return false; }
+            if w.coordinates(e) { s.screen.point(e.x.i64(), e.y.i64(), start); }
+            if e.kind == 0x402 { s.screen.dragging = false; }
+            return true;
         }
         false
     }

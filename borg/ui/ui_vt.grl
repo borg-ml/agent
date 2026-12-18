@@ -27,7 +27,9 @@ extern "C" lib "vterm" fn vterm_output_read(v: CPtr, data: CMutPtr, count: u64) 
 
 pub struct Screen {
     v: CPtr, screen: CPtr, state: CPtr,
-    pub cols: u64, pub rows: u64
+    pub cols: u64, pub rows: u64,
+    anchor: u64 = 0, head: u64 = 0,
+    pub dragging: bool = false, selected: bool = false
 }
 
 fn color(s: CPtr, value: u32) -> u32 {
@@ -48,12 +50,68 @@ pub fn open(rows: u64, cols: u64) -> Screen? {
         s := vterm_obtain_screen(v);
         vterm_screen_enable_altscreen(s, 1);
         vterm_screen_reset(s, 1);
-        Some(Screen { v, screen: s, state: vterm_obtain_state(v), cols, rows })
+        Some(Screen { v, screen: s, state: vterm_obtain_state(v), cols, rows, .. })
+    }
+}
+
+fn append_cell(bytes: &mut u8[], c: &Cell) {
+    for cp in c.chars {
+        if cp < 32 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { break; }
+        tui_term::push_utf8(bytes, cp);
     }
 }
 
 impl Screen {
+    pub fn clear_selection(&mut self) { self.dragging = false; self.selected = false; }
+
+    pub fn point(&mut self, x: i64, y: i64, start: bool) {
+        if start {
+            self.clear_selection();
+            if x < 16 || y < 56 || x >= 16 + 9*self.cols.i64() || y >= 56 + 20*self.rows.i64() { return; }
+            self.dragging = true;
+        }
+        if !self.dragging { return; }
+        col := ((x - 16)/9).clamp(0, self.cols.i64()-1).u64();
+        row := ((y - 56)/20).clamp(0, self.rows.i64()-1).u64();
+        self.head = row*self.cols + col;
+        if start { self.anchor = self.head; }
+        self.selected = true;
+    }
+
+    fn highlighted(&self, at: u64, wide: bool) -> bool {
+        self.selected && at <= self.anchor.max(self.head) && at + (if wide { 1 } else { 0 }) >= self.anchor.min(self.head)
+    }
+
+    // Copy only displayed cells, never PTY bytes or concealed characters.
+    pub fn copy(&self) {
+        if !self.selected { return; }
+        mut out := u8[];
+        first := self.anchor.min(self.head)/self.cols;
+        last := self.anchor.max(self.head)/self.cols;
+        for r in first..(last+1) {
+            if r > first { out.push(10); }
+            mut spaces: u64 = 0;
+            mut skip := false;
+            for j in self.cols {
+                if skip { skip = false; continue; }
+                mut c: Cell;
+                if unsafe { vterm_screen_get_cell(self.screen, r | (j << 32), &mut c) } == 0 { continue; }
+                skip = c.width == 2;
+                if !self.highlighted(r*self.cols+j, skip) { continue; }
+                if c.chars[0] == 0 || (c.attrs & 64) != 0 {
+                    spaces += if skip { 2 } else { 1 };
+                    continue;
+                }
+                for _ in spaces { out.push(32); }
+                spaces = 0;
+                append_cell(&mut out, &c);
+            }
+        }
+        ui_window::copy(&out);
+    }
+
     pub fn resize(&mut self, rows: u64, cols: u64) {
+        self.clear_selection();
         self.rows = rows;
         self.cols = cols;
         unsafe { vterm_set_size(self.v, rows.i32(), cols.i32()); }
@@ -62,6 +120,7 @@ impl Screen {
     pub fn close(&mut self) { unsafe { vterm_free(self.v); } }
 
     pub fn feed(&mut self, data: &[u8]) {
+        self.clear_selection();
         if data.len() > 0 { unsafe { vterm_input_write(self.v, data.cptr(), data.len()); } }
     }
 
@@ -102,16 +161,14 @@ impl Screen {
                 x := 16 + 9 * j.i64();
                 width: i64 = if skip { 18 } else { 9 };
                 invert := (c.attrs & 32) != 0;
-                fg := color(self.screen, if invert { c.bg } else { c.fg });
-                bg := color(self.screen, if invert { c.fg } else { c.bg });
+                marked := self.highlighted(r*self.cols+j, skip);
+                fg := if marked { 0xe4e9ef.u32() } else { color(self.screen, if invert { c.bg } else { c.fg }) };
+                bg := if marked { 0x34516a.u32() } else { color(self.screen, if invert { c.fg } else { c.bg }) };
                 if bg != 0x101419 { w.fill(ui_geometry::Rect { x, y, w: width, h: 20 }, bg); }
                 if c.chars[0] != 0 && (c.attrs & 64) == 0 {
                     bytes.clear();
-                    for cp in c.chars {
-                        if cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { break; }
-                        tui_term::push_utf8(&mut bytes, cp);
-                    }
-                    if bytes.len() > 0 { w.code(x, y+15, width, &bytes.text(), fg); }
+                    append_cell(&mut bytes, &c);
+                    if bytes.len() > 0 { w.code(x, y+15, width, bytes.to_str() ?? "", fg); }
                     if (c.attrs & 6) != 0 { w.fill(ui_geometry::Rect { x, y: y+17, w: width, h: 1 }, fg); }
                 }
                 if show_cursor && r.i32() == cursor.row && j.i32() == cursor.col {

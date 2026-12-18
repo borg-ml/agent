@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Drag over local terminal cells and press Ctrl+Shift+C to copy displayed text without concealed characters or escape sequences.
+
 - Resize the desktop Agents panel with Left Alt+Left/Right or drag the divider without it jumping under the pointer.
 
 - Inspect published screenshots and plots in desktop chat with a fitted or pixel view, arrow-key panning and Back to the transcript.
