@@ -228,6 +228,7 @@ pub struct CustomProvider {
     pub id: u8[],
     pub name: u8[],
     pub base_url: u8[],
+    pub api_format: u8[],
     // A key typed for a new or not-yet-saved provider.
     pub api_key: u8[],
     // Whether a key for it is in the credential store.
@@ -250,11 +251,11 @@ fn copy_provider(p: &CustomProvider) -> CustomProvider {
     for l in &p.logins {
         logins.push(CustomLogin { name: l.name.copy(), active: l.active });
     }
-    CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_key: p.api_key.copy(), stored_key: p.stored_key, models, logins }
+    CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_format: p.api_format.copy(), api_key: p.api_key.copy(), stored_key: p.stored_key, models, logins }
 }
 
 fn empty_provider() -> CustomProvider {
-    CustomProvider { id: u8[], name: u8[], base_url: u8[], api_key: u8[], stored_key: false, models: CustomModel[], logins: CustomLogin[] }
+    CustomProvider { id: u8[], name: u8[], base_url: u8[], api_format: "openai".bytes().copy(), api_key: u8[], stored_key: false, models: CustomModel[], logins: CustomLogin[] }
 }
 
 fn empty_model() -> CustomModel {

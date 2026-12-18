@@ -1088,6 +1088,7 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
         id: text_of(p, "id"),
         name: text_of(p, "name"),
         base_url: text_of(p, "base_url"),
+        api_format: if text_of(p, "api_format").len() > 0 { text_of(p, "api_format") } else { "openai".bytes().copy() },
         api_key: u8[],
         stored_key: stored,
         models,
@@ -1284,7 +1285,9 @@ fn provider_params(d: &tui_settings::ProviderDraft) -> json::Member[] {
         }
         models.push(json::Value::Object(o));
     }
-    mut out := json::Member[jm("id", js(&p.id)), jm("name", js(&p.name)), jm("base_url", js(&p.base_url)), jm("api_format", js("openai")), jm("models", json::Value::Array(models))];
+    mut format := p.api_format.copy();
+    if format.len() == 0 { format = "openai".bytes().copy(); }
+    mut out := json::Member[jm("id", js(&p.id)), jm("name", js(&p.name)), jm("base_url", js(&p.base_url)), jm("api_format", js(&format)), jm("models", json::Value::Array(models))];
     if d.original.len() != 0 {
         out.push(jm("original", js(&d.original)));
     }
