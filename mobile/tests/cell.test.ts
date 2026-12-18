@@ -39,7 +39,10 @@ describe("live cells", () => {
     expect(cellRuntimeLabel("javascript")).toBe("JavaScript");
     expect(cellRuntimeLabel("typescript")).toBe("TypeScript");
     expect(validateCellSource("python", "   ")).toBe("Enter cell source first.");
-    expect(validateCellSource("python", "x\0y")).toBe("Cell source cannot contain NUL.");
+    expect(validateCellSource("python", "x\0y")).toBe("Cell source contains a control character.");
+    expect(validateCellSource("python", "x\x01y")).toBe("Cell source contains a control character.");
+    expect(validateCellSource("python", "x\x7fy")).toBe("Cell source contains a control character.");
+    expect(validateCellSource("python", "print(1)\n\tprint(2)\r\n")).toBeUndefined();
     expect(validateCellSource("python", "x".repeat(MAX_CELL_BYTES + 1))).toBe(`Cell source exceeds ${MAX_CELL_BYTES} bytes.`);
     expect(validateCellSource("python", "print(1)")).toBeUndefined();
     expect(remoteCellsAllowed({ allow_remote_cells: true })).toBe(true);

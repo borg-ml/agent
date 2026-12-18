@@ -37,7 +37,10 @@ export function validateCellSource(runtime: CellRuntime, source: string): string
   if (!isCellRuntime(runtime)) return "Choose Python, JavaScript or TypeScript.";
   const trimmed = source.trim();
   if (!trimmed) return "Enter cell source first.";
-  if (source.includes("\u0000")) return "Cell source cannot contain NUL.";
+  for (let i = 0; i < source.length; i++) {
+    const code = source.charCodeAt(i);
+    if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 127) return "Cell source contains a control character.";
+  }
   if (new TextEncoder().encode(source).length > MAX_CELL_BYTES) return `Cell source exceeds ${MAX_CELL_BYTES} bytes.`;
   return undefined;
 }
