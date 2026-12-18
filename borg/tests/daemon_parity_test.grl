@@ -1144,6 +1144,16 @@ fn test_control(t: &mut Tally, mock: &str) {
     listed_env := control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
     claude_env_txt := json::to_text(&lane_of(&sub(&listed_env, b"lanes"), b"claude"));
     check(t, contains(claude_env_txt.bytes(), b"\"name\":\"$BORG_CLAUDE_CONFIG_DIR\",\"active\":true,\"env\":true") && contains(claude_env_txt.bytes(), b"\"name\":\"named\",\"active\":false"), f"accounts: environment-pinned Claude login appears beside named logins ({claude_env_txt})");
+    env_usage := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"claude\",\"account\":\"$BORG_CLAUDE_CONFIG_DIR\"}", &none);
+    mut env_usage_ok := false;
+    if let Some(accts) = lane_of(&sub(&env_usage, b"lanes"), b"claude").get("accounts") {
+        if let Some(items) = accts.as_array() {
+            for a in items {
+                if (rt_daemon::jget_str(a, b"name") == "$BORG_CLAUDE_CONFIG_DIR") && a.get("usage").is_some() && contains(json::to_text(a).bytes(), b"used_percent") { env_usage_ok = true; }
+            }
+        }
+    }
+    check(t, env_usage_ok, "accounts: explicit usage for the environment OAuth login records under its environment name");
     control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"claude\",\"kind\":\"api_key\",\"account\":\"demo\",\"api_key\":\"sk-ant-demo\"}", &none);
     control_ok(&mut ctl, &mut d, t, "accounts.switch", "{\"lane\":\"claude\",\"kind\":\"api_key\",\"account\":\"demo\"}", &none);
     switched_env := control_ok(&mut ctl, &mut d, t, "accounts.switch", "{\"lane\":\"claude\",\"kind\":\"subscription\",\"account\":\"$BORG_CLAUDE_CONFIG_DIR\"}", &none);
