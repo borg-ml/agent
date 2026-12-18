@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Keep color emoji alongside Japanese and other fallback text in wrapped desktop chat messages.
+
 - Read up to 512 previous rows of F7 terminal output with the wheel or Shift+Page Up/Down. Shift+End returns to live shell input.
 
 - Undo and redo desktop chat and cell text edits with Ctrl+Z and Ctrl+Shift+Z, restoring the selection and first visible row.

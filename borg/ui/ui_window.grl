@@ -224,8 +224,13 @@ impl Window {
         ui_type::layout_with_fallback(face, &self.fallback, text, style, width)
     }
 
+    pub fn color_layout(&self, text: &[u8], style: ui_type::Style, width: f64) -> ui_type::Line[] {
+        if self.emoji.len() == 0 { return []; }
+        ui_type::layout_with_fallback(&self.font, &self.fallback, text, style, width, &self.emoji)
+    }
+
     pub fn color_text(&self, text: &[u8], style: ui_type::Style) -> ui_type::ColorLine? {
-        ui_type::color_line(&self.font, &self.emoji, text, style, 0xe4e9ef)
+        ui_type::color_line(&self.font, &self.emoji, text, style, 0xe4e9ef, &self.fallback)
     }
 
     pub fn visual(&self, text: &[u8], style: ui_type::Style, runs: &[ui_bidi::Run]) -> ui_type::VisualLine? {

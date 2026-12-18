@@ -9,7 +9,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=2e3be46daf2cc4a92bd6c2a0d02c40669bce8d77 \
+git clone --revision=023433b346120819a08379be7aec22d7438c8906 \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -175,9 +175,11 @@ to choose another trusted outline font (face zero). Unsupported glyphs retain
 the missing-glyph box.
 
 If Noto Color Emoji is installed under `/usr/share/fonts/{noto,truetype/noto}`
-and HarfBuzz raster supports PNG, short left-to-right chat lines (up to 256
-UTF-8 bytes, fitting one row) can display missing clusters in color. Primary
-symbols may stay monochrome. Unsupported lines use the usual outline path.
+and HarfBuzz raster supports PNG, left-to-right chat paragraphs can wrap
+across rows with color emoji alongside the outline fallback. Symbols already
+covered by the outline faces may stay monochrome. Unsupported paragraphs
+(including over 64 color glyphs per row or 2 MiB of color images per
+paragraph) use the usual outline path.
 
 On Linux with `libfribidi.so.0` and DejaVu Sans, chat paragraphs up to 1024
 UTF-8 bytes can mix Arabic or Hebrew with Latin text and numbers. Drag using

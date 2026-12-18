@@ -86,11 +86,28 @@ fn pictographs(text: &[u8]) -> bool {
 
 fn special(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
     if directional(text) { return mixed(rows, w, msg, first, text, style, width); }
-    if text.len() > 256 || !pictographs(text) { return false; }
-    row := w.color_text(text, style) ?? return false;
-    if row.line.advance > width || row.image.rgba.len() > 1048576 { return false; }
-    rows.push(Row { code: false, block: msg.block_id, start: first + 1, text: text.text(),
-        heading: false, user: msg.user, key: f"color:{text.text()}", line: row.line, color: Some(row.image), .. });
+    if !pictographs(text) { return false; }
+    lines := w.color_layout(text, style, width);
+    if lines.len() == 0 { return false; }
+    mut ready := Row[];
+    mut total: u64 = 0;
+    for shaped in lines {
+        mut l := shaped;
+        slice := text[l.start..l.end];
+        start := first + l.start;
+        if l.color {
+            row := w.color_text(slice, style) ?? return false;
+            total += row.image.rgba.len();
+            if total > 2097152 || row.line.advance != l.advance { return false; }
+            ready.push(Row { code: false, block: msg.block_id, start: start + 1, text: slice.text(),
+                heading: false, user: msg.user, key: f"color:{slice.text()}", line: row.line, color: Some(row.image), .. });
+            continue;
+        }
+        localize(&mut l);
+        ready.push(Row { code: false, block: msg.block_id, start: start + 1, text: slice.text(),
+            heading: false, user: msg.user, line: l, .. });
+    }
+    for row in ready { rows.push(row); }
     true
 }
 
@@ -210,6 +227,16 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     plain(rows, w, msg, first, end, style, width, code);
 }
 
+// The reader anchors in the block, ui_edit addresses one visual row.
+fn localize(l: &mut ui_type::Line) {
+    for i in l.clusters.len() {
+        l.clusters[i].start -= l.start;
+        l.clusters[i].end -= l.start;
+    }
+    l.end -= l.start;
+    l.start = 0;
+}
+
 fn plain(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, end: u64,
          style: ui_type::Style, width: i64, code: bool) {
     b := msg.text.bytes();
@@ -221,13 +248,7 @@ fn plain(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, 
         mut l := shaped;
         start := first + l.start;
         if start == end && first != end && end < b.len() { continue; }
-        // The reader anchors in the block, ui_edit addresses one visual row.
-        for i in l.clusters.len() {
-            l.clusters[i].start -= l.start;
-            l.clusters[i].end -= l.start;
-        }
-        l.end -= l.start;
-        l.start = 0;
+        localize(&mut l);
         text := b[start..(start + l.end)].text();
         mut tint: u32 = 0;
         if msg.language == "diff" {
