@@ -389,12 +389,18 @@ impl Reader {
         self.fixed = self.head;
     }
 
+    pub fn selectable(&self, x: i64, y: i64, width: i64) -> bool {
+        left := (width - self.width) / 2;
+        if y < 64 || y >= self.bottom() || x < left || x >= left + self.width { return false; }
+        i := ((y - 64 + self.shift) / 24).u64();
+        if i >= self.shown() { return false; }
+        row := &self.rows[i];
+        !row.heading && !row.picture && row.text.len() == row.line.end
+    }
+
     pub fn select(&mut self, x: i64, y: i64, width: i64, start: bool) -> bool {
         left := (width - self.width) / 2;
-        if start {
-            if y < 64 || y >= self.bottom() || x < left || x >= left + self.width || ((y - 64 + self.shift) / 24).u64() >= self.shown() { return false; }
-        }
-        if self.rows.len() == 0 { return false; }
+        if self.shown() == 0 || (start && !self.selectable(x, y, width)) { return false; }
         row := &self.rows[((y - 64 + self.shift).max(0) / 24).u64().min(self.shown() - 1)];
         if row.heading || row.picture || row.text.len() != row.line.end { return false; }
         dx := (x - left).f64() * self.scale;

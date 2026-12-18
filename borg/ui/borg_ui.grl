@@ -271,6 +271,36 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             app.dirty = true;
         }
         if w.dialog_event(&e) { continue; }
+        if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 { w.cursor(.Default); }
+        if e.kind == 0x400 && (e.code & 1) == 0 && !selecting && !reader.dragging && !pane.dragging {
+            if e.device == u32::MAX || !w.coordinates(&mut e) { continue; }
+            x := e.x.i64();
+            y := e.y.i64();
+            mut shape := ui_window::Pointer::Default;
+            if app.images.preview != 0 {
+                if y >= 64 || (y < 50 && x >= w.width-80) { shape = .Hand; }
+            } else if terminal.visible {
+                if y >= 56 && x >= 16 { shape = .Text; }
+            } else if !reading || search.open {
+                if !app.creating && (ui_rows::hit(list, x, y).is_some() ||
+                    (!search.open && app.online && ui_geometry::contains(new_button(w.width), x, y))) { shape = .Hand; }
+            } else if !app.reviewing() && consent.serial == 0 {
+                if editing { shape = cell.pointer(app, x, y); }
+                else {
+                    chat := pane.left(w.width);
+                    if pane.open && y >= 50 && pane.handle(w.width, x) { shape = .Split; }
+                    else if x < 112 && y < 50 && !app.pending { shape = .Hand; }
+                    else if !drafts[draft].composing() && team_button(w.width, x, y, &pane, app) { shape = .Hand; }
+                    else if chat > 0 && x < chat {
+                        if reader.heading(x, y, chat) != 0 && !drafts[draft].composing() { shape = .Hand; }
+                        else if reader.selectable(x, y, chat) { shape = .Text; }
+                        else { shape = drafts[draft].pointer(app, x, y); }
+                    }
+                }
+            }
+            w.cursor(shape);
+            continue;
+        }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 || e.kind == 0x403 || e.kind == 0x703 {
             reader.touching = false;
         }
@@ -484,7 +514,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             chat := pane.left(w.width);
             if pane.open {
                 if pane.dragging && (e.kind == 0x400 || e.kind == 0x402) {
-                    if e.kind == 0x402 || (e.code & 1) == 0 { pane.dragging = false; }
+                    if e.kind == 0x402 || (e.code & 1) == 0 { pane.dragging = false; w.cursor(.Default); }
                     else if w.coordinates(&mut e) { pane.resize(w.width, e.x.i64()); }
                     app.dirty = true;
                     continue;
@@ -569,13 +599,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
                 if pane.open && e.y >= 50.0 && pane.press(w.width, e.x.i64()) {
+                    if pane.dragging { w.cursor(.Split); }
                     app.dirty = true;
                     continue;
                 }
                 reader.clear_selection();
                 reader.target = 0;
-                if !drafts[draft].composing() && e.y < 50.0 && e.x.i64() >= w.width-166 && e.x.i64() < w.width-72 && (pane.open || app.team.len() > 0) &&
-                    (w.width >= 560 || app.first_approval(&app.active).is_none()) {
+                if !drafts[draft].composing() && team_button(w.width, e.x.i64(), e.y.i64(), &pane, app) {
                     pane.open = !pane.open;
                     app.dirty = true;
                     continue;
@@ -617,6 +647,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
         }
     }
+}
+
+fn team_button(width: i64, x: i64, y: i64, pane: &ui_team::Pane, app: &ui_sessions::Browser) -> bool {
+    y < 50 && x >= width-166 && x < width-72 && (pane.open || app.team.len() > 0) &&
+        (width >= 560 || app.first_approval(&app.active).is_none())
 }
 
 fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut ui_terminal::Terminal) -> bool {

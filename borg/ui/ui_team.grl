@@ -76,6 +76,11 @@ impl Pane {
         split.edge
     }
 
+    pub fn handle(&self, width: i64, x: i64) -> bool {
+        split := self.divider(width) ?? return false;
+        ui_split::grab(split, x, 6).is_some()
+    }
+
     pub fn press(&mut self, width: i64, x: i64) -> bool {
         split := self.divider(width) ?? return true;
         self.offset = ui_split::grab(split, x, 6) ?? return x >= split.edge;

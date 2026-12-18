@@ -132,7 +132,15 @@ struct Label {
     w: i64, h: i64, left: i64, top: i64
 }
 
+@copy pub enum Pointer { Default, Text, Split, Hand }
+extern "C" lib "SDL3" fn SDL_GetDefaultCursor() -> u64;
+extern "C" lib "SDL3" fn SDL_CreateSystemCursor(kind: i32) -> u64;
+extern "C" lib "SDL3" fn SDL_SetCursor(cursor: u64) -> u8;
+extern "C" lib "SDL3" fn SDL_DestroyCursor(cursor: u64);
+
 pub struct Window {
+    pointer: Pointer = .Default,
+    cursors: [4]u64 = [0; 4],
     handle: u64, renderer: u64,
     pub prefs: ui_preferences::Preferences,
     access: ui_access::Bridge?,
@@ -274,7 +282,23 @@ impl Window {
         unsafe { SDL_ConvertEventToRenderCoordinates(self.renderer, e) != 0 }
     }
 
+    pub fn cursor(&mut self, shape: Pointer) {
+        if self.pointer == shape { return; }
+        self.pointer = shape;
+        unsafe {
+            if shape == .Default { SDL_SetCursor(SDL_GetDefaultCursor()); return; }
+            index: u64 = if shape == .Text { 1 } else if shape == .Split { 2 } else { 3 };
+            if self.cursors[index] == 0 {
+                kind: i32 = if shape == .Text { 1 } else if shape == .Split { 7 } else { 11 };
+                self.cursors[index] = SDL_CreateSystemCursor(kind);
+            }
+            SDL_SetCursor(if self.cursors[index] != 0 { self.cursors[index] } else { SDL_GetDefaultCursor() });
+        }
+    }
+
     pub fn close(&mut self) {
+        self.cursor(.Default);
+        for c in self.cursors { if c != 0 { unsafe { SDL_DestroyCursor(c); } } }
         if let Some(b) = &mut self.access { b.close(); }
         unsafe {
             SDL_DestroyRenderer(self.renderer);

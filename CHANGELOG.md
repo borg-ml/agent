@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Show native text, hand and divider cursors in the desktop client. Moving over an idle cell editor no longer redraws it.
+
 - Drag over local terminal cells and press Ctrl+Shift+C to copy displayed text without concealed characters or escape sequences.
 
 - Resize the desktop Agents panel with Left Alt+Left/Right or drag the divider without it jumping under the pointer.

@@ -248,14 +248,20 @@ impl Composer {
         if code == 42 || code == 76 { self.editor.delete(&self.lines, code == 76); self.rejected = false; }
     }
 
-    pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64) -> bool {
-        if app.pending || self.composing() || y < self.top || x < self.left || x >= self.left + self.width { return false; }
+    pub fn pointer(&self, app: &ui_sessions::Browser, x: i64, y: i64) -> ui_window::Pointer {
+        if app.pending || self.composing() || y < self.top || x < self.left || x >= self.left + self.width { return .Default; }
         i := self.first + ((y - self.top) / 22).u64();
-        if i >= self.lines.len() || i >= self.first + self.count { return false; }
-        if x >= self.left + self.width - 66 {
-            if i + 1 == self.first + self.count { self.submit(app); }
-            return false;
-        }
+        if i >= self.lines.len() || i >= self.first + self.count { return .Default; }
+        if x < self.left + self.width - 66 { return .Text; }
+        if i + 1 == self.first + self.count { return .Hand; }
+        .Default
+    }
+
+    pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64) -> bool {
+        hit := self.pointer(app, x, y);
+        if hit == .Hand { self.submit(app); }
+        if hit != .Text { return false; }
+        i := self.first + ((y - self.top) / 22).u64();
         self.editor.click(&self.lines[i], (x - self.left).f64() * scale, false);
         true
     }
