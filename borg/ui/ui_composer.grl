@@ -104,7 +104,9 @@ impl Composer {
         }
         count := self.lines.len().min(if code { ((height - 220).max(44) / 22).u64().min(12) } else { 4 }).max(1);
         self.count = count;
-        self.first = if focus >= count { focus + 1 - count } else { 0 };
+        // Keep the same viewport while the caret moves between visible rows.
+        self.first = self.first.min(focus).min(self.lines.len().max(count) - count);
+        if focus >= self.first + count { self.first = focus + 1 - count; }
         self.top = height - 49 - count.i64() * 22;
         if w.accessible {
             name := if code { "Code" } else { "Message" };
@@ -211,14 +213,24 @@ impl Composer {
         if code == 42 || code == 76 { self.editor.delete(&self.lines, code == 76); self.rejected = false; }
     }
 
-    pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64) {
-        if app.pending || y < self.top || x < self.left || x >= self.left + self.width { return; }
+    pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64) -> bool {
+        if app.pending || self.composing() || y < self.top || x < self.left || x >= self.left + self.width { return false; }
         i := self.first + ((y - self.top) / 22).u64();
-        if i >= self.lines.len() || i >= self.first + self.count { return; }
+        if i >= self.lines.len() || i >= self.first + self.count { return false; }
         if x >= self.left + self.width - 66 {
             if i + 1 == self.first + self.count { self.submit(app); }
-            return;
+            return false;
         }
         self.editor.click(&self.lines[i], (x - self.left).f64() * scale, false);
+        true
+    }
+
+    pub fn drag(&mut self, x: i64, y: i64, scale: f64) {
+        if self.lines.len() == 0 || self.count == 0 || self.composing() { return; }
+        row := (self.first.i64() + (y - self.top).max(0) / 22).min((self.first + self.count - 1).i64());
+        mut i := row.u64();
+        if y < self.top && self.first > 0 { i = self.first - 1; }
+        if y >= self.top + 22 * self.count.i64() { i += 1; }
+        self.editor.click(&self.lines[i.min(self.lines.len() - 1)], (x - self.left).f64() * scale, true);
     }
 }
