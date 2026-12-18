@@ -69,8 +69,9 @@ Anthropic-compatible provider: fill Provider ID, optional display name, base
 URL, format (`Left`/`Right`), optional comma-separated model IDs, and optional
 key/key name. On a configured custom provider, `E` edits its ID, name, URL or
 format while keeping existing model settings and keys (leave the key blank).
-`Tab` moves fields; `Enter` saves; `Esc` cancels; errors stay in the form for
-correction. Left/Right provider navigation works even when
+`Tab` moves fields (the form pages fields automatically on short windows);
+`Enter` saves; `Esc` cancels; errors stay in the form for correction.
+Left/Right provider navigation works even when
 the current provider has no saved logins. Delete removes a saved login after a
 second Delete confirmation; provider and custom-provider rows are removed
 through the daemon, while host environment logins and the only remaining

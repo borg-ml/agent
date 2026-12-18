@@ -805,22 +805,61 @@ fn provider_model_ids(raw: &str) -> string[] {
     out
 }
 
-fn provider_field_y(field: u8) -> i64 {
-    238 + field.i64() * 32
+const PROVIDER_FIELD_START: i64 = 176;
+const PROVIDER_FIELD_STEP: i64 = 31;
+
+fn provider_field_y(row: u64) -> i64 {
+    PROVIDER_FIELD_START + row.i64() * PROVIDER_FIELD_STEP
 }
 
-fn provider_field_rect(field: u8, width: i64) -> ui_geometry::Rect {
-    rect(32, provider_field_y(field) - 16, width - 64, 30)
+fn provider_has_field(original: bool, field: u8) -> bool {
+    (field <= 6) && !(original && (field == 4))
 }
 
-fn provider_format_rect(index: u8) -> ui_geometry::Rect {
-    if index == 0 { return rect(140, provider_field_y(3) - 16, 88, 30); }
-    rect(236, provider_field_y(3) - 16, 104, 30)
+fn provider_ordinal(original: bool, field: u8) -> u64 {
+    mut n: u64 = 0;
+    for f in 7 {
+        if provider_has_field(original, f.u8()) {
+            if f == field.u64() { return n; }
+            n += 1;
+        }
+    }
+    0
 }
 
-fn paint_provider_field(w: &mut ui_window::Window, width: i64, field: u8, focus: u8, label: &str, value: &[u8], placeholder: &str, secret: bool, editing: bool) {
-    y := provider_field_y(field);
-    if focus == field { w.fill(rect(32, y - 16, width - 64, 30), 0x22303a); }
+fn provider_page_size(height: i64) -> u64 {
+    if height <= PROVIDER_FIELD_START + PROVIDER_FIELD_STEP { return 1; }
+    (((height - PROVIDER_FIELD_START - 48) / PROVIDER_FIELD_STEP) + 1).clamp(1, 7).u64()
+}
+
+fn provider_page_count(original: bool, height: i64) -> u64 {
+    n := if original { 6 } else { 7 };
+    (n + provider_page_size(height) - 1) / provider_page_size(height)
+}
+
+fn provider_focus_row(original: bool, focus: u8, field: u8, height: i64) -> u64? {
+    if !provider_has_field(original, field) { return None; }
+    ord := provider_ordinal(original, field);
+    f_ord := provider_ordinal(original, focus);
+    size := provider_page_size(height);
+    if (ord / size) != (f_ord / size) { return None; }
+    Some(ord % size)
+}
+
+fn provider_field_rect(row: u64, width: i64) -> ui_geometry::Rect {
+    y := provider_field_y(row);
+    rect(32, y - 16, width - 64, 30)
+}
+
+fn provider_format_rect(row: u64, index: u8) -> ui_geometry::Rect {
+    y := provider_field_y(row);
+    if index == 0 { return rect(140, y - 16, 88, 30); }
+    rect(236, y - 16, 104, 30)
+}
+
+fn paint_provider_field(w: &mut ui_window::Window, width: i64, row: u64, field: u8, focus: u8, label: &str, value: &[u8], placeholder: &str, secret: bool, editing: bool) {
+    y := provider_field_y(row);
+    if focus == field { w.fill(provider_field_rect(row, width), 0x22303a); }
     w.label(40, y, 92, label, MUTED, 13.0, 500.0);
     mut shown := value.text().to_string();
     if secret && shown.len() > 0 { shown = mask_key(value); }
@@ -1944,13 +1983,17 @@ impl Accounts {
         if self.provider_draft.is_some() {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
+            focus := match &self.provider_draft { Some(d) => d.focus, None => 0 };
             for f in 7 {
-                if !(orig && (f == 4)) {
-                    if f == 3 {
-                        if ui_geometry::contains(provider_format_rect(0), x, y) || ui_geometry::contains(provider_format_rect(1), x, y) { return .Hand; }
-                    } else if ui_geometry::contains(provider_field_rect(f.u8(), width), x, y) {
-                        return .Text;
-                    }
+                match provider_focus_row(orig, focus, f.u8(), height) {
+                    Some(row) => {
+                        if f == 3 {
+                            if ui_geometry::contains(provider_format_rect(row, 0), x, y) || ui_geometry::contains(provider_format_rect(row, 1), x, y) { return .Hand; }
+                        } else if ui_geometry::contains(provider_field_rect(row, width), x, y) {
+                            return .Text;
+                        }
+                    },
+                    None => {}
                 }
             }
             return .Default;
@@ -1980,21 +2023,28 @@ impl Accounts {
         if self.provider_draft.is_some() {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
             orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
-            if ui_geometry::contains(provider_format_rect(0), x, y) {
-                if let Some(d) = &mut self.provider_draft { if !d.saving { d.api_format = "openai".to_string(); d.error = "".to_string(); d.focus = 3; } }
-                self.error = "".to_string();
-                return .None;
-            }
-            if ui_geometry::contains(provider_format_rect(1), x, y) {
-                if let Some(d) = &mut self.provider_draft { if !d.saving { d.api_format = "anthropic".to_string(); d.error = "".to_string(); d.focus = 3; } }
-                self.error = "".to_string();
-                return .None;
-            }
+            focus := match &self.provider_draft { Some(d) => d.focus, None => 0 };
             for f in 7 {
-                if !(orig && (f == 4)) && ui_geometry::contains(provider_field_rect(f.u8(), width), x, y) {
-                    if let Some(d) = &mut self.provider_draft { if !d.saving { d.focus = f.u8(); d.error = "".to_string(); } }
-                    self.error = "".to_string();
-                    return .None;
+                match provider_focus_row(orig, focus, f.u8(), height) {
+                    Some(row) => {
+                        if f == 3 {
+                            if ui_geometry::contains(provider_format_rect(row, 0), x, y) {
+                                if let Some(d) = &mut self.provider_draft { if !d.saving { d.api_format = "openai".to_string(); d.error = "".to_string(); d.focus = 3; } }
+                                self.error = "".to_string();
+                                return .None;
+                            }
+                            if ui_geometry::contains(provider_format_rect(row, 1), x, y) {
+                                if let Some(d) = &mut self.provider_draft { if !d.saving { d.api_format = "anthropic".to_string(); d.error = "".to_string(); d.focus = 3; } }
+                                self.error = "".to_string();
+                                return .None;
+                            }
+                        } else if ui_geometry::contains(provider_field_rect(row, width), x, y) {
+                            if let Some(d) = &mut self.provider_draft { if !d.saving { d.focus = f.u8(); d.error = "".to_string(); } }
+                            self.error = "".to_string();
+                            return .None;
+                        }
+                    },
+                    None => {}
                 }
             }
             return .None;
@@ -2162,44 +2212,62 @@ impl Accounts {
         }
 
         if let Some(d) = &self.provider_draft {
-            w.fill(rect(24, 156, width - 48, height - 232), 0x161d24);
-            title := if d.original.len() > 0 { "Edit custom provider".to_string() } else { "Add custom provider".to_string() };
-            w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
-            if w.accessible { w.describe(.Heading, &title, "", true, 40, 166, width - 80, 30); }
-            desc := "Connect an OpenAI- or Anthropic-compatible endpoint. Saved keys stay in Borg's credential store; saving does not contact the endpoint.";
-            w.label(40, 202, width - 80, &desc, MUTED, 12.5, 400.0);
-            paint_provider_field(w, width, 0, d.focus, "Provider ID", &d.id, "work or local", false, !d.saving);
-            paint_provider_field(w, width, 1, d.focus, "Display name", &d.name, "(optional; defaults to ID)", false, !d.saving);
-            paint_provider_field(w, width, 2, d.focus, "Base URL", &d.base_url, "https://api.example.com/v1", false, !d.saving);
-            fy := provider_field_y(3);
-            if d.focus == 3 { w.fill(rect(32, fy - 16, width - 64, 30), 0x22303a); }
-            w.label(40, fy, 92, "API format", MUTED, 13.0, 500.0);
-            openai_sel := d.api_format == "openai";
-            if openai_sel { w.fill(provider_format_rect(0), 0x2a3945); }
-            else { w.fill(provider_format_rect(1), 0x2a3945); }
-            w.label(150, fy, 78, "OpenAI", if openai_sel { ACCENT } else { MUTED }, 14.0, if openai_sel { 600.0 } else { 450.0 });
-            w.label(246, fy, 84, "Anthropic", if !openai_sel { ACCENT } else { MUTED }, 14.0, if !openai_sel { 600.0 } else { 450.0 });
-            if w.accessible {
-                w.describe(.Button, "OpenAI format", "", openai_sel, 140, fy - 16, 88, 30);
-                w.describe(.Button, "Anthropic format", "", !openai_sel, 236, fy - 16, 104, 30);
+            w.fill(rect(24, 62, width - 48, height - 88), 0x161d24);
+            orig := d.original.len() > 0;
+            size := provider_page_size(height);
+            pages := provider_page_count(orig, height);
+            page := provider_ordinal(orig, d.focus) / size;
+            mut title := if orig { "Edit custom provider".to_string() } else { "Add custom provider".to_string() };
+            if pages > 1 { title = f"{title}   ·   {page + 1}/{pages}"; }
+            w.label(40, 92, width - 80, &title, TEXT, 17.0, 600.0);
+            if w.accessible { w.describe(.Heading, &title, "", true, 40, 74, width - 80, 30); }
+            if height >= 360 {
+                desc := "Connect an OpenAI- or Anthropic-compatible endpoint. Saved keys stay in Borg's credential store; saving does not contact the endpoint.";
+                w.label(40, 118, width - 80, &desc, MUTED, 12.5, 400.0);
             }
-            if d.original.len() == 0 {
-                paint_provider_field(w, width, 4, d.focus, "Models", &d.models, "Comma-separated IDs (optional)", false, !d.saving);
-            } else {
-                my := provider_field_y(4);
-                w.label(40, my, 92, "Models", MUTED, 13.0, 500.0);
-                w.label(140, my, width - 180, "Existing model settings stay unchanged", MUTED, 13.5, 400.0);
+            mut last_row: u64 = 0;
+            for f in 7 {
+                match provider_focus_row(orig, d.focus, f.u8(), height) {
+                    Some(row) => {
+                        last_row = row;
+                        if f == 0 {
+                            paint_provider_field(w, width, row, 0, d.focus, "Provider ID", &d.id, "work or local", false, !d.saving);
+                        } else if f == 1 {
+                            paint_provider_field(w, width, row, 1, d.focus, "Display name", &d.name, "(optional; defaults to ID)", false, !d.saving);
+                        } else if f == 2 {
+                            paint_provider_field(w, width, row, 2, d.focus, "Base URL", &d.base_url, "https://api.example.com/v1", false, !d.saving);
+                        } else if f == 3 {
+                            fy := provider_field_y(row);
+                            if d.focus == 3 { w.fill(provider_field_rect(row, width), 0x22303a); }
+                            w.label(40, fy, 92, "API format", MUTED, 13.0, 500.0);
+                            openai_sel := d.api_format == "openai";
+                            if openai_sel { w.fill(provider_format_rect(row, 0), 0x2a3945); }
+                            else { w.fill(provider_format_rect(row, 1), 0x2a3945); }
+                            w.label(150, fy, 78, "OpenAI", if openai_sel { ACCENT } else { MUTED }, 14.0, if openai_sel { 600.0 } else { 450.0 });
+                            w.label(246, fy, 84, "Anthropic", if !openai_sel { ACCENT } else { MUTED }, 14.0, if !openai_sel { 600.0 } else { 450.0 });
+                            if w.accessible {
+                                w.describe(.Button, "OpenAI format", "", openai_sel, 140, fy - 16, 88, 30);
+                                w.describe(.Button, "Anthropic format", "", !openai_sel, 236, fy - 16, 104, 30);
+                            }
+                        } else if f == 4 {
+                            paint_provider_field(w, width, row, 4, d.focus, "Models", &d.models, "Comma-separated IDs (optional)", false, !d.saving);
+                        } else if f == 5 {
+                            paint_provider_field(w, width, row, 5, d.focus, "API key", &d.api_key, if orig { "Leave blank to keep saved keys" } else { "Paste a key (optional)" }, true, !d.saving);
+                        } else {
+                            paint_provider_field(w, width, row, 6, d.focus, "Key name", &d.key_name, "default", false, !d.saving);
+                        }
+                    },
+                    None => {}
+                }
             }
-            paint_provider_field(w, width, 5, d.focus, "API key", &d.api_key, if d.original.len() > 0 { "Leave blank to keep saved keys" } else { "Paste a key (optional)" }, true, !d.saving);
-            paint_provider_field(w, width, 6, d.focus, "Key name", &d.key_name, "default", false, !d.saving);
-            ey := provider_field_y(6) + 32;
+            ey := (provider_field_y(last_row) + 32).min(height - 46);
             if d.error.len() > 0 {
                 w.label(40, ey, width - 80, &d.error, WARN, 13.0, 500.0);
                 if w.accessible { w.describe(.Status, "Provider error", &d.error, true, 40, ey - 18, width - 80, 26); }
             } else if d.saving {
                 w.label(40, ey, width - 80, "Saving provider…", ACCENT, 13.5, 500.0);
             }
-            hint := if d.saving { "Saving provider…" } else if d.focus == 3 { "Left/Right  switch format    Tab  next field    Enter  save    Esc  cancel" } else { "Type or paste    Tab  next field    Enter  save    Esc  cancel" };
+            hint := if d.saving { "Saving provider…" } else if pages > 1 { "Type or paste   Tab  next field (pages follow)   Enter  save   Esc  cancel" } else if d.focus == 3 { "Left/Right  switch format   Tab  next field   Enter  save   Esc  cancel" } else { "Type or paste   Tab  next field   Enter  save   Esc  cancel" };
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
             return;
