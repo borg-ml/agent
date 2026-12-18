@@ -82,6 +82,9 @@ pub fn copy(text: &[u8]) -> bool {
     unsafe { SDL_SetClipboardText(data.cstr()) != 0 }
 }
 
+@c struct Axis { value: f32 }
+extern "C" lib "SDL3" fn SDL_RenderCoordinatesToWindow(renderer: u64, x: f32, y: f32, wx: &mut Axis, wy: &mut Axis) -> u8;
+extern "C" lib "SDL3" fn SDL_SetTextInputArea(window: u64, rect: &mut Clip, cursor: i32) -> u8;
 @c struct Dimension { value: i32 }
 @c struct Box { x: f32, y: f32, w: f32, h: f32 }
 extern "C" lib "SDL3" fn SDL_Init(flags: u32) -> u8;
@@ -244,6 +247,26 @@ impl Window {
                 self.height = (h.value.f64() / s).i64();
                 SDL_SetRenderScale(self.renderer, s.f32(), s.f32());
             }
+        }
+    }
+
+    // SDL wants window coordinates, not render coordinates or backing pixels.
+    pub fn input_area(&self, x: i64, y: i64, width: i64, cursor: i64) {
+        mut left: Axis;
+        mut top: Axis;
+        mut right: Axis;
+        mut bottom: Axis;
+        mut caret: Axis;
+        mut baseline: Axis;
+        unsafe {
+            if SDL_RenderCoordinatesToWindow(self.renderer, x.f32(), y.f32(), &mut left, &mut top) == 0 { return; }
+            if SDL_RenderCoordinatesToWindow(self.renderer, (x+width).f32(), (y+22).f32(), &mut right, &mut bottom) == 0 { return; }
+            if SDL_RenderCoordinatesToWindow(self.renderer, (x+cursor).f32(), y.f32(), &mut caret, &mut baseline) == 0 { return; }
+            px := left.value.f64().round().i32();
+            py := top.value.f64().round().i32();
+            mut area := Clip { x: px, y: py, w: right.value.f64().round().i32()-px, h: bottom.value.f64().round().i32()-py };
+            offset := (caret.value.f64().round().i32()-px).clamp(0, area.w);
+            SDL_SetTextInputArea(self.handle, &mut area, offset);
         }
     }
 

@@ -1,6 +1,7 @@
 module borg_ui;
 use env;
 use ui_window;
+use ui_type;
 use ui_geometry;
 use ui_rows;
 use ui_reading;
@@ -46,6 +47,13 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if w.accessible { w.describe(.Editor, prompt, &display.text(), count == 0, 12, 8, width - 24, 34); }
         if display.len() == 0 { w.label(x, 31, width - x - 126, prompt, MUTED, 15.0, 400.0); }
         else { w.label(x, 31, width - x - 126, &display.text(), TEXT, 15.0, 400.0); }
+        style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
+        lines := w.layout(false, &display, style, 4096.0);
+        field := (width - x - 126).max(1);
+        mut cursor: i64 = 0;
+        if lines.len() > 0 { cursor = (lines[0].advance / w.scale).round().i64().min(field); }
+        w.input_area(x, 15, field, cursor);
+        w.fill(rect(x + cursor, 17, 1, 17), ACCENT);
         w.label(width - 112, 31, 94, f"{position} of {count}", ACCENT, 13.0, 500.0);
     } else {
         w.label(24, 33, 98, "Sessions", TEXT, 20.0, 600.0);

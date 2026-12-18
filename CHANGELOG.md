@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Desktop chat, code and search fields now report the caret position to native input methods at the current window scale.
+
 - Desktop chat supports touch swipes without opening a tool, code or HTML heading on contact.
 
 - Editing long multiline desktop drafts and cells reuses layout before the changed paragraph.

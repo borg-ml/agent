@@ -160,7 +160,11 @@ impl Composer {
             }
             if code { w.code(x, y + 16, width - 80, &display[l.start..l.end].text(), 0xe4e9ef); }
             else { w.label(x, y + 16, width - 80, &display[l.start..l.end].text(), 0xe4e9ef, 15.0, 400.0); }
-            if focused && i == focus && !app.pending { w.fill(rect(x + edge(l, caret, s), y + 2, 1, 17), 0x76dfc2); }
+            if focused && i == focus && !app.pending {
+                cursor := edge(l, caret, s);
+                w.fill(rect(x + cursor, y + 2, 1, 17), 0x76dfc2);
+                w.input_area(x, y, width - 80, cursor);
+            }
         }
         action := if app.pending { "Pending" } else if code { "Review" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { "Steer" } else { "Send" };
         w.describe(.Button, action, "", false, x+width-58, height-70, 60, 22);
