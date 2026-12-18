@@ -2197,6 +2197,35 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
     check(t, (say_bid != 0) && (ag1_bid != 0) && (say_bid < ag1_bid), f"runtime_exec say block_id ({say_bid}) precedes its ACP tool block_id ({ag1_bid})");
     check(t, (sum_bid != 0) && (ag2_bid != 0) && (sum_bid < ag2_bid), f"parallel send_user_message block_id ({sum_bid}) precedes its ACP tool block_id ({ag2_bid})");
     check(t, !ag3_card, "wrapper-shaped send_user_message row leaves no generic tool card");
+    // A reworded repeat of the update right above it (the preamble re-delivered via
+    // send_user_message) merges into that block instead of landing as a second consecutive
+    // message; an exact repeat adds nothing.
+    d.submit_prompt(si, b"duplicate say check", false);
+    (du_ok1, _) := d.dispatch_tool(si, b"send_user_message", b"{\"message\":\"Checking the duplicate path.\"}");
+    (du_ok2, _) := d.dispatch_tool(si, b"send_user_message", b"{\"message\":\"Checking the duplicate handling now.\"}");
+    (du_ok3, _) := d.dispatch_tool(si, b"send_user_message", b"{\"message\":\"Checking the duplicate handling now.\"}");
+    _ := d.cancel_turn(si, b"done");
+    mut du_bid: u64 = 0;
+    mut du_other := false;
+    mut du_merged := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .Markdown(m) => {
+                if contains(m.text.bytes(), b"duplicate") {
+                    if (du_bid != 0) && (blk.block_id.u64() != du_bid) {
+                        du_other = true;
+                    }
+                    du_bid = blk.block_id.u64();
+                    if m.text == "Checking the duplicate path.\n\nChecking the duplicate handling now." {
+                        du_merged = true;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, du_ok1 && du_ok2 && du_ok3 && du_merged && !du_other, "a reworded send_user_message repeat merges into the block above instead of a second message");
+
 
     // 2. goal.get exposes created_ms from UUIDv7 goal_id alongside updated_ms.
     (gok, _) := tool(&mut d, si, "create_goal", "{\"objective\":\"track runtime\"}");

@@ -11880,8 +11880,10 @@ impl Daemon {
     }
 
     // Commits text the model addressed to the user (`say`, `send_user_message`) as an assistant
-    // message, unless it repeats the message right above it in this turn (the same words also
-    // written as text before the call). Either way the user just read it: a progress update.
+    // message. When the block right above it in this turn is already a Markdown message (the
+    // preamble text written before the call, re-delivered here), the text merges into that block
+    // instead of landing as a second consecutive message; an exact repeat is dropped outright.
+    // Either way the user just read it: a progress update.
     fn show_user_text(&mut self, si: u64, text: &[u8]) {
         self.show_user_text_at(si, text, 0, 0);
     }
@@ -11910,15 +11912,30 @@ impl Daemon {
                 ins -= 1;
             }
         }
+        mut prev_id: u64 = 0;
         if (ins > 0) && (self.sessions[si].blocks[ins - 1].turn == turn) {
             match &self.sessions[si].blocks[ins - 1].block {
                 .Markdown(m) => {
                     if m.text.bytes().trim() == text.trim() {
                         return;
                     }
+                    if m.text.bytes().trim().len() > 0 {
+                        prev_id = self.sessions[si].blocks[ins - 1].block_id;
+                    }
                 },
                 _ => {}
             }
+        }
+        if prev_id != 0 {
+            was_open := self.sessions[si].blocks[ins - 1].open;
+            if !was_open {
+                self.sessions[si].blocks[ins - 1].open = true;
+            }
+            self.block_append(si, prev_id, f"\n\n{text.text()}".bytes());
+            if !was_open {
+                self.block_commit(si, prev_id);
+            }
+            return;
         }
         meta := self.assistant_meta(si);
         self.commit_new_at(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta }), explicit_id, created_ms_cap);
