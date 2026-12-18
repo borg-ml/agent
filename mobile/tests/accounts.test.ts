@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, defaultLaneId, nextStrategy, parseAccountsModel, removeCall, strategyCall, strategyLabel, switchBlocker, switchCall } from "../src/models/accounts.ts";
+import { accountState, accountSummary, defaultLaneId, nextStrategy, parseAccountsModel, redeemCall, redeemOutcome, removeCall, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -10,7 +10,7 @@ const doc = {
       billing: "subscription",
       strategy: "manual",
       accounts: [
-        { kind: "subscription", name: "default", active: true, status: "ready", usage: { windows: [{ label: "5-hour", used_percent: 17, resets_at_ms: 10 }], banked_count: 1 } },
+        { kind: "subscription", name: "default", active: true, status: "ready", usage: { windows: [{ label: "5-hour", used_percent: 17, resets_at_ms: 10 }], banked_count: 1, banked: [{ label: "Reset A", program: "cedar_ember", id: "grant-1", clears: ["5-hour"], usable_now: true, expires_at_ms: 1800000000000 }] } },
         { kind: "api_key", name: "$ANTHROPIC_API_KEY", active: false, env: true },
         { kind: "api_key", name: "work", active: false },
       ],
@@ -68,6 +68,37 @@ describe("accounts model", () => {
     expect(removeCall(claude, claude.accounts[1]!)).toBeUndefined();
     const custom = m.lanes[2]!;
     expect(removeCall(custom, custom.accounts[1]!)).toEqual({ method: "accounts.custom_key.remove", params: { provider_id: "myco", name: "alt" } });
+  });
+
+  test("plans banked reset redemption only for Claude/ChatGPT subscriptions with a usable reset", () => {
+    const m = parseAccountsModel(doc);
+    const claude = m.lanes[0]!;
+    const account = claude.accounts[0]!;
+    expect(account.bankedCount).toBe(1);
+    expect(account.banked[0]).toEqual({ label: "Reset A", program: "cedar_ember", id: "grant-1", clears: ["5-hour"], reason: "", expiresAtMs: 1800000000000, usableNow: true });
+    expect(usableReset(account)).toEqual({ label: "Reset A", program: "cedar_ember", id: "grant-1", clears: ["5-hour"], reason: "", expiresAtMs: 1800000000000 });
+    expect(redeemCall(claude, account)).toEqual({ method: "usage.redeem_reset", params: { lane: "claude", account: "default", program: "cedar_ember", grant_id: "grant-1" } });
+    const custom = m.lanes[2]!;
+    expect(redeemCall(custom, custom.accounts[0]!)).toBeUndefined();
+    const codex = parseAccountsModel({
+      lanes: [
+        {
+          lane: "openai",
+          label: "ChatGPT",
+          billing: "subscription",
+          strategy: "manual",
+          accounts: [
+            { kind: "subscription", name: "work", active: true, usage: { banked_count: 1, banked: [{ label: "Full reset", program: "codex_credit", id: "credit-9", clears: ["5-hour", "Weekly"], usable_now: true }] } },
+            { kind: "subscription", name: "waiting", active: false, usage: { banked_count: 1, banked: [{ label: "Queued", program: "codex_credit", id: "credit-10", usable_now: false, reason: "queued" }] } },
+          ],
+        },
+      ],
+    });
+    const chatgpt = codex.lanes[0]!;
+    expect(redeemCall(chatgpt, chatgpt.accounts[0]!)).toEqual({ method: "usage.redeem_reset", params: { lane: "openai", account: "work", program: "codex_credit", credit_id: "credit-9" } });
+    expect(redeemCall(chatgpt, chatgpt.accounts[1]!)).toBeUndefined();
+    expect(redeemOutcome({ redeem: { ok: true, message: "Reset applied." } })).toEqual({ ok: true, message: "Reset applied." });
+    expect(redeemOutcome({ redeem: { ok: false, outcome: "ineligible" } })).toEqual({ ok: false, message: "Banked reset was not redeemed: ineligible" });
   });
 
   test("blocks saved keys pinched by an environment login but allows selecting the environment login", () => {

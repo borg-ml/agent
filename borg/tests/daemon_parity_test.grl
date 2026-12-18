@@ -1046,9 +1046,10 @@ fn test_control(t: &mut Tally, mock: &str) {
     u := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"claude\"}", &none);
     cl_usage := json::to_text(&lane_of(&sub(&u, b"lanes"), b"claude"));
     check(t, contains(cl_usage.bytes(), b"\"usage\":{\"five_hour\":{\"utilization\":"), "usage: live Claude usage joins accounts.list");
-    check(t, contains(cl_usage.bytes(), b"\"windows\":[{\"label\":\"5-hour\",\"used_percent\":42,") && contains(cl_usage.bytes(), b"\"banked_count\":1"), f"usage: normalized TUI windows and banked resets ({cl_usage})");
+    check(t, contains(cl_usage.bytes(), b"\"windows\":[{\"label\":\"5-hour\",\"used_percent\":42,") && contains(cl_usage.bytes(), b"\"banked_count\":1") && contains(cl_usage.bytes(), b"\"id\":\"grant-1\",\"program\":\"cedar_ember\"") && contains(cl_usage.bytes(), b"\"usable_now\":true") && contains(cl_usage.bytes(), b"\"clears\":[\"5-hour\"]"), f"usage: normalized TUI windows and banked reset details ({cl_usage})");
     rr := control_ok(&mut ctl, &mut d, t, "usage.redeem_reset", "{\"lane\":\"claude\"}", &none);
-    check(t, rr.get("lanes").is_some(), "usage.redeem_reset: TUI call without explicit program redeems usable banked grant");
+    redeem := sub(&rr, b"redeem");
+    check(t, rr.get("lanes").is_some() && rt_daemon::jget_bool(&redeem, b"ok") && contains(text_at(&redeem, b"message").bytes(), b"Banked reset redeemed"), "usage.redeem_reset: TUI call without explicit program redeems usable banked grant and reports its result");
 
     missing := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"claude\",\"account\":\"missing\",\"report\":true}", &none);
     check(t, sub(&sub(&missing, b"report"), b"windows").len() == 0, "usage: a missing login never inherits another login's cached limits");

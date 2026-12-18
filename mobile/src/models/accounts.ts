@@ -10,6 +10,25 @@ export interface UsageWindowRow {
   readonly resetsAtMs?: number;
 }
 
+export interface BankedResetRow {
+  readonly label: string;
+  readonly program: string;
+  readonly id: string;
+  readonly clears: readonly string[];
+  readonly reason: string;
+  readonly expiresAtMs?: number;
+  readonly usableNow: boolean;
+}
+
+export interface ResetChoice {
+  readonly label: string;
+  readonly program: string;
+  readonly id: string;
+  readonly clears: readonly string[];
+  readonly reason: string;
+  readonly expiresAtMs?: number;
+}
+
 export interface AccountRow {
   readonly kind: AccountKind;
   readonly name: string;
@@ -23,6 +42,7 @@ export interface AccountRow {
   readonly detail: string;
   readonly staleError: string;
   readonly bankedCount: number;
+  readonly banked: readonly BankedResetRow[];
   readonly endpoint: string;
 }
 
@@ -65,8 +85,27 @@ function parseAccount(raw: unknown): AccountRow | undefined {
       windows.push({ label, usedPercent: Math.max(0, Math.min(100, used)), ...(reset !== undefined && reset > 0 ? { resetsAtMs: reset } : {}) });
     }
   }
+  const banked: BankedResetRow[] = [];
+  if (usageRaw) {
+    for (const b of arr(usageRaw, "banked")) {
+      if (!isObj(b)) continue;
+      const clears: string[] = [];
+      for (const c of arr(b, "clears")) if (typeof c === "string" && c.length > 0) clears.push(c);
+      const expiresAtMs = num(b, "expires_at_ms");
+      banked.push({
+        label: str(b, "label") || str(b, "program") || "Banked reset",
+        program: str(b, "program"),
+        id: str(b, "id"),
+        clears,
+        reason: str(b, "reason"),
+        ...(expiresAtMs !== undefined && expiresAtMs > 0 ? { expiresAtMs } : {}),
+        usableNow: bool(b, "usable_now"),
+      });
+    }
+  }
   const detail = (usageRaw ? str(usageRaw, "detail") : "") || str(raw, "detail");
   const staleError = str(raw, "stale_error") || (usageRaw ? str(usageRaw, "stale_error") : "");
+  const bankedCount = usageRaw ? (num(usageRaw, "banked_count") ?? banked.length) : 0;
   return {
     kind,
     name,
@@ -79,7 +118,8 @@ function parseAccount(raw: unknown): AccountRow | undefined {
     plan: (usageRaw ? str(usageRaw, "plan") : "") || str(raw, "plan"),
     detail,
     staleError,
-    bankedCount: usageRaw ? (num(usageRaw, "banked_count") ?? 0) : 0,
+    bankedCount: bankedCount > 0 ? bankedCount : banked.length,
+    banked,
     endpoint: "",
   };
 }
@@ -107,6 +147,7 @@ function parseCustomLane(raw: unknown): AccountLane | undefined {
       detail: "",
       staleError: "",
       bankedCount: 0,
+      banked: [],
       endpoint,
     });
   }
@@ -189,6 +230,44 @@ export function strategyCall(lane: AccountLane): { readonly method: "accounts.st
   const strategy = nextStrategy(lane.strategy);
   if (!strategy) return undefined;
   return { method: "accounts.strategy", params: { lane: lane.id, strategy } };
+}
+
+export function usableReset(account: AccountRow): ResetChoice | undefined {
+  if (account.kind !== "subscription" || account.bankedCount <= 0) return undefined;
+  if (account.banked.length === 0) {
+    return { label: account.bankedCount === 1 ? "1 banked reset" : `${account.bankedCount} banked resets`, program: "", id: "", clears: [], reason: "" };
+  }
+  const first = account.banked.find((b) => b.usableNow);
+  if (!first) return undefined;
+  return {
+    label: first.label,
+    program: first.program,
+    id: first.id,
+    clears: first.clears,
+    reason: first.reason,
+    ...(first.expiresAtMs !== undefined ? { expiresAtMs: first.expiresAtMs } : {}),
+  };
+}
+
+export function redeemCall(lane: AccountLane, account: AccountRow): { readonly method: "usage.redeem_reset"; readonly params: { readonly lane: string; readonly account: string; readonly program?: string; readonly grant_id?: string; readonly credit_id?: string } } | undefined {
+  if (lane.custom || (lane.id !== "claude" && lane.id !== "openai")) return undefined;
+  const reset = usableReset(account);
+  if (!reset) return undefined;
+  const params: { lane: string; account: string; program?: string; grant_id?: string; credit_id?: string } = { lane: lane.id, account: account.name };
+  if (reset.program) params.program = reset.program;
+  if (reset.id) {
+    if (lane.id === "openai") params.credit_id = reset.id;
+    else params.grant_id = reset.id;
+  }
+  return { method: "usage.redeem_reset", params };
+}
+
+export function redeemOutcome(result: unknown): { readonly ok: boolean; readonly message: string } {
+  const redeem = isObj(result) && isObj(result.redeem) ? result.redeem : undefined;
+  if (!redeem) return { ok: false, message: "No banked reset result was returned." };
+  const ok = bool(redeem, "ok");
+  const message = str(redeem, "message") || (ok ? "Redeemed banked reset." : (str(redeem, "outcome") ? `Banked reset was not redeemed: ${str(redeem, "outcome")}` : "Banked reset was not redeemed."));
+  return { ok, message };
 }
 
 /** Why selecting this login is refused, or undefined when it may be selected. */

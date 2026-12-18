@@ -277,6 +277,7 @@ impl Browser {
                     self.remove_account(&r.lane, &r.kind, &r.account);
                 }
             },
+            .Redeem(r) => { self.redeem_reset(&r); },
             .None => {}
         }
     }
@@ -354,6 +355,12 @@ impl Browser {
         if !self.begin_account_switch() { return; }
         payload := f"{{\"provider_id\":\"{provider_id}\",\"name\":\"{account}\"}}";
         self.account_call("accounts.custom_key.remove", &payload);
+    }
+
+    fn redeem_reset(&mut self, r: &ui_accounts::ResetChoice) {
+        if !self.begin_account_switch() { return; }
+        payload := json::to_text(&ui_accounts::redeem_params(r));
+        self.account_call("usage.redeem_reset", &payload);
     }
 
     fn account_call(&mut self, method: &str, payload: &str) -> bool {
@@ -449,6 +456,8 @@ impl Browser {
         } else if method == "accounts.remove" || method == "accounts.custom_key.remove" {
             if who.len() > 0 { self.accounts.removed(&who); }
             self.reset_status();
+        } else if method == "usage.redeem_reset" {
+            self.accounts.redeemed(result);
         }
         if self.accounts.open && self.accounts.usage_pending {
             self.account_due = net_tunnel::now_ms() + 250;

@@ -34,13 +34,30 @@ pub struct RemoveLogin {
     pub provider_id: string = ""
 }
 
+pub struct ResetChoice {
+    pub lane: string,
+    pub account: string,
+    pub program: string,
+    pub id: string
+}
+
+pub struct BankedReset {
+    pub label: string,
+    pub program: string,
+    pub id: string,
+    pub clears: string,
+    pub reason: string,
+    pub usable_now: bool
+}
+
 pub enum Request {
     None,
     Close,
     Refresh,
     Switch(SwitchLogin),
     Strategy(StrategyChange),
-    Remove(RemoveLogin)
+    Remove(RemoveLogin),
+    Redeem(ResetChoice)
 }
 
 pub struct Account {
@@ -52,7 +69,9 @@ pub struct Account {
     pub summary: string,
     pub detail: string,
     pub stale: bool,
-    pub has_quota: bool
+    pub has_quota: bool,
+    pub banked: BankedReset[],
+    pub banked_count: i64
 }
 
 pub struct Lane {
@@ -82,7 +101,8 @@ pub struct Accounts {
     pub notice: string = "",
     pub error: string = "",
     pub pending_switch: string = "",
-    pending_remove: string = ""
+    pending_remove: string = "",
+    pending_reset: string = ""
 }
 
 fn text_at(v: &json::Value, key: &str) -> string {
@@ -175,6 +195,56 @@ fn usage_summary_of(u: &json::Value) -> string {
     "No quota reported".to_string()
 }
 
+fn parse_banked(u: &json::Value) -> BankedReset[] {
+    mut out := BankedReset[];
+    match u.get("banked") {
+        Some(bs) => {
+            match bs.as_array() {
+                Some(items) => {
+                    for b in items {
+                        mut clears := "".to_string();
+                        match b.get("clears") {
+                            Some(cs) => {
+                                match cs.as_array() {
+                                    Some(xs) => {
+                                        for x in xs {
+                                            match x.as_str() {
+                                                Some(s) => {
+                                                    if clears.len() > 0 { clears.append(" + "); }
+                                                    clears.append(s);
+                                                },
+                                                None => {}
+                                            }
+                                        }
+                                    },
+                                    None => {}
+                                }
+                            },
+                            None => {}
+                        }
+                        mut label := text_at(b, "label");
+                        if label.len() == 0 {
+                            program := text_at(b, "program");
+                            if program.len() > 0 { label = program; } else { label = "Banked reset".to_string(); }
+                        }
+                        out.push(BankedReset {
+                            label,
+                            program: text_at(b, "program"),
+                            id: text_at(b, "id"),
+                            clears,
+                            reason: text_at(b, "reason"),
+                            usable_now: bool_at(b, "usable_now")
+                        });
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    out
+}
+
 fn parse_account(a: &json::Value) -> Account {
     mut kind := text_at(a, "kind");
     if kind == "api-key" { kind = "api_key".to_string(); }
@@ -182,11 +252,16 @@ fn parse_account(a: &json::Value) -> Account {
     mut detail := "".to_string();
     mut stale := false;
     mut has_quota := false;
+    mut banked := BankedReset[];
+    mut banked_count: i64 = 0;
     match a.get("usage") {
         Some(u) => {
             if u.as_object().is_some() {
                 summary = usage_summary_of(u);
                 detail = text_at(u, "detail");
+                banked = parse_banked(u);
+                banked_count = int_at(u, "banked_count");
+                if (banked_count == 0) && (banked.len() > 0) { banked_count = banked.len().i64(); }
                 stale_err := text_at(u, "stale_error");
                 match u.get("windows") {
                     Some(ws) => {
@@ -229,7 +304,9 @@ fn parse_account(a: &json::Value) -> Account {
         summary,
         detail,
         stale,
-        has_quota
+        has_quota,
+        banked,
+        banked_count
     }
 }
 
@@ -302,7 +379,9 @@ fn parse_custom_provider(p: &json::Value) -> Lane? {
                             summary: "API key · pay per use".to_string(),
                             detail: base_url.to_string(),
                             stale: false,
-                            has_quota: false
+                            has_quota: false,
+                            banked: BankedReset[],
+                            banked_count: 0
                         });
                     }
                 },
@@ -369,6 +448,40 @@ fn state_label(a: &Account) -> string {
     "Saved sub".to_string()
 }
 
+fn supports_banked_resets(lane: &str) -> bool {
+    (lane == "claude") || (lane == "openai")
+}
+
+fn first_usable_reset(a: &Account) -> u64? {
+    for i, b in &a.banked {
+        if b.usable_now { return Some(i); }
+    }
+    None
+}
+
+fn can_redeem_account(a: &Account, lane: &str, custom: bool) -> bool {
+    if custom || !supports_banked_resets(lane) { return false; }
+    if a.kind != "subscription" || (a.banked_count <= 0) { return false; }
+    if a.banked.len() == 0 { return true; }
+    first_usable_reset(a) != None
+}
+
+pub fn redeem_params(r: &ResetChoice) -> json::Value {
+    mut fields := json::Member[
+        json::Member { key: "lane".to_string(), value: json::Value::Str(r.lane.to_string()) },
+        json::Member { key: "account".to_string(), value: json::Value::Str(r.account.to_string()) }
+    ];
+    if r.program.len() > 0 {
+        fields.push(json::Member { key: "program".to_string(), value: json::Value::Str(r.program.to_string()) });
+    }
+    if r.id.len() > 0 {
+        mut id_key := "grant_id".to_string();
+        if r.lane == "openai" { id_key = "credit_id".to_string(); }
+        fields.push(json::Member { key: id_key, value: json::Value::Str(r.id.to_string()) });
+    }
+    json::Value::Object(fields)
+}
+
 pub fn new() -> Accounts {
     Accounts { lanes: Lane[], .. }
 }
@@ -385,6 +498,7 @@ impl Accounts {
         self.reading = true;
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         self.lane_id = provider_lane(provider);
         if self.lane_id.len() == 0 {
             p := provider.trim().to_lower();
@@ -400,6 +514,7 @@ impl Accounts {
         self.open = false;
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         self.notice = "".to_string();
         self.error = "".to_string();
     }
@@ -443,6 +558,7 @@ impl Accounts {
 
     pub fn apply(&mut self, document: &json::Value) {
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         mut lanes := Lane[];
         match document.get("lanes") {
             Some(x) => {
@@ -490,12 +606,14 @@ impl Accounts {
         self.notice = "".to_string();
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         self.reading = false;
     }
 
     pub fn switched(&mut self, account: &str) {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         self.selected = account.to_string();
         self.focus();
         self.error = "".to_string();
@@ -505,6 +623,7 @@ impl Accounts {
     pub fn removed(&mut self, account: &str) {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         self.selected = "".to_string();
         self.error = "".to_string();
         self.focus();
@@ -513,8 +632,44 @@ impl Accounts {
 
     pub fn strategy_changed(&mut self, strategy: &str) {
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         self.error = "".to_string();
         self.notice = f"New turns switch with {strategy_label(strategy).to_lower()}.";
+    }
+
+    pub fn redeemed(&mut self, result: &json::Value) {
+        self.pending_switch = "".to_string();
+        self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
+        mut ok := false;
+        mut msg := "".to_string();
+        match result.get("redeem") {
+            Some(r) => {
+                ok = bool_at(r, "ok");
+                msg = text_at(r, "message");
+                if msg.len() == 0 {
+                    outcome := text_at(r, "outcome");
+                    if ok { msg = "Redeemed banked reset.".to_string(); }
+                    else if outcome.len() > 0 { msg = f"Banked reset was not redeemed: {outcome}"; }
+                    else { msg = "Banked reset was not redeemed.".to_string(); }
+                }
+            },
+            None => { msg = "No banked reset result was returned.".to_string(); }
+        }
+        if ok {
+            self.error = "".to_string();
+            self.notice = msg;
+        } else {
+            self.notice = "".to_string();
+            self.error = msg;
+        }
+    }
+
+    fn can_redeem(&self) -> bool {
+        if self.lane >= self.lanes.len() { return false; }
+        lane := &self.lanes[self.lane];
+        if self.cursor >= lane.accounts.len() { return false; }
+        can_redeem_account(&lane.accounts[self.cursor], &lane.id, lane.custom)
     }
 
     fn shift_lane(&mut self, step: i64) {
@@ -524,6 +679,7 @@ impl Accounts {
         if next >= self.lanes.len().i64() { next = self.lanes.len().i64() - 1; }
         if next.u64() == self.lane { return; }
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         self.lane = next.u64();
         self.lane_id = self.lanes[self.lane].id.to_string();
         self.cursor = 0;
@@ -535,6 +691,7 @@ impl Accounts {
 
     fn activate(&mut self) -> Request {
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         if self.lane >= self.lanes.len() { return .None; }
         lane := &self.lanes[self.lane];
         if self.cursor >= lane.accounts.len() { return .None; }
@@ -572,6 +729,7 @@ impl Accounts {
 
     pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
         if (code != 76) || ((mods & 0xfc3) != 0) { self.pending_remove = "".to_string(); }
+        if (code != 24) || ((mods & 0xfc3) != 0) || (repeat != 0) { self.pending_reset = "".to_string(); }
         if (code == 43) && (mods & 0xfc0) == 0 {
             if repeat != 0 || self.lanes.len() == 0 || self.count() == 0 { return .None; }
             n := self.count();
@@ -608,6 +766,70 @@ impl Accounts {
             self.error = "".to_string();
             self.notice = "Updating switching policy…".to_string();
             return .Strategy(StrategyChange { lane: lane.id.to_string(), strategy: next });
+        }
+        if code == 24 {
+            if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() || self.cursor >= self.lanes[self.lane].accounts.len() { return .None; }
+            lane := &self.lanes[self.lane];
+            a := &lane.accounts[self.cursor];
+            if lane.custom || !supports_banked_resets(&lane.id) {
+                self.pending_reset = "".to_string();
+                self.error = "Banked resets are only available on Claude and ChatGPT/Codex subscriptions.".to_string();
+                return .None;
+            }
+            if a.kind != "subscription" {
+                self.pending_reset = "".to_string();
+                self.error = "Banked resets are only available on subscription logins.".to_string();
+                return .None;
+            }
+            if a.banked_count <= 0 {
+                self.pending_reset = "".to_string();
+                self.error = f"No banked resets are available for {a.name}.".to_string();
+                return .None;
+            }
+            mut chosen: u64? = None;
+            match first_usable_reset(a) {
+                Some(i) => { chosen = Some(i); },
+                None => {}
+            }
+            if (a.banked.len() != 0) && chosen.is_none() {
+                mut reason := "not currently eligible".to_string();
+                for b in &a.banked {
+                    if (reason == "not currently eligible") && b.reason.len() > 0 { reason = b.reason.to_string(); }
+                }
+                self.pending_reset = "".to_string();
+                self.error = f"No banked reset for {a.name} can be redeemed now: {reason}.".to_string();
+                return .None;
+            }
+            mut label := banked_label(a.banked_count);
+            mut program := "".to_string();
+            mut id := "".to_string();
+            mut clears := "".to_string();
+            if let Some(i) = chosen {
+                b := &a.banked[i];
+                label = b.label.to_string();
+                program = b.program.to_string();
+                id = b.id.to_string();
+                clears = b.clears.to_string();
+            }
+            key := f"{lane.id}:{a.name}:{program}:{id}";
+            if self.pending_reset != key {
+                self.pending_reset = key;
+                self.error = "".to_string();
+                mut msg := f"Redeem {label} for {a.name}";
+                if clears.len() > 0 { msg.append(f" (clears {clears})"); }
+                msg.append("? Press U again to redeem (cannot be undone).");
+                self.notice = msg;
+                return .None;
+            }
+            self.pending_reset = "".to_string();
+            self.error = "".to_string();
+            self.notice = f"Redeeming {label} for {a.name}…";
+            return .Redeem(ResetChoice {
+                lane: lane.id.to_string(),
+                account: a.name.to_string(),
+                program,
+                id
+            });
         }
         if code == 76 {
             if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() || self.count() == 0 { return .None; }
@@ -680,6 +902,7 @@ impl Accounts {
 
     pub fn click(&mut self, x: i64, y: i64, width: i64, height: i64) -> Request {
         self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
         if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
         if y >= 54 && y < 90 {
             if x >= 20 && x < 60 { self.shift_lane(-1); return .None; }
@@ -828,20 +1051,24 @@ impl Accounts {
         if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && self.lanes[self.lane].strategy.len() > 0 { can_strategy = true; }
         mut can_remove := false;
         if self.lane < self.lanes.len() && self.cursor < self.lanes[self.lane].accounts.len() && !self.lanes[self.lane].accounts[self.cursor].env { can_remove = true; }
+        can_reset := self.can_redeem();
         mut hint := "".to_string();
         if width >= 620 {
             hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login".to_string();
             if can_strategy { hint.append("    S  Strategy"); }
+            if can_reset { hint.append("    U  Redeem"); }
             if can_remove { hint.append("    Del  Remove"); }
             hint.append("    R  Refresh usage    Esc  Close");
         } else if width >= 440 {
             hint = "↑↓ Select   ←→ Provider   Enter Switch".to_string();
             if can_strategy { hint.append("   S Strategy"); }
+            if can_reset { hint.append("   U Redeem"); }
             if can_remove { hint.append("   Del Remove"); }
             hint.append("   R Refresh   Esc Close");
         } else {
             hint = "↑↓   ←→   Enter".to_string();
             if can_strategy { hint.append("   S"); }
+            if can_reset { hint.append("   U"); }
             if can_remove { hint.append("   Del"); }
             hint.append("   R   Esc");
         }

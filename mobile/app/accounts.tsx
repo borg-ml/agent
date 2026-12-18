@@ -11,8 +11,11 @@ import {
   defaultLaneId,
   nextStrategy,
   parseAccountsModel,
+  redeemCall,
+  redeemOutcome,
   removeCall,
   strategyCall,
+  usableReset,
   strategyLabel,
   switchBlocker,
   switchCall,
@@ -219,6 +222,61 @@ export default function Accounts() {
     [client, busy],
   );
 
+  const redeem = useCallback(
+    (lane: AccountLane, account: AccountRow) => {
+      const activeClient = client;
+      if (!activeClient || busy) return;
+      const call = redeemCall(lane, account);
+      const reset = usableReset(account);
+      if (!call || !reset) return;
+      const parts: string[] = [];
+      if (reset.clears.length > 0) parts.push(`Clears ${reset.clears.join(" + ")}.`);
+      if (reset.expiresAtMs !== undefined) parts.push(`Expires ${new Date(reset.expiresAtMs).toLocaleString()}.`);
+      parts.push("Redeeming consumes one banked reset and cannot be undone.");
+      Alert.alert(
+        `Redeem ${reset.label}?`,
+        `${account.name}: ${parts.join(" ")}`,
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Redeem",
+            style: "destructive",
+            onPress: () => {
+              void (async () => {
+                const mine = ++requestSeq.current;
+                setBusy(true);
+                setError(undefined);
+                setNotice(`Redeeming ${reset.label} for ${account.name}…`);
+                try {
+                  const reply = await activeClient.callControl(call.method, call.params);
+                  if (mine !== requestSeq.current) return;
+                  if (!reply.ok) throw new Error(reply.error || "The host refused to redeem the reset");
+                  const outcome = redeemOutcome(reply.result);
+                  setModel(parseAccountsModel(reply.result));
+                  if (outcome.ok) {
+                    setError(undefined);
+                    setNotice(outcome.message);
+                  } else {
+                    setNotice(undefined);
+                    setError(outcome.message);
+                  }
+                } catch (e) {
+                  if (mine === requestSeq.current) {
+                    setNotice(undefined);
+                    setError(e instanceof Error ? e.message : String(e));
+                  }
+                } finally {
+                  if (mine === requestSeq.current) setBusy(false);
+                }
+              })();
+            },
+          },
+        ],
+      );
+    },
+    [client, busy],
+  );
+
   if (status === "unavailable") {
     return (
       <View style={[s.center, { backgroundColor: p.bg }]}>
@@ -299,23 +357,43 @@ export default function Accounts() {
                   </Text>
                 </Card>
               ) : (
-                lane.accounts.map((account) => (
-                  <View key={`${account.kind}:${account.name}`} style={s.account}>
-                    <AccountRowView lane={lane} account={account} p={p} disabled={!client || busy} onPress={() => void select(lane, account)} />
-                    {removeCall(lane, account) ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`Remove ${account.name} from ${lane.label}`}
-                        accessibilityState={{ disabled: !client || busy }}
-                        disabled={!client || busy}
-                        onPress={() => remove(lane, account)}
-                        style={s.remove}
-                      >
-                        <Text style={{ color: p.error, fontSize: 12, fontWeight: "600" }}>Remove saved login</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ))
+                lane.accounts.map((account) => {
+                  const reset = redeemCall(lane, account) ? usableReset(account) : undefined;
+                  const removable = removeCall(lane, account);
+                  return (
+                    <View key={`${account.kind}:${account.name}`} style={s.account}>
+                      <AccountRowView lane={lane} account={account} p={p} disabled={!client || busy} onPress={() => void select(lane, account)} />
+                      {reset || removable ? (
+                        <View style={s.rowActions}>
+                          {reset ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`Redeem ${reset.label} for ${account.name} (cannot be undone)`}
+                              accessibilityState={{ disabled: !client || busy }}
+                              disabled={!client || busy}
+                              onPress={() => redeem(lane, account)}
+                              style={s.rowAction}
+                            >
+                              <Text style={{ color: p.accent, fontSize: 12, fontWeight: "600" }}>Redeem banked reset</Text>
+                            </Pressable>
+                          ) : null}
+                          {removable ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`Remove ${account.name} from ${lane.label}`}
+                              accessibilityState={{ disabled: !client || busy }}
+                              disabled={!client || busy}
+                              onPress={() => remove(lane, account)}
+                              style={s.rowAction}
+                            >
+                              <Text style={{ color: p.error, fontSize: 12, fontWeight: "600" }}>Remove saved login</Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })
               )}
               <SectionTitle>Host environment</SectionTitle>
               <Text style={[s.note, { color: p.textFaint }]}>
@@ -339,7 +417,8 @@ const s = StyleSheet.create({
   chip: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: space.sm },
   laneMeta: { fontSize: 13 },
   account: { gap: 2 },
-  remove: { alignSelf: "flex-end", paddingVertical: 2, paddingHorizontal: 4 },
+  rowActions: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap", gap: space.sm },
+  rowAction: { paddingVertical: 2, paddingHorizontal: 4 },
   item: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, padding: space.md, gap: space.xs },
   itemTop: { flexDirection: "row", alignItems: "center", gap: space.sm },
   dot: { width: 8, height: 8, borderRadius: 4 },
