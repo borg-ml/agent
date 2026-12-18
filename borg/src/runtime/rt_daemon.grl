@@ -21863,7 +21863,7 @@ impl Daemon {
             if key_name.len() == 0 {
                 key_name = "default".to_string();
             }
-            if !prov_auth::valid_account_name(key_name.bytes()) {
+            if !prov_auth::valid_account_name(key_name.bytes()) || key_name.bytes().starts_with(b"used_") {
                 return derr(f"invalid key name {key_name}".bytes());
             }
             if !cp.keys.contains(&key_name) {

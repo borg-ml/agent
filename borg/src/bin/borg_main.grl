@@ -3007,6 +3007,10 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             }
             lane_id := cli_accounts::lane_id_of(&lane);
             label := cli_accounts::label_of(&lane, &lane_id);
+            if (sub == "remove") && pick.env {
+                println(f"borg accounts: {account} is a host environment login and cannot be removed; unset it on the host instead.");
+                return 1;
+            }
             if (sub != "remove") && pick.active {
                 if args.json {
                     println(json::to_text(&list));
@@ -3041,6 +3045,10 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             return 0;
         }
         if let Some(cp) = cli_accounts::find_custom_provider(&list, &provider) {
+            if (args.kind.len() > 0) && (args.kind != "api_key") {
+                println("borg accounts: custom providers keep api_key logins only");
+                return 2;
+            }
             pid := cli_accounts::id_of(&cp);
             label := cli_accounts::label_of(&cp, &pid);
             if sub == "remove" {

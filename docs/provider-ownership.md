@@ -137,7 +137,8 @@ their starting login, key and custom endpoint.
   custom-provider logins with billing, active/environment markers, quota and
   errors. `borg accounts use|remove <provider> <account>` selects or disconnects
   a login (built-in aliases or custom provider id/name; `--kind api_key` or
-  `--kind subscription` disambiguates a shared name). `borg accounts strategy
+  `--kind subscription` disambiguates a shared name, and custom providers
+  accept `api_key` only). Host environment logins cannot be removed. `borg accounts strategy
   <provider> manual|headroom|drain` changes switching, `borg accounts refresh
   [provider]` reads quota, and `borg accounts reset <provider> [account]`
   previews banked resets unless `--confirm` is passed. All commands call the
