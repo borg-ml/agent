@@ -6939,6 +6939,7 @@ impl AppController {
             if ok && (self.session_id.len() == 16) && (text_of(result, "session_id") == format_uuid(&self.session_id))
                 && (text_of(result, "provider") == self.model.header.provider) && (text_of(result, "model") == self.model.header.model) {
                 self.apply_context(result);
+                self.apply_turn_billing(result);
                 self.state.dirty.mark(tui_state::DIRTY_STATUS);
             }
             return;
@@ -6968,7 +6969,7 @@ impl AppController {
         } else if method.starts_with("accounts.") || method.starts_with("usage.") {
             apply_accounts(&mut self.model.settings.values, result);
             if opt_bool(result, "usage_pending") ?? false { self.quota_poll_ms = self.now_ms + 350; }
-            if result.get("lanes").is_some() && (lane_index(&self.model.header.provider) != tui_settings::NONE) {
+            if !self.turn_active() && result.get("lanes").is_some() && (lane_index(&self.model.header.provider) != tui_settings::NONE) {
                 self.model.billing_label = billing_label_from_lanes(&self.model.settings.values.lanes, &self.model.header.provider);
             }
             if method.starts_with("accounts.custom_provider.") {
@@ -7321,6 +7322,12 @@ impl AppController {
     }
 
     // What `settings.get` (and every `settings.set*`) reports in force.
+    fn apply_turn_billing(&mut self, v: &json::Value) {
+        if self.turn_active() && (opt_u64(v, "billing_turn_id") == Some(self.turn_id)) {
+            self.model.billing_label = text_of(v, "turn_billing");
+        }
+    }
+
     fn apply_settings(&mut self, v: &json::Value) {
         rep_sid := text_of(v, "session_id");
         if (rep_sid.len() != 0) && (self.session_id.len() == 16) && (rep_sid != format_uuid(&self.session_id)) {
@@ -7394,6 +7401,7 @@ impl AppController {
             if label.len() == 0 { label = text_of(v, "billing_label"); }
             self.model.billing_label = label;
         }
+        self.apply_turn_billing(v);
         match v.get("team") {
             Some(tm) => { self.apply_team_json(tm); },
             None => {}
@@ -10575,6 +10583,7 @@ impl AppController {
         }
         self.model.turn_active = now_active;
         if now_active && !was {
+            self.next_context_ms = 0;
             self.model.turn_started_ms = self.now_ms;
         }
         self.model.status_label = turn_status_label(state);

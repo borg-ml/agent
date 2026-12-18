@@ -21359,6 +21359,20 @@ impl Daemon {
         mut checkpoint := "";
         if let Some(i) = si {
             s := &self.sessions[i];
+            if s.turn.active {
+                if let Some(login) = &s.turn.login {
+                    mut label := if login.provider == .Claude { "Claude sub".text() } else { "Codex sub".text() };
+                    mut name := login.account.bytes().text();
+                    if login.billing == .ApiKey {
+                        label = "API key".text();
+                        prefix := if login.provider == .Claude { "credentials.json:anthropic_key_account_" } else { "credentials.json:openai_key_account_" };
+                        name = if login.source.starts_with(prefix) { login.source[prefix.len()..].text() } else { "".text() };
+                    }
+                    if name.len() > 0 { label = f"{label} · {name}"; }
+                    fields.push(jm("turn_billing", jstr(label.bytes())));
+                    fields.push(jm("billing_turn_id", jint(s.turn.id)));
+                }
+            }
             (budget, _, base, max_window) := self.session_budget(i, true);
             normal = base;
             ceiling = max_window;
