@@ -690,6 +690,60 @@ fn lanes_suite(t: &mut Suite) {
         (plans.store_value("openrouter_account") == "") && (plans.lane_key(b"openrouter").0 == ""),
         "keys: removing the only saved key clears even a stale selection"
     );
+    oauth_home := scratch_home("oauth_env");
+    ext_json := f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-EXT\",\"refreshToken\":\"rt-EXT\",\"expiresAt\":{now_ms + 86400000},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}}}}";
+    named_json := f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-WORK\",\"refreshToken\":\"rt-WORK\",\"expiresAt\":{now_ms + 86400000},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}}}}";
+    prov_auth::write_secret_file(&f"{oauth_home}/external/.credentials.json", ext_json.bytes()).expect("write external login succeeds");
+    prov_auth::write_secret_file(&f"{oauth_home}/named/.credentials.json", named_json.bytes()).expect("write named login succeeds");
+    prov_auth::write_secret_file(&f"{oauth_home}/.borg/credentials.json", f"{{\"claude_account_work\":\"{oauth_home}/named\"}}".bytes()).expect("write oauth named account succeeds");
+    mut oauth_vars := env_for(&oauth_home);
+    oauth_vars.set("BORG_CLAUDE_CONFIG_DIR", &f"{oauth_home}/external");
+    mut oauth_env := prov_auth::AuthManager::load(oauth_vars).expect("load succeeds");
+    accounts := oauth_env.accounts(.Claude, now_ms);
+    mut env_seen := false;
+    mut named_seen := false;
+    for a in &accounts {
+        if (a.name == "$BORG_CLAUDE_CONFIG_DIR") && a.env && a.active && (a.status == "ready") {
+            env_seen = true;
+        }
+        if (a.name == "work") && !a.env && !a.active && (a.status == "ready") {
+            named_seen = true;
+        }
+    }
+    t.check(
+        env_seen && named_seen && (accounts.len() == 2),
+        "oauth env: an external pinned login appears active beside saved logins"
+    );
+    env_cred := oauth_env.resolve(.Claude, now_ms).expect("resolve env oauth succeeds");
+    t.check(
+        (env_cred.account == "$BORG_CLAUDE_CONFIG_DIR") && (env_cred.expose_secret() == "sk-ant-oat-EXT"),
+        "oauth env: turns bind to the pinned environment login"
+    );
+    oauth_env.add_key_account(.Claude, .ApiKey, "team", "sk-ant-team").expect("add api key succeeds");
+    oauth_env.switch_account(.Claude, .ApiKey, "team", now_ms).expect("switch to api key succeeds");
+    t.check(oauth_env.billing_of(.Claude, now_ms) == "api_key", "oauth env: API key can bill turns");
+    oauth_env.switch_account(.Claude, .Subscription, b"$BORG_CLAUDE_CONFIG_DIR", now_ms).expect("select env subscription succeeds");
+    env_again := oauth_env.resolve(.Claude, now_ms).expect("resolve env oauth again succeeds");
+    t.check(
+        (oauth_env.billing_of(.Claude, now_ms) == "subscription")
+            && (env_again.account == "$BORG_CLAUDE_CONFIG_DIR")
+            && (env_again.expose_secret() == "sk-ant-oat-EXT")
+            && (oauth_env.store_value("claude_subscription_config_dir") == ""),
+        "oauth env: selecting the pinned login restores subscription billing without persisting its path"
+    );
+    t.check(
+        code_of(oauth_env.select_account(.Claude, b"work")) == "env_override",
+        "oauth env: a saved login cannot displace the environment pin"
+    );
+    oauth_env.scope_subscription(.Claude, b"$BORG_CLAUDE_CONFIG_DIR", now_ms).expect("scope env oauth succeeds");
+    t.check(
+        oauth_env.resolve(.Claude, now_ms).expect("resolve scoped env succeeds").account == "$BORG_CLAUDE_CONFIG_DIR",
+        "oauth env: an isolated usage reader resolves the pinned login"
+    );
+    t.check(
+        code_of(oauth_env.remove_account(.Claude, .Subscription, b"$BORG_CLAUDE_CONFIG_DIR", now_ms)) == "unknown_account",
+        "oauth env: the environment login cannot be removed"
+    );
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");

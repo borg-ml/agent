@@ -1142,6 +1142,7 @@ pub struct AccountInfo {
     pub name: string,
     pub authority: string,
     pub active: bool,
+    pub env: bool,
     pub plan: string,
     pub status: string
 }
@@ -1767,6 +1768,32 @@ impl AuthManager {
         }
     }
 
+    fn named_logins(&self, provider: Provider) -> string[] {
+        prefix := f"{provider_name(provider)}_account_";
+        mut named := string[];
+        for key in self.store.keys() {
+            if key.bytes().starts_with(prefix.bytes()) && (key != f"{prefix}strategy") {
+                named.push(key[prefix.len()..].text());
+            }
+        }
+        match fs::list_dir(&f"{self.borg_home}/accounts/{provider_name(provider)}") {
+            entries: u8[][] => {
+                for e in entries {
+                    n := e.text();
+                    mut known := false;
+                    for x in &named {
+                        known = known || (x == n);
+                    }
+                    if valid_account_name(&n) && !known {
+                        named.push(n);
+                    }
+                }
+            },
+            e: fs::Error => {}
+        }
+        named
+    }
+
     fn account_name(&self, provider: Provider, authority: &[u8]) -> string {
         owned := f"{self.borg_home}/accounts/{provider_name(provider)}/";
         if authority.starts_with(owned.bytes()) {
@@ -1780,6 +1807,10 @@ impl AuthManager {
                     return key[prefix.len()..].text();
                 }
             }
+        }
+        env_name := override_env(provider);
+        if (self.env.get(env_name.bytes()) == authority) && (self.named_logins(provider).len() > 0) {
+            return f"${env_name}";
         }
         "default".text()
     }
@@ -2100,8 +2131,12 @@ impl AuthManager {
             return AuthError::UnknownAccount("OpenCode Go has no named accounts".text());
         }
         env_name := override_env(provider);
-        if self.env.get(env_name.bytes()).len() > 0 {
-            return AuthError::EnvOverride(f"{env_name} is set; unset it to switch accounts");
+        pinned := self.env.get(env_name.bytes());
+        if pinned.len() > 0 {
+            if name != self.account_name(provider, pinned.bytes()).bytes() {
+                return AuthError::EnvOverride(f"{env_name} is set; unset it to switch accounts");
+            }
+            return ();
         }
         if !valid_account_name(name) {
             return AuthError::UnknownAccount(f"invalid account name {name.text()}");
@@ -2143,6 +2178,12 @@ impl AuthManager {
                 return AuthError::UnknownAccount(f"no OpenCode Go key named {name.text()}");
             }
             self.store.set(b"opencode_account", name);
+            return ();
+        }
+        env_name := override_env(provider);
+        pinned := self.env.get(env_name.bytes());
+        if (pinned.len() > 0) && (name == f"${env_name}".bytes()) && (self.account_name(provider, pinned.bytes()) == f"${env_name}") {
+            self.store.set(&f"{provider_name(provider)}_auth_mode", "subscription");
             return ();
         }
         for a in self.accounts(provider, now) {
@@ -2189,28 +2230,7 @@ impl AuthManager {
             return out;
         }
         active := self.authority(provider);
-        prefix := f"{provider_name(provider)}_account_";
-        mut named := string[];
-        for key in self.store.keys() {
-            if key.bytes().starts_with(prefix.bytes()) && (key != f"{prefix}strategy") {
-                named.push(key[prefix.len()..].text());
-            }
-        }
-        match fs::list_dir(&f"{self.borg_home}/accounts/{provider_name(provider)}") {
-            entries: u8[][] => {
-                for e in entries {
-                    n := e.text();
-                    mut known := false;
-                    for x in &named {
-                        known = known || (x == n);
-                    }
-                    if valid_account_name(&n) && !known {
-                        named.push(n);
-                    }
-                }
-            },
-            e: fs::Error => {}
-        }
+        named := self.named_logins(provider);
         if named.len() == 0 {
             (status, plan) := self.account_status(provider, &active, now);
             out.push(
@@ -2219,21 +2239,43 @@ impl AuthManager {
                     name: "default".text(),
                     authority: active.text(),
                     active: true,
+                    env: false,
                     plan,
                     status,
                 }
             );
             return out;
         }
+        env_name := override_env(provider);
+        pinned := self.env.get(env_name.bytes());
+        mut env_matched := false;
         for n in named {
             authority := self.named_authority(provider, &n);
+            if (pinned.len() > 0) && (authority == pinned) {
+                env_matched = true;
+            }
             (status, plan) := self.account_status(provider, &authority, now);
             out.push(
                 AccountInfo {
                     provider,
                     name: n,
                     authority: authority.text(),
-                    active: authority == active,
+                    active: (pinned.len() == 0) && (authority == active),
+                    env: false,
+                    plan,
+                    status,
+                }
+            );
+        }
+        if (pinned.len() > 0) && !env_matched {
+            (status, plan) := self.account_status(provider, pinned.bytes(), now);
+            out.insert(0,
+                AccountInfo {
+                    provider,
+                    name: f"${env_name}",
+                    authority: pinned,
+                    active: true,
+                    env: true,
                     plan,
                     status,
                 }
@@ -2637,6 +2679,7 @@ impl AuthManager {
                     o.str("kind", "subscription");
                     o.str("name", &a.name);
                     o.set("active", .Bool(a.active && (billing == "subscription")));
+                    if a.env { o.set("env", .Bool(true)); }
                     o.str("status", &a.status);
                     o.str("plan", &a.plan);
                     accounts.push(o.value());

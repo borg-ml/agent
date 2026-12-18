@@ -8,6 +8,8 @@ Git comparison.
 
 - Idle native headers and session status now name the selected OpenCode Go, coding-plan, API-key lane and custom-provider login, not just Claude and ChatGPT.
 
+- Environment-pinned Claude and ChatGPT logins (`BORG_CLAUDE_CONFIG_DIR`, `BORG_OPENAI_AUTH_FILE`) appear as active environment logins beside saved accounts, can restore subscription billing after API-key use, and cannot be removed.
+
 - Removing the active coding plan's last key now hands `active_subscription` to another connected plan or clears it; removing a sole saved key also clears a stale selection.
 
 - The custom-provider editor no longer offers environment-variable, headers, cache, request-body or variant fields that Borg did not save, and the example config uses the supported `[custom_providers.<id>]` schema.

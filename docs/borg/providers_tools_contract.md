@@ -57,7 +57,12 @@ subscription to that API-key kind). Switching to a saved key of that kind fails 
 stored selection untouched; switching to the environment login itself is allowed. Unset the variable to switch to a
 saved key. Usage reads can name either a saved key or `$<ENV_VAR>` exactly: saved OpenCode Go keys resolve their own
 credential for `/usage` and automatic comparison without changing the selection; turns stay bound to the credential
-they started with. The no-quota coding-plan lanes (GLM, Kimi, Qwen) and Mistral Vibe also resolve and record an
+they started with. The OAuth authority overrides `BORG_CLAUDE_CONFIG_DIR` / `BORG_OPENAI_AUTH_FILE` work the same way:
+when named logins exist and the pinned path is not one of them, `accounts.list` includes an active `env:true` login
+named `$BORG_CLAUDE_CONFIG_DIR` / `$BORG_OPENAI_AUTH_FILE`, and resolved credentials, usage entries and billing
+labels use that name. Selecting that pinned login is allowed without writing the stored selection (for example to
+return from API-key billing to subscription); selecting a saved login still fails `env_override`, and the
+environment login cannot be removed. When the pinned path matches a saved login, that saved login is shown active. The no-quota coding-plan lanes (GLM, Kimi, Qwen) and Mistral Vibe also resolve and record an
 explicitly named login (active or inactive saved/env) for a report; an absent or unconnected name is refused and
 nothing is written. Concurrent usage comparison fetches each
 Claude, ChatGPT, OpenCode Go and Mistral Vibe login's own limits/plan (Mistral via the whoami endpoint).

@@ -1132,6 +1132,26 @@ fn test_control(t: &mut Tally, mock: &str) {
     cm := control_ok(&mut ctl, &mut d, t, "session.compact", "", &raw);
     check(t, cm.get("compacted").is_some(), "session.compact: answers whether it compacted");
 
+    // A host environment OAuth login stays visible beside saved named logins.
+    login_text := read_text(&f"{root}/home/.claude/.credentials.json");
+    fs::create_dir_all(f"{root}/external-claude".bytes()) ?? ();
+    fs::write(f"{root}/external-claude/.credentials.json".bytes(), login_text.bytes()) ?? ();
+    fs::create_dir_all(f"{root}/home/.borg/accounts/claude/named".bytes()) ?? ();
+    fs::write(f"{root}/home/.borg/accounts/claude/named/.credentials.json".bytes(), login_text.bytes()) ?? ();
+    for h in &mut d.cfg.env {
+        if h.name == "BORG_CLAUDE_CONFIG_DIR" { h.value = f"{root}/external-claude"; }
+    }
+    listed_env := control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
+    claude_env_txt := json::to_text(&lane_of(&sub(&listed_env, b"lanes"), b"claude"));
+    check(t, contains(claude_env_txt.bytes(), b"\"name\":\"$BORG_CLAUDE_CONFIG_DIR\",\"active\":true,\"env\":true") && contains(claude_env_txt.bytes(), b"\"name\":\"named\",\"active\":false"), f"accounts: environment-pinned Claude login appears beside named logins ({claude_env_txt})");
+    control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"claude\",\"kind\":\"api_key\",\"account\":\"demo\",\"api_key\":\"sk-ant-demo\"}", &none);
+    control_ok(&mut ctl, &mut d, t, "accounts.switch", "{\"lane\":\"claude\",\"kind\":\"api_key\",\"account\":\"demo\"}", &none);
+    switched_env := control_ok(&mut ctl, &mut d, t, "accounts.switch", "{\"lane\":\"claude\",\"kind\":\"subscription\",\"account\":\"$BORG_CLAUDE_CONFIG_DIR\"}", &none);
+    claude_sw_txt := json::to_text(&lane_of(&sub(&switched_env, b"lanes"), b"claude"));
+    check(t, contains(claude_sw_txt.bytes(), b"\"billing\":\"subscription\"") && contains(claude_sw_txt.bytes(), b"\"name\":\"$BORG_CLAUDE_CONFIG_DIR\",\"active\":true,\"env\":true") && !contains(read_text(&f"{root}/home/.borg/credentials.json").bytes(), b"claude_subscription_config_dir"), "accounts: selecting the pinned environment login restores subscription billing without persisting its path");
+    rm_env := control(&mut ctl, &mut d, t, "accounts.remove", "{\"lane\":\"claude\",\"kind\":\"subscription\",\"account\":\"$BORG_CLAUDE_CONFIG_DIR\"}", &none);
+    check(t, !rt_daemon::jget_bool(&rm_env, b"ok") && contains(text_at(&rm_env, b"error").bytes(), b"invalid account name"), "accounts: the environment login cannot be removed");
+
     // The same calls on the local JSON-RPC socket.
     mut r := rpc_open(&f"{root}/run/borgd.sock");
     gs := rpc(&mut r, &mut d, 1, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&raw)}\"}}");
