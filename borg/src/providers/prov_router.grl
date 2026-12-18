@@ -1003,7 +1003,8 @@ pub enum Family: u8 {
     Anthropic = 0,
     Responses = 1,
     Chat = 2,
-    ResponsesCompact = 3
+    ResponsesCompact = 3,
+    Json = 4
 }
 
 enum StreamPhase: u8 {
@@ -1041,6 +1042,7 @@ pub struct TurnStream {
     url_port: u64,
     err_body: u8[],
     compact_body: u8[],
+    json_complete: bool,
     done: bool,
     pub attempts: u64,
     pub status: u64,
@@ -1077,6 +1079,7 @@ pub fn start_turn(
         url_port: 0,
         err_body: u8[],
         compact_body: u8[],
+        json_complete: false,
         done: false,
         attempts: 0,
         status: 0,
@@ -1087,6 +1090,12 @@ pub fn start_turn(
 }
 
 impl TurnStream {
+    // A timeout may leave syntactically valid JSON in the buffer. Only accept a complete body.
+    pub fn take_json_body(&mut self) -> u8[] {
+        if !self.json_complete || self.truncated { return u8[]; }
+        self.compact_body.replace(u8[])
+    }
+
     pub fn finished(&self) -> bool {
         self.done
     }
@@ -1175,9 +1184,11 @@ impl TurnStream {
             .Chat => {
                 self.chat.push(chunk, out);
             },
-            .ResponsesCompact => {
+            .ResponsesCompact | .Json => {
                 if self.compact_body.len() + chunk.len() <= self.limits.max_body {
                     self.compact_body.append(chunk);
+                } else if self.family == .Json {
+                    self.truncated = true;
                 }
             }
         }
@@ -1194,6 +1205,7 @@ impl TurnStream {
             .Chat => {
                 self.chat.finish(out);
             },
+            .Json => {},
             .ResponsesCompact => {
                 if let Some(u) = prov_openai::parse_responses_compact_usage(&self.compact_body) {
                     out.push(.UsageUpdate(u));
@@ -1692,6 +1704,7 @@ impl TurnStream {
                                     return out;
                                 },
                                 End => {
+                                    if self.family == .Json { self.json_complete = true; }
                                     self.finish(&mut out);
                                     if self.conn.can_reuse() {
                                         (fd, tls_h) := self.conn.detach_for_pool();

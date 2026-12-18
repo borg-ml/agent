@@ -475,7 +475,7 @@ fn fetch(
 }
 
 // The JSON object of a 2xx answer. A rejection names only the status, never the server's text.
-fn json_answer(answer: (u64, u8[]), what: &[u8]) -> prov_auth::AuthError!json::Value {
+pub fn json_answer(answer: (u64, u8[]), what: &[u8]) -> prov_auth::AuthError!json::Value {
     (status, body) := answer;
     if (status == 400) || (status == 401) || (status == 403) {
         return prov_auth::AuthError::Invalid(f"{what.text()} rejected (HTTP {status})");
@@ -880,6 +880,19 @@ pub fn redeem_claude_reset(
     )
 }
 
+// Non-interactive comparisons never sign in or refresh credentials. A login that needs a
+// refresh can still use the explicit usage command and its regular refresh lock.
+pub fn quota_request(lane: prov_auth::Lane, secret: &[u8], account_id: &[u8], base: &[u8]) -> prov_types::HttpRequest {
+    (path, headers) := if lane == .Claude {
+        (claude_usage_url(), claude_cli_headers(secret))
+    } else if lane == .Codex {
+        (codex_usage_url(), codex_headers(secret, account_id))
+    } else {
+        (opencode_go_usage_url(), go_headers(secret))
+    };
+    prov_types::HttpRequest { method: "GET".text(), url: prov_router::rebase_url(path.bytes(), base), headers, body: "".text() }
+}
+
 // The ChatGPT subscription's usage for `account_id`.
 pub fn fetch_codex_usage(
     access_token: &[u8],
@@ -933,13 +946,17 @@ pub fn consume_codex_reset_credit(
     )
 }
 
-// The OpenCode Go subscription's rolling, weekly and monthly usage for `api_key`.
-pub fn fetch_opencode_go_usage(api_key: &[u8], base: &[u8]) -> prov_auth::AuthError!json::Value {
+fn go_headers(api_key: &[u8]) -> prov_types::Header[] {
     mut h := prov_types::Header[];
     h.push(header("Authorization", &f"Bearer {api_key.text()}"));
     h.push(header("Accept", "application/json"));
+    h
+}
+
+// The OpenCode Go subscription's rolling, weekly and monthly usage for `api_key`.
+pub fn fetch_opencode_go_usage(api_key: &[u8], base: &[u8]) -> prov_auth::AuthError!json::Value {
     url := prov_router::rebase_url(opencode_go_usage_url().bytes(), base);
-    json_answer(fetch("GET", &url, h, "", "OpenCode Go usage")?, "OpenCode Go usage")
+    json_answer(fetch("GET", &url, go_headers(api_key), "", "OpenCode Go usage")?, "OpenCode Go usage")
 }
 
 // Gemini quota from the official Antigravity CLI (`agy usage --json`), read within 10 s with

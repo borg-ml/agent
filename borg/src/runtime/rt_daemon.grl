@@ -2577,6 +2577,7 @@ pub struct Daemon {
     login_account: string,
     // Live quota usage fetched per lane login (`usage.fetch`), merged into `accounts.list`.
     usage: UsageEntry[],
+    quota_reads: QuotaRead[],
     // Subscription logins a spent limit took out of rotation, until their reset (wall ms).
     login_spent: LoginSpent[],
     // Cached dynamic model catalogs (OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode Zen,
@@ -2796,6 +2797,13 @@ pub fn choose_login(views: &LoginView[], strategy: prov_auth::Strategy, reports_
         return None;
     }
     Some(views[i].name.bytes().text())
+}
+
+struct QuotaRead {
+    lane: string,
+    account: string,
+    stream: prov_router::TurnStream,
+    deadline_ms: u64
 }
 
 struct UsageEntry {
@@ -3243,6 +3251,7 @@ impl Daemon {
             login_lane: "".to_string(),
             login_account: "".to_string(),
             usage: UsageEntry[],
+            quota_reads: QuotaRead[],
             login_spent: LoginSpent[],
             model_catalog: prov_catalog::ModelEntry[],
             catalog_fetched_ms: 0,
@@ -5021,6 +5030,13 @@ impl Daemon {
                 timeout = timeout.min(wait);
             }
         }
+        for q in &self.quota_reads {
+            fd := q.stream.poll_fd();
+            if fd >= 0 { fds.push(fd); ev.push(q.stream.poll_events()); }
+            now := host::now_ms();
+            if q.stream.has_pending() || (now >= q.deadline_ms) { timeout = 0; }
+            else { timeout = timeout.min(q.stream.poll_wait_ms(now)).min(q.deadline_ms - now); }
+        }
         revents := net_tunnel::poll_fds(&fds, &ev, timeout);
         if self.sigfd >= 0 {
             for i, fd in &fds {
@@ -5056,6 +5072,7 @@ impl Daemon {
         }
         self.step_warm_acp();
         self.step_cache_warming();
+        self.step_quota_reads();
         self.step_bg_compactions();
         self.step_usage_limit_resumes();
         self.step_bg_shells();
@@ -21032,6 +21049,11 @@ impl Daemon {
                                 }
                             }
                             name := jget_str(a, b"name");
+                            if jget_str(a, b"kind") == "subscription" {
+                                for q in &self.quota_reads {
+                                    if (q.lane == id) && (q.account == name) { am.push(jm("reading_usage", jbool(true))); }
+                                }
+                            }
                             for u in &self.usage {
                                 if (u.lane == id) && (u.account == name) && (jget_str(a, b"kind") == "subscription") {
                                     am.push(jm("usage", prov_types::json_clone(&u.data)));
@@ -21094,6 +21116,7 @@ impl Daemon {
             a: prov_auth::AuthManager => json::Member[jm("lanes", self.lanes_json(&a)), jm("custom_providers", self.custom_providers_json(&a))],
             e: DaemonError => json::Member[jm("lanes", json::Value::Array(json::Value[])), jm("custom_providers", json::Value::Array(json::Value[])), jm("error", jstr(e.message.bytes()))]
         };
+        ms.push(jm("usage_pending", jbool(self.quota_reads.len() > 0)));
         if let Some(r) = report {
             ms.push(jm("report", r));
         }
@@ -21748,13 +21771,97 @@ impl Daemon {
             return auth_ok(auth.add_key_account(lane, kind, name.bytes(), jget_str(params, b"api_key").bytes()));
         }
         if method == b"accounts.remove" {
-            return auth_ok(auth.remove_account(lane, kind, account.bytes(), now));
+            auth_ok(auth.remove_account(lane, kind, account.bytes(), now))?;
+            if kind == .Subscription {
+                id := prov_auth::lane_id(lane).bytes();
+                self.cancel_quota_read(id, account.bytes());
+                if let Some(i) = self.find_usage_idx(id, account.bytes()) { self.usage.remove(i); }
+            }
+            return ();
         }
         if method == b"accounts.strategy" {
             s := prov_auth::parse_strategy(jget_str(params, b"strategy").bytes()) ?? return derr(b"strategy must be manual, headroom or drain");
             return auth_ok(auth.set_account_strategy(lane, s));
         }
         derr(f"unknown method {method.text()}".bytes())
+    }
+
+    // Only read already connected subscriptions; no provider turn, refresh, or selection write.
+    // Fill four slots at a time and let the picker request the next batch as results arrive.
+    fn compare_quota(&mut self) -> DaemonError!() {
+        now := prov_auth::now_ms();
+        auth := self.auth()?;
+        for lane in prov_auth::Lane[.Claude, .Codex, .OpenCode] {
+            id := prov_auth::lane_id(lane).bytes();
+            for v in self.login_views(&auth, lane, now) {
+                if self.quota_reads.len() >= 4 { return (); }
+                if let Some(i) = self.find_usage_idx(id, v.name.bytes()) {
+                    if now < self.usage[i].attempted_ms + 60000 { continue; }
+                }
+                mut pending := false;
+                for q in &self.quota_reads {
+                    if (q.lane.bytes() == id) && (q.account == v.name) { pending = true; }
+                }
+                if pending { continue; }
+                mut reader := self.auth()?;
+                base := self.cfg.provider_base.bytes();
+                mut request: prov_types::HttpRequest;
+                if let Some(p) = prov_auth::oauth_provider(lane) {
+                    match reader.scope_subscription(p, v.name.bytes(), now) {
+                        e: prov_auth::AuthError => {
+                            self.record_usage_err(id, v.name.bytes(), e.message().bytes(), now);
+                            continue;
+                        },
+                        _ => {}
+                    }
+                    match reader.resolve(p, now) {
+                        cred: prov_auth::Credential => {
+                            if (cred.billing != .Subscription) || (cred.account != v.name) { continue; }
+                            request = prov_login::quota_request(lane, cred.expose_secret().bytes(), cred.account_id.bytes(), base);
+                        },
+                        e: prov_auth::AuthError => {
+                            if e.code() != "not_configured" { self.record_usage_err(id, v.name.bytes(), e.message().bytes(), now); }
+                            continue;
+                        }
+                    }
+                } else {
+                    key := reader.store_value(&f"opencode_account_{v.name}");
+                    if key.len() == 0 { continue; }
+                    request = prov_login::quota_request(lane, key.bytes(), b"", base);
+                }
+                mut limits := prov_router::default_limits();
+                limits.max_body = 1048576;
+                mut policy := prov_router::default_retry();
+                policy.max_attempts = 1;
+                stream := prov_router::start_turn(.Json, request, policy, limits);
+                self.quota_reads.push(QuotaRead { lane: id.text(), account: v.name.bytes().text(), stream, deadline_ms: host::now_ms() + 10000 });
+            }
+        }
+        ()
+    }
+
+    fn step_quota_reads(&mut self) {
+        mut i := self.quota_reads.len();
+        while i > 0 {
+            i -= 1;
+            if host::now_ms() < self.quota_reads[i].deadline_ms {
+                _ := self.quota_reads[i].stream.poll_step(&mut self.http_pool);
+                if !self.quota_reads[i].stream.finished() { continue; }
+            }
+            mut q := self.quota_reads.remove(i);
+            answer := (q.stream.status, q.stream.take_json_body());
+            q.stream.close();
+            now := prov_auth::now_ms();
+            match prov_login::json_answer(answer, "Subscription usage") {
+                data: json::Value => {
+                    norm := normalize_usage(q.lane.bytes(), &data, now);
+                    self.record_usage_ok(q.lane.bytes(), q.account.bytes(), norm, now);
+                },
+                e: prov_auth::AuthError => {
+                    self.record_usage_err(q.lane.bytes(), q.account.bytes(), e.message().bytes(), now);
+                }
+            }
+        }
     }
 
     fn find_usage_idx(&self, lane_id: &[u8], account: &[u8]) -> u64? {
@@ -21766,7 +21873,18 @@ impl Daemon {
         None
     }
 
+    fn cancel_quota_read(&mut self, lane: &[u8], account: &[u8]) {
+        for i in self.quota_reads.len() {
+            if (self.quota_reads[i].lane.bytes() == lane) && (self.quota_reads[i].account.bytes() == account) {
+                mut read := self.quota_reads.remove(i);
+                read.stream.close();
+                return;
+            }
+        }
+    }
+
     fn record_usage_ok(&mut self, lane_id: &[u8], account: &[u8], data: json::Value, now: u64) {
+        self.cancel_quota_read(lane_id, account);
         if let Some(i) = self.find_usage_idx(lane_id, account) {
             self.usage.remove(i);
         }
@@ -21782,6 +21900,7 @@ impl Daemon {
     }
 
     fn record_usage_err(&mut self, lane_id: &[u8], account: &[u8], err: &[u8], now: u64) {
+        self.cancel_quota_read(lane_id, account);
         if let Some(i) = self.find_usage_idx(lane_id, account) {
             self.usage[i].error = err.text();
             self.usage[i].attempted_ms = now;
@@ -22667,6 +22786,14 @@ impl Daemon {
             return jobj(json::Member[jm("ok", jbool(true))]);
         }
         if method == b"usage.fetch" {
+            if jget_bool(params, b"compare") {
+                // Gemini has one CLI login rather than named HTTP subscriptions.
+                if self.quota_reads.len() == 0 && (self.antigravity_auth_sig().len() > 0) {
+                    self.fetch_usage(b"gemini", b"", false) ?? ();
+                }
+                self.compare_quota()?;
+                return self.accounts_json();
+            }
             mut lane := jget_str(params, b"lane");
             if lane.len() == 0 {
                 lane = jget_str(params, b"provider");
@@ -23135,6 +23262,7 @@ impl Daemon {
             rp := self.reaping.remove(0);
             tool_builtins::terminate(&rp.proc, 200);
         }
+        for q in &mut self.quota_reads { q.stream.close(); }
         self.http_pool.close();
         while self.cua.len() > 0 {
             mut c := self.cua.remove(0);

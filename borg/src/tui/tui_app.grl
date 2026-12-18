@@ -980,7 +980,8 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
         Some(x) => x.as_object().is_some(),
         None => false
     };
-    usage := opt_bool(a, "usage") ?? (reported || (windows.len() != 0));
+    reading := opt_bool(a, "reading_usage") ?? false;
+    usage := reading || (opt_bool(a, "usage") ?? (reported || (windows.len() != 0)));
     mut plan := text_of(u, "plan");
     if plan.len() == 0 {
         plan = text_of(a, "plan");
@@ -1008,6 +1009,7 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
         detail = "last known · refresh failed: ".bytes().copy();
         detail.append(&stale_error);
     }
+    if reading && (windows.len() == 0) { usage_detail = "Checking limits…".bytes().copy(); }
     banked_count := opt_u64(u, "banked_count") ?? banked.len();
     tui_settings::AccountView {
         kind,
@@ -2290,6 +2292,7 @@ pub struct AppController {
     picker_for: u8,
     context_target: ContextTarget?,
     next_context_ms: u64,
+    quota_poll_ms: u64,
     // Avoid spamming `models.refresh` before a reply returns.
     catalog_refresh_sent: bool,
     local_catalog_path: u8[],
@@ -2440,6 +2443,7 @@ impl AppController {
             picker_for: PICK_SESSION,
             context_target: None,
             next_context_ms: 0,
+            quota_poll_ms: 0,
             catalog_refresh_sent: false,
             local_catalog_path: u8[],
             pending_default_model: u8[],
@@ -6963,6 +6967,7 @@ impl AppController {
             }
         } else if method.starts_with("accounts.") || method.starts_with("usage.") {
             apply_accounts(&mut self.model.settings.values, result);
+            if opt_bool(result, "usage_pending") ?? false { self.quota_poll_ms = self.now_ms + 350; }
             if result.get("lanes").is_some() && (lane_index(&self.model.header.provider) != tui_settings::NONE) {
                 self.model.billing_label = billing_label_from_lanes(&self.model.settings.values.lanes, &self.model.header.provider);
             }
@@ -7553,7 +7558,7 @@ impl AppController {
         }
         (tag, _) := tui_widgets::top_overlay(&self.state);
         if tag == 9 {
-            self.call_rpc("usage.fetch", "{}");
+            self.call_rpc("usage.fetch", "{\"compare\":true}");
         }
     }
 
@@ -7577,7 +7582,7 @@ impl AppController {
         self.show_settings(providers);
         params := self.session_params();
         self.call_rpc("settings.get", &params);
-        self.call_rpc("usage.fetch", "{}");
+        self.call_rpc("usage.fetch", "{\"compare\":true}");
     }
 
     // A preference write; the live session follows a provider, model or effort change at once.
@@ -8107,6 +8112,12 @@ impl AppController {
         }
         if (self.draft_due_ms != 0) && (now_ms >= self.draft_due_ms) {
             self.save_draft_now();
+        }
+        if (self.quota_poll_ms != 0) && (now_ms >= self.quota_poll_ms) {
+            self.quota_poll_ms = 0;
+            if (tui_widgets::top_overlay(&self.state).0 == 9) && !self.rpc_pending("usage.fetch") {
+                self.call_rpc("usage.fetch", "{\"compare\":true}");
+            }
         }
         if (now_ms >= self.next_context_ms) && self.needs_context_update() {
             self.next_context_ms = now_ms + 2000;
@@ -11347,6 +11358,7 @@ impl AppController {
         never: u64 = u64::MAX;
         mut due := self.state.pulse.next_wake_ms(now_ms, self.animate_child_spinner()) ?? never;
         if self.needs_context_update() { due = due.min(self.next_context_ms); }
+        if self.quota_poll_ms != 0 { due = due.min(self.quota_poll_ms); }
         if self.cell.deadline != 0 { due = due.min(self.cell.deadline); }
         if self.viewer.delay() != never { due = due.min(now_ms + self.viewer.delay()); }
         if self.wheel.is_active() {
