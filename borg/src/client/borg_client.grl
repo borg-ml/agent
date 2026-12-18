@@ -223,6 +223,10 @@ struct Session {
     last_seq: u64,
     state: u32,
     snap_failures: u32,
+    // In-memory only: next time (ms) a failed resync may be retried. 0 = no retry pending.
+    // A window whose snapshot keeps failing must keep converging to the journal head,
+    // never abandon resync silently after a fixed number of attempts.
+    resync_retry_ms: u64,
     subscribed: bool,
     snap_active: bool,
     snap_id: u32,
@@ -964,7 +968,7 @@ fn sess_add_idx(c: &mut Client, id: &[u8]) -> u64 {
         id: id16_from_slice(id),
         last_seq: 0,
         state: BORG_SYNC_DETACHED,
-        snap_failures: 0,
+        snap_failures: 0, resync_retry_ms: 0,
         subscribed: false,
         snap_active: false,
         snap_id: 0,
@@ -1460,7 +1464,15 @@ fn resync(c: &mut Client, sidx: u64, reason: i32, capnp: &[u8]) -> i32 {
     e.kind = if capnp.len() != 0 { borg_proto::Kind::ResyncRequired.u8().u32() } else { 0 };
     e.state = c.sess[sidx].state;
     ev_push(c, e, capnp);
-    if (c.sess[sidx].snap_failures >= SNAP_MAX_FAILURES) || !c.welcomed {
+    if !c.welcomed {
+        return BORG_CLIENT_OK;
+    }
+    if c.sess[sidx].snap_failures >= SNAP_MAX_FAILURES {
+        // Do not abandon resync: schedule a bounded-backoff retry (driven from tick) so a
+        // window always converges back to the journal head once the failure clears.
+        shift := (c.sess[sidx].snap_failures - SNAP_MAX_FAILURES).min(5);
+        delay := (1000 << shift.u32()).u64().min(30000);
+        c.sess[sidx].resync_retry_ms = c.now + delay;
         return BORG_CLIENT_OK;
     }
     rsid := c.sess[sidx].id;
@@ -1587,6 +1599,7 @@ fn on_snapshot_end<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
     }
     c.sess[sidx].last_seq = last;
     c.sess[sidx].snap_failures = 0;
+    c.sess[sidx].resync_retry_ms = 0;
     c.stats.snapshots_applied += 1;
     _ := sync_set(c, sidx, BORG_SYNC_LIVE, 0);
     mut e := ev_new(c, BORG_EV_SNAPSHOT_APPLIED);
@@ -3479,6 +3492,15 @@ pub extern "C" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
         _ := flush_pending_all(c);
     }
     if c.link == BORG_LINK_ONLINE {
+        // Retry sessions whose resync previously failed, once their backoff expires.
+        if c.welcomed {
+            for i in c.sess.len() {
+                if (c.sess[i].state == BORG_SYNC_NEEDS_RESYNC) && c.sess[i].subscribed && (c.sess[i].resync_retry_ms != 0) && (now_ms >= c.sess[i].resync_retry_ms) {
+                    c.sess[i].resync_retry_ms = 0;
+                    _ := send_subscribe(c, i, true, c.sess[i].last_seq);
+                }
+            }
+        }
         // Crypto completion alone does not open the outbox. Bound the entire startup
         // through Welcome, even if non-fatal protocol notices keep last_rx fresh.
         if (!c.welcomed && (now_ms >= c.deadline)) || (now_ms.wrap_sub(c.last_rx) >= liveness_ms(c)) || ((c.probe_deadline != 0) && (now_ms >= c.probe_deadline)) {
@@ -3532,6 +3554,11 @@ pub extern "C" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
         t = min_u64(t, c.epoch_started.wrap_add(c.rekey_interval.u64()));
         if c.route == BORG_ROUTE_THIN_RELAY {
             t = min_u64(t, c.token_exp.wrap_sub(DPOP_REFRESH_EARLY_MS));
+        }
+        for i in c.sess.len() {
+            if (c.sess[i].state == BORG_SYNC_NEEDS_RESYNC) && (c.sess[i].resync_retry_ms != 0) {
+                t = min_u64(t, c.sess[i].resync_retry_ms);
+            }
         }
         return t;
     }

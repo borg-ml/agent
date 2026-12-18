@@ -15,6 +15,7 @@ Git comparison.
   `send_user_message`) now replaces that preamble message in place instead of appearing
   again beside it or appended inside it; standalone updates keep their own message and
   exact repeats are dropped.
+- A window left open across a borgd restart always converges back to the journal head: snapshot resync now retries with backoff instead of giving up after three failures, and the TUI keeps its subscribe request until the subscribe succeeds instead of dropping it on error and showing a stale tail.
 - A direct `exec` call from an ACP client no longer blocks borgd (and every other session)
   for the command's full duration: it runs without freezing the daemon loop, and sending a
   new message moves it to the background immediately, like `await_watchers` already did.

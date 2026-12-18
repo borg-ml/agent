@@ -12333,14 +12333,22 @@ impl Link {
             // Resume from the cached seq; the daemon sends only what changed since.
             mut state := ffi_client::U32Out { val: 0 };
             mut seq := ffi_client::SizeOut { val: 0 };
+            mut sub_rc: i32 = ffi_client::BORG_CLIENT_OK;
             unsafe {
                 if ffi_client::borg_client_sync_state(c, sub.cptr(), &mut state, &mut seq) != ffi_client::BORG_CLIENT_OK {
                     seq.val = 0;
                 }
-                ffi_client::borg_client_subscribe(c, sub.cptr(), if seq.val == 0 { 1 } else { 0 }, seq.val, now);
+                sub_rc = ffi_client::borg_client_subscribe(c, sub.cptr(), if seq.val == 0 { 1 } else { 0 }, seq.val, now);
             }
-            if !app.subscribed.contains(&sub) {
-                app.subscribed.push(sub);
+            if (sub_rc == ffi_client::BORG_CLIENT_OK) || ((sub_rc == ffi_client::BORG_CLIENT_ERR_STATE) && app.subscribed.contains(&sub)) {
+                if !app.subscribed.contains(&sub) {
+                    app.subscribed.push(sub);
+                }
+            } else {
+                // Never drop the subscribe request on failure: retry next pump until the
+                // window is actually subscribed, instead of showing a stale cached tail
+                // while the journal moves on.
+                app.subscribe = sub.copy();
             }
         }
         if app.focus_dirty {

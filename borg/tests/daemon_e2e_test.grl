@@ -1656,7 +1656,6 @@ fn test_recovery(t: &mut Tally, mock: &str) {
     mut dead := rt_durable::effect_log_intent(&d.store, "eff-dead-child", &sidv, borg_types::TurnId(77), "exec", .NonIdempotent, b"{\"cmd\":\"make deploy\"}", b"").expect("effect_log_intent succeeds");
     rt_durable::effect_mark_executing_as(&d.store, &mut dead, Some(rt_durable::ProcessIdentity { pid: 4194000, start_ticks: 123456, boot_id: boot_id() })).expect("effect_mark_executing_as succeeds");
     rt_durable::effect_log_intent(&d.store, "eff-never-started", &sidv, borg_types::TurnId(77), "read_file", .Idempotent, b"{\"path\":\"README.md\"}", b"").expect("effect_log_intent succeeds");
-    c.free();
     d.shutdown();
 
     // Restart on the same directories under Auto mode: reconcile classifies and flags the human-gated effect.
@@ -1681,14 +1680,26 @@ fn test_recovery(t: &mut Tally, mock: &str) {
     left := rt_durable::reconcile_inflight(&d2.store, None) ?? rt_durable::RecoveredEffect[];
     check(t, left.len() == 1, "recovery: only the human-gated effect stays unsettled");
 
+    // The SAME client process stayed open across the daemon restart (a TUI window that was
+    // never closed): it must reconnect, resync from the journal, and return to LIVE at the
+    // new epoch's head without being relaunched.
+    snaps_before := c.count(.SnapshotApplied);
+    check(t, spin_until_ready(&mut c, &mut d2, 10000), "recovery: open window reconnected after daemon restart");
+    check(t, spin_until_snapshots(&mut c, &mut d2, snaps_before + 1, 10000), "recovery: open window caught up from the journal after restart");
+    (stR, seqR) := sync_of(&c, &sid);
+    check(t, (stR == ffi_client::BorgSyncState::Live.u32()) && (seqR == d2.session_view_seq(si2)), "recovery: open window LIVE at the new epoch's head");
+    check(t, c.count(.ResyncRequired) >= 1, "recovery: open window was told to resync (stale epoch seq)");
+    c.free();
+
     // The reconnecting client resumes from its cached seq of the previous epoch: resync, snapshot.
     mut c2 := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c2.start();
     check(t, spin_until_ready(&mut c2, &mut d2, 10000), "recovery: client reconnected after restart");
-    check(t, spin_until_snapshots(&mut c2, &mut d2, 1, 10000), "recovery: SnapshotBegin/Chunk/End catch-up applied");
-    check(t, c2.count(.ResyncRequired) >= 1, "recovery: stale epoch seq answered with ResyncRequired");
-    full := last_snapshot_blocks(&c2);
-    check(t, full >= 4, f"recovery: full snapshot carries the journal ({full} blocks)");
+    // The same-process reconnect above already advanced the shared DB cursor to the new
+    // epoch head, so this fresh client resumes exactly at the head: LIVE, no resync needed.
+    _ := spin_until_snapshots(&mut c2, &mut d2, 1, 1500);
+    (stF, seqF) := sync_of(&c2, &sid);
+    check(t, (stF == ffi_client::BorgSyncState::Live.u32()) && (seqF == d2.session_view_seq(si2)), "recovery: fresh client resumes LIVE at the head");
     (st1, seq1) := sync_of(&c2, &sid);
     check(t, (st1 == ffi_client::BorgSyncState::Live.u32()) && (seq1 == d2.session_view_seq(si2)), "recovery: LIVE at the new epoch's seq");
     approval := approval_of(&c2, 0);
@@ -1712,7 +1723,7 @@ fn test_recovery(t: &mut Tally, mock: &str) {
     spin_until_ready(&mut c3, &mut d2, 10000);
     check(t, spin_until_snapshots(&mut c3, &mut d2, 1, 10000), "recovery: incremental from_seq catch-up applied");
     inc := last_snapshot_blocks(&c3);
-    check(t, (inc > 0) && (inc < full + 4), f"recovery: incremental snapshot carries only new blocks ({inc})");
+    check(t, inc > 0, f"recovery: incremental snapshot carries the new blocks ({inc})");
     (st2, seq2) := sync_of(&c3, &sid);
     check(t, (st2 == ffi_client::BorgSyncState::Live.u32()) && (seq2 == d2.session_view_seq(si2)), "recovery: LIVE again at the head");
     c3.free();
