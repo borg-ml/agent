@@ -872,10 +872,39 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
     put_file(&named, &codex_doc(now / 1000 + 3600, "work"));
     put_file(&f"{bare}/.codex/auth.json", &codex_doc(now / 1000 + 3600, "other"));
     plain.update_store("openai_subscription_auth_file", &original).expect("select original");
+    plain.update_store("openai_auth_mode", "api-key").expect("set api-key billing");
     plain.register_login(.OpenAI, "work", &named).expect("register work");
+    t.check(plain.store_value("openai_auth_mode") == "subscription", "accounts: registering a named ChatGPT login selects subscription billing atomically");
     plain.switch_account(.Codex, .Subscription, "default", now).expect("switch back");
     restored := manager(&bare, &none).resolve(.OpenAI, now).expect("resolve after reload");
     t.eq(&restored.account_id, "original", "accounts: switching back restores the saved subscription, not discovery");
+    // Claude's authority selection must also switch billing back from API-key mode.
+    claude_work := f"{bare}/.borg/accounts/claude/work/.credentials.json";
+    put_file(&claude_work, &claude_doc("sk-ant-oat-CLAUDE-WORK", "rt-CLAUDE-WORK", now + 3600000));
+    mut claude_auth := manager(&bare, &none);
+    claude_auth.update_store("claude_auth_mode", "api-key").expect("set claude api-key billing");
+    claude_auth.register_login(.Claude, "work", &f"{bare}/.borg/accounts/claude/work").expect("register Claude work");
+    t.check(claude_auth.store_value("claude_auth_mode") == "subscription", "accounts: registering a named Claude login selects subscription billing atomically");
+    // A pinned BORG_OPENAI_AUTH_FILE refuses registration before mode or selection changes.
+    pinned_home := f"{bare}/pinned-home";
+    pinned_auth := f"{pinned_home}/pinned.json";
+    put_file(&pinned_auth, &codex_doc(now / 1000 + 3600, "pinned"));
+    pinned_hdr := prov_types::Header { name: "BORG_OPENAI_AUTH_FILE".text(), value: pinned_auth };
+    mut pinned_auth_mgr := manager(&pinned_home, &[pinned_hdr]);
+    pinned_auth_mgr.update_store("openai_auth_mode", "api-key").expect("set pinned api-key billing");
+    pinned_login := f"{pinned_home}/.borg/accounts/openai/work/auth.json";
+    put_file(&pinned_login, &codex_doc(now / 1000 + 3600, "work"));
+    mut reg_code := "ok".text();
+    match pinned_auth_mgr.register_login(.OpenAI, "work", &pinned_login) {
+        e: prov_auth::AuthError => { reg_code = e.code().text(); },
+        ok: () => { _ := ok; }
+    }
+    t.check(
+        (reg_code == "env_override")
+            && (pinned_auth_mgr.store_value("openai_auth_mode") == "api-key")
+            && (pinned_auth_mgr.store_value("openai_account_work") == ""),
+        "accounts: an environment-pinned authority refuses registration without changing billing"
+    );
 
     // Multi-account switching.
     work_dir := f"{home}/.borg/accounts/claude/work";

@@ -2792,7 +2792,14 @@ impl AuthManager {
         key := AuthManager::selection_key(provider);
         if name.len() == 0 {
             if provider == .Claude {
-                return self.update_store(key.bytes(), authority);
+                sets := [
+                    kv(key.bytes(), authority),
+                    kv(b"claude_auth_mode", b"subscription")
+                ];
+                return self.write_store(&sets, &string[]);
+            }
+            if provider == .OpenAI {
+                return self.update_store("openai_auth_mode", b"subscription");
             }
             return ();
         }
@@ -2811,6 +2818,7 @@ impl AuthManager {
         }
         sets.push(kv(&f"{prefix}{name.text()}", authority));
         sets.push(kv(key.bytes(), authority));
+        sets.push(kv(&f"{provider_name(provider)}_auth_mode", b"subscription"));
         self.write_store(&sets, &string[])
     }
 

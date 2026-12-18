@@ -1528,12 +1528,6 @@ impl LoginManager {
         match self.auth() {
             a: prov_auth::AuthManager => {
                 mut auth := a;
-                match auth.update_store("openai_auth_mode", "subscription") {
-                    e: prov_auth::AuthError => {
-                        return .Failed(e.message());
-                    },
-                    ok: () => { _ := ok; }
-                }
                 match auth.register_login(.OpenAI, &login.account, &login.file) {
                     e: prov_auth::AuthError => {
                         return .Failed(e.message());
