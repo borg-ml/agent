@@ -484,7 +484,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if pane.open {
                 if pane.dragging && (e.kind == 0x400 || e.kind == 0x402) {
                     if e.kind == 0x402 || (e.code & 1) == 0 { pane.dragging = false; }
-                    else if w.coordinates(&mut e) { pane.size = (w.width-e.x.i64()).clamp(240, 520); }
+                    else if w.coordinates(&mut e) { pane.resize(w.width, e.x.i64()); }
+                    app.dirty = true;
+                    continue;
+                }
+                if e.kind == 0x300 && (e.code == 79 || e.code == 80) && (e.y.to_bits() & 0xfc3) == 0x100 && !drafts[draft].composing() {
+                    pane.resize(w.width, if e.code == 79 { chat + 24 } else { chat - 24 });
                     app.dirty = true;
                     continue;
                 }
@@ -562,8 +567,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
-                if pane.open && e.y >= 50.0 && e.x.i64() >= chat-6 {
-                    pane.dragging = chat > 0 && e.x.i64() < chat + 6;
+                if pane.open && e.y >= 50.0 && pane.press(w.width, e.x.i64()) {
                     app.dirty = true;
                     continue;
                 }

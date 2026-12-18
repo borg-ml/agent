@@ -1,6 +1,7 @@
 module ui_team;
 use borg_proto;
 use ui_geometry;
+use ui_split;
 use ui_window;
 use borg_types;
 
@@ -59,15 +60,33 @@ pub fn apply(rows: &mut Agent[], root: &borg_types::Uuid, bytes: &[u8]) {
 pub struct Pane {
     pub open: bool = false,
     pub dragging: bool = false,
+    pub offset: i64 = 0,
     pub size: i64 = 280,
     pub first: u64 = 0
 }
 
 impl Pane {
+    fn divider(&self, width: i64) -> ui_split::Divider? {
+        ui_split::arrange(width, 360, 240, 520, self.size)
+    }
+
     pub fn left(&self, width: i64) -> i64 {
         if !self.open { return width; }
-        if width < 600 { return 0; }
-        width - self.size.clamp(240, (width - 360).min(520))
+        split := self.divider(width) ?? return 0;
+        split.edge
+    }
+
+    pub fn press(&mut self, width: i64, x: i64) -> bool {
+        split := self.divider(width) ?? return true;
+        self.offset = ui_split::grab(split, x, 6) ?? return x >= split.edge;
+        self.dragging = true;
+        true
+    }
+
+    pub fn resize(&mut self, width: i64, target: i64) {
+        split := self.divider(width) ?? return;
+        offset := if self.dragging { self.offset } else { 0 };
+        self.size = width - ui_split::move_to(split, target - offset);
     }
 
     pub fn page(&mut self, up: bool, height: i64, count: u64) {

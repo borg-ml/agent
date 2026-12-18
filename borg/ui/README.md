@@ -9,7 +9,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=9902b7454698c50aac4c79e39fc31155d4e13f3d \
+git clone --revision=07ce60b261f185e8c02467fc8f29929494810d65 \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -44,7 +44,8 @@ UTF-8 input, Ctrl+letter, arrows and alternate screens, not scrollback,
 mouse reporting or clipboard integration. F7 is reserved for return.
 
 In chat, **F6** or **Agents** toggles a live, read-only list of child agents.
-Drag the divider to resize. Alt+Page Up / Page Down page through longer teams.
+Drag the divider or press Left Alt+Left/Right to resize. Alt+Page Up / Page
+Down page through longer teams.
 On narrow windows the roster replaces the conversation until you close it
 with Esc or F6. Use the TUI to open or steer a child thread.
 
