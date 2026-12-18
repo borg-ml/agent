@@ -10,7 +10,7 @@ Git comparison.
 
 - The optional F7 desktop terminal shows a draggable history scrollbar. Click the track to jump, or drag back to the bottom for live input. The alternate screen keeps its own input.
 
-- The native session browser now has an **Accounts and usage** command (Ctrl+Shift+P) for every provider. It shows saved and environment logins with each quota, lets you switch with the keyboard or mouse without waiting for a usage refresh, and explains refused overrides without changing the credential store. The billing header names the environment login a turn will spend.
+- The native session browser now has an **Accounts and usage** command (Ctrl+Shift+P) for every built-in and custom provider. It shows saved and environment logins with each quota, lets you switch with the keyboard or mouse without waiting for a usage refresh, and explains refused overrides without changing the credential store. The billing header names the environment login a turn will spend.
 
 - `borg.show_html(html, snapshot=True)` (Bun: `{snapshot: true}`) publishes a static PNG alongside HTML source for mobile and other clients. Requires the optional isolated renderer. Private previews and source-only publication are unchanged.
 

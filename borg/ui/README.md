@@ -27,10 +27,12 @@ On wide layouts the chat header shows the Claude or Codex billing login
 reported by the daemon when you open a session and while the turn runs.
 Change the selection or check other logins in the terminal with `/login`.
 Press **Ctrl+Shift+P** and choose **Accounts and usage** when connected to
-open the account overlay. Up/Down, Page Up/Down, Home/End or Tab/Shift+Tab
-move between logins; Left/Right switch provider (or click its arrow).
-Enter switches the highlighted saved login, R refreshes usage, and Esc or
-Close returns without sending anything. Each row shows its own quota
+open the account overlay. It lists every built-in provider and each
+OpenAI/Anthropic-compatible custom provider you configured. Up/Down,
+Page Up/Down, Home/End or Tab/Shift+Tab move between logins; Left/Right
+switch provider (or click its arrow). Enter switches the highlighted saved
+login, R refreshes usage for the built-in providers, and Esc or Close
+returns without sending anything. Each built-in row shows its own quota
 (`Rolling 20%` means used; `· Stale` or `Error` marks a failed refresh).
 Highlighting a row (or clicking it once) only selects it for inspection;
 Enter, or clicking the highlighted row again, changes the login for new

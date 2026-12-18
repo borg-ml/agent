@@ -16,7 +16,9 @@ const ROW: i64 = 66;
 pub struct SwitchLogin {
     pub lane: string,
     pub kind: string,
-    pub account: string
+    pub account: string,
+    pub custom: bool = false,
+    pub provider_id: string = ""
 }
 
 pub enum Request {
@@ -46,7 +48,9 @@ pub struct Lane {
     pub accounts: Account[],
     pub usage_summary: string,
     pub usage_detail: string,
-    pub usage_stale: bool
+    pub usage_stale: bool,
+    pub custom: bool = false,
+    pub provider_id: string = ""
 }
 
 pub struct Accounts {
@@ -246,8 +250,58 @@ fn parse_lane(l: &json::Value) -> Lane {
         accounts,
         usage_summary,
         usage_detail,
-        usage_stale
+        usage_stale,
+        custom: false,
+        provider_id: "".to_string()
     }
+}
+
+// A `custom_providers[]` entry keeps named API keys like a built-in key lane; `keys[]` is
+// `{name, active, masked}` and has no quota service.
+fn parse_custom_provider(p: &json::Value) -> Lane? {
+    id := text_at(p, "id");
+    if id.len() == 0 { return None; }
+    base_url := text_at(p, "base_url");
+    mut accounts := Account[];
+    match p.get("keys") {
+        Some(x) => {
+            match x.as_array() {
+                Some(items) => {
+                    for k in items {
+                        name := text_at(k, "name");
+                        if name.len() == 0 { continue; }
+                        accounts.push(Account {
+                            kind: "api_key".to_string(),
+                            name,
+                            active: bool_at(k, "active"),
+                            env: false,
+                            status: "ready".to_string(),
+                            summary: "API key · pay per use".to_string(),
+                            detail: base_url.to_string(),
+                            stale: false,
+                            has_quota: false
+                        });
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    mut label := text_at(p, "name");
+    if label.len() == 0 { label = id.to_string(); }
+    Some(Lane {
+        id: f"custom:{id}",
+        label,
+        billing: "api_key".to_string(),
+        strategy: "".to_string(),
+        accounts,
+        usage_summary: "".to_string(),
+        usage_detail: "".to_string(),
+        usage_stale: false,
+        custom: true,
+        provider_id: id
+    })
 }
 
 fn provider_lane(provider: &str) -> string {
@@ -308,6 +362,10 @@ impl Accounts {
         self.reading = true;
         self.pending_switch = "".to_string();
         self.lane_id = provider_lane(provider);
+        if self.lane_id.len() == 0 {
+            p := provider.trim().to_lower();
+            if p.len() > 0 { self.lane_id = f"custom:{p}"; }
+        }
         self.lane = 0;
         self.cursor = 0;
         self.selected = "".to_string();
@@ -372,6 +430,19 @@ impl Accounts {
             None => {}
         }
         self.lanes = lanes;
+        match document.get("custom_providers") {
+            Some(cp) => {
+                match cp.as_array() {
+                    Some(items) => {
+                        for p in items {
+                            if let Some(lane) = parse_custom_provider(p) { self.lanes.push(lane); }
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
         self.loaded = true;
         self.usage_pending = bool_at(document, "usage_pending");
         self.reading = self.usage_pending;
@@ -445,7 +516,13 @@ impl Accounts {
         self.error = "".to_string();
         self.notice = f"Switching to {a.name}…";
         self.pending_switch = a.name.to_string();
-        .Switch(SwitchLogin { lane: lane.id.to_string(), kind: a.kind.to_string(), account: a.name.to_string() })
+        .Switch(SwitchLogin {
+            lane: lane.id.to_string(),
+            kind: a.kind.to_string(),
+            account: a.name.to_string(),
+            custom: lane.custom,
+            provider_id: lane.provider_id.to_string()
+        })
     }
 
     pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
@@ -599,7 +676,10 @@ impl Accounts {
         if n == 0 {
             lane_id := if self.lane < self.lanes.len() { self.lanes[self.lane].id.to_string() } else { "".to_string() };
             mut empty := "No switchable logins for this provider.".to_string();
-            if lane_id == "google" { empty = "Gemini signs in through the official agy CLI; no named logins to switch.".to_string(); }
+            if (self.lane < self.lanes.len()) && self.lanes[self.lane].custom {
+                empty = "No saved API keys for this custom provider. Manage them in Settings › Providers.".to_string();
+            }
+            else if lane_id == "google" { empty = "Gemini signs in through the official agy CLI; no named logins to switch.".to_string(); }
             else if lane_id == "grok" { empty = "Grok uses the vendor login; no named logins to switch.".to_string(); }
             else if lane_id == "muse" { empty = "Muse uses the vendor login; no named logins to switch.".to_string(); }
             else if self.loaded { empty = "No saved logins for this provider. Add one in the terminal with /login.".to_string(); }

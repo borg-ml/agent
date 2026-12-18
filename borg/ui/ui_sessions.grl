@@ -262,7 +262,13 @@ impl Browser {
         match req {
             .Close => { self.accounts.close(); },
             .Refresh => { self.refresh_accounts(true); },
-            .Switch(s) => { self.switch_account(&s.lane, &s.kind, &s.account); },
+            .Switch(s) => {
+                if s.custom {
+                    self.switch_custom_account(&s.provider_id, &s.account);
+                } else {
+                    self.switch_account(&s.lane, &s.kind, &s.account);
+                }
+            },
             .None => {}
         }
     }
@@ -288,15 +294,15 @@ impl Browser {
         self.account_call("usage.fetch", "{\"compare\":true}");
     }
 
-    fn switch_account(&mut self, lane: &str, kind: &str, account: &str) {
+    // A login change must not wait for quota reads. Retire only an in-flight read handle; its
+    // late reply is ignored by command id, and the daemon reports live reads still pending.
+    fn begin_account_switch(&mut self) -> bool {
         if self.account_waiting {
             if self.account_method != "usage.fetch" {
                 self.accounts.pending_switch = "".to_string();
                 self.accounts.notice = "Wait for the current login change to finish.".to_string();
-                return;
+                return false;
             }
-            // A switch must not wait for quota reads. Retire the read handle; its late reply is
-            // ignored by command id, and the daemon reports live reads still pending.
             self.account_waiting = false;
             self.account_method = "".to_string();
             self.account_buf = u8[];
@@ -307,10 +313,21 @@ impl Browser {
         if !self.online || self.conn.failed {
             self.accounts.pending_switch = "".to_string();
             self.accounts.fail("borgd is not connected");
-            return;
+            return false;
         }
+        true
+    }
+
+    fn switch_account(&mut self, lane: &str, kind: &str, account: &str) {
+        if !self.begin_account_switch() { return; }
         payload := f"{{\"lane\":\"{lane}\",\"kind\":\"{kind}\",\"account\":\"{account}\"}}";
         self.account_call("accounts.switch", &payload);
+    }
+
+    fn switch_custom_account(&mut self, provider_id: &str, account: &str) {
+        if !self.begin_account_switch() { return; }
+        payload := f"{{\"provider_id\":\"{provider_id}\",\"name\":\"{account}\"}}";
+        self.account_call("accounts.custom_key.switch", &payload);
     }
 
     fn account_call(&mut self, method: &str, payload: &str) -> bool {
@@ -395,7 +412,7 @@ impl Browser {
         };
         who := self.accounts.pending_switch.to_string();
         self.accounts.apply(result);
-        if method == "accounts.switch" {
+        if method == "accounts.switch" || method == "accounts.custom_key.switch" {
             if who.len() > 0 { self.accounts.switched(&who); }
             self.reset_status();
         }
