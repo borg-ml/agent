@@ -2170,6 +2170,42 @@ impl AuthManager {
         self.update_store(key.bytes(), &authority)
     }
 
+    // Selects an existing ChatGPT `auth.json` as the subscription authority in place, as
+    // legacy `borg login codex --auth-file` did: never copy or rewrite its tokens.
+    pub fn select_openai_auth_file(&mut self, path: &[u8]) -> AuthError!() {
+        if (path.len() == 0) || (path.len() > 4096) || path.find(b"\x00").is_some() {
+            return AuthError::Invalid("auth file path must be a non-empty path up to 4096 bytes".text());
+        }
+        mut resolved := "".to_string();
+        match fs::path(path).canonicalize() {
+            c: fs::Path => { resolved = c.show(); },
+            e: fs::Error => { return AuthError::NotConfigured("cannot locate saved ChatGPT login".text()); }
+        }
+        pinned := self.env.get("BORG_OPENAI_AUTH_FILE");
+        if pinned.len() > 0 {
+            mut pinned_resolved := "".to_string();
+            match fs::path(pinned).canonicalize() {
+                c: fs::Path => { pinned_resolved = c.show(); },
+                e: fs::Error => { return AuthError::EnvOverride("BORG_OPENAI_AUTH_FILE overrides the requested authority; unset it before selecting another file".text()); }
+            }
+            if pinned_resolved != resolved {
+                return AuthError::EnvOverride("BORG_OPENAI_AUTH_FILE overrides the requested authority; unset it before selecting another file".text());
+            }
+        }
+        auth := load_codex(resolved.bytes())?;
+        if !auth.has_tokens {
+            return AuthError::Invalid(f"{resolved} has no ChatGPT tokens".text());
+        }
+        if auth.account_id.len() == 0 {
+            return AuthError::Invalid(f"{resolved} has no ChatGPT account id; sign in again".text());
+        }
+        sets := [
+            kv(b"openai_subscription_auth_file", resolved.bytes()),
+            kv(b"openai_auth_mode", b"subscription")
+        ];
+        self.write_store(&sets, &string[])
+    }
+
     pub fn scope_turn(&mut self, login: &TurnLogin, now: u64) -> AuthError!() {
         if login.billing == .Subscription {
             return self.scope_subscription(login.provider, &login.account, now);

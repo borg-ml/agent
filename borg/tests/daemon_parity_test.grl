@@ -1083,6 +1083,20 @@ fn test_control(t: &mut Tally, mock: &str) {
     kl := control(&mut ctl, &mut d, t, "login.start", "{\"lane\":\"openrouter\"}", &none);
     check(t, !rt_daemon::jget_bool(&kl, b"ok") && contains(text_at(&kl, b"error").bytes(), b"key"), "login: key lanes are not signed into");
 
+    pinned_auth := f"{root}/home/.codex/auth.json";
+    original_auth := read_text(&pinned_auth);
+    selected := control_ok(&mut ctl, &mut d, t, "accounts.select_auth_file", f"{{\"path\":\"{pinned_auth}\"}}", &none);
+    creds := read_text(&f"{root}/home/.borg/credentials.json");
+    check(t, selected.get("lanes").is_some() && contains(creds.bytes(), b"\"openai_subscription_auth_file\"") && contains(creds.bytes(), b"\"openai_auth_mode\":\"subscription\""), f"accounts.select_auth_file: persists the canonical ChatGPT authority without copying tokens ({selected})");
+    other_auth := f"{root}/home/other-codex-auth.json";
+    write_text(&other_auth, &original_auth);
+    override_auth := control(&mut ctl, &mut d, t, "accounts.select_auth_file", f"{{\"path\":\"{other_auth}\"}}", &none);
+    check(t, !rt_daemon::jget_bool(&override_auth, b"ok") && contains(text_at(&override_auth, b"error").bytes(), b"BORG_OPENAI_AUTH_FILE overrides"), "accounts.select_auth_file: an environment-pinned authority refuses another file");
+    write_text(&pinned_auth, "{\"tokens\":{}}");
+    empty_auth := control(&mut ctl, &mut d, t, "accounts.select_auth_file", f"{{\"path\":\"{pinned_auth}\"}}", &none);
+    write_text(&pinned_auth, &original_auth);
+    check(t, !rt_daemon::jget_bool(&empty_auth, b"ok") && contains(text_at(&empty_auth, b"error").bytes(), b"tokens"), f"accounts.select_auth_file: tokenless auth files are refused ({json::to_text(&empty_auth)})");
+
     u := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"claude\"}", &none);
     cl_usage := json::to_text(&lane_of(&sub(&u, b"lanes"), b"claude"));
     check(t, contains(cl_usage.bytes(), b"\"usage\":{\"five_hour\":{\"utilization\":"), "usage: live Claude usage joins accounts.list");

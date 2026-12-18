@@ -22034,6 +22034,13 @@ impl Daemon {
     }
 
     fn accounts_call(&mut self, method: &[u8], params: &json::Value) -> DaemonError!() {
+        if method == b"accounts.select_auth_file" {
+            path := jget_str(params, b"path");
+            if path.len() == 0 { return derr(b"auth file path is required"); }
+            mut auth := self.auth()?;
+            auth_ok(auth.select_openai_auth_file(path.bytes()))?;
+            return ();
+        }
         if method.starts_with(b"accounts.custom_key.") {
             return self.custom_key_call(method, params);
         }

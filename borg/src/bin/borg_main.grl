@@ -43,7 +43,7 @@ Usage:
   borg --ca <pem-path>            TLS CA certificate for remote --connect (or BORG_TLS_CA)
   borg --pair <borg-pair://v2/..> first contact with a host from its pairing URI
   borg --db <path>                client cache database
-  borg login [PROVIDER] [--api-key] [--account NAME]  sign in or enter a provider key
+  borg login [PROVIDER] [--api-key] [--account NAME] [--auth-file PATH]  sign in or enter a provider key
   borg accounts [--json] [list|use|remove|strategy|refresh|reset]  manage connected logins and quota
   borg up [OPTIONS]               enable remote access (Tailscale/LAN/relay), service & pairing
   borg down [--json]              disable remote access on this host
@@ -1945,23 +1945,41 @@ fn login(cli: &tui_app::Cli) -> u64 {
     mut account := u8[];
     mut has_account := false;
     mut want_api_key := false;
+    mut auth_file := u8[];
+    mut has_auth_file := false;
     mut i: u64 = 0;
     while i < cli.rest.len() {
         a := cli.rest[i].copy();
         i += 1;
         if (a == "--help") || (a == "-h") {
-            println("usage: borg login [PROVIDER] [--api-key] [--account NAME]
+            println("usage: borg login [PROVIDER] [--api-key] [--account NAME] [--auth-file PATH]
 
 Opens Settings › Providers in the TUI, where each provider signs in with a browser (a QR code
 and link for another device, a device code, or a pasted code) or an API key. PROVIDER starts
 its connection flow: a browser sign-in for claude, openai, google, grok, muse or mistral-vibe,
 or the key prompt for opencode, glm, kimi, qwen, openrouter or vercel. --api-key starts the
 saved-key prompt for the provider, and --account NAME names a browser sign-in or the saved key
-login being added.");
+login being added. --auth-file PATH selects an existing ChatGPT auth.json in place without
+copying tokens (use with codex/openai; BORG_OPENAI_AUTH_FILE pins another file).");
             return 0;
         }
         if a == "--api-key" {
             want_api_key = true;
+            continue;
+        }
+        if a == "--auth-file" {
+            if i >= cli.rest.len() {
+                println("borg login: --auth-file needs a path");
+                return 2;
+            }
+            has_auth_file = true;
+            auth_file = cli.rest[i].copy();
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--auth-file=") {
+            has_auth_file = true;
+            auth_file = a[12..a.len()].copy();
             continue;
         }
         if a == "--account" {
@@ -1993,6 +2011,36 @@ login being added.");
     if want_api_key && lane.len() == 0 {
         println("borg login: --api-key needs a provider: borg login claude --api-key");
         return 2;
+    }
+    if has_auth_file {
+        if lane.len() == 0 {
+            println("borg login: --auth-file needs a provider: borg login codex --auth-file PATH");
+            return 2;
+        }
+        if (lane.to_lower() != "codex") && (lane.to_lower() != "openai") {
+            println("borg login: --auth-file selects an existing ChatGPT subscription (use: borg login codex --auth-file PATH)");
+            return 2;
+        }
+        if want_api_key || has_account {
+            println("borg login: --auth-file cannot be combined with --api-key or --account");
+            return 2;
+        }
+        if (auth_file.len() == 0) || (auth_file.len() > 4096) {
+            println("borg login: auth file path must be between 1 and 4096 bytes");
+            return 2;
+        }
+        if !ensure_borgd_ready("borg login") {
+            return 1;
+        }
+        params := json::Value::Object(json::Member[jm("path", js(&auth_file))]);
+        let Some(reply) = call_borgd("borg login", b"accounts.select_auth_file", params) else {
+            return 1;
+        };
+        if reply.get("result").is_none() {
+            return 1;
+        }
+        println("ChatGPT subscription authority selected in place. No tokens were copied.");
+        return 0;
     }
     if has_account {
         if lane.len() == 0 {

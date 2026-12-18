@@ -138,7 +138,12 @@ their starting login, key and custom endpoint.
   flow (browser sign-in or key prompt); `borg login PROVIDER --api-key` starts
   the saved-key prompt (even on Claude/ChatGPT), and `--account NAME` names a
   browser sign-in for Claude/ChatGPT/Mistral Vibe or the saved key login.
-  Missing/invalid names are rejected before opening the TUI. `borg accounts [--json]` lists connected built-in and
+  `borg login codex --auth-file PATH` (or `openai`) selects an existing
+  ChatGPT `auth.json` in place after validating its tokens and account id;
+  tokens are never copied, a differing `BORG_OPENAI_AUTH_FILE` override is
+  refused, and the canonical path plus subscription billing mode persist in
+  the credential store. Missing/invalid names are rejected before opening the
+  TUI. `borg accounts [--json]` lists connected built-in and
   custom-provider logins with billing, active/environment markers, quota and
   errors. `borg accounts use|remove <provider> <account>` selects or disconnects
   a login (built-in aliases or custom provider id/name; `--kind api_key` or
