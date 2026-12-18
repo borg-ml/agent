@@ -303,6 +303,7 @@ impl Browser {
             .OpenSignIn => { self.open_signin(); },
             .SignInCode(code) => { self.submit_signin_code(&code); },
             .AddKey(r) => { self.add_account_key(&r); },
+            .RemoveProvider(id) => { self.remove_custom_provider(&id); },
             .None => {}
         }
     }
@@ -380,6 +381,14 @@ impl Browser {
         if !self.begin_account_switch() { return; }
         payload := f"{{\"provider_id\":\"{provider_id}\",\"name\":\"{account}\"}}";
         self.account_call("accounts.custom_key.remove", &payload);
+    }
+
+    fn remove_custom_provider(&mut self, provider_id: &str) {
+        if !self.begin_account_switch() { return; }
+        payload := json::to_text(&json::Value::Object(json::Member[
+            json::Member { key: "id".to_string(), value: json::Value::Str(provider_id.to_string()) }
+        ]));
+        self.account_call("accounts.custom_provider.remove", &payload);
     }
 
     fn redeem_reset(&mut self, r: &ui_accounts::ResetChoice) {
@@ -651,6 +660,9 @@ impl Browser {
             }
         } else if method == "accounts.remove" || method == "accounts.custom_key.remove" {
             if who.len() > 0 { self.accounts.removed(&who); }
+            self.reset_status();
+        } else if method == "accounts.custom_provider.remove" {
+            if who.len() > 0 { self.accounts.provider_removed(&who); }
             self.reset_status();
         } else if method == "usage.redeem_reset" {
             self.accounts.redeemed(result);

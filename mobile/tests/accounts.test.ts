@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, loginNameProblem, nextProfileName, nextStrategy, parseAccountsModel, parseBillingContext, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, signInSupportsName, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
+import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, loginNameProblem, nextProfileName, nextStrategy, parseAccountsModel, parseBillingContext, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, removeCall, removeProviderCall, signInAccountName, signInLabel, signInStartCall, signInStartView, signInSupportsName, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -193,6 +193,8 @@ describe("accounts model", () => {
     expect(addKeyCall(opencode, "", "oc-key")).toEqual({ method: "accounts.add_key", params: { lane: "opencode", kind: "subscription", account: "Profile 1", api_key: "oc-key" }, account: "Profile 1" });
     const custom = m.lanes[2]!;
     expect(addKeyCall(custom, "alt2", "sk-custom")).toEqual({ method: "accounts.custom_key.add", params: { provider_id: "myco", name: "alt2", api_key: "sk-custom" }, account: "alt2" });
+    expect(removeProviderCall(custom)).toEqual({ method: "accounts.custom_provider.remove", params: { id: "myco" } });
+    expect(removeProviderCall(claude)).toBeUndefined();
     const gemini = parseAccountsModel({ lanes: [{ lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [] }] }).lanes[0]!;
     expect(addKeyKind(gemini)).toBeUndefined();
     expect(addKeyTitle(gemini)).toBeUndefined();

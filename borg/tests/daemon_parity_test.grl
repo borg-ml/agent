@@ -1065,6 +1065,10 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(cps_c.bytes(), b"\"id\":\"myco2\"") && !contains(cps_c.bytes(), b"work") && !contains(cps_c.bytes(), b"masked") && !contains(cps_c.bytes(), b"\"active\":true") && !contains(read_text(&f"{root}/home/.borg/credentials.json").bytes(), b"sk-myco"), "accounts: clearing custom authentication removes saved keys from config and store");
     readded := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco2\",\"name\":\"fresh\",\"api_key\":\"sk-reborn\"}", &none);
     check(t, contains(json::to_text(&readded).bytes(), b"\"name\":\"fresh\",\"active\":true"), "accounts: a key can be added after clearing custom authentication");
+    removed_cp := control_ok(&mut ctl, &mut d, t, "accounts.custom_provider.remove", "{\"id\":\"myco2\"}", &none);
+    removed_cps := json::to_text(&sub(&removed_cp, b"custom_providers"));
+    removed_cred := read_text(&f"{root}/home/.borg/credentials.json");
+    check(t, !contains(removed_cps.bytes(), b"myco2") && !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"myco2") && !contains(removed_cred.bytes(), b"sk-reborn") && !contains(removed_cred.bytes(), b"custom_provider_myco2"), "accounts: removing a custom provider clears its config, saved keys and credential-store entries");
     sg := control_ok(&mut ctl, &mut d, t, "accounts.strategy", "{\"lane\":\"claude\",\"strategy\":\"manual\"}", &none);
     check(t, text_at(&lane_of(&sub(&sg, b"lanes"), b"claude"), b"strategy") == "manual", "accounts: the switching strategy");
 

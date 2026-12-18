@@ -20,6 +20,7 @@ import {
   redeemCall,
   redeemOutcome,
   removeCall,
+  removeProviderCall,
   loginNameProblem,
   signInAccountName,
   signInLabel,
@@ -273,6 +274,49 @@ export default function Accounts() {
                   const next = parseAccountsModel(reply.result);
                   setModel(next);
                   setNotice(`${account.name} removed from ${lane.label}.`);
+                  if (next.usagePending) void load("refresh", true);
+                } catch (e) {
+                  if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
+                } finally {
+                  if (mine === requestSeq.current) setBusy(false);
+                }
+              })();
+            },
+          },
+        ],
+      );
+    },
+    [client, busy, load],
+  );
+
+  const removeProvider = useCallback(
+    (lane: AccountLane) => {
+      const activeClient = client;
+      if (!activeClient || busy) return;
+      const call = removeProviderCall(lane);
+      if (!call) return;
+      Alert.alert(
+        `Remove ${lane.label} provider?`,
+        "Deletes this provider configuration and all its saved keys. Existing session history stays intact.",
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Remove provider",
+            style: "destructive",
+            onPress: () => {
+              void (async () => {
+                const mine = ++requestSeq.current;
+                setBusy(true);
+                setError(undefined);
+                setNotice(`Removing ${lane.label} provider…`);
+                try {
+                  const reply = await activeClient.callControl(call.method, call.params);
+                  if (mine !== requestSeq.current) return;
+                  if (!reply.ok) throw new Error(reply.error || "The host refused to remove the provider");
+                  const next = parseAccountsModel(reply.result);
+                  setModel(next);
+                  setSelected((cur) => (cur && next.lanes.some((l) => l.id === cur) ? cur : (defaultLaneId(next) ?? "")));
+                  setNotice(`${lane.label} provider removed.`);
                   if (next.usagePending) void load("refresh", true);
                 } catch (e) {
                   if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
@@ -655,6 +699,11 @@ export default function Accounts() {
                       onPress={() => openAddKey(lane)}
                     />
                   ) : null}
+                </View>
+              ) : null}
+              {removeProviderCall(lane) && !signin ? (
+                <View style={s.actions}>
+                  <Button compact tone="plain" label={busy ? "Working…" : "Remove custom provider"} disabled={!client || busy} onPress={() => removeProvider(lane)} />
                 </View>
               ) : null}
               {lane.usageSummary || lane.email ? (

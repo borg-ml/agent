@@ -512,6 +512,11 @@ export function removeCall(lane: AccountLane, account: AccountRow): { readonly m
   return { method: "accounts.remove", params: { lane: lane.id, kind: account.kind, account: account.name } };
 }
 
+export function removeProviderCall(lane: AccountLane): { readonly method: "accounts.custom_provider.remove"; readonly params: { readonly id: string } } | undefined {
+  if (!lane.custom || !lane.providerId) return undefined;
+  return { method: "accounts.custom_provider.remove", params: { id: lane.providerId } };
+}
+
 export function switchCall(lane: AccountLane, account: AccountRow): { readonly method: string; readonly params: Record<string, unknown> } | undefined {
   if (account.active) return undefined;
   if (lane.custom) return lane.providerId ? { method: "accounts.custom_key.switch", params: { provider_id: lane.providerId, name: account.name } } : undefined;

@@ -115,7 +115,8 @@ pub enum Request {
     SignInCancel,
     OpenSignIn,
     SignInCode(string),
-    AddKey(AddKeyRequest)
+    AddKey(AddKeyRequest),
+    RemoveProvider(string)
 }
 
 pub struct Account {
@@ -162,6 +163,7 @@ pub struct Accounts {
     pub pending_switch: string = "",
     pending_remove: string = "",
     pending_reset: string = "",
+    pending_provider_remove: string = "",
     pub signin: SignIn = SignIn{ .. },
     signin_draft: SignInDraft? = None,
     add: AddKey? = None
@@ -1028,6 +1030,7 @@ impl Accounts {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         self.signin_draft = None;
         self.add = None;
         self.lane_id = provider_lane(provider);
@@ -1046,6 +1049,7 @@ impl Accounts {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         self.signin = SignIn { .. };
         self.signin_draft = None;
         self.add = None;
@@ -1093,6 +1097,7 @@ impl Accounts {
     pub fn apply(&mut self, document: &json::Value) {
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         mut lanes := Lane[];
         match document.get("lanes") {
             Some(x) => {
@@ -1141,6 +1146,7 @@ impl Accounts {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         self.signin = SignIn { .. };
         if self.signin_draft.is_some() {
             self.draft_failed(message);
@@ -1170,6 +1176,17 @@ impl Accounts {
         self.error = "".to_string();
         self.focus();
         self.notice = f"Removed {account}.";
+    }
+
+    pub fn provider_removed(&mut self, label: &str) {
+        self.pending_switch = "".to_string();
+        self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
+        self.selected = "".to_string();
+        self.error = "".to_string();
+        self.focus();
+        self.notice = f"Removed provider {label}.";
     }
 
     pub fn strategy_changed(&mut self, strategy: &str) {
@@ -1222,6 +1239,7 @@ impl Accounts {
         if next.u64() == self.lane { return; }
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         self.lane = next.u64();
         self.lane_id = self.lanes[self.lane].id.to_string();
         self.cursor = 0;
@@ -1234,6 +1252,7 @@ impl Accounts {
     fn activate(&mut self) -> Request {
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         if self.lane >= self.lanes.len() { return .None; }
         lane := &self.lanes[self.lane];
         if self.cursor >= lane.accounts.len() { return .None; }
@@ -1319,6 +1338,7 @@ impl Accounts {
         if self.signin_draft.is_some() { return self.key_signin_draft(code, mods, repeat); }
         if (code != 76) || ((mods & 0xfc3) != 0) { self.pending_remove = "".to_string(); }
         if (code != 24) || ((mods & 0xfc3) != 0) || (repeat != 0) { self.pending_reset = "".to_string(); }
+        if (code != 27) || ((mods & 0xfc3) != 0) || (repeat != 0) { self.pending_provider_remove = "".to_string(); }
         if (code == 43) && (mods & 0xfc0) == 0 {
             if repeat != 0 || self.lanes.len() == 0 || self.count() == 0 { return .None; }
             n := self.count();
@@ -1419,6 +1439,23 @@ impl Accounts {
                 program,
                 id
             });
+        }
+        if code == 27 {
+            if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() { return .None; }
+            lane := &self.lanes[self.lane];
+            if !lane.custom || lane.provider_id.len() == 0 { return .None; }
+            id := lane.provider_id.to_string();
+            if self.pending_provider_remove != id {
+                self.pending_provider_remove = id;
+                self.error = "".to_string();
+                self.notice = f"Press X again to remove provider {lane.label} and its saved keys.";
+                return .None;
+            }
+            self.pending_provider_remove = "".to_string();
+            self.pending_switch = lane.label.to_string();
+            self.error = "".to_string();
+            self.notice = f"Removing provider {lane.label}…";
+            return .RemoveProvider(id);
         }
         if code == 14 {
             if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() { return .None; }
@@ -1898,6 +1935,8 @@ impl Accounts {
         if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && signin_supported(&self.lanes[self.lane].id) { can_signin = true; }
         mut can_addkey := false;
         if self.lane < self.lanes.len() && add_key_kind(&self.lanes[self.lane]).len() > 0 { can_addkey = true; }
+        mut can_remove_provider := false;
+        if self.lane < self.lanes.len() && self.lanes[self.lane].custom && self.lanes[self.lane].provider_id.len() > 0 { can_remove_provider = true; }
         can_reset := self.can_redeem();
         mut hint := "".to_string();
         if width >= 620 {
@@ -1907,6 +1946,7 @@ impl Accounts {
             if can_strategy { hint.append("    S  Strategy"); }
             if can_reset { hint.append("    U  Redeem"); }
             if can_remove { hint.append("    Del  Remove"); }
+            if can_remove_provider { hint.append("    X  Remove provider"); }
             hint.append("    R  Refresh usage    Esc  Close");
         } else if width >= 440 {
             hint = "↑↓ Select   ←→ Provider   Enter Switch".to_string();
@@ -1915,6 +1955,7 @@ impl Accounts {
             if can_strategy { hint.append("   S Strategy"); }
             if can_reset { hint.append("   U Redeem"); }
             if can_remove { hint.append("   Del Remove"); }
+            if can_remove_provider { hint.append("   X Remove provider"); }
             hint.append("   R Refresh   Esc Close");
         } else {
             hint = "↑↓   ←→   Enter".to_string();
@@ -1923,6 +1964,7 @@ impl Accounts {
             if can_strategy { hint.append("   S"); }
             if can_reset { hint.append("   U"); }
             if can_remove { hint.append("   Del"); }
+            if can_remove_provider { hint.append("   X"); }
             hint.append("   R   Esc");
         }
         w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);

@@ -69,7 +69,8 @@ the current provider has no saved logins. Delete removes a saved login after a
 second Delete confirmation; provider and custom-provider rows are removed
 through the daemon, while host environment logins and the only remaining
 subscription login of an OAuth provider are refused with the reason. Key-backed
-logins remain removable even when last. Running turns stay on their
+logins remain removable even when last. For a custom provider, press X twice to
+remove its configuration and all saved keys after confirmation. Running turns stay on their
 original login and custom endpoint. An environment
 API-key login appears as `$NAME`, and a pinned Claude/ChatGPT authority outside
 saved accounts appears as `$BORG_CLAUDE_CONFIG_DIR` or
