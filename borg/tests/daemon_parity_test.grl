@@ -1037,6 +1037,9 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"sk-myco") && contains(read_text(&f"{root}/home/.borg/credentials.json").bytes(), b"sk-myco-0123456789abcdef"), "accounts: the custom key lives in the credential store, not agent.toml");
     ck := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco\",\"name\":\"alt\",\"api_key\":\"sk-myco-alt-9999999999\"}", &none);
     check(t, contains(json::to_text(&ck).bytes(), b"\"name\":\"alt\",\"active\":true"), "accounts: a second custom key becomes active");
+    unknown_ck_method := control(&mut ctl, &mut d, t, "accounts.custom_key.delete", "{\"provider_id\":\"myco\",\"name\":\"alt\"}", &none);
+    still_after_unknown := control_ok(&mut ctl, &mut d, t, "accounts.list", "{}", &none);
+    check(t, !rt_daemon::jget_bool(&unknown_ck_method, b"ok") && contains(text_at(&unknown_ck_method, b"error").bytes(), b"unknown custom key method") && contains(json::to_text(&still_after_unknown).bytes(), b"\"name\":\"alt\""), f"accounts: an unknown custom key method does not remove a saved key ({json::to_text(&unknown_ck_method)}, {json::to_text(&still_after_unknown)})");
     custom_bad := control(&mut ctl, &mut d, t, "accounts.custom_key.switch", "{\"provider_id\":\"myco\",\"name\":\"used_alt\"}", &none);
     check(t, !rt_daemon::jget_bool(&custom_bad, b"ok") && contains(text_at(&custom_bad, b"error").bytes(), b"invalid key name"), "accounts: custom key switching rejects reserved names");
     control(&mut ctl, &mut d, t, "accounts.custom_key.switch", "{\"provider_id\":\"myco\",\"name\":\"work\"}", &none);

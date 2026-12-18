@@ -22014,7 +22014,7 @@ impl Daemon {
                 return derr(f"{cp.name} has no key named {name}".bytes());
             }
             cp.active_key = name;
-        } else {
+        } else if method == b"accounts.custom_key.remove" {
             mut at := cp.keys.len();
             for k, n in &cp.keys {
                 if n == name {
@@ -22029,6 +22029,8 @@ impl Daemon {
             if cp.active_key == name {
                 cp.active_key = if cp.keys.len() > 0 { cp.keys[0].bytes().text() } else { "".to_string() };
             }
+        } else {
+            return derr(b"unknown custom key method");
         }
         self.put_custom(&cp)
     }
