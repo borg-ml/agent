@@ -2896,13 +2896,13 @@ fn accounts_positional_from(items: &string[], start: u64) -> string {
     out
 }
 
-fn wait_accounts_usage(mut result: json::Value) -> json::Value {
-    for _ in 100 {
+fn wait_accounts_usage(mut result: json::Value, params: &json::Value) -> json::Value {
+    for _ in 300 {
         if !cli_accounts::usage_pending(&result) {
             return result;
         }
         time::sleep_ms(150).ignore();
-        match accounts_rpc(b"accounts.list", accounts_empty()) {
+        match accounts_rpc(b"usage.fetch", prov_types::json_clone(params)) {
             Some(next) => { result = next; },
             None => { return result; }
         }
@@ -2977,10 +2977,11 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             lane_id := cli_accounts::lane_id_of(&lane);
             params = json::Member[jm("lane", js(&lane_id))];
         }
-        let Some(fetched) = accounts_rpc(b"usage.fetch", json::Value::Object(params)) else {
+        request := json::Value::Object(params);
+        let Some(fetched) = accounts_rpc(b"usage.fetch", prov_types::json_clone(&request)) else {
             return 1;
         };
-        result = wait_accounts_usage(fetched);
+        result = wait_accounts_usage(fetched, &request);
         accounts_print_result(&result, args.json);
         return 0;
     }
