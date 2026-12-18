@@ -3,7 +3,7 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { useBorg, useBorgSelector } from "../context/BorgProvider.tsx";
 import { canPreview, plotUri, type Plot } from "../models/plot.ts";
-import { formatAgo, shortId } from "../models/labels.ts";
+import { formatAgo, shortId, type Tone } from "../models/labels.ts";
 import type { BlockDisplay } from "../models/thread.ts";
 import { mono, radius, space, toneColor, usePalette, type Palette } from "../theme.ts";
 import { Badge, Button, Card } from "./ui.tsx";
@@ -28,6 +28,39 @@ function Collapsible({ title, body, initiallyOpen, p }: { readonly title: string
         </Text>
       ) : null}
     </View>
+  );
+}
+
+function GoalCard({ objective, statusLabel, tone, p }: { readonly objective: string; readonly statusLabel: string; readonly tone: Tone; readonly p: Palette }) {
+  const long = objective.length > 140 || objective.split("\n").length > 4;
+  const [open, setOpen] = useState(false);
+  const expanded = !long || open;
+  const toggle = () => {
+    if (long) setOpen((v) => !v);
+  };
+  const c = toneColor(p, tone);
+  return (
+    <Card tone={tone}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Goal ${statusLabel}, ${long ? (expanded ? "collapse objective" : "expand objective") : "objective"}`}
+        accessibilityState={{ disabled: !long }}
+        disabled={!long}
+        onPress={toggle}
+        style={s.row}
+      >
+        <Text style={[s.title, { color: c, flex: 1 }]}>Goal \u00b7 {statusLabel}</Text>
+        {long ? <Text style={[s.meta, { color: p.textFaint }]}>{expanded ? "\u25be" : "\u25b8"}</Text> : null}
+      </Pressable>
+      <Text selectable numberOfLines={expanded ? undefined : 4} style={[s.body, { color: p.text }]}>
+        {objective}
+      </Text>
+      {long ? (
+        <Pressable accessibilityRole="button" accessibilityLabel={expanded ? "Collapse Goal objective" : "Show full Goal objective"} onPress={toggle}>
+          <Text style={[s.meta, { color: p.accent }]}>{expanded ? "Show less" : "Show full objective"}</Text>
+        </Pressable>
+      ) : null}
+    </Card>
   );
 }
 
@@ -206,6 +239,8 @@ function BlockRendererImpl({ block: b, actions, nowMs }: { readonly block: Block
           <Text selectable style={[s.code, { backgroundColor: p.codeBg, color: p.text }]}>{b.text}</Text>
         </Card>
       );
+    case "goal":
+      return <GoalCard objective={b.objective} statusLabel={b.statusLabel} tone={b.tone} p={p} />;
     case "notice":
       return (
         <Text style={[s.small, { color: toneColor(p, b.tone) }]}>

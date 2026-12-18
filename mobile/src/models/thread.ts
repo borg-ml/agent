@@ -73,6 +73,7 @@ export type BlockDisplay = Base &
     | { readonly type: "health"; readonly stateLabel: string; readonly tone: Tone; readonly rtt: string; readonly viaRelay: boolean; readonly detail?: string }
     | { readonly type: "extension"; readonly extensionId: string; readonly widgetType: string; readonly version: number; readonly contentType: string; readonly size: string; readonly textPreview?: string }
     | { readonly type: "artifact"; readonly label: string; readonly text: string }
+    | { readonly type: "goal"; readonly statusLabel: string; readonly tone: Tone; readonly objective: string }
     | { readonly type: "notice"; readonly levelLabel: string; readonly tone: Tone; readonly text: string; readonly code?: string }
     | { readonly type: "unknown"; readonly label: string }
   );
@@ -210,6 +211,19 @@ export function blockDisplay(e: BlockEntry): BlockDisplay {
       };
     }
     case "systemNotice":
+      if (b.code === "goal") {
+        const sep = b.text.indexOf(": ");
+        let status = "active";
+        let objective = b.text;
+        if (sep >= 0) {
+          const head = b.text.slice(0, sep);
+          objective = b.text.slice(sep + 2);
+          if (head.startsWith("Goal ")) status = head.slice(5).trim() || "active";
+        }
+        const statusLabel = status.charAt(0).toUpperCase() + status.slice(1);
+        const tone: Tone = status === "paused" || status === "blocked" ? "warn" : status === "complete" || status === "cleared" ? "muted" : "ok";
+        return { ...base, type: "goal", statusLabel, tone, objective };
+      }
       switch (b.code) {
         case "cell.v1.python": return { ...base, type: "artifact", label: "Python", text: b.text };
         case "cell.v1.javascript": return { ...base, type: "artifact", label: "JavaScript", text: b.text };

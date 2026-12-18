@@ -54,6 +54,28 @@ describe("RenderBlock view-models", () => {
     expect(d[11]).toMatchObject({ levelLabel: "Warning", tone: "warn", text: "Quota low", code: "Q1" });
   });
 
+  test("maps goal notices to status-labelled goal cards", () => {
+    const cases = [
+      ["Goal active: Keep the session alive", "Active", "ok", "Keep the session alive"],
+      ["Goal paused: Waiting for review", "Paused", "warn", "Waiting for review"],
+      ["Goal blocked: Needs a host", "Blocked", "warn", "Needs a host"],
+      ["Goal complete: Shipped", "Complete", "muted", "Shipped"],
+      ["Goal cleared: Replaced", "Cleared", "muted", "Replaced"],
+      ["Goal active without separator", "Active", "ok", "Goal active without separator"],
+    ] as const;
+    for (let i = 0; i < cases.length; i++) {
+      const [text, statusLabel, tone, objective] = cases[i]!;
+      const [entry] = cachedBlockEntries([
+        {
+          blockId: String(100 + i),
+          seq: String(100 + i),
+          blockCapnp: blockBytes((b) => void b.initSystemNotice().setLevel(P.NoticeLevel.info).setText(text).setCode("goal")),
+        },
+      ]);
+      expect(blockDisplay(entry!)).toMatchObject({ type: "goal", statusLabel, tone, objective });
+    }
+  });
+
   test("unknown variants render a placeholder", () => {
     const d = blockDisplay({ blockId: 9n, seq: 9n, committed: false, block: { kind: "unknown", discriminant: 42 } });
     expect(d).toMatchObject({ type: "unknown", key: "9", streaming: true });
