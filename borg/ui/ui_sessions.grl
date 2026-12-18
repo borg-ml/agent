@@ -269,6 +269,7 @@ impl Browser {
                     self.switch_account(&s.lane, &s.kind, &s.account);
                 }
             },
+            .Strategy(s) => { self.set_account_strategy(&s.lane, &s.strategy); },
             .None => {}
         }
     }
@@ -328,6 +329,12 @@ impl Browser {
         if !self.begin_account_switch() { return; }
         payload := f"{{\"provider_id\":\"{provider_id}\",\"name\":\"{account}\"}}";
         self.account_call("accounts.custom_key.switch", &payload);
+    }
+
+    fn set_account_strategy(&mut self, lane: &str, strategy: &str) {
+        if !self.begin_account_switch() { return; }
+        payload := f"{{\"lane\":\"{lane}\",\"strategy\":\"{strategy}\"}}";
+        self.account_call("accounts.strategy", &payload);
     }
 
     fn account_call(&mut self, method: &str, payload: &str) -> bool {
@@ -415,6 +422,11 @@ impl Browser {
         if method == "accounts.switch" || method == "accounts.custom_key.switch" {
             if who.len() > 0 { self.accounts.switched(&who); }
             self.reset_status();
+        } else if method == "accounts.strategy" {
+            if self.accounts.lane < self.accounts.lanes.len() {
+                strategy := self.accounts.lanes[self.accounts.lane].strategy.to_string();
+                self.accounts.strategy_changed(&strategy);
+            }
         }
         if self.accounts.open && self.accounts.usage_pending {
             self.account_due = net_tunnel::now_ms() + 250;

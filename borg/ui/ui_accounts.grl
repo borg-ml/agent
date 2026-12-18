@@ -21,11 +21,17 @@ pub struct SwitchLogin {
     pub provider_id: string = ""
 }
 
+pub struct StrategyChange {
+    pub lane: string,
+    pub strategy: string
+}
+
 pub enum Request {
     None,
     Close,
     Refresh,
-    Switch(SwitchLogin)
+    Switch(SwitchLogin),
+    Strategy(StrategyChange)
 }
 
 pub struct Account {
@@ -481,6 +487,11 @@ impl Accounts {
         self.notice = f"Selected {account} for new turns.";
     }
 
+    pub fn strategy_changed(&mut self, strategy: &str) {
+        self.error = "".to_string();
+        self.notice = f"New turns switch with {strategy_label(strategy).to_lower()}.";
+    }
+
     fn shift_lane(&mut self, step: i64) {
         if self.lanes.len() < 2 { return; }
         mut next := self.lane.i64() + step;
@@ -558,6 +569,17 @@ impl Accounts {
             self.error = "".to_string();
             self.notice = "Refreshing usage…".to_string();
             return .Refresh;
+        }
+        if code == 22 {
+            if repeat != 0 || self.lanes.len() == 0 { return .None; }
+            lane := &self.lanes[self.lane];
+            if lane.custom || lane.strategy.len() == 0 { return .None; }
+            mut next := "manual".to_string();
+            if lane.strategy == "manual" { next = "headroom".to_string(); }
+            else if lane.strategy == "headroom" { next = "drain".to_string(); }
+            self.error = "".to_string();
+            self.notice = "Updating switching policy…".to_string();
+            return .Strategy(StrategyChange { lane: lane.id.to_string(), strategy: next });
         }
         if self.lanes.len() == 0 || self.count() == 0 { return .None; }
         if code == 80 { self.shift_lane(-1); return .None; }
@@ -744,9 +766,18 @@ impl Accounts {
             w.label(24, height - 64, width - 48, &detail, MUTED, 13.5, 400.0);
             if w.accessible { w.describe(.Status, "Selected login detail", &detail, false, 24, height - 86, width - 48, 26); }
         }
-        hint := if width >= 620 { "↑ ↓  Select    ← →  Provider    Enter  Switch login    R  Refresh usage    Esc  Close" }
-            else if width >= 440 { "↑↓ Select   ←→ Provider   Enter Switch   R Refresh   Esc Close" }
-            else { "↑↓   ←→   Enter   R   Esc" };
+        mut can_strategy := false;
+        if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && self.lanes[self.lane].strategy.len() > 0 { can_strategy = true; }
+        mut hint := "";
+        if can_strategy {
+            if width >= 620 { hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login    S  Strategy    R  Refresh usage    Esc  Close"; }
+            else if width >= 440 { hint = "↑↓ Select   ←→ Provider   Enter Switch   S Strategy   R Refresh   Esc Close"; }
+            else { hint = "↑↓   ←→   Enter   S   R   Esc"; }
+        } else {
+            if width >= 620 { hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login    R  Refresh usage    Esc  Close"; }
+            else if width >= 440 { hint = "↑↓ Select   ←→ Provider   Enter Switch   R Refresh   Esc Close"; }
+            else { hint = "↑↓   ←→   Enter   R   Esc"; }
+        }
         w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
         if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
     }

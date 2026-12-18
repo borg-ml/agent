@@ -170,6 +170,27 @@ export function accountState(a: AccountRow): { readonly label: string; readonly 
   return { label: a.kind === "api_key" ? "Saved API key" : "Saved sub", tone: "muted" };
 }
 
+export function strategyLabel(strategy: string): string {
+  if (strategy === "manual") return "Manual switching";
+  if (strategy === "headroom") return "Most headroom";
+  if (strategy === "drain") return "Soonest reset";
+  return "";
+}
+
+export function nextStrategy(strategy: string): "manual" | "headroom" | "drain" | undefined {
+  if (strategy === "manual") return "headroom";
+  if (strategy === "headroom") return "drain";
+  if (strategy === "drain") return "manual";
+  return undefined;
+}
+
+export function strategyCall(lane: AccountLane): { readonly method: "accounts.strategy"; readonly params: { readonly lane: string; readonly strategy: string } } | undefined {
+  if (lane.custom || !lane.id) return undefined;
+  const strategy = nextStrategy(lane.strategy);
+  if (!strategy) return undefined;
+  return { method: "accounts.strategy", params: { lane: lane.id, strategy } };
+}
+
 /** Why selecting this login is refused, or undefined when it may be selected. */
 export function switchBlocker(lane: AccountLane, account: AccountRow): string | undefined {
   if (account.active) return "Already active for new turns.";

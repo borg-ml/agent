@@ -39,7 +39,9 @@ returns without sending anything. Each built-in row shows its own quota
 (`Rolling 20%` means 20% remaining; `· Stale` or `Error` marks a failed refresh).
 Highlighting a row (or clicking it once) only selects it for inspection;
 Enter, or clicking the highlighted row again, changes the login for new
-turns. Running turns stay on their original login and custom endpoint. An environment
+turns. Press S to cycle the provider’s automatic switching policy (Manual,
+Most headroom or Soonest reset); it applies to new turns and never changes
+billing or the running login. Running turns stay on their original login and custom endpoint. An environment
 API-key login appears as `$NAME`, and a pinned Claude/ChatGPT authority outside
 saved accounts appears as `$BORG_CLAUDE_CONFIG_DIR` or
 `$BORG_OPENAI_AUTH_FILE`. They can be selected to change billing kind (for

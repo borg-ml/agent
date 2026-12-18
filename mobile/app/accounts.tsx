@@ -9,7 +9,10 @@ import {
   accountState,
   accountSummary,
   defaultLaneId,
+  nextStrategy,
   parseAccountsModel,
+  strategyCall,
+  strategyLabel,
   switchBlocker,
   switchCall,
   type AccountLane,
@@ -25,13 +28,6 @@ function billingLabel(billing: string): string {
   if (billing === "subscription") return "Subscription billing";
   if (billing === "none") return "Not active";
   return `${billing} billing`;
-}
-
-function strategyLabel(strategy: string): string {
-  if (strategy === "manual") return "Manual switching";
-  if (strategy === "headroom") return "Most headroom";
-  if (strategy === "drain") return "Soonest reset";
-  return "";
 }
 
 function AccountRowView({ lane, account, p, disabled, onPress }: { readonly lane: AccountLane; readonly account: AccountRow; readonly p: Palette; readonly disabled: boolean; readonly onPress: () => void }) {
@@ -152,6 +148,32 @@ export default function Accounts() {
     [client, busy],
   );
 
+  const changeStrategy = useCallback(
+    async (lane: AccountLane) => {
+      if (!client || busy) return;
+      const call = strategyCall(lane);
+      if (!call) return;
+      const mine = ++requestSeq.current;
+      const nextLabel = strategyLabel(call.params.strategy);
+      setBusy(true);
+      setError(undefined);
+      setNotice(`Switching ${lane.label} to ${nextLabel.toLowerCase()}…`);
+      try {
+        const reply = await client.callControl(call.method, call.params);
+        if (mine !== requestSeq.current) return;
+        if (!reply.ok) throw new Error(reply.error || "The host refused the switching policy");
+        const next = parseAccountsModel(reply.result);
+        setModel(next);
+        setNotice(`${lane.label} now uses ${nextLabel.toLowerCase()}.`);
+      } catch (e) {
+        if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (mine === requestSeq.current) setBusy(false);
+      }
+    },
+    [client, busy],
+  );
+
   if (status === "unavailable") {
     return (
       <View style={[s.center, { backgroundColor: p.bg }]}>
@@ -214,6 +236,17 @@ export default function Accounts() {
               <Text style={[s.laneMeta, { color: p.textDim }]}>
                 {[billingLabel(lane.billing), strategyLabel(lane.strategy), `${lane.accounts.length} login${lane.accounts.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}
               </Text>
+              {strategyCall(lane) ? (
+                <View style={s.actions}>
+                  <Button
+                    compact
+                    tone="plain"
+                    label={busy ? "Working…" : `Switch to ${strategyLabel(nextStrategy(lane.strategy) ?? "")}`}
+                    disabled={!client || busy}
+                    onPress={() => void changeStrategy(lane)}
+                  />
+                </View>
+              ) : null}
               {lane.accounts.length === 0 ? (
                 <Card>
                   <Text style={{ color: p.textDim }}>

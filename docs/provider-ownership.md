@@ -149,11 +149,14 @@ their starting login, key and custom endpoint.
   <account>` reads another named login's limits without switching selection.
 - **Native desktop (`borg ui`):** **Accounts and usage** from the Ctrl+Shift+P
   action palette lists built-in and custom-provider logins, quota and refresh
-  state without leaving the chat.
+  state without leaving the chat. Enter switches the highlighted login and S
+  cycles the provider's Manual / Most headroom / Soonest reset switching policy
+  through `accounts.switch` / `accounts.custom_key.switch` / `accounts.strategy`.
 - **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
-  same `accounts.list` / `usage.fetch` daemon state and switches through
-  `accounts.switch` / `accounts.custom_key.switch`. The screen is available in
-  the native Expo development build, not Expo Go or a browser fallback.
+  same `accounts.list` / `usage.fetch` daemon state, switches through
+  `accounts.switch` / `accounts.custom_key.switch`, and offers the same
+  switching-policy cycle through `accounts.strategy`. The screen is available
+  in the native Expo development build, not Expo Go or a browser fallback.
 - **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI
   `/login`, CLI/remote clients and native UIs share one credential store and
   selection. A host or workflow without a native account screen uses the TUI

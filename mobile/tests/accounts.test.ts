@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, defaultLaneId, parseAccountsModel, switchBlocker, switchCall } from "../src/models/accounts.ts";
+import { accountState, accountSummary, defaultLaneId, nextStrategy, parseAccountsModel, strategyCall, strategyLabel, switchBlocker, switchCall } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -48,6 +48,17 @@ describe("accounts model", () => {
     const env = m.lanes[0]!.accounts[1]!;
     expect(accountState(env)).toEqual({ label: "Env login", tone: "muted" });
     expect(accountSummary(m.lanes[0]!.accounts[2]!)).toBe("API key · pay per use");
+  });
+
+  test("cycles automatic switching strategy and skips custom providers", () => {
+    expect(nextStrategy("manual")).toBe("headroom");
+    expect(nextStrategy("headroom")).toBe("drain");
+    expect(nextStrategy("drain")).toBe("manual");
+    expect(nextStrategy("")).toBeUndefined();
+    expect(strategyLabel("drain")).toBe("Soonest reset");
+    const m = parseAccountsModel(doc);
+    expect(strategyCall(m.lanes[0]!)).toEqual({ method: "accounts.strategy", params: { lane: "claude", strategy: "headroom" } });
+    expect(strategyCall(m.lanes[2]!)).toBeUndefined();
   });
 
   test("blocks saved keys pinched by an environment login but allows selecting the environment login", () => {
