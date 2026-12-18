@@ -8,6 +8,8 @@ Git comparison.
 
 - Idle native headers and session status now name the selected OpenCode Go, coding-plan, API-key lane and custom-provider login, not just Claude and ChatGPT.
 
+- Removing the active coding plan's last key now hands `active_subscription` to another connected plan or clears it; removing a sole saved key also clears a stale selection.
+
 - The custom-provider editor no longer offers environment-variable, headers, cache, request-body or variant fields that Borg did not save, and the example config uses the supported `[custom_providers.<id>]` schema.
 
 - Renaming a custom provider keeps its named keys and removes the old entry; clearing its authentication removes saved keys. Duplicate provider ids are refused.

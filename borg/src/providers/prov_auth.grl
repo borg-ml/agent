@@ -2387,26 +2387,40 @@ impl AuthManager {
             removes.push(f"{registry}_account_{name.text()}");
             removes.push(f"{registry}_account_used_{name.text()}");
             mut sets := prov_types::Header[];
-            if accounts[removed].active {
-                if accounts.len() == 1 {
-                    removes.push(f"{registry}_account");
-                    // Without another saved key, an explicit API-key billing mode has nothing
-                    // left to route. Return to the connected subscription instead of stranding
-                    // the lane on "not configured". An environment key still bills that kind.
-                    if (kind == .ApiKey) && (self.key_env_override(registry.bytes()).len() == 0) {
+            if accounts[removed].active && (accounts.len() > 1) {
+                mut next := 0;
+                if removed == 0 {
+                    next = 1;
+                }
+                sets.push(kv(&f"{registry}_account", &accounts[next].name));
+            }
+            if accounts.len() == 1 {
+                removes.push(f"{registry}_account");
+                if self.key_env_override(registry.bytes()).len() == 0 {
+                    if kind == .ApiKey {
+                        // Without another saved key, an explicit API-key billing mode has nothing
+                        // left to route. Return to the connected subscription instead of stranding
+                        // the lane on "not configured".
                         mode_key := if lane == .Claude { "claude_auth_mode" }
                             else if lane == .Codex { "openai_auth_mode" }
                             else { "" };
                         if (mode_key.len() > 0) && (self.store.get(mode_key.bytes()) == "api-key") {
                             removes.push(mode_key.text());
                         }
+                    } else if plan_lane(lane) && (self.store.get("active_subscription") == lane_id(lane)) {
+                        // A removed plan cannot stay the active coding plan while others are connected.
+                        mut next_plan := "".to_string();
+                        for candidate in Lane[.Glm, .Kimi, .Qwen] {
+                            if (candidate != lane) && (next_plan.len() == 0) && (self.key_accounts(candidate, .Subscription).len() > 0) {
+                                next_plan = lane_id(candidate).to_string();
+                            }
+                        }
+                        if next_plan.len() > 0 {
+                            sets.push(kv("active_subscription", next_plan.bytes()));
+                        } else {
+                            removes.push("active_subscription".to_string());
+                        }
                     }
-                } else {
-                    mut next := 0;
-                    if removed == 0 {
-                        next = 1;
-                    }
-                    sets.push(kv(&f"{registry}_account", &accounts[next].name));
                 }
             }
             return self.write_store(&sets, &removes);

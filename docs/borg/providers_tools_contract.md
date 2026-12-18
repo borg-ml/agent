@@ -83,8 +83,11 @@ an older turn's 429 cannot mark a newly selected key spent or retry on another k
 
 Removing the last saved API key on a lane with explicit API-key billing clears `claude_auth_mode` / `openai_auth_mode`
 (back to discovery of the connected subscription), unless an environment key of that registry currently overrides
-saved keys and keeps that billing kind selected. Selecting a different saved key while several remain keeps the
-mode and moves the selection to the next key.
+saved keys and keeps that billing kind selected. Removing the last saved key on the active coding plan moves
+`active_subscription` to another connected plan (`glm` / `kimi` / `qwen`) or clears it, unless an environment key of
+that plan remains. Removing the only saved key of either kind always clears its stored selection even if that
+selection had become stale. Selecting a different saved key while several remain keeps the mode and moves the
+selection to the next key.
 
 ### 0.2 Subscription authorities and multi-account
 

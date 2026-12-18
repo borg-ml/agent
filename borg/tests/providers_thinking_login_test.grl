@@ -666,6 +666,30 @@ fn lanes_suite(t: &mut Suite) {
             && (env_last.resolve(.Claude, now_ms).expect("resolve env key").expose_secret() == "sk-ant-env"),
         "keys: removing the last saved key does not strand billing on a selected environment key"
     );
+    plans_home := scratch_home("plan_removal");
+    mut plans := prov_auth::AuthManager::load(env_for(&plans_home)).expect("load succeeds");
+    plans.add_key_account(.Glm, .Subscription, "first", "sk-glm-first").expect("add glm plan key succeeds");
+    plans.add_key_account(.Kimi, .Subscription, "second", "sk-kimi-second").expect("add kimi plan key succeeds");
+    t.eq(&plans.store_value("active_subscription"), "kimi", "plans: adding a plan key activates its plan");
+    plans.remove_account(.Kimi, .Subscription, "second", now_ms).expect("remove active kimi plan succeeds");
+    t.check(
+        (plans.store_value("active_subscription") == "glm")
+            && (plans.billing_of(.Glm, now_ms) == "subscription")
+            && (plans.billing_of(.Kimi, now_ms) == "none"),
+        "plans: removing the active plan's last key activates another connected plan"
+    );
+    plans.remove_account(.Glm, .Subscription, "first", now_ms).expect("remove last glm plan succeeds");
+    t.check(
+        (plans.store_value("active_subscription") == "") && (plans.billing_of(.Glm, now_ms) == "none"),
+        "plans: removing the last connected plan key clears active subscription"
+    );
+    plans.add_key_account(.OpenRouter, .ApiKey, "solo", "sk-or-solo").expect("add openrouter key succeeds");
+    plans.update_store("openrouter_account", "ghost").expect("set a stale selection succeeds");
+    plans.remove_account(.OpenRouter, .ApiKey, "solo", now_ms).expect("remove the sole key succeeds");
+    t.check(
+        (plans.store_value("openrouter_account") == "") && (plans.lane_key(b"openrouter").0 == ""),
+        "keys: removing the only saved key clears even a stale selection"
+    );
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");
