@@ -512,6 +512,37 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
         }
         check(t, cafter == 1, f"keyed turn: a replaced custom key is never silently used ({cafter} requests)");
     }
+    // Mistral Vibe publishes no quota: automatic strategies rotate by last-use stamp.
+    writer.set_account_strategy(.MistralVibe, .SoonestReset).expect("mistral automatic strategy succeeds");
+    writer.add_key_account(.MistralVibe, .Subscription, b"old", b"sk-vibe-old").expect("add vibe old key succeeds");
+    writer.add_key_account(.MistralVibe, .Subscription, b"new", b"sk-vibe-new").expect("add vibe new key succeeds");
+    writer.switch_account(.MistralVibe, .Subscription, b"old", prov_auth::now_ms()).expect("select vibe old succeeds");
+    writer.update_store("mistral_vibe_account_used_old", "200").expect("stamp vibe old succeeds");
+    writer.update_store("mistral_vibe_account_used_new", "100").expect("stamp vibe new succeeds");
+    mv_raw := rt_daemon::new_uuid();
+    mv_si := d.create_session(&mv_raw, f"{root}/ws".bytes(), b"vibe-turn", b"mistral-vibe", b"mistral-vibe/mistral-large-4-0").expect("mistral session succeeds");
+    mut mvbase := seen(mock).len();
+    d.submit_prompt(mv_si, b"VIBE_ROTATE_ONE", false);
+    check(t, spin_idle(&mut d, mv_si, 8000), "keyed turn: mistral first rotated turn completes");
+    mut mv_auths := string[];
+    for i in mvbase..seen(mock).len() {
+        e := &seen(mock)[i];
+        if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"VIBE_ROTATE_ONE") {
+            mv_auths.push(text_at(e, b"auth"));
+        }
+    }
+    check(t, (mv_auths.len() == 1) && (mv_auths[0] == "Bearer sk-vibe-new"), "keyed turn: no-quota Mistral Vibe rotates to the longest-waiting login");
+    mvbase = seen(mock).len();
+    d.submit_prompt(mv_si, b"VIBE_ROTATE_TWO", false);
+    check(t, spin_idle(&mut d, mv_si, 8000), "keyed turn: mistral second rotated turn completes");
+    mv_auths = string[];
+    for i in mvbase..seen(mock).len() {
+        e := &seen(mock)[i];
+        if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"VIBE_ROTATE_TWO") {
+            mv_auths.push(text_at(e, b"auth"));
+        }
+    }
+    check(t, (mv_auths.len() == 1) && (mv_auths[0] == "Bearer sk-vibe-old"), "keyed turn: Mistral Vibe rotates back to the other login on the next turn");
     d.shutdown();
     rm_rf(root.bytes());
 }

@@ -10677,7 +10677,7 @@ impl Daemon {
             return;
         }
         strategy := auth.account_strategy(lane);
-        quota := (lane != .Glm) && (lane != .Kimi) && (lane != .Qwen);
+        quota := (lane != .Glm) && (lane != .Kimi) && (lane != .Qwen) && (lane != .MistralVibe);
         views := self.login_views(&auth, lane, now);
         target := choose_login(&views, strategy, quota) ?? return;
         if !self.activate_login(&mut auth, lane, target.bytes(), now) {

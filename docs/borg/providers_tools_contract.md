@@ -65,6 +65,9 @@ Every keyed add, replace, remove and switch validates the requested login name a
 (`strategy`, `used_` and path-unsafe names refused); switching also accepts the exact `$NAME` environment login
 while that override is active and refuses an absent or made-up one without touching the credential store.
 
+No-quota lanes (GLM, Kimi, Qwen and Mistral Vibe) rotate under automatic strategies by the least recently
+selected login; a turn never waits for a quota probe to choose.
+
 A running turn is bound to its starting login across tool results, retries and compaction: Claude, ChatGPT and
 OpenCode Go bind the authority/key identity from §0.2, and keyed chat lanes (GLM, Kimi, Qwen, OpenRouter, Vercel,
 Mistral Vibe) plus custom providers bind their scope (`<registry>` or `custom:<id>`), account name and key digest.
