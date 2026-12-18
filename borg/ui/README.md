@@ -9,7 +9,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=09b957e3bfdc67d23b1d451d568287debb502f61 \
+git clone --revision=161f2bbeac4f68ed96cb80e1289006b54735a41c \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -163,12 +163,14 @@ This uses one additional texture while open. Only explicitly published
 screenshots appear here; private computer-use observations stay private.
 
 On Linux x86-64 with GLib 2.74+, set `BORG_UI_ACCESSKIT` to the absolute
-path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/9902b74/access).
+path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/161f2bb/access).
 This loads native code. With desktop accessibility enabled it exposes session
 names and paths, visible conversation and review lines, controls, draft values
 and keyboard focus to local assistive technology via AT-SPI. The bridge is
-read-only; use the keyboard for commands. It does not expose text ranges or
-provide remote clicks, decisions or edits. Without it the UI works as before.
+read-only; use the keyboard for commands. The chat and code editors also
+report text, caret and selection ranges when cluster boundaries fit the
+adapter. No remote clicks, decisions or edits. Without the library the UI
+works as before.
 
 Set `BORG_UI_FONT` to a trusted outline font file to override Adwaita Sans
 or DejaVu Sans. On Linux, `BORG_UI_FONTCONFIG=1` enables `/usr/bin/fc-match`

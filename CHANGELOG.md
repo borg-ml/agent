@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Report desktop message and code editor caret and selection ranges to local assistive tools when AT-SPI is enabled.
+
 - Keep embedded terminal columns evenly spaced at fractional display scales with quarter-pixel text masks.
 
 - Cache complete terminal character clusters separately from chat labels, avoiding repeated uploads on dense multilingual screens.

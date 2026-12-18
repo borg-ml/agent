@@ -176,7 +176,7 @@ impl Composer {
         self.top = height - 49 - count.i64() * 22;
         if w.accessible {
             name := if code { "Code" } else { "Message" };
-            w.describe(.Editor, name, display.to_str() ?? "", focused, x, self.top, width-80, count.i64()*22);
+            w.describe_editor(name, display, &self.lines, if marked { caret } else { a }, caret, focused, x, self.top, width-80, count.i64()*22);
         }
         w.fill(rect(x - 10, self.top - 8, width + 20, count.i64() * 22 + 16), 0x1d252e);
         if code {

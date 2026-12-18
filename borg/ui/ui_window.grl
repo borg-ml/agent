@@ -658,6 +658,24 @@ impl Window {
         }
     }
 
+    pub fn describe_editor(&mut self, name: &str, display: &[u8], lines: &ui_type::Line[], anchor: u64,
+        caret: u64, focused: bool, x: i64, y: i64, width: i64, height: i64) {
+        if !self.accessible { return; }
+        if let Some(b) = &mut self.access {
+            mut runs := ui_access::TextRun[];
+            for i in lines.len() {
+                l := &lines[i];
+                mut lengths := u8[];
+                for c in &l.clusters { lengths.push((c.end - c.start).min(255).u8()); }
+                if i + 1 < lines.len() && lines[i+1].start > l.end { lengths.push((lines[i+1].start - l.end).u8()); }
+                runs.push(ui_access::TextRun { lengths });
+            }
+            s := self.scale;
+            b.editor(name, display.to_str() ?? "", focused, x.f64()*s, y.f64()*s,
+                width.f64()*s, height.f64()*s, &runs, anchor, caret);
+        }
+    }
+
     pub fn describe(&mut self, role: ui_access::Role, name: &str, value: &str, focused: bool, x: i64, y: i64, width: i64, height: i64) {
         if !self.accessible { return; }
         if let Some(b) = &mut self.access {
