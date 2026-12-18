@@ -3101,10 +3101,27 @@ fn usage_and_resets(st: &mut Stats) {
     vibe := &app.model.settings.values.lanes[tui_settings::LANE_MISTRAL_VIBE];
     check(st, "Mistral Vibe's plan is reported, not \"no quota\"", tui_settings::capacity(&vibe.accounts[0]) == "Pro plan · Mistral Vibe does not publish quota windows");
 
+    app.run_slash("/usage glm second");
+    check(st, "/usage names a coding-plan login", (param(&app, "usage.fetch", "lane") == "glm") && (param(&app, "usage.fetch", "account") == "second"));
+    answer(&mut app, "usage.fetch", USAGE_FETCH_REPLY);
+    app.run_slash("/usage opencode red");
+    check(st, "/usage names an OpenCode Go login", (param(&app, "usage.fetch", "lane") == "opencode") && (param(&app, "usage.fetch", "account") == "red"));
+    answer(&mut app, "usage.fetch", USAGE_FETCH_REPLY);
+    app.run_slash("/usage mistral-vibe work");
+    check(st, "/usage names a Mistral Vibe login", (param(&app, "usage.fetch", "lane") == "mistral-vibe") && (param(&app, "usage.fetch", "account") == "work"));
+    answer(&mut app, "usage.fetch", USAGE_FETCH_REPLY);
+    app.run_slash("/usage codex Work Team");
+    check(st, "/usage keeps spaces in a named ChatGPT login", (param(&app, "usage.fetch", "lane") == "openai") && (param(&app, "usage.fetch", "account") == "Work Team"));
+    answer(&mut app, "usage.fetch", USAGE_FETCH_REPLY);
+    usage_calls := count_calls(&app, "usage.fetch");
+    app.run_slash("/usage gemini extra");
+    check(st, "a lane without named quota logins refuses an account", (count_calls(&app, "usage.fetch") == usage_calls) && (app.model.notice == "Gemini has no named quota logins; pass only /usage gemini."));
+
     app.run_slash("/usage nonsense");
     check(st, "an unknown provider is named", app.model.notice == "Unknown provider \"nonsense\". Try /usage codex, /usage claude or /usage gemini.");
+    reset_fetches := count_calls(&app, "usage.fetch");
     app.run_slash("/usage reset agy");
-    check(st, "Gemini has no banked resets", (count_calls(&app, "usage.fetch") == 1) && app.model.notice.starts_with("Google Gemini / Antigravity does not offer redeemable banked resets"));
+    check(st, "Gemini has no banked resets", (count_calls(&app, "usage.fetch") == reset_fetches) && app.model.notice.starts_with("Google Gemini / Antigravity does not offer redeemable banked resets"));
     app.run_slash("/usage reset confirm");
     check(st, "confirm needs a prepared reset", (count_calls(&app, "usage.redeem_reset") == 0) && (app.model.notice == "Run /usage reset first to inspect available banked resets."));
     app.run_slash("/usage reset claude work");

@@ -68,7 +68,9 @@ For a shortcut, use `borg --peer <32-hex-host-id> resume <session-uuid>` (see `b
 
 Click the billing label in the terminal or enter `/login codex` or `/login claude`.
 The filled dot marks the selection for new turns. To check a different login
-without selecting it, include its full name: `/usage codex Work Team`.
+without selecting it, include its provider and login name: `/usage codex Work
+Team`, `/usage glm second` or `/usage mistral-vibe work`. Lanes without named
+logins take only the provider (`/usage gemini`).
 The picker compares saved subscriptions in the background. Failed reads show
 an error, and stale limits are not used to pick a better login.
 

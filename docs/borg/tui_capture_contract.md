@@ -433,7 +433,7 @@ Fixed bindings:
 | `/pair` | pair a phone or another machine | pairing QR |
 | `/dictation` | start or stop local dictation | |
 | `/doctor` | diagnose providers, daemon and terminal | points to `borg doctor` |
-| `/usage [codex\|claude\|gemini]` | view account limits and session usage | `/usage reset …` also accepted |
+| `/usage [provider [login]]` | view account limits and session usage; named logins work on Claude, ChatGPT, OpenCode Go, GLM/Kimi/Qwen and Mistral Vibe without switching selection | `/usage reset …` also accepted |
 | `/login [PROVIDER\|cancel]` | switch subscription / API key billing | opens provider settings |
 | `/connect [PROVIDER]` | manage provider connections | opens provider settings; with PROVIDER starts sign-in |
 | `/queue TEXT` | send after the current turn finishes | |

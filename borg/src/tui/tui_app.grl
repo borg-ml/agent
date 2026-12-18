@@ -7738,14 +7738,11 @@ impl AppController {
             }
         } else {
             mut lane := lane_index(words);
+            mut account := u8[];
             if lane == tui_settings::NONE {
                 end := words.find(" ") ?? words.len();
                 lane = lane_index(words[..end]);
-                if (lane == tui_settings::LANE_CLAUDE) || (lane == tui_settings::LANE_CODEX) {
-                    params.push(jm("account", js(words[end..].trim())));
-                } else {
-                    lane = tui_settings::NONE;
-                }
+                account = words[end..].trim().copy();
             }
             if lane == tui_settings::NONE {
                 mut msg := "Unknown provider \"".bytes().copy();
@@ -7753,6 +7750,25 @@ impl AppController {
                 msg.append("\". Try /usage codex, /usage claude or /usage gemini.");
                 self.notice(&msg, true);
                 return;
+            }
+            if account.len() != 0 {
+                named := (lane == tui_settings::LANE_CLAUDE) || (lane == tui_settings::LANE_CODEX)
+                    || (lane == tui_settings::LANE_OPENCODE) || (lane == tui_settings::LANE_GLM)
+                    || (lane == tui_settings::LANE_KIMI) || (lane == tui_settings::LANE_QWEN)
+                    || (lane == tui_settings::LANE_MISTRAL_VIBE);
+                if !named {
+                    mut msg := tui_settings::lane_label(lane).bytes().copy();
+                    msg.append(" has no named quota logins; pass only /usage ");
+                    if lane == tui_settings::LANE_GEMINI {
+                        msg.append("gemini");
+                    } else {
+                        msg.append(tui_settings::lane_id(lane).bytes());
+                    }
+                    msg.append(".");
+                    self.notice(&msg, true);
+                    return;
+                }
+                params.push(jm("account", js(&account)));
             }
             params.push(jm("lane", js(tui_settings::lane_id(lane).bytes())));
         }

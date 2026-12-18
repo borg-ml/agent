@@ -145,7 +145,8 @@ their starting login, key and custom endpoint.
   local daemon's account RPCs; `--json` prints the daemon result.
 - **Terminal:** `/login` opens **Settings › Providers**; each provider page adds,
   switches, replaces and removes named keys or subscription logins, and shows
-  per-login quota. `/usage` reports the selected or named login.
+  per-login quota. `/usage` reports the selected login, and `/usage <provider>
+  <account>` reads another named login's limits without switching selection.
 - **Native desktop (`borg ui`):** **Accounts and usage** from the Ctrl+Shift+P
   action palette lists built-in and custom-provider logins, quota and refresh
   state without leaving the chat.
