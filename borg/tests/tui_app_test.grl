@@ -1734,7 +1734,7 @@ fn og_commands(st: &mut Stats) {
     check(st, "/connect PROVIDER starts its sign-in", (param(&c, "login.start", "lane") == "openai") && c.model.settings.values.sign_in.active);
     mut k := connected_app(100, 40);
     k.run_slash("/connect openrouter");
-    check(st, "/connect on a key lane opens its page instead", (tag(&k) == 9) && (count_calls(&k, "login.start") == 0));
+    check(st, "/connect on a key lane starts the key prompt", (tag(&k) == 9) && (count_calls(&k, "login.start") == 0) && k.model.settings.open_lane() == tui_settings::LANE_OPENROUTER && k.model.settings.is_editing() && (k.model.notice == "Paste the key for this login and press Enter."));
 }
 
 fn has_cmd(app: &tui_app::AppController, kind: borg_proto::Kind) -> bool {

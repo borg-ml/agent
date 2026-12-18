@@ -7953,6 +7953,12 @@ impl AppController {
                 }
             } else if connect && tui_settings::lane_signs_in(lane) {
                 self.start_login(lane, "");
+            } else if connect {
+                if self.model.settings.start_named_key_entry(lane, "") {
+                    self.notice("Paste the key for this login and press Enter.", false);
+                } else {
+                    self.model.settings.show_lane(lane);
+                }
             } else {
                 self.model.settings.show_lane(lane);
             }
