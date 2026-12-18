@@ -7941,18 +7941,25 @@ impl AppController {
             self.rpc("login.cancel", json::Member[]);
             return;
         }
-        mut provider := arg;
+        mut provider := arg.trim();
         mut account := u8[];
         mut want_api_key := false;
-        if let Some(at) = provider.find(" --account ") {
-            account = provider[at + 11..provider.len()].trim().copy();
-            provider = provider[0..at];
+        if let Some(sp) = provider.find(" ") {
+            mut rest := provider[sp..].trim();
+            provider = provider[0..sp];
+            if rest.starts_with("--api-key") && ((rest.len() == 9) || (rest[9] == b' ')) {
+                want_api_key = true;
+                rest = rest[9..].trim();
+            }
+            if rest.starts_with("--account ") || rest.starts_with("--account=") {
+                mut val := rest[10..].trim();
+                if let Some(at) = val.find(" --api-key") {
+                    want_api_key = true;
+                    val = val[0..at].trim();
+                }
+                account = val.copy();
+            }
         }
-        if let Some(at) = provider.find(" --api-key") {
-            want_api_key = true;
-            provider = provider[0..at];
-        }
-        provider = provider.trim();
         self.open_settings(true);
         if provider.len() != 0 {
             lane := lane_index(provider);

@@ -1962,6 +1962,10 @@ fn sign_in_flow(st: &mut Stats) {
     check(st, "/login --api-key starts the API-key prompt on a subscription lane", api.model.settings.open_lane() == tui_settings::LANE_CLAUDE && api.model.settings.is_editing() && (api.model.notice == "Paste the key for this login and press Enter."));
     type_str(&mut api, "sk-ant-work\r");
     check(st, "/login --api-key saves the typed key as an API key", param(&api, "accounts.add_key", "lane") == "claude" && param(&api, "accounts.add_key", "kind") == "api_key" && param(&api, "accounts.add_key", "account") == "work" && param(&api, "accounts.add_key", "api_key") == "sk-ant-work");
+    mut reversed := connected_app(100, 50);
+    reversed.run_slash("/login claude --account Team Work --api-key");
+    type_str(&mut reversed, "sk-ant-team\r");
+    check(st, "/login accepts --account before --api-key with spaces", param(&reversed, "accounts.add_key", "account") == "Team Work" && param(&reversed, "accounts.add_key", "api_key") == "sk-ant-team");
 }
 
 fn dictation(st: &mut Stats) {
