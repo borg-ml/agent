@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Inspect published screenshots and plots in desktop chat with a fitted or pixel view, arrow-key panning and Back to the transcript.
+
 - Desktop code review requires a new, focused F5 after the final page is presented. Losing focus returns to editing.
 
 - Repaint chat and code editors without allocating fresh strings for every visible draft line.

@@ -115,6 +115,7 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     }
     i := app.transcript.locate(block);
     if i >= app.transcript.len() || app.transcript.view(i).block_id != block { return false; }
+    if app.transcript.view(i).image_rows > 1 { app.inspect_image(i); return false; }
     if app.transcript.view(i).language == "html" {
         app.error = viewer.open(app.transcript.view(i).text.bytes()).to_string();
         return false;
@@ -182,7 +183,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if terminal.pump() { app.dirty = true; }
         batching := burst != 0 && burst < 64 && ui_window::queued_typing();
         if !batching { burst = 0; }
-        if app.dirty && terminal.visible {
+        if app.dirty && app.images.preview != 0 {
+            app.images.paint(w, &app.transcript);
+            app.dirty = app.images.preview == 0;
+        } else if app.dirty && terminal.visible {
             terminal.paint(w);
             app.dirty = false;
         } else if app.dirty && !batching {
@@ -269,6 +273,18 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if w.dialog_event(&e) { continue; }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 || e.kind == 0x403 || e.kind == 0x703 {
             reader.touching = false;
+        }
+        if app.images.preview != 0 {
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                if e.y < 50.0 && e.x.i64() >= w.width-80 { app.images.reset(); }
+                else if e.y >= 64.0 { app.images.key(44); }
+                app.dirty = true;
+            }
+            if e.kind == 0x300 && (e.repeat == 0 || (e.code >= 79 && e.code <= 82)) {
+                app.images.key(e.code);
+                app.dirty = true;
+            }
+            continue;
         }
         if selecting {
             if e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1) {
@@ -630,8 +646,8 @@ fn main() -> u64 {
     mut terminal := ui_terminal::new();
     ok := run(&mut w, &mut app, &mut terminal);
     terminal.close();
-    w.close();
     app.close();
+    w.close();
     if !ok { println("borg ui: session sync failed; run `borg doctor`"); return 1; }
     0
 }

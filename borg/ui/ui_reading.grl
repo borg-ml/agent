@@ -14,6 +14,7 @@ use ui_sessions;
 struct Row {
     block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
     picture: bool = false,
+    inspect: bool = false,
     output: bool = false,
     source: bool = false,
     html: bool = false,
@@ -165,7 +166,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     }
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image".text() } else { msg.text.to_string() };
-        rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, .. });
+        rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, inspect: msg.image_rows > 1, .. });
         if msg.image_rows == 1 { return; }
         for i in msg.image_rows {
             rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".text(), heading: false, user: false, picture: true, .. });
@@ -348,7 +349,7 @@ impl Reader {
             if back { i = if i == 0 { t.len() - 1 } else { i - 1 }; }
             else if i >= t.len() { i = 0; }
             m := t.view(i);
-            if m.detail.len() > 0 || m.language == "html" || (m.language.len() > 0 && t.latest_cell(m.block_id).is_some()) {
+            if m.image_rows > 1 || m.detail.len() > 0 || m.language == "html" || (m.language.len() > 0 && t.latest_cell(m.block_id).is_some()) {
                 self.clear_selection();
                 self.target = m.block_id;
                 self.follow = false;
@@ -368,7 +369,7 @@ impl Reader {
         for i in self.shown() {
             if self.shift != 0 && (i == 0 || i.i64() == self.height / 24) { continue; }
             row := &self.rows[i];
-            if row.heading && row.code && row.block == self.target { return true; }
+            if row.heading && (row.code || row.inspect) && row.block == self.target { return true; }
         }
         false
     }
@@ -459,7 +460,7 @@ impl Reader {
         left := (width - self.width) / 2;
         if y < 64 || y >= self.bottom() || x < left || x >= left + self.width { return 0; }
         i := ((y - 64 + self.shift) / 24).u64();
-        if i < self.rows.len() && self.rows[i].heading && self.rows[i].code && !self.rows[i].output { return self.rows[i].block; }
+        if i < self.rows.len() && self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect) && !self.rows[i].output { return self.rows[i].block; }
         0
     }
 
@@ -496,9 +497,9 @@ impl Reader {
                 bg: u32 = if row.output { 0x161e25 } else if row.heading { 0x222b36 } else { 0x192029 };
                 w.fill(ui_geometry::Rect { x: left-10, y: y-17, w: width+20, h: 24 }, bg);
             }
-            action := if row.html { "Open isolated view" } else { "Edit cell" };
+            action := if row.inspect { "Inspect" } else if row.html { "Open isolated view" } else { "Edit cell" };
             if w.accessible && row.text.len() > 0 {
-                title := if row.source { f"{row.text} · {action}" } else { row.text.to_string() };
+                title := if row.source || row.inspect { f"{row.text} · {action}" } else { row.text.to_string() };
                 w.describe(if row.heading { .Heading } else { .Label }, &title, "",
                     row.heading && self.target != 0 && row.block == self.target, left, y-17, width, 24);
             }
@@ -528,9 +529,9 @@ impl Reader {
                 }
                 tint: u32 = if row.tint != 0 { row.tint } else if row.user { 0x97a5b5 }
                     else if row.source { 0xd2dceb } else { 0x76dfc2 };
-                w.label(left, y, width, &row.text, tint, 13.0, 600.0);
-                if row.source {
-                    label: i64 = if action == "Edit cell" { 52 } else { 120 };
+                label: i64 = if row.html { 120 } else if row.source || row.inspect { 52 } else { 0 };
+                w.label(left, y, width - label, &row.text, tint, 13.0, 600.0);
+                if label > 0 {
                     w.label(left+width-label, y, label, action, 0x76dfc2, 13.0, 550.0);
                 }
             } else if let Some(v) = &row.visual {

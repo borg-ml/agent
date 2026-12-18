@@ -140,6 +140,12 @@ on replay. Without this helper the source is still readable.
 Visible transcript images (including cell plots) load from verified session
 blobs up to 4 MiB. The client requests one blob at a time and retains up to
 12 fitted textures per window. Larger or missing images show the caption.
+Choose **Inspect** on an image heading (or Tab, then Enter) for a larger
+view. Click the picture or press Space to switch between fit and pixel
+view. Arrow keys pan; Back or Esc returns. Pixel view maps each decoded
+pixel to one backing pixel, after fitting oversized sources to 2560×1600.
+This uses one additional texture while open. Only explicitly published
+screenshots appear here; private computer-use observations stay private.
 
 On Linux x86-64 with GLib 2.74+, set `BORG_UI_ACCESSKIT` to the absolute
 path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/9902b74/access).

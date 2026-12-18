@@ -211,6 +211,10 @@ impl Browser {
         if self.queued(rc, &cmd, false) { self.approvals.remove(i); }
     }
 
+    pub fn inspect_image(&mut self, i: u64) {
+        if self.online && self.live { self.images.open(self.client, self.transcript.view(i)); }
+    }
+
     pub fn fetch_image(&mut self, blob: [32]u8) {
         if self.online && self.live { self.images.fetch(self.client, blob); }
     }

@@ -437,14 +437,14 @@ impl Window {
         }
     }
 
-    pub fn decode(&self, bytes: &[u8]) -> Image {
+    pub fn decode(&self, bytes: &[u8], large: bool) -> Image {
         mut src := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
         mut fit := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
         mut cols := ffi_media::U32Out { val: 0 };
         mut rows := ffi_media::U32Out { val: 0 };
         unsafe {
             if ffi_media::borg_img_decode(bytes, &mut src) != 0 { return Image { .. }; }
-            rc := ffi_media::borg_img_fit(src, 1024, 480, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
+            rc := ffi_media::borg_img_fit(src, if large { 2560 } else { 1024 }, if large { 1600 } else { 480 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
             ffi_media::borg_img_free(&mut src);
             if rc != 0 { return Image { .. }; }
             width := fit.width;
@@ -459,6 +459,33 @@ impl Window {
             }
             Image { texture, width, height }
         }
+    }
+
+    pub fn inspect(&self, image: Image, actual: bool, dx: &mut i64, dy: &mut i64) -> bool {
+        if image.texture == 0 { return false; }
+        width := (self.width - 32).max(1);
+        height := (self.height - 108).max(1);
+        if !actual {
+            s := (width.f64() / image.width.f64()).min(height.f64() / image.height.f64()).min(1.0);
+            self.picture(image, (self.width - (image.width.f64()*s).round().i64())/2,
+                64 + (height - (image.height.f64()*s).round().i64())/2, width, height, 64 + height);
+            return true;
+        }
+        // One texture pixel per backing pixel, even at fractional window scale.
+        s := self.scale;
+        cols := (width.f64()*s).i64().min(image.width.i64());
+        rows := (height.f64()*s).i64().min(image.height.i64());
+        max_x := image.width.i64() - cols;
+        max_y := image.height.i64() - rows;
+        x := (max_x/2 + dx.*).clamp(0, max_x);
+        y := (max_y/2 + dy.*).clamp(0, max_y);
+        dx.* = x - max_x/2;
+        dy.* = y - max_y/2;
+        left := ((self.width.f64()*s - cols.f64())/2.0).round();
+        top := (64.0*s + (height.f64()*s - rows.f64())/2.0).round();
+        mut src := Box { x: x.f32(), y: y.f32(), w: cols.f32(), h: rows.f32() };
+        mut dst := Box { x: (left/s).f32(), y: (top/s).f32(), w: (cols.f64()/s).f32(), h: (rows.f64()/s).f32() };
+        unsafe { SDL_RenderTexture(self.renderer, image.texture, &mut src, &mut dst) != 0 }
     }
 
     pub fn picture(&self, image: Image, x: i64, y: i64, width: i64, height: i64, bottom: i64) {
