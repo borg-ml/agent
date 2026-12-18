@@ -398,6 +398,7 @@ impl Accounts {
     pub fn switched(&mut self, account: &str) {
         self.pending_switch = "".to_string();
         self.selected = account.to_string();
+        self.focus();
         self.error = "".to_string();
         self.notice = f"Selected {account} for new turns.";
     }
@@ -448,6 +449,19 @@ impl Accounts {
     }
 
     pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
+        if (code == 43) && (mods & 0xfc0) == 0 {
+            if repeat != 0 || self.lanes.len() == 0 || self.count() == 0 { return .None; }
+            n := self.count();
+            if (mods & 3) != 0 {
+                self.cursor = if self.cursor == 0 { n - 1 } else { self.cursor - 1 };
+            } else {
+                self.cursor = if self.cursor + 1 == n { 0 } else { self.cursor + 1 };
+            }
+            self.selected = self.lanes[self.lane].accounts[self.cursor].name.to_string();
+            self.notice = "".to_string();
+            self.error = "".to_string();
+            return .None;
+        }
         if (mods & 0xfc3) != 0 { return .None; }
         if code == 41 {
             if repeat == 0 { return .Close; }
