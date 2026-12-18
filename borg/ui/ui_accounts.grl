@@ -1624,6 +1624,7 @@ impl Accounts {
         }
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
         if y >= 54 && y < 90 {
             if x >= 20 && x < 60 { self.shift_lane(-1); return .None; }
