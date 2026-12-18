@@ -1,4 +1,5 @@
 module cli_accounts;
+use fs;
 use json;
 use prov_auth;
 use prov_types;
@@ -20,6 +21,18 @@ openrouter, vercel, mistral-vibe, ...) or a configured custom provider id/name.
 Environment logins appear as `$NAME`; `use` can select them but saved logins of the
 same pinned kind are refused by the daemon. Changes affect new turns only. Banked
 resets require --confirm and cannot be undone.";
+
+// The daemon resolves paths in its own working directory; an auth file named
+// on the invoking shell's command line is relative to that shell.
+pub fn auth_path_for_daemon(path: &[u8]) -> string {
+    if path.len() == 0 { return "".to_string(); }
+    if fs::path(path).is_absolute() { return path.text(); }
+    match fs::current_dir() {
+        p: fs::Path => { return fs::join(&p.bytes, path).bytes.text(); },
+        e: fs::Error => {}
+    }
+    path.text()
+}
 
 pub struct CliArgs {
     pub positionals: string[],

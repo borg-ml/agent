@@ -1,6 +1,7 @@
 module accounts_cli_test;
 use json;
 use cli_accounts;
+use fs;
 
 struct Tally {
     passed: u64,
@@ -37,6 +38,7 @@ fn main() -> u64 {
     bad := cli_accounts::parse_args(&args(&["use", "claude", "work", "--kind", "weird"]));
     check(&mut t, bad.error.len() > 0, "cli: rejects unknown kind");
     check(&mut t, cli_accounts::parse_strategy("soonest") == "drain" && cli_accounts::parse_strategy("most_headroom") == "headroom" && cli_accounts::parse_strategy("manual") == "manual" && cli_accounts::parse_strategy("x").len() == 0, "cli: strategy aliases");
+    check(&mut t, cli_accounts::auth_path_for_daemon(b"/tmp/auth.json") == "/tmp/auth.json" && cli_accounts::auth_path_for_daemon(b"relative-auth.json").len() > 0 && fs::path(cli_accounts::auth_path_for_daemon(b"relative-auth.json").bytes()).is_absolute(), "cli: relative auth files resolve against the invoking shell");
     check(&mut t, (cli_accounts::builtin_lane_id("codex") == "openai") && (cli_accounts::builtin_lane_id("opencode-go") == "opencode") && (cli_accounts::builtin_lane_id("mistral") == "mistral-vibe"), "cli: built-in provider aliases");
 
     doc := fixture();

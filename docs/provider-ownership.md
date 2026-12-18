@@ -140,7 +140,8 @@ their starting login, key and custom endpoint.
   browser sign-in for Claude/ChatGPT/Mistral Vibe or the saved key login.
   `borg login codex --auth-file PATH` (or `openai`) selects an existing
   ChatGPT `auth.json` in place after validating its tokens and account id;
-  tokens are never copied, a differing `BORG_OPENAI_AUTH_FILE` override is
+  relative paths resolve against the calling shell before the daemon receives
+  them, tokens are never copied, a differing `BORG_OPENAI_AUTH_FILE` override is
   refused, and the canonical path plus subscription billing mode persist in
   the credential store. Missing/invalid names are rejected before opening the
   TUI. `borg accounts [--json]` lists connected built-in and

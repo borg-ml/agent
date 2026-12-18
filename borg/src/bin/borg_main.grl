@@ -2029,6 +2029,8 @@ copying tokens (use with codex/openai; BORG_OPENAI_AUTH_FILE pins another file).
             println("borg login: auth file path must be between 1 and 4096 bytes");
             return 2;
         }
+        resolved_auth := cli_accounts::auth_path_for_daemon(&auth_file).bytes().copy();
+        auth_file = resolved_auth;
         if !ensure_borgd_ready("borg login") {
             return 1;
         }
