@@ -42,6 +42,8 @@ describe("accounts model", () => {
     expect(legacy.accounts[0]!.kind).toBe("api_key");
     expect(switchCall(legacy, legacy.accounts[0]!)).toEqual({ method: "accounts.switch", params: { lane: "openai", kind: "api_key", account: "work" } });
     expect(accountSummary(legacy.accounts[0]!)).toBe("API key · pay per use");
+    expect(parseAccountsModel({ lanes: [], error: "credential store is unreadable" }).error).toBe("credential store is unreadable");
+    expect(parseAccountsModel({ lanes: [], error: "" }).error).toBeUndefined();
   });
 
   test("reports remaining quota, statuses and summaries", () => {

@@ -1670,6 +1670,7 @@ pub struct SettingsScreen {
     edit_id: SettingId,
     edit: u8[],
     error: u8[],
+    accounts_error: u8[],
     // An open option list: its row and highlighted option.
     list: bool,
     list_id: SettingId,
@@ -1786,6 +1787,7 @@ impl SettingsScreen {
             edit_id: .Model,
             edit: u8[],
             error: u8[],
+            accounts_error: u8[],
             list: false,
             list_id: .Model,
             list_at: 0,
@@ -1847,7 +1849,12 @@ impl SettingsScreen {
     }
 
     pub fn error(&self) -> &[u8] {
-        &self.error
+        if self.error.len() != 0 { return &self.error; }
+        &self.accounts_error
+    }
+
+    pub fn accounts_result(&mut self, error: &[u8]) {
+        self.accounts_error = error.copy();
     }
 
     // First run: closing would leave a session that cannot answer.
@@ -2036,6 +2043,7 @@ impl SettingsScreen {
         self.list = false;
         self.editing = false;
         self.error.clear();
+        self.accounts_error.clear();
     }
 
     // Leave a lane's page for the overview, focused on that lane.
@@ -3228,6 +3236,8 @@ impl SettingsScreen {
         at := self.selected_row(&rows);
         (description, description_style) := if self.error.len() != 0 {
             (self.error.copy(), tui_term::fg(tui_term::LIGHT_RED))
+        } else if self.accounts_error.len() != 0 {
+            (self.accounts_error.copy(), tui_term::fg(tui_term::LIGHT_RED))
         } else if self.editing {
             (txt("Type, then Enter to save · Esc to cancel"), tui_term::fg(tui_term::GRAY))
         } else if at != NONE {

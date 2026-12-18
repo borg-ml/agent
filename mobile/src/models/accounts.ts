@@ -66,6 +66,7 @@ export interface AccountLane {
 export interface AccountsModel {
   readonly lanes: readonly AccountLane[];
   readonly usagePending: boolean;
+  readonly error?: string;
 }
 
 const EMPTY: AccountsModel = { lanes: [], usagePending: false };
@@ -216,7 +217,8 @@ export function parseAccountsModel(result: unknown): AccountsModel {
     const lane = parseCustomLane(raw);
     if (lane) lanes.push(lane);
   }
-  return { lanes, usagePending: bool(result, "usage_pending") };
+  const error = str(result, "error");
+  return { lanes, usagePending: bool(result, "usage_pending"), ...(error ? { error } : {}) };
 }
 
 /** Remaining percentage in a window, clamped to 0..100. */

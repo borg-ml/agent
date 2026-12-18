@@ -324,6 +324,7 @@ export default function Accounts() {
         } else {
           setModel(next);
         }
+        if (next.error) setError(next.error);
         setSelected((cur) => (cur && next.lanes.some((l) => l.id === cur) ? cur : (defaultLaneId(next) ?? "")));
         if (!quietNotice) setNotice(mode === "refresh" ? (next.usagePending ? "Usage is still refreshing on the host." : "Usage refreshed.") : undefined);
       } catch (e) {

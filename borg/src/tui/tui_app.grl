@@ -6957,6 +6957,7 @@ impl AppController {
             }
         } else if method.starts_with("accounts.") || method.starts_with("usage.") {
             apply_accounts(&mut self.model.settings.values, result);
+            self.model.settings.accounts_result(opt_text(result, "error") ?? u8[]);
             if opt_bool(result, "usage_pending") ?? false { self.quota_poll_ms = self.now_ms + 350; }
             if !self.turn_active() && result.get("lanes").is_some() && (lane_index(&self.model.header.provider) != tui_settings::NONE) {
                 self.model.billing_label = billing_label_from_lanes(&self.model.settings.values.lanes, &self.model.header.provider);
