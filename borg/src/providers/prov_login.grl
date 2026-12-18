@@ -887,6 +887,8 @@ pub fn quota_request(lane: prov_auth::Lane, secret: &[u8], account_id: &[u8], ba
         (claude_usage_url(), claude_cli_headers(secret))
     } else if lane == .Codex {
         (codex_usage_url(), codex_headers(secret, account_id))
+    } else if lane == .MistralVibe {
+        (mistral_vibe_whoami_url(), mistral_vibe_headers(secret))
     } else {
         (opencode_go_usage_url(), go_headers(secret))
     };
@@ -1170,15 +1172,19 @@ fn poll_mistral_vibe_login(
     MistralVibePoll::Completed(api_key)
 }
 
+fn mistral_vibe_headers(api_key: &[u8]) -> prov_types::Header[] {
+    mut h := prov_types::Header[];
+    h.push(header("Authorization", &f"Bearer {api_key.text()}"));
+    h.push(header("Accept", "application/json"));
+    h
+}
+
 pub fn fetch_mistral_vibe_whoami(
     api_key: &[u8],
     base: &[u8]
 ) -> prov_auth::AuthError!json::Value {
-    mut h := prov_types::Header[];
-    h.push(header("Authorization", &f"Bearer {api_key.text()}"));
-    h.push(header("Accept", "application/json"));
     url := prov_router::rebase_url(mistral_vibe_whoami_url().bytes(), base);
-    json_answer(fetch("GET", &url, h, "", "Mistral Vibe account")?, "Mistral Vibe account")
+    json_answer(fetch("GET", &url, mistral_vibe_headers(api_key), "", "Mistral Vibe account")?, "Mistral Vibe account")
 }
 
 struct VendorCliLogin {

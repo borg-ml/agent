@@ -14,6 +14,8 @@ Git comparison.
 
 - Running turns on keyed chat lanes and custom providers keep their starting login mid-turn; custom turns also keep their original endpoint and API format. Changing the selected account affects new turns only, removing or replacing the running key fails explicitly, and a stale quota error cannot mark a newer selection spent.
 
+- Concurrent usage comparison now also reads each Mistral Vibe login plan without switching accounts.
+
 - Coding-plan and Mistral Vibe usage reports resolve the requested login instead of the active one; missing plan logins are refused without changing the store.
 
 - Switching to an invalid or reserved keyed login name is refused without changing the selected account.

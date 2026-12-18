@@ -59,7 +59,8 @@ saved key. Usage reads can name either a saved key or `$<ENV_VAR>` exactly: save
 credential for `/usage` and automatic comparison without changing the selection; turns stay bound to the credential
 they started with. The no-quota coding-plan lanes (GLM, Kimi, Qwen) and Mistral Vibe also resolve and record an
 explicitly named login (active or inactive saved/env) for a report; an absent or unconnected name is refused and
-nothing is written.
+nothing is written. Concurrent usage comparison fetches each
+Claude, ChatGPT, OpenCode Go and Mistral Vibe login's own limits/plan (Mistral via the whoami endpoint).
 
 Every keyed add, replace, remove and switch validates the requested login name against the same rules
 (`strategy`, `used_` and path-unsafe names refused); switching also accepts the exact `$NAME` environment login

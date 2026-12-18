@@ -22004,7 +22004,7 @@ impl Daemon {
     fn compare_quota(&mut self) -> DaemonError!() {
         now := prov_auth::now_ms();
         auth := self.auth()?;
-        for lane in prov_auth::Lane[.Claude, .Codex, .OpenCode] {
+        for lane in prov_auth::Lane[.Claude, .Codex, .OpenCode, .MistralVibe] {
             id := prov_auth::lane_id(lane).bytes();
             for v in self.login_views(&auth, lane, now) {
                 if self.quota_reads.len() >= 4 { return (); }
@@ -22068,7 +22068,7 @@ impl Daemon {
             now := prov_auth::now_ms();
             match prov_login::json_answer(answer, "Subscription usage") {
                 data: json::Value => {
-                    norm := normalize_usage(q.lane.bytes(), &data, now);
+                    norm := if q.lane == "mistral-vibe" { mistral_vibe_usage(&data, now) } else { normalize_usage(q.lane.bytes(), &data, now) };
                     self.record_usage_ok(q.lane.bytes(), q.account.bytes(), norm, now);
                 },
                 e: prov_auth::AuthError => {
@@ -22241,23 +22241,7 @@ impl Daemon {
                         return derr(msg.bytes());
                     }
                 };
-                plan_name := jget_str(&data, b"plan_name");
-                mut summary := if plan_name.len() > 0 { plan_name } else { jget_str(&data, b"plan_type") };
-                if summary.len() == 0 {
-                    summary = "Mistral Vibe".to_string();
-                }
-                norm := jobj(json::Member[
-                    jm("plan", jstr(summary.bytes())),
-                    jm("detail", jstr(b"Mistral Vibe does not publish quota windows")),
-                    jm("available", jstr(b"unknown")),
-                    jm("windows", json::Value::Array(json::Value[])),
-                    jm("banked", json::Value::Array(json::Value[])),
-                    jm("banked_count", jint(0)),
-                    jm("usable_count", jint(0)),
-                    jm("next_expires_at_ms", jint(0)),
-                    jm("extra_usage_available", jbool(false)),
-                    jm("fetched_at_ms", jint(now))
-                ]);
+                norm := mistral_vibe_usage(&data, now);
                 self.record_usage_ok(id.bytes(), who.bytes(), norm, now);
                 return ();
             }
@@ -24186,6 +24170,26 @@ fn classify_codex_redeem(resp: &json::Value) -> (bool, string, string) {
 
 // Preserves every raw provider field while appending normalized `windows`, `plan`, `detail`,
 // `available`, `banked`, `banked_count`, `usable_count`, `next_expires_at_ms`, and `extra_usage_available`.
+fn mistral_vibe_usage(data: &json::Value, now: u64) -> json::Value {
+    plan_name := jget_str(data, b"plan_name");
+    mut summary := if plan_name.len() > 0 { plan_name } else { jget_str(data, b"plan_type") };
+    if summary.len() == 0 {
+        summary = "Mistral Vibe".to_string();
+    }
+    jobj(json::Member[
+        jm("plan", jstr(summary.bytes())),
+        jm("detail", jstr(b"Mistral Vibe does not publish quota windows")),
+        jm("available", jstr(b"unknown")),
+        jm("windows", json::Value::Array(json::Value[])),
+        jm("banked", json::Value::Array(json::Value[])),
+        jm("banked_count", jint(0)),
+        jm("usable_count", jint(0)),
+        jm("next_expires_at_ms", jint(0)),
+        jm("extra_usage_available", jbool(false)),
+        jm("fetched_at_ms", jint(now))
+    ])
+}
+
 fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
     mut ms := json::Member[];
     if let Some(fields) = raw.as_object() {
