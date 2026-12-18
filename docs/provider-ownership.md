@@ -158,9 +158,9 @@ their starting login, key and custom endpoint.
   through `usage.redeem_reset` (irreversible); the selected login detail also
   lists each banked reset's remaining count, cleared windows, expiry and
   unavailable reason. `A` starts browser sign-in through `login.start` /
-  `login.poll` / `login.cancel` on subscription lanes, showing status, link and
-  device code in the overlay while existing logins keep working until the new
-  approval succeeds. `K` opens a masked key dialog that saves through
+  `login.poll` / `login.cancel` / `login.code` on subscription lanes, showing
+  status, link, device code and an accepted-code field in the overlay while
+  existing logins keep working until the new approval succeeds. `K` opens a masked key dialog that saves through
   `accounts.add_key` / `accounts.custom_key.add` and defaults a blank name to
   the next `Profile N`. Left/Right still switches providers with no logins.
 - **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
@@ -173,8 +173,9 @@ their starting login, key and custom endpoint.
   remaining count, cleared windows, expiry and unavailable reason beneath its
   login, shows lane-level provider usage such as Gemini/Gemini CLI quota and
   stale refresh errors, and starts subscription sign-in through `login.start` /
-  `login.poll` / `login.cancel` with status, link, device code, open-link and
-  cancel controls, and saves a masked name/key form through `accounts.add_key`
+  `login.poll` / `login.cancel` / `login.code` with status, link, device code,
+  accepted-code entry, open-link and cancel controls, and saves a masked
+  name/key form through `accounts.add_key`
   / `accounts.custom_key.add`. The screen is available in the native Expo
   development build, not Expo Go or a browser fallback.
 - **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI

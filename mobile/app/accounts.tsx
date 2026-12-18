@@ -96,6 +96,8 @@ export default function Accounts() {
   const [notice, setNotice] = useState<string>();
   const [error, setError] = useState<string>();
   const [signin, setSignin] = useState<SignInView>();
+  const [signinCode, setSigninCode] = useState("");
+  const pendingSignInCode = useRef<string | undefined>(undefined);
   const [addLane, setAddLane] = useState<AccountLane>();
   const [addName, setAddName] = useState("");
   const [addKey, setAddKey] = useState("");
@@ -113,6 +115,7 @@ export default function Accounts() {
   useEffect(() => {
     return () => {
       signinSeq.current++;
+      pendingSignInCode.current = undefined;
       if (signinActive.current && clientRef.current) {
         void clientRef.current.callControl("login.cancel", {}).then(() => undefined).catch(() => undefined);
       }
@@ -160,6 +163,8 @@ export default function Accounts() {
     setNotice(undefined);
     setError(undefined);
     setSignin(undefined);
+    setSigninCode("");
+    pendingSignInCode.current = undefined;
     setAddLane(undefined);
     setAddName("");
     setAddKey("");
@@ -334,6 +339,8 @@ export default function Accounts() {
       const call = signInStartCall(lane);
       if (!call) return;
       const mine = ++signinSeq.current;
+      pendingSignInCode.current = undefined;
+      setSigninCode("");
       setBusy(true);
       setError(undefined);
       setNotice(`Starting ${lane.label} sign-in…`);
@@ -361,9 +368,11 @@ export default function Accounts() {
           while (mine === signinSeq.current) {
             await new Promise<void>((resolve) => setTimeout(resolve, 400));
             if (mine !== signinSeq.current) return;
-            reply = await activeClient.callControl("login.poll", {});
+            const code = pendingSignInCode.current;
+            pendingSignInCode.current = undefined;
+            reply = await activeClient.callControl(code ? "login.code" : "login.poll", code ? { code } : {});
             if (mine !== signinSeq.current) return;
-            if (!reply.ok) throw new Error(reply.error || "The host refused the sign-in poll");
+            if (!reply.ok) throw new Error(reply.error || "The host refused the sign-in request");
             update = parseSignInEvents(view, reply.result);
             if (update.openedUrl) void Linking.openURL(update.openedUrl).catch(() => undefined);
             if (update.outcome) {
@@ -384,7 +393,9 @@ export default function Accounts() {
           }
         } catch (e) {
           if (mine === signinSeq.current) {
+            pendingSignInCode.current = undefined;
             setSignin(undefined);
+            setSigninCode("");
             setNotice(undefined);
             setError(e instanceof Error ? e.message : String(e));
             setBusy(false);
@@ -398,6 +409,8 @@ export default function Accounts() {
   const cancelSignIn = useCallback(() => {
     const activeClient = client;
     signinSeq.current++;
+    pendingSignInCode.current = undefined;
+    setSigninCode("");
     setSignin(undefined);
     setError(undefined);
     setNotice("Sign-in cancelled.");
@@ -411,6 +424,18 @@ export default function Accounts() {
     if (!url) return;
     void Linking.openURL(url).catch(() => setError("Could not open the sign-in link."));
   }, []);
+
+  const submitSignInCode = useCallback(() => {
+    const code = signinCode.trim();
+    if (!code) {
+      setError("Enter the sign-in code first.");
+      return;
+    }
+    pendingSignInCode.current = code;
+    setSigninCode("");
+    setError(undefined);
+    setNotice("Submitting sign-in code…");
+  }, [signinCode]);
 
   const openAddKey = useCallback((lane: AccountLane) => {
     setAddLane(lane);
@@ -502,7 +527,24 @@ export default function Accounts() {
           <Text style={[s.usage, { color: p.textDim }]}>{signin.status}</Text>
           {signin.url ? <Text selectable style={[s.sub, { color: p.text }]}>{signin.url}</Text> : null}
           {signin.code ? <Text selectable style={[s.usage, { color: p.text, fontWeight: "700" }]}>Code {signin.code}</Text> : null}
-          {signin.needsCode ? <Text style={[s.hint, { color: p.warn }]}>Paste-code sign-in needs the terminal /login.</Text> : null}
+          {signin.acceptsCode ? (
+            <>
+              <Text style={[s.note, { color: p.textDim }]}>Sign-in code</Text>
+              <TextInput
+                accessibilityLabel="Sign-in code or callback URL"
+                style={[s.input, { borderColor: p.border, backgroundColor: p.surfaceAlt, color: p.text }]}
+                value={signinCode}
+                onChangeText={(text) => { setSigninCode(text); setError(undefined); }}
+                placeholder="Paste code or callback URL"
+                placeholderTextColor={p.textFaint}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <View style={s.actions}>
+                <Button compact label="Submit code" disabled={!client || !signinCode.trim()} onPress={submitSignInCode} />
+              </View>
+            </>
+          ) : null}
           <View style={s.actions}>
             {signin.url ? <Button compact label="Open link" onPress={() => openSignIn(signin.url)} /> : null}
             <Button compact tone="plain" label="Cancel sign-in" disabled={!client} onPress={cancelSignIn} />

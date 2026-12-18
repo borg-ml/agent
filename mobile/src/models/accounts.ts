@@ -333,6 +333,7 @@ export interface SignInView {
   readonly url?: string;
   readonly code?: string;
   readonly needsCode: boolean;
+  readonly acceptsCode: boolean;
 }
 
 export interface SignInOutcome {
@@ -381,6 +382,7 @@ export function signInStartView(lane: AccountLane): SignInView {
     account: signInAccountName(lane),
     status: "Starting browser sign-in…",
     needsCode: false,
+    acceptsCode: false,
   };
 }
 
@@ -409,6 +411,7 @@ export function parseSignInEvents(view: SignInView, result: unknown): SignInUpda
       next = { ...next, url };
     }
     if (code) next = { ...next, code };
+    if (raw.accepts_code === true || type === "need_code") next = { ...next, acceptsCode: true };
     if (type === "need_code") next = { ...next, needsCode: true };
   }
   if (result.active === false) return { view: next, outcome: { ok: false, message: "The sign-in ended." } };

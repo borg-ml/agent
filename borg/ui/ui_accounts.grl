@@ -55,7 +55,9 @@ pub struct SignIn {
     pub status: string = "",
     pub url: string = "",
     pub code: string = "",
-    pub needs_code: bool = false
+    pub needs_code: bool = false,
+    pub accepts_code: bool = false,
+    pub code_input: u8[] = []
 }
 
 pub struct AddKeyRequest {
@@ -103,6 +105,7 @@ pub enum Request {
     SignIn(SignInStart),
     SignInCancel,
     OpenSignIn,
+    SignInCode(string),
     AddKey(AddKeyRequest)
 }
 
@@ -709,6 +712,9 @@ impl Accounts {
         if url.len() > 0 { self.signin.url = url; }
         code := text_at(e, "code");
         if code.len() > 0 { self.signin.code = code; }
+        if bool_at(e, "accepts_code") || (kind == "need_code") {
+            self.signin.accepts_code = true;
+        }
         if kind == "need_code" { self.signin.needs_code = true; }
         0
     }
@@ -728,6 +734,15 @@ impl Accounts {
     pub fn signin_active(&self) -> bool { self.signin.active }
 
     pub fn add_active(&self) -> bool { self.add.is_some() }
+
+    pub fn signin_accepts_code(&self) -> bool { self.signin.active && self.signin.accepts_code }
+
+    pub fn signin_type(&mut self, bytes: &[u8]) {
+        if !self.signin.active || !self.signin.accepts_code { return; }
+        field_append(&mut self.signin.code_input, bytes, false);
+        self.notice = "".to_string();
+        self.error = "".to_string();
+    }
 
     pub fn add_blocked(&mut self, message: &str) {
         if let Some(add) = &mut self.add {
@@ -754,7 +769,11 @@ impl Accounts {
 
     pub fn input(&mut self, e: ui_window::Event) {
         data := ui_window::input(e);
-        self.add_type(&data.bytes);
+        if self.signin.active {
+            self.signin_type(&data.bytes);
+        } else {
+            self.add_type(&data.bytes);
+        }
     }
 
     pub fn key_saved(&mut self) {
@@ -1089,15 +1108,45 @@ impl Accounts {
     pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
         if self.add.is_some() { return self.key_add(code, mods, repeat); }
         if self.signin.active {
-            if (mods & 0xfc3) != 0 || repeat != 0 { return .None; }
-            if code == 41 { return .SignInCancel; }
-            if code == 18 { return .OpenSignIn; }
-            if code == 6 {
+            if repeat != 0 { return .None; }
+            ctrl := (mods & 0xc0) != 0;
+            plain := (mods & 0xfc3) == 0;
+            if plain && code == 41 { return .SignInCancel; }
+            if plain && code == 18 { return .OpenSignIn; }
+            if plain && code == 6 {
                 target := if self.signin.url.len() > 0 { self.signin.url.to_string() } else { self.signin.code.to_string() };
                 if target.len() > 0 && ui_window::copy(target.bytes()) {
                     self.notice = if self.signin.url.len() > 0 { "Copied sign-in link.".to_string() } else { "Copied sign-in code.".to_string() };
                 }
                 return .None;
+            }
+            if self.signin.accepts_code {
+                if plain && code == 40 {
+                    txt := self.signin.code_input.text().trim().to_string();
+                    if txt.len() == 0 {
+                        self.notice = "Enter the sign-in code first.".to_string();
+                        return .None;
+                    }
+                    self.signin.code_input = u8[];
+                    self.notice = "Submitting sign-in code…".to_string();
+                    return .SignInCode(txt);
+                }
+                if plain && ((code == 42) || (code == 76)) {
+                    field_backspace(&mut self.signin.code_input);
+                    self.notice = "".to_string();
+                    return .None;
+                }
+                if ctrl && ((mods & 0xf03) == 0) && (code == 25) {
+                    clip := ui_window::copied();
+                    field_append(&mut self.signin.code_input, &clip, false);
+                    self.notice = "".to_string();
+                    return .None;
+                }
+                if ctrl && ((mods & 0xf03) == 0) && (code == 24) {
+                    self.signin.code_input = u8[];
+                    self.notice = "".to_string();
+                    return .None;
+                }
             }
             return .None;
         }
@@ -1412,13 +1461,30 @@ impl Accounts {
                 w.label(40, 282, width - 80, &code_line, TEXT, 15.0, 600.0);
                 if w.accessible { w.describe(.Status, "Sign-in code", &code_line, false, 40, 264, width - 80, 28); }
             }
-            if si.needs_code {
-                w.label(40, 314, width - 80, "Paste the browser code in the terminal with /login.", WARN, 13.0, 500.0);
+            if si.accepts_code {
+                code_y: i64 = if si.code.len() > 0 { 314 } else { 282 };
+                w.label(40, code_y, 90, "Code", MUTED, 13.0, 500.0);
+                w.fill(rect(126, code_y - 16, width - 166, 30), 0x22303a);
+                mut prompt := "Paste code or callback URL".to_string();
+                mut prompt_color := MUTED;
+                if si.code_input.len() > 0 {
+                    prompt = si.code_input.text().to_string();
+                    prompt_color = TEXT;
+                }
+                w.label(134, code_y, width - 182, &prompt, prompt_color, 14.0, 450.0);
+                if w.accessible {
+                    val := si.code_input.text().to_string();
+                    w.describe(.Editor, "Sign-in code", &val, true, 126, code_y - 16, width - 166, 30);
+                }
             }
             if self.notice.len() > 0 {
                 w.label(40, height - 110, width - 80, &self.notice, ACCENT, 13.5, 500.0);
             }
-            mut hint := "O   Open link    C   Copy link    Esc   Cancel sign-in".to_string();
+            mut hint := if si.accepts_code {
+                "O   Open link    C   Copy link    Enter   Submit code    Esc   Cancel sign-in".to_string()
+            } else {
+                "O   Open link    C   Copy link    Esc   Cancel sign-in".to_string()
+            };
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
             return;

@@ -301,6 +301,7 @@ impl Browser {
             .SignIn(r) => { self.start_signin(&r); },
             .SignInCancel => { self.cancel_signin(); },
             .OpenSignIn => { self.open_signin(); },
+            .SignInCode(code) => { self.submit_signin_code(&code); },
             .AddKey(r) => { self.add_account_key(&r); },
             .None => {}
         }
@@ -403,6 +404,16 @@ impl Browser {
         self.dirty = true;
     }
 
+    fn retire_account_request(&mut self) {
+        self.account_waiting = false;
+        self.account_method = "".to_string();
+        self.account_buf = u8[];
+        self.account_total = 0;
+        self.account_due = 0;
+        self.account_deadline = 0;
+        for i in 16 { self.account_id[i] = 0; }
+    }
+
     fn cancel_signin(&mut self) {
         self.login_due = 0;
         if !self.online || self.conn.failed {
@@ -410,14 +421,8 @@ impl Browser {
             self.dirty = true;
             return;
         }
-        if self.account_waiting && (self.account_method == "login.poll" || self.account_method == "login.start") {
-            self.account_waiting = false;
-            self.account_method = "".to_string();
-            self.account_buf = u8[];
-            self.account_total = 0;
-            self.account_due = 0;
-            self.account_deadline = 0;
-            for i in 16 { self.account_id[i] = 0; }
+        if self.account_waiting && (self.account_method == "login.poll" || self.account_method == "login.start" || self.account_method == "login.code") {
+            self.retire_account_request();
         }
         if self.account_waiting {
             self.accounts.notice = "Wait for the current accounts request to finish.".to_string();
@@ -426,6 +431,34 @@ impl Browser {
         }
         if !self.account_call("login.cancel", "{}") {
             self.accounts.login_ended(false, "Could not cancel sign-in");
+        }
+        self.dirty = true;
+    }
+
+    fn submit_signin_code(&mut self, code: &str) {
+        if !self.accounts.signin_active() { return; }
+        if !self.online || self.conn.failed {
+            self.accounts.login_ended(false, "borgd is not connected");
+            self.dirty = true;
+            return;
+        }
+        if self.account_waiting {
+            if (self.account_method == "login.poll") || (self.account_method == "login.start") {
+                self.retire_account_request();
+            } else {
+                self.accounts.notice = "Wait for the current sign-in request to finish.".to_string();
+                self.dirty = true;
+                return;
+            }
+        }
+        fields := json::Member[
+            json::Member { key: "code".to_string(), value: json::Value::Str(code.to_string()) }
+        ];
+        payload := json::to_text(&json::Value::Object(fields));
+        self.login_due = 0;
+        if !self.account_call("login.code", &payload) {
+            self.dirty = true;
+            return;
         }
         self.dirty = true;
     }
@@ -599,7 +632,7 @@ impl Browser {
             self.dirty = true;
             return;
         };
-        if method == "login.start" || method == "login.poll" || method == "login.cancel" {
+        if method == "login.start" || method == "login.poll" || method == "login.code" || method == "login.cancel" {
             self.finish_login(&method, result);
             return;
         }

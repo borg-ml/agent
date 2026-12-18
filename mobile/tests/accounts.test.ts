@@ -119,11 +119,16 @@ describe("accounts model", () => {
     expect(signInStartCall(opencode)).toBeUndefined();
 
     const initial = signInStartView(claude);
-    const opened = parseSignInEvents(initial, { events: [{ type: "url", text: "Open the link", url: "https://claude.ai/oauth", code: "ABCD-1234" }] });
+    expect(initial.acceptsCode).toBe(false);
+    const opened = parseSignInEvents(initial, { events: [{ type: "url", text: "Open the link", url: "https://claude.ai/oauth", code: "ABCD-1234", accepts_code: true }] });
     expect(opened.openedUrl).toBe("https://claude.ai/oauth");
-    expect(opened.view).toMatchObject({ status: "Open the link", url: "https://claude.ai/oauth", code: "ABCD-1234", needsCode: false });
+    expect(opened.view).toMatchObject({ status: "Open the link", url: "https://claude.ai/oauth", code: "ABCD-1234", needsCode: false, acceptsCode: true });
     const need = parseSignInEvents(opened.view!, { events: [{ type: "need_code", text: "Paste code" }] });
     expect(need.view?.needsCode).toBe(true);
+    expect(need.view?.acceptsCode).toBe(true);
+    const rejected = parseSignInEvents(need.view!, { events: [{ type: "url", text: "Paste rejected", url: "https://claude.ai/oauth", accepts_code: true }] });
+    expect(rejected.outcome).toBeUndefined();
+    expect(rejected.view).toMatchObject({ status: "Paste rejected", acceptsCode: true, needsCode: true });
     expect(parseSignInEvents(need.view!, { active: true, events: [] }).openedUrl).toBeUndefined();
     expect(parseSignInEvents(need.view!, { events: [{ type: "succeeded", account: "Profile 1" }] }).outcome).toEqual({ ok: true, message: "Signed in to Claude as Profile 1." });
     expect(parseSignInEvents(need.view!, { events: [{ type: "failed", error: "expired" }] }).outcome).toEqual({ ok: false, message: "Sign-in failed: expired" });

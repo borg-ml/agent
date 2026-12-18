@@ -50,9 +50,11 @@ as reported by the provider. On a subscription lane, `A` starts browser sign-in:
 an existing saved login keeps working until the new browser approval succeeds,
 adding another Claude/ChatGPT login picks the next free `Profile N` name, and
 an already running sign-in blocks other account changes. The overlay shows the
-sign-in status, link and device code; the link opens in your browser (`O`
-reopens it, `C` copies it) and `Esc` cancels sign-in. If the provider asks for a
-pasted browser code, finish in the terminal with `/login`. `K` opens an add-key
+sign-in status, link, device code and—when the provider accepts one—a code
+field; the link opens in your browser (`O` reopens it, `C` copies it) and `Esc`
+cancels sign-in. Paste the browser code or callback address into the field
+(`Ctrl+V`, `Backspace`/`Delete`, `Ctrl+U` to clear), then `Enter` submits it
+through `login.code` and keeps polling. `K` opens an add-key
 dialog for a provider that accepts saved keys (and for custom providers): type
 or paste the name and key (`Tab` switches fields, `Ctrl+V` pastes, `Backspace`
 edits, `Ctrl+U` clears a field), then `Enter` saves; an empty name becomes the
