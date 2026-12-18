@@ -2260,7 +2260,7 @@ impl AuthManager {
                     provider,
                     name: n,
                     authority: authority.text(),
-                    active: (pinned.len() == 0) && (authority == active),
+                    active: authority == active,
                     env: false,
                     plan,
                     status,

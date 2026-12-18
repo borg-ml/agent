@@ -8,7 +8,7 @@ Git comparison.
 
 - Idle native headers and session status now name the selected OpenCode Go, coding-plan, API-key lane and custom-provider login, not just Claude and ChatGPT.
 
-- Environment-pinned Claude and ChatGPT logins (`BORG_CLAUDE_CONFIG_DIR`, `BORG_OPENAI_AUTH_FILE`) appear as active environment logins beside saved accounts, can restore subscription billing after API-key use, and cannot be removed.
+- Environment-pinned Claude and ChatGPT logins (`BORG_CLAUDE_CONFIG_DIR`, `BORG_OPENAI_AUTH_FILE`) appear as active environment logins beside saved accounts (or keep a matching saved account active), can restore subscription billing after API-key use, and cannot be removed.
 
 - Removing the active coding plan's last key now hands `active_subscription` to another connected plan or clears it; removing a sole saved key also clears a stale selection.
 
