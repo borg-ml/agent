@@ -2823,7 +2823,7 @@ fn load_paired(c: &mut Client) -> i32 {
     {
         return BORG_CLIENT_OK;
     }
-    digest := sha256::digest(root[..]);
+    digest := (root[..]).sha256_digest();
     if !bytes_eq(digest[..], c.expected_root_sha256[..]) {
         return BORG_CLIENT_OK;
     }

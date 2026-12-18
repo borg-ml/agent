@@ -963,7 +963,7 @@ fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally
                     }
                     t.counts[severity] += 1;
                     rank := if severity == 0 { 5 } else { severity };
-                    if (t.samples.len() < MAX_REPORT_SAMPLES) || t.samples.any(|s| severity_rank(s) > rank) {
+                    if (t.samples.len() < MAX_REPORT_SAMPLES) || t.samples.iter().any(|s| severity_rank(s) > rank) {
                         sample := jobj(
                             json::Member[
                                 jm("uri", jstr(take_chars(uri.bytes(), 1024).bytes())),

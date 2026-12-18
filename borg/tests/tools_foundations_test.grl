@@ -1268,7 +1268,7 @@ fn manifest_tests(t: &mut Tally) {
         "config default type"
     );
 
-    native_ok := f"{MINIMAL}runtime_access = \"native\"\n[native]\nlibrary = \"lib/x.so\"\nsha256 = \"{sha256::hex_digest(b"x")}\"\nabi_version = 2\n";
+    native_ok := f"{MINIMAL}runtime_access = \"native\"\n[native]\nlibrary = \"lib/x.so\"\nsha256 = \"{(b"x").sha256_hex_digest()}\"\nabi_version = 2\n";
     native_pkg := manifest_ok(native_ok.bytes()).expect("manifest_ok succeeds");
     check(
         t,

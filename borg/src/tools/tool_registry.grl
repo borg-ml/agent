@@ -484,7 +484,7 @@ pub fn action_hash(
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [32]u8 {
     mut k: [64]u8 = [0u8; 64];
     if key.len() > 64 {
-        d := sha256::digest(key);
+        d := key.sha256_digest();
         for i in 32 {
             k[i] = d[i];
         }

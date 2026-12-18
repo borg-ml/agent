@@ -701,12 +701,12 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     stv := parse(st.content.bytes());
     check(t, contains(st.content.bytes(), b"\"active_servers\":[\"clangd\",\"gopls\",\"rust-analyzer\"]") && contains(st.content.bytes(), f"\"server\":\"gopls\",\"root\":\"{ws}/go\"".bytes()), &f"lsp_status lists the active workspaces: {st.content}");
     live := pids(&stv);
-    check(t, (live.len() == 3) && live.all(|p| alive(p.*)), "active servers are running");
+    check(t, (live.len() == 3) && live.iter().all(|p| alive(p.*)), "active servers are running");
     keep := run_tool(&mut pool, &ws, &home, "lsp_release_idle", "{\"idle_seconds\":3600}", false, now);
     check(t, contains(keep.content.bytes(), b"\"released\":[]") && (count_lines(keep.content.bytes(), b"") == 1) && contains(keep.content.bytes(), b"recent analysis"), "recently used servers are kept");
     rel := run_tool(&mut pool, &ws, &home, "lsp_release_idle", "{\"idle_seconds\":0}", false, now + 1000);
     check(t, rel.ok && ((parse(rel.content.bytes()).get("released") ?? &json::Value::Null).len() == 4), "idle servers (and the failed pyright slot) are released");
-    check(t, !live.any(|p| alive(p.*)), "released servers are stopped");
+    check(t, !live.iter().any(|p| alive(p.*)), "released servers are stopped");
     check(t, (fs::read_dir(f"{home}/lsp-preambles".bytes()) ?? fs::WalkEntry[]).len() == 0, "clangd preamble storage is removed");
     none := run_tool(&mut pool, &ws, &home, "lsp_workspace_symbols", "{\"query\":\"x\"}", false, now);
     check(t, !none.ok && contains(none.content.bytes(), b"provide a representative source path"), "workspace symbols need an active server");

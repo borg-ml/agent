@@ -88,7 +88,7 @@ pub fn random_token() -> prov_auth::AuthError!string {
 
 // The S256 PKCE challenge of `verifier`.
 pub fn pkce_challenge(verifier: &[u8]) -> string {
-    net_tunnel::b64url(&sha256::digest(verifier)).text()
+    net_tunnel::b64url(&verifier.sha256_digest()).text()
 }
 
 // application/x-www-form-urlencoded as URL query builders write it: alphanumerics and `*-._`

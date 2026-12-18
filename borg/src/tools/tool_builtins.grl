@@ -241,7 +241,7 @@ fn cstring(text: &[u8]) -> u8[] {
 }
 
 fn sha_hex(data: &[u8]) -> string {
-    sha256::hex_digest(data)
+    data.sha256_hex_digest()
 }
 
 fn is_binary(data: &[u8]) -> bool {

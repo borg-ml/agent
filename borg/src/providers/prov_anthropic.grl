@@ -184,7 +184,7 @@ fn fingerprint_text(text: &[u8]) -> string {
         sample.push_char(u.char());
     }
     sample.append(CC_VERSION.bytes());
-    hex := sha256::hex_digest(&sample);
+    hex := sample.sha256_hex_digest();
     hex[..3].text()
 }
 

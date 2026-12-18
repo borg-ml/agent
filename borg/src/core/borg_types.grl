@@ -57,8 +57,8 @@ fn hex_value(c: u8) -> u8? {
 
 fn push_hex(out: &mut u8[], byte: u8) {
     digits := b"0123456789abcdef";
-    out.push(digits[(byte >> 4).usize()]);
-    out.push(digits[(byte & 15).usize()]);
+    out.push(digits[(byte >> 4).u64()]);
+    out.push(digits[(byte & 15).u64()]);
 }
 
 // Lowercase hex of `bytes`.

@@ -417,7 +417,7 @@ impl StaticPrefix {
             e.bytes(t.description.bytes());
             e.bytes(t.input_schema_json.bytes());
         }
-        fingerprint := sha256::hex(&sha256::digest(&e.buf));
+        fingerprint := sha256::hex(&e.buf.sha256_digest());
         StaticPrefix {
             system_prompt: system_prompt.to_string(),
             tools: sorted,
