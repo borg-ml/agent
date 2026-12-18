@@ -12,8 +12,9 @@ Git comparison.
 - A `send_user_message` progress update no longer also appears as a generic "Called tool"
   row in the transcript when it arrives through an ACP client wrapper.
 - A progress update that re-delivers the step's streamed preamble (via `say` or
-  `send_user_message`) now replaces that preamble message in place instead of appearing
-  again beside it or appended inside it; standalone updates keep their own message and
+  `send_user_message`) is now dropped instead of rewriting the message already shown:
+  the preamble was streamed verbatim, so the re-delivery no longer flashes a replacement
+  or appears again beside or inside it. Standalone updates keep their own message and
   exact repeats are dropped.
 - A window left open across a borgd restart always converges back to the journal head: snapshot resync now retries with backoff instead of giving up after three failures, and the TUI keeps its subscribe request until the subscribe succeeds instead of dropping it on error and showing a stale tail.
 - A direct `exec` call from an ACP client no longer blocks borgd (and every other session)

@@ -11904,11 +11904,12 @@ impl Daemon {
     }
 
     // Commits text the model addressed to the user (`say`, `send_user_message`) as an assistant
-    // message. The block right above it may be this step's streamed preamble: the same utterance
-    // the model wrote before the call and now re-delivers here through its verbatim channel. That
-    // provisional block is replaced in place (one utterance, one block), never appended to, so the
-    // update cannot appear twice. A standalone update (no streamed preamble above it) gets its own
-    // block, and an exact repeat of the block above is dropped. Either way: a progress update.
+    // message. The block at the insertion point may be this step's streamed preamble: the same
+    // utterance the model wrote before the call, already shown verbatim and journaled, now
+    // re-delivered through its second channel. The re-delivery is dropped and the preamble
+    // stands as-is: one utterance, one block, never rewritten in front of the user. A standalone
+    // update (no streamed preamble there) gets its own block, and an exact repeat of the block
+    // above is dropped too. Either way: a progress update.
     fn show_user_text(&mut self, si: u64, text: &[u8]) {
         self.show_user_text_at(si, text, 0, 0);
     }
@@ -11937,34 +11938,20 @@ impl Daemon {
                 ins -= 1;
             }
         }
-        mut prev_id: u64 = 0;
-        mut prev_meta := "".to_string();
+        mut drop := false;
         if (ins > 0) && (self.sessions[si].blocks[ins - 1].turn == turn) {
+            was_stream := self.sessions[si].blocks[ins - 1].from_stream;
             match &self.sessions[si].blocks[ins - 1].block {
                 .Markdown(m) => {
-                    if m.text.bytes().trim() == text.trim() {
-                        return;
-                    }
-                    if self.sessions[si].blocks[ins - 1].from_stream {
-                        prev_id = self.sessions[si].blocks[ins - 1].block_id;
-                        prev_meta = m.meta.bytes().text();
+                    if (m.text.bytes().trim() == text.trim()) || was_stream {
+                        drop = true;
                     }
                 },
                 _ => {}
             }
         }
-        if prev_id != 0 {
-            was_open := self.sessions[si].blocks[ins - 1].open;
-            if !was_open {
-                self.sessions[si].blocks[ins - 1].open = true;
-            }
-            self.block_replace(si, prev_id, Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta: prev_meta }));
-            if let Some(bi) = self.live_index(si, prev_id) {
-                self.sessions[si].blocks[bi].from_stream = false;
-            }
-            if !was_open {
-                self.block_commit(si, prev_id);
-            }
+        if drop {
+            self.sessions[si].blocks[ins - 1].from_stream = false;
             return;
         }
         meta := self.assistant_meta(si);

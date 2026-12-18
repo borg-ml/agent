@@ -2228,9 +2228,9 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
     check(t, (sum_bid != 0) && (ag2_bid != 0) && (sum_bid < ag2_bid), f"parallel send_user_message block_id ({sum_bid}) precedes its ACP tool block_id ({ag2_bid})");
     check(t, !ag3_card, "wrapper-shaped send_user_message row leaves no generic tool card");
     // The step's streamed preamble and the `say` re-delivered for its tool call are one
-    // utterance: the say replaces the preamble block in place (never appended, so it cannot
-    // show twice in one message). A following standalone update keeps its own block, and an
-    // exact repeat of it is dropped.
+    // utterance: the preamble already showed verbatim, so the re-delivery is dropped and the
+    // preamble stands unrewritten (never appended, replaced, or shown twice). A following
+    // standalone update keeps its own block, and an exact repeat of it is dropped.
     d.submit_prompt(si, b"duplicate say check", false);
     d.on_provider_event(si, prov_types::ProviderEvent::TextDelta("Streamed preamble wording.".to_string()));
     (du_ok1, _) := d.dispatch_tool(si, b"send_user_message", b"{\"message\":\"Delivered say wording.\"}");
@@ -2238,20 +2238,20 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
     (du_ok3, _) := d.dispatch_tool(si, b"send_user_message", b"{\"message\":\"Second distinct update.\"}");
     _ := d.cancel_turn(si, b"done");
     mut du_say_blocks: u64 = 0;
-    mut du_say_exact := false;
-    mut du_preamble_left := false;
+    mut du_preamble_blocks: u64 = 0;
+    mut du_preamble_exact := false;
     mut du_second_blocks: u64 = 0;
     for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
         match &blk.block {
             .Markdown(m) => {
                 if contains(m.text.bytes(), b"Delivered say wording") {
                     du_say_blocks += 1;
-                    if m.text == "Delivered say wording." {
-                        du_say_exact = true;
-                    }
                 }
                 if contains(m.text.bytes(), b"Streamed preamble wording") {
-                    du_preamble_left = true;
+                    du_preamble_blocks += 1;
+                    if m.text == "Streamed preamble wording." {
+                        du_preamble_exact = true;
+                    }
                 }
                 if m.text == "Second distinct update." {
                     du_second_blocks += 1;
@@ -2260,7 +2260,7 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
             _ => {}
         }
     }
-    check(t, du_ok1 && du_ok2 && du_ok3 && (du_say_blocks == 1) && du_say_exact && !du_preamble_left && (du_second_blocks == 1), "a send_user_message re-delivery replaces its streamed preamble block in place; distinct updates stay separate and exact repeats drop");
+    check(t, du_ok1 && du_ok2 && du_ok3 && (du_say_blocks == 0) && (du_preamble_blocks == 1) && du_preamble_exact && (du_second_blocks == 1), "a send_user_message re-delivery of a streamed preamble is dropped and the preamble stands verbatim; distinct updates stay separate and exact repeats drop");
 
 
     // 2. goal.get exposes created_ms from UUIDv7 goal_id alongside updated_ms.
