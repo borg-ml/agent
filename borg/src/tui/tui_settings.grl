@@ -187,6 +187,8 @@ pub struct AccountView {
     pub kind: AccountKind,
     pub name: u8[],
     pub active: bool,
+    // Active from an environment variable; not selectable, replaceable or removable.
+    pub env: bool,
     // Whether the provider reports usage for this login, and its quota windows.
     pub usage: bool,
     pub windows: UsageWindow[],
@@ -932,7 +934,7 @@ pub fn default_name(names: &u8[][]) -> u8[] {
 fn account_names(view: &LaneView) -> u8[][] {
     mut out := u8[][];
     for a in &view.accounts {
-        out.push(a.name.copy());
+        if !a.env { out.push(a.name.copy()); }
     }
     out
 }
@@ -1027,6 +1029,7 @@ fn subscriptions(view: &LaneView) -> u64 {
 // Key-backed logins can always be removed (a dead key must be disconnectable); a browser login
 // only while another of its kind remains.
 fn removable(view: &LaneView, lane: u64, index: u64) -> bool {
+    if view.accounts[index].env { return false; }
     kind := view.accounts[index].kind;
     if lane_keys(lane, kind) {
         return true;
@@ -1040,9 +1043,18 @@ fn removable(view: &LaneView, lane: u64, index: u64) -> bool {
     same > 1
 }
 
+fn env_pin(view: &LaneView, kind: AccountKind) -> u8[] {
+    for a in &view.accounts {
+        if a.env && (a.kind == kind) {
+            return a.name.copy();
+        }
+    }
+    u8[]
+}
+
 fn active_removable(view: &LaneView, lane: u64) -> u64 {
     for i, a in &view.accounts {
-        if a.active && removable(view, lane, i) {
+        if a.active && !a.env && removable(view, lane, i) {
             return i;
         }
     }
@@ -1328,7 +1340,13 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
     for i, a in &view.accounts {
         id := SettingId::LaneAccount(At { lane, index: i });
         key_backed := lane_keys(lane, a.kind);
-        state := if a.active && key_backed {
+        state := if a.env && a.active {
+            "Active from the host environment. Unset it to switch to a saved login."
+        } else if a.env {
+            "From the host environment; overrides saved keys when this login kind is billed."
+        } else if env_pin(view, a.kind).len() != 0 {
+            "Saved login only. Unset the environment override to switch to it."
+        } else if a.active && key_backed {
             "Active login. Enter replaces its key."
         } else if a.active {
             "Turns on this provider use this login now."
@@ -1723,7 +1741,7 @@ fn opens_key_replace(v: &SettingsValues, id: SettingId) -> bool {
                 return false;
             }
             a := &v.lanes[at.lane].accounts[at.index];
-            return a.active && lane_keys(at.lane, a.kind);
+            return a.active && !a.env && lane_keys(at.lane, a.kind);
         },
         _ => { return false; }
     }
@@ -2216,7 +2234,7 @@ impl SettingsScreen {
                     return None;
                 }
                 a := &v.lanes[at.lane].accounts[at.index];
-                if a.active {
+                if a.active || a.env {
                     return None;
                 }
                 return Some(.SwitchAccount(LoginRef { lane: at.lane, kind: a.kind, account: a.name.copy() }));

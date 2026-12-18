@@ -152,6 +152,7 @@ fn account(kind: tui_settings::AccountKind, name: &str, active: bool, used: u64)
         kind,
         name: name.bytes().copy(),
         active,
+        env: false,
         usage: kind == .Subscription,
         windows,
         usage_detail: u8[],
@@ -478,6 +479,42 @@ fn secrets(st: &mut Stats) {
     s.select(.LaneBack, 1000);
     s.paste("abc", 1000);
     check(st, "a paste elsewhere searches", s.query() == "abc");
+}
+
+fn env_login(st: &mut Stats) {
+    mut pinned := account(.Subscription, "$OPENCODE_GO_API_KEY", true, 40);
+    pinned.env = true;
+    mut v := connected();
+    v.lanes[tui_settings::LANE_OPENCODE].accounts.push(pinned);
+    v.lanes[tui_settings::LANE_OPENCODE].accounts.push(account(.Subscription, "work", false, 25));
+    mut s := screen_with(v);
+    s.show_lane(tui_settings::LANE_OPENCODE);
+    s.select(.LaneAccount(tui_settings::At { lane: tui_settings::LANE_OPENCODE, index: 1 }), 1000);
+    saved_page := draw(&mut s, 160, 48, None, 1000);
+    check(st, "saved keys note that the environment override blocks switching", shows(&saved_page, "Saved login only. Unset the environment override to switch to it."));
+    s.select(.LaneAccount(tui_settings::At { lane: tui_settings::LANE_OPENCODE, index: 0 }), 1000);
+    g := draw(&mut s, 160, 48, None, 1000);
+    check(st, "an environment login is visibly active and not offered for removal", shows(&g, "● $OPENCODE_GO_API_KEY") && shows(&g, "Active from the host environment. Unset it to switch to a saved login.") && !shows(&g, "Remove $OPENCODE_GO_API_KEY"));
+    mut changed := s.is_editing();
+    for a in &press(&mut s, .Enter) {
+        match a {
+            .AddKeyAccount(_) => { changed = true; },
+            .SwitchAccount(_) => { changed = true; },
+            .RemoveAccount(_) => { changed = true; },
+            _ => {}
+        }
+    }
+    check(st, "Enter on an environment login never replaces, switches or removes it", !changed);
+    for a in &press(&mut s, .Delete) {
+        match a {
+            .AddKeyAccount(_) => { changed = true; },
+            .SwitchAccount(_) => { changed = true; },
+            .RemoveAccount(_) => { changed = true; },
+            _ => {}
+        }
+    }
+    armed := draw(&mut s, 160, 48, None, 1000);
+    check(st, "Delete never arms removal of an environment login", !changed && !shows(&armed, "Press Delete or Enter to remove"));
 }
 
 fn redeem(st: &mut Stats) {
@@ -951,6 +988,7 @@ fn main() -> u64 {
     mouse(&mut st);
     lanes(&mut st);
     secrets(&mut st);
+    env_login(&mut st);
     redeem(&mut st);
     escape_order(&mut st);
     custom_provider(&mut st);

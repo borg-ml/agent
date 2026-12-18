@@ -1015,6 +1015,7 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
         kind,
         name: text_of(a, "name"),
         active: opt_bool(a, "active") ?? false,
+        env: opt_bool(a, "env") ?? false,
         usage,
         windows,
         usage_detail,

@@ -51,6 +51,12 @@ API-key resolution order: env var → selected named key `<registry>_account_<se
 `ZAI_API_KEY` (GLM), `KIMI_API_KEY`, `BAILIAN_CODING_PLAN_API_KEY` (Qwen), `BORG_MISTRAL_VIBE_KEY`. Mistral (non-Vibe)
 reads `MISTRAL_API_KEY` only.
 
+An environment key is a separate active login named `$<ENV_VAR>`, not the saved selection. `accounts.list` marks
+it `"env":true,"active":true` and reports saved keys of that kind inactive; switching while it is set fails with
+`env_override`, leaving the stored selection untouched. Unset the variable to switch. Usage reads can name either a
+saved key or `$<ENV_VAR>` exactly: saved OpenCode Go keys resolve their own credential for `/usage` and automatic
+comparison without changing the selection; turns stay bound to the credential they started with.
+
 ### 0.2 Subscription authorities and multi-account
 
 | Provider | Authority discovery order |

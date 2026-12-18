@@ -561,6 +561,47 @@ fn lanes_suite(t: &mut Suite) {
         (keyed.billing == .ApiKey) && (keyed.expose_secret() == "sk-ant-team"),
         "keys: a selected Anthropic key bills Claude turns"
     );
+    pin_home := scratch_home("pinned_keys");
+    prov_auth::write_secret_file(
+        &f"{pin_home}/.borg/credentials.json",
+        "{\"opencode_account_red\":\"sk-red\",\"opencode_account_blue\":\"sk-blue\",\"opencode_account\":\"red\"}"
+    ).expect("write_secret_file succeeds");
+    mut pin_vars := env_for(&pin_home);
+    pin_vars.set("OPENCODE_GO_API_KEY", "sk-env");
+    mut pinned := prov_auth::AuthManager::load(pin_vars).expect("load succeeds");
+    t.eq(
+        &names(&pinned.key_accounts(.OpenCode, .Subscription)),
+        "$OPENCODE_GO_API_KEY*,blue,red",
+        "keys: an environment key is its own active login, not the saved selection"
+    );
+    env_cred := pinned.resolve(.OpenCodeGo, prov_auth::now_ms()).expect("resolve succeeds");
+    t.check(
+        (env_cred.expose_secret() == "sk-env") && (env_cred.account == "$OPENCODE_GO_API_KEY"),
+        "keys: turns bind to the environment login when it overrides saved keys"
+    );
+    t.check(
+        (pinned.key_account_secret(b"opencode", b"blue") == "sk-blue")
+            && (pinned.key_account_secret(b"opencode", b"$OPENCODE_GO_API_KEY") == "sk-env")
+            && (pinned.key_account_secret(b"opencode", b"missing") == ""),
+        "keys: a saved key and the environment key resolve separately by exact name"
+    );
+    t.check(
+        (code_of(pinned.switch_account(.OpenCode, .Subscription, b"blue", prov_auth::now_ms())) == "env_override")
+            && (pinned.store_value("opencode_account") == "red"),
+        "keys: switching under an environment override is refused and leaves the saved selection alone"
+    );
+    t.check(
+        (code_of(pinned.scope_subscription(.OpenCodeGo, b"blue", prov_auth::now_ms())) == "env_override")
+            && (pinned.store_value("opencode_account") == "red"),
+        "keys: an isolated reader cannot override the environment pin"
+    );
+    pinned.scope_subscription(.OpenCodeGo, b"$OPENCODE_GO_API_KEY", prov_auth::now_ms()).expect("scope the active environment login");
+    mut unpinned := prov_auth::AuthManager::load(env_for(&pin_home)).expect("load succeeds");
+    unpinned.scope_subscription(.OpenCodeGo, b"blue", prov_auth::now_ms()).expect("scope an inactive saved key");
+    t.check(
+        unpinned.resolve(.OpenCodeGo, prov_auth::now_ms()).expect("resolve succeeds").expose_secret() == "sk-blue",
+        "keys: an isolated reader selects the requested saved key without persisting the selection"
+    );
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");

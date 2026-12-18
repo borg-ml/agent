@@ -8155,7 +8155,7 @@ impl Daemon {
                     cred := fresh_credential(auth, provider, base, now, label)?;
                     if (cred.billing != login.billing) || (cred.source != login.source)
                         || ((login.account_id.len() > 0) && (cred.account_id != login.account_id))
-                        || ((cred.billing == .ApiKey) && (login.key_digest != sha256(cred.expose_secret().bytes()))) {
+                        || (((cred.billing == .ApiKey) || (provider == .OpenCodeGo)) && (login.key_digest != sha256(cred.expose_secret().bytes()))) {
                         return derr(b"The login for this turn changed. Check /login and retry.");
                     }
                     return cred;
@@ -8167,7 +8167,7 @@ impl Daemon {
             self.sessions[si].turn.login = Some(prov_auth::TurnLogin {
                 provider, billing: cred.billing, account: cred.account.bytes().text(),
                 account_id: cred.account_id.bytes().text(), source: cred.source.bytes().text(),
-                key_digest: if cred.billing == .ApiKey { sha256(cred.expose_secret().bytes()) } else { u8[] }
+                key_digest: if (cred.billing == .ApiKey) || (provider == .OpenCodeGo) { sha256(cred.expose_secret().bytes()) } else { u8[] }
             });
         }
         cred
@@ -8227,7 +8227,7 @@ impl Daemon {
             }
             mut key := "".to_string();
             if go {
-                cred := fresh_credential(&auth, .OpenCodeGo, &base, now, "OpenCode Go")?;
+                cred := self.turn_credential(si, &mut auth, .OpenCodeGo, &base, now, "OpenCode Go")?;
                 key = cred.expose_secret();
             } else {
                 key = auth.opencode_zen_key().0;
@@ -21905,7 +21905,8 @@ impl Daemon {
                         }
                     }
                 } else {
-                    key := reader.store_value(&f"opencode_account_{v.name}");
+                    registry := prov_auth::key_registry(lane, .Subscription);
+                    key := reader.key_account_secret(registry.bytes(), v.name.bytes());
                     if key.len() == 0 { continue; }
                     request = prov_login::quota_request(lane, key.bytes(), b"", base);
                 }
@@ -22055,26 +22056,30 @@ impl Daemon {
             }
         }
         if lane == .OpenCode {
-            key := auth.lane_key(b"opencode").0;
-            if key.len() == 0 {
-                return derr(b"OpenCode Go is not connected");
-            }
-            mut active := "default".to_string();
-            for a in &auth.key_accounts(.OpenCode, .Subscription) {
-                if a.active { active = a.name.bytes().text(); }
-            }
-            if (account.len() > 0) && (account != active.bytes()) {
-                return derr(f"{account.text()} is not the active login; switch to it to read its usage".bytes());
+            mut who := account.text();
+            mut key := "".text();
+            if account.len() == 0 {
+                cred := match auth.resolve(.OpenCodeGo, now) {
+                    c: prov_auth::Credential => c,
+                    e: prov_auth::AuthError => { return derr(e.message().bytes()); }
+                };
+                key = cred.expose_secret().text();
+                who = cred.account.bytes().text();
+            } else {
+                key = auth.key_account_secret(b"opencode", account);
+                if key.len() == 0 {
+                    return derr(f"{who.text()} is not a connected OpenCode Go login".bytes());
+                }
             }
             match prov_login::fetch_opencode_go_usage(key.bytes(), &base) {
                 data: json::Value => {
                     norm := normalize_usage(id.bytes(), &data, now);
-                    self.record_usage_ok(id.bytes(), active.bytes(), norm, now);
+                    self.record_usage_ok(id.bytes(), who.bytes(), norm, now);
                     return ();
                 },
                 e: prov_auth::AuthError => {
                     msg := e.message();
-                    self.record_usage_err(id.bytes(), active.bytes(), msg.bytes(), now);
+                    self.record_usage_err(id.bytes(), who.bytes(), msg.bytes(), now);
                     return derr(msg.bytes());
                 }
             }
@@ -23684,7 +23689,8 @@ fn model_context_window(model: &[u8], custom: &borg_config::CustomProvider[]) ->
 
 fn billing_identity(provider: prov_auth::Provider, billing: prov_auth::Billing, account: &str, source: &str) -> string {
     if billing == .Subscription {
-        return if provider == .Claude { f"Claude sub · {account}" } else { f"Codex sub · {account}" };
+        label := if provider == .Claude { "Claude sub" } else if provider == .OpenAI { "Codex sub" } else { "OpenCode Go" };
+        return f"{label} · {account}";
     }
     prefix := if provider == .Claude { "credentials.json:anthropic_key_account_" } else { "credentials.json:openai_key_account_" };
     if source.starts_with(prefix) {

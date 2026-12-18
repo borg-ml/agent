@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- OpenCode Go saved keys report their own usage without switching the selected key. An environment key appears separately as the active `$<ENV_VAR>` login, prevents switching while set, and keeps running turns on their original key.
+
 - The optional F7 desktop terminal shows a draggable history scrollbar. Click the track to jump, or drag back to the bottom for live input. The alternate screen keeps its own input.
 
 - `borg.show_html(html, snapshot=True)` (Bun: `{snapshot: true}`) publishes a static PNG alongside HTML source for mobile and other clients. Requires the optional isolated renderer. Private previews and source-only publication are unchanged.

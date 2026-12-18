@@ -137,7 +137,7 @@ fn mono_ms() -> u64 {
 
 fn env_names() -> string[] {
     mut out := string[];
-    for name in "HOME BORG_HOME CODEX_HOME XDG_DATA_HOME CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR BORG_CLAUDE_CONFIG_DIR BORG_OPENAI_AUTH_FILE BORG_SUBSCRIPTION ANTHROPIC_API_KEY OPENAI_API_KEY OPENCODE_GO_API_KEY OPENCODE_AUTH_CONTENT OPENROUTER_API_KEY VERCEL_AI_GATEWAY_API_KEY ZAI_API_KEY KIMI_API_KEY BAILIAN_CODING_PLAN_API_KEY SSH_CONNECTION SSH_TTY DISPLAY WAYLAND_DISPLAY"
+    for name in "HOME BORG_HOME CODEX_HOME XDG_DATA_HOME CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR BORG_CLAUDE_CONFIG_DIR BORG_OPENAI_AUTH_FILE BORG_SUBSCRIPTION ANTHROPIC_API_KEY OPENAI_API_KEY OPENCODE_GO_API_KEY OPENCODE_AUTH_CONTENT OPENROUTER_API_KEY VERCEL_AI_GATEWAY_API_KEY ZAI_API_KEY KIMI_API_KEY BAILIAN_CODING_PLAN_API_KEY BORG_MISTRAL_VIBE_KEY SSH_CONNECTION SSH_TTY DISPLAY WAYLAND_DISPLAY"
         .bytes()
         .split_whitespace() {
         out.push(name.text());
@@ -1468,8 +1468,11 @@ fn key_env(registry: &[u8]) -> &static str {
         "openrouter" => {
             return "OPENROUTER_API_KEY";
         },
-        _ => {
+        "vercel" => {
             return "VERCEL_AI_GATEWAY_API_KEY";
+        },
+        _ => {
+            return "";
         }
     }
 }
@@ -1481,7 +1484,8 @@ fn plan_lane(lane: Lane) -> bool {
 // One named key.
 pub struct KeyAccount {
     pub name: string,
-    pub active: bool
+    pub active: bool,
+    pub env: bool
 }
 
 // What happens when a lane has several connected subscriptions. Stored with v1's ids.
@@ -1782,6 +1786,36 @@ impl AuthManager {
         ("".text(), "".text())
     }
 
+    // The environment variable currently overriding a key registry, or "".
+    pub fn key_env_override(&self, registry: &[u8]) -> string {
+        name := key_env(registry);
+        if (name.len() > 0) && (self.env.get(name.bytes()).len() > 0) {
+            return name.text();
+        }
+        "".text()
+    }
+
+    // A saved named key by exact name, without reading or changing the selection.
+    pub fn named_key_secret(&self, registry: &[u8], name: &[u8]) -> string {
+        if !valid_account_name(name) || name.starts_with(b"used_") || (name == b"strategy") {
+            return "".text();
+        }
+        for n in self.named_keys(registry) {
+            if n.bytes() == name {
+                return self.store.get(&f"{registry.text()}_account_{name.text()}").trim().text();
+            }
+        }
+        "".text()
+    }
+
+    pub fn key_account_secret(&self, registry: &[u8], name: &[u8]) -> string {
+        env_name := self.key_env_override(registry);
+        if (env_name.len() > 0) && (name == f"${env_name}".bytes()) {
+            return self.env.get(env_name.bytes());
+        }
+        self.named_key_secret(registry, name)
+    }
+
     fn key_credential(&self, provider: Provider, registry: &[u8]) -> AuthError!Credential {
         (key, source) := self.lane_key(registry);
         if key.len() == 0 {
@@ -1961,10 +1995,18 @@ impl AuthManager {
         if key.len() == 0 {
             return AuthError::NotConfigured("no OpenCode Go key".text());
         }
+        env_name := self.key_env_override(b"opencode");
+        mut account := "default".text();
+        prefix := "credentials.json:opencode_account_";
+        if env_name.len() > 0 {
+            account = f"${env_name}";
+        } else if source.bytes().starts_with(prefix.bytes()) && (source.len() > prefix.len()) {
+            account = source[prefix.len()..].text();
+        }
         Credential {
             provider: .OpenCodeGo,
             billing: .Subscription,
-            account: "default".text(),
+            account,
             account_id: "".text(),
             source,
             expires_at_ms: 0,
@@ -2034,6 +2076,18 @@ impl AuthManager {
     // reads this same snapshot; never persist the selection or fall back to an API key.
     pub fn scope_subscription(&mut self, provider: Provider, name: &[u8], now: u64) -> AuthError!() {
         if name.len() == 0 { return (); }
+        if provider == .OpenCodeGo {
+            env_name := self.key_env_override(b"opencode");
+            if env_name.len() > 0 {
+                if name == f"${env_name}".bytes() { return (); }
+                return AuthError::EnvOverride(f"{env_name} pins a different login");
+            }
+            if self.named_key_secret(b"opencode", name).len() == 0 {
+                return AuthError::UnknownAccount(f"no OpenCode Go key named {name.text()}");
+            }
+            self.store.set(b"opencode_account", name);
+            return ();
+        }
         for a in self.accounts(provider, now) {
             if (a.name != name) || (a.authority.len() == 0) { continue; }
             pinned := override_env(provider);
@@ -2163,18 +2217,27 @@ impl AuthManager {
                 }
             }
             active := name == selected;
-            out.insert(at, KeyAccount { name, active });
+            out.insert(at, KeyAccount { name, active, env: false });
         }
         out
     }
 
     // The named keys of a lane's `kind` logins, sorted, the one turns spend marked active.
+    // An environment override is an active login in its own right, never a saved selection.
     pub fn key_accounts(&self, lane: Lane, kind: AccountKind) -> KeyAccount[] {
         registry := key_registry(lane, kind);
         if registry.len() == 0 {
             return KeyAccount[];
         }
-        self.registry_accounts(registry.bytes())
+        mut out := self.registry_accounts(registry.bytes());
+        env_name := self.key_env_override(registry.bytes());
+        if env_name.len() > 0 {
+            for a in &mut out {
+                a.active = false;
+            }
+            out.insert(0, KeyAccount { name: f"${env_name}", active: true, env: true });
+        }
+        out
     }
 
     fn key_registry_for(lane: Lane, kind: AccountKind) -> AuthError!string {
@@ -2350,6 +2413,10 @@ impl AuthManager {
     ) -> AuthError!() {
         registry := key_registry(lane, kind);
         if registry.len() > 0 {
+            env_name := self.key_env_override(registry.bytes());
+            if env_name.len() > 0 {
+                return AuthError::EnvOverride(f"{env_name} is set; unset it to switch accounts");
+            }
             mut found := false;
             mut active := false;
             for a in &self.registry_accounts(registry.bytes()) {
@@ -2448,11 +2515,14 @@ impl AuthManager {
     }
 
     fn key_views(&self, lane: Lane, kind: AccountKind, billing: &[u8], out: &mut json::Value[]) {
+        registry := key_registry(lane, kind);
+        if registry.len() == 0 { return; }
         for a in self.key_accounts(lane, kind) {
             mut o := prov_types::JsonObject::new();
             o.str("kind", kind_name(kind).bytes());
             o.str("name", &a.name);
             o.set("active", .Bool(a.active && (billing == kind_name(kind))));
+            if a.env { o.set("env", .Bool(true)); }
             out.push(o.value());
         }
     }

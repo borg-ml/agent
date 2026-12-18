@@ -150,6 +150,8 @@ fn daemon_cfg(root: &str, mock: &str) -> rt_daemon::DaemonConfig {
     env.push(hdr("XDG_CONFIG_HOME", &f"{root}/home/.config"));
     env.push(hdr("ANTHROPIC_API_KEY", ""));
     env.push(hdr("OPENAI_API_KEY", ""));
+    env.push(hdr("OPENCODE_GO_API_KEY", ""));
+    env.push(hdr("OPENROUTER_API_KEY", ""));
     c.env = env;
     c
 }
@@ -796,6 +798,37 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(json::to_text(&sub(&other, b"report")).bytes(), b"\"used_percent\":13"), "usage: reads the requested inactive subscription");
     control_ok(&mut ctl, &mut d, t, "usage.redeem_reset", "{\"lane\":\"claude\",\"account\":\"spare\",\"program\":\"cedar_ember\",\"grant_id\":\"spare\"}", &none);
     check(t, read_text(&f"{root}/home/.borg/credentials.json") == before, "usage and reset leave the selected login and billing alone");
+    control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"opencode\",\"kind\":\"subscription\",\"account\":\"red\",\"api_key\":\"sk-go-red\"}", &none);
+    control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"opencode\",\"kind\":\"subscription\",\"account\":\"blue\",\"api_key\":\"sk-go-blue\"}", &none);
+    keys_before := read_text(&f"{root}/home/.borg/credentials.json");
+    og := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"opencode\"}", &none);
+    og_lane := json::to_text(&lane_of(&sub(&og, b"lanes"), b"opencode"));
+    check(t, contains(og_lane.bytes(), b"\"name\":\"blue\",\"active\":true") && contains(og_lane.bytes(), b"\"used_percent\":13") && !contains(og_lane.bytes(), b"\"used_percent\":77"), f"opencode: active saved key reads its own usage ({og_lane})");
+    og_red := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"opencode\",\"account\":\"red\",\"report\":true}", &none);
+    check(t, contains(json::to_text(&sub(&og_red, b"report")).bytes(), b"\"used_percent\":77") && contains(json::to_text(&lane_of(&sub(&og_red, b"lanes"), b"opencode")).bytes(), b"\"name\":\"blue\",\"active\":true"), "opencode: inactive saved key usage does not switch the selection");
+    check(t, read_text(&f"{root}/home/.borg/credentials.json") == keys_before && !contains(json::to_text(&og_red).bytes(), b"sk-go-blue") && !contains(json::to_text(&og_red).bytes(), b"sk-go-red"), "opencode: reads keep saved selection and secrets contained");
+    control_ok(&mut ctl, &mut d, t, "accounts.switch", "{\"lane\":\"opencode\",\"kind\":\"subscription\",\"account\":\"red\"}", &none);
+    og_switched := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"opencode\"}", &none);
+    og_red_lane := json::to_text(&lane_of(&sub(&og_switched, b"lanes"), b"opencode"));
+    check(t, contains(og_red_lane.bytes(), b"\"name\":\"red\",\"active\":true") && contains(og_red_lane.bytes(), b"\"used_percent\":77"), "opencode: switching selects the saved key whose usage is now read");
+    d.cfg.env.push(hdr("OPENCODE_GO_API_KEY", "sk-go-env"));
+    env_list := control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
+    mut env_active := false;
+    mut saved_inactive := true;
+    if let Some(accts) = lane_of(&sub(&env_list, b"lanes"), b"opencode").get("accounts") {
+        if let Some(items) = accts.as_array() {
+            for a in items {
+                if (rt_daemon::jget_str(a, b"name") == "$OPENCODE_GO_API_KEY") && rt_daemon::jget_bool(a, b"env") && rt_daemon::jget_bool(a, b"active") { env_active = true; }
+                if (rt_daemon::jget_str(a, b"name") == "red") && rt_daemon::jget_bool(a, b"active") { saved_inactive = false; }
+            }
+        }
+    }
+    check(t, env_active && saved_inactive, "opencode: accounts.list separates the active environment key from the saved selection");
+    env_stored := read_text(&f"{root}/home/.borg/credentials.json");
+    env_fetch := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"opencode\"}", &none);
+    check(t, contains(json::to_text(&lane_of(&sub(&env_fetch, b"lanes"), b"opencode")).bytes(), b"\"name\":\"$OPENCODE_GO_API_KEY\",\"active\":true,\"env\":true") && (read_text(&f"{root}/home/.borg/credentials.json") == env_stored), "opencode: the environment key reads usage without changing the saved selection");
+    blocked := control(&mut ctl, &mut d, t, "accounts.switch", "{\"lane\":\"opencode\",\"kind\":\"subscription\",\"account\":\"blue\"}", &none);
+    check(t, !rt_daemon::jget_bool(&blocked, b"ok") && contains(text_at(&blocked, b"error").bytes(), b"OPENCODE_GO_API_KEY") && (read_text(&f"{root}/home/.borg/credentials.json") == env_stored), "opencode: switching is refused under the environment override without changing the saved selection");
 
     de := control_ok(&mut ctl, &mut d, t, "dictation.ensure", "", &none);
     check(t, de.get("ready").is_some() && de.get("accel").is_some() && de.get("gpu").is_some() && de.get("hotkey").is_some() && !rt_daemon::jget_bool(&de, b"enabled"), "dictation.ensure: the shared contract");
@@ -1962,6 +1995,10 @@ class H(http.server.BaseHTTPRequestHandler):
             if self.headers.get('authorization') == 'Bearer sk-ant-oat-spare':
                 return self.reply(200, {'five_hour': {'utilization': 13.0}})
             return self.reply(200, {'five_hour': {'utilization': 42.0, 'resets_at': '2030-01-01T00:00:00Z'}, 'cedar_ember': {'next_grant_id': 'grant-1', 'grants': [{'id': 'grant-1', 'resets_left': 1, 'ends_at': '2030-01-01T00:00:00Z', 'clears': ['five_hour'], 'usable_now': True}]}})
+        if self.path == '/zen/go/v1/usage':
+            auth = self.headers.get('authorization', '')
+            pct = {'Bearer sk-go-blue': 13, 'Bearer sk-go-red': 77}.get(auth, 0)
+            return self.reply(200, {'usage': {'rolling': {'percent': pct, 'resetsAt': '2030-01-01T00:00:00Z', 'status': 'ok'}, 'weekly': {'percent': pct, 'resetsAt': '2030-01-02T00:00:00Z', 'status': 'ok'}}})
         return self.reply(404, {'error': 'no route'})
     def do_POST(self):
         n = int(self.headers.get('content-length') or 0)
