@@ -270,6 +270,13 @@ impl Browser {
                 }
             },
             .Strategy(s) => { self.set_account_strategy(&s.lane, &s.strategy); },
+            .Remove(r) => {
+                if r.custom {
+                    self.remove_custom_account(&r.provider_id, &r.account);
+                } else {
+                    self.remove_account(&r.lane, &r.kind, &r.account);
+                }
+            },
             .None => {}
         }
     }
@@ -335,6 +342,18 @@ impl Browser {
         if !self.begin_account_switch() { return; }
         payload := f"{{\"lane\":\"{lane}\",\"strategy\":\"{strategy}\"}}";
         self.account_call("accounts.strategy", &payload);
+    }
+
+    fn remove_account(&mut self, lane: &str, kind: &str, account: &str) {
+        if !self.begin_account_switch() { return; }
+        payload := f"{{\"lane\":\"{lane}\",\"kind\":\"{kind}\",\"account\":\"{account}\"}}";
+        self.account_call("accounts.remove", &payload);
+    }
+
+    fn remove_custom_account(&mut self, provider_id: &str, account: &str) {
+        if !self.begin_account_switch() { return; }
+        payload := f"{{\"provider_id\":\"{provider_id}\",\"name\":\"{account}\"}}";
+        self.account_call("accounts.custom_key.remove", &payload);
     }
 
     fn account_call(&mut self, method: &str, payload: &str) -> bool {
@@ -427,6 +446,9 @@ impl Browser {
                 strategy := self.accounts.lanes[self.accounts.lane].strategy.to_string();
                 self.accounts.strategy_changed(&strategy);
             }
+        } else if method == "accounts.remove" || method == "accounts.custom_key.remove" {
+            if who.len() > 0 { self.accounts.removed(&who); }
+            self.reset_status();
         }
         if self.accounts.open && self.accounts.usage_pending {
             self.account_due = net_tunnel::now_ms() + 250;

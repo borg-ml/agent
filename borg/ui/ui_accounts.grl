@@ -26,12 +26,21 @@ pub struct StrategyChange {
     pub strategy: string
 }
 
+pub struct RemoveLogin {
+    pub lane: string,
+    pub kind: string,
+    pub account: string,
+    pub custom: bool = false,
+    pub provider_id: string = ""
+}
+
 pub enum Request {
     None,
     Close,
     Refresh,
     Switch(SwitchLogin),
-    Strategy(StrategyChange)
+    Strategy(StrategyChange),
+    Remove(RemoveLogin)
 }
 
 pub struct Account {
@@ -72,7 +81,8 @@ pub struct Accounts {
     pub usage_pending: bool = false,
     pub notice: string = "",
     pub error: string = "",
-    pub pending_switch: string = ""
+    pub pending_switch: string = "",
+    pending_remove: string = ""
 }
 
 fn text_at(v: &json::Value, key: &str) -> string {
@@ -374,6 +384,7 @@ impl Accounts {
         self.error = "".to_string();
         self.reading = true;
         self.pending_switch = "".to_string();
+        self.pending_remove = "".to_string();
         self.lane_id = provider_lane(provider);
         if self.lane_id.len() == 0 {
             p := provider.trim().to_lower();
@@ -388,6 +399,7 @@ impl Accounts {
     pub fn close(&mut self) {
         self.open = false;
         self.pending_switch = "".to_string();
+        self.pending_remove = "".to_string();
         self.notice = "".to_string();
         self.error = "".to_string();
     }
@@ -430,6 +442,7 @@ impl Accounts {
     }
 
     pub fn apply(&mut self, document: &json::Value) {
+        self.pending_remove = "".to_string();
         mut lanes := Lane[];
         match document.get("lanes") {
             Some(x) => {
@@ -476,18 +489,30 @@ impl Accounts {
         self.error = message.to_string();
         self.notice = "".to_string();
         self.pending_switch = "".to_string();
+        self.pending_remove = "".to_string();
         self.reading = false;
     }
 
     pub fn switched(&mut self, account: &str) {
         self.pending_switch = "".to_string();
+        self.pending_remove = "".to_string();
         self.selected = account.to_string();
         self.focus();
         self.error = "".to_string();
         self.notice = f"Selected {account} for new turns.";
     }
 
+    pub fn removed(&mut self, account: &str) {
+        self.pending_switch = "".to_string();
+        self.pending_remove = "".to_string();
+        self.selected = "".to_string();
+        self.error = "".to_string();
+        self.focus();
+        self.notice = f"Removed {account}.";
+    }
+
     pub fn strategy_changed(&mut self, strategy: &str) {
+        self.pending_remove = "".to_string();
         self.error = "".to_string();
         self.notice = f"New turns switch with {strategy_label(strategy).to_lower()}.";
     }
@@ -498,6 +523,7 @@ impl Accounts {
         if next < 0 { next = 0; }
         if next >= self.lanes.len().i64() { next = self.lanes.len().i64() - 1; }
         if next.u64() == self.lane { return; }
+        self.pending_remove = "".to_string();
         self.lane = next.u64();
         self.lane_id = self.lanes[self.lane].id.to_string();
         self.cursor = 0;
@@ -508,6 +534,7 @@ impl Accounts {
     }
 
     fn activate(&mut self) -> Request {
+        self.pending_remove = "".to_string();
         if self.lane >= self.lanes.len() { return .None; }
         lane := &self.lanes[self.lane];
         if self.cursor >= lane.accounts.len() { return .None; }
@@ -544,6 +571,7 @@ impl Accounts {
     }
 
     pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
+        if (code != 76) || ((mods & 0xfc3) != 0) { self.pending_remove = "".to_string(); }
         if (code == 43) && (mods & 0xfc0) == 0 {
             if repeat != 0 || self.lanes.len() == 0 || self.count() == 0 { return .None; }
             n := self.count();
@@ -580,6 +608,35 @@ impl Accounts {
             self.error = "".to_string();
             self.notice = "Updating switching policy…".to_string();
             return .Strategy(StrategyChange { lane: lane.id.to_string(), strategy: next });
+        }
+        if code == 76 {
+            if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() || self.count() == 0 { return .None; }
+            lane := &self.lanes[self.lane];
+            if self.cursor >= lane.accounts.len() { return .None; }
+            a := &lane.accounts[self.cursor];
+            if a.env {
+                self.pending_remove = "".to_string();
+                self.error = f"{a.name} is active from the host environment and cannot be removed. Unset it on the host.".to_string();
+                return .None;
+            }
+            key := f"{lane.id}:{a.kind}:{a.name}";
+            if self.pending_remove != key {
+                self.pending_remove = key;
+                self.error = "".to_string();
+                self.notice = f"Press Delete again to remove {a.name} from {lane.label}.";
+                return .None;
+            }
+            self.pending_remove = "".to_string();
+            self.pending_switch = a.name.to_string();
+            self.error = "".to_string();
+            self.notice = f"Removing {a.name}…";
+            return .Remove(RemoveLogin {
+                lane: lane.id.to_string(),
+                kind: a.kind.to_string(),
+                account: a.name.to_string(),
+                custom: lane.custom,
+                provider_id: lane.provider_id.to_string()
+            });
         }
         if self.lanes.len() == 0 || self.count() == 0 { return .None; }
         if code == 80 { self.shift_lane(-1); return .None; }
@@ -622,6 +679,7 @@ impl Accounts {
     }
 
     pub fn click(&mut self, x: i64, y: i64, width: i64, height: i64) -> Request {
+        self.pending_remove = "".to_string();
         if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
         if y >= 54 && y < 90 {
             if x >= 20 && x < 60 { self.shift_lane(-1); return .None; }
@@ -768,15 +826,24 @@ impl Accounts {
         }
         mut can_strategy := false;
         if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && self.lanes[self.lane].strategy.len() > 0 { can_strategy = true; }
-        mut hint := "";
-        if can_strategy {
-            if width >= 620 { hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login    S  Strategy    R  Refresh usage    Esc  Close"; }
-            else if width >= 440 { hint = "↑↓ Select   ←→ Provider   Enter Switch   S Strategy   R Refresh   Esc Close"; }
-            else { hint = "↑↓   ←→   Enter   S   R   Esc"; }
+        mut can_remove := false;
+        if self.lane < self.lanes.len() && self.cursor < self.lanes[self.lane].accounts.len() && !self.lanes[self.lane].accounts[self.cursor].env { can_remove = true; }
+        mut hint := "".to_string();
+        if width >= 620 {
+            hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login".to_string();
+            if can_strategy { hint.append("    S  Strategy"); }
+            if can_remove { hint.append("    Del  Remove"); }
+            hint.append("    R  Refresh usage    Esc  Close");
+        } else if width >= 440 {
+            hint = "↑↓ Select   ←→ Provider   Enter Switch".to_string();
+            if can_strategy { hint.append("   S Strategy"); }
+            if can_remove { hint.append("   Del Remove"); }
+            hint.append("   R Refresh   Esc Close");
         } else {
-            if width >= 620 { hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login    R  Refresh usage    Esc  Close"; }
-            else if width >= 440 { hint = "↑↓ Select   ←→ Provider   Enter Switch   R Refresh   Esc Close"; }
-            else { hint = "↑↓   ←→   Enter   R   Esc"; }
+            hint = "↑↓   ←→   Enter".to_string();
+            if can_strategy { hint.append("   S"); }
+            if can_remove { hint.append("   Del"); }
+            hint.append("   R   Esc");
         }
         w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
         if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }

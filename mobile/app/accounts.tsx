@@ -2,7 +2,7 @@
 // refuses blocked saved keys with the reason, and switches new turns through borg.control.
 import { router } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Badge, Button, Card, SectionTitle } from "../src/components/ui.tsx";
 import { useBorg } from "../src/context/BorgProvider.tsx";
 import {
@@ -11,6 +11,7 @@ import {
   defaultLaneId,
   nextStrategy,
   parseAccountsModel,
+  removeCall,
   strategyCall,
   strategyLabel,
   switchBlocker,
@@ -174,6 +175,50 @@ export default function Accounts() {
     [client, busy],
   );
 
+  const remove = useCallback(
+    (lane: AccountLane, account: AccountRow) => {
+      const activeClient = client;
+      if (!activeClient || busy) return;
+      const call = removeCall(lane, account);
+      if (!call) {
+        setError("Host environment logins cannot be removed; unset the variable on the host.");
+        return;
+      }
+      Alert.alert(
+        `Remove ${account.name}?`,
+        `Delete the saved login from ${lane.label}. Existing session history stays intact.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Remove",
+            style: "destructive",
+            onPress: () => {
+              void (async () => {
+                const mine = ++requestSeq.current;
+                setBusy(true);
+                setError(undefined);
+                setNotice(`Removing ${account.name} from ${lane.label}…`);
+                try {
+                  const reply = await activeClient.callControl(call.method, call.params);
+                  if (mine !== requestSeq.current) return;
+                  if (!reply.ok) throw new Error(reply.error || "The host refused to remove the login");
+                  const next = parseAccountsModel(reply.result);
+                  setModel(next);
+                  setNotice(`${account.name} removed from ${lane.label}.`);
+                } catch (e) {
+                  if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
+                } finally {
+                  if (mine === requestSeq.current) setBusy(false);
+                }
+              })();
+            },
+          },
+        ],
+      );
+    },
+    [client, busy],
+  );
+
   if (status === "unavailable") {
     return (
       <View style={[s.center, { backgroundColor: p.bg }]}>
@@ -255,7 +300,21 @@ export default function Accounts() {
                 </Card>
               ) : (
                 lane.accounts.map((account) => (
-                  <AccountRowView key={`${account.kind}:${account.name}`} lane={lane} account={account} p={p} disabled={!client || busy} onPress={() => void select(lane, account)} />
+                  <View key={`${account.kind}:${account.name}`} style={s.account}>
+                    <AccountRowView lane={lane} account={account} p={p} disabled={!client || busy} onPress={() => void select(lane, account)} />
+                    {removeCall(lane, account) ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Remove ${account.name} from ${lane.label}`}
+                        accessibilityState={{ disabled: !client || busy }}
+                        disabled={!client || busy}
+                        onPress={() => remove(lane, account)}
+                        style={s.remove}
+                      >
+                        <Text style={{ color: p.error, fontSize: 12, fontWeight: "600" }}>Remove saved login</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
                 ))
               )}
               <SectionTitle>Host environment</SectionTitle>
@@ -279,6 +338,8 @@ const s = StyleSheet.create({
   chips: { gap: space.sm, paddingVertical: space.xs },
   chip: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: space.sm },
   laneMeta: { fontSize: 13 },
+  account: { gap: 2 },
+  remove: { alignSelf: "flex-end", paddingVertical: 2, paddingHorizontal: 4 },
   item: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, padding: space.md, gap: space.xs },
   itemTop: { flexDirection: "row", alignItems: "center", gap: space.sm },
   dot: { width: 8, height: 8, borderRadius: 4 },

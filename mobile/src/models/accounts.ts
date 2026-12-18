@@ -201,6 +201,12 @@ export function switchBlocker(lane: AccountLane, account: AccountRow): string | 
   return undefined;
 }
 
+export function removeCall(lane: AccountLane, account: AccountRow): { readonly method: "accounts.remove" | "accounts.custom_key.remove"; readonly params: { readonly lane?: string; readonly kind?: AccountKind; readonly provider_id?: string; readonly account?: string; readonly name?: string } } | undefined {
+  if (account.env) return undefined;
+  if (lane.custom) return lane.providerId ? { method: "accounts.custom_key.remove", params: { provider_id: lane.providerId, name: account.name } } : undefined;
+  return { method: "accounts.remove", params: { lane: lane.id, kind: account.kind, account: account.name } };
+}
+
 export function switchCall(lane: AccountLane, account: AccountRow): { readonly method: string; readonly params: Record<string, unknown> } | undefined {
   if (account.active) return undefined;
   if (lane.custom) return lane.providerId ? { method: "accounts.custom_key.switch", params: { provider_id: lane.providerId, name: account.name } } : undefined;

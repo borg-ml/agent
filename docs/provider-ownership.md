@@ -152,11 +152,15 @@ their starting login, key and custom endpoint.
   state without leaving the chat. Enter switches the highlighted login and S
   cycles the provider's Manual / Most headroom / Soonest reset switching policy
   through `accounts.switch` / `accounts.custom_key.switch` / `accounts.strategy`.
+  Delete removes a saved login after a second Delete confirmation through
+  `accounts.remove` / `accounts.custom_key.remove`.
 - **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
   same `accounts.list` / `usage.fetch` daemon state, switches through
-  `accounts.switch` / `accounts.custom_key.switch`, and offers the same
-  switching-policy cycle through `accounts.strategy`. The screen is available
-  in the native Expo development build, not Expo Go or a browser fallback.
+  `accounts.switch` / `accounts.custom_key.switch`, offers the same
+  switching-policy cycle through `accounts.strategy`, and removes saved logins
+  after a native confirmation through `accounts.remove` /
+  `accounts.custom_key.remove`. The screen is available in the native Expo
+  development build, not Expo Go or a browser fallback.
 - **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI
   `/login`, CLI/remote clients and native UIs share one credential store and
   selection. A host or workflow without a native account screen uses the TUI

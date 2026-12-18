@@ -41,7 +41,10 @@ Highlighting a row (or clicking it once) only selects it for inspection;
 Enter, or clicking the highlighted row again, changes the login for new
 turns. Press S to cycle the provider’s automatic switching policy (Manual,
 Most headroom or Soonest reset); it applies to new turns and never changes
-billing or the running login. Running turns stay on their original login and custom endpoint. An environment
+billing or the running login. Delete removes a saved login after a second
+Delete confirmation; provider and custom-provider rows are removed through the
+daemon, while host environment logins are refused with the reason. Running
+turns stay on their original login and custom endpoint. An environment
 API-key login appears as `$NAME`, and a pinned Claude/ChatGPT authority outside
 saved accounts appears as `$BORG_CLAUDE_CONFIG_DIR` or
 `$BORG_OPENAI_AUTH_FILE`. They can be selected to change billing kind (for

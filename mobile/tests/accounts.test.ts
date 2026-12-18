@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, defaultLaneId, nextStrategy, parseAccountsModel, strategyCall, strategyLabel, switchBlocker, switchCall } from "../src/models/accounts.ts";
+import { accountState, accountSummary, defaultLaneId, nextStrategy, parseAccountsModel, removeCall, strategyCall, strategyLabel, switchBlocker, switchCall } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -59,6 +59,15 @@ describe("accounts model", () => {
     const m = parseAccountsModel(doc);
     expect(strategyCall(m.lanes[0]!)).toEqual({ method: "accounts.strategy", params: { lane: "claude", strategy: "headroom" } });
     expect(strategyCall(m.lanes[2]!)).toBeUndefined();
+  });
+
+  test("builds removal calls for saved built-in and custom logins but not environment logins", () => {
+    const m = parseAccountsModel(doc);
+    const claude = m.lanes[0]!;
+    expect(removeCall(claude, claude.accounts[0]!)).toEqual({ method: "accounts.remove", params: { lane: "claude", kind: "subscription", account: "default" } });
+    expect(removeCall(claude, claude.accounts[1]!)).toBeUndefined();
+    const custom = m.lanes[2]!;
+    expect(removeCall(custom, custom.accounts[1]!)).toEqual({ method: "accounts.custom_key.remove", params: { provider_id: "myco", name: "alt" } });
   });
 
   test("blocks saved keys pinched by an environment login but allows selecting the environment login", () => {
