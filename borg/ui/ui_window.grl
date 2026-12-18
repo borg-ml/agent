@@ -127,6 +127,17 @@ impl Image {
     }
 }
 
+// Terminal cells have one style, but can have many more distinct shapes
+// than the rest of the window. Cache the complete cluster, not a codepoint.
+struct Tile {
+    text: string, w: i64, h: i64, left: i64, top: i64
+}
+struct Atlas {
+    texture: u64 = 0, unavailable: bool = false, tiles: Tile[] = [], next: [64]u64 = [0; 64]
+}
+extern "C" lib "SDL3" as "SDL_UpdateTexture" fn update_tile(t: u64, rect: &mut Clip, pixels: CPtr, pitch: i32) -> u8;
+extern "C" lib "SDL3" fn SDL_SetTextureScaleMode(t: u64, mode: i32) -> u8;
+
 struct Label {
     text: string, visual: bool, code: bool, px: f64, weight: f64, optical_pt: f64, texture: u64,
     w: i64, h: i64, left: i64, top: i64
@@ -139,6 +150,7 @@ extern "C" lib "SDL3" fn SDL_SetCursor(cursor: u64) -> u8;
 extern "C" lib "SDL3" fn SDL_DestroyCursor(cursor: u64);
 
 pub struct Window {
+    cells: Atlas = Atlas { .. },
     pointer: Pointer = .Default,
     cursors: [4]u64 = [0; 4],
     handle: u64, renderer: u64,
@@ -263,6 +275,7 @@ impl Window {
                 // and review controls reachable rather than cropping them.
                 fit := (w.value.f64() / 360.0).min(h.value.f64() / 320.0);
                 s := (base * self.prefs.zoom).min(fit.max(base));
+                if s != self.scale { self.clear_cells(); }
                 self.scale = s;
                 self.width = (w.value.f64() / s).i64();
                 self.height = (h.value.f64() / s).i64();
@@ -381,6 +394,7 @@ impl Window {
     }
 
     pub fn toggle_contrast(&mut self) {
+        self.clear_cells();
         self.contrast = !self.contrast;
         for l in &self.labels { unsafe { SDL_DestroyTexture(l.texture); } }
         self.labels.clear();
@@ -395,6 +409,14 @@ impl Window {
         None
     }
 
+    fn lift(pixels: &mut u8[]) {
+        for i in pixels.len() / 4 {
+            p := 4 * i + 3;
+            a := pixels[p].u32();
+            pixels[p] = (a + (a * (255 - a) + 637) / 1275).wrap_u8();
+        }
+    }
+
     fn upload(&mut self, text: &str, style: ui_type::Style, code: bool, visual: bool, run: &ui_type::Run) -> u64? {
         if run.rgba.len() > 1048576 { return None; }
         // Lift mid-coverage edges on the dark surface without expanding the
@@ -402,11 +424,7 @@ impl Window {
         mut adjusted := u8[];
         if self.contrast && !(visual && text.starts_with("color:")) {
             adjusted = run.rgba.copy();
-            for i in adjusted.len() / 4 {
-                p := 4 * i + 3;
-                a := adjusted[p].u32();
-                adjusted[p] = (a + (a * (255 - a) + 637) / 1275).wrap_u8();
-            }
+            Window::lift(&mut adjusted);
         }
         unsafe {
             tex := SDL_CreateTexture(self.renderer, 0x16762004, 0, run.w.i32(), run.h.i32());
@@ -432,6 +450,62 @@ impl Window {
 
     pub fn label(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64) {
         self.draw(x, baseline, width, text, rgb, size, weight, false);
+    }
+
+    fn clear_cells(&mut self) {
+        if self.cells.texture != 0 {
+            unsafe { SDL_DestroyTexture(self.cells.texture); }
+        }
+        self.cells = Atlas { .. };
+    }
+
+    fn tile(&mut self, text: &str) -> u64? {
+        // 32 by 16 fixed 40px slots, eight ways per bucket. Never sample
+        // across slots. Oversized outlines use the ordinary label path.
+        if self.cells.unavailable { return None; }
+        if self.cells.texture == 0 {
+            self.cells.unavailable = true;
+            unsafe {
+                t := SDL_CreateTexture(self.renderer, 0x16762004, 0, 1280, 640);
+                if t == 0 { return None; }
+                if SDL_SetTextureBlendMode(t, 1) == 0 || SDL_SetTextureScaleMode(t, 0) == 0 {
+                    SDL_DestroyTexture(t);
+                    return None;
+                }
+                self.cells.texture = t;
+                self.cells.unavailable = false;
+            }
+            for _ in 512 { self.cells.tiles.push(Tile { text: "".to_string(), w: 0, h: 0, left: 0, top: 0 }); }
+        }
+        mut bucket: u64 = 0;
+        for b in text.bytes() { bucket = (bucket * 11 + b.u64()) % 64; }
+        for j in 8 {
+            i := bucket * 8 + j;
+            if self.cells.tiles[i].text == text { return Some(i); }
+        }
+        style := ui_type::Style { px: self.scale * 14.0, weight: 400.0, tabular: false };
+        mut run := ui_type::raster_with_fallback(&self.mono, &self.fallback, text.bytes(), style) ?? return None;
+        if run.w > 40 || run.h > 40 || run.w <= 0 || run.h <= 0 { return None; }
+        if self.contrast { Window::lift(&mut run.rgba); }
+        i := bucket * 8 + self.cells.next[bucket];
+        mut rect := Clip { x: (i % 32).i32() * 40, y: (i / 32).i32() * 40, w: run.w.i32(), h: run.h.i32() };
+        unsafe {
+            if update_tile(self.cells.texture, &mut rect, run.rgba.cptr(), rect.w * 4) == 0 {
+                self.cells.unavailable = true;
+                return None;
+            }
+        }
+        self.cells.tiles[i] = Tile { text: text.text(), w: run.w, h: run.h, left: run.left, top: run.top };
+        self.cells.next[bucket] = (self.cells.next[bucket] + 1) % 8;
+        Some(i)
+    }
+
+    pub fn cell(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32) {
+        if text.len() == 0 || text == " " { return; }
+        if let Some(i) = self.tile(text) {
+            l := &self.cells.tiles[i];
+            self.blit_mask(self.cells.texture, (i % 32).f32() * 40.0, (i / 32).f32() * 40.0, l.w, l.h, l.left, l.top, x, baseline, width, rgb);
+        } else { self.code(x, baseline, width, text, rgb); }
     }
 
     pub fn code(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32) -> bool {
@@ -460,17 +534,22 @@ impl Window {
     }
 
     fn blit(&self, i: u64, x: i64, baseline: i64, width: i64, rgb: u32) -> bool {
-        s := self.scale;
         l := &self.labels[i];
-        left := (x.f64() * s).round() + l.left.f64();
-        top := (baseline.f64() * s).round() - l.top.f64();
-        w := l.w.f64().min(((x + width).f64() * s).round() - left);
+        self.blit_mask(l.texture, 0.0, 0.0, l.w, l.h, l.left, l.top, x, baseline, width, rgb)
+    }
+
+    fn blit_mask(&self, texture: u64, sx: f32, sy: f32, mw: i64, mh: i64, dx: i64, dy: i64,
+        x: i64, baseline: i64, width: i64, rgb: u32) -> bool {
+        s := self.scale;
+        left := (x.f64() * s).round() + dx.f64();
+        top := (baseline.f64() * s).round() - dy.f64();
+        w := mw.f64().min(((x + width).f64() * s).round() - left);
         if w <= 0.0 { return false; }
-        mut src := Box { x: 0.0, y: 0.0, w: w.f32(), h: l.h.f32() };
-        mut dst := Box { x: (left / s).f32(), y: (top / s).f32(), w: (w / s).f32(), h: (l.h.f64() / s).f32() };
+        mut src := Box { x: sx, y: sy, w: w.f32(), h: mh.f32() };
+        mut dst := Box { x: (left / s).f32(), y: (top / s).f32(), w: (w / s).f32(), h: (mh.f64() / s).f32() };
         unsafe {
-            SDL_SetTextureColorMod(l.texture, (rgb >> 16).wrap_u8(), (rgb >> 8).wrap_u8(), rgb.wrap_u8());
-            SDL_RenderTexture(self.renderer, l.texture, &mut src, &mut dst) != 0
+            SDL_SetTextureColorMod(texture, (rgb >> 16).wrap_u8(), (rgb >> 8).wrap_u8(), rgb.wrap_u8());
+            SDL_RenderTexture(self.renderer, texture, &mut src, &mut dst) != 0
         }
     }
 

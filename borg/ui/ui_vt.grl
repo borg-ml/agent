@@ -244,7 +244,7 @@ impl Screen {
                 if c.chars[0] != 0 && (c.attrs & 64) == 0 {
                     bytes.clear();
                     append_cell(&mut bytes, &c);
-                    if bytes.len() > 0 { w.code(x, y+15, width, bytes.to_str() ?? "", fg); }
+                    if bytes.len() > 0 { w.cell(x, y+15, width, bytes.to_str() ?? "", fg); }
                     if (c.attrs & 6) != 0 { w.fill(ui_geometry::Rect { x, y: y+17, w: width, h: 1 }, fg); }
                 }
                 if show_cursor && self.history.back == 0 && r.i32() == cursor.row && j.i32() == cursor.col {

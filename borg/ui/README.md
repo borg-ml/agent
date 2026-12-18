@@ -39,7 +39,11 @@ local interactive `/bin/sh` in the app's launch directory. This shell runs
 with your user privileges, not in a sandbox. It's one shell per window,
 not per agent, session or workspace. F7 hides it without stopping jobs;
 `exit` then F7 closes it. Its output isn't part of the chat or history.
-Use a separate terminal for durable jobs. The embedded screen supports
+Use a separate terminal for durable jobs. The first visible terminal text
+allocates a 512-slot mask atlas (3.125 MiB of RGBA pixels). Scale or contrast
+changes clear it. Oversized masks use the regular text cache.
+
+The embedded screen supports
 UTF-8 input, Ctrl+letter, arrows and alternate screens. Drag to select
 visible cells; Ctrl+Shift+C copies their text, with a newline between
 screen rows. New output or resizing clears selection. Use the wheel or

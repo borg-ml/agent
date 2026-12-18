@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Cache complete terminal character clusters separately from chat labels, avoiding repeated uploads on dense multilingual screens.
+
 - Show color emoji in desktop message drafts with the same cluster positions used for selection, typing and backspace.
 
 - Keep color emoji alongside Japanese and other fallback text in wrapped desktop chat messages.
