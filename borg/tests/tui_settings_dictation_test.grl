@@ -487,6 +487,9 @@ fn env_login(st: &mut Stats) {
     mut v := connected();
     v.lanes[tui_settings::LANE_OPENCODE].accounts.push(pinned);
     v.lanes[tui_settings::LANE_OPENCODE].accounts.push(account(.Subscription, "work", false, 25));
+    mut api_view := account(.ApiKey, "$ANTHROPIC_API_KEY", false, 0);
+    api_view.env = true;
+    v.lanes[tui_settings::LANE_CLAUDE].accounts.push(api_view);
     mut s := screen_with(v);
     s.show_lane(tui_settings::LANE_OPENCODE);
     s.select(.LaneAccount(tui_settings::At { lane: tui_settings::LANE_OPENCODE, index: 1 }), 1000);
@@ -504,7 +507,7 @@ fn env_login(st: &mut Stats) {
             _ => {}
         }
     }
-    check(st, "Enter on an environment login never replaces, switches or removes it", !changed);
+    check(st, "Enter on an active environment login never replaces, switches or removes it", !changed);
     for a in &press(&mut s, .Delete) {
         match a {
             .AddKeyAccount(_) => { changed = true; },
@@ -515,6 +518,18 @@ fn env_login(st: &mut Stats) {
     }
     armed := draw(&mut s, 160, 48, None, 1000);
     check(st, "Delete never arms removal of an environment login", !changed && !shows(&armed, "Press Delete or Enter to remove"));
+    s.show_lane(tui_settings::LANE_CLAUDE);
+    s.select(.LaneAccount(tui_settings::At { lane: tui_settings::LANE_CLAUDE, index: 3 }), 1000);
+    active_claude := draw(&mut s, 160, 48, None, 1000);
+    check(st, "an inactive environment API key explains it can switch billing", shows(&active_claude, "From the host environment. Enter bills new turns to this kind of login while it is set."));
+    mut env_switched := false;
+    for a in &press(&mut s, .Enter) {
+        match a {
+            .SwitchAccount(l) => { env_switched = (l.kind == .ApiKey) && (l.account == "$ANTHROPIC_API_KEY"); },
+            _ => {}
+        }
+    }
+    check(st, "Enter selects the environment API-key login to bill new turns", env_switched);
 }
 
 fn redeem(st: &mut Stats) {

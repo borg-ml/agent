@@ -602,6 +602,30 @@ fn lanes_suite(t: &mut Suite) {
         unpinned.resolve(.OpenCodeGo, prov_auth::now_ms()).expect("resolve succeeds").expose_secret() == "sk-blue",
         "keys: an isolated reader selects the requested saved key without persisting the selection"
     );
+    mut mode_vars := env_for(&pin_home);
+    mode_vars.set("ANTHROPIC_API_KEY", "sk-ant-env");
+    mut mode_auth := prov_auth::AuthManager::load(mode_vars).expect("load succeeds");
+    mode_auth.update_store("claude_auth_mode", "subscription").expect("update_store succeeds");
+    mode_auth.update_store("anthropic_key_account_default", "sk-ant-saved").expect("update_store succeeds");
+    t.check(
+        (mode_auth.billing_of(.Claude, prov_auth::now_ms()) == "subscription")
+            && (mode_auth.key_accounts(.Claude, .ApiKey).len() == 2),
+        "keys: an environment API key remains visible while a subscription is billed"
+    );
+    t.check(
+        code_of(mode_auth.switch_account(.Claude, .ApiKey, b"default", prov_auth::now_ms())) == "env_override",
+        "keys: a saved API key cannot displace the environment key"
+    );
+    mode_auth.switch_account(.Claude, .ApiKey, b"$ANTHROPIC_API_KEY", prov_auth::now_ms()).expect("select the environment login");
+    t.check(
+        (mode_auth.billing_of(.Claude, prov_auth::now_ms()) == "api_key")
+            && (mode_auth.resolve(.Claude, prov_auth::now_ms()).expect("resolve succeeds").expose_secret() == "sk-ant-env"),
+        "keys: selecting the environment API key changes billing without changing the saved selection"
+    );
+    t.check(
+        mode_auth.store_value("anthropic_key_account") == "",
+        "keys: selecting the environment login leaves saved key selection alone"
+    );
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");

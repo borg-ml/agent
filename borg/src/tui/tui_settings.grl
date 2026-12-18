@@ -1343,7 +1343,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
         state := if a.env && a.active {
             "Active from the host environment. Unset it to switch to a saved login."
         } else if a.env {
-            "From the host environment; overrides saved keys when this login kind is billed."
+            "From the host environment. Enter bills new turns to this kind of login while it is set."
         } else if env_pin(view, a.kind).len() != 0 {
             "Saved login only. Unset the environment override to switch to it."
         } else if a.active && key_backed {
@@ -2234,7 +2234,7 @@ impl SettingsScreen {
                     return None;
                 }
                 a := &v.lanes[at.lane].accounts[at.index];
-                if a.active || a.env {
+                if a.active {
                     return None;
                 }
                 return Some(.SwitchAccount(LoginRef { lane: at.lane, kind: a.kind, account: a.name.copy() }));

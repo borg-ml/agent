@@ -2415,26 +2415,31 @@ impl AuthManager {
         if registry.len() > 0 {
             env_name := self.key_env_override(registry.bytes());
             if env_name.len() > 0 {
-                return AuthError::EnvOverride(f"{env_name} is set; unset it to switch accounts");
-            }
-            mut found := false;
-            mut active := false;
-            for a in &self.registry_accounts(registry.bytes()) {
-                if a.name == name {
-                    found = true;
-                    active = a.active;
+                // The environment login itself can be selected (changing which kind bills turns);
+                // it still overrides every saved key of this kind.
+                if name != f"${env_name}".bytes() {
+                    return AuthError::EnvOverride(f"{env_name} is set; unset it to switch saved keys");
                 }
-            }
-            if !found {
-                return AuthError::UnknownAccount(
-                    f"no connected {lane_label(lane)} key named {name.text()}"
-                );
-            }
-            if !active {
-                mut sets := prov_types::Header[];
-                sets.push(kv(&f"{registry}_account", name));
-                sets.push(kv(&f"{registry}_account_used_{name.text()}", &f"{now / 1000}"));
-                self.write_store(&sets, &string[])?;
+            } else {
+                mut found := false;
+                mut active := false;
+                for a in &self.registry_accounts(registry.bytes()) {
+                    if a.name == name {
+                        found = true;
+                        active = a.active;
+                    }
+                }
+                if !found {
+                    return AuthError::UnknownAccount(
+                        f"no connected {lane_label(lane)} key named {name.text()}"
+                    );
+                }
+                if !active {
+                    mut sets := prov_types::Header[];
+                    sets.push(kv(&f"{registry}_account", name));
+                    sets.push(kv(&f"{registry}_account_used_{name.text()}", &f"{now / 1000}"));
+                    self.write_store(&sets, &string[])?;
+                }
             }
         } else {
             let Some(provider) = oauth_provider(lane) else {
