@@ -132,16 +132,18 @@ export default function Accounts() {
         let next = parseAccountsModel(reply.result);
         if (mode === "refresh") {
           setModel(next);
-          for (let i = 0; i < 24 && next.usagePending; i++) {
+          for (let i = 0; i < 80 && next.usagePending; i++) {
             await new Promise<void>((resolve) => setTimeout(resolve, 250));
             if (mine !== requestSeq.current) return;
-            reply = await client.callControl("accounts.list", {});
+            reply = await client.callControl("usage.fetch", { compare: true });
             if (mine !== requestSeq.current) return;
-            if (!reply.ok) throw new Error(reply.error || "The host refused the accounts request");
+            if (!reply.ok) throw new Error(reply.error || "The host refused the usage refresh");
             next = parseAccountsModel(reply.result);
+            setModel(next);
           }
+        } else {
+          setModel(next);
         }
-        setModel(next);
         setSelected((cur) => (cur && next.lanes.some((l) => l.id === cur) ? cur : (defaultLaneId(next) ?? "")));
         setNotice(mode === "refresh" ? (next.usagePending ? "Usage is still refreshing on the host." : "Usage refreshed.") : undefined);
       } catch (e) {
@@ -163,7 +165,7 @@ export default function Accounts() {
     setAddKey("");
     setAddError(undefined);
     setSelected("");
-    if (client && status === "ready") void load("list");
+    if (client && status === "ready") void load("refresh");
   }, [client, status, load]);
 
   const select = useCallback(
