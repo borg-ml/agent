@@ -46,7 +46,13 @@ with a usable banked reset, press U to preview the grant and cleared windows,
 then U again to redeem (irreversible); unavailable resets show the provider's
 reason. Each subscription row's summary and selected detail surface the
 banked resets' remaining count, cleared windows, expiry and unavailable reason
-as reported by the provider. Delete removes a saved login after a second Delete confirmation;
+as reported by the provider. On a subscription lane, `A` starts browser sign-in:
+an existing saved login keeps working until the new browser approval succeeds,
+adding another Claude/ChatGPT login picks the next free `Profile N` name, and
+an already running sign-in blocks other account changes. The overlay shows the
+sign-in status, link and device code; the link opens in your browser (`O`
+reopens it, `C` copies it) and `Esc` cancels sign-in. If the provider asks for a
+pasted browser code, finish in the terminal with `/login`. Delete removes a saved login after a second Delete confirmation;
 provider and custom-provider rows are removed through the daemon, while host
 environment logins are refused with the reason. Running turns stay on their
 original login and custom endpoint. An environment

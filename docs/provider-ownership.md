@@ -157,7 +157,10 @@ their starting login, key and custom endpoint.
   ChatGPT/Codex banked reset is previewed with U and redeemed by a second U
   through `usage.redeem_reset` (irreversible); the selected login detail also
   lists each banked reset's remaining count, cleared windows, expiry and
-  unavailable reason.
+  unavailable reason. `A` starts browser sign-in through `login.start` /
+  `login.poll` / `login.cancel` on subscription lanes, showing status, link and
+  device code in the overlay while existing logins keep working until the new
+  approval succeeds.
 - **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
   same `accounts.list` / `usage.fetch` daemon state, switches through
   `accounts.switch` / `accounts.custom_key.switch`, offers the same

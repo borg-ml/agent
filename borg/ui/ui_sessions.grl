@@ -8,6 +8,7 @@ use borg_types;
 use ffi_client;
 use ffi_sys;
 use net_tunnel;
+use process;
 use ui_transcript;
 use ui_images;
 use ui_attachment;
@@ -36,6 +37,24 @@ fn open_client() -> u64 {
         if rc != 0 { return 0; }
     }
     out.val
+}
+
+fn open_external(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) { return; }
+    argv := if borg_paths::windows() {
+        ["explorer.exe".bytes().copy(), url.bytes().copy()]
+    } else {
+        ["/bin/sh".bytes().copy(), "-c".bytes().copy(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().copy(), "sh".bytes().copy(), url.bytes().copy()]
+    };
+    match process::spawn(&argv) {
+        c: process::Child => {
+            match c.wait() {
+                s: process::Status => {},
+                e: process::Error => {}
+            }
+        },
+        e: process::Error => {}
+    }
 }
 
 pub struct Row {
@@ -104,6 +123,7 @@ pub struct Browser {
     account_waiting: bool,
     account_due: u64,
     account_deadline: u64,
+    login_due: u64,
     pub dirty: bool = true
 }
 
@@ -163,7 +183,7 @@ impl Browser {
             review_cwd: "".to_string(), review_runtime: "".to_string(), review_code: "".to_string(),
             rows: Row[], billing: "".text(), transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(),
             accounts: ui_accounts::new(), provider: "".to_string(), account_id: [0; 16], account_method: "".to_string(),
-            account_buf: u8[], account_total: 0, account_waiting: false, account_due: 0, account_deadline: 0, .. })
+            account_buf: u8[], account_total: 0, account_waiting: false, account_due: 0, account_deadline: 0, login_due: 0, .. })
     }
 
     // Welcome replays requests for all sessions. Copy the event before polling again.
@@ -278,6 +298,9 @@ impl Browser {
                 }
             },
             .Redeem(r) => { self.redeem_reset(&r); },
+            .SignIn(r) => { self.start_signin(&r); },
+            .SignInCancel => { self.cancel_signin(); },
+            .OpenSignIn => { self.open_signin(); },
             .None => {}
         }
     }
@@ -363,6 +386,110 @@ impl Browser {
         self.account_call("usage.redeem_reset", &payload);
     }
 
+    fn start_signin(&mut self, r: &ui_accounts::SignInStart) {
+        if !self.begin_account_switch() { return; }
+        mut fields := json::Member[
+            json::Member { key: "lane".to_string(), value: json::Value::Str(r.lane.to_string()) }
+        ];
+        if r.account.len() > 0 {
+            fields.push(json::Member { key: "account".to_string(), value: json::Value::Str(r.account.to_string()) });
+        }
+        payload := json::to_text(&json::Value::Object(fields));
+        if self.account_call("login.start", &payload) {
+            self.accounts.begin_signin(&r.lane, &r.label, &r.account);
+            self.login_due = 0;
+        }
+        self.dirty = true;
+    }
+
+    fn cancel_signin(&mut self) {
+        self.login_due = 0;
+        if !self.online || self.conn.failed {
+            self.accounts.login_ended(false, "borgd is not connected");
+            self.dirty = true;
+            return;
+        }
+        if self.account_waiting && (self.account_method == "login.poll" || self.account_method == "login.start") {
+            self.account_waiting = false;
+            self.account_method = "".to_string();
+            self.account_buf = u8[];
+            self.account_total = 0;
+            self.account_due = 0;
+            self.account_deadline = 0;
+            for i in 16 { self.account_id[i] = 0; }
+        }
+        if self.account_waiting {
+            self.accounts.notice = "Wait for the current accounts request to finish.".to_string();
+            self.dirty = true;
+            return;
+        }
+        if !self.account_call("login.cancel", "{}") {
+            self.accounts.login_ended(false, "Could not cancel sign-in");
+        }
+        self.dirty = true;
+    }
+
+    fn open_signin(&mut self) {
+        url := self.accounts.signin.url.to_string();
+        if url.len() == 0 {
+            self.accounts.notice = "No sign-in link yet.".to_string();
+        } else {
+            open_external(&url);
+            self.accounts.notice = "Opened the sign-in link in your browser.".to_string();
+        }
+        self.dirty = true;
+    }
+
+    fn finish_login(&mut self, method: &str, result: &json::Value) {
+        self.login_due = 0;
+        if method == "login.cancel" {
+            self.accounts.login_ended(true, "Sign-in cancelled.");
+            self.dirty = true;
+            return;
+        }
+        before_url := self.accounts.signin.url.to_string();
+        mut succeeded := false;
+        match result.get("events") {
+            Some(evs) => {
+                match evs.as_array() {
+                    Some(items) => {
+                        for e in items {
+                            ev := self.accounts.login_event(e);
+                            if ev == 1 { succeeded = true; }
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        if method == "login.poll" && self.accounts.signin_active() {
+            match result.get("active") {
+                Some(v) => {
+                    if !(v.as_bool() ?? true) {
+                        self.accounts.login_ended(false, "The sign-in ended.");
+                    }
+                },
+                None => {}
+            }
+        }
+        if self.accounts.signin_active() {
+            self.login_due = net_tunnel::now_ms() + 400;
+            after_url := self.accounts.signin.url.to_string();
+            if after_url.len() > 0 && after_url != before_url {
+                open_external(&after_url);
+            }
+        } else {
+            self.login_due = 0;
+            if succeeded {
+                msg := self.accounts.notice.to_string();
+                self.refresh_accounts(false);
+                self.accounts.notice = msg;
+            }
+        }
+        self.dirty = true;
+    }
+
     fn account_call(&mut self, method: &str, payload: &str) -> bool {
         if self.account_waiting { return false; }
         cmd := net_tunnel::uuid_v7();
@@ -399,6 +526,7 @@ impl Browser {
         self.account_buf = u8[];
         self.account_total = 0;
         self.account_due = 0;
+        self.login_due = 0;
         if self.accounts.open { self.accounts.fail(why); }
         self.dirty = true;
     }
@@ -434,15 +562,21 @@ impl Browser {
             }
             self.accounts.fail(&msg);
             self.account_due = 0;
+            self.login_due = 0;
             self.dirty = true;
             return;
         }
         let Some(result) = doc.get("result") else {
             self.accounts.fail("Unreadable accounts reply from borgd");
             self.account_due = 0;
+            self.login_due = 0;
             self.dirty = true;
             return;
         };
+        if method == "login.start" || method == "login.poll" || method == "login.cancel" {
+            self.finish_login(&method, result);
+            return;
+        }
         who := self.accounts.pending_switch.to_string();
         self.accounts.apply(result);
         if method == "accounts.switch" || method == "accounts.custom_key.switch" {
@@ -891,7 +1025,7 @@ impl Browser {
         if self.conn.fd() < 0 { return 80; }
         if net_tunnel::now_ms() < self.conn.last_rx_ms + 200 { return 6; }
         if self.pending || (self.online && !self.active.is_nil() && !self.live) { return 16; }
-        if self.accounts.open && (self.account_waiting || self.account_due != 0) { return 16; }
+        if self.accounts.open && (self.account_waiting || self.account_due != 0 || self.login_due != 0 || self.accounts.signin_active()) { return 16; }
         80
     }
 
@@ -925,6 +1059,10 @@ impl Browser {
                     self.images.reset();
                     self.approvals.clear();
                     self.team.clear();
+                    self.login_due = 0;
+                    if self.accounts.signin_active() {
+                        self.accounts.login_ended(false, "Connection lost. Sign-in cancelled.");
+                    }
                     self.conn.failed = true; // Never flush a retired generation.
                     if self.conn.fd() >= 0 { self.conn.close(); }
                     if self.pending { return self.uncertain(); }
@@ -1034,6 +1172,14 @@ impl Browser {
             }
             if self.accounts.open && !self.account_waiting && self.account_due != 0 && net_tunnel::now_ms() >= self.account_due {
                 self.refresh_accounts(false);
+            }
+            if self.login_due != 0 && net_tunnel::now_ms() >= self.login_due {
+                self.login_due = 0;
+                if self.accounts.open && self.online && !self.account_waiting && self.accounts.signin_active() {
+                    if !self.account_call("login.poll", "{}") {
+                        self.accounts.login_ended(false, "Could not poll sign-in");
+                    }
+                }
             }
             if self.conn.fd() >= 0 {
                 mut n := ffi_client::SizeOut { val: 0 };

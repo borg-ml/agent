@@ -41,6 +41,23 @@ pub struct ResetChoice {
     pub id: string
 }
 
+pub struct SignInStart {
+    pub lane: string,
+    pub label: string,
+    pub account: string
+}
+
+pub struct SignIn {
+    pub active: bool = false,
+    pub lane: string = "",
+    pub label: string = "",
+    pub account: string = "",
+    pub status: string = "",
+    pub url: string = "",
+    pub code: string = "",
+    pub needs_code: bool = false
+}
+
 pub struct BankedReset {
     pub label: string,
     pub program: string,
@@ -59,7 +76,10 @@ pub enum Request {
     Switch(SwitchLogin),
     Strategy(StrategyChange),
     Remove(RemoveLogin),
-    Redeem(ResetChoice)
+    Redeem(ResetChoice),
+    SignIn(SignInStart),
+    SignInCancel,
+    OpenSignIn
 }
 
 pub struct Account {
@@ -104,7 +124,8 @@ pub struct Accounts {
     pub error: string = "",
     pub pending_switch: string = "",
     pending_remove: string = "",
-    pending_reset: string = ""
+    pending_reset: string = "",
+    pub signin: SignIn = SignIn{ .. }
 }
 
 fn text_at(v: &json::Value, key: &str) -> string {
@@ -542,6 +563,38 @@ pub fn redeem_params(r: &ResetChoice) -> json::Value {
     json::Value::Object(fields)
 }
 
+fn signin_supported(lane: &str) -> bool {
+    (lane == "claude") || (lane == "openai") || (lane == "google") || (lane == "grok") || (lane == "muse") || (lane == "mistral-vibe")
+}
+
+fn lane_oauth_id(lane: &str) -> bool {
+    (lane == "claude") || (lane == "openai")
+}
+
+fn next_profile_name(lane: &Lane) -> string {
+    mut n: u64 = 1;
+    loop {
+        candidate := f"Profile {n}";
+        mut taken := false;
+        for a in &lane.accounts {
+            if a.env { continue; }
+            if a.name.to_lower() == candidate.to_lower() { taken = true; break; }
+        }
+        if !taken { return candidate; }
+        n += 1;
+    }
+}
+
+pub fn signin_account(lane: &Lane) -> string {
+    if lane.custom || !lane_oauth_id(&lane.id) { return "".to_string(); }
+    mut saved_subs: u64 = 0;
+    for a in &lane.accounts {
+        if (a.kind == "subscription") && !a.env { saved_subs += 1; }
+    }
+    if saved_subs == 0 { return "".to_string(); }
+    next_profile_name(lane)
+}
+
 pub fn new() -> Accounts {
     Accounts { lanes: Lane[], .. }
 }
@@ -551,6 +604,71 @@ fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
 }
 
 impl Accounts {
+    pub fn begin_signin(&mut self, lane: &str, label: &str, account: &str) {
+        self.signin = SignIn { active: true, lane: lane.to_string(), label: label.to_string(),
+            account: account.to_string(), status: "Starting browser sign-in…".to_string(), .. };
+        self.error = "".to_string();
+        self.notice = "".to_string();
+        self.reading = false;
+    }
+
+    pub fn login_event(&mut self, e: &json::Value) -> u8 {
+        if !self.signin.active { return 0; }
+        kind := text_at(e, "type");
+        if kind == "succeeded" {
+            mut account := text_at(e, "account");
+            if account.len() == 0 { account = self.signin.account.to_string(); }
+            mut msg := f"Signed in to {self.signin.label}";
+            if account.len() > 0 { msg.append(f" as {account}"); }
+            msg.append(".");
+            self.signin = SignIn { .. };
+            self.notice = msg;
+            self.error = "".to_string();
+            self.reading = false;
+            return 1;
+        }
+        if kind == "failed" {
+            mut why := text_at(e, "error");
+            if why.len() == 0 { why = text_at(e, "text"); }
+            mut msg := "Sign-in failed".to_string();
+            if why.len() > 0 { msg.append(f": {why}"); }
+            self.signin = SignIn { .. };
+            self.error = msg;
+            self.notice = "".to_string();
+            self.reading = false;
+            return 2;
+        }
+        if kind == "cancelled" {
+            self.signin = SignIn { .. };
+            self.notice = "Sign-in cancelled.".to_string();
+            self.error = "".to_string();
+            self.reading = false;
+            return 2;
+        }
+        line := text_at(e, "text");
+        if line.len() > 0 { self.signin.status = line; }
+        url := text_at(e, "url");
+        if url.len() > 0 { self.signin.url = url; }
+        code := text_at(e, "code");
+        if code.len() > 0 { self.signin.code = code; }
+        if kind == "need_code" { self.signin.needs_code = true; }
+        0
+    }
+
+    pub fn login_ended(&mut self, ok: bool, message: &str) {
+        self.signin = SignIn { .. };
+        self.reading = false;
+        if ok {
+            self.notice = message.to_string();
+            self.error = "".to_string();
+        } else {
+            self.error = message.to_string();
+            self.notice = "".to_string();
+        }
+    }
+
+    pub fn signin_active(&self) -> bool { self.signin.active }
+
     pub fn open(&mut self, provider: &str) {
         self.open = true;
         self.notice = "".to_string();
@@ -575,6 +693,7 @@ impl Accounts {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.signin = SignIn { .. };
         self.notice = "".to_string();
         self.error = "".to_string();
     }
@@ -667,6 +786,7 @@ impl Accounts {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.signin = SignIn { .. };
         self.reading = false;
     }
 
@@ -788,6 +908,19 @@ impl Accounts {
     }
 
     pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
+        if self.signin.active {
+            if (mods & 0xfc3) != 0 || repeat != 0 { return .None; }
+            if code == 41 { return .SignInCancel; }
+            if code == 18 { return .OpenSignIn; }
+            if code == 6 {
+                target := if self.signin.url.len() > 0 { self.signin.url.to_string() } else { self.signin.code.to_string() };
+                if target.len() > 0 && ui_window::copy(target.bytes()) {
+                    self.notice = if self.signin.url.len() > 0 { "Copied sign-in link.".to_string() } else { "Copied sign-in code.".to_string() };
+                }
+                return .None;
+            }
+            return .None;
+        }
         if (code != 76) || ((mods & 0xfc3) != 0) { self.pending_remove = "".to_string(); }
         if (code != 24) || ((mods & 0xfc3) != 0) || (repeat != 0) { self.pending_reset = "".to_string(); }
         if (code == 43) && (mods & 0xfc0) == 0 {
@@ -891,6 +1024,19 @@ impl Accounts {
                 id
             });
         }
+        if code == 4 {
+            if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() { return .None; }
+            lane := &self.lanes[self.lane];
+            if lane.custom || !signin_supported(&lane.id) {
+                self.error = f"{lane.label} is connected with a key, not by signing in.".to_string();
+                self.notice = "".to_string();
+                return .None;
+            }
+            account := signin_account(lane);
+            self.error = "".to_string();
+            self.notice = "".to_string();
+            return .SignIn(SignInStart { lane: lane.id.to_string(), label: lane.label.to_string(), account });
+        }
         if code == 76 {
             if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() || self.count() == 0 { return .None; }
             lane := &self.lanes[self.lane];
@@ -954,6 +1100,10 @@ impl Accounts {
     }
 
     pub fn pointer(&self, x: i64, y: i64, width: i64, height: i64) -> ui_window::Pointer {
+        if self.signin.active {
+            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
+            return .Default;
+        }
         if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
         if self.lanes.len() > 1 && y >= 54 && y < 90 && ((x >= 20 && x < 60) || (x >= width - 60 && x < width - 20)) { return .Hand; }
         if ui_rows::hit(self.view(width, height), x, y).is_some() { return .Hand; }
@@ -961,6 +1111,10 @@ impl Accounts {
     }
 
     pub fn click(&mut self, x: i64, y: i64, width: i64, height: i64) -> Request {
+        if self.signin.active {
+            if ui_geometry::contains(Self::close_rect(width), x, y) { return .SignInCancel; }
+            return .None;
+        }
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
         if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
@@ -1029,6 +1183,35 @@ impl Accounts {
         w.label(24, 118, width - 48, &info, MUTED, 13.5, 400.0);
         if w.accessible { w.describe(.Status, "Account summary", &info, false, 24, 94, width - 48, 28); }
         w.divider(132, EDGE);
+
+        if self.signin.active {
+            si := &self.signin;
+            w.fill(rect(24, 156, width - 48, height - 232), 0x161d24);
+            w.label(40, 184, width - 80, "Sign in with browser", TEXT, 17.0, 600.0);
+            if w.accessible { w.describe(.Heading, "Sign in with browser", "", true, 40, 166, width - 80, 30); }
+            mut status := f"{si.label}   ·   {si.status}";
+            w.label(40, 218, width - 80, &status, ACCENT, 14.0, 450.0);
+            if w.accessible { w.describe(.Status, "Sign-in status", &status, false, 40, 200, width - 80, 26); }
+            if si.url.len() > 0 {
+                w.label(40, 250, width - 80, &si.url, TEXT, 13.0, 450.0);
+                if w.accessible { w.describe(.Label, "Sign-in link", &si.url, false, 40, 234, width - 80, 24); }
+            }
+            if si.code.len() > 0 {
+                mut code_line := f"Code   {si.code}";
+                w.label(40, 282, width - 80, &code_line, TEXT, 15.0, 600.0);
+                if w.accessible { w.describe(.Status, "Sign-in code", &code_line, false, 40, 264, width - 80, 28); }
+            }
+            if si.needs_code {
+                w.label(40, 314, width - 80, "Paste the browser code in the terminal with /login.", WARN, 13.0, 500.0);
+            }
+            if self.notice.len() > 0 {
+                w.label(40, height - 110, width - 80, &self.notice, ACCENT, 13.5, 500.0);
+            }
+            mut hint := "O   Open link    C   Copy link    Esc   Cancel sign-in".to_string();
+            w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
+            if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+            return;
+        }
 
         mut current_detail := "".to_string();
         mut current_summary := "".to_string();
@@ -1129,22 +1312,27 @@ impl Accounts {
         if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && self.lanes[self.lane].strategy.len() > 0 { can_strategy = true; }
         mut can_remove := false;
         if self.lane < self.lanes.len() && self.cursor < self.lanes[self.lane].accounts.len() && !self.lanes[self.lane].accounts[self.cursor].env { can_remove = true; }
+        mut can_signin := false;
+        if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && signin_supported(&self.lanes[self.lane].id) { can_signin = true; }
         can_reset := self.can_redeem();
         mut hint := "".to_string();
         if width >= 620 {
             hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login".to_string();
+            if can_signin { hint.append("    A  Sign in"); }
             if can_strategy { hint.append("    S  Strategy"); }
             if can_reset { hint.append("    U  Redeem"); }
             if can_remove { hint.append("    Del  Remove"); }
             hint.append("    R  Refresh usage    Esc  Close");
         } else if width >= 440 {
             hint = "↑↓ Select   ←→ Provider   Enter Switch".to_string();
+            if can_signin { hint.append("   A Sign in"); }
             if can_strategy { hint.append("   S Strategy"); }
             if can_reset { hint.append("   U Redeem"); }
             if can_remove { hint.append("   Del Remove"); }
             hint.append("   R Refresh   Esc Close");
         } else {
             hint = "↑↓   ←→   Enter".to_string();
+            if can_signin { hint.append("   A"); }
             if can_strategy { hint.append("   S"); }
             if can_reset { hint.append("   U"); }
             if can_remove { hint.append("   Del"); }
