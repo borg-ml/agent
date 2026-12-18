@@ -123,7 +123,7 @@ export default function Accounts() {
   }, [client, status]);
 
   const load = useCallback(
-    async (mode: "list" | "refresh") => {
+    async (mode: "list" | "refresh", quietNotice = false) => {
       if (!client) return;
       const mine = ++requestSeq.current;
       setBusy(true);
@@ -135,6 +135,7 @@ export default function Accounts() {
         let next = parseAccountsModel(reply.result);
         if (mode === "refresh") {
           setModel(next);
+          if (next.usagePending) setBusy(false);
           for (let i = 0; i < 80 && next.usagePending; i++) {
             await new Promise<void>((resolve) => setTimeout(resolve, 250));
             if (mine !== requestSeq.current) return;
@@ -148,7 +149,7 @@ export default function Accounts() {
           setModel(next);
         }
         setSelected((cur) => (cur && next.lanes.some((l) => l.id === cur) ? cur : (defaultLaneId(next) ?? "")));
-        setNotice(mode === "refresh" ? (next.usagePending ? "Usage is still refreshing on the host." : "Usage refreshed.") : undefined);
+        if (!quietNotice) setNotice(mode === "refresh" ? (next.usagePending ? "Usage is still refreshing on the host." : "Usage refreshed.") : undefined);
       } catch (e) {
         if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -170,7 +171,7 @@ export default function Accounts() {
     setAddKey("");
     setAddError(undefined);
     setSelected("");
-    if (client && status === "ready") void load("refresh");
+    if (client && status === "ready") void load("refresh", true);
   }, [client, status, load]);
 
   const select = useCallback(
@@ -339,6 +340,7 @@ export default function Accounts() {
       const call = signInStartCall(lane);
       if (!call) return;
       const mine = ++signinSeq.current;
+      requestSeq.current++;
       pendingSignInCode.current = undefined;
       setSigninCode("");
       setBusy(true);
@@ -356,7 +358,7 @@ export default function Accounts() {
             setBusy(false);
             if (update.outcome.ok) {
               setNotice(update.outcome.message);
-              void load("refresh");
+              void load("refresh", true);
             } else {
               setNotice(undefined);
               setError(update.outcome.message);
@@ -381,7 +383,7 @@ export default function Accounts() {
               if (update.outcome.ok) {
                 setError(undefined);
                 setNotice(update.outcome.message);
-                void load("refresh");
+                void load("refresh", true);
               } else {
                 setNotice(undefined);
                 setError(update.outcome.message);

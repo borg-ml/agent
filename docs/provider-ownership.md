@@ -175,9 +175,11 @@ their starting login, key and custom endpoint.
   stale refresh errors, and starts subscription sign-in through `login.start` /
   `login.poll` / `login.cancel` / `login.code` with status, link, device code,
   accepted-code entry, open-link and cancel controls, and saves a masked
-  name/key form through `accounts.add_key`
-  / `accounts.custom_key.add`. The screen is available in the native Expo
-  development build, not Expo Go or a browser fallback.
+  name/key form through `accounts.add_key` / `accounts.custom_key.add`. A
+  background usage refresh never blocks account actions; an action retires
+  the refresh loop and the next view reads the updated daemon state. The screen
+  is available in the native Expo development build, not Expo Go or a browser
+  fallback.
 - **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI
   `/login`, CLI/remote clients and native UIs share one credential store and
   selection. A host or workflow without a native account screen uses the TUI
