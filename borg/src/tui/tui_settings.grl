@@ -215,7 +215,8 @@ pub struct CustomModel {
     pub name: u8[],
     // Token counts; 0 is unset.
     pub context_window: u64,
-    pub max_output: u64
+    pub max_output: u64,
+    pub thinking: bool
 }
 
 pub struct CustomLogin {
@@ -239,7 +240,7 @@ pub struct CustomProvider {
 }
 
 fn copy_model(m: &CustomModel) -> CustomModel {
-    CustomModel { id: m.id.copy(), name: m.name.copy(), context_window: m.context_window, max_output: m.max_output }
+    CustomModel { id: m.id.copy(), name: m.name.copy(), context_window: m.context_window, max_output: m.max_output, thinking: m.thinking }
 }
 
 fn copy_provider(p: &CustomProvider) -> CustomProvider {
@@ -259,7 +260,7 @@ fn empty_provider() -> CustomProvider {
 }
 
 fn empty_model() -> CustomModel {
-    CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0 }
+    CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0, thinking: false }
 }
 
 pub struct CaptureValues {

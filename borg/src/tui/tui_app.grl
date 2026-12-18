@@ -1060,7 +1060,8 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
                             id: text_of(m, "id"),
                             name: text_of(m, "name"),
                             context_window: opt_u64(m, "context_window") ?? 0,
-                            max_output: opt_u64(m, "max_output") ?? 0
+                            max_output: opt_u64(m, "max_output") ?? 0,
+                            thinking: opt_bool(m, "thinking") ?? false
                         });
                     }
                 },
@@ -1282,6 +1283,9 @@ fn provider_params(d: &tui_settings::ProviderDraft) -> json::Member[] {
         }
         if m.max_output != 0 {
             o.push(jm("max_output", jn(m.max_output)));
+        }
+        if m.thinking {
+            o.push(jm("thinking", json::Value::Bool(true)));
         }
         models.push(json::Value::Object(o));
     }
