@@ -3092,7 +3092,7 @@ fn usage_and_resets(st: &mut Stats) {
     answer(&mut app, "usage.fetch", USAGE_FETCH_REPLY);
     card := card_text(&app);
     check(st, "usage card: limits, plan, bars, banked resets",
-        card.starts_with("Usage\nAccount limits · Claude\n  Plan             Max\n  5-hour           [████████████░░░░░░░░] 62% left\n  Weekly · Opus    [███████████████████░] 95% left")
+        card.starts_with("Usage\nAccount limits · Claude · default\n  Plan             Max\n  5-hour           [████████████░░░░░░░░] 62% left\n  Weekly · Opus    [███████████████████░] 95% left")
         && card.find("  Extra usage      Available after plan limits.").is_some()
         && card.find("  Banked resets    2 available · clears 5-hour\n                   • Banked reset · 2 left\n                   Run /usage reset").is_some());
     check(st, "usage card: other logins and session counts", card.find("Other logins\n  work             5-hour 10%").is_some() && card.find("  Calls            3\n  Uncached input   1,234,567").is_some() && card.find("  Processed tokens 1,234,619").is_some());

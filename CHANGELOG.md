@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- The terminal shows the selected login on launch and after switching. Click the billing label to open the provider. `/usage codex Work Team` and `/usage claude NAME` inspect another subscription without selecting it.
+
 - Claude and ChatGPT usage and banked resets resolve the requested subscription without changing the current selection. Missing logins and API-key routes no longer inherit another account’s cached limits.
 
 - Switching back to `default` now restores the saved Claude or ChatGPT login even when local credential discovery would find a different account.

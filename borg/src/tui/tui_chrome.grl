@@ -936,7 +936,7 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/pair", "pair a phone or another machine", "");
     cmd(&mut v, "/dictation", "start or stop local dictation", "");
     cmd(&mut v, "/doctor", "diagnose providers, daemon and terminal", "");
-    cmd(&mut v, "/usage", "view account limits and session usage", "");
+    cmd(&mut v, "/usage", "account limits and session usage · /usage [provider [login]]", "");
     cmd(&mut v, "/login", "switch subscription / API key billing", "");
     cmd(&mut v, "/connect", "manage provider connections", "");
     cmd(&mut v, "/queue", "send after the current turn finishes", "");
@@ -2903,6 +2903,9 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
 pub fn draw_launch_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> PillHit[] {
     cols := grid.cols().u64();
     mut segs := core_segs(input, true);
+    if input.billing_label.len() > 0 {
+        segs.push(value_seg(input, .Billing, &input.billing_label, tui_term::LIGHT_MAGENTA, 350));
+    }
     if input.cwd.len() > 0 {
         segs.push(value_seg(input, .Cwd, &cwd_display(input), tui_term::DARK_GRAY, 400));
     }

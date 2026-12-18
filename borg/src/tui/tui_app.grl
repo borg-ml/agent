@@ -985,7 +985,8 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
     if plan.len() == 0 {
         plan = text_of(a, "plan");
     }
-    stale_error := text_of(u, "stale_error");
+    mut stale_error := text_of(u, "stale_error");
+    if stale_error.len() == 0 { stale_error = text_of(a, "stale_error"); }
     mut usage_detail := text_of(u, "usage_detail");
     if usage_detail.len() == 0 {
         usage_detail = text_of(u, "detail");
@@ -1107,28 +1108,25 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
     }
 }
 
-// `accounts.list` (and the same members of `settings.get`): every lane's logins, by lane id,
-// and the custom providers.
+// Billing route and selected login, even when account settings were changed mid-session.
 fn billing_label_from_lanes(lanes: &tui_settings::LaneView[], provider: &[u8]) -> u8[] {
     idx := lane_index(provider);
     if idx >= lanes.len() {
         return u8[];
     }
-    mut has_active := false;
-    mut is_api_key := false;
     for a in &lanes[idx].accounts {
-        if a.active {
-            has_active = true;
-            is_api_key = a.kind == .ApiKey;
-            break;
+        if !a.active { continue; }
+        mut label := if a.kind == .ApiKey { "API key".bytes().copy() } else { subscription_label(idx) };
+        if (a.name.len() > 0) && ((lanes[idx].accounts.len() > 1) || (a.name != "default")) {
+            label.append(" · ");
+            label.append(&a.name);
         }
+        return label;
     }
-    if !has_active {
-        return u8[];
-    }
-    if is_api_key {
-        return "API key".bytes().copy();
-    }
+    u8[]
+}
+
+fn subscription_label(idx: u64) -> u8[] {
     lid := tui_settings::lane_id(idx).bytes();
     if lid == "claude" { return "Claude sub".bytes().copy(); }
     if lid == "openai" { return "Codex sub".bytes().copy(); }
@@ -1143,6 +1141,7 @@ fn billing_label_from_lanes(lanes: &tui_settings::LaneView[], provider: &[u8]) -
     tui_settings::lane_label(idx).bytes().copy()
 }
 
+// `accounts.list` and `settings.get`: every lane's logins and custom providers.
 fn apply_accounts(values: &mut tui_settings::SettingsValues, v: &json::Value) {
     match v.get("lanes") {
         Some(l) => {
@@ -1498,6 +1497,11 @@ fn usage_card(r: &json::Value, view: &tui_settings::LaneView, now_ms: u64, offse
     stale := opt_bool(r, "stale") ?? false;
     mut out := "Usage\nAccount limits · ".bytes().copy();
     out.append(&label);
+    account := text_of(r, "account");
+    if (account.len() > 0) && (lane != "google") && ((view.accounts.len() > 1) || (account != "default")) {
+        out.append(" · ");
+        out.append(&account);
+    }
     email := text_of(r, "email");
     if email.len() != 0 {
         mut e := email.copy();
@@ -1556,23 +1560,19 @@ fn usage_card(r: &json::Value, view: &tui_settings::LaneView, now_ms: u64, offse
             }
         }
     }
-    mut others := 0;
+    mut others := false;
+    mut w: u64 = 16;
+    for a in &view.accounts { w = w.max(tui_term::text_width(&a.name)); }
     for a in &view.accounts {
-        if !a.active {
-            others += 1;
+        if (account.len() == 0) && a.active { continue; }
+        if (a.kind == .Subscription) && (a.name == account) { continue; }
+        if !others {
+            out.append("\n\nOther logins");
+            others = true;
         }
-    }
-    if others != 0 {
-        out.append("\n\nOther logins");
-        mut w: u64 = 16;
-        for a in &view.accounts {
-            w = w.max(tui_term::text_width(&a.name));
-        }
-        for a in &view.accounts {
-            if !a.active {
-                usage_line(&mut out, w, &a.name, &tui_settings::capacity(a));
-            }
-        }
+        mut details := tui_settings::capacity(a);
+        if a.active { details.append(" · selected"); }
+        usage_line(&mut out, w, &a.name, &details);
     }
     out.append("\n\nSession");
     null := json::Value::Null;
@@ -6963,6 +6963,9 @@ impl AppController {
             }
         } else if method.starts_with("accounts.") || method.starts_with("usage.") {
             apply_accounts(&mut self.model.settings.values, result);
+            if result.get("lanes").is_some() && (lane_index(&self.model.header.provider) != tui_settings::NONE) {
+                self.model.billing_label = billing_label_from_lanes(&self.model.settings.values.lanes, &self.model.header.provider);
+            }
             if method.starts_with("accounts.custom_provider.") {
                 self.model.settings.provider_saved("");
             } else if method == "usage.fetch" {
@@ -7381,16 +7384,10 @@ impl AppController {
             },
             None => {}
         }
-        match opt_text(v, "billing_label") {
-            Some(bl) => { self.model.billing_label = bl; },
-            None => {
-                if self.model.header.provider.len() != 0 {
-                    derived := billing_label_from_lanes(&self.model.settings.values.lanes, &self.model.header.provider);
-                    if derived.len() != 0 {
-                        self.model.billing_label = derived;
-                    }
-                }
-            }
+        if v.get("lanes").is_some() || v.get("billing_label").is_some() {
+            mut label := billing_label_from_lanes(&self.model.settings.values.lanes, &self.model.header.provider);
+            if label.len() == 0 { label = text_of(v, "billing_label"); }
+            self.model.billing_label = label;
         }
         match v.get("team") {
             Some(tm) => { self.apply_team_json(tm); },
@@ -7738,7 +7735,7 @@ impl AppController {
 
     // ---- usage ----
 
-    // `/usage [PROVIDER]` (alias `/status`): the account limits and session token counts of the
+    // `/usage [PROVIDER [ACCOUNT…]]` (alias `/status`): the account limits and session token counts of the
     // focused session's provider, or PROVIDER's; `/usage reset [LANE] [ACCOUNT…]`, `/usage reset
     // confirm` and `/usage reset cancel` spend a banked reset.
     fn usage_command(&mut self, arg: &[u8]) {
@@ -7758,7 +7755,16 @@ impl AppController {
                 params.push(jm("provider", js(&current)));
             }
         } else {
-            lane := lane_index(words);
+            mut lane := lane_index(words);
+            if lane == tui_settings::NONE {
+                end := words.find(" ") ?? words.len();
+                lane = lane_index(words[..end]);
+                if (lane == tui_settings::LANE_CLAUDE) || (lane == tui_settings::LANE_CODEX) {
+                    params.push(jm("account", js(words[end..].trim())));
+                } else {
+                    lane = tui_settings::NONE;
+                }
+            }
             if lane == tui_settings::NONE {
                 mut msg := "Unknown provider \"".bytes().copy();
                 msg.append(words);
