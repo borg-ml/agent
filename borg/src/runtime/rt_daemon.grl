@@ -12912,7 +12912,7 @@ impl Daemon {
             wait.limit_note = f"the cell's remaining timeout minus 5 s, {room} ms; give runtime_exec a larger timeout_ms to wait longer";
         }
         wait.foreground = blocking && !backgrounded;
-        if wait.foreground && (self.is_acp(si) || (self.sessions[si].turn.phase == Phase::Acp)) && (limit > 150000) {
+        if (self.is_acp(si) || (self.sessions[si].turn.phase == Phase::Acp)) && (limit > 150000) {
             limit = 150000;
             wait.limit_note = "the 150 s MCP wait window (command moves to background; use await_watchers to keep waiting)".to_string();
         }

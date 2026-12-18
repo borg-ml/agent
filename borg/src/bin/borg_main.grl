@@ -417,6 +417,7 @@ fn close_pending_calls(pending: &mut PendingMcpCall[]) {
 }
 
 fn agent_mcp() -> u64 {
+    net_tunnel::ignore_sigpipe();
     sock := match process::var("BORG_AGENT_MCP_SOCKET") {
         Some(v) => if v.len() > 0 { v } else { tui_app::borgd_socket() },
         None => tui_app::borgd_socket()

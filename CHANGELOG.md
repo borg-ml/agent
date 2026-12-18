@@ -14,6 +14,10 @@ Git comparison.
 - A progress update that repeats the message right above it in reworded form (the preamble
   text re-delivered with `send_user_message`) now merges into that message instead of
   appearing as a second consecutive copy.
+- A long nested `borg.exec` in an ACP session now hands the command to the background at
+  the 150 s MCP wait window instead of blocking the call until its full timeout, so an
+  outer tool timeout can no longer take the agent MCP bridge down with it; the bridge also
+  ignores SIGPIPE like borgd, the TUI, and the relay.
 - Muse subscription models now offer Muse Ember 1.1 beside Wonder, Wonder Full and Spark 1.3, the latest version of each Meta model family.
 - Muse subscription sessions now run in borgd through `muse acp` instead of failing with “provider `muse` is not available on this borgd”, with per-model thinking tiers from Meta's live catalog (minimal through max, Spark 1.2 stopping at xhigh; no none or ultra).
 - Client commands (prompts, steers and interrupts) no longer stay stranded after a client database falls back to memory when the disk is full: the in-memory outbox's sequence counter stays ahead of existing send cursors, so newly queued commands are transmitted and acknowledged again instead of sitting queued forever.
