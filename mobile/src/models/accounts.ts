@@ -553,7 +553,7 @@ export function providerDraftProblem(draft: ProviderDraftInput): string | undefi
   const id = draft.id.trim().toLowerCase();
   if (!/^[a-z0-9_-]{1,40}$/.test(id)) return "Provider ID must be 1–40 lowercase letters, digits, hyphens or underscores.";
   const url = draft.baseUrl.trim();
-  if (!/^https?:\/\/\S+$/i.test(url)) return "Base URL must start with http:// or https:// and contain no spaces.";
+  if (!/^https?:\/\/\S+$/.test(url) || /[\u0000-\u001f\u007f]/.test(url)) return "Base URL must start with lowercase http:// or https:// and contain no spaces or control characters.";
   if (draft.apiFormat !== "openai" && draft.apiFormat !== "anthropic") return "API format must be openai or anthropic.";
   if (/[\u0000-\u001f\u007f]/.test(draft.name)) return "Display name cannot contain control characters.";
   const key = draft.apiKey.trim();

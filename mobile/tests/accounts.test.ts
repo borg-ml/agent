@@ -226,6 +226,8 @@ describe("accounts model", () => {
     expect(providerDraftProblem({ ...draft, id: "big boss" })).toContain("Provider ID");
     expect(providerDraftProblem({ ...draft, baseUrl: "ftp://bad" })).toContain("Base URL");
     expect(providerDraftProblem({ ...draft, baseUrl: "https://bad url/v1" })).toContain("Base URL");
+    expect(providerDraftProblem({ ...draft, baseUrl: "HTTPS://api.example/v1" })).toContain("Base URL");
+    expect(providerDraftProblem({ ...draft, baseUrl: "https://api.example/v1\u0000" })).toContain("Base URL");
     expect(providerDraftProblem({ ...draft, keyName: "used_old" })).toContain("used_");
     expect(providerDraftProblem({ ...draft, keyName: "team one", apiKey: "" })).toBeUndefined();
     expect(providerDraftProblem({ ...draft, name: "bad\nname" })).toContain("Display name");

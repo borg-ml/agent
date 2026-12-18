@@ -21905,8 +21905,17 @@ impl Daemon {
             }
         }
         base_url := jget_str(params, b"base_url").bytes().trim().text();
-        if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
-            return derr(b"base_url must be an http(s) URL");
+        mut scheme_len: u64 = 0;
+        if base_url.starts_with("https://") { scheme_len = 8; }
+        else if base_url.starts_with("http://") { scheme_len = 7; }
+        else { return derr(b"base_url must be an http(s) URL"); }
+        if base_url.len() <= scheme_len {
+            return derr(b"base_url must include a host");
+        }
+        for c in base_url.bytes() {
+            if (c <= 32) || (c == 127) {
+                return derr(b"base_url must not contain spaces or control characters");
+            }
         }
         cp.base_url = base_url;
         mut name := jget_str(params, b"name").bytes().trim().text();
