@@ -516,15 +516,26 @@ impl Window {
     fn draw(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64, code: bool) -> bool {
         if text.len() == 0 { return true; }
         if width <= 0 { return false; }
+        i := self.label_slot(text, size, weight, code) ?? return false;
+        self.blit(i, x, baseline, width, rgb)
+    }
+
+    // Use the same cached mask for fit and draw, including bearings at fractional scale.
+    pub fn label_width(&mut self, text: &str, size: f64, weight: f64) -> i64? {
+        i := self.label_slot(text, size, weight, false)?;
+        l := &self.labels[i];
+        Some(((l.left + l.w).f64() / self.scale).ceil().i64())
+    }
+
+    fn label_slot(&mut self, text: &str, size: f64, weight: f64, code: bool) -> u64? {
         s := self.scale;
         // Only display headings opt in. Body and code must match their laid-out runs.
         optical_pt := if size >= 20.0 && !code { size * 0.75 } else { 0.0 };
         style := ui_type::Style { px: s * size, weight, tabular: false, optical_pt };
-        if let Some(i) = self.lookup(text, style, code, false) { return self.blit(i, x, baseline, width, rgb); }
+        if let Some(i) = self.lookup(text, style, code, false) { return Some(i); }
         face := if code { &self.mono } else { &self.font };
-        run := ui_type::raster_with_fallback(face, &self.fallback, text.bytes(), style) ?? return false;
-        i := self.upload(text, style, code, false, &run) ?? return false;
-        self.blit(i, x, baseline, width, rgb)
+        run := ui_type::raster_with_fallback(face, &self.fallback, text.bytes(), style)?;
+        self.upload(text, style, code, false, &run)
     }
 
     pub fn shaped(&mut self, x: i64, baseline: i64, width: i64, key: &str, run: &ui_type::Run, tint: u32) -> bool {

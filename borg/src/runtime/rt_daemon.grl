@@ -21364,14 +21364,7 @@ impl Daemon {
             s := &self.sessions[i];
             if s.turn.active {
                 if let Some(login) = &s.turn.login {
-                    mut label := if login.provider == .Claude { "Claude sub".text() } else { "Codex sub".text() };
-                    mut name := login.account.bytes().text();
-                    if login.billing == .ApiKey {
-                        label = "API key".text();
-                        prefix := if login.provider == .Claude { "credentials.json:anthropic_key_account_" } else { "credentials.json:openai_key_account_" };
-                        name = if login.source.starts_with(prefix) { login.source[prefix.len()..].text() } else { "".text() };
-                    }
-                    if name.len() > 0 { label = f"{label} · {name}"; }
+                    label := billing_identity(login.provider, login.billing, &login.account, &login.source);
                     fields.push(jm("turn_billing", jstr(label.bytes())));
                     fields.push(jm("billing_turn_id", jint(s.turn.id)));
                 }
@@ -22638,9 +22631,24 @@ impl Daemon {
             let Some(i) = si else { return derr(b"Choose a session first"); };
             s := &self.sessions[i];
             prov := self.provider_id(i);
-            return self.with_context(si, &prov, &s.model, json::Member[
+            mut fields := json::Member[
                 jm("session_id", jstr(s.key.bytes())), jm("provider", jstr(prov.bytes())), jm("model", jstr(s.model.bytes()))
-            ]);
+            ];
+            if !s.turn.active && jget_bool(params, b"billing") {
+                if let Some(lane) = self.login_lane(i) {
+                    if let Some(p) = prov_auth::oauth_provider(lane) {
+                        auth := self.auth()?;
+                        match auth.resolve(p, prov_auth::now_ms()) {
+                            c: prov_auth::Credential => {
+                                label := billing_identity(p, c.billing, &c.account, &c.source);
+                                fields.push(jm("next_billing", jstr(label.bytes())));
+                            },
+                            _: prov_auth::AuthError => {}
+                        }
+                    }
+                }
+            }
+            return self.with_context(si, &prov, &s.model, fields);
         }
         if method == b"settings.get" {
             if jget_bool(params, b"compact") {
@@ -23647,6 +23655,18 @@ fn model_context_window(model: &[u8], custom: &borg_config::CustomProvider[]) ->
         return 1000000;
     }
     200000
+}
+
+fn billing_identity(provider: prov_auth::Provider, billing: prov_auth::Billing, account: &str, source: &str) -> string {
+    if billing == .Subscription {
+        return if provider == .Claude { f"Claude sub · {account}" } else { f"Codex sub · {account}" };
+    }
+    prefix := if provider == .Claude { "credentials.json:anthropic_key_account_" } else { "credentials.json:openai_key_account_" };
+    if source.starts_with(prefix) {
+        name := source[prefix.len()..].text();
+        return f"API key · {name}";
+    }
+    "API key".text()
 }
 
 fn active_billing_label(provider: &[u8], lanes: &json::Value) -> string {

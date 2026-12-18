@@ -73,6 +73,9 @@ pub struct Browser {
     pub online: bool = false,
     pub live: bool = false,
     pub running: bool = false,
+    pub billing: string,
+    status_id: [16]u8 = [0; 16],
+    status_due: u64 = 0,
     pub pending: bool = false,
     upload: ui_attachment::Upload? = None,
     pub creating: bool = false,
@@ -94,12 +97,12 @@ pub struct Browser {
     pub dirty: bool = true
 }
 
-fn encode_cell(cmd: &[u8], target: borg_types::Uuid, action: &str, payload: &[u8]) -> borg_proto::Status!u8[] {
+fn encode_extension(cmd: &[u8], target: borg_types::Uuid, extension: &[u8], action: &str, payload: &[u8]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::InvokeExtensionBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd)?;
     r.set_session_id(&mut b, target.as_slice())?;
-    r.set_extension_id(&mut b, b"borg.user_cell")?;
+    r.set_extension_id(&mut b, extension)?;
     r.set_action(&mut b, action.bytes())?;
     r.set_payload(&mut b, payload)?;
     b.finish(borg_proto::Kind::InvokeExtension.u8().u64())?;
@@ -148,7 +151,7 @@ impl Browser {
         Some(Browser { images: ui_images::Cache::new(), client: c, conn: connection(-1), buffer: u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
             review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: u8[],
             review_cwd: "".to_string(), review_runtime: "".to_string(), review_code: "".to_string(),
-            rows: Row[], transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(), .. })
+            rows: Row[], billing: "".text(), transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(), .. })
     }
 
     // Welcome replays requests for all sessions. Copy the event before polling again.
@@ -358,7 +361,7 @@ impl Browser {
         if target.is_nil() || !self.active.eq(&target) || !self.online || !self.live || self.conn.failed ||
             unsafe { ffi_client::borg_client_ready(self.client) } != 1 { return self.fail("Session is not ready"); }
         cmd := net_tunnel::uuid_v7();
-        data := encode_cell(&cmd, target, action, payload) ?? return self.fail("Cannot encode cell command");
+        data := encode_extension(&cmd, target, b"borg.user_cell", action, payload) ?? return self.fail("Cannot encode cell command");
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
             cmd.cptr(), &data, net_tunnel::wall_ms()) };
         self.queued(rc, &cmd, true)
@@ -443,6 +446,45 @@ impl Browser {
         true
     }
 
+    fn reset_status(&mut self) {
+        self.status_id = [0; 16];
+        self.status_due = 0;
+        self.billing = "".text();
+    }
+
+    // Read-only and independent from the pending send/approval command. No idle polling.
+    fn request_status(&mut self) {
+        if !self.online || !self.live || self.active.is_nil() || self.conn.failed { return; }
+        now := net_tunnel::now_ms();
+        if now < self.status_due { return; }
+        self.status_due = if self.running { now + 2000 } else { u64::MAX };
+        cmd := net_tunnel::uuid_v7();
+        payload := f"{{\"session_id\":\"{self.active.format()}\",\"billing\":true}}";
+        data := encode_extension(&cmd, self.active, b"borg.control", "settings.context", payload.bytes()) ?? return;
+        rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
+            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+        if rc == 0 { for i in 16 { self.status_id[i] = cmd[i]; } }
+    }
+
+    fn read_status(&mut self, data: &[u8]) {
+        self.status_id = [0; 16];
+        doc := json::parse(data) ?? return;
+        self.apply_status(&doc);
+    }
+
+    fn apply_status(&mut self, doc: &json::Value) {
+        ok := doc.get("ok") ?? return;
+        if !(ok.as_bool() ?? false) { return; }
+        result := doc.get("result") ?? return;
+        sid := (result.get("session_id") ?? return).as_str() ?? return;
+        if sid != self.active.format() { return; }
+        label := (result.get("turn_billing") ?? (result.get("next_billing") ?? return)).as_str() ?? return;
+        if label.len() <= 96 && label != self.billing {
+            self.billing = label.to_string();
+            self.dirty = true;
+        }
+    }
+
     fn chunk(&mut self, e: &ffi_client::BorgClientEvent) -> bool {
         wire := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
         self.append_chunk(&wire)
@@ -450,6 +492,12 @@ impl Browser {
 
     fn append_chunk(&mut self, wire: &[u8]) -> bool {
         part := borg_proto::BlobChunkEvt::decode(borg_proto::Lane::L3Bulk.u8().u64(), wire) ?? return false;
+        if part.transfer_id() == self.status_id[..] && self.status_due != 0 {
+            if part.offset() == 0 && part.data().len() == part.total_len() && part.total_len() <= 4096 {
+                self.read_status(part.data());
+            }
+            return true;
+        }
         if !self.pending || self.review_target.is_nil() || part.transfer_id() != self.command[..] {
             if self.images.receive(part) { self.dirty = true; }
             return true;
@@ -465,6 +513,7 @@ impl Browser {
     // Even an in-memory outbox replays on Welcome. On uncertain delivery,
     // retire the handle before reconnecting and restore only the subscription.
     fn uncertain(&mut self) -> bool {
+        self.reset_status();
         self.team.clear();
         self.approvals.clear();
         self.upload = None;
@@ -512,6 +561,7 @@ impl Browser {
         self.error = "".to_string();
         self.transcript.clear();
         self.team.clear();
+        self.reset_status();
         self.active = id;
         self.live = false;
         self.dirty = true;
@@ -591,6 +641,7 @@ impl Browser {
                 if e.type == ffi_client::BorgEventType::Dial.u32() {
                     self.dial(e.link_gen, now);
                 } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
+                    self.reset_status();
                     self.images.reset();
                     self.approvals.clear();
                     self.team.clear();
@@ -647,6 +698,7 @@ impl Browser {
                     ui_team::apply(&mut self.team, &self.active, &bytes);
                     self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::TurnStateChanged.u32() && e.session_id == self.active.bytes {
+                    self.reset_status();
                     self.know_turn = true;
                     self.turn = e.turn_id;
                     self.running = e.state >= borg_proto::TURN_STATE_QUEUED.u32() && e.state <= borg_proto::TURN_STATE_CANCELLING.u32();
@@ -679,6 +731,7 @@ impl Browser {
                     if self.approvals[i].expires <= time { self.approvals.remove(i); self.dirty = true; }
                 }
             }
+            self.request_status();
             if self.images.expire() { self.dirty = true; }
             if self.pending && net_tunnel::now_ms() >= self.deadline { return self.uncertain(); }
             if self.token.len() != 0 && !self.reviewing() {

@@ -226,7 +226,18 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if !editing && app.first_approval(&app.active).is_some() {
                     w.label(122, 33, width - 196, "F8   Review approval", 0xffb28a, 15.0, 550.0);
                 } else if (!show || width >= 460) && app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id) {
-                    w.label(122, 33, width - (if show { 298 } else { 218 }).i64(), &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
+                    space := width - (if show { 298 } else { 218 }).i64();
+                    mut title_width := space;
+                    if app.live && app.billing.len() > 0 && space >= 290 {
+                        span := w.label_width(&app.billing, 13.0, 500.0) ?? 0;
+                        if span > 0 && span + 126 <= space {
+                            title_width -= span + 14;
+                            x := 122 + space - span;
+                            w.label(x, 32, span, &app.billing, MUTED, 13.0, 500.0);
+                            w.describe(.Status, &app.billing, "", false, x, 16, span, 22);
+                        }
+                    }
+                    w.label(122, 33, title_width, &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
                 }
                 status := if closing { "Closing" } else if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
                 w.describe(.Button, "Sessions", "", false, 24, 16, 84, 22);

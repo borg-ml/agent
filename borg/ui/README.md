@@ -23,6 +23,10 @@ In the session list, press Ctrl+N or click **+ New session** to start in
 Borg's launch directory with the daemon defaults. Press Ctrl+K in the picker
 or chat to filter sessions by title or directory (ASCII case-insensitive).
 
+On wide layouts the chat header shows the Claude or Codex billing login
+reported by the daemon when you open a session and while the turn runs.
+Change the selection or check other logins in the terminal with `/login`.
+
 Press **Ctrl+Shift+P** in the session list or chat to find an action by
 name or shortcut. The list offers session search and creation; chat offers
 session search, transcript navigation and the cell editor. For example, type
