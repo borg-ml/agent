@@ -444,6 +444,8 @@ fn strategy_label(s: &str) -> string {
 }
 
 pub fn format_accounts(result: &json::Value) -> string {
+    err := text_at(result, "error");
+    if err.len() > 0 { return f"Could not read connected accounts: {err}"; }
     mut out := "".to_string();
     match result.get("lanes") {
         Some(arr) => {
