@@ -1,0 +1,83 @@
+module accounts_cli_test;
+use json;
+use cli_accounts;
+
+struct Tally {
+    passed: u64,
+    failed: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL {what}");
+    }
+}
+
+fn args(list: &[&str]) -> u8[][] {
+    mut out := u8[][];
+    for s in list {
+        out.push(s.bytes().copy());
+    }
+    out
+}
+
+fn fixture() -> json::Value {
+    json::parse("{\"lanes\":[{\"lane\":\"claude\",\"label\":\"Claude\",\"billing\":\"subscription\",\"strategy\":\"drain\",\"accounts\":[{\"kind\":\"subscription\",\"name\":\"default\",\"active\":true,\"status\":\"ready\",\"usage\":{\"windows\":[{\"label\":\"5-hour\",\"used_percent\":20}],\"banked_count\":1}},{\"kind\":\"subscription\",\"name\":\"work\",\"active\":false,\"status\":\"expired\"},{\"kind\":\"api_key\",\"name\":\"team\",\"active\":false,\"status\":\"ready\"},{\"kind\":\"subscription\",\"name\":\"shared\",\"active\":false},{\"kind\":\"api_key\",\"name\":\"shared\",\"active\":false},{\"kind\":\"api_key\",\"name\":\"$ANTHROPIC_API_KEY\",\"active\":false,\"env\":true}]},{\"lane\":\"openai\",\"label\":\"ChatGPT\",\"billing\":\"subscription\",\"strategy\":\"manual\",\"accounts\":[]}],\"custom_providers\":[{\"id\":\"myco\",\"name\":\"MyCo\",\"base_url\":\"https://api.myco.dev/v1\",\"keys\":[{\"name\":\"work\",\"active\":true,\"masked\":\"sk-...cdef\"},{\"name\":\"alt\",\"active\":false}]}]}") ?? panic("fixture json parses")
+}
+
+fn main() -> u64 {
+    mut t := Tally { passed: 0, failed: 0 };
+    a := cli_accounts::parse_args(&args(&["use", "claude", "work", "login", "--kind", "api-key", "--json"]));
+    check(&mut t, (a.positionals.len() == 4) && (a.positionals[0] == "use") && (a.positionals[3] == "login") && a.json && (a.kind == "api_key") && (a.error.len() == 0), "cli: parses positional account words, kind and json");
+    r := cli_accounts::parse_args(&args(&["reset", "claude", "work", "--id", "grant-1", "--confirm"]));
+    check(&mut t, (r.positionals.len() == 3) && (r.id == "grant-1") && r.confirm, "cli: parses reset id and confirm");
+    bad := cli_accounts::parse_args(&args(&["use", "claude", "work", "--kind", "weird"]));
+    check(&mut t, bad.error.len() > 0, "cli: rejects unknown kind");
+    check(&mut t, cli_accounts::parse_strategy("soonest") == "drain" && cli_accounts::parse_strategy("most_headroom") == "headroom" && cli_accounts::parse_strategy("manual") == "manual" && cli_accounts::parse_strategy("x").len() == 0, "cli: strategy aliases");
+    check(&mut t, (cli_accounts::builtin_lane_id("codex") == "openai") && (cli_accounts::builtin_lane_id("opencode-go") == "opencode") && (cli_accounts::builtin_lane_id("mistral") == "mistral-vibe"), "cli: built-in provider aliases");
+
+    doc := fixture();
+    lane := cli_accounts::find_lane(&doc, "codex") ?? panic("codex lane");
+    check(&mut t, cli_accounts::lane_id_of(&lane) == "openai" && (cli_accounts::label_of(&lane, "fallback") == "ChatGPT"), "cli: alias finds lane id and label");
+    cp := cli_accounts::find_custom_provider(&doc, "MyCo") ?? panic("custom provider");
+    check(&mut t, cli_accounts::id_of(&cp) == "myco" && cli_accounts::label_of(&cp, "fallback") == "MyCo", "cli: custom provider matches name");
+    claude := cli_accounts::find_lane(&doc, "anthropic") ?? panic("claude lane");
+    p0 := cli_accounts::resolve_account(&claude, "work", "");
+    check(&mut t, p0.found && (p0.kind == "subscription") && !p0.active, "cli: resolves a subscription account by name");
+    p1 := cli_accounts::resolve_account(&claude, "team", "");
+    check(&mut t, p1.found && (p1.kind == "api_key"), "cli: resolves an API-key account by name");
+    p2 := cli_accounts::resolve_account(&claude, "team", "subscription");
+    check(&mut t, !p2.found && p2.error.contains("no subscription account"), "cli: requested kind must match");
+    p3 := cli_accounts::resolve_account(&claude, "shared", "");
+    check(&mut t, !p3.found && p3.error.contains("multiple kinds"), "cli: ambiguous account requires --kind");
+    p4 := cli_accounts::resolve_account(&claude, "shared", "api_key");
+    check(&mut t, p4.found && (p4.kind == "api_key"), "cli: explicit kind resolves ambiguous name");
+    p5 := cli_accounts::resolve_account(&claude, "$ANTHROPIC_API_KEY", "");
+    check(&mut t, p5.found && p5.env && (p5.kind == "api_key"), "cli: resolves an environment login exactly");
+    p6 := cli_accounts::resolve_account(&claude, "missing", "");
+    check(&mut t, !p6.found && p6.error.contains("no account named"), "cli: missing account is explained");
+
+    text := cli_accounts::format_accounts(&doc);
+    check(&mut t, text.contains("Claude (claude)") && text.contains("subscription billing") && text.contains("soonest reset") && text.contains("* default  subscription") && text.contains("5-hour 80%") && text.contains("1 banked reset") && text.contains("team  api_key") && text.contains("$ANTHROPIC_API_KEY  api_key [env]"), f"cli: formats active, quota, api-key and environment rows ({text})");
+    check(&mut t, text.contains("Custom provider MyCo (myco)") && text.contains("https://api.myco.dev/v1") && text.contains("* work  api_key") && text.contains("alt  api_key"), "cli: formats custom provider keys");
+    check(&mut t, !text.contains("sk-...cdef"), "cli: list output omits masked secrets");
+
+    report := json::parse("{\"lane\":\"claude\",\"label\":\"Claude\",\"account\":\"work\",\"banked_count\":2,\"banked\":[{\"program\":\"cedar_ember\",\"id\":\"g1\",\"label\":\"Reset A\",\"usable_now\":false,\"reason\":\"window not elapsed\"},{\"program\":\"cedar_ember\",\"id\":\"g2\",\"label\":\"Reset B\",\"usable_now\":true}]}") ?? panic("report json");
+    preview := cli_accounts::format_reset_preview(&report);
+    check(&mut t, preview.contains("Claude · work") && preview.contains("Reset A (cedar_ember, id g1)") && preview.contains("window not elapsed") && preview.contains("Reset B (cedar_ember, id g2) · usable now"), f"cli: reset preview lists grants ({preview})");
+    pick0 := cli_accounts::pick_reset(&report, "");
+    check(&mut t, pick0.ok && (pick0.program == "cedar_ember") && (pick0.id == "g2") && (pick0.label == "Reset B"), "cli: reset confirm defaults to first usable grant");
+    pick1 := cli_accounts::pick_reset(&report, "g1");
+    check(&mut t, !pick1.ok && pick1.error.contains("cannot be redeemed"), "cli: unusable reset id is refused");
+    pick2 := cli_accounts::pick_reset(&report, "g2");
+    check(&mut t, pick2.ok && (pick2.id == "g2"), "cli: reset confirm honors explicit usable id");
+    pick3 := cli_accounts::pick_reset(&report, "missing");
+    check(&mut t, !pick3.ok && pick3.error.contains("no banked reset found"), "cli: unknown reset id is refused");
+    check(&mut t, cli_accounts::format_reset_result(&(json::parse("{\"ok\":true,\"message\":\"Redeemed.\"}") ?? panic("redeem json"))) == "Redeemed.", "cli: reset result message");
+
+    println(f"accounts_cli_test: {t.passed} passed, {t.failed} failed");
+    if t.failed == 0 { 0 } else { 1 }
+}

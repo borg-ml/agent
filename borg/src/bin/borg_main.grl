@@ -22,6 +22,7 @@ use borg_service;
 use prov_acp;
 use prov_types;
 use borg_update;
+use cli_accounts;
 
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
@@ -42,6 +43,7 @@ Usage:
   borg --pair <borg-pair://v2/..> first contact with a host from its pairing URI
   borg --db <path>                client cache database
   borg login [PROVIDER]           open Settings › Providers to sign in (claude, openai, ...)
+  borg accounts [--json] [list|use|remove|strategy|refresh|reset]  manage connected logins and quota
   borg up [OPTIONS]               enable remote access (Tailscale/LAN/relay), service & pairing
   borg down [--json]              disable remote access on this host
   borg connect [HOST|URI] [OPTIONS]  accept an invite, reconnect, or enable this host if omitted
@@ -2866,6 +2868,328 @@ fn dictation_installer_script() -> string {
     "".to_string()
 }
 
+// ---- borg accounts ----
+
+fn accounts_empty() -> json::Value {
+    json::Value::Object(json::Member[])
+}
+
+// A daemon call that returns the method's `result` object, after `call_borgd` reports errors.
+fn accounts_rpc(method: &[u8], params: json::Value) -> json::Value? {
+    let Some(v) = call_borgd("borg accounts", method, params) else {
+        return None;
+    };
+    let Some(r) = v.get("result") else {
+        return None;
+    };
+    Some(prov_types::json_clone(r))
+}
+
+fn accounts_positional_from(items: &string[], start: u64) -> string {
+    mut out := "".to_string();
+    mut i := start;
+    while i < items.len() {
+        if out.len() > 0 { out.append(" "); }
+        out.append(&items[i]);
+        i += 1;
+    }
+    out
+}
+
+fn wait_accounts_usage(mut result: json::Value) -> json::Value {
+    for _ in 100 {
+        if !cli_accounts::usage_pending(&result) {
+            return result;
+        }
+        time::sleep_ms(150).ignore();
+        match accounts_rpc(b"accounts.list", accounts_empty()) {
+            Some(next) => { result = next; },
+            None => { return result; }
+        }
+    }
+    result
+}
+
+fn accounts_print_result(result: &json::Value, as_json: bool) {
+    if as_json {
+        println(json::to_text(result));
+        return;
+    }
+    println(cli_accounts::format_accounts(result));
+}
+
+fn accounts_cmd(rest: &u8[][]) -> u64 {
+    args := cli_accounts::parse_args(rest);
+    if args.help {
+        println(cli_accounts::USAGE);
+        return 0;
+    }
+    mut sub := "list".to_string();
+    mut first: u64 = 0;
+    if args.positionals.len() > 0 {
+        sub = args.positionals[0].to_string();
+        first = 1;
+    }
+    if sub == "help" {
+        println(cli_accounts::USAGE);
+        return 0;
+    }
+    if args.error.len() > 0 {
+        println(f"borg accounts: {args.error}");
+        println(cli_accounts::USAGE);
+        return 2;
+    }
+    if !ensure_borgd_ready("borg accounts") {
+        return 1;
+    }
+
+    if (sub == "list") || (sub == "ls") {
+        if args.positionals.len() > 1 {
+            println("borg accounts: list takes no positional arguments");
+            return 2;
+        }
+        let Some(result) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+            return 1;
+        };
+        accounts_print_result(&result, args.json);
+        return 0;
+    }
+
+    if (sub == "refresh") || (sub == "usage") {
+        if args.positionals.len() > 2 {
+            println("borg accounts: refresh takes at most one provider");
+            return 2;
+        }
+        let Some(mut result) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+            return 1;
+        };
+        mut params := json::Member[jm("compare", json::Value::Bool(true))];
+        if args.positionals.len() == 2 {
+            provider := args.positionals[1].to_string();
+            let Some(lane) = cli_accounts::find_lane(&result, &provider) else {
+                if cli_accounts::find_custom_provider(&result, &provider).is_some() {
+                    println("borg accounts: custom providers do not report subscription quota usage");
+                    return 1;
+                }
+                println(f"borg accounts: unknown provider `{provider}`");
+                return 2;
+            };
+            lane_id := cli_accounts::lane_id_of(&lane);
+            params = json::Member[jm("lane", js(&lane_id))];
+        }
+        let Some(fetched) = accounts_rpc(b"usage.fetch", json::Value::Object(params)) else {
+            return 1;
+        };
+        result = wait_accounts_usage(fetched);
+        accounts_print_result(&result, args.json);
+        return 0;
+    }
+
+    if (sub == "use") || (sub == "switch") || (sub == "remove") {
+        if args.positionals.len() < first + 2 {
+            println(f"borg accounts: {sub} needs <provider> <account>");
+            return 2;
+        }
+        provider := args.positionals[first].to_string();
+        account := accounts_positional_from(&args.positionals, first + 1);
+        if account.len() == 0 {
+            println(f"borg accounts: {sub} needs <provider> <account>");
+            return 2;
+        }
+        let Some(list) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+            return 1;
+        };
+        if let Some(lane) = cli_accounts::find_lane(&list, &provider) {
+            pick := cli_accounts::resolve_account(&lane, &account, &args.kind);
+            if !pick.found {
+                println(f"borg accounts: {pick.error}");
+                return 1;
+            }
+            lane_id := cli_accounts::lane_id_of(&lane);
+            label := cli_accounts::label_of(&lane, &lane_id);
+            if (sub != "remove") && pick.active {
+                if args.json {
+                    println(json::to_text(&list));
+                } else if pick.env {
+                    println(f"Environment login {account} is already active for {label}.");
+                } else {
+                    println(f"{account} is already active for {label}.");
+                }
+                return 0;
+            }
+            mut params := json::Member[
+                jm("lane", js(&lane_id)),
+                jm("kind", js(&pick.kind)),
+                jm("account", js(&account))
+            ];
+            mut method := "accounts.switch".bytes().copy();
+            if sub == "remove" {
+                method = b"accounts.remove".copy();
+            }
+            let Some(result) = accounts_rpc(&method, json::Value::Object(params)) else {
+                return 1;
+            };
+            if args.json {
+                println(json::to_text(&result));
+            } else if sub == "remove" {
+                println(f"Removed {account} from {label}.");
+            } else if pick.env {
+                println(f"Selected environment login {account} for {label}.");
+            } else {
+                println(f"Selected {account} for {label}.");
+            }
+            return 0;
+        }
+        if let Some(cp) = cli_accounts::find_custom_provider(&list, &provider) {
+            pid := cli_accounts::id_of(&cp);
+            label := cli_accounts::label_of(&cp, &pid);
+            if sub == "remove" {
+                params := json::Member[jm("provider_id", js(&pid)), jm("name", js(&account))];
+                let Some(result) = accounts_rpc(b"accounts.custom_key.remove", json::Value::Object(params)) else {
+                    return 1;
+                };
+                if args.json {
+                    println(json::to_text(&result));
+                } else {
+                    println(f"Removed {account} from {label}.");
+                }
+                return 0;
+            }
+            params := json::Member[jm("provider_id", js(&pid)), jm("name", js(&account))];
+            let Some(result) = accounts_rpc(b"accounts.custom_key.switch", json::Value::Object(params)) else {
+                return 1;
+            };
+            if args.json {
+                println(json::to_text(&result));
+            } else {
+                println(f"Selected {account} for {label}.");
+            }
+            return 0;
+        }
+        println(f"borg accounts: unknown provider `{provider}`");
+        return 2;
+    }
+
+    if sub == "strategy" {
+        if args.positionals.len() < first + 2 {
+            println("borg accounts: strategy needs <provider> <manual|headroom|drain>");
+            return 2;
+        }
+        provider := args.positionals[first].to_string();
+        strategy_text := args.positionals[first + 1].to_string();
+        strategy := cli_accounts::parse_strategy(&strategy_text);
+        if strategy.len() == 0 {
+            println(f"borg accounts: unknown strategy `{strategy_text}`; use manual, headroom or drain");
+            return 2;
+        }
+        if args.positionals.len() > first + 2 {
+            println("borg accounts: strategy needs <provider> <manual|headroom|drain>");
+            return 2;
+        }
+        let Some(list) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+            return 1;
+        };
+        let Some(lane) = cli_accounts::find_lane(&list, &provider) else {
+            println(f"borg accounts: unknown provider `{provider}`");
+            return 2;
+        };
+        lane_id := cli_accounts::lane_id_of(&lane);
+        label := cli_accounts::label_of(&lane, &lane_id);
+        params := json::Member[jm("lane", js(&lane_id)), jm("strategy", js(&strategy))];
+        let Some(result) = accounts_rpc(b"accounts.strategy", json::Value::Object(params)) else {
+            return 1;
+        };
+        if args.json {
+            println(json::to_text(&result));
+        } else {
+            println(f"Switching strategy for {label}: {strategy}.");
+        }
+        return 0;
+    }
+
+    if sub == "reset" {
+        if args.positionals.len() < first + 1 {
+            println("borg accounts: reset needs <provider> [account]");
+            return 2;
+        }
+        provider := args.positionals[first].to_string();
+        account := accounts_positional_from(&args.positionals, first + 1);
+        let Some(list) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+            return 1;
+        };
+        let Some(lane) = cli_accounts::find_lane(&list, &provider) else {
+            println(f"borg accounts: unknown provider `{provider}`");
+            return 2;
+        };
+        lane_id := cli_accounts::lane_id_of(&lane);
+        if (lane_id != "claude") && (lane_id != "openai") {
+            println("borg accounts: banked resets are only available on Claude and ChatGPT/Codex subscriptions");
+            return 2;
+        }
+        mut params := json::Member[jm("lane", js(&lane_id)), jm("report", json::Value::Bool(true))];
+        if account.len() > 0 {
+            params.push(jm("account", js(&account)));
+        }
+        let Some(fetched) = accounts_rpc(b"usage.fetch", json::Value::Object(params)) else {
+            return 1;
+        };
+        let Some(report_v) = fetched.get("report") else {
+            println("borg accounts: usage report was not returned");
+            return 1;
+        };
+        report := prov_types::json_clone(report_v);
+        if !args.confirm {
+            if args.json {
+                println(json::to_text(&fetched));
+            } else {
+                println(cli_accounts::format_reset_preview(&report));
+            }
+            return if cli_accounts::report_has_error(&report) { 1 } else { 0 };
+        }
+        pick := cli_accounts::pick_reset(&report, &args.id);
+        if !pick.ok {
+            println(f"borg accounts: {pick.error}");
+            return 1;
+        }
+        mut redeem_params := json::Member[jm("lane", js(&lane_id))];
+        rep_account := cli_accounts::report_account_of(&report);
+        if rep_account.len() > 0 {
+            redeem_params.push(jm("account", js(&rep_account)));
+        }
+        if pick.program.len() > 0 {
+            redeem_params.push(jm("program", js(&pick.program)));
+        }
+        if pick.id.len() > 0 {
+            id_key := if lane_id == "openai" { "credit_id" } else { "grant_id" };
+            redeem_params.push(jm(id_key, js(&pick.id)));
+        }
+        let Some(result) = accounts_rpc(b"usage.redeem_reset", json::Value::Object(redeem_params)) else {
+            return 1;
+        };
+        if args.json {
+            println(json::to_text(&result));
+        } else if let Some(redeem) = result.get("redeem") {
+            println(cli_accounts::format_reset_result(redeem));
+        } else {
+            println("Redeemed banked reset.");
+        }
+        match result.get("redeem") {
+            Some(redeem) => {
+                match redeem.get("ok") {
+                    Some(v) => { return if v.as_bool() ?? false { 0 } else { 1 }; },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        return 0;
+    }
+
+    println(f"borg accounts: unknown command `{sub}`");
+    println(cli_accounts::USAGE);
+    2
+}
+
 fn dictation_cmd(rest: &u8[][]) -> u64 {
     mut sub := if rest.len() > 0 { rest[0].text() } else { "status".to_string() };
     if (sub == "-h") || (sub == "--help") {
@@ -2958,6 +3282,13 @@ fn main() -> u64 {
             return 1;
         }
         return run_sibling("borg-ui", args[1..]);
+    }
+    if (args.len() > 0) && (args[0] == "accounts") {
+        mut arest := u8[][];
+        for i in 1..args.len() {
+            arest.push(args[i].copy());
+        }
+        return accounts_cmd(&arest);
     }
     if (args.len() > 0) && (args[0] == "dictation") {
         mut drest := u8[][];

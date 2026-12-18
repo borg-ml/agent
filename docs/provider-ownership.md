@@ -133,6 +133,15 @@ their starting login, key and custom endpoint.
 
 ## Where accounts are managed
 
+- **CLI and scripts:** `borg accounts [--json]` lists connected built-in and
+  custom-provider logins with billing, active/environment markers, quota and
+  errors. `borg accounts use|remove <provider> <account>` selects or disconnects
+  a login (built-in aliases or custom provider id/name; `--kind api_key` or
+  `--kind subscription` disambiguates a shared name). `borg accounts strategy
+  <provider> manual|headroom|drain` changes switching, `borg accounts refresh
+  [provider]` reads quota, and `borg accounts reset <provider> [account]`
+  previews banked resets unless `--confirm` is passed. All commands call the
+  local daemon's account RPCs; `--json` prints the daemon result.
 - **Terminal:** `/login` opens **Settings › Providers**; each provider page adds,
   switches, replaces and removes named keys or subscription logins, and shows
   per-login quota. `/usage` reports the selected or named login.

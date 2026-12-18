@@ -72,6 +72,11 @@ without selecting it, include its full name: `/usage codex Work Team`.
 The picker compares saved subscriptions in the background. Failed reads show
 an error, and stale limits are not used to pick a better login.
 
+From a shell, `borg accounts` lists connected logins, quota and source, and
+`borg accounts use <provider> <name>` selects one for new turns (`--json` for
+scripts). The same accounts are available in the native desktop **Accounts &
+usage** palette action and the mobile **Accounts & usage** screen.
+
 Choose **Manual** under **Switching** to stay on one subscription. **Most
 headroom** favors the most remaining capacity, keeping the current login
 within 15 percentage points. **Soonest reset** favors allowance expiring

@@ -1,0 +1,677 @@
+module cli_accounts;
+use json;
+use prov_auth;
+use prov_types;
+
+// Pure helpers for `borg accounts`: argument parsing, provider/account lookup over the
+// daemon's `accounts.list` document, and human-readable output. No credential or billing
+// rule lives here; every mutation still goes through the daemon's account RPCs.
+
+pub const USAGE: string = "Usage:
+  borg accounts [--json] [list]
+  borg accounts use <provider> <account> [--kind subscription|api_key]
+  borg accounts remove <provider> <account> [--kind subscription|api_key]
+  borg accounts strategy <provider> <manual|headroom|drain>
+  borg accounts refresh [provider]
+  borg accounts reset <provider> [account] [--id ID] [--confirm]
+
+Providers accept built-in ids/aliases (claude, codex, opencode-go, glm, kimi, qwen,
+openrouter, vercel, mistral-vibe, ...) or a configured custom provider id/name.
+Environment logins appear as `$NAME`; `use` can select them but saved logins of the
+same pinned kind are refused by the daemon. Changes affect new turns only. Banked
+resets require --confirm and cannot be undone.";
+
+pub struct CliArgs {
+    pub positionals: string[],
+    pub json: bool,
+    pub kind: string,
+    pub id: string,
+    pub confirm: bool,
+    pub help: bool,
+    pub error: string
+}
+
+pub struct AccountPick {
+    pub found: bool,
+    pub kind: string,
+    pub active: bool,
+    pub env: bool,
+    pub error: string
+}
+
+pub struct ResetPick {
+    pub ok: bool,
+    pub program: string,
+    pub id: string,
+    pub label: string,
+    pub error: string
+}
+
+fn text_at(v: &json::Value, key: &str) -> string {
+    match v.get(key) {
+        Some(x) => {
+            match x.as_str() {
+                Some(s) => { return s.to_string(); },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    "".to_string()
+}
+
+fn int_at(v: &json::Value, key: &str) -> i64 {
+    match v.get(key) {
+        Some(x) => { return x.as_i64() ?? 0; },
+        None => {}
+    }
+    0
+}
+
+fn bool_at(v: &json::Value, key: &str) -> bool {
+    match v.get(key) {
+        Some(x) => { return x.as_bool() ?? false; },
+        None => {}
+    }
+    false
+}
+
+fn join(parts: &string[], sep: &str) -> string {
+    mut out := "".to_string();
+    for p in parts {
+        if out.len() > 0 { out.append(sep); }
+        out.append(p);
+    }
+    out
+}
+
+fn add_line(out: &mut string, line: &str) {
+    if out.len() > 0 { out.append("\n"); }
+    out.append(line);
+}
+
+fn lower(text: &str) -> string {
+    text.trim().to_lower()
+}
+
+pub fn normalize_kind(text: &str) -> string {
+    p := lower(text);
+    if (p == "subscription") || (p == "sub") { return "subscription".to_string(); }
+    if (p == "api_key") || (p == "api-key") || (p == "apikey") || (p == "key") { return "api_key".to_string(); }
+    "".to_string()
+}
+
+pub fn parse_strategy(text: &str) -> string {
+    p := lower(text);
+    if p == "manual" { return "manual".to_string(); }
+    if (p == "headroom") || (p == "most_headroom") || (p == "most-headroom") { return "headroom".to_string(); }
+    if (p == "drain") || (p == "auto") || (p == "soonest") || (p == "soonest_reset") || (p == "soonest-reset") { return "drain".to_string(); }
+    "".to_string()
+}
+
+pub fn parse_args(rest: &u8[][]) -> CliArgs {
+    mut out := CliArgs { positionals: string[], json: false, kind: "".to_string(), id: "".to_string(), confirm: false, help: false, error: "".to_string() };
+    mut literal := false;
+    mut i: u64 = 0;
+    while i < rest.len() {
+        a := rest[i].text();
+        i += 1;
+        if literal {
+            out.positionals.push(a);
+            continue;
+        }
+        if a == "--" {
+            literal = true;
+            continue;
+        }
+        if (a == "-h") || (a == "--help") {
+            out.help = true;
+            continue;
+        }
+        if a == "--json" {
+            out.json = true;
+            continue;
+        }
+        if a == "--confirm" {
+            out.confirm = true;
+            continue;
+        }
+        if a == "--api-key" {
+            out.kind = "api_key".to_string();
+            continue;
+        }
+        if a == "--subscription" {
+            out.kind = "subscription".to_string();
+            continue;
+        }
+        mut kind_value := "".to_string();
+        mut have_kind := false;
+        if a == "--kind" {
+            if i >= rest.len() {
+                out.error = "--kind needs subscription or api_key".to_string();
+                return out;
+            }
+            kind_value = rest[i].text();
+            i += 1;
+            have_kind = true;
+        } else if a.starts_with("--kind=") {
+            kind_value = a["--kind=".len()..].to_string();
+            have_kind = true;
+        }
+        if have_kind {
+            nk := normalize_kind(&kind_value);
+            if nk.len() == 0 {
+                out.error = f"unknown kind `{kind_value}`; use subscription or api_key".to_string();
+                return out;
+            }
+            out.kind = nk;
+            continue;
+        }
+        mut id_value := "".to_string();
+        mut have_id := false;
+        if a == "--id" {
+            if i >= rest.len() {
+                out.error = "--id needs a reset id".to_string();
+                return out;
+            }
+            id_value = rest[i].text();
+            i += 1;
+            have_id = true;
+        } else if a.starts_with("--id=") {
+            id_value = a["--id=".len()..].to_string();
+            have_id = true;
+        }
+        if have_id {
+            if id_value.len() == 0 {
+                out.error = "--id needs a reset id".to_string();
+                return out;
+            }
+            out.id = id_value;
+            continue;
+        }
+        if a.starts_with("-") {
+            out.error = f"unknown option {a}".to_string();
+            return out;
+        }
+        out.positionals.push(a);
+    }
+    out
+}
+
+pub fn usage_pending(result: &json::Value) -> bool {
+    bool_at(result, "usage_pending")
+}
+
+pub fn lane_id_of(lane: &json::Value) -> string {
+    text_at(lane, "lane")
+}
+
+pub fn id_of(v: &json::Value) -> string {
+    text_at(v, "id")
+}
+
+pub fn label_of(v: &json::Value, fallback: &str) -> string {
+    mut l := text_at(v, "label");
+    if l.len() == 0 { l = text_at(v, "name"); }
+    if l.len() == 0 { l = fallback.to_string(); }
+    l
+}
+
+pub fn report_account_of(report: &json::Value) -> string {
+    text_at(report, "account")
+}
+
+pub fn report_has_error(report: &json::Value) -> bool {
+    if int_at(report, "banked_count") > 0 { return false; }
+    text_at(report, "error").len() > 0
+}
+
+pub fn builtin_lane_id(provider: &str) -> string {
+    match prov_auth::parse_lane(provider.trim().bytes()) {
+        Some(lane) => { return prov_auth::lane_id(lane).to_string(); },
+        None => {}
+    }
+    "".to_string()
+}
+
+pub fn find_lane(result: &json::Value, provider: &str) -> json::Value? {
+    want_id := builtin_lane_id(provider);
+    p := lower(provider);
+    match result.get("lanes") {
+        Some(arr) => {
+            match arr.as_array() {
+                Some(items) => {
+                    for lane in items {
+                        id := text_at(lane, "lane");
+                        label := text_at(lane, "label");
+                        if ((want_id.len() > 0) && (id == want_id)) || (id.to_lower() == p) || (label.to_lower() == p) {
+                            return Some(prov_types::json_clone(lane));
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    None
+}
+
+pub fn find_custom_provider(result: &json::Value, provider: &str) -> json::Value? {
+    p := lower(provider);
+    match result.get("custom_providers") {
+        Some(arr) => {
+            match arr.as_array() {
+                Some(items) => {
+                    for cp in items {
+                        id := text_at(cp, "id");
+                        label := text_at(cp, "name");
+                        if (id.to_lower() == p) || (label.to_lower() == p) {
+                            return Some(prov_types::json_clone(cp));
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    None
+}
+
+pub fn resolve_account(lane: &json::Value, account: &str, requested_kind: &str) -> AccountPick {
+    mut miss := AccountPick { found: false, kind: "".to_string(), active: false, env: false, error: "".to_string() };
+    if account.len() == 0 {
+        miss.error = "account name is required".to_string();
+        return miss;
+    }
+    mut matches := json::Value[];
+    match lane.get("accounts") {
+        Some(arr) => {
+            match arr.as_array() {
+                Some(items) => {
+                    for a in items {
+                        if text_at(a, "name") == account {
+                            matches.push(prov_types::json_clone(a));
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    if matches.len() == 0 {
+        mut label := text_at(lane, "label");
+        if label.len() == 0 { label = text_at(lane, "lane"); }
+        miss.error = f"no account named `{account}` on {label}".to_string();
+        return miss;
+    }
+    mut chosen: u64? = None;
+    if requested_kind.len() > 0 {
+        for i in matches.len() {
+            if text_at(&matches[i], "kind") == requested_kind {
+                chosen = Some(i);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            miss.error = f"no {requested_kind} account named `{account}`".to_string();
+            return miss;
+        }
+    } else {
+        kind := text_at(&matches[0], "kind");
+        for i in 1..matches.len() {
+            if text_at(&matches[i], "kind") != kind {
+                miss.error = f"account `{account}` matches multiple kinds; pass --kind api_key or --kind subscription".to_string();
+                return miss;
+            }
+        }
+        chosen = Some(0);
+    }
+    let Some(idx) = chosen else {
+        miss.error = f"no account named `{account}`".to_string();
+        return miss;
+    };
+    row := &matches[idx];
+    return AccountPick {
+        found: true,
+        kind: text_at(row, "kind"),
+        active: bool_at(row, "active"),
+        env: bool_at(row, "env"),
+        error: "".to_string()
+    };
+}
+
+fn remaining(used: i64) -> i64 {
+    mut n := used;
+    if n < 0 { n = 0; }
+    if n > 100 { n = 100; }
+    100 - n
+}
+
+fn banked_label(n: i64) -> string {
+    if n == 1 { return "1 banked reset".to_string(); }
+    f"{n} banked resets".to_string()
+}
+
+pub fn usage_summary(u: &json::Value) -> string {
+    mut parts := string[];
+    match u.get("windows") {
+        Some(ws) => {
+            match ws.as_array() {
+                Some(items) => {
+                    for w in items {
+                        label := text_at(w, "label");
+                        if label.len() > 0 {
+                            left := remaining(int_at(w, "used_percent"));
+                            parts.push(f"{label} {left}%");
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    if parts.len() > 0 {
+        mut out := join(&parts, " · ");
+        banked := int_at(u, "banked_count");
+        if banked > 0 {
+            out.append(" · ");
+            out.append(&banked_label(banked));
+        }
+        return out;
+    }
+    detail := text_at(u, "detail");
+    plan := text_at(u, "plan");
+    if plan.len() > 0 {
+        if detail.len() > 0 {
+            return f"{plan} · {detail}".to_string();
+        }
+        return plan;
+    }
+    if detail.len() > 0 { return detail; }
+    if text_at(u, "stale_error").len() > 0 { return "usage unavailable".to_string(); }
+    "".to_string()
+}
+
+fn account_summary(a: &json::Value) -> string {
+    match a.get("usage") {
+        Some(u) => {
+            if u.as_object().is_some() {
+                s := usage_summary(u);
+                if s.len() > 0 { return s; }
+            }
+        },
+        None => {}
+    }
+    if bool_at(a, "reading_usage") { return "checking usage…".to_string(); }
+    kind := text_at(a, "kind");
+    if (kind == "api_key") || (kind == "api-key") { return "API key · pay per use".to_string(); }
+    plan := text_at(a, "plan");
+    if plan.len() > 0 { return f"{plan} plan".to_string(); }
+    status := text_at(a, "status");
+    if (status.len() > 0) && (status != "ready") && (status != "ok") { return status; }
+    "".to_string()
+}
+
+fn billing_label(s: &str) -> string {
+    if (s == "subscription") { return "subscription billing".to_string(); }
+    if (s == "api_key") || (s == "api-key") { return "API key billing".to_string(); }
+    if s == "none" { return "not active".to_string(); }
+    s.to_string()
+}
+
+fn strategy_label(s: &str) -> string {
+    if s == "manual" { return "manual switching".to_string(); }
+    if s == "headroom" { return "most headroom".to_string(); }
+    if s == "drain" { return "soonest reset".to_string(); }
+    s.to_string()
+}
+
+pub fn format_accounts(result: &json::Value) -> string {
+    mut out := "".to_string();
+    match result.get("lanes") {
+        Some(arr) => {
+            match arr.as_array() {
+                Some(lanes) => {
+                    for lane in lanes {
+                        mut accounts := json::Value[];
+                        match lane.get("accounts") {
+                            Some(a) => {
+                                match a.as_array() {
+                                    Some(items) => {
+                                        for row in items { accounts.push(prov_types::json_clone(row)); }
+                                    },
+                                    None => {}
+                                }
+                            },
+                            None => {}
+                        }
+                        lane_usage := lane.get("usage");
+                        if (accounts.len() == 0) && lane_usage.is_none() { continue; }
+                        mut label := text_at(lane, "label");
+                        id := text_at(lane, "lane");
+                        if label.len() == 0 { label = id.to_string(); }
+                        mut head := f"{label} ({id})";
+                        billing := text_at(lane, "billing");
+                        if billing.len() > 0 { head.append(" · "); head.append(&billing_label(&billing)); }
+                        strategy := text_at(lane, "strategy");
+                        if strategy.len() > 0 { head.append(" · "); head.append(&strategy_label(&strategy)); }
+                        add_line(&mut out, &head);
+                        if accounts.len() == 0 {
+                            if let Some(u) = lane_usage {
+                                summary := usage_summary(u);
+                                if summary.len() > 0 {
+                                    add_line(&mut out, &f"    agy  {summary}");
+                                }
+                            }
+                        }
+                        for a in &accounts {
+                            name := text_at(a, "name");
+                            kind := text_at(a, "kind");
+                            active := bool_at(a, "active");
+                            env := bool_at(a, "env");
+                            marker := if active { "*" } else { " " };
+                            mut line := f"  {marker} {name}  {kind}";
+                            if env { line.append(" [env]"); }
+                            status := text_at(a, "status");
+                            if (status.len() > 0) && (status != "ready") && (status != "ok") {
+                                line.append(" · ");
+                                line.append(&status);
+                            }
+                            summary := account_summary(a);
+                            if summary.len() > 0 {
+                                line.append(" · ");
+                                line.append(&summary);
+                            }
+                            stale := text_at(a, "stale_error");
+                            if stale.len() > 0 {
+                                line.append(" · stale: ");
+                                line.append(&stale);
+                            }
+                            add_line(&mut out, &line);
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    match result.get("custom_providers") {
+        Some(arr) => {
+            match arr.as_array() {
+                Some(cps) => {
+                    for cp in cps {
+                        mut keys := json::Value[];
+                        match cp.get("keys") {
+                            Some(k) => {
+                                match k.as_array() {
+                                    Some(items) => {
+                                        for row in items { keys.push(prov_types::json_clone(row)); }
+                                    },
+                                    None => {}
+                                }
+                            },
+                            None => {}
+                        }
+                        if keys.len() == 0 { continue; }
+                        id := text_at(cp, "id");
+                        mut label := text_at(cp, "name");
+                        if label.len() == 0 { label = id.to_string(); }
+                        mut head := f"Custom provider {label} ({id})";
+                        url := text_at(cp, "base_url");
+                        if url.len() > 0 { head.append(" · "); head.append(&url); }
+                        add_line(&mut out, &head);
+                        for k in &keys {
+                            name := text_at(k, "name");
+                            marker := if bool_at(k, "active") { "*" } else { " " };
+                            add_line(&mut out, &f"  {marker} {name}  api_key");
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    if out.len() == 0 { return "No connected accounts.".to_string(); }
+    out
+}
+
+pub fn format_reset_preview(report: &json::Value) -> string {
+    label := text_at(report, "label");
+    account := text_at(report, "account");
+    mut out := f"{label} · {account}";
+    mut resets := json::Value[];
+    match report.get("banked") {
+        Some(arr) => {
+            match arr.as_array() {
+                Some(items) => {
+                    for b in items { resets.push(prov_types::json_clone(b)); }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    mut count := int_at(report, "banked_count");
+    if (count == 0) && (resets.len() > 0) { count = resets.len().i64(); }
+    err := text_at(report, "error");
+    if (count == 0) && (err.len() > 0) {
+        add_line(&mut out, &f"  Could not read banked resets: {err}");
+        return out;
+    }
+    if count == 0 {
+        add_line(&mut out, "  No banked resets are available on this account.");
+        return out;
+    }
+    for b in &resets {
+        blabel := text_at(b, "label");
+        program := text_at(b, "program");
+        id := text_at(b, "id");
+        mut line := f"  {blabel} ({program}";
+        if id.len() > 0 {
+            line.append(", id ");
+            line.append(&id);
+        }
+        line.append(")");
+        if bool_at(b, "usable_now") {
+            line.append(" · usable now");
+        } else {
+            reason := text_at(b, "reason");
+            if reason.len() > 0 {
+                line.append(" · ");
+                line.append(&reason);
+            } else {
+                line.append(" · not currently eligible");
+            }
+        }
+        add_line(&mut out, &line);
+    }
+    if (count > 0) && (resets.len() == 0) {
+        add_line(&mut out, "  No banked reset details were reported.");
+    }
+    out
+}
+
+pub fn pick_reset(report: &json::Value, wanted_id: &str) -> ResetPick {
+    mut miss := ResetPick { ok: false, program: "".to_string(), id: "".to_string(), label: "".to_string(), error: "".to_string() };
+    mut resets := json::Value[];
+    match report.get("banked") {
+        Some(arr) => {
+            match arr.as_array() {
+                Some(items) => {
+                    for b in items { resets.push(prov_types::json_clone(b)); }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    if resets.len() == 0 {
+        err := text_at(report, "error");
+        if err.len() > 0 {
+            miss.error = err;
+        } else {
+            miss.error = "no banked resets are available on this account".to_string();
+        }
+        return miss;
+    }
+    mut chosen: u64? = None;
+    if wanted_id.len() > 0 {
+        for i in resets.len() {
+            if text_at(&resets[i], "id") == wanted_id {
+                chosen = Some(i);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            miss.error = f"no banked reset found with id `{wanted_id}`".to_string();
+            return miss;
+        }
+        let Some(idx) = chosen else { return miss; };
+        b := &resets[idx];
+        if !bool_at(b, "usable_now") {
+            mut reason := text_at(b, "reason");
+            if reason.len() == 0 { reason = "not currently eligible".to_string(); }
+            miss.error = f"banked reset `{text_at(b, "label")}` cannot be redeemed now: {reason}".to_string();
+            return miss;
+        }
+        return ResetPick {
+            ok: true,
+            program: text_at(b, "program"),
+            id: text_at(b, "id"),
+            label: text_at(b, "label"),
+            error: "".to_string()
+        };
+    }
+    for i in resets.len() {
+        b := &resets[i];
+        if bool_at(b, "usable_now") {
+            return ResetPick {
+                ok: true,
+                program: text_at(b, "program"),
+                id: text_at(b, "id"),
+                label: text_at(b, "label"),
+                error: "".to_string()
+            };
+        }
+    }
+    b := &resets[0];
+    mut reason := text_at(b, "reason");
+    if reason.len() == 0 { reason = "not currently eligible".to_string(); }
+    miss.error = f"no banked reset is usable now ({reason})".to_string();
+    miss
+}
+
+pub fn format_reset_result(redeem: &json::Value) -> string {
+    message := text_at(redeem, "message");
+    if message.len() > 0 { return message; }
+    if bool_at(redeem, "ok") { return "Redeemed banked reset.".to_string(); }
+    outcome := text_at(redeem, "outcome");
+    if outcome.len() > 0 { return f"Banked reset was not redeemed: {outcome}".to_string(); }
+    "Banked reset was not redeemed.".to_string()
+}

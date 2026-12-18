@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- `borg accounts` adds a daemon-backed CLI for listing accounts (`--json`), selecting/removing built-in or custom-provider logins, switching strategy, refreshing quota, and previewing/confirming banked resets (`--confirm`).
 - The mobile app adds Accounts & usage from the inbox header: saved and environment logins, custom-provider keys, per-login quota, usage refresh and switching with refusal explanations. The shared TypeScript client exposes `callControl` for `borg.control` replies.
 
 - Idle native headers and session status now name the selected OpenCode Go, coding-plan, API-key lane and custom-provider login, not just Claude and ChatGPT.
