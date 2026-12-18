@@ -824,6 +824,19 @@ fn lanes_suite(t: &mut Suite) {
     mut rm_external := prov_auth::AuthManager::load(env_for(&remove_home)).expect("load external removal manager succeeds");
     rm_external.remove_account(.Claude, .Subscription, b"legacy", now_ms).expect("remove external named login succeeds");
     t.check(fs::exists(&remove_outside) && fs::exists(&f"{remove_outside}/.credentials.json"), "oauth removal: a login outside Borg's accounts tree keeps its files");
+    lock_dir := f"{remove_home}/.borg/credentials.lock";
+    fs::remove_file(&lock_dir).ignore();
+    fs::create_dir_all(&lock_dir).expect("create lock-blocking directory succeeds");
+    store_before := fs::read(&f"{remove_home}/.borg/credentials.json") ?? u8[];
+    fail_rm := rmgr.remove_account(.Claude, .Subscription, b"spare", now_ms);
+    t.check(
+        (code_of(fail_rm) == "io") && fs::exists(&spare_dir) && fs::exists(&f"{spare_dir}/.credentials.json")
+            && ((fs::read(&f"{remove_home}/.borg/credentials.json") ?? u8[]) == store_before),
+        "oauth removal: a failed store update restores quarantined credential files and selection"
+    );
+    fs::remove_dir_all(&lock_dir).expect("remove lock-blocking directory succeeds");
+    rmgr.remove_account(.Claude, .Subscription, b"spare", now_ms).expect("retry removal succeeds");
+    t.check(!fs::exists(&spare_dir), "oauth removal: retry removes the restored login");
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");

@@ -2586,15 +2586,31 @@ impl AuthManager {
         }
         mut removes := string[];
         removes.push(f"{provider_name(provider)}_account_{name.text()}");
-        self.write_store(&sets, &removes)?;
         owned := f"{self.borg_home}/accounts/{provider_name(provider)}/{name.text()}";
         mut owned_authority := owned.text();
         if provider == .OpenAI {
             owned_authority.append("/auth.json");
         }
-        if accounts[removed].authority == owned_authority {
-            fs::remove_dir_all(&owned).ignore();
+        // Move Borg-owned credentials out of discovery before committing the selection. If the
+        // store update fails, restore the directory; after it succeeds, delete only the tomb.
+        mut tomb := "".to_string();
+        if (accounts[removed].authority == owned_authority) && fs::exists(&owned) {
+            tomb = f"{self.borg_home}/accounts/{provider_name(provider)}/.removed-{name.text()}-{mono_ms()}";
+            match fs::rename(&owned, &tomb) {
+                e: fs::Error => {
+                    return AuthError::Io(f"cannot move {owned} aside before removing {name.text()}");
+                },
+                ok: () => { _ := ok; }
+            }
         }
+        match self.write_store(&sets, &removes) {
+            e: AuthError => {
+                if tomb.len() > 0 { fs::rename(&tomb, &owned).ignore(); }
+                return e;
+            },
+            ok: () => { _ := ok; }
+        }
+        if tomb.len() > 0 { fs::remove_dir_all(&tomb).ignore(); }
         ()
     }
 
