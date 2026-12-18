@@ -371,6 +371,16 @@ export function signInSupportsName(lane: AccountLane): boolean {
   return !lane.custom && OAUTH_LANES.has(lane.id);
 }
 
+/** The active login label from a session-scoped `settings.context` reply, if present. */
+export function parseBillingContext(result: unknown): string | undefined {
+  if (!isObj(result)) return undefined;
+  const turn = str(result, "turn_billing").trim();
+  const next = str(result, "next_billing").trim();
+  const label = turn || next;
+  if (!label || label.length > 96 || /[\u0000-\u001f\u007f]/.test(label)) return undefined;
+  return label;
+}
+
 export function nextProfileName(names: readonly string[]): string {
   for (let n = 1; ; n++) {
     const candidate = `Profile ${n}`;

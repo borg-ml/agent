@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, loginNameProblem, nextProfileName, nextStrategy, parseAccountsModel, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, signInSupportsName, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
+import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, loginNameProblem, nextProfileName, nextStrategy, parseAccountsModel, parseBillingContext, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, signInSupportsName, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -110,6 +110,16 @@ describe("accounts model", () => {
     expect(bankedResetSummary(chatgpt.accounts[1]!.banked[0]!, 0)).toBe("Queued · queued");
     expect(redeemOutcome({ redeem: { ok: true, message: "Reset applied." } })).toEqual({ ok: true, message: "Reset applied." });
     expect(redeemOutcome({ redeem: { ok: false, outcome: "ineligible" } })).toEqual({ ok: false, message: "Banked reset was not redeemed: ineligible" });
+  });
+
+  test("parses the active billing login from session context", () => {
+    expect(parseBillingContext({ turn_billing: "Claude sub · work", next_billing: "Claude sub · other" })).toBe("Claude sub · work");
+    expect(parseBillingContext({ next_billing: " API key · team " })).toBe("API key · team");
+    expect(parseBillingContext({ turn_billing: "  ", next_billing: "Codex sub · home" })).toBe("Codex sub · home");
+    expect(parseBillingContext({ next_billing: "line\nbreak" })).toBeUndefined();
+    expect(parseBillingContext({ next_billing: "x".repeat(97) })).toBeUndefined();
+    expect(parseBillingContext({})).toBeUndefined();
+    expect(parseBillingContext(undefined)).toBeUndefined();
   });
 
   test("plans subscription sign-in with Profile names and parses daemon login events", () => {

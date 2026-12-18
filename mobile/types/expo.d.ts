@@ -23,6 +23,7 @@ declare module "expo-router" {
   export const router: Router;
   export function useRouter(): Router;
   export function useLocalSearchParams(): { readonly [key: string]: string | string[] | undefined };
+  export function useFocusEffect(effect: () => void | (() => void)): void;
   export interface ScreenOptions {
     readonly title?: string | undefined;
     readonly headerShown?: boolean | undefined;

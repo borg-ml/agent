@@ -186,7 +186,10 @@ their starting login, key and custom endpoint.
   accepted-code entry, open-link and cancel controls and an optional login-name
   field for Claude/ChatGPT (blank keeps the `Profile N` default; invalid names
   are explained before starting), and saves a masked name/key form through
-  `accounts.add_key` / `accounts.custom_key.add`. A
+  `accounts.add_key` / `accounts.custom_key.add`. The session header also
+  reports the active billing login from session-scoped `settings.context`
+  (`turn_billing` while a turn runs, otherwise `next_billing`), refreshing on
+  focus and during turns and hiding the badge if the host cannot report it. A
   background usage refresh never blocks account actions; an action retires
   the refresh loop and the next view reads the updated daemon state. Published
   Python/JavaScript/TypeScript cell source and outputs render in the mobile

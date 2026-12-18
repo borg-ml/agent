@@ -1,7 +1,7 @@
 // Session transcript: virtualized streaming blocks, pending prompts, turn header and composer.
 import { FlashList } from "@shopify/flash-list";
 import * as Haptics from "expo-haptics";
-import { router, Stack, useLocalSearchParams } from "expo-router";
+import { router, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Modal, Pressable, ScrollView as RNScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
@@ -11,6 +11,7 @@ import { Composer, type Attachment } from "../../src/components/Composer.tsx";
 import { Badge, Button } from "../../src/components/ui.tsx";
 import { useBorg, useBorgSelector, useNow } from "../../src/context/BorgProvider.tsx";
 import { formatBytes } from "../../src/models/labels.ts";
+import { parseBillingContext } from "../../src/models/accounts.ts";
 import { cancelActiveTurn, checkpointAction, submitComposer, threadModel, uploadAttachment, type BlockDisplay, type CellRuntime, type PendingPrompt } from "../../src/models/thread.ts";
 import { cellRuntimeLabel, remoteCellsAllowed, reviewCell, runCell, runningCellBlock, stopCell, validateCellSource, type CellReview } from "../../src/models/cell.ts";
 import { space, usePalette } from "../../src/theme.ts";
@@ -34,7 +35,9 @@ export default function Session() {
   const [cellNotice, setCellNotice] = useState<string>();
   const [cellAllowed, setCellAllowed] = useState<boolean>();
   const [cellCapError, setCellCapError] = useState<string>();
+  const [billingLabel, setBillingLabel] = useState<string>();
   const cellSeq = useRef(0);
+  const billingSeq = useRef(0);
   const runningCell = useMemo(() => runningCellBlock(thread.blocks), [thread.blocks]);
 
   // Subscribing renders the engine's cached blocks at once, then resumes live from the cached seq.
@@ -45,6 +48,33 @@ export default function Session() {
   useEffect(() => {
     if (client && online) client.focusSession(id);
   }, [client, online, id]);
+  const refreshBilling = useCallback(() => {
+    if (!client || !online || !/^[0-9a-f]{32}$/.test(id)) {
+      billingSeq.current++;
+      setBillingLabel(undefined);
+      return;
+    }
+    const mine = ++billingSeq.current;
+    void client.callControl("settings.context", { session_id: id, billing: true }, { sessionId: id, timeoutMs: 5000 })
+      .then((reply) => {
+        if (mine !== billingSeq.current) return;
+        setBillingLabel(reply.ok ? parseBillingContext(reply.result) : undefined);
+      })
+      .catch(() => {
+        if (mine === billingSeq.current) setBillingLabel(undefined);
+      });
+  }, [client, online, id]);
+  useFocusEffect(useCallback(() => {
+    refreshBilling();
+    return () => { billingSeq.current++; };
+  }, [refreshBilling]));
+  const turnActive = thread.mode.kind === "steer";
+  useEffect(() => {
+    if (!online || !turnActive) return;
+    refreshBilling();
+    const timer = setInterval(refreshBilling, 2000);
+    return () => clearInterval(timer);
+  }, [online, turnActive, refreshBilling]);
   useEffect(() => {
     cellSeq.current++;
     setCellDraft(undefined);
@@ -211,6 +241,7 @@ export default function Session() {
           </Pressable>
         ) : null}
         {thread.subagents.length > 0 ? <Badge label={`${thread.subagents.length} subagents`} tone="muted" /> : null}
+        {billingLabel ? <Badge label={billingLabel} tone="muted" /> : null}
         {online && thread.sync === "live" && cellAllowed === true ? (
           <Pressable accessibilityRole="button" accessibilityLabel="New code cell" disabled={cellBusy} onPress={() => openCell("python", "")}>
             <Badge label="+ Cell" tone={cellBusy ? "muted" : "busy"} />
