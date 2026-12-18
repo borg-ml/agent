@@ -278,10 +278,8 @@ export default function Accounts() {
   const requestSeq = useRef(0);
   const signinSeq = useRef(0);
   const signinActive = useRef(false);
-  const clientRef = useRef(client);
-  useEffect(() => {
-    clientRef.current = client;
-  }, [client]);
+  const signinInFlightSeq = useRef<number | null>(null);
+  const cancelledSigninSeq = useRef<number | null>(null);
   useEffect(() => {
     signinActive.current = !!signin;
   }, [signin]);
@@ -290,10 +288,15 @@ export default function Accounts() {
   }, [selected]);
   useEffect(() => {
     return () => {
+      const pending = signinInFlightSeq.current;
+      const wasActive = signinActive.current;
       signinSeq.current++;
       pendingSignInCode.current = undefined;
-      if (signinActive.current && clientRef.current) {
-        void clientRef.current.callControl("login.cancel", {}).then(() => undefined).catch(() => undefined);
+      if (pending !== null) cancelledSigninSeq.current = pending;
+      signinInFlightSeq.current = null;
+      signinActive.current = false;
+      if (client && (wasActive || pending !== null)) {
+        void client.callControl("login.cancel", {}).then(() => undefined).catch(() => undefined);
       }
     };
   }, [client, status]);
@@ -571,21 +574,33 @@ export default function Accounts() {
       const call = signInStartCall(lane, typedName);
       if (!call) return;
       const mine = ++signinSeq.current;
+      signinInFlightSeq.current = mine;
+      cancelledSigninSeq.current = null;
       requestSeq.current++;
       pendingSignInCode.current = undefined;
       setSigninCode("");
       setBusy(true);
       setError(undefined);
       setNotice(`Starting ${lane.label} sign-in…`);
+      const cancelIfAbandoned = (ok: boolean) => {
+        if (cancelledSigninSeq.current !== mine) return;
+        cancelledSigninSeq.current = null;
+        if (ok) void activeClient.callControl("login.cancel", {}).then(() => undefined).catch(() => undefined);
+      };
       void (async () => {
         try {
           let reply = await activeClient.callControl(call.method, call.params);
-          if (mine !== signinSeq.current) return;
+          if (mine !== signinSeq.current) {
+            cancelIfAbandoned(reply.ok);
+            return;
+          }
           if (!reply.ok) throw new Error(reply.error || "The host refused the sign-in");
           let view = signInStartView(lane, typedName);
           let update = parseSignInEvents(view, reply.result);
           if (update.openedUrl) void Linking.openURL(update.openedUrl).catch(() => undefined);
           if (update.outcome) {
+            signinInFlightSeq.current = null;
+            signinActive.current = false;
             setBusy(false);
             if (update.outcome.ok) {
               setNotice(update.outcome.message);
@@ -605,11 +620,16 @@ export default function Accounts() {
             const code = pendingSignInCode.current;
             pendingSignInCode.current = undefined;
             reply = await activeClient.callControl(code ? "login.code" : "login.poll", code ? { code } : {});
-            if (mine !== signinSeq.current) return;
+            if (mine !== signinSeq.current) {
+              cancelIfAbandoned(reply.ok);
+              return;
+            }
             if (!reply.ok) throw new Error(reply.error || "The host refused the sign-in request");
             update = parseSignInEvents(view, reply.result);
             if (update.openedUrl) void Linking.openURL(update.openedUrl).catch(() => undefined);
             if (update.outcome) {
+              signinInFlightSeq.current = null;
+              signinActive.current = false;
               setSignin(undefined);
               setBusy(false);
               if (update.outcome.ok) {
@@ -629,6 +649,8 @@ export default function Accounts() {
         } catch (e) {
           if (mine === signinSeq.current) {
             pendingSignInCode.current = undefined;
+            signinInFlightSeq.current = null;
+            signinActive.current = false;
             setSignin(undefined);
             setSigninCode("");
             setNotice(undefined);
@@ -643,7 +665,11 @@ export default function Accounts() {
 
   const cancelSignIn = useCallback(() => {
     const activeClient = client;
+    const pending = signinInFlightSeq.current;
     signinSeq.current++;
+    if (pending !== null) cancelledSigninSeq.current = pending;
+    signinInFlightSeq.current = null;
+    signinActive.current = false;
     pendingSignInCode.current = undefined;
     setSigninCode("");
     setSignin(undefined);
