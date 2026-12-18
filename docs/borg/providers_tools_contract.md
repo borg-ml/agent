@@ -73,7 +73,9 @@ OpenCode Go bind the authority/key identity from §0.2, and keyed chat lanes (GL
 Mistral Vibe) plus custom providers bind their scope (`<registry>` or `custom:<id>`), account name and key digest.
 Another session switching selection never moves a running turn; a replaced or removed key fails that turn
 ("The login for this turn changed. Check /login and retry.") instead of spending another login. `settings.context`
-reports this running turn's `turn_billing` label as `<provider label> · <account>`.
+reports this running turn's `turn_billing` label as `<provider label> · <account>`. While idle with
+`billing:true`, `settings.context` returns `next_billing` in the same form for the selected Claude/ChatGPT/OpenCode Go
+login, coding-plan or API-key lane login, and custom-provider active key (`<name> · <key name>`).
 Quota-exhaustion failover verifies that the bound login still matches the current selection before marking it spent;
 an older turn's 429 cannot mark a newly selected key spent or retry on another key.
 

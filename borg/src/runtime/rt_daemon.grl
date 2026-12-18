@@ -22787,17 +22787,57 @@ impl Daemon {
                 jm("session_id", jstr(s.key.bytes())), jm("provider", jstr(prov.bytes())), jm("model", jstr(s.model.bytes()))
             ];
             if !s.turn.active && jget_bool(params, b"billing") {
-                if let Some(lane) = self.login_lane(i) {
+                auth := self.auth()?;
+                now := prov_auth::now_ms();
+                mut label := "".to_string();
+                if let Some(lane) = prov_auth::parse_lane(prov.bytes()) {
                     if let Some(p) = prov_auth::oauth_provider(lane) {
-                        auth := self.auth()?;
-                        match auth.resolve(p, prov_auth::now_ms()) {
+                        match auth.resolve(p, now) {
                             c: prov_auth::Credential => {
-                                label := billing_identity(p, c.billing, &c.account, &c.source);
-                                fields.push(jm("next_billing", jstr(label.bytes())));
+                                label = billing_identity(p, c.billing, &c.account, &c.source);
                             },
                             _: prov_auth::AuthError => {}
                         }
+                    } else if lane == .OpenCode {
+                        match auth.resolve(.OpenCodeGo, now) {
+                            c: prov_auth::Credential => {
+                                label = billing_identity(.OpenCodeGo, c.billing, &c.account, &c.source);
+                            },
+                            _: prov_auth::AuthError => {}
+                        }
+                    } else {
+                        mut registry := prov_auth::key_registry(lane, .Subscription);
+                        mut key_kind := prov_auth::AccountKind::Subscription;
+                        if registry.len() == 0 {
+                            registry = prov_auth::key_registry(lane, .ApiKey);
+                            key_kind = .ApiKey;
+                        }
+                        if registry.len() > 0 {
+                            (key, who) := auth.active_key_account(registry.bytes());
+                            if (key.len() > 0) && (who.len() > 0) {
+                                if key_kind == .ApiKey {
+                                    label = f"API key · {who}";
+                                } else {
+                                    label = f"{prov_auth::lane_label(lane)} · {who}";
+                                }
+                            }
+                        }
                     }
+                } else {
+                    match self.find_custom(prov.bytes()) {
+                        Some(cp) => {
+                            if cp.active_key.len() > 0 {
+                                key := auth.store_value(prov_auth::custom_key_slot(cp.id.bytes(), cp.active_key.bytes()).bytes());
+                                if key.len() > 0 {
+                                    label = f"{cp.name.bytes().text()} · {cp.active_key.bytes().text()}";
+                                }
+                            }
+                        },
+                        None => {}
+                    }
+                }
+                if label.len() > 0 {
+                    fields.push(jm("next_billing", jstr(label.bytes())));
                 }
             }
             return self.with_context(si, &prov, &s.model, fields);

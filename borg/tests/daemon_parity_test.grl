@@ -970,6 +970,11 @@ fn test_control(t: &mut Tally, mock: &str) {
     cred_r := read_text(&f"{root}/home/.borg/credentials.json");
     check(t, contains(cps_r.bytes(), b"\"id\":\"myco2\"") && !contains(cps_r.bytes(), b"\"id\":\"myco\"") && contains(cps_r.bytes(), b"\"name\":\"work\",\"active\":true"), f"accounts: renaming a custom provider keeps its active login ({cps_r})");
     check(t, contains(cred_r.bytes(), b"\"custom_provider_myco2_key_work\":\"sk-myco-0123456789abcdef\"") && !contains(cred_r.bytes(), b"\"custom_provider_myco_key_work\"") && contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"myco2") && !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[custom_providers.myco]"), "accounts: rename moves secrets under one store update and removes the old provider table");
+    mctx_raw := rt_daemon::new_uuid();
+    _ := d.create_session(&mctx_raw, f"{root}/ws".bytes(), b"myco-ctx", b"myco2", b"m1").expect("custom context session succeeds");
+    mctx := control_ok(&mut ctl, &mut d, t, "settings.context", "{\"billing\":true}", &mctx_raw);
+    mlbl := text_at(&mctx, b"next_billing");
+    check(t, mlbl == "MyCo Renamed · work", f"settings.context: idle custom provider names its active key ({mlbl})");
     old_after_rename := control(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco\",\"name\":\"ghost\",\"api_key\":\"sk-ghost\"}", &none);
     check(t, !rt_daemon::jget_bool(&old_after_rename, b"ok"), "accounts: the renamed provider's old id is gone");
     cleared := control_ok(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"original\":\"myco2\",\"id\":\"myco2\",\"name\":\"MyCo Renamed\",\"base_url\":\"https://api.myco.dev/v1\",\"api_key_env\":\"\",\"models\":[{\"id\":\"m1\"}]}", &none);
@@ -1020,6 +1025,11 @@ fn test_control(t: &mut Tally, mock: &str) {
     og_switched := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"opencode\"}", &none);
     og_red_lane := json::to_text(&lane_of(&sub(&og_switched, b"lanes"), b"opencode"));
     check(t, contains(og_red_lane.bytes(), b"\"name\":\"red\",\"active\":true") && contains(og_red_lane.bytes(), b"\"used_percent\":77"), "opencode: switching selects the saved key whose usage is now read");
+    octx_raw := rt_daemon::new_uuid();
+    _ := d.create_session(&octx_raw, f"{root}/ws".bytes(), b"oc-ctx", b"opencode-go", b"opencode-go/glm-5.3").expect("opencode context session succeeds");
+    octx := control_ok(&mut ctl, &mut d, t, "settings.context", "{\"billing\":true}", &octx_raw);
+    oclbl := text_at(&octx, b"next_billing");
+    check(t, oclbl == "OpenCode Go · red", f"settings.context: idle OpenCode session names its selected key ({oclbl})");
     d.cfg.env.push(hdr("OPENCODE_GO_API_KEY", "sk-go-env"));
     env_list := control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
     mut env_active := false;
@@ -1046,6 +1056,10 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(glm_rep.bytes(), b"\"account\":\"first\"") && contains(glm_rep.bytes(), b"this plan reports no quota") && contains(json::to_text(&lane_of(&sub(&glm_first, b"lanes"), b"glm")).bytes(), b"\"name\":\"second\",\"active\":true"), "usage: a no-quota plan report names the requested login without switching");
     glm_missing := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"glm\",\"account\":\"missing\",\"report\":true}", &none);
     check(t, contains(json::to_text(&sub(&glm_missing, b"report")).bytes(), b"not connected") && (read_text(&f"{root}/home/.borg/credentials.json") == glm_stored), "usage: an unknown plan login is refused without touching the store");
+    gctx_raw := rt_daemon::new_uuid();
+    _ := d.create_session(&gctx_raw, f"{root}/ws".bytes(), b"glm-ctx", b"glm", b"glm-5.3").expect("glm context session succeeds");
+    gctx := control_ok(&mut ctl, &mut d, t, "settings.context", "{\"billing\":true}", &gctx_raw);
+    check(t, text_at(&gctx, b"next_billing") == "GLM Coding Plan · second", f"settings.context: idle GLM session names its selected login ({json::to_text(&gctx)})");
     control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"mistral-vibe\",\"kind\":\"subscription\",\"account\":\"work\",\"api_key\":\"sk-vibe-work\"}", &none);
     control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"mistral-vibe\",\"kind\":\"subscription\",\"account\":\"play\",\"api_key\":\"sk-vibe-play\"}", &none);
     vibe_stored := read_text(&f"{root}/home/.borg/credentials.json");
