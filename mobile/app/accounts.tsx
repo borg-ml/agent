@@ -2,14 +2,18 @@
 // refuses blocked saved keys with the reason, and switches new turns through borg.control.
 import { router } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Linking, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Linking, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { Badge, Button, Card, SectionTitle } from "../src/components/ui.tsx";
 import { useBorg } from "../src/context/BorgProvider.tsx";
 import {
   accountState,
   accountSummary,
+  addKeyCall,
+  addKeyKind,
+  addKeyTitle,
   bankedResetSummary,
   defaultLaneId,
+  nextProfileName,
   nextStrategy,
   parseAccountsModel,
   parseSignInEvents,
@@ -32,6 +36,7 @@ import {
 import { radius, space, toneColor, usePalette, type Palette } from "../src/theme.ts";
 
 const EMPTY: AccountsModel = { lanes: [], usagePending: false };
+const EMPTY_LANE: AccountLane = { id: "", label: "", billing: "", strategy: "", custom: false, accounts: [] };
 
 function billingLabel(billing: string): string {
   if (billing === "api_key" || billing === "api-key") return "API key billing";
@@ -91,6 +96,10 @@ export default function Accounts() {
   const [notice, setNotice] = useState<string>();
   const [error, setError] = useState<string>();
   const [signin, setSignin] = useState<SignInView>();
+  const [addLane, setAddLane] = useState<AccountLane>();
+  const [addName, setAddName] = useState("");
+  const [addKey, setAddKey] = useState("");
+  const [addError, setAddError] = useState<string>();
   const requestSeq = useRef(0);
   const signinSeq = useRef(0);
   const signinActive = useRef(false);
@@ -149,6 +158,10 @@ export default function Accounts() {
     setNotice(undefined);
     setError(undefined);
     setSignin(undefined);
+    setAddLane(undefined);
+    setAddName("");
+    setAddKey("");
+    setAddError(undefined);
     setSelected("");
     if (client && status === "ready") void load("list");
   }, [client, status, load]);
@@ -397,6 +410,54 @@ export default function Accounts() {
     void Linking.openURL(url).catch(() => setError("Could not open the sign-in link."));
   }, []);
 
+  const openAddKey = useCallback((lane: AccountLane) => {
+    setAddLane(lane);
+    setAddName("");
+    setAddKey("");
+    setAddError(undefined);
+    setError(undefined);
+  }, []);
+
+  const closeAddKey = useCallback(() => {
+    setAddLane(undefined);
+    setAddName("");
+    setAddKey("");
+    setAddError(undefined);
+  }, []);
+
+  const saveAddKey = useCallback(() => {
+    const activeClient = client;
+    const lane = addLane;
+    if (!activeClient || !lane || busy) return;
+    const call = addKeyCall(lane, addName, addKey);
+    if (!call) {
+      setAddError(addKey.trim() ? `Cannot add a key for ${lane.label}.` : "Enter the key to save.");
+      return;
+    }
+    const mine = ++requestSeq.current;
+    setBusy(true);
+    setAddError(undefined);
+    setError(undefined);
+    void (async () => {
+      try {
+        const reply = await activeClient.callControl(call.method, call.params);
+        if (mine !== requestSeq.current) return;
+        if (!reply.ok) throw new Error(reply.error || "The host refused the key");
+        const next = parseAccountsModel(reply.result);
+        setModel(next);
+        setNotice(`Saved ${call.account} for ${lane.label}.`);
+        setAddLane(undefined);
+        setAddName("");
+        setAddKey("");
+        setAddError(undefined);
+      } catch (e) {
+        if (mine === requestSeq.current) setAddError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (mine === requestSeq.current) setBusy(false);
+      }
+    })();
+  }, [client, addLane, addName, addKey, busy]);
+
   if (status === "unavailable") {
     return (
       <View style={[s.center, { backgroundColor: p.bg }]}>
@@ -474,7 +535,7 @@ export default function Accounts() {
               <Text style={[s.laneMeta, { color: p.textDim }]}>
                 {[billingLabel(lane.billing), strategyLabel(lane.strategy), `${lane.accounts.length} login${lane.accounts.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}
               </Text>
-              {strategyCall(lane) || (signInStartCall(lane) && !signin) ? (
+              {strategyCall(lane) || (signInStartCall(lane) && !signin) || (addKeyKind(lane) && !signin) ? (
                 <View style={s.actions}>
                   {strategyCall(lane) ? (
                     <Button
@@ -492,6 +553,15 @@ export default function Accounts() {
                       label={signInLabel(lane)}
                       disabled={!client || busy || !!signin}
                       onPress={() => startSignIn(lane)}
+                    />
+                  ) : null}
+                  {addKeyKind(lane) && !signin ? (
+                    <Button
+                      compact
+                      tone="plain"
+                      label={busy ? "Working…" : (addKeyKind(lane) === "subscription" ? "Add subscription key" : "Add API key")}
+                      disabled={!client || busy || !!signin}
+                      onPress={() => openAddKey(lane)}
                     />
                   ) : null}
                 </View>
@@ -549,6 +619,48 @@ export default function Accounts() {
           ) : null}
         </>
       )}
+      <Modal visible={!!addLane} transparent animationType="fade" onRequestClose={() => { if (!busy) closeAddKey(); }}>
+        <View style={[s.modalBackdrop, { backgroundColor: "rgba(0, 0, 0, 0.64)" }]}>
+          <View style={[s.modalCard, { backgroundColor: p.surface, borderColor: p.border }]}>
+            <Text accessibilityRole="header" style={[s.laneMeta, { color: p.text, fontWeight: "700", fontSize: 16 }]}>
+              {addLane ? addKeyTitle(addLane) : "Add key"}
+            </Text>
+            {addKeyKind(addLane ?? EMPTY_LANE) === "subscription" ? (
+              <Text style={[s.note, { color: p.textDim }]}>Stored only in Borg&apos;s credential store.</Text>
+            ) : null}
+            <Text style={[s.note, { color: p.textDim }]}>Name</Text>
+            <TextInput
+              accessibilityLabel="Key name"
+              style={[s.input, { borderColor: p.border, backgroundColor: p.surfaceAlt, color: p.text }]}
+              value={addName}
+              onChangeText={setAddName}
+              placeholder={addLane ? `(${nextProfileName(addLane.accounts.filter((a) => !a.env).map((a) => a.name))})` : "Profile 1"}
+              placeholderTextColor={p.textFaint}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <Text style={[s.note, { color: p.textDim }]}>{addKeyKind(addLane ?? EMPTY_LANE) === "subscription" ? "Subscription key" : "API key"}</Text>
+            <TextInput
+              accessibilityLabel="API key"
+              style={[s.input, { borderColor: addError ? p.error : p.border, backgroundColor: p.surfaceAlt, color: p.text }]}
+              value={addKey}
+              onChangeText={(text) => { setAddKey(text); setAddError(undefined); }}
+              placeholder="Paste key"
+              placeholderTextColor={p.textFaint}
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            {addError ? (
+              <Text accessibilityRole="alert" style={[s.message, { color: p.error }]}>{addError}</Text>
+            ) : null}
+            <View style={s.actions}>
+              <Button compact tone="plain" label="Cancel" disabled={busy} onPress={closeAddKey} />
+              <Button compact label={busy ? "Working…" : "Save key"} disabled={!client || busy} onPress={saveAddKey} />
+            </View>
+          </View>
+        </View>
+      </Modal>
     </ScrollView>
   );
 }
@@ -574,4 +686,7 @@ const s = StyleSheet.create({
   banked: { gap: 2 },
   hint: { fontSize: 12, lineHeight: 17 },
   note: { fontSize: 12, lineHeight: 18 },
+  modalBackdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: space.lg },
+  modalCard: { width: "100%", maxWidth: 460, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, padding: space.lg, gap: space.sm },
+  input: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: space.sm, fontSize: 15 },
 });

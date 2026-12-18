@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, bankedResetSummary, defaultLaneId, expiryLabel, nextProfileName, nextStrategy, parseAccountsModel, parseSignInEvents, redeemCall, redeemOutcome, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
+import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, nextProfileName, nextStrategy, parseAccountsModel, parseSignInEvents, redeemCall, redeemOutcome, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -129,6 +129,25 @@ describe("accounts model", () => {
     expect(parseSignInEvents(need.view!, { events: [{ type: "failed", error: "expired" }] }).outcome).toEqual({ ok: false, message: "Sign-in failed: expired" });
     expect(parseSignInEvents(need.view!, { active: false, events: [] }).outcome).toEqual({ ok: false, message: "The sign-in ended." });
     expect(parseSignInEvents(need.view!, { events: [{ type: "cancelled" }] }).outcome).toEqual({ ok: true, message: "Sign-in cancelled." });
+  });
+
+  test("plans adding saved keys with next free Profile names and rejects sign-in-only lanes", () => {
+    const m = parseAccountsModel(doc);
+    const claude = m.lanes[0]!;
+    expect(addKeyKind(claude)).toBe("api_key");
+    expect(addKeyTitle(claude)).toBe("Add Claude API key");
+    expect(addKeyCall(claude, "", "  sk-ant-new  ")).toEqual({ method: "accounts.add_key", params: { lane: "claude", kind: "api_key", account: "Profile 1", api_key: "sk-ant-new" }, account: "Profile 1" });
+    expect(addKeyCall(claude, "Team Work", "sk-ant-new")).toMatchObject({ params: { account: "Team Work" } });
+    expect(addKeyCall(claude, "Team Work", "   ")).toBeUndefined();
+    const opencode = m.lanes[1]!;
+    expect(addKeyKind(opencode)).toBe("subscription");
+    expect(addKeyCall(opencode, "", "oc-key")).toEqual({ method: "accounts.add_key", params: { lane: "opencode", kind: "subscription", account: "Profile 1", api_key: "oc-key" }, account: "Profile 1" });
+    const custom = m.lanes[2]!;
+    expect(addKeyCall(custom, "alt2", "sk-custom")).toEqual({ method: "accounts.custom_key.add", params: { provider_id: "myco", name: "alt2", api_key: "sk-custom" }, account: "alt2" });
+    const gemini = parseAccountsModel({ lanes: [{ lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [] }] }).lanes[0]!;
+    expect(addKeyKind(gemini)).toBeUndefined();
+    expect(addKeyTitle(gemini)).toBeUndefined();
+    expect(addKeyCall(gemini, "x", "y")).toBeUndefined();
   });
 
   test("blocks saved keys pinched by an environment login but allows selecting the environment login", () => {

@@ -45,6 +45,7 @@ declare module "react-native" {
     readonly autoFocus?: boolean | undefined;
     readonly autoCorrect?: boolean | undefined;
     readonly autoCapitalize?: "none" | "sentences" | "words" | "characters" | undefined;
+    readonly secureTextEntry?: boolean | undefined;
     readonly returnKeyType?: "done" | "go" | "next" | "search" | "send" | undefined;
     readonly clearButtonMode?: "never" | "while-editing" | "unless-editing" | "always" | undefined;
     readonly keyboardAppearance?: "default" | "light" | "dark" | undefined;

@@ -387,6 +387,41 @@ export function parseSignInEvents(view: SignInView, result: unknown): SignInUpda
   return { view: next, ...(openedUrl ? { openedUrl } : {}) };
 }
 
+export type KeyKind = "api_key" | "subscription";
+
+export function addKeyKind(lane: AccountLane): KeyKind | undefined {
+  if (lane.custom) return "api_key";
+  if (["claude", "openai", "openrouter", "vercel"].includes(lane.id)) return "api_key";
+  if (["opencode", "glm", "kimi", "qwen", "mistral-vibe"].includes(lane.id)) return "subscription";
+  return undefined;
+}
+
+export function addKeyTitle(lane: AccountLane): string | undefined {
+  const kind = addKeyKind(lane);
+  if (!kind) return undefined;
+  return `Add ${lane.label} ${kind === "api_key" ? "API key" : "subscription key"}`;
+}
+
+export function addKeyCall(
+  lane: AccountLane,
+  nameInput: string,
+  keyInput: string,
+): {
+  readonly method: "accounts.add_key" | "accounts.custom_key.add";
+  readonly params: Record<string, string>;
+  readonly account: string;
+} | undefined {
+  const kind = addKeyKind(lane);
+  const apiKey = keyInput.trim();
+  if (!kind || !apiKey) return undefined;
+  const account = nameInput.trim() || nextProfileName(lane.accounts.filter((a) => !a.env).map((a) => a.name));
+  if (lane.custom) {
+    if (!lane.providerId) return undefined;
+    return { method: "accounts.custom_key.add", params: { provider_id: lane.providerId, name: account, api_key: apiKey }, account };
+  }
+  return { method: "accounts.add_key", params: { lane: lane.id, kind, account, api_key: apiKey }, account };
+}
+
 /** Why selecting this login is refused, or undefined when it may be selected. */
 export function switchBlocker(lane: AccountLane, account: AccountRow): string | undefined {
   if (account.active) return "Already active for new turns.";
