@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Tap Load image in mobile conversations to preview small static PNGs, including cell plots. Other images keep their captions.
+
 - Limit the TypeScript client’s recent download cache to 32 transfers and 64 MiB of payload.
 
 - Read and select full published Python, JavaScript, TypeScript and HTML source and cell output in the mobile transcript.

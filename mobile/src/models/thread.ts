@@ -55,7 +55,7 @@ export type BlockDisplay = Base &
         readonly duration?: string;
       }
     | { readonly type: "diff"; readonly path: string; readonly header: string; readonly lines: readonly DiffLine[]; readonly added: number; readonly removed: number; readonly language?: string }
-    | { readonly type: "image"; readonly blobId: string; readonly mime: string; readonly aspectRatio: number; readonly size: string; readonly alt: string }
+    | { readonly type: "image"; readonly width: number; readonly height: number; readonly byteLen: number; readonly blobId: string; readonly mime: string; readonly aspectRatio: number; readonly size: string; readonly alt: string }
     | {
         readonly type: "approval";
         readonly approvalId: string;
@@ -164,6 +164,9 @@ export function blockDisplay(e: BlockEntry): BlockDisplay {
         ...base,
         type: "image",
         blobId: b.blobId,
+        width: b.width,
+        height: b.height,
+        byteLen: b.byteLen,
         mime: b.mime,
         aspectRatio: b.width > 0 && b.height > 0 ? b.width / b.height : 1,
         size: `${b.width}\u00d7${b.height} \u00b7 ${formatBytes(b.byteLen)}`,

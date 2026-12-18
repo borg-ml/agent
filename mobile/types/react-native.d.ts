@@ -82,6 +82,12 @@ declare module "react-native" {
     readonly onRequestClose?: (() => void) | undefined;
   }
 
+  export const Image: FC<Accessible & {
+    readonly source: { readonly uri: string };
+    readonly style?: StyleProp<ViewStyle>;
+    readonly resizeMode?: "contain";
+    readonly onError?: () => void;
+  }>;
   export const View: FC<ViewProps>;
   export const Text: FC<TextProps>;
   export const TextInput: FC<TextInputProps>;

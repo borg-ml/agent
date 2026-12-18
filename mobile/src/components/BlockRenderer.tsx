@@ -1,6 +1,8 @@
 // Renders one transcript BlockDisplay (all 12 RenderBlock kinds plus the unknown placeholder).
-import { memo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { memo, useEffect, useMemo, useState } from "react";
+import { Image, Pressable, StyleSheet, Text, View } from "react-native";
+import { useBorg, useBorgSelector } from "../context/BorgProvider.tsx";
+import { canPreview, plotUri, type Plot } from "../models/plot.ts";
 import { formatAgo, shortId } from "../models/labels.ts";
 import type { BlockDisplay } from "../models/thread.ts";
 import { mono, radius, space, toneColor, usePalette, type Palette } from "../theme.ts";
@@ -34,6 +36,49 @@ function Code({ text, p, lines = 12 }: { readonly text: string; readonly p: Pale
     <Text selectable numberOfLines={lines} style={[s.code, { backgroundColor: p.codeBg, color: p.textDim }]}>
       {text}
     </Text>
+  );
+}
+
+function PlotPreview({ block: b }: { readonly block: Plot }) {
+  const p = usePalette();
+  const { client } = useBorg();
+  const [transfer, setTransfer] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const online = useBorgSelector((s) => s.link === "online", []);
+  const data = useBorgSelector((s) => transfer ? s.blobs.get(transfer)?.data : undefined, [transfer]);
+  const uri = useMemo(() => data && plotUri(b, data), [data, b.blobId, b.mime, b.width, b.height, b.byteLen]);
+  const loading = !!transfer && !data && !failed;
+  useEffect(() => {
+    if (!loading) return;
+    const timer = setTimeout(() => setFailed(true), 20_000);
+    return () => clearTimeout(timer);
+  }, [loading, transfer]);
+
+  const load = () => {
+    try {
+      const id = client?.requestBlob(b.blobId, { maxLen: BigInt(b.byteLen) });
+      setTransfer(id);
+      setFailed(!id);
+    } catch {
+      setFailed(true);
+    }
+  };
+  const allowed = canPreview(b);
+  return (
+    <View style={[s.image, { backgroundColor: p.surfaceAlt, borderColor: p.border }]}>
+      {uri && !failed ? (
+        <Image source={{ uri }} accessibilityLabel={b.alt} resizeMode="contain" onError={() => setFailed(true)}
+          style={{ width: "100%", aspectRatio: b.aspectRatio, maxHeight: 320 }} />
+      ) : (
+        <>
+          <Text style={[s.small, { color: p.textDim }]}>{b.alt}</Text>
+          <Text style={[s.meta, { color: p.textFaint }]}>{b.mime} · {b.size}</Text>
+          {allowed && online && !loading ? (
+            <Button compact label={failed || data ? "Retry image" : "Load image"} onPress={load} />
+          ) : loading ? <Text style={[s.meta, { color: p.textDim }]}>Loading image…</Text> : null}
+        </>
+      )}
+    </View>
   );
 }
 
@@ -88,14 +133,7 @@ function BlockRendererImpl({ block: b, actions, nowMs }: { readonly block: Block
         </Card>
       );
     case "image":
-      return (
-        <View style={[s.image, { aspectRatio: b.aspectRatio, backgroundColor: p.surfaceAlt, borderColor: p.border }]} accessibilityLabel={b.alt}>
-          <Text style={[s.small, { color: p.textDim }]}>{b.alt}</Text>
-          <Text style={[s.meta, { color: p.textFaint }]}>
-            {b.mime} \u00b7 {b.size}
-          </Text>
-        </View>
-      );
+      return <PlotPreview key={b.blobId} block={b} />;
     case "approval":
       return (
         <Card tone={b.tone}>
@@ -191,6 +229,6 @@ const s = StyleSheet.create({
   code: { fontFamily: mono, fontSize: 12, lineHeight: 17, padding: space.sm, borderRadius: radius.sm },
   diff: { borderRadius: radius.sm, paddingVertical: space.xs },
   diffLine: { fontFamily: mono, fontSize: 12, lineHeight: 17, paddingHorizontal: space.sm },
-  image: { width: "100%", maxHeight: 320, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, alignItems: "center", justifyContent: "center", gap: space.xs },
+  image: { width: "100%", minHeight: 100, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, alignItems: "center", justifyContent: "center", gap: space.xs },
   checkpoint: { flexDirection: "row", alignItems: "center", gap: space.sm, borderTopWidth: StyleSheet.hairlineWidth, borderBottomWidth: StyleSheet.hairlineWidth, paddingVertical: space.xs },
 });
