@@ -351,6 +351,7 @@ export interface SignInUpdate {
 
 const SIGNIN_LANES = new Set(["claude", "openai", "google", "grok", "muse", "mistral-vibe"]);
 const OAUTH_LANES = new Set(["claude", "openai"]);
+const NAMED_LOGIN_LANES = new Set(["claude", "openai", "mistral-vibe"]);
 const LOGIN_NAME_ERROR = "Login name must be 1–40 printable ASCII characters starting with a letter or digit; path separators, :*?\"<>| and the reserved name strategy are not allowed.";
 
 export function loginNameProblem(raw: string): string | undefined {
@@ -368,7 +369,7 @@ export function loginNameProblem(raw: string): string | undefined {
 }
 
 export function signInSupportsName(lane: AccountLane): boolean {
-  return !lane.custom && OAUTH_LANES.has(lane.id);
+  return !lane.custom && NAMED_LOGIN_LANES.has(lane.id);
 }
 
 /** The active login label from a session-scoped `settings.context` reply, if present. */
@@ -389,7 +390,7 @@ export function nextProfileName(names: readonly string[]): string {
 }
 
 export function signInAccountName(lane: AccountLane): string {
-  if (lane.custom || !OAUTH_LANES.has(lane.id)) return "";
+  if (lane.custom || !NAMED_LOGIN_LANES.has(lane.id)) return "";
   if (!lane.accounts.some((a) => a.kind === "subscription")) return "";
   return nextProfileName(lane.accounts.filter((a) => !a.env).map((a) => a.name));
 }

@@ -612,6 +612,11 @@ fn lane_oauth_id(lane: &str) -> bool {
     (lane == "claude") || (lane == "openai")
 }
 
+// Lanes whose browser sign-in accepts a login name (daemon-enforced).
+fn lane_named_id(lane: &str) -> bool {
+    lane_oauth_id(lane) || (lane == "mistral-vibe")
+}
+
 fn key_backed_removal(lane: &Lane, kind: &str) -> bool {
     if lane.custom { return true; }
     if (kind == "api_key") || (kind == "api-key") {
@@ -680,7 +685,7 @@ fn next_profile_name(lane: &Lane) -> string {
 }
 
 pub fn signin_account(lane: &Lane) -> string {
-    if lane.custom || !lane_oauth_id(&lane.id) { return "".to_string(); }
+    if lane.custom || !lane_named_id(&lane.id) { return "".to_string(); }
     mut saved_subs: u64 = 0;
     for a in &lane.accounts {
         if a.kind == "subscription" { saved_subs += 1; }
@@ -690,7 +695,7 @@ pub fn signin_account(lane: &Lane) -> string {
 }
 
 fn signin_names_lane(lane: &Lane) -> bool {
-    !lane.custom && lane_oauth_id(&lane.id)
+    !lane.custom && lane_named_id(&lane.id)
 }
 
 // Mirrors the daemon's login-name rule so an invalid name is explained before login.start.
@@ -799,7 +804,7 @@ impl Accounts {
 
     pub fn signin_active(&self) -> bool { self.signin.active }
 
-    pub fn signin_draft_active(&self) -> bool { self.signin_draft.is_some() }
+    pub fn signin_draft_active(&self) -> bool { self.signin_draft.is_some() && !self.signin.active }
 
     pub fn add_active(&self) -> bool { self.add.is_some() }
 

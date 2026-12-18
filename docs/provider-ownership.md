@@ -166,9 +166,9 @@ their starting login, key and custom endpoint.
   unavailable reason. `A` starts browser sign-in through `login.start` /
   `login.poll` / `login.cancel` / `login.code` on subscription lanes, showing
   status, link, device code and an accepted-code field in the overlay while
-  existing logins keep working until the new approval succeeds. Claude and
-  ChatGPT first offer an optional login-name draft whose blank default is the
-  next `Profile N`; the same daemon name rule is checked before starting and
+  existing logins keep working until the new approval succeeds. Claude,
+  ChatGPT and Mistral Vibe first offer an optional login-name draft whose blank
+  default is the next `Profile N`; the same daemon name rule is checked before starting and
   the draft returns with the error if the host refuses it. `K` opens a masked key dialog that saves through
   `accounts.add_key` / `accounts.custom_key.add` and defaults a blank name to
   the next `Profile N`. Left/Right still switches providers with no logins.
@@ -188,8 +188,8 @@ their starting login, key and custom endpoint.
   stale refresh errors, starts subscription sign-in through `login.start` /
   `login.poll` / `login.cancel` / `login.code` with status, link, device code,
   accepted-code entry, open-link and cancel controls and an optional login-name
-  field for Claude/ChatGPT (blank keeps the `Profile N` default; invalid names
-  are explained before starting), and saves a masked name/key form through
+  field for Claude/ChatGPT/Mistral Vibe (blank keeps the `Profile N` default;
+  invalid names are explained before starting), and saves a masked name/key form through
   `accounts.add_key` / `accounts.custom_key.add`. The session header also
   reports the active billing login from session-scoped `settings.context`
   (`turn_billing` while a turn runs, otherwise `next_billing`), refreshing on

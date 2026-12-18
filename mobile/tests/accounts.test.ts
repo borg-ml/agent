@@ -149,6 +149,12 @@ describe("accounts model", () => {
     const google = parseAccountsModel({ lanes: [{ lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [] }] }).lanes[0]!;
     expect(signInSupportsName(google)).toBe(false);
     expect(signInStartCall(google, "team")).toEqual({ method: "login.start", params: { lane: "google" } });
+    const vibe = parseAccountsModel({ lanes: [{ lane: "mistral-vibe", label: "Mistral Vibe", billing: "subscription", strategy: "manual", accounts: [{ kind: "subscription", name: "default", active: true }] }] }).lanes[0]!;
+    expect(signInSupportsName(vibe)).toBe(true);
+    expect(signInAccountName(vibe)).toBe("Profile 1");
+    expect(signInStartCall(vibe)).toEqual({ method: "login.start", params: { lane: "mistral-vibe", account: "Profile 1" } });
+    expect(signInStartCall(vibe, "work")).toEqual({ method: "login.start", params: { lane: "mistral-vibe", account: "work" } });
+    expect(signInLabel(vibe)).toBe("Sign in again");
     expect(signInLabel(openai)).toBe("Add subscription");
     const opencode = m.lanes[1]!;
     expect(signInStartCall(opencode)).toBeUndefined();

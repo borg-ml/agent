@@ -47,11 +47,11 @@ then U again to redeem (irreversible); unavailable resets show the provider's
 reason. Each subscription row's summary and selected detail surface the
 banked resets' remaining count, cleared windows, expiry and unavailable reason
 as reported by the provider. On a subscription lane, `A` starts browser sign-in:
-Claude and ChatGPT first offer an optional login-name dialog (`Enter` starts
+Claude, ChatGPT and Mistral Vibe first offer an optional login-name dialog (`Enter` starts
 with the typed name, else the next free `Profile N`; invalid names stay in the
 dialog with the rule, and `Esc` returns), while other sign-in lanes start
 immediately. An existing saved login keeps working until the new browser
-approval succeeds, adding another Claude/ChatGPT login picks the next free
+approval succeeds, adding another Claude/ChatGPT/Mistral Vibe login picks the next free
 `Profile N` name when left blank, and an already running sign-in blocks other
 account changes. The overlay shows the
 sign-in status, link, device code and—when the provider accepts one—a code
