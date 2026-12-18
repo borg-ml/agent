@@ -23,9 +23,11 @@ In the session list, press Ctrl+N or click **+ New session** to start in
 Borg's launch directory with the daemon defaults. Press Ctrl+K in the picker
 or chat to filter sessions by title or directory (ASCII case-insensitive).
 
-On wide layouts the chat header shows the Claude or Codex billing login
-reported by the daemon when you open a session and while the turn runs.
-Change the selection or check other logins in the terminal with `/login`.
+On wide layouts the chat header names the selected billing login reported by
+the daemon when you open a session and while the turn runs, including Claude,
+ChatGPT, OpenCode Go, coding-plan/API-key lanes, Mistral Vibe and custom
+providers. Change the selection here or check other logins in the terminal
+with `/login`.
 Press **Ctrl+Shift+P** and choose **Accounts and usage** when connected to
 open the account overlay. It lists every built-in provider and each
 OpenAI/Anthropic-compatible custom provider you configured. Up/Down,
@@ -36,10 +38,13 @@ returns without sending anything. Each built-in row shows its own quota
 (`Rolling 20%` means 20% remaining; `· Stale` or `Error` marks a failed refresh).
 Highlighting a row (or clicking it once) only selects it for inspection;
 Enter, or clicking the highlighted row again, changes the login for new
-turns. Running turns stay on their original login. An environment API-key
-login appears as `$NAME`: it can be selected to change billing kind, but
-while it is set a saved login of that kind shows `Saved login only…` and
-is refused with an explanation and no credential-store change. A usage
+turns. Running turns stay on their original login and custom endpoint. An environment
+API-key login appears as `$NAME`, and a pinned Claude/ChatGPT authority outside
+saved accounts appears as `$BORG_CLAUDE_CONFIG_DIR` or
+`$BORG_OPENAI_AUTH_FILE`. They can be selected to change billing kind (for
+example back to subscription), but while one is set a saved login of that kind
+shows `Saved login only…` and is refused with an explanation and no
+credential-store change. A usage
 refresh in progress never delays a switch you enter.
 
 Press **Ctrl+Shift+P** in the session list or chat to find an action by

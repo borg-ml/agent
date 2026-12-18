@@ -118,15 +118,41 @@ quota reads that already happened are used: a turn must not wait on a usage
 probe to start. A provider that reports no reset times falls back to the
 headroom order.
 
-A lane that reports no quota (GLM, Kimi, Qwen) instead rotates to
-the login that waited longest, so turns spread over the connected
-subscriptions. The choice is always another login of the same provider; it
-never moves to API-key billing, and no adapter keeps account state.
+A lane that reports no quota (GLM, Kimi, Qwen and Mistral Vibe) instead rotates
+to the login that waited longest, so turns spread over the connected
+subscriptions. Automatic rotation stays on subscription logins of the same
+provider, never moves to API-key billing, and no adapter keeps account state.
 
-Usage is read per account; the provider's page in Settings › Providers and
-`/usage` report each login's remaining windows and reset times. The provider's
-page in Settings › Providers changes which login the next turn bills. Switching only chooses another login of the same provider; it never
-moves a turn to API-key billing.
+Usage is read per account; **Settings › Providers**, the terminal `/usage`
+command, the native **Accounts and usage** overlay, and the mobile
+**Accounts & usage** screen report each login's remaining windows or plan,
+reset times, and errors. Explicitly selecting a login changes which account
+the next turn bills; on lanes with both kinds, selecting a saved API key or an
+environment `$NAME` key also changes the billing kind. Running turns stay on
+their starting login, key and custom endpoint.
+
+## Where accounts are managed
+
+- **Terminal:** `/login` opens **Settings › Providers**; each provider page adds,
+  switches, replaces and removes named keys or subscription logins, and shows
+  per-login quota. `/usage` reports the selected or named login.
+- **Native desktop (`borg ui`):** **Accounts and usage** from the Ctrl+Shift+P
+  action palette lists built-in and custom-provider logins, quota and refresh
+  state without leaving the chat.
+- **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
+  same `accounts.list` / `usage.fetch` daemon state and switches through
+  `accounts.switch` / `accounts.custom_key.switch`. The screen is available in
+  the native Expo development build, not Expo Go or a browser fallback.
+- **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI
+  `/login`, CLI/remote clients and native UIs share one credential store and
+  selection. A host or workflow without a native account screen uses the TUI
+  **Settings › Providers** or `/login`; there is no separate web account UI.
+
+Environment logins are read-only host inputs: `$<ENV_VAR>` API-key logins and
+the OAuth authority overrides `BORG_CLAUDE_CONFIG_DIR` /
+`BORG_OPENAI_AUTH_FILE` appear active, cannot be removed, and refuse switching
+to a saved login of the same pinned kind. An environment key can still be
+selected to change billing kind while it is set.
 
 ## Model and replay contract
 
