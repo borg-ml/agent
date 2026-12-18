@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Muse subscription models now offer Muse Ember 1.1 beside Wonder, Wonder Full and Spark 1.3, the latest version of each Meta model family.
 - Client commands (prompts, steers and interrupts) no longer stay stranded after a client database falls back to memory when the disk is full: the in-memory outbox's sequence counter stays ahead of existing send cursors, so newly queued commands are transmitted and acknowledged again instead of sitting queued forever.
 - `/usage <provider> <account>` now reports a named login on OpenCode Go, the GLM/Kimi/Qwen coding plans and Mistral Vibe as well as Claude/ChatGPT without switching the selection; lanes without named logins refuse an account name.
 - Desktop and mobile Accounts & usage now expose the automatic login-switching policy (Manual, Most headroom or Soonest reset) beside the provider summary; desktop keys `S`, mobile has a cycle button, and policy changes affect new turns without switching the running login or touching billing.
