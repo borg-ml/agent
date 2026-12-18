@@ -526,6 +526,8 @@ export interface ProviderDraftInput {
   readonly apiKey: string;
   readonly keyName: string;
   readonly models: string;
+  /** Opt-in for edits: clear existing saved keys before applying this draft. */
+  readonly clearAuth?: boolean;
 }
 
 export interface ProviderSaveCall {
@@ -587,6 +589,7 @@ export function saveCustomProviderCall(draft: ProviderDraftInput): ProviderSaveC
     const models = providerModelIds(draft.models);
     if (models.length > 0) params.models = models.map((m) => ({ id: m }));
   }
+  if (original && draft.clearAuth) params.replace_auth = true;
   const key = draft.apiKey.trim();
   if (key) {
     params.api_key = key;

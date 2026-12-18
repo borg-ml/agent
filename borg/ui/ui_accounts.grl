@@ -100,7 +100,8 @@ pub struct SaveProviderRequest {
     pub api_format: string,
     pub models: string[],
     pub api_key: string,
-    pub key_name: string
+    pub key_name: string,
+    pub replace_auth: bool
 }
 
 pub struct ProviderDraft {
@@ -112,6 +113,7 @@ pub struct ProviderDraft {
     pub models: u8[],
     pub api_key: u8[],
     pub key_name: u8[],
+    pub clear_auth: bool = false,
     pub focus: u8 = 0,
     pub saving: bool = false,
     pub error: string = ""
@@ -813,12 +815,13 @@ fn provider_field_y(row: u64) -> i64 {
 }
 
 fn provider_has_field(original: bool, field: u8) -> bool {
-    (field <= 6) && !(original && (field == 4))
+    if original { return (field <= 7) && (field != 4); }
+    field <= 6
 }
 
 fn provider_ordinal(original: bool, field: u8) -> u64 {
     mut n: u64 = 0;
-    for f in 7 {
+    for f in 8 {
         if provider_has_field(original, f.u8()) {
             if f == field.u64() { return n; }
             n += 1;
@@ -833,8 +836,8 @@ fn provider_page_size(height: i64) -> u64 {
 }
 
 fn provider_page_count(original: bool, height: i64) -> u64 {
-    n := if original { 6 } else { 7 };
-    (n + provider_page_size(height) - 1) / provider_page_size(height)
+    _ := original;
+    (7 + provider_page_size(height) - 1) / provider_page_size(height)
 }
 
 fn provider_focus_row(original: bool, focus: u8, field: u8, height: i64) -> u64? {
@@ -992,7 +995,7 @@ impl Accounts {
         self.pending_provider_remove = "".to_string();
         self.provider_draft = Some(ProviderDraft {
             original: "".to_string(), id: u8[], name: u8[], base_url: u8[], api_format: "openai".to_string(),
-            models: u8[], api_key: u8[], key_name: u8[], focus: 0, saving: false, error: "".to_string()
+            models: u8[], api_key: u8[], key_name: u8[], clear_auth: false, focus: 0, saving: false, error: "".to_string()
         });
         self.notice = "".to_string();
         self.error = "".to_string();
@@ -1013,7 +1016,7 @@ impl Accounts {
         self.provider_draft = Some(ProviderDraft {
             original: lane.provider_id.to_string(), id: lane.provider_id.bytes().copy(), name: lane.label.bytes().copy(),
             base_url: lane.base_url.bytes().copy(), api_format: lane.api_format.to_string(), models: u8[],
-            api_key: u8[], key_name: u8[], focus: 0, saving: false, error: "".to_string()
+            api_key: u8[], key_name: u8[], clear_auth: false, focus: 0, saving: false, error: "".to_string()
         });
         self.notice = "".to_string();
         self.error = "".to_string();
@@ -1044,7 +1047,7 @@ impl Accounts {
 
     pub fn provider_type(&mut self, bytes: &[u8]) {
         if let Some(d) = &mut self.provider_draft {
-            if d.saving || d.focus == 3 { return; }
+            if d.saving || (d.focus == 3) || (d.focus == 7) { return; }
             match d.focus {
                 0 => { field_append(&mut d.id, bytes, false); },
                 1 => { field_append(&mut d.name, bytes, false); },
@@ -1061,7 +1064,7 @@ impl Accounts {
 
     fn submit_provider(&mut self) -> Request {
         if self.provider_draft.is_none() { return .None; }
-        mut req := SaveProviderRequest { original: "", id: "", name: "", base_url: "", api_format: "openai", models: string[], api_key: "", key_name: "" };
+        mut req := SaveProviderRequest { original: "", id: "", name: "", base_url: "", api_format: "openai", models: string[], api_key: "", key_name: "", replace_auth: false };
         mut problem := "".to_string();
         if let Some(d) = &mut self.provider_draft {
             if d.saving { return .None; }
@@ -1088,7 +1091,7 @@ impl Accounts {
             d.error = "".to_string();
             req = SaveProviderRequest {
                 original: d.original.to_string(), id: id, name: name, base_url: url, api_format: d.api_format.to_string(),
-                models: models, api_key: key, key_name: key_name
+                models: models, api_key: key, key_name: key_name, replace_auth: d.clear_auth
             };
         }
         self.error = "".to_string();
@@ -1116,6 +1119,11 @@ impl Accounts {
                 d.api_format = if d.api_format == "anthropic" { "openai".to_string() } else { "anthropic".to_string() };
                 d.error = "".to_string();
                 self.error = "".to_string();
+            } else if d.focus == 7 && !ctrl && ((code == 44) || (code == 80) || (code == 79)) {
+                d.clear_auth = !d.clear_auth;
+                d.error = "".to_string();
+                self.error = "".to_string();
+                return .None;
             }
         }
         if ctrl {
@@ -1990,11 +1998,13 @@ impl Accounts {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
             focus := match &self.provider_draft { Some(d) => d.focus, None => 0 };
-            for f in 7 {
+            for f in 8 {
                 match provider_focus_row(orig, focus, f.u8(), height) {
                     Some(row) => {
                         if f == 3 {
                             if ui_geometry::contains(provider_format_rect(row, 0), x, y) || ui_geometry::contains(provider_format_rect(row, 1), x, y) { return .Hand; }
+                        } else if f == 7 {
+                            if ui_geometry::contains(provider_field_rect(row, width), x, y) { return .Hand; }
                         } else if ui_geometry::contains(provider_field_rect(row, width), x, y) {
                             return .Text;
                         }
@@ -2030,7 +2040,7 @@ impl Accounts {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
             orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
             focus := match &self.provider_draft { Some(d) => d.focus, None => 0 };
-            for f in 7 {
+            for f in 8 {
                 match provider_focus_row(orig, focus, f.u8(), height) {
                     Some(row) => {
                         if f == 3 {
@@ -2045,7 +2055,13 @@ impl Accounts {
                                 return .None;
                             }
                         } else if ui_geometry::contains(provider_field_rect(row, width), x, y) {
-                            if let Some(d) = &mut self.provider_draft { if !d.saving { d.focus = f.u8(); d.error = "".to_string(); } }
+                            if let Some(d) = &mut self.provider_draft {
+                                if !d.saving {
+                                    d.focus = f.u8();
+                                    if f == 7 { d.clear_auth = !d.clear_auth; }
+                                    d.error = "".to_string();
+                                }
+                            }
                             self.error = "".to_string();
                             return .None;
                         }
@@ -2232,7 +2248,7 @@ impl Accounts {
                 w.label(40, 118, width - 80, &desc, MUTED, 12.5, 400.0);
             }
             mut last_row: u64 = 0;
-            for f in 7 {
+            for f in 8 {
                 match provider_focus_row(orig, d.focus, f.u8(), height) {
                     Some(row) => {
                         last_row = row;
@@ -2258,9 +2274,19 @@ impl Accounts {
                         } else if f == 4 {
                             paint_provider_field(w, width, row, 4, d.focus, "Models", &d.models, "Comma-separated IDs (optional)", false, !d.saving);
                         } else if f == 5 {
-                            paint_provider_field(w, width, row, 5, d.focus, "API key", &d.api_key, if orig { "Leave blank to keep saved keys" } else { "Paste a key (optional)" }, true, !d.saving);
-                        } else {
+                            paint_provider_field(w, width, row, 5, d.focus, "API key", &d.api_key, if orig && !d.clear_auth { "Leave blank to keep saved keys" } else if orig { "Paste a replacement key (optional)" } else { "Paste a key (optional)" }, true, !d.saving);
+                        } else if f == 6 {
                             paint_provider_field(w, width, row, 6, d.focus, "Key name", &d.key_name, "default", false, !d.saving);
+                        } else {
+                            fy := provider_field_y(row);
+                            if d.focus == 7 { w.fill(provider_field_rect(row, width), 0x22303a); }
+                            w.label(40, fy, 150, "Clear saved keys", MUTED, 13.0, 500.0);
+                            mut toggle := if d.clear_auth { "On — remove saved keys when saved" } else { "Off — saved keys stay unchanged" };
+                            if d.clear_auth && d.api_key.trim().len() > 0 { toggle = "On — replace saved keys with the new key"; }
+                            w.label(200, fy, width - 240, &toggle, if d.clear_auth { WARN } else { MUTED }, 14.0, if d.clear_auth { 550.0 } else { 450.0 });
+                            if w.accessible {
+                                w.describe(.Button, "Clear saved keys", toggle, d.clear_auth, 32, fy - 16, width - 64, 30);
+                            }
                         }
                     },
                     None => {}

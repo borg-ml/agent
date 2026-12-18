@@ -414,6 +414,9 @@ impl Browser {
             }
             fields.push(json::Member { key: "models".to_string(), value: json::Value::Array(models) });
         }
+        if r.replace_auth {
+            fields.push(json::Member { key: "replace_auth".to_string(), value: json::Value::Bool(true) });
+        }
         if r.api_key.len() > 0 {
             fields.push(json::Member { key: "api_key".to_string(), value: json::Value::Str(r.api_key.to_string()) });
             if r.key_name.len() > 0 {

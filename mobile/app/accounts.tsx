@@ -222,6 +222,29 @@ function ProviderForm({
         autoCorrect={false}
         editable={!busy}
       />
+      {original ? (
+        <>
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityLabel="Clear saved keys before saving"
+            accessibilityState={{ checked: !!draft.clearAuth, disabled: busy }}
+            disabled={busy}
+            onPress={() => onChange({ clearAuth: !draft.clearAuth })}
+            style={[s.item, { borderColor: draft.clearAuth ? p.warn : p.border, backgroundColor: p.surfaceAlt, paddingVertical: space.sm }]}
+          >
+            <Text style={[s.name, { color: draft.clearAuth ? p.warn : p.text }]}>
+              {draft.clearAuth ? "☑ Clear saved keys when saving" : "☐ Clear saved keys"}
+            </Text>
+          </Pressable>
+          <Text style={[s.note, { color: p.textDim }]}>
+            {draft.clearAuth
+              ? draft.apiKey.trim()
+                ? "Saving removes the old saved keys and keeps only the key entered below."
+                : "Saving removes the saved keys; turns on this provider will need a key added again."
+              : "Saved keys remain unchanged unless you choose to clear them."}
+          </Text>
+        </>
+      ) : null}
       {error ? (
         <Text accessibilityRole="alert" style={[s.note, { color: p.error }]}>{error}</Text>
       ) : null}
@@ -704,7 +727,7 @@ export default function Accounts() {
   }, [client, addLane, addName, addKey, busy, load]);
 
   const openNewProvider = useCallback(() => {
-    setProviderDraft({ id: "", name: "", baseUrl: "", apiFormat: "openai", apiKey: "", keyName: "", models: "" });
+    setProviderDraft({ id: "", name: "", baseUrl: "", apiFormat: "openai", apiKey: "", keyName: "", models: "", clearAuth: false });
     setProviderError(undefined);
     setError(undefined);
   }, []);
@@ -720,6 +743,7 @@ export default function Accounts() {
       apiKey: "",
       keyName: "",
       models: "",
+      clearAuth: false,
     });
     setProviderError(undefined);
     setError(undefined);

@@ -186,8 +186,9 @@ their starting login, key and custom endpoint.
   `accounts.custom_provider.save` (validated ID, optional name and model IDs,
   base URL, OpenAI/Anthropic format, optional key/key name); `E` edits a
   custom provider's ID, name, URL or format while preserving its model
-  metadata and keys when the key is blank. Left/Right still switches providers
-  with no logins.
+  metadata and keys when the key is blank. An opt-in `Clear saved keys` toggle
+  can remove saved keys on save (or replace them with a new key). Left/Right
+  still switches providers with no logins.
   Published cells can be edited with F5, reviewed with Ctrl+Enter, run once by
   a second F5, and stopped with Ctrl+Shift+.; paired remote clients require the
   host opt-in `borg up --remote-cells` (default off).
@@ -201,7 +202,8 @@ their starting login, key and custom endpoint.
   provider definition through `accounts.custom_provider.save` (ID, optional
   name and comma/newline model IDs, base URL, OpenAI or Anthropic format, and
   optional key/key name) and edits its ID, name, URL or format while preserving
-  existing model settings, removes a custom provider definition after
+  existing model settings and keys unless the explicit `Clear saved keys`
+  option is selected on save, removes a custom provider definition after
   confirmation through `accounts.custom_provider.remove`, previews/confirms
   usable banked-reset
   redemption through `usage.redeem_reset`, shows each banked reset's

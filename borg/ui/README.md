@@ -70,7 +70,10 @@ URL, format (`Left`/`Right`), optional comma-separated model IDs, and optional
 key/key name. On a configured custom provider, `E` edits its ID, name, URL or
 format while keeping existing model settings and keys (leave the key blank).
 `Tab` moves fields (the form pages fields automatically on short windows);
-`Enter` saves; `Esc` cancels; errors stay in the form for correction.
+when editing, the `Clear saved keys` toggle (`Space`/`Left`/`Right` or click)
+opts into removing saved keys, and entering a replacement key with it on keeps
+only that key. `Enter` saves; `Esc` cancels; errors stay in the form for
+correction.
 Left/Right provider navigation works even when
 the current provider has no saved logins. Delete removes a saved login after a
 second Delete confirmation; provider and custom-provider rows are removed

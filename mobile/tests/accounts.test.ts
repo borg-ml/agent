@@ -206,6 +206,14 @@ describe("accounts model", () => {
       method: "accounts.custom_provider.save", id: "local2", label: "local2",
       params: { id: "local2", original: "local", name: "local2", base_url: "http://127.0.0.1:11434/v1", api_format: "openai" },
     });
+    expect(saveCustomProviderCall({ ...draft, original: "local", id: "local", name: "", apiKey: "", keyName: "", models: "", clearAuth: true })).toEqual({
+      method: "accounts.custom_provider.save", id: "local", label: "local",
+      params: { id: "local", original: "local", name: "local", base_url: "http://127.0.0.1:11434/v1", api_format: "openai", replace_auth: true },
+    });
+    expect(saveCustomProviderCall({ ...draft, original: "local", id: "local", name: "", apiKey: "sk-new", keyName: "main", models: "", clearAuth: true })).toMatchObject({
+      params: { original: "local", replace_auth: true, api_key: "sk-new", key_name: "main" },
+    });
+    expect(saveCustomProviderCall({ ...draft, clearAuth: true })?.params.replace_auth).toBeUndefined();
     expect(providerDraftProblem({ ...draft, id: "big boss" })).toContain("Provider ID");
     expect(providerDraftProblem({ ...draft, baseUrl: "ftp://bad" })).toContain("Base URL");
     expect(providerDraftProblem({ ...draft, baseUrl: "https://bad url/v1" })).toContain("Base URL");
