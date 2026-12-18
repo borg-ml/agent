@@ -55,10 +55,10 @@ field; the link opens in your browser (`O` reopens it, `C` copies it when no
 code field is shown; `Ctrl+O`/`Ctrl+C` do the same while typing a code) and
 `Esc` cancels sign-in. Paste the browser code or callback address into the field
 (`Ctrl+V`, `Backspace`/`Delete`, `Ctrl+U` to clear), then `Enter` submits it
-through `login.code` and keeps polling. `K` opens an add-key
+through `login.code` and keeps polling; clicking the field shows a text cursor. `K` opens an add-key
 dialog for a provider that accepts saved keys (and for custom providers): type
-or paste the name and key (`Tab` switches fields, `Ctrl+V` pastes, `Backspace`
-edits, `Ctrl+U` clears a field), then `Enter` saves; an empty name becomes the
+or paste the name and key (`Tab` or a click switches fields, `Ctrl+V` pastes,
+`Backspace` edits, `Ctrl+U` clears a field), then `Enter` saves; an empty name becomes the
 next free `Profile N`. Keys are shown masked, errors stay in the dialog for
 correction, and `Esc` cancels. Left/Right provider navigation works even when
 the current provider has no saved logins. Delete removes a saved login after a

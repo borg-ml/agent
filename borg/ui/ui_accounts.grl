@@ -1383,8 +1383,19 @@ impl Accounts {
     }
 
     pub fn pointer(&self, x: i64, y: i64, width: i64, height: i64) -> ui_window::Pointer {
-        if self.signin.active || self.add.is_some() {
+        if self.signin.active {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
+            if self.signin.accepts_code {
+                code_y: i64 = if self.signin.code.len() > 0 { 314 } else { 282 };
+                if ui_geometry::contains(rect(126, code_y - 16, width - 166, 30), x, y) { return .Text; }
+            }
+            return .Default;
+        }
+        if self.add.is_some() {
+            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
+            if ui_geometry::contains(rect(32, 202, width - 64, 30), x, y) || ui_geometry::contains(rect(32, 246, width - 64, 30), x, y) {
+                return .Text;
+            }
             return .Default;
         }
         if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
@@ -1400,6 +1411,11 @@ impl Accounts {
         }
         if self.add.is_some() {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
+            if ui_geometry::contains(rect(32, 202, width - 64, 30), x, y) {
+                if let Some(add) = &mut self.add { add.focus = 0; }
+            } else if ui_geometry::contains(rect(32, 246, width - 64, 30), x, y) {
+                if let Some(add) = &mut self.add { add.focus = 1; }
+            }
             return .None;
         }
         self.pending_remove = "".to_string();
