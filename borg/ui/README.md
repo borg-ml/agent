@@ -8,7 +8,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=f9129f4c9e70c5f4b4795767247827efc82b59af \
+git clone --revision=9902b7454698c50aac4c79e39fc31155d4e13f3d \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -119,7 +119,7 @@ blobs up to 4 MiB. The client requests one blob at a time and retains up to
 12 fitted textures per window. Larger or missing images show the caption.
 
 On Linux x86-64 with GLib 2.74+, set `BORG_UI_ACCESSKIT` to the absolute
-path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/f9129f4/access).
+path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/9902b74/access).
 This loads native code. With desktop accessibility enabled it exposes session
 names and paths, visible conversation and review lines, controls, draft values
 and keyboard focus to local assistive technology via AT-SPI. The bridge is
@@ -134,6 +134,11 @@ still takes precedence. For missing clusters the UI also looks for Noto Sans CJK
 Regular in `/usr/share/fonts/{noto-cjk,opentype/noto}`. Set `BORG_UI_FALLBACK`
 to choose another trusted outline font (face zero). Unsupported glyphs retain
 the missing-glyph box.
+
+If Noto Color Emoji is installed under `/usr/share/fonts/{noto,truetype/noto}`
+and HarfBuzz raster supports PNG, short left-to-right chat lines (up to 256
+UTF-8 bytes, fitting one row) can display missing clusters in color. Primary
+symbols may stay monochrome. Unsupported lines use the usual outline path.
 
 On Linux with `libfribidi.so.0` and DejaVu Sans, chat paragraphs up to 1024
 UTF-8 bytes can mix Arabic or Hebrew with Latin text and numbers. Drag using

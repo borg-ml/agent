@@ -14,6 +14,7 @@ struct Row {
     block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
     picture: bool = false,
     visual: ui_type::VisualLine? = None,
+    color: ui_type::Run? = None,
     key: string = "".text(),
     tint: u32 = 0,
     line: ui_type::Line = ui_type::Line { start: 0, end: 0, advance: 0.0, clusters: [] }
@@ -63,6 +64,24 @@ fn directional(text: &[u8]) -> bool {
             (u >= 0x202a && u <= 0x202e) || (u >= 0x2066 && u <= 0x2069) { return true; }
     }
     false
+}
+
+fn pictographs(text: &[u8]) -> bool {
+    for (_, c) in text.char_indices() {
+        u := c.u32();
+        if (u >= 0x1f000 && u <= 0x1faff) || (u >= 0x2600 && u <= 0x27bf) || u == 0xfe0f { return true; }
+    }
+    false
+}
+
+fn special(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
+    if directional(text) { return mixed(rows, w, msg, first, text, style, width); }
+    if text.len() > 256 || !pictographs(text) { return false; }
+    row := w.color_text(text, style) ?? return false;
+    if row.line.advance > width || row.image.rgba.len() > 1048576 { return false; }
+    rows.push(Row { code: false, block: msg.block_id, start: first + 1, text: text.text(),
+        heading: false, user: msg.user, key: f"color:{text.text()}", line: row.line, color: Some(row.image), .. });
+    true
 }
 
 fn mixed(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
@@ -152,13 +171,13 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     first := if part == 0 { 0 } else { msg.cuts[part - 1] };
     end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
     if first == end { return; }
-    if !code && directional(b[first..end]) {
+    if !code && (directional(b[first..end]) || pictographs(b[first..end])) {
         mut at := first;
         while at <= end {
             if at == end && end < b.len() { break; }
             mut stop := at;
             while stop < end && b[stop] != 10 && b[stop] != 13 { stop += 1; }
-            if !directional(b[at..stop]) || !mixed(rows, w, msg, at, b[at..stop], style, width.f64()*w.scale) {
+            if !special(rows, w, msg, at, b[at..stop], style, width.f64()*w.scale) {
                 plain(rows, w, msg, at, stop, style, width, false);
             }
             if stop == end { break; }
@@ -458,7 +477,9 @@ impl Reader {
                 }
                 w.label(left, y, width, &row.text, if row.tint != 0 { row.tint } else if row.user { 0x97a5b5 } else { 0x76dfc2 }, 13.0, 600.0);
             } else if let Some(v) = &row.visual {
-                w.mixed(left, y, width, &row.key, &v.image);
+                w.shaped(left, y, width, &row.key, &v.image, 0xe4e9ef);
+            } else if let Some(run) = &row.color {
+                w.shaped(left, y, width, &row.key, run, 0xffffff);
             } else if row.code {
                 w.code(left, y, width, &row.text, if row.tint == 0 { 0xd9dfeb } else { row.tint });
             } else {

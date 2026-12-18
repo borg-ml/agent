@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Show color emoji in short chat lines in Linux `borg ui` with Noto Color Emoji installed.
+
 - Follow child agents and their current status in `borg ui`. Press F6 to open the resizable team pane next to the conversation.
 
 - Rebind six `borg ui` navigation shortcuts in `ui-keys.toml`. Ctrl+Shift+P lists the active keys. Sending, approvals and running cells keep their fixed shortcuts.
