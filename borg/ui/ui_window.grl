@@ -509,6 +509,22 @@ impl Window {
     }
 }
 
+extern "C" lib "SDL3" fn SDL_PeepEvents(event: &mut Event, count: i32, action: i32, low: u32, high: u32) -> i32;
+
+// Redraw once across adjacent key/text pairs. Never dequeue, wait for more
+// input, or cross a command, caret movement or pointer hit-test boundary.
+pub fn typing_event(e: &Event) -> bool {
+    if e.kind == 0x302 || e.kind == 0x303 { return true; }
+    if (e.kind != 0x300 && e.kind != 0x301) || (e.y.to_bits() & 0xfc0) != 0 { return false; }
+    (e.code >= 4 && e.code <= 39) || (e.code >= 44 && e.code <= 56)
+}
+
+pub fn queued_typing() -> bool {
+    mut next: Event;
+    peek := unsafe { SDL_PeepEvents(&mut next, 1, 1, 0, 0xffff) };
+    peek == 1 && typing_event(&next)
+}
+
 pub fn wait(ms: i32) -> Event? {
     mut event: Event;
     if unsafe { SDL_WaitEventTimeout(&mut event, ms) } == 0 { return None; }

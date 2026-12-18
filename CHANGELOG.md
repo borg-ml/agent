@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Desktop drafts and cells now paint queued typing in batches instead of waiting for a display frame for every key and text event.
+
 - Choose **Attach image** from the desktop chat palette to pick a local PNG or JPEG without drag-and-drop.
 
 - Drag to select text across lines in the desktop draft and code editors without losing the current view.

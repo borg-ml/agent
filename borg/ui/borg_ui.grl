@@ -125,6 +125,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut draft: u64 = 0;
     mut editing := false;
     mut selecting := false;
+    mut burst: u64 = 0;
     mut cell := ui_composer::new(borg_types::Uuid::nil());
     mut review := ui_review::new();
     mut consent := ui_review::new();
@@ -162,10 +163,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if w.requested() { app.dirty = true; }
         if reader.animate() { app.dirty = true; }
         if terminal.pump() { app.dirty = true; }
+        batching := burst != 0 && burst < 64 && ui_window::queued_typing();
+        if !batching { burst = 0; }
         if app.dirty && terminal.visible {
             terminal.paint(w);
             app.dirty = false;
-        } else if app.dirty {
+        } else if app.dirty && !batching {
             w.begin(if search.open { "Borg search" } else if !reading { "Borg sessions" }
                 else if consent.serial != 0 { "Borg approval review" } else if app.reviewing() { "Borg code review" } else { "Borg conversation" });
             if reading && !search.open {
@@ -231,8 +234,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             } else { list = draw(w, app, &mut search, keys, list.first); }
             app.dirty = false;
         }
-        ms := if reader.moving() || terminal.busy() { app.wait_ms().min(6) } else { app.wait_ms() };
-        event := ui_window::wait(ms) ?? continue;
+        ms := if batching { 0.i32() } else if reader.moving() || terminal.busy() { app.wait_ms().min(6) } else { app.wait_ms() };
+        let Some(event) = ui_window::wait(ms) else { burst = 0; continue; };
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
             if app.pending { continue; }
@@ -416,6 +419,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 continue;
             }
+            if ui_window::typing_event(&e) { burst += 1; }
             if editing {
                 if e.kind == 0x300 && e.code == 41 {
                     if app.pending { app.cancel_review(); }
