@@ -1558,7 +1558,7 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
     // inline in the config file, edits the single key.
     match saved {
         Some(original) => {
-            if p.api_key.len() == 0 {
+            if (p.api_key.len() == 0) && !e.replace_auth {
                 login_rows(original, e, confirm_remove, out);
             } else {
                 key_row(e, out);
@@ -1580,7 +1580,7 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
 fn key_row(e: &ProviderEditor, out: &mut SettingRow[]) {
     p := &e.provider;
     value := if p.api_key.len() != 0 { p.api_key.copy() } else if !e.replace_auth && p.stored_key { txt("saved in credential store") } else { u8[] };
-    out.push(row(.ProviderKey, SECTION_PROVIDERS, "API key", "Paste a key for this provider. Blank keeps the saved key; Clear authentication removes saved keys. Keys stay masked and are kept in Borg's credential store.", .Secret(value)));
+    out.push(row(.ProviderKey, SECTION_PROVIDERS, "API key", "Paste a key for this provider. Blank keeps the saved key unless Clear authentication was used; saving then removes old keys and uses this key if present.", .Secret(value)));
 }
 
 fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: SettingId?, out: &mut SettingRow[]) {

@@ -159,8 +159,9 @@ their starting login, key and custom endpoint.
 - **Terminal:** `/login` opens **Settings › Providers**; each provider page adds,
   switches, replaces and removes named keys or subscription logins, and shows
   per-login quota. Custom-provider forms choose OpenAI or Anthropic API format
-  in the draft, preserve existing model thinking/limits on edits, and list the
-  selected format. `/usage` reports the selected login, and `/usage <provider>
+  in the draft, preserve existing model thinking/limits on edits, list the
+  selected format, and stage a replacement API key after Clear authentication
+  so Save provider applies the clear and key atomically. `/usage` reports the selected login, and `/usage <provider>
   <account>` reads another named login's limits without switching selection.
 - **Native desktop (`borg ui`):** **Accounts and usage** from the Ctrl+Shift+P
   action palette lists built-in and custom-provider logins, quota and refresh

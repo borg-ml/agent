@@ -1869,6 +1869,30 @@ fn settings_flow(st: &mut Stats) {
         _ => {}
     }
     check(st, "format choice updates the provider draft", saved_format == "openai".bytes());
+    // Clearing auth on a saved custom provider stages a replacement key field on the draft,
+    // instead of leaving an immediate Add API key action that Save provider would wipe.
+    mut clear_screen := tui_settings::SettingsScreen::new();
+    clear_screen.values.custom_providers.push(tui_settings::CustomProvider { id: "myco".bytes().copy(), name: "MyCo".bytes().copy(), base_url: "https://api.example.test".bytes().copy(), api_format: "openai".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[], logins: tui_settings::CustomLogin[tui_settings::CustomLogin { name: "old".bytes().copy(), active: true }] });
+    clear_screen.show_providers();
+    if !clear_screen.select(.ProviderEntry(0), 2000) { check(st, "clear-auth provider opens", false); return; }
+    clear_screen.handle_key(&tui_term::key(tui_term::KeyCode::Enter, 0), 2000);
+    if !clear_screen.select(.ProviderClearAuth, 2001) { check(st, "clear-auth row is visible", false); return; }
+    clear_screen.handle_key(&tui_term::key(tui_term::KeyCode::Enter, 0), 2001);
+    mut has_key_row := false;
+    mut has_login_save := false;
+    for r in clear_screen.rows(2002) {
+        if r.id == .ProviderKey { has_key_row = true; }
+        if r.id == .ProviderLoginSave { has_login_save = true; }
+    }
+    check(st, "clear auth replaces immediate key add with staged key field", has_key_row && !has_login_save);
+    if !clear_screen.select(.ProviderSave, 2002) { check(st, "clear-auth save row is visible", false); return; }
+    actions = clear_screen.handle_key(&tui_term::key(tui_term::KeyCode::Enter, 0), 2002);
+    mut clear_replaces := false;
+    match actions[0] {
+        .SaveCustomProvider(d) => { clear_replaces = d.replace_auth && (d.provider.api_key.len() == 0) && (d.original == "myco".bytes()); },
+        _ => {}
+    }
+    check(st, "clear auth saves replace_auth without an immediate key add", clear_replaces);
     app.settings_action(.AddCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k2".bytes().copy(), key: "sk-2".bytes().copy() }));
     app.settings_action(.SwitchCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k2".bytes().copy(), key: u8[] }));
     app.settings_action(.RemoveCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k1".bytes().copy(), key: u8[] }));
