@@ -137,11 +137,14 @@ impl Composer {
         self.top = height - 49 - count.i64() * 22;
         if w.accessible {
             name := if code { "Code" } else { "Message" };
-            w.describe(.Editor, name, &display.text(), focused, x, self.top, width-80, count.i64()*22);
+            w.describe(.Editor, name, display.to_str() ?? "", focused, x, self.top, width-80, count.i64()*22);
         }
         w.fill(rect(x - 10, self.top - 8, width + 20, count.i64() * 22 + 16), 0x1d252e);
         if code {
-            w.label(x, self.top - 20, width, &f"{self.runtime}   ·   Tab changes runtime", 0x76dfc2, 13.0, 550.0);
+            title := if self.runtime == "python" { "python   ·   Tab changes runtime" }
+                else if self.runtime == "javascript" { "javascript   ·   Tab changes runtime" }
+                else { "typescript   ·   Tab changes runtime" };
+            w.label(x, self.top - 20, width, title, 0x76dfc2, 13.0, 550.0);
         }
         if self.image.bytes.len() != 0 {
             format := if self.image.jpeg { "JPEG" } else { "PNG" };
@@ -161,8 +164,9 @@ impl Composer {
                 if marked { w.fill(rect(x + start, y + 20, end - start, 1), 0x76dfc2); }
                 else { w.fill(rect(x + start, y, end - start, 22), 0x34516a); }
             }
-            if code { w.code(x, y + 16, width - 80, &display[l.start..l.end].text(), 0xe4e9ef); }
-            else { w.label(x, y + 16, width - 80, &display[l.start..l.end].text(), 0xe4e9ef, 15.0, 400.0); }
+            row := display[l.start..l.end].to_str() ?? continue;
+            if code { w.code(x, y + 16, width - 80, row, 0xe4e9ef); }
+            else { w.label(x, y + 16, width - 80, row, 0xe4e9ef, 15.0, 400.0); }
             if focused && i == focus && !app.pending {
                 cursor := edge(l, caret, s);
                 w.fill(rect(x + cursor, y + 2, 1, 17), 0x76dfc2);
