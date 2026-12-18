@@ -87,10 +87,34 @@ impl Composer {
         style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * s, weight: 400.0, tabular: false };
         // New transcript output should not reshape an unchanged draft.
         if self.layout_scale != s || self.width != width || self.composing() || self.display[..] != self.editor.text() {
-            self.display = self.editor.display();
+            next := self.editor.display();
+            // Only reuse whole paragraphs: kerning, ligatures and wrapping
+            // can change before the edit. LF also covers complete CRLFs.
+            mut start: u64 = 0;
+            if self.layout_scale == s && self.width == width && self.lines.len() > 0 {
+                for i in next.len().min(self.display.len()) {
+                    if next[i] != self.display[i] { break; }
+                    if next[i] == 10 { start = i + 1; }
+                }
+            }
+            tail := w.layout(code, next[start..], style, (width - 86).f64() * s);
+            if start == 0 || tail.len() == 0 { self.lines = tail; }
+            else {
+                while self.lines.len() > 0 && self.lines[self.lines.len()-1].start >= start { self.lines.pop(); }
+                for line in tail {
+                    mut row := line;
+                    row.start += start;
+                    row.end += start;
+                    for j in row.clusters.len() {
+                        row.clusters[j].start += start;
+                        row.clusters[j].end += start;
+                    }
+                    self.lines.push(row);
+                }
+            }
+            self.display = next;
             self.layout_scale = s;
             self.width = width;
-            self.lines = w.layout(code, &self.display, style, (width - 86).f64() * s);
         }
         display := self.display[..];
         self.left = x;

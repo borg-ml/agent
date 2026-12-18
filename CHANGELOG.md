@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Editing long multiline desktop drafts and cells reuses layout before the changed paragraph.
+
 - Desktop chat separates code actions from output, with distinct surfaces and status colors for tools and cells.
 
 - Desktop drafts and cells now paint queued typing in batches instead of waiting for a display frame for every key and text event.
