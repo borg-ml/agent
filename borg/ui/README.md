@@ -175,11 +175,11 @@ to choose another trusted outline font (face zero). Unsupported glyphs retain
 the missing-glyph box.
 
 If Noto Color Emoji is installed under `/usr/share/fonts/{noto,truetype/noto}`
-and HarfBuzz raster supports PNG, left-to-right chat paragraphs can wrap
+and HarfBuzz raster supports PNG, left-to-right messages and drafts can wrap
 across rows with color emoji alongside the outline fallback. Symbols already
 covered by the outline faces may stay monochrome. Unsupported paragraphs
 (including over 64 color glyphs per row or 2 MiB of color images per
-paragraph) use the usual outline path.
+paragraph or draft) use the usual outline path.
 
 On Linux with `libfribidi.so.0` and DejaVu Sans, chat paragraphs up to 1024
 UTF-8 bytes can mix Arabic or Hebrew with Latin text and numbers. Drag using

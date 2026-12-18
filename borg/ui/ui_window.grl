@@ -172,6 +172,14 @@ fn alternate() -> u8[] {
     []
 }
 
+pub fn pictographs(text: &[u8]) -> bool {
+    for (_, c) in text.char_indices() {
+        u := c.u32();
+        if (u >= 0x1f000 && u <= 0x1faff) || (u >= 0x2600 && u <= 0x27bf) || u == 0xfe0f { return true; }
+    }
+    false
+}
+
 fn emoji_face() -> u8[] {
     for path in ["/usr/share/fonts/noto/NotoColorEmoji.ttf", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"] {
         data := ui_fonts::read(path.bytes());

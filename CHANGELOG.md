@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Show color emoji in desktop message drafts with the same cluster positions used for selection, typing and backspace.
+
 - Keep color emoji alongside Japanese and other fallback text in wrapped desktop chat messages.
 
 - Read up to 512 previous rows of F7 terminal output with the wheel or Shift+Page Up/Down. Shift+End returns to live shell input.

@@ -76,17 +76,9 @@ fn directional(text: &[u8]) -> bool {
     false
 }
 
-fn pictographs(text: &[u8]) -> bool {
-    for (_, c) in text.char_indices() {
-        u := c.u32();
-        if (u >= 0x1f000 && u <= 0x1faff) || (u >= 0x2600 && u <= 0x27bf) || u == 0xfe0f { return true; }
-    }
-    false
-}
-
 fn special(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
     if directional(text) { return mixed(rows, w, msg, first, text, style, width); }
-    if !pictographs(text) { return false; }
+    if !ui_window::pictographs(text) { return false; }
     lines := w.color_layout(text, style, width);
     if lines.len() == 0 { return false; }
     mut ready := Row[];
@@ -98,7 +90,7 @@ fn special(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message
         if l.color {
             row := w.color_text(slice, style) ?? return false;
             total += row.image.rgba.len();
-            if total > 2097152 || row.line.advance != l.advance { return false; }
+            if row.image.rgba.len() > 1048576 || total > 2097152 || row.line.advance != l.advance { return false; }
             ready.push(Row { code: false, block: msg.block_id, start: start + 1, text: slice.text(),
                 heading: false, user: msg.user, key: f"color:{slice.text()}", line: row.line, color: Some(row.image), .. });
             continue;
@@ -209,7 +201,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     first := if part == 0 { 0 } else { msg.cuts[part - 1] };
     end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
     if first == end { return; }
-    if !code && (directional(b[first..end]) || pictographs(b[first..end])) {
+    if !code && (directional(b[first..end]) || ui_window::pictographs(b[first..end])) {
         mut at := first;
         while at <= end {
             if at == end && end < b.len() { break; }
