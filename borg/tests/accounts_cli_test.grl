@@ -64,8 +64,10 @@ fn main() -> u64 {
 
     text := cli_accounts::format_accounts(&doc);
     check(&mut t, text.contains("Claude (claude)") && text.contains("subscription billing") && text.contains("soonest reset") && text.contains("* default  subscription") && text.contains("5-hour 80%") && text.contains("1 banked reset") && text.contains("team  api_key") && text.contains("$ANTHROPIC_API_KEY  api_key [env]"), f"cli: formats active, quota, api-key and environment rows ({text})");
-    check(&mut t, text.contains("Custom provider MyCo (myco)") && text.contains("https://api.myco.dev/v1") && text.contains("* work  api_key") && text.contains("alt  api_key"), "cli: formats custom provider keys");
+    check(&mut t, text.contains("Custom provider MyCo (myco) · openai · https://api.myco.dev/v1") && text.contains("* work  api_key") && text.contains("alt  api_key"), "cli: formats custom provider format and keys");
     check(&mut t, !text.contains("sk-...cdef"), "cli: list output omits masked secrets");
+    no_key := cli_accounts::format_accounts(&(json::parse("{\"lanes\":[],\"custom_providers\":[{\"id\":\"local\",\"name\":\"Local\",\"base_url\":\"http://127.0.0.1:11434/v1\",\"api_format\":\"anthropic\",\"keys\":[]}]}") ?? panic("no-key provider fixture")));
+    check(&mut t, no_key.contains("Custom provider Local (local) · anthropic · http://127.0.0.1:11434/v1") && no_key.contains("no saved keys"), f"cli: shows configured custom providers without keys ({no_key})");
     err_text := cli_accounts::format_accounts(&(json::parse("{\"lanes\":[],\"custom_providers\":[],\"error\":\"credential store is unreadable\"}") ?? panic("accounts error fixture")));
     check(&mut t, err_text.contains("Could not read connected accounts") && err_text.contains("credential store is unreadable"), f"cli: surfaces daemon account list errors ({err_text})");
 

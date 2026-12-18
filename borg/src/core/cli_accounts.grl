@@ -532,11 +532,12 @@ pub fn format_accounts(result: &json::Value) -> string {
                             },
                             None => {}
                         }
-                        if keys.len() == 0 { continue; }
                         id := text_at(cp, "id");
                         mut label := text_at(cp, "name");
                         if label.len() == 0 { label = id.to_string(); }
                         mut head := f"Custom provider {label} ({id})";
+                        format := text_at(cp, "api_format");
+                        if format.len() > 0 { head.append(" · "); head.append(&format); }
                         url := text_at(cp, "base_url");
                         if url.len() > 0 { head.append(" · "); head.append(&url); }
                         add_line(&mut out, &head);
@@ -544,6 +545,9 @@ pub fn format_accounts(result: &json::Value) -> string {
                             name := text_at(k, "name");
                             marker := if bool_at(k, "active") { "*" } else { " " };
                             add_line(&mut out, &f"  {marker} {name}  api_key");
+                        }
+                        if keys.len() == 0 {
+                            add_line(&mut out, "  no saved keys");
                         }
                     }
                 },
