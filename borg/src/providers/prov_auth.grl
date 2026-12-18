@@ -1541,6 +1541,17 @@ fn override_env(provider: Provider) -> &static str {
     "BORG_OPENAI_AUTH_FILE"
 }
 
+// Non-secret billing identity, retained only for the life of one turn. Re-resolve credentials
+// on each request so refreshes still work and a removed login cannot silently bill another.
+pub struct TurnLogin {
+    pub provider: Provider,
+    pub billing: Billing,
+    pub account: string,
+    pub account_id: string,
+    pub source: string,
+    pub key_digest: u8[]
+}
+
 pub struct AuthManager {
     pub env: EnvVars,
     pub home: string,
@@ -2003,6 +2014,19 @@ impl AuthManager {
             );
         }
         self.update_store(key.bytes(), &authority)
+    }
+
+    pub fn scope_turn(&mut self, login: &TurnLogin, now: u64) -> AuthError!() {
+        if login.billing == .Subscription {
+            return self.scope_subscription(login.provider, &login.account, now);
+        }
+        self.store.set(&f"{provider_name(login.provider)}_auth_mode", "api-key");
+        registry := if login.provider == .Claude { "anthropic_key" } else { "openai_key" };
+        prefix := f"credentials.json:{registry}_account_";
+        if login.source.bytes().starts_with(prefix.bytes()) {
+            self.store.set(&f"{registry}_account", &login.source.bytes()[prefix.len()..]);
+        }
+        ()
     }
 
     // Scope a disposable usage/reset reader to a registered subscription. The refresh path

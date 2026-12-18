@@ -1717,6 +1717,7 @@ struct Turn {
     tried_routes: string[],
     // A 401 already refreshed the login once this turn.
     auth_refreshed: bool,
+    login: prov_auth::TurnLogin?,
     // The effort this turn runs at (the session's, raised by `ultrathink`).
     effort: string,
     // A `persistent` turn's deadline, when it was last renewed, and whether the model has the
@@ -1812,6 +1813,7 @@ fn idle_turn() -> Turn {
         omit_images: false,
         tried_routes: string[],
         auth_refreshed: false,
+        login: None,
         effort: "".to_string(),
         persistent_deadline_ms: 0,
         persistent_renewed_ms: 0,
@@ -8144,15 +8146,41 @@ impl Daemon {
         (family, http)
     }
 
+    fn turn_credential(&mut self, si: u64, auth: &mut prov_auth::AuthManager, provider: prov_auth::Provider, base: &[u8], now: u64, label: &str) -> DaemonError!prov_auth::Credential {
+        if self.sessions[si].turn.active {
+            if let Some(login) = &self.sessions[si].turn.login {
+                if login.provider == provider {
+                    auth_ok(auth.scope_turn(login, now))?;
+                    cred := fresh_credential(auth, provider, base, now, label)?;
+                    if (cred.billing != login.billing) || (cred.source != login.source)
+                        || ((login.account_id.len() > 0) && (cred.account_id != login.account_id))
+                        || ((cred.billing == .ApiKey) && (login.key_digest != sha256(cred.expose_secret().bytes()))) {
+                        return derr(b"The login for this turn changed. Check /login and retry.");
+                    }
+                    return cred;
+                }
+            }
+        }
+        cred := fresh_credential(auth, provider, base, now, label)?;
+        if self.sessions[si].turn.active {
+            self.sessions[si].turn.login = Some(prov_auth::TurnLogin {
+                provider, billing: cred.billing, account: cred.account.bytes().text(),
+                account_id: cred.account_id.bytes().text(), source: cred.source.bytes().text(),
+                key_digest: if cred.billing == .ApiKey { sha256(cred.expose_secret().bytes()) } else { u8[] }
+            });
+        }
+        cred
+    }
+
     fn build_http_for_req(&mut self, si: u64, req: prov_types::TurnRequest) -> DaemonError!(prov_router::Family, prov_types::HttpRequest, prov_auth::Billing, bool) {
-        auth := self.auth()?;
+        mut auth := self.auth()?;
         base := self.cfg.provider_base.bytes().copy();
         p := self.provider_id(si);
         now := prov_auth::now_ms();
         fast := self.sessions[si].fast;
         ultrafast := self.sessions[si].ultrafast;
         if (p == "openai") || (p == "codex") {
-            cred := fresh_credential(&auth, .OpenAI, &base, now, "OpenAI")?;
+            cred := self.turn_credential(si, &mut auth, .OpenAI, &base, now, "OpenAI")?;
             mut route := prov_router::responses_route(&cred) ?? return derr(b"OpenAI route");
             mut speed := prov_types::Speed::Standard;
             if ultrafast {
@@ -8299,7 +8327,7 @@ impl Daemon {
             return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route), prov_auth::Billing::ApiKey, false);
         }
         if (p == "claude") || (p == "anthropic") {
-            cred := fresh_credential(&auth, .Claude, &base, now, "Claude")?;
+            cred := self.turn_credential(si, &mut auth, .Claude, &base, now, "Claude")?;
             mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
             route.fast = fast || ultrafast;
             route.refusal_fallback = !self.sessions[si].is_scout && self.settings.capabilities.effective().claude_refusal_fallback;
@@ -8349,6 +8377,14 @@ impl Daemon {
             if n > 0 {
                 if (ce.max_context_window > n) && ((prov == "openai") || (prov == "codex")) {
                     if choices || self.window_override(prov, &s.model) > n {
+                        if s.turn.active {
+                            if let Some(login) = &s.turn.login {
+                                if login.provider == .OpenAI {
+                                    if login.billing == .Subscription { return (n, ce.max_context_window); }
+                                    return (n, n);
+                                }
+                            }
+                        }
                         auth := self.auth() ?? return (n, n);
                         cred := auth.resolve(.OpenAI, prov_auth::now_ms()) ?? return (n, n);
                         if cred.billing == .Subscription { return (n, ce.max_context_window); }
@@ -8804,9 +8840,9 @@ impl Daemon {
             if (p != "openai") && (p != "codex") {
                 return None;
             }
-            auth := self.auth() ?? return None;
+            mut auth := self.auth() ?? return None;
             base := self.cfg.provider_base.bytes().copy();
-            cred := fresh_credential(&auth, .OpenAI, &base, prov_auth::now_ms(), "OpenAI") ?? return None;
+            cred := self.turn_credential(si, &mut auth, .OpenAI, &base, prov_auth::now_ms(), "OpenAI") ?? return None;
             if cred.billing != .ApiKey {
                 return None;
             }
@@ -8836,9 +8872,9 @@ impl Daemon {
                 msgs.push(prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("Compact conversation context.".to_string())] });
             }
             req := self.turn_request_with_messages(si, msgs, f"compact-anth-{compact_rid}");
-            auth := self.auth() ?? return None;
+            mut auth := self.auth() ?? return None;
             base := self.cfg.provider_base.bytes().copy();
-            cred := fresh_credential(&auth, .Claude, &base, prov_auth::now_ms(), "Claude") ?? return None;
+            cred := self.turn_credential(si, &mut auth, .Claude, &base, prov_auth::now_ms(), "Claude") ?? return None;
             mut route := prov_router::anthropic_route(&cred) ?? return None;
             route.fast = self.sessions[si].fast || self.sessions[si].ultrafast;
             route.refusal_fallback = !self.sessions[si].is_scout && self.settings.capabilities.effective().claude_refusal_fallback;
@@ -10609,6 +10645,10 @@ impl Daemon {
         if cur.len() == 0 {
             return false;
         }
+        // An older request must never mark another session's newly selected login spent.
+        if let Some(login) = &self.sessions[si].turn.login {
+            if (login.billing != .Subscription) || (login.account != cur) { return false; }
+        }
         mut k: u64 = 0;
         while k < self.login_spent.len() {
             if (self.login_spent[k].until_ms <= now) || ((self.login_spent[k].lane == id) && (self.login_spent[k].account == cur)) {
@@ -10617,7 +10657,8 @@ impl Daemon {
             }
             k += 1;
         }
-        self.login_spent.push(LoginSpent { lane: id.bytes().text(), account: cur.bytes().text(), until_ms: now + (retry_after_secs.max(3600) * 1000) });
+        wait_s := if retry_after_secs > 0 { retry_after_secs.min(604800) } else { 3600 };
+        self.login_spent.push(LoginSpent { lane: id.bytes().text(), account: cur.bytes().text(), until_ms: now + (wait_s * 1000) });
         mut i := NO_LOGIN;
         for k, v in &views {
             tried := f"login:{id}:{v.name}";
@@ -10635,6 +10676,10 @@ impl Daemon {
         if !self.activate_login(&mut auth, lane, next.bytes(), now) {
             return false;
         }
+        self.sessions[si].turn.login = None;
+        self.sessions[si].turn.codex_turn_state = "".text();
+        self.sessions[si].turn.auth_refreshed = false;
+        self.sessions[si].turn.tried_routes.push(f"login:{id}:{cur}");
         self.sessions[si].turn.tried_routes.push(f"login:{id}:{next}");
         turn := self.sessions[si].turn.id;
         self.drop_step(si);
@@ -10656,10 +10701,10 @@ impl Daemon {
         } else if (p != "claude") && (p != "anthropic") {
             return false;
         }
-        auth := self.auth() ?? return false;
+        mut auth := self.auth() ?? return false;
         base := self.cfg.provider_base.bytes().copy();
         now := prov_auth::now_ms();
-        cred := fresh_credential(&auth, which, &base, now, "route") ?? return false;
+        cred := self.turn_credential(si, &mut auth, which, &base, now, "route") ?? return false;
         if cred.billing != .Subscription {
             return false;
         }
@@ -20906,6 +20951,8 @@ impl Daemon {
 
     // Persists session `x`'s provider and model and drops state tied to its previous route.
     fn reset_session_route(&mut self, x: u64) {
+        self.sessions[x].turn.login = None;
+        self.sessions[x].turn.codex_turn_state = "".text();
         sid := self.sessions[x].sid;
         prov := self.sessions[x].provider.bytes().text();
         model := self.sessions[x].model.bytes().text();

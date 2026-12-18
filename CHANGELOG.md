@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Claude and Codex turns keep their original login through tool approvals, retries and compaction. Changing the selected login affects new turns, not another session’s running work. Quota failover clears account-specific continuation state.
+
 
 - Settings compares saved Claude, Codex and OpenCode Go subscriptions concurrently, showing limits or a refresh error per login. A slow quota response no longer holds up the other HTTP reads.
 
