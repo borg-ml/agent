@@ -65,10 +65,53 @@ function GoalCard({ objective, statusLabel, tone, p }: { readonly objective: str
 }
 
 function Code({ text, p, lines = 12 }: { readonly text: string; readonly p: Palette; readonly lines?: number }) {
+  const [open, setOpen] = useState(false);
+  const lineCount = useMemo(() => text.split("\n").length, [text]);
+  const long = lineCount > lines;
   return (
-    <Text selectable numberOfLines={lines} style={[s.code, { backgroundColor: p.codeBg, color: p.textDim }]}>
-      {text}
-    </Text>
+    <View style={s.codeWrap}>
+      <Text selectable numberOfLines={long && !open ? lines : undefined} style={[s.code, { backgroundColor: p.codeBg, color: p.textDim }]}>
+        {text}
+      </Text>
+      {long ? (
+        <Pressable accessibilityRole="button" accessibilityLabel={open ? "Collapse code output" : `Show all ${lineCount} lines`} onPress={() => setOpen((v) => !v)}>
+          <Text style={[s.meta, { color: p.accent }]}>{open ? "Show fewer lines" : `Show all ${lineCount} lines`}</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function DiffCard({ block: b, p }: { readonly block: Extract<BlockDisplay, { type: "diff" }>; readonly p: Palette }) {
+  const [open, setOpen] = useState(false);
+  const truncated = b.lines.length > 200;
+  const lines = truncated && !open ? b.lines.slice(0, 200) : b.lines;
+  return (
+    <Card>
+      <View style={s.row}>
+        <Text style={[s.title, { color: p.text, fontFamily: mono, flex: 1 }]} numberOfLines={1}>
+          {b.path}
+        </Text>
+        <Text style={[s.meta, { color: p.ok }]}>+{b.added}</Text>
+        <Text style={[s.meta, { color: p.error }]}>-{b.removed}</Text>
+      </View>
+      <View style={[s.diff, { backgroundColor: p.codeBg }]}>
+        <Text style={[s.diffLine, { color: p.textFaint }]}>{b.header}</Text>
+        {lines.map((l, i) => (
+          <Text
+            key={i}
+            style={[s.diffLine, { color: l.kind === "meta" ? p.textFaint : p.text, backgroundColor: l.kind === "add" ? p.addBg : l.kind === "del" ? p.delBg : "transparent" }]}
+          >
+            {l.text}
+          </Text>
+        ))}
+      </View>
+      {truncated ? (
+        <Pressable accessibilityRole="button" accessibilityLabel={open ? "Show first 200 diff lines" : `Show all ${b.lines.length} diff lines`} onPress={() => setOpen((v) => !v)}>
+          <Text style={[s.meta, { color: p.accent }]}>{open ? "Show fewer lines" : `Show all ${b.lines.length} lines`}</Text>
+        </Pressable>
+      ) : null}
+    </Card>
   );
 }
 
@@ -143,28 +186,7 @@ function BlockRendererImpl({ block: b, actions, nowMs }: { readonly block: Block
         </Card>
       );
     case "diff":
-      return (
-        <Card>
-          <View style={s.row}>
-            <Text style={[s.title, { color: p.text, fontFamily: mono, flex: 1 }]} numberOfLines={1}>
-              {b.path}
-            </Text>
-            <Text style={[s.meta, { color: p.ok }]}>+{b.added}</Text>
-            <Text style={[s.meta, { color: p.error }]}>-{b.removed}</Text>
-          </View>
-          <View style={[s.diff, { backgroundColor: p.codeBg }]}>
-            <Text style={[s.diffLine, { color: p.textFaint }]}>{b.header}</Text>
-            {b.lines.slice(0, 200).map((l, i) => (
-              <Text
-                key={i}
-                style={[s.diffLine, { color: l.kind === "meta" ? p.textFaint : p.text, backgroundColor: l.kind === "add" ? p.addBg : l.kind === "del" ? p.delBg : "transparent" }]}
-              >
-                {l.text}
-              </Text>
-            ))}
-          </View>
-        </Card>
-      );
+      return <DiffCard block={b} p={p} />;
     case "image":
       return <PlotPreview key={b.blobId} block={b} />;
     case "approval":
@@ -261,6 +283,7 @@ const s = StyleSheet.create({
   meta: { fontSize: 12, lineHeight: 16 },
   title: { fontSize: 15, fontWeight: "600" },
   row: { flexDirection: "row", alignItems: "center", gap: space.sm, justifyContent: "space-between" },
+  codeWrap: { gap: 2 },
   code: { fontFamily: mono, fontSize: 12, lineHeight: 17, padding: space.sm, borderRadius: radius.sm },
   diff: { borderRadius: radius.sm, paddingVertical: space.xs },
   diffLine: { fontFamily: mono, fontSize: 12, lineHeight: 17, paddingHorizontal: space.sm },
