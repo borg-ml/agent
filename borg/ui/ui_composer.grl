@@ -14,7 +14,6 @@ pub struct Composer {
     sent: bool = false,
     image: ui_attachment::Image = ui_attachment::Image { .. },
     rejected: bool = false,
-    first: u64 = 0,
     lines: ui_type::Line[],
     layout_scale: f64 = 0.0,
     display: u8[] = [],
@@ -25,7 +24,9 @@ pub struct Composer {
 }
 
 pub fn new(id: borg_types::Uuid) -> Composer {
-    Composer { id, runtime: "".to_string(), editor: ui_edit::multiline(), lines: [], .. }
+    mut editor := ui_edit::multiline();
+    editor.history(true);
+    Composer { id, runtime: "".to_string(), editor, lines: [], .. }
 }
 
 fn edge(line: &ui_type::Line, index: u64, scale: f64) -> i64 {
@@ -55,11 +56,15 @@ impl Composer {
             }
             self.runtime = app.transcript.language(i);
         } else if block != 0 { return false; }
+        self.editor.history(true);
         true
     }
 
     pub fn text(&self) -> &[u8] { self.editor.text() }
-    pub fn restore(&mut self, bytes: &[u8]) { self.rejected = !self.editor.insert(bytes); }
+    pub fn restore(&mut self, bytes: &[u8]) {
+        self.rejected = !self.editor.insert(bytes);
+        self.editor.history(true);
+    }
     pub fn matches(&self, id: &borg_types::Uuid) -> bool { self.id.eq(id) }
     pub fn cancel(&mut self) { self.editor.cancel(); }
     pub fn composing(&self) -> bool { self.editor.marked().len() > 0 }
@@ -77,7 +82,11 @@ impl Composer {
     pub fn sending(&self) -> bool { self.sent }
 
     pub fn resolve(&mut self, delivered: bool) {
-        if delivered { self.editor = ui_edit::multiline(); self.image = ui_attachment::Image { .. }; }
+        if delivered {
+            self.editor = ui_edit::multiline();
+            self.editor.history(true);
+            self.image = ui_attachment::Image { .. };
+        }
         self.sent = false;
     }
 
@@ -132,8 +141,8 @@ impl Composer {
         count := self.lines.len().min(if code { ((height - 220).max(44) / 22).u64().min(12) } else { 4 }).max(1);
         self.count = count;
         // Keep the same viewport while the caret moves between visible rows.
-        self.first = self.first.min(focus).min(self.lines.len().max(count) - count);
-        if focus >= self.first + count { self.first = focus + 1 - count; }
+        self.editor.first = self.editor.first.min(focus).min(self.lines.len().max(count) - count);
+        if focus >= self.editor.first + count { self.editor.first = focus + 1 - count; }
         self.top = height - 49 - count.i64() * 22;
         if w.accessible {
             name := if code { "Code" } else { "Message" };
@@ -155,9 +164,9 @@ impl Composer {
         if display.len() == 0 {
             w.label(x + 3, self.top + 16, width - 90, if code { "Enter code…" } else { "Message Borg…" }, 0x97a5b5, 15.0, 400.0);
         }
-        for i in self.first..(self.first + count).min(self.lines.len()) {
+        for i in self.editor.first..(self.editor.first + count).min(self.lines.len()) {
             l := &self.lines[i];
-            y := self.top + (i - self.first).i64() * 22;
+            y := self.top + (i - self.editor.first).i64() * 22;
             start := edge(l, a.min(b), s);
             end := edge(l, if marked { caret } else { a.max(b) }, s);
             if end > start {
@@ -227,6 +236,12 @@ impl Composer {
             return;
         }
         if ctrl {
+            if (mods & 0xf00) == 0 && (code == 29 || code == 28) {
+                if code == 29 && (mods & 3) == 0 { self.editor.undo(); }
+                else { self.editor.redo(); }
+                self.rejected = false;
+                return;
+            }
             if code == 76 && self.image.bytes.len() != 0 {
                 self.image = ui_attachment::Image { .. };
                 app.error = "".text();
@@ -250,10 +265,10 @@ impl Composer {
 
     pub fn pointer(&self, app: &ui_sessions::Browser, x: i64, y: i64) -> ui_window::Pointer {
         if app.pending || self.composing() || y < self.top || x < self.left || x >= self.left + self.width { return .Default; }
-        i := self.first + ((y - self.top) / 22).u64();
-        if i >= self.lines.len() || i >= self.first + self.count { return .Default; }
+        i := self.editor.first + ((y - self.top) / 22).u64();
+        if i >= self.lines.len() || i >= self.editor.first + self.count { return .Default; }
         if x < self.left + self.width - 66 { return .Text; }
-        if i + 1 == self.first + self.count { return .Hand; }
+        if i + 1 == self.editor.first + self.count { return .Hand; }
         .Default
     }
 
@@ -261,16 +276,16 @@ impl Composer {
         hit := self.pointer(app, x, y);
         if hit == .Hand { self.submit(app); }
         if hit != .Text { return false; }
-        i := self.first + ((y - self.top) / 22).u64();
+        i := self.editor.first + ((y - self.top) / 22).u64();
         self.editor.click(&self.lines[i], (x - self.left).f64() * scale, false);
         true
     }
 
     pub fn drag(&mut self, x: i64, y: i64, scale: f64) {
         if self.lines.len() == 0 || self.count == 0 || self.composing() { return; }
-        row := (self.first.i64() + (y - self.top).max(0) / 22).min((self.first + self.count - 1).i64());
+        row := (self.editor.first.i64() + (y - self.top).max(0) / 22).min((self.editor.first + self.count - 1).i64());
         mut i := row.u64();
-        if y < self.top && self.first > 0 { i = self.first - 1; }
+        if y < self.top && self.editor.first > 0 { i = self.editor.first - 1; }
         if y >= self.top + 22 * self.count.i64() { i += 1; }
         self.editor.click(&self.lines[i.min(self.lines.len() - 1)], (x - self.left).f64() * scale, true);
     }

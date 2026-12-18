@@ -9,7 +9,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=07ce60b261f185e8c02467fc8f29929494810d65 \
+git clone --revision=2e3be46daf2cc4a92bd6c2a0d02c40669bce8d77 \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -83,7 +83,10 @@ Tab and Shift+Tab cycle tool, diff, published cell and HTML headings.
 Enter activates the focused heading. Ctrl+C copies the whole source or
 expanded preview. Esc returns focus to the draft.
 Drag in chat drafts and cell editors to select text across lines. Ctrl+C copies
-the selection and Ctrl+X cuts it. With SDL’s touch-to-mouse
+the selection and Ctrl+X cuts it. Ctrl+Z undoes a text edit, Ctrl+Shift+Z or
+Ctrl+Y redoes it. Up to 32 edits stay in memory per editor. Sending a chat
+message clears its history on acknowledgement. Undo never sends, runs,
+changes runtime or modifies attachments. With SDL’s touch-to-mouse
 events enabled, swipe to scroll the transcript or tap a heading to activate
 it on release. With a mouse, drag to select visible transcript text;
 Ctrl+C copies the original text
