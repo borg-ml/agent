@@ -457,6 +457,22 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
         }
     }
     check(t, after == 1, f"keyed turn: a replaced key is never silently used ({after} requests)");
+    // An older turn's quota 429 must not mark a login another session selected after it started.
+    writer.update_store(b"glm_account_old", b"sk-glm-old").expect("restore old key succeeds");
+    writer.switch_account(.Glm, .Subscription, b"old", prov_auth::now_ms()).expect("reselect old key succeeds");
+    mut spent_before := probe_count(mock, "TURN_KEY_SPENT_PROBE");
+    d.submit_prompt(si, b"TURN_KEY_SPENT_PROBE", false);
+    deadline = now() + 4000;
+    mut spent_first := false;
+    while now() < deadline {
+        d.step(5);
+        if probe_count(mock, "TURN_KEY_SPENT_PROBE") > spent_before { spent_first = true; break; }
+        time::sleep_ms(5).ignore();
+    }
+    check(t, spent_first, "keyed turn: stale-failure request reaches the provider");
+    writer.switch_account(.Glm, .Subscription, b"new", prov_auth::now_ms()).expect("switch to new during stale request");
+    check(t, spin_idle(&mut d, si, 8000), "keyed turn: stale quota failure finishes the turn");
+    check(t, (probe_count(mock, "TURN_KEY_SPENT_PROBE") == spent_before + 1) && (writer.store_value("glm_account") == "new"), "keyed turn: stale 429 neither retries another key nor moves the newer selection");
     // Custom providers keep named keys in their active_key config plus the same credential store.
     craw := rt_daemon::new_uuid();
     csi := d.create_session(&craw, f"{root}/ws".bytes(), b"keyco-turn", b"keyco", b"m1").expect("custom session succeeds");
@@ -2352,6 +2368,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith('/v1/chat/completions'):
             chunks = [{'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'Chat lane says hi.'}, 'finish_reason': None}]},
                       {'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}]
+            if 'TURN_KEY_SPENT_PROBE' in raw:
+                time.sleep(0.6)
+                return self.reply(429, {'error': {'code': 'usage_limit_reached', 'message': 'Stale quota.'}})
             if 'TURN_KEY_PROBE' in raw:
                 body = json.loads(raw)
                 answered = any(m.get('role') == 'tool' for m in (body.get('messages') or []))

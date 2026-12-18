@@ -10711,7 +10711,10 @@ impl Daemon {
             return false;
         }
         // An older request must never mark another session's newly selected login spent.
-        if let Some(login) = &self.sessions[si].turn.login {
+        if let Some(login) = &self.sessions[si].turn.key_login {
+            registry := prov_auth::key_registry(lane, .Subscription);
+            if (login.scope.bytes() != registry.bytes()) || (login.account != cur) { return false; }
+        } else if let Some(login) = &self.sessions[si].turn.login {
             if (login.billing != .Subscription) || (login.account != cur) { return false; }
         }
         mut k: u64 = 0;

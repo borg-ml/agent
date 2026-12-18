@@ -74,6 +74,8 @@ Mistral Vibe) plus custom providers bind their scope (`<registry>` or `custom:<i
 Another session switching selection never moves a running turn; a replaced or removed key fails that turn
 ("The login for this turn changed. Check /login and retry.") instead of spending another login. `settings.context`
 reports this running turn's `turn_billing` label as `<provider label> · <account>`.
+Quota-exhaustion failover verifies that the bound login still matches the current selection before marking it spent;
+an older turn's 429 cannot mark a newly selected key spent or retry on another key.
 
 Removing the last saved API key on a lane with explicit API-key billing clears `claude_auth_mode` / `openai_auth_mode`
 (back to discovery of the connected subscription), unless an environment key of that registry currently overrides
