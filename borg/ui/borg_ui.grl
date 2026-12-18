@@ -6,6 +6,7 @@ use ui_rows;
 use ui_reading;
 use ui_sessions;
 use ui_team;
+use ui_terminal;
 use ui_drafts;
 use ui_switch;
 use ui_switch::Action;
@@ -113,7 +114,7 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     cell.edit(app, block)
 }
 
-fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut ui_drafts::Store) -> bool {
+fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut ui_drafts::Store, terminal: &mut ui_terminal::Terminal) -> bool {
     w.resize();
     mut pane := ui_team::Pane { .. };
     mut reading := false;
@@ -153,7 +154,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
         if w.requested() { app.dirty = true; }
         if reader.animate() { app.dirty = true; }
-        if app.dirty {
+        if terminal.pump() { app.dirty = true; }
+        if app.dirty && terminal.visible {
+            terminal.paint(w);
+            app.dirty = false;
+        } else if app.dirty {
             w.begin(if search.open { "Borg search" } else if !reading { "Borg sessions" }
                 else if consent.serial != 0 { "Borg approval review" } else if app.reviewing() { "Borg code review" } else { "Borg conversation" });
             if reading && !search.open {
@@ -200,7 +205,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if chat < width { pane.paint(w, &app.team); }
                 if chat == 0 {
                     if drafts[draft].composing() { drafts[draft].cancel(); }
-                    w.present();
+                    if w.present() { terminal.resume_chat(); }
                     app.dirty = false;
                     continue;
                 }
@@ -215,11 +220,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     w.label(x, height - 17, chat - 2 * x, &hint, ACCENT, 13.0, 450.0);
                 }
                 if app.live && app.transcript.len() == 0 { w.label(24, 88, chat - 48, "No messages yet", MUTED, 15.0, 400.0); }
-                w.present();
+                if w.present() { terminal.resume_chat(); }
             } else { list = draw(w, app, &mut search, keys, list.first); }
             app.dirty = false;
         }
-        ms := if reader.moving() { app.wait_ms().min(6) } else { app.wait_ms() };
+        ms := if reader.moving() || terminal.busy() { app.wait_ms().min(6) } else { app.wait_ms() };
         event := ui_window::wait(ms) ?? continue;
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
@@ -230,6 +235,25 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
             w.resize();
             app.dirty = true;
+        }
+        if terminal.stale(w, &e) { continue; }
+        // F7 can only start a local shell from a live keyboard event. This
+        // mode never receives paste actions, file drops or transcript clicks.
+        if e.kind == 0x300 && e.code == 64 && w.fresh_key(&e, 0) &&
+            (terminal.visible || (reading && !search.open && !editing && !app.reviewing() &&
+                !app.pending && consent.serial == 0 && !drafts[draft].composing())) {
+            if !terminal.toggle(w) {
+                app.error = "Set BORG_UI_TERMINAL=1 to enable a local shell; check PTY availability".text();
+            }
+            reader.interrupt();
+            reader.dragging = false;
+            pane.dragging = false;
+            app.dirty = true;
+            continue;
+        }
+        if terminal.visible {
+            if e.kind == 0x300 || e.kind == 0x303 { terminal.event(w, e); }
+            continue;
         }
         if e.kind == 0x401 || e.kind == 0x300 { reader.interrupt(); }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 { pane.dragging = false; }
@@ -500,12 +524,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     }
 }
 
-fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
+fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut ui_terminal::Terminal) -> bool {
     mut store := ui_drafts::new(false);
-    if !ui_drafts::enabled() { return browse(w, app, &mut store); }
-    mut lease := ui_drafts::lock() ?? return browse(w, app, &mut store);
+    if !ui_drafts::enabled() { return browse(w, app, &mut store, terminal); }
+    mut lease := ui_drafts::lock() ?? return browse(w, app, &mut store, terminal);
     store.enabled = lease.lock(true, true) ?? false;
-    ok := browse(w, app, &mut store);
+    ok := browse(w, app, &mut store, terminal);
     store.flush();
     lease.close().ignore();
     ok
@@ -529,7 +553,9 @@ fn main() -> u64 {
         return 1;
     };
     mut w := window;
-    ok := run(&mut w, &mut app);
+    mut terminal := ui_terminal::new();
+    ok := run(&mut w, &mut app, &mut terminal);
+    terminal.close();
     w.close();
     app.close();
     if !ok { println("borg ui: session sync failed; run `borg doctor`"); return 1; }

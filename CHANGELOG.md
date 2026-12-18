@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Open a local interactive shell in Linux `borg ui` with F7 when launched with `BORG_UI_TERMINAL=1`. The desktop build now needs libvterm 0.3 and glibc 2.34+.
+
 - Show color emoji in short chat lines in Linux `borg ui` with Noto Color Emoji installed.
 
 - Follow child agents and their current status in `borg ui`. Press F6 to open the resizable team pane next to the conversation.

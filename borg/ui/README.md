@@ -2,7 +2,8 @@
 
 `borg ui` runs `borg-ui` next to `borg`. No SDL installation is needed for
 `borg`, the TUI or `borgd`. With the normal Borg build prerequisites and
-`native/dist/lib` in place, install SDL3, GLib 2.74+ (GIO) and HarfBuzz 15.2
+`native/dist/lib` in place, install glibc 2.34+, libvterm 0.3,
+SDL3, GLib 2.74+ (GIO) and HarfBuzz 15.2
 (including `harfbuzz-raster`) development files and build this
 one extra binary from the repository root:
 
@@ -28,6 +29,15 @@ session search, transcript navigation and the cell editor. For example, type
 `follow` and press Enter to follow the newest messages. Up/Down select,
 Enter opens and Esc returns with your draft and focus intact. The picker
 cannot send a draft, run a cell or approve a request.
+
+With `BORG_UI_TERMINAL=1`, press **F7** from chat to start or return to a
+local interactive `/bin/sh` in the app's launch directory. This shell runs
+with your user privileges, not in a sandbox. It's one shell per window,
+not per agent, session or workspace. F7 hides it without stopping jobs;
+`exit` then F7 closes it. Its output isn't part of the chat or history.
+Use a separate terminal for durable jobs. The embedded screen supports
+UTF-8 input, Ctrl+letter, arrows and alternate screens, not scrollback,
+mouse reporting or clipboard integration. F7 is reserved for return.
 
 In chat, **F6** or **Agents** toggles a live, read-only list of child agents.
 Drag the divider to resize. Alt+Page Up / Page Down page through longer teams.

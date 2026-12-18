@@ -398,7 +398,11 @@ impl Window {
     }
 
     pub fn focused_key(&self, e: &Event, after: u64) -> bool {
-        e.kind == 0x300 && e.repeat == 0 && e.timestamp > after &&
+        e.kind == 0x300 && e.repeat == 0 && self.focused_event(e, after)
+    }
+
+    pub fn focused_event(&self, e: &Event, after: u64) -> bool {
+        e.timestamp > after &&
             unsafe { SDL_GetKeyboardFocus() == self.handle && SDL_GetWindowID(self.handle) == e.window }
     }
 

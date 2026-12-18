@@ -1,0 +1,121 @@
+module ui_terminal;
+use host;
+use ui_window;
+use ui_vt;
+use ui_pty;
+use ui_geometry;
+
+// Window-local. Never attach this PTY to the agent or use a remote session's
+// cwd, content or metadata to start or populate it.
+pub struct Terminal {
+    pub visible: bool = false,
+    presented: u64 = 0,
+    returned: u64 = 0,
+    active_until: u64 = 0,
+    enabled: bool,
+    shell: Shell? = None
+}
+struct Shell { pty: ui_pty::Pty, screen: ui_vt::Screen, blocked: bool = false }
+
+pub fn new() -> Terminal { Terminal { enabled: host::env("BORG_UI_TERMINAL") == "1", .. } }
+
+fn grid(w: &ui_window::Window) -> (u64, u64) {
+    (((w.height - 64) / 20).clamp(2, 100).u64(), ((w.width - 32) / 9).clamp(8, 240).u64())
+}
+
+impl Terminal {
+    pub fn toggle(&mut self, w: &ui_window::Window) -> bool {
+        if !self.enabled { return false; }
+        if self.visible {
+            self.visible = false;
+            self.returned = u64::MAX;
+            if let Some(s) = &self.shell { if s.pty.done { self.close(); } }
+            return true;
+        }
+        if self.shell.is_none() {
+            (rows, cols) := grid(w);
+            mut screen := ui_vt::open(rows, cols) ?? return false;
+            let Some(pty) = ui_pty::start(rows, cols) else { screen.close(); return false; };
+            self.shell = Some(Shell { pty, screen, .. });
+        }
+        self.presented = 0;
+        self.visible = true;
+        true
+    }
+
+    pub fn resume_chat(&mut self) {
+        if self.returned == u64::MAX { self.returned = ui_window::ticks(); }
+    }
+
+    pub fn stale(&self, w: &ui_window::Window, e: &ui_window::Event) -> bool {
+        self.returned > 0 && !self.visible && (e.kind == 0x300 || e.kind == 0x302 || e.kind == 0x303) &&
+            !w.focused_event(e, self.returned)
+    }
+
+    pub fn close(&mut self) {
+        if let Some(s) = &mut self.shell {
+            s.pty.close();
+            s.screen.close();
+        }
+        self.shell = None;
+    }
+
+    pub fn busy(&self) -> bool { self.visible && ui_window::ticks() < self.active_until }
+
+    pub fn pump(&mut self) -> bool {
+        if let Some(s) = &mut self.shell {
+            if s.pty.done { return false; }
+            bytes := s.pty.poll();
+            if bytes.len() > 0 {
+                self.active_until = ui_window::ticks() + 200000000;
+                s.screen.feed(&bytes);
+                // Ignore unsolicited output from the emulator; only explicit
+                // keyboard events generate bytes for the PTY.
+                s.screen.drain();
+            }
+            return self.visible && (bytes.len() > 0 || s.pty.done);
+        }
+        false
+    }
+
+    pub fn event(&mut self, w: &ui_window::Window, e: ui_window::Event) {
+        if self.presented == 0 || !w.focused_event(&e, self.presented) { return; }
+        if let Some(s) = &mut self.shell {
+            if s.pty.done || s.blocked { return; }
+            self.active_until = ui_window::ticks() + 200000000;
+            if e.kind == 0x303 {
+                text := ui_window::input(e);
+                for b in &text { if b < 32 || b == 127 { return; } }
+                if text.is_utf8() { s.blocked = !s.pty.send(&text); }
+            } else if e.kind == 0x300 {
+                mods := e.y.to_bits();
+                if e.code >= 4 && e.code <= 29 && (mods & 0xc0) != 0 && (mods & 0xf03) == 0 {
+                    s.blocked = !s.pty.send(&u8[(e.code - 3).u8()]);
+                } else {
+                    s.screen.key(e.code, mods);
+                    data := s.screen.drain();
+                    if data.len() > 0 { s.blocked = !s.pty.send(&data); }
+                }
+            }
+        }
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window) {
+        if let Some(s) = &mut self.shell {
+            (rows, cols) := grid(w);
+            if s.screen.rows != rows || s.screen.cols != cols {
+                s.screen.resize(rows, cols);
+                if !s.pty.done { s.pty.resize(rows, cols); }
+            }
+            w.begin("Local terminal");
+            w.fill(ui_geometry::Rect { x: 0, y: 0, w: w.width+1, h: w.height+1 }, 0x101419);
+            label := if s.pty.done { "Shell exited" } else if s.blocked { "Input stopped" } else { "Local terminal" };
+            w.describe(.Status, label, "", true, 16, 12, w.width-32, 30);
+            w.label(16, 32, w.width-138, label, 0x76dfc2, 16.0, 550.0);
+            w.label(w.width-112, 32, 100, "F7   Return", 0x97a5b5, 14.0, 450.0);
+            w.divider(48, 0x384351);
+            s.screen.paint(w, !s.pty.done);
+            if w.present() && self.presented == 0 { self.presented = ui_window::ticks(); }
+        }
+    }
+}

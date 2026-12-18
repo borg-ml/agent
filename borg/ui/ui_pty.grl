@@ -1,0 +1,197 @@
+module ui_pty;
+use ffi_sys;
+use process;
+use time;
+
+// Linux/glibc. Aligned opaque storage for the libc-owned spawn objects.
+@c struct Actions { storage: [16]u64 }
+@c struct Attributes { storage: [48]u64 }
+@c struct Signals { storage: [16]u64 }
+@c struct Size { rows: u16, cols: u16, x: u16, y: u16 }
+@c struct Pid { value: i32 }
+extern "C" lib "c" fn posix_openpt(flags: i32) -> i32;
+extern "C" lib "c" fn grantpt(fd: i32) -> i32;
+extern "C" lib "c" fn unlockpt(fd: i32) -> i32;
+extern "C" lib "c" fn ptsname_r(fd: i32, path: &mut [u8]) -> i32;
+extern "C" lib "c" fn ioctl(fd: i32, request: u64, size: &mut Size) -> i32;
+extern "C" lib "c" fn posix_spawn_file_actions_init(a: &mut Actions) -> i32;
+extern "C" lib "c" fn posix_spawn_file_actions_destroy(a: &mut Actions) -> i32;
+extern "C" lib "c" fn posix_spawn_file_actions_addopen(a: &mut Actions, fd: i32, path: CStr, flags: i32, mode: u32) -> i32;
+extern "C" lib "c" fn posix_spawn_file_actions_adddup2(a: &mut Actions, from: i32, to: i32) -> i32;
+extern "C" lib "c" fn posix_spawn_file_actions_addclosefrom_np(a: &mut Actions, first: i32) -> i32;
+extern "C" lib "c" fn posix_spawnattr_init(a: &mut Attributes) -> i32;
+extern "C" lib "c" fn posix_spawnattr_destroy(a: &mut Attributes) -> i32;
+extern "C" lib "c" fn posix_spawnattr_setflags(a: &mut Attributes, flags: i16) -> i32;
+extern "C" lib "c" fn posix_spawnattr_setsigdefault(a: &mut Attributes, signals: Signals) -> i32;
+extern "C" lib "c" fn posix_spawnattr_setsigmask(a: &mut Attributes, signals: Signals) -> i32;
+extern "C" lib "c" fn sigfillset(signals: &mut Signals) -> i32;
+extern "C" lib "c" fn sigemptyset(signals: &mut Signals) -> i32;
+extern "C" lib "c" fn posix_spawn(pid: &mut Pid, path: CStr, a: Actions, attr: Attributes, argv: CPtr, envp: CPtr) -> i32;
+extern "C" lib "c" fn read(fd: i32, buf: &mut [u8]) -> i64;
+extern "C" lib "c" fn write(fd: i32, buf: &[u8]) -> i64;
+
+fn winsize(fd: i32, rows: u64, cols: u64) -> bool {
+    mut size := Size { rows: rows.max(1).min(65535).u16(), cols: cols.max(1).min(65535).u16(), x: 0, y: 0 };
+    unsafe { ioctl(fd, 0x5414, &mut size) == 0 }
+}
+
+fn pointers(lines: &u8[][]) -> u8[] {
+    mut table := u8[];
+    for line in lines {
+        addr := line.data_addr();
+        for i in 8 { table.push((addr >> (8 * i)).wrap_u8()); }
+    }
+    for _ in 8 { table.push(0); }
+    table
+}
+
+fn shell(fd: i32) -> i32 {
+    mut env := u8[][];
+    for entry in process::environment_entries() {
+        if entry.starts_with(b"TERM=") || entry.starts_with(b"LINES=") || entry.starts_with(b"COLUMNS=") ||
+            entry.starts_with(b"ENV=") || entry.starts_with(b"BASH_ENV=") { continue; }
+        mut line := entry.copy();
+        line.push(0);
+        env.push(line);
+    }
+    env.push(b"TERM=xterm-256color\0".copy());
+    envp := pointers(&env);
+    unsafe {
+        mut slave := u8[0; 128];
+        if grantpt(fd) != 0 || unlockpt(fd) != 0 || ptsname_r(fd, &mut slave) != 0 { return -1; }
+        end := slave.find(b"\0") ?? return -1;
+        mut actions: Actions;
+        if posix_spawn_file_actions_init(&mut actions) != 0 { return -1; }
+        defer posix_spawn_file_actions_destroy(&mut actions);
+        // SETSID precedes file actions. Opening the slave here gives the shell
+        // a controlling terminal without ever running Grail after fork.
+        if posix_spawn_file_actions_addopen(&mut actions, 0, slave[..end + 1].cstr(), 2, 0) != 0 { return -1; }
+        if posix_spawn_file_actions_adddup2(&mut actions, 0, 1) != 0 { return -1; }
+        if posix_spawn_file_actions_adddup2(&mut actions, 0, 2) != 0 { return -1; }
+        if posix_spawn_file_actions_addclosefrom_np(&mut actions, 3) != 0 { return -1; }
+        mut attr: Attributes;
+        if posix_spawnattr_init(&mut attr) != 0 { return -1; }
+        defer posix_spawnattr_destroy(&mut attr);
+        mut signals: Signals;
+        sigfillset(&mut signals);
+        if posix_spawnattr_setsigdefault(&mut attr, signals) != 0 { return -1; }
+        sigemptyset(&mut signals);
+        if posix_spawnattr_setsigmask(&mut attr, signals) != 0 { return -1; }
+        if posix_spawnattr_setflags(&mut attr, 0x8c) != 0 { return -1; }
+        args := [b"/bin/sh\0".copy(), b"-i\0".copy()];
+        argv := pointers(&args);
+        mut pid: Pid;
+        if posix_spawn(&mut pid, "/bin/sh\0".cstr(), actions, attr, argv.cptr(), envp.cptr()) != 0 { return -1; }
+        pid.value
+    }
+}
+
+pub struct Pty {
+    fd: i32,
+    child: ffi_sys::BorgProcId,
+    buffer: u8[],
+    pending: u8[],
+    offset: u64 = 0,
+    pub done: bool = false
+}
+
+extern "C" lib "c" fn waitpid(pid: i32, status: CMutPtr, options: i32) -> i32;
+
+pub fn start(rows: u64, cols: u64) -> Pty? {
+    unsafe {
+        mut child: ffi_sys::BorgProcId;
+        if ffi_sys::borg_proc_self_id(&mut child) != 0 { return None; }
+        // O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC (master only).
+        fd := posix_openpt(0x80902);
+        if fd < 0 { return None; }
+        pid := if winsize(fd, rows, cols) { shell(fd) } else { -1 };
+        if pid > 1 && ffi_sys::borg_proc_inspect(pid.u32(), &mut child) == 0 {
+            return Some(Pty { fd, child, buffer: u8[0; 16384], pending: [], .. });
+        }
+        ffi_sys::borg_fd_close(fd.i64());
+        if pid > 1 {
+            // Failed to acquire an identity (including exit during startup).
+            for _ in 32 {
+                if waitpid(pid, CMutPtr::null(), 1) != 0 { break; }
+                time::sleep_ms(1).ignore();
+            }
+        }
+        None
+    }
+}
+
+impl Pty {
+    pub fn resize(&mut self, rows: u64, cols: u64) {
+        if self.fd >= 0 { winsize(self.fd, rows, cols); }
+    }
+
+    pub fn send(&mut self, data: &[u8]) -> bool {
+        if self.fd < 0 || data.len() > 65536 - (self.pending.len() - self.offset) { return false; }
+        if self.offset > 0 {
+            self.pending = self.pending[self.offset..].copy();
+            self.offset = 0;
+        }
+        self.pending.append(data);
+        true
+    }
+
+    fn reap(&mut self) -> bool {
+        mut status: ffi_sys::BorgExitStatus;
+        rc := unsafe { ffi_sys::borg_proc_try_wait(self.child, &mut status) };
+        // ECHILD / ESRCH also mean this identity is no longer our child.
+        self.done = (rc == 0 && status.state != ffi_sys::BORG_PROC_RUNNING) || rc == -10 || rc == -3;
+        self.done
+    }
+
+    fn release(&mut self) {
+        self.pending.clear();
+        self.offset = 0;
+        if self.fd >= 0 {
+            unsafe { ffi_sys::borg_fd_close(self.fd.i64()); }
+            self.fd = -1;
+        }
+    }
+
+    pub fn poll(&mut self) -> u8[] {
+        if self.done { return []; }
+        if self.fd < 0 { self.reap(); return []; }
+        if self.offset < self.pending.len() {
+            n := unsafe { write(self.fd, self.pending[self.offset..]) };
+            if n > 0 {
+                self.offset += n.u64();
+                if self.offset == self.pending.len() { self.pending.clear(); self.offset = 0; }
+            }
+        }
+        // Drain output before reaping: Linux can still have data queued after exit.
+        n := unsafe { read(self.fd, &mut self.buffer) };
+        if n > 0 { return self.buffer[..n.u64()].copy(); }
+        if self.reap() {
+            // A final write may have raced the first read.
+            tail := unsafe { read(self.fd, &mut self.buffer) };
+            self.release();
+            if tail > 0 { return self.buffer[..tail.u64()].copy(); }
+        }
+        []
+    }
+
+    pub fn close(&mut self) {
+        if self.done { return; }
+        // Keep the session leader unreaped until subjobs have been signalled.
+        unsafe {
+            if ffi_sys::borg_proc_signal_subjobs(self.child, 15) > 0 {
+                time::sleep_ms(10).ignore();
+                ffi_sys::borg_proc_signal_subjobs(self.child, 9);
+                time::sleep_ms(10).ignore(); // Let the interactive shell reap its jobs.
+            }
+            ffi_sys::borg_proc_signal_group(self.child, self.child.pid.i64(), 1);
+            time::sleep_ms(10).ignore();
+            ffi_sys::borg_proc_signal_subjobs(self.child, 9);
+            ffi_sys::borg_proc_signal_group(self.child, self.child.pid.i64(), 9);
+        }
+        self.release();
+        for _ in 64 {
+            if self.reap() { return; }
+            time::sleep_ms(2).ignore();
+        }
+    }
+}

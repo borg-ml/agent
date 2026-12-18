@@ -1,0 +1,123 @@
+module ui_vt;
+use ui_window;
+use ui_geometry;
+use tui_term;
+
+// libvterm 0.3, Linux LP64. Reading cells never installs an OSC handler,
+// title callback or selection/clipboard bridge.
+@c struct Cell {
+    chars: [6]u32, width: u8, attrs: u32, fg: u32, bg: u32
+}
+@c struct RGB { value: u32 }
+@c struct Position { row: i32, col: i32 }
+extern "C" lib "vterm" fn vterm_new(rows: i32, cols: i32) -> CPtr;
+extern "C" lib "vterm" fn vterm_free(v: CPtr);
+extern "C" lib "vterm" fn vterm_set_utf8(v: CPtr, yes: i32);
+extern "C" lib "vterm" fn vterm_set_size(v: CPtr, rows: i32, cols: i32);
+extern "C" lib "vterm" fn vterm_obtain_screen(v: CPtr) -> CPtr;
+extern "C" lib "vterm" fn vterm_obtain_state(v: CPtr) -> CPtr;
+extern "C" lib "vterm" fn vterm_screen_enable_altscreen(s: CPtr, enabled: u8);
+extern "C" lib "vterm" fn vterm_screen_reset(s: CPtr, hard: i32);
+extern "C" lib "vterm" fn vterm_screen_get_cell(s: CPtr, p: u64, c: &mut Cell) -> i32;
+extern "C" lib "vterm" fn vterm_screen_convert_color_to_rgb(s: CPtr, color: &mut RGB);
+extern "C" lib "vterm" fn vterm_state_get_cursorpos(v: CPtr, p: &mut Position);
+extern "C" lib "vterm" fn vterm_input_write(v: CPtr, data: CPtr, count: u64) -> u64;
+extern "C" lib "vterm" fn vterm_keyboard_key(v: CPtr, key: u32, mods: u32);
+extern "C" lib "vterm" fn vterm_output_read(v: CPtr, data: CMutPtr, count: u64) -> u64;
+
+pub struct Screen {
+    v: CPtr, screen: CPtr, state: CPtr,
+    pub cols: u64, pub rows: u64
+}
+
+fn color(s: CPtr, value: u32) -> u32 {
+    if (value & 2) != 0 { return 0xd9dfeb; }
+    if (value & 4) != 0 { return 0x101419; }
+    mut c := RGB { value };
+    unsafe { vterm_screen_convert_color_to_rgb(s, &mut c); }
+    rgb := c.value;
+    ((rgb >> 8) & 255) << 16 | ((rgb >> 16) & 255) << 8 | (rgb >> 24)
+}
+
+pub fn open(rows: u64, cols: u64) -> Screen? {
+    @assert(size_of<Cell>() == 40, "VTermScreenCell ABI");
+    unsafe {
+        v := vterm_new(rows.i32(), cols.i32());
+        if v.is_null() { return None; }
+        vterm_set_utf8(v, 1);
+        s := vterm_obtain_screen(v);
+        vterm_screen_enable_altscreen(s, 1);
+        vterm_screen_reset(s, 1);
+        Some(Screen { v, screen: s, state: vterm_obtain_state(v), cols, rows })
+    }
+}
+
+impl Screen {
+    pub fn resize(&mut self, rows: u64, cols: u64) {
+        self.rows = rows;
+        self.cols = cols;
+        unsafe { vterm_set_size(self.v, rows.i32(), cols.i32()); }
+    }
+
+    pub fn close(&mut self) { unsafe { vterm_free(self.v); } }
+
+    pub fn feed(&mut self, data: &[u8]) {
+        if data.len() > 0 { unsafe { vterm_input_write(self.v, data.cptr(), data.len()); } }
+    }
+
+    pub fn key(&mut self, code: u32, mods: u32) {
+        k: u32 = match code {
+            40 => 1u32, 43 => 2u32, 42 => 3u32, 41 => 4u32, 82 => 5u32,
+            81 => 6u32, 80 => 7u32, 79 => 8u32, 73 => 9u32, 76 => 10u32,
+            74 => 11u32, 77 => 12u32, 75 => 13u32, 78 => 14u32, 88 => 1u32,
+            _ => { if code >= 58 && code <= 69 { code + 199 } else { return; } }
+        };
+        mut m: u32 = 0;
+        if (mods & 3) != 0 { m |= 1; }
+        if (mods & 0x300) != 0 { m |= 2; }
+        if (mods & 0xc0) != 0 { m |= 4; }
+        unsafe { vterm_keyboard_key(self.v, k, m); }
+    }
+
+    pub fn drain(&mut self) -> u8[] {
+        mut result := u8[0; 4096];
+        n := unsafe { vterm_output_read(self.v, result.cptr_mut(), 4096) };
+        result[..n].copy()
+    }
+
+    pub fn paint(&self, w: &mut ui_window::Window, show_cursor: bool) {
+        mut cursor: Position;
+        unsafe { vterm_state_get_cursorpos(self.state, &mut cursor); }
+        mut bytes := u8[]::with_capacity(24);
+        for r in self.rows {
+            y := 56 + 20 * r.i64();
+            mut skip := false;
+            for j in self.cols {
+                if skip { skip = false; continue; }
+                mut c: Cell;
+                // VTermPos is passed by value in one register (two little-endian int32s).
+                pos := r | (j << 32);
+                if unsafe { vterm_screen_get_cell(self.screen, pos, &mut c) } == 0 { continue; }
+                skip = c.width == 2;
+                x := 16 + 9 * j.i64();
+                width: i64 = if skip { 18 } else { 9 };
+                invert := (c.attrs & 32) != 0;
+                fg := color(self.screen, if invert { c.bg } else { c.fg });
+                bg := color(self.screen, if invert { c.fg } else { c.bg });
+                if bg != 0x101419 { w.fill(ui_geometry::Rect { x, y, w: width, h: 20 }, bg); }
+                if c.chars[0] != 0 && (c.attrs & 64) == 0 {
+                    bytes.clear();
+                    for cp in c.chars {
+                        if cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { break; }
+                        tui_term::push_utf8(&mut bytes, cp);
+                    }
+                    if bytes.len() > 0 { w.code(x, y+15, width, &bytes.text(), fg); }
+                    if (c.attrs & 6) != 0 { w.fill(ui_geometry::Rect { x, y: y+17, w: width, h: 1 }, fg); }
+                }
+                if show_cursor && r.i32() == cursor.row && j.i32() == cursor.col {
+                    w.fill(ui_geometry::Rect { x, y: y+18, w: width, h: 2 }, 0x76dfc2);
+                }
+            }
+        }
+    }
+}
