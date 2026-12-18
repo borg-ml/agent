@@ -297,6 +297,96 @@ export function redeemOutcome(result: unknown): { readonly ok: boolean; readonly
   return { ok, message };
 }
 
+export interface SignInView {
+  readonly laneId: string;
+  readonly label: string;
+  readonly account: string;
+  readonly status: string;
+  readonly url?: string;
+  readonly code?: string;
+  readonly needsCode: boolean;
+}
+
+export interface SignInOutcome {
+  readonly ok: boolean;
+  readonly message: string;
+}
+
+export interface SignInUpdate {
+  readonly view?: SignInView;
+  readonly outcome?: SignInOutcome;
+  readonly openedUrl?: string;
+}
+
+const SIGNIN_LANES = new Set(["claude", "openai", "google", "grok", "muse", "mistral-vibe"]);
+const OAUTH_LANES = new Set(["claude", "openai"]);
+
+export function nextProfileName(names: readonly string[]): string {
+  for (let n = 1; ; n++) {
+    const candidate = `Profile ${n}`;
+    if (!names.some((name) => name.toLowerCase() === candidate.toLowerCase())) return candidate;
+  }
+}
+
+export function signInAccountName(lane: AccountLane): string {
+  if (lane.custom || !OAUTH_LANES.has(lane.id)) return "";
+  if (!lane.accounts.some((a) => a.kind === "subscription")) return "";
+  return nextProfileName(lane.accounts.filter((a) => !a.env).map((a) => a.name));
+}
+
+export function signInLabel(lane: AccountLane): string {
+  if (OAUTH_LANES.has(lane.id)) return "Add subscription";
+  if (lane.accounts.some((a) => a.kind === "subscription")) return "Sign in again";
+  return "Sign in";
+}
+
+export function signInStartCall(lane: AccountLane): { readonly method: "login.start"; readonly params: { readonly lane: string; readonly account?: string } } | undefined {
+  if (lane.custom || !SIGNIN_LANES.has(lane.id)) return undefined;
+  const account = signInAccountName(lane);
+  return { method: "login.start", params: { lane: lane.id, ...(account ? { account } : {}) } };
+}
+
+export function signInStartView(lane: AccountLane): SignInView {
+  return {
+    laneId: lane.id,
+    label: lane.label,
+    account: signInAccountName(lane),
+    status: "Starting browser sign-in…",
+    needsCode: false,
+  };
+}
+
+export function parseSignInEvents(view: SignInView, result: unknown): SignInUpdate {
+  let next: SignInView = view;
+  if (!isObj(result)) return { view: next };
+  let openedUrl: string | undefined;
+  for (const raw of arr(result, "events")) {
+    if (!isObj(raw)) continue;
+    const type = str(raw, "type");
+    if (type === "succeeded") {
+      const account = str(raw, "account") || next.account;
+      return { outcome: { ok: true, message: `Signed in to ${next.label}${account ? ` as ${account}` : ""}.` } };
+    }
+    if (type === "failed") {
+      const why = str(raw, "error") || str(raw, "text");
+      return { outcome: { ok: false, message: why ? `Sign-in failed: ${why}` : "Sign-in failed." } };
+    }
+    if (type === "cancelled") return { outcome: { ok: true, message: "Sign-in cancelled." } };
+    const line = str(raw, "text");
+    const url = str(raw, "url");
+    const code = str(raw, "code");
+    if (line) next = { ...next, status: line };
+    if (url) {
+      if (url !== next.url && /^https?:\/\//.test(url)) openedUrl = url;
+      next = { ...next, url };
+    }
+    if (code) next = { ...next, code };
+    if (type === "need_code") next = { ...next, needsCode: true };
+  }
+  if (result.active === false) return { view: next, outcome: { ok: false, message: "The sign-in ended." } };
+  return { view: next, ...(openedUrl ? { openedUrl } : {}) };
+}
+
 /** Why selecting this login is refused, or undefined when it may be selected. */
 export function switchBlocker(lane: AccountLane, account: AccountRow): string | undefined {
   if (account.active) return "Already active for new turns.";

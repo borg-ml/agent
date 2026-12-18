@@ -118,6 +118,7 @@ declare module "react-native" {
     readonly onPress?: (() => void) | undefined;
   }
   export const Alert: { alert(title: string, message?: string, buttons?: readonly AlertButton[]): void };
+  export const Linking: { openURL(url: string): Promise<void> };
 
   export type AppStateStatus = "active" | "background" | "inactive" | "unknown" | "extension";
   export const AppState: {

@@ -167,10 +167,12 @@ their starting login, key and custom endpoint.
   switching-policy cycle through `accounts.strategy`, removes saved logins
   after a native confirmation through `accounts.remove` /
   `accounts.custom_key.remove`, previews/confirms usable banked-reset
-  redemption through `usage.redeem_reset`, and shows each banked reset's
+  redemption through `usage.redeem_reset`, shows each banked reset's
   remaining count, cleared windows, expiry and unavailable reason beneath its
-  login. The screen is available in the native Expo development build, not
-  Expo Go or a browser fallback.
+  login, and starts subscription sign-in through `login.start` /
+  `login.poll` / `login.cancel` with status, link, device code, open-link and
+  cancel controls. The screen is available in the native Expo development
+  build, not Expo Go or a browser fallback.
 - **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI
   `/login`, CLI/remote clients and native UIs share one credential store and
   selection. A host or workflow without a native account screen uses the TUI

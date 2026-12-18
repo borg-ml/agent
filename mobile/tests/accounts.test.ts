@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, bankedResetSummary, defaultLaneId, expiryLabel, nextStrategy, parseAccountsModel, redeemCall, redeemOutcome, removeCall, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
+import { accountState, accountSummary, bankedResetSummary, defaultLaneId, expiryLabel, nextProfileName, nextStrategy, parseAccountsModel, parseSignInEvents, redeemCall, redeemOutcome, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -103,6 +103,32 @@ describe("accounts model", () => {
     expect(bankedResetSummary(chatgpt.accounts[1]!.banked[0]!, 0)).toBe("Queued · queued");
     expect(redeemOutcome({ redeem: { ok: true, message: "Reset applied." } })).toEqual({ ok: true, message: "Reset applied." });
     expect(redeemOutcome({ redeem: { ok: false, outcome: "ineligible" } })).toEqual({ ok: false, message: "Banked reset was not redeemed: ineligible" });
+  });
+
+  test("plans subscription sign-in with Profile names and parses daemon login events", () => {
+    const m = parseAccountsModel(doc);
+    const claude = m.lanes[0]!;
+    expect(signInStartCall(claude)).toEqual({ method: "login.start", params: { lane: "claude", account: "Profile 1" } });
+    expect(signInLabel(claude)).toBe("Add subscription");
+    expect(nextProfileName(["default", "profile 1"])).toBe("Profile 2");
+    const openai = parseAccountsModel({ lanes: [{ lane: "openai", label: "ChatGPT", billing: "api_key", strategy: "manual", accounts: [{ kind: "api_key", name: "work", active: true }] }] }).lanes[0]!;
+    expect(signInAccountName(openai)).toBe("");
+    expect(signInStartCall(openai)).toEqual({ method: "login.start", params: { lane: "openai" } });
+    expect(signInLabel(openai)).toBe("Add subscription");
+    const opencode = m.lanes[1]!;
+    expect(signInStartCall(opencode)).toBeUndefined();
+
+    const initial = signInStartView(claude);
+    const opened = parseSignInEvents(initial, { events: [{ type: "url", text: "Open the link", url: "https://claude.ai/oauth", code: "ABCD-1234" }] });
+    expect(opened.openedUrl).toBe("https://claude.ai/oauth");
+    expect(opened.view).toMatchObject({ status: "Open the link", url: "https://claude.ai/oauth", code: "ABCD-1234", needsCode: false });
+    const need = parseSignInEvents(opened.view!, { events: [{ type: "need_code", text: "Paste code" }] });
+    expect(need.view?.needsCode).toBe(true);
+    expect(parseSignInEvents(need.view!, { active: true, events: [] }).openedUrl).toBeUndefined();
+    expect(parseSignInEvents(need.view!, { events: [{ type: "succeeded", account: "Profile 1" }] }).outcome).toEqual({ ok: true, message: "Signed in to Claude as Profile 1." });
+    expect(parseSignInEvents(need.view!, { events: [{ type: "failed", error: "expired" }] }).outcome).toEqual({ ok: false, message: "Sign-in failed: expired" });
+    expect(parseSignInEvents(need.view!, { active: false, events: [] }).outcome).toEqual({ ok: false, message: "The sign-in ended." });
+    expect(parseSignInEvents(need.view!, { events: [{ type: "cancelled" }] }).outcome).toEqual({ ok: true, message: "Sign-in cancelled." });
   });
 
   test("blocks saved keys pinched by an environment login but allows selecting the environment login", () => {

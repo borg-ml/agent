@@ -589,7 +589,7 @@ pub fn signin_account(lane: &Lane) -> string {
     if lane.custom || !lane_oauth_id(&lane.id) { return "".to_string(); }
     mut saved_subs: u64 = 0;
     for a in &lane.accounts {
-        if (a.kind == "subscription") && !a.env { saved_subs += 1; }
+        if a.kind == "subscription" { saved_subs += 1; }
     }
     if saved_subs == 0 { return "".to_string(); }
     next_profile_name(lane)

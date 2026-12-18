@@ -2,7 +2,7 @@
 // refuses blocked saved keys with the reason, and switches new turns through borg.control.
 import { router } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Linking, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Badge, Button, Card, SectionTitle } from "../src/components/ui.tsx";
 import { useBorg } from "../src/context/BorgProvider.tsx";
 import {
@@ -12,9 +12,13 @@ import {
   defaultLaneId,
   nextStrategy,
   parseAccountsModel,
+  parseSignInEvents,
   redeemCall,
   redeemOutcome,
   removeCall,
+  signInLabel,
+  signInStartCall,
+  signInStartView,
   strategyCall,
   usableReset,
   strategyLabel,
@@ -23,6 +27,7 @@ import {
   type AccountLane,
   type AccountRow,
   type AccountsModel,
+  type SignInView,
 } from "../src/models/accounts.ts";
 import { radius, space, toneColor, usePalette, type Palette } from "../src/theme.ts";
 
@@ -85,7 +90,25 @@ export default function Accounts() {
   const [pulling, setPulling] = useState(false);
   const [notice, setNotice] = useState<string>();
   const [error, setError] = useState<string>();
+  const [signin, setSignin] = useState<SignInView>();
   const requestSeq = useRef(0);
+  const signinSeq = useRef(0);
+  const signinActive = useRef(false);
+  const clientRef = useRef(client);
+  useEffect(() => {
+    clientRef.current = client;
+  }, [client]);
+  useEffect(() => {
+    signinActive.current = !!signin;
+  }, [signin]);
+  useEffect(() => {
+    return () => {
+      signinSeq.current++;
+      if (signinActive.current && clientRef.current) {
+        void clientRef.current.callControl("login.cancel", {}).then(() => undefined).catch(() => undefined);
+      }
+    };
+  }, [client, status]);
 
   const load = useCallback(
     async (mode: "list" | "refresh") => {
@@ -125,6 +148,7 @@ export default function Accounts() {
     setModel(EMPTY);
     setNotice(undefined);
     setError(undefined);
+    setSignin(undefined);
     setSelected("");
     if (client && status === "ready") void load("list");
   }, [client, status, load]);
@@ -288,6 +312,91 @@ export default function Accounts() {
     [client, busy],
   );
 
+  const startSignIn = useCallback(
+    (lane: AccountLane) => {
+      const activeClient = client;
+      if (!activeClient || busy) return;
+      const call = signInStartCall(lane);
+      if (!call) return;
+      const mine = ++signinSeq.current;
+      setBusy(true);
+      setError(undefined);
+      setNotice(`Starting ${lane.label} sign-in…`);
+      void (async () => {
+        try {
+          let reply = await activeClient.callControl(call.method, call.params);
+          if (mine !== signinSeq.current) return;
+          if (!reply.ok) throw new Error(reply.error || "The host refused the sign-in");
+          let view = signInStartView(lane);
+          let update = parseSignInEvents(view, reply.result);
+          if (update.openedUrl) void Linking.openURL(update.openedUrl).catch(() => undefined);
+          if (update.outcome) {
+            setBusy(false);
+            if (update.outcome.ok) {
+              setNotice(update.outcome.message);
+              void load("refresh");
+            } else {
+              setNotice(undefined);
+              setError(update.outcome.message);
+            }
+            return;
+          }
+          view = update.view ?? view;
+          setSignin(view);
+          while (mine === signinSeq.current) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 400));
+            if (mine !== signinSeq.current) return;
+            reply = await activeClient.callControl("login.poll", {});
+            if (mine !== signinSeq.current) return;
+            if (!reply.ok) throw new Error(reply.error || "The host refused the sign-in poll");
+            update = parseSignInEvents(view, reply.result);
+            if (update.openedUrl) void Linking.openURL(update.openedUrl).catch(() => undefined);
+            if (update.outcome) {
+              setSignin(undefined);
+              setBusy(false);
+              if (update.outcome.ok) {
+                setError(undefined);
+                setNotice(update.outcome.message);
+                void load("refresh");
+              } else {
+                setNotice(undefined);
+                setError(update.outcome.message);
+              }
+              return;
+            }
+            view = update.view ?? view;
+            setSignin(view);
+          }
+        } catch (e) {
+          if (mine === signinSeq.current) {
+            setSignin(undefined);
+            setNotice(undefined);
+            setError(e instanceof Error ? e.message : String(e));
+            setBusy(false);
+          }
+        }
+      })();
+    },
+    [client, busy, load],
+  );
+
+  const cancelSignIn = useCallback(() => {
+    const activeClient = client;
+    signinSeq.current++;
+    setSignin(undefined);
+    setError(undefined);
+    setNotice("Sign-in cancelled.");
+    setBusy(false);
+    if (activeClient) {
+      void activeClient.callControl("login.cancel", {}).then(() => undefined).catch(() => undefined);
+    }
+  }, [client]);
+
+  const openSignIn = useCallback((url: string | undefined) => {
+    if (!url) return;
+    void Linking.openURL(url).catch(() => setError("Could not open the sign-in link."));
+  }, []);
+
   if (status === "unavailable") {
     return (
       <View style={[s.center, { backgroundColor: p.bg }]}>
@@ -322,6 +431,21 @@ export default function Accounts() {
         </Text>
       ) : null}
       {notice ? <Text style={[s.message, { color: p.accent }]}>{notice}</Text> : null}
+      {signin ? (
+        <Card>
+          <Text accessibilityRole="header" style={[s.usage, { color: p.text, fontWeight: "700" }]}>
+            Sign in to {signin.label}
+          </Text>
+          <Text style={[s.usage, { color: p.textDim }]}>{signin.status}</Text>
+          {signin.url ? <Text selectable style={[s.sub, { color: p.text }]}>{signin.url}</Text> : null}
+          {signin.code ? <Text selectable style={[s.usage, { color: p.text, fontWeight: "700" }]}>Code {signin.code}</Text> : null}
+          {signin.needsCode ? <Text style={[s.hint, { color: p.warn }]}>Paste-code sign-in needs the terminal /login.</Text> : null}
+          <View style={s.actions}>
+            {signin.url ? <Button compact label="Open link" onPress={() => openSignIn(signin.url)} /> : null}
+            <Button compact tone="plain" label="Cancel sign-in" disabled={!client} onPress={cancelSignIn} />
+          </View>
+        </Card>
+      ) : null}
 
       {model.lanes.length === 0 ? (
         <Text style={[s.empty, { color: p.textDim }]}>{busy ? "Loading accounts…" : "No provider logins reported."}</Text>
@@ -350,15 +474,26 @@ export default function Accounts() {
               <Text style={[s.laneMeta, { color: p.textDim }]}>
                 {[billingLabel(lane.billing), strategyLabel(lane.strategy), `${lane.accounts.length} login${lane.accounts.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}
               </Text>
-              {strategyCall(lane) ? (
+              {strategyCall(lane) || (signInStartCall(lane) && !signin) ? (
                 <View style={s.actions}>
-                  <Button
-                    compact
-                    tone="plain"
-                    label={busy ? "Working…" : `Switch to ${strategyLabel(nextStrategy(lane.strategy) ?? "")}`}
-                    disabled={!client || busy}
-                    onPress={() => void changeStrategy(lane)}
-                  />
+                  {strategyCall(lane) ? (
+                    <Button
+                      compact
+                      tone="plain"
+                      label={busy ? "Working…" : `Switch to ${strategyLabel(nextStrategy(lane.strategy) ?? "")}`}
+                      disabled={!client || busy}
+                      onPress={() => void changeStrategy(lane)}
+                    />
+                  ) : null}
+                  {signInStartCall(lane) && !signin ? (
+                    <Button
+                      compact
+                      tone="plain"
+                      label={signInLabel(lane)}
+                      disabled={!client || busy || !!signin}
+                      onPress={() => startSignIn(lane)}
+                    />
+                  ) : null}
                 </View>
               ) : null}
               {lane.accounts.length === 0 ? (
