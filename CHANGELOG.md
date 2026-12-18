@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- `borg.show_html(html, snapshot=True)` (Bun: `{snapshot: true}`) publishes a static PNG alongside HTML source for mobile and other clients. Requires the optional isolated renderer. Private previews and source-only publication are unchanged.
+
 - Native drafts, code cells and search now position the caret and IME candidate window at the selected part of marked text, not always at its end.
 
 - Mixed Arabic, Hebrew and Latin drafts in the native message composer now share the reader’s layout, including visual drag selection and caret placement. Copy and deletion keep source order.

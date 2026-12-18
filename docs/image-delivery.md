@@ -27,6 +27,15 @@ separately. This samples once about 400 ms after load. It does not publish an
 artifact. Use `borg.show_html(html)` separately for a durable user-facing copy.
 Both accept up to 48 KiB. Keep inline scripts and styles self-contained.
 
+For clients without an HTML viewer, request a **public snapshot**:
+`borg.show_html(html, snapshot=True)` in Python or
+`await borg.show_html(html, {snapshot: true})` in Bun. This renders the
+supplied document once with the isolated helper and publishes source plus a
+separate PNG in the session. It returns the image `blob_id`, not console
+output or a model attachment. It never promotes an earlier private preview.
+If rendering fails, retry without the option to publish just the source.
+Opening the interactive view remains a separate user action.
+
 On a Linux system with merged `/usr`, WebKitGTK 4.1 ≥ 2.42 development files,
 `pkg-config`, `cc`, Bubblewrap with nested user namespaces and `--perms`,
 `xvfb-run`, Xvfb and `xauth`, build both helper files together:

@@ -253,18 +253,26 @@ struct PendingHostExec {
     killing: bool,
     pub kill_at_ms: u64,
     html: u8[],
+    publish: bool = false,
     written: u64
 }
 
 // The optional trusted helper writes PNG to stdout, JSON metadata to stderr.
 // Neither stream is terminal output. Return only metadata to the worker.
-fn preview_result(pe: &PendingHostExec, out: &mut EvalOutcome) -> HostReply {
+fn preview_result(pe: PendingHostExec, run: &mut EvalRun) -> HostReply {
     if pe.timed_out { return HostReply::Err("HTML preview timed out".to_string()); }
     if pe.exit_code != 0 || pe.signal != 0 || pe.stdout_dropped != 0 || pe.stderr.len() > 65536 ||
         pe.written != pe.html.len() || !pe.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
         return HostReply::Err("Cannot render isolated HTML preview; check borg-html dependencies".to_string());
     }
     meta := json::parse(&pe.stderr) ?? return HostReply::Err("Invalid preview metadata".to_string());
+    if pe.publish {
+        if run.cancel_sent || tool_builtins::now_ms() >= run.deadline_ms { return HostReply::Err("Snapshot cancelled".to_string()); }
+        run.snapshot = Some(Snapshot { id: pe.call_id, html: pe.html, png: pe.stdout });
+        run.published += 1;
+        return HostReply::Defer;
+    }
+    out := &mut run.outcome;
     if out.images.len() >= MAX_CELL_IMAGES { return HostReply::Err("Image limit reached".to_string()); }
     out.images.push(json::Value::Object(json::Member[
         member("media_type", json::Value::Str("image/png".to_string())),
@@ -273,7 +281,12 @@ fn preview_result(pe: &PendingHostExec, out: &mut EvalOutcome) -> HostReply {
     HostReply::Ok(meta)
 }
 
+pub struct Snapshot { pub id: string, pub html: u8[], pub png: u8[] }
+
 pub struct EvalRun {
+    pub publisher: bool = false,
+    pub snapshot: Snapshot? = None,
+    published: u64 = 0,
     pub id: string,
     pub started_ms: u64,
     limit_ms: u64,
@@ -836,6 +849,10 @@ impl CodeWorker {
         self.send(&json::Value::Object(ms));
     }
 
+    pub fn answer_snapshot(&mut self, id: string, reply: HostReply) {
+        self.send_host_reply(id, reply, b"snapshot_html");
+    }
+
     fn step_pending_exec(&mut self, run: &mut EvalRun) {
         if run.pending_exec.len() == 0 {
             return;
@@ -904,8 +921,9 @@ impl CodeWorker {
         }
         if preview {
             if pe.proc.stdin_fd >= 0 { tool_builtins::close_fd(pe.proc.stdin_fd); }
-            reply := preview_result(&pe, &mut run.outcome);
-            self.send_host_reply(pe.call_id, reply, b"preview_html");
+            id := pe.call_id.text();
+            reply := preview_result(pe, run);
+            if run.snapshot.is_none() { self.send_host_reply(id, reply, b"preview_html"); }
             return;
         }
         po := tool_builtins::ProcOutput {
@@ -1098,14 +1116,17 @@ impl CodeWorker {
         op := field_str(m, b"operation");
         empty := json::Value::Object(json::Member[]);
         args := m.get("arguments") ?? &empty;
-        if op == "preview_html" {
+        if op == "preview_html" || op == "snapshot_html" {
+            publish := op == "snapshot_html";
             run.outcome.host_calls += 1;
             id := field_str(m, b"id");
             html := field_str(args, b"html");
             exe := borg_paths::sibling(b"borg-html");
-            if !borg_artifact::valid(html.bytes()) {
+            if publish && !run.publisher {
+                self.send_host_reply(id, HostReply::Err("Snapshot publication requires a session".to_string()), op.bytes());
+            } else if !borg_artifact::valid(html.bytes()) {
                 self.send_host_reply(id, HostReply::Err("Expected nonblank HTML up to 48 KiB".to_string()), op.bytes());
-            } else if run.pending_exec.len() > 0 || run.outcome.images.len() >= MAX_CELL_IMAGES {
+            } else if run.pending_exec.len() > 0 || run.snapshot.is_some() || (if publish { run.published } else { run.outcome.images.len() }) >= MAX_CELL_IMAGES {
                 self.send_host_reply(id, HostReply::Err("Preview slot busy or image limit reached".to_string()), op.bytes());
             } else if !fs::path(&exe).is_absolute() || !fs::exists(&exe) {
                 self.send_host_reply(id, HostReply::Err("Install the optional borg-html helper beside borgd".to_string()), op.bytes());
@@ -1119,7 +1140,7 @@ impl CodeWorker {
                             cap: 4194304, stdout: u8[], stderr: u8[], stdout_dropped: 0, stderr_dropped: 0,
                             out_open: true, err_open: true, exited: false, exited_at: 0, exit_code: -1,
                             signal: 0, timed_out: false, killing: false, kill_at_ms: 0,
-                            html: html.bytes().copy(), written: 0
+                            html: html.bytes().copy(), publish, written: 0
                         });
                     },
                     e: tool_builtins::ToolError => { self.send_host_reply(id, HostReply::Err(e.show()), op.bytes()); }
@@ -1478,7 +1499,7 @@ impl CodeWorker {
 
 // ---- runtime_exec: the model-facing Code Mode tool ----------------------------------------------
 
-const RUNTIME_EXEC_DESCRIPTION: string = "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker, as do 30 idle minutes: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths, show=None, caption=None)` (inspect PNG/JPEG/WebP/GIF pixels; auto-shows to the human on top-level sessions, pass `show=False` to inspect privately; subagents default to `show=False`), `borg.show_image(*paths, caption=None)` (show in transcript and inspect pixels), `borg.show_code(code, runtime)` (publish editable Python or Bun source), `borg.preview_html(html)` (optional isolated model-only screenshot, height and console), `borg.show_html(html)` (publish self-contained HTML for explicit opening), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (code blocked in a nested `wait_agent`, `await_watchers` or `blocking=True` call stays foreground automatically, and `await_watchers` on a finished call waits for the background jobs it left running); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).";
+const RUNTIME_EXEC_DESCRIPTION: string = "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker, as do 30 idle minutes: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths, show=None, caption=None)` (inspect PNG/JPEG/WebP/GIF pixels; auto-shows to the human on top-level sessions, pass `show=False` to inspect privately; subagents default to `show=False`), `borg.show_image(*paths, caption=None)` (show in transcript and inspect pixels), `borg.show_code(code, runtime)` (publish editable Python or Bun source), `borg.preview_html(html)` (optional isolated model-only screenshot, height and console), `borg.show_html(html)` (publish source for explicit opening; opt into a public PNG with snapshot=True in Python or {snapshot:true} in Bun), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (code blocked in a nested `wait_agent`, `await_watchers` or `blocking=True` call stays foreground automatically, and `await_watchers` on a finished call waits for the background jobs it left running); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).";
 const SAY_FIELD: string = "Text for the user, shown to them verbatim as a message before this call runs. Put progress updates, replies, answers, questions and values here or in `send_user_message`, not in text before the call, which may reach them only as a summary. Supports markdown.";
 
 // The `runtime_exec` tool.

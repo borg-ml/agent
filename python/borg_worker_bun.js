@@ -172,7 +172,7 @@ const borg = {
   },
   show_code: (code, runtime = "javascript") => borg.tool("show_code", {code, runtime}),
   preview_html: (html) => hostCall("preview_html", {html}),
-  show_html: (html) => borg.tool("show_html", {html}),
+  show_html: (html, {snapshot = false} = {}) => snapshot === true ? hostCall("snapshot_html", {html}) : borg.tool("show_html", {html}),
   show_image: (paths, options = {}) => {
     if (paths && typeof paths === "object" && !Array.isArray(paths)) return borg.tool("show_image", paths);
     return borg.tool("show_image", {...options, paths: flatPaths([paths])});

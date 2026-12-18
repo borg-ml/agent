@@ -12287,7 +12287,32 @@ impl Daemon {
             }
             me.code_tool(si, jget_str(hargs, b"name").bytes(), inner)
         };
-        w.poll_eval(run, ctx, &mut bridge)
+        run.publisher = true;
+        done := w.poll_eval(run, ctx, &mut bridge);
+        if let Some(snapshot) = run.snapshot.replace(None) {
+            reply := me.publish_snapshot(si, &snapshot.html, &snapshot.png);
+            w.answer_snapshot(snapshot.id, reply);
+        }
+        done
+    }
+
+    fn publish_snapshot(&mut self, si: u64, html: &[u8], png: &[u8]) -> tool_codemode::HostReply {
+        caption := "HTML snapshot".text();
+        info := match tool_builtins::inspect_image_bytes(caption.text(), png, 1024, 4194304) {
+            image: tool_builtins::ImageInfo => image,
+            e: tool_builtins::ToolError => { return tool_codemode::HostReply::Err(e.show()); }
+        };
+        // Apply the same session policy as a source-only publication first.
+        args := jobj(json::Member[jm("html", jstr(html))]);
+        match self.code_tool(si, b"show_html", &args) {
+            .Ok(_) => {
+                turn := self.sessions[si].turn.id;
+                blob := self.emit_transcript_image(si, turn, &info, &caption);
+                tool_codemode::HostReply::Ok(jobj(json::Member[jm("blob_id", jstr(blob.bytes()))]))
+            },
+            .Err(e) => tool_codemode::HostReply::Err(e),
+            _ => tool_codemode::HostReply::Err("Cannot publish HTML in this session".text())
+        }
     }
 
     fn step_running_python(&mut self, si: u64) {

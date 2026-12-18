@@ -133,8 +133,10 @@ class _Calls:
         """Inspect an isolated screenshot and return document height and untrusted console messages. Does not publish."""
         return self.call("preview_html", {"html": html})
 
-    def show_html(self, html):
-        """Publish a self-contained HTML document, not a model preview."""
+    def show_html(self, html, *, snapshot=False):
+        """Publish HTML source. Opt into a separate rendered PNG with snapshot=True."""
+        if snapshot is True:
+            return self.call("snapshot_html", {"html": html})
         return self.tool("show_html", {"html": html})
 
     def show_image(self, *paths, caption=None, **kwargs):
