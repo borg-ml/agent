@@ -389,7 +389,10 @@ impl Browser {
     }
 
     fn start_signin(&mut self, r: &ui_accounts::SignInStart) {
-        if !self.begin_account_switch() { return; }
+        if !self.begin_account_switch() {
+            if self.accounts.signin_draft_active() { self.accounts.signin_draft_blocked("Wait for the current login change to finish."); }
+            return;
+        }
         mut fields := json::Member[
             json::Member { key: "lane".to_string(), value: json::Value::Str(r.lane.to_string()) }
         ];

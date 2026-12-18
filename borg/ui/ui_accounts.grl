@@ -83,6 +83,15 @@ pub struct AddKey {
     pub error: string = ""
 }
 
+pub struct SignInDraft {
+    pub lane: string,
+    pub label: string,
+    pub default_name: string,
+    pub name: u8[],
+    pub starting: bool = false,
+    pub error: string = ""
+}
+
 pub struct BankedReset {
     pub label: string,
     pub program: string,
@@ -154,6 +163,7 @@ pub struct Accounts {
     pending_remove: string = "",
     pending_reset: string = "",
     pub signin: SignIn = SignIn{ .. },
+    signin_draft: SignInDraft? = None,
     add: AddKey? = None
 }
 
@@ -679,6 +689,34 @@ pub fn signin_account(lane: &Lane) -> string {
     next_profile_name(lane)
 }
 
+fn signin_names_lane(lane: &Lane) -> bool {
+    !lane.custom && lane_oauth_id(&lane.id)
+}
+
+// Mirrors the daemon's login-name rule so an invalid name is explained before login.start.
+fn valid_signin_name(name: &[u8]) -> bool {
+    if (name.len() == 0) || (name.len() > 40) || (name == "strategy") {
+        return false;
+    }
+    first := name[0];
+    alnum := ((first >= b'0') && (first <= b'9')) || ((first >= b'A') && (first <= b'Z')) || ((first >= b'a') && (first <= b'z'));
+    if !alnum { return false; }
+    last := name[name.len() - 1];
+    if (last == b' ') || (last == b'.') { return false; }
+    mut prev: u8 = 0;
+    for b in name {
+        if (b < b' ') || (b > b'~') { return false; }
+        if (b == b'/') || (b == b'\\') || (b == b':') || (b == b'*') || (b == b'?') || (b == b'"') || (b == b'<') || (b == b'>') || (b == b'|') {
+            return false;
+        }
+        if (b == b' ') && (prev == b' ') { return false; }
+        prev = b;
+    }
+    true
+}
+
+const SIGNIN_NAME_ERROR: string = "Login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators, :*?\"<>| and the reserved name strategy are not allowed.";
+
 pub fn new() -> Accounts {
     Accounts { lanes: Lane[], .. }
 }
@@ -706,6 +744,7 @@ impl Accounts {
             if account.len() > 0 { msg.append(f" as {account}"); }
             msg.append(".");
             self.signin = SignIn { .. };
+            self.signin_draft = None;
             self.notice = msg;
             self.error = "".to_string();
             self.reading = false;
@@ -717,6 +756,7 @@ impl Accounts {
             mut msg := "Sign-in failed".to_string();
             if why.len() > 0 { msg.append(f": {why}"); }
             self.signin = SignIn { .. };
+            self.draft_failed(&msg);
             self.error = msg;
             self.notice = "".to_string();
             self.reading = false;
@@ -724,6 +764,7 @@ impl Accounts {
         }
         if kind == "cancelled" {
             self.signin = SignIn { .. };
+            self.signin_draft = None;
             self.notice = "Sign-in cancelled.".to_string();
             self.error = "".to_string();
             self.reading = false;
@@ -746,9 +787,11 @@ impl Accounts {
         self.signin = SignIn { .. };
         self.reading = false;
         if ok {
+            self.signin_draft = None;
             self.notice = message.to_string();
             self.error = "".to_string();
         } else {
+            self.draft_failed(message);
             self.error = message.to_string();
             self.notice = "".to_string();
         }
@@ -756,7 +799,89 @@ impl Accounts {
 
     pub fn signin_active(&self) -> bool { self.signin.active }
 
+    pub fn signin_draft_active(&self) -> bool { self.signin_draft.is_some() }
+
     pub fn add_active(&self) -> bool { self.add.is_some() }
+
+    fn draft_failed(&mut self, message: &str) {
+        if let Some(d) = &mut self.signin_draft {
+            d.starting = false;
+            d.error = message.to_string();
+        }
+    }
+
+    pub fn signin_draft_blocked(&mut self, message: &str) {
+        self.draft_failed(message);
+        self.error = "".to_string();
+    }
+
+    pub fn signin_draft_type(&mut self, bytes: &[u8]) {
+        if let Some(d) = &mut self.signin_draft {
+            if d.starting { return; }
+            field_append(&mut d.name, bytes, false);
+            d.error = "".to_string();
+            self.error = "".to_string();
+        }
+    }
+
+    fn submit_signin_draft(&mut self) -> Request {
+        if self.signin.active || self.signin_draft.is_none() { return .None; }
+        mut req := SignInStart { lane: "", label: "", account: "" };
+        if let Some(d) = &mut self.signin_draft {
+            if d.starting { return .None; }
+            name := d.name.text().trim().to_string();
+            if (name.len() != 0) && !valid_signin_name(name.bytes()) {
+                d.error = SIGNIN_NAME_ERROR.to_string();
+                return .None;
+            }
+            account := if name.len() != 0 { name } else { d.default_name.to_string() };
+            d.starting = true;
+            d.error = "".to_string();
+            req = SignInStart { lane: d.lane.to_string(), label: d.label.to_string(), account };
+        }
+        self.error = "".to_string();
+        self.notice = "".to_string();
+        .SignIn(req)
+    }
+
+    fn key_signin_draft(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
+        if self.signin_draft.is_none() { return .None; }
+        mut starting := false;
+        if let Some(d) = &self.signin_draft { starting = d.starting; }
+        if starting || repeat != 0 { return .None; }
+        ctrl := (mods & 0xc0) != 0;
+        if (code == 41) && !ctrl {
+            self.signin_draft = None;
+            self.error = "".to_string();
+            return .None;
+        }
+        if (code == 40) && !ctrl { return self.submit_signin_draft(); }
+        if ctrl {
+            if code == 25 {
+                clip := ui_window::copied();
+                if let Some(d) = &mut self.signin_draft {
+                    field_append(&mut d.name, &clip, false);
+                    d.error = "".to_string();
+                }
+                self.error = "".to_string();
+            } else if code == 24 {
+                if let Some(d) = &mut self.signin_draft {
+                    d.name = u8[];
+                    d.error = "".to_string();
+                }
+                self.error = "".to_string();
+            }
+            return .None;
+        }
+        if (code == 42) || (code == 76) {
+            if let Some(d) = &mut self.signin_draft {
+                field_backspace(&mut d.name);
+                d.error = "".to_string();
+            }
+            self.error = "".to_string();
+        }
+        .None
+    }
 
     pub fn signin_accepts_code(&self) -> bool { self.signin.active && self.signin.accepts_code }
 
@@ -794,6 +919,8 @@ impl Accounts {
         data := ui_window::input(e);
         if self.signin.active {
             self.signin_type(&data.bytes);
+        } else if self.signin_draft.is_some() {
+            self.signin_draft_type(&data.bytes);
         } else {
             self.add_type(&data.bytes);
         }
@@ -892,6 +1019,7 @@ impl Accounts {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.signin_draft = None;
         self.add = None;
         self.lane_id = provider_lane(provider);
         if self.lane_id.len() == 0 {
@@ -910,6 +1038,7 @@ impl Accounts {
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
         self.signin = SignIn { .. };
+        self.signin_draft = None;
         self.add = None;
         self.notice = "".to_string();
         self.error = "".to_string();
@@ -1004,6 +1133,9 @@ impl Accounts {
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
         self.signin = SignIn { .. };
+        if self.signin_draft.is_some() {
+            self.draft_failed(message);
+        }
         if let Some(add) = &mut self.add {
             add.saving = false;
             add.error = message.to_string();
@@ -1175,6 +1307,7 @@ impl Accounts {
             }
             return .None;
         }
+        if self.signin_draft.is_some() { return self.key_signin_draft(code, mods, repeat); }
         if (code != 76) || ((mods & 0xfc3) != 0) { self.pending_remove = "".to_string(); }
         if (code != 24) || ((mods & 0xfc3) != 0) || (repeat != 0) { self.pending_reset = "".to_string(); }
         if (code == 43) && (mods & 0xfc0) == 0 {
@@ -1312,6 +1445,19 @@ impl Accounts {
                 self.notice = "".to_string();
                 return .None;
             }
+            if signin_names_lane(lane) {
+                self.signin_draft = Some(SignInDraft {
+                    lane: lane.id.to_string(),
+                    label: lane.label.to_string(),
+                    default_name: signin_account(lane),
+                    name: u8[],
+                    starting: false,
+                    error: "".to_string()
+                });
+                self.error = "".to_string();
+                self.notice = "".to_string();
+                return .None;
+            }
             account := signin_account(lane);
             self.error = "".to_string();
             self.notice = "".to_string();
@@ -1394,6 +1540,11 @@ impl Accounts {
             }
             return .Default;
         }
+        if self.signin_draft.is_some() {
+            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
+            if ui_geometry::contains(rect(32, 210, width - 64, 30), x, y) { return .Text; }
+            return .Default;
+        }
         if self.add.is_some() {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             if ui_geometry::contains(rect(32, 202, width - 64, 30), x, y) || ui_geometry::contains(rect(32, 246, width - 64, 30), x, y) {
@@ -1410,6 +1561,10 @@ impl Accounts {
     pub fn click(&mut self, x: i64, y: i64, width: i64, height: i64) -> Request {
         if self.signin.active {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .SignInCancel; }
+            return .None;
+        }
+        if self.signin_draft.is_some() {
+            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
             return .None;
         }
         if self.add.is_some() {
@@ -1531,6 +1686,43 @@ impl Accounts {
             } else {
                 "O   Open link    C   Copy link    Esc   Cancel sign-in".to_string()
             };
+            w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
+            if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+            return;
+        }
+
+        if let Some(d) = &self.signin_draft {
+            w.fill(rect(24, 156, width - 48, height - 232), 0x161d24);
+            title := f"Sign in to {d.label} with browser";
+            w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
+            if w.accessible { w.describe(.Heading, &title, "", true, 40, 166, width - 80, 30); }
+            desc := "Optional name for this login. Leave blank to use the automatic name. Borg keeps working while the browser sign-in waits.";
+            w.label(40, 202, width - 80, &desc, MUTED, 12.5, 400.0);
+            name_y: i64 = 242;
+            if !d.starting { w.fill(rect(32, name_y - 16, width - 64, 30), 0x22303a); }
+            w.label(40, name_y, 90, "Login name", MUTED, 13.0, 500.0);
+            mut name_text := d.name.text().to_string();
+            if name_text.len() == 0 {
+                name_text = if d.default_name.len() > 0 { f"({d.default_name})" } else { "(auto)".to_string() };
+            }
+            name_color := if d.name.len() == 0 { MUTED } else { TEXT };
+            w.label(150, name_y, width - 200, &name_text, name_color, 15.0, 450.0);
+            if !d.starting && d.error.len() == 0 {
+                cw := w.label_width(&name_text, 15.0, 450.0) ?? 0;
+                if 150 + cw + 2 < width - 40 { w.fill(rect(150 + cw + 2, name_y - 16, 2, 22), ACCENT); }
+            }
+            if w.accessible {
+                val := d.name.text().to_string();
+                w.describe(.Editor, "Sign-in login name", &val, !d.starting, 32, name_y - 16, width - 64, 30);
+            }
+            if d.error.len() > 0 {
+                w.label(40, 292, width - 80, &d.error, WARN, 13.0, 500.0);
+                if w.accessible { w.describe(.Status, "Sign-in name error", &d.error, true, 40, 274, width - 80, 26); }
+            } else if d.starting {
+                w.label(40, 292, width - 80, "Opening browser sign-in…", ACCENT, 13.5, 500.0);
+                if w.accessible { w.describe(.Status, "Sign-in status", "Opening browser sign-in…", false, 40, 274, width - 80, 26); }
+            }
+            hint := if d.starting { "Opening browser sign-in…" } else { "Type optional login name    Enter  start sign-in    Esc  cancel" };
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
             return;

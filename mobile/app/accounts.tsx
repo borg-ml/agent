@@ -20,9 +20,12 @@ import {
   redeemCall,
   redeemOutcome,
   removeCall,
+  loginNameProblem,
+  signInAccountName,
   signInLabel,
   signInStartCall,
   signInStartView,
+  signInSupportsName,
   strategyCall,
   usableReset,
   strategyLabel,
@@ -96,6 +99,7 @@ export default function Accounts() {
   const [notice, setNotice] = useState<string>();
   const [error, setError] = useState<string>();
   const [signin, setSignin] = useState<SignInView>();
+  const [signinName, setSigninName] = useState("");
   const [signinCode, setSigninCode] = useState("");
   const pendingSignInCode = useRef<string | undefined>(undefined);
   const [addLane, setAddLane] = useState<AccountLane>();
@@ -112,6 +116,9 @@ export default function Accounts() {
   useEffect(() => {
     signinActive.current = !!signin;
   }, [signin]);
+  useEffect(() => {
+    setSigninName("");
+  }, [selected]);
   useEffect(() => {
     return () => {
       signinSeq.current++;
@@ -342,7 +349,13 @@ export default function Accounts() {
     (lane: AccountLane) => {
       const activeClient = client;
       if (!activeClient || busy) return;
-      const call = signInStartCall(lane);
+      const typedName = signInSupportsName(lane) ? signinName.trim() : "";
+      const nameProblem = loginNameProblem(typedName);
+      if (nameProblem) {
+        setError(nameProblem);
+        return;
+      }
+      const call = signInStartCall(lane, typedName);
       if (!call) return;
       const mine = ++signinSeq.current;
       requestSeq.current++;
@@ -356,13 +369,14 @@ export default function Accounts() {
           let reply = await activeClient.callControl(call.method, call.params);
           if (mine !== signinSeq.current) return;
           if (!reply.ok) throw new Error(reply.error || "The host refused the sign-in");
-          let view = signInStartView(lane);
+          let view = signInStartView(lane, typedName);
           let update = parseSignInEvents(view, reply.result);
           if (update.openedUrl) void Linking.openURL(update.openedUrl).catch(() => undefined);
           if (update.outcome) {
             setBusy(false);
             if (update.outcome.ok) {
               setNotice(update.outcome.message);
+              setSigninName("");
               void load("refresh", true);
             } else {
               setNotice(undefined);
@@ -388,6 +402,7 @@ export default function Accounts() {
               if (update.outcome.ok) {
                 setError(undefined);
                 setNotice(update.outcome.message);
+                setSigninName("");
                 void load("refresh", true);
               } else {
                 setNotice(undefined);
@@ -410,7 +425,7 @@ export default function Accounts() {
         }
       })();
     },
-    [client, busy, load],
+    [client, busy, load, signinName],
   );
 
   const cancelSignIn = useCallback(() => {
@@ -419,6 +434,7 @@ export default function Accounts() {
     pendingSignInCode.current = undefined;
     setSigninCode("");
     setSignin(undefined);
+    setSigninName("");
     setError(undefined);
     setNotice("Sign-in cancelled.");
     setBusy(false);
@@ -587,6 +603,24 @@ export default function Accounts() {
               <Text style={[s.laneMeta, { color: p.textDim }]}>
                 {[billingLabel(lane.billing), strategyLabel(lane.strategy), `${lane.accounts.length} login${lane.accounts.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}
               </Text>
+              {signInStartCall(lane) && !signin && signInSupportsName(lane) ? (
+                <>
+                  <Text style={[s.note, { color: p.textDim }]}>Login name (optional)</Text>
+                  <TextInput
+                    accessibilityLabel="Login name"
+                    style={[s.input, { borderColor: loginNameProblem(signinName) ? p.error : p.border, backgroundColor: p.surfaceAlt, color: p.text }]}
+                    value={signinName}
+                    onChangeText={(text) => { setSigninName(text); setError(undefined); }}
+                    placeholder={`Auto-name: ${signInAccountName(lane) || "Profile 1"}`}
+                    placeholderTextColor={p.textFaint}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                  {loginNameProblem(signinName) ? (
+                    <Text accessibilityRole="alert" style={[s.note, { color: p.error }]}>{loginNameProblem(signinName)}</Text>
+                  ) : null}
+                </>
+              ) : null}
               {strategyCall(lane) || (signInStartCall(lane) && !signin) || (addKeyKind(lane) && !signin) ? (
                 <View style={s.actions}>
                   {strategyCall(lane) ? (
@@ -603,7 +637,7 @@ export default function Accounts() {
                       compact
                       tone="plain"
                       label={signInLabel(lane)}
-                      disabled={!client || busy || !!signin}
+                      disabled={!client || busy || !!signin || !!loginNameProblem(signinName)}
                       onPress={() => startSignIn(lane)}
                     />
                   ) : null}

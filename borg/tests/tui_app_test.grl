@@ -1901,6 +1901,7 @@ fn sign_in_flow(st: &mut Stats) {
     check(st, "/login cancel cancels on borgd", count_calls(&app, "login.cancel") == 1);
     answer(&mut app, "login.cancel", "{\"ok\":true}");
     check(st, "the cancelled sign-in ends", !app.model.settings.values.sign_in.active && (app.login_poll_ms == 0) && (app.model.notice == "Sign-in cancelled"));
+    check(st, "login name validation matches the daemon's reserved name", tui_settings::valid_login_name(b"work 2") && !tui_settings::valid_login_name(b"strategy") && !tui_settings::valid_login_name(b"bad/name"));
 }
 
 fn dictation(st: &mut Stats) {

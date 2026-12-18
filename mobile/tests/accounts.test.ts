@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, nextProfileName, nextStrategy, parseAccountsModel, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
+import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, loginNameProblem, nextProfileName, nextStrategy, parseAccountsModel, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, signInSupportsName, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -115,12 +115,30 @@ describe("accounts model", () => {
   test("plans subscription sign-in with Profile names and parses daemon login events", () => {
     const m = parseAccountsModel(doc);
     const claude = m.lanes[0]!;
+    expect(signInSupportsName(claude)).toBe(true);
     expect(signInStartCall(claude)).toEqual({ method: "login.start", params: { lane: "claude", account: "Profile 1" } });
+    expect(signInStartCall(claude, " work ")).toEqual({ method: "login.start", params: { lane: "claude", account: "work" } });
+    expect(signInStartCall(claude, "strategy")).toBeUndefined();
+    expect(signInStartCall(claude, "a/b")).toBeUndefined();
+    expect(signInStartView(claude, "work")).toMatchObject({ account: "work" });
+    expect(signInStartCall(claude, "bad\nname")).toBeUndefined();
+    expect(loginNameProblem("")).toBeUndefined();
+    expect(loginNameProblem("  Work 2  ")).toBeUndefined();
+    expect(loginNameProblem("strategy")).toBeDefined();
+    expect(loginNameProblem("1team")).toBeUndefined();
+    expect(loginNameProblem("-team")).toBeDefined();
+    expect(loginNameProblem("a  b")).toBeDefined();
+    expect(loginNameProblem("team.")).toBeDefined();
+    expect(loginNameProblem("x".repeat(41))).toBeDefined();
     expect(signInLabel(claude)).toBe("Add subscription");
     expect(nextProfileName(["default", "profile 1"])).toBe("Profile 2");
     const openai = parseAccountsModel({ lanes: [{ lane: "openai", label: "ChatGPT", billing: "api_key", strategy: "manual", accounts: [{ kind: "api_key", name: "work", active: true }] }] }).lanes[0]!;
     expect(signInAccountName(openai)).toBe("");
     expect(signInStartCall(openai)).toEqual({ method: "login.start", params: { lane: "openai" } });
+    expect(signInStartCall(openai, "team")).toEqual({ method: "login.start", params: { lane: "openai", account: "team" } });
+    const google = parseAccountsModel({ lanes: [{ lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [] }] }).lanes[0]!;
+    expect(signInSupportsName(google)).toBe(false);
+    expect(signInStartCall(google, "team")).toEqual({ method: "login.start", params: { lane: "google" } });
     expect(signInLabel(openai)).toBe("Add subscription");
     const opencode = m.lanes[1]!;
     expect(signInStartCall(opencode)).toBeUndefined();

@@ -877,7 +877,7 @@ pub fn title_case(s: &[u8]) -> string {
 // printable ASCII characters starting with a letter or digit, none of `/\:*?"<>|`, no trailing
 // space or `.`, and no double space.
 pub fn valid_login_name(name: &[u8]) -> bool {
-    if (name.len() == 0) || (name.len() > 40) {
+    if (name.len() == 0) || (name.len() > 40) || (name == "strategy") {
         return false;
     }
     first := name[0];

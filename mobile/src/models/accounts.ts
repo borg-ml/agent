@@ -351,6 +351,25 @@ export interface SignInUpdate {
 
 const SIGNIN_LANES = new Set(["claude", "openai", "google", "grok", "muse", "mistral-vibe"]);
 const OAUTH_LANES = new Set(["claude", "openai"]);
+const LOGIN_NAME_ERROR = "Login name must be 1–40 printable ASCII characters starting with a letter or digit; path separators, :*?\"<>| and the reserved name strategy are not allowed.";
+
+export function loginNameProblem(raw: string): string | undefined {
+  const name = raw.trim();
+  if (!name) return undefined;
+  if (name.length > 40 || name === "strategy") return LOGIN_NAME_ERROR;
+  if (!/^[A-Za-z0-9]/.test(name)) return LOGIN_NAME_ERROR;
+  if (name.endsWith(".") || name.includes("  ")) return LOGIN_NAME_ERROR;
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    if (code < 32 || code > 126) return LOGIN_NAME_ERROR;
+    if ('/\\:*?"<>|'.includes(name[i]!)) return LOGIN_NAME_ERROR;
+  }
+  return undefined;
+}
+
+export function signInSupportsName(lane: AccountLane): boolean {
+  return !lane.custom && OAUTH_LANES.has(lane.id);
+}
 
 export function nextProfileName(names: readonly string[]): string {
   for (let n = 1; ; n++) {
@@ -371,17 +390,20 @@ export function signInLabel(lane: AccountLane): string {
   return "Sign in";
 }
 
-export function signInStartCall(lane: AccountLane): { readonly method: "login.start"; readonly params: { readonly lane: string; readonly account?: string } } | undefined {
+export function signInStartCall(lane: AccountLane, requestedName = ""): { readonly method: "login.start"; readonly params: { readonly lane: string; readonly account?: string } } | undefined {
   if (lane.custom || !SIGNIN_LANES.has(lane.id)) return undefined;
-  const account = signInAccountName(lane);
+  const typed = signInSupportsName(lane) ? requestedName.trim() : "";
+  if (typed && loginNameProblem(typed)) return undefined;
+  const account = typed || signInAccountName(lane);
   return { method: "login.start", params: { lane: lane.id, ...(account ? { account } : {}) } };
 }
 
-export function signInStartView(lane: AccountLane): SignInView {
+export function signInStartView(lane: AccountLane, requestedName = ""): SignInView {
+  const typed = signInSupportsName(lane) ? requestedName.trim() : "";
   return {
     laneId: lane.id,
     label: lane.label,
-    account: signInAccountName(lane),
+    account: (typed && !loginNameProblem(typed) ? typed : signInAccountName(lane)),
     status: "Starting browser sign-in…",
     needsCode: false,
     acceptsCode: false,
