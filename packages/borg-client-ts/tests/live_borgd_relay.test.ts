@@ -94,6 +94,10 @@ describe("live borgd + borg-relay", () => {
       expect(c1.getSnapshot().welcome!.serverVersion).toMatch(/^borgd\//);
       expect(c1.getSnapshot().route).toBe("thin_relay");
 
+      const listed = await c1.callControl("accounts.list", {});
+      expect(listed.ok).toBeTrue();
+      expect(((listed.result as { lanes?: unknown[] }).lanes ?? []).length).toBe(12);
+
       const create = c1.createSession(`${dir}/ws`, { title: "live e2e", provider: "claude", model: "mock-model" });
       await until("CreateSession ack", () => c1.getSnapshot().commandResults.get(create)?.resultId !== undefined);
       expect(c1.getSnapshot().commandResults.get(create)!.status).toBe("accepted");
