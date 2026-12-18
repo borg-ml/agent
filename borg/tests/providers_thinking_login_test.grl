@@ -1215,12 +1215,15 @@ fn catalog_and_vibe_suite(t: &mut Suite) {
     t.check((vc_entries.len() == 1) && (vc_entries[0].id == "openai/gpt-6-astra") && (vc_entries[0].provider == "vercel"), "catalog: vercel keeps only language models");
 
     // ChatGPT/Codex catalog: listed models with their reasoning levels; hidden ones are dropped.
-    cx_raw := "{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"GPT-6.3-Astra\",\"visibility\":\"list\",\"context_window\":272000,\"input_modalities\":[\"text\",\"image\"],\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"persistent\"}]},{\"slug\":\"codex-auto-review\",\"visibility\":\"hide\"}]}";
-    cx_entries := prov_catalog::parse_codex_models(cx_raw.bytes());
+    cx_raw := "{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"GPT-6.3-Astra\",\"visibility\":\"list\",\"context_window\":272000,\"max_context_window\":872000,\"input_modalities\":[\"text\",\"image\"],\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"persistent\"}]},{\"slug\":\"codex-auto-review\",\"visibility\":\"hide\"}]}";
+    cx_file := scratch_home("catalog");
+    prov_catalog::save_cache(cx_file.bytes(), 1, &prov_catalog::parse_codex_models(cx_raw.bytes()));
+    (_, cx_entries) := prov_catalog::load_cache(cx_file.bytes());
+    fs::remove_file(cx_file.bytes()).ignore();
     t.check(
         (cx_entries.len() == 1) && (cx_entries[0].id == "gpt-6.3-astra") && (cx_entries[0].provider == "openai")
             && (cx_entries[0].efforts.join(",") == "low,persistent") && (cx_entries[0].context_window == 272000)
-            && (cx_entries[0].supports_images == 1),
+            && (cx_entries[0].supports_images == 1) && (cx_entries[0].max_context_window == 872000),
         "catalog: codex lists visible models with their reasoning levels"
     );
 

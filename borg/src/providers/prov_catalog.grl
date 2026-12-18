@@ -24,6 +24,7 @@ pub struct ModelEntry {
     pub label: string,
     pub detail: string,
     pub context_window: u64,
+    pub max_context_window: u64,
     pub efforts: string[],
     pub reasoning_mandatory: bool,
     // -1 unknown, 0 text-only, 1 supports images.
@@ -48,6 +49,7 @@ pub fn clone_entry(e: &ModelEntry) -> ModelEntry {
         label: e.label.bytes().text(),
         detail: e.detail.bytes().text(),
         context_window: e.context_window,
+        max_context_window: e.max_context_window,
         efforts: clone_strings(&e.efforts),
         reasoning_mandatory: e.reasoning_mandatory,
         supports_images: e.supports_images,
@@ -264,6 +266,7 @@ pub fn parse_openrouter_models(body: &[u8]) -> ModelEntry[] {
             label,
             detail: join_detail(ctx, desc.bytes()),
             context_window: ctx,
+            max_context_window: 0,
             efforts,
             reasoning_mandatory: mandatory,
             supports_images: img,
@@ -280,6 +283,7 @@ pub fn parse_openrouter_models(body: &[u8]) -> ModelEntry[] {
             label: "Auto router".to_string(),
             detail: "Capability-aware OpenRouter router".to_string(),
             context_window: 200000,
+            max_context_window: 0,
             efforts: string[],
             reasoning_mandatory: false,
             supports_images: -1,
@@ -326,6 +330,7 @@ pub fn parse_vercel_models(body: &[u8]) -> ModelEntry[] {
             label,
             detail: join_detail(ctx, desc.bytes()),
             context_window: ctx,
+            max_context_window: 0,
             efforts,
             reasoning_mandatory: mandatory,
             supports_images: -1,
@@ -449,6 +454,7 @@ pub fn parse_opencode_models(body: &[u8], go: bool) -> ModelEntry[] {
             label,
             detail,
             context_window: ctx,
+            max_context_window: 0,
             efforts,
             reasoning_mandatory: mandatory,
             supports_images: img,
@@ -469,6 +475,7 @@ pub fn default_mistral_vibe_models() -> ModelEntry[] {
         label: "Mistral Large 4".to_string(),
         detail: "1M context · Mistral Vibe subscription".to_string(),
         context_window: 1048576,
+        max_context_window: 0,
         efforts: string["low".to_string(), "medium".to_string(), "high".to_string()],
         reasoning_mandatory: true,
         supports_images: 1,
@@ -482,6 +489,7 @@ pub fn default_mistral_vibe_models() -> ModelEntry[] {
         label: "Mistral Medium 3.5 (Vibe CLI)".to_string(),
         detail: "262k context · Mistral Vibe subscription".to_string(),
         context_window: 262144,
+        max_context_window: 0,
         efforts: string["none".to_string(), "high".to_string()],
         reasoning_mandatory: false,
         supports_images: 1,
@@ -559,6 +567,7 @@ pub fn parse_mistral_vibe_catalog(body: &[u8]) -> ModelEntry[] {
                 label,
                 detail: join_detail(ctx, desc.bytes()),
                 context_window: ctx,
+                max_context_window: 0,
                 efforts,
                 reasoning_mandatory: false,
                 supports_images: img,
@@ -581,6 +590,9 @@ fn entry_to_json(e: &ModelEntry) -> json::Value {
     o.str("detail", &e.detail);
     if e.context_window > 0 {
         o.set("context_window", prov_types::jint(e.context_window));
+    }
+    if e.max_context_window > e.context_window {
+        o.set("max_context_window", prov_types::jint(e.max_context_window));
     }
     if e.efforts.len() > 0 {
         mut ef := json::Value[];
@@ -629,6 +641,7 @@ fn entry_from_json(v: &json::Value) -> ModelEntry? {
         label,
         detail: prov_types::text_of(v, "detail"),
         context_window: prov_types::uint_of(v, "context_window") ?? 0,
+        max_context_window: prov_types::uint_of(v, "max_context_window") ?? 0,
         efforts: parse_string_list(v, b"supported_efforts"),
         reasoning_mandatory: match v.get("reasoning_mandatory") { Some(b) => b.as_bool() ?? false, None => false },
         supports_images: img,
@@ -790,6 +803,7 @@ pub fn parse_codex_models(body: &[u8]) -> ModelEntry[] {
             label,
             detail: join_detail(ctx, prov_types::text_of(m, "description").bytes()),
             context_window: ctx,
+            max_context_window: prov_types::uint_of(m, "max_context_window") ?? 0,
             efforts,
             reasoning_mandatory: false,
             supports_images: img,
