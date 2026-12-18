@@ -18,6 +18,10 @@ const RUNTIMES: readonly CellRuntime[] = ["python", "javascript", "typescript"];
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const field = (o: Record<string, unknown>, key: string): string => (typeof o[key] === "string" ? (o[key] as string) : "");
 
+export function remoteCellsAllowed(statusResult: unknown): boolean {
+  return isRecord(statusResult) && statusResult.allow_remote_cells === true;
+}
+
 export function isCellRuntime(v: string): v is CellRuntime {
   return (RUNTIMES as readonly string[]).includes(v);
 }

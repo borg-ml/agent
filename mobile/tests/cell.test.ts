@@ -7,6 +7,7 @@ import {
   cellReviewInvocation,
   cellRuntimeLabel,
   parseCellReview,
+  remoteCellsAllowed,
   reviewCell,
   runCell,
   runningCellBlock,
@@ -41,6 +42,10 @@ describe("live cells", () => {
     expect(validateCellSource("python", "x\0y")).toBe("Cell source cannot contain NUL.");
     expect(validateCellSource("python", "x".repeat(MAX_CELL_BYTES + 1))).toBe(`Cell source exceeds ${MAX_CELL_BYTES} bytes.`);
     expect(validateCellSource("python", "print(1)")).toBeUndefined();
+    expect(remoteCellsAllowed({ allow_remote_cells: true })).toBe(true);
+    expect(remoteCellsAllowed({ allow_remote_cells: false })).toBe(false);
+    expect(remoteCellsAllowed({})).toBe(false);
+    expect(remoteCellsAllowed(undefined)).toBe(false);
     const call = cellReviewInvocation("typescript", "const x = 1");
     expect(call.action).toBe("review.typescript");
     expect(new TextDecoder().decode(call.payload)).toBe("const x = 1");

@@ -12,7 +12,7 @@ import { Badge, Button } from "../../src/components/ui.tsx";
 import { useBorg, useBorgSelector, useNow } from "../../src/context/BorgProvider.tsx";
 import { formatBytes } from "../../src/models/labels.ts";
 import { cancelActiveTurn, checkpointAction, submitComposer, threadModel, uploadAttachment, type BlockDisplay, type CellRuntime, type PendingPrompt } from "../../src/models/thread.ts";
-import { cellRuntimeLabel, parseCellReview, reviewCell, runCell, runningCellBlock, stopCell, validateCellSource, type CellReview } from "../../src/models/cell.ts";
+import { cellRuntimeLabel, remoteCellsAllowed, reviewCell, runCell, runningCellBlock, stopCell, validateCellSource, type CellReview } from "../../src/models/cell.ts";
 import { space, usePalette } from "../../src/theme.ts";
 
 type Item = { readonly kind: "block"; readonly block: BlockDisplay } | { readonly kind: "pending"; readonly prompt: PendingPrompt };
@@ -32,6 +32,8 @@ export default function Session() {
   const [cellBusy, setCellBusy] = useState(false);
   const [cellError, setCellError] = useState<string>();
   const [cellNotice, setCellNotice] = useState<string>();
+  const [cellAllowed, setCellAllowed] = useState<boolean>();
+  const [cellCapError, setCellCapError] = useState<string>();
   const cellSeq = useRef(0);
   const runningCell = useMemo(() => runningCellBlock(thread.blocks), [thread.blocks]);
 
@@ -51,6 +53,26 @@ export default function Session() {
     setCellError(undefined);
     setCellNotice(undefined);
   }, [id]);
+  useEffect(() => {
+    if (!client || !online) {
+      setCellAllowed(undefined);
+      setCellCapError(undefined);
+      return;
+    }
+    let active = true;
+    void client.callControl("remote.status", {}, { timeoutMs: 5000 })
+      .then((reply) => {
+        if (!active) return;
+        setCellAllowed(remoteCellsAllowed(reply.result));
+        setCellCapError(undefined);
+      })
+      .catch((e) => {
+        if (!active) return;
+        setCellAllowed(false);
+        setCellCapError(e instanceof Error ? e.message : String(e));
+      });
+    return () => { active = false; };
+  }, [client, online]);
 
   const items = useMemo<Item[]>(
     () => [...thread.blocks.map((block) => ({ kind: "block" as const, block })), ...thread.pending.map((prompt) => ({ kind: "pending" as const, prompt }))],
@@ -69,11 +91,15 @@ export default function Session() {
 
   const openCell = useCallback((runtime: CellRuntime, source: string) => {
     if (cellBusy) return;
+    if (cellAllowed !== true) {
+      setCellError("Live cells are disabled on the host. Enable with `borg up --remote-cells` there; source and output remain readable here.");
+      return;
+    }
     setCellError(undefined);
     setCellNotice(undefined);
     setCellReview(undefined);
     setCellDraft({ runtime, source });
-  }, [cellBusy]);
+  }, [cellBusy, cellAllowed]);
 
   const cancelCell = useCallback(() => {
     if (cellBusy) return;
@@ -85,6 +111,10 @@ export default function Session() {
 
   const reviewDraft = useCallback(async () => {
     if (!client || !cellDraft || cellBusy) return;
+    if (cellAllowed !== true) {
+      setCellError("Live cells are disabled on the host. Enable with `borg up --remote-cells` there.");
+      return;
+    }
     const problem = validateCellSource(cellDraft.runtime, cellDraft.source);
     if (problem) {
       setCellError(problem);
@@ -107,7 +137,7 @@ export default function Session() {
     } finally {
       if (mine === cellSeq.current) setCellBusy(false);
     }
-  }, [client, id, online, cellDraft, cellBusy]);
+  }, [client, id, online, cellDraft, cellBusy, cellAllowed]);
 
   const confirmRunCell = useCallback(async () => {
     if (!client || !cellReview || cellBusy) return;
@@ -156,14 +186,16 @@ export default function Session() {
         ]);
       },
       onOpenApproval: (approvalId) => router.push(`/approvals?approval=${approvalId}`),
-      onEditCell: (block) => {
-        if (block.runtime) openCell(block.runtime, block.text);
-      },
-      onStopCell: () => {
-        void stopRunningCell();
-      },
+      ...(cellAllowed === true ? {
+        onEditCell: (block) => {
+          if (block.runtime) openCell(block.runtime, block.text);
+        },
+        onStopCell: () => {
+          void stopRunningCell();
+        },
+      } : {}),
     }),
-    [client, id, run, openCell, stopRunningCell],
+    [client, id, run, openCell, stopRunningCell, cellAllowed],
   );
 
   if (!client) return <View style={{ flex: 1, backgroundColor: p.bg }} />;
@@ -179,12 +211,13 @@ export default function Session() {
           </Pressable>
         ) : null}
         {thread.subagents.length > 0 ? <Badge label={`${thread.subagents.length} subagents`} tone="muted" /> : null}
-        {online && thread.sync === "live" ? (
+        {online && thread.sync === "live" && cellAllowed === true ? (
           <Pressable accessibilityRole="button" accessibilityLabel="New code cell" disabled={cellBusy} onPress={() => openCell("python", "")}>
             <Badge label="+ Cell" tone={cellBusy ? "muted" : "busy"} />
           </Pressable>
         ) : null}
-        {runningCell ? (
+        {online && cellAllowed === false ? <Badge label="Cells off" tone="muted" /> : null}
+        {runningCell && cellAllowed === true ? (
           <Pressable accessibilityRole="button" accessibilityLabel="Stop running cell" disabled={cellBusy} onPress={() => void stopRunningCell()}>
             <Badge label="Stop cell" tone="warn" />
           </Pressable>
@@ -195,6 +228,12 @@ export default function Session() {
           </Text>
         ) : null}
       </View>
+      {online && cellAllowed === false ? (
+        <Text style={[s.cellNotice, { color: p.textDim }]}>
+          Live cells are disabled on the host (enable with `borg up --remote-cells`); source and output remain readable.
+        </Text>
+      ) : null}
+      {online && cellCapError ? <Text style={[s.cellNotice, { color: p.warn }]}>Could not check cell permission: {cellCapError}</Text> : null}
       {cellNotice ? <Text style={[s.cellNotice, { color: p.accent }]}>{cellNotice}</Text> : null}
       {cellError && !cellDraft && !cellReview ? (
         <Text accessibilityRole="alert" style={[s.cellNotice, { color: p.error }]}>{cellError}</Text>
