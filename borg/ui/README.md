@@ -51,8 +51,9 @@ an existing saved login keeps working until the new browser approval succeeds,
 adding another Claude/ChatGPT login picks the next free `Profile N` name, and
 an already running sign-in blocks other account changes. The overlay shows the
 sign-in status, link, device code and—when the provider accepts one—a code
-field; the link opens in your browser (`O` reopens it, `C` copies it) and `Esc`
-cancels sign-in. Paste the browser code or callback address into the field
+field; the link opens in your browser (`O` reopens it, `C` copies it when no
+code field is shown; `Ctrl+O`/`Ctrl+C` do the same while typing a code) and
+`Esc` cancels sign-in. Paste the browser code or callback address into the field
 (`Ctrl+V`, `Backspace`/`Delete`, `Ctrl+U` to clear), then `Enter` submits it
 through `login.code` and keeps polling. `K` opens an add-key
 dialog for a provider that accepts saved keys (and for custom providers): type

@@ -1111,9 +1111,11 @@ impl Accounts {
             if repeat != 0 { return .None; }
             ctrl := (mods & 0xc0) != 0;
             plain := (mods & 0xfc3) == 0;
+            bare_ctrl := ctrl && ((mods & 0xf03) == 0);
             if plain && code == 41 { return .SignInCancel; }
-            if plain && code == 18 { return .OpenSignIn; }
-            if plain && code == 6 {
+            can_shortcut := !self.signin.accepts_code;
+            if (can_shortcut && plain && code == 18) || (bare_ctrl && code == 18) { return .OpenSignIn; }
+            if (can_shortcut && plain && code == 6) || (bare_ctrl && code == 6) {
                 target := if self.signin.url.len() > 0 { self.signin.url.to_string() } else { self.signin.code.to_string() };
                 if target.len() > 0 && ui_window::copy(target.bytes()) {
                     self.notice = if self.signin.url.len() > 0 { "Copied sign-in link.".to_string() } else { "Copied sign-in code.".to_string() };
@@ -1481,7 +1483,7 @@ impl Accounts {
                 w.label(40, height - 110, width - 80, &self.notice, ACCENT, 13.5, 500.0);
             }
             mut hint := if si.accepts_code {
-                "O   Open link    C   Copy link    Enter   Submit code    Esc   Cancel sign-in".to_string()
+                "Ctrl+O   Open link    Ctrl+C   Copy link    Enter   Submit code    Esc   Cancel sign-in".to_string()
             } else {
                 "O   Open link    C   Copy link    Esc   Cancel sign-in".to_string()
             };
