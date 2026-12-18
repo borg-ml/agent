@@ -8,6 +8,7 @@ import { useBorg } from "../src/context/BorgProvider.tsx";
 import {
   accountState,
   accountSummary,
+  bankedResetSummary,
   defaultLaneId,
   nextStrategy,
   parseAccountsModel,
@@ -40,6 +41,7 @@ function AccountRowView({ lane, account, p, disabled, onPress }: { readonly lane
   const blocker = switchBlocker(lane, account);
   const body = accountSummary(account);
   const detail = account.detail && account.detail !== body ? account.detail : account.staleError && account.staleError !== body ? `refresh failed: ${account.staleError}` : "";
+  const nowMs = Date.now();
   return (
     <Pressable
       accessibilityRole="button"
@@ -58,6 +60,15 @@ function AccountRowView({ lane, account, p, disabled, onPress }: { readonly lane
       </View>
       <Text style={[s.usage, { color: p.textDim }]}>{body}</Text>
       {detail ? <Text style={[s.sub, { color: p.textFaint }]}>{detail}</Text> : null}
+      {account.banked.length > 0 ? (
+        <View style={s.banked}>
+          {account.banked.map((reset, i) => (
+            <Text key={`${reset.program}:${reset.id}:${i}`} selectable style={[s.sub, { color: reset.usableNow ? p.ok : p.textFaint }]}>
+              {`\u2022 ${bankedResetSummary(reset, nowMs)}`}
+            </Text>
+          ))}
+        </View>
+      ) : null}
       {account.endpoint ? <Text style={[s.sub, { color: p.textFaint }]}>{account.endpoint}</Text> : null}
       {!account.active && !blocker ? <Text style={[s.hint, { color: p.accent }]}>Tap to use this login for new turns</Text> : null}
       {blocker && !account.active ? <Text style={[s.hint, { color: p.warn }]}>{blocker}</Text> : null}
@@ -425,6 +436,7 @@ const s = StyleSheet.create({
   name: { flex: 1, fontSize: 15, fontWeight: "600" },
   usage: { fontSize: 14, lineHeight: 19 },
   sub: { fontSize: 12, fontFamily: "monospace" },
+  banked: { gap: 2 },
   hint: { fontSize: 12, lineHeight: 17 },
   note: { fontSize: 12, lineHeight: 18 },
 });

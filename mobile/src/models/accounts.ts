@@ -18,6 +18,7 @@ export interface BankedResetRow {
   readonly reason: string;
   readonly expiresAtMs?: number;
   readonly usableNow: boolean;
+  readonly resetsLeft: number;
 }
 
 export interface ResetChoice {
@@ -100,6 +101,7 @@ function parseAccount(raw: unknown): AccountRow | undefined {
         reason: str(b, "reason"),
         ...(expiresAtMs !== undefined && expiresAtMs > 0 ? { expiresAtMs } : {}),
         usableNow: bool(b, "usable_now"),
+        resetsLeft: Math.max(1, num(b, "resets_left") ?? 1),
       });
     }
   }
@@ -230,6 +232,31 @@ export function strategyCall(lane: AccountLane): { readonly method: "accounts.st
   const strategy = nextStrategy(lane.strategy);
   if (!strategy) return undefined;
   return { method: "accounts.strategy", params: { lane: lane.id, strategy } };
+}
+
+export function expiryLabel(atMs: number, nowMs: number): string {
+  if (atMs <= nowMs) return "expired";
+  const secs = Math.floor((atMs - nowMs) / 1000);
+  if (secs < 60) return "in <1m";
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `in ${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 48) {
+    const rem = mins % 60;
+    return rem === 0 ? `in ${hours}h` : `in ${hours}h ${rem}m`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours === 0 ? `in ${days}d` : `in ${days}d ${remHours}h`;
+}
+
+export function bankedResetSummary(b: BankedResetRow, nowMs: number): string {
+  const parts: string[] = [b.label];
+  if (b.resetsLeft > 1) parts.push(`${b.resetsLeft} left`);
+  if (b.clears.length > 0) parts.push(`clears ${b.clears.join(" + ")}`);
+  if (b.expiresAtMs !== undefined) parts.push(`expires ${expiryLabel(b.expiresAtMs, nowMs)}`);
+  parts.push(b.usableNow ? "usable now" : (b.reason || "not currently eligible"));
+  return parts.join(" · ");
 }
 
 export function usableReset(account: AccountRow): ResetChoice | undefined {

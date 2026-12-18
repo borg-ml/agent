@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, defaultLaneId, nextStrategy, parseAccountsModel, redeemCall, redeemOutcome, removeCall, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
+import { accountState, accountSummary, bankedResetSummary, defaultLaneId, expiryLabel, nextStrategy, parseAccountsModel, redeemCall, redeemOutcome, removeCall, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -10,7 +10,7 @@ const doc = {
       billing: "subscription",
       strategy: "manual",
       accounts: [
-        { kind: "subscription", name: "default", active: true, status: "ready", usage: { windows: [{ label: "5-hour", used_percent: 17, resets_at_ms: 10 }], banked_count: 1, banked: [{ label: "Reset A", program: "cedar_ember", id: "grant-1", clears: ["5-hour"], usable_now: true, expires_at_ms: 1800000000000 }] } },
+        { kind: "subscription", name: "default", active: true, status: "ready", usage: { windows: [{ label: "5-hour", used_percent: 17, resets_at_ms: 10 }], banked_count: 1, banked: [{ label: "Reset A", program: "cedar_ember", id: "grant-1", clears: ["5-hour"], usable_now: true, expires_at_ms: 1800000000000, resets_left: 2 }] } },
         { kind: "api_key", name: "$ANTHROPIC_API_KEY", active: false, env: true },
         { kind: "api_key", name: "work", active: false },
       ],
@@ -75,9 +75,12 @@ describe("accounts model", () => {
     const claude = m.lanes[0]!;
     const account = claude.accounts[0]!;
     expect(account.bankedCount).toBe(1);
-    expect(account.banked[0]).toEqual({ label: "Reset A", program: "cedar_ember", id: "grant-1", clears: ["5-hour"], reason: "", expiresAtMs: 1800000000000, usableNow: true });
+    expect(account.banked[0]).toEqual({ label: "Reset A", program: "cedar_ember", id: "grant-1", clears: ["5-hour"], reason: "", expiresAtMs: 1800000000000, usableNow: true, resetsLeft: 2 });
     expect(usableReset(account)).toEqual({ label: "Reset A", program: "cedar_ember", id: "grant-1", clears: ["5-hour"], reason: "", expiresAtMs: 1800000000000 });
     expect(redeemCall(claude, account)).toEqual({ method: "usage.redeem_reset", params: { lane: "claude", account: "default", program: "cedar_ember", grant_id: "grant-1" } });
+    expect(expiryLabel(1800000000000, 1800000000000 - (2 * 86400 + 3 * 3600) * 1000)).toBe("in 2d 3h");
+    expect(expiryLabel(1000, 1000)).toBe("expired");
+    expect(bankedResetSummary(account.banked[0]!, 1800000000000 - (2 * 86400 + 3 * 3600) * 1000)).toBe("Reset A · 2 left · clears 5-hour · expires in 2d 3h · usable now");
     const custom = m.lanes[2]!;
     expect(redeemCall(custom, custom.accounts[0]!)).toBeUndefined();
     const codex = parseAccountsModel({
@@ -97,6 +100,7 @@ describe("accounts model", () => {
     const chatgpt = codex.lanes[0]!;
     expect(redeemCall(chatgpt, chatgpt.accounts[0]!)).toEqual({ method: "usage.redeem_reset", params: { lane: "openai", account: "work", program: "codex_credit", credit_id: "credit-9" } });
     expect(redeemCall(chatgpt, chatgpt.accounts[1]!)).toBeUndefined();
+    expect(bankedResetSummary(chatgpt.accounts[1]!.banked[0]!, 0)).toBe("Queued · queued");
     expect(redeemOutcome({ redeem: { ok: true, message: "Reset applied." } })).toEqual({ ok: true, message: "Reset applied." });
     expect(redeemOutcome({ redeem: { ok: false, outcome: "ineligible" } })).toEqual({ ok: false, message: "Banked reset was not redeemed: ineligible" });
   });

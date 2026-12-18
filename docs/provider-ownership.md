@@ -155,15 +155,19 @@ their starting login, key and custom endpoint.
   Delete removes a saved login after a second Delete confirmation through
   `accounts.remove` / `accounts.custom_key.remove`. A usable Claude or
   ChatGPT/Codex banked reset is previewed with U and redeemed by a second U
-  through `usage.redeem_reset` (irreversible).
+  through `usage.redeem_reset` (irreversible); the selected login detail also
+  lists each banked reset's remaining count, cleared windows, expiry and
+  unavailable reason.
 - **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
   same `accounts.list` / `usage.fetch` daemon state, switches through
   `accounts.switch` / `accounts.custom_key.switch`, offers the same
   switching-policy cycle through `accounts.strategy`, removes saved logins
   after a native confirmation through `accounts.remove` /
-  `accounts.custom_key.remove`, and previews/confirms usable banked-reset
-  redemption through `usage.redeem_reset`. The screen is available in the
-  native Expo development build, not Expo Go or a browser fallback.
+  `accounts.custom_key.remove`, previews/confirms usable banked-reset
+  redemption through `usage.redeem_reset`, and shows each banked reset's
+  remaining count, cleared windows, expiry and unavailable reason beneath its
+  login. The screen is available in the native Expo development build, not
+  Expo Go or a browser fallback.
 - **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI
   `/login`, CLI/remote clients and native UIs share one credential store and
   selection. A host or workflow without a native account screen uses the TUI

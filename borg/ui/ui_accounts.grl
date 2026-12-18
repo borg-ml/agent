@@ -47,7 +47,9 @@ pub struct BankedReset {
     pub id: string,
     pub clears: string,
     pub reason: string,
-    pub usable_now: bool
+    pub usable_now: bool,
+    pub expires_at_ms: i64,
+    pub resets_left: i64
 }
 
 pub enum Request {
@@ -195,6 +197,62 @@ fn usage_summary_of(u: &json::Value) -> string {
     "No quota reported".to_string()
 }
 
+fn expiry_in(now_ms: u64, at_ms: u64) -> string {
+    if at_ms == 0 { return "".to_string(); }
+    if at_ms <= now_ms { return "expired".to_string(); }
+    secs := (at_ms - now_ms) / 1000;
+    if secs < 60 { return "in <1m".to_string(); }
+    mins := secs / 60;
+    if mins < 60 { return f"in {mins}m"; }
+    hours := mins / 60;
+    if hours < 48 {
+        rem := mins % 60;
+        if rem == 0 { return f"in {hours}h"; }
+        return f"in {hours}h {rem}m";
+    }
+    days := hours / 24;
+    rem_h := hours % 24;
+    if rem_h == 0 { return f"in {days}d"; }
+    f"in {days}d {rem_h}h"
+}
+
+fn next_banked_expiry(a: &Account, now_ms: u64) -> u64 {
+    mut next: u64 = 0;
+    for b in &a.banked {
+        at := b.expires_at_ms.u64();
+        if (at > now_ms) && ((next == 0) || (at < next)) { next = at; }
+    }
+    next
+}
+
+fn banked_detail(a: &Account, now_ms: u64) -> string {
+    if a.banked_count <= 0 || a.banked.len() == 0 { return "".to_string(); }
+    mut rows := string[];
+    for b in &a.banked {
+        mut parts := string[];
+        parts.push(b.label.to_string());
+        if b.resets_left > 1 {
+            parts.push(f"{b.resets_left} left");
+        }
+        if b.clears.len() > 0 {
+            parts.push(f"clears {b.clears}");
+        }
+        if b.expires_at_ms > 0 {
+            when := expiry_in(now_ms, b.expires_at_ms.u64());
+            if when.len() > 0 { parts.push(f"expires {when}"); }
+        }
+        if b.usable_now {
+            parts.push("usable now".to_string());
+        } else if b.reason.len() > 0 {
+            parts.push(b.reason.to_string());
+        } else {
+            parts.push("not currently eligible".to_string());
+        }
+        rows.push(join(&parts, " · "));
+    }
+    join(&rows, "; ")
+}
+
 fn parse_banked(u: &json::Value) -> BankedReset[] {
     mut out := BankedReset[];
     match u.get("banked") {
@@ -233,7 +291,9 @@ fn parse_banked(u: &json::Value) -> BankedReset[] {
                             id: text_at(b, "id"),
                             clears,
                             reason: text_at(b, "reason"),
-                            usable_now: bool_at(b, "usable_now")
+                            usable_now: bool_at(b, "usable_now"),
+                            expires_at_ms: int_at(b, "expires_at_ms"),
+                            resets_left: int_at(b, "resets_left")
                         });
                     }
                 },
@@ -933,7 +993,7 @@ impl Accounts {
         join(&parts, " · ")
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window) {
+    pub fn paint(&mut self, w: &mut ui_window::Window, now_ms: u64) {
         width := w.width;
         height := w.height;
         w.fill(rect(0, 0, width + 1, height + 1), BG);
@@ -979,6 +1039,12 @@ impl Accounts {
             current_summary = a.summary.to_string();
             current_name = a.name.to_string();
             if (current_detail.len() != 0) && (current_detail == current_summary) { current_detail = "".to_string(); }
+            bd := banked_detail(a, now_ms);
+            if bd.len() > 0 {
+                if current_detail.len() > 0 { current_detail.append(" · "); }
+                current_detail.append("Banked resets: ");
+                current_detail.append(&bd);
+            }
         }
         view := self.view(width, height);
         self.first = view.first;
@@ -1027,10 +1093,22 @@ impl Accounts {
                 else if self.loaded { summary = "No usage reported yet".to_string(); }
                 else { summary = "Loading account…".to_string(); }
             }
+            if a.banked_count > 0 {
+                next := next_banked_expiry(a, now_ms);
+                if next > 0 {
+                    when := expiry_in(now_ms, next);
+                    if when.len() > 0 {
+                        summary.append(" · expires ");
+                        summary.append(&when);
+                    }
+                }
+            }
             w.label(r.x + 32, r.y + 47, r.w - 44, &summary, MUTED, 13.5, 400.0);
             if w.accessible {
                 mut desc := f"{a.name}, {tag}, {summary}";
                 if a.detail.len() > 0 { desc.append(" · "); desc.append(&a.detail); }
+                bd := banked_detail(a, now_ms);
+                if bd.len() > 0 { desc.append(" · banked resets: "); desc.append(&bd); }
                 w.describe(.Option, &desc, "", selected, r.x, r.y, r.w, r.h);
             }
         }

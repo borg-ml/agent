@@ -1,5 +1,6 @@
 module borg_ui;
 use env;
+use net_tunnel;
 use ui_window;
 use ui_type;
 use ui_edit;
@@ -196,7 +197,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if !batching { burst = 0; }
         if app.dirty && app.accounts.open {
             w.begin("Borg accounts");
-            app.accounts.paint(w);
+            app.accounts.paint(w, net_tunnel::wall_ms());
             w.present();
             app.dirty = false;
         } else if app.dirty && app.images.preview != 0 {
