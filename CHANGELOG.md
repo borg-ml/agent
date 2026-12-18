@@ -21,6 +21,7 @@ Git comparison.
 - Mobile Accounts & usage keeps account actions available while remaining usage batches refresh, cancels the background refresh loop when a login action or sign-in begins, and preserves sign-in notices instead of overwriting them with “Usage refreshed.”
 - Mobile Accounts & usage pull-to-refresh now refreshes provider quota like the Refresh usage button instead of only re-reading the cached account list.
 - Native desktop and mobile provider usage cards now show the configured `BORG_ANTIGRAVITY_ACCOUNT_EMAIL` label for Google/Gemini as “configured email”, matching `/usage` without presenting it as a verified Google identity.
+- Desktop provider-usage cards for zero-login providers now expose their summary, configured email and refresh error to screen readers as a Provider usage status label.
 - `borg accounts refresh` now keeps advancing daemon quota comparison batches until every login settles instead of stopping after the first four accounts.
 - The desktop add-key dialog no longer sticks in “Saving key…” when another login change is already in flight; it returns to editing with an explanation so the user can retry or cancel.
 - Native desktop and mobile account panels no longer offer to remove an OAuth provider’s only remaining subscription login, which the daemon refuses; desktop explains the refusal, while key-backed logins remain removable even when last, and mobile hides ineligible removal buttons.

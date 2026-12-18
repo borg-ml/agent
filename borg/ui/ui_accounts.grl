@@ -1624,6 +1624,12 @@ impl Accounts {
                     w.label(28, 204, width - 56, &head, MUTED, 12.5, 500.0);
                     if u.usage_summary.len() > 0 { w.label(28, 228, width - 56, &u.usage_summary, TEXT, 15.0, 450.0); }
                     if u.usage_detail.len() > 0 { w.label(28, 252, width - 56, &u.usage_detail, MUTED, 13.0, 400.0); }
+                    if w.accessible {
+                        mut desc := head.to_string();
+                        if u.usage_summary.len() > 0 { desc.append(" · "); desc.append(&u.usage_summary); }
+                        if u.usage_detail.len() > 0 { desc.append(" · "); desc.append(&u.usage_detail); }
+                        w.describe(.Status, "Provider usage", &desc, false, 28, 186, width - 56, 100);
+                    }
                 }
             }
         }
