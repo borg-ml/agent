@@ -3,7 +3,7 @@ import { BorgClient } from "../src/client.ts";
 import * as P from "../src/proto.ts";
 import { MemoryStorage } from "../src/storage.ts";
 import { LoopbackTransport } from "../src/transport.ts";
-import { bytesToHex } from "../src/uuidv7.ts";
+import { bytesToHex, generateUuidV7 } from "../src/uuidv7.ts";
 import { createSelectorBinding } from "../src/web_adapter.ts";
 import { selectSessionBlocks } from "../src/store.ts";
 import { F, FakeDaemon, sid, sidHex } from "./helpers.ts";
@@ -60,6 +60,32 @@ describe("offline outbox", () => {
 });
 
 describe("approvals", () => {
+  test("truncated approval fields stay visible but cannot be approved", async () => {
+    const { loop, client, snap } = rig();
+    await client.connect();
+    const approvalId = generateUuidV7();
+    const id = bytesToHex(approvalId);
+    const token = new Uint8Array(48).fill(7);
+    for (const opts of [
+      { title: "t".repeat(247) },
+      { detail: "d".repeat(7997) },
+      { toolName: "n".repeat(117) },
+    ]) {
+      const nextId = generateUuidV7();
+      const frame = F.approval(1, nextId, token, opts);
+      loop.daemon.send(frame.kind, frame.payload);
+      await tick();
+      const view = snap().approvals.get(bytesToHex(nextId));
+      expect(view?.blocked).toContain("truncated");
+      expect(() => client.approveAction(bytesToHex(nextId))).toThrow(/truncated/);
+    }
+    expect(loop.daemon.received.filter((f) => f.kind === P.Kind.ApproveAction)).toHaveLength(0);
+    const complete = F.approval(1, approvalId, token, { detail: "d".repeat(7996) });
+    loop.daemon.send(complete.kind, complete.payload);
+    await tick();
+    expect(snap().approvals.get(id)?.blocked).toBeUndefined();
+  });
+
   test("approveAction echoes the exact confirmationToken; accepted clears, rejected keeps the approval", async () => {
     const { client, daemon, loop, snap } = rig();
     await client.connect();

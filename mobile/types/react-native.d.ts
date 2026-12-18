@@ -17,7 +17,7 @@ declare module "react-native" {
     readonly testID?: string | undefined;
     readonly accessibilityRole?: string | undefined;
     readonly accessibilityLabel?: string | undefined;
-    readonly accessibilityState?: { readonly disabled?: boolean; readonly selected?: boolean; readonly checked?: boolean } | undefined;
+    readonly accessibilityState?: { readonly disabled?: boolean; readonly selected?: boolean; readonly checked?: boolean; readonly expanded?: boolean } | undefined;
   }
 
   export interface ViewProps extends Accessible {

@@ -25,8 +25,8 @@ export const frames = {
   welcome: () => enc(P.WelcomeBuilder, P.Kind.Welcome, (b) => void b.setProtoVersion(2).setServerVersion("test").setHostId(sid(9)).setHeartbeatMs(15000)),
   summary: (s: number, title: string, updatedAtMs: number, state = 0) =>
     enc(P.SessionSummaryBuilder, P.Kind.SessionSummary, (b) => void b.setSessionId(sid(s)).setTitle(title).setUpdatedAtMs(BigInt(updatedAtMs)).setState(state)),
-  approval: (s: number, approvalId: Uint8Array, token: Uint8Array, opts: { expiresAtMs?: number; risk?: number; title?: string; detail?: string } = {}) =>
-    enc(P.ApprovalRequestedBuilder, P.Kind.ApprovalRequested, (b) =>
+  approval: (s: number, approvalId: Uint8Array, token: Uint8Array, opts: { expiresAtMs?: number; risk?: number; title?: string; detail?: string; toolName?: string } = {}) =>
+    enc(P.ApprovalRequestedBuilder, P.Kind.ApprovalRequested, (b) => {
       void b
         .setSessionId(sid(s))
         .setApprovalId(approvalId)
@@ -35,8 +35,9 @@ export const frames = {
         .setDetail(opts.detail ?? "rm -rf build")
         .setRisk(opts.risk ?? P.RiskLevel.high)
         .setConfirmationToken(token)
-        .setExpiresAtMs(BigInt(opts.expiresAtMs ?? 2_000_000_000_000)),
-    ),
+        .setExpiresAtMs(BigInt(opts.expiresAtMs ?? 2_000_000_000_000));
+      if (opts.toolName !== undefined) b.setToolName(opts.toolName);
+    }),
   ack: (cmdId: Uint8Array, status: number, appliedSeq = 0n) => enc(P.CommandAckBuilder, P.Kind.CommandAck, (b) => void b.setClientCmdId(cmdId).setStatus(status).setAppliedSeq(appliedSeq)),
   turn: (s: number, turnId: bigint, state: number) => enc(P.TurnStateChangedBuilder, P.Kind.TurnStateChanged, (b) => void b.setSessionId(sid(s)).setTurnId(turnId).setState(state)),
 };

@@ -98,6 +98,13 @@ function count(s: BorgClientSnapshot, key: keyof ClientCounters, by = 1): BorgCl
 const hex = bytesToHex;
 const optText = (has: boolean, v: string): string | undefined => (has ? v : undefined);
 
+/** v2 truncates approval text fields without a flag; refuse to answer near the limits. */
+const APPROVAL_TRUNCATED_NOTE = "This request may be truncated. Check the action in the terminal before deciding.";
+function approvalTruncated(title: string, detail: string, toolName: string | undefined): boolean {
+  const bytes = (text: string): number => new TextEncoder().encode(text).length;
+  return bytes(title) >= 247 || bytes(detail) >= 7997 || (toolName !== undefined && bytes(toolName) >= 117);
+}
+
 /** Drops undefined members so views satisfy exactOptionalPropertyTypes and stay JSON-clean. */
 type Clean<T> = { [K in keyof T as undefined extends T[K] ? never : K]: T[K] } & {
   [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined>;
@@ -450,6 +457,20 @@ function reduceFrame(s: BorgClientSnapshot, kind: number, lane: number, payload:
     }
     case K.ApprovalRequested: {
       const a = P.ApprovalRequested.decode(lane, payload);
+      if (
+        a.sessionId.length !== 16 ||
+        a.approvalId.length !== 16 ||
+        a.confirmationToken.length < 16 ||
+        a.confirmationToken.length > 256 ||
+        a.risk < P.RiskLevel.low ||
+        a.risk > P.RiskLevel.critical ||
+        a.title.length === 0 ||
+        a.detail.length === 0
+      ) {
+        return count(s, "decodeErrors");
+      }
+      const toolName = optText(a.hasToolName, a.toolName);
+      const blocked = approvalTruncated(a.title, a.detail, toolName) ? APPROVAL_TRUNCATED_NOTE : undefined;
       const view = clean({
         sessionId: hex(a.sessionId),
         approvalId: hex(a.approvalId),
@@ -459,7 +480,8 @@ function reduceFrame(s: BorgClientSnapshot, kind: number, lane: number, payload:
         risk: a.risk,
         confirmationToken: a.confirmationToken.slice(),
         expiresAtMs: Number(a.expiresAtMs),
-        toolName: optText(a.hasToolName, a.toolName),
+        toolName,
+        blocked,
       }) as ApprovalRequestView;
       return { ...s, approvals: withEntry(s.approvals, view.approvalId, view) };
     }

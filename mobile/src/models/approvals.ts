@@ -16,6 +16,8 @@ export interface ApprovalItem {
   readonly expiresAtMs: number;
   readonly countdown: string;
   readonly expired: boolean;
+  /** Request text may be truncated; review in the terminal and never answer here. */
+  readonly blocked?: string;
   /** An ApproveAction for it is in the outbox. */
   readonly answering: boolean;
 }
@@ -50,6 +52,7 @@ export function approvalQueue(s: BorgClientSnapshot, nowMs: number): ApprovalIte
       expiresAtMs: a.expiresAtMs,
       countdown: formatCountdown(a.expiresAtMs, nowMs),
       expired,
+      ...(a.blocked ? { blocked: a.blocked } : {}),
       answering: a.answeringCmdId !== undefined,
     };
   });
@@ -70,5 +73,6 @@ export function answerApproval(client: BorgClientApi, approvalId: string, choice
   if (!a) throw new ApprovalUnavailableError("This approval is no longer pending");
   if (a.answeringCmdId !== undefined) throw new ApprovalUnavailableError("An answer is already on its way");
   if (a.expiresAtMs > 0 && a.expiresAtMs <= nowMs) throw new ApprovalUnavailableError("This approval has expired");
+  if (a.blocked) throw new ApprovalUnavailableError(a.blocked);
   return client.approveAction(approvalId, CHOICE_DECISION[choice], note);
 }

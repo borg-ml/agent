@@ -74,20 +74,26 @@ export const F = {
         if (s !== undefined) b.setSessionId(sid(s));
       }),
     ),
-  approval: (s: number, approvalId: Uint8Array, token: Uint8Array, expiresAtMs = 2_000_000_000_000) =>
+  approval: (
+    s: number,
+    approvalId: Uint8Array,
+    token: Uint8Array,
+    opts: { readonly expiresAtMs?: number; readonly title?: string; readonly detail?: string; readonly risk?: number; readonly toolName?: string } = {},
+  ) =>
     frame(
       P.Kind.ApprovalRequested,
-      enc(P.ApprovalRequestedBuilder, P.Kind.ApprovalRequested, (b) =>
+      enc(P.ApprovalRequestedBuilder, P.Kind.ApprovalRequested, (b) => {
         void b
           .setSessionId(sid(s))
           .setApprovalId(approvalId)
           .setTurnId(3n)
-          .setTitle("Run rm")
-          .setDetail("rm -rf build")
-          .setRisk(P.RiskLevel.high)
+          .setTitle(opts.title ?? "Run rm")
+          .setDetail(opts.detail ?? "rm -rf build")
+          .setRisk(opts.risk ?? P.RiskLevel.high)
           .setConfirmationToken(token)
-          .setExpiresAtMs(BigInt(expiresAtMs)),
-      ),
+          .setExpiresAtMs(BigInt(opts.expiresAtMs ?? 2_000_000_000_000));
+        if (opts.toolName !== undefined) b.setToolName(opts.toolName);
+      }),
     ),
   ack: (cmdId: Uint8Array, status: number, appliedSeq = 0n) =>
     frame(P.Kind.CommandAck, enc(P.CommandAckBuilder, P.Kind.CommandAck, (b) => void b.setClientCmdId(cmdId).setStatus(status).setAppliedSeq(appliedSeq))),

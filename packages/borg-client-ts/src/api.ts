@@ -183,6 +183,7 @@ export abstract class BorgClientBase implements BorgClientApi {
     const id = toIdHex(approvalId);
     const a = this.getSnapshot().approvals.get(id);
     if (!a) throw new Error(`no pending approval ${id}`);
+    if (a.blocked) throw new Error(a.blocked);
     return this.command(P.ApproveActionBuilder, P.Kind.ApproveAction, { sessionId: a.sessionId, approvalId: id }, (b) => {
       b.setSessionId(toIdBytes(a.sessionId)).setApprovalId(toIdBytes(id)).setDecision(decision).setConfirmationToken(a.confirmationToken);
       if (note !== undefined) b.setNote(note);

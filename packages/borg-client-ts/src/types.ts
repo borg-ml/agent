@@ -149,6 +149,11 @@ export interface ApprovalRequestView {
   readonly confirmationToken: Uint8Array;
   readonly expiresAtMs: number;
   readonly toolName?: string;
+  /**
+   * Present when the daemon's wire fields may have been truncated. Such a request is
+   * visible for review but must never be answered from this client.
+   */
+  readonly blocked?: string;
   /** clientCmdId of an ApproveAction in flight for this approval. */
   readonly answeringCmdId?: string;
 }

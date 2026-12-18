@@ -39,6 +39,16 @@ describe("approvals", () => {
     expect(inboxCounts(client.getSnapshot()).pendingApprovals).toBe(4);
   });
 
+  test("truncated approval fields stay visible but cannot be answered", () => {
+    const { client, request } = online();
+    const token = new Uint8Array(48).fill(3);
+    const id = request(1, token, { detail: "d".repeat(7997) });
+    const q = approvalQueue(client.getSnapshot(), NOW);
+    expect(q[0]!.approvalId).toBe(id);
+    expect(q[0]!.blocked).toContain("truncated");
+    expect(() => answerApproval(client, id, "approve", NOW)).toThrow(/truncated/);
+  });
+
   test("echoes the exact 256-byte confirmationToken; refuses double, expired and unknown answers", () => {
     const { jsi, client, request } = online();
     const token = new Uint8Array(256).map((_, i) => (i * 151 + 7) & 0xff);
