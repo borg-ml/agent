@@ -10873,16 +10873,84 @@ impl Daemon {
         if left.len() == 0 {
             return None;
         }
+        // Dynamic and custom model ids that contain a slash keep their exact provider and id.
+        for cp in &self.settings.custom_providers {
+            for cm in &cp.models {
+                if cm.id.bytes() == left {
+                    return Some((cp.id.bytes().text(), left.text(), effort));
+                }
+            }
+        }
+        for e in &self.model_catalog {
+            if e.id.bytes() == left {
+                return Some((e.provider.bytes().text(), left.text(), effort));
+            }
+        }
+        mut slash := 0;
+        for k, b in &left {
+            if b == b'/' {
+                slash = k;
+                break;
+            }
+        }
+        if slash > 0 {
+            hint := left[0..slash].to_lower();
+            rest := &left[(slash + 1)..];
+            if rest.len() == 0 {
+                return None;
+            }
+            for cp in &self.settings.custom_providers {
+                if cp.id.bytes().to_lower() == hint {
+                    return Some((cp.id.bytes().text(), rest.text(), effort));
+                }
+            }
+            // OpenCode, OpenCode Go and Mistral Vibe model ids include their provider prefix.
+            if (hint == b"opencode-go") || (hint == b"opencode") {
+                return Some((hint.text(), left.text(), effort));
+            }
+            if (hint == b"mistral-vibe") || (hint == b"mistral_vibe") {
+                return Some(("mistral-vibe".to_string(), left.text(), effort));
+            }
+            // OpenRouter/Vercel raw ids can contain a slash; router ids keep the provider prefix.
+            if (hint == b"openrouter") || (hint == b"vercel") {
+                mut nested := false;
+                for b in rest {
+                    if b == b'/' {
+                        nested = true;
+                    }
+                }
+                return Some((hint.text(), if nested { rest.text() } else { left.text() }, effort));
+            }
+            if (hint == b"claude") || (hint == b"anthropic") || (hint == b"openai") || (hint == b"codex") {
+                return Some((hint.text(), rest.text(), effort));
+            }
+            if (hint == b"gemini") || (hint == b"google") || (hint == b"antigravity") || (hint == b"acp") {
+                return Some(("gemini".to_string(), rest.text(), effort));
+            }
+            if (hint == b"kimi") || (hint == b"glm") || (hint == b"qwen") || (hint == b"grok") || (hint == b"muse") || (hint == b"mistral") {
+                return Some((hint.text(), rest.text(), effort));
+            }
+            return None;
+        }
+        low := left.to_lower();
+        if (low == b"claude") || (low == b"anthropic") || (low == b"openai") || (low == b"codex") || (low == b"gemini") || (low == b"google") || (low == b"antigravity") || (low == b"acp") {
+            prov := if low == b"codex" {
+                "openai".to_string()
+            } else if (low == b"google") || (low == b"antigravity") || (low == b"acp") {
+                "gemini".to_string()
+            } else {
+                low.text()
+            };
+            model := provider_default_model(prov.bytes());
+            if model.len() > 0 {
+                return Some((prov, model, effort));
+            }
+        }
         prov := self.infer_provider_for_model(left);
         if prov.len() > 0 {
             return Some((prov, left.text(), effort));
         }
-        p := left.to_lower().text();
-        model := provider_default_model(p.bytes());
-        if model.len() == 0 {
-            return None;
-        }
-        Some((p, model, effort))
+        None
     }
 
     // Whether the Claude or OpenAI credential a route would spend is an API key.
@@ -23011,6 +23079,11 @@ impl Daemon {
                 return derr(b"[models] fallback uses chain: includes or billing opt-ins; edit agent.toml by hand");
             }
             models := jget_strs(params, b"models");
+            for spec in &models {
+                if self.route_target(spec.bytes()) == None {
+                    return derr(f"fallback route `{spec.text()}` names no known model or provider; use model@effort or provider/model@effort".bytes());
+                }
+            }
             self.edit_user_config(&string["models".to_string(), "fallback".to_string()], Some(borg_config::strings_toml(&models)))?;
             return self.settings_json(si);
         }

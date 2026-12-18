@@ -13,7 +13,7 @@ change it. Only when no route in the chain is left does the turn fail.
 
 ```toml
 [models]
-fallback = ["claude-opus-5-5@max", "gpt-6.2-sol@xhigh", "opencode-go/deepseek-v4.1"]
+fallback = ["claude-opus-5-5@max", "gpt-6.2-sol@xhigh", "opencode-go/deepseek-v4.1-flash"]
 ```
 
 A new session started without `--provider` or `--model` begins on the model the
@@ -28,7 +28,7 @@ Each entry is a route: `model`, `model@effort`, `provider/model@effort` or
 
 - `claude-opus-5-5@max` runs Claude (subscription) at `max` effort.
 - `gpt-6.2-sol@xhigh` runs Codex at `xhigh` effort.
-- `opencode-go/deepseek-v4.1` runs OpenCode Go's DeepSeek model.
+- `opencode-go/deepseek-v4.1-flash` runs OpenCode Go's DeepSeek model.
 - `anthropic/claude-opus-5-5` names the Anthropic API lane explicitly, which is
   a different route from the Claude subscription even for the same model.
 
@@ -45,7 +45,7 @@ fallback = ["claude-opus-5-5@max", "chain:subscriptions", "chain:cheap"]
 
 [models.chains]
 subscriptions = ["gpt-6.2-sol@xhigh"]
-cheap = ["opencode-go/deepseek-v4.1"]
+cheap = ["opencode-go/deepseek-v4.1-flash"]
 ```
 
 ## Billing

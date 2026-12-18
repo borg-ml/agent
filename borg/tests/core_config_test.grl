@@ -199,7 +199,7 @@ usage_limit_auto_resume = false
 fallback = [\"claude-opus-5-5@max\", \"chain:subscriptions\", \"chain:paid\", \"claude-opus-5-5@max\"]
 [models.chains]
 subscriptions = [\"gpt-6-sol@xhigh\", \"chain:inner\"]
-inner = [\" opencode-go/deepseek-v4.1 \"]
+inner = [\" opencode-go/deepseek-v4.1-flash \"]
 paid = [{ route = \"anthropic/claude-opus-5-5\", allow_api_billing = true }, \"gpt-6-sol@xhigh\"]
 [custom_section]
 anything = 1
@@ -217,7 +217,7 @@ anything = 1
     check(t, routes.len() == 4, "config: chains expand and duplicates keep their first place");
     if routes.len() == 4 {
         check(t, routes[0].spec == "claude-opus-5-5@max" && routes[1].spec == "gpt-6-sol@xhigh", "config: expansion order");
-        check(t, routes[2].spec == "opencode-go/deepseek-v4.1" && !routes[2].allow_api_billing, "config: nested chain, trimmed");
+        check(t, routes[2].spec == "opencode-go/deepseek-v4.1-flash" && !routes[2].allow_api_billing, "config: nested chain, trimmed");
         check(t, routes[3].spec == "anthropic/claude-opus-5-5" && routes[3].allow_api_billing, "config: API billing only where a route opts in");
         mut billed: u64 = 0;
         for r in &routes {

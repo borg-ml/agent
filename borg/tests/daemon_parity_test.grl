@@ -263,6 +263,39 @@ fn journal(d: &rt_daemon::Daemon, raw: &[u8]) -> Journal {
     j
 }
 
+// A fallback route whose login expired (Opus) must not stop the chain: the turn continues on
+// the next route, OpenCode Go's DeepSeek V4.1 Flash.
+fn test_fallback_skips_unavailable_route(t: &mut Tally, mock: &str) {
+    root := tmp_root("fallback");
+    prov_auth::write_secret_file(&f"{root}/home/.claude/.credentials.json", &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-OLD\",\"refreshToken\":\"\",\"expiresAt\":{prov_auth::now_ms() - 60000},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}},\"borgClaudeSubscription\":{{\"accountUuid\":\"acct-test-1\",\"organizationUuid\":\"org-test-1\"}}}}".bytes()) ?? ();
+    write_text(&f"{root}/cfg/agent.toml", "[models]\nfallback = [\"claude-opus-5-5@xhigh\", \"opencode-go/deepseek-v4.1-flash@high\"]\n");
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "nonesuch".to_string();
+    cfg.model = "none".to_string();
+    cfg.env.push(hdr("OPENCODE_GO_API_KEY", "sk-go-flash"));
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    raw := rt_daemon::new_uuid();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"fallback", b"nonesuch", b"none").expect("create_session succeeds");
+    base := seen(mock).len();
+    d.submit_prompt(si, b"FALLBACK_CHAIN_PROBE", false);
+    check(t, spin_idle(&mut d, si, 15000), "fallback: turn completed past unavailable Opus");
+    j := journal(&d, &raw);
+    check(t, contains(j.text.bytes(), b"continuing this turn on claude-opus-5-5") && contains(j.text.bytes(), b"Claude subscription login expired"), f"fallback: Opus was tried and reported its expired login ({j.text})");
+    check(t, contains(j.text.bytes(), b"continuing this turn on opencode-go/deepseek-v4.1-flash") && contains(j.text.bytes(), b"Chat lane says hi."), f"fallback: chain advanced past unavailable Opus to OpenCode Go DeepSeek V4.1 Flash ({j.text})");
+    mut called := "".to_string();
+    all := seen(mock);
+    for k in base..all.len() {
+        if text_at(&all[k], b"path").starts_with("/v1/chat/completions") && contains(text_at(&all[k], b"body").bytes(), b"FALLBACK_CHAIN_PROBE") {
+            called = text_at(&body_of(&all[k]), b"model");
+        }
+    }
+    check(t, called == "deepseek-v4.1-flash", f"fallback: provider received the stripped OpenCode Go model id ({called})");
+    ctx := d.session_settings_json(si);
+    check(t, (text_at(&ctx, b"provider") == "opencode-go") && (text_at(&ctx, b"model") == "opencode-go/deepseek-v4.1-flash"), "fallback: the session stays on the selected Go route");
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 // ---- 1: thinking, ultrathink, OAuth auto-refresh and key-billed lanes on the wire ---------------
 
 fn test_thinking(t: &mut Tally, mock: &str) {
@@ -955,6 +988,9 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, sub(&p, b"pinned_models").len() == 2, "settings: pinned models persisted");
     fb := control_ok(&mut ctl, &mut d, t, "settings.set_fallback_chain", "{\"models\":[\"claude-opus-5-5@max\",\"gpt-6-sol@xhigh\"]}", &none);
     check(t, (sub(&fb, b"fallback_chain").len() == 2) && rt_daemon::jget_bool(&fb, b"fallback_editable"), "settings: fallback chain persisted");
+    bad_fb := control(&mut ctl, &mut d, t, "settings.set_fallback_chain", "{\"models\":[\"deepseek-v4.1-flash@high\"]}", &none);
+    check(t, !rt_daemon::jget_bool(&bad_fb, b"ok") && contains(text_at(&bad_fb, b"error").bytes(), b"names no known model or provider"), "settings: fallback route with no known provider is rejected");
+    check(t, (d.settings.models.fallback.len() == 2), "settings: rejected fallback route leaves the chain unchanged");
 
     k := control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"openrouter\",\"account\":\"work\",\"api_key\":\"sk-or-test-1234567890\"}", &none);
     orl := lane_of(&sub(&k, b"lanes"), b"openrouter");
@@ -2251,6 +2287,7 @@ fn main() -> u64 {
     mut mc := child;
     check(&mut t, mock.len() > 0, "mock provider started");
     test_thinking(&mut t, &mock);
+    test_fallback_skips_unavailable_route(&mut t, &mock);
     test_keyed_turn_login(&mut t, &mock);
     test_narration(&mut t, &mock);
     test_control(&mut t, &mock);
