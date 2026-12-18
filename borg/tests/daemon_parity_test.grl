@@ -1145,6 +1145,15 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(json::to_text(&sub(&other, b"report")).bytes(), b"\"used_percent\":13"), "usage: reads the requested inactive subscription");
     control_ok(&mut ctl, &mut d, t, "usage.redeem_reset", "{\"lane\":\"claude\",\"account\":\"spare\",\"program\":\"cedar_ember\",\"grant_id\":\"spare\"}", &none);
     check(t, read_text(&f"{root}/home/.borg/credentials.json") == before, "usage and reset leave the selected login and billing alone");
+    muse_bin := f"{root}/bin";
+    write_text(&f"{muse_bin}/muse", "#!/bin/sh\nprintf '%s\\n' '{\"allowance\":{\"tier\":\"Test Tier\",\"window\":{\"usedPercent\":42,\"resetsAtMs\":2000000000000},\"weekly\":{\"usedPercent\":7,\"resetsAtMs\":2100000000000}},\"hint\":null,\"reason\":null,\"schemaVersion\":1}'\n");
+    process::run(&[b"chmod".copy(), b"+x".copy(), f"{muse_bin}/muse".bytes().copy()]).ignore();
+    orig_path := get_env(b"PATH");
+    set_env("PATH", f"{muse_bin}:{orig_path}".bytes());
+    muse_rep := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"muse\",\"report\":true}", &none);
+    set_env("PATH", orig_path.bytes());
+    muse_report := json::to_text(&sub(&muse_rep, b"report"));
+    check(t, !rt_daemon::jget_bool(&sub(&muse_rep, b"report"), b"unsupported") && contains(muse_report.bytes(), b"\"plan\":\"Test Tier\"") && contains(muse_report.bytes(), b"\"label\":\"Window\",\"used_percent\":42") && contains(muse_report.bytes(), b"\"label\":\"Weekly\",\"used_percent\":7") && contains(muse_report.bytes(), b"\"resets_at_ms\":2000000000000"), f"usage: Muse limits come from muse usage --json ({muse_report})");
     control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"opencode\",\"kind\":\"subscription\",\"account\":\"red\",\"api_key\":\"sk-go-red\"}", &none);
     control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"opencode\",\"kind\":\"subscription\",\"account\":\"blue\",\"api_key\":\"sk-go-blue\"}", &none);
     keys_before := read_text(&f"{root}/home/.borg/credentials.json");

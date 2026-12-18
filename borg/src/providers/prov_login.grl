@@ -1019,6 +1019,58 @@ pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
     v
 }
 
+// Muse quota from the Muse CLI (`muse usage --json`), read within 10 s.
+pub fn fetch_muse_usage() -> prov_auth::AuthError!json::Value {
+    unavailable := "Muse usage is unavailable; run muse login on this host";
+    mut argv := string[];
+    argv.push("muse".text());
+    argv.push("usage".text());
+    argv.push("--json".text());
+    mut keys := string[];
+    mut vals := string[];
+    mut child := match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
+        c: prov_router::Child => c,
+        e: prov_router::NetError => {
+            return prov_auth::AuthError::Io("start muse; install the Muse CLI".text());
+        }
+    };
+    deadline := host::now_ms() + 10000;
+    mut doc: json::Value? = None;
+    while doc.is_none() {
+        now := host::now_ms();
+        if now >= deadline {
+            break;
+        }
+        match child.read_line(deadline - now) {
+            line: string => {
+                if let Some(v) = prov_types::parse_json(line.bytes().trim()) {
+                    if prov_types::is_object(&v) {
+                        doc = Some(v);
+                    }
+                }
+            },
+            e: prov_router::NetError => {
+                break;
+            }
+        }
+    }
+    code := child.close(2000);
+    let Some(v) = doc else {
+        return prov_auth::AuthError::Io(unavailable.text());
+    };
+    if (code != 0) && (code != -1) {
+        return prov_auth::AuthError::Io(unavailable.text());
+    }
+    if v.get("allowance").is_none() {
+        reason := prov_types::text_of(&v, "reason");
+        if reason.len() > 0 {
+            return prov_auth::AuthError::Io(reason);
+        }
+        return prov_auth::AuthError::Io(unavailable.text());
+    }
+    v
+}
+
 // ---- Vendor CLI sign-in ----------------------------------------------------------------------
 
 // A sign-in that belongs to the vendor's own CLI (Gemini through `agy`, Grok, Muse), streamed

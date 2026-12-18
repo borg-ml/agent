@@ -22842,7 +22842,38 @@ impl Daemon {
             self.record_usage_ok(id.bytes(), who.bytes(), norm, now);
             return ();
         }
-        provider := prov_auth::oauth_provider(lane) ?? return derr(b"live usage is reported for Claude, ChatGPT, Gemini, OpenCode Go, and Mistral Vibe subscriptions");
+        if lane == .Muse {
+            mut who := account.text();
+            if who.len() == 0 {
+                for a in &auth.key_accounts(lane, .Subscription) {
+                    if a.active {
+                        who = a.name.bytes().text();
+                        break;
+                    }
+                }
+            }
+            if who.len() == 0 { who = "default".text(); }
+            if !explicit {
+                if let Some(i) = self.find_usage_idx(id.bytes(), who.bytes()) {
+                    if (self.usage[i].attempted_ms > 0) && (now < self.usage[i].attempted_ms + 60000) {
+                        return ();
+                    }
+                }
+            }
+            match prov_login::fetch_muse_usage() {
+                data: json::Value => {
+                    norm := muse_usage(&data, now);
+                    self.record_usage_ok(id.bytes(), who.bytes(), norm, now);
+                    return ();
+                },
+                e: prov_auth::AuthError => {
+                    msg := e.message();
+                    self.record_usage_err(id.bytes(), who.bytes(), msg.bytes(), now);
+                    return derr(msg.bytes());
+                }
+            }
+        }
+        provider := prov_auth::oauth_provider(lane) ?? return derr(b"live usage is reported for Claude, ChatGPT, Gemini, Muse, OpenCode Go, and Mistral Vibe subscriptions");
         cred := self.quota_credential(&mut auth, lane, account, now)?;
         active := cred.account.bytes().text();
         if !explicit && (provider == .Claude) {
@@ -23147,7 +23178,7 @@ impl Daemon {
         };
         id := prov_auth::lane_id(lane).to_string();
         label := prov_auth::lane_label(lane).to_string();
-        unsupported := (lane == .OpenRouter) || (lane == .Vercel) || (lane == .Grok) || (lane == .Muse);
+        unsupported := (lane == .OpenRouter) || (lane == .Vercel) || (lane == .Grok);
         if unsupported {
             return unsupported_usage(id.bytes(), label.bytes(), b"api_key", sess_j);
         }
@@ -23181,6 +23212,7 @@ impl Daemon {
                 }
             }
         }
+        if (lane == .Muse) && (active_acct.len() == 0) { active_acct = "default".to_string(); }
         lookup_acct := if lane == .Gemini { "".to_string() } else { active_acct.bytes().text() };
         mut entry_idx: u64? = None;
         if billing != "api_key" { entry_idx = self.find_usage_idx(id.bytes(), lookup_acct.bytes()); }
@@ -24764,6 +24796,40 @@ fn classify_codex_redeem(resp: &json::Value) -> (bool, string, string) {
 
 // Preserves every raw provider field while appending normalized `windows`, `plan`, `detail`,
 // `available`, `banked`, `banked_count`, `usable_count`, `next_expires_at_ms`, and `extra_usage_available`.
+fn muse_usage(data: &json::Value, now: u64) -> json::Value {
+    mut plan := "Muse".to_string();
+    mut windows := json::Value[];
+    mut avail := "unknown".to_string();
+    if let Some(al) = data.get("allowance") {
+        t := jget_str(al, b"tier");
+        if t.len() > 0 { plan = t; }
+        mut exhausted := false;
+        if let Some(w) = al.get("window") {
+            windows.push(jobj(json::Member[jm("label", jstr(b"Window")), jm("used_percent", jint(jget_u64(w, b"usedPercent", 0))), jm("resets_at_ms", jint(jget_u64(w, b"resetsAtMs", 0)))]));
+            if jget_u64(w, b"usedPercent", 0) >= 100 { exhausted = true; }
+        }
+        if let Some(w) = al.get("weekly") {
+            windows.push(jobj(json::Member[jm("label", jstr(b"Weekly")), jm("used_percent", jint(jget_u64(w, b"usedPercent", 0))), jm("resets_at_ms", jint(jget_u64(w, b"resetsAtMs", 0)))]));
+            if jget_u64(w, b"usedPercent", 0) >= 100 { exhausted = true; }
+        }
+        if windows.len() > 0 {
+            avail = if exhausted { "exhausted".to_string() } else { "available".to_string() };
+        }
+    }
+    jobj(json::Member[
+        jm("plan", jstr(plan.bytes())),
+        jm("detail", jstr(b"")),
+        jm("available", jstr(avail.bytes())),
+        jm("windows", json::Value::Array(windows)),
+        jm("banked", json::Value::Array(json::Value[])),
+        jm("banked_count", jint(0)),
+        jm("usable_count", jint(0)),
+        jm("next_expires_at_ms", jint(0)),
+        jm("extra_usage_available", jbool(false)),
+        jm("fetched_at_ms", jint(now))
+    ])
+}
+
 fn mistral_vibe_usage(data: &json::Value, now: u64) -> json::Value {
     plan_name := jget_str(data, b"plan_name");
     mut summary := if plan_name.len() > 0 { plan_name } else { jget_str(data, b"plan_type") };

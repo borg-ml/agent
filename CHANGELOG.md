@@ -6,6 +6,9 @@ Git comparison.
 ## Unreleased (since 0.28.0)
 
 ## 0.28.0 (2026-12-18)
+- Muse account limits are now reported in `/usage` and Accounts instead of showing as not
+  exposed: Borg reads the Muse CLI's allowance (`muse usage --json`) for the tier,
+  window and weekly usage.
 - Removing or replacing a custom provider key no longer deletes its secret before the
   config write: a failed save restores the credential store and leaves the provider
   unchanged, so the operation can be retried.
