@@ -1,4 +1,5 @@
 module ui_sessions;
+use ui_team;
 use fs;
 use json;
 use borg_paths;
@@ -64,6 +65,7 @@ pub struct Browser {
     gen: u64 = 0,
     buffer: u8[],
     pub rows: Row[],
+    pub team: ui_team::Agent[] = [],
     pub images: ui_images::Cache,
     pub transcript: ui_transcript::Transcript,
     pub cursor: u64 = 0,
@@ -459,6 +461,7 @@ impl Browser {
     // Even an in-memory outbox replays on Welcome. On uncertain delivery,
     // retire the handle before reconnecting and restore only the subscription.
     fn uncertain(&mut self) -> bool {
+        self.team.clear();
         self.approvals.clear();
         self.upload = None;
         self.conn.failed = true;
@@ -504,6 +507,7 @@ impl Browser {
         self.running = false;
         self.error = "".to_string();
         self.transcript.clear();
+        self.team.clear();
         self.active = id;
         self.live = false;
         self.dirty = true;
@@ -585,6 +589,7 @@ impl Browser {
                 } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
                     self.images.reset();
                     self.approvals.clear();
+                    self.team.clear();
                     self.conn.failed = true; // Never flush a retired generation.
                     if self.conn.fd() >= 0 { self.conn.close(); }
                     if self.pending { return self.uncertain(); }
@@ -633,6 +638,10 @@ impl Browser {
                         self.cancel_review();
                         self.fail("Invalid cell review");
                     }
+                } else if e.type == ffi_client::BorgEventType::SubagentTreeDelta.u32() && self.online && e.session_id == self.active.bytes {
+                    bytes := e.capnp.to_vec<u8>(e.capnp_len);
+                    ui_team::apply(&mut self.team, &self.active, &bytes);
+                    self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::TurnStateChanged.u32() && e.session_id == self.active.bytes {
                     self.know_turn = true;
                     self.turn = e.turn_id;

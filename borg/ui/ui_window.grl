@@ -236,6 +236,13 @@ impl Window {
         }, rgb);
     }
 
+    pub fn vertical(&self, x: i64, y: i64, rgb: u32) {
+        self.physical(ui_geometry::Rect {
+            x: ui_geometry::pixel(x.f64(), self.scale), y: ui_geometry::pixel(y.f64(), self.scale),
+            w: 1, h: ui_geometry::pixel((self.height + 1).f64(), self.scale)
+        }, rgb);
+    }
+
     fn physical(&self, rect: ui_geometry::Rect, rgb: u32) {
         self.color(rgb);
         s := self.scale;

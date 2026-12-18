@@ -29,6 +29,11 @@ session search, transcript navigation and the cell editor. For example, type
 Enter opens and Esc returns with your draft and focus intact. The picker
 cannot send a draft, run a cell or approve a request.
 
+In chat, **F6** or **Agents** toggles a live, read-only list of child agents.
+Drag the divider to resize. Alt+Page Up / Page Down page through longer teams.
+On narrow windows the roster replaces the conversation until you close it
+with Esc or F6. Use the TUI to open or steer a child thread.
+
 To change navigation shortcuts, create `~/.config/borg/v2/ui-keys.toml`
 (under `$XDG_CONFIG_HOME` if set) and restart. For example:
 

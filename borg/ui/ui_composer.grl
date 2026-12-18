@@ -74,13 +74,13 @@ impl Composer {
         app.dirty = true;
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool) -> i64 {
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64) -> i64 {
         if self.sent && !app.pending {
             if app.error.len() == 0 { self.editor = ui_edit::multiline(); self.image = ui_attachment::Image { .. }; }
             self.sent = false;
         }
-        width := (w.width - 48).min(780);
-        x := (w.width - width) / 2;
+        width := (span - 48).min(780);
+        x := (span - width) / 2;
         height := w.height;
         s := w.scale;
         code := self.runtime.len() > 0;

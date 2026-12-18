@@ -399,9 +399,9 @@ impl Reader {
         0
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64) {
-        width := (w.width - 48).min(780);
-        left := (w.width - width) / 2;
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64, span: i64) {
+        width := (span - 48).min(780);
+        left := (span - width) / 2;
         height := bottom - 64;
         app.images.prepare(w);
         t := &app.transcript;

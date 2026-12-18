@@ -5,6 +5,7 @@ use ui_geometry;
 use ui_rows;
 use ui_reading;
 use ui_sessions;
+use ui_team;
 use ui_drafts;
 use ui_switch;
 use ui_switch::Action;
@@ -114,6 +115,7 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
 
 fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut ui_drafts::Store) -> bool {
     w.resize();
+    mut pane := ui_team::Pane { .. };
     mut reading := false;
     mut opening := false;
     keys := ui_switch::bindings();
@@ -133,6 +135,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if !app.pump() { return false; }
         if !reading && (app.take_created() || (opening && app.online && app.cursor < app.rows.len())) {
             reading = true;
+            pane = ui_team::Pane { size: pane.size, .. };
             if !app.resume() { return false; }
             reader = ui_reading::new();
             draft = drafts.len();
@@ -177,27 +180,41 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 w.label(24, 32, 84, "‹  Sessions", ACCENT, 14.0, 500.0);
+                show := !editing && (pane.open || app.team.len() > 0) && (width >= 560 || app.first_approval(&app.active).is_none());
+                if show {
+                    title := if pane.open { "Hide   F6".text() } else { f"Agents   {app.team.len()}" };
+                    w.label(width-166, 32, 94, &title, ACCENT, 14.0, 500.0);
+                    w.describe(.Button, &title, "", false, width-166, 16, 94, 22);
+                }
                 if !editing && app.first_approval(&app.active).is_some() {
                     w.label(122, 33, width - 196, "F8   Review approval", 0xffb28a, 15.0, 550.0);
-                } else if app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id) {
-                    w.label(122, 33, width - 218, &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
+                } else if (!show || width >= 460) && app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id) {
+                    w.label(122, 33, width - (if show { 298 } else { 218 }).i64(), &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
                 }
                 status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
                 w.describe(.Button, "Sessions", "", false, 24, 16, 84, 22);
                 w.describe(.Status, status, "", false, width-66, 16, 60, 22);
                 w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
                 w.divider(49, EDGE);
-                bottom := if editing { cell.paint(w, app, true) } else { drafts[draft].paint(w, app, reader.target == 0) };
+                chat := if editing { width } else { pane.left(width) };
+                if chat < width { pane.paint(w, &app.team); }
+                if chat == 0 {
+                    if drafts[draft].composing() { drafts[draft].cancel(); }
+                    w.present();
+                    app.dirty = false;
+                    continue;
+                }
+                bottom := if editing { cell.paint(w, app, true, width) } else { drafts[draft].paint(w, app, reader.target == 0, chat) };
                 store.observe(drafts[draft].text());
-                reader.paint(w, app, bottom);
+                reader.paint(w, app, bottom, chat);
                 if reader.target != 0 && !editing && app.error.len() == 0 {
-                    x := (width - (width - 48).min(780)) / 2;
-                    w.fill(rect(x, height - 33, width - 2 * x, 30), BG);
+                    x := (chat - (chat - 48).min(780)) / 2;
+                    w.fill(rect(x, height - 33, chat - 2 * x, 30), BG);
                     hint := if !reader.visible() { f"{ui_switch::hint(keys.next)}   Next heading    Esc   Draft" }
                         else { f"Enter   Open / toggle    Esc   Draft    {ui_switch::hint(keys.next)} / {ui_switch::hint(keys.previous)}   Next / previous    Ctrl+C   Copy text" };
-                    w.label(x, height - 17, width - 2 * x, &hint, ACCENT, 13.0, 450.0);
+                    w.label(x, height - 17, chat - 2 * x, &hint, ACCENT, 13.0, 450.0);
                 }
-                if app.live && app.transcript.len() == 0 { w.label(24, 88, width - 48, "No messages yet", MUTED, 15.0, 400.0); }
+                if app.live && app.transcript.len() == 0 { w.label(24, 88, chat - 48, "No messages yet", MUTED, 15.0, 400.0); }
                 w.present();
             } else { list = draw(w, app, &mut search, keys, list.first); }
             app.dirty = false;
@@ -215,6 +232,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             app.dirty = true;
         }
         if e.kind == 0x401 || e.kind == 0x300 { reader.interrupt(); }
+        if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 { pane.dragging = false; }
         // Held picker keys must not edit, submit or dismiss the view they open.
         if e.kind == 0x300 && (e.code == 40 || e.code == 41) && e.repeat != 0 { continue; }
         if consent.serial != 0 {
@@ -298,7 +316,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                     continue;
                 }
-                if e.code == 41 { action = Action::Back; }
+                if e.code == 63 && e.repeat == 0 && (mods & 0xfc3) == 0 { action = Action::Team; }
+                if e.code == 41 { action = if pane.open { Action::Team } else { Action::Back }; }
                 if e.code == 62 && e.repeat == 0 { action = Action::Cell; }
             }
             if action == Action::Idle {
@@ -315,6 +334,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 search.begin(app);
                 if !reading { w.typing(true); }
             }
+            if action == Action::Team { pane.open = !pane.open; }
             if action == Action::Create { app.create(); }
             if action == Action::Back {
                 if reader.target != 0 { reader.target = 0; }
@@ -324,6 +344,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if action == Action::Earlier { reader.step = -8; }
             if action == Action::Later { reader.step = 8; }
             if action == Action::Follow { reader = ui_reading::new(); }
+            if pane.left(w.width) == 0 && action != Action::Team { pane.open = false; }
             if action == Action::Cell { reader.clear_selection(); editing = cell.edit(app, 0); }
             continue;
         }
@@ -361,6 +382,21 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
                 continue;
             }
+            chat := pane.left(w.width);
+            if pane.open {
+                if pane.dragging && (e.kind == 0x400 || e.kind == 0x402) {
+                    if e.kind == 0x402 || (e.code & 1) == 0 { pane.dragging = false; }
+                    else if w.coordinates(&mut e) { pane.size = (w.width-e.x.i64()).clamp(240, 520); }
+                    app.dirty = true;
+                    continue;
+                }
+                if e.kind == 0x300 && (e.code == 75 || e.code == 78) && (e.y.to_bits() & 0x300) != 0 {
+                    pane.page(e.code == 75, w.height, app.team.len());
+                    app.dirty = true;
+                    continue;
+                }
+                if chat == 0 && e.kind != 0x401 { continue; }
+            }
             if e.kind == 0x1000 {
                 if reader.target == 0 { drafts[draft].attach(app, &w.drop_path(e)); }
                 continue;
@@ -377,7 +413,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if reader.dragging && (e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1)) {
                 if e.kind == 0x400 && (e.code & 1) == 0 { reader.dragging = false; continue; }
-                if w.coordinates(&mut e) && reader.select(e.x.i64(), e.y.i64(), w.width, false) { app.dirty = true; }
+                if w.coordinates(&mut e) && reader.select(e.x.i64(), e.y.i64(), chat, false) { app.dirty = true; }
                 if e.kind == 0x402 { reader.dragging = false; }
                 continue;
             }
@@ -416,14 +452,25 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                if pane.open && e.y >= 50.0 && e.x.i64() >= chat-6 {
+                    pane.dragging = chat > 0 && e.x.i64() < chat + 6;
+                    app.dirty = true;
+                    continue;
+                }
                 reader.clear_selection();
                 reader.target = 0;
-                block := reader.heading(e.x.i64(), e.y.i64(), w.width);
+                if !drafts[draft].composing() && e.y < 50.0 && e.x.i64() >= w.width-166 && e.x.i64() < w.width-72 && (pane.open || app.team.len() > 0) &&
+                    (w.width >= 560 || app.first_approval(&app.active).is_none()) {
+                    pane.open = !pane.open;
+                    app.dirty = true;
+                    continue;
+                }
+                block := reader.heading(e.x.i64(), e.y.i64(), chat);
                 if block != 0 && !drafts[draft].composing() {
                     editing = activate(block, &mut reader, app, &mut cell, &mut viewer);
                 }
                 else if e.x < 112.0 && e.y < 50.0 && !app.pending { reading = false; }
-                else if !reader.select(e.x.i64(), e.y.i64(), w.width, true) { drafts[draft].click(app, e.x.i64(), e.y.i64(), w.scale); }
+                else if !reader.select(e.x.i64(), e.y.i64(), chat, true) { drafts[draft].click(app, e.x.i64(), e.y.i64(), w.scale); }
                 app.dirty = true;
             }
             if !reading {

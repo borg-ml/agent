@@ -1,0 +1,102 @@
+module ui_team;
+use borg_proto;
+use ui_geometry;
+use ui_window;
+use borg_types;
+
+pub struct Agent {
+    id: u8[],
+    pub name: string,
+    pub model: string,
+    pub state: string,
+    pub tint: u32
+}
+
+fn phase(state: u16, hint: &str) -> (string, u32) {
+    if state == borg_proto::TURN_STATE_RUNNING { return ("Running".text(), 0x76dfc2); }
+    if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { return ("Approval".text(), 0xffb28a); }
+    if state == borg_proto::TURN_STATE_AWAITING_INPUT {
+        if hint == "parked_on_watchers" { return ("Watching".text(), 0xa5bdf6); }
+        return ("Waiting".text(), 0xa5bdf6);
+    }
+    if state == borg_proto::TURN_STATE_FAILED { return ("Failed".text(), 0xff9c9c); }
+    if state == borg_proto::TURN_STATE_CANCELLED {
+        if hint == "exited" { return ("Exited".text(), 0x97a5b5); }
+        return ("Stopped".text(), 0x97a5b5);
+    }
+    if state == borg_proto::TURN_STATE_IDLE { return ("Idle".text(), 0x97a5b5); }
+    ("Pending".text(), 0x97a5b5)
+}
+
+// Subscribe snapshots and subsequent updates arrive on the same lane. A
+// snapshot can span several frames. Never treat a batch as the whole team.
+pub fn apply(rows: &mut Agent[], root: &borg_types::Uuid, bytes: &[u8]) {
+    m := borg_proto::Message::parse(bytes) ?? return;
+    m.validate(borg_proto::DESC_SUBAGENT_TREE_DELTA) ?? return;
+    d := borg_proto::SubagentTreeDelta::root(&m);
+    if root.is_nil() || d.session_id() != root.as_slice() { return; }
+    up := d.upserts();
+    for i in up.len() {
+        n := up.get(i);
+        if n.agent_id().len() != 16 || n.agent_id() == root.as_slice() { continue; }
+        mut at := rows.len();
+        for j in rows.len() {
+            if rows[j].id == n.agent_id() { at = j; break; }
+        }
+        (label, tint) := phase(n.state().u16(), n.summary());
+        item := Agent { id: n.agent_id().copy(), name: n.name().to_string(), state: label, model: n.model().to_string(), tint };
+        if at == rows.len() { rows.push(item); }
+        else { rows[at] = item; }
+    }
+    gone := d.removed();
+    for i in gone.len() {
+        for j in rows.len() {
+            if rows[j].id == gone.data(i) { rows.remove(j); break; }
+        }
+    }
+}
+
+pub struct Pane {
+    pub open: bool = false,
+    pub dragging: bool = false,
+    pub size: i64 = 280,
+    pub first: u64 = 0
+}
+
+impl Pane {
+    pub fn left(&self, width: i64) -> i64 {
+        if !self.open { return width; }
+        if width < 600 { return 0; }
+        width - self.size.clamp(240, (width - 360).min(520))
+    }
+
+    pub fn page(&mut self, up: bool, height: i64, count: u64) {
+        page := ((height - 118).max(52) / 52).u64();
+        self.first = if up { self.first - self.first.min(page) } else { (self.first + page).min(count - count.min(page)) };
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, rows: &Agent[]) {
+        x := self.left(w.width);
+        span := w.width - x;
+        w.fill(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x151b22);
+        if x > 0 {
+            w.vertical(x, 50, if self.dragging { 0x76dfc2 } else { 0x384351 });
+            w.fill(ui_geometry::Rect { x: x-1, y: w.height/2, w: 3, h: 32 }, 0x576573);
+        }
+        w.label(x+16, 78, span-32, "Agents", 0xe4e9ef, 16.0, 550.0);
+        page := ((w.height - 118).max(52) / 52).u64();
+        self.first = self.first.min(rows.len() - rows.len().min(page));
+        if rows.len() == 0 { w.label(x+16, 114, span-32, "No agents", 0x97a5b5, 14.0, 400.0); }
+        for j in page.min(rows.len()) {
+            a := &rows[self.first+j];
+            y := 112 + j.i64()*52;
+            if w.accessible { w.describe(.Status, &f"{a.name}   {a.state}   {a.model}", "", false, x+16, y-17, span-32, 44); }
+            w.label(x+16, y, span-32, &a.name, 0xe4e9ef, 14.0, 500.0);
+            w.label(x+16, y+19, 76, &a.state, a.tint, 13.0, 500.0);
+            w.label(x+96, y+19, span-112, &a.model, 0x97a5b5, 13.0, 400.0);
+        }
+        if rows.len() > page {
+            w.label(x+16, w.height-15, span-32, &f"{self.first+1}–{self.first+page} of {rows.len()}   Alt+PgUp / PgDn", 0x97a5b5, 13.0, 450.0);
+        }
+    }
+}
