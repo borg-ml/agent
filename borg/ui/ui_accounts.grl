@@ -987,6 +987,9 @@ impl Accounts {
 
     fn open_provider_new(&mut self) {
         if self.provider_draft.is_some() || self.signin.active || self.signin_draft.is_some() { return; }
+        self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         self.provider_draft = Some(ProviderDraft {
             original: "".to_string(), id: u8[], name: u8[], base_url: u8[], api_format: "openai".to_string(),
             models: u8[], api_key: u8[], key_name: u8[], focus: 0, saving: false, error: "".to_string()
@@ -998,6 +1001,9 @@ impl Accounts {
     fn open_provider_edit(&mut self) {
         if self.provider_draft.is_some() || self.signin.active || self.signin_draft.is_some() { return; }
         if self.lane >= self.lanes.len() { return; }
+        self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
         lane := &self.lanes[self.lane];
         if !lane.custom || lane.provider_id.len() == 0 {
             self.error = "Edit is only available for a configured custom provider.".to_string();
