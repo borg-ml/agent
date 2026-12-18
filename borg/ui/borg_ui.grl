@@ -244,9 +244,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if e.kind == 0x20e || e.kind == 0x20f { app.dirty = true; }
         if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
             w.resize();
+            reader.touching = false;
             app.dirty = true;
         }
         if w.dialog_event(&e) { continue; }
+        if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 || e.kind == 0x403 || e.kind == 0x703 {
+            reader.touching = false;
+        }
         if selecting {
             if e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1) {
                 selecting = e.kind == 0x400 && (e.code & 1) != 0;
@@ -468,6 +472,18 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 continue;
             }
+            if reader.touching && e.device == u32::MAX && (e.kind == 0x400 || e.kind == 0x402) {
+                if (e.kind == 0x400 && (e.code & 1) == 0) || !w.coordinates(&mut e) {
+                    reader.touching = false;
+                    continue;
+                }
+                block := reader.pan(e.x.f64(), e.y.f64(), chat, e.kind == 0x402);
+                if block != 0 && !drafts[draft].composing() {
+                    editing = activate(block, &mut reader, app, &mut cell, &mut viewer);
+                }
+                app.dirty = true;
+                continue;
+            }
             if reader.dragging && (e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1)) {
                 if e.kind == 0x400 && (e.code & 1) == 0 { reader.dragging = false; continue; }
                 if w.coordinates(&mut e) && reader.select(e.x.i64(), e.y.i64(), chat, false) { app.dirty = true; }
@@ -519,6 +535,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if !drafts[draft].composing() && e.y < 50.0 && e.x.i64() >= w.width-166 && e.x.i64() < w.width-72 && (pane.open || app.team.len() > 0) &&
                     (w.width >= 560 || app.first_approval(&app.active).is_none()) {
                     pane.open = !pane.open;
+                    app.dirty = true;
+                    continue;
+                }
+                if e.device == u32::MAX && reader.touch(e.x.f64(), e.y.f64(), chat) {
                     app.dirty = true;
                     continue;
                 }

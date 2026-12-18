@@ -38,7 +38,7 @@ extern "C" fn file_result(slot: u64, paths: u64, _filter: i32) {
     reserved: u32,
     timestamp: u64,
     window: u32,
-    device: u32,
+    pub device: u32,
     pub code: u32,
     pub x: f32,
     pub y: f32,

@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Desktop chat supports touch swipes without opening a tool, code or HTML heading on contact.
+
 - Editing long multiline desktop drafts and cells reuses layout before the changed paragraph.
 
 - Desktop chat separates code actions from output, with distinct surfaces and status colors for tools and cells.

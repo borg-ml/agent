@@ -79,7 +79,9 @@ Tab and Shift+Tab cycle tool, diff, published cell and HTML headings.
 Enter activates the focused heading. Ctrl+C copies the whole source or
 expanded preview. Esc returns focus to the draft.
 Drag in chat drafts and cell editors to select text across lines. Ctrl+C copies
-the selection and Ctrl+X cuts it. Drag to select visible transcript text;
+the selection and Ctrl+X cuts it. With SDL’s touch-to-mouse
+events enabled, swipe to scroll the transcript or tap a heading to activate
+it on release. With a mouse, drag to select visible transcript text;
 Ctrl+C copies the original text
 without headings, images or extra newlines from visual wrapping.
 Enter sends the draft (or steers a running turn); Ctrl+. stops that turn.

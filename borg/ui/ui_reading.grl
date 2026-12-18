@@ -39,6 +39,11 @@ pub struct Reader {
     fixed: Point,
     head: Point,
     pub dragging: bool = false,
+    pub touching: bool = false,
+    tap: u64 = 0,
+    start_x: f64 = 0.0,
+    start_y: f64 = 0.0,
+    panning: bool = false,
     pub follow: bool = true,
     pub target: u64 = 0,
     block: u64 = 0,
@@ -423,6 +428,31 @@ impl Reader {
         b := if forward { self.head } else { self.fixed };
         ui_window::copy(&t.selected(a.block, a.byte, b.block, b.byte));
         true
+    }
+
+    // SDL's primary touch contact also arrives as a synthetic mouse.
+    // A heading is only a tap after release over the same block.
+    pub fn touch(&mut self, x: f64, y: f64, width: i64) -> bool {
+        if y < 64.0 || y >= self.bottom().f64() { return false; }
+        self.touching = true;
+        self.panning = false;
+        self.start_x = x;
+        self.start_y = y;
+        self.tap = self.heading(x.i64(), y.i64(), width);
+        true
+    }
+
+    pub fn pan(&mut self, x: f64, y: f64, width: i64, released: bool) -> u64 {
+        self.touching = !released;
+        dy := self.start_y - y;
+        if !self.panning && (self.start_x - x).abs() < 6.0 && dy.abs() < 6.0 {
+            if released && self.heading(x.i64(), y.i64(), width) == self.tap { return self.tap; }
+            return 0;
+        }
+        self.panning = true;
+        self.start_y = y;
+        self.move_pixels(dy.clamp(-self.height.f64(), self.height.f64()));
+        0
     }
 
     pub fn heading(&self, x: i64, y: i64, width: i64) -> u64 {
