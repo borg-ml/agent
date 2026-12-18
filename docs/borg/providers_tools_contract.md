@@ -65,6 +65,13 @@ Every keyed add, replace, remove and switch validates the requested login name a
 (`strategy`, `used_` and path-unsafe names refused); switching also accepts the exact `$NAME` environment login
 while that override is active and refuses an absent or made-up one without touching the credential store.
 
+A running turn is bound to its starting login across tool results, retries and compaction: Claude, ChatGPT and
+OpenCode Go bind the authority/key identity from §0.2, and keyed chat lanes (GLM, Kimi, Qwen, OpenRouter, Vercel,
+Mistral Vibe) plus custom providers bind their scope (`<registry>` or `custom:<id>`), account name and key digest.
+Another session switching selection never moves a running turn; a replaced or removed key fails that turn
+("The login for this turn changed. Check /login and retry.") instead of spending another login. `settings.context`
+reports this running turn's `turn_billing` label as `<provider label> · <account>`.
+
 Removing the last saved API key on a lane with explicit API-key billing clears `claude_auth_mode` / `openai_auth_mode`
 (back to discovery of the connected subscription), unless an environment key of that registry currently overrides
 saved keys and keeps that billing kind selected. Selecting a different saved key while several remain keeps the

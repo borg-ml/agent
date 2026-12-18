@@ -1718,6 +1718,7 @@ struct Turn {
     // A 401 already refreshed the login once this turn.
     auth_refreshed: bool,
     login: prov_auth::TurnLogin?,
+    key_login: prov_auth::KeyTurnLogin?,
     // The effort this turn runs at (the session's, raised by `ultrathink`).
     effort: string,
     // A `persistent` turn's deadline, when it was last renewed, and whether the model has the
@@ -1814,6 +1815,7 @@ fn idle_turn() -> Turn {
         tried_routes: string[],
         auth_refreshed: false,
         login: None,
+        key_login: None,
         effort: "".to_string(),
         persistent_deadline_ms: 0,
         persistent_renewed_ms: 0,
@@ -8164,6 +8166,7 @@ impl Daemon {
         }
         cred := fresh_credential(auth, provider, base, now, label)?;
         if self.sessions[si].turn.active {
+            self.sessions[si].turn.key_login = None;
             self.sessions[si].turn.login = Some(prov_auth::TurnLogin {
                 provider, billing: cred.billing, account: cred.account.bytes().text(),
                 account_id: cred.account_id.bytes().text(), source: cred.source.bytes().text(),
@@ -8171,6 +8174,57 @@ impl Daemon {
             });
         }
         cred
+    }
+
+    // The keyed login this request spends: a running turn stays on the login it started with,
+    // while a new turn binds the current env/saved selection. A removed or replaced key fails.
+    fn turn_key_account(&mut self, si: u64, auth: &prov_auth::AuthManager, registry: &str, label: &str) -> DaemonError!string {
+        if self.sessions[si].turn.active {
+            if let Some(login) = &self.sessions[si].turn.key_login {
+                if login.scope.bytes() == registry.bytes() {
+                    key := auth.key_account_secret(registry.bytes(), login.account.bytes());
+                    if (key.len() == 0) || (login.key_digest != sha256(key.bytes())) {
+                        return derr(b"The login for this turn changed. Check /login and retry.");
+                    }
+                    return key;
+                }
+            }
+        }
+        (key, who) := auth.active_key_account(registry.bytes());
+        if key.len() == 0 { return "".to_string(); }
+        if self.sessions[si].turn.active {
+            self.sessions[si].turn.login = None;
+            self.sessions[si].turn.key_login = Some(prov_auth::KeyTurnLogin {
+                scope: registry.to_string(), label: label.to_string(), account: who, key_digest: sha256(key.bytes())
+            });
+        }
+        key
+    }
+
+    fn turn_custom_key(&mut self, si: u64, auth: &prov_auth::AuthManager, cp: &borg_config::CustomProvider) -> DaemonError!string {
+        scope := f"custom:{cp.id.bytes().text()}";
+        if self.sessions[si].turn.active {
+            if let Some(login) = &self.sessions[si].turn.key_login {
+                if login.scope == scope {
+                    key := auth.store_value(custom_key_slot(cp.id.bytes(), login.account.bytes()).bytes());
+                    if (key.len() == 0) || (login.key_digest != sha256(key.bytes())) {
+                        return derr(b"The login for this turn changed. Check /login and retry.");
+                    }
+                    return key;
+                }
+            }
+        }
+        mut key := "".text();
+        if cp.active_key.len() > 0 {
+            key = auth.store_value(custom_key_slot(cp.id.bytes(), cp.active_key.bytes()).bytes());
+        }
+        if (key.len() > 0) && self.sessions[si].turn.active {
+            self.sessions[si].turn.login = None;
+            self.sessions[si].turn.key_login = Some(prov_auth::KeyTurnLogin {
+                scope, label: cp.name.bytes().text(), account: cp.active_key.bytes().text(), key_digest: sha256(key.bytes())
+            });
+        }
+        key
     }
 
     fn build_http_for_req(&mut self, si: u64, req: prov_types::TurnRequest) -> DaemonError!(prov_router::Family, prov_types::HttpRequest, prov_auth::Billing, bool) {
@@ -8279,7 +8333,12 @@ impl Daemon {
             mut key := if p == "mistral" {
                 auth.env.get("MISTRAL_API_KEY")
             } else {
-                auth.lane_key(lane_registry(p.bytes()).bytes()).0
+                registry := lane_registry(p.bytes());
+                label := match prov_auth::parse_lane(p.bytes()) {
+                    Some(l) => prov_auth::lane_label(l),
+                    None => ""
+                };
+                self.turn_key_account(si, &auth, registry, label)?
             };
             if key.len() == 0 {
                 if p == "mistral-vibe" {
@@ -8307,11 +8366,16 @@ impl Daemon {
             }
             return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route), prov_auth::Billing::ApiKey, false);
         }
-        for cp in &self.settings.custom_providers {
-            if cp.id != p {
-                continue;
+        mut custom_idx: u64? = None;
+        for ci in self.settings.custom_providers.len() {
+            if self.settings.custom_providers[ci].id == p {
+                custom_idx = Some(ci);
+                break;
             }
-            key := auth.store_value(custom_key_slot(cp.id.bytes(), cp.active_key.bytes()).bytes());
+        }
+        if let Some(ci) = custom_idx {
+            cp := clone_custom(&self.settings.custom_providers[ci]);
+            key := self.turn_custom_key(si, &auth, &cp)?;
             if cp.api_format == "anthropic" {
                 route := prov_anthropic::Route { auth: prov_anthropic::Auth::ApiKey(key), base_url: cp.base_url.bytes().text(), betas: string[], parent_agent_id: "".to_string(), fast: false, device_id: "".to_string(), account_uuid: "".to_string(), refusal_fallback: false };
                 is_budget := req.thinking.mode.u8() == prov_types::ThinkingMode::Budget.u8();
@@ -10678,6 +10742,7 @@ impl Daemon {
             return false;
         }
         self.sessions[si].turn.login = None;
+        self.sessions[si].turn.key_login = None;
         self.sessions[si].turn.codex_turn_state = "".text();
         self.sessions[si].turn.auth_refreshed = false;
         self.sessions[si].turn.tried_routes.push(f"login:{id}:{cur}");
@@ -20980,6 +21045,7 @@ impl Daemon {
     // Persists session `x`'s provider and model and drops state tied to its previous route.
     fn reset_session_route(&mut self, x: u64) {
         self.sessions[x].turn.login = None;
+        self.sessions[x].turn.key_login = None;
         self.sessions[x].turn.codex_turn_state = "".text();
         sid := self.sessions[x].sid;
         prov := self.sessions[x].provider.bytes().text();
@@ -21390,6 +21456,10 @@ impl Daemon {
             if s.turn.active {
                 if let Some(login) = &s.turn.login {
                     label := billing_identity(login.provider, login.billing, &login.account, &login.source);
+                    fields.push(jm("turn_billing", jstr(label.bytes())));
+                    fields.push(jm("billing_turn_id", jint(s.turn.id)));
+                } else if let Some(login) = &s.turn.key_login {
+                    label := f"{login.label} · {login.account}";
                     fields.push(jm("turn_billing", jstr(label.bytes())));
                     fields.push(jm("billing_turn_id", jint(s.turn.id)));
                 }

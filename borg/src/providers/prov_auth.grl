@@ -1546,6 +1546,16 @@ fn override_env(provider: Provider) -> &static str {
     "BORG_OPENAI_AUTH_FILE"
 }
 
+// Non-secret identity of the keyed login a turn spends (`scope` is the key registry or
+// `custom:<provider id>`). Later requests resolve that exact login; replacing or removing
+// its key fails the turn instead of silently billing another selected login.
+pub struct KeyTurnLogin {
+    pub scope: string,
+    pub label: string,
+    pub account: string,
+    pub key_digest: u8[]
+}
+
 // Non-secret billing identity, retained only for the life of one turn. Re-resolve credentials
 // on each request so refreshes still work and a removed login cannot silently bill another.
 pub struct TurnLogin {
@@ -1801,6 +1811,22 @@ impl AuthManager {
             return name.text();
         }
         "".text()
+    }
+
+    // The key and login name currently resolved for a key registry (env override first, then
+    // the selected saved login). Empty strings when none is connected.
+    pub fn active_key_account(&self, registry: &[u8]) -> (string, string) {
+        env_name := key_env(registry);
+        if env_name.len() > 0 {
+            from_env := self.env.get(env_name.bytes());
+            if from_env.len() > 0 { return (from_env, f"${env_name}"); }
+        }
+        id := registry.text();
+        mut selected := self.store.get(&f"{id}_account");
+        if selected.len() == 0 { selected = "default".text(); }
+        named := self.store.get(&f"{id}_account_{selected}");
+        if named.len() > 0 { return (named, selected); }
+        ("".text(), "".text())
     }
 
     // A saved named key by exact name, without reading or changing the selection.

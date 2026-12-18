@@ -374,6 +374,148 @@ fn test_thinking(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn probe_count(mock: &str, probe: &str) -> u64 {
+    mut n: u64 = 0;
+    for e in seen(mock) {
+        if text_at(&e, b"path").starts_with("/v1/chat/completions") && contains(text_at(&e, b"body").bytes(), probe.bytes()) { n += 1; }
+    }
+    n
+}
+
+// A keyed chat turn resolves its login once; another session switching or replacing it mid-turn
+// must not move the follow-up request to another key.
+fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
+    root := tmp_root("keyturn");
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "glm".to_string();
+    cfg.model = "glm-5.3".to_string();
+    mut vars := prov_auth::EnvVars::empty();
+    vars.set("HOME", &f"{root}/home");
+    vars.set("BORG_HOME", &f"{root}/home/.borg");
+    vars.set("XDG_CONFIG_HOME", &f"{root}/home/.config");
+    vars.set("CODEX_HOME", &f"{root}/home/.codex");
+    vars.set("XDG_DATA_HOME", &f"{root}/home/.local/share");
+    mut writer := prov_auth::AuthManager::load(vars).expect("load succeeds");
+    writer.set_account_strategy(.Glm, .Manual).expect("manual strategy succeeds");
+    writer.add_key_account(.Glm, .Subscription, b"old", b"sk-glm-old").expect("add old key succeeds");
+    writer.add_key_account(.Glm, .Subscription, b"new", b"sk-glm-new").expect("add new key succeeds");
+    writer.switch_account(.Glm, .Subscription, b"old", prov_auth::now_ms()).expect("select old key succeeds");
+    write_text(&f"{root}/cfg/agent.toml", "[custom_providers.keyco]\nname = \"KeyCo\"\nbase_url = \"https://custom.invalid/v1\"\napi_format = \"openai\"\nkeys = [\"old\", \"new\"]\nactive_key = \"old\"\nmodels = [{ id = \"m1\", name = \"M1\", thinking = false }]\n");
+    writer.update_store(b"custom_provider_keyco_key_old", b"sk-custom-old").expect("seed custom old key succeeds");
+    writer.update_store(b"custom_provider_keyco_key_new", b"sk-custom-new").expect("seed custom new key succeeds");
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    raw := rt_daemon::new_uuid();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"keyturn", b"glm", b"glm-5.3").expect("create_session succeeds");
+    // Wait until at least `want` probe chat requests are visible in the mock.
+    // The mock stalls the first request of a turn so the selection can move while it is active.
+    mut base := seen(mock).len();
+    mut before_n := probe_count(mock, "TURN_KEY_PROBE");
+    d.submit_prompt(si, b"TURN_KEY_PROBE", false);
+    mut deadline := now() + 4000;
+    mut first := false;
+    while now() < deadline {
+        d.step(5);
+        if probe_count(mock, "TURN_KEY_PROBE") > before_n { first = true; break; }
+        time::sleep_ms(5).ignore();
+    }
+    check(t, first, "keyed turn: first request reaches the provider");
+    if !first { d.shutdown(); rm_rf(root.bytes()); return; }
+    writer.switch_account(.Glm, .Subscription, b"new", prov_auth::now_ms()).expect("switch another session");
+    ctx := d.session_settings_json(si);
+    label := text_at(&ctx, b"turn_billing");
+    check(t, label == "GLM Coding Plan · old", f"keyed turn: running turn keeps its billing label after a switch ({label})");
+    check(t, spin_idle(&mut d, si, 8000), "keyed turn: turn completes after mid-turn switch");
+    mut auths := string[];
+    for i in base..seen(mock).len() {
+        e := &seen(mock)[i];
+        if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"TURN_KEY_PROBE") {
+            auths.push(text_at(e, b"auth"));
+        }
+    }
+    check(t, (auths.len() >= 2) && (auths[0] == "Bearer sk-glm-old") && (auths[auths.len() - 1] == "Bearer sk-glm-old"), f"keyed turn: follow-up request keeps the original login ({auths.len()} requests)");
+    check(t, writer.store_value("glm_account") == "new", "keyed turn: the stored selection moved to the new login");
+    // Replacing the original login's key mid-turn fails instead of spending the replacement.
+    before_n = probe_count(mock, "TURN_KEY_PROBE");
+    base = seen(mock).len();
+    d.submit_prompt(si, b"TURN_KEY_PROBE", false);
+    deadline = now() + 4000;
+    mut next := false;
+    while now() < deadline {
+        d.step(5);
+        if probe_count(mock, "TURN_KEY_PROBE") > before_n { next = true; break; }
+        time::sleep_ms(5).ignore();
+    }
+    check(t, next, "keyed turn: second turn reaches the provider");
+    writer.add_key_account(.Glm, .Subscription, b"new", b"sk-glm-newer").expect("replace key succeeds");
+    check(t, spin_idle(&mut d, si, 8000), "keyed turn: replaced login fails the turn without another request");
+    mut after := 0;
+    for i in base..seen(mock).len() {
+        e := &seen(mock)[i];
+        if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"TURN_KEY_PROBE") {
+            after += 1;
+            if after == 1 { check(t, text_at(e, b"auth") == "Bearer sk-glm-new", "keyed turn: new turn starts on the newly selected login"); }
+        }
+    }
+    check(t, after == 1, f"keyed turn: a replaced key is never silently used ({after} requests)");
+    // Custom providers keep named keys in their active_key config plus the same credential store.
+    craw := rt_daemon::new_uuid();
+    csi := d.create_session(&craw, f"{root}/ws".bytes(), b"keyco-turn", b"keyco", b"m1").expect("custom session succeeds");
+    mut cbase := seen(mock).len();
+    before_n = probe_count(mock, "TURN_KEY_PROBE");
+    d.submit_prompt(csi, b"TURN_KEY_PROBE", false);
+    deadline = now() + 4000;
+    mut cfirst := false;
+    while now() < deadline {
+        d.step(5);
+        if probe_count(mock, "TURN_KEY_PROBE") > before_n { cfirst = true; break; }
+        time::sleep_ms(5).ignore();
+    }
+    check(t, cfirst, "keyed turn: custom provider first request reaches the mock");
+    if cfirst {
+        mut ci: u64 = 0;
+        for i in d.settings.custom_providers.len() {
+            if d.settings.custom_providers[i].id == "keyco" { ci = i; }
+        }
+        d.settings.custom_providers[ci].active_key = "new".to_string();
+        cctx := d.session_settings_json(csi);
+        clabel := text_at(&cctx, b"turn_billing");
+        check(t, clabel == "KeyCo · old", f"keyed turn: custom running turn keeps its billing label ({clabel})");
+        check(t, spin_idle(&mut d, csi, 8000), "keyed turn: custom turn completes after active key change");
+        mut cauths := string[];
+        for i in cbase..seen(mock).len() {
+            e := &seen(mock)[i];
+            if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"TURN_KEY_PROBE") {
+                cauths.push(text_at(e, b"auth"));
+            }
+        }
+        check(t, (cauths.len() >= 2) && (cauths[0] == "Bearer sk-custom-old") && (cauths[cauths.len() - 1] == "Bearer sk-custom-old"), f"keyed turn: custom follow-up keeps its original key ({cauths.len()} requests)");
+        cbase = seen(mock).len();
+        before_n = probe_count(mock, "TURN_KEY_PROBE");
+        d.submit_prompt(csi, b"TURN_KEY_PROBE", false);
+        deadline = now() + 4000;
+        mut cnext := false;
+        while now() < deadline {
+            d.step(5);
+            if probe_count(mock, "TURN_KEY_PROBE") > before_n { cnext = true; break; }
+            time::sleep_ms(5).ignore();
+        }
+        check(t, cnext, "keyed turn: custom second turn starts on the new active key");
+        writer.update_store(b"custom_provider_keyco_key_new", b"sk-custom-newer").expect("replace custom key succeeds");
+        check(t, spin_idle(&mut d, csi, 8000), "keyed turn: replaced custom key fails without another request");
+        mut cafter := 0;
+        for i in cbase..seen(mock).len() {
+            e := &seen(mock)[i];
+            if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"TURN_KEY_PROBE") {
+                cafter += 1;
+                if cafter == 1 { check(t, text_at(e, b"auth") == "Bearer sk-custom-new", "keyed turn: custom new turn uses the active key"); }
+            }
+        }
+        check(t, cafter == 1, f"keyed turn: a replaced custom key is never silently used ({cafter} requests)");
+    }
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 // ---- 1b: Claude's narration (prose rewritten into a signed thinking block) is a message -------
 
 fn test_narration(t: &mut Tally, mock: &str) {
@@ -1972,6 +2114,7 @@ fn main() -> u64 {
     mut mc := child;
     check(&mut t, mock.len() > 0, "mock provider started");
     test_thinking(&mut t, &mock);
+    test_keyed_turn_login(&mut t, &mock);
     test_narration(&mut t, &mock);
     test_control(&mut t, &mock);
     test_mcp_lsp(&mut t, &mock);
@@ -2178,6 +2321,16 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith('/v1/chat/completions'):
             chunks = [{'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'Chat lane says hi.'}, 'finish_reason': None}]},
                       {'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}]
+            if 'TURN_KEY_PROBE' in raw:
+                body = json.loads(raw)
+                answered = any(m.get('role') == 'tool' for m in (body.get('messages') or []))
+                if not answered:
+                    time.sleep(0.6)
+                    chunks = [{'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call_tk1', 'type': 'function', 'function': {'name': 'runtime_exec', 'arguments': json.dumps({'code': 'print(1)', 'runtime': 'python'})}}]}, 'finish_reason': None}]},
+                              {'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]}]
+                else:
+                    chunks = [{'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'Keyed turn held its login.'}, 'finish_reason': None}]},
+                              {'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}]
             data = ''.join('data: %s\\n\\n' % json.dumps(c) for c in chunks) + 'data: [DONE]\\n\\n'
             return self.send_body(200, 'text/event-stream', data.encode())
         return self.reply(404, {'error': 'no route'})
