@@ -21798,11 +21798,23 @@ impl Daemon {
         });
     }
 
-    // Live quota usage of a lane's active login (Claude, ChatGPT, Gemini/agy, OpenCode Go,
-    // Mistral Vibe, GLM, Kimi, Qwen). Non-explicit fetches obey per-provider throttle windows.
+    // Both reading and consuming quota must resolve exactly the requested login.
+    fn quota_credential(&self, auth: &mut prov_auth::AuthManager, lane: prov_auth::Lane, account: &[u8], now: u64) -> DaemonError!prov_auth::Credential {
+        provider := prov_auth::oauth_provider(lane) ?? return derr(b"this provider has no subscription login");
+        auth_ok(auth.scope_subscription(provider, account, now))?;
+        cred := fresh_credential(auth, provider, self.cfg.provider_base.bytes(), now, prov_auth::lane_label(lane))?;
+        if cred.billing != .Subscription {
+            return derr(b"Plan limits do not apply to this account route.");
+        }
+        if (account.len() > 0) && (account != cred.account.bytes()) {
+            return derr(b"Subscription changed; refresh the account list.");
+        }
+        cred
+    }
+
     fn fetch_usage(&mut self, lane_name: &[u8], account: &[u8], explicit: bool) -> DaemonError!() {
         lane := prov_auth::parse_lane(lane_name) ?? return derr(f"unknown provider {lane_name.text()}".bytes());
-        auth := self.auth()?;
+        mut auth := self.auth()?;
         base := self.cfg.provider_base.bytes().copy();
         now := prov_auth::now_ms();
         id := prov_auth::lane_id(lane).to_string();
@@ -21911,19 +21923,8 @@ impl Daemon {
             return ();
         }
         provider := prov_auth::oauth_provider(lane) ?? return derr(b"live usage is reported for Claude, ChatGPT, Gemini, OpenCode Go, and Mistral Vibe subscriptions");
-        cred := fresh_credential(&auth, provider, &base, now, prov_auth::lane_label(lane))?;
-        if cred.billing != .Subscription {
-            return derr(b"Plan limits do not apply to this account route.");
-        }
-        mut active := cred.account.bytes().text();
-        for a in auth.accounts(provider, now) {
-            if a.active {
-                active = a.name;
-            }
-        }
-        if (account.len() > 0) && (account != active.bytes()) {
-            return derr(f"{account.text()} is not the active login; switch to it to read its usage".bytes());
-        }
+        cred := self.quota_credential(&mut auth, lane, account, now)?;
+        active := cred.account.bytes().text();
         if !explicit && (provider == .Claude) {
             if let Some(i) = self.find_usage_idx(id.bytes(), active.bytes()) {
                 if (self.usage[i].attempted_ms > 0) && (now < self.usage[i].attempted_ms + 300000) {
@@ -22244,15 +22245,12 @@ impl Daemon {
                 active_acct = "agy".to_string();
                 email = valid_antigravity_email(auth.env.get("BORG_ANTIGRAVITY_ACCOUNT_EMAIL").bytes());
             } else if let Some(op) = prov_auth::oauth_provider(lane) {
+                if req_account.len() == 0 { billing = auth.billing_of(lane, now).to_string(); }
                 for a in auth.accounts(op, now) {
-                    if a.active {
-                        if active_acct.len() == 0 { active_acct = a.name.bytes().text(); }
-                        if a.plan.len() > 0 { plan = a.plan.bytes().text(); }
-                    }
-                }
-                if let Some(cred) = match auth.resolve(op, now) { c: prov_auth::Credential => Some(c), e: prov_auth::AuthError => None } {
-                    if cred.billing == .ApiKey {
-                        billing = "api_key".to_string();
+                    if (billing != "api_key") && (if req_account.len() == 0 { a.active } else { a.name.bytes() == req_account }) {
+                        active_acct = a.name.bytes().text();
+                        plan = a.plan.bytes().text();
+                        break;
                     }
                 }
             } else {
@@ -22264,15 +22262,8 @@ impl Daemon {
             }
         }
         lookup_acct := if lane == .Gemini { "".to_string() } else { active_acct.bytes().text() };
-        mut entry_idx := self.find_usage_idx(id.bytes(), lookup_acct.bytes());
-        if entry_idx.is_none() && (lane != .Gemini) {
-            for i in self.usage.len() {
-                if self.usage[i].lane == id {
-                    entry_idx = Some(i);
-                    break;
-                }
-            }
-        }
+        mut entry_idx: u64? = None;
+        if billing != "api_key" { entry_idx = self.find_usage_idx(id.bytes(), lookup_acct.bytes()); }
         mut windows := json::Value[];
         mut banked := json::Value[];
         mut banked_count: u64 = 0;
@@ -22341,7 +22332,7 @@ impl Daemon {
 
     fn pick_banked_reset(&self, lane_id: &[u8], account: &[u8]) -> (string, string)? {
         for u in &self.usage {
-            if (u.lane.bytes() == lane_id) && ((account.len() == 0) || (u.account.bytes() == account)) {
+            if (u.lane.bytes() == lane_id) && (u.account.bytes() == account) {
                 if let Some(bs) = u.data.get("banked") {
                     if let Some(items) = bs.as_array() {
                         for b in items {
@@ -22370,10 +22361,11 @@ impl Daemon {
         if (lane != .Claude) && (lane != .Codex) {
             return derr(b"Banked resets are only available on Claude and ChatGPT/Codex subscriptions.");
         }
-        account := jget_str(params, b"account");
-        auth := self.auth()?;
+        mut auth := self.auth()?;
         base := self.cfg.provider_base.bytes().copy();
         now := prov_auth::now_ms();
+        cred := self.quota_credential(&mut auth, lane, jget_str(params, b"account").bytes(), now)?;
+        account := cred.account.bytes().text();
         if lane == .Codex {
             mut credit_id := jget_str(params, b"credit_id");
             if credit_id.len() == 0 {
@@ -22387,7 +22379,6 @@ impl Daemon {
                     credit_id = pair.1;
                 }
             }
-            cred := fresh_credential(&auth, .OpenAI, &base, now, "ChatGPT")?;
             req_id := uuid_text(&new_uuid());
             resp := match prov_login::consume_codex_reset_credit(cred.expose_secret().bytes(), cred.account_id.bytes(), credit_id.bytes(), req_id.bytes(), &base) {
                 v: json::Value => v,
@@ -22423,8 +22414,7 @@ impl Daemon {
                 }
             }
         }
-        cred := fresh_credential(&auth, .Claude, &base, now, "Claude")?;
-        login_dir := if account.len() > 0 { auth.claude_login_dir(account.bytes()) } else { auth.claude_dir() };
+        login_dir := auth.claude_dir();
         login := match prov_auth::load_claude(login_dir.bytes()) {
             c: prov_auth::ClaudeOAuth => c,
             e: prov_auth::AuthError => {

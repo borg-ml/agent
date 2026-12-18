@@ -707,6 +707,9 @@ fn test_control(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.listen = "127.0.0.1:0".to_string();
     cfg.ephemeral_tls = true;
+    for h in &mut cfg.env {
+        if h.name == "BORG_CLAUDE_CONFIG_DIR" { h.value = "".to_string(); }
+    }
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     raw := rt_daemon::new_uuid();
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"control", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
@@ -783,6 +786,16 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(cl_usage.bytes(), b"\"windows\":[{\"label\":\"5-hour\",\"used_percent\":42,") && contains(cl_usage.bytes(), b"\"banked_count\":1"), f"usage: normalized TUI windows and banked resets ({cl_usage})");
     rr := control_ok(&mut ctl, &mut d, t, "usage.redeem_reset", "{\"lane\":\"claude\"}", &none);
     check(t, rr.get("lanes").is_some(), "usage.redeem_reset: TUI call without explicit program redeems usable banked grant");
+
+    missing := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"claude\",\"account\":\"missing\",\"report\":true}", &none);
+    check(t, sub(&sub(&missing, b"report"), b"windows").len() == 0, "usage: a missing login never inherits another login's cached limits");
+    before := read_text(&f"{root}/home/.borg/credentials.json");
+    spare := f"{root}/home/.borg/accounts/claude/spare/.credentials.json";
+    prov_auth::write_secret_file(&spare, &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-spare\",\"expiresAt\":{prov_auth::now_ms() + 86400000},\"scopes\":[\"user:inference\",\"user:profile\"]}},\"borgClaudeSubscription\":{{\"organizationUuid\":\"org-spare\"}}}}") ?? ();
+    other := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"claude\",\"account\":\"spare\",\"report\":true}", &none);
+    check(t, contains(json::to_text(&sub(&other, b"report")).bytes(), b"\"used_percent\":13"), "usage: reads the requested inactive subscription");
+    control_ok(&mut ctl, &mut d, t, "usage.redeem_reset", "{\"lane\":\"claude\",\"account\":\"spare\",\"program\":\"cedar_ember\",\"grant_id\":\"spare\"}", &none);
+    check(t, read_text(&f"{root}/home/.borg/credentials.json") == before, "usage and reset leave the selected login and billing alone");
 
     de := control_ok(&mut ctl, &mut d, t, "dictation.ensure", "", &none);
     check(t, de.get("ready").is_some() && de.get("accel").is_some() && de.get("gpu").is_some() && de.get("hotkey").is_some() && !rt_daemon::jget_bool(&de, b"enabled"), "dictation.ensure: the shared contract");
@@ -1946,6 +1959,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {'seen': seen})
         self.note('GET', '')
         if self.path.startswith('/api/oauth/usage'):
+            if self.headers.get('authorization') == 'Bearer sk-ant-oat-spare':
+                return self.reply(200, {'five_hour': {'utilization': 13.0}})
             return self.reply(200, {'five_hour': {'utilization': 42.0, 'resets_at': '2030-01-01T00:00:00Z'}, 'cedar_ember': {'next_grant_id': 'grant-1', 'grants': [{'id': 'grant-1', 'resets_left': 1, 'ends_at': '2030-01-01T00:00:00Z', 'clears': ['five_hour'], 'usable_now': True}]}})
         return self.reply(404, {'error': 'no route'})
     def do_POST(self):
@@ -1956,6 +1971,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {'access_token': 'sk-ant-oat-FRESH', 'refresh_token': 'rt-FRESH', 'expires_in': 7200, 'scope': 'user:profile user:inference'})
         if self.path.endswith('/reset_rate_limits'):
             body = json.loads(raw)
+            if body.get('grant_id') == 'spare' and '/org-spare/' in self.path and self.headers.get('authorization') == 'Bearer sk-ant-oat-spare':
+                return self.reply(200, {'ok': True})
             if body.get('program') == 'cedar_ember' and body.get('grant_id') == 'grant-1':
                 return self.reply(200, {'ok': True})
             return self.reply(400, {'error': 'unexpected reset payload'})

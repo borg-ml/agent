@@ -2005,6 +2005,23 @@ impl AuthManager {
         self.update_store(key.bytes(), &authority)
     }
 
+    // Scope a disposable usage/reset reader to a registered subscription. The refresh path
+    // reads this same snapshot; never persist the selection or fall back to an API key.
+    pub fn scope_subscription(&mut self, provider: Provider, name: &[u8], now: u64) -> AuthError!() {
+        if name.len() == 0 { return (); }
+        for a in self.accounts(provider, now) {
+            if (a.name != name) || (a.authority.len() == 0) { continue; }
+            pinned := override_env(provider);
+            if !a.active && (self.env.get(pinned.bytes()).len() > 0) {
+                return AuthError::EnvOverride(f"{pinned} pins a different login");
+            }
+            self.store.set(AuthManager::selection_key(provider).bytes(), &a.authority);
+            self.store.set(&f"{provider_name(provider)}_auth_mode", "subscription");
+            return ();
+        }
+        AuthError::UnknownAccount(f"no {provider_name(provider)} subscription named {name.text()}")
+    }
+
     fn account_status(&self, provider: Provider, authority: &[u8], now: u64) -> (string, string) {
         if provider == .Claude {
             match load_claude(authority) {

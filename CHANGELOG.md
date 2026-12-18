@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Claude and ChatGPT usage and banked resets resolve the requested subscription without changing the current selection. Missing logins and API-key routes no longer inherit another account’s cached limits.
+
 - Switching back to `default` now restores the saved Claude or ChatGPT login even when local credential discovery would find a different account.
 
 - Refresh context left while a turn or checkpoint is running without fetching the model catalog or team roster.
