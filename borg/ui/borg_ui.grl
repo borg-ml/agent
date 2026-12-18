@@ -248,9 +248,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         span := w.label_width(&app.billing, 13.0, 500.0) ?? 0;
                         // Usage/billing stays visible when an approval/team action appears; the
                         // action or title gives up its columns instead (legacy billing rule).
-                        min_content: i64 = if approval { 24 } else if title_row { 126 } else { 0 };
-                        if span > 0 && span + min_content <= space {
-                            content_width -= span + 14;
+                        gap: i64 = 14;
+                        min_content: i64 = if approval { 20 } else if title_row { 126 } else { 0 };
+                        if span > 0 && span + gap + min_content <= space {
+                            content_width = space - span - gap;
                             x := 122 + space - span;
                             w.label(x, 32, span, &app.billing, MUTED, 13.0, 500.0);
                             w.describe(.Status, &app.billing, "", false, x, 16, span, 22);
@@ -258,7 +259,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                     if content_width > 0 {
                         if approval {
-                            w.label(122, 33, content_width, "F8   Review approval", 0xffb28a, 15.0, 550.0);
+                            mut label := "F8   Review approval";
+                            mut label_w := w.label_width(label, 15.0, 550.0) ?? 0;
+                            if label_w > content_width {
+                                label = "F8  Review";
+                                label_w = w.label_width(label, 15.0, 550.0) ?? 0;
+                                if label_w > content_width { label = "F8"; }
+                            }
+                            w.label(122, 33, content_width, label, 0xffb28a, 15.0, 550.0);
+                            w.describe(.Button, "Review approval (F8)", "", false, 122, 16, content_width.max(24), 22);
                         } else if title_row {
                             w.label(122, 33, content_width, &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
                         }
