@@ -86,7 +86,8 @@ df -h "$HOME"
 
 Check all of the following:
 
-- Every provider needed on the trip is signed in (`borg login PROVIDER`).
+- Every provider needed on the trip is signed in (`borg login PROVIDER`, or
+  `borg login PROVIDER --account NAME` for a named login).
 - `borg remote status` shows the relay online (or the direct port) and the
   paired devices you expect.
 - borgd runs under a service that restarts it; if that is a systemd user

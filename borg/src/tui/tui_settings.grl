@@ -896,7 +896,7 @@ pub fn valid_login_name(name: &[u8]) -> bool {
     (last != b' ') && (last != b'.') && !has(name, "  ")
 }
 
-const NAME_RULE: string = "login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators and the reserved \":*?<>|\" set are not allowed";
+pub const NAME_RULE: string = "login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators, the reserved \":*?<>|\" set and the reserved name strategy are not allowed";
 
 // The first free `Profile N` among `names` (case-insensitive), the name a login gets when the
 // name field is left blank.
@@ -1856,6 +1856,12 @@ impl SettingsScreen {
     pub fn show_providers(&mut self) {
         self.set_section(SECTION_PROVIDERS);
         self.editor = ProviderEditor::closed();
+    }
+
+    pub fn set_lane_name(&mut self, lane: u64, name: &[u8]) {
+        if lane < self.lane_names.len() {
+            self.lane_names[lane] = name.trim().copy();
+        }
     }
 
     pub fn show_lane(&mut self, lane: u64) {

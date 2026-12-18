@@ -23,6 +23,7 @@ use prov_acp;
 use prov_types;
 use borg_update;
 use cli_accounts;
+use tui_settings;
 
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
@@ -42,7 +43,7 @@ Usage:
   borg --ca <pem-path>            TLS CA certificate for remote --connect (or BORG_TLS_CA)
   borg --pair <borg-pair://v2/..> first contact with a host from its pairing URI
   borg --db <path>                client cache database
-  borg login [PROVIDER]           open Settings › Providers to sign in (claude, openai, ...)
+  borg login [PROVIDER] [--account NAME]  open Settings › Providers to sign in (claude, openai, ...)
   borg accounts [--json] [list|use|remove|strategy|refresh|reset]  manage connected logins and quota
   borg up [OPTIONS]               enable remote access (Tailscale/LAN/relay), service & pairing
   borg down [--json]              disable remote access on this host
@@ -1941,27 +1942,70 @@ fn remote(rest: &u8[][]) -> u64 {
 
 fn login(cli: &tui_app::Cli) -> u64 {
     mut lane := u8[];
-    for a in &cli.rest {
+    mut account := u8[];
+    mut has_account := false;
+    mut i: u64 = 0;
+    while i < cli.rest.len() {
+        a := cli.rest[i].copy();
+        i += 1;
         if (a == "--help") || (a == "-h") {
-            println("usage: borg login [PROVIDER]
+            println("usage: borg login [PROVIDER] [--account NAME]
 
 Opens Settings › Providers in the TUI, where each provider signs in with a browser (a QR code
 and link for another device, a device code, or a pasted code) or an API key. PROVIDER opens
 that provider's page: claude, openai, google, opencode, glm, kimi, qwen, openrouter, vercel,
-grok, muse or mistral-vibe.");
+grok, muse or mistral-vibe. --account NAME names a browser sign-in or prefills the login name
+for a key-based provider.");
             return 0;
         }
+        if a == "--account" {
+            if i >= cli.rest.len() {
+                println("borg login: --account needs a name");
+                return 2;
+            }
+            has_account = true;
+            account = cli.rest[i].copy();
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--account=") {
+            has_account = true;
+            account = a[10..a.len()].copy();
+            continue;
+        }
         if a.starts_with("-") {
-            o := text(a);
+            o := text(&a);
             println(f"borg login: unknown option {o} (see borg login --help)");
             return 2;
         }
-        lane = a.copy();
+        if lane.len() != 0 {
+            println("borg login: expected at most one provider");
+            return 2;
+        }
+        lane = a;
+    }
+    if has_account {
+        if lane.len() == 0 {
+            println("borg login: --account needs a provider: borg login claude --account NAME");
+            return 2;
+        }
+        if account.len() == 0 {
+            println("borg login: --account needs a name");
+            return 2;
+        }
+        if !tui_settings::valid_login_name(&account) {
+            println(tui_settings::NAME_RULE);
+            return 2;
+        }
     }
     mut slash := "/login".bytes().copy();
     if lane.len() != 0 {
         slash.push(b' ');
         slash.append(&lane);
+    }
+    if has_account {
+        slash.append(" --account ");
+        slash.append(&account);
     }
     return tui(cli, &slash);
 }

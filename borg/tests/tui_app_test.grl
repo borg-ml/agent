@@ -1902,6 +1902,17 @@ fn sign_in_flow(st: &mut Stats) {
     answer(&mut app, "login.cancel", "{\"ok\":true}");
     check(st, "the cancelled sign-in ends", !app.model.settings.values.sign_in.active && (app.login_poll_ms == 0) && (app.model.notice == "Sign-in cancelled"));
     check(st, "login name validation matches the daemon's reserved name", tui_settings::valid_login_name(b"work 2") && !tui_settings::valid_login_name(b"strategy") && !tui_settings::valid_login_name(b"bad/name"));
+
+    // `/login PROVIDER --account NAME` starts a named browser sign-in and rejects invalid names.
+    mut named := connected_app(100, 50);
+    named.run_slash("/login claude --account work");
+    check(st, "/login --account starts a named sign-in", param(&named, "login.start", "lane") == "claude" && param(&named, "login.start", "account") == "work" && named.model.settings.values.sign_in.active);
+    mut bad := connected_app(100, 50);
+    bad.run_slash("/login claude --account strategy");
+    check(st, "/login --account rejects a reserved name", count_calls(&bad, "login.start") == 0 && bad.model.notice == tui_settings::NAME_RULE);
+    mut keyed := connected_app(100, 50);
+    keyed.run_slash("/login openrouter --account work");
+    check(st, "/login --account prefills a key provider", count_calls(&keyed, "login.start") == 0 && keyed.model.settings.open_lane() == tui_settings::LANE_OPENROUTER && keyed.model.notice == "Enter the key below to save this login name.");
 }
 
 fn dictation(st: &mut Stats) {
