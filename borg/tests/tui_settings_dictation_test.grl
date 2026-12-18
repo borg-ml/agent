@@ -536,16 +536,16 @@ fn redeem(st: &mut Stats) {
     mut v := connected();
     mut banked := account(.Subscription, "default", true, 100);
     banked.banked_count = 1;
-    banked.banked.push(tui_settings::BankedReset { usable_now: true, expires_at_ms: 0, clears: ["5-hour".bytes().copy(), "Weekly".bytes().copy()], reason: u8[] });
+    banked.banked.push(tui_settings::BankedReset { label: "Reset A".bytes().copy(), usable_now: true, expires_at_ms: 0, resets_left: 2, clears: ["5-hour".bytes().copy(), "Weekly".bytes().copy()], reason: u8[] });
     v.lanes[tui_settings::LANE_CLAUDE].accounts[0] = banked;
     mut s := screen_with(v);
     s.show_lane(tui_settings::LANE_CLAUDE);
     g := draw(&mut s, 120, 48, None, 1000);
-    check(st, "a banked reset shows on its login", shows(&g, "1 banked reset") && shows(&g, "Redeem banked reset · default") && shows(&g, "Redeem reset  ›"));
+    check(st, "a banked reset shows its label on its login", shows(&g, "1 banked reset") && shows(&g, "Redeem Reset A · default") && shows(&g, "Redeem reset  ›"));
     s.select(.LaneRedeemReset(tui_settings::At { lane: tui_settings::LANE_CLAUDE, index: 0 }), 1000);
     first := press(&mut s, .Enter);
     armed := draw(&mut s, 120, 48, None, 1000);
-    check(st, "the first Enter asks again", (first.len() == 0) && shows(&armed, "Press Enter again to redeem (cannot be undone)"));
+    check(st, "the first Enter asks again and keeps the grant details", (first.len() == 0) && shows(&armed, "Press Enter again to redeem (cannot be undone)") && shows(&armed, "2 left."));
     mut redeemed := false;
     for a in &press(&mut s, .Enter) {
         match a {
@@ -642,7 +642,7 @@ fn custom_provider(st: &mut Stats) {
     mut vals := tui_settings::SettingsValues::defaults();
     vals.custom_providers.push(tui_settings::CustomProvider {
         id: "saved".bytes().copy(), name: "Saved".bytes().copy(), base_url: "http://saved/v1".bytes().copy(),
-        api_key: u8[], stored_key: true, models: tui_settings::CustomModel[],
+        api_format: "openai".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[],
         logins: [tui_settings::CustomLogin { name: "main".bytes().copy(), active: true }, tui_settings::CustomLogin { name: "alt".bytes().copy(), active: false }]
     });
     mut c := screen_with(vals);

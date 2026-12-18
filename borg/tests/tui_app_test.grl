@@ -3259,6 +3259,14 @@ fn usage_and_resets(st: &mut Stats) {
         && card.find("  Extra usage      Available after plan limits.").is_some()
         && card.find("  Banked resets    2 available · clears 5-hour\n                   • Banked reset · 2 left\n                   Run /usage reset").is_some());
     check(st, "usage card: other logins and session counts", card.find("Other logins\n  work             5-hour 10%").is_some() && card.find("  Calls            3\n  Uncached input   1,234,567").is_some() && card.find("  Processed tokens 1,234,619").is_some());
+    app.on_rpc_reply(b"accounts.list", true, &(json::parse("{\"lanes\":[{\"lane\":\"claude\",\"strategy\":\"headroom\",\"accounts\":[{\"kind\":\"subscription\",\"name\":\"default\",\"active\":true,\"usage\":{\"banked_count\":1,\"banked\":[{\"label\":\"Reset X\",\"resets_left\":2,\"usable_now\":true}]}}]}],\"custom_providers\":[]}") ?? panic("banked account fixture")));
+    mut hydrated_reset := false;
+    for a in &app.model.settings.values.lanes[tui_settings::LANE_CLAUDE].accounts {
+        if (a.name == "default") && (a.banked.len() == 1) && (a.banked[0].label == "Reset X".bytes()) && (a.banked[0].resets_left == 2) {
+            hydrated_reset = true;
+        }
+    }
+    check(st, "settings hydrate banked reset labels and remaining counts", hydrated_reset);
     gem := &app.model.settings.values.lanes[tui_settings::LANE_GEMINI];
     check(st, "Gemini quota without logins is a read-only agy row", (gem.accounts.len() == 1) && (gem.accounts[0].name == "agy") && gem.accounts[0].active && (tui_settings::capacity(&gem.accounts[0]) == "Gemini · Weekly 53%"));
     vibe := &app.model.settings.values.lanes[tui_settings::LANE_MISTRAL_VIBE];

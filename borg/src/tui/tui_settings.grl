@@ -178,9 +178,12 @@ pub struct UsageWindow {
 }
 
 pub struct BankedReset {
+    pub label: u8[],
     pub usable_now: bool,
     // Unix ms; 0 when it does not expire.
     pub expires_at_ms: u64,
+    // How many identical resets this entry represents; at least 1.
+    pub resets_left: u64,
     // The windows a redeem clears.
     pub clears: u8[][],
     // Why it is not usable now.
@@ -1371,8 +1374,17 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
             }
             mut desc := cat(&[&a.name, " · ".bytes(), &plural(a.banked_count, "banked reset"), " available.".bytes()]);
             mut reason := u8[];
+            mut row_label := "Redeem banked reset".bytes().copy();
             if next != NONE {
                 b := &a.banked[next];
+                if b.label.len() != 0 {
+                    row_label = cat(&["Redeem ".bytes(), &b.label]);
+                }
+                if b.resets_left > 1 {
+                    desc.push(b' ');
+                    desc.append(&dec(b.resets_left));
+                    desc.append(" left.");
+                }
                 if b.clears.len() != 0 {
                     desc.append(" Clears ");
                     desc.append(&join(&b.clears, " + "));
@@ -1402,7 +1414,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
             } else {
                 cat(&["Redeem reset (".bytes(), &dec(a.banked_count), " left)".bytes()])
             };
-            mut r := row(redeem, SECTION_PROVIDERS, &cat(&["  Redeem banked reset · ".bytes(), &a.name]), &desc, .Action(control));
+            mut r := row(redeem, SECTION_PROVIDERS, &cat(&["  ".bytes(), &row_label, " · ".bytes(), &a.name]), &desc, .Action(control));
             r.enabled = usable;
             out.push(r);
         }

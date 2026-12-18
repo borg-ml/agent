@@ -952,7 +952,12 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
             match bs.as_array() {
                 Some(items) => {
                     for b in items {
-                        banked.push(tui_settings::BankedReset { usable_now: opt_bool(b, "usable_now") ?? false, expires_at_ms: opt_u64(b, "expires_at_ms") ?? 0, clears: opt_texts(b, "clears") ?? u8[][], reason: text_of(b, "reason") });
+                        mut label := text_of(b, "label");
+                        if label.len() == 0 { label = text_of(b, "program"); }
+                        if label.len() == 0 { label = "Banked reset".bytes().copy(); }
+                        mut left := opt_u64(b, "resets_left") ?? 1;
+                        if left == 0 { left = 1; }
+                        banked.push(tui_settings::BankedReset { label, usable_now: opt_bool(b, "usable_now") ?? false, expires_at_ms: opt_u64(b, "expires_at_ms") ?? 0, resets_left: left, clears: opt_texts(b, "clears") ?? u8[][], reason: text_of(b, "reason") });
                     }
                 },
                 None => {}
