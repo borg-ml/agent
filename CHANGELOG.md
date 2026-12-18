@@ -16,6 +16,9 @@ Git comparison.
   the preamble was streamed verbatim, so the re-delivery no longer flashes a replacement
   or appears again beside or inside it. Standalone updates keep their own message and
   exact repeats are dropped.
+- Release binaries are now fully stripped: `borgd` built with Grail 0.9.0 crossed the
+  10 MiB size guard by a few KiB with debug sections removed but the symbol table kept;
+  full stripping brings it back under the cap.
 - A window left open across a borgd restart always converges back to the journal head: snapshot resync now retries with backoff instead of giving up after three failures, and the TUI keeps its subscribe request until the subscribe succeeds instead of dropping it on error and showing a stale tail.
 - A direct `exec` call from an ACP client no longer blocks borgd (and every other session)
   for the command's full duration: it runs without freezing the daemon loop, and sending a
