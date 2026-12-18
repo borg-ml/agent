@@ -74,7 +74,7 @@ export type BlockDisplay = Base &
     | { readonly type: "extension"; readonly extensionId: string; readonly widgetType: string; readonly version: number; readonly contentType: string; readonly size: string; readonly textPreview?: string }
     | { readonly type: "artifact"; readonly label: string; readonly text: string }
     | { readonly type: "goal"; readonly statusLabel: string; readonly tone: Tone; readonly objective: string }
-    | { readonly type: "notice"; readonly levelLabel: string; readonly tone: Tone; readonly text: string; readonly code?: string }
+    | { readonly type: "notice"; readonly levelLabel: string; readonly title?: string; readonly tone: Tone; readonly text: string; readonly code?: string }
     | { readonly type: "unknown"; readonly label: string }
   );
 
@@ -125,6 +125,77 @@ const DECISIONS: Readonly<Record<number, string>> = {
   [ApprovalDecision.approveSession]: "Approved for session",
   [ApprovalDecision.deny]: "Rejected",
 };
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function noticeTitle(code: string): string | undefined {
+  if (!code) return undefined;
+  if (code === "plan") return "Plan";
+  if (code === "team_message") return "Team";
+  if (code === "peer_message") return "Peer";
+  if (code === "background_done") return "Background";
+  if (code === "compaction_started") return "Compacting";
+  if (code === "compaction_summary" || code === "compaction_completed") return "Compacted context";
+  if (code === "context_microcompaction") return "Micro-compacted";
+  if (code === "compaction_failed") return "Compaction";
+  if (code === "goal_error") return "Goal error";
+  if (code === "turn_failed") return "Turn failed";
+  if (code === "turn_cancelled") return "Turn cancelled";
+  if (code === "turn_retry") return "Retrying";
+  if (code === "model_fallback") return "Model fallback";
+  if (code === "login_switch") return "Login switch";
+  if (code === "usage_limit_scheduled" || code === "usage_limit_resumed") return "Usage limit";
+  if (code === "undo_error") return "Undo error";
+  if (code === "invalid_image") return "Image";
+  if (code === "restart_bg_cancelled") return "Background";
+  if (code === "recovery_running" || code === "recovery_settled" || code === "recovery_decision" || code === "recovery_resolved") return "Recovery";
+  if (code === "refusal_fallback") return "Refusal fallback";
+  if (code === "provider_wait") return "Provider wait";
+  return code;
+}
+
+function planNoticeText(raw: string): string {
+  try {
+    const doc: unknown = JSON.parse(raw);
+    if (!isRecord(doc) || !Array.isArray(doc.items)) return raw;
+    const lines: string[] = [];
+    for (const it of doc.items) {
+      if (!isRecord(it)) continue;
+      const status = typeof it.status === "string" ? it.status : "";
+      const mark = status === "completed" ? "[x]" : status === "in_progress" ? "[~]" : status === "blocked" ? "[!]" : status === "awaiting_review" ? "[?]" : "[ ]";
+      lines.push(`${mark} ${typeof it.content === "string" ? it.content : ""}`);
+    }
+    return lines.length > 0 ? lines.join("\n") : raw;
+  } catch {
+    return raw;
+  }
+}
+
+function teamNotice(raw: string, code: string): { readonly title: string; readonly text: string } {
+  const prefixes: readonly (readonly [string, string])[] = [
+    ["[team message from ", "Team"],
+    ["[task from ", "Task"],
+    ["[peer message from ", "Peer"],
+  ];
+  for (const [prefix, kind] of prefixes) {
+    if (!raw.startsWith(prefix)) continue;
+    const close = raw.indexOf("]", prefix.length);
+    if (close < 0) return { title: kind, text: raw };
+    const sender = raw.slice(prefix.length, close).trim();
+    let body = raw.slice(close + 1);
+    if (body.startsWith("\r\n")) body = body.slice(2);
+    else if (body.startsWith("\n")) body = body.slice(1);
+    return { title: sender ? `${kind} · ${sender}` : kind, text: body };
+  }
+  return { title: code === "peer_message" ? "Peer" : "Team", text: raw };
+}
+
+function formatNotice(code: string, raw: string): { readonly title?: string; readonly text: string } {
+  if (code === "plan") return { title: "Plan", text: planNoticeText(raw) };
+  if (code === "team_message" || code === "peer_message") return teamNotice(raw, code);
+  const title = noticeTitle(code);
+  return title ? { title, text: raw } : { text: raw };
+}
+
 const PREVIEW_TEXT = /^(text\/|application\/(json|xml|yaml|toml))/;
 
 export function blockDisplay(e: BlockEntry): BlockDisplay {
@@ -231,7 +302,18 @@ export function blockDisplay(e: BlockEntry): BlockDisplay {
         case "html.v1": return { ...base, type: "artifact", label: "HTML source", text: b.text };
         case "cell.result.v1": return { ...base, type: "artifact", label: "Cell output", text: b.text };
       }
-      return { ...base, type: "notice", levelLabel: noticeLabel(b.level), tone: noticeTone(b.level), text: b.text, ...(b.code !== undefined ? { code: b.code } : {}) };
+      {
+        const formatted = formatNotice(b.code ?? "", b.text);
+        return {
+          ...base,
+          type: "notice",
+          levelLabel: noticeLabel(b.level),
+          tone: noticeTone(b.level),
+          text: formatted.text,
+          ...(formatted.title ? { title: formatted.title } : {}),
+          ...(b.code !== undefined ? { code: b.code } : {}),
+        };
+      }
     default:
       return { ...base, type: "unknown", label: `Unsupported block (variant ${b.discriminant}); update Borg to view it.` };
   }

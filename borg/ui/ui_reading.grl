@@ -130,9 +130,10 @@ fn goal_preview(rows: &mut Row[], msg: &ui_transcript::Message, start: u64) {
 
 fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64) {
     goal := msg.language == "goal";
+    notice := msg.language == "notice";
     if msg.detail.len() > 0 {
         if part == 0 {
-            prefix := if goal { if msg.expanded { "▾" } else { "▸" } } else if msg.expanded { "−" } else { "+" };
+            prefix := if goal { if msg.expanded { "▾" } else { "▸" } } else if notice { "•" } else if msg.expanded { "−" } else { "+" };
             mut tint: u32 = if msg.status == borg_proto::TOOL_STATUS_FAILED { 0xffa398 }
                 else if msg.status == borg_proto::TOOL_STATUS_RUNNING { 0x86c6ff }
                 else { 0xa0aebe };
@@ -140,11 +141,15 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
                 if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xffb28a; }
                 else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x97a5b5; }
                 else { tint = 0x76dfc2; }
+            } else if notice {
+                if msg.level >= 2 { tint = 0xffa398; }
+                else if msg.level == 1 { tint = 0xffb28a; }
+                else { tint = 0xa0aebe; }
             }
-            rows.push(Row { code: !goal, block: msg.block_id, start: 0, text: f"{prefix}   {msg.detail}",
+            rows.push(Row { code: !goal && !notice, block: msg.block_id, start: 0, text: f"{prefix}   {msg.detail}",
                 heading: true, user: false, tint, toggle: goal, .. });
         }
-        if !msg.expanded && !goal { return; }
+        if !msg.expanded && !goal && !notice { return; }
     }
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image".text() } else { msg.text.to_string() };
@@ -156,7 +161,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
         return;
     }
     b := msg.text.bytes();
-    code := (msg.language.len() != 0) && !goal;
+    code := (msg.language.len() != 0) && !goal && !notice;
     mut body_start := rows.len();
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
     if part == 0 && msg.detail.len() == 0 {

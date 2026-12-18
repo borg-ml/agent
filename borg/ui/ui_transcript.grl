@@ -1,5 +1,6 @@
 module ui_transcript;
 use borg_proto;
+use json;
 use borg_artifact;
 use borg_types;
 use ffi_client;
@@ -19,6 +20,7 @@ pub struct Message {
     pub cuts: u64[] = [],
     pub detail: string = "".to_string(),
     pub status: u16 = 0,
+    pub level: u16 = 0,
     pub expanded: bool = false
 }
 
@@ -86,6 +88,103 @@ fn goal_notice(raw: &[u8]) -> (string, string) {
         objective = raw[sep + 2..raw.len()].text();
     }
     (label, objective)
+}
+
+fn text_member(v: &json::Value, key: &str) -> string {
+    match v.get(key) {
+        Some(x) => {
+            match x.as_str() {
+                Some(t) => { return t.to_string(); }
+                None => {}
+            }
+        },
+        None => {}
+    }
+    "".to_string()
+}
+
+// A `plan` system notice carries a JSON snapshot; render a compact checklist instead of raw JSON.
+fn plan_notice(raw: &[u8]) -> string {
+    doc := match json::parse(raw) {
+        v: json::Value => v,
+        e: json::Error => { return raw.text().to_string(); }
+    };
+    mut out := "".to_string();
+    match doc.get("items") {
+        Some(v) => {
+            match v.as_array() {
+                Some(items) => {
+                    for it in items {
+                        status := text_member(it, "status");
+                        mut mark := "[ ]";
+                        if status == "completed" { mark = "[x]"; }
+                        else if status == "in_progress" { mark = "[~]"; }
+                        else if status == "blocked" { mark = "[!]"; }
+                        else if status == "awaiting_review" { mark = "[?]"; }
+                        if out.len() > 0 { out.append("\n"); }
+                        out.append(mark);
+                        out.append(" ");
+                        out.append(&text_member(it, "content"));
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    if out.len() == 0 { return raw.text().to_string(); }
+    out
+}
+
+// Team, task and peer messages are framed as `[<kind> from <sender>]\n<body>`.
+fn team_notice(raw: &[u8], code: &[u8]) -> (string, string) {
+    mut kind := if code == "peer_message" { "Peer".to_string() } else { "Team".to_string() };
+    mut prefix_len: u64 = 0;
+    if raw.starts_with(b"[team message from ") { prefix_len = "[team message from ".len().u64(); kind = "Team".to_string(); }
+    else if raw.starts_with(b"[task from ") { prefix_len = "[task from ".len().u64(); kind = "Task".to_string(); }
+    else if raw.starts_with(b"[peer message from ") { prefix_len = "[peer message from ".len().u64(); kind = "Peer".to_string(); }
+    if prefix_len == 0 { return (kind, raw.text().to_string()); }
+    mut close := raw.len();
+    mut i := prefix_len;
+    while i < raw.len() {
+        if raw[i] == b']' { close = i; break; }
+        i += 1;
+    }
+    if close >= raw.len() { return (kind, raw.text().to_string()); }
+    sender := raw[prefix_len..close].trim().text();
+    mut at := close + 1;
+    if at < raw.len() && raw[at] == 13 { at += 1; }
+    if at < raw.len() && raw[at] == 10 { at += 1; }
+    mut label := kind.to_string();
+    if sender.len() > 0 { label.append(" · "); label.append(&sender); }
+    (label, raw[at..raw.len()].text())
+}
+
+fn notice_label(code: &[u8]) -> string {
+    c := code.text();
+    if c == "plan" { return "Plan".to_string(); }
+    if c == "team_message" { return "Team".to_string(); }
+    if c == "peer_message" { return "Peer".to_string(); }
+    if c == "background_done" { return "Background".to_string(); }
+    if c == "compaction_started" { return "Compacting".to_string(); }
+    if (c == "compaction_summary") || (c == "compaction_completed") { return "Compacted context".to_string(); }
+    if c == "context_microcompaction" { return "Micro-compacted".to_string(); }
+    if c == "compaction_failed" { return "Compaction".to_string(); }
+    if c == "goal_error" { return "Goal error".to_string(); }
+    if c == "turn_failed" { return "Turn failed".to_string(); }
+    if c == "turn_cancelled" { return "Turn cancelled".to_string(); }
+    if c == "turn_retry" { return "Retrying".to_string(); }
+    if c == "model_fallback" { return "Model fallback".to_string(); }
+    if c == "login_switch" { return "Login switch".to_string(); }
+    if c == "usage_limit_scheduled" || c == "usage_limit_resumed" { return "Usage limit".to_string(); }
+    if c == "undo_error" { return "Undo error".to_string(); }
+    if c == "invalid_image" { return "Image".to_string(); }
+    if c == "restart_bg_cancelled" { return "Background".to_string(); }
+    if c == "recovery_running" || c == "recovery_settled" || c == "recovery_decision" || c == "recovery_resolved" { return "Recovery".to_string(); }
+    if c == "refusal_fallback" { return "Refusal fallback".to_string(); }
+    if c == "provider_wait" { return "Provider wait".to_string(); }
+    if c.len() > 0 { return c; }
+    "Notice".to_string()
 }
 
 // Tool and diff previews stay distinct from runnable sources. Never surface thinking.
@@ -158,6 +257,22 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         if user || language.len() > 0 || notice.code_bytes() == "user_notice" {
             return Some(Message { block_id: id, user, language, text: notice.text().to_string(), streaming: false, .. });
         }
+        code := notice.code_bytes();
+        level := notice.level().u16();
+        mut label := notice_label(code);
+        mut text := notice.text().to_string();
+        if code == "plan" {
+            text = plan_notice(text.bytes());
+        } else if (code == "team_message") || (code == "peer_message") || (code == "task_message") {
+            parsed := team_notice(text.bytes(), code);
+            (lab, body) := parsed;
+            label = lab;
+            text = body;
+        } else if code == "background_done" && level >= 2 {
+            label = "Background failed".to_string();
+        }
+        return Some(Message { block_id: id, user: false, language: "notice", text, detail: label,
+            level, streaming: false, .. });
     }
     None
 }

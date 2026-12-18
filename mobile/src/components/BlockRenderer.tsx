@@ -244,8 +244,8 @@ function BlockRendererImpl({ block: b, actions, nowMs }: { readonly block: Block
     case "notice":
       return (
         <Text style={[s.small, { color: toneColor(p, b.tone) }]}>
-          {b.levelLabel}: {b.text}
-          {b.code ? ` (${b.code})` : ""}
+          {b.title ?? b.levelLabel}: {b.text}
+          {b.code && !b.title ? ` (${b.code})` : ""}
         </Text>
       );
     case "unknown":

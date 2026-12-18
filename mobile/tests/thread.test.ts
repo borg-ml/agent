@@ -76,6 +76,27 @@ describe("RenderBlock view-models", () => {
     }
   });
 
+  test("formats plan, team, peer and error notices instead of raw JSON or internal codes", () => {
+    const cases: readonly [string, string, string | undefined, string][] = [
+      ["plan", '{"items":[{"content":"One","status":"completed"},{"content":"Two","status":"in_progress"}]}', "Plan", "[x] One\n[~] Two"],
+      ["team_message", "[team message from root]\nHello team", "Team · root", "Hello team"],
+      ["peer_message", "[peer message from participant:abc]\r\nHi peer", "Peer · participant:abc", "Hi peer"],
+      ["turn_failed", "Provider failed", "Turn failed", "Provider failed"],
+    ];
+    for (let i = 0; i < cases.length; i++) {
+      const [code, text, title, formatted] = cases[i]!;
+      const [entry] = cachedBlockEntries([
+        {
+          blockId: String(200 + i),
+          seq: String(200 + i),
+          blockCapnp: blockBytes((b) => void b.initSystemNotice().setLevel(P.NoticeLevel.info).setText(text).setCode(code)),
+        },
+      ]);
+      const display = blockDisplay(entry!);
+      expect(display).toMatchObject({ type: "notice", title, text: formatted });
+    }
+  });
+
   test("unknown variants render a placeholder", () => {
     const d = blockDisplay({ blockId: 9n, seq: 9n, committed: false, block: { kind: "unknown", discriminant: 42 } });
     expect(d).toMatchObject({ type: "unknown", key: "9", streaming: true });

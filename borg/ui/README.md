@@ -137,6 +137,9 @@ is installed, the client also respects disabled animations and scales its
 controls and type together with `text-scaling-factor`. Zoom-in is limited
 by the space available for the minimum 360 × 320 layout. Scroll with Up/Down, Page Up/Down or the wheel;
 End follows new messages. The conversation includes published code and cell results.
+System notices stay visible: plan notices render as status checklists, team/task
+and peer notices show their sender, and compaction, retry, fallback, usage-limit,
+undo and failure notices have readable labels and level colors.
 Long Goal cards collapse to a four-row preview with a counted more-lines hint;
 click the Goal heading (or the hint) to expand the full objective, and click again
 to collapse it. Click a tool heading to expand or collapse its read-only preview,
