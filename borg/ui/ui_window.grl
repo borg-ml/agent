@@ -110,6 +110,7 @@ pub struct Window {
     pub prefs: ui_preferences::Preferences,
     access: ui_access::Bridge?,
     pub accessible: bool = false,
+    contrast: bool = false,
     pub width: i64 = 960, pub height: i64 = 640, pub scale: f64 = 1.0,
     font: u8[], mono: u8[], fallback: u8[], rtl: u8[], emoji: u8[], labels: Label[], next: u64 = 0
 }
@@ -265,6 +266,13 @@ impl Window {
 
     // Cap resident rows even if a session streams indefinitely. Tint at draw
     // time so focus and hover changes do not cause reshaping.
+    pub fn toggle_contrast(&mut self) {
+        self.contrast = !self.contrast;
+        for l in &self.labels { unsafe { SDL_DestroyTexture(l.texture); } }
+        self.labels.clear();
+        self.next = 0;
+    }
+
     fn lookup(&self, text: &str, style: ui_type::Style, code: bool, visual: bool) -> u64? {
         for i in self.labels.len() {
             l := &self.labels[i];
@@ -275,10 +283,22 @@ impl Window {
 
     fn upload(&mut self, text: &str, style: ui_type::Style, code: bool, visual: bool, run: &ui_type::Run) -> u64? {
         if run.rgba.len() > 1048576 { return None; }
+        // Lift mid-coverage edges on the dark surface without expanding the
+        // outline. Leave baked color emoji lines and full coverage alone.
+        mut adjusted := u8[];
+        if self.contrast && !(visual && text.starts_with("color:")) {
+            adjusted = run.rgba.copy();
+            for i in adjusted.len() / 4 {
+                p := 4 * i + 3;
+                a := adjusted[p].u32();
+                adjusted[p] = (a + (a * (255 - a) + 637) / 1275).wrap_u8();
+            }
+        }
         unsafe {
             tex := SDL_CreateTexture(self.renderer, 0x16762004, 0, run.w.i32(), run.h.i32());
             if tex == 0 { return None; }
-            if SDL_UpdateTexture(tex, CPtr::null(), run.rgba.cptr(), (run.w * 4).i32()) == 0 || SDL_SetTextureBlendMode(tex, 1) == 0 {
+            pixels := if adjusted.len() == 0 { &run.rgba } else { &adjusted };
+            if SDL_UpdateTexture(tex, CPtr::null(), pixels.cptr(), (run.w * 4).i32()) == 0 || SDL_SetTextureBlendMode(tex, 1) == 0 {
                 SDL_DestroyTexture(tex);
                 return None;
             }

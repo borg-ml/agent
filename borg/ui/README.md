@@ -30,6 +30,10 @@ session search, transcript navigation and the cell editor. For example, type
 Enter opens and Esc returns with your draft and focus intact. The picker
 cannot send a draft, run a cell or approve a request.
 
+Search for **Toggle text contrast** to strengthen the edges of outline text
+for the current window. Toggle again for the original coverage. The setting
+changes neither advances nor wrapping; photos and color emoji lines are unchanged.
+
 With `BORG_UI_TERMINAL=1`, press **F7** from chat to start or return to a
 local interactive `/bin/sh` in the app's launch directory. This shell runs
 with your user privileges, not in a sandbox. It's one shell per window,

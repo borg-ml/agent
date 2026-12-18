@@ -358,6 +358,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 search.begin(app);
                 if !reading { w.typing(true); }
             }
+            if action == Action::Contrast { w.toggle_contrast(); continue; }
             if action == Action::Team { pane.open = !pane.open; }
             if action == Action::Create { app.create(); }
             if action == Action::Back {

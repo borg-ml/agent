@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Toggle slightly stronger text edges in the desktop command palette without changing layout.
+
 - Tap Load image in mobile conversations to preview small static PNGs, including cell plots. Other images keep their captions.
 
 - Limit the TypeScript client’s recent download cache to 32 transfers and 64 MiB of payload.
