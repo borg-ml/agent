@@ -2333,6 +2333,17 @@ impl AuthManager {
             if accounts[removed].active {
                 if accounts.len() == 1 {
                     removes.push(f"{registry}_account");
+                    // Without another saved key, an explicit API-key billing mode has nothing
+                    // left to route. Return to the connected subscription instead of stranding
+                    // the lane on "not configured". An environment key still bills that kind.
+                    if (kind == .ApiKey) && (self.key_env_override(registry.bytes()).len() == 0) {
+                        mode_key := if lane == .Claude { "claude_auth_mode" }
+                            else if lane == .Codex { "openai_auth_mode" }
+                            else { "" };
+                        if (mode_key.len() > 0) && (self.store.get(mode_key.bytes()) == "api-key") {
+                            removes.push(mode_key.text());
+                        }
+                    }
                 } else {
                     mut next := 0;
                     if removed == 0 {

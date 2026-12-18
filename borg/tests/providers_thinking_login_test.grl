@@ -626,6 +626,38 @@ fn lanes_suite(t: &mut Suite) {
         mode_auth.store_value("anthropic_key_account") == "",
         "keys: selecting the environment login leaves saved key selection alone"
     );
+    last_home := scratch_home("last_key");
+    now_ms := prov_auth::now_ms();
+    prov_auth::write_secret_file(
+        &f"{last_home}/.claude/.credentials.json",
+        &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-LOGIN\",\"refreshToken\":\"rt-LOGIN\",\"expiresAt\":{now_ms + 86400000},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}}}}"
+    ).expect("write_secret_file succeeds");
+    mut last := prov_auth::AuthManager::load(env_for(&last_home)).expect("load succeeds");
+    last.add_key_account(.Claude, .ApiKey, "team", "sk-ant-team").expect("add_key_account succeeds");
+    last.switch_account(.Claude, .ApiKey, "team", now_ms).expect("switch to API key billing");
+    t.check(
+        last.resolve(.Claude, now_ms).expect("resolve succeeds").billing == .ApiKey,
+        "keys: a saved API key can bill a lane that also has a subscription"
+    );
+    last.remove_account(.Claude, .ApiKey, "team", now_ms).expect("remove last key succeeds");
+    t.check(
+        (last.store_value("claude_auth_mode") == "")
+            && (last.billing_of(.Claude, now_ms) == "subscription")
+            && (last.resolve(.Claude, now_ms).expect("resolve succeeds").expose_secret() == "sk-ant-oat-LOGIN"),
+        "keys: removing the last API key returns a lane with a subscription to subscription billing"
+    );
+    // An environment key is still a selectable API-key login after saved keys are gone.
+    last.add_key_account(.Claude, .ApiKey, "only", "sk-ant-only").expect("add another key succeeds");
+    mut env_last_vars := env_for(&last_home);
+    env_last_vars.set("ANTHROPIC_API_KEY", "sk-ant-env");
+    mut env_last := prov_auth::AuthManager::load(env_last_vars).expect("load succeeds");
+    env_last.switch_account(.Claude, .ApiKey, "$ANTHROPIC_API_KEY", now_ms).expect("select env API key");
+    env_last.remove_account(.Claude, .ApiKey, "only", now_ms).expect("remove the saved key");
+    t.check(
+        (env_last.store_value("claude_auth_mode") == "api-key")
+            && (env_last.resolve(.Claude, now_ms).expect("resolve env key").expose_secret() == "sk-ant-env"),
+        "keys: removing the last saved key does not strand billing on a selected environment key"
+    );
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");

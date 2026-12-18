@@ -59,6 +59,11 @@ saved key. Usage reads can name either a saved key or `$<ENV_VAR>` exactly: save
 credential for `/usage` and automatic comparison without changing the selection; turns stay bound to the credential
 they started with.
 
+Removing the last saved API key on a lane with explicit API-key billing clears `claude_auth_mode` / `openai_auth_mode`
+(back to discovery of the connected subscription), unless an environment key of that registry currently overrides
+saved keys and keeps that billing kind selected. Selecting a different saved key while several remain keeps the
+mode and moves the selection to the next key.
+
 ### 0.2 Subscription authorities and multi-account
 
 | Provider | Authority discovery order |

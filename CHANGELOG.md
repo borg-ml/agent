@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Removing the last saved API key on Claude or ChatGPT returns billing to the still-connected subscription instead of leaving turns stuck on a missing key. An explicitly selected environment key keeps its billing mode.
+
 - OpenCode Go saved keys report their own usage without switching the selected key. An environment key appears separately as `$<ENV_VAR>`; selecting it changes which kind of login bills new turns, while saved keys of that kind stay blocked until it is unset. Running turns keep their original key.
 
 - The optional F7 desktop terminal shows a draggable history scrollbar. Click the track to jump, or drag back to the bottom for live input. The alternate screen keeps its own input.
