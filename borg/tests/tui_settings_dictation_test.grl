@@ -638,6 +638,50 @@ fn custom_provider(st: &mut Stats) {
     s.provider_saved("");
     closed := draw(&mut s, 120, 48, None, 1000);
     check(st, "a saved provider closes the form", !shows(&closed, "Provider ID"));
+
+    mut vals := tui_settings::SettingsValues::defaults();
+    vals.custom_providers.push(tui_settings::CustomProvider {
+        id: "saved".bytes().copy(), name: "Saved".bytes().copy(), base_url: "http://saved/v1".bytes().copy(),
+        api_key: u8[], stored_key: true, models: tui_settings::CustomModel[],
+        logins: [tui_settings::CustomLogin { name: "main".bytes().copy(), active: true }, tui_settings::CustomLogin { name: "alt".bytes().copy(), active: false }]
+    });
+    mut c := screen_with(vals);
+    c.show_providers();
+    c.select(.ProviderEntry(0), 1000);
+    press(&mut c, .Enter);
+    c.select(.ProviderLogin(0), 1000);
+    press(&mut c, .Enter);
+    type_in(&mut c, b"sk-replaced-key");
+    masked_form := draw(&mut c, 120, 48, None, 1000);
+    check(st, "Enter on the active custom key opens a masked replacement", c.is_editing() && !shows(&masked_form, "sk-replaced-key") && shows(&masked_form, "••••"));
+    mut replaced := false;
+    for a in &press(&mut c, .Enter) {
+        match a {
+            .AddCustomKey(k) => { replaced = (k.provider == "saved") && (k.account == "main") && (k.key == "sk-replaced-key"); },
+            _ => {}
+        }
+    }
+    check(st, "replacement saves under the existing login name", replaced);
+    c.select(.ProviderLogin(1), 1000);
+    mut switched := false;
+    for a in &press(&mut c, .Enter) {
+        match a {
+            .SwitchCustomKey(k) => { switched = (k.provider == "saved") && (k.account == "alt"); },
+            _ => {}
+        }
+    }
+    check(st, "Enter on another custom key switches to it", switched);
+    c.select(.ProviderClearAuth, 1000);
+    press(&mut c, .Enter);
+    c.select(.ProviderSave, 1000);
+    mut cleared := false;
+    for a in &press(&mut c, .Enter) {
+        match a {
+            .SaveCustomProvider(d) => { cleared = (d.original == "saved") && d.replace_auth && (d.provider.api_key.len() == 0); },
+            _ => {}
+        }
+    }
+    check(st, "Clear authentication sends replace_auth with no key", cleared);
 }
 
 fn numbers_and_models(st: &mut Stats) {

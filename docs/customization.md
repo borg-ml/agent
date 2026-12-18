@@ -111,6 +111,11 @@ keys: each is kept in Borg's credential store, never in `agent.toml` or session
 history, and `agent.toml` records only the key names and which one is active.
 A custom connection never inherits the generic OpenAI key.
 
+For a saved custom provider, **New login name** and **Key to connect** add a
+named key; Enter or pasting on an active saved key opens a masked replacement
+under the same name, and **Clear authentication** removes all saved keys when
+saved.
+
 Use **Add model** to enter the exact upstream model ID, a display name, and
 context and output limits. **Keep model changes**
 returns to the provider draft; **Save provider** validates and writes the whole

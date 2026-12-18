@@ -1575,9 +1575,9 @@ fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: Settin
     for i, l in &saved.logins {
         names.push(l.name.copy());
         id := SettingId::ProviderLogin(i);
-        mut description := txt(either(l.active, "Turns on this provider use this key now.", "Enter makes this the key turns spend."));
+        mut description := txt(either(l.active, "Turns on this provider use this key now. Enter replaces its key.", "Enter makes this the key turns spend."));
         description.append(" Delete removes it.");
-        control := if confirm_remove == Some(id) { cat(&["Press Delete again to remove ".bytes(), &l.name]) } else { txt("API key") };
+        control := if confirm_remove == Some(id) { cat(&["Press Delete again to remove ".bytes(), &l.name]) } else { txt(either(l.active, "Replace key", "Use key")) };
         out.push(row(id, s, &cat(&[either(l.active, "● ", "○ ").bytes(), &l.name]), &description, .Action(control)));
     }
     out.push(row(.ProviderLoginName, s, "New login name",
@@ -2299,13 +2299,26 @@ impl SettingsScreen {
                 }
             },
             .ProviderLogin(i) => {
+                mut editing := false;
+                mut switch_provider := u8[];
+                mut switch_account := u8[];
                 match self.saved_provider() {
                     Some(p) => {
-                        if (i < p.logins.len()) && !p.logins[i].active {
-                            out.push(.SwitchCustomKey(CustomKey { provider: p.id.copy(), account: p.logins[i].name.copy(), key: u8[] }));
+                        if i < p.logins.len() {
+                            if p.logins[i].active {
+                                editing = true;
+                            } else {
+                                switch_provider = p.id.copy();
+                                switch_account = p.logins[i].name.copy();
+                            }
                         }
                     },
                     None => {}
+                }
+                if editing {
+                    self.start_edit(id, u8[]);
+                } else if switch_provider.len() != 0 {
+                    out.push(.SwitchCustomKey(CustomKey { provider: switch_provider, account: switch_account, key: u8[] }));
                 }
                 return true;
             },
@@ -2631,6 +2644,19 @@ impl SettingsScreen {
                 self.new_route = value;
                 self.error.clear();
             },
+            .ProviderLogin(i) => {
+                mut target := "".to_string();
+                match self.saved_provider() {
+                    Some(p) => { if i < p.logins.len() { target = p.logins[i].name.text(); } },
+                    None => {}
+                }
+                if (target.len() == 0) || (value.len() == 0) {
+                    self.fail_edit(id, "Paste the replacement key first.", "");
+                    return;
+                }
+                self.error.clear();
+                out.push(.AddCustomKey(CustomKey { provider: self.editor.original.copy(), account: target.bytes().copy(), key: value }));
+            },
             .LaneSaveKey(k) => {
                 if value.len() == 0 {
                     self.fail_edit(id, &cat(&["Paste a ".bytes(), lane_label(k.lane).bytes(), " key and press Enter to save (Esc cancels).".bytes()]), "");
@@ -2705,7 +2731,19 @@ impl SettingsScreen {
         if at != NONE {
             r := &rows[at];
             secret := match &r.control { .Secret(_) => true, _ => false };
-            if secret || opens_key_replace(&self.values, r.id) {
+            mut replace_custom := false;
+            if self.editor.open {
+                match r.id {
+                    .ProviderLogin(i) => {
+                        match self.saved_provider() {
+                            Some(p) => { replace_custom = (i < p.logins.len()) && p.logins[i].active; },
+                            None => {}
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            if secret || opens_key_replace(&self.values, r.id) || replace_custom {
                 self.remove_armed = false;
                 self.redeem_armed = false;
                 self.start_edit(r.id, &piece);

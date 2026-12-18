@@ -13,6 +13,8 @@ Git comparison.
 
 - Removing the active coding plan's last key now hands `active_subscription` to another connected plan or clears it; removing a sole saved key also clears a stale selection.
 
+- In the terminal custom-provider form, Enter or paste on an active saved key replaces it in a masked field under the same login name.
+
 - The custom-provider editor no longer offers environment-variable, headers, cache, request-body or variant fields that Borg did not save, and the example config uses the supported `[custom_providers.<id>]` schema.
 
 - Renaming a custom provider keeps its named keys and removes the old entry; clearing its authentication removes saved keys. Duplicate provider ids are refused.
