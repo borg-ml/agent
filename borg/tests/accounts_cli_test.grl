@@ -66,8 +66,13 @@ fn main() -> u64 {
     check(&mut t, !text.contains("sk-...cdef"), "cli: list output omits masked secrets");
 
     report := json::parse("{\"lane\":\"claude\",\"label\":\"Claude\",\"account\":\"work\",\"banked_count\":2,\"banked\":[{\"program\":\"cedar_ember\",\"id\":\"g1\",\"label\":\"Reset A\",\"usable_now\":false,\"reason\":\"window not elapsed\"},{\"program\":\"cedar_ember\",\"id\":\"g2\",\"label\":\"Reset B\",\"usable_now\":true}]}") ?? panic("report json");
-    preview := cli_accounts::format_reset_preview(&report);
-    check(&mut t, preview.contains("Claude · work") && preview.contains("Reset A (cedar_ember, id g1)") && preview.contains("window not elapsed") && preview.contains("Reset B (cedar_ember, id g2) · usable now"), f"cli: reset preview lists grants ({preview})");
+    preview := cli_accounts::format_reset_preview(&report, "");
+    check(&mut t, preview.contains("Claude · work") && preview.contains("Reset A (cedar_ember, id g1)") && preview.contains("window not elapsed") && preview.contains("Reset B (cedar_ember, id g2) · usable now") && preview.contains("Next to redeem Reset B (g2).") && preview.contains("Run borg accounts reset claude work --id g2 --confirm") && preview.contains("cannot be undone"), f"cli: reset preview lists grants and the exact confirm command ({preview})");
+    check(&mut t, preview.find("--id g1 --confirm") == None && preview.find("--id g2 --confirm") != None, "cli: reset preview selects only the next usable grant");
+    preview_bad := cli_accounts::format_reset_preview(&report, "g1");
+    check(&mut t, preview_bad.contains("Cannot redeem reset `g1`") && preview_bad.contains("window not elapsed") && preview_bad.find("Run borg accounts reset") == None, f"cli: reset preview refuses an unusable explicit id ({preview_bad})");
+    preview_explicit := cli_accounts::format_reset_preview(&report, "g2");
+    check(&mut t, preview_explicit.contains("Selected Reset B (g2).") && preview_explicit.contains("Run borg accounts reset claude work --id g2 --confirm") && preview_explicit.contains("Dry run only"), "cli: reset preview names an explicit usable id");
     pick0 := cli_accounts::pick_reset(&report, "");
     check(&mut t, pick0.ok && (pick0.program == "cedar_ember") && (pick0.id == "g2") && (pick0.label == "Reset B"), "cli: reset confirm defaults to first usable grant");
     pick1 := cli_accounts::pick_reset(&report, "g1");

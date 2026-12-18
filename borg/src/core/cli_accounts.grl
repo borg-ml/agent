@@ -541,7 +541,7 @@ pub fn format_accounts(result: &json::Value) -> string {
     out
 }
 
-pub fn format_reset_preview(report: &json::Value) -> string {
+pub fn format_reset_preview(report: &json::Value, wanted_id: &str) -> string {
     label := text_at(report, "label");
     account := text_at(report, "account");
     mut out := f"{label} · {account}";
@@ -594,6 +594,25 @@ pub fn format_reset_preview(report: &json::Value) -> string {
     if (count > 0) && (resets.len() == 0) {
         add_line(&mut out, "  No banked reset details were reported.");
     }
+    pick := pick_reset(report, wanted_id);
+    if wanted_id.len() > 0 {
+        if !pick.ok {
+            add_line(&mut out, &f"  Cannot redeem reset `{wanted_id}`: {pick.error}");
+            return out;
+        }
+    } else if !pick.ok {
+        add_line(&mut out, "  No banked reset is currently usable; none was selected.");
+        return out;
+    }
+    if wanted_id.len() > 0 {
+        add_line(&mut out, &f"  Selected {pick.label} ({pick.id}).");
+    } else {
+        add_line(&mut out, &f"  Next to redeem {pick.label} ({pick.id}).");
+    }
+    lane := text_at(report, "lane");
+    account := text_at(report, "account");
+    add_line(&mut out, "  Dry run only — redeeming consumes one reset and cannot be undone.");
+    add_line(&mut out, &f"  Run borg accounts reset {lane} {account} --id {pick.id} --confirm");
     out
 }
 

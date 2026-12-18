@@ -3267,9 +3267,11 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             if args.json {
                 println(json::to_text(&fetched));
             } else {
-                println(cli_accounts::format_reset_preview(&report));
+                println(cli_accounts::format_reset_preview(&report, &args.id));
             }
-            return if cli_accounts::report_has_error(&report) { 1 } else { 0 };
+            if cli_accounts::report_has_error(&report) { return 1; }
+            if (args.id.len() > 0) && !cli_accounts::pick_reset(&report, &args.id).ok { return 1; }
+            return 0;
         }
         pick := cli_accounts::pick_reset(&report, &args.id);
         if !pick.ok {

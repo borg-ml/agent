@@ -151,7 +151,9 @@ their starting login, key and custom endpoint.
   accept `api_key` only). Host environment logins cannot be removed. `borg accounts strategy
   <provider> manual|headroom|drain` changes switching, `borg accounts refresh
   [provider]` reads quota, and `borg accounts reset <provider> [account]`
-  previews banked resets unless `--confirm` is passed. All commands call the
+  previews banked resets unless `--confirm` is passed. A dry-run preview names
+  the next usable reset and prints the exact `--id … --confirm` command; an
+  explicit unusable or unknown `--id` is refused. All commands call the
   local daemon's account RPCs; `--json` prints the daemon result.
 - **Terminal:** `/login` opens **Settings › Providers**; each provider page adds,
   switches, replaces and removes named keys or subscription logins, and shows
