@@ -153,7 +153,8 @@ their starting login, key and custom endpoint.
   cycles the provider's Manual / Most headroom / Soonest reset switching policy
   through `accounts.switch` / `accounts.custom_key.switch` / `accounts.strategy`.
   Delete removes a saved login after a second Delete confirmation through
-  `accounts.remove` / `accounts.custom_key.remove`. A usable Claude or
+  `accounts.remove` / `accounts.custom_key.remove`; the only remaining OAuth
+  subscription login is refused, while key-backed logins stay removable. A usable Claude or
   ChatGPT/Codex banked reset is previewed with U and redeemed by a second U
   through `usage.redeem_reset` (irreversible); the selected login detail also
   lists each banked reset's remaining count, cleared windows, expiry and
@@ -168,7 +169,8 @@ their starting login, key and custom endpoint.
   `accounts.switch` / `accounts.custom_key.switch`, offers the same
   switching-policy cycle through `accounts.strategy`, removes saved logins
   after a native confirmation through `accounts.remove` /
-  `accounts.custom_key.remove`, previews/confirms usable banked-reset
+  `accounts.custom_key.remove` (environment logins and an OAuth provider's only
+  remaining subscription login are not offered for removal), previews/confirms usable banked-reset
   redemption through `usage.redeem_reset`, shows each banked reset's
   remaining count, cleared windows, expiry and unavailable reason beneath its
   login, shows lane-level provider usage such as Gemini/Gemini CLI quota and

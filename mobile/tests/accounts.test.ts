@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, nextProfileName, nextStrategy, parseAccountsModel, parseSignInEvents, redeemCall, redeemOutcome, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
+import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, nextProfileName, nextStrategy, parseAccountsModel, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, removeCall, signInAccountName, signInLabel, signInStartCall, signInStartView, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -61,11 +61,18 @@ describe("accounts model", () => {
     expect(strategyCall(m.lanes[2]!)).toBeUndefined();
   });
 
-  test("builds removal calls for saved built-in and custom logins but not environment logins", () => {
+  test("builds removal calls for saved built-in and custom logins but not environment or last OAuth logins", () => {
     const m = parseAccountsModel(doc);
     const claude = m.lanes[0]!;
-    expect(removeCall(claude, claude.accounts[0]!)).toEqual({ method: "accounts.remove", params: { lane: "claude", kind: "subscription", account: "default" } });
+    expect(removalEligible(claude, claude.accounts[0]!)).toBe(false);
+    expect(removeCall(claude, claude.accounts[0]!)).toBeUndefined();
     expect(removeCall(claude, claude.accounts[1]!)).toBeUndefined();
+    expect(removeCall(claude, claude.accounts[2]!)).toEqual({ method: "accounts.remove", params: { lane: "claude", kind: "api_key", account: "work" } });
+    const two = parseAccountsModel({ lanes: [{ lane: "claude", label: "Claude", billing: "subscription", strategy: "manual", accounts: [{ kind: "subscription", name: "one", active: true }, { kind: "subscription", name: "two", active: false }] }] }).lanes[0]!;
+    expect(removeCall(two, two.accounts[0]!)).toEqual({ method: "accounts.remove", params: { lane: "claude", kind: "subscription", account: "one" } });
+    const opencode = m.lanes[1]!;
+    expect(removeCall(opencode, opencode.accounts[0]!)).toBeUndefined();
+    expect(removeCall(opencode, opencode.accounts[1]!)).toEqual({ method: "accounts.remove", params: { lane: "opencode", kind: "subscription", account: "blue" } });
     const custom = m.lanes[2]!;
     expect(removeCall(custom, custom.accounts[1]!)).toEqual({ method: "accounts.custom_key.remove", params: { provider_id: "myco", name: "alt" } });
   });

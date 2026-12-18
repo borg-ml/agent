@@ -599,6 +599,26 @@ fn lane_oauth_id(lane: &str) -> bool {
     (lane == "claude") || (lane == "openai")
 }
 
+fn key_backed_removal(lane: &Lane, kind: &str) -> bool {
+    if lane.custom { return true; }
+    if (kind == "api_key") || (kind == "api-key") {
+        return (lane.id == "claude") || (lane.id == "openai") || (lane.id == "openrouter") || (lane.id == "vercel");
+    }
+    (lane.id == "opencode") || (lane.id == "glm") || (lane.id == "kimi") || (lane.id == "qwen") || (lane.id == "mistral-vibe")
+}
+
+fn removable_account(lane: &Lane, index: u64) -> bool {
+    if index >= lane.accounts.len() { return false; }
+    a := &lane.accounts[index];
+    if a.env { return false; }
+    if key_backed_removal(lane, &a.kind) { return true; }
+    mut same: u64 = 0;
+    for x in &lane.accounts {
+        if x.kind == a.kind { same += 1; }
+    }
+    same > 1
+}
+
 fn add_key_kind(lane: &Lane) -> string {
     if lane.custom { return "api_key".to_string(); }
     if (lane.id == "claude") || (lane.id == "openai") || (lane.id == "openrouter") || (lane.id == "vercel") { return "api_key".to_string(); }
@@ -1304,6 +1324,11 @@ impl Accounts {
                 self.error = f"{a.name} is active from the host environment and cannot be removed. Unset it on the host.".to_string();
                 return .None;
             }
+            if !removable_account(lane, self.cursor) {
+                self.pending_remove = "".to_string();
+                self.error = f"Cannot remove the only connected {lane.label} login.".to_string();
+                return .None;
+            }
             key := f"{lane.id}:{a.kind}:{a.name}";
             if self.pending_remove != key {
                 self.pending_remove = key;
@@ -1637,7 +1662,7 @@ impl Accounts {
         mut can_strategy := false;
         if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && self.lanes[self.lane].strategy.len() > 0 { can_strategy = true; }
         mut can_remove := false;
-        if self.lane < self.lanes.len() && self.cursor < self.lanes[self.lane].accounts.len() && !self.lanes[self.lane].accounts[self.cursor].env { can_remove = true; }
+        if self.lane < self.lanes.len() && removable_account(&self.lanes[self.lane], self.cursor) { can_remove = true; }
         mut can_signin := false;
         if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && signin_supported(&self.lanes[self.lane].id) { can_signin = true; }
         mut can_addkey := false;

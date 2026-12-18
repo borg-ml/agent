@@ -463,8 +463,14 @@ export function switchBlocker(lane: AccountLane, account: AccountRow): string | 
   return undefined;
 }
 
+export function removalEligible(lane: AccountLane, account: AccountRow): boolean {
+  if (account.env) return false;
+  if (lane.custom || addKeyKind(lane) === account.kind) return true;
+  return lane.accounts.filter((a) => a.kind === account.kind).length > 1;
+}
+
 export function removeCall(lane: AccountLane, account: AccountRow): { readonly method: "accounts.remove" | "accounts.custom_key.remove"; readonly params: { readonly lane?: string; readonly kind?: AccountKind; readonly provider_id?: string; readonly account?: string; readonly name?: string } } | undefined {
-  if (account.env) return undefined;
+  if (!removalEligible(lane, account)) return undefined;
   if (lane.custom) return lane.providerId ? { method: "accounts.custom_key.remove", params: { provider_id: lane.providerId, name: account.name } } : undefined;
   return { method: "accounts.remove", params: { lane: lane.id, kind: account.kind, account: account.name } };
 }

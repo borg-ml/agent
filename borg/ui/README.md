@@ -61,9 +61,11 @@ or paste the name and key (`Tab` switches fields, `Ctrl+V` pastes, `Backspace`
 edits, `Ctrl+U` clears a field), then `Enter` saves; an empty name becomes the
 next free `Profile N`. Keys are shown masked, errors stay in the dialog for
 correction, and `Esc` cancels. Left/Right provider navigation works even when
-the current provider has no saved logins. Delete removes a saved login after a second Delete confirmation;
-provider and custom-provider rows are removed through the daemon, while host
-environment logins are refused with the reason. Running turns stay on their
+the current provider has no saved logins. Delete removes a saved login after a
+second Delete confirmation; provider and custom-provider rows are removed
+through the daemon, while host environment logins and the only remaining
+subscription login of an OAuth provider are refused with the reason. Key-backed
+logins remain removable even when last. Running turns stay on their
 original login and custom endpoint. An environment
 API-key login appears as `$NAME`, and a pinned Claude/ChatGPT authority outside
 saved accounts appears as `$BORG_CLAUDE_CONFIG_DIR` or
