@@ -7,10 +7,10 @@ use ui_window;
 use ui_sessions;
 use borg_types;
 
-struct Color { offset: u64, key: string, image: ui_type::Run }
+struct Painted { offset: u64, key: string, image: ui_type::Run, tint: u32 }
 
 pub struct Composer {
-    colors: Color[] = [],
+    painted: Painted[] = [],
     id: borg_types::Uuid,
     editor: ui_edit::Editor,
     pub runtime: string,
@@ -32,15 +32,21 @@ pub fn new(id: borg_types::Uuid) -> Composer {
     Composer { id, runtime: "".to_string(), editor, lines: [], .. }
 }
 
-fn edge(line: &ui_type::Line, index: u64, scale: f64) -> i64 {
-    for c in &line.clusters {
-        if index <= c.start { return (c.x / scale).round().i64(); }
-    }
-    (line.advance / scale).round().i64()
-}
-
 fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w, h }
+}
+
+fn append(rows: &mut ui_type::Line[], lines: ui_type::Line[], offset: u64) {
+    for line in lines {
+        mut row := line;
+        row.start += offset;
+        row.end += offset;
+        for j in row.clusters.len() {
+            row.clusters[j].start += offset;
+            row.clusters[j].end += offset;
+        }
+        rows.push(row);
+    }
 }
 
 impl Composer {
@@ -94,13 +100,51 @@ impl Composer {
     }
 
     fn tail(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> ui_type::Line[] {
-        while self.colors.len() > 0 && self.colors[self.colors.len()-1].offset >= start { self.colors.pop(); }
+        while self.painted.len() > 0 && self.painted[self.painted.len()-1].offset >= start { self.painted.pop(); }
         code := self.runtime.len() > 0;
+        if !code && ui_window::directional(bytes) {
+            mut rows := ui_type::Line[];
+            mut at: u64 = 0;
+            loop {
+                mut end := at;
+                while end < bytes.len() && bytes[end] != 10 && bytes[end] != 13 { end += 1; }
+                paragraph := bytes[at..end];
+                lines := if ui_window::directional(paragraph) {
+                    self.mixed(w, paragraph, start+at, style, width) ?? w.layout(false, paragraph, style, width)
+                } else { self.ordinary(w, paragraph, start+at, style, width, false) };
+                if lines.len() == 0 { return []; }
+                append(&mut rows, lines, at);
+                if end == bytes.len() { break; }
+                at = end + 1;
+                if bytes[end] == 13 && at < bytes.len() && bytes[at] == 10 { at += 1; }
+            }
+            return rows;
+        }
+        self.ordinary(w, bytes, start, style, width, code)
+    }
+
+    fn mixed(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> ui_type::Line[]? {
+        mixed := ui_window::mixed(w, bytes, style, width)?;
+        mut lines := ui_type::Line[];
+        mut extra := Painted[];
+        mut total: u64 = 0;
+        for c in &self.painted { total += c.image.rgba.len(); }
+        for row in mixed {
+            total += row.line.image.rgba.len();
+            if row.line.image.rgba.len() > 1048576 || total > 2097152 { return None; }
+            lines.push(ui_type::edit_line(&row.line, row.start, row.end)?);
+            extra.push(Painted { offset: start+row.start, key: row.key, image: row.line.image, tint: 0xe4e9ef });
+        }
+        for c in extra { self.painted.push(c); }
+        Some(lines)
+    }
+
+    fn ordinary(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64, code: bool) -> ui_type::Line[] {
         if !code && ui_window::pictographs(bytes) {
             lines := w.color_layout(bytes, style, width);
-            mut extra := Color[];
+            mut extra := Painted[];
             mut total: u64 = 0;
-            for c in &self.colors { total += c.image.rgba.len(); }
+            for c in &self.painted { total += c.image.rgba.len(); }
             for l in &lines {
                 if l.color {
                     slice := bytes[l.start..l.end];
@@ -109,11 +153,11 @@ impl Composer {
                     if row.image.rgba.len() > 1048576 || total > 2097152 || row.line.advance != l.advance {
                         return w.layout(false, bytes, style, width);
                     }
-                    extra.push(Color { offset: start+l.start, key: f"color:{slice.text()}", image: row.image });
+                    extra.push(Painted { offset: start+l.start, tint: 0xffffff, key: f"color:{slice.text()}", image: row.image });
                 }
             }
             if lines.len() != 0 {
-                for c in extra { self.colors.push(c); }
+                for c in extra { self.painted.push(c); }
                 return lines;
             }
         }
@@ -143,16 +187,7 @@ impl Composer {
             if start == 0 || tail.len() == 0 { self.lines = tail; }
             else {
                 while self.lines.len() > 0 && self.lines[self.lines.len()-1].start >= start { self.lines.pop(); }
-                for line in tail {
-                    mut row := line;
-                    row.start += start;
-                    row.end += start;
-                    for j in row.clusters.len() {
-                        row.clusters[j].start += start;
-                        row.clusters[j].end += start;
-                    }
-                    self.lines.push(row);
-                }
+                append(&mut self.lines, tail, start);
             }
             self.display = next;
             self.layout_scale = s;
@@ -197,21 +232,33 @@ impl Composer {
         for i in self.editor.first..(self.editor.first + count).min(self.lines.len()) {
             l := &self.lines[i];
             y := self.top + (i - self.editor.first).i64() * 22;
-            start := edge(l, a.min(b), s);
-            end := edge(l, if marked { caret } else { a.max(b) }, s);
-            if end > start {
-                if marked { w.fill(rect(x + start, y + 20, end - start, 1), 0x76dfc2); }
-                else { w.fill(rect(x + start, y, end - start, 22), 0x34516a); }
+            lo := a.min(b);
+            hi := if marked { caret } else { a.max(b) };
+            if hi > lo && hi > l.start && lo < l.end {
+                for c in &l.clusters {
+                    if c.start >= hi || c.end <= lo { continue; }
+                    start := (c.x / s).round().i64();
+                    end := ((c.x + c.advance) / s).round().i64();
+                    if end <= start { continue; }
+                    if marked { w.fill(rect(x + start, y + 20, end - start, 1), 0x76dfc2); }
+                    else { w.fill(rect(x + start, y, end - start, 22), 0x34516a); }
+                }
             }
             row := display[l.start..l.end].to_str() ?? continue;
-            if code { w.code(x, y + 16, width - 80, row, 0xe4e9ef); }
-            else if l.color {
-                for c in &self.colors {
-                    if c.offset == l.start { w.shaped(x, y + 16, width - 80, &c.key, &c.image, 0xffffff); break; }
+            mut drawn := false;
+            for c in &self.painted {
+                if c.offset > l.start { break; }
+                if c.offset == l.start {
+                    drawn = w.shaped(x, y + 16, width - 80, &c.key, &c.image, c.tint);
+                    break;
                 }
-            } else { w.label(x, y + 16, width - 80, row, 0xe4e9ef, 15.0, 400.0); }
+            }
+            if !drawn {
+                if code { w.code(x, y + 16, width - 80, row, 0xe4e9ef); }
+                else { w.label(x, y + 16, width - 80, row, 0xe4e9ef, 15.0, 400.0); }
+            }
             if focused && i == focus && !app.pending {
-                cursor := edge(l, caret, s);
+                cursor := (ui_edit::caret_x(l, caret) / s).round().i64();
                 w.fill(rect(x + cursor, y + 2, 1, 17), 0x76dfc2);
                 w.input_area(x, y, width - 80, cursor);
             }

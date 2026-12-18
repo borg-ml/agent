@@ -1,7 +1,6 @@
 module ui_reading;
 use ui_type;
 use borg_proto;
-use ui_bidi;
 use ui_motion;
 use ui_edit;
 use ui_geometry;
@@ -64,20 +63,8 @@ pub fn new() -> Reader {
     Reader { spring: ui_motion::rest(), rows: [], fixed: Point { .. }, head: Point { .. }, .. }
 }
 
-// Keep code on the literal review path. For ordinary messages resolve at
-// paragraph scope, even when wrapping puts the first strong character offscreen.
-fn directional(text: &[u8]) -> bool {
-    for (_, c) in text.char_indices() {
-        u := c.u32();
-        if (u >= 0x590 && u <= 0x8ff) || (u >= 0xfb1d && u <= 0xfdff) || (u >= 0xfe70 && u <= 0xfeff) ||
-            (u >= 0x10800 && u <= 0x10fff) || (u >= 0x1e800 && u <= 0x1eeff) || u == 0x200f ||
-            (u >= 0x202a && u <= 0x202e) || (u >= 0x2066 && u <= 0x2069) { return true; }
-    }
-    false
-}
-
 fn special(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
-    if directional(text) { return mixed(rows, w, msg, first, text, style, width); }
+    if ui_window::directional(text) { return mixed(rows, w, msg, first, text, style, width); }
     if !ui_window::pictographs(text) { return false; }
     lines := w.color_layout(text, style, width);
     if lines.len() == 0 { return false; }
@@ -104,61 +91,19 @@ fn special(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message
 }
 
 fn mixed(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
-    if text.len() > 1024 { return false; }
-    mut breaks := u64[];
-    for _ in 4 {
-        p := ui_bidi::resolve(text, &breaks) ?? return false;
-        mut ready := Row[];
-        mut next := u64[];
-        mut start: u64 = 0;
-        for i in p.lines.len() {
-            end := if i < breaks.len() { breaks[i] } else { text.len() };
-            mut l := w.visual(text, style, &p.lines[i]) ?? return false;
-            if l.advance > width && l.clusters.len() > 1 {
-                // Estimate soft breaks in logical order, not visual order. Re-run
-                // L1/L2 and shape the final lines: edge joining can change widths.
-                mut spans := u64[0; text.len()];
-                for j in l.clusters.len() { spans[l.clusters[j].start] = j + 1; }
-                mut used := 0.0;
-                mut word := start;
-                mut line := start;
-                mut at := start;
-                while at < end {
-                    if spans[at] == 0 { return false; }
-                    c := l.clusters[spans[at] - 1];
-                    if used + c.advance > width && at > line {
-                        line = if word > line { word } else { at };
-                        next.push(line);
-                        used = 0.0;
-                        at = line;
-                        continue;
-                    }
-                    used += c.advance;
-                    at = c.end;
-                    if text[at - 1] == 32 { word = at; }
-                }
-            } else {
-                for j in l.clusters.len() {
-                    l.clusters[j].start -= start;
-                    l.clusters[j].end -= start;
-                }
-                // Include paragraph context in the texture key: identical bytes
-                // on a wrapped line may have different resolved directions.
-                key := f"{start}:{end}:{text.text()}";
-                ready.push(Row { code: false, block: msg.block_id, start: first + start + 1,
-                    text: text[start..end].text(), heading: false, user: msg.user, key,
-                    line: ui_type::Line { start: 0, end: end-start, advance: l.advance, clusters: [] }, visual: Some(l), .. });
-            }
-            if end < text.len() { next.push(end); }
-            start = end;
+    lines := ui_window::mixed(w, text, style, width) ?? return false;
+    for item in lines {
+        mut row := item;
+        for j in row.line.clusters.len() {
+            row.line.clusters[j].start -= row.start;
+            row.line.clusters[j].end -= row.start;
         }
-        if ready.len() == p.lines.len() {
-            for r in ready { rows.push(r); }
-            return true;
-        }
-        breaks = next;
+        plain := ui_type::Line { start: 0, end: row.end-row.start, advance: row.line.advance, clusters: [] };
+        rows.push(Row { code: false, block: msg.block_id, start: first + row.start + 1,
+            text: text[row.start..row.end].text(), heading: false, user: msg.user, key: row.key,
+            line: plain, visual: Some(row.line), .. });
     }
-    false
+    true
 }
 
 fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64) {
@@ -201,7 +146,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     first := if part == 0 { 0 } else { msg.cuts[part - 1] };
     end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
     if first == end { return; }
-    if !code && (directional(b[first..end]) || ui_window::pictographs(b[first..end])) {
+    if !code && (ui_window::directional(b[first..end]) || ui_window::pictographs(b[first..end])) {
         mut at := first;
         while at <= end {
             if at == end && end < b.len() { break; }

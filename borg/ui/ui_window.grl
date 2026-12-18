@@ -184,6 +184,74 @@ fn alternate() -> u8[] {
     []
 }
 
+// Keep code on the literal review path. For ordinary messages resolve at
+// paragraph scope, even when wrapping puts the first strong character offscreen.
+pub fn directional(text: &[u8]) -> bool {
+    for (_, c) in text.char_indices() {
+        u := c.u32();
+        if (u >= 0x590 && u <= 0x8ff) || (u >= 0xfb1d && u <= 0xfdff) || (u >= 0xfe70 && u <= 0xfeff) ||
+            (u >= 0x10800 && u <= 0x10fff) || (u >= 0x1e800 && u <= 0x1eeff) || u == 0x200f ||
+            (u >= 0x202a && u <= 0x202e) || (u >= 0x2066 && u <= 0x2069) { return true; }
+    }
+    false
+}
+
+pub struct Mixed {
+    pub start: u64,
+    pub end: u64,
+    pub line: ui_type::VisualLine,
+    pub key: string
+}
+
+pub fn mixed(w: &Window, text: &[u8], style: ui_type::Style, width: f64) -> Mixed[]? {
+    if text.len() > 1024 { return None; }
+    mut breaks := u64[];
+    for _ in 4 {
+        p := ui_bidi::resolve(text, &breaks) ?? return None;
+        mut ready := Mixed[];
+        mut next := u64[];
+        mut start: u64 = 0;
+        for i in p.lines.len() {
+            end := if i < breaks.len() { breaks[i] } else { text.len() };
+            l := w.visual(text, style, &p.lines[i]) ?? return None;
+            if l.advance > width && l.clusters.len() > 1 {
+                // Estimate soft breaks in logical order, not visual order. Re-run
+                // L1/L2 and shape the final lines: edge joining can change widths.
+                mut spans := u64[0; text.len()];
+                for j in l.clusters.len() { spans[l.clusters[j].start] = j + 1; }
+                mut used := 0.0;
+                mut word := start;
+                mut line := start;
+                mut at := start;
+                while at < end {
+                    if spans[at] == 0 { return None; }
+                    c := l.clusters[spans[at] - 1];
+                    if used + c.advance > width && at > line {
+                        line = if word > line { word } else { at };
+                        next.push(line);
+                        used = 0.0;
+                        at = line;
+                        continue;
+                    }
+                    used += c.advance;
+                    at = c.end;
+                    if text[at - 1] == 32 { word = at; }
+                }
+            } else {
+                // Include paragraph context in the texture key: identical bytes
+                // on a wrapped line may have different resolved directions.
+                key := f"{start}:{end}:{text.text()}";
+                ready.push(Mixed { start, end, key, line: l });
+            }
+            if end < text.len() { next.push(end); }
+            start = end;
+        }
+        if ready.len() == p.lines.len() { return Some(ready); }
+        breaks = next;
+    }
+    None
+}
+
 pub fn pictographs(text: &[u8]) -> bool {
     for (_, c) in text.char_indices() {
         u := c.u32();

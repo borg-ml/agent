@@ -9,7 +9,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=161f2bbeac4f68ed96cb80e1289006b54735a41c \
+git clone --revision=72ccdc8c07eb9bc41ebdb01b1489ba6a93d61a88 \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -193,9 +193,10 @@ covered by the outline faces may stay monochrome. Unsupported paragraphs
 paragraph or draft) use the usual outline path.
 
 On Linux with `libfribidi.so.0` and DejaVu Sans, chat paragraphs up to 1024
-UTF-8 bytes can mix Arabic or Hebrew with Latin text and numbers. Drag using
-the visual characters; copy uses the original logical byte ranges. The reader
-keeps its left margin. Mixed-direction lines use DejaVu Sans ahead of CJK as
-the single alternate. Oversize or unsupported paragraphs, code, reviews and
-editing retain the left-to-right path. The v2 client uses an in-memory cache.
+UTF-8 bytes can mix Arabic or Hebrew with Latin text and numbers, including
+in the message composer. Drag on the visible characters; copy, horizontal
+stepping and deletion follow source order. Up/down follows the visible column.
+Both views keep a left margin. Mixed-direction lines prefer DejaVu Sans over
+CJK as the single alternate. Oversize or unsupported paragraphs, code and
+reviews retain the left-to-right path. The v2 client uses an in-memory cache.
 Switching unsubscribes the old session and focuses the new one.
