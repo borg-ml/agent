@@ -1132,6 +1132,10 @@ fn subscription_label(idx: u64) -> u8[] {
 
 // `accounts.list` and `settings.get`: every lane's logins and custom providers.
 fn apply_accounts(values: &mut tui_settings::SettingsValues, v: &json::Value) {
+    if text_of(v, "error").len() > 0 {
+        for lane in &mut values.lanes { lane.accounts = tui_settings::AccountView[]; }
+        values.custom_providers = tui_settings::CustomProvider[];
+    }
     match v.get("lanes") {
         Some(l) => {
             match l.as_array() {

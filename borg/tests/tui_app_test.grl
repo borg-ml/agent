@@ -1881,7 +1881,7 @@ fn settings_flow(st: &mut Stats) {
     answer(&mut app, "accounts.switch", "{\"lanes\":[{\"lane\":\"glm\",\"strategy\":\"drain\",\"accounts\":[{\"kind\":\"subscription\",\"name\":\"plan\",\"active\":true}]}],\"custom_providers\":[]}");
     check(st, "accounts.* replies update the lanes", (app.model.settings.values.lanes[tui_settings::LANE_GLM].accounts.len() == 1) && (app.model.settings.values.custom_providers.len() == 0));
     app.on_rpc_reply(b"accounts.list", true, &(json::parse("{\"lanes\":[],\"custom_providers\":[],\"error\":\"credential store is unreadable\"}") ?? panic("accounts error json")));
-    check(st, "accounts.* errors surface", app.model.settings.error().find(b"credential store is unreadable") != None);
+    check(st, "accounts.* errors surface and clear stale rows", (app.model.settings.error().find(b"credential store is unreadable") != None) && (app.model.settings.values.lanes[tui_settings::LANE_GLM].accounts.len() == 0) && (app.model.settings.values.custom_providers.len() == 0));
     app.model.settings.accounts_result(b"");
     answer(&mut app, "settings.set", "{\"effort\":\"xhigh\"}");
     check(st, "settings.set replies update the values", app.model.settings.values.effort == "xhigh");
