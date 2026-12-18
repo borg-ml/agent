@@ -10,7 +10,7 @@ Git comparison.
 
 - Mistral Vibe logins rotate under automatic switching like the other no-quota plans, using last-selected order.
 
-- Running turns on keyed chat lanes and custom providers keep their starting login mid-turn; changing the selected account affects new turns only, removing or replacing the running key fails explicitly, and a stale quota error cannot mark a newer selection spent.
+- Running turns on keyed chat lanes and custom providers keep their starting login mid-turn; custom turns also keep their original endpoint and API format. Changing the selected account affects new turns only, removing or replacing the running key fails explicitly, and a stale quota error cannot mark a newer selection spent.
 
 - Coding-plan and Mistral Vibe usage reports resolve the requested login instead of the active one; missing plan logins are refused without changing the store.
 

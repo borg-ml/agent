@@ -400,7 +400,8 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     writer.add_key_account(.Glm, .Subscription, b"old", b"sk-glm-old").expect("add old key succeeds");
     writer.add_key_account(.Glm, .Subscription, b"new", b"sk-glm-new").expect("add new key succeeds");
     writer.switch_account(.Glm, .Subscription, b"old", prov_auth::now_ms()).expect("select old key succeeds");
-    write_text(&f"{root}/cfg/agent.toml", "[custom_providers.keyco]\nname = \"KeyCo\"\nbase_url = \"https://custom.invalid/v1\"\napi_format = \"openai\"\nkeys = [\"old\", \"new\"]\nactive_key = \"old\"\nmodels = [{ id = \"m1\", name = \"M1\", thinking = false }]\n");
+    custom_cfg := "[custom_providers.keyco]\nname = \"KeyCo\"\nbase_url = \"" + mock + "/v1\"\napi_format = \"openai\"\nkeys = [\"old\", \"new\"]\nactive_key = \"old\"\nmodels = [{ id = \"m1\", name = \"M1\", thinking = false }]\n";
+    fs::write(f"{root}/cfg/agent.toml".bytes(), custom_cfg) ?? ();
     writer.update_store(b"custom_provider_keyco_key_old", b"sk-custom-old").expect("seed custom old key succeeds");
     writer.update_store(b"custom_provider_keyco_key_new", b"sk-custom-new").expect("seed custom new key succeeds");
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
@@ -474,6 +475,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     check(t, spin_idle(&mut d, si, 8000), "keyed turn: stale quota failure finishes the turn");
     check(t, (probe_count(mock, "TURN_KEY_SPENT_PROBE") == spent_before + 1) && (writer.store_value("glm_account") == "new"), "keyed turn: stale 429 neither retries another key nor moves the newer selection");
     // Custom providers keep named keys in their active_key config plus the same credential store.
+    d.cfg.provider_base = "".to_string();
     craw := rt_daemon::new_uuid();
     csi := d.create_session(&craw, f"{root}/ws".bytes(), b"keyco-turn", b"keyco", b"m1").expect("custom session succeeds");
     mut cbase := seen(mock).len();
@@ -493,6 +495,8 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
             if d.settings.custom_providers[i].id == "keyco" { ci = i; }
         }
         d.settings.custom_providers[ci].active_key = "new".to_string();
+        d.settings.custom_providers[ci].base_url = "http://127.0.0.1:1/v1".to_string();
+        d.settings.custom_providers[ci].api_format = "anthropic".to_string();
         cctx := d.session_settings_json(csi);
         clabel := text_at(&cctx, b"turn_billing");
         check(t, clabel == "KeyCo · old", f"keyed turn: custom running turn keeps its billing label ({clabel})");
@@ -505,6 +509,8 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
             }
         }
         check(t, (cauths.len() >= 2) && (cauths[0] == "Bearer sk-custom-old") && (cauths[cauths.len() - 1] == "Bearer sk-custom-old"), f"keyed turn: custom follow-up keeps its original key ({cauths.len()} requests)");
+        d.settings.custom_providers[ci].base_url = f"{mock}/v1";
+        d.settings.custom_providers[ci].api_format = "openai".to_string();
         cbase = seen(mock).len();
         before_n = probe_count(mock, "TURN_KEY_PROBE");
         d.submit_prompt(csi, b"TURN_KEY_PROBE", false);
@@ -528,6 +534,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
         }
         check(t, cafter == 1, f"keyed turn: a replaced custom key is never silently used ({cafter} requests)");
     }
+    d.cfg.provider_base = mock.to_string();
     // Mistral Vibe publishes no quota: automatic strategies rotate by last-use stamp.
     writer.set_account_strategy(.MistralVibe, .SoonestReset).expect("mistral automatic strategy succeeds");
     writer.add_key_account(.MistralVibe, .Subscription, b"old", b"sk-vibe-old").expect("add vibe old key succeeds");

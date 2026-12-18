@@ -1553,7 +1553,10 @@ pub struct KeyTurnLogin {
     pub scope: string,
     pub label: string,
     pub account: string,
-    pub key_digest: u8[]
+    pub key_digest: u8[],
+    // Custom providers also keep the original endpoint/format for the turn.
+    pub endpoint: string,
+    pub api_format: string
 }
 
 // Non-secret billing identity, retained only for the life of one turn. Re-resolve credentials

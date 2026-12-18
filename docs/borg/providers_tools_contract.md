@@ -71,7 +71,8 @@ selected login; a turn never waits for a quota probe to choose.
 A running turn is bound to its starting login across tool results, retries and compaction: Claude, ChatGPT and
 OpenCode Go bind the authority/key identity from §0.2, and keyed chat lanes (GLM, Kimi, Qwen, OpenRouter, Vercel,
 Mistral Vibe) plus custom providers bind their scope (`<registry>` or `custom:<id>`), account name and key digest.
-Another session switching selection never moves a running turn; a replaced or removed key fails that turn
+A custom provider also keeps its starting `base_url` and `api_format` for that turn while its configuration is
+edited. Another session switching selection never moves a running turn; a replaced or removed key fails that turn
 ("The login for this turn changed. Check /login and retry.") instead of spending another login. `settings.context`
 reports this running turn's `turn_billing` label as `<provider label> · <account>`. While idle with
 `billing:true`, `settings.context` returns `next_billing` in the same form for the selected Claude/ChatGPT/OpenCode Go

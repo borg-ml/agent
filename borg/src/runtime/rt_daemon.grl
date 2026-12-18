@@ -8195,7 +8195,8 @@ impl Daemon {
         if self.sessions[si].turn.active {
             self.sessions[si].turn.login = None;
             self.sessions[si].turn.key_login = Some(prov_auth::KeyTurnLogin {
-                scope: registry.to_string(), label: label.to_string(), account: who, key_digest: sha256(key.bytes())
+                scope: registry.to_string(), label: label.to_string(), account: who, key_digest: sha256(key.bytes()),
+                endpoint: "".to_string(), api_format: "".to_string()
             });
         }
         key
@@ -8221,7 +8222,8 @@ impl Daemon {
         if (key.len() > 0) && self.sessions[si].turn.active {
             self.sessions[si].turn.login = None;
             self.sessions[si].turn.key_login = Some(prov_auth::KeyTurnLogin {
-                scope, label: cp.name.bytes().text(), account: cp.active_key.bytes().text(), key_digest: sha256(key.bytes())
+                scope, label: cp.name.bytes().text(), account: cp.active_key.bytes().text(), key_digest: sha256(key.bytes()),
+                endpoint: cp.base_url.bytes().text(), api_format: cp.api_format.bytes().text()
             });
         }
         key
@@ -8375,9 +8377,20 @@ impl Daemon {
         }
         if let Some(ci) = custom_idx {
             cp := clone_custom(&self.settings.custom_providers[ci]);
+            scope := f"custom:{cp.id.bytes().text()}";
+            mut endpoint := cp.base_url.bytes().text();
+            mut api_format := cp.api_format.bytes().text();
+            if self.sessions[si].turn.active {
+                if let Some(login) = &self.sessions[si].turn.key_login {
+                    if (login.scope == scope) && (login.endpoint.len() > 0) {
+                        endpoint = login.endpoint.to_string();
+                        api_format = login.api_format.to_string();
+                    }
+                }
+            }
             key := self.turn_custom_key(si, &auth, &cp)?;
-            if cp.api_format == "anthropic" {
-                route := prov_anthropic::Route { auth: prov_anthropic::Auth::ApiKey(key), base_url: cp.base_url.bytes().text(), betas: string[], parent_agent_id: "".to_string(), fast: false, device_id: "".to_string(), account_uuid: "".to_string(), refusal_fallback: false };
+            if api_format == "anthropic" {
+                route := prov_anthropic::Route { auth: prov_anthropic::Auth::ApiKey(key), base_url: endpoint.to_string(), betas: string[], parent_agent_id: "".to_string(), fast: false, device_id: "".to_string(), account_uuid: "".to_string(), refusal_fallback: false };
                 is_budget := req.thinking.mode.u8() == prov_types::ThinkingMode::Budget.u8();
                 mut http := prov_anthropic::build_request(&req, &route);
                 if base.len() > 0 {
@@ -8385,7 +8398,7 @@ impl Daemon {
                 }
                 return (prov_router::Family::Anthropic, http, prov_auth::Billing::ApiKey, is_budget);
             }
-            mut route := prov_openai::chat_route(.Generic, cp.base_url.bytes(), key.bytes(), string[]);
+            mut route := prov_openai::chat_route(.Generic, endpoint.bytes(), key.bytes(), string[]);
             if base.len() > 0 {
                 route.base_url = f"{base.text()}/v1";
             }
