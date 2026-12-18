@@ -64,7 +64,13 @@ dialog for a provider that accepts saved keys (and for custom providers): type
 or paste the name and key (`Tab` or a click switches fields, `Ctrl+V` pastes,
 `Backspace` edits, `Ctrl+U` clears a field), then `Enter` saves; an empty name becomes the
 next free `Profile N`. Keys are shown masked, errors stay in the dialog for
-correction, and `Esc` cancels. Left/Right provider navigation works even when
+correction, and `Esc` cancels. Press `P` to add a custom OpenAI- or
+Anthropic-compatible provider: fill Provider ID, optional display name, base
+URL, format (`Left`/`Right`), optional comma-separated model IDs, and optional
+key/key name. On a configured custom provider, `E` edits its ID, name, URL or
+format while keeping existing model settings and keys (leave the key blank).
+`Tab` moves fields; `Enter` saves; `Esc` cancels; errors stay in the form for
+correction. Left/Right provider navigation works even when
 the current provider has no saved logins. Delete removes a saved login after a
 second Delete confirmation; provider and custom-provider rows are removed
 through the daemon, while host environment logins and the only remaining

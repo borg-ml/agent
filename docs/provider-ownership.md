@@ -173,7 +173,12 @@ their starting login, key and custom endpoint.
   default is the next `Profile N`; the same daemon name rule is checked before starting and
   the draft returns with the error if the host refuses it. `K` opens a masked key dialog that saves through
   `accounts.add_key` / `accounts.custom_key.add` and defaults a blank name to
-  the next `Profile N`. Left/Right still switches providers with no logins.
+  the next `Profile N`. `P` adds a custom provider through
+  `accounts.custom_provider.save` (validated ID, optional name and model IDs,
+  base URL, OpenAI/Anthropic format, optional key/key name); `E` edits a
+  custom provider's ID, name, URL or format while preserving its model
+  metadata and keys when the key is blank. Left/Right still switches providers
+  with no logins.
   Published cells can be edited with F5, reviewed with Ctrl+Enter, run once by
   a second F5, and stopped with Ctrl+Shift+.; paired remote clients require the
   host opt-in `borg up --remote-cells` (default off).

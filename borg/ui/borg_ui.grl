@@ -358,16 +358,16 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.kind == 0x300 {
                 app.accounts_key(e.code, e.y.to_bits(), e.repeat);
                 if !app.accounts.open { w.typing(reading && !search.open); }
-                else { w.typing(app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.signin_accepts_code()); }
+                else { w.typing(app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code()); }
             }
-            else if e.kind == 0x303 && (app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.signin_accepts_code()) {
+            else if e.kind == 0x303 && (app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code()) {
                 app.accounts.input(e);
                 app.dirty = true;
             }
             else if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
                 app.accounts_click(e.x.i64(), e.y.i64(), w.width, w.height);
                 if !app.accounts.open { w.typing(reading && !search.open); }
-                else { w.typing(app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.signin_accepts_code()); }
+                else { w.typing(app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code()); }
             }
             continue;
         }

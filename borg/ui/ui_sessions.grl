@@ -304,6 +304,7 @@ impl Browser {
             .SignInCode(code) => { self.submit_signin_code(&code); },
             .AddKey(r) => { self.add_account_key(&r); },
             .RemoveProvider(id) => { self.remove_custom_provider(&id); },
+            .SaveProvider(r) => { self.save_custom_provider(&r); },
             .None => {}
         }
     }
@@ -389,6 +390,39 @@ impl Browser {
             json::Member { key: "id".to_string(), value: json::Value::Str(provider_id.to_string()) }
         ]));
         self.account_call("accounts.custom_provider.remove", &payload);
+    }
+
+    fn save_custom_provider(&mut self, r: &ui_accounts::SaveProviderRequest) {
+        if !self.begin_account_switch() {
+            self.accounts.provider_blocked("Wait for the current login change to finish.");
+            return;
+        }
+        mut fields := json::Member[
+            json::Member { key: "id".to_string(), value: json::Value::Str(r.id.to_string()) },
+            json::Member { key: "name".to_string(), value: json::Value::Str(r.name.to_string()) },
+            json::Member { key: "base_url".to_string(), value: json::Value::Str(r.base_url.to_string()) },
+            json::Member { key: "api_format".to_string(), value: json::Value::Str(r.api_format.to_string()) }
+        ];
+        if r.original.len() > 0 {
+            fields.push(json::Member { key: "original".to_string(), value: json::Value::Str(r.original.to_string()) });
+        } else if r.models.len() > 0 {
+            mut models := json::Value[];
+            for m in &r.models {
+                models.push(json::Value::Object(json::Member[
+                    json::Member { key: "id".to_string(), value: json::Value::Str(m.to_string()) }
+                ]));
+            }
+            fields.push(json::Member { key: "models".to_string(), value: json::Value::Array(models) });
+        }
+        if r.api_key.len() > 0 {
+            fields.push(json::Member { key: "api_key".to_string(), value: json::Value::Str(r.api_key.to_string()) });
+            if r.key_name.len() > 0 {
+                fields.push(json::Member { key: "key_name".to_string(), value: json::Value::Str(r.key_name.to_string()) });
+            }
+        }
+        payload := json::to_text(&json::Value::Object(fields));
+        self.accounts.pending_switch = r.id.to_string();
+        self.account_call("accounts.custom_provider.save", &payload);
     }
 
     fn redeem_reset(&mut self, r: &ui_accounts::ResetChoice) {
@@ -650,7 +684,10 @@ impl Browser {
         }
         who := self.accounts.pending_switch.to_string();
         self.accounts.apply(result);
-        if method == "accounts.switch" || method == "accounts.custom_key.switch" {
+        if method == "accounts.custom_provider.save" {
+            if who.len() > 0 { self.accounts.provider_saved(&who); }
+            self.reset_status();
+        } else if method == "accounts.switch" || method == "accounts.custom_key.switch" {
             if who.len() > 0 { self.accounts.switched(&who); }
             self.reset_status();
         } else if method == "accounts.strategy" {

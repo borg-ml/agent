@@ -92,6 +92,31 @@ pub struct SignInDraft {
     pub error: string = ""
 }
 
+pub struct SaveProviderRequest {
+    pub original: string,
+    pub id: string,
+    pub name: string,
+    pub base_url: string,
+    pub api_format: string,
+    pub models: string[],
+    pub api_key: string,
+    pub key_name: string
+}
+
+pub struct ProviderDraft {
+    pub original: string,
+    pub id: u8[],
+    pub name: u8[],
+    pub base_url: u8[],
+    pub api_format: string,
+    pub models: u8[],
+    pub api_key: u8[],
+    pub key_name: u8[],
+    pub focus: u8 = 0,
+    pub saving: bool = false,
+    pub error: string = ""
+}
+
 pub struct BankedReset {
     pub label: string,
     pub program: string,
@@ -116,7 +141,8 @@ pub enum Request {
     OpenSignIn,
     SignInCode(string),
     AddKey(AddKeyRequest),
-    RemoveProvider(string)
+    RemoveProvider(string),
+    SaveProvider(SaveProviderRequest)
 }
 
 pub struct Account {
@@ -144,7 +170,9 @@ pub struct Lane {
     pub usage_stale: bool,
     pub email: string,
     pub custom: bool = false,
-    pub provider_id: string = ""
+    pub provider_id: string = "",
+    pub base_url: string = "",
+    pub api_format: string = "openai"
 }
 
 pub struct Accounts {
@@ -164,8 +192,10 @@ pub struct Accounts {
     pending_remove: string = "",
     pending_reset: string = "",
     pending_provider_remove: string = "",
+    pending_provider_save: string = "",
     pub signin: SignIn = SignIn{ .. },
     signin_draft: SignInDraft? = None,
+    provider_draft: ProviderDraft? = None,
     add: AddKey? = None
 }
 
@@ -475,7 +505,9 @@ fn parse_lane(l: &json::Value) -> Lane {
         usage_stale,
         email: text_at(l, "email"),
         custom: false,
-        provider_id: "".to_string()
+        provider_id: "".to_string(),
+        base_url: "".to_string(),
+        api_format: "openai".to_string()
     }
 }
 
@@ -526,7 +558,9 @@ fn parse_custom_provider(p: &json::Value) -> Lane? {
         usage_stale: false,
         email: "".to_string(),
         custom: true,
-        provider_id: id
+        provider_id: id,
+        base_url: text_at(p, "base_url"),
+        api_format: if text_at(p, "api_format").len() > 0 { text_at(p, "api_format") } else { "openai".to_string() }
     })
 }
 
@@ -722,6 +756,90 @@ fn valid_login_name(name: &[u8]) -> bool {
     true
 }
 
+fn valid_provider_id(id: &str) -> bool {
+    b := id.bytes();
+    if (b.len() == 0) || (b.len() > 40) { return false; }
+    for c in b {
+        if !(((c >= b'a') && (c <= b'z')) || ((c >= b'0') && (c <= b'9')) || (c == b'_') || (c == b'-')) { return false; }
+    }
+    true
+}
+
+fn valid_provider_base(url: &str) -> bool {
+    b := url.bytes();
+    mut rest: &[u8] = b"";
+    if b.starts_with(b"https://") { rest = b[8..]; }
+    else if b.starts_with(b"http://") { rest = b[7..]; }
+    else { return false; }
+    if rest.len() == 0 { return false; }
+    for c in rest {
+        if (c <= 32) || (c == 127) { return false; }
+    }
+    true
+}
+
+fn provider_model_ids(raw: &str) -> string[] {
+    mut out := string[];
+    mut cur := u8[];
+    for b in raw.bytes() {
+        if (b == b',') || (b == b'\n') || (b == b'\r') {
+            tok := cur.trim();
+            if tok.len() > 0 {
+                ts := tok.text().to_string();
+                mut dup := false;
+                for x in &out { if x == &ts { dup = true; } }
+                if !dup { out.push(ts); }
+            }
+            cur = u8[];
+        } else {
+            cur.push(b);
+        }
+    }
+    tok := cur.trim();
+    if tok.len() > 0 {
+        ts := tok.text().to_string();
+        mut dup := false;
+        for x in &out { if x == &ts { dup = true; } }
+        if !dup { out.push(ts); }
+    }
+    out
+}
+
+fn provider_field_y(field: u8) -> i64 {
+    238 + field.i64() * 32
+}
+
+fn provider_field_rect(field: u8, width: i64) -> ui_geometry::Rect {
+    rect(32, provider_field_y(field) - 16, width - 64, 30)
+}
+
+fn provider_format_rect(index: u8) -> ui_geometry::Rect {
+    if index == 0 { return rect(140, provider_field_y(3) - 16, 88, 30); }
+    rect(236, provider_field_y(3) - 16, 104, 30)
+}
+
+fn paint_provider_field(w: &mut ui_window::Window, width: i64, field: u8, focus: u8, label: &str, value: &[u8], placeholder: &str, secret: bool, editing: bool) {
+    y := provider_field_y(field);
+    if focus == field { w.fill(rect(32, y - 16, width - 64, 30), 0x22303a); }
+    w.label(40, y, 92, label, MUTED, 13.0, 500.0);
+    mut shown := value.text().to_string();
+    if secret && shown.len() > 0 { shown = mask_key(value); }
+    mut color := TEXT;
+    if shown.len() == 0 { shown = placeholder.to_string(); color = MUTED; }
+    w.label(140, y, width - 180, &shown, color, 15.0, 450.0);
+    if editing && focus == field {
+        cw := w.label_width(&shown, 15.0, 450.0) ?? 0;
+        if 140 + cw + 2 < width - 40 { w.fill(rect(140 + cw + 2, y - 16, 2, 22), ACCENT); }
+    }
+    if w.accessible {
+        mut val := value.text().to_string();
+        if secret {
+            val = if value.len() == 0 { "Empty, hidden".to_string() } else { f"Hidden, {value.len()} characters" };
+        }
+        w.describe(.Editor, label, &val, focus == field, 32, y - 16, width - 64, 30);
+    }
+}
+
 const SIGNIN_NAME_ERROR: string = "Login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators, :*?\"<>| and the reserved name strategy are not allowed.";
 
 pub fn new() -> Accounts {
@@ -808,7 +926,203 @@ impl Accounts {
 
     pub fn signin_draft_active(&self) -> bool { self.signin_draft.is_some() && !self.signin.active }
 
+    pub fn provider_active(&self) -> bool { self.provider_draft.is_some() }
+
+    pub fn provider_draft_error(&self) -> string {
+        match &self.provider_draft { Some(d) => d.error.to_string(), None => "".to_string() }
+    }
+
+    pub fn provider_draft_format(&self) -> string {
+        match &self.provider_draft { Some(d) => d.api_format.to_string(), None => "".to_string() }
+    }
+
+    pub fn provider_blocked(&mut self, message: &str) {
+        if let Some(d) = &mut self.provider_draft {
+            d.saving = false;
+            d.error = message.to_string();
+        }
+        self.error = "".to_string();
+    }
+
     pub fn add_active(&self) -> bool { self.add.is_some() }
+
+    fn open_provider_new(&mut self) {
+        if self.provider_draft.is_some() || self.signin.active || self.signin_draft.is_some() { return; }
+        self.provider_draft = Some(ProviderDraft {
+            original: "".to_string(), id: u8[], name: u8[], base_url: u8[], api_format: "openai".to_string(),
+            models: u8[], api_key: u8[], key_name: u8[], focus: 0, saving: false, error: "".to_string()
+        });
+        self.notice = "".to_string();
+        self.error = "".to_string();
+    }
+
+    fn open_provider_edit(&mut self) {
+        if self.provider_draft.is_some() || self.signin.active || self.signin_draft.is_some() { return; }
+        if self.lane >= self.lanes.len() { return; }
+        lane := &self.lanes[self.lane];
+        if !lane.custom || lane.provider_id.len() == 0 {
+            self.error = "Edit is only available for a configured custom provider.".to_string();
+            self.notice = "".to_string();
+            return;
+        }
+        self.provider_draft = Some(ProviderDraft {
+            original: lane.provider_id.to_string(), id: lane.provider_id.bytes().copy(), name: lane.label.bytes().copy(),
+            base_url: lane.base_url.bytes().copy(), api_format: lane.api_format.to_string(), models: u8[],
+            api_key: u8[], key_name: u8[], focus: 0, saving: false, error: "".to_string()
+        });
+        self.notice = "".to_string();
+        self.error = "".to_string();
+    }
+
+    fn provider_focus_step(&mut self, delta: i64) {
+        if let Some(d) = &mut self.provider_draft {
+            original := d.original.len() > 0;
+            mut f := d.focus.i64();
+            loop {
+                f += delta;
+                if f < 0 { f = 6; }
+                if f > 6 { f = 0; }
+                if !(original && (f == 4)) { break; }
+            }
+            d.focus = f.u8();
+        }
+    }
+
+    fn toggle_provider_format(&mut self) {
+        if let Some(d) = &mut self.provider_draft {
+            if d.saving { return; }
+            d.api_format = if d.api_format == "anthropic" { "openai".to_string() } else { "anthropic".to_string() };
+            d.error = "".to_string();
+            self.error = "".to_string();
+        }
+    }
+
+    pub fn provider_type(&mut self, bytes: &[u8]) {
+        if let Some(d) = &mut self.provider_draft {
+            if d.saving || d.focus == 3 { return; }
+            match d.focus {
+                0 => { field_append(&mut d.id, bytes, false); },
+                1 => { field_append(&mut d.name, bytes, false); },
+                2 => { field_append(&mut d.base_url, bytes, false); },
+                4 => { field_append(&mut d.models, bytes, false); },
+                5 => { field_append(&mut d.api_key, bytes, true); },
+                6 => { field_append(&mut d.key_name, bytes, false); },
+                _ => {}
+            }
+            d.error = "".to_string();
+            self.error = "".to_string();
+        }
+    }
+
+    fn submit_provider(&mut self) -> Request {
+        if self.provider_draft.is_none() { return .None; }
+        mut req := SaveProviderRequest { original: "", id: "", name: "", base_url: "", api_format: "openai", models: string[], api_key: "", key_name: "" };
+        mut problem := "".to_string();
+        if let Some(d) = &mut self.provider_draft {
+            if d.saving { return .None; }
+            id := d.id.text().trim().to_lower().to_string();
+            if !valid_provider_id(&id) {
+                d.error = "Provider ID must be 1-40 lowercase letters, digits, hyphens or underscores.".to_string();
+                return .None;
+            }
+            url := d.base_url.text().trim().to_string();
+            if !valid_provider_base(&url) {
+                d.error = "Base URL must start with http:// or https:// and contain no spaces.".to_string();
+                return .None;
+            }
+            name := d.name.text().trim().to_string();
+            key := d.api_key.text().trim().to_string();
+            key_name := d.key_name.text().trim().to_string();
+            if (key.len() > 0) && (key_name.len() > 0) && (key_name.starts_with("used_") || !valid_login_name(key_name.bytes())) {
+                d.error = "Key name must be 1-40 printable ASCII characters starting with a letter or digit and cannot start with used_.".to_string();
+                return .None;
+            }
+            mut models := string[];
+            if d.original.len() == 0 { models = provider_model_ids(&d.models.text()); }
+            d.saving = true;
+            d.error = "".to_string();
+            req = SaveProviderRequest {
+                original: d.original.to_string(), id: id, name: name, base_url: url, api_format: d.api_format.to_string(),
+                models: models, api_key: key, key_name: key_name
+            };
+        }
+        self.error = "".to_string();
+        .SaveProvider(req)
+    }
+
+    fn key_provider(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
+        if self.provider_draft.is_none() { return .None; }
+        mut saving := false;
+        if let Some(d) = &self.provider_draft { saving = d.saving; }
+        if saving || repeat != 0 { return .None; }
+        ctrl := (mods & 0xc0) != 0;
+        if (code == 41) && !ctrl {
+            self.provider_draft = None;
+            self.error = "".to_string();
+            return .None;
+        }
+        if (code == 40) && !ctrl { return self.submit_provider(); }
+        if (code == 43) && ((mods & 0xfc3) == 0) {
+            self.provider_focus_step(1);
+            return .None;
+        }
+        if let Some(d) = &mut self.provider_draft {
+            if d.focus == 3 && !ctrl && ((code == 44) || (code == 80) || (code == 79)) {
+                d.api_format = if d.api_format == "anthropic" { "openai".to_string() } else { "anthropic".to_string() };
+                d.error = "".to_string();
+                self.error = "".to_string();
+            }
+        }
+        if ctrl {
+            if code == 25 {
+                clip := ui_window::copied();
+                if let Some(d) = &mut self.provider_draft {
+                    match d.focus {
+                        0 => { field_append(&mut d.id, &clip, false); },
+                        1 => { field_append(&mut d.name, &clip, false); },
+                        2 => { field_append(&mut d.base_url, &clip, false); },
+                        4 => { field_append(&mut d.models, &clip, false); },
+                        5 => { field_append(&mut d.api_key, &clip, true); },
+                        6 => { field_append(&mut d.key_name, &clip, false); },
+                        _ => { return .None; }
+                    }
+                    d.error = "".to_string();
+                }
+                self.error = "".to_string();
+            } else if code == 24 {
+                if let Some(d) = &mut self.provider_draft {
+                    match d.focus {
+                        0 => { d.id = u8[]; },
+                        1 => { d.name = u8[]; },
+                        2 => { d.base_url = u8[]; },
+                        4 => { d.models = u8[]; },
+                        5 => { d.api_key = u8[]; },
+                        6 => { d.key_name = u8[]; },
+                        _ => {}
+                    }
+                    d.error = "".to_string();
+                }
+                self.error = "".to_string();
+            }
+            return .None;
+        }
+        if (code == 42) || (code == 76) {
+            if let Some(d) = &mut self.provider_draft {
+                match d.focus {
+                    0 => { field_backspace(&mut d.id); },
+                    1 => { field_backspace(&mut d.name); },
+                    2 => { field_backspace(&mut d.base_url); },
+                    4 => { field_backspace(&mut d.models); },
+                    5 => { field_backspace(&mut d.api_key); },
+                    6 => { field_backspace(&mut d.key_name); },
+                    _ => {}
+                }
+                d.error = "".to_string();
+            }
+            self.error = "".to_string();
+        }
+        .None
+    }
 
     fn draft_failed(&mut self, message: &str) {
         if let Some(d) = &mut self.signin_draft {
@@ -928,6 +1242,8 @@ impl Accounts {
             self.signin_type(&data.bytes);
         } else if self.signin_draft.is_some() {
             self.signin_draft_type(&data.bytes);
+        } else if self.provider_draft.is_some() {
+            self.provider_type(&data.bytes);
         } else {
             self.add_type(&data.bytes);
         }
@@ -1032,6 +1348,8 @@ impl Accounts {
         self.pending_reset = "".to_string();
         self.pending_provider_remove = "".to_string();
         self.signin_draft = None;
+        self.provider_draft = None;
+        self.pending_provider_save = "".to_string();
         self.add = None;
         self.lane_id = provider_lane(provider);
         if self.lane_id.len() == 0 {
@@ -1052,6 +1370,8 @@ impl Accounts {
         self.pending_provider_remove = "".to_string();
         self.signin = SignIn { .. };
         self.signin_draft = None;
+        self.provider_draft = None;
+        self.pending_provider_save = "".to_string();
         self.add = None;
         self.notice = "".to_string();
         self.error = "".to_string();
@@ -1155,6 +1475,11 @@ impl Accounts {
             add.saving = false;
             add.error = message.to_string();
         }
+        if let Some(d) = &mut self.provider_draft {
+            d.saving = false;
+            if d.error.len() == 0 { d.error = message.to_string(); }
+            self.error = "".to_string();
+        }
         self.reading = false;
     }
 
@@ -1187,6 +1512,22 @@ impl Accounts {
         self.error = "".to_string();
         self.focus();
         self.notice = f"Removed provider {label}.";
+    }
+
+    pub fn provider_saved(&mut self, id: &str) {
+        self.provider_draft = None;
+        self.pending_switch = "".to_string();
+        self.pending_remove = "".to_string();
+        self.pending_reset = "".to_string();
+        self.pending_provider_remove = "".to_string();
+        self.error = "".to_string();
+        self.lane_id = f"custom:{id}";
+        mut label := id.to_string();
+        for l in &self.lanes {
+            if l.id == self.lane_id { label = l.label.to_string(); break; }
+        }
+        self.focus();
+        self.notice = f"Saved provider {label}.";
     }
 
     pub fn strategy_changed(&mut self, strategy: &str) {
@@ -1336,6 +1677,7 @@ impl Accounts {
             return .None;
         }
         if self.signin_draft.is_some() { return self.key_signin_draft(code, mods, repeat); }
+        if self.provider_draft.is_some() { return self.key_provider(code, mods, repeat); }
         if (code != 76) || ((mods & 0xfc3) != 0) { self.pending_remove = "".to_string(); }
         if (code != 24) || ((mods & 0xfc3) != 0) || (repeat != 0) { self.pending_reset = "".to_string(); }
         if (code != 27) || ((mods & 0xfc3) != 0) || (repeat != 0) { self.pending_provider_remove = "".to_string(); }
@@ -1456,6 +1798,14 @@ impl Accounts {
             self.error = "".to_string();
             self.notice = f"Removing provider {lane.label}…";
             return .RemoveProvider(id);
+        }
+        if code == 19 {
+            if repeat == 0 { self.open_provider_new(); }
+            return .None;
+        }
+        if code == 8 {
+            if repeat == 0 { self.open_provider_edit(); }
+            return .None;
         }
         if code == 14 {
             if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() { return .None; }
@@ -1591,6 +1941,20 @@ impl Accounts {
             if ui_geometry::contains(rect(32, 226, width - 64, 30), x, y) { return .Text; }
             return .Default;
         }
+        if self.provider_draft.is_some() {
+            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
+            orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
+            for f in 7 {
+                if !(orig && (f == 4)) {
+                    if f == 3 {
+                        if ui_geometry::contains(provider_format_rect(0), x, y) || ui_geometry::contains(provider_format_rect(1), x, y) { return .Hand; }
+                    } else if ui_geometry::contains(provider_field_rect(f.u8(), width), x, y) {
+                        return .Text;
+                    }
+                }
+            }
+            return .Default;
+        }
         if self.add.is_some() {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             if ui_geometry::contains(rect(32, 202, width - 64, 30), x, y) || ui_geometry::contains(rect(32, 246, width - 64, 30), x, y) {
@@ -1611,6 +1975,28 @@ impl Accounts {
         }
         if self.signin_draft.is_some() {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
+            return .None;
+        }
+        if self.provider_draft.is_some() {
+            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
+            orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
+            if ui_geometry::contains(provider_format_rect(0), x, y) {
+                if let Some(d) = &mut self.provider_draft { if !d.saving { d.api_format = "openai".to_string(); d.error = "".to_string(); d.focus = 3; } }
+                self.error = "".to_string();
+                return .None;
+            }
+            if ui_geometry::contains(provider_format_rect(1), x, y) {
+                if let Some(d) = &mut self.provider_draft { if !d.saving { d.api_format = "anthropic".to_string(); d.error = "".to_string(); d.focus = 3; } }
+                self.error = "".to_string();
+                return .None;
+            }
+            for f in 7 {
+                if !(orig && (f == 4)) && ui_geometry::contains(provider_field_rect(f.u8(), width), x, y) {
+                    if let Some(d) = &mut self.provider_draft { if !d.saving { d.focus = f.u8(); d.error = "".to_string(); } }
+                    self.error = "".to_string();
+                    return .None;
+                }
+            }
             return .None;
         }
         if self.add.is_some() {
@@ -1770,6 +2156,50 @@ impl Accounts {
                 if w.accessible { w.describe(.Status, "Sign-in status", "Opening browser sign-in…", false, 40, 274, width - 80, 26); }
             }
             hint := if d.starting { "Opening browser sign-in…" } else { "Type optional login name    Enter  start sign-in    Esc  cancel" };
+            w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
+            if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+            return;
+        }
+
+        if let Some(d) = &self.provider_draft {
+            w.fill(rect(24, 156, width - 48, height - 232), 0x161d24);
+            title := if d.original.len() > 0 { "Edit custom provider".to_string() } else { "Add custom provider".to_string() };
+            w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
+            if w.accessible { w.describe(.Heading, &title, "", true, 40, 166, width - 80, 30); }
+            desc := "Connect an OpenAI- or Anthropic-compatible endpoint. Saved keys stay in Borg's credential store; saving does not contact the endpoint.";
+            w.label(40, 202, width - 80, &desc, MUTED, 12.5, 400.0);
+            paint_provider_field(w, width, 0, d.focus, "Provider ID", &d.id, "work or local", false, !d.saving);
+            paint_provider_field(w, width, 1, d.focus, "Display name", &d.name, "(optional; defaults to ID)", false, !d.saving);
+            paint_provider_field(w, width, 2, d.focus, "Base URL", &d.base_url, "https://api.example.com/v1", false, !d.saving);
+            fy := provider_field_y(3);
+            if d.focus == 3 { w.fill(rect(32, fy - 16, width - 64, 30), 0x22303a); }
+            w.label(40, fy, 92, "API format", MUTED, 13.0, 500.0);
+            openai_sel := d.api_format == "openai";
+            if openai_sel { w.fill(provider_format_rect(0), 0x2a3945); }
+            else { w.fill(provider_format_rect(1), 0x2a3945); }
+            w.label(150, fy, 78, "OpenAI", if openai_sel { ACCENT } else { MUTED }, 14.0, if openai_sel { 600.0 } else { 450.0 });
+            w.label(246, fy, 84, "Anthropic", if !openai_sel { ACCENT } else { MUTED }, 14.0, if !openai_sel { 600.0 } else { 450.0 });
+            if w.accessible {
+                w.describe(.Button, "OpenAI format", "", openai_sel, 140, fy - 16, 88, 30);
+                w.describe(.Button, "Anthropic format", "", !openai_sel, 236, fy - 16, 104, 30);
+            }
+            if d.original.len() == 0 {
+                paint_provider_field(w, width, 4, d.focus, "Models", &d.models, "Comma-separated IDs (optional)", false, !d.saving);
+            } else {
+                my := provider_field_y(4);
+                w.label(40, my, 92, "Models", MUTED, 13.0, 500.0);
+                w.label(140, my, width - 180, "Existing model settings stay unchanged", MUTED, 13.5, 400.0);
+            }
+            paint_provider_field(w, width, 5, d.focus, "API key", &d.api_key, if d.original.len() > 0 { "Leave blank to keep saved keys" } else { "Paste a key (optional)" }, true, !d.saving);
+            paint_provider_field(w, width, 6, d.focus, "Key name", &d.key_name, "default", false, !d.saving);
+            ey := provider_field_y(6) + 32;
+            if d.error.len() > 0 {
+                w.label(40, ey, width - 80, &d.error, WARN, 13.0, 500.0);
+                if w.accessible { w.describe(.Status, "Provider error", &d.error, true, 40, ey - 18, width - 80, 26); }
+            } else if d.saving {
+                w.label(40, ey, width - 80, "Saving provider…", ACCENT, 13.5, 500.0);
+            }
+            hint := if d.saving { "Saving provider…" } else if d.focus == 3 { "Left/Right  switch format    Tab  next field    Enter  save    Esc  cancel" } else { "Type or paste    Tab  next field    Enter  save    Esc  cancel" };
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
             return;
