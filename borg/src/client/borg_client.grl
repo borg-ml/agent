@@ -3497,7 +3497,8 @@ pub extern "C" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
             for i in c.sess.len() {
                 if (c.sess[i].state == BORG_SYNC_NEEDS_RESYNC) && c.sess[i].subscribed && (c.sess[i].resync_retry_ms != 0) && (now_ms >= c.sess[i].resync_retry_ms) {
                     c.sess[i].resync_retry_ms = 0;
-                    _ := send_subscribe(c, i, true, c.sess[i].last_seq);
+                    retry_seq := c.sess[i].last_seq;
+                    _ := send_subscribe(c, i, true, retry_seq);
                 }
             }
         }

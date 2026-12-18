@@ -18,6 +18,10 @@ Git comparison.
   the preamble was streamed verbatim, so the re-delivery no longer flashes a replacement
   or appears again beside or inside it. Standalone updates keep their own message and
   exact repeats are dropped.
+- The macOS/Windows desktop cross-builds work with Grail 0.9.0 again: the runtime and
+  the client now share one `sqlite3` prototype set instead of conflicting declarations
+  the cross-target checker rejects, and a resync-retry borrow in the client was hoisted
+  to satisfy it.
 - Release binaries are now fully stripped: `borgd` built with Grail 0.9.0 crossed the
   10 MiB size guard by a few KiB with debug sections removed but the symbol table kept;
   full stripping brings it back under the cap.

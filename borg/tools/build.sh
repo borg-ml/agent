@@ -20,6 +20,7 @@ MODULE_ROOTS=(
   --module-root "$BORG_DIR/src/tools"
   --module-root "$BORG_DIR/src/tui"
   --module-root "$BORG_DIR/src/bin"
+  --module-root "$BORG_DIR/src/client"
   --module-root "$GRAIL_HOME/lib"
 )
 

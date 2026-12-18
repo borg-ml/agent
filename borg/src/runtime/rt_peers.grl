@@ -22,19 +22,8 @@ use net_http;
 use net_mux;
 use net_tunnel;
 use rt_context;
+use client_sqlite;
 
-extern "C" lib "sqlite3" fn sqlite3_open_v2(path: CStr, out: &mut Handle, flags: i32, vfs: CPtr) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_close_v2(db: u64) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_exec(db: u64, sql: CStr, cb: CPtr, arg: CPtr, err: CMutPtr) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_prepare_v2(db: u64, sql: CStr, n: i32, out: &mut Handle, tail: CMutPtr) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_bind_text(st: u64, idx: i32, text: CPtr, n: i32, destructor: i64) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_bind_int64(st: u64, idx: i32, v: i64) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_step(st: u64) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_column_text(st: u64, col: i32) -> CPtr;
-extern "C" lib "sqlite3" fn sqlite3_column_bytes(st: u64, col: i32) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_column_int64(st: u64, col: i32) -> i64;
-extern "C" lib "sqlite3" fn sqlite3_finalize(st: u64) -> i32;
-extern "C" lib "sqlite3" fn sqlite3_changes(db: u64) -> i32;
 
 const PEER_KIND_HELLO: u8 = 32;
 pub const PEER_KIND_MESSAGE: u8 = 33;
@@ -62,7 +51,6 @@ const MAX_INSTANCES_PER_HOST: u64 = 512;
 const SQLITE_ROW: i32 = 100;
 const SQLITE_DONE: i32 = 101;
 const SQLITE_OPEN_READWRITE_CREATE: i32 = 6;
-const SQLITE_TRANSIENT: i64 = -1;
 const DIRECTORY_CHUNK_BYTES: u64 = 12000;
 const MAX_LINKED_REPLIES: u64 = 16;
 const REPLY_PREVIEW_CHARS: u64 = 512;
@@ -407,10 +395,6 @@ impl DeliveryState {
 
 // ---- SQLite ---------------------------------------------------------------------------------
 
-@c struct Handle {
-    val: u64
-}
-
 struct Stmt {
     h: u64
 }
@@ -418,7 +402,7 @@ struct Stmt {
 impl Drop for Stmt {
     fn drop(&mut self) {
         unsafe {
-            sqlite3_finalize(self.h);
+            client_sqlite::sqlite3_finalize(self.h);
         }
     }
 }
@@ -427,21 +411,21 @@ impl Stmt {
     fn text(&self, idx: i32, v: &[u8]) -> &Stmt {
         z := net_tunnel::cz(v);
         unsafe {
-            sqlite3_bind_text(self.h, idx, z.cptr(), v.len().i32(), SQLITE_TRANSIENT);
+            client_sqlite::sqlite3_bind_text(self.h, idx, (&z[0]).ptr().addr(), v.len().i32(), client_sqlite::SQLITE_TRANSIENT);
         }
         self
     }
 
     fn int(&self, idx: i32, v: u64) -> &Stmt {
         unsafe {
-            sqlite3_bind_int64(self.h, idx, v.i64());
+            client_sqlite::sqlite3_bind_int64(self.h, idx, v.i64());
         }
         self
     }
 
     // True while a row is available.
     fn row(&self) -> PeerError!bool {
-        rc := unsafe { sqlite3_step(self.h) };
+        rc := unsafe { client_sqlite::sqlite3_step(self.h) };
         if rc == SQLITE_ROW {
             return true;
         }
@@ -454,17 +438,17 @@ impl Stmt {
     fn col_text(&self, col: i32) -> string {
         mut out := u8[];
         unsafe {
-            p := sqlite3_column_text(self.h, col);
-            n := sqlite3_column_bytes(self.h, col);
+            p := client_sqlite::sqlite3_column_text(self.h, col);
+            n := client_sqlite::sqlite3_column_bytes(self.h, col);
             if n > 0 {
-                out = p.to_vec<u8>(n.u64());
+                out = from_exposed<u8>(p).to_vec(n.u64());
             }
         }
         out.to_text_lossy()
     }
 
     fn col_u64(&self, col: i32) -> u64 {
-        v := unsafe { sqlite3_column_int64(self.h, col) };
+        v := unsafe { client_sqlite::sqlite3_column_int64(self.h, col) };
         if v < 0 {
             return 0;
         }
@@ -610,15 +594,15 @@ pub struct PeerAttachment {
 
 impl PeerStore {
     fn open_db(path: &[u8], flags: i32) -> PeerError!PeerStore {
-        mut h := Handle { val: 0 };
+        mut h := client_sqlite::PtrOut { val: 0 };
         mut rc: i32 = 0;
         z := net_tunnel::cz(path);
         unsafe {
-            rc = sqlite3_open_v2(z.cstr(), &mut h, flags, CPtr::null());
+            rc = client_sqlite::sqlite3_open_v2((&z[0]).ptr().addr(), &mut h, flags, 0);
         }
         if rc != 0 {
             unsafe {
-                sqlite3_close_v2(h.val);
+                client_sqlite::sqlite3_close(h.val);
             }
             return perr("cannot open peers.db");
         }
@@ -672,14 +656,14 @@ impl PeerStore {
 
     pub fn close(&mut self) {
         unsafe {
-            sqlite3_close_v2(self.db);
+            client_sqlite::sqlite3_close(self.db);
         }
         self.db = 0;
     }
 
     fn exec(&self, sql: &[u8]) -> PeerError!() {
         z := net_tunnel::cz(sql);
-        rc := unsafe { sqlite3_exec(self.db, z.cstr(), CPtr::null(), CPtr::null(), CMutPtr::null()) };
+        rc := unsafe { client_sqlite::sqlite3_exec(self.db, z.cstr(), 0, 0, 0) };
         if rc != 0 {
             return perr("peers.db statement failed");
         }
@@ -688,8 +672,8 @@ impl PeerStore {
 
     fn prepare(&self, sql: &[u8]) -> PeerError!Stmt {
         z := net_tunnel::cz(sql);
-        mut h := Handle { val: 0 };
-        rc := unsafe { sqlite3_prepare_v2(self.db, z.cstr(), -1, &mut h, CMutPtr::null()) };
+        mut h := client_sqlite::PtrOut { val: 0 };
+        rc := unsafe { client_sqlite::sqlite3_prepare_v2(self.db, z.cstr(), -1, &mut h, 0) };
         if rc != 0 {
             return perr("peers.db prepare failed");
         }
@@ -697,7 +681,7 @@ impl PeerStore {
     }
 
     fn changes(&self) -> u64 {
-        n := unsafe { sqlite3_changes(self.db) };
+        n := unsafe { client_sqlite::sqlite3_changes(self.db) };
         n.u64()
     }
 
