@@ -145,9 +145,16 @@ fn usage_summary_of(u: &json::Value) -> string {
         return out;
     }
     detail := text_at(u, "detail");
-    if detail.len() > 0 { return detail; }
     plan := text_at(u, "plan");
-    if plan.len() > 0 { return f"{plan} plan"; }
+    if plan.len() > 0 {
+        mut out := plan.to_string();
+        if detail.len() > 0 {
+            out.append(" · ");
+            out.append(&detail);
+        }
+        return out;
+    }
+    if detail.len() > 0 { return detail; }
     if text_at(u, "stale_error").len() > 0 { return "Usage unavailable".to_string(); }
     "No quota reported".to_string()
 }

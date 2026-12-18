@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Coding-plan and Mistral Vibe usage reports resolve the requested login instead of the active one; missing plan logins are refused without changing the store.
+
 - Switching to an invalid or reserved keyed login name is refused without changing the selected account.
 
 - Removing the last saved API key on Claude or ChatGPT returns billing to the still-connected subscription instead of leaving turns stuck on a missing key. An explicitly selected environment key keeps its billing mode.

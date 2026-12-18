@@ -152,6 +152,10 @@ fn daemon_cfg(root: &str, mock: &str) -> rt_daemon::DaemonConfig {
     env.push(hdr("OPENAI_API_KEY", ""));
     env.push(hdr("OPENCODE_GO_API_KEY", ""));
     env.push(hdr("OPENROUTER_API_KEY", ""));
+    env.push(hdr("ZAI_API_KEY", ""));
+    env.push(hdr("KIMI_API_KEY", ""));
+    env.push(hdr("BAILIAN_CODING_PLAN_API_KEY", ""));
+    env.push(hdr("BORG_MISTRAL_VIBE_KEY", ""));
     c.env = env;
     c
 }
@@ -831,6 +835,25 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(json::to_text(&lane_of(&sub(&env_fetch, b"lanes"), b"opencode")).bytes(), b"\"name\":\"$OPENCODE_GO_API_KEY\",\"active\":true,\"env\":true") && (read_text(&f"{root}/home/.borg/credentials.json") == env_stored), "opencode: the environment key reads usage without changing the saved selection");
     blocked := control(&mut ctl, &mut d, t, "accounts.switch", "{\"lane\":\"opencode\",\"kind\":\"subscription\",\"account\":\"blue\"}", &none);
     check(t, !rt_daemon::jget_bool(&blocked, b"ok") && contains(text_at(&blocked, b"error").bytes(), b"OPENCODE_GO_API_KEY") && (read_text(&f"{root}/home/.borg/credentials.json") == env_stored), "opencode: switching is refused under the environment override without changing the saved selection");
+    control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"glm\",\"kind\":\"subscription\",\"account\":\"first\",\"api_key\":\"sk-glm-first\"}", &none);
+    control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"glm\",\"kind\":\"subscription\",\"account\":\"second\",\"api_key\":\"sk-glm-second\"}", &none);
+    glm_stored := read_text(&f"{root}/home/.borg/credentials.json");
+    glm_first := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"glm\",\"account\":\"first\",\"report\":true}", &none);
+    glm_rep := json::to_text(&sub(&glm_first, b"report"));
+    check(t, contains(glm_rep.bytes(), b"\"account\":\"first\"") && contains(glm_rep.bytes(), b"this plan reports no quota") && contains(json::to_text(&lane_of(&sub(&glm_first, b"lanes"), b"glm")).bytes(), b"\"name\":\"second\",\"active\":true"), "usage: a no-quota plan report names the requested login without switching");
+    glm_missing := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"glm\",\"account\":\"missing\",\"report\":true}", &none);
+    check(t, contains(json::to_text(&sub(&glm_missing, b"report")).bytes(), b"not connected") && (read_text(&f"{root}/home/.borg/credentials.json") == glm_stored), "usage: an unknown plan login is refused without touching the store");
+    control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"mistral-vibe\",\"kind\":\"subscription\",\"account\":\"work\",\"api_key\":\"sk-vibe-work\"}", &none);
+    control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"mistral-vibe\",\"kind\":\"subscription\",\"account\":\"play\",\"api_key\":\"sk-vibe-play\"}", &none);
+    vibe_stored := read_text(&f"{root}/home/.borg/credentials.json");
+    vibe_work := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"mistral-vibe\",\"account\":\"work\",\"report\":true}", &none);
+    vibe_w_rep := json::to_text(&sub(&vibe_work, b"report"));
+    check(t, contains(vibe_w_rep.bytes(), b"\"account\":\"work\"") && contains(vibe_w_rep.bytes(), b"\"plan\":\"Work Vibe Plan\"") && contains(json::to_text(&lane_of(&sub(&vibe_work, b"lanes"), b"mistral-vibe")).bytes(), b"\"name\":\"play\",\"active\":true"), "usage: inactive Mistral Vibe login reads its own plan without switching");
+    vibe_play := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"mistral-vibe\",\"report\":true}", &none);
+    vibe_p_rep := json::to_text(&sub(&vibe_play, b"report"));
+    check(t, contains(vibe_p_rep.bytes(), b"\"account\":\"play\"") && contains(vibe_p_rep.bytes(), b"\"plan\":\"Play Vibe Plan\"") && (read_text(&f"{root}/home/.borg/credentials.json") == vibe_stored), "usage: active Mistral Vibe login reads its own plan");
+    vibe_missing := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"mistral-vibe\",\"account\":\"missing\",\"report\":true}", &none);
+    check(t, contains(json::to_text(&sub(&vibe_missing, b"report")).bytes(), b"not connected") && (read_text(&f"{root}/home/.borg/credentials.json") == vibe_stored), "usage: an unknown Mistral Vibe login is refused without touching the store");
 
     de := control_ok(&mut ctl, &mut d, t, "dictation.ensure", "", &none);
     check(t, de.get("ready").is_some() && de.get("accel").is_some() && de.get("gpu").is_some() && de.get("hotkey").is_some() && !rt_daemon::jget_bool(&de, b"enabled"), "dictation.ensure: the shared contract");
@@ -2001,6 +2024,9 @@ class H(http.server.BaseHTTPRequestHandler):
             auth = self.headers.get('authorization', '')
             pct = {'Bearer sk-go-blue': 13, 'Bearer sk-go-red': 77}.get(auth, 0)
             return self.reply(200, {'usage': {'rolling': {'percent': pct, 'resetsAt': '2030-01-01T00:00:00Z', 'status': 'ok'}, 'weekly': {'percent': pct, 'resetsAt': '2030-01-02T00:00:00Z', 'status': 'ok'}}})
+        if self.path == '/api/vibe/whoami':
+            plan = {'Bearer sk-vibe-work': 'Work Vibe Plan', 'Bearer sk-vibe-play': 'Play Vibe Plan'}.get(self.headers.get('authorization', ''), '')
+            return self.reply(200, {'plan_name': plan})
         return self.reply(404, {'error': 'no route'})
     def do_POST(self):
         n = int(self.headers.get('content-length') or 0)

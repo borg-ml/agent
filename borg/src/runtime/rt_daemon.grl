@@ -22084,10 +22084,49 @@ impl Daemon {
                 }
             }
         }
-        if (lane == .Glm) || (lane == .Kimi) || (lane == .Qwen) {
-            mut active := "default".to_string();
-            for a in &auth.key_accounts(lane, .Subscription) {
-                if a.active { active = a.name.bytes().text(); }
+        if (lane == .Glm) || (lane == .Kimi) || (lane == .Qwen) || (lane == .MistralVibe) {
+            mut who := account.text();
+            if who.len() == 0 {
+                for a in &auth.key_accounts(lane, .Subscription) {
+                    if a.active {
+                        who = a.name.bytes().text();
+                        break;
+                    }
+                }
+            }
+            registry := prov_auth::key_registry(lane, .Subscription);
+            key := if who.len() > 0 { auth.key_account_secret(registry.bytes(), who.bytes()) } else { "".text() };
+            if key.len() == 0 {
+                return derr(f"{prov_auth::lane_label(lane)} login {who.text()} is not connected".bytes());
+            }
+            if lane == .MistralVibe {
+                data := match prov_login::fetch_mistral_vibe_whoami(key.bytes(), &base) {
+                    v: json::Value => v,
+                    e: prov_auth::AuthError => {
+                        msg := e.message();
+                        self.record_usage_err(id.bytes(), who.bytes(), msg.bytes(), now);
+                        return derr(msg.bytes());
+                    }
+                };
+                plan_name := jget_str(&data, b"plan_name");
+                mut summary := if plan_name.len() > 0 { plan_name } else { jget_str(&data, b"plan_type") };
+                if summary.len() == 0 {
+                    summary = "Mistral Vibe".to_string();
+                }
+                norm := jobj(json::Member[
+                    jm("plan", jstr(summary.bytes())),
+                    jm("detail", jstr(b"Mistral Vibe does not publish quota windows")),
+                    jm("available", jstr(b"unknown")),
+                    jm("windows", json::Value::Array(json::Value[])),
+                    jm("banked", json::Value::Array(json::Value[])),
+                    jm("banked_count", jint(0)),
+                    jm("usable_count", jint(0)),
+                    jm("next_expires_at_ms", jint(0)),
+                    jm("extra_usage_available", jbool(false)),
+                    jm("fetched_at_ms", jint(now))
+                ]);
+                self.record_usage_ok(id.bytes(), who.bytes(), norm, now);
+                return ();
             }
             norm := jobj(json::Member[
                 jm("windows", json::Value::Array(json::Value[])),
@@ -22100,44 +22139,7 @@ impl Daemon {
                 jm("extra_usage_available", jbool(false)),
                 jm("fetched_at_ms", jint(now))
             ]);
-            self.record_usage_ok(id.bytes(), active.bytes(), norm, now);
-            return ();
-        }
-        if lane == .MistralVibe {
-            key := auth.lane_key(b"mistral_vibe").0;
-            if key.len() == 0 {
-                return derr(b"Mistral Vibe is not connected");
-            }
-            mut active := "default".to_string();
-            for a in &auth.key_accounts(.MistralVibe, .Subscription) {
-                if a.active { active = a.name.bytes().text(); }
-            }
-            data := match prov_login::fetch_mistral_vibe_whoami(key.bytes(), &base) {
-                v: json::Value => v,
-                e: prov_auth::AuthError => {
-                    msg := e.message();
-                    self.record_usage_err(id.bytes(), active.bytes(), msg.bytes(), now);
-                    return derr(msg.bytes());
-                }
-            };
-            plan_name := jget_str(&data, b"plan_name");
-            mut summary := if plan_name.len() > 0 { plan_name } else { jget_str(&data, b"plan_type") };
-            if summary.len() == 0 {
-                summary = "Mistral Vibe".to_string();
-            }
-            norm := jobj(json::Member[
-                jm("plan", jstr(summary.bytes())),
-                jm("detail", jstr(b"Mistral Vibe does not publish quota windows")),
-                jm("available", jstr(b"unknown")),
-                jm("windows", json::Value::Array(json::Value[])),
-                jm("banked", json::Value::Array(json::Value[])),
-                jm("banked_count", jint(0)),
-                jm("usable_count", jint(0)),
-                jm("next_expires_at_ms", jint(0)),
-                jm("extra_usage_available", jbool(false)),
-                jm("fetched_at_ms", jint(now))
-            ]);
-            self.record_usage_ok(id.bytes(), active.bytes(), norm, now);
+            self.record_usage_ok(id.bytes(), who.bytes(), norm, now);
             return ();
         }
         provider := prov_auth::oauth_provider(lane) ?? return derr(b"live usage is reported for Claude, ChatGPT, Gemini, OpenCode Go, and Mistral Vibe subscriptions");

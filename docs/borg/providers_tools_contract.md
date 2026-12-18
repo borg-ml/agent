@@ -57,7 +57,9 @@ subscription to that API-key kind). Switching to a saved key of that kind fails 
 stored selection untouched; switching to the environment login itself is allowed. Unset the variable to switch to a
 saved key. Usage reads can name either a saved key or `$<ENV_VAR>` exactly: saved OpenCode Go keys resolve their own
 credential for `/usage` and automatic comparison without changing the selection; turns stay bound to the credential
-they started with.
+they started with. The no-quota coding-plan lanes (GLM, Kimi, Qwen) and Mistral Vibe also resolve and record an
+explicitly named login (active or inactive saved/env) for a report; an absent or unconnected name is refused and
+nothing is written.
 
 Every keyed add, replace, remove and switch validates the requested login name against the same rules
 (`strategy`, `used_` and path-unsafe names refused); switching also accepts the exact `$NAME` environment login
