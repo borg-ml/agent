@@ -14,6 +14,8 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include <openssl/evp.h>
@@ -2133,6 +2135,14 @@ static void test_disk_full_fallback(const Keys *k) {
     OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
     OK(borg_client_subscribe(c, s.sid, 1, 0, 100));
     go_online(c, &s, &p, 150, false);
+    /* Advance the per-lane outbox cursor on the durable database first; a fresh :memory: DB whose
+     * AUTOINCREMENT restarts at 1 must keep sending commands after the fallback, not strand every
+     * new row below that cursor. */
+    uint8_t warm_id[16] = {0};
+    OK(borg_client_send_prompt(c, s.sid, "before disk full", NULL, 0, 160, warm_id));
+    pump(c, &s, &p, 165);
+    OK(p.last_rc);
+    CHECK(s.ncmds_rx == 1 && s.cmd_kind[0] == BORG_KIND_SEND_PROMPT && !memcmp(s.cmds_rx[0], warm_id, 16));
     /* Make the database + WAL files read-only so subsequent disk writes fail like a full/RO disk. */
     char wal[280], shm[280];
     snprintf(wal, sizeof wal, "%s-wal", db);
@@ -2142,7 +2152,14 @@ static void test_disk_full_fallback(const Keys *k) {
     (void)chmod(shm, 0444);
     CHECK(chmod(dir, 0555) == 0);
     /* Enqueueing a prompt, receiving SessionSummary + CommandAck, and subscribing must fall back
-     * cleanly to :memory: without dropping the live link. */
+     * cleanly to :memory: without dropping the live link. RLIMIT_FSIZE makes the already-open
+     * SQLite file fail writes with SQLITE_FULL deterministically (chmod alone does not revoke
+     * write access on existing descriptors). */
+    struct rlimit fs_old;
+    CHECK(getrlimit(RLIMIT_FSIZE, &fs_old) == 0);
+    struct rlimit fs_zero = {0, fs_old.rlim_max};
+    signal(SIGXFSZ, SIG_IGN);
+    CHECK(setrlimit(RLIMIT_FSIZE, &fs_zero) == 0);
     uint8_t cmd_id[16] = {0};
     OK(borg_client_send_prompt(c, s.sid, "free disk space", NULL, 0, 200, cmd_id));
     BorgBuilder b;
@@ -2157,8 +2174,10 @@ static void test_disk_full_fallback(const Keys *k) {
     srv_send(&s, BORG_KIND_SESSION_SUMMARY, &sm_msg);
     buf_free(&sm_msg);
     pump(c, &s, &p, 205);
+    CHECK(setrlimit(RLIMIT_FSIZE, &fs_old) == 0);
     OK(p.last_rc);
     CHECK(borg_client_link_state(c) == BORG_LINK_ONLINE);
+    CHECK(s.ncmds_rx == 2 && s.cmd_kind[1] == BORG_KIND_SEND_PROMPT && !memcmp(s.cmds_rx[1], cmd_id, 16));
     uint32_t pending = 99;
     OK(borg_client_outbox_count(c, &pending));
     CHECK(pending == 0);

@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Client commands (prompts, steers and interrupts) no longer stay stranded after a client database falls back to memory when the disk is full: the in-memory outbox's sequence counter stays ahead of existing send cursors, so newly queued commands are transmitted and acknowledged again instead of sitting queued forever.
 - `/usage <provider> <account>` now reports a named login on OpenCode Go, the GLM/Kimi/Qwen coding plans and Mistral Vibe as well as Claude/ChatGPT without switching the selection; lanes without named logins refuse an account name.
 - Desktop and mobile Accounts & usage now expose the automatic login-switching policy (Manual, Most headroom or Soonest reset) beside the provider summary; desktop keys `S`, mobile has a cycle button, and policy changes affect new turns without switching the running login or touching billing.
 - Native Accounts & usage panels can redeem a usable banked reset on Claude and ChatGPT/Codex subscription logins: desktop requires pressing `U` twice after previewing the grant and cleared windows, mobile shows a native confirmation with expiry and clear details, ineligible or non-subscription logins are refused with the reason, and the daemon result message is reported.
@@ -24,6 +25,7 @@ Git comparison.
 - Native desktop and mobile provider usage cards now show the configured `BORG_ANTIGRAVITY_ACCOUNT_EMAIL` label for Google/Gemini as “configured email”, matching `/usage` without presenting it as a verified Google identity.
 - Desktop provider-usage cards for zero-login providers now expose their summary, configured email and refresh error to screen readers as a Provider usage status label.
 - Desktop and mobile transcripts now render non-goal system notices instead of dropping (desktop) or exposing raw payloads/codes (mobile): plan notices become checklists with status markers, team/task/peer notices show their sender and body, and compaction, fallback, retry, usage-limit, undo and failure notices get readable labels and level colors.
+- Mobile tool outputs, extension previews and diff cards now show an explicit “Show all N lines” control instead of silently truncating at 12 or 200 lines, and can collapse back to the compact view.
 - Long desktop system notices now keep every wrapped fragment instead of stopping at the first chunk while detail headings remain collapsed only for collapsible tool cards.
 - `borg accounts refresh` now keeps advancing daemon quota comparison batches until every login settles instead of stopping after the first four accounts.
 - The desktop add-key dialog no longer sticks in “Saving key…” when another login change is already in flight; it returns to editing with an explanation so the user can retry or cancel.

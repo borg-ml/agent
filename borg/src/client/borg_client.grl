@@ -608,6 +608,8 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
         unsafe { _ := client_sqlite::sqlite3_close(mem); }
         return BORG_CLIENT_ERR_DB;
     }
+    // Highest outbox sequence copied over (AUTOINCREMENT state for the new database).
+    mut max_outbox_seq: i64 = 0;
     mut nst: [17]u64 = [0; 17];
     for i in client_sqlite::S_COUNT {
         mut sout := client_sqlite::PtrOut { val: 0 };
@@ -731,10 +733,14 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
                 if outbox_owner_state(c, ro) == 0 {
                     continue;
                 }
+                seq_row := unsafe { client_sqlite::sqlite3_column_int64(q, 0) };
+                if seq_row > max_outbox_seq {
+                    max_outbox_seq = seq_row;
+                }
                 unsafe {
                     _ := client_sqlite::sqlite3_reset(ins);
                     _ := client_sqlite::sqlite3_clear_bindings(ins);
-                    _ := client_sqlite::sqlite3_bind_int64(ins, 1, client_sqlite::sqlite3_column_int64(q, 0));
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 1, seq_row);
                     _ := client_sqlite::sqlite3_bind_blob(ins, 2, client_sqlite::sqlite3_column_blob(q, 1), client_sqlite::sqlite3_column_bytes(q, 1), client_sqlite::SQLITE_TRANSIENT);
                     _ := client_sqlite::sqlite3_bind_int(ins, 3, client_sqlite::sqlite3_column_int(q, 2));
                     pb := client_sqlite::sqlite3_column_blob(q, 3);
@@ -752,6 +758,25 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
             unsafe { _ := client_sqlite::sqlite3_finalize(ins); }
         }
         unsafe { _ := client_sqlite::sqlite3_finalize(q); }
+    }
+    // outbox_refill only selects seq > each lane's send cursor. The fresh memory database's
+    // AUTOINCREMENT counter starts at 0, so commands inserted after a disk-full fallback would
+    // receive tiny seq values, never match the cursor (kept from the previous database), and be
+    // stranded in the outbox forever (no prompt/steer/cancel ever reaches borgd). Keep the new
+    // counter ahead of both the rows copied here and every lane cursor.
+    for i in 4 {
+        if c.ob_cursor[i] > max_outbox_seq {
+            max_outbox_seq = c.ob_cursor[i];
+        }
+    }
+    if max_outbox_seq > 0 {
+        bump := f"DELETE FROM sqlite_sequence WHERE name='outbox'; INSERT INTO sqlite_sequence(name,seq) VALUES('outbox', {max_outbox_seq});";
+        mut bump_z := u8[];
+        for b in bump.bytes() {
+            bump_z.push(b);
+        }
+        bump_z.push(0);
+        _ := unsafe { client_sqlite::sqlite3_exec(mem, bump_z.cstr(), 0, 0, 0) };
     }
     for i in c.sess.len() {
         sid_v := id16_to_vec(&c.sess[i].id);
