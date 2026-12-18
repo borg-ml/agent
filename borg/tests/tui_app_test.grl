@@ -476,18 +476,18 @@ fn runs_and_cards(st: &mut Stats) {
 
 // ---- proto helpers ----
 
-fn approval_event(session: &[u8], token: &[u8]) -> tui_app::ClientEvent {
+fn approval_event_with(session: &[u8], token: &[u8], title: &[u8], detail: &[u8], tool: &[u8]) -> tui_app::ClientEvent {
     mut b := borg_proto::Builder::new();
     r := borg_proto::ApprovalRequestedBuilder::init_root(&mut b) ?? panic("init");
     r.set_session_id(&mut b, session) ?? panic("sid");
     r.set_approval_id(&mut b, &u8[7; 16]) ?? panic("aid");
     r.set_turn_id(&mut b, 42) ?? panic("turn");
-    r.set_title(&mut b, "Run rm -rf build/") ?? panic("title");
-    r.set_detail(&mut b, "Deletes the build directory and every artifact in it.") ?? panic("detail");
+    r.set_title(&mut b, title) ?? panic("title");
+    r.set_detail(&mut b, detail) ?? panic("detail");
     r.set_risk(&mut b, borg_proto::RiskLevel(borg_proto::RISK_LEVEL_HIGH)) ?? panic("risk");
     r.set_confirmation_token(&mut b, token) ?? panic("token");
     r.set_expires_at_ms(&mut b, 1900000000000) ?? panic("exp");
-    r.set_tool_name(&mut b, "bash") ?? panic("tool");
+    r.set_tool_name(&mut b, tool) ?? panic("tool");
     b.finish(borg_proto::Kind::ApprovalRequested.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::ApprovalRequested.u32());
     ev.session_id = session.copy();
@@ -495,6 +495,10 @@ fn approval_event(session: &[u8], token: &[u8]) -> tui_app::ClientEvent {
     ev.turn_id = 42;
     ev.capnp = b.bytes().copy();
     return ev;
+}
+
+fn approval_event(session: &[u8], token: &[u8]) -> tui_app::ClientEvent {
+    return approval_event_with(session, token, b"Run rm -rf build/", b"Deletes the build directory and every artifact in it.", b"bash");
 }
 
 fn commit_event(session: &[u8], block_id: u64, text: &[u8]) -> tui_app::ClientEvent {
@@ -1276,6 +1280,41 @@ fn proto_round_trip(st: &mut Stats) {
     type_str(&mut app, "\x1b[27u");
     d := borg_proto::ApproveAction::decode(lane_of(app.outbox[1].kind), &app.outbox[1].capnp) ?? panic("decode");
     check(st, "Esc denies with the 16-byte token", (d.decision().u16() == borg_proto::APPROVAL_DECISION_DENY) && (d.confirmation_token() == token[0..16]));
+
+    // A near-limit wire field may have been truncated: never offer a decision.
+    mut reject := connected_app(80, 24);
+    reject.session_id = sid();
+    reject.model.items.push(tui_widgets::Item::message(.Assistant, 1, "working"));
+    mut title_limit := u8[];
+    for i in 247 { title_limit.push(b't'); }
+    mut detail_limit := u8[];
+    for i in 7997 { detail_limit.push(b'd'); }
+    mut tool_limit := u8[];
+    for i in 117 { tool_limit.push(b'n'); }
+    reject.ingest(&approval_event_with(&sid(), &token, &title_limit, b"Run safe", b"bash"));
+    reject.ingest(&approval_event_with(&sid(), &token, b"Run safe", &detail_limit, b"bash"));
+    reject.ingest(&approval_event_with(&sid(), &token, b"Run safe", b"Run safe", &tool_limit));
+    check(st, "truncated approval fields never open a decision", reject.model.approval.is_none() && (tui_widgets::top_overlay(&reject.state).0 == 0) && (reject.outbox.len() == 0) && (reject.model.notice.find("truncated") != None));
+
+    // Long but untruncated approval detail pages through so it can be read before deciding.
+    mut paged := connected_app(80, 24);
+    paged.session_id = sid();
+    paged.model.items.push(tui_widgets::Item::message(.Assistant, 1, "working"));
+    mut long_detail := u8[];
+    for i in 30 {
+        long_detail.append(&f"detail line {i}");
+        long_detail.push(b'\n');
+    }
+    paged.ingest(&approval_event_with(&sid(), &token, b"Run long", &long_detail, b"bash"));
+    check(st, "long approval detail opens on the first page", paged.model.approval.is_some() && (tui_widgets::approval_page_count(&paged.model, 80) > 1));
+    frame(&mut paged, 1000);
+    check(st, "approval modal shows its page count", find_row(&paged, "Approval required 1/") != None);
+    paged.handle_event(key(.PageDown, 0));
+    frame(&mut paged, 1010);
+    check(st, "PageDown advances approval detail", (paged.model.approval_page == 1) && (find_row(&paged, "Approval required 2/") != None));
+    paged.handle_event(key(.PageUp, 0));
+    frame(&mut paged, 1020);
+    check(st, "PageUp returns to the first approval page", (paged.model.approval_page == 0) && (find_row(&paged, "Approval required 1/") != None));
 
     id := tui_app::new_cmd_id(1700000000000);
     check(st, "command ids are UUIDv7", (id.len() == 16) && ((id[6] >> 4) == 7));

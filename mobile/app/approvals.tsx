@@ -30,7 +30,7 @@ function ApprovalCard({
         <View style={s.row}>
           <View style={s.badges}>
             <Badge label={a.riskLabel} tone={a.tone} />
-            {a.blocked ? <Badge label="Needs terminal" tone="warn" /> : null}
+            {a.blocked ? <Badge label="Review blocked" tone="warn" /> : null}
           </View>
           <Text style={{ color: a.expired ? p.error : p.textFaint, fontSize: 12 }}>{a.countdown}</Text>
         </View>

@@ -2756,6 +2756,7 @@ impl AppController {
         approval_id := a.approval_id.copy();
         token := a.token.copy();
         self.model.approval = None;
+        self.model.approval_page = 0;
         id := new_cmd_id(self.wall_ms().max(1));
         r := encode_approve_action(&id, &session, &approval_id, decision, &token);
         self.push_cmd(.ApproveAction, id, r);
@@ -5975,6 +5976,18 @@ impl AppController {
                         self.decide(borg_proto::APPROVAL_DECISION_APPROVE_SESSION);
                     } else if (c == 110) || (c == 78) {
                         self.decide(borg_proto::APPROVAL_DECISION_DENY);
+                    }
+                },
+                .PageUp => {
+                    if self.model.approval_page > 0 {
+                        self.model.approval_page -= 1;
+                        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                    }
+                },
+                .PageDown => {
+                    if (self.model.approval_page + 1 < tui_widgets::approval_page_count(&self.model, self.state.viewport.cols)) {
+                        self.model.approval_page += 1;
+                        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
                     }
                 },
                 .Esc => { self.decide(borg_proto::APPROVAL_DECISION_DENY); },
@@ -10508,18 +10521,33 @@ impl AppController {
         {
             {
                 a := borg_proto::ApprovalRequested::root(&m);
+                title := a.title_bytes().copy();
+                detail := a.detail_bytes().copy();
+                tool_name := a.tool_name_bytes().copy();
+                token := a.confirmation_token().copy();
+                if (a.session_id().len() != 16) || (a.approval_id().len() != 16) || (token.len() < 16) || (token.len() > 256) ||
+                    (a.risk().u16() > borg_proto::RISK_LEVEL_CRITICAL) || (title.len() == 0) || (detail.len() == 0) ||
+                    (a.expires_at_ms() <= net_tunnel::wall_ms()) {
+                    self.notice("approval request is unreadable or expired; no decision offered", true);
+                    return;
+                }
+                if (title.len() >= 247) || (tool_name.len() >= 117) || (detail.len() >= 7997) {
+                    self.notice("approval request may be truncated; check the action independently", true);
+                    return;
+                }
                 prompt := tui_widgets::ApprovalPrompt {
                     session_id: a.session_id().copy(),
                     approval_id: a.approval_id().copy(),
                     turn_id: a.turn_id(),
-                    title: a.title_bytes().copy(),
-                    detail: a.detail_bytes().copy(),
-                    tool_name: a.tool_name_bytes().copy(),
+                    title,
+                    detail,
+                    tool_name,
                     risk: a.risk().u16(),
-                    token: a.confirmation_token().copy(),
+                    token,
                     expires_at_ms: a.expires_at_ms()
                 };
                 self.model.approval = Some(prompt);
+                self.model.approval_page = 0;
                 (tag, _) := tui_widgets::top_overlay(&self.state);
                 if tag != 1 {
                     self.state.open_overlay(.ApprovalModal(ev.turn_id));

@@ -532,6 +532,7 @@ pub struct Model {
     pub items: Item[],
     pub team: TeamRow[],
     pub approval: ApprovalPrompt?,
+    pub approval_page: u64,
     pub pairing: PairingView,
     pub sessions: SessionRow[],
     pub models: u8[][],
@@ -661,6 +662,7 @@ impl Model {
             items: Item[],
             team: TeamRow[],
             approval: None,
+            approval_page: 0,
             pairing: PairingView::empty(),
             sessions: SessionRow[],
             models: u8[][],
@@ -3697,6 +3699,23 @@ fn panel_text(grid: &mut tui_term::CellGrid, r: tui_term::Rect, row: u16, text: 
     grid.put_text(r.x + 2, r.y + 1 + row, r.x + r.w - 2, text, s)
 }
 
+fn approval_detail_lines(detail: &[u8], cols: u16) -> tui_markdown::StyledLine[] {
+    w := (cols.u64().min(76).max(20)).u16().min(cols);
+    inner := (w.u64() - 4.min(w.u64())).max(1);
+    mut lines := tui_markdown::StyledLine[];
+    content := [sp(detail, tui_term::fg(tui_term::GRAY))];
+    tui_markdown::wrap_spans(&content, inner, &tui_markdown::StyledSpan[], &tui_markdown::StyledSpan[], tui_term::RESET, true, &mut lines);
+    lines
+}
+
+pub fn approval_page_count(m: &Model, cols: u16) -> u64 {
+    let Some(a) = &m.approval else {
+        return 1;
+    };
+    n := approval_detail_lines(&a.detail, cols).len();
+    if n > 8 { (n + 7) / 8 } else { 1 }
+}
+
 fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
     let Some(a) = &m.approval else {
         return;
@@ -3704,14 +3723,17 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
     cols := grid.cols();
     rows := grid.rows();
     w := (cols.u64().min(76).max(20)).u16().min(cols);
-    inner := (w.u64() - 4.min(w.u64())).max(1);
-    mut detail := tui_markdown::StyledLine[];
-    content := [sp(&a.detail, tui_term::fg(tui_term::GRAY))];
-    tui_markdown::wrap_spans(&content, inner, &tui_markdown::StyledSpan[], &tui_markdown::StyledSpan[], tui_term::RESET, true, &mut detail);
-    detail_rows := detail.len().min(8);
+    detail := approval_detail_lines(&a.detail, cols);
+    per_page: u64 = 8;
+    pages := if detail.len() > per_page { (detail.len() + per_page - 1) / per_page } else { 1 };
+    page := if m.approval_page >= pages { pages - 1 } else { m.approval_page };
+    start := page * per_page;
+    end := (start + per_page).min(detail.len());
+    detail_rows := end - start;
     h := (detail_rows + 7).u16().min(rows);
     r := centered(cols, rows, w, h);
-    draw_box(grid, r, " Approval required ", st(tui_term::YELLOW, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    box_title := if pages > 1 { f" Approval required {page + 1}/{pages} " } else { " Approval required ".to_string() };
+    draw_box(grid, r, &box_title, st(tui_term::YELLOW, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
     mut x := panel_text(grid, r, 0, "Tool  ", tui_term::fg(tui_term::DARK_GRAY));
     name := if a.tool_name.len() != 0 { a.tool_name.copy() } else { "action".bytes().copy() };
     x = grid.put_text(x, r.y + 1, r.x + r.w - 2, &name, st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
@@ -3721,13 +3743,14 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
     rs.bg = tui_term::COMMAND_PANEL_BG;
     grid.put_text(x, r.y + 1, r.x + r.w - 2, &risk_text, rs);
     panel_text(grid, r, 1, &a.title, tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD));
-    for k in detail_rows {
+    for off in detail_rows {
+        k := start + off;
         l := &detail[k];
         mut cx := r.x + 2;
         for s in &l.spans {
             mut sty := s.style;
             sty.bg = tui_term::COMMAND_PANEL_BG;
-            cx = grid.put_text(cx, r.y + 3 + k.u16(), r.x + r.w - 2, &s.text, sty);
+            cx = grid.put_text(cx, r.y + 3 + off.u16(), r.x + r.w - 2, &s.text, sty);
         }
     }
     hint_row := h - 3;

@@ -99,7 +99,7 @@ const hex = bytesToHex;
 const optText = (has: boolean, v: string): string | undefined => (has ? v : undefined);
 
 /** v2 truncates approval text fields without a flag; refuse to answer near the limits. */
-const APPROVAL_TRUNCATED_NOTE = "This request may be truncated. Check the action in the terminal before deciding.";
+const APPROVAL_TRUNCATED_NOTE = "This request may be truncated. Check the action independently before deciding.";
 function approvalTruncated(title: string, detail: string, toolName: string | undefined): boolean {
   const bytes = (text: string): number => new TextEncoder().encode(text).length;
   return bytes(title) >= 247 || bytes(detail) >= 7997 || (toolName !== undefined && bytes(toolName) >= 117);
