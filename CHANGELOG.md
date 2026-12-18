@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Automatic login selection ignores failed or stale usage and elapsed reset windows. Replacing a login clears the old limits and cooldown, and rotation skips spent plans.
+
 - The terminal billing label follows the login actually serving a running Claude or Codex turn, even after another session changes the selection.
 
 - Claude and Codex turns keep their original login through tool approvals, retries and compaction. Changing the selected login affects new turns, not another session’s running work. Quota failover clears account-specific continuation state.

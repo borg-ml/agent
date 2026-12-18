@@ -2781,6 +2781,7 @@ pub fn choose_login(views: &LoginView[], strategy: prov_auth::Strategy, reports_
     mut i := NO_LOGIN;
     if !reports_quota {
         for k, v in views {
+            if v.headroom == 0 { continue; }
             if i == NO_LOGIN {
                 i = k;
                 continue;
@@ -10531,6 +10532,7 @@ impl Daemon {
         mut actives := bool[];
         if let Some(provider) = prov_auth::oauth_provider(lane) {
             for a in &auth.accounts(provider, now) {
+                if (a.status != "ready") && (a.status != "refresh-required") { continue; }
                 names.push(a.name.bytes().text());
                 actives.push(a.active);
             }
@@ -10546,29 +10548,28 @@ impl Daemon {
             mut headroom: i64 = -1;
             mut expires: u64 = 0;
             if let Some(ui) = self.find_usage_idx(id.bytes(), n.bytes()) {
-                d := &self.usage[ui].data;
-                mut worst: i64 = -1;
-                if let Some(ws) = d.get("windows") {
-                    if let Some(arr) = ws.as_array() {
-                        for w in arr {
-                            used := jget_u64(w, b"used_percent", 0).i64();
-                            // Model-scoped windows ("Weekly · Opus") stay advisory: another model
-                            // may still have room, so they do not rank logins.
-                            if !jget_str(w, b"label").bytes().contains(b" · ") && (used > worst) {
-                                worst = used;
-                            }
-                            reset := jget_u64(w, b"resets_at_ms", 0);
-                            if (used < 100) && (reset > expires) {
-                                expires = reset;
+                u := &self.usage[ui];
+                // Old samples remain visible, but must not move a turn to a different login.
+                if (u.error.len() == 0) && (u.ok_ms <= now) && (now - u.ok_ms < 300000) {
+                    d := &u.data;
+                    mut worst: i64 = -1;
+                    if let Some(ws) = d.get("windows") {
+                        if let Some(arr) = ws.as_array() {
+                            for w in arr {
+                                used := jget_u64(w, b"used_percent", 0).i64();
+                                reset := jget_u64(w, b"resets_at_ms", 0);
+                                if (reset > 0) && (reset <= now) { continue; }
+                                // Model-scoped windows are not lane-wide limits.
+                                if jget_str(w, b"label").bytes().contains(b" · ") { continue; }
+                                if used > worst { worst = used; }
+                                if (used < 100) && (reset > expires) {
+                                    expires = reset;
+                                }
                             }
                         }
                     }
-                }
-                if worst >= 0 {
-                    headroom = (100 - worst).max(0);
-                }
-                if jget_str(d, b"available") == "exhausted" {
-                    headroom = 0;
+                    if worst >= 0 { headroom = (100 - worst).max(0); }
+                    if (lane == .OpenCode) && (jget_str(d, b"available") == "exhausted") { headroom = 0; }
                 }
             }
             for s in &self.login_spent {
@@ -20653,8 +20654,10 @@ impl Daemon {
         for ev in events {
             mut v := login_event_json(ev);
             if jget_str(&v, b"type") == "succeeded" {
-                if prov_auth::parse_lane(self.login_lane.bytes()) == Some(.Gemini) {
-                    self.refresh_acp_auth(true);
+                if let Some(lane) = prov_auth::parse_lane(self.login_lane.bytes()) {
+                    if lane == .Gemini { self.refresh_acp_auth(true); }
+                    name := if self.login_account.len() == 0 { "default".text() } else { self.login_account.bytes().text() };
+                    self.forget_limits(lane, name.bytes());
                 }
                 if self.login_account.len() > 0 {
                     mut ms := json::Member[];
@@ -21829,15 +21832,13 @@ impl Daemon {
             if name.len() == 0 {
                 name = "default".to_string();
             }
-            return auth_ok(auth.add_key_account(lane, kind, name.bytes(), jget_str(params, b"api_key").bytes()));
+            auth_ok(auth.add_key_account(lane, kind, name.bytes(), jget_str(params, b"api_key").bytes()))?;
+            if kind == .Subscription { self.forget_limits(lane, name.bytes()); }
+            return ();
         }
         if method == b"accounts.remove" {
             auth_ok(auth.remove_account(lane, kind, account.bytes(), now))?;
-            if kind == .Subscription {
-                id := prov_auth::lane_id(lane).bytes();
-                self.cancel_quota_read(id, account.bytes());
-                if let Some(i) = self.find_usage_idx(id, account.bytes()) { self.usage.remove(i); }
-            }
+            if kind == .Subscription { self.forget_limits(lane, account.bytes()); }
             return ();
         }
         if method == b"accounts.strategy" {
@@ -21932,6 +21933,20 @@ impl Daemon {
             }
         }
         None
+    }
+
+    fn forget_limits(&mut self, lane: prov_auth::Lane, name: &[u8]) {
+        id := prov_auth::lane_id(lane).bytes();
+        self.cancel_quota_read(id, name);
+        if let Some(i) = self.find_usage_idx(id, name) { self.usage.remove(i); }
+        mut i := self.login_spent.len();
+        while i > 0 {
+            i -= 1;
+            if (self.login_spent[i].lane.bytes() == id) && (self.login_spent[i].account.bytes() == name) {
+                self.login_spent.remove(i);
+            }
+        }
+        if lane == .Claude { self.claude_account_cache.clear(); }
     }
 
     fn cancel_quota_read(&mut self, lane: &[u8], account: &[u8]) {
