@@ -942,6 +942,7 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
         "list_agents" => { return "List agents".bytes().copy(); },
         "interrupt_agent" => { return "Stop agent".bytes().copy(); },
         "send_message" => { return "Send message".bytes().copy(); },
+        "send_user_message" => { return "Send message".bytes().copy(); },
         "followup_task" => { return "Follow up".bytes().copy(); },
         "wait_agent" => { return "Wait for agent".bytes().copy(); },
         "scout" => { return "Scout".bytes().copy(); },

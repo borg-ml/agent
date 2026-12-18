@@ -26136,7 +26136,7 @@ fn acp_is_empty_input(raw: &[u8]) -> bool {
 fn acp_effective_mcp_name(name: &[u8], title: &[u8], raw_input: &[u8]) -> u8[] {
     if !acp_is_empty_input(raw_input) {
         if let Some(v) = prov_types::parse_json(raw_input) {
-            tn := first_json_str(&v, &["ToolName", "tool_name"]);
+            tn := first_json_str(&v, &["ToolName", "tool_name", "name", "tool"]);
             if tn.len() > 0 {
                 sn := strip_mcp_tool_prefix(tn.bytes());
                 if (sn.len() > 0) && !acp_is_generic_wrapper_name(&sn) {
@@ -26162,6 +26162,13 @@ fn acp_effective_mcp_name(name: &[u8], title: &[u8], raw_input: &[u8]) -> u8[] {
     if tlow.starts_with(b"mcp: ") && (tlow.len() > 5) {
         ts := strip_mcp_tool_prefix(&tlow[5..tlow.len()]);
         if ts.len() > 0 {
+            return ts;
+        }
+    }
+    // Some ACP clients title the call with the bare tool name ("send_user_message").
+    if tlow.find(b" ").is_none() {
+        ts := strip_mcp_tool_prefix(&tlow);
+        if (ts.len() > 0) && !acp_is_generic_wrapper_name(&ts) {
             return ts;
         }
     }
@@ -26199,7 +26206,7 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
     is_search := (raw_kind == b"search") || (raw_nm == b"search_files") || (raw_nm == b"grep") || (raw_nm == b"grep_search") || (raw_nm == b"find_by_name") || (raw_nm == b"glob");
     is_edit := (at.diff_path.len() > 0) || (raw_kind == b"edit") || (raw_kind == b"write") || (raw_nm == b"edit_file") || (raw_nm == b"write_file") || (raw_nm == b"replace_file_content") || (raw_nm == b"multi_replace_file_content") || (raw_nm == b"write_to_file");
     is_exec := (raw_kind == b"execute") || (raw_nm == b"run_command") || (raw_nm == b"exec") || (raw_nm == b"bash") || (raw_nm == b"shell");
-    is_borg_mcp := (raw_nm.len() > 0) && ((raw_nm == b"spawn_agent") || (raw_nm == b"scout") || (raw_nm == b"configure_agent") || (raw_nm == b"wait_agent") || (raw_nm == b"inspect_agent") || (raw_nm == b"send_message") || (raw_nm == b"broadcast_team") || (raw_nm == b"list_agents") || (raw_nm == b"interrupt_agent") || (raw_nm == b"list_unread_team_messages") || (raw_nm == b"acknowledge_team_message") || (raw_nm == b"show_code") || (raw_nm == b"show_html") || (raw_nm == b"show_image") || (raw_nm == b"computer_use") || (raw_nm == b"python") || (raw_nm == b"runtime_exec") || (raw_nm == b"get_goal") || (raw_nm == b"create_goal") || (raw_nm == b"update_goal") || (raw_nm == b"get_plan") || (raw_nm == b"update_plan") || (raw_nm == b"list_watchers") || (raw_nm == b"stop_watcher") || (raw_nm == b"invoke_subagent"));
+    is_borg_mcp := (raw_nm.len() > 0) && ((raw_nm == b"spawn_agent") || (raw_nm == b"scout") || (raw_nm == b"configure_agent") || (raw_nm == b"wait_agent") || (raw_nm == b"inspect_agent") || (raw_nm == b"send_message") || (raw_nm == b"send_user_message") || (raw_nm == b"broadcast_team") || (raw_nm == b"list_agents") || (raw_nm == b"interrupt_agent") || (raw_nm == b"list_unread_team_messages") || (raw_nm == b"acknowledge_team_message") || (raw_nm == b"show_code") || (raw_nm == b"show_html") || (raw_nm == b"show_image") || (raw_nm == b"computer_use") || (raw_nm == b"python") || (raw_nm == b"runtime_exec") || (raw_nm == b"get_goal") || (raw_nm == b"create_goal") || (raw_nm == b"update_goal") || (raw_nm == b"get_plan") || (raw_nm == b"update_plan") || (raw_nm == b"list_watchers") || (raw_nm == b"stop_watcher") || (raw_nm == b"invoke_subagent"));
     mut eff_name := if is_borg_mcp { raw_nm.text() } else if (at.tool_name.len() > 0) && (raw_kind != b"other") && (raw_kind != b"tool") { at.tool_name.bytes().text() } else if raw_nm.len() > 0 { raw_nm.text() } else if at.tool_name.len() > 0 { at.tool_name.bytes().text() } else { "tool".to_string() };
     mut detail := at.title.bytes().text();
     mut outcome := "".to_string();

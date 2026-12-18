@@ -9,6 +9,8 @@ Git comparison.
   unchanged, so the operation can be retried.
 - Renaming a custom provider rolls back cleanly when moving its keys fails: the new
   provider table is removed and the original keeps its saved keys.
+- A `send_user_message` progress update no longer also appears as a generic "Called tool"
+  row in the transcript when it arrives through an ACP client wrapper.
 - Muse subscription models now offer Muse Ember 1.1 beside Wonder, Wonder Full and Spark 1.3, the latest version of each Meta model family.
 - Muse subscription sessions now run in borgd through `muse acp` instead of failing with “provider `muse` is not available on this borgd”, with per-model thinking tiers from Meta's live catalog (minimal through max, Spark 1.2 stopping at xhigh; no none or ultra).
 - Client commands (prompts, steers and interrupts) no longer stay stranded after a client database falls back to memory when the disk is full: the in-memory outbox's sequence counter stays ahead of existing send cursors, so newly queued commands are transmitted and acknowledged again instead of sitting queued forever.

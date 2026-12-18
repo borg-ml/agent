@@ -2148,12 +2148,29 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
         diff_new: "".to_string(),
         locations: prov_acp::ToolLocation[]
     });
+    // A wrapper-shaped send_user_message row (generic name, bare title, bridge input)
+    // must not leave a generic tool card behind its assistant message.
+    d.on_acp_tool_row(si, prov_acp::ToolRow {
+        id: "call_ag_3".to_string(),
+        kind: "other".to_string(),
+        name: "tool".to_string(),
+        title: "send_user_message".to_string(),
+        status: "in_progress".to_string(),
+        raw_input: "{\"name\":\"send_user_message\",\"arguments\":{\"message\":\"wrapper note\"}}".to_string(),
+        raw_output: "".to_string(),
+        content_text: "".to_string(),
+        diff_path: "".to_string(),
+        diff_old: "".to_string(),
+        diff_new: "".to_string(),
+        locations: prov_acp::ToolLocation[]
+    });
     _ := d.cancel_turn(si, b"done");
     mut ag_ok := false;
     mut say_bid: u64 = 0;
     mut ag1_bid: u64 = 0;
     mut sum_bid: u64 = 0;
     mut ag2_bid: u64 = 0;
+    mut ag3_card := false;
     for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
         match &blk.block {
             .Markdown(m) => {
@@ -2169,6 +2186,8 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
                     ag1_bid = blk.block_id.u64();
                 } else if tc.call_id == "call_ag_2" {
                     ag2_bid = blk.block_id.u64();
+                } else if tc.call_id == "call_ag_3" {
+                    ag3_card = true;
                 }
             },
             _ => {}
@@ -2177,6 +2196,7 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
     check(t, ag_ok, "Antigravity call_mcp_tool completion with {} rawInput preserves enriched runtime_exec action");
     check(t, (say_bid != 0) && (ag1_bid != 0) && (say_bid < ag1_bid), f"runtime_exec say block_id ({say_bid}) precedes its ACP tool block_id ({ag1_bid})");
     check(t, (sum_bid != 0) && (ag2_bid != 0) && (sum_bid < ag2_bid), f"parallel send_user_message block_id ({sum_bid}) precedes its ACP tool block_id ({ag2_bid})");
+    check(t, !ag3_card, "wrapper-shaped send_user_message row leaves no generic tool card");
 
     // 2. goal.get exposes created_ms from UUIDv7 goal_id alongside updated_ms.
     (gok, _) := tool(&mut d, si, "create_goal", "{\"objective\":\"track runtime\"}");
