@@ -865,6 +865,18 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
         "billing: selected subscription never uses the key"
     );
 
+    // The original account was explicitly selected, not the one discovered in ~/.codex.
+    original := f"{bare}/original.json";
+    named := f"{bare}/.borg/accounts/openai/work/auth.json";
+    put_file(&original, &codex_doc(now / 1000 + 3600, "original"));
+    put_file(&named, &codex_doc(now / 1000 + 3600, "work"));
+    put_file(&f"{bare}/.codex/auth.json", &codex_doc(now / 1000 + 3600, "other"));
+    plain.update_store("openai_subscription_auth_file", &original).expect("select original");
+    plain.register_login(.OpenAI, "work", &named).expect("register work");
+    plain.switch_account(.Codex, .Subscription, "default", now).expect("switch back");
+    restored := manager(&bare, &none).resolve(.OpenAI, now).expect("resolve after reload");
+    t.eq(&restored.account_id, "original", "accounts: switching back restores the saved subscription, not discovery");
+
     // Multi-account switching.
     work_dir := f"{home}/.borg/accounts/claude/work";
     put_file(

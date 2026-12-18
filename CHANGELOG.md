@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Switching back to `default` now restores the saved Claude or ChatGPT login even when local credential discovery would find a different account.
+
 - Refresh context left while a turn or checkpoint is running without fetching the model catalog or team roster.
 
 - Click **context left** or use `/context` to choose the model window and background checkpoint timing. The footer now measures space left before compaction, excluding the output reserve.

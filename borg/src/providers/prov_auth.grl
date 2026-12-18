@@ -1982,8 +1982,8 @@ impl AuthManager {
         "".text()
     }
 
-    // Switches the subscription login the next turn bills (contract §0.2 `activate`). `default`
-    // returns to the discovered login. An environment override makes switching refuse.
+    // `default` may be the first subscription adopted under a saved name. Only fall back to
+    // discovery if it was never registered. Environment overrides still refuse switching.
     pub fn select_account(&mut self, provider: Provider, name: &[u8]) -> AuthError!() {
         if provider == .OpenCodeGo {
             return AuthError::UnknownAccount("OpenCode Go has no named accounts".text());
@@ -1996,11 +1996,8 @@ impl AuthManager {
             return AuthError::UnknownAccount(f"invalid account name {name.text()}");
         }
         key := AuthManager::selection_key(provider);
-        if name == "default" {
-            return self.update_store(key.bytes(), "");
-        }
         authority := self.named_authority(provider, name);
-        if authority.len() == 0 {
+        if (authority.len() == 0) && (name != "default") {
             return AuthError::UnknownAccount(
                 f"no {provider_name(provider)} account named {name.text()}"
             );
