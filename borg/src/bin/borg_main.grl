@@ -105,6 +105,10 @@ fn le64(out: &mut u8[], v: u64) {
 
 // Spawns `argv[0]` with `argv`; stdio inherited unless `detached` (new session, stdio null).
 fn spawn(argv: &u8[][], detached: bool) -> ffi_sys::BorgProc? {
+    spawn_mode(argv, detached, !detached)
+}
+
+fn spawn_mode(argv: &u8[][], new_session: bool, inherit_stdio: bool) -> ffi_sys::BorgProc? {
     mut strs := u8[][];
     for a in argv {
         mut s := a.copy();
@@ -122,13 +126,13 @@ fn spawn(argv: &u8[][], detached: bool) -> ffi_sys::BorgProc? {
     mut proc: ffi_sys::BorgProc;
     mut rc: i32 = 0;
     unsafe {
-        mode := if detached { ffi_sys::BORG_STDIO_NULL } else { ffi_sys::BORG_STDIO_INHERIT };
+        mode := if inherit_stdio { ffi_sys::BORG_STDIO_INHERIT } else { ffi_sys::BORG_STDIO_NULL };
         opts := ffi_sys::BorgSpawnOpts {
             path: strs[0].cptr(),
             argv: ptrs.cptr(),
             envp: CPtr::null(),
             cwd: CPtr::null(),
-            flags: if detached { ffi_sys::BORG_SPAWN_NEW_SESSION } else { 0 },
+            flags: if new_session { ffi_sys::BORG_SPAWN_NEW_SESSION } else { 0 },
             stdin_mode: mode,
             stdout_mode: mode,
             stderr_mode: mode,
@@ -416,7 +420,49 @@ fn close_pending_calls(pending: &mut PendingMcpCall[]) {
     pending.clear();
 }
 
+// `borg __agent-mcp` supervisor: serves through a detached child in its own session so a
+// harness tool-timeout group kill (or an OOM kill) of one process cannot take the only bridge
+// down with it; a dead child is respawned on the same stdio pipes. The child exits 11 on stdin
+// EOF (harness gone), which ends supervision. Spawn failure falls back to serving in-process.
 fn agent_mcp() -> u64 {
+    net_tunnel::ignore_sigpipe();
+    mut attempts: u64 = 0;
+    loop {
+        child := match spawn_bridge_child() {
+            Some(p) => p,
+            None => { return agent_mcp_serve(); }
+        };
+        mut code: i64 = 0;
+        loop {
+            mut st := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+            rc := unsafe { ffi_sys::borg_proc_try_wait(child.id, &mut st) };
+            if (rc != 0) || (st.state == ffi_sys::BORG_PROC_EXITED) || (st.state == ffi_sys::BORG_PROC_SIGNALED) {
+                code = if rc == 0 { st.code.i64() } else { -1 };
+                break;
+            }
+            time::sleep_ms(100).ignore();
+        }
+        if code == 11 {
+            return 0;
+        }
+        attempts += 1;
+        if attempts > 100 {
+            return agent_mcp_serve();
+        }
+        time::sleep_ms(250).ignore();
+    }
+}
+
+fn spawn_bridge_child() -> ffi_sys::BorgProc? {
+    exe := borg_paths::sibling("borg");
+    if !fs::exists(&exe) {
+        return None;
+    }
+    argv := [exe, "__agent-mcp".bytes().copy(), "--supervised-child".bytes().copy()];
+    spawn_mode(&argv, true, true)
+}
+
+fn agent_mcp_serve() -> u64 {
     net_tunnel::ignore_sigpipe();
     sock := match process::var("BORG_AGENT_MCP_SOCKET") {
         Some(v) => if v.len() > 0 { v } else { tui_app::borgd_socket() },
@@ -585,7 +631,7 @@ fn agent_mcp() -> u64 {
             k += 1;
         }
     }
-    0
+    11
 }
 
 // A borgd call for a subcommand: the reply when it carries a `result`, or None after saying why.
@@ -3405,6 +3451,9 @@ fn main() -> u64 {
         }
     }
     if (args.len() > 0) && (args[0] == "__agent-mcp") {
+        if (args.len() > 1) && (args[1] == "--supervised-child") {
+            return agent_mcp_serve();
+        }
         return agent_mcp();
     }
     if (args.len() > 0) && (args[0] == "ui") {

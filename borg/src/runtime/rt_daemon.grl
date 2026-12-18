@@ -1680,6 +1680,16 @@ struct PendingMcpCell {
     run: tool_codemode::EvalRun
 }
 
+// An in-flight direct `exec` MCP bridge call: the shell runs detached from the step loop and
+// its JSON-RPC reply is sent when it settles (or when new input backgrounds it).
+struct BridgeExecPending {
+    peer_id: u64,
+    req_id: json::Value,
+    session_raw: u8[],
+    seen_input: string,
+    shell: BgShell
+}
+
 struct PendingMcpInput {
     name: string,
     raw_input: string
@@ -2658,6 +2668,7 @@ pub struct Daemon {
     // Non-blocking child process reaper, async `agent_mcp.call` cells, and paired-peer remote execs.
     reaping: ReapingProc[],
     mcp_cells: PendingMcpCell[],
+    bridge_execs: BridgeExecPending[],
     peer_exec_jobs: PeerExecJob[],
     remote_execs: PendingRemoteExec[],
     xfer_tls_ctx: u64,
@@ -3318,6 +3329,7 @@ impl Daemon {
             acp_auth_sig: "".to_string(),
             reaping: ReapingProc[],
             mcp_cells: PendingMcpCell[],
+            bridge_execs: BridgeExecPending[],
             peer_exec_jobs: PeerExecJob[],
             remote_execs: PendingRemoteExec[],
             xfer_tls_ctx: 0,
@@ -4990,7 +5002,7 @@ impl Daemon {
                 timeout = timeout.min(15);
             }
         }
-        if (self.mcp_cells.len() > 0) || (self.peer_exec_jobs.len() > 0) || (self.remote_execs.len() > 0) || (self.remote_xfers.len() > 0) {
+        if (self.mcp_cells.len() > 0) || (self.bridge_execs.len() > 0) || (self.peer_exec_jobs.len() > 0) || (self.remote_execs.len() > 0) || (self.remote_xfers.len() > 0) {
             timeout = timeout.min(15);
         }
         if self.reaping.len() > 0 {
@@ -5092,6 +5104,7 @@ impl Daemon {
         self.step_bg_cells();
         self.step_user_cells();
         self.step_mcp_cells();
+        self.step_bridge_execs();
         self.step_reaping();
         self.step_pushes();
         self.step_dictation();
@@ -8591,6 +8604,11 @@ impl Daemon {
 
     fn projected_usage(&self, si: u64) -> u64 {
         s := &self.sessions[si];
+        // An ACP client owns (and may silently compact) its context: its reported usage is
+        // authoritative, while the projector only mirrors Borg's transcript and never drops.
+        if self.is_acp(si) && (s.context_used > 0) {
+            return s.context_used;
+        }
         if s.history_loaded { s.context_used.max(s.projector.total_tokens()) } else { s.context_used }
     }
 
@@ -18953,6 +18971,195 @@ impl Daemon {
         }
     }
 
+    fn reply_bridge_exec(&mut self, peer_id: u64, req_id: &json::Value, doc: &json::Value, ok: bool) {
+        rmem := jobj(json::Member[
+            jm("content", jstr(json::to_text(doc).bytes())),
+            jm("is_error", jbool(!ok))
+        ]);
+        reply := json::to_text(&jobj(json::Member[jm("id", prov_types::json_clone(req_id)), jm("result", rmem)]));
+        self.send_json_line_to_peer(peer_id, reply.bytes());
+    }
+
+    fn reply_bridge_exec_error(&mut self, peer_id: u64, req_id: &json::Value, msg: &[u8]) {
+        doc := jobj(json::Member[jm("ok", jbool(false)), jm("error", jstr(msg))]);
+        self.reply_bridge_exec(peer_id, req_id, &doc, false);
+    }
+
+    // Starts a direct `exec` bridge call without blocking the step loop: the shell polls in
+    // `step_bridge_execs`, so the daemon stays responsive (status, steers) while it runs.
+    fn start_bridge_exec(&mut self, i: u64, id: json::Value, params: &json::Value) {
+        si := match self.param_session(params) {
+            Some(x) => x,
+            None => {
+                self.reply_bridge_exec_error(i, &id, b"unknown session");
+                return;
+            }
+        };
+        args := match params.get("arguments") {
+            Some(a) => prov_types::json_clone(a),
+            None => jobj(json::Member[])
+        };
+        cmd := jget_str(&args, b"cmd");
+        if cmd.bytes().trim().len() == 0 {
+            self.reply_bridge_exec_error(i, &id, b"exec needs a non-empty string `cmd`.");
+            return;
+        }
+        if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Acp) {
+            _ := self.enrich_acp_mcp_tool(si, b"exec", json::to_text(&args).bytes());
+        }
+        mut cwd_rel := jget_str(&args, b"workdir");
+        if cwd_rel.bytes().trim().len() == 0 {
+            cwd_rel = jget_str(&args, b"cwd");
+        }
+        ctx := match self.tool_context(si) {
+            x: tool_builtins::ToolContext => x,
+            e: tool_builtins::ToolError => {
+                self.reply_bridge_exec_error(i, &id, e.show().bytes());
+                return;
+            }
+        };
+        sid := self.sessions[si].sid;
+        turn := self.sessions[si].turn.id;
+        mut handle: rt_durable::EffectHandle[] = [];
+        eid := uuid_text(&new_uuid());
+        match rt_durable::effect_log_intent(&self.store, &eid, &sid, TurnId(turn), "exec", rt_durable::ReplayClass::NonIdempotent, json::to_text(&args).bytes(), b"") {
+            h: rt_durable::EffectHandle => {
+                mut hh := h;
+                rt_durable::effect_mark_executing(&self.store, &mut hh, 0) ?? ();
+                handle.push(hh);
+            },
+            e: BorgError => {}
+        }
+        req := tool_builtins::ExecRequest { cmd: cmd.bytes().text(), cwd: cwd_rel, timeout_ms: jget_u64(&args, b"timeout_ms", 0), max_output_bytes: jget_u64(&args, b"max_output_bytes", 0) };
+        spawned := match tool_builtins::spawn_exec(&ctx, &req) {
+            x: (ffi_sys::BorgProc, u64, u64) => x,
+            e: tool_builtins::ToolError => {
+                self.reply_bridge_exec_error(i, &id, e.show().bytes());
+                return;
+            }
+        };
+        now := mono_ms();
+        shell := BgShell {
+            id: "".to_string(),
+            turn_id: turn,
+            call_id: f"mcp-{now}",
+            block_id: 0,
+            cmd,
+            proc: spawned.0,
+            started_ms: now,
+            deadline_ms: now + spawned.1,
+            cap: spawned.2,
+            stdout: u8[],
+            stderr: u8[],
+            stdout_dropped: 0,
+            stderr_dropped: 0,
+            out_open: true,
+            err_open: true,
+            exited: false,
+            exited_at: 0,
+            exit_code: -1,
+            signal: 0,
+            timed_out: false,
+            backgrounded: false,
+            handle,
+            done: false
+        };
+        raw := self.sessions[si].raw.copy();
+        mut seen0 := self.sessions[si].wait_input_seen.bytes().text();
+        pn0 := self.sessions[si].turn.pending_steers.len();
+        if pn0 > 0 {
+            seen0 = self.sessions[si].turn.pending_steers[pn0 - 1].id.bytes().text();
+        }
+        self.bridge_execs.push(BridgeExecPending { peer_id: i, req_id: id, session_raw: raw, seen_input: seen0, shell });
+    }
+
+    // Polls direct bridge execs: finished shells reply with their output; a shell still running
+    // when new input arrives for its session moves to the background and replies at once, so the
+    // caller (an ACP client) can answer the user while the command keeps running.
+    fn step_bridge_execs(&mut self) {
+        mut k: u64 = 0;
+        while k < self.bridge_execs.len() {
+            pid := self.bridge_execs[k].peer_id;
+            sraw := self.bridge_execs[k].session_raw.copy();
+            si := match self.find_session(&sraw) {
+                Some(x) => x,
+                None => {
+                    mut p := self.bridge_execs.remove(k);
+                    tool_builtins::close_fd(p.shell.proc.stdout_fd);
+                    tool_builtins::close_fd(p.shell.proc.stderr_fd);
+                    self.reap_proc_async(p.shell.proc, tool_builtins::TERM_GRACE_MS);
+                    continue;
+                }
+            };
+            if !self.peer_alive(pid) {
+                mut p := self.bridge_execs.remove(k);
+                tool_builtins::close_fd(p.shell.proc.stdout_fd);
+                tool_builtins::close_fd(p.shell.proc.stderr_fd);
+                self.reap_proc_async(p.shell.proc, tool_builtins::TERM_GRACE_MS);
+                continue;
+            }
+            finished := Daemon::poll_shell(&mut self.bridge_execs[k].shell, &mut self.reaping);
+            if finished {
+                mut p := self.bridge_execs.remove(k);
+                now := mono_ms();
+                ok := (p.shell.exit_code == 0) && !p.shell.timed_out;
+                if p.shell.handle.len() > 0 {
+                    outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
+                    rt_durable::effect_settle(&self.store, &mut p.shell.handle[0], ok, b"", outcome.bytes()) ?? ();
+                }
+                doc := tool_builtins::exec_json(&tool_builtins::ProcOutput {
+                    exit_code: p.shell.exit_code,
+                    signal: p.shell.signal,
+                    timed_out: p.shell.timed_out,
+                    stdout: p.shell.stdout.copy(),
+                    stderr: p.shell.stderr.copy(),
+                    stdout_dropped: p.shell.stdout_dropped,
+                    stderr_dropped: p.shell.stderr_dropped,
+                    duration_ms: now - p.shell.started_ms,
+                    pid: p.shell.proc.id.pid.u64(),
+                    pgid: p.shell.proc.pgid
+                });
+                self.reply_mcp_cell(si, p.peer_id, prov_types::json_clone(&p.req_id), &doc, ok, &json::Value[]);
+                continue;
+            }
+            mut steer_n := self.sessions[si].turn.pending_steers.len();
+            mut fresh_steer := false;
+            if steer_n > 0 {
+                fresh_steer = self.sessions[si].turn.pending_steers[steer_n - 1].id != self.bridge_execs[k].seen_input;
+            }
+            // Admission may already have drained the steer into the next step (marking it seen
+            // for waits); the seen-id delta still proves new input arrived during this exec.
+            if (self.sessions[si].wait_input_seen.len() > 0) && (self.sessions[si].wait_input_seen != self.bridge_execs[k].seen_input) {
+                fresh_steer = true;
+            }
+            if fresh_steer || (self.sessions[si].queue.len() > 0) {
+                mut p := self.bridge_execs.remove(k);
+                num := self.sessions[si].next_shell_id;
+                self.sessions[si].next_shell_id += 1;
+                p.shell.id = f"sh-{num}";
+                p.shell.backgrounded = true;
+                p.shell.deadline_ms = mono_ms() + tool_builtins::MAX_EXEC_TIMEOUT_MS;
+                doc := jobj(json::Member[
+                    jm("status", jstr(b"running_in_background")),
+                    jm("shell_id", jstr(p.shell.id.bytes())),
+                    jm("pid", jint(p.shell.proc.id.pid.u64())),
+                    jm("cmd", jstr(p.shell.cmd.bytes())),
+                    jm("stdout_so_far", jstr(&trunc_text(&p.shell.stdout, 4000))),
+                    jm("stderr_so_far", jstr(&trunc_text(&p.shell.stderr, 2000))),
+                    jm("note", jstr(f"Command moved to background so you can answer the user's new message while it keeps running. Wait for it with borg.await_watchers(watch_ids=['{p.shell.id}']), check borg.list_watchers(), or stop it with borg.stop_watcher.".bytes()))
+                ]);
+                peer_id := p.peer_id;
+                req_id := prov_types::json_clone(&p.req_id);
+                mut sh := p.shell;
+                self.sessions[si].bg_shells.push(sh);
+                self.save_session_prefs(si);
+                self.reply_mcp_cell(si, peer_id, req_id, &doc, true, &json::Value[]);
+                continue;
+            }
+            k += 1;
+        }
+    }
+
     fn try_dispatch_async_rpc(&mut self, i: u64, line: &[u8]) -> bool {
         v := match json::parse(line) {
             x: json::Value => x,
@@ -18981,6 +19188,11 @@ impl Daemon {
             return false;
         }
         name := jget_str(&params, b"name");
+        pid := self.conns[i].id;
+        if name == "exec" {
+            self.start_bridge_exec(pid, id, &params);
+            return true;
+        }
         if (name != "python") && (name != tool_codemode::RUNTIME_EXEC_TOOL) {
             return false;
         }

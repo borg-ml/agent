@@ -14,6 +14,15 @@ Git comparison.
 - A progress update that repeats the message right above it in reworded form (the preamble
   text re-delivered with `send_user_message`) now merges into that message instead of
   appearing as a second consecutive copy.
+- A direct `exec` call from an ACP client no longer blocks borgd (and every other session)
+  for the command's full duration: it runs without freezing the daemon loop, and sending a
+  new message moves it to the background immediately, like `await_watchers` already did.
+- The `borg __agent-mcp` bridge now runs a detached supervised child: if the bridge process
+  dies (a harness timeout kill, OOM), it is respawned on the same pipe instead of leaving
+  the session without Borg tools until restart.
+- The composer context percentage no longer sticks at 0% for ACP sessions (Muse, Gemini,
+  Antigravity) after the client compacts its own context: the client's reported usage is
+  authoritative instead of Borg's transcript projection, which never drops.
 - A long nested `borg.exec` in an ACP session now hands the command to the background at
   the 150 s MCP wait window instead of blocking the call until its full timeout, so an
   outer tool timeout can no longer take the agent MCP bridge down with it; the bridge also

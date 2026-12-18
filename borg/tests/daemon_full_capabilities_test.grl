@@ -1111,7 +1111,9 @@ fn test_wait_events(t: &mut Tally) {
     mut cfg := daemon_cfg(&root, &prov_types::text_of(&hello, b"url"));
     cfg.permission = .FullAccess;
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
-    pi := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"waitev", b"claude", b"mock-model").expect("create_session succeeds");
+    wid := new_cmd();
+    pi := d.create_session(&wid, f"{root}/ws".bytes(), b"waitev", b"claude", b"mock-model").expect("create_session succeeds");
+    wekey := tui_app::format_uuid(&wid);
     for name in &["q1", "q2", "q3", "q4"] {
         _ := d.spawn_agent(pi, name.bytes(), b"ROLE_QUICK report", b"", b"").expect("spawn_agent succeeds");
     }
@@ -1121,8 +1123,18 @@ fn test_wait_events(t: &mut Tally) {
     }
     _ := d.spawn_agent(pi, b"slow", b"ROLE_SLOW report", b"", b"").expect("spawn_agent succeeds");
     d.submit_prompt(pi, b"ROLE_PARENT_GO", false);
+    mut rpc_exec := rpc_open(&f"{root}/run/borgd.sock");
+    exec_req := f"{{\"id\":77,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{wekey.text()}\",\"name\":\"exec\",\"arguments\":{{\"cmd\":\"sleep 30\",\"timeout_ms\":30000}}}}}}\n";
+    mut exec_fired := false;
+    tstart := now();
     deadline = now() + 90000;
     while (now() < deadline) && any_busy(&d) {
+        if !exec_fired && (now() > tstart + 600) {
+            unsafe {
+                ffi_sys::borg_tty_write_all(rpc_exec.fd, exec_req.bytes());
+            }
+            exec_fired = true;
+        }
         d.step(5);
     }
     results := fs::read(log.bytes()) ?? u8[];
@@ -1139,6 +1151,24 @@ fn test_wait_events(t: &mut Tally) {
     check(t, contains(&steps[0], b"SLOW_RESULT") && !contains(&steps[0], b"quick-done") && (num_after(&steps[0], b"waited_ms") >= 1000), f"waitev: wait_agent blocks for the running child and returns only its result ({steps[0].text()})");
     check(t, contains(&steps[1], b"input_pending") && (num_after(&steps[1], b"waited_ms") < 20000), f"waitev: a child's report wakes await_watchers ({steps[1].text()})");
     check(t, (steps[2].len() > 0) && !contains(&steps[2], b"quick-done") && !contains(&steps[2], b"SLOW_RESULT"), f"waitev: results already delivered are not reported again ({steps[2].text()})");
+    mut exec_reply := u8[];
+    mut echunk := u8[0; 8192];
+    dr1 := now();
+    while now() < dr1 + 2000 {
+        d.step(10);
+        es := net_tunnel::TcpStream { fd: rpc_exec.fd.wrap_i32() };
+        erd := es.read(&mut echunk);
+        if erd.st == .Ok {
+            exec_reply.append(&echunk[..erd.n]);
+            if contains(&exec_reply, b"\n") {
+                break;
+            }
+        }
+    }
+    unsafe {
+        ffi_sys::borg_fd_close(rpc_exec.fd);
+    }
+    check(t, exec_fired && contains(&exec_reply, b"running_in_background"), f"waitev: a child's report backgrounds a direct bridge exec instead of blocking it ({exec_reply.text()})");
     d.shutdown();
     prov.close(2000);
     rm_rf(root.bytes());
@@ -2601,6 +2631,16 @@ fn test_gemini_acp_compaction_start_and_end(t: &mut Tally, mock: &str) {
         }
     }
     check(t, (starts2 == 2) && (ends2 == 2) && saw_agent && saw_reply, f"agent-reported ACP compaction shown once and Borg never compacts on its own (starts={starts2} ends={ends2} agent={saw_agent} reply={saw_reply})");
+    // The projector mirrors Borg's whole transcript, so a huge prompt pushes it far past the
+    // client's reported usage; for ACP sessions the reported number stays authoritative.
+    mut huge: u8[] = [];
+    for _ in 80000 {
+        huge.append(b"0123456789");
+    }
+    d.submit_prompt(si, &huge, false);
+    spin_until_idle(&mut c, &mut d, si, 8000);
+    sjx := json::to_text(&d.settings_json(Some(si)));
+    check(t, contains(sjx.bytes(), b"\"context_budget_used\":120000"), "ACP reported context stays authoritative over the transcript projection");
 
     c.free();
     d.shutdown();
