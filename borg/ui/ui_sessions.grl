@@ -301,6 +301,7 @@ impl Browser {
             .SignIn(r) => { self.start_signin(&r); },
             .SignInCancel => { self.cancel_signin(); },
             .OpenSignIn => { self.open_signin(); },
+            .AddKey(r) => { self.add_account_key(&r); },
             .None => {}
         }
     }
@@ -490,6 +491,27 @@ impl Browser {
         self.dirty = true;
     }
 
+    fn add_account_key(&mut self, r: &ui_accounts::AddKeyRequest) {
+        if !self.begin_account_switch() { return; }
+        mut method := "accounts.add_key".to_string();
+        mut fields := json::Member[
+            json::Member { key: "lane".to_string(), value: json::Value::Str(r.lane.to_string()) },
+            json::Member { key: "kind".to_string(), value: json::Value::Str(r.kind.to_string()) },
+            json::Member { key: "account".to_string(), value: json::Value::Str(r.account.to_string()) },
+            json::Member { key: "api_key".to_string(), value: json::Value::Str(r.api_key.to_string()) }
+        ];
+        if r.custom {
+            method = "accounts.custom_key.add".to_string();
+            fields = json::Member[
+                json::Member { key: "provider_id".to_string(), value: json::Value::Str(r.provider_id.to_string()) },
+                json::Member { key: "name".to_string(), value: json::Value::Str(r.account.to_string()) },
+                json::Member { key: "api_key".to_string(), value: json::Value::Str(r.api_key.to_string()) }
+            ];
+        }
+        payload := json::to_text(&json::Value::Object(fields));
+        _ := self.account_call(&method, &payload);
+    }
+
     fn account_call(&mut self, method: &str, payload: &str) -> bool {
         if self.account_waiting { return false; }
         cmd := net_tunnel::uuid_v7();
@@ -592,6 +614,9 @@ impl Browser {
             self.reset_status();
         } else if method == "usage.redeem_reset" {
             self.accounts.redeemed(result);
+        } else if method == "accounts.add_key" || method == "accounts.custom_key.add" {
+            self.accounts.key_saved();
+            self.reset_status();
         }
         if self.accounts.open && self.accounts.usage_pending {
             self.account_due = net_tunnel::now_ms() + 250;

@@ -52,7 +52,13 @@ adding another Claude/ChatGPT login picks the next free `Profile N` name, and
 an already running sign-in blocks other account changes. The overlay shows the
 sign-in status, link and device code; the link opens in your browser (`O`
 reopens it, `C` copies it) and `Esc` cancels sign-in. If the provider asks for a
-pasted browser code, finish in the terminal with `/login`. Delete removes a saved login after a second Delete confirmation;
+pasted browser code, finish in the terminal with `/login`. `K` opens an add-key
+dialog for a provider that accepts saved keys (and for custom providers): type
+or paste the name and key (`Tab` switches fields, `Ctrl+V` pastes, `Backspace`
+edits, `Ctrl+U` clears a field), then `Enter` saves; an empty name becomes the
+next free `Profile N`. Keys are shown masked, errors stay in the dialog for
+correction, and `Esc` cancels. Left/Right provider navigation works even when
+the current provider has no saved logins. Delete removes a saved login after a second Delete confirmation;
 provider and custom-provider rows are removed through the daemon, while host
 environment logins are refused with the reason. Running turns stay on their
 original login and custom endpoint. An environment

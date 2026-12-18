@@ -160,7 +160,9 @@ their starting login, key and custom endpoint.
   unavailable reason. `A` starts browser sign-in through `login.start` /
   `login.poll` / `login.cancel` on subscription lanes, showing status, link and
   device code in the overlay while existing logins keep working until the new
-  approval succeeds.
+  approval succeeds. `K` opens a masked key dialog that saves through
+  `accounts.add_key` / `accounts.custom_key.add` and defaults a blank name to
+  the next `Profile N`. Left/Right still switches providers with no logins.
 - **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
   same `accounts.list` / `usage.fetch` daemon state, switches through
   `accounts.switch` / `accounts.custom_key.switch`, offers the same

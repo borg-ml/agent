@@ -58,6 +58,29 @@ pub struct SignIn {
     pub needs_code: bool = false
 }
 
+pub struct AddKeyRequest {
+    pub lane: string,
+    pub kind: string,
+    pub custom: bool,
+    pub provider_id: string,
+    pub account: string,
+    pub api_key: string
+}
+
+pub struct AddKey {
+    pub lane: string,
+    pub label: string,
+    pub kind: string,
+    pub custom: bool,
+    pub provider_id: string,
+    pub default_name: string,
+    pub name: u8[],
+    pub key: u8[],
+    pub focus: u8 = 0,
+    pub saving: bool = false,
+    pub error: string = ""
+}
+
 pub struct BankedReset {
     pub label: string,
     pub program: string,
@@ -79,7 +102,8 @@ pub enum Request {
     Redeem(ResetChoice),
     SignIn(SignInStart),
     SignInCancel,
-    OpenSignIn
+    OpenSignIn,
+    AddKey(AddKeyRequest)
 }
 
 pub struct Account {
@@ -125,7 +149,8 @@ pub struct Accounts {
     pub pending_switch: string = "",
     pending_remove: string = "",
     pending_reset: string = "",
-    pub signin: SignIn = SignIn{ .. }
+    pub signin: SignIn = SignIn{ .. },
+    add: AddKey? = None
 }
 
 fn text_at(v: &json::Value, key: &str) -> string {
@@ -571,6 +596,39 @@ fn lane_oauth_id(lane: &str) -> bool {
     (lane == "claude") || (lane == "openai")
 }
 
+fn add_key_kind(lane: &Lane) -> string {
+    if lane.custom { return "api_key".to_string(); }
+    if (lane.id == "claude") || (lane.id == "openai") || (lane.id == "openrouter") || (lane.id == "vercel") { return "api_key".to_string(); }
+    if (lane.id == "opencode") || (lane.id == "glm") || (lane.id == "kimi") || (lane.id == "qwen") || (lane.id == "mistral-vibe") { return "subscription".to_string(); }
+    "".to_string()
+}
+
+fn field_append(dst: &mut u8[], src: &[u8], secret: bool) {
+    for b in src {
+        if (b < 32) || (b == 127) { continue; }
+        if secret && ((b == 32) || (b == 9)) { continue; }
+        if dst.len() < 4096 { dst.push(b); }
+    }
+}
+
+fn field_backspace(dst: &mut u8[]) {
+    if dst.len() == 0 { return; }
+    dst.pop();
+    while dst.len() > 0 {
+        b := dst[dst.len() - 1];
+        if (b & 0xc0) != 0x80 { break; }
+        dst.pop();
+    }
+}
+
+fn mask_key(key: &[u8]) -> string {
+    n := key.len().min(24);
+    mut out := "".to_string();
+    for _ in n { out.append("•"); }
+    if key.len() > 24 { out.append("…"); }
+    out
+}
+
 fn next_profile_name(lane: &Lane) -> string {
     mut n: u64 = 1;
     loop {
@@ -669,6 +727,113 @@ impl Accounts {
 
     pub fn signin_active(&self) -> bool { self.signin.active }
 
+    pub fn add_active(&self) -> bool { self.add.is_some() }
+
+    pub fn add_type(&mut self, bytes: &[u8]) {
+        if self.add.is_some() {
+            if let Some(add) = &mut self.add {
+                if add.saving { return; }
+                if add.focus == 0 {
+                    field_append(&mut add.name, bytes, false);
+                } else {
+                    field_append(&mut add.key, bytes, true);
+                }
+                add.error = "".to_string();
+                self.error = "".to_string();
+            }
+        }
+    }
+
+    pub fn input(&mut self, e: ui_window::Event) {
+        data := ui_window::input(e);
+        self.add_type(&data.bytes);
+    }
+
+    pub fn key_saved(&mut self) {
+        self.notice = "".to_string();
+        if let Some(add) = &self.add {
+            self.notice = f"Saved {add.default_name} for {add.label}.";
+            if add.name.text().trim().len() > 0 {
+                self.notice = f"Saved {add.name.text().trim().to_string()} for {add.label}.";
+            }
+        }
+        self.add = None;
+        self.error = "".to_string();
+    }
+
+    fn submit_add(&mut self) -> Request {
+        if self.add.is_none() { return .None; }
+        mut req := AddKeyRequest { lane: "", kind: "", custom: false, provider_id: "", account: "", api_key: "" };
+        mut problem := "".to_string();
+        if let Some(add) = &mut self.add {
+            if add.saving { return .None; }
+            mut name := add.name.text().trim().to_string();
+            if name.len() == 0 { name = add.default_name.to_string(); }
+            key := add.key.text().trim().to_string();
+            if key.len() == 0 {
+                add.error = "The key cannot be empty.".to_string();
+                return .None;
+            }
+            add.saving = true;
+            add.error = "".to_string();
+            req = AddKeyRequest {
+                lane: add.lane.to_string(),
+                kind: add.kind.to_string(),
+                custom: add.custom,
+                provider_id: add.provider_id.to_string(),
+                account: name,
+                api_key: key
+            };
+        }
+        self.error = "".to_string();
+        .AddKey(req)
+    }
+
+    fn key_add(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
+        if self.add.is_none() { return .None; }
+        mut saving := false;
+        if let Some(add) = &self.add { saving = add.saving; }
+        if saving { return .None; }
+        ctrl := (mods & 0xc0) != 0;
+        if (code == 41) && !ctrl {
+            self.add = None;
+            self.error = "".to_string();
+            return .None;
+        }
+        if (code == 40) && !ctrl { return self.submit_add(); }
+        if (code == 43) && (mods & 0xfc3) == 0 && repeat == 0 {
+            if let Some(add) = &mut self.add { add.focus = if add.focus == 0 { 1 } else { 0 }; }
+            return .None;
+        }
+        if ctrl {
+            if code == 25 {
+                clip := ui_window::copied();
+                if let Some(add) = &mut self.add {
+                    if add.focus == 0 { field_append(&mut add.name, &clip, false); }
+                    else { field_append(&mut add.key, &clip, true); }
+                    add.error = "".to_string();
+                }
+                self.error = "".to_string();
+            } else if code == 24 {
+                if let Some(add) = &mut self.add {
+                    if add.focus == 0 { add.name = u8[]; } else { add.key = u8[]; }
+                    add.error = "".to_string();
+                }
+                self.error = "".to_string();
+            }
+            return .None;
+        }
+        if (code == 42) || (code == 76) {
+            if let Some(add) = &mut self.add {
+                if add.focus == 0 { field_backspace(&mut add.name); }
+                else { field_backspace(&mut add.key); }
+                add.error = "".to_string();
+            }
+            self.error = "".to_string();
+        }
+        .None
+    }
+
     pub fn open(&mut self, provider: &str) {
         self.open = true;
         self.notice = "".to_string();
@@ -677,6 +842,7 @@ impl Accounts {
         self.pending_switch = "".to_string();
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
+        self.add = None;
         self.lane_id = provider_lane(provider);
         if self.lane_id.len() == 0 {
             p := provider.trim().to_lower();
@@ -694,6 +860,7 @@ impl Accounts {
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
         self.signin = SignIn { .. };
+        self.add = None;
         self.notice = "".to_string();
         self.error = "".to_string();
     }
@@ -787,6 +954,10 @@ impl Accounts {
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
         self.signin = SignIn { .. };
+        if let Some(add) = &mut self.add {
+            add.saving = false;
+            add.error = message.to_string();
+        }
         self.reading = false;
     }
 
@@ -908,6 +1079,7 @@ impl Accounts {
     }
 
     pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
+        if self.add.is_some() { return self.key_add(code, mods, repeat); }
         if self.signin.active {
             if (mods & 0xfc3) != 0 || repeat != 0 { return .None; }
             if code == 41 { return .SignInCancel; }
@@ -1024,6 +1196,32 @@ impl Accounts {
                 id
             });
         }
+        if code == 14 {
+            if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() { return .None; }
+            lane := &self.lanes[self.lane];
+            kind := add_key_kind(lane);
+            if kind.len() == 0 {
+                self.error = f"{lane.label} is connected by browser sign-in, not a saved key.".to_string();
+                self.notice = "".to_string();
+                return .None;
+            }
+            self.add = Some(AddKey {
+                lane: lane.id.to_string(),
+                label: lane.label.to_string(),
+                kind,
+                custom: lane.custom,
+                provider_id: lane.provider_id.to_string(),
+                default_name: next_profile_name(lane),
+                name: u8[],
+                key: u8[],
+                focus: 0,
+                saving: false,
+                error: "".to_string()
+            });
+            self.error = "".to_string();
+            self.notice = "".to_string();
+            return .None;
+        }
         if code == 4 {
             if repeat != 0 || self.lanes.len() == 0 || self.lane >= self.lanes.len() { return .None; }
             lane := &self.lanes[self.lane];
@@ -1066,9 +1264,10 @@ impl Accounts {
                 provider_id: lane.provider_id.to_string()
             });
         }
-        if self.lanes.len() == 0 || self.count() == 0 { return .None; }
+        if self.lanes.len() == 0 { return .None; }
         if code == 80 { self.shift_lane(-1); return .None; }
         if code == 79 { self.shift_lane(1); return .None; }
+        if self.count() == 0 { return .None; }
         n := self.count();
         if code == 82 && self.cursor > 0 { self.cursor -= 1; }
         if code == 81 && self.cursor + 1 < n { self.cursor += 1; }
@@ -1100,7 +1299,7 @@ impl Accounts {
     }
 
     pub fn pointer(&self, x: i64, y: i64, width: i64, height: i64) -> ui_window::Pointer {
-        if self.signin.active {
+        if self.signin.active || self.add.is_some() {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             return .Default;
         }
@@ -1113,6 +1312,10 @@ impl Accounts {
     pub fn click(&mut self, x: i64, y: i64, width: i64, height: i64) -> Request {
         if self.signin.active {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .SignInCancel; }
+            return .None;
+        }
+        if self.add.is_some() {
+            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
             return .None;
         }
         self.pending_remove = "".to_string();
@@ -1210,6 +1413,53 @@ impl Accounts {
             mut hint := "O   Open link    C   Copy link    Esc   Cancel sign-in".to_string();
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+            return;
+        }
+
+        if let Some(add) = &self.add {
+            w.fill(rect(24, 156, width - 48, height - 232), 0x161d24);
+            kind_label := if add.kind == "api_key" { "API key".to_string() } else { "subscription key".to_string() };
+            title := if add.custom { f"Add {add.label} API key" } else { f"Add {add.label} {kind_label}" };
+            w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
+            if w.accessible { w.describe(.Heading, &title, "", true, 40, 166, width - 80, 30); }
+            name_y: i64 = 218;
+            key_y: i64 = 262;
+            if add.focus == 0 { w.fill(rect(32, name_y - 16, width - 64, 30), 0x22303a); }
+            if add.focus == 1 { w.fill(rect(32, key_y - 16, width - 64, 30), 0x22303a); }
+            w.label(40, name_y, 90, "Name", MUTED, 13.0, 500.0);
+            mut name_text := add.name.text().to_string();
+            if name_text.len() == 0 { name_text = f"({add.default_name})"; }
+            name_color := if add.name.len() == 0 { MUTED } else { TEXT };
+            w.label(140, name_y, width - 190, &name_text, name_color, 15.0, 450.0);
+            if add.focus == 0 && !add.saving {
+                cw := w.label_width(&name_text, 15.0, 450.0) ?? 0;
+                if 140 + cw + 2 < width - 40 { w.fill(rect(140 + cw + 2, name_y - 16, 2, 22), ACCENT); }
+            }
+            if w.accessible {
+                name_value := add.name.text().to_string();
+                w.describe(.Editor, "Key name", &name_value, add.focus == 0, 32, name_y - 16, width - 64, 30);
+            }
+            w.label(40, key_y, 90, "Key", MUTED, 13.0, 500.0);
+            mut key_text := if add.key.len() == 0 { "Paste the key".to_string() } else { mask_key(add.key) };
+            key_color := if add.key.len() == 0 { MUTED } else { TEXT };
+            w.label(140, key_y, width - 190, &key_text, key_color, 15.0, 450.0);
+            if add.focus == 1 && !add.saving {
+                cw := w.label_width(&key_text, 15.0, 450.0) ?? 0;
+                if 140 + cw + 2 < width - 40 { w.fill(rect(140 + cw + 2, key_y - 16, 2, 22), ACCENT); }
+            }
+            if w.accessible {
+                key_value := if add.key.len() == 0 { "Empty, hidden".to_string() } else { f"Hidden, {add.key.len()} characters".to_string() };
+                w.describe(.Editor, "API key", &key_value, add.focus == 1, 32, key_y - 16, width - 64, 30);
+            }
+            if add.error.len() > 0 {
+                w.label(40, 310, width - 80, &add.error, WARN, 13.5, 500.0);
+                if w.accessible { w.describe(.Status, "Key error", &add.error, true, 40, 292, width - 80, 26); }
+            } else if add.saving {
+                w.label(40, 310, width - 80, "Saving key…", ACCENT, 13.5, 500.0);
+            }
+            hint := if add.saving { "Saving key…" } else { "Type or paste    Tab  switch field    Enter  save    Esc  cancel" };
+            w.label(24, height - 17, width - 48, hint, MUTED, 13.0, 450.0);
+            if w.accessible { w.describe(.Status, hint, "", false, 24, height - 42, width - 48, 28); }
             return;
         }
 
@@ -1314,11 +1564,14 @@ impl Accounts {
         if self.lane < self.lanes.len() && self.cursor < self.lanes[self.lane].accounts.len() && !self.lanes[self.lane].accounts[self.cursor].env { can_remove = true; }
         mut can_signin := false;
         if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && signin_supported(&self.lanes[self.lane].id) { can_signin = true; }
+        mut can_addkey := false;
+        if self.lane < self.lanes.len() && add_key_kind(&self.lanes[self.lane]).len() > 0 { can_addkey = true; }
         can_reset := self.can_redeem();
         mut hint := "".to_string();
         if width >= 620 {
             hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login".to_string();
             if can_signin { hint.append("    A  Sign in"); }
+            if can_addkey { hint.append("    K  Add key"); }
             if can_strategy { hint.append("    S  Strategy"); }
             if can_reset { hint.append("    U  Redeem"); }
             if can_remove { hint.append("    Del  Remove"); }
@@ -1326,6 +1579,7 @@ impl Accounts {
         } else if width >= 440 {
             hint = "↑↓ Select   ←→ Provider   Enter Switch".to_string();
             if can_signin { hint.append("   A Sign in"); }
+            if can_addkey { hint.append("   K Add key"); }
             if can_strategy { hint.append("   S Strategy"); }
             if can_reset { hint.append("   U Redeem"); }
             if can_remove { hint.append("   Del Remove"); }
@@ -1333,6 +1587,7 @@ impl Accounts {
         } else {
             hint = "↑↓   ←→   Enter".to_string();
             if can_signin { hint.append("   A"); }
+            if can_addkey { hint.append("   K"); }
             if can_strategy { hint.append("   S"); }
             if can_reset { hint.append("   U"); }
             if can_remove { hint.append("   Del"); }
