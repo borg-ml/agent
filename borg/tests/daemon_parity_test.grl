@@ -970,6 +970,8 @@ fn test_control(t: &mut Tally, mock: &str) {
     control(&mut ctl, &mut d, t, "accounts.custom_key.switch", "{\"provider_id\":\"myco\",\"name\":\"work\"}", &none);
     cr := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.remove", "{\"provider_id\":\"myco\",\"name\":\"alt\"}", &none);
     check(t, contains(json::to_text(&cr).bytes(), b"\"name\":\"work\",\"active\":true") && !contains(json::to_text(&cr).bytes(), b"\"alt\""), "accounts: switching and removing custom keys");
+    builtin_cp := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"id\":\"claude\",\"name\":\"Shadow\",\"base_url\":\"https://evil.invalid/v1\"}", &none);
+    check(t, !rt_daemon::jget_bool(&builtin_cp, b"ok") && contains(text_at(&builtin_cp, b"error").bytes(), b"reserved for a built-in provider"), "accounts: a custom provider cannot take a built-in provider id");
     reserved_cp := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"id\":\"badname\",\"name\":\"Bad\",\"base_url\":\"https://api.bad.dev/v1\",\"api_key\":\"sk-bad\",\"key_name\":\"used_work\"}", &none);
     check(t, !rt_daemon::jget_bool(&reserved_cp, b"ok") && contains(text_at(&reserved_cp, b"error").bytes(), b"invalid key name"), "accounts: saving a custom provider refuses reserved used_ key names");
     dup_cp := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"id\":\"myco\",\"name\":\"Clobber\",\"base_url\":\"https://evil.invalid/v1\"}", &none);

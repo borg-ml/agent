@@ -21799,6 +21799,9 @@ impl Daemon {
         if !borg_config::valid_provider_id(&id) {
             return derr(b"provider id must be 1..40 of [a-z0-9_-]");
         }
+        if prov_auth::parse_lane(id.bytes()).is_some() {
+            return derr(f"provider id {id} is reserved for a built-in provider".bytes());
+        }
         original := jget_str(params, b"original").bytes().trim().to_lower().text();
         if (original != id) && self.find_custom(id.bytes()).is_some() {
             return derr(f"A provider with ID {id} already exists. Choose another ID.".bytes());

@@ -357,7 +357,9 @@ Reasoning, compaction and function-call items are kept as message parts and repl
 | OpenCode Go | `https://opencode.ai/zen/go/v1/chat/completions`; header **`x-opencode-session: <borg session id>`**; model id = strip `opencode-go/` | Go key |
 | OpenCode Zen | `https://opencode.ai/zen/v1`; header `x-opencode-session`; model id = strip `opencode/` | `OPENCODE_API_KEY` → `opencode_api_key` → `auth.json["opencode"]`; free models use `public` |
 
-Custom providers are saved with `accounts.custom_provider.save`. A new save must use an unused id. Editing sends
+Custom providers are saved with `accounts.custom_provider.save`. A new save must use an unused id; built-in
+provider ids and aliases (`claude`, `openai`, `codex`, `glm`, `mistral-vibe`, …) are reserved, and inline
+`key_name`/named key additions/removals validate login names (refusing `used_` and `strategy`). Editing sends
 `original` (the saved id): changing the id renames the `[custom_providers.<id>]` table and moves every
 `custom_provider_<old>_key_<name>` credential-store entry to the new prefix in one locked store update, refusing a
 target id that already exists. Setting `replace_auth: true` replaces or clears the provider's saved named keys;
