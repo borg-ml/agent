@@ -55,6 +55,9 @@ export interface AccountLane {
   readonly custom: boolean;
   readonly providerId?: string;
   readonly accounts: readonly AccountRow[];
+  readonly usageSummary: string;
+  readonly usageDetail: string;
+  readonly usageStale: boolean;
 }
 
 export interface AccountsModel {
@@ -69,23 +72,27 @@ const num = (o: Record<string, unknown>, k: string): number | undefined => (type
 const bool = (o: Record<string, unknown>, k: string): boolean => o[k] === true;
 const arr = (o: Record<string, unknown>, k: string): unknown[] => (Array.isArray(o[k]) ? (o[k] as unknown[]) : []);
 
+function parseWindows(usageRaw: Record<string, unknown> | undefined): UsageWindowRow[] {
+  const windows: UsageWindowRow[] = [];
+  if (!usageRaw) return windows;
+  for (const w of arr(usageRaw, "windows")) {
+    if (!isObj(w)) continue;
+    const label = str(w, "label");
+    if (!label) continue;
+    const used = num(w, "used_percent") ?? 0;
+    const reset = num(w, "resets_at_ms");
+    windows.push({ label, usedPercent: Math.max(0, Math.min(100, used)), ...(reset !== undefined && reset > 0 ? { resetsAtMs: reset } : {}) });
+  }
+  return windows;
+}
+
 function parseAccount(raw: unknown): AccountRow | undefined {
   if (!isObj(raw)) return undefined;
   const name = str(raw, "name");
   if (name.length === 0) return undefined;
   const kind: AccountKind = str(raw, "kind") === "api_key" ? "api_key" : "subscription";
   const usageRaw = isObj(raw.usage) ? raw.usage : undefined;
-  const windows: UsageWindowRow[] = [];
-  if (usageRaw) {
-    for (const w of arr(usageRaw, "windows")) {
-      if (!isObj(w)) continue;
-      const label = str(w, "label");
-      if (!label) continue;
-      const used = num(w, "used_percent") ?? 0;
-      const reset = num(w, "resets_at_ms");
-      windows.push({ label, usedPercent: Math.max(0, Math.min(100, used)), ...(reset !== undefined && reset > 0 ? { resetsAtMs: reset } : {}) });
-    }
-  }
+  const windows = parseWindows(usageRaw);
   const banked: BankedResetRow[] = [];
   if (usageRaw) {
     for (const b of arr(usageRaw, "banked")) {
@@ -154,7 +161,10 @@ function parseCustomLane(raw: unknown): AccountLane | undefined {
     });
   }
   const label = str(raw, "name") || id;
-  return { id: `custom:${id}`, label, billing: "api_key", strategy: "", custom: true, providerId: id, accounts };
+  return {
+    id: `custom:${id}`, label, billing: "api_key", strategy: "", custom: true, providerId: id, accounts,
+    usageSummary: "", usageDetail: "", usageStale: false,
+  };
 }
 
 export function parseAccountsModel(result: unknown): AccountsModel {
@@ -169,6 +179,21 @@ export function parseAccountsModel(result: unknown): AccountsModel {
       const row = parseAccount(a);
       if (row) accounts.push(row);
     }
+    const usageRaw = isObj(raw.usage) ? raw.usage : undefined;
+    const windows = parseWindows(usageRaw);
+    const laneParts = windows.map((w) => `${w.label} ${remainingPercent(w)}% left`);
+    const banked = usageRaw ? (num(usageRaw, "banked_count") ?? 0) : 0;
+    if (banked > 0) laneParts.push(`${banked} banked reset${banked === 1 ? "" : "s"}`);
+    const plan = usageRaw ? str(usageRaw, "plan") : "";
+    const detail = usageRaw ? str(usageRaw, "detail") : "";
+    let usageSummary = laneParts.join(" · ");
+    if (!usageSummary && plan) usageSummary = `${plan} plan`;
+    if (!usageSummary && detail) usageSummary = detail;
+    if (usageRaw && !usageSummary) usageSummary = "No quota reported";
+    const staleErr = (usageRaw ? str(usageRaw, "stale_error") : "") || str(raw, "stale_error");
+    const usageDetail = detail && detail !== usageSummary
+      ? (staleErr ? `${detail} · refresh failed: ${staleErr}` : detail)
+      : (staleErr ? `refresh failed: ${staleErr}` : "");
     lanes.push({
       id,
       label: str(raw, "label") || id,
@@ -176,6 +201,9 @@ export function parseAccountsModel(result: unknown): AccountsModel {
       strategy: str(raw, "strategy"),
       custom: false,
       accounts,
+      usageSummary,
+      usageDetail,
+      usageStale: staleErr.length > 0,
     });
   }
   for (const raw of arr(result, "custom_providers")) {

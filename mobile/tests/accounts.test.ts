@@ -150,6 +150,31 @@ describe("accounts model", () => {
     expect(addKeyCall(gemini, "x", "y")).toBeUndefined();
   });
 
+  test("parses and reports lane-level provider usage such as Gemini", () => {
+    const google = parseAccountsModel({
+      lanes: [
+        {
+          lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [],
+          usage: { windows: [{ label: "Weekly", used_percent: 73 }], plan: "Google AI", detail: "agy quota" },
+          stale_error: "timeout",
+        },
+      ],
+    }).lanes[0]!;
+    expect(google.accounts).toEqual([]);
+    expect(google.usageSummary).toBe("Weekly 27% left");
+    expect(google.usageDetail).toBe("agy quota · refresh failed: timeout");
+    expect(google.usageStale).toBe(true);
+    const planOnly = parseAccountsModel({
+      lanes: [{ lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [], usage: { plan: "Pro" } }],
+    }).lanes[0]!;
+    expect(planOnly.usageSummary).toBe("Pro plan");
+    expect(planOnly.usageDetail).toBe("");
+    expect(planOnly.usageStale).toBe(false);
+    const custom = parseAccountsModel(doc).lanes[2]!;
+    expect(custom.usageSummary).toBe("");
+    expect(custom.usageStale).toBe(false);
+  });
+
   test("blocks saved keys pinched by an environment login but allows selecting the environment login", () => {
     const m = parseAccountsModel(doc);
     const claude = m.lanes[0]!;

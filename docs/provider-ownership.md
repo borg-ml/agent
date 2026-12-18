@@ -171,7 +171,8 @@ their starting login, key and custom endpoint.
   `accounts.custom_key.remove`, previews/confirms usable banked-reset
   redemption through `usage.redeem_reset`, shows each banked reset's
   remaining count, cleared windows, expiry and unavailable reason beneath its
-  login, and starts subscription sign-in through `login.start` /
+  login, shows lane-level provider usage such as Gemini/Gemini CLI quota and
+  stale refresh errors, and starts subscription sign-in through `login.start` /
   `login.poll` / `login.cancel` with status, link, device code, open-link and
   cancel controls, and saves a masked name/key form through `accounts.add_key`
   / `accounts.custom_key.add`. The screen is available in the native Expo
