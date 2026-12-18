@@ -1946,7 +1946,7 @@ impl Accounts {
             if can_strategy { hint.append("    S  Strategy"); }
             if can_reset { hint.append("    U  Redeem"); }
             if can_remove { hint.append("    Del  Remove"); }
-            if can_remove_provider { hint.append("    X  Remove provider"); }
+            if can_remove_provider { hint.append("    X  Remove"); }
             hint.append("    R  Refresh usage    Esc  Close");
         } else if width >= 440 {
             hint = "↑↓ Select   ←→ Provider   Enter Switch".to_string();
@@ -1955,7 +1955,7 @@ impl Accounts {
             if can_strategy { hint.append("   S Strategy"); }
             if can_reset { hint.append("   U Redeem"); }
             if can_remove { hint.append("   Del Remove"); }
-            if can_remove_provider { hint.append("   X Remove provider"); }
+            if can_remove_provider { hint.append("   X Remove"); }
             hint.append("   R Refresh   Esc Close");
         } else {
             hint = "↑↓   ←→   Enter".to_string();
