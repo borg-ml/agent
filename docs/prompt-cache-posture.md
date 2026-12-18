@@ -96,3 +96,20 @@ Codex uses full-history HTTP replay rather than incremental WebSockets.
 
 Never invent an expiry timer or switch to API
 credentials to warm a subscription request.
+
+## Context left in the terminal
+
+Click **context left** or type `/context`. The percentage uses the space left
+before foreground compaction, not the advertised window. Borg subtracts the
+output reserve first, then counts the greater of reported and projected usage.
+Background preparation at 80% used means **20% left**. It does not replace the
+history then. Idle policy and `/compact` can still compact earlier.
+
+Window choices apply to the exact provider/model. On a Codex subscription,
+**Maximum** opts in to the larger catalog window where offered. **Default**
+removes the override. Neither choice changes billing routes. A longer history
+can consume more tokens. If an older cache lacks the maximum, run `/model refresh`,
+close the model list and reopen `/context` with an updated CLI and daemon.
+
+Background timing applies globally. Choosing a percentage doesn't turn on a
+disabled background worker or override provider-managed compaction.

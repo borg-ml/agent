@@ -386,7 +386,8 @@ pub enum PickerKind: u8 {
     Goal = 11,
     GitActions = 12,
     IconStyle = 13,
-    AutoCopy = 14
+    AutoCopy = 14,
+    Context = 15
 }
 
 // `id` is what accepting the row runs or inserts (empty: a reference row that only closes),
@@ -920,6 +921,7 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/copy", "copy the last assistant message", "");
     cmd(&mut v, "/export", "export this session transcript to Markdown or JSON", "");
     cmd(&mut v, "/clear", "clear conversation context", "");
+    cmd(&mut v, "/context", "choose context window and background compaction threshold", "");
     cmd(&mut v, "/compact", "compact the current conversation context", "");
     cmd(&mut v, "/goal", "view or update the durable goal", "");
     cmd(&mut v, "/plan", "view or update the durable plan", "");
@@ -1174,6 +1176,50 @@ pub fn effort_options_for(model: &[u8], current: &[u8]) -> PickerOption[] {
 
 pub fn effort_options(current: &[u8]) -> PickerOption[] {
     effort_options_for("", current)
+}
+
+pub fn context_picker(c: ContextPolicy, window: u64, provider: &[u8], model: &[u8]) -> PickerState {
+    mut title := bytes_of("Context");
+    if c.limit != 0 {
+        title.append(f" · {c.limit} usable tokens".bytes());
+    } else {
+        title.append(" · provider manages compaction");
+    }
+    c.append_checkpoint(&mut title);
+    mut opts := PickerOption[];
+    if (c.ceiling > c.default_window) && (c.default_window != 0) && (provider.len() != 0) && (model.len() != 0) {
+        mut scope := bytes_of("Window · ");
+        scope.append(provider);
+        scope.append(" / ");
+        scope.append(model);
+        mut d := PickerOption::new("default", f"Default · {c.default_window} tokens".bytes(), "");
+        d.category = scope.copy();
+        d.current = window == c.default_window;
+        opts.push(d);
+        mut m := PickerOption::new("maximum", f"Maximum · {c.ceiling} tokens".bytes(), "Longer requests use more tokens");
+        m.category = scope;
+        m.current = window == c.ceiling;
+        opts.push(m);
+    } else if window != 0 {
+        title.append(f" · {window} window".bytes());
+    }
+    mut scope := bytes_of("Background compaction · global");
+    if !c.background_enabled { scope.append(" · off for this session"); }
+    mut choices := u64[65, 75, 80, 85, 90];
+    if !choices.contains(c.background_percent) { choices.push(c.background_percent); }
+    for pct in choices {
+        mut label := dec(pct);
+        label.append("% used");
+        if pct == 80 { label.append(" (default)"); }
+        mut o := PickerOption::new(&dec(pct), &label, "");
+        o.category = scope.copy();
+        o.current = pct == c.background_percent;
+        if c.background_enabled && (c.limit != 0) {
+            o.detail = f"Prepare checkpoint at {c.limit * pct / 100} tokens".bytes().copy();
+        }
+        opts.push(o);
+    }
+    PickerState::new(.Context, &title, opts)
 }
 
 pub fn access_options(current: &[u8]) -> PickerOption[] {
@@ -2140,6 +2186,41 @@ pub enum HintContext: u8 {
     Selecting = 5
 }
 
+pub enum CheckpointState: u8 {
+    Idle = 0,
+    Preparing = 1,
+    Ready = 2
+}
+
+@copy pub struct ContextPolicy {
+    pub projected: u64,
+    pub limit: u64,
+    pub default_window: u64,
+    pub ceiling: u64,
+    pub reserve: u64,
+    pub background_percent: u64,
+    pub background_enabled: bool,
+    pub checkpoint: CheckpointState
+}
+
+impl ContextPolicy {
+    pub fn empty() -> ContextPolicy {
+        ContextPolicy { projected: 0, limit: 0, default_window: 0, ceiling: 0, reserve: 0, background_percent: 0, background_enabled: false, checkpoint: .Idle }
+    }
+
+    pub fn budget(&self, window: u64) -> u64 {
+        if self.limit == 0 { window } else { self.limit }
+    }
+
+    fn append_checkpoint(&self, out: &mut u8[]) {
+        if self.checkpoint == .Preparing {
+            out.append(" · checkpoint preparing");
+        } else if self.checkpoint == .Ready {
+            out.append(" · checkpoint ready");
+        }
+    }
+}
+
 pub struct StatusInput {
     pub state: RunState,
     pub offline: bool,
@@ -2161,6 +2242,7 @@ pub struct StatusInput {
     pub plan_total: u64,
     pub ctx_used: u64,
     pub ctx_max: u64,
+    pub context: ContextPolicy,
     pub ctx_cached: u64,
     pub billing_label: u8[],
     pub shells_count: u64,
@@ -2212,6 +2294,7 @@ impl StatusInput {
             plan_total: 0,
             ctx_used: 0,
             ctx_max: 0,
+            context: ContextPolicy::empty(),
             ctx_cached: 0,
             billing_label: u8[],
             shells_count: 0,
@@ -2246,10 +2329,11 @@ impl StatusInput {
     }
 
     pub fn ctx_left_percent(&self) -> u64 {
-        if self.ctx_max == 0 {
+        budget := self.context.budget(self.ctx_max);
+        if budget == 0 {
             return 100;
         }
-        sub(self.ctx_max, self.ctx_used.min(self.ctx_max)) * 100 / self.ctx_max
+        sub(budget, self.ctx_used) * 100 / budget
     }
 }
 
@@ -2393,21 +2477,12 @@ fn fmt_tokens(n: u64) -> u8[] {
     out
 }
 
-// OG `context_status`: `N% context left`, or `compaction imminent (N% left)` at 20% or less.
 fn context_label(input: &StatusInput) -> u8[] {
-    if input.ctx_max == 0 {
+    if input.context.budget(input.ctx_max) == 0 {
         return u8[];
     }
-    left := input.ctx_left_percent();
-    mut out := u8[];
-    if left <= 20 {
-        out.append("compaction imminent (");
-        out.append(&dec(left));
-        out.append("% left)");
-    } else {
-        out.append(&dec(left));
-        out.append("% context left");
-    }
+    mut out := dec(input.ctx_left_percent());
+    out.append("% context left");
     out
 }
 
@@ -2487,6 +2562,7 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
             t.append(" plan items done (/plan)");
         },
         .Context => {
+            c := input.context;
             t.append(&fmt_tokens(input.ctx_used));
             t.append(" used of ");
             t.append(&fmt_tokens(input.ctx_max));
@@ -2496,8 +2572,20 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
                 t.append(&fmt_tokens(input.ctx_cached));
                 t.append(" cached");
             }
-            t.append(" · ");
-            t.append(&context_label(input));
+            if c.limit != 0 {
+                t.append(f" · compaction at {c.limit} tokens ({c.reserve} reserved)".bytes());
+            } else if c.background_percent != 0 {
+                t.append(" · provider manages compaction");
+            }
+            if c.background_enabled {
+                t.append(" · background checkpoint at ");
+                t.append(&dec(c.background_percent));
+                t.append("% used");
+            } else if (c.background_percent != 0) && (c.limit != 0) {
+                t.append(" · background compaction off");
+            }
+            c.append_checkpoint(&mut t);
+            t.append(" · click to configure (/context)");
         },
         .Billing => { t.append("Billing: "); t.append(&input.billing_label); t.append(" · click to switch (/login)"); },
         .Shells => { t.append(&dec(input.shells_count)); t.append(" background shell(s) · click to inspect"); },
@@ -2782,11 +2870,9 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
     ctx := context_label(input);
     if ctx.len() > 0 {
         mut c := tui_term::GRAY;
-        if input.ctx_left_percent() <= 20 {
-            c = tui_term::YELLOW;
-        }
         mut prio: u64 = 200;
-        if input.ctx_left_percent() <= 20 {
+        if (input.context.checkpoint != .Idle) || (input.ctx_used >= input.context.budget(input.ctx_max)) {
+            c = tui_term::YELLOW;
             prio = 800;
         }
         segs.push(value_seg(input, .Context, &ctx, c, prio));

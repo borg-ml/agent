@@ -139,6 +139,7 @@ pub struct Header {
     pub model: u8[],
     pub context_used: u64,
     pub context_max: u64,
+    pub context: tui_chrome::ContextPolicy,
     pub sync: SyncBadge,
     pub rtt_ms: u64,
     pub outbox: u64
@@ -656,7 +657,7 @@ pub struct Model {
 impl Model {
     pub fn new() -> Model {
         Model {
-            header: Header { workspace: u8[], title: u8[], provider: u8[], model: u8[], context_used: 0, context_max: 0, sync: .Offline, rtt_ms: 0, outbox: 0 },
+            header: Header { workspace: u8[], title: u8[], provider: u8[], model: u8[], context_used: 0, context_max: 0, context: tui_chrome::ContextPolicy::empty(), sync: .Offline, rtt_ms: 0, outbox: 0 },
             items: Item[],
             team: TeamRow[],
             approval: None,
@@ -2963,8 +2964,9 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
             break;
         }
     }
-    i.ctx_used = m.header.context_used;
+    i.ctx_used = m.header.context_used.max(m.header.context.projected);
     i.ctx_max = m.header.context_max;
+    i.context = m.header.context;
     i.billing_label = billing_for_active(m, &i.model);
     i.watches_count = m.watches_count;
     i.shells_count = m.shells_count;

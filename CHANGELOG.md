@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Click **context left** or use `/context` to choose the model window and background checkpoint timing. The footer now measures space left before compaction, excluding the output reserve.
+
 - Report the actual compaction budget and checkpoint state in session settings. A larger Codex window requires an explicit per-model choice and an advertised subscription maximum.
 
 - Preserve Codex’s optional `max_context_window` separately from its default in the model catalog and disk cache.

@@ -207,10 +207,21 @@ fn slash(st: &mut Stats) {
     check(st, "bare slash lists everything", tui_chrome::slash_autocomplete_options("/").len() == tui_chrome::slash_commands().len());
     mut p := tui_chrome::PickerState::new(.SlashComplete, "", tui_chrome::slash_autocomplete_options("/"));
     p.set_filter("/co");
-    check(st, "slash picker filters by prefix", (p.filtered.len() == 3) && (p.selected_id() == "/copy") && (p.options[p.filtered[2]].id == "/connect"));
+    mut co := p.selected_id() == "/copy";
+    for command in ["/connect", "/context", "/compact"] {
+        mut found := false;
+        for i in p.filtered.len() {
+            id := &p.options[p.filtered[i]].id;
+            co = co && id.starts_with("/co");
+            if id == command.bytes() { found = true; }
+        }
+        co = co && found;
+    }
+    check(st, "slash picker filters by prefix", co);
     mut g := tui_term::CellGrid::new(80, 24);
     hits := tui_chrome::draw_picker(&mut g, &mut p, 20, 80, 10, false);
-    check(st, "slash popup sits directly above the composer", (hits.len() == 3) && (hits[2].y == 19) && (hits[0].y == 17) && (hits[0].w == 80));
+    n := hits.len();
+    check(st, "slash popup sits directly above the composer", (n == p.filtered.len()) && (n > 0) && (hits[n - 1].y == 19) && (hits[0].y.u64() + n == 20) && (hits[0].w == 80));
     check(st, "slash popup uses the panel background", g.get(70, 19).bg == tui_term::COMMAND_PANEL_BG);
 }
 

@@ -1977,6 +1977,14 @@ fn copy_byte_vecs(src: &u8[][]) -> u8[][] {
     out
 }
 
+struct ContextTarget {
+    session_id: u8[],
+    provider: u8[],
+    model: u8[],
+    default_window: u64,
+    ceiling: u64
+}
+
 struct SavedThread {
     pub session_id: u8[],
     pub items: tui_widgets::Item[],
@@ -1997,6 +2005,7 @@ struct SavedThread {
     pub provider: u8[],
     pub context_used: u64,
     pub context_max: u64,
+    pub context: tui_chrome::ContextPolicy,
     pub watches_count: u64,
     pub shells_count: u64,
     pub title: u8[],
@@ -2279,6 +2288,7 @@ pub struct AppController {
     anim_next_ms: u64,
     // What the open model picker chooses (PICK_*).
     picker_for: u8,
+    context_target: ContextTarget?,
     // Avoid spamming `models.refresh` before a reply returns.
     catalog_refresh_sent: bool,
     local_catalog_path: u8[],
@@ -2427,6 +2437,7 @@ impl AppController {
             reset_pending: None,
             anim_next_ms: 0,
             picker_for: PICK_SESSION,
+            context_target: None,
             catalog_refresh_sent: false,
             local_catalog_path: u8[],
             pending_default_model: u8[],
@@ -3080,6 +3091,7 @@ impl AppController {
         self.model.overflows = false;
         self.model.header.context_used = 0;
         self.model.header.context_max = 0;
+        self.model.header.context = tui_chrome::ContextPolicy::empty();
         self.model.watches_count = 0;
         self.model.shells_count = 0;
         self.model.watch_rows.clear();
@@ -3144,6 +3156,7 @@ impl AppController {
             provider: self.model.header.provider.copy(),
             context_used: self.model.header.context_used,
             context_max: self.model.header.context_max,
+            context: self.model.header.context,
             watches_count: self.model.watches_count,
             shells_count: self.model.shells_count,
             title: self.model.header.title.copy(),
@@ -3206,6 +3219,7 @@ impl AppController {
         }
         self.model.header.context_used = snap.context_used;
         self.model.header.context_max = snap.context_max;
+        self.model.header.context = snap.context;
         self.model.watches_count = snap.watches_count;
         self.model.shells_count = snap.shells_count;
         self.model.header.title = snap.title;
@@ -4273,6 +4287,8 @@ impl AppController {
             }
         } else if (cmd == "/effort") || (cmd == "/thinking") {
             self.effort_command(&arg);
+        } else if cmd == "/context" {
+            self.open_context_picker();
         } else if cmd == "/access" {
             self.open_access_picker();
         } else if cmd == "/fast" {
@@ -5198,6 +5214,43 @@ impl AppController {
         self.show_picker(tui_chrome::PickerState::new(.Effort, "Reasoning effort", opts));
     }
 
+    fn open_context_picker(&mut self) {
+        h := &self.model.header;
+        c := h.context;
+        if c.background_percent == 0 {
+            self.notice("Context settings are not available yet", false);
+            return;
+        }
+        picker := tui_chrome::context_picker(c, h.context_max, &h.provider, &h.model);
+        self.context_target = Some(ContextTarget {
+            session_id: self.session_id.copy(), provider: h.provider.copy(), model: h.model.copy(),
+            default_window: c.default_window, ceiling: c.ceiling
+        });
+        self.show_picker(picker);
+    }
+
+    fn apply_context_choice(&mut self, id: &[u8]) {
+        h := &self.model.header;
+        c := h.context;
+        current := match &self.context_target {
+            Some(t) => (t.session_id == self.session_id) && (t.provider == h.provider) && (t.model == h.model)
+                && (t.default_window == c.default_window) && (t.ceiling == c.ceiling),
+            None => false
+        };
+        if !current {
+            self.notice("Context settings changed. Reopen /context to choose again.", true);
+            return;
+        }
+        if (id == "default") || (id == "maximum") {
+            value := if id == "default" { "0".bytes().copy() } else { f"{c.ceiling}".bytes().copy() };
+            mut params := json::Member[jm("key", js("context_window_tokens")), jm("value", js(&value)), jm("provider", js(&h.provider)), jm("model", js(&h.model))];
+            if self.session_id.len() == 16 { params.push(jm("session_id", js(&format_uuid(&self.session_id)))); }
+            self.rpc("settings.set", params);
+        } else {
+            self.set_config("background_threshold_percent", id);
+        }
+    }
+
     fn open_access_picker(&mut self) {
         opts := tui_chrome::access_options(tui_widgets::access_label(self.model.settings.values.access).bytes());
         self.show_picker(tui_chrome::PickerState::new(.Access, "Access", opts));
@@ -5443,6 +5496,8 @@ impl AppController {
             self.model.settings.values.effort = id.copy();
             self.sync_local_team_config();
             self.settings_action(.SetEffort(id));
+        } else if kind == .Context {
+            self.apply_context_choice(&id);
         } else if kind == .Access {
             access := if id == "full access" { tui_settings::Access::FullAccess } else if id == "auto approvals" { tui_settings::Access::Auto } else { tui_settings::Access::Manual };
             self.model.settings.values.access = if id == "full access" { 0 } else if id == "auto approvals" { 1 } else { 2 };
@@ -6910,6 +6965,10 @@ impl AppController {
         } else if method.starts_with("models.") {
             self.catalog_refresh_sent = false;
             self.apply_catalog_entries(result);
+            if (method == "models.refresh") && (self.session_id.len() == 16) {
+                params := self.compact_session_params();
+                self.call_rpc("settings.get", &params);
+            }
         } else if method.starts_with("dictation.") {
             self.dictation_reply(method, result);
         } else if (method == "mcp.status") || (method == "mcp.reload") || (method == "mcp.auth.logout") || (method == "lsp.status") || (method == "remote.status") {
@@ -7258,7 +7317,20 @@ impl AppController {
             None => {}
         }
         match opt_u64(v, "context_max") {
-            Some(mx) => { self.model.header.context_max = mx; },
+            Some(mx) => {
+                self.model.header.context_max = mx;
+                checkpoint := text_of(v, "checkpoint");
+                self.model.header.context = tui_chrome::ContextPolicy {
+                    projected: opt_u64(v, "context_budget_used") ?? 0,
+                    limit: opt_u64(v, "context_limit") ?? 0,
+                    default_window: opt_u64(v, "context_default") ?? 0,
+                    ceiling: opt_u64(v, "context_ceiling") ?? 0,
+                    reserve: opt_u64(v, "context_reserve") ?? 0,
+                    background_percent: opt_u64(v, "background_percent") ?? 0,
+                    background_enabled: opt_bool(v, "background_enabled") ?? false,
+                    checkpoint: if checkpoint == "preparing" { tui_chrome::CheckpointState::Preparing } else if checkpoint == "ready" { tui_chrome::CheckpointState::Ready } else { tui_chrome::CheckpointState::Idle }
+                };
+            },
             None => {}
         }
         match opt_u64(v, "watches_count") {
@@ -9118,6 +9190,7 @@ impl AppController {
         match kind {
             .Model => { self.open_model_picker(PICK_SESSION); },
             .Effort => { self.open_effort_picker(); },
+            .Context => { self.open_context_picker(); },
             .Fast => { self.toggle_fast(); },
             .Access => { self.open_access_picker(); },
             .Agents => {
@@ -9214,10 +9287,6 @@ impl AppController {
                     input := tui_widgets::status_input(&self.model, &self.state);
                     self.notice(&tui_chrome::pill_tooltip(.Status, &input), false);
                 }
-            },
-            _ => {
-                input := tui_widgets::status_input(&self.model, &self.state);
-                self.notice(&tui_chrome::pill_tooltip(kind, &input), false);
             }
         }
     }
