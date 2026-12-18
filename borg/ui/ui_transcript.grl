@@ -45,7 +45,7 @@ impl Message {
     }
 
     pub fn last_part(&self) -> u64 {
-        if self.detail.len() > 0 && !self.expanded { 0 } else { self.cuts.len() }
+        if (self.language != "notice") && (self.detail.len() > 0) && !self.expanded { 0 } else { self.cuts.len() }
     }
 
     // Reader offsets reserve zero for a heading, then count bytes from one.

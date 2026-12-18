@@ -24,6 +24,7 @@ Git comparison.
 - Native desktop and mobile provider usage cards now show the configured `BORG_ANTIGRAVITY_ACCOUNT_EMAIL` label for Google/Gemini as “configured email”, matching `/usage` without presenting it as a verified Google identity.
 - Desktop provider-usage cards for zero-login providers now expose their summary, configured email and refresh error to screen readers as a Provider usage status label.
 - Desktop and mobile transcripts now render non-goal system notices instead of dropping (desktop) or exposing raw payloads/codes (mobile): plan notices become checklists with status markers, team/task/peer notices show their sender and body, and compaction, fallback, retry, usage-limit, undo and failure notices get readable labels and level colors.
+- Long desktop system notices now keep every wrapped fragment instead of stopping at the first chunk while detail headings remain collapsed only for collapsible tool cards.
 - `borg accounts refresh` now keeps advancing daemon quota comparison batches until every login settles instead of stopping after the first four accounts.
 - The desktop add-key dialog no longer sticks in “Saving key…” when another login change is already in flight; it returns to editing with an explanation so the user can retry or cancel.
 - Native desktop and mobile account panels no longer offer to remove an OAuth provider’s only remaining subscription login, which the daemon refuses; desktop explains the refusal, while key-backed logins remain removable even when last, and mobile hides ineligible removal buttons.

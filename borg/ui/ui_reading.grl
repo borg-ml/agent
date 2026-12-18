@@ -284,7 +284,7 @@ impl Reader {
         mut at := if self.follow { t.len() - 1 } else { t.locate(self.block).min(t.len() - 1) };
         mut batch := Row[];
         msg := t.view(at);
-        mut part := if msg.detail.len() > 0 && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
+        mut part := if (msg.language != "notice") && (msg.detail.len() > 0) && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
         append(&mut batch, w, msg, part, width);
         mut last := at;
         mut tail := part;
