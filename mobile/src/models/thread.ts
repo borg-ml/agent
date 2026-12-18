@@ -31,6 +31,7 @@ import {
   type Tone,
 } from "./labels.ts";
 
+export type CellRuntime = "python" | "javascript" | "typescript";
 export type DiffLine = { readonly kind: "add" | "del" | "ctx" | "meta"; readonly text: string };
 export type SubagentRow = { readonly agentId: string; readonly name: string; readonly depth: number; readonly stateLabel: string; readonly summary?: string; readonly model?: string };
 
@@ -72,7 +73,13 @@ export type BlockDisplay = Base &
     | { readonly type: "dictation"; readonly stateLabel: string; readonly elapsed: string; readonly partialText?: string; readonly live: boolean }
     | { readonly type: "health"; readonly stateLabel: string; readonly tone: Tone; readonly rtt: string; readonly viaRelay: boolean; readonly detail?: string }
     | { readonly type: "extension"; readonly extensionId: string; readonly widgetType: string; readonly version: number; readonly contentType: string; readonly size: string; readonly textPreview?: string }
-    | { readonly type: "artifact"; readonly label: string; readonly text: string }
+    | {
+        readonly type: "artifact";
+        readonly label: string;
+        readonly text: string;
+        readonly cellKind?: "source" | "output" | "html";
+        readonly runtime?: CellRuntime;
+      }
     | { readonly type: "goal"; readonly statusLabel: string; readonly tone: Tone; readonly objective: string }
     | { readonly type: "notice"; readonly levelLabel: string; readonly title?: string; readonly tone: Tone; readonly text: string; readonly code?: string }
     | { readonly type: "unknown"; readonly label: string }
@@ -296,11 +303,11 @@ export function blockDisplay(e: BlockEntry): BlockDisplay {
         return { ...base, type: "goal", statusLabel, tone, objective };
       }
       switch (b.code) {
-        case "cell.v1.python": return { ...base, type: "artifact", label: "Python", text: b.text };
-        case "cell.v1.javascript": return { ...base, type: "artifact", label: "JavaScript", text: b.text };
-        case "cell.v1.typescript": return { ...base, type: "artifact", label: "TypeScript", text: b.text };
-        case "html.v1": return { ...base, type: "artifact", label: "HTML source", text: b.text };
-        case "cell.result.v1": return { ...base, type: "artifact", label: "Cell output", text: b.text };
+        case "cell.v1.python": return { ...base, type: "artifact", label: "Python", text: b.text, cellKind: "source", runtime: "python" };
+        case "cell.v1.javascript": return { ...base, type: "artifact", label: "JavaScript", text: b.text, cellKind: "source", runtime: "javascript" };
+        case "cell.v1.typescript": return { ...base, type: "artifact", label: "TypeScript", text: b.text, cellKind: "source", runtime: "typescript" };
+        case "html.v1": return { ...base, type: "artifact", label: "HTML source", text: b.text, cellKind: "html" };
+        case "cell.result.v1": return { ...base, type: "artifact", label: "Cell output", text: b.text, cellKind: "output" };
       }
       {
         const formatted = formatNotice(b.code ?? "", b.text);

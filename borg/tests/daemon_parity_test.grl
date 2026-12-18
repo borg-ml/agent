@@ -778,6 +778,42 @@ fn ack_of(lane: u64, payload: &[u8], cmd: &[u8]) -> u16? {
     Some(m.status().u16())
 }
 
+fn user_cell_ack_fields(lane: u64, payload: &[u8], cmd: &[u8]) -> (u16, string)? {
+    a := borg_proto::CommandAck::decode(lane, payload) ?? return None;
+    if a.client_cmd_id() != cmd { return None; }
+    Some((a.status().u16(), a.message_bytes().text()))
+}
+
+// One `borg.user_cell` call: its CommandAck status and message (no blob on refusal).
+fn user_cell_ack(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, action: &str, payload: &str, sid: &[u8]) -> (u16, string) {
+    cmd := rt_daemon::new_uuid();
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::InvokeExtensionBuilder::init_root(&mut b).expect("init_root succeeds");
+    m.set_client_cmd_id(&mut b, &cmd).expect("cmd");
+    m.set_extension_id(&mut b, b"borg.user_cell").expect("ext");
+    m.set_action(&mut b, action.bytes()).expect("action");
+    m.set_payload(&mut b, payload.bytes()).expect("payload");
+    m.set_session_id(&mut b, sid).expect("sid");
+    b.finish(borg_proto::Kind::InvokeExtension.u8().u64()).expect("finish");
+    ctl.c.tunnel().send(1, borg_proto::Kind::InvokeExtension.u8().u64(), 0, b.bytes().copy()) ?? ();
+    deadline := now() + 5000;
+    while now() < deadline {
+        ctl.c.step();
+        d.step(5);
+        while let Some(f) = ctl.c.tunnel().recv() {
+            kind := f.kind.u64();
+            lane := f.lane.u64();
+            payload := f.payload.copy();
+            if kind == borg_proto::Kind::CommandAck.u8().u64() {
+                if let Some(fields) = user_cell_ack_fields(lane, &payload, &cmd) {
+                    return fields;
+                }
+            }
+        }
+    }
+    (0, "".to_string())
+}
+
 // One `borg.control` call: the answer reassembled from BlobChunkEvt frames, and its CommandAck.
 fn control(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, t: &mut Tally, action: &str, payload: &str, sid: &[u8]) -> json::Value {
     cmd := rt_daemon::new_uuid();
@@ -1142,6 +1178,14 @@ fn test_control(t: &mut Tally, mock: &str) {
 
     rs := control_ok(&mut ctl, &mut d, t, "remote.status", "", &none);
     check(t, (text_at(&rs, b"host_id") == net_tunnel::hex(&d.keys.host_id).text()) && (rt_daemon::jget_u64(&rs, b"direct_port", 0) == d.direct_port()), "remote.status: host and listener");
+    (deny_st, deny_msg) := user_cell_ack(&mut ctl, &mut d, "review.python", "print(1)", &raw);
+    check(t, (deny_st == borg_proto::ACK_STATUS_REJECTED) && contains(deny_msg.bytes(), b"Remote live cells are disabled"), f"user_cell: paired remote client refused by default ({deny_st}, {deny_msg})");
+    rc_on := control_ok(&mut ctl, &mut d, t, "remote.configure", "{\"allow_remote_cells\":true,\"persist\":true}", &none);
+    check(t, rt_daemon::jget_bool(&rc_on, b"allow_remote_cells") && contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"allow_remote_cells = true"), "user_cell: allow_remote_cells opt-in appears in status and agent.toml");
+    (focus_st, focus_msg) := user_cell_ack(&mut ctl, &mut d, "review.python", "print(1)", &raw);
+    check(t, (focus_st == borg_proto::ACK_STATUS_REJECTED) && contains(focus_msg.bytes(), b"focused session"), f"user_cell: opted-in remote still requires focused subscribed session ({focus_msg})");
+    rc_off := control_ok(&mut ctl, &mut d, t, "remote.configure", "{\"allow_remote_cells\":false,\"persist\":false}", &none);
+    check(t, !rt_daemon::jget_bool(&rc_off, b"allow_remote_cells"), "user_cell: allow_remote_cells can be disabled live");
     lsp := control_ok(&mut ctl, &mut d, t, "lsp.status", "", &none);
     check(t, sub(&lsp, b"supported").len() == 17, "lsp.status: supported servers");
     unknown := control(&mut ctl, &mut d, t, "no.such", "", &none);

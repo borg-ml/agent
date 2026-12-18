@@ -469,6 +469,7 @@ pub struct DaemonConfig {
     pub push_url: string,
     // Whether paired peer hosts may execute commands directly via `borg remote exec` / `borg.exec(host=...)`.
     pub allow_peer_exec: bool,
+    pub allow_remote_cells: bool,
     pub no_local_provision: bool,
     pub provider: string,
     pub model: string,
@@ -629,6 +630,7 @@ pub fn default_config() -> DaemonConfig {
         acp_cmd: "".to_string(),
         push_url: "".to_string(),
         allow_peer_exec: true,
+        allow_remote_cells: false,
         no_local_provision: false,
         // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-5 / gpt-6.2-sol / gemini-4-neon).
         provider: "".to_string(),
@@ -3098,6 +3100,9 @@ impl Daemon {
         }
         if !fc.remote.allow_peer_exec {
             cfg.allow_peer_exec = false;
+        }
+        if fc.remote.allow_remote_cells {
+            cfg.allow_remote_cells = true;
         }
         login := prov_login::LoginManager::new(env_of(&cfg), cfg.provider_base.bytes());
         data := cfg.data_dir.bytes().copy();
@@ -20327,6 +20332,7 @@ impl Daemon {
             jm("keep_awake", jstr(Daemon::keep_awake_label(self.settings.prefs.keep_awake).bytes())),
             jm("keep_awake_active", jbool(self.keep_awake_active())),
             jm("allow_peer_exec", jbool(self.cfg.allow_peer_exec)),
+            jm("allow_remote_cells", jbool(self.cfg.allow_remote_cells)),
             jm("peers", peers)
         ])
     }
@@ -20350,6 +20356,7 @@ impl Daemon {
         has_ca := params.get("relay_ca").is_some();
         has_push := params.get("push_url").is_some();
         has_allow_exec := params.get("allow_peer_exec").is_some();
+        has_remote_cells := params.get("allow_remote_cells").is_some();
         persist := match params.get("persist") {
             Some(v) => v.as_bool() ?? true,
             None => true
@@ -20417,6 +20424,9 @@ impl Daemon {
         if has_allow_exec {
             self.cfg.allow_peer_exec = jget_bool(params, b"allow_peer_exec");
         }
+        if has_remote_cells {
+            self.cfg.allow_remote_cells = jget_bool(params, b"allow_remote_cells");
+        }
         if disable || has_relay || has_ca {
             if want_relay.len() == 0 {
                 self.close_relay_full();
@@ -20450,6 +20460,9 @@ impl Daemon {
             }
             if !self.cfg.allow_peer_exec {
                 entries.push(borg_config::TomlEntry { key: "allow_peer_exec".to_string(), value: borg_config::Toml::Bool(false) });
+            }
+            if self.cfg.allow_remote_cells {
+                entries.push(borg_config::TomlEntry { key: "allow_remote_cells".to_string(), value: borg_config::Toml::Bool(true) });
             }
             if entries.len() == 0 {
                 self.edit_user_config(&string["remote".to_string()], None)?;
@@ -20903,7 +20916,10 @@ impl Daemon {
     // Local IPC gives same-user authority, not a sandbox. Review grants a short-lived,
     // one-shot capability on this connection. Outbox replay cannot start another job.
     fn user_cell(&mut self, i: u64, cmd: &[u8], sid: &[u8], action: &[u8], data: &[u8]) -> string {
-        if self.conns[i].wire != Wire::Local || !self.conns[i].welcomed || sid.len() != 16 ||
+        if (self.conns[i].wire != Wire::Local) && !self.cfg.allow_remote_cells {
+            return "Remote live cells are disabled on this host; run `borg up --remote-cells` on the host to allow paired clients.".to_string();
+        }
+        if !self.conns[i].welcomed || sid.len() != 16 ||
             self.conns[i].focus != sid || !self.conns[i].subscribed(sid) {
             return "Cells need a focused session on the local daemon".to_string();
         }

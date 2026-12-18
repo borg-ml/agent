@@ -165,6 +165,9 @@ their starting login, key and custom endpoint.
   existing logins keep working until the new approval succeeds. `K` opens a masked key dialog that saves through
   `accounts.add_key` / `accounts.custom_key.add` and defaults a blank name to
   the next `Profile N`. Left/Right still switches providers with no logins.
+  Published cells can be edited with F5, reviewed with Ctrl+Enter, run once by
+  a second F5, and stopped with Ctrl+Shift+.; paired remote clients require the
+  host opt-in `borg up --remote-cells` (default off).
 - **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
   same `accounts.list` / `usage.fetch` daemon state, switches through
   `accounts.switch` / `accounts.custom_key.switch`, offers the same
@@ -175,13 +178,17 @@ their starting login, key and custom endpoint.
   redemption through `usage.redeem_reset`, shows each banked reset's
   remaining count, cleared windows, expiry and unavailable reason beneath its
   login, shows lane-level provider usage such as Gemini/Gemini CLI quota and
-  stale refresh errors, and starts subscription sign-in through `login.start` /
+  stale refresh errors, starts subscription sign-in through `login.start` /
   `login.poll` / `login.cancel` / `login.code` with status, link, device code,
   accepted-code entry, open-link and cancel controls, and saves a masked
   name/key form through `accounts.add_key` / `accounts.custom_key.add`. A
   background usage refresh never blocks account actions; an action retires
-  the refresh loop and the next view reads the updated daemon state. The screen
-  is available in the native Expo development build, not Expo Go or a browser
+  the refresh loop and the next view reads the updated daemon state. Published
+  Python/JavaScript/TypeScript cell source and outputs render in the mobile
+  transcript with show-all controls; editing, explicit review, run, rerun and
+  stop use the same one-shot `borg.user_cell` host authority as desktop when
+  the host opts in with `borg up --remote-cells` (default off). The screen is
+  available in the native Expo development build, not Expo Go or a browser
   fallback.
 - **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI
   `/login`, CLI/remote clients and native UIs share one credential store and

@@ -758,6 +758,9 @@ fn print_remote_status(r: &json::Value) {
     if r.get("allow_peer_exec").is_some() && !field_bool(r, "allow_peer_exec") {
         println("  peer exec       disabled (enable with `borg up --exec`)");
     }
+    if r.get("allow_remote_cells").is_some() && field_bool(r, "allow_remote_cells") {
+        println("  remote cells    enabled for paired clients");
+    }
     println(f"  paired devices  {devices}");
     println(f"  peers           {peers}");
     if let Some(p_arr) = r.get("peers") {
@@ -883,6 +886,7 @@ Options:
   --keep-awake <mode>    sleep prevention while running or remote is up: lid (default), on, off
   --no-keep-awake        do not change the keep_awake setting
   --exec / --no-exec     allow (default) or disable remote shell execution from paired peers
+  --remote-cells / --no-remote-cells  allow or disable live code cells from paired remote clients (default: off)
   --no-service           do not install/configure the OS background service
   --no-pair              skip creating a pairing URI / QR code
   --ttl <secs>           pairing window lifetime in seconds (default: 600)
@@ -902,6 +906,8 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     mut set_keep_awake := true;
     mut set_allow_exec := false;
     mut allow_exec_val := true;
+    mut set_remote_cells := false;
+    mut remote_cells_val := false;
     mut ttl: u64 = 0;
     mut json_out := false;
     mut i: u64 = 0;
@@ -922,6 +928,8 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         if a == "--no-keep-awake" { set_keep_awake = false; continue; }
         if a == "--exec" { set_allow_exec = true; allow_exec_val = true; continue; }
         if a == "--no-exec" { set_allow_exec = true; allow_exec_val = false; continue; }
+        if a == "--remote-cells" { set_remote_cells = true; remote_cells_val = true; continue; }
+        if a == "--no-remote-cells" { set_remote_cells = true; remote_cells_val = false; continue; }
         if a == "--yes" { continue; }
         if (a == "--listen") || (a == "--relay") || (a == "--ca") || (a == "--ttl") || (a == "--keep-awake") {
             if i >= rest.len() {
@@ -978,6 +986,9 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     }
     if set_allow_exec {
         params.push(jm("allow_peer_exec", json::Value::Bool(allow_exec_val)));
+    }
+    if set_remote_cells {
+        params.push(jm("allow_remote_cells", json::Value::Bool(remote_cells_val)));
     }
     let Some(mut status_reply) = call_borgd("borg up", b"remote.configure", json::Value::Object(params)) else {
         return 1;

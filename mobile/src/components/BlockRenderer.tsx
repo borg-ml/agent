@@ -11,6 +11,8 @@ import { Badge, Button, Card } from "./ui.tsx";
 export interface BlockActions {
   onCheckpoint(checkpointId: string, action: "undo" | "redo"): void;
   onOpenApproval(approvalId: string): void;
+  onEditCell?: (block: Extract<BlockDisplay, { type: "artifact" }>) => void;
+  onStopCell?: (blockKey: string) => void;
 }
 
 function Collapsible({ title, body, initiallyOpen, p }: { readonly title: string; readonly body: string; readonly initiallyOpen: boolean; readonly p: Palette }) {
@@ -251,7 +253,8 @@ function BlockRendererImpl({ block: b, actions, nowMs }: { readonly block: Block
           {b.textPreview !== undefined ? <Code p={p} text={b.textPreview} /> : <Text style={[s.small, { color: p.textDim }]}>{b.contentType}</Text>}
         </Card>
       );
-    case "artifact":
+    case "artifact": {
+      const running = b.cellKind === "output" && b.text.startsWith("Running \u00b7 ");
       return (
         <Card>
           <View style={s.row}>
@@ -259,8 +262,19 @@ function BlockRendererImpl({ block: b, actions, nowMs }: { readonly block: Block
             {b.streaming ? <Text style={[s.meta, { color: p.accent }]}>Live</Text> : null}
           </View>
           <Text selectable style={[s.code, { backgroundColor: p.codeBg, color: p.text }]}>{b.text}</Text>
+          {b.cellKind === "source" && b.runtime && actions.onEditCell ? (
+            <View style={s.actions}>
+              <Button compact tone="plain" label="Edit & run" onPress={() => actions.onEditCell?.(b)} />
+            </View>
+          ) : null}
+          {running && actions.onStopCell ? (
+            <View style={s.actions}>
+              <Button compact tone="plain" label="Stop cell" onPress={() => actions.onStopCell?.(b.key)} />
+            </View>
+          ) : null}
         </Card>
       );
+    }
     case "goal":
       return <GoalCard objective={b.objective} statusLabel={b.statusLabel} tone={b.tone} p={p} />;
     case "notice":
@@ -283,6 +297,7 @@ const s = StyleSheet.create({
   meta: { fontSize: 12, lineHeight: 16 },
   title: { fontSize: 15, fontWeight: "600" },
   row: { flexDirection: "row", alignItems: "center", gap: space.sm, justifyContent: "space-between" },
+  actions: { flexDirection: "row", flexWrap: "wrap", gap: space.sm },
   codeWrap: { gap: 2 },
   code: { fontFamily: mono, fontSize: 12, lineHeight: 17, padding: space.sm, borderRadius: radius.sm },
   diff: { borderRadius: radius.sm, paddingVertical: space.xs },

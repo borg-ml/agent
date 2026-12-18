@@ -204,6 +204,10 @@ discards the cell draft. Ctrl+Shift+. stops a cell, not a model turn.
 **Only run code you trust:** it runs locally with your privileges, without a
 sandbox. Source and output are shared in the session. Use DejaVu Sans Mono
 or Noto Sans Mono for code; the application falls back to its main face.
+Paired remote clients need an explicit host opt-in (`borg up --remote-cells`,
+default off) before `borg.user_cell` accepts review/run/stop; the local client
+always works, and every run still needs a focused, subscribed session and an
+explicit review.
 
 Click a published HTML heading to open the document locally in the
 [optional isolated viewer](../../docs/image-delivery.md). It never opens

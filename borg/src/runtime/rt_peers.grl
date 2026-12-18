@@ -123,7 +123,8 @@ pub struct RemoteConfig {
     pub relay_ca: string,
     pub listen: string,
     pub push_url: string,
-    pub allow_peer_exec: bool
+    pub allow_peer_exec: bool,
+    pub allow_remote_cells: bool
 }
 
 fn toml_text(table: &borg_config::Toml, key: &str) -> string {
@@ -147,13 +148,14 @@ fn toml_bool(table: &borg_config::Toml, key: &str, default_val: bool) -> bool {
 
 // The `[remote]` table of agent.toml (absent keys are empty; allow_peer_exec defaults to true).
 pub fn parse_remote_toml(doc: &borg_config::Toml) -> RemoteConfig {
-    mut cfg := RemoteConfig { relay_url: "".to_string(), relay_ca: "".to_string(), listen: "".to_string(), push_url: "".to_string(), allow_peer_exec: true };
+    mut cfg := RemoteConfig { relay_url: "".to_string(), relay_ca: "".to_string(), listen: "".to_string(), push_url: "".to_string(), allow_peer_exec: true, allow_remote_cells: false };
     remote := doc.get("remote") ?? return cfg;
     cfg.relay_url = toml_text(remote, "relay_url");
     cfg.relay_ca = toml_text(remote, "relay_ca");
     cfg.listen = toml_text(remote, "listen");
     cfg.push_url = toml_text(remote, "push_url");
     cfg.allow_peer_exec = toml_bool(remote, "allow_peer_exec", true);
+    cfg.allow_remote_cells = toml_bool(remote, "allow_remote_cells", false);
     cfg
 }
 
