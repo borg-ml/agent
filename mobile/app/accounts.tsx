@@ -199,13 +199,14 @@ export default function Accounts() {
         const next = parseAccountsModel(reply.result);
         setModel(next);
         setNotice(`New turns will use ${account.name}.`);
+        if (next.usagePending) void load("refresh", true);
       } catch (e) {
         if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
       } finally {
         if (mine === requestSeq.current) setBusy(false);
       }
     },
-    [client, busy],
+    [client, busy, load],
   );
 
   const changeStrategy = useCallback(
@@ -225,13 +226,14 @@ export default function Accounts() {
         const next = parseAccountsModel(reply.result);
         setModel(next);
         setNotice(`${lane.label} now uses ${nextLabel.toLowerCase()}.`);
+        if (next.usagePending) void load("refresh", true);
       } catch (e) {
         if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
       } finally {
         if (mine === requestSeq.current) setBusy(false);
       }
     },
-    [client, busy],
+    [client, busy, load],
   );
 
   const remove = useCallback(
@@ -264,6 +266,7 @@ export default function Accounts() {
                   const next = parseAccountsModel(reply.result);
                   setModel(next);
                   setNotice(`${account.name} removed from ${lane.label}.`);
+                  if (next.usagePending) void load("refresh", true);
                 } catch (e) {
                   if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
                 } finally {
@@ -275,7 +278,7 @@ export default function Accounts() {
         ],
       );
     },
-    [client, busy],
+    [client, busy, load],
   );
 
   const redeem = useCallback(
@@ -308,7 +311,8 @@ export default function Accounts() {
                   if (mine !== requestSeq.current) return;
                   if (!reply.ok) throw new Error(reply.error || "The host refused to redeem the reset");
                   const outcome = redeemOutcome(reply.result);
-                  setModel(parseAccountsModel(reply.result));
+                  const next = parseAccountsModel(reply.result);
+                  setModel(next);
                   if (outcome.ok) {
                     setError(undefined);
                     setNotice(outcome.message);
@@ -316,6 +320,7 @@ export default function Accounts() {
                     setNotice(undefined);
                     setError(outcome.message);
                   }
+                  if (next.usagePending) void load("refresh", true);
                 } catch (e) {
                   if (mine === requestSeq.current) {
                     setNotice(undefined);
@@ -330,7 +335,7 @@ export default function Accounts() {
         ],
       );
     },
-    [client, busy],
+    [client, busy, load],
   );
 
   const startSignIn = useCallback(
@@ -479,13 +484,14 @@ export default function Accounts() {
         setAddName("");
         setAddKey("");
         setAddError(undefined);
+        if (next.usagePending) void load("refresh", true);
       } catch (e) {
         if (mine === requestSeq.current) setAddError(e instanceof Error ? e.message : String(e));
       } finally {
         if (mine === requestSeq.current) setBusy(false);
       }
     })();
-  }, [client, addLane, addName, addKey, busy]);
+  }, [client, addLane, addName, addKey, busy, load]);
 
   if (status === "unavailable") {
     return (

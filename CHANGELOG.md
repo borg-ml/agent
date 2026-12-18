@@ -19,6 +19,7 @@ Git comparison.
 - Mobile Accounts & usage now shows lane-level provider quota such as Gemini/Gemini CLI usage, including plan/detail and stale refresh errors, instead of leaving zero-login providers without their reported usage.
 - Mobile Accounts & usage now refreshes quota when opened and keeps polling `usage.fetch {compare:true}` while the host reports pending reads, so providers with more than four logins finish fetching every account instead of stopping after the first batch.
 - Mobile Accounts & usage keeps account actions available while remaining usage batches refresh, cancels the background refresh loop when a login action or sign-in begins, and preserves sign-in notices instead of overwriting them with “Usage refreshed.”
+- Mobile account switches, strategy changes, removals, reset redemptions and key saves now resume a still-pending usage comparison after their reply, instead of leaving the remaining provider batches stranded.
 - Mobile Accounts & usage pull-to-refresh now refreshes provider quota like the Refresh usage button instead of only re-reading the cached account list.
 - Native desktop and mobile provider usage cards now show the configured `BORG_ANTIGRAVITY_ACCOUNT_EMAIL` label for Google/Gemini as “configured email”, matching `/usage` without presenting it as a verified Google identity.
 - Desktop provider-usage cards for zero-login providers now expose their summary, configured email and refresh error to screen readers as a Provider usage status label.
