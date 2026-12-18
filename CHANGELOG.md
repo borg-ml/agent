@@ -11,9 +11,10 @@ Git comparison.
   provider table is removed and the original keeps its saved keys.
 - A `send_user_message` progress update no longer also appears as a generic "Called tool"
   row in the transcript when it arrives through an ACP client wrapper.
-- A progress update that repeats the message right above it in reworded form (the preamble
-  text re-delivered with `send_user_message`) now merges into that message instead of
-  appearing as a second consecutive copy.
+- A progress update that re-delivers the step's streamed preamble (via `say` or
+  `send_user_message`) now replaces that preamble message in place instead of appearing
+  again beside it or appended inside it; standalone updates keep their own message and
+  exact repeats are dropped.
 - A direct `exec` call from an ACP client no longer blocks borgd (and every other session)
   for the command's full duration: it runs without freezing the daemon loop, and sending a
   new message moves it to the background immediately, like `await_watchers` already did.

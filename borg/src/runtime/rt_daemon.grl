@@ -1287,7 +1287,10 @@ struct LiveBlock {
     last_seq: u64,
     created_ms: u64,
     open: bool,
-    mem_only: bool
+    mem_only: bool,
+    // True while this Markdown block is the step's streamed preamble (set from TextDelta);
+    // a `say`/`send_user_message` re-delivery for the same step replaces it in place.
+    from_stream: bool
 }
 
 struct MemBlob {
@@ -5829,7 +5832,7 @@ impl Daemon {
         now := wall_ms();
         raw := self.sessions[si].raw.copy();
         payload := enc_delta(&raw, id, seq, true, b"", &block) ?? u8[];
-        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn, block, last_seq: seq, created_ms: now, open: true, mem_only: false });
+        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn, block, last_seq: seq, created_ms: now, open: true, mem_only: false, from_stream: false });
         self.to_subscribers(&raw, .RenderBlockDelta, &payload);
         id
     }
@@ -6003,7 +6006,7 @@ impl Daemon {
         now := wall_ms();
         sid := self.sessions[idx].sid;
         payload := borg_types::encode_commit_at(&sid, BlockId(id), Seq(seq), TurnId(turn), &blk, now) ?? u8[];
-        self.sessions[idx].blocks.push(LiveBlock { block_id: id, turn, block: blk, last_seq: seq, created_ms: now, open: false, mem_only: true });
+        self.sessions[idx].blocks.push(LiveBlock { block_id: id, turn, block: blk, last_seq: seq, created_ms: now, open: false, mem_only: true, from_stream: false });
         sraw := self.sessions[idx].raw.copy();
         self.to_subscribers(&sraw, .RenderBlockCommit, &payload);
     }
@@ -6095,7 +6098,7 @@ impl Daemon {
         id := if explicit_id != 0 { explicit_id } else { self.new_block_id() };
         now := wall_ms();
         created_ms := if (created_ms_cap != 0) && (created_ms_cap < now) { created_ms_cap } else { now };
-        lb := LiveBlock { block_id: id, turn, block, last_seq: 0, created_ms, open: true, mem_only: false };
+        lb := LiveBlock { block_id: id, turn, block, last_seq: 0, created_ms, open: true, mem_only: false, from_stream: false };
         mut ins := self.sessions[si].blocks.len();
         if explicit_id != 0 {
             while (ins > 0) && (self.sessions[si].blocks[ins - 1].block_id > id) {
@@ -9978,7 +9981,7 @@ impl Daemon {
         }
     }
 
-    fn on_provider_event(&mut self, si: u64, ev: prov_types::ProviderEvent) {
+    pub fn on_provider_event(&mut self, si: u64, ev: prov_types::ProviderEvent) {
         match ev {
             .TextDelta(t) => {
                 if t.len() == 0 {
@@ -10000,6 +10003,9 @@ impl Daemon {
                 if self.sessions[si].turn.text_block == 0 {
                     meta := self.assistant_meta(si);
                     id := self.block_open(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: t.bytes().text(), meta }));
+                    if let Some(bi) = self.live_index(si, id) {
+                        self.sessions[si].blocks[bi].from_stream = true;
+                    }
                     self.sessions[si].turn.text_block = id;
                 } else {
                     id := self.sessions[si].turn.text_block;
@@ -11898,10 +11904,11 @@ impl Daemon {
     }
 
     // Commits text the model addressed to the user (`say`, `send_user_message`) as an assistant
-    // message. When the block right above it in this turn is already a Markdown message (the
-    // preamble text written before the call, re-delivered here), the text merges into that block
-    // instead of landing as a second consecutive message; an exact repeat is dropped outright.
-    // Either way the user just read it: a progress update.
+    // message. The block right above it may be this step's streamed preamble: the same utterance
+    // the model wrote before the call and now re-delivers here through its verbatim channel. That
+    // provisional block is replaced in place (one utterance, one block), never appended to, so the
+    // update cannot appear twice. A standalone update (no streamed preamble above it) gets its own
+    // block, and an exact repeat of the block above is dropped. Either way: a progress update.
     fn show_user_text(&mut self, si: u64, text: &[u8]) {
         self.show_user_text_at(si, text, 0, 0);
     }
@@ -11931,14 +11938,16 @@ impl Daemon {
             }
         }
         mut prev_id: u64 = 0;
+        mut prev_meta := "".to_string();
         if (ins > 0) && (self.sessions[si].blocks[ins - 1].turn == turn) {
             match &self.sessions[si].blocks[ins - 1].block {
                 .Markdown(m) => {
                     if m.text.bytes().trim() == text.trim() {
                         return;
                     }
-                    if m.text.bytes().trim().len() > 0 {
+                    if self.sessions[si].blocks[ins - 1].from_stream {
                         prev_id = self.sessions[si].blocks[ins - 1].block_id;
+                        prev_meta = m.meta.bytes().text();
                     }
                 },
                 _ => {}
@@ -11949,7 +11958,10 @@ impl Daemon {
             if !was_open {
                 self.sessions[si].blocks[ins - 1].open = true;
             }
-            self.block_append(si, prev_id, f"\n\n{text.text()}".bytes());
+            self.block_replace(si, prev_id, Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta: prev_meta }));
+            if let Some(bi) = self.live_index(si, prev_id) {
+                self.sessions[si].blocks[bi].from_stream = false;
+            }
             if !was_open {
                 self.block_commit(si, prev_id);
             }
