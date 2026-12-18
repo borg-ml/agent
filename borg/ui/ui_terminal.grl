@@ -4,6 +4,7 @@ use ui_window;
 use ui_vt;
 use ui_pty;
 use ui_geometry;
+use ui_scroll;
 
 // Window-local. Never attach this PTY to the agent or use a remote session's
 // cwd, content or metadata to start or populate it.
@@ -15,7 +16,7 @@ pub struct Terminal {
     enabled: bool,
     shell: Shell? = None
 }
-struct Shell { wheel: f64 = 0.0, pty: ui_pty::Pty, screen: ui_vt::Screen, blocked: bool = false }
+struct Shell { grab: f64 = -1.0, wheel: f64 = 0.0, pty: ui_pty::Pty, screen: ui_vt::Screen, blocked: bool = false }
 
 pub fn new() -> Terminal { Terminal { enabled: host::env("BORG_UI_TERMINAL") == "1", .. } }
 
@@ -23,12 +24,32 @@ fn grid(w: &ui_window::Window) -> (u64, u64) {
     (((w.height - 64) / 20).clamp(2, 100).u64(), ((w.width - 32) / 9).clamp(8, 240).u64())
 }
 
+fn thumb(screen: &ui_vt::Screen) -> ui_scroll::Thumb? {
+    rows := screen.rows;
+    back := screen.backlog();
+    if back == 0 { return None; }
+    ui_scroll::thumb(ui_scroll::View { extent: (back+rows).f64(), visible: rows.f64(),
+        offset: (back-screen.offset()).f64() }, (rows*20).f64(), 24.0)
+}
+
+fn on_track(screen: &ui_vt::Screen, x: i64, y: i64, width: i64) -> bool {
+    screen.backlog() > 0 && x >= width-14 && x < width && y >= 56 && y < 56+screen.rows.i64()*20
+}
+
 impl Terminal {
+    pub fn pointer(&self, x: i64, y: i64, width: i64) -> ui_window::Pointer {
+        if let Some(s) = &self.shell {
+            if on_track(&s.screen, x, y, width) { return .Hand; }
+            if y >= 56 && x >= 16 && x < 16+s.screen.cols.i64()*9 && y < 56+s.screen.rows.i64()*20 { return .Text; }
+        }
+        .Default
+    }
+
     pub fn toggle(&mut self, w: &ui_window::Window) -> bool {
         if !self.enabled { return false; }
         if self.visible {
             self.visible = false;
-            if let Some(s) = &mut self.shell { s.screen.clear_selection(); }
+            if let Some(s) = &mut self.shell { s.grab = -1.0; s.screen.clear_selection(); }
             self.returned = u64::MAX;
             if let Some(s) = &self.shell { if s.pty.done { self.close(); } }
             return true;
@@ -81,7 +102,11 @@ impl Terminal {
 
     pub fn select(&mut self, w: &ui_window::Window, e: &mut ui_window::Event) -> bool {
         if let Some(s) = &mut self.shell {
-            if e.kind == 0x20f { s.screen.dragging = false; return false; }
+            if e.kind == 0x20f || (e.kind == 0x400 && (e.code & 1) == 0) {
+                s.grab = -1.0;
+                s.screen.dragging = false;
+                return false;
+            }
             if self.presented == 0 || !w.focused_event(e, self.presented) { return false; }
             if e.kind == 0x403 {
                 delta := if e.y.to_bits() == 1 { -e.x.f64() } else { e.x.f64() };
@@ -107,9 +132,21 @@ impl Terminal {
                 return true;
             }
             start := e.kind == 0x401 && (e.code & 255) == 1;
-            if !start && (!s.screen.dragging || (e.kind != 0x400 && e.kind != 0x402)) { return false; }
-            if e.kind == 0x400 && (e.code & 1) == 0 { s.screen.dragging = false; return false; }
-            if w.coordinates(e) { s.screen.point(e.x.i64(), e.y.i64(), start); }
+            if !start && ((!s.screen.dragging && s.grab < 0.0) || (e.kind != 0x400 && e.kind != 0x402)) { return false; }
+            if !w.coordinates(e) { return false; }
+            if start { s.grab = -1.0; }
+            if s.grab >= 0.0 || (start && on_track(&s.screen, e.x.i64(), e.y.i64(), w.width)) {
+                if let Some(t) = thumb(&s.screen) {
+                    p := e.y.f64() - 56.0;
+                    if start { s.grab = ui_scroll::grab(t, p); s.wheel = 0.0; }
+                    row := ui_scroll::drag(t, s.grab, p).round().i64();
+                    delta := s.screen.backlog().i64() - row - s.screen.offset().i64();
+                    s.screen.scroll(delta);
+                }
+                if e.kind == 0x402 { s.grab = -1.0; }
+                return true;
+            }
+            s.screen.point(e.x.i64(), e.y.i64(), start);
             if e.kind == 0x402 { s.screen.dragging = false; }
             return true;
         }
@@ -142,6 +179,7 @@ impl Terminal {
         if let Some(s) = &mut self.shell {
             (rows, cols) := grid(w);
             if s.screen.rows != rows || s.screen.cols != cols {
+                s.grab = -1.0;
                 s.screen.resize(rows, cols);
                 if !s.pty.done { s.pty.resize(rows, cols); }
             }
@@ -160,6 +198,10 @@ impl Terminal {
             w.label(w.width-112, 32, 100, "F7   Return", 0x97a5b5, 14.0, 450.0);
             w.divider(48, 0x384351);
             s.screen.paint(w, !s.pty.done);
+            if let Some(t) = thumb(&s.screen) {
+                w.fill(ui_geometry::Rect { x: w.width-9, y: 56+t.start.round().i64(), w: 4, h: t.length.round().i64() },
+                    if s.grab >= 0.0 { 0x76dfc2 } else { 0x566576 });
+            }
             if w.present() && self.presented == 0 { self.presented = ui_window::ticks(); }
         }
     }

@@ -195,6 +195,7 @@ impl Screen {
     }
 
     pub fn offset(&self) -> u64 { self.history.back }
+    pub fn backlog(&self) -> u64 { if self.history.alt != 0 { 0 } else { self.history.count } }
 
     pub fn scroll(&mut self, rows: i64) {
         if self.history.alt != 0 { return; }

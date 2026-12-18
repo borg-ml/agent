@@ -9,7 +9,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=72ccdc8c07eb9bc41ebdb01b1489ba6a93d61a88 \
+git clone --revision=1232591470b37e62901e79414ecb36fce49ba03e \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -51,8 +51,8 @@ changes clear it. Oversized masks use the regular text cache.
 The embedded screen supports
 UTF-8 input, Ctrl+letter, arrows and alternate screens. Drag to select
 visible cells; Ctrl+Shift+C copies their text, with a newline between
-screen rows. New output or resizing clears selection. Use the wheel or
-Shift+Page Up/Down to read up to 512 previous screen rows. History clips
+screen rows. New output or resizing clears selection. Use the wheel, drag the right edge
+scrollbar or press Shift+Page Up/Down for up to 512 previous rows. History clips
 at the right edge on resize and isn't available on the alternate screen.
 While scrolled back, typing is ignored. Shift+End returns to live input,
 where Ctrl+C sends an interrupt. No mouse reporting, paste or shell access

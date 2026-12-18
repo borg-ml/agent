@@ -303,7 +303,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if app.images.preview != 0 {
                 if y >= 64 || (y < 50 && x >= w.width-80) { shape = .Hand; }
             } else if terminal.visible {
-                if y >= 56 && x >= 16 { shape = .Text; }
+                shape = terminal.pointer(x, y, w.width);
             } else if !reading || search.open {
                 if !app.creating && (ui_rows::hit(list, x, y).is_some() ||
                     (!search.open && app.online && ui_geometry::contains(new_button(w.width), x, y))) { shape = .Hand; }
