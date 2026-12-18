@@ -64,7 +64,7 @@ that name. This also applies with no named logins when the pinned path is not or
 (`default_claude_dir()` / `default_openai_file()`). With no named logins, a pin naming the ordinary default path
 keeps the `default` login identity; with named logins present it is still an environment login. Selecting that pinned login is allowed without writing the stored selection (for example to
 return from API-key billing to subscription); selecting a saved login still fails `env_override`, and the
-environment login cannot be removed. When the pinned path matches a saved login, that saved login is shown active. The no-quota coding-plan lanes (GLM, Kimi, Qwen) and Mistral Vibe also resolve and record an
+environment login cannot be removed. When the pinned path matches a saved login, that saved login is shown active with `env:true` (and is refused for removal while pinned); other saved logins of that kind are marked environment-overridden and switching to them fails `env_override`. The no-quota coding-plan lanes (GLM, Kimi, Qwen) and Mistral Vibe also resolve and record an
 explicitly named login (active or inactive saved/env) for a report; an absent or unconnected name is refused and
 nothing is written. Concurrent usage comparison fetches each
 Claude, ChatGPT, OpenCode Go and Mistral Vibe login's own limits/plan (Mistral via the whoami endpoint).

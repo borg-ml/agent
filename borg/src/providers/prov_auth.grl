@@ -2297,7 +2297,7 @@ impl AuthManager {
                     name: n,
                     authority: authority.text(),
                     active: authority == active,
-                    env: false,
+                    env: (pinned.len() > 0) && (authority == pinned),
                     plan,
                     status,
                 }

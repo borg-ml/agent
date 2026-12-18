@@ -1166,7 +1166,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     }
     matched_list := control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
     claude_matched_txt := json::to_text(&lane_of(&sub(&matched_list, b"lanes"), b"claude"));
-    check(t, contains(claude_matched_txt.bytes(), b"\"name\":\"named\",\"active\":true") && !contains(claude_matched_txt.bytes(), b"$BORG_CLAUDE_CONFIG_DIR"), f"accounts: an environment pin matching a saved login marks it active ({claude_matched_txt})");
+    check(t, contains(claude_matched_txt.bytes(), b"\"name\":\"named\",\"active\":true,\"env\":true") && !contains(claude_matched_txt.bytes(), b"$BORG_CLAUDE_CONFIG_DIR"), f"accounts: an environment pin matching a saved login marks it active and environment-pinned ({claude_matched_txt})");
 
     // The same calls on the local JSON-RPC socket.
     mut r := rpc_open(&f"{root}/run/borgd.sock");

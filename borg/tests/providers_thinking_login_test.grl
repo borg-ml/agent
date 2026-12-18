@@ -749,7 +749,7 @@ fn lanes_suite(t: &mut Suite) {
     mut matched_env := prov_auth::AuthManager::load(matched_vars).expect("load matched env succeeds");
     matched_accounts := matched_env.accounts(.Claude, now_ms);
     t.check(
-        (matched_accounts.len() == 1) && (matched_accounts[0].name == "work") && matched_accounts[0].active && !matched_accounts[0].env
+        (matched_accounts.len() == 1) && (matched_accounts[0].name == "work") && matched_accounts[0].active && matched_accounts[0].env
             && (matched_env.resolve(.Claude, now_ms).expect("resolve matched env succeeds").account == "work"),
         "oauth env: an environment pin matching a saved login marks that named login active"
     );
