@@ -260,6 +260,9 @@ impl Item {
     // A tool still working, or reasoning still streaming: its header pulses and its timer runs.
     pub fn is_running(&self) -> bool {
         if self.kind == .Tool {
+            if self.text.starts_with("[inactive]") {
+                return false;
+            }
             return (self.status == tui_render::TOOL_PENDING) || (self.status == tui_render::TOOL_RUNNING) || (self.status == tui_render::TOOL_BACKGROUND);
         }
         if self.kind == .Compaction {

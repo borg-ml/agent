@@ -2478,6 +2478,7 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     app.model.items.push(th);
     app.model.items.push(tui_widgets::Item::message(.Assistant, 41, "ok"));
     mut bg := tui_widgets::Item::tool(42, "exec", "[background] sleep 5", tui_render::TOOL_RUNNING);
+    bg_running := bg.is_running();
     app.model.items.push(bg);
     app.state.pulse.frame = 2;
     app.set_turn(1, tui_widgets::TURN_RUNNING);
@@ -2493,12 +2494,14 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     in_app.session_id = sid();
     mut inact := tui_widgets::Item::tool(43, "runtime_exec", "[inactive] Waiting for build…", tui_render::TOOL_RUNNING);
     inact.at_ms = 1700000000000;
+    inact_running := inact.is_running();
     in_app.model.items.push(inact);
     in_app.state.pulse.frame = 2;
     in_app.set_turn(1, tui_widgets::TURN_RUNNING);
     frame(&mut in_app, 2100);
     r_in := find_row(&in_app, " · inactive") ?? 9999;
     check(st, "backgrounded waiting tool renders inactive without spinner", r_in < 9999 && row(&in_app, r_in).find("○").is_some() && row(&in_app, r_in).find("Waiting for build…").is_some() && row(&in_app, r_in).find(spin.bytes()).is_none() && row(&in_app, r_in).find("Running in background").is_none() && row(&in_app, r_in).find("[inactive]").is_none());
+    check(st, "inactive tool action does not count as running (no sweep)", !inact_running && bg_running);
 
     // Running foreground tool: right-click opens Action menu with "Send to background" first,
     // accepting invokes `shells.background` with its block_id, and `/background` targets the active action.

@@ -20,6 +20,11 @@ Git comparison.
 - The `borg __agent-mcp` bridge now runs a detached supervised child: if the bridge process
   dies (a harness timeout kill, OOM), it is respawned on the same pipe instead of leaving
   the session without Borg tools until restart.
+- Tool actions shown as inactive (waiting in the background) no longer sweep with the
+  running pulse; only actions still foreground-running animate.
+- Inline images no longer hide floating menus (such as the subagent team menu) drawn over
+  them: overlapping placements are suppressed while the menu is open, on every image
+  protocol.
 - The composer context percentage no longer sticks at 0% for ACP sessions (Muse, Gemini,
   Antigravity) after the client compacts its own context: the client's reported usage is
   authoritative instead of Borg's transcript projection, which never drops.

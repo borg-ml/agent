@@ -9784,7 +9784,7 @@ impl AppController {
             if slot.item >= self.model.items.len() {
                 continue;
             }
-            if ((self.img_proto != .Kitty) || slot.on_card) && self.overlaps_floating_menu(slot.x, slot.y, slot.cols, slot.rows, otag) {
+            if self.overlaps_floating_menu(slot.x, slot.y, slot.cols, slot.rows, otag) {
                 continue;
             }
             bid := self.model.items[slot.item].ref_id.copy();
@@ -11286,8 +11286,9 @@ impl AppController {
             extra_pages += 1;
         }
         (otag, _) := tui_widgets::top_overlay(&self.state);
-        // Modal overlays hide every placement. Floating panels mask standalone Kitty tiles
-        // themselves, but overlapping card attachments and cell-backed graphics must clear/restore.
+        // Modal overlays hide every placement. Floating panels suppress overlapping placements
+        // outright (all protocols): terminal-side graphics paint over panel cells regardless of
+        // z-order handling, so masking cannot be relied on.
         reviewing := self.cell.token.len() != 0;
         if reviewing { self.cell.draw(&mut self.grid); }
         overlay_blocks := reviewing || ((otag != 0) && (otag != 8));
@@ -11296,7 +11297,7 @@ impl AppController {
         if !overlay_blocks {
             kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
             for sl in &self.model.image_slots {
-                if (non_kitty || sl.on_card) && self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
+                if self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
                     continue;
                 }
                 layer: u64 = if sl.on_card { 1 } else { 0 };
