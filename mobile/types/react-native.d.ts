@@ -38,6 +38,7 @@ declare module "react-native" {
     readonly defaultValue?: string | undefined;
     readonly onChangeText?: ((text: string) => void) | undefined;
     readonly onSubmitEditing?: (() => void) | undefined;
+    readonly keyboardType?: "default" | "email-address" | "numeric" | "phone-pad" | "url" | string | undefined;
     readonly placeholder?: string | undefined;
     readonly placeholderTextColor?: ColorValue | undefined;
     readonly multiline?: boolean | undefined;

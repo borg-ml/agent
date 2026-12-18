@@ -183,9 +183,13 @@ their starting login, key and custom endpoint.
   switching-policy cycle through `accounts.strategy`, removes saved logins
   after a native confirmation through `accounts.remove` /
   `accounts.custom_key.remove` (environment logins and an OAuth provider's only
-  remaining subscription login are not offered for removal), removes a custom
-  provider definition after confirmation through
-  `accounts.custom_provider.remove`, previews/confirms usable banked-reset
+  remaining subscription login are not offered for removal), adds a custom
+  provider definition through `accounts.custom_provider.save` (ID, optional
+  name and comma/newline model IDs, base URL, OpenAI or Anthropic format, and
+  optional key/key name) and edits its ID, name, URL or format while preserving
+  existing model settings, removes a custom provider definition after
+  confirmation through `accounts.custom_provider.remove`, previews/confirms
+  usable banked-reset
   redemption through `usage.redeem_reset`, shows each banked reset's
   remaining count, cleared windows, expiry and unavailable reason beneath its
   login, shows lane-level provider usage such as Gemini/Gemini CLI quota and

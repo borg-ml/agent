@@ -22,6 +22,8 @@ import {
   removeCall,
   removeProviderCall,
   loginNameProblem,
+  providerDraftProblem,
+  saveCustomProviderCall,
   signInAccountName,
   signInLabel,
   signInStartCall,
@@ -35,6 +37,7 @@ import {
   type AccountLane,
   type AccountRow,
   type AccountsModel,
+  type ProviderDraftInput,
   type SignInView,
 } from "../src/models/accounts.ts";
 import { radius, space, toneColor, usePalette, type Palette } from "../src/theme.ts";
@@ -90,6 +93,146 @@ function AccountRowView({ lane, account, p, disabled, onPress }: { readonly lane
   );
 }
 
+function ProviderForm({
+  draft,
+  error,
+  busy,
+  p,
+  onChange,
+  onSave,
+  onCancel,
+}: {
+  readonly draft: ProviderDraftInput;
+  readonly error?: string;
+  readonly busy: boolean;
+  readonly p: Palette;
+  readonly onChange: (patch: Partial<ProviderDraftInput>) => void;
+  readonly onSave: () => void;
+  readonly onCancel: () => void;
+}) {
+  const original = !!draft.original;
+  const inputStyle = [s.input, { borderColor: p.border, backgroundColor: p.surfaceAlt, color: p.text }];
+  return (
+    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={s.providerForm}>
+      <Text accessibilityRole="header" style={[s.laneMeta, { color: p.text, fontWeight: "700", fontSize: 16 }]}>
+        {original ? "Edit custom provider" : "Add custom provider"}
+      </Text>
+      <Text style={[s.note, { color: p.textDim }]}>
+        Connect an OpenAI- or Anthropic-compatible endpoint. Keys stay in the host&apos;s credential store; saving does not contact the endpoint.
+      </Text>
+      <Text style={[s.note, { color: p.textDim }]}>Provider ID</Text>
+      <TextInput
+        accessibilityLabel="Provider ID"
+        style={inputStyle}
+        value={draft.id}
+        onChangeText={(id) => onChange({ id })}
+        placeholder="work or local"
+        placeholderTextColor={p.textFaint}
+        autoCapitalize="none"
+        autoCorrect={false}
+        editable={!busy}
+      />
+      <Text style={[s.note, { color: p.textDim }]}>Display name (optional)</Text>
+      <TextInput
+        accessibilityLabel="Display name"
+        style={inputStyle}
+        value={draft.name}
+        onChangeText={(name) => onChange({ name })}
+        placeholder={draft.id.trim() || "Display name"}
+        placeholderTextColor={p.textFaint}
+        autoCapitalize="none"
+        autoCorrect={false}
+        editable={!busy}
+      />
+      <Text style={[s.note, { color: p.textDim }]}>Base URL</Text>
+      <TextInput
+        accessibilityLabel="Base URL"
+        style={inputStyle}
+        value={draft.baseUrl}
+        onChangeText={(baseUrl) => onChange({ baseUrl })}
+        placeholder="https://api.example.com/v1"
+        placeholderTextColor={p.textFaint}
+        autoCapitalize="none"
+        autoCorrect={false}
+        keyboardType="url"
+        editable={!busy}
+      />
+      <Text style={[s.note, { color: p.textDim }]}>API format</Text>
+      <View style={s.actions}>
+        {(["openai", "anthropic"] as const).map((format) => {
+          const selected = draft.apiFormat === format;
+          return (
+            <Pressable
+              key={format}
+              accessibilityRole="button"
+              accessibilityLabel={`${format} API format`}
+              accessibilityState={{ selected, disabled: busy }}
+              disabled={busy}
+              onPress={() => onChange({ apiFormat: format })}
+              style={[s.chip, { backgroundColor: selected ? p.accent : p.surfaceAlt, borderColor: selected ? p.accent : p.border, paddingVertical: space.xs }]}
+            >
+              <Text style={{ color: selected ? p.onAccent : p.textDim, fontSize: 13, fontWeight: selected ? "700" : "500" }}>
+                {format === "openai" ? "OpenAI" : "Anthropic"}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {original ? (
+        <Text style={[s.note, { color: p.textDim }]}>Existing model names, limits and reasoning settings stay unchanged.</Text>
+      ) : (
+        <>
+          <Text style={[s.note, { color: p.textDim }]}>Model IDs (optional)</Text>
+          <TextInput
+            accessibilityLabel="Model IDs"
+            style={[inputStyle, { minHeight: 56 }]}
+            value={draft.models}
+            onChangeText={(models) => onChange({ models })}
+            placeholder="Comma or newline separated upstream IDs"
+            placeholderTextColor={p.textFaint}
+            multiline
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!busy}
+          />
+        </>
+      )}
+      <Text style={[s.note, { color: p.textDim }]}>API key (optional)</Text>
+      <TextInput
+        accessibilityLabel="Provider API key"
+        style={inputStyle}
+        value={draft.apiKey}
+        onChangeText={(apiKey) => onChange({ apiKey })}
+        placeholder={original ? "Leave blank to keep saved keys" : "Paste a key to connect now"}
+        placeholderTextColor={p.textFaint}
+        secureTextEntry
+        autoCapitalize="none"
+        autoCorrect={false}
+        editable={!busy}
+      />
+      <Text style={[s.note, { color: p.textDim }]}>Key name (optional)</Text>
+      <TextInput
+        accessibilityLabel="Key name"
+        style={inputStyle}
+        value={draft.keyName}
+        onChangeText={(keyName) => onChange({ keyName })}
+        placeholder="default"
+        placeholderTextColor={p.textFaint}
+        autoCapitalize="none"
+        autoCorrect={false}
+        editable={!busy}
+      />
+      {error ? (
+        <Text accessibilityRole="alert" style={[s.note, { color: p.error }]}>{error}</Text>
+      ) : null}
+      <View style={s.actions}>
+        <Button compact tone="plain" label="Cancel" disabled={busy} onPress={onCancel} />
+        <Button compact label={busy ? "Saving…" : original ? "Save provider" : "Add provider"} disabled={busy} onPress={onSave} />
+      </View>
+    </ScrollView>
+  );
+}
+
 export default function Accounts() {
   const p = usePalette();
   const { status, client, error: connectionError } = useBorg();
@@ -107,6 +250,8 @@ export default function Accounts() {
   const [addName, setAddName] = useState("");
   const [addKey, setAddKey] = useState("");
   const [addError, setAddError] = useState<string>();
+  const [providerDraft, setProviderDraft] = useState<ProviderDraftInput>();
+  const [providerError, setProviderError] = useState<string>();
   const requestSeq = useRef(0);
   const signinSeq = useRef(0);
   const signinActive = useRef(false);
@@ -558,6 +703,74 @@ export default function Accounts() {
     })();
   }, [client, addLane, addName, addKey, busy, load]);
 
+  const openNewProvider = useCallback(() => {
+    setProviderDraft({ id: "", name: "", baseUrl: "", apiFormat: "openai", apiKey: "", keyName: "", models: "" });
+    setProviderError(undefined);
+    setError(undefined);
+  }, []);
+
+  const openEditProvider = useCallback((lane: AccountLane) => {
+    if (!lane.custom || !lane.providerId) return;
+    setProviderDraft({
+      original: lane.providerId,
+      id: lane.providerId,
+      name: lane.label,
+      baseUrl: lane.baseUrl ?? "",
+      apiFormat: lane.apiFormat === "anthropic" ? "anthropic" : "openai",
+      apiKey: "",
+      keyName: "",
+      models: "",
+    });
+    setProviderError(undefined);
+    setError(undefined);
+  }, []);
+
+  const updateProvider = useCallback((patch: Partial<ProviderDraftInput>) => {
+    setProviderDraft((cur) => (cur ? { ...cur, ...patch } : cur));
+    setProviderError(undefined);
+  }, []);
+
+  const closeProvider = useCallback(() => {
+    if (busy) return;
+    setProviderDraft(undefined);
+    setProviderError(undefined);
+  }, [busy]);
+
+  const saveProvider = useCallback(() => {
+    const activeClient = client;
+    const draft = providerDraft;
+    if (!activeClient || !draft || busy) return;
+    const problem = providerDraftProblem(draft);
+    if (problem) {
+      setProviderError(problem);
+      return;
+    }
+    const call = saveCustomProviderCall(draft);
+    if (!call) return;
+    const mine = ++requestSeq.current;
+    setBusy(true);
+    setProviderError(undefined);
+    setError(undefined);
+    void (async () => {
+      try {
+        const reply = await activeClient.callControl(call.method, call.params);
+        if (mine !== requestSeq.current) return;
+        if (!reply.ok) throw new Error(reply.error || "The host refused the provider");
+        const next = parseAccountsModel(reply.result);
+        setModel(next);
+        setSelected(`custom:${call.id}`);
+        setProviderDraft(undefined);
+        setProviderError(undefined);
+        setNotice(`Saved provider ${call.label}.`);
+        if (next.usagePending) void load("refresh", true);
+      } catch (e) {
+        if (mine === requestSeq.current) setProviderError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (mine === requestSeq.current) setBusy(false);
+      }
+    })();
+  }, [client, providerDraft, busy, load]);
+
   if (status === "unavailable") {
     return (
       <View style={[s.center, { backgroundColor: p.bg }]}>
@@ -584,6 +797,7 @@ export default function Accounts() {
       <View style={s.actions}>
         <Button compact label={busy ? "Working…" : "Refresh usage"} disabled={!client || busy} onPress={() => void load("refresh")} />
         <Button compact tone="plain" label="Reload list" disabled={!client || busy} onPress={() => void load("list")} />
+        <Button compact tone="plain" label={busy ? "Working…" : "Add provider"} disabled={!client || busy} onPress={openNewProvider} />
       </View>
       {connectionError ? <Text style={[s.message, { color: p.error }]}>{connectionError}</Text> : null}
       {error ? (
@@ -703,6 +917,7 @@ export default function Accounts() {
               ) : null}
               {removeProviderCall(lane) && !signin ? (
                 <View style={s.actions}>
+                  <Button compact tone="plain" label={busy ? "Working…" : "Edit custom provider"} disabled={!client || busy} onPress={() => openEditProvider(lane)} />
                   <Button compact tone="plain" label={busy ? "Working…" : "Remove custom provider"} disabled={!client || busy} onPress={() => removeProvider(lane)} />
                 </View>
               ) : null}
@@ -809,6 +1024,23 @@ export default function Accounts() {
           </View>
         </View>
       </Modal>
+      <Modal visible={!!providerDraft} transparent animationType="fade" onRequestClose={closeProvider}>
+        <View style={[s.modalBackdrop, { backgroundColor: "rgba(0, 0, 0, 0.64)" }]}>
+          <View style={[s.modalCard, s.providerCard, { backgroundColor: p.surface, borderColor: p.border }]}>
+            {providerDraft ? (
+              <ProviderForm
+                draft={providerDraft}
+                {...(providerError !== undefined ? { error: providerError } : {})}
+                busy={busy}
+                p={p}
+                onChange={updateProvider}
+                onSave={saveProvider}
+                onCancel={closeProvider}
+              />
+            ) : null}
+          </View>
+        </View>
+      </Modal>
     </ScrollView>
   );
 }
@@ -836,5 +1068,7 @@ const s = StyleSheet.create({
   note: { fontSize: 12, lineHeight: 18 },
   modalBackdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: space.lg },
   modalCard: { width: "100%", maxWidth: 460, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, padding: space.lg, gap: space.sm },
+  providerCard: { maxHeight: "90%" },
+  providerForm: { gap: space.sm },
   input: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: space.sm, fontSize: 15 },
 });

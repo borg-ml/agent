@@ -54,6 +54,8 @@ export interface AccountLane {
   readonly strategy: string;
   readonly custom: boolean;
   readonly providerId?: string;
+  readonly baseUrl?: string;
+  readonly apiFormat?: string;
   readonly accounts: readonly AccountRow[];
   readonly usageSummary: string;
   readonly usageDetail: string;
@@ -163,7 +165,8 @@ function parseCustomLane(raw: unknown): AccountLane | undefined {
   }
   const label = str(raw, "name") || id;
   return {
-    id: `custom:${id}`, label, billing: "api_key", strategy: "", custom: true, providerId: id, accounts,
+    id: `custom:${id}`, label, billing: "api_key", strategy: "", custom: true, providerId: id,
+    baseUrl: endpoint, apiFormat: str(raw, "api_format") || "openai", accounts,
     usageSummary: "", usageDetail: "", usageStale: false, email: "",
   };
 }
@@ -510,6 +513,87 @@ export function removeCall(lane: AccountLane, account: AccountRow): { readonly m
   if (!removalEligible(lane, account)) return undefined;
   if (lane.custom) return lane.providerId ? { method: "accounts.custom_key.remove", params: { provider_id: lane.providerId, name: account.name } } : undefined;
   return { method: "accounts.remove", params: { lane: lane.id, kind: account.kind, account: account.name } };
+}
+
+export type ProviderApiFormat = "openai" | "anthropic";
+
+export interface ProviderDraftInput {
+  readonly original?: string;
+  readonly id: string;
+  readonly name: string;
+  readonly baseUrl: string;
+  readonly apiFormat: ProviderApiFormat;
+  readonly apiKey: string;
+  readonly keyName: string;
+  readonly models: string;
+}
+
+export interface ProviderSaveCall {
+  readonly method: "accounts.custom_provider.save";
+  readonly params: Record<string, unknown>;
+  readonly id: string;
+  readonly label: string;
+}
+
+export function providerModelIds(input: string): string[] {
+  const out: string[] = [];
+  for (const raw of input.split(/[\n,]+/)) {
+    const id = raw.trim();
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+export function providerDraftProblem(draft: ProviderDraftInput): string | undefined {
+  const id = draft.id.trim().toLowerCase();
+  if (!/^[a-z0-9_-]{1,40}$/.test(id)) return "Provider ID must be 1–40 lowercase letters, digits, hyphens or underscores.";
+  const url = draft.baseUrl.trim();
+  if (!/^https?:\/\/\S+$/i.test(url)) return "Base URL must start with http:// or https:// and contain no spaces.";
+  if (draft.apiFormat !== "openai" && draft.apiFormat !== "anthropic") return "API format must be openai or anthropic.";
+  if (/[\u0000-\u001f\u007f]/.test(draft.name)) return "Display name cannot contain control characters.";
+  const key = draft.apiKey.trim();
+  if (key) {
+    if (/[\u0000-\u001f\u007f]/.test(key)) return "API key cannot contain control characters.";
+    const keyName = draft.keyName.trim();
+    if (keyName) {
+      if (keyName.startsWith("used_")) return "Key name cannot start with used_.";
+      const problem = loginNameProblem(keyName);
+      if (problem) return problem;
+    }
+  }
+  const original = draft.original?.trim().toLowerCase();
+  if (!original) {
+    for (const model of providerModelIds(draft.models)) {
+      if (/[\u0000-\u001f\u007f]/.test(model)) return "Model IDs cannot contain control characters.";
+    }
+  }
+  return undefined;
+}
+
+export function saveCustomProviderCall(draft: ProviderDraftInput): ProviderSaveCall | undefined {
+  if (providerDraftProblem(draft)) return undefined;
+  const id = draft.id.trim().toLowerCase();
+  const label = draft.name.trim() || id;
+  const params: Record<string, unknown> = {
+    id,
+    name: label,
+    base_url: draft.baseUrl.trim(),
+    api_format: draft.apiFormat,
+  };
+  const original = draft.original?.trim().toLowerCase();
+  if (original) {
+    params.original = original;
+  } else {
+    const models = providerModelIds(draft.models);
+    if (models.length > 0) params.models = models.map((m) => ({ id: m }));
+  }
+  const key = draft.apiKey.trim();
+  if (key) {
+    params.api_key = key;
+    const keyName = draft.keyName.trim();
+    if (keyName) params.key_name = keyName;
+  }
+  return { method: "accounts.custom_provider.save", params, id, label };
 }
 
 export function removeProviderCall(lane: AccountLane): { readonly method: "accounts.custom_provider.remove"; readonly params: { readonly id: string } } | undefined {

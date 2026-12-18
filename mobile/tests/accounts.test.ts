@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, loginNameProblem, nextProfileName, nextStrategy, parseAccountsModel, parseBillingContext, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, removeCall, removeProviderCall, signInAccountName, signInLabel, signInStartCall, signInStartView, signInSupportsName, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
+import { accountState, accountSummary, addKeyCall, addKeyKind, addKeyTitle, bankedResetSummary, defaultLaneId, expiryLabel, loginNameProblem, nextProfileName, nextStrategy, parseAccountsModel, parseBillingContext, parseSignInEvents, redeemCall, redeemOutcome, removalEligible, providerDraftProblem, providerModelIds, removeCall, removeProviderCall, saveCustomProviderCall, signInAccountName, signInLabel, signInStartCall, signInStartView, signInSupportsName, strategyCall, strategyLabel, switchBlocker, switchCall, usableReset } from "../src/models/accounts.ts";
 
 const doc = {
   usage_pending: false,
@@ -194,6 +194,25 @@ describe("accounts model", () => {
     const custom = m.lanes[2]!;
     expect(addKeyCall(custom, "alt2", "sk-custom")).toEqual({ method: "accounts.custom_key.add", params: { provider_id: "myco", name: "alt2", api_key: "sk-custom" }, account: "alt2" });
     expect(removeProviderCall(custom)).toEqual({ method: "accounts.custom_provider.remove", params: { id: "myco" } });
+    expect(custom).toMatchObject({ baseUrl: "https://api.myco.dev/v1", apiFormat: "openai" });
+    const draft = { id: " Local ", name: "Local", baseUrl: "http://127.0.0.1:11434/v1", apiFormat: "openai" as const, apiKey: "sk-local", keyName: "main", models: "qwen3, qwen3, \n second-model " };
+    expect(providerModelIds(draft.models)).toEqual(["qwen3", "second-model"]);
+    expect(providerDraftProblem(draft)).toBeUndefined();
+    expect(saveCustomProviderCall(draft)).toEqual({
+      method: "accounts.custom_provider.save", id: "local", label: "Local",
+      params: { id: "local", name: "Local", base_url: "http://127.0.0.1:11434/v1", api_format: "openai", models: [{ id: "qwen3" }, { id: "second-model" }], api_key: "sk-local", key_name: "main" },
+    });
+    expect(saveCustomProviderCall({ ...draft, original: "local", id: "local2", name: "", apiKey: "", keyName: "ignored", models: "changed" })).toEqual({
+      method: "accounts.custom_provider.save", id: "local2", label: "local2",
+      params: { id: "local2", original: "local", name: "local2", base_url: "http://127.0.0.1:11434/v1", api_format: "openai" },
+    });
+    expect(providerDraftProblem({ ...draft, id: "big boss" })).toContain("Provider ID");
+    expect(providerDraftProblem({ ...draft, baseUrl: "ftp://bad" })).toContain("Base URL");
+    expect(providerDraftProblem({ ...draft, baseUrl: "https://bad url/v1" })).toContain("Base URL");
+    expect(providerDraftProblem({ ...draft, keyName: "used_old" })).toContain("used_");
+    expect(providerDraftProblem({ ...draft, keyName: "team one", apiKey: "" })).toBeUndefined();
+    expect(providerDraftProblem({ ...draft, name: "bad\nname" })).toContain("Display name");
+    expect(saveCustomProviderCall({ ...draft, id: "" })).toBeUndefined();
     expect(removeProviderCall(claude)).toBeUndefined();
     const gemini = parseAccountsModel({ lanes: [{ lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [] }] }).lanes[0]!;
     expect(addKeyKind(gemini)).toBeUndefined();
