@@ -1516,12 +1516,16 @@ fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut Sett
 
 fn provider_auth(p: &CustomProvider) -> u8[] {
     if p.logins.len() > 0 {
-        mut active := p.logins[0].name.copy();
+        mut active := u8[];
         for l in &p.logins {
             if l.active {
                 active = l.name.copy();
                 break;
             }
+        }
+        if active.len() == 0 {
+            if p.logins.len() == 1 { return txt("1 key · none active"); }
+            return cat(&[&dec(p.logins.len()), " keys · none active".bytes()]);
         }
         if p.logins.len() == 1 {
             return cat(&["key ".bytes(), &active]);

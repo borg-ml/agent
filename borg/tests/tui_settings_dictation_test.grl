@@ -576,6 +576,12 @@ fn escape_order(st: &mut Stats) {
     custom_screen.show_providers();
     custom_view := draw(&mut custom_screen, 120, 48, None, 1000);
     check(st, "custom provider list names its active key and count", shows(&custom_view, "Custom endpoint · key main · 2 keys"));
+    mut inactive_vals := tui_settings::SettingsValues::defaults();
+    inactive_vals.custom_providers.push(tui_settings::CustomProvider { id: "myco".bytes().copy(), name: "MyCo".bytes().copy(), base_url: "https://api.myco.dev/v1".bytes().copy(), api_format: "anthropic".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[], logins: tui_settings::CustomLogin[tui_settings::CustomLogin { name: "main".bytes().copy(), active: false }, tui_settings::CustomLogin { name: "alt".bytes().copy(), active: false }] });
+    custom_screen = screen_with(inactive_vals);
+    custom_screen.show_providers();
+    inactive_view := draw(&mut custom_screen, 120, 48, None, 1000);
+    check(st, "custom provider list does not invent an active key", shows(&inactive_view, "Custom endpoint · 2 keys · none active") && !shows(&inactive_view, "key main"));
     check(st, "then Esc closes", has_close(&press(&mut s, .Esc)));
 
     mut first := screen_with(tui_settings::SettingsValues::defaults());
