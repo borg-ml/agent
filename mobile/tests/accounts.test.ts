@@ -52,8 +52,11 @@ describe("accounts model", () => {
     expect(accountSummary(c)).toBe("5-hour 83% left · 1 banked reset");
     expect(accountState(c)).toEqual({ label: "Active", tone: "ok" });
     const env = m.lanes[0]!.accounts[1]!;
-    expect(accountState(env)).toEqual({ label: "Env login", tone: "muted" });
+    expect(accountState(env)).toEqual({ label: "Env API key", tone: "muted" });
     expect(accountSummary(m.lanes[0]!.accounts[2]!)).toBe("API key · pay per use");
+    const envSub = m.lanes[1]!.accounts[0]!;
+    expect(accountState(envSub)).toEqual({ label: "Env active", tone: "warn" });
+    expect(accountState({ ...envSub, active: false })).toEqual({ label: "Env login", tone: "muted" });
   });
 
   test("cycles automatic switching strategy and skips custom providers", () => {

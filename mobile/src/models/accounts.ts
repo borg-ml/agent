@@ -243,7 +243,7 @@ export function accountSummary(a: AccountRow): string {
 export function accountState(a: AccountRow): { readonly label: string; readonly tone: Tone } {
   if (a.active && a.env) return { label: "Env active", tone: "warn" };
   if (a.active) return { label: "Active", tone: "ok" };
-  if (a.env) return { label: "Env login", tone: "muted" };
+  if (a.env) return { label: a.kind === "api_key" ? "Env API key" : "Env login", tone: "muted" };
   if (a.staleError) return { label: a.windows.length > 0 ? "Stale" : "Error", tone: "warn" };
   if (a.status && a.status !== "ready" && a.status !== "ok") return { label: a.status, tone: "warn" };
   return { label: a.kind === "api_key" ? "Saved API key" : "Saved sub", tone: "muted" };
