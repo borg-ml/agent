@@ -797,6 +797,33 @@ fn lanes_suite(t: &mut Suite) {
         "oauth env: a saved login cannot displace the default-path environment pin"
     );
     named_default.scope_subscription(.Claude, b"$BORG_CLAUDE_CONFIG_DIR", now_ms).expect("scope default-path env login succeeds");
+    // Removing a named OAuth login hands selection to the other login and deletes only Borg-owned files.
+    remove_home := scratch_home("oauth_remove");
+    work_dir := f"{remove_home}/.borg/accounts/claude/work";
+    spare_dir := f"{remove_home}/.borg/accounts/claude/spare";
+    prov_auth::write_secret_file(&f"{work_dir}/.credentials.json", ext_json.bytes()).expect("write work credentials succeeds");
+    prov_auth::write_secret_file(&f"{spare_dir}/.credentials.json", ext_json.bytes()).expect("write spare credentials succeeds");
+    prov_auth::write_secret_file(&f"{remove_home}/.borg/credentials.json", f"{{\"claude_account_work\":\"{work_dir}\",\"claude_account_spare\":\"{spare_dir}\",\"claude_subscription_config_dir\":\"{work_dir}\"}}".bytes()).expect("write removal store succeeds");
+    mut rmgr := prov_auth::AuthManager::load(env_for(&remove_home)).expect("load removal manager succeeds");
+    rmgr.remove_account(.Claude, .Subscription, b"work", now_ms).expect("remove named work succeeds");
+    t.check(
+        (rmgr.claude_dir() == spare_dir) && !fs::exists(&work_dir) && fs::exists(&spare_dir),
+        "oauth removal: the active login hands selection to the remaining owned login and deletes the removed directory"
+    );
+    t.check(
+        code_of(rmgr.remove_account(.Claude, .Subscription, b"spare", now_ms)) == "invalid",
+        "oauth removal: the last connected login is refused"
+    );
+    t.check(fs::exists(&spare_dir), "oauth removal: the refused last login keeps its credentials");
+    remove_outside := f"{remove_home}-external";
+    fs::create_dir_all(&remove_outside).expect("create external account directory succeeds");
+    prov_auth::write_secret_file(&f"{remove_outside}/.credentials.json", ext_json.bytes()).expect("write external credentials succeeds");
+    owned_other := f"{remove_home}/.borg/accounts/claude/other";
+    prov_auth::write_secret_file(&f"{owned_other}/.credentials.json", ext_json.bytes()).expect("write owned other credentials succeeds");
+    prov_auth::write_secret_file(&f"{remove_home}/.borg/credentials.json", f"{{\"claude_account_legacy\":\"{remove_outside}\",\"claude_account_other\":\"{owned_other}\",\"claude_subscription_config_dir\":\"{remove_outside}\"}}".bytes()).expect("write external removal store succeeds");
+    mut rm_external := prov_auth::AuthManager::load(env_for(&remove_home)).expect("load external removal manager succeeds");
+    rm_external.remove_account(.Claude, .Subscription, b"legacy", now_ms).expect("remove external named login succeeds");
+    t.check(fs::exists(&remove_outside) && fs::exists(&f"{remove_outside}/.credentials.json"), "oauth removal: a login outside Borg's accounts tree keeps its files");
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");
