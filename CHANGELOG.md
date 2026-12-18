@@ -10,7 +10,7 @@ Git comparison.
 
 - Environment-pinned Claude and ChatGPT logins (`BORG_CLAUDE_CONFIG_DIR`, `BORG_OPENAI_AUTH_FILE`) appear as active environment logins beside saved accounts (or keep a matching saved account active), can restore subscription billing after API-key use, and cannot be removed.
 
-- An external OAuth environment pin with no named accounts also appears as its `$ENV` login, while a pin to the ordinary default path keeps `default`.
+- An external OAuth environment pin with no named accounts appears as its `$ENV` login; with no named accounts, a pin to the ordinary default path keeps `default`, while beside named accounts any unmatched pin is an environment login.
 - Account management documentation now maps the terminal, desktop and mobile surfaces, shared daemon state, and the read-only host environment overrides.
 
 - Removing the active coding plan's last key now hands `active_subscription` to another connected plan or clears it; removing a sole saved key also clears a stale selection.

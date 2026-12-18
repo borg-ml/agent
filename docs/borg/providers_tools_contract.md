@@ -58,10 +58,11 @@ stored selection untouched; switching to the environment login itself is allowed
 saved key. Usage reads can name either a saved key or `$<ENV_VAR>` exactly: saved OpenCode Go keys resolve their own
 credential for `/usage` and automatic comparison without changing the selection; turns stay bound to the credential
 they started with. The OAuth authority overrides `BORG_CLAUDE_CONFIG_DIR` / `BORG_OPENAI_AUTH_FILE` work the same way:
-when the pinned path is not ordinary discovery (`default_claude_dir()` / `default_openai_file()`) and is not one of
-the named logins, `accounts.list` includes an active `env:true` login named `$BORG_CLAUDE_CONFIG_DIR` /
-`$BORG_OPENAI_AUTH_FILE`, and resolved credentials, usage entries and billing labels use that name. This also
-applies with no named logins; a pin naming the ordinary default path keeps the `default` login identity. Selecting that pinned login is allowed without writing the stored selection (for example to
+when the pinned path is not one of the named logins, `accounts.list` includes an active `env:true` login named
+`$BORG_CLAUDE_CONFIG_DIR` / `$BORG_OPENAI_AUTH_FILE`, and resolved credentials, usage entries and billing labels use
+that name. This also applies with no named logins when the pinned path is not ordinary discovery
+(`default_claude_dir()` / `default_openai_file()`). With no named logins, a pin naming the ordinary default path
+keeps the `default` login identity; with named logins present it is still an environment login. Selecting that pinned login is allowed without writing the stored selection (for example to
 return from API-key billing to subscription); selecting a saved login still fails `env_override`, and the
 environment login cannot be removed. When the pinned path matches a saved login, that saved login is shown active. The no-quota coding-plan lanes (GLM, Kimi, Qwen) and Mistral Vibe also resolve and record an
 explicitly named login (active or inactive saved/env) for a report; an absent or unconnected name is refused and

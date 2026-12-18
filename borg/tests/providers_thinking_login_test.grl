@@ -775,6 +775,28 @@ fn lanes_suite(t: &mut Suite) {
             && (default_env.resolve(.Claude, now_ms).expect("resolve default env succeeds").account == "default"),
         "oauth env: a pin naming the default path keeps the default login identity"
     );
+    prov_auth::write_secret_file(&f"{oauth_home}/.claude/.credentials.json", ext_json.bytes()).expect("write named-set default login succeeds");
+    mut named_default_vars := env_for(&oauth_home);
+    named_default_vars.set("BORG_CLAUDE_CONFIG_DIR", &f"{oauth_home}/.claude");
+    mut named_default := prov_auth::AuthManager::load(named_default_vars).expect("load named default env succeeds");
+    nd_accounts := named_default.accounts(.Claude, now_ms);
+    mut nd_env_active := false;
+    mut nd_named_inactive := false;
+    for a in &nd_accounts {
+        if (a.name == "$BORG_CLAUDE_CONFIG_DIR") && a.env && a.active { nd_env_active = true; }
+        if (a.name == "work") && !a.env && !a.active { nd_named_inactive = true; }
+    }
+    t.check(
+        nd_env_active && nd_named_inactive && (nd_accounts.len() == 2)
+            && (named_default.resolve(.Claude, now_ms).expect("resolve named-set default env succeeds").account == "$BORG_CLAUDE_CONFIG_DIR"),
+        "oauth env: a default-path pin beside named logins is still an environment login"
+    );
+    named_default.select_account(.Claude, b"$BORG_CLAUDE_CONFIG_DIR").expect("select default-path env login succeeds");
+    t.check(
+        code_of(named_default.select_account(.Claude, b"work")) == "env_override",
+        "oauth env: a saved login cannot displace the default-path environment pin"
+    );
+    named_default.scope_subscription(.Claude, b"$BORG_CLAUDE_CONFIG_DIR", now_ms).expect("scope default-path env login succeeds");
     t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
     m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom").expect("parse_strategy succeeds")).expect("set_account_strategy succeeds");
     t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");

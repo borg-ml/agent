@@ -1803,7 +1803,7 @@ impl AuthManager {
             return None;
         }
         default_authority := if provider == .Claude { self.default_claude_dir() } else { self.default_openai_file() };
-        if pinned == default_authority {
+        if (pinned == default_authority) && (self.named_logins(provider).len() == 0) {
             return None;
         }
         Some(f"${env_name}")
