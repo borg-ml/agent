@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Rebind six `borg ui` navigation shortcuts in `ui-keys.toml`. Ctrl+Shift+P lists the active keys. Sending, approvals and running cells keep their fixed shortcuts.
+
 - Read and select short mixed Arabic, Hebrew and Latin paragraphs in Linux `borg ui` with FriBidi and DejaVu Sans. Copy keeps the original text order across soft wraps.
 
 - Drop one local PNG or JPEG onto a Linux `borg ui` chat draft. Use Ctrl+Enter or Send to attach it to the next prompt, or Ctrl+Delete to remove it.

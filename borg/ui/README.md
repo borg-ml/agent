@@ -29,6 +29,22 @@ session search, transcript navigation and the cell editor. For example, type
 Enter opens and Esc returns with your draft and focus intact. The picker
 cannot send a draft, run a cell or approve a request.
 
+To change navigation shortcuts, create `~/.config/borg/v2/ui-keys.toml`
+(under `$XDG_CONFIG_HOME` if set) and restart. For example:
+
+```toml
+find = "Ctrl+F"
+next = "Ctrl+J"
+previous = "Ctrl+K"
+```
+
+`earlier`, `later` and `follow` change Page Up, Page Down and End.
+Only `Ctrl+D`, `Ctrl+F`, `Ctrl+J`, `Ctrl+K`, `Ctrl+L` and `Ctrl+U` are
+available (physical US key positions). Omitted actions keep their defaults.
+Invalid entries or collisions, including with defaults, reset the whole map
+for that launch. Remove the file to restore defaults. **Ctrl+Shift+P** stays
+fixed and shows the active shortcuts. Approval and editing keys stay fixed.
+
 If delivery is uncertain, check the list before retrying. Select an existing session with Up/Down
 and open with Enter or click. Escape returns to the
 session list or quits. The transcript tracks fractional wheel deltas directly

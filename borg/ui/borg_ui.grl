@@ -25,7 +25,7 @@ fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
 
 fn new_button(width: i64) -> ui_geometry::Rect { rect(width - 190, 10, 174, 30) }
 
-fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search, first: u64) -> ui_rows::View {
+fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search, keys: ui_switch::Keys, first: u64) -> ui_rows::View {
     width := w.width;
     height := w.height;
     if search.open { search.refresh(app); }
@@ -91,7 +91,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     w.divider(height - 44, EDGE);
     if search.open { w.label(24, height - 17, width - 48, "↑ ↓   Select    Enter   Open    Esc   Cancel", MUTED, 13.0, 450.0); }
     else if app.error.len() > 0 { w.label(24, height - 17, width - 48, &app.error, 0xffb28a, 13.0, 450.0); }
-    else { w.label(24, height - 17, width - 48, "Ctrl+Shift+P   Actions    Ctrl+K   Find    ↑ ↓   Select    Enter   Open    Esc   Quit", MUTED, 13.0, 450.0); }
+    else { w.label(24, height - 17, width - 48, &f"Ctrl+Shift+P   Actions    {ui_switch::hint(keys.find)}   Find    ↑ ↓   Select    Enter   Open    Esc   Quit", MUTED, 13.0, 450.0); }
     w.present();
     list
 }
@@ -116,6 +116,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     w.resize();
     mut reading := false;
     mut opening := false;
+    keys := ui_switch::bindings();
     mut search := ui_switch::new();
     mut drafts := ui_composer::Composer[];
     mut draft: u64 = 0;
@@ -192,13 +193,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if reader.target != 0 && !editing && app.error.len() == 0 {
                     x := (width - (width - 48).min(780)) / 2;
                     w.fill(rect(x, height - 33, width - 2 * x, 30), BG);
-                    hint := if !reader.visible() { "Tab   Next heading    Esc   Draft" }
-                        else { "Enter   Open / toggle    Esc   Draft    Tab / Shift+Tab   Next / previous    Ctrl+C   Copy text" };
-                    w.label(x, height - 17, width - 2 * x, hint, ACCENT, 13.0, 450.0);
+                    hint := if !reader.visible() { f"{ui_switch::hint(keys.next)}   Next heading    Esc   Draft" }
+                        else { f"Enter   Open / toggle    Esc   Draft    {ui_switch::hint(keys.next)} / {ui_switch::hint(keys.previous)}   Next / previous    Ctrl+C   Copy text" };
+                    w.label(x, height - 17, width - 2 * x, &hint, ACCENT, 13.0, 450.0);
                 }
                 if app.live && app.transcript.len() == 0 { w.label(24, 88, width - 48, "No messages yet", MUTED, 15.0, 400.0); }
                 w.present();
-            } else { list = draw(w, app, &mut search, list.first); }
+            } else { list = draw(w, app, &mut search, keys, list.first); }
             app.dirty = false;
         }
         ms := if reader.moving() { app.wait_ms().min(6) } else { app.wait_ms() };
@@ -278,13 +279,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             mods := e.y.to_bits();
             if e.repeat == 0 && (mods & 0xc0) != 0 && (mods & 0xf00) == 0 {
                 if e.code == 19 && (mods & 3) != 0 {
-                    search.palette(reading, reader.target != 0);
+                    search.palette(reading, reader.target != 0, keys);
                     reader.dragging = false;
                     if !reading { w.typing(true); }
                     app.dirty = true;
                     continue;
                 }
-                if e.code == 14 && (mods & 3) == 0 { action = Action::Find; }
                 if e.code == 17 && (mods & 3) == 0 && !reading { action = Action::Create; }
             }
             if reading {
@@ -299,11 +299,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 if e.code == 41 { action = Action::Back; }
-                if e.code == 43 && (mods & 0xfc0) == 0 { action = if (mods & 3) != 0 { Action::Previous } else { Action::Next }; }
                 if e.code == 62 && e.repeat == 0 { action = Action::Cell; }
-                if e.code == 75 { action = Action::Earlier; }
-                if e.code == 78 { action = Action::Later; }
-                if e.code == 77 { action = Action::Follow; }
+            }
+            if action == Action::Idle {
+                action = keys.lookup(e.code, mods, reading);
+                if action != Action::Idle && (mods & 0xc0) != 0 {
+                    if !w.focused_key(&e, 0) { continue; }
+                }
             }
         }
         if action != Action::Idle {
@@ -465,7 +467,8 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser) -> bool {
 fn main() -> u64 {
     args := env::args();
     if args.len() != 1 {
-        println("Usage: borg ui\nBrowse local sessions. Ctrl+Shift+P for actions, Ctrl+K to find, Ctrl+N to create, Up/Down to select, Enter or click to resume, Esc to quit.");
+        keys := ui_switch::bindings();
+        println(f"Usage: borg ui\nBrowse local sessions. Ctrl+Shift+P for actions, {ui_switch::hint(keys.find)} to find, Ctrl+N to create, Up/Down to select, Enter or click to resume, Esc to quit.");
         return if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { 0 } else { 2 };
     }
     let Some(browser) = ui_sessions::Browser::open() else {

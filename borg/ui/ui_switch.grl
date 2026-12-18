@@ -1,5 +1,8 @@
 module ui_switch;
 use borg_types;
+use borg_config;
+use borg_paths;
+use fs;
 use ui_edit;
 use ui_sessions;
 use ui_type;
@@ -24,6 +27,82 @@ use ui_window;
 @copy pub enum Action { Idle, Find, Create, Back, Next, Previous, Earlier, Later, Follow, Cell }
 @copy pub struct Item { pub action: Action, pub title: &static str, pub hint: &static str }
 
+// Only these six actions may be rebound. Keep the palette and all consent,
+// editing and session-changing shortcuts outside the override table.
+@copy pub struct Keys {
+    pub find: u32 = 14,
+    pub next: u32 = 43,
+    pub previous: u32 = 299,
+    earlier: u32 = 75,
+    later: u32 = 78,
+    follow: u32 = 77
+}
+
+// A–Z scancodes denote Ctrl+letter. 299 tags Shift+Tab (256 + SDL scancode 43).
+pub fn hint(code: u32) -> &static str {
+    match code {
+        7 => "Ctrl+D", 9 => "Ctrl+F", 13 => "Ctrl+J", 14 => "Ctrl+K",
+        15 => "Ctrl+L", 24 => "Ctrl+U",
+        43 => "Tab", 299 => "Shift+Tab", 75 => "Page Up", 78 => "Page Down", 77 => "End", _ => ""
+    }
+}
+
+fn parse_keys(data: &[u8]) -> Keys? {
+    if !data.is_utf8() { return None; }
+    table := borg_config::parse_toml(&data.text()) ?? return None;
+    mut keys := Keys { .. };
+    entries := match table { .Table(list) => list, _ => { return None; } };
+    for entry in &entries {
+        value := match &entry.value { .Str(s) => s, _ => { return None; } };
+        mut key: u32 = 0;
+        for code in [7u32, 9, 13, 14, 15, 24] {
+            if hint(code) == value { key = code; break; }
+        }
+        if key == 0 { return None; }
+        match entry.key {
+            "find" => { keys.find = key; }, "next" => { keys.next = key; },
+            "previous" => { keys.previous = key; }, "earlier" => { keys.earlier = key; },
+            "later" => { keys.later = key; }, "follow" => { keys.follow = key; },
+            _ => { return None; }
+        }
+    }
+    all := [keys.find, keys.next, keys.previous, keys.earlier, keys.later, keys.follow];
+    for i in all.len() { for j in i { if all[i] == all[j] { return None; } } }
+    Some(keys)
+}
+
+pub fn bindings() -> Keys {
+    path := fs::join(&borg_paths::config_dir(), b"ui-keys.toml");
+    info := fs::metadata(&path.bytes) ?? return Keys { .. };
+    if info.is_file() && info.size <= 4096 {
+        data := fs::read(&path.bytes) ?? [];
+        if data.len() == info.size {
+            if let Some(keys) = parse_keys(&data) { return keys; }
+        }
+    }
+    println("borg ui: invalid or conflicting ui-keys.toml; using default shortcuts");
+    Keys { .. }
+}
+
+impl Keys {
+    pub fn lookup(&self, code: u32, mods: u32, reading: bool) -> Action {
+        ctrl := (mods & 0xc0) != 0 && (mods & 0x4f03) == 0;
+        key := if ctrl && code >= 4 && code <= 29 { code }
+            else if (mods & 0x4fc0) != 0 { return .Idle; }
+            else if code == 43 && (mods & 3) != 0 { 299u32 }
+            else if code == 43 || code == 75 || code == 78 || code == 77 { code }
+            else { return .Idle; };
+        if key == self.find { return .Find; }
+        if !reading { return .Idle; }
+        if key == self.next { return .Next; }
+        if key == self.previous { return .Previous; }
+        if key == self.earlier { return .Earlier; }
+        if key == self.later { return .Later; }
+        if key == self.follow { return .Follow; }
+        .Idle
+    }
+}
+
 pub struct Search {
     pub actions: Item[],
     pub open: bool = false,
@@ -38,19 +117,19 @@ pub fn new() -> Search {
 }
 
 impl Search {
-    pub fn palette(&mut self, reading: bool, focused: bool) {
+    pub fn palette(&mut self, reading: bool, focused: bool, keys: Keys) {
         self.open = true;
-        self.actions.push(Item { action: .Find, title: "Find session", hint: "Ctrl+K" });
+        self.actions.push(Item { action: .Find, title: "Find session", hint: hint(keys.find) });
         if !reading {
             self.actions.push(Item { action: .Create, title: "New local session", hint: "Ctrl+N" });
             return;
         }
         self.actions.push(Item { action: .Back, title: if focused { "Focus draft" } else { "Show sessions" }, hint: "Esc" });
-        self.actions.push(Item { action: .Next, title: "Next transcript heading", hint: "Tab" });
-        self.actions.push(Item { action: .Previous, title: "Previous transcript heading", hint: "Shift+Tab" });
-        self.actions.push(Item { action: .Earlier, title: "Scroll up", hint: "Page Up" });
-        self.actions.push(Item { action: .Later, title: "Scroll down", hint: "Page Down" });
-        self.actions.push(Item { action: .Follow, title: "Follow latest message", hint: "End" });
+        self.actions.push(Item { action: .Next, title: "Next transcript heading", hint: hint(keys.next) });
+        self.actions.push(Item { action: .Previous, title: "Previous transcript heading", hint: hint(keys.previous) });
+        self.actions.push(Item { action: .Earlier, title: "Scroll up", hint: hint(keys.earlier) });
+        self.actions.push(Item { action: .Later, title: "Scroll down", hint: hint(keys.later) });
+        self.actions.push(Item { action: .Follow, title: "Follow latest message", hint: hint(keys.follow) });
         self.actions.push(Item { action: .Cell, title: "Edit latest cell", hint: "F5" });
     }
 
