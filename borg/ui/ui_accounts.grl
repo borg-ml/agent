@@ -416,7 +416,8 @@ fn parse_account(a: &json::Value) -> Account {
                 banked = parse_banked(u);
                 banked_count = int_at(u, "banked_count");
                 if (banked_count == 0) && (banked.len() > 0) { banked_count = banked.len().i64(); }
-                stale_err := text_at(u, "stale_error");
+                mut stale_err := text_at(u, "stale_error");
+                if stale_err.len() == 0 { stale_err = text_at(a, "stale_error"); }
                 match u.get("windows") {
                     Some(ws) => {
                         match ws.as_array() {
