@@ -506,7 +506,20 @@ function reduceFrame(s: BorgClientSnapshot, kind: number, lane: number, payload:
         for (const x of chunks) data.set(x.data, x.offset);
         view = { transferId: id, totalLen, receivedLen, chunks: [], data };
       }
-      return { ...s, blobs: withEntry(s.blobs, id, view) };
+      // A new request has a fresh transfer ID, even for a previously viewed
+      // image. Bound retained downloads across long-lived mobile sessions.
+      const blobs = new Map(s.blobs);
+      blobs.delete(id);
+      blobs.set(id, view);
+      let retained = 0;
+      for (const blob of blobs.values()) retained += blob.receivedLen;
+      for (const [key, blob] of blobs) {
+        if (blobs.size <= 32 && retained <= MAX_BLOB_BYTES) break;
+        if (key === id) break;
+        blobs.delete(key);
+        retained -= blob.receivedLen;
+      }
+      return { ...s, blobs };
     }
     case K.TranscriptResult: {
       const t = P.TranscriptResult.decode(lane, payload);

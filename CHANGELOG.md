@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Limit the TypeScript client’s recent download cache to 32 transfers and 64 MiB of payload.
+
 - Read and select full published Python, JavaScript, TypeScript and HTML source and cell output in the mobile transcript.
 
 - Fix fresh mobile installs by using the published Expo 58-compatible `react-native-screens` 4.30 line.
