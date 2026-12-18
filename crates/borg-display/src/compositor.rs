@@ -11,7 +11,7 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmNode;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::renderer::gles::{GlesRenderer, ffi};
-use smithay::backend::renderer::{ImportDma, utils::on_commit_buffer_handler};
+use smithay::backend::renderer::{ImportDma, Renderer, utils::on_commit_buffer_handler};
 use smithay::desktop::{
     PopupKind, PopupManager, Space, Window, WindowSurfaceType, find_popup_root_surface,
     get_popup_toplevel_coords,
@@ -80,6 +80,7 @@ pub(crate) struct State {
     pub(crate) renderer_info: RendererInfo,
     pub(crate) reset_probe: Option<crate::gpu::ResetStatus>,
     pub(crate) reset_gate: crate::gpu::ResetGate,
+    buffers_destroyed: bool,
     pub(crate) context_owner: Option<crate::gpu::ContextOwner>,
     pub(crate) pointer_location: Point<f64, Logical>,
     /// The cursor the focused client asked for, drawn into screenshots on request.
@@ -360,6 +361,7 @@ pub(crate) fn run() -> Result<()> {
         size: args.size,
         renderer,
         reset_gate: Default::default(),
+        buffers_destroyed: false,
         reset_probe,
         context_owner,
         renderer_info: renderer_info.clone(),
@@ -413,6 +415,17 @@ impl State {
         }
         self.space.refresh();
         self.popups.cleanup();
+        // We render only on capture. Drain dead DMA-BUF imports even if no
+        // screenshot follows, after dispatch has dropped the buffer owners.
+        if std::mem::take(&mut self.buffers_destroyed) {
+            let _ = self.reset_gate.check(|| {
+                let status = crate::gpu::reset_status(&mut self.renderer, self.reset_probe)?;
+                if status == 0 {
+                    self.renderer.cleanup_texture_cache()?;
+                }
+                Ok(status)
+            });
+        }
         let _ = self.display_handle.flush_clients();
     }
 
@@ -625,7 +638,9 @@ impl CompositorHandler for State {
 }
 
 impl BufferHandler for State {
-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {
+        self.buffers_destroyed = true;
+    }
 }
 
 impl ShmHandler for State {

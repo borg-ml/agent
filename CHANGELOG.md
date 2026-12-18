@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Private Wayland displays now release GPU memory from closed windows even when no screenshots are taken.
+
 - Show native text, hand and divider cursors in the desktop client. Moving over an idle cell editor no longer redraws it.
 
 - Drag over local terminal cells and press Ctrl+Shift+C to copy displayed text without concealed characters or escape sequences.
