@@ -33,7 +33,7 @@ Page Up/Down, Home/End or Tab/Shift+Tab move between logins; Left/Right
 switch provider (or click its arrow). Enter switches the highlighted saved
 login, R refreshes usage for the built-in providers, and Esc or Close
 returns without sending anything. Each built-in row shows its own quota
-(`Rolling 20%` means used; `· Stale` or `Error` marks a failed refresh).
+(`Rolling 20%` means 20% remaining; `· Stale` or `Error` marks a failed refresh).
 Highlighting a row (or clicking it once) only selects it for inspection;
 Enter, or clicking the highlighted row again, changes the login for new
 turns. Running turns stay on their original login. An environment API-key
