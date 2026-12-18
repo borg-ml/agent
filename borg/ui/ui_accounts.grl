@@ -132,6 +132,7 @@ pub struct Lane {
     pub usage_summary: string,
     pub usage_detail: string,
     pub usage_stale: bool,
+    pub email: string,
     pub custom: bool = false,
     pub provider_id: string = ""
 }
@@ -460,6 +461,7 @@ fn parse_lane(l: &json::Value) -> Lane {
         usage_summary,
         usage_detail,
         usage_stale,
+        email: text_at(l, "email"),
         custom: false,
         provider_id: "".to_string()
     }
@@ -510,6 +512,7 @@ fn parse_custom_provider(p: &json::Value) -> Lane? {
         usage_summary: "".to_string(),
         usage_detail: "".to_string(),
         usage_stale: false,
+        email: "".to_string(),
         custom: true,
         provider_id: id
     })
@@ -1612,9 +1615,14 @@ impl Accounts {
             w.label(28, 176, width - 56, &empty, MUTED, 14.0, 400.0);
             if self.lane < self.lanes.len() {
                 u := &self.lanes[self.lane];
-                if u.usage_summary.len() > 0 {
-                    w.label(28, 204, width - 56, "Provider usage", MUTED, 12.5, 500.0);
-                    w.label(28, 228, width - 56, &u.usage_summary, TEXT, 15.0, 450.0);
+                if (u.usage_summary.len() > 0) || (u.email.len() > 0) {
+                    mut head := "Provider usage".to_string();
+                    if u.email.len() > 0 {
+                        head.append("   ·   configured email ");
+                        head.append(&u.email);
+                    }
+                    w.label(28, 204, width - 56, &head, MUTED, 12.5, 500.0);
+                    if u.usage_summary.len() > 0 { w.label(28, 228, width - 56, &u.usage_summary, TEXT, 15.0, 450.0); }
                     if u.usage_detail.len() > 0 { w.label(28, 252, width - 56, &u.usage_detail, MUTED, 13.0, 400.0); }
                 }
             }

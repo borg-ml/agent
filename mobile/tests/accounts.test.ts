@@ -168,7 +168,7 @@ describe("accounts model", () => {
         {
           lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [],
           usage: { windows: [{ label: "Weekly", used_percent: 73 }], plan: "Google AI", detail: "agy quota" },
-          stale_error: "timeout",
+          stale_error: "timeout", email: "person@example.test",
         },
       ],
     }).lanes[0]!;
@@ -176,6 +176,7 @@ describe("accounts model", () => {
     expect(google.usageSummary).toBe("Weekly 27% left");
     expect(google.usageDetail).toBe("agy quota · refresh failed: timeout");
     expect(google.usageStale).toBe(true);
+    expect(google.email).toBe("person@example.test");
     const planOnly = parseAccountsModel({
       lanes: [{ lane: "google", label: "Gemini", billing: "subscription", strategy: "manual", accounts: [], usage: { plan: "Pro" } }],
     }).lanes[0]!;
@@ -185,6 +186,7 @@ describe("accounts model", () => {
     const custom = parseAccountsModel(doc).lanes[2]!;
     expect(custom.usageSummary).toBe("");
     expect(custom.usageStale).toBe(false);
+    expect(custom.email).toBe("");
   });
 
   test("blocks saved keys pinched by an environment login but allows selecting the environment login", () => {

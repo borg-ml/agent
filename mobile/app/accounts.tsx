@@ -36,7 +36,7 @@ import {
 import { radius, space, toneColor, usePalette, type Palette } from "../src/theme.ts";
 
 const EMPTY: AccountsModel = { lanes: [], usagePending: false };
-const EMPTY_LANE: AccountLane = { id: "", label: "", billing: "", strategy: "", custom: false, accounts: [], usageSummary: "", usageDetail: "", usageStale: false };
+const EMPTY_LANE: AccountLane = { id: "", label: "", billing: "", strategy: "", custom: false, accounts: [], usageSummary: "", usageDetail: "", usageStale: false, email: "" };
 
 function billingLabel(billing: string): string {
   if (billing === "api_key" || billing === "api-key") return "API key billing";
@@ -612,10 +612,11 @@ export default function Accounts() {
                   ) : null}
                 </View>
               ) : null}
-              {lane.usageSummary ? (
+              {lane.usageSummary || lane.email ? (
                 <Card>
                   <Text style={[s.usage, { color: p.text, fontWeight: "600" }]}>Provider usage</Text>
-                  <Text style={[s.usage, { color: lane.usageStale ? p.warn : p.text }]}>{lane.usageSummary}</Text>
+                  {lane.usageSummary ? <Text style={[s.usage, { color: lane.usageStale ? p.warn : p.text }]}>{lane.usageSummary}</Text> : null}
+                  {lane.email ? <Text style={[s.sub, { color: p.textFaint }]}>Configured email {lane.email}</Text> : null}
                   {lane.usageDetail ? <Text style={[s.sub, { color: lane.usageStale ? p.warn : p.textFaint }]}>{lane.usageDetail}</Text> : null}
                 </Card>
               ) : null}

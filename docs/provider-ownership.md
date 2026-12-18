@@ -67,7 +67,8 @@ interrupt. A steer cancels the active ACP prompt and sends the new instruction
 in the same Antigravity conversation after the old prompt stops. Resolve any
 open Antigravity approval before steering. Quota is read from `agy usage --json`. Set
 `BORG_ANTIGRAVITY_ACCOUNT_EMAIL` in the environment of the Borg client to show
-an email on `/usage`. It's a display label, not a verified Google identity;
+an email on `/usage` and in native provider-usage cards. It's a display label,
+not a verified Google identity;
 update it if you switch accounts. Borg does not read Antigravity's credentials
 or send the label to the provider.
 

@@ -58,6 +58,7 @@ export interface AccountLane {
   readonly usageSummary: string;
   readonly usageDetail: string;
   readonly usageStale: boolean;
+  readonly email: string;
 }
 
 export interface AccountsModel {
@@ -163,7 +164,7 @@ function parseCustomLane(raw: unknown): AccountLane | undefined {
   const label = str(raw, "name") || id;
   return {
     id: `custom:${id}`, label, billing: "api_key", strategy: "", custom: true, providerId: id, accounts,
-    usageSummary: "", usageDetail: "", usageStale: false,
+    usageSummary: "", usageDetail: "", usageStale: false, email: "",
   };
 }
 
@@ -204,6 +205,7 @@ export function parseAccountsModel(result: unknown): AccountsModel {
       usageSummary,
       usageDetail,
       usageStale: staleErr.length > 0,
+      email: str(raw, "email"),
     });
   }
   for (const raw of arr(result, "custom_providers")) {
