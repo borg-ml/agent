@@ -22449,6 +22449,14 @@ impl Daemon {
 
     fn settings_rpc(&mut self, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
         si := self.param_session(params);
+        if method == b"settings.context" {
+            let Some(i) = si else { return derr(b"Choose a session first"); };
+            s := &self.sessions[i];
+            prov := self.provider_id(i);
+            return self.with_context(si, &prov, &s.model, json::Member[
+                jm("session_id", jstr(s.key.bytes())), jm("provider", jstr(prov.bytes())), jm("model", jstr(s.model.bytes()))
+            ]);
+        }
         if method == b"settings.get" {
             if jget_bool(params, b"compact") {
                 if let Some(si_idx) = self.param_session(params) {

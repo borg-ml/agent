@@ -2289,6 +2289,7 @@ pub struct AppController {
     // What the open model picker chooses (PICK_*).
     picker_for: u8,
     context_target: ContextTarget?,
+    next_context_ms: u64,
     // Avoid spamming `models.refresh` before a reply returns.
     catalog_refresh_sent: bool,
     local_catalog_path: u8[],
@@ -2438,6 +2439,7 @@ impl AppController {
             anim_next_ms: 0,
             picker_for: PICK_SESSION,
             context_target: None,
+            next_context_ms: 0,
             catalog_refresh_sent: false,
             local_catalog_path: u8[],
             pending_default_model: u8[],
@@ -6929,6 +6931,14 @@ impl AppController {
 
     // A `borg.control` reply: `result` is the method's result, or the error text when `!ok`.
     pub fn on_rpc_reply(&mut self, method: &[u8], ok: bool, result: &json::Value) {
+        if method == "settings.context" {
+            if ok && (self.session_id.len() == 16) && (text_of(result, "session_id") == format_uuid(&self.session_id))
+                && (text_of(result, "provider") == self.model.header.provider) && (text_of(result, "model") == self.model.header.model) {
+                self.apply_context(result);
+                self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            }
+            return;
+        }
         self.state.dirty.mark(tui_state::DIRTY_OVERLAY | tui_state::DIRTY_STATUS);
         if !ok {
             err := match result.as_str() {
@@ -7278,6 +7288,30 @@ impl AppController {
         self.notice(err, true);
     }
 
+    fn apply_context(&mut self, v: &json::Value) {
+        match opt_u64(v, "context_used") {
+            Some(u) => { self.model.header.context_used = u; },
+            None => {}
+        }
+        match opt_u64(v, "context_max") {
+            Some(mx) => {
+                self.model.header.context_max = mx;
+                checkpoint := text_of(v, "checkpoint");
+                self.model.header.context = tui_chrome::ContextPolicy {
+                    projected: opt_u64(v, "context_budget_used") ?? 0,
+                    limit: opt_u64(v, "context_limit") ?? 0,
+                    default_window: opt_u64(v, "context_default") ?? 0,
+                    ceiling: opt_u64(v, "context_ceiling") ?? 0,
+                    reserve: opt_u64(v, "context_reserve") ?? 0,
+                    background_percent: opt_u64(v, "background_percent") ?? 0,
+                    background_enabled: opt_bool(v, "background_enabled") ?? false,
+                    checkpoint: if checkpoint == "preparing" { tui_chrome::CheckpointState::Preparing } else if checkpoint == "ready" { tui_chrome::CheckpointState::Ready } else { tui_chrome::CheckpointState::Idle }
+                };
+            },
+            None => {}
+        }
+    }
+
     // What `settings.get` (and every `settings.set*`) reports in force.
     fn apply_settings(&mut self, v: &json::Value) {
         rep_sid := text_of(v, "session_id");
@@ -7312,27 +7346,7 @@ impl AppController {
             clamped := tui_chrome::clamp_effort_to(&self.model.settings.values.efforts, &self.model.settings.values.effort, self.model.settings.values.effort_optional);
             self.model.settings.values.effort = clamped;
         }
-        match opt_u64(v, "context_used") {
-            Some(u) => { self.model.header.context_used = u; },
-            None => {}
-        }
-        match opt_u64(v, "context_max") {
-            Some(mx) => {
-                self.model.header.context_max = mx;
-                checkpoint := text_of(v, "checkpoint");
-                self.model.header.context = tui_chrome::ContextPolicy {
-                    projected: opt_u64(v, "context_budget_used") ?? 0,
-                    limit: opt_u64(v, "context_limit") ?? 0,
-                    default_window: opt_u64(v, "context_default") ?? 0,
-                    ceiling: opt_u64(v, "context_ceiling") ?? 0,
-                    reserve: opt_u64(v, "context_reserve") ?? 0,
-                    background_percent: opt_u64(v, "background_percent") ?? 0,
-                    background_enabled: opt_bool(v, "background_enabled") ?? false,
-                    checkpoint: if checkpoint == "preparing" { tui_chrome::CheckpointState::Preparing } else if checkpoint == "ready" { tui_chrome::CheckpointState::Ready } else { tui_chrome::CheckpointState::Idle }
-                };
-            },
-            None => {}
-        }
+        self.apply_context(v);
         match opt_u64(v, "watches_count") {
             Some(wc) => { self.model.watches_count = wc; },
             None => {}
@@ -8087,6 +8101,13 @@ impl AppController {
         }
         if (self.draft_due_ms != 0) && (now_ms >= self.draft_due_ms) {
             self.save_draft_now();
+        }
+        if (now_ms >= self.next_context_ms) && self.needs_context_update() {
+            self.next_context_ms = now_ms + 2000;
+            if !self.rpc_pending("settings.context") && !self.rpc_pending("settings.get") {
+                params := self.session_params();
+                self.call_rpc("settings.context", &params);
+            }
         }
         self.step_git_jobs(now_ms);
         self.refresh_git_async(now_ms);
@@ -11307,12 +11328,19 @@ impl AppController {
         (tag == 0) || (tag == 8)
     }
 
+    fn needs_context_update(&self) -> bool {
+        c := self.model.header.context;
+        ((c.checkpoint == .Preparing) || self.turn_active()) && (c.limit != 0)
+            && (self.session_id.len() == 16) && (self.client != 0) && self.connected()
+    }
+
     // Milliseconds until the controller needs to run again, or -1 to sleep until input: idle
     // (no animation, no easing, no pending ESC, no notice expiry, no sign-in, no ultrathink)
     // never wakes.
     pub fn next_timeout(&self, now_ms: u64) -> i32 {
         never: u64 = u64::MAX;
         mut due := self.state.pulse.next_wake_ms(now_ms, self.animate_child_spinner()) ?? never;
+        if self.needs_context_update() { due = due.min(self.next_context_ms); }
         if self.cell.deadline != 0 { due = due.min(self.cell.deadline); }
         if self.viewer.delay() != never { due = due.min(now_ms + self.viewer.delay()); }
         if self.wheel.is_active() {
