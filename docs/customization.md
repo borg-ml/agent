@@ -126,7 +126,9 @@ stale form cannot overwrite a provider changed elsewhere. Unrelated settings
 survive saves; comments in `agent.toml` are not kept. Each connection is stored as a
 `[custom_providers.<id>]` table (`name`, `base_url`, `api_format`, `keys`,
 `active_key`, `models`); see
-[`configs/agent.example.toml`](../configs/agent.example.toml).
+[`configs/agent.example.toml`](../configs/agent.example.toml). Renaming a
+custom provider's id moves its named keys with it and removes the old
+table; clearing its authentication deletes its saved keys.
 
 Custom connections speak OpenAI-compatible Chat Completions
 (`api_format = "openai"`, the default) or Anthropic Messages

@@ -1596,6 +1596,11 @@ fn or_default(value: string, fallback: string) -> string {
     fallback
 }
 
+// Where the credential store keeps a custom provider's named key.
+pub fn custom_key_slot(id: &[u8], name: &[u8]) -> string {
+    f"custom_provider_{id.text()}_key_{name.text()}"
+}
+
 impl AuthManager {
     pub fn load(vars: EnvVars) -> AuthError!AuthManager {
         home := vars.get("HOME");
@@ -1848,6 +1853,21 @@ impl AuthManager {
             return self.env.get(env_name.bytes());
         }
         self.named_key_secret(registry, name)
+    }
+
+    // Moves a custom provider's named keys to its new id in one locked credential-store update.
+    pub fn rename_custom_keys(&mut self, from_id: &[u8], to_id: &[u8], keys: &string[]) -> AuthError!() {
+        mut sets := prov_types::Header[];
+        mut removes := string[];
+        for k in keys {
+            old_slot := custom_key_slot(from_id, k.bytes());
+            secret := self.store.get(old_slot.bytes());
+            if secret.len() > 0 {
+                sets.push(kv(&custom_key_slot(to_id, k.bytes()), &secret.bytes()));
+            }
+            removes.push(old_slot);
+        }
+        self.write_store(&sets, &removes)
     }
 
     fn key_credential(&self, provider: Provider, registry: &[u8]) -> AuthError!Credential {

@@ -963,6 +963,20 @@ fn test_control(t: &mut Tally, mock: &str) {
     control(&mut ctl, &mut d, t, "accounts.custom_key.switch", "{\"provider_id\":\"myco\",\"name\":\"work\"}", &none);
     cr := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.remove", "{\"provider_id\":\"myco\",\"name\":\"alt\"}", &none);
     check(t, contains(json::to_text(&cr).bytes(), b"\"name\":\"work\",\"active\":true") && !contains(json::to_text(&cr).bytes(), b"\"alt\""), "accounts: switching and removing custom keys");
+    dup_cp := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"id\":\"myco\",\"name\":\"Clobber\",\"base_url\":\"https://evil.invalid/v1\"}", &none);
+    check(t, !rt_daemon::jget_bool(&dup_cp, b"ok") && contains(text_at(&dup_cp, b"error").bytes(), b"already exists"), "accounts: saving a new custom provider onto an existing id is refused");
+    renamed_cp := control_ok(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"original\":\"myco\",\"id\":\"myco2\",\"name\":\"MyCo Renamed\",\"base_url\":\"https://api.myco.dev/v1\",\"models\":[{\"id\":\"m1\",\"context_window\":1000}]}", &none);
+    cps_r := json::to_text(&sub(&renamed_cp, b"custom_providers"));
+    cred_r := read_text(&f"{root}/home/.borg/credentials.json");
+    check(t, contains(cps_r.bytes(), b"\"id\":\"myco2\"") && !contains(cps_r.bytes(), b"\"id\":\"myco\"") && contains(cps_r.bytes(), b"\"name\":\"work\",\"active\":true"), f"accounts: renaming a custom provider keeps its active login ({cps_r})");
+    check(t, contains(cred_r.bytes(), b"\"custom_provider_myco2_key_work\":\"sk-myco-0123456789abcdef\"") && !contains(cred_r.bytes(), b"\"custom_provider_myco_key_work\"") && contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"myco2") && !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[custom_providers.myco]"), "accounts: rename moves secrets under one store update and removes the old provider table");
+    old_after_rename := control(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco\",\"name\":\"ghost\",\"api_key\":\"sk-ghost\"}", &none);
+    check(t, !rt_daemon::jget_bool(&old_after_rename, b"ok"), "accounts: the renamed provider's old id is gone");
+    cleared := control_ok(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"original\":\"myco2\",\"id\":\"myco2\",\"name\":\"MyCo Renamed\",\"base_url\":\"https://api.myco.dev/v1\",\"api_key_env\":\"\",\"models\":[{\"id\":\"m1\"}]}", &none);
+    cps_c := json::to_text(&sub(&cleared, b"custom_providers"));
+    check(t, contains(cps_c.bytes(), b"\"id\":\"myco2\"") && !contains(cps_c.bytes(), b"work") && !contains(cps_c.bytes(), b"masked") && !contains(cps_c.bytes(), b"\"active\":true") && !contains(read_text(&f"{root}/home/.borg/credentials.json").bytes(), b"sk-myco"), "accounts: clearing custom authentication removes saved keys from config and store");
+    readded := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco2\",\"name\":\"fresh\",\"api_key\":\"sk-reborn\"}", &none);
+    check(t, contains(json::to_text(&readded).bytes(), b"\"name\":\"fresh\",\"active\":true"), "accounts: a key can be added after clearing custom authentication");
     sg := control_ok(&mut ctl, &mut d, t, "accounts.strategy", "{\"lane\":\"claude\",\"strategy\":\"manual\"}", &none);
     check(t, text_at(&lane_of(&sub(&sg, b"lanes"), b"claude"), b"strategy") == "manual", "accounts: the switching strategy");
 

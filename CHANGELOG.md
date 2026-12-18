@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Renaming a custom provider keeps its named keys and removes the old entry; clearing its authentication removes saved keys. Duplicate provider ids are refused.
+
 - Mistral Vibe logins rotate under automatic switching like the other no-quota plans, using last-selected order.
 
 - Running turns on keyed chat lanes and custom providers keep their starting login mid-turn; changing the selected account affects new turns only, removing or replacing the running key fails explicitly, and a stale quota error cannot mark a newer selection spent.

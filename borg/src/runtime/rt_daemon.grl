@@ -8206,7 +8206,7 @@ impl Daemon {
         if self.sessions[si].turn.active {
             if let Some(login) = &self.sessions[si].turn.key_login {
                 if login.scope == scope {
-                    key := auth.store_value(custom_key_slot(cp.id.bytes(), login.account.bytes()).bytes());
+                    key := auth.store_value(prov_auth::custom_key_slot(cp.id.bytes(), login.account.bytes()).bytes());
                     if (key.len() == 0) || (login.key_digest != sha256(key.bytes())) {
                         return derr(b"The login for this turn changed. Check /login and retry.");
                     }
@@ -8216,7 +8216,7 @@ impl Daemon {
         }
         mut key := "".text();
         if cp.active_key.len() > 0 {
-            key = auth.store_value(custom_key_slot(cp.id.bytes(), cp.active_key.bytes()).bytes());
+            key = auth.store_value(prov_auth::custom_key_slot(cp.id.bytes(), cp.active_key.bytes()).bytes());
         }
         if (key.len() > 0) && self.sessions[si].turn.active {
             self.sessions[si].turn.login = None;
@@ -21239,7 +21239,7 @@ impl Daemon {
         for cp in &self.settings.custom_providers {
             mut keys := json::Value[];
             for k in &cp.keys {
-                secret := auth.store_value(custom_key_slot(cp.id.bytes(), k.bytes()).bytes());
+                secret := auth.store_value(prov_auth::custom_key_slot(cp.id.bytes(), k.bytes()).bytes());
                 keys.push(jobj(json::Member[jm("name", jstr(k.bytes())), jm("active", jbool(k == cp.active_key)), jm("masked", jstr(mask_secret(secret.bytes()).bytes()))]));
             }
             mut models := json::Value[];
@@ -21786,14 +21786,28 @@ impl Daemon {
         if !borg_config::valid_provider_id(&id) {
             return derr(b"provider id must be 1..40 of [a-z0-9_-]");
         }
+        original := jget_str(params, b"original").bytes().trim().to_lower().text();
+        if (original != id) && self.find_custom(id.bytes()).is_some() {
+            return derr(f"A provider with ID {id} already exists. Choose another ID.".bytes());
+        }
+        mut cp := borg_config::CustomProvider { id: id.bytes().text(), name: "".to_string(), base_url: "".to_string(), api_format: "openai".to_string(), keys: string[], active_key: "".to_string(), models: borg_config::CustomModel[] };
+        mut old_keys := string[];
+        if original.len() > 0 {
+            match self.find_custom(original.bytes()) {
+                Some(src) => {
+                    old_keys = copy_strings(&src.keys);
+                    cp = src;
+                    cp.id = id.bytes().text();
+                },
+                None => {
+                    return derr(f"Unknown custom provider {original}".bytes());
+                }
+            }
+        }
         base_url := jget_str(params, b"base_url").bytes().trim().text();
         if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
             return derr(b"base_url must be an http(s) URL");
         }
-        mut cp := match self.find_custom(id.bytes()) {
-            Some(c) => c,
-            None => borg_config::CustomProvider { id: id.bytes().text(), name: "".to_string(), base_url: "".to_string(), api_format: "openai".to_string(), keys: string[], active_key: "".to_string(), models: borg_config::CustomModel[] }
-        };
         cp.base_url = base_url;
         mut name := jget_str(params, b"name").bytes().trim().text();
         if name.len() == 0 {
@@ -21824,23 +21838,56 @@ impl Daemon {
             }
             cp.models = models;
         }
+        // TUI sends `api_key_env` whenever the draft's authentication was replaced or cleared.
+        replace_auth := params.get("api_key_env").is_some();
+        if replace_auth {
+            cp.keys = string[];
+            cp.active_key = "".to_string();
+        }
         key := jget_str(params, b"api_key").bytes().trim().text();
+        mut key_name := "".to_string();
         if key.len() > 0 {
-            mut key_name := jget_str(params, b"key_name").bytes().trim().text();
+            key_name = jget_str(params, b"key_name").bytes().trim().text();
             if key_name.len() == 0 {
                 key_name = "default".to_string();
             }
             if !prov_auth::valid_account_name(key_name.bytes()) {
                 return derr(f"invalid key name {key_name}".bytes());
             }
-            self.store_secret(custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes())?;
             if !cp.keys.contains(&key_name) {
                 cp.keys.push(key_name.bytes().text());
             }
-            cp.active_key = key_name;
+            cp.active_key = key_name.bytes().text();
         }
         if (cp.active_key.len() == 0) && (cp.keys.len() > 0) {
             cp.active_key = cp.keys[0].bytes().text();
+        }
+        renamed := (original.len() > 0) && (original != id);
+        if renamed {
+            // The new table exists before its credential-store entries move; the old table is
+            // removed only after the move succeeds.
+            self.put_custom(&cp)?;
+            if replace_auth {
+                for k in &old_keys {
+                    self.store_secret(prov_auth::custom_key_slot(original.bytes(), k.bytes()).bytes(), b"")?;
+                }
+            } else {
+                mut auth := self.auth()?;
+                auth_ok(auth.rename_custom_keys(original.bytes(), id.bytes(), &old_keys))?;
+            }
+            if key.len() > 0 {
+                self.store_secret(prov_auth::custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes())?;
+            }
+            old_path := string["custom_providers".to_string(), original.bytes().text()];
+            return self.edit_user_config(&old_path, None);
+        }
+        if replace_auth {
+            for k in &old_keys {
+                self.store_secret(prov_auth::custom_key_slot(id.bytes(), k.bytes()).bytes(), b"")?;
+            }
+        }
+        if key.len() > 0 {
+            self.store_secret(prov_auth::custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes())?;
         }
         self.put_custom(&cp)
     }
@@ -21852,7 +21899,7 @@ impl Daemon {
         if !prov_auth::valid_account_name(name.bytes()) || name.bytes().starts_with(b"used_") {
             return derr(f"invalid key name {name}".bytes());
         }
-        slot := custom_key_slot(cp.id.bytes(), name.bytes());
+        slot := prov_auth::custom_key_slot(cp.id.bytes(), name.bytes());
         if method == b"accounts.custom_key.add" {
             key := jget_str(params, b"api_key").bytes().trim().text();
             if key.len() == 0 {
@@ -21898,7 +21945,7 @@ impl Daemon {
             id := jget_str(params, b"id");
             cp := self.find_custom(id.bytes()) ?? return derr(f"unknown custom provider {id}".bytes());
             for k in &cp.keys {
-                self.store_secret(custom_key_slot(cp.id.bytes(), k.bytes()).bytes(), b"")?;
+                self.store_secret(prov_auth::custom_key_slot(cp.id.bytes(), k.bytes()).bytes(), b"")?;
             }
             path := string["custom_providers".to_string(), cp.id.bytes().text()];
             return self.edit_user_config(&path, None);
@@ -23606,11 +23653,6 @@ fn lane_endpoint(p: &[u8]) -> &static str {
         "vercel" => "https://ai-gateway.vercel.sh/v1",
         _ => "https://api.mistral.ai/v1"
     }
-}
-
-// Where the credential store keeps a custom provider's named key.
-fn custom_key_slot(id: &[u8], name: &[u8]) -> string {
-    f"custom_provider_{id.text()}_key_{name.text()}"
 }
 
 // The parameters of a `borg.control` call: its JSON object payload (empty = `{}`), with the
