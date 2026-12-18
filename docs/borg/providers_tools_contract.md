@@ -109,7 +109,7 @@ selection to the next key.
 | Codex API key | `${CODEX_HOME:-~/.codex}/auth.json` → `OPENAI_API_KEY` field (after the OpenAI key registry) |
 | OpenCode | `$OPENCODE_AUTH_CONTENT` (inline JSON) else `${XDG_DATA_HOME:-~/.local/share}/opencode/auth.json`; Go key at `["opencode-go"]["key"]`, Zen key at `["opencode"]["key"]` |
 | Antigravity | none — the `agy` CLI owns its login (`agy acp --login`); Borg removes `GEMINI_API_KEY`/`GOOGLE_API_KEY` from its env |
-| Grok, Muse | none — `grok login` / `muse login` run the vendor sign-in; borgd has no Grok or Muse inference route |
+| Grok, Muse | none — `grok login` / `muse login` run the vendor sign-in; Grok has no borgd inference route, Muse runs through `muse acp` (§4.1) |
 
 ---
 
@@ -402,10 +402,16 @@ Anthropic-style `cache_control` markers only on OpenRouter for `anthropic/*`, `g
 |---|---|
 | Antigravity (Gemini) | `agy acp --sandbox [--dangerously-skip-permissions]` (the flag with Full Access) — **ACP v1 JSON-RPC 2.0 NDJSON over stdio** |
 | OpenCode | HTTP lanes only (§3.1, §3.2); no `opencode` CLI route |
-| Grok Build, Muse Code | sign-in only (`grok login`, `muse login`); no agent loop |
+| Muse Code | `muse acp --trust-workspace [-c reasoning_effort=...]` — **ACP v1**; model/mode are session config options, effort is spawn-time host config (an effort change respawns the agent) |
+| Grok Build | sign-in only (`grok login`); no agent loop |
 
-Only Antigravity speaks ACP. `prov_acp` is a generic ACP adapter; its vendor entry (`prov_acp::Vendor`) carries only
-the `_meta` key and the steer-continuity flag. Do not claim ACP support for a CLI without verifying its `initialize` reply.
+Antigravity and Muse Code speak ACP. `prov_acp` is a generic ACP adapter; its vendor entry (`prov_acp::Vendor`) carries only
+the `_meta` key, the steer-continuity flag, and whether the model is a config option. Muse's verified `initialize` reply
+(protocol 1) advertises no `systemPrompt.append` `_meta`, so the system prompt is prepended to the first prompt; its
+`session/new` result lists `configOptions` (mode: `allowAll`/`promptUnmatched`/`onRequest`/`denyUnmatched`, model: the
+visible Muse models) instead of `models.availableModels`, the model is set with `session/set_config_option`
+(`configId: "model"`), modes with `session/set_mode`, and `session/set_model` is method-not-found. Do not claim ACP
+support for a CLI without verifying its `initialize` reply.
 
 ### 4.2 Antigravity ACP handshake & turn (exact)
 

@@ -800,7 +800,8 @@ struct AcpRun {
     mismatches: u64,
     events: prov_acp::AcpEvent[],
     history: prov_acp::HistoryEntry[],
-    mode: string
+    mode: string,
+    models: string[]
 }
 
 fn borg_mcp() -> prov_acp::McpServerSpec[] {
@@ -850,12 +851,14 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
     mut lines := string[];
     mut feed := prov_types::LineFeed::new();
     feed.push(&data, &mut lines);
+    is_config_model := vendor.config_model;
     mut client := prov_acp::AcpClient::new(vendor);
     mut run := AcpRun {
         mismatches: 0,
         events: prov_acp::AcpEvent[],
         history: prov_acp::HistoryEntry[],
         mode: "".text(),
+        models: string[],
     };
     mut cancelled := false;
     for record_text in &lines {
@@ -883,6 +886,8 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
             ours = client.new_session("/workspace", &borg_mcp(), "You are Borg.");
         } else if method == "session/set_model" {
             ours = client.set_model(&prov_types::text_of(&params, "modelId")).expect("set_model succeeds");
+        } else if method == "session/set_config_option" {
+            ours = client.set_config_model(&prov_types::text_of(&params, "value")).expect("set_config_model succeeds");
         } else if method == "session/set_mode" {
             ours = client.set_mode(&prov_types::text_of(&params, "modeId"));
         } else if method == "session/cancel" {
@@ -892,7 +897,29 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
             if cancelled {
                 ours = client.steer(steer).expect("steer succeeds");
             } else {
-                ours = client.prompt(&prompt_parts(&params)).expect("prompt succeeds");
+                mut parts := prompt_parts(&params);
+                if is_config_model {
+                    // The golden prompt carries the system prefix the client prepends itself.
+                    mut stripped := prov_types::ContentPart[];
+                    for part in &parts {
+                        match part {
+                            .Text(t) => {
+                                mut s := t.text();
+                                prefix := "You are Borg.\n\n";
+                                if s.bytes().starts_with(prefix.bytes()) {
+                                    s = s.bytes()[prefix.len()..].text();
+                                }
+                                stripped.push(.Text(s));
+                            },
+                            .Image(ip) => {
+                                stripped.push(.Image(prov_types::ImagePart { media_type: ip.media_type.bytes().text(), data: ip.data.bytes().text() }));
+                            },
+                            _ => {}
+                        }
+                    }
+                    parts = stripped;
+                }
+                ours = client.prompt(&parts).expect("prompt succeeds");
             }
         } else {
             // A reply to the agent's latest permission request, approved by the human.
@@ -918,6 +945,7 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
     }
     run.history = client.history.replace(prov_acp::HistoryEntry[]);
     run.mode = client.current_mode.text();
+    run.models = client.models.replace(string[]);
     run
 }
 
@@ -1050,6 +1078,32 @@ fn acp_suite(t: &mut Suite) {
     }
     t.check(saw_raw_in && saw_content, "acp tool_call preserves rawInput and tool_call_update content text");
 
+    muse := run_acp(t, "acp/session_muse.ndjson", prov_acp::muse(), "");
+    t.check(muse.mismatches == 0, "acp muse client lines match golden");
+    t.eq(
+        &acp_text(&muse.events, false),
+        "Mock Muse reply to: Describe this image.",
+        "acp muse reply"
+    );
+    t.eq(
+        &acp_summary(&muse.events),
+        "initialize;session/new;session/set_config_option;thinking Considering the request.;done end_turn;",
+        "acp muse event sequence"
+    );
+    t.eq(&muse.mode, "onRequest", "acp muse mode tracked");
+    mut muse_models := "".text();
+    for m in &muse.models {
+        if muse_models.len() > 0 {
+            muse_models.append(",");
+        }
+        muse_models.append(m);
+    }
+    t.eq(
+        &muse_models,
+        "muse-wonder-1.0,muse-ember-1.1,muse-ember-1.0,muse-spark-1.3,muse-spark-1.2",
+        "acp muse models parsed from configOptions"
+    );
+
     // Rich ACP tool_call with locations + rawInput line range + diff content block.
     mut rich_client := prov_acp::AcpClient::new(prov_acp::antigravity());
     rich_client.session_id = "s1".text();
@@ -1105,7 +1159,7 @@ fn acp_suite(t: &mut Suite) {
     );
 
     // Without the continuity block the agent replays the omitted step; the replay is suppressed.
-    plain := prov_acp::Vendor { meta_key: "antigravity".text(), steer_continuity: false };
+    plain := prov_acp::Vendor { meta_key: "antigravity".text(), steer_continuity: false, config_model: false };
     duplicate := run_acp(
         t,
         "acp/cancel_omit_history_duplicate.ndjson",

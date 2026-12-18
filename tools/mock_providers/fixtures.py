@@ -151,8 +151,11 @@ def http_fixtures():
     return out
 
 
-def acp_transcript(scenario, script):
-    client = mock_acp.AcpClient([sys.executable, os.path.join(HERE, "mock_acp.py"), "acp", "--scenario", scenario])
+def acp_transcript(scenario, script, vendor="antigravity"):
+    argv = [sys.executable, os.path.join(HERE, "mock_acp.py"), "acp", "--scenario", scenario]
+    if vendor != "antigravity":
+        argv += ["--vendor", vendor]
+    client = mock_acp.AcpClient(argv)
     try:
         script(client)
     finally:
@@ -217,7 +220,18 @@ def acp_fixtures():
         steer(client, sid, "Summarize the workspace.",
               continuity_block(mock_acp.STEER_STEP_TEXT) + "Also mention the tests.")
 
-    return {"acp/session_normal.ndjson": acp_transcript("normal", normal),
+    def muse(client):
+        client.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"session": {"compaction": {}}},
+                                   "clientInfo": {"name": "borg", "version": "2.0.0"}})
+        sid = client.call("session/new", {"cwd": "/workspace", "mcpServers": [
+            {"name": "borg_agent", "command": "/usr/bin/borg", "args": ["__agent-mcp"],
+             "env": [{"name": "BORG_AGENT_TOOL_PROVIDER", "value": "antigravity"}]}]})["sessionId"]
+        client.call("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "muse-spark-1.3"})
+        # No systemPrompt append support: the Borg client prepends its system prompt itself.
+        client.call("session/prompt", text_prompt(sid, "You are Borg.\n\nDescribe this image."))
+
+    return {"acp/session_muse.ndjson": acp_transcript("normal", muse, vendor="muse"),
+            "acp/session_normal.ndjson": acp_transcript("normal", normal),
             "acp/session_permission.ndjson": acp_transcript("permission", permission),
             "acp/cancel_omit_history_duplicate.ndjson": acp_transcript("cancel-omit-history", omit_without_block),
             "acp/cancel_omit_history_continuity.ndjson": acp_transcript("cancel-omit-history", omit_with_block)}

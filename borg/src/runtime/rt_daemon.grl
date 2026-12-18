@@ -1928,6 +1928,8 @@ struct Session {
     baseline_effort: string,
     // `model@effort` last selected on the session's ACP agent.
     acp_model: string,
+    // The effort the session's live Muse ACP process was spawned with (host-level `-c` config).
+    acp_effort: string,
     // The default `agy` ACP agent was started with `--dangerously-skip-permissions`.
     acp_full: bool,
     // `Daemon.acp_auth_gen` at which the session's live ACP process was started/adopted.
@@ -3891,6 +3893,7 @@ impl Daemon {
             access,
             baseline_effort: "".to_string(),
             acp_model: "".to_string(),
+            acp_effort: "".to_string(),
             acp_full: false,
             acp_auth_gen: 0,
             context_used,
@@ -6846,7 +6849,7 @@ impl Daemon {
             self.sessions[si].effort = m.effort_bytes().trim().to_lower().text();
             self.save_session_prefs(si);
         }
-        if !existed && !r.duplicate && self.cfg.warm_acp && self.is_acp(si) {
+        if !existed && !r.duplicate && self.cfg.warm_acp && self.is_agy_acp(si) {
             scwd := self.sessions[si].cwd.bytes().copy();
             sfull := self.sessions[si].access == .FullAccess;
             self.ensure_warm_acp(&scwd, sfull);
@@ -6909,7 +6912,7 @@ impl Daemon {
             }
             self.store.set_session_phase(&sid, if m.archived() { "closed" } else { "idle" }) ?? 0;
         }
-        if self.cfg.warm_acp && self.is_acp(si) && (self.sessions[si].acp.len() == 0) {
+        if self.cfg.warm_acp && self.is_agy_acp(si) && (self.sessions[si].acp.len() == 0) {
             scwd := self.sessions[si].cwd.bytes().copy();
             sfull := self.sessions[si].access == .FullAccess;
             self.ensure_warm_acp(&scwd, sfull);
@@ -7543,7 +7546,17 @@ impl Daemon {
 
     fn is_acp(&self, si: u64) -> bool {
         p := &self.sessions[si].provider;
+        (p == "gemini") || (p == "acp") || (p == "antigravity") || (p == "muse")
+    }
+
+    // Antigravity ACP lanes only: the standby warm process is an `agy` agent.
+    fn is_agy_acp(&self, si: u64) -> bool {
+        p := &self.sessions[si].provider;
         (p == "gemini") || (p == "acp") || (p == "antigravity")
+    }
+
+    fn is_muse(&self, si: u64) -> bool {
+        self.sessions[si].provider == "muse"
     }
 
     fn drain_bg_notes(&mut self, si: u64) -> string {
@@ -11387,7 +11400,7 @@ impl Daemon {
             proc.send_cancel() ?? ();
             self.close_acp_async(&mut proc);
             self.sessions[si].acp_model = "".to_string();
-            if self.cfg.warm_acp && self.is_acp(si) {
+            if self.cfg.warm_acp && self.is_agy_acp(si) {
                 want_warm_acp = true;
                 warm_cwd = self.sessions[si].cwd.bytes().copy();
                 warm_full = self.sessions[si].access == .FullAccess;
@@ -15594,7 +15607,7 @@ impl Daemon {
 
     fn provider_is_configured(&self, provider: &[u8]) -> bool {
         p := provider.trim().to_lower();
-        if (p == b"gemini") || (p == b"acp") || (p == b"antigravity") {
+        if (p == b"gemini") || (p == b"acp") || (p == b"antigravity") || (p == b"muse") {
             return true;
         }
         auth := match self.auth() {
@@ -15928,7 +15941,7 @@ impl Daemon {
             self.sessions[ti].ultrafast = false;
         }
         self.save_session_prefs(ti);
-        if self.cfg.warm_acp && self.is_acp(ti) && (self.sessions[ti].acp.len() == 0) {
+        if self.cfg.warm_acp && self.is_agy_acp(ti) && (self.sessions[ti].acp.len() == 0) {
             scwd := self.sessions[ti].cwd.bytes().copy();
             sfull := self.sessions[ti].access == .FullAccess;
             self.ensure_warm_acp(&scwd, sfull);
@@ -16891,6 +16904,31 @@ impl Daemon {
         argv
     }
 
+    // Muse ACP spawns `muse acp`; its effort is host `-c` config fixed at spawn, so an effort
+    // change respawns the agent (see `acp_effort`).
+    fn muse_acp_argv(&self, effort: &[u8], model: &[u8]) -> string[] {
+        mut argv := string[];
+        argv.push("muse".to_string());
+        argv.push("acp".to_string());
+        argv.push("--trust-workspace".to_string());
+        e := effort.trim().to_lower();
+        if (e == b"minimal") || (e == b"low") || (e == b"medium") || (e == b"high") || (e == b"xhigh") || (e == b"max") {
+            argv.push("-c".to_string());
+            argv.push(f"reasoning_effort=\"{e.text()}\"");
+            m := model.trim();
+            if m.len() > 0 {
+                mut spec := "model_reasoning_efforts={\"".to_string();
+                spec.append(m.text());
+                spec.append("\":\"");
+                spec.append(e.text());
+                spec.append("\"}");
+                argv.push("-c".to_string());
+                argv.push(spec);
+            }
+        }
+        argv
+    }
+
     pub fn warm_acp_ready(&self) -> bool {
         (self.warm_acp.len() > 0) && (self.warm_acp[0].state == WarmState::Ready)
     }
@@ -17358,7 +17396,7 @@ impl Daemon {
         full := self.sessions[si].access == .FullAccess;
         fresh := self.sessions[si].turn.acp_pending_fresh;
         // Do not inherit Antigravity's auto/accept-edits mode in non-FullAccess Borg sessions.
-        if fresh && !full && (self.sessions[si].acp[0].client.current_mode.len() > 0) && (self.sessions[si].acp[0].client.current_mode != "default") {
+        if fresh && !full && !self.is_muse(si) && (self.sessions[si].acp[0].client.current_mode.len() > 0) && (self.sessions[si].acp[0].client.current_mode != "default") {
             mut proc := self.sessions[si].acp.remove(0);
             line := proc.client.set_mode(b"default");
             wrote := match proc.child.write_line(line.bytes()) {
@@ -17378,6 +17416,53 @@ impl Daemon {
     fn acp_advance_after_mode(&mut self, si: u64) -> DaemonError!() {
         if self.sessions[si].acp.len() == 0 {
             return derr(b"ACP agent is gone");
+        }
+        if self.is_muse(si) {
+            // Muse modes are allowAll/onRequest; the model is a config option, effort is spawn-time.
+            mut want_mode := b"onRequest";
+            if self.sessions[si].access == .FullAccess {
+                want_mode = b"allowAll";
+            }
+            cur_mode := self.sessions[si].acp[0].client.current_mode.bytes().text();
+            if (cur_mode.len() > 0) && (cur_mode.bytes() != want_mode) {
+                mut proc := self.sessions[si].acp.remove(0);
+                line := proc.client.set_mode(want_mode);
+                wrote := match proc.child.write_line(line.bytes()) {
+                    e: prov_router::NetError => { _ := e; false },
+                    _ => true
+                };
+                self.sessions[si].acp.push(proc);
+                if wrote {
+                    self.sessions[si].turn.acp_stage = AcpStage::Mode;
+                    self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
+                    return ();
+                }
+            }
+            model := self.sessions[si].model.bytes().text();
+            if (model.len() > 0) && (self.sessions[si].acp[0].client.models.len() > 0) && (model.bytes() != self.sessions[si].acp_model.bytes()) {
+                mut proc := self.sessions[si].acp.remove(0);
+                match proc.client.set_config_model(model.bytes()) {
+                    line: string => {
+                        wrote := match proc.child.write_line(line.bytes()) {
+                            e: prov_router::NetError => { _ := e; false },
+                            _ => true
+                        };
+                        self.sessions[si].acp.push(proc);
+                        if wrote {
+                            self.sessions[si].turn.acp_pending_want_model = model.bytes().text();
+                            self.sessions[si].turn.acp_stage = AcpStage::Model;
+                            self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
+                            return ();
+                        }
+                    },
+                    e: prov_acp::AcpError => {
+                        self.sessions[si].acp.push(proc);
+                        turn := self.sessions[si].turn.id;
+                        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, e.message.bytes(), b"acp_model");
+                    }
+                }
+            }
+            return self.acp_dispatch_prompt(si);
         }
         // ACP agents take the effort folded into the model id (`gemini-4-neon` + `high`).
         model := self.sessions[si].model.bytes().text();
@@ -17595,6 +17680,7 @@ impl Daemon {
             mut proc := self.sessions[si].acp.remove(0);
             self.close_acp_async(&mut proc);
             self.sessions[si].acp_model = "".to_string();
+            self.sessions[si].acp_effort = "".to_string();
         }
         self.sessions[si].acp_auth_gen = 0;
         self.sessions[si].acp_peak_context = 0;
@@ -17674,12 +17760,16 @@ impl Daemon {
         // spawn: an access change restarts it.
         full := self.sessions[si].access == .FullAccess;
         default_cmd := self.cfg.acp_cmd.len() == 0;
-        if default_cmd && (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_full != full) {
+        if default_cmd && !self.is_muse(si) && (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_full != full) {
             mut old := self.sessions[si].acp.remove(0);
             self.close_acp_async(&mut old);
             self.sessions[si].acp_model = "".to_string();
         }
         if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_auth_gen != self.acp_auth_gen) {
+            self.close_acp_session(si);
+        }
+        // Muse effort is spawn-time host config: an effort change restarts the agent.
+        if self.is_muse(si) && (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_effort.bytes() != self.sessions[si].turn.effort.bytes()) {
             self.close_acp_session(si);
         }
         // Defensive invariant: never send `session/prompt` to a process that still has an in-flight prompt.
@@ -17727,7 +17817,7 @@ impl Daemon {
                 same_auth := self.warm_acp[0].auth_gen == self.acp_auth_gen;
                 if !same_auth {
                     self.close_warm_acp();
-                } else if same_cmd && same_full {
+                } else if same_cmd && same_full && !self.is_muse(si) {
                     adopted_warm = true;
                     mut w := self.warm_acp.remove(0);
                     need_sess := (servers.len() > 0) || (w.cwd.bytes() != cwd);
@@ -17760,8 +17850,19 @@ impl Daemon {
                 }
             }
             if !adopted_warm {
-                argv := self.acp_argv(full);
-                mut proc := match prov_router::spawn_acp(&argv, &cwd, prov_acp::antigravity()) {
+                mut argv := string[];
+                mut vendor := prov_acp::antigravity();
+                if self.is_muse(si) {
+                    vendor = prov_acp::muse();
+                    if default_cmd {
+                        argv = self.muse_acp_argv(self.sessions[si].turn.effort.bytes(), self.sessions[si].model.bytes());
+                    } else {
+                        argv = self.acp_argv(full);
+                    }
+                } else {
+                    argv = self.acp_argv(full);
+                }
+                mut proc := match prov_router::spawn_acp(&argv, &cwd, vendor) {
                     p: prov_router::AcpProcess => p,
                     e: prov_router::NetError => {
                         return derr(f"ACP agent: {e.message}".bytes());
@@ -17778,6 +17879,7 @@ impl Daemon {
                 self.sessions[si].acp_full = full;
                 self.sessions[si].acp_auth_gen = self.acp_auth_gen;
                 self.sessions[si].acp_model = "".to_string();
+                self.sessions[si].acp_effort = self.sessions[si].turn.effort.bytes().text();
                 self.sessions[si].turn.acp_stage = AcpStage::Init;
                 self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
                 return ();
@@ -17790,7 +17892,7 @@ impl Daemon {
         st := self.sessions[si].turn.acp_stage;
         res := if ((st == AcpStage::Init) && (method == b"initialize")) || ((st == AcpStage::WaitOldSession) && (method == b"session/new")) {
             self.acp_start_session(si)
-        } else if (st == AcpStage::WaitOldModel) && (method == b"session/set_model") {
+        } else if (st == AcpStage::WaitOldModel) && ((method == b"session/set_model") || (method == b"session/set_config_option")) {
             if self.sessions[si].turn.acp_need_new_session {
                 self.acp_start_session(si)
             } else {
@@ -17800,7 +17902,7 @@ impl Daemon {
             self.acp_advance_after_session(si)
         } else if (st == AcpStage::Mode) && (method == b"session/set_mode") {
             self.acp_advance_after_mode(si)
-        } else if (st == AcpStage::Model) && (method == b"session/set_model") {
+        } else if (st == AcpStage::Model) && ((method == b"session/set_model") || (method == b"session/set_config_option")) {
             self.sessions[si].acp_model = self.sessions[si].turn.acp_pending_want_model.bytes().text();
             self.acp_dispatch_prompt(si)
         } else {
@@ -23900,7 +24002,13 @@ fn model_offers(provider: &[u8], model: &[u8]) -> (string[], bool, bool, bool) {
         return (string["low", "medium", "high", "xhigh"], true, false, false);
     }
     if p == "muse" {
-        return (string["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], true, false, false);
+        // Live Meta catalog tiers: minimal..xhigh for every Muse model, plus max except
+        // Spark 1.2; neither `none` nor `ultra` is served for any of them.
+        ml := model.trim().to_lower();
+        if (ml == b"muse-spark-1.2") || (ml == b"muse-spark-1.2-contributor") {
+            return (string["minimal", "low", "medium", "high", "xhigh"], true, false, false);
+        }
+        return (string["minimal", "low", "medium", "high", "xhigh", "max"], true, false, false);
     }
     if p == "kimi" {
         return (string["low", "high", "max"], true, false, false);

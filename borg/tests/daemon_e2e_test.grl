@@ -609,6 +609,7 @@ fn main() -> u64 {
     test_direct(&mut t, &mock);
     test_tools(&mut t);
     test_acp(&mut t, &mock);
+    test_muse_acp(&mut t, &mock);
     test_jsonrpc(&mut t, &mock);
     test_relay_pairing(&mut t);
     test_recovery(&mut t, &mock);
@@ -986,6 +987,49 @@ fn test_acp(t: &mut Tally, mock: &str) {
         check(t, (fs::read(finished.bytes()) ?? u8[]) == b"survived\n", "acp: redirected shell survives the MCP response and exits normally");
     }
     d.cancel_turn(bsi, b"test complete");
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// ---- 4b: Muse lane over ACP (mock_acp.py --vendor muse), config-option model selection ---------
+
+fn test_muse_acp(t: &mut Tally, mock: &str) {
+    root := tmp_root("muse_acp");
+    rr := absolute(repo_root().bytes());
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.permission = .Auto;
+    cfg.acp_cmd = f"python3 {rr}/tools/mock_providers/mock_acp.py acp --vendor muse";
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "muse acp: client online");
+    sid := create_session(&mut c, &mut d, &f"{root}/ws", "muse", "muse-ember-1.1");
+    si := d.session_index(&sid) ?? 0;
+    subscribe(&mut c, &mut d, &sid);
+    send_prompt(&mut c, &sid, b"say hello");
+    check(t, spin_until_idle(&mut c, &mut d, si, 20000), "muse acp: turn completed (provider muse is available)");
+    texts := commit_texts(&c);
+    check(t, contains(&texts, b"Mock Muse reply to: say hello"), "muse acp: agent reply committed");
+    mut config_model := false;
+    if let Some(st) = d.acp_call(si, b"_mock/state") {
+        if let Some(ss) = st.get("sessions") {
+            if let Some(ms) = ss.as_object() {
+                for m in ms {
+                    if let Some(sets) = m.value.get("configSets") {
+                        if let Some(entries) = sets.as_array() {
+                            for e in entries {
+                                if (rt_daemon::jget_str(e, b"configId") == "model") && (rt_daemon::jget_str(e, b"value") == "muse-ember-1.1") {
+                                    config_model = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    check(t, config_model, "muse acp: model selected via session/set_config_option");
     c.free();
     d.shutdown();
     rm_rf(root.bytes());

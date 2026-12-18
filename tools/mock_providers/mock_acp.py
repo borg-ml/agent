@@ -51,6 +51,18 @@ CONTINUITY = re.compile(r"<already-shown-assistant-reply>\n?(.*?)\n?</already-sh
 MODES = [{"id": "default", "name": "Default", "description": "Ask before acting"},
          {"id": "plan", "name": "Plan", "description": "Read-only planning"},
          {"id": "yolo", "name": "Full access", "description": "Never ask"}]
+MUSE_MODES = [{"id": "allowAll", "name": "Allow all", "description": "Run every action without asking for approval"},
+              {"id": "promptUnmatched", "name": "Ask before unmatched actions", "description": "Ask for approval when no permission rule covers the action"},
+              {"id": "onRequest", "name": "Ask on request", "description": "Ask for approval only when the action requires it"},
+              {"id": "denyUnmatched", "name": "Deny unmatched actions", "description": "Refuse any action no permission rule covers"}]
+MUSE_MODELS = ["muse-wonder-1.0", "muse-ember-1.1", "muse-ember-1.0", "muse-spark-1.3", "muse-spark-1.2"]
+
+
+def muse_config_options(session):
+    return [{"category": "mode", "currentValue": session["mode"], "id": "mode", "name": "Mode",
+             "options": MUSE_MODES, "type": "select"},
+            {"category": "model", "currentValue": session["model"], "id": "model", "name": "Model",
+             "options": [{"name": m, "value": m} for m in MUSE_MODELS], "type": "select"}]
 MODELS = [{"modelId": m, "name": m} for m in
           ("gemini-3-pro", "gemini-3-pro-low", "gemini-3-pro-high", "gemini-3-flash")]
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
@@ -167,6 +179,7 @@ class Agent:
     def on_request(self, msg):
         handler = {"initialize": self.initialize, "session/new": self.session_new,
                    "session/set_mode": self.set_mode, "session/set_model": self.set_model,
+                   "session/set_config_option": self.set_config_option,
                    "session/prompt": self.prompt, "_mock/state": self.state}.get(msg["method"])
         try:
             if handler is None:
@@ -192,6 +205,13 @@ class Agent:
         if not isinstance(params.get("protocolVersion"), int):
             raise RpcError(-32602, "protocolVersion is required")
         self.initialized = True
+        if self.args.vendor == "muse":
+            return {"protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": True,
+                                          "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
+                                          "mcpCapabilities": {"http": True, "sse": False}},
+                    "authMethods": [],
+                    "agentInfo": {"name": "mock-muse", "version": "1.0.0"}}
         return {"protocolVersion": 1,
                 "agentCapabilities": {"loadSession": False,
                                       "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
@@ -217,28 +237,60 @@ class Agent:
                 "options": PERMISSION_OPTIONS})
         with self.lock:
             sid = f"mock-session-{len(self.sessions) + 1}"
+            muse = self.args.vendor == "muse"
             self.sessions[sid] = {"cwd": cwd, "mcpServers": servers, "_meta": params.get("_meta"),
-                                  "mode": self.args.initial_mode, "model": MODELS[0]["modelId"],
+                                  "mode": "onRequest" if muse else self.args.initial_mode,
+                                  "model": "muse-ember-1.1" if muse else MODELS[0]["modelId"],
+                                  "configSets": [],
                                   "history": [], "prompts": [], "cancels": 0, "busy": False,
                                   "cancel": threading.Event()}
+            session = self.sessions[sid]
+        if muse:
+            return {"sessionId": sid, "configOptions": muse_config_options(session),
+                    "modes": {"currentModeId": "onRequest", "availableModes": MUSE_MODES}}
         return {"sessionId": sid,
                 "modes": {"currentModeId": self.args.initial_mode, "availableModes": MODES},
                 "models": {"currentModelId": MODELS[0]["modelId"], "availableModels": MODELS}}
 
     def set_mode(self, params):
         session = self.session(params)
-        if params.get("modeId") not in {m["id"] for m in MODES}:
+        modes = MUSE_MODES if self.args.vendor == "muse" else MODES
+        if params.get("modeId") not in {m["id"] for m in modes}:
             raise RpcError(-32602, "Unknown mode", {"modeId": params.get("modeId")})
         session["mode"] = params["modeId"]
         self.notify(params["sessionId"], {"sessionUpdate": "current_mode_update", "currentModeId": params["modeId"]})
+        if self.args.vendor == "muse":
+            self.notify(params["sessionId"], {"sessionUpdate": "config_option_update",
+                                              "configOptions": muse_config_options(session)})
         return {}
 
     def set_model(self, params):
+        if self.args.vendor == "muse":
+            raise RpcError(-32601, "Method not found: `session/set_model`")
         session = self.session(params)
         if params.get("modelId") not in {m["modelId"] for m in MODELS}:
             raise RpcError(-32602, "Unknown model", {"modelId": params.get("modelId")})
         session["model"] = params["modelId"]
         return {}
+
+    def set_config_option(self, params):
+        if self.args.vendor != "muse":
+            raise RpcError(-32601, "Method not found: `session/set_config_option`")
+        session = self.session(params)
+        config_id, value = params.get("configId"), params.get("value")
+        if config_id == "model":
+            if value not in MUSE_MODELS:
+                raise RpcError(-32602, f"Invalid params: unknown model `{value}`")
+            session["model"] = value
+        elif config_id == "mode":
+            if value not in {m["id"] for m in MUSE_MODES}:
+                raise RpcError(-32602, f"Invalid params: this session offers no mode `{value}`")
+            session["mode"] = value
+            self.notify(params["sessionId"], {"sessionUpdate": "current_mode_update", "currentModeId": value})
+        else:
+            raise RpcError(-32602, f"Invalid params: this session offers no option `{config_id}`")
+        session["configSets"].append({"configId": config_id, "value": value})
+        return {"configOptions": muse_config_options(session)}
 
     def state(self, params):
         with self.lock:
@@ -298,7 +350,7 @@ class Agent:
                 self.chunk(sid, "agent_message_chunk", omitted)
                 entry["steps"].append(omitted)
         self.chunk(sid, "agent_thought_chunk", "Considering the request.")
-        reply = f"Mock Antigravity reply to: {request[:80]}"
+        reply = f"Mock {'Muse' if self.args.vendor == 'muse' else 'Antigravity'} reply to: {request[:80]}"
         if scenario in ("normal", "permission-during-setup", "steer", "cancel-omit-history"):
             if scenario == "normal" or len(history) > 1 or scenario == "permission-during-setup":
                 return self.say(sid, entry, reply)
@@ -509,6 +561,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Mock Antigravity ACP agent (NDJSON over stdio)")
     parser.add_argument("command", nargs="*", help="ignored (accepts `acp`, as in `agy acp`)")
     parser.add_argument("--scenario", default=os.environ.get("MOCK_ACP_SCENARIO", "normal"), choices=SCENARIOS)
+    parser.add_argument("--vendor", default="antigravity", choices=("antigravity", "muse"))
     parser.add_argument("--sandbox", action="store_true")
     parser.add_argument("--dangerously-skip-permissions", action="store_true")
     parser.add_argument("--initial-mode", default=os.environ.get("MOCK_ACP_INITIAL_MODE", "default"),
