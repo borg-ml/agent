@@ -1515,7 +1515,20 @@ fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut Sett
 }
 
 fn provider_auth(p: &CustomProvider) -> u8[] {
-    if (p.api_key.len() != 0) || p.stored_key || (p.logins.len() != 0) {
+    if p.logins.len() > 0 {
+        mut active := p.logins[0].name.copy();
+        for l in &p.logins {
+            if l.active {
+                active = l.name.copy();
+                break;
+            }
+        }
+        if p.logins.len() == 1 {
+            return cat(&["key ".bytes(), &active]);
+        }
+        return cat(&["key ".bytes(), &active, " · ".bytes(), &dec(p.logins.len()), " keys".bytes()]);
+    }
+    if (p.api_key.len() != 0) || p.stored_key {
         return txt("saved key");
     }
     txt("no API key")
