@@ -64,30 +64,11 @@ export default function Session() {
         if (mine === billingSeq.current) setBillingLabel(undefined);
       });
   }, [client, online, id]);
-  useFocusEffect(useCallback(() => {
-    refreshBilling();
-    return () => { billingSeq.current++; };
-  }, [refreshBilling]));
-  const turnActive = thread.mode.kind === "steer";
-  useEffect(() => {
-    if (!online || !turnActive) return;
-    refreshBilling();
-    const timer = setInterval(refreshBilling, 2000);
-    return () => clearInterval(timer);
-  }, [online, turnActive, refreshBilling]);
-  useEffect(() => {
-    cellSeq.current++;
-    setCellDraft(undefined);
-    setCellReview(undefined);
-    setCellBusy(false);
-    setCellError(undefined);
-    setCellNotice(undefined);
-  }, [id]);
-  useEffect(() => {
+  const refreshCellPermission = useCallback(() => {
     if (!client || !online) {
       setCellAllowed(undefined);
       setCellCapError(undefined);
-      return;
+      return undefined;
     }
     let active = true;
     void client.callControl("remote.status", {}, { timeoutMs: 5000 })
@@ -103,6 +84,29 @@ export default function Session() {
       });
     return () => { active = false; };
   }, [client, online]);
+  useFocusEffect(useCallback(() => {
+    refreshBilling();
+    const stopCellPermission = refreshCellPermission();
+    return () => {
+      billingSeq.current++;
+      if (stopCellPermission) stopCellPermission();
+    };
+  }, [refreshBilling, refreshCellPermission]));
+  const turnActive = thread.mode.kind === "steer";
+  useEffect(() => {
+    if (!online || !turnActive) return;
+    refreshBilling();
+    const timer = setInterval(refreshBilling, 2000);
+    return () => clearInterval(timer);
+  }, [online, turnActive, refreshBilling]);
+  useEffect(() => {
+    cellSeq.current++;
+    setCellDraft(undefined);
+    setCellReview(undefined);
+    setCellBusy(false);
+    setCellError(undefined);
+    setCellNotice(undefined);
+  }, [id]);
 
   const items = useMemo<Item[]>(
     () => [...thread.blocks.map((block) => ({ kind: "block" as const, block })), ...thread.pending.map((prompt) => ({ kind: "pending" as const, prompt }))],

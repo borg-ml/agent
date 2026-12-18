@@ -34,6 +34,7 @@ Git comparison.
 - `borg login PROVIDER --api-key` completes legacy API-key login: it opens the provider page with the saved-key field ready (API-key lane preferred), names it with `--account NAME`, and rejects missing provider/name before opening the TUI.
 - Mobile live-cell source validation now matches the host’s control-character rule (tab, LF and CR allowed; other controls and DEL rejected before review) with tests.
 - Native Accounts panels can now remove a custom provider definition and its saved keys through `accounts.custom_provider.remove`: desktop confirms with X twice and mobile uses a confirmation button; the list reloads to the next provider.
+- Mobile live-cell permission (`remote.status`) now refreshes when the session screen regains focus or reconnects, so host opt-in changes are reflected without restarting the app.
 - Desktop and mobile add-key dialogs now validate the optional login name against the daemon’s shared login-name rule before sending `accounts.add_key` / `accounts.custom_key.add`, keeping invalid names in the dialog for correction; the mobile custom-provider empty state now points to its Add API key action.
 - Named desktop/mobile browser sign-in now also covers Mistral Vibe (matching the daemon/TUI), including the next free `Profile N` default and validation; Gemini and other lanes without named logins keep the immediate sign-in flow.
 - Long desktop system notices now keep every wrapped fragment instead of stopping at the first chunk while detail headings remain collapsed only for collapsible tool cards.
