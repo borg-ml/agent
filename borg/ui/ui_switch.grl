@@ -107,6 +107,7 @@ pub struct Search {
     pub actions: Item[],
     pub open: bool = false,
     pub query: ui_edit::Editor,
+    pub clause: ui_window::Preedit = ui_window::Preedit { .. },
     pub hits: u64[],
     pub cursor: u64 = 0,
     focus: borg_types::Uuid

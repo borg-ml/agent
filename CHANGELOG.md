@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.27.5)
+- Native drafts, code cells and search now position the caret and IME candidate window at the selected part of marked text, not always at its end.
+
 - Mixed Arabic, Hebrew and Latin drafts in the native message composer now share the reader’s layout, including visual drag selection and caret placement. Copy and deletion keep source order.
 
 - The Linux desktop session header shows Claude or Codex billing on open and during a turn. Account names use measured text and are hidden instead of cut short on narrow layouts.

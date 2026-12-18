@@ -14,6 +14,7 @@ pub struct Composer {
     id: borg_types::Uuid,
     editor: ui_edit::Editor,
     pub runtime: string,
+    clause: ui_window::Preedit = ui_window::Preedit { .. },
     sent: bool = false,
     image: ui_attachment::Image = ui_attachment::Image { .. },
     rejected: bool = false,
@@ -198,7 +199,9 @@ impl Composer {
         a := self.editor.anchor();
         b := self.editor.caret();
         marked := self.composing();
-        caret := if marked { a.min(b) + self.editor.marked().len() } else { b };
+        begin := a.min(b);
+        caret := if marked { begin + self.clause.start } else { b };
+        selected := if marked { begin + self.clause.end } else { a };
         mut focus: u64 = 0;
         for i in self.lines.len() {
             if self.lines[i].start <= caret { focus = i; }
@@ -211,7 +214,7 @@ impl Composer {
         self.top = height - 49 - count.i64() * 22;
         if w.accessible {
             name := if code { "Code" } else { "Message" };
-            w.describe_editor(name, display, &self.lines, if marked { caret } else { a }, caret, focused, x, self.top, width-80, count.i64()*22);
+            w.describe_editor(name, display, &self.lines, selected, caret, focused, x, self.top, width-80, count.i64()*22);
         }
         w.fill(rect(x - 10, self.top - 8, width + 20, count.i64() * 22 + 16), 0x1d252e);
         if code {
@@ -232,15 +235,18 @@ impl Composer {
         for i in self.editor.first..(self.editor.first + count).min(self.lines.len()) {
             l := &self.lines[i];
             y := self.top + (i - self.editor.first).i64() * 22;
-            lo := a.min(b);
-            hi := if marked { caret } else { a.max(b) };
+            lo := begin;
+            hi := if marked { begin + self.editor.marked().len() } else { a.max(b) };
             if hi > lo && hi > l.start && lo < l.end {
                 for c in &l.clusters {
                     if c.start >= hi || c.end <= lo { continue; }
                     start := (c.x / s).round().i64();
                     end := ((c.x + c.advance) / s).round().i64();
                     if end <= start { continue; }
-                    if marked { w.fill(rect(x + start, y + 20, end - start, 1), 0x76dfc2); }
+                    if marked && c.start < selected && c.end > caret && selected > caret {
+                        w.fill(rect(x + start, y, end - start, 22), 0x34516a);
+                        w.fill(rect(x + start, y + 19, end - start, 2), 0x76dfc2);
+                    } else if marked { w.fill(rect(x + start, y + 20, end - start, 1), 0x76dfc2); }
                     else { w.fill(rect(x + start, y, end - start, 22), 0x34516a); }
                 }
             }
@@ -279,8 +285,13 @@ impl Composer {
         if code || self.image.bytes.len() > 0 { self.top - 43 } else { self.top - 17 }
     }
 
-    pub fn input(&mut self, kind: u32, bytes: &[u8]) {
-        self.rejected = if kind == 0x302 { !self.editor.mark(bytes) } else { !self.editor.insert(bytes) };
+    pub fn input(&mut self, e: ui_window::Event) {
+        marked := e.kind == 0x302;
+        data := ui_window::input(e);
+        if marked {
+            self.rejected = !self.editor.mark(&data.bytes);
+            if !self.rejected { self.clause = data.clause; }
+        } else { self.rejected = !self.editor.insert(&data.bytes); }
     }
 
     fn submit(&mut self, app: &mut ui_sessions::Browser) {
@@ -299,7 +310,7 @@ impl Composer {
         if app.pending || self.composing() { return; }
         ctrl := (mods & 0xc0) != 0;
         if code == 40 && !ctrl && (self.runtime.len() > 0 || (mods & 3) != 0) {
-            self.input(0x303, "\n");
+            self.rejected = !self.editor.insert("\n");
             return;
         }
         if (code == 81 || code == 82) && self.multiline() {

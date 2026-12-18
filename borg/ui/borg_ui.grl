@@ -2,6 +2,7 @@ module borg_ui;
 use env;
 use ui_window;
 use ui_type;
+use ui_edit;
 use ui_geometry;
 use ui_rows;
 use ui_reading;
@@ -51,7 +52,16 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         lines := w.layout(false, &display, style, 4096.0);
         field := (width - x - 126).max(1);
         mut cursor: i64 = 0;
-        if lines.len() > 0 { cursor = (lines[0].advance / w.scale).round().i64().min(field); }
+        if lines.len() > 0 {
+            marked := search.query.marked().len() > 0;
+            at := search.query.caret() + if marked { search.clause.start } else { 0 };
+            cursor = (ui_edit::caret_x(&lines[0], at) / w.scale).round().i64().min(field);
+            if marked {
+                last := search.query.caret() + search.clause.end;
+                end := (ui_edit::caret_x(&lines[0], last) / w.scale).round().i64().min(field);
+                if end > cursor { w.fill(rect(x + cursor, 34, end - cursor, 2), ACCENT); }
+            }
+        }
         w.input_area(x, 15, field, cursor);
         w.fill(rect(x + cursor, 17, 1, 17), ACCENT);
         w.label(width - 112, 31, 94, f"{position} of {count}", ACCENT, 13.0, 500.0);
@@ -390,8 +400,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.kind != 0x300 && e.kind != 0x302 && e.kind != 0x303 && e.kind != 0x401 { continue; }
             app.dirty = true;
             if e.kind == 0x302 || e.kind == 0x303 {
-                if e.kind == 0x302 { search.query.mark(&ui_window::input(e)); }
-                else { search.query.insert(&ui_window::input(e)); search.cursor = 0; }
+                marked := e.kind == 0x302;
+                data := ui_window::input(e);
+                if marked {
+                    if search.query.mark(&data.bytes) { search.clause = data.clause; }
+                } else { search.query.insert(&data.bytes); search.cursor = 0; }
                 continue;
             }
             if search.query.marked().len() != 0 {
@@ -512,8 +525,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     else { editing = false; }
                 } else if !app.pending {
                     if e.kind == 0x303 || e.kind == 0x302 {
-                        kind := e.kind;
-                        cell.input(kind, &ui_window::input(e));
+                        cell.input(e);
                     } else if e.kind == 0x300 {
                         cell.key(app, e.code, e.y.to_bits());
                     } else if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
@@ -550,10 +562,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if e.kind == 0x303 || e.kind == 0x302 {
                 if !app.pending {
-                    kind := e.kind;
                     reader.clear_selection();
                     reader.target = 0;
-                    drafts[draft].input(kind, &ui_window::input(e));
+                    drafts[draft].input(e);
                     app.dirty = true;
                 }
                 continue;

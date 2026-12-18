@@ -56,14 +56,38 @@ extern "C" lib "SDL3" fn SDL_GetClipboardText() -> CStr;
 extern "C" lib "SDL3" fn SDL_SetClipboardText(text: CStr) -> u8;
 extern "C" lib "SDL3" fn SDL_free(mem: CStr);
 
+@copy pub struct Preedit { pub start: u64 = 0, pub end: u64 = 0 }
+
+// SDL_TextEditingEvent stores signed character counts at 32 and 36,
+// overlapping the pointer fields of other SDL events. Unknown start means end.
+fn preedit(source: u64, text: &[u8]) -> Preedit {
+    mut pos := Preedit { start: text.len(), end: text.len() };
+    first := source & 0xffffffff;
+    length := source >> 32;
+    if first > text.len() { return pos; }
+    last := if length > 0x7fffffff { first } else { first + length };
+    mut index: u64 = 0;
+    for (at, _) in text.char_indices() {
+        if index == first { pos.start = at; }
+        if index == last { pos.end = at; break; }
+        index += 1;
+    }
+    pos
+}
+
+pub struct Input { pub bytes: u8[], pub clause: Preedit }
+
 // SDL owns event text until the next poll. Never read the union as a
 // pointer for other event kinds (e.g. scancodes at the same offset).
-pub fn input(e: Event) -> u8[] {
-    if e.kind != 0x302 && e.kind != 0x303 { return []; }
+pub fn input(e: Event) -> Input {
+    marked := e.kind == 0x302;
+    if !marked && e.kind != 0x303 { return Input { bytes: [], clause: Preedit { .. } }; }
     unsafe {
         mut v: TextInput;
         copy_input(&mut v, e, size_of<TextInput>());
-        v.text.to_bytes() ?? []
+        bytes := v.text.to_bytes() ?? u8[];
+        clause := if marked { preedit(v.source, &bytes) } else { Preedit { .. } };
+        Input { bytes, clause }
     }
 }
 

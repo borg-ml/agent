@@ -122,7 +122,7 @@ impl Terminal {
             if s.pty.done || s.blocked || s.screen.offset() > 0 { return; }
             self.active_until = ui_window::ticks() + 200000000;
             if e.kind == 0x303 {
-                text := ui_window::input(e);
+                text := ui_window::input(e).bytes;
                 for b in &text { if b < 32 || b == 127 { return; } }
                 if text.is_utf8() { s.blocked = !s.pty.send(&text); }
             } else if e.kind == 0x300 {
