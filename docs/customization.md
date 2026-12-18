@@ -104,7 +104,8 @@ Borg does not yet verify which allowance Mistral debits.
 ### Custom endpoints in settings
 
 Open **Settings → Providers → Add custom provider**. Give the connection a stable
-ID and friendly name, then enter its OpenAI-compatible base URL (including any
+ID and friendly name, choose **API format** (OpenAI Chat Completions or
+Anthropic Messages), then enter its compatible base URL (including any
 required `/v1` path) or complete `/chat/completions` URL. Local servers such as
 Ollama, vLLM and llama.cpp can use no API key. Other endpoints use named API
 keys: each is kept in Borg's credential store, never in `agent.toml` or session

@@ -1845,6 +1845,30 @@ fn settings_flow(st: &mut Stats) {
     app.settings_action(.SaveCustomProvider(tui_settings::ProviderDraft { original: "anthropic-co".bytes().copy(), provider: tui_settings::CustomProvider { id: "anthropic-co".bytes().copy(), name: "Anthropic Co".bytes().copy(), base_url: "https://api.example.test".bytes().copy(), api_format: "anthropic".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[tui_settings::CustomModel { id: "claude-x".bytes().copy(), name: "Claude X".bytes().copy(), context_window: 200000, max_output: 8192, thinking: true }], logins: tui_settings::CustomLogin[] }, replace_auth: false }));
     check(st, "SaveCustomProvider preserves a non-OpenAI API format and model thinking", (param(&app, "accounts.custom_provider.save", "api_format") == "anthropic") && (param(&app, "accounts.custom_provider.save", "original") == "anthropic-co") && (param(&app, "accounts.custom_provider.save", "api_key") == "") && param(&app, "accounts.custom_provider.save", "models").find(b"\"thinking\":true") != None);
     app.settings_action(.RemoveCustomProvider("local".bytes().copy()));
+    // The provider form exposes API format as a native choice that updates the draft.
+    mut screen := tui_settings::SettingsScreen::new();
+    screen.values.custom_providers.push(tui_settings::CustomProvider { id: "anthropic-co".bytes().copy(), name: "Anthropic Co".bytes().copy(), base_url: "https://api.example.test".bytes().copy(), api_format: "anthropic".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[], logins: tui_settings::CustomLogin[] });
+    screen.show_providers();
+    if !screen.select(.ProviderEntry(0), 1000) { check(st, "provider form choice opens", false); return; }
+    screen.handle_key(&tui_term::key(tui_term::KeyCode::Enter, 0), 1000);
+    mut format_selected: u64 = 99;
+    for r in screen.rows(1001) {
+        if r.id == .ProviderFormat {
+            match &r.control { .Choice(c) => { format_selected = c.selected; }, _ => {} }
+        }
+    }
+    check(st, "hydrated Anthropic provider shows its format selected", format_selected == 1);
+    if !screen.select(.ProviderFormat, 1001) { check(st, "format row is visible", false); return; }
+    mut actions := screen.handle_key(&tui_term::key(tui_term::KeyCode::Left, 0), 1001);
+    check(st, "format choice sends no premature save", actions.len() == 0);
+    if !screen.select(.ProviderSave, 1002) { check(st, "provider save is visible", false); return; }
+    actions = screen.handle_key(&tui_term::key(tui_term::KeyCode::Enter, 0), 1003);
+    mut saved_format := u8[];
+    match actions[0] {
+        .SaveCustomProvider(d) => { saved_format = d.provider.api_format.copy(); },
+        _ => {}
+    }
+    check(st, "format choice updates the provider draft", saved_format == "openai".bytes());
     app.settings_action(.AddCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k2".bytes().copy(), key: "sk-2".bytes().copy() }));
     app.settings_action(.SwitchCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k2".bytes().copy(), key: u8[] }));
     app.settings_action(.RemoveCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k1".bytes().copy(), key: u8[] }));

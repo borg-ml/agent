@@ -448,6 +448,7 @@ impl SettingsValues {
     ProviderId,
     ProviderName,
     ProviderEndpoint,
+    ProviderFormat,
     ProviderKey,
     ProviderClearAuth,
     // A saved custom provider's named key, by position.
@@ -1507,10 +1508,15 @@ fn provider_auth(p: &CustomProvider) -> u8[] {
     txt("no API key")
 }
 
+fn format_label(p: &CustomProvider) -> u8[] {
+    if p.api_format == "anthropic".bytes() { return "Anthropic".bytes().copy(); }
+    "OpenAI".bytes().copy()
+}
+
 fn provider_list_rows(v: &SettingsValues, out: &mut SettingRow[]) {
     for i, p in &v.custom_providers {
         auth := provider_auth(p);
-        description := cat(&[&p.id, " · ".bytes(), &p.base_url, " · ".bytes(), &auth, " · ".bytes(), &dec(p.models.len()), " models. Enter to edit; changes apply after Save provider.".bytes()]);
+        description := cat(&[&p.id, " · ".bytes(), &format_label(p), " · ".bytes(), &p.base_url, " · ".bytes(), &auth, " · ".bytes(), &dec(p.models.len()), " models. Enter to edit; changes apply after Save provider.".bytes()]);
         out.push(row(.ProviderEntry(i), SECTION_PROVIDERS, &pick(p.name.len() != 0, &p.name, &p.id), &description, .Action(cat(&["Custom endpoint · ".bytes(), &auth]))));
     }
     out.push(row(.ProviderAdd, SECTION_PROVIDERS, "Add custom provider", "Connect any OpenAI-compatible endpoint: local servers, cloud APIs or your own gateway. No API key is required for an unauthenticated local server.", action("Add provider…")));
@@ -1546,7 +1552,8 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
     out.push(row(.ProviderBack, s, "Back to providers", "Discard the draft and return to configured providers. Nothing is written until Save provider.", action("Cancel provider edit")));
     out.push(row(.ProviderId, s, "Provider ID", "Stable alias: letters, digits, hyphens or underscores. For example work or ollama. Built-in provider names are reserved.", .Text(p.id.copy())));
     out.push(row(.ProviderName, s, "Display name", "Optional friendly connection name shown in model pickers.", .Text(p.name.copy())));
-    out.push(row(.ProviderEndpoint, s, "Base URL", "OpenAI-compatible base URL, e.g. http://localhost:11434/v1, or a complete /chat/completions URL. No connection is made when saving.", .Text(p.base_url.copy())));
+    out.push(row(.ProviderEndpoint, s, "Base URL", "OpenAI- or Anthropic-compatible base URL, e.g. http://localhost:11434/v1, or a complete /chat/completions URL. No connection is made when saving.", .Text(p.base_url.copy())));
+    out.push(row(.ProviderFormat, s, "API format", "Wire format the endpoint accepts. OpenAI uses Chat Completions; Anthropic uses Messages. Saving does not contact the endpoint.", choice(&["OpenAI", "Anthropic"], if p.api_format == "anthropic".bytes() { 1 } else { 0 })));
     // A saved provider keeps named keys like every other provider; a draft, or one whose key is
     // inline in the config file, edits the single key.
     match saved {
@@ -2138,7 +2145,7 @@ impl SettingsScreen {
     }
 
     // The action that applies option `index` of a choice row.
-    fn choice_action(&self, r: &SettingRow, index: u64) -> SettingsAction? {
+    fn choice_action(&mut self, r: &SettingRow, index: u64) -> SettingsAction? {
         mut option := u8[];
         match &r.control {
             .Choice(c) => { option = c.options[index].copy(); },
@@ -2146,6 +2153,12 @@ impl SettingsScreen {
         }
         on := index == 1;
         match r.id {
+            .ProviderFormat => {
+                if self.editor.open {
+                    self.editor.provider.api_format = if index == 1 { "anthropic".bytes().copy() } else { "openai".bytes().copy() };
+                }
+                return None;
+            },
             .Effort => Some(.SetEffort(option)),
             .Speed => Some(.SetSpeed(if option == "Ultrafast" { Speed::Ultrafast } else if option == "Fast" { Speed::Fast } else { Speed::Standard })),
             .Access => Some(.SetAccess(if index == 0 { Access::FullAccess } else if index == 1 { Access::Auto } else { Access::Manual })),
