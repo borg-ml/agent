@@ -118,8 +118,10 @@ is installed, the client also respects disabled animations and scales its
 controls and type together with `text-scaling-factor`. Zoom-in is limited
 by the space available for the minimum 360 × 320 layout. Scroll with Up/Down, Page Up/Down or the wheel;
 End follows new messages. The conversation includes published code and cell results.
-Click a tool heading to expand or collapse its read-only preview, including
-unified diffs for native edits. Tool text is never a runnable cell.
+Long Goal cards collapse to a four-row preview with a counted more-lines hint;
+click the Goal heading (or the hint) to expand the full objective, and click again
+to collapse it. Click a tool heading to expand or collapse its read-only preview,
+including unified diffs for native edits. Tool text is never a runnable cell.
 Tab and Shift+Tab cycle tool, diff, published cell and HTML headings.
 Enter activates the focused heading. Ctrl+C copies the whole source or
 expanded preview. Esc returns focus to the draft.

@@ -17,6 +17,7 @@ struct Row {
     output: bool = false,
     source: bool = false,
     html: bool = false,
+    toggle: bool = false,
     visual: ui_type::VisualLine? = None,
     color: ui_type::Run? = None,
     key: string = "".text(),
@@ -106,17 +107,44 @@ fn mixed(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, 
     true
 }
 
+const GOAL_PREVIEW_ROWS: u64 = 4;
+
+fn goal_preview(rows: &mut Row[], msg: &ui_transcript::Message, start: u64) {
+    if msg.language != "goal" || msg.expanded { return; }
+    total := rows.len().saturating_sub(start);
+    mut hint: string = "".to_string();
+    if total > GOAL_PREVIEW_ROWS {
+        while rows.len() > start + GOAL_PREVIEW_ROWS { rows.pop(); }
+        rest := total - GOAL_PREVIEW_ROWS;
+        hint = f"    + {rest} more line";
+        if rest != 1 { hint.append("s"); }
+        hint.append(" · click to expand");
+    } else if msg.cuts.len() > 0 {
+        hint = "    + more lines · click to expand".to_string();
+    }
+    if hint.len() > 0 {
+        rows.push(Row { code: false, block: msg.block_id, start: 0, text: hint,
+            heading: true, user: false, toggle: true, tint: 0x97a5b5, .. });
+    }
+}
+
 fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64) {
+    goal := msg.language == "goal";
     if msg.detail.len() > 0 {
         if part == 0 {
-            prefix := if msg.expanded { "−" } else { "+" };
-            tint: u32 = if msg.status == borg_proto::TOOL_STATUS_FAILED { 0xffa398 }
+            prefix := if goal { if msg.expanded { "▾" } else { "▸" } } else if msg.expanded { "−" } else { "+" };
+            mut tint: u32 = if msg.status == borg_proto::TOOL_STATUS_FAILED { 0xffa398 }
                 else if msg.status == borg_proto::TOOL_STATUS_RUNNING { 0x86c6ff }
                 else { 0xa0aebe };
-            rows.push(Row { code: true, block: msg.block_id, start: 0, text: f"{prefix}   {msg.detail}",
-                heading: true, user: false, tint, .. });
+            if goal {
+                if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xffb28a; }
+                else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x97a5b5; }
+                else { tint = 0x76dfc2; }
+            }
+            rows.push(Row { code: !goal, block: msg.block_id, start: 0, text: f"{prefix}   {msg.detail}",
+                heading: true, user: false, tint, toggle: goal, .. });
         }
-        if !msg.expanded { return; }
+        if !msg.expanded && !goal { return; }
     }
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image".text() } else { msg.text.to_string() };
@@ -128,7 +156,8 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
         return;
     }
     b := msg.text.bytes();
-    code := msg.language.len() != 0;
+    code := (msg.language.len() != 0) && !goal;
+    mut body_start := rows.len();
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
     if part == 0 && msg.detail.len() == 0 {
         role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
@@ -159,9 +188,11 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
             at = stop + 1;
             if b[stop] == 13 && at < end && b[at] == 10 { at += 1; }
         }
+        goal_preview(rows, msg, body_start);
         return;
     }
     plain(rows, w, msg, first, end, style, width, code);
+    goal_preview(rows, msg, body_start);
 }
 
 // The reader anchors in the block, ui_edit addresses one visual row.
@@ -327,7 +358,7 @@ impl Reader {
         for i in self.shown() {
             if self.shift != 0 && (i == 0 || i.i64() == self.height / 24) { continue; }
             row := &self.rows[i];
-            if row.heading && (row.code || row.inspect) && row.block == self.target { return true; }
+            if row.heading && (row.code || row.inspect || row.toggle) && row.block == self.target { return true; }
         }
         false
     }
@@ -424,7 +455,7 @@ impl Reader {
         left := (width - self.width) / 2;
         if y < 64 || y >= self.bottom() || x < left || x >= left + self.width { return 0; }
         i := ((y - 64 + self.shift) / 24).u64();
-        if i < self.rows.len() && self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect) && !self.rows[i].output { return self.rows[i].block; }
+        if i < self.rows.len() && self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
         0
     }
 

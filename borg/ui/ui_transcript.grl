@@ -58,6 +58,36 @@ impl Message {
     }
 }
 
+// A daemon goal notice is `Goal <status>: <objective>`; return its status label and objective.
+fn goal_notice(raw: &[u8]) -> (string, string) {
+    mut sep := raw.len();
+    if raw.len() >= 2 {
+        mut i: u64 = 0;
+        while i + 1 < raw.len() {
+            if (raw[i] == b':') && (raw[i + 1] == b' ') {
+                sep = i;
+                break;
+            }
+            i += 1;
+        }
+    }
+    mut kind := "active".to_string();
+    if (sep > 5) && (raw[0..5] == b"Goal ") {
+        kind = raw[5..sep].text();
+    }
+    mut label := kind.to_string();
+    if kind == "active" { label = "▶ active".to_string(); }
+    else if kind == "paused" { label = "▮▮ paused".to_string(); }
+    else if kind == "blocked" { label = "▮▮ blocked".to_string(); }
+    else if kind == "complete" { label = "complete".to_string(); }
+    else if kind == "cleared" { label = "cleared".to_string(); }
+    mut objective := raw.text();
+    if sep + 2 <= raw.len() {
+        objective = raw[sep + 2..raw.len()].text();
+    }
+    (label, objective)
+}
+
 // Tool and diff previews stay distinct from runnable sources. Never surface thinking.
 fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
     if block.has_tool_call_card() {
@@ -110,6 +140,16 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
     if block.has_system_notice() {
         notice := block.system_notice();
         user := notice.code_bytes() == "user_prompt";
+        if notice.code_bytes() == "goal" {
+            raw := notice.text().to_string();
+            (status_label, objective) := goal_notice(raw.bytes());
+            mut detail := "Goal".to_string();
+            if status_label.len() > 0 {
+                detail.append("   ·   ");
+                detail.append(&status_label);
+            }
+            return Some(Message { block_id: id, user: false, language: "goal", text: objective, detail, streaming: false, .. });
+        }
         // Older daemons stored assistant messages as user_notice.
         if notice.code_bytes() == "cell.result.v1" {
             return Some(Message { block_id: id, user: false, language: "result", text: notice.text().to_string(), streaming, .. });
