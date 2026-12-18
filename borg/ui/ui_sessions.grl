@@ -492,7 +492,11 @@ impl Browser {
     }
 
     fn add_account_key(&mut self, r: &ui_accounts::AddKeyRequest) {
-        if !self.begin_account_switch() { return; }
+        if !self.begin_account_switch() {
+            self.accounts.add_blocked("Wait for the current login change to finish.");
+            self.dirty = true;
+            return;
+        }
         mut method := "accounts.add_key".to_string();
         mut fields := json::Member[
             json::Member { key: "lane".to_string(), value: json::Value::Str(r.lane.to_string()) },

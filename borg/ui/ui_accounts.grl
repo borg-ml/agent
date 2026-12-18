@@ -729,6 +729,14 @@ impl Accounts {
 
     pub fn add_active(&self) -> bool { self.add.is_some() }
 
+    pub fn add_blocked(&mut self, message: &str) {
+        if let Some(add) = &mut self.add {
+            add.saving = false;
+            if add.error.len() == 0 { add.error = message.to_string(); }
+        }
+        self.error = "".to_string();
+    }
+
     pub fn add_type(&mut self, bytes: &[u8]) {
         if self.add.is_some() {
             if let Some(add) = &mut self.add {
