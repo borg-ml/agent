@@ -84,6 +84,7 @@ export default function Inbox() {
       </View>
       <View style={s.links}>
         <Button compact tone={counts.pendingApprovals > 0 ? "accent" : "plain"} label={`Approvals${counts.pendingApprovals ? ` (${counts.pendingApprovals})` : ""}`} onPress={() => router.push("/approvals")} />
+        <Button compact tone="plain" label="Accounts" onPress={() => router.push("/accounts")} />
         <Button compact tone="plain" label="Diagnostics" onPress={() => router.push("/diagnostics")} />
         <Button compact tone="plain" label="Pair" onPress={() => router.push("/pair")} />
       </View>

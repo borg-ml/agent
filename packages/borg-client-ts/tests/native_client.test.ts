@@ -295,6 +295,35 @@ describe("NativeBorgClient", () => {
     expect(s.rttMs).toBe(42);
   });
 
+  test("callControl resolves the matching reply blob and reports daemon rejection", async () => {
+    const { bridge, client } = coldClient();
+    await client.connect();
+    bridge.goOnline();
+    const pending = client.callControl("accounts.list", { compare: true }, { timeoutMs: 2000 });
+    const sent = bridge.enqueued[bridge.enqueued.length - 1]!;
+    expect(sent.kind).toBe(P.Kind.InvokeExtension);
+    expect(sent.cmdId).not.toBe("");
+    const reply = new TextEncoder().encode(JSON.stringify({ ok: true, result: { lanes: [], custom_providers: [] } }));
+    const chunk = P.encodeMessage(P.BlobChunkEvtBuilder, P.Kind.BlobChunkEvt, (b) =>
+      void b
+        .setTransferId(hexToBytes(sent.cmdId))
+        .setOffset(0n)
+        .setTotalLen(BigInt(reply.length))
+        .setData(reply),
+    );
+    bridge.emit(ev(E.blobChunk, { kind: P.Kind.BlobChunkEvt, capnp: chunk.slice().buffer }));
+    const result = await pending;
+    expect(result.ok).toBeTrue();
+    expect(result.result).toEqual({ lanes: [], custom_providers: [] });
+
+    const refused = client.callControl("accounts.switch", { lane: "opencode", account: "missing" }, { timeoutMs: 2000 });
+    const second = bridge.enqueued[bridge.enqueued.length - 1]!;
+    expect(second.cmdId).not.toBe(sent.cmdId);
+    const ack = F.ack(hexToBytes(second.cmdId), P.AckStatus.rejected, 0n);
+    bridge.emit(ev(E.commandAck, { kind: P.Kind.CommandAck, cmdIdHex: second.cmdId, ackStatus: 2, capnp: ack.payload.slice().buffer }));
+    expect(await refused).toEqual({ ok: false, error: "borgd rejected the request" });
+  });
+
   test("every command reaches enqueueCommand once, as validated Cap'n Proto; offline requests return false", () => {
     const { bridge, client } = coldClient();
     const s1 = sidHex(1);

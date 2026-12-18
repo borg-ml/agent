@@ -25,6 +25,18 @@ export interface PlanItemInput {
   readonly status: number;
 }
 
+/** One `borg.control` reply (`{"ok":true,"result":…}` or `{"ok":false,"error":…}`). */
+export interface ControlReply {
+  readonly ok: boolean;
+  readonly result?: unknown;
+  readonly error?: string;
+}
+
+export interface ControlCallOptions {
+  readonly sessionId?: IdLike;
+  readonly timeoutMs?: number;
+}
+
 export const toIdBytes = (id: IdLike): Uint8Array => (typeof id === "string" ? hexToBytes(id) : id);
 export const toIdHex = (id: IdLike): string => (typeof id === "string" ? bytesToHex(hexToBytes(id)) : bytesToHex(id));
 
@@ -70,6 +82,9 @@ export interface BorgClientApi extends ExternalStoreSource<BorgClientSnapshot> {
   transcribeAudio(audioBlobId: IdLike, mime: string, opts?: { sessionId?: IdLike; language?: string }): string;
   captureInject(sessionId: IdLike, kind: number, opts?: { blobId?: IdLike; text?: string; caption?: string }): string;
   invokeExtension(extensionId: string, action: string, payload: Uint8Array, sessionId?: IdLike): string;
+  /** Calls `borg.control` and resolves its JSON reply; rejects on timeout, malformed reply,
+   *  or daemon command rejection. The reply is never inferred from another command. */
+  callControl(method: string, params?: Record<string, unknown>, opts?: ControlCallOptions): Promise<ControlReply>;
   registerPushToken(provider: number, token: Uint8Array | string, appId: string, sandbox?: boolean): string;
 }
 
@@ -284,6 +299,55 @@ export abstract class BorgClientBase implements BorgClientApi {
     return this.command(P.InvokeExtensionBuilder, P.Kind.InvokeExtension, sessionId !== undefined ? { sessionId } : {}, (b) => {
       b.setExtensionId(extensionId).setAction(action).setPayload(payload);
       if (sessionId !== undefined) b.setSessionId(toIdBytes(sessionId));
+    });
+  }
+
+  callControl(method: string, params: Record<string, unknown> = {}, opts: ControlCallOptions = {}): Promise<ControlReply> {
+    return new Promise<ControlReply>((resolve, reject) => {
+      let cmdId: string;
+      try {
+        const payload = new TextEncoder().encode(JSON.stringify(params));
+        cmdId = this.invokeExtension("borg.control", method, payload, opts.sessionId);
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      let settled = false;
+      let timer: unknown;
+      let unsubscribe: (() => void) | undefined;
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) this.clock.clearTimeout(timer);
+        unsubscribe?.();
+        fn();
+      };
+      const check = (): void => {
+        const snap = this.store.getSnapshot();
+        const result = snap.commandResults.get(cmdId);
+        if (result?.status === "rejected") {
+          finish(() => resolve({ ok: false, error: result.message || "borgd rejected the request" }));
+          return;
+        }
+        const blob = snap.blobs.get(cmdId);
+        if (!blob?.data) return;
+        let reply: ControlReply;
+        try {
+          reply = JSON.parse(new TextDecoder().decode(blob.data)) as ControlReply;
+          if (typeof reply !== "object" || reply === null || typeof reply.ok !== "boolean") throw new Error("bad reply");
+        } catch {
+          finish(() => reject(new Error(`${method}: malformed borg.control reply`)));
+          return;
+        }
+        finish(() => resolve(reply));
+      };
+      const timeoutMs = opts.timeoutMs ?? 15000;
+      unsubscribe = this.subscribe(check);
+      timer = this.clock.setTimeout(
+        () => finish(() => reject(new Error(`${method}: timed out waiting for borgd`))),
+        timeoutMs,
+      );
+      check();
     });
   }
 

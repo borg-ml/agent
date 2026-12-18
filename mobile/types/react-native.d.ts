@@ -61,9 +61,17 @@ declare module "react-native" {
     readonly disabled?: boolean | undefined;
     readonly hitSlop?: number | undefined;
   }
+  export interface RefreshControlProps {
+    readonly refreshing: boolean;
+    readonly onRefresh?: (() => void) | undefined;
+    readonly tintColor?: ColorValue | undefined;
+    readonly colors?: readonly ColorValue[] | undefined;
+  }
   export interface ScrollViewProps extends ViewProps {
     readonly contentContainerStyle?: StyleProp<ViewStyle> | undefined;
     readonly horizontal?: boolean | undefined;
+    readonly showsHorizontalScrollIndicator?: boolean | undefined;
+    readonly refreshControl?: ReactNode | undefined;
     readonly keyboardShouldPersistTaps?: "always" | "never" | "handled" | undefined;
     readonly contentInsetAdjustmentBehavior?: "automatic" | "never" | undefined;
   }
@@ -93,6 +101,7 @@ declare module "react-native" {
   export const TextInput: FC<TextInputProps>;
   export const Pressable: FC<PressableProps>;
   export const ScrollView: FC<ScrollViewProps>;
+  export const RefreshControl: FC<RefreshControlProps>;
   export const Switch: FC<SwitchProps>;
   export const Modal: FC<ModalProps>;
   export const ActivityIndicator: FC<{ readonly color?: ColorValue; readonly size?: "small" | "large" }>;

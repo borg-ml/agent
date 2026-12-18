@@ -1,0 +1,257 @@
+// Native accounts & usage: shows each provider's logins (saved and host-environment) with quota,
+// refuses blocked saved keys with the reason, and switches new turns through borg.control.
+import { router } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Badge, Button, Card, SectionTitle } from "../src/components/ui.tsx";
+import { useBorg } from "../src/context/BorgProvider.tsx";
+import {
+  accountState,
+  accountSummary,
+  defaultLaneId,
+  parseAccountsModel,
+  switchBlocker,
+  switchCall,
+  type AccountLane,
+  type AccountRow,
+  type AccountsModel,
+} from "../src/models/accounts.ts";
+import { radius, space, toneColor, usePalette, type Palette } from "../src/theme.ts";
+
+const EMPTY: AccountsModel = { lanes: [], usagePending: false };
+
+function billingLabel(billing: string): string {
+  if (billing === "api_key" || billing === "api-key") return "API key billing";
+  if (billing === "subscription") return "Subscription billing";
+  if (billing === "none") return "Not active";
+  return `${billing} billing`;
+}
+
+function strategyLabel(strategy: string): string {
+  if (strategy === "manual") return "Manual switching";
+  if (strategy === "headroom") return "Most headroom";
+  if (strategy === "drain") return "Soonest reset";
+  return "";
+}
+
+function AccountRowView({ lane, account, p, disabled, onPress }: { readonly lane: AccountLane; readonly account: AccountRow; readonly p: Palette; readonly disabled: boolean; readonly onPress: () => void }) {
+  const state = accountState(account);
+  const stateColor = toneColor(p, state.tone);
+  const blocker = switchBlocker(lane, account);
+  const body = accountSummary(account);
+  const detail = account.detail && account.detail !== body ? account.detail : account.staleError && account.staleError !== body ? `refresh failed: ${account.staleError}` : "";
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${account.name}, ${state.label}, ${body}${blocker ? `. ${blocker}` : ""}`}
+      accessibilityState={{ selected: account.active, disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [s.item, { borderColor: account.active ? p.accent : p.border, backgroundColor: pressed ? p.surfaceAlt : p.surface, opacity: disabled ? 0.55 : 1 }]}
+    >
+      <View style={s.itemTop}>
+        <View style={[s.dot, { backgroundColor: stateColor }]} />
+        <Text style={[s.name, { color: account.active ? p.text : p.textDim }]} numberOfLines={1}>
+          {account.name}
+        </Text>
+        <Badge label={state.label} tone={state.tone} />
+      </View>
+      <Text style={[s.usage, { color: p.textDim }]}>{body}</Text>
+      {detail ? <Text style={[s.sub, { color: p.textFaint }]}>{detail}</Text> : null}
+      {account.endpoint ? <Text style={[s.sub, { color: p.textFaint }]}>{account.endpoint}</Text> : null}
+      {!account.active && !blocker ? <Text style={[s.hint, { color: p.accent }]}>Tap to use this login for new turns</Text> : null}
+      {blocker && !account.active ? <Text style={[s.hint, { color: p.warn }]}>{blocker}</Text> : null}
+    </Pressable>
+  );
+}
+
+export default function Accounts() {
+  const p = usePalette();
+  const { status, client, error: connectionError } = useBorg();
+  const [model, setModel] = useState<AccountsModel>(EMPTY);
+  const [selected, setSelected] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  const [pulling, setPulling] = useState(false);
+  const [notice, setNotice] = useState<string>();
+  const [error, setError] = useState<string>();
+  const requestSeq = useRef(0);
+
+  const load = useCallback(
+    async (mode: "list" | "refresh") => {
+      if (!client) return;
+      const mine = ++requestSeq.current;
+      setBusy(true);
+      setError(undefined);
+      try {
+        let reply = await client.callControl(mode === "refresh" ? "usage.fetch" : "accounts.list", mode === "refresh" ? { compare: true } : {});
+        if (mine !== requestSeq.current) return;
+        if (!reply.ok) throw new Error(reply.error || "The host refused the accounts request");
+        let next = parseAccountsModel(reply.result);
+        if (mode === "refresh") {
+          setModel(next);
+          for (let i = 0; i < 24 && next.usagePending; i++) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 250));
+            if (mine !== requestSeq.current) return;
+            reply = await client.callControl("accounts.list", {});
+            if (mine !== requestSeq.current) return;
+            if (!reply.ok) throw new Error(reply.error || "The host refused the accounts request");
+            next = parseAccountsModel(reply.result);
+          }
+        }
+        setModel(next);
+        setSelected((cur) => (cur && next.lanes.some((l) => l.id === cur) ? cur : (defaultLaneId(next) ?? "")));
+        setNotice(mode === "refresh" ? (next.usagePending ? "Usage is still refreshing on the host." : "Usage refreshed.") : undefined);
+      } catch (e) {
+        if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (mine === requestSeq.current) setBusy(false);
+      }
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    setModel(EMPTY);
+    setNotice(undefined);
+    setError(undefined);
+    setSelected("");
+    if (client && status === "ready") void load("list");
+  }, [client, status, load]);
+
+  const select = useCallback(
+    async (lane: AccountLane, account: AccountRow) => {
+      if (!client || busy) return;
+      if (account.active) {
+        setNotice(`${account.name} is already active for new turns.`);
+        return;
+      }
+      const blocker = switchBlocker(lane, account);
+      if (blocker) {
+        setError(blocker);
+        return;
+      }
+      const call = switchCall(lane, account);
+      if (!call) return;
+      const mine = ++requestSeq.current;
+      setBusy(true);
+      setError(undefined);
+      setNotice(`Switching new turns to ${account.name}…`);
+      try {
+        const reply = await client.callControl(call.method, call.params);
+        if (mine !== requestSeq.current) return;
+        if (!reply.ok) throw new Error(reply.error || "The host refused the switch");
+        const next = parseAccountsModel(reply.result);
+        setModel(next);
+        setNotice(`New turns will use ${account.name}.`);
+      } catch (e) {
+        if (mine === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (mine === requestSeq.current) setBusy(false);
+      }
+    },
+    [client, busy],
+  );
+
+  if (status === "unavailable") {
+    return (
+      <View style={[s.center, { backgroundColor: p.bg }]}>
+        <Text style={{ color: p.textDim, textAlign: "center" }}>The Borg native client is not in this build. Install a development build to manage host accounts.</Text>
+      </View>
+    );
+  }
+  if (status === "unpaired") {
+    return (
+      <View style={[s.center, { backgroundColor: p.bg, gap: space.md }]}>
+        <Text style={{ color: p.textDim, textAlign: "center" }}>Pair a Borg host before viewing its accounts.</Text>
+        <Button label="Pair" onPress={() => router.push("/pair")} />
+      </View>
+    );
+  }
+
+  const lane = model.lanes.find((l) => l.id === selected) ?? model.lanes[0];
+  return (
+    <ScrollView
+      style={{ backgroundColor: p.bg }}
+      contentContainerStyle={s.wrap}
+      refreshControl={<RefreshControl refreshing={pulling} tintColor={p.accent} onRefresh={() => { setPulling(true); void load("list").finally(() => setPulling(false)); }} />}
+    >
+      <View style={s.actions}>
+        <Button compact label={busy ? "Working…" : "Refresh usage"} disabled={!client || busy} onPress={() => void load("refresh")} />
+        <Button compact tone="plain" label="Reload list" disabled={!client || busy} onPress={() => void load("list")} />
+      </View>
+      {connectionError ? <Text style={[s.message, { color: p.error }]}>{connectionError}</Text> : null}
+      {error ? (
+        <Text accessibilityRole="alert" style={[s.message, { color: p.error }]}>
+          {error}
+        </Text>
+      ) : null}
+      {notice ? <Text style={[s.message, { color: p.accent }]}>{notice}</Text> : null}
+
+      {model.lanes.length === 0 ? (
+        <Text style={[s.empty, { color: p.textDim }]}>{busy ? "Loading accounts…" : "No provider logins reported."}</Text>
+      ) : (
+        <>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.chips}>
+            {model.lanes.map((l) => {
+              const on = lane?.id === l.id;
+              return (
+                <Pressable
+                  key={l.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: on }}
+                  accessibilityLabel={`${l.label}, ${l.accounts.length} login${l.accounts.length === 1 ? "" : "s"}`}
+                  onPress={() => setSelected(l.id)}
+                  style={[s.chip, { backgroundColor: on ? p.accent : p.surface, borderColor: on ? p.accent : p.border }]}
+                >
+                  <Text style={{ color: on ? p.onAccent : p.textDim, fontWeight: on ? "700" : "500", fontSize: 13 }}>{l.label}</Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+
+          {lane ? (
+            <>
+              <Text style={[s.laneMeta, { color: p.textDim }]}>
+                {[billingLabel(lane.billing), strategyLabel(lane.strategy), `${lane.accounts.length} login${lane.accounts.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}
+              </Text>
+              {lane.accounts.length === 0 ? (
+                <Card>
+                  <Text style={{ color: p.textDim }}>
+                    {lane.custom ? "No saved API keys for this custom provider. Add keys on the host in Settings → Providers." : lane.id === "google" ? "Gemini uses the host's agy CLI login; no named accounts to switch." : "No saved logins reported. Add one on the host with /login."}
+                  </Text>
+                </Card>
+              ) : (
+                lane.accounts.map((account) => (
+                  <AccountRowView key={`${account.kind}:${account.name}`} lane={lane} account={account} p={p} disabled={!client || busy} onPress={() => void select(lane, account)} />
+                ))
+              )}
+              <SectionTitle>Host environment</SectionTitle>
+              <Text style={[s.note, { color: p.textFaint }]}>
+                A `$NAME` login is active from the host's environment. It overrides saved keys of its kind until it is unset. Switching accounts here affects new turns only; running turns keep their original login.
+              </Text>
+            </>
+          ) : null}
+        </>
+      )}
+    </ScrollView>
+  );
+}
+
+const s = StyleSheet.create({
+  wrap: { padding: space.lg, gap: space.md, paddingBottom: space.xl * 2 },
+  center: { flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl },
+  actions: { flexDirection: "row", gap: space.sm, flexWrap: "wrap" },
+  message: { fontSize: 14, lineHeight: 20 },
+  empty: { fontSize: 15, textAlign: "center", paddingVertical: space.xl },
+  chips: { gap: space.sm, paddingVertical: space.xs },
+  chip: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: space.sm },
+  laneMeta: { fontSize: 13 },
+  item: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, padding: space.md, gap: space.xs },
+  itemTop: { flexDirection: "row", alignItems: "center", gap: space.sm },
+  dot: { width: 8, height: 8, borderRadius: 4 },
+  name: { flex: 1, fontSize: 15, fontWeight: "600" },
+  usage: { fontSize: 14, lineHeight: 19 },
+  sub: { fontSize: 12, fontFamily: "monospace" },
+  hint: { fontSize: 12, lineHeight: 17 },
+  note: { fontSize: 12, lineHeight: 18 },
+});

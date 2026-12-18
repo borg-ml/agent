@@ -26,6 +26,7 @@ export default function RootLayout() {
               <Stack.Screen name="pair" options={{ title: "Pair host", presentation: "modal" }} />
               <Stack.Screen name="session/[id]" options={{ title: "" }} />
               <Stack.Screen name="approvals" options={{ title: "Approvals" }} />
+              <Stack.Screen name="accounts" options={{ title: "Accounts & usage" }} />
               <Stack.Screen name="diagnostics" options={{ title: "Diagnostics" }} />
             </Stack>
           </BorgProvider>
