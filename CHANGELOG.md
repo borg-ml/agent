@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Desktop close during a chat send now waits for delivery confirmation and keeps the draft visible if delivery is uncertain.
+
 - Desktop chat, code and search fields now report the caret position to native input methods at the current window scale.
 
 - Desktop chat supports touch swipes without opening a tool, code or HTML heading on contact.

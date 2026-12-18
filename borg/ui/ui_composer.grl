@@ -74,11 +74,14 @@ impl Composer {
         app.dirty = true;
     }
 
+    pub fn sending(&self) -> bool { self.sent }
+
+    pub fn resolve(&mut self, delivered: bool) {
+        if delivered { self.editor = ui_edit::multiline(); self.image = ui_attachment::Image { .. }; }
+        self.sent = false;
+    }
+
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64) -> i64 {
-        if self.sent && !app.pending {
-            if app.error.len() == 0 { self.editor = ui_edit::multiline(); self.image = ui_attachment::Image { .. }; }
-            self.sent = false;
-        }
         width := (span - 48).min(780);
         x := (span - width) / 2;
         height := w.height;

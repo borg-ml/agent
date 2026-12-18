@@ -90,6 +90,8 @@ Page Up/Down still scroll the transcript. The composer accepts up to
 4096 UTF-8 bytes including pasted line breaks. Use Ctrl+A/C/X/V
 for selection and clipboard, Shift+Left/Right to extend, and click to place
 the caret. Chat drafts are per session, kept in memory by default, and clear on acknowledgement.
+Closing the window during a chat send waits for that acknowledgement. If
+delivery fails or is uncertain, the window stays open with your draft.
 
 Set `BORG_UI_DRAFTS=1` for best-effort recovery of **chat text only** (not
 images, code edits or IME preedit). One local window at a time can save and

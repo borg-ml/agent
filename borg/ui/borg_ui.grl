@@ -140,10 +140,19 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     reduced := w.prefs.reduced;
     mut reader := ui_reading::new();
     mut viewer := client_html::new();
+    mut closing := false;
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
     loop {
         if drafts.len() > 0 { store.observe(drafts[draft].text()); }
         if !app.pump() { return false; }
+        // Retire the saved draft on receipt, even if the editor is hidden.
+        if reading && drafts[draft].sending() && !app.pending {
+            delivered := app.error.len() == 0;
+            drafts[draft].resolve(delivered);
+            store.observe(drafts[draft].text());
+            if closing && delivered { return true; }
+            closing = false;
+        }
         if let Some(path) = w.chosen() {
             if path.len() == 0 {
                 app.error = "Could not open file picker. Drop a local PNG or JPEG instead.".text();
@@ -214,7 +223,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 } else if (!show || width >= 460) && app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id) {
                     w.label(122, 33, width - (if show { 298 } else { 218 }).i64(), &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
                 }
-                status := if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
+                status := if closing { "Closing" } else if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
                 w.describe(.Button, "Sessions", "", false, 24, 16, 84, 22);
                 w.describe(.Status, status, "", false, width-66, 16, 60, 22);
                 w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
@@ -228,7 +237,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 bottom := if editing { cell.paint(w, app, true, width) } else { drafts[draft].paint(w, app, reader.target == 0, chat) };
-                store.observe(drafts[draft].text());
                 reader.paint(w, app, bottom, chat);
                 if reader.target != 0 && !editing && app.error.len() == 0 {
                     x := (chat - (chat - 48).min(780)) / 2;
@@ -246,7 +254,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         let Some(event) = ui_window::wait(ms) else { burst = 0; continue; };
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
-            if app.pending { continue; }
+            if app.pending {
+                if reading && drafts[draft].sending() { closing = true; app.dirty = true; }
+                continue;
+            }
             return true;
         }
         if e.kind == 0x20e || e.kind == 0x20f { app.dirty = true; }
