@@ -1786,6 +1786,14 @@ impl AuthManager {
         ("".text(), "".text())
     }
 
+    // A key registry login name can be requested to switch to: a valid saved name, or the
+    // environment override's own `$NAME` while it is set.
+    fn key_target_name(&self, registry: &[u8], name: &[u8]) -> bool {
+        if valid_account_name(name) && !name.starts_with(b"used_") { return true; }
+        env_name := self.key_env_override(registry);
+        (env_name.len() > 0) && (name == f"${env_name}".bytes())
+    }
+
     // The environment variable currently overriding a key registry, or "".
     pub fn key_env_override(&self, registry: &[u8]) -> string {
         name := key_env(registry);
@@ -2424,6 +2432,9 @@ impl AuthManager {
     ) -> AuthError!() {
         registry := key_registry(lane, kind);
         if registry.len() > 0 {
+            if !self.key_target_name(registry.bytes(), name) {
+                return AuthError::UnknownAccount(f"invalid account name {name.text()}");
+            }
             env_name := self.key_env_override(registry.bytes());
             if env_name.len() > 0 {
                 // The environment login itself can be selected (changing which kind bills turns);

@@ -21776,7 +21776,7 @@ impl Daemon {
         id := jget_str(params, b"provider_id");
         name := jget_str(params, b"name").bytes().trim().text();
         mut cp := self.find_custom(id.bytes()) ?? return derr(f"unknown custom provider {id}".bytes());
-        if !prov_auth::valid_account_name(name.bytes()) {
+        if !prov_auth::valid_account_name(name.bytes()) || name.bytes().starts_with(b"used_") {
             return derr(f"invalid key name {name}".bytes());
         }
         slot := custom_key_slot(cp.id.bytes(), name.bytes());

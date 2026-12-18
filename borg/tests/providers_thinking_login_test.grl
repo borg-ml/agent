@@ -520,6 +520,14 @@ fn lanes_suite(t: &mut Suite) {
         "default,work*",
         "keys: adding selects the new key"
     );
+    mut name_before := m.store_value("opencode_account");
+    mut bad_switch := false;
+    for bad in ["../x", "strategy", "used_x", " space", "trail.", "two  spaces", "$OPENCODE_GO_API_KEY"] {
+        if code_of(m.switch_account(.OpenCode, .Subscription, bad.bytes(), 0)) != "unknown_account" {
+            bad_switch = true;
+        }
+    }
+    t.check(!bad_switch && (m.store_value("opencode_account") == name_before), "keys: switching refuses invalid, reserved and absent environment names");
     t.eq(
         &m.resolve(.OpenCodeGo, prov_auth::now_ms()).expect("resolve succeeds").expose_secret(),
         "sk-work",

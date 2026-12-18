@@ -765,6 +765,8 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"sk-myco") && contains(read_text(&f"{root}/home/.borg/credentials.json").bytes(), b"sk-myco-0123456789abcdef"), "accounts: the custom key lives in the credential store, not agent.toml");
     ck := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco\",\"name\":\"alt\",\"api_key\":\"sk-myco-alt-9999999999\"}", &none);
     check(t, contains(json::to_text(&ck).bytes(), b"\"name\":\"alt\",\"active\":true"), "accounts: a second custom key becomes active");
+    custom_bad := control(&mut ctl, &mut d, t, "accounts.custom_key.switch", "{\"provider_id\":\"myco\",\"name\":\"used_alt\"}", &none);
+    check(t, !rt_daemon::jget_bool(&custom_bad, b"ok") && contains(text_at(&custom_bad, b"error").bytes(), b"invalid key name"), "accounts: custom key switching rejects reserved names");
     control(&mut ctl, &mut d, t, "accounts.custom_key.switch", "{\"provider_id\":\"myco\",\"name\":\"work\"}", &none);
     cr := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.remove", "{\"provider_id\":\"myco\",\"name\":\"alt\"}", &none);
     check(t, contains(json::to_text(&cr).bytes(), b"\"name\":\"work\",\"active\":true") && !contains(json::to_text(&cr).bytes(), b"\"alt\""), "accounts: switching and removing custom keys");
