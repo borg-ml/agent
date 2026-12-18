@@ -508,7 +508,7 @@ export default function Accounts() {
     <ScrollView
       style={{ backgroundColor: p.bg }}
       contentContainerStyle={s.wrap}
-      refreshControl={<RefreshControl refreshing={pulling} tintColor={p.accent} onRefresh={() => { setPulling(true); void load("list").finally(() => setPulling(false)); }} />}
+      refreshControl={<RefreshControl refreshing={pulling} tintColor={p.accent} onRefresh={() => { setPulling(true); void load("refresh").finally(() => setPulling(false)); }} />}
     >
       <View style={s.actions}>
         <Button compact label={busy ? "Working…" : "Refresh usage"} disabled={!client || busy} onPress={() => void load("refresh")} />
