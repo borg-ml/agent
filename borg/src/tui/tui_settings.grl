@@ -208,13 +208,9 @@ pub struct LaneView {
 pub struct CustomModel {
     pub id: u8[],
     pub name: u8[],
-    // Token counts and cache seconds; 0 is unset.
+    // Token counts; 0 is unset.
     pub context_window: u64,
-    pub max_output: u64,
-    pub cache_ttl: u64,
-    // JSON objects as text; empty is none.
-    pub body: u8[],
-    pub variants: u8[]
+    pub max_output: u64
 }
 
 pub struct CustomLogin {
@@ -227,22 +223,17 @@ pub struct CustomProvider {
     pub id: u8[],
     pub name: u8[],
     pub base_url: u8[],
-    pub api_key_env: u8[],
-    // Whether `$api_key_env` is set and non-empty in Borg's environment.
-    pub env_set: bool,
-    // A key inline in the config file.
+    // A key typed for a new or not-yet-saved provider.
     pub api_key: u8[],
     // Whether a key for it is in the credential store.
     pub stored_key: bool,
-    // Header object as JSON text; values may be credentials.
-    pub headers: u8[],
     pub models: CustomModel[],
     // Named keys of a saved provider.
     pub logins: CustomLogin[]
 }
 
 fn copy_model(m: &CustomModel) -> CustomModel {
-    CustomModel { id: m.id.copy(), name: m.name.copy(), context_window: m.context_window, max_output: m.max_output, cache_ttl: m.cache_ttl, body: m.body.copy(), variants: m.variants.copy() }
+    CustomModel { id: m.id.copy(), name: m.name.copy(), context_window: m.context_window, max_output: m.max_output }
 }
 
 fn copy_provider(p: &CustomProvider) -> CustomProvider {
@@ -254,15 +245,15 @@ fn copy_provider(p: &CustomProvider) -> CustomProvider {
     for l in &p.logins {
         logins.push(CustomLogin { name: l.name.copy(), active: l.active });
     }
-    CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_key_env: p.api_key_env.copy(), env_set: p.env_set, api_key: p.api_key.copy(), stored_key: p.stored_key, headers: p.headers.copy(), models, logins }
+    CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_key: p.api_key.copy(), stored_key: p.stored_key, models, logins }
 }
 
 fn empty_provider() -> CustomProvider {
-    CustomProvider { id: u8[], name: u8[], base_url: u8[], api_key_env: u8[], env_set: false, api_key: u8[], stored_key: false, headers: u8[], models: CustomModel[], logins: CustomLogin[] }
+    CustomProvider { id: u8[], name: u8[], base_url: u8[], api_key: u8[], stored_key: false, models: CustomModel[], logins: CustomLogin[] }
 }
 
 fn empty_model() -> CustomModel {
-    CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0, cache_ttl: 0, body: u8[], variants: u8[] }
+    CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0 }
 }
 
 pub struct CaptureValues {
@@ -450,7 +441,6 @@ impl SettingsValues {
     ProviderId,
     ProviderName,
     ProviderEndpoint,
-    ProviderKeyEnv,
     ProviderKey,
     ProviderClearAuth,
     // A saved custom provider's named key, by position.
@@ -458,7 +448,6 @@ impl SettingsValues {
     ProviderLoginName,
     ProviderLoginKey,
     ProviderLoginSave,
-    ProviderHeaders,
     ProviderModelAdd,
     ProviderModelEntry(u64),
     ProviderSave,
@@ -467,9 +456,6 @@ impl SettingsValues {
     ProviderModelName,
     ProviderModelContext,
     ProviderModelOutput,
-    ProviderModelCache,
-    ProviderModelBody,
-    ProviderModelVariants,
     ProviderModelSave,
     ProviderModelDelete,
     // A lane on the overview, and the rows of its page.
@@ -608,11 +594,11 @@ pub struct CustomKey {
 }
 
 // The provider draft to validate and write; `original` is the id it was saved under (empty for a
-// new provider). `key_changed` says the inline key or its environment reference changed.
+// new provider). `replace_auth` says authentication in the draft was replaced or cleared.
 pub struct ProviderDraft {
     pub original: u8[],
     pub provider: CustomProvider,
-    pub key_changed: bool
+    pub replace_auth: bool
 }
 
 // A preference write: `key` names it as the agent config does, `value` is its text form.
@@ -1508,13 +1494,6 @@ fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut Sett
 }
 
 fn provider_auth(p: &CustomProvider) -> u8[] {
-    if p.api_key_env.len() != 0 {
-        mut out := cat(&["key from $".bytes(), &p.api_key_env]);
-        if !p.env_set {
-            out.append(" (not set)");
-        }
-        return out;
-    }
     if (p.api_key.len() != 0) || p.stored_key || (p.logins.len() != 0) {
         return txt("saved key");
     }
@@ -1552,9 +1531,6 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
         out.push(row(.ProviderModelName, s, "Display name", "Optional friendly name for the model picker.", .Text(m.name.copy())));
         out.push(row(.ProviderModelContext, s, "Context window", "Optional positive token count. Set the real limit so automatic compaction works correctly.", .Text(opt_num(m.context_window))));
         out.push(row(.ProviderModelOutput, s, "Maximum output", "Optional positive output-token limit supported by this endpoint.", .Text(opt_num(m.max_output))));
-        out.push(row(.ProviderModelCache, s, "Cache lifetime (seconds)", "Optional documented cache retention, greater than 10 seconds. Leave blank if unknown.", .Text(opt_num(m.cache_ttl))));
-        out.push(row(.ProviderModelBody, s, "Request options (JSON)", "Extra request fields, e.g. {\"temperature\":0.2}. Conversation and tool fields remain protected.", .Text(m.body.copy())));
-        out.push(row(.ProviderModelVariants, s, "Variants (JSON)", "Named reasoning presets, e.g. {\"high\":{\"reasoning_effort\":\"high\"}}. Available in reasoning controls.", .Text(m.variants.copy())));
         out.push(row(.ProviderModelSave, s, "Keep model changes", "Keep this model in the provider draft. Save provider to write all changes to disk.", action("Keep model")));
         out.push(row(.ProviderModelDelete, s, "Remove model", "Remove this model from the provider draft. Save provider to apply.", action("Remove from draft")));
         return;
@@ -1564,7 +1540,6 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
     out.push(row(.ProviderId, s, "Provider ID", "Stable alias: letters, digits, hyphens or underscores. For example work or ollama. Built-in provider names are reserved.", .Text(p.id.copy())));
     out.push(row(.ProviderName, s, "Display name", "Optional friendly connection name shown in model pickers.", .Text(p.name.copy())));
     out.push(row(.ProviderEndpoint, s, "Base URL", "OpenAI-compatible base URL, e.g. http://localhost:11434/v1, or a complete /chat/completions URL. No connection is made when saving.", .Text(p.base_url.copy())));
-    out.push(row(.ProviderKeyEnv, s, "API key environment", "Recommended: environment-variable name, e.g. WORK_API_KEY. Choosing this removes any inline key. Leave both key fields blank for no authentication.", .Text(p.api_key_env.copy())));
     // A saved provider keeps named keys like every other provider; a draft, or one whose key is
     // inline in the config file, edits the single key.
     match saved {
@@ -1577,8 +1552,7 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
         },
         None => { key_row(e, out); }
     }
-    out.push(row(.ProviderClearAuth, s, "Clear authentication", "Remove the saved key and environment reference from this draft. Save provider to apply.", action("Use no API key")));
-    out.push(row(.ProviderHeaders, s, "Headers (private JSON)", "Header values may be credentials and stay masked. Paste a replacement JSON object; blank keeps existing headers and {} clears them.", .Secret(p.headers.copy())));
+    out.push(row(.ProviderClearAuth, s, "Clear authentication", "Remove the saved API keys from this draft. Save provider to apply.", action("Use no API key")));
     out.push(row(.ProviderModelAdd, s, "Add model", "Add an upstream model ID and optional limits, request options and variants.", action("Add model…")));
     for i, m in &p.models {
         out.push(row(.ProviderModelEntry(i), s, "Model", &cat(&[&m.id, " · edit limits, request options and reasoning variants.".bytes()]), action(&pick(m.name.len() != 0, &m.name, &m.id))));
@@ -1591,8 +1565,8 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
 
 fn key_row(e: &ProviderEditor, out: &mut SettingRow[]) {
     p := &e.provider;
-    value := if p.api_key.len() != 0 { p.api_key.copy() } else if !e.key_changed && p.stored_key { txt("saved in credential store") } else { u8[] };
-    out.push(row(.ProviderKey, SECTION_PROVIDERS, "API key", "Paste a replacement key into your private agent config. Blank keeps the saved key; Clear authentication removes it. Keys stay masked. A new key clears the environment reference.", .Secret(value)));
+    value := if p.api_key.len() != 0 { p.api_key.copy() } else if !e.replace_auth && p.stored_key { txt("saved in credential store") } else { u8[] };
+    out.push(row(.ProviderKey, SECTION_PROVIDERS, "API key", "Paste a key for this provider. Blank keeps the saved key; Clear authentication removes saved keys. Keys stay masked and are kept in Borg's credential store.", .Secret(value)));
 }
 
 fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: SettingId?, out: &mut SettingRow[]) {
@@ -1602,9 +1576,6 @@ fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: Settin
         names.push(l.name.copy());
         id := SettingId::ProviderLogin(i);
         mut description := txt(either(l.active, "Turns on this provider use this key now.", "Enter makes this the key turns spend."));
-        if e.provider.api_key_env.len() != 0 {
-            description.append(" The environment variable above takes precedence.");
-        }
         description.append(" Delete removes it.");
         control := if confirm_remove == Some(id) { cat(&["Press Delete again to remove ".bytes(), &l.name]) } else { txt("API key") };
         out.push(row(id, s, &cat(&[either(l.active, "● ", "○ ").bytes(), &l.name]), &description, .Action(control)));
@@ -1629,7 +1600,7 @@ struct ProviderEditor {
     model_original: u8[],
     model: CustomModel,
     confirm_delete: bool,
-    key_changed: bool,
+    replace_auth: bool,
     // The next named key, typed on a saved provider's page.
     login_name: u8[],
     login_key: u8[]
@@ -1637,7 +1608,7 @@ struct ProviderEditor {
 
 impl ProviderEditor {
     fn closed() -> ProviderEditor {
-        ProviderEditor { open: false, original: u8[], provider: empty_provider(), model_open: false, model_original: u8[], model: empty_model(), confirm_delete: false, key_changed: false, login_name: u8[], login_key: u8[] }
+        ProviderEditor { open: false, original: u8[], provider: empty_provider(), model_open: false, model_original: u8[], model: empty_model(), confirm_delete: false, replace_auth: false, login_name: u8[], login_key: u8[] }
     }
 }
 
@@ -1781,28 +1752,6 @@ fn parse_num(s: &[u8]) -> u64? {
         n = n * 10 + (c - 48).u64();
     }
     Some(n)
-}
-
-// A JSON object as compact text, when `text` is one whose values are all objects (`nested`) or
-// all strings (`strings`).
-fn json_object(text: &[u8], nested: bool, strings: bool) -> u8[]? {
-    v := json::parse(text) ?? return None;
-    mut ok := false;
-    match v.as_object() {
-        Some(members) => {
-            ok = true;
-            for m in members {
-                if (nested && m.value.as_object().is_none()) || (strings && m.value.as_str().is_none()) {
-                    ok = false;
-                }
-            }
-        },
-        None => {}
-    }
-    if !ok {
-        return None;
-    }
-    Some(json::to_text(&v).bytes().copy())
 }
 
 impl SettingsScreen {
@@ -2375,8 +2324,7 @@ impl SettingsScreen {
             },
             .ProviderClearAuth => {
                 self.editor.provider.api_key.clear();
-                self.editor.provider.api_key_env.clear();
-                self.editor.key_changed = true;
+                self.editor.replace_auth = true;
                 return true;
             },
             .ProviderModelAdd => {
@@ -2422,7 +2370,7 @@ impl SettingsScreen {
                 self.editor.model_open = false;
             },
             .ProviderSave => {
-                out.push(.SaveCustomProvider(ProviderDraft { original: self.editor.original.copy(), provider: copy_provider(&self.editor.provider), key_changed: self.editor.key_changed }));
+                out.push(.SaveCustomProvider(ProviderDraft { original: self.editor.original.copy(), provider: copy_provider(&self.editor.provider), replace_auth: self.editor.replace_auth }));
                 return true;
             },
             .ProviderDelete => {
@@ -2592,7 +2540,6 @@ impl SettingsScreen {
 
     // A provider-form field; false when `id` is not one.
     fn provider_edit(&mut self, id: SettingId, value: &[u8]) -> bool {
-        bad_json := "Enter a valid JSON object with the expected value types.";
         bad_count := "Enter a positive token count, or leave blank.";
         e := &mut self.editor;
         mut problem := u8[];
@@ -2600,18 +2547,10 @@ impl SettingsScreen {
             .ProviderId => { e.provider.id = value.copy(); },
             .ProviderName => { e.provider.name = value.copy(); },
             .ProviderEndpoint => { e.provider.base_url = value.copy(); },
-            .ProviderKeyEnv => {
-                e.provider.api_key_env = value.copy();
-                if value.len() != 0 {
-                    e.provider.api_key.clear();
-                    e.key_changed = true;
-                }
-            },
             .ProviderKey => {
                 if value.len() != 0 {
                     e.provider.api_key = value.copy();
-                    e.provider.api_key_env.clear();
-                    e.key_changed = true;
+                    e.replace_auth = true;
                 }
             },
             .ProviderLoginName => {
@@ -2626,15 +2565,7 @@ impl SettingsScreen {
                     e.login_key = value.copy();
                 }
             },
-            .ProviderHeaders => {
-                if value.len() != 0 {
-                    match json_object(value, false, true) {
-                        Some(h) => { e.provider.headers = h; },
-                        None => { problem = txt(bad_json); }
-                    }
-                }
-            },
-            .ProviderModelId | .ProviderModelName | .ProviderModelContext | .ProviderModelOutput | .ProviderModelCache | .ProviderModelBody | .ProviderModelVariants => {
+            .ProviderModelId | .ProviderModelName | .ProviderModelContext | .ProviderModelOutput => {
                 if !e.model_open {
                     problem = txt("No model is being edited.");
                 } else {
@@ -2655,38 +2586,7 @@ impl SettingsScreen {
                                 None => { problem = txt(bad_count); }
                             }
                         },
-                        .ProviderModelCache => {
-                            match number {
-                                Some(n) => {
-                                    if (n != 0) && (n <= 10) {
-                                        problem = txt("Cache lifetime must be greater than 10 seconds.");
-                                    } else {
-                                        m.cache_ttl = n;
-                                    }
-                                },
-                                None => { problem = txt(bad_count); }
-                            }
-                        },
-                        .ProviderModelBody => {
-                            if value.len() == 0 {
-                                m.body.clear();
-                            } else {
-                                match json_object(value, false, false) {
-                                    Some(b) => { m.body = b; },
-                                    None => { problem = txt(bad_json); }
-                                }
-                            }
-                        },
-                        _ => {
-                            if value.len() == 0 {
-                                m.variants.clear();
-                            } else {
-                                match json_object(value, true, false) {
-                                    Some(b) => { m.variants = b; },
-                                    None => { problem = txt(bad_json); }
-                                }
-                            }
-                        }
+                        _ => {}
                     }
                 }
             },
@@ -2791,21 +2691,10 @@ impl SettingsScreen {
     // Pasted text goes to the field being edited. On a secret or replaceable-key row it opens
     // masked editing directly, so a pasted key never lands in the plain-text search box.
     pub fn paste(&mut self, text: &[u8], now_ms: u64) {
-        multiline := self.editing && ((self.edit_id == SettingId::ProviderHeaders) || (self.edit_id == SettingId::ProviderModelBody) || (self.edit_id == SettingId::ProviderModelVariants));
         mut piece := u8[];
-        if multiline {
-            for c in text {
-                if (c == b'\n') || (c == b'\r') {
-                    piece.push(b' ');
-                } else {
-                    piece.push(c);
-                }
-            }
-        } else {
-            for l in text.lines() {
-                piece = l.trim_end().copy();
-                break;
-            }
+        for l in text.lines() {
+            piece = l.trim_end().copy();
+            break;
         }
         if self.editing {
             self.edit.append(&piece);

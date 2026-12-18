@@ -984,7 +984,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, mlbl == "MyCo Renamed · work", f"settings.context: idle custom provider names its active key ({mlbl})");
     old_after_rename := control(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco\",\"name\":\"ghost\",\"api_key\":\"sk-ghost\"}", &none);
     check(t, !rt_daemon::jget_bool(&old_after_rename, b"ok"), "accounts: the renamed provider's old id is gone");
-    cleared := control_ok(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"original\":\"myco2\",\"id\":\"myco2\",\"name\":\"MyCo Renamed\",\"base_url\":\"https://api.myco.dev/v1\",\"api_key_env\":\"\",\"models\":[{\"id\":\"m1\"}]}", &none);
+    cleared := control_ok(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"original\":\"myco2\",\"id\":\"myco2\",\"name\":\"MyCo Renamed\",\"base_url\":\"https://api.myco.dev/v1\",\"replace_auth\":true,\"models\":[{\"id\":\"m1\"}]}", &none);
     cps_c := json::to_text(&sub(&cleared, b"custom_providers"));
     check(t, contains(cps_c.bytes(), b"\"id\":\"myco2\"") && !contains(cps_c.bytes(), b"work") && !contains(cps_c.bytes(), b"masked") && !contains(cps_c.bytes(), b"\"active\":true") && !contains(read_text(&f"{root}/home/.borg/credentials.json").bytes(), b"sk-myco"), "accounts: clearing custom authentication removes saved keys from config and store");
     readded := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco2\",\"name\":\"fresh\",\"api_key\":\"sk-reborn\"}", &none);

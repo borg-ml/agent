@@ -869,16 +869,6 @@ fn set_texts(dst: &mut u8[][], v: &json::Value, key: &[u8]) {
     }
 }
 
-// An object member as JSON text (custom headers, request bodies); empty when absent.
-fn object_text(v: &json::Value, key: &[u8]) -> u8[] {
-    k := key.to_str() ?? return u8[];
-    f := v.get(k) ?? return u8[];
-    if f.as_object().is_none() {
-        return u8[];
-    }
-    json::to_text(f).bytes().copy()
-}
-
 // The `tui_settings` lane of a credential-store id (`claude`, `openai`, …) or label; NONE when
 // unknown.
 fn lane_index(name: &[u8]) -> u64 {
@@ -1070,10 +1060,7 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
                             id: text_of(m, "id"),
                             name: text_of(m, "name"),
                             context_window: opt_u64(m, "context_window") ?? 0,
-                            max_output: opt_u64(m, "max_output") ?? 0,
-                            cache_ttl: opt_u64(m, "cache_ttl") ?? 0,
-                            body: object_text(m, "body"),
-                            variants: object_text(m, "variants")
+                            max_output: opt_u64(m, "max_output") ?? 0
                         });
                     }
                 },
@@ -1101,11 +1088,8 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
         id: text_of(p, "id"),
         name: text_of(p, "name"),
         base_url: text_of(p, "base_url"),
-        api_key_env: text_of(p, "api_key_env"),
-        env_set: opt_bool(p, "env_set") ?? false,
         api_key: u8[],
         stored_key: stored,
-        headers: object_text(p, "headers"),
         models,
         logins
     }
@@ -1287,16 +1271,6 @@ fn custom_key_params(k: &tui_settings::CustomKey) -> json::Member[] {
     out
 }
 
-fn json_member(out: &mut json::Member[], key: &str, text: &[u8]) {
-    if text.len() == 0 {
-        return;
-    }
-    match json::parse(text) {
-        v: json::Value => { out.push(jm(key, v)); },
-        e: json::Error => {}
-    }
-}
-
 fn provider_params(d: &tui_settings::ProviderDraft) -> json::Member[] {
     p := &d.provider;
     mut models := json::Value[];
@@ -1308,24 +1282,18 @@ fn provider_params(d: &tui_settings::ProviderDraft) -> json::Member[] {
         if m.max_output != 0 {
             o.push(jm("max_output", jn(m.max_output)));
         }
-        if m.cache_ttl != 0 {
-            o.push(jm("cache_ttl", jn(m.cache_ttl)));
-        }
-        json_member(&mut o, "body", &m.body);
-        json_member(&mut o, "variants", &m.variants);
         models.push(json::Value::Object(o));
     }
     mut out := json::Member[jm("id", js(&p.id)), jm("name", js(&p.name)), jm("base_url", js(&p.base_url)), jm("api_format", js("openai")), jm("models", json::Value::Array(models))];
     if d.original.len() != 0 {
         out.push(jm("original", js(&d.original)));
     }
-    if d.key_changed {
+    if d.replace_auth {
         if p.api_key.len() != 0 {
             out.push(jm("api_key", js(&p.api_key)));
         }
-        out.push(jm("api_key_env", js(&p.api_key_env)));
+        out.push(jm("replace_auth", json::Value::Bool(true)));
     }
-    json_member(&mut out, "headers", &p.headers);
     out
 }
 

@@ -21851,8 +21851,7 @@ impl Daemon {
             }
             cp.models = models;
         }
-        // TUI sends `api_key_env` whenever the draft's authentication was replaced or cleared.
-        replace_auth := params.get("api_key_env").is_some();
+        replace_auth := jget_bool(params, b"replace_auth");
         if replace_auth {
             cp.keys = string[];
             cp.active_key = "".to_string();

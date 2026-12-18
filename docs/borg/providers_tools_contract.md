@@ -350,8 +350,8 @@ Reasoning, compaction and function-call items are kept as message parts and repl
 Custom providers are saved with `accounts.custom_provider.save`. A new save must use an unused id. Editing sends
 `original` (the saved id): changing the id renames the `[custom_providers.<id>]` table and moves every
 `custom_provider_<old>_key_<name>` credential-store entry to the new prefix in one locked store update, refusing a
-target id that already exists. Including `api_key_env` (even empty) replaces or clears the provider's saved named
-keys; clearing with no `api_key` removes all key slots and leaves `keys = []`.
+target id that already exists. Setting `replace_auth: true` replaces or clears the provider's saved named keys;
+with no `api_key` it removes all key slots and leaves `keys = []`.
 
 Headers: `Authorization: Bearer <key>`; OpenRouter adds `HTTP-Referer: https://borg.ml`, `X-Title: Borg`, `x-session-id: <session>`; all lanes `x-borg-request-id`. Retries: connection failures and 408/429/5xx are retried up to 3 times before the stream starts. borgd `--provider-base` overrides the origin.
 

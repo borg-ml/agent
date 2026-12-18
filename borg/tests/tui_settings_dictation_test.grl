@@ -615,10 +615,6 @@ fn custom_provider(st: &mut Stats) {
     check(st, "token counts must be positive", s.is_editing() && (s.error() == "Enter a positive token count, or leave blank."));
     press(&mut s, .Esc);
     edit_field(&mut s, .ProviderModelContext, "32768");
-    edit_field(&mut s, .ProviderModelCache, "5");
-    check(st, "cache lifetime over 10 s", s.error() == "Cache lifetime must be greater than 10 seconds.");
-    press(&mut s, .Esc);
-    edit_field(&mut s, .ProviderModelVariants, "{\"Creative\":{\"temperature\":0.8}}");
     s.select(.ProviderModelSave, 1000);
     press(&mut s, .Enter);
     back := draw(&mut s, 120, 48, None, 1000);
@@ -629,7 +625,7 @@ fn custom_provider(st: &mut Stats) {
         match a {
             .SaveCustomProvider(d) => {
                 p := &d.provider;
-                saved = (d.original.len() == 0) && (p.id == "work") && (p.base_url == "http://localhost:11434/v1") && (p.api_key == "saved-secret-token") && d.key_changed && (p.models.len() == 1) && (p.models[0].context_window == 32768) && (p.models[0].variants == "{\"Creative\":{\"temperature\":0.8}}");
+                saved = (d.original.len() == 0) && (p.id == "work") && (p.base_url == "http://localhost:11434/v1") && (p.api_key == "saved-secret-token") && d.replace_auth && (p.models.len() == 1) && (p.models[0].context_window == 32768) && (p.models[0].max_output == 0);
             },
             _ => {}
         }

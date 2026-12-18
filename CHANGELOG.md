@@ -8,6 +8,8 @@ Git comparison.
 
 - Idle native headers and session status now name the selected OpenCode Go, coding-plan, API-key lane and custom-provider login, not just Claude and ChatGPT.
 
+- The custom-provider editor no longer offers environment-variable, headers, cache, request-body or variant fields that Borg did not save, and the example config uses the supported `[custom_providers.<id>]` schema.
+
 - Renaming a custom provider keeps its named keys and removes the old entry; clearing its authentication removes saved keys. Duplicate provider ids are refused.
 
 - Mistral Vibe logins rotate under automatic switching like the other no-quota plans, using last-selected order.

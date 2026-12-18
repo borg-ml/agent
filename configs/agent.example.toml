@@ -73,24 +73,18 @@ quick = "/fast on"
 normal = "/fast off"
 deep = "/effort xhigh"
 
-# Named OpenAI-compatible routes use an OpenCode-style provider/model alias.
-# Select one with:
-#   borg agent --provider open-ai-compatible --model groq/openai/gpt-oss-120b
-# Keep API keys in the environment; api_key_env wins over an inline api_key.
+# Custom OpenAI- or Anthropic-compatible endpoints live under
+# [custom_providers.<id>]. Connect named API keys in Settings → Providers; only
+# key names and the active selection are written to agent.toml.
 #
-# [providers.groq]
+# [custom_providers.groq]
 # name = "Groq"
 # base_url = "https://api.groq.com/openai/v1"
-# api_key_env = "GROQ_API_KEY"
-# headers = { }
+# api_format = "openai"
+# keys = ["work"]
+# active_key = "work"
 #
-# [providers.groq.models."openai/gpt-oss-120b"]
-# name = "GPT-OSS 120B"
-# context_window_tokens = 131072
-# max_output_tokens = 32768
-#
-# [providers.groq.models."openai/gpt-oss-120b".variants.high]
-# body = { reasoning_effort = "high" }
+# models = [{ id = "openai/gpt-oss-120b", name = "GPT-OSS 120B", context_window = 131072, max_output = 32768, thinking = false }]
 
 # Actions can have one or more key chords. Supported modifiers are ctrl, alt,
 # and shift. Omitted actions keep their defaults.
@@ -163,7 +157,7 @@ check_interval_hours = 24
 # when a model's economics are known. The two fall back independently: a reserve
 # leaves the tail on its percentage default. Keys split on the FIRST slash, so
 # a model id that contains its own slash resolves, and a configured route in
-# `[providers]` is keyed by the same `provider/model` alias you gave it there.
+# a configured custom route is keyed by the same `provider/model` alias.
 #
 # A budget that cannot work is refused at startup rather than quietly ignored.
 # One that does not fit the window the provider actually reports is scaled back
