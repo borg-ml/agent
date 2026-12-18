@@ -100,8 +100,10 @@ the desktop if you switch clients. Turning recovery off does not erase files.
 If delivery is unknown after a disconnect, inspect the transcript before
 resending.
 
-Drop one trusted local PNG or JPEG into chat to attach it to that session’s
-in-memory draft (Linux 5.6+, user-owned regular files only, no symlinks).
+In chat press Ctrl+Shift+P and choose **Attach image** to open the desktop
+file picker (SDL3, requires a working portal or Zenity). Or drop one trusted
+local PNG or JPEG into chat. Either attaches to the current in-memory draft
+(Linux 5.6+, user-owned regular files only, no symlinks).
 The client decodes and re-encodes the pixels without file metadata. Both
 input and output must fit 2 MiB; the image must fit 16 megapixels.
 Ctrl+Delete removes the image. **Ctrl+Enter** or **Send** uploads and sends

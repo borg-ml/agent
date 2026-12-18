@@ -24,7 +24,7 @@ use ui_window;
 }
 
 // Only navigation and opening editors belong here, never draft or review commands.
-@copy pub enum Action { Idle, Find, Create, Back, Next, Previous, Earlier, Later, Follow, Cell, Team, Contrast }
+@copy pub enum Action { Idle, Find, Create, Back, Next, Previous, Earlier, Later, Follow, Cell, Team, Contrast, Attach }
 @copy pub struct Item { pub action: Action, pub title: &static str, pub hint: &static str }
 
 // Only these six actions may be rebound. Keep the palette and all consent,
@@ -125,6 +125,7 @@ impl Search {
             self.actions.push(Item { action: .Create, title: "New local session", hint: "Ctrl+N" });
             return;
         }
+        self.actions.push(Item { action: .Attach, title: "Attach image…", hint: "" });
         self.actions.push(Item { action: .Team, title: "Show or hide agents", hint: "F6" });
         self.actions.push(Item { action: .Back, title: if focused { "Focus draft" } else { "Show sessions" }, hint: "Esc" });
         self.actions.push(Item { action: .Next, title: "Next transcript heading", hint: hint(keys.next) });

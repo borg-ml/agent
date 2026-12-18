@@ -135,6 +135,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     loop {
         if drafts.len() > 0 { store.observe(drafts[draft].text()); }
         if !app.pump() { return false; }
+        if let Some(path) = w.chosen() {
+            if path.len() == 0 {
+                app.error = "Could not open file picker. Drop a local PNG or JPEG instead.".text();
+                app.dirty = true;
+            } else if reading && !editing { drafts[draft].attach(app, &path); }
+        }
         if !reading && (app.take_created() || (opening && app.online && app.cursor < app.rows.len())) {
             reading = true;
             pane = ui_team::Pane { size: pane.size, .. };
@@ -237,6 +243,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             w.resize();
             app.dirty = true;
         }
+        if w.dialog_event(&e) { continue; }
         if selecting {
             if e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1) {
                 selecting = e.kind == 0x400 && (e.code & 1) != 0;
@@ -370,6 +377,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if action == Action::Find {
                 search.begin(app);
                 if !reading { w.typing(true); }
+            }
+            if action == Action::Attach && reading {
+                reader.target = 0;
+                reader.clear_selection();
+                pane.dragging = false;
+                if pane.left(w.width) == 0 { pane.open = false; }
+                w.choose_file();
+                continue;
             }
             if action == Action::Contrast { w.toggle_contrast(); continue; }
             if action == Action::Team { pane.open = !pane.open; }

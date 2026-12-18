@@ -8,6 +8,30 @@ use host;
 use ui_preferences;
 use ui_access;
 
+extern "C" lib "SDL3" fn SDL_ShowOpenFileDialog(cb: cfn(u64, u64, i32) -> (), data: u64, window: u64, filters: u64, count: i32, start: u64, many: u8);
+extern "C" lib "glib-2.0" fn g_malloc0(size: u64) -> u64;
+extern "C" lib "glib-2.0" fn g_free(p: u64);
+extern "C" lib "glib-2.0" fn g_atomic_int_set(p: u64, v: i32);
+extern "C" lib "glib-2.0" fn g_atomic_int_get(p: u64) -> i32;
+extern "C" lib "glib-2.0" fn g_strlcpy(dest: u64, src: u64, size: u64) -> u64;
+
+// SDL can complete on another thread. Copy before returning and publish
+// last. No window or Grail-managed object is borrowed by the callback.
+extern "C" fn file_result(slot: u64, paths: u64, _filter: i32) {
+    unsafe {
+        mut status: i32 = -1;
+        if paths != 0 {
+            first := from_exposed<u64>(paths).read();
+            if first == 0 { status = 1; }
+            else if from_exposed<u64>(paths + 8).read() == 0 {
+                n := g_strlcpy(slot + 8, first, 4096);
+                if n > 0 && n < 4096 { status = n.i32() + 1; }
+            }
+        }
+        g_atomic_int_set(slot, status);
+    }
+}
+
 // SDL3 SDL_Event: keyboard scancode and mouse button share offset 24.
 @c pub struct Event {
     pub kind: u32,
@@ -111,6 +135,8 @@ pub struct Window {
     access: ui_access::Bridge?,
     pub accessible: bool = false,
     contrast: bool = false,
+    picker: u64 = 0,
+    picked_at: u64 = 0,
     pub width: i64 = 960, pub height: i64 = 640, pub scale: f64 = 1.0,
     font: u8[], mono: u8[], fallback: u8[], rtl: u8[], emoji: u8[], labels: Label[], next: u64 = 0
 }
@@ -266,6 +292,34 @@ impl Window {
 
     // Cap resident rows even if a session streams indefinitely. Tint at draw
     // time so focus and hover changes do not cause reshaping.
+    pub fn choose_file(&mut self) {
+        if self.picker != 0 { return; }
+        unsafe {
+            self.picker = g_malloc0(4104);
+            SDL_ShowOpenFileDialog(file_result, self.picker, self.handle, 0, 0, 0, 0);
+        }
+    }
+
+    pub fn chosen(&mut self) -> u8[]? {
+        if self.picker == 0 { return None; }
+        unsafe {
+            status := g_atomic_int_get(self.picker);
+            if status == 0 { return None; }
+            slot := self.picker;
+            self.picker = 0;
+            self.picked_at = ticks();
+            defer g_free(slot);
+            if status < 0 { return Some(u8[]); }
+            if status == 1 { return None; }
+            Some(from_exposed<u8>(slot + 8).to_vec((status - 1).u64()))
+        }
+    }
+
+    pub fn dialog_event(&self, e: &Event) -> bool {
+        self.picker != 0 || (self.picked_at > 0 && e.timestamp <= self.picked_at &&
+            ((e.kind >= 0x300 && e.kind <= 0x403) || e.kind == 0x1000))
+    }
+
     pub fn toggle_contrast(&mut self) {
         self.contrast = !self.contrast;
         for l in &self.labels { unsafe { SDL_DestroyTexture(l.texture); } }

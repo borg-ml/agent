@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Choose **Attach image** from the desktop chat palette to pick a local PNG or JPEG without drag-and-drop.
+
 - Drag to select text across lines in the desktop draft and code editors without losing the current view.
 
 - Toggle slightly stronger text edges in the desktop command palette without changing layout.
