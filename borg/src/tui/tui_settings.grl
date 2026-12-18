@@ -135,6 +135,11 @@ pub fn lane_signs_in(lane: u64) -> bool {
     (lane <= LANE_GEMINI) || (lane == LANE_GROK) || (lane == LANE_MUSE) || (lane == LANE_MISTRAL_VIBE)
 }
 
+// Lanes whose browser sign-in accepts a login name (daemon-enforced).
+pub fn lane_named_login(lane: u64) -> bool {
+    lane_oauth(lane) || (lane == LANE_MISTRAL_VIBE)
+}
+
 fn lane_has_subscriptions(lane: u64) -> bool {
     lane_oauth(lane) || lane_subscription_keys(lane) || (lane == LANE_GROK) || (lane == LANE_MUSE)
 }
@@ -1862,6 +1867,34 @@ impl SettingsScreen {
         if lane < self.lane_names.len() {
             self.lane_names[lane] = name.trim().copy();
         }
+    }
+
+    // Open a key-based provider page with its login name set and the add-key row ready for input.
+    pub fn start_named_key_entry(&mut self, lane: u64, name: &[u8]) -> bool {
+        self.set_lane_name(lane, name);
+        self.show_lane(lane);
+        rows := self.rows(0);
+        mut target := SettingId::ProviderAdd;
+        mut picked := false;
+        mut subscription := false;
+        for r in &rows {
+            match r.id {
+                .LaneSaveKey(k) => {
+                    if k.lane == lane {
+                        if !picked || ((k.kind == .Subscription) && !subscription) {
+                            target = r.id;
+                            picked = true;
+                            subscription = k.kind == .Subscription;
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        if picked {
+            self.start_edit(target, u8[]);
+        }
+        picked
     }
 
     pub fn show_lane(&mut self, lane: u64) {

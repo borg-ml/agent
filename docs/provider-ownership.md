@@ -135,9 +135,9 @@ their starting login, key and custom endpoint.
 ## Where accounts are managed
 
 - **CLI and scripts:** `borg login [PROVIDER] --account NAME` starts a named
-  browser sign-in for Claude/ChatGPT/Mistral Vibe (or prefills the login name
-  for a key-based provider) and rejects missing or invalid names before opening
-  the TUI. `borg accounts [--json]` lists connected built-in and
+  browser sign-in for Claude/ChatGPT/Mistral Vibe, or opens a key-based
+  provider with the name set and its key field ready (saving under that name),
+  and rejects missing or invalid names before opening the TUI. `borg accounts [--json]` lists connected built-in and
   custom-provider logins with billing, active/environment markers, quota and
   errors. `borg accounts use|remove <provider> <account>` selects or disconnects
   a login (built-in aliases or custom provider id/name; `--kind api_key` or

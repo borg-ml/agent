@@ -7943,12 +7943,14 @@ impl AppController {
                 self.notice(&msg, true);
             } else if account.len() != 0 && !tui_settings::valid_login_name(&account) {
                 self.notice(tui_settings::NAME_RULE, true);
-            } else if account.len() != 0 && tui_settings::lane_signs_in(lane) {
+            } else if account.len() != 0 && tui_settings::lane_named_login(lane) {
                 self.start_login(lane, &account);
             } else if account.len() != 0 {
-                self.model.settings.show_lane(lane);
-                self.model.settings.set_lane_name(lane, &account);
-                self.notice("Enter the key below to save this login name.", false);
+                if self.model.settings.start_named_key_entry(lane, &account) {
+                    self.notice("Paste the key for this login and press Enter.", false);
+                } else {
+                    self.notice("This provider does not support named logins.", true);
+                }
             } else if connect && tui_settings::lane_signs_in(lane) {
                 self.start_login(lane, "");
             } else {

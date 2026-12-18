@@ -1912,7 +1912,12 @@ fn sign_in_flow(st: &mut Stats) {
     check(st, "/login --account rejects a reserved name", count_calls(&bad, "login.start") == 0 && bad.model.notice == tui_settings::NAME_RULE);
     mut keyed := connected_app(100, 50);
     keyed.run_slash("/login openrouter --account work");
-    check(st, "/login --account prefills a key provider", count_calls(&keyed, "login.start") == 0 && keyed.model.settings.open_lane() == tui_settings::LANE_OPENROUTER && keyed.model.notice == "Enter the key below to save this login name.");
+    check(st, "/login --account starts a named key entry", count_calls(&keyed, "login.start") == 0 && keyed.model.settings.open_lane() == tui_settings::LANE_OPENROUTER && keyed.model.settings.is_editing() && keyed.model.notice == "Paste the key for this login and press Enter.");
+    type_str(&mut keyed, "sk-or-work\r");
+    check(st, "the named key entry saves the typed key under the requested name", param(&keyed, "accounts.add_key", "lane") == "openrouter" && param(&keyed, "accounts.add_key", "account") == "work" && param(&keyed, "accounts.add_key", "api_key") == "sk-or-work");
+    mut later := connected_app(100, 50);
+    later.run_slash("/login google --account work");
+    check(st, "named login refuses lanes without named logins", count_calls(&later, "login.start") == 0 && later.model.notice == "This provider does not support named logins.");
 }
 
 fn dictation(st: &mut Stats) {
