@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Copy the latest published code or HTML source in the terminal with `/cell copy` or `/html copy`, without running or opening it.
+
 - Open a local interactive shell in Linux `borg ui` with F7 when launched with `BORG_UI_TERMINAL=1`. The desktop build now needs libvterm 0.3 and glibc 2.34+.
 
 - Show color emoji in short chat lines in Linux `borg ui` with Noto Color Emoji installed.

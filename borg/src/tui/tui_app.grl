@@ -4075,7 +4075,23 @@ impl AppController {
         }
     }
 
+    fn copy_source(&mut self, html: bool) {
+        mut i := self.model.items.len();
+        while i > 0 {
+            i -= 1;
+            it := &self.model.items[i];
+            if it.kind != .Notice || it.block_id == 0 || it.input.len() == 0 { continue; }
+            if (html && it.label == "html") || (!html && borg_artifact::marker(&it.label).len() != 0) {
+                source := it.input.copy();
+                self.copy_text(&source);
+                return;
+            }
+        }
+        self.notice(if html { "No published HTML to copy" } else { "No published cell to copy" }, true);
+    }
+
     fn cell_command(&mut self, line: &[u8]) {
+        if line.trim() == "/cell copy" { self.copy_source(false); return; }
         if !self.cell_ready() {
             self.notice("Cells require a live session on this host", true);
             return;
@@ -4185,6 +4201,7 @@ impl AppController {
     // ---- slash commands (§6) ----
 
     pub fn run_slash(&mut self, line: &[u8]) {
+        if line.trim() == "/html copy" { self.copy_source(true); return; }
         if line.trim() == "/html" {
             mut i := self.model.items.len();
             while i > 0 {
@@ -6559,7 +6576,7 @@ impl AppController {
                 for i in self.state.composer.attachments.len() {
                     if self.state.composer.attachments[i].kind == .Image { self.notice("Cells take text only", true); return; }
                 }
-                if expanded.trim() == "/cell" || expanded.trim() == "/cell stop" {
+                if expanded.trim() == "/cell" || expanded.trim() == "/cell stop" || expanded.trim() == "/cell copy" {
                     self.state.composer.clear();
                     self.composer_changed();
                     self.submitted_draft();

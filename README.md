@@ -66,6 +66,9 @@ For a shortcut, use `borg --peer <32-hex-host-id> resume <session-uuid>` (see `b
 
 ### Review and run a local cell
 
+Use `/cell copy` or `/html copy` to copy the latest published source of that
+kind without opening it. Over SSH this needs OSC 52 clipboard support.
+
 In a live session on the daemon host, type `/cell python print(6 * 7)` or use
 `javascript` or `typescript` for Bun. `/cell` alone loads the latest published
 code into the editor. Enter requests a review; **it does not run the code**.
