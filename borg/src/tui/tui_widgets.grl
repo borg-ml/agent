@@ -4879,10 +4879,59 @@ pub fn kitty_transmit_escape_px(data: &[u8], cols: u32, rows: u32, cell_w: u32, 
     }
 }
 
+// One visible slice of an image slot: dest rect in cells plus the first source row it shows.
+@copy pub struct ImgPiece {
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub skip_rows: u16
+}
+
+// Split a slot's visible rect around a floating-menu rect (top/bottom bands plus the
+// left/right strips beside the menu) so a menu renders in front of the image without
+// hiding the parts outside it. No menu (or no overlap) keeps one whole piece.
+pub fn image_pieces_around(x: u16, y: u16, cols: u16, rows: u16, skip_rows: u16, mx: u16, my: u16, mw: u16, mh: u16, has_menu: bool) -> ImgPiece[] {
+    mut out := ImgPiece[];
+    if (cols == 0) || (rows == 0) {
+        return out;
+    }
+    whole := ImgPiece { x: x, y: y, cols: cols, rows: rows, skip_rows: skip_rows };
+    if !has_menu || (mw == 0) || (mh == 0) {
+        out.push(whole);
+        return out;
+    }
+    ix0 := x.u64();
+    iy0 := y.u64();
+    ix1 := ix0 + cols.u64();
+    iy1 := iy0 + rows.u64();
+    mx0 := mx.u64().max(ix0).min(ix1);
+    mx1 := (mx.u64() + mw.u64()).min(ix1).max(ix0);
+    my0 := my.u64().max(iy0).min(iy1);
+    my1 := (my.u64() + mh.u64()).min(iy1).max(iy0);
+    if (mx0 >= mx1) || (my0 >= my1) {
+        out.push(whole);
+        return out;
+    }
+    if my0 > iy0 {
+        out.push(ImgPiece { x: x, y: y, cols: cols, rows: (my0 - iy0).u16(), skip_rows: skip_rows });
+    }
+    if my1 < iy1 {
+        out.push(ImgPiece { x: x, y: my1.u16(), cols: cols, rows: (iy1 - my1).u16(), skip_rows: skip_rows + (my1 - iy0).u16() });
+    }
+    if mx0 > ix0 {
+        out.push(ImgPiece { x: x, y: my0.u16(), cols: (mx0 - ix0).u16(), rows: (my1 - my0).u16(), skip_rows: skip_rows + (my0 - iy0).u16() });
+    }
+    if mx1 < ix1 {
+        out.push(ImgPiece { x: mx1.u16(), y: my0.u16(), cols: (ix1 - mx1).u16(), rows: (my1 - my0).u16(), skip_rows: skip_rows + (my0 - iy0).u16() });
+    }
+    out
+}
+
 // Appends cursor positioning + a Kitty `a=p` placement for an already-transmitted `image_id`.
 // Standalone tiles stay below cell backgrounds so opaque overlays mask them. Card attachments
 // sit above the card background but below text. Known cell sizes avoid terminal resampling.
-pub fn kitty_place_escape_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, place_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool, on_card: bool) {
+pub fn kitty_place_escape_crop_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, place_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool, on_card: bool, src_x_px: u64, src_w_px: u64) {
     if (image_id == 0) || (cols == 0) || (vis_rows == 0) || (full_rows == 0) {
         return;
     }
@@ -4913,11 +4962,13 @@ pub fn kitty_place_escape_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, p
     out.append(",p=");
     tui_term::push_dec(out, place_id.max(1).u64());
     out.append(if on_card { ",C=1,z=-1" } else { ",C=1,z=-1073741825" });
-    if cropped && (px_w != 0) && (px_h != 0) {
-        out.append(",x=0,y=");
+    if (cropped || (src_w_px != 0)) && (px_w != 0) && (px_h != 0) {
+        out.append(",x=");
+        tui_term::push_dec(out, src_x_px);
+        out.append(",y=");
         tui_term::push_dec(out, sy);
         out.append(",w=");
-        tui_term::push_dec(out, px_w.u64());
+        tui_term::push_dec(out, if src_w_px != 0 { src_w_px } else { px_w.u64() });
         out.append(",h=");
         tui_term::push_dec(out, sh);
     }

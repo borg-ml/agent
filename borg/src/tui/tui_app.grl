@@ -9767,6 +9767,55 @@ impl AppController {
         AppController::rects_overlap(x, y, w, h, self.model.last_tooltip_rect)
     }
 
+    // Union of the floating panels currently open (team/watch/shell menus, picker popup,
+    // tooltip). Kitty placements split around this rect so menus render in front of images
+    // without hiding the parts outside the menu.
+    fn floating_menu_union(&self, otag: u8) -> (bool, tui_term::Rect) {
+        mut any := false;
+        mut ux0: u16 = 0;
+        mut uy0: u16 = 0;
+        mut ux1: u64 = 0;
+        mut uy1: u64 = 0;
+        if ((otag == 8) || self.model.team_hover_open) && (self.model.team_box.w != 0) && (self.model.team_box.h != 0) {
+            r := self.model.team_box;
+            ex := r.x.u64() + r.w.u64();
+            ey := r.y.u64() + r.h.u64();
+            if !any { ux0 = r.x; uy0 = r.y; ux1 = ex; uy1 = ey; any = true; } else { ux0 = ux0.min(r.x); uy0 = uy0.min(r.y); ux1 = ux1.max(ex); uy1 = uy1.max(ey); }
+        }
+        if self.model.watch_menu_open && (self.model.watch_box.w != 0) && (self.model.watch_box.h != 0) {
+            r := self.model.watch_box;
+            ex := r.x.u64() + r.w.u64();
+            ey := r.y.u64() + r.h.u64();
+            if !any { ux0 = r.x; uy0 = r.y; ux1 = ex; uy1 = ey; any = true; } else { ux0 = ux0.min(r.x); uy0 = uy0.min(r.y); ux1 = ux1.max(ex); uy1 = uy1.max(ey); }
+        }
+        if self.model.shell_menu_open && (self.model.shell_box.w != 0) && (self.model.shell_box.h != 0) {
+            r := self.model.shell_box;
+            ex := r.x.u64() + r.w.u64();
+            ey := r.y.u64() + r.h.u64();
+            if !any { ux0 = r.x; uy0 = r.y; ux1 = ex; uy1 = ey; any = true; } else { ux0 = ux0.min(r.x); uy0 = uy0.min(r.y); ux1 = ux1.max(ex); uy1 = uy1.max(ey); }
+        }
+        if self.model.popup_open() {
+            match &self.model.picker {
+                Some(p) => {
+                    r := tui_term::Rect { x: p.frame.x, y: p.frame.y, w: p.frame.w, h: p.frame.h };
+                    if (r.w != 0) && (r.h != 0) {
+                        ex := r.x.u64() + r.w.u64();
+                        ey := r.y.u64() + r.h.u64();
+                        if !any { ux0 = r.x; uy0 = r.y; ux1 = ex; uy1 = ey; any = true; } else { ux0 = ux0.min(r.x); uy0 = uy0.min(r.y); ux1 = ux1.max(ex); uy1 = uy1.max(ey); }
+                    }
+                },
+                None => {}
+            }
+        }
+        if (self.model.last_tooltip_rect.w != 0) && (self.model.last_tooltip_rect.h != 0) {
+            r := self.model.last_tooltip_rect;
+            ex := r.x.u64() + r.w.u64();
+            ey := r.y.u64() + r.h.u64();
+            if !any { ux0 = r.x; uy0 = r.y; ux1 = ex; uy1 = ey; any = true; } else { ux0 = ux0.min(r.x); uy0 = uy0.min(r.y); ux1 = ux1.max(ex); uy1 = uy1.max(ey); }
+        }
+        (any, tui_term::Rect { x: ux0, y: uy0, w: (ux1 - ux0.u64()).u16(), h: (uy1 - uy0.u64()).u16() })
+    }
+
     fn draw_images(&mut self, out: &mut u8[], clear_kitty: bool) {
         mut any := false;
         if clear_kitty {
@@ -9784,7 +9833,7 @@ impl AppController {
             if slot.item >= self.model.items.len() {
                 continue;
             }
-            if self.overlaps_floating_menu(slot.x, slot.y, slot.cols, slot.rows, otag) {
+            if (self.img_proto != .Kitty) && self.overlaps_floating_menu(slot.x, slot.y, slot.cols, slot.rows, otag) {
                 continue;
             }
             bid := self.model.items[slot.item].ref_id.copy();
@@ -9887,9 +9936,20 @@ impl AppController {
                     out.append(&tx_bytes);
                 }
                 ce := &self.img_cache[ci];
-                tui_widgets::kitty_place_escape_px_id(out, slot.x, slot.y, ce.kitty_id, place_id, slot.cols, slot.rows, slot.full_rows, slot.skip_rows, ce.px_w, ce.px_h, ch, cell_known, slot.on_card);
-                place_id += 1;
-                self.kitty_drawn = true;
+                (has_menu, mrect) := self.floating_menu_union(otag);
+                pieces := tui_widgets::image_pieces_around(slot.x, slot.y, slot.cols, slot.rows, slot.skip_rows, mrect.x, mrect.y, mrect.w, mrect.h, has_menu);
+                for piece in &pieces {
+                    mut sx_px: u64 = 0;
+                    mut sw_px: u64 = 0;
+                    if ((piece.x != slot.x) || (piece.cols != slot.cols)) && (ce.px_w != 0) && (slot.cols != 0) {
+                        sx_px = (piece.x - slot.x).u64() * ce.px_w.u64() / slot.cols.u64();
+                        sw_px = ((piece.cols.u64() * ce.px_w.u64()) / slot.cols.u64()).max(1);
+                        if sx_px + sw_px > ce.px_w.u64() { sw_px = ce.px_w.u64() - sx_px; }
+                    }
+                    tui_widgets::kitty_place_escape_crop_px_id(out, piece.x, piece.y, ce.kitty_id, place_id, piece.cols, piece.rows, slot.full_rows, piece.skip_rows, ce.px_w, ce.px_h, ch, cell_known, slot.on_card, sx_px, sw_px);
+                    place_id += 1;
+                    self.kitty_drawn = true;
+                }
             } else if self.img_proto == .Halfblock {
                 esc := &self.img_cache[ci].esc;
                 mut src_row: u64 = 0;
@@ -11286,9 +11346,9 @@ impl AppController {
             extra_pages += 1;
         }
         (otag, _) := tui_widgets::top_overlay(&self.state);
-        // Modal overlays hide every placement. Floating panels suppress overlapping placements
-        // outright (all protocols): terminal-side graphics paint over panel cells regardless of
-        // z-order handling, so masking cannot be relied on.
+        // Modal overlays hide every placement. Floating panels render in front of Kitty
+        // placements (split around the menu rect, so the image stays visible); cell-backed
+        // protocols cannot composite under text, so their overlapping placements are skipped.
         reviewing := self.cell.token.len() != 0;
         if reviewing { self.cell.draw(&mut self.grid); }
         overlay_blocks := reviewing || ((otag != 0) && (otag != 8));
@@ -11296,14 +11356,22 @@ impl AppController {
         mut kkey: u64 = if overlay_blocks { 1 } else { 2 };
         if !overlay_blocks {
             kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
+            (has_u, ur) := self.floating_menu_union(otag);
+            mut split_needed := false;
             for sl in &self.model.image_slots {
-                if self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
+                if (self.img_proto != .Kitty) && self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
                     continue;
                 }
                 layer: u64 = if sl.on_card { 1 } else { 0 };
                 kkey = (kkey ^ (sl.item * 2 + layer)).wrap_mul(1099511628211);
                 kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
                 kkey = (kkey ^ ((sl.full_rows.u64() << 16) | sl.skip_rows.u64())).wrap_mul(1099511628211);
+                if (self.img_proto == .Kitty) && has_u && AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, ur) {
+                    split_needed = true;
+                }
+            }
+            if split_needed {
+                kkey = (kkey ^ ((ur.x.u64() << 48) | (ur.y.u64() << 32) | (ur.w.u64() << 16) | ur.h.u64())).wrap_mul(1099511628211);
             }
         }
         layout_changed := img_redraw || (kkey != self.last_kitty_key);

@@ -4175,9 +4175,21 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     // 5. Unique Kitty placement IDs prevent same-image duplicates from clobbering each other.
     mut k1 := u8[];
     mut k2 := u8[];
-    tui_widgets::kitty_place_escape_px_id(&mut k1, 2, 4, 9, 1, 20, 8, 8, 0, 200, 160, 20, true, false);
-    tui_widgets::kitty_place_escape_px_id(&mut k2, 2, 14, 9, 2, 20, 8, 8, 0, 200, 160, 20, true, false);
+    tui_widgets::kitty_place_escape_crop_px_id(&mut k1, 2, 4, 9, 1, 20, 8, 8, 0, 200, 160, 20, true, false, 0, 0);
+    tui_widgets::kitty_place_escape_crop_px_id(&mut k2, 2, 14, 9, 2, 20, 8, 8, 0, 200, 160, 20, true, false, 0, 0);
     check(st, "kitty_place_escape_px_id emits distinct p= IDs", k1.find(",p=1,").is_some() && k2.find(",p=2,").is_some());
+    pieces := tui_widgets::image_pieces_around(2, 4, 20, 8, 0, 8, 6, 6, 3, true);
+    check(st, "image pieces split around the menu rect and none covers it", (pieces.len() == 4)
+        && (pieces[0].x == 2) && (pieces[0].y == 4) && (pieces[0].cols == 20) && (pieces[0].rows == 2)
+        && (pieces[1].x == 2) && (pieces[1].y == 9) && (pieces[1].rows == 3) && (pieces[1].skip_rows == 5)
+        && (pieces[2].x == 2) && (pieces[2].y == 6) && (pieces[2].cols == 6) && (pieces[2].rows == 3) && (pieces[2].skip_rows == 2)
+        && (pieces[3].x == 14) && (pieces[3].y == 6) && (pieces[3].cols == 8) && (pieces[3].skip_rows == 2));
+    whole := tui_widgets::image_pieces_around(2, 4, 20, 8, 3, 8, 6, 6, 3, false);
+    covered := tui_widgets::image_pieces_around(2, 4, 20, 8, 0, 0, 0, 40, 20, true);
+    check(st, "no menu keeps one whole piece and full cover keeps none", (whole.len() == 1) && (whole[0].skip_rows == 3) && (covered.len() == 0));
+    mut kc := u8[];
+    tui_widgets::kitty_place_escape_crop_px_id(&mut kc, 2, 6, 9, 1, 6, 3, 8, 2, 200, 160, 20, true, false, 60, 60);
+    check(st, "kitty crop placement carries the source x/w rect", kc.find(",x=60,").is_some() && kc.find(",w=60,").is_some());
 }
 
 fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {

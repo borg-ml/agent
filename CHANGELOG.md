@@ -34,9 +34,10 @@ Git comparison.
   the session without Borg tools until restart.
 - Tool actions shown as inactive (waiting in the background) no longer sweep with the
   running pulse; only actions still foreground-running animate.
-- Inline images no longer hide floating menus (such as the subagent team menu) drawn over
-  them: overlapping placements are suppressed while the menu is open, on every image
-  protocol.
+- Floating menus (such as the subagent team menu) now render in front of inline images
+  they overlap instead of hiding them: Kitty placements split around the menu rect so the
+  image stays visible everywhere outside the menu. Cell-backed protocols still skip
+  placements under a menu, since they cannot composite beneath text.
 - The composer context percentage no longer sticks at 0% for ACP sessions (Muse, Gemini,
   Antigravity) after the client compacts its own context: the client's reported usage is
   authoritative instead of Borg's transcript projection, which never drops.
