@@ -121,9 +121,10 @@ Configured models appear as `provider/model` in both model pickers. Saving does
 not switch the chat model or contact the endpoint. Future turns use refreshed
 routes; an in-flight turn keeps its original endpoint and key. Removing a route
 makes later calls fail clearly instead of falling through to another connection.
-Agent-driven edits to the same configuration are picked up by settings, while a
-stale form cannot overwrite a provider changed elsewhere. Unrelated settings
-survive saves; comments in `agent.toml` are not kept. Each connection is stored as a
+Agent-driven edits to the same configuration are picked up by settings. A form
+whose provider was removed or renamed elsewhere is refused; concurrent edits
+to the same provider id are last-write-wins. Unrelated settings survive saves;
+comments in `agent.toml` are not kept. Each connection is stored as a
 `[custom_providers.<id>]` table (`name`, `base_url`, `api_format`, `keys`,
 `active_key`, `models`); see
 [`configs/agent.example.toml`](../configs/agent.example.toml). Renaming a
