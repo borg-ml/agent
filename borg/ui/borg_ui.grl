@@ -273,6 +273,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if w.dialog_event(&e) { continue; }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 { w.cursor(.Default); }
+        if terminal.visible && e.kind == 0x400 && (e.code & 1) == 0 { terminal.select(w, &mut e); }
         if e.kind == 0x400 && (e.code & 1) == 0 && !selecting && !reader.dragging && !pane.dragging {
             if e.device == u32::MAX || !w.coordinates(&mut e) { continue; }
             x := e.x.i64();

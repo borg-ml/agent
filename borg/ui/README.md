@@ -42,9 +42,12 @@ not per agent, session or workspace. F7 hides it without stopping jobs;
 Use a separate terminal for durable jobs. The embedded screen supports
 UTF-8 input, Ctrl+letter, arrows and alternate screens. Drag to select
 visible cells; Ctrl+Shift+C copies their text, with a newline between
-screen rows. New output or resizing clears selection. Ctrl+C still sends
-an interrupt. No scrollback, mouse reporting, paste or shell access to
-the clipboard. F7 is reserved for return.
+screen rows. New output or resizing clears selection. Use the wheel or
+Shift+Page Up/Down to read up to 512 previous screen rows. History clips
+at the right edge on resize and isn't available on the alternate screen.
+While scrolled back, typing is ignored. Shift+End returns to live input,
+where Ctrl+C sends an interrupt. No mouse reporting, paste or shell access
+to the clipboard. F7 is reserved for return.
 
 In chat, **F6** or **Agents** toggles a live, read-only list of child agents.
 Drag the divider or press Left Alt+Left/Right to resize. Alt+Page Up / Page

@@ -15,7 +15,7 @@ pub struct Terminal {
     enabled: bool,
     shell: Shell? = None
 }
-struct Shell { pty: ui_pty::Pty, screen: ui_vt::Screen, blocked: bool = false }
+struct Shell { wheel: f64 = 0.0, pty: ui_pty::Pty, screen: ui_vt::Screen, blocked: bool = false }
 
 pub fn new() -> Terminal { Terminal { enabled: host::env("BORG_UI_TERMINAL") == "1", .. } }
 
@@ -83,6 +83,24 @@ impl Terminal {
         if let Some(s) = &mut self.shell {
             if e.kind == 0x20f { s.screen.dragging = false; return false; }
             if self.presented == 0 || !w.focused_event(e, self.presented) { return false; }
+            if e.kind == 0x403 {
+                delta := if e.y.to_bits() == 1 { -e.x.f64() } else { e.x.f64() };
+                if delta > -1000.0 && delta < 1000.0 {
+                    s.wheel += delta * 3.0;
+                    rows := s.wheel.i64();
+                    s.wheel -= rows.f64();
+                    if rows != 0 { s.screen.scroll(rows); return true; }
+                }
+                return false;
+            }
+            if e.kind == 0x300 && (e.y.to_bits() & 3) != 0 && (e.y.to_bits() & 0xfc0) == 0 {
+                if e.code == 75 || e.code == 78 || e.code == 77 {
+                    page := s.screen.rows.i64()-1;
+                    s.screen.scroll(if e.code == 75 { page } else if e.code == 78 { -page } else { -512 });
+                    s.wheel = 0.0;
+                    return true;
+                }
+            }
             if e.kind == 0x300 && e.code == 6 && (e.y.to_bits() & 3) != 0 &&
                 (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0xf00) == 0 {
                 if e.repeat == 0 { s.screen.copy(); }
@@ -101,7 +119,7 @@ impl Terminal {
     pub fn event(&mut self, w: &ui_window::Window, e: ui_window::Event) {
         if self.presented == 0 || !w.focused_event(&e, self.presented) { return; }
         if let Some(s) = &mut self.shell {
-            if s.pty.done || s.blocked { return; }
+            if s.pty.done || s.blocked || s.screen.offset() > 0 { return; }
             self.active_until = ui_window::ticks() + 200000000;
             if e.kind == 0x303 {
                 text := ui_window::input(e);
@@ -130,8 +148,15 @@ impl Terminal {
             w.begin("Local terminal");
             w.fill(ui_geometry::Rect { x: 0, y: 0, w: w.width+1, h: w.height+1 }, 0x101419);
             label := if s.pty.done { "Shell exited" } else if s.blocked { "Input stopped" } else { "Local terminal" };
-            w.describe(.Status, label, "", true, 16, 12, w.width-32, 30);
-            w.label(16, 32, w.width-138, label, 0x76dfc2, 16.0, 550.0);
+            if s.screen.offset() > 0 {
+                status := if w.width < 445 { f"↑ {s.screen.offset()}    Shift+End   Live" }
+                    else { f"{label}    ↑ {s.screen.offset()}    Shift+End   Live" };
+                w.describe(.Status, &status, "", true, 16, 12, w.width-32, 30);
+                w.label(16, 32, w.width-138, &status, 0x76dfc2, 16.0, 550.0);
+            } else {
+                w.describe(.Status, label, "", true, 16, 12, w.width-32, 30);
+                w.label(16, 32, w.width-138, label, 0x76dfc2, 16.0, 550.0);
+            }
             w.label(w.width-112, 32, 100, "F7   Return", 0x97a5b5, 14.0, 450.0);
             w.divider(48, 0x384351);
             s.screen.paint(w, !s.pty.done);

@@ -25,8 +25,58 @@ extern "C" lib "vterm" fn vterm_input_write(v: CPtr, data: CPtr, count: u64) -> 
 extern "C" lib "vterm" fn vterm_keyboard_key(v: CPtr, key: u32, mods: u32);
 extern "C" lib "vterm" fn vterm_output_read(v: CPtr, data: CMutPtr, count: u64) -> u64;
 
+
+// Only installed during synchronous input, never while Screen can move.
+// Keep a ring of physical rows. Resizes clip or pad, never reflow history.
+const LIMIT: u64 = 512;
+const STRIDE: u64 = 240 * 40;
+@c struct History { base: u64, next: u64, count: u64, back: u64, alt: i32 }
+@c struct Callbacks {
+    damage: u64, rect: u64, cursor: u64, prop: u64, bell: u64,
+    resize: u64, push: u64, pop: u64, clear: u64
+}
+extern "C" lib "vterm" fn vterm_screen_set_callbacks(s: CPtr, callbacks: u64, data: u64);
+extern "C" lib "c" fn memcpy(dst: u64, src: u64, n: u64) -> u64;
+extern "C" lib "c" fn memset(dst: u64, value: i32, n: u64) -> u64;
+
+// cfn is one code address on LP64 but not yet allowed as an @c field.
+fn slot<F>(f: F) -> u64 {
+    mut addr: u64 = 0;
+    unsafe { memcpy((&mut addr).mut_ptr().addr(), (&f).ptr().addr(), 8); }
+    addr
+}
+
+extern "C" fn push(cols: i32, cells: u64, h: &mut History) -> i32 {
+    if cols <= 0 || cols > 240 || h.alt != 0 { return 0; }
+    dst := h.base + h.next*STRIDE;
+    n := cols.u64() * 40;
+    unsafe {
+        memcpy(dst, cells, n);
+        if n < STRIDE { memset(dst+n, 0, STRIDE-n); }
+    }
+    h.next = (h.next+1) % LIMIT;
+    h.count = (h.count+1).min(LIMIT);
+    if h.back > 0 { h.back = (h.back+1).min(h.count); }
+    1
+}
+
+extern "C" fn prop(key: i32, value: u64, h: &mut History) -> i32 {
+    if key == 3 {
+        unsafe { memcpy((&mut h.alt).mut_ptr().addr(), value, 4); }
+        h.back = 0;
+    }
+    1
+}
+
+extern "C" fn clear(h: &mut History) -> i32 {
+    h.count = 0;
+    h.back = 0;
+    1
+}
+
 pub struct Screen {
     v: CPtr, screen: CPtr, state: CPtr,
+    history: History, storage: u8[],
     pub cols: u64, pub rows: u64,
     anchor: u64 = 0, head: u64 = 0,
     pub dragging: bool = false, selected: bool = false
@@ -50,7 +100,8 @@ pub fn open(rows: u64, cols: u64) -> Screen? {
         s := vterm_obtain_screen(v);
         vterm_screen_enable_altscreen(s, 1);
         vterm_screen_reset(s, 1);
-        Some(Screen { v, screen: s, state: vterm_obtain_state(v), cols, rows, .. })
+        history := History { base: 0, count: 0, next: 0, back: 0, alt: 0 };
+        Some(Screen { v, screen: s, state: vterm_obtain_state(v), cols, rows, history, storage: u8[0; LIMIT*STRIDE], .. })
     }
 }
 
@@ -82,6 +133,18 @@ impl Screen {
         self.selected && at <= self.anchor.max(self.head) && at + (if wide { 1 } else { 0 }) >= self.anchor.min(self.head)
     }
 
+    fn cell(&self, r: u64, j: u64, c: &mut Cell) -> bool {
+        if r >= self.history.back {
+            // VTermPos is passed by value in one register (two little-endian int32s).
+            pos := (r - self.history.back) | (j << 32);
+            return unsafe { vterm_screen_get_cell(self.screen, pos, c) } != 0;
+        }
+        index := (LIMIT + self.history.next + r - self.history.back) % LIMIT;
+        if j >= 240 { return false; }
+        unsafe { memcpy(c.mut_ptr().addr(), (&self.storage[index*STRIDE + j*40]).ptr().addr(), 40); }
+        c.width != 0 && (c.width != 2 || j+1 < self.cols)
+    }
+
     // Copy only displayed cells, never PTY bytes or concealed characters.
     pub fn copy(&self) {
         if !self.selected { return; }
@@ -94,8 +157,8 @@ impl Screen {
             mut skip := false;
             for j in self.cols {
                 if skip { skip = false; continue; }
-                mut c: Cell;
-                if unsafe { vterm_screen_get_cell(self.screen, r | (j << 32), &mut c) } == 0 { continue; }
+                mut c := Cell { chars: [0u32; 6], width: 0, attrs: 0, fg: 0, bg: 0 };
+                if !self.cell(r, j, &mut c) { continue; }
                 skip = c.width == 2;
                 if !self.highlighted(r*self.cols+j, skip) { continue; }
                 if c.chars[0] == 0 || (c.attrs & 64) != 0 {
@@ -121,7 +184,22 @@ impl Screen {
 
     pub fn feed(&mut self, data: &[u8]) {
         self.clear_selection();
-        if data.len() > 0 { unsafe { vterm_input_write(self.v, data.cptr(), data.len()); } }
+        mut cb := Callbacks { damage: 0, rect: 0, cursor: 0, prop: slot(prop), bell: 0, resize: 0, push: slot(push), pop: 0, clear: slot(clear) };
+        unsafe {
+            self.history.base = (&mut self.storage[0]).mut_ptr().addr();
+            vterm_screen_set_callbacks(self.screen, (&mut cb).mut_ptr().addr(), (&mut self.history).mut_ptr().addr());
+            vterm_input_write(self.v, data.cptr(), data.len());
+            vterm_screen_set_callbacks(self.screen, 0, 0);
+            self.history.base = 0;
+        }
+    }
+
+    pub fn offset(&self) -> u64 { self.history.back }
+
+    pub fn scroll(&mut self, rows: i64) {
+        if self.history.alt != 0 { return; }
+        self.clear_selection();
+        self.history.back = (self.history.back.i64() + rows.clamp(-512, 512)).clamp(0, self.history.count.i64()).u64();
     }
 
     pub fn key(&mut self, code: u32, mods: u32) {
@@ -153,10 +231,8 @@ impl Screen {
             mut skip := false;
             for j in self.cols {
                 if skip { skip = false; continue; }
-                mut c: Cell;
-                // VTermPos is passed by value in one register (two little-endian int32s).
-                pos := r | (j << 32);
-                if unsafe { vterm_screen_get_cell(self.screen, pos, &mut c) } == 0 { continue; }
+                mut c := Cell { chars: [0u32; 6], width: 0, attrs: 0, fg: 0, bg: 0 };
+                if !self.cell(r, j, &mut c) { continue; }
                 skip = c.width == 2;
                 x := 16 + 9 * j.i64();
                 width: i64 = if skip { 18 } else { 9 };
@@ -171,7 +247,7 @@ impl Screen {
                     if bytes.len() > 0 { w.code(x, y+15, width, bytes.to_str() ?? "", fg); }
                     if (c.attrs & 6) != 0 { w.fill(ui_geometry::Rect { x, y: y+17, w: width, h: 1 }, fg); }
                 }
-                if show_cursor && r.i32() == cursor.row && j.i32() == cursor.col {
+                if show_cursor && self.history.back == 0 && r.i32() == cursor.row && j.i32() == cursor.col {
                     w.fill(ui_geometry::Rect { x, y: y+18, w: width, h: 2 }, 0x76dfc2);
                 }
             }
