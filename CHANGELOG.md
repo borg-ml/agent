@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Read and select full published Python, JavaScript, TypeScript and HTML source and cell output in the mobile transcript.
+
 - Fix fresh mobile installs by using the published Expo 58-compatible `react-native-screens` 4.30 line.
 
 - Copy the latest published code or HTML source in the terminal with `/cell copy` or `/html copy`, without running or opening it.

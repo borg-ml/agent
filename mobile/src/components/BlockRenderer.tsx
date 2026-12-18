@@ -158,6 +158,16 @@ function BlockRendererImpl({ block: b, actions, nowMs }: { readonly block: Block
           {b.textPreview !== undefined ? <Code p={p} text={b.textPreview} /> : <Text style={[s.small, { color: p.textDim }]}>{b.contentType}</Text>}
         </Card>
       );
+    case "artifact":
+      return (
+        <Card>
+          <View style={s.row}>
+            <Text accessibilityRole="header" style={[s.title, { color: p.text }]}>{b.label}</Text>
+            {b.streaming ? <Text style={[s.meta, { color: p.accent }]}>Live</Text> : null}
+          </View>
+          <Text selectable style={[s.code, { backgroundColor: p.codeBg, color: p.text }]}>{b.text}</Text>
+        </Card>
+      );
     case "notice":
       return (
         <Text style={[s.small, { color: toneColor(p, b.tone) }]}>
