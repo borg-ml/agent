@@ -194,7 +194,7 @@ check_interval_hours = 24
 # message starts on a small context without waiting for the summary.
 #
 # Background compaction prepares a checkpoint asynchronously once an active
-# turn crosses `background_threshold_percent` (default 90%) of the compaction
+# turn crosses `background_threshold_percent` (default 80%) of the compaction
 # limit after reserving output space (76.5% of the window with a 15% reserve).
 # This only prepares a summary. When compaction is due or `/compact`
 # runs, the ready checkpoint swaps in immediately while keeping every message
@@ -211,7 +211,7 @@ check_interval_hours = 24
 
 # [compaction]
 # background = true
-# background_threshold_percent = 90
+# background_threshold_percent = 80
 # idle_before_cache_expiry = true
 # idle_min_context_tokens = 200000
 # after_answer = false

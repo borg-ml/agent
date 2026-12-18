@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Prepare background compaction at 80% of usable context by default. This leaves more time to finish the checkpoint without replacing history any sooner.
+
 - Report desktop message and code editor caret and selection ranges to local assistive tools when AT-SPI is enabled.
 
 - Keep embedded terminal columns evenly spaced at fractional display scales with quarter-pixel text masks.

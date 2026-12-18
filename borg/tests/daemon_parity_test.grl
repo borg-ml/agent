@@ -1581,36 +1581,36 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.env.push(hdr("BORG_ANTHROPIC_SERVER_COMPACTION", "0"));
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
-    check(t, d.settings.compaction.background && (d.settings.compaction.background_threshold_percent == 90), "bg_compact: enabled by default at 90%");
+    check(t, d.settings.compaction.background && (d.settings.compaction.background_threshold_percent == 80), "bg_compact: enabled by default at 80%");
     raw := u8[11, 22, 33, 44, 55, 66, 77, 88, 99, 10, 20, 30, 40, 50, 60, 70];
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"bg-compact", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
     mut r := rpc_open(&f"{root}/run/borgd.sock");
     sid_str := rt_daemon::uuid_text(&raw);
 
-    // 1. Below 90% (14,399 < 14,400): no background compaction starts.
+    // 1. Below 80% (12,799 < 12,800): no background compaction starts.
     b0 := seen(mock).len();
     d.submit_prompt(si, b"BG_COMPACT_PROBE turn-1 alpha-early-fact", false);
     check(t, spin_idle(&mut d, si, 15000), "bg_compact: turn 1 completes");
     d.submit_prompt(si, b"BG_COMPACT_PROBE turn-2 beta-early-fact", false);
     check(t, spin_idle(&mut d, si, 15000), "bg_compact: turn 2 completes");
     for _ in 10 { d.step(5); }
-    check(t, count_compaction_reqs(&seen(mock), b0) == 0, "bg_compact: no background compaction below 90%");
+    check(t, count_compaction_reqs(&seen(mock), b0) == 0, "bg_compact: no background compaction below 80%");
 
-    // 2. Crossing 90% (14,400 of 16,000) starts background compaction silently without emitting a card yet.
-    b90 := seen(mock).len();
-    d.submit_prompt(si, b"BG_COMPACT_PROBE turn-90 cross-threshold", false);
+    // 2. Crossing 80% (12,800 of 16,000) starts background compaction silently without emitting a card yet.
+    b80 := seen(mock).len();
+    d.submit_prompt(si, b"BG_COMPACT_PROBE turn-80 cross-threshold", false);
     check(t, spin_idle(&mut d, si, 15000), "bg_compact: turn 3 completes");
     mut bg_seen := false;
     dl := now() + 5000;
     while now() < dl {
         d.step(5);
-        if count_compaction_reqs(&seen(mock), b90) >= 1 {
+        if count_compaction_reqs(&seen(mock), b80) >= 1 {
             bg_seen = true;
             break;
         }
     }
     for _ in 30 { d.step(5); }
-    check(t, bg_seen, "bg_compact: background compaction starts once usage crosses 90%");
+    check(t, bg_seen, "bg_compact: background compaction starts once usage crosses 80%");
     j_before := journal(&d, &raw);
     check(t, !j_before.text.contains("Background-compacted") && !j_before.text.contains("Compacting context"), "bg_compact: prepared copy stays silent until needed");
 
@@ -1639,7 +1639,7 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     d.submit_prompt(si, b"BG_COMPACT_PROBE turn-6 more-history", false);
     check(t, spin_idle(&mut d, si, 15000), "bg_compact: turn 6 completes");
     b_man_prep := seen(mock).len();
-    d.submit_prompt(si, b"BG_COMPACT_PROBE turn-90 prep-for-manual", false);
+    d.submit_prompt(si, b"BG_COMPACT_PROBE turn-80 prep-for-manual", false);
     check(t, spin_idle(&mut d, si, 15000), "bg_compact: turn 7 completes");
     dl2 := now() + 5000;
     while (count_compaction_reqs(&seen(mock), b_man_prep) == 0) && (now() < dl2) {
@@ -1690,8 +1690,8 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     for _ in 10 { d.step(5); }
     check(t, count_compaction_reqs(&seen(mock), before_oai) == 0, "bg_compact: OpenAI does not prepare one token below the threshold");
     b_oai := seen(mock).len();
-    d.submit_prompt(si_oai, b"BG_OAI_PROBE oai-90", false);
-    check(t, spin_idle(&mut d, si_oai, 15000), "bg_compact: openai 90% turn completes");
+    d.submit_prompt(si_oai, b"BG_OAI_PROBE oai-80", false);
+    check(t, spin_idle(&mut d, si_oai, 15000), "bg_compact: openai 80% turn completes");
     mut oai_bg := false;
     dl4 := now() + 5000;
     while now() < dl4 {
@@ -2020,8 +2020,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.endswith('/responses') and 'BG_OAI_PROBE' in raw:
             body = json.loads(raw)
             inp = json.dumps(body.get('input') or [])
-            used = 14400 if 'oai-90' in inp else 14399
-            ev = [('response.output_text.delta', {'delta': 'oai-reply-' + ('90' if used == 14400 else 'lo')}),
+            used = 12800 if 'oai-80' in inp else 12799
+            ev = [('response.output_text.delta', {'delta': 'oai-reply-' + ('80' if used == 12800 else 'lo')}),
                   ('response.completed', {'response': {'id': 'resp_bg', 'usage': {'input_tokens': used, 'output_tokens': 10, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens_details': {'reasoning_tokens': 0}}}})]
             return self.send_body(200, 'text/event-stream', sse(ev))
         if self.path.startswith('/v1/messages') and 'BG_COMPACT_PROBE' in raw:
@@ -2040,12 +2040,12 @@ class H(http.server.BaseHTTPRequestHandler):
             elif 'turn-over' in last_u:
                 reply_text = 'reply-over-threshold'
                 used = 17000
-            elif 'turn-90' in last_u or 'BG_SLOW_COMPACT' in last_u:
-                reply_text = 'reply-at-90-percent'
-                used = 14400
+            elif 'turn-80' in last_u or 'BG_SLOW_COMPACT' in last_u:
+                reply_text = 'reply-at-80-percent'
+                used = 12800
             else:
                 reply_text = 'reply-nominal ' + ('x' * 120)
-                used = 14399 if 'turn-2' in last_u else 4000
+                used = 12799 if 'turn-2' in last_u else 4000
             ev = [('message_start', {'type': 'message_start', 'message': {'id': 'msg_bg', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': used, 'cache_read_input_tokens': 0, 'output_tokens': 1}}}),
                   ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}}),
                   ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': reply_text}}),
