@@ -126,7 +126,8 @@ Click an Edit cell heading, or press F5 in chat to edit the latest source
 (default Python if none). The multiline cell editor is independent of your
 chat draft and accepts up to 4096 bytes. Tab switches Python, JavaScript and
 TypeScript. Enter inserts a newline; Ctrl+Enter reviews. Read the full source
-(Page Down), then F5 on the last page runs once. Esc returns to editing, then
+(Page Down), then press F5 in the focused window after the last page appears
+to run once. Losing focus cancels review. Esc returns to editing, then
 discards the cell draft. Ctrl+Shift+. stops a cell, not a model turn.
 **Only run code you trust:** it runs locally with your privileges, without a
 sandbox. Source and output are shared in the session. Use DejaVu Sans Mono

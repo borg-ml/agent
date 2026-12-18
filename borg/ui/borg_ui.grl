@@ -207,7 +207,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if app.reviewing() {
                     review.paint(w, app);
-                    w.present();
+                    review.presented = if w.present() { ui_window::ticks() } else { 0 };
                     app.dirty = false;
                     continue;
                 }
@@ -429,10 +429,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if reading {
             if editing && app.reviewing() {
-                if e.kind == 0x300 && e.repeat == 0 {
-                    if e.code == 41 { app.cancel_review(); }
+                if e.kind == 0x203 || e.kind == 0x209 || e.kind == 0x20f ||
+                    (e.kind == 0x300 && e.code == 41 && e.repeat == 0) {
+                    app.cancel_review();
+                } else if review.presented != 0 && w.fresh_key(&e, review.presented) {
                     if e.code == 74 || e.code == 78 { review.page(e.code == 74); }
-                    if e.code == 62 && review.shown && (e.y.to_bits() & 0xfc3) == 0 {
+                    if e.code == 62 && review.shown {
                         if app.run_review(app.active) {
                             editing = false;
                             reader = ui_reading::new();
@@ -449,7 +451,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     else if cell.composing() { cell.cancel(); }
                     else { editing = false; }
                 } else if !app.pending {
-                    review = ui_review::new();
                     if e.kind == 0x303 || e.kind == 0x302 {
                         kind := e.kind;
                         cell.input(kind, &ui_window::input(e));
@@ -458,6 +459,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     } else if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
                         selecting = cell.click(app, e.x.i64(), e.y.i64(), w.scale);
                     }
+                    if app.pending { review = ui_review::new(); }
                 }
                 app.dirty = true;
                 continue;
