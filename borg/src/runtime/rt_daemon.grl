@@ -21988,6 +21988,11 @@ impl Daemon {
         }
     }
 
+    fn rename_custom_secrets(&self, from_id: &[u8], to_id: &[u8], keys: &string[]) -> DaemonError!() {
+        mut auth := self.auth()?;
+        auth_ok(auth.rename_custom_keys(from_id, to_id, keys))
+    }
+
     fn save_custom_provider(&mut self, params: &json::Value) -> DaemonError!() {
         id := jget_str(params, b"id").bytes().trim().to_lower().text();
         if !borg_config::valid_provider_id(&id) {
@@ -22083,21 +22088,72 @@ impl Daemon {
         renamed := (original.len() > 0) && (original != id);
         if renamed {
             // The new table exists before its credential-store entries move; the old table is
-            // removed only after the move succeeds.
+            // removed only after the move succeeds. Back up the original and new slots first so
+            // any failure after the new table lands restores the secrets and removes the new
+            // table, leaving the original provider untouched.
+            mut backup_slots := string[];
+            mut backup_values := string[];
+            for k in &old_keys {
+                old_slot := prov_auth::custom_key_slot(original.bytes(), k.bytes());
+                backup_slots.push(old_slot.bytes().text());
+                backup_values.push(self.secret_value(old_slot.bytes()));
+                new_slot := prov_auth::custom_key_slot(id.bytes(), k.bytes());
+                backup_slots.push(new_slot.bytes().text());
+                backup_values.push(self.secret_value(new_slot.bytes()));
+            }
+            if key.len() > 0 {
+                slot := prov_auth::custom_key_slot(id.bytes(), key_name.bytes());
+                mut already := false;
+                for backed in &backup_slots {
+                    if backed.bytes() == slot.bytes() { already = true; }
+                }
+                if !already {
+                    backup_slots.push(slot.bytes().text());
+                    backup_values.push(self.secret_value(slot.bytes()));
+                }
+            }
             self.put_custom(&cp)?;
             if replace_auth {
                 for k in &old_keys {
-                    self.store_secret(prov_auth::custom_key_slot(original.bytes(), k.bytes()).bytes(), b"")?;
+                    match self.store_secret(prov_auth::custom_key_slot(original.bytes(), k.bytes()).bytes(), b"") {
+                        e: DaemonError => {
+                            for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
+                            self.edit_user_config(&string["custom_providers".to_string(), id.bytes().text()], None).ignore();
+                            return e;
+                        },
+                        _ => {}
+                    }
                 }
             } else {
-                mut auth := self.auth()?;
-                auth_ok(auth.rename_custom_keys(original.bytes(), id.bytes(), &old_keys))?;
+                match self.rename_custom_secrets(original.bytes(), id.bytes(), &old_keys) {
+                    e: DaemonError => {
+                        for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
+                        self.edit_user_config(&string["custom_providers".to_string(), id.bytes().text()], None).ignore();
+                        return e;
+                    },
+                    _ => {}
+                }
             }
             if key.len() > 0 {
-                self.store_secret(prov_auth::custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes())?;
+                match self.store_secret(prov_auth::custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes()) {
+                    e: DaemonError => {
+                        for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
+                        self.edit_user_config(&string["custom_providers".to_string(), id.bytes().text()], None).ignore();
+                        return e;
+                    },
+                    _ => {}
+                }
             }
             old_path := string["custom_providers".to_string(), original.bytes().text()];
-            return self.edit_user_config(&old_path, None);
+            match self.edit_user_config(&old_path, None) {
+                e: DaemonError => {
+                    for i, backed in &backup_slots { self.store_secret(backed.bytes(), backup_values[i].bytes()).ignore(); }
+                    self.edit_user_config(&string["custom_providers".to_string(), id.bytes().text()], None).ignore();
+                    return e;
+                },
+                _ => {}
+            }
+            return ();
         }
         // Back up every secret this save replaces so a failed config write restores them
         // instead of leaving the saved provider pointing at deleted keys.

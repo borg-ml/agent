@@ -1071,6 +1071,14 @@ fn test_control(t: &mut Tally, mock: &str) {
     ctrl_url := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"id\":\"ctrlurl\",\"name\":\"Ctrl\",\"base_url\":\"https://api.bad.dev/v1\\u0000x\"}", &none);
     check(t, !rt_daemon::jget_bool(&ctrl_url, b"ok") && contains(text_at(&ctrl_url, b"error").bytes(), b"control characters"), "accounts: custom provider base URLs reject control characters");
     check(t, !rt_daemon::jget_bool(&dup_cp, b"ok") && contains(text_at(&dup_cp, b"error").bytes(), b"already exists"), "accounts: saving a new custom provider onto an existing id is refused");
+    // A rename whose credential-store move fails must not leave the new provider behind.
+    fs::remove_file(f"{root}/home/.borg/credentials.lock".bytes()) ?? ();
+    fs::create_dir_all(f"{root}/home/.borg/credentials.lock".bytes()) ?? ();
+    failed_rename := control(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"original\":\"myco\",\"id\":\"mycofail\",\"name\":\"MyCo Fail\",\"base_url\":\"https://api.myco.dev/v1\"}", &none);
+    rm_rf(f"{root}/home/.borg/credentials.lock".bytes());
+    after_failed_rename := control_ok(&mut ctl, &mut d, t, "accounts.list", "{}", &none);
+    cred_after_rename_fail := read_text(&f"{root}/home/.borg/credentials.json");
+    check(t, !rt_daemon::jget_bool(&failed_rename, b"ok") && contains(json::to_text(&after_failed_rename).bytes(), b"\"id\":\"myco\"") && !contains(json::to_text(&after_failed_rename).bytes(), b"mycofail") && contains(cred_after_rename_fail.bytes(), b"custom_provider_myco_key_work"), "accounts: a failed rename leaves the original provider and its secrets intact");
     renamed_cp := control_ok(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"original\":\"myco\",\"id\":\"myco2\",\"name\":\"MyCo Renamed\",\"base_url\":\"https://api.myco.dev/v1\",\"models\":[{\"id\":\"m1\",\"context_window\":1000}]}", &none);
     cps_r := json::to_text(&sub(&renamed_cp, b"custom_providers"));
     cred_r := read_text(&f"{root}/home/.borg/credentials.json");
