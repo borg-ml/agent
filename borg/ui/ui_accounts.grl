@@ -694,7 +694,7 @@ fn signin_names_lane(lane: &Lane) -> bool {
 }
 
 // Mirrors the daemon's login-name rule so an invalid name is explained before login.start.
-fn valid_signin_name(name: &[u8]) -> bool {
+fn valid_login_name(name: &[u8]) -> bool {
     if (name.len() == 0) || (name.len() > 40) || (name == "strategy") {
         return false;
     }
@@ -830,7 +830,7 @@ impl Accounts {
         if let Some(d) = &mut self.signin_draft {
             if d.starting { return .None; }
             name := d.name.text().trim().to_string();
-            if (name.len() != 0) && !valid_signin_name(name.bytes()) {
+            if (name.len() != 0) && !valid_login_name(name.bytes()) {
                 d.error = SIGNIN_NAME_ERROR.to_string();
                 return .None;
             }
@@ -946,6 +946,10 @@ impl Accounts {
             if add.saving { return .None; }
             mut name := add.name.text().trim().to_string();
             if name.len() == 0 { name = add.default_name.to_string(); }
+            if !valid_login_name(name.bytes()) {
+                add.error = SIGNIN_NAME_ERROR.to_string();
+                return .None;
+            }
             key := add.key.text().trim().to_string();
             if key.len() == 0 {
                 add.error = "The key cannot be empty.".to_string();

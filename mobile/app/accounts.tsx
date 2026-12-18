@@ -479,6 +479,11 @@ export default function Accounts() {
     const activeClient = client;
     const lane = addLane;
     if (!activeClient || !lane || busy) return;
+    const nameProblem = loginNameProblem(addName);
+    if (nameProblem) {
+      setAddError(nameProblem);
+      return;
+    }
     const call = addKeyCall(lane, addName, addKey);
     if (!call) {
       setAddError(addKey.trim() ? `Cannot add a key for ${lane.label}.` : "Enter the key to save.");
@@ -663,7 +668,7 @@ export default function Accounts() {
               {lane.accounts.length === 0 ? (
                 <Card>
                   <Text style={{ color: p.textDim }}>
-                    {lane.custom ? "No saved API keys for this custom provider. Add keys on the host in Settings → Providers." : lane.id === "google" ? "Gemini uses the host's agy CLI login; no named accounts to switch." : "No saved logins reported. Add one on the host with /login."}
+                    {lane.custom ? "No saved API keys for this custom provider. Add one below." : lane.id === "google" ? "Gemini uses the host's agy CLI login; no named accounts to switch." : "No saved logins reported. Add one on the host with /login."}
                   </Text>
                 </Card>
               ) : (

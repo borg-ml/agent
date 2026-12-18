@@ -179,6 +179,9 @@ describe("accounts model", () => {
     expect(addKeyCall(claude, "", "  sk-ant-new  ")).toEqual({ method: "accounts.add_key", params: { lane: "claude", kind: "api_key", account: "Profile 1", api_key: "sk-ant-new" }, account: "Profile 1" });
     expect(addKeyCall(claude, "Team Work", "sk-ant-new")).toMatchObject({ params: { account: "Team Work" } });
     expect(addKeyCall(claude, "Team Work", "   ")).toBeUndefined();
+    expect(addKeyCall(claude, "bad/name", "sk-ant-new")).toBeUndefined();
+    expect(addKeyCall(claude, "strategy", "sk-ant-new")).toBeUndefined();
+    expect(addKeyCall(claude, "Team 2", "sk-ant-new")).toMatchObject({ params: { account: "Team 2" } });
     const opencode = m.lanes[1]!;
     expect(addKeyKind(opencode)).toBe("subscription");
     expect(addKeyCall(opencode, "", "oc-key")).toEqual({ method: "accounts.add_key", params: { lane: "opencode", kind: "subscription", account: "Profile 1", api_key: "oc-key" }, account: "Profile 1" });

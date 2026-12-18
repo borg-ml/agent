@@ -479,7 +479,9 @@ export function addKeyCall(
   const kind = addKeyKind(lane);
   const apiKey = keyInput.trim();
   if (!kind || !apiKey) return undefined;
-  const account = nameInput.trim() || nextProfileName(lane.accounts.filter((a) => !a.env).map((a) => a.name));
+  const typed = nameInput.trim();
+  if (typed && loginNameProblem(typed)) return undefined;
+  const account = typed || nextProfileName(lane.accounts.filter((a) => !a.env).map((a) => a.name));
   if (lane.custom) {
     if (!lane.providerId) return undefined;
     return { method: "accounts.custom_key.add", params: { provider_id: lane.providerId, name: account, api_key: apiKey }, account };
