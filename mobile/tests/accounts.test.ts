@@ -163,7 +163,7 @@ describe("accounts model", () => {
     expect(signInAccountName(vibe)).toBe("Profile 1");
     expect(signInStartCall(vibe)).toEqual({ method: "login.start", params: { lane: "mistral-vibe", account: "Profile 1" } });
     expect(signInStartCall(vibe, "work")).toEqual({ method: "login.start", params: { lane: "mistral-vibe", account: "work" } });
-    expect(signInLabel(vibe)).toBe("Sign in again");
+    expect(signInLabel(vibe)).toBe("Add subscription");
     expect(signInLabel(openai)).toBe("Add subscription");
     const opencode = m.lanes[1]!;
     expect(signInStartCall(opencode)).toBeUndefined();

@@ -356,7 +356,6 @@ export interface SignInUpdate {
 }
 
 const SIGNIN_LANES = new Set(["claude", "openai", "google", "grok", "muse", "mistral-vibe"]);
-const OAUTH_LANES = new Set(["claude", "openai"]);
 const NAMED_LOGIN_LANES = new Set(["claude", "openai", "mistral-vibe"]);
 const LOGIN_NAME_ERROR = "Login name must be 1–40 printable ASCII characters starting with a letter or digit; path separators, :*?\"<>| and the reserved name strategy are not allowed.";
 
@@ -402,7 +401,7 @@ export function signInAccountName(lane: AccountLane): string {
 }
 
 export function signInLabel(lane: AccountLane): string {
-  if (OAUTH_LANES.has(lane.id)) return "Add subscription";
+  if (NAMED_LOGIN_LANES.has(lane.id)) return "Add subscription";
   if (lane.accounts.some((a) => a.kind === "subscription")) return "Sign in again";
   return "Sign in";
 }

@@ -1893,6 +1893,16 @@ fn settings_flow(st: &mut Stats) {
         _ => {}
     }
     check(st, "clear auth saves replace_auth without an immediate key add", clear_replaces);
+    mut vibe_screen := tui_settings::SettingsScreen::new();
+    vibe_screen.values.lanes[tui_settings::LANE_MISTRAL_VIBE] = tui_settings::LaneView { strategy: tui_settings::STRATEGY_DRAIN, accounts: tui_settings::AccountView[tui_settings::AccountView { kind: .Subscription, name: "work".bytes().copy(), active: true, env: false, usage: false, windows: tui_settings::UsageWindow[], usage_detail: u8[], banked_count: 0, banked: tui_settings::BankedReset[], detail: u8[] }] };
+    vibe_screen.show_lane(tui_settings::LANE_MISTRAL_VIBE);
+    mut vibe_add := false;
+    mut vibe_renew := false;
+    for r in vibe_screen.rows(2100) {
+        if r.id == .LaneSignIn(tui_settings::LANE_MISTRAL_VIBE) { vibe_add = true; }
+        if r.id == .LaneReSignIn(tui_settings::LANE_MISTRAL_VIBE) { vibe_renew = true; }
+    }
+    check(st, "Mistral Vibe offers a named Add subscription instead of an unnamed renew action", vibe_add && !vibe_renew);
     app.settings_action(.AddCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k2".bytes().copy(), key: "sk-2".bytes().copy() }));
     app.settings_action(.SwitchCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k2".bytes().copy(), key: u8[] }));
     app.settings_action(.RemoveCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k1".bytes().copy(), key: u8[] }));

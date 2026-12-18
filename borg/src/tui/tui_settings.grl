@@ -1414,12 +1414,13 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
     }
     next_name := named(view, typed_name);
     if lane_signs_in(lane) && !signing {
-        if (subs > 0) || !lane_oauth(lane) {
+        named := lane_named_login(lane);
+        if !named || ((subs > 0) && lane_oauth(lane)) {
             out.push(row(.LaneReSignIn(lane), SECTION_PROVIDERS, if subs > 0 { "Sign in again" } else { "Sign in" },
                 &cat(&["Sign in to ".bytes(), label.bytes(), " with your browser".bytes(), either(subs > 0, ", renewing the login turns use now", "").bytes(), ". Borg keeps working while it waits.".bytes()]),
                 action("Sign in with browser")));
         }
-        if lane_oauth(lane) {
+        if named {
             description := if subs == 0 {
                 cat(&["Sign in to a ".bytes(), label.bytes(), " subscription. Your browser opens.".bytes()])
             } else {
