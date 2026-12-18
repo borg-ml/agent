@@ -701,6 +701,8 @@ fn rpc_read(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64) -> json::Value {
 
 fn test_control(t: &mut Tally, mock: &str) {
     root := tmp_root("control");
+    write_text(&f"{root}/data/model_catalog_cache.json", "{\"entries\":[{\"id\":\"gpt-6.3-astra\",\"provider\":\"openai\",\"context_window\":272000,\"max_context_window\":872000}]}");
+    write_text(&f"{root}/home/.codex/auth.json", "{\"tokens\":{\"access_token\":\"test\",\"account_id\":\"mock\"}}");
     write_claude_login(&root, prov_auth::now_ms() + 86400000);
     mut cfg := daemon_cfg(&root, mock);
     cfg.listen = "127.0.0.1:0".to_string();
@@ -727,6 +729,23 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, rt_daemon::jget_u64(&a, b"access", 9) == 2, "settings.set: manual access for the session");
     bad := control(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"refresh_fps\",\"value\":\"0\"}", &none);
     check(t, !rt_daemon::jget_bool(&bad, b"ok") && contains(text_at(&bad, b"error").bytes(), b"refresh_fps"), "settings.set: an invalid value is refused with its key");
+    cx := rt_daemon::new_uuid();
+    ci := d.create_session(&cx, f"{root}/ws".bytes(), b"context", b"openai", b"gpt-6.3-astra").expect("context session");
+    choice := "{\"key\":\"context_window_tokens\",\"provider\":\"openai\",\"model\":\"gpt-6.3-astra\",\"value\":872000}";
+    stale := control(&mut ctl, &mut d, t, "settings.set", choice, &raw);
+    check(t, !rt_daemon::jget_bool(&stale, b"ok"), "context: reject stale model selection");
+    before := d.session_settings_json(ci);
+    check(t, rt_daemon::jget_u64(&before, b"context_limit", 0) == 231200 && rt_daemon::jget_u64(&before, b"context_ceiling", 0) == 872000, "context: advertised maximum is opt-in");
+    large := control_ok(&mut ctl, &mut d, t, "settings.set", choice, &cx);
+    quick := d.session_settings_json(ci);
+    check(t, rt_daemon::jget_u64(&large, b"context_max", 0) == 872000 && rt_daemon::jget_u64(&large, b"context_limit", 0) == 752000 && rt_daemon::jget_u64(&quick, b"context_limit", 0) == 752000, "context: both settings paths subtract the capped reserve");
+    auth_file := f"{root}/home/.borg/credentials.json";
+    write_text(&auth_file, "{\"openai_auth_mode\":\"api-key\",\"openai_key_account_default\":\"sk-test\"}");
+    keyed := d.session_settings_json(ci);
+    check(t, rt_daemon::jget_u64(&keyed, b"context_max", 0) == 272000 && rt_daemon::jget_u64(&keyed, b"context_ceiling", 0) == 272000, "context: API-key billing does not inherit the subscription allowance");
+    write_text(&auth_file, "{}");
+    reset := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"context_window_tokens\",\"provider\":\"openai\",\"model\":\"gpt-6.3-astra\",\"value\":0}", &cx);
+    check(t, rt_daemon::jget_u64(&reset, b"context_limit", 0) == 231200, "context: restore model default");
     p := control_ok(&mut ctl, &mut d, t, "settings.set_pinned_models", "{\"models\":[\"claude-opus-5-5\",\"gpt-6-sol\"]}", &none);
     check(t, sub(&p, b"pinned_models").len() == 2, "settings: pinned models persisted");
     fb := control_ok(&mut ctl, &mut d, t, "settings.set_fallback_chain", "{\"models\":[\"claude-opus-5-5@max\",\"gpt-6-sol@xhigh\"]}", &none);

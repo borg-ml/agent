@@ -8319,44 +8319,55 @@ impl Daemon {
         }
     }
 
-    fn session_context_window(&self, si: u64) -> u64 {
-        prov := self.provider_id(si);
-        model := self.sessions[si].model.bytes();
-        mut win: u64 = 0;
-        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.context_size > 0) {
-            win = self.sessions[si].acp[0].client.context_size;
+    // Only a current subscription can opt into a larger Codex window. Never
+    // confer that allowance on an API-key session sharing the model id.
+    fn context_windows(&self, si: u64, prov: &str, choices: bool) -> (u64, u64) {
+        s := &self.sessions[si];
+        if (s.acp.len() > 0) && (s.acp[0].client.context_size > 0) {
+            n := s.acp[0].client.context_size;
+            return (n, n);
         }
-        if (win == 0) {
-            if let Some(ce) = self.find_catalog_entry(prov.bytes(), model) {
-                if ce.context_window > 0 {
-                    win = ce.context_window;
+        if let Some(ce) = self.find_catalog_entry(prov.bytes(), s.model.bytes()) {
+            n := ce.context_window;
+            if n > 0 {
+                if (ce.max_context_window > n) && ((prov == "openai") || (prov == "codex")) {
+                    if choices || self.window_override(prov, &s.model) > n {
+                        auth := self.auth() ?? return (n, n);
+                        cred := auth.resolve(.OpenAI, prov_auth::now_ms()) ?? return (n, n);
+                        if cred.billing == .Subscription { return (n, ce.max_context_window); }
+                    }
                 }
+                return (n, n);
             }
         }
-        if win == 0 {
-            win = model_context_window(model, &self.settings.custom_providers);
+        n := model_context_window(s.model.bytes(), &self.settings.custom_providers);
+        (n, n)
+    }
+
+    fn window_override(&self, provider: &str, model: &str) -> u64 {
+        key := f"{provider}/{model}";
+        for b in &self.settings.compaction.budgets {
+            if b.key == key { return b.context_window_tokens; }
         }
-        (budget, _) := rt_context::TokenBudget::for_model_window(&self.settings.compaction, &prov, &self.sessions[si].model, win);
+        0
+    }
+
+    fn session_budget(&self, si: u64, choices: bool) -> (rt_context::TokenBudget, u64, u64, u64) {
+        prov := self.provider_id(si);
+        model := &self.sessions[si].model;
+        (normal, ceiling) := self.context_windows(si, &prov, choices);
+        win := if ceiling > normal && self.window_override(&prov, model) > normal { ceiling } else { normal };
+        (budget, keep) := rt_context::TokenBudget::for_model_window(&self.settings.compaction, &prov, model, win);
+        (budget, keep, normal, ceiling)
+    }
+
+    fn session_context_window(&self, si: u64) -> u64 {
+        (budget, _, _, _) := self.session_budget(si, false);
         budget.context_window
     }
 
     fn sync_compaction_budget(&mut self, si: u64) -> (rt_context::TokenBudget, u64) {
-        prov := self.provider_id(si);
-        mut raw_win: u64 = 0;
-        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.context_size > 0) {
-            raw_win = self.sessions[si].acp[0].client.context_size;
-        }
-        if raw_win == 0 {
-            if let Some(ce) = self.find_catalog_entry(prov.bytes(), self.sessions[si].model.bytes()) {
-                if ce.context_window > 0 {
-                    raw_win = ce.context_window;
-                }
-            }
-        }
-        if raw_win == 0 {
-            raw_win = model_context_window(self.sessions[si].model.bytes(), &self.settings.custom_providers);
-        }
-        (budget, keep) := rt_context::TokenBudget::for_model_window(&self.settings.compaction, &prov, &self.sessions[si].model, raw_win);
+        (budget, keep, _, _) := self.session_budget(si, false);
         if self.sessions[si].compaction.len() > 0 {
             self.sessions[si].compaction[0].budget = budget;
             self.sessions[si].compaction[0].keep_recent_tokens = keep;
@@ -8389,6 +8400,10 @@ impl Daemon {
     // sets the model's budget) compacts first, with visible start and end cards.
     fn acp_compaction_soft_limit(&mut self, si: u64) -> u64 {
         (budget, _) := self.sync_compaction_budget(si);
+        self.acp_limit(si, &budget)
+    }
+
+    fn acp_limit(&self, si: u64, budget: &rt_context::TokenBudget) -> u64 {
         prov := self.provider_id(si);
         key := f"{prov}/{self.sessions[si].model}";
         for b in &self.settings.compaction.budgets {
@@ -8422,9 +8437,12 @@ impl Daemon {
 
     fn effective_context_tokens(&mut self, si: u64) -> u64 {
         self.ensure_history(si);
-        est := self.sessions[si].projector.total_tokens();
-        rep := self.sessions[si].context_used;
-        if rep > est { rep } else { est }
+        self.projected_usage(si)
+    }
+
+    fn projected_usage(&self, si: u64) -> u64 {
+        s := &self.sessions[si];
+        if s.history_loaded { s.context_used.max(s.projector.total_tokens()) } else { s.context_used }
     }
 
     fn render_compaction_transcript(&self, si: u64, limit: u64, max_bytes: u64) -> string {
@@ -21259,6 +21277,54 @@ impl Daemon {
         prov_types::snap_effort(&req, &efforts, def_eff.bytes())
     }
 
+    fn with_context(&self, si: u64?, provider: &str, model: &str, mut fields: json::Member[]) -> json::Value {
+        mut used: u64 = 0;
+        mut budget_used: u64 = 0;
+        mut normal: u64 = 0;
+        mut ceiling: u64 = 0;
+        mut window: u64 = 0;
+        mut reserve: u64 = 0;
+        mut limit: u64 = 0;
+        mut background := self.effective_background_compaction();
+        mut checkpoint := "";
+        if let Some(i) = si {
+            s := &self.sessions[i];
+            (budget, _, base, max_window) := self.session_budget(i, true);
+            normal = base;
+            ceiling = max_window;
+            window = budget.context_window;
+            budget_used = self.projected_usage(i);
+            used = if s.context_used > 0 { s.context_used } else { budget_used };
+            if self.is_acp(i) {
+                background = false;
+                if self.acp_silent_compactor(i) { limit = self.acp_limit(i, &budget); }
+            } else {
+                limit = budget.soft_limit();
+                reserve = budget.reserve_output;
+                if s.bg_compact.phase == BgCompactPhase::Preparing { checkpoint = "preparing"; }
+                if s.bg_compact.phase == BgCompactPhase::Ready { checkpoint = "ready"; }
+            }
+        } else {
+            normal = model_context_window(model.bytes(), &self.settings.custom_providers);
+            if let Some(ce) = self.find_catalog_entry(provider.bytes(), model.bytes()) {
+                if ce.context_window > 0 { normal = ce.context_window; }
+            }
+            ceiling = normal;
+            window = normal;
+        }
+        fields.push(jm("context_used", jint(used)));
+        fields.push(jm("context_budget_used", jint(budget_used)));
+        fields.push(jm("context_max", jint(window)));
+        fields.push(jm("context_default", jint(normal)));
+        fields.push(jm("context_ceiling", jint(ceiling)));
+        fields.push(jm("context_limit", jint(limit)));
+        fields.push(jm("context_reserve", jint(reserve)));
+        fields.push(jm("background_enabled", jbool(background)));
+        fields.push(jm("background_percent", jint(self.settings.compaction.background_threshold_percent)));
+        fields.push(jm("checkpoint", jstr(checkpoint.bytes())));
+        jobj(fields)
+    }
+
     pub fn settings_json(&mut self, si: u64?) -> json::Value {
         lsp_summary := jget_str(&self.lsp_status(), b"summary");
         mcp_summary := jget_str(&self.mcp_status(), b"summary");
@@ -21380,7 +21446,6 @@ impl Daemon {
                 }
             }
         }
-        mut context_used: u64 = 0;
         mut watches_count: u64 = 0;
         mut shells_count: u64 = 0;
         mut turn_active := false;
@@ -21388,13 +21453,6 @@ impl Daemon {
         mut turn_id: u64 = 0;
         if has_si {
             s := &self.sessions[si_idx];
-            context_used = if s.context_used > 0 {
-                s.context_used
-            } else if s.history_loaded {
-                s.projector.total_tokens()
-            } else {
-                0
-            };
             turn_active = s.turn.active;
             turn_state = s.state;
             turn_id = s.turn.id;
@@ -21406,15 +21464,6 @@ impl Daemon {
                 if !c.done { shells_count += 1; }
             }
         }
-        mut context_max := model_context_window(model.bytes(), &self.settings.custom_providers);
-        if let Some(ce) = self.find_catalog_entry(provider.bytes(), model.bytes()) {
-            if ce.context_window > 0 {
-                context_max = ce.context_window;
-            }
-        }
-        if has_si && (self.sessions[si_idx].acp.len() > 0) && (self.sessions[si_idx].acp[0].client.context_size > 0) {
-            context_max = self.sessions[si_idx].acp[0].client.context_size;
-        }
         billing_label := active_billing_label(provider.bytes(), &lanes);
         eff_cat := self.effective_catalog();
         now_ms := prov_auth::now_ms();
@@ -21423,7 +21472,7 @@ impl Daemon {
         } else {
             0
         };
-        jobj(json::Member[
+        self.with_context(si, &provider, &model, json::Member[
             jm("provider", jstr(provider.bytes())),
             jm("model", jstr(model.bytes())),
             jm("models", strings_json(&catalog)),
@@ -21475,8 +21524,6 @@ impl Daemon {
             jm("remote_summary", jstr(remote_summary.bytes())),
             jm("has_any_credentials", jbool(any)),
             jm("utc_offset_s", json::Value::Int(utc_offset_s())),
-            jm("context_used", jint(context_used)),
-            jm("context_max", jint(context_max)),
             jm("watches_count", jint(watches_count)),
             jm("shells_count", jint(shells_count)),
             jm("turn_active", jbool(turn_active)),
@@ -21501,13 +21548,6 @@ impl Daemon {
         fast := s.fast;
         ultrafast := s.ultrafast;
         access := access_of(s.access);
-        context_used := if s.context_used > 0 {
-            s.context_used
-        } else if s.history_loaded {
-            s.projector.total_tokens()
-        } else {
-            0
-        };
         turn_active := s.turn.active;
         turn_state := s.state;
         turn_id := s.turn.id;
@@ -21521,16 +21561,7 @@ impl Daemon {
         }
         (efforts, optional, fast_offered, ultra_offered) := self.effective_model_offers(provider.bytes(), model.bytes());
         effort = self.clamp_model_effort(provider.bytes(), model.bytes(), effort.bytes());
-        mut context_max := model_context_window(model.bytes(), &self.settings.custom_providers);
-        if let Some(ce) = self.find_catalog_entry(provider.bytes(), model.bytes()) {
-            if ce.context_window > 0 {
-                context_max = ce.context_window;
-            }
-        }
-        if (self.sessions[si_idx].acp.len() > 0) && (self.sessions[si_idx].acp[0].client.context_size > 0) {
-            context_max = self.sessions[si_idx].acp[0].client.context_size;
-        }
-        jobj(json::Member[
+        self.with_context(Some(si_idx), &provider, &model, json::Member[
             jm("provider", jstr(provider.bytes())),
             jm("model", jstr(model.bytes())),
             jm("effort", jstr(effort.bytes())),
@@ -21541,8 +21572,6 @@ impl Daemon {
             jm("fast_offered", jbool(fast_offered)),
             jm("ultrafast_offered", jbool(ultra_offered)),
             jm("access", jint(access)),
-            jm("context_used", jint(context_used)),
-            jm("context_max", jint(context_max)),
             jm("watches_count", jint(watches_count)),
             jm("shells_count", jint(shells_count)),
             jm("turn_active", jbool(turn_active)),
@@ -22467,6 +22496,28 @@ impl Daemon {
             }
             value := param_text(params, b"value");
             explicit_prov := jget_str(params, b"provider").bytes().trim().to_lower().text();
+            if key == "background_threshold_percent" {
+                pct := value.bytes().parse_u64() ?? return derr(b"Expected a percentage from 1 to 99");
+                if pct < 1 || pct > 99 { return derr(b"Expected a percentage from 1 to 99"); }
+                self.edit_user_config(&string["compaction", "background_threshold_percent"], Some(.Int(pct.i64())))?;
+                return self.settings_json(si);
+            }
+            if key == "context_window_tokens" {
+                let Some(x) = si else { return derr(b"Choose a session first"); };
+                prov := self.provider_id(x);
+                model := self.sessions[x].model.bytes().text();
+                if prov != explicit_prov || model != jget_str(params, b"model") || prov.len() == 0 || model.len() == 0 {
+                    return derr(b"The session model changed. Reopen context settings.");
+                }
+                n := value.bytes().parse_u64() ?? return derr(b"Expected a token count");
+                (normal, ceiling) := self.context_windows(x, &prov, true);
+                if n != 0 && (n <= normal || n > ceiling || n > 0x7fffffffffffffff) {
+                    return derr(b"This context window is unavailable. Refresh the model catalog and try again.");
+                }
+                path := string["compaction", "budgets", f"{prov}/{model}", "context_window_tokens"];
+                self.edit_user_config(&path, if n == 0 { None } else { Some(borg_config::Toml::Int(n.i64())) })?;
+                return self.settings_json(si);
+            }
             if jget_bool(params, b"session_only") {
                 if let Some(x) = self.param_session(params) {
                     if (key == "provider") || (key == "model") || (key == "effort") || (key == "speed") {

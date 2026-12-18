@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Report the actual compaction budget and checkpoint state in session settings. A larger Codex window requires an explicit per-model choice and an advertised subscription maximum.
+
 - Preserve Codex’s optional `max_context_window` separately from its default in the model catalog and disk cache.
 
 - Prepare background compaction at 80% of usable context by default. This leaves more time to finish the checkpoint without replacing history any sooner.
