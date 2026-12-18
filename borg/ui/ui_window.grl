@@ -130,7 +130,7 @@ impl Image {
 // Terminal cells have one style, but can have many more distinct shapes
 // than the rest of the window. Cache the complete cluster, not a codepoint.
 struct Tile {
-    text: string, w: i64, h: i64, left: i64, top: i64
+    text: string, phase: u64 = 0, w: i64, h: i64, left: i64, top: i64
 }
 struct Atlas {
     texture: u64 = 0, unavailable: bool = false, tiles: Tile[] = [], next: [64]u64 = [0; 64]
@@ -459,7 +459,7 @@ impl Window {
         self.cells = Atlas { .. };
     }
 
-    fn tile(&mut self, text: &str) -> u64? {
+    fn tile(&mut self, text: &str, phase: u64) -> u64? {
         // 32 by 16 fixed 40px slots, eight ways per bucket. Never sample
         // across slots. Oversized outlines use the ordinary label path.
         if self.cells.unavailable { return None; }
@@ -477,14 +477,14 @@ impl Window {
             }
             for _ in 512 { self.cells.tiles.push(Tile { text: "".to_string(), w: 0, h: 0, left: 0, top: 0 }); }
         }
-        mut bucket: u64 = 0;
+        mut bucket: u64 = phase * 17;
         for b in text.bytes() { bucket = (bucket * 11 + b.u64()) % 64; }
         for j in 8 {
             i := bucket * 8 + j;
-            if self.cells.tiles[i].text == text { return Some(i); }
+            if self.cells.tiles[i].phase == phase && self.cells.tiles[i].text == text { return Some(i); }
         }
         style := ui_type::Style { px: self.scale * 14.0, weight: 400.0, tabular: false };
-        mut run := ui_type::raster_with_fallback(&self.mono, &self.fallback, text.bytes(), style) ?? return None;
+        mut run := ui_type::raster_with_fallback(&self.mono, &self.fallback, text.bytes(), style, phase) ?? return None;
         if run.w > 40 || run.h > 40 || run.w <= 0 || run.h <= 0 { return None; }
         if self.contrast { Window::lift(&mut run.rgba); }
         i := bucket * 8 + self.cells.next[bucket];
@@ -495,16 +495,17 @@ impl Window {
                 return None;
             }
         }
-        self.cells.tiles[i] = Tile { text: text.text(), w: run.w, h: run.h, left: run.left, top: run.top };
+        self.cells.tiles[i] = Tile { text: text.text(), phase, w: run.w, h: run.h, left: run.left, top: run.top };
         self.cells.next[bucket] = (self.cells.next[bucket] + 1) % 8;
         Some(i)
     }
 
     pub fn cell(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32) {
         if text.len() == 0 || text == " " { return; }
-        if let Some(i) = self.tile(text) {
+        quarters := (x.f64() * self.scale * 4.0).round().u64();
+        if let Some(i) = self.tile(text, quarters % 4) {
             l := &self.cells.tiles[i];
-            self.blit_mask(self.cells.texture, (i % 32).f32() * 40.0, (i / 32).f32() * 40.0, l.w, l.h, l.left, l.top, x, baseline, width, rgb);
+            self.blit_mask(self.cells.texture, (i % 32).f32() * 40.0, (i / 32).f32() * 40.0, l.w, l.h, l.left, l.top, x, baseline, width, rgb, (quarters / 4).f64());
         } else { self.code(x, baseline, width, text, rgb); }
     }
 
@@ -535,13 +536,13 @@ impl Window {
 
     fn blit(&self, i: u64, x: i64, baseline: i64, width: i64, rgb: u32) -> bool {
         l := &self.labels[i];
-        self.blit_mask(l.texture, 0.0, 0.0, l.w, l.h, l.left, l.top, x, baseline, width, rgb)
+        self.blit_mask(l.texture, 0.0, 0.0, l.w, l.h, l.left, l.top, x, baseline, width, rgb, (x.f64() * self.scale).round())
     }
 
     fn blit_mask(&self, texture: u64, sx: f32, sy: f32, mw: i64, mh: i64, dx: i64, dy: i64,
-        x: i64, baseline: i64, width: i64, rgb: u32) -> bool {
+        x: i64, baseline: i64, width: i64, rgb: u32, origin: f64) -> bool {
         s := self.scale;
-        left := (x.f64() * s).round() + dx.f64();
+        left := origin + dx.f64();
         top := (baseline.f64() * s).round() - dy.f64();
         w := mw.f64().min(((x + width).f64() * s).round() - left);
         if w <= 0.0 { return false; }

@@ -9,7 +9,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=023433b346120819a08379be7aec22d7438c8906 \
+git clone --revision=09b957e3bfdc67d23b1d451d568287debb502f61 \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -40,7 +40,8 @@ with your user privileges, not in a sandbox. It's one shell per window,
 not per agent, session or workspace. F7 hides it without stopping jobs;
 `exit` then F7 closes it. Its output isn't part of the chat or history.
 Use a separate terminal for durable jobs. The first visible terminal text
-allocates a 512-slot mask atlas (3.125 MiB of RGBA pixels). Scale or contrast
+allocates a 512-slot mask atlas (3.125 MiB of RGBA pixels). It caches up
+to four horizontal positions per cluster at fractional scales. Scale or contrast
 changes clear it. Oversized masks use the regular text cache.
 
 The embedded screen supports
