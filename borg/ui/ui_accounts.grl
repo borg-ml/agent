@@ -1029,8 +1029,8 @@ impl Accounts {
             mut f := d.focus.i64();
             loop {
                 f += delta;
-                if f < 0 { f = 6; }
-                if f > 6 { f = 0; }
+                if f < 0 { f = 7; }
+                if f > 7 { f = 0; }
                 if !(original && (f == 4)) { break; }
             }
             d.focus = f.u8();
@@ -1110,7 +1110,12 @@ impl Accounts {
             self.error = "".to_string();
             return .None;
         }
-        if (code == 40) && !ctrl { return self.submit_provider(); }
+        if code == 40 {
+            if ctrl { return self.submit_provider(); }
+            mut on_toggle := false;
+            if let Some(d) = &self.provider_draft { on_toggle = d.focus == 7; }
+            if !on_toggle { return self.submit_provider(); }
+        }
         if (code == 43) && ((mods & 0xfc3) == 0) {
             self.provider_focus_step(1);
             return .None;
@@ -1120,7 +1125,7 @@ impl Accounts {
                 d.api_format = if d.api_format == "anthropic" { "openai".to_string() } else { "anthropic".to_string() };
                 d.error = "".to_string();
                 self.error = "".to_string();
-            } else if d.focus == 7 && !ctrl && ((code == 44) || (code == 80) || (code == 79)) {
+            } else if d.focus == 7 && !ctrl && ((code == 40) || (code == 44) || (code == 80) || (code == 79)) {
                 d.clear_auth = !d.clear_auth;
                 d.error = "".to_string();
                 self.error = "".to_string();
@@ -2300,7 +2305,7 @@ impl Accounts {
             } else if d.saving {
                 w.label(40, ey, width - 80, "Saving provider…", ACCENT, 13.5, 500.0);
             }
-            hint := if d.saving { "Saving provider…" } else if pages > 1 { "Type or paste   Tab  next field (pages follow)   Enter  save   Esc  cancel" } else if d.focus == 3 { "Left/Right  switch format   Tab  next field   Enter  save   Esc  cancel" } else { "Type or paste   Tab  next field   Enter  save   Esc  cancel" };
+            hint := if d.saving { "Saving provider…" } else if pages > 1 { "Type or paste   Tab  next field (pages follow)   Enter  save   Esc  cancel" } else if d.focus == 7 { "Space/Enter  toggle   Ctrl+Enter  save   Tab  next   Esc  cancel" } else if d.focus == 3 { "Left/Right  switch format   Tab  next field   Enter  save   Esc  cancel" } else { "Type or paste   Tab  next field   Enter  save   Esc  cancel" };
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
             return;
