@@ -536,8 +536,10 @@ pub fn format_accounts(result: &json::Value) -> string {
                         mut label := text_at(cp, "name");
                         if label.len() == 0 { label = id.to_string(); }
                         mut head := f"Custom provider {label} ({id})";
-                        format := text_at(cp, "api_format");
-                        if format.len() > 0 { head.append(" · "); head.append(&format); }
+                        mut format := text_at(cp, "api_format");
+                        if format.len() == 0 { format = "openai".to_string(); }
+                        head.append(" · ");
+                        head.append(&format);
                         url := text_at(cp, "base_url");
                         if url.len() > 0 { head.append(" · "); head.append(&url); }
                         add_line(&mut out, &head);
