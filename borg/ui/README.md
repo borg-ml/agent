@@ -26,6 +26,18 @@ or chat to filter sessions by title or directory (ASCII case-insensitive).
 On wide layouts the chat header shows the Claude or Codex billing login
 reported by the daemon when you open a session and while the turn runs.
 Change the selection or check other logins in the terminal with `/login`.
+Press **Ctrl+Shift+P** and choose **Accounts and usage** when connected to
+open the account overlay. Up/Down or Shift+Tab move between logins,
+Left/Right switch provider (or click its arrow), Enter switches the
+highlighted saved login, R refreshes usage, and Esc or Close returns
+without sending anything. Each row shows its own quota (`Rolling 20%`
+means used; `· Stale` or `Error` marks a failed refresh). Selecting a row
+only highlights it; Enter changes the login for new turns. Running turns
+stay on their original login. An environment API-key login appears as
+`$NAME`: it can be selected to change billing kind, but while it is set a
+saved login of that kind shows `Saved login only…` and is refused with an
+explanation and no credential-store change. A usage refresh in progress
+never delays a switch you enter.
 
 Press **Ctrl+Shift+P** in the session list or chat to find an action by
 name or shortcut. The list offers session search and creation; chat offers

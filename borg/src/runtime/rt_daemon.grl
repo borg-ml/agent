@@ -23697,6 +23697,9 @@ fn billing_identity(provider: prov_auth::Provider, billing: prov_auth::Billing, 
         name := source[prefix.len()..].text();
         return f"API key · {name}";
     }
+    if source.len() > 0 {
+        return f"API key · ${source}";
+    }
     "API key".text()
 }
 

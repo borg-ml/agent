@@ -194,7 +194,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if terminal.pump() { app.dirty = true; }
         batching := burst != 0 && burst < 64 && ui_window::queued_typing();
         if !batching { burst = 0; }
-        if app.dirty && app.images.preview != 0 {
+        if app.dirty && app.accounts.open {
+            w.begin("Borg accounts");
+            app.accounts.paint(w);
+            w.present();
+            app.dirty = false;
+        } else if app.dirty && app.images.preview != 0 {
             app.images.paint(w, &app.transcript);
             app.dirty = app.images.preview == 0;
         } else if app.dirty && terminal.visible {
@@ -300,7 +305,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             x := e.x.i64();
             y := e.y.i64();
             mut shape := ui_window::Pointer::Default;
-            if app.images.preview != 0 {
+            if app.accounts.open {
+                shape = app.accounts.pointer(x, y, w.width, w.height);
+            } else if app.images.preview != 0 {
                 if y >= 64 || (y < 50 && x >= w.width-80) { shape = .Hand; }
             } else if terminal.visible {
                 shape = terminal.pointer(x, y, w.width);
@@ -326,6 +333,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 || e.kind == 0x403 || e.kind == 0x703 {
             reader.touching = false;
+        }
+        if app.accounts.open {
+            if e.kind == 0x300 { app.accounts_key(e.code, e.y.to_bits(), e.repeat); }
+            else if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                app.accounts_click(e.x.i64(), e.y.i64(), w.width, w.height);
+            }
+            continue;
         }
         if app.images.preview != 0 {
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
@@ -440,7 +454,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             mods := e.y.to_bits();
             if e.repeat == 0 && (mods & 0xc0) != 0 && (mods & 0xf00) == 0 {
                 if e.code == 19 && (mods & 3) != 0 {
-                    search.palette(reading, reader.target != 0, keys);
+                    search.palette(reading, reader.target != 0, app.online, keys);
                     reader.dragging = false;
                     if !reading { w.typing(true); }
                     app.dirty = true;
@@ -486,6 +500,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 continue;
             }
             if action == Action::Contrast { w.toggle_contrast(); continue; }
+            if action == Action::Accounts { app.open_accounts(); continue; }
             if action == Action::Team { pane.open = !pane.open; }
             if action == Action::Create { app.create(); }
             if action == Action::Back {

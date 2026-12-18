@@ -1,0 +1,652 @@
+module ui_accounts;
+use json;
+use ui_geometry;
+use ui_rows;
+use ui_window;
+
+const TEXT: u32 = 0xe4e9ef;
+const SOFT: u32 = 0xc9d3dc;
+const MUTED: u32 = 0x97a5b5;
+const ACCENT: u32 = 0x76dfc2;
+const WARN: u32 = 0xffb28a;
+const BG: u32 = 0x101317;
+const EDGE: u32 = 0x282e36;
+const ROW: i64 = 66;
+
+pub struct SwitchLogin {
+    pub lane: string,
+    pub kind: string,
+    pub account: string
+}
+
+pub enum Request {
+    None,
+    Close,
+    Refresh,
+    Switch(SwitchLogin)
+}
+
+pub struct Account {
+    pub kind: string,
+    pub name: string,
+    pub active: bool,
+    pub env: bool,
+    pub status: string,
+    pub summary: string,
+    pub detail: string,
+    pub stale: bool,
+    pub has_quota: bool
+}
+
+pub struct Lane {
+    pub id: string,
+    pub label: string,
+    pub billing: string,
+    pub strategy: string,
+    pub accounts: Account[],
+    pub usage_summary: string,
+    pub usage_detail: string,
+    pub usage_stale: bool
+}
+
+pub struct Accounts {
+    pub open: bool = false,
+    pub lanes: Lane[] = [],
+    pub lane: u64 = 0,
+    lane_id: string = "",
+    pub cursor: u64 = 0,
+    selected: string = "",
+    pub first: u64 = 0,
+    pub loaded: bool = false,
+    pub reading: bool = false,
+    pub usage_pending: bool = false,
+    pub notice: string = "",
+    pub error: string = "",
+    pub pending_switch: string = ""
+}
+
+fn text_at(v: &json::Value, key: &str) -> string {
+    match v.get(key) {
+        Some(x) => {
+            match x.as_str() {
+                Some(s) => { return s.to_string(); },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    "".to_string()
+}
+
+fn int_at(v: &json::Value, key: &str) -> i64 {
+    match v.get(key) {
+        Some(x) => { return x.as_i64() ?? 0; },
+        None => {}
+    }
+    0
+}
+
+fn bool_at(v: &json::Value, key: &str) -> bool {
+    match v.get(key) {
+        Some(x) => { return x.as_bool() ?? false; },
+        None => {}
+    }
+    false
+}
+
+fn join(parts: &string[], sep: &str) -> string {
+    mut out := "".to_string();
+    for p in parts {
+        if out.len() > 0 { out.append(sep); }
+        out.append(p);
+    }
+    out
+}
+
+fn left_percent(used: i64) -> i64 {
+    100 - used.clamp(0, 100)
+}
+
+fn banked_label(n: i64) -> string {
+    if n == 1 { return "1 banked reset"; }
+    f"{n} banked resets"
+}
+
+fn usage_summary_of(u: &json::Value) -> string {
+    mut parts := string[];
+    match u.get("windows") {
+        Some(ws) => {
+            match ws.as_array() {
+                Some(items) => {
+                    for w in items {
+                        label := text_at(w, "label");
+                        if label.len() > 0 {
+                            left := left_percent(int_at(w, "used_percent"));
+                            parts.push(f"{label} {left}%");
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    if parts.len() > 0 {
+        mut out := join(&parts, " · ");
+        banked := int_at(u, "banked_count");
+        if banked > 0 {
+            out.append(" · ");
+            out.append(&banked_label(banked));
+        }
+        return out;
+    }
+    detail := text_at(u, "detail");
+    if detail.len() > 0 { return detail; }
+    plan := text_at(u, "plan");
+    if plan.len() > 0 { return f"{plan} plan"; }
+    if text_at(u, "stale_error").len() > 0 { return "Usage unavailable".to_string(); }
+    "No quota reported".to_string()
+}
+
+fn parse_account(a: &json::Value) -> Account {
+    mut kind := text_at(a, "kind");
+    if kind == "api-key" { kind = "api_key".to_string(); }
+    mut summary := "".to_string();
+    mut detail := "".to_string();
+    mut stale := false;
+    mut has_quota := false;
+    match a.get("usage") {
+        Some(u) => {
+            if u.as_object().is_some() {
+                summary = usage_summary_of(u);
+                detail = text_at(u, "detail");
+                stale_err := text_at(u, "stale_error");
+                match u.get("windows") {
+                    Some(ws) => {
+                        match ws.as_array() {
+                            Some(items) => { has_quota = items.len() > 0; },
+                            None => {}
+                        }
+                    },
+                    None => {}
+                }
+                if stale_err.len() > 0 {
+                    stale = true;
+                    if detail.len() > 0 {
+                        detail.append(" · ");
+                    }
+                    detail.append(&stale_err);
+                }
+            }
+        },
+        None => {}
+    }
+    status := text_at(a, "status");
+    if status.len() > 0 && status != "ready" && status != "ok" {
+        if detail.len() > 0 { detail.append(" · "); }
+        detail.append(&status);
+    }
+    if summary.len() == 0 && (kind == "api_key" || kind == "api-key") {
+        summary = "API key · pay per use".to_string();
+    }
+    if summary.len() == 0 {
+        plan := text_at(a, "plan");
+        if plan.len() > 0 { summary = f"{plan} plan"; }
+    }
+    Account {
+        kind,
+        name: text_at(a, "name"),
+        active: bool_at(a, "active"),
+        env: bool_at(a, "env"),
+        status,
+        summary,
+        detail,
+        stale,
+        has_quota
+    }
+}
+
+fn parse_lane(l: &json::Value) -> Lane {
+    id := text_at(l, "lane");
+    mut accounts := Account[];
+    match l.get("accounts") {
+        Some(x) => {
+            match x.as_array() {
+                Some(items) => {
+                    for a in items { accounts.push(parse_account(a)); }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    mut usage_summary := "".to_string();
+    mut usage_detail := "".to_string();
+    mut usage_stale := false;
+    match l.get("usage") {
+        Some(u) => {
+            if u.as_object().is_some() {
+                usage_summary = usage_summary_of(u);
+                usage_detail = text_at(u, "detail");
+                err := text_at(l, "stale_error");
+                if err.len() > 0 {
+                    usage_stale = true;
+                    if usage_detail.len() > 0 { usage_detail.append(" · "); }
+                    usage_detail.append(&err);
+                }
+            }
+        },
+        None => {}
+    }
+    Lane {
+        label: if text_at(l, "label").len() > 0 { text_at(l, "label") } else { id.to_string() },
+        id,
+        billing: text_at(l, "billing"),
+        strategy: text_at(l, "strategy"),
+        accounts,
+        usage_summary,
+        usage_detail,
+        usage_stale
+    }
+}
+
+fn provider_lane(provider: &str) -> string {
+    p := provider.trim().to_lower();
+    if p == "claude" || p == "anthropic" { return "claude".to_string(); }
+    if p == "openai" || p == "codex" || p == "gpt" { return "openai".to_string(); }
+    if p == "gemini" || p == "google" || p == "antigravity" || p == "agy" || p == "acp" { return "google".to_string(); }
+    if p == "opencode" || p == "opencode-go" || p == "go" { return "opencode".to_string(); }
+    if p == "glm" || p == "zai" { return "glm".to_string(); }
+    if p == "kimi" { return "kimi".to_string(); }
+    if p == "qwen" { return "qwen".to_string(); }
+    if p == "openrouter" { return "openrouter".to_string(); }
+    if p == "vercel" { return "vercel".to_string(); }
+    if p == "grok" { return "grok".to_string(); }
+    if p == "muse" { return "muse".to_string(); }
+    if p == "mistral" || p == "vibe" || p == "mistral-vibe" || p == "mistral_vibe" { return "mistral-vibe".to_string(); }
+    "".to_string()
+}
+
+fn strategy_label(s: &str) -> string {
+    if s == "manual" { return "Manual".to_string(); }
+    if s == "headroom" { return "Most headroom".to_string(); }
+    if s == "drain" { return "Soonest reset".to_string(); }
+    s.to_string()
+}
+
+fn billing_label(s: &str) -> string {
+    if s == "api_key" || s == "api-key" { return "API key".to_string(); }
+    if s == "none" { return "Not active".to_string(); }
+    if s == "subscription" { return "Subscription".to_string(); }
+    s.to_string()
+}
+
+fn state_label(a: &Account) -> string {
+    api := a.kind == "api_key" || a.kind == "api-key";
+    if a.active && a.env { return "Env active".to_string(); }
+    if a.active { return "Active".to_string(); }
+    if a.env { return if api { "Env API key".to_string() } else { "Env login".to_string() }; }
+    if a.stale { return if a.has_quota { "Stale".to_string() } else { "Error".to_string() }; }
+    if a.status.len() > 0 && a.status != "ready" && a.status != "ok" { return a.status.to_string(); }
+    if api { return "Saved API key".to_string(); }
+    "Saved sub".to_string()
+}
+
+pub fn new() -> Accounts {
+    Accounts { lanes: Lane[], .. }
+}
+
+fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w: width, h: height }
+}
+
+impl Accounts {
+    pub fn open(&mut self, provider: &str) {
+        self.open = true;
+        self.notice = "".to_string();
+        self.error = "".to_string();
+        self.reading = true;
+        self.pending_switch = "".to_string();
+        self.lane_id = provider_lane(provider);
+        self.lane = 0;
+        self.cursor = 0;
+        self.selected = "".to_string();
+        self.focus();
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.pending_switch = "".to_string();
+        self.notice = "".to_string();
+        self.error = "".to_string();
+    }
+
+    fn count(&self) -> u64 {
+        if self.lane < self.lanes.len() { return self.lanes[self.lane].accounts.len(); }
+        0
+    }
+
+    fn focus(&mut self) {
+        if !self.loaded || self.lanes.len() == 0 { return; }
+        if self.lane_id.len() > 0 {
+            for i in self.lanes.len() {
+                if self.lanes[i].id == self.lane_id { self.lane = i; break; }
+            }
+        }
+        if self.lane >= self.lanes.len() { self.lane = self.lanes.len() - 1; }
+        if self.lane_id.len() == 0 || self.lanes[self.lane].id != self.lane_id {
+            self.lane_id = self.lanes[self.lane].id.to_string();
+        }
+        n := self.lanes[self.lane].accounts.len();
+        if n == 0 {
+            self.cursor = 0;
+            self.selected = "".to_string();
+            return;
+        }
+        mut at: u64? = None;
+        if self.selected.len() > 0 {
+            for i in n {
+                if self.lanes[self.lane].accounts[i].name == self.selected { at = Some(i); break; }
+            }
+        }
+        if at.is_none() {
+            for i in n {
+                if self.lanes[self.lane].accounts[i].active { at = Some(i); break; }
+            }
+        }
+        self.cursor = at ?? 0;
+        self.selected = self.lanes[self.lane].accounts[self.cursor].name.to_string();
+    }
+
+    pub fn apply(&mut self, document: &json::Value) {
+        mut lanes := Lane[];
+        match document.get("lanes") {
+            Some(x) => {
+                match x.as_array() {
+                    Some(items) => {
+                        for l in items { lanes.push(parse_lane(l)); }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        self.lanes = lanes;
+        self.loaded = true;
+        self.usage_pending = bool_at(document, "usage_pending");
+        self.reading = self.usage_pending;
+        self.error = "".to_string();
+        match document.get("error") {
+            Some(v) => {
+                match v.as_str() {
+                    Some(t) => { if t.len() > 0 { self.error = t.to_string(); } },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        self.focus();
+    }
+
+    pub fn fail(&mut self, message: &str) {
+        self.error = message.to_string();
+        self.notice = "".to_string();
+        self.pending_switch = "".to_string();
+        self.reading = false;
+    }
+
+    pub fn switched(&mut self, account: &str) {
+        self.pending_switch = "".to_string();
+        self.selected = account.to_string();
+        self.error = "".to_string();
+        self.notice = f"Selected {account} for new turns.";
+    }
+
+    fn shift_lane(&mut self, step: i64) {
+        if self.lanes.len() < 2 { return; }
+        mut next := self.lane.i64() + step;
+        if next < 0 { next = 0; }
+        if next >= self.lanes.len().i64() { next = self.lanes.len().i64() - 1; }
+        if next.u64() == self.lane { return; }
+        self.lane = next.u64();
+        self.lane_id = self.lanes[self.lane].id.to_string();
+        self.cursor = 0;
+        self.selected = "".to_string();
+        self.notice = "".to_string();
+        self.error = "".to_string();
+        self.focus();
+    }
+
+    fn activate(&mut self) -> Request {
+        if self.lane >= self.lanes.len() { return .None; }
+        lane := &self.lanes[self.lane];
+        if self.cursor >= lane.accounts.len() { return .None; }
+        a := &lane.accounts[self.cursor];
+        if a.active {
+            self.error = "".to_string();
+            if a.env {
+                self.notice = f"{a.name} is active from the host environment. Unset it to use a saved login.";
+            } else {
+                self.notice = f"{a.name} is already active for new turns.";
+            }
+            return .None;
+        }
+        if !a.env {
+            for x in &lane.accounts {
+                if x.env && x.kind == a.kind {
+                    self.error = "".to_string();
+                    label := if a.kind == "api_key" || a.kind == "api-key" { "API keys".to_string() } else { "subscription keys".to_string() };
+                    self.notice = f"{x.name} overrides saved {label}. Unset it to switch.";
+                    return .None;
+                }
+            }
+        }
+        self.error = "".to_string();
+        self.notice = f"Switching to {a.name}…";
+        self.pending_switch = a.name.to_string();
+        .Switch(SwitchLogin { lane: lane.id.to_string(), kind: a.kind.to_string(), account: a.name.to_string() })
+    }
+
+    pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
+        if (mods & 0xfc3) != 0 { return .None; }
+        if code == 41 {
+            if repeat == 0 { return .Close; }
+            return .None;
+        }
+        if code == 21 {
+            if repeat != 0 { return .None; }
+            if self.lanes.len() == 0 { return .None; }
+            self.reading = true;
+            self.error = "".to_string();
+            self.notice = "Refreshing usage…".to_string();
+            return .Refresh;
+        }
+        if self.lanes.len() == 0 || self.count() == 0 { return .None; }
+        if code == 80 { self.shift_lane(-1); return .None; }
+        if code == 79 { self.shift_lane(1); return .None; }
+        n := self.count();
+        if code == 82 && self.cursor > 0 { self.cursor -= 1; }
+        if code == 81 && self.cursor + 1 < n { self.cursor += 1; }
+        if code == 74 { self.cursor = 0; }
+        if code == 77 { self.cursor = n - 1; }
+        if (code == 82 || code == 81 || code == 74 || code == 77) {
+            self.selected = self.lanes[self.lane].accounts[self.cursor].name.to_string();
+            self.notice = "".to_string();
+            self.error = "".to_string();
+            return .None;
+        }
+        if code == 40 {
+            if repeat != 0 { return .None; }
+            return self.activate();
+        }
+        .None
+    }
+
+    fn close_rect(width: i64) -> ui_geometry::Rect {
+        rect(width - 112, 8, 98, 32)
+    }
+
+    fn list_bounds(width: i64, height: i64) -> ui_geometry::Rect {
+        rect(16, 142, width - 32, (height - 142 - 86).max(52))
+    }
+
+    fn view(&self, width: i64, height: i64) -> ui_rows::View {
+        ui_rows::reveal(Self::list_bounds(width, height), ROW, self.count(), self.first, self.cursor)
+    }
+
+    pub fn pointer(&self, x: i64, y: i64, width: i64, height: i64) -> ui_window::Pointer {
+        if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
+        if self.lanes.len() > 1 && y >= 54 && y < 90 && ((x >= 20 && x < 60) || (x >= width - 60 && x < width - 20)) { return .Hand; }
+        if ui_rows::hit(self.view(width, height), x, y).is_some() { return .Hand; }
+        .Default
+    }
+
+    pub fn click(&mut self, x: i64, y: i64, width: i64, height: i64) -> Request {
+        if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
+        if y >= 54 && y < 90 {
+            if x >= 20 && x < 60 { self.shift_lane(-1); return .None; }
+            if x >= width - 60 && x < width - 20 { self.shift_lane(1); return .None; }
+        }
+        v := self.view(width, height);
+        if let Some(i) = ui_rows::hit(v, x, y) {
+            if i == self.cursor { return self.activate(); }
+            self.cursor = i;
+            self.selected = self.lanes[self.lane].accounts[i].name.to_string();
+            self.notice = "".to_string();
+            self.error = "".to_string();
+        }
+        .None
+    }
+
+    fn summary(&self, reading: bool) -> string {
+        if !self.loaded { return "Contacting borgd…".to_string(); }
+        if self.lanes.len() == 0 { return "No providers reported".to_string(); }
+        if self.lane >= self.lanes.len() { return "".to_string(); }
+        lane := &self.lanes[self.lane];
+        n := lane.accounts.len();
+        mut parts := string[];
+        parts.push(if n == 1 { "1 login".to_string() } else { f"{n} logins" });
+        if lane.billing.len() > 0 { parts.push(f"{billing_label(&lane.billing)} billing"); }
+        if lane.strategy.len() > 0 { parts.push(f"{strategy_label(&lane.strategy)} switching"); }
+        if reading { parts.push("Checking usage…".to_string()); }
+        join(&parts, " · ")
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window) {
+        width := w.width;
+        height := w.height;
+        w.fill(rect(0, 0, width + 1, height + 1), BG);
+        w.label(24, 36, width - 148, "Accounts & usage", TEXT, 20.0, 600.0);
+        if w.accessible {
+            w.describe(.Heading, "Accounts & usage", "Choose the login new turns spend in this provider", false, 12, 8, width - 148, 42);
+        }
+        close := Self::close_rect(width);
+        w.label(close.x + 12, 34, close.w - 12, "✕ Close", MUTED, 13.0, 500.0);
+        if w.accessible { w.describe(.Button, "Close accounts", "", false, close.x, close.y, close.w, close.h); }
+        w.divider(49, EDGE);
+
+        prev_active := self.lanes.len() > 1 && self.lane > 0;
+        next_active := self.lanes.len() > 1 && self.lane + 1 < self.lanes.len();
+        prev := rect(24, 54, 34, 36);
+        next := rect(width - 58, 54, 34, 36);
+        if w.accessible {
+            w.describe(.Button, "Previous provider", "", false, prev.x, prev.y, prev.w, prev.h);
+            w.describe(.Button, "Next provider", "", false, next.x, next.y, next.w, next.h);
+        }
+        w.label(prev.x + 8, 79, 24, "‹", if prev_active { ACCENT } else { EDGE }, 20.0, 500.0);
+        w.label(next.x + 8, 79, 24, "›", if next_active { ACCENT } else { EDGE }, 20.0, 500.0);
+
+        mut title := "Accounts".to_string();
+        if self.lane < self.lanes.len() { title = self.lanes[self.lane].label.to_string(); }
+        span := w.label_width(&title, 17.0, 550.0) ?? 0;
+        mid := width - 136;
+        x := 68 + ((mid - span).max(0) / 2);
+        w.label(x, 79, mid, &title, TEXT, 17.0, 550.0);
+        if w.accessible { w.describe(.Status, "Provider", &title, true, 58, 48, mid, 40); }
+
+        info := self.summary(self.reading);
+        w.label(24, 118, width - 48, &info, MUTED, 13.5, 400.0);
+        if w.accessible { w.describe(.Status, "Account summary", &info, false, 24, 94, width - 48, 28); }
+        w.divider(132, EDGE);
+
+        mut current_detail := "".to_string();
+        mut current_summary := "".to_string();
+        mut current_name := "".to_string();
+        if self.lane < self.lanes.len() && self.cursor < self.lanes[self.lane].accounts.len() {
+            a := &self.lanes[self.lane].accounts[self.cursor];
+            current_detail = a.detail.to_string();
+            current_summary = a.summary.to_string();
+            current_name = a.name.to_string();
+            if (current_detail.len() != 0) && (current_detail == current_summary) { current_detail = "".to_string(); }
+        }
+        view := self.view(width, height);
+        self.first = view.first;
+        n := self.count();
+        if n == 0 {
+            lane_id := if self.lane < self.lanes.len() { self.lanes[self.lane].id.to_string() } else { "".to_string() };
+            mut empty := "No switchable logins for this provider.".to_string();
+            if lane_id == "google" { empty = "Gemini signs in through the official agy CLI; no named logins to switch.".to_string(); }
+            else if lane_id == "grok" { empty = "Grok uses the vendor login; no named logins to switch.".to_string(); }
+            else if lane_id == "muse" { empty = "Muse uses the vendor login; no named logins to switch.".to_string(); }
+            else if self.loaded { empty = "No saved logins for this provider. Add one in the terminal with /login.".to_string(); }
+            w.label(28, 176, width - 56, &empty, MUTED, 14.0, 400.0);
+            if self.lane < self.lanes.len() {
+                u := &self.lanes[self.lane];
+                if u.usage_summary.len() > 0 {
+                    w.label(28, 204, width - 56, "Provider usage", MUTED, 12.5, 500.0);
+                    w.label(28, 228, width - 56, &u.usage_summary, TEXT, 15.0, 450.0);
+                    if u.usage_detail.len() > 0 { w.label(28, 252, width - 56, &u.usage_detail, MUTED, 13.0, 400.0); }
+                }
+            }
+        }
+        for i in view.first..view.end {
+            let Some(r) = ui_rows::row(view, i) else { continue; };
+            a := &self.lanes[self.lane].accounts[i];
+            selected := i == self.cursor;
+            if selected {
+                w.fill(r, 0x202b34);
+                w.fill(rect(r.x, r.y + 10, 2, ROW - 20), ACCENT);
+            }
+            w.label(r.x + 12, r.y + 25, 20, if a.active { "●" } else { "○" }, if a.active { ACCENT } else { MUTED }, 15.0, 500.0);
+            tag := state_label(a);
+            tag_w := (w.label_width(&tag, 12.5, 500.0) ?? 48).min(124).max(44);
+            name_color := if a.active || selected { TEXT } else { SOFT };
+            w.label(r.x + 32, r.y + 24, (r.w - 44 - tag_w - 8).max(24), &a.name, name_color, 15.0, if a.active { 550.0 } else { 450.0 });
+            tag_color := if a.env { if a.active { WARN } else { MUTED } }
+                else if a.active { ACCENT } else if a.stale || (a.status.len() > 0 && a.status != "ready" && a.status != "ok") { WARN }
+                else { MUTED };
+            w.label(r.x + r.w - tag_w - 12, r.y + 24, tag_w, &tag, tag_color, 12.5, 500.0);
+            mut summary := a.summary.to_string();
+            if summary.len() == 0 {
+                if a.kind == "api_key" || a.kind == "api-key" { summary = "API key · pay per use".to_string(); }
+                else if self.reading { summary = "Checking usage…".to_string(); }
+                else if self.loaded { summary = "No usage reported yet".to_string(); }
+                else { summary = "Loading account…".to_string(); }
+            }
+            w.label(r.x + 32, r.y + 47, r.w - 44, &summary, MUTED, 13.5, 400.0);
+            if w.accessible {
+                mut desc := f"{a.name}, {tag}, {summary}";
+                if a.detail.len() > 0 { desc.append(" · "); desc.append(&a.detail); }
+                w.describe(.Option, &desc, "", selected, r.x, r.y, r.w, r.h);
+            }
+        }
+
+        w.divider(height - 44, EDGE);
+        if self.error.len() > 0 {
+            w.label(24, height - 64, width - 48, &self.error, WARN, 13.5, 500.0);
+            if w.accessible { w.describe(.Status, "Accounts error", &self.error, true, 24, height - 86, width - 48, 26); }
+        } else if self.notice.len() > 0 {
+            w.label(24, height - 64, width - 48, &self.notice, ACCENT, 13.5, 500.0);
+            if w.accessible { w.describe(.Status, "Accounts notice", &self.notice, true, 24, height - 86, width - 48, 26); }
+        } else if current_detail.len() > 0 {
+            detail := f"{current_name} · {current_detail}";
+            w.label(24, height - 64, width - 48, &detail, MUTED, 13.5, 400.0);
+            if w.accessible { w.describe(.Status, "Selected login detail", &detail, false, 24, height - 86, width - 48, 26); }
+        }
+        hint := if width >= 620 { "↑ ↓  Select    ← →  Provider    Enter  Switch login    R  Refresh usage    Esc  Close" }
+            else if width >= 440 { "↑↓ Select   ←→ Provider   Enter Switch   R Refresh   Esc Close" }
+            else { "↑↓   ←→   Enter   R   Esc" };
+        w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
+        if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+    }
+}
