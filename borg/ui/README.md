@@ -8,7 +8,7 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=3f1d0815ca57c5c96e8a262b2c8476c21ed3db0c \
+git clone --revision=f9129f4c9e70c5f4b4795767247827efc82b59af \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
 borg/tools/build.sh build --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
@@ -98,7 +98,7 @@ blobs up to 4 MiB. The client requests one blob at a time and retains up to
 12 fitted textures per window. Larger or missing images show the caption.
 
 On Linux x86-64 with GLib 2.74+, set `BORG_UI_ACCESSKIT` to the absolute
-path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/3f1d081/access).
+path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/f9129f4/access).
 This loads native code. With desktop accessibility enabled it exposes session
 names and paths, visible conversation and review lines, controls, draft values
 and keyboard focus to local assistive technology via AT-SPI. The bridge is
@@ -111,6 +111,13 @@ as a last resort when the usual UI or monospace font paths are absent. Use
 only with trusted local font configuration. An explicit `BORG_UI_FONT`
 still takes precedence. For missing clusters the UI also looks for Noto Sans CJK
 Regular in `/usr/share/fonts/{noto-cjk,opentype/noto}`. Set `BORG_UI_FALLBACK`
-to choose another trusted outline font (face zero). Wrapping currently handles
-left-to-right text. Unsupported glyphs retain the missing-glyph box. The v2 client uses an in-memory
-cache. Switching unsubscribes the old session and focuses the new one.
+to choose another trusted outline font (face zero). Unsupported glyphs retain
+the missing-glyph box.
+
+On Linux with `libfribidi.so.0` and DejaVu Sans, chat paragraphs up to 1024
+UTF-8 bytes can mix Arabic or Hebrew with Latin text and numbers. Drag using
+the visual characters; copy uses the original logical byte ranges. The reader
+keeps its left margin. Mixed-direction lines use DejaVu Sans ahead of CJK as
+the single alternate. Oversize or unsupported paragraphs, code, reviews and
+editing retain the left-to-right path. The v2 client uses an in-memory cache.
+Switching unsubscribes the old session and focuses the new one.

@@ -1,5 +1,6 @@
 module ui_reading;
 use ui_type;
+use ui_bidi;
 use ui_motion;
 use ui_edit;
 use ui_geometry;
@@ -12,6 +13,8 @@ use ui_sessions;
 struct Row {
     block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
     picture: bool = false,
+    visual: ui_type::VisualLine? = None,
+    key: string = "".text(),
     tint: u32 = 0,
     line: ui_type::Line = ui_type::Line { start: 0, end: 0, advance: 0.0, clusters: [] }
 }
@@ -50,6 +53,76 @@ pub fn new() -> Reader {
     Reader { spring: ui_motion::rest(), rows: [], fixed: Point { .. }, head: Point { .. }, .. }
 }
 
+// Keep code on the literal review path. For ordinary messages resolve at
+// paragraph scope, even when wrapping puts the first strong character offscreen.
+fn directional(text: &[u8]) -> bool {
+    for (_, c) in text.char_indices() {
+        u := c.u32();
+        if (u >= 0x590 && u <= 0x8ff) || (u >= 0xfb1d && u <= 0xfdff) || (u >= 0xfe70 && u <= 0xfeff) ||
+            (u >= 0x10800 && u <= 0x10fff) || (u >= 0x1e800 && u <= 0x1eeff) || u == 0x200f ||
+            (u >= 0x202a && u <= 0x202e) || (u >= 0x2066 && u <= 0x2069) { return true; }
+    }
+    false
+}
+
+fn mixed(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
+    if text.len() > 1024 { return false; }
+    mut breaks := u64[];
+    for _ in 4 {
+        p := ui_bidi::resolve(text, &breaks) ?? return false;
+        mut ready := Row[];
+        mut next := u64[];
+        mut start: u64 = 0;
+        for i in p.lines.len() {
+            end := if i < breaks.len() { breaks[i] } else { text.len() };
+            mut l := w.visual(text, style, &p.lines[i]) ?? return false;
+            if l.advance > width && l.clusters.len() > 1 {
+                // Estimate soft breaks in logical order, not visual order. Re-run
+                // L1/L2 and shape the final lines: edge joining can change widths.
+                mut spans := u64[0; text.len()];
+                for j in l.clusters.len() { spans[l.clusters[j].start] = j + 1; }
+                mut used := 0.0;
+                mut word := start;
+                mut line := start;
+                mut at := start;
+                while at < end {
+                    if spans[at] == 0 { return false; }
+                    c := l.clusters[spans[at] - 1];
+                    if used + c.advance > width && at > line {
+                        line = if word > line { word } else { at };
+                        next.push(line);
+                        used = 0.0;
+                        at = line;
+                        continue;
+                    }
+                    used += c.advance;
+                    at = c.end;
+                    if text[at - 1] == 32 { word = at; }
+                }
+            } else {
+                for j in l.clusters.len() {
+                    l.clusters[j].start -= start;
+                    l.clusters[j].end -= start;
+                }
+                // Include paragraph context in the texture key: identical bytes
+                // on a wrapped line may have different resolved directions.
+                key := f"{start}:{end}:{text.text()}";
+                ready.push(Row { code: false, block: msg.block_id, start: first + start + 1,
+                    text: text[start..end].text(), heading: false, user: msg.user, key,
+                    line: ui_type::Line { start: 0, end: end-start, advance: l.advance, clusters: [] }, visual: Some(l), .. });
+            }
+            if end < text.len() { next.push(end); }
+            start = end;
+        }
+        if ready.len() == p.lines.len() {
+            for r in ready { rows.push(r); }
+            return true;
+        }
+        breaks = next;
+    }
+    false
+}
+
 fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64) {
     if msg.detail.len() > 0 {
         if part == 0 {
@@ -79,6 +152,27 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     first := if part == 0 { 0 } else { msg.cuts[part - 1] };
     end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
     if first == end { return; }
+    if !code && directional(b[first..end]) {
+        mut at := first;
+        while at <= end {
+            if at == end && end < b.len() { break; }
+            mut stop := at;
+            while stop < end && b[stop] != 10 && b[stop] != 13 { stop += 1; }
+            if !directional(b[at..stop]) || !mixed(rows, w, msg, at, b[at..stop], style, width.f64()*w.scale) {
+                plain(rows, w, msg, at, stop, style, width, false);
+            }
+            if stop == end { break; }
+            at = stop + 1;
+            if b[stop] == 13 && at < end && b[at] == 10 { at += 1; }
+        }
+        return;
+    }
+    plain(rows, w, msg, first, end, style, width, code);
+}
+
+fn plain(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, end: u64,
+         style: ui_type::Style, width: i64, code: bool) {
+    b := msg.text.bytes();
     lines := w.layout(code, b[first..end], style, width.f64() * w.scale);
     if lines.len() == 0 {
         rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
@@ -86,7 +180,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     for shaped in lines {
         mut l := shaped;
         start := first + l.start;
-        if start == end && end < b.len() { continue; }
+        if start == end && first != end && end < b.len() { continue; }
         // The reader anchors in the block, ui_edit addresses one visual row.
         for i in l.clusters.len() {
             l.clusters[i].start -= l.start;
@@ -263,10 +357,25 @@ impl Reader {
         if self.rows.len() == 0 { return false; }
         row := &self.rows[((y - 64 + self.shift).max(0) / 24).u64().min(self.shown() - 1)];
         if row.heading || row.picture || row.text.len() != row.line.end { return false; }
-        mut hit := ui_edit::multiline();
-        if row.text.len() != 0 && !hit.insert(row.text.bytes()) { return false; }
-        hit.click(&row.line, (x - left).f64() * self.scale, false);
-        p := Point { block: row.block, byte: row.start - 1 + hit.caret() };
+        dx := (x - left).f64() * self.scale;
+        mut caret: u64 = 0;
+        if let Some(v) = &row.visual {
+            for c in &v.clusters {
+                if c.advance <= 0.0 { continue; }
+                if dx < c.x + c.advance * 0.5 {
+                    caret = if c.rtl { c.end } else { c.start };
+                    break;
+                }
+                caret = if c.rtl { c.start } else { c.end };
+                if dx < c.x + c.advance { break; }
+            }
+        } else {
+            mut hit := ui_edit::multiline();
+            if row.text.len() != 0 && !hit.insert(row.text.bytes()) { return false; }
+            hit.click(&row.line, dx, false);
+            caret = hit.caret();
+        }
+        p := Point { block: row.block, byte: row.start - 1 + caret };
         if start { self.fixed = p; self.dragging = true; }
         moved := p.block != self.head.block || p.byte != self.head.byte;
         self.head = p;
@@ -328,9 +437,18 @@ impl Reader {
                     first := row.start - 1;
                     lo := if a.block == row.block { a.byte.max(first) - first } else { 0 };
                     hi := if b.block == row.block { b.byte.max(first) - first } else { row.line.end };
-                    x := edge(&row.line, lo, w.scale);
-                    end := edge(&row.line, hi, w.scale).min(width);
-                    if end > x { w.fill(ui_geometry::Rect { x: left + x, y: y - 16, w: end - x, h: 22 }, 0x34516a); }
+                    if let Some(v) = &row.visual {
+                        for c in &v.clusters {
+                            if c.start >= hi || c.end <= lo { continue; }
+                            x := (c.x / w.scale).round().i64();
+                            end := ((c.x + c.advance) / w.scale).round().i64().min(width);
+                            if end > x { w.fill(ui_geometry::Rect { x: left+x, y: y-16, w: end-x, h: 22 }, 0x34516a); }
+                        }
+                    } else {
+                        x := edge(&row.line, lo, w.scale);
+                        end := edge(&row.line, hi, w.scale).min(width);
+                        if end > x { w.fill(ui_geometry::Rect { x: left + x, y: y - 16, w: end - x, h: 22 }, 0x34516a); }
+                    }
                 }
             }
             if row.heading {
@@ -339,6 +457,8 @@ impl Reader {
                     w.fill(ui_geometry::Rect { x: left - 8, y: y - 16, w: 3, h: 22 }, 0x76dfc2);
                 }
                 w.label(left, y, width, &row.text, if row.tint != 0 { row.tint } else if row.user { 0x97a5b5 } else { 0x76dfc2 }, 13.0, 600.0);
+            } else if let Some(v) = &row.visual {
+                w.mixed(left, y, width, &row.key, &v.image);
             } else if row.code {
                 w.code(left, y, width, &row.text, if row.tint == 0 { 0xd9dfeb } else { row.tint });
             } else {

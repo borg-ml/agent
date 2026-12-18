@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Read and select short mixed Arabic, Hebrew and Latin paragraphs in Linux `borg ui` with FriBidi and DejaVu Sans. Copy keeps the original text order across soft wraps.
+
 - Drop one local PNG or JPEG onto a Linux `borg ui` chat draft. Use Ctrl+Enter or Send to attach it to the next prompt, or Ctrl+Delete to remove it.
 
 - Set `BORG_UI_DRAFTS=1` for local desktop chat text recovery after closing a window. Resume the same session in the terminal and use `/recover` to review a copy without sending it.

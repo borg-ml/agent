@@ -28,9 +28,12 @@ impl Message {
         if self.image_rows != 0 { return; }
         b := self.text.bytes();
         mut start := if self.cuts.len() == 0 { 0 } else { self.cuts[self.cuts.len() - 1] };
-        while b.len() - start > 4096 {
-            mut end := start + 1024;
-            while end < start + 4096 && b[end - 1] != 10 { end += 1; }
+        // Keep short paragraphs near the viewport. A long unbroken line
+        // still gets the entire shaper budget before a forced split.
+        while b.len() - start > 256 {
+            mut end := start + 256;
+            while end < (start + 4096).min(b.len()) && b[end - 1] != 10 { end += 1; }
+            if end == b.len() { break; }
             if b[end - 1] == 13 && b[end] == 10 { end -= 1; }
             while (b[end] & 192) == 128 { end -= 1; }
             self.cuts.push(end);

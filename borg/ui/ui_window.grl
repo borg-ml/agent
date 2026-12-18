@@ -2,6 +2,7 @@ module ui_window;
 use ffi_media;
 use ui_geometry;
 use ui_type;
+use ui_bidi;
 use ui_fonts;
 use host;
 use ui_preferences;
@@ -100,7 +101,7 @@ impl Image {
 }
 
 struct Label {
-    text: string, code: bool, px: f64, weight: f64, optical_pt: f64, texture: u64,
+    text: string, visual: bool, code: bool, px: f64, weight: f64, optical_pt: f64, texture: u64,
     w: i64, h: i64, left: i64, top: i64
 }
 
@@ -110,7 +111,7 @@ pub struct Window {
     access: ui_access::Bridge?,
     pub accessible: bool = false,
     pub width: i64 = 960, pub height: i64 = 640, pub scale: f64 = 1.0,
-    font: u8[], mono: u8[], fallback: u8[], labels: Label[], next: u64 = 0
+    font: u8[], mono: u8[], fallback: u8[], rtl: u8[], labels: Label[], next: u64 = 0
 }
 
 fn face() -> u8[] {
@@ -127,6 +128,14 @@ fn alternate() -> u8[] {
     path := host::env("BORG_UI_FALLBACK");
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in ["/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"] {
+        data := ui_fonts::read(p.bytes());
+        if data.len() > 0 { return data; }
+    }
+    []
+}
+
+fn rtl_face() -> u8[] {
+    for p in ["/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"] {
         data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
@@ -160,13 +169,18 @@ impl Window {
             }
             SDL_SetWindowMinimumSize(w, 360, 320);
             access := ui_access::open(&host::env("BORG_UI_ACCESSKIT").text());
-            Some(Window { handle: w, renderer: r, access, prefs: ui_preferences::read(), mono: monospace(&font), font, fallback: alternate(), labels: [], .. })
+            Some(Window { handle: w, renderer: r, access, prefs: ui_preferences::read(), mono: monospace(&font), font, fallback: alternate(), rtl: rtl_face(), labels: [], .. })
         }
     }
 
     pub fn layout(&self, code: bool, text: &[u8], style: ui_type::Style, width: f64) -> ui_type::Line[] {
         face := if code { &self.mono } else { &self.font };
         ui_type::layout_with_fallback(face, &self.fallback, text, style, width)
+    }
+
+    pub fn visual(&self, text: &[u8], style: ui_type::Style, runs: &[ui_bidi::Run]) -> ui_type::VisualLine? {
+        alt := if self.rtl.len() != 0 { &self.rtl } else { &self.fallback };
+        ui_type::visual_line(&self.font, alt, text, style, runs)
     }
 
     pub fn typing(&self, on: bool) {
@@ -232,13 +246,15 @@ impl Window {
 
     // Cap resident rows even if a session streams indefinitely. Tint at draw
     // time so focus and hover changes do not cause reshaping.
-    fn cached(&mut self, text: &str, style: ui_type::Style, code: bool) -> u64? {
+    fn lookup(&self, text: &str, style: ui_type::Style, code: bool, visual: bool) -> u64? {
         for i in self.labels.len() {
             l := &self.labels[i];
-            if l.code == code && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text { return Some(i); }
+            if l.visual == visual && l.code == code && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text { return Some(i); }
         }
-        face := if code { &self.mono } else { &self.font };
-        run := ui_type::raster_with_fallback(face, &self.fallback, text.bytes(), style) ?? return None;
+        None
+    }
+
+    fn upload(&mut self, text: &str, style: ui_type::Style, code: bool, visual: bool, run: &ui_type::Run) -> u64? {
         if run.rgba.len() > 1048576 { return None; }
         unsafe {
             tex := SDL_CreateTexture(self.renderer, 0x16762004, 0, run.w.i32(), run.h.i32());
@@ -247,7 +263,7 @@ impl Window {
                 SDL_DestroyTexture(tex);
                 return None;
             }
-            label := Label { code, text: text.text(), px: style.px, weight: style.weight, optical_pt: style.optical_pt, texture: tex,
+            label := Label { code, visual, text: text.text(), px: style.px, weight: style.weight, optical_pt: style.optical_pt, texture: tex,
                 w: run.w, h: run.h, left: run.left, top: run.top };
             if self.labels.len() < 128 {
                 self.labels.push(label);
@@ -276,7 +292,22 @@ impl Window {
         // Only display headings opt in. Body and code must match their laid-out runs.
         optical_pt := if size >= 20.0 && !code { size * 0.75 } else { 0.0 };
         style := ui_type::Style { px: s * size, weight, tabular: false, optical_pt };
-        i := self.cached(text, style, code) ?? return false;
+        if let Some(i) = self.lookup(text, style, code, false) { return self.blit(i, x, baseline, width, rgb); }
+        face := if code { &self.mono } else { &self.font };
+        run := ui_type::raster_with_fallback(face, &self.fallback, text.bytes(), style) ?? return false;
+        i := self.upload(text, style, code, false, &run) ?? return false;
+        self.blit(i, x, baseline, width, rgb)
+    }
+
+    pub fn mixed(&mut self, x: i64, baseline: i64, width: i64, key: &str, run: &ui_type::Run) -> bool {
+        if run.w == 0 { return true; }
+        style := ui_type::Style { px: 15.0 * self.scale, weight: 400.0, tabular: false };
+        i := self.lookup(key, style, false, true) ?? (self.upload(key, style, false, true, run) ?? return false);
+        self.blit(i, x, baseline, width, 0xe4e9ef)
+    }
+
+    fn blit(&self, i: u64, x: i64, baseline: i64, width: i64, rgb: u32) -> bool {
+        s := self.scale;
         l := &self.labels[i];
         left := (x.f64() * s).round() + l.left.f64();
         top := (baseline.f64() * s).round() - l.top.f64();
