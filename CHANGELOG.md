@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.27.5)
 
+- Desktop chat separates code actions from output, with distinct surfaces and status colors for tools and cells.
+
 - Desktop drafts and cells now paint queued typing in batches instead of waiting for a display frame for every key and text event.
 
 - Choose **Attach image** from the desktop chat palette to pick a local PNG or JPEG without drag-and-drop.

@@ -18,6 +18,7 @@ pub struct Message {
     // Byte starts after the first fragment. Common short messages need none.
     pub cuts: u64[] = [],
     pub detail: string = "".to_string(),
+    pub status: u16 = 0,
     pub expanded: bool = false
 }
 
@@ -83,9 +84,9 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             text.append(c.output_preview());
         }
         if c.input_preview().starts_with("--- ") {
-            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, streaming, .. });
+            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, status, streaming, .. });
         }
-        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, streaming, .. });
+        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, status, streaming, .. });
     }
     if block.has_diff_hunk() {
         d := block.diff_hunk();
