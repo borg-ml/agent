@@ -182,7 +182,7 @@ impl LaneQueue {
 
 // Per-lane credit. `tx_window`: bytes the peer still lets us send. `rx_window`: bytes we still
 // let the peer send. `consumed`: delivered bytes not yet returned to the peer as credit.
-@copy pub struct LaneCredit {
+$copy pub struct LaneCredit {
     pub tx_window: u64,
     pub rx_window: u64,
     pub consumed: u64

@@ -32,7 +32,7 @@ pub enum Status: i32 {
 }
 
 // Open enum: readers keep unknown values.
-@copy pub distinct Direction = u16;
+$copy pub distinct Direction = u16;
 pub const DIRECTION_CLIENT_TO_DAEMON: u16 = 0;
 pub const DIRECTION_DAEMON_TO_CLIENT: u16 = 1;
 
@@ -45,7 +45,7 @@ pub enum Lane: u8 {
 }
 
 // Open enum: readers keep unknown values.
-@copy pub distinct Platform = u16;
+$copy pub distinct Platform = u16;
 pub const PLATFORM_UNKNOWN: u16 = 0;
 pub const PLATFORM_IOS: u16 = 1;
 pub const PLATFORM_ANDROID: u16 = 2;
@@ -54,7 +54,7 @@ pub const PLATFORM_DESKTOP: u16 = 4;
 pub const PLATFORM_TUI: u16 = 5;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct TurnState = u16;
+$copy pub distinct TurnState = u16;
 pub const TURN_STATE_IDLE: u16 = 0;
 pub const TURN_STATE_QUEUED: u16 = 1;
 pub const TURN_STATE_RUNNING: u16 = 2;
@@ -66,7 +66,7 @@ pub const TURN_STATE_FAILED: u16 = 7;
 pub const TURN_STATE_CANCELLED: u16 = 8;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct ToolStatus = u16;
+$copy pub distinct ToolStatus = u16;
 pub const TOOL_STATUS_PENDING: u16 = 0;
 pub const TOOL_STATUS_RUNNING: u16 = 1;
 pub const TOOL_STATUS_SUCCEEDED: u16 = 2;
@@ -74,21 +74,21 @@ pub const TOOL_STATUS_FAILED: u16 = 3;
 pub const TOOL_STATUS_CANCELLED: u16 = 4;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct RiskLevel = u16;
+$copy pub distinct RiskLevel = u16;
 pub const RISK_LEVEL_LOW: u16 = 0;
 pub const RISK_LEVEL_MEDIUM: u16 = 1;
 pub const RISK_LEVEL_HIGH: u16 = 2;
 pub const RISK_LEVEL_CRITICAL: u16 = 3;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct ApprovalDecision = u16;
+$copy pub distinct ApprovalDecision = u16;
 pub const APPROVAL_DECISION_UNSPECIFIED: u16 = 0;
 pub const APPROVAL_DECISION_APPROVE_ONCE: u16 = 1;
 pub const APPROVAL_DECISION_APPROVE_SESSION: u16 = 2;
 pub const APPROVAL_DECISION_DENY: u16 = 3;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct DictationState = u16;
+$copy pub distinct DictationState = u16;
 pub const DICTATION_STATE_IDLE: u16 = 0;
 pub const DICTATION_STATE_LISTENING: u16 = 1;
 pub const DICTATION_STATE_TRANSCRIBING: u16 = 2;
@@ -96,20 +96,20 @@ pub const DICTATION_STATE_DONE: u16 = 3;
 pub const DICTATION_STATE_ERROR: u16 = 4;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct HealthState = u16;
+$copy pub distinct HealthState = u16;
 pub const HEALTH_STATE_CONNECTED: u16 = 0;
 pub const HEALTH_STATE_DEGRADED: u16 = 1;
 pub const HEALTH_STATE_RECONNECTING: u16 = 2;
 pub const HEALTH_STATE_OFFLINE: u16 = 3;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct NoticeLevel = u16;
+$copy pub distinct NoticeLevel = u16;
 pub const NOTICE_LEVEL_INFO: u16 = 0;
 pub const NOTICE_LEVEL_WARNING: u16 = 1;
 pub const NOTICE_LEVEL_ERROR: u16 = 2;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct GoalAction = u16;
+$copy pub distinct GoalAction = u16;
 pub const GOAL_ACTION_UNSPECIFIED: u16 = 0;
 pub const GOAL_ACTION_SET: u16 = 1;
 pub const GOAL_ACTION_PAUSE: u16 = 2;
@@ -118,7 +118,7 @@ pub const GOAL_ACTION_COMPLETE: u16 = 4;
 pub const GOAL_ACTION_ABANDON: u16 = 5;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct PlanItemStatus = u16;
+$copy pub distinct PlanItemStatus = u16;
 pub const PLAN_ITEM_STATUS_PENDING: u16 = 0;
 pub const PLAN_ITEM_STATUS_IN_PROGRESS: u16 = 1;
 pub const PLAN_ITEM_STATUS_BLOCKED: u16 = 2;
@@ -126,14 +126,14 @@ pub const PLAN_ITEM_STATUS_AWAITING_REVIEW: u16 = 3;
 pub const PLAN_ITEM_STATUS_COMPLETED: u16 = 4;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct PushProvider = u16;
+$copy pub distinct PushProvider = u16;
 pub const PUSH_PROVIDER_UNSPECIFIED: u16 = 0;
 pub const PUSH_PROVIDER_APNS: u16 = 1;
 pub const PUSH_PROVIDER_FCM: u16 = 2;
 pub const PUSH_PROVIDER_WEB_PUSH: u16 = 3;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct CaptureKind = u16;
+$copy pub distinct CaptureKind = u16;
 pub const CAPTURE_KIND_UNSPECIFIED: u16 = 0;
 pub const CAPTURE_KIND_SCREENSHOT: u16 = 1;
 pub const CAPTURE_KIND_CLIPBOARD: u16 = 2;
@@ -142,20 +142,20 @@ pub const CAPTURE_KIND_CAMERA: u16 = 4;
 pub const CAPTURE_KIND_SELECTION: u16 = 5;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct DeltaOp = u16;
+$copy pub distinct DeltaOp = u16;
 pub const DELTA_OP_UNSPECIFIED: u16 = 0;
 pub const DELTA_OP_APPEND_TEXT: u16 = 1;
 pub const DELTA_OP_REPLACE: u16 = 2;
 pub const DELTA_OP_SET_TOOL_STATUS: u16 = 3;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct AckStatus = u16;
+$copy pub distinct AckStatus = u16;
 pub const ACK_STATUS_ACCEPTED: u16 = 0;
 pub const ACK_STATUS_DUPLICATE: u16 = 1;
 pub const ACK_STATUS_REJECTED: u16 = 2;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct ResyncReason = u16;
+$copy pub distinct ResyncReason = u16;
 pub const RESYNC_REASON_UNSPECIFIED: u16 = 0;
 pub const RESYNC_REASON_SEQ_GAP: u16 = 1;
 pub const RESYNC_REASON_BUFFER_OVERFLOW: u16 = 2;
@@ -163,7 +163,7 @@ pub const RESYNC_REASON_SCHEMA_CHANGE: u16 = 3;
 pub const RESYNC_REASON_SERVER_RESTART: u16 = 4;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct WakeReason = u16;
+$copy pub distinct WakeReason = u16;
 pub const WAKE_REASON_UNSPECIFIED: u16 = 0;
 pub const WAKE_REASON_APPROVAL_NEEDED: u16 = 1;
 pub const WAKE_REASON_QUESTION: u16 = 2;
@@ -172,7 +172,7 @@ pub const WAKE_REASON_TURN_FAILED: u16 = 4;
 pub const WAKE_REASON_MENTION: u16 = 5;
 
 // Open enum: readers keep unknown values.
-@copy pub distinct ErrorCode = u16;
+$copy pub distinct ErrorCode = u16;
 pub const ERROR_CODE_UNSPECIFIED: u16 = 0;
 pub const ERROR_CODE_UNSUPPORTED_VERSION: u16 = 1;
 pub const ERROR_CODE_MALFORMED: u16 = 2;
@@ -237,7 +237,7 @@ pub enum Kind: u8 {
 }
 
 // Mirrors BorgFrameHeader in native/borg_crypto/borg_crypto.h (16 bytes, no padding).
-pub @c struct FrameHeader {
+pub $c struct FrameHeader {
     pub seq: u64,
     pub stream_id: u16,
     pub payload_len: u16,
@@ -349,7 +349,7 @@ fn ptr_off(lo: u64) -> i64 {
     return o;
 }
 
-@copy struct Resolved {
+$copy struct Resolved {
     seg: u64,
     lo: u64,
     hi: u64,
@@ -404,7 +404,7 @@ fn in_bounds<a>(buf: &a [u8], seg: u64, at: i64, words: u64) -> bool {
     return (u <= w) && (words <= w - u);
 }
 
-@copy struct ListInfo {
+$copy struct ListInfo {
     seg: u64,
     base: u64,
     at: u64,
@@ -514,7 +514,7 @@ fn utf8_ok<a>(b: &a [u8]) -> bool {
 }
 
 // Validator descriptor tables (generated below).
-@copy pub struct FieldDesc {
+$copy pub struct FieldDesc {
     pub kind: u64,
     pub flags: u64,
     pub disc: u64,
@@ -527,7 +527,7 @@ fn utf8_ok<a>(b: &a [u8]) -> bool {
     pub sub: u64
 }
 
-@copy pub struct StructDesc {
+$copy pub struct StructDesc {
     pub data_words: u64,
     pub ptr_count: u64,
     pub has_union: bool,
@@ -1238,7 +1238,7 @@ impl Builder {
 }
 
 // Position of a struct being built inside a `Builder` arena (plain data; pass the arena to setters).
-@copy pub struct StructBuilder {
+$copy pub struct StructBuilder {
     pub data: u64,
     pub ptrs: u64,
     pub data_words: u64,
@@ -1345,7 +1345,7 @@ impl StructBuilder {
     }
 }
 
-@copy pub struct ListBuilder {
+$copy pub struct ListBuilder {
     pub start: u64,
     pub length: u64,
     pub step: u64,
@@ -2517,7 +2517,7 @@ impl<a> PlanItemList<a> {
     }
 }
 
-@copy pub struct PlanItemListBuilder {
+$copy pub struct PlanItemListBuilder {
     pub l: ListBuilder
 }
 
@@ -2544,7 +2544,7 @@ impl<a> SearchHitList<a> {
     }
 }
 
-@copy pub struct SearchHitListBuilder {
+$copy pub struct SearchHitListBuilder {
     pub l: ListBuilder
 }
 
@@ -2571,7 +2571,7 @@ impl<a> SubagentNodeList<a> {
     }
 }
 
-@copy pub struct SubagentNodeListBuilder {
+$copy pub struct SubagentNodeListBuilder {
     pub l: ListBuilder
 }
 
@@ -2717,7 +2717,7 @@ impl<a> RenderBlock<a> {
     }
 }
 
-@copy pub struct RenderBlockBuilder {
+$copy pub struct RenderBlockBuilder {
     pub s: StructBuilder
 }
 
@@ -2810,7 +2810,7 @@ impl<a> Markdown<a> {
     }
 }
 
-@copy pub struct MarkdownBuilder {
+$copy pub struct MarkdownBuilder {
     pub s: StructBuilder
 }
 
@@ -2849,7 +2849,7 @@ impl<a> Thinking<a> {
     }
 }
 
-@copy pub struct ThinkingBuilder {
+$copy pub struct ThinkingBuilder {
     pub s: StructBuilder
 }
 
@@ -2936,7 +2936,7 @@ impl<a> ToolCallCard<a> {
     }
 }
 
-@copy pub struct ToolCallCardBuilder {
+$copy pub struct ToolCallCardBuilder {
     pub s: StructBuilder
 }
 
@@ -3020,7 +3020,7 @@ impl<a> DiffHunk<a> {
     }
 }
 
-@copy pub struct DiffHunkBuilder {
+$copy pub struct DiffHunkBuilder {
     pub s: StructBuilder
 }
 
@@ -3089,7 +3089,7 @@ impl<a> ImageRef<a> {
     }
 }
 
-@copy pub struct ImageRefBuilder {
+$copy pub struct ImageRefBuilder {
     pub s: StructBuilder
 }
 
@@ -3170,7 +3170,7 @@ impl<a> ApprovalCard<a> {
     }
 }
 
-@copy pub struct ApprovalCardBuilder {
+$copy pub struct ApprovalCardBuilder {
     pub s: StructBuilder
 }
 
@@ -3254,7 +3254,7 @@ impl<a> SubagentNode<a> {
     }
 }
 
-@copy pub struct SubagentNodeBuilder {
+$copy pub struct SubagentNodeBuilder {
     pub s: StructBuilder
 }
 
@@ -3293,7 +3293,7 @@ impl<a> SubagentTree<a> {
     }
 }
 
-@copy pub struct SubagentTreeBuilder {
+$copy pub struct SubagentTreeBuilder {
     pub s: StructBuilder
 }
 
@@ -3336,7 +3336,7 @@ impl<a> UndoCheckpoint<a> {
     }
 }
 
-@copy pub struct UndoCheckpointBuilder {
+$copy pub struct UndoCheckpointBuilder {
     pub s: StructBuilder
 }
 
@@ -3381,7 +3381,7 @@ impl<a> DictationStatus<a> {
     }
 }
 
-@copy pub struct DictationStatusBuilder {
+$copy pub struct DictationStatusBuilder {
     pub s: StructBuilder
 }
 
@@ -3423,7 +3423,7 @@ impl<a> ConnectionHealth<a> {
     }
 }
 
-@copy pub struct ConnectionHealthBuilder {
+$copy pub struct ConnectionHealthBuilder {
     pub s: StructBuilder
 }
 
@@ -3486,7 +3486,7 @@ impl<a> ExtensionWidget<a> {
     }
 }
 
-@copy pub struct ExtensionWidgetBuilder {
+$copy pub struct ExtensionWidgetBuilder {
     pub s: StructBuilder
 }
 
@@ -3537,7 +3537,7 @@ impl<a> SystemNotice<a> {
     }
 }
 
-@copy pub struct SystemNoticeBuilder {
+$copy pub struct SystemNoticeBuilder {
     pub s: StructBuilder
 }
 
@@ -3579,7 +3579,7 @@ impl<a> PlanItem<a> {
     }
 }
 
-@copy pub struct PlanItemBuilder {
+$copy pub struct PlanItemBuilder {
     pub s: StructBuilder
 }
 
@@ -3633,7 +3633,7 @@ impl<a> SearchHit<a> {
     }
 }
 
-@copy pub struct SearchHitBuilder {
+$copy pub struct SearchHitBuilder {
     pub s: StructBuilder
 }
 
@@ -3712,7 +3712,7 @@ impl<a> Hello<a> {
     }
 }
 
-@copy pub struct HelloBuilder {
+$copy pub struct HelloBuilder {
     pub s: StructBuilder
 }
 
@@ -3780,7 +3780,7 @@ impl<a> SubscribeSession<a> {
     }
 }
 
-@copy pub struct SubscribeSessionBuilder {
+$copy pub struct SubscribeSessionBuilder {
     pub s: StructBuilder
 }
 
@@ -3824,7 +3824,7 @@ impl<a> FocusSession<a> {
     }
 }
 
-@copy pub struct FocusSessionBuilder {
+$copy pub struct FocusSessionBuilder {
     pub s: StructBuilder
 }
 
@@ -3880,7 +3880,7 @@ impl<a> SendPrompt<a> {
     }
 }
 
-@copy pub struct SendPromptBuilder {
+$copy pub struct SendPromptBuilder {
     pub s: StructBuilder
 }
 
@@ -3942,7 +3942,7 @@ impl<a> SteerTurn<a> {
     }
 }
 
-@copy pub struct SteerTurnBuilder {
+$copy pub struct SteerTurnBuilder {
     pub s: StructBuilder
 }
 
@@ -3998,7 +3998,7 @@ impl<a> CancelTurn<a> {
     }
 }
 
-@copy pub struct CancelTurnBuilder {
+$copy pub struct CancelTurnBuilder {
     pub s: StructBuilder
 }
 
@@ -4072,7 +4072,7 @@ impl<a> ApproveAction<a> {
     }
 }
 
-@copy pub struct ApproveActionBuilder {
+$copy pub struct ApproveActionBuilder {
     pub s: StructBuilder
 }
 
@@ -4149,7 +4149,7 @@ impl<a> AnswerQuestion<a> {
     }
 }
 
-@copy pub struct AnswerQuestionBuilder {
+$copy pub struct AnswerQuestionBuilder {
     pub s: StructBuilder
 }
 
@@ -4220,7 +4220,7 @@ impl<a> ProvideSecret<a> {
     }
 }
 
-@copy pub struct ProvideSecretBuilder {
+$copy pub struct ProvideSecretBuilder {
     pub s: StructBuilder
 }
 
@@ -4279,7 +4279,7 @@ impl<a> UndoTo<a> {
     }
 }
 
-@copy pub struct UndoToBuilder {
+$copy pub struct UndoToBuilder {
     pub s: StructBuilder
 }
 
@@ -4332,7 +4332,7 @@ impl<a> RedoTo<a> {
     }
 }
 
-@copy pub struct RedoToBuilder {
+$copy pub struct RedoToBuilder {
     pub s: StructBuilder
 }
 
@@ -4394,7 +4394,7 @@ impl<a> ForkSession<a> {
     }
 }
 
-@copy pub struct ForkSessionBuilder {
+$copy pub struct ForkSessionBuilder {
     pub s: StructBuilder
 }
 
@@ -4477,7 +4477,7 @@ impl<a> SpawnSubagent<a> {
     }
 }
 
-@copy pub struct SpawnSubagentBuilder {
+$copy pub struct SpawnSubagentBuilder {
     pub s: StructBuilder
 }
 
@@ -4545,7 +4545,7 @@ impl<a> ControlGoal<a> {
     }
 }
 
-@copy pub struct ControlGoalBuilder {
+$copy pub struct ControlGoalBuilder {
     pub s: StructBuilder
 }
 
@@ -4604,7 +4604,7 @@ impl<a> UpdatePlan<a> {
     }
 }
 
-@copy pub struct UpdatePlanBuilder {
+$copy pub struct UpdatePlanBuilder {
     pub s: StructBuilder
 }
 
@@ -4682,7 +4682,7 @@ impl<a> StartBlobUpload<a> {
     }
 }
 
-@copy pub struct StartBlobUploadBuilder {
+$copy pub struct StartBlobUploadBuilder {
     pub s: StructBuilder
 }
 
@@ -4747,7 +4747,7 @@ impl<a> BlobChunkCmd<a> {
     }
 }
 
-@copy pub struct BlobChunkCmdBuilder {
+$copy pub struct BlobChunkCmdBuilder {
     pub s: StructBuilder
 }
 
@@ -4797,7 +4797,7 @@ impl<a> FinishBlobUpload<a> {
     }
 }
 
-@copy pub struct FinishBlobUploadBuilder {
+$copy pub struct FinishBlobUploadBuilder {
     pub s: StructBuilder
 }
 
@@ -4850,7 +4850,7 @@ impl<a> RequestBlob<a> {
     }
 }
 
-@copy pub struct RequestBlobBuilder {
+$copy pub struct RequestBlobBuilder {
     pub s: StructBuilder
 }
 
@@ -4927,7 +4927,7 @@ impl<a> TranscribeAudio<a> {
     }
 }
 
-@copy pub struct TranscribeAudioBuilder {
+$copy pub struct TranscribeAudioBuilder {
     pub s: StructBuilder
 }
 
@@ -5007,7 +5007,7 @@ impl<a> CaptureInject<a> {
     }
 }
 
-@copy pub struct CaptureInjectBuilder {
+$copy pub struct CaptureInjectBuilder {
     pub s: StructBuilder
 }
 
@@ -5087,7 +5087,7 @@ impl<a> InvokeExtension<a> {
     }
 }
 
-@copy pub struct InvokeExtensionBuilder {
+$copy pub struct InvokeExtensionBuilder {
     pub s: StructBuilder
 }
 
@@ -5155,7 +5155,7 @@ impl<a> RegisterPushToken<a> {
     }
 }
 
-@copy pub struct RegisterPushTokenBuilder {
+$copy pub struct RegisterPushTokenBuilder {
     pub s: StructBuilder
 }
 
@@ -5205,7 +5205,7 @@ impl<a> GrantCredit<a> {
     }
 }
 
-@copy pub struct GrantCreditBuilder {
+$copy pub struct GrantCreditBuilder {
     pub s: StructBuilder
 }
 
@@ -5246,7 +5246,7 @@ impl<a> Ping<a> {
     }
 }
 
-@copy pub struct PingBuilder {
+$copy pub struct PingBuilder {
     pub s: StructBuilder
 }
 
@@ -5329,7 +5329,7 @@ impl<a> CreateSession<a> {
     }
 }
 
-@copy pub struct CreateSessionBuilder {
+$copy pub struct CreateSessionBuilder {
     pub s: StructBuilder
 }
 
@@ -5391,7 +5391,7 @@ impl<a> ListSessions<a> {
     }
 }
 
-@copy pub struct ListSessionsBuilder {
+$copy pub struct ListSessionsBuilder {
     pub s: StructBuilder
 }
 
@@ -5483,7 +5483,7 @@ impl<a> ConfigureSession<a> {
     }
 }
 
-@copy pub struct ConfigureSessionBuilder {
+$copy pub struct ConfigureSessionBuilder {
     pub s: StructBuilder
 }
 
@@ -5539,7 +5539,7 @@ impl<a> UnsubscribeSession<a> {
     }
 }
 
-@copy pub struct UnsubscribeSessionBuilder {
+$copy pub struct UnsubscribeSessionBuilder {
     pub s: StructBuilder
 }
 
@@ -5586,7 +5586,7 @@ impl<a> SearchSessions<a> {
     }
 }
 
-@copy pub struct SearchSessionsBuilder {
+$copy pub struct SearchSessionsBuilder {
     pub s: StructBuilder
 }
 
@@ -5630,7 +5630,7 @@ impl<a> TokenRefresh<a> {
     }
 }
 
-@copy pub struct TokenRefreshBuilder {
+$copy pub struct TokenRefreshBuilder {
     pub s: StructBuilder
 }
 
@@ -5695,7 +5695,7 @@ impl<a> Welcome<a> {
     }
 }
 
-@copy pub struct WelcomeBuilder {
+$copy pub struct WelcomeBuilder {
     pub s: StructBuilder
 }
 
@@ -5802,7 +5802,7 @@ impl<a> SessionSummary<a> {
     }
 }
 
-@copy pub struct SessionSummaryBuilder {
+$copy pub struct SessionSummaryBuilder {
     pub s: StructBuilder
 }
 
@@ -5894,7 +5894,7 @@ impl<a> RenderBlockDelta<a> {
     }
 }
 
-@copy pub struct RenderBlockDeltaBuilder {
+$copy pub struct RenderBlockDeltaBuilder {
     pub s: StructBuilder
 }
 
@@ -5969,7 +5969,7 @@ impl<a> RenderBlockCommit<a> {
     }
 }
 
-@copy pub struct RenderBlockCommitBuilder {
+$copy pub struct RenderBlockCommitBuilder {
     pub s: StructBuilder
 }
 
@@ -6029,7 +6029,7 @@ impl<a> SnapshotBegin<a> {
     }
 }
 
-@copy pub struct SnapshotBeginBuilder {
+$copy pub struct SnapshotBeginBuilder {
     pub s: StructBuilder
 }
 
@@ -6094,7 +6094,7 @@ impl<a> SnapshotChunk<a> {
     }
 }
 
-@copy pub struct SnapshotChunkBuilder {
+$copy pub struct SnapshotChunkBuilder {
     pub s: StructBuilder
 }
 
@@ -6154,7 +6154,7 @@ impl<a> SnapshotEnd<a> {
     }
 }
 
-@copy pub struct SnapshotEndBuilder {
+$copy pub struct SnapshotEndBuilder {
     pub s: StructBuilder
 }
 
@@ -6201,7 +6201,7 @@ impl<a> ResyncRequired<a> {
     }
 }
 
-@copy pub struct ResyncRequiredBuilder {
+$copy pub struct ResyncRequiredBuilder {
     pub s: StructBuilder
 }
 
@@ -6290,7 +6290,7 @@ impl<a> ApprovalRequested<a> {
     }
 }
 
-@copy pub struct ApprovalRequestedBuilder {
+$copy pub struct ApprovalRequestedBuilder {
     pub s: StructBuilder
 }
 
@@ -6364,7 +6364,7 @@ impl<a> TurnStateChanged<a> {
     }
 }
 
-@copy pub struct TurnStateChangedBuilder {
+$copy pub struct TurnStateChangedBuilder {
     pub s: StructBuilder
 }
 
@@ -6420,7 +6420,7 @@ impl<a> SubagentTreeDelta<a> {
     }
 }
 
-@copy pub struct SubagentTreeDeltaBuilder {
+$copy pub struct SubagentTreeDeltaBuilder {
     pub s: StructBuilder
 }
 
@@ -6474,7 +6474,7 @@ impl<a> BlobChunkEvt<a> {
     }
 }
 
-@copy pub struct BlobChunkEvtBuilder {
+$copy pub struct BlobChunkEvtBuilder {
     pub s: StructBuilder
 }
 
@@ -6542,7 +6542,7 @@ impl<a> TranscriptResult<a> {
     }
 }
 
-@copy pub struct TranscriptResultBuilder {
+$copy pub struct TranscriptResultBuilder {
     pub s: StructBuilder
 }
 
@@ -6616,7 +6616,7 @@ impl<a> CommandAck<a> {
     }
 }
 
-@copy pub struct CommandAckBuilder {
+$copy pub struct CommandAckBuilder {
     pub s: StructBuilder
 }
 
@@ -6684,7 +6684,7 @@ impl<a> PushWakeEvent<a> {
     }
 }
 
-@copy pub struct PushWakeEventBuilder {
+$copy pub struct PushWakeEventBuilder {
     pub s: StructBuilder
 }
 
@@ -6731,7 +6731,7 @@ impl<a> Pong<a> {
     }
 }
 
-@copy pub struct PongBuilder {
+$copy pub struct PongBuilder {
     pub s: StructBuilder
 }
 
@@ -6793,7 +6793,7 @@ impl<a> ProtocolError<a> {
     }
 }
 
-@copy pub struct ProtocolErrorBuilder {
+$copy pub struct ProtocolErrorBuilder {
     pub s: StructBuilder
 }
 
@@ -6852,7 +6852,7 @@ impl<a> SearchResults<a> {
     }
 }
 
-@copy pub struct SearchResultsBuilder {
+$copy pub struct SearchResultsBuilder {
     pub s: StructBuilder
 }
 

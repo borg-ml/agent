@@ -29,7 +29,7 @@ pub fn effective_ultrathink_effort(current: &str) -> string {
 }
 
 // A byte range of the prompt text.
-@copy pub struct TextRange {
+$copy pub struct TextRange {
     pub start: u64,
     pub end: u64
 }

@@ -25,6 +25,10 @@ Git comparison.
   when `agy acp` also advertises bare model names under `configOptions`, so selecting a model
   and reasoning effort (including `xhigh`) actually applies instead of failing to match.
 
+- Borg's Grail sources migrated to Grail Round 2 spellings (`$` attributes,
+  f-strings for the removed `format()`); `borg/.grail-toolchain` re-pinned
+  to cfbe48e11. No behavior change.
+
 ## 0.28.0 (2026-12-18)
 - Muse account limits are now reported in `/usage` and Accounts instead of showing as not
   exposed: Borg reads the Muse CLI's allowance (`muse usage --json`) for the tier,

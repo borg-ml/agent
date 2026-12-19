@@ -185,7 +185,7 @@ fn le(buf: &[u8], at: u64, n: u64) -> u64 {
     v
 }
 
-@copy struct Span {
+$copy struct Span {
     start: u64,
     end: u64
 }
@@ -324,7 +324,7 @@ pub struct Snapshot {
     pub bytes: u8[]
 }
 
-@copy pub struct BlobInfo {
+$copy pub struct BlobInfo {
     pub raw_size: u64,
     pub stored_size: u64,
     pub ref_count: u64,

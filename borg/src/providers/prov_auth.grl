@@ -244,7 +244,7 @@ pub fn write_secret_file(path: &[u8], data: &[u8]) -> AuthError!() {
 }
 
 // An exclusive advisory lock (flock) on a lock file, held until `release`.
-@copy pub struct FileLock {
+$copy pub struct FileLock {
     fd: i64
 }
 

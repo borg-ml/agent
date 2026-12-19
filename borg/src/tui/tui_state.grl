@@ -17,7 +17,7 @@ pub const DIRTY_OVERLAY: u8 = 8;
 pub const DIRTY_CURSOR: u8 = 16;
 pub const DIRTY_FULL_REDRAW: u8 = 32;
 
-@copy pub struct DirtyRegions {
+$copy pub struct DirtyRegions {
     pub bits: u8
 }
 
@@ -58,7 +58,7 @@ pub struct Attachment {
 }
 
 // Where a token sits in the composer text, byte range `[start, end)`.
-@copy pub struct PasteMarker {
+$copy pub struct PasteMarker {
     pub start: u64,
     pub end: u64,
     pub attachment: u64
@@ -712,7 +712,7 @@ impl EditKind {
 pub const UNDO_STEPS: u64 = 200;
 const UNDO_COALESCE_MS: u64 = 2000;
 
-@copy struct TokenRef {
+$copy struct TokenRef {
     kind: AttachmentKind,
     number: u32
 }
@@ -846,7 +846,7 @@ impl OverlayStack {
     }
 }
 
-@copy pub enum HoverTarget {
+$copy pub enum HoverTarget {
     None,
     // A status/footer pill or chrome button: the `tui_chrome::PillKind` code.
     StatusItem(u8),
@@ -1071,7 +1071,7 @@ impl DictationSetup {
 
 // ---- viewport ----
 
-@copy struct HitRegion {
+$copy struct HitRegion {
     pub rect: tui_term::Rect,
     pub target: HoverTarget
 }
@@ -1191,7 +1191,7 @@ impl ViewportState {
 const SPINNER_FRAME_MS: u64 = 120;
 pub const SPINNER: [8]u32 = [10251, 10265, 10297, 10296, 10300, 10292, 10278, 10279];
 
-@copy pub struct StreamPulse {
+$copy pub struct StreamPulse {
     pub streaming: bool,
     pub warming: bool,
     pub frame: u8

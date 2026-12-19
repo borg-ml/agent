@@ -1706,7 +1706,7 @@ fn open_external(url: &[u8]) {
 
 // ---- the controller ----
 
-@copy enum Gesture {
+$copy enum Gesture {
     Idle,
     // Scrollbar thumb drag with the grab offset inside the thumb.
     ThumbDrag(u16),
@@ -12259,7 +12259,7 @@ fn write_fd(fd: i64, bytes: &[u8]) -> bool {
     rc == 0
 }
 
-@copy struct TtyMetrics {
+$copy struct TtyMetrics {
     size: tui_term::Size,
     cell_w: u32,
     cell_h: u32,

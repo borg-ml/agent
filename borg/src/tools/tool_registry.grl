@@ -279,7 +279,7 @@ pub fn action_is_consequential(op: &[u8], element_name: &[u8]) -> bool {
     is_consequential_name(element_name)
 }
 
-@copy pub enum CuaGate {
+$copy pub enum CuaGate {
     Free,
     RequiresToken,
     HumanOnly
@@ -373,7 +373,7 @@ fn gate(token: bool) -> CuaGate {
 const MIN_SECRET_LEN: u64 = 16;
 const MAX_CONFIRM_TTL_MS: i64 = 120000;
 
-@copy pub enum ConfirmError {
+$copy pub enum ConfirmError {
     ShortSecret,
     InvalidAction,
     BadMac,
@@ -413,7 +413,7 @@ impl ConfirmError {
 
 // Module-private type: other modules cannot name it, so they cannot write a token literal even
 // while the compiler does not yet refuse access to private fields (CHANGELOG 0.4.0).
-@copy struct Minted {}
+$copy struct Minted {}
 
 // No copy, no public fields, no public constructor: the only producer is `verify_human_approval`
 // and the only consumer is `consume_confirmation`, which takes it by value.

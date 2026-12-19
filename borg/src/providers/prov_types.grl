@@ -681,7 +681,7 @@ pub enum StopReason: u8 {
     Cancelled = 3
 }
 
-@copy pub struct UsageStats {
+$copy pub struct UsageStats {
     pub input_tokens: u64 = 0,
     pub output_tokens: u64 = 0,
     pub cache_read_tokens: u64 = 0,

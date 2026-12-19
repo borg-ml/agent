@@ -27,7 +27,7 @@ extern "C" lib "c" as "send" fn c_send(fd: i32, data: &[u8], flags: i32) -> i64;
 extern "C" lib "c" as "recv" fn c_recv(fd: i32, buffer: &mut [u8], flags: i32) -> i64;
 extern "C" lib "c" as "write" fn c_write(fd: i32, data: &[u8]) -> i64;
 
-@copy struct Tally {
+$copy struct Tally {
     pass: u64,
     fail: u64
 }

@@ -70,7 +70,7 @@ pub const BORG_DPOP_MAX_LIFETIME_MS: u64 = 3600000;
 pub const BORG_DPOP_MAX_TOKEN_LEN: u64 = 6400;
 
 // Decoded authenticated frame header (16 bytes, no padding).
-pub @c struct BorgFrameHeader {
+pub $c struct BorgFrameHeader {
     pub seq: u64,
     pub stream_id: u16,
     pub payload_len: u16,
@@ -80,7 +80,7 @@ pub @c struct BorgFrameHeader {
     pub version: u8
 }
 
-pub @c struct BorgDpopClaims {
+pub $c struct BorgDpopClaims {
     pub iat_ms: u64,
     exp_ms: u64,
     pub device_id: [16]u8,
@@ -91,16 +91,16 @@ pub @c struct BorgDpopClaims {
 }
 
 // Out-parameter slots: a handle (`T **`), `size_t *`, `uint32_t *`, `uint16_t *`.
-pub @c struct PtrOut {
+pub $c struct PtrOut {
     pub val: u64
 }
-pub @c struct SizeOut {
+pub $c struct SizeOut {
     pub val: u64
 }
-pub @c struct U32Out {
+pub $c struct U32Out {
     pub val: u32
 }
-pub @c struct U16Out {
+pub $c struct U16Out {
     pub val: u16
 }
 

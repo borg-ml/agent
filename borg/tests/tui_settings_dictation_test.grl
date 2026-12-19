@@ -12,7 +12,7 @@ use tui_widgets;
 // the search box or the screen, guarded removals and sign-ins, the clickable microphone in each
 // state, composer undo around dictation, and the ultrathink rainbow.
 
-@copy struct Stats {
+$copy struct Stats {
     passed: u64,
     failed: u64
 }

@@ -19,7 +19,7 @@ use prov_login;
 use prov_catalog;
 use ultrathink;
 
-@copy struct Suite {
+$copy struct Suite {
     passed: u64,
     failed: u64
 }

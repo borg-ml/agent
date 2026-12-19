@@ -1030,7 +1030,7 @@ impl Sidecar {
 
 // The human's approval of one rendered action: the UI's HMAC over the action hash
 // (`ConfirmationVerifier::approval_mac`), when it was given and how long it stays valid.
-@copy pub struct Confirmation {
+$copy pub struct Confirmation {
     pub mac: [32]u8,
     pub approved_ms: i64,
     pub ttl_ms: i64

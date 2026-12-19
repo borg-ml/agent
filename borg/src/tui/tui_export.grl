@@ -33,7 +33,7 @@ pub enum ExportFormat: u8 {
     Json = 1
 }
 
-@copy pub struct ExportOptions {
+$copy pub struct ExportOptions {
     pub format: ExportFormat,
     pub include_thinking: bool,
     pub include_tool_details: bool,
@@ -131,7 +131,7 @@ pub enum ExportHitKind: u8 {
     FormatJson = 3
 }
 
-@copy pub struct ExportModalHit {
+$copy pub struct ExportModalHit {
     pub kind: ExportHitKind,
     pub index: u64,
     pub rect: tui_term::Rect

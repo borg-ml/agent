@@ -17,7 +17,7 @@ use borg_config::BorgConfig;
 // existing Claude Code, Codex and OpenCode logins must keep resolving, and no path may turn a
 // missing subscription into API-key billing.
 
-@copy struct Tally {
+$copy struct Tally {
     pass: u64,
     fail: u64
 }

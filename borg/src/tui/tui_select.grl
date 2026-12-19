@@ -31,12 +31,12 @@ const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 52428800;
 // ---- types ----
 
 // Half-open visual column interval `[start, end)` (or a byte range, for the composer).
-@copy pub struct ColRange {
+$copy pub struct ColRange {
     pub start: u64,
     pub end: u64
 }
 
-@copy pub struct TranscriptPoint {
+$copy pub struct TranscriptPoint {
     pub row: u64,
     pub column: u64
 }
@@ -44,7 +44,7 @@ const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 52428800;
 // Rows `[start, end)` of the flattened transcript that render entry `entry`, whose first row is
 // row `body_start` of that entry's own body. Entries whose body maps stably to text use logical
 // offsets, so a released selection follows its text across rewraps.
-@copy pub struct SelectionRowRange {
+$copy pub struct SelectionRowRange {
     pub entry: u64,
     pub start: u64,
     pub end: u64,
@@ -67,7 +67,7 @@ impl SelectionRowRange {
 // A selection endpoint anchored to an entry rather than an absolute row: `body_row`/`column` within
 // the entry body, and (when `uses_logical_offsets`) `offset`, the count of selectable cells before
 // the point, so the endpoint survives resize, rewrap and streaming growth.
-@copy pub struct SelectionPoint {
+$copy pub struct SelectionPoint {
     pub entry: u64,
     pub offset: u64,
     pub body_row: u64,
@@ -75,7 +75,7 @@ impl SelectionRowRange {
     pub uses_logical_offsets: bool
 }
 
-@copy pub struct TextSelection {
+$copy pub struct TextSelection {
     pub anchor: SelectionPoint,
     pub focus: SelectionPoint,
     pub active_drag: bool,
@@ -83,7 +83,7 @@ impl SelectionRowRange {
 }
 
 // The ordered endpoints of a resolved selection.
-@copy pub struct ResolvedSelection {
+$copy pub struct ResolvedSelection {
     pub start: TranscriptPoint,
     pub end: TranscriptPoint
 }
@@ -123,7 +123,7 @@ fn point_le(a: TranscriptPoint, b: TranscriptPoint) -> bool {
 // ---- text helpers ----
 
 // One grapheme-ish cluster: a code point plus the zero-width marks that follow it.
-@copy struct Cluster {
+$copy struct Cluster {
     start: u64,
     end: u64,
     width: u64
@@ -1266,7 +1266,7 @@ pub fn format_copy_notice(copied: &[u8]) -> u8[] {
 // ---- composer selection ----
 
 // A selection in the composer text, as byte offsets; empty when anchor == focus.
-@copy pub struct ComposerSelection {
+$copy pub struct ComposerSelection {
     pub anchor: u64,
     pub focus: u64
 }
@@ -1839,7 +1839,7 @@ pub struct DraftAttachment {
     pub data: u8[]
 }
 
-@copy pub struct DraftMarker {
+$copy pub struct DraftMarker {
     pub start: u64,
     pub end: u64,
     pub attachment: u64

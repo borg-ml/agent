@@ -59,14 +59,14 @@ pub const BORG_CODEC_ZSTD: i32 = 1;
 pub const SHA256_HEX_LEN: u64 = 65;
 pub const BOOT_ID_LEN: u64 = 37;
 
-pub @c struct BorgCommitResult {
+pub $c struct BorgCommitResult {
     pub seq: u64,
     pub status: i32,
     pub duplicate: u8,
     pub reserved: [3]u8
 }
 
-pub @c struct BorgBlobInfo {
+pub $c struct BorgBlobInfo {
     pub raw_size: u64,
     pub stored_size: u64,
     pub ref_count: u64,
@@ -74,7 +74,7 @@ pub @c struct BorgBlobInfo {
     pub reserved: i32
 }
 
-pub @c struct BorgStoreStats {
+pub $c struct BorgStoreStats {
     pub batches: u64,
     pub ops: u64,
     barrier_batches: u64,
@@ -87,24 +87,24 @@ pub @c struct BorgStoreStats {
 }
 
 // Out-parameter slots: `BorgStore **`, `uint64_t *` / `size_t *`, `uint32_t *`, `uint8_t *`.
-pub @c struct PtrOut {
+pub $c struct PtrOut {
     pub val: u64
 }
-pub @c struct SizeOut {
+pub $c struct SizeOut {
     pub val: u64
 }
-pub @c struct U32Out {
+pub $c struct U32Out {
     pub val: u32
 }
-pub @c struct U8Out {
+pub $c struct U8Out {
     pub val: u8
 }
 // `char out_sha256[65]`: lowercase hex SHA-256 plus NUL ("" when absent).
-pub @c struct Sha256Hex {
+pub $c struct Sha256Hex {
     pub hex: [65]u8
 }
 // `char out_boot_id[37]`: the kernel boot id plus NUL.
-pub @c struct BootId {
+pub $c struct BootId {
     pub id: [37]u8
 }
 

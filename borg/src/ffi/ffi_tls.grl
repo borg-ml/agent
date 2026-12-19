@@ -27,7 +27,7 @@ pub const BORG_TLS_ERR_CLOSED: i32 = -8;
 pub const BORG_TLS_ERR_BUFFER_TOO_SMALL: i32 = -9;
 
 // `size_t *` out-parameter slot.
-pub @c struct SizeOut {
+pub $c struct SizeOut {
     pub val: u64
 }
 

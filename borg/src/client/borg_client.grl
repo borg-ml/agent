@@ -99,7 +99,7 @@ const SIZEOF_CACHED_BLOCK: u64 = 40;
 
 // ---- C11 ABI structs (exact layout match with borg_client.h) ---------------
 
-@c struct BorgClientConfig {
+$c struct BorgClientConfig {
     db_path: u64 = 0,
     identity_private: u64 = 0,
     identity_private_len: u64 = 0,
@@ -129,7 +129,7 @@ const SIZEOF_CACHED_BLOCK: u64 = 40;
     suite: u16 = 0
 }
 
-@c struct BorgClientEvent {
+$c struct BorgClientEvent {
     link_gen: u64,
     seq: u64,
     block_id: u64,
@@ -158,7 +158,7 @@ const SIZEOF_CACHED_BLOCK: u64 = 40;
     result_id: [16]u8
 }
 
-@c struct BorgClientStats {
+$c struct BorgClientStats {
     frames_tx: [4]u64,
     frames_rx: [4]u64,
     bytes_queued: [4]u64,
@@ -174,7 +174,7 @@ const SIZEOF_CACHED_BLOCK: u64 = 40;
     srtt_ms: u64
 }
 
-@c struct BorgCachedSession {
+$c struct BorgCachedSession {
     summary: u64,
     summary_len: u64,
     updated_at_ms: u64,
@@ -188,7 +188,7 @@ const SIZEOF_CACHED_BLOCK: u64 = 40;
     session_id: [16]u8
 }
 
-@c struct BorgCachedBlock {
+$c struct BorgCachedBlock {
     block: u64,
     block_len: u64,
     block_id: u64,
@@ -2654,7 +2654,7 @@ fn set_subscribed(c: &mut Client, sid: &[16]u8, on: bool) -> i32 {
 
 // ---- Lifecycle (db_open, load_paired, client_open, client_destroy) ---------
 
-@copy struct VerOut {
+$copy struct VerOut {
     rc: i32,
     ver: i32
 }

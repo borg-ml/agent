@@ -101,7 +101,7 @@ use borg_state_machines::CaptureEvent;
 // route/sync parity, no silent billing fallback, compaction progress and the ea17df35 capture
 // slow-tap rule), and the core domain types they are built from.
 
-@copy struct Tally {
+$copy struct Tally {
     pass: u64,
     fail: u64
 }

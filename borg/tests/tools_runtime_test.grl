@@ -14,7 +14,7 @@ use tool_builtins;
 use tool_codemode;
 use rt_context;
 
-@copy struct Tally {
+$copy struct Tally {
     pass: u64,
     fail: u64
 }

@@ -7,7 +7,7 @@ use tui_term;
 // Contracts of the OG transcript renderer: width-aware diffs, code gutters that rejoin, JSON trees,
 // reasoning, tool-run accordions with their nested viewport, card hover and link hit boxes.
 
-@copy struct Stats {
+$copy struct Stats {
     passed: u64,
     failed: u64
 }

@@ -15,7 +15,7 @@ use prov_auth;
 use prov_router;
 use tool_search;
 
-@copy struct Suite {
+$copy struct Suite {
     passed: u64,
     failed: u64
 }

@@ -434,17 +434,17 @@ impl SettingsValues {
 
 // ---- rows ----
 
-@copy pub struct At {
+$copy pub struct At {
     pub lane: u64,
     pub index: u64
 }
 
-@copy pub struct KeyAt {
+$copy pub struct KeyAt {
     pub lane: u64,
     pub kind: AccountKind
 }
 
-@copy pub enum SettingId {
+$copy pub enum SettingId {
     ProviderAdd,
     ProviderEntry(u64),
     ProviderBack,
@@ -592,7 +592,7 @@ pub struct Connect {
     pub account: u8[]
 }
 
-@copy pub struct StrategyChange {
+$copy pub struct StrategyChange {
     pub lane: u64,
     pub strategy: u64
 }
@@ -1656,13 +1656,13 @@ impl ProviderEditor {
     }
 }
 
-@copy pub struct OptionAt {
+$copy pub struct OptionAt {
     pub row: u64,
     pub option: u64
 }
 
 // What a hit region does: rows and options are positions among the visible rows.
-@copy pub enum Target {
+$copy pub enum Target {
     Close,
     Section(u64),
     Row(u64),
@@ -1674,12 +1674,12 @@ impl ProviderEditor {
     ListOption(u64)
 }
 
-@copy pub struct Hit {
+$copy pub struct Hit {
     pub rect: tui_term::Rect,
     pub target: Target
 }
 
-@copy struct Pending {
+$copy struct Pending {
     id: SettingId,
     index: u64,
     at_ms: u64

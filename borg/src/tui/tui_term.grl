@@ -10,7 +10,7 @@ use strings;
 
 // `kind` is COLOR_RESET (the terminal default), COLOR_ANSI (`r` is the 0-15 index, so the user's
 // terminal theme applies) or COLOR_RGB (truecolor).
-@copy pub struct Color {
+$copy pub struct Color {
     pub kind: u8,
     pub r: u8,
     pub g: u8,
@@ -132,7 +132,7 @@ pub fn hover_lift(c: Color) -> Color {
 
 // Message badge colors (§1.1): bg = 84% MESSAGE_BG + 16% accent, text = 38% accent + 62% white,
 // truncated per channel (user → bg 30,40,56 / text 186,220,255).
-@copy pub struct Badge {
+$copy pub struct Badge {
     pub bg: Color,
     pub text: Color
 }
@@ -179,7 +179,7 @@ pub const ATTR_ITALIC: u16 = 4;
 pub const ATTR_UNDERLINE: u16 = 8;
 pub const ATTR_STRIKE: u16 = 128;
 
-@copy pub struct Style {
+$copy pub struct Style {
     pub fg: Color,
     pub bg: Color,
     pub attrs: u16
@@ -197,7 +197,7 @@ pub fn fg_attrs(c: Color, attrs: u16) -> Style {
 
 // One terminal cell. A wide character's lead cell has width 2 and is followed by a continuation
 // cell of width 0 that is never written on its own.
-@copy pub struct Cell {
+$copy pub struct Cell {
     pub codepoint: u32,
     pub fg: Color,
     pub bg: Color,
@@ -208,7 +208,7 @@ pub fn fg_attrs(c: Color, attrs: u16) -> Style {
 const BLANK: Cell = Cell { codepoint: 32, fg: RESET, bg: RESET, attrs: 0, width: 1 };
 
 // A screen rectangle in cells; the default is empty at the origin.
-@copy pub struct Rect {
+$copy pub struct Rect {
     pub x: u16 = 0,
     pub y: u16 = 0,
     pub w: u16 = 0,
@@ -297,7 +297,7 @@ fn is_wide(cp: u32) -> bool {
 
 // One decoded code point: `len` 0 means the sequence is cut short by the end of the input;
 // an ill-formed byte decodes as U+FFFD of length 1.
-@copy pub struct Decoded {
+$copy pub struct Decoded {
     pub cp: u32,
     pub len: u64
 }
@@ -580,7 +580,7 @@ pub fn push_sgr_delta(out: &mut u8[], from: Style?, to: Style) {
 
 // ---- double-buffered cell grid ----
 
-@copy pub struct CursorState {
+$copy pub struct CursorState {
     pub x: u16,
     pub y: u16,
     pub visible: bool
@@ -950,7 +950,7 @@ pub enum KeyKind: u8 {
     Release = 3
 }
 
-@copy pub enum KeyCode {
+$copy pub enum KeyCode {
     Char(u32),
     Enter,
     Tab,
@@ -974,7 +974,7 @@ pub enum KeyKind: u8 {
 }
 
 // `text` is the first code point the key produces (Kitty's text field), 0 when not reported.
-@copy pub struct KeyEvent {
+$copy pub struct KeyEvent {
     pub code: KeyCode,
     pub mods: u8,
     pub kind: KeyKind,
@@ -1000,7 +1000,7 @@ pub enum MouseButton: u8 {
 }
 
 // Zero-based cell coordinates.
-@copy pub struct MouseEvent {
+$copy pub struct MouseEvent {
     pub kind: MouseKind,
     pub button: MouseButton,
     pub x: u16,
@@ -1008,7 +1008,7 @@ pub enum MouseButton: u8 {
     pub mods: u8
 }
 
-@copy pub struct Size {
+$copy pub struct Size {
     pub cols: u16,
     pub rows: u16
 }
@@ -1230,7 +1230,7 @@ fn ss3_key(b: u8) -> KeyCode? {
 }
 
 // One `;`-separated CSI parameter with up to three `:` sub-values; absent values are 0.
-@copy struct Param {
+$copy struct Param {
     v: [3]u32,
     subs: u64
 }

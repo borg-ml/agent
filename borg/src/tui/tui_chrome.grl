@@ -421,7 +421,7 @@ impl PickerOption {
     }
 }
 
-@copy pub struct PickerHit {
+$copy pub struct PickerHit {
     pub x: u16,
     pub y: u16,
     pub w: u16,
@@ -429,7 +429,7 @@ impl PickerOption {
     pub option_idx: u64
 }
 
-@copy pub enum PickerAction {
+$copy pub enum PickerAction {
     Idle,
     Redraw,
     Accept(u64),
@@ -1569,13 +1569,13 @@ pub fn git_status_spans(g: &GitWorktreeStatus, hovered: bool) -> tui_markdown::S
 // ---- thread find ----
 
 // One match: a transcript row and its `[col_start, col_end)` cells.
-@copy pub struct FindMatch {
+$copy pub struct FindMatch {
     pub row: u64,
     pub col_start: u64,
     pub col_end: u64
 }
 
-@copy pub enum FindAction {
+$copy pub enum FindAction {
     Idle,
     Redraw,
     Close
@@ -2192,7 +2192,7 @@ pub enum CheckpointState: u8 {
     Ready = 2
 }
 
-@copy pub struct ContextPolicy {
+$copy pub struct ContextPolicy {
     pub projected: u64,
     pub limit: u64,
     pub default_window: u64,

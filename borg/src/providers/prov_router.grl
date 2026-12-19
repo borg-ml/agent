@@ -207,7 +207,7 @@ fn resolve_host(host: &[u8]) -> NetError!ip::Ip {
 
 // ---- Connections ---------------------------------------------------------------------------
 
-@copy pub struct Limits {
+$copy pub struct Limits {
     pub connect_timeout_ms: u64,
     // Longest silence while waiting for response bytes.
     pub read_timeout_ms: u64,
@@ -899,7 +899,7 @@ pub fn send(req: &prov_types::HttpRequest, limits: &Limits) -> NetError!Connecti
 
 // ---- Retry policy --------------------------------------------------------------------------
 
-@copy pub struct RetryPolicy {
+$copy pub struct RetryPolicy {
     pub max_attempts: u64,
     pub base_delay_ms: u64,
     pub max_delay_ms: u64,

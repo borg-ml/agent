@@ -100,7 +100,7 @@ pub enum BorgEventType: u32 {
 }
 
 // Zero fields select the documented defaults; every pointer is borrowed for the open call.
-pub @c struct BorgClientConfig {
+pub $c struct BorgClientConfig {
     pub db_path: CPtr = CPtr::null(),
     pub identity_private: CPtr = CPtr::null(),
     pub identity_private_len: u64 = 0,
@@ -130,7 +130,7 @@ pub @c struct BorgClientConfig {
     pub suite: u16 = 0
 }
 
-pub @c struct BorgClientEvent {
+pub $c struct BorgClientEvent {
     pub link_gen: u64,
     pub seq: u64,
     pub block_id: u64,
@@ -159,7 +159,7 @@ pub @c struct BorgClientEvent {
     pub result_id: [16]u8
 }
 
-pub @c struct BorgClientStats {
+pub $c struct BorgClientStats {
     pub frames_tx: [4]u64,
     pub frames_rx: [4]u64,
     pub bytes_queued: [4]u64,
@@ -175,7 +175,7 @@ pub @c struct BorgClientStats {
     pub srtt_ms: u64
 }
 
-pub @c struct BorgCachedSession {
+pub $c struct BorgCachedSession {
     pub summary: CPtr,
     pub summary_len: u64,
     pub updated_at_ms: u64,
@@ -189,7 +189,7 @@ pub @c struct BorgCachedSession {
     pub session_id: [16]u8
 }
 
-pub @c struct BorgCachedBlock {
+pub $c struct BorgCachedBlock {
     pub block: CPtr,
     pub block_len: u64,
     pub block_id: u64,
@@ -198,13 +198,13 @@ pub @c struct BorgCachedBlock {
 }
 
 // Out-parameter slots: `BorgClient **`, `size_t *` / `uint64_t *`, `uint32_t *`.
-pub @c struct PtrOut {
+pub $c struct PtrOut {
     pub val: u64
 }
-pub @c struct SizeOut {
+pub $c struct SizeOut {
     pub val: u64
 }
-pub @c struct U32Out {
+pub $c struct U32Out {
     pub val: u32
 }
 

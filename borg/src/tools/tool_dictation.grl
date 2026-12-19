@@ -27,7 +27,7 @@ pub const TRIM_PAD_MS: u64 = 200;
 const SERVER_STARTUP_MS: i32 = 30000;
 const TRANSCRIBE_TIMEOUT_MS: i32 = 60000;
 
-@copy pub enum DictState {
+$copy pub enum DictState {
     Idle,
     Listening,
     Transcribing,
@@ -57,7 +57,7 @@ impl DictState {
     }
 }
 
-@copy pub enum DictMode {
+$copy pub enum DictMode {
     PushToTalk,
     Toggle
 }

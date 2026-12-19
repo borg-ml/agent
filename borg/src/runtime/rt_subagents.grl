@@ -930,7 +930,7 @@ fn bool_u8(b: bool) -> u8 {
     0
 }
 
-@copy pub struct MessageStatus {
+$copy pub struct MessageStatus {
     pub message_id: borg_types::Uuid,
     pub to: borg_types::SessionId,
     pub state: DeliveryState,

@@ -409,7 +409,7 @@ pub struct EvalOutcome {
     pub cell_images: json::Value
 }
 
-@copy pub struct ShutdownReport {
+$copy pub struct ShutdownReport {
     // The worker answered `shutdown` and exited 0 by itself.
     pub clean: bool,
     pub exit_code: i64,

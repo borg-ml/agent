@@ -505,7 +505,7 @@ fn leases(t: &mut Tally, st: &DurableStore) -> BorgError!() {
 
 // ---- Effect sandwich and SIGKILL crash recovery -----------------------------------------------
 
-@c struct Argv {
+$c struct Argv {
     a0: CPtr,
     a1: CPtr,
     a2: CPtr

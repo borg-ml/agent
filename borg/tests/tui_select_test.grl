@@ -9,7 +9,7 @@ use tui_term;
 // Selection contracts: chrome never reaches the clipboard or the highlight, wrapped rows rejoin,
 // endpoints survive rewrap, and paste/clipboard/draft behaviour.
 
-@copy struct Stats {
+$copy struct Stats {
     passed: u64,
     failed: u64
 }

@@ -5374,7 +5374,7 @@ fn ptr_off(lo: u64) -> i64 {
     return o;
 }
 
-@copy struct Resolved {
+$copy struct Resolved {
     seg: u64,
     lo: u64,
     hi: u64,
@@ -5429,7 +5429,7 @@ fn in_bounds<a>(buf: &a [u8], seg: u64, at: i64, words: u64) -> bool {
     return (u <= w) && (words <= w - u);
 }
 
-@copy struct ListInfo {
+$copy struct ListInfo {
     seg: u64,
     base: u64,
     at: u64,
@@ -5539,7 +5539,7 @@ fn utf8_ok<a>(b: &a [u8]) -> bool {
 }
 
 // Validator descriptor tables (generated below).
-@copy pub struct FieldDesc {
+$copy pub struct FieldDesc {
     pub kind: u64,
     pub flags: u64,
     pub disc: u64,
@@ -5552,7 +5552,7 @@ fn utf8_ok<a>(b: &a [u8]) -> bool {
     pub sub: u64
 }
 
-@copy pub struct StructDesc {
+$copy pub struct StructDesc {
     pub data_words: u64,
     pub ptr_count: u64,
     pub has_union: bool,
@@ -6263,7 +6263,7 @@ impl Builder {
 }
 
 // Position of a struct being built inside a `Builder` arena (plain data; pass the arena to setters).
-@copy pub struct StructBuilder {
+$copy pub struct StructBuilder {
     pub data: u64,
     pub ptrs: u64,
     pub data_words: u64,
@@ -6370,7 +6370,7 @@ impl StructBuilder {
     }
 }
 
-@copy pub struct ListBuilder {
+$copy pub struct ListBuilder {
     pub start: u64,
     pub length: u64,
     pub step: u64,
@@ -6468,7 +6468,7 @@ const BULK_LANE: u64 = {model.lanes.index("l3Bulk")};
             w(",\n".join(f"    {pascal(v)} = {i}" for i, v in enumerate(e["values"])))
             w("}\n")
         else:
-            w(f"// Open enum: readers keep unknown values.\n@copy pub distinct {n} = u16;")
+            w(f"// Open enum: readers keep unknown values.\n$copy pub distinct {n} = u16;")
             for i, v in enumerate(e["values"]):
                 w(f"pub const {upper(n)}_{upper(v)}: u16 = {i};")
             w("")
@@ -6476,7 +6476,7 @@ const BULK_LANE: u64 = {model.lanes.index("l3Bulk")};
     w(",\n".join(f"    {m.name} = {m.kind}" for m in model.messages))
     w("}\n")
     w("""// Mirrors BorgFrameHeader in native/borg_crypto/borg_crypto.h (16 bytes, no padding).
-pub @c struct FrameHeader {
+pub $c struct FrameHeader {
     pub seq: u64,
     pub stream_id: u16,
     pub payload_len: u16,
@@ -6536,7 +6536,7 @@ impl<a> {n}List<a> {{
     }}
 }}
 
-@copy pub struct {n}ListBuilder {{
+$copy pub struct {n}ListBuilder {{
     pub l: ListBuilder
 }}
 
@@ -6577,7 +6577,7 @@ def gen_grail_struct(model, s):
           f"        m := decode_frame(Kind::{N}.u8().u64(), lane, bytes)?;\n        return {N} {{ s: m.root() }};\n    }}")
     if s.union_fields:
         w(f"    pub fn which(&self) -> u16 {{\n        return self.s.read_u16({dpos}).wrap_u16();\n    }}")
-    bw(f"@copy pub struct {N}Builder {{\n    pub s: StructBuilder\n}}\n")
+    bw(f"$copy pub struct {N}Builder {{\n    pub s: StructBuilder\n}}\n")
     bw(f"impl {N}Builder {{")
     if s.kind:
         bw(f"    pub fn init_root(b: &mut Builder) -> Status!{N}Builder {{\n        r := b.root({s.data_words}, {s.pointers})?;\n"

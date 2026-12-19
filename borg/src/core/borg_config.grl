@@ -38,7 +38,7 @@ pub enum TomlFault: u8 {
     Unsupported = 6
 }
 
-@copy pub struct TomlError {
+$copy pub struct TomlError {
     pub fault: TomlFault,
     pub offset: u64
 }
@@ -591,7 +591,7 @@ impl WarmingMode {
     }
 }
 
-@copy pub struct Capabilities {
+$copy pub struct Capabilities {
     pub multiplayer: bool,
     pub subagents: bool,
     pub autonomous_team: bool,
@@ -631,7 +631,7 @@ impl Capabilities {
     }
 }
 
-@copy pub struct UpdateConfig {
+$copy pub struct UpdateConfig {
     pub auto_install: bool,
     pub check_interval_hours: u64
 }
@@ -1411,7 +1411,7 @@ impl DictationSettings {
     }
 }
 
-@copy pub struct LspSettings {
+$copy pub struct LspSettings {
     pub enabled: bool,
     pub idle_timeout_secs: u64
 }

@@ -97,7 +97,7 @@ fn copy_spans(spans: &StyledSpan[]) -> StyledSpan[] {
 // ---- wrapping ----
 
 // One code point of the text being wrapped: where it is and how wide.
-@copy struct Glyph {
+$copy struct Glyph {
     span: u32,
     start: u32,
     len: u8,
@@ -886,7 +886,7 @@ fn quote_ok(line: &[u8], at: u64, lang: Lang) -> bool {
 // What a rendered row is, for selection and copy: `kind` is one of the LINE_* values, `cont` marks
 // a wrapped continuation of the previous row's source line, `gutter` is the cells before the
 // content and `divider` the column of a split diff's ` │ ` (0 when none).
-@copy pub struct LineInfo {
+$copy pub struct LineInfo {
     pub kind: u8,
     pub cont: bool,
     pub gutter: u64,
@@ -908,7 +908,7 @@ fn mark_rows(infos: &mut LineInfo[], from: u64, to: u64, kind: u8, gutter: u64, 
     }
 }
 
-@copy struct Range {
+$copy struct Range {
     start: u64,
     end: u64
 }
@@ -1029,7 +1029,7 @@ fn numbered_rows(src: &[u8], lang: Lang, width: u64, show_numbers: bool, out: &m
 // ---- unified diffs (§3.6) ----
 
 // `@@ -a[,b] +c[,d] @@`: (old start, old count, new start, new count).
-@copy struct Hunk {
+$copy struct Hunk {
     old: u64,
     old_n: u64,
     new: u64,
@@ -1648,13 +1648,13 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, compact: bool, out: &m
     }
 }
 
-@copy struct Pending {
+$copy struct Pending {
     num: u64,
     start: u64,
     end: u64
 }
 
-@copy struct SplitCtx {
+$copy struct SplitCtx {
     pane: u64,
     nw: u64,
     lang: Lang,
@@ -2785,7 +2785,7 @@ fn heading_level(l: &[u8]) -> u64 {
 }
 
 // A list item: (indent, marker width, ordered number or 0 for bullets), marker width 0 if none.
-@copy struct Item {
+$copy struct Item {
     indent: u64,
     content: u64,
     number: u64,

@@ -19,7 +19,7 @@ use tool_builtins;
 
 extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
 
-@copy struct Tally {
+$copy struct Tally {
     pass: u64,
     fail: u64
 }

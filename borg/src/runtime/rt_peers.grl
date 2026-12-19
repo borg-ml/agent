@@ -554,7 +554,7 @@ pub struct LinkedReply {
 }
 
 // Durable peer registry, outbox and inbound dedup set in `<data_dir>/peers.db`.
-@copy pub struct PeerStore {
+$copy pub struct PeerStore {
     db: u64
 }
 

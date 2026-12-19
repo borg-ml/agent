@@ -36,7 +36,7 @@ pub struct TomlError {
     pub message: string
 }
 
-@copy struct Cursor {
+$copy struct Cursor {
     pos: u64,
     line: u64
 }
@@ -977,7 +977,7 @@ fn parse_semver(s: &[u8]) -> (u64, u64, u64)? {
     (nums[0], nums[1], nums[2])
 }
 
-@copy struct Comparator {
+$copy struct Comparator {
     op: u8,
     major: u64,
     minor: u64,

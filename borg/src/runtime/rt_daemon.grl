@@ -1165,7 +1165,7 @@ fn enc_protocol_error(code: u16, fatal: bool, message: &[u8], offending: u64) ->
 // ---- Runtime state ----------------------------------------------------------------------------
 
 // How a client reaches the daemon.
-@copy enum Wire {
+$copy enum Wire {
     Local,
     Direct,
     Relay
@@ -1333,7 +1333,7 @@ struct ToolResult {
 }
 
 // What a turn is doing between event-loop steps.
-@copy enum Phase {
+$copy enum Phase {
     Idle,
     Stream,
     Tools,
@@ -1346,7 +1346,7 @@ struct ToolResult {
 }
 
 // How a running compaction shrinks the context (Off when none is running).
-@copy enum CompactMode {
+$copy enum CompactMode {
     Off,
     OpenAiApiServer,
     CodexServer,
@@ -1357,7 +1357,7 @@ struct ToolResult {
 }
 
 // Session-owned speculative background compaction lifecycle.
-@copy enum BgCompactPhase {
+$copy enum BgCompactPhase {
     Off,
     Preparing,
     Ready
@@ -1592,7 +1592,7 @@ fn empty_cache_state() -> CacheState {
 }
 
 // How far an ACP turn's setup has got before its prompt is sent.
-@copy enum AcpStage {
+$copy enum AcpStage {
     Idle,
     Init,
     WaitOldSession,
@@ -2696,7 +2696,7 @@ pub struct Daemon {
 }
 
 // A pre-started ACP agent's progress towards a ready session.
-@copy enum WarmState {
+$copy enum WarmState {
     Init,
     Session,
     Ready,

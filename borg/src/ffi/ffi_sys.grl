@@ -47,14 +47,14 @@ pub const BORG_PROC_EXITED: i32 = 1;
 pub const BORG_PROC_SIGNALED: i32 = 2;
 
 // A process identity that survives PID reuse.
-pub @c struct BorgProcId {
+pub $c struct BorgProcId {
     pub pid: u32,
     pub start_ticks: u64,
     pub boot_hash: u64
 }
 
 // `argv`/`envp` are NULL-terminated arrays of `const char *`; `envp` and `cwd` may be null.
-pub @c struct BorgSpawnOpts {
+pub $c struct BorgSpawnOpts {
     pub path: CPtr = CPtr::null(),
     pub argv: CPtr = CPtr::null(),
     pub envp: CPtr = CPtr::null(),
@@ -67,7 +67,7 @@ pub @c struct BorgSpawnOpts {
     pub rlimit_nofile: u64 = 0
 }
 
-pub @c struct BorgProc {
+pub $c struct BorgProc {
     pub id: BorgProcId,
     pub pgid: i64,
     pub stdin_fd: i64,
@@ -75,22 +75,22 @@ pub @c struct BorgProc {
     pub stderr_fd: i64
 }
 
-pub @c struct BorgExitStatus {
+pub $c struct BorgExitStatus {
     pub state: i32,
     pub code: i32
 }
 
 // Out-parameter slots: `BorgTty **`, `BorgFd *`, `size_t *`, `uint32_t *`.
-pub @c struct PtrOut {
+pub $c struct PtrOut {
     pub val: u64
 }
-pub @c struct FdOut {
+pub $c struct FdOut {
     pub val: i64
 }
-pub @c struct SizeOut {
+pub $c struct SizeOut {
     pub val: u64
 }
-pub @c struct U32Out {
+pub $c struct U32Out {
     pub val: u32
 }
 

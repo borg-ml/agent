@@ -1239,7 +1239,7 @@ pub enum Classify: u8 {
     Multiframe = 2
 }
 
-@copy pub struct HoldClassifier {
+$copy pub struct HoldClassifier {
     threshold_ms: u64,
     pub started_ms: u64,
     pub result: Classify
@@ -1280,7 +1280,7 @@ pub enum BurstStep: u8 {
     Cancel = 5
 }
 
-@copy pub struct Burst {
+$copy pub struct Burst {
     use_release: bool,
     pub interval_ms: u64,
     pub max_duration_ms: u64,
@@ -1481,11 +1481,11 @@ pub fn resolve_context_file(configured: &[u8], target_cwd: &[u8]) -> string {
 }
 
 pub fn secs2(ms: u64) -> string {
-    format("{:.2}", ms.f64() / 1000.0)
+    f"{ms.f64() / 1000.0:.2}"
 }
 
 pub fn secs1(ms: u64) -> string {
-    format("{:.1}", ms.f64() / 1000.0)
+    f"{ms.f64() / 1000.0:.1}"
 }
 
 fn file_name(path: &[u8]) -> string {
@@ -2217,7 +2217,7 @@ fn eprint_line(text: &[u8]) {
 }
 
 fn pad2(n: i32) -> string {
-    format("{:02}", n)
+    f"{n:02}"
 }
 
 fn i32_at(buf: &[u8], at: u64) -> i32 {
@@ -2792,7 +2792,7 @@ fn capture_multiframe(rt: &mut Rt, dir: &[u8], use_release: bool, context_file: 
         if step == BurstStep::FrameWithCue {
             announce_burst(rt, use_release);
         }
-        name := format("frame-{:03}.jpg", burst.frames + 1);
+        name := f"frame-{burst.frames + 1:03}.jpg";
         elapsed := now - burst.started_ms;
         path := capture_burst_frame(rt, burst_dir.bytes(), name.bytes())?;
         snapshot := read_context_file(context_file, rt.cli.context_max_age_secs, wall_ms());

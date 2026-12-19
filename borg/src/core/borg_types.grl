@@ -9,11 +9,11 @@ use borg_proto;
 // (`sessionId`, `approvalId`, `agentId`, `checkpointId`, shared work and watcher ids) are
 // single-field nominal structs over `Uuid`: a `distinct` type can only wrap a number.
 
-@copy pub distinct TurnId = u64;
-@copy pub distinct BlockId = u64;
-@copy pub distinct Seq = u64;
-@copy pub distinct LeaseToken = u64;
-@copy pub distinct ProcId = u32;
+$copy pub distinct TurnId = u64;
+$copy pub distinct BlockId = u64;
+$copy pub distinct Seq = u64;
+$copy pub distinct LeaseToken = u64;
+$copy pub distinct ProcId = u32;
 
 impl Seq {
     pub fn next(self) -> Seq {
@@ -31,7 +31,7 @@ pub enum ParseFault: u8 {
     Variant = 4
 }
 
-@copy pub struct ParseError {
+$copy pub struct ParseError {
     pub fault: ParseFault,
     pub at: u64
 }
@@ -89,7 +89,7 @@ pub fn hex_decode(text: &str) -> ParseError!u8[] {
 
 // ---- UUID (RFC 9562), with UUIDv7 construction ------------------------------------------------
 
-@copy pub struct Uuid {
+$copy pub struct Uuid {
     pub bytes: [16]u8
 }
 
@@ -219,27 +219,27 @@ impl Uuid {
     }
 }
 
-@copy pub struct SessionId {
+$copy pub struct SessionId {
     pub uuid: Uuid
 }
 
-@copy pub struct ApprovalId {
+$copy pub struct ApprovalId {
     pub uuid: Uuid
 }
 
-@copy pub struct SubagentId {
+$copy pub struct SubagentId {
     pub uuid: Uuid
 }
 
-@copy pub struct WorkId {
+$copy pub struct WorkId {
     pub uuid: Uuid
 }
 
-@copy pub struct WatchId {
+$copy pub struct WatchId {
     pub uuid: Uuid
 }
 
-@copy pub struct UndoId {
+$copy pub struct UndoId {
     pub uuid: Uuid
 }
 
@@ -280,7 +280,7 @@ impl UndoId {
 }
 
 // A SHA-256 content digest (undo CAS pre-hashes, blob hashes).
-@copy pub struct Digest {
+$copy pub struct Digest {
     pub bytes: [32]u8
 }
 

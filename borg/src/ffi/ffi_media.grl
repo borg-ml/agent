@@ -74,19 +74,19 @@ pub enum BorgDictAccel: i32 {
 }
 
 // Library-owned byte buffer (`borg_buf`); release with borg_buf_free.
-pub @c struct BorgBuf {
+pub $c struct BorgBuf {
     pub data: CMutPtr,
     pub len: u64
 }
 
 // Decoded straight-alpha RGBA8 image (`borg_img`, stride = width * 4); release with borg_img_free.
-pub @c struct BorgImg {
+pub $c struct BorgImg {
     pub width: u32,
     pub height: u32,
     pub rgba: CMutPtr
 }
 
-pub @c struct BorgWavInfo {
+pub $c struct BorgWavInfo {
     pub format: u16,
     pub channels: u16,
     pub sample_rate: u32,
@@ -95,7 +95,7 @@ pub @c struct BorgWavInfo {
     pub data_len: u64
 }
 
-pub @c struct BorgAudioLevel {
+pub $c struct BorgAudioLevel {
     pub rms: f32,
     pub peak: f32,
     pub rms_dbfs: f32,
@@ -103,7 +103,7 @@ pub @c struct BorgAudioLevel {
 }
 
 // Energy VAD: the first four fields are configuration, the rest is state (borg_vad_init).
-pub @c struct BorgVad {
+pub $c struct BorgVad {
     margin_db: f32,
     min_speech_dbfs: f32,
     pub attack_frames: u32,
@@ -115,7 +115,7 @@ pub @c struct BorgVad {
 }
 
 // Located dictation model and runtime; the path fields are NUL-terminated.
-pub @c struct BorgDictRuntime {
+pub $c struct BorgDictRuntime {
     pub model: BorgDictModel,
     pub accel: BorgDictAccel,
     pub model_installed: i32,
@@ -131,7 +131,7 @@ pub @c struct BorgDictRuntime {
 }
 
 // A transcription; `text` is library-owned UTF-8 released by borg_dict_result_free.
-pub @c struct BorgDictResult {
+pub $c struct BorgDictResult {
     pub text: CMutPtr,
     pub http_status: i32,
     pub audio_ms: f64,
@@ -140,7 +140,7 @@ pub @c struct BorgDictResult {
     rtfx: f64
 }
 
-pub @c struct BorgCuaCaps {
+pub $c struct BorgCuaCaps {
     pub platform: i32,
     pub wayland: i32,
     pub x11: i32,
@@ -163,13 +163,13 @@ pub @c struct BorgCuaCaps {
 }
 
 // Out-parameter slots: an object (`T **`), `uint32_t *`, an enum (`borg_dict_model *`, ...).
-pub @c struct PtrOut {
+pub $c struct PtrOut {
     pub val: u64
 }
-pub @c struct U32Out {
+pub $c struct U32Out {
     pub val: u32
 }
-pub @c struct I32Out {
+pub $c struct I32Out {
     pub val: i32
 }
 

@@ -5,7 +5,7 @@ use tui_term;
 use tui_render;
 use tui_export;
 
-@copy struct Stats {
+$copy struct Stats {
     passed: u64,
     failed: u64
 }

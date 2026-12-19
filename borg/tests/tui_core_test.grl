@@ -6,7 +6,7 @@ use tui_term;
 // Contracts of the TUI core: zero idle bytes, exact terminal mode teardown, input decoding across
 // chunk boundaries, and width-exact rendering.
 
-@copy struct Stats {
+$copy struct Stats {
     passed: u64,
     failed: u64
 }
