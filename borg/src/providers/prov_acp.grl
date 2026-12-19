@@ -811,29 +811,31 @@ impl AcpClient {
             if let Some(modes) = r.get("modes") {
                 self.current_mode = prov_types::text_of(modes, "currentModeId");
             }
-            if let Some(models) = r.get("models") {
-                if let Some(list) = models.get("availableModels") {
-                    self.models.clear();
+            // Antigravity sends both lists. Only models.availableModels carries the effort
+            // suffixes used by session/set_model; the config picker has bare model names.
+            self.models.clear();
+            if self.vendor.config_model {
+                if let Some(list) = r.get("configOptions") {
                     for i in list.len() {
-                        if let Some(m) = list.at(i) {
-                            self.models.push(prov_types::text_of(m, "modelId"));
+                        if let Some(opt) = list.at(i) {
+                            if prov_types::text_of(opt, "category") != "model" {
+                                continue;
+                            }
+                            if let Some(values) = opt.get("options") {
+                                for j in values.len() {
+                                    if let Some(v) = values.at(j) {
+                                        self.models.push(prov_types::text_of(v, "value"));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            if let Some(list) = r.get("configOptions") {
-                for i in list.len() {
-                    if let Some(opt) = list.at(i) {
-                        if prov_types::text_of(opt, "category") != "model" {
-                            continue;
-                        }
-                        if let Some(values) = opt.get("options") {
-                            self.models.clear();
-                            for j in values.len() {
-                                if let Some(v) = values.at(j) {
-                                    self.models.push(prov_types::text_of(v, "value"));
-                                }
-                            }
+            } else if let Some(models) = r.get("models") {
+                if let Some(list) = models.get("availableModels") {
+                    for i in list.len() {
+                        if let Some(m) = list.at(i) {
+                            self.models.push(prov_types::text_of(m, "modelId"));
                         }
                     }
                 }

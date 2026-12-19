@@ -415,7 +415,12 @@ fn chat_suite(t: &mut Suite) {
         "clamp: no ladder maps ultra"
     );
     mut acp := prov_acp::AcpClient::new(prov_acp::antigravity());
-    acp.models.push("gemini-4-neon-high".text());
+    _ := acp.new_session("/tmp", &prov_acp::McpServerSpec[], "");
+    mut events := prov_acp::AcpEvent[];
+    acp.handle(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessionId\":\"neon\",\"models\":{\"availableModels\":[{\"modelId\":\"gemini-4-neon-high\"},{\"modelId\":\"gemini-4-neon-xhigh\"}]},\"configOptions\":[{\"category\":\"model\",\"options\":[{\"value\":\"gemini-4-neon\"}]}]}}",
+        &mut events
+    );
     line := acp.set_model_effort("gemini-4-neon", "high") ?? "".text();
     t.check(
         line.contains("\"modelId\":\"gemini-4-neon-high\""),
@@ -423,7 +428,6 @@ fn chat_suite(t: &mut Suite) {
     );
     again := acp.set_model_effort("gemini-4-neon-high", "high") ?? "".text();
     t.check(again.contains("\"modelId\":\"gemini-4-neon-high\""), "acp: suffix not doubled");
-    acp.models.push("gemini-4-neon-xhigh".text());
     clamped := acp.set_model_effort("gemini-4-neon", "max") ?? "".text();
     t.check(
         clamped.contains("\"modelId\":\"gemini-4-neon-xhigh\""),

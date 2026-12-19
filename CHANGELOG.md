@@ -4,6 +4,9 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- Antigravity ACP sessions now keep the effort-suffixed model IDs from `models.availableModels`
+  when `agy acp` also advertises bare model names under `configOptions`, so selecting a model
+  and reasoning effort (including `xhigh`) actually applies instead of failing to match.
 
 ## 0.28.0 (2026-12-18)
 - Muse account limits are now reported in `/usage` and Accounts instead of showing as not
