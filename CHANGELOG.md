@@ -4,6 +4,13 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- Multi-account automatic switching now refreshes quota in the background for multi-login
+  subscription lanes (including refreshing idle expired OAuth logins during comparison),
+  balances logins on mid-turn provider transitions and fallbacks, rotates GLM/Kimi/Qwen
+  coding-plan keys even when multiple plans are connected, switches concurrent sessions
+  cleanly when another session already moved off a spent account, clears spent marks after
+  redeeming a banked reset, and treats rejected Anthropic subscription windows over 60 s
+  and exhausted 429 retries as account-switch triggers.
 - Switching providers or models in a thread that started on an ACP provider (including
   Muse ↔ Gemini, within Muse, and ACP ↔ HTTP, both idle and mid-turn via cancelled steer)
   now closes any mismatched ACP child, spawns the target vendor with canonical history

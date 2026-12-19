@@ -935,7 +935,7 @@ pub fn usage_limit(ev: prov_types::ProviderEvent, status: u64, unified_status: &
         wait = reset - now_secs;
     }
     already_limit := event_code(&ev) == "usage_limit_reached";
-    if !already_limit && (wait < 600) {
+    if !already_limit && !(rejected && (wait > 60)) && (wait < 600) {
         return ev;
     }
     mut msg := "This account's usage limit is reached".to_string();

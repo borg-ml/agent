@@ -10394,6 +10394,9 @@ impl Daemon {
                 }
             } else {
                 self.close_acp_session(si);
+                if self.sessions[si].turn.login.is_none() && self.sessions[si].turn.key_login.is_none() {
+                    self.balance_login(si);
+                }
                 self.open_stream(si);
             }
             return;
@@ -10445,6 +10448,7 @@ impl Daemon {
             if self.is_acp(si) {
                 self.handoff_turn_to_acp(si, b"", &prov_types::ContentPart[], true);
             } else {
+                self.balance_login(si);
                 self.open_stream(si);
             }
             return;
@@ -10498,7 +10502,9 @@ impl Daemon {
             self.fail_turn(si, why);
             return;
         }
-        if !acp && prov_router::quota_exhausted(code) && self.switch_spent_login(si, why, retry_after_secs) {
+        is_quota := prov_router::quota_exhausted(code);
+        is_rate_limit := (code == b"rate_limit_error") || (code == b"rate_limit_exceeded") || (code == b"http_429");
+        if !acp && (is_quota || is_rate_limit) && self.switch_spent_login(si, why, retry_after_secs, is_quota) {
             return;
         }
         // A content refusal is the answer, not a fault of the model to route around.
@@ -10761,18 +10767,72 @@ impl Daemon {
         ok
     }
 
+    fn lane_is_subscription(&self, auth: &prov_auth::AuthManager, lane: prov_auth::Lane, now: u64) -> bool {
+        if prov_auth::oauth_provider(lane).is_some() {
+            return auth.billing_of(lane, now) == "subscription";
+        }
+        auth.key_accounts(lane, .Subscription).len() > 0
+    }
+
+    fn clear_login_spent(&mut self, lane_id: &[u8], account: &[u8]) {
+        mut i := self.login_spent.len();
+        while i > 0 {
+            i -= 1;
+            if (self.login_spent[i].lane.bytes() == lane_id) && (self.login_spent[i].account.bytes() == account) {
+                self.login_spent.remove(i);
+            }
+        }
+    }
+
+    // Schedules non-blocking background quota reads for a multi-account quota lane so automatic
+    // switching stays warm without ever delaying the current turn.
+    fn maybe_refresh_lane_quota(&mut self, lane: prov_auth::Lane, allow_refresh: bool) {
+        if (lane != .Claude) && (lane != .Codex) && (lane != .OpenCode) {
+            return;
+        }
+        auth := self.auth() ?? return;
+        now := prov_auth::now_ms();
+        if !self.lane_is_subscription(&auth, lane, now) || (auth.account_strategy(lane) == .Manual) {
+            return;
+        }
+        views := self.login_views(&auth, lane, now);
+        if views.len() < 2 {
+            return;
+        }
+        id := prov_auth::lane_id(lane).bytes();
+        mut need := false;
+        for v in &views {
+            if let Some(i) = self.find_usage_idx(id, v.name.bytes()) {
+                u := &self.usage[i];
+                stale := (u.error.len() > 0) || (u.ok_ms == 0) || (now >= u.ok_ms + 240000);
+                if stale && (now >= u.attempted_ms + 60000) {
+                    need = true;
+                }
+            } else {
+                need = true;
+            }
+        }
+        if need {
+            self.compare_quota_lanes(&prov_auth::Lane[lane], allow_refresh) ?? ();
+        }
+    }
+
     // Before a turn's first request, moves its provider to another subscription login when the
     // lane's switching strategy says so (legacy `subscription_balance::before_turn`).
     fn balance_login(&mut self, si: u64) {
         lane := self.login_lane(si) ?? return;
         mut auth := self.auth() ?? return;
         now := prov_auth::now_ms();
-        if auth.billing_of(lane, now) != "subscription" {
+        if !self.lane_is_subscription(&auth, lane, now) {
             return;
         }
         strategy := auth.account_strategy(lane);
         quota := (lane != .Glm) && (lane != .Kimi) && (lane != .Qwen) && (lane != .MistralVibe);
         views := self.login_views(&auth, lane, now);
+        if quota {
+            // Never wait on a usage probe to start a turn; kick off async reads for the next turn.
+            self.maybe_refresh_lane_quota(lane, false);
+        }
         target := choose_login(&views, strategy, quota) ?? return;
         if !self.activate_login(&mut auth, lane, target.bytes(), now) {
             return;
@@ -10784,13 +10844,13 @@ impl Daemon {
         }
     }
 
-    // A spent subscription limit moves the turn to another login of the same provider before the
-    // fallback chain; the spent login sits out until its reset.
-    fn switch_spent_login(&mut self, si: u64, why: &[u8], retry_after_secs: u64) -> bool {
+    // A spent subscription limit (or persistent 429 after retries) moves the turn to another login
+    // of the same provider before the fallback chain; the spent login sits out until its reset.
+    fn switch_spent_login(&mut self, si: u64, why: &[u8], retry_after_secs: u64, is_quota: bool) -> bool {
         lane := self.login_lane(si) ?? return false;
         mut auth := self.auth() ?? return false;
         now := prov_auth::now_ms();
-        if (auth.billing_of(lane, now) != "subscription") || (auth.account_strategy(lane) == .Manual) {
+        if !self.lane_is_subscription(&auth, lane, now) || (auth.account_strategy(lane) == .Manual) {
             return false;
         }
         id := prov_auth::lane_id(lane).to_string();
@@ -10804,30 +10864,35 @@ impl Daemon {
         if cur.len() == 0 {
             return false;
         }
-        // An older request must never mark another session's newly selected login spent.
+        // Identify the exact login this turn spent so an older request never marks another
+        // session's newly selected login spent — and still lets this turn move to the new login.
+        mut spent := cur.bytes().text();
         if let Some(login) = &self.sessions[si].turn.key_login {
             registry := prov_auth::key_registry(lane, .Subscription);
-            if (login.scope.bytes() != registry.bytes()) || (login.account != cur) { return false; }
+            if login.scope.bytes() != registry.bytes() { return false; }
+            if login.account.len() > 0 { spent = login.account.bytes().text(); }
         } else if let Some(login) = &self.sessions[si].turn.login {
-            if (login.billing != .Subscription) || (login.account != cur) { return false; }
+            if login.billing != .Subscription { return false; }
+            if login.account.len() > 0 { spent = login.account.bytes().text(); }
         }
         mut k: u64 = 0;
         while k < self.login_spent.len() {
-            if (self.login_spent[k].until_ms <= now) || ((self.login_spent[k].lane == id) && (self.login_spent[k].account == cur)) {
+            if (self.login_spent[k].until_ms <= now) || ((self.login_spent[k].lane == id) && (self.login_spent[k].account == spent)) {
                 self.login_spent.remove(k);
                 continue;
             }
             k += 1;
         }
-        wait_s := if retry_after_secs > 0 { retry_after_secs.min(604800) } else { 3600 };
-        self.login_spent.push(LoginSpent { lane: id.bytes().text(), account: cur.bytes().text(), until_ms: now + (wait_s * 1000) });
+        default_wait: u64 = if is_quota { 3600 } else { 120 };
+        wait_s := if retry_after_secs > 0 { retry_after_secs.min(604800) } else { default_wait };
+        self.login_spent.push(LoginSpent { lane: id.bytes().text(), account: spent.bytes().text(), until_ms: now + (wait_s * 1000) });
         mut i := NO_LOGIN;
         for k, v in &views {
             tried := f"login:{id}:{v.name}";
-            if v.active || (v.headroom == 0) || self.sessions[si].turn.tried_routes.contains(&tried) {
+            if (v.name == spent) || (v.headroom == 0) || self.sessions[si].turn.tried_routes.contains(&tried) {
                 continue;
             }
-            if (i == NO_LOGIN) || better_headroom(v, &views[i]) {
+            if (i == NO_LOGIN) || better_headroom(v, &views[i]) || ((v.headroom == views[i].headroom) && v.active && !views[i].active) {
                 i = k;
             }
         }
@@ -10835,18 +10900,25 @@ impl Daemon {
             return false;
         }
         next := views[i].name.bytes().text();
-        if !self.activate_login(&mut auth, lane, next.bytes(), now) {
+        if (next != cur) && !self.activate_login(&mut auth, lane, next.bytes(), now) {
             return false;
         }
         self.sessions[si].turn.login = None;
         self.sessions[si].turn.key_login = None;
         self.sessions[si].turn.codex_turn_state = "".text();
         self.sessions[si].turn.auth_refreshed = false;
-        self.sessions[si].turn.tried_routes.push(f"login:{id}:{cur}");
-        self.sessions[si].turn.tried_routes.push(f"login:{id}:{next}");
+        self.sessions[si].turn.retries = 0;
+        spent_key := f"login:{id}:{spent}";
+        if !self.sessions[si].turn.tried_routes.contains(&spent_key) {
+            self.sessions[si].turn.tried_routes.push(spent_key);
+        }
+        next_key := f"login:{id}:{next}";
+        if !self.sessions[si].turn.tried_routes.contains(&next_key) {
+            self.sessions[si].turn.tried_routes.push(next_key);
+        }
         turn := self.sessions[si].turn.id;
         self.drop_step(si);
-        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{prov_auth::lane_label(lane)} login {cur} is out of quota ({why.text()}); continuing this turn on {next}".bytes(), b"login_switch");
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{prov_auth::lane_label(lane)} login {spent} is out of quota ({why.text()}); continuing this turn on {next}".bytes(), b"login_switch");
         self.open_stream(si);
         true
     }
@@ -10932,6 +11004,7 @@ impl Daemon {
             if self.is_acp(si) {
                 self.handoff_turn_to_acp(si, b"", &prov_types::ContentPart[], true);
             } else {
+                self.balance_login(si);
                 self.open_stream(si);
             }
             return true;
@@ -11183,6 +11256,9 @@ impl Daemon {
         self.sessions[si].turn.phase = Phase::Idle;
         if (self.sessions[si].acp.len() > 0) && ((self.sessions[si].acp_auth_gen != self.acp_auth_gen) || !self.is_acp(si) || !self.acp_vendor_matches(si)) {
             self.close_acp_session(si);
+        }
+        if let Some(lane) = self.login_lane(si) {
+            self.maybe_refresh_lane_quota(lane, true);
         }
         mut ai: u64 = 0;
         while ai < self.sessions[si].approvals.len() {
@@ -17953,6 +18029,9 @@ impl Daemon {
             self.close_acp_session(si);
             self.clear_acp_turn_state(si);
             self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
+            if self.sessions[si].turn.login.is_none() && self.sessions[si].turn.key_login.is_none() {
+                self.balance_login(si);
+            }
             self.open_stream(si);
             return;
         }
@@ -22670,12 +22749,18 @@ impl Daemon {
         derr(f"unknown method {method.text()}".bytes())
     }
 
-    // Only read already connected subscriptions; no provider turn, refresh, or selection write.
-    // Fill four slots at a time and let the picker request the next batch as results arrive.
+    // Reads quota for already connected subscriptions without changing selection or billing.
+    // Fill four slots at a time; when `allow_refresh` is true, refreshes expired idle OAuth
+    // logins (guarded by the 60s attempt cooldown) so secondary accounts stay comparable.
     fn compare_quota(&mut self) -> DaemonError!() {
+        self.compare_quota_lanes(&prov_auth::Lane[.Claude, .Codex, .OpenCode, .MistralVibe], true)
+    }
+
+    fn compare_quota_lanes(&mut self, lanes: &prov_auth::Lane[], allow_refresh: bool) -> DaemonError!() {
         now := prov_auth::now_ms();
         auth := self.auth()?;
-        for lane in prov_auth::Lane[.Claude, .Codex, .OpenCode, .MistralVibe] {
+        for lane_ref in lanes {
+            lane := lane_ref.*;
             id := prov_auth::lane_id(lane).bytes();
             for v in self.login_views(&auth, lane, now) {
                 if self.quota_reads.len() >= 4 { return (); }
@@ -22688,7 +22773,7 @@ impl Daemon {
                 }
                 if pending { continue; }
                 mut reader := self.auth()?;
-                base := self.cfg.provider_base.bytes();
+                base := self.cfg.provider_base.bytes().copy();
                 mut request: prov_types::HttpRequest;
                 if let Some(p) = prov_auth::oauth_provider(lane) {
                     match reader.scope_subscription(p, v.name.bytes(), now) {
@@ -22698,21 +22783,38 @@ impl Daemon {
                         },
                         _ => {}
                     }
+                    mut resolved: prov_auth::Credential? = None;
+                    mut res_err := "".to_string();
                     match reader.resolve(p, now) {
                         cred: prov_auth::Credential => {
-                            if (cred.billing != .Subscription) || (cred.account != v.name) { continue; }
-                            request = prov_login::quota_request(lane, cred.expose_secret().bytes(), cred.account_id.bytes(), base);
+                            resolved = Some(cred);
                         },
                         e: prov_auth::AuthError => {
-                            if e.code() != "not_configured" { self.record_usage_err(id, v.name.bytes(), e.message().bytes(), now); }
-                            continue;
+                            if e.code() == "refresh_required" {
+                                if allow_refresh {
+                                    match prov_router::ensure_fresh_credential(&reader, p, &base, now) {
+                                        cred2: prov_auth::Credential => { resolved = Some(cred2); },
+                                        e2: prov_auth::AuthError => { res_err = e2.message(); }
+                                    }
+                                }
+                            } else if e.code() != "not_configured" {
+                                res_err = e.message();
+                            }
                         }
                     }
+                    let Some(cred) = resolved else {
+                        if res_err.len() > 0 {
+                            self.record_usage_err(id, v.name.bytes(), res_err.bytes(), now);
+                        }
+                        continue;
+                    };
+                    if (cred.billing != .Subscription) || (cred.account != v.name) { continue; }
+                    request = prov_login::quota_request(lane, cred.expose_secret().bytes(), cred.account_id.bytes(), &base);
                 } else {
                     registry := prov_auth::key_registry(lane, .Subscription);
                     key := reader.key_account_secret(registry.bytes(), v.name.bytes());
                     if key.len() == 0 { continue; }
-                    request = prov_login::quota_request(lane, key.bytes(), b"", base);
+                    request = prov_login::quota_request(lane, key.bytes(), b"", &base);
                 }
                 mut limits := prov_router::default_limits();
                 limits.max_body = 1048576;
@@ -23428,6 +23530,7 @@ impl Daemon {
             };
             (ok, outcome, msg) := classify_codex_redeem(&resp);
             if ok {
+                self.clear_login_spent(b"openai", account.bytes());
                 self.fetch_usage(b"openai", account.bytes(), true) ?? ();
             }
             report := self.build_usage_report(b"openai", account.bytes(), si, false);
@@ -23470,6 +23573,7 @@ impl Daemon {
         };
         (ok, outcome, msg) := classify_claude_redeem(&resp);
         if ok {
+            self.clear_login_spent(b"claude", account.bytes());
             self.fetch_usage(b"claude", account.bytes(), true) ?? ();
         }
         report := self.build_usage_report(b"claude", account.bytes(), si, false);

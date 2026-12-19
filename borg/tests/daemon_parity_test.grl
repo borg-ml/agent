@@ -1756,6 +1756,199 @@ fn test_login_choice(t: &mut Tally) {
     check(t, (rt_daemon::choose_login(&rot, .SoonestReset, false) ?? "".to_string()) == "b", "logins: plans without quota rotate to the longest-waiting login");
 }
 
+
+// Multi-account parity: background quota refresh (including expired idle OAuth logins),
+// concurrent-session spent-login failover, and multi-provider coding-plan key rotation.
+fn test_multi_account_switching_and_quota(t: &mut Tally) {
+    root := tmp_root("multi_acct");
+    srv_py := f"{root}/acct_mock.py";
+    log_path := f"{root}/calls.log";
+    script := "import json, os, sys, threading, time, http.server\n"
+        + "LOG = sys.argv[1]\n"
+        + "LOCK = threading.Lock()\n"
+        + "def rec(line):\n"
+        + "    with LOCK:\n"
+        + "        with open(LOG, 'a', encoding='utf-8') as f: f.write(line + '\\n')\n"
+        + "def sse_anth(text):\n"
+        + "    evs = [\n"
+        + "        ('message_start', {'type':'message_start','message':{'id':'m1','type':'message','role':'assistant','model':'claude-opus-5-5','content':[],'stop_reason':None,'stop_sequence':None,'usage':{'input_tokens':1,'output_tokens':1}}}),\n"
+        + "        ('content_block_start', {'type':'content_block_start','index':0,'content_block':{'type':'text','text':''}}),\n"
+        + "        ('content_block_delta', {'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':text}}),\n"
+        + "        ('content_block_stop', {'type':'content_block_stop','index':0}),\n"
+        + "        ('message_delta', {'type':'message_delta','delta':{'stop_reason':'end_turn','stop_sequence':None},'usage':{'output_tokens':4}}),\n"
+        + "        ('message_stop', {'type':'message_stop'})\n"
+        + "    ]\n"
+        + "    return ''.join('event: %s\\ndata: %s\\n\\n' % (k, json.dumps(v)) for k, v in evs).encode()\n"
+        + "def sse_chat(text):\n"
+        + "    c1 = {'id':'c1','choices':[{'index':0,'delta':{'role':'assistant','content':text},'finish_reason':None}]}\n"
+        + "    c2 = {'id':'c1','choices':[{'index':0,'delta':{},'finish_reason':'stop'}],'usage':{'prompt_tokens':1,'completion_tokens':2}}\n"
+        + "    return ('data: ' + json.dumps(c1) + '\\n\\ndata: ' + json.dumps(c2) + '\\n\\ndata: [DONE]\\n\\n').encode()\n"
+        + "class H(http.server.BaseHTTPRequestHandler):\n"
+        + "    protocol_version = 'HTTP/1.1'\n"
+        + "    def log_message(self, *a): pass\n"
+        + "    def reply(self, code, ctype, data, extra=None):\n"
+        + "        self.send_response(code)\n"
+        + "        self.send_header('content-type', ctype)\n"
+        + "        self.send_header('content-length', str(len(data)))\n"
+        + "        self.send_header('connection', 'close')\n"
+        + "        for k, v in (extra or {}).items(): self.send_header(k, v)\n"
+        + "        self.end_headers()\n"
+        + "        self.wfile.write(data)\n"
+        + "    def do_GET(self):\n"
+        + "        auth = self.headers.get('authorization', '')\n"
+        + "        rec('GET ' + self.path + ' ' + auth)\n"
+        + "        if self.path.startswith('/api/oauth/usage'):\n"
+        + "            if 'ALPHA' in auth:\n"
+        + "                doc = {'five_hour': {'utilization': 95, 'resets_at': '2030-01-01T05:00:00Z'}, 'seven_day': {'utilization': 95, 'resets_at': '2030-01-07T00:00:00Z'}}\n"
+        + "            elif 'BETA-FRESH' in auth:\n"
+        + "                doc = {'five_hour': {'utilization': 10, 'resets_at': '2030-01-01T04:00:00Z'}, 'seven_day': {'utilization': 10, 'resets_at': '2030-01-05T00:00:00Z'}}\n"
+        + "            else:\n"
+        + "                return self.reply(401, 'application/json', json.dumps({'error':'unauthorized'}).encode())\n"
+        + "            return self.reply(200, 'application/json', json.dumps(doc).encode())\n"
+        + "        self.reply(404, 'application/json', b'{}')\n"
+        + "    def do_POST(self):\n"
+        + "        n = int(self.headers.get('content-length') or 0)\n"
+        + "        raw = self.rfile.read(n).decode('utf-8', 'replace')\n"
+        + "        auth = self.headers.get('authorization', '')\n"
+        + "        rec('POST ' + self.path + ' ' + auth)\n"
+        + "        if self.path.startswith('/v1/oauth/token'):\n"
+        + "            if 'rt-BETA' in raw:\n"
+        + "                return self.reply(200, 'application/json', json.dumps({'access_token':'sk-ant-oat-BETA-FRESH','refresh_token':'rt-BETA-2','expires_in':3600}).encode())\n"
+        + "            return self.reply(400, 'application/json', json.dumps({'error':'invalid_grant'}).encode())\n"
+        + "        if self.path.startswith('/v1/messages'):\n"
+        + "            if ('FORCE_429_ALPHA' in raw) and ('ALPHA' in auth):\n"
+        + "                if 'SLOW_429' in raw: time.sleep(0.25)\n"
+        + "                reset_ts = str(int(time.time()) + 300)\n"
+        + "                return self.reply(429, 'application/json', json.dumps({'type':'error','error':{'type':'rate_limit_error','message':'quota hit'}}).encode(), {'anthropic-ratelimit-unified-status':'rejected','anthropic-ratelimit-unified-reset':reset_ts})\n"
+        + "            return self.reply(200, 'text/event-stream', sse_anth('CLAUDE_OK:' + auth))\n"
+        + "        if self.path.startswith('/v1/chat/completions'):\n"
+        + "            if ('GLM_SPENT_A' in raw) and ('sk-glm-a' in auth):\n"
+        + "                return self.reply(429, 'application/json', json.dumps({'error':{'code':'usage_limit_reached','message':'glm a spent'}}).encode())\n"
+        + "            return self.reply(200, 'text/event-stream', sse_chat('CHAT_OK:' + auth))\n"
+        + "        self.reply(404, 'application/json', b'{}')\n"
+        + "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)\n"
+        + "print(json.dumps({'url': 'http://127.0.0.1:%d' % srv.server_address[1]}), flush=True)\n"
+        + "threading.Thread(target=srv.serve_forever, daemon=True).start()\n"
+        + "sys.stdin.read()\n";
+    fs::write(srv_py.bytes(), &script) ?? panic("write acct_mock.py");
+    mut argv := string["python3".to_string(), srv_py.bytes().text(), log_path.bytes().text()];
+    mut child := prov_router::spawn_child(&argv, b"").expect("spawn acct mock");
+    line := child.read_line(10000) ?? "".to_string();
+    doc := prov_types::parse_json(line.bytes()) ?? json::Value::Null;
+    mock_url := prov_types::text_of(&doc, b"url");
+    check(t, mock_url.len() > 0, "multi_acct: mock server started");
+
+    // Set up two Claude OAuth subscription logins: alpha (fresh) and beta (expired access token, valid refresh token).
+    now_ms := prov_auth::now_ms();
+    alpha_dir := f"{root}/home/.borg/accounts/claude/alpha";
+    beta_dir := f"{root}/home/.borg/accounts/claude/beta";
+    fs::create_dir_all(alpha_dir.bytes()) ?? ();
+    fs::create_dir_all(beta_dir.bytes()) ?? ();
+    prov_auth::write_secret_file(
+        &f"{alpha_dir}/.credentials.json",
+        &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-ALPHA\",\"refreshToken\":\"rt-ALPHA\",\"expiresAt\":{now_ms + 3600000},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}},\"borgClaudeSubscription\":{{\"accountUuid\":\"acct-alpha\",\"organizationUuid\":\"org-alpha\"}}}}".bytes()
+    ) ?? ();
+    prov_auth::write_secret_file(
+        &f"{beta_dir}/.credentials.json",
+        &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-BETA-OLD\",\"refreshToken\":\"rt-BETA\",\"expiresAt\":{now_ms - 60000},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}},\"borgClaudeSubscription\":{{\"accountUuid\":\"acct-beta\",\"organizationUuid\":\"org-beta\"}}}}".bytes()
+    ) ?? ();
+    prov_auth::write_secret_file(
+        &f"{root}/home/.borg/credentials.json",
+        &f"{{\"claude_auth_mode\":\"subscription\",\"claude_subscription_config_dir\":\"{alpha_dir}\",\"claude_account_alpha\":\"{alpha_dir}\",\"claude_account_beta\":\"{beta_dir}\",\"claude_account_strategy\":\"headroom\",\"glm_account\":\"glm_a\",\"glm_account_glm_a\":\"sk-glm-a\",\"glm_account_glm_b\":\"sk-glm-b\",\"kimi_account\":\"kimi_a\",\"kimi_account_kimi_a\":\"sk-kimi-a\",\"kimi_account_kimi_b\":\"sk-kimi-b\",\"active_subscription\":\"kimi\"}}".bytes()
+    ) ?? ();
+
+    mut cfg := daemon_cfg(&root, &mock_url);
+    cfg.provider = "claude".to_string();
+    cfg.model = "claude-opus-5-5".to_string();
+    mut env1 := prov_types::Header[];
+    for h in &cfg.env {
+        if (h.name == "BORG_CLAUDE_CONFIG_DIR") || (h.name == "CLAUDE_CONFIG_DIR") {
+            env1.push(prov_types::Header { name: h.name.bytes().text(), value: "".to_string() });
+        } else {
+            env1.push(prov_types::Header { name: h.name.bytes().text(), value: h.value.bytes().text() });
+        }
+    }
+    cfg.env = env1;
+    mut d := rt_daemon::Daemon::start(cfg).expect("multi_acct daemon start");
+
+    // 1. Multi-provider coding plans: GLM rotates its two keys even while active_subscription == "kimi",
+    //    and fails over on 429 usage_limit_reached without crossing billing.
+    mut g_raw := u8[0; 16]; g_raw[0] = 0x71;
+    gsi := d.create_session(&g_raw, f"{root}/ws".bytes(), b"glm", b"glm", b"glm-5").expect("glm sess");
+    d.submit_prompt(gsi, b"glm turn 1", false);
+    check(t, spin_idle(&mut d, gsi, 10000), "multi_acct: glm turn 1 completed");
+    d.submit_prompt(gsi, b"glm turn 2", false);
+    check(t, spin_idle(&mut d, gsi, 10000), "multi_acct: glm turn 2 completed");
+    d.submit_prompt(gsi, b"GLM_SPENT_A glm turn 3", false);
+    check(t, spin_idle(&mut d, gsi, 10000), "multi_acct: glm turn 3 failed over on spent key");
+    g_log := read_text(&log_path);
+    check(t, contains(g_log.bytes(), b"Bearer sk-glm-a") && contains(g_log.bytes(), b"Bearer sk-glm-b"), f"multi_acct: GLM rotated both keys while kimi is active_subscription ({g_log})");
+
+    // 2. Claude Turn 1 starts immediately on alpha; complete_turn refreshes idle expired beta OAuth
+    //    and fetches both accounts' quota in the background; Turn 2 automatically moves to beta.
+    mut c_raw := u8[0; 16]; c_raw[0] = 0x72;
+    csi := d.create_session(&c_raw, f"{root}/ws".bytes(), b"claude", b"claude", b"claude-opus-5-5").expect("claude sess");
+    d.submit_prompt(csi, b"claude turn 1", false);
+    check(t, spin_idle(&mut d, csi, 10000), "multi_acct: claude turn 1 completed on alpha");
+    // Pump briefly so async background quota reads settle.
+    q_dead := now() + 5000;
+    while now() < q_dead {
+        d.step(15);
+        log_now := read_text(&log_path);
+        if contains(log_now.bytes(), b"/api/oauth/usage") && contains(log_now.bytes(), b"Bearer sk-ant-oat-BETA-FRESH") && contains(log_now.bytes(), b"Bearer sk-ant-oat-ALPHA") {
+            // One more small spin so step_quota_reads records the JSON body.
+            for _ in 10 { d.step(10); }
+            break;
+        }
+    }
+    d.submit_prompt(csi, b"claude turn 2", false);
+    check(t, spin_idle(&mut d, csi, 10000), "multi_acct: claude turn 2 completed");
+    c_log := read_text(&log_path);
+    check(t, contains(c_log.bytes(), b"POST /v1/oauth/token") && contains(c_log.bytes(), b"/api/oauth/usage") && contains(c_log.bytes(), b"POST /v1/messages?beta=true Bearer sk-ant-oat-BETA-FRESH"), f"multi_acct: idle refresh-required beta refreshed and auto-selected for turn 2 ({c_log})");
+
+    // 3. Concurrent-session spent failover: both sA (slow 429) and sB (fast 429) start on alpha;
+    //    sB switches global selection to beta first, and sA must ALSO fail over to beta (not fail!).
+    d.shutdown();
+
+    // Fresh daemon with cold cache so both concurrent sessions start on alpha simultaneously!
+    prov_auth::write_secret_file(
+        &f"{root}/home/.borg/credentials.json",
+        &f"{{\"claude_auth_mode\":\"subscription\",\"claude_subscription_config_dir\":\"{alpha_dir}\",\"claude_account_alpha\":\"{alpha_dir}\",\"claude_account_beta\":\"{beta_dir}\",\"claude_account_strategy\":\"drain\"}}".bytes()
+    ) ?? ();
+    mut cfg2 := daemon_cfg(&f"{root}/d2", &mock_url);
+    cfg2.provider = "claude".to_string();
+    cfg2.model = "claude-opus-5-5".to_string();
+    // Point HOME/BORG_HOME to the same root/home so it shares the two Claude accounts.
+    mut env2 := prov_types::Header[];
+    for h in &cfg2.env {
+        if (h.name == "HOME") { env2.push(prov_types::Header { name: "HOME".to_string(), value: f"{root}/home" }); }
+        else if (h.name == "BORG_HOME") { env2.push(prov_types::Header { name: "BORG_HOME".to_string(), value: f"{root}/home/.borg" }); }
+        else if (h.name == "BORG_CLAUDE_CONFIG_DIR") || (h.name == "CLAUDE_CONFIG_DIR") { env2.push(prov_types::Header { name: h.name.bytes().text(), value: "".to_string() }); }
+        else { env2.push(prov_types::Header { name: h.name.bytes().text(), value: h.value.bytes().text() }); }
+    }
+    cfg2.env = env2;
+    mut d2 := rt_daemon::Daemon::start(cfg2).expect("multi_acct d2 start");
+    mut rA := u8[0; 16]; rA[0] = 0x73;
+    mut rB := u8[0; 16]; rB[0] = 0x74;
+    sA := d2.create_session(&rA, f"{root}/ws".bytes(), b"concA", b"claude", b"claude-opus-5-5").expect("sA");
+    sB := d2.create_session(&rB, f"{root}/ws".bytes(), b"concB", b"claude", b"claude-opus-5-5").expect("sB");
+    d2.submit_prompt(sA, b"FORCE_429_ALPHA SLOW_429 from A", false);
+    d2.submit_prompt(sB, b"FORCE_429_ALPHA fast from B", false);
+    dead_c := now() + 15000;
+    while now() < dead_c {
+        d2.step(10);
+        if !d2.session_busy(sA) && !d2.session_busy(sB) { break; }
+    }
+    check(t, !d2.session_busy(sA) && !d2.session_busy(sB), "multi_acct: both concurrent sessions settled");
+    jA := journal(&d2, &rA);
+    jB := journal(&d2, &rB);
+    check(t, contains(jA.text.bytes(), b"CLAUDE_OK:Bearer sk-ant-oat-BETA-FRESH") && contains(jB.text.bytes(), b"CLAUDE_OK:Bearer sk-ant-oat-BETA-FRESH"), f"multi_acct: both concurrent sessions failed over from spent alpha to beta (A={jA.text}, B={jB.text})");
+
+    d2.shutdown();
+    child.close(2000);
+    rm_rf(root.bytes());
+}
+
 fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     // 1. Model-only session creation and settings updates infer the matching provider.
     root := tmp_root("self-update");
@@ -2398,6 +2591,7 @@ fn main() -> u64 {
     test_peers(&mut t, &mock);
     test_self_update_and_provider_infer(&mut t, &mock);
     test_login_choice(&mut t);
+    test_multi_account_switching_and_quota(&mut t);
     test_agent_mcp_bridge(&mut t, &mock);
     test_sota_compaction_reasoning_diff_and_warming(&mut t, &mock);
     test_background_compaction(&mut t, &mock);

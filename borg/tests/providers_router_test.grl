@@ -270,6 +270,11 @@ fn transport_suite(t: &mut Suite) {
         .RateLimited(r) => { t.check((r.code == "usage_limit_reached") && r.message.contains("resets in 2d 0h"), "429: a rejected subscription window is a spent quota"); },
         _ => { t.check(false, "429: a rejected subscription window is a spent quota"); }
     }
+    mid_rej := prov_router::usage_limit(prov_types::http_error_event(429, b"300", b"rate_limit_error", b"x"), 429, b"rejected", b"1000000300", 300, 1000000000);
+    match mid_rej {
+        .RateLimited(r) => { t.check((r.code == "usage_limit_reached") && (r.retry_after_secs == 300), "429: rejected subscription window >60s triggers usage_limit_reached"); },
+        _ => { t.check(false, "429: rejected subscription window >60s triggers usage_limit_reached"); }
+    }
     short := prov_router::usage_limit(prov_types::http_error_event(429, b"7", b"rate_limit_error", b"x"), 429, b"", b"", 7, 1000000000);
     match short {
         .RateLimited(r) => { t.check(r.code == "rate_limit_error", "429: a short Retry-After stays transient"); },
