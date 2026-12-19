@@ -21,6 +21,8 @@ use net_tunnel;
 use net_push;
 use prov_types;
 use prov_router;
+use process;
+extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
 use rt_durable;
 use tui_app;
 use relay_main;
@@ -611,6 +613,7 @@ fn main() -> u64 {
     test_acp(&mut t, &mock);
     test_muse_acp(&mut t, &mock);
     test_acp_model_selection_errors(&mut t, &mock);
+    test_acp_vendor_transitions(&mut t, &mock);
     test_jsonrpc(&mut t, &mock);
     test_relay_pairing(&mut t);
     test_recovery(&mut t, &mock);
@@ -1201,6 +1204,176 @@ fn test_acp_model_selection_errors(t: &mut Tally, mock: &str) {
     check(t, leg_ok, "acp_model_err: legacy ACP provider without advertised models still works");
     d5.shutdown();
 
+    rm_rf(root.bytes());
+}
+
+
+// ---- 4d: ACP vendor & HTTP transitions (Muse <-> Gemini, within Muse, ACP <-> HTTP) ------------
+
+fn configure_session(c: &mut Client, d: &mut rt_daemon::Daemon, sid: &[u8], prov: &[u8], model: &[u8], effort: &[u8]) -> u32 {
+    mut cmd := u8[0; 16];
+    pc := ffi_client::cstring(prov);
+    mc := ffi_client::cstring(model);
+    ec := ffi_client::cstring(effort);
+    unsafe {
+        ffi_client::borg_client_configure_session(
+            c.c,
+            sid.cptr(),
+            pc.cptr(),
+            mc.cptr(),
+            ec.cptr(),
+            CPtr::null(),
+            -1,
+            now(),
+            cmd.cptr_mut()
+        );
+    }
+    ack_status(spin_until_ack(c, d, &cmd, 15000))
+}
+
+fn spin_until_text_count(c: &mut Client, d: &mut rt_daemon::Daemon, needle: &[u8], want: u64, ms: u64) -> bool {
+    deadline := now() + ms;
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+        c.pump();
+        if count_of(&delta_texts(c), needle) >= want {
+            return true;
+        }
+    }
+    false
+}
+
+fn send_steer(c: &mut Client, d: &mut rt_daemon::Daemon, sid: &[u8], text: &[u8]) -> u32 {
+    mut cmd := u8[0; 16];
+    st := ffi_client::cstring(text);
+    unsafe {
+        ffi_client::borg_client_steer_turn(c.c, sid.cptr(), 0, st.cstr(), now(), cmd.cptr_mut());
+    }
+    ack_status(spin_until_ack(c, d, &cmd, 15000))
+}
+
+fn test_acp_vendor_transitions(t: &mut Tally, mock: &str) {
+    root := tmp_root("acp_vendor_trans");
+    rr := absolute(repo_root().bytes());
+    bin_dir := f"{root}/bin";
+    fs::create_dir_all(bin_dir.bytes()) ?? ();
+    muse_rec := f"{root}/muse.ndjson";
+    agy_rec := f"{root}/agy.ndjson";
+    muse_sh := f"#!/bin/sh\nexec python3 {rr}/tools/mock_providers/mock_acp.py acp --vendor muse --record {muse_rec}\n";
+    agy_sh := f"#!/bin/sh\nexec python3 {rr}/tools/mock_providers/mock_acp.py acp --record {agy_rec}\n";
+    fs::write(f"{bin_dir}/muse".bytes(), muse_sh.bytes()) ?? panic("write mock muse");
+    fs::write(f"{bin_dir}/agy".bytes(), agy_sh.bytes()) ?? panic("write mock agy");
+    process::run(&[b"chmod".copy(), b"+x".copy(), f"{bin_dir}/muse".bytes().copy()]).ignore();
+    process::run(&[b"chmod".copy(), b"+x".copy(), f"{bin_dir}/agy".bytes().copy()]).ignore();
+
+    old_path := env::var("PATH") ?? "/usr/bin:/bin".to_string();
+    new_path := f"{bin_dir}:{old_path}";
+    pk := ffi_client::cstring(b"PATH");
+    pv := ffi_client::cstring(new_path.bytes());
+    unsafe { c_setenv(pk.cstr(), pv.cstr(), 1); }
+
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.permission = .Auto;
+    cfg.acp_cmd = "".to_string();
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "acp_trans: client online");
+
+    // 1. Thread starts on Muse, then switches idle Muse -> Gemini -> Muse -> active steer within Muse.
+    sid1 := create_session(&mut c, &mut d, &f"{root}/ws", "muse", "muse-ember-1.1");
+    si1 := d.session_index(&sid1) ?? 0;
+    subscribe(&mut c, &mut d, &sid1);
+    send_prompt(&mut c, &sid1, b"MUSE_TURN_ONE_MARKER");
+    check(t, spin_until_idle(&mut c, &mut d, si1, 20000), "acp_trans: turn 1 on Muse completed");
+    t1 := commit_texts(&c);
+    check(t, contains(&t1, b"Mock Muse reply to: MUSE_TURN_ONE_MARKER"), "acp_trans: turn 1 answered by Muse");
+
+    // Idle Muse -> Gemini (same thread)
+    check(t, configure_session(&mut c, &mut d, &sid1, b"gemini", b"gemini-4-neon", b"high") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: configure Muse -> Gemini accepted");
+    send_prompt(&mut c, &sid1, b"GEMINI_AFTER_MUSE_MARKER");
+    check(t, spin_until_idle(&mut c, &mut d, si1, 20000), "acp_trans: turn 2 on Gemini completed");
+    t2 := commit_texts(&c);
+    check(t, contains(&t2, b"Mock Antigravity reply to:") && contains(&t2, b"GEMINI_AFTER_MUSE_MARKER"), f"acp_trans: turn 2 answered by Antigravity ({t2.text()})");
+    mrec1 := fs::read(muse_rec.bytes()) ?? u8[];
+    arec1 := fs::read(agy_rec.bytes()) ?? u8[];
+    check(t, !contains(&mrec1, b"GEMINI_AFTER_MUSE_MARKER") && !contains(&mrec1, b"gemini-4-neon"), "acp_trans: Muse child did not receive Gemini turn or model");
+    check(t, contains(&arec1, b"\"modelId\":\"gemini-4-neon-high\"") && contains(&arec1, b"MUSE_TURN_ONE_MARKER"), "acp_trans: Antigravity selected gemini-4-neon-high and received canonical Muse history");
+
+    // Idle Gemini -> Muse (reverse) + active cancelled steer WITHIN Muse (changing model mid-turn!)
+    check(t, configure_session(&mut c, &mut d, &sid1, b"muse", b"muse-wonder-1.0", b"high") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: configure Gemini -> Muse accepted");
+    cnt1 := count_of(&delta_texts(&c), b"three files");
+    send_prompt(&mut c, &sid1, b"[[mock:steer]] MUSE_ACTIVE_WITHIN_MARKER");
+    check(t, spin_until_text_count(&mut c, &mut d, b"three files", cnt1 + 1, 15000), "acp_trans: Muse held-open turn streaming");
+    check(t, d.session_busy(si1), "acp_trans: Muse turn held open");
+    check(t, configure_session(&mut c, &mut d, &sid1, b"muse", b"muse-ember-1.1", b"high") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: mid-turn model switch within Muse accepted");
+    check(t, send_steer(&mut c, &mut d, &sid1, b"STEER_WITHIN_MUSE_MARKER") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: steer within Muse accepted");
+    check(t, spin_until_idle(&mut c, &mut d, si1, 20000), "acp_trans: steer within Muse completed");
+    t3 := commit_texts(&c);
+    check(t, contains(&t3, b"Mock Muse reply to: STEER_WITHIN_MUSE_MARKER"), "acp_trans: steer within Muse answered by Muse");
+    mrec2 := fs::read(muse_rec.bytes()) ?? u8[];
+    check(t, contains(&mrec2, b"GEMINI_AFTER_MUSE_MARKER") && contains(&mrec2, b"\"value\":\"muse-wonder-1.0\"") && contains(&mrec2, b"\"value\":\"muse-ember-1.1\"") && contains(&mrec2, b"STEER_WITHIN_MUSE_MARKER"), "acp_trans: Muse replayed Gemini history and applied set_config_option before steer");
+
+    // 2. Active Muse -> Gemini cancelled steer (same thread): must switch child & replay canonical history.
+    sid2 := create_session(&mut c, &mut d, &f"{root}/ws", "muse", "muse-ember-1.1");
+    si2 := d.session_index(&sid2) ?? 0;
+    subscribe(&mut c, &mut d, &sid2);
+    cnt2 := count_of(&delta_texts(&c), b"three files");
+    send_prompt(&mut c, &sid2, b"[[mock:steer]] ACTIVE_MUSE_TO_GEMINI_MARKER");
+    check(t, spin_until_text_count(&mut c, &mut d, b"three files", cnt2 + 1, 15000), "acp_trans: s2 Muse held-open streaming");
+    check(t, configure_session(&mut c, &mut d, &sid2, b"gemini", b"gemini-4-neon", b"xhigh") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: active Muse -> Gemini configure accepted");
+    check(t, send_steer(&mut c, &mut d, &sid2, b"STEER_MUSE_TO_GEMINI_MARKER [[mock:normal]]") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: active Muse -> Gemini steer accepted");
+    check(t, spin_until_idle(&mut c, &mut d, si2, 20000), "acp_trans: active Muse -> Gemini steer completed");
+    mrec3 := fs::read(muse_rec.bytes()) ?? u8[];
+    arec3 := fs::read(agy_rec.bytes()) ?? u8[];
+    check(t, !contains(&mrec3, b"STEER_MUSE_TO_GEMINI_MARKER [[mock:normal]]") && !contains(&mrec3, b"gemini-4-neon"), "acp_trans: Muse did NOT receive Gemini steer after mid-turn vendor switch");
+    check(t, contains(&arec3, b"\"modelId\":\"gemini-4-neon-xhigh\"") && contains(&arec3, b"ACTIVE_MUSE_TO_GEMINI_MARKER") && contains(&arec3, b"STEER_MUSE_TO_GEMINI_MARKER [[mock:normal]]"), "acp_trans: Antigravity spawned with xhigh and canonical history on active Muse -> Gemini steer");
+
+    // 3. Active Gemini -> HTTP (Claude) cancelled steer, then idle HTTP -> Muse (same thread).
+    sid3 := create_session(&mut c, &mut d, &f"{root}/ws", "gemini", "gemini-4-neon");
+    si3 := d.session_index(&sid3) ?? 0;
+    subscribe(&mut c, &mut d, &sid3);
+    cnt3 := count_of(&delta_texts(&c), b"three files");
+    send_prompt(&mut c, &sid3, b"[[mock:steer]] ACTIVE_GEMINI_TO_HTTP_MARKER");
+    check(t, spin_until_text_count(&mut c, &mut d, b"three files", cnt3 + 1, 15000), "acp_trans: s3 Gemini held-open streaming");
+    check(t, configure_session(&mut c, &mut d, &sid3, b"claude", b"claude-opus-5-5", b"high") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: active Gemini -> Claude configure accepted");
+    check(t, send_steer(&mut c, &mut d, &sid3, b"STEER_GEMINI_TO_HTTP_MARKER [[mock:normal]]") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: active Gemini -> Claude steer accepted");
+    check(t, spin_until_idle(&mut c, &mut d, si3, 20000), "acp_trans: active Gemini -> Claude steer completed");
+    arec4 := fs::read(agy_rec.bytes()) ?? u8[];
+    check(t, !contains(&arec4, b"STEER_GEMINI_TO_HTTP_MARKER"), "acp_trans: Antigravity did NOT receive HTTP steer");
+    b3 := rt_durable::read_blocks(&d.store, &borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid3).expect("u3") }, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut saw_http_reply := false;
+    for blk in &b3 {
+        match &blk.block {
+            .Markdown(m) => {
+                if (m.text.len() > 0) && !contains(m.text.bytes(), b"Mock Antigravity") && !contains(m.text.bytes(), b"three files") && !contains(m.text.bytes(), b"look at the workspace") {
+                    saw_http_reply = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    mut s3_dbg := "".to_string();
+    for blk in &b3 {
+        match &blk.block {
+            .Markdown(m) => { s3_dbg.append(&f"[MD:{m.text}]"); },
+            .Notice(n) => { s3_dbg.append(&f"[N:{n.code}:{n.text}]"); },
+            _ => {}
+        }
+    }
+    check(t, saw_http_reply, f"acp_trans: HTTP Claude answered steered turn from Gemini ({s3_dbg})");
+
+    check(t, configure_session(&mut c, &mut d, &sid3, b"muse", b"muse-spark-1.3", b"high") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: idle Claude -> Muse configure accepted");
+    send_prompt(&mut c, &sid3, b"HTTP_TO_MUSE_MARKER [[mock:normal]]");
+    check(t, spin_until_idle(&mut c, &mut d, si3, 20000), "acp_trans: idle Claude -> Muse turn completed");
+    mrec4 := fs::read(muse_rec.bytes()) ?? u8[];
+    check(t, contains(&mrec4, b"\"value\":\"muse-spark-1.3\"") && contains(&mrec4, b"STEER_GEMINI_TO_HTTP_MARKER") && contains(&mrec4, b"HTTP_TO_MUSE_MARKER [[mock:normal]]"), "acp_trans: Muse spawned after HTTP turn with canonical history preserved");
+
+    c.free();
+    d.shutdown();
+    opv := ffi_client::cstring(old_path.bytes());
+    unsafe { c_setenv(pk.cstr(), opv.cstr(), 1); }
     rm_rf(root.bytes());
 }
 

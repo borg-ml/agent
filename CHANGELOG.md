@@ -4,6 +4,11 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- Switching providers or models in a thread that started on an ACP provider (including
+  Muse ↔ Gemini, within Muse, and ACP ↔ HTTP, both idle and mid-turn via cancelled steer)
+  now closes any mismatched ACP child, spawns the target vendor with canonical history
+  replay, and runs ACP model/mode setup before dispatching steers instead of keeping the
+  previous vendor's process or skipping setup.
 - ACP model selection failures (unknown model, agent rejection, write failure, or timeout)
   now fail the turn explicitly (or follow an explicit `[models] fallback` chain) instead of
   silently dispatching the prompt on the previous or default model; creating a session for a

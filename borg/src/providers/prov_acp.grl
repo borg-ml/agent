@@ -387,6 +387,12 @@ impl AcpClient {
         self.prompt_id != 0
     }
 
+    pub fn same_vendor(&self, other: &Vendor) -> bool {
+        (self.vendor.config_model == other.config_model)
+            && (self.vendor.meta_key == other.meta_key)
+            && (self.vendor.steer_continuity == other.steer_continuity)
+    }
+
     pub fn initialize(&mut self, client_version: &[u8]) -> string {
         mut info := prov_types::JsonObject::new();
         info.str("name", "borg");

@@ -1766,6 +1766,7 @@ struct Turn {
     acp_pending_system: string,
     acp_pending_fresh: bool,
     acp_pending_include_last: bool,
+    acp_pending_steer: bool,
     acp_pending_want_model: string,
     // Provider and model that launched the current step, so a mid-turn switch isn't blamed for the old route's error.
     step_provider: string,
@@ -1852,6 +1853,7 @@ fn idle_turn() -> Turn {
         acp_pending_system: "".to_string(),
         acp_pending_fresh: false,
         acp_pending_include_last: false,
+        acp_pending_steer: false,
         acp_pending_want_model: "".to_string(),
         step_provider: "".to_string(),
         step_model: "".to_string(),
@@ -6903,6 +6905,7 @@ impl Daemon {
         }
         sid := self.sessions[si].sid;
         if m.has_provider() || m.has_model() {
+            old_prov := self.sessions[si].provider.bytes().text();
             if m.has_provider() {
                 self.sessions[si].provider = m.provider_bytes().text();
             }
@@ -6912,6 +6915,17 @@ impl Daemon {
                     inferred := self.infer_provider_for_model(m.model_bytes());
                     if inferred.len() > 0 {
                         self.sessions[si].provider = inferred;
+                    }
+                }
+            } else if m.has_provider() && (self.sessions[si].provider != old_prov) {
+                cur_inferred := self.infer_provider_for_model(self.sessions[si].model.bytes());
+                if (self.sessions[si].model.len() == 0) || ((cur_inferred.len() > 0) && (cur_inferred != self.sessions[si].provider)) {
+                    mut def := provider_default_model(self.sessions[si].provider.bytes());
+                    if def.len() == 0 {
+                        def = self.first_catalog_model(self.sessions[si].provider.bytes());
+                    }
+                    if def.len() > 0 {
+                        self.sessions[si].model = def;
                     }
                 }
             }
@@ -7585,6 +7599,18 @@ impl Daemon {
 
     fn is_muse(&self, si: u64) -> bool {
         self.sessions[si].provider == "muse"
+    }
+
+    fn acp_vendor(&self, si: u64) -> prov_acp::Vendor {
+        if self.is_muse(si) { prov_acp::muse() } else { prov_acp::antigravity() }
+    }
+
+    fn acp_vendor_matches(&self, si: u64) -> bool {
+        if self.sessions[si].acp.len() == 0 {
+            return true;
+        }
+        want := self.acp_vendor(si);
+        self.sessions[si].acp[0].client.same_vendor(&want)
     }
 
     fn drain_bg_notes(&mut self, si: u64) -> string {
@@ -8555,6 +8581,7 @@ impl Daemon {
     fn acp_can_native_compact(&self, si: u64) -> bool {
         (self.sessions[si].acp.len() > 0)
             && (self.sessions[si].acp_auth_gen == self.acp_auth_gen)
+            && self.acp_vendor_matches(si)
             && self.sessions[si].acp[0].client.supports_compact
             && (self.sessions[si].acp[0].client.session_id.len() > 0)
             && !self.sessions[si].acp[0].client.prompting()
@@ -10353,14 +10380,12 @@ impl Daemon {
             (combined, _) := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
             self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
             self.sessions[si].turn.saw_done = false;
+            self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
             self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             if self.is_acp(si) {
                 self.sessions[si].turn.phase = Phase::Acp;
-                res := if was_acp_cancel && cancelled && (self.sessions[si].acp.len() > 0) {
-                    self.acp_send_steer_with_images(si, combined.bytes(), &acp_images)
-                } else {
-                    self.acp_prompt_with_images(si, combined.bytes(), &acp_images)
-                };
+                use_steer := was_acp_cancel && cancelled && (self.sessions[si].acp.len() > 0) && self.acp_vendor_matches(si);
+                res := self.acp_prompt_with_images_opts(si, combined.bytes(), &acp_images, false, use_steer);
                 match res {
                     e: DaemonError => {
                         self.recover_turn(si, b"", e.message.bytes(), false, 0);
@@ -10368,6 +10393,7 @@ impl Daemon {
                     ok: () => { _ := ok; }
                 }
             } else {
+                self.close_acp_session(si);
                 self.open_stream(si);
             }
             return;
@@ -10413,6 +10439,7 @@ impl Daemon {
             self.close_acp_session(si);
             self.sessions[si].turn.step_provider = "".to_string();
             self.sessions[si].turn.step_model = "".to_string();
+            self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
             new_model := self.sessions[si].model.bytes().text();
             self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{sm} failed ({why.text()}); continuing this turn on {new_model}".bytes(), b"model_fallback");
             if self.is_acp(si) {
@@ -11112,6 +11139,8 @@ impl Daemon {
         self.sessions[si].turn.acp_pending_images.clear();
         self.sessions[si].turn.acp_pending_system = "".to_string();
         self.sessions[si].turn.acp_pending_fresh = false;
+        self.sessions[si].turn.acp_pending_include_last = false;
+        self.sessions[si].turn.acp_pending_steer = false;
         self.sessions[si].turn.acp_pending_want_model = "".to_string();
     }
 
@@ -11152,7 +11181,7 @@ impl Daemon {
         self.clear_acp_turn_state(si);
         self.sessions[si].turn.active = false;
         self.sessions[si].turn.phase = Phase::Idle;
-        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_auth_gen != self.acp_auth_gen) {
+        if (self.sessions[si].acp.len() > 0) && ((self.sessions[si].acp_auth_gen != self.acp_auth_gen) || !self.is_acp(si) || !self.acp_vendor_matches(si)) {
             self.close_acp_session(si);
         }
         mut ai: u64 = 0;
@@ -17369,46 +17398,6 @@ impl Daemon {
         )
     }
 
-    fn acp_send_steer_with_images(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[]) -> DaemonError!() {
-        self.refresh_acp_auth(false);
-        if (self.sessions[si].acp.len() == 0) || (self.sessions[si].acp_auth_gen != self.acp_auth_gen) {
-            self.close_acp_session(si);
-            return self.acp_prompt_with_images(si, text, images);
-        }
-        mut proc := self.sessions[si].acp.remove(0);
-        if proc.client.prompting() {
-            proc.send_cancel() ?? ();
-            self.close_acp_async(&mut proc);
-            self.sessions[si].acp_model = "".to_string();
-            return self.acp_prompt_with_images(si, text, images);
-        }
-        mut steer_text := if self.is_storage_degraded() {
-            f"{self.storage_degraded_agent_note()}\n\n{text.text()}"
-        } else {
-            text.text()
-        };
-        parts := acp_image_parts(images, proc.client.image_support, &mut steer_text);
-        added_media := acp_parts_media_bytes(&parts);
-        r := proc.send_steer_parts(steer_text.bytes(), &parts);
-        match r {
-            e: prov_router::NetError => {
-                self.close_acp_async(&mut proc);
-                self.sessions[si].acp_model = "".to_string();
-                self.sessions[si].acp_peak_context = 0;
-                self.sessions[si].acp_media_bytes = 0;
-                return derr(f"ACP steer: {e.message}".bytes());
-            },
-            ok: () => {
-                _ := ok;
-                self.sessions[si].acp_media_bytes += added_media;
-                self.sessions[si].acp.push(proc);
-                self.sessions[si].turn.acp_stage = AcpStage::Prompted;
-                self.sessions[si].turn.acp_stage_deadline_ms = 0;
-            }
-        }
-        ()
-    }
-
     fn acp_start_session(&mut self, si: u64) -> DaemonError!() {
         if self.sessions[si].acp.len() == 0 {
             return derr(b"ACP agent is gone");
@@ -17588,19 +17577,26 @@ impl Daemon {
         };
         parts := acp_image_parts(&self.sessions[si].turn.acp_pending_images, proc.client.image_support, &mut prompt_text);
         added_media := acp_parts_media_bytes(&parts);
-        mut ordered := prov_types::ContentPart[];
-        ordered.push(prov_types::ContentPart::Text(prompt_text));
-        for pt in parts {
-            ordered.push(pt);
-        }
-        pr := proc.prompt_parts(&ordered);
+        use_steer := self.sessions[si].turn.acp_pending_steer && !fresh_acp;
+        pr := if use_steer {
+            proc.send_steer_parts(prompt_text.bytes(), &parts)
+        } else {
+            mut ordered := prov_types::ContentPart[];
+            ordered.push(prov_types::ContentPart::Text(prompt_text));
+            for pt in parts {
+                ordered.push(pt);
+            }
+            proc.prompt_parts(&ordered)
+        };
         match pr {
             e: prov_router::NetError => {
                 self.close_acp_async(&mut proc);
                 self.sessions[si].acp_model = "".to_string();
+                self.sessions[si].acp_effort = "".to_string();
                 self.sessions[si].acp_peak_context = 0;
                 self.sessions[si].acp_media_bytes = 0;
-                return derr(f"ACP prompt: {e.message}".bytes());
+                err_msg := if use_steer { f"ACP steer: {e.message}" } else { f"ACP prompt: {e.message}" };
+                return derr(err_msg.bytes());
             },
             ok: () => {
                 _ := ok;
@@ -17612,7 +17608,11 @@ impl Daemon {
                 self.sessions[si].turn.acp_pending_images.clear();
                 self.sessions[si].turn.acp_pending_system = "".to_string();
                 self.sessions[si].turn.acp_pending_include_last = false;
+                self.sessions[si].turn.acp_pending_steer = false;
                 self.sessions[si].turn.acp_pending_want_model = "".to_string();
+                if self.sessions[si].turn.acp_steer_after_tool && self.has_pending_human_steers(si) {
+                    self.trigger_acp_cancel_for_steer(si);
+                }
             }
         }
         ()
@@ -17794,7 +17794,7 @@ impl Daemon {
             self.flush_peer(ci);
         }
         self.sessions[si].turn.phase = Phase::Acp;
-        match self.acp_prompt_with_images_opts(si, text, images, include_last) {
+        match self.acp_prompt_with_images_opts(si, text, images, include_last, false) {
             e: DaemonError => {
                 self.recover_turn(si, b"", e.message.bytes(), false, 0);
             },
@@ -17803,21 +17803,23 @@ impl Daemon {
     }
 
     fn acp_prompt_with_images(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[]) -> DaemonError!() {
-        self.acp_prompt_with_images_opts(si, text, images, false)
+        self.acp_prompt_with_images_opts(si, text, images, false, false)
     }
 
-    fn acp_prompt_with_images_opts(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[], include_last: bool) -> DaemonError!() {
+    fn acp_prompt_with_images_opts(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[], include_last: bool, is_steer: bool) -> DaemonError!() {
         self.refresh_acp_auth(false);
         self.sessions[si].turn.step_provider = self.provider_id(si);
         self.sessions[si].turn.step_model = self.sessions[si].model.bytes().text();
+        // A vendor transition (e.g. Muse <-> Gemini) must never reuse the previous vendor's child.
+        if (self.sessions[si].acp.len() > 0) && !self.acp_vendor_matches(si) {
+            self.close_acp_session(si);
+        }
         // Without `--acp-cmd` the agent is Antigravity's `agy`, whose permission flag is fixed at
         // spawn: an access change restarts it.
         full := self.sessions[si].access == .FullAccess;
         default_cmd := self.cfg.acp_cmd.len() == 0;
         if default_cmd && !self.is_muse(si) && (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_full != full) {
-            mut old := self.sessions[si].acp.remove(0);
-            self.close_acp_async(&mut old);
-            self.sessions[si].acp_model = "".to_string();
+            self.close_acp_session(si);
         }
         if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_auth_gen != self.acp_auth_gen) {
             self.close_acp_session(si);
@@ -17832,6 +17834,9 @@ impl Daemon {
             old.send_cancel() ?? ();
             self.close_acp_async(&mut old);
             self.sessions[si].acp_model = "".to_string();
+            self.sessions[si].acp_effort = "".to_string();
+            self.sessions[si].acp_peak_context = 0;
+            self.sessions[si].acp_media_bytes = 0;
         }
         fresh_acp := self.sessions[si].acp.len() == 0;
         self.sessions[si].turn.acp_pending_text = text.text();
@@ -17849,6 +17854,7 @@ impl Daemon {
         }
         self.sessions[si].turn.acp_pending_fresh = fresh_acp;
         self.sessions[si].turn.acp_pending_include_last = include_last;
+        self.sessions[si].turn.acp_pending_steer = is_steer && !fresh_acp;
         if fresh_acp {
             // A new agent process starts from an empty context: not a compaction.
             self.sessions[si].acp_peak_context = 0;
@@ -17943,6 +17949,31 @@ impl Daemon {
     }
 
     fn on_acp_setup_done(&mut self, si: u64, method: &[u8]) {
+        if !self.is_acp(si) {
+            self.close_acp_session(si);
+            self.clear_acp_turn_state(si);
+            self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
+            self.open_stream(si);
+            return;
+        }
+        if !self.acp_vendor_matches(si) {
+            pt := self.sessions[si].turn.acp_pending_text.bytes().copy();
+            inc := self.sessions[si].turn.acp_pending_include_last;
+            mut pim := prov_types::ContentPart[];
+            while self.sessions[si].turn.acp_pending_images.len() > 0 {
+                pim.push(self.sessions[si].turn.acp_pending_images.remove(0));
+            }
+            self.close_acp_session(si);
+            self.clear_acp_turn_state(si);
+            self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
+            match self.acp_prompt_with_images_opts(si, &pt, &pim, inc, false) {
+                e: DaemonError => {
+                    self.recover_turn(si, b"", e.message.bytes(), false, 0);
+                },
+                _ => {}
+            }
+            return;
+        }
         st := self.sessions[si].turn.acp_stage;
         res := if ((st == AcpStage::Init) && (method == b"initialize")) || ((st == AcpStage::WaitOldSession) && (method == b"session/new")) {
             self.acp_start_session(si)
@@ -18034,6 +18065,7 @@ impl Daemon {
                         mut acp_images := prov_types::ContentPart[];
                         (combined, _) := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
                         self.record(si, rt_context::ContextMessage { role: .User, parts, seq: 0 });
+                        self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
                         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
                         if self.is_acp(si) {
                             match self.acp_prompt_with_images(si, combined.bytes(), &acp_images) {
@@ -21532,7 +21564,7 @@ impl Daemon {
         self.cancel_warm(x);
         self.cancel_bg_compaction(x);
         self.clear_usage_limit_resume(x);
-        if !self.is_acp(x) && (self.sessions[x].turn.phase != Phase::Acp) {
+        if (self.sessions[x].turn.phase != Phase::Acp) && (!self.is_acp(x) || !self.acp_vendor_matches(x)) {
             self.close_acp_session(x);
         } else {
             self.sessions[x].acp_model = "".to_string();
@@ -21567,7 +21599,20 @@ impl Daemon {
             }
             if let Some(x) = si {
                 if key == b"provider" {
+                    old_prov := self.sessions[x].provider.bytes().text();
                     self.sessions[x].provider = value.trim().text();
+                    if self.sessions[x].provider != old_prov {
+                        cur_inferred := self.infer_provider_for_model(self.sessions[x].model.bytes());
+                        if (self.sessions[x].model.len() == 0) || ((cur_inferred.len() > 0) && (cur_inferred != self.sessions[x].provider)) {
+                            mut def := provider_default_model(self.sessions[x].provider.bytes());
+                            if def.len() == 0 {
+                                def = self.first_catalog_model(self.sessions[x].provider.bytes());
+                            }
+                            if def.len() > 0 {
+                                self.sessions[x].model = def;
+                            }
+                        }
+                    }
                 } else {
                     self.sessions[x].model = value.trim().text();
                     inferred := self.infer_provider_for_model(value);
@@ -23645,7 +23690,7 @@ impl Daemon {
             self.apply_setting(self.param_session(params), key.bytes(), value.bytes());
             if self.cfg.warm_acp {
                 if let Some(x) = self.param_session(params) {
-                    if self.is_acp(x) && (self.sessions[x].acp.len() == 0) {
+                    if self.is_agy_acp(x) && (self.sessions[x].acp.len() == 0) {
                         scwd := self.sessions[x].cwd.bytes().copy();
                         sfull := self.sessions[x].access == .FullAccess;
                         self.ensure_warm_acp(&scwd, sfull);
