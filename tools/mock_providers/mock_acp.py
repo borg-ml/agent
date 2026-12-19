@@ -55,7 +55,7 @@ MUSE_MODES = [{"id": "allowAll", "name": "Allow all", "description": "Run every 
               {"id": "promptUnmatched", "name": "Ask before unmatched actions", "description": "Ask for approval when no permission rule covers the action"},
               {"id": "onRequest", "name": "Ask on request", "description": "Ask for approval only when the action requires it"},
               {"id": "denyUnmatched", "name": "Deny unmatched actions", "description": "Refuse any action no permission rule covers"}]
-MUSE_MODELS = ["muse-wonder-1.0", "muse-ember-1.1", "muse-ember-1.0", "muse-spark-1.3", "muse-spark-1.2"]
+MUSE_MODELS = ["muse-wonder-1.0", "muse-wonder-full-1.0", "muse-ember-1.1", "muse-ember-1.0", "muse-spark-1.3", "muse-spark-1.2"]
 
 
 def muse_config_options(session):
@@ -64,7 +64,8 @@ def muse_config_options(session):
             {"category": "model", "currentValue": session["model"], "id": "model", "name": "Model",
              "options": [{"name": m, "value": m} for m in MUSE_MODELS], "type": "select"}]
 MODELS = [{"modelId": m, "name": m} for m in
-          ("gemini-3-pro", "gemini-3-pro-low", "gemini-3-pro-high", "gemini-3-flash")]
+          ("gemini-3-pro", "gemini-3-pro-low", "gemini-3-pro-high", "gemini-3-flash",
+           "gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh")]
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 PERMISSION_OPTIONS = [{"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
                       {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},

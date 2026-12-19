@@ -4,6 +4,11 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- ACP model selection failures (unknown model, agent rejection, write failure, or timeout)
+  now fail the turn explicitly (or follow an explicit `[models] fallback` chain) instead of
+  silently dispatching the prompt on the previous or default model; creating a session for a
+  non-default provider with no explicit model now picks that provider's default model instead
+  of inheriting the daemon default provider's model.
 - Antigravity ACP sessions now keep the effort-suffixed model IDs from `models.availableModels`
   when `agy acp` also advertises bare model names under `configOptions`, so selecting a model
   and reasoning effort (including `xhigh`) actually applies instead of failing to match.

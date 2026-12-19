@@ -4212,7 +4212,19 @@ impl Daemon {
             p = self.cfg.provider.bytes().copy();
         }
         if m.len() == 0 {
-            m = self.cfg.model.bytes().copy();
+            if p == self.cfg.provider.bytes() {
+                m = self.cfg.model.bytes().copy();
+            } else {
+                mut def := provider_default_model(&p);
+                if def.len() == 0 {
+                    def = self.first_catalog_model(&p);
+                }
+                if def.len() > 0 {
+                    m = def.bytes().copy();
+                } else {
+                    m = self.cfg.model.bytes().copy();
+                }
+            }
         }
         ct := c.text();
         pt := p.text();
@@ -17190,7 +17202,7 @@ impl Daemon {
                                         match w.proc.client.set_model_effort(wm.bytes(), we.bytes()) {
                                             line: string => {
                                                 match w.proc.child.write_line(line.bytes()) {
-                                                    e: prov_router::NetError => { _ := e; w.state = WarmState::Ready; },
+                                                    e: prov_router::NetError => { _ := e; ok = false; break; },
                                                     _ => {
                                                         w.acp_model = want;
                                                         w.state = WarmState::Model;
@@ -17429,8 +17441,26 @@ impl Daemon {
         }
         full := self.sessions[si].access == .FullAccess;
         fresh := self.sessions[si].turn.acp_pending_fresh;
-        // Do not inherit Antigravity's auto/accept-edits mode in non-FullAccess Borg sessions.
-        if fresh && !full && !self.is_muse(si) && (self.sessions[si].acp[0].client.current_mode.len() > 0) && (self.sessions[si].acp[0].client.current_mode != "default") {
+        if self.is_muse(si) {
+            // Muse modes are allowAll/onRequest; set before model so a mode skip cannot loop.
+            want_mode := if full { b"allowAll" } else { b"onRequest" };
+            cur_mode := self.sessions[si].acp[0].client.current_mode.bytes().text();
+            if (cur_mode.len() > 0) && (cur_mode.bytes() != want_mode) {
+                mut proc := self.sessions[si].acp.remove(0);
+                line := proc.client.set_mode(want_mode);
+                wrote := match proc.child.write_line(line.bytes()) {
+                    e: prov_router::NetError => { _ := e; false },
+                    _ => true
+                };
+                self.sessions[si].acp.push(proc);
+                if wrote {
+                    self.sessions[si].turn.acp_stage = AcpStage::Mode;
+                    self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
+                    return ();
+                }
+            }
+        } else if fresh && !full && (self.sessions[si].acp[0].client.current_mode.len() > 0) && (self.sessions[si].acp[0].client.current_mode != "default") {
+            // Do not inherit Antigravity's auto/accept-edits mode in non-FullAccess Borg sessions.
             mut proc := self.sessions[si].acp.remove(0);
             line := proc.client.set_mode(b"default");
             wrote := match proc.child.write_line(line.bytes()) {
@@ -17451,95 +17481,85 @@ impl Daemon {
         if self.sessions[si].acp.len() == 0 {
             return derr(b"ACP agent is gone");
         }
+        model := self.sessions[si].model.bytes().text();
         if self.is_muse(si) {
-            // Muse modes are allowAll/onRequest; the model is a config option, effort is spawn-time.
-            mut want_mode := b"onRequest";
-            if self.sessions[si].access == .FullAccess {
-                want_mode = b"allowAll";
-            }
-            cur_mode := self.sessions[si].acp[0].client.current_mode.bytes().text();
-            if (cur_mode.len() > 0) && (cur_mode.bytes() != want_mode) {
-                mut proc := self.sessions[si].acp.remove(0);
-                line := proc.client.set_mode(want_mode);
-                wrote := match proc.child.write_line(line.bytes()) {
-                    e: prov_router::NetError => { _ := e; false },
-                    _ => true
-                };
-                self.sessions[si].acp.push(proc);
-                if wrote {
-                    self.sessions[si].turn.acp_stage = AcpStage::Mode;
-                    self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
-                    return ();
-                }
-            }
-            model := self.sessions[si].model.bytes().text();
+            // Muse selects the model via `session/set_config_option`; effort is spawn-time.
             if (model.len() > 0) && (self.sessions[si].acp[0].client.models.len() > 0) && (model.bytes() != self.sessions[si].acp_model.bytes()) {
                 mut proc := self.sessions[si].acp.remove(0);
                 match proc.client.set_config_model(model.bytes()) {
                     line: string => {
-                        wrote := match proc.child.write_line(line.bytes()) {
-                            e: prov_router::NetError => { _ := e; false },
-                            _ => true
-                        };
-                        self.sessions[si].acp.push(proc);
-                        if wrote {
-                            self.sessions[si].turn.acp_pending_want_model = model.bytes().text();
-                            self.sessions[si].turn.acp_stage = AcpStage::Model;
-                            self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
-                            return ();
+                        match proc.child.write_line(line.bytes()) {
+                            e: prov_router::NetError => {
+                                self.close_acp_async(&mut proc);
+                                self.sessions[si].acp_model = "".to_string();
+                                self.sessions[si].acp_effort = "".to_string();
+                                self.sessions[si].acp_peak_context = 0;
+                                self.sessions[si].acp_media_bytes = 0;
+                                return derr(f"ACP model selection failed: {e.message}".bytes());
+                            },
+                            _ => {
+                                self.sessions[si].acp.push(proc);
+                                self.sessions[si].turn.acp_pending_want_model = model.bytes().text();
+                                self.sessions[si].turn.acp_stage = AcpStage::Model;
+                                self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
+                                return ();
+                            }
                         }
                     },
                     e: prov_acp::AcpError => {
                         self.sessions[si].acp.push(proc);
-                        turn := self.sessions[si].turn.id;
-                        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, e.message.bytes(), b"acp_model");
+                        self.sessions[si].turn.acp_pending_want_model = "".to_string();
+                        return derr(e.message.bytes());
                     }
                 }
             }
             return self.acp_dispatch_prompt(si);
         }
         // ACP agents take the effort folded into the model id (`gemini-4-neon` + `high`).
-        model := self.sessions[si].model.bytes().text();
         effort := self.sessions[si].turn.effort.bytes().text();
         want := f"{model}@{effort}";
         if (model.len() > 0) && (self.sessions[si].acp[0].client.models.len() > 0) && (want != self.sessions[si].acp_model) {
             mut proc := self.sessions[si].acp.remove(0);
             match proc.client.set_model_effort(model.bytes(), effort.bytes()) {
                 line: string => {
-                    wrote := match proc.child.write_line(line.bytes()) {
-                        e: prov_router::NetError => { _ := e; false },
-                        _ => true
-                    };
-                    self.sessions[si].acp.push(proc);
-                    if wrote {
-                        self.sessions[si].turn.acp_pending_want_model = want;
-                        self.sessions[si].turn.acp_stage = AcpStage::Model;
-                        self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
-                        return ();
+                    match proc.child.write_line(line.bytes()) {
+                        e: prov_router::NetError => {
+                            self.close_acp_async(&mut proc);
+                            self.sessions[si].acp_model = "".to_string();
+                            self.sessions[si].acp_effort = "".to_string();
+                            self.sessions[si].acp_peak_context = 0;
+                            self.sessions[si].acp_media_bytes = 0;
+                            return derr(f"ACP model selection failed: {e.message}".bytes());
+                        },
+                        _ => {
+                            self.sessions[si].acp.push(proc);
+                            self.sessions[si].turn.acp_pending_want_model = want;
+                            self.sessions[si].turn.acp_stage = AcpStage::Model;
+                            self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
+                            return ();
+                        }
                     }
                 },
                 e: prov_acp::AcpError => {
                     self.sessions[si].acp.push(proc);
-                    turn := self.sessions[si].turn.id;
-                    self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, e.message.bytes(), b"acp_model");
+                    self.sessions[si].turn.acp_pending_want_model = "".to_string();
+                    return derr(e.message.bytes());
                 }
             }
         }
         self.acp_dispatch_prompt(si)
     }
 
-    // Moves a turn past a best-effort setup step (dropping the old model, setting the mode or the
-    // model) that failed or timed out.
+    // Moves a turn past a best-effort setup step (dropping the warm model or setting the mode)
+    // that failed or timed out. Explicit model selection is never skipped.
     fn acp_skip_setup_step(&mut self, si: u64, st: AcpStage) {
         if st == AcpStage::WaitOldModel {
             self.sessions[si].acp_model = "".to_string();
         }
         res := if st == AcpStage::WaitOldModel {
             if self.sessions[si].turn.acp_need_new_session { self.acp_start_session(si) } else { self.acp_advance_after_session(si) }
-        } else if st == AcpStage::Mode {
-            self.acp_advance_after_mode(si)
         } else {
-            self.acp_dispatch_prompt(si)
+            self.acp_advance_after_mode(si)
         };
         match res {
             e: DaemonError => { self.recover_turn(si, b"", e.message.bytes(), false, 0); },
@@ -17919,7 +17939,7 @@ impl Daemon {
                 return ();
             }
         }
-        self.acp_advance_after_mode(si)
+        self.acp_advance_after_session(si)
     }
 
     fn on_acp_setup_done(&mut self, si: u64, method: &[u8]) {
@@ -17969,15 +17989,18 @@ impl Daemon {
                 if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Acp) {
                     st := self.sessions[si].turn.acp_stage;
                     if (st != AcpStage::Prompted) && (st != AcpStage::Idle) && (self.sessions[si].turn.acp_stage_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.acp_stage_deadline_ms) {
-                        if (st == AcpStage::WaitOldModel) || (st == AcpStage::Mode) || (st == AcpStage::Model) {
+                        if (st == AcpStage::WaitOldModel) || (st == AcpStage::Mode) {
                             self.acp_skip_setup_step(si, st);
                         } else {
-                            if self.sessions[si].acp.len() > 0 {
-                                mut timed := self.sessions[si].acp.remove(0);
-                                self.close_acp_async(&mut timed);
-                                self.sessions[si].acp_model = "".to_string();
+                            self.close_acp_session(si);
+                            self.sessions[si].turn.acp_stage = AcpStage::Idle;
+                            self.sessions[si].turn.acp_stage_deadline_ms = 0;
+                            self.sessions[si].turn.acp_pending_want_model = "".to_string();
+                            if st == AcpStage::Model {
+                                self.recover_turn(si, b"acp_model_timeout", b"ACP model selection timed out", false, 0);
+                            } else {
+                                self.recover_turn(si, b"", b"ACP setup timed out", false, 0);
                             }
-                            self.recover_turn(si, b"", b"ACP setup timed out", false, 0);
                         }
                         return;
                     }
@@ -18377,13 +18400,33 @@ impl Daemon {
             },
             .Provider(p) => {
                 st := self.sessions[si].turn.acp_stage;
-                if (st == AcpStage::WaitOldModel) || (st == AcpStage::Mode) || (st == AcpStage::Model) {
+                if (st == AcpStage::WaitOldModel) || (st == AcpStage::Mode) {
                     is_err := match &p {
                         .ProviderError(_) => true,
                         _ => false
                     };
                     if is_err {
                         self.acp_skip_setup_step(si, st);
+                        return;
+                    }
+                }
+                if st == AcpStage::Model {
+                    mut model_err_code := "".to_string();
+                    mut model_err_msg := "".to_string();
+                    is_err := match &p {
+                        .ProviderError(f) => {
+                            model_err_code = f.code.bytes().text();
+                            model_err_msg = f"ACP model selection failed ({f.code}): {f.message}";
+                            true
+                        },
+                        _ => false
+                    };
+                    if is_err {
+                        self.sessions[si].acp_model = "".to_string();
+                        self.sessions[si].turn.acp_stage = AcpStage::Idle;
+                        self.sessions[si].turn.acp_stage_deadline_ms = 0;
+                        self.sessions[si].turn.acp_pending_want_model = "".to_string();
+                        self.recover_turn(si, model_err_code.bytes(), model_err_msg.bytes(), false, 0);
                         return;
                     }
                 }
@@ -26838,7 +26881,8 @@ fn read_executable_hash(path: &[u8]) -> u8[]? {
 fn provider_default_model(provider: &[u8]) -> string {
     match provider {
         "openai" | "codex" => "gpt-6.2-sol".to_string(),
-        "gemini" => "gemini-4-neon".to_string(),
+        "gemini" | "antigravity" | "acp" => "gemini-4-neon".to_string(),
+        "muse" => "muse-ember-1.1".to_string(),
         "claude" | "anthropic" => "claude-opus-5-5".to_string(),
         _ => "".to_string()
     }

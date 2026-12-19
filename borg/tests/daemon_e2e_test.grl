@@ -610,6 +610,7 @@ fn main() -> u64 {
     test_tools(&mut t);
     test_acp(&mut t, &mock);
     test_muse_acp(&mut t, &mock);
+    test_acp_model_selection_errors(&mut t, &mock);
     test_jsonrpc(&mut t, &mock);
     test_relay_pairing(&mut t);
     test_recovery(&mut t, &mock);
@@ -1032,6 +1033,174 @@ fn test_muse_acp(t: &mut Tally, mock: &str) {
     check(t, config_model, "muse acp: model selected via session/set_config_option");
     c.free();
     d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// ---- 4c: ACP model selection failures (unknown / reject / timeout / fallback / legacy) ---------
+
+fn test_acp_model_selection_errors(t: &mut Tally, mock: &str) {
+    root := tmp_root("acp_model_err");
+    script := "import json, os, sys\nmode = sys.argv[1]\nlog_path = sys.argv[2]\nsid = 's-merr'\ndef send(o):\n    sys.stdout.write(json.dumps(o) + '\\n')\n    sys.stdout.flush()\ndef rec(ev):\n    with open(log_path, 'a', encoding='utf-8') as f:\n        f.write(ev + '\\n')\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid, meth = m.get('id'), m.get('method', '')\n    rec(meth)\n    if meth == 'initialize':\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'Mock ACP'},'agentCapabilities':{}}})\n    elif meth == 'session/new':\n        if mode == 'legacy':\n            send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'models':{'availableModels':[]}}})\n        else:\n            send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'models':{'currentModelId':'gemini-4-neon-high','availableModels':[{'modelId':'gemini-4-neon-high'},{'modelId':'gemini-4-neon-reject'},{'modelId':'gemini-4-neon-hang'}]}}})\n    elif meth == 'session/set_model':\n        if mode == 'reject':\n            send({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'model rejected by agent'}})\n        elif mode == 'hang':\n            pass\n        else:\n            send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'LEGACY_OK'}}}})\n        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
+    py_path := f"{root}/mock_merr.py";
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    fs::create_dir_all(f"{root}/cfg".bytes()) ?? ();
+    fs::write(py_path.bytes(), script.bytes()) ?? panic("write mock_merr.py");
+
+    // 1. Unknown model fails explicitly and never dispatches session/prompt.
+    log1 := f"{root}/log1.txt";
+    mut cfg1 := daemon_cfg(&f"{root}/d1", mock);
+    cfg1.acp_cmd = f"python3 {py_path} normal {log1}";
+    mut d1 := rt_daemon::Daemon::start(cfg1).expect("d1 start");
+    mut raw1 := u8[0; 16];
+    raw1[0] = 0x41;
+    si1 := d1.create_session(&raw1, f"{root}/ws".bytes(), b"unk", b"gemini", b"gemini-4-unknown").expect("s1");
+    d1.submit_prompt(si1, b"do not run on old model", false);
+    mut done1 := false;
+    dead1 := now() + 10000;
+    while now() < dead1 {
+        d1.step(10);
+        if !d1.session_busy(si1) { done1 = true; break; }
+    }
+    check(t, done1, "acp_model_err: unknown model turn settled");
+    b1 := rt_durable::read_blocks(&d1.store, &borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&raw1).expect("u1") }, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut fail1 := false;
+    for blk in &b1 {
+        match &blk.block {
+            .Notice(n) => {
+                if ((n.level.u16() == borg_proto::NOTICE_LEVEL_ERROR)) && contains(n.text.bytes(), b"not available") { fail1 = true; }
+            },
+            _ => {}
+        }
+    }
+    l1 := fs::read(log1.bytes()) ?? u8[];
+    check(t, fail1 && !contains(&l1, b"session/prompt"), f"acp_model_err: unknown model failed without prompt (fail={fail1}, log={l1.text()})");
+    d1.shutdown();
+
+    // 2. Rejected session/set_model fails explicitly and never dispatches session/prompt.
+    log2 := f"{root}/log2.txt";
+    mut cfg2 := daemon_cfg(&f"{root}/d2", mock);
+    cfg2.acp_cmd = f"python3 {py_path} reject {log2}";
+    mut d2 := rt_daemon::Daemon::start(cfg2).expect("d2 start");
+    mut raw2 := u8[0; 16];
+    raw2[0] = 0x42;
+    si2 := d2.create_session(&raw2, f"{root}/ws".bytes(), b"rej", b"gemini", b"gemini-4-neon-reject").expect("s2");
+    d2.submit_prompt(si2, b"do not run after reject", false);
+    mut done2 := false;
+    dead2 := now() + 10000;
+    while now() < dead2 {
+        d2.step(10);
+        if !d2.session_busy(si2) { done2 = true; break; }
+    }
+    check(t, done2, "acp_model_err: rejected set_model turn settled");
+    b2 := rt_durable::read_blocks(&d2.store, &borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&raw2).expect("u2") }, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut fail2 := false;
+    for blk in &b2 {
+        match &blk.block {
+            .Notice(n) => {
+                if ((n.level.u16() == borg_proto::NOTICE_LEVEL_ERROR)) && contains(n.text.bytes(), b"model rejected by agent") { fail2 = true; }
+            },
+            _ => {}
+        }
+    }
+    l2 := fs::read(log2.bytes()) ?? u8[];
+    check(t, fail2 && !contains(&l2, b"session/prompt"), f"acp_model_err: rejected set_model failed without prompt (fail={fail2}, log={l2.text()})");
+    d2.shutdown();
+
+    // 3. Timed-out session/set_model fails explicitly and never dispatches session/prompt.
+    log3 := f"{root}/log3.txt";
+    mut cfg3 := daemon_cfg(&f"{root}/d3", mock);
+    cfg3.acp_cmd = f"python3 {py_path} hang {log3}";
+    mut d3 := rt_daemon::Daemon::start(cfg3).expect("d3 start");
+    mut raw3 := u8[0; 16];
+    raw3[0] = 0x43;
+    si3 := d3.create_session(&raw3, f"{root}/ws".bytes(), b"hang", b"gemini", b"gemini-4-neon-hang").expect("s3");
+    d3.submit_prompt(si3, b"do not run after timeout", false);
+    mut done3 := false;
+    dead3 := now() + 10000;
+    while now() < dead3 {
+        d3.step(20);
+        if !d3.session_busy(si3) { done3 = true; break; }
+    }
+    check(t, done3, "acp_model_err: timed-out set_model turn settled");
+    b3 := rt_durable::read_blocks(&d3.store, &borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&raw3).expect("u3") }, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut fail3 := false;
+    for blk in &b3 {
+        match &blk.block {
+            .Notice(n) => {
+                if ((n.level.u16() == borg_proto::NOTICE_LEVEL_ERROR)) && contains(n.text.bytes(), b"timed out") { fail3 = true; }
+            },
+            _ => {}
+        }
+    }
+    l3 := fs::read(log3.bytes()) ?? u8[];
+    check(t, fail3 && !contains(&l3, b"session/prompt"), f"acp_model_err: timed-out set_model failed without prompt (fail={fail3}, log={l3.text()})");
+    d3.shutdown();
+
+    // 4. Unknown ACP model with explicit [models] fallback switches to the configured fallback only.
+    log4 := f"{root}/log4.txt";
+    fs::create_dir_all(f"{root}/d4/cfg".bytes()) ?? ();
+    fs::write(f"{root}/d4/cfg/agent.toml".bytes(), b"[models]\nfallback = [{ route = \"claude-opus-5-5\", allow_api_billing = true }]\n") ?? panic("write fallback agent.toml");
+    mut cfg4 := daemon_cfg(&f"{root}/d4", mock);
+    cfg4.acp_cmd = f"python3 {py_path} normal {log4}";
+    mut d4 := rt_daemon::Daemon::start(cfg4).expect("d4 start");
+    mut raw4 := u8[0; 16];
+    raw4[0] = 0x44;
+    si4 := d4.create_session(&raw4, f"{root}/ws".bytes(), b"fb", b"gemini", b"gemini-4-unknown").expect("s4");
+    d4.submit_prompt(si4, b"use configured fallback", false);
+    mut done4 := false;
+    dead4 := now() + 10000;
+    while now() < dead4 {
+        d4.step(10);
+        if !d4.session_busy(si4) { done4 = true; break; }
+    }
+    check(t, done4, "acp_model_err: fallback turn settled");
+    b4 := rt_durable::read_blocks(&d4.store, &borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&raw4).expect("u4") }, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut fb_notice := false;
+    mut fb_reply := false;
+    for blk in &b4 {
+        match &blk.block {
+            .Notice(n) => {
+                if (n.code == "model_fallback") && contains(n.text.bytes(), b"claude-opus-5-5") { fb_notice = true; }
+            },
+            .Markdown(m) => {
+                if m.text.len() > 0 { fb_reply = true; }
+            },
+            _ => {}
+        }
+    }
+    l4 := fs::read(log4.bytes()) ?? u8[];
+    check(t, fb_notice && fb_reply && !contains(&l4, b"session/prompt"), f"acp_model_err: explicit fallback completed without ACP prompt (notice={fb_notice}, reply={fb_reply})");
+    d4.shutdown();
+
+    // 5. Legacy ACP provider advertising no models still dispatches normally.
+    log5 := f"{root}/log5.txt";
+    mut cfg5 := daemon_cfg(&f"{root}/d5", mock);
+    cfg5.acp_cmd = f"python3 {py_path} legacy {log5}";
+    mut d5 := rt_daemon::Daemon::start(cfg5).expect("d5 start");
+    mut raw5 := u8[0; 16];
+    raw5[0] = 0x45;
+    si5 := d5.create_session(&raw5, f"{root}/ws".bytes(), b"leg", b"gemini", b"gemini-4-neon").expect("s5");
+    d5.submit_prompt(si5, b"legacy works", false);
+    mut done5 := false;
+    dead5 := now() + 10000;
+    while now() < dead5 {
+        d5.step(10);
+        if !d5.session_busy(si5) { done5 = true; break; }
+    }
+    check(t, done5, "acp_model_err: legacy empty-catalog turn settled");
+    b5 := rt_durable::read_blocks(&d5.store, &borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&raw5).expect("u5") }, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut leg_ok := false;
+    for blk in &b5 {
+        match &blk.block {
+            .Markdown(m) => {
+                if contains(m.text.bytes(), b"LEGACY_OK") { leg_ok = true; }
+            },
+            _ => {}
+        }
+    }
+    check(t, leg_ok, "acp_model_err: legacy ACP provider without advertised models still works");
+    d5.shutdown();
+
     rm_rf(root.bytes());
 }
 
