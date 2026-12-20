@@ -491,7 +491,7 @@ class OtherTargets(unittest.TestCase):
         for name, pat in banned.items():
             m = re.search(pat, src)
             self.assertIsNone(m, f"Grail 0.4.0 forbids {name}: {m and src[max(0, m.start() - 60):m.end() + 20]!r}")
-        for required in (r"@c struct FrameHeader", r"pub enum Lane: u8", r"pub enum Kind: u8", r"pub distinct \w+ = u16;",
+        for required in (r"\$c struct FrameHeader", r"pub enum Lane: u8", r"pub enum Kind: u8", r"pub distinct \w+ = u16;",
                          r"\?\? return", r"mut \w+ := ", r"\bu8\[\]", r"&\[u8\]", r"\w+!\w+"):
             self.assertRegex(src, required)
         for s in MODEL.structs.values():
