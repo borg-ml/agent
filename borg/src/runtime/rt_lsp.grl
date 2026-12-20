@@ -947,6 +947,15 @@ impl LspPool {
                     items.push(jobj(json::Member[jm("uri", jstr(uri.bytes())), jm("kind", jstr(b"full")), jm("items", json::Value::Array(json::Value[])), jm("error", jstr(e.message.bytes()))]));
                 }
             }
+            // A push-only server can stay alive but stop publishing. If a failed
+            // read consumed the walk's deadline, don't leave that stalled session
+            // for the next interactive request or try to write a late didClose.
+            if diagnostic_failed && !self.slots[i].client.pull && tool_builtins::now_ms() >= deadline {
+                self.slots[i].client.kill();
+                self.slots[i].state = SlotState::NotStarted;
+                exhausted = true;
+                break;
+            }
             match self.slots[i].client.close_document(path.bytes()) {
                 e: LspError => {
                     why := f"failed to close {path}: {e.message}";

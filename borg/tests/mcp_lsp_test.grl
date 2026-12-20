@@ -345,6 +345,9 @@ while True:
         send({'jsonrpc': '2.0', 'id': rid, 'result': None})
     elif method == 'textDocument/didOpen':
         doc = params['textDocument']
+        if doc['text'] == 'stall until restart':
+            while True:
+                read()
         texts[doc['uri']] = doc['text']
         if name == 'clangd':
             publish(doc['uri'], doc['version'], 'clangd v%d' % doc['version'])
@@ -730,6 +733,20 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     last := pids(&parse(run_tool(&mut pool, &ws, &home, "lsp_status", "", false, now).content.bytes()));
     pool.shutdown_all();
     check(t, (last.len() == 1) && !alive(last[0]), "shutdown_all stops every server");
+
+    // A push-only server can stop publishing halfway through a walk and stay alive.
+    // The following interactive request must not inherit that unresponsive session.
+    mut isolated := rt_lsp::LspPool::new();
+    put(&f"{ws}/blocked/go.mod", "module blocked");
+    put(&f"{ws}/blocked/main.go", "package main");
+    src := "{\"path\":\"blocked/main.go\"}";
+    run_tool(&mut isolated, &ws, &home, "lsp_diagnostics", src, false, now);
+    put(&f"{ws}/blocked/stuck.go", "stall until restart");
+    limited := isolated.execute_until(b"lsp_workspace_diagnostics", b"{}", ws.bytes(), home.bytes(), false, now, now_ms() + 1000);
+    check(t, limited.ok && contains(limited.content.bytes(), b"partialReason"), "a stalled publication yields a partial walk");
+    recovered := run_tool(&mut isolated, &ws, &home, "lsp_diagnostics", src, false, now);
+    check(t, recovered.ok && first_message(&parse(recovered.content.bytes())) == "unversioned v1: package main", "targeted diagnostics recover after a stalled workspace publication");
+    isolated.shutdown_all();
 }
 
 
