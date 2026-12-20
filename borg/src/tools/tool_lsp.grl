@@ -866,32 +866,32 @@ impl LspDocState {
     }
 
     // Records a `textDocument/publishDiagnostics` for the current version of an open document. An
-    // unversioned publication is accepted only for version 1 (it cannot prove freshness later).
-    pub fn capture(&mut self, message: &json::Value) {
+    // unversioned publication is trustworthy only for version 1. Return the affected path
+    // on later versions so the client can request a versioned update.
+    pub fn capture(&mut self, message: &json::Value) -> string? {
         if get_str(message, b"method") != "textDocument/publishDiagnostics" {
-            return;
+            return None;
         }
-        params := message.get("params") ?? return;
-        path := file_uri_to_path(get_str(params, b"uri").bytes()) ?? return;
-        current := self.version(path.bytes()) ?? return;
+        params := message.get("params") ?? return None;
+        path := file_uri_to_path(get_str(params, b"uri").bytes()) ?? return None;
+        current := self.version(path.bytes()) ?? return None;
         mut versioned := false;
         if let Some(v) = params.get("version") {
             if !v.is_null() {
                 versioned = true;
                 if (v.as_i64() ?? -1) != current {
-                    return;
+                    return None;
                 }
             }
         }
         if !versioned && (current != 1) {
-            return;
+            return Some(path);
         }
-        mut items := json::Value::Array(json::Value[]);
-        if let Some(d) = params.get("diagnostics") {
-            items = clone_value(d);
-        }
+        diagnostics := params.get("diagnostics") ?? return None;
+        if diagnostics.as_array().is_none() { return None; }
         self.drop_published(path.bytes());
-        self.published.push(Published { path, items });
+        self.published.push(Published { path, items: clone_value(diagnostics) });
+        None
     }
 
     // The captured diagnostics of `path`, consumed.
@@ -1081,7 +1081,7 @@ pub fn workspace_report_project(report: &json::Value, borg_home: &[u8]) -> LspEr
     while t.samples.len() > MAX_REPORT_SAMPLES {
         t.samples.pop();
     }
-    mut truncated := false;
+    mut truncated := report.len() > MAX_REPORT_SERVERS;
     loop {
         mut members := json::Member[
             jm("summarized", json::Value::Bool(true)),

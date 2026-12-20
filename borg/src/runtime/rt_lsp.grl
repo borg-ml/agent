@@ -277,16 +277,12 @@ impl LspClient {
         }
     }
 
-    // Records publications and answers server-to-client requests. True when `message` was one.
-    fn absorb(&mut self, message: &json::Value) -> LspError!bool {
-        self.docs.capture(message);
-        if message.get("method").is_none() {
-            return false;
-        }
+    // Records publications and answers server-to-client requests.
+    fn absorb(&mut self, message: &json::Value) -> LspError!string? {
         if let Some(reply) = tool_lsp::server_request_reply(message) {
             self.send(&reply)?;
         }
-        true
+        self.docs.capture(message)
     }
 
     // Tells the server to drop the request we abandoned, before anything else is sent.
@@ -300,18 +296,19 @@ impl LspClient {
     }
 
     fn request(&mut self, method: &str, params: json::Value, timeout_ms: u64) -> LspError!json::Value {
+        deadline := tool_builtins::now_ms() + timeout_ms;
         self.cancel_pending()?;
         id := self.next_id;
         self.next_id += 1;
         self.pending = id;
         self.send(&tool_lsp::request_message(id, method, params))?;
-        deadline := tool_builtins::now_ms() + timeout_ms;
         loop {
             let Incoming::Message(message) = self.read_message(deadline)? else {
                 self.cancel_pending() ?? ();
                 return err(f"{method} timed out".bytes());
             };
-            if self.absorb(&message)? {
+            if message.get("method").is_some() {
+                self.absorb(&message)?;
                 continue;
             }
             let Some(rid) = message.get("id") else {
@@ -333,6 +330,7 @@ impl LspClient {
 
     fn wait_published(&mut self, path: &[u8], timeout_ms: u64) -> LspError!json::Value {
         deadline := tool_builtins::now_ms() + timeout_ms;
+        mut refreshed := false;
         loop {
             if let Some(items) = self.docs.take_published(path) {
                 return jobj(json::Member[jm("kind", jstr(b"full")), jm("items", items)]);
@@ -340,7 +338,14 @@ impl LspClient {
             let Incoming::Message(message) = self.read_message(deadline)? else {
                 return err(b"language server did not publish diagnostics");
             };
-            self.absorb(&message)?;
+            if let Some(unversioned) = self.absorb(&message)? {
+                // Some push servers omit the version on didOpen, but include it on
+                // didChange. Resync once without extending the wait or accepting stale data.
+                if !refreshed && !self.clangd && !self.pull && unversioned.bytes() == path {
+                    refreshed = true;
+                    self.open_document(path)?;
+                }
+            }
         }
     }
 
@@ -383,7 +388,14 @@ impl LspClient {
         }
         uri := tool_lsp::path_to_file_uri(path);
         match self.request("textDocument/diagnostic", jobj(json::Member[jm("textDocument", jobj(json::Member[jm("uri", jstr(uri.bytes()))]))]), pull_timeout) {
-            v: json::Value => v,
+            v: json::Value => {
+                // We never supply a previousResultId: an unchanged or missing report
+                // cannot establish that this version has no diagnostics.
+                if !has_items(&v) && v.as_array().is_none() {
+                    return err(b"textDocument/diagnostic returned no diagnostic items array");
+                }
+                v
+            },
             pull_error: LspError => {
                 match self.wait_published(path, remaining(deadline, publish_timeout)) {
                     v: json::Value => v,
@@ -429,22 +441,17 @@ fn skipped_for_budget_report() -> json::Value {
     )
 }
 
+fn has_items(report: &json::Value) -> bool {
+    (report.get("items") ?? &json::Value::Null).as_array().is_some()
+}
+
 fn workspace_document_report(uri: &[u8], report: json::Value) -> json::Value {
-    if report.as_object().is_some() {
-        mut r := report;
-        tool_lsp::set_member(&mut r, "uri", jstr(uri));
-        return r;
-    }
-    mut members := json::Member[jm("kind", jstr(b"full")), jm("uri", jstr(uri))];
     if report.as_array().is_some() {
-        members.push(jm("items", report));
-    } else if report.is_null() {
-        members.push(jm("items", json::Value::Array(json::Value[])));
-    } else {
-        members.push(jm("items", json::Value::Array(json::Value[])));
-        members.push(jm("report", report));
+        return jobj(json::Member[jm("kind", jstr(b"full")), jm("uri", jstr(uri)), jm("items", report)]);
     }
-    jobj(members)
+    mut r := report;
+    tool_lsp::set_member(&mut r, "uri", jstr(uri));
+    r
 }
 
 fn ignored_directory(name: &[u8]) -> bool {
@@ -458,8 +465,9 @@ fn ignored_directory(name: &[u8]) -> bool {
 
 // Source files under `root` with one of `extensions` (hidden files included, generated trees
 // skipped, symlinks not followed), sorted; at most MAX_WORKSPACE_FILES (the flag says truncated).
-fn discover_documents(root: &[u8], extensions: &string[], deadline: u64) -> (string[], bool) {
+fn discover_documents(root: &[u8], extensions: &string[], first: &[u8], deadline: u64) -> (string[], bool) {
     mut found := string[];
+    limit := if first.len() == 0 { MAX_WORKSPACE_FILES } else { MAX_WORKSPACE_FILES - 1 };
     mut pending := string[root.text()];
     mut truncated := false;
     while let Some(dir) = pending.pop() {
@@ -486,10 +494,10 @@ fn discover_documents(root: &[u8], extensions: &string[], deadline: u64) -> (str
                 }
                 continue;
             }
-            if !entry.is_file() || !extensions.contains(&tool_lsp::extension_of(name)) {
+            if !entry.is_file() || path.bytes() == first || !extensions.contains(&tool_lsp::extension_of(name)) {
                 continue;
             }
-            if found.len() == MAX_WORKSPACE_FILES {
+            if found.len() == limit {
                 truncated = true;
                 pending = string[];
                 break;
@@ -924,9 +932,11 @@ impl LspPool {
 
     // Walks the workspace one document at a time for servers without `workspace/diagnostic`,
     // stopping at `deadline` with a partial report.
-    fn document_walk(&mut self, i: u64, spec: &tool_lsp::ServerSpec, deadline: u64) -> json::Value {
+    fn document_walk(&mut self, i: u64, spec: &tool_lsp::ServerSpec, first: &[u8], deadline: u64) -> json::Value {
         root := self.slots[i].root.text();
-        (paths, truncated) := discover_documents(root.bytes(), &spec.extensions, deadline);
+        (found, truncated) := discover_documents(root.bytes(), &spec.extensions, first, deadline);
+        mut paths := found;
+        if first.len() != 0 { paths.insert(0, first.text()); }
         total := paths.len();
         mut items := json::Value[];
         mut failed: u64 = 0;
@@ -938,7 +948,10 @@ impl LspPool {
                 break;
             }
             uri := tool_lsp::path_to_file_uri(path.bytes());
-            report := self.slots[i].client.document_diagnostics(path.bytes(), deadline);
+            // A cold push-only server otherwise gets up to 120 s for a single file.
+            doc_deadline := deadline.min(tool_builtins::now_ms() + REQUEST_TIMEOUT_MS);
+            self.slots[i].client.workspace_deadline = doc_deadline;
+            report := self.slots[i].client.document_diagnostics(path.bytes(), doc_deadline);
             mut diagnostic_failed := false;
             match report {
                 v: json::Value => {
@@ -951,12 +964,13 @@ impl LspPool {
                 }
             }
             // A push-only server can stay alive but stop publishing. If a failed
-            // read consumed the walk's deadline, don't leave that stalled session
+            // read consumed the document's deadline, don't leave that stalled session
             // for the next interactive request or try to write a late didClose.
-            if diagnostic_failed && !self.slots[i].client.pull && tool_builtins::now_ms() >= deadline {
+            if diagnostic_failed && !self.slots[i].client.pull && tool_builtins::now_ms() >= doc_deadline {
                 self.slots[i].client.kill();
                 self.slots[i].state = SlotState::NotStarted;
-                exhausted = true;
+                interrupted = f"timed out waiting for diagnostics for {path}";
+                exhausted = tool_builtins::now_ms() >= deadline;
                 break;
             }
             match self.slots[i].client.close_document(path.bytes()) {
@@ -988,6 +1002,8 @@ impl LspPool {
         mut reasons := string[];
         if interrupted.len() != 0 {
             reasons.push(interrupted);
+        } else if failed > 0 {
+            reasons.push(f"failed document checks: {failed}");
         }
         if truncated {
             reasons.push(f"workspace scan limited to {MAX_WORKSPACE_FILES} files");
@@ -1004,75 +1020,77 @@ impl LspPool {
         result
     }
 
+    fn workspace_report(&mut self, i: u64, home: &[u8], first: &[u8], deadline: u64) -> LspError!json::Value {
+        let Some(spec) = tool_lsp::spec_for_id(self.slots[i].server_id.bytes()) else {
+            return err(b"unknown language server");
+        };
+        self.ready(i, &spec, home, deadline)?;
+        self.slots[i].client.workspace_deadline = deadline;
+        if self.slots[i].client.workspace_pull {
+            if first.len() != 0 {
+                self.slots[i].client.open_document(first)?;
+            }
+            timeout := remaining(deadline, REQUEST_TIMEOUT_MS);
+            match self.slots[i].client.request("workspace/diagnostic", jobj(json::Member[jm("previousResultIds", json::Value::Array(json::Value[]))]), timeout) {
+                v: json::Value => {
+                    if !has_items(&v) {
+                        return err(b"workspace/diagnostic returned no diagnostic items array");
+                    }
+                    return v;
+                },
+                e: LspError => {
+                    if !is_unknown_method(e.message.bytes()) { return e; }
+                }
+            }
+        }
+        self.document_walk(i, &spec, first, deadline)
+    }
+
     fn workspace_diagnostics(&mut self, caller: &Caller, session_root: &[u8], path: &[u8], now_ms: u64) -> LspError!json::Value {
-        deadline := caller.workspace_deadline;
-        mut bootstrap: (u64, Document)? = None;
+        mut requested: u64? = None;
+        mut first := "".text();
         if path.len() != 0 {
             doc := self.resolve(caller, session_root, path)?;
-            i := self.lease(caller, doc.spec.id.bytes(), doc.root.bytes(), now_ms);
-            bootstrap = Some((i, doc));
+            requested = Some(self.lease(caller, doc.spec.id.bytes(), doc.root.bytes(), now_ms));
+            first = doc.path;
         }
-        mine := self.owned(caller, true, now_ms);
+        mut mine := self.owned(caller, true, now_ms);
         if mine.len() == 0 {
             return self.no_active_server_error(caller);
+        }
+        // Start with the requested workspace. Divide the remaining time among runnable
+        // servers at each step, so a quick pass returns its unused time to the others.
+        mut pending: u64 = 0;
+        for n in mine.len() {
+            i := mine[n];
+            if requested == Some(i) {
+                mine.remove(n);
+                mine.insert(0, i);
+                pending += 1;
+            } else if is_ready(&self.slots[i].state) {
+                pending += 1;
+            }
         }
         mut results := json::Member[];
         for n in mine.len() {
             i := mine[n];
             label := self.label(i, &mine);
-            if tool_builtins::now_ms() >= deadline {
-                results.push(json::Member { key: label, value: skipped_for_budget_report() });
-                continue;
-            }
-            let Some(spec) = tool_lsp::spec_for_id(self.slots[i].server_id.bytes()) else {
-                continue;
-            };
-            self.slots[i].client.workspace_deadline = deadline;
-            if let Some(b) = bootstrap.as_ref() {
-                if b.0 == i {
-                    mut problem := "".to_string();
-                    match self.ready(i, &spec, caller.borg_home.bytes(), deadline) {
-                        e: LspError => {
-                            problem = e.message;
-                        },
-                        _ => {
-                            match self.slots[i].client.open_document(b.1.path.bytes()) {
-                                e: LspError => {
-                                    problem = e.message;
-                                },
-                                _ => {}
-                            }
-                        }
-                    }
-                    if problem.len() != 0 {
-                        results.push(json::Member { key: label, value: partial_report(problem.bytes()) });
-                        continue;
-                    }
-                }
-            }
-            if !is_ready(&self.slots[i].state) {
+            if requested != Some(i) && !is_ready(&self.slots[i].state) {
                 results.push(json::Member { key: label, value: unavailable_report(&self.slots[i].state) });
                 continue;
             }
-            mut report := json::Value::Null;
-            if self.slots[i].client.workspace_pull {
-                timeout := remaining(deadline, REQUEST_TIMEOUT_MS);
-                pulled := self.slots[i].client.request("workspace/diagnostic", jobj(json::Member[jm("previousResultIds", json::Value::Array(json::Value[]))]), timeout);
-                match pulled {
-                    v: json::Value => {
-                        report = v;
-                    },
-                    e: LspError => {
-                        if is_unknown_method(e.message.bytes()) {
-                            report = self.document_walk(i, &spec, deadline);
-                        } else {
-                            report = partial_report(f"{label} workspace diagnostics request failed: {e.message}".bytes());
-                        }
-                    }
-                }
-            } else {
-                report = self.document_walk(i, &spec, deadline);
+            now := tool_builtins::now_ms();
+            if now + pending > caller.workspace_deadline {
+                results.push(json::Member { key: label, value: skipped_for_budget_report() });
+                continue;
             }
+            deadline := now + (caller.workspace_deadline - now) / pending;
+            pending -= 1;
+            priority := if requested == Some(i) { first.bytes() } else { b"" };
+            report := match self.workspace_report(i, caller.borg_home.bytes(), priority, deadline) {
+                v: json::Value => v,
+                e: LspError => partial_report(f"{label} workspace diagnostics failed: {e.message}".bytes())
+            };
             results.push(json::Member { key: label, value: report });
         }
         tool_lsp::workspace_report_project(&jobj(results), caller.borg_home.bytes())
@@ -1150,9 +1168,13 @@ impl LspPool {
     }
 
     pub fn execute_until(&mut self, name: &[u8], args_json: &[u8], workspace_root: &[u8], borg_home: &[u8], trusted: bool, now_ms: u64, deadline: u64) -> LspToolResult {
-        // Reserve time for projection and delivery of a partial report before the hard cutoff.
+        // Leave room for server termination (200 ms grace), saving a large report and
+        // delivering the summary before the worker's queue-inclusive hard cutoff.
         workspace_deadline := if deadline == 0 { tool_builtins::now_ms() + WORKSPACE_DIAGNOSTICS_BUDGET_MS }
-            else { deadline - remaining(deadline, 250) };
+            else {
+                room := remaining(deadline, 10000);
+                deadline - (room / 4).max(250).min(room)
+            };
         session_root := tool_builtins::realpath(workspace_root) ?? workspace_root.text();
         mut policy := tool_lsp::LspPathPolicy::SessionWorkspace(session_root.text());
         if trusted {

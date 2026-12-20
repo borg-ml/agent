@@ -679,6 +679,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     check(t, (rust_items.len() == 1) && (first_message(rust_items.at(0) ?? &json::Value::Null) == "pull: fn lib() {}"), "workspace/diagnostic -32601 falls back to a document walk");
     go_items := (full.get("gopls") ?? &json::Value::Null).get("items") ?? &json::Value::Null;
     check(t, (go_items.len() == 10) && !contains(json::to_text(&full).bytes(), b"skip.go"), "the walk covers the sources and skips generated trees");
+    check(t, (full.get("gopls") ?? &json::Value::Null).get("failedDocuments").is_none(), "reopened sources get fresh diagnostics after an unversioned publication");
     samples := wv.get("samples") ?? &json::Value::Null;
     check(t, int_of(samples.at(0) ?? &json::Value::Null, b"severity") == 1, "workspace samples put errors first");
 
@@ -744,8 +745,11 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     src := "{\"path\":\"blocked/main.go\"}";
     run_tool(&mut isolated, &ws, &home, "lsp_diagnostics", src, false, now);
     put(&f"{ws}/blocked/stuck.go", "stall until restart");
-    limited := isolated.execute_until(b"lsp_workspace_diagnostics", b"{}", ws.bytes(), home.bytes(), false, now, now_ms() + 1000);
-    check(t, limited.ok && contains(limited.content.bytes(), b"partialReason"), "a stalled publication yields a partial walk");
+    limited := isolated.execute_until(b"lsp_workspace_diagnostics", b"{\"path\":\"c/a.c\"}", ws.bytes(), home.bytes(), false, now, now_ms() + 1000);
+    reports := parse(limited.content.bytes());
+    blocked := reports.get("gopls") ?? &json::Value::Null;
+    check(t, limited.ok && blocked.get("partialReason").is_some() && int_of(blocked, b"failedDocuments") == 1, "a stalled publication yields a partial walk");
+    check(t, contains(limited.content.bytes(), b"int main(void)"), "a stalled server does not crowd out the requested workspace");
     recovered := run_tool(&mut isolated, &ws, &home, "lsp_diagnostics", src, false, now);
     check(t, recovered.ok && first_message(&parse(recovered.content.bytes())) == "unversioned v1: package main", "targeted diagnostics recover after a stalled workspace publication");
     isolated.shutdown_all();
