@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.1)
+- Added the `blind-dialectic` skill for independent proposals, a challenge round, and an agreed test before implementation.
 
 ## 0.28.1 (2026-12-20)
 - Added a built-in `list_models` tool (`borg.list_models(provider?, query?)`) returning available providers, exact model IDs, supported reasoning efforts (such as `persistent`, `ultra`, `max`), and speed tiers, and fixed `spawn_agent` / `configure_agent` tool schemas to always advertise primary models and rebuild the tool prefix after loading or refreshing the model catalog.
