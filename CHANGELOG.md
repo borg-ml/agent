@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- `tools/grail-pin-check.sh` builds the CLI before testing and uses that binary for the ACP
+  bridge, so the daemon suite no longer needs a separate Borg installation on `PATH`.
 - File diagnostics recover after a workspace scan times out waiting for a stalled push-only language server. The scan still returns its partial results.
 - Fixed a TUI `SIGABRT` (`arithmetic overflow` in `splice_segment`) when a subagent or peer message containing a markdown link appeared after earlier linked messages and triggered incremental transcript splicing.
 - Code Mode now delivers a pending shell result to a worker thread even when the cell returns first.

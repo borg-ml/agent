@@ -10,8 +10,9 @@ cd "$(dirname "$0")/.."
 out=${1:-$(mktemp -d)}
 . borg/tools/grail-toolchain.sh
 echo "Grail $GRAIL_BIN; output in $out"
-BORG_OUT_DIR="$out/tests" ./borg/tools/build.sh test
 BORG_OUT_DIR="$out/bins" ./borg/tools/build.sh bins --release
+# Exercise the ACP bridge with this build, not a Borg installation on PATH.
+BORG_AGENT_MCP_BIN="$(realpath "$out/bins/borg")" BORG_OUT_DIR="$out/tests" ./borg/tools/build.sh test
 bash native/borg_client/build.sh test
 for target in macos-aarch64 macos-x86_64 windows-x86_64 windows-aarch64; do
   bash tools/desktop/codegen.sh "$target" "$out/$target"
