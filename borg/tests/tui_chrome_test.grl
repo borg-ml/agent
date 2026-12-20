@@ -1,5 +1,7 @@
 module tui_chrome_test;
+use strings;
 use fs;
+use process;
 use tui_term;
 use tui_markdown;
 use tui_chrome;
@@ -378,11 +380,18 @@ fn git(st: &mut Stats) {
     check(st, "detached clean worktree", (clean.branch == "detached") && !clean.dirty && (clean.compact_label() == "detached"));
     check(st, "non-git output is None", tui_chrome::parse_porcelain_v2("fatal: not a git repository\n").is_none());
 
+    tmp := process::run(&[b"mktemp".copy(), b"-d".copy(), b"/tmp/borg-tui-status.XXXXXXXX".copy()]).expect("run mktemp");
+    if !tmp.succeeded() { panic("create test repository directory"); }
+    repo := tmp.stdout.trim();
+    defer fs::remove_dir_all(repo).ignore();
+    init := process::run(&[b"git".copy(), b"init".copy(), repo.copy()]).expect("run git init");
+    if !init.succeeded() { panic("initialize test repository"); }
+
     mut cache := tui_chrome::GitStatusCache::new(tui_chrome::GIT_STATUS_TTL_MS);
-    a := cache.get("/home/shulgin/agent", 10000);
-    b := cache.get("/home/shulgin/agent", 12000);
+    a := cache.get(repo, 10000);
+    b := cache.get(repo, 12000);
     check(st, "git runs once per TTL", (cache.refreshes == 1) && a.is_some() && b.is_some());
-    cache.get("/home/shulgin/agent", 13001);
+    cache.get(repo, 13001);
     check(st, "stale cache refreshes", cache.refreshes == 2);
     check(st, "non-repo caches None", cache.get("/", 0).is_none() && (cache.refreshes == 3) && cache.get("/", 100).is_none() && (cache.refreshes == 3));
 }
