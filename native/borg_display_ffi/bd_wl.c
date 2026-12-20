@@ -1751,12 +1751,13 @@ void bd_wl_send_output_info(uint64_t wl_h, uint64_t out_id,
     }
 }
 
-void bd_wl_send_xdg_output_info(uint64_t wl_h, uint64_t xo_id,
+void bd_wl_send_xdg_output_info(uint64_t wl_h, uint64_t xo_id, uint64_t out_id,
                                 int32_t x, int32_t y, int32_t width, int32_t height,
                                 const char *name, const char *description) {
     bd_wl_ctx *wl = (bd_wl_ctx *)(uintptr_t)wl_h;
-    struct wl_resource *r = wl ? res_of(wl, xo_id) : NULL;
-    if (!r) return;
+    bd_res_entry *xe = wl ? find_by_id(wl, xo_id) : NULL;
+    if (!xe || xe->kind != BD_RES_XDG_OUTPUT || !xe->res) return;
+    struct wl_resource *r = xe->res;
     int ver = wl_resource_get_version(r);
     zxdg_output_v1_send_logical_position(r, x, y);
     zxdg_output_v1_send_logical_size(r, width, height);
@@ -1768,6 +1769,13 @@ void bd_wl_send_xdg_output_info(uint64_t wl_h, uint64_t xo_id,
     }
     if (ver < 3) {
         zxdg_output_v1_send_done(r);
+    } else {
+        bd_res_entry *oe = find_by_id(wl, out_id);
+        if (oe && oe->kind == BD_RES_OUTPUT && oe->res &&
+            wl_resource_get_client(oe->res) == wl_resource_get_client(r) &&
+            wl_resource_get_version(oe->res) >= WL_OUTPUT_DONE_SINCE_VERSION) {
+            wl_output_send_done(oe->res);
+        }
     }
 }
 

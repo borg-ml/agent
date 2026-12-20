@@ -1502,7 +1502,7 @@ impl CompositorState {
             desc_c := ffi_display::cstring(b"Private display");
             unsafe {
                 ffi_display::bd_wl_send_xdg_output_info(
-                    self.wl, ev.res, 0, 0, self.width, self.height,
+                    self.wl, ev.res, ev.arg_res, 0, 0, self.width, self.height,
                     name_c.cstr(), desc_c.cstr()
                 );
             }

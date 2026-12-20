@@ -32,6 +32,7 @@ gen() {
 
     # Client headers for the real wayland-client integration test.
     wayland-scanner client-header "$p/stable/xdg-shell/xdg-shell.xml" "$B/gen/xdg-shell-client-protocol.h"
+    wayland-scanner client-header "$p/unstable/xdg-output/xdg-output-unstable-v1.xml" "$B/gen/xdg-output-unstable-v1-client-protocol.h"
     wayland-scanner client-header "$p/unstable/relative-pointer/relative-pointer-unstable-v1.xml" "$B/gen/relative-pointer-unstable-v1-client-protocol.h"
     wayland-scanner client-header "$p/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml" "$B/gen/pointer-constraints-unstable-v1-client-protocol.h"
     wayland-scanner client-header "$p/unstable/text-input/text-input-unstable-v3.xml" "$B/gen/text-input-unstable-v3-client-protocol.h"
@@ -89,7 +90,7 @@ test)
         "$B/test_display_ffi"
         echo "== $B/asan/test_display_ffi"
         printf 'leak:libEGL\nleak:libGL\nleak:libgallium\nleak:libLLVM\nleak:libdrm\nleak:dri\nleak:mesa\n' >"$B/asan/lsan.supp"
-        ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+        ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:fast_unwind_on_malloc=0 \
             UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             LSAN_OPTIONS="suppressions=$PWD/$B/asan/lsan.supp:print_suppressions=0" \
             "$B/asan/test_display_ffi"

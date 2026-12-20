@@ -250,7 +250,7 @@ pub extern "C" lib "borg_display_ffi" fn bd_wl_send_output_info(
     make: CStr, model: CStr, name: CStr
 );
 pub extern "C" lib "borg_display_ffi" fn bd_wl_send_xdg_output_info(
-    wl: u64, xdg_out_res: u64, x: i32, y: i32, width: i32, height: i32,
+    wl: u64, xdg_out_res: u64, output_res: u64, x: i32, y: i32, width: i32, height: i32,
     name: CStr, description: CStr
 );
 pub extern "C" lib "borg_display_ffi" fn bd_wl_send_seat_info(wl: u64, seat_res: u64, caps: u32, name: CStr);

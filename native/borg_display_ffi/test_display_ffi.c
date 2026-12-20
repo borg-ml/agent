@@ -19,6 +19,7 @@
 
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#include "xdg-output-unstable-v1-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
@@ -96,6 +97,13 @@ typedef struct test_client {
     struct wl_display *dpy;
     struct wl_compositor *comp;
     struct wl_shm *shm;
+    struct wl_output *output;
+    struct zxdg_output_manager_v1 *output_mgr;
+    struct zxdg_output_manager_v1 *output_mgr_v2;
+    int saw_logical_size;
+    int output_ready;
+    int wl_output_done_count;
+    int xdg_output_done_count;
     struct wl_seat *seat;
     struct xdg_wm_base *wm_base;
     struct zwp_relative_pointer_manager_v1 *rel_mgr;
@@ -229,12 +237,33 @@ static const struct wl_keyboard_listener kbd_listener = {
     .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
 };
 
+static int output_event(const void *impl, void *target, uint32_t opcode,
+                        const struct wl_message *msg, union wl_argument *args) {
+    (void)impl; (void)opcode;
+    test_client *tc = wl_proxy_get_user_data(target);
+    if (strcmp(msg->name, "logical_size") == 0) {
+        tc->saw_logical_size = args[0].i == 320 && args[1].i == 240;
+    } else if (target == tc->output && strcmp(msg->name, "done") == 0) {
+        tc->wl_output_done_count++;
+        if (tc->saw_logical_size) tc->output_ready = 1;
+    } else if (target != tc->output && strcmp(msg->name, "done") == 0) {
+        tc->xdg_output_done_count++;
+    }
+    return 0;
+}
+
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
     test_client *tc = data;
     if (strcmp(iface, "wl_compositor") == 0) {
         tc->comp = wl_registry_bind(reg, name, &wl_compositor_interface, ver < 4 ? ver : 4);
     } else if (strcmp(iface, "wl_shm") == 0) {
         tc->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+    } else if (strcmp(iface, "wl_output") == 0) {
+        tc->output = wl_registry_bind(reg, name, &wl_output_interface, ver < 4 ? ver : 4);
+        wl_proxy_add_dispatcher((struct wl_proxy *)tc->output, output_event, NULL, tc);
+    } else if (strcmp(iface, "zxdg_output_manager_v1") == 0 && ver >= 3) {
+        tc->output_mgr = wl_registry_bind(reg, name, &zxdg_output_manager_v1_interface, 3);
+        tc->output_mgr_v2 = wl_registry_bind(reg, name, &zxdg_output_manager_v1_interface, 2);
     } else if (strcmp(iface, "wl_seat") == 0) {
         tc->seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
     } else if (strcmp(iface, "xdg_wm_base") == 0) {
@@ -381,6 +410,19 @@ static void test_live_compositor(void) {
     CHECK(tc.saw_text_input_v3 == 1, "client saw zwp_text_input_manager_v3 v1");
     CHECK(tc.rel_mgr && tc.const_mgr, "relative_pointer & pointer_constraints bound");
 
+    CHECK(tc.output && tc.output_mgr && tc.output_mgr_v2, "wl_output and xdg-output v3/v2 bound");
+    CHECK(tc.wl_output_done_count == 1, "initial wl_output.done on bind");
+    struct zxdg_output_v1 *xdg_output = zxdg_output_manager_v1_get_xdg_output(tc.output_mgr, tc.output);
+    wl_proxy_add_dispatcher((struct wl_proxy *)xdg_output, output_event, NULL, &tc);
+    pump_client(tc.dpy, 2);
+    CHECK(tc.output_ready && tc.wl_output_done_count == 2 && tc.xdg_output_done_count == 0,
+          "wl_output.done (not xdg_output.done) after xdg-output v3 logical size");
+    struct zxdg_output_v1 *xdg_output_v2 = zxdg_output_manager_v1_get_xdg_output(tc.output_mgr_v2, tc.output);
+    wl_proxy_add_dispatcher((struct wl_proxy *)xdg_output_v2, output_event, NULL, &tc);
+    pump_client(tc.dpy, 2);
+    CHECK(tc.xdg_output_done_count == 1 && tc.wl_output_done_count == 2,
+          "xdg_output.done (not wl_output.done) for xdg-output v2");
+
     tc.pointer = wl_seat_get_pointer(tc.seat);
     wl_pointer_add_listener(tc.pointer, &ptr_listener, &tc);
     tc.rel_ptr = zwp_relative_pointer_manager_v1_get_relative_pointer(tc.rel_mgr, tc.pointer);
@@ -518,6 +560,15 @@ static void test_live_compositor(void) {
     if (tc.const_mgr) zwp_pointer_constraints_v1_destroy(tc.const_mgr);
     if (tc.rel_mgr) zwp_relative_pointer_manager_v1_destroy(tc.rel_mgr);
     xdg_wm_base_destroy(tc.wm_base);
+    zxdg_output_v1_destroy(xdg_output_v2);
+    zxdg_output_v1_destroy(xdg_output);
+    zxdg_output_manager_v1_destroy(tc.output_mgr_v2);
+    zxdg_output_manager_v1_destroy(tc.output_mgr);
+    if (wl_output_get_version(tc.output) >= WL_OUTPUT_RELEASE_SINCE_VERSION) {
+        wl_output_release(tc.output);
+    } else {
+        wl_output_destroy(tc.output);
+    }
     wl_seat_destroy(tc.seat);
     wl_shm_destroy(tc.shm);
     wl_compositor_destroy(tc.comp);

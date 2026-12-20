@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.1)
+- Fixed `borg-display` crashing SDL3 apps during `SDL_Init(SDL_INIT_VIDEO)` by sending `wl_output.done` after `zxdg_output_v1` v3 output properties.
 - Reloading extensions now updates the skills and tools sent on the next request in existing sessions.
 - Added the `blind-dialectic` skill for independent proposals, a challenge round, and an agreed test before implementation.
 

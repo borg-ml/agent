@@ -242,7 +242,7 @@ void bd_wl_send_surface_leave(uint64_t wl, uint64_t surf_res, uint64_t output_re
 void bd_wl_send_output_info(uint64_t wl, uint64_t output_res,
                             int32_t width, int32_t height, int32_t refresh_mhz,
                             const char *make, const char *model, const char *name);
-void bd_wl_send_xdg_output_info(uint64_t wl, uint64_t xdg_out_res,
+void bd_wl_send_xdg_output_info(uint64_t wl, uint64_t xdg_out_res, uint64_t output_res,
                                 int32_t x, int32_t y, int32_t width, int32_t height,
                                 const char *name, const char *description);
 
