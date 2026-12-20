@@ -1639,7 +1639,7 @@ fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: b
         }
         if n < rows.len() {
             for s in &r.lines[rows[n]].spans {
-                spans.push(copy_span(s));
+                spans.push(tui_markdown::StyledSpan { text: s.text.copy(), style: s.style, link: 0 });
             }
         }
         if (n == 0) && !whole && (rows.len() > 1) {

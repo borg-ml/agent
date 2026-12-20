@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- Fixed a TUI `SIGABRT` (`arithmetic overflow` in `splice_segment`) when a subagent or peer message containing a markdown link appeared after earlier linked messages and triggered incremental transcript splicing.
 - Code Mode now delivers a pending shell result to a worker thread even when the cell returns first.
 - Ported `borg-display` from Rust/Smithay (`crates/borg-display`) to Grail (`borg/src/bin/display_main.grl`,
   `borg/src/display/`) with a minimal C11 Wayland/EGL/GLES2 FFI shim (`native/borg_display_ffi/`),

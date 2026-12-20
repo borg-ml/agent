@@ -1830,7 +1830,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     if h == m.render_key {
         return false;
     }
-    if m.render_key == 0 {
+    if (m.render_key == 0) || (m.render_segs.len() == 0) {
         m.render_segs.clear();
         m.rendered.lines.clear();
         m.rendered.meta.clear();

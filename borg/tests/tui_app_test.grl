@@ -3698,6 +3698,9 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     mut live := tui_widgets::Item::message(.Assistant, 13, "See [link-b](https://example.com/b) ");
     live.streaming = true;
     app.model.items.push(live);
+    mut agent_msg := tui_widgets::Item::message(.AgentMsg, 14, "Reviewed [report.md](file:///report.md)");
+    agent_msg.label = "worker".bytes().copy();
+    app.model.items.push(agent_msg);
     frame(&mut app, 1000);
 
     // Fast Path A: streaming token delta on last item
