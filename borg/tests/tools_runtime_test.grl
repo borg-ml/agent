@@ -553,6 +553,14 @@ fn codemode_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) 
         "host mutations carry pre-edit captures"
     );
     check(t, b1.host_calls >= 10, "host calls are counted");
+    // The cell returns while a Python thread is waiting on an already-started host process.
+    launch := "import concurrent.futures, pathlib, time\n"
+        + "pool = concurrent.futures.ThreadPoolExecutor(1)\n"
+        + "reply = pool.submit(borg.exec, 'touch started; sleep 0.2; printf delivered')\n"
+        + "while not pathlib.Path('started').exists(): time.sleep(0.005)\n";
+    sent := w.eval(ctx, &launch, 5000);
+    received := w.eval(ctx, b"reply.result(timeout=2)['stdout'] == 'delivered'", 5000);
+    check(t, sent.ok && received.ok && value_text(&received) == "true", f"exec reply survives cell return: {sent.error} {received.error}");
     mut custom := |op: &[
         u8
     ], args: &json::Value| -> tool_codemode::HostReply { if op == "borg_tool" {

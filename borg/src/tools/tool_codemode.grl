@@ -292,6 +292,7 @@ pub struct EvalRun {
     limit_ms: u64,
     pub deadline_ms: u64,
     cancel_sent: bool,
+    result_received: bool = false,
     pub done: bool,
     pub outcome: EvalOutcome,
     pending_exec: PendingHostExec[],
@@ -958,7 +959,7 @@ impl CodeWorker {
             self.step_pending_exec(run);
         }
         mut steps: u64 = 0;
-        while steps < 32 {
+        while !run.result_received && steps < 32 {
             steps += 1;
             match self.read_frame(0) {
                 .Frame(m) => {
@@ -998,7 +999,11 @@ impl CodeWorker {
                         run.outcome.cancelled = field_bool(&m, b"cancelled");
                         run.outcome.execution_count = field_u64(&m, b"execution_count");
                         run.outcome.rss_bytes = field_u64(&m, b"rss_bytes");
-                        run.done = true;
+                        // A worker thread can still be waiting for its exec reply after the cell returns.
+                        run.result_received = true;
+                        if run.pending_exec.len() > 0 {
+                            run.pending_exec[0].deadline_ms = run.pending_exec[0].deadline_ms.min(run.deadline_ms);
+                        }
                         break;
                     }
                 },
@@ -1055,6 +1060,7 @@ impl CodeWorker {
                 }
             }
         }
+        if run.result_received && run.pending_exec.len() == 0 { run.done = true; }
         if run.done {
             if run.outcome.timed_out && run.outcome.cancelled && (run.outcome.error_type.len() == 0) {
                 run.outcome.error_type = "cancelled".to_string();
