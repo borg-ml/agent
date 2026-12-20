@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- Added a built-in `list_models` tool (`borg.list_models(provider?, query?)`) returning available providers, exact model IDs, supported reasoning efforts (such as `persistent`, `ultra`, `max`), and speed tiers, and fixed `spawn_agent` / `configure_agent` tool schemas to always advertise primary models and rebuild the tool prefix after loading or refreshing the model catalog.
 - `tools/grail-pin-check.sh` builds the CLI before testing and uses that binary for the ACP
   bridge, so the daemon suite no longer needs a separate Borg installation on `PATH`.
 - File diagnostics recover after a workspace scan times out waiting for a stalled push-only language server. The scan still returns its partial results.

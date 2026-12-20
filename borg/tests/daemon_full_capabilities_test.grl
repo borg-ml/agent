@@ -2499,6 +2499,27 @@ fn test_subagent_config_and_goal_controls(t: &mut Tally, mock: &str) {
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     sid := u8[95; 16];
     si := d.create_session(&sid, f"{root}/ws".bytes(), b"director", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    // Model discovery: list_models reports exact IDs, supported efforts (including persistent), and speeds;
+    // spawn_agent and configure_agent schemas carry the model/effort hint immediately without a dynamic cache.
+    (lm_ok, lm_out) := tool(&mut d, si, "list_models", "{\"query\":\"6.3\"}");
+    check(t, lm_ok && contains(lm_out.bytes(), b"\"id\":\"gpt-6.3-astra\"") && contains(lm_out.bytes(), b"\"persistent\"") && contains(lm_out.bytes(), b"\"ultrafast\""),
+        f"list_models query=6.3 returns gpt-6.3-astra with persistent effort and speeds ({lm_out})");
+    (lm_eff_ok, lm_eff_out) := tool(&mut d, si, "list_models", "{\"provider\":\"codex\",\"query\":\"persistent\"}");
+    check(t, lm_eff_ok && contains(lm_eff_out.bytes(), b"\"id\":\"gpt-6.3-astra\""),
+        f"list_models provider=codex query=persistent resolves gpt-6.3-astra ({lm_eff_out})");
+    mut saw_spawn_hint := false;
+    mut saw_cfg_hint := false;
+    schemas := d.tool_schemas();
+    for ts in &schemas {
+        if (ts.name == "spawn_agent") && contains(ts.description.bytes(), b"gpt-6.3-astra") && contains(ts.description.bytes(), b"list_models") {
+            saw_spawn_hint = true;
+        }
+        if (ts.name == "configure_agent") && contains(ts.description.bytes(), b"gpt-6.3-astra") && contains(ts.description.bytes(), b"list_models") {
+            saw_cfg_hint = true;
+        }
+    }
+    check(t, saw_spawn_hint && saw_cfg_hint, "spawn_agent and configure_agent schemas advertise primary models, persistent effort, and list_models");
+
     // Spawn subagent `worker` with initial goal & fast tier.
     (sp_ok, sp_out) := tool(&mut d, si, "spawn_agent", "{\"task_name\":\"worker\",\"message\":\"say hi\",\"effort\":\"low\",\"speed\":\"fast\",\"goal\":\"initial worker goal\"}");
     check(t, sp_ok && contains(sp_out.bytes(), b"\"effort\":\"low\"") && contains(sp_out.bytes(), b"\"speed\":\"fast\"") && contains(sp_out.bytes(), b"initial worker goal"),
