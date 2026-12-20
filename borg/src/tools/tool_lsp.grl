@@ -1153,7 +1153,7 @@ pub fn lsp_tool_schemas() -> rt_context::ToolSchema[] {
         schema("lsp_diagnostics", "Read current language-server diagnostics for a source file. Trusted sessions may use an absolute path in another local project; starts the matching server lazily.", path_schema.text()),
         schema(
             "lsp_workspace_diagnostics",
-            "Read diagnostics for every document in each active language-server workspace in one call. Optionally provide any supported source path to initialize its language server; trusted sessions may use an absolute path in another local project.",
+            "Read diagnostics across active language-server workspaces. An optional source path starts and prioritizes its workspace; trusted sessions may name another local project. Document walks skip ignored, generated and vendored trees. Check partial and unavailable reports before treating results as clean.",
             "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional representative source file. Omit it to query already-active language-server workspaces.\"}},\"additionalProperties\":false}".to_string()
         ),
         schema("lsp_hover", "Read language-server hover/type information at a one-based source position. Trusted sessions may use an absolute path in another local project.", position_schema.text()),

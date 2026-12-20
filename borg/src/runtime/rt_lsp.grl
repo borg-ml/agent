@@ -454,59 +454,190 @@ fn workspace_document_report(uri: &[u8], report: json::Value) -> json::Value {
     r
 }
 
-fn ignored_directory(name: &[u8]) -> bool {
-    for d in [".git", ".worktrees", ".hg", ".svn", "target", "node_modules", "vendor", "build", "dist", ".venv", "__pycache__", "Intermediate", "Binaries", "DerivedDataCache", "Saved"] {
-        if name == d.bytes() {
-            return true;
+// Workspace-local ignore rules. Keep the directory prefix for patterns with slashes;
+// other patterns match a single basename at any depth below the ignore file.
+struct IgnoreRule {
+    pattern: string,
+    base: u64,
+    directory: bool,
+    include: bool
+}
+
+fn load_rules(dir: &[u8], file: &[u8], rules: &mut IgnoreRule[]) -> LspError!() {
+    path := tool_lsp::join_path(dir, file);
+    if !fs::exists(path.bytes()) { return (); }
+    md := fs::symlink_metadata(path.bytes()) ?? return err(f"cannot inspect {path}".bytes());
+    if !md.is_file() { return (); }
+    if md.size() > 1024 * 1024 { return err(f"ignore file too large: {path}".bytes()); }
+    contents := fs::read(path.bytes()) ?? return err(f"cannot read {path}".bytes());
+    for line in contents.lines() {
+        if line.len() == 0 || line[0] == '#' { continue; }
+        include := line[0] == '!';
+        mut start: u64 = if include { 1 } else { 0 };
+        mut end := line.len();
+        while end > start && line[end - 1] == ' ' && (end < 2 || line[end - 2] != '\\') { end -= 1; }
+        if end <= start { continue; }
+        directory := line[end - 1] == '/';
+        if directory { end -= 1; }
+        mut base: u64 = 0;
+        if line[start..end].contains(b"/") {
+            base = dir.len();
+            if !dir.ends_with(b"/") { base += 1; }
+            if line[start] == '/' { start += 1; }
         }
+        if start < end {
+            rules.push(IgnoreRule { pattern: line[start..end].text(), base, directory, include });
+        }
+    }
+    ()
+}
+
+// Length and match of a bracket expression, or zero for a literal '['.
+fn bracket(pattern: &[u8], byte: u8) -> (u64, bool) {
+    negated := pattern.len() > 1 && (pattern[1] == '!' || pattern[1] == '^');
+    start: u64 = if negated { 2 } else { 1 };
+    mut p := start;
+    mut matched := false;
+    while p < pattern.len() {
+        if pattern[p] == ']' && p > start { return (p + 1, matched != negated); }
+        if pattern[p] == '\\' && p + 1 < pattern.len() { p += 1; }
+        lo := pattern[p];
+        p += 1;
+        if p + 1 < pattern.len() && pattern[p] == '-' && pattern[p + 1] != ']' {
+            p += 1;
+            if pattern[p] == '\\' && p + 1 < pattern.len() { p += 1; }
+            if lo <= byte && byte <= pattern[p] { matched = true; }
+            p += 1;
+        } else if byte == lo { matched = true; }
+    }
+    (0, false)
+}
+
+// A '*' retries within one component; '**/' retries at successive component
+// boundaries. Neither a deep path nor many stars should cause recursive backtracking.
+fn glob_matches(pattern: &[u8], path: &[u8]) -> bool {
+    mut p: u64 = 0;
+    mut i: u64 = 0;
+    mut star: u64 = 0;
+    mut retry: u64 = 0;
+    mut dirs: u64 = 0;
+    mut next_dir: u64 = 0;
+    loop {
+        if p == pattern.len() && i == path.len() { return true; }
+        if p < pattern.len() {
+            c := pattern[p];
+            if c == '*' {
+                if p == 0 || pattern[p - 1] == '/' {
+                    if pattern[p..] == b"**" { return true; }
+                    if pattern[p..].starts_with(b"**/") {
+                        p += 3;
+                        dirs = p;
+                        next_dir = i;
+                        continue;
+                    }
+                }
+                p += 1;
+                star = p;
+                retry = i;
+                continue;
+            }
+            if i < path.len() {
+                (width, in_class) := if c == '[' { bracket(&pattern[p..], path[i]) } else { (0, false) };
+                if c == '\\' && p + 1 < pattern.len() { p += 1; }
+                matched := if width != 0 { in_class && path[i] != '/' }
+                    else if c == '?' { path[i] != '/' }
+                    else { pattern[p] == path[i] };
+                if matched {
+                    if path[i] == '/' { star = 0; }
+                    p += width.max(1);
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if star != 0 && retry < path.len() && path[retry] != '/' {
+            retry += 1;
+            i = retry;
+            p = star;
+            continue;
+        }
+        if dirs == 0 { return false; }
+        slash := path[next_dir..].find(b"/") ?? return false;
+        next_dir += slash + 1;
+        i = next_dir;
+        p = dirs;
+        star = 0;
+    }
+}
+
+fn ignored(rules: &IgnoreRule[], path: &[u8], name: &[u8], directory: bool) -> bool {
+    mut i := rules.len();
+    while i != 0 {
+        i -= 1;
+        rule := &rules[i];
+        if rule.directory && !directory { continue; }
+        candidate := if rule.base == 0 { name } else { &path[rule.base..] };
+        if glob_matches(rule.pattern.bytes(), candidate) { return !rule.include; }
     }
     false
 }
 
-// Source files under `root` with one of `extensions` (hidden files included, generated trees
-// skipped, symlinks not followed), sorted; at most MAX_WORKSPACE_FILES (the flag says truncated).
-fn discover_documents(root: &[u8], extensions: &string[], first: &[u8], deadline: u64) -> (string[], bool) {
-    mut found := string[];
+fn ignored_directory(name: &[u8]) -> bool {
+    for d in [".git", ".worktrees", ".hg", ".svn", "target", "node_modules", "build", "dist", ".venv", "__pycache__", "Intermediate", "Binaries", "DerivedDataCache", "Saved"] {
+        if name == d.bytes() { return true; }
+    }
+    lower := name.to_lower();
+    lower == b"vendor" || lower == b"vendored" || lower == b"third_party" || lower == b"thirdparty" || lower == b"third-party"
+}
+
+// A depth-first walk. Each pending directory carries the length of its parent's
+// rule stack, so a child's ignore files never affect its siblings.
+fn discover_documents(root: &[u8], extensions: &string[], first: &[u8], deadline: u64, found: &mut string[]) -> LspError!() {
     limit := if first.len() == 0 { MAX_WORKSPACE_FILES } else { MAX_WORKSPACE_FILES - 1 };
-    mut pending := string[root.text()];
-    mut truncated := false;
-    while let Some(dir) = pending.pop() {
-        if tool_builtins::now_ms() >= deadline {
-            return (found, false);
+    mut rules := IgnoreRule[];
+    mut pending := (string, u64)[(root.text(), 0)];
+    while let Some(next) = pending.pop() {
+        if tool_builtins::now_ms() >= deadline { return err(b"workspace file discovery timed out"); }
+        dir := next.0;
+        md := fs::symlink_metadata(dir.bytes()) ?? return err(f"cannot inspect {dir}".bytes());
+        if !md.is_dir() { continue; }
+        git := tool_lsp::join_path(dir.bytes(), b".git");
+        while rules.len() > next.1 { rules.pop(); }
+        if fs::exists(git.bytes()) {
+            if dir.bytes() != root { continue; }
+            // Do not follow a linked .git directory or a worktree pointer outside the root.
+            if (fs::symlink_metadata(git.bytes()) ?? return err(b"cannot inspect .git")).is_dir() {
+                info := tool_lsp::join_path(git.bytes(), b"info");
+                if fs::exists(info.bytes()) && (fs::symlink_metadata(info.bytes()) ?? return err(b"cannot inspect .git/info")).is_dir() {
+                    load_rules(dir.bytes(), b".git/info/exclude", &mut rules)?;
+                }
+            }
         }
-        md := fs::symlink_metadata(dir.bytes()) ?? continue;
-        if !md.is_dir() {
-            continue;
-        }
+        load_rules(dir.bytes(), b".gitignore", &mut rules)?;
+        load_rules(dir.bytes(), b".ignore", &mut rules)?;
         // fs::read_dir sorts every directory quadratically before we can check the budget.
         entries := host::list_dir(dir.bytes());
         for e in &entries {
-            if tool_builtins::now_ms() >= deadline {
-                return (found, false);
-            }
+            if tool_builtins::now_ms() >= deadline { return err(b"workspace file discovery timed out"); }
             end := if e.ends_with(b"/") { e.len() - 1 } else { e.len() };
             name := &e[0..end];
             path := tool_lsp::join_path(dir.bytes(), name);
-            entry := fs::symlink_metadata(path.bytes()) ?? continue;
+            entry := fs::symlink_metadata(path.bytes()) ?? return err(f"cannot inspect {path}".bytes());
             if entry.is_dir() {
-                if !ignored_directory(name) {
-                    pending.push(path);
+                if !ignored_directory(name) && !ignored(&rules, path.bytes(), name, true) {
+                    pending.push((path, rules.len()));
                 }
                 continue;
             }
-            if !entry.is_file() || path.bytes() == first || !extensions.contains(&tool_lsp::extension_of(name)) {
+            if !entry.is_file() || path.bytes() == first { continue; }
+            if !extensions.contains(&tool_lsp::extension_of(name)) || ignored(&rules, path.bytes(), name, false) {
                 continue;
             }
-            if found.len() == limit {
-                truncated = true;
-                pending = string[];
-                break;
-            }
+            if found.len() == limit { return err(f"workspace scan limited to {MAX_WORKSPACE_FILES} files".bytes()); }
             found.push(path);
         }
     }
-    found.sort();
-    (found, truncated)
+    ()
 }
 
 // ---------- the pool ----------
@@ -934,8 +1065,16 @@ impl LspPool {
     // stopping at `deadline` with a partial report.
     fn document_walk(&mut self, i: u64, spec: &tool_lsp::ServerSpec, first: &[u8], deadline: u64) -> json::Value {
         root := self.slots[i].root.text();
-        (found, truncated) := discover_documents(root.bytes(), &spec.extensions, first, deadline);
-        mut paths := found;
+        mut paths := string[];
+        mut reasons := string[];
+        now := tool_builtins::now_ms();
+        // Discovery cannot consume the entire server slice, even in a very large tree.
+        discovery_deadline := now + remaining(deadline, REQUEST_TIMEOUT_MS) / 4;
+        match discover_documents(root.bytes(), &spec.extensions, first, discovery_deadline, &mut paths) {
+            e: LspError => { reasons.push(e.message); },
+            _ => {}
+        }
+        paths.sort();
         if first.len() != 0 { paths.insert(0, first.text()); }
         total := paths.len();
         mut items := json::Value[];
@@ -999,14 +1138,10 @@ impl LspPool {
         if failed > 0 {
             tool_lsp::set_member(&mut result, "failedDocuments", jint(failed));
         }
-        mut reasons := string[];
         if interrupted.len() != 0 {
             reasons.push(interrupted);
         } else if failed > 0 {
             reasons.push(f"failed document checks: {failed}");
-        }
-        if truncated {
-            reasons.push(f"workspace scan limited to {MAX_WORKSPACE_FILES} files");
         }
         if exhausted {
             reasons.push(f"workspace diagnostics time budget exhausted after {scanned} of {total} discovered files");
