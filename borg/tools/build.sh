@@ -27,6 +27,31 @@ MODULE_ROOTS=(
 export GRAIL_CACHE_DIR
 export GRAIL_LINKER="$SCRIPT_DIR/borg-link.sh"
 
+ensure_native_dist() {
+  if [ "${BORG_SKIP_NATIVE_REBUILD:-0}" = "1" ]; then
+    return 0
+  fi
+  if [ "$(uname -s)" != "Linux" ]; then
+    return 0
+  fi
+  local stamp="$REPO_ROOT/native/dist/link_flags.txt"
+  local need_rebuild=0
+  if [ ! -f "$stamp" ]; then
+    need_rebuild=1
+  elif [ -n "$(find "$REPO_ROOT/native" \
+      \( -path "$REPO_ROOT/native/dist" \
+         -o -path "$REPO_ROOT/native/*/build" \
+         -o -path "$REPO_ROOT/native/*/build-asan" \
+         -o -path "$REPO_ROOT/native/tests" \) -prune \
+      -o -type f -newer "$stamp" -print -quit)" ]; then
+    need_rebuild=1
+  fi
+  if [ "$need_rebuild" -eq 1 ]; then
+    echo "=== REBUILD native/dist ==="
+    env -u GRAIL_LINKER "$REPO_ROOT/native/build_all.sh" dist
+  fi
+}
+
 cmd="${1:-help}"
 shift || true
 
@@ -38,9 +63,11 @@ case "$cmd" in
     exec "$GRAIL_COMPILER" check "${MODULE_ROOTS[@]}" "$@"
     ;;
   build)
+    ensure_native_dist
     exec "$GRAIL_COMPILER" build --cache "${MODULE_ROOTS[@]}" "$@"
     ;;
   run)
+    ensure_native_dist
     exec "$GRAIL_COMPILER" run "${MODULE_ROOTS[@]}" "$@"
     ;;
   test-one)
@@ -61,6 +88,7 @@ case "$cmd" in
       echo "Usage: $0 test-one [--release] FILE [ARGS...]" >&2
       exit 2
     fi
+    ensure_native_dist
     stem="$(basename "$src" .grl)"
     suffix=""
     if [ ${#rel_flags[@]} -gt 0 ]; then
@@ -86,6 +114,7 @@ case "$cmd" in
       echo "No tests in $BORG_DIR/tests/*_test.grl"
       exit 0
     fi
+    ensure_native_dist
     suffix=""
     if [ ${#rel_flags[@]} -gt 0 ]; then
       suffix="_rel"
@@ -109,6 +138,7 @@ case "$cmd" in
     [ "$failed" -eq 0 ]
     ;;
   bins)
+    ensure_native_dist
     # Grail's unit cache does not key whether a module is the program entry, so a `*_main`
     # module a test imports would be reused as a binary's entry (or vice versa) and fail to link.
     export GRAIL_CACHE_DIR="$GRAIL_CACHE_DIR/bins"
@@ -143,6 +173,7 @@ case "$cmd" in
     echo "Built $built binaries into $BORG_OUT_DIR"
     ;;
   install)
+    ensure_native_dist
     rel_flags=()
     prefix=""
     for arg in "$@"; do
@@ -180,7 +211,11 @@ case "$cmd" in
     for h in borg-capture-hud borg-evdev borg-cua-linux; do
       install_atomic "$REPO_ROOT/native/dist/bin/$h" "$h"
     done
-    install_atomic "$REPO_ROOT/target/release/borg-display" "borg-display"
+    if [ -x "$REPO_ROOT/native/dist/bin/borg-display" ]; then
+      install_atomic "$REPO_ROOT/native/dist/bin/borg-display" "borg-display"
+    else
+      install_atomic "$REPO_ROOT/target/release/borg-display" "borg-display"
+    fi
     pydir="$prefix/share/borg/python"
     mkdir -p "$pydir"
     for py in borg_worker.py borg_sdk.py protocol.py borg_worker_bun.js; do

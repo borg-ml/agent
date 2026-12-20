@@ -1080,23 +1080,58 @@ version = 1
 ".to_string()
 }
 
+fn sandboxed_manifest() -> string {
+    "manifest_version = 1
+id = \"sandboxed\"
+name = \"Sandboxed fixture\"
+version = \"0.2.0\"
+description = \"Inline fixture covering sandboxed Blu workflow, at_most_once tool, input_schema, and wire_names.\"
+enabled = true
+runtime_access = \"sandboxed\"
+borg_version = \">=0.9.5\"
+skill_roots = [\"skills\"]
+
+[workflows.run]
+description = \"Run a sandboxed workflow.\"
+entrypoint = \"workflows/run.blu\"
+
+[api]
+version = 1
+
+[api.tools.run]
+workflow = \"run\"
+description = \"Submit a sandboxed job.\"
+effect = \"at_most_once\"
+
+[api.tools.run.input_schema]
+type = \"object\"
+required = [\"arguments\", \"request_id\"]
+
+[api.tools.run.input_schema.properties.arguments]
+type = \"string\"
+
+[api.tools.run.input_schema.properties.request_id]
+type = \"string\"
+".to_string()
+}
+
 fn manifest_tests(t: &mut Tally) {
-    // The shipped packages parse under the strict schema.
-    native := manifest_ok(&fs::read(b"extensions/native/blu.toml").expect("read succeeds")).expect("manifest_ok succeeds");
+    // Inline sandboxed package fixture covers runtime_access, effect, input_schema, and wire_names.
+    sandboxed := manifest_ok(sandboxed_manifest().bytes()).expect("manifest_ok succeeds");
     check(
         t,
-        (native.id == "native")
-            && (native.runtime_access == tool_extensions::RuntimeAccess::Sandboxed)
-            && (native.skill_roots.len() == 1),
-        "native blu.toml"
+        (sandboxed.id == "sandboxed")
+            && (sandboxed.runtime_access == tool_extensions::RuntimeAccess::Sandboxed)
+            && (sandboxed.skill_roots.len() == 1),
+        "sandboxed blu.toml"
     );
     check(
         t,
-        (native.api.tools.len() == 1)
-            && (native.api.tools[0].effect == tool_extensions::EffectClass::AtMostOnce),
-        "native tool"
+        (sandboxed.api.tools.len() == 1)
+            && (sandboxed.api.tools[0].effect == tool_extensions::EffectClass::AtMostOnce),
+        "sandboxed tool"
     );
-    schema := json::parse(native.api.tools[0].input_schema.bytes()).expect("parse succeeds");
+    schema := json::parse(sandboxed.api.tools[0].input_schema.bytes()).expect("parse succeeds");
     check(
         t,
         (schema.get("type").expect("get succeeds").as_str().expect("as_str succeeds") == "object") && (schema.get("required").expect("get succeeds").len() == 2) && (
@@ -1104,21 +1139,13 @@ fn manifest_tests(t: &mut Tally) {
         ),
         "input_schema TOML tree becomes JSON Schema"
     );
-    names := tool_extensions::wire_names(&native).expect("wire_names succeeds");
+    names := tool_extensions::wire_names(&sandboxed).expect("wire_names succeeds");
     check(
         t,
-        (names.len() == 1) && (names[0] == "ext__native__run"),
-        "native wire names"
+        (names.len() == 1) && (names[0] == "ext__sandboxed__run"),
+        "sandboxed wire names"
     );
-    match tool_extensions::check_package_files(&native, b"extensions/native") {
-        e: tool_extensions::ManifestError => {
-            check(t, false, "native package files");
-            println("  {}", e.message);
-        },
-        _ => {
-            check(t, true, "native package files");
-        }
-    }
+    // The shipped package parses under the strict schema and passes package file checks.
     surf := manifest_ok(&fs::read(b".borg/extensions/surf-lab/blu.toml").expect("read succeeds")).expect("manifest_ok succeeds");
     check(
         t,
@@ -1127,8 +1154,15 @@ fn manifest_tests(t: &mut Tally) {
             && (surf.mcp[0].allowed_tools.len() > 10),
         "surf-lab MCP server"
     );
-    unreal := manifest_ok(&fs::read(b"extensions/unreal/blu.toml").expect("read succeeds")).expect("manifest_ok succeeds");
-    check(t, (unreal.id == "unreal") && (unreal.workflows.len() == 1), "unreal blu.toml");
+    match tool_extensions::check_package_files(&surf, b".borg/extensions/surf-lab") {
+        e: tool_extensions::ManifestError => {
+            check(t, false, "surf-lab package files");
+            println("  {}", e.message);
+        },
+        _ => {
+            check(t, true, "surf-lab package files");
+        }
+    }
 
     // `borg capture` as a first-party package.
     capture := manifest_ok(capture_manifest().bytes()).expect("manifest_ok succeeds");
@@ -1162,7 +1196,7 @@ fn manifest_tests(t: &mut Tally) {
     );
     check(
         t,
-        active(tool_extensions::activate(&native, true, &host("2.0.0"))),
+        active(tool_extensions::activate(&sandboxed, true, &host("2.0.0"))),
         "sandboxed project package active"
     );
 
@@ -1328,16 +1362,16 @@ fn toml_tests(t: &mut Tally) {
 }
 
 fn skill_tests(t: &mut Tally) {
-    cargo := tool_extensions::parse_skill(
-        &fs::read(b"extensions/native/skills/cargo-lane/SKILL.md").expect("read succeeds"),
-        b"cargo-lane",
+    surf_skill := tool_extensions::parse_skill(
+        &fs::read(b".borg/extensions/surf-lab/skills/surf-lab/SKILL.md").expect("read succeeds"),
+        b"surf-lab",
         b"x"
     ).expect("parse_skill succeeds");
     check(
         t,
-        (cargo.name == "cargo-lane")
-            && cargo.description.starts_with("Build and test Cargo worktrees")
-            && cargo.body.starts_with("\n# Cargo native lane"),
+        (surf_skill.name == "surf-lab")
+            && surf_skill.description.starts_with("Use Borg's persistent runtime")
+            && surf_skill.body.starts_with("\n# surf-lab"),
         "SKILL.md front matter and body"
     );
     plain := tool_extensions::parse_skill(b"# Just a body\n", b"dir-name", b"x").expect("parse_skill succeeds");
@@ -1391,11 +1425,11 @@ fn skill_tests(t: &mut Tally) {
         "later root overrides by name"
     );
     found := tool_extensions::discover_skills(
-        &string["extensions/native/skills".to_string()]
+        &string[".borg/extensions/surf-lab/skills".to_string()]
     );
     check(
         t,
-        (found.len() == 2) && (found[0].name == "cargo-lane") && (found[1].name == "cmake-lane"),
+        (found.len() == 1) && (found[0].name == "surf-lab"),
         "discover SKILL.md files"
     );
 }

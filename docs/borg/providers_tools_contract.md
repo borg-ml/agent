@@ -647,7 +647,7 @@ dispatch: borgd (`borg/src/runtime/rt_daemon.grl`).
 | Precedence | project before user; a later package whose `id` is already active is inactive (`shadowed by <dir>`) |
 | Activation | in scan order; invalid packages become inactive with a reason, never block startup |
 
-Packages in this repo (`.borg/extensions/{native,self-audit,surf-lab}/`) use `blu.toml`.
+Packages in this repo (`.borg/extensions/surf-lab/`) use `blu.toml`.
 
 ### 7.2 Manifest schema (TOML, `deny_unknown_fields` everywhere)
 

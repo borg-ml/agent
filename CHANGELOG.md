@@ -4,6 +4,12 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- `borg/tools/build.sh` now automatically rebuilds `native/dist` on Linux before `bins`,
+  `test`, `test-one`, `build`, `run`, and `install` whenever `native/dist/link_flags.txt` is
+  missing or any native source file is newer (skippable via `BORG_SKIP_NATIVE_REBUILD=1`), and
+  `install` prefers `native/dist/bin/borg-display` over `target/release/borg-display` when present.
+- Retired the dead `borg-lanes` extension packages (`extensions/native/`, `.borg/extensions/native/`,
+  `extensions/unreal/`) and `docs/gamedev/` documentation.
 - Multi-account automatic switching now refreshes quota in the background for multi-login
   subscription lanes (including refreshing idle expired OAuth logins during comparison),
   balances logins on mid-turn provider transitions and fallbacks, rotates GLM/Kimi/Qwen
