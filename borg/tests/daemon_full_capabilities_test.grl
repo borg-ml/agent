@@ -6,18 +6,26 @@ module daemon_full_capabilities_test;
 // and undo capture through python/borg_worker.py, subagent teams with live provider turns, and
 // agent.toml loading. Every daemon runs in-process on temp dirs and is driven through its poll loop.
 
+use strings;
+use time;
 use fs;
 use process;
 use json;
 use ffi_sys;
 use ffi_client;
+use ffi_media;
 use borg_proto;
 use borg_types;
+use net_http;
 use net_tunnel;
+use prov_acp;
 use prov_types;
 use prov_router;
+use tool_builtins;
+use tool_codemode;
 use tui_app;
 use rt_daemon;
+use rt_durable;
 
 struct Tally {
     passed: u64,

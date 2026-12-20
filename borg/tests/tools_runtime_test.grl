@@ -3,6 +3,7 @@
 // image inspection via ffi_media, and a real `python3 python/borg_worker.py` session (persistence,
 // host-call routing, timeout recovery, clean shutdown). Run from the repository root.
 module tools_runtime_test;
+use strings;
 use fs;
 use json;
 use process;

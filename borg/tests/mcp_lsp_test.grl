@@ -4,6 +4,8 @@
 // cancellation, and a Python LSP server installed on $PATH under real server names (push-only and
 // pull variants) so no real language server is needed.
 module mcp_lsp_test;
+use iter;
+use strings;
 use fs;
 use json;
 use process;

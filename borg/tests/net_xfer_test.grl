@@ -1,5 +1,7 @@
 module net_xfer_test;
 
+use strings;
+use bytes;
 use fs;
 use env;
 use time;

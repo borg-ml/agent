@@ -91,7 +91,7 @@ impl Cache {
     pub fn prepare(&mut self, w: &ui_window::Window) {
         if self.id.len() == 0 || self.deadline != 0 { return; }
         mut image := ui_window::Image::missing();
-        if self.total > 0 && self.total == self.data.len() && sha256::digest(&self.data) == self.blob[..] {
+        if self.total > 0 && self.total == self.data.len() && self.data.sha256_digest() == self.blob[..] {
             image = w.decode(&self.data, self.preview != 0);
         }
         if self.preview != 0 {

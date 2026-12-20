@@ -6,6 +6,7 @@
 //            `conhost.exe --headless "<borgd.exe>"` with LogonTrigger + 1-minute watchdog trigger.
 module borg_service;
 
+use strings;
 use fs;
 use json;
 use process;

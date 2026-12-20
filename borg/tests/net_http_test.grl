@@ -1,4 +1,5 @@
 module net_http_test;
+use strings;
 use fs;
 use net_http;
 

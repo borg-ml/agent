@@ -6,7 +6,9 @@ module daemon_e2e_test;
 // mock providers (`tools/mock_providers/server.py`, `mock_acp.py`), to `python/borg_worker.py` and
 // to raw JSON-RPC peers on the same socket.
 
+use env;
 use fs;
+use strings;
 use process;
 use json;
 use ffi_sys;
@@ -14,6 +16,7 @@ use ffi_crypto;
 use ffi_client;
 use ffi_push;
 use ffi_media;
+use borg_config;
 use borg_proto;
 use borg_types;
 use net_http;
@@ -21,7 +24,6 @@ use net_tunnel;
 use net_push;
 use prov_types;
 use prov_router;
-use process;
 extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
 use rt_durable;
 use tui_app;

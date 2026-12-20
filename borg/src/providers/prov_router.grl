@@ -8,6 +8,8 @@
 // connection. A stream that breaks after events were delivered is surfaced as `connection_lost`
 // (the assemblers' completeness rules) and never replayed underneath the caller.
 module prov_router;
+use bytes;
+use strings;
 use json;
 use env;
 use fs;

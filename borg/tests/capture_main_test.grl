@@ -6,6 +6,7 @@ module capture_main_test;
 // real borg-capture-hud, and idempotent delivery. The end-to-end cases re-run this binary as the
 // capture (`CAPTURE_TEST_ROLE=capture`) against an in-test fake borgd (`CAPTURE_TEST_ROLE=borgd`).
 
+use strings;
 use capture_main;
 use ffi_sys;
 use borg_proto;

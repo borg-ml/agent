@@ -1,6 +1,7 @@
 // Dynamic model catalog fetchers, parsers, and disk cache for the ChatGPT/Codex subscription,
 // OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode (Zen), and Mistral Vibe.
 module prov_catalog;
+use strings;
 use fs;
 use json;
 use vecs;

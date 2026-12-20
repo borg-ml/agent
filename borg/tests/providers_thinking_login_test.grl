@@ -3,6 +3,7 @@
 // PKCE / ChatGPT device logins end to end against a local OAuth stub (exchange bodies, saved
 // documents, registry and selection), plus automatic refresh inside the refresh skew.
 module providers_thinking_login_test;
+use strings;
 use json;
 use fs;
 use ip;

@@ -5,6 +5,8 @@
 // `dispatch_builtin` is the JSON-in/JSON-out surface whose operation names match the Code Mode
 // host operations of python/borg_sdk.py.
 module tool_builtins;
+use bytes;
+use strings;
 use borg_paths;
 use ffi_sys;
 use ffi_media;

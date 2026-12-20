@@ -4,6 +4,8 @@
 // version-checked `publishDiagnostics` capture), the 32 KiB workspace-diagnostics summarizer and
 // the JSON schemas of the nine `lsp_*` tools. Process supervision lives in `rt_lsp`.
 module tool_lsp;
+use iter;
+use vecs;
 use json;
 use fs;
 use strings;

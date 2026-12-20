@@ -1,4 +1,5 @@
 module ui_transcript;
+use strings;
 use borg_proto;
 use json;
 use borg_artifact;
@@ -30,7 +31,7 @@ impl Message {
     fn index_tail(&mut self) {
         if self.image_rows != 0 { return; }
         b := self.text.bytes();
-        mut start := if self.cuts.len() == 0 { 0 } else { self.cuts[self.cuts.len() - 1] };
+        mut start := self.cuts.last().map_or(0, |cut| cut.*);
         // Keep short paragraphs near the viewport. A long unbroken line
         // still gets the entire shaper budget before a forced split.
         while b.len() - start > 256 {

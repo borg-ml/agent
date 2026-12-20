@@ -1,4 +1,5 @@
 module cli_accounts;
+use strings;
 use fs;
 use json;
 use prov_auth;

@@ -1,4 +1,5 @@
 module ui_switch;
+use strings;
 use borg_types;
 use borg_config;
 use borg_paths;
@@ -8,12 +9,12 @@ use ui_sessions;
 use ui_type;
 use ui_window;
 
-@no_alloc fn fold(b: u8) -> u8 {
+$no_alloc fn fold(b: u8) -> u8 {
     if b >= b'A' && b <= b'Z' { b + 32 } else { b }
 }
 
 // Fold ASCII only, preserving exact UTF-8 matches without copying either field.
-@no_alloc fn contains(text: &[u8], query: &[u8]) -> bool {
+$no_alloc fn contains(text: &[u8], query: &[u8]) -> bool {
     if query.len() > text.len() { return false; }
     for i in (text.len() - query.len() + 1) {
         mut j: u64 = 0;
@@ -24,12 +25,12 @@ use ui_window;
 }
 
 // Only navigation and opening editors belong here, never draft or review commands.
-@copy pub enum Action { Idle, Find, Create, Back, Next, Previous, Earlier, Later, Follow, Cell, Team, Contrast, Attach, Accounts }
-@copy pub struct Item { pub action: Action, pub title: &static str, pub hint: &static str }
+$copy pub enum Action { Idle, Find, Create, Back, Next, Previous, Earlier, Later, Follow, Cell, Team, Contrast, Attach, Accounts }
+$copy pub struct Item { pub action: Action, pub title: &static str, pub hint: &static str }
 
 // Only these six actions may be rebound. Keep the palette and all consent,
 // editing and session-changing shortcuts outside the override table.
-@copy pub struct Keys {
+$copy pub struct Keys {
     pub find: u32 = 14,
     pub next: u32 = 43,
     pub previous: u32 = 299,

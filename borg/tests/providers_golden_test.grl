@@ -3,6 +3,7 @@
 // also fed one byte at a time to prove chunk-boundary invariance, and the request builders are
 // checked against the canonical request documents.
 module providers_golden_test;
+use strings;
 use env;
 use fs;
 use json;

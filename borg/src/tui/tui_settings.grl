@@ -1,4 +1,5 @@
 module tui_settings;
+use strings;
 use json;
 use time;
 use tui_term;
@@ -713,17 +714,6 @@ fn dup(items: &u8[][]) -> u8[][] {
     out
 }
 
-fn join(parts: &u8[][], sep: &str) -> u8[] {
-    mut out := u8[];
-    for i, p in parts {
-        if i != 0 {
-            out.append(sep);
-        }
-        out.append(p);
-    }
-    out
-}
-
 fn pop_char(s: &mut u8[]) {
     if s.len() == 0 {
         return;
@@ -967,7 +957,7 @@ pub fn capacity(a: &AccountView) -> u8[] {
     if a.banked_count > 0 {
         parts.push(plural(a.banked_count, "banked reset"));
     }
-    join(&parts, " · ")
+    parts.join(" · ")
 }
 
 // The focused login's full picture, with when each window resets.
@@ -1387,7 +1377,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
                 }
                 if b.clears.len() != 0 {
                     desc.append(" Clears ");
-                    desc.append(&join(&b.clears, " + "));
+                    desc.append(&b.clears.join(" + "));
                     desc.push(b'.');
                 }
                 if b.expires_at_ms != 0 {
@@ -3303,10 +3293,10 @@ impl SettingsScreen {
         shown_notice := if notice.len() == 0 { u8[] } else { cat(&[either(error, "✗ ", "✓ ").bytes(), notice]) };
         notice_w := if shown_notice.len() == 0 { 0 } else { tui_term::text_width(&shown_notice) + 3 };
         mut shown := keys;
-        while (shown.len() > 1) && (tui_term::text_width(&join(&shown, " · ")) + notice_w > area.w.u64()) {
+        while (shown.len() > 1) && (tui_term::text_width(&shown.join(" · ")) + notice_w > area.w.u64()) {
             shown.remove(shown.len() - 2);
         }
-        keys_end := put(grid, area.x, footer_y, right, &join(&shown, " · "), tui_term::fg(tui_term::DARK_GRAY));
+        keys_end := put(grid, area.x, footer_y, right, &shown.join(" · "), tui_term::fg(tui_term::DARK_GRAY));
         if shown_notice.len() != 0 {
             room_w := right.max(keys_end + 3) - (keys_end + 3);
             if room_w > 8 {

@@ -5,6 +5,7 @@ module rt_context_subagents_test;
 // the journal and restored after reopen, the /root supervisor tree and its FSM, event-driven
 // watcher/wait_agent wakeups, durable goals and plans, and the team bus.
 
+use strings;
 use fs;
 use ffi_sys;
 use ffi_store;

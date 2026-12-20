@@ -10,6 +10,7 @@
 // WAV codec, and the push-to-talk/toggle state machine with missing model weights.
 module tools_cua_dict_test;
 
+use strings;
 use env;
 use ffi_media;
 use ffi_sys;

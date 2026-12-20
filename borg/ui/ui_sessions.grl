@@ -1,4 +1,5 @@
 module ui_sessions;
+use strings;
 use ui_team;
 use fs;
 use json;

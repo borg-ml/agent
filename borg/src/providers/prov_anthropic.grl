@@ -1,6 +1,8 @@
 // Anthropic Messages API: request builder (subscription OAuth and API-key routes) and the exact
 // SSE assembler of providers_tools_contract.md §1.4-§1.6.
 module prov_anthropic;
+use iter;
+use strings;
 use json;
 use sha256;
 use net_http;

@@ -4,6 +4,7 @@ module net_tunnel_relay_test;
 // dispatcher. Everything runs single-threaded on OS-assigned 127.0.0.1 ports, driven by poll(2)
 // with bounded deadlines; every descriptor is accounted for at the end.
 
+use strings;
 use fs;
 use ffi_crypto;
 use ffi_tls;

@@ -8,6 +8,7 @@
 // block instead, and if the agent replays that text at the start of the next turn the replay is
 // suppressed rather than shown or recorded twice.
 module prov_acp;
+use strings;
 use json;
 use prov_types;
 

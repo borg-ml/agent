@@ -9,6 +9,7 @@
 // messages carry relay control (`open <chan> <device_hex|pair>`, `close <chan>`, `ticket <b64>`,
 // `allow <b64 public identity>`).
 module net_tunnel;
+use strings;
 use ffi_crypto;
 use ffi_tls;
 use ffi_sys;

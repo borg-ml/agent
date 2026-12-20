@@ -1,6 +1,6 @@
 module ffi_smoke_test;
 
-// Layout and live-call smoke test of the Borg FFI binding layer: every key `@c struct` against
+// Layout and live-call smoke test of the Borg FFI binding layer: every key `$c struct` against
 // the C compiler's sizeof/offsetof, then real calls into each native library.
 
 use fs;

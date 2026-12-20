@@ -1,6 +1,7 @@
 // One instance per session. Local, trusted user execution, not a sandbox.
 // Nothing starts until the caller confirms this exact source and runtime.
 module tool_cells;
+use strings;
 use tool_codemode;
 use tool_builtins;
 use thread;

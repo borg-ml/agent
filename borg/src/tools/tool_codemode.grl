@@ -6,6 +6,8 @@
 // caller handler), enforces timeouts (soft `cancel` frame, then a process-group kill and a lazy
 // respawn reported as `namespace_reset`), and shuts down without leaving processes behind.
 module tool_codemode;
+use strings;
+use vecs;
 use borg_paths;
 use borg_artifact;
 use net_http;

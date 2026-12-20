@@ -1,4 +1,5 @@
 module ui_accounts;
+use strings;
 use json;
 use ui_geometry;
 use ui_rows;

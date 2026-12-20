@@ -6,6 +6,9 @@
 // when MemAvailable < 8 GiB, or when the root is gone); `shutdown_all` stops everything. Code Mode runs
 // the blocking language-server protocol on a dedicated thread, never the daemon loop.
 module rt_lsp;
+use iter;
+use strings;
+use vecs;
 use json;
 use fs;
 use host;

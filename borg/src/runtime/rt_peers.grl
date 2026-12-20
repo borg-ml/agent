@@ -11,6 +11,8 @@ module rt_peers;
 // most once per message id. Delivery state only moves forward:
 // pending -> relayed -> admitted -> acknowledged, or terminal failed / recalled.
 
+use strings;
+use vecs;
 use fs;
 use json;
 use ffi_crypto;

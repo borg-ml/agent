@@ -9,9 +9,10 @@ one extra binary from the repository root:
 
 ```sh
 work=$(mktemp -d)
-git clone --revision=1232591470b37e62901e79414ecb36fce49ba03e \
+git clone --revision=d7b87c720690f013343192bda6171fa5f70f9b44 \
   https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
-borg/tools/build.sh build --module-root "$work/grail-ui/src" \
+borg/tools/build.sh build --module-root borg/ui \
+  --module-root "$work/grail-ui/src" \
   --module-root "$work/grail-ui/access/src" \
   --module-root "$work/grail-ui/text/src" -o borg/build/borg-ui borg/ui/borg_ui.grl
 borg/build/borg ui

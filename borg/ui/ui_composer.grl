@@ -1,4 +1,5 @@
 module ui_composer;
+use strings;
 use ui_edit;
 use ui_attachment;
 use ui_geometry;

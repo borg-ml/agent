@@ -1,4 +1,5 @@
 module rt_subagents;
+use strings;
 use ffi_sys;
 use ffi_store;
 use borg_types;

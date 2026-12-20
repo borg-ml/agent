@@ -1,4 +1,5 @@
 module ui_window;
+use strings;
 use ffi_media;
 use ui_geometry;
 use ui_type;
@@ -33,7 +34,7 @@ extern "C" fn file_result(slot: u64, paths: u64, _filter: i32) {
 }
 
 // SDL3 SDL_Event: keyboard scancode and mouse button share offset 24.
-@c pub struct Event {
+$c pub struct Event {
     pub kind: u32,
     reserved: u32,
     timestamp: u64,
@@ -48,7 +49,7 @@ extern "C" fn file_result(slot: u64, paths: u64, _filter: i32) {
 }
 
 // SDL3 text input data at offset 24; drop file data at offset 40 (64-bit).
-@c struct TextInput { header: [3]u64, text: CStr, source: u64, path: CStr }
+$c struct TextInput { header: [3]u64, text: CStr, source: u64, path: CStr }
 extern "C" lib "SDL3" as "SDL_memcpy" fn copy_input(dst: &mut TextInput, src: Event, n: u64) -> CMutPtr;
 extern "C" lib "SDL3" fn SDL_StartTextInput(w: u64) -> u8;
 extern "C" lib "SDL3" fn SDL_StopTextInput(w: u64) -> u8;
@@ -56,7 +57,7 @@ extern "C" lib "SDL3" fn SDL_GetClipboardText() -> CStr;
 extern "C" lib "SDL3" fn SDL_SetClipboardText(text: CStr) -> u8;
 extern "C" lib "SDL3" fn SDL_free(mem: CStr);
 
-@copy pub struct Preedit { pub start: u64 = 0, pub end: u64 = 0 }
+$copy pub struct Preedit { pub start: u64 = 0, pub end: u64 = 0 }
 
 // SDL_TextEditingEvent stores signed character counts at 32 and 36,
 // overlapping the pointer fields of other SDL events. Unknown start means end.
@@ -106,11 +107,11 @@ pub fn copy(text: &[u8]) -> bool {
     unsafe { SDL_SetClipboardText(data.cstr()) != 0 }
 }
 
-@c struct Axis { value: f32 }
+$c struct Axis { value: f32 }
 extern "C" lib "SDL3" fn SDL_RenderCoordinatesToWindow(renderer: u64, x: f32, y: f32, wx: &mut Axis, wy: &mut Axis) -> u8;
 extern "C" lib "SDL3" fn SDL_SetTextInputArea(window: u64, rect: &mut Clip, cursor: i32) -> u8;
-@c struct Dimension { value: i32 }
-@c struct Box { x: f32, y: f32, w: f32, h: f32 }
+$c struct Dimension { value: i32 }
+$c struct Box { x: f32, y: f32, w: f32, h: f32 }
 extern "C" lib "SDL3" fn SDL_Init(flags: u32) -> u8;
 extern "C" lib "SDL3" fn SDL_CreateWindow(title: CStr, w: i32, h: i32, flags: u64) -> u64;
 extern "C" lib "SDL3" fn SDL_CreateRenderer(window: u64, name: CPtr) -> u64;
@@ -120,7 +121,7 @@ extern "C" lib "SDL3" fn SDL_Quit();
 extern "C" lib "SDL3" fn SDL_GetKeyboardFocus() -> u64;
 extern "C" lib "SDL3" fn SDL_GetWindowID(w: u64) -> u32;
 extern "C" lib "SDL3" fn SDL_GetTicksNS() -> u64;
-@c struct Clip { x: i32, y: i32, w: i32, h: i32 }
+$c struct Clip { x: i32, y: i32, w: i32, h: i32 }
 extern "C" lib "SDL3" as "SDL_SetRenderClipRect" fn clip_to(r: u64, rect: &mut Clip) -> u8;
 extern "C" lib "SDL3" fn SDL_SetRenderClipRect(r: u64, rect: CPtr) -> u8;
 pub fn ticks() -> u64 { unsafe { SDL_GetTicksNS() } }
@@ -141,7 +142,7 @@ extern "C" lib "SDL3" fn SDL_RenderPresent(r: u64) -> u8;
 extern "C" lib "SDL3" fn SDL_WaitEventTimeout(e: &mut Event, ms: i32) -> u8;
 
 // Owned by the SDL renderer until explicitly evicted.
-@copy pub struct Image { texture: u64 = 0, width: u32 = 0, height: u32 = 0 }
+$copy pub struct Image { texture: u64 = 0, width: u32 = 0, height: u32 = 0 }
 
 impl Image {
     pub fn missing() -> Image { Image { .. } }
@@ -167,7 +168,7 @@ struct Label {
     w: i64, h: i64, left: i64, top: i64
 }
 
-@copy pub enum Pointer { Default, Text, Split, Hand }
+$copy pub enum Pointer { Default, Text, Split, Hand }
 extern "C" lib "SDL3" fn SDL_GetDefaultCursor() -> u64;
 extern "C" lib "SDL3" fn SDL_CreateSystemCursor(kind: i32) -> u64;
 extern "C" lib "SDL3" fn SDL_SetCursor(cursor: u64) -> u8;

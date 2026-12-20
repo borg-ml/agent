@@ -12,6 +12,8 @@ module rt_daemon;
 // events carry a per-session view sequence that is contiguous within one daemon epoch
 // (`epoch << 32 | n`); snapshots bridge any gap.
 
+use vecs;
+use strings;
 use fs;
 use borg_paths;
 use env;

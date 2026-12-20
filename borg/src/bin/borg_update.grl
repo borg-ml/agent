@@ -1,4 +1,5 @@
 module borg_update;
+use strings;
 use process;
 use json;
 use ffi_sys;

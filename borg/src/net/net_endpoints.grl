@@ -4,6 +4,7 @@
 // and resolves wildcard `--listen` addresses (like `0.0.0.0:9443`) into real Tailscale and LAN
 // hints for pairing URIs and status diagnostics.
 module net_endpoints;
+use strings;
 use json;
 use ffi_sys;
 use borg_paths;

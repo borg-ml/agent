@@ -1,4 +1,5 @@
 module rt_durable;
+use strings;
 use fs;
 use ffi_store;
 use ffi_sys;

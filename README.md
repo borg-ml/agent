@@ -178,7 +178,13 @@ The Grail builds use the Grail commit pinned in `borg/.grail-toolchain`. On firs
 `tools/toolchain.mjs` (from the `../grail` checkout) checks it out and builds it once under
 `~/.cache/grail/toolchains`. Set `GRAIL_HOME` to build with another Grail checkout instead. When a
 Grail upgrade needs code changes, bump the pin in the same commit (Grail `docs/toolchains.md`) after
-`tools/grail-pin-check.sh` passes with the new pin.
+`tools/grail-pin-check.sh` passes with the new pin. Build the [optional Linux browser](borg/ui/README.md)
+separately against its documented grail-ui revision.
+
+Import extension modules directly in each Grail source or test (`use strings;` for `.trim()`,
+`use iter;` for `.iter()`, `use vecs;` for `.sort()`). Slice and vector `.get(i)`, `.first()`
+and `.last()` need no import. For text, use `.get(start..end)` for a checked substring or
+`.bytes().get(i)` for a byte.
 
 ```bash
 # Build all 5 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`, `borg-display`)

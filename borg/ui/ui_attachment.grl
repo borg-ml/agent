@@ -1,4 +1,5 @@
 module ui_attachment;
+use strings;
 use ffi_media;
 use ffi_sys;
 use ffi_client;
@@ -10,10 +11,10 @@ use sha256;
 const LIMIT: u64 = 2097152;
 
 // Linux: pin first, without opening devices, following links or blocking on pipes.
-@c struct How { flags: u64, mode: u64, resolve: u64 }
-@c struct Stat { mask: u32, block: u32, attrs: u64, links: u32, uid: u32, gid: u32,
+$c struct How { flags: u64, mode: u64, resolve: u64 }
+$c struct Stat { mask: u32, block: u32, attrs: u64, links: u32, uid: u32, gid: u32,
     mode: u16, pad: u16, inode: u64, size: u64, tail: [26]u64 }
-@c struct Fs { kind: u64, rest: [31]u64 }
+$c struct Fs { kind: u64, rest: [31]u64 }
 extern "C" lib "c" as "syscall" fn openat2(n: i64, dir: i64, path: CStr, how: &mut How, size: u64) -> i64;
 extern "C" lib "c" fn statx(fd: i32, path: CStr, flags: i32, mask: u32, out: &mut Stat) -> i32;
 extern "C" lib "c" fn fstatfs(fd: i32, out: &mut Fs) -> i32;
@@ -63,7 +64,7 @@ pub struct Upload {
 
 pub fn begin(session: borg_types::Uuid, text: &str, img: &Image) -> Upload {
     Upload { session, text: if text.bytes().trim().len() == 0 { "Attached image.".text() } else { text.text() },
-        transfer: net_tunnel::uuid_v7(), hash: sha256::digest(&img.bytes), data: img.bytes.copy(), jpeg: img.jpeg, .. }
+        transfer: net_tunnel::uuid_v7(), hash: img.bytes.sha256_digest(), data: img.bytes.copy(), jpeg: img.jpeg, .. }
 }
 
 impl Upload {

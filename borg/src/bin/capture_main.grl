@@ -10,6 +10,8 @@ module capture_main;
 // subsampling, prompt and HUD serialization, delivery encoding) is public for tests; `main` wires it
 // to processes, sockets and the clock.
 
+use bytes;
+use strings;
 use ffi_sys;
 use ffi_media;
 use borg_proto;

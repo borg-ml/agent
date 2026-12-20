@@ -1,15 +1,16 @@
 module ui_vt;
+use strings;
 use ui_window;
 use ui_geometry;
 use tui_term;
 
 // libvterm 0.3, Linux LP64. Reading cells never installs an OSC handler,
 // title callback or selection/clipboard bridge.
-@c struct Cell {
+$c struct Cell {
     chars: [6]u32, width: u8, attrs: u32, fg: u32, bg: u32
 }
-@c struct RGB { value: u32 }
-@c struct Position { row: i32, col: i32 }
+$c struct RGB { value: u32 }
+$c struct Position { row: i32, col: i32 }
 extern "C" lib "vterm" fn vterm_new(rows: i32, cols: i32) -> CPtr;
 extern "C" lib "vterm" fn vterm_free(v: CPtr);
 extern "C" lib "vterm" fn vterm_set_utf8(v: CPtr, yes: i32);
@@ -30,8 +31,8 @@ extern "C" lib "vterm" fn vterm_output_read(v: CPtr, data: CMutPtr, count: u64) 
 // Keep a ring of physical rows. Resizes clip or pad, never reflow history.
 const LIMIT: u64 = 512;
 const STRIDE: u64 = 240 * 40;
-@c struct History { base: u64, next: u64, count: u64, back: u64, alt: i32 }
-@c struct Callbacks {
+$c struct History { base: u64, next: u64, count: u64, back: u64, alt: i32 }
+$c struct Callbacks {
     damage: u64, rect: u64, cursor: u64, prop: u64, bell: u64,
     resize: u64, push: u64, pop: u64, clear: u64
 }
@@ -39,7 +40,7 @@ extern "C" lib "vterm" fn vterm_screen_set_callbacks(s: CPtr, callbacks: u64, da
 extern "C" lib "c" fn memcpy(dst: u64, src: u64, n: u64) -> u64;
 extern "C" lib "c" fn memset(dst: u64, value: i32, n: u64) -> u64;
 
-// cfn is one code address on LP64 but not yet allowed as an @c field.
+// cfn is one code address on LP64 but not yet allowed as a $c field.
 fn slot<F>(f: F) -> u64 {
     mut addr: u64 = 0;
     unsafe { memcpy((&mut addr).mut_ptr().addr(), (&f).ptr().addr(), 8); }

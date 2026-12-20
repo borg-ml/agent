@@ -1,4 +1,5 @@
 module tui_select;
+use strings;
 use ffi_sys;
 use borg_paths;
 use fs;
@@ -205,17 +206,6 @@ fn rfind(s: &[u8], needle: &[u8]) -> u64? {
 
 fn has(s: &[u8], needle: &[u8]) -> bool {
     s.find(needle).is_some()
-}
-
-fn join(parts: &u8[][], sep: &[u8]) -> u8[] {
-    mut out := u8[];
-    for i in parts.len() {
-        if i > 0 {
-            out.append(sep);
-        }
-        out.append(&parts[i]);
-    }
-    out
 }
 
 fn is_dark_gray(c: tui_term::Color) -> bool {
@@ -845,7 +835,7 @@ pub fn selected_transcript_text(lines: &tui_markdown::StyledLine[], start: Trans
             if (chunks.len() == 2) && (chunks[0] == chunks[1]) {
                 chunks.truncate(1);
             }
-            joined := join(&chunks, "\n");
+            joined := chunks.join("\n");
             k := selected.len();
             if (k > 0) && is_wrapped_code_continuation(line) {
                 selected[k - 1].append(&joined);
@@ -855,7 +845,7 @@ pub fn selected_transcript_text(lines: &tui_markdown::StyledLine[], start: Trans
         }
         row += 1;
     }
-    all := join(&selected, "\n");
+    all := selected.join("\n");
     text := trim_ws(&all).copy();
     if text.len() == 0 {
         return None;

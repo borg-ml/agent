@@ -1,6 +1,7 @@
 // OpenAI-family wire protocols: the Responses API (ChatGPT/Codex subscription and OpenAI API key,
 // contract §2.4-§2.5) and OpenAI-compatible Chat Completions incl. OpenCode Go (contract §3).
 module prov_openai;
+use strings;
 use json;
 use prov_types;
 

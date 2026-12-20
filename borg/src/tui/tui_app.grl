@@ -1,4 +1,6 @@
 module tui_app;
+use bytes;
+use strings;
 use process;
 use fs;
 use borg_paths;
@@ -1388,17 +1390,6 @@ fn usage_width(r: &json::Value) -> u64 {
     width
 }
 
-fn join_texts(items: &u8[][], sep: &str) -> u8[] {
-    mut out := u8[];
-    for i, t in items {
-        if i != 0 {
-            out.append(sep);
-        }
-        out.append(t);
-    }
-    out
-}
-
 // Banked resets: what every reset shares (clears, expiry) in the heading, then one bullet each.
 fn banked_lines(out: &mut u8[], r: &json::Value, hint: bool, now_ms: u64, offset_s: i64) {
     empty := json::Value[];
@@ -1413,7 +1404,7 @@ fn banked_lines(out: &mut u8[], r: &json::Value, hint: bool, now_ms: u64, offset
             shared_expiry = tui_settings::local_when(first_at, now_ms, offset_s).bytes().copy();
         }
         for b in resets {
-            if join_texts(&(opt_texts(b, "clears") ?? u8[][]), "\n") != join_texts(&shared_clears, "\n") {
+            if (opt_texts(b, "clears") ?? u8[][]).join("\n") != shared_clears.join("\n") {
                 shared_clears = u8[][];
             }
             at := opt_u64(b, "expires_at_ms") ?? 0;
@@ -1427,7 +1418,7 @@ fn banked_lines(out: &mut u8[], r: &json::Value, hint: bool, now_ms: u64, offset
     heading.append(" available");
     if shared_clears.len() != 0 {
         heading.append(" · clears ");
-        heading.append(&join_texts(&shared_clears, " + "));
+        heading.append(&shared_clears.join(" + "));
     }
     next := opt_u64(r, "next_expires_at_ms") ?? 0;
     if shared_expiry.len() != 0 {
@@ -1451,7 +1442,7 @@ fn banked_lines(out: &mut u8[], r: &json::Value, hint: bool, now_ms: u64, offset
         clears := opt_texts(b, "clears") ?? u8[][];
         if (shared_clears.len() == 0) && (clears.len() != 0) {
             mut t := "clears ".bytes().copy();
-            t.append(&join_texts(&clears, " + "));
+            t.append(&clears.join(" + "));
             parts.push(t);
         }
         at := opt_u64(b, "expires_at_ms") ?? 0;
@@ -1465,7 +1456,7 @@ fn banked_lines(out: &mut u8[], r: &json::Value, hint: bool, now_ms: u64, offset
             parts.push(reason);
         }
         mut bullet := "• ".bytes().copy();
-        bullet.append(&join_texts(&parts, " · "));
+        bullet.append(&parts.join(" · "));
         usage_line(out, 16, "", &bullet);
     }
     if hint {

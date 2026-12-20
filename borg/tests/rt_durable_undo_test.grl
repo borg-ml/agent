@@ -4,6 +4,7 @@ module rt_durable_undo_test;
 // the store API, fenced leases, the effect sandwich across a real SIGKILL and store restart, and
 // multi-file undo/redo with conflict guards and restart persistence.
 
+use strings;
 use fs;
 use time;
 use ffi_store;

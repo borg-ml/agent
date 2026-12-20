@@ -10,6 +10,7 @@
 // `POST /push/wake` lets an authenticated host wake an offline device through APNs/FCM with an
 // opaque sealed `borg_wake` blob. All tables live in memory and die with the process.
 module relay_main;
+use strings;
 use env;
 use fs;
 use json;

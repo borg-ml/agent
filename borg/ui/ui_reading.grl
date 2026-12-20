@@ -1,4 +1,5 @@
 module ui_reading;
+use strings;
 use ui_type;
 use borg_proto;
 use ui_motion;
@@ -25,7 +26,7 @@ struct Row {
     line: ui_type::Line = ui_type::Line { start: 0, end: 0, advance: 0.0, clusters: [] }
 }
 
-@copy struct Point { block: u64 = 0, byte: u64 = 0 }
+$copy struct Point { block: u64 = 0, byte: u64 = 0 }
 fn before(a: Point, b: Point) -> bool { a.block < b.block || (a.block == b.block && a.byte < b.byte) }
 
 fn edge(line: &ui_type::Line, at: u64, scale: f64) -> i64 {

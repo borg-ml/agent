@@ -1,14 +1,16 @@
 module ui_pty;
+use strings;
+use bytes;
 use ffi_sys;
 use process;
 use time;
 
 // Linux/glibc. Aligned opaque storage for the libc-owned spawn objects.
-@c struct Actions { storage: [16]u64 }
-@c struct Attributes { storage: [48]u64 }
-@c struct Signals { storage: [16]u64 }
-@c struct Size { rows: u16, cols: u16, x: u16, y: u16 }
-@c struct Pid { value: i32 }
+$c struct Actions { storage: [16]u64 }
+$c struct Attributes { storage: [48]u64 }
+$c struct Signals { storage: [16]u64 }
+$c struct Size { rows: u16, cols: u16, x: u16, y: u16 }
+$c struct Pid { value: i32 }
 extern "C" lib "c" fn posix_openpt(flags: i32) -> i32;
 extern "C" lib "c" fn grantpt(fd: i32) -> i32;
 extern "C" lib "c" fn unlockpt(fd: i32) -> i32;

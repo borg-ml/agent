@@ -4,6 +4,7 @@
 // Muse), subscription usage and banked-reset calls, and the `LoginManager` that runs one sign-in
 // at a time. Every endpoint can be rebased onto a test origin (`base`; "" is production).
 module prov_login;
+use strings;
 use json;
 use io;
 use ip;

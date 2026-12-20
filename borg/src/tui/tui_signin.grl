@@ -1,4 +1,5 @@
 module tui_signin;
+use strings;
 use tui_term;
 use tui_qr;
 
@@ -289,7 +290,7 @@ impl SignIn {
         }
         footer := if self.accepts_code { "Enter submit · Ctrl+Y copy link · Ctrl+O open in browser · Esc hide" } else { "Ctrl+Y copy link · Ctrl+O open in browser · Esc hide" };
         chrome := rows.len() + 4;
-        qr_w := if self.qr.len() == 0 { 0 } else { tui_term::text_width(&self.qr[0]) };
+        qr_w := self.qr.first().map_or(0, |line| tui_term::text_width(line));
         show_qr := (self.qr.len() != 0) && (qr_w <= cols.u64()) && (self.qr.len() + chrome + 2 <= height.u64());
         if show_qr && (self.qr.len() + chrome + link.len() > height.u64()) {
             link = [row("", tui_term::PLAIN), row("Scan with your phone · Ctrl+Y copies the link", muted)];

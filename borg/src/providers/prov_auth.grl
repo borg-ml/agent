@@ -8,6 +8,7 @@
 // or refresh-pending subscription is an explicit `AuthError`; API-key billing is used
 // only when it is selected (`*_auth_mode = api-key`) or no subscription login exists at all.
 module prov_auth;
+use strings;
 use json;
 use fs;
 use env;

@@ -1,4 +1,5 @@
 module tui_widgets;
+use strings;
 use tui_term;
 use tui_state;
 use tui_markdown;

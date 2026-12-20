@@ -4,6 +4,7 @@ module borgd_main;
 // `pair`, `status` talk to a running borgd over its local JSON-RPC socket; `doctor` checks the
 // host, and asks a running borgd about its MCP, language servers, remote peers and dictation.
 
+use strings;
 use env;
 use fs;
 use borg_paths;

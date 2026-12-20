@@ -3,6 +3,7 @@
 // activation/capability gate, extension wire names, and `SKILL.md` front-matter parsing with root
 // precedence.
 module tool_extensions;
+use strings;
 use fs;
 use json;
 use vecs;

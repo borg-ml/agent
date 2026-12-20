@@ -8,8 +8,10 @@
 // lazily, remembers a failed launch spec for 120 s, restarts a server whose call was cancelled and
 // kills every child on shutdown.
 module tool_mcp;
+use bytes;
 use json;
 use strings;
+use vecs;
 use process;
 use hash;
 use env;

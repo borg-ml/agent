@@ -1,4 +1,5 @@
 module tui_app_test;
+use strings;
 use fs;
 use process;
 use time;
@@ -12,11 +13,13 @@ use tui_chrome;
 use tui_export;
 use tui_settings;
 use net_http;
+use net_tunnel;
 use tui_app;
 use borg_service;
 use borg_proto;
 use ffi_client;
 use ffi_crypto;
+use ffi_media;
 use ffi_sys;
 
 // Contracts of the TUI app layer: the OG launch screen and chat layout at vertical half-screen
@@ -564,10 +567,7 @@ fn lane_of(kind: u32) -> u64 {
 }
 
 fn last_cmd(app: &tui_app::AppController) -> u32 {
-    if app.outbox.len() == 0 {
-        return 0;
-    }
-    return app.outbox[app.outbox.len() - 1].kind;
+    app.outbox.last().map(|cmd| cmd.kind) ?? 0
 }
 
 fn idle_and_redraw(st: &mut Stats) {

@@ -6,6 +6,8 @@ module daemon_parity_test;
 // dictation, a real stdio MCP server (model tools and the Code Mode bridge), a fake language server
 // across the lsp_* tools, and two daemons messaging each other through PeerManager.
 
+use strings;
+use time;
 use fs;
 use json;
 use process;
@@ -206,10 +208,8 @@ fn sub(v: &json::Value, key: &[u8]) -> json::Value {
 }
 
 fn last_of(v: &json::Value) -> string {
-    if let Some(items) = v.as_array() {
-        if items.len() > 0 {
-            return json::to_text(&items[items.len() - 1]);
-        }
+    if let Some(items) = v.as_array() && let Some(last) = items.last() {
+        return json::to_text(last);
     }
     "".to_string()
 }

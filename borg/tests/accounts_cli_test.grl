@@ -1,4 +1,5 @@
 module accounts_cli_test;
+use strings;
 use json;
 use cli_accounts;
 use fs;

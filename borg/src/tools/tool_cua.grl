@@ -18,6 +18,7 @@
 // `tool_registry::verify_human_approval` mints and `consume_confirmation` spends, once.
 module tool_cua;
 
+use strings;
 use ffi_media;
 use ffi_sys;
 use fs;

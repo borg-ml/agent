@@ -1,4 +1,5 @@
 module borg_config;
+use strings;
 use fs;
 use borg_types;
 
