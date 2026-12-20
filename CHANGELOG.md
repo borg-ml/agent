@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.1)
+- Reloading extensions now updates the skills and tools sent on the next request in existing sessions.
 - Added the `blind-dialectic` skill for independent proposals, a challenge round, and an agreed test before implementation.
 
 ## 0.28.1 (2026-12-20)

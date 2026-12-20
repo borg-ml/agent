@@ -14753,6 +14753,11 @@ impl Daemon {
         }
         self.skills = skills;
         self.prefix_notes = notes;
+        // An explicit rescan must also refresh the provider request, not just the
+        // projector. Otherwise a session that has sent one turn keeps retired skills.
+        for si in self.sessions.len() {
+            self.sessions[si].cache.frozen_prefix_key = "".to_string();
+        }
         self.ext_tools.sort_by(|a, b| a.wire < b.wire);
         self.rebuild_prefix();
     }

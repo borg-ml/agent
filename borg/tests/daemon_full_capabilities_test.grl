@@ -921,6 +921,10 @@ fn test_extensions(t: &mut Tally, mock: &str) {
     lst := rpc_call(&mut r, &mut c, &mut d, 1, "extensions.list", rt_daemon::jobj(json::Member[]));
     text := result_text(&lst);
     check(t, contains(text.bytes(), b"\"id\":\"broken\"") && contains(text.bytes(), b"manifest_version") && (count_of(text.bytes(), b"\"active\":true") == 2), f"ext: extensions.list reports active packages and the broken one's reason ({text})");
+    // Exercise a session that has actually sent a request, not just the registry.
+    d.submit_prompt(si, b"before extension reload", false);
+    check(t, spin_until_idle(&mut c, &mut d, si, 10000), "ext: first turn finished");
+    write_text(&f"{ext}/skills/demo-skill/SKILL.md", "---\nname: demo-skill\ndescription: Updated live skill\n---\n");
     mut grown := "manifest_version = 1\nid = \"demo\"\nversion = \"0.1.0\"\nruntime_access = \"trusted\"\nskill_roots = [\"skills\"]\n\n[workflows.echo]\nentrypoint = \"echo.py\"\nruntime = \"python\"\n\n[api.tools.echo]\nworkflow = \"echo\"\ndescription = \"Echo the text argument back\"\neffect = \"pure\"\n".to_string();
     grown.append("\n[api.tools.shout]\nworkflow = \"echo\"\ndescription = \"Echo again, louder\"\neffect = \"pure\"\n");
     fs::write(f"{ext}/blu.toml".bytes(), grown.bytes()) ?? ();
@@ -931,6 +935,7 @@ fn test_extensions(t: &mut Tally, mock: &str) {
         after = after || (n == "ext__demo__shout");
     }
     check(t, after, "ext: reloaded tool is offered to the model");
+    check(t, contains(d.turn_request(si).system.bytes(), b"Updated live skill"), "ext: existing session sees the updated skill");
     (cok, cout) := d.dispatch_tool(si, b"python", b"{\"code\":\"r = borg.ext__demo__shout(text='from cell')\\nexts = borg.list_extensions()\\n[r['echo'], len(exts['extensions'])]\"}");
     check(t, cok && contains(cout.bytes(), b"from cell") && contains(cout.bytes(), b"3]"), f"ext: Code Mode calls extension tools and list_extensions ({cout})");
     unsafe {
