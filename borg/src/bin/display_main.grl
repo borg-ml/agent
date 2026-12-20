@@ -1,0 +1,420 @@
+module display_main;
+
+// `borg-display`: headless Wayland compositor giving one Borg session a private
+// GPU-accelerated display. Apps render via DMA-BUF or wl_shm; every input event
+// and capture goes through the owner's Unix control socket, never the user's seat.
+
+use env;
+use ffi_display;
+use ffi_sys;
+use display_compositor;
+use display_control;
+use process;
+
+const VERSION: string = "0.28.0";
+
+const PR_SET_PDEATHSIG: i32 = 1;
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const SIG_BLOCK: i32 = 0;
+const SFD_NONBLOCK_CLOEXEC: i32 = 526336;
+const EAGAIN: i32 = 11;
+const EINTR: i32 = 4;
+const POLLIN: i16 = 1;
+const POLLHUP: i16 = 16;
+const POLLERR: i16 = 8;
+
+extern "C" lib "c" as "sigemptyset" fn c_sigemptyset(set: CMutPtr) -> i32;
+extern "C" lib "c" as "sigaddset" fn c_sigaddset(set: CMutPtr, sig: i32) -> i32;
+extern "C" lib "c" as "pthread_sigmask" fn c_pthread_sigmask(how: i32, set: CPtr, old: CMutPtr) -> i32;
+extern "C" lib "c" as "signalfd" fn c_signalfd(fd: i32, set: CPtr, flags: i32) -> i32;
+extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+
+
+pub struct CliErr {
+    pub msg: string
+}
+
+pub struct DisplayArgs {
+    pub show_version: bool = false,
+    pub socket: string,
+    pub control: string,
+    pub width: i32 = 1920,
+    pub height: i32 = 1080,
+    pub render_node: string? = None
+}
+
+fn parse_i32_dec(s: &[u8]) -> i32? {
+    if s.len() == 0 { return None; }
+    mut v: i64 = 0;
+    for b in s {
+        if b < b'0' || b > b'9' { return None; }
+        v = v * 10 + (b - b'0').i64();
+        if v > 100000 { return None; }
+    }
+    return Some(v.i32());
+}
+
+pub fn parse_cli_args(args: &string[]) -> CliErr!DisplayArgs {
+    if args.len() >= 1 && args[0].bytes() == b"--version" {
+        return DisplayArgs {
+            show_version: true,
+            socket: "".to_string(),
+            control: "".to_string()
+        };
+    }
+    mut socket: string? = None;
+    mut control: string? = None;
+    mut width: i32 = 1920;
+    mut height: i32 = 1080;
+    mut render_node: string? = None;
+
+    mut i: u64 = 0;
+    while i < args.len() {
+        flag := args[i].bytes();
+        i += 1;
+        if i >= args.len() {
+            return CliErr { msg: f"{flag.text()} needs a value" };
+        }
+        val := args[i].bytes();
+        i += 1;
+        if flag == b"--socket" {
+            socket = Some(val.text());
+        } else if flag == b"--control" {
+            control = Some(val.text());
+        } else if flag == b"--size" {
+            mut x_pos: i64 = -1;
+            mut j: u64 = 0;
+            while j < val.len() {
+                if val[j] == b'x' { x_pos = j.i64(); break; }
+                j += 1;
+            }
+            if x_pos <= 0 || (x_pos.u64() + 1) >= val.len() {
+                return CliErr { msg: "--size must look like 1920x1080".to_string() };
+            }
+            w := parse_i32_dec(val[0..x_pos.u64()]) ?? return CliErr { msg: "--size must look like 1920x1080".to_string() };
+            h := parse_i32_dec(val[(x_pos.u64() + 1)..val.len()]) ?? return CliErr { msg: "--size must look like 1920x1080".to_string() };
+            if w < 64 || w > 8192 || h < 64 || h > 8192 {
+                return CliErr { msg: "--size must be between 64x64 and 8192x8192".to_string() };
+            }
+            width = w;
+            height = h;
+        } else if flag == b"--render-node" {
+            if val != b"auto" {
+                render_node = Some(val.text());
+            }
+        } else {
+            return CliErr { msg: f"unknown argument {flag.text()}" };
+        }
+    }
+
+    sock := match socket {
+        Some(s) => s,
+        None => { return CliErr { msg: "--socket is required".to_string() }; }
+    };
+    ctrl := match control {
+        Some(c) => c,
+        None => { return CliErr { msg: "--control is required".to_string() }; }
+    };
+    return DisplayArgs {
+        show_version: false,
+        socket: sock,
+        control: ctrl,
+        width,
+        height,
+        render_node
+    };
+}
+
+struct CtrlConn {
+    fd: i64,
+    owner: bool,
+    buf: u8[]
+}
+
+fn setup_signalfd() -> i32 {
+    mut set := ffi_display::zero_bytes(128);
+    unsafe {
+        c_sigemptyset(set.cptr_mut());
+        c_sigaddset(set.cptr_mut(), SIGHUP);
+        c_sigaddset(set.cptr_mut(), SIGINT);
+        c_sigaddset(set.cptr_mut(), SIGTERM);
+        c_pthread_sigmask(SIG_BLOCK, set.cptr(), CMutPtr::null());
+        return c_signalfd(-1, set.cptr(), SFD_NONBLOCK_CLOEXEC);
+    }
+}
+
+fn write_all_fd(fd: i32, data: &[u8]) -> bool {
+    mut off: u64 = 0;
+    while off < data.len() {
+        slice := data[off..data.len()];
+        n := unsafe { ffi_display::c_write(fd, slice) };
+        if n > 0 {
+            off += n.u64();
+            continue;
+        }
+        if n == 0 {
+            return false;
+        }
+        err := ffi_sys::errno();
+        if err == EINTR {
+            continue;
+        }
+        if err == EAGAIN {
+            mut dummy := u8[];
+            unsafe { c_poll(dummy.cptr_mut(), 0, 1); }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn push_pollfd(buf: &mut u8[], fd: i32) {
+    // struct pollfd { int fd; short events; short revents; } = 8 bytes
+    u := fd.u32();
+    buf.push((u & 0xff).u8());
+    buf.push(((u >> 8) & 0xff).u8());
+    buf.push(((u >> 16) & 0xff).u8());
+    buf.push(((u >> 24) & 0xff).u8());
+    buf.push((POLLIN & 0xff).u8());
+    buf.push(((POLLIN >> 8) & 0xff).u8());
+    buf.push(0);
+    buf.push(0);
+}
+
+fn pollfd_revents(buf: &[u8], idx: u64) -> i16 {
+    off := idx * 8 + 6;
+    lo := buf[off].u16();
+    hi := buf[off + 1].u16();
+    return (lo | (hi << 8)).i16();
+}
+
+fn run_compositor(args: &DisplayArgs) -> CliErr!() {
+    // Exit with the helper that owns this display, even before it connects.
+    unsafe { ffi_display::c_prctl(PR_SET_PDEATHSIG, SIGTERM.u64(), 0, 0, 0); }
+
+    sig_fd := setup_signalfd();
+    if sig_fd < 0 {
+        return CliErr { msg: "signalfd setup failed".to_string() };
+    }
+
+    mut state := match display_compositor::CompositorState::create(
+        &args.socket, args.width, args.height, &args.render_node
+    ) {
+        s: display_compositor::CompositorState => s,
+        e: display_compositor::CompErr => {
+            unsafe { ffi_display::c_close(sig_fd); }
+            return CliErr { msg: e.msg };
+        }
+    };
+
+    ctrl_c := ffi_display::cstring(args.control.bytes());
+    unsafe { ffi_display::c_unlink(ctrl_c.cstr()); }
+    mut listen_out := ffi_sys::FdOut { val: -1 };
+    if unsafe { ffi_sys::borg_ipc_listen(ctrl_c.cstr(), &mut listen_out) } != 0 {
+        state.destroy();
+        unsafe { ffi_display::c_close(sig_fd); }
+        return CliErr { msg: f"binding control socket {args.control} failed" };
+    }
+    listen_fd := listen_out.val;
+    unsafe {
+        ffi_display::c_chmod(ctrl_c.cstr(), 384); // 0o600
+        ffi_sys::borg_ipc_set_nonblocking(listen_fd, 1);
+    }
+
+    // Emit the single readiness JSON line on stdout, flushed immediately.
+    ready := display_control::build_readiness_json(&state, &args.socket, &args.control);
+    mut ready_line := u8[];
+    for b in ready.bytes() { ready_line.push(b); }
+    ready_line.push(b'\n');
+    _ := write_all_fd(1, &ready_line);
+
+    wl_fd := unsafe { ffi_display::bd_wl_get_fd(state.wl) };
+    mut conns := CtrlConn[];
+    mut owner_claimed := false;
+    mut next_tick_ms := unsafe { ffi_sys::borg_mono_ms() } + 16;
+
+    while !state.stop_requested {
+        now_ms := unsafe { ffi_sys::borg_mono_ms() };
+        mut timeout_ms: i32 = 16;
+        if now_ms >= next_tick_ms {
+            timeout_ms = 0;
+        } else {
+            diff := next_tick_ms - now_ms;
+            timeout_ms = if diff > 16 { 16 } else { diff.i32() };
+        }
+
+        // pollfd order: [0]=wl_fd, [1]=sig_fd, [2]=listen_fd, [3..]=conns
+        mut pfds := u8[];
+        push_pollfd(&mut pfds, wl_fd);
+        push_pollfd(&mut pfds, sig_fd);
+        push_pollfd(&mut pfds, listen_fd.i32());
+        for c in &conns {
+            push_pollfd(&mut pfds, c.fd.i32());
+        }
+        nfds := 3 + conns.len();
+        rc := unsafe { c_poll(pfds.cptr_mut(), nfds, timeout_ms) };
+
+        if rc > 0 {
+            // Check signals first
+            if (pollfd_revents(&pfds, 1) & POLLIN) != 0 {
+                mut sigbuf := ffi_display::zero_bytes(128);
+                _ := unsafe { ffi_display::c_read(sig_fd, &mut sigbuf) };
+                state.stop_requested = true;
+                break;
+            }
+            // Wayland clients
+            if (pollfd_revents(&pfds, 0) & (POLLIN | POLLERR | POLLHUP)) != 0 {
+                state.dispatch_wayland();
+            }
+            // Control listener accept
+            if (pollfd_revents(&pfds, 2) & POLLIN) != 0 {
+                while true {
+                    mut cfd := ffi_sys::FdOut { val: -1 };
+                    mut uid := ffi_sys::U32Out { val: 0 };
+                    mut pid := ffi_sys::U32Out { val: 0 };
+                    arc := unsafe { ffi_sys::borg_ipc_accept(listen_fd, &mut cfd, &mut uid, &mut pid) };
+                    if arc != 0 || cfd.val < 0 { break; }
+                    unsafe { ffi_sys::borg_ipc_set_nonblocking(cfd.val, 1); }
+                    is_owner := !owner_claimed;
+                    owner_claimed = true;
+                    conns.push(CtrlConn { fd: cfd.val, owner: is_owner, buf: u8[] });
+                }
+            }
+            // Existing control connections (only indices present in pfds before accept)
+            mut closed_any := false;
+            mut ci: u64 = 0;
+            while ci < (nfds - 3) {
+                rev := pollfd_revents(&pfds, 3 + ci);
+                if (rev & (POLLIN | POLLERR | POLLHUP)) != 0 {
+                    mut chunk := ffi_display::zero_bytes(16384);
+                    n := unsafe { ffi_display::c_read(conns[ci].fd.i32(), &mut chunk) };
+                    mut drop_conn := false;
+                    if n < 0 {
+                        err := ffi_sys::errno();
+                        if err != EAGAIN && err != EINTR {
+                            drop_conn = true;
+                        }
+                    } else if n == 0 || (conns[ci].buf.len() + n.u64() > display_control::MAX_REQUEST) {
+                        drop_conn = true;
+                    } else {
+                        mut k: u64 = 0;
+                        while k < n.u64() {
+                            conns[ci].buf.push(chunk[k]);
+                            k += 1;
+                        }
+                        // Process every complete newline-delimited request
+                        while true {
+                            mut nl_pos: i64 = -1;
+                            mut bi: u64 = 0;
+                            while bi < conns[ci].buf.len() {
+                                if conns[ci].buf[bi] == b'\n' {
+                                    nl_pos = bi.i64();
+                                    break;
+                                }
+                                bi += 1;
+                            }
+                            if nl_pos < 0 { break; }
+                            nl_u := nl_pos.u64();
+                            mut line := u8[];
+                            mut li: u64 = 0;
+                            while li < nl_u {
+                                line.push(conns[ci].buf[li]);
+                                li += 1;
+                            }
+                            mut rem := u8[];
+                            mut ri := nl_u + 1;
+                            while ri < conns[ci].buf.len() {
+                                rem.push(conns[ci].buf[ri]);
+                                ri += 1;
+                            }
+                            conns[ci].buf = rem;
+
+                            reply := display_control::handle_request_line(&mut state, &line);
+                            mut out_bytes := u8[];
+                            for b in reply.bytes() { out_bytes.push(b); }
+                            out_bytes.push(b'\n');
+                            if !write_all_fd(conns[ci].fd.i32(), &out_bytes) {
+                                drop_conn = true;
+                                break;
+                            }
+                        }
+                        state.flush();
+                    }
+                    if drop_conn {
+                        unsafe { ffi_sys::borg_fd_close(conns[ci].fd); }
+                        conns[ci].fd = -1;
+                        closed_any = true;
+                        if conns[ci].owner {
+                            state.stop_requested = true;
+                            break;
+                        }
+                    }
+                }
+                ci += 1;
+            }
+            if closed_any {
+                mut live := CtrlConn[];
+                for c in &conns {
+                    if c.fd >= 0 {
+                        live.push(CtrlConn { fd: c.fd, owner: c.owner, buf: c.buf.copy() });
+                    }
+                }
+                conns = live;
+            }
+        }
+
+        // 16ms frame tick
+        tick_now := unsafe { ffi_sys::borg_mono_ms() };
+        if tick_now >= next_tick_ms {
+            state.frame_tick();
+            next_tick_ms = tick_now + 16;
+        }
+    }
+
+    for c in &conns {
+        if c.fd >= 0 {
+            unsafe { ffi_sys::borg_fd_close(c.fd); }
+        }
+    }
+    unsafe {
+        ffi_sys::borg_ipc_close_listener(listen_fd);
+        ffi_display::c_unlink(ctrl_c.cstr());
+        ffi_display::c_close(sig_fd);
+    }
+    state.destroy();
+    return ();
+}
+
+fn main() {
+    raw_args := env::args();
+    mut cli_args := string[];
+    mut i: u64 = 1;
+    while i < raw_args.len() {
+        cli_args.push(raw_args[i].bytes().text());
+        i += 1;
+    }
+    args := match parse_cli_args(&cli_args) {
+        a: DisplayArgs => a,
+        e: CliErr => {
+            msg := f"borg-display: {e.msg}";
+            ffi_display::eprint_line(msg.bytes());
+            process::exit(1);
+            return;
+        }
+    };
+    if args.show_version {
+        println(f"borg-display {VERSION}");
+        return;
+    }
+    match run_compositor(&args) {
+        _: () => {},
+        e: CliErr => {
+            msg := f"borg-display: {e.msg}";
+            ffi_display::eprint_line(msg.bytes());
+            process::exit(1);
+        }
+    }
+}

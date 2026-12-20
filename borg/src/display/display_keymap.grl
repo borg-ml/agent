@@ -1,0 +1,350 @@
+module display_keymap;
+
+// XKB keymap, modifier state, default layout lookup, and temporary keymap
+// generation for typing arbitrary Unicode text (exact parity with control.rs).
+
+use ffi_display;
+
+pub const KEY_LEFTSHIFT: u32 = 42;
+pub const KEY_ENTER: u32 = 28;
+pub const KEY_TAB: u32 = 15;
+pub const TEMPORARY_KEYS: u64 = 200;
+
+const XKB_KEYMAP_FORMAT_TEXT_V1: u32 = 1;
+const XKB_STATE_MODS_DEPRESSED: u32 = 1;
+const XKB_STATE_MODS_LATCHED: u32 = 2;
+const XKB_STATE_MODS_LOCKED: u32 = 4;
+const XKB_STATE_LAYOUT_EFFECTIVE: u32 = 64;
+const MFD_CLOEXEC: u32 = 1;
+
+pub struct KeymapErr {
+    pub msg: string
+}
+
+pub struct KeyStroke {
+    pub code: u32,
+    pub shift: bool
+}
+
+pub struct KeymapBlob {
+    pub fd: i32,
+    pub size: u32
+}
+
+pub struct ModState {
+    pub depressed: u32,
+    pub latched: u32,
+    pub locked: u32,
+    pub group: u32
+}
+
+pub struct LayoutEntry {
+    pub cp: u32,
+    pub code: u32,
+    pub shift: bool
+}
+
+pub struct XkbManager {
+    pub ctx: u64,
+    pub keymap: u64,
+    pub state: u64,
+    pub keymap_fd: i32,
+    pub keymap_size: u32,
+    pub layout: LayoutEntry[]
+}
+
+fn create_memfd_with_bytes(data: &[u8]) -> KeymapErr!KeymapBlob {
+    name := ffi_display::cstring(b"borg-xkb-keymap");
+    fd := unsafe { ffi_display::c_memfd_create(name.cstr(), MFD_CLOEXEC) };
+    if fd < 0 {
+        return KeymapErr { msg: "memfd_create failed for xkb keymap".to_string() };
+    }
+    if unsafe { ffi_display::c_ftruncate(fd, data.len().i64()) } != 0 {
+        unsafe { ffi_display::c_close(fd); }
+        return KeymapErr { msg: "ftruncate failed for xkb keymap".to_string() };
+    }
+    mut written: u64 = 0;
+    while written < data.len() {
+        slice := data[written..data.len()];
+        n := unsafe { ffi_display::c_write(fd, slice) };
+        if n <= 0 {
+            unsafe { ffi_display::c_close(fd); }
+            return KeymapErr { msg: "write failed for xkb keymap".to_string() };
+        }
+        written += n.u64();
+    }
+    unsafe { ffi_display::c_lseek(fd, 0, 0); }
+    return KeymapBlob { fd, size: data.len().u32() };
+}
+
+fn serialize_keymap_to_memfd(keymap: u64) -> KeymapErr!KeymapBlob {
+    raw_ptr := unsafe { ffi_display::xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1) };
+    if raw_ptr.is_null() {
+        return KeymapErr { msg: "xkb_keymap_get_as_string failed".to_string() };
+    }
+    len := unsafe { ffi_display::c_strlen(raw_ptr) };
+    // Wayland WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 expects the NUL terminator included in size.
+    bytes := unsafe { raw_ptr.to_vec<u8>(len + 1) };
+    unsafe { ffi_display::c_free(raw_ptr); }
+    return create_memfd_with_bytes(&bytes);
+}
+
+fn scan_layout(keymap: u64) -> LayoutEntry[] {
+    mut out := LayoutEntry[];
+    min_kc := unsafe { ffi_display::xkb_keymap_min_keycode(keymap) };
+    max_kc := unsafe { ffi_display::xkb_keymap_max_keycode(keymap) };
+    mut kc := min_kc;
+    while kc <= max_kc {
+        n_levels := unsafe { ffi_display::xkb_keymap_num_levels_for_key(keymap, kc, 0) };
+        limit := if n_levels < 2 { n_levels } else { 2 };
+        mut level: u32 = 0;
+        while level < limit {
+            mut syms_ptr := CPtr::null();
+            n_syms := unsafe {
+                ffi_display::xkb_keymap_key_get_syms_by_level(keymap, kc, 0, level, &mut syms_ptr)
+            };
+            if n_syms > 0 && !syms_ptr.is_null() {
+                syms := unsafe { syms_ptr.to_vec<u32>(n_syms.u64()) };
+                for sym in syms {
+                    cp := unsafe { ffi_display::xkb_keysym_to_utf32(sym) };
+                    // Exclude control characters (0..=0x1f and 0x7f..=0x9f).
+                    is_ctrl := cp < 0x20 || (cp >= 0x7f && cp <= 0x9f);
+                    if cp != 0 && !is_ctrl {
+                        mut exists := false;
+                        for e in &out {
+                            if e.cp == cp {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if !exists {
+                            evdev := if kc >= 8 { kc - 8 } else { 0 };
+                            out.push(LayoutEntry { cp, code: evdev, shift: level == 1 });
+                        }
+                    }
+                }
+            }
+            level += 1;
+        }
+        kc += 1;
+    }
+    // Always map newline and tab to Return / Tab.
+    mut has_nl := false;
+    mut has_tab := false;
+    for e in &mut out {
+        if e.cp == 10 { e.code = KEY_ENTER; e.shift = false; has_nl = true; }
+        if e.cp == 9  { e.code = KEY_TAB;   e.shift = false; has_tab = true; }
+    }
+    if !has_nl  { out.push(LayoutEntry { cp: 10, code: KEY_ENTER, shift: false }); }
+    if !has_tab { out.push(LayoutEntry { cp: 9,  code: KEY_TAB,   shift: false }); }
+    return out;
+}
+
+// Decode UTF-8 bytes into Unicode scalar codepoints.
+pub fn decode_utf8(bytes: &[u8]) -> u32[] {
+    mut out := u32[];
+    mut i: u64 = 0;
+    while i < bytes.len() {
+        b0 := bytes[i].u32();
+        if b0 < 0x80 {
+            out.push(b0);
+            i += 1;
+        } else if (b0 & 0xe0) == 0xc0 && i + 1 < bytes.len() {
+            b1 := bytes[i + 1].u32() & 0x3f;
+            out.push(((b0 & 0x1f) << 6) | b1);
+            i += 2;
+        } else if (b0 & 0xf0) == 0xe0 && i + 2 < bytes.len() {
+            b1 := bytes[i + 1].u32() & 0x3f;
+            b2 := bytes[i + 2].u32() & 0x3f;
+            out.push(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
+            i += 3;
+        } else if (b0 & 0xf8) == 0xf0 && i + 3 < bytes.len() {
+            b1 := bytes[i + 1].u32() & 0x3f;
+            b2 := bytes[i + 2].u32() & 0x3f;
+            b3 := bytes[i + 3].u32() & 0x3f;
+            out.push(((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3);
+            i += 4;
+        } else {
+            out.push(0xfffd);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+pub fn build_temporary_keymap_str(keys: &[u32]) -> KeymapErr!string {
+    mut keycodes := "".to_string();
+    mut symbols := "".to_string();
+    mut idx: u64 = 0;
+    while idx < keys.len() {
+        cp := keys[idx];
+        mut sym_name := "".to_string();
+        if cp == 10 {
+            sym_name = "Return".to_string();
+        } else if cp == 9 {
+            sym_name = "Tab".to_string();
+        } else {
+            sym := unsafe { ffi_display::xkb_utf32_to_keysym(cp) };
+            if sym == 0 {
+                return KeymapErr { msg: f"no keysym can type U+{cp:x}" };
+            }
+            mut name_buf := ffi_display::zero_bytes(64);
+            n := unsafe { ffi_display::xkb_keysym_get_name(sym, name_buf.cptr_mut(), 64) };
+            if n <= 0 {
+                return KeymapErr { msg: f"no keysym name for U+{cp:x}" };
+            }
+            sym_name = ffi_display::cbuf_to_string(&name_buf);
+        }
+        kc := idx + 9;
+        keycodes = f"{keycodes}<K{idx}> = {kc};";
+        symbols = f"{symbols}key <K{idx}> {{ [ {sym_name} ] }};";
+        idx += 1;
+    }
+    return f"xkb_keymap {{ xkb_keycodes \"borg\" {{ minimum = 8; maximum = 255; {keycodes} }}; xkb_types \"borg\" {{ include \"complete\" }}; xkb_compatibility \"borg\" {{ include \"complete\" }}; xkb_symbols \"borg\" {{ {symbols} }}; }};\n";
+}
+
+impl XkbManager {
+    pub fn new_default() -> KeymapErr!XkbManager {
+        ctx := unsafe { ffi_display::xkb_context_new(0) };
+        if ctx == 0 {
+            return KeymapErr { msg: "xkb_context_new failed".to_string() };
+        }
+        keymap := unsafe { ffi_display::xkb_keymap_new_from_names(ctx, CPtr::null(), 0) };
+        if keymap == 0 {
+            unsafe { ffi_display::xkb_context_unref(ctx); }
+            return KeymapErr { msg: "loading the default keyboard layout failed".to_string() };
+        }
+        state := unsafe { ffi_display::xkb_state_new(keymap) };
+        if state == 0 {
+            unsafe {
+                ffi_display::xkb_keymap_unref(keymap);
+                ffi_display::xkb_context_unref(ctx);
+            }
+            return KeymapErr { msg: "xkb_state_new failed".to_string() };
+        }
+        blob := match serialize_keymap_to_memfd(keymap) {
+            b: KeymapBlob => b,
+            e: KeymapErr => {
+                unsafe {
+                    ffi_display::xkb_state_unref(state);
+                    ffi_display::xkb_keymap_unref(keymap);
+                    ffi_display::xkb_context_unref(ctx);
+                }
+                return e;
+            }
+        };
+        layout := scan_layout(keymap);
+        return XkbManager {
+            ctx,
+            keymap,
+            state,
+            keymap_fd: blob.fd,
+            keymap_size: blob.size,
+            layout
+        };
+    }
+
+    pub fn lookup_char(&self, cp: u32) -> KeyStroke? {
+        for e in &self.layout {
+            if e.cp == cp {
+                return Some(KeyStroke { code: e.code, shift: e.shift });
+            }
+        }
+        return None;
+    }
+
+    pub fn load_keymap_string(&mut self, text: &string) -> KeymapErr!() {
+        cstr := ffi_display::cstring(text.bytes());
+        km := unsafe {
+            ffi_display::xkb_keymap_new_from_string(self.ctx, cstr.cstr(), XKB_KEYMAP_FORMAT_TEXT_V1, 0)
+        };
+        if km == 0 {
+            return KeymapErr { msg: "uploading a temporary keymap failed".to_string() };
+        }
+        st := unsafe { ffi_display::xkb_state_new(km) };
+        if st == 0 {
+            unsafe { ffi_display::xkb_keymap_unref(km); }
+            return KeymapErr { msg: "xkb_state_new failed for temporary keymap".to_string() };
+        }
+        blob := match serialize_keymap_to_memfd(km) {
+            b: KeymapBlob => b,
+            e: KeymapErr => {
+                unsafe {
+                    ffi_display::xkb_state_unref(st);
+                    ffi_display::xkb_keymap_unref(km);
+                }
+                return e;
+            }
+        };
+        unsafe {
+            ffi_display::xkb_state_unref(self.state);
+            ffi_display::xkb_keymap_unref(self.keymap);
+            if self.keymap_fd >= 0 {
+                ffi_display::c_close(self.keymap_fd);
+            }
+        }
+        self.keymap = km;
+        self.state = st;
+        self.keymap_fd = blob.fd;
+        self.keymap_size = blob.size;
+        return ();
+    }
+
+    pub fn restore_default(&mut self) -> KeymapErr!() {
+        km := unsafe { ffi_display::xkb_keymap_new_from_names(self.ctx, CPtr::null(), 0) };
+        if km == 0 {
+            return KeymapErr { msg: "restoring the keyboard layout failed".to_string() };
+        }
+        st := unsafe { ffi_display::xkb_state_new(km) };
+        if st == 0 {
+            unsafe { ffi_display::xkb_keymap_unref(km); }
+            return KeymapErr { msg: "restoring the keyboard state failed".to_string() };
+        }
+        blob := match serialize_keymap_to_memfd(km) {
+            b: KeymapBlob => b,
+            e: KeymapErr => {
+                unsafe {
+                    ffi_display::xkb_state_unref(st);
+                    ffi_display::xkb_keymap_unref(km);
+                }
+                return e;
+            }
+        };
+        unsafe {
+            ffi_display::xkb_state_unref(self.state);
+            ffi_display::xkb_keymap_unref(self.keymap);
+            if self.keymap_fd >= 0 {
+                ffi_display::c_close(self.keymap_fd);
+            }
+        }
+        self.keymap = km;
+        self.state = st;
+        self.keymap_fd = blob.fd;
+        self.keymap_size = blob.size;
+        return ();
+    }
+
+    // Update xkb state for an evdev keycode (Wayland adds +8 for XKB keycode).
+    pub fn update_key(&mut self, evdev_code: u32, pressed: bool) -> ModState {
+        dir: u32 = if pressed { 1 } else { 0 };
+        unsafe { ffi_display::xkb_state_update_key(self.state, evdev_code + 8, dir); }
+        return self.mods();
+    }
+
+    pub fn mods(&self) -> ModState {
+        depressed := unsafe { ffi_display::xkb_state_serialize_mods(self.state, XKB_STATE_MODS_DEPRESSED) };
+        latched := unsafe { ffi_display::xkb_state_serialize_mods(self.state, XKB_STATE_MODS_LATCHED) };
+        locked := unsafe { ffi_display::xkb_state_serialize_mods(self.state, XKB_STATE_MODS_LOCKED) };
+        group := unsafe { ffi_display::xkb_state_serialize_layout(self.state, XKB_STATE_LAYOUT_EFFECTIVE) };
+        return ModState { depressed, latched, locked, group };
+    }
+
+    pub fn destroy(&mut self) {
+        unsafe {
+            if self.state != 0 { ffi_display::xkb_state_unref(self.state); self.state = 0; }
+            if self.keymap != 0 { ffi_display::xkb_keymap_unref(self.keymap); self.keymap = 0; }
+            if self.ctx != 0 { ffi_display::xkb_context_unref(self.ctx); self.ctx = 0; }
+            if self.keymap_fd >= 0 { ffi_display::c_close(self.keymap_fd); self.keymap_fd = -1; }
+        }
+    }
+}

@@ -36,6 +36,7 @@ build_component() {
     borg_sys) run borg_sys ./build.sh release ;; # release always runs its (fast) suite
     borg_media) run borg_media ./build.sh release ;;
     borg_capture_wl) run borg_capture_wl ./build.sh all ;;
+    borg_display_ffi) run borg_display_ffi ./build.sh all ;;
     borg_push) run borg_push ./build.sh ;;
     borg_cua_helpers) mkdir -p "$CUA_OUT" && OUT=$CUA_REL run borg_cua_helpers ./build.sh ;;
     esac
@@ -59,6 +60,7 @@ test_component() {
 components() {
     local c
     for c in borg_crypto borg_tls borg_store borg_sys borg_media borg_client borg_capture_wl; do echo $c; done
+    [[ $(uname -s) == Linux ]] && have borg_display_ffi && echo borg_display_ffi
     have borg_push && echo borg_push
     cua_ready && echo borg_cua_helpers
     return 0
@@ -86,6 +88,10 @@ dist() {
     cp borg_client/build/libborg_client.so "$DIST/lib/" # self-contained: borg_proto + borg_crypto linked in
     cp borg_capture_wl/borg_evdev.h borg_capture_wl/borg_capture_hud.h "$DIST/include/"
     cp borg_capture_wl/build/borg-evdev borg_capture_wl/build/borg-capture-hud "$DIST/bin/"
+    if [[ -f borg_display_ffi/build/libborg_display_ffi.a ]]; then
+        cp borg_display_ffi/build/libborg_display_ffi.a "$DIST/lib/"
+        cp borg_display_ffi/borg_display_ffi.h "$DIST/include/"
+    fi
     if cua_ready && [[ -x $CUA_OUT/borg-cua-linux ]]; then cp "$CUA_OUT/borg-cua-linux" "$DIST/bin/"; fi
     local deps
     deps=$(pkg-config --libs openssl sqlite3 libzstd libpng libjpeg libwebp 2>/dev/null ||

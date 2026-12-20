@@ -1,7 +1,7 @@
 # Borg — Providers & Tools Wire Contract
 
 Status: spec of the provider and tool wire behaviour implemented in `borg/src` (Grail), `native/` and
-`crates/borg-display`. Code comments cite its section numbers (`providers_tools_contract.md §6.4`);
+`borg/src/display/`. Code comments cite its section numbers (`providers_tools_contract.md §6.4`);
 keep them stable.
 
 Global invariants:
@@ -519,7 +519,7 @@ Tool output (borgd `web_search`): `{backend, query, results:[{title,url,snippet,
 | Permission | an ungated op is classed like a workspace write (allowed in Auto/Full Access or by a session grant); a gated op (§6.5) needs a human confirmation bound to the exact action in every mode |
 | Client | `tool_cua::CuaClient` in borgd: one owner connection to the display's control socket (§6.4), request ≤ 256 KiB, response ≤ 8 MiB, 45 s deadline per request |
 | Display | borgd `--cua-socket PATH` attaches to a running display; otherwise borgd starts `borg-display` on first use (binary: `BORG_DISPLAY_BIN` → `borg-display` next to the executable → `borg_cua_probe`, which also searches `PATH`) |
-| Private display | `borg-display` headless Smithay Wayland compositor (`crates/borg-display`); owner control socket NDJSON |
+| Private display | `borg-display` headless Grail Wayland compositor (`borg/src/display/`, `native/borg_display_ffi/`); owner control socket NDJSON |
 | Host desktop | `display: "desktop"` spawns `borg-cua-linux` (`tool_cua::HostCuaClient`; binary: `borgd` `cua_bin` → `BORG_CUA_BIN` → `borg-cua-linux` next to the executable → `PATH`), one NDJSON stdin/stdout pipe per daemon, 45 s deadline per request, responses ≤ 8 MiB |
 
 `computer_use` defaults to the isolated private display (`display: "private"`); `display: "desktop"` drives
@@ -565,7 +565,7 @@ under the point (compositor geometry when reported, else the active window). A m
 
 ### 6.4 Private display `pd:` protocol (`borg-display`)
 
-Spawn (`tool_cua::start_display`, `crates/borg-display`):
+Spawn (`tool_cua::start_display`, `borg/src/bin/display_main.grl`):
 `borg-display --socket borg-private-<id16> --control $XDG_RUNTIME_DIR/borg-display-<id16>/control --size WxH [--render-node <path>|auto]`
 (dir `0700`, `/tmp` without `XDG_RUNTIME_DIR`; default 1920x1080; 64..8192; PDEATHSIG). One readiness line on stdout:
 `{"ready":true,"reset_detection","renderer_lost":false,"renderer_error":null,"wayland_display","control","width","height","gl_renderer","render_node","hardware","dmabuf"}`.
@@ -726,7 +726,7 @@ Extension processes: only per-call workflow runs.
 1. §0–§2 credentials, logins, usage and refresh: `borg/src/providers/prov_auth.grl`, `prov_login.grl`, `prov_router.grl`.
 2. §1 wire: `prov_anthropic.grl`; §2–§3 wire: `prov_openai.grl`; catalogs: `prov_catalog.grl`; shared types and SSE framing: `prov_types.grl`.
 3. §4: `prov_acp.grl`; `borg __agent-mcp`: `borg/src/bin/borg_main.grl`.
-4. §5: `borg/src/tools/tool_search.grl`. §6: `tool_cua.grl`, `tool_registry.grl`, `crates/borg-display`. §7: `tool_extensions.grl`, `borg/src/bin/capture_main.grl`.
+4. §5: `borg/src/tools/tool_search.grl`. §6: `tool_cua.grl`, `tool_registry.grl`, `borg/src/display/`. §7: `tool_extensions.grl`, `borg/src/bin/capture_main.grl`.
 
 ## 9. Known gaps / risks
 

@@ -10,11 +10,10 @@ fi
 readonly VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 
 readonly RELEASE_FILES=(
-  Cargo.toml
-  Cargo.lock
   CHANGELOG.md
   borg/src/bin/borg_main.grl
   borg/src/bin/capture_main.grl
+  borg/src/bin/display_main.grl
   borg/src/bin/relay_main.grl
   borg/src/runtime/rt_daemon.grl
   borg/src/tools/tool_lsp.grl
@@ -35,20 +34,12 @@ die() {
 
 workspace_version_from_stdin() {
   awk '
-    /^\[workspace\.package\][[:space:]]*$/ {
-      inside_workspace_package = 1
-      next
-    }
-    /^\[/ {
-      inside_workspace_package = 0
-    }
-    inside_workspace_package &&
-      $0 ~ /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"/ {
-        version = $0
-        sub(/^[^"]*"/, "", version)
-        sub(/".*$/, "", version)
-        print version
-        found += 1
+    /^const VERSION: string = "[^"]+";$/ {
+      version = $0
+      sub(/^[^"]*"/, "", version)
+      sub(/".*$/, "", version)
+      print version
+      found += 1
     }
     END {
       if (found != 1) {
@@ -59,7 +50,7 @@ workspace_version_from_stdin() {
 }
 
 workspace_version() {
-  workspace_version_from_stdin <Cargo.toml
+  workspace_version_from_stdin <borg/src/bin/borg_main.grl
 }
 
 base_version() {
@@ -123,12 +114,12 @@ target = sys.argv[1]
 
 replacements = [
     (
-        "Cargo.toml",
-        r'(?m)^(\[workspace\.package\]\n(?:[^\[]*\n)*?version\s*=\s*")([^"]+)(")',
+        "borg/src/bin/borg_main.grl",
+        r'(?m)^(const VERSION: string = ")([^"]+)(";)$',
         rf'\g<1>{target}\g<3>',
     ),
     (
-        "borg/src/bin/borg_main.grl",
+        "borg/src/bin/display_main.grl",
         r'(?m)^(const VERSION: string = ")([^"]+)(";)$',
         rf'\g<1>{target}\g<3>',
     ),
@@ -294,7 +285,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
 cd "$repo_root"
 
-for command in cargo just git awk python3 tar; do
+for command in just git awk python3 tar; do
   command -v "$command" >/dev/null 2>&1 || die "required command '$command' was not found"
 done
 
@@ -334,9 +325,8 @@ publish_github_release() {
   work="$(mktemp -d "${TMPDIR:-/tmp}/borg-gh-release.XXXXXX")"
   stage="$work/stage"
   mkdir -p -- "$stage"
-  run_build cargo build --release -p borg-display --locked
   ./borg/tools/build.sh install --release "$stage"
-  for b in borg borgd borg-relay borg-capture; do
+  for b in borg borgd borg-relay borg-capture borg-display; do
     if [ -x "$stage/bin/$b" ]; then
       ldd_out="$(ldd "$stage/bin/$b")"
       if printf '%s\n' "$ldd_out" | grep -qE "not found|$repo_root/native/dist/lib"; then
@@ -365,7 +355,7 @@ publish_github_release() {
 }
 
 raw_version="$(workspace_version)" ||
-  die "could not read [workspace.package].version from Cargo.toml"
+  die "could not read VERSION from borg/src/bin/borg_main.grl"
 current_version="$(base_version "$raw_version")"
 validate_version "$current_version" ||
   die "workspace version '$raw_version' is not stable SemVer (or X.Y.Z-dev)"
@@ -527,9 +517,6 @@ trap "exit 143" TERM
 
 update_release_versions "$target_version"
 python3 "$script_dir/release-notes.py" stamp "$current_version" "$target_version" CHANGELOG.md
-
-# Refresh workspace package versions in Cargo.lock before enforcing --locked.
-run_build cargo check --workspace --all-targets
 
 [[ "$(workspace_version)" == "$target_version" ]] ||
   die "workspace version did not update to $target_version"

@@ -1,0 +1,271 @@
+module display_gpu;
+
+// Robust EGL device selection, surfaceless GLES2 renderer ownership, and sticky
+// pre-render ResetGate (exact parity with the private display contract).
+
+use ffi_display;
+use fs;
+
+pub const LOST: string =
+    "GPU reset: renderer lost; client GPU buffers may also be lost; stop_display and relaunch apps";
+
+pub struct GpuErr {
+    pub msg: string
+}
+
+pub struct ResetGate {
+    pub lost: bool = false
+}
+
+impl ResetGate {
+    pub fn new() -> ResetGate {
+        return ResetGate { lost: false };
+    }
+
+    // Check reset status via `probe`, which returns `GpuErr!u32` (0 = healthy,
+    // non-zero = GL reset status, Err = probe failure). Latches `lost = true`
+    // on any reset or probe failure so subsequent calls never touch the lost GL context.
+    pub fn check(&mut self, probe: FnOnce() -> GpuErr!u32) -> GpuErr!() {
+        if self.lost {
+            return GpuErr { msg: LOST.bytes().text() };
+        }
+        status := match probe() {
+            s: u32 => s,
+            e: GpuErr => {
+                self.lost = true;
+                return GpuErr { msg: f"{LOST}: {e.msg}" };
+            }
+        };
+        if status != 0 {
+            self.lost = true;
+            msg := f"borg-display: {LOST} (reset status 0x{status:x})";
+            ffi_display::eprint_line(msg.bytes());
+            return GpuErr { msg: LOST.bytes().text() };
+        }
+        return ();
+    }
+
+    // A reset may happen after the preflight gate, during rendering or readback.
+    // Never publish those bytes as a successful screenshot.
+    pub fn validate_capture<T>(
+        &mut self,
+        captured: GpuErr!T,
+        probe: FnOnce() -> GpuErr!u32
+    ) -> GpuErr!T {
+        match self.check(probe) {
+            _: () => { return captured; },
+            e: GpuErr => {
+                captured.ignore();
+                return e;
+            }
+        }
+    }
+}
+
+pub struct RendererInfo {
+    pub gl_renderer: string,
+    pub render_node: string?,
+    pub dev_id: u64,
+    pub hardware: bool,
+    pub dmabuf: bool
+}
+
+pub struct SelectedDevice {
+    pub egl_device: u64,
+    pub dev_id: u64,
+    pub render_node: string?,
+    pub is_software: bool
+}
+
+fn trim_ascii(s: &[u8]) -> &[u8] {
+    mut lo: u64 = 0;
+    mut hi: u64 = s.len();
+    while lo < hi && (s[lo] == b' ' || s[lo] == b'\n' || s[lo] == b'\r' || s[lo] == b'\t') {
+        lo += 1;
+    }
+    while hi > lo && (s[hi - 1] == b' ' || s[hi - 1] == b'\n' || s[hi - 1] == b'\r' || s[hi - 1] == b'\t') {
+        hi -= 1;
+    }
+    return s[lo..hi];
+}
+
+fn path_basename(path: &[u8]) -> string {
+    mut i: u64 = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'/' {
+            return path[(i + 1)..path.len()].text();
+        }
+    }
+    return path.text();
+}
+
+fn is_boot_vga(render_node: &string) -> bool {
+    name := path_basename(render_node.bytes());
+    if name.len() == 0 {
+        return false;
+    }
+    sysfs := f"/sys/class/drm/{name}/device/boot_vga";
+    raw := fs::read_text(sysfs.bytes()) ?? return false;
+    return trim_ascii(raw.bytes()) == b"1";
+}
+
+// Pick an EGL device: the requested render node, else the boot VGA GPU, else
+// any hardware GPU, else Mesa's software device (reported as non-hardware).
+pub fn select_device(requested: &(string?)) -> GpuErr!SelectedDevice {
+    count := unsafe { ffi_display::bd_egl_device_count() };
+    if count < 0 {
+        return GpuErr { msg: "EGL device enumeration is unavailable (is Mesa's libEGL installed?)".to_string() };
+    }
+    if count == 0 {
+        return GpuErr { msg: "no EGL device is available for headless rendering".to_string() };
+    }
+    mut devs := ffi_display::BdEglDeviceInfo[];
+    mut di: i32 = 0;
+    while di < count {
+        mut d := ffi_display::BdEglDeviceInfo {};
+        if unsafe { ffi_display::bd_egl_device_get(di, &mut d) } == 0 {
+            devs.push(d);
+        }
+        di += 1;
+    }
+
+    if let Some(req) = requested {
+        req_c := ffi_display::cstring(req.bytes());
+        mut wanted := ffi_display::U64Out {};
+        rc := unsafe { ffi_display::bd_drm_render_node_dev_id(req_c.cstr(), &mut wanted) };
+        if rc != 0 {
+            return GpuErr { msg: f"{req} is not a DRM render node" };
+        }
+        mut i: u64 = 0;
+        while i < count.u64() {
+            d := &devs[i];
+            if d.has_render_node != 0 && d.dev_id == wanted.value {
+                node_str := ffi_display::cbuf_to_string(&d.render_node);
+                return SelectedDevice {
+                    egl_device: d.egl_device,
+                    dev_id: d.dev_id,
+                    render_node: Some(node_str),
+                    is_software: d.is_software != 0
+                };
+            }
+            i += 1;
+        }
+        return GpuErr { msg: f"no EGL device renders on {req}" };
+    }
+
+    mut best_idx: i64 = -1;
+    mut best_rank: i32 = 99;
+    mut i: u64 = 0;
+    while i < count.u64() {
+        d := &devs[i];
+        has_node := d.has_render_node != 0;
+        is_sw := d.is_software != 0;
+        mut rank: i32 = 2;
+        if has_node {
+            node_str := ffi_display::cbuf_to_string(&d.render_node);
+            if is_boot_vga(&node_str) {
+                rank = 0;
+            } else if !is_sw {
+                rank = 1;
+            } else {
+                rank = 3;
+            }
+        } else if is_sw {
+            rank = 3;
+        }
+        if rank < best_rank {
+            best_rank = rank;
+            best_idx = i.i64();
+        }
+        i += 1;
+    }
+
+    if best_idx < 0 {
+        return GpuErr { msg: "no EGL device is available for headless rendering".to_string() };
+    }
+    chosen := &devs[best_idx.u64()];
+    mut node_opt: string? = None;
+    if chosen.has_render_node != 0 {
+        node_opt = Some(ffi_display::cbuf_to_string(&chosen.render_node));
+    }
+    return SelectedDevice {
+        egl_device: chosen.egl_device,
+        dev_id: chosen.dev_id,
+        render_node: node_opt,
+        is_software: chosen.is_software != 0
+    };
+}
+
+pub struct GpuContext {
+    pub handle: u64,
+    pub has_robust_context: bool,
+    pub has_reset_probe: bool,
+    pub dmabuf_format_count: u32,
+    pub info: RendererInfo,
+    pub reset_gate: ResetGate
+}
+
+impl GpuContext {
+    pub fn create(requested_render_node: &(string?)) -> GpuErr!GpuContext {
+        dev := select_device(requested_render_node)?;
+        hardware := !dev.is_software && match &dev.render_node {
+            Some(_) => true,
+            None => false
+        };
+        mut info := ffi_display::BdGpuInfo {};
+        mut err_buf := ffi_display::zero_bytes(256);
+        rc := unsafe {
+            ffi_display::bd_gpu_create(dev.egl_device, &mut info, err_buf.cptr_mut(), 256)
+        };
+        if rc != 0 {
+            return GpuErr { msg: ffi_display::cbuf_to_string(&err_buf) };
+        }
+        gl_renderer := ffi_display::cbuf_to_string(&info.gl_renderer);
+        dmabuf := hardware && info.dmabuf_format_count > 0;
+        return GpuContext {
+            handle: info.gpu,
+            has_robust_context: info.has_robust_context != 0,
+            has_reset_probe: info.has_reset_probe != 0,
+            dmabuf_format_count: info.dmabuf_format_count,
+            info: RendererInfo {
+                gl_renderer,
+                render_node: dev.render_node,
+                dev_id: dev.dev_id,
+                hardware,
+                dmabuf
+            },
+            reset_gate: ResetGate::new()
+        };
+    }
+
+    pub fn reset_detection(&self) -> bool {
+        return self.has_robust_context && self.has_reset_probe;
+    }
+
+    pub fn probe_reset_status(&self) -> GpuErr!u32 {
+        st := unsafe { ffi_display::bd_gpu_reset_status(self.handle) };
+        if st < 0 {
+            return GpuErr { msg: "checking renderer reset status failed".to_string() };
+        }
+        return st.u32();
+    }
+
+    pub fn check_reset(&mut self) -> GpuErr!() {
+        h := self.handle;
+        return self.reset_gate.check(|| -> GpuErr!u32 {
+            st := unsafe { ffi_display::bd_gpu_reset_status(h) };
+            if st < 0 {
+                return GpuErr { msg: "checking renderer reset status failed".to_string() };
+            }
+            return st.u32();
+        });
+    }
+
+    pub fn destroy(&mut self) {
+        if self.handle != 0 {
+            unsafe { ffi_display::bd_gpu_destroy(self.handle); }
+            self.handle = 0;
+        }
+    }
+}

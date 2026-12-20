@@ -1,0 +1,380 @@
+module ffi_display;
+
+// Minimal C FFI bindings for `borg-display`:
+// - `libborg_display_ffi.a` (native/borg_display_ffi): Wayland server protocol
+//   interface tables, non-variadic event senders, and surfaceless EGL/GLES2 helpers.
+// - `libxkbcommon`: direct calls from Grail for keymap compilation, layout scanning,
+//   modifier state, and Unicode keysym lookup.
+// - `libc`: prctl(PR_SET_PDEATHSIG), memfd_create, chmod, unlink, ftruncate, lseek, close.
+
+extern "C" lib "borg_display_ffi";
+extern "C" lib "wayland-server";
+extern "C" lib "EGL";
+extern "C" lib "GLESv2";
+extern "C" lib "drm";
+extern "C" lib "xkbcommon";
+extern "C" lib "m";
+
+// ---- Resource kinds (matches borg_display_ffi.h) ----
+pub const BD_RES_NONE: i32 = 0;
+pub const BD_RES_SURFACE: i32 = 1;
+pub const BD_RES_REGION: i32 = 2;
+pub const BD_RES_SUBSURFACE: i32 = 3;
+pub const BD_RES_CALLBACK: i32 = 4;
+pub const BD_RES_OUTPUT: i32 = 5;
+pub const BD_RES_XDG_OUTPUT: i32 = 6;
+pub const BD_RES_SEAT: i32 = 7;
+pub const BD_RES_POINTER: i32 = 8;
+pub const BD_RES_KEYBOARD: i32 = 9;
+pub const BD_RES_DATA_SOURCE: i32 = 10;
+pub const BD_RES_DATA_DEVICE: i32 = 11;
+pub const BD_RES_DATA_OFFER: i32 = 12;
+pub const BD_RES_XDG_WM_BASE: i32 = 13;
+pub const BD_RES_XDG_POSITIONER: i32 = 14;
+pub const BD_RES_XDG_SURFACE: i32 = 15;
+pub const BD_RES_XDG_TOPLEVEL: i32 = 16;
+pub const BD_RES_XDG_POPUP: i32 = 17;
+pub const BD_RES_DMABUF: i32 = 18;
+pub const BD_RES_DMABUF_PARAMS: i32 = 19;
+pub const BD_RES_DMABUF_FEEDBACK: i32 = 20;
+pub const BD_RES_DMABUF_BUFFER: i32 = 21;
+pub const BD_RES_VIEWPORT: i32 = 22;
+pub const BD_RES_REL_POINTER: i32 = 23;
+pub const BD_RES_LOCKED_POINTER: i32 = 24;
+pub const BD_RES_CONFINED_POINTER: i32 = 25;
+pub const BD_RES_TEXT_INPUT: i32 = 26;
+pub const BD_RES_SHM_BUFFER: i32 = 27;
+
+// ---- Event kinds (matches borg_display_ffi.h) ----
+pub const BD_EV_NONE: i32 = 0;
+pub const BD_EV_RESOURCE_DESTROYED: i32 = 1;
+pub const BD_EV_CLIENT_DISCONNECTED: i32 = 2;
+
+pub const BD_EV_SURFACE_CREATE: i32 = 10;
+pub const BD_EV_SURFACE_ATTACH: i32 = 11;
+pub const BD_EV_SURFACE_OFFSET: i32 = 12;
+pub const BD_EV_SURFACE_DAMAGE: i32 = 13;
+pub const BD_EV_SURFACE_FRAME: i32 = 14;
+pub const BD_EV_SURFACE_SET_OPAQUE_REGION: i32 = 15;
+pub const BD_EV_SURFACE_SET_INPUT_REGION: i32 = 16;
+pub const BD_EV_SURFACE_SET_BUFFER_SCALE: i32 = 17;
+pub const BD_EV_SURFACE_SET_BUFFER_TRANSFORM: i32 = 18;
+pub const BD_EV_SURFACE_COMMIT: i32 = 19;
+
+pub const BD_EV_REGION_CREATE: i32 = 20;
+pub const BD_EV_REGION_ADD: i32 = 21;
+pub const BD_EV_REGION_SUBTRACT: i32 = 22;
+
+pub const BD_EV_SUBSURFACE_CREATE: i32 = 30;
+pub const BD_EV_SUBSURFACE_SET_POSITION: i32 = 31;
+pub const BD_EV_SUBSURFACE_PLACE_ABOVE: i32 = 32;
+pub const BD_EV_SUBSURFACE_PLACE_BELOW: i32 = 33;
+pub const BD_EV_SUBSURFACE_SET_SYNC: i32 = 34;
+
+pub const BD_EV_OUTPUT_BIND: i32 = 40;
+pub const BD_EV_XDG_OUTPUT_CREATE: i32 = 41;
+
+pub const BD_EV_SEAT_BIND: i32 = 50;
+pub const BD_EV_SEAT_GET_POINTER: i32 = 51;
+pub const BD_EV_SEAT_GET_KEYBOARD: i32 = 52;
+pub const BD_EV_POINTER_SET_CURSOR: i32 = 53;
+
+pub const BD_EV_DATA_SOURCE_CREATE: i32 = 60;
+pub const BD_EV_DATA_SOURCE_OFFER: i32 = 61;
+pub const BD_EV_DATA_DEVICE_CREATE: i32 = 62;
+pub const BD_EV_DATA_DEVICE_SET_SELECTION: i32 = 63;
+pub const BD_EV_DATA_OFFER_RECEIVE: i32 = 64;
+
+pub const BD_EV_XDG_WM_BASE_BIND: i32 = 70;
+pub const BD_EV_XDG_POSITIONER_CREATE: i32 = 71;
+pub const BD_EV_XDG_POSITIONER_SET_SIZE: i32 = 72;
+pub const BD_EV_XDG_POSITIONER_SET_ANCHOR_RECT: i32 = 73;
+pub const BD_EV_XDG_POSITIONER_SET_ANCHOR: i32 = 74;
+pub const BD_EV_XDG_POSITIONER_SET_GRAVITY: i32 = 75;
+pub const BD_EV_XDG_POSITIONER_SET_CONSTRAINT_ADJ: i32 = 76;
+pub const BD_EV_XDG_POSITIONER_SET_OFFSET: i32 = 77;
+pub const BD_EV_XDG_SURFACE_CREATE: i32 = 78;
+pub const BD_EV_XDG_SURFACE_SET_GEOMETRY: i32 = 79;
+pub const BD_EV_XDG_SURFACE_ACK_CONFIGURE: i32 = 80;
+pub const BD_EV_XDG_TOPLEVEL_CREATE: i32 = 81;
+pub const BD_EV_XDG_TOPLEVEL_SET_PARENT: i32 = 82;
+pub const BD_EV_XDG_TOPLEVEL_SET_TITLE: i32 = 83;
+pub const BD_EV_XDG_TOPLEVEL_SET_APP_ID: i32 = 84;
+pub const BD_EV_XDG_TOPLEVEL_SET_FULLSCREEN: i32 = 85;
+pub const BD_EV_XDG_POPUP_CREATE: i32 = 86;
+pub const BD_EV_XDG_POPUP_REPOSITION: i32 = 87;
+
+pub const BD_EV_DMABUF_BIND: i32 = 90;
+pub const BD_EV_DMABUF_GET_FEEDBACK: i32 = 91;
+pub const BD_EV_DMABUF_PARAMS_CREATE: i32 = 92;
+pub const BD_EV_DMABUF_PARAMS_ADD: i32 = 93;
+pub const BD_EV_DMABUF_PARAMS_CREATE_BUF: i32 = 94;
+
+pub const BD_EV_VIEWPORT_CREATE: i32 = 100;
+pub const BD_EV_VIEWPORT_SET_SOURCE: i32 = 101;
+pub const BD_EV_VIEWPORT_SET_DESTINATION: i32 = 102;
+
+pub const BD_EV_REL_POINTER_CREATE: i32 = 110;
+
+pub const BD_EV_PTR_CONSTRAINT_CREATE: i32 = 120;
+pub const BD_EV_PTR_CONSTRAINT_SET_REGION: i32 = 121;
+pub const BD_EV_PTR_CONSTRAINT_SET_HINT: i32 = 122;
+
+pub const BD_EV_TEXT_INPUT_CREATE: i32 = 130;
+pub const BD_EV_TEXT_INPUT_COMMIT: i32 = 131;
+
+pub const BD_EV_BUFFER_DESTROYED: i32 = 140;
+
+// ---- C structs ----
+pub $c struct BdWlEvent {
+    pub res: u64 = 0,
+    pub arg_res: u64 = 0,
+    pub arg_res2: u64 = 0,
+    pub arg_res3: u64 = 0,
+    pub client: u64 = 0,
+    pub u64_0: u64 = 0,
+    pub ptr: CPtr = CPtr::null(),
+    pub ptr_len: u64 = 0,
+    pub f0: f64 = 0.0,
+    pub f1: f64 = 0.0,
+    pub f2: f64 = 0.0,
+    pub f3: f64 = 0.0,
+    pub kind: i32 = 0,
+    pub res_kind: i32 = 0,
+    pub i0: i32 = 0,
+    pub i1: i32 = 0,
+    pub i2: i32 = 0,
+    pub i3: i32 = 0,
+    pub u0: u32 = 0,
+    pub u1: u32 = 0,
+    pub u2: u32 = 0,
+    pub u3: u32 = 0
+}
+
+pub $c struct BdEglDeviceInfo {
+    pub egl_device: u64 = 0,
+    pub dev_id: u64 = 0,
+    pub is_software: i32 = 0,
+    pub has_render_node: i32 = 0,
+    pub render_node: [256]u8 = [0; 256]
+}
+
+pub $c struct BdGpuInfo {
+    pub gpu: u64 = 0,
+    pub has_robust_context: i32 = 0,
+    pub has_reset_probe: i32 = 0,
+    pub dmabuf_format_count: u32 = 0,
+    pub pad: u32 = 0,
+    pub gl_renderer: [256]u8 = [0; 256]
+}
+
+pub $c struct U64Out {
+    pub value: u64 = 0
+}
+
+pub $c struct U32Out {
+    pub value: u32 = 0
+}
+
+pub $c struct XkbRuleNames {
+    pub rules: CPtr = CPtr::null(),
+    pub model: CPtr = CPtr::null(),
+    pub layout: CPtr = CPtr::null(),
+    pub variant: CPtr = CPtr::null(),
+    pub options: CPtr = CPtr::null()
+}
+
+// ---- GPU / EGL / GLES2 FFI ----
+pub $c struct BdDmabufPlanes {
+    pub fds: [4]i32 = [-1; 4],
+    pub offsets: [4]u32 = [0; 4],
+    pub strides: [4]u32 = [0; 4],
+    pub modifiers: [4]u64 = [0; 4]
+}
+
+pub extern "C" lib "borg_display_ffi" fn bd_egl_device_count() -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_egl_device_get(idx: i32, out_dev: &mut BdEglDeviceInfo) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_drm_render_node_dev_id(path: CStr, out_dev_id: &mut U64Out) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_create(egl_device: u64, out_info: &mut BdGpuInfo, err_buf: CMutPtr, err_cap: u64) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_destroy(gpu: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_reset_status(gpu: u64) -> i64;
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_dmabuf_format_get(gpu: u64, idx: u32, out_fourcc: &mut U32Out, out_modifier: &mut U64Out) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_upload_shm(
+    gpu: u64, width: i32, height: i32, stride: i32,
+    wl_shm_format: u32, pixels: CPtr, existing_tex: u64
+) -> u64;
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_import_dmabuf(
+    gpu: u64, width: i32, height: i32, fourcc: u32, flags: u32, num_planes: i32,
+    planes: &mut BdDmabufPlanes
+) -> u64;
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_destroy_texture(gpu: u64, tex_handle: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_render_begin(gpu: u64, width: i32, height: i32, r: f32, g: f32, b: f32, a: f32) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_render_tex(
+    gpu: u64, tex_handle: u64,
+    src_x: f32, src_y: f32, src_w: f32, src_h: f32,
+    tex_w: f32, tex_h: f32,
+    dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32,
+    y_invert: i32, opaque: i32
+);
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_render_solid(
+    gpu: u64, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32,
+    r: f32, g: f32, b: f32, a: f32
+);
+pub extern "C" lib "borg_display_ffi" fn bd_gpu_render_end_readback(
+    gpu: u64, width: i32, height: i32, out_rgba: CMutPtr, out_len: u64
+) -> i32;
+
+// ---- Wayland server FFI ----
+pub extern "C" lib "borg_display_ffi" fn bd_wl_create(enable_dmabuf: i32, err_buf: CMutPtr, err_cap: u64) -> u64;
+pub extern "C" lib "borg_display_ffi" fn bd_wl_destroy(wl: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_add_socket(wl: u64, socket_name: CStr, err_buf: CMutPtr, err_cap: u64) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_wl_get_fd(wl: u64) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_wl_dispatch(wl: u64, timeout_ms: i32) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_wl_flush_clients(wl: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_next_serial(wl: u64) -> u32;
+pub extern "C" lib "borg_display_ffi" fn bd_wl_pop_event(wl: u64, out_ev: &mut BdWlEvent) -> i32;
+pub extern "C" lib "borg_display_ffi" fn bd_wl_event_release(ev: &mut BdWlEvent);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_has_global(wl: u64, iface_name: CStr, out_version: &mut U32Out) -> i32;
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_create_dmabuf_buffer(wl: u64, params_res: u64) -> u64;
+pub extern "C" lib "borg_display_ffi" fn bd_wl_create_data_offer(wl: u64, data_device_res: u64) -> u64;
+pub extern "C" lib "borg_display_ffi" fn bd_wl_destroy_resource(wl: u64, res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_post_error(wl: u64, res: u64, code: u32, msg: CStr);
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_callback_done(wl: u64, cb_res: u64, data: u32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_buffer_release(wl: u64, buf_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_surface_enter(wl: u64, surf_res: u64, output_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_surface_leave(wl: u64, surf_res: u64, output_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_output_info(
+    wl: u64, output_res: u64, width: i32, height: i32, refresh_mhz: i32,
+    make: CStr, model: CStr, name: CStr
+);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_xdg_output_info(
+    wl: u64, xdg_out_res: u64, x: i32, y: i32, width: i32, height: i32,
+    name: CStr, description: CStr
+);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_seat_info(wl: u64, seat_res: u64, caps: u32, name: CStr);
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_pointer_enter(wl: u64, ptr_res: u64, serial: u32, surf_res: u64, sx: f64, sy: f64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_pointer_leave(wl: u64, ptr_res: u64, serial: u32, surf_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_pointer_motion(wl: u64, ptr_res: u64, time_ms: u32, sx: f64, sy: f64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_pointer_button(wl: u64, ptr_res: u64, serial: u32, time_ms: u32, button: u32, state: u32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_pointer_axis(wl: u64, ptr_res: u64, time_ms: u32, axis: u32, value: f64, v120: i32, source: u32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_pointer_frame(wl: u64, ptr_res: u64);
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_rel_pointer_motion(
+    wl: u64, rel_res: u64, utime_us: u64, dx: f64, dy: f64, dx_unaccel: f64, dy_unaccel: f64
+);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_locked_pointer_locked(wl: u64, lock_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_locked_pointer_unlocked(wl: u64, lock_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_confined_pointer_confined(wl: u64, conf_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_confined_pointer_unconfined(wl: u64, conf_res: u64);
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_keyboard_keymap(wl: u64, kbd_res: u64, fd: i32, size: u32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_keyboard_repeat_info(wl: u64, kbd_res: u64, rate: i32, delay: i32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_keyboard_enter(wl: u64, kbd_res: u64, serial: u32, surf_res: u64, keys: CPtr, n_keys: u32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_keyboard_leave(wl: u64, kbd_res: u64, serial: u32, surf_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_keyboard_key(wl: u64, kbd_res: u64, serial: u32, time_ms: u32, key: u32, state: u32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_keyboard_modifiers(
+    wl: u64, kbd_res: u64, serial: u32, depressed: u32, latched: u32, locked: u32, group: u32
+);
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_data_offer_offer(wl: u64, offer_res: u64, mime_type: CStr);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_data_device_data_offer(wl: u64, dev_res: u64, offer_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_data_device_selection(wl: u64, dev_res: u64, offer_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_data_source_send(wl: u64, src_res: u64, mime_type: CStr, fd: i32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_data_source_cancelled(wl: u64, src_res: u64);
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_xdg_toplevel_configure(
+    wl: u64, toplevel_res: u64, width: i32, height: i32, states: CPtr, n_states: u32
+);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_xdg_toplevel_close(wl: u64, toplevel_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_xdg_popup_configure(
+    wl: u64, popup_res: u64, x: i32, y: i32, width: i32, height: i32
+);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_xdg_popup_repositioned(wl: u64, popup_res: u64, token: u32);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_xdg_surface_configure(wl: u64, xdg_surf_res: u64, serial: u32);
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_dmabuf_modifier(wl: u64, dmabuf_res: u64, format: u32, modifier: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_dmabuf_feedback(
+    wl: u64, fb_res: u64, main_dev_id: u64, table_fd: i32, table_size: u32,
+    indices: CPtr, n_indices: u32
+);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_dmabuf_params_created(wl: u64, params_res: u64, buf_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_dmabuf_params_failed(wl: u64, params_res: u64);
+
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_text_input_enter(wl: u64, ti_res: u64, surf_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_text_input_leave(wl: u64, ti_res: u64, surf_res: u64);
+pub extern "C" lib "borg_display_ffi" fn bd_wl_send_text_input_done(wl: u64, ti_res: u64, serial: u32);
+
+// ---- Direct libxkbcommon FFI ----
+pub extern "C" lib "xkbcommon" fn xkb_context_new(flags: u32) -> u64;
+pub extern "C" lib "xkbcommon" fn xkb_context_unref(ctx: u64);
+pub extern "C" lib "xkbcommon" fn xkb_keymap_new_from_names(ctx: u64, names: CPtr, flags: u32) -> u64;
+pub extern "C" lib "xkbcommon" fn xkb_keymap_new_from_string(ctx: u64, str_ptr: CStr, format: u32, flags: u32) -> u64;
+pub extern "C" lib "xkbcommon" fn xkb_keymap_get_as_string(keymap: u64, format: u32) -> CPtr;
+pub extern "C" lib "xkbcommon" fn xkb_keymap_unref(keymap: u64);
+pub extern "C" lib "xkbcommon" fn xkb_keymap_min_keycode(keymap: u64) -> u32;
+pub extern "C" lib "xkbcommon" fn xkb_keymap_max_keycode(keymap: u64) -> u32;
+pub extern "C" lib "xkbcommon" fn xkb_keymap_num_levels_for_key(keymap: u64, key: u32, layout: u32) -> u32;
+pub extern "C" lib "xkbcommon" fn xkb_keymap_key_get_syms_by_level(
+    keymap: u64, key: u32, layout: u32, level: u32, syms_out: &mut CPtr
+) -> i32;
+pub extern "C" lib "xkbcommon" fn xkb_state_new(keymap: u64) -> u64;
+pub extern "C" lib "xkbcommon" fn xkb_state_unref(state: u64);
+pub extern "C" lib "xkbcommon" fn xkb_state_update_key(state: u64, key: u32, direction: u32) -> u32;
+pub extern "C" lib "xkbcommon" fn xkb_state_serialize_mods(state: u64, components: u32) -> u32;
+pub extern "C" lib "xkbcommon" fn xkb_state_serialize_layout(state: u64, components: u32) -> u32;
+pub extern "C" lib "xkbcommon" fn xkb_keysym_to_utf32(keysym: u32) -> u32;
+pub extern "C" lib "xkbcommon" fn xkb_utf32_to_keysym(ucs: u32) -> u32;
+pub extern "C" lib "xkbcommon" fn xkb_keysym_get_name(keysym: u32, buffer: CMutPtr, size: u64) -> i32;
+
+// ---- Direct libc helpers ----
+pub extern "C" lib "c" as "prctl" fn c_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+pub extern "C" lib "c" as "chmod" fn c_chmod(path: CStr, mode: u32) -> i32;
+pub extern "C" lib "c" as "unlink" fn c_unlink(path: CStr) -> i32;
+pub extern "C" lib "c" as "memfd_create" fn c_memfd_create(name: CStr, flags: u32) -> i32;
+pub extern "C" lib "c" as "ftruncate" fn c_ftruncate(fd: i32, length: i64) -> i32;
+pub extern "C" lib "c" as "lseek" fn c_lseek(fd: i32, offset: i64, whence: i32) -> i64;
+pub extern "C" lib "c" as "close" fn c_close(fd: i32) -> i32;
+pub extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
+pub extern "C" lib "c" as "write" fn c_write(fd: i32, buf: &[u8]) -> i64;
+pub extern "C" lib "c" as "strlen" fn c_strlen(s: CPtr) -> u64;
+pub extern "C" lib "c" as "free" fn c_free(p: CPtr);
+
+// Helper: copy NUL-terminated bytes from a fixed buffer into a Grail string.
+pub fn cbuf_to_string(buf: &[u8]) -> string {
+    mut n: u64 = 0;
+    while n < buf.len() && buf[n] != 0 {
+        n += 1;
+    }
+    return buf[0..n].text();
+}
+
+pub fn cstring(s: &[u8]) -> u8[] {
+    mut out := u8[];
+    for b in s {
+        out.push(b);
+    }
+    out.push(0);
+    return out;
+}
+
+pub fn zero_bytes(n: u64) -> u8[] {
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < n {
+        out.push(0);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn eprint_line(text: &[u8]) {
+    mut buf := u8[];
+    for b in text {
+        buf.push(b);
+    }
+    buf.push(b'\n');
+    _ := unsafe { c_write(2, &buf) };
+}

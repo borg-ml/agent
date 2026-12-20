@@ -2,7 +2,7 @@
 //
 // CUA: this binary re-executes itself as a mock `borg-display` (started by
 // tool_cua::start_display, so the sidecar spawn/readiness/teardown path is the real one) serving
-// the NDJSON control protocol of crates/borg-display/src/control.rs over a Unix socket, and as a
+// the NDJSON control protocol of borg/src/display/display_control.grl over a Unix socket, and as a
 // mock Wayland app that `launch` starts on the private display. The consequential-action gate is
 // exercised end to end against the live socket.
 //

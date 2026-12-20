@@ -4,6 +4,10 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.0)
+- Ported `borg-display` from Rust/Smithay (`crates/borg-display`) to Grail (`borg/src/bin/display_main.grl`,
+  `borg/src/display/`) with a minimal C11 Wayland/EGL/GLES2 FFI shim (`native/borg_display_ffi/`),
+  wired it as the 5th binary in `borg/tools/build.sh` (`bins`/`install`), and removed Rust/Cargo
+  (`crates/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`) from the repository and CI/release pipeline.
 - `borg/tools/build.sh` now automatically rebuilds `native/dist` on Linux before `bins`,
   `test`, `test-one`, `build`, `run`, and `install` whenever `native/dist/link_flags.txt` is
   missing or any native source file is newer (skippable via `BORG_SKIP_NATIVE_REBUILD=1`), and

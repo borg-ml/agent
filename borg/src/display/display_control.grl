@@ -1,0 +1,385 @@
+module display_control;
+
+// Owner control socket protocol: newline-delimited JSON requests and responses,
+// readiness announcement, and exact request validation/dispatch (providers_tools_contract.md §6.4).
+
+use display_compositor;
+use display_gpu;
+use json;
+
+pub const MAX_REQUEST: u64 = 256 * 1024;
+
+pub struct CtrlErr {
+    pub msg: string
+}
+
+fn mem(key: &str, value: json::Value) -> json::Member {
+    return json::Member { key: key.to_string(), value };
+}
+
+fn jstr(s: &[u8]) -> json::Value {
+    return json::Value::Str(s.text());
+}
+
+fn obj_get<a>(obj: &a json::Member[], key: &[u8]) -> (&a json::Value)? {
+    for m in obj {
+        if m.key.bytes() == key {
+            return Some(&m.value);
+        }
+    }
+    return None;
+}
+
+fn obj_has(obj: &json::Member[], key: &[u8]) -> bool {
+    match obj_get(obj, key) {
+        Some(_) => { return true; },
+        None => { return false; }
+    }
+}
+
+fn is_finite(v: f64) -> bool {
+    return (v - v) == 0.0;
+}
+
+fn req_str(obj: &json::Member[], key: &[u8], err: &str) -> CtrlErr!string {
+    v := match obj_get(obj, key) {
+        Some(x) => x,
+        None => { return CtrlErr { msg: err.to_string() }; }
+    };
+    match v {
+        json::Value::Str(s) => { return s.bytes().text(); },
+        _ => { return CtrlErr { msg: err.to_string() }; }
+    }
+}
+
+fn req_u64(obj: &json::Member[], key: &[u8], err: &str) -> CtrlErr!u64 {
+    v := match obj_get(obj, key) {
+        Some(x) => x,
+        None => { return CtrlErr { msg: err.to_string() }; }
+    };
+    match v {
+        json::Value::Int(n) => {
+            if n < 0 { return CtrlErr { msg: err.to_string() }; }
+            return n.u64();
+        },
+        _ => { return CtrlErr { msg: err.to_string() }; }
+    }
+}
+
+fn req_bool(obj: &json::Member[], key: &[u8], err: &str) -> CtrlErr!bool {
+    v := match obj_get(obj, key) {
+        Some(x) => x,
+        None => { return CtrlErr { msg: err.to_string() }; }
+    };
+    match v {
+        json::Value::Bool(b) => { return b; },
+        _ => { return CtrlErr { msg: err.to_string() }; }
+    }
+}
+
+fn opt_bool(obj: &json::Member[], key: &[u8]) -> bool {
+    match obj_get(obj, key) {
+        Some(v) => {
+            match v {
+                json::Value::Bool(b) => { return b; },
+                _ => { return false; }
+            }
+        },
+        None => { return false; }
+    }
+}
+
+fn req_finite_f64(obj: &json::Member[], key: &[u8], key_name: &str) -> CtrlErr!f64 {
+    v := match obj_get(obj, key) {
+        Some(x) => x,
+        None => { return CtrlErr { msg: f"{key_name} must be a finite number" }; }
+    };
+    val := match v {
+        json::Value::Float(f) => f,
+        json::Value::Int(n) => n.f64(),
+        _ => { return CtrlErr { msg: f"{key_name} must be a finite number" }; }
+    };
+    if !is_finite(val) {
+        return CtrlErr { msg: f"{key_name} must be a finite number" };
+    }
+    return val;
+}
+
+fn opt_f64(obj: &json::Member[], key: &[u8]) -> f64 {
+    match obj_get(obj, key) {
+        Some(v) => {
+            match v {
+                json::Value::Float(f) => { return f; },
+                json::Value::Int(n) => { return n.f64(); },
+                _ => { return 0.0; }
+            }
+        },
+        None => { return 0.0; }
+    }
+}
+
+fn opt_i64(obj: &json::Member[], key: &[u8]) -> i64 {
+    match obj_get(obj, key) {
+        Some(v) => {
+            match v {
+                json::Value::Int(n) => { return n; },
+                _ => { return 0; }
+            }
+        },
+        None => { return 0; }
+    }
+}
+
+fn constraint_json(c: display_compositor::ActiveConstraint) -> json::Value {
+    match c {
+        display_compositor::ActiveConstraint::Locked => { return jstr(b"locked"); },
+        display_compositor::ActiveConstraint::Confined => { return jstr(b"confined"); },
+        display_compositor::ActiveConstraint::None => { return json::Value::Null; }
+    }
+}
+
+fn opt_str_json(s: &(string?)) -> json::Value {
+    match s {
+        Some(v) => { return jstr(v.bytes()); },
+        None => { return json::Value::Null; }
+    }
+}
+
+pub fn build_readiness_json(
+    state: &display_compositor::CompositorState,
+    socket_name: &string,
+    control_path: &string
+) -> string {
+    doc := json::Value::Object(json::Member[
+        mem("ready", json::Value::Bool(true)),
+        mem("reset_detection", json::Value::Bool(state.gpu.reset_detection())),
+        mem("renderer_lost", json::Value::Bool(false)),
+        mem("renderer_error", json::Value::Null),
+        mem("wayland_display", jstr(socket_name.bytes())),
+        mem("control", jstr(control_path.bytes())),
+        mem("width", json::Value::Int(state.width.i64())),
+        mem("height", json::Value::Int(state.height.i64())),
+        mem("gl_renderer", jstr(state.gpu.info.gl_renderer.bytes())),
+        mem("render_node", opt_str_json(&state.gpu.info.render_node)),
+        mem("hardware", json::Value::Bool(state.gpu.info.hardware)),
+        mem("dmabuf", json::Value::Bool(state.gpu.info.dmabuf))
+    ]);
+    return json::to_text(&doc);
+}
+
+fn build_windows_json(state: &display_compositor::CompositorState) -> json::Value {
+    focused := state.focused_window_id();
+    mut arr := json::Value[];
+    mut i: u64 = 0;
+    while i < state.windows.len() {
+        w := &state.windows[i];
+        geom := state.window_geometry(i);
+        pid_val := if w.pid > 0 { json::Value::Int(w.pid.i64()) } else { json::Value::Null };
+        arr.push(json::Value::Object(json::Member[
+            mem("id", json::Value::Int(w.id.i64())),
+            mem("title", jstr(w.title.bytes())),
+            mem("app_id", jstr(w.app_id.bytes())),
+            mem("pid", pid_val),
+            mem("bounds", json::Value::Object(json::Member[
+                mem("x", json::Value::Int(w.x.i64())),
+                mem("y", json::Value::Int(w.y.i64())),
+                mem("width", json::Value::Int(geom.w.i64())),
+                mem("height", json::Value::Int(geom.h.i64()))
+            ])),
+            mem("focused", json::Value::Bool(focused == w.id))
+        ]));
+        i += 1;
+    }
+    return json::Value::Object(json::Member[
+        mem("windows", json::Value::Array(arr))
+    ]);
+}
+
+pub fn handle_request_obj(
+    state: &mut display_compositor::CompositorState,
+    obj: &json::Member[]
+) -> CtrlErr!json::Value {
+    op := req_str(obj, b"op", "op is required")?;
+    op_b := op.bytes();
+
+    if op_b == b"info" {
+        match state.gpu.check_reset() {
+            _: () => {},
+            _: display_gpu::GpuErr => {}
+        }
+        err_val := if state.gpu.reset_gate.lost {
+            jstr(display_gpu::LOST.bytes())
+        } else {
+            json::Value::Null
+        };
+        return json::Value::Object(json::Member[
+            mem("renderer_lost", json::Value::Bool(state.gpu.reset_gate.lost)),
+            mem("reset_detection", json::Value::Bool(state.gpu.reset_detection())),
+            mem("renderer_error", err_val),
+            mem("width", json::Value::Int(state.width.i64())),
+            mem("height", json::Value::Int(state.height.i64())),
+            mem("gl_renderer", jstr(state.gpu.info.gl_renderer.bytes())),
+            mem("render_node", opt_str_json(&state.gpu.info.render_node)),
+            mem("hardware", json::Value::Bool(state.gpu.info.hardware)),
+            mem("dmabuf", json::Value::Bool(state.gpu.info.dmabuf)),
+            mem("pointer", json::Value::Object(json::Member[
+                mem("x", json::Value::Float(state.pointer_x)),
+                mem("y", json::Value::Float(state.pointer_y))
+            ])),
+            mem("pointer_constraint", constraint_json(state.active_constraint()))
+        ]);
+    }
+
+    if op_b == b"windows" {
+        return build_windows_json(state);
+    }
+
+    if op_b == b"focus" {
+        wid := req_u64(obj, b"window", "window must be a window id from windows")?;
+        if !state.focus_window_by_id(wid) {
+            return CtrlErr { msg: "unknown or closed window; list windows again".to_string() };
+        }
+        return json::Value::Object(json::Member[
+            mem("focused", json::Value::Int(wid.i64()))
+        ]);
+    }
+
+    if op_b == b"close" {
+        wid := req_u64(obj, b"window", "window must be a window id from windows")?;
+        if !state.close_window_by_id(wid) {
+            return CtrlErr { msg: "unknown or closed window; list windows again".to_string() };
+        }
+        return json::Value::Object(json::Member[
+            mem("closing", json::Value::Int(wid.i64()))
+        ]);
+    }
+
+    if op_b == b"pointer_move" {
+        if obj_has(obj, b"dx") || obj_has(obj, b"dy") {
+            dx := opt_f64(obj, b"dx");
+            dy := opt_f64(obj, b"dy");
+            if !is_finite(dx) || !is_finite(dy) {
+                return CtrlErr { msg: "dx and dy must be finite".to_string() };
+            }
+            state.pointer_move_rel(dx, dy);
+        } else {
+            x := req_finite_f64(obj, b"x", "x")?;
+            y := req_finite_f64(obj, b"y", "y")?;
+            match state.pointer_move_abs(x, y) {
+                _: () => {},
+                e: display_compositor::CompErr => { return CtrlErr { msg: e.msg }; }
+            }
+        }
+        return json::Value::Object(json::Member[
+            mem("pointer", json::Value::Object(json::Member[
+                mem("x", json::Value::Float(state.pointer_x)),
+                mem("y", json::Value::Float(state.pointer_y))
+            ])),
+            mem("pointer_constraint", constraint_json(state.active_constraint()))
+        ]);
+    }
+
+    if op_b == b"button" {
+        code := req_u64(obj, b"code", "code must be an evdev button code")?;
+        pressed := req_bool(obj, b"pressed", "pressed must be a boolean")?;
+        state.pointer_button(code.u32(), pressed);
+        return json::Value::Object(json::Member[]);
+    }
+
+    if op_b == b"axis" {
+        dx := opt_i64(obj, b"dx");
+        dy := opt_i64(obj, b"dy");
+        if dx < -1000 || dx > 1000 || dy < -1000 || dy > 1000 {
+            return CtrlErr { msg: "at most 1000 notches".to_string() };
+        }
+        state.pointer_axis(dx.i32(), dy.i32());
+        return json::Value::Object(json::Member[]);
+    }
+
+    if op_b == b"key" {
+        code := req_u64(obj, b"code", "code must be an evdev key code")?;
+        pressed := req_bool(obj, b"pressed", "pressed must be a boolean")?;
+        state.send_key(code.u32(), pressed);
+        return json::Value::Object(json::Member[]);
+    }
+
+    if op_b == b"type" {
+        text := req_str(obj, b"text", "text must be a string")?;
+        count := match state.type_text(&text) {
+            n: u64 => n,
+            e: display_compositor::CompErr => { return CtrlErr { msg: e.msg }; }
+        };
+        return json::Value::Object(json::Member[
+            mem("typed", json::Value::Int(count.i64()))
+        ]);
+    }
+
+    if op_b == b"screenshot" {
+        match state.gpu.check_reset() {
+            _: () => {},
+            e: display_gpu::GpuErr => { return CtrlErr { msg: e.msg }; }
+        }
+        path := req_str(obj, b"path", "path is required")?;
+        mut win_opt: u64? = None;
+        if obj_has(obj, b"window") {
+            wid := req_u64(obj, b"window", "window must be a window id from windows")?;
+            win_opt = Some(wid);
+        }
+        cursor := opt_bool(obj, b"cursor");
+        shot := match state.render_screenshot(win_opt, &path, cursor) {
+            s: display_compositor::ScreenshotResult => s,
+            e: display_compositor::CompErr => { return CtrlErr { msg: e.msg }; }
+        };
+        mut fields := json::Member[
+            mem("path", jstr(path.bytes())),
+            mem("width", json::Value::Int(shot.width.i64())),
+            mem("height", json::Value::Int(shot.height.i64()))
+        ];
+        if let Some(cr) = shot.cursor {
+            fields.push(mem("cursor", json::Value::Object(json::Member[
+                mem("drawn", jstr(cr.drawn.bytes())),
+                mem("at", json::Value::Object(json::Member[
+                    mem("x", json::Value::Int(cr.x.i64())),
+                    mem("y", json::Value::Int(cr.y.i64()))
+                ]))
+            ])));
+        }
+        return json::Value::Object(fields);
+    }
+
+    return CtrlErr { msg: f"unsupported op {op}" };
+}
+
+pub fn handle_request_line(state: &mut display_compositor::CompositorState, line: &[u8]) -> string {
+    doc := match json::parse(line) {
+        v: json::Value => v,
+        _: json::Error => {
+            resp := json::Value::Object(json::Member[
+                mem("ok", json::Value::Bool(false)),
+                mem("error", jstr(b"invalid JSON"))
+            ]);
+            return json::to_text(&resp);
+        }
+    };
+    obj := match &doc {
+        json::Value::Object(m) => m,
+        _ => {
+            resp := json::Value::Object(json::Member[
+                mem("ok", json::Value::Bool(false)),
+                mem("error", jstr(b"op is required"))
+            ]);
+            return json::to_text(&resp);
+        }
+    };
+    resp := match handle_request_obj(state, obj) {
+        res: json::Value => json::Value::Object(json::Member[
+            mem("ok", json::Value::Bool(true)),
+            mem("result", res)
+        ]),
+        e: CtrlErr => json::Value::Object(json::Member[
+            mem("ok", json::Value::Bool(false)),
+            mem("error", jstr(e.msg.bytes()))
+        ])
+    };
+    return json::to_text(&resp);
+}

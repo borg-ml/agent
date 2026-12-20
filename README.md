@@ -117,12 +117,11 @@ This is separate from the agent SDK's path-based `borg.show_image`.
 
 | Path | Description |
 | --- | --- |
-| `borg/` | Borg `v0.25` Grail binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`), TUI, daemon runtime, providers, tools, and test suites |
-| `native/` | C11 native substrate (`borg_crypto`, `borg_tls`, `borg_store`, `borg_client`, `borg_sys`, `borg_media`, `borg_push`, `borg_capture_wl`, `borg_cua_helpers`) |
+| `borg/` | Borg Grail binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`, `borg-display`), TUI, daemon runtime, headless Wayland compositor, providers, tools, and test suites |
+| `native/` | C11 native substrate (`borg_crypto`, `borg_tls`, `borg_store`, `borg_client`, `borg_sys`, `borg_media`, `borg_push`, `borg_capture_wl`, `borg_display_ffi`, `borg_cua_helpers`) |
 | `proto/` | Cap'n Proto v2 wire schema (`borg_proto_v2.capnp`) and zero-dependency codecs (C11, Grail, TypeScript, Swift 6, Kotlin) |
 | `packages/borg-client-ts/` | Shared `@borg/client` pure-TypeScript Hybrid PQC + IndexedDB client used by web and mobile |
 | `mobile/` | Expo / React Native mobile app and C++17 JSI TurboModule bindings |
-| `crates/borg-display/` | Linux headless Wayland compositor sidecar (`borg-display`) for `computer_use` private displays |
 | `python/` | Persistent Python Code Mode runtime worker |
 | `tools/` | Cap'n Proto codegen (`gen_capnp.py`), mock providers, and companion utilities |
 | `tests/` | Multi-binary E2E and bad-network chaos test suites |
@@ -182,7 +181,7 @@ Grail upgrade needs code changes, bump the pin in the same commit (Grail `docs/t
 `tools/grail-pin-check.sh` passes with the new pin.
 
 ```bash
-# Build all 4 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`)
+# Build all 5 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`, `borg-display`)
 just bins
 
 # Install Borg + `borg-display` into ~/.local/bin (borgd upgrades when idle)

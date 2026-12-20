@@ -1,0 +1,2668 @@
+module display_compositor;
+
+// Headless Wayland compositor state, protocol handlers, window/popup/subsurface
+// management, seat input & constraints, clipboard selection, DMA-BUF feedback/import,
+// and offscreen GLES2 screenshot capture.
+
+use ffi_display;
+use ffi_media;
+use ffi_sys;
+use display_gpu;
+use display_keymap;
+use fs;
+use json;
+
+// XDG toplevel state enum values (xdg-shell.xml)
+const XDG_STATE_MAXIMIZED: u32 = 1;
+const XDG_STATE_FULLSCREEN: u32 = 2;
+const XDG_STATE_ACTIVATED: u32 = 4;
+
+// wl_seat capability bits
+const WL_SEAT_CAP_POINTER: u32 = 1;
+const WL_SEAT_CAP_KEYBOARD: u32 = 2;
+
+// wl_pointer axis / source constants
+const WL_POINTER_AXIS_VERTICAL: u32 = 0;
+const WL_POINTER_AXIS_HORIZONTAL: u32 = 1;
+const WL_POINTER_AXIS_SOURCE_WHEEL: u32 = 0;
+
+// zwp_linux_buffer_params_v1 flags
+const ZWP_DMABUF_Y_INVERT: u32 = 1;
+
+const MFD_CLOEXEC: u32 = 1;
+
+pub struct CompErr {
+    pub msg: string
+}
+
+pub struct Rect {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub w: i32 = 0,
+    pub h: i32 = 0
+}
+
+pub struct RegionState {
+    pub res: u64,
+    pub rects: Rect[]
+}
+
+pub struct DmabufBuffer {
+    pub res: u64,
+    pub tex: u64,
+    pub width: i32,
+    pub height: i32,
+    pub y_invert: bool,
+    pub opaque: bool
+}
+
+$copy pub struct DmabufPlane {
+    pub valid: bool = false,
+    pub fd: i32 = -1,
+    pub offset: u32 = 0,
+    pub stride: u32 = 0,
+    pub modifier: u64 = 0
+}
+
+pub struct DmabufParams {
+    pub res: u64,
+    pub planes: [4]DmabufPlane
+}
+
+pub struct ViewportState {
+    pub res: u64,
+    pub surface_res: u64,
+    pub has_src: bool = false,
+    pub src_x: f64 = 0.0,
+    pub src_y: f64 = 0.0,
+    pub src_w: f64 = 0.0,
+    pub src_h: f64 = 0.0,
+    pub has_dst: bool = false,
+    pub dst_w: i32 = 0,
+    pub dst_h: i32 = 0
+}
+
+pub struct SubsurfaceState {
+    pub res: u64,
+    pub surface_res: u64,
+    pub parent_res: u64,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub pending_x: i32 = 0,
+    pub pending_y: i32 = 0,
+    pub sync: bool = true
+}
+
+pub struct SurfaceState {
+    pub res: u64,
+    pub client: u64,
+    // Committed texture & dimensions
+    pub tex: u64 = 0,
+    pub tex_owned_shm: bool = false,
+    pub attached_dmabuf_res: u64 = 0,
+    pub buf_w: i32 = 0,
+    pub buf_h: i32 = 0,
+    pub y_invert: bool = false,
+    pub opaque: bool = false,
+    pub scale: i32 = 1,
+    pub pending_scale: i32 = 1,
+    // Frame callbacks queued on this surface
+    pub pending_callbacks: u64[],
+    pub committed_callbacks: u64[],
+    // Viewport overrides (applied on commit)
+    pub vp_has_src: bool = false,
+    pub vp_src_x: f64 = 0.0,
+    pub vp_src_y: f64 = 0.0,
+    pub vp_src_w: f64 = 0.0,
+    pub vp_src_h: f64 = 0.0,
+    pub vp_has_dst: bool = false,
+    pub vp_dst_w: i32 = 0,
+    pub vp_dst_h: i32 = 0,
+    pub entered_output: bool = false
+}
+
+pub struct PositionerState {
+    pub res: u64,
+    pub width: i32 = 0,
+    pub height: i32 = 0,
+    pub anchor_x: i32 = 0,
+    pub anchor_y: i32 = 0,
+    pub anchor_w: i32 = 0,
+    pub anchor_h: i32 = 0,
+    pub anchor: u32 = 0,
+    pub gravity: u32 = 0,
+    pub constraint_adj: u32 = 0,
+    pub offset_x: i32 = 0,
+    pub offset_y: i32 = 0
+}
+
+pub struct XdgSurfaceState {
+    pub res: u64,
+    pub surface_res: u64,
+    pub client: u64,
+    pub has_geom: bool = false,
+    pub geom_x: i32 = 0,
+    pub geom_y: i32 = 0,
+    pub geom_w: i32 = 0,
+    pub geom_h: i32 = 0,
+    pub pending_has_geom: bool = false,
+    pub pending_geom_x: i32 = 0,
+    pub pending_geom_y: i32 = 0,
+    pub pending_geom_w: i32 = 0,
+    pub pending_geom_h: i32 = 0
+}
+
+pub struct WindowState {
+    pub id: u64,
+    pub toplevel_res: u64,
+    pub xdg_surface_res: u64,
+    pub surface_res: u64,
+    pub client: u64,
+    pub pid: i32,
+    pub parent_toplevel_res: u64 = 0,
+    pub title: string,
+    pub app_id: string,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub maximized: bool = false,
+    pub fullscreen: bool = false,
+    pub activated: bool = false,
+    pub initial_configure_sent: bool = false,
+    pub placed: bool = false
+}
+
+pub struct PopupState {
+    pub popup_res: u64,
+    pub xdg_surface_res: u64,
+    pub surface_res: u64,
+    pub parent_xdg_surface_res: u64,
+    pub client: u64,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    pub initial_configure_sent: bool = false
+}
+
+pub struct ClientRes {
+    pub res: u64,
+    pub client: u64,
+    pub aux: u64 = 0
+}
+
+pub struct ConstraintState {
+    pub res: u64,
+    pub surface_res: u64,
+    pub pointer_res: u64,
+    pub region_res: u64,
+    pub is_locked: bool,
+    pub active: bool = false,
+    pub lifetime: u32 = 0
+}
+
+pub struct DataSourceState {
+    pub res: u64,
+    pub client: u64,
+    pub mimes: string[]
+}
+
+pub struct DataOfferState {
+    pub res: u64,
+    pub source_res: u64
+}
+
+$copy pub enum CursorKind {
+    Named,
+    Hidden,
+    Surface(u64)
+}
+
+$copy pub enum ActiveConstraint {
+    None,
+    Locked,
+    Confined
+}
+
+pub struct SurfaceHit {
+    pub surface_res: u64,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub window_id: u64
+}
+
+pub struct CursorReport {
+    pub drawn: string,
+    pub x: i32,
+    pub y: i32
+}
+
+pub struct ScreenshotResult {
+    pub width: i32,
+    pub height: i32,
+    pub cursor: CursorReport?
+}
+
+pub struct CompositorState {
+    pub wl: u64,
+    pub gpu: display_gpu::GpuContext,
+    pub xkb: display_keymap::XkbManager,
+    pub width: i32,
+    pub height: i32,
+    pub start_ns: u64,
+    pub stop_requested: bool = false,
+
+    pub next_window_id: u64 = 1,
+    pub pointer_x: f64 = 0.0,
+    pub pointer_y: f64 = 0.0,
+    pub pointer_focus_surface: u64 = 0,
+    pub keyboard_focus_surface: u64 = 0,
+    pub pressed_keys: u32[],
+    pub cursor_kind: CursorKind = CursorKind::Named,
+    pub cursor_hotspot_x: i32 = 0,
+    pub cursor_hotspot_y: i32 = 0,
+
+    pub surfaces: SurfaceState[],
+    pub regions: RegionState[],
+    pub subsurfaces: SubsurfaceState[],
+    pub viewports: ViewportState[],
+    pub positioners: PositionerState[],
+    pub xdg_surfaces: XdgSurfaceState[],
+    // Stacking order: index 0 is bottom, last element is topmost!
+    pub windows: WindowState[],
+    pub popups: PopupState[],
+
+    pub outputs: ClientRes[],
+    pub pointers: ClientRes[],
+    pub keyboards: ClientRes[],
+    pub rel_pointers: ClientRes[],
+    pub constraints: ConstraintState[],
+    pub text_inputs: ClientRes[],
+    pub data_devices: ClientRes[],
+    pub data_sources: DataSourceState[],
+    pub data_offers: DataOfferState[],
+    pub selection_source_res: u64 = 0,
+
+    pub dmabuf_params: DmabufParams[],
+    pub dmabuf_buffers: DmabufBuffer[],
+    pub dead_textures: u64[],
+    pub dmabuf_table_fd: i32 = -1,
+    pub dmabuf_table_size: u32 = 0,
+    pub dmabuf_indices: u8[],
+    pub dmabuf_index_count: u32 = 0
+}
+
+fn push_u16_le(buf: &mut u8[], v: u16) {
+    buf.push((v & 0xff).u8());
+    buf.push(((v >> 8) & 0xff).u8());
+}
+
+fn push_u32_le(buf: &mut u8[], v: u32) {
+    buf.push((v & 0xff).u8());
+    buf.push(((v >> 8) & 0xff).u8());
+    buf.push(((v >> 16) & 0xff).u8());
+    buf.push(((v >> 24) & 0xff).u8());
+}
+
+fn push_u64_le(buf: &mut u8[], v: u64) {
+    push_u32_le(buf, (v & 0xffffffff).u32());
+    push_u32_le(buf, ((v >> 32) & 0xffffffff).u32());
+}
+
+fn is_opaque_fourcc(fourcc: u32) -> bool {
+    // DRM_FORMAT_XRGB8888 = 'XR24' (0x34325258), XBGR8888 = 'XB24' (0x34324258),
+    // RGBX8888 = 'RX24' (0x34325852), BGRX8888 = 'BX24' (0x34325842), RGB565 = 'RG16' (0x36314752)
+    return fourcc == 0x34325258 || fourcc == 0x34324258 ||
+           fourcc == 0x34325852 || fourcc == 0x34325842 ||
+           fourcc == 0x36314752;
+}
+
+struct DmabufTable {
+    fd: i32,
+    size: u32,
+    indices: u8[],
+    count: u32
+}
+
+fn build_dmabuf_format_table(gpu_handle: u64, count: u32) -> DmabufTable {
+    if count == 0 {
+        return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+    }
+    mut table := u8[];
+    mut indices := u8[];
+    mut idx: u32 = 0;
+    mut written_entries: u32 = 0;
+    while idx < count && written_entries < 65535 {
+        mut fourcc := ffi_display::U32Out {};
+        mut modifier := ffi_display::U64Out {};
+        if unsafe { ffi_display::bd_gpu_dmabuf_format_get(gpu_handle, idx, &mut fourcc, &mut modifier) } == 0 {
+            // Each entry in the format table is 16 bytes: u32 format, u32 pad, u64 modifier.
+            push_u32_le(&mut table, fourcc.value);
+            push_u32_le(&mut table, 0);
+            push_u64_le(&mut table, modifier.value);
+            push_u16_le(&mut indices, written_entries.u16());
+            written_entries += 1;
+        }
+        idx += 1;
+    }
+    if written_entries == 0 {
+        return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+    }
+    name := ffi_display::cstring(b"borg-dmabuf-fmts");
+    fd := unsafe { ffi_display::c_memfd_create(name.cstr(), MFD_CLOEXEC) };
+    if fd < 0 {
+        return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+    }
+    if unsafe { ffi_display::c_ftruncate(fd, table.len().i64()) } != 0 {
+        unsafe { ffi_display::c_close(fd); }
+        return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+    }
+    mut off: u64 = 0;
+    while off < table.len() {
+        s := table[off..table.len()];
+        n := unsafe { ffi_display::c_write(fd, s) };
+        if n <= 0 {
+            unsafe { ffi_display::c_close(fd); }
+            return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+        }
+        off += n.u64();
+    }
+    unsafe { ffi_display::c_lseek(fd, 0, 0); }
+    return DmabufTable { fd, size: table.len().u32(), indices, count: written_entries };
+}
+
+fn round_i32(v: f64) -> i32 {
+    if v >= 0.0 {
+        return (v + 0.5).i32();
+    }
+    return (v - 0.5).i32();
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+impl CompositorState {
+    pub fn create(
+        socket_name: &string,
+        width: i32,
+        height: i32,
+        requested_render_node: &(string?)
+    ) -> CompErr!CompositorState {
+        mut gpu := match display_gpu::GpuContext::create(requested_render_node) {
+            g: display_gpu::GpuContext => g,
+            e: display_gpu::GpuErr => { return CompErr { msg: e.msg }; }
+        };
+        mut xkb := match display_keymap::XkbManager::new_default() {
+            x: display_keymap::XkbManager => x,
+            e: display_keymap::KeymapErr => {
+                gpu.destroy();
+                return CompErr { msg: e.msg };
+            }
+        };
+
+        mut err_buf := ffi_display::zero_bytes(256);
+        enable_dma: i32 = if gpu.info.dmabuf { 1 } else { 0 };
+        wl := unsafe { ffi_display::bd_wl_create(enable_dma, err_buf.cptr_mut(), 256) };
+        if wl == 0 {
+            xkb.destroy();
+            gpu.destroy();
+            return CompErr { msg: ffi_display::cbuf_to_string(&err_buf) };
+        }
+
+        sock_c := ffi_display::cstring(socket_name.bytes());
+        if unsafe { ffi_display::bd_wl_add_socket(wl, sock_c.cstr(), err_buf.cptr_mut(), 256) } != 0 {
+            unsafe { ffi_display::bd_wl_destroy(wl); }
+            xkb.destroy();
+            gpu.destroy();
+            return CompErr { msg: ffi_display::cbuf_to_string(&err_buf) };
+        }
+
+        mut tbl_fd: i32 = -1;
+        mut tbl_sz: u32 = 0;
+        mut tbl_idx := u8[];
+        mut tbl_cnt: u32 = 0;
+        if gpu.info.dmabuf {
+            tbl := build_dmabuf_format_table(gpu.handle, gpu.dmabuf_format_count);
+            tbl_fd = tbl.fd;
+            tbl_sz = tbl.size;
+            tbl_idx = tbl.indices;
+            tbl_cnt = tbl.count;
+            if tbl_fd < 0 {
+                gpu.info.dmabuf = false;
+            }
+        }
+
+        return CompositorState {
+            wl,
+            gpu,
+            xkb,
+            width,
+            height,
+            start_ns: unsafe { ffi_sys::borg_mono_ns() },
+            pressed_keys: u32[],
+            surfaces: SurfaceState[],
+            regions: RegionState[],
+            subsurfaces: SubsurfaceState[],
+            viewports: ViewportState[],
+            positioners: PositionerState[],
+            xdg_surfaces: XdgSurfaceState[],
+            windows: WindowState[],
+            popups: PopupState[],
+            outputs: ClientRes[],
+            pointers: ClientRes[],
+            keyboards: ClientRes[],
+            rel_pointers: ClientRes[],
+            constraints: ConstraintState[],
+            text_inputs: ClientRes[],
+            data_devices: ClientRes[],
+            data_sources: DataSourceState[],
+            data_offers: DataOfferState[],
+            dmabuf_params: DmabufParams[],
+            dmabuf_buffers: DmabufBuffer[],
+            dead_textures: u64[],
+            dmabuf_table_fd: tbl_fd,
+            dmabuf_table_size: tbl_sz,
+            dmabuf_indices: tbl_idx,
+            dmabuf_index_count: tbl_cnt
+        };
+    }
+
+    pub fn destroy(&mut self) {
+        if self.dmabuf_table_fd >= 0 {
+            unsafe { ffi_display::c_close(self.dmabuf_table_fd); }
+            self.dmabuf_table_fd = -1;
+        }
+        // Close any lingering dmabuf param fds.
+        for p in &mut self.dmabuf_params {
+            mut k: u64 = 0;
+            while k < 4 {
+                if p.planes[k].fd >= 0 {
+                    unsafe { ffi_display::c_close(p.planes[k].fd); }
+                    p.planes[k].fd = -1;
+                }
+                k += 1;
+            }
+        }
+        if self.wl != 0 {
+            unsafe { ffi_display::bd_wl_destroy(self.wl); }
+            self.wl = 0;
+        }
+        self.xkb.destroy();
+        self.gpu.destroy();
+    }
+
+    pub fn now_ms(&self) -> u32 {
+        elapsed_ns := unsafe { ffi_sys::borg_mono_ns() } - self.start_ns;
+        return (elapsed_ns / 1000000).u32();
+    }
+
+    pub fn now_us(&self) -> u64 {
+        elapsed_ns := unsafe { ffi_sys::borg_mono_ns() } - self.start_ns;
+        return elapsed_ns / 1000;
+    }
+
+    pub fn flush(&self) {
+        unsafe { ffi_display::bd_wl_flush_clients(self.wl); }
+    }
+
+    // ---- Surface / Window helpers ----
+
+    fn find_surface_idx(&self, res: u64) -> i64 {
+        mut i: u64 = 0;
+        while i < self.surfaces.len() {
+            if self.surfaces[i].res == res { return i.i64(); }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn find_xdg_surface_idx(&self, res: u64) -> i64 {
+        mut i: u64 = 0;
+        while i < self.xdg_surfaces.len() {
+            if self.xdg_surfaces[i].res == res { return i.i64(); }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn find_window_by_id_idx(&self, id: u64) -> i64 {
+        mut i: u64 = 0;
+        while i < self.windows.len() {
+            if self.windows[i].id == id { return i.i64(); }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn find_window_by_toplevel_idx(&self, res: u64) -> i64 {
+        mut i: u64 = 0;
+        while i < self.windows.len() {
+            if self.windows[i].toplevel_res == res { return i.i64(); }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn find_window_by_surface_idx(&self, surf_res: u64) -> i64 {
+        mut i: u64 = 0;
+        while i < self.windows.len() {
+            if self.windows[i].surface_res == surf_res { return i.i64(); }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn find_popup_by_res_idx(&self, res: u64) -> i64 {
+        mut i: u64 = 0;
+        while i < self.popups.len() {
+            if self.popups[i].popup_res == res { return i.i64(); }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn find_popup_by_surface_idx(&self, surf_res: u64) -> i64 {
+        mut i: u64 = 0;
+        while i < self.popups.len() {
+            if self.popups[i].surface_res == surf_res { return i.i64(); }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn surface_logical_size(&self, surf_res: u64) -> (i32, i32) {
+        idx := self.find_surface_idx(surf_res);
+        if idx < 0 { return (0, 0); }
+        s := &self.surfaces[idx.u64()];
+        if s.vp_has_dst && s.vp_dst_w > 0 && s.vp_dst_h > 0 {
+            return (s.vp_dst_w, s.vp_dst_h);
+        }
+        if s.buf_w <= 0 || s.buf_h <= 0 {
+            return (0, 0);
+        }
+        sc := if s.scale > 0 { s.scale } else { 1 };
+        return (s.buf_w / sc, s.buf_h / sc);
+    }
+
+    pub fn window_geometry(&self, win_idx: u64) -> Rect {
+        w := &self.windows[win_idx];
+        xs_idx := self.find_xdg_surface_idx(w.xdg_surface_res);
+        if xs_idx >= 0 {
+            xs := &self.xdg_surfaces[xs_idx.u64()];
+            if xs.has_geom && xs.geom_w > 0 && xs.geom_h > 0 {
+                return Rect { x: xs.geom_x, y: xs.geom_y, w: xs.geom_w, h: xs.geom_h };
+            }
+        }
+        (sw, sh) := self.surface_logical_size(w.surface_res);
+        return Rect { x: 0, y: 0, w: sw, h: sh };
+    }
+
+    pub fn focused_window_id(&self) -> u64 {
+        if self.keyboard_focus_surface == 0 {
+            return 0;
+        }
+        idx := self.find_window_by_surface_idx(self.keyboard_focus_surface);
+        if idx < 0 { return 0; }
+        return self.windows[idx.u64()].id;
+    }
+
+    fn send_toplevel_configure(&self, win_idx: u64) {
+        w := &self.windows[win_idx];
+        mut states := u8[];
+        mut n_states: u32 = 0;
+        if w.maximized {
+            push_u32_le(&mut states, XDG_STATE_MAXIMIZED);
+            n_states += 1;
+        }
+        if w.fullscreen {
+            push_u32_le(&mut states, XDG_STATE_FULLSCREEN);
+            n_states += 1;
+        }
+        if w.activated {
+            push_u32_le(&mut states, XDG_STATE_ACTIVATED);
+            n_states += 1;
+        }
+        cw: i32 = if w.maximized || w.fullscreen { self.width } else { 0 };
+        ch: i32 = if w.maximized || w.fullscreen { self.height } else { 0 };
+        serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+        unsafe {
+            if n_states > 0 {
+                ffi_display::bd_wl_send_xdg_toplevel_configure(self.wl, w.toplevel_res, cw, ch, states.cptr(), n_states);
+            } else {
+                ffi_display::bd_wl_send_xdg_toplevel_configure(self.wl, w.toplevel_res, cw, ch, CPtr::null(), 0);
+            }
+            ffi_display::bd_wl_send_xdg_surface_configure(self.wl, w.xdg_surface_res, serial);
+        }
+    }
+
+    fn place_window(&mut self, win_idx: u64) {
+        if self.windows[win_idx].placed {
+            return;
+        }
+        geom := self.window_geometry(win_idx);
+        if geom.w <= 0 || geom.h <= 0 {
+            return;
+        }
+        self.windows[win_idx].placed = true;
+        if geom.w == self.width && geom.h == self.height {
+            return;
+        }
+        mut x := (self.width - geom.w) / 2;
+        mut y := (self.height - geom.h) / 2;
+        if x < 0 { x = 0; }
+        if y < 0 { y = 0; }
+        self.windows[win_idx].x = x;
+        self.windows[win_idx].y = y;
+    }
+
+    fn send_selection_to_client(&mut self, client_id: u64) {
+        if client_id == 0 { return; }
+        // Find client's data devices
+        mut devs := u64[];
+        for d in &self.data_devices {
+            if d.client == client_id {
+                devs.push(d.res);
+            }
+        }
+        if devs.len() == 0 { return; }
+
+        if self.selection_source_res == 0 {
+            for dev_res in devs {
+                unsafe { ffi_display::bd_wl_send_data_device_selection(self.wl, dev_res, 0); }
+            }
+            return;
+        }
+        mut src_idx: i64 = -1;
+        mut i: u64 = 0;
+        while i < self.data_sources.len() {
+            if self.data_sources[i].res == self.selection_source_res {
+                src_idx = i.i64();
+                break;
+            }
+            i += 1;
+        }
+        if src_idx < 0 {
+            for dev_res in devs {
+                unsafe { ffi_display::bd_wl_send_data_device_selection(self.wl, dev_res, 0); }
+            }
+            return;
+        }
+
+        mut mimes_copy := string[];
+        for m in &self.data_sources[src_idx.u64()].mimes {
+            mimes_copy.push(m.bytes().text());
+        }
+        src_res := self.selection_source_res;
+        for dev_res in devs {
+            offer_res := unsafe { ffi_display::bd_wl_create_data_offer(self.wl, dev_res) };
+            if offer_res == 0 { continue; }
+            self.data_offers.push(DataOfferState { res: offer_res, source_res: src_res });
+            unsafe { ffi_display::bd_wl_send_data_device_data_offer(self.wl, dev_res, offer_res); }
+            for m in &mimes_copy {
+                mc := ffi_display::cstring(m.bytes());
+                unsafe { ffi_display::bd_wl_send_data_offer_offer(self.wl, offer_res, mc.cstr()); }
+            }
+            unsafe { ffi_display::bd_wl_send_data_device_selection(self.wl, dev_res, offer_res); }
+        }
+    }
+
+    fn set_keyboard_focus(&mut self, surf_res: u64, serial: u32) {
+        if self.keyboard_focus_surface == surf_res {
+            return;
+        }
+        old_surf := self.keyboard_focus_surface;
+        mut old_client: u64 = 0;
+        if old_surf != 0 {
+            sidx := self.find_surface_idx(old_surf);
+            if sidx >= 0 {
+                old_client = self.surfaces[sidx.u64()].client;
+            }
+            for k in &self.keyboards {
+                if k.client == old_client {
+                    unsafe { ffi_display::bd_wl_send_keyboard_leave(self.wl, k.res, serial, old_surf); }
+                }
+            }
+            for ti in &self.text_inputs {
+                if ti.client == old_client {
+                    unsafe {
+                        ffi_display::bd_wl_send_text_input_leave(self.wl, ti.res, old_surf);
+                        ffi_display::bd_wl_send_text_input_done(self.wl, ti.res, serial);
+                    }
+                }
+            }
+        }
+
+        self.keyboard_focus_surface = surf_res;
+        if surf_res == 0 {
+            return;
+        }
+
+        mut new_client: u64 = 0;
+        nsidx := self.find_surface_idx(surf_res);
+        if nsidx >= 0 {
+            new_client = self.surfaces[nsidx.u64()].client;
+        }
+        mut keys_bytes := u8[];
+        for k in &self.pressed_keys {
+            push_u32_le(&mut keys_bytes, k.*);
+        }
+        mods := self.xkb.mods();
+        n_pressed := self.pressed_keys.len().u32();
+        for k in &self.keyboards {
+            if k.client == new_client {
+                unsafe {
+                    if n_pressed > 0 {
+                        ffi_display::bd_wl_send_keyboard_enter(
+                            self.wl, k.res, serial, surf_res, keys_bytes.cptr(), n_pressed
+                        );
+                    } else {
+                        ffi_display::bd_wl_send_keyboard_enter(
+                            self.wl, k.res, serial, surf_res, CPtr::null(), 0
+                        );
+                    }
+                    ffi_display::bd_wl_send_keyboard_modifiers(
+                        self.wl, k.res, serial, mods.depressed, mods.latched, mods.locked, mods.group
+                    );
+                }
+            }
+        }
+        for ti in &self.text_inputs {
+            if ti.client == new_client {
+                unsafe {
+                    ffi_display::bd_wl_send_text_input_enter(self.wl, ti.res, surf_res);
+                    ffi_display::bd_wl_send_text_input_done(self.wl, ti.res, serial);
+                }
+            }
+        }
+        self.send_selection_to_client(new_client);
+    }
+
+    pub fn focus_window_by_id(&mut self, id: u64) -> bool {
+        idx := self.find_window_by_id_idx(id);
+        if idx < 0 { return false; }
+        // Raise window to top (end of self.windows)
+        u := idx.u64();
+        if u + 1 < self.windows.len() {
+            mut next_w := WindowState[];
+            mut j: u64 = 0;
+            while j < self.windows.len() {
+                if j != u {
+                    next_w.push(clone_window(&self.windows[j]));
+                }
+                j += 1;
+            }
+            next_w.push(clone_window(&self.windows[u]));
+            self.windows = next_w;
+        }
+        top := self.windows.len() - 1;
+        mut k: u64 = 0;
+        while k < self.windows.len() {
+            want := (k == top);
+            if self.windows[k].activated != want {
+                self.windows[k].activated = want;
+                if self.windows[k].initial_configure_sent {
+                    self.send_toplevel_configure(k);
+                }
+            }
+            k += 1;
+        }
+        surf_res := self.windows[top].surface_res;
+        serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+        self.set_keyboard_focus(surf_res, serial);
+        return true;
+    }
+
+    pub fn close_window_by_id(&self, id: u64) -> bool {
+        idx := self.find_window_by_id_idx(id);
+        if idx < 0 { return false; }
+        unsafe { ffi_display::bd_wl_send_xdg_toplevel_close(self.wl, self.windows[idx.u64()].toplevel_res); }
+        return true;
+    }
+
+    // ---- Surface hit-testing (topmost window + popups + subsurfaces) ----
+
+    fn hit_test_subsurfaces(&self, parent_surf: u64, px: f64, py: f64, ox: f64, oy: f64, win_id: u64) -> SurfaceHit? {
+        // Walk subsurfaces in reverse order (topmost first).
+        mut i := self.subsurfaces.len();
+        while i > 0 {
+            i -= 1;
+            sub := &self.subsurfaces[i];
+            if sub.parent_res != parent_surf { continue; }
+            sx := ox + sub.x.f64();
+            sy := oy + sub.y.f64();
+            if let Some(child_hit) = self.hit_test_subsurfaces(sub.surface_res, px, py, sx, sy, win_id) {
+                return Some(child_hit);
+            }
+            (sw, sh) := self.surface_logical_size(sub.surface_res);
+            if sw > 0 && sh > 0 && px >= sx && px < sx + sw.f64() && py >= sy && py < sy + sh.f64() {
+                return Some(SurfaceHit { surface_res: sub.surface_res, origin_x: sx, origin_y: sy, window_id: win_id });
+            }
+        }
+        return None;
+    }
+
+    fn popup_origin(&self, pop_idx: u64) -> (i32, i32, u64) {
+        p := &self.popups[pop_idx];
+        mut x := p.x;
+        mut y := p.y;
+        mut cur_parent_xs := p.parent_xdg_surface_res;
+        mut guard: u32 = 0;
+        while cur_parent_xs != 0 && guard < 16 {
+            guard += 1;
+            // Check if parent is a window
+            mut wi: u64 = 0;
+            while wi < self.windows.len() {
+                if self.windows[wi].xdg_surface_res == cur_parent_xs {
+                    return (x + self.windows[wi].x, y + self.windows[wi].y, self.windows[wi].id);
+                }
+                wi += 1;
+            }
+            // Check if parent is another popup
+            mut found_pop := false;
+            mut pi: u64 = 0;
+            while pi < self.popups.len() {
+                if self.popups[pi].xdg_surface_res == cur_parent_xs {
+                    x += self.popups[pi].x;
+                    y += self.popups[pi].y;
+                    cur_parent_xs = self.popups[pi].parent_xdg_surface_res;
+                    found_pop = true;
+                    break;
+                }
+                pi += 1;
+            }
+            if !found_pop { break; }
+        }
+        return (x, y, 0);
+    }
+
+    pub fn surface_under(&self, px: f64, py: f64) -> SurfaceHit? {
+        // Popups sit above windows.
+        mut pi := self.popups.len();
+        while pi > 0 {
+            pi -= 1;
+            (ox, oy, wid) := self.popup_origin(pi);
+            (sw, sh) := self.surface_logical_size(self.popups[pi].surface_res);
+            if sw > 0 && sh > 0 && px >= ox.f64() && px < (ox + sw).f64() && py >= oy.f64() && py < (oy + sh).f64() {
+                return Some(SurfaceHit {
+                    surface_res: self.popups[pi].surface_res,
+                    origin_x: ox.f64(),
+                    origin_y: oy.f64(),
+                    window_id: wid
+                });
+            }
+        }
+        // Windows top-to-bottom.
+        mut wi := self.windows.len();
+        while wi > 0 {
+            wi -= 1;
+            w := &self.windows[wi];
+            geom := self.window_geometry(wi);
+            // Surface top-left in compositor space is (w.x - geom.x, w.y - geom.y).
+            sx := (w.x - geom.x).f64();
+            sy := (w.y - geom.y).f64();
+            if let Some(sub_hit) = self.hit_test_subsurfaces(w.surface_res, px, py, sx, sy, w.id) {
+                return Some(sub_hit);
+            }
+            if geom.w > 0 && geom.h > 0 &&
+               px >= w.x.f64() && px < (w.x + geom.w).f64() &&
+               py >= w.y.f64() && py < (w.y + geom.h).f64() {
+                return Some(SurfaceHit {
+                    surface_res: w.surface_res,
+                    origin_x: sx,
+                    origin_y: sy,
+                    window_id: w.id
+                });
+            }
+        }
+        return None;
+    }
+
+    // ---- Pointer constraints ----
+
+    fn region_contains(&self, region_res: u64, lx: i32, ly: i32) -> bool {
+        if region_res == 0 { return true; }
+        for r in &self.regions {
+            if r.res == region_res {
+                if r.rects.len() == 0 { return false; }
+                for rect in &r.rects {
+                    if lx >= rect.x && lx < rect.x + rect.w && ly >= rect.y && ly < rect.y + rect.h {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn active_constraint(&self) -> ActiveConstraint {
+        hit := match self.surface_under(self.pointer_x, self.pointer_y) {
+            Some(h) => h,
+            None => { return ActiveConstraint::None; }
+        };
+        for c in &self.constraints {
+            if c.surface_res == hit.surface_res && c.active {
+                if c.is_locked { return ActiveConstraint::Locked; }
+                return ActiveConstraint::Confined;
+            }
+        }
+        return ActiveConstraint::None;
+    }
+
+    pub fn maybe_activate_constraint(&mut self) {
+        hit := match self.surface_under(self.pointer_x, self.pointer_y) {
+            Some(h) => h,
+            None => { return; }
+        };
+        lx := round_i32(self.pointer_x - hit.origin_x);
+        ly := round_i32(self.pointer_y - hit.origin_y);
+        mut i: u64 = 0;
+        while i < self.constraints.len() {
+            if self.constraints[i].surface_res == hit.surface_res && !self.constraints[i].active {
+                if self.region_contains(self.constraints[i].region_res, lx, ly) {
+                    self.constraints[i].active = true;
+                    if self.constraints[i].is_locked {
+                        unsafe { ffi_display::bd_wl_send_locked_pointer_locked(self.wl, self.constraints[i].res); }
+                    } else {
+                        unsafe { ffi_display::bd_wl_send_confined_pointer_confined(self.wl, self.constraints[i].res); }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn may_move_to(&self, tx: f64, ty: f64) -> bool {
+        match self.active_constraint() {
+            ActiveConstraint::Locked => { return false; },
+            ActiveConstraint::Confined => {
+                cur := match self.surface_under(self.pointer_x, self.pointer_y) {
+                    Some(h) => h.surface_res,
+                    None => { return false; }
+                };
+                nxt := match self.surface_under(tx, ty) {
+                    Some(h) => h.surface_res,
+                    None => { return false; }
+                };
+                return cur == nxt;
+            },
+            ActiveConstraint::None => { return true; }
+        }
+    }
+
+    fn update_pointer_focus_and_motion(&mut self, tx: f64, ty: f64) {
+        hit := self.surface_under(tx, ty);
+        new_surf: u64 = match &hit {
+            Some(h) => h.surface_res,
+            None => 0
+        };
+        serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+        now := self.now_ms();
+
+        if self.pointer_focus_surface != new_surf {
+            if self.pointer_focus_surface != 0 {
+                old_surf := self.pointer_focus_surface;
+                sidx := self.find_surface_idx(old_surf);
+                if sidx >= 0 {
+                    old_client := self.surfaces[sidx.u64()].client;
+                    for p in &self.pointers {
+                        if p.client == old_client {
+                            unsafe {
+                                ffi_display::bd_wl_send_pointer_leave(self.wl, p.res, serial, old_surf);
+                                ffi_display::bd_wl_send_pointer_frame(self.wl, p.res);
+                            }
+                        }
+                    }
+                }
+                // Deactivate constraints on old surface
+                for c in &mut self.constraints {
+                    if c.surface_res == old_surf && c.active {
+                        c.active = false;
+                        if c.is_locked {
+                            unsafe { ffi_display::bd_wl_send_locked_pointer_unlocked(self.wl, c.res); }
+                        } else {
+                            unsafe { ffi_display::bd_wl_send_confined_pointer_unconfined(self.wl, c.res); }
+                        }
+                    }
+                }
+            }
+            self.pointer_focus_surface = new_surf;
+            if let Some(h) = hit {
+                nsidx := self.find_surface_idx(h.surface_res);
+                if nsidx >= 0 {
+                    new_client := self.surfaces[nsidx.u64()].client;
+                    sx := tx - h.origin_x;
+                    sy := ty - h.origin_y;
+                    for p in &self.pointers {
+                        if p.client == new_client {
+                            unsafe {
+                                ffi_display::bd_wl_send_pointer_enter(self.wl, p.res, serial, h.surface_res, sx, sy);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(h) = hit {
+            sidx := self.find_surface_idx(h.surface_res);
+            if sidx >= 0 {
+                cid := self.surfaces[sidx.u64()].client;
+                sx := tx - h.origin_x;
+                sy := ty - h.origin_y;
+                for p in &self.pointers {
+                    if p.client == cid {
+                        unsafe { ffi_display::bd_wl_send_pointer_motion(self.wl, p.res, now, sx, sy); }
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_pointer_frame_to_focus(&self) {
+        if self.pointer_focus_surface == 0 { return; }
+        sidx := self.find_surface_idx(self.pointer_focus_surface);
+        if sidx < 0 { return; }
+        cid := self.surfaces[sidx.u64()].client;
+        for p in &self.pointers {
+            if p.client == cid {
+                unsafe { ffi_display::bd_wl_send_pointer_frame(self.wl, p.res); }
+            }
+        }
+    }
+
+    // ---- Input injection from control socket ----
+
+    pub fn pointer_move_abs(&mut self, x: f64, y: f64) -> CompErr!() {
+        if x < 0.0 || x >= self.width.f64() || y < 0.0 || y >= self.height.f64() {
+            return CompErr {
+                msg: f"point ({x}, {y}) is outside the {self.width}x{self.height} private display"
+            };
+        }
+        if !self.may_move_to(x, y) {
+            return ();
+        }
+        self.pointer_x = x;
+        self.pointer_y = y;
+        self.update_pointer_focus_and_motion(x, y);
+        self.send_pointer_frame_to_focus();
+        self.maybe_activate_constraint();
+        return ();
+    }
+
+    pub fn pointer_move_rel(&mut self, dx: f64, dy: f64) {
+        tx := clamp_f64(self.pointer_x + dx, 0.0, (self.width - 1).f64());
+        ty := clamp_f64(self.pointer_y + dy, 0.0, (self.height - 1).f64());
+        moves := self.may_move_to(tx, ty);
+        if moves {
+            self.pointer_x = tx;
+            self.pointer_y = ty;
+            self.update_pointer_focus_and_motion(tx, ty);
+        }
+        // Always emit zwp_relative_pointer_v1 events with the exact delta!
+        if self.pointer_focus_surface != 0 {
+            sidx := self.find_surface_idx(self.pointer_focus_surface);
+            if sidx >= 0 {
+                cid := self.surfaces[sidx.u64()].client;
+                utime := self.now_us();
+                for rp in &self.rel_pointers {
+                    if rp.client == cid {
+                        unsafe {
+                            ffi_display::bd_wl_send_rel_pointer_motion(
+                                self.wl, rp.res, utime, dx, dy, dx, dy
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.send_pointer_frame_to_focus();
+        if moves {
+            self.maybe_activate_constraint();
+        }
+    }
+
+    pub fn pointer_button(&mut self, code: u32, pressed: bool) {
+        if pressed {
+            if let Some(hit) = self.surface_under(self.pointer_x, self.pointer_y) {
+                if hit.window_id != 0 {
+                    _ := self.focus_window_by_id(hit.window_id);
+                }
+            }
+        }
+        if self.pointer_focus_surface == 0 {
+            // Ensure pointer focus is synced if window appeared under current pointer.
+            self.update_pointer_focus_and_motion(self.pointer_x, self.pointer_y);
+        }
+        if self.pointer_focus_surface == 0 { return; }
+        sidx := self.find_surface_idx(self.pointer_focus_surface);
+        if sidx < 0 { return; }
+        cid := self.surfaces[sidx.u64()].client;
+        serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+        now := self.now_ms();
+        st: u32 = if pressed { 1 } else { 0 };
+        for p in &self.pointers {
+            if p.client == cid {
+                unsafe {
+                    ffi_display::bd_wl_send_pointer_button(self.wl, p.res, serial, now, code, st);
+                    ffi_display::bd_wl_send_pointer_frame(self.wl, p.res);
+                }
+            }
+        }
+    }
+
+    pub fn pointer_axis(&mut self, dx: i32, dy: i32) {
+        if self.pointer_focus_surface == 0 {
+            self.update_pointer_focus_and_motion(self.pointer_x, self.pointer_y);
+        }
+        if self.pointer_focus_surface == 0 { return; }
+        sidx := self.find_surface_idx(self.pointer_focus_surface);
+        if sidx < 0 { return; }
+        cid := self.surfaces[sidx.u64()].client;
+        now := self.now_ms();
+        for p in &self.pointers {
+            if p.client == cid {
+                if dy != 0 {
+                    unsafe {
+                        ffi_display::bd_wl_send_pointer_axis(
+                            self.wl, p.res, now, WL_POINTER_AXIS_VERTICAL,
+                            dy.f64() * 15.0, dy * 120, WL_POINTER_AXIS_SOURCE_WHEEL
+                        );
+                    }
+                }
+                if dx != 0 {
+                    unsafe {
+                        ffi_display::bd_wl_send_pointer_axis(
+                            self.wl, p.res, now, WL_POINTER_AXIS_HORIZONTAL,
+                            dx.f64() * 15.0, dx * 120, WL_POINTER_AXIS_SOURCE_WHEEL
+                        );
+                    }
+                }
+                unsafe { ffi_display::bd_wl_send_pointer_frame(self.wl, p.res); }
+            }
+        }
+    }
+
+    fn broadcast_keymap(&self) {
+        for k in &self.keyboards {
+            unsafe {
+                ffi_display::bd_wl_send_keyboard_keymap(
+                    self.wl, k.res, self.xkb.keymap_fd, self.xkb.keymap_size
+                );
+            }
+        }
+    }
+
+    pub fn send_key(&mut self, code: u32, pressed: bool) {
+        if pressed {
+            mut found := false;
+            for pk in &self.pressed_keys {
+                if pk.* == code { found = true; break; }
+            }
+            if !found { self.pressed_keys.push(code); }
+        } else {
+            mut next := u32[];
+            for pk in &self.pressed_keys {
+                if pk.* != code { next.push(pk.*); }
+            }
+            self.pressed_keys = next;
+        }
+        mods := self.xkb.update_key(code, pressed);
+        if self.keyboard_focus_surface == 0 { return; }
+        sidx := self.find_surface_idx(self.keyboard_focus_surface);
+        if sidx < 0 { return; }
+        cid := self.surfaces[sidx.u64()].client;
+        serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+        now := self.now_ms();
+        st: u32 = if pressed { 1 } else { 0 };
+        for k in &self.keyboards {
+            if k.client == cid {
+                unsafe {
+                    ffi_display::bd_wl_send_keyboard_key(self.wl, k.res, serial, now, code, st);
+                    ffi_display::bd_wl_send_keyboard_modifiers(
+                        self.wl, k.res, serial, mods.depressed, mods.latched, mods.locked, mods.group
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn type_text(&mut self, text: &string) -> CompErr!u64 {
+        cps := display_keymap::decode_utf8(text.bytes());
+        mut all_in_layout := true;
+        for cp in &cps {
+            match self.xkb.lookup_char(cp.*) {
+                Some(_) => {},
+                None => { all_in_layout = false; break; }
+            }
+        }
+        if all_in_layout {
+            for cp in &cps {
+                if let Some(stroke) = self.xkb.lookup_char(cp.*) {
+                    if stroke.shift {
+                        self.send_key(display_keymap::KEY_LEFTSHIFT, true);
+                    }
+                    self.send_key(stroke.code, true);
+                    self.send_key(stroke.code, false);
+                    if stroke.shift {
+                        self.send_key(display_keymap::KEY_LEFTSHIFT, false);
+                    }
+                }
+            }
+            return cps.len();
+        }
+
+        // Temporary XKB keymap path (same as wtype / control.rs)
+        mut start: u64 = 0;
+        while start < cps.len() {
+            mut keys := u32[];
+            mut end := start;
+            while end < cps.len() {
+                cp := cps[end];
+                mut exists := false;
+                for k in &keys {
+                    if k.* == cp { exists = true; break; }
+                }
+                if !exists && keys.len() >= display_keymap::TEMPORARY_KEYS {
+                    break;
+                }
+                if !exists { keys.push(cp); }
+                end += 1;
+            }
+            km_str := match display_keymap::build_temporary_keymap_str(&keys) {
+                s: string => s,
+                e: display_keymap::KeymapErr => { return CompErr { msg: e.msg }; }
+            };
+            match self.xkb.load_keymap_string(&km_str) {
+                _: () => {},
+                e: display_keymap::KeymapErr => { return CompErr { msg: e.msg }; }
+            }
+            self.broadcast_keymap();
+            mut i := start;
+            while i < end {
+                cp := cps[i];
+                mut pos: u32 = 0;
+                mut j: u64 = 0;
+                while j < keys.len() {
+                    if keys[j] == cp { pos = j.u32(); break; }
+                    j += 1;
+                }
+                code := 1 + pos;
+                self.send_key(code, true);
+                self.send_key(code, false);
+                i += 1;
+            }
+            start = end;
+        }
+        match self.xkb.restore_default() {
+            _: () => {},
+            e: display_keymap::KeymapErr => { return CompErr { msg: e.msg }; }
+        }
+        self.broadcast_keymap();
+        return cps.len();
+    }
+
+    // ---- Popup unconstrain ----
+
+    fn compute_popup_rect(&self, pos: &PositionerState, parent_x: i32, parent_y: i32) -> Rect {
+        mut ax := pos.anchor_x;
+        mut ay := pos.anchor_y;
+        // Anchor bits: 1=top, 2=bottom, 4=left, 8=right
+        if (pos.anchor & 4) != 0 {
+            ax = pos.anchor_x;
+        } else if (pos.anchor & 8) != 0 {
+            ax = pos.anchor_x + pos.anchor_w;
+        } else {
+            ax = pos.anchor_x + pos.anchor_w / 2;
+        }
+        if (pos.anchor & 1) != 0 {
+            ay = pos.anchor_y;
+        } else if (pos.anchor & 2) != 0 {
+            ay = pos.anchor_y + pos.anchor_h;
+        } else {
+            ay = pos.anchor_y + pos.anchor_h / 2;
+        }
+
+        // Gravity bits: 1=top, 2=bottom, 4=left, 8=right
+        mut rx := ax;
+        mut ry := ay;
+        if (pos.gravity & 4) != 0 {
+            rx = ax - pos.width;
+        } else if (pos.gravity & 8) != 0 {
+            rx = ax;
+        } else {
+            rx = ax - pos.width / 2;
+        }
+        if (pos.gravity & 1) != 0 {
+            ry = ay - pos.height;
+        } else if (pos.gravity & 2) != 0 {
+            ry = ay;
+        } else {
+            ry = ay - pos.height / 2;
+        }
+        rx += pos.offset_x;
+        ry += pos.offset_y;
+
+        // Clamp within output bounds relative to parent.
+        mut abs_x := parent_x + rx;
+        mut abs_y := parent_y + ry;
+        if abs_x + pos.width > self.width { abs_x = self.width - pos.width; }
+        if abs_y + pos.height > self.height { abs_y = self.height - pos.height; }
+        if abs_x < 0 { abs_x = 0; }
+        if abs_y < 0 { abs_y = 0; }
+        return Rect { x: abs_x - parent_x, y: abs_y - parent_y, w: pos.width, h: pos.height };
+    }
+
+    // ---- 16ms frame tick ----
+
+    pub fn frame_tick(&mut self) {
+        now := self.now_ms();
+        mut i: u64 = 0;
+        while i < self.surfaces.len() {
+            if self.surfaces[i].committed_callbacks.len() > 0 {
+                mut cbs := u64[];
+                for cb in &self.surfaces[i].committed_callbacks {
+                    cbs.push(cb.*);
+                }
+                self.surfaces[i].committed_callbacks = u64[];
+                for cb in cbs {
+                    unsafe { ffi_display::bd_wl_send_callback_done(self.wl, cb, now); }
+                }
+            }
+            i += 1;
+        }
+        // Drain dead DMA-BUF / SHM textures only when renderer is healthy.
+        if self.dead_textures.len() > 0 {
+            mut dead := u64[];
+            for t in &self.dead_textures {
+                dead.push(t.*);
+            }
+            self.dead_textures = u64[];
+            match self.gpu.check_reset() {
+                _: () => {
+                    for t in dead {
+                        unsafe { ffi_display::bd_gpu_destroy_texture(self.gpu.handle, t); }
+                    }
+                },
+                _: display_gpu::GpuErr => {}
+            }
+        }
+        self.flush();
+    }
+
+    // ---- Wayland event draining ----
+
+    pub fn dispatch_wayland(&mut self) {
+        unsafe { ffi_display::bd_wl_dispatch(self.wl, 0); }
+        mut ev := ffi_display::BdWlEvent {};
+        while unsafe { ffi_display::bd_wl_pop_event(self.wl, &mut ev) } != 0 {
+            self.handle_wl_event(&ev);
+            unsafe { ffi_display::bd_wl_event_release(&mut ev); }
+        }
+        self.flush();
+    }
+
+    fn ev_text(ev: &ffi_display::BdWlEvent) -> string {
+        if ev.ptr.is_null() || ev.ptr_len == 0 {
+            return "".to_string();
+        }
+        bytes := unsafe { ev.ptr.to_vec<u8>(ev.ptr_len) };
+        return bytes.text();
+    }
+
+    fn handle_wl_event(&mut self, ev: &ffi_display::BdWlEvent) {
+        k := ev.kind;
+        if k == ffi_display::BD_EV_SURFACE_CREATE {
+            self.surfaces.push(SurfaceState {
+                res: ev.res,
+                client: ev.client,
+                pending_callbacks: u64[],
+                committed_callbacks: u64[]
+            });
+            return;
+        }
+        if k == ffi_display::BD_EV_SURFACE_FRAME {
+            idx := self.find_surface_idx(ev.res);
+            if idx >= 0 {
+                self.surfaces[idx.u64()].pending_callbacks.push(ev.arg_res);
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_SURFACE_SET_BUFFER_SCALE {
+            idx := self.find_surface_idx(ev.res);
+            if idx >= 0 && ev.i0 > 0 {
+                self.surfaces[idx.u64()].pending_scale = ev.i0;
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_SURFACE_COMMIT {
+            self.handle_surface_commit(ev);
+            return;
+        }
+        if k == ffi_display::BD_EV_REGION_CREATE {
+            self.regions.push(RegionState { res: ev.res, rects: Rect[] });
+            return;
+        }
+        if k == ffi_display::BD_EV_REGION_ADD {
+            for r in &mut self.regions {
+                if r.res == ev.res {
+                    r.rects.push(Rect { x: ev.i0, y: ev.i1, w: ev.i2, h: ev.i3 });
+                    break;
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_REGION_SUBTRACT {
+            // Simple clear if subtract covers everything; exact region algebra rarely needed.
+            return;
+        }
+        if k == ffi_display::BD_EV_SUBSURFACE_CREATE {
+            self.subsurfaces.push(SubsurfaceState {
+                res: ev.res,
+                surface_res: ev.arg_res,
+                parent_res: ev.arg_res2
+            });
+            return;
+        }
+        if k == ffi_display::BD_EV_SUBSURFACE_SET_POSITION {
+            for s in &mut self.subsurfaces {
+                if s.res == ev.res {
+                    s.pending_x = ev.i0;
+                    s.pending_y = ev.i1;
+                    if !s.sync {
+                        s.x = ev.i0;
+                        s.y = ev.i1;
+                    }
+                    break;
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_SUBSURFACE_SET_SYNC {
+            for s in &mut self.subsurfaces {
+                if s.res == ev.res { s.sync = (ev.i0 != 0); break; }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_OUTPUT_BIND {
+            self.outputs.push(ClientRes { res: ev.res, client: ev.client });
+            make_c := ffi_display::cstring(b"Borg");
+            model_c := ffi_display::cstring(b"Private display");
+            name_c := ffi_display::cstring(b"BORG-1");
+            unsafe {
+                ffi_display::bd_wl_send_output_info(
+                    self.wl, ev.res, self.width, self.height, 60000,
+                    make_c.cstr(), model_c.cstr(), name_c.cstr()
+                );
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_OUTPUT_CREATE {
+            name_c := ffi_display::cstring(b"BORG-1");
+            desc_c := ffi_display::cstring(b"Private display");
+            unsafe {
+                ffi_display::bd_wl_send_xdg_output_info(
+                    self.wl, ev.res, 0, 0, self.width, self.height,
+                    name_c.cstr(), desc_c.cstr()
+                );
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_SEAT_BIND {
+            name_c := ffi_display::cstring(b"borg-private");
+            unsafe {
+                ffi_display::bd_wl_send_seat_info(
+                    self.wl, ev.res, WL_SEAT_CAP_POINTER | WL_SEAT_CAP_KEYBOARD, name_c.cstr()
+                );
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_SEAT_GET_POINTER {
+            self.pointers.push(ClientRes { res: ev.res, client: ev.client });
+            if self.pointer_focus_surface != 0 {
+                sidx := self.find_surface_idx(self.pointer_focus_surface);
+                if sidx >= 0 && self.surfaces[sidx.u64()].client == ev.client {
+                    serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+                    unsafe {
+                        ffi_display::bd_wl_send_pointer_enter(
+                            self.wl, ev.res, serial, self.pointer_focus_surface, 0.0, 0.0
+                        );
+                        ffi_display::bd_wl_send_pointer_frame(self.wl, ev.res);
+                    }
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_SEAT_GET_KEYBOARD {
+            self.keyboards.push(ClientRes { res: ev.res, client: ev.client });
+            unsafe {
+                ffi_display::bd_wl_send_keyboard_keymap(
+                    self.wl, ev.res, self.xkb.keymap_fd, self.xkb.keymap_size
+                );
+                ffi_display::bd_wl_send_keyboard_repeat_info(self.wl, ev.res, 30, 400);
+            }
+            if self.keyboard_focus_surface != 0 {
+                sidx := self.find_surface_idx(self.keyboard_focus_surface);
+                if sidx >= 0 && self.surfaces[sidx.u64()].client == ev.client {
+                    serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+                    mods := self.xkb.mods();
+                    unsafe {
+                        ffi_display::bd_wl_send_keyboard_enter(
+                            self.wl, ev.res, serial, self.keyboard_focus_surface, CPtr::null(), 0
+                        );
+                        ffi_display::bd_wl_send_keyboard_modifiers(
+                            self.wl, ev.res, serial, mods.depressed, mods.latched, mods.locked, mods.group
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_POINTER_SET_CURSOR {
+            if ev.arg_res == 0 {
+                self.cursor_kind = CursorKind::Hidden;
+                self.cursor_hotspot_x = 0;
+                self.cursor_hotspot_y = 0;
+            } else {
+                self.cursor_kind = CursorKind::Surface(ev.arg_res);
+                self.cursor_hotspot_x = ev.i0;
+                self.cursor_hotspot_y = ev.i1;
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_DATA_SOURCE_CREATE {
+            self.data_sources.push(DataSourceState { res: ev.res, client: ev.client, mimes: string[] });
+            return;
+        }
+        if k == ffi_display::BD_EV_DATA_SOURCE_OFFER {
+            mime := Self::ev_text(ev);
+            for s in &mut self.data_sources {
+                if s.res == ev.res { s.mimes.push(mime); break; }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_DATA_DEVICE_CREATE {
+            self.data_devices.push(ClientRes { res: ev.res, client: ev.client });
+            if self.keyboard_focus_surface != 0 {
+                sidx := self.find_surface_idx(self.keyboard_focus_surface);
+                if sidx >= 0 && self.surfaces[sidx.u64()].client == ev.client {
+                    self.send_selection_to_client(ev.client);
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_DATA_DEVICE_SET_SELECTION {
+            if self.selection_source_res != 0 && self.selection_source_res != ev.arg_res {
+                unsafe { ffi_display::bd_wl_send_data_source_cancelled(self.wl, self.selection_source_res); }
+            }
+            self.selection_source_res = ev.arg_res;
+            if self.keyboard_focus_surface != 0 {
+                sidx := self.find_surface_idx(self.keyboard_focus_surface);
+                if sidx >= 0 {
+                    fc := self.surfaces[sidx.u64()].client;
+                    self.send_selection_to_client(fc);
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_DATA_OFFER_RECEIVE {
+            mime := Self::ev_text(ev);
+            fd := ev.i0;
+            mut src_res: u64 = 0;
+            for o in &self.data_offers {
+                if o.res == ev.res { src_res = o.source_res; break; }
+            }
+            if src_res != 0 {
+                mc := ffi_display::cstring(mime.bytes());
+                unsafe { ffi_display::bd_wl_send_data_source_send(self.wl, src_res, mc.cstr(), fd); }
+            }
+            if fd >= 0 {
+                unsafe { ffi_display::c_close(fd); }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POSITIONER_CREATE {
+            self.positioners.push(PositionerState { res: ev.res });
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POSITIONER_SET_SIZE {
+            for p in &mut self.positioners {
+                if p.res == ev.res { p.width = ev.i0; p.height = ev.i1; break; }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POSITIONER_SET_ANCHOR_RECT {
+            for p in &mut self.positioners {
+                if p.res == ev.res {
+                    p.anchor_x = ev.i0; p.anchor_y = ev.i1; p.anchor_w = ev.i2; p.anchor_h = ev.i3;
+                    break;
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POSITIONER_SET_ANCHOR {
+            for p in &mut self.positioners {
+                if p.res == ev.res { p.anchor = ev.u0; break; }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POSITIONER_SET_GRAVITY {
+            for p in &mut self.positioners {
+                if p.res == ev.res { p.gravity = ev.u0; break; }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POSITIONER_SET_CONSTRAINT_ADJ {
+            for p in &mut self.positioners {
+                if p.res == ev.res { p.constraint_adj = ev.u0; break; }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POSITIONER_SET_OFFSET {
+            for p in &mut self.positioners {
+                if p.res == ev.res { p.offset_x = ev.i0; p.offset_y = ev.i1; break; }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_SURFACE_CREATE {
+            self.xdg_surfaces.push(XdgSurfaceState {
+                res: ev.res,
+                surface_res: ev.arg_res,
+                client: ev.client
+            });
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_SURFACE_SET_GEOMETRY {
+            idx := self.find_xdg_surface_idx(ev.res);
+            if idx >= 0 {
+                xs := &mut self.xdg_surfaces[idx.u64()];
+                xs.pending_has_geom = true;
+                xs.pending_geom_x = ev.i0;
+                xs.pending_geom_y = ev.i1;
+                xs.pending_geom_w = ev.i2;
+                xs.pending_geom_h = ev.i3;
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_TOPLEVEL_CREATE {
+            xs_idx := self.find_xdg_surface_idx(ev.arg_res);
+            if xs_idx < 0 { return; }
+            surf_res := self.xdg_surfaces[xs_idx.u64()].surface_res;
+            id := self.next_window_id;
+            self.next_window_id += 1;
+            self.windows.push(WindowState {
+                id,
+                toplevel_res: ev.res,
+                xdg_surface_res: ev.arg_res,
+                surface_res: surf_res,
+                client: ev.client,
+                pid: ev.i0,
+                title: "".to_string(),
+                app_id: "".to_string(),
+                maximized: true
+            });
+            _ := self.focus_window_by_id(id);
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_TOPLEVEL_SET_PARENT {
+            idx := self.find_window_by_toplevel_idx(ev.res);
+            if idx >= 0 {
+                self.windows[idx.u64()].parent_toplevel_res = ev.arg_res;
+                if ev.arg_res != 0 && !self.windows[idx.u64()].initial_configure_sent {
+                    self.windows[idx.u64()].maximized = false;
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_TOPLEVEL_SET_TITLE {
+            idx := self.find_window_by_toplevel_idx(ev.res);
+            if idx >= 0 {
+                self.windows[idx.u64()].title = Self::ev_text(ev);
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_TOPLEVEL_SET_APP_ID {
+            idx := self.find_window_by_toplevel_idx(ev.res);
+            if idx >= 0 {
+                self.windows[idx.u64()].app_id = Self::ev_text(ev);
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_TOPLEVEL_SET_FULLSCREEN {
+            idx := self.find_window_by_toplevel_idx(ev.res);
+            if idx >= 0 {
+                want := (ev.i0 != 0);
+                self.windows[idx.u64()].fullscreen = want;
+                if want {
+                    self.windows[idx.u64()].x = 0;
+                    self.windows[idx.u64()].y = 0;
+                }
+                self.send_toplevel_configure(idx.u64());
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POPUP_CREATE {
+            xs_idx := self.find_xdg_surface_idx(ev.arg_res);
+            if xs_idx < 0 { return; }
+            surf_res := self.xdg_surfaces[xs_idx.u64()].surface_res;
+            mut px: i32 = 0;
+            mut py: i32 = 0;
+            for w in &self.windows {
+                if w.xdg_surface_res == ev.arg_res2 {
+                    px = w.x; py = w.y; break;
+                }
+            }
+            mut rect := Rect { x: 0, y: 0, w: 100, h: 100 };
+            for pos in &self.positioners {
+                if pos.res == ev.arg_res3 {
+                    rect = self.compute_popup_rect(pos, px, py);
+                    break;
+                }
+            }
+            self.popups.push(PopupState {
+                popup_res: ev.res,
+                xdg_surface_res: ev.arg_res,
+                surface_res: surf_res,
+                parent_xdg_surface_res: ev.arg_res2,
+                client: ev.client,
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h
+            });
+            return;
+        }
+        if k == ffi_display::BD_EV_XDG_POPUP_REPOSITION {
+            pidx := self.find_popup_by_res_idx(ev.res);
+            if pidx < 0 { return; }
+            (ox, oy, _) := self.popup_origin(pidx.u64());
+            parent_x := ox - self.popups[pidx.u64()].x;
+            parent_y := oy - self.popups[pidx.u64()].y;
+            mut rect := Rect { x: self.popups[pidx.u64()].x, y: self.popups[pidx.u64()].y, w: self.popups[pidx.u64()].w, h: self.popups[pidx.u64()].h };
+            for pos in &self.positioners {
+                if pos.res == ev.arg_res {
+                    rect = self.compute_popup_rect(pos, parent_x, parent_y);
+                    break;
+                }
+            }
+            self.popups[pidx.u64()].x = rect.x;
+            self.popups[pidx.u64()].y = rect.y;
+            self.popups[pidx.u64()].w = rect.w;
+            self.popups[pidx.u64()].h = rect.h;
+            serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+            unsafe {
+                ffi_display::bd_wl_send_xdg_popup_repositioned(self.wl, ev.res, ev.u0);
+                ffi_display::bd_wl_send_xdg_popup_configure(self.wl, ev.res, rect.x, rect.y, rect.w, rect.h);
+                ffi_display::bd_wl_send_xdg_surface_configure(self.wl, self.popups[pidx.u64()].xdg_surface_res, serial);
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_DMABUF_BIND {
+            if ev.u0 < 4 {
+                mut idx: u32 = 0;
+                while idx < self.gpu.dmabuf_format_count {
+                    mut fourcc := ffi_display::U32Out {};
+                    mut modifier := ffi_display::U64Out {};
+                    if unsafe { ffi_display::bd_gpu_dmabuf_format_get(self.gpu.handle, idx, &mut fourcc, &mut modifier) } == 0 {
+                        unsafe { ffi_display::bd_wl_send_dmabuf_modifier(self.wl, ev.res, fourcc.value, modifier.value); }
+                    }
+                    idx += 1;
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_DMABUF_GET_FEEDBACK {
+            if self.dmabuf_table_fd >= 0 && self.dmabuf_index_count > 0 {
+                unsafe {
+                    ffi_display::bd_wl_send_dmabuf_feedback(
+                        self.wl, ev.res, self.gpu.info.dev_id,
+                        self.dmabuf_table_fd, self.dmabuf_table_size,
+                        self.dmabuf_indices.cptr(), self.dmabuf_index_count
+                    );
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_DMABUF_PARAMS_CREATE {
+            self.dmabuf_params.push(DmabufParams {
+                res: ev.res,
+                planes: [DmabufPlane {}, DmabufPlane {}, DmabufPlane {}, DmabufPlane {}]
+            });
+            return;
+        }
+        if k == ffi_display::BD_EV_DMABUF_PARAMS_ADD {
+            mut stored := false;
+            if ev.u0 < 4 {
+                for p in &mut self.dmabuf_params {
+                    if p.res == ev.res {
+                        pi := ev.u0.u64();
+                        if p.planes[pi].fd >= 0 {
+                            unsafe { ffi_display::c_close(p.planes[pi].fd); }
+                        }
+                        p.planes[pi] = DmabufPlane {
+                            valid: true,
+                            fd: ev.i0,
+                            offset: ev.u1,
+                            stride: ev.u2,
+                            modifier: ev.u64_0
+                        };
+                        stored = true;
+                        break;
+                    }
+                }
+            }
+            if !stored && ev.i0 >= 0 {
+                unsafe { ffi_display::c_close(ev.i0); }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_DMABUF_PARAMS_CREATE_BUF {
+            self.handle_dmabuf_create(ev);
+            return;
+        }
+        if k == ffi_display::BD_EV_VIEWPORT_CREATE {
+            self.viewports.push(ViewportState { res: ev.res, surface_res: ev.arg_res });
+            return;
+        }
+        if k == ffi_display::BD_EV_VIEWPORT_SET_SOURCE {
+            for vp in &mut self.viewports {
+                if vp.res == ev.res {
+                    if ev.f0 < 0.0 || ev.f1 < 0.0 || ev.f2 < 0.0 || ev.f3 < 0.0 {
+                        vp.has_src = false;
+                    } else {
+                        vp.has_src = true;
+                        vp.src_x = ev.f0; vp.src_y = ev.f1; vp.src_w = ev.f2; vp.src_h = ev.f3;
+                    }
+                    break;
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_VIEWPORT_SET_DESTINATION {
+            for vp in &mut self.viewports {
+                if vp.res == ev.res {
+                    if ev.i0 < 0 || ev.i1 < 0 {
+                        vp.has_dst = false;
+                    } else {
+                        vp.has_dst = true;
+                        vp.dst_w = ev.i0; vp.dst_h = ev.i1;
+                    }
+                    break;
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_REL_POINTER_CREATE {
+            self.rel_pointers.push(ClientRes { res: ev.res, client: ev.client, aux: ev.arg_res });
+            return;
+        }
+        if k == ffi_display::BD_EV_PTR_CONSTRAINT_CREATE {
+            self.constraints.push(ConstraintState {
+                res: ev.res,
+                surface_res: ev.arg_res,
+                pointer_res: ev.arg_res2,
+                region_res: ev.arg_res3,
+                is_locked: ev.u0 != 0,
+                lifetime: ev.u1
+            });
+            if self.pointer_focus_surface == ev.arg_res {
+                self.maybe_activate_constraint();
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_PTR_CONSTRAINT_SET_REGION {
+            for c in &mut self.constraints {
+                if c.res == ev.res { c.region_res = ev.arg_res; break; }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_PTR_CONSTRAINT_SET_HINT {
+            for c in &self.constraints {
+                if c.res == ev.res && c.active {
+                    if let Some(hit) = self.surface_under(self.pointer_x, self.pointer_y) {
+                        if hit.surface_res == c.surface_res {
+                            self.pointer_x = hit.origin_x + ev.f0;
+                            self.pointer_y = hit.origin_y + ev.f1;
+                        }
+                    }
+                    break;
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_TEXT_INPUT_CREATE {
+            self.text_inputs.push(ClientRes { res: ev.res, client: ev.client });
+            if self.keyboard_focus_surface != 0 {
+                sidx := self.find_surface_idx(self.keyboard_focus_surface);
+                if sidx >= 0 && self.surfaces[sidx.u64()].client == ev.client {
+                    serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+                    unsafe {
+                        ffi_display::bd_wl_send_text_input_enter(self.wl, ev.res, self.keyboard_focus_surface);
+                        ffi_display::bd_wl_send_text_input_done(self.wl, ev.res, serial);
+                    }
+                }
+            }
+            return;
+        }
+        if k == ffi_display::BD_EV_TEXT_INPUT_COMMIT {
+            serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+            unsafe { ffi_display::bd_wl_send_text_input_done(self.wl, ev.res, serial); }
+            return;
+        }
+        if k == ffi_display::BD_EV_BUFFER_DESTROYED {
+            self.handle_buffer_destroyed(ev.res);
+            return;
+        }
+        if k == ffi_display::BD_EV_RESOURCE_DESTROYED {
+            self.handle_resource_destroyed(ev.res, ev.res_kind);
+            return;
+        }
+    }
+
+    fn handle_dmabuf_create(&mut self, ev: &ffi_display::BdWlEvent) {
+        mut pidx: i64 = -1;
+        mut i: u64 = 0;
+        while i < self.dmabuf_params.len() {
+            if self.dmabuf_params[i].res == ev.res { pidx = i.i64(); break; }
+            i += 1;
+        }
+        is_immed := (ev.u2 != 0);
+        if pidx < 0 {
+            if !is_immed {
+                unsafe { ffi_display::bd_wl_send_dmabuf_params_failed(self.wl, ev.res); }
+            }
+            return;
+        }
+        mut planes := ffi_display::BdDmabufPlanes {};
+        mut n_planes: i32 = 0;
+        mut k: u64 = 0;
+        while k < 4 {
+            pl := &self.dmabuf_params[pidx.u64()].planes[k];
+            if pl.valid {
+                planes.fds[n_planes.u64()] = pl.fd;
+                planes.offsets[n_planes.u64()] = pl.offset;
+                planes.strides[n_planes.u64()] = pl.stride;
+                planes.modifiers[n_planes.u64()] = pl.modifier;
+                n_planes += 1;
+            }
+            k += 1;
+        }
+
+        mut tex: u64 = 0;
+        if n_planes > 0 {
+            match self.gpu.check_reset() {
+                _: () => {
+                    tex = unsafe {
+                        ffi_display::bd_gpu_import_dmabuf(
+                            self.gpu.handle, ev.i0, ev.i1, ev.u0, ev.u1, n_planes, &mut planes
+                        )
+                    };
+                },
+                _: display_gpu::GpuErr => {}
+            }
+        }
+        // Close all plane fds after import attempt (compositor owns them).
+        mut c: u64 = 0;
+        while c < 4 {
+            if self.dmabuf_params[pidx.u64()].planes[c].fd >= 0 {
+                unsafe { ffi_display::c_close(self.dmabuf_params[pidx.u64()].planes[c].fd); }
+                self.dmabuf_params[pidx.u64()].planes[c].fd = -1;
+                self.dmabuf_params[pidx.u64()].planes[c].valid = false;
+            }
+            c += 1;
+        }
+
+        if tex == 0 {
+            if is_immed {
+                msg_c := ffi_display::cstring(b"dmabuf import failed");
+                unsafe { ffi_display::bd_wl_post_error(self.wl, ev.res, 7, msg_c.cstr()); }
+            } else {
+                unsafe { ffi_display::bd_wl_send_dmabuf_params_failed(self.wl, ev.res); }
+            }
+            return;
+        }
+
+        mut buf_res := ev.arg_res;
+        if !is_immed {
+            buf_res = unsafe { ffi_display::bd_wl_create_dmabuf_buffer(self.wl, ev.res) };
+            if buf_res == 0 {
+                self.dead_textures.push(tex);
+                unsafe { ffi_display::bd_wl_send_dmabuf_params_failed(self.wl, ev.res); }
+                return;
+            }
+            unsafe { ffi_display::bd_wl_send_dmabuf_params_created(self.wl, ev.res, buf_res); }
+        }
+        self.dmabuf_buffers.push(DmabufBuffer {
+            res: buf_res,
+            tex,
+            width: ev.i0,
+            height: ev.i1,
+            y_invert: (ev.u1 & ZWP_DMABUF_Y_INVERT) != 0,
+            opaque: is_opaque_fourcc(ev.u0)
+        });
+    }
+
+    fn handle_surface_commit(&mut self, ev: &ffi_display::BdWlEvent) {
+        sidx := self.find_surface_idx(ev.res);
+        if sidx < 0 { return; }
+        u := sidx.u64();
+
+        // Apply pending scale & callbacks
+        self.surfaces[u].scale = self.surfaces[u].pending_scale;
+        mut moved_cbs := u64[];
+        for cb in &self.surfaces[u].pending_callbacks {
+            moved_cbs.push(cb.*);
+        }
+        self.surfaces[u].pending_callbacks = u64[];
+        for cb in moved_cbs {
+            self.surfaces[u].committed_callbacks.push(cb);
+        }
+
+        // Apply viewport state if present
+        for vp in &self.viewports {
+            if vp.surface_res == ev.res {
+                self.surfaces[u].vp_has_src = vp.has_src;
+                self.surfaces[u].vp_src_x = vp.src_x;
+                self.surfaces[u].vp_src_y = vp.src_y;
+                self.surfaces[u].vp_src_w = vp.src_w;
+                self.surfaces[u].vp_src_h = vp.src_h;
+                self.surfaces[u].vp_has_dst = vp.has_dst;
+                self.surfaces[u].vp_dst_w = vp.dst_w;
+                self.surfaces[u].vp_dst_h = vp.dst_h;
+                break;
+            }
+        }
+
+        // Apply subsurface pending positions for children of this surface
+        for sub in &mut self.subsurfaces {
+            if sub.parent_res == ev.res {
+                sub.x = sub.pending_x;
+                sub.y = sub.pending_y;
+            }
+        }
+
+        // Apply pending xdg_surface geometry
+        for xs in &mut self.xdg_surfaces {
+            if xs.surface_res == ev.res && xs.pending_has_geom {
+                xs.has_geom = true;
+                xs.geom_x = xs.pending_geom_x;
+                xs.geom_y = xs.pending_geom_y;
+                xs.geom_w = xs.pending_geom_w;
+                xs.geom_h = xs.pending_geom_h;
+                xs.pending_has_geom = false;
+                break;
+            }
+        }
+
+        // Handle buffer attachment on commit
+        if ev.i0 != 0 {
+            if ev.arg_res == 0 {
+                // Detached buffer
+                if self.surfaces[u].tex != 0 && self.surfaces[u].tex_owned_shm {
+                    self.dead_textures.push(self.surfaces[u].tex);
+                }
+                self.surfaces[u].tex = 0;
+                self.surfaces[u].tex_owned_shm = false;
+                self.surfaces[u].attached_dmabuf_res = 0;
+                self.surfaces[u].buf_w = 0;
+                self.surfaces[u].buf_h = 0;
+            } else if !ev.ptr.is_null() && ev.i1 > 0 && ev.i2 > 0 {
+                // SHM buffer snapshot! Upload to GL texture and immediately release wl_buffer.
+                existing: u64 = if self.surfaces[u].tex_owned_shm { self.surfaces[u].tex } else { 0 };
+                mut uploaded: u64 = 0;
+                match self.gpu.check_reset() {
+                    _: () => {
+                        uploaded = unsafe {
+                            ffi_display::bd_gpu_upload_shm(
+                                self.gpu.handle, ev.i1, ev.i2, ev.i3, ev.u0, ev.ptr, existing
+                            )
+                        };
+                    },
+                    _: display_gpu::GpuErr => {}
+                }
+                if uploaded != 0 {
+                    self.surfaces[u].tex = uploaded;
+                    self.surfaces[u].tex_owned_shm = true;
+                    self.surfaces[u].attached_dmabuf_res = 0;
+                    self.surfaces[u].buf_w = ev.i1;
+                    self.surfaces[u].buf_h = ev.i2;
+                    self.surfaces[u].y_invert = false;
+                    self.surfaces[u].opaque = (ev.u0 == 1);
+                }
+                unsafe { ffi_display::bd_wl_send_buffer_release(self.wl, ev.arg_res); }
+            } else {
+                // DMA-BUF buffer attachment
+                mut prev_dma := self.surfaces[u].attached_dmabuf_res;
+                for db in &self.dmabuf_buffers {
+                    if db.res == ev.arg_res {
+                        if self.surfaces[u].tex != 0 && self.surfaces[u].tex_owned_shm {
+                            self.dead_textures.push(self.surfaces[u].tex);
+                        }
+                        self.surfaces[u].tex = db.tex;
+                        self.surfaces[u].tex_owned_shm = false;
+                        self.surfaces[u].attached_dmabuf_res = db.res;
+                        self.surfaces[u].buf_w = db.width;
+                        self.surfaces[u].buf_h = db.height;
+                        self.surfaces[u].y_invert = db.y_invert;
+                        self.surfaces[u].opaque = db.opaque;
+                        break;
+                    }
+                }
+                if prev_dma != 0 && prev_dma != ev.arg_res {
+                    unsafe { ffi_display::bd_wl_send_buffer_release(self.wl, prev_dma); }
+                }
+            }
+        }
+
+        // Send wl_surface.enter on first commit with an output bound for this client
+        if !self.surfaces[u].entered_output {
+            cid := self.surfaces[u].client;
+            for out in &self.outputs {
+                if out.client == cid {
+                    unsafe { ffi_display::bd_wl_send_surface_enter(self.wl, ev.res, out.res); }
+                    self.surfaces[u].entered_output = true;
+                    break;
+                }
+            }
+        }
+
+        // XDG toplevel initial configure or placement
+        widx := self.find_window_by_surface_idx(ev.res);
+        if widx >= 0 {
+            wu := widx.u64();
+            if !self.windows[wu].initial_configure_sent {
+                self.windows[wu].initial_configure_sent = true;
+                self.send_toplevel_configure(wu);
+            } else {
+                self.place_window(wu);
+            }
+        }
+
+        // XDG popup initial configure
+        pidx := self.find_popup_by_surface_idx(ev.res);
+        if pidx >= 0 {
+            pu := pidx.u64();
+            if !self.popups[pu].initial_configure_sent {
+                self.popups[pu].initial_configure_sent = true;
+                serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+                unsafe {
+                    ffi_display::bd_wl_send_xdg_popup_configure(
+                        self.wl, self.popups[pu].popup_res,
+                        self.popups[pu].x, self.popups[pu].y, self.popups[pu].w, self.popups[pu].h
+                    );
+                    ffi_display::bd_wl_send_xdg_surface_configure(
+                        self.wl, self.popups[pu].xdg_surface_res, serial
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_buffer_destroyed(&mut self, buf_res: u64) {
+        mut next := DmabufBuffer[];
+        for db in &self.dmabuf_buffers {
+            if db.res == buf_res {
+                self.dead_textures.push(db.tex);
+                for s in &mut self.surfaces {
+                    if s.attached_dmabuf_res == buf_res {
+                        s.tex = 0;
+                        s.attached_dmabuf_res = 0;
+                    }
+                }
+            } else {
+                next.push(DmabufBuffer {
+                    res: db.res, tex: db.tex, width: db.width, height: db.height,
+                    y_invert: db.y_invert, opaque: db.opaque
+                });
+            }
+        }
+        self.dmabuf_buffers = next;
+    }
+
+    fn handle_resource_destroyed(&mut self, res: u64, kind: i32) {
+        if kind == ffi_display::BD_RES_XDG_TOPLEVEL {
+            mut next_w := WindowState[];
+            mut removed := false;
+            for w in &self.windows {
+                if w.toplevel_res == res {
+                    removed = true;
+                } else {
+                    next_w.push(WindowState {
+                        id: w.id, toplevel_res: w.toplevel_res, xdg_surface_res: w.xdg_surface_res,
+                        surface_res: w.surface_res, client: w.client, pid: w.pid,
+                        parent_toplevel_res: w.parent_toplevel_res,
+                        title: w.title.bytes().text(), app_id: w.app_id.bytes().text(),
+                        x: w.x, y: w.y, maximized: w.maximized, fullscreen: w.fullscreen,
+                        activated: w.activated, initial_configure_sent: w.initial_configure_sent,
+                        placed: w.placed
+                    });
+                }
+            }
+            self.windows = next_w;
+            if removed {
+                if self.windows.len() > 0 {
+                    top_id := self.windows[self.windows.len() - 1].id;
+                    _ := self.focus_window_by_id(top_id);
+                } else {
+                    serial := unsafe { ffi_display::bd_wl_next_serial(self.wl) };
+                    self.set_keyboard_focus(0, serial);
+                }
+            }
+            return;
+        }
+        if kind == ffi_display::BD_RES_XDG_POPUP {
+            mut next_p := PopupState[];
+            for p in &self.popups {
+                if p.popup_res != res {
+                    next_p.push(PopupState {
+                        popup_res: p.popup_res, xdg_surface_res: p.xdg_surface_res,
+                        surface_res: p.surface_res, parent_xdg_surface_res: p.parent_xdg_surface_res,
+                        client: p.client, x: p.x, y: p.y, w: p.w, h: p.h,
+                        initial_configure_sent: p.initial_configure_sent
+                    });
+                }
+            }
+            self.popups = next_p;
+            return;
+        }
+        if kind == ffi_display::BD_RES_XDG_SURFACE {
+            mut next := XdgSurfaceState[];
+            for xs in &self.xdg_surfaces {
+                if xs.res != res {
+                    next.push(XdgSurfaceState {
+                        res: xs.res, surface_res: xs.surface_res, client: xs.client,
+                        has_geom: xs.has_geom, geom_x: xs.geom_x, geom_y: xs.geom_y,
+                        geom_w: xs.geom_w, geom_h: xs.geom_h,
+                        pending_has_geom: xs.pending_has_geom,
+                        pending_geom_x: xs.pending_geom_x, pending_geom_y: xs.pending_geom_y,
+                        pending_geom_w: xs.pending_geom_w, pending_geom_h: xs.pending_geom_h
+                    });
+                }
+            }
+            self.xdg_surfaces = next;
+            return;
+        }
+        if kind == ffi_display::BD_RES_SURFACE {
+            if self.pointer_focus_surface == res { self.pointer_focus_surface = 0; }
+            if self.keyboard_focus_surface == res { self.keyboard_focus_surface = 0; }
+            match self.cursor_kind {
+                CursorKind::Surface(s) => {
+                    if s == res { self.cursor_kind = CursorKind::Named; }
+                },
+                _ => {}
+            }
+            mut next_s := SurfaceState[];
+            for s in &self.surfaces {
+                if s.res == res {
+                    if s.tex != 0 && s.tex_owned_shm {
+                        self.dead_textures.push(s.tex);
+                    }
+                } else {
+                    mut pc := u64[];
+                    for c in &s.pending_callbacks { pc.push(c.*); }
+                    mut cc := u64[];
+                    for c in &s.committed_callbacks { cc.push(c.*); }
+                    next_s.push(SurfaceState {
+                        res: s.res, client: s.client, tex: s.tex, tex_owned_shm: s.tex_owned_shm,
+                        attached_dmabuf_res: s.attached_dmabuf_res, buf_w: s.buf_w, buf_h: s.buf_h,
+                        y_invert: s.y_invert, opaque: s.opaque, scale: s.scale,
+                        pending_scale: s.pending_scale, pending_callbacks: pc, committed_callbacks: cc,
+                        vp_has_src: s.vp_has_src, vp_src_x: s.vp_src_x, vp_src_y: s.vp_src_y,
+                        vp_src_w: s.vp_src_w, vp_src_h: s.vp_src_h, vp_has_dst: s.vp_has_dst,
+                        vp_dst_w: s.vp_dst_w, vp_dst_h: s.vp_dst_h, entered_output: s.entered_output
+                    });
+                }
+            }
+            self.surfaces = next_s;
+            return;
+        }
+        if kind == ffi_display::BD_RES_SUBSURFACE {
+            mut next := SubsurfaceState[];
+            for s in &self.subsurfaces {
+                if s.res != res {
+                    next.push(SubsurfaceState {
+                        res: s.res, surface_res: s.surface_res, parent_res: s.parent_res,
+                        x: s.x, y: s.y, pending_x: s.pending_x, pending_y: s.pending_y, sync: s.sync
+                    });
+                }
+            }
+            self.subsurfaces = next;
+            return;
+        }
+        if kind == ffi_display::BD_RES_VIEWPORT {
+            mut next := ViewportState[];
+            for vp in &self.viewports {
+                if vp.res != res {
+                    next.push(ViewportState {
+                        res: vp.res, surface_res: vp.surface_res,
+                        has_src: vp.has_src, src_x: vp.src_x, src_y: vp.src_y,
+                        src_w: vp.src_w, src_h: vp.src_h,
+                        has_dst: vp.has_dst, dst_w: vp.dst_w, dst_h: vp.dst_h
+                    });
+                }
+            }
+            self.viewports = next;
+            return;
+        }
+        if kind == ffi_display::BD_RES_POINTER {
+            self.pointers = filter_client_res(&self.pointers, res);
+            return;
+        }
+        if kind == ffi_display::BD_RES_KEYBOARD {
+            self.keyboards = filter_client_res(&self.keyboards, res);
+            return;
+        }
+        if kind == ffi_display::BD_RES_OUTPUT {
+            self.outputs = filter_client_res(&self.outputs, res);
+            return;
+        }
+        if kind == ffi_display::BD_RES_REL_POINTER {
+            self.rel_pointers = filter_client_res(&self.rel_pointers, res);
+            return;
+        }
+        if kind == ffi_display::BD_RES_TEXT_INPUT {
+            self.text_inputs = filter_client_res(&self.text_inputs, res);
+            return;
+        }
+        if kind == ffi_display::BD_RES_DATA_DEVICE {
+            self.data_devices = filter_client_res(&self.data_devices, res);
+            return;
+        }
+        if kind == ffi_display::BD_RES_DATA_SOURCE {
+            if self.selection_source_res == res { self.selection_source_res = 0; }
+            mut next := DataSourceState[];
+            for s in &self.data_sources {
+                if s.res != res {
+                    mut mc := string[];
+                    for m in &s.mimes { mc.push(m.bytes().text()); }
+                    next.push(DataSourceState { res: s.res, client: s.client, mimes: mc });
+                }
+            }
+            self.data_sources = next;
+            return;
+        }
+        if kind == ffi_display::BD_RES_DATA_OFFER {
+            mut next := DataOfferState[];
+            for o in &self.data_offers {
+                if o.res != res {
+                    next.push(DataOfferState { res: o.res, source_res: o.source_res });
+                }
+            }
+            self.data_offers = next;
+            return;
+        }
+        if kind == ffi_display::BD_RES_LOCKED_POINTER || kind == ffi_display::BD_RES_CONFINED_POINTER {
+            mut next := ConstraintState[];
+            for c in &self.constraints {
+                if c.res != res {
+                    next.push(ConstraintState {
+                        res: c.res, surface_res: c.surface_res, pointer_res: c.pointer_res,
+                        region_res: c.region_res, is_locked: c.is_locked,
+                        active: c.active, lifetime: c.lifetime
+                    });
+                }
+            }
+            self.constraints = next;
+            return;
+        }
+        if kind == ffi_display::BD_RES_DMABUF_PARAMS {
+            mut next := DmabufParams[];
+            for p in &mut self.dmabuf_params {
+                if p.res == res {
+                    mut k: u64 = 0;
+                    while k < 4 {
+                        if p.planes[k].fd >= 0 {
+                            unsafe { ffi_display::c_close(p.planes[k].fd); }
+                            p.planes[k].fd = -1;
+                        }
+                        k += 1;
+                    }
+                } else {
+                    next.push(DmabufParams { res: p.res, planes: p.planes.copy() });
+                }
+            }
+            self.dmabuf_params = next;
+            return;
+        }
+        if kind == ffi_display::BD_RES_REGION {
+            mut next := RegionState[];
+            for r in &self.regions {
+                if r.res != res {
+                    mut rc := Rect[];
+                    for rect in &r.rects { rc.push(Rect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }); }
+                    next.push(RegionState { res: r.res, rects: rc });
+                }
+            }
+            self.regions = next;
+            return;
+        }
+        if kind == ffi_display::BD_RES_XDG_POSITIONER {
+            mut next := PositionerState[];
+            for p in &self.positioners {
+                if p.res != res {
+                    next.push(PositionerState {
+                        res: p.res, width: p.width, height: p.height,
+                        anchor_x: p.anchor_x, anchor_y: p.anchor_y,
+                        anchor_w: p.anchor_w, anchor_h: p.anchor_h,
+                        anchor: p.anchor, gravity: p.gravity,
+                        constraint_adj: p.constraint_adj,
+                        offset_x: p.offset_x, offset_y: p.offset_y
+                    });
+                }
+            }
+            self.positioners = next;
+            return;
+        }
+    }
+
+    // ---- Offscreen GPU screenshot rendering & PNG encoding ----
+
+    fn draw_surface_tree(&self, surf_res: u64, ox: f32, oy: f32) {
+        sidx := self.find_surface_idx(surf_res);
+        if sidx < 0 { return; }
+        s := &self.surfaces[sidx.u64()];
+        if s.tex != 0 && s.buf_w > 0 && s.buf_h > 0 {
+            sc: f32 = if s.scale > 0 { s.scale.f32() } else { 1.0 };
+            mut src_x: f32 = 0.0;
+            mut src_y: f32 = 0.0;
+            mut src_w: f32 = s.buf_w.f32();
+            mut src_h: f32 = s.buf_h.f32();
+            if s.vp_has_src && s.vp_src_w > 0.0 && s.vp_src_h > 0.0 {
+                src_x = (s.vp_src_x * sc.f64()).f32();
+                src_y = (s.vp_src_y * sc.f64()).f32();
+                src_w = (s.vp_src_w * sc.f64()).f32();
+                src_h = (s.vp_src_h * sc.f64()).f32();
+            }
+            mut dst_w: f32 = s.buf_w.f32() / sc;
+            mut dst_h: f32 = s.buf_h.f32() / sc;
+            if s.vp_has_dst && s.vp_dst_w > 0 && s.vp_dst_h > 0 {
+                dst_w = s.vp_dst_w.f32();
+                dst_h = s.vp_dst_h.f32();
+            }
+            y_inv: i32 = if s.y_invert { 1 } else { 0 };
+            opaq: i32 = if s.opaque { 1 } else { 0 };
+            unsafe {
+                ffi_display::bd_gpu_render_tex(
+                    self.gpu.handle, s.tex,
+                    src_x, src_y, src_w, src_h,
+                    s.buf_w.f32(), s.buf_h.f32(),
+                    ox, oy, dst_w, dst_h,
+                    y_inv, opaq
+                );
+            }
+        }
+        // Draw child subsurfaces
+        for sub in &self.subsurfaces {
+            if sub.parent_res == surf_res {
+                self.draw_surface_tree(sub.surface_res, ox + sub.x.f32(), oy + sub.y.f32());
+            }
+        }
+    }
+
+    fn draw_cursor(&self, origin_x: i32, origin_y: i32) -> CursorReport {
+        ax := round_i32(self.pointer_x) - origin_x;
+        ay := round_i32(self.pointer_y) - origin_y;
+        match self.cursor_kind {
+            CursorKind::Hidden => {
+                return CursorReport { drawn: "hidden".to_string(), x: ax, y: ay };
+            },
+            CursorKind::Surface(surf_res) => {
+                lx := (ax - self.cursor_hotspot_x).f32();
+                ly := (ay - self.cursor_hotspot_y).f32();
+                self.draw_surface_tree(surf_res, lx, ly);
+                return CursorReport { drawn: "client cursor".to_string(), x: ax, y: ay };
+            },
+            CursorKind::Named => {
+                // White crosshair over black, centred on the hot pixel.
+                unsafe {
+                    ffi_display::bd_gpu_render_solid(self.gpu.handle, (ax - 7).f32(), (ay - 1).f32(), 15.0, 3.0, 0.0, 0.0, 0.0, 1.0);
+                    ffi_display::bd_gpu_render_solid(self.gpu.handle, (ax - 1).f32(), (ay - 7).f32(), 3.0, 15.0, 0.0, 0.0, 0.0, 1.0);
+                    ffi_display::bd_gpu_render_solid(self.gpu.handle, (ax - 6).f32(), ay.f32(), 13.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+                    ffi_display::bd_gpu_render_solid(self.gpu.handle, ax.f32(), (ay - 6).f32(), 1.0, 13.0, 1.0, 1.0, 1.0, 1.0);
+                }
+                return CursorReport { drawn: "crosshair".to_string(), x: ax, y: ay };
+            }
+        }
+    }
+
+    pub fn render_screenshot(&mut self, window_id: u64?, path: &string, cursor: bool) -> CompErr!ScreenshotResult {
+        match self.gpu.check_reset() {
+            _: () => {},
+            e: display_gpu::GpuErr => { return CompErr { msg: e.msg }; }
+        }
+
+        mut origin_x: i32 = 0;
+        mut origin_y: i32 = 0;
+        mut out_w: i32 = self.width;
+        mut out_h: i32 = self.height;
+        mut target_win_idx: i64 = -1;
+
+        if let Some(wid) = window_id {
+            target_win_idx = self.find_window_by_id_idx(wid);
+            if target_win_idx < 0 {
+                return CompErr { msg: "unknown or closed window; list windows again".to_string() };
+            }
+            geom := self.window_geometry(target_win_idx.u64());
+            if geom.w <= 0 || geom.h <= 0 {
+                return CompErr { msg: "window has not drawn anything yet".to_string() };
+            }
+            origin_x = self.windows[target_win_idx.u64()].x;
+            origin_y = self.windows[target_win_idx.u64()].y;
+            out_w = geom.w;
+            out_h = geom.h;
+        }
+
+        mut cursor_report: CursorReport? = None;
+        rgba_len := out_w.u64() * out_h.u64() * 4;
+        mut rgba := ffi_display::zero_bytes(rgba_len);
+
+        mut capture_err: string? = None;
+        begin_rc := unsafe {
+            ffi_display::bd_gpu_render_begin(self.gpu.handle, out_w, out_h, 0.12, 0.12, 0.14, 1.0)
+        };
+        if begin_rc != 0 {
+            capture_err = Some("allocating or binding offscreen buffer failed".to_string());
+        } else {
+            if target_win_idx >= 0 {
+                wu := target_win_idx.u64();
+                geom := self.window_geometry(wu);
+                self.draw_surface_tree(self.windows[wu].surface_res, (-geom.x).f32(), (-geom.y).f32());
+                // Draw popups belonging to this window
+                mut pi: u64 = 0;
+                while pi < self.popups.len() {
+                    (px, py, pwid) := self.popup_origin(pi);
+                    if pwid == self.windows[wu].id {
+                        self.draw_surface_tree(self.popups[pi].surface_res, (px - origin_x).f32(), (py - origin_y).f32());
+                    }
+                    pi += 1;
+                }
+            } else {
+                // Render all windows bottom-to-top, then popups.
+                mut wi: u64 = 0;
+                while wi < self.windows.len() {
+                    geom := self.window_geometry(wi);
+                    sx := (self.windows[wi].x - geom.x).f32();
+                    sy := (self.windows[wi].y - geom.y).f32();
+                    self.draw_surface_tree(self.windows[wi].surface_res, sx, sy);
+                    wi += 1;
+                }
+                mut pi: u64 = 0;
+                while pi < self.popups.len() {
+                    (px, py, _) := self.popup_origin(pi);
+                    self.draw_surface_tree(self.popups[pi].surface_res, px.f32(), py.f32());
+                    pi += 1;
+                }
+            }
+            if cursor {
+                cursor_report = Some(self.draw_cursor(origin_x, origin_y));
+            }
+            end_rc := unsafe {
+                ffi_display::bd_gpu_render_end_readback(
+                    self.gpu.handle, out_w, out_h, rgba.cptr_mut(), rgba_len
+                )
+            };
+            if end_rc != 0 {
+                capture_err = Some("reading back the frame failed".to_string());
+            }
+        }
+
+        captured: display_gpu::GpuErr!() = match capture_err {
+            Some(m) => display_gpu::GpuErr { msg: m },
+            None => ()
+        };
+        h := self.gpu.handle;
+        validated := self.gpu.reset_gate.validate_capture(captured, || -> display_gpu::GpuErr!u32 {
+            st := unsafe { ffi_display::bd_gpu_reset_status(h) };
+            if st < 0 {
+                return display_gpu::GpuErr { msg: "checking renderer reset status failed".to_string() };
+            }
+            return st.u32();
+        });
+        match validated {
+            _: () => {},
+            e: display_gpu::GpuErr => { return CompErr { msg: e.msg }; }
+        }
+
+        // Encode RGBA8 as PNG using Borg's existing ffi_media libpng encoder!
+        mut png_buf := ffi_media::BorgBuf { data: CPtr::null(), len: 0 };
+        enc_rc := unsafe {
+            img := ffi_media::BorgImg {
+                width: out_w.u32(),
+                height: out_h.u32(),
+                rgba: rgba.cptr_mut()
+            };
+            ffi_media::borg_img_encode_png(img, &mut png_buf)
+        };
+        if enc_rc != ffi_media::BORG_OK {
+            return CompErr { msg: "encoding PNG failed".to_string() };
+        }
+        png_bytes := ffi_media::take_buf(&mut png_buf);
+        match fs::write(path.bytes(), &png_bytes) {
+            _: () => {},
+            _: fs::Error => { return CompErr { msg: f"creating {path} failed" }; }
+        }
+        return ScreenshotResult { width: out_w, height: out_h, cursor: cursor_report };
+    }
+}
+
+fn clone_window(w: &WindowState) -> WindowState {
+    return WindowState {
+        id: w.id, toplevel_res: w.toplevel_res, xdg_surface_res: w.xdg_surface_res,
+        surface_res: w.surface_res, client: w.client, pid: w.pid,
+        parent_toplevel_res: w.parent_toplevel_res,
+        title: w.title.bytes().text(), app_id: w.app_id.bytes().text(),
+        x: w.x, y: w.y, maximized: w.maximized, fullscreen: w.fullscreen,
+        activated: w.activated, initial_configure_sent: w.initial_configure_sent,
+        placed: w.placed
+    };
+}
+
+fn filter_client_res(list: &ClientRes[], remove_res: u64) -> ClientRes[] {
+    mut out := ClientRes[];
+    for item in list {
+        if item.res != remove_res {
+            out.push(ClientRes { res: item.res, client: item.client, aux: item.aux });
+        }
+    }
+    return out;
+}

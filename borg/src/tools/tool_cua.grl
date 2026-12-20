@@ -1,8 +1,8 @@
-// Client and sidecar manager for the private `borg-display` compositor (crates/borg-display,
+// Client and sidecar manager for the private `borg-display` compositor (borg/src/display/,
 // docs/borg/providers_tools_contract.md §6.4). Every input reaches the private seat only through
 // the owner control socket, so nothing here can touch the user's physical seat or focused window.
 //
-// Wire protocol (crates/borg-display/src/control.rs): one JSON object per line over a Unix stream,
+// Wire protocol (borg/src/display/display_control.grl): one JSON object per line over a Unix stream,
 // request <= 256 KiB including the newline, response `{"ok":true,"result":...}` or
 // `{"ok":false,"error":"..."}`. Wire ops: info, windows, focus, close, pointer_move, button, axis,
 // key, type, screenshot. The first connection owns the display: when it closes, the display exits.
@@ -33,7 +33,7 @@ extern "C" lib "c" as "recv" fn c_recv(fd: i32, buffer: &mut [u8], flags: i32) -
 extern "C" lib "c" as "read" fn c_read(fd: i32, buffer: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_write(fd: i32, data: &[u8]) -> i64;
 
-// crates/borg-display/src/control.rs MAX_REQUEST, newline included.
+// borg/src/display/display_control.grl MAX_REQUEST, newline included.
 pub const MAX_REQUEST: u64 = 262144;
 // Responses are bounded like the session helper's (contract §6.1).
 const MAX_RESPONSE: u64 = 8388608;

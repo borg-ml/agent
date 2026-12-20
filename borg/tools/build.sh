@@ -21,6 +21,7 @@ MODULE_ROOTS=(
   --module-root "$BORG_DIR/src/tui"
   --module-root "$BORG_DIR/src/bin"
   --module-root "$BORG_DIR/src/client"
+  --module-root "$BORG_DIR/src/display"
   --module-root "$GRAIL_HOME/lib"
 )
 
@@ -126,6 +127,9 @@ case "$cmd" in
       if [ -n "$filter" ] && [[ "$stem" != *"$filter"* ]]; then
         continue
       fi
+      if [ "$stem" = "display_test" ] && [ "$(uname -s)" != "Linux" ]; then
+        continue
+      fi
       out="$BORG_OUT_DIR/${stem}${suffix}"
       echo "=== TEST $stem${suffix} ==="
       if "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$t" && "$out"; then
@@ -155,6 +159,9 @@ case "$cmd" in
       "borg-relay:relay_main.grl"
       "borg-capture:capture_main.grl"
     )
+    if [ "$(uname -s)" = "Linux" ]; then
+      pairs+=("borg-display:display_main.grl")
+    fi
     built=0
     for pair in "${pairs[@]}"; do
       bin_name="${pair%%:*}"
@@ -205,17 +212,12 @@ case "$cmd" in
       mv -f "$libdir/$name.new" "$libdir/$name"
       echo "Installed $libdir/$name"
     done
-    for b in borg borgd borg-relay borg-capture; do
+    for b in borg borgd borg-relay borg-capture borg-display; do
       install_atomic "$BORG_OUT_DIR/$b" "$b"
     done
     for h in borg-capture-hud borg-evdev borg-cua-linux; do
       install_atomic "$REPO_ROOT/native/dist/bin/$h" "$h"
     done
-    if [ -x "$REPO_ROOT/native/dist/bin/borg-display" ]; then
-      install_atomic "$REPO_ROOT/native/dist/bin/borg-display" "borg-display"
-    else
-      install_atomic "$REPO_ROOT/target/release/borg-display" "borg-display"
-    fi
     pydir="$prefix/share/borg/python"
     mkdir -p "$pydir"
     for py in borg_worker.py borg_sdk.py protocol.py borg_worker_bun.js; do

@@ -1,0 +1,203 @@
+module display_test;
+
+// Unit tests for Grail `borg-display`: ResetGate contract (4 cases), startup
+// zwp_text_input_manager_v3 global check (SDL 3.4.4 requirement), CLI parsing,
+// and temporary XKB Unicode keymap generation.
+
+use display_gpu;
+use display_keymap;
+use display_main;
+use ffi_display;
+use process;
+
+struct T {
+    passed: u64 = 0,
+    failed: u64 = 0
+}
+
+fn check(t: &mut T, cond: bool, msg: &str) {
+    if cond {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL: {msg}");
+    }
+}
+
+fn test_reset_gate_capture_rejected_on_readback_reset(t: &mut T) {
+    mut gate := display_gpu::ResetGate::new();
+    match gate.check(|| -> display_gpu::GpuErr!u32 { return 0; }) {
+        _: () => { check(t, true, "initial healthy check"); },
+        _: display_gpu::GpuErr => { check(t, false, "initial healthy check"); }
+    }
+    captured: display_gpu::GpuErr!u8[] = u8[1, 2, 3];
+    match gate.validate_capture(captured, || -> display_gpu::GpuErr!u32 { return 0x8255; }) {
+        _: u8[] => { check(t, false, "reset during readback must fail"); },
+        _: display_gpu::GpuErr => { check(t, true, "reset during readback rejected"); }
+    }
+    check(t, gate.lost, "gate must be latched lost");
+    mut probed_after_lost := false;
+    captured2: display_gpu::GpuErr!u8[] = u8[4];
+    match gate.validate_capture(captured2, || -> display_gpu::GpuErr!u32 {
+        probed_after_lost = true;
+        return 0;
+    }) {
+        _: u8[] => { check(t, false, "latched gate must stay failed"); },
+        _: display_gpu::GpuErr => { check(t, true, "latched gate stays failed"); }
+    }
+    check(t, !probed_after_lost, "must not probe lost GL context");
+}
+
+fn test_reset_gate_probe_failure_is_not_healthy(t: &mut T) {
+    mut gate := display_gpu::ResetGate::new();
+    match gate.check(|| -> display_gpu::GpuErr!u32 {
+        return display_gpu::GpuErr { msg: "context probe unavailable".to_string() };
+    }) {
+        _: () => { check(t, false, "probe failure must return error"); },
+        _: display_gpu::GpuErr => { check(t, true, "probe failure rejected"); }
+    }
+    check(t, gate.lost, "probe failure must latch lost");
+    mut probed_again := false;
+    match gate.check(|| -> display_gpu::GpuErr!u32 {
+        probed_again = true;
+        return 0;
+    }) {
+        _: () => { check(t, false, "unknown health stays unsafe"); },
+        _: display_gpu::GpuErr => { check(t, true, "unknown health stays unsafe"); }
+    }
+    check(t, !probed_again, "must not probe after probe failure");
+}
+
+fn test_reset_gate_healthy_and_readback_error_preserved(t: &mut T) {
+    mut gate := display_gpu::ResetGate::new();
+    ok_cap: display_gpu::GpuErr!u8[] = u8[1];
+    match gate.validate_capture(ok_cap, || -> display_gpu::GpuErr!u32 { return 0; }) {
+        b: u8[] => { check(t, b.len() == 1 && b[0] == 1, "healthy capture preserved"); },
+        _: display_gpu::GpuErr => { check(t, false, "healthy capture should succeed"); }
+    }
+    err_cap: display_gpu::GpuErr!u8[] = display_gpu::GpuErr { msg: "readback failed".to_string() };
+    match gate.validate_capture(err_cap, || -> display_gpu::GpuErr!u32 { return 0; }) {
+        _: u8[] => { check(t, false, "readback error must be preserved"); },
+        e: display_gpu::GpuErr => { check(t, e.msg.bytes() == b"readback failed", "original readback error preserved"); }
+    }
+    check(t, !gate.lost, "readback error without reset keeps gate healthy");
+}
+
+fn test_reset_gate_blocks_all_reset_codes_and_latches(t: &mut T) {
+    codes := u32[0x8253, 0x8254, 0x8255];
+    for status in codes {
+        mut gate := display_gpu::ResetGate::new();
+        match gate.check(|| -> display_gpu::GpuErr!u32 { return 0; }) {
+            _: () => {},
+            _: display_gpu::GpuErr => { check(t, false, "initial ok"); }
+        }
+        mut rendered := false;
+        match gate.check(|| -> display_gpu::GpuErr!u32 { return status; }) {
+            _: () => { rendered = true; },
+            _: display_gpu::GpuErr => {}
+        }
+        check(t, !rendered, "reset must block rendering");
+        check(t, gate.lost, "reset must latch lost");
+        mut touched := false;
+        match gate.check(|| -> display_gpu::GpuErr!u32 { touched = true; return 0; }) {
+            _: () => { check(t, false, "latched gate must fail"); },
+            _: display_gpu::GpuErr => { check(t, !touched, "latched gate must not touch GL context"); }
+        }
+    }
+}
+
+// SDL 3.4.4 refuses SDL_StartTextInput without this registry global (version 1).
+fn test_startup_advertises_text_input_v3(t: &mut T) {
+    mut err := ffi_display::zero_bytes(256);
+    wl := unsafe { ffi_display::bd_wl_create(0, err.cptr_mut(), 256) };
+    check(t, wl != 0, "bd_wl_create succeeds without GPU");
+    if wl != 0 {
+        mut ver := ffi_display::U32Out {};
+        ti_c := ffi_display::cstring(b"zwp_text_input_manager_v3");
+        has := unsafe { ffi_display::bd_wl_has_global(wl, ti_c.cstr(), &mut ver) };
+        check(t, has == 1, "zwp_text_input_manager_v3 registered");
+        check(t, ver.value == 1, "zwp_text_input_manager_v3 version == 1");
+        unsafe { ffi_display::bd_wl_destroy(wl); }
+    }
+}
+
+fn test_cli_arg_parsing(t: &mut T) {
+    v_args := string["--version".to_string()];
+    match display_main::parse_cli_args(&v_args) {
+        a: display_main::DisplayArgs => { check(t, a.show_version, "--version parsed"); },
+        _: display_main::CliErr => { check(t, false, "--version should succeed"); }
+    }
+
+    ok_args := string[
+        "--socket".to_string(), "borg-test-1".to_string(),
+        "--control".to_string(), "/tmp/ctrl".to_string(),
+        "--size".to_string(), "1280x720".to_string(),
+        "--render-node".to_string(), "auto".to_string()
+    ];
+    match display_main::parse_cli_args(&ok_args) {
+        a: display_main::DisplayArgs => {
+            check(t, a.socket.bytes() == b"borg-test-1", "socket parsed");
+            check(t, a.control.bytes() == b"/tmp/ctrl", "control parsed");
+            check(t, a.width == 1280 && a.height == 720, "size parsed");
+            match a.render_node {
+                None => { check(t, true, "render-node auto -> None"); },
+                Some(_) => { check(t, false, "render-node auto must be None"); }
+            }
+        },
+        _: display_main::CliErr => { check(t, false, "valid args should succeed"); }
+    }
+
+    bad_size := string[
+        "--socket".to_string(), "s".to_string(),
+        "--control".to_string(), "/tmp/c".to_string(),
+        "--size".to_string(), "32x32".to_string()
+    ];
+    match display_main::parse_cli_args(&bad_size) {
+        _: display_main::DisplayArgs => { check(t, false, "32x32 must fail"); },
+        _: display_main::CliErr => { check(t, true, "32x32 rejected"); }
+    }
+}
+
+fn test_xkb_utf8_and_temp_keymap(t: &mut T) {
+    cps := display_keymap::decode_utf8("Aé€\n\t".bytes());
+    check(t, cps.len() == 5, "utf8 decoded 5 codepoints");
+    check(t, cps[0] == 0x41 && cps[1] == 0xe9 && cps[2] == 0x20ac && cps[3] == 10 && cps[4] == 9, "utf8 values exact");
+
+    match display_keymap::build_temporary_keymap_str(&cps) {
+        km: string => {
+            check(t, km.len() > 40, "temp keymap generated");
+            mut mgr := match display_keymap::XkbManager::new_default() {
+                m: display_keymap::XkbManager => m,
+                _: display_keymap::KeymapErr => {
+                    check(t, false, "default xkb keymap loads");
+                    return;
+                }
+            };
+            match mgr.load_keymap_string(&km) {
+                _: () => { check(t, true, "temp keymap compiles with libxkbcommon"); },
+                _: display_keymap::KeymapErr => { check(t, false, "temp keymap must compile"); }
+            }
+            match mgr.restore_default() {
+                _: () => { check(t, true, "default keymap restores cleanly"); },
+                _: display_keymap::KeymapErr => { check(t, false, "restore default must succeed"); }
+            }
+            mgr.destroy();
+        },
+        _: display_keymap::KeymapErr => { check(t, false, "build_temporary_keymap_str failed"); }
+    }
+}
+
+fn main() {
+    mut t := T {};
+    test_reset_gate_capture_rejected_on_readback_reset(&mut t);
+    test_reset_gate_probe_failure_is_not_healthy(&mut t);
+    test_reset_gate_healthy_and_readback_error_preserved(&mut t);
+    test_reset_gate_blocks_all_reset_codes_and_latches(&mut t);
+    test_startup_advertises_text_input_v3(&mut t);
+    test_cli_arg_parsing(&mut t);
+    test_xkb_utf8_and_temp_keymap(&mut t);
+    println(f"display_test: {t.passed} passed, {t.failed} failed");
+    if t.failed > 0 {
+        process::exit(1);
+    }
+}

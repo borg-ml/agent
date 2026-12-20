@@ -1,6 +1,6 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
-# Build all 4 Borg release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`).
+# Build all 5 Borg release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`, `borg-display`).
 bins:
     ./borg/tools/build.sh bins --release
 
@@ -36,12 +36,11 @@ e2e:
     python3 tests/test_borg_multibin_e2e.py
     python3 tests/test_borg_bad_net_chaos.py
 
-# Verify the headless Wayland compositor sidecar (`crates/borg-display`).
+# Verify the headless Wayland compositor (`borg/src/display/`, `native/borg_display_ffi/`).
 display-verify:
-    cargo fmt --all -- --check
-    cargo check --workspace --all-targets --locked
-    cargo clippy --workspace --all-targets --locked -- -D warnings
-    cargo deny check
+    ./borg/tools/build.sh build -o borg/build/borg-display borg/src/bin/display_main.grl
+    ./borg/tools/build.sh test display_test
+    BORG_DISPLAY_BIN="$PWD/borg/build/borg-display" ./native/borg_display_ffi/build.sh test
 
 # Full repository verification.
 verify: display-verify proto-test client-test bins test test-release e2e
@@ -62,14 +61,12 @@ release version="":
 release-minor version="":
     ./scripts/release.sh --minor {{ quote(version) }}
 
-# Install Borg release binaries + borg-display into ~/.local. borgd upgrades when idle.
+# Install Borg release binaries (including `borg-display`) into ~/.local. borgd upgrades when idle.
 install:
-    cargo build --release -p borg-display --locked
     ./borg/tools/build.sh install --release
 
 # Aliases kept for scripts that call `just cli` / `just cli-dev`.
 cli: install
 
 cli-dev:
-    cargo build -p borg-display --locked
     ./borg/tools/build.sh install
