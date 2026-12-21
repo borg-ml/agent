@@ -745,6 +745,89 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
     check(t, rc.contains("<conversation-summary>") && rc.contains("</conversation-summary>") && rc.contains("COMPACT_ANCHOR_SUMMARY") && rc.contains("POST_COMPACT_TURN") && !rc.contains("OLD_PRE_COMPACT_MSG"), "handoff: anchors at latest CompactionSummary and closes tag");
 }
 
+fn history_query_and_index(t: &mut Tally, dir: &str) {
+    fs::create_dir_all(dir.bytes()) ?? ();
+    store := open_store(dir);
+    check(t, store != 0, "hist: store opened");
+    s1_id := new_session();
+    s2_id := new_session();
+    check(t, upsert(store, &s1_id, "/root"), "hist: upsert s1");
+    check(t, upsert(store, &s2_id, "/root"), "hist: upsert s2");
+    sid1_s := s1_id.uuid.format();
+    sid2_s := s2_id.uuid.format();
+    sid1 := &sid1_s;
+    sid2 := &sid2_s;
+
+    mut p1 := rt_context::PromptProjector::new(rt_context::StaticPrefix::new("sys", "", rt_context::ToolSchema[]), 100000);
+    s1 := p1.record(store, sid1, rt_context::ContextMessage::text(.User, "alpha needle first prompt")).expect("m1");
+    _ := p1.record(store, sid1, rt_context::ContextMessage {
+        role: .Assistant,
+        parts: [rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: "call_h1".to_string(), tool_name: "exec".to_string(), args_json: "{\"cmd\":\"echo zulu\"}".to_string() })],
+        seq: 0
+    }).expect("m2");
+    mut big_secret := "SECRET_OUTPUT_42_OMEGA ".to_string();
+    for _ in 400 {
+        big_secret.append("padding_chunk ");
+    }
+    s3 := p1.record(store, sid1, rt_context::ContextMessage {
+        role: .ToolResult,
+        parts: [rt_context::ContextPart::ToolOutput(rt_context::ToolOutputPart { call_id: "call_h1".to_string(), content: big_secret, is_error: false, truncated: false })],
+        seq: 0
+    }).expect("m3");
+    _ := p1.record(store, sid1, rt_context::ContextMessage::text(.Assistant, "done with first task")).expect("m4");
+    _ := p1.record(store, sid1, rt_context::ContextMessage::text(.User, "second prompt after work")).expect("m5");
+
+    // Microcompact clears call_h1 in the live window and commit_compaction folds early messages,
+    // yet query_history must still recover both the original prompt and the cleared tool output.
+    _ := p1.microcompact(store, sid1, 0, 100, &string[]).expect("mc");
+    _ := p1.commit_compaction(store, sid1, "summary checkpoint", 4, s3).expect("cc");
+
+    mut p2 := rt_context::PromptProjector::new(rt_context::StaticPrefix::new("sys", "", rt_context::ToolSchema[]), 100000);
+    _ := p2.record(store, sid2, rt_context::ContextMessage::text(.User, "cross session token PHOENIX_99")).expect("s2m1");
+
+    // Lexical lookup recovers cleared tool output from the durable journal.
+    mut q1 := rt_context::HistoryQuery::default();
+    q1.text = "SECRET_OUTPUT_42_OMEGA".to_string();
+    r1 := rt_context::query_history(store, sid1, &q1).expect("q1");
+    check(t, (r1.get("returned").and_then(|v| v.as_i64()) ?? 0) == 1, "hist: recovered microcompacted tool output");
+    h1 := r1.get("hits").and_then(|v| v.at(0));
+    check(t, (h1.and_then(|v| v.get("actor")).and_then(|v| v.as_str()) ?? "") == "tool", "hist: tool output actor=tool");
+    check(t, (h1.and_then(|v| v.get("sequence")).and_then(|v| v.as_i64()) ?? 0) == s3.i64(), "hist: tool output sequence matches");
+
+    // Regex + prefilter lookup.
+    mut q2 := rt_context::HistoryQuery::default();
+    q2.mode = "regex".to_string();
+    q2.prefilter = "SECRET".to_string();
+    q2.text = "SECRET_[A-Z]+_[0-9]+_OMEGA".to_string();
+    r2 := rt_context::query_history(store, sid1, &q2).expect("q2");
+    check(t, (r2.get("returned").and_then(|v| v.as_i64()) ?? 0) == 1, "hist: regex+prefilter matched");
+
+    // Exact event_id lookup with expand_payloads recovers compacted first prompt.
+    mut q3 := rt_context::HistoryQuery::default();
+    q3.event_id = f"{sid1}:{s1}";
+    q3.expand_payloads = true;
+    r3 := rt_context::query_history(store, sid1, &q3).expect("q3");
+    check(t, (r3.get("returned").and_then(|v| v.as_i64()) ?? 0) == 1, "hist: exact event_id lookup");
+
+    // all_sessions=true finds event from sid2.
+    mut q4 := rt_context::HistoryQuery::default();
+    q4.text = "PHOENIX_99".to_string();
+    q4.all_sessions = true;
+    r4 := rt_context::query_history(store, sid1, &q4).expect("q4");
+    check(t, (r4.get("returned").and_then(|v| v.as_i64()) ?? 0) == 1, "hist: all_sessions found other session");
+    check(t, (r4.get("hits").and_then(|v| v.at(0)).and_then(|v| v.get("session_id")).and_then(|v| v.as_str()) ?? "") == sid2_s, "hist: all_sessions reports hit session_id");
+
+    // history_index pagination with after_sequence.
+    idx1 := rt_context::history_index(store, sid1, 0, 2).expect("idx1");
+    check(t, (idx1.get("documents").map(|v| v.len()) ?? 0) == 2, "hist: index page 1 has 2 docs");
+    check(t, (idx1.get("has_more").and_then(|v| v.as_bool()) ?? false), "hist: index page 1 has_more");
+    nxt := (idx1.get("next_after_sequence").and_then(|v| v.as_i64()) ?? 0).u64();
+    idx2 := rt_context::history_index(store, sid1, nxt, 20).expect("idx2");
+    check(t, (idx2.get("documents").map(|v| v.len()) ?? 0) >= 3, "hist: index page 2 continues from cursor");
+
+    unsafe { ffi_store::borg_store_close(store); }
+}
+
 fn main() -> u64 {
     mut t := Tally { passed: 0, failed: 0 };
     mut me: ffi_sys::BorgProcId;
@@ -757,6 +840,7 @@ fn main() -> u64 {
     prefix_cache(&mut t);
     compaction(&mut t, &f"{dir}/ctx");
     sota_compaction_persistence(&mut t, &f"{dir}/sota");
+    history_query_and_index(&mut t, &f"{dir}/hist");
     supervisor(&mut t, &f"{dir}/sup");
     goals_plans(&mut t, &f"{dir}/goal");
     team_bus(&mut t, &f"{dir}/bus");

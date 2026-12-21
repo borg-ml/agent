@@ -971,6 +971,8 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
         "create_goal" => { return "Create goal".bytes().copy(); },
         "update_goal" => { return "Update goal".bytes().copy(); },
         "get_plan" => { return "Read plan".bytes().copy(); },
+        "query_history" => { return "Search history".bytes().copy(); },
+        "history_index" => { return "Read history index".bytes().copy(); },
         "update_plan" => { return "Update plan".bytes().copy(); },
         "list_extensions" | "reload_extensions" => { return "Manage extensions".bytes().copy(); },
         "manage_subagents" => { return "Manage agents".bytes().copy(); },

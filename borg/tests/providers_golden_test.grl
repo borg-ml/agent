@@ -1739,11 +1739,42 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
     );
 }
 
+fn acp_resume_suite(t: &mut Suite) {
+    // 1. Agent advertising sessionCapabilities.resume uses `session/resume`.
+    mut c1 := prov_acp::AcpClient::new(prov_acp::antigravity());
+    _ := c1.initialize("borgd/test");
+    mut evs := prov_acp::AcpEvent[];
+    c1.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"Antigravity ACP Server\"},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}},\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":true}}}}}}".bytes(), &mut evs);
+    t.check(c1.resume_support && c1.load_session_support, "acp_resume: parses resume & loadSession capabilities");
+    req1 := c1.resume_session(b"conv-123", b"/tmp", &prov_acp::McpServerSpec[], b"sys");
+    t.check(req1.bytes().find(b"\"method\":\"session/resume\"").is_some(), "acp_resume: sends session/resume when supported");
+    t.check(req1.bytes().find(b"\"sessionId\":\"conv-123\"").is_some(), "acp_resume: includes target sessionId");
+    evs.clear();
+    c1.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"conv-123\",\"models\":{\"availableModels\":[{\"modelId\":\"gemini-4-neon-high\"}]}}}".bytes(), &mut evs);
+    t.check(c1.session_id == "conv-123", "acp_resume: stores resumed sessionId");
+    t.check(c1.models.len() == 1, "acp_resume: parses models from session/resume response");
+
+    // 2. Agent advertising only loadSession uses `session/load`, ignores replayed updates, and keeps pending_resume_id if response omits sessionId.
+    mut c2 := prov_acp::AcpClient::new(prov_acp::antigravity());
+    _ := c2.initialize("borgd/test");
+    evs.clear();
+    c2.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}".bytes(), &mut evs);
+    t.check(!c2.resume_support && c2.load_session_support, "acp_load: parses loadSession without resume");
+    req2 := c2.resume_session(b"conv-456", b"/tmp", &prov_acp::McpServerSpec[], b"sys");
+    t.check(req2.bytes().find(b"\"method\":\"session/load\"").is_some(), "acp_load: sends session/load fallback");
+    evs.clear();
+    c2.handle("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"conv-456\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"historical replay\"}}}}".bytes(), &mut evs);
+    t.check(evs.len() == 0, "acp_load: ignores replayed historical session/update during load");
+    c2.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}".bytes(), &mut evs);
+    t.check(c2.session_id == "conv-456", "acp_load: retains requested sessionId when result omits it");
+}
+
 fn main() -> u64 {
     mut t := Suite { root: fixture_root(), passed: 0, failed: 0 };
     anthropic_suite(&mut t);
     openai_suite(&mut t);
     acp_suite(&mut t);
+    acp_resume_suite(&mut t);
     mcp_suite(&mut t);
     reasoning_compaction_cache_suite(&mut t);
     refusal_fallback_suite(&mut t);

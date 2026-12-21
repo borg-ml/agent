@@ -623,6 +623,7 @@ fn main() -> u64 {
     test_warm_acp_and_provider_config(&mut t, &mock);
     test_acp_image_steer_and_local_images(&mut t, &mock);
     test_subagent_uncapped_returns_and_acp_step_separation(&mut t, &mock);
+    test_acp_resume_and_history_tools(&mut t, &mock);
     mc.close(2000);
     check(&mut t, open_fds() == fds_before, f"no leaked descriptors ({open_fds()} vs {fds_before})");
     println(f"daemon_e2e_test: {t.passed} passed, {t.failed} failed");
@@ -3094,5 +3095,90 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
 
     c.free();
     d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// End-to-end verification of:
+//  1. ACP `session/resume` across a real Daemon restart (zero portable handoff on resume),
+//  2. Transparent fallback to `session/new` + portable handoff when `session/resume` fails, and
+//  3. Live `query_history`, `history_index`, and Code Mode `borg.history(...)` over durable context/journal.db.
+fn test_acp_resume_and_history_tools(t: &mut Tally, mock: &str) {
+    root := tmp_root("acp_resume_hist");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    data := f"{root}/data";
+    py_path := f"{root}/mock_acp_resume.py";
+    log_path := f"{root}/acp_log.jsonl";
+    script := "import json, sys\nmode = sys.argv[1]\nlog_path = sys.argv[2]\nsid = 's-persist-1'\ndef send(o):\n    sys.stdout.write(json.dumps(o) + '\\n')\n    sys.stdout.flush()\ndef rec(o):\n    with open(log_path, 'a', encoding='utf-8') as f:\n        f.write(json.dumps(o) + '\\n')\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid, meth, params = m.get('id'), m.get('method', ''), m.get('params') or {}\n    rec({'method': meth, 'sessionId': params.get('sessionId', ''), 'prompt': params.get('prompt', [])})\n    if meth == 'initialize':\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'Mock ACP Resume'},'agentCapabilities':{'loadSession':True,'sessionCapabilities':{'resume':{}}}}})\n    elif meth == 'session/new':\n        sid = 's-new-fallback' if mode == 'reject_resume' else 's-persist-1'\n        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'models':{'availableModels':[{'modelId':'gemini-4-neon-high'}]}}})\n    elif meth == 'session/resume':\n        if mode == 'reject_resume':\n            send({'jsonrpc':'2.0','id':mid,'error':{'code':-32603,'message':'Failed to read session'}})\n        else:\n            sid = params.get('sessionId', sid)\n            send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'models':{'availableModels':[{'modelId':'gemini-4-neon-high'}]}}})\n    elif meth == 'session/set_model':\n        send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'TURN_OK_' + sid}}}})\n        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
+    fs::write(py_path.bytes(), script.bytes()) ?? ();
+
+    // Daemon 1: turn 1 creates ACP session `s-persist-1`.
+    mut cfg1 := daemon_cfg(&data, mock);
+    cfg1.acp_cmd = f"python3 {py_path} ok {log_path}";
+    mut d1 := rt_daemon::Daemon::start(cfg1).expect("d1 start");
+    mut raw := u8[0; 16];
+    raw[0] = 0x71;
+    raw[15] = 0x01;
+    si1 := d1.create_session(&raw, f"{root}/ws".bytes(), b"resume", b"gemini", b"gemini-4-neon").expect("s1");
+    d1.submit_prompt(si1, b"UNIQUE_TURN_ONE_MARKER", false);
+    mut done1 := false;
+    dead1 := now() + 10000;
+    while now() < dead1 {
+        d1.step(10);
+        if !d1.session_busy(si1) { done1 = true; break; }
+    }
+    check(t, done1, "acp_resume_e2e: turn 1 settled");
+    d1.shutdown();
+
+    // Daemon 2 (after restart on same data_dir): turn 2 MUST call session/resume with `s-persist-1`
+    // and send ONLY the raw turn 2 prompt (no `Borg canonical provider context v2` handoff).
+    fs::write(log_path.bytes(), b"") ?? ();
+    mut cfg2 := daemon_cfg(&data, mock);
+    cfg2.acp_cmd = f"python3 {py_path} ok {log_path}";
+    mut d2 := rt_daemon::Daemon::start(cfg2).expect("d2 start");
+    si2 := d2.session_index(&raw).expect("s2 reloaded");
+    d2.submit_prompt(si2, b"UNIQUE_TURN_TWO_MARKER", false);
+    mut done2 := false;
+    dead2 := now() + 10000;
+    while now() < dead2 {
+        d2.step(10);
+        if !d2.session_busy(si2) { done2 = true; break; }
+    }
+    check(t, done2, "acp_resume_e2e: turn 2 settled after daemon restart");
+    log2 := fs::read(log_path.bytes()) ?? u8[];
+    check(t, contains(&log2, b"\"method\": \"session/resume\""), f"acp_resume_e2e: sent session/resume (log={log2.text()})");
+    check(t, contains(&log2, b"\"sessionId\": \"s-persist-1\""), "acp_resume_e2e: resumed exact persisted sessionId");
+    check(t, !contains(&log2, b"\"method\": \"session/new\""), "acp_resume_e2e: skipped session/new on successful resume");
+    check(t, !contains(&log2, b"Borg canonical provider context v2"), "acp_resume_e2e: skipped lossy portable handoff on resume");
+    check(t, contains(&log2, b"UNIQUE_TURN_TWO_MARKER"), "acp_resume_e2e: delivered turn 2 prompt");
+
+    // Verify Code Mode `borg.history(...)`, `borg.query_history(...)`, and `borg.history_index(...)` live on the daemon.
+    (cm_ok, cm_out) := d2.dispatch_tool(
+        si2,
+        b"runtime_exec",
+        b"{\"code\":\"h = borg.history('UNIQUE_TURN_ONE_MARKER')\\nq = borg.query_history(text='UNIQUE_TURN_TWO_MARKER')\\nidx = borg.history_index(0, 10)\\nprint(h['returned'], q['returned'], len(idx['documents']))\"}"
+    );
+    check(t, cm_ok && contains(cm_out.bytes(), b"1 1 "), f"acp_resume_e2e: Code Mode borg.history/query_history/history_index returned hits ({cm_out})");
+    d2.shutdown();
+
+    // Daemon 3: mock ACP rejects `session/resume`; daemon must fall back cleanly to `session/new` + canonical handoff.
+    fs::write(log_path.bytes(), b"") ?? ();
+    mut cfg3 := daemon_cfg(&data, mock);
+    cfg3.acp_cmd = f"python3 {py_path} reject_resume {log_path}";
+    mut d3 := rt_daemon::Daemon::start(cfg3).expect("d3 start");
+    si3 := d3.session_index(&raw).expect("s3 reloaded");
+    d3.submit_prompt(si3, b"UNIQUE_TURN_THREE_FALLBACK", false);
+    mut done3 := false;
+    dead3 := now() + 10000;
+    while now() < dead3 {
+        d3.step(10);
+        if !d3.session_busy(si3) { done3 = true; break; }
+    }
+    check(t, done3, "acp_resume_e2e: turn 3 settled after resume rejection fallback");
+    log3 := fs::read(log_path.bytes()) ?? u8[];
+    check(t, contains(&log3, b"\"method\": \"session/resume\""), "acp_resume_e2e: attempted session/resume first");
+    check(t, contains(&log3, b"\"method\": \"session/new\""), "acp_resume_e2e: fell back to session/new on error");
+    check(t, contains(&log3, b"Borg canonical provider context v2"), "acp_resume_e2e: replayed canonical handoff on fallback");
+    d3.shutdown();
+
     rm_rf(root.bytes());
 }

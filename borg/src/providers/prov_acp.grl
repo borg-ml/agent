@@ -254,7 +254,10 @@ pub struct AcpClient {
     pub session_id: string,
     pub image_support: bool,
     pub append_support: bool,
+    pub resume_support: bool,
+    pub load_session_support: bool,
     pub supports_compact: bool,
+    pending_resume_id: string,
     // `agentInfo.name` from `initialize` ("Antigravity ACP Server" for `agy`).
     pub agent_name: string,
     pub context_size: u64,
@@ -358,7 +361,10 @@ impl AcpClient {
             session_id: "".text(),
             image_support: false,
             append_support: false,
+            resume_support: false,
+            load_session_support: false,
             supports_compact: false,
+            pending_resume_id: "".text(),
             agent_name: "".text(),
             context_size: 0,
             current_mode: "".text(),
@@ -410,7 +416,13 @@ impl AcpClient {
         self.request("initialize", p.value())
     }
 
-    pub fn new_session(&mut self, cwd: &[u8], servers: &McpServerSpec[], system: &[u8]) -> string {
+    fn session_setup_params(
+        &mut self,
+        cwd: &[u8],
+        servers: &McpServerSpec[],
+        system: &[u8],
+        is_resume: bool
+    ) -> prov_types::JsonObject {
         mut list := json::Value[];
         for s in servers {
             mut args := json::Value[];
@@ -443,11 +455,35 @@ impl AcpClient {
                 mut meta := prov_types::JsonObject::new();
                 meta.set(&self.vendor.meta_key, vendor.value());
                 p.set("_meta", meta.value());
-            } else {
+            } else if !is_resume {
                 self.system_prefix = system.text();
             }
         }
+        p
+    }
+
+    pub fn new_session(&mut self, cwd: &[u8], servers: &McpServerSpec[], system: &[u8]) -> string {
+        self.pending_resume_id = "".text();
+        p := self.session_setup_params(cwd, servers, system, false);
         self.request("session/new", p.value())
+    }
+
+    // Resumes an existing ACP session (`session/resume` when advertised, else `session/load`).
+    // Clears `session_id` while loading so any replayed historical `session/update` notifications
+    // from `session/load` are ignored instead of emitted into the live turn.
+    pub fn resume_session(
+        &mut self,
+        session_id: &[u8],
+        cwd: &[u8],
+        servers: &McpServerSpec[],
+        system: &[u8]
+    ) -> string {
+        self.pending_resume_id = session_id.text();
+        self.session_id = "".text();
+        mut p := self.session_setup_params(cwd, servers, system, true);
+        p.str("sessionId", session_id);
+        method := if self.resume_support { "session/resume" } else { "session/load" };
+        self.request(method, p.value())
     }
 
     // Muse-style agents select the model through the `model` config option.
@@ -794,6 +830,13 @@ impl AcpClient {
                 if let Some(pc) = caps.get("promptCapabilities") {
                     self.image_support = pc.get("image").and_then(|v| v.as_bool()) ?? false;
                 }
+                self.load_session_support = (caps.get("loadSession").and_then(|v| v.as_bool()) ?? false)
+                    || (caps.get("load_session").and_then(|v| v.as_bool()) ?? false);
+                if let Some(sc) = caps.get("sessionCapabilities") {
+                    self.resume_support = sc.get("resume").is_some();
+                } else if let Some(sc) = caps.get("session_capabilities") {
+                    self.resume_support = sc.get("resume").is_some();
+                }
                 if let Some(meta) = caps.get("_meta") {
                     if let Some(vendor) = meta.get(&self.vendor.meta_key) {
                         if let Some(sp) = vendor.get("systemPrompt") {
@@ -803,8 +846,10 @@ impl AcpClient {
                     }
                 }
             }
-        } else if method == "session/new" {
-            self.session_id = prov_types::text_of(r, "sessionId");
+        } else if (method == "session/new") || (method == "session/resume") || (method == "session/load") {
+            sid := prov_types::text_of(r, "sessionId");
+            self.session_id = if sid.len() > 0 { sid } else { self.pending_resume_id.bytes().text() };
+            self.pending_resume_id = "".text();
             self.prompt_id = 0;
             self.turn_text = "".text();
             self.step_text = "".text();

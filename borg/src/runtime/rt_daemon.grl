@@ -1599,6 +1599,7 @@ $copy enum AcpStage {
     Init,
     WaitOldSession,
     WaitOldModel,
+    ResumeSession,
     Session,
     Mode,
     Model,
@@ -1767,6 +1768,7 @@ struct Turn {
     acp_pending_images: prov_types::ContentPart[],
     acp_pending_system: string,
     acp_pending_fresh: bool,
+    acp_force_fresh: bool,
     acp_pending_include_last: bool,
     acp_pending_steer: bool,
     acp_pending_want_model: string,
@@ -1854,6 +1856,7 @@ fn idle_turn() -> Turn {
         acp_pending_images: prov_types::ContentPart[],
         acp_pending_system: "".to_string(),
         acp_pending_fresh: false,
+        acp_force_fresh: false,
         acp_pending_include_last: false,
         acp_pending_steer: false,
         acp_pending_want_model: "".to_string(),
@@ -1967,6 +1970,10 @@ struct Session {
     acp_peak_context: u64,
     // Estimated inline media bytes accumulated in the live ACP session since last compaction/reset.
     acp_media_bytes: u64,
+    // Persisted ACP server session identity for lossless `session/resume` across daemon restarts.
+    acp_resume_id: string,
+    acp_resume_vendor: string,
+    acp_resume_cwd: string,
     // Commands and Python cells moved to the background when the user sent a message mid-run.
     bg_shells: BgShell[],
     bg_cells: BgCell[],
@@ -2998,6 +3005,8 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "create_goal".to_string(), description: "Create or replace this session's (or a target agent's) durable goal; wakes an idle target subagent.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"},\"replace\":{\"type\":\"boolean\"}},\"required\":[\"objective\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "update_goal".to_string(), description: "Update this session's (or a target agent's) durable goal status, objective, and/or token_budget. Set status to active to resume a paused goal. For your own blocked, complete, or cleared goal, ask the user to run /goal resume instead.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"paused\",\"complete\",\"blocked\",\"cleared\"]},\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "get_plan".to_string(), description: "Read this session's ordered plan.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "query_history".to_string(), description: "Search this session's lossless durable journal (including compacted/omitted messages and cleared tool outputs) with lexical/regex text, sequence range, event_id, actor, and kind filters; set all_sessions=true to search every session.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"lexical\",\"regex\"]},\"prefilter\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"},\"sequence\":{\"type\":\"integer\",\"minimum\":1},\"start_sequence\":{\"type\":\"integer\",\"minimum\":1},\"end_sequence\":{\"type\":\"integer\",\"minimum\":1},\"event_kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"actors\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"user\",\"assistant\",\"tool\",\"system\"]}},\"newest_first\":{\"type\":\"boolean\"},\"case_sensitive\":{\"type\":\"boolean\"},\"all_sessions\":{\"type\":\"boolean\"},\"session_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200},\"scan_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50000},\"expand_payloads\":{\"type\":\"boolean\"},\"max_payload_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":1048576}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "history_index".to_string(), description: "Read a bounded, sequence-cursored feed of normalized canonical journal documents for this session (or session_id). Resolve hits with query_history(event_id=..., expand_payloads=true) when full payload text is needed.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"after_sequence\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000},\"session_id\":{\"type\":\"string\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "update_plan".to_string(), description: "Replace the ordered plan; reuse item ids to keep items.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"blocked\",\"awaiting_review\",\"completed\"]}},\"required\":[\"content\",\"status\"]}},\"expected_revision\":{\"type\":\"integer\"}},\"required\":[\"plan\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers and running background jobs (py-N/js-N cells, sh-N commands).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "stop_watcher".to_string(), description: "Stop one watcher, or kill a background job by its watch_id (py-N, js-N, sh-N).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_id\":{\"type\":\"string\"}},\"required\":[\"watch_id\"]}".to_string() });
@@ -3845,6 +3854,9 @@ impl Daemon {
         mut context_used: u64 = 0;
         mut context_used_seq: u64 = 0;
         mut last_compact_duration_ms: u64 = 0;
+        mut acp_resume_id := "".to_string();
+        mut acp_resume_vendor := "".to_string();
+        mut acp_resume_cwd := "".to_string();
         mut has_saved_state := false;
         if let Some(raw) = read_file(&self.session_prefs_path(skey.bytes())) {
             if let Some(v) = prov_types::parse_json(&raw) {
@@ -3897,6 +3909,9 @@ impl Daemon {
                 context_used = jget_u64(&v, b"context_used", 0);
                 context_used_seq = jget_u64(&v, b"context_used_seq", 0);
                 last_compact_duration_ms = jget_u64(&v, b"last_compact_duration_ms", 0);
+                acp_resume_id = jget_str(&v, b"acp_resume_id");
+                acp_resume_vendor = jget_str(&v, b"acp_resume_vendor");
+                acp_resume_cwd = jget_str(&v, b"acp_resume_cwd");
                 if let Some(uv) = v.get("usage") {
                     u_calls = jget_u64(uv, b"calls", 0);
                     u_in = jget_u64(uv, b"input", 0);
@@ -3961,6 +3976,9 @@ impl Daemon {
             acp_reports_compaction: false,
             acp_peak_context: 0,
             acp_media_bytes: 0,
+            acp_resume_id,
+            acp_resume_vendor,
+            acp_resume_cwd,
             bg_shells: BgShell[],
             bg_cells: BgCell[],
             worker: tool_codemode::CodeWorker[],
@@ -4088,6 +4106,9 @@ impl Daemon {
             jm("context_used", jint(ctx_used)),
             jm("context_used_seq", jint(ctx_used_seq)),
             jm("last_compact_duration_ms", jint(s.last_compact_duration_ms)),
+            jm("acp_resume_id", jstr(s.acp_resume_id.bytes())),
+            jm("acp_resume_vendor", jstr(s.acp_resume_vendor.bytes())),
+            jm("acp_resume_cwd", jstr(s.acp_resume_cwd.bytes())),
             jm("usage", usage_v)
         ]));
         mkdir_p(&path_join(self.cfg.data_dir.bytes(), b"session-prefs"));
@@ -8902,6 +8923,7 @@ impl Daemon {
                 self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
                 self.sessions[si].turn.persistent_briefed = false;
+                self.clear_acp_resume(si);
                 turn := self.sessions[si].turn.id;
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"{label.text()} {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                 return true;
@@ -8919,6 +8941,7 @@ impl Daemon {
         match res {
             done: rt_context::CompactionCommit => {
                 self.cancel_warm(si);
+                self.clear_acp_resume(si);
                 now := mono_ms();
                 started := self.sessions[si].turn.compact.started_ms;
                 if !bg && (started > 0) && (now >= started) {
@@ -9859,6 +9882,7 @@ impl Daemon {
             } else {
                 if Daemon::is_poisoned_acp_error(b"", err_msg) {
                     self.close_acp_session(si);
+                    self.clear_acp_resume(si);
                 }
                 why := if err_msg.len() > 0 { err_msg } else { b"ACP compaction failed; full history preserved" };
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"Context compaction failed ({why.text()}).".bytes(), b"compaction_failed");
@@ -10090,6 +10114,7 @@ impl Daemon {
             return;
         }
         self.close_acp_session(si);
+        self.clear_acp_resume(si);
         self.sessions[si].turn.step_provider = self.provider_id(si);
         self.sessions[si].turn.step_model = self.sessions[si].model.bytes().text();
         match self.build_http(si) {
@@ -10579,6 +10604,7 @@ impl Daemon {
                 }
             } else {
                 self.close_acp_session(si);
+                self.clear_acp_resume(si);
                 if self.sessions[si].turn.login.is_none() && self.sessions[si].turn.key_login.is_none() {
                     self.balance_login(si);
                 }
@@ -10625,6 +10651,7 @@ impl Daemon {
             }
             self.drop_step(si);
             self.close_acp_session(si);
+            self.clear_acp_resume(si);
             self.sessions[si].turn.step_provider = "".to_string();
             self.sessions[si].turn.step_model = "".to_string();
             self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
@@ -10708,6 +10735,7 @@ impl Daemon {
         }
         if acp && prov_router::quota_exhausted(code) {
             self.close_acp_session(si);
+            self.clear_acp_resume(si);
             self.close_warm_acp();
         }
         self.fail_turn(si, why);
@@ -11397,6 +11425,7 @@ impl Daemon {
         self.sessions[si].turn.acp_pending_images.clear();
         self.sessions[si].turn.acp_pending_system = "".to_string();
         self.sessions[si].turn.acp_pending_fresh = false;
+        self.sessions[si].turn.acp_force_fresh = false;
         self.sessions[si].turn.acp_pending_include_last = false;
         self.sessions[si].turn.acp_pending_steer = false;
         self.sessions[si].turn.acp_pending_want_model = "".to_string();
@@ -11408,6 +11437,9 @@ impl Daemon {
         }
         turn := self.sessions[si].turn.id;
         self.cancel_mcp_cells_for(si, why);
+        if Daemon::is_poisoned_acp_error(b"", why) || self.sessions[si].turn.omit_images {
+            self.clear_acp_resume(si);
+        }
         if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.prompting() || ((self.sessions[si].turn.acp_stage != AcpStage::Idle) && (self.sessions[si].turn.acp_stage != AcpStage::Prompted)) || Daemon::is_poisoned_acp_error(b"", why) || self.sessions[si].turn.omit_images) {
             mut proc := self.sessions[si].acp.remove(0);
             if proc.client.prompting() {
@@ -11439,6 +11471,9 @@ impl Daemon {
         self.clear_acp_turn_state(si);
         self.sessions[si].turn.active = false;
         self.sessions[si].turn.phase = Phase::Idle;
+        if !self.is_acp(si) || ((self.sessions[si].acp.len() > 0) && !self.acp_vendor_matches(si)) {
+            self.clear_acp_resume(si);
+        }
         if (self.sessions[si].acp.len() > 0) && ((self.sessions[si].acp_auth_gen != self.acp_auth_gen) || (self.sessions[si].acp_ext_gen != self.ext_gen) || !self.is_acp(si) || !self.acp_vendor_matches(si)) {
             self.close_acp_session(si);
         }
@@ -12330,7 +12365,7 @@ impl Daemon {
     // Dispatches an approved turn tool: `exec` and `python` run non-blockingly so incoming user
     // messages can background them without blocking or killing the child process.
     fn start_or_execute_tool(&mut self, si: u64, c: &prov_types::ToolCall, conf: tool_cua::Confirmation?) {
-        if !Daemon::is_blocking_wait_tool_name(c.name.bytes()) && (c.name != "get_goal") && (c.name != "get_plan") && (c.name != "list_agents") && (c.name != "list_models") && (c.name != "list_watchers") {
+        if !Daemon::is_blocking_wait_tool_name(c.name.bytes()) && (c.name != "get_goal") && (c.name != "get_plan") && (c.name != "list_agents") && (c.name != "list_models") && (c.name != "list_watchers") && (c.name != "query_history") && (c.name != "history_index") {
             self.sessions[si].turn.ran_non_wait_tool = true;
         }
         if c.name == "exec" {
@@ -12781,6 +12816,9 @@ impl Daemon {
             }
             if op == b"inspect_image" {
                 return me.code_inspect_image(si, ctx, hargs);
+            }
+            if op == b"history" {
+                return me.code_tool(si, b"query_history", hargs);
             }
             if (op != b"borg_tool") && (op != b"mcp_call") {
                 return tool_codemode::HostReply::Unhandled;
@@ -13698,6 +13736,55 @@ impl Daemon {
 
     // Runs a tool the daemon serves itself rather than through tool_builtins; None for any
     // other name.
+    fn run_query_history(&self, si: u64, args: &json::Value) -> (bool, string) {
+        if self.ctx_store == 0 {
+            return (false, "lossless session history is unavailable".to_string());
+        }
+        sid_arg := jget_str(args, b"session_id");
+        target_sid := if sid_arg.len() > 0 { sid_arg } else { self.sessions[si].key.bytes().text() };
+        mut q := rt_context::HistoryQuery::default();
+        q.text = jget_str(args, b"text");
+        mode_s := jget_str(args, b"mode");
+        if mode_s.len() > 0 {
+            if (mode_s != "lexical") && (mode_s != "regex") {
+                return (false, f"unsupported query_history mode `{mode_s}` (expected `lexical` or `regex`)");
+            }
+            q.mode = mode_s;
+        }
+        q.prefilter = jget_str(args, b"prefilter");
+        q.event_id = jget_str(args, b"event_id");
+        q.sequence = jget_u64(args, b"sequence", 0);
+        q.start_sequence = jget_u64(args, b"start_sequence", 0);
+        q.end_sequence = jget_u64(args, b"end_sequence", 0);
+        q.event_kinds = jget_strs(args, b"event_kinds");
+        q.actors = jget_strs(args, b"actors");
+        q.newest_first = jget_bool(args, b"newest_first");
+        q.case_sensitive = jget_bool(args, b"case_sensitive");
+        q.all_sessions = jget_bool(args, b"all_sessions");
+        q.limit = jget_u64(args, b"limit", rt_context::DEFAULT_HISTORY_LIMIT);
+        q.scan_limit = jget_u64(args, b"scan_limit", rt_context::DEFAULT_HISTORY_SCAN_LIMIT);
+        q.expand_payloads = jget_bool(args, b"expand_payloads");
+        q.max_payload_bytes = jget_u64(args, b"max_payload_bytes", rt_context::DEFAULT_HISTORY_PAYLOAD_BYTES);
+        match rt_context::query_history(self.ctx_store, &target_sid, &q) {
+            v: json::Value => (true, json::to_text(&v)),
+            e: BorgError => (false, e.message)
+        }
+    }
+
+    fn run_history_index(&self, si: u64, args: &json::Value) -> (bool, string) {
+        if self.ctx_store == 0 {
+            return (false, "lossless session history is unavailable".to_string());
+        }
+        sid_arg := jget_str(args, b"session_id");
+        target_sid := if sid_arg.len() > 0 { sid_arg } else { self.sessions[si].key.bytes().text() };
+        after := jget_u64(args, b"after_sequence", 0);
+        limit := jget_u64(args, b"limit", rt_context::DEFAULT_HISTORY_INDEX_LIMIT);
+        match rt_context::history_index(self.ctx_store, &target_sid, after, limit) {
+            v: json::Value => (true, json::to_text(&v)),
+            e: BorgError => (false, e.message)
+        }
+    }
+
     fn run_daemon_tool(&mut self, si: u64, c: &prov_types::ToolCall, name: &string, args: &json::Value, conf: tool_cua::Confirmation?) -> (bool, string, json::Value[])? {
         no_images := json::Value[];
         if (name == "python") || (name == tool_codemode::RUNTIME_EXEC_TOOL) {
@@ -13723,6 +13810,14 @@ impl Daemon {
         }
         if name == "show_image" {
             return Some(self.show_image_with_pixels(si, args));
+        }
+        if name == "query_history" {
+            (o, text) := self.run_query_history(si, args);
+            return Some((o, text, no_images));
+        }
+        if name == "history_index" {
+            (o, text) := self.run_history_index(si, args);
+            return Some((o, text, no_images));
         }
         if is_coordination_tool(name.bytes()) {
             (o, text) := self.team_tool(si, name.bytes(), args);
@@ -17909,7 +18004,53 @@ impl Daemon {
         )
     }
 
-    fn acp_start_session(&mut self, si: u64) -> DaemonError!() {
+    fn clear_acp_resume(&mut self, si: u64) {
+        had := self.sessions[si].acp_resume_id.len() > 0;
+        self.sessions[si].acp_resume_id = "".to_string();
+        self.sessions[si].acp_resume_vendor = "".to_string();
+        self.sessions[si].acp_resume_cwd = "".to_string();
+        if had {
+            self.save_session_prefs(si);
+        }
+    }
+
+    fn record_acp_resume(&mut self, si: u64) {
+        if self.sessions[si].acp.len() == 0 {
+            return;
+        }
+        sid := self.sessions[si].acp[0].client.session_id.bytes().copy();
+        if sid.len() == 0 {
+            return;
+        }
+        vendor := self.acp_vendor(si).meta_key;
+        cwd := self.sessions[si].cwd.bytes().copy();
+        if (self.sessions[si].acp_resume_id.bytes() == sid)
+            && (self.sessions[si].acp_resume_vendor.bytes() == vendor.bytes())
+            && (self.sessions[si].acp_resume_cwd.bytes() == cwd) {
+            return;
+        }
+        self.sessions[si].acp_resume_id = sid.text();
+        self.sessions[si].acp_resume_vendor = vendor;
+        self.sessions[si].acp_resume_cwd = cwd.text();
+        self.save_session_prefs(si);
+    }
+
+    fn can_resume_acp_session(&self, si: u64) -> bool {
+        if self.sessions[si].turn.acp_force_fresh || self.sessions[si].turn.acp_pending_include_last {
+            return false;
+        }
+        if (self.sessions[si].turn.acp_pending_text.len() == 0) && (self.sessions[si].turn.acp_pending_images.len() == 0) {
+            return false;
+        }
+        if self.sessions[si].acp_resume_id.len() == 0 {
+            return false;
+        }
+        vendor := self.acp_vendor(si).meta_key;
+        (self.sessions[si].acp_resume_vendor.bytes() == vendor.bytes())
+            && (self.sessions[si].acp_resume_cwd.bytes() == self.sessions[si].cwd.bytes())
+    }
+
+    fn acp_start_new_session(&mut self, si: u64) -> DaemonError!() {
         if self.sessions[si].acp.len() == 0 {
             return derr(b"ACP agent is gone");
         }
@@ -17935,10 +18076,43 @@ impl Daemon {
         ()
     }
 
+    fn acp_start_session(&mut self, si: u64) -> DaemonError!() {
+        if self.sessions[si].acp.len() == 0 {
+            return derr(b"ACP agent is gone");
+        }
+        if self.can_resume_acp_session(si)
+            && (self.sessions[si].acp[0].client.resume_support || self.sessions[si].acp[0].client.load_session_support) {
+            resume_id := self.sessions[si].acp_resume_id.bytes().copy();
+            cwd := self.sessions[si].cwd.bytes().copy();
+            servers := self.acp_mcp_servers(self.sessions[si].key.bytes());
+            sys := self.sessions[si].turn.acp_pending_system.bytes().copy();
+            mut proc := self.sessions[si].acp.remove(0);
+            match proc.start_resume_session(&resume_id, &cwd, &servers, &sys) {
+                e: prov_router::NetError => {
+                    self.close_acp_async(&mut proc);
+                    self.sessions[si].acp_model = "".to_string();
+                    self.clear_acp_resume(si);
+                    return derr(f"ACP resume setup: {e.message}".bytes());
+                },
+                _ => {
+                    self.sessions[si].acp.push(proc);
+                    self.sessions[si].acp_peak_context = 0;
+                    self.sessions[si].acp_media_bytes = 0;
+                    self.sessions[si].turn.acp_need_new_session = false;
+                    self.sessions[si].turn.acp_stage = AcpStage::ResumeSession;
+                    self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
+                    return ();
+                }
+            }
+        }
+        self.acp_start_new_session(si)
+    }
+
     fn acp_advance_after_session(&mut self, si: u64) -> DaemonError!() {
         if self.sessions[si].acp.len() == 0 {
             return derr(b"ACP agent is gone");
         }
+        self.record_acp_resume(si);
         full := self.sessions[si].access == .FullAccess;
         fresh := self.sessions[si].turn.acp_pending_fresh;
         if self.is_muse(si) {
@@ -18303,6 +18477,8 @@ impl Daemon {
 
     fn handoff_turn_to_acp(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[], include_last: bool) {
         self.close_acp_session(si);
+        self.clear_acp_resume(si);
+        self.sessions[si].turn.acp_force_fresh = true;
         for ci in self.conns.len() {
             self.flush_peer(ci);
         }
@@ -18326,6 +18502,7 @@ impl Daemon {
         // A vendor transition (e.g. Muse <-> Gemini) must never reuse the previous vendor's child.
         if (self.sessions[si].acp.len() > 0) && !self.acp_vendor_matches(si) {
             self.close_acp_session(si);
+            self.clear_acp_resume(si);
         }
         // Without `--acp-cmd` the agent is Antigravity's `agy`, whose permission flag is fixed at
         // spawn: an access change restarts it.
@@ -18399,7 +18576,8 @@ impl Daemon {
                 } else if same_cmd && same_full && !self.is_muse(si) {
                     adopted_warm = true;
                     mut w := self.warm_acp.remove(0);
-                    need_sess := (servers.len() > 0) || (w.cwd.bytes() != cwd) || (w.skills_sig != live_skills_sig);
+                    want_resume := self.can_resume_acp_session(si);
+                    need_sess := want_resume || (servers.len() > 0) || (w.cwd.bytes() != cwd) || (w.skills_sig != live_skills_sig);
                     self.sessions[si].acp.push(w.proc);
                     self.sessions[si].acp_full = full;
                     self.sessions[si].acp_auth_gen = w.auth_gen;
@@ -18474,6 +18652,7 @@ impl Daemon {
     fn on_acp_setup_done(&mut self, si: u64, method: &[u8]) {
         if !self.is_acp(si) {
             self.close_acp_session(si);
+            self.clear_acp_resume(si);
             self.clear_acp_turn_state(si);
             self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
             if self.sessions[si].turn.login.is_none() && self.sessions[si].turn.key_login.is_none() {
@@ -18490,6 +18669,7 @@ impl Daemon {
                 pim.push(self.sessions[si].turn.acp_pending_images.remove(0));
             }
             self.close_acp_session(si);
+            self.clear_acp_resume(si);
             self.clear_acp_turn_state(si);
             self.sessions[si].turn.effort = self.clamp_model_effort(self.sessions[si].provider.bytes(), self.sessions[si].model.bytes(), self.sessions[si].effort.bytes());
             match self.acp_prompt_with_images_opts(si, &pt, &pim, inc, false) {
@@ -18509,6 +18689,14 @@ impl Daemon {
             } else {
                 self.acp_advance_after_session(si)
             }
+        } else if (st == AcpStage::ResumeSession) && ((method == b"session/resume") || (method == b"session/load")) {
+            self.sessions[si].turn.acp_pending_fresh = false;
+            self.sessions[si].acp_model = "".to_string();
+            self.acp_advance_after_session(si)
+        } else if (st == AcpStage::ResumeSession) && ((method == b"session/resume") || (method == b"session/load")) {
+            self.sessions[si].turn.acp_pending_fresh = false;
+            self.sessions[si].acp_model = "".to_string();
+            self.acp_advance_after_session(si)
         } else if (st == AcpStage::Session) && (method == b"session/new") {
             self.acp_advance_after_session(si)
         } else if (st == AcpStage::Mode) && (method == b"session/set_mode") {
@@ -18548,6 +18736,25 @@ impl Daemon {
                     if (st != AcpStage::Prompted) && (st != AcpStage::Idle) && (self.sessions[si].turn.acp_stage_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.acp_stage_deadline_ms) {
                         if (st == AcpStage::WaitOldModel) || (st == AcpStage::Mode) {
                             self.acp_skip_setup_step(si, st);
+                        } else if st == AcpStage::ResumeSession {
+                            self.clear_acp_resume(si);
+                            self.sessions[si].turn.acp_force_fresh = true;
+                            self.sessions[si].turn.acp_pending_fresh = true;
+                            pt := self.sessions[si].turn.acp_pending_text.bytes().copy();
+                            inc := self.sessions[si].turn.acp_pending_include_last;
+                            mut pim := prov_types::ContentPart[];
+                            while self.sessions[si].turn.acp_pending_images.len() > 0 {
+                                pim.push(self.sessions[si].turn.acp_pending_images.remove(0));
+                            }
+                            self.close_acp_session(si);
+                            self.sessions[si].turn.acp_stage = AcpStage::Idle;
+                            self.sessions[si].turn.acp_stage_deadline_ms = 0;
+                            match self.acp_prompt_with_images_opts(si, &pt, &pim, inc, false) {
+                                e: DaemonError => {
+                                    self.recover_turn(si, b"", e.message.bytes(), false, 0);
+                                },
+                                _ => {}
+                            }
                         } else {
                             self.close_acp_session(si);
                             self.sessions[si].turn.acp_stage = AcpStage::Idle;
@@ -19045,6 +19252,24 @@ impl Daemon {
                     };
                     if is_err {
                         self.acp_skip_setup_step(si, st);
+                        return;
+                    }
+                }
+                if st == AcpStage::ResumeSession {
+                    is_err := match &p {
+                        .ProviderError(_) => true,
+                        _ => false
+                    };
+                    if is_err {
+                        self.clear_acp_resume(si);
+                        self.sessions[si].turn.acp_force_fresh = true;
+                        self.sessions[si].turn.acp_pending_fresh = true;
+                        match self.acp_start_new_session(si) {
+                            e: DaemonError => {
+                                self.recover_turn(si, b"", e.message.bytes(), false, 0);
+                            },
+                            _ => {}
+                        }
                         return;
                     }
                 }
@@ -27339,7 +27564,7 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
     is_search := (raw_kind == b"search") || (raw_nm == b"search_files") || (raw_nm == b"grep") || (raw_nm == b"grep_search") || (raw_nm == b"find_by_name") || (raw_nm == b"glob");
     is_edit := (at.diff_path.len() > 0) || (raw_kind == b"edit") || (raw_kind == b"write") || (raw_nm == b"edit_file") || (raw_nm == b"write_file") || (raw_nm == b"replace_file_content") || (raw_nm == b"multi_replace_file_content") || (raw_nm == b"write_to_file");
     is_exec := (raw_kind == b"execute") || (raw_nm == b"run_command") || (raw_nm == b"exec") || (raw_nm == b"bash") || (raw_nm == b"shell");
-    is_borg_mcp := (raw_nm.len() > 0) && ((raw_nm == b"spawn_agent") || (raw_nm == b"scout") || (raw_nm == b"configure_agent") || (raw_nm == b"wait_agent") || (raw_nm == b"inspect_agent") || (raw_nm == b"send_message") || (raw_nm == b"send_user_message") || (raw_nm == b"broadcast_team") || (raw_nm == b"list_agents") || (raw_nm == b"list_models") || (raw_nm == b"interrupt_agent") || (raw_nm == b"list_unread_team_messages") || (raw_nm == b"acknowledge_team_message") || (raw_nm == b"show_code") || (raw_nm == b"show_html") || (raw_nm == b"show_image") || (raw_nm == b"computer_use") || (raw_nm == b"python") || (raw_nm == b"runtime_exec") || (raw_nm == b"get_goal") || (raw_nm == b"create_goal") || (raw_nm == b"update_goal") || (raw_nm == b"get_plan") || (raw_nm == b"update_plan") || (raw_nm == b"list_watchers") || (raw_nm == b"stop_watcher") || (raw_nm == b"invoke_subagent"));
+    is_borg_mcp := (raw_nm.len() > 0) && ((raw_nm == b"spawn_agent") || (raw_nm == b"scout") || (raw_nm == b"configure_agent") || (raw_nm == b"wait_agent") || (raw_nm == b"inspect_agent") || (raw_nm == b"send_message") || (raw_nm == b"send_user_message") || (raw_nm == b"broadcast_team") || (raw_nm == b"list_agents") || (raw_nm == b"list_models") || (raw_nm == b"interrupt_agent") || (raw_nm == b"list_unread_team_messages") || (raw_nm == b"acknowledge_team_message") || (raw_nm == b"show_code") || (raw_nm == b"show_html") || (raw_nm == b"show_image") || (raw_nm == b"computer_use") || (raw_nm == b"python") || (raw_nm == b"runtime_exec") || (raw_nm == b"get_goal") || (raw_nm == b"create_goal") || (raw_nm == b"update_goal") || (raw_nm == b"get_plan") || (raw_nm == b"update_plan") || (raw_nm == b"query_history") || (raw_nm == b"history_index") || (raw_nm == b"list_watchers") || (raw_nm == b"stop_watcher") || (raw_nm == b"invoke_subagent"));
     mut eff_name := if is_borg_mcp { raw_nm.text() } else if (at.tool_name.len() > 0) && (raw_kind != b"other") && (raw_kind != b"tool") { at.tool_name.bytes().text() } else if raw_nm.len() > 0 { raw_nm.text() } else if at.tool_name.len() > 0 { at.tool_name.bytes().text() } else { "tool".to_string() };
     mut detail := at.title.bytes().text();
     mut outcome := "".to_string();
@@ -27585,7 +27810,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
         return .ReadOnly;
     }
     if (name == b"show_code") || (name == b"show_html") { return .ReadOnly; }
-    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"await_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
+    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"query_history") || (name == b"history_index") || (name == b"list_watchers") || (name == b"await_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
         return .ReadOnly;
     }
     if tool_lsp::is_lsp_tool(name) || tool_mcp::is_mcp_exempt(name) {

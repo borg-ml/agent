@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.3)
+- Resumed ACP sessions (Antigravity/Gemini and any ACP agent advertising `sessionCapabilities.resume` or `loadSession`) directly via `session/resume` / `session/load` across `borgd` restarts and subprocess recycles instead of starting a fresh session with a truncated portable handoff, falling back transparently to `session/new` + canonical replay if resume is rejected or invalidated by compaction, provider switch, or error recovery.
+- Wired lossless journal search and pagination (`query_history`, `history_index`, and Code Mode `borg.history(...)` / `borg.history_index(...)` in Python and Bun) directly over `context/journal.db`, recovering compacted/omitted turns and micro-compacted tool outputs with lexical/regex/prefilter/actor/kind/sequence and `all_sessions` filters.
 
 ## 0.28.3 (2026-12-21)
 - Fixed images in long or multi-image TUI threads staying blank when evicted from the 16-entry FIFO cache: raised `blob_cache` (64) and `img_cache` (32) to LRU caches that avoid evicting currently visible placements, automatically re-fetched missing visible image blobs on draw and flushed `pending_blobs` immediately after `app.frame()`, guarded chunk reassembly against empty/out-of-order chunks, and preserved `MuxError::QueueFull` bulk frames in `borgd`'s `drain_outq`.

@@ -183,6 +183,17 @@ const borg = {
   mcp_tools: () => hostCall("mcp_tools", {}),
   history: (text = undefined, options = {}) =>
     hostCall("history", {...(text === undefined || text === null ? {} : {text}), ...options}),
+  history_index: (afterSequence = undefined, limit = undefined, fields = {}) =>
+    hostCall("borg_tool", {
+      name: "history_index",
+      arguments: typeof afterSequence === "object" && afterSequence !== null
+        ? afterSequence
+        : {
+          ...(afterSequence === undefined || afterSequence === null ? {} : {after_sequence: afterSequence}),
+          ...(limit === undefined || limit === null ? {} : {limit}),
+          ...fields,
+        },
+    }),
   runtime_status: () => hostCall("runtime_status", {}),
   checkpoint: (key, state) => { checkpoints[key] = state; return hostCall("runtime_checkpoint", {key, state}); },
   restore: (key = undefined) => key !== undefined && key in checkpoints

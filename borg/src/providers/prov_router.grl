@@ -2567,6 +2567,17 @@ impl AcpProcess {
         self.child.write_line(&session)
     }
 
+    pub fn start_resume_session(
+        &mut self,
+        session_id: &[u8],
+        cwd: &[u8],
+        servers: &prov_acp::McpServerSpec[],
+        system: &[u8]
+    ) -> NetError!() {
+        session := self.client.resume_session(session_id, cwd, servers, system);
+        self.child.write_line(&session)
+    }
+
     fn await_setup(&mut self, method: &[u8], timeout_ms: u64) -> NetError!() {
         deadline := host::now_ms() + timeout_ms;
         loop {
