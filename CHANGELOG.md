@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.1)
+- Fixed ACP sessions (Gemini/Antigravity, Muse) losing conversation context across `borgd` restarts, ACP restarts, and provider switches: mid-turn `say`/`send_user_message` updates, streamed assistant text, and completed ACP tool calls/outputs are now recorded continuously into the canonical context journal.
+- Fixed foreground Code Mode (`runtime_exec` / `python`) cells parked inside `wait_agent` or `await_watchers` rendering as `running` with a spinner instead of `waiting` (`◔`) in both the tool row and action-group header.
 - Fixed premature and blocking compactions on long OpenAI/Codex sessions with encrypted reasoning or server-compaction blobs: `projected_usage` now trusts the provider's authoritative token count plus only newly appended messages since that usage report, and encrypted ciphertext blobs are estimated at 12 bytes/token instead of 4 bytes/token.
 - Fixed backgrounded tasks (including `borg.exec(..., blocking=True)` in Gemini/ACP and explicitly or auto-backgrounded Code Mode cells) being mislabeled `inactive`: `inactive` is now reserved for passive waits (`wait_agent` / `await_watchers`) interrupted by a new user message.
 - Skill discovery now resolves live per session working directory (including `~/.borg/skills` and the full git-root-to-`cwd` `.agents/skills` / `.borg/skills` chain) for native sessions, ACP agents (`agy acp`, `muse acp`, warm standbys, and live session refreshes), and `list_extensions`, and parses YAML multiline (`>`/`|`) `SKILL.md` descriptions instead of emitting literal `>`.

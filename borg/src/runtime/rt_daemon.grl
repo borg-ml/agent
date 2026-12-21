@@ -11771,9 +11771,11 @@ impl Daemon {
             prev = prev[13..].trim();
         } else if prev.starts_with(b"[inactive] ") {
             prev = prev[11..].trim();
+        } else if prev.starts_with(b"[waiting] ") {
+            prev = prev[10..].trim();
         }
         pl := prev.to_lower();
-        generic := (pl.len() == 0) || (pl == b"python") || (pl == b"javascript") || (pl == b"typescript") || (pl == b"runtime_exec") || (pl == b"mcp tool runtime_exec") || (pl == b"mcp tool python") || (pl == b"[background]") || (pl == b"[inactive]");
+        generic := (pl.len() == 0) || (pl == b"python") || (pl == b"javascript") || (pl == b"typescript") || (pl == b"runtime_exec") || (pl == b"mcp tool runtime_exec") || (pl == b"mcp tool python") || (pl == b"[background]") || (pl == b"[inactive]") || (pl == b"[waiting]");
         if !generic {
             return trunc_text(prev, 120).text();
         }
@@ -12154,6 +12156,9 @@ impl Daemon {
         }
         meta := self.assistant_meta(si);
         self.commit_new_at(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta }), explicit_id, created_ms_cap);
+        if self.sessions[si].turn.phase == Phase::Acp {
+            self.record(si, rt_context::ContextMessage::text(.Assistant, &text.text()));
+        }
     }
 
     fn take_acp_pre_block_id(&mut self, si: u64, target_block_id: u64) -> (u64, u64) {
@@ -15235,6 +15240,66 @@ impl Daemon {
         if self.sessions[si].state != desired {
             self.set_state(si, desired, if waiting { b"waiting" } else { b"" });
         }
+        self.sync_cell_wait_card(si);
+    }
+
+    fn set_cell_wait_prefix(&mut self, si: u64, block_id: u64, waiting: bool) {
+        if block_id == 0 {
+            return;
+        }
+        bi := self.live_index(si, block_id) ?? return;
+        mut cid := "".to_string();
+        mut tname := "".to_string();
+        mut summ := "".to_string();
+        mut inp := "".to_string();
+        mut outp := "".to_string();
+        mut ec: i32? = None;
+        mut dur: u32? = None;
+        match &self.sessions[si].blocks[bi].block {
+            .ToolCall(tc) => {
+                if tc.status != borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING) {
+                    return;
+                }
+                sb := tc.summary.bytes();
+                if sb.starts_with(b"[background]") || sb.starts_with(b"[inactive]") {
+                    return;
+                }
+                has_wait := sb.starts_with(b"[waiting] ");
+                if has_wait == waiting {
+                    return;
+                }
+                cid = tc.call_id.bytes().text();
+                tname = tc.tool_name.bytes().text();
+                summ = if waiting {
+                    f"[waiting] {tc.summary}"
+                } else {
+                    sb[10..sb.len()].text()
+                };
+                inp = tc.input_preview.bytes().text();
+                outp = tc.output_preview.bytes().text();
+                ec = tc.exit_code;
+                dur = tc.duration_ms;
+            },
+            _ => { return; }
+        }
+        card := make_tool_card(cid.bytes(), tname.bytes(), borg_proto::TOOL_STATUS_RUNNING, summ.bytes(), inp.bytes(), outp.bytes(), ec, dur);
+        self.block_replace(si, block_id, card);
+    }
+
+    fn sync_cell_wait_card(&mut self, si: u64) {
+        if self.sessions[si].turn.running_cell.len() > 0 {
+            bid := self.sessions[si].turn.running_cell[0].block_id;
+            w := self.cell_parked_in_wait(si, &self.sessions[si].turn.running_cell[0].worker);
+            self.set_cell_wait_prefix(si, bid, w);
+        }
+        sraw := self.sessions[si].raw.copy();
+        for k in self.mcp_cells.len() {
+            if (self.mcp_cells[k].session_raw == sraw) && (self.mcp_cells[k].acp_block_id != 0) && !self.mcp_cells[k].run.done {
+                bid := self.mcp_cells[k].acp_block_id;
+                w := self.cell_parked_in_wait(si, &self.mcp_cells[k].worker);
+                self.set_cell_wait_prefix(si, bid, w);
+            }
+        }
     }
 
     fn tree_delta(&mut self, si: u64) {
@@ -16604,8 +16669,7 @@ impl Daemon {
             mut msgs := json::Value[];
             self.ensure_history(ci);
             hist := &self.sessions[ci].projector.history;
-            start := if hist.len() > lim { hist.len() - lim } else { 0 };
-            for k in start..hist.len() {
+            for k in hist.len() {
                 m := &hist[k];
                 role := if m.role == .Assistant { "assistant" } else if m.role == .ToolResult { "tool" } else { "user" };
                 mut txt := "".to_string();
@@ -16633,6 +16697,9 @@ impl Daemon {
                 if txt.len() > 0 {
                     msgs.push(jobj(json::Member[jm("role", jstr(role.bytes())), jm("text", jstr(txt.bytes()))]));
                 }
+            }
+            while msgs.len() > lim {
+                _ := msgs.remove(0);
             }
             st := self.agent_status_name(ci);
             spd := self.session_speed_name(ci);
@@ -18474,6 +18541,7 @@ impl Daemon {
             self.sessions[si].turn.acp_tools[i].output_preview = outp.bytes().text();
             card := make_tool_card(cid.bytes(), eff_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, summ.bytes(), inp.bytes(), outp.bytes(), ec, None);
             self.block_replace(si, bid, card);
+            self.sync_cell_wait_card(si);
             return bid;
         }
         mut k2 := self.sessions[si].turn.acp_tools.len();
@@ -18489,6 +18557,66 @@ impl Daemon {
         }
         self.sessions[si].turn.pending_mcp_inputs.push(PendingMcpInput { name: name.text(), raw_input: raw_args.text() });
         0
+    }
+
+    fn flush_acp_text(&mut self, si: u64) {
+        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != Phase::Acp) {
+            return;
+        }
+        txt := self.sessions[si].turn.text.bytes().trim().text();
+        if txt.len() == 0 {
+            return;
+        }
+        if txt.bytes().find("<!-- GOAL_COMPLETE -->").is_some() {
+            self.sessions[si].turn.saw_goal_complete = true;
+        }
+        if txt.bytes().find("<!-- GOAL_CANCELLED -->").is_some() {
+            self.sessions[si].turn.saw_goal_cancelled = true;
+        }
+        final_reply := if self.sessions[si].turn.step_text.bytes().trim().len() > 0 {
+            self.sessions[si].turn.step_text.bytes().text()
+        } else if self.sessions[si].turn.last_step_text.bytes().trim().len() > 0 {
+            self.sessions[si].turn.last_step_text.bytes().text()
+        } else {
+            txt.bytes().text()
+        };
+        self.sessions[si].last_text = final_reply;
+        self.record(si, rt_context::ContextMessage::text(.Assistant, &txt));
+        self.sessions[si].turn.text = "".to_string();
+    }
+
+    fn record_acp_tool(&mut self, si: u64, at: &AcpToolBlock, status: u16) {
+        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != Phase::Acp) {
+            return;
+        }
+        self.flush_acp_text(si);
+        call_id := sanitize_canonical_ident(at.call_id.bytes(), &f"acp_{mono_ms()}");
+        raw_name := if at.raw_name.len() > 0 {
+            strip_mcp_tool_prefix(at.raw_name.bytes())
+        } else if at.tool_name.len() > 0 {
+            strip_mcp_tool_prefix(at.tool_name.bytes())
+        } else {
+            strip_mcp_tool_prefix(at.title.bytes())
+        };
+        tool_name := sanitize_canonical_ident(&raw_name, "tool");
+        args_json := acp_canonical_args_json(at);
+        out_body := acp_canonical_output(at, status);
+        is_err := (status == borg_proto::TOOL_STATUS_FAILED) || (status == borg_proto::TOOL_STATUS_CANCELLED);
+        mut use_parts := rt_context::ContextPart[];
+        use_parts.push(rt_context::ContextPart::ToolUse(rt_context::ToolUsePart {
+            call_id: call_id.bytes().text(),
+            tool_name,
+            args_json
+        }));
+        self.record(si, rt_context::ContextMessage { role: .Assistant, parts: use_parts, seq: 0 });
+        mut out_parts := rt_context::ContextPart[];
+        out_parts.push(rt_context::ContextPart::ToolOutput(rt_context::ToolOutputPart {
+            call_id,
+            content: out_body,
+            is_error: is_err,
+            truncated: false
+        }));
+        self.record(si, rt_context::ContextMessage { role: .ToolResult, parts: out_parts, seq: 0 });
     }
 
     pub fn on_acp_tool_row(&mut self, si: u64, row: prov_acp::ToolRow) {
@@ -18508,6 +18636,7 @@ impl Daemon {
         if self.sessions[si].turn.step_text.bytes().trim().len() > 0 {
             self.sessions[si].turn.last_step_text = self.sessions[si].turn.step_text.bytes().text();
         }
+        self.flush_acp_text(si);
         self.sessions[si].turn.step_text = "".to_string();
         st := row.status.bytes();
         status: u16 = if (st == b"completed") || (st == b"succeeded") || (st == b"done") {
@@ -18548,8 +18677,18 @@ impl Daemon {
         if let Some(idx) = found {
             // A detached cell, not the ACP response, owns the render block now.
             if self.sessions[si].turn.acp_tools[idx].block_id == 0 {
-                if terminal {
+                if row.raw_output.len() > 0 {
+                    self.sessions[si].turn.acp_tools[idx].raw_output = row.raw_output.bytes().text();
+                }
+                if row.content_text.len() > 0 {
+                    self.sessions[si].turn.acp_tools[idx].content_text = row.content_text.bytes().text();
+                }
+                if terminal && !self.sessions[si].turn.acp_tools[idx].terminal {
                     self.sessions[si].turn.acp_tools[idx].terminal = true;
+                    snap := acp_tool_clone(&self.sessions[si].turn.acp_tools[idx]);
+                    self.record_acp_tool(si, &snap, status);
+                    self.maybe_trigger_acp_steer_after_tool(si);
+                } else if terminal {
                     self.maybe_trigger_acp_steer_after_tool(si);
                 }
                 return;
@@ -18630,6 +18769,10 @@ impl Daemon {
             self.block_replace(si, bid, card);
             if terminal {
                 self.block_commit(si, bid);
+                if !was_terminal {
+                    snap := acp_tool_clone(&self.sessions[si].turn.acp_tools[idx]);
+                    self.record_acp_tool(si, &snap, status);
+                }
             }
             self.sync_wait_state(si);
             if terminal && (low_nm != b"runtime_exec") && (low_nm != b"python") && !Daemon::is_blocking_wait_tool_name(&low_nm) {
@@ -18700,6 +18843,9 @@ impl Daemon {
         }
         at.pre_block_id = pre_bid;
         at.block_id = bid;
+        if terminal {
+            self.record_acp_tool(si, &at, status);
+        }
         self.sessions[si].turn.acp_tools.push(at);
         self.sync_wait_state(si);
         if terminal {
@@ -19289,6 +19435,9 @@ impl Daemon {
                 if self.mcp_cells[k].acp_block_id == 0 {
                     bid := self.open_acp_runtime_exec_block(si);
                     self.mcp_cells[k].acp_block_id = bid;
+                    if bid != 0 {
+                        self.sync_cell_wait_card(si);
+                    }
                 }
                 if self.has_pending_human_steers(si) && !self.sessions[si].turn.acp_cancelling {
                     self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.", true);
@@ -19316,6 +19465,15 @@ impl Daemon {
             self.return_code_worker(si, mc.family.bytes(), mc.temporary, mc.worker);
             self.record_captures(si, &mc.run.outcome.captures);
             doc := tool_codemode::outcome_json(&mc.run.outcome, mc.args.runtime.bytes(), mc.temp_note.bytes());
+            if mc.acp_block_id != 0 {
+                doc_txt := json::to_text(&doc);
+                for ai in self.sessions[si].turn.acp_tools.len() {
+                    if (self.sessions[si].turn.acp_tools[ai].block_id == mc.acp_block_id) && (self.sessions[si].turn.acp_tools[ai].raw_output.len() == 0) {
+                        self.sessions[si].turn.acp_tools[ai].raw_output = doc_txt;
+                        break;
+                    }
+                }
+            }
             self.reply_mcp_cell(si, mc.peer_id, mc.req_id, &doc, mc.run.outcome.ok, &mc.run.outcome.images);
         }
     }
@@ -24543,6 +24701,7 @@ impl Daemon {
             self.xfer_tls_ctx = 0;
         }
         for si in self.sessions.len() {
+            self.flush_acp_text(si);
             while self.sessions[si].acp.len() > 0 {
                 mut proc := self.sessions[si].acp.remove(0);
                 proc.close();
@@ -26817,6 +26976,103 @@ fn acp_tool_read_image(at: &AcpToolBlock) -> bool {
         }
     }
     is_image_path(at.title.bytes())
+}
+
+fn sanitize_canonical_ident(raw: &[u8], fallback: &str) -> string {
+    mut out := u8[];
+    for b in raw {
+        if out.len() >= 64 {
+            break;
+        }
+        ok := ((b >= b'a') && (b <= b'z')) || ((b >= b'A') && (b <= b'Z')) || ((b >= b'0') && (b <= b'9')) || (b == b'_') || (b == b'-');
+        if ok {
+            out.push(b);
+        } else if (out.len() > 0) && (out[out.len() - 1] != b'_') {
+            out.push(b'_');
+        }
+    }
+    while (out.len() > 0) && (out[out.len() - 1] == b'_') {
+        _ := out.pop();
+    }
+    if out.len() == 0 {
+        return fallback.to_string();
+    }
+    out.text()
+}
+
+fn acp_tool_clone(at: &AcpToolBlock) -> AcpToolBlock {
+    AcpToolBlock {
+        call_id: at.call_id.bytes().text(),
+        pre_block_id: at.pre_block_id,
+        block_id: at.block_id,
+        started_ms: at.started_ms,
+        tool_name: at.tool_name.bytes().text(),
+        raw_name: at.raw_name.bytes().text(),
+        title: at.title.bytes().text(),
+        raw_input: at.raw_input.bytes().text(),
+        raw_output: at.raw_output.bytes().text(),
+        content_text: at.content_text.bytes().text(),
+        diff_path: at.diff_path.bytes().text(),
+        diff_old: at.diff_old.bytes().text(),
+        diff_new: at.diff_new.bytes().text(),
+        loc_path: at.loc_path.bytes().text(),
+        loc_line: at.loc_line,
+        loc_end_line: at.loc_end_line,
+        summary: at.summary.bytes().text(),
+        input_preview: at.input_preview.bytes().text(),
+        output_preview: at.output_preview.bytes().text(),
+        terminal: at.terminal
+    }
+}
+
+fn acp_canonical_args_json(at: &AcpToolBlock) -> string {
+    if at.raw_input.len() > 0 {
+        if let Some(v) = prov_types::parse_json(at.raw_input.bytes()) {
+            if v.as_object().is_some() {
+                if at.raw_input.len() <= 4096 {
+                    return at.raw_input.bytes().text();
+                }
+                capped := rt_context::truncate_tool_output(&at.raw_input, 2048).content;
+                return json::to_text(&jobj(json::Member[
+                    jm("summary", jstr(at.summary.bytes())),
+                    jm("input", jstr(capped.bytes()))
+                ]));
+            }
+        }
+    }
+    summary := if at.summary.len() > 0 {
+        at.summary.bytes().text()
+    } else if at.input_preview.len() > 0 {
+        at.input_preview.bytes().text()
+    } else if at.loc_path.len() > 0 {
+        at.loc_path.bytes().text()
+    } else {
+        at.title.bytes().text()
+    };
+    capped := rt_context::truncate_tool_output(&summary, 2048).content;
+    json::to_text(&jobj(json::Member[jm("summary", jstr(capped.bytes()))]))
+}
+
+fn acp_canonical_output(at: &AcpToolBlock, status: u16) -> string {
+    raw := if at.raw_output.len() > 0 {
+        at.raw_output.bytes().text()
+    } else if at.content_text.len() > 0 {
+        at.content_text.bytes().text()
+    } else if at.output_preview.len() > 0 {
+        at.output_preview.bytes().text()
+    } else {
+        at.summary.bytes().text()
+    };
+    if raw.bytes().trim().len() > 0 {
+        return rt_context::truncate_tool_output(&raw, 4096).content;
+    }
+    if status == borg_proto::TOOL_STATUS_FAILED {
+        return "failed".to_string();
+    }
+    if status == borg_proto::TOOL_STATUS_CANCELLED {
+        return "cancelled".to_string();
+    }
+    "ok".to_string()
 }
 
 fn strip_mcp_tool_prefix(s: &[u8]) -> u8[] {

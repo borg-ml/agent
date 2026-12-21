@@ -1308,6 +1308,14 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             detail = u8[];
         }
     }
+    if (status == tui_render::TOOL_RUNNING) && it.text.starts_with("[waiting]") {
+        status = tui_render::TOOL_WAITING;
+        if detail.starts_with("[waiting] ") {
+            detail = detail[10..detail.len()].copy();
+        } else if detail == "[waiting]" {
+            detail = u8[];
+        }
+    }
     lower := strip_borg_mcp_prefix(&it.label).to_lower();
     mcp_tool := detail.to_lower();
     // A code cell's output is whatever the script printed, never an edit to preview inline.
@@ -1402,7 +1410,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         t := it.input.trim();
         lang = (if command { "command" } else if t.starts_with("{") || t.starts_with("[") { "json" } else { "text" }).bytes().copy();
     }
-    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_BACKGROUND);
+    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_WAITING) || (status == tui_render::TOOL_BACKGROUND);
     if (outcome.len() == 0) && !running && it.has_exit && (it.exit_code != 0) {
         outcome = "exit ".bytes().copy();
         if it.exit_code < 0 {
@@ -1426,7 +1434,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
     v.kind = tool_kind(&it.label);
     v.output = output;
     v.status = status;
-    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_BACKGROUND);
+    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_WAITING) || (status == tui_render::TOOL_BACKGROUND);
     if running || (it.elapsed_ms != 0) {
         v.started_ms = it.at_ms;
     }

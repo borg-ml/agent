@@ -2925,16 +2925,21 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     ia_final := rt_daemon::jget_str(&ia_v, b"final_text");
     check(t, ia_final.len() > 14000 && contains(ia_final.bytes(), b"FINAL_REPORT_HEAD:") && contains(ia_final.bytes(), b":FINAL_TAIL_SENTINEL_9999"), f"sub_uncap: inspect_agent final_text uncapped ({ia_final.len()} B)");
     check(t, !contains(ia_final.bytes(), b"INTERIM_PROGRESS_ALPHA"), "sub_uncap: inspect_agent final_text excludes interim progress");
-    mut msg_has_sep := false;
+    mut joined_assistant := "".to_string();
     mut msg_has_tail := false;
+    mut msg_glued := false;
     if let Some(msgs) = ia_v.get("messages") {
         if let Some(arr) = msgs.as_array() {
             for m in arr {
                 if rt_daemon::jget_str(m, b"role") == "assistant" {
                     mt := rt_daemon::jget_str(m, b"text");
-                    if contains(mt.bytes(), b"INTERIM_PROGRESS_ALPHA: starting scan.\n\nINTERIM_PROGRESS_BETA: checking second module.\n\nFINAL_REPORT_HEAD:") {
-                        msg_has_sep = true;
+                    if contains(mt.bytes(), b"scan.INTERIM_PROGRESS_BETA") || contains(mt.bytes(), b"module.FINAL_REPORT_HEAD") {
+                        msg_glued = true;
                     }
+                    if joined_assistant.len() > 0 {
+                        joined_assistant.append("\n\n");
+                    }
+                    joined_assistant.append(&mt);
                     if (mt.len() > 14000) && contains(mt.bytes(), b":FINAL_TAIL_SENTINEL_9999") {
                         msg_has_tail = true;
                     }
@@ -2942,8 +2947,11 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
             }
         }
     }
-    check(t, msg_has_sep, "sub_uncap: inspect_agent messages have \\n\\n paragraph separation across ACP tools");
+    msg_has_sep := !msg_glued && contains(joined_assistant.bytes(), b"INTERIM_PROGRESS_ALPHA: starting scan.\n\nINTERIM_PROGRESS_BETA: checking second module.\n\nFINAL_REPORT_HEAD:");
+    check(t, msg_has_sep, "sub_uncap: inspect_agent messages have \\n\\n separation across ACP tools");
     check(t, msg_has_tail, "sub_uncap: inspect_agent messages[i].text uncapped past 2,000 B");
+    (iat_ok, iat_out) := d.dispatch_tool(pi, b"inspect_agent", b"{\"target\":\"/root/worker-long\",\"limit\":20,\"include_tools\":true}");
+    check(t, iat_ok && contains(iat_out.bytes(), b"[tool_call ") && contains(iat_out.bytes(), b"[tool_result:"), "sub_uncap: ACP tool calls and outputs are recorded in canonical history");
 
     // 3. list_agents returns full final_text (no 1,200 B cap).
     (la_ok, la_out) := d.dispatch_tool(pi, b"list_agents", b"{}");

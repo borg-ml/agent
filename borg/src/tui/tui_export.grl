@@ -773,6 +773,7 @@ fn tool_status_word(status: u16) -> u8[] {
     if status == tui_render::TOOL_CANCELLED { return "cancelled".bytes().copy(); }
     if status == tui_render::TOOL_BACKGROUND { return "background".bytes().copy(); }
     if status == tui_render::TOOL_INACTIVE { return "inactive".bytes().copy(); }
+    if status == tui_render::TOOL_WAITING { return "waiting".bytes().copy(); }
     "unknown".bytes().copy()
 }
 
