@@ -1956,6 +1956,8 @@ struct Session {
     acp_skills_sig: string,
     // Last reported input/cached token count from provider usage updates.
     context_used: u64,
+    // Highest context-projector seq covered by `context_used` (0 = unset).
+    context_used_seq: u64,
     // The ACP agent's own compaction in progress and the last one shown, by `compactionId`.
     acp_compaction: string,
     acp_compaction_done: string,
@@ -3837,6 +3839,7 @@ impl Daemon {
         mut saved_bg_notes := string[];
         mut restart_bg_notice := "".to_string();
         mut context_used: u64 = 0;
+        mut context_used_seq: u64 = 0;
         mut has_saved_state := false;
         if let Some(raw) = read_file(&self.session_prefs_path(skey.bytes())) {
             if let Some(v) = prov_types::parse_json(&raw) {
@@ -3887,6 +3890,7 @@ impl Daemon {
                     }
                 }
                 context_used = jget_u64(&v, b"context_used", 0);
+                context_used_seq = jget_u64(&v, b"context_used_seq", 0);
                 if let Some(uv) = v.get("usage") {
                     u_calls = jget_u64(uv, b"calls", 0);
                     u_in = jget_u64(uv, b"input", 0);
@@ -3945,6 +3949,7 @@ impl Daemon {
             acp_ext_gen: 0,
             acp_skills_sig: "".to_string(),
             context_used,
+            context_used_seq,
             acp_compaction: "".to_string(),
             acp_compaction_done: "".to_string(),
             acp_reports_compaction: false,
@@ -4026,6 +4031,13 @@ impl Daemon {
         } else {
             0
         };
+        ctx_used_seq := if s.context_used > 0 {
+            s.context_used_seq
+        } else if s.history_loaded {
+            s.projector.last_seq
+        } else {
+            0
+        };
         mut active_jobs := json::Value[];
         for sh in &s.bg_shells {
             if !sh.done {
@@ -4065,6 +4077,7 @@ impl Daemon {
             jm("pending_bg_notes", strings_json(&s.pending_bg_notes)),
             jm("active_bg_jobs", json::Value::Array(active_jobs)),
             jm("context_used", jint(ctx_used)),
+            jm("context_used_seq", jint(ctx_used_seq)),
             jm("usage", usage_v)
         ]));
         mkdir_p(&path_join(self.cfg.data_dir.bytes(), b"session-prefs"));
@@ -7769,6 +7782,9 @@ impl Daemon {
         };
         self.sessions[si].projector = projector;
         self.sessions[si].history_loaded = true;
+        if (self.sessions[si].context_used > 0) && (self.sessions[si].context_used_seq == 0) {
+            self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
+        }
     }
 
     fn record(&mut self, si: u64, msg: rt_context::ContextMessage) {
@@ -8690,7 +8706,21 @@ impl Daemon {
         if self.is_acp(si) && (s.context_used > 0) {
             return s.context_used;
         }
-        if s.history_loaded { s.context_used.max(s.projector.total_tokens()) } else { s.context_used }
+        if !s.history_loaded {
+            return s.context_used;
+        }
+        if s.context_used == 0 {
+            return s.projector.total_tokens();
+        }
+        // Trust the provider's authoritative token count through `context_used_seq` and only
+        // estimate messages appended since that usage report (avoiding ciphertext overcounts).
+        mut delta: u64 = 0;
+        for m in &s.projector.history {
+            if (m.seq == 0) || (m.seq > s.context_used_seq) {
+                delta += rt_context::message_tokens(m);
+            }
+        }
+        s.context_used + delta
     }
 
     fn render_compaction_transcript(&self, si: u64, limit: u64, max_bytes: u64) -> string {
@@ -8851,6 +8881,7 @@ impl Daemon {
             done: rt_context::CompactionCommit => {
                 self.cancel_warm(si);
                 self.sessions[si].context_used = done.after_tokens;
+                self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
                 self.sessions[si].turn.persistent_briefed = false;
                 turn := self.sessions[si].turn.id;
@@ -8871,6 +8902,7 @@ impl Daemon {
             done: rt_context::CompactionCommit => {
                 self.cancel_warm(si);
                 self.sessions[si].context_used = done.after_tokens;
+                self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
                 self.sessions[si].turn.persistent_briefed = false;
                 turn := self.sessions[si].turn.id;
@@ -9416,7 +9448,7 @@ impl Daemon {
             is_srv := ((mode == CompactMode::OpenAiApiServer) || (mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && (self.sessions[si].bg_compact.server.len() > 0);
             summary_tok := if is_srv {
                 c := &self.sessions[si].bg_compact.server[0];
-                4 + (c.content.len() + 3) / 4 + (c.encrypted_content.len() + 3) / 4
+                4 + (c.content.len() + 3) / 4 + rt_context::estimate_encrypted_tokens(c.encrypted_content.bytes())
             } else {
                 rt_context::message_tokens(&rt_context::ContextMessage::text(.CompactionSummary, &self.sessions[si].bg_compact.text))
             };
@@ -9533,6 +9565,7 @@ impl Daemon {
                         self.cancel_warm(si);
                         after := if used > trim.saved_tokens { used - trim.saved_tokens } else { self.sessions[si].projector.total_tokens() };
                         self.sessions[si].context_used = after;
+                        self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                         turn := self.sessions[si].turn.id;
                         self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Micro-compacted {trim.cleared} older tool output(s), freeing ~{trim.saved_tokens} tokens (full transcript kept in journal).".bytes(), b"context_microcompaction");
                         if after < soft_limit {
@@ -9697,6 +9730,7 @@ impl Daemon {
                 reported := self.sessions[si].context_used;
                 after_tok := if (reported > 0) && (reported < before_tok) { reported } else { 0 };
                 self.sessions[si].context_used = after_tok;
+                self.sessions[si].context_used_seq = 0;
                 self.sessions[si].acp_peak_context = after_tok;
                 self.sessions[si].acp_media_bytes = 0;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
@@ -10280,6 +10314,9 @@ impl Daemon {
         is_acp_compact := (self.sessions[si].turn.phase == Phase::Compact) && (self.sessions[si].turn.compact.mode == CompactMode::AcpNative);
         if (used > 0) && ((self.sessions[si].turn.phase != Phase::Compact) || is_acp_compact) {
             self.sessions[si].context_used = used;
+            if self.sessions[si].history_loaded {
+                self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
+            }
             // An agent that compacts without saying so shows it as a sharp drop in its context.
             if (self.sessions[si].turn.phase == Phase::Acp) && self.acp_silent_compactor(si) {
                 prev := self.sessions[si].acp_peak_context;
@@ -10378,6 +10415,9 @@ impl Daemon {
         }
         if parts.len() > 0 {
             self.record(si, rt_context::ContextMessage { role: .Assistant, parts, seq: 0 });
+            if (self.sessions[si].context_used > 0) && (self.sessions[si].turn.step_usage.input_tokens > 0) {
+                self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
+            }
         }
         self.sessions[si].turn.text = "".to_string();
         self.sessions[si].turn.step_text = "".to_string();
@@ -11729,9 +11769,11 @@ impl Daemon {
         mut prev := prev_summary.trim();
         if prev.starts_with(b"[background] ") {
             prev = prev[13..].trim();
+        } else if prev.starts_with(b"[inactive] ") {
+            prev = prev[11..].trim();
         }
         pl := prev.to_lower();
-        generic := (pl.len() == 0) || (pl == b"python") || (pl == b"javascript") || (pl == b"typescript") || (pl == b"runtime_exec") || (pl == b"mcp tool runtime_exec") || (pl == b"mcp tool python") || (pl == b"[background]");
+        generic := (pl.len() == 0) || (pl == b"python") || (pl == b"javascript") || (pl == b"typescript") || (pl == b"runtime_exec") || (pl == b"mcp tool runtime_exec") || (pl == b"mcp tool python") || (pl == b"[background]") || (pl == b"[inactive]");
         if !generic {
             return trunc_text(prev, 120).text();
         }
@@ -11742,17 +11784,17 @@ impl Daemon {
         if runtime.len() > 0 { runtime.text() } else { "python".to_string() }
     }
 
-    fn background_running_cell(&mut self, si: u64, note: &[u8]) -> (bool, u64, string) {
+    fn background_running_cell(&mut self, si: u64, note: &[u8], interrupted: bool) -> (bool, u64, string) {
         if self.sessions[si].turn.running_cell.len() == 0 {
             return (false, 0, "".to_string());
         }
         mut cell := self.sessions[si].turn.running_cell.remove(0);
-        was_waiting := self.cell_parked_in_wait(si, &cell.worker);
+        mark_inactive := interrupted && self.cell_parked_in_wait(si, &cell.worker);
         cell.backgrounded = true;
         self.background_cell_waits(si, &cell.worker);
         label := Daemon::best_cell_summary(cell.args.action.bytes(), cell.summary.bytes(), cell.code.bytes(), cell.runtime.bytes());
         cell.summary = label.bytes().text();
-        bg_summary := if was_waiting { f"[inactive] {label}" } else { f"[background] {label}" };
+        bg_summary := if mark_inactive { f"[inactive] {label}" } else { f"[background] {label}" };
         card := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, bg_summary.bytes(), cell.code.bytes(), b"", None, None);
         self.block_replace(si, cell.block_id, card);
         res_doc := tool_codemode::background_json(cell.id.bytes(), cell.runtime.bytes(), &cell.run, note);
@@ -11796,7 +11838,7 @@ impl Daemon {
             if (block_id != 0) && (self.sessions[si].turn.running_cell[0].block_id != block_id) {
                 return derr(b"that action is not the active foreground Python cell");
             }
-            (_, bid, cell_id) := self.background_running_cell(si, f"Python cell moved to background by {who} while it keeps running.".bytes());
+            (_, bid, cell_id) := self.background_running_cell(si, f"Python cell moved to background by {who} while it keeps running.".bytes(), false);
             self.sessions[si].turn.call_index += 1;
             self.sessions[si].turn.phase = Phase::Tools;
             return jobj(json::Member[
@@ -11808,7 +11850,7 @@ impl Daemon {
         }
         if ph == Phase::Acp {
             if let Some(k) = self.foreground_mcp_cell(si, block_id) {
-                (bid, id) := self.background_mcp_cell(si, k, f"Code Mode cell moved to background by {who}.".bytes());
+                (bid, id) := self.background_mcp_cell(si, k, f"Code Mode cell moved to background by {who}.".bytes(), false);
                 return jobj(json::Member[
                     jm("backgrounded", jbool(true)),
                     jm("id", jstr(id.bytes())),
@@ -11847,7 +11889,7 @@ impl Daemon {
             if ph == Phase::Acp {
                 mut detached := false;
                 while let Some(k) = self.foreground_mcp_cell(si, 0) {
-                    self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.");
+                    self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.", true);
                     detached = true;
                 }
                 if detached {
@@ -11888,7 +11930,7 @@ impl Daemon {
             self.defer_unanswered_calls(si);
         } else if ph == Phase::Python {
             // Move the running Python cell to the background instead of killing it.
-            self.background_running_cell(si, b"Python cell moved to background so you can answer the user's new message while it keeps running.");
+            self.background_running_cell(si, b"Python cell moved to background so you can answer the user's new message while it keeps running.", true);
             self.defer_unanswered_calls(si);
         } else if ph == Phase::WaitAgent {
             if self.sessions[si].turn.wait_block_id != 0 {
@@ -12580,7 +12622,7 @@ impl Daemon {
         };
         self.sessions[si].turn.running_cell.push(cell);
         if detach {
-            self.background_running_cell(si, b"Detached immediately (async: true).");
+            self.background_running_cell(si, b"Detached immediately (async: true).", false);
             self.sessions[si].turn.call_index += 1;
             self.sessions[si].turn.phase = Phase::Tools;
             return;
@@ -12687,7 +12729,7 @@ impl Daemon {
             auto_bg := tool_codemode::auto_background_due(&cell.run, &cell.args, now) && (now >= cell.last_wait_ms + tool_codemode::AUTO_BACKGROUND_MS);
             self.sessions[si].turn.running_cell.push(cell);
             if auto_bg {
-                self.background_running_cell(si, b"Auto-backgrounded after 10s; the cell keeps running.");
+                self.background_running_cell(si, b"Auto-backgrounded after 10s; the cell keeps running.", false);
                 self.sessions[si].turn.call_index += 1;
                 self.sessions[si].turn.phase = Phase::Tools;
             }
@@ -13312,19 +13354,13 @@ impl Daemon {
         self.sync_wait_state(si);
     }
 
-    // True when the cell is currently parked in a wait (await_watchers, wait_agent, or a blocking
-    // exec). A waiting action that is moved to the background (interrupt, steer, auto-background)
-    // keeps that meaning in the TUI: shown inactive rather than as a background spinner.
+    // True when the cell is currently parked in a passive wait (`await_watchers` or `wait_agent`).
+    // Actively executing shell commands (`exec` / `remote_exec`) are real running work, never inactive.
     fn cell_parked_in_wait(&self, si: u64, w: &tool_codemode::CodeWorker) -> bool {
         for d in &w.deferred {
             for wt in &self.sessions[si].cell_waits {
-                if wt.token == d.token {
-                    if (wt.kind == "await_watchers") || (wt.kind == "wait_agent") {
-                        return true;
-                    }
-                    if (wt.kind == "exec") && wt.foreground {
-                        return true;
-                    }
+                if (wt.token == d.token) && ((wt.kind == "await_watchers") || (wt.kind == "wait_agent")) {
+                    return true;
                 }
             }
         }
@@ -18722,6 +18758,7 @@ impl Daemon {
         if c.status == "completed" {
             // The size after compaction is unknown until the agent's next usage report.
             self.sessions[si].context_used = 0;
+            self.sessions[si].context_used_seq = 0;
             self.sessions[si].acp_media_bytes = 0;
             now := mono_ms();
             elapsed_s := if (started > 0) && (now >= started) { (now - started) / 1000 } else { 0 };
@@ -19146,7 +19183,7 @@ impl Daemon {
     }
 
     // Release the provider's MCP call without releasing its worker or nested shell.
-    fn background_mcp_cell(&mut self, si: u64, k: u64, note: &[u8]) -> (u64, string) {
+    fn background_mcp_cell(&mut self, si: u64, k: u64, note: &[u8], interrupted: bool) -> (u64, string) {
         mc := self.mcp_cells.remove(k);
         num := self.sessions[si].next_shell_id;
         self.sessions[si].next_shell_id += 1;
@@ -19177,9 +19214,9 @@ impl Daemon {
             }
         }
         tname := if mc.tool_name.len() > 0 { mc.tool_name.bytes().text() } else { "runtime_exec".to_string() };
-        was_waiting := self.cell_parked_in_wait(si, &mc.worker);
+        mark_inactive := interrupted && self.cell_parked_in_wait(si, &mc.worker);
         summary := Daemon::best_cell_summary(mc.args.action.bytes(), prev_sum.bytes(), mc.args.code.bytes(), mc.args.runtime.bytes());
-        label := if was_waiting { f"[inactive] {summary}" } else { f"[background] {summary}" };
+        label := if mark_inactive { f"[inactive] {summary}" } else { f"[background] {summary}" };
         card := make_tool_card(cid.bytes(), tname.bytes(), borg_proto::TOOL_STATUS_RUNNING, label.bytes(), mc.args.code.bytes(), out.bytes(), None, None);
         if bid == 0 {
             bid = self.block_open(si, mc.turn_id, card);
@@ -19254,7 +19291,7 @@ impl Daemon {
                     self.mcp_cells[k].acp_block_id = bid;
                 }
                 if self.has_pending_human_steers(si) && !self.sessions[si].turn.acp_cancelling {
-                    self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.");
+                    self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.", true);
                     if self.has_pending_image_steers(si) {
                         self.broadcast_pending_update(si);
                         self.sessions[si].turn.acp_steer_after_tool = true;
@@ -19262,7 +19299,7 @@ impl Daemon {
                     continue;
                 }
                 if self.mcp_cells[k].args.detach {
-                    self.background_mcp_cell(si, k, b"Detached immediately (async: true).");
+                    self.background_mcp_cell(si, k, b"Detached immediately (async: true).", false);
                     continue;
                 }
             }
@@ -21880,6 +21917,7 @@ impl Daemon {
         // The previous route's reported context (another provider's tokenizer/window) must not
         // budget the new model: keep only the history estimate until the new route reports usage.
         self.sessions[x].context_used = 0;
+        self.sessions[x].context_used_seq = 0;
         self.cancel_warm(x);
         self.cancel_bg_compaction(x);
         self.clear_usage_limit_resume(x);
