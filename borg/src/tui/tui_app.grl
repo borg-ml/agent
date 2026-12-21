@@ -2232,9 +2232,10 @@ pub struct AppController {
     // Image blob requests, in-flight downloads, and decoded-ready raw blob cache.
     pub img_proto: ffi_media::BorgImgProtocol,
     pub img_probe_pending: bool,
-    pending_blobs: PendingBlob[],
+    pub pending_blobs: PendingBlob[],
     pub blob_rx: BlobRx[],
     pub blob_cache: BlobEntry[],
+    failed_blobs: u8[][],
     img_dirty: bool,
     // OSC 52 bytes to write after the next frame.
     pub clipboard: u8[],
@@ -2396,6 +2397,7 @@ impl AppController {
             pending_blobs: PendingBlob[],
             blob_rx: BlobRx[],
             blob_cache: BlobEntry[],
+            failed_blobs: u8[][],
             img_dirty: false,
             clipboard: u8[],
             tmux: false,
@@ -9593,29 +9595,81 @@ impl AppController {
 
     // ---- client events ----
 
+    fn slot_uses_blob(&self, bid: &[u8]) -> bool {
+        for s in &self.model.image_slots {
+            if (s.item < self.model.items.len()) && (self.model.items[s.item].ref_id == bid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_blob_cache_touch(&mut self, blob_id: &[u8]) -> u64? {
+        for i in self.blob_cache.len() {
+            if self.blob_cache[i].blob_id == blob_id {
+                if i + 1 < self.blob_cache.len() {
+                    hit := self.blob_cache.remove(i);
+                    self.blob_cache.push(hit);
+                    return Some(self.blob_cache.len() - 1);
+                }
+                return Some(i);
+            }
+        }
+        None
+    }
+
     fn cache_blob(&mut self, blob_id: &[u8], data: &[u8]) {
         if (blob_id.len() != 32) || (data.len() == 0) {
             return;
         }
-        for e in &self.blob_cache {
-            if e.blob_id == blob_id {
+        for i in self.failed_blobs.len() {
+            if self.failed_blobs[i] == blob_id {
+                self.failed_blobs.remove(i);
+                break;
+            }
+        }
+        if self.find_blob_cache_touch(blob_id).is_some() {
+            return;
+        }
+        if self.blob_cache.len() >= 64 {
+            mut victim: u64 = 0;
+            for i in self.blob_cache.len() {
+                if !self.slot_uses_blob(&self.blob_cache[i].blob_id) {
+                    victim = i;
+                    break;
+                }
+            }
+            self.blob_cache.remove(victim);
+        }
+        self.blob_cache.push(BlobEntry { blob_id: blob_id.copy(), data: data.copy() });
+    }
+
+    fn mark_blob_failed(&mut self, blob_id: &[u8]) {
+        if blob_id.len() != 32 {
+            return;
+        }
+        for f in &self.failed_blobs {
+            if f == blob_id {
                 return;
             }
         }
-        if self.blob_cache.len() >= 16 {
-            self.blob_cache.remove(0);
+        if self.failed_blobs.len() >= 128 {
+            self.failed_blobs.remove(0);
         }
-        self.blob_cache.push(BlobEntry { blob_id: blob_id.copy(), data: data.copy() });
+        self.failed_blobs.push(blob_id.copy());
     }
 
     fn queue_image_blob(&mut self, blob_id: &[u8]) {
         if blob_id.len() != 32 {
             return;
         }
-        for e in &self.blob_cache {
-            if e.blob_id == blob_id {
+        for f in &self.failed_blobs {
+            if f == blob_id {
                 return;
             }
+        }
+        if self.find_blob_cache_touch(blob_id).is_some() {
+            return;
         }
         for r in &self.blob_rx {
             if r.blob_id == blob_id {
@@ -9633,6 +9687,7 @@ impl AppController {
 
     // Transfers cut off by a reconnect never finish; ask the new link for them again.
     fn retry_blob_transfers(&mut self) {
+        self.failed_blobs.clear();
         while self.blob_rx.len() != 0 {
             rx := self.blob_rx.remove(0);
             tid := new_cmd_id(self.wall_ms().max(1));
@@ -9668,6 +9723,9 @@ impl AppController {
             self.blob_rx[idx].total_len = total;
         }
         if chunk.len() != 0 {
+            if c.offset() != self.blob_rx[idx].data.len() {
+                return;
+            }
             self.blob_rx[idx].data.append(chunk);
         }
         done := (chunk.len() == 0) || (self.blob_rx[idx].data.len() >= self.blob_rx[idx].total_len);
@@ -9677,6 +9735,8 @@ impl AppController {
                 self.cache_blob(&rx.blob_id, &rx.data);
                 self.img_dirty = true;
                 self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+            } else {
+                self.mark_blob_failed(&rx.blob_id);
             }
         }
     }
@@ -9696,13 +9756,34 @@ impl AppController {
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
     }
 
-    fn find_img_cache(&self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16, skip_rows: u16, vis_rows: u16, cw: u32, ch: u32) -> u64? {
-        for i, e in &self.img_cache {
+    fn find_img_cache_touch(&mut self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16, skip_rows: u16, vis_rows: u16, cw: u32, ch: u32) -> u64? {
+        for i in self.img_cache.len() {
+            e := &self.img_cache[i];
             if (e.proto == proto) && (e.cols == cols) && (e.full_rows == full_rows) && (e.skip_rows == skip_rows) && (e.vis_rows == vis_rows) && (e.cell_w == cw) && (e.cell_h == ch) && (e.blob_id == bid) {
+                if i + 1 < self.img_cache.len() {
+                    hit := self.img_cache.remove(i);
+                    self.img_cache.push(hit);
+                    return Some(self.img_cache.len() - 1);
+                }
                 return Some(i);
             }
         }
         None
+    }
+
+    fn evict_img_cache(&mut self) -> u32 {
+        if self.img_cache.len() == 0 {
+            return 0;
+        }
+        mut victim: u64 = 0;
+        for i in self.img_cache.len() {
+            if !self.slot_uses_blob(&self.img_cache[i].blob_id) {
+                victim = i;
+                break;
+            }
+        }
+        old := self.img_cache.remove(victim);
+        old.kitty_id
     }
 
     fn rects_overlap(ax: u16, ay: u16, aw: u16, ah: u16, b: tui_term::Rect) -> bool {
@@ -9842,7 +9923,9 @@ impl AppController {
         cell_known := self.model.img_cell_known;
         settling := self.wheel.is_active() || ((self.img_settle_ms != 0) && (self.now_ms < self.img_settle_ms));
         mut place_id: u32 = 1;
-        for slot in &self.model.image_slots {
+        slot_count := self.model.image_slots.len();
+        for si in slot_count {
+            slot := self.model.image_slots[si];
             if slot.item >= self.model.items.len() {
                 continue;
             }
@@ -9856,33 +9939,27 @@ impl AppController {
             sixel_crop := (self.img_proto == .Sixel) && ((slot.skip_rows != 0) || (slot.rows != slot.full_rows));
             key_skip := if sixel_crop { slot.skip_rows } else { 0u16 };
             key_rows := if sixel_crop { slot.rows } else { slot.full_rows };
-            mut idx := self.find_img_cache(&bid, self.img_proto, slot.cols, slot.full_rows, key_skip, key_rows, cw, ch);
+            mut idx := self.find_img_cache_touch(&bid, self.img_proto, slot.cols, slot.full_rows, key_skip, key_rows, cw, ch);
             mut tx_bytes := u8[];
             mut evict_kitty_id: u32 = 0;
             if idx.is_none() {
+                raw_idx := self.find_blob_cache_touch(&bid);
+                let Some(bi) = raw_idx else {
+                    self.queue_image_blob(&bid);
+                    continue;
+                };
                 if settling {
                     self.img_deferred = true;
                     continue;
                 }
-                mut raw_idx: u64? = None;
-                for bi, e in &self.blob_cache {
-                    if e.blob_id == bid[..] {
-                        raw_idx = Some(bi);
-                        break;
-                    }
-                }
-                let Some(bi) = raw_idx else {
-                    continue;
-                };
                 if self.img_proto == .Kitty {
                     kid := self.next_kitty_id;
                     self.next_kitty_id += 1;
                     let Some(enc) = tui_widgets::kitty_transmit_escape_px(&self.blob_cache[bi].data, slot.cols.u32(), slot.full_rows.u32(), cw, ch, kid) else {
                         continue;
                     };
-                    if self.img_cache.len() >= 16 {
-                        old := self.img_cache.remove(0);
-                        evict_kitty_id = old.kitty_id;
+                    if self.img_cache.len() >= 32 {
+                        evict_kitty_id = self.evict_img_cache();
                     }
                     tx_bytes = enc.tx;
                     self.img_cache.push(ImgRenderEntry {
@@ -9910,9 +9987,8 @@ impl AppController {
                     if esc.len() == 0 {
                         continue;
                     }
-                    if self.img_cache.len() >= 16 {
-                        old := self.img_cache.remove(0);
-                        evict_kitty_id = old.kitty_id;
+                    if self.img_cache.len() >= 32 {
+                        evict_kitty_id = self.evict_img_cache();
                     }
                     self.img_cache.push(ImgRenderEntry {
                         blob_id: bid,
@@ -13079,6 +13155,7 @@ pub fn run(opts: RunOptions, next_host: &mut u8[]) -> i32 {
         can_draw := (last_draw_ns == 0) || (now_ns >= last_draw_ns + iv_ns) || app.quit;
         mut defer_ms: i32 = -1;
         if can_draw {
+            blobs_before := app.pending_blobs.len();
             out.clear();
             wrote := app.frame(now, &mut out);
             if wrote != 0 {
@@ -13087,6 +13164,9 @@ pub fn run(opts: RunOptions, next_host: &mut u8[]) -> i32 {
                 }
                 next_phase := last_draw_ns + iv_ns;
                 last_draw_ns = if (last_draw_ns != 0) && (next_phase + iv_ns > now_ns) { next_phase } else { now_ns };
+            }
+            if app.pending_blobs.len() > blobs_before {
+                link.pump(&mut app, net_tunnel::wall_ms());
             }
         } else if app.has_pending_draw(now) {
             wait_ns := (last_draw_ns + iv_ns) - now_ns;

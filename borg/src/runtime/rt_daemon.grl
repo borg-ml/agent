@@ -26141,14 +26141,17 @@ fn drain_outq(p: &mut Peer) {
             p.outq.push(o);
             continue;
         }
-        sent := match p.tunnel.send(o.lane, o.kind, o.stream, o.payload) {
+        sent := match p.tunnel.send(o.lane, o.kind, o.stream, o.payload.copy()) {
             e: net_mux::MuxError => {
+                if e == .QueueFull {
+                    p.outq.push(o);
+                    blocked[lane] = true;
+                }
                 false
             },
             _ => true
         };
         if !sent {
-            blocked[lane] = true;
             continue;
         }
         if lane > 0 {

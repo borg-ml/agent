@@ -3187,6 +3187,14 @@ fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
     out2 := frame(&mut kapp, 3016);
     check(st, "scrolling a cached Kitty image reuses uploaded id via a=p without re-transmitting a=t", out2.find("\x1b_Ga=p,i=1,").is_some() && out2.find("\x1b_Ga=t,").is_none());
 
+    // 2b. Visible image evicted from blob_cache and img_cache must automatically re-queue RequestBlob.
+    kapp.blob_cache.clear();
+    kapp.img_cache.clear();
+    kapp.pending_blobs.clear();
+    kapp.state.scroll_down(1);
+    frame(&mut kapp, 3032);
+    check(st, "visible image missing from blob_cache automatically re-queues RequestBlob", (kapp.pending_blobs.len() == 1) && (kapp.pending_blobs[0].blob_id == u8[9; 32]));
+
     // 3. Lazy loading on resume: hydrating 150 cached blocks loads only the last 60 initially,
     // seeds composer history from older blocks too, and pages older blocks in when scrolled near top.
     mut lz := tui_app::AppController::new(90, 24);
