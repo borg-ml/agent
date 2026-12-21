@@ -2748,6 +2748,90 @@ fn test_antigravity_compaction_shown(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn test_live_skills_and_acp_refresh(t: &mut Tally, mock: &str) {
+    root := tmp_root("live_skills_acp");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    fs::create_dir_all(f"{root}/repo/.git".bytes()) ?? ();
+    fs::create_dir_all(f"{root}/repo/sub".bytes()) ?? ();
+    write_text(
+        &f"{root}/repo/.borg/skills/repo-skill/SKILL.md",
+        "---\nname: repo-skill\ndescription: >\n  Repo workflow.\n  Triggers: repo, sub.\n---\nBody.\n"
+    );
+    log_path := f"{root}/acp_sessions.jsonl";
+    mock_py := f"{root}/mock_acp_skills.py";
+    script := "import sys, json\nlog_path = sys.argv[1]\nsid = 'acp-skill-1'\nn = 0\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid = m.get('id')\n    meth = m.get('method', '')\n    def send(o):\n        sys.stdout.write(json.dumps(o) + '\\n')\n        sys.stdout.flush()\n    def upd(u):\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':u}})\n    if meth == 'initialize':\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'_meta':{'antigravity':{'systemPrompt':{'append':True}}}}}})\n    elif meth == 'session/new':\n        n += 1\n        sp = (((m.get('params') or {}).get('_meta') or {}).get('antigravity') or {}).get('systemPrompt') or {}\n        with open(log_path, 'a', encoding='utf-8') as fh:\n            fh.write(json.dumps({'n': n, 'cwd': (m.get('params') or {}).get('cwd', ''), 'append': sp.get('append', '')}) + '\\n')\n        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':f'{sid}-{n}','models':{'availableModels':[{'modelId':'gemini-4-neon-xhigh','name':'Gemini 4 Neon (XHigh)'}]}}})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        upd({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'ok'}})\n        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
+    fs::write(mock_py.bytes(), script.bytes()) ?? panic("write mock_acp_skills.py");
+
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.acp_cmd = f"python3 {mock_py} {log_path}";
+    mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+
+    // Add a user skill under ~/.borg/skills AFTER daemon startup, without calling reload_extensions.
+    write_text(
+        &f"{root}/home/.borg/skills/blind-dialectic/SKILL.md",
+        "---\nname: blind-dialectic\ndescription: \"Independent proposals then debate.\"\n---\nSteps.\n"
+    );
+
+    // 1. Native session in repo/sub discovers BOTH the post-boot ~/.borg/skills entry and the git-root .borg/skills entry.
+    sid_nat := new_cmd();
+    si_nat := d.create_session(&sid_nat, f"{root}/repo/sub".bytes(), b"nat skills", b"", b"").expect("create native session");
+    nat_sys := d.turn_request(si_nat).system;
+    check(
+        t,
+        contains(nat_sys.bytes(), b"blind-dialectic: Independent proposals then debate.")
+            && contains(nat_sys.bytes(), b"repo-skill: Repo workflow. Triggers: repo, sub."),
+        "live skills: native session sees post-boot ~/.borg/skills and git-root .borg/skills with folded YAML"
+    );
+    (lok, lout) := d.dispatch_tool(si_nat, b"list_extensions", b"{}");
+    check(
+        t,
+        lok && contains(lout.bytes(), b"blind-dialectic") && contains(lout.bytes(), b"repo-skill"),
+        f"live skills: list_extensions returns live cwd-scoped skills ({lout})"
+    );
+
+    // 2. ACP session in repo/sub sees both skills on Turn 1.
+    sid_acp := u8[94; 16];
+    si_acp := d.create_session(&sid_acp, f"{root}/repo/sub".bytes(), b"acp skills", b"gemini", b"gemini-4-neon").expect("create acp session");
+    d.submit_prompt(si_acp, b"turn 1", false);
+    check(t, spin_until_idle(&mut c, &mut d, si_acp, 5000), "live skills: acp turn 1 finished");
+    log1 := fs::read(log_path.bytes()) ?? u8[];
+    check(
+        t,
+        contains(&log1, b"blind-dialectic: Independent proposals then debate.")
+            && contains(&log1, b"repo-skill: Repo workflow. Triggers: repo, sub."),
+        "live skills: ACP session/new receives post-boot ~/.borg/skills and git-root .borg/skills"
+    );
+
+    // 3. Adding a new skill while the ACP session is live refreshes the ACP session on Turn 2.
+    write_text(
+        &f"{root}/home/.borg/skills/late-skill/SKILL.md",
+        "---\nname: late-skill\ndescription: Added mid-session\n---\nBody.\n"
+    );
+    d.submit_prompt(si_acp, b"turn 2", false);
+    check(t, spin_until_idle(&mut c, &mut d, si_acp, 5000), "live skills: acp turn 2 finished");
+    log2 := fs::read(log_path.bytes()) ?? u8[];
+    check(
+        t,
+        contains(&log2, b"late-skill: Added mid-session") && (log2.lines().len() == 2),
+        f"live skills: live ACP session refreshes when skills change on disk (sessions={log2.lines().len()})"
+    );
+
+    // 4. Turn 3 with unchanged skills reuses the live ACP session (no third session/new).
+    d.submit_prompt(si_acp, b"turn 3", false);
+    check(t, spin_until_idle(&mut c, &mut d, si_acp, 5000), "live skills: acp turn 3 finished");
+    log3 := fs::read(log_path.bytes()) ?? u8[];
+    check(
+        t,
+        log3.lines().len() == 2,
+        f"live skills: unchanged skills keep warm live ACP session (sessions={log3.lines().len()})"
+    );
+
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -2772,6 +2856,7 @@ fn main() -> u64 {
     test_subagent_config_and_goal_controls(&mut t, &mock);
     test_gemini_acp_compaction_start_and_end(&mut t, &mock);
     test_antigravity_compaction_shown(&mut t, &mock);
+    test_live_skills_and_acp_refresh(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

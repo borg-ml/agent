@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.1)
+- Skill discovery now resolves live per session working directory (including `~/.borg/skills` and the full git-root-to-`cwd` `.agents/skills` / `.borg/skills` chain) for native sessions, ACP agents (`agy acp`, `muse acp`, warm standbys, and live session refreshes), and `list_extensions`, and parses YAML multiline (`>`/`|`) `SKILL.md` descriptions instead of emitting literal `>`.
 - Workspace diagnostics check the requested project and file first, share the time budget across active servers, and return partial results instead of losing completed checks to a stalled server.
 - Workspace diagnostic file walks honor project `.gitignore`, `.ignore` and local Git exclude rules and skip embedded checkouts and third-party source trees. Explicitly selected files still get checked.
 - Fixed `borg-display` crashing SDL3 apps during `SDL_Init(SDL_INIT_VIDEO)` by sending `wl_output.done` after `zxdg_output_v1` v3 output properties.

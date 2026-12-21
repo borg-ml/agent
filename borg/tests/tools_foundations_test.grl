@@ -1392,6 +1392,36 @@ fn skill_tests(t: &mut Tally) {
         ),
         "SKILL.md quotes and empty description"
     );
+    folded := tool_extensions::parse_skill(
+        b"---\nname: omarchy\ndescription: >\n  Customize the desktop.\n  Triggers: Hyprland, keybindings.\n---\n# Omarchy\n",
+        b"d",
+        b"x"
+    ).expect("parse_skill succeeds");
+    check(
+        t,
+        (folded.name == "omarchy") && (folded.description == "Customize the desktop. Triggers: Hyprland, keybindings."),
+        f"SKILL.md folded YAML description ({folded.description})"
+    );
+    literal := tool_extensions::parse_skill(
+        b"---\nname: lit\ndescription: |-\n  First line.\n  Second line.\n---\n",
+        b"d",
+        b"x"
+    ).expect("parse_skill succeeds");
+    check(
+        t,
+        (literal.name == "lit") && (literal.description == "First line. Second line."),
+        f"SKILL.md literal YAML description ({literal.description})"
+    );
+    empty_blk := tool_extensions::parse_skill(
+        b"---\nname: blank\ndescription: >\n---\nbody\n",
+        b"d",
+        b"x"
+    ).expect("parse_skill succeeds");
+    check(
+        t,
+        (empty_blk.name == "blank") && (empty_blk.description == "Reusable agent workflow"),
+        "SKILL.md empty block scalar falls back"
+    );
 
     roots := tool_extensions::skill_roots(
         b"/home/u",

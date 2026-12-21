@@ -1874,8 +1874,14 @@ fn unquote(v: &[u8]) -> string {
     t.text()
 }
 
-// Front matter between leading `---` lines supplies `name:` and `description:` (quotes trimmed);
-// the fallbacks are the directory name and "Reusable agent workflow".
+fn is_yaml_block_scalar(v: &[u8]) -> bool {
+    t := v.trim();
+    (t == ">") || (t == ">-") || (t == ">+") || (t == "|") || (t == "|-") || (t == "|+")
+}
+
+// Front matter between leading `---` lines supplies `name:` and `description:` (quotes trimmed,
+// including YAML multiline block scalars `>`/`|`); the fallbacks are the directory name and
+// "Reusable agent workflow".
 pub fn parse_skill(text: &[u8], dir_name: &[u8], path: &[u8]) -> ManifestError!Skill {
     if text.len() > MAX_SKILL_BYTES {
         return merr("SKILL.md exceeds 512 KiB".to_string());
@@ -1895,15 +1901,42 @@ pub fn parse_skill(text: &[u8], dir_name: &[u8], path: &[u8]) -> ManifestError!S
             }
         }
         if close != 0 {
-            for l in &lines[1..close] {
-                if let Some(colon) = l.find(b":") {
-                    key := l[..colon].trim();
-                    value := unquote(&l[colon + 1..]);
-                    if (key == "name") && (value.len() != 0) {
-                        name = value;
-                    } else if (key == "description") && (value.len() != 0) {
-                        desc = value;
+            mut idx: u64 = 1;
+            while idx < close {
+                l := &lines[idx];
+                idx += 1;
+                if (l.len() == 0) || (l[0] == ' ') || (l[0] == '\t') {
+                    continue;
+                }
+                let Some(colon) = l.find(b":") else {
+                    continue;
+                };
+                key := l[..colon].trim();
+                raw := &l[colon + 1..];
+                mut value := if is_yaml_block_scalar(raw) {
+                    mut acc := u8[];
+                    while idx < close {
+                        cont := &lines[idx];
+                        if (cont.len() > 0) && (cont[0] != ' ') && (cont[0] != '\t') {
+                            break;
+                        }
+                        idx += 1;
+                        piece := cont.trim();
+                        if piece.len() > 0 {
+                            if acc.len() > 0 {
+                                acc.push(' ');
+                            }
+                            acc.append(piece);
+                        }
                     }
+                    acc.text()
+                } else {
+                    unquote(raw)
+                };
+                if (key == "name") && (value.len() != 0) {
+                    name = value;
+                } else if (key == "description") && (value.len() != 0) {
+                    desc = value;
                 }
             }
             mut rest := u8[];
