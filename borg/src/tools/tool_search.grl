@@ -5,8 +5,8 @@
 // `SearchChain` (sequential fallback) or `merge` (parallel federation).
 //
 // Chain rules: Auto federates every keyed backend in the fixed order exa, firecrawl, parallel,
-// brave, tavily, perplexity, or uses exa-mcp alone when none is keyed. DuckDuckGo scrapes HTML, so
-// it is never chosen implicitly: only an explicit `duckduckgo` choice routes to it.
+// brave, tavily, perplexity. When none is keyed it tries the keyless routes one after another:
+// exa-mcp, firecrawl-mcp, then duckduckgo, which scrapes HTML and so comes last.
 module tool_search;
 use env;
 use json;
@@ -28,10 +28,11 @@ pub enum Backend: u8 {
     Tavily = 4,
     Perplexity = 5,
     ExaMcp = 6,
-    DuckDuckGo = 7
+    DuckDuckGo = 7,
+    FirecrawlMcp = 8
 }
 
-const BACKEND_COUNT: u64 = 8;
+const BACKEND_COUNT: u64 = 9;
 
 fn keyed_order() -> Backend[] {
     Backend[.Exa, .Firecrawl, .Parallel, .Brave, .Tavily, .Perplexity]
@@ -63,11 +64,16 @@ impl Backend {
             },
             .DuckDuckGo => {
                 return "duckduckgo".to_string();
+            },
+            .FirecrawlMcp => {
+                return "firecrawl-mcp".to_string();
             }
         }
     }
     pub fn keyless(&self) -> bool {
-        (self.* == Backend::ExaMcp) || (self.* == Backend::DuckDuckGo)
+        (self.* == Backend::ExaMcp)
+            || (self.* == Backend::FirecrawlMcp)
+            || (self.* == Backend::DuckDuckGo)
     }
     // Credential variables, first non-empty wins (§5.1).
     pub fn credential_envs(&self) -> string[] {
@@ -128,10 +134,13 @@ impl Backend {
                 return "Perplexity web search".to_string();
             },
             .ExaMcp => {
-                return "web search".to_string();
+                return "Exa MCP web search".to_string();
             },
             .DuckDuckGo => {
                 return "DuckDuckGo web search".to_string();
+            },
+            .FirecrawlMcp => {
+                return "Firecrawl MCP web search".to_string();
             }
         }
     }
@@ -233,12 +242,15 @@ pub fn parse_choice(spelling: &[u8]) -> SearchError!Choice {
         "exa-mcp" | "exa_mcp" | "keyless" => {
             return Choice::Only(.ExaMcp);
         },
+        "firecrawl-mcp" | "firecrawl_mcp" => {
+            return Choice::Only(.FirecrawlMcp);
+        },
         "duckduckgo" | "ddg" => {
             return Choice::Only(.DuckDuckGo);
         },
         _ => {
             return usage_error(
-                f"unsupported search backend `{s}`; expected auto, exa, firecrawl, parallel, brave, tavily, perplexity, exa-mcp or duckduckgo"
+                f"unsupported search backend `{s}`; expected auto, exa, firecrawl, parallel, brave, tavily, perplexity, exa-mcp, firecrawl-mcp or duckduckgo"
             );
         }
     }
@@ -361,6 +373,31 @@ fn post_json(url: &str, auth: Header, body: json::Value) -> HttpRequest {
         method: "POST".to_string(),
         url: url.to_string(),
         headers: Header[auth, header("content-type", b"application/json")],
+        body: json::to_text(&body),
+    }
+}
+
+// A keyless MCP endpoint's `tools/call`.
+fn mcp_request(url: &str, tool: &[u8], args: json::Member[], version: &[u8]) -> HttpRequest {
+    params := json::Value::Object(
+        json::Member[member("name", jstr(tool)), member("arguments", json::Value::Object(args))]
+    );
+    body := json::Value::Object(
+        json::Member[
+            member("jsonrpc", jstr(b"2.0")),
+            member("id", jint(1)),
+            member("method", jstr(b"tools/call")),
+            member("params", params)
+        ]
+    );
+    HttpRequest {
+        method: "POST".to_string(),
+        url: url.to_string(),
+        headers: Header[
+            header("accept", b"application/json, text/event-stream"),
+            header("content-type", b"application/json"),
+            header("user-agent", f"borg/{version.text()}".bytes())
+        ],
         body: json::to_text(&body),
     }
 }
@@ -509,30 +546,22 @@ pub fn build_request(
             );
         },
         .ExaMcp => {
-            args := json::Value::Object(
-                json::Member[member("query", jstr(q)), member("numResults", jint(req.max_results))]
+            return mcp_request(
+                "https://mcp.exa.ai/mcp",
+                b"web_search_exa",
+                json::Member[member("query", jstr(q)), member("numResults", jint(req.max_results))],
+                version
             );
-            params := json::Value::Object(
-                json::Member[member("name", jstr(b"web_search_exa")), member("arguments", args)]
-            );
-            body := json::Value::Object(
-                json::Member[
-                    member("jsonrpc", jstr(b"2.0")),
-                    member("id", jint(1)),
-                    member("method", jstr(b"tools/call")),
-                    member("params", params)
-                ]
-            );
-            return HttpRequest {
-                method: "POST".to_string(),
-                url: "https://mcp.exa.ai/mcp".to_string(),
-                headers: Header[
-                    header("accept", b"application/json, text/event-stream"),
-                    header("content-type", b"application/json"),
-                    header("user-agent", f"borg/{version.text()}".bytes())
-                ],
-                body: json::to_text(&body),
-            };
+        },
+        .FirecrawlMcp => {
+            mut args := json::Member[member("query", jstr(q)), member("limit", jint(req.max_results))];
+            if req.include_domains.len() != 0 {
+                args.push(member("includeDomains", jlist(&req.include_domains)));
+            }
+            if req.exclude_domains.len() != 0 {
+                args.push(member("excludeDomains", jlist(&req.exclude_domains)));
+            }
+            return mcp_request("https://mcp.firecrawl.dev/v2/mcp", b"firecrawl_search", args, version);
         },
         .DuckDuckGo => {
             return HttpRequest {
@@ -808,9 +837,18 @@ pub fn parse_response(
             }
         },
         .ExaMcp => {
-            payload := mcp_payload(body)?;
-            text := mcp_result_text(&payload, creds)?;
+            payload := mcp_payload(backend, body)?;
+            text := mcp_result_text(backend, &payload, creds)?;
             results = parse_exa_mcp_text(text.bytes());
+        },
+        .FirecrawlMcp => {
+            payload := mcp_payload(backend, body)?;
+            text := mcp_result_text(backend, &payload, creds)?;
+            v := parse_json_body(backend, text.bytes())?;
+            if !bool_at(v.get("success")) {
+                return failure(backend, true, f"{backend.label()} failed");
+            }
+            results = map_results(at_path(&v, "data", "web"), .Firecrawl);
         },
         .DuckDuckGo => {
             results = parse_duckduckgo(body)?;
@@ -826,10 +864,10 @@ pub fn parse_response(
     }
 }
 
-// ---------- exa-mcp (JSON-RPC over SSE) ----------
+// ---------- exa-mcp and firecrawl-mcp (JSON-RPC over SSE) ----------
 
 // First `data:` line carrying `result` or `error`; a plain JSON body is accepted too.
-fn mcp_payload(body: &[u8]) -> SearchError!json::Value {
+fn mcp_payload(backend: Backend, body: &[u8]) -> SearchError!json::Value {
     for line in body.lines() {
         if !line.starts_with(b"data:") {
             continue;
@@ -843,7 +881,7 @@ fn mcp_payload(body: &[u8]) -> SearchError!json::Value {
             e: json::Error => { _ := e; }
         }
     }
-    json::parse(body.trim()) ?? return transport_failure(Backend::ExaMcp)
+    json::parse(body.trim()) ?? return transport_failure(backend)
 }
 
 fn bool_at(v: (&json::Value)?) -> bool {
@@ -853,7 +891,11 @@ fn bool_at(v: (&json::Value)?) -> bool {
     false
 }
 
-fn mcp_result_text(payload: &json::Value, creds: &Credentials) -> SearchError!string {
+fn mcp_result_text(
+    backend: Backend,
+    payload: &json::Value,
+    creds: &Credentials
+) -> SearchError!string {
     if let Some(err) = payload.get("error") {
         mut retryable := true;
         if let Some(c) = err.get("code") {
@@ -863,19 +905,19 @@ fn mcp_result_text(payload: &json::Value, creds: &Credentials) -> SearchError!st
             );
         }
         return failure(
-            .ExaMcp,
+            backend,
             retryable,
-            "Exa MCP web search failed (possibly rate limited)".to_string()
+            f"{backend.label()} failed (possibly rate limited)"
         );
     }
     let Some(result) = payload.get("result") else {
-        return failure(.ExaMcp, false, "Exa MCP web search returned no content".to_string());
+        return failure(backend, false, f"{backend.label()} returned no content");
     };
     let Some(content) = result.get("content") else {
-        return failure(.ExaMcp, false, "Exa MCP web search returned no content".to_string());
+        return failure(backend, false, f"{backend.label()} returned no content");
     };
     let Some(items) = content.as_array() else {
-        return failure(.ExaMcp, false, "Exa MCP web search returned no content".to_string());
+        return failure(backend, false, f"{backend.label()} returned no content");
     };
     mut parts := string[];
     for item in items {
@@ -895,17 +937,17 @@ fn mcp_result_text(payload: &json::Value, creds: &Credentials) -> SearchError!st
             retry = f"keyed backends configured on this host: {names.join(", ")}; retry with backend set to one of them";
         }
         return failure(
-            .ExaMcp,
+            backend,
             true,
-            f"Exa MCP web search is rate limited on the keyless route; {retry}"
+            f"{backend.label()} is rate limited on the keyless route; {retry}"
         );
     }
     if bool_at(result.get("isError")) {
-        return failure(.ExaMcp, true, "Exa MCP web search failed".to_string());
+        return failure(backend, true, f"{backend.label()} failed");
     }
     text := parts.join("\n");
     if text.bytes().trim().len() == 0 {
-        return failure(.ExaMcp, false, "Exa MCP web search returned empty content".to_string());
+        return failure(backend, false, f"{backend.label()} returned empty content");
     }
     text
 }
@@ -1282,7 +1324,7 @@ impl SearchChain {
             .Auto => {
                 if keyed.len() == 0 {
                     return SearchChain {
-                        routes: Backend[.ExaMcp],
+                        routes: Backend[.ExaMcp, .FirecrawlMcp, .DuckDuckGo],
                         federated: false,
                         next: 0,
                         warnings: string[],

@@ -757,14 +757,32 @@ fn response_tests(t: &mut Tally) {
 
 fn chain_tests(t: &mut Tally) {
     none := tool_search::Credentials::none();
-    keyless := tool_search::SearchChain::plan(.Auto, &none).expect("plan succeeds");
+    mut keyless := tool_search::SearchChain::plan(.Auto, &none).expect("plan succeeds");
     check(
         t,
-        (keyless.routes().len() == 1)
+        (keyless.routes().len() == 3)
             && (keyless.routes()[0] == tool_search::Backend::ExaMcp)
+            && (keyless.routes()[1] == tool_search::Backend::FirecrawlMcp)
+            && (keyless.routes()[2] == tool_search::Backend::DuckDuckGo)
             && !keyless.federated(),
-        "auto without keys is exa-mcp only"
+        "auto without keys tries the keyless routes in order"
     );
+    keyless.start();
+    _ := keyless.on_result(parsed(.ExaMcp, "exa_mcp_rate_limited.sse", 5, &none));
+    match keyless.on_result(parsed(.FirecrawlMcp, "firecrawl_mcp.sse", 5, &none)) {
+        .Done(resp) => {
+            check(
+                t,
+                (resp.backend == "firecrawl-mcp")
+                    && (resp.results.len() == 2)
+                    && (resp.results[1].url == "https://example.org/b"),
+                "a rate-limited exa-mcp falls back to firecrawl-mcp"
+            );
+        },
+        _ => {
+            check(t, false, "a rate-limited exa-mcp falls back to firecrawl-mcp");
+        }
+    }
     full := tool_search::SearchChain::plan(.Auto, &mock_creds()).expect("plan succeeds");
     r := full.routes();
     check(

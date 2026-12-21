@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.4)
+- Web search without an API key no longer stops when Exa's free route is rate limited. It moves on to Firecrawl's free route (`firecrawl-mcp`), then DuckDuckGo.
 
 ## 0.28.4 (2026-12-21)
 - Replaced Claude Opus 5.5 (`claude-opus-5-5`) and Sonnet 5.5 (`claude-sonnet-5-5`) with Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6 (`claude-sonnet-5-6`) across model definitions, defaults, TUI labels, docs, and tests.

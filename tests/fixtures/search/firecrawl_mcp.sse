@@ -1,0 +1,3 @@
+event: message
+data: {"result":{"content":[{"type":"text","text":"{\"success\":true,\"data\":{\"web\":[{\"url\":\"https://example.org/a\",\"title\":\"First\",\"description\":\"One\",\"position\":1,\"source\":\"web\"},{\"url\":\"https://example.org/b\",\"title\":\"Second\",\"description\":\"Two\",\"position\":2,\"source\":\"web\"}]}}"}]},"jsonrpc":"2.0","id":1}
+
