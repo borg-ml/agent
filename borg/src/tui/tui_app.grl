@@ -1724,9 +1724,9 @@ fn frontier_models() -> u8[][] {
     mut out := u8[][];
     for m in [
         "gemini-4-neon",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-fable-5-2",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-haiku-5-5",
         "gpt-6.2-sol",
         "gpt-6.3-astra",
@@ -1832,12 +1832,12 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
     };
     about := if id == "gemini-4-neon" {
         "Gemini 4 Neon"
-    } else if id == "claude-opus-5-5" {
-        "Opus 5.5"
+    } else if id == "claude-opus-5-6" {
+        "Opus 5.6"
     } else if id == "claude-fable-5-2" {
         "Fable 5.2"
-    } else if id == "claude-sonnet-5-5" {
-        "Sonnet 5.5"
+    } else if id == "claude-sonnet-5-6" {
+        "Sonnet 5.6"
     } else if id == "claude-haiku-5-5" {
         "Haiku 5.5"
     } else if id == "gpt-6.2-sol" {

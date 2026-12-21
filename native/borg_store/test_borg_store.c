@@ -121,7 +121,7 @@ static BorgStore *open_store(const char *dir) {
 }
 
 static void mk_session(BorgStore *st, const char *sid) {
-    OK(borg_store_upsert_session(st, sid, NULL, "/root", "/home/u/proj", "claude", "claude-opus-5-5", NULL));
+    OK(borg_store_upsert_session(st, sid, NULL, "/root", "/home/u/proj", "claude", "claude-opus-5-6", NULL));
 }
 
 static void write_file(const char *path, const char *text) {

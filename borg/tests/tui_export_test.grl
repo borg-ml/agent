@@ -48,7 +48,7 @@ fn sample_meta() -> tui_export::ExportSessionMeta {
         session_id: "a1b2c3d4-e5f6-7890-abcd-ef0123456789".bytes().copy(),
         title: "Fix Gemini ACP Steer!".bytes().copy(),
         provider: "claude".bytes().copy(),
-        model: "claude-opus-5-5".bytes().copy(),
+        model: "claude-opus-5-6".bytes().copy(),
         effort: "high".bytes().copy(),
         cwd: "/home/alice/agent".bytes().copy(),
         exported_at: tui_export::format_utc_timestamp(1796671900),
@@ -79,7 +79,7 @@ fn sample_entries() -> tui_render::RenderEntry[] {
     v.push(tui_render::RenderEntry::tool(tv));
 
     mut a := tui_render::RenderEntry::new(.Assistant, "Fixed the steer path cleanly.".bytes());
-    a.meta = "claude-opus-5-5 · high".bytes().copy();
+    a.meta = "claude-opus-5-6 · high".bytes().copy();
     a.started_ms = 1000;
     a.ended_ms = 6400;
     v.push(a);
@@ -121,7 +121,7 @@ fn test_markdown_export(st: &mut Stats) {
     md := tui_export::format_markdown(&entries, &meta, &opts, "/home/alice".bytes());
     check(st, "md title", contains(&md.content, "# Fix Gemini ACP Steer!".bytes()));
     check(st, "md session id", contains(&md.content, "**Session ID:** `a1b2c3d4-e5f6-7890-abcd-ef0123456789`".bytes()));
-    check(st, "md model + effort", contains(&md.content, "**Model:** `claude-opus-5-5` (high)".bytes()));
+    check(st, "md model + effort", contains(&md.content, "**Model:** `claude-opus-5-6` (high)".bytes()));
     check(st, "md usage", contains(&md.content, "**Usage:** 12500 in / 3400 out tokens".bytes()));
     check(st, "md user label", contains(&md.content, "## shulgin (19:30)".bytes()));
     check(st, "md attachment", contains(&md.content, "_Attachments:_ `screenshot.png`".bytes()));
@@ -131,7 +131,7 @@ fn test_markdown_export(st: &mut Stats) {
     check(st, "md tool details", contains(&md.content, "<details>\n<summary>Details</summary>".bytes()));
     // Output contains triple backticks so fence must be 4 backticks.
     check(st, "md 4-backtick fence", contains(&md.content, "````\n```\n9 passed".bytes()));
-    check(st, "md assistant meta+dur", contains(&md.content, "## Assistant (claude-opus-5-5 · high · 5.4s)".bytes()));
+    check(st, "md assistant meta+dur", contains(&md.content, "## Assistant (claude-opus-5-6 · high · 5.4s)".bytes()));
     check(st, "md plan checkboxes", contains(&md.content, "- [x] Patch ACP\n- [~] Push main".bytes()));
     check(st, "md lines > 20", md.lines > 20);
 

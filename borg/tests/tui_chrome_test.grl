@@ -398,7 +398,7 @@ fn git(st: &mut Stats) {
 
 fn input_full() -> tui_chrome::StatusInput {
     mut i := tui_chrome::StatusInput::new();
-    i.model = "claude-opus-5-5".bytes().copy();
+    i.model = "claude-opus-5-6".bytes().copy();
     i.effort = "high".bytes().copy();
     i.access = "full access".bytes().copy();
     i.cwd = "/home/shulgin/agent".bytes().copy();
@@ -440,13 +440,13 @@ fn status(st: &mut Stats) {
     mut g := tui_term::CellGrid::new(140, 3);
     hits := tui_chrome::draw_launch_status_bar(&mut g, 1, &inp);
     text := row_text(&g, 1);
-    check(st, "launch bar reads like OG", text.find("○ ready · claude-opus-5-5 · high · full access · ~/agent · main").is_some());
+    check(st, "launch bar reads like OG", text.find("○ ready · claude-opus-5-6 · high · full access · ~/agent · main").is_some());
     trimmed := text.trim();
     lead := text.len() - text.trim_start().len();
     trail := text.len() - text.trim_end().len();
     check(st, "launch bar is centered", (trimmed.len() > 0) && (dist(lead, trail) <= 2));
     match hit_of(&hits, .Model) {
-        Some(i) => { check(st, "model pill hitbox covers the model", cells_text(&g, hits[i].x, 1, hits[i].w) == "claude-opus-5-5"); },
+        Some(i) => { check(st, "model pill hitbox covers the model", cells_text(&g, hits[i].x, 1, hits[i].w) == "claude-opus-5-6"); },
         None => { check(st, "model pill hitbox covers the model", false); }
     }
     check(st, "launch hits are disjoint and in bounds", hits_ok(&hits, 140) && hit_of(&hits, .Cwd).is_some() && hit_of(&hits, .Git).is_some());

@@ -22,7 +22,7 @@ shared_work = true
 presence = true
 cloud_sync = true
 web_relay = true
-# When a Claude model with a refusal fallback (Opus 5/5.5, Sonnet 5.5, Fable)
+# When a Claude model with a refusal fallback (Opus 5/5.6, Sonnet 5.6, Fable)
 # declines a request, for example on a cybersecurity flag, let Claude answer it
 # with claude-opus-4-8 instead of stopping. The reply is labeled as a refusal
 # fallback. Off by default.

@@ -143,7 +143,7 @@ fn osc(text: &[u8]) -> u8[] {
 fn prefs(app: &mut tui_app::AppController) {
     v := &mut app.model.settings.values;
     v.animations = false;
-    v.model = "claude-opus-5-5".bytes().copy();
+    v.model = "claude-opus-5-6".bytes().copy();
     v.effort = "high".bytes().copy();
     v.access = 1;
     app.model.cwd = "/home/u/agent".bytes().copy();
@@ -222,7 +222,7 @@ fn launch_88x56(st: &mut Stats) {
     check(st, "cursor after the marker", app.grid.next.cursor.visible && (app.grid.next.cursor.x == 18) && (app.grid.next.cursor.y == 28));
     row_is(st, &app, 31, "                           commands / · palette menu tab or ?");
     check(st, "hint keys gray, words dark gray", (cell_at(&app, 36, 31).fg == tui_term::GRAY) && (cell_at(&app, 27, 31).fg == tui_term::DARK_GRAY));
-    status := "● waiting · claude-opus-5-5 · high · auto approvals · ~/agent";
+    status := "● waiting · claude-opus-5-6 · high · auto approvals · ~/agent";
     check(st, "centered launch status line", (row(&app, 55).trim() == status) && (col_of(&app, 55, "●") == ((88 - tui_term::text_width(status)) / 2 + 1).u16()) && (cell_at(&app, col_of(&app, 55, "auto"), 55).fg == tui_term::YELLOW));
     // Hover lifts a button to black on orange; clicks open what they name.
     hover(&mut app, 3, 1);
@@ -1007,14 +1007,14 @@ fn keys_and_slash(st: &mut Stats) {
     check(st, "RedoTo carries the same checkpoint", rd.checkpoint_id() == u8[9; 16]);
     type_str(&mut app, "/redo\r");
     check(st, "nothing left to redo", (app.outbox.len() == 2) && (app.model.notice == "Nothing to redo"));
-    type_str(&mut app, "/model claude-opus-5-5@high\r");
+    type_str(&mut app, "/model claude-opus-5-6@high\r");
     check(st, "/model NAME@EFFORT switches via ConfigureSession", last_cmd(&app) == borg_proto::Kind::ConfigureSession.u8().u32());
     type_str(&mut app, "/model\r");
     frame(&mut app, 2050);
     gem_row := find_row(&app, "GEMINI") ?? 99;
     claude_row := find_row(&app, "CLAUDE") ?? 0;
     codex_row := find_row(&app, "CODEX") ?? 0;
-    check(st, "/model opens the model picker with Gemini 4 Neon on top and OG models", picker_is(&app, .Model) && (gem_row < claude_row) && (claude_row < codex_row) && find_row(&app, "gemini-4-neon").is_some() && find_row(&app, "gemini-3.5-pro").is_none() && find_row(&app, "claude-opus-5-5").is_some() && find_row(&app, "claude-fable-5-2").is_some() && find_row(&app, "gpt-6.2-sol").is_some() && find_row(&app, "gpt-6.3-astra").is_some());
+    check(st, "/model opens the model picker with Gemini 4 Neon on top and OG models", picker_is(&app, .Model) && (gem_row < claude_row) && (claude_row < codex_row) && find_row(&app, "gemini-4-neon").is_some() && find_row(&app, "gemini-3.5-pro").is_none() && find_row(&app, "claude-opus-5-6").is_some() && find_row(&app, "claude-fable-5-2").is_some() && find_row(&app, "gpt-6.2-sol").is_some() && find_row(&app, "gpt-6.3-astra").is_some());
     full := match &app.model.picker { Some(mp) => (mp.frame.x == 2) && (mp.frame.w == 76) && (mp.frame.y == 1) && (mp.frame.h == 22), None => false };
     check(st, "in a chat the model menu covers nearly the screen, sectioned by provider", full && !app.model.layout.launch && find_row(&app, "CLAUDE").is_some() && find_row(&app, "GEMINI").is_some());
     click(&mut app, 10, 1);
@@ -1564,7 +1564,7 @@ fn welcome(app: &mut tui_app::AppController) {
     app.ingest(&tui_app::ClientEvent::new(ffi_client::BorgEventType::Welcome.u32()));
 }
 
-const SETTINGS_JSON: string = "{\"provider\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"effort_optional\":false,\"fast\":false,\"ultrafast\":false,\"fast_offered\":true,\"ultrafast_offered\":false,\"access\":1,\"response_language\":0,\"steer_active\":true,\"lanes\":[{\"lane\":\"claude\",\"label\":\"Claude\",\"strategy\":\"headroom\",\"billing\":\"subscription\",\"accounts\":[{\"kind\":\"subscription\",\"name\":\"default\",\"active\":true,\"status\":\"ready\",\"windows\":[{\"label\":\"5-hour\",\"used_percent\":38,\"resets_at_ms\":1794149940000}],\"banked_count\":1},{\"kind\":\"subscription\",\"name\":\"work\",\"active\":false,\"status\":\"expired\"}]},{\"lane\":\"openrouter\",\"strategy\":\"manual\",\"accounts\":[{\"kind\":\"api_key\",\"name\":\"Profile 1\",\"active\":true}]}],\"custom_providers\":[{\"id\":\"local\",\"name\":\"Local\",\"base_url\":\"http://127.0.0.1:8080/v1\",\"api_format\":\"openai\",\"keys\":[{\"name\":\"main\",\"active\":true,\"masked\":\"sk-…9f\"}],\"models\":[{\"id\":\"qwen3\",\"name\":\"Qwen 3\",\"context_window\":131072,\"max_output\":8192,\"thinking\":true}]}],\"pinned_models\":[\"claude-opus-5-5\",\"gpt-6-sol\"],\"fallback_chain\":[\"gpt-6-sol@high\"],\"fallback_editable\":true,\"streaming_word\":true,\"diff_expansion\":1,\"auto_expand_tools\":true,\"auto_expand_thinking\":false,\"tool_click_inline\":true,\"action_descriptors\":true,\"show_done_at\":true,\"user_label\":\"me\",\"assistant_label\":\"borg\",\"ui_language\":0,\"cursor\":1,\"icons\":\"nerd\",\"animations\":true,\"refresh_fps\":60,\"streaming_refresh_fps\":30,\"horizontal_margin\":2,\"composer_max_height\":10,\"show_footer\":true,\"recent_directory_limit\":7,\"key_hints\":false,\"notifications\":2,\"sound\":1,\"keep_awake\":1,\"auto_copy\":true,\"capture\":{\"mode\":\"still\",\"hud\":false},\"dictation\":{\"enabled\":true,\"ready\":true,\"backend\":\"cpu\",\"model\":\"parakeet-v3\",\"gpu\":true,\"hotkey\":\"Super+V\",\"missing\":\"\"},\"lsp_summary\":\"2 servers\",\"mcp_summary\":\"1 server\",\"remote_summary\":\"relay online\",\"has_any_credentials\":true,\"utc_offset_s\":3600}";
+const SETTINGS_JSON: string = "{\"provider\":\"claude\",\"model\":\"claude-opus-5-6\",\"effort\":\"high\",\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"effort_optional\":false,\"fast\":false,\"ultrafast\":false,\"fast_offered\":true,\"ultrafast_offered\":false,\"access\":1,\"response_language\":0,\"steer_active\":true,\"lanes\":[{\"lane\":\"claude\",\"label\":\"Claude\",\"strategy\":\"headroom\",\"billing\":\"subscription\",\"accounts\":[{\"kind\":\"subscription\",\"name\":\"default\",\"active\":true,\"status\":\"ready\",\"windows\":[{\"label\":\"5-hour\",\"used_percent\":38,\"resets_at_ms\":1794149940000}],\"banked_count\":1},{\"kind\":\"subscription\",\"name\":\"work\",\"active\":false,\"status\":\"expired\"}]},{\"lane\":\"openrouter\",\"strategy\":\"manual\",\"accounts\":[{\"kind\":\"api_key\",\"name\":\"Profile 1\",\"active\":true}]}],\"custom_providers\":[{\"id\":\"local\",\"name\":\"Local\",\"base_url\":\"http://127.0.0.1:8080/v1\",\"api_format\":\"openai\",\"keys\":[{\"name\":\"main\",\"active\":true,\"masked\":\"sk-…9f\"}],\"models\":[{\"id\":\"qwen3\",\"name\":\"Qwen 3\",\"context_window\":131072,\"max_output\":8192,\"thinking\":true}]}],\"pinned_models\":[\"claude-opus-5-6\",\"gpt-6-sol\"],\"fallback_chain\":[\"gpt-6-sol@high\"],\"fallback_editable\":true,\"streaming_word\":true,\"diff_expansion\":1,\"auto_expand_tools\":true,\"auto_expand_thinking\":false,\"tool_click_inline\":true,\"action_descriptors\":true,\"show_done_at\":true,\"user_label\":\"me\",\"assistant_label\":\"borg\",\"ui_language\":0,\"cursor\":1,\"icons\":\"nerd\",\"animations\":true,\"refresh_fps\":60,\"streaming_refresh_fps\":30,\"horizontal_margin\":2,\"composer_max_height\":10,\"show_footer\":true,\"recent_directory_limit\":7,\"key_hints\":false,\"notifications\":2,\"sound\":1,\"keep_awake\":1,\"auto_copy\":true,\"capture\":{\"mode\":\"still\",\"hud\":false},\"dictation\":{\"enabled\":true,\"ready\":true,\"backend\":\"cpu\",\"model\":\"parakeet-v3\",\"gpu\":true,\"hotkey\":\"Super+V\",\"missing\":\"\"},\"lsp_summary\":\"2 servers\",\"mcp_summary\":\"1 server\",\"remote_summary\":\"relay online\",\"has_any_credentials\":true,\"utc_offset_s\":3600}";
 
 fn rpc_client(st: &mut Stats) {
     mut off := tui_app::AppController::new(80, 24);
@@ -1615,7 +1615,7 @@ fn rpc_client(st: &mut Stats) {
         at = end;
     }
     v := &app.model.settings.values;
-    check(st, "settings.get hydrates the agent section", (app.rpcs.len() == 0) && (v.model == "claude-opus-5-5") && (v.effort == "high") && (v.efforts.len() == 4) && v.fast_offered && (v.access == 1));
+    check(st, "settings.get hydrates the agent section", (app.rpcs.len() == 0) && (v.model == "claude-opus-5-6") && (v.effort == "high") && (v.efforts.len() == 4) && v.fast_offered && (v.access == 1));
     claude := &v.lanes[tui_settings::LANE_CLAUDE];
     check(st, "lanes hydrate logins, strategy and quota", (claude.strategy == tui_settings::STRATEGY_HEADROOM) && (claude.accounts.len() == 2) && claude.accounts[0].active && claude.accounts[0].usage && (claude.accounts[0].windows[0].used_percent == 38) && (claude.accounts[0].banked_count == 1) && (claude.accounts[1].detail == "expired"));
     orr := &v.lanes[tui_settings::LANE_OPENROUTER];
@@ -1623,7 +1623,7 @@ fn rpc_client(st: &mut Stats) {
     check(st, "custom providers hydrate", (v.custom_providers.len() == 1) && (v.custom_providers[0].base_url == "http://127.0.0.1:8080/v1") && v.custom_providers[0].stored_key && (v.custom_providers[0].logins[0].name == "main") && (v.custom_providers[0].models[0].context_window == 131072) && v.custom_providers[0].models[0].thinking && (v.custom_providers[0].api_format == "openai".bytes()) && v.custom_providers[0].models[0].thinking && (v.custom_providers[0].api_format == "openai".bytes()));
     check(st, "preferences hydrate", (v.pinned_models.len() == 2) && (v.fallback_chain[0] == "gpt-6-sol@high") && v.streaming_word && (v.diff_expansion == 1) && (v.user_label == "me") && (v.icons == .NerdFont) && (v.refresh_fps == 60) && !v.key_hints && (v.keep_awake == 1) && (v.capture.mode == 1) && !v.capture.hud && (v.utc_offset_s == 3600));
     check(st, "server summaries hydrate", (v.lsp_summary == "2 servers") && (v.mcp_summary == "1 server") && (v.remote_summary == "relay online"));
-    check(st, "dictation readiness and the header follow", app.dict_enabled && app.dict_ready && app.dict_gpu && (app.dict_model == "parakeet-v3") && (app.model.dictation == .Idle) && (app.model.header.model == "claude-opus-5-5") && (app.model.models.len() == 2));
+    check(st, "dictation readiness and the header follow", app.dict_enabled && app.dict_ready && app.dict_gpu && (app.dict_model == "parakeet-v3") && (app.model.dictation == .Idle) && (app.model.header.model == "claude-opus-5-6") && (app.model.models.len() == 2));
     check(st, "Settings stay closed while logins exist", tui_widgets::top_overlay(&app.state).0 == 0);
 
     // Image blobs reassemble as before, beside RPC replies.
@@ -1921,7 +1921,7 @@ fn settings_flow(st: &mut Stats) {
     check(st, "settings.set replies update the values", app.model.settings.values.effort == "xhigh");
 
     // Picker and command actions.
-    app.model.models = ["claude-opus-5-5".bytes().copy(), "gpt-6-sol".bytes().copy()];
+    app.model.models = ["claude-opus-5-6".bytes().copy(), "gpt-6-sol".bytes().copy()];
     app.outbox.clear();
     app.settings_action(.OpenModelPicker);
     check(st, "OpenModelPicker opens the picker", picker_is(&app, .Model));
@@ -2101,7 +2101,7 @@ fn undo_and_ultrathink(st: &mut Stats) {
 
     mut u := tui_app::AppController::new(80, 24);
     u.model.items.push(tui_widgets::Item::message(.Assistant, 1, "hi"));
-    u.model.header.model = "claude-opus-5-5".bytes().copy();
+    u.model.header.model = "claude-opus-5-6".bytes().copy();
     frame(&mut u, 1000);
     check(st, "idle composer: no wake", u.next_timeout(1000) == -1);
     type_str(&mut u, "please ultrathink now");
@@ -2121,7 +2121,7 @@ fn undo_and_ultrathink(st: &mut Stats) {
     type_str(&mut u, "ultrathink");
     check(st, "other models ignore the keyword", u.model.ultrathink.len() == 0);
     mut q := tui_app::AppController::new(80, 24);
-    q.model.header.model = "claude-opus-5-5".bytes().copy();
+    q.model.header.model = "claude-opus-5-6".bytes().copy();
     type_str(&mut q, "/model ultrathink");
     check(st, "slash commands ignore the keyword", q.model.ultrathink.len() == 0);
 }
@@ -2195,7 +2195,7 @@ fn export_flow(st: &mut Stats) {
     app.model.home = "/home/tester".bytes().copy();
     app.model.header.title = "Export smoke session".bytes().copy();
     app.model.header.provider = "anthropic".bytes().copy();
-    app.model.header.model = "claude-opus-5-5".bytes().copy();
+    app.model.header.model = "claude-opus-5-6".bytes().copy();
     app.model.settings.values.effort = "high".bytes().copy();
     mut secret_prompt := "Please audit /home/tester/app with sk-ant-".bytes().copy();
     secret_prompt.append("secret1234567890");
@@ -2587,7 +2587,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     mut sp_tool := tui_widgets::Item::tool(11, "spawn_agent", "worker1: audit store", tui_render::TOOL_SUCCEEDED);
     sp_tool.output = "{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"path\":\"/root/worker1\"}".bytes().copy();
     app.model.items.push(sp_tool);
-    roster_json := "{\"root_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_path\":\"/root\",\"director_epoch\":0,\"agents\":[{\"session_id\":\"00000000-0000-0000-0000-000000000001\",\"parent_id\":\"\",\"path\":\"/root\",\"model\":\"gemini-4-neon\",\"effort\":\"high\",\"fast\":false,\"ultrafast\":false,\"state\":0,\"phase\":\"idle\",\"active\":false,\"waiting\":false,\"is_root\":true,\"is_director\":true,\"context_used\":12000},{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/worker1\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"fast\":true,\"ultrafast\":false,\"state\":2,\"phase\":\"running\",\"active\":true,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":4500},{\"session_id\":\"00000000-0000-0000-0000-000000000003\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/old_scout\",\"model\":\"gpt-6.2-sol\",\"effort\":\"medium\",\"fast\":false,\"ultrafast\":false,\"state\":6,\"phase\":\"done\",\"active\":false,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":900}]}";
+    roster_json := "{\"root_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_path\":\"/root\",\"director_epoch\":0,\"agents\":[{\"session_id\":\"00000000-0000-0000-0000-000000000001\",\"parent_id\":\"\",\"path\":\"/root\",\"model\":\"gemini-4-neon\",\"effort\":\"high\",\"fast\":false,\"ultrafast\":false,\"state\":0,\"phase\":\"idle\",\"active\":false,\"waiting\":false,\"is_root\":true,\"is_director\":true,\"context_used\":12000},{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/worker1\",\"model\":\"claude-opus-5-6\",\"effort\":\"high\",\"fast\":true,\"ultrafast\":false,\"state\":2,\"phase\":\"running\",\"active\":true,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":4500},{\"session_id\":\"00000000-0000-0000-0000-000000000003\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/old_scout\",\"model\":\"gpt-6.2-sol\",\"effort\":\"medium\",\"fast\":false,\"ultrafast\":false,\"state\":6,\"phase\":\"done\",\"active\":false,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":900}]}";
     roster_val := json::parse(roster_json.bytes()) ?? json::Value::Null;
     app.on_rpc_reply("team.roster", true, &roster_val);
     frame(&mut app, 1000);
@@ -3343,8 +3343,8 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
     // 3. Switching to gemini-4-neon clamps stale max effort to xhigh and omits max from /effort picker.
     mut gm := tui_app::AppController::new(88, 56);
     gm.session_id = sid();
-    gm.model.header.model = "claude-opus-5-5".bytes().copy();
-    gm.model.settings.values.model = "claude-opus-5-5".bytes().copy();
+    gm.model.header.model = "claude-opus-5-6".bytes().copy();
+    gm.model.settings.values.model = "claude-opus-5-6".bytes().copy();
     gm.model.settings.values.effort = "max".bytes().copy();
     gm.switch_model_for("gemini", "gemini-4-neon");
     check(st, "switch to gemini-4-neon clamps max effort to xhigh", gm.model.settings.values.effort == "xhigh");
@@ -3365,8 +3365,8 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
     // DeepSeek models on OpenCode Go offer low/high/max (no xhigh) and clamp stale xhigh to max.
     mut ds := tui_app::AppController::new(88, 56);
     ds.session_id = sid();
-    ds.model.header.model = "claude-opus-5-5".bytes().copy();
-    ds.model.settings.values.model = "claude-opus-5-5".bytes().copy();
+    ds.model.header.model = "claude-opus-5-6".bytes().copy();
+    ds.model.settings.values.model = "claude-opus-5-6".bytes().copy();
     ds.model.settings.values.effort = "xhigh".bytes().copy();
     ds.switch_model_for("opencode-go", "opencode-go/deepseek-v4.1-flash@xhigh");
     check(st, "switch to opencode-go deepseek clamps xhigh to max", ds.model.settings.values.effort == "max");
@@ -3469,7 +3469,7 @@ fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
     for i in 12 {
         app.model.items.push(tui_widgets::Item::message(.User, i + 1, "background transcript message"));
     }
-    roster_json := "{\"root_session_id\":\"00000000-0000-0000-0000-000000000011\",\"director_session_id\":\"00000000-0000-0000-0000-000000000011\",\"director_path\":\"/root\",\"director_epoch\":0,\"agents\":[{\"session_id\":\"00000000-0000-0000-0000-000000000011\",\"parent_id\":\"\",\"path\":\"/root\",\"model\":\"gemini-4-neon\",\"effort\":\"high\",\"fast\":false,\"ultrafast\":false,\"state\":0,\"phase\":\"idle\",\"active\":false,\"waiting\":false,\"is_root\":true,\"is_director\":true,\"context_used\":1000},{\"session_id\":\"00000000-0000-0000-0000-000000000012\",\"parent_id\":\"00000000-0000-0000-0000-000000000011\",\"path\":\"/root/worker1\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"fast\":true,\"ultrafast\":false,\"state\":2,\"phase\":\"running\",\"active\":true,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":4500}]}";
+    roster_json := "{\"root_session_id\":\"00000000-0000-0000-0000-000000000011\",\"director_session_id\":\"00000000-0000-0000-0000-000000000011\",\"director_path\":\"/root\",\"director_epoch\":0,\"agents\":[{\"session_id\":\"00000000-0000-0000-0000-000000000011\",\"parent_id\":\"\",\"path\":\"/root\",\"model\":\"gemini-4-neon\",\"effort\":\"high\",\"fast\":false,\"ultrafast\":false,\"state\":0,\"phase\":\"idle\",\"active\":false,\"waiting\":false,\"is_root\":true,\"is_director\":true,\"context_used\":1000},{\"session_id\":\"00000000-0000-0000-0000-000000000012\",\"parent_id\":\"00000000-0000-0000-0000-000000000011\",\"path\":\"/root/worker1\",\"model\":\"claude-opus-5-6\",\"effort\":\"high\",\"fast\":true,\"ultrafast\":false,\"state\":2,\"phase\":\"running\",\"active\":true,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":4500}]}";
     roster_val := json::parse(roster_json.bytes()) ?? json::Value::Null;
     app.on_rpc_reply("team.roster", true, &roster_val);
     frame(&mut app, 1000);
@@ -3602,7 +3602,7 @@ fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
         tui_term::push_dec(&mut cid, i + 1);
         sub_blocks.push(tui_app::CachedBlock { block_id: 11 + i, bytes: encode_cached_tool_block(&cid, "read_file", "src/main.rs"), created_ms: 1700000020000 + i * 1000 });
     }
-    sub_blocks.push(tui_app::CachedBlock { block_id: 91, bytes: encode_cached_markdown_block("Done inspecting.", "claude-opus-5-5 high fast"), created_ms: 1700000120000 });
+    sub_blocks.push(tui_app::CachedBlock { block_id: 91, bytes: encode_cached_markdown_block("Done inspecting.", "claude-opus-5-6 high fast"), created_ms: 1700000120000 });
     _ := sub.hydrate_cached_blocks(sub_blocks);
     frame(&mut sub, 2000);
     check(st, "subagent with collapsed tail auto-pages older history instead of deadlocking scroll",
@@ -3626,11 +3626,11 @@ fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
     // 6. Borg assistant message header renders model, effort, and non-standard priority tier alongside timestamp.
     mut ma := tui_app::AppController::new(100, 24);
     mut mb := tui_app::CachedBlock[];
-    mb.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_markdown_block("fast reply", "claude-opus-5-5 high fast"), created_ms: 1700000000000 });
+    mb.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_markdown_block("fast reply", "claude-opus-5-6 high fast"), created_ms: 1700000000000 });
     mb.push(tui_app::CachedBlock { block_id: 2, bytes: encode_cached_markdown_block("std reply", "gemini-4-neon xhigh"), created_ms: 1700000060000 });
     _ := ma.hydrate_cached_blocks(mb);
     frame(&mut ma, 3000);
-    r_fast := find_row(&ma, "claude-opus-5-5 high fast");
+    r_fast := find_row(&ma, "claude-opus-5-6 high fast");
     r_std := find_row(&ma, "gemini-4-neon xhigh");
     check(st, "Borg message header shows model, effort, and non-standard tier",
         r_fast.is_some() && r_std.is_some() &&
@@ -3693,7 +3693,7 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     //    must stay bit-for-bit identical to a full rebuild (`render_key = 0`).
     mut app := tui_app::AppController::new(100, 32);
     app.git_enabled = false;
-    app.model.header.model = "claude-opus-5-5".bytes().copy();
+    app.model.header.model = "claude-opus-5-6".bytes().copy();
     app.model.items.push(tui_widgets::Item::message(.User, 10, "Check [link-a](https://example.com/a)"));
     mut t1 := tui_widgets::Item::tool(11, "read_file", "a.grl", tui_render::TOOL_SUCCEEDED);
     t1.output = "line 1\nline 2\n".bytes().copy();
@@ -4267,7 +4267,7 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     sub_sr.parent_session_id = "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b".bytes().copy();
     res.model.sessions.push(sub_sr);
     res.model.sessions.push(srow(13, "Team child without list yet", "/home/u/agent", 7000));
-    res.model.team.push(tui_widgets::TeamRow::basic(u8[13; 16], "/root/worker".bytes().copy(), "claude-opus-5-5".bytes().copy(), tui_widgets::TURN_IDLE, "idle".bytes().copy()));
+    res.model.team.push(tui_widgets::TeamRow::basic(u8[13; 16], "/root/worker".bytes().copy(), "claude-opus-5-6".bytes().copy(), tui_widgets::TURN_IDLE, "idle".bytes().copy()));
     type_str(&mut res, "/resume\r");
     frame(&mut res, 2000);
     check(st, "/resume hides subagents and shows root sessions", find_row(&res, "Root session").is_some() && find_row(&res, "Child worker").is_none() && find_row(&res, "Team child without list yet").is_none());
@@ -4277,7 +4277,7 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     res_conn.model.sessions.push(srow(11, "Root session", "/home/u/agent", 5000));
     res_conn.model.sessions.push(srow(14, "Stale cached subagent", "/home/u/agent", 8000));
     type_str(&mut res_conn, "/resume\r");
-    sl_top := json::parse("[{\"session_id\":\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\",\"parent_session_id\":\"\",\"title\":\"Root session\",\"cwd\":\"/home/u/agent\",\"model\":\"claude-opus-5-5\",\"latest_prompt\":\"hi\",\"latest_response\":\"hello\",\"updated_ms\":5000}]") ?? panic("json");
+    sl_top := json::parse("[{\"session_id\":\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\",\"parent_session_id\":\"\",\"title\":\"Root session\",\"cwd\":\"/home/u/agent\",\"model\":\"claude-opus-5-6\",\"latest_prompt\":\"hi\",\"latest_response\":\"hello\",\"updated_ms\":5000}]") ?? panic("json");
     res_conn.on_rpc_reply("sessions.list", true, &sl_top);
     frame(&mut res_conn, 2050);
     check(st, "sessions.list prunes stale cached subagents from /resume", find_row(&res_conn, "Root session").is_some() && find_row(&res_conn, "Stale cached subagent").is_none());
@@ -4287,7 +4287,7 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     check(st, "/resume <subagent-uuid> refuses to switch into subagent", res.session_id.len() == 0);
     mut direct_sub := connected_app(120, 40);
     direct_sub.switch_session(&u8[12; 16]);
-    sub_settings := json::parse("{\"session_id\":\"0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c\",\"parent_session_id\":\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\"}") ?? panic("json");
+    sub_settings := json::parse("{\"session_id\":\"0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c\",\"parent_session_id\":\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-6\"}") ?? panic("json");
     direct_sub.on_rpc_reply("settings.get", true, &sub_settings);
     check(st, "borg resume <subagent-uuid> rejects direct subagent session", direct_sub.session_id.len() == 0 && direct_sub.model.notice_warn);
 
@@ -4338,13 +4338,13 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     child_sid := u8[2; 16];
     a.session_id = root_sid.copy();
     a.root_session_id = root_sid.copy();
-    a.model.header.model = "claude-opus-5-5".bytes().copy();
-    a.model.settings.values.model = "claude-opus-5-5".bytes().copy();
+    a.model.header.model = "claude-opus-5-6".bytes().copy();
+    a.model.settings.values.model = "claude-opus-5-6".bytes().copy();
     a.model.settings.values.effort = "high".bytes().copy();
     a.model.settings.values.fast = false;
     a.model.team.push(tui_widgets::TeamRow {
         id: root_sid.copy(), name: "/root".bytes().copy(),
-        model: "claude-opus-5-5".bytes().copy(), effort: "high".bytes().copy(),
+        model: "claude-opus-5-6".bytes().copy(), effort: "high".bytes().copy(),
         fast: false, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().copy(),
         usage: u8[], is_root: true, is_director: true, waiting: false
     });
@@ -4363,7 +4363,7 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     check(st, "focus_subagent hydrates subagent fast tier", a.model.settings.values.fast);
 
     // 2. Stale settings.get reply for root session is ignored while focused on subagent.
-    stale_s := json::parse("{\"session_id\":\"01010101-0101-0101-0101-010101010101\",\"model\":\"claude-opus-5-5\",\"effort\":\"max\",\"fast\":false}") ?? panic("json");
+    stale_s := json::parse("{\"session_id\":\"01010101-0101-0101-0101-010101010101\",\"model\":\"claude-opus-5-6\",\"effort\":\"max\",\"fast\":false}") ?? panic("json");
     a.on_rpc_reply("settings.get", true, &stale_s);
     check(st, "stale settings.get for another session does not clobber focused subagent", (a.model.header.model == "gemini-4-neon") && (a.model.settings.values.effort == "medium") && a.model.settings.values.fast);
 

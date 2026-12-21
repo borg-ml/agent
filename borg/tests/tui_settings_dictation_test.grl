@@ -716,13 +716,13 @@ fn numbers_and_models(st: &mut Stats) {
     check(st, "→ steps a choice", has_config(&press(&mut s, .Right), "composer_cursor", "bar"));
 
     mut v := tui_settings::SettingsValues::defaults();
-    v.fallback_chain.push("claude-opus-5-5@max".bytes().copy());
+    v.fallback_chain.push("claude-opus-5-6@max".bytes().copy());
     v.fallback_chain.push("gpt-6-sol@xhigh".bytes().copy());
-    v.pinned_models.push("claude-opus-5-5".bytes().copy());
+    v.pinned_models.push("claude-opus-5-6".bytes().copy());
     mut m := screen_with(v);
     goto(&mut m, tui_settings::SECTION_MODELS);
     g := draw(&mut m, 120, 40, None, 1000);
-    check(st, "fallbacks list in order with moves", shows(&g, "1. claude-opus-5-5@max") && shows(&g, "↓ down") && shows(&g, "✕ remove"));
+    check(st, "fallbacks list in order with moves", shows(&g, "1. claude-opus-5-6@max") && shows(&g, "↓ down") && shows(&g, "✕ remove"));
     m.select(.FallbackEntry(1), 1000);
     mut moved := false;
     for a in &press(&mut m, .Right) {

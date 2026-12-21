@@ -3215,7 +3215,7 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
 }
 
 // The launch screen's one centered status line (the splash has no footer, so the path and branch
-// close it): `○ ready · claude-opus-5-5 · high · full access · ~/agent · main`. A narrow
+// close it): `○ ready · claude-opus-5-6 · high · full access · ~/agent · main`. A narrow
 // terminal drops context, fast, git, effort and the path, in that order, before anything clips.
 pub fn draw_launch_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> PillHit[] {
     cols := grid.cols().u64();

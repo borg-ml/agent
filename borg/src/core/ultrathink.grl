@@ -10,7 +10,7 @@ pub const ULTRATHINK_REMINDER: string = "The user included the keyword \"ultrath
 // raises (Claude's selectable catalog).
 pub fn is_ultrathink_model(model: &str) -> bool {
     match model.bytes() {
-        "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5-2" => {
+        "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-haiku-5-5" | "claude-fable-5-2" => {
             return true;
         },
         _ => {

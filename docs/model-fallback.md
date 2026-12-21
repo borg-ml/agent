@@ -13,7 +13,7 @@ change it. Only when no route in the chain is left does the turn fail.
 
 ```toml
 [models]
-fallback = ["claude-opus-5-5@max", "gpt-6.2-sol@xhigh", "opencode-go/deepseek-v4.1-flash"]
+fallback = ["claude-opus-5-6@max", "gpt-6.2-sol@xhigh", "opencode-go/deepseek-v4.1-flash"]
 ```
 
 A new session started without `--provider` or `--model` begins on the model the
@@ -26,10 +26,10 @@ resumed sessions keep their recorded model.
 Each entry is a route: `model`, `model@effort`, `provider/model@effort` or
 `provider@effort`.
 
-- `claude-opus-5-5@max` runs Claude (subscription) at `max` effort.
+- `claude-opus-5-6@max` runs Claude (subscription) at `max` effort.
 - `gpt-6.2-sol@xhigh` runs Codex at `xhigh` effort.
 - `opencode-go/deepseek-v4.1-flash` runs OpenCode Go's DeepSeek model.
-- `anthropic/claude-opus-5-5` names the Anthropic API lane explicitly, which is
+- `anthropic/claude-opus-5-6` names the Anthropic API lane explicitly, which is
   a different route from the Claude subscription even for the same model.
 
 ## Composing chains
@@ -41,7 +41,7 @@ listed twice keeps its first position.
 
 ```toml
 [models]
-fallback = ["claude-opus-5-5@max", "chain:subscriptions", "chain:cheap"]
+fallback = ["claude-opus-5-6@max", "chain:subscriptions", "chain:cheap"]
 
 [models.chains]
 subscriptions = ["gpt-6.2-sol@xhigh"]
@@ -56,7 +56,7 @@ is skipped. Opt a route in with a table entry:
 
 ```toml
 [models.chains]
-paid = [{ route = "anthropic/claude-opus-5-5@high", allow_api_billing = true }]
+paid = [{ route = "anthropic/claude-opus-5-6@high", allow_api_billing = true }]
 ```
 
 ## What you see

@@ -183,7 +183,7 @@ Copy notices: `"  {notice}  "` Black on LightGreen bold, 5 s. Other notices Gray
 ### 3.1 Chat messages
 ```
                                    ← blank row, bg MESSAGE_BG (hover MESSAGE_HOVER_BG)
-  ▌ borg ▐  claude-opus-5-5 high  14:03      ← "▌"/"▐" fg=accent bg=badge_bg; label bold badge_text; meta DarkGray
+  ▌ borg ▐  claude-opus-5-6 high  14:03      ← "▌"/"▐" fg=accent bg=badge_bg; label bold badge_text; meta DarkGray
   body markdown, 2-col left pad
     ◌ responding                              ← Cyan, while the reply streams
                                    ← blank row, same bg

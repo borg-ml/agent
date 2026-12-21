@@ -379,8 +379,8 @@ static void srv_init(Srv *s, const Keys *k, const char *dir) {
     OK(borg_random_bytes(s->sid, 16));
     hex(s->sid, 16, s->sess);
     snprintf(s->render, sizeof(s->render), "render-%s", s->sess);
-    OK(borg_store_upsert_session(s->st, s->sess, NULL, "/root", g_tmp, "claude", "claude-opus-5-5", NULL));
-    OK(borg_store_upsert_session(s->st, s->render, s->sess, "/root", g_tmp, "claude", "claude-opus-5-5", NULL));
+    OK(borg_store_upsert_session(s->st, s->sess, NULL, "/root", g_tmp, "claude", "claude-opus-5-6", NULL));
+    OK(borg_store_upsert_session(s->st, s->render, s->sess, "/root", g_tmp, "claude", "claude-opus-5-6", NULL));
     srv_conn_reset(s);
 }
 
@@ -1348,7 +1348,7 @@ static void test_fs_undo_redo(void) {
     snprintf(blobs, sizeof(blobs), "%s/blobs", dir);
     BorgStore *st;
     OK(borg_store_open(db, search, blobs, 2, &st));
-    OK(borg_store_upsert_session(st, "s-undo", NULL, "/root", dir, "claude", "claude-opus-5-5", NULL));
+    OK(borg_store_upsert_session(st, "s-undo", NULL, "/root", dir, "claude", "claude-opus-5-6", NULL));
 
     const char *orig = "int main(void) { return 0; }\n";
     const char *edited = "#include <stdio.h>\nint main(void) { puts(\"hi\"); return 0; }\n";

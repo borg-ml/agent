@@ -57,7 +57,7 @@ const SERVER_SIDE_FALLBACK_BETA: string = "server-side-fallback-2026-06-01";
 // refusal fallback ("" for the rest).
 pub fn refusal_fallback_model(model: &[u8]) -> &static str {
     match model.trim().to_lower().text().bytes() {
-        "claude-sonnet-5-5" | "claude-opus-5" | "claude-opus-5-5" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2" => "claude-opus-4-8",
+        "claude-sonnet-5-6" | "claude-opus-5" | "claude-opus-5-6" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2" => "claude-opus-4-8",
         _ => "",
     }
 }

@@ -2132,7 +2132,7 @@ class BorgCaptureLiveTest(LiveCase):
                     "name": "runtime_exec",
                     "arguments": {
                         "action": "spawn subagent",
-                        "code": "borg.spawn_agent(task_name='hud', message='audit hud', model='claude-opus-5-5')",
+                        "code": "borg.spawn_agent(task_name='hud', message='audit hud', model='claude-opus-5-6')",
                     },
                 },
             })
@@ -2142,7 +2142,7 @@ class BorgCaptureLiveTest(LiveCase):
             child_id = payload["session_id"]
             listed = {x["session_id"]: x for x in self.rpc("sessions.list", {"live": True})["result"]}
             self.assertEqual(listed[child_id]["provider"], "claude")
-            self.assertEqual(listed[child_id]["model"], "claude-opus-5-5")
+            self.assertEqual(listed[child_id]["model"], "claude-opus-5-6")
         finally:
             proc.stdin.close()
             proc.wait(timeout=5)
@@ -2384,7 +2384,7 @@ class SelfUpdateTest(LiveCase):
                 self.end_headers()
                 def ev(name, obj):
                     return (f"event: {name}\ndata: {json.dumps(obj)}\n\n").encode()
-                self.wfile.write(ev("message_start", {"type": "message_start", "message": {"id": "m1", "role": "assistant", "content": [], "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 1}}}))
+                self.wfile.write(ev("message_start", {"type": "message_start", "message": {"id": "m1", "role": "assistant", "content": [], "model": "claude-opus-5-6", "usage": {"input_tokens": 5, "output_tokens": 1}}}))
                 self.wfile.write(ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))
                 self.wfile.write(ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Streaming "}}))
                 self.wfile.flush()
@@ -2457,7 +2457,7 @@ class SelfUpdateTest(LiveCase):
         self.assertTrue(c.wait(c.ready, 15), "idle client auto-reconnected after borgd self-update")
 
         # 2. Replacement during an active streaming turn defers until the turn finishes.
-        sid = c.create_session(str(self.root / "ws"), "claude", "claude-opus-5-5")
+        sid = c.create_session(str(self.root / "ws"), "claude", "claude-opus-5-6")
         self.assertTrue(c.subscribe(sid))
         c.send_prompt(sid, "hold this turn open")
         self.assertTrue(c.wait(lambda: turn_started.is_set(), 10), "provider turn started")

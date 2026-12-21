@@ -27,7 +27,7 @@ APNS_TOKEN = "a1" * 32
 ANTHROPIC_HEADERS = {"authorization": "Bearer mock-oauth-token", "anthropic-version": "2023-06-01",
                      "anthropic-beta": "claude-code-20250219,oauth-2025-04-20", "content-type": "application/json"}
 ANTHROPIC_REQUEST = {
-    "model": "claude-opus-5-5", "max_tokens": 16384, "stream": True,
+    "model": "claude-opus-5-6", "max_tokens": 16384, "stream": True,
     "system": [{"type": "text", "text": "You are Borg.", "cache_control": {"type": "ephemeral"}}],
     "tools": [{"name": "read_file", "description": "Read a file", "cache_control": {"type": "ephemeral"},
                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}],

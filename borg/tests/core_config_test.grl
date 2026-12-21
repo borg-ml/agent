@@ -83,8 +83,8 @@ neg = -42
 min = -9223372036854775808
 [models]
 fallback = [
-  \"claude-opus-5-5@max\",
-  { route = \"anthropic/claude-opus-5-5\", allow_api_billing = true },
+  \"claude-opus-5-6@max\",
+  { route = \"anthropic/claude-opus-5-6\", allow_api_billing = true },
 ]
 [models.chains]
 subscriptions = [\"gpt-6-sol@xhigh\"]
@@ -196,11 +196,11 @@ mode = \" OFF \"
 allow_project_mcp = true
 [models]
 usage_limit_auto_resume = false
-fallback = [\"claude-opus-5-5@max\", \"chain:subscriptions\", \"chain:paid\", \"claude-opus-5-5@max\"]
+fallback = [\"claude-opus-5-6@max\", \"chain:subscriptions\", \"chain:paid\", \"claude-opus-5-6@max\"]
 [models.chains]
 subscriptions = [\"gpt-6-sol@xhigh\", \"chain:inner\"]
 inner = [\" opencode-go/deepseek-v4.1-flash \"]
-paid = [{ route = \"anthropic/claude-opus-5-5\", allow_api_billing = true }, \"gpt-6-sol@xhigh\"]
+paid = [{ route = \"anthropic/claude-opus-5-6\", allow_api_billing = true }, \"gpt-6-sol@xhigh\"]
 [custom_section]
 anything = 1
 ";
@@ -216,9 +216,9 @@ anything = 1
     routes := o.resolve_fallback().expect("resolve_fallback succeeds");
     check(t, routes.len() == 4, "config: chains expand and duplicates keep their first place");
     if routes.len() == 4 {
-        check(t, routes[0].spec == "claude-opus-5-5@max" && routes[1].spec == "gpt-6-sol@xhigh", "config: expansion order");
+        check(t, routes[0].spec == "claude-opus-5-6@max" && routes[1].spec == "gpt-6-sol@xhigh", "config: expansion order");
         check(t, routes[2].spec == "opencode-go/deepseek-v4.1-flash" && !routes[2].allow_api_billing, "config: nested chain, trimmed");
-        check(t, routes[3].spec == "anthropic/claude-opus-5-5" && routes[3].allow_api_billing, "config: API billing only where a route opts in");
+        check(t, routes[3].spec == "anthropic/claude-opus-5-6" && routes[3].allow_api_billing, "config: API billing only where a route opts in");
         mut billed: u64 = 0;
         for r in &routes {
             if r.allow_api_billing {
@@ -267,7 +267,7 @@ fn settings_checks(t: &mut Tally) {
 fast = true
 permission_mode = \"manual\"
 response_language = \"de\"
-pinned_models = [\"claude-opus-5-5\", \"gpt-6-sol\"]
+pinned_models = [\"claude-opus-5-6\", \"gpt-6-sol\"]
 diff_expansion = \"collapsed\"
 ui_language = \"es\"
 cursor = \"block\"

@@ -876,7 +876,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
         }
     }
     child_raw := u8[11, 22, 33, 44, 55, 66, 77, 88, 99, 100, 101, 102, 103, 104, 105, 106];
-    ci := d.create_session(&child_raw, f"{root}/ws".bytes(), b"subagent", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    ci := d.create_session(&child_raw, f"{root}/ws".bytes(), b"subagent", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     before := c.count(.ApprovalRequested);
     send_prompt(&mut c, &sid, b"[[mock:permission]] list files");
     approval := spin_until_approval(&mut c, &mut d, before, 15000);
@@ -1145,7 +1145,7 @@ fn test_acp_model_selection_errors(t: &mut Tally, mock: &str) {
     // 4. Unknown ACP model with explicit [models] fallback switches to the configured fallback only.
     log4 := f"{root}/log4.txt";
     fs::create_dir_all(f"{root}/d4/cfg".bytes()) ?? ();
-    fs::write(f"{root}/d4/cfg/agent.toml".bytes(), b"[models]\nfallback = [{ route = \"claude-opus-5-5\", allow_api_billing = true }]\n") ?? panic("write fallback agent.toml");
+    fs::write(f"{root}/d4/cfg/agent.toml".bytes(), b"[models]\nfallback = [{ route = \"claude-opus-5-6\", allow_api_billing = true }]\n") ?? panic("write fallback agent.toml");
     mut cfg4 := daemon_cfg(&f"{root}/d4", mock);
     cfg4.acp_cmd = f"python3 {py_path} normal {log4}";
     mut d4 := rt_daemon::Daemon::start(cfg4).expect("d4 start");
@@ -1166,7 +1166,7 @@ fn test_acp_model_selection_errors(t: &mut Tally, mock: &str) {
     for blk in &b4 {
         match &blk.block {
             .Notice(n) => {
-                if (n.code == "model_fallback") && contains(n.text.bytes(), b"claude-opus-5-5") { fb_notice = true; }
+                if (n.code == "model_fallback") && contains(n.text.bytes(), b"claude-opus-5-6") { fb_notice = true; }
             },
             .Markdown(m) => {
                 if m.text.len() > 0 { fb_reply = true; }
@@ -1340,7 +1340,7 @@ fn test_acp_vendor_transitions(t: &mut Tally, mock: &str) {
     cnt3 := count_of(&delta_texts(&c), b"three files");
     send_prompt(&mut c, &sid3, b"[[mock:steer]] ACTIVE_GEMINI_TO_HTTP_MARKER");
     check(t, spin_until_text_count(&mut c, &mut d, b"three files", cnt3 + 1, 15000), "acp_trans: s3 Gemini held-open streaming");
-    check(t, configure_session(&mut c, &mut d, &sid3, b"claude", b"claude-opus-5-5", b"high") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: active Gemini -> Claude configure accepted");
+    check(t, configure_session(&mut c, &mut d, &sid3, b"claude", b"claude-opus-5-6", b"high") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: active Gemini -> Claude configure accepted");
     check(t, send_steer(&mut c, &mut d, &sid3, b"STEER_GEMINI_TO_HTTP_MARKER [[mock:normal]]") == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_trans: active Gemini -> Claude steer accepted");
     check(t, spin_until_idle(&mut c, &mut d, si3, 20000), "acp_trans: active Gemini -> Claude steer completed");
     arec4 := fs::read(agy_rec.bytes()) ?? u8[];
@@ -2179,7 +2179,7 @@ fn test_images_and_background_steer(t: &mut Tally) {
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "img_bg: client online");
-    sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "claude-opus-5-5");
+    sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "claude-opus-5-6");
     si := d.session_index(&sid) ?? 0;
     subscribe(&mut c, &mut d, &sid);
 
@@ -2395,7 +2395,7 @@ fn test_images_and_background_steer(t: &mut Tally) {
 
 fn test_warm_acp_and_provider_config(t: &mut Tally, mock: &str) {
     // 1. Stale `editor.toml` `provider = "gemini"` must NOT override `v2/agent.toml`'s
-    // `model = "claude-opus-5-5"` when `v2/agent.toml` omits `provider`.
+    // `model = "claude-opus-5-6"` when `v2/agent.toml` omits `provider`.
     root_cfg := tmp_root("cfg_infer");
     fs::create_dir_all(f"{root_cfg}/cfg/v2".bytes()) ?? ();
     fs::create_dir_all(f"{root_cfg}/ws".bytes()) ?? ();
@@ -2405,7 +2405,7 @@ fn test_warm_acp_and_provider_config(t: &mut Tally, mock: &str) {
     ) ?? ();
     fs::write(
         f"{root_cfg}/cfg/v2/agent.toml".bytes(),
-        b"permission_mode = \"full_access\"\neffort = \"medium\"\nmodel = \"claude-opus-5-5\"\n"
+        b"permission_mode = \"full_access\"\neffort = \"medium\"\nmodel = \"claude-opus-5-6\"\n"
     ) ?? ();
     mut cfg0 := rt_daemon::default_config();
     cfg0.data_dir = f"{root_cfg}/data";
@@ -2415,7 +2415,7 @@ fn test_warm_acp_and_provider_config(t: &mut Tally, mock: &str) {
     cfg0.provider_base = mock.bytes().text();
     mut d0 := rt_daemon::Daemon::start(cfg0).expect("start succeeds");
     check(t, d0.cfg.provider == "claude", f"cfg_infer: agent.toml model overrides stale editor.toml provider (got {d0.cfg.provider})");
-    check(t, d0.cfg.model == "claude-opus-5-5", f"cfg_infer: model is claude-opus-5-5 (got {d0.cfg.model})");
+    check(t, d0.cfg.model == "claude-opus-5-6", f"cfg_infer: model is claude-opus-5-6 (got {d0.cfg.model})");
     d0.shutdown();
     rm_rf(root_cfg.bytes());
 
@@ -2871,7 +2871,7 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     check(t, spin_until_ready(&mut c, &mut d, 10000), "sub_uncap: client online");
 
     // Parent on native provider; spawn ACP subagent returning >14 KB after two interim progress updates.
-    parent_sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "claude-opus-5-5");
+    parent_sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "claude-opus-5-6");
     pi := d.session_index(&parent_sid) ?? panic("sub_uncap parent");
 
     (sp_ok, sp_out) := d.dispatch_tool(

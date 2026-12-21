@@ -367,10 +367,10 @@ pub fn claude_caps(model: &[u8]) -> ModelCaps? {
                 false
             );
         },
-        "claude-sonnet-5-5" => {
+        "claude-sonnet-5-6" => {
             return claude_row(
-                "claude-sonnet-5-5",
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
+                "claude-sonnet-5-6",
                 128000,
                 128000,
                 5,
@@ -463,10 +463,10 @@ pub fn claude_caps(model: &[u8]) -> ModelCaps? {
                 true
             );
         },
-        "claude-opus-5-5" => {
+        "claude-opus-5-6" => {
             return claude_row(
-                "claude-opus-5-5",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
+                "claude-opus-5-6",
                 128000,
                 128000,
                 5,

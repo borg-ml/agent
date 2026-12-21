@@ -634,7 +634,7 @@ pub fn default_config() -> DaemonConfig {
         allow_peer_exec: true,
         allow_remote_cells: false,
         no_local_provision: false,
-        // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-5 / gpt-6.2-sol / gemini-4-neon).
+        // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-6 / gpt-6.2-sol / gemini-4-neon).
         provider: "".to_string(),
         model: "".to_string(),
         workspace: borg_paths::slash(cwd).text(),
@@ -3135,7 +3135,7 @@ impl Daemon {
                 fc.model.bytes().text()
             } else {
                 d := provider_default_model(cfg.provider.bytes());
-                if d.len() > 0 { d } else { "claude-opus-5-5".to_string() }
+                if d.len() > 0 { d } else { "claude-opus-5-6".to_string() }
             };
         }
         if !explicit_provider && (cfg.model.len() > 0) {
@@ -16034,7 +16034,7 @@ impl Daemon {
     }
 
     fn spawn_agent_catalog_hint(&self) -> string {
-        mut out := "Primary models: openai/codex: gpt-6.2-sol, gpt-6.3-astra (efforts include persistent), gpt-6.1-terra, gpt-6-luna; claude: claude-opus-5-5 (max), claude-fable-5-2, claude-sonnet-5-5, claude-haiku-5-5; gemini: gemini-4-neon.".to_string();
+        mut out := "Primary models: openai/codex: gpt-6.2-sol, gpt-6.3-astra (efforts include persistent), gpt-6.1-terra, gpt-6-luna; claude: claude-opus-5-6 (max), claude-fable-5-2, claude-sonnet-5-6, claude-haiku-5-5; gemini: gemini-4-neon.".to_string();
         if self.model_catalog.len() > 0 {
             mut provs := string[];
             for e in &self.model_catalog {
@@ -16080,9 +16080,9 @@ impl Daemon {
         // Helper closure-style inline loop over built-in frontier models, dynamic catalog, and custom providers.
         builtin_ids := string[
             "gemini-4-neon".to_string(),
-            "claude-opus-5-5".to_string(),
+            "claude-opus-5-6".to_string(),
             "claude-fable-5-2".to_string(),
-            "claude-sonnet-5-5".to_string(),
+            "claude-sonnet-5-6".to_string(),
             "claude-haiku-5-5".to_string(),
             "gpt-6.2-sol".to_string(),
             "gpt-6.3-astra".to_string(),
@@ -22954,9 +22954,9 @@ impl Daemon {
         }
         defaults := string[
             "gemini-4-neon".to_string(),
-            "claude-opus-5-5".to_string(),
+            "claude-opus-5-6".to_string(),
             "claude-fable-5-2".to_string(),
-            "claude-sonnet-5-5".to_string(),
+            "claude-sonnet-5-6".to_string(),
             "claude-haiku-5-5".to_string(),
             "gpt-6.2-sol".to_string(),
             "gpt-6.3-astra".to_string(),
@@ -27916,7 +27916,7 @@ fn provider_default_model(provider: &[u8]) -> string {
         "openai" | "codex" => "gpt-6.2-sol".to_string(),
         "gemini" | "antigravity" | "acp" => "gemini-4-neon".to_string(),
         "muse" => "muse-ember-1.1".to_string(),
-        "claude" | "anthropic" => "claude-opus-5-5".to_string(),
+        "claude" | "anthropic" => "claude-opus-5-6".to_string(),
         _ => "".to_string()
     }
 }
@@ -27936,7 +27936,7 @@ fn canonical_provider_filter(provider: &[u8]) -> string {
 fn builtin_model_ids(provider: &[u8]) -> string {
     match provider {
         "openai" | "codex" => "gpt-6.2-sol, gpt-6.3-astra, gpt-6.1-terra, gpt-6-luna".to_string(),
-        "claude" | "anthropic" => "claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5, claude-haiku-5-5".to_string(),
+        "claude" | "anthropic" => "claude-opus-5-6, claude-fable-5-2, claude-sonnet-5-6, claude-haiku-5-5".to_string(),
         "gemini" | "antigravity" | "google" | "acp" => "gemini-4-neon".to_string(),
         _ => "".to_string()
     }

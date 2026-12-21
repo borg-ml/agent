@@ -1803,7 +1803,7 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
 
     // 4. Assistant Markdown blocks stamp model, effort, and non-standard priority tier (omitting standard tier).
     msid := u8[79; 16];
-    msi := d.create_session(&msid, f"{root}/ws".bytes(), b"meta fast", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    msi := d.create_session(&msid, f"{root}/ws".bytes(), b"meta fast", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     mkey := tui_app::format_uuid(&msid);
     _ := rpc_call(&mut rpc, &mut c, &mut d, 10, "settings.set",
         prov_types::parse_json(f"{{\"session_id\":\"{mkey.text()}\",\"key\":\"effort\",\"value\":\"high\"}}".bytes()) ?? json::Value::Null);
@@ -1820,7 +1820,7 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
             _ => {}
         }
     }
-    check(t, fast_meta == "claude-opus-5-5 high fast", f"assistant meta includes model, effort, and fast tier ({fast_meta})");
+    check(t, fast_meta == "claude-opus-5-6 high fast", f"assistant meta includes model, effort, and fast tier ({fast_meta})");
 
     // Standard tier omits tier suffix.
     _ := rpc_call(&mut rpc, &mut c, &mut d, 12, "settings.set",
@@ -1837,7 +1837,7 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
             _ => {}
         }
     }
-    check(t, std_meta == "claude-opus-5-5 medium", f"assistant meta omits standard tier ({std_meta})");
+    check(t, std_meta == "claude-opus-5-6 medium", f"assistant meta omits standard tier ({std_meta})");
 
     unsafe {
         ffi_sys::borg_fd_close(rpc.fd);
@@ -2500,10 +2500,10 @@ fn test_subagent_config_and_goal_controls(t: &mut Tally, mock: &str) {
     fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
     mut cfg := daemon_cfg(&root, mock);
     cfg.provider = "claude".to_string();
-    cfg.model = "claude-opus-5-5".to_string();
+    cfg.model = "claude-opus-5-6".to_string();
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     sid := u8[95; 16];
-    si := d.create_session(&sid, f"{root}/ws".bytes(), b"director", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"director", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     // Model discovery: list_models reports exact IDs, supported efforts (including persistent), and speeds;
     // spawn_agent and configure_agent schemas carry the model/effort hint immediately without a dynamic cache.
     (lm_ok, lm_out) := tool(&mut d, si, "list_models", "{\"query\":\"6.3\"}");
@@ -2537,7 +2537,7 @@ fn test_subagent_config_and_goal_controls(t: &mut Tally, mock: &str) {
 
     // Root session & global settings remain untouched.
     root_s := json::to_text(&d.settings_json(Some(si)));
-    check(t, contains(root_s.bytes(), b"\"model\":\"claude-opus-5-5\""),
+    check(t, contains(root_s.bytes(), b"\"model\":\"claude-opus-5-6\""),
         f"configure_agent on subagent leaves root model unchanged ({root_s})");
 
     // Director reads & updates subagent's goal via target parameter (without affecting root's goal).

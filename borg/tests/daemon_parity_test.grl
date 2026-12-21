@@ -138,7 +138,7 @@ fn daemon_cfg(root: &str, mock: &str) -> rt_daemon::DaemonConfig {
     c.config_dir = f"{root}/cfg";
     c.socket_path = f"{root}/run/borgd.sock";
     c.provider = "claude".to_string();
-    c.model = "claude-opus-5-5".to_string();
+    c.model = "claude-opus-5-6".to_string();
     c.provider_base = mock.to_string();
     c.workspace = f"{root}/ws";
     c.worker_script = absolute(f"{repo_root()}/python/borg_worker.py".bytes());
@@ -268,7 +268,7 @@ fn journal(d: &rt_daemon::Daemon, raw: &[u8]) -> Journal {
 fn test_fallback_skips_unavailable_route(t: &mut Tally, mock: &str) {
     root := tmp_root("fallback");
     prov_auth::write_secret_file(&f"{root}/home/.claude/.credentials.json", &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-OLD\",\"refreshToken\":\"\",\"expiresAt\":{prov_auth::now_ms() - 60000},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}},\"borgClaudeSubscription\":{{\"accountUuid\":\"acct-test-1\",\"organizationUuid\":\"org-test-1\"}}}}".bytes()) ?? ();
-    write_text(&f"{root}/cfg/agent.toml", "[models]\nfallback = [\"claude-opus-5-5@xhigh\", \"opencode-go/deepseek-v4.1-flash@high\"]\n");
+    write_text(&f"{root}/cfg/agent.toml", "[models]\nfallback = [\"claude-opus-5-6@xhigh\", \"opencode-go/deepseek-v4.1-flash@high\"]\n");
     mut cfg := daemon_cfg(&root, mock);
     cfg.provider = "nonesuch".to_string();
     cfg.model = "none".to_string();
@@ -280,7 +280,7 @@ fn test_fallback_skips_unavailable_route(t: &mut Tally, mock: &str) {
     d.submit_prompt(si, b"FALLBACK_CHAIN_PROBE", false);
     check(t, spin_idle(&mut d, si, 15000), "fallback: turn completed past unavailable Opus");
     j := journal(&d, &raw);
-    check(t, contains(j.text.bytes(), b"continuing this turn on claude-opus-5-5") && contains(j.text.bytes(), b"Claude subscription login expired"), f"fallback: Opus was tried and reported its expired login ({j.text})");
+    check(t, contains(j.text.bytes(), b"continuing this turn on claude-opus-5-6") && contains(j.text.bytes(), b"Claude subscription login expired"), f"fallback: Opus was tried and reported its expired login ({j.text})");
     check(t, contains(j.text.bytes(), b"continuing this turn on opencode-go/deepseek-v4.1-flash") && contains(j.text.bytes(), b"Chat lane says hi."), f"fallback: chain advanced past unavailable Opus to OpenCode Go DeepSeek V4.1 Flash ({j.text})");
     mut called := "".to_string();
     all := seen(mock);
@@ -308,7 +308,7 @@ fn test_thinking(t: &mut Tally, mock: &str) {
     cfg.env.push(hdr("OPENAI_API_KEY", "mock"));
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     raw := rt_daemon::new_uuid();
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"think", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"think", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     base := seen(mock).len();
     d.submit_prompt(si, b"Please ultrathink about the rollout plan.", false);
     check(t, spin_idle(&mut d, si, 20000), "thinking: ultrathink turn completed");
@@ -334,12 +334,12 @@ fn test_thinking(t: &mut Tally, mock: &str) {
         check(t, text_at(&turns[0], b"auth") == "Bearer sk-ant-oat-FRESH", "oauth: the turn bills the refreshed access token");
         b0 := body_of(&turns[0]);
         b1 := body_of(&turns[1]);
-        want_out := match prov_types::claude_caps(b"claude-opus-5-5") {
+        want_out := match prov_types::claude_caps(b"claude-opus-5-6") {
             Some(c) => c.default_out,
             None => 0
         };
         check(t, (want_out > 0) && ((prov_types::uint_of(&b0, b"max_tokens") ?? 0) == want_out), "thinking: max_tokens is the model's own output limit");
-        check(t, text_at(&sub(&b0, b"thinking"), b"type") == "adaptive", "thinking: adaptive thinking for claude-opus-5-5");
+        check(t, text_at(&sub(&b0, b"thinking"), b"type") == "adaptive", "thinking: adaptive thinking for claude-opus-5-6");
         oc0 := sub(&b0, b"output_config");
         check(t, text_at(&oc0, b"effort") == "xhigh", f"ultrathink: the keyword raised high to xhigh ({json::to_text(&oc0)})");
         last0 := last_of(&sub(&b0, b"messages"));
@@ -610,7 +610,7 @@ fn test_narration(t: &mut Tally, mock: &str) {
     write_claude_login(&root, prov_auth::now_ms() + 7200000);
     mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock)).expect("start succeeds");
     raw := rt_daemon::new_uuid();
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"narration", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"narration", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     base := seen(mock).len();
     d.submit_prompt(si, b"NARRATION_PROBE: read the plan and report.", false);
     check(t, spin_idle(&mut d, si, 20000), "narration: turn completed");
@@ -983,13 +983,13 @@ fn test_control(t: &mut Tally, mock: &str) {
     }
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     raw := rt_daemon::new_uuid();
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"control", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"control", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     mut ctl := ctl_open(&root, &mut d);
     check(t, ctl.welcomed, "control: device welcomed over the direct tunnel");
     none := u8[];
 
     s := control_ok(&mut ctl, &mut d, t, "settings.get", "", &raw);
-    check(t, (text_at(&s, b"provider") == "claude") && (text_at(&s, b"model") == "claude-opus-5-5") && (sub(&s, b"efforts").len() == 5), "settings.get: the envelope's session names provider, model and efforts");
+    check(t, (text_at(&s, b"provider") == "claude") && (text_at(&s, b"model") == "claude-opus-5-6") && (sub(&s, b"efforts").len() == 5), "settings.get: the envelope's session names provider, model and efforts");
     check(t, (rt_daemon::jget_bool(&s, b"fast_offered")) && !rt_daemon::jget_bool(&s, b"effort_optional") && (rt_daemon::jget_u64(&s, b"access", 9) == 0), "settings.get: speed, mandatory thinking and access");
     check(t, (sub(&s, b"lanes").len() == 12) && rt_daemon::jget_bool(&s, b"has_any_credentials"), "settings.get: twelve lanes and the Claude login");
     check(t, (rt_daemon::jget_u64(&s, b"refresh_fps", 0) == 120) && s.get("capture").is_some() && s.get("utc_offset_s").is_some() && sub(&s, b"dictation").get("missing").is_some(), "settings.get: appearance, capture, dictation and clock");
@@ -1020,9 +1020,9 @@ fn test_control(t: &mut Tally, mock: &str) {
     write_text(&auth_file, "{}");
     reset := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"context_window_tokens\",\"provider\":\"openai\",\"model\":\"gpt-6.3-astra\",\"value\":0}", &cx);
     check(t, rt_daemon::jget_u64(&reset, b"context_limit", 0) == 231200, "context: restore model default");
-    p := control_ok(&mut ctl, &mut d, t, "settings.set_pinned_models", "{\"models\":[\"claude-opus-5-5\",\"gpt-6-sol\"]}", &none);
+    p := control_ok(&mut ctl, &mut d, t, "settings.set_pinned_models", "{\"models\":[\"claude-opus-5-6\",\"gpt-6-sol\"]}", &none);
     check(t, sub(&p, b"pinned_models").len() == 2, "settings: pinned models persisted");
-    fb := control_ok(&mut ctl, &mut d, t, "settings.set_fallback_chain", "{\"models\":[\"claude-opus-5-5@max\",\"gpt-6-sol@xhigh\"]}", &none);
+    fb := control_ok(&mut ctl, &mut d, t, "settings.set_fallback_chain", "{\"models\":[\"claude-opus-5-6@max\",\"gpt-6-sol@xhigh\"]}", &none);
     check(t, (sub(&fb, b"fallback_chain").len() == 2) && rt_daemon::jget_bool(&fb, b"fallback_editable"), "settings: fallback chain persisted");
     bad_fb := control(&mut ctl, &mut d, t, "settings.set_fallback_chain", "{\"models\":[\"deepseek-v4.1-flash@high\"]}", &none);
     check(t, !rt_daemon::jget_bool(&bad_fb, b"ok") && contains(text_at(&bad_fb, b"error").bytes(), b"names no known model or provider"), "settings: fallback route with no known provider is rejected");
@@ -1436,11 +1436,11 @@ fn test_mcp_lsp(t: &mut Tally, mock: &str) {
     while !contains(read_text(&f"{root}/lsp.log").bytes(), b"slow.go") && (now() < until) { d.step(5); }
     check(t, contains(read_text(&f"{root}/lsp.log").bytes(), b"slow.go"), "lsp: the workspace scan reached the slow document");
     other := rt_daemon::new_uuid();
-    oi := d.create_session(&other, f"{root}/ws".bytes(), b"other", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    oi := d.create_session(&other, f"{root}/ws".bytes(), b"other", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     mut picker := rpc_open(&f"{root}/run/borgd.sock");
     models := sub(&rpc(&mut picker, &mut d, 1, "models.list", "{}"), b"result");
     settings := sub(&rpc(&mut picker, &mut d, 2, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&other)}\"}}"), b"result");
-    check(t, (sub(&models, b"model_entries").len() > 0) && (text_at(&settings, b"model") == "claude-opus-5-5"), "lsp: a new client gets models and settings during a scan");
+    check(t, (sub(&models, b"model_entries").len() > 0) && (text_at(&settings, b"model") == "claude-opus-5-6"), "lsp: a new client gets models and settings during a scan");
     status := sub(&rpc(&mut picker, &mut d, 3, "agent_mcp.call", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&other)}\",\"name\":\"runtime_exec\",\"arguments\":{{\"code\":\"s = borg.lsp_status(); print(s.get('busy'), len(s['supported_servers']))\"}}}}"), b"result");
     check(t, contains(text_at(&status, b"content").bytes(), b"True 17"), "lsp: another session's cell gets status while the scan is busy");
     rpc_close(&picker);
@@ -1501,10 +1501,10 @@ fn test_peers(t: &mut Tally, mock: &str) {
     cfg_a.relay_ca = ca;
     mut a := rt_daemon::Daemon::start(cfg_a).expect("start succeeds");
     braw := rt_daemon::new_uuid();
-    bi := b.create_session(&braw, f"{root_b}/ws".bytes(), b"peer-b-session", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    bi := b.create_session(&braw, f"{root_b}/ws".bytes(), b"peer-b-session", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     bkey := rt_daemon::uuid_text(&braw);
     araw := rt_daemon::new_uuid();
-    ai := a.create_session(&araw, f"{root_a}/ws".bytes(), b"peer-a-session", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    ai := a.create_session(&araw, f"{root_a}/ws".bytes(), b"peer-a-session", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
 
     uri := b.create_pairing_uri(b"", 600).expect("create_pairing_uri succeeds");
     mut ra := rpc_open(&f"{root_a}/run/borgd.sock");
@@ -1629,7 +1629,7 @@ fn test_peers(t: &mut Tally, mock: &str) {
     // Host C currently has 0 open sessions; D should still see host-c in list_instances().peers
     // and auto-spawn a remote session on C via followup_task(target="host:host-c").
     draw := rt_daemon::new_uuid();
-    di := d.create_session(&draw, f"{root_d}/ws".bytes(), b"peer-d-caller", b"claude", b"claude-opus-5-5").expect("create D session");
+    di := d.create_session(&draw, f"{root_d}/ws".bytes(), b"peer-d-caller", b"claude", b"claude-opus-5-6").expect("create D session");
     d_list := instances_of(&mut d, di);
     check(t, contains(d_list.bytes(), b"\"target\":\"host:host-c\""), f"peers: list_instances advertises enrolled peer host even with 0 remote sessions ({d_list})");
     c_before_sessions := rt_daemon::jget_u64(&c.status_json(), b"sessions", 0);
@@ -1771,7 +1771,7 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
         + "        with open(LOG, 'a', encoding='utf-8') as f: f.write(line + '\\n')\n"
         + "def sse_anth(text):\n"
         + "    evs = [\n"
-        + "        ('message_start', {'type':'message_start','message':{'id':'m1','type':'message','role':'assistant','model':'claude-opus-5-5','content':[],'stop_reason':None,'stop_sequence':None,'usage':{'input_tokens':1,'output_tokens':1}}}),\n"
+        + "        ('message_start', {'type':'message_start','message':{'id':'m1','type':'message','role':'assistant','model':'claude-opus-5-6','content':[],'stop_reason':None,'stop_sequence':None,'usage':{'input_tokens':1,'output_tokens':1}}}),\n"
         + "        ('content_block_start', {'type':'content_block_start','index':0,'content_block':{'type':'text','text':''}}),\n"
         + "        ('content_block_delta', {'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':text}}),\n"
         + "        ('content_block_stop', {'type':'content_block_stop','index':0}),\n"
@@ -1859,7 +1859,7 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
 
     mut cfg := daemon_cfg(&root, &mock_url);
     cfg.provider = "claude".to_string();
-    cfg.model = "claude-opus-5-5".to_string();
+    cfg.model = "claude-opus-5-6".to_string();
     mut env1 := prov_types::Header[];
     for h in &cfg.env {
         if (h.name == "BORG_CLAUDE_CONFIG_DIR") || (h.name == "CLAUDE_CONFIG_DIR") {
@@ -1887,7 +1887,7 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
     // 2. Claude Turn 1 starts immediately on alpha; complete_turn refreshes idle expired beta OAuth
     //    and fetches both accounts' quota in the background; Turn 2 automatically moves to beta.
     mut c_raw := u8[0; 16]; c_raw[0] = 0x72;
-    csi := d.create_session(&c_raw, f"{root}/ws".bytes(), b"claude", b"claude", b"claude-opus-5-5").expect("claude sess");
+    csi := d.create_session(&c_raw, f"{root}/ws".bytes(), b"claude", b"claude", b"claude-opus-5-6").expect("claude sess");
     d.submit_prompt(csi, b"claude turn 1", false);
     check(t, spin_idle(&mut d, csi, 10000), "multi_acct: claude turn 1 completed on alpha");
     // Pump briefly so async background quota reads settle.
@@ -1917,7 +1917,7 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
     ) ?? ();
     mut cfg2 := daemon_cfg(&f"{root}/d2", &mock_url);
     cfg2.provider = "claude".to_string();
-    cfg2.model = "claude-opus-5-5".to_string();
+    cfg2.model = "claude-opus-5-6".to_string();
     // Point HOME/BORG_HOME to the same root/home so it shares the two Claude accounts.
     mut env2 := prov_types::Header[];
     for h in &cfg2.env {
@@ -1930,8 +1930,8 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
     mut d2 := rt_daemon::Daemon::start(cfg2).expect("multi_acct d2 start");
     mut rA := u8[0; 16]; rA[0] = 0x73;
     mut rB := u8[0; 16]; rB[0] = 0x74;
-    sA := d2.create_session(&rA, f"{root}/ws".bytes(), b"concA", b"claude", b"claude-opus-5-5").expect("sA");
-    sB := d2.create_session(&rB, f"{root}/ws".bytes(), b"concB", b"claude", b"claude-opus-5-5").expect("sB");
+    sA := d2.create_session(&rA, f"{root}/ws".bytes(), b"concA", b"claude", b"claude-opus-5-6").expect("sA");
+    sB := d2.create_session(&rB, f"{root}/ws".bytes(), b"concB", b"claude", b"claude-opus-5-6").expect("sB");
     d2.submit_prompt(sA, b"FORCE_429_ALPHA SLOW_429 from A", false);
     d2.submit_prompt(sB, b"FORCE_429_ALPHA fast from B", false);
     dead_c := now() + 15000;
@@ -1970,12 +1970,12 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
         }
     };
     raw_sid := b"0123456789abcdef";
-    match d.create_session(raw_sid, f"{root}/ws".bytes(), b"infer", b"", b"claude-opus-5-5") {
+    match d.create_session(raw_sid, f"{root}/ws".bytes(), b"infer", b"", b"claude-opus-5-6") {
         si: u64 => {
             match d.store.get_session(&borg_types::SessionId { uuid: borg_types::Uuid::from_slice(raw_sid) ?? borg_types::Uuid::nil() }) {
                 info: rt_durable::SessionInfo => {
                     check(t, info.provider == "claude", &f"create_session inferred claude provider (got {info.provider})");
-                    check(t, info.model == "claude-opus-5-5", "create_session kept claude-opus-5-5 model");
+                    check(t, info.model == "claude-opus-5-6", "create_session kept claude-opus-5-6 model");
                 },
                 e: borg_types::BorgError => {
                     check(t, false, &f"created session persisted: {e.show()}");
@@ -1986,7 +1986,7 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
             check(t, false, &f"create_session failed: {e.message}");
         }
     }
-    check(t, rt_daemon::infer_builtin_provider(b"claude-opus-5-5") == "claude", "infer claude");
+    check(t, rt_daemon::infer_builtin_provider(b"claude-opus-5-6") == "claude", "infer claude");
     check(t, rt_daemon::infer_builtin_provider(b"gemini-4-neon") == "gemini", "infer gemini");
     check(t, rt_daemon::infer_builtin_provider(b"gpt-6.1-sol") == "openai", "infer openai");
     check(t, rt_daemon::infer_builtin_provider(b"opencode-go/hungerg-free") == "opencode-go", "infer opencode-go");
@@ -2079,8 +2079,8 @@ fn test_agent_mcp_bridge(t: &mut Tally, mock: &str) {
     um := sub(&rpc(&mut r, &mut d, 2, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"send_user_message\",\"arguments\":{{\"message\":\"halfway done\"}}}}"), b"result");
     check(t, !rt_daemon::jget_bool(&um, b"is_error") && contains(text_at(&um, b"content").bytes(), b"delivered"), &f"agent_mcp.call send_user_message succeeds ({json::to_text(&um)})");
 
-    // 3. spawn_agent with model=claude-opus-5-5 from a gemini parent infers provider=claude.
-    sp1 := sub(&rpc(&mut r, &mut d, 3, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"hud\",\"message\":\"audit hud\",\"model\":\"claude-opus-5-5\"}}}}"), b"result");
+    // 3. spawn_agent with model=claude-opus-5-6 from a gemini parent infers provider=claude.
+    sp1 := sub(&rpc(&mut r, &mut d, 3, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"hud\",\"message\":\"audit hud\",\"model\":\"claude-opus-5-6\"}}}}"), b"result");
     check(t, !rt_daemon::jget_bool(&sp1, b"is_error"), &f"agent_mcp.call spawn_agent succeeds ({json::to_text(&sp1)})");
     sp1_body := prov_types::parse_json(text_at(&sp1, b"content").bytes()) ?? json::Value::Null;
     child1_id := text_at(&sp1_body, b"session_id");
@@ -2099,26 +2099,26 @@ fn test_agent_mcp_bridge(t: &mut Tally, mock: &str) {
             prov := text_at(item, b"provider");
             mod := text_at(item, b"model");
             if sid == child1_id {
-                found_claude = (prov == "claude") && (mod == "claude-opus-5-5");
+                found_claude = (prov == "claude") && (mod == "claude-opus-5-6");
             }
             if sid == child2_id {
                 found_openai = (prov == "openai") && (mod != "gemini-4-neon") && (mod.len() > 0);
             }
         }
     }
-    check(t, found_claude, &f"spawn_agent from gemini parent infers provider=claude for claude-opus-5-5 (child={child1_id}, list={json::to_text(&sl)})");
+    check(t, found_claude, &f"spawn_agent from gemini parent infers provider=claude for claude-opus-5-6 (child={child1_id}, list={json::to_text(&sl)})");
     check(t, found_openai, &f"spawn_agent with explicit provider=openai selects openai default model (child={child2_id}, list={json::to_text(&sl)})");
 
     // 5. A short family name is refused at spawn time with the valid IDs, not accepted and then
     // rejected by the provider after the child has started. Full IDs still spawn.
     sp3 := sub(&rpc(&mut r, &mut d, 6, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"short1\",\"message\":\"audit\",\"provider\":\"claude\",\"model\":\"opus\"}}}}"), b"result");
     sp3_txt := text_at(&sp3, b"content");
-    check(t, rt_daemon::jget_bool(&sp3, b"is_error") && contains(sp3_txt.bytes(), b"claude-opus-5-5") && contains(sp3_txt.bytes(), b"claude-sonnet-5-5"), &f"spawn_agent provider=claude model=opus is refused with the valid model IDs ({json::to_text(&sp3)})");
+    check(t, rt_daemon::jget_bool(&sp3, b"is_error") && contains(sp3_txt.bytes(), b"claude-opus-5-6") && contains(sp3_txt.bytes(), b"claude-sonnet-5-6"), &f"spawn_agent provider=claude model=opus is refused with the valid model IDs ({json::to_text(&sp3)})");
     sp4 := sub(&rpc(&mut r, &mut d, 7, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"short2\",\"message\":\"audit\",\"provider\":\"claude\",\"model\":\"sonnet\"}}}}"), b"result");
     check(t, rt_daemon::jget_bool(&sp4, b"is_error"), &f"spawn_agent provider=claude model=sonnet is refused ({json::to_text(&sp4)})");
     sp5 := sub(&rpc(&mut r, &mut d, 8, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"short3\",\"message\":\"audit\",\"provider\":\"openai\",\"model\":\"sol\"}}}}"), b"result");
     check(t, rt_daemon::jget_bool(&sp5, b"is_error") && contains(text_at(&sp5, b"content").bytes(), b"gpt-6.2-sol"), &f"spawn_agent provider=openai model=sol is refused with the valid model IDs ({json::to_text(&sp5)})");
-    sp6 := sub(&rpc(&mut r, &mut d, 9, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"full1\",\"message\":\"audit\",\"provider\":\"claude\",\"model\":\"claude-sonnet-5-5\"}}}}"), b"result");
+    sp6 := sub(&rpc(&mut r, &mut d, 9, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"full1\",\"message\":\"audit\",\"provider\":\"claude\",\"model\":\"claude-sonnet-5-6\"}}}}"), b"result");
     check(t, !rt_daemon::jget_bool(&sp6, b"is_error"), &f"spawn_agent provider=claude with a full model ID still spawns ({json::to_text(&sp6)})");
 
     rpc_close(&r);
@@ -2148,7 +2148,7 @@ fn test_sota_compaction_reasoning_diff_and_warming(t: &mut Tally, mock: &str) {
     cfg.env.push(hdr("BORG_CACHE_WARM_DELAY_MS", "250"));
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     raw := u8[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"sota", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"sota", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
 
     // Turn 1
     before1 := seen(mock).len();
@@ -2278,13 +2278,13 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     root := tmp_root("bg_compact");
     write_claude_login(&root, prov_auth::now_ms() + 3600000);
     prov_auth::write_secret_file(&f"{root}/home/.borg/credentials.json", "{\"openai_key_account_default\":\"sk-openai-bg-test\"}") ?? ();
-    write_text(&f"{root}/cfg/agent.toml", "[compaction.budgets.\"claude/claude-opus-5-5\"]\ncontext_window_tokens = 20000\nreserve_tokens = 4000\nkeep_recent_tokens = 20\n[compaction.budgets.\"claude/claude-sonnet-5-5\"]\ncontext_window_tokens = 20000\nreserve_tokens = 4000\nkeep_recent_tokens = 20\n[compaction.budgets.\"openai/gpt-5\"]\ncontext_window_tokens = 20000\nreserve_tokens = 4000\nkeep_recent_tokens = 20\n");
+    write_text(&f"{root}/cfg/agent.toml", "[compaction.budgets.\"claude/claude-opus-5-6\"]\ncontext_window_tokens = 20000\nreserve_tokens = 4000\nkeep_recent_tokens = 20\n[compaction.budgets.\"claude/claude-sonnet-5-6\"]\ncontext_window_tokens = 20000\nreserve_tokens = 4000\nkeep_recent_tokens = 20\n[compaction.budgets.\"openai/gpt-5\"]\ncontext_window_tokens = 20000\nreserve_tokens = 4000\nkeep_recent_tokens = 20\n");
     mut cfg := daemon_cfg(&root, mock);
     cfg.env.push(hdr("BORG_ANTHROPIC_SERVER_COMPACTION", "0"));
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     check(t, d.settings.compaction.background && (d.settings.compaction.background_threshold_percent == 80), "bg_compact: enabled by default at 80%");
     raw := u8[11, 22, 33, 44, 55, 66, 77, 88, 99, 10, 20, 30, 40, 50, 60, 70];
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"bg-compact", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"bg-compact", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     mut r := rpc_open(&f"{root}/run/borgd.sock");
     sid_str := rt_daemon::uuid_text(&raw);
 
@@ -2362,9 +2362,9 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     d.submit_prompt(si, b"BG_COMPACT_PROBE BG_SLOW_COMPACT route-switch-test", false);
     check(t, spin_idle(&mut d, si, 15000), "bg_compact: slow bg prepare turn completes");
     // Switch model while the 250ms background compaction is still in-flight.
-    _ := rpc(&mut r, &mut d, 11, "settings.set", &f"{{\"key\":\"model\",\"value\":\"claude-sonnet-5-5\",\"session_id\":\"{sid_str}\",\"session_only\":true}}");
+    _ := rpc(&mut r, &mut d, 11, "settings.set", &f"{{\"key\":\"model\",\"value\":\"claude-sonnet-5-6\",\"session_id\":\"{sid_str}\",\"session_only\":true}}");
     for _ in 70 { d.step(5); }
-    // Next turn triggers a fresh slow background compaction on claude-sonnet-5-5, then manual /compact promotes it in-flight!
+    // Next turn triggers a fresh slow background compaction on claude-sonnet-5-6, then manual /compact promotes it in-flight!
     b_prom := seen(mock).len();
     d.submit_prompt(si, b"BG_COMPACT_PROBE BG_SLOW_COMPACT promote-test", false);
     check(t, spin_idle(&mut d, si, 15000), "bg_compact: promote trigger turn completes");
@@ -2483,7 +2483,7 @@ fn test_restart_cancelled_bg_work_notes(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     raw := u8[51, 62, 73, 84, 95, 16, 27, 38, 49, 50, 60, 70, 80, 90, 10, 20];
-    si := d.create_session(&raw, f"{root}/ws".bytes(), b"restart-bg", b"claude", b"claude-opus-5-5").expect("create_session succeeds");
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"restart-bg", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
 
     // 1. Launch an async background python cell (`py-1`, "long build") and let the turn complete while it keeps running.
     d.submit_prompt(si, b"RESTART_BG_PROBE launch-bg", false);
