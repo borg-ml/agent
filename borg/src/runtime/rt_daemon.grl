@@ -1382,7 +1382,7 @@ struct BgCompactState {
     text: string,
     server: rt_context::ServerCompactionPart[],
     step_usage: prov_types::UsageStats,
-    failed_turn_id: u64,
+    failed_at_ms: u64,
     no_split_history_len: u64,
     started_ms: u64
 }
@@ -1405,7 +1405,7 @@ fn empty_bg_compact_state() -> BgCompactState {
         text: "".to_string(),
         server: rt_context::ServerCompactionPart[],
         step_usage: prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 },
-        failed_turn_id: 0,
+        failed_at_ms: 0,
         no_split_history_len: 0,
         started_ms: 0
     }
@@ -2024,6 +2024,10 @@ struct Session {
     cache: CacheState,
     // Session-owned speculative background compaction state (survives normal turn completion).
     bg_compact: BgCompactState,
+    // Measured end-to-end duration and post-compaction baseline for adaptive background runway.
+    last_compact_duration_ms: u64,
+    last_compact_done_ms: u64,
+    last_compact_after_tokens: u64,
     // True once the session row is known to exist in `ctx_store` (ensured lazily instead of on boot).
     ctx_synced: bool
 }
@@ -3840,6 +3844,7 @@ impl Daemon {
         mut restart_bg_notice := "".to_string();
         mut context_used: u64 = 0;
         mut context_used_seq: u64 = 0;
+        mut last_compact_duration_ms: u64 = 0;
         mut has_saved_state := false;
         if let Some(raw) = read_file(&self.session_prefs_path(skey.bytes())) {
             if let Some(v) = prov_types::parse_json(&raw) {
@@ -3891,6 +3896,7 @@ impl Daemon {
                 }
                 context_used = jget_u64(&v, b"context_used", 0);
                 context_used_seq = jget_u64(&v, b"context_used_seq", 0);
+                last_compact_duration_ms = jget_u64(&v, b"last_compact_duration_ms", 0);
                 if let Some(uv) = v.get("usage") {
                     u_calls = jget_u64(uv, b"calls", 0);
                     u_in = jget_u64(uv, b"input", 0);
@@ -3992,6 +3998,9 @@ impl Daemon {
             usage_limit_resume_model: ul_resume_model,
             cache: empty_cache_state(),
             bg_compact: empty_bg_compact_state(),
+            last_compact_duration_ms,
+            last_compact_done_ms: 0,
+            last_compact_after_tokens: 0,
             ctx_synced: false
         }
     }
@@ -4078,6 +4087,7 @@ impl Daemon {
             jm("active_bg_jobs", json::Value::Array(active_jobs)),
             jm("context_used", jint(ctx_used)),
             jm("context_used_seq", jint(ctx_used_seq)),
+            jm("last_compact_duration_ms", jint(s.last_compact_duration_ms)),
             jm("usage", usage_v)
         ]));
         mkdir_p(&path_join(self.cfg.data_dir.bytes(), b"session-prefs"));
@@ -8880,6 +8890,14 @@ impl Daemon {
         match res {
             done: rt_context::CompactionCommit => {
                 self.cancel_warm(si);
+                now := mono_ms();
+                started := self.sessions[si].turn.compact.started_ms;
+                if (label != b"Background-compacted") && (started > 0) && (now >= started) {
+                    self.sessions[si].last_compact_duration_ms = now - started;
+                }
+                self.sessions[si].last_compact_done_ms = now;
+                self.sessions[si].last_compact_after_tokens = done.after_tokens;
+                self.sessions[si].bg_compact.failed_at_ms = 0;
                 self.sessions[si].context_used = done.after_tokens;
                 self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
@@ -8901,6 +8919,14 @@ impl Daemon {
         match res {
             done: rt_context::CompactionCommit => {
                 self.cancel_warm(si);
+                now := mono_ms();
+                started := self.sessions[si].turn.compact.started_ms;
+                if !bg && (started > 0) && (now >= started) {
+                    self.sessions[si].last_compact_duration_ms = now - started;
+                }
+                self.sessions[si].last_compact_done_ms = now;
+                self.sessions[si].last_compact_after_tokens = done.after_tokens;
+                self.sessions[si].bg_compact.failed_at_ms = 0;
                 self.sessions[si].context_used = done.after_tokens;
                 self.sessions[si].context_used_seq = self.sessions[si].projector.last_seq;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
@@ -8959,9 +8985,9 @@ impl Daemon {
         }
     }
 
-    fn fail_bg_compaction(&mut self, si: u64, turn_id: u64) {
+    fn fail_bg_compaction(&mut self, si: u64, _turn_id: u64) {
         self.cancel_bg_compaction(si);
-        self.sessions[si].bg_compact.failed_turn_id = turn_id;
+        self.sessions[si].bg_compact.failed_at_ms = mono_ms().max(1);
     }
 
     fn absorb_bg_compact_usage(&mut self, si: u64, u: prov_types::UsageStats) {
@@ -9189,7 +9215,7 @@ impl Daemon {
         (family, http, policy) := built;
         mut limits := prov_router::default_limits();
         limits.connect_timeout_ms = 10000;
-        limits.read_timeout_ms = 120000;
+        limits.read_timeout_ms = 600000;
         self.sessions[si].turn.family = family;
         self.sessions[si].turn.compact.mode = mode;
         self.sessions[si].turn.compact.text = "".to_string();
@@ -9210,7 +9236,7 @@ impl Daemon {
         (family, http, policy) := built;
         mut limits := prov_router::default_limits();
         limits.connect_timeout_ms = 10000;
-        limits.read_timeout_ms = 120000;
+        limits.read_timeout_ms = 600000;
         while self.sessions[si].bg_compact.stream.len() > 0 {
             mut old := self.sessions[si].bg_compact.stream.remove(0);
             if !old.finished() {
@@ -9241,7 +9267,8 @@ impl Daemon {
             return;
         }
         turn_id := self.sessions[si].turn.id;
-        if (self.sessions[si].bg_compact.failed_turn_id != 0) && (self.sessions[si].bg_compact.failed_turn_id == turn_id) {
+        now := mono_ms();
+        if (self.sessions[si].bg_compact.failed_at_ms != 0) && (now < self.sessions[si].bg_compact.failed_at_ms + 60000) {
             return;
         }
         (budget, keep_recent) := self.sync_compaction_budget(si);
@@ -9250,8 +9277,26 @@ impl Daemon {
         if (soft_limit == 0) || (pct == 0) || (pct >= 100) {
             return;
         }
-        bg_trigger := (soft_limit * pct) / 100;
         used := self.effective_context_tokens(si);
+        mut bg_trigger := (soft_limit * pct) / 100;
+        last_dur := self.sessions[si].last_compact_duration_ms;
+        if last_dur >= 60000 {
+            mut rate_tps: u64 = 120;
+            done_ms := self.sessions[si].last_compact_done_ms;
+            after_tok := self.sessions[si].last_compact_after_tokens;
+            if (done_ms > 0) && (now > done_ms + 15000) && (used > after_tok) {
+                elapsed_s := (now - done_ms) / 1000;
+                if elapsed_s > 0 {
+                    rate_tps = ((used - after_tok) / elapsed_s).max(60).min(800);
+                }
+            }
+            need_runway := ((last_dur * 135 / 100) / 1000) * rate_tps;
+            min_trigger := (soft_limit * 55) / 100;
+            adaptive := if soft_limit > need_runway { (soft_limit - need_runway).max(min_trigger) } else { min_trigger };
+            if adaptive < bg_trigger {
+                bg_trigger = adaptive;
+            }
+        }
         if (bg_trigger == 0) || (used < bg_trigger) {
             return;
         }
@@ -9343,6 +9388,11 @@ impl Daemon {
             }
         }
         if ready {
+            started := self.sessions[si].bg_compact.started_ms;
+            now := mono_ms();
+            if (started > 0) && (now >= started) {
+                self.sessions[si].last_compact_duration_ms = now - started;
+            }
             self.sessions[si].bg_compact.phase = BgCompactPhase::Ready;
             return;
         }
@@ -9401,6 +9451,12 @@ impl Daemon {
                             content: cb.content,
                             encrypted_content: cb.encrypted_content
                         });
+                        cm := self.sessions[si].bg_compact.mode;
+                        if (cm == CompactMode::OpenAiApiServer) || (cm == CompactMode::CodexServer) || (cm == CompactMode::AnthropicServer) {
+                            self.finish_bg_compaction(si, true);
+                            settled = true;
+                            break;
+                        }
                     },
                     .UsageUpdate(u) => {
                         self.absorb_bg_compact_usage(si, u);
@@ -9498,6 +9554,7 @@ impl Daemon {
             mode := self.sessions[si].bg_compact.mode;
             split_idx := self.sessions[si].bg_compact.split_index;
             through := self.sessions[si].bg_compact.through_seq;
+            orig_started_ms := self.sessions[si].bg_compact.started_ms;
             txt := self.sessions[si].bg_compact.text.bytes().text();
             step_usage := self.sessions[si].bg_compact.step_usage;
             mut srv := rt_context::ServerCompactionPart[];
@@ -9520,6 +9577,9 @@ impl Daemon {
             self.sessions[si].turn.phase = Phase::Compact;
             self.sessions[si].turn.saw_done = false;
             self.emit_compaction_started(si, used);
+            if orig_started_ms > 0 {
+                self.sessions[si].turn.compact.started_ms = orig_started_ms;
+            }
             return true;
         }
         self.cancel_bg_compaction(si);
@@ -9936,6 +9996,12 @@ impl Daemon {
                         content: cb.content,
                         encrypted_content: cb.encrypted_content
                     });
+                    cm := self.sessions[si].turn.compact.mode;
+                    if (cm == CompactMode::OpenAiApiServer) || (cm == CompactMode::CodexServer) || (cm == CompactMode::AnthropicServer) {
+                        self.sessions[si].turn.saw_done = true;
+                        self.finish_compaction_phase(si, true, b"");
+                        return;
+                    }
                 },
                 .UsageUpdate(u) => {
                     self.absorb_step_usage(si, u);
@@ -22076,6 +22142,9 @@ impl Daemon {
         // budget the new model: keep only the history estimate until the new route reports usage.
         self.sessions[x].context_used = 0;
         self.sessions[x].context_used_seq = 0;
+        self.sessions[x].last_compact_duration_ms = 0;
+        self.sessions[x].last_compact_done_ms = 0;
+        self.sessions[x].last_compact_after_tokens = 0;
         self.cancel_warm(x);
         self.cancel_bg_compaction(x);
         self.clear_usage_limit_resume(x);
