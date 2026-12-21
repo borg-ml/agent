@@ -6429,7 +6429,7 @@ impl AppController {
         ctrl := (mods & tui_term::MOD_CTRL) != 0;
         alt := (mods & tui_term::MOD_ALT) != 0;
         shift := (mods & tui_term::MOD_SHIFT) != 0;
-        super_key := (mods & tui_term::MOD_SUPER) != 0;
+        super_key := (mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0;
         // Super+V dictates; Ctrl+V and Alt+V paste the clipboard (an image as a chip).
         if ((c == 118) || (c == 86)) && super_key {
             self.toggle_dictation();

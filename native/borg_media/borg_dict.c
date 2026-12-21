@@ -1044,7 +1044,7 @@ static int base_dir(int kind, char *out, size_t cap)
 #endif
 }
 
-static int dictation_dir(int kind, char *out, size_t cap)
+static int dictation_dir(int kind, const char *key, char *out, size_t cap)
 {
     char base[BORG_MEDIA_PATH_MAX];
     if (!base_dir(kind, base, sizeof base))
@@ -1052,7 +1052,7 @@ static int dictation_dir(int kind, char *out, size_t cap)
     int n = kind == DIR_RUNTIME
                 ? snprintf(out, cap, "%s%cborg%cdictation", base, PATH_SEP, PATH_SEP)
                 : snprintf(out, cap, "%s%cborg%cdictation%c%s", base, PATH_SEP, PATH_SEP, PATH_SEP,
-                           CACHE_KEY);
+                           key ? key : CACHE_KEY);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -1178,25 +1178,40 @@ int borg_dict_discover(borg_dict_model model, borg_dict_accel accel,
     out->model = model;
     out->accel = accel;
     probe_gpu(out);
-    char cache[BORG_MEDIA_PATH_MAX];
-    int have_install = dictation_dir(DIR_DATA, out->install_dir, sizeof out->install_dir);
-    int have_cache = dictation_dir(DIR_CACHE, cache, sizeof cache);
-    dictation_dir(DIR_RUNTIME, out->runtime_dir, sizeof out->runtime_dir);
+    const char *mkey = MODELS[model].id;
+    int diff_legacy = strcmp(mkey, CACHE_KEY) != 0;
+    char cache[BORG_MEDIA_PATH_MAX], legacy_install[BORG_MEDIA_PATH_MAX],
+        legacy_cache[BORG_MEDIA_PATH_MAX];
+    int have_install = dictation_dir(DIR_DATA, mkey, out->install_dir, sizeof out->install_dir);
+    int have_cache = dictation_dir(DIR_CACHE, mkey, cache, sizeof cache);
+    int have_legacy_install =
+        diff_legacy && dictation_dir(DIR_DATA, CACHE_KEY, legacy_install, sizeof legacy_install);
+    int have_legacy_cache =
+        diff_legacy && dictation_dir(DIR_CACHE, CACHE_KEY, legacy_cache, sizeof legacy_cache);
+    dictation_dir(DIR_RUNTIME, NULL, out->runtime_dir, sizeof out->runtime_dir);
+    const char *roots[4] = {
+        have_install ? out->install_dir : NULL,
+        have_cache ? cache : NULL,
+        have_legacy_install ? legacy_install : NULL,
+        have_legacy_cache ? legacy_cache : NULL,
+    };
     if (model_path_override && *model_path_override) {
         snprintf(out->model_path, sizeof out->model_path, "%s", model_path_override);
         out->model_installed = is_file(model_path_override);
     } else {
-        out->model_installed =
-            (have_install && install_is_complete(out->install_dir, model, out->model_path,
-                                                 sizeof out->model_path)) ||
-            (have_cache &&
-             install_is_complete(cache, model, out->model_path, sizeof out->model_path));
+        for (int i = 0; i < 4 && !out->model_installed; i++) {
+            if (roots[i] &&
+                install_is_complete(roots[i], model, out->model_path, sizeof out->model_path)) {
+                out->model_installed = 1;
+                if (roots[i] != out->install_dir)
+                    snprintf(out->install_dir, sizeof out->install_dir, "%s", roots[i]);
+            }
+        }
         if (!out->model_installed && have_install)
             path_join(out->model_path, sizeof out->model_path, out->install_dir,
                       MODELS[model].file);
     }
-    const char *roots[2] = {have_install ? out->install_dir : NULL, have_cache ? cache : NULL};
-    for (int i = 0; i < 2 && !out->runtime_installed; i++) {
+    for (int i = 0; i < 4 && !out->runtime_installed; i++) {
         char dir[BORG_MEDIA_PATH_MAX];
         if (roots[i] && path_join(dir, sizeof dir, roots[i], ACCEL_SUBDIRS[accel]))
             out->runtime_installed =
@@ -1696,6 +1711,61 @@ int borg_dict_transcribe_wav(const char *base_url, const char *model_name, const
     return BORG_OK;
 }
 
+/* Ensure SONAME symlinks (e.g. libcudart.so.12 -> libcudart.so.12.9.79) exist
+ * beside bundled Linux parakeet binaries so $ORIGIN RUNPATH resolves them even
+ * when an older installer stripped tarball symlinks. */
+static void ensure_runtime_soname_links(const char *bin_path)
+{
+#ifdef __linux__
+    if (!bin_path || !*bin_path)
+        return;
+    char dir[BORG_MEDIA_PATH_MAX];
+    if (snprintf(dir, sizeof dir, "%s", bin_path) >= (int)sizeof dir)
+        return;
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir)
+        return;
+    *slash = 0;
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        const char *name = e->d_name;
+        if (strncmp(name, "lib", 3))
+            continue;
+        const char *so = strstr(name, ".so.");
+        if (!so)
+            continue;
+        const char *p = so + 4;
+        if (!isdigit((unsigned char)*p))
+            continue;
+        while (isdigit((unsigned char)*p))
+            p++;
+        if (*p != '.' || !p[1])
+            continue;
+        size_t slen = (size_t)(p - name);
+        if (slen == 0 || slen >= 256)
+            continue;
+        char soname[256];
+        memcpy(soname, name, slen);
+        soname[slen] = 0;
+        char link_path[BORG_MEDIA_PATH_MAX];
+        if (!path_join(link_path, sizeof link_path, dir, soname))
+            continue;
+        struct stat st;
+        if (lstat(link_path, &st) != 0 && errno == ENOENT) {
+            if (symlink(name, link_path) != 0) {
+                /* Best-effort: read-only dirs or concurrent creators are fine. */
+            }
+        }
+    }
+    closedir(d);
+#else
+    (void)bin_path;
+#endif
+}
+
 int borg_dict_transcribe_cli(const borg_dict_runtime *rt, const char *wav_path, int timeout_ms,
                              borg_dict_result *out)
 {
@@ -1704,6 +1774,7 @@ int borg_dict_transcribe_cli(const borg_dict_runtime *rt, const char *wav_path, 
     memset(out, 0, sizeof *out);
     if (!rt->cli_bin[0] || !rt->model_installed)
         return BORG_E_UNAVAILABLE;
+    ensure_runtime_soname_links(rt->cli_bin);
     long long size = file_size(wav_path);
     if (size <= 44)
         return BORG_E_FORMAT;
@@ -2141,6 +2212,7 @@ static int log_has_bind_error(const char *log_path)
 static int server_spawn_wait(const borg_dict_runtime *rt, int shared, int startup_timeout_ms,
                              borg_dict_server *srv, unsigned *out_port)
 {
+    ensure_runtime_soname_links(rt->server_bin);
     char log_path[BORG_MEDIA_PATH_MAX];
     const char *lp = NULL;
     if (shared) {

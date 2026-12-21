@@ -19458,9 +19458,16 @@ impl Daemon {
             return;
         }
         m := if model.len() > 0 { model.text() } else { "parakeet-v2".to_string() };
-        accel := if backend.len() > 0 { backend.text() } else { "auto".to_string() };
-        // Installs the CPU runtime plus the NVIDIA/Vulkan builds and the GGUF model; the
-        // installer (borg/tools/dictation-install.py) verifies every download by SHA-256.
+        if (m != "parakeet-v2") && (m != "parakeet-v3") && (m != "lightweight") {
+            return;
+        }
+        accel := if (backend == b"auto") || (backend == b"nvidia") || (backend == b"vulkan") || (backend == b"all") {
+            backend.text()
+        } else {
+            "auto".to_string()
+        };
+        // Installs the requested parakeet.cpp runtime and GGUF model; dictation-install.py
+        // verifies every download by SHA-256 and preserves/repairs shared-library symlinks.
         mut logdir := env::var("XDG_CACHE_HOME") ?? "".to_string();
         if logdir.len() == 0 {
             logdir = borg_paths::home().text();
@@ -19471,8 +19478,8 @@ impl Daemon {
         mut log := logdir.copy();
         log.append(b"/install.log");
         py := if fs::exists(&b"/usr/bin/python3".copy()) { "/usr/bin/python3".to_string() } else { "python3".to_string() };
-        cmd := f"exec </dev/null >/dev/null 2>&1; (setsid {py} \"$1\" --model \"$2\" --accel all >>\"$3\" 2>&1 </dev/null &)";
-        argv := [b"/bin/sh".copy(), b"-c".copy(), cmd.bytes().copy(), b"sh".copy(), script.bytes().copy(), m.bytes().copy(), log.copy()];
+        cmd := f"exec </dev/null >/dev/null 2>&1; (setsid {py} \"$1\" --model \"$2\" --accel \"$3\" >>\"$4\" 2>&1 </dev/null &)";
+        argv := [b"/bin/sh".copy(), b"-c".copy(), cmd.bytes().copy(), b"sh".copy(), script.bytes().copy(), m.bytes().copy(), accel.bytes().copy(), log.copy()];
         match process::spawn(&argv) {
             c: process::Child => {
                 match c.wait() {
@@ -20465,7 +20472,12 @@ impl Daemon {
             if model.len() > 0 {
                 self.write_setting(b"dictation.model", model.bytes())?;
             }
-            self.start_dictation_install(model.bytes(), backend.bytes());
+            probe := self.dictation_probe();
+            if probe.ready() {
+                tool_dictation::warm_runtime(&probe);
+            } else {
+                self.start_dictation_install(model.bytes(), backend.bytes());
+            }
             return self.dictation_json();
         }
         if method.starts_with(b"settings.") || method.starts_with(b"accounts.") || method.starts_with(b"login.") || method.starts_with(b"usage.") || method.starts_with(b"models.") {

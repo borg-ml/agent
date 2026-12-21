@@ -15,7 +15,7 @@ Usage:
 
 Pinned to parakeet.cpp v0.5.0 and a fixed Hugging Face commit.
 """
-import argparse, hashlib, json, os, platform, shutil, sys, tarfile, tempfile, urllib.request, zipfile
+import argparse, hashlib, json, os, platform, re, shutil, sys, tarfile, tempfile, urllib.request, zipfile
 
 HF_COMMIT = "bf0af9f425fa01809cadec671b3cb672709d13e9"
 HF_BASE = "https://huggingface.co/mudler/parakeet-cpp-gguf/resolve/" + HF_COMMIT + "/"
@@ -115,8 +115,12 @@ def extract(archive, dest):
     else:
         with tarfile.open(archive, "r:*") as t:
             root = os.path.realpath(dest)
+            symlinks = []
             for m in t.getmembers():
-                if not (m.isfile() or m.isdir()): continue
+                if not (m.isfile() or m.isdir() or m.issym()): continue
+                if m.issym():
+                    symlinks.append(m)
+                    continue
                 target = os.path.realpath(os.path.join(dest, m.name))
                 if not (target == root or target.startswith(root + os.sep)): continue
                 if m.isdir():
@@ -125,6 +129,18 @@ def extract(archive, dest):
                 with t.extractfile(m) as src, open(target, "wb") as out:
                     shutil.copyfileobj(src, out)
                 os.chmod(target, (m.mode | 0o600) & 0o777)
+            for m in symlinks:
+                if not m.linkname or os.path.isabs(m.linkname): continue
+                target = os.path.normpath(os.path.join(root, m.name))
+                parent = os.path.realpath(os.path.dirname(target))
+                if not (parent == root or parent.startswith(root + os.sep)): continue
+                if not target.startswith(root + os.sep): continue
+                resolved = os.path.realpath(os.path.join(parent, m.linkname))
+                if not (resolved == root or resolved.startswith(root + os.sep)): continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if os.path.lexists(target):
+                    os.unlink(target)
+                os.symlink(m.linkname, target)
 
 def install_model(install_dir, model_id):
     m = MODELS[model_id]
@@ -138,6 +154,23 @@ def install_model(install_dir, model_id):
     os.replace(marker + ".tmp", marker)
     return path, True
 
+_SO_VERSIONED_RE = re.compile(r"^(lib.+\.so\.\d+)\..+$")
+
+def ensure_soname_symlinks(rt_dir):
+    if os.name == "nt" or not os.path.isdir(rt_dir):
+        return 0
+    created = 0
+    for root, dirs, files in os.walk(rt_dir):
+        for name in sorted(files):
+            m = _SO_VERSIONED_RE.match(name)
+            if not m:
+                continue
+            link_path = os.path.join(root, m.group(1))
+            if not os.path.lexists(link_path):
+                os.symlink(name, link_path)
+                created += 1
+    return created
+
 def install_runtime(install_dir, accel, pk):
     subdir, table = _assets()[accel]
     if pk not in table:
@@ -145,7 +178,8 @@ def install_runtime(install_dir, accel, pk):
     archive_name, sha, size = table[pk]
     rt_dir = os.path.join(install_dir, subdir)
     if find_file(rt_dir, server_name()) is not None:
-        return rt_dir, "already installed"
+        repaired = ensure_soname_symlinks(rt_dir)
+        return rt_dir, ("repaired" if repaired else "already installed")
     with tempfile.TemporaryDirectory(dir=install_dir) as tmp:
         archive = os.path.join(tmp, archive_name)
         download(RT_BASE + archive_name, archive, size, sha, f"parakeet {accel} runtime")
@@ -155,9 +189,12 @@ def install_runtime(install_dir, accel, pk):
         if find_file(stage, server_name()) is None:
             shutil.rmtree(stage, ignore_errors=True)
             raise SystemExit(f"the downloaded {accel} runtime did not contain {server_name()}")
+        ensure_soname_symlinks(stage)
         for root, dirs, files in os.walk(stage):
             for name in files:
                 p = os.path.join(root, name)
+                if os.path.islink(p):
+                    continue
                 if name in (server_name(), "parakeet-cli", "parakeet-cli.exe") or name.endswith(".so") or ".so." in name:
                     os.chmod(p, 0o755)
         shutil.rmtree(rt_dir, ignore_errors=True)
@@ -172,11 +209,15 @@ def main():
     a = ap.parse_args()
     if a.model not in MODELS:
         raise SystemExit(f"unknown model {a.model}; choose from {', '.join(MODELS)}")
-    accels = ["auto", "nvidia", "vulkan"] if a.accel == "all" else [a.accel]
+    pk = platform_key()
+    assets = _assets()
+    if a.accel == "all":
+        accels = [x for x in ("auto", "nvidia", "vulkan") if pk in assets[x][1]] or ["auto"]
+    else:
+        accels = [a.accel]
     for x in accels:
         if x not in ("auto", "nvidia", "vulkan"):
             raise SystemExit("accel must be auto|nvidia|vulkan|all")
-    pk = platform_key()
     d = data_dir(a.model)
     os.makedirs(d, exist_ok=True)
     model_path, model_new = install_model(d, a.model)

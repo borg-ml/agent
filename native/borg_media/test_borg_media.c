@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <jpeglib.h>
@@ -798,6 +799,45 @@ static void test_dictation(void)
     borg_dict_runtime ov;
     CHECK_RC(borg_dict_discover(BORG_DICT_MODEL_PARAKEET_V2, BORG_DICT_ACCEL_AUTO, "/nonexistent.gguf", &ov), BORG_OK);
     CHECK(!ov.model_installed && !strcmp(ov.model_path, "/nonexistent.gguf"));
+#ifdef __linux__
+    /* Per-model directory discovery (parakeet-v3) + SONAME symlink self-healing. */
+    {
+        char tmp[] = "/tmp/borg_media_v3_XXXXXX";
+        if (mkdtemp(tmp)) {
+            char d1[128], d2[128], d3[128], d4[128], binp[160], libp[160], sonamep[160];
+            snprintf(d1, sizeof d1, "%s/borg", tmp);
+            snprintf(d2, sizeof d2, "%s/borg/dictation", tmp);
+            snprintf(d3, sizeof d3, "%s/borg/dictation/parakeet-v3", tmp);
+            snprintf(d4, sizeof d4, "%s/borg/dictation/parakeet-v3/runtime-nvidia", tmp);
+            mkdir(d1, 0700);
+            mkdir(d2, 0700);
+            mkdir(d3, 0700);
+            mkdir(d4, 0700);
+            snprintf(binp, sizeof binp, "%s/borg/dictation/parakeet-v3/runtime-nvidia/parakeet-server", tmp);
+            snprintf(libp, sizeof libp, "%s/borg/dictation/parakeet-v3/runtime-nvidia/libcudart.so.12.9.79", tmp);
+            snprintf(sonamep, sizeof sonamep, "%s/borg/dictation/parakeet-v3/runtime-nvidia/libcudart.so.12", tmp);
+            FILE *bf = fopen(binp, "wb");
+            if (bf) { fputs("#!/bin/sh\nexit 1\n", bf); fclose(bf); chmod(binp, 0755); }
+            FILE *lf = fopen(libp, "wb");
+            if (lf) { fclose(lf); }
+            const char *prev_xdg = getenv("XDG_DATA_HOME");
+            char *saved_xdg = prev_xdg ? strdup(prev_xdg) : NULL;
+            setenv("XDG_DATA_HOME", tmp, 1);
+            borg_dict_runtime v3;
+            CHECK_RC(borg_dict_discover(BORG_DICT_MODEL_PARAKEET_V3, BORG_DICT_ACCEL_NVIDIA, binp, &v3), BORG_OK);
+            CHECK(v3.runtime_installed && strstr(v3.server_bin, "/parakeet-v3/runtime-nvidia/parakeet-server") != NULL);
+            borg_dict_server *s3 = NULL;
+            (void)borg_dict_server_open(&v3, 0, 500, &s3);
+            if (s3) borg_dict_server_close(s3);
+            struct stat lst;
+            CHECK(lstat(sonamep, &lst) == 0 && S_ISLNK(lst.st_mode));
+            if (saved_xdg) { setenv("XDG_DATA_HOME", saved_xdg, 1); free(saved_xdg); }
+            else unsetenv("XDG_DATA_HOME");
+            unlink(sonamep); unlink(libp); unlink(binp);
+            rmdir(d4); rmdir(d3); rmdir(d2); rmdir(d1); rmdir(tmp);
+        }
+    }
+#endif
     borg_dict_server *srv = NULL;
     CHECK_RC(borg_dict_server_open(&ov, 1, 1000, &srv), BORG_E_UNAVAILABLE);
     CHECK_RC(borg_dict_health("https://127.0.0.1:1", 100), BORG_E_UNSUPPORTED);
