@@ -388,7 +388,8 @@ pub enum PickerKind: u8 {
     GitActions = 12,
     IconStyle = 13,
     AutoCopy = 14,
-    Context = 15
+    Context = 15,
+    StatusOverflow = 16
 }
 
 // `id` is what accepting the row runs or inserts (empty: a reference row that only closes),
@@ -2166,7 +2167,8 @@ pub enum PillKind: u8 {
     Shells = 18,
     GitCommit = 19,
     GitPush = 20,
-    GitPull = 21
+    GitPull = 21,
+    StatusOverflow = 22
 }
 
 pub enum RunState: u8 {
@@ -2651,7 +2653,8 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
         .Resume => { t.append("Resume a saved session (Ctrl+R)"); },
         .BackToDirector => { if input.focused_tool { t.append("Return to the thread (Esc)"); } else { t.append("Return to the director thread (/main)"); } },
         .JumpToBottom => { t.append("Jump to the latest message"); },
-        .KeyHints => { t.append("Keybindings and commands (Tab or ?)"); }
+        .KeyHints => { t.append("Keybindings and commands (Tab or ?)"); },
+        .StatusOverflow => { t.append("Hidden status controls · click to open"); }
     }
     t
 }
@@ -2679,6 +2682,319 @@ fn fit_segs(segs: &mut Seg[], sep_w: u64, budget: u64) -> u64 {
         segs.remove(lo);
     }
     segs_width(segs, sep_w)
+}
+
+fn compact_effort_label(effort: &[u8]) -> u8[] {
+    if effort == "persistent" { return bytes_of("pers"); }
+    if effort == "medium" { return bytes_of("med"); }
+    if effort == "xhigh" { return bytes_of("xhi"); }
+    if effort == "high" { return bytes_of("hi"); }
+    if effort == "minimal" { return bytes_of("min"); }
+    if effort == "default" { return bytes_of("def"); }
+    effort.copy()
+}
+
+fn compact_access_label(access: &[u8]) -> u8[] {
+    if access == "full access" { return bytes_of("full"); }
+    if access == "auto approvals" { return bytes_of("auto"); }
+    if (access == "manual") || (access == "ask before acting") { return bytes_of("ask"); }
+    access.copy()
+}
+
+fn compact_goal_label(status: &[u8]) -> u8[] {
+    if status == "active" { return bytes_of("▶ goal"); }
+    if status == "paused" { return bytes_of("▮▮ goal"); }
+    if status == "blocked" { return bytes_of("▮▮ goal"); }
+    if status == "usage_limited" { return bytes_of("▮▮ limit"); }
+    if status == "budget_limited" { return bytes_of("▮▮ budget"); }
+    if status.starts_with("▮▮") { return bytes_of("▮▮ goal"); }
+    bytes_of("▶ goal")
+}
+
+fn compact_agents_label(input: &StatusInput) -> u8[] {
+    active_and_waiting := input.agents_running + input.agents_waiting;
+    mut label := u8[];
+    if input.agents_running > 0 {
+        label = dec(active_and_waiting);
+        label.append(" ag");
+    } else if active_and_waiting > 0 {
+        label = dec(active_and_waiting);
+        label.append(" wait");
+    } else {
+        label = dec(input.agents_total);
+        label.append(" off");
+    }
+    label
+}
+
+fn replace_seg_label(segs: &mut Seg[], kind: PillKind, next: &[u8]) {
+    if next.len() == 0 {
+        return;
+    }
+    for i in segs.len() {
+        if (segs[i].kind == kind) && segs[i].clickable && (segs[i].spans.len() > 0) {
+            if kind == .Agents {
+                if segs[i].spans.len() >= 2 {
+                    segs[i].spans[1].text = next.copy();
+                }
+            } else {
+                segs[i].spans[0].text = next.copy();
+            }
+            return;
+        }
+    }
+}
+
+fn compact_status_segs(segs: &mut Seg[], sep_w: u64, budget: u64, input: &StatusInput) {
+    if segs_width(segs, sep_w) <= budget {
+        return;
+    }
+    if input.context.budget(input.ctx_max) != 0 {
+        mut pct := dec(input.ctx_left_percent());
+        pct.push(b'%');
+        replace_seg_label(segs, .Context, &pct);
+    }
+    if segs_width(segs, sep_w) <= budget {
+        return;
+    }
+    if input.goal_status.len() > 0 {
+        replace_seg_label(segs, .Goal, &compact_goal_label(&input.goal_status));
+    }
+    if segs_width(segs, sep_w) <= budget {
+        return;
+    }
+    if input.access.len() > 0 {
+        replace_seg_label(segs, .Access, &compact_access_label(&input.access));
+    }
+    if segs_width(segs, sep_w) <= budget {
+        return;
+    }
+    if input.agents_total > 0 {
+        replace_seg_label(segs, .Agents, &compact_agents_label(input));
+    }
+    if segs_width(segs, sep_w) <= budget {
+        return;
+    }
+    if input.effort.len() > 0 {
+        replace_seg_label(segs, .Effort, &compact_effort_label(&input.effort));
+    }
+}
+
+fn overflow_pill_brief(kind: PillKind, input: &StatusInput) -> u8[] {
+    mut out := u8[];
+    match kind {
+        .Context => { out = context_label(input); },
+        .Effort => {
+            if input.effort.len() > 0 {
+                out.append("effort: ");
+                out.append(&input.effort);
+            }
+        },
+        .Access => { out = input.access.copy(); },
+        .Fast => {
+            out = if input.fast_label.len() > 0 { input.fast_label.copy() } else { bytes_of("fast") };
+        },
+        .Model => { out = input.model.copy(); },
+        .Goal => {
+            if input.goal_status.len() > 0 {
+                out.append("goal: ");
+                out.append(&input.goal_status);
+            }
+        },
+        .Agents => {
+            active_and_waiting := input.agents_running + input.agents_waiting;
+            if input.agents_running > 0 {
+                out = dec(active_and_waiting);
+                out.append(if active_and_waiting == 1 { " subagent" } else { " subagents" });
+            } else if active_and_waiting > 0 {
+                out = dec(active_and_waiting);
+                out.append(" waiting");
+            } else if input.agents_total > 0 {
+                out = dec(input.agents_total);
+                out.append(" inactive");
+            }
+        },
+        .Billing => { out = input.billing_label.copy(); },
+        .Cwd => { out = cwd_display(input); },
+        .Git => {
+            match &input.git {
+                Some(g) => { out = g.compact_label(); },
+                None => {}
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+fn overflow_tooltip(dropped: &PillKind[], input: &StatusInput) -> u8[] {
+    mut t := u8[];
+    for kind in dropped {
+        b := overflow_pill_brief(kind.*, input);
+        if b.len() == 0 {
+            continue;
+        }
+        if t.len() > 0 {
+            t.append(" · ");
+        }
+        t.append(&b);
+    }
+    if t.len() > 0 {
+        t.append(" · click for controls");
+    } else {
+        t.append("Hidden status controls · click to open");
+    }
+    t
+}
+
+// Compacts verbose status labels first, then drops lowest-priority segments while preserving
+// a clickable `⋯` overflow pill whenever interactive controls had to be hidden.
+fn fit_status_segs(segs: &mut Seg[], sep_w: u64, budget: u64, input: &StatusInput) -> (u64, PillKind[]) {
+    compact_status_segs(segs, sep_w, budget, input);
+    mut dropped := PillKind[];
+    if segs_width(segs, sep_w) <= budget {
+        return (segs_width(segs, sep_w), dropped);
+    }
+    // Reserve space for ` · ⋯` so hidden interactive controls remain clickable on narrow panes.
+    more_w := sep_w + 1;
+    mut target := if budget > more_w + 8 { budget - more_w } else { budget };
+    while (segs.len() > 1) && (segs_width(segs, sep_w) > target) {
+        mut lo: u64 = 0;
+        for i in segs.len() {
+            if segs[i].prio < segs[lo].prio {
+                lo = i;
+            }
+        }
+        rem := segs.remove(lo);
+        if rem.clickable {
+            dropped.push(rem.kind);
+        }
+    }
+    if (dropped.len() > 0) && (segs_width(segs, sep_w) + more_w <= budget) {
+        mut warn_ctx := false;
+        for d in &dropped {
+            if (d.* == .Context) && ((input.context.checkpoint != .Idle) || (input.ctx_used >= input.context.budget(input.ctx_max))) {
+                warn_ctx = true;
+            }
+        }
+        resting := if warn_ctx { tui_term::YELLOW } else { tui_term::GRAY };
+        segs.push(value_seg(input, .StatusOverflow, "⋯".bytes(), resting, 100));
+    }
+    (segs_width(segs, sep_w), dropped)
+}
+
+fn pill_visible(visible: &PillHit[], kind: PillKind) -> bool {
+    for h in visible {
+        if h.kind == kind {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_overflow_opt(out: &mut PickerOption[], id: &[u8], label: &[u8], detail: &[u8], shortcut: &[u8], hidden: bool) {
+    mut opt := PickerOption::new(id, label, detail);
+    opt.shortcut = shortcut.copy();
+    opt.category = (if hidden { "Hidden on narrow bar" } else { "Status controls" }).bytes().copy();
+    out.push(opt);
+}
+
+// Options for clicking the `⋯` status overflow pill: hidden controls first (with live values),
+// followed by other active status controls so every important control is one click away.
+pub fn status_overflow_options(input: &StatusInput, visible: &PillHit[], launch: bool) -> PickerOption[] {
+    mut hidden_opts := PickerOption[];
+    mut shown_opts := PickerOption[];
+    ctx := context_label(input);
+    if ctx.len() > 0 {
+        mut det := ctx.copy();
+        if input.ctx_max > 0 {
+            det.append(" · ");
+            det.append(&fmt_tokens(input.ctx_used));
+            det.append("/");
+            det.append(&fmt_tokens(input.ctx_max));
+        }
+        if !pill_visible(visible, .Context) {
+            push_overflow_opt(&mut hidden_opts, "context", "Context", &det, "/context", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "context", "Context", &det, "/context", false);
+        }
+    }
+    if input.effort.len() > 0 {
+        if !pill_visible(visible, .Effort) {
+            push_overflow_opt(&mut hidden_opts, "effort", "Reasoning effort", &input.effort, "/effort", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "effort", "Reasoning effort", &input.effort, "/effort", false);
+        }
+    }
+    if input.access.len() > 0 {
+        if !pill_visible(visible, .Access) {
+            push_overflow_opt(&mut hidden_opts, "access", "Access", &input.access, "/access", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "access", "Access", &input.access, "/access", false);
+        }
+    }
+    if input.fast {
+        fl := if input.fast_label.len() > 0 { input.fast_label.copy() } else { bytes_of("fast") };
+        if !pill_visible(visible, .Fast) {
+            push_overflow_opt(&mut hidden_opts, "fast", "Speed tier", &fl, "/fast", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "fast", "Speed tier", &fl, "/fast", false);
+        }
+    }
+    if input.model.len() > 0 {
+        if !pill_visible(visible, .Model) {
+            push_overflow_opt(&mut hidden_opts, "model", "Model", &input.model, "/model", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "model", "Model", &input.model, "/model", false);
+        }
+    }
+    if !launch && (input.goal_status.len() > 0) {
+        if !pill_visible(visible, .Goal) {
+            push_overflow_opt(&mut hidden_opts, "goal", "Goal", &input.goal_status, "/goal", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "goal", "Goal", &input.goal_status, "/goal", false);
+        }
+    }
+    if !launch && (input.agents_total > 0) {
+        ag := overflow_pill_brief(.Agents, input);
+        if !pill_visible(visible, .Agents) {
+            push_overflow_opt(&mut hidden_opts, "agents", "Subagents", &ag, "", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "agents", "Subagents", &ag, "", false);
+        }
+    }
+    if launch && (input.billing_label.len() > 0) {
+        if !pill_visible(visible, .Billing) {
+            push_overflow_opt(&mut hidden_opts, "billing", "Billing", &input.billing_label, "/login", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "billing", "Billing", &input.billing_label, "/login", false);
+        }
+    }
+    if launch && (input.cwd.len() > 0) {
+        cd := cwd_display(input);
+        if !pill_visible(visible, .Cwd) {
+            push_overflow_opt(&mut hidden_opts, "cwd", "Directory", &cd, "/dir", true);
+        } else {
+            push_overflow_opt(&mut shown_opts, "cwd", "Directory", &cd, "/dir", false);
+        }
+    }
+    if launch {
+        match &input.git {
+            Some(g) => {
+                gl := g.compact_label();
+                if !pill_visible(visible, .Git) {
+                    push_overflow_opt(&mut hidden_opts, "git", "Git", &gl, "", true);
+                } else {
+                    push_overflow_opt(&mut shown_opts, "git", "Git", &gl, "", false);
+                }
+            },
+            None => {}
+        }
+    }
+    for o in shown_opts {
+        hidden_opts.push(o);
+    }
+    hidden_opts
 }
 
 // Draws segments from x with the dot separator; records a hit per clickable segment (separator
@@ -2856,7 +3172,7 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
         segs.push(value_seg(input, .Model, &input.model, tui_term::GRAY, 900));
     }
     if input.effort.len() > 0 {
-        segs.push(value_seg(input, .Effort, &input.effort, tui_term::LIGHT_MAGENTA, 600));
+        segs.push(value_seg(input, .Effort, &input.effort, tui_term::LIGHT_MAGENTA, 760));
     }
     if input.fast {
         mut f := input.fast_label.copy();
@@ -2866,15 +3182,15 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
         segs.push(value_seg(input, .Fast, &f, tui_term::LIGHT_YELLOW, 350));
     }
     if input.access.len() > 0 {
-        segs.push(value_seg(input, .Access, &input.access, access_color(&input.access), 700));
+        segs.push(value_seg(input, .Access, &input.access, access_color(&input.access), 650));
     }
     ctx := context_label(input);
     if ctx.len() > 0 {
         mut c := tui_term::GRAY;
-        mut prio: u64 = 200;
+        mut prio: u64 = 820;
         if (input.context.checkpoint != .Idle) || (input.ctx_used >= input.context.budget(input.ctx_max)) {
             c = tui_term::YELLOW;
-            prio = 800;
+            prio = 880;
         }
         segs.push(value_seg(input, .Context, &ctx, c, prio));
     }
@@ -2921,10 +3237,19 @@ pub fn draw_launch_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &Sta
     fill_row(grid, 0, y.u64(), cols, tui_term::RESET);
     sep_w := tui_term::text_width(STATUS_SEPARATOR.bytes());
     budget := sub(cols, 2);
-    width := fit_segs(&mut segs, sep_w, budget);
+    (width, dropped) := fit_status_segs(&mut segs, sep_w, budget, input);
     // The status segment's leading space is padding: center the visible text.
     x0 := sub(cols, width.min(cols)) / 2;
-    draw_segs(grid, &segs, x0, y.u64(), cols, st(tui_term::DARK_GRAY, tui_term::RESET, 0), input)
+    mut hits := draw_segs(grid, &segs, x0, y.u64(), cols, st(tui_term::DARK_GRAY, tui_term::RESET, 0), input);
+    if dropped.len() > 0 {
+        tip := overflow_tooltip(&dropped, input);
+        for i in hits.len() {
+            if hits[i].kind == .StatusOverflow {
+                hits[i].tooltip = tip.copy();
+            }
+        }
+    }
+    hits
 }
 
 fn button_label(kind: PillKind, input: &StatusInput) -> u8[] {
@@ -2975,8 +3300,16 @@ pub fn draw_active_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &Sta
     }
     mut segs := core_segs(input, false);
     sep_w := tui_term::text_width(STATUS_SEPARATOR.bytes());
-    fit_segs(&mut segs, sep_w, sub(right, 1));
+    (_, dropped) := fit_status_segs(&mut segs, sep_w, sub(right, 1), input);
     mut line := draw_segs(grid, &segs, 0, y.u64(), sub(right, 1), st(tui_term::GRAY, tui_term::RESET, 0), input);
+    if dropped.len() > 0 {
+        tip := overflow_tooltip(&dropped, input);
+        for i in line.len() {
+            if line[i].kind == .StatusOverflow {
+                line[i].tooltip = tip.copy();
+            }
+        }
+    }
     for h in &hits {
         line.push(PillHit { x: h.x, y: h.y, w: h.w, h: h.h, kind: h.kind, tooltip: h.tooltip.copy() });
     }

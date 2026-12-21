@@ -5242,6 +5242,16 @@ impl AppController {
         self.show_picker(tui_chrome::PickerState::new(.Access, "Access", opts));
     }
 
+    fn open_status_overflow_picker(&mut self) {
+        input := tui_widgets::status_input(&self.model, &self.state);
+        launch := self.model.layout.launch;
+        opts := tui_chrome::status_overflow_options(&input, &self.model.pills, launch);
+        if opts.len() == 0 {
+            return;
+        }
+        self.show_picker(tui_chrome::PickerState::new(.StatusOverflow, "Status controls", opts));
+    }
+
     fn open_icon_picker(&mut self) {
         opts := tui_chrome::icon_style_options(tui_widgets::chrome_icons(self.model.settings.values.icons));
         self.show_picker(tui_chrome::PickerState::new(.IconStyle, "Icons", opts));
@@ -5484,6 +5494,17 @@ impl AppController {
             self.settings_action(.SetEffort(id));
         } else if kind == .Context {
             self.apply_context_choice(&id);
+        } else if kind == .StatusOverflow {
+            if id == "context" { self.pill_click(.Context); }
+            else if id == "effort" { self.pill_click(.Effort); }
+            else if id == "access" { self.pill_click(.Access); }
+            else if id == "fast" { self.pill_click(.Fast); }
+            else if id == "model" { self.pill_click(.Model); }
+            else if id == "goal" { self.pill_click(.Goal); }
+            else if id == "agents" { self.pill_click(.Agents); }
+            else if id == "billing" { self.pill_click(.Billing); }
+            else if id == "cwd" { self.pill_click(.Cwd); }
+            else if id == "git" { self.pill_click(.Git); }
         } else if kind == .Access {
             access := if id == "full access" { tui_settings::Access::FullAccess } else if id == "auto approvals" { tui_settings::Access::Auto } else { tui_settings::Access::Manual };
             self.model.settings.values.access = if id == "full access" { 0 } else if id == "auto approvals" { 1 } else { 2 };
@@ -9373,6 +9394,7 @@ impl AppController {
             },
             .Resume => { self.open_resume_picker(); },
             .KeyHints => { self.open_palette(); },
+            .StatusOverflow => { self.open_status_overflow_picker(); },
             .JumpToBottom => {
                 back := self.state.viewport.scroll;
                 self.state.scroll_down(back);

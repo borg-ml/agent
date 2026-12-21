@@ -823,7 +823,7 @@ pub fn chrome_icons(icons: tui_state::IconStyle) -> tui_chrome::IconStyle {
 
 // The `tui_chrome::PillKind` behind a `HoverTarget::StatusItem` code.
 pub fn pill_kind(code: u8) -> tui_chrome::PillKind {
-    kinds := tui_chrome::PillKind[.Status, .Model, .Effort, .Fast, .Access, .Agents, .Goal, .Plan, .Context, .Billing, .Watches, .Cwd, .Git, .Settings, .Resume, .BackToDirector, .JumpToBottom, .KeyHints, .Shells, .GitCommit, .GitPush, .GitPull];
+    kinds := tui_chrome::PillKind[.Status, .Model, .Effort, .Fast, .Access, .Agents, .Goal, .Plan, .Context, .Billing, .Watches, .Cwd, .Git, .Settings, .Resume, .BackToDirector, .JumpToBottom, .KeyHints, .Shells, .GitCommit, .GitPush, .GitPull, .StatusOverflow];
     kinds[code.u64().min(kinds.len() - 1)]
 }
 

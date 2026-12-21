@@ -614,6 +614,19 @@ fn status(st: &mut Stats) {
     shits_n := tui_chrome::draw_active_status_bar(&mut sgrid_n, 0, &sub);
     check(st, "narrow focused subagent status bar keeps Goal, Agents, and ← director pills",
         hit_of(&shits_n, .Goal).is_some() && hit_of(&shits_n, .Agents).is_some() && hit_of(&shits_n, .BackToDirector).is_some());
+    // Narrow active status bar compacts labels first so Context and Effort stay visible, and exposes
+    // a clickable `⋯` overflow pill with live values when a very narrow pane must still drop pills.
+    mut nar_grid := tui_term::CellGrid::new(92, 2);
+    nar_hits := tui_chrome::draw_active_status_bar(&mut nar_grid, 0, &busy);
+    nar_txt := row_text(&nar_grid, 0);
+    check(st, "narrow active status bar compacts labels to keep Context and Effort visible",
+        hits_ok(&nar_hits, 92) && hit_of(&nar_hits, .Context).is_some() && hit_of(&nar_hits, .Effort).is_some() && nar_txt.find("25%").is_some());
+    mut tiny_grid := tui_term::CellGrid::new(56, 2);
+    tiny_hits := tui_chrome::draw_active_status_bar(&mut tiny_grid, 0, &busy);
+    tiny_txt := row_text(&tiny_grid, 0);
+    ov_i := hit_of(&tiny_hits, .StatusOverflow) ?? 999;
+    check(st, "very narrow active status bar shows clickable ⋯ overflow pill with hidden values in tooltip",
+        hits_ok(&tiny_hits, 56) && (ov_i != 999) && tiny_txt.find("⋯").is_some() && tiny_hits[ov_i].tooltip.find("click for controls").is_some());
 }
 
 fn dist(a: u64, b: u64) -> u64 {

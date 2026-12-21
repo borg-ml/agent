@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.2)
+- Kept context left and reasoning effort accessible on narrow TUI status bars: verbose status pills now compact (`52%`, `▶ goal`, `full`, `hi`, `2 ag`) before dropping anything, `Context` and `Effort` outrank lower-priority pills, and any controls that still overflow on very narrow panes collect into a clickable `⋯` overflow pill with live values on hover and a quick-access control picker on click.
 
 ## 0.28.2 (2026-12-21)
 - Fixed ACP sessions (Gemini/Antigravity, Muse) losing conversation context across `borgd` restarts, ACP restarts, and provider switches: mid-turn `say`/`send_user_message` updates, streamed assistant text, and completed ACP tool calls/outputs are now recorded continuously into the canonical context journal.
