@@ -9078,6 +9078,44 @@ impl Daemon {
         (est_after < soft) && (projected_after < soft)
     }
 
+    fn compaction_text_thinking(&self, si: u64) -> prov_types::ThinkingConfig {
+        prov := self.provider_id(si);
+        model := &self.sessions[si].model;
+        eff := self.turn_effort(si);
+        if ((prov == "openai") || (prov == "codex"))
+            && ((eff == "high") || (eff == "xhigh") || (eff == "max") || (eff == "ultra") || (eff == "persistent")) {
+            return prov_router::thinking_for(&prov, model, "low");
+        }
+        prov_router::thinking_for(&prov, model, &eff)
+    }
+
+    // OpenAI's server-side `compaction_trigger` chains the previous encrypted `compaction` item
+    // into the next one. Across dozens of compactions that blob can snowball (e.g. 58 KB -> 370 KB
+    // / 33k tokens), making every subsequent `compaction_trigger` take 5-11 minutes. Re-anchoring
+    // once via `CompactMode::InPlace` decrypts the blob server-side and distills it to a compact
+    // text checkpoint in ~30-45s, after which native server compaction resumes fast.
+    fn openai_server_compaction_bloated(&self, si: u64, split_idx: u64) -> bool {
+        hist := &self.sessions[si].projector.history;
+        end := if split_idx < hist.len() { split_idx } else { hist.len() };
+        mut max_enc: u64 = 0;
+        for idx in end {
+            for part in &hist[idx].parts {
+                match part {
+                    .ServerCompaction(c) => {
+                        if (c.provider == "openai_responses") && (c.encrypted_content.len() > max_enc) {
+                            max_enc = c.encrypted_content.len();
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        if max_enc == 0 {
+            return false;
+        }
+        (max_enc >= 160000) || (self.sessions[si].last_compact_duration_ms >= 180000)
+    }
+
     fn build_compaction_stream_request(
         &mut self,
         si: u64,
@@ -9162,7 +9200,9 @@ impl Daemon {
             mut ask := prov_types::ContentPart[];
             ask.push(.Text(IN_PLACE_COMPACTION_PROMPT.bytes().text()));
             msgs.push(prov_types::Message { role: .User, content: ask });
-            req_opt = Some(self.turn_request_with_messages(si, msgs, f"compact-ip-{compact_rid}"));
+            mut req := self.turn_request_with_messages(si, msgs, f"compact-ip-{compact_rid}");
+            req.thinking = self.compaction_text_thinking(si);
+            req_opt = Some(req);
         } else if mode == CompactMode::TextFold {
             win := self.session_context_window(si);
             max_bytes := (win / 2) * 3;
@@ -9176,7 +9216,7 @@ impl Daemon {
                 system: COMPACTION_SUMMARY_PROMPT.bytes().text(),
                 messages: msgs,
                 tools: prov_types::ToolSpec[],
-                thinking: prov_router::thinking_for(&self.provider_id(si), &self.sessions[si].model, &self.turn_effort(si)),
+                thinking: self.compaction_text_thinking(si),
                 max_tokens: 0,
                 cache: .None,
                 session_id: self.sessions[si].key.bytes().text(),
@@ -9343,7 +9383,7 @@ impl Daemon {
         self.sessions[si].bg_compact.started_ms = mono_ms();
         mut launched := false;
         bounded_only := split.dropped_tokens >= budget.usable();
-        if !bounded_only && ((prov == "openai") || (prov == "codex")) {
+        if !bounded_only && ((prov == "openai") || (prov == "codex")) && !self.openai_server_compaction_bloated(si, split.index) {
             launched = self.launch_bg_compaction_stream(si, CompactMode::OpenAiApiServer);
             if !launched {
                 launched = self.launch_bg_compaction_stream(si, CompactMode::CodexServer);
@@ -9729,7 +9769,7 @@ impl Daemon {
         // A restored history can already exceed the model window. Use the bounded
         // transcript directly instead of sending that prefix to each full-history route.
         bounded_only := force_overflow || (split.dropped_tokens >= budget.usable());
-        if !bounded_only && ((prov == "openai") || (prov == "codex")) {
+        if !bounded_only && ((prov == "openai") || (prov == "codex")) && !self.openai_server_compaction_bloated(si, split.index) {
             // Non-blocking OpenAI API-key `/v1/responses/compact`; subscription uses
             // streaming `compaction_trigger` below.
             launched = self.launch_compaction_stream(si, CompactMode::OpenAiApiServer);

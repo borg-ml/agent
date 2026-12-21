@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.2)
+- Re-anchored oversized OpenAI/Codex server compaction blobs via cache-preserving `InPlace` compaction at `low` effort (using `configuration_update` on Codex subscriptions) whenever a chained encrypted compaction blob exceeds 160 KB (~14k tokens) or the prior server compaction took >= 3 minutes, preventing multi-compaction sessions from snowballing into 5-11 minute compactions and automatically resuming fast native server compaction on subsequent windows.
 - Kept context left and reasoning effort accessible on narrow TUI status bars: verbose status pills now compact (`52%`, `▶ goal`, `full`, `hi`, `2 ag`) before dropping anything, `Context` and `Effort` outrank lower-priority pills, and any controls that still overflow on very narrow panes collect into a clickable `⋯` overflow pill with live values on hover and a quick-access control picker on click.
 
 ## 0.28.2 (2026-12-21)
