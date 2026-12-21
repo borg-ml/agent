@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.3)
+## Unreleased (since 0.28.4)
+
+## 0.28.4 (2026-12-21)
 - Replaced Claude Opus 5.5 (`claude-opus-5-5`) and Sonnet 5.5 (`claude-sonnet-5-5`) with Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6 (`claude-sonnet-5-6`) across model definitions, defaults, TUI labels, docs, and tests.
 - Fixed local NVIDIA/CUDA dictation failing to launch `parakeet-server` (`libcudart.so.12: cannot open shared object file`): `borg/tools/dictation-install.py` now preserves tarball symlinks, creates/repairs missing `.so.<major>` SONAME symlinks (including on already-installed runtimes), and filters `--accel all` to platform-supported runtimes; `native/borg_media/borg_dict.c` self-heals missing Linux SONAME symlinks before spawning `parakeet-server`/`parakeet-cli` and discovers per-model directories (`parakeet-v2`, `parakeet-v3`, `lightweight`) instead of hardcoding `parakeet-v2`; `borgd`'s `dictation.install` respects the chosen accelerator, warms already-installed runtimes, and skips spawning the installer for unknown model IDs.
 - Resumed ACP sessions (Antigravity/Gemini and any ACP agent advertising `sessionCapabilities.resume` or `loadSession`) directly via `session/resume` / `session/load` across `borgd` restarts and subprocess recycles instead of starting a fresh session with a truncated portable handoff, falling back transparently to `session/new` + canonical replay if resume is rejected or invalidated by compaction, provider switch, or error recovery.
