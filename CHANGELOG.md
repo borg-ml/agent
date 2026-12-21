@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.1)
+## Unreleased (since 0.28.2)
+
+## 0.28.2 (2026-12-21)
 - Fixed ACP sessions (Gemini/Antigravity, Muse) losing conversation context across `borgd` restarts, ACP restarts, and provider switches: mid-turn `say`/`send_user_message` updates, streamed assistant text, and completed ACP tool calls/outputs are now recorded continuously into the canonical context journal.
 - Fixed foreground Code Mode (`runtime_exec` / `python`) cells parked inside `wait_agent` or `await_watchers` rendering as `running` with a spinner instead of `waiting` (`◔`) in both the tool row and action-group header.
 - Fixed premature and blocking compactions on long OpenAI/Codex sessions with encrypted reasoning or server-compaction blobs: `projected_usage` trusts the provider's authoritative token count plus newly appended messages, encrypted blobs are estimated at 12 bytes/token, background compaction adapts its start threshold earlier (down to 55% of usable budget) when prior server compactions run slowly, compaction streams settle immediately upon receiving the `compaction` item with a 600s read timeout, and transient background failures use a 60s retry cooldown instead of disabling background compaction for the rest of a persistent turn.

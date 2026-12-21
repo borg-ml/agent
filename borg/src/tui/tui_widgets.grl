@@ -481,7 +481,7 @@ $copy pub struct Layout {
 
 const DICTATION_COLS: u16 = 6;
 const PROMPT_COLS: u16 = 3;
-pub const SPLASH_VERSION: string = "0.28.1";
+pub const SPLASH_VERSION: string = "0.28.2";
 const RELEASE_CHANNEL: string = "β";
 // The launch logo glitches for 12 frames of 110 ms, then rests 5..20 s.
 pub const SPLASH_FRAME_MS: u64 = 110;
