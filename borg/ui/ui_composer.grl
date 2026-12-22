@@ -7,9 +7,135 @@ use ui_type;
 use ui_window;
 use ui_glass;
 use ui_sessions;
+use ui_transcript;
 use borg_types;
+use host;
+use net_tunnel;
 
 struct Painted { offset: u64, key: string, image: ui_type::Run, tint: u32 }
+
+fn compact_cwd(raw: &str) -> string {
+    if raw.len() == 0 { return "".to_string(); }
+    home := host::env("HOME");
+    b := raw.bytes();
+    if home.len() > 1 && b.len() >= home.len() && b[0..home.len()] == home[..] {
+        if b.len() == home.len() { return "~".to_string(); }
+        if b[home.len()] == 47 {
+            rest := b[home.len()..].to_str() ?? "";
+            return f"~{rest}";
+        }
+    }
+    raw.to_string()
+}
+
+fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect) {
+    sy := dock_r.y - 10;
+    mut cx := dock_r.x + 12;
+    mut end_x := dock_r.x + dock_r.w - 12;
+
+    // Right side: compact workspace cwd (like TUI ~/grail)
+    cwd := compact_cwd(&app.cwd);
+    if cwd.len() > 0 {
+        cw := w.label_width(&cwd, 12.0, 450.0) ?? 72;
+        if end_x - cw > cx + 180 {
+            w.label(end_x - cw, sy, cw + 2, &cwd, 0x8a7f84, 12.0, 450.0);
+            end_x -= cw + 16;
+        }
+    }
+
+    // 1. Running / Approval / Offline / Idle state (with live elapsed timer when running!)
+    has_app := app.first_approval(&app.active).is_some();
+    cell_run := app.transcript.running_cell() != 0;
+    is_run := app.running || cell_run;
+    mut st_col: u32 = 0x8e8388;
+    mut st_txt := "idle".to_string();
+    if !app.online {
+        st_col = 0xff7b88;
+        st_txt = "offline".to_string();
+    } else if !app.live {
+        st_col = 0xf0ad32;
+        st_txt = "syncing…".to_string();
+    } else if has_app {
+        st_col = 0xf0ad32;
+        st_txt = "approval required".to_string();
+    } else if is_run {
+        st_col = 0xf29a4b;
+        now := net_tunnel::wall_ms();
+        if app.running_since_ms > 0 && now > app.running_since_ms {
+            el := ui_transcript::format_duration(now - app.running_since_ms);
+            st_txt = if el.len() > 0 { f"running {el}" } else { "running".to_string() };
+        } else {
+            st_txt = "running".to_string();
+        }
+    }
+    w.pill(rect(cx, sy - 7, 6, 6), st_col, 0.96, st_col, 0.96, 0, 0.0);
+    cx += 10;
+    sw := (w.label_width(&st_txt, 12.0, if is_run || has_app { 580.0 } else { 500.0 }) ?? 48).min((end_x - cx).max(0));
+    if sw > 0 {
+        w.label(cx, sy, sw + 2, &st_txt, st_col, 12.0, if is_run || has_app { 580.0 } else { 500.0 });
+        cx += sw;
+    }
+
+    sep_w := w.label_width(" · ", 12.0, 450.0) ?? 14;
+
+    // 2. Subagents summary (when any exist)
+    if app.team.len() > 0 && cx + sep_w + 68 < end_x {
+        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
+        cx += sep_w + 4;
+        mut act_n: u64 = 0;
+        for ag in &app.team {
+            if ag.state == "running" || ag.state == "working" || ag.state == "queued" { act_n += 1; }
+        }
+        ag_col: u32 = if act_n > 0 { 0xa78bfa } else { 0x9b8fe0 };
+        ag_lbl := if act_n > 0 { f"{act_n} active" }
+            else if app.team.len() == 1 { "1 agent".to_string() }
+            else { f"{app.team.len()} agents" };
+        w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.90, ag_col, 0.90, 0, 0.0);
+        cx += 10;
+        aw := (w.label_width(&ag_lbl, 12.0, 500.0) ?? 52).min((end_x - cx).max(0));
+        w.label(cx, sy, aw + 2, &ag_lbl, 0xb8aec8, 12.0, 500.0);
+        cx += aw;
+    }
+
+    // 3. Model + effort
+    if app.model.len() > 0 && cx + sep_w + 48 < end_x {
+        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
+        cx += sep_w + 4;
+        mw := (w.label_width(&app.model, 12.0, 500.0) ?? 80).min((end_x - cx).max(0));
+        w.label(cx, sy, mw + 2, &app.model, 0xcfc3c8, 12.0, 500.0);
+        cx += mw;
+    }
+    if app.effort.len() > 0 && cx + sep_w + 32 < end_x {
+        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
+        cx += sep_w + 4;
+        hi_ef := app.effort == "xhigh" || app.effort == "max" || app.effort == "high" || app.effort == "ultra";
+        ef_col: u32 = if hi_ef { 0xf29a4b } else { 0xa3989d };
+        ew := (w.label_width(&app.effort, 12.0, 540.0) ?? 36).min((end_x - cx).max(0));
+        w.label(cx, sy, ew + 2, &app.effort, ef_col, 12.0, 540.0);
+        cx += ew;
+    }
+
+    // 4. Access mode
+    if app.access >= 0 && cx + sep_w + 48 < end_x {
+        acc := if app.access == 0 { "full access" } else if app.access == 1 { "auto" } else { "manual" };
+        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
+        cx += sep_w + 4;
+        acw := (w.label_width(acc, 12.0, 450.0) ?? 56).min((end_x - cx).max(0));
+        w.label(cx, sy, acw + 2, acc, 0x9c9095, 12.0, 450.0);
+        cx += acw;
+    }
+
+    // 5. Context left %
+    if app.context_max > 0 && cx + sep_w + 84 < end_x {
+        rem := ((app.context_max.saturating_sub(app.context_used)) * 100) / app.context_max;
+        clbl := f"{rem}% context left";
+        ccol: u32 = if rem <= 10 { 0xff7b88 } else if rem <= 20 { 0xf0ad32 } else { 0x9c9095 };
+        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
+        cx += sep_w + 4;
+        clw := (w.label_width(&clbl, 12.0, 480.0) ?? 90).min((end_x - cx).max(0));
+        w.label(cx, sy, clw + 2, &clbl, ccol, 12.0, 480.0);
+    }
+}
 
 fn draw_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, cell_running: bool, running: bool) {
     mut keys := string[];
@@ -251,7 +377,7 @@ impl Composer {
         self.editor.first = self.editor.first.min(focus).min(self.lines.len().max(count) - count);
         if focus >= self.editor.first + count { self.editor.first = focus + 1 - count; }
         self.top = height - 56 - count.i64() * 22;
-        if code || self.image.bytes.len() > 0 { self.top - 48 } else { self.top - 22 }
+        if code || self.image.bytes.len() > 0 { self.top - 72 } else { self.top - 48 }
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64,
@@ -290,19 +416,20 @@ impl Composer {
         dock_n: f64 = if count == 1 { 2.0 } else { 4.0 };
         w.glass(dock_r, dock_r_px, dock_n, ui_glass::dock(), lx, ly, if hover_dock { 0.36 } else { 0.0 });
 
-        // Switch to Layer 1: crisp typography & controls above Liquid Glass (mode badge now lives cleanly in header!)
+        // Switch to Layer 1: crisp typography, TUI-inspired telemetry status strip, & controls above Liquid Glass
         w.set_layer(1);
+        draw_status_strip(w, app, dock_r);
         if code {
             title := if self.runtime == "python" { "python   ·   Tab changes runtime" }
                 else if self.runtime == "javascript" { "javascript   ·   Tab changes runtime" }
                 else { "typescript   ·   Tab changes runtime" };
-            w.label(x, self.top - 24, width, title, 0xf27d24, 13.0, 550.0);
+            w.label(x, self.top - 46, width, title, 0xf27d24, 13.0, 550.0);
         }
         if self.image.bytes.len() != 0 {
             format := if self.image.jpeg { "JPEG" } else { "PNG" };
             badge := f"{format}  {self.image.width}×{self.image.height}   ·   Ctrl+Delete   Remove";
-            w.label(x, self.top - 24, width, &badge, 0xf27d24, 13.0, 550.0);
-            w.describe(.Label, &badge, "", false, x, self.top - 42, width, 22);
+            w.label(x, self.top - 46, width, &badge, 0xf27d24, 13.0, 550.0);
+            w.describe(.Label, &badge, "", false, x, self.top - 64, width, 22);
         }
         tx := x + 3;
         if display.len() == 0 {

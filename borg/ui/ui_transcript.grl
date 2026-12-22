@@ -21,7 +21,9 @@ pub struct Message {
     pub cuts: u64[] = [],
     pub detail: string = "".to_string(),
     pub tool_name: string = "".to_string(),
+    pub tool_summary: string = "".to_string(),
     pub tool_meta: string = "".to_string(),
+    pub duration_ms: u64 = 0,
     pub status: u16 = 0,
     pub level: u16 = 0,
     pub expanded: bool = false
@@ -207,30 +209,72 @@ fn humanize_tool(raw: &str) -> string {
 }
 
 // Tool and diff previews stay distinct from runnable sources. Never surface thinking.
+pub fn format_duration(dms: u64) -> string {
+    if dms == 0 { return "".to_string(); }
+    if dms < 1000 { return f"{dms}ms"; }
+    if dms < 10000 { return f"{dms / 1000}.{(dms % 1000) / 100}s"; }
+    if dms < 60000 { return f"{dms / 1000}s"; }
+    if dms < 3600000 {
+        m := dms / 60000;
+        s := (dms % 60000) / 1000;
+        return if s < 10 { f"{m}m 0{s}s" } else { f"{m}m {s}s" };
+    }
+    h := dms / 3600000;
+    m := (dms % 3600000) / 60000;
+    if m < 10 { f"{h}h 0{m}m" } else { f"{h}h {m}m" }
+}
+
+fn first_line_preview(raw: &str, limit: u64) -> string {
+    b := raw.bytes();
+    mut i: u64 = 0;
+    while i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) { i += 1; }
+    mut end := i;
+    while end < b.len() && b[end] != 10 && b[end] != 13 { end += 1; }
+    mut slice := b[i..end];
+    if slice.len() > limit {
+        mut cut := limit;
+        while cut > 0 && (slice[cut] & 192) == 128 { cut -= 1; }
+        mut out := slice[0..cut].text();
+        out.append("…");
+        return out;
+    }
+    slice.text()
+}
+
 fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
+    if block.has_thinking() {
+        th := block.thinking();
+        body := th.text().to_string();
+        if body.len() == 0 && !streaming { return None; }
+        dms: u64 = if th.has_duration_ms() { th.duration_ms().u64() } else { 0 };
+        meta := format_duration(dms);
+        preview := if body.len() > 0 { first_line_preview(&body, 112) } else { "Reasoning…".to_string() };
+        mut title := "Reasoned".to_string();
+        if preview.len() > 0 { title.append(&f"  {preview}"); }
+        if meta.len() > 0 { title.append(&f" · {meta}"); }
+        st := if streaming { borg_proto::TOOL_STATUS_RUNNING } else { borg_proto::TOOL_STATUS_SUCCEEDED };
+        return Some(Message { block_id: id, user: false, language: "thinking", text: body, detail: title,
+            tool_name: "Reasoned".to_string(), tool_summary: preview, tool_meta: meta, duration_ms: dms, status: st, streaming, .. });
+    }
     if block.has_tool_call_card() {
         c := block.tool_call_card();
         status := c.status().u16();
-        mut tname := humanize_tool(c.tool_name());
-        sum := c.summary();
-        if sum.len() > 0 && sum.len() <= 54 && sum != c.tool_name() {
-            tname.append("  ");
-            tname.append(sum);
-        }
+        tname := humanize_tool(c.tool_name());
+        raw_sum := c.summary();
+        tsum := if raw_sum.len() > 0 && raw_sum != c.tool_name() { first_line_preview(raw_sum, 92) } else { "".to_string() };
         mut meta := "".to_string();
         if c.has_exit_code() && c.exit_code() != 0 { meta.append(&f"exit {c.exit_code()}"); }
-        if c.has_duration_ms() {
-            dms := c.duration_ms();
+        dms: u64 = if c.has_duration_ms() { c.duration_ms().u64() } else { 0 };
+        if dms > 0 {
             if meta.len() > 0 { meta.append("  "); }
-            if dms < 1000 { meta.append(&f"{dms} ms"); }
-            else if dms < 60000 { meta.append(&f"{dms / 1000}.{(dms % 1000) / 100} s"); }
-            else { meta.append(&f"{dms / 60000}m {(dms % 60000) / 1000}s"); }
+            meta.append(&format_duration(dms));
         }
         state := if status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
             else if status == borg_proto::TOOL_STATUS_SUCCEEDED { "" }
             else if status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
             else if status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" } else { "Pending" };
         mut title := tname.to_string();
+        if tsum.len() > 0 { title.append(&f"  {tsum}"); }
         if state.len() > 0 { title.append(&f" · {state}"); }
         if meta.len() > 0 { title.append(&f" · {meta}"); }
         mut text := if c.input_preview().len() > 0 && c.input_preview().starts_with(c.summary()) && c.input_preview() != c.summary() {
@@ -247,9 +291,9 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             text.append(c.output_preview());
         }
         if c.input_preview().starts_with("--- ") {
-            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, tool_name: tname, tool_meta: meta, status, streaming, .. });
+            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, tool_name: tname, tool_summary: tsum, tool_meta: meta, duration_ms: dms, status, streaming, .. });
         }
-        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, tool_name: tname, tool_meta: meta, status, streaming, .. });
+        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, tool_name: tname, tool_summary: tsum, tool_meta: meta, duration_ms: dms, status, streaming, .. });
     }
     if block.has_diff_hunk() {
         d := block.diff_hunk();

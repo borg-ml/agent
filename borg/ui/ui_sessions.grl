@@ -63,7 +63,9 @@ pub struct Row {
     pub title: string,
     pub cwd: string,
     pub model: string,
-    pub updated_ms: u64 = 0
+    pub updated_ms: u64 = 0,
+    pub state: u16 = 0,
+    pub pending_approvals: u16 = 0
 }
 
 pub struct Approval {
@@ -95,9 +97,21 @@ pub struct Browser {
     pub online: bool = false,
     pub live: bool = false,
     pub running: bool = false,
+    pub turn_state: u16 = 0,
+    pub running_since_ms: u64 = 0,
+    pub model: string = "".text(),
+    pub effort: string = "".text(),
+    pub cwd: string = "".text(),
+    pub access: i64 = -1,
+    pub context_used: u64 = 0,
+    pub context_max: u64 = 0,
+    pub checkpoint: string = "".text(),
+    last_tick_s: u64 = 0,
     pub billing: string,
     status_id: [16]u8 = [0; 16],
     status_due: u64 = 0,
+    status_buf: u8[] = [],
+    status_total: u64 = 0,
     pub pending: bool = false,
     upload: ui_attachment::Upload? = None,
     pub creating: bool = false,
@@ -165,7 +179,8 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
     m := borg_proto::Message::parse(data) ?? return None;
     s := borg_proto::SessionSummary::root(&m);
     Some(Row { id, title: if s.title_bytes().len() == 0 { id.format() } else { s.title().to_string() },
-        cwd: s.cwd().to_string(), model: s.model().to_string(), updated_ms: s.updated_at_ms() })
+        cwd: s.cwd().to_string(), model: s.model().to_string(), updated_ms: s.updated_at_ms(),
+        state: s.state().u16(), pending_approvals: s.pending_approvals() })
 }
 
 impl Browser {
@@ -948,18 +963,23 @@ impl Browser {
     fn reset_status(&mut self) {
         self.status_id = [0; 16];
         self.status_due = 0;
+        self.status_buf.clear();
+        self.status_total = 0;
         self.billing = "".text();
+        self.checkpoint = "".text();
     }
 
-    // Read-only and independent from the pending send/approval command. No idle polling.
+    // Read-only and independent from the pending send/approval command.
     fn request_status(&mut self) {
         if !self.online || !self.live || self.active.is_nil() || self.conn.failed { return; }
         now := net_tunnel::now_ms();
         if now < self.status_due { return; }
-        self.status_due = if self.running { now + 2000 } else { u64::MAX };
+        self.status_due = if self.running { now + 2500 } else { now + 15000 };
+        self.status_buf.clear();
+        self.status_total = 0;
         cmd := net_tunnel::uuid_v7();
-        payload := f"{{\"session_id\":\"{self.active.format()}\",\"billing\":true}}";
-        data := encode_extension(&cmd, self.active, b"borg.control", "settings.context", payload.bytes()) ?? return;
+        payload := f"{{\"session_id\":\"{self.active.format()}\",\"compact\":true}}";
+        data := encode_extension(&cmd, self.active, b"borg.control", "settings.get", payload.bytes()) ?? return;
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
             cmd.cptr(), &data, net_tunnel::wall_ms()) };
         if rc == 0 { for i in 16 { self.status_id[i] = cmd[i]; } }
@@ -967,6 +987,7 @@ impl Browser {
 
     fn read_status(&mut self, data: &[u8]) {
         self.status_id = [0; 16];
+        self.status_total = 0;
         doc := json::parse(data) ?? return;
         self.apply_status(&doc);
     }
@@ -979,16 +1000,68 @@ impl Browser {
         if sid != self.active.format() { return; }
         if let Some(p) = result.get("provider") {
             if let Some(ps) = p.as_str() {
-                if ps != self.provider {
-                    self.provider = ps.to_string();
+                if ps != self.provider { self.provider = ps.to_string(); self.dirty = true; }
+            }
+        }
+        if let Some(m) = result.get("model") {
+            if let Some(ms) = m.as_str() {
+                if ms.len() > 0 && ms != self.model { self.model = ms.to_string(); self.dirty = true; }
+            }
+        }
+        if let Some(ef) = result.get("effort") {
+            if let Some(es) = ef.as_str() {
+                if es != self.effort { self.effort = es.to_string(); self.dirty = true; }
+            }
+        }
+        if let Some(ac) = result.get("access") {
+            if let Some(av) = ac.as_i64() {
+                if av != self.access { self.access = av; self.dirty = true; }
+            }
+        }
+        if let Some(cu) = result.get("context_used") {
+            if let Some(cv) = cu.as_i64() {
+                u := cv.max(0).u64();
+                if u != self.context_used { self.context_used = u; self.dirty = true; }
+            }
+        }
+        if let Some(cm) = result.get("context_max") {
+            if let Some(cv) = cm.as_i64() {
+                u := cv.max(0).u64();
+                if u != self.context_max { self.context_max = u; self.dirty = true; }
+            }
+        }
+        if let Some(cp) = result.get("checkpoint") {
+            if let Some(cs) = cp.as_str() {
+                if cs != self.checkpoint { self.checkpoint = cs.to_string(); self.dirty = true; }
+            }
+        }
+        if let Some(ts) = result.get("turn_state") {
+            if let Some(tv) = ts.as_i64() {
+                st := tv.max(0).u16();
+                if st != self.turn_state { self.turn_state = st; self.dirty = true; }
+            }
+        }
+        if let Some(ta) = result.get("turn_active") {
+            if let Some(tv) = ta.as_bool() {
+                if tv && !self.running {
+                    self.running = true;
+                    if self.running_since_ms == 0 { self.running_since_ms = net_tunnel::wall_ms(); }
+                    self.dirty = true;
+                } else if !tv && self.running {
+                    self.running = false;
+                    self.running_since_ms = 0;
                     self.dirty = true;
                 }
             }
         }
-        label := (result.get("turn_billing") ?? (result.get("next_billing") ?? return)).as_str() ?? return;
-        if label.len() <= 96 && label != self.billing {
-            self.billing = label.to_string();
-            self.dirty = true;
+        bval := match result.get("turn_billing") { Some(x) => Some(x), None => result.get("next_billing") };
+        if let Some(lv) = bval {
+            if let Some(label) = lv.as_str() {
+                if label.len() <= 96 && label != self.billing {
+                    self.billing = label.to_string();
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -1000,8 +1073,29 @@ impl Browser {
     fn append_chunk(&mut self, wire: &[u8]) -> bool {
         part := borg_proto::BlobChunkEvt::decode(borg_proto::Lane::L3Bulk.u8().u64(), wire) ?? return false;
         if part.transfer_id() == self.status_id[..] && self.status_due != 0 {
-            if part.offset() == 0 && part.data().len() == part.total_len() && part.total_len() <= 4096 {
-                self.read_status(part.data());
+            total := part.total_len();
+            offset := part.offset();
+            data := part.data();
+            if total == 0 || total > 131072 || offset > total || offset + data.len() > total {
+                self.status_id = [0; 16];
+                self.status_buf.clear();
+                self.status_total = 0;
+                return true;
+            }
+            if self.status_total == 0 { self.status_total = total; }
+            if self.status_total != total {
+                self.status_id = [0; 16];
+                self.status_buf.clear();
+                self.status_total = 0;
+                return true;
+            }
+            have := self.status_buf.len();
+            if offset <= have && offset + data.len() > have {
+                self.status_buf.append(data[have - offset..data.len()]);
+            }
+            if self.status_buf.len() == total {
+                body := self.status_buf.replace(u8[]);
+                self.read_status(&body);
             }
             return true;
         }
@@ -1088,7 +1182,19 @@ impl Browser {
             if ffi_client::borg_client_focus(c, sid, now) != 0 { return false; }
         }
         self.know_turn = false;
-        self.running = false;
+        row_st := self.rows[self.cursor].state;
+        self.turn_state = row_st;
+        self.running = row_st >= borg_proto::TURN_STATE_QUEUED && row_st <= borg_proto::TURN_STATE_CANCELLING;
+        self.running_since_ms = if self.running {
+            u := self.rows[self.cursor].updated_ms;
+            if u > 0 { u } else { net_tunnel::wall_ms() }
+        } else { 0 };
+        self.model = self.rows[self.cursor].model.to_string();
+        self.cwd = self.rows[self.cursor].cwd.to_string();
+        self.effort = "".text();
+        self.access = -1;
+        self.context_used = 0;
+        self.context_max = 0;
         self.error = "".to_string();
         self.transcript.clear();
         self.team.clear();
@@ -1117,6 +1223,10 @@ impl Browser {
             id := borg_types::Uuid { bytes: row.session_id };
             if let Some(item) = summary(&data, id) {
                 if id.eq(&selected) { self.cursor = self.rows.len(); }
+                if id.eq(&self.active) {
+                    if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }
+                    if item.cwd.len() > 0 { self.cwd = item.cwd.to_string(); }
+                }
                 self.rows.push(item);
             }
         }
@@ -1249,7 +1359,11 @@ impl Browser {
                     self.reset_status();
                     self.know_turn = true;
                     self.turn = e.turn_id;
+                    self.turn_state = e.state.u16();
+                    was_running := self.running;
                     self.running = e.state >= borg_proto::TURN_STATE_QUEUED.u32() && e.state <= borg_proto::TURN_STATE_CANCELLING.u32();
+                    if self.running && !was_running { self.running_since_ms = net_tunnel::wall_ms(); }
+                    else if !self.running { self.running_since_ms = 0; }
                     self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::SessionSummary.u32() {
                     sid := borg_types::Uuid { bytes: e.session_id };
@@ -1310,6 +1424,10 @@ impl Browser {
                     ffi_client::borg_client_transport_failed(c, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
                 }
             }
+        }
+        if self.running {
+            sec := net_tunnel::wall_ms() / 1000;
+            if sec != self.last_tick_s { self.last_tick_s = sec; self.dirty = true; }
         }
         !summaries || self.refresh()
     }

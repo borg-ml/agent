@@ -21,10 +21,15 @@ struct Row {
     code_in: bool = false,
     code_out: bool = false,
     style_in: u8 = 0,
+    group_row: bool = false,
+    borg_badge: bool = false,
+    streaming_badge: bool = false,
     tool_row: bool = false,
+    is_thinking: bool = false,
     tool_status: u16 = 0,
     tool_expanded: bool = false,
     tool_name: string = "".text(),
+    tool_summary: string = "".text(),
     tool_meta: string = "".text(),
     src_map: u64[] = [],
     picture: bool = false,
@@ -168,18 +173,37 @@ fn is_tool_msg(m: &ui_transcript::Message) -> bool {
     m.detail.len() > 0 && m.language != "goal" && m.language != "notice"
 }
 
+// Collapse back-to-back Borg prose paragraphs without repeating the badge,
+// while showing the sleek `borg | model effort` header cleanly at the start of a turn and after an action group (like TUI).
 fn continues_borg_turn(t: &ui_transcript::Transcript, idx: u64) -> bool {
     if idx == 0 { return false; }
     msg := t.view(idx);
     if msg.user || msg.detail.len() > 0 || msg.language.len() > 0 { return false; }
-    mut i := idx;
-    while i > 0 {
-        i -= 1;
-        prev := t.view(i);
-        if prev.user { return false; }
-        if prev.detail.len() == 0 && prev.language.len() == 0 { return true; }
+    prev := t.view(idx - 1);
+    !prev.user && prev.detail.len() == 0 && prev.language.len() == 0
+}
+
+fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, wt: f64) -> string {
+    if max_w <= 16 { return "".to_string(); }
+    if (w.label_width(text, size, wt) ?? 0) <= max_w { return text.to_string(); }
+    ell_w := w.label_width("…", size, wt) ?? 10;
+    budget := (max_w - ell_w).max(16);
+    b := text.bytes();
+    mut lo: u64 = 0;
+    mut hi: u64 = b.len();
+    while lo < hi {
+        mid := (lo + hi + 1) / 2;
+        mut cut := mid;
+        while cut > 0 && (b[cut] & 0xc0) == 0x80 { cut -= 1; }
+        sub := b[0..cut].to_str() ?? "";
+        if (w.label_width(sub, size, wt) ?? 0) <= budget { lo = cut; }
+        else { hi = if cut > 0 { cut - 1 } else { 0 }; }
     }
-    false
+    mut end := lo;
+    while end > 0 && b[end - 1] == 32 { end -= 1; }
+    while end > 0 && (b[end] & 0xc0) == 0x80 { end -= 1; }
+    prefix := b[0..end].to_str() ?? "";
+    f"{prefix}…"
 }
 
 fn append(rows: &mut Row[], w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64) {
@@ -194,16 +218,43 @@ fn append(rows: &mut Row[], w: &mut ui_window::Window, t: &ui_transcript::Transc
     if msg.detail.len() > 0 {
         if part == 0 {
             if !goal && !notice {
-                // Attach tool rows tightly to the paragraph that announced them (4px above, 0px between adjacent tool rows)
-                if prev_exists && !prev_tool {
-                    rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, h: 4, spacer: true, .. });
+                // Start of a contiguous action/reasoning group -> emit sleek TUI-style group header row
+                if !prev_tool {
+                    if prev_exists {
+                        rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, h: 8, spacer: true, .. });
+                    }
+                    mut n_act: u64 = 0;
+                    mut n_fail: u64 = 0;
+                    mut n_run: u64 = 0;
+                    mut tot_ms: u64 = 0;
+                    mut gj := idx;
+                    while gj < t.len() && is_tool_msg(t.view(gj)) {
+                        gm := t.view(gj);
+                        n_act += 1;
+                        if gm.status == borg_proto::TOOL_STATUS_FAILED { n_fail += 1; }
+                        if gm.status == borg_proto::TOOL_STATUS_RUNNING { n_run += 1; }
+                        tot_ms += gm.duration_ms;
+                        gj += 1;
+                    }
+                    gst: u16 = if n_fail > 0 { borg_proto::TOOL_STATUS_FAILED }
+                        else if n_run > 0 { borg_proto::TOOL_STATUS_RUNNING }
+                        else { borg_proto::TOOL_STATUS_SUCCEEDED };
+                    glbl := if n_act == 1 { "1 action".text() } else { f"{n_act} actions" };
+                    gmeta := ui_transcript::format_duration(tot_ms);
+                    rows.push(Row {
+                        code: false, block: msg.block_id, start: 0, text: glbl.to_string(),
+                        h: 22, heading: false, user: false, group_row: true, tool_status: gst,
+                        tool_name: glbl, tool_meta: gmeta, ..
+                    });
                 }
                 tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
+                tsum := msg.tool_summary.to_string();
                 tmeta := msg.tool_meta.to_string();
+                is_th := msg.language == "thinking";
                 rows.push(Row {
                     code: true, block: msg.block_id, start: 0, text: msg.detail.to_string(),
-                    h: 20, heading: true, user: false, tool_row: true, tool_status: msg.status,
-                    tool_expanded: msg.expanded, tool_name: tname, tool_meta: tmeta, tint: 0xa39a9e, ..
+                    h: 21, heading: true, user: false, tool_row: true, is_thinking: is_th, tool_status: msg.status,
+                    tool_expanded: msg.expanded, tool_name: tname, tool_summary: tsum, tool_meta: tmeta, tint: 0xa39a9e, ..
                 });
             } else {
                 prefix := if goal { if msg.expanded { "−" } else { "›" } } else { "•" };
@@ -246,7 +297,8 @@ fn append(rows: &mut Row[], w: &mut ui_window::Window, t: &ui_transcript::Transc
             if prev_exists {
                 rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, h: 14, spacer: true, .. });
             }
-            role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
+            is_borg := !msg.user && msg.language.len() == 0;
+            role := if msg.user { "You" } else { "borg" };
             output := msg.language == "result";
             title := if output { "Cell output" } else if msg.language == "html" { "HTML" }
                 else if msg.language == "python" { "Python" } else if msg.language == "javascript" { "JavaScript" }
@@ -255,8 +307,9 @@ fn append(rows: &mut Row[], w: &mut ui_window::Window, t: &ui_transcript::Transc
             tint: u32 = if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xff7b88 }
                 else if msg.text.starts_with("Running · ") { 0xf28c28 }
                 else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa39a9e };
-            rows.push(Row { code, output, html, tint, source: code && !output, block: msg.block_id,
-                start: 0, text: title.text(), heading: true, user: msg.user, .. });
+            rows.push(Row { code, output, html, tint, source: code && !output, borg_badge: is_borg,
+                streaming_badge: is_borg && msg.streaming, h: if is_borg { 26 } else { 24 },
+                block: msg.block_id, start: 0, text: title.text(), heading: true, user: msg.user, .. });
         }
     }
     first := if part == 0 { 0 } else { msg.cuts[part - 1] };
@@ -922,33 +975,120 @@ impl Reader {
         0
     }
 
-    fn draw_tool_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, fade: f64) {
-        chev := if row.tool_expanded { "−" } else { "›" };
-        w.label(left, y, 14, chev, 0xa39a9e, 12.5, 450.0);
-        mut cx := left + 14;
-        end_x := left + width;
+    fn draw_group_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, fade: f64) {
+        mut cx := left;
+        mut end_x := left + width;
+        if row.tool_meta.len() > 0 {
+            mw := w.label_width(&row.tool_meta, 12.0, 450.0) ?? 32;
+            w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x867b80, 12.0, 450.0);
+            end_x -= mw + 16;
+        }
+        failed := row.tool_status == borg_proto::TOOL_STATUS_FAILED;
+        running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING;
+        if running {
+            w.pill(ui_geometry::Rect { x: cx + 1, y: y - 7, w: 6, h: 6 }, 0xf29a4b, 0.96 * fade, 0xf29a4b, 0.96 * fade, 0, 0.0);
+            cx += 13;
+        } else {
+            glyph := if failed { "!" } else { "✓" };
+            gcol: u32 = if failed { 0xff7b88 } else { 0x9fcb67 };
+            w.label(cx, y, 14, glyph, gcol, 12.5, 650.0);
+            cx += 14;
+        }
         if row.tool_name.len() > 0 && cx < end_x {
-            nw := (w.label_width(&row.tool_name, 12.5, 450.0) ?? 64).min(end_x - cx);
-            w.label(cx, y, nw + 2, &row.tool_name, 0xa39a9e, 12.5, 450.0);
+            nw := (w.label_width(&row.tool_name, 12.5, 580.0) ?? 60).min(end_x - cx);
+            w.label(cx, y, nw + 2, &row.tool_name, 0xe2d8dc, 12.5, 580.0);
+            cx += nw + 8;
+        }
+        if running && cx + 48 < end_x {
+            w.label(cx, y, end_x - cx, "·  running", 0xf29a4b, 12.0, 550.0);
+        } else if failed && cx + 42 < end_x {
+            w.label(cx, y, end_x - cx, "·  failed", 0xff7b88, 12.0, 550.0);
+        }
+    }
+
+    fn draw_borg_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, app: &ui_sessions::Browser, fade: f64) {
+        // Signature sleek Borg tag (inspired by TUI | borg | model effort)
+        w.card(ui_geometry::Rect { x: left, y: y - 13, w: 3, h: 15 }, 1.5, 2.0, 0.0,
+            0xf28c28, 0.96 * fade, 0xdc6418, 0.96 * fade, 0, 0.0);
+        bw := w.label_width("borg", 12.0, 650.0) ?? 28;
+        w.card(ui_geometry::Rect { x: left + 6, y: y - 15, w: bw + 14, h: 19 }, 5.0, 3.0, 1.0,
+            0xf27d24, 0.14 * fade, 0xdc6418, 0.09 * fade, 0xf29a4b, 0.24 * fade);
+        w.label(left + 13, y - 1, bw + 4, "borg", 0xf5b169, 12.0, 650.0);
+        mut cx := left + 6 + bw + 14 + 10;
+        end_x := left + width;
+        if app.model.len() > 0 && cx + 32 < end_x {
+            mw := (w.label_width(&app.model, 12.0, 450.0) ?? 72).min(end_x - cx);
+            w.label(cx, y - 1, mw + 2, &app.model, 0x8f8489, 12.0, 450.0);
+            cx += mw + 8;
+        }
+        if app.effort.len() > 0 && cx + 24 < end_x {
+            ew := (w.label_width(&app.effort, 12.0, 500.0) ?? 36).min(end_x - cx);
+            w.label(cx, y - 1, ew + 2, &app.effort, 0x7d7277, 12.0, 500.0);
+            cx += ew + 10;
+        }
+        if row.streaming_badge && cx + 64 < end_x {
+            w.pill(ui_geometry::Rect { x: cx, y: y - 8, w: 6, h: 6 }, 0xf29a4b, 0.90 * fade, 0xf29a4b, 0.90 * fade, 0, 0.0);
+            w.label(cx + 10, y - 1, end_x - cx - 10, "responding", 0xa89ca1, 12.0, 480.0);
+        }
+    }
+
+    fn draw_tool_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, fade: f64) {
+        mut cx := left + 10;
+        mut end_x := left + width;
+        // Right-aligned duration (clean TUI column rhythm)
+        if row.tool_meta.len() > 0 {
+            mw := w.label_width(&row.tool_meta, 12.0, 450.0) ?? 28;
+            if end_x - mw > cx + 60 {
+                w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x84797e, 12.0, 450.0);
+                end_x -= mw + 14;
+            }
+        }
+        if row.is_thinking {
+            g := if row.tool_expanded { "−" } else { "•" };
+            w.label(cx, y, 12, g, 0x786e73, 12.5, 500.0);
+            cx += 13;
+            rw := w.label_width("Reasoned", 12.5, 540.0) ?? 56;
+            w.label(cx, y, rw + 2, "Reasoned", 0xa4999e, 12.5, 540.0);
+            cx += rw + 10;
+            if row.tool_summary.len() > 0 && cx + 16 < end_x {
+                sum := clip_ellipsis(w, &row.tool_summary, end_x - cx - 4, 12.5, 400.0);
+                w.label(cx, y, end_x - cx, &sum, 0x7e7479, 12.5, 400.0);
+            }
+            return;
+        }
+        failed := row.tool_status == borg_proto::TOOL_STATUS_FAILED;
+        running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING;
+        cancelled := row.tool_status == borg_proto::TOOL_STATUS_CANCELLED;
+        if running {
+            w.pill(ui_geometry::Rect { x: cx + 1, y: y - 7, w: 5, h: 5 }, 0xf29a4b, 0.96 * fade, 0xf29a4b, 0.96 * fade, 0, 0.0);
+            cx += 13;
+        } else {
+            glyph := if failed { "!" } else if row.tool_expanded { "−" } else { "›" };
+            gcol: u32 = if failed { 0xff7b88 } else if cancelled { 0xf0ad32 } else { 0x7e7479 };
+            w.label(cx, y, 13, glyph, gcol, 12.5, 600.0);
+            cx += 13;
+        }
+        name_col: u32 = if failed { 0xff8f9b } else if running { 0xf5b169 } else { 0xc8bdc1 };
+        if row.tool_name.len() > 0 && cx < end_x {
+            nw := (w.label_width(&row.tool_name, 12.5, 540.0) ?? 54).min(end_x - cx);
+            w.label(cx, y, nw + 2, &row.tool_name, name_col, 12.5, 540.0);
             cx += nw + 10;
         }
-        // Color ONLY status dot + word for Failed / Running / Cancelled; hide "Done"
-        st_lbl := if row.tool_status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
-            else if row.tool_status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
-            else if row.tool_status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" }
-            else { "" };
-        if st_lbl.len() > 0 && cx + 16 < end_x {
-            st_col: u32 = if row.tool_status == borg_proto::TOOL_STATUS_FAILED { 0xff7b88 }
-                else if row.tool_status == borg_proto::TOOL_STATUS_RUNNING { 0x5cc8fa }
-                else { 0xf0ad32 };
-            w.pill(ui_geometry::Rect { x: cx, y: y - 7, w: 5, h: 5 }, st_col, 0.95 * fade, st_col, 0.95 * fade, 0, 0.0);
-            cx += 10;
-            sw := (w.label_width(st_lbl, 12.5, 520.0) ?? 44).min(end_x - cx);
-            w.label(cx, y, sw + 2, st_lbl, st_col, 12.5, 520.0);
+        st_lbl := if failed { "Failed" } else if running { "Running" } else if cancelled { "Cancelled" } else { "" };
+        mut st_reserve: i64 = 0;
+        if st_lbl.len() > 0 { st_reserve = (w.label_width(st_lbl, 12.0, 540.0) ?? 46) + 22; }
+        if row.tool_summary.len() > 0 && cx + 24 < end_x - st_reserve {
+            avail := (end_x - st_reserve - cx - 4).max(20);
+            sum := clip_ellipsis(w, &row.tool_summary, avail, 12.5, 400.0);
+            sw := (w.label_width(&sum, 12.5, 400.0) ?? avail).min(avail);
+            w.label(cx, y, sw + 2, &sum, 0x8d8287, 12.5, 400.0);
             cx += sw + 10;
         }
-        if row.tool_meta.len() > 0 && cx < end_x {
-            w.label(cx, y, end_x - cx, &row.tool_meta, 0xa39a9e, 12.5, 450.0);
+        if st_lbl.len() > 0 && cx + 16 < end_x {
+            st_col: u32 = if failed { 0xff7b88 } else if running { 0xf29a4b } else { 0xf0ad32 };
+            w.pill(ui_geometry::Rect { x: cx, y: y - 7, w: 5, h: 5 }, st_col, 0.95 * fade, st_col, 0.95 * fade, 0, 0.0);
+            cx += 9;
+            w.label(cx, y, end_x - cx, st_lbl, st_col, 12.0, 540.0);
         }
     }
 
@@ -1119,11 +1259,25 @@ impl Reader {
         // Liquid Glass header lip (visible curved refraction + smooth edge dissolve y=54..72!).
         w.clip_rows(12, (bottom - 12 - 4).max(1));
 
-        // Pass 1: Unified G2 squircle cards for User prompts & Code/Output blocks (with linear-gamma corrected borders!)
+        // Pass 1: Unified G2 squircle cards for User prompts, Action groups, & Code/Output blocks (linear-gamma corrected borders!)
         mut bi: u64 = 0;
         while bi < shown_n {
             r0 := &self.rows[bi];
             if r0.spacer { bi += 1; continue; }
+            if r0.group_row || r0.tool_row {
+                mut gj := bi + 1;
+                while gj < shown_n && (self.rows[gj].group_row || self.rows[gj].tool_row) && !self.rows[gj].spacer {
+                    if self.rows[gj].group_row { break; }
+                    gj += 1;
+                }
+                cont_above := bi == 0 && self.above.len() > 0 && (self.above[self.above.len() - 1].group_row || self.above[self.above.len() - 1].tool_row);
+                y0 := if cont_above { -6 } else { self.row_y(bi) - 5 };
+                y1 := self.row_y(gj - 1) + self.rows[gj - 1].h + 5;
+                w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(28) },
+                    10.0, 4.0, 1.0, 0x191418, 0.54, 0x141014, 0.54, 0xffffff, 0.015);
+                bi = gj;
+                continue;
+            }
             blk := r0.block;
             is_user_blk := r0.user;
             is_code_blk := r0.code && (!r0.heading || r0.output || r0.source);
@@ -1163,12 +1317,16 @@ impl Reader {
                 ar := &self.above[ai];
                 ay_top -= ar.h;
                 if ar.spacer || ar.picture || ay_top + ar.h <= 12 { continue; }
-                a_off: i64 = if ar.tool_row { 14 } else { 17 };
+                a_off: i64 = if ar.tool_row || ar.group_row { 15 } else if ar.borg_badge { 19 } else { 17 };
                 ay := ay_top + a_off;
                 fade := 0.42 + 0.58 * smoothstep(54.0, 72.0, ay.f64());
                 w.set_text_alpha(fade);
-                if ar.tool_row {
+                if ar.group_row {
+                    Reader::draw_group_row(w, left, ay, width, ar, fade);
+                } else if ar.tool_row {
                     Reader::draw_tool_row(w, left, ay, width, ar, fade);
+                } else if ar.borg_badge {
+                    Reader::draw_borg_header(w, left, ay, width, ar, app, fade);
                 } else if ar.heading {
                     atint: u32 = if ar.tint != 0 { ar.tint } else if ar.user { 0x4aa3ff } else { 0xf27d24 };
                     w.label(left, ay, width, &ar.text, atint, 12.5, 600.0);
@@ -1199,7 +1357,7 @@ impl Reader {
                 }
                 continue;
             }
-            r_off: i64 = if row.tool_row { 14 } else { 17 };
+            r_off: i64 = if row.tool_row || row.group_row { 15 } else if row.borg_badge { 19 } else { 17 };
             y := row_top + r_off;
             fade := if y < 72 { 0.42 + 0.58 * smoothstep(54.0, 72.0, y.f64()) } else { 1.0 };
             w.set_text_alpha(fade);
@@ -1233,7 +1391,9 @@ impl Reader {
                     }
                 }
             }
-            if row.heading {
+            if row.group_row {
+                Reader::draw_group_row(w, left, y, width, row, fade);
+            } else if row.heading {
                 if self.target != 0 && row.block == self.target {
                     w.card(ui_geometry::Rect { x: left - 12, y: row_top, w: width + 24, h: row.h }, 6.0, 4.0, 1.0,
                         0x2a1e24, 0.96, 0x22181d, 0.96, 0xf27d24, 0.55);
@@ -1241,6 +1401,8 @@ impl Reader {
                 }
                 if row.tool_row {
                     Reader::draw_tool_row(w, left, y, width, row, fade);
+                } else if row.borg_badge {
+                    Reader::draw_borg_header(w, left, y, width, row, app, fade);
                 } else {
                     tint: u32 = if row.tint != 0 { row.tint } else if row.user { 0x4aa3ff }
                         else if row.source { 0xe0d6d4 } else { 0xf27d24 };
