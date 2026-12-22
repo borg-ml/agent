@@ -9,6 +9,18 @@
 # instructions. Applies to sessions started after the setting is loaded.
 # [prompt]
 # append = "When a Borg harness issue arises, inspect ~/agent and fix it."
+# append_file = "~/.borg/personal.md"
+# instructions_files = ["RULES.md"]
+#
+# Direct lifecycle hooks (no extension package required). Supported events:
+# prompt_submit, turn_started, turn_completed, tool_execute_before,
+# tool_execute_after, command_execute_before, command_execute_after,
+# before_compaction, after_compaction, session_started.
+# [hooks.guard_rm]
+# event = "tool_execute_before"
+# matcher = "exec|edit_file"
+# command = "python3 scripts/guard.py"
+# timeout_ms = 5000
 
 # Optional Borg subsystems. Defaults preserve the current full-featured
 # experience. Disabling a parent automatically makes dependent features

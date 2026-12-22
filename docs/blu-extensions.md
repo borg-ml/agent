@@ -140,32 +140,67 @@ possible); a non-zero exit returns an error with stderr. A worker process is
 **not a sandbox**: Python and JavaScript code runs with the permissions of the
 user and must be treated as trusted.
 
-borgd has no embedded Blu engine. A tool backed by a Blu workflow is
-registered, but calling it fails with "Blu workflows run in the Borg agent
-runtime, not borgd".
+Workflow runtimes supported directly by `borgd` include `python`, `ipython`,
+`javascript`, `typescript`, and `shell` (`exec`), plus explicit `command` +
+`args` entrypoints. Workflows receive `BORG_EXTENSION_ID`, `BORG_EXTENSION_DIR`,
+`BORG_EXT_CONFIG_JSON`, `BORG_SESSION_ID`, `BORG_WORKDIR`, and `BORG_TOOL_ARGS`,
+and are also callable directly through the `list_workflows` / `run_workflow`
+tools (and `borg.ext("<id>")` / `borg.workflows()` / `borg.run_workflow()` in
+Code Mode).
 
-## Precedence
+## Full Extension API v1 & Lifecycle Hooks
 
-Project packages take precedence over user packages with the same id. The
-shadowed package is listed as inactive ("shadowed by <dir>"). Dependencies are
-not resolved or used for load order.
+Extensions may declare:
+
+- `[api.tools.<name>]`: model-callable tools exposed as `ext__<id>__<name>`.
+- `[api.transforms.<name>]`: `append_system_prompt` and `append_context` blocks
+  (up to 16 KiB each) injected into session system prompts in dependency order.
+- `[api.hooks.<name>]`: lifecycle hooks (`prompt_submit`, `turn_started`,
+  `turn_completed`, `tool_execute_before`, `tool_execute_after`,
+  `command_execute_before`, `command_execute_after`, `before_compaction`,
+  `after_compaction`, `session_started`) with optional `matcher` (exact,
+  pipe-separated `exec|edit_file`, or prefix wildcard `mcp__*`). Hooks receive
+  JSON in `BORG_HOOK_EVENT` / `BORG_HOOK_PAYLOAD` and may return JSON directives
+  such as `{"action": "deny", "reason": "..."}`, `{"arguments": {...}}`
+  (before-tool argument rewrite), `{"replace_output": "..."}` / `{"append": "..."}`
+  (after-tool output transform), `{"append_prompt": "..."}` / `{"append_context": "..."}`,
+  or `{"notice": "..."}`. Users can also define lightweight hooks directly in
+  `agent.toml` under `[hooks.<name>]`.
+- `[api.commands.<name>]`: custom slash commands runnable in the TUI as
+  `/<name> [args]` or `/ext:<id>:<name> [args]`.
+- `[api.aliases]` and `[api.keybindings]`: package-contributed slash aliases and
+  TUI keybinding overrides (user `agent.toml` takes precedence).
+- `command_roots`: directories of Markdown prompt slash commands (`*.md` with
+  optional YAML frontmatter `description`/`argument_hint` and `$ARGUMENTS` /
+  `$1`..`$9` expansion); standalone `.borg/commands/*.md` and
+  `$XDG_CONFIG_HOME/borg/v2/commands/*.md` / `~/.borg/commands/*.md` are also
+  discovered automatically.
+
+## Precedence, State, and Dependencies
+
+Project packages take precedence over user packages with the same id (shadowed
+packages stay inspectable as inactive). Package enable/disable overrides and
+typed settings live outside the package in `.borg/blu.toml` (project) and
+`$XDG_CONFIG_HOME/borg/blu.toml` (user), interpolated via `${config.<key>}`,
+`${env.<VAR>}`, and `${extension_dir}` with `secret = true` values redacted on
+inspection. `[dependencies]` are semver-validated and loaded in topological
+dependency-first order; missing, incompatible, or cyclic packages are isolated
+as inactive without breaking the rest of the catalog.
+
+Use `borg extensions [list|info|doctor|enable|disable|config|new|install|remove|reload]`,
+`borg config [path|init|validate|show|set|edit]`, `borg customize [inspect|export|import]`,
+or `/reload` and `/extensions [reload|info|enable|disable]` in the TUI.
 
 ## Trust and safety
 
-Blu extension packages never run package install hooks, update hooks, or
-activation scripts. borgd does not start extension MCP servers. The user's
-opt-in
-
-```toml
-[extensions]
-allow_project_mcp = true
-```
-
-applies only to the project's own MCP configuration (the project overlay's
-`[mcp.*]` tables and `<workspace>/.borg/mcp.json`), not to packages.
-
-Workflow commands are argv lists, not shell snippets. Workflow source is
-bounded to 256 KiB and must remain inside its package.
+Trust controls live in the user's `agent.toml` under `[extensions]`
+(`default_access`, `project_access`, `allow_project_mcp`, `native_access`) and
+cannot be escalated by a project `.borg/agent.toml` overlay. Extension-declared
+`[mcp.<name>]` servers are loaded into `borgd` for user packages and for project
+packages only when the user opts into `[extensions].allow_project_mcp = true`.
+Project `.borg/agent.toml` `[hooks.<name>]` run only when `project_access` is
+not `"sandboxed"`. Workflow source is bounded to 256 KiB and must remain inside
+its package.
 
 ## Persistent code-mode runtime
 

@@ -93,6 +93,25 @@ effect = "at_most_once"
 # command = "ipython"
 # args = ["--no-banner"]
 #
+# [workflows.check]
+# runtime = "shell"
+# entrypoint = "workflows/check.sh"
+#
+# [api.transforms.guidance]
+# append_system_prompt = "Follow this package's conventions."
+#
+# [api.hooks.before_exec]
+# event = "tool_execute_before"
+# matcher = "exec|edit_file"
+# workflow = "check"
+#
+# [api.commands.check]
+# workflow = "check"
+# description = "Run package check via /check"
+#
+# [api.aliases]
+# chk = "/check"
+#
 # [workflows.typescript_report]
 # runtime = "typescript"
 # entrypoint = "workflows/report.ts"
