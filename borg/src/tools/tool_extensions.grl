@@ -7,6 +7,7 @@ use strings;
 use fs;
 use json;
 use vecs;
+use process;
 
 // ---------- TOML ----------
 
@@ -718,6 +719,7 @@ const MANIFEST_VERSION: i64 = 1;
 const MAX_REGISTRATIONS: u64 = 256;
 const MAX_NAME_BYTES: u64 = 128;
 const MAX_DESCRIPTION_BYTES: u64 = 4096;
+const MAX_TRANSFORM_BYTES: u64 = 16384;
 const MAX_WORKFLOW_BYTES: u64 = 262144;
 
 // Ordered: a package may not request more access than policy allows.
@@ -744,7 +746,8 @@ pub enum WorkflowRuntime: u8 {
     Python = 1,
     IPython = 2,
     JavaScript = 3,
-    TypeScript = 4
+    TypeScript = 4,
+    Shell = 5
 }
 
 pub struct KeyValue {
@@ -757,7 +760,8 @@ pub struct ConfigField {
     pub kind: string,
     pub description: string?,
     pub required: bool,
-    pub secret: bool
+    pub secret: bool,
+    pub default_value: string?
 }
 
 pub struct McpServer {
@@ -793,9 +797,43 @@ pub struct ApiTool {
     pub scope: ApiScope
 }
 
+pub struct ApiTransform {
+    pub name: string,
+    pub append_system_prompt: string,
+    pub append_context: string,
+    pub scope: ApiScope
+}
+
+pub struct ApiHook {
+    pub name: string,
+    pub event: string,
+    pub workflow: string,
+    pub matcher: string,
+    pub effect: EffectClass,
+    pub scope: ApiScope
+}
+
+pub struct ApiCommand {
+    pub name: string,
+    pub workflow: string,
+    pub description: string,
+    pub effect: EffectClass,
+    pub scope: ApiScope
+}
+
+pub struct ApiKeybinding {
+    pub action: string,
+    pub chords: string[]
+}
+
 pub struct Api {
     pub version: i64,
-    pub tools: ApiTool[]
+    pub tools: ApiTool[],
+    pub transforms: ApiTransform[],
+    pub hooks: ApiHook[],
+    pub commands: ApiCommand[],
+    pub aliases: KeyValue[],
+    pub keybindings: ApiKeybinding[]
 }
 
 pub struct Manifest {
@@ -808,6 +846,7 @@ pub struct Manifest {
     pub borg_version: string?,
     required_capabilities: string[],
     pub skill_roots: string[],
+    pub command_roots: string[],
     pub dependencies: KeyValue[],
     pub config: ConfigField[],
     pub mcp: McpServer[],
@@ -837,6 +876,7 @@ fn schema_patterns() -> string[] {
         "borg_version",
         "required_capabilities",
         "skill_roots",
+        "command_roots",
         "dependencies.*",
         "config.*.type",
         "config.*.description",
@@ -860,7 +900,21 @@ fn schema_patterns() -> string[] {
         "api.tools.*.description",
         "api.tools.*.input_schema.**",
         "api.tools.*.effect",
-        "api.tools.*.scope"
+        "api.tools.*.scope",
+        "api.transforms.*.append_system_prompt",
+        "api.transforms.*.append_context",
+        "api.transforms.*.scope",
+        "api.hooks.*.event",
+        "api.hooks.*.workflow",
+        "api.hooks.*.matcher",
+        "api.hooks.*.effect",
+        "api.hooks.*.scope",
+        "api.commands.*.workflow",
+        "api.commands.*.description",
+        "api.commands.*.effect",
+        "api.commands.*.scope",
+        "api.aliases.*",
+        "api.keybindings.*"
     ]
 }
 
@@ -1321,6 +1375,9 @@ fn parse_runtime(s: &[u8]) -> ManifestError!WorkflowRuntime {
         "typescript" => {
             return WorkflowRuntime::TypeScript;
         },
+        "shell" | "exec" => {
+            return WorkflowRuntime::Shell;
+        },
         _ => {
             return merr(f"unknown workflow runtime `{s.text()}`");
         }
@@ -1342,6 +1399,9 @@ fn runtime_accepts(rt: WorkflowRuntime, entrypoint: &[u8]) -> bool {
         },
         .TypeScript => {
             return entrypoint.ends_with(b".ts");
+        },
+        .Shell => {
+            return entrypoint.len() > 0;
         }
     }
 }
@@ -1422,6 +1482,32 @@ fn check_api_name(kind: &str, name: &[u8]) -> ManifestError!() {
     ()
 }
 
+fn toml_scalar_string(v: &TomlValue) -> string {
+    match v {
+        .Str(s) => s.bytes().text(),
+        .Int(n) => f"{n}",
+        .Float(x) => f"{x}",
+        .Bool(b) => if b { "true".to_string() } else { "false".to_string() },
+        .Array(_) | .Table(_) => json::to_text(&toml_to_json(v))
+    }
+}
+
+pub fn hook_event_known(event: &[u8]) -> bool {
+    match event {
+        "turn_started"
+        | "turn_completed"
+        | "tool_execute_before"
+        | "tool_execute_after"
+        | "command_execute_before"
+        | "command_execute_after"
+        | "before_compaction"
+        | "after_compaction"
+        | "prompt_submit"
+        | "session_started" => true,
+        _ => false
+    }
+}
+
 fn config_default_ok(kind: &[u8], v: &TomlValue) -> bool {
     match v {
         .Str(_) => {
@@ -1460,10 +1546,12 @@ fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
             && (kind != "array") {
             return merr(f"setting `{key}` has unsupported type `{kind}`");
         }
+        mut default_value: string? = None;
         if let Some(d) = doc.get(f"{base}.default".bytes()) {
             if !config_default_ok(&kind, d) {
                 return merr(f"setting `{key}` default must be {kind}");
             }
+            default_value = Some(toml_scalar_string(d));
         }
         config.push(
             ConfigField {
@@ -1472,6 +1560,7 @@ fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
                 description: opt_str(doc, f"{base}.description".bytes())?,
                 required: bool_or(doc, f"{base}.required".bytes(), false)?,
                 secret: bool_or(doc, f"{base}.secret".bytes(), false)?,
+                default_value,
             }
         );
     }
@@ -1602,10 +1691,100 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
             }
         );
     }
-    if tools.len() > MAX_REGISTRATIONS {
+    mut transforms := ApiTransform[];
+    for name in names(doc, b"api.transforms") {
+        check_api_name("transform", &name)?;
+        base := f"api.transforms.{name}";
+        append_system_prompt := str_or(doc, f"{base}.append_system_prompt".bytes(), "")?;
+        append_context := str_or(doc, f"{base}.append_context".bytes(), "")?;
+        if (append_system_prompt.len() == 0) && (append_context.len() == 0) {
+            return merr(f"transform `{name}` must set append_system_prompt or append_context");
+        }
+        if (append_system_prompt.len() > MAX_TRANSFORM_BYTES) || (append_context.len() > MAX_TRANSFORM_BYTES) {
+            return merr(f"transform `{name}` exceeds 16 KiB limit");
+        }
+        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
+        transforms.push(ApiTransform { name, append_system_prompt, append_context, scope });
+    }
+    mut hooks := ApiHook[];
+    for name in names(doc, b"api.hooks") {
+        check_api_name("hook", &name)?;
+        base := f"api.hooks.{name}";
+        event := req_str(doc, f"{base}.event".bytes())?;
+        if !hook_event_known(event.bytes()) {
+            return merr(f"hook `{name}` has unknown lifecycle event `{event}`");
+        }
+        workflow := req_str(doc, f"{base}.workflow".bytes())?;
+        if !workflow_declared(workflows, &workflow) {
+            return merr(f"hook `{name}` references unknown workflow `{workflow}`");
+        }
+        matcher := str_or(doc, f"{base}.matcher".bytes(), "*")?;
+        effect := parse_effect(str_or(doc, f"{base}.effect".bytes(), "idempotent")?.bytes())?;
+        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
+        hooks.push(ApiHook { name, event, workflow, matcher, effect, scope });
+    }
+    mut commands := ApiCommand[];
+    for name in names(doc, b"api.commands") {
+        check_api_name("command", &name)?;
+        base := f"api.commands.{name}";
+        workflow := req_str(doc, f"{base}.workflow".bytes())?;
+        if !workflow_declared(workflows, &workflow) {
+            return merr(f"command `{name}` references unknown workflow `{workflow}`");
+        }
+        description := api_description(doc, f"{base}.description".bytes())?;
+        effect := parse_effect(str_or(doc, f"{base}.effect".bytes(), "idempotent")?.bytes())?;
+        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
+        commands.push(ApiCommand { name, workflow, description, effect, scope });
+    }
+    aliases := string_map(doc, b"api.aliases")?;
+    for a in &aliases {
+        if !valid_id(&a.key) {
+            return merr(f"invalid command alias `{a.key}`");
+        }
+        if !a.value.bytes().starts_with(b"/") {
+            return merr(f"command alias `{a.key}` must target a slash command starting with `/`");
+        }
+    }
+    mut keybindings := ApiKeybinding[];
+    for action in names(doc, b"api.keybindings") {
+        if !valid_id(&action) {
+            return merr(f"invalid keybinding action `{action}`");
+        }
+        kpath := f"api.keybindings.{action}";
+        mut chords := string[];
+        if let Some(v) = doc.get(kpath.bytes()) {
+            match v {
+                .Str(s) => {
+                    t := s.bytes().trim();
+                    if t.len() == 0 {
+                        return merr(f"keybinding `{action}` chord cannot be empty");
+                    }
+                    chords.push(t.text());
+                },
+                .Array(items) => {
+                    for it in items {
+                        match it {
+                            .Str(s) => {
+                                t := s.bytes().trim();
+                                if t.len() == 0 {
+                                    return merr(f"keybinding `{action}` chord cannot be empty");
+                                }
+                                chords.push(t.text());
+                            },
+                            _ => { return merr(f"`{kpath}` must contain strings"); }
+                        }
+                    }
+                },
+                _ => { return merr(f"`{kpath}` must be a string or array of strings"); }
+            }
+        }
+        keybindings.push(ApiKeybinding { action, chords });
+    }
+    total := tools.len() + transforms.len() + hooks.len() + commands.len() + aliases.len() + keybindings.len();
+    if total > MAX_REGISTRATIONS {
         return merr("extension API exceeds 256 registrations".to_string());
     }
-    Api { version, tools }
+    Api { version, tools, transforms, hooks, commands, aliases, keybindings }
 }
 
 fn toml_doc(text: &[u8]) -> ManifestError!TomlDoc {
@@ -1668,6 +1847,12 @@ pub fn parse_manifest(text: &[u8]) -> ManifestError!Manifest {
             return merr(f"invalid skill root `{s}`");
         }
     }
+    command_roots := str_list(&doc, b"command_roots")?;
+    for s in &command_roots {
+        if !safe_relative(s) {
+            return merr(f"invalid command root `{s}`");
+        }
+    }
     dependencies := string_map(&doc, b"dependencies")?;
     for d in &dependencies {
         if !valid_id(&d.key) || !valid_version_req(&d.value) {
@@ -1704,6 +1889,7 @@ pub fn parse_manifest(text: &[u8]) -> ManifestError!Manifest {
         borg_version,
         required_capabilities: caps,
         skill_roots,
+        command_roots,
         dependencies,
         config,
         mcp,
@@ -1725,6 +1911,12 @@ pub fn check_package_files(m: &Manifest, package_dir: &[u8]) -> ManifestError!()
         p := fs::join(package_dir, root.bytes());
         if !fs::exists(p.bytes()) {
             return merr(f"skill root `{root}` does not exist");
+        }
+    }
+    for root in &m.command_roots {
+        p := fs::join(package_dir, root.bytes());
+        if !fs::exists(p.bytes()) {
+            return merr(f"command root `{root}` does not exist");
         }
     }
     for w in &m.workflows {
@@ -2003,4 +2195,536 @@ pub fn discover_skills(roots: &string[]) -> Skill[] {
         }
     }
     catalog
+}
+
+
+// ---------- access policy helpers ----------
+
+pub fn parse_access_str(s: &[u8]) -> RuntimeAccess {
+    match s {
+        "sandboxed" => RuntimeAccess::Sandboxed,
+        "native" => RuntimeAccess::Native,
+        _ => RuntimeAccess::Trusted
+    }
+}
+
+pub fn parse_native_access_str(s: &[u8]) -> NativeAccess {
+    match s {
+        "allow" => NativeAccess::Allow,
+        "prompt" => NativeAccess::Prompt,
+        _ => NativeAccess::Deny
+    }
+}
+
+// ---------- Blu state, typed config resolution & template rendering ----------
+
+pub struct ExtStateEntry {
+    pub id: string,
+    pub has_enabled: bool,
+    pub enabled: bool,
+    pub config: KeyValue[]
+}
+
+pub struct BluState {
+    pub entries: ExtStateEntry[]
+}
+
+pub fn empty_blu_state() -> BluState {
+    BluState { entries: ExtStateEntry[] }
+}
+
+pub fn find_state<a>(state: &a BluState, id: &[u8]) -> (&a ExtStateEntry)? {
+    for e in &state.entries {
+        if e.id.bytes() == id {
+            return Some(e);
+        }
+    }
+    None
+}
+
+// Parses `.borg/blu.toml` or `$XDG_CONFIG_HOME/borg/blu.toml` (`[extensions.<id>]` enabled +
+// `[extensions.<id>.config]` key-values). Unknown sections (such as `[sources.*]`) are preserved.
+pub fn parse_blu_state(text: &[u8]) -> ManifestError!BluState {
+    doc := toml_doc(text)?;
+    mut out := ExtStateEntry[];
+    for id in names(&doc, b"extensions") {
+        mut has_enabled := false;
+        mut enabled := true;
+        epath := f"extensions.{id}.enabled";
+        if let Some(v) = doc.get(epath.bytes()) {
+            match v {
+                .Bool(b) => {
+                    has_enabled = true;
+                    enabled = b;
+                },
+                _ => {
+                    return merr(f"`{epath}` must be a boolean");
+                }
+            }
+        }
+        mut cfg := KeyValue[];
+        cprefix := f"extensions.{id}.config";
+        for k in names(&doc, cprefix.bytes()) {
+            full := f"{cprefix}.{k}";
+            if let Some(v) = doc.get(full.bytes()) {
+                cfg.push(KeyValue { key: k, value: toml_scalar_string(v) });
+            }
+        }
+        out.push(ExtStateEntry { id, has_enabled, enabled, config: cfg });
+    }
+    BluState { entries: out }
+}
+
+pub struct ResolvedConfig {
+    pub values: KeyValue[],
+    pub redacted: KeyValue[],
+    pub json_text: string
+}
+
+fn config_value_type_ok(kind: &[u8], raw: &[u8]) -> bool {
+    if kind == "string" {
+        return true;
+    }
+    if kind == "boolean" {
+        return (raw == "true") || (raw == "false");
+    }
+    if kind == "integer" {
+        if raw.len() == 0 {
+            return false;
+        }
+        mut i: u64 = 0;
+        if (raw[0] == b'-') || (raw[0] == b'+') {
+            i = 1;
+        }
+        if i >= raw.len() {
+            return false;
+        }
+        while i < raw.len() {
+            if (raw[i] < b'0') || (raw[i] > b'9') {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if kind == "float" {
+        return raw.len() > 0;
+    }
+    true
+}
+
+pub fn resolve_extension_config(m: &Manifest, state: (&ExtStateEntry)?) -> ManifestError!ResolvedConfig {
+    mut values := KeyValue[];
+    mut redacted := KeyValue[];
+    mut members := json::Member[];
+    for f in &m.config {
+        mut found: string? = None;
+        if let Some(st) = state {
+            for kv in &st.config {
+                if kv.key == f.key {
+                    found = Some(kv.value.bytes().text());
+                    break;
+                }
+            }
+        }
+        if found == None {
+            if let Some(def) = &f.default_value {
+                found = Some(def.bytes().text());
+            }
+        }
+        match found {
+            Some(val) => {
+                if !config_value_type_ok(f.kind.bytes(), val.bytes()) {
+                    return merr(f"setting `{f.key}` expects type `{f.kind}`");
+                }
+                values.push(KeyValue { key: f.key.bytes().text(), value: val.bytes().text() });
+                shown := if f.secret { "***".to_string() } else { val.bytes().text() };
+                redacted.push(KeyValue { key: f.key.bytes().text(), value: shown });
+                members.push(json::Member { key: f.key.bytes().text(), value: json::Value::Str(val) });
+            },
+            None => {
+                if f.required {
+                    return merr(f"missing required setting `{f.key}` (configure with `borg extensions config {m.id} {f.key}=<value>`)");
+                }
+            }
+        }
+    }
+    ResolvedConfig { values, redacted, json_text: json::to_text(&json::Value::Object(members)) }
+}
+
+pub fn render_template(input: &[u8], ext_dir: &[u8], config: &KeyValue[]) -> ManifestError!string {
+    mut out := u8[];
+    mut pos: u64 = 0;
+    while let Some(rel) = input[pos..].find(b"${") {
+        out.append(&input[pos..pos + rel]);
+        start := pos + rel + 2;
+        let Some(len) = input[start..].find(b"}") else {
+            return merr("unterminated Blu template variable".to_string());
+        };
+        var := &input[start..start + len];
+        if var == "extension_dir" {
+            out.append(ext_dir);
+        } else if var.starts_with(b"config.") {
+            key := &var[7..];
+            mut hit: string? = None;
+            for kv in config {
+                if kv.key.bytes() == key {
+                    hit = Some(kv.value.bytes().text());
+                    break;
+                }
+            }
+            let Some(v) = hit else {
+                return merr(f"template references unset setting `{key.text()}`");
+            };
+            out.append(v.bytes());
+        } else if var.starts_with(b"env.") {
+            ekey := var[4..].text();
+            let Some(ev) = process::var(&ekey) else {
+                return merr(f"template references unset environment variable `{ekey}`");
+            };
+            out.append(&ev);
+        } else {
+            return merr(f"unknown Blu template variable `{var.text()}`");
+        }
+        pos = start + len + 1;
+    }
+    out.append(&input[pos..]);
+    out.text()
+}
+
+// ---------- dependency resolution & topological ordering ----------
+
+pub struct DepNode {
+    pub id: string,
+    pub version: string,
+    pub active: bool,
+    pub reason: string,
+    pub dependencies: KeyValue[]
+}
+
+fn find_active_dep(nodes: &DepNode[], id: &[u8]) -> u64? {
+    for i, n in nodes {
+        if n.active && (n.id.bytes() == id) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// Validates dependencies, deactivates packages with missing/incompatible/cyclic deps, and returns
+// dependency-first activation order of active extension ids.
+pub fn resolve_dependencies(nodes: &mut DepNode[]) -> string[] {
+    // Fixed-point deactivation for missing or incompatible dependencies.
+    mut changed := true;
+    while changed {
+        changed = false;
+        for i in nodes.len() {
+            if !nodes[i].active {
+                continue;
+            }
+            mut bad_reason := "".to_string();
+            dlen := nodes[i].dependencies.len();
+            for dk in dlen {
+                dkey := nodes[i].dependencies[dk].key.bytes().text();
+                dval := nodes[i].dependencies[dk].value.bytes().text();
+                match find_active_dep(nodes, dkey.bytes()) {
+                    Some(di) => {
+                        ok := version_req_matches(dval.bytes(), nodes[di].version.bytes()) ?? false;
+                        if !ok {
+                            bad_reason = f"dependency `{dkey}` requires {dval}; found {nodes[di].version}";
+                            break;
+                        }
+                    },
+                    None => {
+                        bad_reason = f"missing active dependency `{dkey}` ({dval})";
+                        break;
+                    }
+                }
+            }
+            if bad_reason.len() > 0 {
+                nodes[i].active = false;
+                nodes[i].reason = bad_reason;
+                changed = true;
+            }
+        }
+    }
+    // Topological ordering (dependencies first); any active node never emitted is in a cycle.
+    mut emitted := bool[];
+    for _ in nodes.len() {
+        emitted.push(false);
+    }
+    mut order := string[];
+    mut progress := true;
+    while progress {
+        progress = false;
+        for i in nodes.len() {
+            if !nodes[i].active || emitted[i] {
+                continue;
+            }
+            mut ready := true;
+            dlen := nodes[i].dependencies.len();
+            for dk in dlen {
+                dkey := nodes[i].dependencies[dk].key.bytes().text();
+                match find_active_dep(nodes, dkey.bytes()) {
+                    Some(di) => {
+                        if !emitted[di] {
+                            ready = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        ready = false;
+                        break;
+                    }
+                }
+            }
+            if ready {
+                emitted[i] = true;
+                order.push(nodes[i].id.bytes().text());
+                progress = true;
+            }
+        }
+    }
+    for i in nodes.len() {
+        if nodes[i].active && !emitted[i] {
+            nodes[i].active = false;
+            nodes[i].reason = "dependency cycle detected".to_string();
+        }
+    }
+    order
+}
+
+// ---------- custom markdown prompt commands ----------
+
+const MAX_PROMPT_COMMAND_BYTES: u64 = 131072;
+const MAX_PROMPT_COMMANDS: u64 = 128;
+
+pub struct PromptCommand {
+    pub name: string,
+    pub description: string,
+    pub argument_hint: string,
+    pub path: string,
+    pub body: string,
+    pub scope: string
+}
+
+pub fn parse_prompt_command(text: &[u8], file_stem: &[u8], path: &[u8], scope: &[u8]) -> ManifestError!PromptCommand {
+    if text.len() > MAX_PROMPT_COMMAND_BYTES {
+        return merr("command markdown exceeds 128 KiB".to_string());
+    }
+    if !text.is_utf8() {
+        return merr("command markdown is not valid UTF-8".to_string());
+    }
+    if !valid_id(file_stem) {
+        return merr(f"invalid command name `{file_stem.text()}`");
+    }
+    mut desc := "Custom prompt command".to_string();
+    mut hint := "".to_string();
+    mut body := text.text();
+    lines := text.lines();
+    if (lines.len() > 0) && (lines[0].trim_end() == "---") {
+        mut close: u64 = 0;
+        for i, l in &lines {
+            if (i > 0) && (close == 0) && (l.trim_end() == "---") {
+                close = i;
+            }
+        }
+        if close != 0 {
+            mut idx: u64 = 1;
+            while idx < close {
+                l := &lines[idx];
+                idx += 1;
+                let Some(colon) = l.find(b":") else {
+                    continue;
+                };
+                key := l[..colon].trim();
+                val := unquote(&l[colon + 1..]);
+                if (key == "description") && (val.len() > 0) {
+                    desc = val;
+                } else if (key == "argument_hint") || (key == "argument-hint") {
+                    hint = val;
+                }
+            }
+            mut rest := u8[];
+            for l in &lines[close + 1..] {
+                rest.append(l);
+                rest.push('
+');
+            }
+            body = rest.trim().text();
+        }
+    }
+    PromptCommand { name: file_stem.text(), description: desc, argument_hint: hint, path: path.text(), body, scope: scope.text() }
+}
+
+pub fn command_roots(config_dir: &[u8], home: &[u8], project_chain: &string[]) -> string[] {
+    mut roots := string[];
+    if config_dir.len() > 0 {
+        roots.push(fs::join(config_dir, b"commands").show());
+    }
+    if home.len() > 0 {
+        roots.push(fs::join(home, b".borg/commands").show());
+    }
+    for dir in project_chain {
+        roots.push(fs::join(dir.bytes(), b".borg/commands").show());
+    }
+    roots
+}
+
+pub fn discover_prompt_commands(roots: &string[], project_start_idx: u64) -> PromptCommand[] {
+    mut catalog := PromptCommand[];
+    for ri, root in roots {
+        mut entries := fs::list_dir(root.bytes()) ?? u8[][];
+        entries.sort();
+        scope := if ri >= project_start_idx { b"project" } else { b"user" };
+        for entry in &entries {
+            if !entry.ends_with(b".md") || (entry.len() <= 3) {
+                continue;
+            }
+            stem := &entry[0..entry.len() - 3];
+            p := fs::join(root.bytes(), entry);
+            let Some(data) = read_file(p.bytes()) else {
+                continue;
+            };
+            match parse_prompt_command(&data, stem, p.bytes(), scope) {
+                cmd: PromptCommand => {
+                    mut hit: u64? = None;
+                    for i in catalog.len() {
+                        if catalog[i].name == cmd.name {
+                            hit = Some(i);
+                            break;
+                        }
+                    }
+                    match hit {
+                        Some(idx) => { catalog[idx] = cmd; },
+                        None => {
+                            if catalog.len() < MAX_PROMPT_COMMANDS {
+                                catalog.push(cmd);
+                            }
+                        }
+                    }
+                },
+                e: ManifestError => { _ := e; }
+            }
+        }
+    }
+    catalog
+}
+
+fn split_arg_words(raw: &[u8]) -> string[] {
+    mut words := string[];
+    mut i: u64 = 0;
+    while i < raw.len() {
+        while (i < raw.len()) && ((raw[i] == b' ') || (raw[i] == b'	')) {
+            i += 1;
+        }
+        if i >= raw.len() {
+            break;
+        }
+        start := i;
+        if (raw[i] == b'"') || (raw[i] == b''') {
+            q := raw[i];
+            i += 1;
+            ws := i;
+            while (i < raw.len()) && (raw[i] != q) {
+                i += 1;
+            }
+            words.push(raw[ws..i].text());
+            if i < raw.len() {
+                i += 1;
+            }
+        } else {
+            while (i < raw.len()) && (raw[i] != b' ') && (raw[i] != b'	') {
+                i += 1;
+            }
+            words.push(raw[start..i].text());
+        }
+    }
+    words
+}
+
+// Expands `$ARGUMENTS` and `$1`..`$9` placeholders in a markdown prompt command body.
+// If arguments are supplied and the template contains no placeholders, appends them below.
+pub fn expand_prompt_command(body: &[u8], raw_args: &[u8]) -> string {
+    args := raw_args.trim();
+    words := split_arg_words(args);
+    mut out := u8[];
+    mut used := false;
+    mut i: u64 = 0;
+    while i < body.len() {
+        if (i + 10 <= body.len()) && (body[i..i + 10] == b"$ARGUMENTS") {
+            out.append(args);
+            used = true;
+            i += 10;
+            continue;
+        }
+        if (body[i] == b'$') && (i + 1 < body.len()) && (body[i + 1] >= b'1') && (body[i + 1] <= b'9') {
+            idx := (body[i + 1] - b'1').u64();
+            if idx < words.len() {
+                out.append(words[idx].bytes());
+            }
+            used = true;
+            i += 2;
+            continue;
+        }
+        out.push(body[i]);
+        i += 1;
+    }
+    if !used && (args.len() > 0) {
+        if (out.len() > 0) && (out[out.len() - 1] != b'
+') {
+            out.push(b'
+');
+        }
+        out.push(b'
+');
+        out.append(args);
+    }
+    out.text()
+}
+
+// ---------- package scaffolding ----------
+
+pub fn scaffold_package(pkg_dir: &[u8], id: &[u8], version: &[u8], runtime: &[u8]) -> ManifestError!string {
+    if !valid_id(id) {
+        return merr(f"invalid extension id `{id.text()}`");
+    }
+    if parse_semver(version) == None {
+        return merr(f"version `{version.text()}` is not semver");
+    }
+    rt := if runtime.len() == 0 { b"python" } else { runtime };
+    (ext, script) := match rt {
+        "python" => (
+            "py",
+            "#!/usr/bin/env python3\nimport json, os\nargs = json.loads(os.environ.get('BORG_TOOL_ARGS') or '{}')\nprint(json.dumps({'ok': True, 'extension': os.environ.get('BORG_EXTENSION_ID'), 'args': args}))\n"
+        ),
+        "shell" | "exec" => (
+            "sh",
+            "#!/usr/bin/env sh\nset -eu\nprintf '{\"ok\":true,\"extension\":\"%s\",\"cwd\":\"%s\"}\\n' \"${BORG_EXTENSION_ID:-}\" \"$(pwd)\"\n"
+        ),
+        "typescript" => (
+            "ts",
+            "const args = JSON.parse(process.env.BORG_TOOL_ARGS || '{}');\nconsole.log(JSON.stringify({ ok: true, extension: process.env.BORG_EXTENSION_ID, args }));\n"
+        ),
+        _ => {
+            return merr(f"unsupported scaffold runtime `{rt.text()}` (use python, shell, or typescript)");
+        }
+    };
+    wf_dir := fs::join(pkg_dir, b"workflows");
+    sk_dir := fs::join(pkg_dir, f"skills/{id.text()}".bytes());
+    fs::create_dir_all(wf_dir.bytes()) ?? return merr(f"failed to create {wf_dir.show()}");
+    fs::create_dir_all(sk_dir.bytes()) ?? return merr(f"failed to create {sk_dir.show()}");
+    entry_rel := f"workflows/main.{ext}";
+    id_s := id.text();
+    ver_s := version.text();
+    rt_s := rt.text();
+    manifest := f"manifest_version = 1\nid = \"{id_s}\"\nname = \"{id_s}\"\nversion = \"{ver_s}\"\ndescription = \"Custom Borg extension {id_s}\"\nenabled = true\nruntime_access = \"trusted\"\nskill_roots = [\"skills\"]\n\n[workflows.main]\nruntime = \"{rt_s}\"\nentrypoint = \"{entry_rel}\"\ndescription = \"Main workflow for {id_s}\"\n\n[api]\nversion = 1\n\n[api.tools.run]\nworkflow = \"main\"\ndescription = \"Run the {id_s} workflow\"\neffect = \"idempotent\"\n\n[api.commands.{id_s}]\nworkflow = \"main\"\ndescription = \"Run {id_s} from the slash prompt\"\neffect = \"idempotent\"\n";
+    mpath := fs::join(pkg_dir, b"blu.toml");
+    fs::write(mpath.bytes(), manifest.bytes()) ?? return merr(f"failed to write {mpath.show()}");
+    epath := fs::join(pkg_dir, entry_rel.bytes());
+    fs::write(epath.bytes(), script.bytes()) ?? return merr(f"failed to write {epath.show()}");
+    skill := f"---\nname: {id_s}\ndescription: Guidance for the {id_s} extension\n---\nUse `ext__{id_s}__run` or `/{id_s}` when working with {id_s}.\n";
+    spath := fs::join(sk_dir.bytes(), b"SKILL.md");
+    fs::write(spath.bytes(), skill.bytes()) ?? return merr(f"failed to write {spath.show()}");
+    mpath.show()
 }

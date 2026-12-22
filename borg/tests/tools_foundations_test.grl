@@ -1503,6 +1503,62 @@ fn wire_tests(t: &mut Tally) {
     );
 }
 
+fn extension_platform_tests(t: &mut Tally) {
+    m := tool_extensions::parse_manifest("manifest_version = 1\nid = \"hacklab\"\nversion = \"1.2.0\"\nruntime_access = \"trusted\"\ncommand_roots = [\"commands\"]\n\n[config.mode]\ntype = \"string\"\ndefault = \"strict\"\n\n[config.token]\ntype = \"string\"\nrequired = true\nsecret = true\n\n[workflows.guard]\nruntime = \"shell\"\nentrypoint = \"scripts/guard.sh\"\n\n[api]\nversion = 1\n\n[api.transforms.style]\nappend_system_prompt = \"Prefer concise diffs.\"\nappend_context = \"Workspace: hacklab\"\n\n[api.hooks.before_exec]\nevent = \"tool_execute_before\"\nworkflow = \"guard\"\nmatcher = \"exec|edit_file\"\neffect = \"pure\"\n\n[api.commands.audit]\nworkflow = \"guard\"\ndescription = \"Run audit check\"\n\n[api.aliases]\naud = \"/audit\"\n\n[api.keybindings]\ninterrupt = [\"ctrl+g\", \"esc\"]\n".bytes()).expect("full api manifest parses");
+    check(t, m.workflows.len() == 1 && m.workflows[0].runtime == tool_extensions::WorkflowRuntime::Shell, "ext2: shell runtime parses");
+    check(t, m.api.transforms.len() == 1 && m.api.transforms[0].append_system_prompt == "Prefer concise diffs.", "ext2: api.transforms parses");
+    check(t, m.api.hooks.len() == 1 && m.api.hooks[0].event == "tool_execute_before" && m.api.hooks[0].matcher == "exec|edit_file", "ext2: api.hooks parses");
+    check(t, m.api.commands.len() == 1 && m.api.commands[0].name == "audit", "ext2: api.commands parses");
+    check(t, m.api.aliases.len() == 1 && m.api.aliases[0].key == "aud" && m.api.aliases[0].value == "/audit", "ext2: api.aliases parses");
+    check(t, m.api.keybindings.len() == 1 && m.api.keybindings[0].action == "interrupt" && m.api.keybindings[0].chords.len() == 2, "ext2: api.keybindings parses");
+    mut bad_hook_err := false;
+    match manifest_ok("manifest_version = 1\nid = \"x\"\nversion = \"1.0.0\"\n[workflows.w]\nruntime = \"shell\"\nentrypoint = \"w.sh\"\n[api]\nversion = 1\n[api.hooks.h]\nevent = \"nope\"\nworkflow = \"w\"\n".bytes()) {
+        _: tool_extensions::Manifest => {},
+        _: tool_extensions::ManifestError => { bad_hook_err = true; }
+    }
+    check(t, bad_hook_err, "ext2: unknown hook event rejected");
+
+    // Blu state, config resolution, secret redaction, and template rendering.
+    st := tool_extensions::parse_blu_state("state_version = 1\n\n[extensions.hacklab]\nenabled = true\n\n[extensions.hacklab.config]\ntoken = \"super-secret\"\n".bytes()).expect("blu state parses");
+    entry := tool_extensions::find_state(&st, b"hacklab");
+    cfg := tool_extensions::resolve_extension_config(&m, entry).expect("config resolves");
+    check(t, cfg.values.len() == 2 && cfg.redacted.len() == 2, "ext2: config merges defaults and state");
+    mut redacted_ok := false;
+    for kv in &cfg.redacted {
+        if (kv.key == "token") && (kv.value == "***") { redacted_ok = true; }
+    }
+    check(t, redacted_ok, "ext2: secret config values redacted");
+    rendered := tool_extensions::render_template(b"${extension_dir}/bin --mode=${config.mode} --tok=${config.token}", b"/ext/hacklab", &cfg.values).expect("template renders");
+    check(t, rendered == "/ext/hacklab/bin --mode=strict --tok=super-secret", "ext2: render_template interpolates extension_dir and config");
+
+    // Missing required config fails cleanly.
+    mut missing_failed := false;
+    match tool_extensions::resolve_extension_config(&m, None) {
+        _: tool_extensions::ResolvedConfig => {},
+        _: tool_extensions::ManifestError => { missing_failed = true; }
+    }
+    check(t, missing_failed, "ext2: missing required config rejected");
+
+    // Dependency resolution: topological order + cycle detection.
+    mut nodes := tool_extensions::DepNode[
+        tool_extensions::DepNode { id: "app".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: tool_extensions::KeyValue[tool_extensions::KeyValue { key: "core".to_string(), value: "^1.0".to_string() }] },
+        tool_extensions::DepNode { id: "core".to_string(), version: "1.2.0".to_string(), active: true, reason: "".to_string(), dependencies: tool_extensions::KeyValue[] },
+        tool_extensions::DepNode { id: "cyc_a".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: tool_extensions::KeyValue[tool_extensions::KeyValue { key: "cyc_b".to_string(), value: "^1.0".to_string() }] },
+        tool_extensions::DepNode { id: "cyc_b".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: tool_extensions::KeyValue[tool_extensions::KeyValue { key: "cyc_a".to_string(), value: "^1.0".to_string() }] }
+    ];
+    order := tool_extensions::resolve_dependencies(&mut nodes);
+    check(t, (order.len() == 2) && (order[0] == "core") && (order[1] == "app"), "ext2: dependency-first topological order");
+    check(t, !nodes[2].active && !nodes[3].active, "ext2: dependency cycle deactivated");
+
+    // Custom markdown prompt commands.
+    pc := tool_extensions::parse_prompt_command(b"---\ndescription: Review diff\nargument_hint: <branch>\n---\nReview $1 carefully: $ARGUMENTS\n", b"review", b"/x/review.md", b"project").expect("prompt command parses");
+    check(t, pc.name == "review" && pc.description == "Review diff" && pc.argument_hint == "<branch>", "ext2: prompt command frontmatter parses");
+    expanded := tool_extensions::expand_prompt_command(pc.body.bytes(), b"main extra notes");
+    check(t, expanded == "Review main carefully: main extra notes", "ext2: prompt command expands $1 and $ARGUMENTS");
+    appended := tool_extensions::expand_prompt_command(b"Check git status", b"--short");
+    check(t, appended == "Check git status\n\n--short", "ext2: prompt command appends args when no placeholder");
+}
+
 fn main() {
     mut t := Tally { pass: 0, fail: 0 };
     confirm_tests(&mut t);
@@ -1516,6 +1572,7 @@ fn main() {
     toml_tests(&mut t);
     skill_tests(&mut t);
     wire_tests(&mut t);
+    extension_platform_tests(&mut t);
     println("tools_foundations_test: {} passed, {} failed", t.pass, t.fail);
     if t.fail != 0 {
         process::exit(1);
