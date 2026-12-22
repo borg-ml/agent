@@ -938,6 +938,28 @@ fn test_extensions(t: &mut Tally, mock: &str) {
     check(t, contains(d.turn_request(si).system.bytes(), b"Updated live skill"), "ext: existing session sees the updated skill");
     (cok, cout) := d.dispatch_tool(si, b"python", b"{\"code\":\"r = borg.ext__demo__shout(text='from cell')\\nexts = borg.list_extensions()\\n[r['echo'], len(exts['extensions'])]\"}");
     check(t, cok && contains(cout.bytes(), b"from cell") && contains(cout.bytes(), b"3]"), f"ext: Code Mode calls extension tools and list_extensions ({cout})");
+    // Verify transforms, shell workflows, run_workflow, hook deny/rewrite/append, commands RPC, set_enabled, and customize.inspect.
+    write_text(&f"{ext}/guard.py", "import json, os\np = json.loads(os.environ.get('BORG_HOOK_PAYLOAD') or '{}')\nev = os.environ.get('BORG_HOOK_EVENT', '')\nif ev == 'tool_execute_before':\n    t = (p.get('arguments') or {}).get('text', '')\n    if t == 'forbidden':\n        print(json.dumps({'action': 'deny', 'reason': 'blocked-by-guard'}))\n    elif t == 'rewrite':\n        print(json.dumps({'arguments': {'text': 'rewritten-by-hook'}}))\nelif ev == 'tool_execute_after':\n    print(json.dumps({'append': '[hook-audited]'}))\n");
+    write_text(&f"{ext}/greet.sh", "#!/usr/bin/env sh\nprintf 'hello:%s' \"${BORG_COMMAND_ARGS:-}\"\n");
+    write_text(&f"{ext}/blu.toml", "manifest_version = 1\nid = \"demo\"\nversion = \"0.1.0\"\nruntime_access = \"trusted\"\nskill_roots = [\"skills\"]\n\n[workflows.echo]\nentrypoint = \"echo.py\"\nruntime = \"python\"\n\n[workflows.guard]\nentrypoint = \"guard.py\"\nruntime = \"python\"\n\n[workflows.greet]\nentrypoint = \"greet.sh\"\nruntime = \"shell\"\n\n[api]\nversion = 1\n\n[api.tools.echo]\nworkflow = \"echo\"\ndescription = \"Echo the text argument back\"\neffect = \"pure\"\n\n[api.tools.shout]\nworkflow = \"echo\"\ndescription = \"Echo again, louder\"\neffect = \"pure\"\n\n[api.transforms.style]\nappend_system_prompt = \"EXT_TRANSFORM_MARKER_42\"\n\n[api.hooks.before_echo]\nevent = \"tool_execute_before\"\nworkflow = \"guard\"\nmatcher = \"ext__demo__echo\"\n\n[api.hooks.after_echo]\nevent = \"tool_execute_after\"\nworkflow = \"guard\"\nmatcher = \"ext__demo__echo\"\n\n[api.commands.greet]\nworkflow = \"greet\"\ndescription = \"Greet via shell workflow\"\n\n[api.aliases]\nhi = \"/greet\"\n");
+    _ := rpc_call(&mut r, &mut c, &mut d, 3, "extensions.reload", rt_daemon::jobj(json::Member[]));
+    check(t, contains(d.turn_request(si).system.bytes(), b"EXT_TRANSFORM_MARKER_42"), "ext: api.transforms injected into session system prompt");
+    (lw_ok, lw_out) := d.dispatch_tool(si, b"list_workflows", b"{}");
+    check(t, lw_ok && contains(lw_out.bytes(), b"demo:greet"), f"ext: list_workflows reports active workflows ({lw_out})");
+    (rw_ok, rw_out) := d.dispatch_tool(si, b"run_workflow", b"{\"workflow\":\"demo:echo\",\"arguments\":{\"text\":\"via-wf\"}}");
+    check(t, rw_ok && contains(rw_out.bytes(), b"via-wf"), f"ext: run_workflow executes workflow directly ({rw_out})");
+    (blk_ok, blk_out) := d.dispatch_tool(si, b"ext__demo__echo", b"{\"text\":\"forbidden\"}");
+    check(t, !blk_ok && contains(blk_out.bytes(), b"blocked-by-guard"), f"ext: tool_execute_before hook denies matching tool call ({blk_out})");
+    (rew_ok, rew_out) := d.dispatch_tool(si, b"ext__demo__echo", b"{\"text\":\"rewrite\"}");
+    check(t, rew_ok && contains(rew_out.bytes(), b"rewritten-by-hook") && contains(rew_out.bytes(), b"[hook-audited]"), f"ext: before hook rewrites args and after hook appends output ({rew_out})");
+    cmd_res := rpc_call(&mut r, &mut c, &mut d, 4, "extensions.command", rt_daemon::jobj(json::Member[rt_daemon::jm("name", rt_daemon::jstr(b"greet")), rt_daemon::jm("args", rt_daemon::jstr(b"world"))]));
+    check(t, contains(result_text(&cmd_res).bytes(), b"hello:world"), f"ext: extensions.command executes shell command workflow ({result_text(&cmd_res)})");
+    cust := rpc_call(&mut r, &mut c, &mut d, 5, "customize.inspect", rt_daemon::jobj(json::Member[]));
+    check(t, contains(result_text(&cust).bytes(), b"\"hi\":\"/greet\"") && contains(result_text(&cust).bytes(), b"before_echo"), f"ext: customize.inspect reports merged aliases and hooks");
+    _ := rpc_call(&mut r, &mut c, &mut d, 6, "extensions.set_enabled", rt_daemon::jobj(json::Member[rt_daemon::jm("id", rt_daemon::jstr(b"demo")), rt_daemon::jm("enabled", json::Value::Bool(false))]));
+    mut demo_still_registered := false;
+    for n in &d.tool_names() { demo_still_registered = demo_still_registered || (n == "ext__demo__echo"); }
+    check(t, !demo_still_registered, "ext: extensions.set_enabled false persists blu.toml and deactivates extension");
     unsafe {
         ffi_sys::borg_fd_close(r.fd);
     }

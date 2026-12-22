@@ -2182,6 +2182,9 @@ struct Upload {
 // daemon defaults `provider`/`model` and `[search]` (`backend`, `<backend>_api_key`).
 struct FileConfig {
     borg: borg_config::BorgConfig,
+    user_ext_policy: borg_config::ExtensionPolicyConfig,
+    user_hooks: borg_config::HookConfig[],
+    project_hooks: borg_config::HookConfig[],
     provider: string,
     provider_explicit: bool,
     model: string,
@@ -2284,8 +2287,12 @@ fn toml_text(root: &borg_config::Toml, section: &str, key: &str) -> string {
 fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
     mut root := borg_config::Toml::Table(borg_config::TomlEntry[]);
     mut agent_provider := false;
-    for dir in [cfg.config_dir.bytes().copy(), path_join(cfg.workspace.bytes(), b".borg")] {
-        p := path_join(&dir, b"agent.toml");
+    mut user_ext_policy := borg_config::BorgConfig::defaults().extensions;
+    mut user_hooks := borg_config::HookConfig[];
+    mut project_hooks := borg_config::HookConfig[];
+    dirs := u8[][cfg.config_dir.bytes().copy(), path_join(cfg.workspace.bytes(), b".borg")];
+    for di, dir in &dirs {
+        p := path_join(dir, b"agent.toml");
         raw := read_file(&p) ?? continue;
         doc := match borg_config::parse_toml(&raw.to_text_lossy()) {
             d: borg_config::Toml => d,
@@ -2293,11 +2300,17 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
                 return derr(f"{p.text()}: TOML error {e.fault.u8()} at byte {e.offset}".bytes());
             }
         };
-        match borg_config::BorgConfig::from_toml(&doc) {
+        parsed := match borg_config::BorgConfig::from_toml(&doc) {
+            c: borg_config::BorgConfig => c,
             e: BorgError => {
                 return derr(f"{p.text()}: {e.show()}".bytes());
-            },
-            _ => {}
+            }
+        };
+        if di == 0 {
+            user_ext_policy = parsed.extensions;
+            user_hooks = parsed.hooks;
+        } else {
+            project_hooks = parsed.hooks;
         }
         if toml_text(&doc, "", "provider").len() > 0 {
             agent_provider = true;
@@ -2313,7 +2326,7 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
         }
     }
     remote := rt_peers::parse_remote_toml(&root);
-    FileConfig { borg, provider: toml_text(&root, "", "provider"), provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys, remote }
+    FileConfig { borg, user_ext_policy, user_hooks, project_hooks, provider: toml_text(&root, "", "provider"), provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys, remote }
 }
 
 // ---- extensions --------------------------------------------------------------------------------
@@ -2321,13 +2334,22 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
 
 struct ExtPackage {
     id: string,
+    name: string,
+    description: string,
     version: string,
     project: bool,
     dir: string,
     active: bool,
     reason: string,
     tools: string[],
-    skill_roots: string[]
+    workflows: string[],
+    commands: string[],
+    hooks: string[],
+    transforms: string[],
+    mcp_servers: string[],
+    skill_roots: string[],
+    command_roots: string[],
+    config_redacted: tool_extensions::KeyValue[]
 }
 
 // One registered `ext__<id>__<tool>` and the workflow that serves it.
@@ -2341,7 +2363,72 @@ struct ExtTool {
     entrypoint: string,
     runtime: tool_extensions::WorkflowRuntime,
     command: string,
-    args: string[]
+    args: string[],
+    config_json: string
+}
+
+// One active `<ext_id>:<workflow>` callable via `run_workflow`.
+struct ExtWorkflow {
+    key: string,
+    ext_id: string,
+    name: string,
+    dir: string,
+    description: string,
+    entrypoint: string,
+    runtime: tool_extensions::WorkflowRuntime,
+    command: string,
+    args: string[],
+    config_json: string
+}
+
+struct ExtTransform {
+    ext_id: string,
+    name: string,
+    append_system_prompt: string,
+    append_context: string
+}
+
+struct ExtHook {
+    name: string,
+    ext_id: string,
+    dir: string,
+    event: string,
+    matcher: string,
+    entrypoint: string,
+    runtime: tool_extensions::WorkflowRuntime,
+    command: string,
+    args: string[],
+    timeout_ms: u64,
+    config_json: string
+}
+
+struct ExtCommand {
+    name: string,
+    wire_name: string,
+    ext_id: string,
+    dir: string,
+    description: string,
+    entrypoint: string,
+    runtime: tool_extensions::WorkflowRuntime,
+    command: string,
+    args: string[],
+    config_json: string
+}
+
+struct HookOutcome {
+    blocked: bool,
+    reason: string,
+    rewritten_args: json::Value?,
+    append_text: string,
+    replace_output: string?,
+    notices: string[]
+}
+
+struct ScannedExt {
+    pkg: ExtPackage,
+    manifest: tool_extensions::Manifest?,
+    config_values: tool_extensions::KeyValue[],
+    config_json: string
 }
 
 fn replace_all(s: &[u8], needle: &[u8], with: &[u8]) -> u8[] {
@@ -2603,6 +2690,17 @@ pub struct Daemon {
     host_obs: HostObservation[],
     exts: ExtPackage[],
     ext_tools: ExtTool[],
+    ext_workflows: ExtWorkflow[],
+    ext_transforms: ExtTransform[],
+    ext_hooks: ExtHook[],
+    ext_commands: ExtCommand[],
+    ext_aliases: borg_config::KeyValue[],
+    ext_keybindings: borg_config::KeybindingEntry[],
+    ext_mcp_servers: borg_config::McpServerConfig[],
+    prompt_commands: tool_extensions::PromptCommand[],
+    user_ext_policy: borg_config::ExtensionPolicyConfig,
+    user_hooks: borg_config::HookConfig[],
+    project_hooks: borg_config::HookConfig[],
     skills: tool_extensions::Skill[],
     prefix_notes: string,
     ext_gen: u64,
@@ -3011,8 +3109,10 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers and running background jobs (py-N/js-N cells, sh-N commands).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "stop_watcher".to_string(), description: "Stop one watcher, or kill a background job by its watch_id (py-N, js-N, sh-N).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_id\":{\"type\":\"string\"}},\"required\":[\"watch_id\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "await_watchers".to_string(), description: "Inside runtime_exec, block until one of the named background jobs (py-N, js-N, sh-N) or watchers finishes, or timeout_ms passes (capped to the cell's remaining timeout minus 5 s); all running jobs when watch_ids is omitted. Also returns when new input (a subagent's report, a team message or the user) reaches the blocked session. Returns status (finished, input_pending or timeout) and each watcher's state and result.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_ms\":{\"type\":\"integer\"}}}".to_string() });
-    t.push(rt_context::ToolSchema { name: "list_extensions".to_string(), description: "List extension packages, their tools and the skill catalog.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
-    t.push(rt_context::ToolSchema { name: "reload_extensions".to_string(), description: "Rescan project and user extensions and skills.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_extensions".to_string(), description: "List extension packages, tools, workflows, hooks, commands, prompt commands, aliases, keybindings, and skills.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "reload_extensions".to_string(), description: "Hot-reload agent.toml, blu.toml, project and user extensions, hooks, prompt commands, MCP servers, and skills.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_workflows".to_string(), description: "List active extension workflows callable via run_workflow.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "run_workflow".to_string(), description: "Run an active extension workflow by `<extension_id>:<workflow>` name with an optional JSON arguments object.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"workflow\":{\"type\":\"string\",\"description\":\"Workflow identifier as `<extension_id>:<workflow>`\"},\"arguments\":{\"type\":\"object\",\"description\":\"Optional JSON arguments object passed via BORG_TOOL_ARGS\"}},\"required\":[\"workflow\"]}".to_string() });
     t
 }
 
@@ -3310,6 +3410,17 @@ impl Daemon {
             host_obs: HostObservation[],
             exts: ExtPackage[],
             ext_tools: ExtTool[],
+            ext_workflows: ExtWorkflow[],
+            ext_transforms: ExtTransform[],
+            ext_hooks: ExtHook[],
+            ext_commands: ExtCommand[],
+            ext_aliases: borg_config::KeyValue[],
+            ext_keybindings: borg_config::KeybindingEntry[],
+            ext_mcp_servers: borg_config::McpServerConfig[],
+            prompt_commands: tool_extensions::PromptCommand[],
+            user_ext_policy: fc.user_ext_policy,
+            user_hooks: fc.user_hooks,
+            project_hooks: fc.project_hooks,
             skills: tool_extensions::Skill[],
             prefix_notes: "".to_string(),
             ext_gen: 0,
@@ -3414,13 +3525,13 @@ impl Daemon {
         }
         self.load_pairings();
         self.open_peers();
+        self.load_extensions();
         if self.cfg.defer_boot_work {
             self.load_mcp_config();
         } else {
             self.load_mcp();
         }
         self.load_model_catalog_cache();
-        self.load_extensions();
         self.load_sessions()?;
         self.restore_teams();
         mut members := SessionId[];
@@ -7728,9 +7839,47 @@ impl Daemon {
         self.sessions[si].turn.last_user_visible_ms = mono_ms();
         self.sessions[si].interrupted_by_parent = false;
         self.sessions[si].last_text = "".to_string();
+        ps_payload := jobj(json::Member[
+            jm("event", jstr(b"prompt_submit")),
+            jm("prompt", jstr(&trunc_text(text, 16384))),
+            jm("session_id", jstr(self.sessions[si].key.bytes())),
+            jm("cwd", jstr(self.sessions[si].cwd.bytes())),
+            jm("turn_id", jint(id))
+        ]);
+        ps_hook := self.run_hooks(si, b"prompt_submit", b"prompt_submit", &ps_payload);
+        for n in &ps_hook.notices {
+            self.notice(si, id, borg_proto::NOTICE_LEVEL_INFO, n.bytes(), b"extension_hook");
+        }
+        if ps_hook.blocked {
+            why := if ps_hook.reason.len() > 0 { ps_hook.reason } else { "Prompt blocked by prompt_submit hook".to_string() };
+            self.sessions[si].turn.active = false;
+            self.sessions[si].turn.phase = Phase::Idle;
+            self.notice(si, id, borg_proto::NOTICE_LEVEL_WARNING, why.bytes(), b"extension_hook");
+            self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
+            return;
+        }
+        ts_payload := jobj(json::Member[
+            jm("event", jstr(b"turn_started")),
+            jm("prompt", jstr(&trunc_text(text, 16384))),
+            jm("session_id", jstr(self.sessions[si].key.bytes())),
+            jm("cwd", jstr(self.sessions[si].cwd.bytes())),
+            jm("turn_id", jint(id))
+        ]);
+        ts_hook := self.run_hooks(si, b"turn_started", b"turn_started", &ts_payload);
+        for n in &ts_hook.notices {
+            self.notice(si, id, borg_proto::NOTICE_LEVEL_INFO, n.bytes(), b"extension_hook");
+        }
         self.sessions[si].undo.begin_turn_capture();
         self.agent_event(si, borg_state_machines::SubagentEvent::Run(TurnId(id)));
-        ut := text.text();
+        mut ut := text.text();
+        if ps_hook.append_text.len() > 0 {
+            ut.append("\n\n");
+            ut.append(&ps_hook.append_text);
+        }
+        if ts_hook.append_text.len() > 0 {
+            ut.append("\n\n");
+            ut.append(&ts_hook.append_text);
+        }
         // `ultrathink` typed as a word runs this turn at xhigh on the Claude models that offer it,
         // with Claude Code's reminder beside the prompt (the session's own effort is unchanged).
         mut effort := self.sessions[si].effort.bytes().text();
@@ -8068,8 +8217,21 @@ impl Daemon {
         (sys, tools)
     }
 
-    // The per-session tail of the system prompt: live skills for `cwd`, project guidance for `cwd`
-    // and `[prompt] append`.
+    fn expand_tilde(&self, raw: &[u8]) -> u8[] {
+        if (raw.len() >= 2) && (raw[0] == b'~') && (raw[1] == b'/') {
+            mut home := self.env_var(b"HOME");
+            if home.len() == 0 {
+                home = borg_paths::home();
+            }
+            if home.len() > 0 {
+                return path_join(&home, &raw[2..]);
+            }
+        }
+        own(raw)
+    }
+
+    // The per-session tail of the system prompt: live skills for `cwd`, project guidance for `cwd`,
+    // configured `[prompt]` files/append, and active extension `[api.transforms]`.
     fn session_instructions_with_skills(&self, cwd: &[u8], skills_notes: &str) -> string {
         mut out := "".to_string();
         if skills_notes.len() > 0 {
@@ -8077,9 +8239,47 @@ impl Daemon {
             out.append(skills_notes);
         }
         out.append(&project_guidance(cwd));
+        for rel in &self.settings.instructions_files {
+            if rel.bytes().trim().len() == 0 {
+                continue;
+            }
+            expanded := self.expand_tilde(rel.bytes().trim());
+            full := resolve_path(cwd, &expanded);
+            if let Some(raw) = read_file(&full) {
+                t := raw.trim();
+                if (t.len() > 0) && (t.len() <= 65536) {
+                    out.append(f"\n\n<instructions path=\"{full.text()}\">\n");
+                    out.append(t.to_text_lossy().bytes());
+                    out.append("\n</instructions>");
+                }
+            }
+        }
         if self.settings.prompt_append.bytes().trim().len() > 0 {
             out.append("\n\n");
             out.append(self.settings.prompt_append.bytes().trim().to_text_lossy().bytes());
+        }
+        if self.settings.prompt_append_file.bytes().trim().len() > 0 {
+            ap := self.expand_tilde(self.settings.prompt_append_file.bytes().trim());
+            full_ap := resolve_path(cwd, &ap);
+            if let Some(raw) = read_file(&full_ap) {
+                t := raw.trim();
+                if (t.len() > 0) && (t.len() <= 65536) {
+                    out.append("\n\n");
+                    out.append(t.to_text_lossy().bytes());
+                }
+            }
+        }
+        for tr in &self.ext_transforms {
+            if tr.append_system_prompt.bytes().trim().len() > 0 {
+                out.append(f"\n\n<extension_transform extension=\"{tr.ext_id}\" name=\"{tr.name}\">\n");
+                out.append(tr.append_system_prompt.bytes().trim().to_text_lossy().bytes());
+                out.append("\n</extension_transform>");
+            }
+            if tr.append_context.bytes().trim().len() > 0 {
+                out.append(f"\n\n<extension_context extension=\"{tr.ext_id}\" name=\"{tr.name}\">\n");
+                out.append(tr.append_context.bytes().trim().to_text_lossy().bytes());
+                out.append("\n</extension_context>");
+            }
         }
         out
     }
@@ -9786,6 +9986,20 @@ impl Daemon {
         }
         self.cancel_warm(si);
         self.cancel_bg_compaction(si);
+        bc_payload := jobj(json::Member[
+            jm("event", jstr(b"before_compaction")),
+            jm("session_id", jstr(self.sessions[si].key.bytes())),
+            jm("cwd", jstr(self.sessions[si].cwd.bytes())),
+            jm("used_tokens", jint(used)),
+            jm("manual", jbool(manual))
+        ]);
+        bc_hook := self.run_hooks(si, b"before_compaction", b"before_compaction", &bc_payload);
+        for n in &bc_hook.notices {
+            self.notice(si, self.sessions[si].turn.id, borg_proto::NOTICE_LEVEL_INFO, n.bytes(), b"extension_hook");
+        }
+        if bc_hook.append_text.len() > 0 {
+            self.notice(si, self.sessions[si].turn.id, borg_proto::NOTICE_LEVEL_INFO, bc_hook.append_text.bytes(), b"extension_hook");
+        }
 
         prov := self.provider_id(si);
         mut launched := false;
@@ -11502,6 +11716,19 @@ impl Daemon {
                 None => false
             };
             self.agent_event(si, borg_state_machines::SubagentEvent::TurnDone);
+        }
+        tc_payload := jobj(json::Member[
+            jm("event", jstr(b"turn_completed")),
+            jm("session_id", jstr(self.sessions[si].key.bytes())),
+            jm("cwd", jstr(self.sessions[si].cwd.bytes())),
+            jm("turn_id", jint(turn)),
+            jm("state", jint(state.u64())),
+            jm("detail", jstr(detail)),
+            jm("assistant_text", jstr(&trunc_text(self.sessions[si].last_text.bytes(), 8192)))
+        ]);
+        tc_hook := self.run_hooks(si, b"turn_completed", b"turn_completed", &tc_payload);
+        for n in &tc_hook.notices {
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, n.bytes(), b"extension_hook");
         }
         self.set_state(si, state, detail);
         kind := if state == borg_proto::TURN_STATE_COMPLETED { ffi_push::BORG_WAKE_TURN_DONE } else { ffi_push::BORG_WAKE_AGENT_BLOCKED };
@@ -13825,9 +14052,16 @@ impl Daemon {
         }
         if (name == "list_extensions") || (name == "reload_extensions") {
             if name == "reload_extensions" {
-                self.load_extensions();
+                self.reload_all_extensions();
             }
             return Some((true, json::to_text(&self.extensions_json_for_cwd(self.sessions[si].cwd.bytes())), no_images));
+        }
+        if name == "list_workflows" {
+            return Some((true, json::to_text(&self.workflows_json()), no_images));
+        }
+        if name == "run_workflow" {
+            (o, text) := self.run_workflow_tool(si, args);
+            return Some((o, text, no_images));
         }
         if name.starts_with("ext__") {
             (o, text) := self.run_extension(si, name.bytes(), args);
@@ -13876,11 +14110,44 @@ impl Daemon {
         turn := self.sessions[si].turn.id;
         name := c.name.bytes().text();
         started := mono_ms();
-        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        mut args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        // Honor configured `[shell] command` for `exec` calls when no explicit shell was specified.
+        if (name == "exec") && (self.settings.shell.command.len() > 0) && (jget_str(&args, b"shell").len() == 0) {
+            if let Some(ms) = args.as_object() {
+                mut next_ms := json::Member[];
+                for m in ms {
+                    next_ms.push(jm(&m.key, prov_types::json_clone(&m.value)));
+                }
+                next_ms.push(jm("shell", jstr(self.settings.shell.command.bytes())));
+                args = jobj(next_ms);
+            }
+        }
+        before_payload := jobj(json::Member[
+            jm("event", jstr(b"tool_execute_before")),
+            jm("tool", jstr(name.bytes())),
+            jm("arguments", prov_types::json_clone(&args)),
+            jm("session_id", jstr(self.sessions[si].key.bytes())),
+            jm("cwd", jstr(self.sessions[si].cwd.bytes()))
+        ]);
+        before_hook := self.run_hooks(si, b"tool_execute_before", name.bytes(), &before_payload);
+        for n in &before_hook.notices {
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, n.bytes(), b"extension_hook");
+        }
+        if let Some(rewritten) = before_hook.rewritten_args {
+            args = rewritten;
+        }
         cwd_bytes := self.sessions[si].cwd.bytes().copy();
-        (card_summary, card_input) := tool_start_view(&cwd_bytes, name.bytes(), &args, c.arguments.bytes());
+        args_text_now := json::to_text(&args);
+        (card_summary, card_input) := tool_start_view(&cwd_bytes, name.bytes(), &args, args_text_now.bytes());
         card := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_RUNNING, card_summary.bytes(), card_input.bytes(), b"", None, None);
         block := self.block_open(si, turn, card);
+        if before_hook.blocked {
+            why := if before_hook.reason.len() > 0 { before_hook.reason } else { f"blocked by tool_execute_before hook for `{name}`" };
+            done_b := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_FAILED, card_summary.bytes(), card_input.bytes(), why.bytes(), None, Some(0));
+            self.block_replace(si, block, done_b);
+            self.block_commit(si, block);
+            return (ToolResult { id: c.id.bytes().text(), content: why, is_error: true }, json::Value[]);
+        }
         effect := self.effect_of(name.bytes());
         side_effect := (effect != .ReadOnly);
         sid := self.sessions[si].sid;
@@ -13950,6 +14217,27 @@ impl Daemon {
         if handle.len() > 0 {
             outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
             rt_durable::effect_settle(&self.store, &mut handle[0], ok, b"", outcome.bytes()) ?? ();
+        }
+        after_payload := jobj(json::Member[
+            jm("event", jstr(b"tool_execute_after")),
+            jm("tool", jstr(name.bytes())),
+            jm("ok", jbool(ok)),
+            jm("output", jstr(&trunc_text(content.bytes(), 16384))),
+            jm("session_id", jstr(self.sessions[si].key.bytes())),
+            jm("cwd", jstr(self.sessions[si].cwd.bytes()))
+        ]);
+        after_hook := self.run_hooks(si, b"tool_execute_after", name.bytes(), &after_payload);
+        for n in &after_hook.notices {
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, n.bytes(), b"extension_hook");
+        }
+        if let Some(repl) = after_hook.replace_output {
+            content = repl;
+        }
+        if after_hook.append_text.len() > 0 {
+            if (content.len() > 0) && !content.ends_with("\n") {
+                content.append("\n");
+            }
+            content.append(&after_hook.append_text);
         }
         dur := (mono_ms() - started).min(u32::MAX.u64()).u32();
         status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
@@ -14974,49 +15262,107 @@ impl Daemon {
     }
 
     // Project (`<workspace>/.borg/extensions`) then user (`$XDG_CONFIG_HOME/borg/extensions`)
-    // packages, and the skill catalog; missing directories are simply empty. Rebuilds the static
-    // prefix: built-in tools, then each active `ext__<id>__<tool>` (StaticPrefix sorts them).
+    // packages (plus legacy flat `*.toml`), `blu.toml` state, dependency ordering, MCP servers,
+    // transforms, hooks, commands, aliases, keybindings, prompt commands, and skills.
+    fn reload_all_extensions(&mut self) {
+        self.reload_settings();
+        self.load_extensions();
+        self.load_mcp();
+    }
+
+    fn load_blu_state_file(path: &[u8]) -> tool_extensions::BluState {
+        let Some(raw) = read_file(path) else {
+            return tool_extensions::empty_blu_state();
+        };
+        match tool_extensions::parse_blu_state(&raw) {
+            st: tool_extensions::BluState => st,
+            e: tool_extensions::ManifestError => {
+                _ := e;
+                tool_extensions::empty_blu_state()
+            }
+        }
+    }
+
     fn load_extensions(&mut self) {
         self.exts.clear();
         self.ext_tools.clear();
+        self.ext_workflows.clear();
+        self.ext_transforms.clear();
+        self.ext_hooks.clear();
+        self.ext_commands.clear();
+        self.ext_aliases.clear();
+        self.ext_keybindings.clear();
+        self.ext_mcp_servers.clear();
         mut caps := string[];
         c := self.settings.capabilities.effective();
-        if c.multiplayer {
-            caps.push("multiplayer".to_string());
-        }
-        if c.subagents {
-            caps.push("subagents".to_string());
-        }
-        if c.autonomous_team {
-            caps.push("autonomous_team".to_string());
-        }
-        if c.shared_work {
-            caps.push("shared_work".to_string());
-        }
-        if c.presence {
-            caps.push("presence".to_string());
-        }
-        if c.cloud_sync {
-            caps.push("cloud_sync".to_string());
-        }
-        if c.web_relay {
-            caps.push("web_relay".to_string());
-        }
-        policy := tool_extensions::HostPolicy { borg_version: VERSION.to_string(), capabilities: caps, project_access: .Trusted, default_access: .Trusted, allow_project_mcp: self.settings.allow_project_mcp, native_access: .Deny };
+        if c.multiplayer { caps.push("multiplayer".to_string()); }
+        if c.subagents { caps.push("subagents".to_string()); }
+        if c.autonomous_team { caps.push("autonomous_team".to_string()); }
+        if c.shared_work { caps.push("shared_work".to_string()); }
+        if c.presence { caps.push("presence".to_string()); }
+        if c.cloud_sync { caps.push("cloud_sync".to_string()); }
+        if c.web_relay { caps.push("web_relay".to_string()); }
+        policy := tool_extensions::HostPolicy {
+            borg_version: VERSION.to_string(),
+            capabilities: caps,
+            project_access: tool_extensions::parse_access_str(self.user_ext_policy.project_access.bytes()),
+            default_access: tool_extensions::parse_access_str(self.user_ext_policy.default_access.bytes()),
+            allow_project_mcp: self.user_ext_policy.allow_project_mcp,
+            native_access: tool_extensions::parse_native_access_str(self.user_ext_policy.native_access.bytes())
+        };
+        proj_state := Daemon::load_blu_state_file(&path_join(self.cfg.workspace.bytes(), b".borg/blu.toml"));
+        user_state := Daemon::load_blu_state_file(&path_join(&self.user_config_home(), b"borg/blu.toml"));
         project := path_join(self.cfg.workspace.bytes(), b".borg/extensions");
         user := path_join(&self.user_config_home(), b"borg/extensions");
-        self.scan_extensions(&project, true, &policy);
+        mut scanned := ScannedExt[];
+        self.scan_extensions_into(&project, true, &policy, &proj_state, &mut scanned);
         if user != project {
-            self.scan_extensions(&user, false, &policy);
+            self.scan_extensions_into(&user, false, &policy, &user_state, &mut scanned);
+        }
+        // Resolve dependencies across active packages and determine topological load order.
+        mut dep_nodes := tool_extensions::DepNode[];
+        for s in &scanned {
+            mut deps := tool_extensions::KeyValue[];
+            if let Some(m) = &s.manifest {
+                for d in &m.dependencies {
+                    deps.push(tool_extensions::KeyValue { key: d.key.bytes().text(), value: d.value.bytes().text() });
+                }
+            }
+            dep_nodes.push(tool_extensions::DepNode {
+                id: s.pkg.id.bytes().text(),
+                version: s.pkg.version.bytes().text(),
+                active: s.pkg.active,
+                reason: s.pkg.reason.bytes().text(),
+                dependencies: deps
+            });
+        }
+        load_order := tool_extensions::resolve_dependencies(&mut dep_nodes);
+        for i in scanned.len() {
+            if scanned[i].pkg.active && !dep_nodes[i].active {
+                scanned[i].pkg.active = false;
+                scanned[i].pkg.reason = dep_nodes[i].reason.bytes().text();
+            }
+        }
+        // Activate capabilities in dependency-first order.
+        for active_id in &load_order {
+            for si in scanned.len() {
+                if !scanned[si].pkg.active || (scanned[si].pkg.id != active_id) {
+                    continue;
+                }
+                self.activate_scanned_extension(&mut scanned[si]);
+                break;
+            }
+        }
+        for s in scanned {
+            self.exts.push(s.pkg);
         }
         skills := self.skills_for_cwd(self.cfg.workspace.bytes());
         notes := format_skills_notes(&skills);
         self.skills = skills;
+        self.prompt_commands = self.prompt_commands_for_cwd(self.cfg.workspace.bytes());
         self.prefix_notes = notes;
         self.ext_gen += 1;
         self.close_warm_acp();
-        // An explicit rescan must refresh both native provider requests and idle ACP children.
-        // Active ACP turns recycle on completion or before their next prompt.
         for si in self.sessions.len() {
             self.sessions[si].cache.frozen_prefix_key = "".to_string();
             if !self.sessions[si].turn.active && (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_ext_gen != self.ext_gen) {
@@ -15024,7 +15370,224 @@ impl Daemon {
             }
         }
         self.ext_tools.sort_by(|a, b| a.wire < b.wire);
+        self.ext_workflows.sort_by(|a, b| a.key < b.key);
         self.rebuild_prefix();
+    }
+
+    fn activate_scanned_extension(&mut self, s: &mut ScannedExt) {
+        let Some(m) = &s.manifest else {
+            return;
+        };
+        pkg := s.pkg.dir.bytes().copy();
+        for r in &m.skill_roots {
+            s.pkg.skill_roots.push(path_join(&pkg, r.bytes()).text());
+        }
+        for r in &m.command_roots {
+            s.pkg.command_roots.push(path_join(&pkg, r.bytes()).text());
+        }
+        // Register workflows (rendering templates once).
+        for w in &m.workflows {
+            mut cmd_str := "".to_string();
+            if let Some(cmd) = &w.command {
+                cmd_str = match tool_extensions::render_template(cmd.bytes(), &pkg, &s.config_values) {
+                    v: string => v,
+                    e: tool_extensions::ManifestError => {
+                        s.pkg.active = false;
+                        s.pkg.reason = e.message;
+                        return;
+                    }
+                };
+            }
+            mut wargs := string[];
+            for x in &w.args {
+                rendered := match tool_extensions::render_template(x.bytes(), &pkg, &s.config_values) {
+                    v: string => v,
+                    e: tool_extensions::ManifestError => {
+                        s.pkg.active = false;
+                        s.pkg.reason = e.message;
+                        return;
+                    }
+                };
+                wargs.push(rendered);
+            }
+            wkey := f"{m.id}:{w.name}";
+            wdesc := match &w.description {
+                Some(d) => d.bytes().text(),
+                None => f"Workflow {w.name} from {m.id}"
+            };
+            self.ext_workflows.push(ExtWorkflow {
+                key: wkey.bytes().text(),
+                ext_id: m.id.bytes().text(),
+                name: w.name.bytes().text(),
+                dir: s.pkg.dir.bytes().text(),
+                description: wdesc,
+                entrypoint: path_join(&pkg, w.entrypoint.bytes()).text(),
+                runtime: w.runtime,
+                command: cmd_str,
+                args: wargs,
+                config_json: s.config_json.bytes().text()
+            });
+            s.pkg.workflows.push(wkey);
+        }
+        // Register tools.
+        for a in &m.api.tools {
+            wire := tool_extensions::tool_wire_name(m.id.bytes(), a.name.bytes());
+            wkey := f"{m.id}:{a.workflow}";
+            for wf in &self.ext_workflows {
+                if wf.key == wkey {
+                    mut wargs := string[];
+                    for x in &wf.args { wargs.push(x.bytes().text()); }
+                    self.ext_tools.push(ExtTool {
+                        wire: wire.bytes().text(),
+                        ext_id: m.id.bytes().text(),
+                        dir: wf.dir.bytes().text(),
+                        description: f"{a.description} (extension workflow {m.id}:{a.workflow})",
+                        schema: a.input_schema.bytes().text(),
+                        effect: a.effect,
+                        entrypoint: wf.entrypoint.bytes().text(),
+                        runtime: wf.runtime,
+                        command: wf.command.bytes().text(),
+                        args: wargs,
+                        config_json: wf.config_json.bytes().text()
+                    });
+                    s.pkg.tools.push(wire.bytes().text());
+                    break;
+                }
+            }
+        }
+        // Register prompt/context transforms.
+        for tr in &m.api.transforms {
+            self.ext_transforms.push(ExtTransform {
+                ext_id: m.id.bytes().text(),
+                name: tr.name.bytes().text(),
+                append_system_prompt: tr.append_system_prompt.bytes().text(),
+                append_context: tr.append_context.bytes().text()
+            });
+            s.pkg.transforms.push(tr.name.bytes().text());
+        }
+        // Register lifecycle hooks.
+        for hk in &m.api.hooks {
+            wkey := f"{m.id}:{hk.workflow}";
+            for wf in &self.ext_workflows {
+                if wf.key == wkey {
+                    mut wargs := string[];
+                    for x in &wf.args { wargs.push(x.bytes().text()); }
+                    self.ext_hooks.push(ExtHook {
+                        name: f"{m.id}:{hk.name}",
+                        ext_id: m.id.bytes().text(),
+                        dir: wf.dir.bytes().text(),
+                        event: hk.event.bytes().text(),
+                        matcher: hk.matcher.bytes().text(),
+                        entrypoint: wf.entrypoint.bytes().text(),
+                        runtime: wf.runtime,
+                        command: wf.command.bytes().text(),
+                        args: wargs,
+                        timeout_ms: 10000,
+                        config_json: wf.config_json.bytes().text()
+                    });
+                    s.pkg.hooks.push(f"{hk.event}:{hk.name}");
+                    break;
+                }
+            }
+        }
+        // Register slash commands.
+        for cmd in &m.api.commands {
+            wkey := f"{m.id}:{cmd.workflow}";
+            for wf in &self.ext_workflows {
+                if wf.key == wkey {
+                    mut wargs := string[];
+                    for x in &wf.args { wargs.push(x.bytes().text()); }
+                    wire := f"ext:{m.id}:{cmd.name}";
+                    self.ext_commands.push(ExtCommand {
+                        name: cmd.name.bytes().text(),
+                        wire_name: wire.bytes().text(),
+                        ext_id: m.id.bytes().text(),
+                        dir: wf.dir.bytes().text(),
+                        description: cmd.description.bytes().text(),
+                        entrypoint: wf.entrypoint.bytes().text(),
+                        runtime: wf.runtime,
+                        command: wf.command.bytes().text(),
+                        args: wargs,
+                        config_json: wf.config_json.bytes().text()
+                    });
+                    s.pkg.commands.push(cmd.name.bytes().text());
+                    break;
+                }
+            }
+        }
+        // Register extension-contributed aliases and keybindings.
+        for a in &m.api.aliases {
+            self.ext_aliases.push(borg_config::KeyValue { key: a.key.bytes().text(), value: a.value.bytes().text() });
+        }
+        for kb in &m.api.keybindings {
+            mut chords := string[];
+            for c in &kb.chords { chords.push(c.bytes().text()); }
+            self.ext_keybindings.push(borg_config::KeybindingEntry { action: kb.action.bytes().text(), chords });
+        }
+        // Register extension-contributed MCP servers (project packages require allow_project_mcp).
+        if (!s.pkg.project) || self.user_ext_policy.allow_project_mcp {
+            for srv in &m.mcp {
+                cmd_r := match tool_extensions::render_template(srv.command.bytes(), &pkg, &s.config_values) {
+                    v: string => v,
+                    e: tool_extensions::ManifestError => {
+                        _ := e;
+                        continue;
+                    }
+                };
+                mut margs := string[];
+                mut ok_tpl := true;
+                for a in &srv.args {
+                    match tool_extensions::render_template(a.bytes(), &pkg, &s.config_values) {
+                        v: string => { margs.push(v); },
+                        e: tool_extensions::ManifestError => {
+                            _ := e;
+                            ok_tpl = false;
+                            break;
+                        }
+                    }
+                }
+                mut menv := borg_config::KeyValue[];
+                for kv in &srv.env {
+                    match tool_extensions::render_template(kv.value.bytes(), &pkg, &s.config_values) {
+                        v: string => { menv.push(borg_config::KeyValue { key: kv.key.bytes().text(), value: v }); },
+                        e: tool_extensions::ManifestError => {
+                            _ := e;
+                            ok_tpl = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok_tpl {
+                    continue;
+                }
+                mut allowed := string[];
+                for al in &srv.allowed_tools { allowed.push(al.bytes().text()); }
+                sname := tool_extensions::mcp_server_name(m.id.bytes(), srv.name.bytes());
+                self.ext_mcp_servers.push(borg_config::McpServerConfig {
+                    name: sname.bytes().text(),
+                    transport: "stdio".to_string(),
+                    enabled: true,
+                    command: cmd_r,
+                    args: margs,
+                    env: menv,
+                    url: "".to_string(),
+                    headers: borg_config::KeyValue[],
+                    timeout_ms: 0,
+                    allowed_tools: allowed,
+                    bearer_token_env: "".to_string(),
+                    oauth_enabled: false,
+                    oauth_client_id: "".to_string(),
+                    oauth_client_secret_env: "".to_string(),
+                    oauth_authorization_url: "".to_string(),
+                    oauth_token_url: "".to_string(),
+                    oauth_registration_url: "".to_string(),
+                    oauth_scopes: string[],
+                    oauth_redirect_uri: "".to_string(),
+                    config_error: "".to_string()
+                });
+                s.pkg.mcp_servers.push(sname);
+            }
+        }
     }
 
     fn skills_for_cwd(&self, cwd: &[u8]) -> tool_extensions::Skill[] {
@@ -15049,6 +15612,33 @@ impl Daemon {
         mut skills := tool_extensions::discover_skills(&roots);
         skills.sort_by(|a, b| a.name < b.name);
         skills
+    }
+
+    fn prompt_commands_for_cwd(&self, cwd: &[u8]) -> tool_extensions::PromptCommand[] {
+        mut home := self.env_var(b"HOME");
+        if home.len() == 0 {
+            home = borg_paths::home();
+        }
+        target := if cwd.len() > 0 { cwd } else { self.cfg.workspace.bytes() };
+        raw_chain := project_chain(target);
+        mut chain := string[];
+        for d in &raw_chain {
+            chain.push(d.text());
+        }
+        mut roots := tool_extensions::command_roots(self.cfg.config_dir.bytes(), &home, &chain);
+        mut project_start: u64 = 0;
+        if self.cfg.config_dir.len() > 0 { project_start += 1; }
+        if home.len() > 0 { project_start += 1; }
+        for p in &self.exts {
+            if p.active {
+                for r in &p.command_roots {
+                    roots.push(r.bytes().text());
+                }
+            }
+        }
+        mut cmds := tool_extensions::discover_prompt_commands(&roots, project_start);
+        cmds.sort_by(|a, b| a.name < b.name);
+        cmds
     }
 
     // Everything the model may call: the built-in tools, the cross-instance peer tools, the nine
@@ -15100,24 +15690,70 @@ impl Daemon {
         }
     }
 
-    fn scan_extensions(&mut self, dir: &[u8], project: bool, policy: &tool_extensions::HostPolicy) {
+    fn scan_extensions_into(&self, dir: &[u8], project: bool, policy: &tool_extensions::HostPolicy, state: &tool_extensions::BluState, out: &mut ScannedExt[]) {
         mut names := fs::list_dir(dir) ?? return;
         names.sort();
         for n in &names {
             pkg := path_join(dir, n);
-            raw := read_package_manifest(&pkg) ?? continue;
-            mut p := ExtPackage { id: n.text(), version: "".to_string(), project, dir: pkg.text(), active: false, reason: "".to_string(), tools: string[], skill_roots: string[] };
+            mut raw_opt: u8[]? = None;
+            mut pkg_dir := pkg.copy();
+            if n.ends_with(b".toml") {
+                raw_opt = read_file(&pkg);
+                pkg_dir = dir.copy();
+            } else {
+                raw_opt = read_package_manifest(&pkg);
+            }
+            let Some(raw) = raw_opt else {
+                continue;
+            };
+            mut p := ExtPackage {
+                id: n.text(),
+                name: n.text(),
+                description: "".to_string(),
+                version: "".to_string(),
+                project,
+                dir: pkg_dir.text(),
+                active: false,
+                reason: "".to_string(),
+                tools: string[],
+                workflows: string[],
+                commands: string[],
+                hooks: string[],
+                transforms: string[],
+                mcp_servers: string[],
+                skill_roots: string[],
+                command_roots: string[],
+                config_redacted: tool_extensions::KeyValue[]
+            };
+            mut cfg_vals := tool_extensions::KeyValue[];
+            mut cfg_json := "{}".to_string();
+            mut parsed_manifest: tool_extensions::Manifest? = None;
             match tool_extensions::parse_manifest(&raw) {
                 m: tool_extensions::Manifest => {
                     p.id = m.id.bytes().text();
                     p.version = m.version.bytes().text();
+                    if let Some(nm) = &m.name { p.name = nm.bytes().text(); } else { p.name = m.id.bytes().text(); }
+                    if let Some(ds) = &m.description { p.description = ds.bytes().text(); }
                     p.active = true;
-                    match tool_extensions::check_package_files(&m, &pkg) {
-                        e: tool_extensions::ManifestError => {
-                            p.active = false;
-                            p.reason = e.message;
-                        },
-                        _ => {}
+                    st_entry := tool_extensions::find_state(state, m.id.bytes());
+                    mut enabled_eff := m.enabled;
+                    if let Some(se) = st_entry {
+                        if se.has_enabled {
+                            enabled_eff = se.enabled;
+                        }
+                    }
+                    if !enabled_eff {
+                        p.active = false;
+                        p.reason = "disabled by Blu state".to_string();
+                    }
+                    if p.active {
+                        match tool_extensions::check_package_files(&m, &pkg_dir) {
+                            e: tool_extensions::ManifestError => {
+                                p.active = false;
+                                p.reason = e.message;
+                            },
+                            _ => {}
+                        }
                     }
                     if p.active {
                         match tool_extensions::activate(&m, project, policy) {
@@ -15128,44 +15764,127 @@ impl Daemon {
                             .Active => {}
                         }
                     }
-                    for q in &self.exts {
-                        if p.active && (q.id == p.id) {
-                            p.active = false;
-                            p.reason = f"shadowed by {q.dir}";
-                        }
-                    }
                     if p.active {
-                        for r in &m.skill_roots {
-                            p.skill_roots.push(path_join(&pkg, r.bytes()).text());
-                        }
-                        for a in &m.api.tools {
-                            wire := tool_extensions::tool_wire_name(m.id.bytes(), a.name.bytes());
-                            for w in &m.workflows {
-                                if w.name == a.workflow {
-                                    mut command := "".to_string();
-                                    match &w.command {
-                                        Some(cmd) => {
-                                            command = cmd.bytes().text();
-                                        },
-                                        None => {}
-                                    }
-                                    mut wargs := string[];
-                                    for x in &w.args {
-                                        wargs.push(x.bytes().text());
-                                    }
-                                    self.ext_tools.push(ExtTool { wire: wire.bytes().text(), ext_id: m.id.bytes().text(), dir: pkg.text(), description: f"{a.description} (durable extension workflow {m.id}:{a.workflow})", schema: a.input_schema.bytes().text(), effect: a.effect, entrypoint: path_join(&pkg, w.entrypoint.bytes()).text(), runtime: w.runtime, command, args: wargs });
-                                    p.tools.push(wire.bytes().text());
-                                }
+                        match tool_extensions::resolve_extension_config(&m, st_entry) {
+                            rc: tool_extensions::ResolvedConfig => {
+                                cfg_vals = rc.values;
+                                p.config_redacted = rc.redacted;
+                                cfg_json = rc.json_text;
+                            },
+                            e: tool_extensions::ManifestError => {
+                                p.active = false;
+                                p.reason = e.message;
                             }
                         }
                     }
+                    for q in out {
+                        if p.active && (q.pkg.id == p.id) {
+                            p.active = false;
+                            p.reason = f"shadowed by {q.pkg.dir}";
+                        }
+                    }
+                    parsed_manifest = Some(m);
                 },
                 e: tool_extensions::ManifestError => {
                     p.reason = e.message;
                 }
             }
-            self.exts.push(p);
+            out.push(ScannedExt { pkg: p, manifest: parsed_manifest, config_values: cfg_vals, config_json: cfg_json });
         }
+    }
+
+    fn merged_aliases(&self) -> borg_config::KeyValue[] {
+        mut out := borg_config::KeyValue[];
+        for a in &self.ext_aliases {
+            out.push(borg_config::KeyValue { key: a.key.bytes().text(), value: a.value.bytes().text() });
+        }
+        // User agent.toml aliases override extension aliases.
+        for a in &self.settings.aliases {
+            mut replaced := false;
+            for i in out.len() {
+                if out[i].key == a.key {
+                    out[i].value = a.value.bytes().text();
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced {
+                out.push(borg_config::KeyValue { key: a.key.bytes().text(), value: a.value.bytes().text() });
+            }
+        }
+        out
+    }
+
+    fn merged_keybindings_all(&self) -> borg_config::KeybindingEntry[] {
+        mut combined := borg_config::KeybindingEntry[];
+        for kb in &self.ext_keybindings {
+            mut c := string[];
+            for x in &kb.chords { c.push(x.bytes().text()); }
+            combined.push(borg_config::KeybindingEntry { action: kb.action.bytes().text(), chords: c });
+        }
+        for kb in &self.settings.keybindings {
+            mut c := string[];
+            for x in &kb.chords { c.push(x.bytes().text()); }
+            combined.push(borg_config::KeybindingEntry { action: kb.action.bytes().text(), chords: c });
+        }
+        borg_config::merged_keybindings(&combined)
+    }
+
+    fn ext_pkg_json(p: &ExtPackage) -> json::Value {
+        mut tools := json::Value[];
+        for t in &p.tools { tools.push(jstr(t.bytes())); }
+        mut workflows := json::Value[];
+        for w in &p.workflows { workflows.push(jstr(w.bytes())); }
+        mut commands := json::Value[];
+        for c in &p.commands { commands.push(jstr(c.bytes())); }
+        mut hooks := json::Value[];
+        for h in &p.hooks { hooks.push(jstr(h.bytes())); }
+        mut transforms := json::Value[];
+        for tr in &p.transforms { transforms.push(jstr(tr.bytes())); }
+        mut mcps := json::Value[];
+        for ms in &p.mcp_servers { mcps.push(jstr(ms.bytes())); }
+        mut cfg_ms := json::Member[];
+        for kv in &p.config_redacted { cfg_ms.push(jm(&kv.key, jstr(kv.value.bytes()))); }
+        jobj(json::Member[
+            jm("id", jstr(p.id.bytes())),
+            jm("name", jstr(p.name.bytes())),
+            jm("description", jstr(p.description.bytes())),
+            jm("version", jstr(p.version.bytes())),
+            jm("scope", jstr(if p.project { b"project" } else { b"user" })),
+            jm("dir", jstr(p.dir.bytes())),
+            jm("active", jbool(p.active)),
+            jm("reason", jstr(p.reason.bytes())),
+            jm("tools", json::Value::Array(tools)),
+            jm("workflows", json::Value::Array(workflows)),
+            jm("commands", json::Value::Array(commands)),
+            jm("hooks", json::Value::Array(hooks)),
+            jm("transforms", json::Value::Array(transforms)),
+            jm("mcp_servers", json::Value::Array(mcps)),
+            jm("config", jobj(cfg_ms))
+        ])
+    }
+
+    fn workflows_json(&self) -> json::Value {
+        mut items := json::Value[];
+        for w in &self.ext_workflows {
+            items.push(jobj(json::Member[
+                jm("workflow", jstr(w.key.bytes())),
+                jm("extension_id", jstr(w.ext_id.bytes())),
+                jm("name", jstr(w.name.bytes())),
+                jm("description", jstr(w.description.bytes())),
+                jm("entrypoint", jstr(w.entrypoint.bytes()))
+            ]));
+        }
+        jobj(json::Member[jm("workflows", json::Value::Array(items))])
+    }
+
+    fn extension_info_json(&self, id: &[u8]) -> json::Value {
+        for p in &self.exts {
+            if p.id.bytes() == id {
+                return jobj(json::Member[jm("found", jbool(true)), jm("extension", Daemon::ext_pkg_json(p))]);
+            }
+        }
+        jobj(json::Member[jm("found", jbool(false)), jm("error", jstr(f"unknown extension `{id.text()}`".bytes()))])
     }
 
     pub fn extensions_json(&self) -> json::Value {
@@ -15175,18 +15894,161 @@ impl Daemon {
     pub fn extensions_json_for_cwd(&self, cwd: &[u8]) -> json::Value {
         mut items := json::Value[];
         for p in &self.exts {
-            mut tools := json::Value[];
-            for t in &p.tools {
-                tools.push(jstr(t.bytes()));
-            }
-            items.push(jobj(json::Member[jm("id", jstr(p.id.bytes())), jm("version", jstr(p.version.bytes())), jm("scope", jstr(if p.project { b"project" } else { b"user" })), jm("dir", jstr(p.dir.bytes())), jm("active", jbool(p.active)), jm("reason", jstr(p.reason.bytes())), jm("tools", json::Value::Array(tools))]));
+            items.push(Daemon::ext_pkg_json(p));
         }
         live_skills := self.skills_for_cwd(cwd);
         mut skills := json::Value[];
         for s in &live_skills {
             skills.push(jobj(json::Member[jm("name", jstr(s.name.bytes())), jm("description", jstr(s.description.bytes())), jm("path", jstr(s.path.bytes()))]));
         }
-        jobj(json::Member[jm("extensions", json::Value::Array(items)), jm("skills", json::Value::Array(skills))])
+        live_pcmds := self.prompt_commands_for_cwd(cwd);
+        mut pcmds := json::Value[];
+        for pc in &live_pcmds {
+            pcmds.push(jobj(json::Member[
+                jm("name", jstr(pc.name.bytes())),
+                jm("description", jstr(pc.description.bytes())),
+                jm("argument_hint", jstr(pc.argument_hint.bytes())),
+                jm("scope", jstr(pc.scope.bytes())),
+                jm("path", jstr(pc.path.bytes()))
+            ]));
+        }
+        mut cmds := json::Value[];
+        for c in &self.ext_commands {
+            cmds.push(jobj(json::Member[
+                jm("name", jstr(c.name.bytes())),
+                jm("wire_name", jstr(c.wire_name.bytes())),
+                jm("extension_id", jstr(c.ext_id.bytes())),
+                jm("description", jstr(c.description.bytes()))
+            ]));
+        }
+        mut wfs := json::Value[];
+        for w in &self.ext_workflows {
+            wfs.push(jobj(json::Member[jm("workflow", jstr(w.key.bytes())), jm("description", jstr(w.description.bytes()))]));
+        }
+        mut alias_ms := json::Member[];
+        for a in &self.merged_aliases() {
+            alias_ms.push(jm(&a.key, jstr(a.value.bytes())));
+        }
+        mut kb_ms := json::Member[];
+        for kb in &self.merged_keybindings_all() {
+            mut ch := json::Value[];
+            for x in &kb.chords { ch.push(jstr(x.bytes())); }
+            kb_ms.push(jm(&kb.action, json::Value::Array(ch)));
+        }
+        jobj(json::Member[
+            jm("extensions", json::Value::Array(items)),
+            jm("skills", json::Value::Array(skills)),
+            jm("workflows", json::Value::Array(wfs)),
+            jm("commands", json::Value::Array(cmds)),
+            jm("prompt_commands", json::Value::Array(pcmds)),
+            jm("aliases", jobj(alias_ms)),
+            jm("keybindings", jobj(kb_ms))
+        ])
+    }
+
+    fn customize_json_for_cwd(&self, cwd: &[u8]) -> json::Value {
+        base := self.extensions_json_for_cwd(cwd);
+        mut hooks_arr := json::Value[];
+        for h in &self.user_hooks {
+            hooks_arr.push(jobj(json::Member[jm("name", jstr(h.name.bytes())), jm("scope", jstr(b"user")), jm("event", jstr(h.event.bytes())), jm("matcher", jstr(h.matcher.bytes())), jm("enabled", jbool(h.enabled))]));
+        }
+        proj_hooks_ok := self.user_ext_policy.project_access != "sandboxed";
+        for h in &self.project_hooks {
+            hooks_arr.push(jobj(json::Member[jm("name", jstr(h.name.bytes())), jm("scope", jstr(b"project")), jm("event", jstr(h.event.bytes())), jm("matcher", jstr(h.matcher.bytes())), jm("enabled", jbool(h.enabled && proj_hooks_ok))]));
+        }
+        for h in &self.ext_hooks {
+            hooks_arr.push(jobj(json::Member[jm("name", jstr(h.name.bytes())), jm("scope", jstr(b"extension")), jm("event", jstr(h.event.bytes())), jm("matcher", jstr(h.matcher.bytes())), jm("enabled", jbool(true))]));
+        }
+        jobj(json::Member[
+            jm("user_config", jstr(self.user_config_path().bytes())),
+            jm("project_config", jstr(&path_join(self.cfg.workspace.bytes(), b".borg/agent.toml"))),
+            jm("user_blu_state", jstr(&path_join(&self.user_config_home(), b"borg/blu.toml"))),
+            jm("project_blu_state", jstr(&path_join(self.cfg.workspace.bytes(), b".borg/blu.toml"))),
+            jm("shell", jstr(self.settings.shell.command.bytes())),
+            jm("git_identity", jstr(self.settings.git.identity.bytes())),
+            jm("extension_policy", jobj(json::Member[
+                jm("allow_project_mcp", jbool(self.user_ext_policy.allow_project_mcp)),
+                jm("default_access", jstr(self.user_ext_policy.default_access.bytes())),
+                jm("project_access", jstr(self.user_ext_policy.project_access.bytes())),
+                jm("native_access", jstr(self.user_ext_policy.native_access.bytes()))
+            ])),
+            jm("hooks", json::Value::Array(hooks_arr)),
+            jm("catalog", base)
+        ])
+    }
+
+    // Unified runner for extension tools, workflows, commands, and hooks.
+    fn run_workflow_proc(
+        &self,
+        cwd: &[u8],
+        session_key: &[u8],
+        label: &[u8],
+        ext_id: &[u8],
+        ext_dir: &[u8],
+        runtime: tool_extensions::WorkflowRuntime,
+        command_in: &[u8],
+        wargs: &string[],
+        entrypoint: &[u8],
+        config_json: &[u8],
+        timeout_secs: u64,
+        extra_env: &borg_config::KeyValue[]
+    ) -> (bool, string) {
+        mut command := command_in.copy();
+        if command.len() == 0 {
+            if runtime == tool_extensions::WorkflowRuntime::Python {
+                command = own(b"python3");
+            } else if runtime == tool_extensions::WorkflowRuntime::IPython {
+                command = own(b"ipython");
+            } else if runtime == tool_extensions::WorkflowRuntime::Shell {
+                command = own(b"sh");
+            } else if runtime != tool_extensions::WorkflowRuntime::Blu {
+                command = own(b"bun");
+            }
+        }
+        if command.len() == 0 {
+            return (false, f"{label.text()}: Blu workflows require an external runtime (python, shell, javascript, typescript) or explicit command");
+        }
+        tsecs := if timeout_secs == 0 { 600 } else { timeout_secs };
+        tstr := f"{tsecs}";
+        mut argv := u8[][];
+        for part in [b"timeout", tstr.bytes(), b"sh", b"-c", b"cd \"$BORG_WORKDIR\" && exec \"$@\"", b"borg-extension"] {
+            argv.push(own(part));
+        }
+        argv.push(replace_all(&command, b"${extension_dir}", ext_dir));
+        for a in wargs {
+            argv.push(replace_all(a.bytes(), b"${extension_dir}", ext_dir));
+        }
+        if entrypoint.len() > 0 {
+            argv.push(entrypoint.copy());
+        }
+        mut env := process::environment();
+        for h in &self.cfg.env {
+            env.set(&h.name, h.value.bytes());
+        }
+        env.set("BORG_EXTENSION_ID", ext_id);
+        env.set("BORG_EXTENSION_DIR", ext_dir);
+        env.set("BORG_EXT_CONFIG_JSON", config_json);
+        env.set("BORG_SESSION_ID", session_key);
+        env.set("BORG_WORKDIR", cwd);
+        for kv in extra_env {
+            env.set(&kv.key, kv.value.bytes());
+        }
+        env_all := env.all();
+        match ffi_sys::run_capture(&argv, Some(&env_all), 4194304, 65536) {
+            Some(o) => {
+                if !o.succeeded() {
+                    return (false, f"{label.text()} failed (exit {o.code}): {trunc_text(&o.stderr, 4000).text()}");
+                }
+                out := o.stdout[..];
+                if let Some(v) = prov_types::parse_json(out.trim()) {
+                    return (true, json::to_text(&v));
+                }
+                return (true, out.to_text_lossy());
+            },
+            None => {
+                return (false, f"{label.text()}: failed to spawn");
+            }
+        }
     }
 
     // Runs the tool's workflow (`<command> <args> <entrypoint>`) in the session's directory with
@@ -15196,58 +16058,336 @@ impl Daemon {
         for k, t in &self.ext_tools {
             if t.wire.bytes() == name {
                 idx = Some(k);
+                break;
             }
         }
         k := idx ?? return (false, f"unknown extension tool {name.text()}");
         t := &self.ext_tools[k];
-        mut command := t.command.bytes().copy();
-        if command.len() == 0 {
-            if t.runtime == tool_extensions::WorkflowRuntime::Python {
-                command = own(b"python3");
-            } else if t.runtime == tool_extensions::WorkflowRuntime::IPython {
-                command = own(b"ipython");
-            } else if t.runtime != tool_extensions::WorkflowRuntime::Blu {
-                command = own(b"bun");
+        extra := borg_config::KeyValue[
+            borg_config::KeyValue { key: "BORG_TOOL_NAME".to_string(), value: name.text() },
+            borg_config::KeyValue { key: "BORG_TOOL_ARGS".to_string(), value: json::to_text(args) }
+        ];
+        self.run_workflow_proc(
+            self.sessions[si].cwd.bytes(),
+            self.sessions[si].key.bytes(),
+            name,
+            t.ext_id.bytes(),
+            t.dir.bytes(),
+            t.runtime,
+            t.command.bytes(),
+            &t.args,
+            t.entrypoint.bytes(),
+            t.config_json.bytes(),
+            600,
+            &extra
+        )
+    }
+
+    fn run_workflow_tool(&mut self, si: u64, args: &json::Value) -> (bool, string) {
+        wf_name := jget_str(args, b"workflow");
+        if wf_name.len() == 0 {
+            return (false, "missing required `workflow` (`<extension_id>:<workflow>`)".to_string());
+        }
+        mut idx: u64? = None;
+        for k, w in &self.ext_workflows {
+            if w.key == wf_name {
+                idx = Some(k);
+                break;
             }
         }
-        if command.len() == 0 {
-            return (false, f"{t.wire}: Blu workflows run in the Borg agent runtime, not borgd");
+        k := idx ?? return (false, f"unknown active workflow `{wf_name}` (call `list_workflows` to inspect available workflows)");
+        w := &self.ext_workflows[k];
+        wf_args := match args.get("arguments") {
+            Some(v) => json::to_text(v),
+            None => "{}".to_string()
+        };
+        extra := borg_config::KeyValue[
+            borg_config::KeyValue { key: "BORG_WORKFLOW".to_string(), value: w.key.bytes().text() },
+            borg_config::KeyValue { key: "BORG_TOOL_NAME".to_string(), value: w.key.bytes().text() },
+            borg_config::KeyValue { key: "BORG_TOOL_ARGS".to_string(), value: wf_args }
+        ];
+        self.run_workflow_proc(
+            self.sessions[si].cwd.bytes(),
+            self.sessions[si].key.bytes(),
+            w.key.bytes(),
+            w.ext_id.bytes(),
+            w.dir.bytes(),
+            w.runtime,
+            w.command.bytes(),
+            &w.args,
+            w.entrypoint.bytes(),
+            w.config_json.bytes(),
+            600,
+            &extra
+        )
+    }
+
+    fn apply_hook_stdout(out: &mut HookOutcome, raw: &str) {
+        let Some(v) = prov_types::parse_json(raw.bytes().trim()) else {
+            return;
+        };
+        act := jget_str(&v, b"action");
+        if (act == "deny") || (act == "block") {
+            out.blocked = true;
+            r := jget_str(&v, b"reason");
+            if r.len() > 0 { out.reason = r; }
         }
+        if let Some(al) = v.get("allow") {
+            if let Some(b) = al.as_bool() {
+                if !b {
+                    out.blocked = true;
+                    r := jget_str(&v, b"reason");
+                    if r.len() > 0 { out.reason = r; }
+                }
+            }
+        }
+        if let Some(ra) = v.get("arguments") {
+            if ra.as_object().is_some() {
+                out.rewritten_args = Some(prov_types::json_clone(ra));
+            }
+        }
+        if let Some(ro) = v.get("replace_output") {
+            if let Some(s) = ro.as_str() {
+                out.replace_output = Some(s.text());
+            }
+        }
+        for key in [b"append", b"append_prompt", b"append_context", b"instructions", b"append_summary"] {
+            txt := jget_str(&v, key);
+            if txt.len() > 0 {
+                if out.append_text.len() > 0 { out.append_text.append("\n"); }
+                out.append_text.append(&txt);
+            }
+        }
+        notice := jget_str(&v, b"notice");
+        if notice.len() > 0 {
+            out.notices.push(notice);
+        }
+    }
+
+    fn run_shell_hook_cmd(&self, cwd: &[u8], session_key: &[u8], h: &borg_config::HookConfig, event: &[u8], payload_json: &str) -> (bool, string) {
+        tsecs := (h.timeout_ms + 999) / 1000;
+        tstr := f"{if tsecs == 0 { 10 } else { tsecs }}";
         mut argv := u8[][];
-        for part in [b"timeout", b"600", b"sh", b"-c", b"cd \"$BORG_WORKDIR\" && exec \"$@\"", b"borg-extension"] {
-            argv.push(own(part));
+        if h.args.len() == 0 {
+            for part in [b"timeout", tstr.bytes(), b"sh", b"-c", b"cd \"$BORG_WORKDIR\" && eval \"$BORG_HOOK_CMD\""] {
+                argv.push(own(part));
+            }
+        } else {
+            for part in [b"timeout", tstr.bytes(), b"sh", b"-c", b"cd \"$BORG_WORKDIR\" && exec \"$@\"", b"borg-hook"] {
+                argv.push(own(part));
+            }
+            argv.push(h.command.bytes().copy());
+            for a in &h.args {
+                argv.push(a.bytes().copy());
+            }
         }
-        argv.push(replace_all(&command, b"${extension_dir}", t.dir.bytes()));
-        for a in &t.args {
-            argv.push(replace_all(a.bytes(), b"${extension_dir}", t.dir.bytes()));
-        }
-        argv.push(t.entrypoint.bytes().copy());
         mut env := process::environment();
-        for h in &self.cfg.env {
-            env.set(&h.name, h.value.bytes());
+        for eh in &self.cfg.env {
+            env.set(&eh.name, eh.value.bytes());
         }
-        env.set("BORG_TOOL_NAME", name);
-        env.set("BORG_TOOL_ARGS", json::to_text(args).bytes());
-        env.set("BORG_EXTENSION_ID", t.ext_id.bytes());
-        env.set("BORG_EXTENSION_DIR", t.dir.bytes());
-        env.set("BORG_SESSION_ID", self.sessions[si].key.bytes());
-        env.set("BORG_WORKDIR", self.sessions[si].cwd.bytes());
+        env.set("BORG_HOOK_NAME", h.name.bytes());
+        env.set("BORG_HOOK_EVENT", event);
+        env.set("BORG_HOOK_PAYLOAD", payload_json.bytes());
+        env.set("BORG_TOOL_ARGS", payload_json.bytes());
+        env.set("BORG_HOOK_CMD", h.command.bytes());
+        env.set("BORG_SESSION_ID", session_key);
+        env.set("BORG_WORKDIR", cwd);
         env_all := env.all();
-        match ffi_sys::run_capture(&argv, Some(&env_all), 4194304, 65536) {
+        match ffi_sys::run_capture(&argv, Some(&env_all), 524288, 32768) {
             Some(o) => {
                 if !o.succeeded() {
-                    return (false, f"{t.wire} failed (exit {o.code}): {trunc_text(&o.stderr, 4000).text()}");
+                    // Non-zero exit with stderr can also convey a block message via stdout JSON.
+                    if o.stdout.len() > 0 {
+                        return (true, o.stdout.to_text_lossy());
+                    }
+                    return (false, trunc_text(&o.stderr, 2000).text());
                 }
-                out := o.stdout[..];
-                if let Some(v) = prov_types::parse_json(out.trim()) {
-                    return (true, json::to_text(&v));
-                }
-                return (true, out.to_text_lossy());
+                (true, o.stdout.to_text_lossy())
             },
-            None => {
-                return (false, f"{t.wire}: failed to spawn");
+            None => (false, "hook failed to spawn".to_string())
+        }
+    }
+
+    fn run_hooks(&self, si: u64, event: &[u8], subject: &[u8], payload: &json::Value) -> HookOutcome {
+        mut out := HookOutcome { blocked: false, reason: "".to_string(), rewritten_args: None, append_text: "".to_string(), replace_output: None, notices: string[] };
+        proj_hooks_ok := self.user_ext_policy.project_access != "sandboxed";
+        if (self.ext_hooks.len() == 0) && (self.user_hooks.len() == 0) && (!proj_hooks_ok || (self.project_hooks.len() == 0)) {
+            return out;
+        }
+        cwd := if si < self.sessions.len() { self.sessions[si].cwd.bytes() } else { self.cfg.workspace.bytes() };
+        skey := if si < self.sessions.len() { self.sessions[si].key.bytes() } else { b"" };
+        payload_json := json::to_text(payload);
+        subj_str := subject.text();
+        // 1. Extension `[api.hooks.*]`
+        for h in &self.ext_hooks {
+            if (h.event.bytes() != event) || !borg_config::hook_matcher_matches(&h.matcher, &subj_str) {
+                continue;
+            }
+            extra := borg_config::KeyValue[
+                borg_config::KeyValue { key: "BORG_HOOK_NAME".to_string(), value: h.name.bytes().text() },
+                borg_config::KeyValue { key: "BORG_HOOK_EVENT".to_string(), value: event.text() },
+                borg_config::KeyValue { key: "BORG_HOOK_PAYLOAD".to_string(), value: payload_json.bytes().text() },
+                borg_config::KeyValue { key: "BORG_TOOL_ARGS".to_string(), value: payload_json.bytes().text() }
+            ];
+            tsecs := (h.timeout_ms + 999) / 1000;
+            (ok, stdout) := self.run_workflow_proc(cwd, skey, h.name.bytes(), h.ext_id.bytes(), h.dir.bytes(), h.runtime, h.command.bytes(), &h.args, h.entrypoint.bytes(), h.config_json.bytes(), tsecs, &extra);
+            if ok {
+                Daemon::apply_hook_stdout(&mut out, &stdout);
+                if out.blocked { return out; }
             }
         }
+        // 2. User `agent.toml` `[hooks.*]`
+        for h in &self.user_hooks {
+            if !h.enabled || (h.event.bytes() != event) || !borg_config::hook_matcher_matches(&h.matcher, &subj_str) {
+                continue;
+            }
+            (ok, stdout) := self.run_shell_hook_cmd(cwd, skey, h, event, &payload_json);
+            if ok {
+                Daemon::apply_hook_stdout(&mut out, &stdout);
+                if out.blocked { return out; }
+            }
+        }
+        // 3. Project `.borg/agent.toml` `[hooks.*]` (only when user trusts project_access >= trusted)
+        if proj_hooks_ok {
+            for h in &self.project_hooks {
+                if !h.enabled || (h.event.bytes() != event) || !borg_config::hook_matcher_matches(&h.matcher, &subj_str) {
+                    continue;
+                }
+                (ok, stdout) := self.run_shell_hook_cmd(cwd, skey, h, event, &payload_json);
+                if ok {
+                    Daemon::apply_hook_stdout(&mut out, &stdout);
+                    if out.blocked { return out; }
+                }
+            }
+        }
+        out
+    }
+
+    fn rpc_extension_command(&mut self, params: &json::Value) -> DaemonError!json::Value {
+        raw_name := jget_str(params, b"name");
+        raw_args := jget_str(params, b"args");
+        mut name := raw_name.bytes().trim().text();
+        if name.starts_with("/") {
+            name = name.bytes()[1..].text();
+        }
+        mut idx: u64? = None;
+        for k, c in &self.ext_commands {
+            if (c.wire_name == name) || (c.name == name) {
+                idx = Some(k);
+                break;
+            }
+        }
+        let Some(k) = idx else {
+            return derr(f"unknown extension command `{name}`".bytes());
+        };
+        si_opt := self.param_session(params);
+        si := si_opt ?? self.sessions.len();
+        cwd := if si < self.sessions.len() {
+            self.sessions[si].cwd.bytes().copy()
+        } else {
+            p_cwd := jget_str(params, b"cwd");
+            if p_cwd.len() > 0 { p_cwd.bytes().copy() } else { self.cfg.workspace.bytes().copy() }
+        };
+        skey := if si < self.sessions.len() { self.sessions[si].key.bytes().copy() } else { u8[] };
+        c_wire := self.ext_commands[k].wire_name.bytes().text();
+        c_name := self.ext_commands[k].name.bytes().text();
+        c_ext := self.ext_commands[k].ext_id.bytes().text();
+        c_dir := self.ext_commands[k].dir.bytes().text();
+        c_rt := self.ext_commands[k].runtime;
+        c_cmd := self.ext_commands[k].command.bytes().text();
+        mut c_args := string[];
+        for a in &self.ext_commands[k].args { c_args.push(a.bytes().text()); }
+        c_ep := self.ext_commands[k].entrypoint.bytes().text();
+        c_cfg := self.ext_commands[k].config_json.bytes().text();
+
+        before_p := jobj(json::Member[jm("event", jstr(b"command_execute_before")), jm("command", jstr(c_name.bytes())), jm("wire_name", jstr(c_wire.bytes())), jm("args", jstr(raw_args.bytes()))]);
+        bh := self.run_hooks(si, b"command_execute_before", c_name.bytes(), &before_p);
+        if bh.blocked {
+            why := if bh.reason.len() > 0 { bh.reason } else { f"command `/{c_name}` blocked by hook" };
+            return jobj(json::Member[jm("ok", jbool(false)), jm("command", jstr(c_wire.bytes())), jm("output", jstr(why.bytes()))]);
+        }
+        arg_obj := jobj(json::Member[jm("args", jstr(raw_args.bytes())), jm("command", jstr(c_name.bytes()))]);
+        extra := borg_config::KeyValue[
+            borg_config::KeyValue { key: "BORG_COMMAND_NAME".to_string(), value: c_name.bytes().text() },
+            borg_config::KeyValue { key: "BORG_COMMAND_ARGS".to_string(), value: raw_args.bytes().text() },
+            borg_config::KeyValue { key: "BORG_TOOL_NAME".to_string(), value: c_wire.bytes().text() },
+            borg_config::KeyValue { key: "BORG_TOOL_ARGS".to_string(), value: json::to_text(&arg_obj) }
+        ];
+        (ok, mut output) := self.run_workflow_proc(&cwd, &skey, c_wire.bytes(), c_ext.bytes(), c_dir.bytes(), c_rt, c_cmd.bytes(), &c_args, c_ep.bytes(), c_cfg.bytes(), 600, &extra);
+        after_p := jobj(json::Member[jm("event", jstr(b"command_execute_after")), jm("command", jstr(c_name.bytes())), jm("ok", jbool(ok)), jm("output", jstr(&trunc_text(output.bytes(), 16384)))]);
+        ah := self.run_hooks(si, b"command_execute_after", c_name.bytes(), &after_p);
+        if let Some(repl) = ah.replace_output { output = repl; }
+        if ah.append_text.len() > 0 {
+            if (output.len() > 0) && !output.ends_with("\n") { output.append("\n"); }
+            output.append(&ah.append_text);
+        }
+        jobj(json::Member[jm("ok", jbool(ok)), jm("command", jstr(c_wire.bytes())), jm("output", jstr(output.bytes()))])
+    }
+
+    fn blu_state_path(&self, project: bool) -> string {
+        if project {
+            return path_join(self.cfg.workspace.bytes(), b".borg/blu.toml").text();
+        }
+        path_join(&self.user_config_home(), b"borg/blu.toml").text()
+    }
+
+    fn rpc_extension_set_enabled(&mut self, params: &json::Value) -> DaemonError!json::Value {
+        id := jget_str(params, b"id");
+        if id.len() == 0 {
+            return derr(b"missing `id`");
+        }
+        enabled := jget_bool(params, b"enabled");
+        mut project := jget_bool(params, b"project");
+        if params.get("project") == None {
+            for p in &self.exts {
+                if p.id == id {
+                    project = p.project;
+                    break;
+                }
+            }
+        }
+        spath := self.blu_state_path(project);
+        doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
+        d1 := borg_config::toml_set(&doc, &string["state_version".to_string()], &borg_config::Toml::Int(1));
+        d2 := borg_config::toml_set(&d1, &string["extensions".to_string(), id.bytes().text(), "enabled".to_string()], &borg_config::Toml::Bool(enabled));
+        match borg_config::save_config(&spath, &d2) {
+            e: BorgError => { return derr(e.show().bytes()); },
+            _ => {}
+        }
+        self.reload_all_extensions();
+        jobj(json::Member[jm("ok", jbool(true)), jm("path", jstr(spath.bytes())), jm("extension", self.extension_info_json(id.bytes()))])
+    }
+
+    fn rpc_extension_set_config(&mut self, params: &json::Value) -> DaemonError!json::Value {
+        id := jget_str(params, b"id");
+        key := jget_str(params, b"key");
+        val := jget_str(params, b"value");
+        if (id.len() == 0) || (key.len() == 0) {
+            return derr(b"missing `id` or `key`");
+        }
+        mut project := jget_bool(params, b"project");
+        if params.get("project") == None {
+            for p in &self.exts {
+                if p.id == id {
+                    project = p.project;
+                    break;
+                }
+            }
+        }
+        spath := self.blu_state_path(project);
+        doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
+        d1 := borg_config::toml_set(&doc, &string["state_version".to_string()], &borg_config::Toml::Int(1));
+        d2 := if val.len() == 0 {
+            borg_config::toml_remove(&d1, &string["extensions".to_string(), id.bytes().text(), "config".to_string(), key.bytes().text()])
+        } else {
+            borg_config::toml_set(&d1, &string["extensions".to_string(), id.bytes().text(), "config".to_string(), key.bytes().text()], &borg_config::Toml::Str(val))
+        };
+        match borg_config::save_config(&spath, &d2) {
+            e: BorgError => { return derr(e.show().bytes()); },
+            _ => {}
+        }
+        self.reload_all_extensions();
+        jobj(json::Member[jm("ok", jbool(true)), jm("path", jstr(spath.bytes())), jm("extension", self.extension_info_json(id.bytes()))])
     }
 
     // ---- Code Mode bridge -------------------------------------------------------------------------
@@ -20447,9 +21587,26 @@ impl Daemon {
             return self.extensions_json_for_cwd(cwd.bytes());
         }
         if method == b"extensions.reload" {
-            self.load_extensions();
+            self.reload_all_extensions();
             cwd := jget_str(params, b"cwd");
             return self.extensions_json_for_cwd(cwd.bytes());
+        }
+        if method == b"extensions.info" {
+            id := jget_str(params, b"id");
+            return self.extension_info_json(id.bytes());
+        }
+        if method == b"extensions.command" {
+            return self.rpc_extension_command(params);
+        }
+        if method == b"extensions.set_enabled" {
+            return self.rpc_extension_set_enabled(params);
+        }
+        if method == b"extensions.set_config" {
+            return self.rpc_extension_set_config(params);
+        }
+        if method == b"customize.inspect" {
+            cwd := jget_str(params, b"cwd");
+            return self.customize_json_for_cwd(cwd.bytes());
         }
         if method == b"daemon.shutdown" {
             self.stopping = true;
@@ -21803,6 +22960,11 @@ impl Daemon {
                 }
             }
         }
+        for s in &self.ext_mcp_servers {
+            if !has_server(&servers, s.name.bytes()) {
+                servers.push(clone_mcp(s));
+            }
+        }
         mut specs := tool_mcp::McpServerSpec[];
         for s in &servers {
             specs.push(mcp_spec_of(s));
@@ -22344,6 +23506,9 @@ impl Daemon {
         match load_file_config(&self.cfg) {
             fc: FileConfig => {
                 self.settings = fc.borg;
+                self.user_ext_policy = fc.user_ext_policy;
+                self.user_hooks = fc.user_hooks;
+                self.project_hooks = fc.project_hooks;
                 self.search_backend = fc.search_backend;
                 self.search_keys = fc.search_keys;
                 if !self.effective_background_compaction() {
@@ -27822,7 +28987,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
         return .ReadOnly;
     }
     if (name == b"show_code") || (name == b"show_html") { return .ReadOnly; }
-    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"query_history") || (name == b"history_index") || (name == b"list_watchers") || (name == b"await_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
+    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"query_history") || (name == b"history_index") || (name == b"list_watchers") || (name == b"await_watchers") || (name == b"list_extensions") || (name == b"list_workflows") || (name == b"list_instances") || (name == b"get_message_status") {
         return .ReadOnly;
     }
     if tool_lsp::is_lsp_tool(name) || tool_mcp::is_mcp_exempt(name) {
@@ -27841,7 +29006,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
     if name == b"computer_use" {
         return .ConsequentialDesktop;
     }
-    if (name == b"exec") || (name == b"python") || (name == b"runtime_exec") {
+    if (name == b"exec") || (name == b"python") || (name == b"runtime_exec") || (name == b"run_workflow") {
         return .ExecProcess;
     }
     .ExternalSideEffect
