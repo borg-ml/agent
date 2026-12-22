@@ -67,6 +67,7 @@ $c struct VkGlassDesc {
     rim_strength: f32,
     shadow_px: f32,
     shadow_alpha: f32,
+    alpha_bias: f32,
     light_x: f32, light_y: f32, light_strength: f32
 }
 
@@ -235,6 +236,7 @@ pub struct Window {
     picker_open: bool = false,
     picked_at: u64 = 0,
     layer: i32 = 0,
+    text_alpha: f32 = 1.0,
     clip_on: bool = false,
     clip_x: f32 = 0.0,
     clip_y: f32 = 0.0,
@@ -582,6 +584,7 @@ impl Window {
             rim_strength: m.rim_strength.f32(),
             shadow_px: (m.shadow_px * self.scale).f32(),
             shadow_alpha: m.shadow_alpha.f32(),
+            alpha_bias: m.alpha_bias.f32(),
             light_x: (light_x * self.scale).f32(),
             light_y: (light_y * self.scale).f32(),
             light_strength: light_strength.f32()
@@ -706,6 +709,8 @@ impl Window {
             Some(slot)
         }
     }
+
+    pub fn set_text_alpha(&mut self, a: f64) { self.text_alpha = a.clamp(0.0, 1.0).f32(); }
 
     pub fn label(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64) {
         self.draw(x, baseline, width, text, rgb, size, weight, false);
@@ -839,7 +844,7 @@ impl Window {
                 left.f32(), top.f32(), w.f32(), mh.f32(),
                 cx, cy, cw, ch,
                 u0, v0, u1, v1,
-                texture, rgb, 1.0, if is_color { 1 } else { 0 }, if nearest { 1 } else { 0 });
+                texture, rgb, self.text_alpha, if is_color { 1 } else { 0 }, if nearest { 1 } else { 0 });
         }
         true
     }
@@ -957,9 +962,10 @@ impl Window {
 
     pub fn begin(&mut self, title: &str) {
         self.layer = 0;
+        self.text_alpha = 1.0;
         self.clip_on = false;
-        // Linear clear color for warm dark ink #120f10 (translucent by default for compositor blur; opaque with BORG_UI_OPAQUE=1)
-        ca: f32 = if self.transparent_window { 0.80 } else { 1.0 };
+        // Linear clear color for warm dark ink #120f10 (translucent by default; 0.84 preserves AA contrast over bright wallpapers)
+        ca: f32 = if self.transparent_window { 0.84 } else { 1.0 };
         unsafe {
             gui_vk_begin_frame(self.vk, 0.071, 0.059, 0.063, ca);
         }

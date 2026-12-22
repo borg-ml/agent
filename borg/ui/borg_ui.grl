@@ -118,8 +118,14 @@ fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64) -> ui_glass::Mod
     if app.error.len() > 0 { return .Error; }
     if app.transcript.running_cell() != 0 { return .Tool; }
     if app.transcript.len() > 0 {
+        mut i := app.transcript.len();
+        while i > 0 {
+            i -= 1;
+            m := app.transcript.view(i);
+            if m.user { break; }
+            if m.status == borg_proto::TOOL_STATUS_RUNNING { return .Tool; }
+        }
         last := app.transcript.view(app.transcript.len() - 1);
-        if last.status == borg_proto::TOOL_STATUS_RUNNING { return .Tool; }
         if app.running && last.streaming && last.text.len() > 0 { return .Streaming; }
     }
     if app.running || app.pending { return .Thinking; }
@@ -138,16 +144,16 @@ fn mode_name(m: ui_glass::Mode) -> &static str {
     }
 }
 
-// Explicit WCAG AA/AAA button palette (top_rgb, bot_rgb, ink_rgb, caret_rgb) — never dual-hue muddy ramps!
-fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32) {
+// Explicit WCAG AA/AAA button palette (top_rgb, bot_rgb, ink_rgb, caret_rgb, brd_rgb)
+fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32, u32) {
     match m {
-        .Ready     => (0xf27d24, 0xdc6418, 0x140f10, 0xf27d24),
-        .Streaming => (0xf27d24, 0xdc6418, 0x140f10, 0xf27d24),
-        .Thinking  => (0x7c4dff, 0x5b3ce0, 0xffffff, 0x9b7bff),
-        .Tool      => (0x38bdf8, 0x0ea5e9, 0x0b1218, 0x38bdf8),
-        .Approval  => (0xf0ad32, 0xd98e1a, 0x140f10, 0xf0ad32),
-        .Listening => (0xd62d44, 0xb51c33, 0xffffff, 0xe5384f),
-        .Error     => (0xd62d44, 0xb51c33, 0xffffff, 0xe5384f)
+        .Ready     => (0xf27d24, 0xdc6418, 0x140f10, 0xf27d24, 0xffc08a),
+        .Streaming => (0xf27d24, 0xdc6418, 0x140f10, 0xf27d24, 0xffc08a),
+        .Thinking  => (0x7c4dff, 0x5b3ce0, 0xffffff, 0x9b7bff, 0xb9a2ff),
+        .Tool      => (0x38bdf8, 0x0ea5e9, 0x0b1218, 0x38bdf8, 0x8cd8ff),
+        .Approval  => (0xf0ad32, 0xd98e1a, 0x140f10, 0xf0ad32, 0xffe0a0),
+        .Listening => (0xd62d44, 0xb51c33, 0xffffff, 0xe5384f, 0xff8fa0),
+        .Error     => (0xd62d44, 0xb51c33, 0xffffff, 0xe5384f, 0xff8fa0)
     }
 }
 
@@ -174,10 +180,10 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         r := ui_rows::row(list, i) ?? continue;
         card_r := rect(r.x, r.y + 2, r.w, r.h - 4);
         if i == cursor {
-            w.card(card_r, 11.0, 4.0, 1.0, 0x241b20, 0.62, 0x1c1519, 0.62, 0xffffff, 0.12);
-            w.card(rect(card_r.x + 5, card_r.y + 13, 3, card_r.h - 26), 1.5, 2.0, 0.0, ACCENT, 1.0, ACCENT_DEEP, 1.0, 0, 0.0);
+            w.card(card_r, 14.0, 4.0, 1.0, 0x4a3a42, 0.36, 0x3d3037, 0.36, 0xffffff, 0.030);
+            w.card(rect(card_r.x + 7, card_r.y + 18, 3, (card_r.h - 36).max(16)), 1.5, 2.0, 0.0, ACCENT, 1.0, ACCENT, 1.0, 0, 0.0);
         } else if i + 1 < list.end && i + 1 != cursor {
-            w.fill_alpha(rect(r.x + 18, r.y + r.h - 1, r.w - 36, 1), 0xffffff, 0.07);
+            w.fill_alpha(rect(r.x + 18, r.y + r.h - 1, r.w - 36, 1), 0xffffff, 0.012);
         }
         if actions {
             item := search.actions[index];
@@ -208,7 +214,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             right_edge -= sw + 14;
         }
         room := (right_edge - (r.x + 18)).max(80);
-        title_s := truncate_ellipsis(w, &row.title, room, 15.0, 550.0);
+        raw_t := if row.title.len() >= 60 && !row.title.ends_with("…") && !row.title.ends_with(".") && !row.title.ends_with("?") && !row.title.ends_with("!") { f"{row.title}…" } else { row.title.to_string() };
+        title_s := truncate_ellipsis(w, &raw_t, room, 15.0, 550.0);
         w.label(r.x + 18, r.y + 26, room, &title_s, TEXT, 15.0, 550.0);
         if has_app {
             w.label(r.x + 18, r.y + 46, r.w - 36, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
@@ -226,7 +233,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         thumb_h := ((track_h.f64() * shown_cnt.f64() / count.f64()).round().i64()).max(28).min(track_h);
         max_first := (count - shown_cnt).max(1);
         thumb_y := track_y + ((track_h - thumb_h).f64() * list.first.f64() / max_first.f64()).round().i64();
-        w.card(rect(list_x + list_w + 8, thumb_y, 3, thumb_h), 1.5, 2.0, 0.0, 0xffffff, 0.24, 0xffffff, 0.24, 0, 0.0);
+        w.card(rect(list_x + list_w + 8, thumb_y, 3, thumb_h), 1.5, 2.0, 0.0, 0xffffff, 0.055, 0xffffff, 0.055, 0, 0.0);
     }
     w.glow(rect(0, 0, width, height), glow, 0.50);
 
@@ -272,27 +279,27 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if width >= 430 { w.label(146, 38, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
         st_r := search_trigger(width);
         if st_r.w > 0 {
-            w.pill(st_r, 0xffffff, 0.055, 0xffffff, 0.04, 0xffffff, 0.11);
+            w.pill(st_r, 0xffffff, 0.055, 0xffffff, 0.04, 0xffffff, 0.08);
             w.label(st_r.x + 14, 37, st_r.w - 72, "Search sessions…", MUTED, 12.5, 450.0);
             kh := ui_switch::hint(keys.find);
             khw := w.label_width(&kh, 11.5, 550.0) ?? 38;
-            kc_r := rect(st_r.x + st_r.w - khw - 18, 22, khw + 12, 22);
-            w.card(kc_r, 6.0, 4.0, 1.0, 0xffffff, 0.07, 0xffffff, 0.05, 0xffffff, 0.10);
-            w.label(kc_r.x + 6, 37, khw + 4, &kh, 0xcac0c4, 11.5, 550.0);
+            kc_r := rect(st_r.x + st_r.w - khw - 18, 22, khw + 14, 22);
+            w.pill(kc_r, 0xffffff, 0.09, 0xffffff, 0.07, 0, 0.0);
+            w.label(kc_r.x + 7, 37, khw + 4, &kh, 0xcac0c4, 11.5, 550.0);
             w.describe(.Button, "Search sessions", "", false, st_r.x, st_r.y, st_r.w, st_r.h);
         }
         button := new_button(width);
         if !app.online && width >= 560 { w.label(button.x - 102, 38, 92, "Connecting…", GOLD, 13.0, 550.0); }
         ready := app.online && !app.creating;
-        if ready { w.pill(button, 0xf27d24, 0.96, 0xdc6418, 0.96, 0xffffff, 0.14); }
+        if ready { w.pill(button, 0xf27d24, 0.96, 0xdc6418, 0.96, 0xffc08a, 0.55); }
         else { w.pill(button, 0x261e22, 0.90, 0x1d171a, 0.90, 0x45343b, 0.50); }
         if ready {
             w.describe(.Button, "+ New session Ctrl+N", "", count == 0, button.x, button.y, button.w, button.h);
             w.label(button.x + 14, 37, 108, "+ New session", 0x140f10, 13.0, 620.0);
             kw := w.label_width("Ctrl+N", 11.5, 600.0) ?? 38;
-            kr := rect(button.x + button.w - kw - 18, 22, kw + 12, 22);
-            w.card(kr, 6.0, 4.0, 0.0, 0x140f10, 0.16, 0x140f10, 0.16, 0, 0.0);
-            w.label(kr.x + 6, 37, kw + 4, "Ctrl+N", 0x140f10, 11.5, 600.0);
+            kr := rect(button.x + button.w - kw - 19, 22, kw + 14, 22);
+            w.pill(kr, 0x140f10, 0.16, 0x140f10, 0.16, 0, 0.0);
+            w.label(kr.x + 7, 37, kw + 4, "Ctrl+N", 0x140f10, 11.5, 600.0);
         } else {
             action := if app.creating { "Creating…" } else { "Connecting…" };
             w.describe(.Button, action, "", count == 0, button.x, button.y, button.w, button.h);
@@ -302,15 +309,20 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     }
 
     if search.open {
-        h := "↑ ↓  Select   ·   Enter  Open   ·   Esc  Cancel";
-        hw := w.label_width(h, 12.5, 450.0) ?? 260;
-        w.label((width - hw) / 2, height - 18, width - 64, h, 0xb8acb1, 12.5, 450.0);
+        mut hk := string[]; mut hl := string[];
+        hk.push("↑ ↓".to_string()); hl.push("Select".to_string());
+        hk.push("Enter".to_string()); hl.push("Open".to_string());
+        hk.push("Esc".to_string()); hl.push("Cancel".to_string());
+        ui_composer::draw_hint_bar(w, width, height - 15, &hk, &hl);
     } else if app.error.len() > 0 {
-        w.label(list_x + 18, height - 18, list_w - 36, &app.error, 0xff7b88, 12.5, 550.0);
+        w.label(list_x + 18, height - 15, list_w - 36, &app.error, 0xff7b88, 12.5, 550.0);
     } else {
-        h := f"Ctrl+Shift+P  Actions   ·   {ui_switch::hint(keys.find)}  Find   ·   ↑ ↓  Select   ·   Enter  Open   ·   Esc  Quit";
-        hw := w.label_width(&h, 12.5, 450.0) ?? 480;
-        w.label((width - hw) / 2, height - 18, width - 64, &h, 0xb8acb1, 12.5, 450.0);
+        mut hk := string[]; mut hl := string[];
+        hk.push("Ctrl+Shift+P".to_string()); hl.push("Actions".to_string());
+        hk.push("↑ ↓".to_string()); hl.push("Select".to_string());
+        hk.push("Enter".to_string()); hl.push("Open".to_string());
+        hk.push("Esc".to_string()); hl.push("Quit".to_string());
+        ui_composer::draw_hint_bar(w, width, height - 15, &hk, &hl);
     }
     w.present();
     list
@@ -444,7 +456,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 chat := if editing { width } else { pane.left(width) };
-                (btn_t, btn_b, btn_ink, caret_c) := mode_button_style(cur_mode);
+                (btn_t, btn_b, btn_ink, caret_c, btn_brd) := mode_button_style(cur_mode);
                 m_lbl := mode_name(cur_mode);
 
                 // ---- Layer 0: Base scene (transcript + team pane + animated bottom mode aurora) ----
@@ -469,15 +481,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
 
                 if chat > 0 {
                     if editing {
-                        cell.paint(w, app, true, width, btn_t, btn_b, btn_ink, caret_c);
+                        cell.paint(w, app, true, width, btn_t, btn_b, btn_ink, caret_c, btn_brd);
                     } else {
-                        drafts[draft].paint(w, app, reader.target == 0, chat, btn_t, btn_b, btn_ink, caret_c);
+                        drafts[draft].paint(w, app, reader.target == 0, chat, btn_t, btn_b, btn_ink, caret_c, btn_brd);
                     }
                 }
 
                 // ---- Layer 1: Concentric floating header controls + inline mode badge above glass ----
                 w.set_layer(1);
-                w.label(34, 38, 86, "‹  Sessions", ACCENT, 14.0, 550.0);
+                w.label(34, 38, 86, "‹  Sessions", 0xcac0c4, 14.0, 520.0);
                 w.describe(.Button, "Sessions", "", false, 24, 16, 94, 28);
 
                 status_text := if closing { "Closing" } else if !app.online { "Offline" }
@@ -514,7 +526,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     albl := "F8  Review";
                     alw := (w.label_width(albl, 12.5, 600.0) ?? 64) + 22;
                     arx := right_cursor - alw;
-                    w.pill(rect(arx, 19, alw, 28), 0xffb830, 0.94, 0xe36d17, 0.94, 0xffffff, 0.14);
+                    w.pill(rect(arx, 19, alw, 28), 0xffb830, 0.94, 0xe36d17, 0.94, 0xffe0a0, 0.55);
                     w.label(arx + 11, 37, alw - 16, albl, 0x140f10, 12.5, 600.0);
                     w.describe(.Button, "Review approval (F8)", "", false, arx, 19, alw, 28);
                     right_cursor = arx - 12;

@@ -11,12 +11,22 @@ use ui_sessions;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
-const TOP_Y: i64 = 72;
+const TOP_Y: i64 = 62;
 
 struct Row {
     block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
+    h: i64 = 24,
     spacer: bool = false,
     md_heading: bool = false,
+    code_in: bool = false,
+    code_out: bool = false,
+    style_in: u8 = 0,
+    tool_row: bool = false,
+    tool_status: u16 = 0,
+    tool_expanded: bool = false,
+    tool_name: string = "".text(),
+    tool_meta: string = "".text(),
+    src_map: u64[] = [],
     picture: bool = false,
     inspect: bool = false,
     output: bool = false,
@@ -33,11 +43,30 @@ struct Row {
 $copy struct Point { block: u64 = 0, byte: u64 = 0 }
 fn before(a: Point, b: Point) -> bool { a.block < b.block || (a.block == b.block && a.byte < b.byte) }
 
+fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    t := ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn edge(line: &ui_type::Line, at: u64, scale: f64) -> i64 {
     for c in &line.clusters {
         if at <= c.start { return (c.x / scale).round().i64(); }
     }
     (line.advance / scale).round().i64()
+}
+
+fn disp_to_src(row: &Row, disp: u64) -> u64 {
+    if row.src_map.len() == 0 { return disp; }
+    row.src_map[disp.min(row.src_map.len() - 1)]
+}
+
+fn src_to_disp(row: &Row, rel_src: u64) -> u64 {
+    if row.src_map.len() == 0 { return rel_src.min(row.line.end); }
+    mut lo: u64 = 0;
+    for k in row.src_map.len() {
+        if row.src_map[k] <= rel_src { lo = k; } else { break; }
+    }
+    lo.min(row.line.end)
 }
 
 pub struct Reader {
@@ -63,6 +92,7 @@ pub struct Reader {
     last: u64 = 0,
     residual: f64 = 0.0,
     shift: i64 = 0,
+    px_delta: i64 = 0,
     pub step: i64 = 0
 }
 
@@ -105,7 +135,7 @@ fn mixed(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, 
             row.line.clusters[j].start -= row.start;
             row.line.clusters[j].end -= row.start;
         }
-        plain := ui_type::Line { start: 0, end: row.end-row.start, advance: row.line.advance, clusters: [] };
+        plain := ui_type::Line { start: 0, end: row.end - row.start, advance: row.line.advance, clusters: [] };
         rows.push(Row { code: false, block: msg.block_id, start: first + row.start + 1,
             text: text[row.start..row.end].text(), heading: false, user: msg.user, key: row.key,
             line: plain, visual: Some(row.line), .. });
@@ -134,6 +164,10 @@ fn goal_preview(rows: &mut Row[], msg: &ui_transcript::Message, start: u64) {
     }
 }
 
+fn is_tool_msg(m: &ui_transcript::Message) -> bool {
+    m.detail.len() > 0 && m.language != "goal" && m.language != "notice"
+}
+
 fn continues_borg_turn(t: &ui_transcript::Transcript, idx: u64) -> bool {
     if idx == 0 { return false; }
     msg := t.view(idx);
@@ -148,26 +182,44 @@ fn continues_borg_turn(t: &ui_transcript::Transcript, idx: u64) -> bool {
     false
 }
 
-fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64, cont: bool, prev_prose: bool) {
+fn append(rows: &mut Row[], w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64) {
+    msg := t.view(idx);
     goal := msg.language == "goal";
     notice := msg.language == "notice";
+    prev_exists := idx > 0;
+    prev_tool := prev_exists && is_tool_msg(t.view(idx - 1));
+    prev_prose := prev_exists && !t.view(idx - 1).user && t.view(idx - 1).detail.len() == 0 && t.view(idx - 1).language.len() == 0;
+    cont := continues_borg_turn(t, idx);
+
     if msg.detail.len() > 0 {
         if part == 0 {
-            prefix := if goal { if msg.expanded { "−" } else { "›" } } else if notice { "•" } else if msg.expanded { "−" } else { "›" };
-            mut tint: u32 = if msg.status == borg_proto::TOOL_STATUS_FAILED { 0xe5384f }
-                else if msg.status == borg_proto::TOOL_STATUS_RUNNING { 0x38bdf8 }
-                else { 0xa89ba1 };
-            if goal {
-                if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xf0ad32; }
-                else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x95878b; }
-                else { tint = 0x9fcb67; }
-            } else if notice {
-                if msg.level >= 2 { tint = 0xe5384f; }
-                else if msg.level == 1 { tint = 0xf0ad32; }
-                else { tint = 0xd86ca8; }
+            if !goal && !notice {
+                // Attach tool rows tightly to the paragraph that announced them (4px above, 0px between adjacent tool rows)
+                if prev_exists && !prev_tool {
+                    rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, h: 4, spacer: true, .. });
+                }
+                tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
+                tmeta := msg.tool_meta.to_string();
+                rows.push(Row {
+                    code: true, block: msg.block_id, start: 0, text: msg.detail.to_string(),
+                    h: 20, heading: true, user: false, tool_row: true, tool_status: msg.status,
+                    tool_expanded: msg.expanded, tool_name: tname, tool_meta: tmeta, tint: 0xa39a9e, ..
+                });
+            } else {
+                prefix := if goal { if msg.expanded { "−" } else { "›" } } else { "•" };
+                mut tint: u32 = 0xa39a9e;
+                if goal {
+                    if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xf0ad32; }
+                    else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x95878b; }
+                    else { tint = 0x9fcb67; }
+                } else if notice {
+                    if msg.level >= 2 { tint = 0xff7b88; }
+                    else if msg.level == 1 { tint = 0xf0ad32; }
+                    else { tint = 0xd86ca8; }
+                }
+                rows.push(Row { code: false, block: msg.block_id, start: 0, text: f"{prefix}  {msg.detail}",
+                    heading: true, user: false, tint, toggle: goal, .. });
             }
-            rows.push(Row { code: !goal && !notice, block: msg.block_id, start: 0, text: f"{prefix}  {msg.detail}",
-                heading: true, user: false, tint, toggle: goal, .. });
         }
         if !msg.expanded && !goal && !notice { return; }
     }
@@ -186,12 +238,13 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
     if part == 0 && msg.detail.len() == 0 {
         if cont {
-            if prev_prose {
-                rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, spacer: true, .. });
+            // 10px breathing gap after a tool group or preceding prose paragraph
+            if prev_tool || prev_prose {
+                rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, h: 10, spacer: true, .. });
             }
         } else {
-            if rows.len() > 0 && !rows[rows.len() - 1].spacer {
-                rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, spacer: true, .. });
+            if prev_exists {
+                rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, h: 14, spacer: true, .. });
             }
             role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
             output := msg.language == "result";
@@ -199,9 +252,9 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
                 else if msg.language == "python" { "Python" } else if msg.language == "javascript" { "JavaScript" }
                 else if msg.language == "typescript" { "TypeScript" } else { role };
             html := msg.language == "html";
-            tint: u32 = if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xe5384f }
+            tint: u32 = if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xff7b88 }
                 else if msg.text.starts_with("Running · ") { 0xf28c28 }
-                else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa89aa0 };
+                else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa39a9e };
             rows.push(Row { code, output, html, tint, source: code && !output, block: msg.block_id,
                 start: 0, text: title.text(), heading: true, user: msg.user, .. });
         }
@@ -215,7 +268,8 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
             if at == end && end < b.len() { break; }
             mut stop := at;
             while stop < end && b[stop] != 10 && b[stop] != 13 { stop += 1; }
-            if !special(rows, w, msg, at, b[at..stop], style, width.f64()*w.scale) {
+            sc := w.scale;
+            if !special(rows, w, msg, at, b[at..stop], style, width.f64() * sc) {
                 plain(rows, w, msg, at, stop, style, width, false);
             }
             if stop == end { break; }
@@ -239,17 +293,14 @@ fn localize(l: &mut ui_type::Line) {
     l.start = 0;
 }
 
-fn is_punct_after_chip(c: u8) -> bool {
-    c == 44 || c == 46 || c == 41 || c == 93 || c == 59 || c == 58 || c == 39 || c == 63 || c == 33
-}
-
-// Convert inline markdown in a single prose line into display-ready bytes with lightweight markers:
+// Convert inline markdown in a single prose line into display-ready bytes + display->source offset map:
 //   0x02..0x03 = [label](url) collapsed to `label`
 //   0x04..0x05 = **bold**
 //   0x06..0x07 = *italic*
-// Leaves inline `code` spans untouched for chip rendering.
-fn format_md_line(src: &[u8]) -> (u8[], bool) {
+// Leaves inline `code` spans untouched (and leaves an unpaired final backtick literal via 0x08 sentinel).
+fn format_md_line(src: &[u8]) -> (u8[], u64[], bool) {
     mut out := u8[];
+    mut smap := u64[];
     mut i: u64 = 0;
     mut is_hd := false;
     // Strip ATX heading prefix (# / ## / ### / ####)
@@ -263,17 +314,22 @@ fn format_md_line(src: &[u8]) -> (u8[], bool) {
         }
     }
     while i < src.len() {
-        // Inline `code`: copy verbatim
+        // Inline `code`: copy verbatim when closed in this paragraph
         if src[i] == 96 {
             mut j := i + 1;
             while j < src.len() && src[j] != 96 { j += 1; }
-            if j < src.len() {
-                for k in i..(j + 1) { out.push(src[k]); }
+            if j < src.len() && j > i + 1 {
+                for k in i..(j + 1) { out.push(src[k]); smap.push(k); }
                 i = j + 1;
                 continue;
             }
+            // Unpaired literal backtick: encode as 0x08 so inline chipper treats it as literal '`'
+            out.push(8);
+            smap.push(i);
+            i += 1;
+            continue;
         }
-        // Markdown link [label](url) -> label
+        // Markdown link [label](url) -> 0x02 label 0x03
         if src[i] == 91 {
             mut rb := i + 1;
             while rb < src.len() && src[rb] != 93 && src[rb] != 10 { rb += 1; }
@@ -281,45 +337,108 @@ fn format_md_line(src: &[u8]) -> (u8[], bool) {
                 mut rp := rb + 2;
                 while rp < src.len() && src[rp] != 41 && src[rp] != 32 && src[rp] != 10 { rp += 1; }
                 if rp > rb + 2 && rp < src.len() && src[rp] == 41 {
-                    out.push(2);
-                    for k in (i + 1)..rb { out.push(src[k]); }
-                    out.push(3);
+                    out.push(2); smap.push(i);
+                    for k in (i + 1)..rb { out.push(src[k]); smap.push(k); }
+                    out.push(3); smap.push(rp);
                     i = rp + 1;
                     continue;
                 }
             }
         }
-        // **bold** -> bold
+        // **bold** -> 0x04 bold 0x05
         if i + 3 < src.len() && src[i] == 42 && src[i + 1] == 42 && src[i + 2] != 32 {
             mut j := i + 2;
             while j + 1 < src.len() && !(src[j] == 42 && src[j + 1] == 42) { j += 1; }
             if j + 1 < src.len() && j > i + 2 && src[j - 1] != 32 {
-                out.push(4);
-                for k in (i + 2)..j { out.push(src[k]); }
-                out.push(5);
+                out.push(4); smap.push(i);
+                for k in (i + 2)..j { out.push(src[k]); smap.push(k); }
+                out.push(5); smap.push(j + 1);
                 i = j + 2;
                 continue;
             }
         }
-        // *italic* -> italic (never match bullet "* ")
+        // *italic* -> 0x06 italic 0x07 (never match bullet "* ")
         if i + 2 < src.len() && src[i] == 42 && src[i + 1] != 32 && src[i + 1] != 42 {
             mut j := i + 1;
             while j < src.len() && src[j] != 42 { j += 1; }
             if j < src.len() && j > i + 1 && src[j - 1] != 32 {
-                out.push(6);
-                for k in (i + 1)..j { out.push(src[k]); }
-                out.push(7);
+                out.push(6); smap.push(i);
+                for k in (i + 1)..j { out.push(src[k]); smap.push(k); }
+                out.push(7); smap.push(j);
                 i = j + 1;
                 continue;
             }
         }
         out.push(src[i]);
+        smap.push(i);
         i += 1;
     }
-    (out, is_hd)
+    smap.push(src.len());
+    (out, smap, is_hd)
 }
 
-fn plain(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, end: u64,
+// Measure prose + inline mono code tokens accurately so inline code chips never clip on the right edge.
+fn wrap_prose_with_code(w: &mut ui_window::Window, clean: &[u8], width: i64, base_size: f64, base_wt: f64) -> (u64, u64)[] {
+    mut spans := (u64, u64)[];
+    n := clean.len();
+    if n == 0 { return spans; }
+    mut line_start: u64 = 0;
+    mut line_w: i64 = 0;
+    mut i: u64 = 0;
+    mut in_code := false;
+    while i < n {
+        // Consume one word/delimiter token (break at spaces, respecting backtick boundaries)
+        mut tok_start := i;
+        mut tok_end := i;
+        if clean[i] == 32 {
+            while tok_end < n && clean[tok_end] == 32 { tok_end += 1; }
+        } else {
+            while tok_end < n && clean[tok_end] != 32 {
+                if tok_end > tok_start && clean[tok_end] == 96 { break; }
+                tok_end += 1;
+                if clean[tok_end - 1] == 96 { break; }
+            }
+        }
+        // Measure token width in its actual font (mono + chip padding for code, sans for prose)
+        mut tok_w: i64 = 0;
+        mut next_in_code := in_code;
+        if tok_end == tok_start + 1 && clean[tok_start] == 96 {
+            if !in_code { tok_w = 5; } else { tok_w = 5; }
+            next_in_code = !in_code;
+        } else {
+            // Strip control markers for measurement
+            mut vis := u8[];
+            for k in tok_start..tok_end {
+                c := clean[k];
+                if c == 2 || c == 3 || c == 4 || c == 5 || c == 6 || c == 7 { continue; }
+                mut ch: u8 = c;
+                if ch == 8 { ch = 96; }
+                vis.push(ch);
+            }
+            if vis.len() > 0 {
+                s := vis.to_str() ?? "";
+                tok_w = if in_code { w.code_width(s) ?? 0 } else { w.label_width(s, base_size, base_wt) ?? 0 };
+            }
+        }
+        if line_w > 0 && line_w + tok_w > width && clean[tok_start] != 32 {
+            mut e := tok_start;
+            while e > line_start && clean[e - 1] == 32 { e -= 1; }
+            if e > line_start { spans.push((line_start, e)); }
+            line_start = tok_start;
+            line_w = if in_code { tok_w + 4 } else { tok_w };
+        } else {
+            line_w += tok_w;
+        }
+        in_code = next_in_code;
+        i = tok_end;
+    }
+    if line_start < n {
+        spans.push((line_start, n));
+    }
+    spans
+}
+
+fn plain(rows: &mut Row[], w: &mut ui_window::Window, msg: &ui_transcript::Message, first: u64, end: u64,
          style: ui_type::Style, width: i64, code: bool) {
     b := msg.text.bytes();
     if code {
@@ -343,7 +462,7 @@ fn plain(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, 
         return;
     }
 
-    // Prose: process paragraph by paragraph, resolving inline Markdown & collapsing file:/// URLs before wrapping.
+    // Prose: process paragraph by paragraph, tracking exact display->source offsets and multi-line inline code spans.
     mut at := first;
     while at <= end {
         if at == end && first != end { break; }
@@ -352,27 +471,79 @@ fn plain(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, 
         if stop == at {
             rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: "".text(), heading: false, user: msg.user, .. });
         } else {
-            (clean, is_hd) := format_md_line(b[at..stop]);
-            // Small safety margin only when inline code chips are present (mono glyphs are slightly wider than sans)
+            (clean, smap, is_hd) := format_md_line(b[at..stop]);
             mut ticks: u64 = 0;
             for k in clean.len() { if clean[k] == 96 { ticks += 1; } }
-            wrap_w := if ticks >= 2 { (width - 28).max(200) } else { width };
+            base_size: f64 = if is_hd { 16.0 } else { 15.0 };
+            base_wt: f64 = if is_hd { 600.0 } else { 400.0 };
             hd_style := if is_hd { ui_type::Style { px: 16.0 * w.scale, weight: 600.0, tabular: false } } else { style };
-            lines := w.layout(false, &clean, hd_style, wrap_w.f64() * w.scale);
-            if lines.len() == 0 {
-                rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: clean.text(), heading: false, user: msg.user, md_heading: is_hd, .. });
-            } else {
+
+            if ticks >= 2 {
+                spans := wrap_prose_with_code(w, &clean, width, base_size, base_wt);
+                mut open := false;
+                mut cur_st: u8 = 0;
                 mut li: u64 = 0;
-                for shaped in lines {
-                    mut l := shaped;
-                    mut s0 := l.start;
-                    e0 := l.end;
-                    // Trim leading wrap-boundary space on continuation lines
+                for sp in spans {
+                    mut s0 := sp.0;
+                    e0 := sp.1;
                     if li > 0 && s0 < e0 && clean[s0] == 32 { s0 += 1; }
+                    row_in := open;
+                    row_st := cur_st;
+                    for k in s0..e0 {
+                        ch := clean[k];
+                        if ch == 96 { open = !open; }
+                        else if !open {
+                            if ch == 2 || ch == 4 || ch == 6 { cur_st = ch; }
+                            else if ch == 3 || ch == 5 || ch == 7 { cur_st = 0; }
+                        }
+                    }
+                    row_out := open;
+                    src_base := smap[s0];
+                    mut rmap := u64[];
+                    for k in s0..(e0 + 1) { rmap.push(smap[k] - src_base); }
+                    shaped := w.layout(false, &clean[s0..e0], hd_style, 4096.0 * w.scale);
+                    mut l := ui_type::Line { start: 0, end: e0 - s0, advance: 0.0, clusters: [] };
+                    for sh in shaped { l = sh; break; }
                     localize(&mut l);
-                    text := clean[s0..e0].text();
-                    rows.push(Row { code: false, block: msg.block_id, start: at + 1, text, heading: false, user: msg.user, md_heading: is_hd, line: l, .. });
+                    rows.push(Row {
+                        code: false, block: msg.block_id, start: at + src_base + 1, text: clean[s0..e0].text(),
+                        heading: false, user: msg.user, md_heading: is_hd, code_in: row_in, code_out: row_out,
+                        style_in: row_st, src_map: rmap, line: l, ..
+                    });
                     li += 1;
+                }
+            } else {
+                lines := w.layout(false, &clean, hd_style, width.f64() * w.scale);
+                if lines.len() == 0 {
+                    rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: clean.text(), heading: false, user: msg.user, md_heading: is_hd, src_map: smap, .. });
+                } else {
+                    mut cur_st: u8 = 0;
+                    mut li: u64 = 0;
+                    for shaped in lines {
+                        mut l := shaped;
+                        mut s0 := l.start;
+                        e0 := l.end;
+                        if li > 0 && s0 < e0 && clean[s0] == 32 {
+                            s0 += 1;
+                            re := w.layout(false, &clean[s0..e0], hd_style, 4096.0 * w.scale);
+                            for sh in re { l = sh; break; }
+                        }
+                        row_st := cur_st;
+                        for k in s0..e0 {
+                            ch := clean[k];
+                            if ch == 2 || ch == 4 || ch == 6 { cur_st = ch; }
+                            else if ch == 3 || ch == 5 || ch == 7 { cur_st = 0; }
+                        }
+                        localize(&mut l);
+                        src_base := smap[s0];
+                        mut rmap := u64[];
+                        for k in s0..(e0 + 1) { rmap.push(smap[k] - src_base); }
+                        rows.push(Row {
+                            code: false, block: msg.block_id, start: at + src_base + 1, text: clean[s0..e0].text(),
+                            heading: false, user: msg.user, md_heading: is_hd, style_in: row_st, src_map: rmap, line: l, ..
+                        });
+                        li += 1;
+                    }
                 }
             }
         }
@@ -386,8 +557,6 @@ impl Reader {
     pub fn interrupt(&mut self) { self.spring = ui_motion::rest(); }
     pub fn moving(&self) -> bool { self.spring.active() }
 
-    // Keep precise trackpad deltas direct. Ease whole wheel notches only;
-    // logical pixel fractions survive across events and frame boundaries.
     pub fn wheel(&mut self, delta: f64, reduced: bool) -> bool {
         if !delta.is_finite() || delta == 0.0 { return false; }
         pixels := delta.clamp(-8.0, 8.0) * 72.0;
@@ -415,14 +584,31 @@ impl Reader {
         self.residual = total - whole.f64();
         if whole == 0 { return false; }
         if self.follow && whole > 0 { self.interrupt(); return false; }
-        p := self.shift + whole;
-        self.step = (p.f64() / 24.0).floor().i64();
-        self.shift = p - self.step * 24;
+        self.px_delta += whole;
         true
     }
 
-    // Locate the block in O(log n), then only shape neighboring messages.
-    fn rebuild(&mut self, w: &ui_window::Window, t: &ui_transcript::Transcript, width: i64, height: i64) {
+    fn row_y(&self, i: u64) -> i64 {
+        mut y := TOP_Y - self.shift;
+        for k in i.min(self.rows.len()) { y += self.rows[k].h; }
+        y
+    }
+
+    fn row_at_y(&self, y: i64) -> u64? {
+        if self.rows.len() == 0 { return None; }
+        mut cur := TOP_Y - self.shift;
+        for i in self.rows.len() {
+            nh := cur + self.rows[i].h;
+            if y >= cur && y < nh { return Some(i); }
+            cur = nh;
+        }
+        None
+    }
+
+    fn bottom(&self) -> i64 { TOP_Y + self.height.max(0) }
+
+    // Locate the block in O(log n), then only shape neighboring messages with exact variable-height pixel layout.
+    fn rebuild(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, width: i64, height: i64) {
         self.width = width;
         self.height = height;
         self.scale = w.scale;
@@ -430,61 +616,180 @@ impl Reader {
         self.rows.clear();
         self.above.clear();
         if t.len() == 0 || height < 24 || width < 1 { return; }
-        capacity := (height / 24).u64();
+
         mut at := if self.follow { t.len() - 1 } else { t.locate(self.block).min(t.len() - 1) };
         mut batch := Row[];
         msg := t.view(at);
         mut part := if (msg.language != "notice") && (msg.detail.len() > 0) && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
-        append(&mut batch, w, msg, part, width, continues_borg_turn(t, at), at > 0 && !t.view(at - 1).user && t.view(at - 1).detail.len() == 0 && t.view(at - 1).language.len() == 0);
+        append(&mut batch, w, t, at, part, width);
         mut last := at;
         mut tail := part;
-        mut index := batch.len().i64() - capacity.i64();
-        if !self.follow {
+
+        // Prepend messages if following and batch height doesn't yet fill viewport + header buffer
+        if self.follow {
+            mut total_h: i64 = 0;
+            for r in &batch { total_h += r.h; }
+            while total_h < height + 80 && (at > 0 || part > 0) {
+                if part > 0 { part -= 1; }
+                else { at -= 1; part = t.view(at).last_part(); }
+                mut previous := Row[];
+                append(&mut previous, w, t, at, part, width);
+                for r in &previous { total_h += r.h; }
+                for r in batch { previous.push(r); }
+                batch = previous;
+            }
+        }
+
+        // Find anchor index in batch
+        mut index: i64 = 0;
+        if self.follow {
+            mut acc: i64 = 0;
+            mut si: i64 = batch.len().i64();
+            while si > 0 && acc < height {
+                si -= 1;
+                acc += batch[si.u64()].h;
+            }
+            index = si;
+            self.shift = if acc > height { acc - height } else { 0 };
+        } else {
             index = 0;
             for i in batch.len() {
                 if batch[i].start <= self.offset { index = i.i64(); }
             }
         }
-        index += self.step;
-        self.step = 0;
+
+        // Apply row steps (Up/Down/PageUp/PageDown/focus)
+        if self.step != 0 {
+            index += self.step;
+            self.step = 0;
+            self.shift = 0;
+        }
+
+        // Apply smooth pixel delta (wheel / pan) across variable row heights
+        mut p := self.shift + self.px_delta;
+        self.px_delta = 0;
+        while p < 0 {
+            if index <= 0 {
+                if at > 0 || part > 0 {
+                    if part > 0 { part -= 1; }
+                    else { at -= 1; part = t.view(at).last_part(); }
+                    mut previous := Row[];
+                    append(&mut previous, w, t, at, part, width);
+                    index += previous.len().i64();
+                    for r in batch { previous.push(r); }
+                    batch = previous;
+                } else {
+                    p = 0;
+                    self.interrupt();
+                    break;
+                }
+            }
+            if index > 0 {
+                index -= 1;
+                p += batch[index.u64()].h;
+            }
+        }
         while index < 0 && (at > 0 || part > 0) {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := Row[];
-            append(&mut previous, w, t.view(at), part, width, continues_borg_turn(t, at), at > 0 && !t.view(at - 1).user && t.view(at - 1).detail.len() == 0 && t.view(at - 1).language.len() == 0);
+            append(&mut previous, w, t, at, part, width);
             index += previous.len().i64();
             for r in batch { previous.push(r); }
             batch = previous;
         }
-        if index < 0 { self.shift = 0; self.interrupt(); index = 0; }
-        // Keep one extra row for sub-row travel without reshaping each frame.
-        while batch.len() < index.u64() + capacity + 1 {
+        if index < 0 { index = 0; p = 0; self.interrupt(); }
+
+        // Advance forward while p >= current row's height
+        while true {
+            while index.u64() >= batch.len() {
+                if tail < t.view(last).last_part() { tail += 1; }
+                else if last + 1 < t.len() { last += 1; tail = 0; }
+                else { break; }
+                append(&mut batch, w, t, last, tail, width);
+            }
+            if index.u64() >= batch.len() { break; }
+            rh := batch[index.u64()].h;
+            if p < rh { break; }
+            p -= rh;
+            index += 1;
+        }
+        self.shift = p.max(0);
+
+        // Ensure at least 72px of rows precede `index` for smooth glass refraction under header
+        mut pre_h: i64 = 0;
+        for k in index.u64().min(batch.len()) { pre_h += batch[k].h; }
+        while pre_h < 72 && (at > 0 || part > 0) {
+            if part > 0 { part -= 1; }
+            else { at -= 1; part = t.view(at).last_part(); }
+            mut previous := Row[];
+            append(&mut previous, w, t, at, part, width);
+            for r in &previous { pre_h += r.h; }
+            index += previous.len().i64();
+            for r in batch { previous.push(r); }
+            batch = previous;
+        }
+
+        // Fill downward to cover viewport height + 24px buffer
+        mut vis_h: i64 = -self.shift;
+        mut k := index.u64();
+        while k < batch.len() { vis_h += batch[k].h; k += 1; }
+        while vis_h < height + 24 {
             if tail < t.view(last).last_part() { tail += 1; }
             else if last + 1 < t.len() { last += 1; tail = 0; }
             else { break; }
-            append(&mut batch, w, t.view(last), tail, width, continues_borg_turn(t, last), last > 0 && !t.view(last - 1).user && t.view(last - 1).detail.len() == 0 && t.view(last - 1).language.len() == 0);
+            old_n := batch.len();
+            append(&mut batch, w, t, last, tail, width);
+            for j in old_n..batch.len() { vis_h += batch[j].h; }
         }
-        self.follow = last + 1 == t.len() && tail == t.view(last).last_part() && index.u64() + capacity >= batch.len();
-        if self.follow { self.shift = 0; self.interrupt(); }
-        start := index.u64().min(batch.len() - batch.len().min(capacity));
+
+        // Clamp bottom so we never scroll past the end of the transcript
+        at_end := last + 1 == t.len() && tail == t.view(last).last_part();
+        if at_end && vis_h <= height {
+            self.follow = true;
+            self.interrupt();
+            mut acc: i64 = 0;
+            mut si: i64 = batch.len().i64();
+            while si > 0 && acc < height {
+                si -= 1;
+                acc += batch[si.u64()].h;
+            }
+            index = si;
+            self.shift = if acc > height { acc - height } else { 0 };
+        } else {
+            self.follow = false;
+        }
+
+        mut start := index.u64().min(if batch.len() > 0 { batch.len() - 1 } else { 0 });
+        if batch[start].spacer && start + 1 < batch.len() {
+            start += 1;
+            self.shift = 0;
+        }
         self.block = batch[start].block;
         self.offset = batch[start].start;
-        ab_from := if start >= 2 { start - 2 } else { 0 };
+
+        // Collect preceding rows (up to ~72px) into self.above and visible rows into self.rows
+        mut ab_from := start;
+        mut ab_h: i64 = 0;
+        while ab_from > 0 && ab_h < 72 {
+            ab_from -= 1;
+            ab_h += batch[ab_from].h;
+        }
+        mut used: i64 = -self.shift;
         mut j: u64 = 0;
         for r in batch {
-            if j >= ab_from && j < start { self.above.push(r); }
-            else if j >= start && j <= start + capacity { self.rows.push(r); }
+            if j >= ab_from && j < start {
+                self.above.push(r);
+            } else if j >= start && used < height + 24 {
+                used += r.h;
+                self.rows.push(r);
+            }
             j += 1;
         }
     }
 
-    fn bottom(&self) -> i64 { TOP_Y + self.height.max(0) / 24 * 24 }
-    fn shown(&self) -> u64 {
-        limit := self.height.max(0) / 24;
-        self.rows.len().min(if self.shift == 0 { limit.u64() } else { limit.u64() + 1 })
-    }
+    fn shown(&self) -> u64 { self.rows.len() }
 
-    // Traverse message metadata, not shaped lines. Start at the visible edge.
     pub fn cycle(&mut self, t: &ui_transcript::Transcript, back: bool) {
         if self.rows.len() == 0 || t.len() == 0 { return; }
         mut i := if self.target != 0 { t.locate(self.target) }
@@ -512,16 +817,18 @@ impl Reader {
     }
 
     pub fn visible(&self) -> bool {
-        for i in self.shown() {
-            if self.shift != 0 && (i == 0 || i.i64() == self.height / 24) { continue; }
+        mut cur := TOP_Y - self.shift;
+        for i in self.rows.len() {
             row := &self.rows[i];
-            if row.heading && (row.code || row.inspect || row.toggle) && row.block == self.target { return true; }
+            if cur >= TOP_Y && cur + row.h <= self.bottom() {
+                if row.heading && (row.code || row.inspect || row.toggle) && row.block == self.target { return true; }
+            }
+            cur += row.h;
         }
         false
     }
 
     pub fn focus(&mut self, block: u64) {
-        // Keep the clicked heading in the same place as details expand below it.
         for i in self.rows.len() {
             if self.rows[i].block == block { self.step = -i.i64(); break; }
         }
@@ -538,8 +845,7 @@ impl Reader {
     pub fn selectable(&self, x: i64, y: i64, width: i64) -> bool {
         left := (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left || x >= left + self.width { return false; }
-        i := ((y - TOP_Y + self.shift) / 24).u64();
-        if i >= self.shown() { return false; }
+        let Some(i) = self.row_at_y(y) else { return false; };
         row := &self.rows[i];
         !row.heading && !row.picture && !row.spacer && row.text.len() == row.line.end
     }
@@ -547,8 +853,9 @@ impl Reader {
     pub fn select(&mut self, x: i64, y: i64, width: i64, start: bool) -> bool {
         left := (width - self.width) / 2;
         if self.shown() == 0 || (start && !self.selectable(x, y, width)) { return false; }
-        row := &self.rows[((y - TOP_Y + self.shift).max(0) / 24).u64().min(self.shown() - 1)];
-        if row.heading || row.picture || row.text.len() != row.line.end { return false; }
+        i := self.row_at_y(y) ?? (if y < TOP_Y { 0 } else { self.shown() - 1 });
+        row := &self.rows[i];
+        if row.heading || row.picture || row.spacer || row.text.len() != row.line.end { return false; }
         dx := (x - left).f64() * self.scale;
         mut caret: u64 = 0;
         if let Some(v) = &row.visual {
@@ -567,7 +874,8 @@ impl Reader {
             hit.click(&row.line, dx, false);
             caret = hit.caret();
         }
-        p := Point { block: row.block, byte: row.start - 1 + caret };
+        src_off := disp_to_src(row, caret);
+        p := Point { block: row.block, byte: row.start - 1 + src_off };
         if start { self.fixed = p; self.dragging = true; }
         moved := p.block != self.head.block || p.byte != self.head.byte;
         self.head = p;
@@ -583,8 +891,6 @@ impl Reader {
         true
     }
 
-    // SDL's primary touch contact also arrives as a synthetic mouse.
-    // A heading is only a tap after release over the same block.
     pub fn touch(&mut self, x: f64, y: f64, width: i64) -> bool {
         if y < TOP_Y.f64() || y >= self.bottom().f64() { return false; }
         self.touching = true;
@@ -611,53 +917,134 @@ impl Reader {
     pub fn heading(&self, x: i64, y: i64, width: i64) -> u64 {
         left := (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left || x >= left + self.width { return 0; }
-        i := ((y - TOP_Y + self.shift) / 24).u64();
-        if i < self.rows.len() && self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
+        let Some(i) = self.row_at_y(y) else { return 0; };
+        if self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
         0
     }
 
-    fn draw_prose_inline(w: &mut ui_window::Window, x: i64, y: i64, width: i64, text: &str, rgb: u32, md_heading: bool) {
+    fn draw_tool_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, fade: f64) {
+        chev := if row.tool_expanded { "−" } else { "›" };
+        w.label(left, y, 14, chev, 0xa39a9e, 12.5, 450.0);
+        mut cx := left + 14;
+        end_x := left + width;
+        if row.tool_name.len() > 0 && cx < end_x {
+            nw := (w.label_width(&row.tool_name, 12.5, 450.0) ?? 64).min(end_x - cx);
+            w.label(cx, y, nw + 2, &row.tool_name, 0xa39a9e, 12.5, 450.0);
+            cx += nw + 10;
+        }
+        // Color ONLY status dot + word for Failed / Running / Cancelled; hide "Done"
+        st_lbl := if row.tool_status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
+            else if row.tool_status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
+            else if row.tool_status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" }
+            else { "" };
+        if st_lbl.len() > 0 && cx + 16 < end_x {
+            st_col: u32 = if row.tool_status == borg_proto::TOOL_STATUS_FAILED { 0xff7b88 }
+                else if row.tool_status == borg_proto::TOOL_STATUS_RUNNING { 0x5cc8fa }
+                else { 0xf0ad32 };
+            w.pill(ui_geometry::Rect { x: cx, y: y - 7, w: 5, h: 5 }, st_col, 0.95 * fade, st_col, 0.95 * fade, 0, 0.0);
+            cx += 10;
+            sw := (w.label_width(st_lbl, 12.5, 520.0) ?? 44).min(end_x - cx);
+            w.label(cx, y, sw + 2, st_lbl, st_col, 12.5, 520.0);
+            cx += sw + 10;
+        }
+        if row.tool_meta.len() > 0 && cx < end_x {
+            w.label(cx, y, end_x - cx, &row.tool_meta, 0xa39a9e, 12.5, 450.0);
+        }
+    }
+
+    fn draw_prose_inline(w: &mut ui_window::Window, x: i64, y: i64, width: i64, text: &str, rgb: u32,
+                         md_heading: bool, code_in: bool, code_out: bool, style_in: u8, fade: f64) {
         b := text.bytes();
         if b.len() == 0 { return; }
         base_size: f64 = if md_heading { 16.0 } else { 15.0 };
         base_wt: f64 = if md_heading { 600.0 } else { 400.0 };
         base_rgb: u32 = if md_heading { 0xf5efee } else { rgb };
 
-        mut has_special := false;
-        mut ticks: u64 = 0;
+        mut has_special := code_in || code_out || style_in != 0;
         for k in b.len() {
             c := b[k];
-            if c == 96 { ticks += 1; }
-            if c == 2 || c == 4 || c == 6 { has_special = true; }
+            if c == 96 || c == 8 || (c >= 2 && c <= 7) { has_special = true; break; }
         }
-        chip_ticks := ticks >= 2;
-        if !has_special && !chip_ticks {
+        if !has_special {
             w.label(x, y, width, text, base_rgb, base_size, base_wt);
             return;
         }
+
         mut cx := x;
         mut i: u64 = 0;
+        mut in_code := code_in;
+        mut cur_st := style_in;
         end_x := x + width;
         while i < b.len() && cx < end_x {
-            c := b[i];
-            if chip_ticks && c == 96 {
-                mut j := i + 1;
+            if !in_code && cur_st != 0 {
+                end_m: u8 = cur_st + 1;
+                mut j := i;
+                while j < b.len() && b[j] != end_m && b[j] != 96 { j += 1; }
+                seg := b[i..j].to_str() ?? "";
+                rem := end_x - cx;
+                if seg.len() > 0 && rem > 0 {
+                    if cur_st == 2 {
+                        w.label(cx, y, rem, seg, 0x7cb7ff, base_size, 450.0);
+                        sw := (w.label_width(seg, base_size, 450.0) ?? 0).min(rem);
+                        if sw > 2 { w.fill_alpha(ui_geometry::Rect { x: cx, y: y + 2, w: sw, h: 1 }, 0x7cb7ff, 0.42 * fade); }
+                        cx += sw;
+                    } else if cur_st == 4 {
+                        w.label(cx, y, rem, seg, 0xf5efee, base_size, 620.0);
+                        cx += w.label_width(seg, base_size, 620.0) ?? 0;
+                    } else {
+                        w.label(cx, y, rem, seg, 0xcfc3c7, base_size, 400.0);
+                        cx += w.label_width(seg, base_size, 400.0) ?? 0;
+                    }
+                }
+                if j < b.len() && b[j] == end_m {
+                    cur_st = 0;
+                    i = j + 1;
+                } else {
+                    i = j;
+                    if i < b.len() && b[i] == 96 { in_code = true; i += 1; }
+                }
+                continue;
+            }
+            if in_code {
+                // Render inline code span until closing backtick (or end of line if continuing onto next line)
+                mut j := i;
                 while j < b.len() && b[j] != 96 { j += 1; }
-                if j < b.len() && j > i + 1 && b[i + 1] != 32 && b[j - 1] != 32 {
-                    code_str := b[i + 1..j].to_str() ?? "";
-                    cw := (w.code_width(code_str) ?? 0).max(8);
-                    chip_w := (cw + 10).min(end_x - cx);
-                    if chip_w > 6 {
-                        w.card(ui_geometry::Rect { x: cx, y: y - 13, w: chip_w, h: 18 }, 5.0, 4.0, 1.0,
-                            0x261f24, 0.58, 0x1f191d, 0.58, 0xffffff, 0.11);
-                        w.code(cx + 5, y, chip_w - 8, code_str, 0xf2c8a2);
+                code_str := b[i..j].to_str() ?? "";
+                if code_str.len() > 0 {
+                    cw := (w.code_width(code_str) ?? 0).max(6);
+                    chip_w := (cw + 8).min(end_x - cx);
+                    if chip_w > 4 {
+                        // Quiet borderless frosted chip (no wireframe outline!)
+                        w.card(ui_geometry::Rect { x: cx, y: y - 13, w: chip_w, h: 18 }, 5.0, 4.0, 0.0,
+                            0xffffff, 0.020 * fade, 0xffffff, 0.016 * fade, 0, 0.0);
+                        w.code(cx + 4, y, chip_w - 6, code_str, 0xefd2b8);
                     }
                     next_b := if j + 1 < b.len() { b[j + 1] } else { 0 };
-                    gap: i64 = if next_b == 0 || next_b == 32 || is_punct_after_chip(next_b) { 0 } else { 2 };
+                    gap: i64 = if next_b == 39 { 2 } else { 0 };
                     cx += chip_w + gap;
-                    i = j + 1;
-                    continue;
                 }
+                if j < b.len() && b[j] == 96 {
+                    in_code = false;
+                    i = j + 1;
+                } else {
+                    i = j;
+                }
+                continue;
+            }
+            c := b[i];
+            if c == 96 {
+                in_code = true;
+                i += 1;
+                continue;
+            }
+            if c == 8 {
+                rem := end_x - cx;
+                if rem > 0 {
+                    w.label(cx, y, rem, "`", base_rgb, base_size, base_wt);
+                    cx += w.label_width("`", base_size, base_wt) ?? 0;
+                }
+                i += 1;
+                continue;
             }
             if c == 2 {
                 mut j := i + 1;
@@ -667,7 +1054,7 @@ impl Reader {
                 if seg.len() > 0 && rem > 0 {
                     w.label(cx, y, rem, seg, 0x7cb7ff, base_size, 450.0);
                     sw := (w.label_width(seg, base_size, 450.0) ?? 0).min(rem);
-                    if sw > 2 { w.fill_alpha(ui_geometry::Rect { x: cx, y: y + 2, w: sw, h: 1 }, 0x7cb7ff, 0.42); }
+                    if sw > 2 { w.fill_alpha(ui_geometry::Rect { x: cx, y: y + 2, w: sw, h: 1 }, 0x7cb7ff, 0.42 * fade); }
                     cx += sw;
                 }
                 i = if j < b.len() { j + 1 } else { b.len() };
@@ -699,7 +1086,7 @@ impl Reader {
             }
             if c == 3 || c == 5 || c == 7 { i += 1; continue; }
             mut next := i + 1;
-            while next < b.len() && b[next] != 2 && b[next] != 3 && b[next] != 4 && b[next] != 5 && b[next] != 6 && b[next] != 7 && !(chip_ticks && b[next] == 96) {
+            while next < b.len() && b[next] != 2 && b[next] != 3 && b[next] != 4 && b[next] != 5 && b[next] != 6 && b[next] != 7 && b[next] != 8 && b[next] != 96 {
                 next += 1;
             }
             seg := b[i..next].to_str() ?? "";
@@ -718,7 +1105,7 @@ impl Reader {
         height := bottom - TOP_Y;
         app.images.prepare(w);
         t := &app.transcript;
-        if self.step != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
+        if self.step != 0 || self.px_delta != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
             self.rebuild(w, t, width, height);
         }
         forward := before(self.fixed, self.head);
@@ -727,33 +1114,12 @@ impl Reader {
         mut count: u64 = 0;
         if self.shown() == 0 { return; }
         shown_n := self.shown();
-        y_base: i64 = TOP_Y + 14;
 
-        // Pass 0: Draw the 2 preceding rows strictly clipped inside the floating header band (y=12..54)
-        // so scrolled transcript content refracts organically through the Liquid Glass header with ZERO guillotined feet!
-        if self.above.len() > 0 {
-            w.clip_rows(12, 42);
-            an := self.above.len();
-            for ai in an {
-                ar := &self.above[ai];
-                if ar.spacer || ar.picture { continue; }
-                ay := y_base - self.shift - (an - ai).i64() * 24;
-                if ar.heading {
-                    atint: u32 = if ar.tint != 0 { ar.tint } else if ar.user { 0x4aa3ff } else { 0xf27d24 };
-                    w.label(left, ay, width, &ar.text, atint, 12.5, 500.0);
-                } else if ar.code {
-                    w.code(left, ay, width, &ar.text, 0xdfd5d4);
-                } else {
-                    Reader::draw_prose_inline(w, left, ay, width, &ar.text, 0xe8e0df, ar.md_heading);
-                }
-            }
-            w.unclip();
-        }
+        // Single continuous transcript pass from y=12..bottom-4 so content runs seamlessly behind the
+        // Liquid Glass header lip (visible curved refraction + smooth edge dissolve y=54..72!).
+        w.clip_rows(12, (bottom - 12 - 4).max(1));
 
-        // Clip readable transcript cleanly below header shadow (y=62..bottom-4)
-        w.clip_rows(TOP_Y - 10, (bottom - (TOP_Y - 10) - 4).max(1));
-
-        // Pass 1: Draw unified G2 squircle cards for User prompts & Code/Output blocks
+        // Pass 1: Unified G2 squircle cards for User prompts & Code/Output blocks (with linear-gamma corrected borders!)
         mut bi: u64 = 0;
         while bi < shown_n {
             r0 := &self.rows[bi];
@@ -761,7 +1127,6 @@ impl Reader {
             blk := r0.block;
             is_user_blk := r0.user;
             is_code_blk := r0.code && (!r0.heading || r0.output || r0.source);
-            is_tool_row := r0.code && r0.heading && !r0.output && !r0.source;
             mut bj := bi + 1;
             while bj < shown_n && self.rows[bj].block == blk && !self.rows[bj].spacer {
                 if self.rows[bj].code && !self.rows[bj].heading { break; }
@@ -770,89 +1135,120 @@ impl Reader {
             if is_code_blk {
                 bj = bi + 1;
                 while bj < shown_n && self.rows[bj].block == blk && self.rows[bj].code && !self.rows[bj].spacer { bj += 1; }
-                y0 := y_base - self.shift + bi.i64() * 24 - 17;
-                y1 := y_base - self.shift + (bj.i64() - 1) * 24 + 8;
+                y0 := self.row_y(bi) - 3;
+                y1 := self.row_y(bj - 1) + self.rows[bj - 1].h + 2;
                 bg_top: u32 = if r0.output { 0x181316 } else { 0x1d171b };
                 bg_bot: u32 = if r0.output { 0x141013 } else { 0x171216 };
                 w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(26) },
-                    10.0, 4.0, 1.0, bg_top, 0.68, bg_bot, 0.68, 0xffffff, 0.09);
+                    10.0, 4.0, 1.0, bg_top, 0.68, bg_bot, 0.68, 0xffffff, 0.014);
             } else if is_user_blk {
-                y0 := y_base - self.shift + bi.i64() * 24 - 17;
-                y1 := y_base - self.shift + (bj.i64() - 1) * 24 + 8;
+                // If user message continues above the viewport, run card up under header (no fake top corners mid-message!)
+                cont_above := bi == 0 && self.above.len() > 0 && self.above[self.above.len() - 1].block == blk;
+                y0 := if cont_above { -6 } else { self.row_y(bi) - 3 };
+                y1 := self.row_y(bj - 1) + self.rows[bj - 1].h + 2;
                 w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(28) },
-                    12.0, 4.0, 1.0, 0x201a26, 0.70, 0x191420, 0.70, 0xffffff, 0.10);
+                    12.0, 4.0, 1.0, 0x201a26, 0.70, 0x191420, 0.70, 0xffffff, 0.016);
                 w.card(ui_geometry::Rect { x: left - 9, y: y0 + 13, w: 3, h: ((y1 - y0) - 26).max(8) },
                     1.5, 2.0, 0.0, 0x4aa3ff, 0.95, 0x2563eb, 0.95, 0, 0.0);
-            } else if is_tool_row {
-                prev_tool := bi > 0 && self.rows[bi - 1].code && self.rows[bi - 1].heading && !self.rows[bi - 1].output && !self.rows[bi - 1].source;
-                next_tool := bi + 1 < shown_n && self.rows[bi + 1].code && self.rows[bi + 1].heading && !self.rows[bi + 1].output && !self.rows[bi + 1].source;
-                if prev_tool || next_tool {
-                    y0 := y_base - self.shift + bi.i64() * 24 - 14;
-                    w.fill_alpha(ui_geometry::Rect { x: left - 6, y: y0, w: 1, h: 24 }, 0xffffff, 0.14);
-                }
             }
             bi = bj;
         }
 
-        // Pass 2: Draw text, selections, inline code chips, and headings cleanly on top
+        // Pass 2a: Preceding scrolled rows above TOP_Y (continuous refraction behind header glass + dissolve fade)
+        if self.above.len() > 0 {
+            mut ay_top := TOP_Y - self.shift;
+            mut ai := self.above.len();
+            while ai > 0 {
+                ai -= 1;
+                ar := &self.above[ai];
+                ay_top -= ar.h;
+                if ar.spacer || ar.picture || ay_top + ar.h <= 12 { continue; }
+                a_off: i64 = if ar.tool_row { 14 } else { 17 };
+                ay := ay_top + a_off;
+                fade := 0.42 + 0.58 * smoothstep(54.0, 72.0, ay.f64());
+                w.set_text_alpha(fade);
+                if ar.tool_row {
+                    Reader::draw_tool_row(w, left, ay, width, ar, fade);
+                } else if ar.heading {
+                    atint: u32 = if ar.tint != 0 { ar.tint } else if ar.user { 0x4aa3ff } else { 0xf27d24 };
+                    w.label(left, ay, width, &ar.text, atint, 12.5, 600.0);
+                } else if ar.code {
+                    w.code(left, ay, width, &ar.text, 0xdfd5d4);
+                } else {
+                    Reader::draw_prose_inline(w, left, ay, width, &ar.text, 0xe8e0df, ar.md_heading, ar.code_in, ar.code_out, ar.style_in, fade);
+                }
+            }
+            w.set_text_alpha(1.0);
+        }
+
+        // Pass 2b: Visible transcript rows with smooth header-edge dissolve (y=54..72)
+        mut cur_y := TOP_Y - self.shift;
         for i in shown_n {
             row := &self.rows[i];
+            row_top := cur_y;
+            cur_y += row.h;
             if row.spacer { continue; }
             if row.picture {
                 if (i == 0 || row.start == 1) && count < 12 {
                     count += 1;
                     let Some(m) = app.transcript.get(app.transcript.locate(row.block)) else { continue; };
                     if let Some(img) = app.images.find(m.blob) {
-                        top := (y_base - 17) - self.shift + (i.i64() + 1 - row.start.i64()) * 24;
+                        top := row_top - (row.start.i64() - 1) * 24;
                         w.picture(img, left, top, width, m.image_rows.i64() * 24, self.bottom());
                     } else { app.fetch_image(m.blob); }
                 }
                 continue;
             }
-            y := y_base - self.shift + i.i64() * 24;
+            r_off: i64 = if row.tool_row { 14 } else { 17 };
+            y := row_top + r_off;
+            fade := if y < 72 { 0.42 + 0.58 * smoothstep(54.0, 72.0, y.f64()) } else { 1.0 };
+            w.set_text_alpha(fade);
             action := if row.inspect { "Inspect" } else if row.html { "Open isolated view" } else { "Edit cell" };
             if w.accessible && row.text.len() > 0 {
                 title := if row.source || row.inspect { f"{row.text} · {action}" } else { row.text.to_string() };
                 w.describe(if row.heading { .Heading } else { .Label }, &title, "",
-                    row.heading && self.target != 0 && row.block == self.target, left, y - 17, width, 24);
+                    row.heading && self.target != 0 && row.block == self.target, left, row_top, width, row.h);
             }
             if row.block >= a.block && row.block <= b.block && (a.block != b.block || a.byte != b.byte) {
                 if !row.heading && !row.picture {
                     first := row.start - 1;
-                    lo := if a.block == row.block { a.byte.max(first) - first } else { 0 };
-                    hi := if b.block == row.block { b.byte.max(first) - first } else { row.line.end };
-                    if let Some(v) = &row.visual {
-                        for c in &v.clusters {
-                            if c.start >= hi || c.end <= lo { continue; }
-                            x := (c.x / w.scale).round().i64();
-                            end := ((c.x + c.advance) / w.scale).round().i64().min(width);
-                            if end > x { w.fill(ui_geometry::Rect { x: left + x, y: y - 16, w: end - x, h: 22 }, 0x432b38); }
+                    row_src_end := first + disp_to_src(row, row.line.end);
+                    sel_lo := if a.block == row.block { a.byte } else { first };
+                    sel_hi := if b.block == row.block { b.byte } else { row_src_end };
+                    if sel_hi > first && sel_lo < row_src_end {
+                        lo := src_to_disp(row, sel_lo.max(first) - first);
+                        hi := src_to_disp(row, sel_hi.min(row_src_end) - first);
+                        if let Some(v) = &row.visual {
+                            for c in &v.clusters {
+                                if c.start >= hi || c.end <= lo { continue; }
+                                sx := (c.x / w.scale).round().i64();
+                                send := ((c.x + c.advance) / w.scale).round().i64().min(width);
+                                if send > sx { w.fill(ui_geometry::Rect { x: left + sx, y: y - 16, w: send - sx, h: 22 }, 0x432b38); }
+                            }
+                        } else {
+                            sx := edge(&row.line, lo, w.scale);
+                            send := edge(&row.line, hi, w.scale).min(width);
+                            if send > sx { w.fill(ui_geometry::Rect { x: left + sx, y: y - 16, w: send - sx, h: 22 }, 0x432b38); }
                         }
-                    } else {
-                        x := edge(&row.line, lo, w.scale);
-                        end := edge(&row.line, hi, w.scale).min(width);
-                        if end > x { w.fill(ui_geometry::Rect { x: left + x, y: y - 16, w: end - x, h: 22 }, 0x432b38); }
                     }
                 }
             }
             if row.heading {
                 if self.target != 0 && row.block == self.target {
-                    w.card(ui_geometry::Rect { x: left - 12, y: y - 16, w: width + 24, h: 23 }, 6.0, 4.0, 1.0,
+                    w.card(ui_geometry::Rect { x: left - 12, y: row_top, w: width + 24, h: row.h }, 6.0, 4.0, 1.0,
                         0x2a1e24, 0.96, 0x22181d, 0.96, 0xf27d24, 0.55);
-                    w.fill(ui_geometry::Rect { x: left - 12, y: y - 15, w: 3, h: 21 }, 0xf27d24);
+                    w.fill(ui_geometry::Rect { x: left - 12, y: row_top + 1, w: 3, h: row.h - 2 }, 0xf27d24);
                 }
-                is_tool_row := row.code && !row.output && !row.source;
-                tint: u32 = if row.tint != 0 { row.tint } else if row.user { 0x4aa3ff }
-                    else if row.source { 0xe0d6d4 } else { 0xf27d24 };
-                label: i64 = if row.html { 120 } else if row.source || row.inspect { 56 } else { 0 };
-                if is_tool_row {
-                    // Sleek quiet tool rail row (12.5px weight 450, never shouting in semibold!)
-                    w.label(left + 4, y, width - 4 - label, &row.text, tint, 12.5, 450.0);
+                if row.tool_row {
+                    Reader::draw_tool_row(w, left, y, width, row, fade);
                 } else {
+                    tint: u32 = if row.tint != 0 { row.tint } else if row.user { 0x4aa3ff }
+                        else if row.source { 0xe0d6d4 } else { 0xf27d24 };
+                    label: i64 = if row.html { 120 } else if row.source || row.inspect { 56 } else { 0 };
                     w.label(left, y, width - label, &row.text, tint, 12.5, 600.0);
-                }
-                if label > 0 {
-                    w.label(left + width - label, y, label, action, 0xf27d24, 12.5, 550.0);
+                    if label > 0 {
+                        w.label(left + width - label, y, label, action, 0xf27d24, 12.5, 550.0);
+                    }
                 }
             } else if let Some(v) = &row.visual {
                 w.shaped(left, y, width, &row.key, &v.image, 0xe8e0df);
@@ -861,9 +1257,10 @@ impl Reader {
             } else if row.code {
                 w.code(left, y, width, &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
             } else {
-                Reader::draw_prose_inline(w, left, y, width, &row.text, 0xe8e0df, row.md_heading);
+                Reader::draw_prose_inline(w, left, y, width, &row.text, 0xe8e0df, row.md_heading, row.code_in, row.code_out, row.style_in, fade);
             }
         }
+        w.set_text_alpha(1.0);
         w.unclip();
     }
 }

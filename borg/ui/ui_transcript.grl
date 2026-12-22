@@ -20,6 +20,8 @@ pub struct Message {
     // Byte starts after the first fragment. Common short messages need none.
     pub cuts: u64[] = [],
     pub detail: string = "".to_string(),
+    pub tool_name: string = "".to_string(),
+    pub tool_meta: string = "".to_string(),
     pub status: u16 = 0,
     pub level: u16 = 0,
     pub expanded: bool = false
@@ -188,23 +190,49 @@ fn notice_label(code: &[u8]) -> string {
     "Notice".to_string()
 }
 
+fn humanize_tool(raw: &str) -> string {
+    mut s := raw;
+    if s.starts_with("mcp_borg_agent_") { s = s[15..]; }
+    else if s.starts_with("mcp_") { s = s[4..]; }
+    b := s.bytes();
+    mut out := u8[];
+    for i in b.len() {
+        mut ch := b[i];
+        if ch == 95 { ch = 32; }
+        if i == 0 && ch >= 97 && ch <= 122 { ch -= 32; }
+        out.push(ch);
+    }
+    if out.len() == 0 { return "Tool".to_string(); }
+    out.text()
+}
+
 // Tool and diff previews stay distinct from runnable sources. Never surface thinking.
 fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
     if block.has_tool_call_card() {
         c := block.tool_call_card();
         status := c.status().u16();
-        state := if status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
-            else if status == borg_proto::TOOL_STATUS_SUCCEEDED { "Done" }
-            else if status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
-            else if status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" } else { "Pending" };
-        mut title := f"{c.tool_name()} · {state}";
-        if c.has_exit_code() { title.append(&f" · exit {c.exit_code()}"); }
+        mut tname := humanize_tool(c.tool_name());
+        sum := c.summary();
+        if sum.len() > 0 && sum.len() <= 54 && sum != c.tool_name() {
+            tname.append("  ");
+            tname.append(sum);
+        }
+        mut meta := "".to_string();
+        if c.has_exit_code() && c.exit_code() != 0 { meta.append(&f"exit {c.exit_code()}"); }
         if c.has_duration_ms() {
             dms := c.duration_ms();
-            if dms < 1000 { title.append(&f" · {dms} ms"); }
-            else if dms < 60000 { title.append(&f" · {dms / 1000}.{(dms % 1000) / 100} s"); }
-            else { title.append(&f" · {dms / 60000}m {(dms % 60000) / 1000}s"); }
+            if meta.len() > 0 { meta.append("  "); }
+            if dms < 1000 { meta.append(&f"{dms} ms"); }
+            else if dms < 60000 { meta.append(&f"{dms / 1000}.{(dms % 1000) / 100} s"); }
+            else { meta.append(&f"{dms / 60000}m {(dms % 60000) / 1000}s"); }
         }
+        state := if status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
+            else if status == borg_proto::TOOL_STATUS_SUCCEEDED { "" }
+            else if status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
+            else if status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" } else { "Pending" };
+        mut title := tname.to_string();
+        if state.len() > 0 { title.append(&f" · {state}"); }
+        if meta.len() > 0 { title.append(&f" · {meta}"); }
         mut text := if c.input_preview().len() > 0 && c.input_preview().starts_with(c.summary()) && c.input_preview() != c.summary() {
             "".text()
         } else { c.summary().to_string() };
@@ -219,9 +247,9 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             text.append(c.output_preview());
         }
         if c.input_preview().starts_with("--- ") {
-            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, status, streaming, .. });
+            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, tool_name: tname, tool_meta: meta, status, streaming, .. });
         }
-        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, status, streaming, .. });
+        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, tool_name: tname, tool_meta: meta, status, streaming, .. });
     }
     if block.has_diff_hunk() {
         d := block.diff_hunk();
