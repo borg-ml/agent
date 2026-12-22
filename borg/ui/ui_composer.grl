@@ -381,7 +381,7 @@ impl Composer {
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64,
-        btn_top: u32, btn_bot: u32, btn_ink: u32, caret_col: u32, btn_brd: u32) -> i64 {
+        btn_top: u32, btn_bot: u32, caret_col: u32, btn_brd: u32) -> i64 {
         bottom := self.prepare(w, span);
         width := self.width;
         x := self.left;
@@ -473,17 +473,35 @@ impl Composer {
             }
         }
 
-        // Always-capsule Send / Steer / Review pill with hue-matched top-lit rim
+        // Sleek translucent tinted-glass Send / Steer / Review capsule matching + New session & header pills
         action := if app.pending { "Pending" } else if code { "Review" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { "Steer" } else { "Send" };
         btn_inset: i64 = 9;
-        btn_w: i64 = 74;
+        btn_w: i64 = 72;
         btn_h: i64 = 32;
         btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, dock_r.y + dock_r.h - btn_inset - btn_h, btn_w, btn_h);
-        btn_alpha: f64 = if app.pending { 0.42 } else { 0.96 };
-        w.pill(btn_r, btn_top, btn_alpha, btn_bot, btn_alpha, btn_brd, 0.55);
+        has_input := display.len() > 0 || self.image.bytes.len() > 0 || code;
+        hover_btn := !app.pending && px > 0.0 && py > 0.0 && ui_geometry::contains(btn_r, px.i64(), py.i64());
+        if app.pending {
+            w.pill(btn_r, 0xffffff, 0.04, 0xffffff, 0.025, 0xffffff, 0.10);
+            aw := w.label_width(action, 13.0, 520.0) ?? 48;
+            w.label(btn_r.x + (btn_r.w - aw) / 2, btn_r.y + 21, btn_r.w - 8, action, 0x8e8388, 13.0, 520.0);
+        } else if has_input {
+            ta: f64 = if hover_btn { 0.34 } else { 0.24 };
+            ba: f64 = if hover_btn { 0.21 } else { 0.14 };
+            ra: f64 = if hover_btn { 0.78 } else { 0.56 };
+            w.pill(btn_r, btn_top, ta, btn_bot, ba, btn_brd, ra);
+            aw := w.label_width(action, 13.0, 580.0) ?? 38;
+            w.label(btn_r.x + (btn_r.w - aw) / 2, btn_r.y + 21, btn_r.w - 8, action, 0xfaf4f1, 13.0, 580.0);
+        } else {
+            ta: f64 = if hover_btn { 0.20 } else { 0.11 };
+            ba: f64 = if hover_btn { 0.12 } else { 0.06 };
+            ra: f64 = if hover_btn { 0.52 } else { 0.28 };
+            w.pill(btn_r, btn_top, ta, btn_bot, ba, btn_brd, ra);
+            txt_col: u32 = if hover_btn { 0xf6ede8 } else { 0xd8cdd2 };
+            aw := w.label_width(action, 13.0, 550.0) ?? 38;
+            w.label(btn_r.x + (btn_r.w - aw) / 2, btn_r.y + 21, btn_r.w - 8, action, txt_col, 13.0, 550.0);
+        }
         w.describe(.Button, action, "", false, btn_r.x, btn_r.y, btn_r.w, btn_r.h);
-        aw := w.label_width(action, 13.5, 600.0) ?? 38;
-        w.label(btn_r.x + (btn_r.w - aw) / 2, btn_r.y + 21, btn_r.w - 8, action, btn_ink, 13.5, 600.0);
 
         if app.error.len() > 0 {
             w.label(dock_r.x + 16, height - 15, width, &app.error, 0xff7b88, 12.5, 550.0);

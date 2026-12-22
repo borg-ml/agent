@@ -145,16 +145,16 @@ fn mode_name(m: ui_glass::Mode) -> &static str {
     }
 }
 
-// Explicit WCAG AA/AAA button palette (top_rgb, bot_rgb, ink_rgb, caret_rgb, brd_rgb)
-fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32, u32) {
+// Mode-tinted translucent glass button palette (top_rgb, bot_rgb, caret_rgb, brd_rgb)
+fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32) {
     match m {
-        .Ready     => (0xf27d24, 0xdc6418, 0x140f10, 0xf27d24, 0xffc08a),
-        .Streaming => (0xf27d24, 0xdc6418, 0x140f10, 0xf27d24, 0xffc08a),
-        .Thinking  => (0x7c4dff, 0x5b3ce0, 0xffffff, 0x9b7bff, 0xb9a2ff),
-        .Tool      => (0x38bdf8, 0x0ea5e9, 0x0b1218, 0x38bdf8, 0x8cd8ff),
-        .Approval  => (0xf0ad32, 0xd98e1a, 0x140f10, 0xf0ad32, 0xffe0a0),
-        .Listening => (0xd62d44, 0xb51c33, 0xffffff, 0xe5384f, 0xff8fa0),
-        .Error     => (0xd62d44, 0xb51c33, 0xffffff, 0xe5384f, 0xff8fa0)
+        .Ready     => (0xf27d24, 0xdc6418, 0xf27d24, 0xffb570),
+        .Streaming => (0xf27d24, 0xdc6418, 0xf27d24, 0xffb570),
+        .Thinking  => (0x8b6bff, 0x6246ea, 0x9b7bff, 0xc4b5fd),
+        .Tool      => (0x38bdf8, 0x0ea5e9, 0x38bdf8, 0x8cd8ff),
+        .Approval  => (0xf0ad32, 0xd98e1a, 0xf0ad32, 0xffe0a0),
+        .Listening => (0xe5384f, 0xb51c33, 0xe5384f, 0xff8fa0),
+        .Error     => (0xe5384f, 0xb51c33, 0xe5384f, 0xff8fa0)
     }
 }
 
@@ -469,7 +469,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 chat := if editing { width } else { pane.left(width) };
-                (btn_t, btn_b, btn_ink, caret_c, btn_brd) := mode_button_style(cur_mode);
+                (btn_t, btn_b, caret_c, btn_brd) := mode_button_style(cur_mode);
                 m_lbl := mode_name(cur_mode);
 
                 // ---- Layer 0: Base scene (transcript + team pane + animated bottom mode aurora) ----
@@ -494,9 +494,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
 
                 if chat > 0 {
                     if editing {
-                        cell.paint(w, app, true, width, btn_t, btn_b, btn_ink, caret_c, btn_brd);
+                        cell.paint(w, app, true, width, btn_t, btn_b, caret_c, btn_brd);
                     } else {
-                        drafts[draft].paint(w, app, reader.target == 0, chat, btn_t, btn_b, btn_ink, caret_c, btn_brd);
+                        drafts[draft].paint(w, app, reader.target == 0, chat, btn_t, btn_b, caret_c, btn_brd);
                     }
                 }
 
@@ -559,8 +559,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     albl := "F8  Review";
                     alw := (w.label_width(albl, 12.5, 600.0) ?? 64) + 22;
                     arx := right_cursor - alw;
-                    w.pill(rect(arx, 19, alw, 28), 0xffb830, 0.94, 0xe36d17, 0.94, 0xffe0a0, 0.55);
-                    w.label(arx + 11, 37, alw - 16, albl, 0x140f10, 12.5, 600.0);
+                    w.pill(rect(arx, 19, alw, 28), 0xf0ad32, 0.22, 0xd98e1a, 0.13, 0xffe0a0, 0.56);
+                    w.label(arx + 11, 37, alw - 16, albl, 0xfff4e0, 12.5, 580.0);
                     w.describe(.Button, "Review approval (F8)", "", false, arx, 19, alw, 28);
                     right_cursor = arx - 12;
                 }
