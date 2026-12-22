@@ -267,6 +267,13 @@ impl Picker {
         Some(at)
     }
 
+    pub fn hover_key(&self, x: i64, y: i64) -> u64 {
+        if !self.open() { return 0; }
+        if ui_geometry::contains(self.close_rect, x, y) { return 1; }
+        if Some(idx) := self.row_at(x, y) { return 10 + idx; }
+        0
+    }
+
     pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
         if !self.open() { return .Default; }
         if ui_geometry::contains(self.close_rect, x, y) || self.row_at(x, y).is_some() {

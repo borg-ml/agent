@@ -1128,6 +1128,25 @@ impl Reader {
         true
     }
 
+    pub fn hover_key(&self, x: i64, y: i64, width: i64) -> u64 {
+        if self.jump_rect.w > 0 && ui_geometry::contains(self.jump_rect, x, y) { return 1; }
+        if self.sb_track.w > 0 {
+            hit := ui_geometry::Rect { x: self.sb_track.x - 8, y: self.sb_track.y, w: self.sb_track.w + 16, h: self.sb_track.h };
+            if ui_geometry::contains(hit, x, y) { return 2; }
+        }
+        cp := self.copy_at(x, y);
+        if cp != 0 { return 100000 + cp; }
+        left := (width - self.width) / 2;
+        if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
+        Some(i) := self.row_at_y(y) else { return 0; };
+        row := &self.rows[i];
+        if row.group_row { return 200000 + row.block; }
+        if row.heading && (row.tool_row || row.borg_badge || row.user || row.code || row.inspect || row.toggle) {
+            return 300000 + row.block;
+        }
+        0
+    }
+
     pub fn interactive_at(&self, x: i64, y: i64, width: i64) -> bool {
         if self.jump_rect.w > 0 && ui_geometry::contains(self.jump_rect, x, y) { return true; }
         if self.sb_track.w > 0 {

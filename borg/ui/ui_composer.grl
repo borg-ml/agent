@@ -839,6 +839,34 @@ impl Composer {
         self.hit_hint(x, y) != HINT_NONE
     }
 
+    pub fn hover_key(&self, app: &ui_sessions::Browser, x: i64, y: i64) -> u64 {
+        if app.pending || self.composing() { return 0; }
+        h := &self.hits;
+        if h.status.w > 0 && ui_geometry::contains(h.status, x, y) { return 1; }
+        if h.team.w > 0 && ui_geometry::contains(h.team, x, y) { return 2; }
+        if h.model.w > 0 && ui_geometry::contains(h.model, x, y) { return 3; }
+        if h.effort.w > 0 && ui_geometry::contains(h.effort, x, y) { return 4; }
+        if h.speed.w > 0 && ui_geometry::contains(h.speed, x, y) { return 5; }
+        if h.access.w > 0 && ui_geometry::contains(h.access, x, y) { return 6; }
+        if h.context.w > 0 && ui_geometry::contains(h.context, x, y) { return 7; }
+        if h.attach.w > 0 && ui_geometry::contains(h.attach, x, y) { return 8; }
+        if h.runtime.w > 0 && ui_geometry::contains(h.runtime, x, y) { return 9; }
+        if h.image_remove.w > 0 && ui_geometry::contains(h.image_remove, x, y) { return 10; }
+        if h.error.w > 0 && ui_geometry::contains(h.error, x, y) { return 11; }
+        if h.deny.w > 0 && ui_geometry::contains(h.deny, x, y) { return 12; }
+        if h.allow_once.w > 0 && ui_geometry::contains(h.allow_once, x, y) { return 13; }
+        if h.allow_session.w > 0 && ui_geometry::contains(h.allow_session, x, y) { return 14; }
+        if h.review_btn.w > 0 && ui_geometry::contains(h.review_btn, x, y) { return 15; }
+        hid := self.hit_hint(x, y);
+        if hid != HINT_NONE { return 20 + hid.u64(); }
+        dock_right := self.left + self.width + 16;
+        dock_bot := self.top - 14 + self.count.i64() * 22 + 28;
+        btn_x := dock_right - 9 - 74;
+        btn_y := dock_bot - 9 - 32;
+        if x >= btn_x && x <= btn_x + 74 && y >= btn_y && y <= btn_y + 32 { return 50; }
+        0
+    }
+
     pub fn pointer(&self, app: &ui_sessions::Browser, x: i64, y: i64) -> ui_window::Pointer {
         if app.pending || self.composing() { return .Default; }
         if self.over_strip(x, y) { return .Hand; }

@@ -215,9 +215,26 @@ struct Atlas {
     texture: u32 = 0, unavailable: bool = false, tiles: []Tile = [], next: [64]u64 = [0; 64]
 }
 
+const LABEL_CAP: u64 = 1536;
+const LABEL_BUCKETS: u64 = 4096;
+
 struct Label {
+    hash: u64,
     text: string, visual: bool, code: bool, color: bool, px: f64, weight: f64, optical_pt: f64,
     texture: u32, w: i64, h: i64, left: i64, top: i64, advance: f64
+}
+
+fn label_hash(text: &str, style: ui_type::Style, code: bool, visual: bool) -> u64 {
+    mut h: u64 = 0xcbf29ce484222325;
+    h = (h ^ (if code { 1u64 } else { 0u64 })).wrap_mul(0x100000001b3);
+    h = (h ^ (if visual { 2u64 } else { 0u64 })).wrap_mul(0x100000001b3);
+    h = (h ^ style.px.to_bits()).wrap_mul(0x100000001b3);
+    h = (h ^ style.weight.to_bits()).wrap_mul(0x100000001b3);
+    h = (h ^ style.optical_pt.to_bits()).wrap_mul(0x100000001b3);
+    for b in text.bytes() {
+        h = (h ^ b.u64()).wrap_mul(0x100000001b3);
+    }
+    h
 }
 
 $copy pub enum Pointer { Default, Text, Split, Hand }
@@ -247,7 +264,7 @@ pub struct Window {
     pub height: i64 = 740,
     pub scale: f64 = 1.0,
     font: []u8, mono: []u8, fallback: []u8, rtl: []u8, emoji: []u8,
-    labels: []Label, next: u64 = 0
+    labels: []Label, label_buckets: []u32 = [], next: u64 = 0
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -458,6 +475,7 @@ impl Window {
             if scale != self.scale {
                 for l in &self.labels { gui_vk_destroy_texture(self.vk, l.texture); }
                 self.labels = [];
+                self.label_buckets.clear();
                 self.next = 0;
                 self.clear_cells();
             }
@@ -658,15 +676,62 @@ impl Window {
         self.contrast = !self.contrast;
         unsafe { for l in &self.labels { gui_vk_destroy_texture(self.vk, l.texture); } }
         self.labels = [];
+        self.label_buckets.clear();
         self.next = 0;
         self.clear_cells();
     }
 
-    fn lookup(&self, text: &str, style: ui_type::Style, code: bool, visual: bool) -> u64? {
+    fn rebuild_buckets(&mut self) {
+        self.label_buckets.clear();
+        for _ in LABEL_BUCKETS { self.label_buckets.push(0); }
+        mask := LABEL_BUCKETS - 1;
         for i in self.labels.len() {
-            l := &self.labels[i];
-            if l.code == code && l.visual == visual && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text {
-                return Some(i);
+            mut b := self.labels[i].hash & mask;
+            for _ in 32 {
+                if self.label_buckets[b] == 0 {
+                    self.label_buckets[b] = (i + 1).u32();
+                    break;
+                }
+                b = (b + 1) & mask;
+            }
+        }
+    }
+
+    fn index_insert(&mut self, slot: u64, h: u64) {
+        if self.label_buckets.len() != LABEL_BUCKETS {
+            self.rebuild_buckets();
+            return;
+        }
+        mask := LABEL_BUCKETS - 1;
+        mut b := h & mask;
+        for _ in 32 {
+            v := self.label_buckets[b];
+            if v == 0 || v == (slot + 1).u32() {
+                self.label_buckets[b] = (slot + 1).u32();
+                return;
+            }
+            b = (b + 1) & mask;
+        }
+        self.rebuild_buckets();
+    }
+
+    fn lookup(&self, text: &str, style: ui_type::Style, code: bool, visual: bool) -> u64? {
+        if self.labels.len() == 0 { return None; }
+        if self.label_buckets.len() == LABEL_BUCKETS {
+            h := label_hash(text, style, code, visual);
+            mask := LABEL_BUCKETS - 1;
+            mut b := h & mask;
+            for _ in 32 {
+                v := self.label_buckets[b];
+                if v == 0 { return None; }
+                i := (v - 1).u64();
+                if i < self.labels.len() {
+                    l := &self.labels[i];
+                    if l.hash == h && l.code == code && l.visual == visual && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text {
+                        return Some(i);
+                    }
+                }
+                b = (b + 1) & mask;
             }
         }
         None
@@ -693,19 +758,23 @@ impl Window {
             pixels := if adjusted.len() == 0 { &run.rgba } else { &adjusted };
             tex := gui_vk_create_texture(self.vk, run.w.u32(), run.h.u32(), pixels.cptr());
             if tex == 0 { return None; }
+            h := label_hash(text, style, code, visual);
             label := Label {
-                code, visual, color: is_color, text: text.to_string(),
+                hash: h, code, visual, color: is_color, text: text.to_string(),
                 px: style.px, weight: style.weight, optical_pt: style.optical_pt,
                 texture: tex, w: run.w, h: run.h, left: run.left, top: run.top, advance: run.advance
             };
-            if self.labels.len() < 256 {
+            if self.labels.len() < LABEL_CAP {
+                slot := self.labels.len();
                 self.labels.push(label);
-                return Some(self.labels.len() - 1);
+                self.index_insert(slot, h);
+                return Some(slot);
             }
             slot := self.next;
             gui_vk_destroy_texture(self.vk, self.labels[slot].texture);
             self.labels[slot] = label;
             self.next = (slot + 1) % self.labels.len();
+            self.rebuild_buckets();
             Some(slot)
         }
     }

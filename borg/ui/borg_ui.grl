@@ -391,6 +391,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     w.resize();
     mut pane := ui_team::Pane { .. };
     mut picker := ui_picker::new();
+    mut last_hover_key: u64 = 0;
     mut back_rect := rect(0, 0, 0, 0);
     mut title_rect := rect(0, 0, 0, 0);
     mut path_rect := rect(0, 0, 0, 0);
@@ -661,7 +662,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             return true;
         }
-        if e.kind == 0x20e || e.kind == 0x20f { app.dirty = true; }
+        if e.kind == 0x20e || e.kind == 0x20f { if e.kind == 0x20f { last_hover_key = 0; } app.dirty = true; }
         if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
             w.resize();
             reader.touching = false;
@@ -675,64 +676,82 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             x := e.x.i64();
             y := e.y.i64();
             mut shape := ui_window::Pointer::Default;
+            mut hkey: u64 = 0;
             if app.accounts.open {
                 shape = app.accounts.pointer(x, y, w.width, w.height);
             } else if app.images.preview != 0 {
-                if y >= 64 || (y < 50 && x >= w.width-80) { shape = .Hand; }
+                if y >= 64 || (y < 50 && x >= w.width-80) { shape = .Hand; hkey = 1; }
             } else if terminal.visible {
                 shape = terminal.pointer(x, y, w.width);
             } else if consent.serial != 0 {
-                shape = consent.pointer(x, y);
-                app.dirty = true;
+                btn := consent.hit_button(x, y);
+                if btn != ui_review::BTN_NONE { shape = .Hand; hkey = 100 + btn.u64(); }
             } else if reading && editing && app.reviewing() {
-                shape = review.pointer(x, y);
-                app.dirty = true;
+                btn := review.hit_button(x, y);
+                if btn != ui_review::BTN_NONE { shape = .Hand; hkey = 200 + btn.u64(); }
             } else if !reading || search.open {
                 st_r := search_trigger(w.width);
                 acc_r := accounts_button(w.width);
                 act_r := actions_button(w.width);
                 sc_r := search_close_button(w.width);
-                if !app.creating && (ui_rows::hit(list, x, y).is_some() ||
-                    (search.open && ui_geometry::contains(sc_r, x, y)) ||
-                    (!search.open && st_r.w > 0 && ui_geometry::contains(st_r, x, y)) ||
-                    (!search.open && act_r.w > 0 && ui_geometry::contains(act_r, x, y)) ||
-                    (!search.open && app.online && acc_r.w > 0 && ui_geometry::contains(acc_r, x, y)) ||
-                    (!search.open && app.online && ui_geometry::contains(new_button(w.width), x, y))) {
-                    shape = .Hand;
+                if !app.creating {
+                    if search.open && ui_geometry::contains(sc_r, x, y) { shape = .Hand; hkey = 301; }
+                    else if !search.open && st_r.w > 0 && ui_geometry::contains(st_r, x, y) { shape = .Hand; hkey = 302; }
+                    else if !search.open && act_r.w > 0 && ui_geometry::contains(act_r, x, y) { shape = .Hand; hkey = 303; }
+                    else if !search.open && app.online && acc_r.w > 0 && ui_geometry::contains(acc_r, x, y) { shape = .Hand; hkey = 304; }
+                    else if !search.open && app.online && ui_geometry::contains(new_button(w.width), x, y) { shape = .Hand; hkey = 305; }
+                    else if Some(ri) := ui_rows::hit(list, x, y) { shape = .Hand; hkey = 1000 + ri; }
                 }
-                app.dirty = true;
             } else if picker.open() {
                 shape = picker.pointer(x, y);
                 picker.hover(x, y);
-                app.dirty = true;
+                pk := picker.hover_key(x, y);
+                if pk != 0 { hkey = 5000 + pk; }
             } else if !app.reviewing() && consent.serial == 0 {
                 if editing {
                     shape = cell.pointer(app, x, y);
-                    app.dirty = true;
+                    ck := cell.hover_key(app, x, y);
+                    if ck != 0 { hkey = 6000 + ck; }
                 } else {
                     chat := pane.left(w.width);
                     if pane.open && y >= 50 && x >= chat - 6 {
                         shape = pane.pointer(w.width, x, y);
+                        if pane.hit_close(x, y) { hkey = 7001; }
+                        else if Some(ai) := pane.hit_row(x, y) { hkey = 7100 + ai; }
                     } else if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, x, y) {
-                        shape = .Hand;
+                        shape = .Hand; hkey = 8001;
                     } else if hdr_actions_rect.w > 0 && ui_geometry::contains(hdr_actions_rect, x, y) {
-                        shape = .Hand;
+                        shape = .Hand; hkey = 8002;
                     } else if path_rect.w > 0 && ui_geometry::contains(path_rect, x, y) {
-                        shape = .Hand;
+                        shape = .Hand; hkey = 8003;
                     } else if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, x, y) {
-                        shape = .Hand;
+                        shape = .Hand; hkey = 8004;
                     } else if title_rect.w > 0 && ui_geometry::contains(title_rect, x, y) {
-                        shape = .Hand;
+                        shape = .Hand; hkey = 8005;
                     } else if chat > 0 && x < chat {
-                        if !drafts[draft].composing() && drafts[draft].over_strip(x, y) { shape = .Hand; }
-                        else if !drafts[draft].composing() && reader.interactive_at(x, y, chat) { shape = .Hand; }
-                        else if reader.selectable(x, y, chat) { shape = .Text; }
-                        else { shape = drafts[draft].pointer(app, x, y); }
+                        ck := drafts[draft].hover_key(app, x, y);
+                        if ck != 0 {
+                            shape = .Hand;
+                            hkey = 9000 + ck;
+                        } else {
+                            rk := reader.hover_key(x, y, chat);
+                            if rk != 0 {
+                                if !drafts[draft].composing() && reader.interactive_at(x, y, chat) { shape = .Hand; }
+                                hkey = 100000 + rk;
+                            } else if reader.selectable(x, y, chat) {
+                                shape = .Text;
+                            } else {
+                                shape = drafts[draft].pointer(app, x, y);
+                            }
+                        }
                     }
-                    app.dirty = true;
                 }
             }
             w.cursor(shape);
+            if hkey != last_hover_key {
+                last_hover_key = hkey;
+                app.dirty = true;
+            }
             continue;
         }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 || e.kind == 0x403 || e.kind == 0x703 {
