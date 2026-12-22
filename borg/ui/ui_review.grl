@@ -61,15 +61,15 @@ impl Review {
         width := (w.width - 48).min(780);
         x := (w.width - width) / 2;
         if self.serial != 0 {
-            w.label(x, 34, width, "Approval request", 0xe4e9ef, 18.0, 600.0);
-            w.label(x, 67, width, "Review before allowing this action.", 0xffb28a, 15.0, 550.0);
-            w.label(x, 91, width, "Request text is untrusted.", 0xffb28a, 14.0, 450.0);
+            w.label(x, 34, width, "Approval request", 0xe8e0df, 18.0, 600.0);
+            w.label(x, 67, width, "Review before allowing this action.", 0xf0ad32, 15.0, 550.0);
+            w.label(x, 91, width, "Request text is untrusted.", 0xf0ad32, 14.0, 450.0);
         } else {
-            w.label(x, 34, width, &f"Review   /   {app.review_runtime}", 0xe4e9ef, 18.0, 600.0);
-            w.label(x, 67, width, "Runs locally as you. Not sandboxed.", 0xffb28a, 15.0, 550.0);
-            w.label(x, 91, width, "Source and output shared in session.", 0xffb28a, 14.0, 450.0);
+            w.label(x, 34, width, &f"Review   /   {app.review_runtime}", 0xe8e0df, 18.0, 600.0);
+            w.label(x, 67, width, "Runs locally as you. Not sandboxed.", 0xf0ad32, 15.0, 550.0);
+            w.label(x, 91, width, "Source and output shared in session.", 0xf0ad32, 14.0, 450.0);
         }
-        w.label(x, 116, width, "Escaped: non-ASCII, controls, backslashes", 0x97a5b5, 13.0, 400.0);
+        w.label(x, 116, width, "Escaped: non-ASCII, controls, backslashes", 0x95878b, 13.0, 400.0);
         if w.accessible {
             warning := if self.serial != 0 { "Approval request. Request text is untrusted." } else { "Runs locally as you. Not sandboxed. Source and output shared in session." };
             w.describe(.Heading, warning, "", false, x, 12, width, 104);
@@ -84,11 +84,11 @@ impl Review {
             l := &lines[i];
             y := 150 + i.i64() * 22;
             offset := self.start + l.start;
-            if offset > 0 && self.bytes[offset - 1] != 10 { w.label(x, y, 16, "↪", 0x97a5b5, 13.0, 400.0); }
+            if offset > 0 && self.bytes[offset - 1] != 10 { w.label(x, y, 16, "↪", 0x95878b, 13.0, 400.0); }
             if w.accessible && l.end > l.start {
                 w.describe(.Label, &part[l.start..l.end].text(), "", false, x+16, y-16, width-16, 22);
             }
-            if l.advance > (width - 16).f64() * w.scale || !w.code(x + 16, y, width - 16, &part[l.start..l.end].text(), 0xe4e9ef) { ok = false; }
+            if l.advance > (width - 16).f64() * w.scale || !w.code(x + 16, y, width - 16, &part[l.start..l.end].text(), 0xe8e0df) { ok = false; }
         }
         self.shown = ok && count == lines.len() && end == self.bytes.len();
         self.next = if !ok { self.start } else if count < lines.len() { self.start + lines[count].start } else { end };
@@ -98,6 +98,6 @@ impl Review {
             else { "PgDn   Next    Home   Restart    Esc   Back" }
         } else if !ok { "Cannot display review   ·   Esc   Edit" } else if self.shown { "F5   Run once      Home   Restart      Esc   Edit" } else { "PgDn   Next      Home   Restart      Esc   Edit" };
         w.describe(.Status, hint, "", true, x, w.height-40, width, 28);
-        w.label(x, w.height - 22, width, hint, 0x76dfc2, 14.0, 550.0);
+        w.label(x, w.height - 22, width, hint, 0xf27d24, 14.0, 550.0);
     }
 }

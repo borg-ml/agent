@@ -185,23 +185,23 @@ impl Terminal {
                 if !s.pty.done { s.pty.resize(rows, cols); }
             }
             w.begin("Local terminal");
-            w.fill(ui_geometry::Rect { x: 0, y: 0, w: w.width+1, h: w.height+1 }, 0x101419);
+            w.fill(ui_geometry::Rect { x: 0, y: 0, w: w.width+1, h: w.height+1 }, 0x120f10);
             label := if s.pty.done { "Shell exited" } else if s.blocked { "Input stopped" } else { "Local terminal" };
             if s.screen.offset() > 0 {
                 status := if w.width < 445 { f"↑ {s.screen.offset()}    Shift+End   Live" }
                     else { f"{label}    ↑ {s.screen.offset()}    Shift+End   Live" };
                 w.describe(.Status, &status, "", true, 16, 12, w.width-32, 30);
-                w.label(16, 32, w.width-138, &status, 0x76dfc2, 16.0, 550.0);
+                w.label(16, 32, w.width-138, &status, 0xf27d24, 16.0, 550.0);
             } else {
                 w.describe(.Status, label, "", true, 16, 12, w.width-32, 30);
-                w.label(16, 32, w.width-138, label, 0x76dfc2, 16.0, 550.0);
+                w.label(16, 32, w.width-138, label, 0xf27d24, 16.0, 550.0);
             }
-            w.label(w.width-112, 32, 100, "F7   Return", 0x97a5b5, 14.0, 450.0);
-            w.divider(48, 0x384351);
+            w.label(w.width-112, 32, 100, "F7   Return", 0x95878b, 14.0, 450.0);
+            w.divider(48, 0x3f2f36);
             s.screen.paint(w, !s.pty.done);
             if let Some(t) = thumb(&s.screen) {
                 w.fill(ui_geometry::Rect { x: w.width-9, y: 56+t.start.round().i64(), w: 4, h: t.length.round().i64() },
-                    if s.grab >= 0.0 { 0x76dfc2 } else { 0x566576 });
+                    if s.grab >= 0.0 { 0xf27d24 } else { 0x57444c });
             }
             if w.present() && self.presented == 0 { self.presented = ui_window::ticks(); }
         }

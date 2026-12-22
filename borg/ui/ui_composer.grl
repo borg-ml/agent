@@ -5,6 +5,7 @@ use ui_attachment;
 use ui_geometry;
 use ui_type;
 use ui_window;
+use ui_glass;
 use ui_sessions;
 use borg_types;
 
@@ -166,18 +167,15 @@ impl Composer {
         w.layout(code, bytes, style, width)
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64) -> i64 {
+    pub fn prepare(&mut self, w: &ui_window::Window, span: i64) -> i64 {
         width := (span - 48).min(780);
         x := (span - width) / 2;
         height := w.height;
         s := w.scale;
         code := self.runtime.len() > 0;
         style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * s, weight: 400.0, tabular: false };
-        // New transcript output should not reshape an unchanged draft.
         if self.layout_scale != s || self.width != width || self.composing() || self.display[..] != self.editor.text() {
             next := self.editor.display();
-            // Only reuse whole paragraphs: kerning, ligatures and wrapping
-            // can change before the edit. LF also covers complete CRLFs.
             mut start: u64 = 0;
             if self.layout_scale == s && self.width == width && self.lines.len() > 0 {
                 for i in next.len().min(self.display.len()) {
@@ -185,7 +183,7 @@ impl Composer {
                     if next[i] == 10 { start = i + 1; }
                 }
             }
-            tail := self.tail(w, next[start..], start, style, (width - 86).f64() * s);
+            tail := self.tail(w, next[start..], start, style, (width - 96).f64() * s);
             if start == 0 || tail.len() == 0 { self.lines = tail; }
             else {
                 while self.lines.len() > 0 && self.lines[self.lines.len()-1].start >= start { self.lines.pop(); }
@@ -195,8 +193,34 @@ impl Composer {
             self.layout_scale = s;
             self.width = width;
         }
-        display := self.display[..];
         self.left = x;
+        a := self.editor.anchor();
+        b := self.editor.caret();
+        marked := self.composing();
+        begin := a.min(b);
+        caret := if marked { begin + self.clause.start } else { b };
+        mut focus: u64 = 0;
+        for i in self.lines.len() {
+            if self.lines[i].start <= caret { focus = i; }
+        }
+        count := self.lines.len().min(if code { ((height - 220).max(44) / 22).u64().min(12) } else { 4 }).max(1);
+        self.count = count;
+        self.editor.first = self.editor.first.min(focus).min(self.lines.len().max(count) - count);
+        if focus >= self.editor.first + count { self.editor.first = focus + 1 - count; }
+        self.top = height - 56 - count.i64() * 22;
+        if code || self.image.bytes.len() > 0 { self.top - 48 } else { self.top - 22 }
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64,
+        btn_top: u32, btn_bot: u32, btn_ink: u32, caret_col: u32) -> i64 {
+        bottom := self.prepare(w, span);
+        width := self.width;
+        x := self.left;
+        height := w.height;
+        s := w.scale;
+        code := self.runtime.len() > 0;
+        count := self.count;
+        display := self.display[..];
         a := self.editor.anchor();
         b := self.editor.caret();
         marked := self.composing();
@@ -207,31 +231,36 @@ impl Composer {
         for i in self.lines.len() {
             if self.lines[i].start <= caret { focus = i; }
         }
-        count := self.lines.len().min(if code { ((height - 220).max(44) / 22).u64().min(12) } else { 4 }).max(1);
-        self.count = count;
-        // Keep the same viewport while the caret moves between visible rows.
-        self.editor.first = self.editor.first.min(focus).min(self.lines.len().max(count) - count);
-        if focus >= self.editor.first + count { self.editor.first = focus + 1 - count; }
-        self.top = height - 49 - count.i64() * 22;
         if w.accessible {
             name := if code { "Code" } else { "Message" };
-            w.describe_editor(name, display, &self.lines, selected, caret, focused, x, self.top, width-80, count.i64()*22);
+            w.describe_editor(name, display, &self.lines, selected, caret, focused, x, self.top, width-88, count.i64()*22);
         }
-        w.fill(rect(x - 10, self.top - 8, width + 20, count.i64() * 22 + 16), 0x1d252e);
+
+        // Floating Liquid Glass Composer Dock (refract transcript & bottom mode-color aurora underneath!)
+        dock_r := rect(x - 16, self.top - 14, width + 32, count.i64() * 22 + 28);
+        (px, py) := w.pointer_pos();
+        lx := if px > 0.0 { dock_r.x.f64() + dock_r.w.f64() * 0.5 + (px - (dock_r.x.f64() + dock_r.w.f64() * 0.5)) * 0.35 }
+            else { dock_r.x.f64() + dock_r.w.f64() * 0.5 };
+        ly := if py > 0.0 { dock_r.y.f64() + dock_r.h.f64() * 0.5 + (py - (dock_r.y.f64() + dock_r.h.f64() * 0.5)) * 0.35 }
+            else { dock_r.y.f64() + dock_r.h.f64() * 0.35 };
+        w.glass(dock_r, 22.0, 4.0, ui_glass::dock(), lx, ly, 0.42);
+
+        // Switch to Layer 1: crisp typography & controls above Liquid Glass (mode badge now lives cleanly in header!)
+        w.set_layer(1);
         if code {
             title := if self.runtime == "python" { "python   ·   Tab changes runtime" }
                 else if self.runtime == "javascript" { "javascript   ·   Tab changes runtime" }
                 else { "typescript   ·   Tab changes runtime" };
-            w.label(x, self.top - 20, width, title, 0x76dfc2, 13.0, 550.0);
+            w.label(x, self.top - 24, width, title, 0xf27d24, 13.0, 550.0);
         }
         if self.image.bytes.len() != 0 {
             format := if self.image.jpeg { "JPEG" } else { "PNG" };
             badge := f"{format}  {self.image.width}×{self.image.height}   ·   Ctrl+Delete   Remove";
-            w.label(x, self.top - 20, width, &badge, 0x76dfc2, 13.0, 550.0);
-            w.describe(.Label, &badge, "", false, x, self.top - 38, width, 22);
+            w.label(x, self.top - 24, width, &badge, 0xf27d24, 13.0, 550.0);
+            w.describe(.Label, &badge, "", false, x, self.top - 42, width, 22);
         }
         if display.len() == 0 {
-            w.label(x + 3, self.top + 16, width - 90, if code { "Enter code…" } else { "Message Borg…" }, 0x97a5b5, 15.0, 400.0);
+            w.label(x + 7, self.top + 16, width - 104, if code { "Enter code…" } else { "Ask Borg anything…" }, 0x9e9095, 15.0, 400.0);
         }
         for i in self.editor.first..(self.editor.first + count).min(self.lines.len()) {
             l := &self.lines[i];
@@ -245,10 +274,10 @@ impl Composer {
                     end := ((c.x + c.advance) / s).round().i64();
                     if end <= start { continue; }
                     if marked && c.start < selected && c.end > caret && selected > caret {
-                        w.fill(rect(x + start, y, end - start, 22), 0x34516a);
-                        w.fill(rect(x + start, y + 19, end - start, 2), 0x76dfc2);
-                    } else if marked { w.fill(rect(x + start, y + 20, end - start, 1), 0x76dfc2); }
-                    else { w.fill(rect(x + start, y, end - start, 22), 0x34516a); }
+                        w.fill_alpha(rect(x + start, y, end - start, 22), 0x432b38, 0.85);
+                        w.fill(rect(x + start, y + 19, end - start, 2), caret_col);
+                    } else if marked { w.fill(rect(x + start, y + 20, end - start, 1), caret_col); }
+                    else { w.fill_alpha(rect(x + start, y, end - start, 22), 0x432b38, 0.85); }
                 }
             }
             row := display[l.start..l.end].to_str() ?? continue;
@@ -256,34 +285,44 @@ impl Composer {
             for c in &self.painted {
                 if c.offset > l.start { break; }
                 if c.offset == l.start {
-                    drawn = w.shaped(x, y + 16, width - 80, &c.key, &c.image, c.tint);
+                    drawn = w.shaped(x, y + 16, width - 92, &c.key, &c.image, c.tint);
                     break;
                 }
             }
             if !drawn {
-                if code { w.code(x, y + 16, width - 80, row, 0xe4e9ef); }
-                else { w.label(x, y + 16, width - 80, row, 0xe4e9ef, 15.0, 400.0); }
+                if code { w.code(x, y + 16, width - 92, row, 0xe8e0df); }
+                else { w.label(x, y + 16, width - 92, row, 0xe8e0df, 15.0, 400.0); }
             }
             if focused && i == focus && !app.pending {
                 cursor := (ui_edit::caret_x(l, caret) / s).round().i64();
-                w.fill(rect(x + cursor, y + 2, 1, 17), 0x76dfc2);
-                w.input_area(x, y, width - 80, cursor);
+                w.card(rect(x + cursor, y + 2, 2, 18), 1.0, 2.0, 0.0, caret_col, 1.0, caret_col, 1.0, 0, 0.0);
+                w.input_area(x, y, width - 92, cursor);
             }
         }
+
+        // Exact mathematically concentric Send / Steer / Review pill inside dock_r (9px inset top/bottom/right -> R_inner = 16px!)
         action := if app.pending { "Pending" } else if code { "Review" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { "Steer" } else { "Send" };
-        w.describe(.Button, action, "", false, x+width-58, height-70, 60, 22);
-        w.label(x + width - 58, height - 55, 60, action, 0x76dfc2, 14.0, 550.0);
+        btn_inset: i64 = 9;
+        btn_w: i64 = 74;
+        btn_h: i64 = 32;
+        btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, dock_r.y + dock_r.h - btn_inset - btn_h, btn_w, btn_h);
+        btn_alpha: f64 = if app.pending { 0.42 } else { 0.96 };
+        w.pill(btn_r, btn_top, btn_alpha, btn_bot, btn_alpha, 0xffffff, 0.14);
+        w.describe(.Button, action, "", false, btn_r.x, btn_r.y, btn_r.w, btn_r.h);
+        aw := w.label_width(action, 13.5, 600.0) ?? 38;
+        w.label(btn_r.x + (btn_r.w - aw) / 2, btn_r.y + 21, btn_r.w - 8, action, btn_ink, 13.5, 600.0);
+
         if app.error.len() > 0 {
-            w.label(x, height - 17, width, &app.error, 0xffb28a, 13.0, 450.0);
+            w.label(dock_r.x + 16, height - 16, width, &app.error, 0xff6b7a, 12.5, 550.0);
         } else if self.image.bytes.len() > 0 && !app.pending {
-            w.label(x, height - 17, width, if app.running { "Wait for this turn to finish to send an image" } else { "Ctrl+Enter   Send with image    Ctrl+Delete   Remove" }, 0x97a5b5, 13.0, 450.0);
+            w.label(dock_r.x + 16, height - 16, width, if app.running { "Wait for this turn to finish to send an image" } else { "Ctrl+Enter  Send with image   ·   Ctrl+Delete  Remove" }, 0xb9adb2, 12.5, 450.0);
         } else if self.rejected || self.lines.len() == 0 {
-            w.label(x, height - 17, width, "Invalid edit or over 4096 bytes", 0xffb28a, 13.0, 450.0);
+            w.label(x, height - 16, width, "Invalid edit or over 4096 bytes", 0xf0ad32, 12.5, 450.0);
         } else {
             hint := if code { "Ctrl+Enter   Review      Esc   Discard cell" } else if app.transcript.running_cell() != 0 { "Ctrl+Shift+.   Stop cell      F5   Edit cell" } else if app.running { "Ctrl+.   Stop      Enter   Steer" } else { "Enter   Send    Shift+Enter   New line    Ctrl+Shift+P   Actions    F5   Edit cell    Esc   Sessions" };
-            w.label(x, height - 17, width, hint, 0x97a5b5, 13.0, 450.0);
+            w.label(dock_r.x + 16, height - 16, width, hint, 0xb8acb1, 12.5, 450.0);
         }
-        if code || self.image.bytes.len() > 0 { self.top - 43 } else { self.top - 17 }
+        bottom
     }
 
     pub fn input(&mut self, e: ui_window::Event) {
@@ -357,12 +396,18 @@ impl Composer {
     }
 
     pub fn pointer(&self, app: &ui_sessions::Browser, x: i64, y: i64) -> ui_window::Pointer {
-        if app.pending || self.composing() || y < self.top || x < self.left || x >= self.left + self.width { return .Default; }
+        if app.pending || self.composing() { return .Default; }
+        dock_right := self.left + self.width + 16;
+        dock_bot := self.top - 14 + self.count.i64() * 22 + 28;
+        btn_x := dock_right - 9 - 74;
+        btn_y := dock_bot - 9 - 32;
+        if x >= btn_x && x <= btn_x + 74 && y >= btn_y && y <= btn_y + 32 {
+            return .Hand;
+        }
+        if y < self.top || x < self.left || x >= btn_x - 8 { return .Default; }
         i := self.editor.first + ((y - self.top) / 22).u64();
         if i >= self.lines.len() || i >= self.editor.first + self.count { return .Default; }
-        if x < self.left + self.width - 66 { return .Text; }
-        if i + 1 == self.editor.first + self.count { return .Hand; }
-        .Default
+        .Text
     }
 
     pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64) -> bool {

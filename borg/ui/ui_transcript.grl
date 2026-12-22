@@ -197,9 +197,14 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             else if status == borg_proto::TOOL_STATUS_SUCCEEDED { "Done" }
             else if status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
             else if status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" } else { "Pending" };
-        mut title := f"{c.tool_name()}   ·   {state}";
-        if c.has_exit_code() { title.append(&f"   ·   exit {c.exit_code()}"); }
-        if c.has_duration_ms() { title.append(&f"   ·   {c.duration_ms()} ms"); }
+        mut title := f"{c.tool_name()} · {state}";
+        if c.has_exit_code() { title.append(&f" · exit {c.exit_code()}"); }
+        if c.has_duration_ms() {
+            dms := c.duration_ms();
+            if dms < 1000 { title.append(&f" · {dms} ms"); }
+            else if dms < 60000 { title.append(&f" · {dms / 1000}.{(dms % 1000) / 100} s"); }
+            else { title.append(&f" · {dms / 60000}m {(dms % 60000) / 1000}s"); }
+        }
         mut text := if c.input_preview().len() > 0 && c.input_preview().starts_with(c.summary()) && c.input_preview() != c.summary() {
             "".text()
         } else { c.summary().to_string() };

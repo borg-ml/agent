@@ -1,22 +1,27 @@
 # Optional native session browser (Linux)
 
-`borg ui` runs `borg-ui` next to `borg`. No SDL installation is needed for
-`borg`, the TUI or `borgd`. With the normal Borg build prerequisites and
-`native/dist/lib` in place, install glibc 2.34+, libvterm 0.3,
-SDL3, GLib 2.74+ (GIO) and HarfBuzz 15.2
-(including `harfbuzz-raster`) development files and build this
-one extra binary from the repository root:
+`borg ui` runs `borg-ui` next to `borg` on pure native Wayland + linear-HDR
+Vulkan Liquid Glass (zero SDL3 dependency). With the normal Borg build
+prerequisites, `native/dist/lib`, and `grail/graphics` (`make -C ~/grail/graphics lib`)
+in place, install glibc 2.34+, libvterm 0.3, `wayland-client`, `xkbcommon`,
+GLib 2.74+ (GIO), and HarfBuzz 15.2 (including `harfbuzz-raster`) development
+files, build `grail-ui`'s native archives, and build `borg-ui` from the
+repository root:
 
 ```sh
-work=$(mktemp -d)
-git clone --revision=d7b87c720690f013343192bda6171fa5f70f9b44 \
-  https://github.com/sashaduke/grail-ui.git "$work/grail-ui"
+git clone https://github.com/sashaduke/grail-ui.git ~/grail-ui
+make -C ~/grail-ui native
 borg/tools/build.sh build --module-root borg/ui \
-  --module-root "$work/grail-ui/src" \
-  --module-root "$work/grail-ui/access/src" \
-  --module-root "$work/grail-ui/text/src" -o borg/build/borg-ui borg/ui/borg_ui.grl
+  --module-root "$HOME/grail-ui/src" \
+  --module-root "$HOME/grail-ui/access/src" \
+  --module-root "$HOME/grail-ui/text/src" -o borg/build/borg-ui borg/ui/borg_ui.grl
 borg/build/borg ui
 ```
+
+Optional environment toggles: `BORG_UI_TRANSPARENT=1` enables compositor
+desktop translucency (`ext-background-effect-v1`), `BORG_UI_REDUCED_TRANSPARENCY=1`
+increases glass opacity for high legibility, and `BORG_UI_REDUCED_MOTION=1`
+snaps scroll and bottom mode-glow transitions immediately.
 
 For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 `borg` and `borgd`. The launcher starts the local daemon if needed.

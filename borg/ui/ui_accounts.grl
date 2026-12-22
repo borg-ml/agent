@@ -5,13 +5,13 @@ use ui_geometry;
 use ui_rows;
 use ui_window;
 
-const TEXT: u32 = 0xe4e9ef;
+const TEXT: u32 = 0xe8e0df;
 const SOFT: u32 = 0xc9d3dc;
-const MUTED: u32 = 0x97a5b5;
-const ACCENT: u32 = 0x76dfc2;
-const WARN: u32 = 0xffb28a;
-const BG: u32 = 0x101317;
-const EDGE: u32 = 0x282e36;
+const MUTED: u32 = 0x95878b;
+const ACCENT: u32 = 0xf27d24;
+const WARN: u32 = 0xf0ad32;
+const BG: u32 = 0x120f10;
+const EDGE: u32 = 0x3b2c32;
 const ROW: i64 = 66;
 
 pub struct SwitchLogin {
@@ -864,7 +864,7 @@ fn provider_format_rect(row: u64, index: u8) -> ui_geometry::Rect {
 
 fn paint_provider_field(w: &mut ui_window::Window, width: i64, row: u64, field: u8, focus: u8, label: &str, value: &[u8], placeholder: &str, secret: bool, editing: bool) {
     y := provider_field_y(row);
-    if focus == field { w.fill(provider_field_rect(row, width), 0x22303a); }
+    if focus == field { w.fill(provider_field_rect(row, width), 0x281f24); }
     w.label(40, y, 92, label, MUTED, 13.0, 500.0);
     mut shown := value.text().to_string();
     if secret && shown.len() > 0 { shown = mask_key(value); }
@@ -2159,7 +2159,7 @@ impl Accounts {
 
         if self.signin.active {
             si := &self.signin;
-            w.fill(rect(24, 156, width - 48, height - 232), 0x161d24);
+            w.fill(rect(24, 156, width - 48, height - 232), 0x1a1417);
             w.label(40, 184, width - 80, "Sign in with browser", TEXT, 17.0, 600.0);
             if w.accessible { w.describe(.Heading, "Sign in with browser", "", true, 40, 166, width - 80, 30); }
             mut status := f"{si.label}   ·   {si.status}";
@@ -2177,7 +2177,7 @@ impl Accounts {
             if si.accepts_code {
                 code_y: i64 = if si.code.len() > 0 { 314 } else { 282 };
                 w.label(40, code_y, 90, "Code", MUTED, 13.0, 500.0);
-                w.fill(rect(126, code_y - 16, width - 166, 30), 0x22303a);
+                w.fill(rect(126, code_y - 16, width - 166, 30), 0x281f24);
                 mut prompt := "Paste code or callback URL".to_string();
                 mut prompt_color := MUTED;
                 if si.code_input.len() > 0 {
@@ -2204,14 +2204,14 @@ impl Accounts {
         }
 
         if let Some(d) = &self.signin_draft {
-            w.fill(rect(24, 156, width - 48, height - 232), 0x161d24);
+            w.fill(rect(24, 156, width - 48, height - 232), 0x1a1417);
             title := f"Sign in to {d.label} with browser";
             w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
             if w.accessible { w.describe(.Heading, &title, "", true, 40, 166, width - 80, 30); }
             desc := "Optional name for this login. Leave blank to use the automatic name. Borg keeps working while the browser sign-in waits.";
             w.label(40, 202, width - 80, &desc, MUTED, 12.5, 400.0);
             name_y: i64 = 242;
-            if !d.starting { w.fill(rect(32, name_y - 16, width - 64, 30), 0x22303a); }
+            if !d.starting { w.fill(rect(32, name_y - 16, width - 64, 30), 0x281f24); }
             w.label(40, name_y, 90, "Login name", MUTED, 13.0, 500.0);
             mut name_text := d.name.text().to_string();
             if name_text.len() == 0 {
@@ -2241,7 +2241,7 @@ impl Accounts {
         }
 
         if let Some(d) = &self.provider_draft {
-            w.fill(rect(24, 62, width - 48, height - 88), 0x161d24);
+            w.fill(rect(24, 62, width - 48, height - 88), 0x1a1417);
             orig := d.original.len() > 0;
             size := provider_page_size(height);
             pages := provider_page_count(orig, height);
@@ -2267,11 +2267,11 @@ impl Accounts {
                             paint_provider_field(w, width, row, 2, d.focus, "Base URL", &d.base_url, "https://api.example.com/v1", false, !d.saving);
                         } else if f == 3 {
                             fy := provider_field_y(row);
-                            if d.focus == 3 { w.fill(provider_field_rect(row, width), 0x22303a); }
+                            if d.focus == 3 { w.fill(provider_field_rect(row, width), 0x281f24); }
                             w.label(40, fy, 92, "API format", MUTED, 13.0, 500.0);
                             openai_sel := d.api_format == "openai";
-                            if openai_sel { w.fill(provider_format_rect(row, 0), 0x2a3945); }
-                            else { w.fill(provider_format_rect(row, 1), 0x2a3945); }
+                            if openai_sel { w.fill(provider_format_rect(row, 0), 0x34272d); }
+                            else { w.fill(provider_format_rect(row, 1), 0x34272d); }
                             w.label(150, fy, 78, "OpenAI", if openai_sel { ACCENT } else { MUTED }, 14.0, if openai_sel { 600.0 } else { 450.0 });
                             w.label(246, fy, 84, "Anthropic", if !openai_sel { ACCENT } else { MUTED }, 14.0, if !openai_sel { 600.0 } else { 450.0 });
                             if w.accessible {
@@ -2286,7 +2286,7 @@ impl Accounts {
                             paint_provider_field(w, width, row, 6, d.focus, "Key name", &d.key_name, "default", false, !d.saving);
                         } else {
                             fy := provider_field_y(row);
-                            if d.focus == 7 { w.fill(provider_field_rect(row, width), 0x22303a); }
+                            if d.focus == 7 { w.fill(provider_field_rect(row, width), 0x281f24); }
                             w.label(40, fy, 150, "Clear saved keys", MUTED, 13.0, 500.0);
                             mut toggle := if d.clear_auth { "On — remove saved keys when saved" } else { "Off — saved keys stay unchanged" };
                             if d.clear_auth && d.api_key.trim().len() > 0 { toggle = "On — replace saved keys with the new key"; }
@@ -2313,15 +2313,15 @@ impl Accounts {
         }
 
         if let Some(add) = &self.add {
-            w.fill(rect(24, 156, width - 48, height - 232), 0x161d24);
+            w.fill(rect(24, 156, width - 48, height - 232), 0x1a1417);
             kind_label := if add.kind == "api_key" { "API key".to_string() } else { "subscription key".to_string() };
             title := if add.custom { f"Add {add.label} API key" } else { f"Add {add.label} {kind_label}" };
             w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
             if w.accessible { w.describe(.Heading, &title, "", true, 40, 166, width - 80, 30); }
             name_y: i64 = 218;
             key_y: i64 = 262;
-            if add.focus == 0 { w.fill(rect(32, name_y - 16, width - 64, 30), 0x22303a); }
-            if add.focus == 1 { w.fill(rect(32, key_y - 16, width - 64, 30), 0x22303a); }
+            if add.focus == 0 { w.fill(rect(32, name_y - 16, width - 64, 30), 0x281f24); }
+            if add.focus == 1 { w.fill(rect(32, key_y - 16, width - 64, 30), 0x281f24); }
             w.label(40, name_y, 90, "Name", MUTED, 13.0, 500.0);
             mut name_text := add.name.text().to_string();
             if name_text.len() == 0 { name_text = f"({add.default_name})"; }
@@ -2414,7 +2414,7 @@ impl Accounts {
             a := &self.lanes[self.lane].accounts[i];
             selected := i == self.cursor;
             if selected {
-                w.fill(r, 0x202b34);
+                w.fill(r, 0x231b1f);
                 w.fill(rect(r.x, r.y + 10, 2, ROW - 20), ACCENT);
             }
             w.label(r.x + 12, r.y + 25, 20, if a.active { "●" } else { "○" }, if a.active { ACCENT } else { MUTED }, 15.0, 500.0);

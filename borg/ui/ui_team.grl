@@ -14,19 +14,19 @@ pub struct Agent {
 }
 
 fn phase(state: u16, hint: &str) -> (string, u32) {
-    if state == borg_proto::TURN_STATE_RUNNING { return ("Running".text(), 0x76dfc2); }
-    if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { return ("Approval".text(), 0xffb28a); }
+    if state == borg_proto::TURN_STATE_RUNNING { return ("Running".text(), 0xf27d24); }
+    if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { return ("Approval".text(), 0xf0ad32); }
     if state == borg_proto::TURN_STATE_AWAITING_INPUT {
-        if hint == "parked_on_watchers" { return ("Watching".text(), 0xa5bdf6); }
-        return ("Waiting".text(), 0xa5bdf6);
+        if hint == "parked_on_watchers" { return ("Watching".text(), 0xd86ca8); }
+        return ("Waiting".text(), 0xd86ca8);
     }
-    if state == borg_proto::TURN_STATE_FAILED { return ("Failed".text(), 0xff9c9c); }
+    if state == borg_proto::TURN_STATE_FAILED { return ("Failed".text(), 0xe5384f); }
     if state == borg_proto::TURN_STATE_CANCELLED {
-        if hint == "exited" { return ("Exited".text(), 0x97a5b5); }
-        return ("Stopped".text(), 0x97a5b5);
+        if hint == "exited" { return ("Exited".text(), 0x95878b); }
+        return ("Stopped".text(), 0x95878b);
     }
-    if state == borg_proto::TURN_STATE_IDLE { return ("Idle".text(), 0x97a5b5); }
-    ("Pending".text(), 0x97a5b5)
+    if state == borg_proto::TURN_STATE_IDLE { return ("Idle".text(), 0x95878b); }
+    ("Pending".text(), 0x95878b)
 }
 
 // Subscribe snapshots and subsequent updates arrive on the same lane. A
@@ -102,25 +102,25 @@ impl Pane {
     pub fn paint(&mut self, w: &mut ui_window::Window, rows: &Agent[]) {
         x := self.left(w.width);
         span := w.width - x;
-        w.fill(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x151b22);
+        w.fill(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x181315);
         if x > 0 {
-            w.vertical(x, 50, if self.dragging { 0x76dfc2 } else { 0x384351 });
-            w.fill(ui_geometry::Rect { x: x-1, y: w.height/2, w: 3, h: 32 }, 0x576573);
+            w.vertical(x, 50, if self.dragging { 0xf27d24 } else { 0x3f2f36 });
+            w.fill(ui_geometry::Rect { x: x-1, y: w.height/2, w: 3, h: 32 }, 0x57444c);
         }
-        w.label(x+16, 78, span-32, "Agents", 0xe4e9ef, 16.0, 550.0);
+        w.label(x+16, 78, span-32, "Agents", 0xe8e0df, 16.0, 550.0);
         page := ((w.height - 118).max(52) / 52).u64();
         self.first = self.first.min(rows.len() - rows.len().min(page));
-        if rows.len() == 0 { w.label(x+16, 114, span-32, "No agents", 0x97a5b5, 14.0, 400.0); }
+        if rows.len() == 0 { w.label(x+16, 114, span-32, "No agents", 0x95878b, 14.0, 400.0); }
         for j in page.min(rows.len()) {
             a := &rows[self.first+j];
             y := 112 + j.i64()*52;
             if w.accessible { w.describe(.Status, &f"{a.name}   {a.state}   {a.model}", "", false, x+16, y-17, span-32, 44); }
-            w.label(x+16, y, span-32, &a.name, 0xe4e9ef, 14.0, 500.0);
+            w.label(x+16, y, span-32, &a.name, 0xe8e0df, 14.0, 500.0);
             w.label(x+16, y+19, 76, &a.state, a.tint, 13.0, 500.0);
-            w.label(x+96, y+19, span-112, &a.model, 0x97a5b5, 13.0, 400.0);
+            w.label(x+96, y+19, span-112, &a.model, 0x95878b, 13.0, 400.0);
         }
         if rows.len() > page {
-            w.label(x+16, w.height-15, span-32, &f"{self.first+1}–{self.first+page} of {rows.len()}   Alt+PgUp / PgDn", 0x97a5b5, 13.0, 450.0);
+            w.label(x+16, w.height-15, span-32, &f"{self.first+1}–{self.first+page} of {rows.len()}   Alt+PgUp / PgDn", 0x95878b, 13.0, 450.0);
         }
     }
 }

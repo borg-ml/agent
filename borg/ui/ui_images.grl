@@ -137,10 +137,10 @@ impl Cache {
         msg := t.view(i);
         caption := &msg.text;
         w.begin("Borg image");
-        w.fill(ui_geometry::Rect { x: 0, y: 0, w: w.width+1, h: w.height+1 }, 0x101317);
-        w.label(w.width-68, 33, 52, "Back", 0x76dfc2, 14.0, 550.0);
+        w.fill(ui_geometry::Rect { x: 0, y: 0, w: w.width+1, h: w.height+1 }, 0x120f10);
+        w.label(w.width-68, 33, 52, "Back", 0xf27d24, 14.0, 550.0);
         w.describe(.Button, "Back", "", false, w.width-80, 8, 72, 36);
-        w.label(24, 33, w.width-112, caption, 0xe4e9ef, 16.0, 550.0);
+        w.label(24, 33, w.width-112, caption, 0xe8e0df, 16.0, 550.0);
         w.describe(.Heading, caption, "", false, 24, 12, w.width-112, 26);
         mut hint := "Loading image…    Esc   Back";
         if let Some(image) = self.large {
@@ -149,7 +149,7 @@ impl Cache {
             else { "Space   Pixel view    Esc   Back" };
         }
         w.describe(.Status, hint, "", true, 24, w.height-36, w.width-48, 24);
-        w.label(24, w.height-18, w.width-48, hint, 0x76dfc2, 14.0, 550.0);
+        w.label(24, w.height-18, w.width-48, hint, 0xf27d24, 14.0, 550.0);
         w.present();
     }
 

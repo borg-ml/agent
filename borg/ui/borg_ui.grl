@@ -1,7 +1,10 @@
 module borg_ui;
 use env;
+use strings;
 use net_tunnel;
+use host;
 use ui_window;
+use ui_glass;
 use ui_type;
 use ui_edit;
 use ui_geometry;
@@ -16,21 +19,95 @@ use ui_switch::Action;
 use ui_composer;
 use ui_review;
 use borg_types;
+use borg_proto;
 use client_html;
 
-const TEXT: u32 = 0xe4e9ef;
-const MUTED: u32 = 0x97a5b5;
-const ACCENT: u32 = 0x76dfc2;
-const BG: u32 = 0x101317;
-const EDGE: u32 = 0x282e36;
+const TEXT: u32 = 0xe8e0df;
+const MUTED: u32 = 0x95878b;
+const ACCENT: u32 = 0xf27d24;
+const ACCENT_DEEP: u32 = 0xc84b24;
+const BG: u32 = 0x120f10;
+const EDGE: u32 = 0x3b2c32;
+const GREEN: u32 = 0x9fcb67;
+const GOLD: u32 = 0xf0ad32;
+const ROSE: u32 = 0xd86ca8;
+const CRIMSON: u32 = 0xe5384f;
 
 fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w: width, h: height }
 }
 
-fn new_button(width: i64) -> ui_geometry::Rect { rect(width - 190, 10, 174, 30) }
+fn new_button(width: i64) -> ui_geometry::Rect {
+    // 7px concentric inset inside hdr_r = (16, 10, width - 32, 46)
+    rect(width - 16 - 7 - 172, 17, 172, 32)
+}
 
-fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search, keys: ui_switch::Keys, first: u64) -> ui_rows::View {
+fn short_cwd(cwd: &str) -> string {
+    home := host::env("HOME");
+    if home.len() > 1 && cwd.bytes().len() >= home.len() && cwd.bytes()[0..home.len()] == home[..] {
+        if cwd.bytes().len() == home.len() { return "~".text(); }
+        if cwd.bytes()[home.len()] == 47 {
+            rest := cwd.bytes()[home.len()..].to_str() ?? "";
+            return f"~{rest}";
+        }
+    }
+    cwd.text()
+}
+
+fn demo_mode_override() -> ui_glass::Mode? {
+    v := host::env("BORG_UI_DEMO_MODE");
+    if v.len() == 0 { return None; }
+    if v == b"thinking" { return Some(.Thinking); }
+    if v == b"tool" { return Some(.Tool); }
+    if v == b"streaming" { return Some(.Streaming); }
+    if v == b"listening" { return Some(.Listening); }
+    if v == b"approval" { return Some(.Approval); }
+    if v == b"error" { return Some(.Error); }
+    if v == b"ready" { return Some(.Ready); }
+    None
+}
+
+fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64) -> ui_glass::Mode {
+    if let Some(m) = demo_mode_override() { return m; }
+    if consent_serial != 0 || app.first_approval(&app.active).is_some() { return .Approval; }
+    if app.error.len() > 0 { return .Error; }
+    if app.transcript.running_cell() != 0 { return .Tool; }
+    if app.transcript.len() > 0 {
+        last := app.transcript.view(app.transcript.len() - 1);
+        if last.status == borg_proto::TOOL_STATUS_RUNNING { return .Tool; }
+        if app.running && last.streaming && last.text.len() > 0 { return .Streaming; }
+    }
+    if app.running || app.pending { return .Thinking; }
+    .Ready
+}
+
+fn mode_name(m: ui_glass::Mode) -> &static str {
+    match m {
+        .Ready => "",
+        .Listening => "Listening",
+        .Thinking => "Thinking",
+        .Tool => "Running tool",
+        .Streaming => "Streaming",
+        .Approval => "Approval",
+        .Error => "Attention"
+    }
+}
+
+// Explicit WCAG AA/AAA button palette (top_rgb, bot_rgb, ink_rgb, caret_rgb) — never dual-hue muddy ramps!
+fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32) {
+    match m {
+        .Ready     => (0xf27d24, 0xdc6418, 0x140f10, 0xf27d24),
+        .Streaming => (0xf27d24, 0xdc6418, 0x140f10, 0xf27d24),
+        .Thinking  => (0x7c4dff, 0x5b3ce0, 0xffffff, 0x9b7bff),
+        .Tool      => (0x38bdf8, 0x0ea5e9, 0x0b1218, 0x38bdf8),
+        .Approval  => (0xf0ad32, 0xd98e1a, 0x140f10, 0xf0ad32),
+        .Listening => (0xe5384f, 0xc4233b, 0xffffff, 0xe5384f),
+        .Error     => (0xe5384f, 0xc4233b, 0xffffff, 0xe5384f)
+    }
+}
+
+fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
+    keys: ui_switch::Keys, first: u64, glow: ui_glass::GlowState) -> ui_rows::View {
     width := w.width;
     height := w.height;
     if search.open { search.refresh(app); }
@@ -38,81 +115,125 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     count := if search.open { search.hits.len() } else { app.rows.len() };
     cursor := if search.open { search.cursor } else { app.cursor };
     position := (cursor + 1).min(count);
-    list := ui_rows::reveal(rect(12, 60, width - 24, height - 108), if actions { 44 } else { 62 }, count, first, cursor);
-    w.fill(rect(0, 0, width + 1, height + 1), BG);
-    if search.open {
-        w.fill(rect(12, 8, width - 24, 34), 0x202b34);
-        display := search.query.display();
-        if actions { w.label(24, 31, 22, ">", ACCENT, 16.0, 600.0); }
-        x: i64 = if actions { 46 } else { 24 };
-        prompt := if actions { "Find an action or shortcut…" } else { "Find by title or directory…" };
-        if w.accessible { w.describe(.Editor, prompt, &display.text(), count == 0, 12, 8, width - 24, 34); }
-        if display.len() == 0 { w.label(x, 31, width - x - 126, prompt, MUTED, 15.0, 400.0); }
-        else { w.label(x, 31, width - x - 126, &display.text(), TEXT, 15.0, 400.0); }
-        style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
-        lines := w.layout(false, &display, style, 4096.0);
-        field := (width - x - 126).max(1);
-        mut cursor: i64 = 0;
-        if lines.len() > 0 {
-            marked := search.query.marked().len() > 0;
-            at := search.query.caret() + if marked { search.clause.start } else { 0 };
-            cursor = (ui_edit::caret_x(&lines[0], at) / w.scale).round().i64().min(field);
-            if marked {
-                last := search.query.caret() + search.clause.end;
-                end := (ui_edit::caret_x(&lines[0], last) / w.scale).round().i64().min(field);
-                if end > cursor { w.fill(rect(x + cursor, 34, end - cursor, 2), ACCENT); }
-            }
-        }
-        w.input_area(x, 15, field, cursor);
-        w.fill(rect(x + cursor, 17, 1, 17), ACCENT);
-        w.label(width - 112, 31, 94, f"{position} of {count}", ACCENT, 13.0, 500.0);
-    } else {
-        w.label(24, 33, 98, "Sessions", TEXT, 20.0, 600.0);
-        if width >= 430 { w.label(128, 33, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
-        button := new_button(width);
-        if app.online && width >= 540 { w.label(button.x - 96, 31, 92, "Connected", ACCENT, 13.0, 500.0); }
-        ready := app.online && !app.creating;
-        w.fill(button, if ready { 0x20443e } else { 0x202b34 });
-        action := if app.creating { "Creating…" } else if !app.online { "Connecting…" } else { "+ New session    Ctrl+N" };
-        w.describe(.Button, action, "", count == 0, button.x, button.y, button.w, button.h);
-        w.label(button.x + 12, 30, button.w - 20, action, if ready { ACCENT } else { MUTED }, 13.0, 550.0);
-    }
-    w.divider(49, EDGE);
+    list_w := (width - 48).min(900);
+    list_x := (width - list_w) / 2;
+    list := ui_rows::reveal(rect(list_x, 74, list_w, height - 120), if actions { 46 } else { 64 }, count, first, cursor);
+
+    // Layer 0: calm centered session list (card ONLY on selected row, quiet hairlines between unselected rows!)
     if (search.open || app.online) && count == 0 {
-        w.label(24, 94, width - 48, if search.open { "No matches" } else { "No local sessions yet." }, MUTED, 14.0, 400.0);
+        w.label(list_x + 18, 112, list_w - 36, if search.open { "No matches" } else { "No local sessions yet." }, MUTED, 14.5, 400.0);
     }
     for i in list.first..list.end {
         index := if search.open { search.hits[i] } else { i };
         r := ui_rows::row(list, i) ?? continue;
+        card_r := rect(r.x, r.y + 2, r.w, r.h - 4);
         if i == cursor {
-            w.fill(r, 0x202b34);
-            w.fill(rect(r.x, r.y + 9, 2, r.h - 18), ACCENT);
+            w.card(card_r, 11.0, 4.0, 1.0, 0x241b20, 0.96, 0x1c1519, 0.96, 0x4f3842, 0.65);
+            w.card(rect(card_r.x + 2, card_r.y + 12, 3, card_r.h - 24), 1.5, 2.0, 0.0, ACCENT, 1.0, ACCENT_DEEP, 1.0, 0, 0.0);
+        } else if i + 1 < list.end && i + 1 != cursor {
+            w.fill_alpha(rect(r.x + 16, r.y + r.h - 1, r.w - 32, 1), 0x2d2227, 0.75);
         }
         if actions {
             item := search.actions[index];
             if w.accessible { w.describe(.Option, &f"{item.title}   {item.hint}", "", i == cursor, r.x, r.y, r.w, r.h); }
-            w.label(26, r.y + 28, width - 160, item.title, TEXT, 15.0, 500.0);
-            w.label(width - 124, r.y + 28, 100, item.hint, ACCENT, 14.0, 500.0);
+            w.label(r.x + 18, r.y + 28, r.w - 150, item.title, TEXT, 15.0, 500.0);
+            hw := w.label_width(item.hint, 13.0, 550.0) ?? 64;
+            w.label(r.x + r.w - 18 - hw, r.y + 28, hw + 4, item.hint, ACCENT, 13.0, 550.0);
             continue;
         }
         row := &app.rows[index];
         active := row.id.eq(&app.active);
+        has_app := app.first_approval(&row.id).is_some();
         if w.accessible {
-            state := if app.first_approval(&row.id).is_some() { "Approval requested" } else if active { "Current" } else { "" };
+            state := if has_app { "Approval requested" } else if active { "Current" } else { "" };
             w.describe(.Option, &f"{row.title}, {row.cwd}, {row.model} {state}", "", i == cursor, r.x, r.y, r.w, r.h);
         }
-        room := if width >= 660 { width - 296 } else { width - 122 };
-        w.label(26, r.y + 25, room, &row.title, TEXT, 15.0, 550.0);
-        if app.first_approval(&row.id).is_some() {
-            w.label(26, r.y + 46, width - 52, "Approval requested   ·   Open chat to review", 0xffb28a, 13.0, 550.0);
-        } else { w.label(26, r.y + 46, width - 52, &row.cwd, MUTED, 13.0, 400.0); }
-        if width >= 660 { w.label(width - 248, r.y + 25, 168, &row.model, MUTED, 13.0, 450.0); }
-        if active { w.label(width - 65, r.y + 25, 48, if app.live { "Live" } else { "Sync" }, ACCENT, 13.0, 550.0); }
+        mut right_edge := r.x + r.w - 18;
+        if active {
+            st := if app.live { "Live" } else { "Sync" };
+            sw := w.label_width(st, 12.5, 600.0) ?? 30;
+            w.label(right_edge - sw, r.y + 26, sw + 4, st, GREEN, 12.5, 600.0);
+            right_edge -= sw + 16;
+        }
+        if width >= 620 && row.model.len() > 0 {
+            mw := (w.label_width(&row.model, 12.5, 450.0) ?? 110).min(180);
+            w.label(right_edge - mw, r.y + 26, mw + 4, &row.model, MUTED, 12.5, 450.0);
+            right_edge -= mw + 20;
+        }
+        room := (right_edge - (r.x + 18)).max(80);
+        w.label(r.x + 18, r.y + 26, room, &row.title, TEXT, 15.0, 550.0);
+        if has_app {
+            w.label(r.x + 18, r.y + 46, r.w - 36, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
+        } else {
+            cwd_s := short_cwd(&row.cwd);
+            w.label(r.x + 18, r.y + 46, r.w - 36, &cwd_s, MUTED, 12.5, 400.0);
+        }
     }
-    w.divider(height - 44, EDGE);
-    if search.open { w.label(24, height - 17, width - 48, "↑ ↓   Select    Enter   Open    Esc   Cancel", MUTED, 13.0, 450.0); }
-    else if app.error.len() > 0 { w.label(24, height - 17, width - 48, &app.error, 0xffb28a, 13.0, 450.0); }
-    else { w.label(24, height - 17, width - 48, &f"Ctrl+Shift+P   Actions    {ui_switch::hint(keys.find)}   Find    ↑ ↓   Select    Enter   Open    Esc   Quit", MUTED, 13.0, 450.0); }
+    w.glow(rect(0, 0, width, height), glow, 0.50);
+
+    // Floating Liquid Glass header bar (NO over-chromed bottom glass bar on Sessions!)
+    (px, py) := w.pointer_pos();
+    hdr_r := rect(16, 10, width - 32, 46);
+    hx := if px > 0.0 { px } else { width.f64() * 0.25 };
+    hy := if py > 0.0 { py.min(60.0) } else { 26.0 };
+    w.glass(hdr_r, 16.0, 4.0, ui_glass::sheet(), hx, hy, 0.30);
+
+    // Layer 1: crisp typography & controls above glass
+    w.set_layer(1);
+    if search.open {
+        display := search.query.display();
+        if actions { w.label(32, 39, 22, ">", ACCENT, 16.0, 600.0); }
+        x: i64 = if actions { 54 } else { 32 };
+        prompt := if actions { "Find an action or shortcut…" } else { "Find by title or directory…" };
+        if w.accessible { w.describe(.Editor, prompt, &display.text(), count == 0, 16, 10, width - 32, 46); }
+        if display.len() == 0 { w.label(x, 39, width - x - 134, prompt, MUTED, 15.0, 400.0); }
+        else { w.label(x, 39, width - x - 134, &display.text(), TEXT, 15.0, 400.0); }
+        style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
+        lines := w.layout(false, &display, style, 4096.0);
+        field := (width - x - 134).max(1);
+        mut cur_x: i64 = 0;
+        if lines.len() > 0 {
+            marked := search.query.marked().len() > 0;
+            at := search.query.caret() + if marked { search.clause.start } else { 0 };
+            cur_x = (ui_edit::caret_x(&lines[0], at) / w.scale).round().i64().min(field);
+            if marked {
+                last := search.query.caret() + search.clause.end;
+                end := (ui_edit::caret_x(&lines[0], last) / w.scale).round().i64().min(field);
+                if end > cur_x { w.fill(rect(x + cur_x, 42, end - cur_x, 2), ACCENT); }
+            }
+        }
+        w.input_area(x, 22, field, cur_x);
+        w.card(rect(x + cur_x, 23, 2, 18), 1.0, 2.0, 0.0, ACCENT, 1.0, ACCENT, 1.0, 0, 0.0);
+        cnt_s := f"{position} of {count}";
+        cw := w.label_width(&cnt_s, 13.0, 550.0) ?? 56;
+        w.label(width - 16 - 16 - cw, 38, cw + 4, &cnt_s, ACCENT, 13.0, 550.0);
+    } else {
+        dot_col := if app.online { GREEN } else { GOLD };
+        w.pill(rect(32, 29, 8, 8), dot_col, 1.0, dot_col, 1.0, 0, 0.0);
+        w.label(48, 39, 104, "Sessions", TEXT, 18.0, 600.0);
+        if width >= 430 { w.label(144, 38, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
+        button := new_button(width);
+        if !app.online && width >= 560 { w.label(button.x - 102, 38, 92, "Connecting…", GOLD, 13.0, 550.0); }
+        ready := app.online && !app.creating;
+        if ready { w.pill(button, 0xf27d24, 0.96, 0xdc6418, 0.96, 0xffffff, 0.14); }
+        else { w.pill(button, 0x261e22, 0.90, 0x1d171a, 0.90, 0x45343b, 0.50); }
+        action := if app.creating { "Creating…" } else if !app.online { "Connecting…" } else { "+ New session  Ctrl+N" };
+        w.describe(.Button, action, "", count == 0, button.x, button.y, button.w, button.h);
+        aw := w.label_width(action, 13.0, 600.0) ?? 136;
+        w.label(button.x + (button.w - aw) / 2, 37, button.w - 12, action, if ready { 0x140f10 } else { MUTED }, 13.0, 600.0);
+    }
+
+    if search.open {
+        h := "↑ ↓  Select   ·   Enter  Open   ·   Esc  Cancel";
+        hw := w.label_width(h, 12.5, 450.0) ?? 260;
+        w.label((width - hw) / 2, height - 18, width - 64, h, 0x9b8e93, 12.5, 450.0);
+    } else if app.error.len() > 0 {
+        w.label(list_x + 18, height - 18, list_w - 36, &app.error, 0xff6b7a, 12.5, 550.0);
+    } else {
+        h := f"Ctrl+Shift+P  Actions   ·   {ui_switch::hint(keys.find)}  Find   ·   ↑ ↓  Select   ·   Enter  Open   ·   Esc  Quit";
+        hw := w.label_width(&h, 12.5, 450.0) ?? 480;
+        w.label((width - hw) / 2, height - 18, width - 64, &h, 0x9b8e93, 12.5, 450.0);
+    }
     w.present();
     list
 }
@@ -154,6 +275,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut viewer := client_html::new();
     mut closing := false;
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
+    mut mode_glow := ui_glass::mode_glow();
+    mut last_glow_ns := ui_window::ticks();
+    mut glow_state := mode_glow.advance(0.0, true);
     loop {
         if !editing && cell.runtime.len() != 0 { cell = ui_composer::new(borg_types::Uuid::nil()); }
         if drafts.len() > 0 { store.observe(drafts[draft].text()); }
@@ -193,6 +317,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if w.requested() { app.dirty = true; }
         if reader.animate() { app.dirty = true; }
         if terminal.pump() { app.dirty = true; }
+        cur_mode := detect_mode(app, consent.serial);
+        mode_glow.set_mode(cur_mode);
+        now_ns := ui_window::ticks();
+        dt := ((now_ns - last_glow_ns).f64() / 1_000_000_000.0).clamp(0.0, 0.05);
+        last_glow_ns = now_ns;
+        if mode_glow.active() {
+            glow_state = mode_glow.advance(dt, reduced);
+            app.dirty = true;
+        }
         batching := burst != 0 && burst < 64 && ui_window::queued_typing();
         if !batching { burst = 0; }
         if app.dirty && app.accounts.open {
@@ -232,76 +365,114 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     app.dirty = false;
                     continue;
                 }
-                w.label(24, 32, 84, "‹  Sessions", ACCENT, 14.0, 500.0);
+                chat := if editing { width } else { pane.left(width) };
+                (btn_t, btn_b, btn_ink, caret_c) := mode_button_style(cur_mode);
+                m_lbl := mode_name(cur_mode);
+
+                // ---- Layer 0: Base scene (transcript + team pane + animated bottom mode aurora) ----
+                w.set_layer(0);
+                if chat < width { pane.paint(w, &app.team); }
+                if chat > 0 {
+                    bottom := if editing { cell.prepare(w, width) } else { drafts[draft].prepare(w, chat) };
+                    reader.paint(w, app, bottom, chat);
+                    if app.live && app.transcript.len() == 0 {
+                        w.label((chat - (chat - 48).min(780)) / 2, 102, (chat - 48).min(780), "No messages yet — ask Borg anything below.", MUTED, 15.0, 400.0);
+                    }
+                    w.glow(rect(0, 0, chat, height), glow_state, 0.50);
+                } else {
+                    if drafts[draft].composing() { drafts[draft].cancel(); }
+                }
+
+                // ---- Liquid Glass Pass: floating header bar + floating composer dock ----
+                (px, py) := w.pointer_pos();
+                hdr_r := rect(16, 10, width - 32, 46);
+                hx := if px > 0.0 { px } else { width.f64() * 0.22 };
+                hy := if py > 0.0 { py.min(58.0) } else { 26.0 };
+                w.glass(hdr_r, 16.0, 4.0, ui_glass::sheet(), hx, hy, 0.30);
+
+                if chat > 0 {
+                    if editing {
+                        cell.paint(w, app, true, width, btn_t, btn_b, btn_ink, caret_c);
+                    } else {
+                        drafts[draft].paint(w, app, reader.target == 0, chat, btn_t, btn_b, btn_ink, caret_c);
+                    }
+                }
+
+                // ---- Layer 1: Symmetric floating header controls + inline mode badge above glass ----
+                w.set_layer(1);
+                w.label(32, 38, 86, "‹  Sessions", ACCENT, 14.0, 550.0);
+                w.describe(.Button, "Sessions", "", false, 24, 16, 92, 28);
+
+                status_text := if closing { "Closing" } else if !app.online { "Offline" }
+                    else if m_lbl.len() > 0 { m_lbl } else if app.live { "Live" } else { "Sync" };
+                status_col := if !app.online { CRIMSON } else if m_lbl.len() > 0 { caret_c }
+                    else if app.live { GREEN } else { GOLD };
+                sw := w.label_width(status_text, 12.5, 550.0) ?? 32;
+                badge_w := sw + 28;
+                badge_x := (width - 16) - 10 - badge_w;
+                w.pill(rect(badge_x, 19, badge_w, 28), 0x221a1e, 0.85, 0x1a1418, 0.85, status_col, 0.36);
+                w.pill(rect(badge_x + 10, 29, 8, 8), status_col, 1.0, status_col, 1.0, 0, 0.0);
+                w.label(badge_x + 22, 37, sw + 4, status_text, TEXT, 12.5, 550.0);
+                w.describe(.Status, status_text, "", false, badge_x, 19, badge_w, 28);
+
+                mut right_cursor := badge_x - 10;
                 show := !editing && (pane.open || app.team.len() > 0) && (width >= 560 || app.first_approval(&app.active).is_none());
                 if show {
-                    title := if pane.open { "Hide   F6".text() } else { f"Agents   {app.team.len()}" };
-                    w.label(width-166, 32, 94, &title, ACCENT, 14.0, 500.0);
-                    w.describe(.Button, &title, "", false, width-166, 16, 94, 22);
+                    title := if pane.open { "Hide F6".text() } else { f"Agents {app.team.len()}" };
+                    tw := (w.label_width(&title, 12.5, 550.0) ?? 56) + 24;
+                    ax := right_cursor - tw;
+                    w.pill(rect(ax, 19, tw, 28), 0x261a24, 0.85, 0x1e141c, 0.85, ROSE, 0.42);
+                    w.label(ax + 12, 37, tw - 20, &title, ROSE, 12.5, 550.0);
+                    w.describe(.Button, &title, "", false, ax, 19, tw, 28);
+                    right_cursor = ax - 14;
                 }
+
                 approval := !editing && app.first_approval(&app.active).is_some();
                 title_row := (!show || width >= 460) && app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id);
                 live_billing := app.live && app.billing.len() > 0;
                 if approval || title_row || live_billing {
-                    space := width - (if show { 298 } else { 218 }).i64();
+                    space := (right_cursor - 128).max(0);
                     mut content_width := space;
                     if live_billing && space > 0 {
-                        span := w.label_width(&app.billing, 13.0, 500.0) ?? 0;
-                        // Usage/billing stays visible when an approval/team action appears; the
-                        // action or title gives up its columns instead (legacy billing rule).
+                        span := w.label_width(&app.billing, 12.5, 500.0) ?? 0;
                         gap: i64 = 14;
                         min_content: i64 = if approval { 20 } else if title_row { 126 } else { 0 };
                         if span > 0 && span + gap + min_content <= space {
                             content_width = space - span - gap;
-                            x := 122 + space - span;
-                            w.label(x, 32, span, &app.billing, MUTED, 13.0, 500.0);
-                            w.describe(.Status, &app.billing, "", false, x, 16, span, 22);
+                            x := 128 + space - span;
+                            w.label(x, 38, span, &app.billing, MUTED, 12.5, 500.0);
+                            w.describe(.Status, &app.billing, "", false, x, 18, span, 22);
                         }
                     }
                     if content_width > 0 {
                         if approval {
                             mut label := "F8   Review approval";
-                            mut label_w := w.label_width(label, 15.0, 550.0) ?? 0;
+                            mut label_w := w.label_width(label, 14.0, 600.0) ?? 0;
                             if label_w > content_width {
                                 label = "F8  Review";
-                                label_w = w.label_width(label, 15.0, 550.0) ?? 0;
+                                label_w = w.label_width(label, 14.0, 600.0) ?? 0;
                                 if label_w > content_width { label = "F8"; }
                             }
-                            w.label(122, 33, content_width, label, 0xffb28a, 15.0, 550.0);
-                            w.describe(.Button, "Review approval (F8)", "", false, 122, 16, content_width.max(24), 22);
+                            w.label(128, 38, content_width, label, GOLD, 14.0, 600.0);
+                            w.describe(.Button, "Review approval (F8)", "", false, 128, 18, content_width.max(24), 24);
                         } else if title_row {
-                            w.label(122, 33, content_width, &app.rows[app.cursor].title, TEXT, 16.0, 550.0);
+                            w.label(128, 38, content_width, &app.rows[app.cursor].title, TEXT, 15.0, 550.0);
                         }
                     }
                 }
-                status := if closing { "Closing" } else if !app.online { "Offline" } else if app.live { "Live" } else { "Sync" };
-                w.describe(.Button, "Sessions", "", false, 24, 16, 84, 22);
-                w.describe(.Status, status, "", false, width-66, 16, 60, 22);
-                w.label(width - 66, 32, 60, status, MUTED, 13.0, 450.0);
-                w.divider(49, EDGE);
-                chat := if editing { width } else { pane.left(width) };
-                if chat < width { pane.paint(w, &app.team); }
-                if chat == 0 {
-                    if drafts[draft].composing() { drafts[draft].cancel(); }
-                    if w.present() { terminal.resume_chat(); }
-                    app.dirty = false;
-                    continue;
-                }
-                bottom := if editing { cell.paint(w, app, true, width) } else { drafts[draft].paint(w, app, reader.target == 0, chat) };
-                reader.paint(w, app, bottom, chat);
-                if reader.target != 0 && !editing && app.error.len() == 0 {
+
+                if chat > 0 && reader.target != 0 && !editing && app.error.len() == 0 {
                     x := (chat - (chat - 48).min(780)) / 2;
-                    w.fill(rect(x, height - 33, chat - 2 * x, 30), BG);
+                    w.fill(rect(x, height - 30, chat - 2 * x, 26), BG);
                     hint := if !reader.visible() { f"{ui_switch::hint(keys.next)}   Next heading    Esc   Draft" }
                         else { f"Enter   Open / toggle    Esc   Draft    {ui_switch::hint(keys.next)} / {ui_switch::hint(keys.previous)}   Next / previous    Ctrl+C   Copy text" };
-                    w.label(x, height - 17, chat - 2 * x, &hint, ACCENT, 13.0, 450.0);
+                    w.label(x, height - 16, chat - 2 * x, &hint, ACCENT, 12.5, 500.0);
                 }
-                if app.live && app.transcript.len() == 0 { w.label(24, 88, chat - 48, "No messages yet", MUTED, 15.0, 400.0); }
                 if w.present() { terminal.resume_chat(); }
-            } else { list = draw(w, app, &mut search, keys, list.first); }
+            } else { list = draw(w, app, &mut search, keys, list.first, glow_state); }
             app.dirty = false;
         }
-        ms := if batching { 0.i32() } else if reader.moving() || terminal.busy() { app.wait_ms().min(6) } else { app.wait_ms() };
+        ms := if batching { 0.i32() } else if reader.moving() || terminal.busy() { app.wait_ms().min(6) } else if mode_glow.active() { app.wait_ms().min(16) } else { app.wait_ms() };
         let Some(event) = ui_window::wait(ms) else { burst = 0; continue; };
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
@@ -719,7 +890,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
 }
 
 fn team_button(width: i64, x: i64, y: i64, pane: &ui_team::Pane, app: &ui_sessions::Browser) -> bool {
-    y < 50 && x >= width-166 && x < width-72 && (pane.open || app.team.len() > 0) &&
+    y >= 16 && y <= 50 && x >= width - 260 && x < width - 108 && (pane.open || app.team.len() > 0) &&
         (width >= 560 || app.first_approval(&app.active).is_none())
 }
 
@@ -748,7 +919,7 @@ fn main() -> u64 {
     mut app := browser;
     let Some(window) = ui_window::Window::open() else {
         app.close();
-        println("borg ui: cannot open SDL3 window");
+        println("borg ui: cannot open Wayland/Vulkan window");
         return 1;
     };
     mut w := window;
