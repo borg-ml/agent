@@ -62,7 +62,8 @@ pub struct Row {
     pub id: borg_types::Uuid,
     pub title: string,
     pub cwd: string,
-    pub model: string
+    pub model: string,
+    pub updated_ms: u64 = 0
 }
 
 pub struct Approval {
@@ -164,7 +165,7 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
     m := borg_proto::Message::parse(data) ?? return None;
     s := borg_proto::SessionSummary::root(&m);
     Some(Row { id, title: if s.title_bytes().len() == 0 { id.format() } else { s.title().to_string() },
-        cwd: s.cwd().to_string(), model: s.model().to_string() })
+        cwd: s.cwd().to_string(), model: s.model().to_string(), updated_ms: s.updated_at_ms() })
 }
 
 impl Browser {

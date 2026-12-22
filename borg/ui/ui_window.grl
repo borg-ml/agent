@@ -65,12 +65,9 @@ $c struct VkGlassDesc {
     vibrancy: f32,
     blur_mix: f32,
     rim_strength: f32,
-    sheen_alpha: f32,
     shadow_px: f32,
     shadow_alpha: f32,
-    light_x: f32, light_y: f32, light_strength: f32,
-    morph_k: f32,
-    partner_x: f32, partner_y: f32, partner_w: f32, partner_h: f32
+    light_x: f32, light_y: f32, light_strength: f32
 }
 
 extern "C" lib "grail_ui_vk" fn gui_vk_select_icd_for_drm(drm_dev: u64);
@@ -219,7 +216,7 @@ struct Atlas {
 
 struct Label {
     text: string, visual: bool, code: bool, color: bool, px: f64, weight: f64, optical_pt: f64,
-    texture: u32, w: i64, h: i64, left: i64, top: i64
+    texture: u32, w: i64, h: i64, left: i64, top: i64, advance: f64
 }
 
 $copy pub enum Pointer { Default, Text, Split, Hand }
@@ -583,47 +580,11 @@ impl Window {
             vibrancy: m.vibrancy.f32(),
             blur_mix: m.blur_mix.f32(),
             rim_strength: m.rim_strength.f32(),
-            sheen_alpha: m.sheen_alpha.f32(),
             shadow_px: (m.shadow_px * self.scale).f32(),
             shadow_alpha: m.shadow_alpha.f32(),
             light_x: (light_x * self.scale).f32(),
             light_y: (light_y * self.scale).f32(),
-            light_strength: light_strength.f32(),
-            morph_k: 0.0,
-            partner_x: 0.0, partner_y: 0.0, partner_w: 0.0, partner_h: 0.0
-        };
-        unsafe { gui_vk_push_glass(self.vk, &mut desc); }
-    }
-
-    pub fn glass_morph(&self, rect: ui_geometry::Rect, partner: ui_geometry::Rect, morph_k: f64,
-        radius: f64, squircle_n: f64, mat: ui_glass::Material, light_x: f64, light_y: f64, light_strength: f64) {
-        if rect.w <= 0 || rect.h <= 0 { return; }
-        m := if self.reduced_transparency { ui_glass::reduced_transparency(mat) } else { mat };
-        s := self.scale.f32();
-        (cx, cy, cw, ch) := self.active_clip();
-        mut desc := VkGlassDesc {
-            x: rect.x.f32() * s, y: rect.y.f32() * s, w: rect.w.f32() * s, h: rect.h.f32() * s,
-            cx, cy, cw, ch,
-            radius: (radius * self.scale).f32(),
-            squircle_n: squircle_n.f32(),
-            tint_rgb: m.tint_rgb.u32(),
-            tint_alpha: m.tint_alpha.f32(),
-            ior: m.ior.f32(),
-            bevel_px: (m.bevel_px * self.scale).f32(),
-            refraction_px: (m.refraction_px * self.scale).f32(),
-            dispersion: m.dispersion.f32(),
-            vibrancy: m.vibrancy.f32(),
-            blur_mix: m.blur_mix.f32(),
-            rim_strength: m.rim_strength.f32(),
-            sheen_alpha: m.sheen_alpha.f32(),
-            shadow_px: (m.shadow_px * self.scale).f32(),
-            shadow_alpha: m.shadow_alpha.f32(),
-            light_x: (light_x * self.scale).f32(),
-            light_y: (light_y * self.scale).f32(),
-            light_strength: light_strength.f32(),
-            morph_k: (morph_k * self.scale).f32(),
-            partner_x: partner.x.f32() * s, partner_y: partner.y.f32() * s,
-            partner_w: partner.w.f32() * s, partner_h: partner.h.f32() * s
+            light_strength: light_strength.f32()
         };
         unsafe { gui_vk_push_glass(self.vk, &mut desc); }
     }
@@ -732,7 +693,7 @@ impl Window {
             label := Label {
                 code, visual, color: is_color, text: text.text(),
                 px: style.px, weight: style.weight, optical_pt: style.optical_pt,
-                texture: tex, w: run.w, h: run.h, left: run.left, top: run.top
+                texture: tex, w: run.w, h: run.h, left: run.left, top: run.top, advance: run.advance
             };
             if self.labels.len() < 256 {
                 self.labels.push(label);
@@ -818,15 +779,23 @@ impl Window {
     }
 
     pub fn label_width(&mut self, text: &str, size: f64, weight: f64) -> i64? {
-        i := self.label_slot(text, size, weight, false)?;
-        l := &self.labels[i];
-        Some(((l.left + l.w).f64() / self.scale).ceil().i64())
+        if let Some(i) = self.label_slot(text, size, weight, false) {
+            l := &self.labels[i];
+            return Some((l.advance / self.scale).ceil().i64());
+        }
+        style := ui_type::Style { px: self.scale * size, weight, tabular: false };
+        lines := self.layout(false, text.bytes(), style, 16384.0);
+        if lines.len() > 0 { Some((lines[0].advance / self.scale).ceil().i64()) } else { None }
     }
 
     pub fn code_width(&mut self, text: &str) -> i64? {
-        i := self.label_slot(text, 14.0, 400.0, true)?;
-        l := &self.labels[i];
-        Some(((l.left + l.w).f64() / self.scale).ceil().i64())
+        if let Some(i) = self.label_slot(text, 14.0, 400.0, true) {
+            l := &self.labels[i];
+            return Some((l.advance / self.scale).ceil().i64());
+        }
+        style := ui_type::Style { px: self.scale * 14.0, weight: 400.0, tabular: false };
+        lines := self.layout(true, text.bytes(), style, 16384.0);
+        if lines.len() > 0 { Some((lines[0].advance / self.scale).ceil().i64()) } else { None }
     }
 
     fn label_slot(&mut self, text: &str, size: f64, weight: f64, code: bool) -> u64? {
@@ -990,7 +959,7 @@ impl Window {
         self.layer = 0;
         self.clip_on = false;
         // Linear clear color for warm dark ink #120f10 (translucent by default for compositor blur; opaque with BORG_UI_OPAQUE=1)
-        ca: f32 = if self.transparent_window { 0.72 } else { 1.0 };
+        ca: f32 = if self.transparent_window { 0.80 } else { 1.0 };
         unsafe {
             gui_vk_begin_frame(self.vk, 0.071, 0.059, 0.063, ca);
         }

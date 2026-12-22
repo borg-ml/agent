@@ -11,8 +11,12 @@ use ui_sessions;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
+const TOP_Y: i64 = 72;
+
 struct Row {
     block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
+    spacer: bool = false,
+    md_heading: bool = false,
     picture: bool = false,
     inspect: bool = false,
     output: bool = false,
@@ -38,6 +42,7 @@ fn edge(line: &ui_type::Line, at: u64, scale: f64) -> i64 {
 
 pub struct Reader {
     rows: Row[],
+    above: Row[],
     fixed: Point,
     head: Point,
     pub dragging: bool = false,
@@ -62,7 +67,7 @@ pub struct Reader {
 }
 
 pub fn new() -> Reader {
-    Reader { spring: ui_motion::rest(), rows: [], fixed: Point { .. }, head: Point { .. }, .. }
+    Reader { spring: ui_motion::rest(), rows: [], above: [], fixed: Point { .. }, head: Point { .. }, .. }
 }
 
 fn special(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
@@ -137,7 +142,7 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
             prefix := if goal { if msg.expanded { "−" } else { "›" } } else if notice { "•" } else if msg.expanded { "−" } else { "›" };
             mut tint: u32 = if msg.status == borg_proto::TOOL_STATUS_FAILED { 0xe5384f }
                 else if msg.status == borg_proto::TOOL_STATUS_RUNNING { 0x38bdf8 }
-                else { 0x8f8187 };
+                else { 0xa89ba1 };
             if goal {
                 if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xf0ad32; }
                 else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x95878b; }
@@ -166,6 +171,9 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     mut body_start := rows.len();
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
     if part == 0 && msg.detail.len() == 0 {
+        if rows.len() > 0 && !rows[rows.len() - 1].spacer {
+            rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, spacer: true, .. });
+        }
         role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
         output := msg.language == "result";
         title := if output { "Cell output" } else if msg.language == "html" { "HTML" }
@@ -211,32 +219,147 @@ fn localize(l: &mut ui_type::Line) {
     l.start = 0;
 }
 
+fn is_punct_after_chip(c: u8) -> bool {
+    c == 44 || c == 46 || c == 41 || c == 93 || c == 59 || c == 58 || c == 39 || c == 63 || c == 33
+}
+
+// Convert inline markdown in a single prose line into display-ready bytes with lightweight markers:
+//   0x02..0x03 = [label](url) collapsed to `label`
+//   0x04..0x05 = **bold**
+//   0x06..0x07 = *italic*
+// Leaves inline `code` spans untouched for chip rendering.
+fn format_md_line(src: &[u8]) -> (u8[], bool) {
+    mut out := u8[];
+    mut i: u64 = 0;
+    mut is_hd := false;
+    // Strip ATX heading prefix (# / ## / ### / ####)
+    if src.len() >= 2 && src[0] == 35 {
+        mut h: u64 = 0;
+        while h < src.len() && h < 6 && src[h] == 35 { h += 1; }
+        if h < src.len() && src[h] == 32 {
+            is_hd = true;
+            i = h + 1;
+            while i < src.len() && src[i] == 32 { i += 1; }
+        }
+    }
+    while i < src.len() {
+        // Inline `code`: copy verbatim
+        if src[i] == 96 {
+            mut j := i + 1;
+            while j < src.len() && src[j] != 96 { j += 1; }
+            if j < src.len() {
+                for k in i..(j + 1) { out.push(src[k]); }
+                i = j + 1;
+                continue;
+            }
+        }
+        // Markdown link [label](url) -> label
+        if src[i] == 91 {
+            mut rb := i + 1;
+            while rb < src.len() && src[rb] != 93 && src[rb] != 10 { rb += 1; }
+            if rb > i + 1 && rb + 2 < src.len() && src[rb] == 93 && src[rb + 1] == 40 {
+                mut rp := rb + 2;
+                while rp < src.len() && src[rp] != 41 && src[rp] != 32 && src[rp] != 10 { rp += 1; }
+                if rp > rb + 2 && rp < src.len() && src[rp] == 41 {
+                    out.push(2);
+                    for k in (i + 1)..rb { out.push(src[k]); }
+                    out.push(3);
+                    i = rp + 1;
+                    continue;
+                }
+            }
+        }
+        // **bold** -> bold
+        if i + 3 < src.len() && src[i] == 42 && src[i + 1] == 42 && src[i + 2] != 32 {
+            mut j := i + 2;
+            while j + 1 < src.len() && !(src[j] == 42 && src[j + 1] == 42) { j += 1; }
+            if j + 1 < src.len() && j > i + 2 && src[j - 1] != 32 {
+                out.push(4);
+                for k in (i + 2)..j { out.push(src[k]); }
+                out.push(5);
+                i = j + 2;
+                continue;
+            }
+        }
+        // *italic* -> italic (never match bullet "* ")
+        if i + 2 < src.len() && src[i] == 42 && src[i + 1] != 32 && src[i + 1] != 42 {
+            mut j := i + 1;
+            while j < src.len() && src[j] != 42 { j += 1; }
+            if j < src.len() && j > i + 1 && src[j - 1] != 32 {
+                out.push(6);
+                for k in (i + 1)..j { out.push(src[k]); }
+                out.push(7);
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+    (out, is_hd)
+}
+
 fn plain(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, end: u64,
          style: ui_type::Style, width: i64, code: bool) {
     b := msg.text.bytes();
-    mut ticks: u64 = 0;
-    if !code {
-        for k in first..end { if b[k] == 96 { ticks += 1; } }
-    }
-    wrap_w := if !code && ticks >= 2 { (width - 68).max(200) } else { width };
-    lines := w.layout(code, b[first..end], style, wrap_w.f64() * w.scale);
-    if lines.len() == 0 {
-        rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
-    }
-    for shaped in lines {
-        mut l := shaped;
-        start := first + l.start;
-        if start == end && first != end && end < b.len() { continue; }
-        localize(&mut l);
-        text := b[start..(start + l.end)].text();
-        mut tint: u32 = 0;
-        if msg.language == "diff" {
-            if text.starts_with("+") { tint = 0x76dfc2; }
-            if text.starts_with("-") { tint = 0xff9c9c; }
+    if code {
+        lines := w.layout(true, b[first..end], style, width.f64() * w.scale);
+        if lines.len() == 0 {
+            rows.push(Row { code: true, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
         }
-        rows.push(Row { code, block: msg.block_id, start: start + 1, text, heading: false, user: msg.user, line: l, tint, output: msg.language == "result", .. });
+        for shaped in lines {
+            mut l := shaped;
+            start := first + l.start;
+            if start == end && first != end && end < b.len() { continue; }
+            localize(&mut l);
+            text := b[start..(start + l.end)].text();
+            mut tint: u32 = 0;
+            if msg.language == "diff" {
+                if text.starts_with("+") { tint = 0x76dfc2; }
+                if text.starts_with("-") { tint = 0xff9c9c; }
+            }
+            rows.push(Row { code: true, block: msg.block_id, start: start + 1, text, heading: false, user: msg.user, line: l, tint, output: msg.language == "result", .. });
+        }
+        return;
     }
 
+    // Prose: process paragraph by paragraph, resolving inline Markdown & collapsing file:/// URLs before wrapping.
+    mut at := first;
+    while at <= end {
+        if at == end && first != end { break; }
+        mut stop := at;
+        while stop < end && b[stop] != 10 && b[stop] != 13 { stop += 1; }
+        if stop == at {
+            rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: "".text(), heading: false, user: msg.user, .. });
+        } else {
+            (clean, is_hd) := format_md_line(b[at..stop]);
+            // Small safety margin only when inline code chips are present (mono glyphs are slightly wider than sans)
+            mut ticks: u64 = 0;
+            for k in clean.len() { if clean[k] == 96 { ticks += 1; } }
+            wrap_w := if ticks >= 2 { (width - 28).max(200) } else { width };
+            hd_style := if is_hd { ui_type::Style { px: 16.0 * w.scale, weight: 600.0, tabular: false } } else { style };
+            lines := w.layout(false, &clean, hd_style, wrap_w.f64() * w.scale);
+            if lines.len() == 0 {
+                rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: clean.text(), heading: false, user: msg.user, md_heading: is_hd, .. });
+            } else {
+                mut li: u64 = 0;
+                for shaped in lines {
+                    mut l := shaped;
+                    mut s0 := l.start;
+                    e0 := l.end;
+                    // Trim leading wrap-boundary space on continuation lines
+                    if li > 0 && s0 < e0 && clean[s0] == 32 { s0 += 1; }
+                    localize(&mut l);
+                    text := clean[s0..e0].text();
+                    rows.push(Row { code: false, block: msg.block_id, start: at + 1, text, heading: false, user: msg.user, md_heading: is_hd, line: l, .. });
+                    li += 1;
+                }
+            }
+        }
+        if stop == end { break; }
+        at = stop + 1;
+        if b[stop] == 13 && at < end && b[at] == 10 { at += 1; }
+    }
 }
 
 impl Reader {
@@ -285,6 +408,7 @@ impl Reader {
         self.scale = w.scale;
         self.revision = t.revision;
         self.rows.clear();
+        self.above.clear();
         if t.len() == 0 || height < 24 || width < 1 { return; }
         capacity := (height / 24).u64();
         mut at := if self.follow { t.len() - 1 } else { t.locate(self.block).min(t.len() - 1) };
@@ -325,14 +449,16 @@ impl Reader {
         start := index.u64().min(batch.len() - batch.len().min(capacity));
         self.block = batch[start].block;
         self.offset = batch[start].start;
+        ab_from := if start >= 2 { start - 2 } else { 0 };
         mut j: u64 = 0;
         for r in batch {
-            if j >= start && j <= start + capacity { self.rows.push(r); }
+            if j >= ab_from && j < start { self.above.push(r); }
+            else if j >= start && j <= start + capacity { self.rows.push(r); }
             j += 1;
         }
     }
 
-    fn bottom(&self) -> i64 { 64 + self.height.max(0) / 24 * 24 }
+    fn bottom(&self) -> i64 { TOP_Y + self.height.max(0) / 24 * 24 }
     fn shown(&self) -> u64 {
         limit := self.height.max(0) / 24;
         self.rows.len().min(if self.shift == 0 { limit.u64() } else { limit.u64() + 1 })
@@ -391,17 +517,17 @@ impl Reader {
 
     pub fn selectable(&self, x: i64, y: i64, width: i64) -> bool {
         left := (width - self.width) / 2;
-        if y < 64 || y >= self.bottom() || x < left || x >= left + self.width { return false; }
-        i := ((y - 64 + self.shift) / 24).u64();
+        if y < TOP_Y || y >= self.bottom() || x < left || x >= left + self.width { return false; }
+        i := ((y - TOP_Y + self.shift) / 24).u64();
         if i >= self.shown() { return false; }
         row := &self.rows[i];
-        !row.heading && !row.picture && row.text.len() == row.line.end
+        !row.heading && !row.picture && !row.spacer && row.text.len() == row.line.end
     }
 
     pub fn select(&mut self, x: i64, y: i64, width: i64, start: bool) -> bool {
         left := (width - self.width) / 2;
         if self.shown() == 0 || (start && !self.selectable(x, y, width)) { return false; }
-        row := &self.rows[((y - 64 + self.shift).max(0) / 24).u64().min(self.shown() - 1)];
+        row := &self.rows[((y - TOP_Y + self.shift).max(0) / 24).u64().min(self.shown() - 1)];
         if row.heading || row.picture || row.text.len() != row.line.end { return false; }
         dx := (x - left).f64() * self.scale;
         mut caret: u64 = 0;
@@ -440,7 +566,7 @@ impl Reader {
     // SDL's primary touch contact also arrives as a synthetic mouse.
     // A heading is only a tap after release over the same block.
     pub fn touch(&mut self, x: f64, y: f64, width: i64) -> bool {
-        if y < 64.0 || y >= self.bottom().f64() { return false; }
+        if y < TOP_Y.f64() || y >= self.bottom().f64() { return false; }
         self.touching = true;
         self.panning = false;
         self.start_x = x;
@@ -464,50 +590,103 @@ impl Reader {
 
     pub fn heading(&self, x: i64, y: i64, width: i64) -> u64 {
         left := (width - self.width) / 2;
-        if y < 64 || y >= self.bottom() || x < left || x >= left + self.width { return 0; }
-        i := ((y - 64 + self.shift) / 24).u64();
+        if y < TOP_Y || y >= self.bottom() || x < left || x >= left + self.width { return 0; }
+        i := ((y - TOP_Y + self.shift) / 24).u64();
         if i < self.rows.len() && self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
         0
     }
 
-    fn draw_prose_inline(w: &mut ui_window::Window, x: i64, y: i64, width: i64, text: &str, rgb: u32) {
+    fn draw_prose_inline(w: &mut ui_window::Window, x: i64, y: i64, width: i64, text: &str, rgb: u32, md_heading: bool) {
         b := text.bytes();
-        // Only chip complete paired backtick spans on this line (avoid mis-pairing wrapped cross-line ticks)
+        if b.len() == 0 { return; }
+        base_size: f64 = if md_heading { 16.0 } else { 15.0 };
+        base_wt: f64 = if md_heading { 600.0 } else { 400.0 };
+        base_rgb: u32 = if md_heading { 0xf5efee } else { rgb };
+
+        mut has_special := false;
         mut ticks: u64 = 0;
-        for k in b.len() { if b[k] == 96 { ticks += 1; } }
-        if ticks < 2 || (ticks % 2) != 0 {
-            w.label(x, y, width, text, rgb, 15.0, 400.0);
+        for k in b.len() {
+            c := b[k];
+            if c == 96 { ticks += 1; }
+            if c == 2 || c == 4 || c == 6 { has_special = true; }
+        }
+        chip_ticks := ticks >= 2;
+        if !has_special && !chip_ticks {
+            w.label(x, y, width, text, base_rgb, base_size, base_wt);
             return;
         }
         mut cx := x;
         mut i: u64 = 0;
         end_x := x + width;
         while i < b.len() && cx < end_x {
-            if b[i] == 96 {
+            c := b[i];
+            if chip_ticks && c == 96 {
                 mut j := i + 1;
                 while j < b.len() && b[j] != 96 { j += 1; }
                 if j < b.len() && j > i + 1 && b[i + 1] != 32 && b[j - 1] != 32 {
                     code_str := b[i + 1..j].to_str() ?? "";
                     cw := (w.code_width(code_str) ?? 0).max(8);
-                    chip_w := (cw + 8).min(end_x - cx);
+                    chip_w := (cw + 10).min(end_x - cx);
                     if chip_w > 6 {
-                        w.card(ui_geometry::Rect { x: cx, y: y - 14, w: chip_w, h: 19 }, 4.5, 4.0, 1.0,
-                            0x231b1f, 0.68, 0x1c1519, 0.68, 0x42323a, 0.58);
-                        w.code(cx + 4, y - 1, chip_w - 6, code_str, 0xf2c8a2);
+                        w.card(ui_geometry::Rect { x: cx, y: y - 13, w: chip_w, h: 18 }, 5.0, 4.0, 1.0,
+                            0x261f24, 0.58, 0x1f191d, 0.58, 0xffffff, 0.11);
+                        w.code(cx + 5, y, chip_w - 8, code_str, 0xf2c8a2);
                     }
-                    cx += chip_w + 2;
+                    next_b := if j + 1 < b.len() { b[j + 1] } else { 0 };
+                    gap: i64 = if next_b == 0 || next_b == 32 || is_punct_after_chip(next_b) { 0 } else { 2 };
+                    cx += chip_w + gap;
                     i = j + 1;
                     continue;
                 }
             }
+            if c == 2 {
+                mut j := i + 1;
+                while j < b.len() && b[j] != 3 { j += 1; }
+                seg := b[i + 1..j].to_str() ?? "";
+                rem := end_x - cx;
+                if seg.len() > 0 && rem > 0 {
+                    w.label(cx, y, rem, seg, 0x7cb7ff, base_size, 450.0);
+                    sw := (w.label_width(seg, base_size, 450.0) ?? 0).min(rem);
+                    if sw > 2 { w.fill_alpha(ui_geometry::Rect { x: cx, y: y + 2, w: sw, h: 1 }, 0x7cb7ff, 0.42); }
+                    cx += sw;
+                }
+                i = if j < b.len() { j + 1 } else { b.len() };
+                continue;
+            }
+            if c == 4 {
+                mut j := i + 1;
+                while j < b.len() && b[j] != 5 { j += 1; }
+                seg := b[i + 1..j].to_str() ?? "";
+                rem := end_x - cx;
+                if seg.len() > 0 && rem > 0 {
+                    w.label(cx, y, rem, seg, 0xf5efee, base_size, 620.0);
+                    cx += w.label_width(seg, base_size, 620.0) ?? 0;
+                }
+                i = if j < b.len() { j + 1 } else { b.len() };
+                continue;
+            }
+            if c == 6 {
+                mut j := i + 1;
+                while j < b.len() && b[j] != 7 { j += 1; }
+                seg := b[i + 1..j].to_str() ?? "";
+                rem := end_x - cx;
+                if seg.len() > 0 && rem > 0 {
+                    w.label(cx, y, rem, seg, 0xcfc3c7, base_size, 400.0);
+                    cx += w.label_width(seg, base_size, 400.0) ?? 0;
+                }
+                i = if j < b.len() { j + 1 } else { b.len() };
+                continue;
+            }
+            if c == 3 || c == 5 || c == 7 { i += 1; continue; }
             mut next := i + 1;
-            while next < b.len() && b[next] != 96 { next += 1; }
+            while next < b.len() && b[next] != 2 && b[next] != 3 && b[next] != 4 && b[next] != 5 && b[next] != 6 && b[next] != 7 && !(chip_ticks && b[next] == 96) {
+                next += 1;
+            }
             seg := b[i..next].to_str() ?? "";
             rem := end_x - cx;
             if seg.len() > 0 && rem > 0 {
-                w.label(cx, y, rem, seg, rgb, 15.0, 400.0);
-                sw := w.label_width(seg, 15.0, 400.0) ?? 0;
-                cx += sw;
+                w.label(cx, y, rem, seg, base_rgb, base_size, base_wt);
+                cx += w.label_width(seg, base_size, base_wt) ?? 0;
             }
             i = next;
         }
@@ -516,7 +695,7 @@ impl Reader {
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64, span: i64) {
         width := (span - 48).min(780);
         left := (span - width) / 2;
-        height := bottom - 64;
+        height := bottom - TOP_Y;
         app.images.prepare(w);
         t := &app.transcript;
         if self.step != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
@@ -528,42 +707,69 @@ impl Reader {
         mut count: u64 = 0;
         if self.shown() == 0 { return; }
         shown_n := self.shown();
-        // Start drawing slightly higher when full so scrolled rows flow directly behind the floating Liquid Glass header!
-        y_base: i64 = if self.rows.len() > 12 { 58 } else { 85 };
+        y_base: i64 = TOP_Y + 14;
 
-        // Pass 1: Draw unified G2 squircle cards for User prompts & Code/Output blocks (NO sharp 24px strips, NO boxed Borg prose!)
+        // Pass 0: Draw the 2 preceding rows strictly clipped inside the floating header band (y=12..54)
+        // so scrolled transcript content refracts organically through the Liquid Glass header with ZERO guillotined feet!
+        if self.above.len() > 0 {
+            w.clip_rows(12, 42);
+            an := self.above.len();
+            for ai in an {
+                ar := &self.above[ai];
+                if ar.spacer || ar.picture { continue; }
+                ay := y_base - self.shift - (an - ai).i64() * 24;
+                if ar.heading {
+                    atint: u32 = if ar.tint != 0 { ar.tint } else if ar.user { 0x4aa3ff } else { 0xf27d24 };
+                    w.label(left, ay, width, &ar.text, atint, 12.5, 500.0);
+                } else if ar.code {
+                    w.code(left, ay, width, &ar.text, 0xdfd5d4);
+                } else {
+                    Reader::draw_prose_inline(w, left, ay, width, &ar.text, 0xe8e0df, ar.md_heading);
+                }
+            }
+            w.unclip();
+        }
+
+        // Clip readable transcript cleanly below header shadow (y=62..bottom-4)
+        w.clip_rows(TOP_Y - 10, (bottom - (TOP_Y - 10) - 4).max(1));
+
+        // Pass 1: Draw unified G2 squircle cards for User prompts & Code/Output blocks
         mut bi: u64 = 0;
         while bi < shown_n {
             r0 := &self.rows[bi];
+            if r0.spacer { bi += 1; continue; }
             blk := r0.block;
             is_user_blk := r0.user;
             is_code_blk := r0.code && (!r0.heading || r0.output || r0.source);
             is_tool_row := r0.code && r0.heading && !r0.output && !r0.source;
             mut bj := bi + 1;
-            while bj < shown_n && self.rows[bj].block == blk {
+            while bj < shown_n && self.rows[bj].block == blk && !self.rows[bj].spacer {
                 if self.rows[bj].code && !self.rows[bj].heading { break; }
                 bj += 1;
             }
             if is_code_blk {
                 bj = bi + 1;
-                while bj < shown_n && self.rows[bj].block == blk && self.rows[bj].code { bj += 1; }
-                y0 := y_base - self.shift + bi.i64() * 24 - 19;
-                y1 := y_base - self.shift + (bj.i64() - 1) * 24 + 9;
+                while bj < shown_n && self.rows[bj].block == blk && self.rows[bj].code && !self.rows[bj].spacer { bj += 1; }
+                y0 := y_base - self.shift + bi.i64() * 24 - 17;
+                y1 := y_base - self.shift + (bj.i64() - 1) * 24 + 8;
                 bg_top: u32 = if r0.output { 0x181316 } else { 0x1d171b };
                 bg_bot: u32 = if r0.output { 0x141013 } else { 0x171216 };
                 w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(26) },
-                    10.0, 4.0, 1.0, bg_top, 0.66, bg_bot, 0.66, 0x3b2c33, 0.50);
+                    10.0, 4.0, 1.0, bg_top, 0.68, bg_bot, 0.68, 0xffffff, 0.09);
             } else if is_user_blk {
-                y0 := y_base - self.shift + bi.i64() * 24 - 19;
-                y1 := y_base - self.shift + (bj.i64() - 1) * 24 + 10;
+                y0 := y_base - self.shift + bi.i64() * 24 - 17;
+                y1 := y_base - self.shift + (bj.i64() - 1) * 24 + 8;
                 w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(28) },
-                    12.0, 4.0, 1.0, 0x1c1720, 0.64, 0x17121a, 0.64, 0x3d3047, 0.50);
-                w.card(ui_geometry::Rect { x: left - 13, y: y0 + 10, w: 3, h: ((y1 - y0) - 20).max(10) },
+                    12.0, 4.0, 1.0, 0x201a26, 0.70, 0x191420, 0.70, 0xffffff, 0.10);
+                w.card(ui_geometry::Rect { x: left - 9, y: y0 + 13, w: 3, h: ((y1 - y0) - 26).max(8) },
                     1.5, 2.0, 0.0, 0x4aa3ff, 0.95, 0x2563eb, 0.95, 0, 0.0);
             } else if is_tool_row {
-                // Subtle 1px vertical timeline stem for collapsed tool-call bursts
-                y0 := y_base - self.shift + bi.i64() * 24 - 14;
-                w.fill_alpha(ui_geometry::Rect { x: left - 6, y: y0, w: 1, h: 24 }, 0x3a2c33, 0.75);
+                prev_tool := bi > 0 && self.rows[bi - 1].code && self.rows[bi - 1].heading && !self.rows[bi - 1].output && !self.rows[bi - 1].source;
+                next_tool := bi + 1 < shown_n && self.rows[bi + 1].code && self.rows[bi + 1].heading && !self.rows[bi + 1].output && !self.rows[bi + 1].source;
+                if prev_tool || next_tool {
+                    y0 := y_base - self.shift + bi.i64() * 24 - 14;
+                    w.fill_alpha(ui_geometry::Rect { x: left - 6, y: y0, w: 1, h: 24 }, 0xffffff, 0.14);
+                }
             }
             bi = bj;
         }
@@ -571,6 +777,7 @@ impl Reader {
         // Pass 2: Draw text, selections, inline code chips, and headings cleanly on top
         for i in shown_n {
             row := &self.rows[i];
+            if row.spacer { continue; }
             if row.picture {
                 if (i == 0 || row.start == 1) && count < 12 {
                     count += 1;
@@ -634,8 +841,9 @@ impl Reader {
             } else if row.code {
                 w.code(left, y, width, &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
             } else {
-                Reader::draw_prose_inline(w, left, y, width, &row.text, 0xe8e0df);
+                Reader::draw_prose_inline(w, left, y, width, &row.text, 0xe8e0df, row.md_heading);
             }
         }
+        w.unclip();
     }
 }
