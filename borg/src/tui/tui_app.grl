@@ -4,6 +4,9 @@ use strings;
 use process;
 use fs;
 use borg_paths;
+use borg_config;
+use borg_types;
+use tool_extensions;
 use rt_peers;
 use json;
 use tui_term;
@@ -2190,6 +2193,14 @@ pub fn detect_image_protocol_with_env(requested: &[u8], term: &[u8], term_progra
     p
 }
 
+pub struct CustomSlashCommand {
+    pub name: string,
+    pub wire_name: string,
+    pub description: string,
+    pub is_prompt: bool,
+    pub body: string
+}
+
 pub struct AppController {
     pub state: tui_state::TuiState,
     pub model: tui_widgets::Model,
@@ -2357,7 +2368,13 @@ pub struct AppController {
     // Version of the running `borg` client binary (empty in unit tests).
     pub client_version: u8[],
     // Last mismatched daemon version warned about so repeated connects do not spam.
-    version_mismatch_warned: u8[]
+    version_mismatch_warned: u8[],
+    // Live customization: merged command aliases, custom keybinding overrides, extension commands,
+    // and markdown prompt commands (`.borg/commands/*.md` + user commands).
+    pub custom_aliases: borg_config::KeyValue[],
+    pub custom_keybindings: borg_config::KeybindingEntry[],
+    pub custom_commands: CustomSlashCommand[],
+    ext_catalog_silent: bool
 }
 
 impl AppController {
@@ -2478,7 +2495,11 @@ impl AppController {
             pending_resume_latest: false,
             local_daemon: false,
             client_version: u8[],
-            version_mismatch_warned: u8[]
+            version_mismatch_warned: u8[],
+            custom_aliases: borg_config::KeyValue[],
+            custom_keybindings: borg_config::KeybindingEntry[],
+            custom_commands: CustomSlashCommand[],
+            ext_catalog_silent: false
         }
     }
 
@@ -2896,6 +2917,8 @@ impl AppController {
             if self.client != 0 {
                 params := self.session_params();
                 self.call_rpc("settings.get", &params);
+        self.load_local_customization();
+        if !self.rpc_pending("extensions.list") { self.ext_catalog_silent = true; cwd_e := self.model.cwd.copy(); self.rpc("extensions.list", json::Member[jm("cwd", js(&cwd_e))]); }
             }
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
             self.refresh_ultrathink();
@@ -4203,6 +4226,12 @@ impl AppController {
     // ---- slash commands (§6) ----
 
     pub fn run_slash(&mut self, line: &[u8]) {
+        expanded_alias := if self.custom_aliases.len() > 0 {
+            borg_config::expand_command_alias(&self.custom_aliases, &line.to_text_lossy())
+        } else {
+            line.to_text_lossy()
+        };
+        line := expanded_alias.bytes();
         if line.trim() == "/html copy" { self.copy_source(true); return; }
         if line.trim() == "/html" {
             mut i := self.model.items.len();
@@ -4381,8 +4410,12 @@ impl AppController {
             self.login_command(&arg, cmd == "/connect");
         } else if cmd == "/mcp" {
             self.mcp_command(&arg);
+        } else if cmd == "/reload" {
+            self.load_local_customization();
+            self.ext_catalog_silent = false;
+            cwd_b := self.model.cwd.copy(); self.rpc("extensions.reload", json::Member[jm("cwd", js(&cwd_b))]);
         } else if cmd == "/extensions" {
-            self.rpc("extensions.list", json::Member[]);
+            self.extensions_command(&arg);
         } else if cmd == "/lsp" {
             self.rpc("lsp.status", json::Member[]);
         } else if cmd == "/remote" {
@@ -4392,6 +4425,9 @@ impl AppController {
         } else if (cmd == "/quit") || (cmd == "/exit") {
             self.quit = true;
         } else {
+            if self.try_run_custom_slash(&cmd, &arg) {
+                return;
+            }
             mut msg := "Unknown command ".bytes().copy();
             msg.append(&cmd);
             self.notice(&msg, true);
@@ -4760,7 +4796,9 @@ impl AppController {
     }
 
     pub fn open_palette(&mut self) {
-        self.show_picker(tui_chrome::PickerState::new(.CommandPalette, "Command palette", tui_chrome::command_palette_options()));
+        mut opts := tui_chrome::command_palette_options();
+        self.append_custom_palette_options(&mut opts, b"");
+        self.show_picker(tui_chrome::PickerState::new(.CommandPalette, "Command palette", opts));
     }
 
     fn is_subagent_id(&self, sid: &[u8]) -> bool {
@@ -5564,7 +5602,8 @@ impl AppController {
         text := self.state.composer.text.copy();
         mut next: tui_chrome::PickerState? = None;
         if text.starts_with("/") && text.find(" ").is_none() && text.find("\n").is_none() {
-            opts := tui_chrome::slash_autocomplete_options(&text);
+            mut opts := tui_chrome::slash_autocomplete_options(&text);
+            self.append_custom_palette_options(&mut opts, &text);
             if opts.len() != 0 {
                 next = Some(tui_chrome::PickerState::new(.SlashComplete, "Commands", opts));
             }
@@ -6165,6 +6204,9 @@ impl AppController {
                 self.picker_key(&k);
                 return;
             }
+        }
+        if self.try_custom_keybinding(&k) {
+            return;
         }
         if tui_term::is_newline_key(&k) {
             self.delete_composer_selection();
@@ -7076,8 +7118,44 @@ impl AppController {
                 msg.append(if n == 1 { " subagent" } else { " subagents" });
                 self.notice(&msg, false);
             }
-        } else if method == "extensions.list" {
-            self.extensions_reply(result);
+        } else if (method == "extensions.list") || (method == "extensions.reload") {
+            self.sync_customization_from_json(result);
+            if method == "extensions.reload" {
+                self.notice("Reloaded config, extensions, hooks, commands, MCP and skills", false);
+            } else if !self.ext_catalog_silent {
+                self.extensions_reply(result);
+            }
+            self.ext_catalog_silent = false;
+        } else if method == "extensions.info" {
+            if opt_bool(result, "found") ?? false {
+                if let Some(ext) = result.get("extension") {
+                    txt := json::to_text(ext);
+                    self.notice(txt.bytes(), false);
+                }
+            } else {
+                err := text_of(result, "error");
+                self.notice(if err.len() > 0 { &err } else { b"Unknown extension" }, true);
+            }
+        } else if method == "extensions.command" {
+            ok := opt_bool(result, "ok") ?? false;
+            out := text_of(result, "output");
+            cmd_label := text_of(result, "command");
+            mut msg := u8[];
+            if cmd_label.len() > 0 {
+                msg.push(b'/');
+                msg.append(&cmd_label);
+                msg.append(": ");
+            }
+            if out.len() > 0 {
+                msg.append(&out);
+            } else {
+                msg.append(if ok { "ok" } else { "failed" });
+            }
+            self.notice(&msg, !ok);
+        } else if method == "extensions.set_enabled" {
+            self.ext_catalog_silent = true;
+            cwd_b := self.model.cwd.copy(); self.rpc("extensions.list", json::Member[jm("cwd", js(&cwd_b))]);
+            self.notice("Updated extension state and reloaded", false);
         } else if method == "team.roster" {
             self.apply_team_json(result);
         } else if method == "team.promote" {
@@ -7232,6 +7310,319 @@ impl AppController {
     }
 
     // `/extensions`: each Blu extension with its state and tool count, and the skill count.
+    pub fn load_local_customization(&mut self) {
+        mut aliases := borg_config::KeyValue[];
+        mut kbs := borg_config::KeybindingEntry[];
+        user_cfg := fs::join(&borg_paths::config_dir(), b"agent.toml").show();
+        mut paths := string[user_cfg];
+        if self.model.cwd.len() > 0 {
+            paths.push(fs::join(&self.model.cwd, b".borg/agent.toml").show());
+        }
+        for p in &paths {
+            let Some(raw) = (match fs::read(p.bytes()) { d: u8[] => Some(d), _: fs::Error => None }) else {
+                continue;
+            };
+            match borg_config::BorgConfig::parse(&raw.to_text_lossy()) {
+                c: borg_config::BorgConfig => {
+                    for a in &c.aliases {
+                        mut replaced := false;
+                        for i in aliases.len() {
+                            if aliases[i].key == a.key {
+                                aliases[i].value = a.value.bytes().text();
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if !replaced {
+                            aliases.push(borg_config::KeyValue { key: a.key.bytes().text(), value: a.value.bytes().text() });
+                        }
+                    }
+                    for kb in &c.keybindings {
+                        mut ch := string[];
+                        for x in &kb.chords { ch.push(x.bytes().text()); }
+                        mut replaced := false;
+                        for i in kbs.len() {
+                            if kbs[i].action == kb.action {
+                                kbs[i].chords = ch;
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if !replaced {
+                            mut ch2 := string[];
+                            for x in &kb.chords { ch2.push(x.bytes().text()); }
+                            kbs.push(borg_config::KeybindingEntry { action: kb.action.bytes().text(), chords: ch2 });
+                        }
+                    }
+                },
+                e: borg_types::BorgError => { _ := e; }
+            }
+        }
+        self.custom_aliases = aliases;
+        self.custom_keybindings = kbs;
+        // Discover local markdown prompt commands (`.borg/commands/*.md` & user commands).
+        mut chain := string[];
+        if self.model.cwd.len() > 0 {
+            chain.push(self.model.cwd.to_text_lossy());
+        }
+        roots := tool_extensions::command_roots(&borg_paths::config_dir(), &borg_paths::home(), &chain);
+        mut proj_start: u64 = 2;
+        pcmds := tool_extensions::discover_prompt_commands(&roots, proj_start);
+        mut next_cmds := CustomSlashCommand[];
+        for c in &self.custom_commands {
+            if !c.is_prompt {
+                next_cmds.push(CustomSlashCommand {
+                    name: c.name.bytes().text(),
+                    wire_name: c.wire_name.bytes().text(),
+                    description: c.description.bytes().text(),
+                    is_prompt: false,
+                    body: "".to_string()
+                });
+            }
+        }
+        for pc in pcmds {
+            next_cmds.push(CustomSlashCommand {
+                name: pc.name,
+                wire_name: "".to_string(),
+                description: pc.description,
+                is_prompt: true,
+                body: pc.body
+            });
+        }
+        self.custom_commands = next_cmds;
+    }
+
+    fn sync_customization_from_json(&mut self, r: &json::Value) {
+        if let Some(al) = r.get("aliases") {
+            if let Some(ms) = al.as_object() {
+                mut next := borg_config::KeyValue[];
+                for m in ms {
+                    if let Some(s) = m.value.as_str() {
+                        next.push(borg_config::KeyValue { key: m.key.bytes().text(), value: s.text() });
+                    }
+                }
+                self.custom_aliases = next;
+            }
+        }
+        mut cmds := CustomSlashCommand[];
+        if let Some(arr) = r.get("commands") {
+            if let Some(items) = arr.as_array() {
+                for x in items {
+                    nm := text_of(x, "name").to_text_lossy();
+                    wn := text_of(x, "wire_name").to_text_lossy();
+                    ds := text_of(x, "description").to_text_lossy();
+                    if nm.len() > 0 {
+                        cmds.push(CustomSlashCommand { name: nm, wire_name: wn, description: ds, is_prompt: false, body: "".to_string() });
+                    }
+                }
+            }
+        }
+        // Re-discover local prompt commands (with bodies) so `/name args` expands directly.
+        mut chain := string[];
+        if self.model.cwd.len() > 0 {
+            chain.push(self.model.cwd.to_text_lossy());
+        }
+        roots := tool_extensions::command_roots(&borg_paths::config_dir(), &borg_paths::home(), &chain);
+        for pc in tool_extensions::discover_prompt_commands(&roots, 2) {
+            cmds.push(CustomSlashCommand { name: pc.name, wire_name: "".to_string(), description: pc.description, is_prompt: true, body: pc.body });
+        }
+        self.custom_commands = cmds;
+    }
+
+    fn extensions_command(&mut self, arg: &[u8]) {
+        t := arg.trim();
+        if t.len() == 0 {
+            self.ext_catalog_silent = false;
+            cwd_b := self.model.cwd.copy(); self.rpc("extensions.list", json::Member[jm("cwd", js(&cwd_b))]);
+            return;
+        }
+        (sub, rest) := match t.find(" ") {
+            Some(i) => (t[0..i].copy(), t[i + 1..t.len()].trim().copy()),
+            None => (t.copy(), u8[])
+        };
+        if sub == "reload" {
+            self.load_local_customization();
+            self.ext_catalog_silent = false;
+            cwd_b := self.model.cwd.copy(); self.rpc("extensions.reload", json::Member[jm("cwd", js(&cwd_b))]);
+        } else if sub == "info" {
+            if rest.len() == 0 {
+                self.notice("Usage: /extensions info <id>", true);
+            } else {
+                self.rpc("extensions.info", json::Member[jm("id", js(&rest))]);
+            }
+        } else if (sub == "enable") || (sub == "disable") {
+            if rest.len() == 0 {
+                self.notice("Usage: /extensions enable|disable <id>", true);
+            } else {
+                self.rpc("extensions.set_enabled", json::Member[jm("id", js(&rest)), jm("enabled", json::Value::Bool(sub == "enable"))]);
+            }
+        } else {
+            self.notice("Usage: /extensions [reload | info <id> | enable <id> | disable <id>]", true);
+        }
+    }
+
+    fn try_run_custom_slash(&mut self, cmd: &[u8], arg: &[u8]) -> bool {
+        if (cmd.len() < 2) || (cmd[0] != b'/') {
+            return false;
+        }
+        bare := &cmd[1..];
+        mut hit: u64? = None;
+        for i, c in &self.custom_commands {
+            if (c.name.bytes() == bare) || ((c.wire_name.len() > 0) && (c.wire_name.bytes() == bare)) {
+                hit = Some(i);
+                break;
+            }
+        }
+        let Some(idx) = hit else {
+            return false;
+        };
+        if self.custom_commands[idx].is_prompt {
+            expanded := tool_extensions::expand_prompt_command(self.custom_commands[idx].body.bytes(), arg);
+            self.send_prompt(expanded.bytes(), false);
+            return true;
+        }
+        name_send := if self.custom_commands[idx].wire_name.len() > 0 {
+            self.custom_commands[idx].wire_name.bytes().copy()
+        } else {
+            self.custom_commands[idx].name.bytes().copy()
+        };
+        cwd_b := self.model.cwd.copy();
+        self.rpc("extensions.command", json::Member[
+            jm("name", js(&name_send)),
+            jm("args", js(arg)),
+            jm("cwd", js(&cwd_b))
+        ]);
+        true
+    }
+
+    fn append_custom_palette_options(&self, opts: &mut tui_chrome::PickerOption[], prefix: &[u8]) {
+        for a in &self.custom_aliases {
+            slash := f"/{a.key}";
+            if (prefix.len() > 0) && !slash.bytes().starts_with(prefix) {
+                continue;
+            }
+            mut o := tui_chrome::PickerOption::new(&slash, &slash, &f"alias → {a.value}");
+            o.category = "Aliases".bytes().copy();
+            opts.push(o);
+        }
+        for c in &self.custom_commands {
+            slash := f"/{c.name}";
+            if (prefix.len() > 0) && !slash.bytes().starts_with(prefix) {
+                continue;
+            }
+            mut o := tui_chrome::PickerOption::new(&slash, &slash, &c.description);
+            o.category = (if c.is_prompt { "Prompt commands" } else { "Extension commands" }).bytes().copy();
+            opts.push(o);
+        }
+    }
+
+    fn key_matches_chord(k: &tui_term::KeyEvent, chord: &str) -> bool {
+        mut want_ctrl := false;
+        mut want_alt := false;
+        mut want_shift := false;
+        mut key_part := "".to_string();
+        parts := chord.bytes().split_byte(b'+');
+        for p in &parts {
+            t := p.trim();
+            if (t == b"ctrl") || (t == b"control") {
+                want_ctrl = true;
+            } else if (t == b"alt") || (t == b"option") {
+                want_alt = true;
+            } else if t == b"shift" {
+                want_shift = true;
+            } else {
+                key_part = t.to_text_lossy();
+            }
+        }
+        has_ctrl := (k.mods & tui_term::MOD_CTRL) != 0;
+        has_alt := (k.mods & tui_term::MOD_ALT) != 0;
+        has_shift := (k.mods & tui_term::MOD_SHIFT) != 0;
+        if (has_ctrl != want_ctrl) || (has_alt != want_alt) {
+            return false;
+        }
+        if (key_part.len() > 1) && (has_shift != want_shift) {
+            return false;
+        }
+        match k.code {
+            .Esc => key_part == "esc",
+            .Enter => key_part == "enter",
+            .Tab => key_part == "tab",
+            .PageUp => key_part == "pageup",
+            .PageDown => key_part == "pagedown",
+            .Up => key_part == "up",
+            .Down => key_part == "down",
+            .Char(c) => {
+                if key_part.len() != 1 {
+                    return false;
+                }
+                b := key_part.bytes()[0];
+                lc := if (c >= 65) && (c <= 90) { c + 32 } else { c };
+                lb := if (b >= b'A') && (b <= b'Z') { b + 32 } else { b };
+                lc == lb.u32()
+            },
+            _ => false
+        }
+    }
+
+    fn try_custom_keybinding(&mut self, k: &tui_term::KeyEvent) -> bool {
+        if self.custom_keybindings.len() == 0 {
+            return false;
+        }
+        mut matched_action := "".to_string();
+        for kb in &self.custom_keybindings {
+            for ch in &kb.chords {
+                if AppController::key_matches_chord(k, ch) {
+                    matched_action = kb.action.bytes().text();
+                    break;
+                }
+            }
+            if matched_action.len() > 0 {
+                break;
+            }
+        }
+        if matched_action.len() == 0 {
+            return false;
+        }
+        if matched_action == "interrupt" {
+            if self.turn_active() || (self.pending_prompt.len() != 0) || (self.pending_uploads.len() != 0) {
+                self.cancel_turn();
+            }
+            return true;
+        }
+        if matched_action == "find" {
+            self.open_find();
+            return true;
+        }
+        if matched_action == "dictate" {
+            self.toggle_dictation();
+            return true;
+        }
+        if matched_action == "keybindings" {
+            if self.state.composer.is_empty() {
+                self.open_palette();
+                return true;
+            }
+            return false;
+        }
+        if matched_action == "scroll_up" {
+            step := self.model.layout.transcript_h.u64().max(1);
+            self.state.viewport.scroll_up(step);
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+            return true;
+        }
+        if matched_action == "scroll_down" {
+            step := self.model.layout.transcript_h.u64().max(1);
+            self.state.viewport.scroll_down(step);
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+            return true;
+        }
+        if matched_action == "exit" {
+            self.quit = true;
+            return true;
+        }
+        false
+    }
+
     fn extensions_reply(&mut self, r: &json::Value) {
         mut line := "Extensions:".bytes().copy();
         mut skills: u64 = 0;

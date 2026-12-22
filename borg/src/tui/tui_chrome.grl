@@ -933,7 +933,8 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/promote", "make the focused agent (or TARGET) team director", "");
     cmd(&mut v, "/mcp", "view MCP servers and tools", "");
     cmd(&mut v, "/lsp", "view language server support", "");
-    cmd(&mut v, "/extensions", "view the live Blu extension runtime", "");
+    cmd(&mut v, "/extensions", "manage extensions · /extensions [reload|info|enable|disable]", "");
+    cmd(&mut v, "/reload", "hot-reload config, extensions, hooks, commands, MCP and skills", "");
     cmd(&mut v, "/remote", "share this chat in Borg Remote", "");
     cmd(&mut v, "/pair", "pair a phone or another machine", "");
     cmd(&mut v, "/dictation", "start or stop local dictation", "");

@@ -25,6 +25,10 @@ use prov_types;
 use borg_update;
 use cli_accounts;
 use tui_settings;
+use borg_config;
+use tool_extensions;
+use borg_types;
+use vecs;
 
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
@@ -46,6 +50,9 @@ Usage:
   borg --db <path>                client cache database
   borg login [PROVIDER] [--api-key] [--account NAME] [--auth-file PATH]  sign in or enter a provider key
   borg accounts [--json] [list|use|remove|strategy|refresh|reset]  manage connected logins and quota
+  borg extensions [list|info|doctor|enable|disable|config|new|install|remove|reload]  manage Blu extensions
+  borg config [path|init|validate|show|set|edit]  inspect, validate, and edit agent.toml
+  borg customize [inspect|export|import]  inspect or transfer effective customization profiles
   borg up [OPTIONS]               enable remote access (Tailscale/LAN/relay), service & pairing
   borg down [--json]              disable remote access on this host
   borg connect [HOST|URI] [OPTIONS]  accept an invite, reconnect, or enable this host if omitted
@@ -3443,6 +3450,817 @@ fn dictation_cmd(rest: &u8[][]) -> u64 {
     2
 }
 
+// ---- extensions, config, and customize CLI subcommands ---------------------------------------
+
+fn cli_cwd() -> string {
+    match fs::current_dir() {
+        p: fs::Path => p.show(),
+        e: fs::Error => { _ := e; ".".to_string() }
+    }
+}
+
+fn cli_user_config_path() -> string {
+    fs::join(&borg_paths::config_dir(), b"agent.toml").show()
+}
+
+fn cli_project_config_path(cwd: &str) -> string {
+    fs::join(cwd.bytes(), b".borg/agent.toml").show()
+}
+
+fn cli_blu_path(cwd: &str, project: bool) -> string {
+    if project {
+        return fs::join(cwd.bytes(), b".borg/blu.toml").show();
+    }
+    fs::join(&borg_paths::config_home(), b"borg/blu.toml").show()
+}
+
+fn cli_ext_dir(cwd: &str, project: bool) -> string {
+    if project {
+        return fs::join(cwd.bytes(), b".borg/extensions").show();
+    }
+    fs::join(&borg_paths::config_home(), b"borg/extensions").show()
+}
+
+fn cli_read_text(path: &str) -> string? {
+    match fs::read(path.bytes()) {
+        d: u8[] => Some(d.to_text_lossy()),
+        e: fs::Error => { _ := e; None }
+    }
+}
+
+fn cli_copy_tree(src: &[u8], dst: &[u8]) -> bool {
+    fs::create_dir_all(dst) ?? return false;
+    entries := fs::list_dir(src) ?? return false;
+    for name in &entries {
+        if (name == b".git") || (name == b"node_modules") {
+            continue;
+        }
+        sp := fs::join(src, name);
+        dp := fs::join(dst, name);
+        mut is_dir := false;
+        match fs::list_dir(sp.bytes()) {
+            _: u8[][] => { is_dir = true; },
+            _: fs::Error => {}
+        }
+        if is_dir {
+            if !cli_copy_tree(sp.bytes(), dp.bytes()) {
+                return false;
+            }
+        } else if let Some(data) = (match fs::read(sp.bytes()) { d: u8[] => Some(d), _: fs::Error => None }) {
+            fs::write(dp.bytes(), &data) ?? return false;
+        }
+    }
+    true
+}
+
+fn cli_try_reload_borgd(cwd: &str) {
+    _ := local_rpc(b"extensions.reload", json::Value::Object(json::Member[jm("cwd", json::Value::Str(cwd.bytes().text()))]));
+}
+
+fn cli_load_merged_config(cwd: &str) -> string!borg_config::BorgConfig {
+    mut cfg := borg_config::BorgConfig::defaults();
+    for p in [cli_user_config_path(), cli_project_config_path(cwd)] {
+        let Some(raw) = cli_read_text(&p) else {
+            continue;
+        };
+        match borg_config::BorgConfig::parse(&raw) {
+            c: borg_config::BorgConfig => { cfg = c; },
+            e: borg_types::BorgError => { return f"{p}: {e.show()}"; }
+        }
+    }
+    cfg
+}
+
+fn cli_local_scan_extensions(cwd: &str) -> json::Value {
+    mut items := json::Value[];
+    mut errors: u64 = 0;
+    dirs := [cli_ext_dir(cwd, true), cli_ext_dir(cwd, false)];
+    for di, d in &dirs {
+        is_proj := di == 0;
+        bpath := cli_blu_path(cwd, is_proj);
+        st := match cli_read_text(&bpath) {
+            Some(t) => match tool_extensions::parse_blu_state(t.bytes()) {
+                s: tool_extensions::BluState => s,
+                _: tool_extensions::ManifestError => tool_extensions::empty_blu_state()
+            },
+            None => tool_extensions::empty_blu_state()
+        };
+        mut names := fs::list_dir(d.bytes()) ?? u8[][];
+        names.sort();
+        for n in &names {
+            pkg := fs::join(d.bytes(), n);
+            mut raw_opt: u8[]? = None;
+            mut pkg_dir := pkg.show();
+            if n.ends_with(b".toml") {
+                raw_opt = match fs::read(pkg.bytes()) { b: u8[] => Some(b), _: fs::Error => None };
+                pkg_dir = d.bytes().text();
+            } else {
+                for mn in tool_extensions::manifest_file_names() {
+                    mp := fs::join(pkg.bytes(), mn.bytes());
+                    if let Some(b) = (match fs::read(mp.bytes()) { x: u8[] => Some(x), _: fs::Error => None }) {
+                        raw_opt = Some(b);
+                        break;
+                    }
+                }
+            }
+            let Some(raw) = raw_opt else {
+                continue;
+            };
+            mut id := n.to_text_lossy();
+            mut ver := "".to_string();
+            mut active := false;
+            mut reason := "".to_string();
+            mut tools := json::Value[];
+            mut workflows := json::Value[];
+            mut commands := json::Value[];
+            mut hooks := json::Value[];
+            match tool_extensions::parse_manifest(&raw) {
+                m: tool_extensions::Manifest => {
+                    id = m.id.bytes().text();
+                    ver = m.version.bytes().text();
+                    active = m.enabled;
+                    se := tool_extensions::find_state(&st, m.id.bytes());
+                    if let Some(s) = se {
+                        if s.has_enabled { active = s.enabled; }
+                    }
+                    if !active {
+                        reason = "disabled by Blu state".to_string();
+                    }
+                    if active {
+                        match tool_extensions::check_package_files(&m, pkg_dir.bytes()) {
+                            e: tool_extensions::ManifestError => { active = false; reason = e.message; errors += 1; },
+                            _ => {}
+                        }
+                    }
+                    if active {
+                        match tool_extensions::resolve_extension_config(&m, se) {
+                            _: tool_extensions::ResolvedConfig => {},
+                            e: tool_extensions::ManifestError => { active = false; reason = e.message; errors += 1; }
+                        }
+                    }
+                    for t in &m.api.tools { tools.push(json::Value::Str(tool_extensions::tool_wire_name(m.id.bytes(), t.name.bytes()))); }
+                    for w in &m.workflows { workflows.push(json::Value::Str(f"{m.id}:{w.name}")); }
+                    for c in &m.api.commands { commands.push(json::Value::Str(c.name.bytes().text())); }
+                    for h in &m.api.hooks { hooks.push(json::Value::Str(f"{h.event}:{h.name}")); }
+                },
+                e: tool_extensions::ManifestError => {
+                    reason = e.message;
+                    errors += 1;
+                }
+            }
+            items.push(json::Value::Object(json::Member[
+                jm("id", json::Value::Str(id)),
+                jm("version", json::Value::Str(ver)),
+                jm("scope", json::Value::Str(if is_proj { "project".to_string() } else { "user".to_string() })),
+                jm("dir", json::Value::Str(pkg_dir)),
+                jm("active", json::Value::Bool(active)),
+                jm("reason", json::Value::Str(reason)),
+                jm("tools", json::Value::Array(tools)),
+                jm("workflows", json::Value::Array(workflows)),
+                jm("commands", json::Value::Array(commands)),
+                jm("hooks", json::Value::Array(hooks))
+            ]));
+        }
+    }
+    json::Value::Object(json::Member[
+        jm("extensions", json::Value::Array(items)),
+        jm("errors", json::Value::Int(errors.i64()))
+    ])
+}
+
+fn extensions_usage() {
+    println("Usage: borg extensions <command> [OPTIONS]
+
+Commands:
+  list [--json]                              list installed extensions, tools, workflows, hooks, commands, skills
+  info <id> [--json]                         inspect one extension package
+  doctor [--json]                            validate all extension manifests, files, and required settings
+  enable <id> [--project]                    enable an extension in blu.toml and reload
+  disable <id> [--project]                   disable an extension in blu.toml and reload
+  config <id> [key=value ...] [--project]    show or set typed extension settings in blu.toml
+  new <id> [--runtime python|shell|typescript] [--version X.Y.Z] [--project]  scaffold a new extension
+  install <path> [--project] [--force]       validate and install a local extension package
+  remove <id> [--project]                    remove an installed extension package
+  reload [--json]                            hot-reload config, extensions, hooks, commands, MCP, and skills in borgd");
+}
+
+fn extensions_cmd(rest: &[u8[]]) -> u64 {
+    mut sub := "list".to_string();
+    mut pos := string[];
+    mut json_out := false;
+    mut project := false;
+    mut force := false;
+    mut runtime := "python".to_string();
+    mut version := "0.1.0".to_string();
+    mut i: u64 = 0;
+    if (rest.len() > 0) && !rest[0].starts_with(b"-") {
+        sub = text(&rest[0]);
+        i = 1;
+    }
+    while i < rest.len() {
+        a := text(&rest[i]);
+        if (a == "-h") || (a == "--help") || (a == "help") {
+            extensions_usage();
+            return 0;
+        }
+        if a == "--json" { json_out = true; i += 1; continue; }
+        if a == "--project" { project = true; i += 1; continue; }
+        if a == "--force" { force = true; i += 1; continue; }
+        if (a == "--runtime") && (i + 1 < rest.len()) { runtime = text(&rest[i + 1]); i += 2; continue; }
+        if (a == "--version") && (i + 1 < rest.len()) { version = text(&rest[i + 1]); i += 2; continue; }
+        pos.push(a);
+        i += 1;
+    }
+    cwd := cli_cwd();
+    if (sub == "list") || (sub == "ls") {
+        mut res := cli_local_scan_extensions(&cwd);
+        if let Some(live) = local_rpc(b"extensions.list", json::Value::Object(json::Member[jm("cwd", json::Value::Str(cwd.bytes().text()))])) {
+            if let Some(r) = live.get("result") {
+                res = prov_types::json_clone(r);
+            }
+        }
+        if json_out {
+            println(json::to_text(&res));
+            return 0;
+        }
+        println("Extensions:");
+        if let Some(arr) = res.get("extensions") {
+            if let Some(items) = arr.as_array() {
+                if items.len() == 0 {
+                    println("  (none)");
+                }
+                for x in items {
+                    id := text(&field_text(x, "id"));
+                    ver := text(&field_text(x, "version"));
+                    sc := text(&field_text(x, "scope"));
+                    act := match x.get("active") { Some(v) => v.as_bool() ?? false, None => false };
+                    why := text(&field_text(x, "reason"));
+                    st := if act { "active" } else { "inactive" };
+                    if act {
+                        println(f"  {id} ({ver}) [{sc}] {st}");
+                    } else {
+                        println(f"  {id} ({ver}) [{sc}] {st}: {why}");
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    if sub == "info" {
+        if pos.len() == 0 {
+            println("Usage: borg extensions info <id> [--json]");
+            return 2;
+        }
+        id := pos[0].bytes().text();
+        if let Some(live) = local_rpc(b"extensions.info", json::Value::Object(json::Member[jm("id", json::Value::Str(id.bytes().text()))])) {
+            if let Some(r) = live.get("result") {
+                if json_out {
+                    println(json::to_text(r));
+                    return 0;
+                }
+                found := match r.get("found") { Some(v) => v.as_bool() ?? false, None => false };
+                if !found {
+                    println(f"borg extensions info: unknown extension `{id}`");
+                    return 1;
+                }
+                println(json::to_text(r));
+                return 0;
+            }
+        }
+        local := cli_local_scan_extensions(&cwd);
+        if let Some(arr) = local.get("extensions") {
+            if let Some(items) = arr.as_array() {
+                for x in items {
+                    if text(&field_text(x, "id")) == id {
+                        println(json::to_text(x));
+                        return 0;
+                    }
+                }
+            }
+        }
+        println(f"borg extensions info: unknown extension `{id}`");
+        return 1;
+    }
+    if sub == "doctor" {
+        local := cli_local_scan_extensions(&cwd);
+        errs := match local.get("errors") { Some(v) => v.as_i64() ?? 0, None => 0 };
+        if json_out {
+            println(json::to_text(&local));
+        } else {
+            if let Some(arr) = local.get("extensions") {
+                if let Some(items) = arr.as_array() {
+                    for x in items {
+                        id := text(&field_text(x, "id"));
+                        act := match x.get("active") { Some(v) => v.as_bool() ?? false, None => false };
+                        why := text(&field_text(x, "reason"));
+                        if act {
+                            println(f"  ok   {id}");
+                        } else {
+                            println(f"  warn {id}: {why}");
+                        }
+                    }
+                }
+            }
+            println(f"Extensions doctor: {errs} error(s)");
+        }
+        return if errs == 0 { 0 } else { 1 };
+    }
+    if (sub == "enable") || (sub == "disable") {
+        if pos.len() == 0 {
+            println(f"Usage: borg extensions {sub} <id> [--project]");
+            return 2;
+        }
+        id := pos[0].bytes().text();
+        want := sub == "enable";
+        spath := cli_blu_path(&cwd, project);
+        doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
+        d1 := borg_config::toml_set(&doc, &string["state_version".to_string()], &borg_config::Toml::Int(1));
+        d2 := borg_config::toml_set(&d1, &string["extensions".to_string(), id.bytes().text(), "enabled".to_string()], &borg_config::Toml::Bool(want));
+        match borg_config::save_config(&spath, &d2) {
+            e: borg_types::BorgError => {
+                println(f"borg extensions {sub}: {e.show()}");
+                return 1;
+            },
+            _ => {}
+        }
+        cli_try_reload_borgd(&cwd);
+        println(f"{if want { "Enabled" } else { "Disabled" }} extension `{id}` in {spath}");
+        return 0;
+    }
+    if sub == "config" {
+        if pos.len() == 0 {
+            println("Usage: borg extensions config <id> [key=value ...] [--project]");
+            return 2;
+        }
+        id := pos[0].bytes().text();
+        spath := cli_blu_path(&cwd, project);
+        if pos.len() == 1 {
+            doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
+            println(borg_config::toml_to_text(&doc));
+            return 0;
+        }
+        mut doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
+        doc = borg_config::toml_set(&doc, &string["state_version".to_string()], &borg_config::Toml::Int(1));
+        for pi in 1..pos.len() {
+            pair := pos[pi].bytes();
+            let Some(eq) = pair.find(b"=") else {
+                println(f"borg extensions config: expected key=value, got `{pos[pi]}`");
+                return 2;
+            };
+            k := pair[0..eq].trim().to_text_lossy();
+            v := pair[eq + 1..].trim().to_text_lossy();
+            if v.len() == 0 {
+                doc = borg_config::toml_remove(&doc, &string["extensions".to_string(), id.bytes().text(), "config".to_string(), k]);
+            } else {
+                doc = borg_config::toml_set(&doc, &string["extensions".to_string(), id.bytes().text(), "config".to_string(), k], &borg_config::Toml::Str(v));
+            }
+        }
+        match borg_config::save_config(&spath, &doc) {
+            e: borg_types::BorgError => { println(f"borg extensions config: {e.show()}"); return 1; },
+            _ => {}
+        }
+        cli_try_reload_borgd(&cwd);
+        println(f"Updated settings for `{id}` in {spath}");
+        return 0;
+    }
+    if sub == "new" {
+        if pos.len() == 0 {
+            println("Usage: borg extensions new <id> [--runtime python|shell|typescript] [--version X.Y.Z] [--project]");
+            return 2;
+        }
+        id := pos[0].bytes().text();
+        dest := fs::join(cli_ext_dir(&cwd, project).bytes(), id.bytes()).show();
+        if fs::exists(dest.bytes()) && !force {
+            println(f"borg extensions new: {dest} already exists (pass --force to overwrite)");
+            return 1;
+        }
+        match tool_extensions::scaffold_package(dest.bytes(), id.bytes(), version.bytes(), runtime.bytes()) {
+            mpath: string => {
+                cli_try_reload_borgd(&cwd);
+                println(f"Scaffolded extension `{id}` at {mpath}");
+                return 0;
+            },
+            e: tool_extensions::ManifestError => {
+                println(f"borg extensions new: {e.message}");
+                return 1;
+            }
+        }
+    }
+    if sub == "install" {
+        if pos.len() == 0 {
+            println("Usage: borg extensions install <local-path> [--project] [--force]");
+            return 2;
+        }
+        src_dir := pos[0].bytes().text();
+        mut raw_opt: u8[]? = None;
+        for mn in tool_extensions::manifest_file_names() {
+            mp := fs::join(src_dir.bytes(), mn.bytes());
+            if let Some(b) = (match fs::read(mp.bytes()) { x: u8[] => Some(x), _: fs::Error => None }) {
+                raw_opt = Some(b);
+                break;
+            }
+        }
+        let Some(raw) = raw_opt else {
+            println(f"borg extensions install: no blu.toml or extension.toml found in {src_dir}");
+            return 1;
+        };
+        m := match tool_extensions::parse_manifest(&raw) {
+            ok: tool_extensions::Manifest => ok,
+            e: tool_extensions::ManifestError => {
+                println(f"borg extensions install: invalid manifest: {e.message}");
+                return 1;
+            }
+        };
+        match tool_extensions::check_package_files(&m, src_dir.bytes()) {
+            e: tool_extensions::ManifestError => {
+                println(f"borg extensions install: {e.message}");
+                return 1;
+            },
+            _ => {}
+        }
+        dest := fs::join(cli_ext_dir(&cwd, project).bytes(), m.id.bytes()).show();
+        if fs::exists(dest.bytes()) {
+            if !force {
+                println(f"borg extensions install: {dest} already exists (pass --force to replace)");
+                return 1;
+            }
+            fs::remove_dir_all(dest.bytes()) ?? ();
+        }
+        if !cli_copy_tree(src_dir.bytes(), dest.bytes()) {
+            println(f"borg extensions install: failed to copy package to {dest}");
+            return 1;
+        }
+        cli_try_reload_borgd(&cwd);
+        println(f"Installed extension `{m.id}` ({m.version}) to {dest}");
+        return 0;
+    }
+    if (sub == "remove") || (sub == "rm") {
+        if pos.len() == 0 {
+            println("Usage: borg extensions remove <id> [--project]");
+            return 2;
+        }
+        id := pos[0].bytes().text();
+        dest := fs::join(cli_ext_dir(&cwd, project).bytes(), id.bytes()).show();
+        if !fs::exists(dest.bytes()) {
+            println(f"borg extensions remove: `{id}` not found at {dest}");
+            return 1;
+        }
+        match fs::remove_dir_all(dest.bytes()) {
+            e: fs::Error => { _ := e; println(f"borg extensions remove: failed to remove {dest}"); return 1; },
+            _ => {}
+        }
+        cli_try_reload_borgd(&cwd);
+        println(f"Removed extension `{id}` ({dest})");
+        return 0;
+    }
+    if sub == "reload" {
+        let Some(v) = call_borgd("borg extensions reload", b"extensions.reload", json::Value::Object(json::Member[jm("cwd", json::Value::Str(cwd.bytes().text()))])) else {
+            return 1;
+        };
+        if let Some(r) = v.get("result") {
+            if json_out {
+                println(json::to_text(r));
+            } else {
+                println("Reloaded config, extensions, hooks, commands, MCP servers, and skills.");
+            }
+        }
+        return 0;
+    }
+    extensions_usage();
+    2
+}
+
+fn config_usage() {
+    println("Usage: borg config <command> [OPTIONS]
+
+Commands:
+  path                     show user and project agent.toml paths
+  init [--project] [--force]  create a starter agent.toml
+  validate [PATH]          validate agent.toml syntax and typed settings
+  show [--json]            show effective merged customization settings
+  set <key> <value>        update a typed setting in user agent.toml
+  edit                     open user agent.toml in $VISUAL / $EDITOR");
+}
+
+fn config_cmd(rest: &[u8[]]) -> u64 {
+    mut sub := "show".to_string();
+    mut pos := string[];
+    mut json_out := false;
+    mut project := false;
+    mut force := false;
+    mut i: u64 = 0;
+    if (rest.len() > 0) && !rest[0].starts_with(b"-") {
+        sub = text(&rest[0]);
+        i = 1;
+    }
+    while i < rest.len() {
+        a := text(&rest[i]);
+        if (a == "-h") || (a == "--help") || (a == "help") { config_usage(); return 0; }
+        if a == "--json" { json_out = true; i += 1; continue; }
+        if a == "--project" { project = true; i += 1; continue; }
+        if a == "--force" { force = true; i += 1; continue; }
+        pos.push(a);
+        i += 1;
+    }
+    cwd := cli_cwd();
+    upath := cli_user_config_path();
+    ppath := cli_project_config_path(&cwd);
+    if sub == "path" {
+        println(upath);
+        return 0;
+    }
+    if sub == "init" {
+        target := if project { ppath } else { upath };
+        if fs::exists(target.bytes()) && !force {
+            println(f"borg config init: {target} already exists (pass --force to overwrite)");
+            return 1;
+        }
+        starter := "# Borg Agent configuration\n\n[prompt]\n# append = \"\"\n# append_file = \"~/.borg/personal.md\"\n# instructions_files = []\n\n[extensions]\nallow_project_mcp = false\ndefault_access = \"trusted\"\nproject_access = \"trusted\"\nnative_access = \"deny\"\n\n[commands.aliases]\nquick = \"/fast on\"\nnormal = \"/fast off\"\ndeep = \"/effort xhigh\"\n\n# [hooks.example]\n# event = \"tool_execute_before\"\n# matcher = \"exec|edit_file\"\n# command = \"echo '{}'\"\n# timeout_ms = 5000\n";
+        doc := borg_config::parse_toml(starter).expect("starter parses");
+        match borg_config::save_config(&target, &doc) {
+            e: borg_types::BorgError => { println(f"borg config init: {e.show()}"); return 1; },
+            _ => {}
+        }
+        println(f"Initialized {target}");
+        return 0;
+    }
+    if sub == "validate" {
+        targets := if pos.len() > 0 { string[pos[0].bytes().text()] } else { string[upath, ppath] };
+        mut checked: u64 = 0;
+        for t in &targets {
+            let Some(raw) = cli_read_text(t) else {
+                continue;
+            };
+            checked += 1;
+            match borg_config::BorgConfig::parse(&raw) {
+                _: borg_config::BorgConfig => { println(f"ok: {t}"); },
+                e: borg_types::BorgError => {
+                    println(f"invalid: {t}: {e.show()}");
+                    return 1;
+                }
+            }
+        }
+        if checked == 0 {
+            println("ok: using defaults (no agent.toml found)");
+        }
+        return 0;
+    }
+    if sub == "set" {
+        if pos.len() < 2 {
+            println("Usage: borg config set <key> <value>");
+            return 2;
+        }
+        match borg_config::set_config_key(&upath, &pos[0], &pos[1]) {
+            _: borg_config::Toml => {
+                cli_try_reload_borgd(&cwd);
+                println(f"Set `{pos[0]}` in {upath}");
+                return 0;
+            },
+            e: borg_types::BorgError => {
+                println(f"borg config set: {e.show()}");
+                return 1;
+            }
+        }
+    }
+    if sub == "edit" {
+        editor := match process::var("VISUAL") {
+            Some(v) => if v.len() > 0 { v.to_text_lossy() } else { "vi".to_string() },
+            None => match process::var("EDITOR") {
+                Some(v) => if v.len() > 0 { v.to_text_lossy() } else { "vi".to_string() },
+                None => "vi".to_string()
+            }
+        };
+        argv := u8[][editor.bytes().copy(), upath.bytes().copy()];
+        mut env := process::environment();
+        env_all := env.all();
+        match ffi_sys::run_capture(&argv, Some(&env_all), 4096, 4096) {
+            Some(o) => { return if o.succeeded() { 0 } else { 1 }; },
+            None => { println(f"borg config edit: failed to launch `{editor}`"); return 1; }
+        }
+    }
+    if sub == "show" {
+        cfg := match cli_load_merged_config(&cwd) {
+            c: borg_config::BorgConfig => c,
+            e: string => { println(f"borg config show: {e}"); return 1; }
+        };
+        if json_out {
+            mut alias_ms := json::Member[];
+            for a in &cfg.aliases { alias_ms.push(jm(&a.key, json::Value::Str(a.value.bytes().text()))); }
+            mut hook_arr := json::Value[];
+            for h in &cfg.hooks {
+                hook_arr.push(json::Value::Object(json::Member[
+                    jm("name", json::Value::Str(h.name.bytes().text())),
+                    jm("event", json::Value::Str(h.event.bytes().text())),
+                    jm("matcher", json::Value::Str(h.matcher.bytes().text())),
+                    jm("enabled", json::Value::Bool(h.enabled))
+                ]));
+            }
+            out := json::Value::Object(json::Member[
+                jm("user_config", json::Value::Str(upath)),
+                jm("project_config", json::Value::Str(ppath)),
+                jm("shell", json::Value::Str(cfg.shell.command)),
+                jm("git_identity", json::Value::Str(cfg.git.identity)),
+                jm("allow_project_mcp", json::Value::Bool(cfg.extensions.allow_project_mcp)),
+                jm("default_access", json::Value::Str(cfg.extensions.default_access)),
+                jm("project_access", json::Value::Str(cfg.extensions.project_access)),
+                jm("aliases", json::Value::Object(alias_ms)),
+                jm("hooks", json::Value::Array(hook_arr))
+            ]);
+            println(json::to_text(&out));
+        } else {
+            println(f"User config:    {upath}");
+            println(f"Project config: {ppath}");
+            println(f"Extensions:     default={cfg.extensions.default_access} project={cfg.extensions.project_access} allow_project_mcp={cfg.extensions.allow_project_mcp}");
+            println(f"Aliases:        {cfg.aliases.len()}");
+            println(f"Hooks:          {cfg.hooks.len()}");
+            println(f"Keybindings:    {cfg.keybindings.len()} override(s)");
+            if cfg.shell.command.len() > 0 { println(f"Shell:          {cfg.shell.command}"); }
+            if cfg.git.identity.len() > 0 { println(f"Git identity:   {cfg.git.identity}"); }
+        }
+        return 0;
+    }
+    config_usage();
+    2
+}
+
+fn customize_usage() {
+    println("Usage: borg customize <command> [OPTIONS]
+
+Commands:
+  inspect [--json]                 inspect effective merged customization (config, aliases, keybindings, hooks, extensions, skills)
+  export <output.json> [--force]   export portable JSON customization profile
+  import <input.json> [--force]    validate and import a customization profile");
+}
+
+fn customize_cmd(rest: &[u8[]]) -> u64 {
+    mut sub := "inspect".to_string();
+    mut pos := string[];
+    mut json_out := false;
+    mut force := false;
+    mut i: u64 = 0;
+    if (rest.len() > 0) && !rest[0].starts_with(b"-") {
+        sub = text(&rest[0]);
+        i = 1;
+    }
+    while i < rest.len() {
+        a := text(&rest[i]);
+        if (a == "-h") || (a == "--help") || (a == "help") { customize_usage(); return 0; }
+        if a == "--json" { json_out = true; i += 1; continue; }
+        if a == "--force" { force = true; i += 1; continue; }
+        pos.push(a);
+        i += 1;
+    }
+    cwd := cli_cwd();
+    upath := cli_user_config_path();
+    ublu := cli_blu_path(&cwd, false);
+    pblu := cli_blu_path(&cwd, true);
+    if sub == "inspect" {
+        if let Some(live) = local_rpc(b"customize.inspect", json::Value::Object(json::Member[jm("cwd", json::Value::Str(cwd.bytes().text()))])) {
+            if let Some(r) = live.get("result") {
+                if json_out {
+                    println(json::to_text(r));
+                    return 0;
+                }
+                println("Customization (live borgd):");
+                println(json::to_text(r));
+                return 0;
+            }
+        }
+        cfg := match cli_load_merged_config(&cwd) {
+            c: borg_config::BorgConfig => c,
+            e: string => { println(f"borg customize inspect: {e}"); return 1; }
+        };
+        exts := cli_local_scan_extensions(&cwd);
+        mut alias_ms := json::Member[];
+        for a in &cfg.aliases { alias_ms.push(jm(&a.key, json::Value::Str(a.value.bytes().text()))); }
+        mut kb_ms := json::Member[];
+        for kb in &borg_config::merged_keybindings(&cfg.keybindings) {
+            mut ch := json::Value[];
+            for x in &kb.chords { ch.push(json::Value::Str(x.bytes().text())); }
+            kb_ms.push(jm(&kb.action, json::Value::Array(ch)));
+        }
+        out := json::Value::Object(json::Member[
+            jm("user_config", json::Value::Str(upath.bytes().text())),
+            jm("project_config", json::Value::Str(cli_project_config_path(&cwd))),
+            jm("user_blu_state", json::Value::Str(ublu.bytes().text())),
+            jm("project_blu_state", json::Value::Str(pblu.bytes().text())),
+            jm("aliases", json::Value::Object(alias_ms)),
+            jm("keybindings", json::Value::Object(kb_ms)),
+            jm("catalog", exts)
+        ]);
+        if json_out {
+            println(json::to_text(&out));
+        } else {
+            println("Customization:");
+            println(f"  user config:    {upath}");
+            println(f"  user blu state: {ublu}");
+            println(f"  project blu:    {pblu}");
+            println(f"  aliases:        {cfg.aliases.len()}");
+            println(f"  hooks:          {cfg.hooks.len()}");
+        }
+        return 0;
+    }
+    if sub == "export" {
+        if pos.len() == 0 {
+            println("Usage: borg customize export <output.json> [--force]");
+            return 2;
+        }
+        out_path := pos[0].bytes().text();
+        if fs::exists(out_path.bytes()) && !force {
+            println(f"borg customize export: {out_path} already exists (pass --force to replace)");
+            return 1;
+        }
+        mut ms := json::Member[jm("profile_version", json::Value::Int(1))];
+        if let Some(t) = cli_read_text(&upath) { ms.push(jm("agent_toml", json::Value::Str(t))); }
+        if let Some(t) = cli_read_text(&ublu) { ms.push(jm("user_blu_toml", json::Value::Str(t))); }
+        if let Some(t) = cli_read_text(&pblu) { ms.push(jm("project_blu_toml", json::Value::Str(t))); }
+        payload := json::to_text(&json::Value::Object(ms));
+        match fs::write(out_path.bytes(), payload.bytes()) {
+            e: fs::Error => { _ := e; println(f"borg customize export: failed to write {out_path}"); return 1; },
+            _ => {}
+        }
+        println(f"Exported customization profile to {out_path}");
+        return 0;
+    }
+    if sub == "import" {
+        if pos.len() == 0 {
+            println("Usage: borg customize import <input.json> [--force]");
+            return 2;
+        }
+        in_path := pos[0].bytes().text();
+        let Some(raw) = cli_read_text(&in_path) else {
+            println(f"borg customize import: failed to read {in_path}");
+            return 1;
+        };
+        let Some(prof) = prov_types::parse_json(raw.bytes()) else {
+            println(f"borg customize import: invalid JSON in {in_path}");
+            return 1;
+        };
+        ver := match prof.get("profile_version") { Some(v) => v.as_i64() ?? 0, None => 0 };
+        if ver != 1 {
+            println(f"borg customize import: unsupported profile_version {ver}");
+            return 1;
+        }
+        // Validate all TOML blobs BEFORE writing anything.
+        mut agent_doc: borg_config::Toml? = None;
+        if let Some(v) = prof.get("agent_toml") {
+            if let Some(s) = v.as_str() {
+                match borg_config::BorgConfig::parse(s) {
+                    _: borg_config::BorgConfig => {},
+                    e: borg_types::BorgError => { println(f"borg customize import: invalid agent_toml: {e.show()}"); return 1; }
+                }
+                agent_doc = match borg_config::parse_toml(s) { d: borg_config::Toml => Some(d), _: borg_config::TomlError => None };
+            }
+        }
+        mut ublu_doc: borg_config::Toml? = None;
+        if let Some(v) = prof.get("user_blu_toml") {
+            if let Some(s) = v.as_str() {
+                match borg_config::parse_toml(s) {
+                    d: borg_config::Toml => { ublu_doc = Some(d); },
+                    e: borg_config::TomlError => { println(f"borg customize import: invalid user_blu_toml (err {e.fault.u8()})"); return 1; }
+                }
+            }
+        }
+        mut pblu_doc: borg_config::Toml? = None;
+        if let Some(v) = prof.get("project_blu_toml") {
+            if let Some(s) = v.as_str() {
+                match borg_config::parse_toml(s) {
+                    d: borg_config::Toml => { pblu_doc = Some(d); },
+                    e: borg_config::TomlError => { println(f"borg customize import: invalid project_blu_toml (err {e.fault.u8()})"); return 1; }
+                }
+            }
+        }
+        if !force {
+            if (agent_doc != None) && fs::exists(upath.bytes()) { println(f"{upath} already exists; pass --force"); return 1; }
+            if (ublu_doc != None) && fs::exists(ublu.bytes()) { println(f"{ublu} already exists; pass --force"); return 1; }
+            if (pblu_doc != None) && fs::exists(pblu.bytes()) { println(f"{pblu} already exists; pass --force"); return 1; }
+        }
+        if let Some(d) = agent_doc {
+            match borg_config::save_config(&upath, &d) {
+                e: borg_types::BorgError => { println(f"borg customize import: {e.show()}"); return 1; },
+                _ => {}
+            }
+        }
+        if let Some(d) = ublu_doc {
+            match borg_config::save_config(&ublu, &d) {
+                e: borg_types::BorgError => { println(f"borg customize import: {e.show()}"); return 1; },
+                _ => {}
+            }
+        }
+        if let Some(d) = pblu_doc {
+            match borg_config::save_config(&pblu, &d) {
+                e: borg_types::BorgError => { println(f"borg customize import: {e.show()}"); return 1; },
+                _ => {}
+            }
+        }
+        cli_try_reload_borgd(&cwd);
+        println(f"Imported customization profile from {in_path}");
+        return 0;
+    }
+    customize_usage();
+    2
+}
+
 fn main() -> u64 {
     all := env::args();
     mut args := u8[][];
@@ -3476,6 +4294,27 @@ fn main() -> u64 {
             drest.push(args[i].copy());
         }
         return dictation_cmd(&drest);
+    }
+    if (args.len() > 0) && ((args[0] == "extensions") || (args[0] == "ext")) {
+        mut erest := u8[][];
+        for i in 1..args.len() {
+            erest.push(args[i].copy());
+        }
+        return extensions_cmd(&erest);
+    }
+    if (args.len() > 0) && (args[0] == "config") {
+        mut crest := u8[][];
+        for i in 1..args.len() {
+            crest.push(args[i].copy());
+        }
+        return config_cmd(&crest);
+    }
+    if (args.len() > 0) && (args[0] == "customize") {
+        mut krest := u8[][];
+        for i in 1..args.len() {
+            krest.push(args[i].copy());
+        }
+        return customize_cmd(&krest);
     }
     cli := tui_app::parse_cli(&args);
     match cli.command {
