@@ -48,16 +48,6 @@ fn search_trigger(width: i64) -> ui_geometry::Rect {
     rect((width - w) / 2, 18, w, 30)
 }
 
-fn mix_rgb(a: u32, b: u32, t: f64) -> u32 {
-    k := t.clamp(0.0, 1.0);
-    ar := ((a >> 16) & 255).f64(); ag := ((a >> 8) & 255).f64(); ab := (a & 255).f64();
-    br := ((b >> 16) & 255).f64(); bg := ((b >> 8) & 255).f64(); bb := (b & 255).f64();
-    r := (ar + (br - ar) * k).round().u32().min(255);
-    g := (ag + (bg - ag) * k).round().u32().min(255);
-    bl := (ab + (bb - ab) * k).round().u32().min(255);
-    (r << 16) | (g << 8) | bl
-}
-
 fn format_age(updated_ms: u64, now_ms: u64) -> string {
     if updated_ms == 0 || now_ms <= updated_ms { return "".to_string(); }
     sec := (now_ms - updated_ms) / 1000;
@@ -498,8 +488,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 badge_w := sw + 34;
                 // 9px inset inside hdr_r (R=23) -> R_pill = 14px exact concentricity!
                 badge_x := (width - 16) - 9 - badge_w;
-                badge_fill := mix_rgb(0x1f191d, status_col, 0.14);
-                w.pill(rect(badge_x, 19, badge_w, 28), badge_fill, 0.78, 0x1a1418, 0.78, 0xffffff, 0.12);
+                w.pill(rect(badge_x, 19, badge_w, 28), status_col, 0.15, status_col, 0.08, status_col, 0.34);
                 w.pill(rect(badge_x + 10, 30, 7, 7), status_col, 1.0, status_col, 1.0, 0, 0.0);
                 w.label(badge_x + 23, 37, sw + 4, status_text, TEXT, 12.5, 550.0);
                 w.describe(.Status, status_text, "", false, badge_x, 19, badge_w, 28);

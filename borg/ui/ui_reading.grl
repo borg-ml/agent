@@ -134,7 +134,21 @@ fn goal_preview(rows: &mut Row[], msg: &ui_transcript::Message, start: u64) {
     }
 }
 
-fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64) {
+fn continues_borg_turn(t: &ui_transcript::Transcript, idx: u64) -> bool {
+    if idx == 0 { return false; }
+    msg := t.view(idx);
+    if msg.user || msg.detail.len() > 0 || msg.language.len() > 0 { return false; }
+    mut i := idx;
+    while i > 0 {
+        i -= 1;
+        prev := t.view(i);
+        if prev.user { return false; }
+        if prev.detail.len() == 0 && prev.language.len() == 0 { return true; }
+    }
+    false
+}
+
+fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, part: u64, width: i64, cont: bool, prev_prose: bool) {
     goal := msg.language == "goal";
     notice := msg.language == "notice";
     if msg.detail.len() > 0 {
@@ -171,20 +185,26 @@ fn append(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message,
     mut body_start := rows.len();
     style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
     if part == 0 && msg.detail.len() == 0 {
-        if rows.len() > 0 && !rows[rows.len() - 1].spacer {
-            rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, spacer: true, .. });
+        if cont {
+            if prev_prose {
+                rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, spacer: true, .. });
+            }
+        } else {
+            if rows.len() > 0 && !rows[rows.len() - 1].spacer {
+                rows.push(Row { block: msg.block_id, start: 0, text: "".text(), heading: false, user: false, code: false, spacer: true, .. });
+            }
+            role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
+            output := msg.language == "result";
+            title := if output { "Cell output" } else if msg.language == "html" { "HTML" }
+                else if msg.language == "python" { "Python" } else if msg.language == "javascript" { "JavaScript" }
+                else if msg.language == "typescript" { "TypeScript" } else { role };
+            html := msg.language == "html";
+            tint: u32 = if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xe5384f }
+                else if msg.text.starts_with("Running · ") { 0xf28c28 }
+                else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa89aa0 };
+            rows.push(Row { code, output, html, tint, source: code && !output, block: msg.block_id,
+                start: 0, text: title.text(), heading: true, user: msg.user, .. });
         }
-        role := if msg.user { "You" } else if msg.streaming { "Borg   ·   Writing…" } else { "Borg" };
-        output := msg.language == "result";
-        title := if output { "Cell output" } else if msg.language == "html" { "HTML" }
-            else if msg.language == "python" { "Python" } else if msg.language == "javascript" { "JavaScript" }
-            else if msg.language == "typescript" { "TypeScript" } else { role };
-        html := msg.language == "html";
-        tint: u32 = if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xe5384f }
-            else if msg.text.starts_with("Running · ") { 0xf28c28 }
-            else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa89aa0 };
-        rows.push(Row { code, output, html, tint, source: code && !output, block: msg.block_id,
-            start: 0, text: title.text(), heading: true, user: msg.user, .. });
     }
     first := if part == 0 { 0 } else { msg.cuts[part - 1] };
     end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
@@ -415,7 +435,7 @@ impl Reader {
         mut batch := Row[];
         msg := t.view(at);
         mut part := if (msg.language != "notice") && (msg.detail.len() > 0) && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
-        append(&mut batch, w, msg, part, width);
+        append(&mut batch, w, msg, part, width, continues_borg_turn(t, at), at > 0 && !t.view(at - 1).user && t.view(at - 1).detail.len() == 0 && t.view(at - 1).language.len() == 0);
         mut last := at;
         mut tail := part;
         mut index := batch.len().i64() - capacity.i64();
@@ -431,7 +451,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := Row[];
-            append(&mut previous, w, t.view(at), part, width);
+            append(&mut previous, w, t.view(at), part, width, continues_borg_turn(t, at), at > 0 && !t.view(at - 1).user && t.view(at - 1).detail.len() == 0 && t.view(at - 1).language.len() == 0);
             index += previous.len().i64();
             for r in batch { previous.push(r); }
             batch = previous;
@@ -442,7 +462,7 @@ impl Reader {
             if tail < t.view(last).last_part() { tail += 1; }
             else if last + 1 < t.len() { last += 1; tail = 0; }
             else { break; }
-            append(&mut batch, w, t.view(last), tail, width);
+            append(&mut batch, w, t.view(last), tail, width, continues_borg_turn(t, last), last > 0 && !t.view(last - 1).user && t.view(last - 1).detail.len() == 0 && t.view(last - 1).language.len() == 0);
         }
         self.follow = last + 1 == t.len() && tail == t.view(last).last_part() && index.u64() + capacity >= batch.len();
         if self.follow { self.shift = 0; self.interrupt(); }
