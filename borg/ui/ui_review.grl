@@ -1,8 +1,18 @@
 module ui_review;
+use ui_geometry;
 use ui_sessions;
 use ui_window;
 use ui_type;
 use strings;
+
+pub const BTN_NONE: u8 = 0;
+pub const BTN_DENY: u8 = 1;
+pub const BTN_ALLOW_ONCE: u8 = 2;
+pub const BTN_ALLOW_SESSION: u8 = 3;
+pub const BTN_RUN: u8 = 4;
+pub const BTN_NEXT: u8 = 5;
+pub const BTN_RESTART: u8 = 6;
+pub const BTN_BACK: u8 = 7;
 
 // ASCII-only review: ambiguous controls, bidi overrides, missing glyphs and
 // tabs must not hide bytes. The original source stays in the daemon token.
@@ -19,13 +29,19 @@ fn literal(out: &mut []u8, s: &str, code: bool) {
     }
 }
 
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
 pub struct Review {
     bytes: []u8,
     start: u64 = 0,
     next: u64 = 0,
     pub shown: bool = false,
     pub serial: u64 = 0,
-    pub presented: u64 = 0
+    pub presented: u64 = 0,
+    btn_rects: []ui_geometry::Rect = [],
+    btn_ids: []u8 = []
 }
 
 pub fn new() -> Review { Review { bytes: [], .. } }
@@ -51,7 +67,36 @@ impl Review {
         self.presented = 0;
     }
 
+    pub fn hit_button(&self, x: i64, y: i64) -> u8 {
+        for i in self.btn_rects.len() {
+            if ui_geometry::contains(self.btn_rects[i], x, y) {
+                return self.btn_ids[i];
+            }
+        }
+        BTN_NONE
+    }
+
+    pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
+        if self.hit_button(x, y) != BTN_NONE { return .Hand; }
+        .Default
+    }
+
+    fn draw_btn(&mut self, w: &mut ui_window::Window, cx: &mut i64, y: i64, label: &str, id: u8, top: u32, bot: u32, brd: u32, txt: u32, px: f64, py: f64) {
+        lw := w.label_width(label, 13.0, 580.0) ?? 64;
+        bw := lw + 26;
+        r := rect(cx.*, y, bw, 32);
+        hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
+        w.pill(r, top, if hov { 0.34 } else { 0.20 }, bot, if hov { 0.22 } else { 0.12 }, brd, if hov { 0.72 } else { 0.44 });
+        w.label(r.x + 13, r.y + 21, bw - 18, label, if hov { 0xffffff } else { txt }, 13.0, 580.0);
+        w.describe(.Button, label, "", false, r.x, r.y, r.w, r.h);
+        self.btn_rects.push(r);
+        self.btn_ids.push(id);
+        cx.* += bw + 10;
+    }
+
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser) {
+        self.btn_rects.clear();
+        self.btn_ids.clear();
         if self.bytes.len() == 0 {
             self.bytes.append("Directory: ");
             literal(&mut self.bytes, &app.review_cwd, false);
@@ -78,7 +123,7 @@ impl Review {
         part := self.bytes[self.start..end];
         style := ui_type::Style { px: 14.0 * w.scale, weight: 400.0, tabular: false };
         lines := w.layout(true, part, style, (width - 20).f64() * w.scale);
-        count := lines.len().min(((w.height - 180).max(0) / 22).u64());
+        count := lines.len().min(((w.height - 200).max(0) / 22).u64());
         mut ok := count > 0;
         for i in count {
             l := &lines[i];
@@ -92,12 +137,31 @@ impl Review {
         }
         self.shown = ok && count == lines.len() && end == self.bytes.len();
         self.next = if !ok { self.start } else if count < lines.len() { self.start + lines[count].start } else { end };
-        hint := if self.serial != 0 {
-            if !ok { "Cannot display request   ·   Esc   Back" }
-            else if self.shown { "F9   Deny    F10   Allow once    Esc   Back" }
-            else { "PgDn   Next    Home   Restart    Esc   Back" }
-        } else if !ok { "Cannot display review   ·   Esc   Edit" } else if self.shown { "F5   Run once      Home   Restart      Esc   Edit" } else { "PgDn   Next      Home   Restart      Esc   Edit" };
-        w.describe(.Status, hint, "", true, x, w.height-40, width, 28);
-        w.label(x, w.height - 22, width, hint, 0xf27d24, 14.0, 550.0);
+
+        // Clickable Liquid Glass action buttons at bottom
+        (px, py) := w.pointer_pos();
+        mut bx := x;
+        by := w.height - 48;
+        if self.serial != 0 {
+            if ok && self.shown {
+                self.draw_btn(w, &mut bx, by, "Allow once (F10)", BTN_ALLOW_ONCE, 0xf27d24, 0xdc6418, 0xffb570, 0xfaf4f1, px, py);
+                self.draw_btn(w, &mut bx, by, "Allow session", BTN_ALLOW_SESSION, 0x9fcb67, 0x6ea83b, 0x9fcb67, 0xe8f5d6, px, py);
+                self.draw_btn(w, &mut bx, by, "Deny (F9)", BTN_DENY, 0xff5e6e, 0xd9384a, 0xff7b88, 0xffd6da, px, py);
+            } else if ok {
+                self.draw_btn(w, &mut bx, by, "Next page (PgDn)", BTN_NEXT, 0xf27d24, 0xdc6418, 0xffb570, 0xfaf4f1, px, py);
+                self.draw_btn(w, &mut bx, by, "Restart (Home)", BTN_RESTART, 0xffffff, 0xffffff, 0xffffff, 0xe2d8dc, px, py);
+            }
+            self.draw_btn(w, &mut bx, by, "Back (Esc)", BTN_BACK, 0xffffff, 0xffffff, 0xffffff, 0xcac0c4, px, py);
+        } else {
+            if ok && self.shown {
+                self.draw_btn(w, &mut bx, by, "Run once (F5)", BTN_RUN, 0xf27d24, 0xdc6418, 0xffb570, 0xfaf4f1, px, py);
+            } else if ok {
+                self.draw_btn(w, &mut bx, by, "Next page (PgDn)", BTN_NEXT, 0xf27d24, 0xdc6418, 0xffb570, 0xfaf4f1, px, py);
+            }
+            if ok && self.start > 0 {
+                self.draw_btn(w, &mut bx, by, "Restart (Home)", BTN_RESTART, 0xffffff, 0xffffff, 0xffffff, 0xe2d8dc, px, py);
+            }
+            self.draw_btn(w, &mut bx, by, "Edit (Esc)", BTN_BACK, 0xffffff, 0xffffff, 0xffffff, 0xcac0c4, px, py);
+        }
     }
 }

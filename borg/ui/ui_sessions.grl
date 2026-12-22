@@ -107,6 +107,20 @@ pub struct Browser {
     pub context_used: u64 = 0,
     pub context_max: u64 = 0,
     pub checkpoint: string = "".to_string(),
+    pub efforts: []string = [],
+    pub fast: bool = false,
+    pub ultrafast: bool = false,
+    pub fast_offered: bool = false,
+    pub ultrafast_offered: bool = false,
+    pub models: []string = [],
+    pub model_providers: []string = [],
+    pub models_loading: bool = false,
+    pub notice: string = "".to_string(),
+    notice_until_ms: u64 = 0,
+    ctrl_id: [16]u8 = [0; 16],
+    ctrl_kind: string = "".to_string(),
+    ctrl_buf: []u8 = [],
+    ctrl_total: u64 = 0,
     last_tick_s: u64 = 0,
     pub billing: string,
     status_id: [16]u8 = [0; 16],
@@ -253,15 +267,165 @@ impl Browser {
     }
 
     pub fn decide(&mut self, serial: u64, allow: bool) {
+        decision := if allow { borg_proto::APPROVAL_DECISION_APPROVE_ONCE } else { borg_proto::APPROVAL_DECISION_DENY };
+        self.decide_mode(serial, decision);
+    }
+
+    pub fn decide_mode(&mut self, serial: u64, decision: u16) {
         if !self.current(serial) || unsafe { ffi_client::borg_client_ready(self.client) != 1 ||
             ffi_client::borg_client_link_gen(self.client) != self.gen } { return; }
         i := self.first_approval(&self.active) ?? return;
         a := &self.approvals[i];
-        decision := if allow { borg_proto::APPROVAL_DECISION_APPROVE_ONCE } else { borg_proto::APPROVAL_DECISION_DENY };
         mut cmd := []u8[0; 16];
         rc := unsafe { ffi_client::borg_client_approve_action(self.client, a.session.as_slice().cptr(), a.id.as_slice().cptr(),
             decision.u32(), &a.token, CPtr::null(), net_tunnel::wall_ms(), cmd.cptr_mut()) };
         if self.queued(rc, &cmd, false) { self.approvals.remove(i); }
+    }
+
+    pub fn toast(&mut self, msg: &str) {
+        self.notice = msg.to_string();
+        self.notice_until_ms = net_tunnel::now_ms() + 2600;
+        self.dirty = true;
+    }
+
+    pub fn dismiss_error(&mut self) {
+        if self.error.len() > 0 {
+            self.error = "".to_string();
+            self.dirty = true;
+        }
+    }
+
+    fn json_escape_str(s: &str) -> string {
+        mut out := []u8();
+        for b in s.bytes() {
+            if b == b'"' || b == b'\\' { out.push(b'\\'); out.push(b); }
+            else if b == 10 { out.append(b"\\n"); }
+            else if b == 13 { out.append(b"\\r"); }
+            else if b == 9 { out.append(b"\\t"); }
+            else if b >= 32 { out.push(b); }
+        }
+        out.to_text_lossy()
+    }
+
+    fn invoke_control(&mut self, action: &str, payload: &str, kind: &str) -> bool {
+        if !self.online || self.conn.failed { return false; }
+        cmd := net_tunnel::uuid_v7();
+        target := if self.active.is_nil() { borg_types::Uuid::nil() } else { self.active };
+        data := encode_extension(&cmd, target, b"borg.control", action, payload.bytes()) ?? return false;
+        rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
+            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+        if rc != 0 { return false; }
+        for i in 16 { self.ctrl_id[i] = cmd[i]; }
+        self.ctrl_kind = kind.to_string();
+        self.ctrl_buf.clear();
+        self.ctrl_total = 0;
+        true
+    }
+
+    pub fn fetch_models(&mut self) {
+        if self.models_loading { return; }
+        if self.invoke_control("models.list", "{}", "models.list") {
+            self.models_loading = true;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_model(&mut self, provider: &str, model: &str) {
+        if self.active.is_nil() || model.len() == 0 { return; }
+        em := Browser::json_escape_str(model);
+        ep := Browser::json_escape_str(provider);
+        payload := if provider.len() > 0 {
+            f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"model\",\"value\":\"{em}\",\"provider\":\"{ep}\"}}"
+        } else {
+            f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"model\",\"value\":\"{em}\"}}"
+        };
+        if self.invoke_control("settings.set", &payload, "settings.set") {
+            self.model = model.to_string();
+            if provider.len() > 0 { self.provider = provider.to_string(); }
+            self.status_due = net_tunnel::now_ms() + 300;
+            self.toast(&f"Model: {model}");
+        }
+    }
+
+    pub fn set_effort(&mut self, effort: &str) {
+        if self.active.is_nil() || effort.len() == 0 { return; }
+        ee := Browser::json_escape_str(effort);
+        payload := f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"effort\",\"value\":\"{ee}\"}}";
+        if self.invoke_control("settings.set", &payload, "settings.set") {
+            self.effort = effort.to_string();
+            self.status_due = net_tunnel::now_ms() + 300;
+            self.toast(&f"Effort: {effort}");
+        }
+    }
+
+    pub fn set_access(&mut self, access_val: i64, label: &str) {
+        if self.active.is_nil() { return; }
+        payload := f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"access\",\"value\":\"{access_val}\"}}";
+        if self.invoke_control("settings.set", &payload, "settings.set") {
+            self.access = access_val;
+            self.status_due = net_tunnel::now_ms() + 300;
+            self.toast(&f"Access: {label}");
+        }
+    }
+
+    pub fn set_speed(&mut self, mode: u8) {
+        if self.active.is_nil() { return; }
+        if mode == 2 {
+            payload := f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"ultrafast\",\"value\":\"true\"}}";
+            if self.invoke_control("settings.set", &payload, "settings.set") {
+                self.ultrafast = true;
+                self.fast = false;
+                self.status_due = net_tunnel::now_ms() + 300;
+                self.toast("Speed: ultrafast");
+            }
+        } else if mode == 1 {
+            payload := f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"fast\",\"value\":\"true\"}}";
+            if self.invoke_control("settings.set", &payload, "settings.set") {
+                self.fast = true;
+                self.ultrafast = false;
+                self.status_due = net_tunnel::now_ms() + 300;
+                self.toast("Speed: fast");
+            }
+        } else {
+            payload := f"{{\"session_id\":\"{self.active.format()}\",\"key\":\"fast\",\"value\":\"false\"}}";
+            if self.invoke_control("settings.set", &payload, "settings.set") {
+                self.fast = false;
+                self.ultrafast = false;
+                self.status_due = net_tunnel::now_ms() + 300;
+                self.toast("Speed: standard");
+            }
+        }
+    }
+
+    pub fn compact_session(&mut self) {
+        if self.active.is_nil() { return; }
+        if self.running {
+            self.toast("Wait for turn to finish before compacting");
+            return;
+        }
+        payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
+        if self.invoke_control("session.compact", &payload, "session.compact") {
+            self.toast("Compacting context…");
+        }
+    }
+
+    pub fn refresh_status_now(&mut self) {
+        self.status_due = 0;
+        self.dirty = true;
+    }
+
+    pub fn open_session_by_id(&mut self, id: &[u8]) -> bool {
+        if id.len() != 16 { return false; }
+        mut bytes: [16]u8 = [0; 16];
+        for i in 16 { bytes[i] = id[i]; }
+        target := borg_types::Uuid { bytes };
+        for i in self.rows.len() {
+            if self.rows[i].id.eq(&target) {
+                self.cursor = i;
+                return self.resume();
+            }
+        }
+        false
     }
 
     pub fn inspect_image(&mut self, i: u64) {
@@ -1014,6 +1178,29 @@ impl Browser {
                 if es != self.effort { self.effort = es.to_string(); self.dirty = true; }
             }
         }
+        if Some(efs) := result.get("efforts") {
+            if Some(arr) := efs.as_array() {
+                mut next_eff := []string();
+                for item in arr {
+                    if Some(sv) := item.as_str() {
+                        if sv.len() > 0 { next_eff.push(sv.to_string()); }
+                    }
+                }
+                if next_eff.len() > 0 { self.efforts = next_eff; }
+            }
+        }
+        if Some(fv) := result.get("fast") {
+            if Some(fb) := fv.as_bool() { if fb != self.fast { self.fast = fb; self.dirty = true; } }
+        }
+        if Some(uv) := result.get("ultrafast") {
+            if Some(ub) := uv.as_bool() { if ub != self.ultrafast { self.ultrafast = ub; self.dirty = true; } }
+        }
+        if Some(fo) := result.get("fast_offered") {
+            if Some(fb) := fo.as_bool() { self.fast_offered = fb; }
+        }
+        if Some(uo) := result.get("ultrafast_offered") {
+            if Some(ub) := uo.as_bool() { self.ultrafast_offered = ub; }
+        }
         if Some(ac) := result.get("access") {
             if Some(av) := ac.as_i64() {
                 if av != self.access { self.access = av; self.dirty = true; }
@@ -1071,8 +1258,95 @@ impl Browser {
         self.append_chunk(&wire)
     }
 
+    fn read_ctrl(&mut self, kind: &str, data: &[u8]) {
+        self.ctrl_id = [0; 16];
+        self.ctrl_kind = "".to_string();
+        self.ctrl_total = 0;
+        doc := json::parse(data) ?? return;
+        ok := (doc.get("ok") ?? return).as_bool() ?? false;
+        if !ok {
+            if kind == "models.list" { self.models_loading = false; }
+            if Some(ev) := doc.get("error") {
+                if Some(es) := ev.as_str() { self.fail(es); }
+            }
+            self.dirty = true;
+            return;
+        }
+        if kind == "models.list" {
+            self.models_loading = false;
+            if Some(res) := doc.get("result") {
+                if Some(entries) := res.get("model_entries") {
+                    if Some(arr) := entries.as_array() {
+                        mut ms := []string();
+                        mut ps := []string();
+                        for item in arr {
+                            mid_v := match item.get("model") { Some(x) => Some(x), None => item.get("id") };
+                            mid := (mid_v ?? continue).as_str() ?? continue;
+                            if mid.len() == 0 { continue; }
+                            prov := match item.get("provider") {
+                                Some(pv) => pv.as_str() ?? "",
+                                None => ""
+                            };
+                            mut seen := false;
+                            for k in ms.len() {
+                                if ms[k] == mid && ps[k] == prov { seen = true; break; }
+                            }
+                            if !seen {
+                                ms.push(mid.to_string());
+                                ps.push(prov.to_string());
+                            }
+                        }
+                        if ms.len() > 0 {
+                            self.models = ms;
+                            self.model_providers = ps;
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+        } else if kind == "settings.set" {
+            self.apply_status(&doc);
+            self.dirty = true;
+        } else if kind == "session.compact" {
+            self.status_due = 0;
+            self.toast("Context compacted");
+        }
+    }
+
     fn append_chunk(&mut self, wire: &[u8]) -> bool {
         part := borg_proto::BlobChunkEvt::decode(borg_proto::Lane::L3Bulk.u8().u64(), wire) ?? return false;
+        if self.ctrl_kind.len() > 0 && part.transfer_id() == self.ctrl_id[..] {
+            total := part.total_len();
+            offset := part.offset();
+            data := part.data();
+            if total == 0 || total > 524288 || offset > total || offset + data.len() > total {
+                self.ctrl_id = [0; 16];
+                self.ctrl_kind = "".to_string();
+                self.ctrl_buf.clear();
+                self.ctrl_total = 0;
+                self.models_loading = false;
+                return true;
+            }
+            if self.ctrl_total == 0 { self.ctrl_total = total; }
+            if self.ctrl_total != total {
+                self.ctrl_id = [0; 16];
+                self.ctrl_kind = "".to_string();
+                self.ctrl_buf.clear();
+                self.ctrl_total = 0;
+                self.models_loading = false;
+                return true;
+            }
+            have := self.ctrl_buf.len();
+            if offset <= have && offset + data.len() > have {
+                self.ctrl_buf.append(data[have - offset..data.len()]);
+            }
+            if self.ctrl_buf.len() == total {
+                body := mem::replace(&mut self.ctrl_buf, []u8());
+                kind := self.ctrl_kind.to_string();
+                self.read_ctrl(&kind, &body);
+            }
+            return true;
+        }
         if part.transfer_id() == self.status_id[..] && self.status_due != 0 {
             total := part.total_len();
             offset := part.offset();
@@ -1425,6 +1699,11 @@ impl Browser {
                     ffi_client::borg_client_transport_failed(c, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
                 }
             }
+        }
+        if self.notice_until_ms != 0 && net_tunnel::now_ms() >= self.notice_until_ms {
+            self.notice = "".to_string();
+            self.notice_until_ms = 0;
+            self.dirty = true;
         }
         if self.running {
             sec := net_tunnel::wall_ms() / 1000;

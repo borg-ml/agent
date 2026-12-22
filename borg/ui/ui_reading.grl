@@ -81,6 +81,13 @@ pub struct Reader {
     head: Point,
     pub dragging: bool = false,
     pub touching: bool = false,
+    pub sb_dragging: bool = false,
+    pub sb_track: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub sb_thumb: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub jump_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    collapsed_groups: []u64 = [],
+    copy_rects: []ui_geometry::Rect = [],
+    copy_blocks: []u64 = [],
     tap: u64 = 0,
     start_x: f64 = 0.0,
     start_y: f64 = 0.0,
@@ -103,6 +110,21 @@ pub struct Reader {
 
 pub fn new() -> Reader {
     Reader { spring: ui_motion::rest(), rows: [], above: [], fixed: Point { .. }, head: Point { .. }, .. }
+}
+
+fn group_head_block(t: &ui_transcript::Transcript, idx: u64) -> u64 {
+    mut head := idx;
+    while head > 0 && is_tool_msg(t.view(head - 1)) {
+        head -= 1;
+    }
+    t.view(head).block_id
+}
+
+fn is_in_u64(list: &[u64], id: u64) -> bool {
+    for v in list {
+        if v == id { return true; }
+    }
+    false
 }
 
 fn special(rows: &mut []Row, w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, text: &[u8], style: ui_type::Style, width: f64) -> bool {
@@ -206,7 +228,7 @@ fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, w
     f"{prefix}…"
 }
 
-fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64) {
+fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64]) {
     msg := t.view(idx);
     goal := msg.language == "goal";
     notice := msg.language == "notice";
@@ -216,9 +238,11 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
     cont := continues_borg_turn(t, idx);
 
     if msg.detail.len() > 0 {
-        if part == 0 {
-            if !goal && !notice {
-                // Start of a contiguous action/reasoning group -> emit sleek TUI-style group header row
+        if !goal && !notice {
+            head_blk := group_head_block(t, idx);
+            grp_collapsed := is_in_u64(collapsed, head_blk);
+            if part == 0 {
+                // Start of a contiguous action/reasoning group -> emit clickable group header row
                 if !prev_tool {
                     if prev_exists {
                         rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 8, spacer: true, .. });
@@ -244,9 +268,10 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                     rows.push(Row {
                         code: false, block: msg.block_id, start: 0, text: glbl.to_string(),
                         h: 22, heading: false, user: false, group_row: true, tool_status: gst,
-                        tool_name: glbl, tool_meta: gmeta, ..
+                        tool_expanded: !grp_collapsed, tool_name: glbl, tool_meta: gmeta, ..
                     });
                 }
+                if grp_collapsed { return; }
                 tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
                 tsum := msg.tool_summary.to_string();
                 tmeta := msg.tool_meta.to_string();
@@ -256,21 +281,23 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                     h: 21, heading: true, user: false, tool_row: true, is_thinking: is_th, tool_status: msg.status,
                     tool_expanded: msg.expanded, tool_name: tname, tool_summary: tsum, tool_meta: tmeta, tint: 0xa39a9e, ..
                 });
-            } else {
-                prefix := if goal { if msg.expanded { "−" } else { "›" } } else { "•" };
-                mut tint: u32 = 0xa39a9e;
-                if goal {
-                    if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xf0ad32; }
-                    else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x95878b; }
-                    else { tint = 0x9fcb67; }
-                } else if notice {
-                    if msg.level >= 2 { tint = 0xff7b88; }
-                    else if msg.level == 1 { tint = 0xf0ad32; }
-                    else { tint = 0xd86ca8; }
-                }
-                rows.push(Row { code: false, block: msg.block_id, start: 0, text: f"{prefix}  {msg.detail}",
-                    heading: true, user: false, tint, toggle: goal, .. });
+            } else if grp_collapsed {
+                return;
             }
+        } else if part == 0 {
+            prefix := if goal { if msg.expanded { "−" } else { "›" } } else { "•" };
+            mut tint: u32 = 0xa39a9e;
+            if goal {
+                if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xf0ad32; }
+                else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x95878b; }
+                else { tint = 0x9fcb67; }
+            } else if notice {
+                if msg.level >= 2 { tint = 0xff7b88; }
+                else if msg.level == 1 { tint = 0xf0ad32; }
+                else { tint = 0xd86ca8; }
+            }
+            rows.push(Row { code: false, block: msg.block_id, start: 0, text: f"{prefix}  {msg.detail}",
+                heading: true, user: false, tint, toggle: goal, .. });
         }
         if !msg.expanded && !goal && !notice { return; }
     }
@@ -735,7 +762,7 @@ impl Reader {
         mut batch := []Row();
         msg := t.view(at);
         mut part := if (msg.language != "notice") && (msg.detail.len() > 0) && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
-        append(&mut batch, w, t, at, part, width);
+        append(&mut batch, w, t, at, part, width, &self.collapsed_groups);
         mut last := at;
         mut tail := part;
 
@@ -747,7 +774,7 @@ impl Reader {
                 if part > 0 { part -= 1; }
                 else { at -= 1; part = t.view(at).last_part(); }
                 mut previous := []Row();
-                append(&mut previous, w, t, at, part, width);
+                append(&mut previous, w, t, at, part, width, &self.collapsed_groups);
                 for r in &previous { total_h += r.h; }
                 for r in batch { previous.push(r); }
                 batch = previous;
@@ -788,7 +815,7 @@ impl Reader {
                     if part > 0 { part -= 1; }
                     else { at -= 1; part = t.view(at).last_part(); }
                     mut previous := []Row();
-                    append(&mut previous, w, t, at, part, width);
+                    append(&mut previous, w, t, at, part, width, &self.collapsed_groups);
                     index += previous.len().i64();
                     for r in batch { previous.push(r); }
                     batch = previous;
@@ -807,7 +834,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
-            append(&mut previous, w, t, at, part, width);
+            append(&mut previous, w, t, at, part, width, &self.collapsed_groups);
             index += previous.len().i64();
             for r in batch { previous.push(r); }
             batch = previous;
@@ -820,7 +847,7 @@ impl Reader {
                 if tail < t.view(last).last_part() { tail += 1; }
                 else if last + 1 < t.len() { last += 1; tail = 0; }
                 else { break; }
-                append(&mut batch, w, t, last, tail, width);
+                append(&mut batch, w, t, last, tail, width, &self.collapsed_groups);
             }
             if index.u64() >= batch.len() { break; }
             rh := batch[index.u64()].h;
@@ -837,7 +864,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
-            append(&mut previous, w, t, at, part, width);
+            append(&mut previous, w, t, at, part, width, &self.collapsed_groups);
             for r in &previous { pre_h += r.h; }
             index += previous.len().i64();
             for r in batch { previous.push(r); }
@@ -853,7 +880,7 @@ impl Reader {
             else if last + 1 < t.len() { last += 1; tail = 0; }
             else { break; }
             old_n := batch.len();
-            append(&mut batch, w, t, last, tail, width);
+            append(&mut batch, w, t, last, tail, width, &self.collapsed_groups);
             for j in old_n..batch.len() { vis_h += batch[j].h; }
         }
 
@@ -1030,15 +1057,98 @@ impl Reader {
 
     pub fn heading(&self, x: i64, y: i64, width: i64) -> u64 {
         left := (width - self.width) / 2;
-        if y < TOP_Y || y >= self.bottom() || x < left || x >= left + self.width { return 0; }
+        if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
         Some(i) := self.row_at_y(y) else { return 0; };
         if self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
         0
     }
 
-    fn draw_group_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, fade: f64) {
+    pub fn group_at(&self, x: i64, y: i64, width: i64) -> u64 {
+        left := (width - self.width) / 2;
+        if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
+        Some(i) := self.row_at_y(y) else { return 0; };
+        if self.rows[i].group_row { return self.rows[i].block; }
+        0
+    }
+
+    pub fn toggle_group(&mut self, head_block: u64) -> bool {
+        if head_block == 0 { return false; }
+        for i in self.collapsed_groups.len() {
+            if self.collapsed_groups[i] == head_block {
+                self.collapsed_groups.remove(i);
+                self.width = 0; // force rebuild
+                return true;
+            }
+        }
+        self.collapsed_groups.push(head_block);
+        self.width = 0; // force rebuild
+        true
+    }
+
+    pub fn copy_at(&self, x: i64, y: i64) -> u64 {
+        for i in self.copy_rects.len() {
+            if ui_geometry::contains(self.copy_rects[i], x, y) {
+                return self.copy_blocks[i];
+            }
+        }
+        0
+    }
+
+    pub fn jump_bottom(&mut self) {
+        self.follow = true;
+        self.interrupt();
+        self.step = 0;
+        self.px_delta = 0;
+        self.width = 0;
+    }
+
+    pub fn scrollbar_press(&mut self, x: i64, y: i64, t: &ui_transcript::Transcript) -> bool {
+        if self.sb_track.w <= 0 || t.len() == 0 { return false; }
+        hit := ui_geometry::Rect { x: self.sb_track.x - 8, y: self.sb_track.y, w: self.sb_track.w + 16, h: self.sb_track.h };
+        if !ui_geometry::contains(hit, x, y) { return false; }
+        self.sb_dragging = true;
+        self.scrollbar_drag(y, t);
+        true
+    }
+
+    pub fn scrollbar_drag(&mut self, y: i64, t: &ui_transcript::Transcript) -> bool {
+        if !self.sb_dragging || self.sb_track.h <= 0 || t.len() == 0 { return false; }
+        frac := ((y - self.sb_track.y).f64() / self.sb_track.h.max(1).f64()).clamp(0.0, 1.0);
+        if frac >= 0.97 {
+            self.jump_bottom();
+            return true;
+        }
+        idx := ((t.len() - 1).f64() * frac).round().u64().min(t.len() - 1);
+        self.follow = false;
+        self.interrupt();
+        self.block = t.view(idx).block_id;
+        self.offset = 0;
+        self.shift = 0;
+        self.width = 0;
+        true
+    }
+
+    pub fn interactive_at(&self, x: i64, y: i64, width: i64) -> bool {
+        if self.jump_rect.w > 0 && ui_geometry::contains(self.jump_rect, x, y) { return true; }
+        if self.sb_track.w > 0 {
+            hit := ui_geometry::Rect { x: self.sb_track.x - 8, y: self.sb_track.y, w: self.sb_track.w + 16, h: self.sb_track.h };
+            if ui_geometry::contains(hit, x, y) { return true; }
+        }
+        if self.copy_at(x, y) != 0 { return true; }
+        if self.group_at(x, y, width) != 0 { return true; }
+        self.heading(x, y, width) != 0
+    }
+
+    fn draw_group_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, fade: f64, hovered: bool) {
+        if hovered {
+            w.card(ui_geometry::Rect { x: left - 8, y: y - 15, w: width + 16, h: 22 }, 6.0, 4.0, 0.0,
+                0xffffff, 0.06 * fade, 0xffffff, 0.04 * fade, 0, 0.0);
+        }
         mut cx := left;
         mut end_x := left + width;
+        chev := if row.tool_expanded { "−" } else { "›" };
+        w.label(cx, y, 12, chev, if hovered { 0xf5b169 } else { 0x8a7e84 }, 12.5, 600.0);
+        cx += 13;
         if row.tool_meta.len() > 0 {
             mw := w.label_width(&row.tool_meta, 12.0, 450.0) ?? 32;
             w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x867b80, 12.0, 450.0);
@@ -1308,8 +1418,15 @@ impl Reader {
         a := if forward { self.fixed } else { self.head };
         b := if forward { self.head } else { self.fixed };
         mut count: u64 = 0;
+        self.copy_rects.clear();
+        self.copy_blocks.clear();
+        self.jump_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.sb_track = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.sb_thumb = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         if self.shown() == 0 { return; }
         shown_n := self.shown();
+        (ptr_x, ptr_y) := w.pointer_pos();
+        has_ptr := ptr_x > 0.0 && ptr_y > 0.0;
 
         // Single continuous transcript pass from y=12..bottom-4 so content runs seamlessly behind the
         // Liquid Glass header lip (visible curved refraction + smooth edge dissolve y=54..72!).
@@ -1378,7 +1495,7 @@ impl Reader {
                 fade := 0.42 + 0.58 * smoothstep(54.0, 72.0, ay.f64());
                 w.set_text_alpha(fade);
                 if ar.group_row {
-                    Reader::draw_group_row(w, left, ay, width, ar, fade);
+                    Reader::draw_group_row(w, left, ay, width, ar, fade, false);
                 } else if ar.tool_row {
                     Reader::draw_tool_row(w, left, ay, width, ar, fade);
                 } else if ar.borg_badge {
@@ -1447,18 +1564,30 @@ impl Reader {
                     }
                 }
             }
+            row_hov := has_ptr && ptr_x.i64() >= left - 12 && ptr_x.i64() <= left + width + 12 && ptr_y.i64() >= row_top && ptr_y.i64() < row_top + row.h;
             if row.group_row {
-                Reader::draw_group_row(w, left, y, width, row, fade);
+                Reader::draw_group_row(w, left, y, width, row, fade, row_hov);
             } else if row.heading {
                 if self.target != 0 && row.block == self.target {
                     w.card(ui_geometry::Rect { x: left - 12, y: row_top, w: width + 24, h: row.h }, 6.0, 4.0, 1.0,
                         0x2a1e24, 0.96, 0x22181d, 0.96, 0xf27d24, 0.55);
                     w.fill(ui_geometry::Rect { x: left - 12, y: row_top + 1, w: 3, h: row.h - 2 }, 0xf27d24);
+                } else if row_hov && row.tool_row {
+                    w.card(ui_geometry::Rect { x: left - 8, y: row_top, w: width + 16, h: row.h }, 6.0, 4.0, 0.0,
+                        0xffffff, 0.055 * fade, 0xffffff, 0.035 * fade, 0, 0.0);
                 }
                 if row.tool_row {
                     Reader::draw_tool_row(w, left, y, width, row, fade);
                 } else if row.borg_badge {
                     Reader::draw_borg_header(w, left, y, width, row, app, fade);
+                    cr := ui_geometry::Rect { x: left + width - 48, y: row_top + 3, w: 48, h: 19 };
+                    self.copy_rects.push(cr);
+                    self.copy_blocks.push(row.block);
+                    chov := has_ptr && ui_geometry::contains(cr, ptr_x.i64(), ptr_y.i64());
+                    if row_hov || chov {
+                        w.pill(cr, 0xffffff, if chov { 0.14 } else { 0.06 }, 0xffffff, if chov { 0.09 } else { 0.04 }, 0xffffff, if chov { 0.28 } else { 0.12 });
+                        w.label(cr.x + 10, cr.y + 13, 32, "Copy", if chov { 0xfaf4f1 } else { 0xc6bac0 }, 11.0, 540.0);
+                    }
                 } else {
                     tint: u32 = if row.tint != 0 { row.tint } else if row.user { 0x4aa3ff }
                         else if row.source { 0xe0d6d4 } else { 0xf27d24 };
@@ -1466,6 +1595,15 @@ impl Reader {
                     w.label(left, y, width - label, &row.text, tint, 12.5, 600.0);
                     if label > 0 {
                         w.label(left + width - label, y, label, action, 0xf27d24, 12.5, 550.0);
+                    } else if row.user {
+                        cr := ui_geometry::Rect { x: left + width - 48, y: row_top + 2, w: 48, h: 19 };
+                        self.copy_rects.push(cr);
+                        self.copy_blocks.push(row.block);
+                        chov := has_ptr && ui_geometry::contains(cr, ptr_x.i64(), ptr_y.i64());
+                        if row_hov || chov {
+                            w.pill(cr, 0xffffff, if chov { 0.14 } else { 0.06 }, 0xffffff, if chov { 0.09 } else { 0.04 }, 0xffffff, if chov { 0.28 } else { 0.12 });
+                            w.label(cr.x + 10, cr.y + 13, 32, "Copy", if chov { 0xfaf4f1 } else { 0xc6bac0 }, 11.0, 540.0);
+                        }
                     }
                 }
             } else if Some(v) := &row.visual {
@@ -1480,5 +1618,39 @@ impl Reader {
         }
         w.set_text_alpha(1.0);
         w.unclip();
+
+        // Interactive right-edge scrollbar track & draggable thumb when transcript overflows
+        total_blks := app.transcript.len();
+        if total_blks > 2 && (!self.follow || self.above.len() > 0) {
+            track_x := (left + width + 18).min(span - 10);
+            track_y := TOP_Y + 6;
+            track_h := (bottom - track_y - 12).max(40);
+            self.sb_track = ui_geometry::Rect { x: track_x, y: track_y, w: 4, h: track_h };
+            pos_idx := if self.follow { total_blks - 1 } else { app.transcript.locate(self.block) };
+            frac := (pos_idx.f64() / (total_blks - 1).max(1).f64()).clamp(0.0, 1.0);
+            th := ((track_h.f64() / (total_blks.f64() * 0.25).max(1.5)).round().i64()).max(32).min(track_h / 2);
+            ty := track_y + ((track_h - th).f64() * frac).round().i64();
+            self.sb_thumb = ui_geometry::Rect { x: track_x, y: ty, w: 4, h: th };
+            sb_hit := ui_geometry::Rect { x: track_x - 8, y: track_y, w: 20, h: track_h };
+            sb_hov := self.sb_dragging || (has_ptr && ui_geometry::contains(sb_hit, ptr_x.i64(), ptr_y.i64()));
+            if sb_hov {
+                w.card(ui_geometry::Rect { x: track_x - 1, y: track_y, w: 6, h: track_h }, 3.0, 2.0, 0.0, 0xffffff, 0.05, 0xffffff, 0.05, 0, 0.0);
+                w.card(ui_geometry::Rect { x: track_x - 1, y: ty, w: 6, h: th }, 3.0, 2.0, 0.0, 0xf29a4b, if self.sb_dragging { 0.85 } else { 0.55 }, 0xdc6418, if self.sb_dragging { 0.85 } else { 0.55 }, 0, 0.0);
+            } else {
+                w.card(self.sb_thumb, 2.0, 2.0, 0.0, 0xffffff, 0.16, 0xffffff, 0.16, 0, 0.0);
+            }
+        }
+
+        // Floating '↓ Latest' Liquid Glass pill whenever scrolled away from live tail
+        if !self.follow && bottom > TOP_Y + 60 {
+            jlbl := "↓  Jump to bottom";
+            jw := (w.label_width(jlbl, 12.0, 560.0) ?? 108) + 24;
+            jr := ui_geometry::Rect { x: (span - jw) / 2, y: bottom - 34, w: jw, h: 26 };
+            self.jump_rect = jr;
+            jhov := has_ptr && ui_geometry::contains(jr, ptr_x.i64(), ptr_y.i64());
+            w.pill(jr, 0x1e171c, if jhov { 0.92 } else { 0.84 }, 0x161115, if jhov { 0.92 } else { 0.84 }, 0xf29a4b, if jhov { 0.72 } else { 0.40 });
+            w.label(jr.x + 12, jr.y + 17, jw - 16, jlbl, if jhov { 0xfaf4f1 } else { 0xf2b980 }, 12.0, 560.0);
+            w.describe(.Button, "Jump to bottom", "", false, jr.x, jr.y, jr.w, jr.h);
+        }
     }
 }

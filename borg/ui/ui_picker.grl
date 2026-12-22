@@ -1,0 +1,465 @@
+module ui_picker;
+use ui_geometry;
+use ui_glass;
+use ui_sessions;
+use ui_window;
+
+$copy pub enum Kind: u8 { None = 0, Model = 1, Effort = 2, Access = 3, Speed = 4, Context = 5 }
+
+pub struct Option {
+    pub label: string,
+    pub detail: string,
+    pub value: string,
+    pub extra: string,
+    pub active: bool
+}
+
+pub struct Picker {
+    pub kind: Kind = .None,
+    pub anchor_x: i64 = 0,
+    pub anchor_y: i64 = 0,
+    pub box: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub close_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub scroll: u64 = 0,
+    pub cursor: u64 = 0,
+    pub query: string = "".to_string(),
+    pub items: []Option = []
+}
+
+pub fn new() -> Picker {
+    Picker { .. }
+}
+
+fn fold(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+fn matches(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 { return true; }
+    if needle.len() > hay.len() { return false; }
+    for i in (hay.len() - needle.len() + 1) {
+        mut j: u64 = 0;
+        while j < needle.len() && fold(hay[i + j]) == fold(needle[j]) { j += 1; }
+        if j == needle.len() { return true; }
+    }
+    false
+}
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+impl Picker {
+    pub fn open(&self) -> bool { self.kind != .None }
+
+    pub fn close(&mut self) {
+        self.kind = .None;
+        self.scroll = 0;
+        self.cursor = 0;
+        self.query = "".to_string();
+        self.items.clear();
+        self.box = rect(0, 0, 0, 0);
+        self.close_rect = rect(0, 0, 0, 0);
+    }
+
+    pub fn toggle(&mut self, kind: Kind, anchor_x: i64, anchor_y: i64, app: &mut ui_sessions::Browser) {
+        if self.kind == kind {
+            self.close();
+            return;
+        }
+        self.kind = kind;
+        self.anchor_x = anchor_x;
+        self.anchor_y = anchor_y;
+        self.scroll = 0;
+        self.cursor = 0;
+        self.query = "".to_string();
+        if kind == .Model && app.models.len() == 0 {
+            app.fetch_models();
+        }
+        self.rebuild(app);
+    }
+
+    pub fn rebuild(&mut self, app: &ui_sessions::Browser) {
+        self.items.clear();
+        if self.kind == .Model {
+            q := self.query.bytes();
+            if app.models.len() > 0 {
+                for i in app.models.len() {
+                    m := &app.models[i];
+                    p := if i < app.model_providers.len() { app.model_providers[i].to_string() } else { "".to_string() };
+                    if matches(m.bytes(), q) || matches(p.bytes(), q) {
+                        self.items.push(Option {
+                            label: m.to_string(),
+                            detail: p.to_string(),
+                            value: m.to_string(),
+                            extra: p.to_string(),
+                            active: m == &app.model && (p.len() == 0 || app.provider.len() == 0 || p == app.provider)
+                        });
+                    }
+                }
+            } else {
+                // Curated fallback while models.list loads
+                defaults := [
+                    "gemini-4-neon", "claude-opus-5-6", "claude-sonnet-5-6",
+                    "gpt-6.2-sol", "gpt-6.3-astra", "kimi-k3", "glm-5.3", "qwen3.7-plus"
+                ];
+                if app.model.len() > 0 && matches(app.model.bytes(), q) {
+                    self.items.push(Option {
+                        label: app.model.to_string(),
+                        detail: app.provider.to_string(),
+                        value: app.model.to_string(),
+                        extra: app.provider.to_string(),
+                        active: true
+                    });
+                }
+                for dm in defaults {
+                    if dm == app.model { continue; }
+                    if matches(dm.bytes(), q) {
+                        self.items.push(Option {
+                            label: dm.to_string(),
+                            detail: "".to_string(),
+                            value: dm.to_string(),
+                            extra: "".to_string(),
+                            active: false
+                        });
+                    }
+                }
+            }
+        } else if self.kind == .Effort {
+            if app.efforts.len() > 0 {
+                for e in &app.efforts {
+                    self.items.push(Option {
+                        label: e.to_string(),
+                        detail: if e == "low" { "Fastest, lighter reasoning".to_string() }
+                            else if e == "medium" { "Balanced reasoning".to_string() }
+                            else if e == "high" { "Deep reasoning".to_string() }
+                            else if e == "xhigh" || e == "max" || e == "ultra" { "Maximum reasoning depth".to_string() }
+                            else { "".to_string() },
+                        value: e.to_string(),
+                        extra: "".to_string(),
+                        active: e == &app.effort
+                    });
+                }
+            } else {
+                for e in ["low", "medium", "high", "xhigh", "max"] {
+                    self.items.push(Option {
+                        label: e.to_string(),
+                        detail: if e == "low" { "Fastest, lighter reasoning".to_string() }
+                            else if e == "medium" { "Balanced reasoning".to_string() }
+                            else if e == "high" { "Deep reasoning".to_string() }
+                            else { "Maximum reasoning depth".to_string() },
+                        value: e.to_string(),
+                        extra: "".to_string(),
+                        active: e == app.effort
+                    });
+                }
+            }
+        } else if self.kind == .Access {
+            self.items.push(Option {
+                label: "Full access".to_string(),
+                detail: "Run tools without prompting".to_string(),
+                value: "0".to_string(),
+                extra: "full access".to_string(),
+                active: app.access == 0
+            });
+            self.items.push(Option {
+                label: "Auto".to_string(),
+                detail: "Approve safe workspace actions automatically".to_string(),
+                value: "1".to_string(),
+                extra: "auto".to_string(),
+                active: app.access == 1
+            });
+            self.items.push(Option {
+                label: "Manual".to_string(),
+                detail: "Ask before running tools".to_string(),
+                value: "2".to_string(),
+                extra: "manual".to_string(),
+                active: app.access == 2
+            });
+        } else if self.kind == .Speed {
+            self.items.push(Option {
+                label: "Standard".to_string(),
+                detail: "Normal latency tier".to_string(),
+                value: "0".to_string(),
+                extra: "".to_string(),
+                active: !app.fast && !app.ultrafast
+            });
+            if app.fast_offered || app.fast {
+                self.items.push(Option {
+                    label: "Fast".to_string(),
+                    detail: "Lower latency responses".to_string(),
+                    value: "1".to_string(),
+                    extra: "".to_string(),
+                    active: app.fast && !app.ultrafast
+                });
+            }
+            if app.ultrafast_offered || app.ultrafast {
+                self.items.push(Option {
+                    label: "Ultrafast".to_string(),
+                    detail: "Fastest priority tier".to_string(),
+                    value: "2".to_string(),
+                    extra: "".to_string(),
+                    active: app.ultrafast
+                });
+            }
+        } else if self.kind == .Context {
+            used_k := app.context_used / 1000;
+            max_k := app.context_max / 1000;
+            info := if app.context_max > 0 { f"{used_k}k / {max_k}k tokens used" } else { "Summarize & trim conversation context".to_string() };
+            self.items.push(Option {
+                label: "Compact context".to_string(),
+                detail: info,
+                value: "compact".to_string(),
+                extra: "".to_string(),
+                active: false
+            });
+            self.items.push(Option {
+                label: "Refresh status".to_string(),
+                detail: "Re-sync session telemetry from borgd".to_string(),
+                value: "refresh".to_string(),
+                extra: "".to_string(),
+                active: false
+            });
+        }
+        if self.items.len() == 0 {
+            self.cursor = 0;
+            self.scroll = 0;
+        } else {
+            if self.cursor >= self.items.len() { self.cursor = self.items.len() - 1; }
+        }
+    }
+
+    fn header_height(&self) -> i64 {
+        if self.kind == .Model { 74 } else { 42 }
+    }
+
+    fn row_height(&self) -> i64 {
+        if self.kind == .Model { 34 } else { 42 }
+    }
+
+    fn visible_rows(&self) -> u64 {
+        max_rows: u64 = if self.kind == .Model { 9 } else { 6 };
+        self.items.len().min(max_rows).max(1)
+    }
+
+    pub fn layout(&mut self, span: i64, height: i64) {
+        if !self.open() { return; }
+        base_w: i64 = if self.kind == .Model { 400 } else { 336 };
+        pw := base_w.min(span - 32).max(220);
+        vis_u := self.visible_rows();
+        vis := vis_u.i64();
+        ph := self.header_height() + vis * self.row_height() + 14;
+        px := (self.anchor_x - 24).max(16).min((span - pw - 16).max(16));
+        py := (self.anchor_y - ph - 10).max(62).min((height - ph - 16).max(62));
+        self.box = rect(px, py, pw, ph);
+        self.close_rect = rect(px + pw - 34, py + 8, 24, 24);
+    }
+
+    fn row_at(&self, x: i64, y: i64) -> u64? {
+        if !ui_geometry::contains(self.box, x, y) { return None; }
+        top := self.box.y + self.header_height();
+        if y < top { return None; }
+        rh := self.row_height();
+        idx := ((y - top) / rh).u64();
+        if idx >= self.visible_rows() { return None; }
+        at := self.scroll + idx;
+        if at >= self.items.len() { return None; }
+        Some(at)
+    }
+
+    pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
+        if !self.open() { return .Default; }
+        if ui_geometry::contains(self.close_rect, x, y) || self.row_at(x, y).is_some() {
+            return .Hand;
+        }
+        .Default
+    }
+
+    pub fn hover(&mut self, x: i64, y: i64) -> bool {
+        if !self.open() { return false; }
+        if Some(idx) := self.row_at(x, y) {
+            if idx != self.cursor {
+                self.cursor = idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn wheel(&mut self, delta: f64) -> bool {
+        if !self.open() || self.items.len() <= self.visible_rows() { return false; }
+        max_sc := self.items.len() - self.visible_rows();
+        prev := self.scroll;
+        if delta > 0.0 {
+            self.scroll = (self.scroll + 2).min(max_sc);
+        } else if delta < 0.0 {
+            self.scroll = self.scroll - self.scroll.min(2);
+        }
+        self.scroll != prev
+    }
+
+    pub fn activate(&mut self, index: u64, app: &mut ui_sessions::Browser) {
+        if index >= self.items.len() { self.close(); return; }
+        val := self.items[index].value.to_string();
+        extra := self.items[index].extra.to_string();
+        k := self.kind;
+        self.close();
+        if k == .Model {
+            app.set_model(&extra, &val);
+        } else if k == .Effort {
+            app.set_effort(&val);
+        } else if k == .Access {
+            av: i64 = if val == "0" { 0 } else if val == "2" { 2 } else { 1 };
+            app.set_access(av, &extra);
+        } else if k == .Speed {
+            m: u8 = if val == "2" { 2 } else if val == "1" { 1 } else { 0 };
+            app.set_speed(m);
+        } else if k == .Context {
+            if val == "compact" { app.compact_session(); }
+            else if val == "refresh" { app.refresh_status_now(); app.toast("Refreshing status…"); }
+        }
+    }
+
+    pub fn click(&mut self, x: i64, y: i64, app: &mut ui_sessions::Browser) -> bool {
+        if !self.open() { return false; }
+        if ui_geometry::contains(self.close_rect, x, y) || !ui_geometry::contains(self.box, x, y) {
+            self.close();
+            return true;
+        }
+        if Some(idx) := self.row_at(x, y) {
+            self.activate(idx, app);
+            return true;
+        }
+        true
+    }
+
+    pub fn key(&mut self, code: u32, app: &mut ui_sessions::Browser) -> bool {
+        if !self.open() { return false; }
+        if code == 41 { self.close(); return true; }
+        if code == 82 && self.cursor > 0 {
+            self.cursor -= 1;
+            if self.cursor < self.scroll { self.scroll = self.cursor; }
+            return true;
+        }
+        if code == 81 && self.cursor + 1 < self.items.len() {
+            self.cursor += 1;
+            vis := self.visible_rows();
+            if self.cursor >= self.scroll + vis { self.scroll = self.cursor + 1 - vis; }
+            return true;
+        }
+        if code == 40 {
+            if self.items.len() > 0 { self.activate(self.cursor, app); }
+            else { self.close(); }
+            return true;
+        }
+        if code == 42 && self.kind == .Model && self.query.len() > 0 {
+            mut b := self.query.bytes().to_vec();
+            b.pop();
+            while b.len() > 0 && (b[b.len() - 1] & 0xc0) == 0x80 { b.pop(); }
+            self.query = b.to_text_lossy();
+            self.scroll = 0;
+            self.cursor = 0;
+            self.rebuild(app);
+            return true;
+        }
+        true
+    }
+
+    pub fn text_input(&mut self, bytes: &[u8], app: &ui_sessions::Browser) -> bool {
+        if !self.open() || self.kind != .Model { return false; }
+        if bytes.len() == 0 { return false; }
+        mut next := self.query.bytes().to_vec();
+        for b in bytes {
+            if b >= 32 && next.len() < 48 { next.push(b); }
+        }
+        self.query = next.to_text_lossy();
+        self.scroll = 0;
+        self.cursor = 0;
+        self.rebuild(app);
+        true
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, span: i64, height: i64) {
+        if !self.open() { return; }
+        self.rebuild(app);
+        self.layout(span, height);
+        b := self.box;
+        (px, py) := w.pointer_pos();
+        // Elevated frosted Liquid Glass popover card
+        w.glass(b, 18.0, 4.0, ui_glass::sheet(), px, py, 0.25);
+        w.set_layer(1);
+        w.card(b, 18.0, 4.0, 1.0, 0x161115, 0.72, 0x120e12, 0.78, 0xffffff, 0.08);
+        title := if self.kind == .Model {
+            if app.models_loading { "Model  ·  loading…" } else { "Switch model" }
+        } else if self.kind == .Effort { "Reasoning effort" }
+        else if self.kind == .Access { "Tool access mode" }
+        else if self.kind == .Speed { "Response speed" }
+        else { "Session context" };
+        w.label(b.x + 16, b.y + 26, b.w - 56, title, 0xf2e9e7, 13.5, 620.0);
+        // Close × button
+        hover_x := px > 0.0 && py > 0.0 && ui_geometry::contains(self.close_rect, px.i64(), py.i64());
+        w.pill(self.close_rect, 0xffffff, if hover_x { 0.14 } else { 0.05 }, 0xffffff, if hover_x { 0.10 } else { 0.03 }, 0xffffff, if hover_x { 0.24 } else { 0.10 });
+        w.label(self.close_rect.x + 8, self.close_rect.y + 16, 12, "×", if hover_x { 0xf6ede8 } else { 0xb4a7ac }, 14.0, 560.0);
+
+        // Model filter input box
+        if self.kind == .Model {
+            inp := rect(b.x + 12, b.y + 38, b.w - 24, 28);
+            w.card(inp, 10.0, 4.0, 1.0, 0x0e0b0e, 0.75, 0x0e0b0e, 0.75, 0xffffff, 0.07);
+            if self.query.len() == 0 {
+                w.label(inp.x + 10, inp.y + 19, inp.w - 20, "Type to filter models…", 0x867b80, 12.5, 420.0);
+            } else {
+                w.label(inp.x + 10, inp.y + 19, inp.w - 20, &self.query, 0xf2e9e7, 12.5, 500.0);
+            }
+        }
+
+        top := b.y + self.header_height();
+        rh := self.row_height();
+        vis := self.visible_rows();
+        if self.items.len() == 0 {
+            w.label(b.x + 16, top + 22, b.w - 32, "No matching options", 0x95878b, 13.0, 420.0);
+            return;
+        }
+        max_sc := if self.items.len() > vis { self.items.len() - vis } else { 0 };
+        if self.scroll > max_sc { self.scroll = max_sc; }
+        end := (self.scroll + vis).min(self.items.len());
+        for i in self.scroll..end {
+            it := &self.items[i];
+            ry := top + (i - self.scroll).i64() * rh;
+            rr := rect(b.x + 8, ry + 2, b.w - 16, rh - 4);
+            hovered := px > 0.0 && py > 0.0 && ui_geometry::contains(rr, px.i64(), py.i64());
+            selected := i == self.cursor || hovered;
+            if selected {
+                w.card(rr, 10.0, 4.0, 1.0, 0xf27d24, if hovered { 0.20 } else { 0.13 }, 0xdc6418, if hovered { 0.14 } else { 0.09 }, 0xffb570, if hovered { 0.42 } else { 0.24 });
+            } else if it.active {
+                w.card(rr, 10.0, 4.0, 1.0, 0xffffff, 0.055, 0xffffff, 0.04, 0xffffff, 0.09);
+            }
+            if it.active {
+                ck_y: i64 = if self.kind == .Model { 22 } else { 20 };
+                w.label(rr.x + 10, ry + ck_y, 14, "✓", 0x9fcb67, 13.0, 680.0);
+            }
+            lx := rr.x + 26;
+            if self.kind == .Model {
+                mut r_edge := rr.x + rr.w - 10;
+                if it.detail.len() > 0 {
+                    dw := (w.label_width(&it.detail, 11.5, 450.0) ?? 48).min(96);
+                    w.label(r_edge - dw, ry + 21, dw + 4, &it.detail, 0x95878b, 11.5, 450.0);
+                    r_edge -= dw + 10;
+                }
+                w.label(lx, ry + 22, (r_edge - lx).max(60), &it.label, if it.active || selected { 0xfaf4f1 } else { 0xe2d8dc }, 13.0, if it.active { 600.0 } else { 500.0 });
+            } else {
+                w.label(lx, ry + 18, rr.w - 36, &it.label, if it.active || selected { 0xfaf4f1 } else { 0xe2d8dc }, 13.0, if it.active { 620.0 } else { 540.0 });
+                if it.detail.len() > 0 {
+                    w.label(lx, ry + 34, rr.w - 36, &it.detail, 0x9b8e93, 11.5, 420.0);
+                }
+            }
+        }
+        // Thin scroll thumb when overflowing
+        if self.items.len() > vis {
+            track_y := top + 4;
+            track_h := (vis.i64() * rh - 8).max(24);
+            th := ((track_h.f64() * vis.f64() / self.items.len().f64()).round().i64()).max(20).min(track_h);
+            ty := track_y + ((track_h - th).f64() * self.scroll.f64() / max_sc.max(1).f64()).round().i64();
+            w.card(rect(b.x + b.w - 6, ty, 3, th), 1.5, 2.0, 0.0, 0xffffff, 0.22, 0xffffff, 0.22, 0, 0.0);
+        }
+    }
+}

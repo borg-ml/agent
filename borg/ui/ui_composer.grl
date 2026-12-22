@@ -13,29 +13,69 @@ use net_tunnel;
 
 struct Painted { offset: u64, key: string, image: ui_type::Run, tint: u32 }
 
-fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, pane_open: bool) -> ui_geometry::Rect {
+pub const HINT_NONE: u8 = 0;
+pub const HINT_ACTIONS: u8 = 1;
+pub const HINT_SESSIONS: u8 = 2;
+pub const HINT_STOP: u8 = 3;
+pub const HINT_STOP_CELL: u8 = 4;
+pub const HINT_EDIT_CELL: u8 = 5;
+pub const HINT_ATTACH: u8 = 6;
+pub const HINT_ACCOUNTS: u8 = 7;
+pub const HINT_FIND: u8 = 8;
+pub const HINT_DISCARD_CELL: u8 = 9;
+pub const HINT_REVIEW: u8 = 10;
+
+pub struct StripHits {
+    pub status: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub team: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub model: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub effort: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub speed: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub access: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub context: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub attach: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub runtime: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub image_remove: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub error: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub deny: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub allow_once: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub allow_session: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub review_btn: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub hint_rects: []ui_geometry::Rect = [],
+    pub hint_ids: []u8 = []
+}
+
+fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, pane_open: bool, hits: &mut StripHits) {
     sy := dock_r.y - 10;
     mut cx := dock_r.x + 12;
     mut end_x := dock_r.x + dock_r.w - 12;
-    mut team_hit := rect(0, 0, 0, 0);
+    (px, py) := w.pointer_pos();
+    has_ptr := px > 0.0 && py > 0.0;
 
-    // Right side: context remaining % (workspace path now lives cleanly in the top header!)
+    // Right side: clickable context remaining % (opens Context / Compact popover)
     if app.context_max > 0 {
         rem := ((app.context_max.saturating_sub(app.context_used)) * 100) / app.context_max;
         clbl := f"{rem}% context left";
-        ccol: u32 = if rem <= 10 { 0xff7b88 } else if rem <= 20 { 0xf0ad32 } else { 0x8e8388 };
+        ccol: u32 = if rem <= 10 { 0xff7b88 } else if rem <= 20 { 0xf0ad32 } else { 0x9b9095 };
         clw := w.label_width(&clbl, 12.0, 480.0) ?? 92;
-        if end_x - clw > cx + 140 {
-            w.label(end_x - clw, sy, clw + 2, &clbl, ccol, 12.0, 480.0);
-            end_x -= clw + 16;
+        if end_x - clw > cx + 120 {
+            cr := rect(end_x - clw - 6, sy - 14, clw + 12, 20);
+            hits.context = cr;
+            hov := has_ptr && ui_geometry::contains(cr, px.i64(), py.i64());
+            if hov {
+                w.pill(cr, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.22);
+            }
+            w.label(end_x - clw, sy, clw + 2, &clbl, if hov { 0xfaf4f1 } else { ccol }, 12.0, 480.0);
+            w.describe(.Button, &clbl, "", false, cr.x, cr.y, cr.w, cr.h);
+            end_x -= clw + 18;
         }
     }
 
-    // 1. Running / Approval / Offline / Idle state (single source of truth — no header duplication!)
+    // 1. Clickable Running / Approval / Offline / Idle state (click running to Stop!)
     has_app := app.first_approval(&app.active).is_some();
     cell_run := app.transcript.running_cell() != 0;
     is_run := app.running || cell_run;
-    mut st_col: u32 = 0x8e8388;
+    mut st_col: u32 = 0x9b9095;
     mut st_txt := "idle".to_string();
     if !app.online {
         st_col = 0xff7b88;
@@ -56,11 +96,23 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             st_txt = "running".to_string();
         }
     }
-    w.pill(rect(cx, sy - 7, 6, 6), st_col, 0.96, st_col, 0.96, 0, 0.0);
-    cx += 10;
-    sw := (w.label_width(&st_txt, 12.0, if is_run || has_app { 580.0 } else { 500.0 }) ?? 48).min((end_x - cx).max(0));
+    st_x0 := cx;
+    sw_raw := w.label_width(&st_txt, 12.0, if is_run || has_app { 580.0 } else { 500.0 }) ?? 48;
+    sw := sw_raw.min((end_x - cx - 10).max(0));
     if sw > 0 {
-        w.label(cx, sy, sw + 2, &st_txt, st_col, 12.0, if is_run || has_app { 580.0 } else { 500.0 });
+        sr := rect(st_x0 - 6, sy - 14, sw + 22, 20);
+        hits.status = sr;
+        hov_st := has_ptr && ui_geometry::contains(sr, px.i64(), py.i64());
+        if hov_st {
+            hcol: u32 = if is_run { 0xff5e6e } else if has_app { 0xf0ad32 } else { 0xffffff };
+            w.pill(sr, hcol, 0.16, hcol, 0.10, hcol, 0.38);
+        }
+        disp_st := if hov_st && is_run { "stop turn".to_string() } else { st_txt };
+        disp_col: u32 = if hov_st && is_run { 0xff8a96 } else if hov_st { 0xfaf4f1 } else { st_col };
+        w.pill(rect(cx, sy - 7, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
+        cx += 10;
+        w.label(cx, sy, sw + 2, &disp_st, disp_col, 12.0, if is_run || has_app { 580.0 } else { 500.0 });
+        w.describe(.Button, &disp_st, "", false, sr.x, sr.y, sr.w, sr.h);
         cx += sw;
     }
 
@@ -72,7 +124,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         cx += sep_w + 4;
         mut act_n: u64 = 0;
         for ag in &app.team {
-            if ag.state == "running" || ag.state == "working" || ag.state == "queued" { act_n += 1; }
+            if ag.state == "Running" || ag.state == "running" || ag.state == "working" || ag.state == "queued" { act_n += 1; }
         }
         ag_col: u32 = if pane_open || act_n > 0 { 0xa78bfa } else { 0x9b8fe0 };
         ag_lbl := if pane_open { "hide agents".to_string() }
@@ -81,67 +133,200 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             else { f"{app.team.len()} agents" };
         ag_x := cx;
         aw := (w.label_width(&ag_lbl, 12.0, 520.0) ?? 52).min((end_x - cx - 10).max(0));
-        team_hit = rect(ag_x - 4, sy - 14, aw + 18, 20);
-        (px, py) := w.pointer_pos();
-        hover_ag := px > 0.0 && py > 0.0 && ui_geometry::contains(team_hit, px.i64(), py.i64());
+        tr := rect(ag_x - 5, sy - 14, aw + 20, 20);
+        hits.team = tr;
+        hover_ag := has_ptr && ui_geometry::contains(tr, px.i64(), py.i64());
         if hover_ag || pane_open {
-            w.pill(team_hit, 0xa78bfa, if hover_ag { 0.16 } else { 0.10 }, 0x8b6bff, if hover_ag { 0.10 } else { 0.06 }, 0xc4b5fd, if hover_ag { 0.36 } else { 0.22 });
+            w.pill(tr, 0xa78bfa, if hover_ag { 0.18 } else { 0.10 }, 0x8b6bff, if hover_ag { 0.12 } else { 0.06 }, 0xc4b5fd, if hover_ag { 0.40 } else { 0.22 });
         }
         w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.94, ag_col, 0.94, 0, 0.0);
         cx += 10;
         w.label(cx, sy, aw + 2, &ag_lbl, if hover_ag || pane_open { 0xe5ddff } else { 0xbdb3d0 }, 12.0, 520.0);
-        w.describe(.Button, &ag_lbl, "", false, team_hit.x, team_hit.y, team_hit.w, team_hit.h);
+        w.describe(.Button, &ag_lbl, "", false, tr.x, tr.y, tr.w, tr.h);
         cx += aw;
     }
 
-    // 3. Model + effort
+    // 3. Clickable Model pill (opens floating Model Picker)
     if app.model.len() > 0 && cx + sep_w + 48 < end_x {
         w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
         cx += sep_w + 4;
         mw := (w.label_width(&app.model, 12.0, 500.0) ?? 80).min((end_x - cx).max(0));
-        w.label(cx, sy, mw + 2, &app.model, 0xcfc3c8, 12.0, 500.0);
+        mr := rect(cx - 6, sy - 14, mw + 12, 20);
+        hits.model = mr;
+        hov_m := has_ptr && ui_geometry::contains(mr, px.i64(), py.i64());
+        if hov_m {
+            w.pill(mr, 0xf27d24, 0.16, 0xdc6418, 0.10, 0xffb570, 0.36);
+        }
+        w.label(cx, sy, mw + 2, &app.model, if hov_m { 0xfaf4f1 } else { 0xd6cad0 }, 12.0, 500.0);
+        w.describe(.Button, &app.model, "", false, mr.x, mr.y, mr.w, mr.h);
         cx += mw;
     }
+
+    // 4. Clickable Effort pill (opens Effort Picker)
     if app.effort.len() > 0 && cx + sep_w + 32 < end_x {
         w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
         cx += sep_w + 4;
         hi_ef := app.effort == "xhigh" || app.effort == "max" || app.effort == "high" || app.effort == "ultra";
         ef_col: u32 = if hi_ef { 0xf29a4b } else { 0xa3989d };
         ew := (w.label_width(&app.effort, 12.0, 540.0) ?? 36).min((end_x - cx).max(0));
-        w.label(cx, sy, ew + 2, &app.effort, ef_col, 12.0, 540.0);
+        er := rect(cx - 6, sy - 14, ew + 12, 20);
+        hits.effort = er;
+        hov_e := has_ptr && ui_geometry::contains(er, px.i64(), py.i64());
+        if hov_e {
+            w.pill(er, 0xf29a4b, 0.18, 0xdc6418, 0.10, 0xffb570, 0.38);
+        }
+        w.label(cx, sy, ew + 2, &app.effort, if hov_e { 0xfaf4f1 } else { ef_col }, 12.0, 540.0);
+        w.describe(.Button, &app.effort, "", false, er.x, er.y, er.w, er.h);
         cx += ew;
     }
 
-    // 4. Access mode
+    // 5. Clickable Speed pill (shown when fast/ultrafast is offered or active)
+    if (app.fast_offered || app.ultrafast_offered || app.fast || app.ultrafast) && cx + sep_w + 40 < end_x {
+        sp := if app.ultrafast { "ultrafast" } else if app.fast { "fast" } else { "standard" };
+        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
+        cx += sep_w + 4;
+        spw := (w.label_width(sp, 12.0, 500.0) ?? 40).min((end_x - cx).max(0));
+        spr := rect(cx - 6, sy - 14, spw + 12, 20);
+        hits.speed = spr;
+        hov_sp := has_ptr && ui_geometry::contains(spr, px.i64(), py.i64());
+        if hov_sp {
+            w.pill(spr, 0xf29a4b, 0.16, 0xdc6418, 0.10, 0xffb570, 0.36);
+        }
+        sp_col: u32 = if hov_sp { 0xfaf4f1 } else if app.fast || app.ultrafast { 0xf29a4b } else { 0x9c9095 };
+        w.label(cx, sy, spw + 2, sp, sp_col, 12.0, 500.0);
+        w.describe(.Button, sp, "", false, spr.x, spr.y, spr.w, spr.h);
+        cx += spw;
+    }
+
+    // 6. Clickable Access mode pill (opens Access Picker)
     if app.access >= 0 && cx + sep_w + 48 < end_x {
         acc := if app.access == 0 { "full access" } else if app.access == 1 { "auto" } else { "manual" };
         w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
         cx += sep_w + 4;
-        acw := (w.label_width(acc, 12.0, 450.0) ?? 56).min((end_x - cx).max(0));
-        w.label(cx, sy, acw + 2, acc, 0x9c9095, 12.0, 450.0);
+        acw := (w.label_width(acc, 12.0, 480.0) ?? 56).min((end_x - cx).max(0));
+        ar := rect(cx - 6, sy - 14, acw + 12, 20);
+        hits.access = ar;
+        hov_a := has_ptr && ui_geometry::contains(ar, px.i64(), py.i64());
+        if hov_a {
+            w.pill(ar, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.24);
+        }
+        w.label(cx, sy, acw + 2, acc, if hov_a { 0xfaf4f1 } else { 0xa5999e }, 12.0, 480.0);
+        w.describe(.Button, acc, "", false, ar.x, ar.y, ar.w, ar.h);
     }
-    team_hit
 }
 
-fn draw_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, cell_running: bool, running: bool) {
+fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, hits: &mut StripHits) {
+    Some(ai) := app.first_approval(&app.active) else { return; };
+    a := &app.approvals[ai];
+    bar := rect(dock_r.x, dock_r.y - 68, dock_r.w, 38);
+    (px, py) := w.pointer_pos();
+    has_ptr := px > 0.0 && py > 0.0;
+    w.card(bar, 12.0, 4.0, 1.0, 0x261a14, 0.88, 0x1d1410, 0.90, 0xf0ad32, 0.45);
+    // Buttons right-aligned: [Inspect] [Allow session] [Allow once] [Deny]
+    mut rx := bar.x + bar.w - 8;
+    // Allow once
+    aw := (w.label_width("Allow once", 12.0, 600.0) ?? 64) + 18;
+    r_once := rect(rx - aw, bar.y + 6, aw, 26);
+    hits.allow_once = r_once;
+    h_once := has_ptr && ui_geometry::contains(r_once, px.i64(), py.i64());
+    w.pill(r_once, 0xf27d24, if h_once { 0.34 } else { 0.22 }, 0xdc6418, if h_once { 0.22 } else { 0.14 }, 0xffb570, if h_once { 0.72 } else { 0.48 });
+    w.label(r_once.x + 9, r_once.y + 17, aw - 12, "Allow once", 0xfaf4f1, 12.0, 600.0);
+    rx -= aw + 6;
+    // Allow session
+    sw := (w.label_width("Session", 12.0, 560.0) ?? 48) + 18;
+    r_sess := rect(rx - sw, bar.y + 6, sw, 26);
+    hits.allow_session = r_sess;
+    h_sess := has_ptr && ui_geometry::contains(r_sess, px.i64(), py.i64());
+    w.pill(r_sess, 0x9fcb67, if h_sess { 0.24 } else { 0.13 }, 0x6ea83b, if h_sess { 0.15 } else { 0.08 }, 0x9fcb67, if h_sess { 0.56 } else { 0.32 });
+    w.label(r_sess.x + 9, r_sess.y + 17, sw - 12, "Session", 0xe8f5d6, 12.0, 560.0);
+    rx -= sw + 6;
+    // Deny
+    dw := (w.label_width("Deny", 12.0, 560.0) ?? 34) + 18;
+    r_deny := rect(rx - dw, bar.y + 6, dw, 26);
+    hits.deny = r_deny;
+    h_deny := has_ptr && ui_geometry::contains(r_deny, px.i64(), py.i64());
+    w.pill(r_deny, 0xff5e6e, if h_deny { 0.28 } else { 0.14 }, 0xd9384a, if h_deny { 0.18 } else { 0.08 }, 0xff7b88, if h_deny { 0.62 } else { 0.34 });
+    w.label(r_deny.x + 9, r_deny.y + 17, dw - 12, "Deny", 0xffd6da, 12.0, 560.0);
+    rx -= dw + 6;
+    // Inspect (F8)
+    iw := (w.label_width("Inspect", 12.0, 520.0) ?? 44) + 16;
+    r_insp := rect(rx - iw, bar.y + 6, iw, 26);
+    hits.review_btn = r_insp;
+    h_insp := has_ptr && ui_geometry::contains(r_insp, px.i64(), py.i64());
+    w.pill(r_insp, 0xffffff, if h_insp { 0.14 } else { 0.06 }, 0xffffff, if h_insp { 0.09 } else { 0.04 }, 0xffffff, if h_insp { 0.28 } else { 0.14 });
+    w.label(r_insp.x + 8, r_insp.y + 17, iw - 10, "Inspect", 0xe2d8dc, 12.0, 520.0);
+    rx -= iw + 10;
+    // Title on left
+    w.pill(rect(bar.x + 12, bar.y + 16, 6, 6), 0xf0ad32, 0.96, 0xf0ad32, 0.96, 0, 0.0);
+    lbl := f"Approve {a.tool}: {a.title}";
+    w.label(bar.x + 24, bar.y + 23, (rx - (bar.x + 24)).max(40), &lbl, 0xf5d48a, 12.5, 560.0);
+}
+
+fn draw_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, cell_running: bool, running: bool, hits: &mut StripHits) {
     mut keys := []string();
     mut labels := []string();
+    mut ids := []u8();
     if code {
-        keys.push("Ctrl+Enter".to_string()); labels.push("Review".to_string());
-        keys.push("Esc".to_string()); labels.push("Discard cell".to_string());
+        keys.push("Ctrl+Enter".to_string()); labels.push("Review".to_string()); ids.push(HINT_REVIEW);
+        keys.push("Esc".to_string()); labels.push("Discard cell".to_string()); ids.push(HINT_DISCARD_CELL);
     } else if cell_running {
-        keys.push("Ctrl+Shift+.".to_string()); labels.push("Stop cell".to_string());
-        keys.push("F5".to_string()); labels.push("Edit cell".to_string());
+        keys.push("Ctrl+Shift+.".to_string()); labels.push("Stop cell".to_string()); ids.push(HINT_STOP_CELL);
+        keys.push("F5".to_string()); labels.push("Edit cell".to_string()); ids.push(HINT_EDIT_CELL);
     } else if running {
-        keys.push("Ctrl+.".to_string()); labels.push("Stop".to_string());
-        keys.push("Enter".to_string()); labels.push("Steer".to_string());
+        keys.push("Ctrl+.".to_string()); labels.push("Stop".to_string()); ids.push(HINT_STOP);
+        keys.push("Enter".to_string()); labels.push("Steer".to_string()); ids.push(HINT_NONE);
+        keys.push("Ctrl+Shift+P".to_string()); labels.push("Actions".to_string()); ids.push(HINT_ACTIONS);
     } else {
-        keys.push("Enter".to_string()); labels.push("Send".to_string());
-        keys.push("Shift+Enter".to_string()); labels.push("New line".to_string());
-        keys.push("Ctrl+Shift+P".to_string()); labels.push("Actions".to_string());
-        keys.push("Esc".to_string()); labels.push("Sessions".to_string());
+        keys.push("Ctrl+Shift+P".to_string()); labels.push("Actions".to_string()); ids.push(HINT_ACTIONS);
+        keys.push("Ctrl+K".to_string()); labels.push("Find".to_string()); ids.push(HINT_FIND);
+        keys.push("+".to_string()); labels.push("Attach".to_string()); ids.push(HINT_ATTACH);
+        keys.push("Accounts".to_string()); labels.push("".to_string()); ids.push(HINT_ACCOUNTS);
+        keys.push("Esc".to_string()); labels.push("Sessions".to_string()); ids.push(HINT_SESSIONS);
     }
-    draw_hint_bar(w, span, y, &keys, &labels);
+    draw_hint_bar_interactive(w, span, y, &keys, &labels, &ids, hits);
+}
+
+fn draw_hint_bar_interactive(w: &mut ui_window::Window, span: i64, y: i64, keys: &[string], labels: &[string], ids: &[u8], hits: &mut StripHits) {
+    hits.hint_rects.clear();
+    hits.hint_ids.clear();
+    mut total: i64 = 0;
+    sep_w := w.label_width(" · ", 12.0, 450.0) ?? 14;
+    for i in keys.len() {
+        if i > 0 { total += sep_w + 10; }
+        kw := w.label_width(&keys[i], 12.0, 560.0) ?? 28;
+        lw := if labels[i].len() > 0 { 5 + (w.label_width(&labels[i], 12.0, 450.0) ?? 32) } else { 0 };
+        total += kw + lw;
+    }
+    (px, py) := w.pointer_pos();
+    has_ptr := px > 0.0 && py > 0.0;
+    mut cx := ((span - total) / 2).max(24);
+    for i in keys.len() {
+        if i > 0 {
+            w.label(cx + 4, y, sep_w + 4, " · ", 0x7a6f74, 12.0, 450.0);
+            cx += sep_w + 10;
+        }
+        start_x := cx;
+        kw := w.label_width(&keys[i], 12.0, 560.0) ?? 28;
+        lw := if labels[i].len() > 0 { w.label_width(&labels[i], 12.0, 450.0) ?? 32 } else { 0 };
+        chip_w := kw + (if lw > 0 { 5 + lw } else { 0 });
+        hr := rect(start_x - 5, y - 13, chip_w + 10, 19);
+        clickable := i < ids.len() && ids[i] != HINT_NONE;
+        hov := clickable && has_ptr && ui_geometry::contains(hr, px.i64(), py.i64());
+        if hov {
+            w.pill(hr, 0xffffff, 0.11, 0xffffff, 0.07, 0xffffff, 0.22);
+        }
+        if clickable {
+            hits.hint_rects.push(hr);
+            hits.hint_ids.push(ids[i]);
+        }
+        w.label(cx, y, kw + 4, &keys[i], if hov { 0xffffff } else { 0xe8e0df }, 12.0, 560.0);
+        cx += kw;
+        if lw > 0 {
+            cx += 5;
+            w.label(cx, y, lw + 4, &labels[i], if hov { 0xfaf4f1 } else { 0xbdb1b6 }, 12.0, 450.0);
+            cx += lw;
+        }
+    }
 }
 
 pub fn draw_hint_bar(w: &mut ui_window::Window, span: i64, y: i64, keys: &[string], labels: &[string]) {
@@ -182,6 +367,7 @@ pub struct Composer {
     left: i64 = 0,
     width: i64 = 0,
     count: u64 = 0,
+    pub hits: StripHits = StripHits { .. },
     pub team_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
 }
 
@@ -403,20 +589,41 @@ impl Composer {
         dock_n: f64 = if count == 1 { 2.0 } else { 4.0 };
         w.glass(dock_r, dock_r_px, dock_n, ui_glass::dock(), lx, ly, if hover_dock { 0.36 } else { 0.0 });
 
-        // Switch to Layer 1: crisp typography, TUI-inspired telemetry status strip, & controls above Liquid Glass
+        // Switch to Layer 1: crisp typography, TUI-inspired clickable telemetry status strip, & controls above Liquid Glass
         w.set_layer(1);
-        self.team_rect = draw_status_strip(w, app, dock_r, pane_open);
+        self.hits = StripHits { .. };
+        draw_status_strip(w, app, dock_r, pane_open, &mut self.hits);
+        self.team_rect = self.hits.team;
+        has_app_bar := !code && app.first_approval(&app.active).is_some();
+        if has_app_bar {
+            draw_approval_bar(w, app, dock_r, &mut self.hits);
+        } else if app.notice.len() > 0 {
+            nw := w.label_width(&app.notice, 12.0, 560.0) ?? 110;
+            nr := rect((span - (nw + 24)) / 2, dock_r.y - 54, nw + 24, 24);
+            w.pill(nr, 0x1a1518, 0.90, 0x151114, 0.90, 0xf29a4b, 0.36);
+            w.label(nr.x + 12, nr.y + 16, nw + 4, &app.notice, 0xf6ede8, 12.0, 560.0);
+        }
         if code {
-            title := if self.runtime == "python" { "python   ·   Tab changes runtime" }
-                else if self.runtime == "javascript" { "javascript   ·   Tab changes runtime" }
-                else { "typescript   ·   Tab changes runtime" };
-            w.label(x, self.top - 46, width, title, 0xf27d24, 13.0, 550.0);
+            title := if self.runtime == "python" { "python   ·   Click or Tab to switch runtime" }
+                else if self.runtime == "javascript" { "javascript   ·   Click or Tab to switch runtime" }
+                else { "typescript   ·   Click or Tab to switch runtime" };
+            tw := w.label_width(title, 13.0, 550.0) ?? 220;
+            rr := rect(x - 6, self.top - 60, tw + 12, 22);
+            self.hits.runtime = rr;
+            hr := px > 0.0 && py > 0.0 && ui_geometry::contains(rr, px.i64(), py.i64());
+            if hr { w.pill(rr, 0xf27d24, 0.16, 0xdc6418, 0.10, 0xffb570, 0.38); }
+            w.label(x, self.top - 46, width, title, if hr { 0xfaf4f1 } else { 0xf27d24 }, 13.0, 550.0);
         }
         if self.image.bytes.len() != 0 {
             format := if self.image.jpeg { "JPEG" } else { "PNG" };
-            badge := f"{format}  {self.image.width}×{self.image.height}   ·   Ctrl+Delete   Remove";
-            w.label(x, self.top - 46, width, &badge, 0xf27d24, 13.0, 550.0);
-            w.describe(.Label, &badge, "", false, x, self.top - 64, width, 22);
+            badge := f"{format}  {self.image.width}×{self.image.height}   ·   × Remove";
+            bw := w.label_width(&badge, 13.0, 550.0) ?? 180;
+            ir := rect(x - 6, self.top - 60, bw + 12, 22);
+            self.hits.image_remove = ir;
+            hi := px > 0.0 && py > 0.0 && ui_geometry::contains(ir, px.i64(), py.i64());
+            if hi { w.pill(ir, 0xff5e6e, 0.18, 0xd9384a, 0.10, 0xff7b88, 0.40); }
+            w.label(x, self.top - 46, width, &badge, if hi { 0xffd6da } else { 0xf27d24 }, 13.0, 550.0);
+            w.describe(.Button, &badge, "", false, ir.x, ir.y, ir.w, ir.h);
         }
         tx := x + 3;
         if display.len() == 0 {
@@ -489,11 +696,22 @@ impl Composer {
             w.label(btn_r.x + (btn_r.w - aw) / 2, btn_r.y + 21, btn_r.w - 8, action, txt_col, 13.0, 550.0);
         }
         w.describe(.Button, action, "", false, btn_r.x, btn_r.y, btn_r.w, btn_r.h);
+        if !code && !app.pending {
+            att_r := rect(btn_r.x - 36, btn_r.y + 1, 30, 30);
+            self.hits.attach = att_r;
+            h_att := px > 0.0 && py > 0.0 && ui_geometry::contains(att_r, px.i64(), py.i64());
+            w.pill(att_r, 0xffffff, if h_att { 0.14 } else { 0.05 }, 0xffffff, if h_att { 0.09 } else { 0.03 }, 0xffffff, if h_att { 0.28 } else { 0.12 });
+            w.label(att_r.x + 10, att_r.y + 20, 14, "+", if h_att { 0xfaf4f1 } else { 0xc8bcc1 }, 16.0, 520.0);
+            w.describe(.Button, "Attach image", "", false, att_r.x, att_r.y, att_r.w, att_r.h);
+        }
 
         if app.error.len() > 0 {
-            w.label(dock_r.x + 16, height - 15, width, &app.error, 0xff7b88, 12.5, 550.0);
+            err_msg := f"{app.error}   ·   dismiss";
+            er := rect(dock_r.x + 12, height - 28, width, 20);
+            self.hits.error = er;
+            w.label(dock_r.x + 16, height - 15, width, &err_msg, 0xff7b88, 12.5, 550.0);
         } else if self.image.bytes.len() > 0 && !app.pending {
-            msg := if app.running { "Wait for this turn to finish to send an image" } else { "Ctrl+Enter  Send with image   ·   Ctrl+Delete  Remove" };
+            msg := if app.running { "Wait for this turn to finish to send an image" } else { "Ctrl+Enter  Send with image   ·   Click × Remove above" };
             mw := w.label_width(msg, 12.5, 450.0) ?? 260;
             w.label((span - mw) / 2, height - 15, span - 48, msg, 0xd2c6cb, 12.5, 450.0);
         } else if self.rejected || self.lines.len() == 0 {
@@ -501,9 +719,9 @@ impl Composer {
             mw := w.label_width(msg, 12.5, 500.0) ?? 200;
             w.label((span - mw) / 2, height - 15, span - 48, msg, 0xffb830, 12.5, 500.0);
         } else {
-            draw_hints(w, span, height - 15, code, app.transcript.running_cell() != 0, app.running);
+            draw_hints(w, span, height - 15, code, app.transcript.running_cell() != 0, app.running, &mut self.hits);
         }
-        bottom
+        if has_app_bar { bottom - 34 } else { bottom }
     }
 
     pub fn input(&mut self, e: ui_window::Event) {
@@ -576,8 +794,54 @@ impl Composer {
         if code == 42 || code == 76 { self.editor.delete(&self.lines, code == 76); self.rejected = false; }
     }
 
+    pub fn cycle_runtime(&mut self) {
+        if self.runtime.len() == 0 { return; }
+        self.runtime = if self.runtime == "python" { "javascript".to_string() }
+            else if self.runtime == "javascript" { "typescript".to_string() }
+            else { "python".to_string() };
+    }
+
+    pub fn clear_image(&mut self, app: &mut ui_sessions::Browser) {
+        self.image = ui_attachment::Image { .. };
+        app.error = "".to_string();
+    }
+
+    pub fn submit_now(&mut self, app: &mut ui_sessions::Browser) {
+        self.submit(app);
+    }
+
+    pub fn hit_hint(&self, x: i64, y: i64) -> u8 {
+        for i in self.hits.hint_rects.len() {
+            if ui_geometry::contains(self.hits.hint_rects[i], x, y) {
+                return self.hits.hint_ids[i];
+            }
+        }
+        HINT_NONE
+    }
+
+    pub fn over_strip(&self, x: i64, y: i64) -> bool {
+        h := &self.hits;
+        (h.status.w > 0 && ui_geometry::contains(h.status, x, y)) ||
+        (h.team.w > 0 && ui_geometry::contains(h.team, x, y)) ||
+        (h.model.w > 0 && ui_geometry::contains(h.model, x, y)) ||
+        (h.effort.w > 0 && ui_geometry::contains(h.effort, x, y)) ||
+        (h.speed.w > 0 && ui_geometry::contains(h.speed, x, y)) ||
+        (h.access.w > 0 && ui_geometry::contains(h.access, x, y)) ||
+        (h.context.w > 0 && ui_geometry::contains(h.context, x, y)) ||
+        (h.attach.w > 0 && ui_geometry::contains(h.attach, x, y)) ||
+        (h.runtime.w > 0 && ui_geometry::contains(h.runtime, x, y)) ||
+        (h.image_remove.w > 0 && ui_geometry::contains(h.image_remove, x, y)) ||
+        (h.error.w > 0 && ui_geometry::contains(h.error, x, y)) ||
+        (h.deny.w > 0 && ui_geometry::contains(h.deny, x, y)) ||
+        (h.allow_once.w > 0 && ui_geometry::contains(h.allow_once, x, y)) ||
+        (h.allow_session.w > 0 && ui_geometry::contains(h.allow_session, x, y)) ||
+        (h.review_btn.w > 0 && ui_geometry::contains(h.review_btn, x, y)) ||
+        self.hit_hint(x, y) != HINT_NONE
+    }
+
     pub fn pointer(&self, app: &ui_sessions::Browser, x: i64, y: i64) -> ui_window::Pointer {
         if app.pending || self.composing() { return .Default; }
+        if self.over_strip(x, y) { return .Hand; }
         dock_right := self.left + self.width + 16;
         dock_bot := self.top - 14 + self.count.i64() * 22 + 28;
         btn_x := dock_right - 9 - 74;
@@ -585,7 +849,7 @@ impl Composer {
         if x >= btn_x && x <= btn_x + 74 && y >= btn_y && y <= btn_y + 32 {
             return .Hand;
         }
-        if y < self.top || x < self.left || x >= btn_x - 8 { return .Default; }
+        if y < self.top || x < self.left || x >= btn_x - 42 { return .Default; }
         i := self.editor.first + ((y - self.top) / 22).u64();
         if i >= self.lines.len() || i >= self.editor.first + self.count { return .Default; }
         .Text

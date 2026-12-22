@@ -437,6 +437,12 @@ impl Transcript {
         true
     }
 
+    pub fn block_text(&self, id: u64) -> []u8 {
+        i := self.locate(id);
+        if i >= self.rows.len() || self.rows[i].block_id != id { return []; }
+        self.rows[i].text.bytes().to_vec()
+    }
+
     pub fn running_cell(&self) -> u64 { self.running }
 
     // Copy source bytes, preserving hard breaks but not visual wraps or UI labels.

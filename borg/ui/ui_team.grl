@@ -6,7 +6,7 @@ use ui_window;
 use borg_types;
 
 pub struct Agent {
-    id: []u8,
+    pub id: []u8,
     pub name: string,
     pub model: string,
     pub state: string,
@@ -62,7 +62,10 @@ pub struct Pane {
     pub dragging: bool = false,
     pub offset: i64 = 0,
     pub size: i64 = 280,
-    pub first: u64 = 0
+    pub first: u64 = 0,
+    pub close_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub row_rects: []ui_geometry::Rect = [],
+    pub row_indices: []u64 = []
 }
 
 impl Pane {
@@ -99,28 +102,77 @@ impl Pane {
         self.first = if up { self.first - self.first.min(page) } else { (self.first + page).min(count - count.min(page)) };
     }
 
+    pub fn wheel(&mut self, delta: f64, height: i64, count: u64) -> bool {
+        page := ((height - 118).max(52) / 52).u64();
+        if count <= page { return false; }
+        max_f := count - page;
+        prev := self.first;
+        if delta > 0.0 { self.first = (self.first + 1).min(max_f); }
+        else if delta < 0.0 { self.first = self.first - self.first.min(1); }
+        self.first != prev
+    }
+
+    pub fn hit_close(&self, x: i64, y: i64) -> bool {
+        self.open && self.close_rect.w > 0 && ui_geometry::contains(self.close_rect, x, y)
+    }
+
+    pub fn hit_row(&self, x: i64, y: i64) -> u64? {
+        if !self.open { return None; }
+        for i in self.row_rects.len() {
+            if ui_geometry::contains(self.row_rects[i], x, y) {
+                return Some(self.row_indices[i]);
+            }
+        }
+        None
+    }
+
+    pub fn pointer(&self, width: i64, x: i64, y: i64) -> ui_window::Pointer {
+        if !self.open || y < 50 { return .Default; }
+        if self.handle(width, x) { return .Split; }
+        if self.hit_close(x, y) || self.hit_row(x, y).is_some() { return .Hand; }
+        .Default
+    }
+
     pub fn paint(&mut self, w: &mut ui_window::Window, rows: &[Agent]) {
+        self.row_rects.clear();
+        self.row_indices.clear();
         x := self.left(w.width);
         span := w.width - x;
-        w.fill_alpha(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x181315, 0.56);
+        (px, py) := w.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+        w.fill_alpha(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x181315, 0.62);
         if x > 0 {
             w.vertical(x, 50, if self.dragging { 0xf27d24 } else { 0x3f2f36 });
             w.fill(ui_geometry::Rect { x: x-1, y: w.height/2, w: 3, h: 32 }, 0x57444c);
         }
-        w.label(x+16, 78, span-32, "Agents", 0xe8e0df, 16.0, 550.0);
+        w.label(x+16, 80, span-64, "Agents", 0xe8e0df, 16.0, 580.0);
+        // Close × pill
+        self.close_rect = ui_geometry::Rect { x: x + span - 38, y: 61, w: 24, h: 24 };
+        hov_x := has_ptr && ui_geometry::contains(self.close_rect, px.i64(), py.i64());
+        w.pill(self.close_rect, 0xffffff, if hov_x { 0.16 } else { 0.05 }, 0xffffff, if hov_x { 0.10 } else { 0.03 }, 0xffffff, if hov_x { 0.28 } else { 0.10 });
+        w.label(self.close_rect.x + 8, self.close_rect.y + 16, 12, "×", if hov_x { 0xffffff } else { 0xb4a7ac }, 14.0, 560.0);
+
         page := ((w.height - 118).max(52) / 52).u64();
         self.first = self.first.min(rows.len() - rows.len().min(page));
         if rows.len() == 0 { w.label(x+16, 114, span-32, "No agents", 0x95878b, 14.0, 400.0); }
         for j in page.min(rows.len()) {
-            a := &rows[self.first+j];
+            idx := self.first + j;
+            a := &rows[idx];
             y := 112 + j.i64()*52;
-            if w.accessible { w.describe(.Status, &f"{a.name}   {a.state}   {a.model}", "", false, x+16, y-17, span-32, 44); }
-            w.label(x+16, y, span-32, &a.name, 0xe8e0df, 14.0, 500.0);
-            w.label(x+16, y+19, 76, &a.state, a.tint, 13.0, 500.0);
+            rr := ui_geometry::Rect { x: x + 8, y: y - 18, w: (span - 16).max(40), h: 46 };
+            self.row_rects.push(rr);
+            self.row_indices.push(idx);
+            hov := has_ptr && ui_geometry::contains(rr, px.i64(), py.i64());
+            if hov {
+                w.card(rr, 10.0, 4.0, 1.0, 0xffffff, 0.08, 0xffffff, 0.05, 0xffffff, 0.16);
+            }
+            if w.accessible { w.describe(.Status, &f"{a.name}   {a.state}   {a.model}", "", false, rr.x, rr.y, rr.w, rr.h); }
+            w.label(x+16, y, span-32, &a.name, if hov { 0xfaf4f1 } else { 0xe8e0df }, 14.0, 520.0);
+            w.label(x+16, y+19, 76, &a.state, a.tint, 13.0, 520.0);
             w.label(x+96, y+19, span-112, &a.model, 0x95878b, 13.0, 400.0);
         }
         if rows.len() > page {
-            w.label(x+16, w.height-15, span-32, &f"{self.first+1}–{self.first+page} of {rows.len()}   Alt+PgUp / PgDn", 0x95878b, 13.0, 450.0);
+            w.label(x+16, w.height-15, span-32, &f"{self.first+1}–{self.first+page} of {rows.len()}   Scroll / Alt+PgUp", 0x95878b, 13.0, 450.0);
         }
     }
 }
