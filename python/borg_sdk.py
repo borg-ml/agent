@@ -289,6 +289,22 @@ class BorgSDK(_Calls):
             return self._bridge.checkpoints[key]
         return self.call("runtime_restore", {} if key is None else {"key": key})
 
+    def extensions(self):
+        return self.tool("list_extensions")
+
+    def reload_extensions(self):
+        return self.tool("reload_extensions")
+
+    def workflows(self):
+        return self.tool("list_workflows")
+
+    def run_workflow(self, workflow, arguments=None, /, **fields):
+        payload = _tool_arguments(arguments, fields)
+        return self.tool("run_workflow", {"workflow": str(workflow), "arguments": payload})
+
+    def ext(self, extension_id):
+        return ExtensionHandle(self, extension_id)
+
     def environment(self, extension_id, server=None):
         return ExtensionEnvironment(self, extension_id, server)
 
@@ -298,6 +314,31 @@ class BorgSDK(_Calls):
 
 def _identifier(value):
     return "".join(c if c.isalnum() or c == "_" else "_" for c in value)
+
+
+class ExtensionHandle:
+    def __init__(self, borg, extension_id):
+        self.borg = borg
+        self.extension_id = str(extension_id)
+
+    def _wire(self, tool):
+        name = str(tool)
+        prefix = f"ext__{self.extension_id}__"
+        return name if name.startswith(prefix) else f"{prefix}{name}"
+
+    def call(self, tool, arguments=None, /, **fields):
+        return self.borg.tool(self._wire(tool), _tool_arguments(arguments, fields))
+
+    def workflow(self, name, arguments=None, /, **fields):
+        wf = str(name)
+        if ":" not in wf:
+            wf = f"{self.extension_id}:{wf}"
+        return self.borg.run_workflow(wf, _tool_arguments(arguments, fields))
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda arguments=None, /, **fields: self.call(name, arguments, **fields)
 
 
 class ExtensionEnvironment:

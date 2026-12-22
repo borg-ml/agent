@@ -181,6 +181,30 @@ const borg = {
     hostCall("capabilities", query === undefined || query === null ? {} : {query, limit}),
   mcp: (name, args = {}) => hostCall("mcp_call", {name, arguments: args ?? {}}),
   mcp_tools: () => hostCall("mcp_tools", {}),
+  extensions: () => borg.tool("list_extensions", {}),
+  reload_extensions: () => borg.tool("reload_extensions", {}),
+  workflows: () => borg.tool("list_workflows", {}),
+  run_workflow: (workflow, args = {}) => borg.tool("run_workflow", {workflow: String(workflow), arguments: args ?? {}}),
+  ext: (extensionId) => {
+    const id = String(extensionId);
+    const wire = (tool) => {
+      const s = String(tool);
+      const p = `ext__${id}__`;
+      return s.startsWith(p) ? s : `${p}${s}`;
+    };
+    const api = {
+      call: (tool, args = {}) => borg.tool(wire(tool), args ?? {}),
+      workflow: (name, args = {}) => {
+        const s = String(name);
+        return borg.run_workflow(s.includes(":") ? s : `${id}:${s}`, args ?? {});
+      },
+    };
+    return new Proxy(api, {
+      get: (target, prop) => (Object.hasOwn(target, prop) || typeof prop !== "string" || prop === "then"
+        ? target[prop]
+        : (args = {}) => target.call(prop, args)),
+    });
+  },
   history: (text = undefined, options = {}) =>
     hostCall("history", {...(text === undefined || text === null ? {} : {text}), ...options}),
   history_index: (afterSequence = undefined, limit = undefined, fields = {}) =>
