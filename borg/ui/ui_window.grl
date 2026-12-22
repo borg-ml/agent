@@ -256,6 +256,11 @@ fn env_truthy(name: &str) -> bool {
     v == b"1" || v == b"true" || v == b"TRUE" || v == b"yes"
 }
 
+fn env_falsy(name: &str) -> bool {
+    v := host::env(name);
+    v == b"0" || v == b"false" || v == b"FALSE" || v == b"no"
+}
+
 fn face() -> u8[] {
     path := host::env("BORG_UI_FONT");
     if path.len() > 0 { return ui_fonts::read(&path); }
@@ -385,8 +390,8 @@ impl Window {
         mono := monospace(&font);
         mut prefs := ui_preferences::read();
         if env_truthy("BORG_UI_REDUCED_MOTION") { prefs.reduced = true; }
-        transparent := env_truthy("BORG_UI_TRANSPARENT");
         reduced_t := env_truthy("BORG_UI_REDUCED_TRANSPARENCY");
+        transparent := !reduced_t && !env_truthy("BORG_UI_OPAQUE") && !env_falsy("BORG_UI_TRANSPARENT");
         unsafe {
             wl := gui_wl_open(b"Borg\0".cstr(), b"borg-ui\0".cstr(), 1120, 740, 480, 360,
                 if transparent { 1 } else { 0 }, 0x120f10);
@@ -984,8 +989,8 @@ impl Window {
     pub fn begin(&mut self, title: &str) {
         self.layer = 0;
         self.clip_on = false;
-        // Linear clear color for warm dark ink #120f10 (or translucent alpha when BORG_UI_TRANSPARENT=1)
-        ca: f32 = if self.transparent_window { 0.84 } else { 1.0 };
+        // Linear clear color for warm dark ink #120f10 (translucent by default for compositor blur; opaque with BORG_UI_OPAQUE=1)
+        ca: f32 = if self.transparent_window { 0.72 } else { 1.0 };
         unsafe {
             gui_vk_begin_frame(self.vk, 0.071, 0.059, 0.063, ca);
         }

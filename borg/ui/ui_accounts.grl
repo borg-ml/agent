@@ -2123,7 +2123,6 @@ impl Accounts {
     pub fn paint(&mut self, w: &mut ui_window::Window, now_ms: u64) {
         width := w.width;
         height := w.height;
-        w.fill(rect(0, 0, width + 1, height + 1), BG);
         w.label(24, 36, width - 148, "Accounts & usage", TEXT, 20.0, 600.0);
         if w.accessible {
             w.describe(.Heading, "Accounts & usage", "Choose the login new turns spend in this provider", false, 12, 8, width - 148, 42);

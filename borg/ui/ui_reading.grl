@@ -214,7 +214,12 @@ fn localize(l: &mut ui_type::Line) {
 fn plain(rows: &mut Row[], w: &ui_window::Window, msg: &ui_transcript::Message, first: u64, end: u64,
          style: ui_type::Style, width: i64, code: bool) {
     b := msg.text.bytes();
-    lines := w.layout(code, b[first..end], style, width.f64() * w.scale);
+    mut ticks: u64 = 0;
+    if !code {
+        for k in first..end { if b[k] == 96 { ticks += 1; } }
+    }
+    wrap_w := if !code && ticks >= 2 { (width - 68).max(200) } else { width };
+    lines := w.layout(code, b[first..end], style, wrap_w.f64() * w.scale);
     if lines.len() == 0 {
         rows.push(Row { code, block: msg.block_id, start: first + 1, text: "[Unsupported text — open in terminal]".text(), heading: false, user: msg.user, .. });
     }
@@ -484,13 +489,13 @@ impl Reader {
                 if j < b.len() && j > i + 1 && b[i + 1] != 32 && b[j - 1] != 32 {
                     code_str := b[i + 1..j].to_str() ?? "";
                     cw := (w.code_width(code_str) ?? 0).max(8);
-                    chip_w := (cw + 10).min(end_x - cx);
-                    if chip_w > 8 {
+                    chip_w := (cw + 8).min(end_x - cx);
+                    if chip_w > 6 {
                         w.card(ui_geometry::Rect { x: cx, y: y - 14, w: chip_w, h: 19 }, 4.5, 4.0, 1.0,
-                            0x231b1f, 0.94, 0x1c1519, 0.94, 0x42323a, 0.65);
-                        w.code(cx + 5, y - 1, chip_w - 8, code_str, 0xf2c8a2);
+                            0x231b1f, 0.68, 0x1c1519, 0.68, 0x42323a, 0.58);
+                        w.code(cx + 4, y - 1, chip_w - 6, code_str, 0xf2c8a2);
                     }
-                    cx += chip_w + 3;
+                    cx += chip_w + 2;
                     i = j + 1;
                     continue;
                 }
@@ -503,7 +508,6 @@ impl Reader {
                 w.label(cx, y, rem, seg, rgb, 15.0, 400.0);
                 sw := w.label_width(seg, 15.0, 400.0) ?? 0;
                 cx += sw;
-                if b[next - 1] == 32 { cx += 4; }
             }
             i = next;
         }
@@ -548,12 +552,12 @@ impl Reader {
                 bg_top: u32 = if r0.output { 0x181316 } else { 0x1d171b };
                 bg_bot: u32 = if r0.output { 0x141013 } else { 0x171216 };
                 w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(26) },
-                    10.0, 4.0, 1.0, bg_top, 0.96, bg_bot, 0.96, 0x3b2c33, 0.55);
+                    10.0, 4.0, 1.0, bg_top, 0.66, bg_bot, 0.66, 0x3b2c33, 0.50);
             } else if is_user_blk {
                 y0 := y_base - self.shift + bi.i64() * 24 - 19;
                 y1 := y_base - self.shift + (bj.i64() - 1) * 24 + 10;
                 w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(28) },
-                    12.0, 4.0, 1.0, 0x1c1720, 0.94, 0x17121a, 0.94, 0x3d3047, 0.55);
+                    12.0, 4.0, 1.0, 0x1c1720, 0.64, 0x17121a, 0.64, 0x3d3047, 0.50);
                 w.card(ui_geometry::Rect { x: left - 13, y: y0 + 10, w: 3, h: ((y1 - y0) - 20).max(10) },
                     1.5, 2.0, 0.0, 0x4aa3ff, 0.95, 0x2563eb, 0.95, 0, 0.0);
             } else if is_tool_row {

@@ -128,7 +128,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         r := ui_rows::row(list, i) ?? continue;
         card_r := rect(r.x, r.y + 2, r.w, r.h - 4);
         if i == cursor {
-            w.card(card_r, 11.0, 4.0, 1.0, 0x241b20, 0.96, 0x1c1519, 0.96, 0x4f3842, 0.65);
+            w.card(card_r, 11.0, 4.0, 1.0, 0x241b20, 0.62, 0x1c1519, 0.62, 0x4f3842, 0.60);
             w.card(rect(card_r.x + 2, card_r.y + 12, 3, card_r.h - 24), 1.5, 2.0, 0.0, ACCENT, 1.0, ACCENT_DEEP, 1.0, 0, 0.0);
         } else if i + 1 < list.end && i + 1 != cursor {
             w.fill_alpha(rect(r.x + 16, r.y + r.h - 1, r.w - 32, 1), 0x2d2227, 0.75);
@@ -345,7 +345,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if reading && !search.open {
                 width := w.width;
                 height := w.height;
-                w.fill(rect(0, 0, width + 1, height + 1), BG);
                 if consent.serial != 0 {
                     if app.current(consent.serial) && consent.presented != u64::MAX {
                         consent.paint(w, app);
@@ -463,7 +462,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
 
                 if chat > 0 && reader.target != 0 && !editing && app.error.len() == 0 {
                     x := (chat - (chat - 48).min(780)) / 2;
-                    w.fill(rect(x, height - 30, chat - 2 * x, 26), BG);
+                    w.card(rect(x - 8, height - 30, chat - 2 * x + 16, 24), 8.0, 4.0, 1.0, 0x181316, 0.66, 0x120f10, 0.66, 0x3b2c33, 0.35);
                     hint := if !reader.visible() { f"{ui_switch::hint(keys.next)}   Next heading    Esc   Draft" }
                         else { f"Enter   Open / toggle    Esc   Draft    {ui_switch::hint(keys.next)} / {ui_switch::hint(keys.previous)}   Next / previous    Ctrl+C   Copy text" };
                     w.label(x, height - 16, chat - 2 * x, &hint, ACCENT, 12.5, 500.0);

@@ -18,10 +18,12 @@ borg/tools/build.sh build --module-root borg/ui \
 borg/build/borg ui
 ```
 
-Optional environment toggles: `BORG_UI_TRANSPARENT=1` enables compositor
-desktop translucency (`ext-background-effect-v1`), `BORG_UI_REDUCED_TRANSPARENCY=1`
-increases glass opacity for high legibility, and `BORG_UI_REDUCED_MOTION=1`
-snaps scroll and bottom mode-glow transitions immediately.
+Compositor desktop translucency and backdrop blur (`ext-background-effect-v1`)
+are enabled by default. Optional environment toggles: `BORG_UI_OPAQUE=1` (or
+`BORG_UI_TRANSPARENT=0`) disables window translucency,
+`BORG_UI_REDUCED_TRANSPARENCY=1` renders opaque high-legibility glass, and
+`BORG_UI_REDUCED_MOTION=1` snaps scroll and bottom mode-glow transitions
+immediately.
 
 For an installed Borg, install only `borg/build/borg-ui` alongside a matching
 `borg` and `borgd`. The launcher starts the local daemon if needed.

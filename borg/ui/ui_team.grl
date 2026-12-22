@@ -102,7 +102,7 @@ impl Pane {
     pub fn paint(&mut self, w: &mut ui_window::Window, rows: &Agent[]) {
         x := self.left(w.width);
         span := w.width - x;
-        w.fill(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x181315);
+        w.fill_alpha(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x181315, 0.56);
         if x > 0 {
             w.vertical(x, 50, if self.dragging { 0xf27d24 } else { 0x3f2f36 });
             w.fill(ui_geometry::Rect { x: x-1, y: w.height/2, w: 3, h: 32 }, 0x57444c);
