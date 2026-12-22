@@ -389,11 +389,48 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     fs::remove_dir_all(dir.bytes()) ?? ();
 }
 
+fn cfg_fails(s: &str) -> bool {
+    match BorgConfig::parse(s) {
+        _: BorgConfig => false,
+        _: BorgError => true
+    }
+}
+
+fn customization_checks(t: &mut Tally) {
+    full := "[prompt]\nappend = \"Be direct.\"\nappend_file = \"~/.borg/personal.md\"\ninstructions_files = [\"RULES.md\", \"docs/STYLE.md\"]\n\n[extensions]\nallow_project_mcp = true\ndefault_access = \"trusted\"\nproject_access = \"sandboxed\"\nnative_access = \"allow\"\n\n[commands.aliases]\nquick = \"/fast on\"\ndeep = \"/effort xhigh\"\nloop_a = \"/loop_b\"\nloop_b = \"/loop_a\"\n\n[keybindings]\ninterrupt = [\"ctrl+g\", \"esc\"]\nfind = \"ctrl+s\"\n\n[shell]\ncommand = \"bash\"\n\n[git]\nidentity = \"Borg Automation <bot@example.com>\"\n\n[team]\nworker_concurrency = 8\npreset = \"xhigh_director_low_workers\"\nmax_tokens = 200000\nmax_wall_time_ms = 3600000\n\n[hooks.guard_rm]\nevent = \"tool_execute_before\"\nmatcher = \"exec|edit_file\"\ncommand = \"python3\"\nargs = [\"scripts/guard.py\"]\ntimeout_ms = 5000\n\n[hooks.disabled_hook]\nevent = \"turn_completed\"\nenabled = false\n";
+    c := BorgConfig::parse(full).expect("customization config parses");
+    check(t, c.prompt_append == "Be direct." && c.prompt_append_file == "~/.borg/personal.md" && c.instructions_files.len() == 2, "custom: prompt append_file and instructions_files parse");
+    check(t, c.allow_project_mcp && c.extensions.allow_project_mcp && c.extensions.project_access == "sandboxed" && c.extensions.native_access == "allow", "custom: extension trust policy parses");
+    check(t, borg_config::expand_command_alias(&c.aliases, "/quick") == "/fast on", "custom: alias expands bare command");
+    check(t, borg_config::expand_command_alias(&c.aliases, "/deep now") == "/effort xhigh now", "custom: alias preserves trailing arguments");
+    check(t, borg_config::expand_command_alias(&c.aliases, "/loop_a") == "/loop_a", "custom: cyclic aliases terminate cleanly");
+    merged_kb := borg_config::merged_keybindings(&c.keybindings);
+    mut found_int := false;
+    mut found_send := false;
+    for kb in &merged_kb {
+        if (kb.action == "interrupt") && (kb.chords.len() == 2) && (kb.chords[0] == "ctrl+g") { found_int = true; }
+        if (kb.action == "send") && (kb.chords.len() == 1) && (kb.chords[0] == "enter") { found_send = true; }
+    }
+    check(t, found_int && found_send, "custom: partial keybindings override named actions and preserve defaults");
+    check(t, c.shell.command == "bash" && c.git.identity == "Borg Automation <bot@example.com>", "custom: shell and git identity parse");
+    check(t, c.team.worker_concurrency == 8 && c.team.max_tokens == 200000, "custom: team limits parse");
+    check(t, c.hooks.len() == 2 && c.hooks[0].event == "tool_execute_before" && c.hooks[0].timeout_ms == 5000 && !c.hooks[1].enabled, "custom: hooks table parses");
+    check(t, borg_config::hook_matcher_matches("exec|edit_file", "edit_file") && !borg_config::hook_matcher_matches("exec|edit_file", "read_file") && borg_config::hook_matcher_matches("mcp__*", "mcp__docs__search"), "custom: hook matcher supports pipes and prefix globs");
+
+    // Security & validation rejections.
+    check(t, cfg_fails("[commands.aliases]\nbad = \"not-a-slash\"\n"), "custom: alias without leading slash rejected");
+    check(t, cfg_fails("[git]\nidentity = \"no-email\"\n"), "custom: malformed git identity rejected");
+    check(t, cfg_fails("[hooks.bad]\nevent = \"unknown_event\"\ncommand = \"true\"\n"), "custom: unknown hook event rejected");
+    check(t, cfg_fails("[hooks.empty]\nevent = \"turn_started\"\n"), "custom: enabled hook without command rejected");
+    check(t, cfg_fails("[extensions]\nproject_access = \"root\"\n"), "custom: invalid extension access level rejected");
+}
+
 fn main() -> u64 {
     mut t := Tally { pass: 0, fail: 0 };
     toml_checks(&mut t);
     config_checks(&mut t);
     settings_checks(&mut t);
+    customization_checks(&mut t);
     println(f"core_config_test: {t.pass} passed, {t.fail} failed");
     if t.fail > 0 {
         return 1;

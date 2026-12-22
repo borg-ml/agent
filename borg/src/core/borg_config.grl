@@ -705,13 +705,59 @@ pub struct ScoutConfig {
     pub fallback: string[]
 }
 
+pub struct ExtensionPolicyConfig {
+    pub allow_project_mcp: bool,
+    pub default_access: string,
+    pub project_access: string,
+    pub native_access: string
+}
+
+pub struct KeybindingEntry {
+    pub action: string,
+    pub chords: string[]
+}
+
+pub struct ShellConfig {
+    pub command: string
+}
+
+pub struct GitConfig {
+    pub identity: string
+}
+
+pub struct TeamConfig {
+    pub worker_concurrency: u64,
+    pub preset: string,
+    pub max_tokens: u64,
+    pub max_wall_time_ms: u64
+}
+
+pub struct HookConfig {
+    pub name: string,
+    pub event: string,
+    pub matcher: string,
+    pub command: string,
+    pub args: string[],
+    pub timeout_ms: u64,
+    pub enabled: bool
+}
+
 pub struct BorgConfig {
     pub capabilities: Capabilities,
     pub prompt_append: string,
+    pub prompt_append_file: string,
+    pub instructions_files: string[],
     pub updates: UpdateConfig,
     pub compaction: CompactionConfig,
     pub warming: WarmingMode,
     pub allow_project_mcp: bool,
+    pub extensions: ExtensionPolicyConfig,
+    pub aliases: KeyValue[],
+    pub keybindings: KeybindingEntry[],
+    pub shell: ShellConfig,
+    pub git: GitConfig,
+    pub team: TeamConfig,
+    pub hooks: HookConfig[],
     pub models: ModelsConfig,
     pub scout: ScoutConfig,
     pub prefs: Preferences,
@@ -851,15 +897,400 @@ fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError!RouteEntry[] 
     out
 }
 
+pub fn valid_alias_name(name: &str) -> bool {
+    b := name.bytes();
+    if (b.len() == 0) || (b.len() > 64) {
+        return false;
+    }
+    for c in b {
+        ok := ((c >= b'a') && (c <= b'z')) || ((c >= b'0') && (c <= b'9')) || (c == b'-') || (c == b'_');
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn valid_git_identity(identity: &str) -> bool {
+    s := identity.trim();
+    b := s.bytes();
+    if b.len() == 0 {
+        return true;
+    }
+    mut lt: u64? = None;
+    mut gt: u64? = None;
+    for i, c in b {
+        if (c == b'\n') || (c == b'\r') {
+            return false;
+        }
+        if c == b'<' {
+            if lt != None {
+                return false;
+            }
+            lt = Some(i);
+        } else if c == b'>' {
+            if gt != None {
+                return false;
+            }
+            gt = Some(i);
+        }
+    }
+    l := lt ?? return false;
+    g := gt ?? return false;
+    if (l == 0) || (g != b.len() - 1) || (g <= l + 1) {
+        return false;
+    }
+    name_part := b[0..l].trim();
+    email_part := b[l + 1..g].trim();
+    if (name_part.len() == 0) || (email_part.len() == 0) {
+        return false;
+    }
+    mut has_at := false;
+    for c in email_part {
+        if (c == b' ') || (c == b'\t') {
+            return false;
+        }
+        if c == b'@' {
+            has_at = true;
+        }
+    }
+    has_at
+}
+
+pub fn hook_event_known(event: &str) -> bool {
+    match event {
+        "turn_started" | "turn_completed" | "tool_execute_before" | "tool_execute_after"
+        | "command_execute_before" | "command_execute_after" | "before_compaction"
+        | "after_compaction" | "prompt_submit" | "session_started" => true,
+        _ => false
+    }
+}
+
+fn match_single_pattern(pat: &[u8], subject: &[u8]) -> bool {
+    p := pat.trim();
+    if (p.len() == 0) || (p == b"*") {
+        return true;
+    }
+    if p[p.len() - 1] == b'*' {
+        prefix := p[0..p.len() - 1];
+        return (subject.len() >= prefix.len()) && (subject[0..prefix.len()] == prefix);
+    }
+    subject == p
+}
+
+pub fn hook_matcher_matches(matcher: &str, subject: &str) -> bool {
+    m := matcher.trim();
+    if (m.len() == 0) || (m == "*") {
+        return true;
+    }
+    b := m.bytes();
+    mut start: u64 = 0;
+    for i in b.len() + 1 {
+        if (i == b.len()) || (b[i] == b'|') || (b[i] == b',') {
+            if match_single_pattern(b[start..i], subject.bytes()) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    false
+}
+
+// Expands `/alias [args...]` using configured command aliases (up to 4 hops to prevent cycles).
+pub fn expand_command_alias(aliases: &KeyValue[], line: &str) -> string {
+    mut cur := owned(line.bytes());
+    for _ in 4 {
+        mut matched: string? = None;
+        mut rest_text := "".to_string();
+        {
+            t := cur.bytes().trim();
+            if (t.len() < 2) || (t[0] != b'/') {
+                return owned(cur.bytes());
+            }
+            mut split := t.len();
+            for i in 1..t.len() {
+                if (t[i] == b' ') || (t[i] == b'\t') {
+                    split = i;
+                    break;
+                }
+            }
+            name := t[1..split];
+            if split < t.len() {
+                rest_text = owned(t[split..t.len()].trim());
+            }
+            for a in aliases {
+                if a.key.bytes() == name {
+                    matched = Some(owned(a.value.bytes()));
+                    break;
+                }
+            }
+        }
+        let Some(target) = matched else {
+            return cur;
+        };
+        if rest_text.len() > 0 {
+            cur = f"{target} {rest_text}";
+        } else {
+            cur = target;
+        }
+    }
+    cur
+}
+
+fn kb_entry(action: &str, chords: &[&str]) -> KeybindingEntry {
+    mut out: string[] = [];
+    for c in chords {
+        out.push(c.to_string());
+    }
+    KeybindingEntry { action: action.to_string(), chords: out }
+}
+
+pub fn default_keybindings() -> KeybindingEntry[] {
+    KeybindingEntry[
+        kb_entry("send", &["enter"]),
+        kb_entry("queue", &["tab"]),
+        kb_entry("newline", &["shift+enter", "alt+enter"]),
+        kb_entry("keybindings", &["?"]),
+        kb_entry("interrupt", &["esc"]),
+        kb_entry("clear_or_exit", &["ctrl+c"]),
+        kb_entry("exit", &["ctrl+d"]),
+        kb_entry("dictate", &["alt+v"]),
+        kb_entry("find", &["ctrl+f"]),
+        kb_entry("scroll_up", &["pageup"]),
+        kb_entry("scroll_down", &["pagedown"]),
+        kb_entry("select_previous", &["alt+up"]),
+        kb_entry("select_next", &["alt+down"]),
+        kb_entry("approve", &["y"]),
+        kb_entry("deny", &["n", "esc"]),
+        kb_entry("undo", &["ctrl+z"]),
+        kb_entry("redo", &["ctrl+y", "ctrl+shift+z"])
+    ]
+}
+
+pub fn merged_keybindings(overrides: &KeybindingEntry[]) -> KeybindingEntry[] {
+    mut out := default_keybindings();
+    for o in overrides {
+        mut found := false;
+        for i in out.len() {
+            if out[i].action == o.action {
+                mut copy: string[] = [];
+                for c in &o.chords {
+                    copy.push(c.bytes().text());
+                }
+                out[i].chords = copy;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            mut copy: string[] = [];
+            for c in &o.chords {
+                copy.push(c.bytes().text());
+            }
+            out.push(KeybindingEntry { action: o.action.bytes().text(), chords: copy });
+        }
+    }
+    out
+}
+
+fn access_level_from_toml(root: &Toml, key: &str, fallback: &str) -> borg_types::BorgError!string {
+    match text_value(root, "extensions", key)? {
+        Some(raw) => {
+            v := lowered(&trimmed(&raw));
+            if (v == "sandboxed") || (v == "trusted") || (v == "native") {
+                return v;
+            }
+            path := path_of("extensions", key);
+            return wrong_type(&path, "sandboxed, trusted or native");
+        },
+        None => { return fallback.to_string(); }
+    }
+}
+
+fn native_access_from_toml(root: &Toml, fallback: &str) -> borg_types::BorgError!string {
+    match text_value(root, "extensions", "native_access")? {
+        Some(raw) => {
+            v := lowered(&trimmed(&raw));
+            if (v == "deny") || (v == "prompt") || (v == "allow") {
+                return v;
+            }
+            return wrong_type("extensions.native_access", "deny, prompt or allow");
+        },
+        None => { return fallback.to_string(); }
+    }
+}
+
+fn aliases_from_toml(root: &Toml) -> borg_types::BorgError!KeyValue[] {
+    mut out: KeyValue[] = [];
+    cmds := root.get("commands") ?? return out;
+    tbl := cmds.get("aliases") ?? return out;
+    match tbl {
+        .Table(entries) => {
+            for e in entries {
+                if !valid_alias_name(&e.key) {
+                    return wrong_type(&f"commands.aliases.{e.key}", "a valid alias identifier (a-z, 0-9, -, _)");
+                }
+                match &e.value {
+                    .Str(s) => {
+                        t := trimmed(s);
+                        if !t.starts_with("/") {
+                            return wrong_type(&f"commands.aliases.{e.key}", "a slash command starting with `/`");
+                        }
+                        out.push(KeyValue { key: e.key.bytes().text(), value: t });
+                    },
+                    _ => { return wrong_type(&f"commands.aliases.{e.key}", "a slash command string"); }
+                }
+            }
+        },
+        _ => { return wrong_type("commands.aliases", "a table"); }
+    }
+    out
+}
+
+fn keybindings_from_toml(root: &Toml) -> borg_types::BorgError!KeybindingEntry[] {
+    mut out: KeybindingEntry[] = [];
+    tbl := root.get("keybindings") ?? return out;
+    match tbl {
+        .Table(entries) => {
+            for e in entries {
+                if !valid_alias_name(&e.key) {
+                    return wrong_type(&f"keybindings.{e.key}", "a valid keybinding action name");
+                }
+                mut chords: string[] = [];
+                match &e.value {
+                    .Str(s) => {
+                        t := lowered(&trimmed(s));
+                        if t.len() == 0 {
+                            return wrong_type(&f"keybindings.{e.key}", "a non-empty key chord");
+                        }
+                        chords.push(t);
+                    },
+                    .Arr(items) => {
+                        for it in items {
+                            match it {
+                                .Str(s) => {
+                                    t := lowered(&trimmed(s));
+                                    if t.len() == 0 {
+                                        return wrong_type(&f"keybindings.{e.key}", "non-empty key chords");
+                                    }
+                                    chords.push(t);
+                                },
+                                _ => { return wrong_type(&f"keybindings.{e.key}", "an array of key chord strings"); }
+                            }
+                        }
+                    },
+                    _ => { return wrong_type(&f"keybindings.{e.key}", "a key chord string or array of strings"); }
+                }
+                out.push(KeybindingEntry { action: e.key.bytes().text(), chords });
+            }
+        },
+        _ => { return wrong_type("keybindings", "a table"); }
+    }
+    out
+}
+
+fn hooks_from_toml(root: &Toml) -> borg_types::BorgError!HookConfig[] {
+    mut out: HookConfig[] = [];
+    tbl := root.get("hooks") ?? return out;
+    match tbl {
+        .Table(entries) => {
+            for e in entries {
+                base := f"hooks.{e.key}";
+                match &e.value {
+                    .Table(_) => {},
+                    _ => { return wrong_type(&base, "a table"); }
+                }
+                ev_raw := match e.value.get("event") {
+                    Some(node) => match node {
+                        .Str(s) => lowered(&trimmed(s)),
+                        _ => { return wrong_type(&f"{base}.event", "a string"); }
+                    },
+                    None => { return wrong_type(&f"{base}.event", "a lifecycle event name"); }
+                };
+                if !hook_event_known(&ev_raw) {
+                    return wrong_type(&f"{base}.event", "a known lifecycle event");
+                }
+                mut enabled := true;
+                if let Some(en) = e.value.get("enabled") {
+                    match en {
+                        .Bool(b) => { enabled = b; },
+                        _ => { return wrong_type(&f"{base}.enabled", "a boolean"); }
+                    }
+                }
+                cmd_raw := match e.value.get("command") {
+                    Some(node) => match node {
+                        .Str(s) => trimmed(s),
+                        _ => { return wrong_type(&f"{base}.command", "a string"); }
+                    },
+                    None => "".to_string()
+                };
+                if enabled && (cmd_raw.len() == 0) {
+                    return wrong_type(&f"{base}.command", "a non-empty command");
+                }
+                mut matcher := "*".to_string();
+                if let Some(mnode) = e.value.get("matcher") {
+                    match mnode {
+                        .Str(s) => {
+                            ms := trimmed(s);
+                            if ms.len() > 0 {
+                                matcher = ms;
+                            }
+                        },
+                        _ => { return wrong_type(&f"{base}.matcher", "a string"); }
+                    }
+                }
+                mut args: string[] = [];
+                if let Some(anode) = e.value.get("args") {
+                    if !strings_of(anode, &mut args) {
+                        return wrong_type(&f"{base}.args", "an array of strings");
+                    }
+                }
+                mut timeout_ms: u64 = 10000;
+                if let Some(tnode) = e.value.get("timeout_ms") {
+                    match tnode {
+                        .Int(n) => {
+                            if (n <= 0) || (n > 60000) {
+                                return wrong_type(&f"{base}.timeout_ms", "an integer between 1 and 60000");
+                            }
+                            timeout_ms = n.u64();
+                        },
+                        _ => { return wrong_type(&f"{base}.timeout_ms", "an integer between 1 and 60000"); }
+                    }
+                }
+                out.push(HookConfig {
+                    name: e.key.bytes().text(),
+                    event: ev_raw,
+                    matcher,
+                    command: cmd_raw,
+                    args,
+                    timeout_ms,
+                    enabled
+                });
+            }
+        },
+        _ => { return wrong_type("hooks", "a table"); }
+    }
+    out
+}
+
 impl BorgConfig {
     pub fn defaults() -> BorgConfig {
         BorgConfig {
             capabilities: Capabilities::defaults(),
             prompt_append: "".to_string(),
+            prompt_append_file: "".to_string(),
+            instructions_files: string[],
             updates: UpdateConfig { auto_install: true, check_interval_hours: 24 },
             compaction: CompactionConfig { background: true, background_threshold_percent: 80, after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
             warming: .Idle,
             allow_project_mcp: false,
+            extensions: ExtensionPolicyConfig { allow_project_mcp: false, default_access: "trusted".to_string(), project_access: "trusted".to_string(), native_access: "deny".to_string() },
+            aliases: KeyValue[],
+            keybindings: KeybindingEntry[],
+            shell: ShellConfig { command: "".to_string() },
+            git: GitConfig { identity: "".to_string() },
+            team: TeamConfig { worker_concurrency: 16, preset: "".to_string(), max_tokens: 0, max_wall_time_ms: 0 },
+            hooks: HookConfig[],
             models: ModelsConfig { fallback: [], chains: [], usage_limit_auto_resume: true },
             scout: ScoutConfig { model: "".to_string(), fallback: string[] },
             prefs: Preferences::defaults(),
@@ -885,7 +1316,7 @@ impl BorgConfig {
             .Table(_) => {},
             _ => { return wrong_type("$", "a table"); }
         }
-        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "models", "scout", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
+        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "commands", "keybindings", "shell", "git", "team", "hooks", "models", "scout", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
             section_check(root, name)?;
         }
         d := BorgConfig::defaults();
@@ -938,10 +1369,35 @@ impl BorgConfig {
             }
         }
         scout_model := text_value(root, "scout", "model")? ?? "".to_string();
+        allow_pmcp := flag(root, "extensions", "allow_project_mcp", d.allow_project_mcp)?;
+        ext_policy := ExtensionPolicyConfig {
+            allow_project_mcp: allow_pmcp,
+            default_access: access_level_from_toml(root, "default_access", &d.extensions.default_access)?,
+            project_access: access_level_from_toml(root, "project_access", &d.extensions.project_access)?,
+            native_access: native_access_from_toml(root, &d.extensions.native_access)?
+        };
+        shell_cmd := text_value(root, "shell", "command")? ?? "".to_string();
+        git_id := text_value(root, "git", "identity")? ?? "".to_string();
+        git_id_trim := trimmed(&git_id);
+        if !valid_git_identity(&git_id_trim) {
+            return wrong_type("git.identity", "a `Name <email>` identity");
+        }
+        worker_conc := count(root, "team", "worker_concurrency", d.team.worker_concurrency)?;
+        if worker_conc == 0 {
+            return wrong_type("team.worker_concurrency", "a positive integer");
+        }
+        team_preset := text_value(root, "team", "preset")? ?? "".to_string();
+        prompt_append_file := text_value(root, "prompt", "append_file")? ?? "".to_string();
+        instructions_files := string_list(root, "prompt", "instructions_files")?;
+        aliases := aliases_from_toml(root)?;
+        keybindings := keybindings_from_toml(root)?;
+        hooks := hooks_from_toml(root)?;
 
         BorgConfig {
             capabilities,
             prompt_append: text_value(root, "prompt", "append")? ?? "".to_string(),
+            prompt_append_file: trimmed(&prompt_append_file),
+            instructions_files,
             updates: UpdateConfig {
                 auto_install: flag(root, "updates", "auto_install", d.updates.auto_install)?,
                 check_interval_hours: count(root, "updates", "check_interval_hours", d.updates.check_interval_hours)?
@@ -961,7 +1417,19 @@ impl BorgConfig {
                 }
             },
             warming: warming_mode,
-            allow_project_mcp: flag(root, "extensions", "allow_project_mcp", d.allow_project_mcp)?,
+            allow_project_mcp: allow_pmcp,
+            extensions: ext_policy,
+            aliases,
+            keybindings,
+            shell: ShellConfig { command: trimmed(&shell_cmd) },
+            git: GitConfig { identity: git_id_trim },
+            team: TeamConfig {
+                worker_concurrency: worker_conc,
+                preset: trimmed(&team_preset),
+                max_tokens: count(root, "team", "max_tokens", d.team.max_tokens)?,
+                max_wall_time_ms: count(root, "team", "max_wall_time_ms", d.team.max_wall_time_ms)?
+            },
+            hooks,
             models: ModelsConfig { fallback: fallback, chains: chains, usage_limit_auto_resume: flag(root, "models", "usage_limit_auto_resume", d.models.usage_limit_auto_resume)? },
             scout: ScoutConfig { model: trimmed(&scout_model), fallback: scout_fallback },
             prefs: Preferences::from_toml(root)?,
