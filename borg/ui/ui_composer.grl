@@ -9,41 +9,29 @@ use ui_glass;
 use ui_sessions;
 use ui_transcript;
 use borg_types;
-use host;
 use net_tunnel;
 
 struct Painted { offset: u64, key: string, image: ui_type::Run, tint: u32 }
 
-fn compact_cwd(raw: &str) -> string {
-    if raw.len() == 0 { return "".to_string(); }
-    home := host::env("HOME");
-    b := raw.bytes();
-    if home.len() > 1 && b.len() >= home.len() && b[0..home.len()] == home[..] {
-        if b.len() == home.len() { return "~".to_string(); }
-        if b[home.len()] == 47 {
-            rest := b[home.len()..].to_str() ?? "";
-            return f"~{rest}";
-        }
-    }
-    raw.to_string()
-}
-
-fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect) {
+fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, pane_open: bool) -> ui_geometry::Rect {
     sy := dock_r.y - 10;
     mut cx := dock_r.x + 12;
     mut end_x := dock_r.x + dock_r.w - 12;
+    mut team_hit := rect(0, 0, 0, 0);
 
-    // Right side: compact workspace cwd (like TUI ~/grail)
-    cwd := compact_cwd(&app.cwd);
-    if cwd.len() > 0 {
-        cw := w.label_width(&cwd, 12.0, 450.0) ?? 72;
-        if end_x - cw > cx + 180 {
-            w.label(end_x - cw, sy, cw + 2, &cwd, 0x8a7f84, 12.0, 450.0);
-            end_x -= cw + 16;
+    // Right side: context remaining % (workspace path now lives cleanly in the top header!)
+    if app.context_max > 0 {
+        rem := ((app.context_max.saturating_sub(app.context_used)) * 100) / app.context_max;
+        clbl := f"{rem}% context left";
+        ccol: u32 = if rem <= 10 { 0xff7b88 } else if rem <= 20 { 0xf0ad32 } else { 0x8e8388 };
+        clw := w.label_width(&clbl, 12.0, 480.0) ?? 92;
+        if end_x - clw > cx + 140 {
+            w.label(end_x - clw, sy, clw + 2, &clbl, ccol, 12.0, 480.0);
+            end_x -= clw + 16;
         }
     }
 
-    // 1. Running / Approval / Offline / Idle state (with live elapsed timer when running!)
+    // 1. Running / Approval / Offline / Idle state (single source of truth — no header duplication!)
     has_app := app.first_approval(&app.active).is_some();
     cell_run := app.transcript.running_cell() != 0;
     is_run := app.running || cell_run;
@@ -78,22 +66,31 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
 
     sep_w := w.label_width(" · ", 12.0, 450.0) ?? 14;
 
-    // 2. Subagents summary (when any exist)
-    if app.team.len() > 0 && cx + sep_w + 68 < end_x {
+    // 2. Clickable subagents toggle (F6 or click to open/close Agents pane)
+    if (pane_open || app.team.len() > 0) && cx + sep_w + 68 < end_x {
         w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
         cx += sep_w + 4;
         mut act_n: u64 = 0;
         for ag in &app.team {
             if ag.state == "running" || ag.state == "working" || ag.state == "queued" { act_n += 1; }
         }
-        ag_col: u32 = if act_n > 0 { 0xa78bfa } else { 0x9b8fe0 };
-        ag_lbl := if act_n > 0 { f"{act_n} active" }
+        ag_col: u32 = if pane_open || act_n > 0 { 0xa78bfa } else { 0x9b8fe0 };
+        ag_lbl := if pane_open { "hide agents".to_string() }
+            else if act_n > 0 { f"{act_n} active" }
             else if app.team.len() == 1 { "1 agent".to_string() }
             else { f"{app.team.len()} agents" };
-        w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.90, ag_col, 0.90, 0, 0.0);
+        ag_x := cx;
+        aw := (w.label_width(&ag_lbl, 12.0, 520.0) ?? 52).min((end_x - cx - 10).max(0));
+        team_hit = rect(ag_x - 4, sy - 14, aw + 18, 20);
+        (px, py) := w.pointer_pos();
+        hover_ag := px > 0.0 && py > 0.0 && ui_geometry::contains(team_hit, px.i64(), py.i64());
+        if hover_ag || pane_open {
+            w.pill(team_hit, 0xa78bfa, if hover_ag { 0.16 } else { 0.10 }, 0x8b6bff, if hover_ag { 0.10 } else { 0.06 }, 0xc4b5fd, if hover_ag { 0.36 } else { 0.22 });
+        }
+        w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.94, ag_col, 0.94, 0, 0.0);
         cx += 10;
-        aw := (w.label_width(&ag_lbl, 12.0, 500.0) ?? 52).min((end_x - cx).max(0));
-        w.label(cx, sy, aw + 2, &ag_lbl, 0xb8aec8, 12.0, 500.0);
+        w.label(cx, sy, aw + 2, &ag_lbl, if hover_ag || pane_open { 0xe5ddff } else { 0xbdb3d0 }, 12.0, 520.0);
+        w.describe(.Button, &ag_lbl, "", false, team_hit.x, team_hit.y, team_hit.w, team_hit.h);
         cx += aw;
     }
 
@@ -122,19 +119,8 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         cx += sep_w + 4;
         acw := (w.label_width(acc, 12.0, 450.0) ?? 56).min((end_x - cx).max(0));
         w.label(cx, sy, acw + 2, acc, 0x9c9095, 12.0, 450.0);
-        cx += acw;
     }
-
-    // 5. Context left %
-    if app.context_max > 0 && cx + sep_w + 84 < end_x {
-        rem := ((app.context_max.saturating_sub(app.context_used)) * 100) / app.context_max;
-        clbl := f"{rem}% context left";
-        ccol: u32 = if rem <= 10 { 0xff7b88 } else if rem <= 20 { 0xf0ad32 } else { 0x9c9095 };
-        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
-        cx += sep_w + 4;
-        clw := (w.label_width(&clbl, 12.0, 480.0) ?? 90).min((end_x - cx).max(0));
-        w.label(cx, sy, clw + 2, &clbl, ccol, 12.0, 480.0);
-    }
+    team_hit
 }
 
 fn draw_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, cell_running: bool, running: bool) {
@@ -195,7 +181,8 @@ pub struct Composer {
     top: i64 = 0,
     left: i64 = 0,
     width: i64 = 0,
-    count: u64 = 0
+    count: u64 = 0,
+    pub team_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
 }
 
 pub fn new(id: borg_types::Uuid) -> Composer {
@@ -381,7 +368,7 @@ impl Composer {
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64,
-        btn_top: u32, btn_bot: u32, caret_col: u32, btn_brd: u32) -> i64 {
+        pane_open: bool, btn_top: u32, btn_bot: u32, caret_col: u32, btn_brd: u32) -> i64 {
         bottom := self.prepare(w, span);
         width := self.width;
         x := self.left;
@@ -418,7 +405,7 @@ impl Composer {
 
         // Switch to Layer 1: crisp typography, TUI-inspired telemetry status strip, & controls above Liquid Glass
         w.set_layer(1);
-        draw_status_strip(w, app, dock_r);
+        self.team_rect = draw_status_strip(w, app, dock_r, pane_open);
         if code {
             title := if self.runtime == "python" { "python   ·   Tab changes runtime" }
                 else if self.runtime == "javascript" { "javascript   ·   Tab changes runtime" }

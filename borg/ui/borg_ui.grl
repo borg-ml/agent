@@ -11,7 +11,6 @@ use ui_geometry;
 use ui_rows;
 use ui_reading;
 use ui_sessions;
-use ui_transcript;
 use ui_team;
 use ui_terminal;
 use ui_drafts;
@@ -131,18 +130,6 @@ fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64) -> ui_glass::Mod
     }
     if app.running || app.pending { return .Thinking; }
     .Ready
-}
-
-fn mode_name(m: ui_glass::Mode) -> &static str {
-    match m {
-        .Ready => "",
-        .Listening => "Listening",
-        .Thinking => "Thinking",
-        .Tool => "Running tool",
-        .Streaming => "Streaming",
-        .Approval => "Approval",
-        .Error => "Attention"
-    }
 }
 
 // Mode-tinted translucent glass button palette (top_rgb, bot_rgb, caret_rgb, brd_rgb)
@@ -470,7 +457,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 chat := if editing { width } else { pane.left(width) };
                 (btn_t, btn_b, caret_c, btn_brd) := mode_button_style(cur_mode);
-                m_lbl := mode_name(cur_mode);
 
                 // ---- Layer 0: Base scene (transcript + team pane + animated bottom mode aurora) ----
                 w.set_layer(0);
@@ -492,66 +478,50 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 hover_hdr := px > 0.0 && py > 0.0 && py <= 76.0;
                 w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if hover_hdr { 0.30 } else { 0.0 });
 
+                team_rect = rect(0, 0, 0, 0);
                 if chat > 0 {
                     if editing {
-                        cell.paint(w, app, true, width, btn_t, btn_b, caret_c, btn_brd);
+                        cell.paint(w, app, true, width, false, btn_t, btn_b, caret_c, btn_brd);
                     } else {
-                        drafts[draft].paint(w, app, reader.target == 0, chat, btn_t, btn_b, caret_c, btn_brd);
+                        drafts[draft].paint(w, app, reader.target == 0, chat, pane.open, btn_t, btn_b, caret_c, btn_brd);
+                        team_rect = drafts[draft].team_rect;
                     }
                 }
 
-                // ---- Layer 1: Concentric floating header controls + inline mode badge above glass ----
+                // ---- Layer 1: Concentric floating header (Sessions · Title · Workspace Path) ----
                 w.set_layer(1);
                 w.label(34, 38, 86, "‹  Sessions", 0xcac0c4, 14.0, 520.0);
                 w.describe(.Button, "Sessions", "", false, 24, 16, 94, 28);
 
-                is_active_run := app.running || cur_mode == .Tool || cur_mode == .Streaming || cur_mode == .Thinking;
-                is_idle := !closing && app.online && app.live && !is_active_run && m_lbl.len() == 0;
-                mut status_text := if closing { "Closing".to_string() }
-                    else if !app.online { "Offline".to_string() }
-                    else if !app.live { "Syncing…".to_string() }
-                    else if cur_mode == .Approval { "Approval".to_string() }
-                    else if cur_mode == .Error { "Error".to_string() }
-                    else if is_active_run {
-                        now := net_tunnel::wall_ms();
-                        el := if app.running_since_ms > 0 && now > app.running_since_ms {
-                            ui_transcript::format_duration(now - app.running_since_ms)
-                        } else { "".to_string() };
-                        if el.len() > 0 { f"Running · {el}" } else { "Running".to_string() }
-                    } else { "Idle".to_string() };
-                status_col: u32 = if !app.online || cur_mode == .Error { 0xff7b88 }
-                    else if !app.live || cur_mode == .Approval { GOLD }
-                    else if is_active_run { 0xf29a4b }
-                    else { 0x8e8388 };
-                sw := w.label_width(&status_text, 12.5, if is_idle { 500.0 } else { 560.0 }) ?? 36;
-                badge_w := sw + 32;
-                // 9px inset inside hdr_r (R=23) -> R_pill = 14px exact concentricity!
-                badge_x := (width - 16) - 9 - badge_w;
-                if is_idle {
-                    w.pill(rect(badge_x, 19, badge_w, 28), 0xffffff, 0.045, 0xffffff, 0.025, 0xffffff, 0.11);
-                    w.pill(rect(badge_x + 10, 30, 6, 6), status_col, 0.85, status_col, 0.85, 0, 0.0);
-                    w.label(badge_x + 22, 37, sw + 4, &status_text, 0xbcb0b5, 12.5, 500.0);
-                } else {
-                    w.pill(rect(badge_x, 19, badge_w, 28), status_col, 0.16, status_col, 0.09, status_col, 0.40);
-                    w.pill(rect(badge_x + 10, 30, 6, 6), status_col, 1.0, status_col, 1.0, 0, 0.0);
-                    w.label(badge_x + 22, 37, sw + 4, &status_text, 0xf6ede8, 12.5, 560.0);
-                }
-                w.describe(.Status, &status_text, "", false, badge_x, 19, badge_w, 28);
+                mut right_cursor := (width - 16) - 9;
 
-                mut right_cursor := badge_x - 8;
-                team_rect = rect(0, 0, 0, 0);
-                show := !editing && (pane.open || app.team.len() > 0) && (width >= 560 || app.first_approval(&app.active).is_none());
-                if show {
-                    title := if pane.open { "Hide F6".text() } else { f"Agents {app.team.len()}" };
-                    tw := (w.label_width(&title, 12.5, 520.0) ?? 56) + 32;
-                    ax := right_cursor - tw;
-                    team_rect = rect(ax, 19, tw, 28);
-                    w.pill(team_rect, 0xffffff, 0.07, 0xffffff, 0.05, 0xffffff, 0.13);
-                    w.pill(rect(ax + 10, 30, 6, 6), ROSE, 0.95, ROSE, 0.95, 0, 0.0);
-                    w.label(ax + 21, 37, tw - 26, &title, TEXT, 12.5, 520.0);
-                    w.describe(.Button, &title, "", false, ax, 19, tw, 28);
-                    right_cursor = ax - 10;
+                // Exceptional connection state pill only when disconnected / syncing / closing
+                if closing || !app.online || !app.live {
+                    conn_txt := if closing { "Closing" } else if !app.online { "Offline" } else { "Syncing…" };
+                    conn_col: u32 = if !app.online { 0xff7b88 } else { GOLD };
+                    cw := w.label_width(conn_txt, 12.5, 560.0) ?? 52;
+                    bw := cw + 30;
+                    bx := right_cursor - bw;
+                    w.pill(rect(bx, 19, bw, 28), conn_col, 0.16, conn_col, 0.09, conn_col, 0.40);
+                    w.pill(rect(bx + 10, 30, 6, 6), conn_col, 1.0, conn_col, 1.0, 0, 0.0);
+                    w.label(bx + 21, 37, cw + 4, conn_txt, 0xf6ede8, 12.5, 560.0);
+                    w.describe(.Status, conn_txt, "", false, bx, 19, bw, 28);
+                    right_cursor = bx - 8;
                 }
+
+                // Workspace path pill at top-right (replaces duplicate Agents/Idle badges!)
+                cwd_short := short_cwd(&app.cwd);
+                if cwd_short.len() > 0 && right_cursor > 260 {
+                    max_pw := ((width / 3).min(240)).max(96);
+                    path_lbl := truncate_ellipsis(w, &cwd_short, max_pw - 24, 12.5, 480.0);
+                    pw := (w.label_width(&path_lbl, 12.5, 480.0) ?? 64) + 24;
+                    px0 := right_cursor - pw;
+                    w.pill(rect(px0, 19, pw, 28), 0xffffff, 0.045, 0xffffff, 0.025, 0xffffff, 0.10);
+                    w.label(px0 + 12, 37, pw - 20, &path_lbl, 0xbab0b4, 12.5, 480.0);
+                    w.describe(.Status, &cwd_short, "", false, px0, 19, pw, 28);
+                    right_cursor = px0 - 10;
+                }
+                show := false;
 
                 // Keep conversation title visible during pending approval via an amber F8 Review pill
                 approval := !editing && app.first_approval(&app.active).is_some();
