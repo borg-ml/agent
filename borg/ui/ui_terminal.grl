@@ -39,7 +39,7 @@ fn on_track(screen: &ui_vt::Screen, x: i64, y: i64, width: i64) -> bool {
 
 impl Terminal {
     pub fn pointer(&self, x: i64, y: i64, width: i64) -> ui_window::Pointer {
-        if let Some(s) = &self.shell {
+        if Some(s) := &self.shell {
             if on_track(&s.screen, x, y, width) { return .Hand; }
             if y >= 56 && x >= 16 && x < 16+s.screen.cols.i64()*9 && y < 56+s.screen.rows.i64()*20 { return .Text; }
         }
@@ -50,15 +50,15 @@ impl Terminal {
         if !self.enabled { return false; }
         if self.visible {
             self.visible = false;
-            if let Some(s) = &mut self.shell { s.grab = -1.0; s.screen.clear_selection(); }
+            if Some(s) := &mut self.shell { s.grab = -1.0; s.screen.clear_selection(); }
             self.returned = u64::MAX;
-            if let Some(s) = &self.shell { if s.pty.done { self.close(); } }
+            if Some(s) := &self.shell { if s.pty.done { self.close(); } }
             return true;
         }
         if self.shell.is_none() {
             (rows, cols) := grid(w);
             mut screen := ui_vt::open(rows, cols) ?? return false;
-            let Some(pty) = ui_pty::start(rows, cols) else { screen.close(); return false; };
+            Some(pty) := ui_pty::start(rows, cols) else { screen.close(); return false; };
             self.shell = Some(Shell { pty, screen, .. });
         }
         self.presented = 0;
@@ -76,7 +76,7 @@ impl Terminal {
     }
 
     pub fn close(&mut self) {
-        if let Some(s) = &mut self.shell {
+        if Some(s) := &mut self.shell {
             s.pty.close();
             s.screen.close();
         }
@@ -86,7 +86,7 @@ impl Terminal {
     pub fn busy(&self) -> bool { self.visible && ui_window::ticks() < self.active_until }
 
     pub fn pump(&mut self) -> bool {
-        if let Some(s) = &mut self.shell {
+        if Some(s) := &mut self.shell {
             if s.pty.done { return false; }
             bytes := s.pty.poll();
             if bytes.len() > 0 {
@@ -102,7 +102,7 @@ impl Terminal {
     }
 
     pub fn select(&mut self, w: &ui_window::Window, e: &mut ui_window::Event) -> bool {
-        if let Some(s) = &mut self.shell {
+        if Some(s) := &mut self.shell {
             if e.kind == 0x20f || (e.kind == 0x400 && (e.code & 1) == 0) {
                 s.grab = -1.0;
                 s.screen.dragging = false;
@@ -137,7 +137,7 @@ impl Terminal {
             if !w.coordinates(e) { return false; }
             if start { s.grab = -1.0; }
             if s.grab >= 0.0 || (start && on_track(&s.screen, e.x.i64(), e.y.i64(), w.width)) {
-                if let Some(t) = thumb(&s.screen) {
+                if Some(t) := thumb(&s.screen) {
                     p := e.y.f64() - 56.0;
                     if start { s.grab = ui_scroll::grab(t, p); s.wheel = 0.0; }
                     row := ui_scroll::drag(t, s.grab, p).round().i64();
@@ -156,7 +156,7 @@ impl Terminal {
 
     pub fn event(&mut self, w: &ui_window::Window, e: ui_window::Event) {
         if self.presented == 0 || !w.focused_event(&e, self.presented) { return; }
-        if let Some(s) = &mut self.shell {
+        if Some(s) := &mut self.shell {
             if s.pty.done || s.blocked || s.screen.offset() > 0 { return; }
             self.active_until = ui_window::ticks() + 200000000;
             if e.kind == 0x303 {
@@ -166,7 +166,7 @@ impl Terminal {
             } else if e.kind == 0x300 {
                 mods := e.y.to_bits();
                 if e.code >= 4 && e.code <= 29 && (mods & 0xc0) != 0 && (mods & 0xf03) == 0 {
-                    s.blocked = !s.pty.send(&u8[(e.code - 3).u8()]);
+                    s.blocked = !s.pty.send(&[]u8[(e.code - 3).u8()]);
                 } else {
                     s.screen.key(e.code, mods);
                     data := s.screen.drain();
@@ -177,7 +177,7 @@ impl Terminal {
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window) {
-        if let Some(s) = &mut self.shell {
+        if Some(s) := &mut self.shell {
             (rows, cols) := grid(w);
             if s.screen.rows != rows || s.screen.cols != cols {
                 s.grab = -1.0;
@@ -199,7 +199,7 @@ impl Terminal {
             w.label(w.width-112, 32, 100, "F7   Return", 0x95878b, 14.0, 450.0);
             w.divider(48, 0x3f2f36);
             s.screen.paint(w, !s.pty.done);
-            if let Some(t) = thumb(&s.screen) {
+            if Some(t) := thumb(&s.screen) {
                 w.fill(ui_geometry::Rect { x: w.width-9, y: 56+t.start.round().i64(), w: 4, h: t.length.round().i64() },
                     if s.grab >= 0.0 { 0xf27d24 } else { 0x57444c });
             }

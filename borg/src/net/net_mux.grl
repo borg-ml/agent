@@ -2,6 +2,7 @@
 // credit, superseded-delta coalescing, and the 16-byte AEAD frame header that
 // `native/borg_crypto` authenticates.
 module net_mux;
+use mem;
 use borg_proto;
 
 pub const L0_CONTROL: u64 = 0;
@@ -39,7 +40,7 @@ pub struct Frame {
     pub kind: u8,
     pub stream_id: u16,
     pub flags: u8,
-    pub payload: u8[]
+    pub payload: []u8
 }
 
 // ---- Wire header ----------------------------------------------------------------------------
@@ -123,8 +124,8 @@ fn check_frame(lane: u64, kind: u64, flags: u64, len: u64) -> MuxError!() {
 
 // Splits a blob into pieces that, with `overhead` bytes of per-chunk message framing, each fit
 // one L3 frame. An empty blob yields no pieces.
-pub fn bulk_chunks(blob: &[u8], overhead: u64) -> (&[u8])[] {
-    mut out := (&a [u8])[];
+pub fn bulk_chunks(blob: &[u8], overhead: u64) -> []&[u8] {
+    mut out := []&a [u8]();
     if overhead >= borg_proto::BULK_MAX_PAYLOAD {
         return out;
     }
@@ -149,7 +150,7 @@ fn is_snapshot_kind(kind: u64) -> bool {
 // ---- Scheduler ------------------------------------------------------------------------------
 
 struct LaneQueue {
-    frames: Frame[],
+    frames: []Frame,
     head: u64,
     bytes: u64
 }
@@ -162,16 +163,16 @@ impl LaneQueue {
         self.frames[self.head].payload.len()
     }
     fn pop(&mut self) -> Frame {
-        f := self.frames[self.head].replace(Frame { lane: 0, kind: 0, stream_id: 0, flags: 0, payload: u8[] });
+        f := mem::replace(&mut self.frames[self.head], Frame { lane: 0, kind: 0, stream_id: 0, flags: 0, payload: []u8() });
         self.head += 1;
         self.bytes -= f.payload.len();
         if self.head == self.frames.len() {
             self.frames.clear();
             self.head = 0;
         } else if self.head >= 64 && self.head * 2 >= self.frames.len() {
-            mut rest := Frame[];
+            mut rest := []Frame();
             for i in self.head..self.frames.len() {
-                rest.push(self.frames[i].replace(Frame { lane: 0, kind: 0, stream_id: 0, flags: 0, payload: u8[] }));
+                rest.push(mem::replace(&mut self.frames[i], Frame { lane: 0, kind: 0, stream_id: 0, flags: 0, payload: []u8() }));
             }
             self.frames = rest;
             self.head = 0;
@@ -189,8 +190,8 @@ $copy pub struct LaneCredit {
 }
 
 pub struct Scheduler {
-    queues: LaneQueue[],
-    credit: LaneCredit[],
+    queues: []LaneQueue,
+    credit: []LaneCredit,
     l1_streak: u64,
     pub window: u64,
     pub lane_cap: u64
@@ -198,10 +199,10 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(window: u64, lane_cap: u64) -> Scheduler {
-        mut queues := LaneQueue[];
-        mut credit := LaneCredit[];
+        mut queues := []LaneQueue();
+        mut credit := []LaneCredit();
         for i in LANES {
-            queues.push(LaneQueue { frames: Frame[], head: 0, bytes: 0 });
+            queues.push(LaneQueue { frames: []Frame(), head: 0, bytes: 0 });
             credit.push(LaneCredit { tx_window: window, rx_window: window, consumed: 0 });
         }
         Scheduler { queues, credit, l1_streak: 0, window, lane_cap }
@@ -227,13 +228,13 @@ impl Scheduler {
 
     // Queues one frame. SessionSummary frames replace a queued summary of the same stream once
     // the lane is congested (over half its cap).
-    pub fn enqueue(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: u8[]) -> MuxError!() {
+    pub fn enqueue(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: []u8) -> MuxError!() {
         self.admit(lane, kind, stream_id, flags, payload, is_snapshot_kind(kind))
     }
 
     // Like `enqueue`, for a frame the caller knows supersedes earlier queued frames of the same
     // kind and stream (e.g. a RenderBlockDelta with DeltaOp REPLACE). L0 is never coalesced.
-    pub fn enqueue_superseding(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: u8[]) -> MuxError!() {
+    pub fn enqueue_superseding(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: []u8) -> MuxError!() {
         self.admit(lane, kind, stream_id, flags, payload, lane != L0_CONTROL)
     }
 
@@ -250,12 +251,12 @@ impl Scheduler {
             if i + 1 == pieces.len() {
                 flags = FLAG_FIN;
             }
-            self.admit(L3_BULK, kind, stream_id, flags, piece.copy(), false)?;
+            self.admit(L3_BULK, kind, stream_id, flags, piece.to_vec(), false)?;
         }
         pieces.len()
     }
 
-    fn admit(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: u8[], coalesce: bool) -> MuxError!() {
+    fn admit(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: []u8, coalesce: bool) -> MuxError!() {
         if lane >= LANES {
             return MuxError::LaneViolation;
         }

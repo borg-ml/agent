@@ -3,13 +3,13 @@ use strings;
 use fs;
 use net_http;
 
-fn own(s: &[u8]) -> u8[] {
-    mut out := u8[];
+fn own(s: &[u8]) -> []u8 {
+    mut out := []u8();
     out.append(s);
     return out;
 }
 
-fn fixture(rel: &[u8]) -> u8[] {
+fn fixture(rel: &[u8]) -> []u8 {
     mut here := own(b"tests/fixtures/");
     here.append(rel);
     if fs::exists(here[..]) {
@@ -22,11 +22,10 @@ fn fixture(rel: &[u8]) -> u8[] {
 
 fn http_err(r: net_http::HttpError!(), want: net_http::HttpError) -> bool {
     match r {
-        e: net_http::HttpError => {
+        Err(e) => {
             return e == want;
         },
-        ok: () => {
-            _ := ok;
+        Ok(()) => {
             return false;
         }
     }
@@ -34,11 +33,10 @@ fn http_err(r: net_http::HttpError!(), want: net_http::HttpError) -> bool {
 
 fn ws_err(r: net_http::WsError!(), want: net_http::WsError) -> bool {
     match r {
-        e: net_http::WsError => {
+        Err(e) => {
             return e == want;
         },
-        ok: () => {
-            _ := ok;
+        Ok(()) => {
             return false;
         }
     }
@@ -46,11 +44,11 @@ fn ws_err(r: net_http::WsError!(), want: net_http::WsError) -> bool {
 
 fn http_failed<T>(r: net_http::HttpError!T) -> bool {
     match r {
-        e: net_http::HttpError => {
+        Err(e) => {
             _ := e;
             return true;
         },
-        v: T => {
+        Ok(v) => {
             _ := v;
             return false;
         }
@@ -59,11 +57,11 @@ fn http_failed<T>(r: net_http::HttpError!T) -> bool {
 
 fn ws_failed<T>(r: net_http::WsError!T) -> bool {
     match r {
-        e: net_http::WsError => {
+        Err(e) => {
             _ := e;
             return true;
         },
-        v: T => {
+        Ok(v) => {
             _ := v;
             return false;
         }
@@ -84,7 +82,7 @@ fn parse_response(wire: &[u8], bytewise: bool) -> net_http::HttpParser {
 }
 
 // Chunked response carrying `body` in uneven chunks, with extensions and a trailer.
-fn chunked_response(body: &[u8]) -> u8[] {
+fn chunked_response(body: &[u8]) -> []u8 {
     mut wire := own(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTRANSFER-encoding: chunked\r\n\r\n");
     mut at: u64 = 0;
     mut step: u64 = 1;
@@ -97,7 +95,7 @@ fn chunked_response(body: &[u8]) -> u8[] {
             // Extension, and an uppercase hex size line.
             n := end - at;
             hex := b"0123456789ABCDEF";
-            mut size := u8[];
+            mut size := []u8();
             mut v := n;
             while v > 0 {
                 size.insert(0, hex[v % 16]);
@@ -117,26 +115,26 @@ fn chunked_response(body: &[u8]) -> u8[] {
     return wire;
 }
 
-fn sse_events(stream: &[u8], bytewise: bool) -> net_http::SseEvent[] {
+fn sse_events(stream: &[u8], bytewise: bool) -> []net_http::SseEvent {
     mut p := net_http::SseParser::new();
-    mut out := net_http::SseEvent[];
+    mut out := []net_http::SseEvent();
     if bytewise {
         for i in stream.len() {
             p.feed(stream[i..i + 1]).expect("feed succeeds");
-            while let Some(e) = p.next() {
+            while Some(e) := p.next() {
                 out.push(e);
             }
         }
     } else {
         p.feed(stream).expect("feed succeeds");
-        while let Some(e) = p.next() {
+        while Some(e) := p.next() {
             out.push(e);
         }
     }
     return out;
 }
 
-fn same_events(a: &net_http::SseEvent[], b: &net_http::SseEvent[]) -> bool {
+fn same_events(a: &[net_http::SseEvent], b: &[net_http::SseEvent]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -151,9 +149,9 @@ fn same_events(a: &net_http::SseEvent[], b: &net_http::SseEvent[]) -> bool {
 // Real provider streams: chunk-decoding and SSE parsing agree for whole and 1-byte feeds,
 // including SSE fed incrementally from the chunk decoder.
 fn fixtures_split_invariant() {
-    names := u8[][own(b"anthropic/stream_thinking.sse"), own(b"openai/responses_stream_tools.sse")];
-    counts := u64[33, 22];
-    firsts := u8[][own(b"message_start"), own(b"response.created")];
+    names := [][]u8[own(b"anthropic/stream_thinking.sse"), own(b"openai/responses_stream_tools.sse")];
+    counts := []u64[33, 22];
+    firsts := [][]u8[own(b"message_start"), own(b"response.created")];
     for f, name in &names {
         sse := fixture(name[..]);
         wire := chunked_response(sse[..]);
@@ -177,11 +175,11 @@ fn fixtures_split_invariant() {
 
         mut http := net_http::HttpParser::response();
         mut events := net_http::SseParser::new();
-        mut streamed := net_http::SseEvent[];
+        mut streamed := []net_http::SseEvent();
         for i in wire.len() {
             http.feed(wire[i..i + 1]).expect("feed succeeds");
             events.feed(http.take_body()[..]).expect("feed succeeds");
-            while let Some(e) = events.next() {
+            while Some(e) := events.next() {
                 streamed.push(e);
             }
         }
@@ -224,7 +222,7 @@ fn sse_spec_cases() {
 }
 
 fn requests_round_trip() {
-    hs := net_http::Header[net_http::Header::new(b"Authorization", b"Bearer t"), net_http::Header::new(b"X-Req", b"1")];
+    hs := []net_http::Header[net_http::Header::new(b"Authorization", b"Bearer t"), net_http::Header::new(b"X-Req", b"1")];
     wire := net_http::write_request(b"POST", b"/v1/hook?x=1", b"127.0.0.1:8080", &hs, b"{\"a\":1}").expect("write_request succeeds");
     assert(wire[..] == b"POST /v1/hook?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: Bearer t\r\nX-Req: 1\r\nContent-Length: 7\r\n\r\n{\"a\":1}");
     for mode in 2 {
@@ -241,10 +239,10 @@ fn requests_round_trip() {
         assert((p.head.header(b"HOST") ?? b"") == b"127.0.0.1:8080");
         assert(p.take_body()[..] == b"{\"a\":1}");
     }
-    get := net_http::write_request(b"GET", b"/", b"h", &net_http::Header[], b"").expect("write_request succeeds");
+    get := net_http::write_request(b"GET", b"/", b"h", &[]net_http::Header(), b"").expect("write_request succeeds");
     assert(get[..] == b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
 
-    mut stream := net_http::write_request_chunked(b"PUT", b"/up", b"h", &net_http::Header[]).expect("write_request_chunked succeeds");
+    mut stream := net_http::write_request_chunked(b"PUT", b"/up", b"h", &[]net_http::Header()).expect("write_request_chunked succeeds");
     stream.append(net_http::write_chunk(b"hello ")[..]);
     stream.append(net_http::write_chunk(b"")[..]);
     stream.append(net_http::write_chunk(b"world")[..]);
@@ -253,17 +251,17 @@ fn requests_round_trip() {
     cp.feed(stream[..]).expect("feed succeeds");
     assert(cp.is_done() && cp.take_body()[..] == b"hello world");
 
-    resp := net_http::write_response(404, b"Not Found", &net_http::Header[], b"nope").expect("write_response succeeds");
+    resp := net_http::write_response(404, b"Not Found", &[]net_http::Header(), b"nope").expect("write_response succeeds");
     mut rp := net_http::HttpParser::response();
     rp.feed(resp[..]).expect("feed succeeds");
     assert(rp.is_done() && rp.head.status == 404 && rp.take_body()[..] == b"nope");
 
     // Header injection and caller-supplied framing headers are refused.
-    evil := net_http::Header[net_http::Header::new(b"X", b"a\r\nInjected: 1")];
+    evil := []net_http::Header[net_http::Header::new(b"X", b"a\r\nInjected: 1")];
     assert(http_failed(net_http::write_request(b"GET", b"/", b"h", &evil, b"")));
-    framing := net_http::Header[net_http::Header::new(b"content-length", b"0")];
+    framing := []net_http::Header[net_http::Header::new(b"content-length", b"0")];
     assert(http_failed(net_http::write_request(b"GET", b"/", b"h", &framing, b"")));
-    assert(http_failed(net_http::write_request(b"GET", b"/ x", b"h", &net_http::Header[], b"")));
+    assert(http_failed(net_http::write_request(b"GET", b"/ x", b"h", &[]net_http::Header(), b"")));
 }
 
 fn response_framing_edges() {
@@ -287,7 +285,7 @@ fn response_framing_edges() {
 }
 
 fn malformed_http_rejected() {
-    cases := u8[][
+    cases := [][]u8[
         own(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"),
         own(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX\r\n"),
         own(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n"),
@@ -335,7 +333,7 @@ fn malformed_http_rejected() {
 fn hashes_and_accept_vector() {
     assert(net_http::base64_encode(net_http::sha1(b"abc")[..])[..] == b"qZk+NkcGgWq6PiVxeFDCbJzQ2J0=");
     assert(net_http::base64_encode(net_http::sha1(b"")[..])[..] == b"2jmj7l5rSw0yVb/vlWAYkK/YBwk=");
-    long := u8[0x61; 1000];
+    long := []u8[0x61; 1000];
     assert(net_http::base64_encode(net_http::sha1(long[..])[..])[..] == b"KR6abGaZSUm1e6XmUDYemPw2sbo=");
     assert(net_http::ws_accept(b"dGhlIHNhbXBsZSBub25jZQ==")[..] == b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     assert((net_http::base64_encode(b"a")[..] == b"YQ==") && (net_http::base64_encode(b"ab")[..] == b"YWI="));
@@ -356,7 +354,7 @@ fn websocket_handshake() {
     up := net_http::WsUpgrade {
         host: own(b"daemon.local:7777"),
         path: own(b"/v2/ws"),
-        key: key.copy(),
+        key: key.clone(),
         dpop_token: own(b"tok123"),
         dpop_proof: own(b"eyJproof"),
         pair_ticket: own(b"ticket-9"),
@@ -371,7 +369,7 @@ fn websocket_handshake() {
     resp := net_http::accept_ws_upgrade(&sp.head).expect("accept_ws_upgrade succeeds");
 
     // The first server frame may arrive in the same read as the 101 response.
-    mut wire := resp.copy();
+    mut wire := resp.clone();
     wire.append(net_http::ws_frame(true, .Text, b"hi").expect("ws_frame succeeds")[..]);
     mut cp := net_http::HttpParser::response();
     for i in wire.len() {
@@ -404,18 +402,18 @@ fn websocket_frames() {
     // RFC 6455 5.7: masked "Hello".
     mask: [4]u8 = [0x37, 0xfa, 0x21, 0x3d];
     hello := net_http::ws_masked_frame(true, .Text, b"Hello", mask).expect("ws_masked_frame succeeds");
-    assert(hello == u8[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]);
-    assert(net_http::ws_frame(true, .Text, b"Hello").expect("ws_frame succeeds") == u8[0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]);
+    assert(hello == []u8[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]);
+    assert(net_http::ws_frame(true, .Text, b"Hello").expect("ws_frame succeeds") == []u8[0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]);
 
     // Fragmented binary message (16-bit and 64-bit lengths) with Ping/Pong in the middle.
-    part1 := u8[1; 300];
-    part2 := u8[2; 70000];
+    part1 := []u8[1; 300];
+    part2 := []u8[2; 70000];
     mut wire := net_http::ws_masked_frame(false, .Binary, part1[..], mask).expect("ws_masked_frame succeeds");
     wire.append(net_http::ws_masked_frame(true, .Ping, b"p", mask).expect("ws_masked_frame succeeds")[..]);
     wire.append(net_http::ws_masked_frame(false, .Continuation, part2[..], mask).expect("ws_masked_frame succeeds")[..]);
     wire.append(net_http::ws_masked_frame(true, .Pong, b"", mask).expect("ws_masked_frame succeeds")[..]);
     wire.append(net_http::ws_masked_frame(true, .Continuation, b"end", mask).expect("ws_masked_frame succeeds")[..]);
-    wire.append(net_http::ws_masked_frame(true, .Close, u8[0x03, 0xe8, 0x62, 0x79, 0x65][..], mask).expect("ws_masked_frame succeeds")[..]);
+    wire.append(net_http::ws_masked_frame(true, .Close, []u8[0x03, 0xe8, 0x62, 0x79, 0x65][..], mask).expect("ws_masked_frame succeeds")[..]);
     assert((wire[1] == 0xfe) && (wire[316] == 0xff));
     for mode in 2 {
         mut dec := net_http::WsDecoder::server();
@@ -437,23 +435,23 @@ fn websocket_frames() {
     }
 
     assert(ws_failed(net_http::ws_frame(false, .Ping, b"")));
-    assert(ws_failed(net_http::ws_frame(true, .Ping, u8[0; 126][..])));
+    assert(ws_failed(net_http::ws_frame(true, .Ping, []u8[0; 126][..])));
 }
 
 fn malformed_frames_rejected() {
     mask: [4]u8 = [1, 2, 3, 4];
-    mut cases := u8[][];
-    cases.push(u8[0xc1, 0x80, 1, 2, 3, 4]);
-    cases.push(u8[0x83, 0x80, 1, 2, 3, 4]);
-    cases.push(u8[0x09, 0x80, 1, 2, 3, 4]);
-    cases.push(u8[0x89, 0xfe, 0x00, 0x7e]);
-    cases.push(u8[0x82, 0xfe, 0x00, 0x05, 1, 2, 3, 4, 0, 0, 0, 0, 0]);
-    cases.push(u8[0x82, 0xff, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 1, 2, 3, 4]);
-    cases.push(u8[0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0]);
+    mut cases := [][]u8();
+    cases.push([]u8[0xc1, 0x80, 1, 2, 3, 4]);
+    cases.push([]u8[0x83, 0x80, 1, 2, 3, 4]);
+    cases.push([]u8[0x09, 0x80, 1, 2, 3, 4]);
+    cases.push([]u8[0x89, 0xfe, 0x00, 0x7e]);
+    cases.push([]u8[0x82, 0xfe, 0x00, 0x05, 1, 2, 3, 4, 0, 0, 0, 0, 0]);
+    cases.push([]u8[0x82, 0xff, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 1, 2, 3, 4]);
+    cases.push([]u8[0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0]);
     cases.push(net_http::ws_masked_frame(true, .Continuation, b"x", mask).expect("ws_masked_frame succeeds"));
     cases.push(net_http::ws_frame(true, .Text, b"unmasked").expect("ws_frame succeeds"));
-    cases.push(net_http::ws_masked_frame(true, .Text, u8[0xff, 0xfe][..], mask).expect("ws_masked_frame succeeds"));
-    cases.push(net_http::ws_masked_frame(true, .Close, u8[0x03][..], mask).expect("ws_masked_frame succeeds"));
+    cases.push(net_http::ws_masked_frame(true, .Text, []u8[0xff, 0xfe][..], mask).expect("ws_masked_frame succeeds"));
+    cases.push(net_http::ws_masked_frame(true, .Close, []u8[0x03][..], mask).expect("ws_masked_frame succeeds"));
     mut nested := net_http::ws_masked_frame(false, .Text, b"a", mask).expect("ws_masked_frame succeeds");
     nested.append(net_http::ws_masked_frame(true, .Binary, b"b", mask).expect("ws_masked_frame succeeds")[..]);
     cases.push(nested);
@@ -467,7 +465,7 @@ fn malformed_frames_rejected() {
     // Oversized frames are refused from the header alone, before the payload is buffered.
     mut small := net_http::WsDecoder::server();
     small.max_frame = 1024;
-    assert(ws_err(small.feed(u8[0x82, 0xfe, 0x04, 0x01][..]), .FrameTooLarge));
+    assert(ws_err(small.feed([]u8[0x82, 0xfe, 0x04, 0x01][..]), .FrameTooLarge));
     mut client := net_http::WsDecoder::client();
     assert(ws_err(client.feed(net_http::ws_masked_frame(true, .Text, b"x", mask).expect("ws_masked_frame succeeds")[..]), .BadMask));
     mut capped := net_http::WsDecoder::server();

@@ -110,7 +110,7 @@ $c pub struct Event {
 }
 
 $copy pub struct Preedit { pub start: u64 = 0, pub end: u64 = 0 }
-pub struct Input { pub bytes: u8[], pub clause: Preedit }
+pub struct Input { pub bytes: []u8, pub clause: Preedit }
 
 pub fn ticks() -> u64 { unsafe { gui_wl_ticks_ns() } }
 
@@ -163,7 +163,7 @@ pub fn input(e: Event) -> Input {
     unsafe {
         wl := gui_wl_active();
         if wl == 0 { return Input { bytes: [], clause: Preedit { .. } }; }
-        bytes := gui_wl_last_text(wl).to_bytes() ?? u8[];
+        bytes := gui_wl_last_text(wl).to_bytes() ?? []u8();
         mut clause := Preedit { start: bytes.len(), end: bytes.len() };
         if marked {
             s := if e.preedit_start >= 0 { e.preedit_start.u64().min(bytes.len()) } else { bytes.len() };
@@ -174,16 +174,16 @@ pub fn input(e: Event) -> Input {
     }
 }
 
-pub fn copied() -> u8[] {
+pub fn copied() -> []u8 {
     unsafe {
         wl := gui_wl_active();
         if wl == 0 { return []; }
-        mut buf := u8[];
+        mut buf := []u8();
         for _ in 65536 { buf.push(0); }
         cap := buf.len();
         n := gui_wl_clipboard_get(wl, buf.cptr_mut(), cap);
         if n == 0 { return []; }
-        buf[0..n.min(buf.len())].copy()
+        buf[0..n.min(buf.len())].to_vec()
     }
 }
 
@@ -212,7 +212,7 @@ struct Tile {
     text: string, phase: u64 = 0, w: i64, h: i64, left: i64, top: i64
 }
 struct Atlas {
-    texture: u32 = 0, unavailable: bool = false, tiles: Tile[] = [], next: [64]u64 = [0; 64]
+    texture: u32 = 0, unavailable: bool = false, tiles: []Tile = [], next: [64]u64 = [0; 64]
 }
 
 struct Label {
@@ -246,8 +246,8 @@ pub struct Window {
     pub width: i64 = 1120,
     pub height: i64 = 740,
     pub scale: f64 = 1.0,
-    font: u8[], mono: u8[], fallback: u8[], rtl: u8[], emoji: u8[],
-    labels: Label[], next: u64 = 0
+    font: []u8, mono: []u8, fallback: []u8, rtl: []u8, emoji: []u8,
+    labels: []Label, next: u64 = 0
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -260,7 +260,7 @@ fn env_falsy(name: &str) -> bool {
     v == b"0" || v == b"false" || v == b"FALSE" || v == b"no"
 }
 
-fn face() -> u8[] {
+fn face() -> []u8 {
     path := host::env("BORG_UI_FONT");
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in ["/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"] {
@@ -270,7 +270,7 @@ fn face() -> u8[] {
     ui_fonts::installed(false)
 }
 
-fn alternate() -> u8[] {
+fn alternate() -> []u8 {
     path := host::env("BORG_UI_FALLBACK");
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in ["/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"] {
@@ -297,19 +297,19 @@ pub struct Mixed {
     pub key: string
 }
 
-pub fn mixed(w: &Window, text: &[u8], style: ui_type::Style, width: f64) -> Mixed[]? {
+pub fn mixed(w: &Window, text: &[u8], style: ui_type::Style, width: f64) -> ([]Mixed)? {
     if text.len() > 1024 { return None; }
-    mut breaks := u64[];
+    mut breaks := []u64();
     for _ in 4 {
         p := ui_bidi::resolve(text, &breaks) ?? return None;
-        mut ready := Mixed[];
-        mut next := u64[];
+        mut ready := []Mixed();
+        mut next := []u64();
         mut start: u64 = 0;
         for i in p.lines.len() {
             end := if i < breaks.len() { breaks[i] } else { text.len() };
             l := w.visual(text, style, &p.lines[i]) ?? return None;
             if l.advance > width && l.clusters.len() > 1 {
-                mut spans := u64[0; text.len()];
+                mut spans := []u64[0; text.len()];
                 for j in l.clusters.len() { spans[l.clusters[j].start] = j + 1; }
                 mut used := 0.0;
                 mut word := start;
@@ -330,7 +330,7 @@ pub fn mixed(w: &Window, text: &[u8], style: ui_type::Style, width: f64) -> Mixe
                     if text[at - 1] == 32 { word = at; }
                 }
             } else {
-                key := f"{start}:{end}:{text.text()}";
+                key := f"{start}:{end}:{text.to_text_lossy()}";
                 ready.push(Mixed { start, end, key, line: l });
             }
             if end < text.len() { next.push(end); }
@@ -350,7 +350,7 @@ pub fn pictographs(text: &[u8]) -> bool {
     false
 }
 
-fn emoji_face() -> u8[] {
+fn emoji_face() -> []u8 {
     path := host::env("BORG_UI_EMOJI");
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in ["/usr/share/fonts/noto/NotoColorEmoji.ttf", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"] {
@@ -360,7 +360,7 @@ fn emoji_face() -> u8[] {
     []
 }
 
-fn rtl_face() -> u8[] {
+fn rtl_face() -> []u8 {
     path := host::env("BORG_UI_RTL");
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in ["/usr/share/fonts/noto/NotoSansArabic-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
@@ -371,7 +371,7 @@ fn rtl_face() -> u8[] {
     []
 }
 
-fn monospace(font: &[u8]) -> u8[] {
+fn monospace(font: &[u8]) -> []u8 {
     path := host::env("BORG_UI_MONO");
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in ["/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"] {
@@ -379,7 +379,7 @@ fn monospace(font: &[u8]) -> u8[] {
         if data.len() > 0 { return data; }
     }
     found := ui_fonts::installed(true);
-    if found.len() > 0 { found } else { font.copy() }
+    if found.len() > 0 { found } else { font.to_vec() }
 }
 
 impl Window {
@@ -410,7 +410,7 @@ impl Window {
             sc := gui_wl_scale(wl).f64().max(0.5);
             mut w := Window {
                 wl, vk, prefs,
-                access: ui_access::open(&host::env("BORG_UI_ACCESSKIT").text()),
+                access: ui_access::open(&host::env("BORG_UI_ACCESSKIT").to_text_lossy()),
                 contrast: false,
                 transparent_window: transparent,
                 reduced_transparency: reduced_t,
@@ -422,12 +422,12 @@ impl Window {
         }
     }
 
-    pub fn layout(&self, code: bool, text: &[u8], style: ui_type::Style, width: f64) -> ui_type::Line[] {
+    pub fn layout(&self, code: bool, text: &[u8], style: ui_type::Style, width: f64) -> []ui_type::Line {
         primary := if code { &self.mono } else { &self.font };
         ui_type::layout_with_fallback(primary, &self.fallback, text, style, width)
     }
 
-    pub fn color_layout(&self, text: &[u8], style: ui_type::Style, width: f64) -> ui_type::Line[] {
+    pub fn color_layout(&self, text: &[u8], style: ui_type::Style, width: f64) -> []ui_type::Line {
         if self.emoji.len() == 0 { return []; }
         ui_type::layout_with_fallback(&self.font, &self.fallback, text, style, width, &self.emoji)
     }
@@ -635,9 +635,9 @@ impl Window {
         }
     }
 
-    pub fn chosen(&mut self) -> u8[]? {
+    pub fn chosen(&mut self) -> ([]u8)? {
         if !self.picker_open { return None; }
-        mut buf := u8[];
+        mut buf := []u8();
         for _ in 4096 { buf.push(0); }
         cap := buf.len();
         rc := unsafe { gui_wl_poll_file_dialog(self.wl, buf.cptr_mut(), cap) };
@@ -646,7 +646,7 @@ impl Window {
         self.picked_at = ticks();
         if rc == 1 { return Some([]); }
         n := (rc - 1).u64().min(buf.len());
-        Some(buf[0..n].copy())
+        Some(buf[0..n].to_vec())
     }
 
     pub fn dialog_event(&self, e: &Event) -> bool {
@@ -672,7 +672,7 @@ impl Window {
         None
     }
 
-    fn lift(pixels: &mut u8[]) {
+    fn lift(pixels: &mut []u8) {
         mut i: u64 = 3;
         while i < pixels.len() {
             a := pixels[i].u32();
@@ -684,9 +684,9 @@ impl Window {
     fn upload(&mut self, text: &str, style: ui_type::Style, code: bool, visual: bool, run: &ui_type::Run) -> u64? {
         if run.rgba.len() > 1048576 || run.w <= 0 || run.h <= 0 { return None; }
         is_color := visual && text.starts_with("color:");
-        mut adjusted := u8[];
+        mut adjusted := []u8();
         if self.contrast && !is_color {
-            adjusted = run.rgba.copy();
+            adjusted = run.rgba.clone();
             Window::lift(&mut adjusted);
         }
         unsafe {
@@ -694,7 +694,7 @@ impl Window {
             tex := gui_vk_create_texture(self.vk, run.w.u32(), run.h.u32(), pixels.cptr());
             if tex == 0 { return None; }
             label := Label {
-                code, visual, color: is_color, text: text.text(),
+                code, visual, color: is_color, text: text.to_string(),
                 px: style.px, weight: style.weight, optical_pt: style.optical_pt,
                 texture: tex, w: run.w, h: run.h, left: run.left, top: run.top, advance: run.advance
             };
@@ -727,7 +727,7 @@ impl Window {
         if self.cells.unavailable { return None; }
         if self.cells.texture == 0 {
             self.cells.unavailable = true;
-            mut blank := u8[];
+            mut blank := []u8();
             for _ in (1280 * 640 * 4) { blank.push(0); }
             unsafe {
                 t := gui_vk_create_texture(self.vk, 1280, 640, blank.cptr());
@@ -756,7 +756,7 @@ impl Window {
                 return None;
             }
         }
-        self.cells.tiles[i] = Tile { text: text.text(), phase, w: run.w, h: run.h, left: run.left, top: run.top };
+        self.cells.tiles[i] = Tile { text: text.to_string(), phase, w: run.w, h: run.h, left: run.left, top: run.top };
         self.cells.next[bucket] = (self.cells.next[bucket] + 1) % 8;
         Some(i)
     }
@@ -764,7 +764,7 @@ impl Window {
     pub fn cell(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32) {
         if text.len() == 0 || text == " " { return; }
         quarters := (x.f64() * self.scale * 4.0).round().u64();
-        if let Some(i) = self.tile(text, quarters % 4) {
+        if Some(i) := self.tile(text, quarters % 4) {
             l := &self.cells.tiles[i];
             self.blit_mask(self.cells.texture, 1280.0, 640.0,
                 (i % 32).f32() * 40.0, (i / 32).f32() * 40.0, l.w, l.h, l.left, l.top,
@@ -784,7 +784,7 @@ impl Window {
     }
 
     pub fn label_width(&mut self, text: &str, size: f64, weight: f64) -> i64? {
-        if let Some(i) = self.label_slot(text, size, weight, false) {
+        if Some(i) := self.label_slot(text, size, weight, false) {
             l := &self.labels[i];
             return Some((l.advance / self.scale).ceil().i64());
         }
@@ -794,7 +794,7 @@ impl Window {
     }
 
     pub fn code_width(&mut self, text: &str) -> i64? {
-        if let Some(i) = self.label_slot(text, 14.0, 400.0, true) {
+        if Some(i) := self.label_slot(text, 14.0, 400.0, true) {
             l := &self.labels[i];
             return Some((l.advance / self.scale).ceil().i64());
         }
@@ -807,7 +807,7 @@ impl Window {
         s := self.scale;
         optical_pt := if size >= 20.0 && !code { size * 0.75 } else { 0.0 };
         style := ui_type::Style { px: s * size, weight, tabular: false, optical_pt };
-        if let Some(i) = self.lookup(text, style, code, false) { return Some(i); }
+        if Some(i) := self.lookup(text, style, code, false) { return Some(i); }
         face := if code { &self.mono } else { &self.font };
         run := ui_type::raster_with_fallback(face, &self.fallback, text.bytes(), style)?;
         self.upload(text, style, code, false, &run)
@@ -935,7 +935,7 @@ impl Window {
         self.clip_on = false;
     }
 
-    pub fn drop_path(&self, e: Event) -> u8[] {
+    pub fn drop_path(&self, e: Event) -> []u8 {
         if e.kind != 0x1000 { return []; }
         unsafe {
             if gui_wl_focused(self.wl) == 0 { return []; }
@@ -956,7 +956,7 @@ impl Window {
     }
 
     pub fn requested(&self) -> bool {
-        if let Some(b) = &self.access { return b.requested(); }
+        if Some(b) := &self.access { return b.requested(); }
         false
     }
 
@@ -969,19 +969,19 @@ impl Window {
         unsafe {
             gui_vk_begin_frame(self.vk, 0.066, 0.055, 0.061, ca);
         }
-        if let Some(b) = &mut self.access {
+        if Some(b) := &mut self.access {
             self.accessible = b.begin(title, unsafe { gui_wl_focused(self.wl) != 0 });
         }
     }
 
-    pub fn describe_editor(&mut self, name: &str, display: &[u8], lines: &ui_type::Line[], anchor: u64,
+    pub fn describe_editor(&mut self, name: &str, display: &[u8], lines: &[ui_type::Line], anchor: u64,
         caret: u64, focused: bool, x: i64, y: i64, width: i64, height: i64) {
         if !self.accessible { return; }
-        if let Some(b) = &mut self.access {
-            mut runs := ui_access::TextRun[];
+        if Some(b) := &mut self.access {
+            mut runs := []ui_access::TextRun();
             for i in lines.len() {
                 l := &lines[i];
-                mut lengths := u8[];
+                mut lengths := []u8();
                 for c in &l.clusters { lengths.push((c.end - c.start).min(255).u8()); }
                 if i + 1 < lines.len() && lines[i+1].start > l.end { lengths.push((lines[i+1].start - l.end).u8()); }
                 runs.push(ui_access::TextRun { lengths });
@@ -994,7 +994,7 @@ impl Window {
 
     pub fn describe(&mut self, role: ui_access::Role, name: &str, value: &str, focused: bool, x: i64, y: i64, width: i64, height: i64) {
         if !self.accessible { return; }
-        if let Some(b) = &mut self.access {
+        if Some(b) := &mut self.access {
             s := self.scale;
             b.item(role, name, value, focused, x.f64()*s, y.f64()*s, width.f64()*s, height.f64()*s);
         }
@@ -1006,7 +1006,7 @@ impl Window {
             self.resize();
         }
         if self.accessible {
-            if let Some(b) = &mut self.access { b.finish(); }
+            if Some(b) := &mut self.access { b.finish(); }
             self.accessible = false;
         }
         rc == 0

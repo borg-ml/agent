@@ -118,8 +118,8 @@ fn check(t: &mut Tally, cond: bool, what: &str) {
 // 1: accepted; 0: rejected with the right machine/state/event tags; 2: rejected but mislabelled.
 fn verdict<T>(r: TransitionError!T, machine: Machine, state: u8, event: u8) -> u8 {
     match r {
-        next: T => { return 1; },
-        err: TransitionError => {
+        Ok(next) => { return 1; },
+        Err(err) => {
             if err.machine == machine && err.state == state && err.event == event {
                 return 0;
             }
@@ -143,8 +143,8 @@ fn pair_check(t: &mut Tally, name: &str, i: u64, j: u64, want: bool, v: u8) {
 
 fn violation<T>(r: TransitionError!T) -> u8 {
     match r {
-        next: T => { return 255; },
-        err: TransitionError => { return err.violation.u8(); }
+        Ok(next) => { return 255; },
+        Err(err) => { return err.violation.u8(); }
     }
 }
 
@@ -226,7 +226,7 @@ fn sub(expires_ms: i64) -> AuthGrant {
 
 // Every (state, event) pair of the Turn machine against its legality table.
 fn matrix_turn(t: &mut Tally) {
-    states: TurnPhase[] = [
+    states: []TurnPhase = [
         TurnPhase::Idle,
         TurnPhase::Preparing(TurnId(5)),
         TurnPhase::Streaming(TurnId(5)),
@@ -237,7 +237,7 @@ fn matrix_turn(t: &mut Tally) {
         TurnPhase::Cancelled(TurnId(5)),
         TurnPhase::Failed(TurnFailure { turn: TurnId(5), kind: .Transient })
     ];
-    events: TurnEvent[] = [
+    events: []TurnEvent = [
         TurnEvent::Start(TurnId(9)),
         TurnEvent::RequestSent,
         TurnEvent::ToolCalls(2),
@@ -251,7 +251,7 @@ fn matrix_turn(t: &mut Tally) {
         TurnEvent::Cancel,
         TurnEvent::Fail(.Transient)
     ];
-    legal: u64[] = [1, 3650, 3908, 3608, 3616, 3712, 1, 1, 1];
+    legal: []u64 = [1, 3650, 3908, 3608, 3616, 3712, 1, 1, 1];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -263,20 +263,20 @@ fn matrix_turn(t: &mut Tally) {
 
 // Every (state, event) pair of the Effect machine against its legality table.
 fn matrix_effect(t: &mut Tally) {
-    states: EffectState[] = [
+    states: []EffectState = [
         EffectState::IntentLogged(key(false)),
         EffectState::Executing(EffectRun { key: key(false), proc: None }),
         EffectState::Settled(Settlement { key: key(false), ok: true }),
         EffectState::Interrupted(Interruption { key: key(true), hint: .RetryIdempotent })
     ];
-    events: EffectEvent[] = [
+    events: []EffectEvent = [
         EffectEvent::Begin(Some(ProcId(7))),
         EffectEvent::Settle(true),
         EffectEvent::Crash,
         EffectEvent::Retry,
         EffectEvent::Reconcile(true)
     ];
-    legal: u64[] = [5, 6, 4, 28];
+    legal: []u64 = [5, 6, 4, 28];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -288,20 +288,20 @@ fn matrix_effect(t: &mut Tally) {
 
 // Every (state, event) pair of the Undo machine against its legality table.
 fn matrix_undo(t: &mut Tally) {
-    states: UndoPointState[] = [
+    states: []UndoPointState = [
         UndoPointState::Active,
         UndoPointState::Undone,
         UndoPointState::Conflicted(ConflictDiff { direction: .Undo, expected: digest(1), actual: digest(2) }),
         UndoPointState::Conflicted(ConflictDiff { direction: .Redo, expected: digest(1), actual: digest(2) }),
         UndoPointState::Superseded
     ];
-    events: UndoEvent[] = [
+    events: []UndoEvent = [
         UndoEvent::Undo(CasCheck { expected: digest(1), actual: digest(1) }),
         UndoEvent::Redo(CasCheck { expected: digest(1), actual: digest(1) }),
         UndoEvent::Dismiss,
         UndoEvent::NewBranch
     ];
-    legal: u64[] = [1, 10, 5, 14, 0];
+    legal: []u64 = [1, 10, 5, 14, 0];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -313,7 +313,7 @@ fn matrix_undo(t: &mut Tally) {
 
 // Every (state, event) pair of the Stream machine against its legality table.
 fn matrix_stream(t: &mut Tally) {
-    states: StreamFsm[] = [
+    states: []StreamFsm = [
         StreamFsm::start(),
         StreamFsm::Streaming(BlockState { budget: StreamBudget { auth_refreshes: 0, retries: 0 }, blocks: 0 }),
         StreamFsm::RefreshingAuth(StreamBudget { auth_refreshes: 1, retries: 0 }),
@@ -321,7 +321,7 @@ fn matrix_stream(t: &mut Tally) {
         StreamFsm::Done,
         StreamFsm::Fatal(.Transient)
     ];
-    events: StreamEvent[] = [
+    events: []StreamEvent = [
         StreamEvent::Connected,
         StreamEvent::Block,
         StreamEvent::Unauthorized,
@@ -332,7 +332,7 @@ fn matrix_stream(t: &mut Tally) {
         StreamEvent::Finished,
         StreamEvent::FatalError(.Protocol)
     ];
-    legal: u64[] = [293, 418, 280, 320, 0, 0];
+    legal: []u64 = [293, 418, 280, 320, 0, 0];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -344,7 +344,7 @@ fn matrix_stream(t: &mut Tally) {
 
 // Every (state, event) pair of the Worker machine against its legality table.
 fn matrix_worker(t: &mut Tally) {
-    states: WorkerFsm[] = [
+    states: []WorkerFsm = [
         WorkerFsm::Cold,
         WorkerFsm::Starting(ProcId(1)),
         WorkerFsm::Idle(IdleWorker { pid: ProcId(1), since_ms: 1000 }),
@@ -352,7 +352,7 @@ fn matrix_worker(t: &mut Tally) {
         WorkerFsm::Cancelling(IdleWorker { pid: ProcId(1), since_ms: 1000 }),
         WorkerFsm::Dead(ExitStatus { cause: .Exited, code: 0 })
     ];
-    events: WorkerEvent[] = [
+    events: []WorkerEvent = [
         WorkerEvent::Spawn(ProcId(2)),
         WorkerEvent::Ready(2000),
         WorkerEvent::Run(WorkerRun { turn: TurnId(2), now_ms: 2000 }),
@@ -361,7 +361,7 @@ fn matrix_worker(t: &mut Tally) {
         WorkerEvent::Exit(ExitStatus { cause: .Crashed, code: -11 }),
         WorkerEvent::Tick(tick(1500, 1))
     ];
-    legal: u64[] = [65, 98, 100, 120, 104, 1];
+    legal: []u64 = [65, 98, 100, 120, 104, 1];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -373,7 +373,7 @@ fn matrix_worker(t: &mut Tally) {
 
 // Every (state, event) pair of the Subagent machine against its legality table.
 fn matrix_subagent(t: &mut Tally) {
-    states: SubagentPhase[] = [
+    states: []SubagentPhase = [
         SubagentPhase::Starting,
         SubagentPhase::Running(TurnId(1)),
         SubagentPhase::ParkedOnWatchers([watch(1), watch(2)]),
@@ -382,7 +382,7 @@ fn matrix_subagent(t: &mut Tally) {
         SubagentPhase::Stopping,
         SubagentPhase::Exited(.Completed)
     ];
-    events: SubagentEvent[] = [
+    events: []SubagentEvent = [
         SubagentEvent::Run(TurnId(2)),
         SubagentEvent::Ready,
         SubagentEvent::Park([watch(1)]),
@@ -393,7 +393,7 @@ fn matrix_subagent(t: &mut Tally) {
         SubagentEvent::Stop,
         SubagentEvent::Exit(.Stopped)
     ];
-    legal: u64[] = [387, 468, 393, 416, 385, 256, 0];
+    legal: []u64 = [387, 468, 393, 416, 385, 256, 0];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -405,20 +405,20 @@ fn matrix_subagent(t: &mut Tally) {
 
 // Every (state, event) pair of the Tunnel machine against its legality table.
 fn matrix_tunnel(t: &mut Tally) {
-    states: TunnelState[] = [
+    states: []TunnelState = [
         TunnelState::Handshaking(HandshakeHandle { id: 1 }),
         TunnelState::Established(AeadEpoch(1)),
         TunnelState::Rekeying(AeadEpoch(1)),
         TunnelState::Closed
     ];
-    events: TunnelEvent[] = [
+    events: []TunnelEvent = [
         TunnelEvent::HandshakeDone(AeadEpoch(1)),
         TunnelEvent::HandshakeFailed,
         TunnelEvent::StartRekey,
         TunnelEvent::RekeyDone(AeadEpoch(2)),
         TunnelEvent::Close
     ];
-    legal: u64[] = [19, 20, 26, 0];
+    legal: []u64 = [19, 20, 26, 0];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -430,14 +430,14 @@ fn matrix_tunnel(t: &mut Tally) {
 
 // Every (state, event) pair of the Dictation machine against its legality table.
 fn matrix_dictation(t: &mut Tally) {
-    states: DictationState[] = [
+    states: []DictationState = [
         DictationState::Idle,
         DictationState::Warming,
         DictationState::Recording(10),
         DictationState::Transcribing,
         DictationState::Failed(.Io)
     ];
-    events: DictationEvent[] = [
+    events: []DictationEvent = [
         DictationEvent::Start,
         DictationEvent::Ready(5),
         DictationEvent::Stop,
@@ -446,7 +446,7 @@ fn matrix_dictation(t: &mut Tally) {
         DictationEvent::Error(.Io),
         DictationEvent::Reset
     ];
-    legal: u64[] = [1, 50, 52, 56, 65];
+    legal: []u64 = [1, 50, 52, 56, 65];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -458,14 +458,14 @@ fn matrix_dictation(t: &mut Tally) {
 
 // Every (state, event) pair of the Auth machine against its legality table.
 fn matrix_auth(t: &mut Tally) {
-    states: AuthState[] = [
+    states: []AuthState = [
         AuthState::Unknown,
         AuthState::Ready(sub(1000)),
         AuthState::Refreshing(sub(1000)),
         AuthState::Exhausted(Exhaustion { grant: sub(1000), resets_at_ms: 5000 }),
         AuthState::NeedsLogin(.Subscription)
     ];
-    events: AuthEvent[] = [
+    events: []AuthEvent = [
         AuthEvent::Found(sub(2000)),
         AuthEvent::Expiring,
         AuthEvent::Refreshed(9000),
@@ -474,7 +474,7 @@ fn matrix_auth(t: &mut Tally) {
         AuthEvent::LimitReset(6000),
         AuthEvent::UserSelected(AuthGrant { method: .ApiKey, expires_ms: 0 })
     ];
-    legal: u64[] = [65, 91, 77, 96, 65];
+    legal: []u64 = [65, 91, 77, 96, 65];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -486,21 +486,21 @@ fn matrix_auth(t: &mut Tally) {
 
 // Every (state, event) pair of the Compaction machine against its legality table.
 fn matrix_compaction(t: &mut Tally) {
-    states: CompactionState[] = [
+    states: []CompactionState = [
         CompactionState::Nominal,
         CompactionState::Pending(100),
         CompactionState::Running(100),
         CompactionState::Completed(CompactionResult { before_tokens: 100, after_tokens: 40 }),
         CompactionState::Skipped(.Failed)
     ];
-    events: CompactionEvent[] = [
+    events: []CompactionEvent = [
         CompactionEvent::Threshold(120),
         CompactionEvent::Start,
         CompactionEvent::Finish(40),
         CompactionEvent::Skip(.NothingToCompact),
         CompactionEvent::Settle
     ];
-    legal: u64[] = [1, 11, 12, 16, 16];
+    legal: []u64 = [1, 11, 12, 16, 16];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -512,7 +512,7 @@ fn matrix_compaction(t: &mut Tally) {
 
 // Every (state, event) pair of the Capture machine against its legality table.
 fn matrix_capture(t: &mut Tally) {
-    states: CaptureState[] = [
+    states: []CaptureState = [
         CaptureState::Idle,
         CaptureState::Selecting,
         CaptureState::Recording(Burst { frames: 2, auto_release: false }),
@@ -520,7 +520,7 @@ fn matrix_capture(t: &mut Tally) {
         CaptureState::Submitting(Shot { frames: 1, multiframe: false }),
         CaptureState::Dismissed
     ];
-    events: CaptureEvent[] = [
+    events: []CaptureEvent = [
         CaptureEvent::Start(CaptureStart { mode: .Auto, held: true, evdev_release: true }),
         CaptureEvent::Frame,
         CaptureEvent::BurstEnded(BurstEnd { ipc_stopped: false, still_held: false }),
@@ -530,7 +530,7 @@ fn matrix_capture(t: &mut Tally) {
         CaptureEvent::Delivered,
         CaptureEvent::SubmitFailed
     ];
-    legal: u64[] = [1, 24, 22, 48, 192, 0];
+    legal: []u64 = [1, 24, 22, 48, 192, 0];
     for i, s in &states {
         for j, e in &events {
             want := ((legal[i] >> j) & 1) == 1;
@@ -708,8 +708,8 @@ fn lease_invariants(t: &mut Tally) {
     lease := HeldLease::acquire("session/a", LeaseToken(6), LeaseToken(5), 1000, 100).expect("acquire succeeds");
     check(t, lease.key() == "session/a" && lease.token() == LeaseToken(6) && lease.expires_ms() == 1100, "lease: acquired");
     match lease.check(LeaseToken(6), 1099) {
-        ok: () => { check(t, true, "lease: fenced write allowed"); },
-        err: TransitionError => { check(t, false, "lease: fenced write allowed"); }
+        Ok(ok) => { check(t, true, "lease: fenced write allowed"); },
+        Err(err) => { check(t, false, "lease: fenced write allowed"); }
     }
     check(t, violation(lease.check(LeaseToken(7), 1050)) == Violation::StaleToken.u8(), "lease: a newer holder fences this one out");
     check(t, violation(lease.check(LeaseToken(6), 1100)) == Violation::Expired.u8(), "lease: expired lease cannot write");
@@ -829,14 +829,14 @@ fn route_sync_invariants(t: &mut Tally) {
 
 fn auth_invariants(t: &mut Tally) {
     api := AuthGrant { method: .ApiKey, expires_ms: 0 };
-    subscription_states: AuthState[] = [
+    subscription_states: []AuthState = [
         AuthState::Ready(sub(1000)),
         AuthState::Refreshing(sub(1000)),
         AuthState::Exhausted(Exhaustion { grant: sub(1000), resets_at_ms: 5000 }),
         AuthState::NeedsLogin(.Subscription)
     ];
     // Every event a provider or discovery can raise, with API-key payloads where there is one.
-    automatic: AuthEvent[] = [
+    automatic: []AuthEvent = [
         AuthEvent::Found(api),
         AuthEvent::Expiring,
         AuthEvent::Refreshed(9000),
@@ -848,8 +848,8 @@ fn auth_invariants(t: &mut Tally) {
         check(t, violation(s.next(&.Found(api))) == Violation::BillingFallback.u8(), "auth: discovered API key never replaces a subscription");
         for e in &automatic {
             match s.next(e) {
-                n: AuthState => { check(t, method_is(n.method(), .Subscription), "auth: automatic events keep subscription billing"); },
-                err: TransitionError => { check(t, true, "auth: rejected"); }
+                Ok(n) => { check(t, method_is(n.method(), .Subscription), "auth: automatic events keep subscription billing"); },
+                Err(err) => { check(t, true, "auth: rejected"); }
             }
         }
         chosen := s.next(&.UserSelected(api)).expect("next succeeds");
@@ -943,12 +943,12 @@ fn type_checks(t: &mut Tally) {
     decoded := hex_decode("00ABff").expect("hex_decode succeeds");
     check(t, decoded.len() == 3 && decoded[1] == 171 && decoded[2] == 255, "hex: decode either case");
     match hex_decode("abc") {
-        v: u8[] => { check(t, false, "hex: odd length rejected"); },
-        e: ParseError => { check(t, e.fault == .Length, "hex: odd length rejected"); }
+        Ok(v) => { check(t, false, "hex: odd length rejected"); },
+        Err(e) => { check(t, e.fault == .Length, "hex: odd length rejected"); }
     }
     match hex_decode("zz") {
-        v: u8[] => { check(t, false, "hex: bad digit rejected"); },
-        e: ParseError => { check(t, e.fault == .Digit && e.at == 0, "hex: bad digit rejected"); }
+        Ok(v) => { check(t, false, "hex: bad digit rejected"); },
+        Err(e) => { check(t, e.fault == .Digit && e.at == 0, "hex: bad digit rejected"); }
     }
 
     random: [10]u8 = [255; 10];
@@ -961,12 +961,12 @@ fn type_checks(t: &mut Tally) {
     upper := Uuid::parse("01890A5D-AC96-774B-BCCE-B302099A8057").expect("parse succeeds");
     check(t, upper.format() == "01890a5d-ac96-774b-bcce-b302099a8057", "uuid: parse is case-insensitive, format is lowercase");
     match Uuid::parse_v7("550e8400-e29b-41d4-a716-446655440000") {
-        u: Uuid => { check(t, false, "uuid: v4 is not v7"); },
-        e: ParseError => { check(t, e.fault == .Version, "uuid: v4 is not v7"); }
+        Ok(u) => { check(t, false, "uuid: v4 is not v7"); },
+        Err(e) => { check(t, e.fault == .Version, "uuid: v4 is not v7"); }
     }
     match Uuid::parse("01890a5d+ac96-774b-bcce-b302099a8057") {
-        u: Uuid => { check(t, false, "uuid: separator"); },
-        e: ParseError => { check(t, e.fault == .Separator && e.at == 8, "uuid: separator"); }
+        Ok(u) => { check(t, false, "uuid: separator"); },
+        Err(e) => { check(t, e.fault == .Separator && e.at == 8, "uuid: separator"); }
     }
     check(t, !has_uuid(Uuid::v7(1 << 48, random[0..10])), "uuid: timestamp is 48 bits");
     check(t, !has_uuid(Uuid::v7(1, random[0..9])), "uuid: needs 10 random bytes");
@@ -991,9 +991,9 @@ fn type_checks(t: &mut Tally) {
 
     // requires_approval[mode][class]: Manual gates every mutation, Auto gates exec and beyond,
     // FullAccess gates only consequential actions.
-    expected: u64[] = [30, 28, 16];
-    modes: PermissionMode[] = [.Manual, .Auto, .FullAccess];
-    classes: ToolEffectClass[] = [.ReadOnly, .WorkspaceWrite, .Exec, .Network, .Consequential];
+    expected: []u64 = [30, 28, 16];
+    modes: []PermissionMode = [.Manual, .Auto, .FullAccess];
+    classes: []ToolEffectClass = [.ReadOnly, .WorkspaceWrite, .Exec, .Network, .Consequential];
     for i, m in &modes {
         for j, c in &classes {
             want := ((expected[i] >> j) & 1) == 1;
@@ -1058,8 +1058,8 @@ fn block_checks(t: &mut Tally) {
     }
     session := SessionId { uuid: uuid(1) };
     match encode_commit(&session, BlockId(1), Seq(1), TurnId(1), &Block::Opaque(3)) {
-        f: u8[] => { check(t, false, "block: opaque blocks are not written here"); },
-        s: borg_proto::Status => { check(t, s == .ERR_KIND, "block: opaque blocks are not written here"); }
+        Ok(_) => { check(t, false, "block: opaque blocks are not written here"); },
+        Err(s) => { check(t, s == .ERR_KIND, "block: opaque blocks are not written here"); }
     }
 }
 

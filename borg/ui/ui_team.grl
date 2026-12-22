@@ -6,7 +6,7 @@ use ui_window;
 use borg_types;
 
 pub struct Agent {
-    id: u8[],
+    id: []u8,
     pub name: string,
     pub model: string,
     pub state: string,
@@ -14,24 +14,24 @@ pub struct Agent {
 }
 
 fn phase(state: u16, hint: &str) -> (string, u32) {
-    if state == borg_proto::TURN_STATE_RUNNING { return ("Running".text(), 0xf27d24); }
-    if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { return ("Approval".text(), 0xf0ad32); }
+    if state == borg_proto::TURN_STATE_RUNNING { return ("Running".to_string(), 0xf27d24); }
+    if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { return ("Approval".to_string(), 0xf0ad32); }
     if state == borg_proto::TURN_STATE_AWAITING_INPUT {
-        if hint == "parked_on_watchers" { return ("Watching".text(), 0xd86ca8); }
-        return ("Waiting".text(), 0xd86ca8);
+        if hint == "parked_on_watchers" { return ("Watching".to_string(), 0xd86ca8); }
+        return ("Waiting".to_string(), 0xd86ca8);
     }
-    if state == borg_proto::TURN_STATE_FAILED { return ("Failed".text(), 0xe5384f); }
+    if state == borg_proto::TURN_STATE_FAILED { return ("Failed".to_string(), 0xe5384f); }
     if state == borg_proto::TURN_STATE_CANCELLED {
-        if hint == "exited" { return ("Exited".text(), 0x95878b); }
-        return ("Stopped".text(), 0x95878b);
+        if hint == "exited" { return ("Exited".to_string(), 0x95878b); }
+        return ("Stopped".to_string(), 0x95878b);
     }
-    if state == borg_proto::TURN_STATE_IDLE { return ("Idle".text(), 0x95878b); }
-    ("Pending".text(), 0x95878b)
+    if state == borg_proto::TURN_STATE_IDLE { return ("Idle".to_string(), 0x95878b); }
+    ("Pending".to_string(), 0x95878b)
 }
 
 // Subscribe snapshots and subsequent updates arrive on the same lane. A
 // snapshot can span several frames. Never treat a batch as the whole team.
-pub fn apply(rows: &mut Agent[], root: &borg_types::Uuid, bytes: &[u8]) {
+pub fn apply(rows: &mut []Agent, root: &borg_types::Uuid, bytes: &[u8]) {
     m := borg_proto::Message::parse(bytes) ?? return;
     m.validate(borg_proto::DESC_SUBAGENT_TREE_DELTA) ?? return;
     d := borg_proto::SubagentTreeDelta::root(&m);
@@ -45,7 +45,7 @@ pub fn apply(rows: &mut Agent[], root: &borg_types::Uuid, bytes: &[u8]) {
             if rows[j].id == n.agent_id() { at = j; break; }
         }
         (label, tint) := phase(n.state().u16(), n.summary());
-        item := Agent { id: n.agent_id().copy(), name: n.name().to_string(), state: label, model: n.model().to_string(), tint };
+        item := Agent { id: n.agent_id().to_vec(), name: n.name().to_string(), state: label, model: n.model().to_string(), tint };
         if at == rows.len() { rows.push(item); }
         else { rows[at] = item; }
     }
@@ -99,7 +99,7 @@ impl Pane {
         self.first = if up { self.first - self.first.min(page) } else { (self.first + page).min(count - count.min(page)) };
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, rows: &Agent[]) {
+    pub fn paint(&mut self, w: &mut ui_window::Window, rows: &[Agent]) {
         x := self.left(w.width);
         span := w.width - x;
         w.fill_alpha(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x181315, 0.56);

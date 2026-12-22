@@ -50,7 +50,7 @@ pub struct XkbManager {
     pub state: u64,
     pub keymap_fd: i32,
     pub keymap_size: u32,
-    pub layout: LayoutEntry[]
+    pub layout: []LayoutEntry
 }
 
 fn create_memfd_with_bytes(data: &[u8]) -> KeymapErr!KeymapBlob {
@@ -89,8 +89,8 @@ fn serialize_keymap_to_memfd(keymap: u64) -> KeymapErr!KeymapBlob {
     return create_memfd_with_bytes(&bytes);
 }
 
-fn scan_layout(keymap: u64) -> LayoutEntry[] {
-    mut out := LayoutEntry[];
+fn scan_layout(keymap: u64) -> []LayoutEntry {
+    mut out := []LayoutEntry();
     min_kc := unsafe { ffi_display::xkb_keymap_min_keycode(keymap) };
     max_kc := unsafe { ffi_display::xkb_keymap_max_keycode(keymap) };
     mut kc := min_kc;
@@ -141,8 +141,8 @@ fn scan_layout(keymap: u64) -> LayoutEntry[] {
 }
 
 // Decode UTF-8 bytes into Unicode scalar codepoints.
-pub fn decode_utf8(bytes: &[u8]) -> u32[] {
-    mut out := u32[];
+pub fn decode_utf8(bytes: &[u8]) -> []u32 {
+    mut out := []u32();
     mut i: u64 = 0;
     while i < bytes.len() {
         b0 := bytes[i].u32();
@@ -223,8 +223,8 @@ impl XkbManager {
             return KeymapErr { msg: "xkb_state_new failed".to_string() };
         }
         blob := match serialize_keymap_to_memfd(keymap) {
-            b: KeymapBlob => b,
-            e: KeymapErr => {
+            Ok(b) => b,
+            Err(e) => {
                 unsafe {
                     ffi_display::xkb_state_unref(state);
                     ffi_display::xkb_keymap_unref(keymap);
@@ -267,8 +267,8 @@ impl XkbManager {
             return KeymapErr { msg: "xkb_state_new failed for temporary keymap".to_string() };
         }
         blob := match serialize_keymap_to_memfd(km) {
-            b: KeymapBlob => b,
-            e: KeymapErr => {
+            Ok(b) => b,
+            Err(e) => {
                 unsafe {
                     ffi_display::xkb_state_unref(st);
                     ffi_display::xkb_keymap_unref(km);
@@ -301,8 +301,8 @@ impl XkbManager {
             return KeymapErr { msg: "restoring the keyboard state failed".to_string() };
         }
         blob := match serialize_keymap_to_memfd(km) {
-            b: KeymapBlob => b,
-            e: KeymapErr => {
+            Ok(b) => b,
+            Err(e) => {
                 unsafe {
                     ffi_display::xkb_state_unref(st);
                     ffi_display::xkb_keymap_unref(km);

@@ -404,13 +404,13 @@ pub extern "C" lib "borg_media" fn borg_sha256(data: &[u8], out: CMutPtr);
 pub extern "C" lib "borg_media" fn borg_hmac_sha256(key: &[u8], data: &[u8], out: CMutPtr);
 
 // The library's message for a status code.
-pub fn strerror(status: i32) -> u8[] {
-    unsafe { (borg_media_strerror(status).to_bytes() ?? u8[]) }
+pub fn strerror(status: i32) -> []u8 {
+    unsafe { (borg_media_strerror(status).to_bytes() ?? []u8()) }
 }
 
 // Copies a library-owned buffer into Grail bytes and releases it.
-pub fn take_buf(buf: &mut BorgBuf) -> u8[] {
-    mut out := u8[];
+pub fn take_buf(buf: &mut BorgBuf) -> []u8 {
+    mut out := []u8();
     unsafe {
         if buf.len != 0 {
             out = buf.data.to_vec<u8>(buf.len);
@@ -421,10 +421,10 @@ pub fn take_buf(buf: &mut BorgBuf) -> u8[] {
 }
 
 // Copies a dictation result's UTF-8 text (or error detail) and releases the result.
-pub fn take_dict_text(result: &mut BorgDictResult) -> u8[] {
-    mut out := u8[];
+pub fn take_dict_text(result: &mut BorgDictResult) -> []u8 {
+    mut out := []u8();
     unsafe {
-        out = borg_dict_result_text(result).to_bytes() ?? u8[];
+        out = borg_dict_result_text(result).to_bytes() ?? []u8();
         borg_dict_result_free(result);
     }
     out

@@ -2,6 +2,7 @@
 // built from, the normalized event stream every protocol assembler produces, HTTP error
 // classification, and transport-independent SSE / NDJSON framing.
 module prov_types;
+use mem;
 use json;
 use strings;
 
@@ -29,20 +30,20 @@ pub fn sniff_image_mime(bytes: &[u8]) -> string? {
     if (bytes.len() >= 8)
         && (bytes[0] == 137) && (bytes[1] == 80) && (bytes[2] == 78) && (bytes[3] == 71)
         && (bytes[4] == 13) && (bytes[5] == 10) && (bytes[6] == 26) && (bytes[7] == 10) {
-        return Some("image/png".text());
+        return Some("image/png".to_string());
     }
     if (bytes.len() >= 3) && (bytes[0] == 255) && (bytes[1] == 216) && (bytes[2] == 255) {
-        return Some("image/jpeg".text());
+        return Some("image/jpeg".to_string());
     }
     if (bytes.len() >= 6)
         && (bytes[0] == 71) && (bytes[1] == 73) && (bytes[2] == 70) && (bytes[3] == 56)
         && ((bytes[4] == 55) || (bytes[4] == 57)) && (bytes[5] == 97) {
-        return Some("image/gif".text());
+        return Some("image/gif".to_string());
     }
     if (bytes.len() >= 12)
         && (bytes[0] == 82) && (bytes[1] == 73) && (bytes[2] == 70) && (bytes[3] == 70)
         && (bytes[8] == 87) && (bytes[9] == 69) && (bytes[10] == 66) && (bytes[11] == 80) {
-        return Some("image/webp".text());
+        return Some("image/webp".to_string());
     }
     None
 }
@@ -58,7 +59,7 @@ fn b64_val(c: u8) -> u8? {
 
 // Decodes up to the first 12 raw bytes of a base64 payload to sniff image magic bytes in O(1).
 pub fn sniff_image_mime_base64(data: &[u8]) -> string? {
-    mut vals := u8[];
+    mut vals := []u8();
     for b in data {
         if (b == 32) || (b == 9) || (b == 10) || (b == 13) {
             continue;
@@ -72,7 +73,7 @@ pub fn sniff_image_mime_base64(data: &[u8]) -> string? {
             break;
         }
     }
-    mut raw := u8[];
+    mut raw := []u8();
     mut i: u64 = 0;
     while i + 1 < vals.len() {
         a := vals[i].u64();
@@ -94,13 +95,13 @@ pub fn sniff_image_mime_base64(data: &[u8]) -> string? {
 // Relabels an image's declared MIME type from its actual base64 magic bytes whenever recognized,
 // preventing provider rejections (e.g. Anthropic HTTP 400) from mislabeled or replayed images.
 pub fn effective_image_mime(declared: &[u8], base64_data: &[u8]) -> string {
-    if let Some(m) = sniff_image_mime_base64(base64_data) {
+    if Some(m) := sniff_image_mime_base64(base64_data) {
         return m;
     }
     if declared.len() > 0 {
-        return declared.text();
+        return declared.to_text_lossy();
     }
-    "image/png".text()
+    "image/png".to_string()
 }
 
 pub struct ToolUsePart {
@@ -170,7 +171,7 @@ pub enum ContentPart {
 
 pub struct Message {
     pub role: Role,
-    pub content: ContentPart[]
+    pub content: []ContentPart
 }
 
 pub struct ToolSpec {
@@ -204,7 +205,7 @@ pub struct ModelCaps {
     pub thinking: bool,
     pub adaptive: bool,
     pub required: bool,
-    pub efforts: string[],
+    pub efforts: []string,
     pub default_out: u64,
     pub max_out: u64,
     pub fast: bool
@@ -214,8 +215,8 @@ pub fn claude_default_effort() -> &static str {
     "medium"
 }
 
-fn claude_efforts(count: u64) -> string[] {
-    mut out := string[];
+fn claude_efforts(count: u64) -> []string {
+    mut out := []string();
     mut names := "low medium high xhigh max";
     if count == 3 {
         names = "low medium high";
@@ -225,7 +226,7 @@ fn claude_efforts(count: u64) -> string[] {
         names = "";
     }
     for name in names.bytes().split_whitespace() {
-        out.push(name.text());
+        out.push(name.to_text_lossy());
     }
     out
 }
@@ -242,7 +243,7 @@ fn claude_row(
 ) -> ModelCaps? {
     Some(
         ModelCaps {
-            model: wire.text(),
+            model: wire.to_text_lossy(),
             thinking: !id.starts_with("claude-3-"),
             adaptive,
             required,
@@ -258,7 +259,7 @@ fn claude_row(
 // model it does not describe. Facts only, never proof of account entitlement.
 pub fn claude_caps(model: &[u8]) -> ModelCaps? {
     key := model.trim().to_lower();
-    match key.text().bytes() {
+    match key.to_text_lossy().bytes() {
         "claude-3-5-haiku" | "claude-3-5-haiku-20241022" => {
             return claude_row(
                 "claude-3-5-haiku",
@@ -583,25 +584,25 @@ pub fn effort_rank(effort: &[u8]) -> u64? {
 // `allowed` level nearest it by rank, an exact tie resolving upward (a caller asking for xhigh
 // where high and max exist meant "at least this much"); `fallback` when `requested` is not a level
 // or nothing is allowed.
-pub fn snap_effort(requested: &[u8], allowed: &string[], fallback: &[u8]) -> string {
+pub fn snap_effort(requested: &[u8], allowed: &[string], fallback: &[u8]) -> string {
     for level in allowed {
         if level == requested {
-            return level.text();
+            return level.to_text_lossy();
         }
     }
-    let Some(want) = effort_rank(requested) else {
-        return fallback.text();
+    Some(want) := effort_rank(requested) else {
+        return fallback.to_text_lossy();
     };
-    mut best := fallback.text();
+    mut best := fallback.to_text_lossy();
     mut best_gap: u64 = 8;
     mut best_rank: u64 = 0;
     for level in allowed {
-        let Some(rank) = effort_rank(level) else {
+        Some(rank) := effort_rank(level) else {
             continue;
         };
         gap: u64 = if rank > want { rank - want } else { want - rank };
         if (gap < best_gap) || ((gap == best_gap) && (rank > best_rank)) {
-            best = level.text();
+            best = level.to_text_lossy();
             best_gap = gap;
             best_rank = rank;
         }
@@ -619,8 +620,8 @@ pub enum Speed: u8 {
 pub struct TurnRequest {
     pub model: string,
     pub system: string,
-    pub messages: Message[],
-    pub tools: ToolSpec[],
+    pub messages: []Message,
+    pub tools: []ToolSpec,
     pub thinking: ThinkingConfig,
     pub max_tokens: u64,
     pub cache: CacheControl,
@@ -637,7 +638,7 @@ pub struct Header {
 pub struct HttpRequest {
     pub method: string,
     pub url: string,
-    pub headers: Header[],
+    pub headers: []Header,
     pub body: string
 }
 
@@ -751,7 +752,7 @@ pub enum ProviderEvent {
 }
 
 pub fn failure(class: HttpErrorClass, code: &[u8], message: &[u8]) -> ProviderEvent {
-    .ProviderError(ProviderFailure { class, code: code.text(), message: message.text() })
+    .ProviderError(ProviderFailure { class, code: code.to_text_lossy(), message: message.to_text_lossy() })
 }
 
 // A stream that ended before its protocol's completion rule held. Retryable.
@@ -787,8 +788,8 @@ pub fn http_error_event(
         return .RateLimited(
             RateLimit {
                 retry_after_secs: retry_after.trim().parse_u64() ?? 0,
-                code: code.text(),
-                message: message.text(),
+                code: code.to_text_lossy(),
+                message: message.to_text_lossy(),
             }
         );
     }
@@ -799,32 +800,32 @@ pub fn http_error_event(
 
 pub fn json_clone(v: &json::Value) -> json::Value {
     match v {
-        Null => {
+        .Null => {
             return .Null;
         },
-        Bool(b) => {
+        .Bool(b) => {
             return .Bool(b);
         },
-        Int(n) => {
+        .Int(n) => {
             return .Int(n);
         },
-        Float(f) => {
+        .Float(f) => {
             return .Float(f);
         },
-        Str(s) => {
-            return .Str(s.text());
+        .Str(s) => {
+            return .Str(s.to_text_lossy());
         },
-        Array(items) => {
-            mut out := json::Value[];
+        .Array(items) => {
+            mut out := []json::Value();
             for item in items {
                 out.push(json_clone(item));
             }
             return .Array(out);
         },
-        Object(members) => {
-            mut out := json::Member[];
+        .Object(members) => {
+            mut out := []json::Member();
             for m in members {
-                out.push(json::Member { key: m.key.text(), value: json_clone(&m.value) });
+                out.push(json::Member { key: m.key.to_text_lossy(), value: json_clone(&m.value) });
             }
             return .Object(out);
         }
@@ -834,8 +835,8 @@ pub fn json_clone(v: &json::Value) -> json::Value {
 // Structural equality that ignores object key order (wire documents are maps).
 pub fn json_same(a: &json::Value, b: &json::Value) -> bool {
     match a {
-        Object(members) => {
-            if let Some(others) = b.as_object() {
+        .Object(members) => {
+            if Some(others) := b.as_object() {
                 if others.len() != members.len() {
                     return false;
                 }
@@ -855,8 +856,8 @@ pub fn json_same(a: &json::Value, b: &json::Value) -> bool {
             }
             return false;
         },
-        Array(items) => {
-            if let Some(others) = b.as_array() {
+        .Array(items) => {
+            if Some(others) := b.as_array() {
                 if others.len() != items.len() {
                     return false;
                 }
@@ -878,17 +879,17 @@ pub fn json_same(a: &json::Value, b: &json::Value) -> bool {
 // The document, or None when `text` is not valid JSON.
 pub fn parse_json(text: &[u8]) -> json::Value? {
     match json::parse(text) {
-        v: json::Value => {
+        Ok(v) => {
             return Some(v);
         },
-        e: json::Error => {
+        Err(e) => {
             return None;
         }
     }
 }
 
 pub fn jstr(text: &[u8]) -> json::Value {
-    .Str(text.text())
+    .Str(text.to_text_lossy())
 }
 
 pub fn jint(n: u64) -> json::Value {
@@ -897,20 +898,20 @@ pub fn jint(n: u64) -> json::Value {
 
 // String member `key` of an object, or "" when absent or not a string.
 pub fn text_of(v: &json::Value, key: &[u8]) -> string {
-    k := key.to_str() ?? return "".text();
-    if let Some(x) = v.get(k) {
-        if let Some(s) = x.as_str() {
-            return s.text();
+    k := key.to_str() ?? return "".to_string();
+    if Some(x) := v.get(k) {
+        if Some(s) := x.as_str() {
+            return s.to_text_lossy();
         }
     }
-    "".text()
+    "".to_string()
 }
 
 // Non-negative integer member `key`, or None.
 pub fn uint_of(v: &json::Value, key: &[u8]) -> u64? {
     k := key.to_str() ?? return None;
-    if let Some(x) = v.get(k) {
-        if let Some(n) = x.as_i64() {
+    if Some(x) := v.get(k) {
+        if Some(n) := x.as_i64() {
             if n >= 0 {
                 return Some(n.u64());
             }
@@ -925,15 +926,15 @@ pub fn is_object(v: &json::Value) -> bool {
 
 // Ordered object builder for request documents.
 pub struct JsonObject {
-    pub members: json::Member[]
+    pub members: []json::Member
 }
 
 impl JsonObject {
     pub fn new() -> JsonObject {
-        JsonObject { members: json::Member[] }
+        JsonObject { members: []json::Member() }
     }
     pub fn set(&mut self, key: &[u8], value: json::Value) {
-        self.members.push(json::Member { key: key.text(), value });
+        self.members.push(json::Member { key: key.to_text_lossy(), value });
     }
     pub fn str(&mut self, key: &[u8], value: &[u8]) {
         self.set(key, jstr(value));
@@ -965,20 +966,20 @@ pub struct SseFrame {
 // line (LF or CRLF line endings), `:` comments and unknown fields are ignored, and one space after
 // the field colon is stripped. Output is identical however the input is chunked.
 pub struct SseFeed {
-    line: u8[],
-    event: u8[],
-    data: u8[],
+    line: []u8,
+    event: []u8,
+    data: []u8,
     has_data: bool
 }
 
 impl SseFeed {
     pub fn new() -> SseFeed {
-        SseFeed { line: u8[], event: u8[], data: u8[], has_data: false }
+        SseFeed { line: []u8(), event: []u8(), data: []u8(), has_data: false }
     }
-    pub fn push(&mut self, chunk: &[u8], out: &mut SseFrame[]) {
+    pub fn push(&mut self, chunk: &[u8], out: &mut []SseFrame) {
         for b in chunk {
             if b == b'\n' {
-                line := self.line.replace(u8[]);
+                line := mem::replace(&mut self.line, []u8());
                 self.take_line(&line, out);
             } else {
                 self.line.push(b);
@@ -987,11 +988,11 @@ impl SseFeed {
     }
     // End of input: a frame whose terminating blank line never arrived is dispatched only if its
     // last line was complete; a partial trailing line is dropped.
-    pub fn finish(&mut self, out: &mut SseFrame[]) {
+    pub fn finish(&mut self, out: &mut []SseFrame) {
         self.line.clear();
         self.dispatch(out);
     }
-    fn take_line(&mut self, raw: &[u8], out: &mut SseFrame[]) {
+    fn take_line(&mut self, raw: &[u8], out: &mut []SseFrame) {
         mut n := raw.len();
         if (n > 0) && (raw[n - 1] == b'\r') {
             n -= 1;
@@ -1031,11 +1032,11 @@ impl SseFeed {
             self.has_data = true;
         }
     }
-    fn dispatch(&mut self, out: &mut SseFrame[]) {
+    fn dispatch(&mut self, out: &mut []SseFrame) {
         if self.has_data {
-            event := self.event.replace(u8[]);
-            data := self.data.replace(u8[]);
-            out.push(SseFrame { event: event.text(), data: data.text() });
+            event := mem::replace(&mut self.event, []u8());
+            data := mem::replace(&mut self.data, []u8());
+            out.push(SseFrame { event: event.to_text_lossy(), data: data.to_text_lossy() });
         }
         self.event.clear();
         self.has_data = false;
@@ -1045,23 +1046,23 @@ impl SseFeed {
 // Incremental newline-delimited splitter (NDJSON / JSON-RPC stdio): one non-empty line per item,
 // trailing CR stripped.
 pub struct LineFeed {
-    line: u8[]
+    line: []u8
 }
 
 impl LineFeed {
     pub fn new() -> LineFeed {
-        LineFeed { line: u8[] }
+        LineFeed { line: []u8() }
     }
-    pub fn push(&mut self, chunk: &[u8], out: &mut string[]) {
+    pub fn push(&mut self, chunk: &[u8], out: &mut []string) {
         for b in chunk {
             if b == b'\n' {
-                line := self.line.replace(u8[]);
+                line := mem::replace(&mut self.line, []u8());
                 mut n := line.len();
                 if (n > 0) && (line[n - 1] == b'\r') {
                     n -= 1;
                 }
                 if n > 0 {
-                    out.push(line[..n].text());
+                    out.push(line[..n].to_text_lossy());
                 }
             } else {
                 self.line.push(b);

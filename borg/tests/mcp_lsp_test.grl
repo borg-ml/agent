@@ -31,7 +31,7 @@ fn check(t: &mut Tally, ok: bool, what: &str) {
         t.pass += 1;
     } else {
         t.fail += 1;
-        println("FAIL {}", what);
+        println(f"FAIL {what}");
     }
 }
 
@@ -39,8 +39,8 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.find(needle).is_some()
 }
 
-fn cstring(text: &[u8]) -> u8[] {
-    mut out := text.copy();
+fn cstring(text: &[u8]) -> []u8 {
+    mut out := text.to_vec();
     out.push(0);
     out
 }
@@ -65,7 +65,7 @@ fn now_ms() -> u64 {
 }
 
 fn count_lines(path: &[u8], line: &[u8]) -> u64 {
-    text := fs::read(path) ?? u8[];
+    text := fs::read(path) ?? []u8();
     mut n: u64 = 0;
     for l in text.split_byte('\n') {
         if l == line {
@@ -81,14 +81,14 @@ fn server(dir: &string, name: &str, mode: &str) -> tool_mcp::McpServerSpec {
         transport: "stdio".to_string(),
         enabled: true,
         command: "python3".to_string(),
-        args: string[f"{dir}/fake_mcp.py", mode.to_string()],
-        env_keys: string["MCP_LOG"],
-        env_vals: string[f"{dir}/{mode}.log"],
+        args: []string[f"{dir}/fake_mcp.py", mode.to_string()],
+        env_keys: []string["MCP_LOG"],
+        env_vals: []string[f"{dir}/{mode}.log"],
         url: "".to_string(),
-        header_keys: string[],
-        header_vals: string[],
+        header_keys: []string(),
+        header_vals: []string(),
         timeout_ms: 0,
-        allowed_tools: string[],
+        allowed_tools: []string(),
         bearer_token_env: "".to_string(),
         oauth_enabled: false,
         oauth_client_id: "".to_string(),
@@ -96,15 +96,15 @@ fn server(dir: &string, name: &str, mode: &str) -> tool_mcp::McpServerSpec {
         oauth_authorization_url: "".to_string(),
         oauth_token_url: "".to_string(),
         oauth_registration_url: "".to_string(),
-        oauth_scopes: string[],
+        oauth_scopes: []string(),
         oauth_redirect_uri: "".to_string(),
         config_error: "".to_string(),
     }
 }
 
 fn status_of(status: &json::Value, name: &[u8]) -> json::Value {
-    if let Some(servers) = status.get("servers") {
-        if let Some(list) = servers.as_array() {
+    if Some(servers) := status.get("servers") {
+        if Some(list) := servers.as_array() {
             for s in list {
                 if tool_lsp::get_str(s, b"name").bytes() == name {
                     return tool_lsp::clone_value(s);
@@ -117,7 +117,7 @@ fn status_of(status: &json::Value, name: &[u8]) -> json::Value {
 
 fn pid_of(status: &json::Value) -> i64 {
     s := status_of(status, b"fake-modern");
-    if let Some(p) = s.get("pid") {
+    if Some(p) := s.get("pid") {
         return p.as_i64() ?? 0;
     }
     0
@@ -136,19 +136,19 @@ fn mcp_naming_tests(t: &mut Tally) {
 fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
     fs::write(f"{dir}/fake_mcp.py".bytes(), FAKE_MCP.bytes()).expect("write succeeds");
     mut modern := server(dir, "fake-modern", "modern");
-    modern.allowed_tools = string["map.generate", "mcp__fake_modern__fail", "img", "slow"];
+    modern.allowed_tools = []string["map.generate", "mcp__fake_modern__fail", "img", "slow"];
     mut pinned := server(dir, "pinned", "pinned");
     pinned.env_keys.push("BORG_MCP_PROTOCOL".to_string());
     pinned.env_vals.push("legacy".to_string());
     mut off := server(dir, "off", "legacy");
     off.enabled = false;
-    specs := tool_mcp::McpServerSpec[modern, server(dir, "legacy srv", "legacy"), pinned, server(dir, "broken", "fail"), server(dir, "loop", "loop"), off];
+    specs := []tool_mcp::McpServerSpec[modern, server(dir, "legacy srv", "legacy"), pinned, server(dir, "broken", "fail"), server(dir, "loop", "loop"), off];
     mut rt := tool_mcp::McpRuntime::new(specs);
     t0 := now_ms();
     schemas := rt.tool_schemas(t0);
-    mut names := string[];
+    mut names := []string();
     for s in &schemas {
-        names.push(s.name.text());
+        names.push(s.name.to_string());
     }
     joined := names.join(",");
     check(t, joined == "mcp__fake_modern__map_generate,mcp__fake_modern__fail,mcp__fake_modern__img,mcp__fake_modern__slow,mcp__legacy_srv__echo,mcp__pinned__echo", &f"exposed tools: {joined}");
@@ -157,7 +157,7 @@ fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
     check(t, tool_lsp::get_str(&m, b"protocol") == "2026-07-28", "-32022 renegotiates to 2026-07-28");
     l := status_of(&status, b"legacy srv");
     check(t, tool_lsp::get_str(&l, b"protocol") == "2024-11-05", "a failed probe falls back to 2024-11-05");
-    modern_log := fs::read(f"{dir}/modern.log".bytes()) ?? u8[];
+    modern_log := fs::read(f"{dir}/modern.log".bytes()) ?? []u8();
     check(t, (count_lines(f"{dir}/modern.log".bytes(), b"server/discover") == 2) && !contains(&modern_log, b"\ninitialize\n"), "modern server: two probes, no legacy initialize");
     check(t, (count_lines(f"{dir}/modern.log".bytes(), b"meta=2026-07-28") == 2) && contains(&modern_log, b"cursor=p2"), "modern requests carry _meta and follow the cursor");
     check(t, (count_lines(f"{dir}/legacy.log".bytes(), b"launched") == 2) && (count_lines(f"{dir}/legacy.log".bytes(), b"notifications/initialized") == 1), "legacy fallback relaunches and sends initialized");
@@ -393,7 +393,7 @@ fn write_exec(path: &string, data: &[u8]) {
 }
 
 fn put(path: &string, text: &str) {
-    if let Some(parent) = tool_lsp::parent_dir(path.bytes()) {
+    if Some(parent) := tool_lsp::parent_dir(path.bytes()) {
         fs::create_dir_all(parent.bytes()).expect("create_dir_all succeeds");
     }
     fs::write(path.bytes(), text.bytes()).expect("write succeeds");
@@ -410,7 +410,7 @@ fn set_env(name: &str, value: &[u8]) {
 fn get_env(name: &[u8]) -> string {
     for e in process::environment_entries() {
         if (e.len() > name.len()) && (e[name.len()] == '=') && (e[0..name.len()] == name) {
-            return e[name.len() + 1..].text();
+            return e[name.len() + 1..].to_text_lossy();
         }
     }
     "".to_string()
@@ -421,8 +421,8 @@ fn parse(text: &[u8]) -> json::Value {
 }
 
 fn first_message(report: &json::Value) -> string {
-    if let Some(items) = report.get("items") {
-        if let Some(first) = items.at(0) {
+    if Some(items) := report.get("items") {
+        if Some(first) := items.at(0) {
             return tool_lsp::get_str(first, b"message");
         }
     }
@@ -433,12 +433,12 @@ fn alive(pid: i64) -> bool {
     (pid > 0) && fs::exists(f"/proc/{pid}".bytes())
 }
 
-fn pids(status: &json::Value) -> i64[] {
-    mut out := i64[];
-    if let Some(list) = status.get("active_workspaces") {
-        if let Some(items) = list.as_array() {
+fn pids(status: &json::Value) -> []i64 {
+    mut out := []i64();
+    if Some(list) := status.get("active_workspaces") {
+        if Some(items) := list.as_array() {
             for w in items {
-                if let Some(p) = w.get("pid") {
+                if Some(p) := w.get("pid") {
                     out.push(p.as_i64() ?? 0);
                 }
             }
@@ -449,7 +449,7 @@ fn pids(status: &json::Value) -> i64[] {
 
 fn int_of(v: &json::Value, key: &[u8]) -> i64 {
     k := key.to_str() ?? return 0;
-    if let Some(f) = v.get(k) {
+    if Some(f) := v.get(k) {
         return f.as_i64() ?? 0;
     }
     0
@@ -481,7 +481,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     mut two := tool_lsp::encode_frame(&parse(b"{\"id\":1}"));
     two.append(b"content-length: 8\n\n{\"id\":2}");
     d.push(&two);
-    mut ids := i64[];
+    mut ids := []i64();
     loop {
         match d.next() {
             .Message(v) => {
@@ -556,7 +556,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     home := f"{dir}/home";
     small := parse(b"{\"gopls\":{\"kind\":\"full\",\"items\":[]}}");
     check(t, json::to_text(&tool_lsp::workspace_report_project(&small, home.bytes()).expect("workspace_report_project succeeds")) == json::to_text(&small), "a small report is returned whole");
-    mut items := u8[];
+    mut items := []u8();
     for i in 1000 {
         items.append(b"{\"severity\":2,\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":3}},\"message\":\"");
         for k in 200 {
@@ -565,7 +565,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
         items.append(b"\"},");
     }
     items.append(b"{\"severity\":1,\"range\":{\"start\":{\"line\":9,\"character\":0},\"end\":{\"line\":9,\"character\":1}},\"message\":\"late error\"}");
-    mut big_text := b"{\"clangd\":{\"partial\":true,\"partialReason\":\"budget exhausted\",\"items\":[{\"uri\":\"file:///broken.cpp\",\"kind\":\"full\",\"items\":[".copy();
+    mut big_text := b"{\"clangd\":{\"partial\":true,\"partialReason\":\"budget exhausted\",\"items\":[{\"uri\":\"file:///broken.cpp\",\"kind\":\"full\",\"items\":[".to_vec();
     big_text.append(&items);
     big_text.append(b"]}]},\"offline\":{\"unavailable\":true,\"error\":\"server unavailable\"}}");
     big := parse(&big_text);
@@ -573,7 +573,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     projected_text := json::to_text(&projected);
     saved := tool_lsp::get_str(&projected, b"full_report_path");
     check(t, contains(projected_text.bytes(), b"\"summarized\":true") && (projected_text.len() <= 32768), "an oversized report is summarized under 32 KiB");
-    check(t, saved.starts_with(f"{home}/diagnostics/") && ((fs::read(saved.bytes()) ?? u8[]) == json::to_text(&big).bytes()), "the full report is preserved on disk");
+    check(t, saved.starts_with(f"{home}/diagnostics/") && ((fs::read(saved.bytes()) ?? []u8()) == json::to_text(&big).bytes()), "the full report is preserved on disk");
     samples := projected.get("samples") ?? &json::Value::Null;
     first := samples.at(0) ?? &json::Value::Null;
     check(t, (tool_lsp::get_str(first, b"message") == "late error") && (samples.len() <= 12), "samples put errors first");
@@ -587,7 +587,7 @@ fn lsp_unit_tests(t: &mut Tally, dir: &string) {
     mut strict := 0;
     for s in &schemas {
         v := parse(s.input_schema_json.bytes());
-        if let Some(a) = v.get("additionalProperties") {
+        if Some(a) := v.get("additionalProperties") {
             if !(a.as_bool() ?? true) {
                 strict += 1;
             }
@@ -607,7 +607,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     }
     // Only the fakes (and python3 for their shebang) are on PATH, so real servers never start.
     for p in get_env(b"PATH").bytes().split_byte(':') {
-        python := f"{p.text()}/python3";
+        python := f"{p.to_text_lossy()}/python3";
         if fs::exists(python.bytes()) {
             fs::symlink(python.bytes(), f"{dir}/bin/python3".bytes()).expect("symlink succeeds");
             break;
@@ -646,7 +646,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
 
     d1 := run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"crates/foo/src/lib.rs\"}", false, now);
     check(t, d1.ok && (first_message(&parse(d1.content.bytes())) == "pull: fn lib() {}"), &f"pull diagnostics: {d1.content}");
-    log1 := fs::read(log.bytes()) ?? u8[];
+    log1 := fs::read(log.bytes()) ?? []u8();
     check(t, contains(&log1, f"rust-analyzer init-options true root file://{ws}\n".bytes()), "rust-analyzer starts at the Cargo workspace root with its options");
     check(t, contains(&log1, b"rust-analyzer reply [null, null]") && (count_lines(log.bytes(), b"rust-analyzer reply null") == 2), "server-to-client requests are answered");
     check(t, contains(&log1, f"rust-analyzer started cwd={ws} tmp=".bytes()), "servers run in their project root");
@@ -679,7 +679,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     wd := run_tool(&mut pool, &ws, &home, "lsp_workspace_diagnostics", "{}", false, now);
     wv := parse(wd.content.bytes());
     saved := tool_lsp::get_str(&wv, b"full_report_path");
-    full := parse(&(fs::read(saved.bytes()) ?? u8[]));
+    full := parse(&(fs::read(saved.bytes()) ?? []u8()));
     check(t, wd.ok && (wd.content.len() <= 32768) && contains(wd.content.bytes(), b"\"summarized\":true"), &f"an oversized workspace pass is summarized: {wd.content.len()}");
     rust := full.get("rust-analyzer") ?? &json::Value::Null;
     rust_items := rust.get("items") ?? &json::Value::Null;
@@ -706,8 +706,8 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     c1 := run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"c/a.c\"}", false, now);
     c2 := run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"c/a.c\"}", false, now);
     check(t, c1.ok && c2.ok && (first_message(&parse(c2.content.bytes())) == "clangd v2: int main(void) { return 0; }"), &f"clangd is reopened for each explicit request: {c2.content}");
-    check(t, contains(&(fs::read(log.bytes()) ?? u8[]), f"clangd started cwd={ws} tmp={home}/lsp-preambles/clangd-".bytes()), "clangd gets private preamble storage");
-    preambles := fs::read_dir(f"{home}/lsp-preambles".bytes()) ?? fs::WalkEntry[];
+    check(t, contains(&(fs::read(log.bytes()) ?? []u8()), f"clangd started cwd={ws} tmp={home}/lsp-preambles/clangd-".bytes()), "clangd gets private preamble storage");
+    preambles := fs::read_dir(f"{home}/lsp-preambles".bytes()) ?? []fs::WalkEntry();
     check(t, preambles.len() == 1, "one preamble directory per clangd");
 
     st := run_tool(&mut pool, &ws, &home, "lsp_status", "{}", false, now);
@@ -720,7 +720,7 @@ fn lsp_pool_tests(t: &mut Tally, dir: &string) {
     rel := run_tool(&mut pool, &ws, &home, "lsp_release_idle", "{\"idle_seconds\":0}", false, now + 1000);
     check(t, rel.ok && ((parse(rel.content.bytes()).get("released") ?? &json::Value::Null).len() == 4), "idle servers (and the failed pyright slot) are released");
     check(t, !live.iter().any(|p| alive(p.*)), "released servers are stopped");
-    check(t, (fs::read_dir(f"{home}/lsp-preambles".bytes()) ?? fs::WalkEntry[]).len() == 0, "clangd preamble storage is removed");
+    check(t, (fs::read_dir(f"{home}/lsp-preambles".bytes()) ?? []fs::WalkEntry()).len() == 0, "clangd preamble storage is removed");
     none := run_tool(&mut pool, &ws, &home, "lsp_workspace_symbols", "{\"query\":\"x\"}", false, now);
     check(t, !none.ok && contains(none.content.bytes(), b"provide a representative source path"), "workspace symbols need an active server");
 
@@ -769,14 +769,14 @@ fn http_spec(name: &str, url: &str) -> tool_mcp::McpServerSpec {
         transport: "http".to_string(),
         enabled: true,
         command: "".to_string(),
-        args: string[],
-        env_keys: string[],
-        env_vals: string[],
+        args: []string(),
+        env_keys: []string(),
+        env_vals: []string(),
         url: url.to_string(),
-        header_keys: string["X-Custom".to_string()],
-        header_vals: string["borg-gw".to_string()],
+        header_keys: []string["X-Custom".to_string()],
+        header_vals: []string["borg-gw".to_string()],
         timeout_ms: 15000,
-        allowed_tools: string[],
+        allowed_tools: []string(),
         bearer_token_env: "".to_string(),
         oauth_enabled: true,
         oauth_client_id: "".to_string(),
@@ -784,7 +784,7 @@ fn http_spec(name: &str, url: &str) -> tool_mcp::McpServerSpec {
         oauth_authorization_url: "".to_string(),
         oauth_token_url: "".to_string(),
         oauth_registration_url: "".to_string(),
-        oauth_scopes: string[],
+        oauth_scopes: []string(),
         oauth_redirect_uri: "".to_string(),
         config_error: "".to_string(),
     }
@@ -793,19 +793,19 @@ fn http_spec(name: &str, url: &str) -> tool_mcp::McpServerSpec {
 fn http_get_simple(url: &[u8]) -> (u64, string) {
     req := prov_types::HttpRequest {
         method: "GET".to_string(),
-        url: url.text(),
-        headers: prov_types::Header[],
+        url: url.to_text_lossy(),
+        headers: []prov_types::Header(),
         body: "".to_string(),
     };
     match prov_router::send(&req, &prov_router::default_limits()) {
-        c: prov_router::Connection => {
+        Ok(c) => {
             mut conn := c;
             st := conn.status();
-            body := conn.read_body() ?? u8[];
+            body := conn.read_body() ?? []u8();
             conn.close();
             (st, body.to_text_lossy())
         },
-        e: prov_router::NetError => { _ := e; (0, "".to_string()) }
+        Err(e) => { _ := e; (0, "".to_string()) }
     }
 }
 
@@ -816,7 +816,7 @@ fn mcp_http_oauth_tests(t: &mut Tally, dir: &string) {
 
     script := f"{dir}/fake_http_mcp.py";
     fs::write(script.bytes(), FAKE_HTTP_MCP.bytes()).expect("write succeeds");
-    mut argv := string["python3".to_string(), script];
+    mut argv := []string["python3".to_string(), script];
     mut srv := prov_router::spawn_child(&argv, b"").expect("spawn mock http mcp");
     defer srv.close(2000);
     line := srv.read_line(10000).expect("mock http mcp port");
@@ -826,7 +826,7 @@ fn mcp_http_oauth_tests(t: &mut Tally, dir: &string) {
     borg_home := f"{dir}/borg-home";
     fs::create_dir_all(borg_home.bytes()).expect("mkdir borg_home");
 
-    mut rt := tool_mcp::McpRuntime::new(tool_mcp::McpServerSpec[http_spec("remote", &mcp_url)]);
+    mut rt := tool_mcp::McpRuntime::new([]tool_mcp::McpServerSpec[http_spec("remote", &mcp_url)]);
     rt.set_borg_home(borg_home.bytes());
     t0 := now_ms();
 
@@ -1041,7 +1041,7 @@ pub fn main() {
     lsp_unit_tests(&mut t, &dir);
     lsp_pool_tests(&mut t, &dir);
     fs::remove_dir_all(dir.bytes()) ?? ();
-    println("mcp_lsp_test: {} passed, {} failed", t.pass, t.fail);
+    println(f"mcp_lsp_test: {t.pass} passed, {t.fail} failed");
     if t.fail != 0 {
         process::exit(1);
     }

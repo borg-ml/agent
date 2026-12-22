@@ -77,7 +77,7 @@ extern "C" fn clear(h: &mut History) -> i32 {
 
 pub struct Screen {
     v: CPtr, screen: CPtr, state: CPtr,
-    history: History, storage: u8[],
+    history: History, storage: []u8,
     pub cols: u64, pub rows: u64,
     anchor: u64 = 0, head: u64 = 0,
     pub dragging: bool = false, selected: bool = false
@@ -102,11 +102,11 @@ pub fn open(rows: u64, cols: u64) -> Screen? {
         vterm_screen_enable_altscreen(s, 1);
         vterm_screen_reset(s, 1);
         history := History { base: 0, count: 0, next: 0, back: 0, alt: 0 };
-        Some(Screen { v, screen: s, state: vterm_obtain_state(v), cols, rows, history, storage: u8[0; LIMIT*STRIDE], .. })
+        Some(Screen { v, screen: s, state: vterm_obtain_state(v), cols, rows, history, storage: []u8[0; LIMIT*STRIDE], .. })
     }
 }
 
-fn append_cell(bytes: &mut u8[], c: &Cell) {
+fn append_cell(bytes: &mut []u8, c: &Cell) {
     for cp in c.chars {
         if cp < 32 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { break; }
         tui_term::push_utf8(bytes, cp);
@@ -149,7 +149,7 @@ impl Screen {
     // Copy only displayed cells, never PTY bytes or concealed characters.
     pub fn copy(&self) {
         if !self.selected { return; }
-        mut out := u8[];
+        mut out := []u8();
         first := self.anchor.min(self.head)/self.cols;
         last := self.anchor.max(self.head)/self.cols;
         for r in first..(last+1) {
@@ -218,16 +218,16 @@ impl Screen {
         unsafe { vterm_keyboard_key(self.v, k, m); }
     }
 
-    pub fn drain(&mut self) -> u8[] {
-        mut result := u8[0; 4096];
+    pub fn drain(&mut self) -> []u8 {
+        mut result := []u8[0; 4096];
         n := unsafe { vterm_output_read(self.v, result.cptr_mut(), 4096) };
-        result[..n].copy()
+        result[..n].to_vec()
     }
 
     pub fn paint(&self, w: &mut ui_window::Window, show_cursor: bool) {
         mut cursor: Position;
         unsafe { vterm_state_get_cursorpos(self.state, &mut cursor); }
-        mut bytes := u8[]::with_capacity(24);
+        mut bytes := []u8::with_capacity(24);
         for r in self.rows {
             y := 56 + 20 * r.i64();
             mut skip := false;

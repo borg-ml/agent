@@ -11,7 +11,7 @@ extern "C" lib "c" fn mkdir(path: CStr, mode: u32) -> i32;
 // Keep recovery files private and don't let two windows race to replace them.
 fn prepare() -> bool {
     dir := tui_select::desktop_drafts();
-    name := f"{dir.text()}\0";
+    name := f"{dir.to_text_lossy()}\0";
     unsafe {
         umask(0o077);
         mkdir(name.cstr(), 0o700);
@@ -33,8 +33,8 @@ pub fn enabled() -> bool {
 pub struct Store {
     pub enabled: bool,
     files: tui_select::FileWriter,
-    path: u8[],
-    text: u8[],
+    path: []u8,
+    text: []u8,
     due: u64 = 0
 }
 
@@ -43,7 +43,7 @@ pub fn new(enabled: bool) -> Store {
 }
 
 impl Store {
-    pub fn switch(&mut self, id: borg_types::Uuid, restore: bool) -> u8[] {
+    pub fn switch(&mut self, id: borg_types::Uuid, restore: bool) -> []u8 {
         if !self.enabled { return []; }
         self.save();
         self.path = tui_select::draft_path(&tui_select::desktop_drafts(), id.format().bytes());
@@ -51,14 +51,14 @@ impl Store {
         if !restore { return []; }
         self.files.wait_for(&self.path);
         self.text = tui_select::desktop_text(&self.path) ?? [];
-        self.text.copy()
+        self.text.clone()
     }
 
     pub fn observe(&mut self, text: &[u8]) {
         if !self.enabled || self.path.len() == 0 { return; }
         now := ui_window::ticks();
         if text != self.text[..] {
-            self.text = text.copy();
+            self.text = text.to_vec();
             if self.due == 0 { self.due = now + 350000000; }
             if text.len() == 0 { self.save(); }
         }

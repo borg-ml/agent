@@ -38,21 +38,21 @@ fn check(st: &mut Stats, name: &[u8], ok: bool) {
         st.passed += 1;
     } else {
         st.failed += 1;
-        println(f"FAIL {name.text()}");
+        println(f"FAIL {name.to_text_lossy()}");
     }
 }
 
-fn row(app: &tui_app::AppController, y: u64) -> u8[] {
-    return tui_widgets::row_text(&app.grid, y.u16()).trim_end().copy();
+fn row(app: &tui_app::AppController, y: u64) -> []u8 {
+    return tui_widgets::row_text(&app.grid, y.u16()).trim_end().to_vec();
 }
 
 fn row_is(st: &mut Stats, app: &tui_app::AppController, y: u64, want: &[u8]) {
     got := row(app, y);
     if got != want {
-        println(f"  row {y}: got  |{got.text()}|");
-        println(f"  row {y}: want |{want.text()}|");
+        println(f"  row {y}: got  |{got.to_text_lossy()}|");
+        println(f"  row {y}: want |{want.to_text_lossy()}|");
     }
-    check(st, f"golden row {y}: {want.text()}".bytes(), got == want);
+    check(st, f"golden row {y}: {want.to_text_lossy()}".bytes(), got == want);
 }
 
 fn find_row(app: &tui_app::AppController, needle: &[u8]) -> u64? {
@@ -79,8 +79,8 @@ fn bold(c: tui_term::Cell) -> bool {
     return (c.attrs & tui_term::ATTR_BOLD) != 0;
 }
 
-fn frame(app: &mut tui_app::AppController, now: u64) -> u8[] {
-    mut out := u8[];
+fn frame(app: &mut tui_app::AppController, now: u64) -> []u8 {
+    mut out := []u8();
     app.frame(now, &mut out);
     return out;
 }
@@ -106,8 +106,8 @@ fn type_str(app: &mut tui_app::AppController, s: &[u8]) {
     app.feed_input(s);
 }
 
-fn sid() -> u8[] {
-    return tui_app::parse_uuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b") ?? u8[];
+fn sid() -> []u8 {
+    return tui_app::parse_uuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b") ?? []u8();
 }
 
 fn tag(app: &tui_app::AppController) -> u8 {
@@ -124,7 +124,7 @@ fn picker_is(app: &tui_app::AppController, kind: tui_chrome::PickerKind) -> bool
 fn pill(app: &tui_app::AppController, kind: tui_chrome::PillKind) -> tui_chrome::PillHit? {
     for p in &app.model.pills {
         if p.kind == kind {
-            return Some(tui_chrome::PillHit { x: p.x, y: p.y, w: p.w, h: p.h, kind: p.kind, tooltip: p.tooltip.copy() });
+            return Some(tui_chrome::PillHit { x: p.x, y: p.y, w: p.w, h: p.h, kind: p.kind, tooltip: p.tooltip.clone() });
         }
     }
     return None;
@@ -134,8 +134,8 @@ fn ends_with_bytes(a: &[u8], b: &[u8]) -> bool {
     return (a.len() >= b.len()) && (a[a.len() - b.len()..a.len()] == b);
 }
 
-fn osc(text: &[u8]) -> u8[] {
-    return tui_select::osc52_sequence(text, false) ?? u8[];
+fn osc(text: &[u8]) -> []u8 {
+    return tui_select::osc52_sequence(text, false) ?? []u8();
 }
 
 // ---- scenarios ----
@@ -143,19 +143,19 @@ fn osc(text: &[u8]) -> u8[] {
 fn prefs(app: &mut tui_app::AppController) {
     v := &mut app.model.settings.values;
     v.animations = false;
-    v.model = "claude-opus-5-6".bytes().copy();
-    v.effort = "high".bytes().copy();
+    v.model = "claude-opus-5-6".bytes().to_vec();
+    v.effort = "high".bytes().to_vec();
     v.access = 1;
-    app.model.cwd = "/home/u/agent".bytes().copy();
-    app.model.home = "/home/u".bytes().copy();
+    app.model.cwd = "/home/u/agent".bytes().to_vec();
+    app.model.home = "/home/u".bytes().to_vec();
 }
 
 fn header(app: &mut tui_app::AppController) {
     h := &mut app.model.header;
-    h.workspace = "agent".bytes().copy();
-    h.title = "fix tui".bytes().copy();
-    h.provider = "claude".bytes().copy();
-    h.model = "opus".bytes().copy();
+    h.workspace = "agent".bytes().to_vec();
+    h.title = "fix tui".bytes().to_vec();
+    h.provider = "claude".bytes().to_vec();
+    h.model = "opus".bytes().to_vec();
     h.context_used = 62;
     h.context_max = 100;
     h.sync = .Live;
@@ -170,7 +170,7 @@ fn transcript(app: &mut tui_app::AppController) {
     app.model.items.push(u);
     mut a := tui_widgets::Item::message(.Assistant, 2, "Here is code:\n\n```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
     a.at_ms = 1700000060000;
-    a.label = "opus".bytes().copy();
+    a.label = "opus".bytes().to_vec();
     app.model.items.push(a);
     mut t := tui_widgets::Item::tool(3, "read_file", "src/main.rs", tui_render::TOOL_SUCCEEDED);
     t.at_ms = 1700000120000;
@@ -179,13 +179,13 @@ fn transcript(app: &mut tui_app::AppController) {
     mut n := tui_widgets::Item::message(.Assistant, 4, "ok");
     app.model.items.push(n);
     mut d := tui_widgets::Item::new(.Diff, 5);
-    d.label = "x.rs".bytes().copy();
-    d.text = "@@ -1,2 +1,2 @@\n let a = 1;\n-let b = 2;\n+let b = 3;\n".bytes().copy();
+    d.label = "x.rs".bytes().to_vec();
+    d.text = "@@ -1,2 +1,2 @@\n let a = 1;\n-let b = 2;\n+let b = 3;\n".bytes().to_vec();
     app.model.items.push(d);
     mut p := tui_widgets::Item::new(.Plan, 6);
-    p.plan.push(tui_widgets::PlanEntry { text: "read".bytes().copy(), status: tui_render::PLAN_COMPLETED });
-    p.plan.push(tui_widgets::PlanEntry { text: "write".bytes().copy(), status: tui_render::PLAN_IN_PROGRESS });
-    p.plan.push(tui_widgets::PlanEntry { text: "test".bytes().copy(), status: tui_render::PLAN_PENDING });
+    p.plan.push(tui_widgets::PlanEntry { text: "read".bytes().to_vec(), status: tui_render::PLAN_COMPLETED });
+    p.plan.push(tui_widgets::PlanEntry { text: "write".bytes().to_vec(), status: tui_render::PLAN_IN_PROGRESS });
+    p.plan.push(tui_widgets::PlanEntry { text: "test".bytes().to_vec(), status: tui_render::PLAN_PENDING });
     app.model.items.push(p);
 }
 
@@ -209,10 +209,10 @@ fn launch_88x56(st: &mut Stats) {
     check(st, "buttons rest gray", (cell_at(&app, 2, 1).fg == tui_term::GRAY) && (cell_at(&app, 78, 1).fg == tui_term::GRAY) && (cell_at(&app, 78, 1).bg == tui_term::RESET));
     row_is(st, &app, 21, "                                        B O R G");
     row_is(st, &app, 22, "                                         agent");
-    mut ver_text := "β ".bytes().copy();
+    mut ver_text := "β ".bytes().to_vec();
     ver_text.append(tui_widgets::SPLASH_VERSION.bytes());
     ver_pad := (88 - tui_term::text_width(&ver_text)) / 2;
-    mut ver_row := u8[32; ver_pad];
+    mut ver_row := []u8[32; ver_pad];
     ver_row.append(&ver_text);
     row_is(st, &app, 23, &ver_row);
     row_is(st, &app, 26, "                                What are we working on?");
@@ -269,7 +269,7 @@ fn launch_88x56(st: &mut Stats) {
 }
 
 fn srow(id: u8, title: &[u8], cwd: &[u8], updated_ms: u64) -> tui_widgets::SessionRow {
-    return tui_widgets::SessionRow { session_id: u8[id; 16], parent_session_id: u8[], title: title.copy(), state: 0, unread: 0, pending: 0, cwd: cwd.copy(), model: u8[], updated_ms, prompt: u8[], response: u8[] };
+    return tui_widgets::SessionRow { session_id: []u8[id; 16], parent_session_id: []u8(), title: title.to_vec(), state: 0, unread: 0, pending: 0, cwd: cwd.to_vec(), model: []u8(), updated_ms, prompt: []u8(), response: []u8() };
 }
 
 // The launch column on a wide terminal caps at 84; Resume covers nearly the whole terminal with
@@ -277,7 +277,7 @@ fn srow(id: u8, title: &[u8], cwd: &[u8], updated_ms: u64) -> tui_widgets::Sessi
 fn launch_130x48(st: &mut Stats) {
     mut app := tui_app::AppController::new(130, 48);
     prefs(&mut app);
-    app.model.cwd = "/home/u/agent".bytes().copy();
+    app.model.cwd = "/home/u/agent".bytes().to_vec();
     app.model.sessions.push(srow(3, "older work", "/home/u/other", 1000));
     app.model.sessions.push(srow(4, "newest elsewhere", "/home/u/other", 3000));
     app.model.sessions.push(srow(5, "here work", "/home/u/agent", 2000));
@@ -286,10 +286,10 @@ fn launch_130x48(st: &mut Stats) {
     check(st, "wide launch column", lay.launch && (lay.composer_w == 84) && (lay.composer_x == 23) && (row(&app, lay.hero_y.u64()).trim() == "B O R G"));
     type_str(&mut app, "/resume\r");
     frame(&mut app, 5001);
-    (two, full, sel) := match &app.model.picker { Some(p) => (p.two_pane, (p.frame.w == 126) && (p.frame.h == 46), p.selected_id()), None => (false, false, u8[]) };
+    (two, full, sel) := match &app.model.picker { Some(p) => (p.two_pane, (p.frame.w == 126) && (p.frame.h == 46), p.selected_id()), None => (false, false, []u8()) };
     check(st, "Resume is near-fullscreen and two-pane at 130 columns", picker_is(&app, .Resume) && two && full && (find_row(&app, "Resume session") == Some(1)) && (find_row(&app, "Filter sessions by title") == Some(2)) && (find_row(&app, "Enter resume") == Some(46)));
     here := find_row(&app, "CURRENT DIRECTORY") ?? 99;
-    check(st, "the current directory comes first, then the rest by recency", (sel == tui_app::format_uuid(&u8[5; 16])) && (here < (find_row(&app, "ALL DIRECTORIES") ?? 0)) && ((find_row(&app, "newest elsewhere") ?? 99) < (find_row(&app, "older work") ?? 0)));
+    check(st, "the current directory comes first, then the rest by recency", (sel == tui_app::format_uuid(&[]u8[5; 16])) && (here < (find_row(&app, "ALL DIRECTORIES") ?? 0)) && ((find_row(&app, "newest elsewhere") ?? 99) < (find_row(&app, "older work") ?? 0)));
     reply := json::parse("[{\"session_id\":\"05050505-0505-0505-0505-050505050505\",\"title\":\"here work\",\"cwd\":\"/home/u/agent\",\"model\":\"opus\",\"latest_prompt\":\"fix it\",\"latest_response\":\"**Fixed** the resume menu\",\"updated_ms\":2000}]") ?? panic("json");
     app.on_rpc_reply("sessions.list", true, &reply);
     frame(&mut app, 5002);
@@ -307,7 +307,7 @@ fn launch_130x48(st: &mut Stats) {
     one := match &narrow.model.picker { Some(p) => !p.two_pane && (p.frame.h == 54), None => false };
     check(st, "Resume is one full-height pane on a vertical half-screen", one && find_row(&narrow, "older work").is_some() && find_row(&narrow, "Filter sessions").is_some() && find_row(&narrow, "Enter resume").is_some());
     type_str(&mut narrow, "\r");
-    check(st, "Enter resumes the session", (narrow.session_id == u8[3; 16]) && (narrow.subscribe == u8[3; 16]) && (tag(&narrow) == 0));
+    check(st, "Enter resumes the session", (narrow.session_id == []u8[3; 16]) && (narrow.subscribe == []u8[3; 16]) && (tag(&narrow) == 0));
 }
 
 // The OG chat: the transcript from row 0 (no header), a blank row, the status row, the composer
@@ -371,8 +371,8 @@ fn runs_and_cards(st: &mut Stats) {
     header(&mut app);
     mut t1 := tui_widgets::Item::tool(10, "run", "cargo test", tui_render::TOOL_SUCCEEDED);
     t1.at_ms = 1700000120000;
-    t1.input = "cargo test".bytes().copy();
-    t1.output = "test result: ok".bytes().copy();
+    t1.input = "cargo test".bytes().to_vec();
+    t1.output = "test result: ok".bytes().to_vec();
     t1.elapsed_ms = 65000;
     app.model.items.push(t1);
     mut t2 := tui_widgets::Item::tool(11, "edit_file", "src/lib.rs", tui_render::TOOL_FAILED);
@@ -381,11 +381,11 @@ fn runs_and_cards(st: &mut Stats) {
     app.model.items.push(t2);
     app.model.items.push(tui_widgets::Item::message(.Assistant, 13, "between"));
     mut single := tui_widgets::Item::tool(12, "grep", "TODO", tui_render::TOOL_SUCCEEDED);
-    single.output = "a.rs:1: TODO".bytes().copy();
+    single.output = "a.rs:1: TODO".bytes().to_vec();
     app.model.items.push(single);
     app.model.items.push(tui_widgets::Item::message(.Assistant, 15, "next"));
     mut th := tui_widgets::Item::new(.Thinking, 14);
-    th.text = "**Pondering**\nthe options".bytes().copy();
+    th.text = "**Pondering**\nthe options".bytes().to_vec();
     app.model.items.push(th);
     app.model.settings.values.tool_click_inline = true;
     frame(&mut app, 1000);
@@ -416,8 +416,8 @@ fn runs_and_cards(st: &mut Stats) {
     check(st, "clicking reasoning expands it", app.model.items[5].expanded && find_row(&app, "the options").is_some());
 
     // The agents pill opens the team drawer.
-    app.model.team.push(tui_widgets::TeamRow::basic(u8[1; 16], "explorer".bytes().copy(), "opus".bytes().copy(), tui_widgets::TURN_RUNNING, u8[]));
-    app.model.team.push(tui_widgets::TeamRow::basic(u8[2; 16], "reviewer".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_AWAITING_INPUT, u8[]));
+    app.model.team.push(tui_widgets::TeamRow::basic([]u8[1; 16], "explorer".bytes().to_vec(), "opus".bytes().to_vec(), tui_widgets::TURN_RUNNING, []u8()));
+    app.model.team.push(tui_widgets::TeamRow::basic([]u8[2; 16], "reviewer".bytes().to_vec(), "sonnet".bytes().to_vec(), tui_widgets::TURN_AWAITING_INPUT, []u8()));
     app.state.dirty.mark(tui_state::DIRTY_STATUS);
     frame(&mut app, 1006);
     sy := app.model.layout.status_y.u64();
@@ -483,7 +483,7 @@ fn approval_event_with(session: &[u8], token: &[u8], title: &[u8], detail: &[u8]
     mut b := borg_proto::Builder::new();
     r := borg_proto::ApprovalRequestedBuilder::init_root(&mut b) ?? panic("init");
     r.set_session_id(&mut b, session) ?? panic("sid");
-    r.set_approval_id(&mut b, &u8[7; 16]) ?? panic("aid");
+    r.set_approval_id(&mut b, &[]u8[7; 16]) ?? panic("aid");
     r.set_turn_id(&mut b, 42) ?? panic("turn");
     r.set_title(&mut b, title) ?? panic("title");
     r.set_detail(&mut b, detail) ?? panic("detail");
@@ -493,10 +493,10 @@ fn approval_event_with(session: &[u8], token: &[u8], title: &[u8], detail: &[u8]
     r.set_tool_name(&mut b, tool) ?? panic("tool");
     b.finish(borg_proto::Kind::ApprovalRequested.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::ApprovalRequested.u32());
-    ev.session_id = session.copy();
-    ev.approval_id = u8[7; 16];
+    ev.session_id = session.to_vec();
+    ev.approval_id = []u8[7; 16];
     ev.turn_id = 42;
-    ev.capnp = b.bytes().copy();
+    ev.capnp = b.bytes().to_vec();
     return ev;
 }
 
@@ -516,9 +516,9 @@ fn commit_event(session: &[u8], block_id: u64, text: &[u8]) -> tui_app::ClientEv
     md.set_text(&mut b, text) ?? panic("text");
     b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
-    ev.session_id = session.copy();
+    ev.session_id = session.to_vec();
     ev.block_id = block_id;
-    ev.capnp = b.bytes().copy();
+    ev.capnp = b.bytes().to_vec();
     return ev;
 }
 
@@ -533,8 +533,8 @@ fn checkpoint_event(session: &[u8], block_id: u64, cp: &[u8]) -> tui_app::Client
     c.set_label(&mut b, "before edit") ?? panic("label");
     b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
-    ev.session_id = session.copy();
-    ev.capnp = b.bytes().copy();
+    ev.session_id = session.to_vec();
+    ev.capnp = b.bytes().to_vec();
     return ev;
 }
 
@@ -548,14 +548,14 @@ fn delta_event(session: &[u8], block_id: u64, text: &[u8]) -> tui_app::ClientEve
     r.set_text(&mut b, text) ?? panic("text");
     b.finish(borg_proto::Kind::RenderBlockDelta.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockDelta.u32());
-    ev.session_id = session.copy();
-    ev.capnp = b.bytes().copy();
+    ev.session_id = session.to_vec();
+    ev.capnp = b.bytes().to_vec();
     return ev;
 }
 
 fn turn_event(session: &[u8], state: u16) -> tui_app::ClientEvent {
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::TurnStateChanged.u32());
-    ev.session_id = session.copy();
+    ev.session_id = session.to_vec();
     ev.turn_id = 42;
     ev.state = state.u32();
     return ev;
@@ -885,13 +885,13 @@ fn paste_and_drafts(st: &mut Stats) {
     p := borg_proto::SendPrompt::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
     check(st, "the chip expands on submit", p.text_bytes() == "see a\nb\nc\nd\ne ok");
     bad_png := f"{dir}/trunc.png";
-    fs::write(bad_png.bytes(), &u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0]) ?? ();
+    fs::write(bad_png.bytes(), &[]u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0]) ?? ();
     type_str(&mut app, "\x1b[200~");
     type_str(&mut app, bad_png.bytes());
     type_str(&mut app, "\x1b[201~");
     check(st, "a truncated PNG path is rejected instead of attaching corrupt bytes", (app.state.composer.attachments.len() == 0) && (app.model.notice.len() != 0));
     png := f"{dir}/shot.png";
-    valid_png := net_http::base64_decode(b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==") ?? u8[];
+    valid_png := net_http::base64_decode(b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==") ?? []u8();
     fs::write(png.bytes(), &valid_png) ?? ();
     type_str(&mut app, "\x1b[200~");
     type_str(&mut app, png.bytes());
@@ -902,23 +902,23 @@ fn paste_and_drafts(st: &mut Stats) {
     // Drafts: saved a second after the last edit, restored per cwd/session, cleared on submit.
     drafts := f"{dir}/drafts";
     mut d := tui_app::AppController::new(80, 24);
-    d.draft_dir = drafts.bytes().copy();
-    d.model.cwd = "/w".bytes().copy();
+    d.draft_dir = drafts.bytes().to_vec();
+    d.model.cwd = "/w".bytes().to_vec();
     d.now_ms = 1000;
     type_str(&mut d, "half a thought");
     check(st, "an edit schedules the draft save", (d.draft_due_ms == 2000) && (d.next_timeout(1000) == 1000));
     d.tick(2001);
     d.flush_files();
     key0 := tui_select::draft_key("/w", "");
-    check(st, "the draft is saved", (d.draft_due_ms == 0) && ((tui_select::load_draft(drafts.bytes(), &key0) ?? u8[]) == "half a thought"));
+    check(st, "the draft is saved", (d.draft_due_ms == 0) && ((tui_select::load_draft(drafts.bytes(), &key0) ?? []u8()) == "half a thought"));
     mut e := tui_app::AppController::new(80, 24);
-    e.draft_dir = drafts.bytes().copy();
-    e.model.cwd = "/w".bytes().copy();
+    e.draft_dir = drafts.bytes().to_vec();
+    e.model.cwd = "/w".bytes().to_vec();
     e.load_draft();
     check(st, "a new view restores it", e.state.composer.text == "half a thought");
     mut other := tui_app::AppController::new(80, 24);
-    other.draft_dir = drafts.bytes().copy();
-    other.model.cwd = "/elsewhere".bytes().copy();
+    other.draft_dir = drafts.bytes().to_vec();
+    other.model.cwd = "/elsewhere".bytes().to_vec();
     other.load_draft();
     check(st, "drafts are per cwd", other.state.composer.is_empty());
     type_str(&mut e, "\r");
@@ -961,7 +961,7 @@ fn keys_and_slash(st: &mut Stats) {
     frame(&mut app, 1002);
     check(st, "the first prompt leaves the launch screen", !app.model.layout.launch && (app.model.layout.composer_h == 3));
     mut ack := tui_app::ClientEvent::new(ffi_client::BorgEventType::CommandAck.u32());
-    ack.cmd_id = app.outbox[0].cmd_id.copy();
+    ack.cmd_id = app.outbox[0].cmd_id.clone();
     ack.result_id = sid();
     app.ingest(&ack);
     check(st, "ack adopts the session and sends the prompt", (app.session_id == sid()) && (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::SendPrompt.u8().u32()));
@@ -993,18 +993,18 @@ fn keys_and_slash(st: &mut Stats) {
     check(st, "Esc pops the overlay", tag(&app) == 0);
     type_str(&mut app, "/undo\r");
     check(st, "nothing to undo yet", app.model.notice == "Nothing to undo");
-    app.ingest(&checkpoint_event(&sid(), 500, &u8[9; 16]));
+    app.ingest(&checkpoint_event(&sid(), 500, &[]u8[9; 16]));
     check(st, "checkpoint indexed", app.model.checkpoints.len() == 1);
     type_str(&mut app, "/undo\r");
     check(st, "/undo opens the rewind picker", (tag(&app) == 4) && picker_is(&app, .Rewind));
     type_str(&mut app, "\r");
     check(st, "choosing a checkpoint sends UndoTo", last_cmd(&app) == borg_proto::Kind::UndoTo.u8().u32());
     u := borg_proto::UndoTo::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
-    check(st, "UndoTo carries the checkpoint", (u.checkpoint_id() == u8[9; 16]) && (u.session_id() == sid()));
+    check(st, "UndoTo carries the checkpoint", (u.checkpoint_id() == []u8[9; 16]) && (u.session_id() == sid()));
     type_str(&mut app, "/redo\r");
     check(st, "/redo sends RedoTo", last_cmd(&app) == borg_proto::Kind::RedoTo.u8().u32());
     rd := borg_proto::RedoTo::decode(lane_of(app.outbox[1].kind), &app.outbox[1].capnp) ?? panic("decode");
-    check(st, "RedoTo carries the same checkpoint", rd.checkpoint_id() == u8[9; 16]);
+    check(st, "RedoTo carries the same checkpoint", rd.checkpoint_id() == []u8[9; 16]);
     type_str(&mut app, "/redo\r");
     check(st, "nothing left to redo", (app.outbox.len() == 2) && (app.model.notice == "Nothing to redo"));
     type_str(&mut app, "/model claude-opus-5-6@high\r");
@@ -1033,10 +1033,10 @@ fn keys_and_slash(st: &mut Stats) {
     frame(&mut app, 2200);
     check(st, "it lists the session", find_row(&app, "other").is_some());
     type_str(&mut app, "\r");
-    check(st, "Enter switches session and subscribes", (app.session_id == u8[3; 16]) && (app.subscribe == u8[3; 16]) && (tag(&app) == 0));
-    sub := tui_app::encode_subscribe(&u8[3; 16], None) ?? panic("sub");
+    check(st, "Enter switches session and subscribes", (app.session_id == []u8[3; 16]) && (app.subscribe == []u8[3; 16]) && (tag(&app) == 0));
+    sub := tui_app::encode_subscribe(&[]u8[3; 16], None) ?? panic("sub");
     ss := borg_proto::SubscribeSession::decode(lane_of(borg_proto::Kind::SubscribeSession.u8().u32()), &sub) ?? panic("decode");
-    check(st, "SubscribeSession encodes", (ss.session_id() == u8[3; 16]) && ss.want_snapshot());
+    check(st, "SubscribeSession encodes", (ss.session_id() == []u8[3; 16]) && ss.want_snapshot());
     app.model.items.push(tui_widgets::Item::message(.Assistant, 1, "x"));
     type_str(&mut app, "/clear\r");
     check(st, "/clear empties the transcript", app.model.items.len() == 0);
@@ -1083,7 +1083,7 @@ fn pickers(st: &mut Stats) {
     frame(&mut app, 1003);
     y := find_row(&app, "/resume") ?? 0;
     hover(&mut app, 30, y);
-    sel := match &app.model.picker { Some(p) => p.selected_id(), None => u8[] };
+    sel := match &app.model.picker { Some(p) => p.selected_id(), None => []u8() };
     check(st, "hover selects the row", sel == "/resume");
     app.handle_event(mouse(.Down, .Left, 0, 0));
     check(st, "a click outside dismisses", app.model.picker.is_none() && (tag(&app) == 0));
@@ -1121,7 +1121,7 @@ fn pickers(st: &mut Stats) {
     fs::create_dir_all(f"{dir}/src".bytes()) ?? ();
     fs::write(f"{dir}/src/main.rs".bytes(), "fn main() {}") ?? ();
     fs::write(f"{dir}/README.md".bytes(), "hi") ?? ();
-    app.model.cwd = dir.bytes().copy();
+    app.model.cwd = dir.bytes().to_vec();
     app.outbox.clear();
     type_str(&mut app, "see @mai");
     frame(&mut app, 1006);
@@ -1135,7 +1135,7 @@ fn pickers(st: &mut Stats) {
 fn pills_and_tooltips(st: &mut Stats) {
     mut app := scenario(88, 56);
     prefs(&mut app);
-    app.model.header.model = "opus".bytes().copy();
+    app.model.header.model = "opus".bytes().to_vec();
     frame(&mut app, 1000);
     mp := pill(&app, .Model) ?? panic("model pill");
     check(st, "the model pill is on the status row", mp.y == app.model.layout.status_y);
@@ -1252,7 +1252,7 @@ fn cursor_and_settings(st: &mut Stats) {
 fn proto_round_trip(st: &mut Stats) {
     mut app := tui_app::AppController::new(80, 24);
     app.session_id = sid();
-    mut token := u8[];
+    mut token := []u8();
     for k in 256 {
         token.push((k * 7 + 3).wrap_u8());
     }
@@ -1274,7 +1274,7 @@ fn proto_round_trip(st: &mut Stats) {
     check(st, "y approves", (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::ApproveAction.u8().u32()) && app.model.approval.is_none());
     a := borg_proto::ApproveAction::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
     check(st, "ApproveAction echoes the token verbatim", (a.confirmation_token().len() == 256) && (a.confirmation_token() == token));
-    check(st, "ApproveAction ids and decision", (a.approval_id() == u8[7; 16]) && (a.session_id() == sid()) && (a.decision().u16() == borg_proto::APPROVAL_DECISION_APPROVE_ONCE));
+    check(st, "ApproveAction ids and decision", (a.approval_id() == []u8[7; 16]) && (a.session_id() == sid()) && (a.decision().u16() == borg_proto::APPROVAL_DECISION_APPROVE_ONCE));
     check(st, "modal closed after deciding", tui_widgets::top_overlay(&app.state).0 == 0);
     app.ingest(&approval_event(&sid(), &token[0..16]));
     type_str(&mut app, "\x1b[27u");
@@ -1285,11 +1285,11 @@ fn proto_round_trip(st: &mut Stats) {
     mut reject := connected_app(80, 24);
     reject.session_id = sid();
     reject.model.items.push(tui_widgets::Item::message(.Assistant, 1, "working"));
-    mut title_limit := u8[];
+    mut title_limit := []u8();
     for i in 247 { title_limit.push(b't'); }
-    mut detail_limit := u8[];
+    mut detail_limit := []u8();
     for i in 7997 { detail_limit.push(b'd'); }
-    mut tool_limit := u8[];
+    mut tool_limit := []u8();
     for i in 117 { tool_limit.push(b'n'); }
     reject.ingest(&approval_event_with(&sid(), &token, &title_limit, b"Run safe", b"bash"));
     reject.ingest(&approval_event_with(&sid(), &token, b"Run safe", &detail_limit, b"bash"));
@@ -1300,7 +1300,7 @@ fn proto_round_trip(st: &mut Stats) {
     mut paged := connected_app(80, 24);
     paged.session_id = sid();
     paged.model.items.push(tui_widgets::Item::message(.Assistant, 1, "working"));
-    mut long_detail := u8[];
+    mut long_detail := []u8();
     for i in 30 {
         long_detail.append(&f"detail line {i}");
         long_detail.push(b'\n');
@@ -1321,16 +1321,16 @@ fn proto_round_trip(st: &mut Stats) {
     cs := tui_app::encode_create_session(&id, "/tmp", "t", "opus") ?? panic("create");
     c := borg_proto::CreateSession::decode(lane_of(borg_proto::Kind::CreateSession.u8().u32()), &cs) ?? panic("decode");
     check(st, "CreateSession round-trips", (c.cwd_bytes() == "/tmp") && (c.client_cmd_id() == id));
-    ps := tui_app::encode_provide_secret(&id, &sid(), &u8[5; 16], "s3cret", true) ?? panic("secret");
+    ps := tui_app::encode_provide_secret(&id, &sid(), &[]u8[5; 16], "s3cret", true) ?? panic("secret");
     p := borg_proto::ProvideSecret::decode(lane_of(borg_proto::Kind::ProvideSecret.u8().u32()), &ps) ?? panic("decode");
     check(st, "ProvideSecret round-trips", (p.secret() == "s3cret") && p.remember());
     sw := tui_app::encode_switch_model(&id, &sid(), "opus", "high") ?? panic("model");
     cfg := borg_proto::ConfigureSession::decode(lane_of(borg_proto::Kind::ConfigureSession.u8().u32()), &sw) ?? panic("decode");
     check(st, "SwitchModel (ConfigureSession) round-trips", (cfg.model_bytes() == "opus") && (cfg.effort_bytes() == "high"));
     mut rejected := false;
-    tui_app::encode_approve_action(&id, &sid(), &u8[7; 16], 1, "short") ?? {
+    tui_app::encode_approve_action(&id, &sid(), &[]u8[7; 16], 1, "short") ?? {
         rejected = true;
-        u8[]
+        []u8()
     };
     check(st, "short token rejected by the schema", rejected);
 
@@ -1338,14 +1338,14 @@ fn proto_round_trip(st: &mut Stats) {
     app.model.items.clear();
     app.ingest(&commit_event(&sid(), 9, "first"));
     app.ingest(&commit_event(&sid(), 9, "second"));
-    app.ingest(&commit_event(&u8[4; 16], 10, "other session"));
+    app.ingest(&commit_event(&[]u8[4; 16], 10, "other session"));
     check(st, "commit upserts by block id", (app.model.items.len() == 1) && (app.model.items[0].text == "second"));
 }
 
 // ---- a real borg_client cache ----
 
-fn identity_bytes(id: u64, private: bool) -> u8[] {
-    mut out := u8[0; 2648];
+fn identity_bytes(id: u64, private: bool) -> []u8 {
+    mut out := []u8[0; 2648];
     mut n := ffi_crypto::SizeOut { val: 0 };
     unsafe {
         if private {
@@ -1354,7 +1354,7 @@ fn identity_bytes(id: u64, private: bool) -> u8[] {
             ffi_crypto::borg_identity_serialize_public(id, &mut out, &mut n);
         }
     }
-    return out[0..n.val].copy();
+    return out[0..n.val].to_vec();
 }
 
 fn open(db: &[u8], private: &[u8], host: &[u8], psk: &[u8]) -> u64 {
@@ -1383,7 +1383,7 @@ fn client_smoke(st: &mut Stats) {
     db := tui_app::cstring(f"{dir}/client.db".bytes());
     mut a := ffi_crypto::PtrOut { val: 0 };
     mut b := ffi_crypto::PtrOut { val: 0 };
-    mut psk := u8[0; 32];
+    mut psk := []u8[0; 32];
     unsafe {
         ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut a);
         ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut b);
@@ -1464,16 +1464,16 @@ fn chunk_event(tid: &[u8], offset: u64, total: u64, data: &[u8]) -> tui_app::Cli
     r.set_data(&mut b, data) ?? panic("data");
     b.finish(borg_proto::Kind::BlobChunkEvt.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::BlobChunk.u32());
-    ev.capnp = b.bytes().copy();
+    ev.capnp = b.bytes().to_vec();
     return ev;
 }
 
 // The newest pending call to `method`.
-fn pending_id(app: &tui_app::AppController, method: &[u8]) -> u8[] {
-    mut id := u8[];
+fn pending_id(app: &tui_app::AppController, method: &[u8]) -> []u8 {
+    mut id := []u8();
     for p in &app.rpcs {
         if p.method == method {
-            id = p.req_id.copy();
+            id = p.req_id.clone();
         }
     }
     return id;
@@ -1495,35 +1495,35 @@ fn reply(app: &mut tui_app::AppController, method: &[u8], body: &[u8], piece: u6
 }
 
 fn answer(app: &mut tui_app::AppController, method: &[u8], result: &[u8]) -> bool {
-    mut body := "{\"ok\":true,\"result\":".bytes().copy();
+    mut body := "{\"ok\":true,\"result\":".bytes().to_vec();
     body.append(result);
     body.push(125);
     return reply(app, method, &body, 37);
 }
 
 fn refuse(app: &mut tui_app::AppController, method: &[u8], error: &[u8]) -> bool {
-    mut body := "{\"ok\":false,\"error\":\"".bytes().copy();
+    mut body := "{\"ok\":false,\"error\":\"".bytes().to_vec();
     body.append(error);
     body.append("\"}");
     return reply(app, method, &body, 1000);
 }
 
 struct Call {
-    method: u8[],
-    payload: u8[],
-    extension: u8[],
-    cmd_id: u8[]
+    method: []u8,
+    payload: []u8,
+    extension: []u8,
+    cmd_id: []u8
 }
 
 // The `borg.control` calls in the outbox, oldest first.
-fn calls(app: &tui_app::AppController) -> Call[] {
-    mut out := Call[];
+fn calls(app: &tui_app::AppController) -> []Call {
+    mut out := []Call();
     for o in &app.outbox {
         if o.kind != borg_proto::Kind::InvokeExtension.u8().u32() {
             continue;
         }
         m := borg_proto::InvokeExtension::decode(lane_of(o.kind), &o.capnp) ?? panic("decode");
-        out.push(Call { method: m.action_bytes().copy(), payload: m.payload().copy(), extension: m.extension_id_bytes().copy(), cmd_id: m.client_cmd_id().copy() });
+        out.push(Call { method: m.action_bytes().to_vec(), payload: m.payload().to_vec(), extension: m.extension_id_bytes().to_vec(), cmd_id: m.client_cmd_id().to_vec() });
     }
     return out;
 }
@@ -1539,15 +1539,15 @@ fn count_calls(app: &tui_app::AppController, method: &[u8]) -> u64 {
 }
 
 // A string member of the newest call to `method`'s params.
-fn param(app: &tui_app::AppController, method: &[u8], key: &[u8]) -> u8[] {
-    mut out := u8[];
+fn param(app: &tui_app::AppController, method: &[u8], key: &[u8]) -> []u8 {
+    mut out := []u8();
     for c in calls(app) {
         if c.method == method {
             v := json::parse(&c.payload) ?? panic("params");
             k := key.to_str() ?? "";
             out = match v.get(k) {
-                Some(x) => match x.as_str() { Some(s) => s.bytes().copy(), None => json::to_text(x).bytes().copy() },
-                None => u8[]
+                Some(x) => match x.as_str() { Some(s) => s.bytes().to_vec(), None => json::to_text(x).bytes().to_vec() },
+                None => []u8()
             };
         }
     }
@@ -1583,9 +1583,9 @@ fn rpc_client(st: &mut Stats) {
     welcome(&mut launch);
     cs_launch := calls(&launch);
     check(st, "the choice reaches borgd before defaults load", (cs_launch.len() == 2) && (cs_launch[0].method == "settings.set") && (param(&launch, "settings.set", "value") == "gpt-6.3-astra") && (cs_launch[1].method == "settings.get"));
-    off.state.composer.paste_chip("one\ntwo".bytes().copy(), 2);
-    off.state.composer.image_chip(u8[1, 2, 3]);
-    draft := off.state.composer.text.copy();
+    off.state.composer.paste_chip("one\ntwo".bytes().to_vec(), 2);
+    off.state.composer.image_chip([]u8[1, 2, 3]);
+    draft := off.state.composer.text.clone();
     off.submit();
     check(st, "before Welcome Enter retains draft and attachments", !off.connected() && off.model.connecting && (off.outbox.len() == 0) && (off.state.composer.text == draft) && (off.state.composer.attachments.len() == 2));
     link.state = ffi_client::BorgLinkState::Backoff.u32();
@@ -1601,8 +1601,8 @@ fn rpc_client(st: &mut Stats) {
     check(st, "InvokeExtension rides lane L1 as a mutating command", (lane_of(app.outbox[0].kind) == 1) && (app.outbox[0].cmd_id == cs[0].cmd_id) && (app.rpcs.len() == 1) && (app.rpcs[0].req_id == cs[0].cmd_id));
 
     // The reply in many BlobChunkEvt pieces, one of them repeated.
-    id := app.rpcs[0].req_id.copy();
-    mut body := "{\"ok\":true,\"result\":".bytes().copy();
+    id := app.rpcs[0].req_id.clone();
+    mut body := "{\"ok\":true,\"result\":".bytes().to_vec();
     body.append(SETTINGS_JSON);
     body.push(125);
     app.ingest(&chunk_event(&id, 0, body.len(), body[0..100]));
@@ -1627,9 +1627,9 @@ fn rpc_client(st: &mut Stats) {
     check(st, "Settings stay closed while logins exist", tui_widgets::top_overlay(&app.state).0 == 0);
 
     // Image blobs reassemble as before, beside RPC replies.
-    app.blob_rx.push(tui_app::BlobRx { transfer_id: u8[5; 16], blob_id: u8[6; 32], total_len: 0, data: u8[] });
-    app.ingest(&chunk_event(&u8[5; 16], 0, 6, "imag"));
-    app.ingest(&chunk_event(&u8[5; 16], 4, 6, "e!"));
+    app.blob_rx.push(tui_app::BlobRx { transfer_id: []u8[5; 16], blob_id: []u8[6; 32], total_len: 0, data: []u8() });
+    app.ingest(&chunk_event(&[]u8[5; 16], 0, 6, "imag"));
+    app.ingest(&chunk_event(&[]u8[5; 16], 4, 6, "e!"));
     check(st, "image blobs still reassemble", (app.blob_cache.len() == 1) && (app.blob_cache[0].data == "image!") && (app.blob_rx.len() == 0));
 
     // An empty reply, a refusal and a rejected command each end their call.
@@ -1644,7 +1644,7 @@ fn rpc_client(st: &mut Stats) {
     app.outbox.clear();
     app.call_rpc("remote.status", "{}");
     mut ack := tui_app::ClientEvent::new(ffi_client::BorgEventType::CommandAck.u32());
-    ack.cmd_id = app.outbox[0].cmd_id.copy();
+    ack.cmd_id = app.outbox[0].cmd_id.clone();
     ack.ack_status = borg_proto::ACK_STATUS_REJECTED.u32();
     app.ingest(&ack);
     check(st, "a rejected call fails instead of hanging", (app.rpcs.len() == 0) && (app.model.notice == "borgd does not serve this request"));
@@ -1672,7 +1672,7 @@ fn rpc_client(st: &mut Stats) {
     // Local daemon version mismatch surfaces a warning notice once and clears on match.
     mut vm := connected_app(100, 30);
     vm.local_daemon = true;
-    vm.client_version = "0.27.1".bytes().copy();
+    vm.client_version = "0.27.1".bytes().to_vec();
     welcome(&mut vm);
     answer(&mut vm, "daemon.status", "{\"version\":\"0.25.14\",\"self_update_enabled\":false}");
     notice_s := vm.model.notice.to_text_lossy();
@@ -1695,9 +1695,9 @@ fn notice_event(session: &[u8], block_id: u64, code: &[u8], text: &[u8]) -> tui_
     n.set_text(&mut b, text) ?? panic("text");
     b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
-    ev.session_id = session.copy();
+    ev.session_id = session.to_vec();
     ev.block_id = block_id;
-    ev.capnp = b.bytes().copy();
+    ev.capnp = b.bytes().to_vec();
     return ev;
 }
 
@@ -1710,7 +1710,7 @@ fn goal_action(app: &tui_app::AppController) -> u16 {
 // The OG slash commands: each listed one is handled, and the goal, connect, queue, compact and
 // plan commands reach borgd as the right command or call.
 fn og_commands(st: &mut Stats) {
-    mut unhandled := u8[];
+    mut unhandled := []u8();
     for o in &tui_chrome::slash_commands() {
         mut app := connected_app(100, 30);
         app.session_id = sid();
@@ -1819,7 +1819,7 @@ fn settings_flow(st: &mut Stats) {
 
     // Every action is a borg.control call; model and effort also reconfigure the session.
     app.outbox.clear();
-    app.settings_action(.SetEffort("xhigh".bytes().copy()));
+    app.settings_action(.SetEffort("xhigh".bytes().to_vec()));
     check(st, "SetEffort -> settings.set + ConfigureSession", (param(&app, "settings.set", "key") == "effort") && (param(&app, "settings.set", "value") == "xhigh") && has_cmd(&app, .ConfigureSession));
     cfg := borg_proto::ConfigureSession::decode(lane_of(app.outbox[1].kind), &app.outbox[1].capnp) ?? panic("decode");
     check(st, "the session gets only the effort", cfg.has_effort() && (cfg.effort_bytes() == "xhigh") && !cfg.has_model());
@@ -1828,26 +1828,26 @@ fn settings_flow(st: &mut Stats) {
     check(st, "SetSpeed(Fast) turns ultrafast off and fast on", (count_calls(&app, "settings.set") == 2) && (param(&app, "settings.set", "key") == "fast") && (param(&app, "settings.set", "value") == "true"));
     app.settings_action(.SetAccess(.Manual));
     check(st, "SetAccess(Manual)", (param(&app, "settings.set", "key") == "access") && (param(&app, "settings.set", "value") == "2"));
-    app.settings_action(.SetConfig(tui_settings::ConfigChange { key: "running_sweeps".bytes().copy(), value: "false".bytes().copy() }));
+    app.settings_action(.SetConfig(tui_settings::ConfigChange { key: "running_sweeps".bytes().to_vec(), value: "false".bytes().to_vec() }));
     check(st, "SetConfig -> settings.set", param(&app, "settings.set", "key") == "running_sweeps");
-    app.settings_action(.SwitchAccount(tui_settings::LoginRef { lane: tui_settings::LANE_CLAUDE, kind: .Subscription, account: "work".bytes().copy() }));
+    app.settings_action(.SwitchAccount(tui_settings::LoginRef { lane: tui_settings::LANE_CLAUDE, kind: .Subscription, account: "work".bytes().to_vec() }));
     check(st, "SwitchAccount -> accounts.switch", (param(&app, "accounts.switch", "lane") == "claude") && (param(&app, "accounts.switch", "kind") == "subscription") && (param(&app, "accounts.switch", "account") == "work"));
-    app.settings_action(.AddKeyAccount(tui_settings::KeyLogin { lane: tui_settings::LANE_OPENROUTER, kind: .ApiKey, account: "Profile 2".bytes().copy(), key: "sk-or-1".bytes().copy() }));
+    app.settings_action(.AddKeyAccount(tui_settings::KeyLogin { lane: tui_settings::LANE_OPENROUTER, kind: .ApiKey, account: "Profile 2".bytes().to_vec(), key: "sk-or-1".bytes().to_vec() }));
     check(st, "AddKeyAccount -> accounts.add_key", (param(&app, "accounts.add_key", "lane") == "openrouter") && (param(&app, "accounts.add_key", "api_key") == "sk-or-1"));
-    app.settings_action(.RemoveAccount(tui_settings::LoginRef { lane: tui_settings::LANE_CODEX, kind: .ApiKey, account: "old".bytes().copy() }));
+    app.settings_action(.RemoveAccount(tui_settings::LoginRef { lane: tui_settings::LANE_CODEX, kind: .ApiKey, account: "old".bytes().to_vec() }));
     check(st, "RemoveAccount -> accounts.remove", (param(&app, "accounts.remove", "lane") == "openai") && (param(&app, "accounts.remove", "kind") == "api_key"));
     app.settings_action(.SetAccountStrategy(tui_settings::StrategyChange { lane: tui_settings::LANE_CLAUDE, strategy: tui_settings::STRATEGY_HEADROOM }));
     check(st, "SetAccountStrategy -> accounts.strategy", param(&app, "accounts.strategy", "strategy") == "headroom");
-    app.settings_action(.RedeemBankedReset(tui_settings::LoginRef { lane: tui_settings::LANE_CLAUDE, kind: .Subscription, account: "default".bytes().copy() }));
+    app.settings_action(.RedeemBankedReset(tui_settings::LoginRef { lane: tui_settings::LANE_CLAUDE, kind: .Subscription, account: "default".bytes().to_vec() }));
     check(st, "RedeemBankedReset -> usage.redeem_reset", param(&app, "usage.redeem_reset", "account") == "default");
-    app.settings_action(.SaveCustomProvider(tui_settings::ProviderDraft { original: u8[], provider: tui_settings::CustomProvider { id: "local".bytes().copy(), name: "Local".bytes().copy(), base_url: "http://x/v1".bytes().copy(), api_format: "openai".bytes().copy(), api_key: "sk-1".bytes().copy(), stored_key: false, models: tui_settings::CustomModel[], logins: tui_settings::CustomLogin[] }, replace_auth: true }));
+    app.settings_action(.SaveCustomProvider(tui_settings::ProviderDraft { original: []u8(), provider: tui_settings::CustomProvider { id: "local".bytes().to_vec(), name: "Local".bytes().to_vec(), base_url: "http://x/v1".bytes().to_vec(), api_format: "openai".bytes().to_vec(), api_key: "sk-1".bytes().to_vec(), stored_key: false, models: []tui_settings::CustomModel(), logins: []tui_settings::CustomLogin() }, replace_auth: true }));
     check(st, "SaveCustomProvider -> accounts.custom_provider.save", (param(&app, "accounts.custom_provider.save", "base_url") == "http://x/v1") && (param(&app, "accounts.custom_provider.save", "api_key") == "sk-1") && (param(&app, "accounts.custom_provider.save", "replace_auth") == "true") && (param(&app, "accounts.custom_provider.save", "headers") == ""));
-    app.settings_action(.SaveCustomProvider(tui_settings::ProviderDraft { original: "anthropic-co".bytes().copy(), provider: tui_settings::CustomProvider { id: "anthropic-co".bytes().copy(), name: "Anthropic Co".bytes().copy(), base_url: "https://api.example.test".bytes().copy(), api_format: "anthropic".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[tui_settings::CustomModel { id: "claude-x".bytes().copy(), name: "Claude X".bytes().copy(), context_window: 200000, max_output: 8192, thinking: true }], logins: tui_settings::CustomLogin[] }, replace_auth: false }));
+    app.settings_action(.SaveCustomProvider(tui_settings::ProviderDraft { original: "anthropic-co".bytes().to_vec(), provider: tui_settings::CustomProvider { id: "anthropic-co".bytes().to_vec(), name: "Anthropic Co".bytes().to_vec(), base_url: "https://api.example.test".bytes().to_vec(), api_format: "anthropic".bytes().to_vec(), api_key: []u8(), stored_key: true, models: []tui_settings::CustomModel[tui_settings::CustomModel { id: "claude-x".bytes().to_vec(), name: "Claude X".bytes().to_vec(), context_window: 200000, max_output: 8192, thinking: true }], logins: []tui_settings::CustomLogin() }, replace_auth: false }));
     check(st, "SaveCustomProvider preserves a non-OpenAI API format and model thinking", (param(&app, "accounts.custom_provider.save", "api_format") == "anthropic") && (param(&app, "accounts.custom_provider.save", "original") == "anthropic-co") && (param(&app, "accounts.custom_provider.save", "api_key") == "") && param(&app, "accounts.custom_provider.save", "models").find(b"\"thinking\":true") != None);
-    app.settings_action(.RemoveCustomProvider("local".bytes().copy()));
+    app.settings_action(.RemoveCustomProvider("local".bytes().to_vec()));
     // The provider form exposes API format as a native choice that updates the draft.
     mut screen := tui_settings::SettingsScreen::new();
-    screen.values.custom_providers.push(tui_settings::CustomProvider { id: "anthropic-co".bytes().copy(), name: "Anthropic Co".bytes().copy(), base_url: "https://api.example.test".bytes().copy(), api_format: "anthropic".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[], logins: tui_settings::CustomLogin[] });
+    screen.values.custom_providers.push(tui_settings::CustomProvider { id: "anthropic-co".bytes().to_vec(), name: "Anthropic Co".bytes().to_vec(), base_url: "https://api.example.test".bytes().to_vec(), api_format: "anthropic".bytes().to_vec(), api_key: []u8(), stored_key: true, models: []tui_settings::CustomModel(), logins: []tui_settings::CustomLogin() });
     screen.show_providers();
     if !screen.select(.ProviderEntry(0), 1000) { check(st, "provider form choice opens", false); return; }
     screen.handle_key(&tui_term::key(tui_term::KeyCode::Enter, 0), 1000);
@@ -1863,16 +1863,16 @@ fn settings_flow(st: &mut Stats) {
     check(st, "format choice sends no premature save", actions.len() == 0);
     if !screen.select(.ProviderSave, 1002) { check(st, "provider save is visible", false); return; }
     actions = screen.handle_key(&tui_term::key(tui_term::KeyCode::Enter, 0), 1003);
-    mut saved_format := u8[];
+    mut saved_format := []u8();
     match actions[0] {
-        .SaveCustomProvider(d) => { saved_format = d.provider.api_format.copy(); },
+        .SaveCustomProvider(d) => { saved_format = d.provider.api_format.clone(); },
         _ => {}
     }
     check(st, "format choice updates the provider draft", saved_format == "openai".bytes());
     // Clearing auth on a saved custom provider stages a replacement key field on the draft,
     // instead of leaving an immediate Add API key action that Save provider would wipe.
     mut clear_screen := tui_settings::SettingsScreen::new();
-    clear_screen.values.custom_providers.push(tui_settings::CustomProvider { id: "myco".bytes().copy(), name: "MyCo".bytes().copy(), base_url: "https://api.example.test".bytes().copy(), api_format: "openai".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[], logins: tui_settings::CustomLogin[tui_settings::CustomLogin { name: "old".bytes().copy(), active: true }] });
+    clear_screen.values.custom_providers.push(tui_settings::CustomProvider { id: "myco".bytes().to_vec(), name: "MyCo".bytes().to_vec(), base_url: "https://api.example.test".bytes().to_vec(), api_format: "openai".bytes().to_vec(), api_key: []u8(), stored_key: true, models: []tui_settings::CustomModel(), logins: []tui_settings::CustomLogin[tui_settings::CustomLogin { name: "old".bytes().to_vec(), active: true }] });
     clear_screen.show_providers();
     if !clear_screen.select(.ProviderEntry(0), 2000) { check(st, "clear-auth provider opens", false); return; }
     clear_screen.handle_key(&tui_term::key(tui_term::KeyCode::Enter, 0), 2000);
@@ -1894,7 +1894,7 @@ fn settings_flow(st: &mut Stats) {
     }
     check(st, "clear auth saves replace_auth without an immediate key add", clear_replaces);
     mut vibe_screen := tui_settings::SettingsScreen::new();
-    vibe_screen.values.lanes[tui_settings::LANE_MISTRAL_VIBE] = tui_settings::LaneView { strategy: tui_settings::STRATEGY_DRAIN, accounts: tui_settings::AccountView[tui_settings::AccountView { kind: .Subscription, name: "work".bytes().copy(), active: true, env: false, usage: false, windows: tui_settings::UsageWindow[], usage_detail: u8[], banked_count: 0, banked: tui_settings::BankedReset[], detail: u8[] }] };
+    vibe_screen.values.lanes[tui_settings::LANE_MISTRAL_VIBE] = tui_settings::LaneView { strategy: tui_settings::STRATEGY_DRAIN, accounts: []tui_settings::AccountView[tui_settings::AccountView { kind: .Subscription, name: "work".bytes().to_vec(), active: true, env: false, usage: false, windows: []tui_settings::UsageWindow(), usage_detail: []u8(), banked_count: 0, banked: []tui_settings::BankedReset(), detail: []u8() }] };
     vibe_screen.show_lane(tui_settings::LANE_MISTRAL_VIBE);
     mut vibe_add := false;
     mut vibe_renew := false;
@@ -1903,12 +1903,12 @@ fn settings_flow(st: &mut Stats) {
         if r.id == .LaneReSignIn(tui_settings::LANE_MISTRAL_VIBE) { vibe_renew = true; }
     }
     check(st, "Mistral Vibe offers a named Add subscription instead of an unnamed renew action", vibe_add && !vibe_renew);
-    app.settings_action(.AddCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k2".bytes().copy(), key: "sk-2".bytes().copy() }));
-    app.settings_action(.SwitchCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k2".bytes().copy(), key: u8[] }));
-    app.settings_action(.RemoveCustomKey(tui_settings::CustomKey { provider: "local".bytes().copy(), account: "k1".bytes().copy(), key: u8[] }));
+    app.settings_action(.AddCustomKey(tui_settings::CustomKey { provider: "local".bytes().to_vec(), account: "k2".bytes().to_vec(), key: "sk-2".bytes().to_vec() }));
+    app.settings_action(.SwitchCustomKey(tui_settings::CustomKey { provider: "local".bytes().to_vec(), account: "k2".bytes().to_vec(), key: []u8() }));
+    app.settings_action(.RemoveCustomKey(tui_settings::CustomKey { provider: "local".bytes().to_vec(), account: "k1".bytes().to_vec(), key: []u8() }));
     check(st, "custom keys and removal", (param(&app, "accounts.custom_provider.remove", "id") == "local") && (param(&app, "accounts.custom_key.add", "api_key") == "sk-2") && (param(&app, "accounts.custom_key.switch", "name") == "k2") && (param(&app, "accounts.custom_key.remove", "provider_id") == "local"));
-    app.settings_action(.SetPinnedModels(["a".bytes().copy(), "b".bytes().copy()]));
-    app.settings_action(.SetModelFallback(["c@high".bytes().copy()]));
+    app.settings_action(.SetPinnedModels(["a".bytes().to_vec(), "b".bytes().to_vec()]));
+    app.settings_action(.SetModelFallback(["c@high".bytes().to_vec()]));
     check(st, "pinned models and the fallback chain", (param(&app, "settings.set_pinned_models", "models") == "[\"a\",\"b\"]") && (param(&app, "settings.set_fallback_chain", "models") == "[\"c@high\"]"));
 
     // Replies refresh what Settings shows.
@@ -1921,14 +1921,14 @@ fn settings_flow(st: &mut Stats) {
     check(st, "settings.set replies update the values", app.model.settings.values.effort == "xhigh");
 
     // Picker and command actions.
-    app.model.models = ["claude-opus-5-6".bytes().copy(), "gpt-6-sol".bytes().copy()];
+    app.model.models = ["claude-opus-5-6".bytes().to_vec(), "gpt-6-sol".bytes().to_vec()];
     app.outbox.clear();
     app.settings_action(.OpenModelPicker);
     check(st, "OpenModelPicker opens the picker", picker_is(&app, .Model));
     type_str(&mut app, "gpt-6-sol\r");
     check(st, "choosing the default model sets it and the session", (param(&app, "settings.set", "value") == "gpt-6-sol") && has_cmd(&app, .ConfigureSession) && (app.model.header.model == "gpt-6-sol"));
     app.open_settings(false);
-    app.settings_action(.RunCommand("/mcp".bytes().copy()));
+    app.settings_action(.RunCommand("/mcp".bytes().to_vec()));
     check(st, "RunCommand closes Settings and runs it", (tui_widgets::top_overlay(&app.state).0 == 0) && (count_calls(&app, "mcp.status") == 1));
     answer(&mut app, "mcp.status", "{\"summary\":\"2 servers\",\"servers\":[{\"name\":\"fs\",\"transport\":\"stdio\",\"connected\":true,\"tool_count\":3,\"error\":\"\"},{\"name\":\"web\",\"transport\":\"http\",\"connected\":false,\"tool_count\":0,\"error\":\"refused\"}]}");
     check(st, "/mcp shows the servers", app.model.notice == "MCP: 2 servers · fs ✓ 3 tools · web ✗ refused");
@@ -1937,10 +1937,10 @@ fn settings_flow(st: &mut Stats) {
     check(st, "/lsp and /remote ask borgd", (count_calls(&app, "lsp.status") == 1) && (count_calls(&app, "remote.status") == 1));
     answer(&mut app, "remote.status", "{\"summary\":\"relay online · 2 devices\"}");
     check(st, "/remote shows the summary", (app.model.notice == "Remote: relay online · 2 devices") && (app.model.settings.values.remote_summary == "relay online · 2 devices"));
-    app.model.settings.values.efforts = ["low".bytes().copy(), "high".bytes().copy(), "xhigh".bytes().copy()];
+    app.model.settings.values.efforts = ["low".bytes().to_vec(), "high".bytes().to_vec(), "xhigh".bytes().to_vec()];
     type_str(&mut app, "/effort\r");
     n_eff := match &app.model.picker { Some(p) => p.options.len(), None => 0 };
-    sel_eff := match &app.model.picker { Some(p) => p.selected_id(), None => u8[] };
+    sel_eff := match &app.model.picker { Some(p) => p.selected_id(), None => []u8() };
     check(st, "/effort opens the levels the model offers", picker_is(&app, .Effort) && (n_eff == 3) && (sel_eff == "xhigh"));
     type_str(&mut app, "\x1b[27u");
     type_str(&mut app, "/thinking max\r");
@@ -1961,7 +1961,7 @@ fn sign_in_flow(st: &mut Stats) {
     mut app := connected_app(100, 50);
     app.now_ms = 10000;
     app.open_settings(true);
-    app.settings_action(.ConnectAccount(tui_settings::Connect { lane: tui_settings::LANE_CODEX, account: u8[] }));
+    app.settings_action(.ConnectAccount(tui_settings::Connect { lane: tui_settings::LANE_CODEX, account: []u8() }));
     check(st, "connecting a login starts it on borgd", (param(&app, "login.start", "lane") == "openai") && app.model.settings.values.sign_in.active && (app.login_poll_ms == 0));
     answer(&mut app, "login.start", "{\"started\":true,\"lane\":\"openai\",\"events\":[{\"type\":\"output\",\"text\":\"Starting ChatGPT device login\"},{\"type\":\"device_code\",\"url\":\"https://auth.openai.com/codex/device\",\"code\":\"ABCD-1234\"}]}");
     si := &app.model.settings.values.sign_in;
@@ -1987,7 +1987,7 @@ fn sign_in_flow(st: &mut Stats) {
 
     // Claude: a code pasted back into the view.
     app.outbox.clear();
-    app.settings_action(.ConnectAccount(tui_settings::Connect { lane: tui_settings::LANE_CLAUDE, account: "home".bytes().copy() }));
+    app.settings_action(.ConnectAccount(tui_settings::Connect { lane: tui_settings::LANE_CLAUDE, account: "home".bytes().to_vec() }));
     check(st, "a named login", param(&app, "login.start", "account") == "home");
     answer(&mut app, "login.start", "{\"started\":true,\"lane\":\"claude\",\"events\":[{\"type\":\"url\",\"url\":\"https://claude.com/cai/oauth/authorize?code=true\"},{\"type\":\"need_code\"}]}");
     check(st, "the paste-back view opens", (tui_widgets::top_overlay(&app.state).0 == 10) && app.model.settings.values.sign_in.accepts_code);
@@ -2101,7 +2101,7 @@ fn undo_and_ultrathink(st: &mut Stats) {
 
     mut u := tui_app::AppController::new(80, 24);
     u.model.items.push(tui_widgets::Item::message(.Assistant, 1, "hi"));
-    u.model.header.model = "claude-opus-5-6".bytes().copy();
+    u.model.header.model = "claude-opus-5-6".bytes().to_vec();
     frame(&mut u, 1000);
     check(st, "idle composer: no wake", u.next_timeout(1000) == -1);
     type_str(&mut u, "please ultrathink now");
@@ -2117,11 +2117,11 @@ fn undo_and_ultrathink(st: &mut Stats) {
     check(st, "clearing the draft drops the ranges", u.model.ultrathink.len() == 0);
     frame(&mut u, 2200);
     check(st, "without ultrathink the loop sleeps", (u.next_timeout(2300) == -1) && (frame(&mut u, 2400).len() == 0));
-    u.model.header.model = "gpt-6-sol".bytes().copy();
+    u.model.header.model = "gpt-6-sol".bytes().to_vec();
     type_str(&mut u, "ultrathink");
     check(st, "other models ignore the keyword", u.model.ultrathink.len() == 0);
     mut q := tui_app::AppController::new(80, 24);
-    q.model.header.model = "claude-opus-5-6".bytes().copy();
+    q.model.header.model = "claude-opus-5-6".bytes().to_vec();
     type_str(&mut q, "/model ultrathink");
     check(st, "slash commands ignore the keyword", q.model.ultrathink.len() == 0);
 }
@@ -2149,7 +2149,7 @@ fn images(st: &mut Stats) {
     mut im := tui_widgets::Item::new(.Image, 1);
     im.img_w = 320;
     im.img_h = 160;
-    im.text = "screenshot.png".bytes().copy();
+    im.text = "screenshot.png".bytes().to_vec();
     app.model.items.push(im);
     frame(&mut app, 1000);
     check(st, "image: tile rows then caption, no heading", (row(&app, 0).len() == 0) && (row(&app, 7).len() == 0) && (row(&app, 8) == "  screenshot.png") && (cell_at(&app, 2, 8).fg == tui_term::DARK_GRAY));
@@ -2162,12 +2162,12 @@ fn images(st: &mut Stats) {
     mut attached := tui_widgets::Item::new(.Image, 2);
     attached.img_w = 320;
     attached.img_h = 160;
-    attached.text = "attached image".bytes().copy();
+    attached.text = "attached image".bytes().to_vec();
     chat.model.items.push(attached);
     mut standalone := tui_widgets::Item::new(.Image, 3);
     standalone.img_w = 320;
     standalone.img_h = 160;
-    standalone.text = "tool output.png".bytes().copy();
+    standalone.text = "tool output.png".bytes().to_vec();
     chat.model.items.push(standalone);
     chat.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
     frame(&mut chat, 1010);
@@ -2180,10 +2180,10 @@ fn images(st: &mut Stats) {
         (cell_at(&chat, 79, slots[1].y.u64()).bg == tui_term::RESET));
 }
 
-fn args(list: &[&str]) -> u8[][] {
-    mut out := u8[][];
+fn args(list: &[&str]) -> [][]u8 {
+    mut out := [][]u8();
     for a in list {
-        out.push(a.bytes().copy());
+        out.push(a.bytes().to_vec());
     }
     return out;
 }
@@ -2191,20 +2191,20 @@ fn args(list: &[&str]) -> u8[][] {
 fn export_flow(st: &mut Stats) {
     mut app := tui_app::AppController::new(88, 56);
     app.session_id = sid();
-    app.model.cwd = "/tmp".bytes().copy();
-    app.model.home = "/home/tester".bytes().copy();
-    app.model.header.title = "Export smoke session".bytes().copy();
-    app.model.header.provider = "anthropic".bytes().copy();
-    app.model.header.model = "claude-opus-5-6".bytes().copy();
-    app.model.settings.values.effort = "high".bytes().copy();
-    mut secret_prompt := "Please audit /home/tester/app with sk-ant-".bytes().copy();
+    app.model.cwd = "/tmp".bytes().to_vec();
+    app.model.home = "/home/tester".bytes().to_vec();
+    app.model.header.title = "Export smoke session".bytes().to_vec();
+    app.model.header.provider = "anthropic".bytes().to_vec();
+    app.model.header.model = "claude-opus-5-6".bytes().to_vec();
+    app.model.settings.values.effort = "high".bytes().to_vec();
+    mut secret_prompt := "Please audit /home/tester/app with sk-ant-".bytes().to_vec();
     secret_prompt.append("secret1234567890");
     app.model.items.push(tui_widgets::Item::message(.User, 1, &secret_prompt));
     mut th := tui_widgets::Item::message(.Thinking, 2, "Checking files carefully.");
     th.streaming = false;
     app.model.items.push(th);
     mut tl := tui_widgets::Item::tool(3, "read_file", "main.grl", borg_proto::TOOL_STATUS_SUCCEEDED);
-    tl.output = "fn main() {}".bytes().copy();
+    tl.output = "fn main() {}".bytes().to_vec();
     tl.streaming = false;
     app.model.items.push(tl);
     mut asst := tui_widgets::Item::message(.Assistant, 4, "All clear.");
@@ -2252,32 +2252,32 @@ fn export_flow(st: &mut Stats) {
     check(st, "export modal Copy emits OSC 52 and copy notice", (app.clipboard.len() > 0) && app.model.notice_copy && app.model.notice.find("Copied Markdown").is_some());
 
     // 3. Direct /export <path> --no-thinking --sanitize writes Markdown file.
-    md_path := "/tmp/borg-tui-app-export-test.md".bytes().copy();
+    md_path := "/tmp/borg-tui-app-export-test.md".bytes().to_vec();
     app.run_slash("/export /tmp/borg-tui-app-export-test.md --no-thinking --sanitize");
-    mut md_bytes := u8[];
+    mut md_bytes := []u8();
     match fs::read(&md_path) {
-        b: u8[] => { md_bytes = b; },
-        e: fs::Error => { _ := e; }
+        Ok(b) => { md_bytes = b; },
+        Err(e) => { _ := e; }
     }
     check(st, "direct /export wrote markdown file", md_bytes.find("# Export smoke session").is_some() && md_bytes.find("All clear.").is_some());
     check(st, "direct /export honored --no-thinking", md_bytes.find("Checking files carefully.").is_none());
     check(st, "direct /export honored --sanitize", md_bytes.find("sk-ant-secret").is_none() && md_bytes.find("~/app").is_some());
     match fs::remove_file(&md_path) {
-        e: fs::Error => { _ := e; },
+        Err(e) => { _ := e; },
         _ => {}
     }
 
     // 4. Direct /export --json <path> writes valid JSON.
-    js_path := "/tmp/borg-tui-app-export-test.json".bytes().copy();
+    js_path := "/tmp/borg-tui-app-export-test.json".bytes().to_vec();
     app.run_slash("/export --json /tmp/borg-tui-app-export-test.json");
-    mut js_bytes := u8[];
+    mut js_bytes := []u8();
     match fs::read(&js_path) {
-        b: u8[] => { js_bytes = b; },
-        e: fs::Error => { _ := e; }
+        Ok(b) => { js_bytes = b; },
+        Err(e) => { _ := e; }
     }
     check(st, "direct /export --json wrote json", js_bytes.find("\"version\": 1").is_some() && js_bytes.find("\"entries\"").is_some() && js_bytes.find("All clear.").is_some());
     match fs::remove_file(&js_path) {
-        e: fs::Error => { _ := e; },
+        Err(e) => { _ := e; },
         _ => {}
     }
 
@@ -2301,7 +2301,7 @@ fn export_flow(st: &mut Stats) {
     mut uev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     uev.session_id = sid();
     uev.block_id = 77;
-    uev.capnp = ub.bytes().copy();
+    uev.capnp = ub.bytes().to_vec();
     uapp.ingest(&uev);
     check(st, "user_prompt notice coalesces into single User item with daemon block_id", (uapp.model.items.len() == 1) && (uapp.model.items[0].kind == .User) && (uapp.model.items[0].block_id == 77));
 
@@ -2328,7 +2328,7 @@ fn export_flow(st: &mut Stats) {
     mut nev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     nev.session_id = sid();
     nev.block_id = 903;
-    nev.capnp = nb.bytes().copy();
+    nev.capnp = nb.bytes().to_vec();
     napp.ingest(&nev);
     napp.model.items.push(tui_widgets::Item::tool(904, "read", "c.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
     napp.model.items.push(tui_widgets::Item::tool(905, "read", "d.txt:1\noutcome: 1 line", tui_render::TOOL_SUCCEEDED));
@@ -2355,7 +2355,7 @@ fn export_flow(st: &mut Stats) {
     mut sev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     sev.session_id = sid();
     sev.block_id = 920;
-    sev.capnp = sb.bytes().copy();
+    sev.capnp = sb.bytes().to_vec();
     oapp.ingest(&sev);
     check(st, "pre-tool say commit inserts ahead of already-opened running tool card", (oapp.model.items.len() == 2) && (oapp.model.items[0].kind == .Assistant) && (oapp.model.items[0].block_id == 920) && (oapp.model.items[1].kind == .Tool) && (oapp.model.items[1].block_id == 921));
 
@@ -2364,12 +2364,12 @@ fn export_flow(st: &mut Stats) {
     check(st, "/export --editor sets pending_editor", (app.pending_editor.len() != 0) && app.pending_editor_cleanup);
     mut ed_exists := false;
     match fs::read(&app.pending_editor) {
-        b: u8[] => { ed_exists = b.find("All clear.").is_some(); },
-        e: fs::Error => { _ := e; }
+        Ok(b) => { ed_exists = b.find("All clear.").is_some(); },
+        Err(e) => { _ := e; }
     }
     check(st, "/export --editor wrote temp file", ed_exists);
     match fs::remove_file(&app.pending_editor) {
-        e: fs::Error => { _ := e; },
+        Err(e) => { _ := e; },
         _ => {}
     }
     app.pending_editor.clear();
@@ -2465,15 +2465,15 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     mut app := tui_app::AppController::new(100, 30);
     header(&mut app);
     app.model.settings.values.animations = true;
-    app.session_id = u8[7; 16];
-    app.model.cwd = "/home/shulgin/agent".bytes().copy();
-    app.model.home = "/home/shulgin".bytes().copy();
-    app.model.billing_label = "Claude sub".bytes().copy();
+    app.session_id = []u8[7; 16];
+    app.model.cwd = "/home/shulgin/agent".bytes().to_vec();
+    app.model.home = "/home/shulgin".bytes().to_vec();
+    app.model.billing_label = "Claude sub".bytes().to_vec();
     app.model.shells_count = 1;
     app.model.watches_count = 2;
 
     mut th := tui_widgets::Item::new(.Thinking, 40);
-    th.text = "**Analyzing**\nchecking".bytes().copy();
+    th.text = "**Analyzing**\nchecking".bytes().to_vec();
     th.streaming = true;
     app.model.items.push(th);
     app.model.items.push(tui_widgets::Item::message(.Assistant, 41, "ok"));
@@ -2541,23 +2541,23 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     check(st, "footer shows billing, shells, watchers, and path", row(&app, fy).find("Claude sub").is_some() && row(&app, fy).find("1 shell").is_some() && row(&app, fy).find("2 watchers").is_some() && row(&app, fy).find("~/agent").is_some());
 
     app.set_turn(1, tui_widgets::TURN_COMPLETED);
-    app.ingest(&notice_event(&u8[7; 16], 43, "goal", "Goal active: ship parity"));
+    app.ingest(&notice_event(&[]u8[7; 16], 43, "goal", "Goal active: ship parity"));
     frame(&mut app, 2100);
     check(st, "idle with active shells/watches renders OG waiting and goal", row(&app, sy).find("◔ waiting").is_some() && row(&app, sy).find("▶ active /goal").is_some());
 
     app.outbox.clear();
-    png := u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82];
-    app.state.composer.image_chip(png.copy());
+    png := []u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82];
+    app.state.composer.image_chip(png.clone());
     app.state.composer.insert(" pls fix".bytes());
     app.submit();
     mut has_start := false;
     mut has_chunk := false;
-    mut finish_id := u8[];
+    mut finish_id := []u8();
     mut has_prompt_early := false;
     for o in &app.outbox {
         if o.kind == borg_proto::Kind::StartBlobUpload.u8().u32() { has_start = true; }
         if o.kind == borg_proto::Kind::BlobChunkCmd.u8().u32() { has_chunk = true; }
-        if o.kind == borg_proto::Kind::FinishBlobUpload.u8().u32() { finish_id = o.cmd_id.copy(); }
+        if o.kind == borg_proto::Kind::FinishBlobUpload.u8().u32() { finish_id = o.cmd_id.clone(); }
         if o.kind == borg_proto::Kind::SendPrompt.u8().u32() { has_prompt_early = true; }
     }
     check(st, "image submit uploads blob before sending SendPrompt", has_start && has_chunk && (finish_id.len() == 16) && !has_prompt_early);
@@ -2580,12 +2580,12 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     // 1. OG Team switcher popup & subagent main-thread view replacement.
     mut app := tui_app::AppController::new(110, 32);
     header(&mut app);
-    root_id := tui_app::parse_uuid("00000000-0000-0000-0000-000000000001") ?? u8[1; 16];
-    child1 := tui_app::parse_uuid("00000000-0000-0000-0000-000000000002") ?? u8[2; 16];
+    root_id := tui_app::parse_uuid("00000000-0000-0000-0000-000000000001") ?? []u8[1; 16];
+    child1 := tui_app::parse_uuid("00000000-0000-0000-0000-000000000002") ?? []u8[2; 16];
     app.switch_session(&root_id);
     app.model.items.push(tui_widgets::Item::message(.User, 10, "host main message"));
     mut sp_tool := tui_widgets::Item::tool(11, "spawn_agent", "worker1: audit store", tui_render::TOOL_SUCCEEDED);
-    sp_tool.output = "{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"path\":\"/root/worker1\"}".bytes().copy();
+    sp_tool.output = "{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"path\":\"/root/worker1\"}".bytes().to_vec();
     app.model.items.push(sp_tool);
     roster_json := "{\"root_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_path\":\"/root\",\"director_epoch\":0,\"agents\":[{\"session_id\":\"00000000-0000-0000-0000-000000000001\",\"parent_id\":\"\",\"path\":\"/root\",\"model\":\"gemini-4-neon\",\"effort\":\"high\",\"fast\":false,\"ultrafast\":false,\"state\":0,\"phase\":\"idle\",\"active\":false,\"waiting\":false,\"is_root\":true,\"is_director\":true,\"context_used\":12000},{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/worker1\",\"model\":\"claude-opus-5-6\",\"effort\":\"high\",\"fast\":true,\"ultrafast\":false,\"state\":2,\"phase\":\"running\",\"active\":true,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":4500},{\"session_id\":\"00000000-0000-0000-0000-000000000003\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/old_scout\",\"model\":\"gpt-6.2-sol\",\"effort\":\"medium\",\"fast\":false,\"ultrafast\":false,\"state\":6,\"phase\":\"done\",\"active\":false,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":900}]}";
     roster_val := json::parse(roster_json.bytes()) ?? json::Value::Null;
@@ -2670,7 +2670,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     process::run(&args(&["git", "-C", &work, "commit", "-m", "init"])).ignore();
     process::run(&args(&["git", "-C", &work, "push", "-u", "origin", "HEAD"])).ignore();
     fs::write(f"{work}/b.txt".bytes(), b"dirty change\n").ignore();
-    app.model.cwd = work.bytes().copy();
+    app.model.cwd = work.bytes().to_vec();
     app.git_enabled = true;
     app.git.invalidate(work.bytes());
     app.refresh_git(2000);
@@ -2721,15 +2721,15 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     mut kapp := tui_app::AppController::new(80, 14);
     kapp.img_proto = .Kitty;
     // Valid 1x1 red PNG
-    png1 := u8[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,254,146,239,0,0,0,0,73,69,78,68,174,66,96,130];
+    png1 := []u8[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,254,146,239,0,0,0,0,73,69,78,68,174,66,96,130];
     kapp.state.viewport.follow_tail = false;
-    bid := u8[7; 32];
-    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png1.copy() });
+    bid := []u8[7; 32];
+    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.clone(), data: png1.clone() });
     mut kim := tui_widgets::Item::new(.Image, 50);
     kim.img_w = 800;
     kim.img_h = 800;
     kim.ref_id = bid;
-    kim.text = "tall.png".bytes().copy();
+    kim.text = "tall.png".bytes().to_vec();
     kapp.model.items.push(kim);
     out1 := frame(&mut kapp, 3000);
     check(st, "Kitty image slot clamps strictly inside transcript viewport and emits C=1 Kitty sequence",
@@ -2750,12 +2750,12 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     sapp.feed_input("\x1b[?62;4;22;28;52c");
     check(st, "DA1 reply with attribute 4 switches fallback to Sixel",
         !sapp.img_probe_pending && (sapp.img_proto == .Sixel));
-    sapp.blob_cache.push(tui_app::BlobEntry { blob_id: u8[7; 32], data: png1 });
+    sapp.blob_cache.push(tui_app::BlobEntry { blob_id: []u8[7; 32], data: png1 });
     mut sim := tui_widgets::Item::new(.Image, 50);
     sim.img_w = 800;
     sim.img_h = 800;
-    sim.ref_id = u8[7; 32];
-    sim.text = "tall.png".bytes().copy();
+    sim.ref_id = []u8[7; 32];
+    sim.text = "tall.png".bytes().to_vec();
     sapp.model.items.push(sim);
     sout1 := frame(&mut sapp, 3020);
     check(st, "Sixel emits DCS q payload even when vertically clipped",
@@ -2774,7 +2774,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
 // listings, preserves provider identity across overlapping model IDs, and live-updates while open.
 fn dynamic_model_menu_and_vibe(st: &mut Stats) {
     mut app := scenario(110, 44);
-    app.session_id = u8[7; 16];
+    app.session_id = []u8[7; 16];
     app.run_slash("/model");
     check(st, "model picker opens with Mistral Vibe built-ins", picker_is(&app, .Model));
     // Simulate a live `models.refresh` reply arriving while the picker is open.
@@ -2861,14 +2861,14 @@ fn composer_wrap_drag_history_drafts(st: &mut Stats) {
 
     // Double Ctrl+C preserves the cleared draft for exit saving, and session switch isolates drafts.
     dir := "/tmp/borgfix/composer_test_drafts";
-    match fs::remove_dir_all(dir) { e: fs::Error => {}, _ => {} }
-    app.draft_dir = dir.bytes().copy();
-    app.model.cwd = "/tmp/ws".bytes().copy();
-    mut s1 := u8[0; 16];
+    match fs::remove_dir_all(dir) { Err(e) => {}, _ => {} }
+    app.draft_dir = dir.bytes().to_vec();
+    app.model.cwd = "/tmp/ws".bytes().to_vec();
+    mut s1 := []u8[0; 16];
     s1[0] = 1;
-    mut s2 := u8[0; 16];
+    mut s2 := []u8[0; 16];
     s2[0] = 2;
-    app.session_id = s1.copy();
+    app.session_id = s1.clone();
     app.now_ms = 20000;
     type_str(&mut app, "\x1b[99;5u");
     check(st, "first Ctrl+C clears composer", app.state.composer.is_empty());
@@ -2891,11 +2891,11 @@ fn composer_wrap_drag_history_drafts(st: &mut Stats) {
     check(st, "Up recalls seeded .User prompt history", app.state.composer.text == "prior prompt");
     fs::write_atomic(&tui_select::prompt_history_path(dir.bytes()), &tui_select::prompt_history_bytes(&app.state.composer.history)).ignore();
     mut app2 := tui_app::AppController::new(60, 24);
-    app2.draft_dir = dir.bytes().copy();
+    app2.draft_dir = dir.bytes().to_vec();
     app2.seed_composer_history();
     app2.handle_event(key(.Up, 0));
     check(st, "persisted prompt history loads on restart", app2.state.composer.text == "prior prompt");
-    match fs::remove_dir_all(dir) { e: fs::Error => {}, _ => {} }
+    match fs::remove_dir_all(dir) { Err(e) => {}, _ => {} }
 }
 
 fn goal_collapse_and_expand(st: &mut Stats) {
@@ -3001,8 +3001,8 @@ fn thinking_replace_event(session: &[u8], block_id: u64, text: &[u8], collapsed:
     }
     b.finish(borg_proto::Kind::RenderBlockDelta.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockDelta.u32());
-    ev.session_id = session.copy();
-    ev.capnp = b.bytes().copy();
+    ev.session_id = session.to_vec();
+    ev.capnp = b.bytes().to_vec();
     return ev;
 }
 
@@ -3014,8 +3014,8 @@ fn summary_event(session: &[u8], title: &[u8], state: u16) -> tui_app::ClientEve
     m.set_state(&mut b, borg_proto::TurnState(state)) ?? panic("state");
     b.finish(borg_proto::Kind::SessionSummary.u8().u64()) ?? panic("finish");
     mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::SessionSummary.u32());
-    ev.session_id = session.copy();
-    ev.capnp = b.bytes().copy();
+    ev.session_id = session.to_vec();
+    ev.capnp = b.bytes().to_vec();
     return ev;
 }
 
@@ -3041,7 +3041,7 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     check(st, "trailing delta after TURN_COMPLETED does not re-arm running", !app.turn_active() && !app.model.turn_active && row(&app, sy).find("ready").is_some());
 
     // A background cell may open and finish a nested tool after the turn has ended.
-    for status in u16[borg_proto::TOOL_STATUS_RUNNING, borg_proto::TOOL_STATUS_SUCCEEDED] {
+    for status in []u16[borg_proto::TOOL_STATUS_RUNNING, borg_proto::TOOL_STATUS_SUCCEEDED] {
         mut b := borg_proto::Builder::new();
         r := borg_proto::RenderBlockDeltaBuilder::init_root(&mut b) ?? panic("init");
         r.set_session_id(&mut b, &sid()) ?? panic("sid");
@@ -3056,7 +3056,7 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
         b.finish(borg_proto::Kind::RenderBlockDelta.u8().u64()) ?? panic("finish");
         mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockDelta.u32());
         ev.session_id = sid();
-        ev.capnp = b.bytes().copy();
+        ev.capnp = b.bytes().to_vec();
         app.ingest(&ev);
         nested := app.model.find_block(803) ?? panic("missing nested tool");
         check(st, "a nested tool updates its card without restarting the completed turn", (app.model.items[nested].status == status) && !app.turn_active() && !app.model.turn_active);
@@ -3075,19 +3075,19 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     mut sw := scenario(100, 30);
     sw.session_id = sid();
     sw.model.header.sync = .Live;
-    sid2 := u8[9; 16];
+    sid2 := []u8[9; 16];
     sw.model.sessions.push(tui_widgets::SessionRow {
-        session_id: sid2.copy(),
-        parent_session_id: u8[],
-        title: "Running task".bytes().copy(),
+        session_id: sid2.clone(),
+        parent_session_id: []u8(),
+        title: "Running task".bytes().to_vec(),
         state: tui_widgets::TURN_RUNNING,
         unread: 0,
         pending: 0,
-        cwd: "/tmp".bytes().copy(),
-        model: "gemini-4-neon".bytes().copy(),
+        cwd: "/tmp".bytes().to_vec(),
+        model: "gemini-4-neon".bytes().to_vec(),
         updated_ms: 100,
-        prompt: u8[],
-        response: u8[]
+        prompt: []u8(),
+        response: []u8()
     });
     sw.switch_session(&sid2);
     check(st, "switch_session restores active turn state from session list", sw.turn_active() && sw.model.turn_active && sw.state.pulse.is_active());
@@ -3109,10 +3109,10 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     mut rt := scenario(100, 56);
     rt.model.items.clear();
     mut it_read := tui_widgets::Item::tool(910, "read", "File src/engine_ui_canvas.grl:100-180\noutcome: 81 lines", tui_render::TOOL_SUCCEEDED);
-    it_read.output = "fn draw() {}\n".bytes().copy();
+    it_read.output = "fn draw() {}\n".bytes().to_vec();
     mut it_search := tui_widgets::Item::tool(911, "search_files", "\"draw_field_hud\" in src/\noutcome: 7 matches", tui_render::TOOL_SUCCEEDED);
     mut it_edit := tui_widgets::Item::tool(912, "edit_file", "src/hud.rs\noutcome: +3 -1", tui_render::TOOL_SUCCEEDED);
-    it_edit.input = "--- src/hud.rs\n+++ src/hud.rs\n@@ -1,1 +1,3 @@\n-old\n+a\n+b\n+c\n".bytes().copy();
+    it_edit.input = "--- src/hud.rs\n+++ src/hud.rs\n@@ -1,1 +1,3 @@\n-old\n+a\n+b\n+c\n".bytes().to_vec();
     mut it_fail := tui_widgets::Item::tool(913, "exec", "bun test", tui_render::TOOL_FAILED);
     it_fail.has_exit = true;
     it_fail.exit_code = 1;
@@ -3135,14 +3135,14 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     check(st, "image read renders as Viewed without :1 or line count", find_row(&iv, "Viewed").is_some() && find_row(&iv, ".work/taa_harness/zoom.png").is_some() && find_row(&iv, "zoom.png:1").is_none() && find_row(&iv, "1 line").is_none());
 }
 
-fn encode_cached_notice_block(code: &[u8], text: &[u8]) -> u8[] {
+fn encode_cached_notice_block(code: &[u8], text: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
     r := borg_proto::RenderBlockBuilder { s };
     n := r.init_system_notice(&mut b) ?? panic("sn");
     n.set_code(&mut b, code) ?? panic("code");
     n.set_text(&mut b, text) ?? panic("text");
-    mut out := b.bytes().copy();
+    mut out := b.bytes().to_vec();
     words := ((out.len() - 8) / 8).u32();
     out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
     out[4] = (words & 255).u8();
@@ -3152,7 +3152,7 @@ fn encode_cached_notice_block(code: &[u8], text: &[u8]) -> u8[] {
     return out;
 }
 
-fn encode_cached_user_block(text: &[u8]) -> u8[] {
+fn encode_cached_user_block(text: &[u8]) -> []u8 {
     encode_cached_notice_block("user_prompt", text)
 }
 
@@ -3168,9 +3168,9 @@ fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
     // 2. Kitty images transmit once (a=t,i=1) and subsequent scroll frames only emit tiny a=p placements.
     mut kapp := tui_app::AppController::new(80, 20);
     kapp.img_proto = .Kitty;
-    png1 := u8[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,254,146,239,0,0,0,0,73,69,78,68,174,66,96,130];
-    bid := u8[9; 32];
-    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png1 });
+    png1 := []u8[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,254,146,239,0,0,0,0,73,69,78,68,174,66,96,130];
+    bid := []u8[9; 32];
+    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.clone(), data: png1 });
     for i in 12 {
         kapp.model.items.push(tui_widgets::Item::message(.User, i + 1, "padding line"));
     }
@@ -3178,7 +3178,7 @@ fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
     kim.img_w = 800;
     kim.img_h = 800;
     kim.ref_id = bid;
-    kim.text = "shot.png".bytes().copy();
+    kim.text = "shot.png".bytes().to_vec();
     kapp.model.items.push(kim);
     kapp.model.items.push(tui_widgets::Item::message(.Assistant, 60, "below image"));
     out1 := frame(&mut kapp, 3000);
@@ -3193,14 +3193,14 @@ fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
     kapp.pending_blobs.clear();
     kapp.state.scroll_down(1);
     frame(&mut kapp, 3032);
-    check(st, "visible image missing from blob_cache automatically re-queues RequestBlob", (kapp.pending_blobs.len() == 1) && (kapp.pending_blobs[0].blob_id == u8[9; 32]));
+    check(st, "visible image missing from blob_cache automatically re-queues RequestBlob", (kapp.pending_blobs.len() == 1) && (kapp.pending_blobs[0].blob_id == []u8[9; 32]));
 
     // 3. Lazy loading on resume: hydrating 150 cached blocks loads only the last 60 initially,
     // seeds composer history from older blocks too, and pages older blocks in when scrolled near top.
     mut lz := tui_app::AppController::new(90, 24);
-    mut cached := tui_app::CachedBlock[];
+    mut cached := []tui_app::CachedBlock();
     for i in 150 {
-        mut msg := "prompt ".bytes().copy();
+        mut msg := "prompt ".bytes().to_vec();
         tui_term::push_dec(&mut msg, i + 1);
         cached.push(tui_app::CachedBlock { block_id: i + 1, bytes: encode_cached_user_block(&msg), created_ms: 1700000000000 + (i + 1) * 60000 });
     }
@@ -3226,7 +3226,7 @@ fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
     // goal.get's authoritative updated_ms overrides a hydrated goal's stale timestamp.
     mut ga := connected_app(100, 40);
     mut g_it := tui_widgets::Item::new(.Goal, 77);
-    g_it.text = "ship fixes".bytes().copy();
+    g_it.text = "ship fixes".bytes().to_vec();
     g_it.status = tui_render::GOAL_ACTIVE;
     g_it.at_ms = 1796828000000;
     ga.model.items.push(g_it);
@@ -3238,11 +3238,11 @@ fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
 const USAGE_FETCH_REPLY: string = "{\"lanes\": [{\"lane\": \"claude\", \"label\": \"Claude\", \"strategy\": \"headroom\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"default\", \"active\": true}, {\"kind\": \"subscription\", \"name\": \"work\", \"active\": false, \"usage\": {\"windows\": [{\"label\": \"5-hour\", \"used_percent\": 90}]}}]}, {\"lane\": \"google\", \"label\": \"Gemini\", \"accounts\": [], \"usage\": {\"windows\": [{\"label\": \"Gemini · Weekly\", \"used_percent\": 47}]}}, {\"lane\": \"mistral-vibe\", \"label\": \"Mistral Vibe\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"me\", \"active\": true, \"usage\": {\"plan\": \"pro\", \"detail\": \"Mistral Vibe does not publish quota windows\"}}]}], \"report\": {\"lane\": \"claude\", \"label\": \"Claude\", \"billing\": \"subscription\", \"account\": \"default\", \"plan\": \"max\", \"available\": \"available\", \"windows\": [{\"label\": \"5-hour\", \"used_percent\": 38, \"resets_at_ms\": 0}, {\"label\": \"Weekly · Opus\", \"used_percent\": 5, \"resets_at_ms\": 0}], \"banked\": [{\"id\": \"g1\", \"program\": \"cedar_ember\", \"label\": \"Banked reset\", \"resets_left\": 2, \"expires_at_ms\": 0, \"clears\": [\"5-hour\"], \"usable_now\": true, \"reason\": \"\"}], \"banked_count\": 2, \"usable_count\": 2, \"next_expires_at_ms\": 0, \"extra_usage_available\": true, \"detail\": \"\", \"stale\": false, \"stale_error\": \"\", \"last_known_ms\": 0, \"error\": \"\", \"unsupported\": false, \"session\": {\"calls\": 3, \"uncached_input\": 1234567, \"cached_input\": 10, \"cache_write\": 0, \"output\": 42, \"reasoning\": 0, \"processed\": 1234619}}}";
 const USAGE_REDEEM_REPLY: string = "{\"lanes\": [{\"lane\": \"claude\", \"label\": \"Claude\", \"strategy\": \"headroom\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"default\", \"active\": true}, {\"kind\": \"subscription\", \"name\": \"work\", \"active\": false, \"usage\": {\"windows\": [{\"label\": \"5-hour\", \"used_percent\": 90}]}}]}, {\"lane\": \"google\", \"label\": \"Gemini\", \"accounts\": [], \"usage\": {\"windows\": [{\"label\": \"Gemini · Weekly\", \"used_percent\": 47}]}}, {\"lane\": \"mistral-vibe\", \"label\": \"Mistral Vibe\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"me\", \"active\": true, \"usage\": {\"plan\": \"pro\", \"detail\": \"Mistral Vibe does not publish quota windows\"}}]}], \"redeem\": {\"ok\": true, \"outcome\": \"reset\", \"message\": \"Claude reset the 5-hour limit; 1 left.\"}, \"report\": {\"lane\": \"claude\", \"label\": \"Claude\", \"billing\": \"subscription\", \"account\": \"default\", \"plan\": \"max\", \"available\": \"available\", \"windows\": [{\"label\": \"5-hour\", \"used_percent\": 38, \"resets_at_ms\": 0}, {\"label\": \"Weekly · Opus\", \"used_percent\": 5, \"resets_at_ms\": 0}], \"banked\": [{\"id\": \"g1\", \"program\": \"cedar_ember\", \"label\": \"Banked reset\", \"resets_left\": 2, \"expires_at_ms\": 0, \"clears\": [\"5-hour\"], \"usable_now\": true, \"reason\": \"\"}], \"banked_count\": 2, \"usable_count\": 2, \"next_expires_at_ms\": 0, \"extra_usage_available\": true, \"detail\": \"\", \"stale\": false, \"stale_error\": \"\", \"last_known_ms\": 0, \"error\": \"\", \"unsupported\": false, \"session\": {\"calls\": 3, \"uncached_input\": 1234567, \"cached_input\": 10, \"cache_write\": 0, \"output\": 42, \"reasoning\": 0, \"processed\": 1234619}}}";
 
-fn card_text(app: &tui_app::AppController) -> u8[] {
+fn card_text(app: &tui_app::AppController) -> []u8 {
     if app.model.items.len() == 0 {
-        return u8[];
+        return []u8();
     }
-    return app.model.items[app.model.items.len() - 1].text.copy();
+    return app.model.items[app.model.items.len() - 1].text.clone();
 }
 
 // `/usage` and `/status` are a usage card (not the providers screen), and `/usage reset` spends a
@@ -3258,7 +3258,7 @@ fn usage_and_resets(st: &mut Stats) {
     check(st, "counts carry thousands separators", (tui_settings::fmt_count(1234567) == "1,234,567") && (tui_settings::fmt_count(999) == "999"));
 
     mut app := connected_app(100, 40);
-    app.model.header.provider = "claude".bytes().copy();
+    app.model.header.provider = "claude".bytes().to_vec();
     app.run_slash("/status");
     check(st, "/status asks for a usage report on the focused provider", (tag(&app) != 9) && (param(&app, "usage.fetch", "provider") == "claude") && (param(&app, "usage.fetch", "report") == "true") && (app.model.notice == "Loading usage…"));
     app.run_slash("/usage");
@@ -3343,9 +3343,9 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
     // 3. Switching to gemini-4-neon clamps stale max effort to xhigh and omits max from /effort picker.
     mut gm := tui_app::AppController::new(88, 56);
     gm.session_id = sid();
-    gm.model.header.model = "claude-opus-5-6".bytes().copy();
-    gm.model.settings.values.model = "claude-opus-5-6".bytes().copy();
-    gm.model.settings.values.effort = "max".bytes().copy();
+    gm.model.header.model = "claude-opus-5-6".bytes().to_vec();
+    gm.model.settings.values.model = "claude-opus-5-6".bytes().to_vec();
+    gm.model.settings.values.effort = "max".bytes().to_vec();
     gm.switch_model_for("gemini", "gemini-4-neon");
     check(st, "switch to gemini-4-neon clamps max effort to xhigh", gm.model.settings.values.effort == "xhigh");
     gm.run_slash("/effort");
@@ -3365,9 +3365,9 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
     // DeepSeek models on OpenCode Go offer low/high/max (no xhigh) and clamp stale xhigh to max.
     mut ds := tui_app::AppController::new(88, 56);
     ds.session_id = sid();
-    ds.model.header.model = "claude-opus-5-6".bytes().copy();
-    ds.model.settings.values.model = "claude-opus-5-6".bytes().copy();
-    ds.model.settings.values.effort = "xhigh".bytes().copy();
+    ds.model.header.model = "claude-opus-5-6".bytes().to_vec();
+    ds.model.settings.values.model = "claude-opus-5-6".bytes().to_vec();
+    ds.model.settings.values.effort = "xhigh".bytes().to_vec();
     ds.switch_model_for("opencode-go", "opencode-go/deepseek-v4.1-flash@xhigh");
     check(st, "switch to opencode-go deepseek clamps xhigh to max", ds.model.settings.values.effort == "max");
     ds.run_slash("/effort");
@@ -3386,7 +3386,7 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
 
     // 4. Paste normalizes CRLF / CR to LF before inserting or creating paste chips.
     mut pa := tui_app::AppController::new(88, 56);
-    pa.paste("one\r\ntwo\rthree".bytes().copy());
+    pa.paste("one\r\ntwo\rthree".bytes().to_vec());
     check(st, "paste normalizes CRLF and CR to LF", pa.state.composer.text == "one\ntwo\nthree");
 
     // 5. load_older_history_page shifts active transcript selection indices cleanly.
@@ -3406,14 +3406,14 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
     check(st, "load_older_history_page shifts selection entry indices", shifted);
 }
 
-fn encode_cached_goal_block(text: &[u8]) -> u8[] {
+fn encode_cached_goal_block(text: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
     r := borg_proto::RenderBlockBuilder { s };
     n := r.init_system_notice(&mut b) ?? panic("sn");
     n.set_code(&mut b, "goal") ?? panic("code");
     n.set_text(&mut b, text) ?? panic("text");
-    mut out := b.bytes().copy();
+    mut out := b.bytes().to_vec();
     words := ((out.len() - 8) / 8).u32();
     out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
     out[4] = (words & 255).u8();
@@ -3423,7 +3423,7 @@ fn encode_cached_goal_block(text: &[u8]) -> u8[] {
     return out;
 }
 
-fn encode_cached_markdown_block(text: &[u8], meta: &[u8]) -> u8[] {
+fn encode_cached_markdown_block(text: &[u8], meta: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
     rb := borg_proto::RenderBlockBuilder { s };
@@ -3432,7 +3432,7 @@ fn encode_cached_markdown_block(text: &[u8], meta: &[u8]) -> u8[] {
     if meta.len() != 0 {
         md.set_meta(&mut b, meta) ?? panic("meta");
     }
-    mut out := b.bytes().copy();
+    mut out := b.bytes().to_vec();
     words := ((out.len() - 8) / 8).u32();
     out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
     out[4] = (words & 255).u8();
@@ -3442,7 +3442,7 @@ fn encode_cached_markdown_block(text: &[u8], meta: &[u8]) -> u8[] {
     return out;
 }
 
-fn encode_cached_tool_block(call_id: &[u8], name: &[u8], summary: &[u8]) -> u8[] {
+fn encode_cached_tool_block(call_id: &[u8], name: &[u8], summary: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
     rb := borg_proto::RenderBlockBuilder { s };
@@ -3451,7 +3451,7 @@ fn encode_cached_tool_block(call_id: &[u8], name: &[u8], summary: &[u8]) -> u8[]
     tc.set_tool_name(&mut b, name) ?? panic("name");
     tc.set_status(&mut b, borg_proto::ToolStatus(borg_proto::TOOL_STATUS_SUCCEEDED)) ?? panic("st");
     tc.set_summary(&mut b, summary) ?? panic("sum");
-    mut out := b.bytes().copy();
+    mut out := b.bytes().to_vec();
     words := ((out.len() - 8) / 8).u32();
     out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
     out[4] = (words & 255).u8();
@@ -3464,7 +3464,7 @@ fn encode_cached_tool_block(call_id: &[u8], name: &[u8], summary: &[u8]) -> u8[]
 fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
     // 1. Subagent menu hover (hover-open AND pinned TeamDrawer tag 8) + MenuBox hit-blocking.
     mut app := connected_app(110, 32);
-    root_id := tui_app::parse_uuid("00000000-0000-0000-0000-000000000011") ?? u8[11; 16];
+    root_id := tui_app::parse_uuid("00000000-0000-0000-0000-000000000011") ?? []u8[11; 16];
     app.switch_session(&root_id);
     for i in 12 {
         app.model.items.push(tui_widgets::Item::message(.User, i + 1, "background transcript message"));
@@ -3574,7 +3574,7 @@ fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
 
     // 4. Approval modal supports hover highlight and click-to-decide.
     mut ap := connected_app(90, 26);
-    ap.model.approval = Some(tui_widgets::ApprovalPrompt { session_id: u8[1; 16], approval_id: u8[5; 16], turn_id: 1, title: "Run command".bytes().copy(), detail: "echo hi".bytes().copy(), tool_name: "exec".bytes().copy(), risk: 1, token: u8[7; 16], expires_at_ms: 0 });
+    ap.model.approval = Some(tui_widgets::ApprovalPrompt { session_id: []u8[1; 16], approval_id: []u8[5; 16], turn_id: 1, title: "Run command".bytes().to_vec(), detail: "echo hi".bytes().to_vec(), tool_name: "exec".bytes().to_vec(), risk: 1, token: []u8[7; 16], expires_at_ms: 0 });
     ap.state.open_overlay(.ApprovalModal(1));
     frame(&mut ap, 1200);
     mut apr_y := find_row(&ap, "y approve") ?? 0;
@@ -3591,14 +3591,14 @@ fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
     // and re-hydrating preserves strict block_id chronological ordering.
     mut sub := tui_app::AppController::new(90, 28);
     sub.model.focused_subagent = true;
-    mut sub_blocks := tui_app::CachedBlock[];
+    mut sub_blocks := []tui_app::CachedBlock();
     for i in 10 {
-        mut msg := "earlier subagent message ".bytes().copy();
+        mut msg := "earlier subagent message ".bytes().to_vec();
         tui_term::push_dec(&mut msg, i + 1);
         sub_blocks.push(tui_app::CachedBlock { block_id: i + 1, bytes: encode_cached_user_block(&msg), created_ms: 1700000000000 + i * 1000 });
     }
     for i in 80 {
-        mut cid := "c".bytes().copy();
+        mut cid := "c".bytes().to_vec();
         tui_term::push_dec(&mut cid, i + 1);
         sub_blocks.push(tui_app::CachedBlock { block_id: 11 + i, bytes: encode_cached_tool_block(&cid, "read_file", "src/main.rs"), created_ms: 1700000020000 + i * 1000 });
     }
@@ -3615,7 +3615,7 @@ fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
     // Re-hydrating when items only holds a newer subset must keep block_id order (never append older blocks at bottom).
     mut re := tui_app::AppController::new(90, 24);
     re.model.items.push(tui_widgets::Item::message(.User, 50, "mid prompt"));
-    mut re_blocks := tui_app::CachedBlock[];
+    mut re_blocks := []tui_app::CachedBlock();
     re_blocks.push(tui_app::CachedBlock { block_id: 10, bytes: encode_cached_user_block("first prompt"), created_ms: 1000 });
     re_blocks.push(tui_app::CachedBlock { block_id: 50, bytes: encode_cached_user_block("mid prompt"), created_ms: 2000 });
     re_blocks.push(tui_app::CachedBlock { block_id: 90, bytes: encode_cached_markdown_block("final answer", "gemini-4-neon xhigh"), created_ms: 3000 });
@@ -3625,7 +3625,7 @@ fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
 
     // 6. Borg assistant message header renders model, effort, and non-standard priority tier alongside timestamp.
     mut ma := tui_app::AppController::new(100, 24);
-    mut mb := tui_app::CachedBlock[];
+    mut mb := []tui_app::CachedBlock();
     mb.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_markdown_block("fast reply", "claude-opus-5-6 high fast"), created_ms: 1700000000000 });
     mb.push(tui_app::CachedBlock { block_id: 2, bytes: encode_cached_markdown_block("std reply", "gemini-4-neon xhigh"), created_ms: 1700000060000 });
     _ := ma.hydrate_cached_blocks(mb);
@@ -3693,21 +3693,21 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     //    must stay bit-for-bit identical to a full rebuild (`render_key = 0`).
     mut app := tui_app::AppController::new(100, 32);
     app.git_enabled = false;
-    app.model.header.model = "claude-opus-5-6".bytes().copy();
+    app.model.header.model = "claude-opus-5-6".bytes().to_vec();
     app.model.items.push(tui_widgets::Item::message(.User, 10, "Check [link-a](https://example.com/a)"));
     mut t1 := tui_widgets::Item::tool(11, "read_file", "a.grl", tui_render::TOOL_SUCCEEDED);
-    t1.output = "line 1\nline 2\n".bytes().copy();
+    t1.output = "line 1\nline 2\n".bytes().to_vec();
     t1.elapsed_ms = 20;
     app.model.items.push(t1);
     mut t2 := tui_widgets::Item::tool(12, "read_file", "b.grl", tui_render::TOOL_SUCCEEDED);
-    t2.output = "line 3\nline 4\n".bytes().copy();
+    t2.output = "line 3\nline 4\n".bytes().to_vec();
     t2.elapsed_ms = 30;
     app.model.items.push(t2);
     mut live := tui_widgets::Item::message(.Assistant, 13, "See [link-b](https://example.com/b) ");
     live.streaming = true;
     app.model.items.push(live);
     mut agent_msg := tui_widgets::Item::message(.AgentMsg, 14, "Reviewed [report.md](file:///report.md)");
-    agent_msg.label = "worker".bytes().copy();
+    agent_msg.label = "worker".bytes().to_vec();
     app.model.items.push(agent_msg);
     frame(&mut app, 1000);
 
@@ -3720,9 +3720,9 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     full_a.git_enabled = false;
     for it in &app.model.items {
         mut c := tui_widgets::Item::new(it.kind, it.block_id);
-        c.label = it.label.copy();
-        c.text = it.text.copy();
-        c.output = it.output.copy();
+        c.label = it.label.clone();
+        c.text = it.text.clone();
+        c.output = it.output.clone();
         c.status = it.status;
         c.elapsed_ms = it.elapsed_ms;
         c.streaming = it.streaming;
@@ -3743,7 +3743,7 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     check(st, "incremental middle accordion splice matches full rebuild", rendered_matches(&app.model.rendered, &full_a.model.rendered));
 
     // Fast Path B: prepending older history (rebases entry_idx, rows, and links)
-    mut older := tui_app::CachedBlock[];
+    mut older := []tui_app::CachedBlock();
     older.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_markdown_block("older [pre](https://example.com/pre)", ""), created_ms: 1700000000000 });
     app.older_blocks = older;
     _ := app.load_older_history_page(10);
@@ -3752,9 +3752,9 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     ref_b.layout = app.model.layout;
     for it in &app.model.items {
         mut c := tui_widgets::Item::new(it.kind, it.block_id);
-        c.label = it.label.copy();
-        c.text = it.text.copy();
-        c.output = it.output.copy();
+        c.label = it.label.clone();
+        c.text = it.text.clone();
+        c.output = it.output.clone();
         c.status = it.status;
         c.at_ms = it.at_ms;
         c.elapsed_ms = it.elapsed_ms;
@@ -3799,7 +3799,7 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     process::run(&args(&["mkdir", "-p", &base])).ignore();
     process::run(&args(&["git", "-C", &base, "init"])).ignore();
     fs::write(f"{base}/dirty.txt".bytes(), b"hi\n").ignore();
-    app.model.cwd = base.bytes().copy();
+    app.model.cwd = base.bytes().to_vec();
     app.git_enabled = true;
     app.git.invalidate(base.bytes());
     app.model.git = None;
@@ -3822,7 +3822,7 @@ fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
     mut wapp := tui_app::AppController::new(120, 24);
     wapp.set_turn(1, tui_widgets::TURN_RUNNING);
     mut wt := tui_widgets::Item::new(.Tool, 10);
-    wt.label = "wait_agent".bytes().copy();
+    wt.label = "wait_agent".bytes().to_vec();
     wt.status = tui_render::TOOL_RUNNING;
     wapp.model.items.push(wt);
     si_run := tui_widgets::status_input(&wapp.model, &wapp.state);
@@ -3833,10 +3833,10 @@ fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
     si_wait2 := tui_widgets::status_input(&wapp2.model, &wapp2.state);
     check(st, "TURN_AWAITING_INPUT sets Waiting status label and state", (wapp2.model.status_label == "waiting") && (si_wait2.state == .Waiting));
 
-    mut r_work := tui_widgets::TeamRow::basic(u8[1; 16], "/root/a".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_RUNNING, "running".bytes().copy());
-    mut r_wait := tui_widgets::TeamRow::basic(u8[2; 16], "/root/b".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_RUNNING, "running".bytes().copy());
+    mut r_work := tui_widgets::TeamRow::basic([]u8[1; 16], "/root/a".bytes().to_vec(), "sonnet".bytes().to_vec(), tui_widgets::TURN_RUNNING, "running".bytes().to_vec());
+    mut r_wait := tui_widgets::TeamRow::basic([]u8[2; 16], "/root/b".bytes().to_vec(), "sonnet".bytes().to_vec(), tui_widgets::TURN_RUNNING, "running".bytes().to_vec());
     r_wait.waiting = true;
-    mut r_done := tui_widgets::TeamRow::basic(u8[3; 16], "/root/c".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_IDLE, "idle_ready".bytes().copy());
+    mut r_done := tui_widgets::TeamRow::basic([]u8[3; 16], "/root/c".bytes().to_vec(), "sonnet".bytes().to_vec(), tui_widgets::TURN_IDLE, "idle_ready".bytes().to_vec());
     wapp2.model.team.push(r_work);
     wapp2.model.team.push(r_wait);
     wapp2.model.team.push(r_done);
@@ -3845,7 +3845,7 @@ fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
     vis_team := tui_widgets::build_visible_team_rows(&wapp2.model);
     mut wait_row_ok := false;
     for vr in &vis_team {
-        if vr.session_id == u8[2; 16] {
+        if vr.session_id == []u8[2; 16] {
             wait_row_ok = vr.is_waiting && (vr.state_label == "waiting");
         }
     }
@@ -3858,28 +3858,28 @@ fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
     kapp.img_proto = .Kitty;
     kapp.set_cell_pixels(16, 32, true);
     // Build a real 400x200 PNG via libborg_media so fit/transmit encodes at exact native pixels.
-    mut rgba := u8[180; 400 * 200 * 4];
+    mut rgba := []u8[180; 400 * 200 * 4];
     mut png_buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
     mut enc_rc: i32 = 0;
     unsafe {
         src_img := ffi_media::BorgImg { width: 400, height: 200, rgba: rgba.cptr_mut() };
         enc_rc = ffi_media::borg_img_encode_png(src_img, &mut png_buf);
     }
-    png_bytes := if enc_rc == 0 { ffi_media::take_buf(&mut png_buf) } else { u8[] };
-    bid := u8[42; 32];
-    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png_bytes });
+    png_bytes := if enc_rc == 0 { ffi_media::take_buf(&mut png_buf) } else { []u8() };
+    bid := []u8[42; 32];
+    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.clone(), data: png_bytes });
     mut kim := tui_widgets::Item::new(.Image, 77);
     kim.img_w = 400;
     kim.img_h = 200;
     kim.ref_id = bid;
-    kim.text = "hi-res.png".bytes().copy();
+    kim.text = "hi-res.png".bytes().to_vec();
     kapp.model.items.push(kim);
     // Add a subagent so the Agents pill and team menu exist.
-    kapp.model.team.push(tui_widgets::TeamRow::basic(u8[5; 16], "/root/worker".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_RUNNING, "running".bytes().copy()));
+    kapp.model.team.push(tui_widgets::TeamRow::basic([]u8[5; 16], "/root/worker".bytes().to_vec(), "sonnet".bytes().to_vec(), tui_widgets::TURN_RUNNING, "running".bytes().to_vec()));
     out_img := frame(&mut kapp, 1000);
     pw := if kapp.img_cache.len() > 0 { kapp.img_cache[0].px_w } else { 0 };
     ph := if kapp.img_cache.len() > 0 { kapp.img_cache[0].px_h } else { 0 };
-    check(st, &f"HiDPI image transmits exact 1:1 400x200 pixels without 10x20 downscale (got {pw}x{ph})".bytes().copy(), (kapp.img_cache.len() == 1) && (pw == 400) && (ph == 200));
+    check(st, &f"HiDPI image transmits exact 1:1 400x200 pixels without 10x20 downscale (got {pw}x{ph})".bytes().to_vec(), (kapp.img_cache.len() == 1) && (pw == 400) && (ph == 200));
     check(st, "Kitty placement uses deep negative z=-1073741825 and omits c=/r= stretch", out_img.find(",p=1,C=1,z=-1073741825,q=2").is_some() && out_img.find(",c=").is_none() && kapp.kitty_drawn);
 
     // Hover the Agents pill -> opens team_hover_open floating menu: images must NOT be deleted!
@@ -3932,12 +3932,12 @@ fn ready_desync_action_labels_and_click_copy_regressions(st: &mut Stats) {
     //    TurnStateChanged(RUNNING) unfocused MUST show `running` (never stuck on `ready`),
     //    and SessionSummary / settings.get must also promote out of TURN_CANCELLED.
     mut app := scenario(100, 30);
-    root_sid := u8[1; 16];
-    sub_sid := u8[2; 16];
-    app.session_id = root_sid.copy();
-    app.root_session_id = root_sid.copy();
+    root_sid := []u8[1; 16];
+    sub_sid := []u8[2; 16];
+    app.session_id = root_sid.clone();
+    app.root_session_id = root_sid.clone();
     app.model.header.sync = .Live;
-    app.model.team.push(tui_widgets::TeamRow::basic(sub_sid.copy(), "/root/leaf-look".bytes().copy(), "claude-fable-5-2".bytes().copy(), tui_widgets::TURN_RUNNING, "running".bytes().copy()));
+    app.model.team.push(tui_widgets::TeamRow::basic(sub_sid.clone(), "/root/leaf-look".bytes().to_vec(), "claude-fable-5-2".bytes().to_vec(), tui_widgets::TURN_RUNNING, "running".bytes().to_vec()));
     frame(&mut app, 1000);
     app.ingest(&turn_event(&root_sid, tui_widgets::TURN_CANCELLED));
     frame(&mut app, 1100);
@@ -3961,12 +3961,12 @@ fn ready_desync_action_labels_and_click_copy_regressions(st: &mut Stats) {
     // 2. runtime_exec with `action` renders what is actually being done (not `Ran Python`),
     //    and historical `execute` + `MCP Tool runtime_exec` unwraps cleanly (not `MCP Tool runtime_exec`).
     mut lbl := scenario(100, 28);
-    lbl.session_id = root_sid.copy();
+    lbl.session_id = root_sid.clone();
     lbl.model.header.sync = .Live;
     mut t1 := tui_widgets::Item::tool(901, "runtime_exec", "stop orphaned engine", tui_render::TOOL_SUCCEEDED);
-    t1.input = "print('stopping')".bytes().copy();
+    t1.input = "print('stopping')".bytes().to_vec();
     mut t2 := tui_widgets::Item::tool(902, "execute", "MCP Tool runtime_exec", tui_render::TOOL_SUCCEEDED);
-    t2.input = "borg.exec(\"git status --short\")".bytes().copy();
+    t2.input = "borg.exec(\"git status --short\")".bytes().to_vec();
     lbl.model.items.push(t1);
     lbl.model.items.push(t2);
     lbl.model.run_views.push(tui_widgets::RunUi { block_id: 901, expanded: true, scroll: 0, follow: true });
@@ -3976,7 +3976,7 @@ fn ready_desync_action_labels_and_click_copy_regressions(st: &mut Stats) {
 
     // 3. Single-clicking a message copies its raw markdown text to clipboard.
     mut cp := scenario(90, 24);
-    cp.session_id = root_sid.copy();
+    cp.session_id = root_sid.clone();
     cp.model.header.sync = .Live;
     cp.model.items.push(tui_widgets::Item::message(.Assistant, 910, "Exact **markdown** body"));
     frame(&mut cp, 3000);
@@ -3991,7 +3991,7 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     // 1. Phantom old user message must NEVER jump to the bottom of the transcript on reconnect/hydrate,
     // even if an older daemon truncated the committed prompt at 4,000 bytes and it paged into older_blocks.
     mut hy := tui_app::AppController::new(100, 24);
-    mut long_prompt := u8[];
+    mut long_prompt := []u8();
     for _ in 500 {
         long_prompt.append("handoff line 18:45\n");
     }
@@ -4001,7 +4001,7 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     mut stale_orphan := tui_widgets::Item::message(.User, 0, "never matched stale prompt");
     stale_orphan.at_ms = 1796841920000; // 18:45
     hy.model.items.push(stale_orphan);
-    mut snap := tui_app::CachedBlock[];
+    mut snap := []tui_app::CachedBlock();
     // Old 4000-byte truncated commit at block 10 (will land in older_blocks behind >60 newer blocks).
     snap.push(tui_app::CachedBlock { block_id: 10, bytes: encode_cached_user_block(&long_prompt[0..4000]), created_ms: 1796841918400 });
     for i in 70 {
@@ -4013,9 +4013,9 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
         (last_item.kind == .Assistant) && (last_item.block_id == 89));
 
     // A genuinely in-flight prompt (pending_prompt / outbox) IS still preserved across hydrate.
-    hy.session_id = u8[7; 16];
+    hy.session_id = []u8[7; 16];
     hy.send_prompt("brand new inflight prompt", false);
-    mut snap2 := tui_app::CachedBlock[];
+    mut snap2 := []tui_app::CachedBlock();
     snap2.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_markdown_block("earlier", "gemini-4-neon xhigh"), created_ms: 1796843585000 });
     _ := hy.hydrate_cached_blocks(snap2);
     check(st, "genuinely in-flight optimistic prompt survives snapshot hydration",
@@ -4023,7 +4023,7 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
 
     // 2. Completed Goal freezes its elapsed runtime from created_ms..updated_ms instead of live-ticking.
     mut ga := connected_app(100, 24);
-    mut gb := tui_app::CachedBlock[];
+    mut gb := []tui_app::CachedBlock();
     gb.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_goal_block("Goal complete: ship 0.25.4"), created_ms: 1796843579000 });
     _ := ga.hydrate_cached_blocks(gb);
     ga.model.wall_ms = 1796843596000; // 17s after completion
@@ -4041,23 +4041,23 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     // 3. Draft image/paste persistence across GPU reset / restart, double-Ctrl+C, and Up/Down prompt history.
     dir := f"/tmp/borg-tui-draft-att-{net_tunnel::wall_ms()}";
     mut d1 := tui_app::AppController::new(100, 24);
-    d1.draft_dir = dir.bytes().copy();
-    d1.model.cwd = "/tmp/ws".bytes().copy();
-    d1.session_id = u8[9; 16];
-    png_bytes := u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    d1.draft_dir = dir.bytes().to_vec();
+    d1.model.cwd = "/tmp/ws".bytes().to_vec();
+    d1.session_id = []u8[9; 16];
+    png_bytes := []u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
     // Write valid PNG to temp file and paste its path so AppController::paste attaches it and flushes draft immediately!
     png_path := f"{dir}/shot.png";
     fs::create_dir_all(dir.bytes()).ignore();
     fs::write(png_path.bytes(), &png_bytes).ignore();
-    d1.paste(png_path.bytes().copy());
-    d1.paste(" look at nearby grass".bytes().copy());
+    d1.paste(png_path.bytes().to_vec());
+    d1.paste(" look at nearby grass".bytes().to_vec());
     d1.tick(d1.draft_due_ms + 10);
     d1.flush_files();
     // Simulate GPU reset / process death and reopen in a fresh AppController.
     mut d2 := tui_app::AppController::new(100, 24);
-    d2.draft_dir = dir.bytes().copy();
-    d2.model.cwd = "/tmp/ws".bytes().copy();
-    d2.session_id = u8[9; 16];
+    d2.draft_dir = dir.bytes().to_vec();
+    d2.model.cwd = "/tmp/ws".bytes().to_vec();
+    d2.session_id = []u8[9; 16];
     d2.load_draft();
     check(st, "image attachment and marker persist across restart / GPU reset draft load",
         (d2.state.composer.attachments.len() == 1) && (d2.state.composer.attachments[0].kind == .Image) &&
@@ -4065,7 +4065,7 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
         (d2.state.composer.next_image >= 2));
 
     // Prompt history Up/Down stashes & restores image attachments without leaking them onto recalled items.
-    d2.state.composer.history.push("old prompt".bytes().copy());
+    d2.state.composer.history.push("old prompt".bytes().to_vec());
     check(st, "history_prev clears active attachments while recalling old prompt",
         d2.state.composer.history_prev() && (d2.state.composer.text == "old prompt") && (d2.state.composer.attachments.len() == 0));
     check(st, "history_next restores draft image attachment and marker",
@@ -4073,10 +4073,10 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
 
     // Double Ctrl+C exit preserves image attachment in composer before exit save.
     d2.now_ms = 5000;
-    d2.feed_input(u8[3]);
+    d2.feed_input([]u8[3]);
     check(st, "first Ctrl+C clears composer and stashes draft bundle", d2.state.composer.is_empty() && d2.ctrl_c_cleared_draft.is_some());
     d2.now_ms = 5100;
-    d2.feed_input(u8[3]);
+    d2.feed_input([]u8[3]);
     check(st, "second Ctrl+C restores image attachment before quit",
         d2.quit && (d2.state.composer.attachments.len() == 1) && (d2.state.composer.attachments[0].data == png_bytes));
     fs::remove_dir_all(dir.bytes()).ignore();
@@ -4085,8 +4085,8 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     mut ins := tui_app::AppController::new(100, 24);
     ins.model.items.push(tui_widgets::Item::message(.User, 1, "run build"));
     mut cm := tui_widgets::Item::tool(2, "runtime_exec", "run tests", tui_render::TOOL_RUNNING);
-    cm.input = "print('starting')\nborg.exec('just test')".bytes().copy();
-    cm.output = "stdout line 1\n".bytes().copy();
+    cm.input = "print('starting')\nborg.exec('just test')".bytes().to_vec();
+    cm.output = "stdout line 1\n".bytes().to_vec();
     ins.model.items.push(cm);
     ins.set_turn(1, tui_widgets::TURN_RUNNING);
     frame(&mut ins, 1000);
@@ -4121,9 +4121,9 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     // 1. Gemini ACP active turn defers user prompt into Pending Input (no duplicate transcript
     //    User card), renders the strip, toggles collapse on PendingHeader click, and recalls via Up.
     mut app := tui_app::AppController::new(100, 30);
-    app.session_id = u8[77; 16];
-    app.model.header.provider = "acp".bytes().copy();
-    app.model.header.model = "gemini-4-neon".bytes().copy();
+    app.session_id = []u8[77; 16];
+    app.model.header.provider = "acp".bytes().to_vec();
+    app.model.header.model = "gemini-4-neon".bytes().to_vec();
     app.model.items.push(tui_widgets::Item::message(.User, 1, "initial task"));
     app.set_turn(1, tui_widgets::TURN_RUNNING);
     app.send_prompt("follow up while gemini runs", false);
@@ -4156,7 +4156,7 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     mut bgev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     bgev.session_id = sid();
     bgev.block_id = 50;
-    bgev.capnp = bgb.bytes().copy();
+    bgev.capnp = bgb.bytes().to_vec();
     fold_app.ingest(&bgev);
     check(st, "legacy background_done notice folds into completed background Tool", (fold_app.model.items.len() == 1) && (fold_app.model.items[0].kind == .Tool) && (fold_app.model.items[0].label == "background") && (fold_app.model.items[0].status == tui_render::TOOL_SUCCEEDED));
 
@@ -4175,17 +4175,17 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     // 4. runtime_exec without action summarizes borg.read(...) instead of bare Ran Python.
     mut cm := tui_app::AppController::new(100, 30);
     mut titem := tui_widgets::Item::new(.Tool, 60);
-    titem.label = "runtime_exec".bytes().copy();
-    titem.text = "python".bytes().copy();
-    titem.input = "borg.read(\"src/main.grl\")".bytes().copy();
+    titem.label = "runtime_exec".bytes().to_vec();
+    titem.text = "python".bytes().to_vec();
+    titem.input = "borg.read(\"src/main.grl\")".bytes().to_vec();
     titem.status = tui_render::TOOL_SUCCEEDED;
     cm.model.items.push(titem);
     frame(&mut cm, 1000);
     check(st, "runtime_exec without action summarizes borg.read call", find_row(&cm, "Read").is_some() && find_row(&cm, "src/main.grl").is_some());
 
     // 5. Unique Kitty placement IDs prevent same-image duplicates from clobbering each other.
-    mut k1 := u8[];
-    mut k2 := u8[];
+    mut k1 := []u8();
+    mut k2 := []u8();
     tui_widgets::kitty_place_escape_crop_px_id(&mut k1, 2, 4, 9, 1, 20, 8, 8, 0, 200, 160, 20, true, false, 0, 0);
     tui_widgets::kitty_place_escape_crop_px_id(&mut k2, 2, 14, 9, 2, 20, 8, 8, 0, 200, 160, 20, true, false, 0, 0);
     check(st, "kitty_place_escape_px_id emits distinct p= IDs", k1.find(",p=1,").is_some() && k2.find(",p=2,").is_some());
@@ -4198,7 +4198,7 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     whole := tui_widgets::image_pieces_around(2, 4, 20, 8, 3, 8, 6, 6, 3, false);
     covered := tui_widgets::image_pieces_around(2, 4, 20, 8, 0, 0, 0, 40, 20, true);
     check(st, "no menu keeps one whole piece and full cover keeps none", (whole.len() == 1) && (whole[0].skip_rows == 3) && (covered.len() == 0));
-    mut kc := u8[];
+    mut kc := []u8();
     tui_widgets::kitty_place_escape_crop_px_id(&mut kc, 2, 6, 9, 1, 6, 3, 8, 2, 200, 160, 20, true, false, 60, 60);
     check(st, "kitty crop placement carries the source x/w rect", kc.find(",x=60,").is_some() && kc.find(",w=60,").is_some());
 }
@@ -4223,7 +4223,7 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     mut pev1 := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     pev1.session_id = sid();
     pev1.block_id = 101;
-    pev1.capnp = pb1.bytes().copy();
+    pev1.capnp = pb1.bytes().to_vec();
     app.ingest(&pev1);
     frame(&mut app, 1000);
     check(st, "live plan notice renders rich Plan card and N to-dos pill", (app.model.items.len() == 1) && (app.model.items[0].kind == .Plan) && find_row(&app, "7 to-dos").is_some() && find_row(&app, "⊘ blocked ·").is_some() && find_row(&app, "◇ awaiting review ·").is_some());
@@ -4253,7 +4253,7 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     mut pev2 := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     pev2.session_id = sid();
     pev2.block_id = 102;
-    pev2.capnp = pb2.bytes().copy();
+    pev2.capnp = pb2.bytes().to_vec();
     app.ingest(&pev2);
     hover(&mut app, 0, 0);
     frame(&mut app, 1030);
@@ -4261,19 +4261,19 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
 
     // 2. `/resume` filters out subagent sessions (both by parent_session_id and team membership).
     mut res := tui_app::AppController::new(120, 40);
-    res.model.cwd = "/home/u/agent".bytes().copy();
+    res.model.cwd = "/home/u/agent".bytes().to_vec();
     res.model.sessions.push(srow(11, "Root session", "/home/u/agent", 5000));
     mut sub_sr := srow(12, "Child worker", "/home/u/agent", 6000);
-    sub_sr.parent_session_id = "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b".bytes().copy();
+    sub_sr.parent_session_id = "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b".bytes().to_vec();
     res.model.sessions.push(sub_sr);
     res.model.sessions.push(srow(13, "Team child without list yet", "/home/u/agent", 7000));
-    res.model.team.push(tui_widgets::TeamRow::basic(u8[13; 16], "/root/worker".bytes().copy(), "claude-opus-5-6".bytes().copy(), tui_widgets::TURN_IDLE, "idle".bytes().copy()));
+    res.model.team.push(tui_widgets::TeamRow::basic([]u8[13; 16], "/root/worker".bytes().to_vec(), "claude-opus-5-6".bytes().to_vec(), tui_widgets::TURN_IDLE, "idle".bytes().to_vec()));
     type_str(&mut res, "/resume\r");
     frame(&mut res, 2000);
     check(st, "/resume hides subagents and shows root sessions", find_row(&res, "Root session").is_some() && find_row(&res, "Child worker").is_none() && find_row(&res, "Team child without list yet").is_none());
     // Stale historical subagent in cache is pruned once authoritative top-level sessions.list arrives.
     mut res_conn := connected_app(120, 40);
-    res_conn.model.cwd = "/home/u/agent".bytes().copy();
+    res_conn.model.cwd = "/home/u/agent".bytes().to_vec();
     res_conn.model.sessions.push(srow(11, "Root session", "/home/u/agent", 5000));
     res_conn.model.sessions.push(srow(14, "Stale cached subagent", "/home/u/agent", 8000));
     type_str(&mut res_conn, "/resume\r");
@@ -4286,7 +4286,7 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     type_str(&mut res, "/resume 0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c\r");
     check(st, "/resume <subagent-uuid> refuses to switch into subagent", res.session_id.len() == 0);
     mut direct_sub := connected_app(120, 40);
-    direct_sub.switch_session(&u8[12; 16]);
+    direct_sub.switch_session(&[]u8[12; 16]);
     sub_settings := json::parse("{\"session_id\":\"0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c\",\"parent_session_id\":\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-6\"}") ?? panic("json");
     direct_sub.on_rpc_reply("settings.get", true, &sub_settings);
     check(st, "borg resume <subagent-uuid> rejects direct subagent session", direct_sub.session_id.len() == 0 && direct_sub.model.notice_warn);
@@ -4320,7 +4320,7 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
         sp.model.items[k].touch();
     }
     mut sp_plan := tui_widgets::Item::new(.Plan, 4);
-    sp_plan.plan.push(tui_widgets::PlanEntry { text: "step".bytes().copy(), status: tui_render::PLAN_IN_PROGRESS });
+    sp_plan.plan.push(tui_widgets::PlanEntry { text: "step".bytes().to_vec(), status: tui_render::PLAN_IN_PROGRESS });
     sp.model.items.push(sp_plan);
     sp.model.items.push(tui_widgets::Item::tool(5, "grep", "TODO", tui_render::TOOL_SUCCEEDED));
     sp.model.items.push(tui_widgets::Item::tool(6, "grep", "FIXME", tui_render::TOOL_SUCCEEDED));
@@ -4334,25 +4334,25 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
 
 fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     mut a := tui_app::AppController::new(120, 32);
-    root_sid := u8[1; 16];
-    child_sid := u8[2; 16];
-    a.session_id = root_sid.copy();
-    a.root_session_id = root_sid.copy();
-    a.model.header.model = "claude-opus-5-6".bytes().copy();
-    a.model.settings.values.model = "claude-opus-5-6".bytes().copy();
-    a.model.settings.values.effort = "high".bytes().copy();
+    root_sid := []u8[1; 16];
+    child_sid := []u8[2; 16];
+    a.session_id = root_sid.clone();
+    a.root_session_id = root_sid.clone();
+    a.model.header.model = "claude-opus-5-6".bytes().to_vec();
+    a.model.settings.values.model = "claude-opus-5-6".bytes().to_vec();
+    a.model.settings.values.effort = "high".bytes().to_vec();
     a.model.settings.values.fast = false;
     a.model.team.push(tui_widgets::TeamRow {
-        id: root_sid.copy(), name: "/root".bytes().copy(),
-        model: "claude-opus-5-6".bytes().copy(), effort: "high".bytes().copy(),
-        fast: false, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().copy(),
-        usage: u8[], is_root: true, is_director: true, waiting: false
+        id: root_sid.clone(), name: "/root".bytes().to_vec(),
+        model: "claude-opus-5-6".bytes().to_vec(), effort: "high".bytes().to_vec(),
+        fast: false, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().to_vec(),
+        usage: []u8(), is_root: true, is_director: true, waiting: false
     });
     a.model.team.push(tui_widgets::TeamRow {
-        id: child_sid.copy(), name: "/root/worker".bytes().copy(),
-        model: "gemini-4-neon".bytes().copy(), effort: "medium".bytes().copy(),
-        fast: true, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().copy(),
-        usage: u8[], is_root: false, is_director: false, waiting: false
+        id: child_sid.clone(), name: "/root/worker".bytes().to_vec(),
+        model: "gemini-4-neon".bytes().to_vec(), effort: "medium".bytes().to_vec(),
+        fast: true, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().to_vec(),
+        usage: []u8(), is_root: false, is_director: false, waiting: false
     });
     a.model.team_rows = tui_widgets::build_visible_team_rows(&a.model);
 
@@ -4392,7 +4392,7 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     check(st, "the agents pill stays on a subagent's status row at 88 columns", pill(&a, .Agents).is_some());
     gp_opt := pill(&a, .Goal);
     check(st, "the goal pill stays visible on a subagent's status row at 88 columns", gp_opt.is_some());
-    if let Some(gp) = gp_opt {
+    if Some(gp) := gp_opt {
         a.outbox.clear();
         click(&mut a, gp.x + 1, gp.y.u64());
         check(st, "clicking subagent goal pill pauses subagent goal", (a.outbox.len() > 0) && (goal_action(&a) == borg_proto::GOAL_ACTION_PAUSE) && tui_widgets::status_input(&a.model, &a.state).goal_status.starts_with("▮▮ paused /goal"));
@@ -4403,39 +4403,39 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     msg_bytes := encode_cached_user_block("step output");
     goal_bytes := encode_cached_notice_block("goal", "Goal active: old spawned subagent goal");
     cleared_bytes := encode_cached_notice_block("goal", "Goal cleared: old spawned subagent goal");
-    mut blocks_a := tui_app::CachedBlock[];
+    mut blocks_a := []tui_app::CachedBlock();
     for bi in 65 {
-        blocks_a.push(tui_app::CachedBlock { block_id: bi + 1, bytes: msg_bytes.copy(), created_ms: 1000 + bi });
+        blocks_a.push(tui_app::CachedBlock { block_id: bi + 1, bytes: msg_bytes.clone(), created_ms: 1000 + bi });
     }
     a.hydrate_cached_blocks(blocks_a);
     check(st, "hydrate preserves prior open goal.get item when snapshot tail has >60 blocks", tui_widgets::status_input(&a.model, &a.state).goal_status.starts_with("▮▮ paused /goal") && (tui_widgets::status_input(&a.model, &a.state).goal_objective == "finish subagent task"));
     a.model.items.clear();
-    mut blocks_b := tui_app::CachedBlock[];
-    blocks_b.push(tui_app::CachedBlock { block_id: 1, bytes: goal_bytes.copy(), created_ms: 1000 });
+    mut blocks_b := []tui_app::CachedBlock();
+    blocks_b.push(tui_app::CachedBlock { block_id: 1, bytes: goal_bytes.clone(), created_ms: 1000 });
     for bi in 65 {
-        blocks_b.push(tui_app::CachedBlock { block_id: bi + 2, bytes: msg_bytes.copy(), created_ms: 1002 + bi });
+        blocks_b.push(tui_app::CachedBlock { block_id: bi + 2, bytes: msg_bytes.clone(), created_ms: 1002 + bi });
     }
     a.hydrate_cached_blocks(blocks_b);
     check(st, "hydrate recovers older open goal notice parked above the 60-block tail", tui_widgets::status_input(&a.model, &a.state).goal_status.starts_with("▶ active /goal") && (tui_widgets::status_input(&a.model, &a.state).goal_objective == "old spawned subagent goal"));
     frame(&mut a, 501);
     mut shown: u64 = 0;
     for i in a.model.items.len() {
-        if let Some(idx) = a.model.item_of(i) { if a.model.items[idx].kind == .Goal { shown += 1; } }
+        if Some(idx) := a.model.item_of(i) { if a.model.items[idx].kind == .Goal { shown += 1; } }
     }
     check(st, "a paged-out goal stays in the status bar, not the newest transcript page", shown == 0);
     a.load_all_older_history();
     frame(&mut a, 502);
     shown = 0;
     for i in a.model.items.len() {
-        if let Some(idx) = a.model.item_of(i) { if a.model.items[idx].kind == .Goal { shown += 1; } }
+        if Some(idx) := a.model.item_of(i) { if a.model.items[idx].kind == .Goal { shown += 1; } }
     }
     check(st, "paging back shows the goal once at its original position", (shown == 1) && (a.model.items[0].kind == .Goal));
     a.model.items.clear();
-    mut blocks_c := tui_app::CachedBlock[];
-    blocks_c.push(tui_app::CachedBlock { block_id: 1, bytes: goal_bytes.copy(), created_ms: 1000 });
-    blocks_c.push(tui_app::CachedBlock { block_id: 2, bytes: cleared_bytes.copy(), created_ms: 1001 });
+    mut blocks_c := []tui_app::CachedBlock();
+    blocks_c.push(tui_app::CachedBlock { block_id: 1, bytes: goal_bytes.clone(), created_ms: 1000 });
+    blocks_c.push(tui_app::CachedBlock { block_id: 2, bytes: cleared_bytes.clone(), created_ms: 1001 });
     for bi in 65 {
-        blocks_c.push(tui_app::CachedBlock { block_id: bi + 3, bytes: msg_bytes.copy(), created_ms: 1002 + bi });
+        blocks_c.push(tui_app::CachedBlock { block_id: bi + 3, bytes: msg_bytes.clone(), created_ms: 1002 + bi });
     }
     a.hydrate_cached_blocks(blocks_c);
     check(st, "hydrate does not resurrect a cleared older goal", tui_widgets::status_input(&a.model, &a.state).goal_status.len() == 0);
@@ -4458,7 +4458,7 @@ fn compaction_start_end_and_resume_regressions(st: &mut Stats) {
     tsev.session_id = sid();
     tsev.turn_id = 7;
     tsev.state = borg_proto::TURN_STATE_RUNNING.u32();
-    tsev.capnp = tsb.bytes().copy();
+    tsev.capnp = tsb.bytes().to_vec();
     app.ingest(&tsev);
     check(st, "TurnStateChanged compacting sets compacting status label", app.model.status_label == "compacting");
 
@@ -4479,7 +4479,7 @@ fn compaction_start_end_and_resume_regressions(st: &mut Stats) {
     mut sev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     sev.session_id = sid();
     sev.block_id = 201;
-    sev.capnp = sb.bytes().copy();
+    sev.capnp = sb.bytes().to_vec();
     app.ingest(&sev);
     frame(&mut app, 10_000);
     check(st, "compaction_started renders live Compacting card", (app.model.items.len() == 1) && (app.model.items[0].kind == .Compaction) && app.model.items[0].streaming && find_row(&app, "Compacting").is_some() && tui_widgets::status_input(&app.model, &app.state).state == .Busy);
@@ -4501,7 +4501,7 @@ fn compaction_start_end_and_resume_regressions(st: &mut Stats) {
     mut eev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
     eev.session_id = sid();
     eev.block_id = 202;
-    eev.capnp = eb.bytes().copy();
+    eev.capnp = eb.bytes().to_vec();
     app.ingest(&eev);
     frame(&mut app, 16_000);
     check(st, "compaction_summary settles start card and shows Compacted context", (app.model.items.len() == 2) && !app.model.items[0].streaming && (app.model.items[0].elapsed_ms == 6000) && find_row(&app, "Compaction started").is_some() && find_row(&app, "Compacted context").is_some() && find_row(&app, "500000 -> 42000").is_some());
@@ -4518,7 +4518,7 @@ fn compaction_start_end_and_resume_regressions(st: &mut Stats) {
     tsev2.session_id = sid();
     tsev2.turn_id = 7;
     tsev2.state = borg_proto::TURN_STATE_RUNNING.u32();
-    tsev2.capnp = tsb2.bytes().copy();
+    tsev2.capnp = tsb2.bytes().to_vec();
     app.ingest(&tsev2);
     check(st, "TurnStateChanged empty detail clears compacting status label", app.model.status_label.len() == 0);
 }
@@ -4533,7 +4533,7 @@ fn pre_tool_text_renders_as_a_message(st: &mut Stats) {
     app.model.header.sync = .Live;
     app.model.items.push(tui_widgets::Item::tool(950, "exec", "ls", tui_render::TOOL_SUCCEEDED));
     mut msg := tui_widgets::Item::message(.AgentMsg, 951, "Found three failing tests.");
-    msg.label = "/root/scout".bytes().copy();
+    msg.label = "/root/scout".bytes().to_vec();
     app.model.items.push(msg);
     reply := "Thanks, scout. Two options:\n\n1. Fix the parser first\n2. Rewrite the lexer\n\nGoing with option 1 now, because it unblocks the rest of the suite and keeps this change small and easy to review.";
     app.ingest(&thinking_replace_event(&sid(), 952, reply, false, false, 0));

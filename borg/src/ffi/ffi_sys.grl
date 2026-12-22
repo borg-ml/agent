@@ -194,8 +194,8 @@ pub fn errno() -> i32 {
 }
 
 pub struct CaptureOutput {
-    pub stdout: u8[],
-    pub stderr: u8[],
+    pub stdout: []u8,
+    pub stderr: []u8,
     pub state: i32,
     pub code: i32,
     pub truncated: bool
@@ -207,14 +207,14 @@ impl CaptureOutput {
     }
 }
 
-fn cap_cstr(s: &[u8]) -> u8[] {
-    mut out := s.copy();
+fn cap_cstr(s: &[u8]) -> []u8 {
+    mut out := s.to_vec();
     out.push(0);
     out
 }
 
-fn cap_ptr_table(items: &u8[][]) -> u8[] {
-    mut ptrs := u8[];
+fn cap_ptr_table(items: &[[]u8]) -> []u8 {
+    mut ptrs := []u8();
     for a in items {
         w := a.data_addr();
         for k in 8 {
@@ -227,7 +227,7 @@ fn cap_ptr_table(items: &u8[][]) -> u8[] {
     ptrs
 }
 
-fn cap_poll_push_ev(fds: &mut u8[], fd: i64, ev: u8) {
+fn cap_poll_push_ev(fds: &mut []u8, fd: i64, ev: u8) {
     v := fd.wrap_u32();
     fds.push((v & 255).wrap_u8());
     fds.push(((v >> 8) & 255).wrap_u8());
@@ -239,22 +239,22 @@ fn cap_poll_push_ev(fds: &mut u8[], fd: i64, ev: u8) {
     fds.push(0);
 }
 
-fn cap_poll_push(fds: &mut u8[], fd: i64) {
+fn cap_poll_push(fds: &mut []u8, fd: i64) {
     cap_poll_push_ev(fds, fd, 1);
 }
 
 // Runs `argv` with blocking stdout/stderr pipes and a wall-clock timeout (`timeout_ms == 0` = no limit).
-pub fn run_capture_timeout(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err: u64, timeout_ms: u64) -> CaptureOutput? {
+pub fn run_capture_timeout(argv: &[[]u8], env_entries: (&[[]u8])?, max_out: u64, max_err: u64, timeout_ms: u64) -> CaptureOutput? {
     if argv.len() == 0 {
         return None;
     }
-    mut cargs := u8[][];
+    mut cargs := [][]u8();
     for a in argv {
         cargs.push(cap_cstr(a));
     }
     arg_ptrs := cap_ptr_table(&cargs);
-    mut cenv := u8[][];
-    mut env_ptrs := u8[];
+    mut cenv := [][]u8();
+    mut env_ptrs := []u8();
     mut has_env := false;
     match env_entries {
         Some(es) => {
@@ -294,13 +294,13 @@ pub fn run_capture_timeout(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64,
     if timeout_ms > 0 {
         unsafe { deadline = borg_mono_ms() + timeout_ms; }
     }
-    mut out := u8[];
-    mut err := u8[];
+    mut out := []u8();
+    mut err := []u8();
     mut out_fd := proc.stdout_fd;
     mut err_fd := proc.stderr_fd;
     mut truncated := false;
     mut timed_out := false;
-    mut buf := u8[0; 32768];
+    mut buf := []u8[0; 32768];
     while (out_fd >= 0) || (err_fd >= 0) {
         mut poll_ms: i32 = 100;
         if deadline > 0 {
@@ -315,7 +315,7 @@ pub fn run_capture_timeout(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64,
                 poll_ms = rem.i32();
             }
         }
-        mut pfds := u8[];
+        mut pfds := []u8();
         mut out_idx: u64 = 99;
         mut err_idx: u64 = 99;
         mut nfds: u64 = 0;
@@ -393,7 +393,7 @@ pub fn run_capture_timeout(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64,
             if (wrc != 0) || (st.state != BORG_PROC_RUNNING) {
                 break;
             }
-            mut dummy := u8[0; 8];
+            mut dummy := []u8[0; 8];
             unsafe { c_sys_poll(dummy.cptr_mut(), 0, 2); }
         }
         return None;
@@ -414,7 +414,7 @@ pub fn run_capture_timeout(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64,
                 return None;
             }
         }
-        mut dummy := u8[0; 8];
+        mut dummy := []u8[0; 8];
         unsafe { c_sys_poll(dummy.cptr_mut(), 0, 2); }
         spins += 1;
     }
@@ -429,21 +429,21 @@ pub fn run_capture_timeout(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64,
 
 // Runs `argv` with blocking stdout/stderr pipes (avoiding Grail's O_NONBLOCK host::pipe, which
 // causes child processes like Wayland wl-paste to hit EAGAIN and silently truncate large images).
-pub fn run_capture(argv: &u8[][], env_entries: (&u8[][])?, max_out: u64, max_err: u64) -> CaptureOutput? {
+pub fn run_capture(argv: &[[]u8], env_entries: (&[[]u8])?, max_out: u64, max_err: u64) -> CaptureOutput? {
     run_capture_timeout(argv, env_entries, max_out, max_err, 0)
 }
 
 // Runs `argv` feeding `stdin_data` directly into a blocking stdin pipe (with stdout/stderr
 // redirected to /dev/null so clipboard daemons like wl-copy/xclip exit cleanly without hanging),
 // returning true iff all bytes were written and the child exited with status 0.
-pub fn run_feed_stdin(argv: &u8[][], env_entries: (&u8[][])?, stdin_data: &[u8]) -> bool {
+pub fn run_feed_stdin(argv: &[[]u8], env_entries: (&[[]u8])?, stdin_data: &[u8]) -> bool {
     proc := spawn_feed(argv, env_entries, 0) ?? return false;
     mut write_ok := true;
     mut off: u64 = 0;
     mut deadline: u64 = 0;
     unsafe { deadline = borg_mono_ms() + 5000; }
     while off < stdin_data.len() {
-        mut pfd := u8[];
+        mut pfd := []u8();
         cap_poll_push_ev(&mut pfd, proc.stdin_fd, 4);
         mut ready: i32 = 0;
         unsafe {
@@ -496,7 +496,7 @@ pub fn run_feed_stdin(argv: &u8[][], env_entries: (&u8[][])?, stdin_data: &[u8])
         if (wrc != 0) || (st.state != BORG_PROC_RUNNING) {
             break;
         }
-        mut dummy := u8[0; 8];
+        mut dummy := []u8[0; 8];
         unsafe { c_sys_poll(dummy.cptr_mut(), 0, 2); }
         spins += 1;
     }
@@ -504,17 +504,17 @@ pub fn run_feed_stdin(argv: &u8[][], env_entries: (&u8[][])?, stdin_data: &[u8])
 }
 
 // Launch with a non-blocking parent writer and no inherited terminal output.
-pub fn spawn_feed(argv: &u8[][], env_entries: (&u8[][])?, flags: u32) -> BorgProc? {
+pub fn spawn_feed(argv: &[[]u8], env_entries: (&[[]u8])?, flags: u32) -> BorgProc? {
     if argv.len() == 0 {
         return None;
     }
-    mut cargs := u8[][];
+    mut cargs := [][]u8();
     for a in argv {
         cargs.push(cap_cstr(a));
     }
     arg_ptrs := cap_ptr_table(&cargs);
-    mut cenv := u8[][];
-    mut env_ptrs := u8[];
+    mut cenv := [][]u8();
+    mut env_ptrs := []u8();
     mut has_env := false;
     match env_entries {
         Some(es) => {

@@ -8,6 +8,7 @@
 // connection. A stream that breaks after events were delivered is surfaced as `connection_lost`
 // (the assemblers' completeness rules) and never replayed underneath the caller.
 module prov_router;
+use mem;
 use bytes;
 use strings;
 use json;
@@ -46,11 +47,11 @@ pub struct NetError {
 }
 
 fn net_error(code: &[u8], message: &[u8]) -> NetError {
-    NetError { code: code.text(), message: message.text() }
+    NetError { code: code.to_text_lossy(), message: message.to_text_lossy() }
 }
 
 fn set_tcp_nodelay(fd: u64) {
-    mut val := u8[1, 0, 0, 0];
+    mut val := []u8[1, 0, 0, 0];
     unsafe {
         _ := c_setsockopt(fd.wrap_i32(), IPPROTO_TCP, TCP_NODELAY, val.cptr(), 4);
     }
@@ -58,7 +59,7 @@ fn set_tcp_nodelay(fd: u64) {
 
 // Waits until `fd` is ready for `events` (or hung up); false on timeout (0 polls once).
 pub fn wait_fd(fd: u64, events: u64, timeout_ms: u64) -> bool {
-    mut buf := u8[0; 8];
+    mut buf := []u8[0; 8];
     buf[0] = (fd & 255).u8();
     buf[1] = ((fd >> 8) & 255).u8();
     buf[2] = ((fd >> 16) & 255).u8();
@@ -91,8 +92,8 @@ pub fn wait_fd(fd: u64, events: u64, timeout_ms: u64) -> bool {
     }
 }
 
-fn cstring(text: &[u8]) -> u8[] {
-    mut out := text.text().bytes().copy();
+fn cstring(text: &[u8]) -> []u8 {
+    mut out := text.to_text_lossy().bytes().to_vec();
     out.push(0);
     out
 }
@@ -125,9 +126,9 @@ pub fn parse_url(url: &[u8]) -> NetError!Url {
         }
     }
     authority := &rest[..end];
-    mut target := rest[end..].text();
+    mut target := rest[end..].to_text_lossy();
     if target.len() == 0 {
-        target = "/".text();
+        target = "/".to_string();
     } else if target.starts_with("?") {
         target = f"/{target}";
     }
@@ -135,21 +136,21 @@ pub fn parse_url(url: &[u8]) -> NetError!Url {
     if tls {
         port = 443;
     }
-    mut host := authority.text();
+    mut host := authority.to_text_lossy();
     if authority.starts_with("[") {
-        let Some(close) = authority.find("]") else {
+        Some(close) := authority.find("]") else {
             return net_error("bad_url", "unterminated IPv6 literal");
         };
-        host = authority[1..close].text();
+        host = authority[1..close].to_text_lossy();
         if (close + 1 < authority.len()) && (authority[close + 1] == ':') {
-            let Some(p) = authority[close + 2..].parse_u64() else {
+            Some(p) := authority[close + 2..].parse_u64() else {
                 return net_error("bad_url", "invalid port");
             };
             port = p;
         }
-    } else if let Some(colon) = authority.find(":") {
-        host = authority[..colon].text();
-        let Some(p) = authority[colon + 1..].parse_u64() else {
+    } else if Some(colon) := authority.find(":") {
+        host = authority[..colon].to_text_lossy();
+        Some(p) := authority[colon + 1..].parse_u64() else {
             return net_error("bad_url", "invalid port");
         };
         port = p;
@@ -164,18 +165,18 @@ pub fn parse_url(url: &[u8]) -> NetError!Url {
 // mock or gateway); "" keeps `url`.
 pub fn rebase_url(url: &[u8], base: &[u8]) -> string {
     if base.len() == 0 {
-        return url.text();
+        return url.to_text_lossy();
     }
-    mut b := base.text();
+    mut b := base.to_text_lossy();
     while b.ends_with("/") {
-        b = b[..b.len() - 1].text();
+        b = b[..b.len() - 1].to_text_lossy();
     }
     match parse_url(url) {
-        u: Url => {
+        Ok(u) => {
             return f"{b}{u.target}";
         },
-        e: NetError => {
-            return url.text();
+        Err(e) => {
+            return url.to_text_lossy();
         }
     }
 }
@@ -188,21 +189,21 @@ pub fn with_base(req: prov_types::HttpRequest, base: &[u8]) -> prov_types::HttpR
 }
 
 fn resolve_host(host: &[u8]) -> NetError!ip::Ip {
-    if let Some(addr) = ip::Ip::parse(host) {
+    if Some(addr) := ip::Ip::parse(host) {
         return addr;
     }
     if host == "localhost" {
         return ip::Ip::parse("127.0.0.1").expect("127.0.0.1 is an IPv4 address");
     }
     match dns::Resolver::configured().resolve_all(host) {
-        addrs: ip::Ip[] => {
+        Ok(addrs) => {
             if addrs.len() == 0 {
-                return net_error("dns", &f"{host.text()} has no address");
+                return net_error("dns", &f"{host.to_text_lossy()} has no address");
             }
             return addrs[0];
         },
-        e: dns::Error => {
-            return net_error("dns", &f"cannot resolve {host.text()}: {e.show()}");
+        Err(e) => {
+            return net_error("dns", &f"cannot resolve {host.to_text_lossy()}: {e.show()}");
         }
     }
 }
@@ -229,18 +230,18 @@ pub fn default_limits() -> Limits {
 }
 
 pub enum BodyRead {
-    Data(u8[]),
+    Data([]u8),
     End
 }
 
 enum RawRead {
-    Data(u8[]),
+    Data([]u8),
     Eof,
     WouldBlock
 }
 
 pub enum ChunkPoll {
-    Data(u8[]),
+    Data([]u8),
     End,
     WouldBlock
 }
@@ -268,16 +269,16 @@ struct IdleConn {
 // Shared TLS client context, short-lived DNS cache, and HTTP/1.1 keep-alive connection pool.
 pub struct HttpPool {
     tls_ctx: u64,
-    dns: DnsEntry[],
-    idle: IdleConn[]
+    dns: []DnsEntry,
+    idle: []IdleConn
 }
 
 impl HttpPool {
     pub fn new() -> HttpPool {
         HttpPool {
             tls_ctx: 0,
-            dns: DnsEntry[],
-            idle: IdleConn[],
+            dns: []DnsEntry(),
+            idle: []IdleConn(),
         }
     }
 
@@ -293,7 +294,7 @@ impl HttpPool {
     }
 
     fn resolve(&mut self, host: &[u8]) -> NetError!ip::Ip {
-        if let Some(addr) = ip::Ip::parse(host) {
+        if Some(addr) := ip::Ip::parse(host) {
             return addr;
         }
         if host == "localhost" {
@@ -317,7 +318,7 @@ impl HttpPool {
         if self.dns.len() >= MAX_DNS_ENTRIES {
             self.dns.remove(0);
         }
-        self.dns.push(DnsEntry { host: host.text(), addr, expires_ms: now + DNS_TTL_MS });
+        self.dns.push(DnsEntry { host: host.to_text_lossy(), addr, expires_ms: now + DNS_TTL_MS });
         addr
     }
 
@@ -374,7 +375,7 @@ impl HttpPool {
         }
         self.idle.push(IdleConn {
             tls,
-            host: host.text(),
+            host: host.to_text_lossy(),
             port,
             fd,
             tls_handle,
@@ -410,7 +411,7 @@ pub struct Connection {
 }
 
 fn tls_failure(conn: u64, what: &[u8]) -> NetError {
-    mut buf := u8[0; 256];
+    mut buf := []u8[0; 256];
     unsafe {
         ffi_tls::borg_tls_last_error(conn, &mut buf);
     }
@@ -418,7 +419,7 @@ fn tls_failure(conn: u64, what: &[u8]) -> NetError {
     while (n < buf.len()) && (buf[n] != 0) {
         n += 1;
     }
-    net_error("tls", &f"{what.text()}: {buf[..n].text()}")
+    net_error("tls", &f"{what.to_text_lossy()}: {buf[..n].to_text_lossy()}")
 }
 
 fn http_failure(e: net_http::HttpError) -> NetError {
@@ -508,10 +509,10 @@ impl Connection {
     }
 
     pub fn header(&self, name: &[u8]) -> string {
-        if let Some(v) = self.parser.head.header(name) {
-            return v.text();
+        if Some(v) := self.parser.head.header(name) {
+            return v.to_text_lossy();
         }
-        "".text()
+        "".to_string()
     }
 
     fn begin_tls(&mut self, host: &[u8], pooled_ctx: u64) -> NetError!() {
@@ -625,24 +626,24 @@ impl Connection {
     }
 
     // Raw bytes from the peer; empty at end of stream.
-    fn read_raw(&mut self) -> NetError!u8[] {
+    fn read_raw(&mut self) -> NetError![]u8 {
         if self.tls == 0 {
             if !wait_fd(self.fd, POLLIN, self.read_timeout_ms) {
                 return net_error("timeout", "no response bytes before the read timeout");
             }
             return host::read_fd(self.fd, 16384);
         }
-        mut buf := u8[0; 16384];
+        mut buf := []u8[0; 16384];
         loop {
             mut n := ffi_tls::SizeOut { val: 0 };
             rc := unsafe { ffi_tls::borg_tls_read(self.tls, &mut buf, &mut n) };
             if rc == ffi_tls::BORG_TLS_OK {
-                return buf[..n.val].copy();
+                return buf[..n.val].to_vec();
             }
             if (rc == ffi_tls::BORG_TLS_EOF)
                 || (rc == ffi_tls::BORG_TLS_ERR_TRUNCATED)
                 || (rc == ffi_tls::BORG_TLS_ERR_CLOSED) {
-                return u8[];
+                return []u8();
             }
             mut ready := false;
             if rc == ffi_tls::BORG_TLS_WANT_READ {
@@ -670,11 +671,11 @@ impl Connection {
             }
             return RawRead::Data(data);
         }
-        mut buf := u8[0; 16384];
+        mut buf := []u8[0; 16384];
         mut n := ffi_tls::SizeOut { val: 0 };
         rc := unsafe { ffi_tls::borg_tls_read(self.tls, &mut buf, &mut n) };
         if rc == ffi_tls::BORG_TLS_OK {
-            return RawRead::Data(buf[..n.val].copy());
+            return RawRead::Data(buf[..n.val].to_vec());
         }
         if (rc == ffi_tls::BORG_TLS_EOF)
             || (rc == ffi_tls::BORG_TLS_ERR_TRUNCATED)
@@ -701,23 +702,23 @@ impl Connection {
                 return ChunkPoll::End;
             }
             match self.read_raw_nowait()? {
-                Data(d) => {
+                .Data(d) => {
                     match self.parser.feed(&d) {
-                        e: net_http::HttpError => {
+                        Err(e) => {
                             return http_failure(e);
                         },
                         _ => {}
                     }
                 },
-                Eof => {
+                .Eof => {
                     match self.parser.finish() {
-                        e: net_http::HttpError => {
+                        Err(e) => {
                             return http_failure(e);
                         },
                         _ => {}
                     }
                 },
-                WouldBlock => {
+                .WouldBlock => {
                     return ChunkPoll::WouldBlock;
                 }
             }
@@ -731,7 +732,7 @@ impl Connection {
                 return net_error("truncated", "connection closed before the response head");
             }
             match self.parser.feed(&data) {
-                e: net_http::HttpError => {
+                Err(e) => {
                     return http_failure(e);
                 },
                 _ => {}
@@ -754,14 +755,14 @@ impl Connection {
             data := self.read_raw()?;
             if data.len() == 0 {
                 match self.parser.finish() {
-                    e: net_http::HttpError => {
+                    Err(e) => {
                         return http_failure(e);
                     },
                     _ => {}
                 }
             } else {
                 match self.parser.feed(&data) {
-                    e: net_http::HttpError => {
+                    Err(e) => {
                         return http_failure(e);
                     },
                     _ => {}
@@ -770,14 +771,14 @@ impl Connection {
         }
     }
 
-    pub fn read_body(&mut self) -> NetError!u8[] {
-        mut out := u8[];
+    pub fn read_body(&mut self) -> NetError![]u8 {
+        mut out := []u8();
         loop {
             match self.read_chunk()? {
-                Data(d) => {
+                .Data(d) => {
                     out.append(&d);
                 },
-                End => {
+                .End => {
                     return out;
                 }
             }
@@ -807,7 +808,7 @@ impl Connection {
 
 fn reserved_header(name: &[u8]) -> bool {
     lower := name.to_lower();
-    match lower.text().bytes() {
+    match lower.to_text_lossy().bytes() {
         "host" | "content-length" | "transfer-encoding" | "connection" => {
             return true;
         },
@@ -819,22 +820,22 @@ fn reserved_header(name: &[u8]) -> bool {
 
 fn connect_tcp_addr(addr: &ip::Ip, url: &Url, timeout_ms: u64) -> NetError!socket::Stream {
     match socket::connect(addr, url.port, timeout_ms) {
-        s: socket::Stream => {
+        Ok(s) => {
             set_tcp_nodelay(s.fd());
             return s;
         },
-        e: io::Error => {
+        Err(e) => {
             return net_error("connect", &f"cannot connect to {url.host}:{url.port}: {e.show()}");
         }
     }
 }
 
-fn encode_request_mode(req: &prov_types::HttpRequest, url: &Url, keep_alive: bool) -> NetError!u8[] {
-    mut host_header := url.host.text();
+fn encode_request_mode(req: &prov_types::HttpRequest, url: &Url, keep_alive: bool) -> NetError![]u8 {
+    mut host_header := url.host.to_string();
     if (url.tls && (url.port != 443)) || (!url.tls && (url.port != 80)) {
         host_header = f"{url.host}:{url.port}";
     }
-    mut headers := net_http::Header[];
+    mut headers := []net_http::Header();
     for h in &req.headers {
         if !reserved_header(&h.name) {
             headers.push(net_http::Header::new(&h.name, &h.value));
@@ -846,10 +847,10 @@ fn encode_request_mode(req: &prov_types::HttpRequest, url: &Url, keep_alive: boo
         headers.push(net_http::Header::new("Connection", "close"));
     }
     match net_http::write_request(&req.method, &url.target, &host_header, &headers, &req.body) {
-        b: u8[] => {
+        Ok(b) => {
             return b;
         },
-        e: net_http::HttpError => {
+        Err(e) => {
             return net_error("bad_request", "request has an invalid method, target or header");
         }
     }
@@ -987,14 +988,14 @@ impl RetryPolicy {
 
 fn event_code(ev: &prov_types::ProviderEvent) -> string {
     match ev {
-        ProviderError(f) => {
-            return f.code.text();
+        .ProviderError(f) => {
+            return f.code.to_string();
         },
-        RateLimited(r) => {
-            return r.code.text();
+        .RateLimited(r) => {
+            return r.code.to_string();
         },
         _ => {
-            return "".text();
+            return "".to_string();
         }
     }
 }
@@ -1037,20 +1038,20 @@ pub struct TurnStream {
     last_io_ms: u64,
     connect_deadline_ms: u64,
     want_write: bool,
-    req_bytes: u8[],
+    req_bytes: []u8,
     req_off: u64,
     url_tls: bool,
     url_host: string,
     url_port: u64,
-    err_body: u8[],
-    compact_body: u8[],
+    err_body: []u8,
+    compact_body: []u8,
     json_complete: bool,
     done: bool,
     pub attempts: u64,
     pub status: u64,
     pub turn_state: string,
     pub truncated: bool,
-    pub delays_ms: u64[]
+    pub delays_ms: []u64
 }
 
 pub fn start_turn(
@@ -1074,28 +1075,28 @@ pub fn start_turn(
         last_io_ms: 0,
         connect_deadline_ms: 0,
         want_write: false,
-        req_bytes: u8[],
+        req_bytes: []u8(),
         req_off: 0,
         url_tls: false,
-        url_host: "".text(),
+        url_host: "".to_string(),
         url_port: 0,
-        err_body: u8[],
-        compact_body: u8[],
+        err_body: []u8(),
+        compact_body: []u8(),
         json_complete: false,
         done: false,
         attempts: 0,
         status: 0,
-        turn_state: "".text(),
+        turn_state: "".to_string(),
         truncated: false,
-        delays_ms: u64[],
+        delays_ms: []u64(),
     }
 }
 
 impl TurnStream {
     // A timeout may leave syntactically valid JSON in the buffer. Only accept a complete body.
-    pub fn take_json_body(&mut self) -> u8[] {
-        if !self.json_complete || self.truncated { return u8[]; }
-        self.compact_body.replace(u8[])
+    pub fn take_json_body(&mut self) -> []u8 {
+        if !self.json_complete || self.truncated { return []u8(); }
+        mem::replace(&mut self.compact_body, []u8())
     }
 
     pub fn finished(&self) -> bool {
@@ -1175,7 +1176,7 @@ impl TurnStream {
         1000
     }
 
-    fn feed(&mut self, chunk: &[u8], out: &mut prov_types::ProviderEvent[]) {
+    fn feed(&mut self, chunk: &[u8], out: &mut []prov_types::ProviderEvent) {
         match self.family {
             .Anthropic => {
                 self.anthropic.push(chunk, out);
@@ -1196,7 +1197,7 @@ impl TurnStream {
         }
     }
 
-    fn finish(&mut self, out: &mut prov_types::ProviderEvent[]) {
+    fn finish(&mut self, out: &mut []prov_types::ProviderEvent) {
         match self.family {
             .Anthropic => {
                 self.anthropic.finish(out);
@@ -1209,10 +1210,10 @@ impl TurnStream {
             },
             .Json => {},
             .ResponsesCompact => {
-                if let Some(u) = prov_openai::parse_responses_compact_usage(&self.compact_body) {
+                if Some(u) := prov_openai::parse_responses_compact_usage(&self.compact_body) {
                     out.push(.UsageUpdate(u));
                 }
-                if let Some(part) = prov_openai::parse_responses_compact_response(&self.compact_body) {
+                if Some(part) := prov_openai::parse_responses_compact_response(&self.compact_body) {
                     out.push(.CompactionBlock(part));
                     out.push(.TurnDone(.EndTurn));
                 } else {
@@ -1236,11 +1237,11 @@ impl TurnStream {
     }
 
     // Opens the response stream; false when the turn already ended with `out`'s terminal event.
-    fn connect(&mut self, out: &mut prov_types::ProviderEvent[]) -> bool {
+    fn connect(&mut self, out: &mut []prov_types::ProviderEvent) -> bool {
         loop {
             self.attempts += 1;
             match send(&self.request, &self.limits) {
-                c: Connection => {
+                Ok(c) => {
                     mut conn := c;
                     status := conn.status();
                     self.status = status;
@@ -1252,7 +1253,7 @@ impl TurnStream {
                     mut limited := self.limits;
                     limited.max_body = 1048576;
                     conn.parser.max_body = limited.max_body;
-                    body := conn.read_body() ?? u8[];
+                    body := conn.read_body() ?? []u8();
                     conn.close();
                     retry_after := conn.header("retry-after");
                     now_s := prov_auth::now_ms() / 1000;
@@ -1261,7 +1262,7 @@ impl TurnStream {
                         secs = prov_openai::extract_reset_wait_secs(&body, now_s);
                     }
                     ev := usage_limit(self.error_event(status, &retry_after, &body), status, conn.header("anthropic-ratelimit-unified-status").bytes(), conn.header("anthropic-ratelimit-unified-reset").bytes(), secs, now_s);
-                    if let Some(d) = self
+                    if Some(d) := self
                         .policy
                         .delay_ms(self.attempts, status, secs, &event_code(&ev)) {
                         self.delays_ms.push(d);
@@ -1271,8 +1272,8 @@ impl TurnStream {
                     out.push(ev);
                     return false;
                 },
-                e: NetError => {
-                    if let Some(d) = self.policy.delay_ms(self.attempts, 0, 0, "") {
+                Err(e) => {
+                    if Some(d) := self.policy.delay_ms(self.attempts, 0, 0, "") {
                         self.delays_ms.push(d);
                         time::sleep_ms(d).ignore();
                         continue;
@@ -1285,8 +1286,8 @@ impl TurnStream {
     }
 
     // The next batch of events; empty once the turn is finished.
-    pub fn next_events(&mut self) -> prov_types::ProviderEvent[] {
-        mut out := prov_types::ProviderEvent[];
+    pub fn next_events(&mut self) -> []prov_types::ProviderEvent {
+        mut out := []prov_types::ProviderEvent();
         while !self.done && (out.len() == 0) {
             if !self.conn.open {
                 if !self.connect(&mut out) {
@@ -1295,19 +1296,19 @@ impl TurnStream {
                 continue;
             }
             match self.conn.read_chunk() {
-                r: BodyRead => {
+                Ok(r) => {
                     match r {
-                        Data(d) => {
+                        .Data(d) => {
                             self.feed(&d, &mut out);
                         },
-                        End => {
+                        .End => {
                             self.finish(&mut out);
                             self.conn.close();
                             self.done = true;
                         }
                     }
                 },
-                e: NetError => {
+                Err(e) => {
                     self.truncated = e.code == "truncated";
                     self.finish(&mut out);
                     if out.len() == 0 {
@@ -1326,9 +1327,9 @@ impl TurnStream {
         status: u64,
         retry_after_secs: u64,
         ev: prov_types::ProviderEvent,
-        out: &mut prov_types::ProviderEvent[]
+        out: &mut []prov_types::ProviderEvent
     ) {
-        if let Some(d) = self.policy.delay_ms(self.attempts, status, retry_after_secs, &event_code(&ev)) {
+        if Some(d) := self.policy.delay_ms(self.attempts, status, retry_after_secs, &event_code(&ev)) {
             self.delays_ms.push(d);
             self.retry_at_ms = host::now_ms() + d;
             self.phase = .Backoff;
@@ -1344,13 +1345,13 @@ impl TurnStream {
         url := parse_url(&self.request.url)?;
         bytes := encode_request_mode(&self.request, &url, true)?;
         self.url_tls = url.tls;
-        self.url_host = url.host.text();
+        self.url_host = url.host.to_string();
         self.url_port = url.port;
         now := host::now_ms();
         self.req_bytes = bytes;
         self.req_off = 0;
         if allow_reuse {
-            if let Some(pair) = pool.take_idle(url.tls, &url.host, url.port) {
+            if Some(pair) := pool.take_idle(url.tls, &url.host, url.port) {
                 mut conn := Connection::closed();
                 conn.fd = pair.0;
                 conn.tls = pair.1;
@@ -1381,8 +1382,8 @@ impl TurnStream {
             f"{ip_str}:{url.port}"
         };
         tcp := match net_tunnel::TcpStream::open(host_port.bytes()) {
-            s: net_tunnel::TcpStream => s,
-            e: net_tunnel::NetError => {
+            Ok(s) => s,
+            Err(e) => {
                 return net_error("connect", &f"cannot connect to {url.host}:{url.port}");
             }
         };
@@ -1405,8 +1406,8 @@ impl TurnStream {
     // Event-driven non-blocking step for daemon poll loops: opens/reuses a keep-alive connection,
     // drives TCP connect, TLS handshake, request write, and response head/body without blocking,
     // and returns any parsed events immediately.
-    pub fn poll_step(&mut self, pool: &mut HttpPool) -> prov_types::ProviderEvent[] {
-        mut out := prov_types::ProviderEvent[];
+    pub fn poll_step(&mut self, pool: &mut HttpPool) -> []prov_types::ProviderEvent {
+        mut out := []prov_types::ProviderEvent();
         loop {
             if self.done || (self.phase == .Done) {
                 self.done = true;
@@ -1421,7 +1422,7 @@ impl TurnStream {
             if self.phase == .Connect {
                 self.attempts += 1;
                 match self.begin_connect_pooled(pool, true) {
-                    e: NetError => {
+                    Err(e) => {
                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
                         return out;
                     },
@@ -1431,7 +1432,7 @@ impl TurnStream {
             if self.phase == .Connecting {
                 s := net_tunnel::TcpStream { fd: self.conn.fd.wrap_i32() };
                 match s.finish_connect() {
-                    ready: bool => {
+                    Ok(ready) => {
                         if !ready {
                             if host::now_ms() >= self.connect_deadline_ms {
                                 self.conn.close();
@@ -1441,9 +1442,9 @@ impl TurnStream {
                         }
                         if self.url_tls {
                             pooled_ctx := pool.warm_tls();
-                            host_b := self.url_host.copy();
+                            host_b := self.url_host.clone();
                             match self.conn.begin_tls(&host_b, pooled_ctx) {
-                                e: NetError => {
+                                Err(e) => {
                                     self.conn.close();
                                     self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
                                     return out;
@@ -1459,7 +1460,7 @@ impl TurnStream {
                             self.phase = .WriteReq;
                         }
                     },
-                    e: net_tunnel::NetError => {
+                    Err(e) => {
                         self.conn.close();
                         msg := f"connect: cannot connect to {self.url_host}:{self.url_port}";
                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&msg), &mut out);
@@ -1471,7 +1472,7 @@ impl TurnStream {
                 mut hs_blocked := false;
                 loop {
                     match self.conn.step_handshake() {
-                        st: u8 => {
+                        Ok(st) => {
                             if st == 0 {
                                 self.connect_deadline_ms = host::now_ms() + self.limits.read_timeout_ms;
                                 self.want_write = true;
@@ -1487,7 +1488,7 @@ impl TurnStream {
                             hs_blocked = true;
                             break;
                         },
-                        e: NetError => {
+                        Err(e) => {
                             self.conn.close();
                             self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
                             return out;
@@ -1502,7 +1503,7 @@ impl TurnStream {
                 mut wr_blocked := false;
                 while self.req_off < self.req_bytes.len() {
                     match self.conn.write_some_nowait(&self.req_bytes[self.req_off..]) {
-                        res: (u64, u8) => {
+                        Ok(res) => {
                             (n, want) := res;
                             if n > 0 {
                                 self.req_off += n;
@@ -1518,13 +1519,13 @@ impl TurnStream {
                                 break;
                             }
                         },
-                        e: NetError => {
+                        Err(e) => {
                             stale := self.reused;
                             self.conn.close();
                             if stale {
                                 self.reused = false;
                                 match self.begin_connect_pooled(pool, false) {
-                                    e2: NetError => {
+                                    Err(e2) => {
                                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e2.code}: {e2.message}"), &mut out);
                                         return out;
                                     },
@@ -1556,12 +1557,12 @@ impl TurnStream {
                 mut retry_fresh := false;
                 while !self.conn.parser.head_complete() {
                     match self.conn.read_raw_nowait() {
-                        r: RawRead => {
+                        Ok(r) => {
                             match r {
-                                Data(d) => {
+                                .Data(d) => {
                                     self.last_io_ms = host::now_ms();
                                     match self.conn.parser.feed(&d) {
-                                        e: net_http::HttpError => {
+                                        Err(e) => {
                                             he := http_failure(e);
                                             self.conn.close();
                                             self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{he.code}: {he.message}"), &mut out);
@@ -1570,14 +1571,14 @@ impl TurnStream {
                                         _ => {}
                                     }
                                 },
-                                Eof => {
+                                .Eof => {
                                     stale := self.reused && (self.conn.parser.head_bytes_len() == 0);
                                     self.conn.close();
                                     if stale {
                                         // Idle keep-alive peer closed cleanly before answering: retry fresh immediately.
                                         self.reused = false;
                                         match self.begin_connect_pooled(pool, false) {
-                                            e: NetError => {
+                                            Err(e) => {
                                                 self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
                                                 return out;
                                             },
@@ -1590,7 +1591,7 @@ impl TurnStream {
                                     self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("truncated: connection closed before the response head"), &mut out);
                                     return out;
                                 },
-                                WouldBlock => {
+                                .WouldBlock => {
                                     if host::now_ms() >= self.last_io_ms + self.limits.read_timeout_ms {
                                         self.conn.close();
                                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("timeout: no response bytes before the read timeout"), &mut out);
@@ -1601,13 +1602,13 @@ impl TurnStream {
                                 }
                             }
                         },
-                        e: NetError => {
+                        Err(e) => {
                             stale := self.reused && (self.conn.parser.head_bytes_len() == 0);
                             self.conn.close();
                             if stale {
                                 self.reused = false;
                                 match self.begin_connect_pooled(pool, false) {
-                                    e2: NetError => {
+                                    Err(e2) => {
                                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e2.code}: {e2.message}"), &mut out);
                                         return out;
                                     },
@@ -1642,23 +1643,23 @@ impl TurnStream {
             if self.phase == .ReadErrorBody {
                 loop {
                     match self.conn.read_chunk_nowait() {
-                        r: ChunkPoll => {
+                        Ok(r) => {
                             match r {
-                                Data(d) => {
+                                .Data(d) => {
                                     self.last_io_ms = host::now_ms();
                                     self.err_body.append(&d);
                                 },
-                                WouldBlock => {
+                                .WouldBlock => {
                                     if host::now_ms() >= self.last_io_ms + self.limits.read_timeout_ms {
                                         self.conn.close();
                                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("timeout: error body read timed out"), &mut out);
                                     }
                                     return out;
                                 },
-                                End => {
+                                .End => {
                                     retry_after := self.conn.header("retry-after");
                                     status := self.status;
-                                    body := self.err_body.replace(u8[]);
+                                    body := mem::replace(&mut self.err_body, []u8());
                                     self.conn.close();
                                     now_s := prov_auth::now_ms() / 1000;
                                     mut secs := retry_after.trim().parse_u64() ?? 0;
@@ -1671,10 +1672,10 @@ impl TurnStream {
                                 }
                             }
                         },
-                        e: NetError => {
+                        Err(e) => {
                             retry_after := self.conn.header("retry-after");
                             status := self.status;
-                            body := self.err_body.replace(u8[]);
+                            body := mem::replace(&mut self.err_body, []u8());
                             self.conn.close();
                             ev := self.error_event(status, &retry_after, &body);
                             secs := retry_after.trim().parse_u64() ?? 0;
@@ -1687,13 +1688,13 @@ impl TurnStream {
             if self.phase == .ReadBody {
                 loop {
                     match self.conn.read_chunk_nowait() {
-                        r: ChunkPoll => {
+                        Ok(r) => {
                             match r {
-                                Data(d) => {
+                                .Data(d) => {
                                     self.last_io_ms = host::now_ms();
                                     self.feed(&d, &mut out);
                                 },
-                                WouldBlock => {
+                                .WouldBlock => {
                                     if host::now_ms() >= self.last_io_ms + self.limits.read_timeout_ms {
                                         self.finish(&mut out);
                                         if out.len() == 0 {
@@ -1705,7 +1706,7 @@ impl TurnStream {
                                     }
                                     return out;
                                 },
-                                End => {
+                                .End => {
                                     if self.family == .Json { self.json_complete = true; }
                                     self.finish(&mut out);
                                     if self.conn.can_reuse() {
@@ -1720,7 +1721,7 @@ impl TurnStream {
                                 }
                             }
                         },
-                        e: NetError => {
+                        Err(e) => {
                             self.truncated = e.code == "truncated";
                             self.finish(&mut out);
                             if out.len() == 0 {
@@ -1738,8 +1739,8 @@ impl TurnStream {
     }
 
     // Drains the turn.
-    pub fn collect(&mut self) -> prov_types::ProviderEvent[] {
-        mut all := prov_types::ProviderEvent[];
+    pub fn collect(&mut self) -> []prov_types::ProviderEvent {
+        mut all := []prov_types::ProviderEvent();
         while !self.done {
             for ev in self.next_events() {
                 all.push(ev);
@@ -1752,7 +1753,7 @@ impl TurnStream {
 // ---- Credential → route (billing is decided by the resolved credential, never here) -------
 
 fn route_error(message: &[u8]) -> prov_auth::AuthError {
-    prov_auth::AuthError::Invalid(message.text())
+    prov_auth::AuthError::Invalid(message.to_text_lossy())
 }
 
 pub fn anthropic_route(cred: &prov_auth::Credential) -> prov_auth::AuthError!prov_anthropic::Route {
@@ -1766,12 +1767,12 @@ pub fn anthropic_route(cred: &prov_auth::Credential) -> prov_auth::AuthError!pro
     prov_anthropic::Route {
         refusal_fallback: false,
         auth,
-        base_url: "".text(),
-        betas: string[],
-        parent_agent_id: "".text(),
+        base_url: "".to_string(),
+        betas: []string(),
+        parent_agent_id: "".to_string(),
         fast: false,
-        device_id: "".text(),
-        account_uuid: cred.account_id.text(),
+        device_id: "".to_string(),
+        account_uuid: cred.account_id.to_text_lossy(),
     }
 }
 
@@ -1781,19 +1782,19 @@ pub fn responses_route(
     if cred.provider != .OpenAI {
         return route_error("not an OpenAI credential");
     }
-    mut account := "".text();
+    mut account := "".to_string();
     if cred.billing == .Subscription {
         if cred.account_id.len() == 0 {
             return route_error("ChatGPT subscription credential has no account id");
         }
-        account = cred.account_id.text();
+        account = cred.account_id.to_text_lossy();
     }
     prov_openai::ResponsesRoute {
         bearer: cred.expose_secret(),
         account_id: account,
-        turn_state: "".text(),
-        service_tier: "".text(),
-        baseline_effort: "".text(),
+        turn_state: "".to_string(),
+        service_tier: "".to_string(),
+        baseline_effort: "".to_string(),
     }
 }
 
@@ -1804,7 +1805,7 @@ fn thinking(
     effort: &[u8],
     budget: u64
 ) -> prov_types::ThinkingConfig {
-    prov_types::ThinkingConfig { mode, effort: effort.text(), budget_tokens: budget }
+    prov_types::ThinkingConfig { mode, effort: effort.to_text_lossy(), budget_tokens: budget }
 }
 
 // The thinking a turn on `provider`/`model` sends for the session's `effort` ("" = the provider's
@@ -1818,21 +1819,21 @@ fn thinking(
 pub fn thinking_for(provider: &str, model: &str, effort: &str) -> prov_types::ThinkingConfig {
     match provider.bytes() {
         "claude" | "anthropic" => {
-            mut wanted := effort.text();
+            mut wanted := effort.to_string();
             if wanted.len() == 0 {
-                wanted = prov_types::claude_default_effort().text();
+                wanted = prov_types::claude_default_effort().to_text_lossy();
             }
-            let Some(caps) = prov_types::claude_caps(model.bytes()) else {
+            Some(caps) := prov_types::claude_caps(model.bytes()) else {
                 return thinking(.Off, "", 0);
             };
             off := prov_types::disables_thinking(&wanted) || !caps.thinking;
             if off && !caps.required {
                 return thinking(.Disabled, "", 0);
             }
-            mut level := "".text();
+            mut level := "".to_string();
             if caps.efforts.len() > 0 {
                 if off {
-                    level = caps.efforts[0].text();
+                    level = caps.efforts[0].to_text_lossy();
                 } else {
                     level = prov_types::snap_effort(&wanted, &caps.efforts, &caps.efforts[0]);
                 }
@@ -1847,9 +1848,9 @@ pub fn thinking_for(provider: &str, model: &str, effort: &str) -> prov_types::Th
             thinking(.Budget, &level, budget)
         },
         "openai" | "codex" => {
-            mut wanted := effort.text();
+            mut wanted := effort.to_string();
             if wanted.len() == 0 {
-                wanted = "medium".text();
+                wanted = "medium".to_string();
             }
             if (wanted == "none") || (wanted == "off") {
                 return thinking(.Off, "", 0);
@@ -1884,46 +1885,46 @@ pub fn ensure_claude_account_uuid(
     base: &[u8]
 ) -> string {
     if cred.account_id.len() > 0 {
-        return cred.account_id.text();
+        return cred.account_id.to_text_lossy();
     }
     if cred.billing != .Subscription {
-        return "".text();
+        return "".to_string();
     }
-    mut headers := prov_types::Header[];
-    headers.push(prov_types::Header { name: "authorization".text(), value: f"Bearer {cred.expose_secret()}" });
-    headers.push(prov_types::Header { name: "anthropic-beta".text(), value: "oauth-2025-04-20".text() });
-    headers.push(prov_types::Header { name: "accept".text(), value: "application/json".text() });
-    headers.push(prov_types::Header { name: "user-agent".text(), value: f"claude-code/{prov_anthropic::CC_VERSION}" });
+    mut headers := []prov_types::Header();
+    headers.push(prov_types::Header { name: "authorization".to_string(), value: f"Bearer {cred.expose_secret()}" });
+    headers.push(prov_types::Header { name: "anthropic-beta".to_string(), value: "oauth-2025-04-20".to_string() });
+    headers.push(prov_types::Header { name: "accept".to_string(), value: "application/json".to_string() });
+    headers.push(prov_types::Header { name: "user-agent".to_string(), value: f"claude-code/{prov_anthropic::CC_VERSION}" });
     req := prov_types::HttpRequest {
-        method: "GET".text(),
+        method: "GET".to_string(),
         url: rebase_url(claude_profile_url().bytes(), base),
         headers,
-        body: "".text(),
+        body: "".to_string(),
     };
     limits := refresh_limits();
     match send(&req, &limits) {
-        c: Connection => {
+        Ok(c) => {
             mut conn := c;
             defer conn.close();
             if (conn.status() < 200) || (conn.status() > 299) {
-                return "".text();
+                return "".to_string();
             }
-            body := conn.read_body() ?? return "".text();
-            let Some(doc) = prov_types::parse_json(&body) else {
-                return "".text();
+            body := conn.read_body() ?? return "".to_string();
+            Some(doc) := prov_types::parse_json(&body) else {
+                return "".to_string();
             };
             dir := auth.claude_dir();
             match prov_auth::apply_claude_profile(&dir, &doc) {
-                e: prov_auth::AuthError => {},
+                Err(e) => {},
                 _ => {}
             }
-            if let Some(acct) = doc.get("account") {
+            if Some(acct) := doc.get("account") {
                 return prov_types::text_of(acct, "uuid");
             }
-            return "".text();
+            return "".to_string();
         },
-        e: NetError => {
-            return "".text();
+        Err(e) => {
+            return "".to_string();
         }
     }
 }
@@ -1932,25 +1933,25 @@ pub fn openai_token_url() -> &static str {
     "https://auth.openai.com/oauth/token"
 }
 
-fn post_token(url: &[u8], body: &[u8], user_agent: &[u8], limits: &Limits) -> NetError!(u64, u8[]) {
-    mut headers := prov_types::Header[];
+fn post_token(url: &[u8], body: &[u8], user_agent: &[u8], limits: &Limits) -> NetError!(u64, []u8) {
+    mut headers := []prov_types::Header();
     headers.push(
-        prov_types::Header { name: "Content-Type".text(), value: "application/json".text() }
+        prov_types::Header { name: "Content-Type".to_string(), value: "application/json".to_string() }
     );
     headers.push(
         prov_types::Header {
-            name: "Accept".text(),
-            value: "application/json, text/plain, */*".text(),
+            name: "Accept".to_string(),
+            value: "application/json, text/plain, */*".to_string(),
         }
     );
     if user_agent.len() > 0 {
-        headers.push(prov_types::Header { name: "User-Agent".text(), value: user_agent.text() });
+        headers.push(prov_types::Header { name: "User-Agent".to_string(), value: user_agent.to_text_lossy() });
     }
     req := prov_types::HttpRequest {
-        method: "POST".text(),
-        url: url.text(),
+        method: "POST".to_string(),
+        url: url.to_text_lossy(),
         headers,
-        body: body.text(),
+        body: body.to_text_lossy(),
     };
     mut conn := send(&req, limits)?;
     conn.parser.max_body = 1048576;
@@ -1962,11 +1963,11 @@ fn post_token(url: &[u8], body: &[u8], user_agent: &[u8], limits: &Limits) -> Ne
 fn refresh_failure(status: u64, provider: &[u8]) -> prov_auth::AuthError {
     if (status == 400) || (status == 401) || (status == 403) {
         return prov_auth::AuthError::SubscriptionExpired(
-            f"{provider.text()} refresh was rejected (HTTP {status}); reconnect the subscription"
+            f"{provider.to_text_lossy()} refresh was rejected (HTTP {status}); reconnect the subscription"
         );
     }
     prov_auth::AuthError::RefreshRequired(
-        f"{provider.text()} refresh failed (HTTP {status}); the login is unchanged"
+        f"{provider.to_text_lossy()} refresh failed (HTTP {status}); the login is unchanged"
     )
 }
 
@@ -1986,7 +1987,7 @@ pub fn refresh_claude(
         return ();
     }
     match post_token(token_url, &current.refresh_body(), "axios/1.15.2", limits) {
-        r: (u64, u8[]) => {
+        Ok(r) => {
             (status, body) := r;
             if (status < 200) || (status > 299) {
                 return refresh_failure(status, "Claude");
@@ -1995,7 +1996,7 @@ pub fn refresh_claude(
             prov_auth::store_claude_grant(&dir, &current, &grant, now)?;
             return ();
         },
-        e: NetError => {
+        Err(e) => {
             return prov_auth::AuthError::RefreshRequired(
                 f"Claude refresh failed ({e.code}); the login is unchanged"
             );
@@ -2046,12 +2047,12 @@ fn refresh_openai(
         return ();
     }
     match post_token(token_url, &current.refresh_body(), "", limits) {
-        r: (u64, u8[]) => {
+        Ok(r) => {
             (status, body) := r;
             if (status < 200) || (status > 299) {
                 if status == 403 {
                     return prov_auth::AuthError::RefreshRequired(
-                        "ChatGPT refresh failed (HTTP 403); the login is unchanged".text()
+                        "ChatGPT refresh failed (HTTP 403); the login is unchanged".to_string()
                     );
                 }
                 return refresh_failure(status, "ChatGPT");
@@ -2060,7 +2061,7 @@ fn refresh_openai(
             prov_auth::store_openai_grant(&file, &current, &grant, &rfc3339(now))?;
             return ();
         },
-        e: NetError => {
+        Err(e) => {
             return prov_auth::AuthError::RefreshRequired(
                 f"ChatGPT refresh failed ({e.code}); the login is unchanged"
             );
@@ -2097,10 +2098,10 @@ pub fn ensure_fresh_credential(
     now: u64
 ) -> prov_auth::AuthError!prov_auth::Credential {
     match auth.resolve(provider, now) {
-        c: prov_auth::Credential => {
+        Ok(c) => {
             return c;
         },
-        e: prov_auth::AuthError => {
+        Err(e) => {
             if e.code() != "refresh_required" {
                 return e;
             }
@@ -2117,7 +2118,7 @@ pub fn ensure_fresh_credential(
 
 // ---- Child processes and the ACP driver ----------------------------------------------------
 
-fn put_word(out: &mut u8[], v: u64) {
+fn put_word(out: &mut []u8, v: u64) {
     for i in 8 {
         out.push(((v >> (i * 8)) & 255).u8());
     }
@@ -2125,17 +2126,17 @@ fn put_word(out: &mut u8[], v: u64) {
 
 pub fn find_program(name: &[u8]) -> string {
     if name.contains("/") {
-        return name.text();
+        return name.to_text_lossy();
     }
-    if let Some(path) = env::var("PATH") {
+    if Some(path) := env::var("PATH") {
         for dir in path.bytes().split(":") {
-            candidate := f"{dir.text()}/{name.text()}";
+            candidate := f"{dir.to_text_lossy()}/{name.to_text_lossy()}";
             if fs::exists(&candidate) {
                 return candidate;
             }
         }
     }
-    name.text()
+    name.to_text_lossy()
 }
 
 // Lines and bytes of a child's stderr kept for diagnostics.
@@ -2148,10 +2149,10 @@ const STDERR_TAIL_BYTES: u64 = 2048;
 pub struct Child {
     pub proc: ffi_sys::BorgProc,
     lines: prov_types::LineFeed,
-    queue: string[],
+    queue: []string,
     open: bool,
     err_lines: prov_types::LineFeed,
-    err_tail: string[],
+    err_tail: []string,
     // Trailing tail lines `drain_stderr` has not returned yet.
     err_unread: u64,
     // Set once `poll_exit` has reaped the child.
@@ -2160,8 +2161,8 @@ pub struct Child {
 }
 
 // The NULL-terminated pointer table of C strings `strings` (which must outlive its use).
-fn pointer_table(strings: &u8[][]) -> u8[] {
-    mut table := u8[];
+fn pointer_table(strings: &[[]u8]) -> []u8 {
+    mut table := []u8();
     for s in strings {
         put_word(&mut table, s.data_addr());
     }
@@ -2169,11 +2170,11 @@ fn pointer_table(strings: &u8[][]) -> u8[] {
     table
 }
 
-fn spawn_with(argv: &string[], cwd: &[u8], envp: &u8[][], stderr_mode: u32) -> NetError!Child {
+fn spawn_with(argv: &[string], cwd: &[u8], envp: &[[]u8], stderr_mode: u32) -> NetError!Child {
     if argv.len() == 0 {
         return net_error("spawn", "empty argv");
     }
-    mut args := u8[][];
+    mut args := [][]u8();
     for a in argv {
         args.push(cstring(a));
     }
@@ -2215,32 +2216,32 @@ fn spawn_with(argv: &string[], cwd: &[u8], envp: &u8[][], stderr_mode: u32) -> N
     Child {
         proc,
         lines: prov_types::LineFeed::new(),
-        queue: string[],
+        queue: []string(),
         open: true,
         err_lines: prov_types::LineFeed::new(),
-        err_tail: string[],
+        err_tail: []string(),
         err_unread: 0,
         exited: false,
         exit_code: -1,
     }
 }
 
-pub fn spawn_child(argv: &string[], cwd: &[u8]) -> NetError!Child {
-    spawn_with(argv, cwd, &u8[][], ffi_sys::BORG_STDIO_NULL)
+pub fn spawn_child(argv: &[string], cwd: &[u8]) -> NetError!Child {
+    spawn_with(argv, cwd, &[][]u8(), ffi_sys::BORG_STDIO_NULL)
 }
 
 // Like `spawn_child`, with this process's environment where each `env_keys[i]` is set to
 // `env_vals[i]` (an empty value removes the variable), and stderr kept as a bounded tail.
 pub fn spawn_child_env(
-    argv: &string[],
+    argv: &[string],
     cwd: &[u8],
-    env_keys: &string[],
-    env_vals: &string[]
+    env_keys: &[string],
+    env_vals: &[string]
 ) -> NetError!Child {
     if env_keys.len() != env_vals.len() {
         return net_error("spawn", "environment keys and values differ in length");
     }
-    mut envp := u8[][];
+    mut envp := [][]u8();
     for entry in host::environment() {
         mut keep := true;
         for k in env_keys {
@@ -2249,7 +2250,7 @@ pub fn spawn_child_env(
             );
         }
         if keep {
-            mut c := entry.copy();
+            mut c := entry.clone();
             c.push(0);
             envp.push(c);
         }
@@ -2269,7 +2270,7 @@ impl Child {
         if fd < 0 {
             return;
         }
-        mut fresh := string[];
+        mut fresh := []string();
         while wait_fd(fd.u64(), POLLIN, 0) {
             data := host::read_fd(fd.u64(), 4096);
             if data.len() == 0 {
@@ -2296,12 +2297,12 @@ impl Child {
     }
 
     // Stderr lines not returned before (at most the tail's last 10), without waiting.
-    pub fn drain_stderr(&mut self) -> string[] {
+    pub fn drain_stderr(&mut self) -> []string {
         self.pump_stderr();
-        mut out := string[];
+        mut out := []string();
         start := self.err_tail.len() - self.err_unread;
         for i in self.err_unread {
-            out.push(self.err_tail[start + i].text());
+            out.push(self.err_tail[start + i].to_text_lossy());
         }
         self.err_unread = 0;
         out
@@ -2346,7 +2347,7 @@ impl Child {
     }
 
     pub fn write_line(&mut self, line: &[u8]) -> NetError!() {
-        mut data := line.text().bytes().copy();
+        mut data := line.to_text_lossy().bytes().to_vec();
         data.push(b'\n');
         if host::write_fd(self.proc.stdin_fd.u64(), &data) != data.len() {
             return net_error("closed", "child stdin is closed");
@@ -2371,7 +2372,7 @@ impl Child {
             }
             self.lines.push(&data, &mut self.queue);
         }
-        mut rest := self.queue.replace(string[]);
+        mut rest := mem::replace(&mut self.queue, []string());
         first := rest.remove(0);
         self.queue = rest;
         Some(first)
@@ -2403,7 +2404,7 @@ impl Child {
             }
             self.lines.push(&data, &mut self.queue);
         }
-        mut rest := self.queue.replace(string[]);
+        mut rest := mem::replace(&mut self.queue, []string());
         first := rest.remove(0);
         self.queue = rest;
         first
@@ -2485,16 +2486,16 @@ pub struct AcpProcess {
 
 fn acp_line(r: prov_acp::AcpError!string) -> NetError!string {
     match r {
-        line: string => {
+        Ok(line) => {
             return line;
         },
-        e: prov_acp::AcpError => {
+        Err(e) => {
             return net_error("acp", &e.message);
         }
     }
 }
 
-pub fn spawn_acp(argv: &string[], cwd: &[u8], vendor: prov_acp::Vendor) -> NetError!AcpProcess {
+pub fn spawn_acp(argv: &[string], cwd: &[u8], vendor: prov_acp::Vendor) -> NetError!AcpProcess {
     // The agent bills its own subscription login, never an inherited API key.
     keys := ["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string(), "META_API_KEY".to_string()];
     vals := ["".to_string(), "".to_string(), "".to_string()];
@@ -2511,14 +2512,14 @@ impl AcpProcess {
         self.child.has_queued()
     }
 
-    fn apply_line(&mut self, line: &[u8], out: &mut prov_acp::AcpEvent[]) -> NetError!() {
-        mut events := prov_acp::AcpEvent[];
+    fn apply_line(&mut self, line: &[u8], out: &mut []prov_acp::AcpEvent) -> NetError!() {
+        mut events := []prov_acp::AcpEvent();
         self.client.handle(line, &mut events);
         for ev in events {
-            mut reply := "".text();
+            mut reply := "".to_string();
             match &ev {
-                Reply(r) => {
-                    reply = r.text();
+                .Reply(r) => {
+                    reply = r.to_text_lossy();
                 },
                 _ => {}
             }
@@ -2533,18 +2534,18 @@ impl AcpProcess {
 
     // Reads one line and applies it. Lines the client must answer now are written back here;
     // everything else is returned.
-    pub fn pump(&mut self, timeout_ms: u64) -> NetError!prov_acp::AcpEvent[] {
+    pub fn pump(&mut self, timeout_ms: u64) -> NetError![]prov_acp::AcpEvent {
         line := self.child.read_line(timeout_ms)?;
-        mut out := prov_acp::AcpEvent[];
+        mut out := []prov_acp::AcpEvent();
         self.apply_line(&line, &mut out)?;
         out
     }
 
     // Drains all currently readable stdout lines without blocking.
-    pub fn pump_nowait(&mut self) -> NetError!prov_acp::AcpEvent[] {
-        mut out := prov_acp::AcpEvent[];
+    pub fn pump_nowait(&mut self) -> NetError![]prov_acp::AcpEvent {
+        mut out := []prov_acp::AcpEvent();
         loop {
-            let Some(line) = self.child.read_line_nowait()? else {
+            Some(line) := self.child.read_line_nowait()? else {
                 break;
             };
             self.apply_line(&line, &mut out)?;
@@ -2560,7 +2561,7 @@ impl AcpProcess {
     pub fn start_new_session(
         &mut self,
         cwd: &[u8],
-        servers: &prov_acp::McpServerSpec[],
+        servers: &[prov_acp::McpServerSpec],
         system: &[u8]
     ) -> NetError!() {
         session := self.client.new_session(cwd, servers, system);
@@ -2571,7 +2572,7 @@ impl AcpProcess {
         &mut self,
         session_id: &[u8],
         cwd: &[u8],
-        servers: &prov_acp::McpServerSpec[],
+        servers: &[prov_acp::McpServerSpec],
         system: &[u8]
     ) -> NetError!() {
         session := self.client.resume_session(session_id, cwd, servers, system);
@@ -2583,19 +2584,19 @@ impl AcpProcess {
         loop {
             now := host::now_ms();
             if now >= deadline {
-                return net_error("timeout", &f"ACP {method.text()} did not answer");
+                return net_error("timeout", &f"ACP {method.to_text_lossy()} did not answer");
             }
             for ev in self.pump(deadline - now)? {
                 match ev {
-                    SetupDone(m) => {
+                    .SetupDone(m) => {
                         if m == method {
                             return ();
                         }
                     },
-                    Provider(p) => {
+                    .Provider(p) => {
                         match p {
-                            ProviderError(f) => {
-                                return net_error("acp", &f"{method.text()} failed: {f.message}");
+                            .ProviderError(f) => {
+                                return net_error("acp", &f"{method.to_text_lossy()} failed: {f.message}");
                             },
                             _ => {}
                         }
@@ -2611,7 +2612,7 @@ impl AcpProcess {
         &mut self,
         version: &[u8],
         cwd: &[u8],
-        servers: &prov_acp::McpServerSpec[],
+        servers: &[prov_acp::McpServerSpec],
         system: &[u8],
         model: &[u8],
         timeout_ms: u64
@@ -2631,12 +2632,12 @@ impl AcpProcess {
     }
 
     pub fn prompt(&mut self, text: &[u8]) -> NetError!() {
-        mut parts := prov_types::ContentPart[];
-        parts.push(prov_types::ContentPart::Text(text.text()));
+        mut parts := []prov_types::ContentPart();
+        parts.push(prov_types::ContentPart::Text(text.to_text_lossy()));
         self.prompt_parts(&parts)
     }
 
-    pub fn prompt_parts(&mut self, parts: &prov_types::ContentPart[]) -> NetError!() {
+    pub fn prompt_parts(&mut self, parts: &[prov_types::ContentPart]) -> NetError!() {
         line := acp_line(self.client.prompt(parts))?;
         self.child.write_line(&line)
     }
@@ -2658,7 +2659,7 @@ impl AcpProcess {
         self.child.write_line(&line)
     }
 
-    pub fn send_steer_parts(&mut self, text: &[u8], images: &prov_types::ContentPart[]) -> NetError!() {
+    pub fn send_steer_parts(&mut self, text: &[u8], images: &[prov_types::ContentPart]) -> NetError!() {
         line := acp_line(self.client.steer_parts(text, images))?;
         self.child.write_line(&line)
     }
@@ -2667,12 +2668,12 @@ impl AcpProcess {
     // prompts, so the cancelled prompt's answer is awaited (≤ `drain_ms`) first; the client then
     // carries the CANCELED step's already-shown text with the steer, preserving continuity for
     // agents that drop cancelled steps from their history. Events seen meanwhile are returned.
-    pub fn steer(&mut self, text: &[u8], drain_ms: u64) -> NetError!prov_acp::AcpEvent[] {
-        self.steer_parts(text, &prov_types::ContentPart[], drain_ms)
+    pub fn steer(&mut self, text: &[u8], drain_ms: u64) -> NetError![]prov_acp::AcpEvent {
+        self.steer_parts(text, &[]prov_types::ContentPart(), drain_ms)
     }
 
-    pub fn steer_parts(&mut self, text: &[u8], images: &prov_types::ContentPart[], drain_ms: u64) -> NetError!prov_acp::AcpEvent[] {
-        mut seen := prov_acp::AcpEvent[];
+    pub fn steer_parts(&mut self, text: &[u8], images: &[prov_types::ContentPart], drain_ms: u64) -> NetError![]prov_acp::AcpEvent {
+        mut seen := []prov_acp::AcpEvent();
         if self.client.prompting() {
             cancel := self.client.cancel();
             self.child.write_line(&cancel)?;
@@ -2684,7 +2685,7 @@ impl AcpProcess {
                 }
                 for ev in self.pump(deadline - now)? {
                     match &ev {
-                        Permission(req) => {
+                        .Permission(req) => {
                             self.answer_permission(req, false)?;
                         },
                         _ => {}
@@ -2713,28 +2714,28 @@ impl AcpProcess {
         loop {
             now := host::now_ms();
             if now >= deadline {
-                return net_error("timeout", &f"{method.text()} did not answer");
+                return net_error("timeout", &f"{method.to_text_lossy()} did not answer");
             }
             line := self.child.read_line(deadline - now)?;
             match prov_acp::decode(&line) {
-                m: prov_acp::Incoming => {
+                Ok(m) => {
                     match m {
-                        Response(r) => {
+                        .Response(r) => {
                             if r.id.as_i64() == Some(id.i64()) {
                                 return r.result;
                             }
                         },
-                        Failure(f) => {
+                        .Failure(f) => {
                             if f.id.as_i64() == Some(id.i64()) {
-                                return net_error("acp", &f"{method.text()} failed: {f.message}");
+                                return net_error("acp", &f"{method.to_text_lossy()} failed: {f.message}");
                             }
                         },
                         _ => {}
                     }
                 },
-                e: string => {}
+                Err(e) => {}
             }
-            mut ignored := prov_acp::AcpEvent[];
+            mut ignored := []prov_acp::AcpEvent();
             self.client.handle(&line, &mut ignored);
         }
     }
@@ -2767,33 +2768,33 @@ fn fetch_search(
     limits: &Limits
 ) -> tool_search::SearchError!tool_search::SearchResponse {
     sr := tool_search::build_request(backend, req, creds, version);
-    mut headers := prov_types::Header[];
+    mut headers := []prov_types::Header();
     for h in &sr.headers {
-        headers.push(prov_types::Header { name: h.name.text(), value: h.value.text() });
+        headers.push(prov_types::Header { name: h.name.to_text_lossy(), value: h.value.to_text_lossy() });
     }
     http := prov_types::HttpRequest {
-        method: sr.method.text(),
+        method: sr.method.to_text_lossy(),
         url: rebase_url(&sr.url, base),
         headers,
-        body: sr.body ?? "".text(),
+        body: sr.body ?? "".to_string(),
     };
     mut bounded := limits.*;
     bounded.max_body = tool_search::MAX_RESPONSE_BYTES;
     match send(&http, &bounded) {
-        c: Connection => {
+        Ok(c) => {
             mut conn := c;
             body := conn.read_body();
             conn.close();
             match body {
-                b: u8[] => {
+                Ok(b) => {
                     return tool_search::parse_response(backend, req, creds, conn.status(), &b);
                 },
-                e: NetError => {
+                Err(e) => {
                     return search_failure(backend, &e);
                 }
             }
         },
-        e: NetError => {
+        Err(e) => {
             return search_failure(backend, &e);
         }
     }
@@ -2810,11 +2811,11 @@ pub fn execute_search_chain(
     limits: &Limits
 ) -> tool_search::SearchError!tool_search::SearchResponse {
     if chain.federated() {
-        mut routes := tool_search::Backend[];
+        mut routes := []tool_search::Backend();
         for b in chain.routes() {
             routes.push(b.*);
         }
-        mut outcomes: (tool_search::SearchError!tool_search::SearchResponse)[] = [];
+        mut outcomes: [](tool_search::SearchError!tool_search::SearchResponse) = [];
         for b in routes {
             outcomes.push(fetch_search(b, req, creds, version, base, limits));
         }
@@ -2823,13 +2824,13 @@ pub fn execute_search_chain(
     mut step := chain.start();
     loop {
         match step {
-            Try(b) => {
+            .Try(b) => {
                 step = chain.on_result(fetch_search(b, req, creds, version, base, limits));
             },
-            Done(r) => {
+            .Done(r) => {
                 return r;
             },
-            Failed(e) => {
+            .Failed(e) => {
                 return e;
             }
         }

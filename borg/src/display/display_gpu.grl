@@ -27,11 +27,11 @@ impl ResetGate {
     // on any reset or probe failure so subsequent calls never touch the lost GL context.
     pub fn check(&mut self, probe: FnOnce() -> GpuErr!u32) -> GpuErr!() {
         if self.lost {
-            return GpuErr { msg: LOST.bytes().text() };
+            return GpuErr { msg: LOST.bytes().to_text_lossy() };
         }
         status := match probe() {
-            s: u32 => s,
-            e: GpuErr => {
+            Ok(s) => s,
+            Err(e) => {
                 self.lost = true;
                 return GpuErr { msg: f"{LOST}: {e.msg}" };
             }
@@ -40,7 +40,7 @@ impl ResetGate {
             self.lost = true;
             msg := f"borg-display: {LOST} (reset status 0x{status:x})";
             ffi_display::eprint_line(msg.bytes());
-            return GpuErr { msg: LOST.bytes().text() };
+            return GpuErr { msg: LOST.bytes().to_text_lossy() };
         }
         return ();
     }
@@ -53,8 +53,8 @@ impl ResetGate {
         probe: FnOnce() -> GpuErr!u32
     ) -> GpuErr!T {
         match self.check(probe) {
-            _: () => { return captured; },
-            e: GpuErr => {
+            Ok(_) => { return captured; },
+            Err(e) => {
                 captured.ignore();
                 return e;
             }
@@ -94,10 +94,10 @@ fn path_basename(path: &[u8]) -> string {
     while i > 0 {
         i -= 1;
         if path[i] == b'/' {
-            return path[(i + 1)..path.len()].text();
+            return path[(i + 1)..path.len()].to_text_lossy();
         }
     }
-    return path.text();
+    return path.to_text_lossy();
 }
 
 fn is_boot_vga(render_node: &string) -> bool {
@@ -120,7 +120,7 @@ pub fn select_device(requested: &(string?)) -> GpuErr!SelectedDevice {
     if count == 0 {
         return GpuErr { msg: "no EGL device is available for headless rendering".to_string() };
     }
-    mut devs := ffi_display::BdEglDeviceInfo[];
+    mut devs := []ffi_display::BdEglDeviceInfo();
     mut di: i32 = 0;
     while di < count {
         mut d := ffi_display::BdEglDeviceInfo {};
@@ -130,7 +130,7 @@ pub fn select_device(requested: &(string?)) -> GpuErr!SelectedDevice {
         di += 1;
     }
 
-    if let Some(req) = requested {
+    if Some(req) := requested {
         req_c := ffi_display::cstring(req.bytes());
         mut wanted := ffi_display::U64Out {};
         rc := unsafe { ffi_display::bd_drm_render_node_dev_id(req_c.cstr(), &mut wanted) };

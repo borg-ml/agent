@@ -48,7 +48,7 @@ pub enum PermissionDecision {
 pub struct ToolCall {
     pub tool: string,
     pub effect: ToolEffectClass,
-    pub paths: string[],
+    pub paths: []string,
     pub consequential: bool
 }
 
@@ -56,25 +56,25 @@ pub struct ToolCall {
 // links must canonicalize first.
 pub struct PermissionPolicy {
     pub mode: PermissionMode,
-    roots: string[],
-    grants: string[]
+    roots: []string,
+    grants: []string
 }
 
 impl PermissionPolicy {
     pub fn new(mode: PermissionMode, workspace_root: &[u8]) -> PermissionPolicy {
-        mut policy := PermissionPolicy { mode, roots: string[], grants: string[] };
+        mut policy := PermissionPolicy { mode, roots: []string(), grants: []string() };
         policy.add_root(workspace_root);
         policy
     }
     pub fn add_root(&mut self, root: &[u8]) {
-        if let Some(norm) = normalize_path(root) {
+        if Some(norm) := normalize_path(root) {
             self.roots.push(norm);
         }
     }
     // Session-scoped "always allow" for one tool. Never covers token-gated calls.
     pub fn grant(&mut self, tool: &[u8]) {
         if !self.is_granted(tool) {
-            self.grants.push(tool.text());
+            self.grants.push(tool.to_text_lossy());
         }
     }
     pub fn is_granted(&self, tool: &[u8]) -> bool {
@@ -90,11 +90,11 @@ impl PermissionPolicy {
         if self.roots.len() == 0 {
             return false;
         }
-        mut full := path.text();
+        mut full := path.to_text_lossy();
         if (path.len() == 0) || (path[0] != '/') {
             full = self.roots[0] + "/" + path;
         }
-        let Some(norm) = normalize_path(&full) else {
+        Some(norm) := normalize_path(&full) else {
             return false;
         };
         for root in &self.roots {
@@ -139,7 +139,7 @@ impl PermissionPolicy {
 
 fn approval(call: &ToolCall, reason: &str, token: bool) -> ApprovalRequest {
     ApprovalRequest {
-        tool: call.tool.text(),
+        tool: call.tool.to_string(),
         effect: call.effect,
         reason: reason.to_string(),
         needs_human_token: token,
@@ -151,7 +151,7 @@ pub fn normalize_path(path: &[u8]) -> string? {
     if (path.len() == 0) || (path[0] != '/') {
         return None;
     }
-    mut parts := string[];
+    mut parts := []string();
     for seg in path.split_byte('/') {
         if (seg.len() == 0) || (seg == ".") {
             continue;
@@ -163,7 +163,7 @@ pub fn normalize_path(path: &[u8]) -> string? {
             parts.pop();
             continue;
         }
-        parts.push(seg.text());
+        parts.push(seg.to_text_lossy());
     }
     "/".to_string() + parts.join("/")
 }
@@ -427,7 +427,7 @@ pub struct HumanConfirmationToken {
 // Holds the runtime secret (never shown to a model) and every action hash already confirmed, so one
 // human approval mints at most one token.
 pub struct ConfirmationVerifier {
-    secret: u8[],
+    secret: []u8,
     confirmed: [string: i64]
 }
 
@@ -436,7 +436,7 @@ impl ConfirmationVerifier {
         if secret.len() < MIN_SECRET_LEN {
             return ConfirmError::ShortSecret;
         }
-        ConfirmationVerifier { secret: secret.copy(), confirmed: [:] }
+        ConfirmationVerifier { secret: secret.to_vec(), confirmed: [:] }
     }
     // The MAC the human-facing UI attaches after the human approves the rendered action
     // (`borg_cua_confirm_token`).
@@ -455,7 +455,7 @@ fn hash_field(h: &mut sha256::Sha256, data: &[u8]) {
     h.update(data);
 }
 
-fn to32(v: &u8[]) -> [32]u8 {
+fn to32(v: &[u8]) -> [32]u8 {
     mut out: [32]u8 = [0u8; 32];
     for i in 32 {
         out[i] = v[i];
@@ -641,13 +641,13 @@ fn namespace_ok(name: &[u8], source: &ToolSource) -> bool {
 }
 
 pub struct ToolRegistry {
-    tools: ToolDef[],
+    tools: []ToolDef,
     index: [string: u64]
 }
 
 impl ToolRegistry {
     pub fn new() -> ToolRegistry {
-        ToolRegistry { tools: ToolDef[], index: [:] }
+        ToolRegistry { tools: []ToolDef(), index: [:] }
     }
     pub fn register(&mut self, def: ToolDef) -> RegistryError!() {
         if !valid_tool_name(&def.name) {
@@ -659,12 +659,12 @@ impl ToolRegistry {
         if self.index.contains(&def.name) {
             return RegistryError::Collision(def.name);
         }
-        self.index.insert(def.name.text(), self.tools.len());
+        self.index.insert(def.name.to_string(), self.tools.len());
         self.tools.push(def);
         ()
     }
     pub fn get(&self, name: &[u8]) -> (&ToolDef)? {
-        if let Some(i) = self.index.get(&name.text()) {
+        if Some(i) := self.index.get(&name.to_text_lossy()) {
             return Some(&self.tools[i.*]);
         }
         None

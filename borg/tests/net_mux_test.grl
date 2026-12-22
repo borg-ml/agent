@@ -2,8 +2,8 @@ module net_mux_test;
 use borg_proto;
 use net_mux;
 
-fn bytes_of(n: u64, fill: u8) -> u8[] {
-    return u8[fill; n];
+fn bytes_of(n: u64, fill: u8) -> []u8 {
+    return []u8[fill; n];
 }
 
 fn kind(k: borg_proto::Kind) -> u64 {
@@ -12,11 +12,10 @@ fn kind(k: borg_proto::Kind) -> u64 {
 
 fn is_err(r: net_mux::MuxError!(), want: net_mux::MuxError) -> bool {
     match r {
-        e: net_mux::MuxError => {
+        Err(e) => {
             return e == want;
         },
-        ok: () => {
-            _ := ok;
+        Ok(()) => {
             return false;
         }
     }
@@ -24,7 +23,7 @@ fn is_err(r: net_mux::MuxError!(), want: net_mux::MuxError) -> bool {
 
 fn rejected(b: &[u8]) -> bool {
     match net_mux::unpack_header(b) {
-        e: net_mux::MuxError => {
+        Err(e) => {
             return e == net_mux::MuxError::BadHeader;
         },
         _ => {
@@ -59,9 +58,9 @@ fn control_preempts_bulk_flood() {
 
 fn lane_rules_and_bulk_cap() {
     mut s := net_mux::Scheduler::new(1 << 30, 1 << 30);
-    assert(is_err(s.enqueue(net_mux::L3_BULK, kind(.SteerTurn), 1, 0, u8[]), .LaneViolation));
-    assert(is_err(s.enqueue(net_mux::L0_CONTROL, 200, 1, 0, u8[]), .UnknownKind));
-    assert(is_err(s.enqueue(net_mux::L0_CONTROL, kind(.Ping), 1, net_mux::FLAG_KEY_UPDATE, u8[]), .BadFlags));
+    assert(is_err(s.enqueue(net_mux::L3_BULK, kind(.SteerTurn), 1, 0, []u8()), .LaneViolation));
+    assert(is_err(s.enqueue(net_mux::L0_CONTROL, 200, 1, 0, []u8()), .UnknownKind));
+    assert(is_err(s.enqueue(net_mux::L0_CONTROL, kind(.Ping), 1, net_mux::FLAG_KEY_UPDATE, []u8()), .BadFlags));
     assert(is_err(s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 1, 0, bytes_of(4097, 0)), .TooLarge));
     assert(is_err(s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(65536, 0)), .TooLarge));
     s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 1, 0, bytes_of(4096, 0)).expect("enqueue succeeds");
@@ -71,16 +70,16 @@ fn lane_rules_and_bulk_cap() {
     n := s.enqueue_bulk(kind(.BlobChunkEvt), 4, blob[..]).expect("enqueue_bulk succeeds");
     assert(n == 3);
     assert(s.queued_frames(net_mux::L3_BULK) == 4);
-    mut sizes := u64[];
-    mut fins := u64[];
-    while let Some(f) = s.dequeue_next() {
+    mut sizes := []u64();
+    mut fins := []u64();
+    while Some(f) := s.dequeue_next() {
         if f.kind.u64() == kind(.BlobChunkEvt) {
             sizes.push(f.payload.len());
             fins.push(f.flags.u64());
         }
     }
-    assert(sizes == u64[4096, 4096, 1808]);
-    assert(fins == u64[0, 0, net_mux::FLAG_FIN]);
+    assert(sizes == []u64[4096, 4096, 1808]);
+    assert(fins == []u64[0, 0, net_mux::FLAG_FIN]);
 
     pieces := net_mux::bulk_chunks(blob[..], 96);
     assert(pieces.len() == 3);
@@ -175,8 +174,8 @@ fn l1_l2_fairness_is_bounded() {
         s.enqueue(net_mux::L2_BACKGROUND, kind(.SubagentTreeDelta), 1, 0, bytes_of(10, 2)).expect("enqueue succeeds");
     }
     s.enqueue(net_mux::L3_BULK, kind(.BlobChunkEvt), 1, 0, bytes_of(10, 3)).expect("enqueue succeeds");
-    mut lanes := u64[];
-    while let Some(f) = s.dequeue_next() {
+    mut lanes := []u64();
+    while Some(f) := s.dequeue_next() {
         lanes.push(f.lane.u64());
     }
     assert(lanes.len() == 23);
@@ -206,11 +205,11 @@ fn congested_summaries_coalesce() {
     s.enqueue_superseding(l2, kind(.SubagentTreeDelta), 7, 0, bytes_of(50, 5)).expect("enqueue_superseding succeeds");
     s.enqueue_superseding(l2, kind(.SubagentTreeDelta), 7, 0, bytes_of(60, 6)).expect("enqueue_superseding succeeds");
     assert(s.queued_frames(l2) == 4);
-    mut fills := u64[];
-    while let Some(f) = s.dequeue_next() {
+    mut fills := []u64();
+    while Some(f) := s.dequeue_next() {
         fills.push(f.payload[0].u64());
     }
-    assert(fills == u64[1, 4, 3, 6]);
+    assert(fills == []u64[1, 4, 3, 6]);
     // Control frames are never coalesced away.
     s.enqueue_superseding(net_mux::L0_CONTROL, kind(.CancelTurn), 1, 0, bytes_of(10, 1)).expect("enqueue_superseding succeeds");
     s.enqueue_superseding(net_mux::L0_CONTROL, kind(.CancelTurn), 1, 0, bytes_of(10, 2)).expect("enqueue_superseding succeeds");

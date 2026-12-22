@@ -20,43 +20,43 @@ fn check(st: &mut Stats, name: &[u8], ok: bool) {
         st.passed += 1;
     } else {
         st.failed += 1;
-        println(f"FAIL {name.text()}");
+        println(f"FAIL {name.to_text_lossy()}");
     }
 }
 
-fn check_text(st: &mut Stats, name: &[u8], got: u8[]?, want: &[u8]) {
+fn check_text(st: &mut Stats, name: &[u8], got: ([]u8)?, want: &[u8]) {
     match got {
         Some(g) => {
             if g == want {
                 st.passed += 1;
             } else {
                 st.failed += 1;
-                println(f"FAIL {name.text()}: got [{g.text()}] want [{want.text()}]");
+                println(f"FAIL {name.to_text_lossy()}: got [{g.to_text_lossy()}] want [{want.to_text_lossy()}]");
             }
         },
         None => {
             st.failed += 1;
-            println(f"FAIL {name.text()}: got None want [{want.text()}]");
+            println(f"FAIL {name.to_text_lossy()}: got None want [{want.to_text_lossy()}]");
         }
     }
 }
 
 fn sp(text: &[u8], fg: tui_term::Color) -> tui_markdown::StyledSpan {
-    return tui_markdown::StyledSpan { text: text.copy(), style: tui_term::fg(fg), link: 0 };
+    return tui_markdown::StyledSpan { text: text.to_vec(), style: tui_term::fg(fg), link: 0 };
 }
 
 fn spb(text: &[u8], fg: tui_term::Color, bg: tui_term::Color) -> tui_markdown::StyledSpan {
-    return tui_markdown::StyledSpan { text: text.copy(), style: tui_term::Style { fg: fg, bg: bg, attrs: 0 }, link: 0 };
+    return tui_markdown::StyledSpan { text: text.to_vec(), style: tui_term::Style { fg: fg, bg: bg, attrs: 0 }, link: 0 };
 }
 
 fn line1(a: tui_markdown::StyledSpan) -> tui_markdown::StyledLine {
-    mut s := tui_markdown::StyledSpan[];
+    mut s := []tui_markdown::StyledSpan();
     s.push(a);
     return tui_markdown::StyledLine { spans: s, fill: tui_term::RESET };
 }
 
 fn line2(a: tui_markdown::StyledSpan, b: tui_markdown::StyledSpan) -> tui_markdown::StyledLine {
-    mut s := tui_markdown::StyledSpan[];
+    mut s := []tui_markdown::StyledSpan();
     s.push(a);
     s.push(b);
     return tui_markdown::StyledLine { spans: s, fill: tui_term::RESET };
@@ -70,11 +70,11 @@ fn pt(row: u64, column: u64) -> tui_select::TranscriptPoint {
     return tui_select::TranscriptPoint { row, column };
 }
 
-fn all_text(lines: &tui_markdown::StyledLine[]) -> u8[]? {
+fn all_text(lines: &[tui_markdown::StyledLine]) -> ([]u8)? {
     return tui_select::selected_transcript_text(lines, pt(0, 0), pt(lines.len() - 1, tui_select::MAX_COLUMN));
 }
 
-fn one_range(r: &tui_select::ColRange[], start: u64, end: u64) -> bool {
+fn one_range(r: &[tui_select::ColRange], start: u64, end: u64) -> bool {
     return (r.len() == 1) && (r[0].start == start) && (r[0].end == end);
 }
 
@@ -88,7 +88,7 @@ fn code_rows(st: &mut Stats) {
     check(st, "gutter end of blank continuation", tui_select::selection_code_gutter_end("      │ --flag") == Some(8));
     check(st, "no gutter in prose", tui_select::selection_code_gutter_end("42 apples").is_none());
 
-    mut lines := tui_markdown::StyledLine[];
+    mut lines := []tui_markdown::StyledLine();
     lines.push(line2(sp("   1 │ ", muted), sp("cargo run ", code)));
     lines.push(line2(sp("     │ ", muted), sp("--flag val", code)));
     lines.push(line2(sp("   2 │ ", muted), sp("", code)));
@@ -98,7 +98,7 @@ fn code_rows(st: &mut Stats) {
 
     // Real renderer output: a long command wraps with `┊` continuation rows.
     src := "echo start\n\nrun --alpha one --beta two --flag val --gamma three";
-    mut out := tui_markdown::StyledLine[];
+    mut out := []tui_markdown::StyledLine();
     tui_markdown::render_code(src, tui_markdown::Lang::Plain, 24, &mut out);
     mut conts: u64 = 0;
     for l in &out {
@@ -113,7 +113,7 @@ fn code_rows(st: &mut Stats) {
 }
 
 fn chrome(st: &mut Stats) {
-    mut box := tui_markdown::StyledLine[];
+    mut box := []tui_markdown::StyledLine();
     box.push(plain("┌──────┐"));
     box.push(plain("│ text │"));
     box.push(plain("└──────┘"));
@@ -125,7 +125,7 @@ fn chrome(st: &mut Stats) {
 
     rail := line2(sp("│ ", tui_term::DARK_GRAY), sp("tool output", tui_term::GRAY));
     check(st, "left rail excluded", one_range(&tui_select::selection_line_ranges(&rail), 2, 13));
-    mut ns := tui_markdown::StyledSpan[];
+    mut ns := []tui_markdown::StyledSpan();
     ns.push(sp("  ", tui_term::RESET));
     ns.push(sp("│ │ ", tui_term::GRAY));
     ns.push(sp("nested text", tui_term::WHITE));
@@ -137,7 +137,7 @@ fn chrome(st: &mut Stats) {
     check(st, "timestamp, glyph and timer excluded", one_range(&tui_select::selection_line_ranges(&ts), 8, 19));
     spin := plain("09:05 ⠋ Running cargo test  3m 5s");
     check(st, "spinner glyph and multi-token timer excluded", one_range(&tui_select::selection_line_ranges(&spin), 8, 26));
-    mut tl := tui_markdown::StyledLine[];
+    mut tl := []tui_markdown::StyledLine();
     tl.push(ts);
     tl.push(spin);
     check_text(st, "timeline copy", all_text(&tl), "Read foo.rs\nRunning cargo test");
@@ -160,7 +160,7 @@ fn chrome(st: &mut Stats) {
 
 fn diffs(st: &mut Stats) {
     src := "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,2 @@\n keep this\n-old value\n+new value\n";
-    mut out := tui_markdown::StyledLine[];
+    mut out := []tui_markdown::StyledLine();
     tui_markdown::render_diff(src, 60, &mut out);
     check_text(st, "unified diff strips numbers and markers", all_text(&out), "notes.txt\nkeep this\nold value\nnew value");
     mut seen: u64 = 0;
@@ -175,8 +175,8 @@ fn diffs(st: &mut Stats) {
 
     dg := tui_term::DARK_GRAY;
     gr := tui_term::GRAY;
-    mut split := tui_markdown::StyledLine[];
-    mut a := tui_markdown::StyledSpan[];
+    mut split := []tui_markdown::StyledLine();
+    mut a := []tui_markdown::StyledSpan();
     a.push(sp("   3 │   ", dg));
     a.push(sp("ctx line", gr));
     a.push(sp("  ", tui_term::RESET));
@@ -184,7 +184,7 @@ fn diffs(st: &mut Stats) {
     a.push(sp("   3 │   ", dg));
     a.push(sp("ctx line", gr));
     split.push(tui_markdown::StyledLine { spans: a, fill: tui_term::RESET });
-    mut b := tui_markdown::StyledSpan[];
+    mut b := []tui_markdown::StyledSpan();
     b.push(spb("   4 │ − ", tui_term::LIGHT_RED, tui_term::DIFF_REMOVED_BG));
     b.push(sp("old v", gr));
     b.push(sp("     ", tui_term::RESET));
@@ -201,18 +201,18 @@ fn diffs(st: &mut Stats) {
     check(st, "split highlight skips gutters and divider", (h.len() == 2) && (h[0].start == 9) && (h[1].start == 31) && (h[1].end == 36));
 }
 
-fn find_word(lines: &tui_markdown::StyledLine[], word: &[u8]) -> tui_select::TranscriptPoint {
+fn find_word(lines: &[tui_markdown::StyledLine], word: &[u8]) -> tui_select::TranscriptPoint {
     for i in lines.len() {
         p := lines[i].plain();
-        if let Some(at) = p.find(word) {
+        if Some(at) := p.find(word) {
             return pt(i, tui_term::text_width(p[0..at]));
         }
     }
     return pt(0, 0);
 }
 
-fn spaced(s: &[u8]) -> u8[] {
-    mut out := u8[];
+fn spaced(s: &[u8]) -> []u8 {
+    mut out := []u8();
     for x in s {
         if x == 10 {
             out.push(32);
@@ -224,7 +224,7 @@ fn spaced(s: &[u8]) -> u8[] {
 }
 
 fn logical(st: &mut Stats) {
-    mut src := u8[];
+    mut src := []u8();
     for i in 80 {
         if i > 0 {
             src.push(32);
@@ -235,9 +235,9 @@ fn logical(st: &mut Stats) {
     narrow := tui_markdown::render_markdown(&src, 88, tui_term::PLAIN, false).lines;
     wide := tui_markdown::render_markdown(&src, 130, tui_term::PLAIN, false).lines;
     check(st, "layouts differ", narrow.len() > wide.len());
-    mut rn := tui_select::SelectionRowRange[];
+    mut rn := []tui_select::SelectionRowRange();
     rn.push(tui_select::SelectionRowRange::transcript_entry(7, 0, narrow.len()));
-    mut rw := tui_select::SelectionRowRange[];
+    mut rw := []tui_select::SelectionRowRange();
     rw.push(tui_select::SelectionRowRange::transcript_entry(7, 0, wide.len()));
     s := find_word(&narrow, "word112");
     e0 := find_word(&narrow, "word147");
@@ -248,8 +248,8 @@ fn logical(st: &mut Stats) {
     mut sel := tui_select::TextSelection::begin(anchor, 1);
     sel.extend_to(focus);
     check(st, "drag finish keeps non-empty selection", sel.finish() && !sel.active_drag);
-    narrow_text := tui_select::selected_transcript_text(&narrow, s, e) ?? u8[];
-    mut want := u8[];
+    narrow_text := tui_select::selected_transcript_text(&narrow, s, e) ?? []u8();
+    mut want := []u8();
     for i in 12..48 {
         if i > 12 {
             want.push(32);
@@ -260,16 +260,16 @@ fn logical(st: &mut Stats) {
     check(st, "narrow selection text", spaced(&narrow_text) == want);
     match sel.resolve(&rw, &wide) {
         Some(res) => {
-            got := tui_select::selected_transcript_text(&wide, res.start, res.end) ?? u8[];
+            got := tui_select::selected_transcript_text(&wide, res.start, res.end) ?? []u8();
             check(st, "selection survives rewrap 88 -> 130", spaced(&got) == want);
             if spaced(&got) != want {
-                println(f"  got {got.text()}");
+                println(f"  got {got.to_text_lossy()}");
             }
         },
         None => { check(st, "selection resolves after rewrap", false); }
     }
     // A row-anchored (nested) endpoint clamps into its entry.
-    mut nested := tui_select::SelectionRowRange[];
+    mut nested := []tui_select::SelectionRowRange();
     nested.push(tui_select::SelectionRowRange::nested_entry(2, 10, 14, 5));
     p := tui_select::SelectionPoint { entry: 2, offset: 0, body_row: 7, column: 3, uses_logical_offsets: false };
     check(st, "nested endpoint maps by body row", tui_select::resolve_selection_point(p, &nested, &narrow) == Some(pt(12, 3)));
@@ -278,10 +278,10 @@ fn logical(st: &mut Stats) {
     vp := tui_select::selection_point_from_viewport(&nested, &narrow, 2, 1, 50, 4, 10, 200, 0);
     check(st, "viewport pointer clamps into viewport", (vp.entry == 2) && (vp.body_row == 5) && (vp.column == 49));
     // Dragging below the viewport or past the last entry must select to the full end of the last line.
-    mut tail_lines := tui_markdown::StyledLine[];
+    mut tail_lines := []tui_markdown::StyledLine();
     tail_lines.push(plain("  alpha beta gamma"));
     tail_lines.push(plain("  delta epsilon zeta TAIL"));
-    mut tail_ranges := tui_select::SelectionRowRange[];
+    mut tail_ranges := []tui_select::SelectionRowRange();
     tail_ranges.push(tui_select::SelectionRowRange::transcript_entry(0, 0, 2));
     a_start := tui_select::selection_point_from_viewport(&tail_ranges, &tail_lines, 0, 1, 40, 2, 0, 2, 1);
     b_below := tui_select::selection_point_from_viewport(&tail_ranges, &tail_lines, 0, 1, 40, 2, 0, 5, 9);
@@ -289,8 +289,8 @@ fn logical(st: &mut Stats) {
     sel_below.extend_to(b_below);
     res_below := sel_below.resolve(&tail_ranges, &tail_lines);
     got_below := match res_below {
-        Some(r) => tui_select::selected_transcript_text(&tail_lines, r.start, r.end) ?? u8[],
-        None => u8[]
+        Some(r) => tui_select::selected_transcript_text(&tail_lines, r.start, r.end) ?? []u8(),
+        None => []u8()
     };
     check(st, "drag below viewport keeps full end of last line", got_below.ends_with("zeta TAIL"));
     b_past := tui_select::selection_point_for_row(&tail_ranges, &tail_lines, 5, 4);
@@ -298,8 +298,8 @@ fn logical(st: &mut Stats) {
     sel_past.extend_to(b_past);
     res_past := sel_past.resolve(&tail_ranges, &tail_lines);
     got_past := match res_past {
-        Some(r) => tui_select::selected_transcript_text(&tail_lines, r.start, r.end) ?? u8[],
-        None => u8[]
+        Some(r) => tui_select::selected_transcript_text(&tail_lines, r.start, r.end) ?? []u8(),
+        None => []u8()
     };
     check(st, "drag past last entry keeps full end of last line", got_past.ends_with("zeta TAIL"));
 }
@@ -325,7 +325,7 @@ fn autoscroll(st: &mut Stats) {
 }
 
 fn grids(st: &mut Stats) {
-    mut lines := tui_markdown::StyledLine[];
+    mut lines := []tui_markdown::StyledLine();
     lines.push(line2(sp("  42 │ ", tui_term::DARK_GRAY), sp("let x = 1;", tui_term::SYNTAX_PLAIN)));
     lines.push(plain("14:22 ✓ Read foo.rs  1.4s"));
     mut g := tui_term::CellGrid::new(40, 3);
@@ -360,14 +360,14 @@ fn composer(st: &mut Stats) {
 
     mut g := tui_term::CellGrid::new(30, 2);
     g.put_text(2, 0, 30, text, tui_term::PLAIN);
-    mut ranges := tui_select::ColRange[];
+    mut ranges := []tui_select::ColRange();
     ranges.push(tui_select::ColRange { start: 0, end: text.len() });
     tui_select::apply_composer_selection_to_grid(&mut g, 0, 0, text, &ranges, 2, 9, 2);
     sel := tui_term::SELECTION_BG;
     check(st, "composer highlight covers the selection", (g.get(4, 0).bg == sel) && (g.get(9, 0).bg == sel));
     check(st, "composer highlight stops at bounds", (g.get(3, 0).bg != sel) && (g.get(10, 0).bg != sel) && (g.get(0, 0).bg != sel));
     mut g2 := tui_term::CellGrid::new(30, 2);
-    mut two := tui_select::ColRange[];
+    mut two := []tui_select::ColRange();
     two.push(tui_select::ColRange { start: 0, end: 6 });
     two.push(tui_select::ColRange { start: 6, end: 9 });
     tui_select::apply_composer_selection_to_grid(&mut g2, 0, 0, "abcdefghi", &two, 0, 4, 8);
@@ -381,10 +381,10 @@ fn collapsed_lines(k: &tui_select::PasteKind) -> u64 {
     }
 }
 
-fn image_path(k: &tui_select::PasteKind) -> u8[] {
+fn image_path(k: &tui_select::PasteKind) -> []u8 {
     match k {
-        tui_select::PasteKind::ImagePath(p) => { return p.copy(); },
-        _ => { return u8[]; }
+        tui_select::PasteKind::ImagePath(p) => { return p.clone(); },
+        _ => { return []u8(); }
     }
 }
 
@@ -395,8 +395,8 @@ fn is_inline(k: &tui_select::PasteKind) -> bool {
     }
 }
 
-fn scratch() -> u8[] {
-    mut dir := process::var("BORG_OUT_DIR") ?? "/tmp/borg-tui-select-out".bytes().copy();
+fn scratch() -> []u8 {
+    mut dir := process::var("BORG_OUT_DIR") ?? "/tmp/borg-tui-select-out".bytes().to_vec();
     dir.append("/tui_select_test_tmp");
     fs::remove_dir_all(&dir) ?? ();
     fs::create_dir_all(&dir) ?? ();
@@ -407,30 +407,30 @@ fn paste(st: &mut Stats, dir: &[u8]) {
     check(st, "short paste is inline", is_inline(&tui_select::classify_paste("hello there")));
     check(st, "three lines stay inline", is_inline(&tui_select::classify_paste("a\nb\nc\n")));
     check(st, "four lines collapse", collapsed_lines(&tui_select::classify_paste("a\r\nb\nc\nd")) == 4);
-    big := u8[120; 1000];
+    big := []u8[120; 1000];
     check(st, "1000 chars collapse", collapsed_lines(&tui_select::classify_paste(&big)) == 1);
-    check(st, "999 chars inline", is_inline(&tui_select::classify_paste(&u8[120; 999])));
-    mut png := dir.copy();
+    check(st, "999 chars inline", is_inline(&tui_select::classify_paste(&[]u8[120; 999])));
+    mut png := dir.to_vec();
     png.append("/screen shot.PNG");
     fs::write(&png, "\x7fnot really") ?? ();
-    mut quoted := "'".bytes().copy();
+    mut quoted := "'".bytes().to_vec();
     quoted.append(&png);
     quoted.append("'\n");
     check(st, "quoted existing image path", image_path(&tui_select::classify_paste(&quoted)) == png);
-    mut escaped := dir.copy();
+    mut escaped := dir.to_vec();
     escaped.append("/screen\\ shot.PNG");
     check(st, "shell-escaped image path", image_path(&tui_select::classify_paste(&escaped)) == png);
-    mut url := "file://".bytes().copy();
+    mut url := "file://".bytes().to_vec();
     url.append(dir);
     url.append("/screen%20shot.PNG");
     check(st, "file URL image path", image_path(&tui_select::classify_paste(&url)) == png);
-    mut missing := dir.copy();
+    mut missing := dir.to_vec();
     missing.append("/nope.png");
     check(st, "missing image path is text", is_inline(&tui_select::classify_paste(&missing)));
-    mut prose := "please inspect ".bytes().copy();
+    mut prose := "please inspect ".bytes().to_vec();
     prose.append(&png);
     check(st, "prose mentioning an image is text", is_inline(&tui_select::classify_paste(&prose)));
-    mut txt := dir.copy();
+    mut txt := dir.to_vec();
     txt.append("/notes.txt");
     fs::write(&txt, "x") ?? ();
     check(st, "non-image file path is text", is_inline(&tui_select::classify_paste(&txt)));
@@ -440,7 +440,7 @@ fn paste(st: &mut Stats, dir: &[u8]) {
     l1 := chips.add_text("one\ntwo\nthree\nfour");
     img := chips.add_image(&png);
     check(st, "chip labels numbered", (l1 == "[Pasted text #1 · 4 lines]") && (img == "[Image #1]"));
-    mut composer := "see ".bytes().copy();
+    mut composer := "see ".bytes().to_vec();
     composer.append(&l1);
     composer.append(" and ");
     composer.append(&img);
@@ -451,7 +451,7 @@ fn paste(st: &mut Stats, dir: &[u8]) {
 }
 
 fn drafts(st: &mut Stats, dir: &[u8]) {
-    mut d := dir.copy();
+    mut d := dir.to_vec();
     d.append("/drafts");
     k1 := tui_select::draft_key("/home/u/proj", "a1b2-c3");
     k2 := tui_select::draft_key("/home/u/other", "a1b2-c3");
@@ -464,7 +464,7 @@ fn drafts(st: &mut Stats, dir: &[u8]) {
     check_text(st, "load draft", tui_select::load_draft(&d, &k1), "half a thought");
     check(st, "overwrite draft", tui_select::save_draft(&d, &k1, "whole thought"));
     check_text(st, "load overwritten draft", tui_select::load_draft(&d, &k1), "whole thought");
-    names := fs::list_dir(&d) ?? u8[][];
+    names := fs::list_dir(&d) ?? [][]u8();
     check(st, "atomic save leaves no temp files", names.len() == 2);
     tui_select::clear_draft(&d, &k1);
     check(st, "cleared draft is gone", tui_select::load_draft(&d, &k1).is_none());
@@ -475,7 +475,7 @@ fn drafts(st: &mut Stats, dir: &[u8]) {
 fn clipboard(st: &mut Stats) {
     check_text(st, "osc52 plain", tui_select::osc52_sequence("hi", false), "\x1b]52;c;aGk=\x07");
     check_text(st, "osc52 tmux", tui_select::osc52_sequence("hi", true), "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
-    check(st, "osc52 too large", tui_select::osc52_sequence(&u8[97; 100001], false).is_none());
+    check(st, "osc52 too large", tui_select::osc52_sequence(&[]u8[97; 100001], false).is_none());
     mut env := process::environment();
     env.remove("WAYLAND_DISPLAY");
     env.remove("DISPLAY");
@@ -496,16 +496,16 @@ fn clipboard(st: &mut Stats) {
     mut big_dir := scratch();
     big_dir.append("/clip_big");
     fs::create_dir_all(&big_dir) ?? ();
-    mut out_file := big_dir.copy();
+    mut out_file := big_dir.clone();
     out_file.append("/copied.txt");
-    mut script := "cat > \"".bytes().copy();
+    mut script := "cat > \"".bytes().to_vec();
     script.append(&out_file);
     script.append("\"");
-    argv := ["/bin/sh".bytes().copy(), "-c".bytes().copy(), script, "sh".bytes().copy()];
-    mut big := u8[65; 200000];
+    argv := ["/bin/sh".bytes().to_vec(), "-c".bytes().to_vec(), script, "sh".bytes().to_vec()];
+    mut big := []u8[65; 200000];
     big.append("TAIL_200K");
     fed := ffi_sys::run_feed_stdin(&argv, None, &big);
-    got_big := fs::read(&out_file) ?? u8[];
+    got_big := fs::read(&out_file) ?? []u8();
     check(st, "run_feed_stdin pipes 200 KB without env truncation", fed && (got_big.len() == big.len()) && got_big.ends_with("TAIL_200K"));
     fs::remove_dir_all(&big_dir) ?? ();
 }

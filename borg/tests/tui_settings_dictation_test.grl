@@ -23,14 +23,14 @@ fn check(st: &mut Stats, name: &[u8], ok: bool) {
         st.passed += 1;
     } else {
         st.failed += 1;
-        println(f"FAIL {name.text()}");
+        println(f"FAIL {name.to_text_lossy()}");
     }
 }
 
 // ---- helpers ----
 
-fn row_of(g: &tui_term::CellGrid, y: u64) -> u8[] {
-    return tui_widgets::row_text(g, y.u16()).trim_end().copy();
+fn row_of(g: &tui_term::CellGrid, y: u64) -> []u8 {
+    return tui_widgets::row_text(g, y.u16()).trim_end().to_vec();
 }
 
 fn find(g: &tui_term::CellGrid, needle: &[u8]) -> u64? {
@@ -57,7 +57,7 @@ fn key(code: tui_term::KeyCode) -> tui_term::KeyEvent {
     return tui_term::key(code, 0);
 }
 
-fn press(s: &mut tui_settings::SettingsScreen, code: tui_term::KeyCode) -> tui_settings::SettingsAction[] {
+fn press(s: &mut tui_settings::SettingsScreen, code: tui_term::KeyCode) -> []tui_settings::SettingsAction {
     return s.handle_key(&key(code), 1000);
 }
 
@@ -91,7 +91,7 @@ fn hit(s: &tui_settings::SettingsScreen, target: tui_settings::Target) -> u32? {
     return None;
 }
 
-fn click(s: &mut tui_settings::SettingsScreen, index: u32?, now_ms: u64) -> tui_settings::SettingsAction[] {
+fn click(s: &mut tui_settings::SettingsScreen, index: u32?, now_ms: u64) -> []tui_settings::SettingsAction {
     mut x: u16 = 0;
     mut y: u16 = 0;
     match &index {
@@ -106,7 +106,7 @@ fn click(s: &mut tui_settings::SettingsScreen, index: u32?, now_ms: u64) -> tui_
     return s.handle_mouse(&ev, index, now_ms);
 }
 
-fn has_config(actions: &tui_settings::SettingsAction[], k: &[u8], v: &[u8]) -> bool {
+fn has_config(actions: &[tui_settings::SettingsAction], k: &[u8], v: &[u8]) -> bool {
     for a in actions {
         match a {
             .SetConfig(c) => {
@@ -120,17 +120,17 @@ fn has_config(actions: &tui_settings::SettingsAction[], k: &[u8], v: &[u8]) -> b
     return false;
 }
 
-fn notice_of(actions: &tui_settings::SettingsAction[]) -> u8[] {
+fn notice_of(actions: &[tui_settings::SettingsAction]) -> []u8 {
     for a in actions {
         match a {
-            .Notice(n) => { return n.copy(); },
+            .Notice(n) => { return n.clone(); },
             _ => {}
         }
     }
-    return u8[];
+    return []u8();
 }
 
-fn has_close(actions: &tui_settings::SettingsAction[]) -> bool {
+fn has_close(actions: &[tui_settings::SettingsAction]) -> bool {
     for a in actions {
         match a {
             .Close => { return true; },
@@ -141,25 +141,25 @@ fn has_close(actions: &tui_settings::SettingsAction[]) -> bool {
 }
 
 fn window(label: &str, used: u64) -> tui_settings::UsageWindow {
-    return tui_settings::UsageWindow { label: label.bytes().copy(), used_percent: used, resets_at_ms: 1794149940000 };
+    return tui_settings::UsageWindow { label: label.bytes().to_vec(), used_percent: used, resets_at_ms: 1794149940000 };
 }
 
 fn account(kind: tui_settings::AccountKind, name: &str, active: bool, used: u64) -> tui_settings::AccountView {
-    mut windows := tui_settings::UsageWindow[];
+    mut windows := []tui_settings::UsageWindow();
     if kind == .Subscription {
         windows.push(window("5-hour", used));
     }
     return tui_settings::AccountView {
         kind,
-        name: name.bytes().copy(),
+        name: name.bytes().to_vec(),
         active,
         env: false,
         usage: kind == .Subscription,
         windows,
-        usage_detail: u8[],
+        usage_detail: []u8(),
         banked_count: 0,
-        banked: tui_settings::BankedReset[],
-        detail: u8[]
+        banked: []tui_settings::BankedReset(),
+        detail: []u8()
     };
 }
 
@@ -182,9 +182,9 @@ fn screen_with(v: tui_settings::SettingsValues) -> tui_settings::SettingsScreen 
 
 // ---- QR codes ----
 
-fn payload(n: u64) -> u8[] {
+fn payload(n: u64) -> []u8 {
     alphabet := "abcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%".bytes();
-    mut out := u8[];
+    mut out := []u8();
     for i in n {
         out.push(alphabet[(i * 7 + i / 3) % alphabet.len()]);
     }
@@ -208,7 +208,7 @@ fn finder_at(c: &tui_qr::QrCode, x0: u64, y0: u64) -> bool {
 
 fn qr(st: &mut Stats) {
     // A symbol checked module for module against Nayuki's qrcodegen and decoded by zxing.
-    known: u64[] = [33361791, 17120321, 24483677, 24501853, 24434525, 17157441, 33379711, 25600, 27021871, 7997978, 29739868, 32543302, 5713647, 28497810, 3555004, 6400758, 32791548, 68880, 33309008, 17110302, 24456703, 24433127, 24394954, 17132094, 33380487];
+    known: []u64 = [33361791, 17120321, 24483677, 24501853, 24434525, 17157441, 33379711, 25600, 27021871, 7997978, 29739868, 32543302, 5713647, 28497810, 3555004, 6400758, 32791548, 68880, 33309008, 17110302, 24456703, 24433127, 24394954, 17132094, 33380487];
     c := tui_qr::encode("https://borg.ml/pair".bytes()).expect("encode succeeds");
     mut same := (c.version == 2) && (c.size == 25) && (c.mask == 4);
     for y in 25 {
@@ -422,7 +422,7 @@ fn lanes(st: &mut Stats) {
     press(&mut s, .Esc);
     check(st, "Esc leaves the lane page onto its row", (s.open_lane() == tui_settings::NONE) && (s.section() == tui_settings::SECTION_PROVIDERS));
     check(st, "login names", tui_settings::valid_login_name("sasha@borg.ml") && tui_settings::valid_login_name("Profile 2") && !tui_settings::valid_login_name(" x") && !tui_settings::valid_login_name("a  b") && !tui_settings::valid_login_name("a.") && !tui_settings::valid_login_name("a:b"));
-    check(st, "unnamed logins take the first free profile", tui_settings::default_name(&["Profile 1".bytes().copy(), "profile 2".bytes().copy()]) == "Profile 3");
+    check(st, "unnamed logins take the first free profile", tui_settings::default_name(&["Profile 1".bytes().to_vec(), "profile 2".bytes().to_vec()]) == "Profile 3");
 
     s.values.sign_in.output("Open https://auth.openai.com/codex/device and enter code ABCD-1234");
     s.values.sign_in.hidden = true;
@@ -537,7 +537,7 @@ fn redeem(st: &mut Stats) {
     mut v := connected();
     mut banked := account(.Subscription, "default", true, 100);
     banked.banked_count = 1;
-    banked.banked.push(tui_settings::BankedReset { label: "Reset A".bytes().copy(), usable_now: true, expires_at_ms: 0, resets_left: 2, clears: ["5-hour".bytes().copy(), "Weekly".bytes().copy()], reason: u8[] });
+    banked.banked.push(tui_settings::BankedReset { label: "Reset A".bytes().to_vec(), usable_now: true, expires_at_ms: 0, resets_left: 2, clears: ["5-hour".bytes().to_vec(), "Weekly".bytes().to_vec()], reason: []u8() });
     v.lanes[tui_settings::LANE_CLAUDE].accounts[0] = banked;
     mut s := screen_with(v);
     s.show_lane(tui_settings::LANE_CLAUDE);
@@ -572,13 +572,13 @@ fn escape_order(st: &mut Stats) {
     back := draw(&mut s, 120, 48, None, 1000);
     check(st, "then Esc leaves the form", !shows(&back, "Provider ID") && shows(&back, "Add custom provider"));
     mut custom_vals := tui_settings::SettingsValues::defaults();
-    custom_vals.custom_providers.push(tui_settings::CustomProvider { id: "myco".bytes().copy(), name: "MyCo".bytes().copy(), base_url: "https://api.myco.dev/v1".bytes().copy(), api_format: "anthropic".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[], logins: tui_settings::CustomLogin[tui_settings::CustomLogin { name: "main".bytes().copy(), active: true }, tui_settings::CustomLogin { name: "alt".bytes().copy(), active: false }] });
+    custom_vals.custom_providers.push(tui_settings::CustomProvider { id: "myco".bytes().to_vec(), name: "MyCo".bytes().to_vec(), base_url: "https://api.myco.dev/v1".bytes().to_vec(), api_format: "anthropic".bytes().to_vec(), api_key: []u8(), stored_key: true, models: []tui_settings::CustomModel(), logins: []tui_settings::CustomLogin[tui_settings::CustomLogin { name: "main".bytes().to_vec(), active: true }, tui_settings::CustomLogin { name: "alt".bytes().to_vec(), active: false }] });
     mut custom_screen := screen_with(custom_vals);
     custom_screen.show_providers();
     custom_view := draw(&mut custom_screen, 120, 48, None, 1000);
     check(st, "custom provider list names its active key and count", shows(&custom_view, "Custom endpoint · key main · 2 keys"));
     mut inactive_vals := tui_settings::SettingsValues::defaults();
-    inactive_vals.custom_providers.push(tui_settings::CustomProvider { id: "myco".bytes().copy(), name: "MyCo".bytes().copy(), base_url: "https://api.myco.dev/v1".bytes().copy(), api_format: "anthropic".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[], logins: tui_settings::CustomLogin[tui_settings::CustomLogin { name: "main".bytes().copy(), active: false }, tui_settings::CustomLogin { name: "alt".bytes().copy(), active: false }] });
+    inactive_vals.custom_providers.push(tui_settings::CustomProvider { id: "myco".bytes().to_vec(), name: "MyCo".bytes().to_vec(), base_url: "https://api.myco.dev/v1".bytes().to_vec(), api_format: "anthropic".bytes().to_vec(), api_key: []u8(), stored_key: true, models: []tui_settings::CustomModel(), logins: []tui_settings::CustomLogin[tui_settings::CustomLogin { name: "main".bytes().to_vec(), active: false }, tui_settings::CustomLogin { name: "alt".bytes().to_vec(), active: false }] });
     custom_screen = screen_with(inactive_vals);
     custom_screen.show_providers();
     inactive_view := draw(&mut custom_screen, 120, 48, None, 1000);
@@ -601,7 +601,7 @@ fn escape_order(st: &mut Stats) {
 }
 
 // Replaces a field's text and commits it.
-fn edit_field(s: &mut tui_settings::SettingsScreen, id: tui_settings::SettingId, text: &[u8]) -> tui_settings::SettingsAction[] {
+fn edit_field(s: &mut tui_settings::SettingsScreen, id: tui_settings::SettingId, text: &[u8]) -> []tui_settings::SettingsAction {
     s.select(id, 1000);
     press(s, .Enter);
     for _ in 64 {
@@ -654,9 +654,9 @@ fn custom_provider(st: &mut Stats) {
 
     mut vals := tui_settings::SettingsValues::defaults();
     vals.custom_providers.push(tui_settings::CustomProvider {
-        id: "saved".bytes().copy(), name: "Saved".bytes().copy(), base_url: "http://saved/v1".bytes().copy(),
-        api_format: "openai".bytes().copy(), api_key: u8[], stored_key: true, models: tui_settings::CustomModel[],
-        logins: [tui_settings::CustomLogin { name: "main".bytes().copy(), active: true }, tui_settings::CustomLogin { name: "alt".bytes().copy(), active: false }]
+        id: "saved".bytes().to_vec(), name: "Saved".bytes().to_vec(), base_url: "http://saved/v1".bytes().to_vec(),
+        api_format: "openai".bytes().to_vec(), api_key: []u8(), stored_key: true, models: []tui_settings::CustomModel(),
+        logins: [tui_settings::CustomLogin { name: "main".bytes().to_vec(), active: true }, tui_settings::CustomLogin { name: "alt".bytes().to_vec(), active: false }]
     });
     mut c := screen_with(vals);
     c.show_providers();
@@ -716,9 +716,9 @@ fn numbers_and_models(st: &mut Stats) {
     check(st, "→ steps a choice", has_config(&press(&mut s, .Right), "composer_cursor", "bar"));
 
     mut v := tui_settings::SettingsValues::defaults();
-    v.fallback_chain.push("claude-opus-5-6@max".bytes().copy());
-    v.fallback_chain.push("gpt-6-sol@xhigh".bytes().copy());
-    v.pinned_models.push("claude-opus-5-6".bytes().copy());
+    v.fallback_chain.push("claude-opus-5-6@max".bytes().to_vec());
+    v.fallback_chain.push("gpt-6-sol@xhigh".bytes().to_vec());
+    v.pinned_models.push("claude-opus-5-6".bytes().to_vec());
     mut m := screen_with(v);
     goto(&mut m, tui_settings::SECTION_MODELS);
     g := draw(&mut m, 120, 40, None, 1000);
@@ -901,7 +901,7 @@ fn mic(st: &mut Stats) {
     m.settings.values.icons = .NerdFont;
     frame(&mut s, &mut m, &mut g);
     row := tui_widgets::row_text(&g, y);
-    check(st, "Nerd Font microphone glyph", (g.get(76, y).codepoint == 983916) && (row.find(&u8[243, 176, 141, 172]).is_some()));
+    check(st, "Nerd Font microphone glyph", (g.get(76, y).codepoint == 983916) && (row.find(&[]u8[243, 176, 141, 172]).is_some()));
     m.dictation = .Installing;
     frame(&mut s, &mut m, &mut g);
     check(st, "installing shows yellow dots", (g.get(75, y).codepoint == 46) && (g.get(75, y).fg == tui_term::YELLOW) && ((g.get(75, y).attrs & tui_term::ATTR_BOLD) != 0));
@@ -971,11 +971,11 @@ fn undo(st: &mut Stats) {
     mut a := tui_state::ComposerState::new();
     a.insert("see ");
     a.checkpoint_discrete(0);
-    a.image_chip(u8[1, 2, 3]);
+    a.image_chip([]u8[1, 2, 3]);
     a.checkpoint_discrete(0);
     a.backspace();
     a.checkpoint(.Deleting, 0);
-    check(st, "undo restores a deleted image with its data", a.undo(0) && (a.text == "see [Image #1]") && (a.attachments.len() == 1) && (a.attachments[0].data == u8[1, 2, 3]) && (a.markers.len() == 1));
+    check(st, "undo restores a deleted image with its data", a.undo(0) && (a.text == "see [Image #1]") && (a.attachments.len() == 1) && (a.attachments[0].data == []u8[1, 2, 3]) && (a.markers.len() == 1));
     sent := a.submit();
     check(st, "the restored token submits", (sent == "see [Image #1]") && !a.undo(0));
 
@@ -1015,7 +1015,7 @@ fn dictation_insert(st: &mut Stats) {
     check(st, "no space after whitespace or at the start", d.text == "ynote x");
     mut e := tui_state::ComposerState::new();
     e.insert("a");
-    e.paste_chip(u8[120; 1500], 1);
+    e.paste_chip([]u8[120; 1500], 1);
     e.cursor = 1;
     e.insert_dictation("hi", 0);
     check(st, "paste markers shift past the dictation", (e.text == "a hi[Pasted text #1 · 1 line]") && (e.markers[0].start == 4) && (e.submit().len() == 4 + 1500));

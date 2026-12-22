@@ -103,8 +103,8 @@ try {
 }
 ";
 
-fn win_command(args: &u8[][], env: &process::Environment) -> u8[]? {
-    let Some(r) = ffi_sys::run_capture(args, Some(&env.entries), 1048576, 65536) else {
+fn win_command(args: &[[]u8], env: &process::Environment) -> ([]u8)? {
+    Some(r) := ffi_sys::run_capture(args, Some(&env.entries), 1048576, 65536) else {
         name := args[0].to_text_lossy();
         println(f"borg update: could not run {name}");
         return None;
@@ -122,35 +122,35 @@ fn install_windows(curl: &[u8], tag: &[u8], asset: &[u8]) -> bool {
     env.set("BORG_UPDATE_ASSET", asset);
     env.set("BORG_UPDATE_CURL", curl);
     shell := system_tool(b"WindowsPowerShell\\v1.0\\powershell.exe") ?? return false;
-    args := u8[][shell, b"-NoLogo".copy(), b"-NoProfile".copy(), b"-NonInteractive".copy(), b"-Command".copy(), INSTALL_WINDOWS.bytes().copy()];
+    args := [][]u8[shell, b"-NoLogo".to_vec(), b"-NoProfile".to_vec(), b"-NonInteractive".to_vec(), b"-Command".to_vec(), INSTALL_WINDOWS.bytes().to_vec()];
     _ := win_command(&args, &env) ?? return false;
     true
 }
 
 const EXT: string = "zip";
-fn curl_path() -> u8[]? { return system_tool(b"curl.exe"); }
+fn curl_path() -> ([]u8)? { return system_tool(b"curl.exe"); }
 
-fn system_tool(name: &[u8]) -> u8[]? {
+fn system_tool(name: &[u8]) -> ([]u8)? {
     mut path := process::var("SystemRoot") ?? return None;
     path.append(b"\\System32\\");
     path.append(name);
     Some(path)
 }
 
-fn command(args: &u8[][]) -> u8[]? {
+fn command(args: &[[]u8]) -> ([]u8)? {
     win_command(args, &process::environment())
 }
 
-fn platform() -> u8[]? {
+fn platform() -> ([]u8)? {
     @if target.arch == .aarch64 {
-        return Some(b"aarch64-pc-windows-msvc".copy());
+        return Some(b"aarch64-pc-windows-msvc".to_vec());
     } else {
-        return Some(b"x86_64-pc-windows-msvc".copy());
+        return Some(b"x86_64-pc-windows-msvc".to_vec());
     }
 }
 } else {
 const EXT: string = "tar.gz";
-fn curl_path() -> u8[]? { return Some(b"curl".copy()); }
+fn curl_path() -> ([]u8)? { return Some(b"curl".to_vec()); }
 
 const INSTALL: string = "set -eu
 umask 022
@@ -194,36 +194,36 @@ fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
         println("borg update: install Borg under <prefix>/bin/borg before self-updating");
         return false;
     }
-    mut args := u8[][b"sh".copy(), b"-c".copy(), INSTALL.bytes().copy(), b"borg-update".copy(), exe[..exe.len() - 9].copy(), tag.copy(), asset.copy()];
+    mut args := [][]u8[b"sh".to_vec(), b"-c".to_vec(), INSTALL.bytes().to_vec(), b"borg-update".to_vec(), exe[..exe.len() - 9].to_vec(), tag.to_vec(), asset.to_vec()];
     linux := triple.ends_with(b"-linux-gnu");
-    if linux { args.push(b"lib/libborg_client.so".copy()); }
-    args.push(b"share/borg/python/borg_worker.py".copy());
-    args.push(b"share/borg/python/borg_sdk.py".copy());
-    args.push(b"share/borg/python/protocol.py".copy());
-    args.push(b"share/borg/python/borg_worker_bun.js".copy());
-    args.push(b"bin/borg-relay".copy());
+    if linux { args.push(b"lib/libborg_client.so".to_vec()); }
+    args.push(b"share/borg/python/borg_worker.py".to_vec());
+    args.push(b"share/borg/python/borg_sdk.py".to_vec());
+    args.push(b"share/borg/python/protocol.py".to_vec());
+    args.push(b"share/borg/python/borg_worker_bun.js".to_vec());
+    args.push(b"bin/borg-relay".to_vec());
     if linux {
-        args.push(b"bin/borg-capture".copy());
-        args.push(b"bin/borg-capture-hud".copy());
-        args.push(b"bin/borg-evdev".copy());
-        args.push(b"bin/borg-cua-linux".copy());
-        args.push(b"bin/borg-display".copy());
+        args.push(b"bin/borg-capture".to_vec());
+        args.push(b"bin/borg-capture-hud".to_vec());
+        args.push(b"bin/borg-evdev".to_vec());
+        args.push(b"bin/borg-cua-linux".to_vec());
+        args.push(b"bin/borg-display".to_vec());
     }
-    args.push(b"bin/borgd".copy());
-    args.push(b"bin/borg".copy());
+    args.push(b"bin/borgd".to_vec());
+    args.push(b"bin/borg".to_vec());
     _ := command(&args) ?? return false;
     true
 }
 
-fn command(args: &u8[][]) -> u8[]? {
+fn command(args: &[[]u8]) -> ([]u8)? {
     match process::run(args) {
-        r: process::Output => {
+        Ok(r) => {
             if r.succeeded() && !r.truncated { return Some(r.stdout); }
             detail := r.stderr.trim().to_text_lossy();
             status := r.show_status();
             println(f"borg update: {status} {detail}");
         },
-        e: process::Error => {
+        Err(e) => {
             _ := e;
             name := args[0].to_text_lossy();
             println(f"borg update: could not run {name}");
@@ -232,22 +232,22 @@ fn command(args: &u8[][]) -> u8[]? {
     None
 }
 
-fn platform() -> u8[]? {
-    raw := command(&u8[][b"uname".copy(), b"-sm".copy()]) ?? return None;
+fn platform() -> ([]u8)? {
+    raw := command(&[][]u8[b"uname".to_vec(), b"-sm".to_vec()]) ?? return None;
     match raw.trim() {
-        b"Linux x86_64" => Some(b"x86_64-unknown-linux-gnu".copy()),
-        b"Linux aarch64" => Some(b"aarch64-unknown-linux-gnu".copy()),
-        b"Linux arm64" => Some(b"aarch64-unknown-linux-gnu".copy()),
-        b"Darwin arm64" => Some(b"aarch64-apple-darwin".copy()),
-        b"Darwin x86_64" => Some(b"x86_64-apple-darwin".copy()),
+        b"Linux x86_64" => Some(b"x86_64-unknown-linux-gnu".to_vec()),
+        b"Linux aarch64" => Some(b"aarch64-unknown-linux-gnu".to_vec()),
+        b"Linux arm64" => Some(b"aarch64-unknown-linux-gnu".to_vec()),
+        b"Darwin arm64" => Some(b"aarch64-apple-darwin".to_vec()),
+        b"Darwin x86_64" => Some(b"x86_64-apple-darwin".to_vec()),
         _ => None,
     }
 }
 }
 
 // Release tags are stable three-component versions. Reject anything that could enter a URL as path syntax.
-fn triplet(v: &[u8]) -> u64[]? {
-    mut fields := u64[];
+fn triplet(v: &[u8]) -> ([]u64)? {
+    mut fields := []u64();
     mut n: u64 = 0;
     mut digits: u64 = 0;
     for c in v {
@@ -288,20 +288,20 @@ fn has_asset(release: &json::Value, name: &[u8]) -> bool {
     false
 }
 
-fn release_tag(release: &json::Value) -> u8[] {
-    v := release.get("tag_name") ?? return u8[];
-    s := v.as_str() ?? return u8[];
-    s.bytes().copy()
+fn release_tag(release: &json::Value) -> []u8 {
+    v := release.get("tag_name") ?? return []u8();
+    s := v.as_str() ?? return []u8();
+    s.bytes().to_vec()
 }
 
 // Returns the requested release version if the installation is current or was successfully updated.
 // A check prints the available version but does not stage anything.
-pub fn run(current: &[u8], check: bool) -> u8[]? {
+pub fn run(current: &[u8], check: bool) -> ([]u8)? {
     curl := curl_path() ?? return None;
-    raw := command(&u8[][curl.copy(), b"--disable".copy(), b"--fail".copy(), b"--silent".copy(), b"--show-error".copy(), b"--location".copy(), b"--proto".copy(), b"=https".copy(), b"--proto-redir".copy(), b"=https".copy(), b"--connect-timeout".copy(), b"10".copy(), b"--max-time".copy(), b"30".copy(), b"--max-filesize".copy(), b"1048576".copy(), b"https://api.github.com/repos/borg-ml/agent/releases/latest".copy()]) ?? return None;
+    raw := command(&[][]u8[curl.clone(), b"--disable".to_vec(), b"--fail".to_vec(), b"--silent".to_vec(), b"--show-error".to_vec(), b"--location".to_vec(), b"--proto".to_vec(), b"=https".to_vec(), b"--proto-redir".to_vec(), b"=https".to_vec(), b"--connect-timeout".to_vec(), b"10".to_vec(), b"--max-time".to_vec(), b"30".to_vec(), b"--max-filesize".to_vec(), b"1048576".to_vec(), b"https://api.github.com/repos/borg-ml/agent/releases/latest".to_vec()]) ?? return None;
     release := match json::parse(&raw) {
-        r: json::Value => r,
-        e: json::Error => { _ := e; println("borg update: invalid GitHub release metadata"); return None; }
+        Ok(r) => r,
+        Err(e) => { _ := e; println("borg update: invalid GitHub release metadata"); return None; }
     };
     tag := release_tag(&release);
     if !tag.starts_with(b"v") { println("borg update: invalid release tag"); return None; }
@@ -315,9 +315,9 @@ pub fn run(current: &[u8], check: bool) -> u8[]? {
     if !newer {
         v := current.to_text_lossy();
         println(f"Borg {v} is up to date.");
-        return Some(current.copy());
+        return Some(current.to_vec());
     }
-    let Some(triple) = platform() else {
+    Some(triple) := platform() else {
         println("borg update: unsupported platform");
         return None;
     };
@@ -339,5 +339,5 @@ pub fn run(current: &[u8], check: bool) -> u8[]? {
     } else {
         println(f"Borg {version} is available. Run `borg update` to install it.");
     }
-    Some(tag[1..].copy())
+    Some(tag[1..].to_vec())
 }

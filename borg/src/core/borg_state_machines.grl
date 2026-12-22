@@ -837,7 +837,7 @@ $copy pub struct ApprovalPause {
 pub enum SubagentPhase {
     Starting,
     Running(borg_types::TurnId),
-    ParkedOnWatchers(borg_types::WatchId[]),
+    ParkedOnWatchers([]borg_types::WatchId),
     AwaitingApproval(ApprovalPause),
     IdleReady,
     Stopping,
@@ -847,7 +847,7 @@ pub enum SubagentPhase {
 pub enum SubagentEvent {
     Run(borg_types::TurnId),
     Ready,
-    Park(borg_types::WatchId[]),
+    Park([]borg_types::WatchId),
     WatcherDone(borg_types::WatchId),
     NeedApproval(borg_types::ApprovalId),
     Approved(borg_types::ApprovalId),
@@ -919,7 +919,7 @@ impl SubagentPhase {
                     if watchers.len() == 0 {
                         return reject(.Subagent, state, event, .Empty);
                     }
-                    mut held: borg_types::WatchId[] = [];
+                    mut held: []borg_types::WatchId = [];
                     for w in watchers {
                         held.push(borg_types::WatchId { uuid: w.uuid });
                     }
@@ -929,7 +929,7 @@ impl SubagentPhase {
             .WatcherDone(done) => {
                 match self {
                     .ParkedOnWatchers(held) => {
-                        mut rest: borg_types::WatchId[] = [];
+                        mut rest: []borg_types::WatchId = [];
                         mut found := false;
                         for w in held {
                             if !found && w.eq(&done) {

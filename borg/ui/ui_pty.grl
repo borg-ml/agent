@@ -37,8 +37,8 @@ fn winsize(fd: i32, rows: u64, cols: u64) -> bool {
     unsafe { ioctl(fd, 0x5414, &mut size) == 0 }
 }
 
-fn pointers(lines: &u8[][]) -> u8[] {
-    mut table := u8[];
+fn pointers(lines: &[[]u8]) -> []u8 {
+    mut table := []u8();
     for line in lines {
         addr := line.data_addr();
         for i in 8 { table.push((addr >> (8 * i)).wrap_u8()); }
@@ -48,18 +48,18 @@ fn pointers(lines: &u8[][]) -> u8[] {
 }
 
 fn shell(fd: i32) -> i32 {
-    mut env := u8[][];
+    mut env := [][]u8();
     for entry in process::environment_entries() {
         if entry.starts_with(b"TERM=") || entry.starts_with(b"LINES=") || entry.starts_with(b"COLUMNS=") ||
             entry.starts_with(b"ENV=") || entry.starts_with(b"BASH_ENV=") { continue; }
-        mut line := entry.copy();
+        mut line := entry.clone();
         line.push(0);
         env.push(line);
     }
-    env.push(b"TERM=xterm-256color\0".copy());
+    env.push(b"TERM=xterm-256color\0".to_vec());
     envp := pointers(&env);
     unsafe {
-        mut slave := u8[0; 128];
+        mut slave := []u8[0; 128];
         if grantpt(fd) != 0 || unlockpt(fd) != 0 || ptsname_r(fd, &mut slave) != 0 { return -1; }
         end := slave.find(b"\0") ?? return -1;
         mut actions: Actions;
@@ -80,7 +80,7 @@ fn shell(fd: i32) -> i32 {
         sigemptyset(&mut signals);
         if posix_spawnattr_setsigmask(&mut attr, signals) != 0 { return -1; }
         if posix_spawnattr_setflags(&mut attr, 0x8c) != 0 { return -1; }
-        args := [b"/bin/sh\0".copy(), b"-i\0".copy()];
+        args := [b"/bin/sh\0".to_vec(), b"-i\0".to_vec()];
         argv := pointers(&args);
         mut pid: Pid;
         if posix_spawn(&mut pid, "/bin/sh\0".cstr(), actions, attr, argv.cptr(), envp.cptr()) != 0 { return -1; }
@@ -91,8 +91,8 @@ fn shell(fd: i32) -> i32 {
 pub struct Pty {
     fd: i32,
     child: ffi_sys::BorgProcId,
-    buffer: u8[],
-    pending: u8[],
+    buffer: []u8,
+    pending: []u8,
     offset: u64 = 0,
     pub done: bool = false
 }
@@ -108,7 +108,7 @@ pub fn start(rows: u64, cols: u64) -> Pty? {
         if fd < 0 { return None; }
         pid := if winsize(fd, rows, cols) { shell(fd) } else { -1 };
         if pid > 1 && ffi_sys::borg_proc_inspect(pid.u32(), &mut child) == 0 {
-            return Some(Pty { fd, child, buffer: u8[0; 16384], pending: [], .. });
+            return Some(Pty { fd, child, buffer: []u8[0; 16384], pending: [], .. });
         }
         ffi_sys::borg_fd_close(fd.i64());
         if pid > 1 {
@@ -130,7 +130,7 @@ impl Pty {
     pub fn send(&mut self, data: &[u8]) -> bool {
         if self.fd < 0 || data.len() > 65536 - (self.pending.len() - self.offset) { return false; }
         if self.offset > 0 {
-            self.pending = self.pending[self.offset..].copy();
+            self.pending = self.pending[self.offset..].to_vec();
             self.offset = 0;
         }
         self.pending.append(data);
@@ -154,7 +154,7 @@ impl Pty {
         }
     }
 
-    pub fn poll(&mut self) -> u8[] {
+    pub fn poll(&mut self) -> []u8 {
         if self.done { return []; }
         if self.fd < 0 { self.reap(); return []; }
         if self.offset < self.pending.len() {
@@ -166,12 +166,12 @@ impl Pty {
         }
         // Drain output before reaping: Linux can still have data queued after exit.
         n := unsafe { read(self.fd, &mut self.buffer) };
-        if n > 0 { return self.buffer[..n.u64()].copy(); }
+        if n > 0 { return self.buffer[..n.u64()].to_vec(); }
         if self.reap() {
             // A final write may have raced the first read.
             tail := unsafe { read(self.fd, &mut self.buffer) };
             self.release();
-            if tail > 0 { return self.buffer[..tail.u64()].copy(); }
+            if tail > 0 { return self.buffer[..tail.u64()].to_vec(); }
         }
         []
     }

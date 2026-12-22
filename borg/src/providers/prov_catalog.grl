@@ -26,7 +26,7 @@ pub struct ModelEntry {
     pub detail: string,
     pub context_window: u64,
     pub max_context_window: u64,
-    pub efforts: string[],
+    pub efforts: []string,
     pub reasoning_mandatory: bool,
     // -1 unknown, 0 text-only, 1 supports images.
     pub supports_images: i8,
@@ -35,27 +35,27 @@ pub struct ModelEntry {
     pub free: bool
 }
 
-fn clone_strings(src: &string[]) -> string[] {
-    mut out := string[];
+fn clone_strings(src: &[string]) -> []string {
+    mut out := []string();
     for s in src {
-        out.push(s.bytes().text());
+        out.push(s.bytes().to_text_lossy());
     }
     out
 }
 
 pub fn clone_entry(e: &ModelEntry) -> ModelEntry {
     ModelEntry {
-        id: e.id.bytes().text(),
-        provider: e.provider.bytes().text(),
-        label: e.label.bytes().text(),
-        detail: e.detail.bytes().text(),
+        id: e.id.bytes().to_text_lossy(),
+        provider: e.provider.bytes().to_text_lossy(),
+        label: e.label.bytes().to_text_lossy(),
+        detail: e.detail.bytes().to_text_lossy(),
         context_window: e.context_window,
         max_context_window: e.max_context_window,
         efforts: clone_strings(&e.efforts),
         reasoning_mandatory: e.reasoning_mandatory,
         supports_images: e.supports_images,
-        recommended_api: e.recommended_api.bytes().text(),
-        api_base_url: e.api_base_url.bytes().text(),
+        recommended_api: e.recommended_api.bytes().to_text_lossy(),
+        api_base_url: e.api_base_url.bytes().to_text_lossy(),
         free: e.free
     }
 }
@@ -66,7 +66,7 @@ fn trim_slash(s: &[u8]) -> string {
     while (end > 0) && (t[end - 1] == '/') {
         end -= 1;
     }
-    t[0..end].text()
+    t[0..end].to_text_lossy()
 }
 
 fn format_ctx(ctx: u64) -> string {
@@ -93,7 +93,7 @@ fn short_desc(s: &[u8], max_bytes: u64) -> string {
     if t.len() == 0 {
         return "".to_string();
     }
-    mut out := u8[];
+    mut out := []u8();
     mut prev_space := false;
     for b in t {
         if out.len() >= max_bytes {
@@ -116,7 +116,7 @@ fn short_desc(s: &[u8], max_bytes: u64) -> string {
     if (out.len() > 0) && ((out[out.len() - 1] & 128) != 0) {
         out.pop();
     }
-    out.to_text_lossy().bytes().trim().text()
+    out.to_text_lossy().bytes().trim().to_text_lossy()
 }
 
 fn join_detail(ctx: u64, extra: &[u8]) -> string {
@@ -131,28 +131,28 @@ fn join_detail(ctx: u64, extra: &[u8]) -> string {
     out
 }
 
-fn parse_string_list(obj: &json::Value, key: &[u8]) -> string[] {
-    mut out := string[];
+fn parse_string_list(obj: &json::Value, key: &[u8]) -> []string {
+    mut out := []string();
     k := key.to_str() ?? return out;
-    let Some(val) = obj.get(k) else {
+    Some(val) := obj.get(k) else {
         return out;
     };
-    let Some(arr) = val.as_array() else {
+    Some(arr) := val.as_array() else {
         return out;
     };
     for item in arr {
-        if let Some(s) = item.as_str() {
+        if Some(s) := item.as_str() {
             t := s.trim();
             if t.len() > 0 {
-                out.push(t.text());
+                out.push(t.to_text_lossy());
             }
         }
     }
     out
 }
 
-fn parse_reasoning(model: &json::Value) -> (string[], bool) {
-    if let Some(r) = model.get("reasoning") {
+fn parse_reasoning(model: &json::Value) -> ([]string, bool) {
+    if Some(r) := model.get("reasoning") {
         efforts := parse_string_list(r, b"supported_efforts");
         mandatory := match r.get("mandatory") {
             Some(v) => v.as_bool() ?? false,
@@ -164,47 +164,47 @@ fn parse_reasoning(model: &json::Value) -> (string[], bool) {
     }
     // OpenCode catalogs advertise per-model reasoning under `capabilities.reasoning`:
     // `{supported, toggle, effort: [...]}`.
-    if let Some(caps) = model.get("capabilities") {
-        if let Some(r) = caps.get("reasoning") {
+    if Some(caps) := model.get("capabilities") {
+        if Some(r) := caps.get("reasoning") {
             mut supported := true;
-            if let Some(v) = r.get("supported") {
+            if Some(v) := r.get("supported") {
                 supported = v.as_bool() ?? true;
             }
             if !supported {
-                return (string[], false);
+                return ([]string(), false);
             }
             return (parse_string_list(r, b"effort"), false);
         }
     }
-    (string[], false)
+    ([]string(), false)
 }
 
 fn parse_image_support(model: &json::Value) -> i8 {
     mut mods: (&json::Value)? = None;
-    if let Some(m) = model.get("modalities") {
-        if let Some(inp) = m.get("input") {
+    if Some(m) := model.get("modalities") {
+        if Some(inp) := m.get("input") {
             if inp.as_array().is_some() {
                 mods = Some(inp);
             }
         }
     }
     if mods.is_none() {
-        if let Some(arch) = model.get("architecture") {
-            if let Some(inp) = arch.get("input_modalities") {
+        if Some(arch) := model.get("architecture") {
+            if Some(inp) := arch.get("input_modalities") {
                 if inp.as_array().is_some() {
                     mods = Some(inp);
                 }
             }
         }
     }
-    let Some(val) = mods else {
+    Some(val) := mods else {
         return -1;
     };
-    let Some(arr) = val.as_array() else {
+    Some(arr) := val.as_array() else {
         return -1;
     };
     for item in arr {
-        if let Some(s) = item.as_str() {
+        if Some(s) := item.as_str() {
             if (s == "image") || s.starts_with("image/") {
                 return 1;
             }
@@ -213,7 +213,7 @@ fn parse_image_support(model: &json::Value) -> i8 {
     0
 }
 
-fn sort_and_dedup(entries: &mut ModelEntry[]) {
+fn sort_and_dedup(entries: &mut []ModelEntry) {
     entries.sort_by(|a, b| a.label.bytes().to_lower() < b.label.bytes().to_lower());
     mut i: u64 = 0;
     while i < entries.len() {
@@ -233,29 +233,29 @@ fn sort_and_dedup(entries: &mut ModelEntry[]) {
 }
 
 // OpenRouter `GET /api/v1/models` parser.
-pub fn parse_openrouter_models(body: &[u8]) -> ModelEntry[] {
-    mut entries := ModelEntry[];
-    let Some(doc) = prov_types::parse_json(body) else {
+pub fn parse_openrouter_models(body: &[u8]) -> []ModelEntry {
+    mut entries := []ModelEntry();
+    Some(doc) := prov_types::parse_json(body) else {
         return entries;
     };
-    let Some(data) = doc.get("data") else {
+    Some(data) := doc.get("data") else {
         return entries;
     };
-    let Some(arr) = data.as_array() else {
+    Some(arr) := data.as_array() else {
         return entries;
     };
     mut has_auto := false;
     for model in arr {
-        id := prov_types::text_of(model, "id").bytes().trim().text();
+        id := prov_types::text_of(model, "id").bytes().trim().to_text_lossy();
         if id.len() == 0 {
             continue;
         }
         if id == "openrouter/auto" {
             has_auto = true;
         }
-        mut label := prov_types::text_of(model, "name").bytes().trim().text();
+        mut label := prov_types::text_of(model, "name").bytes().trim().to_text_lossy();
         if label.len() == 0 {
-            label = id.bytes().text();
+            label = id.bytes().to_text_lossy();
         }
         ctx := prov_types::uint_of(model, "context_length") ?? 0;
         desc := prov_types::text_of(model, "description");
@@ -285,7 +285,7 @@ pub fn parse_openrouter_models(body: &[u8]) -> ModelEntry[] {
             detail: "Capability-aware OpenRouter router".to_string(),
             context_window: 200000,
             max_context_window: 0,
-            efforts: string[],
+            efforts: []string(),
             reasoning_mandatory: false,
             supports_images: -1,
             recommended_api: "chat-completions".to_string(),
@@ -298,29 +298,29 @@ pub fn parse_openrouter_models(body: &[u8]) -> ModelEntry[] {
 
 // Vercel AI Gateway `GET /v1/models` parser: keeps only `language` models (or entries without
 // `type`), skipping embedding, image, video, speech, realtime and transcription entries.
-pub fn parse_vercel_models(body: &[u8]) -> ModelEntry[] {
-    mut entries := ModelEntry[];
-    let Some(doc) = prov_types::parse_json(body) else {
+pub fn parse_vercel_models(body: &[u8]) -> []ModelEntry {
+    mut entries := []ModelEntry();
+    Some(doc) := prov_types::parse_json(body) else {
         return entries;
     };
-    let Some(data) = doc.get("data") else {
+    Some(data) := doc.get("data") else {
         return entries;
     };
-    let Some(arr) = data.as_array() else {
+    Some(arr) := data.as_array() else {
         return entries;
     };
     for model in arr {
-        kind := prov_types::text_of(model, "type").bytes().trim().text();
+        kind := prov_types::text_of(model, "type").bytes().trim().to_text_lossy();
         if (kind.len() > 0) && (kind != "language") {
             continue;
         }
-        id := prov_types::text_of(model, "id").bytes().trim().text();
+        id := prov_types::text_of(model, "id").bytes().trim().to_text_lossy();
         if id.len() == 0 {
             continue;
         }
-        mut label := prov_types::text_of(model, "name").bytes().trim().text();
+        mut label := prov_types::text_of(model, "name").bytes().trim().to_text_lossy();
         if label.len() == 0 {
-            label = id.bytes().text();
+            label = id.bytes().to_text_lossy();
         }
         ctx := prov_types::uint_of(model, "context_window") ?? (prov_types::uint_of(model, "context_length") ?? 0);
         desc := prov_types::text_of(model, "description");
@@ -345,22 +345,22 @@ pub fn parse_vercel_models(body: &[u8]) -> ModelEntry[] {
 }
 
 fn opencode_is_zero_cost(model: &json::Value) -> bool {
-    let Some(cost) = model.get("cost") else {
+    Some(cost) := model.get("cost") else {
         return false;
     };
-    let Some(text) = cost.get("text") else {
+    Some(text) := cost.get("text") else {
         return false;
     };
-    let Some(inp) = text.get("input") else {
+    Some(inp) := text.get("input") else {
         return false;
     };
-    let Some(out) = text.get("output") else {
+    Some(out) := text.get("output") else {
         return false;
     };
-    let Some(ip) = inp.get("price") else {
+    Some(ip) := inp.get("price") else {
         return false;
     };
-    let Some(op) = out.get("price") else {
+    Some(op) := out.get("price") else {
         return false;
     };
     in_zero := match ip {
@@ -377,18 +377,18 @@ fn opencode_is_zero_cost(model: &json::Value) -> bool {
 }
 
 fn opencode_api_route(model: &json::Value) -> (string, string) {
-    rec := prov_types::text_of(model, "recommended_api").bytes().trim().text();
-    let Some(api) = model.get("api") else {
+    rec := prov_types::text_of(model, "recommended_api").bytes().trim().to_text_lossy();
+    Some(api) := model.get("api") else {
         return (rec, "".to_string());
     };
     if rec.len() > 0 {
-        if let Some(spec) = api.get(rec) {
+        if Some(spec) := api.get(rec) {
             base := trim_slash(prov_types::text_of(spec, "base_url").bytes());
             return (rec, base);
         }
     }
     for kind in ["chat-completions", "responses", "messages"] {
-        if let Some(spec) = api.get(kind) {
+        if Some(spec) := api.get(kind) {
             base := trim_slash(prov_types::text_of(spec, "base_url").bytes());
             return (kind.to_string(), base);
         }
@@ -399,25 +399,25 @@ fn opencode_api_route(model: &json::Value) -> (string, string) {
 // OpenCode Go (`go == true`) or OpenCode Zen (`go == false`) `GET /models` parser.
 // Keeps only `chat` models (or entries without `type`) with wire protocols Borg speaks
 // (`chat-completions`, `responses`, `messages`, or omitted).
-pub fn parse_opencode_models(body: &[u8], go: bool) -> ModelEntry[] {
-    mut entries := ModelEntry[];
-    let Some(doc) = prov_types::parse_json(body) else {
+pub fn parse_opencode_models(body: &[u8], go: bool) -> []ModelEntry {
+    mut entries := []ModelEntry();
+    Some(doc) := prov_types::parse_json(body) else {
         return entries;
     };
-    let Some(data) = doc.get("data") else {
+    Some(data) := doc.get("data") else {
         return entries;
     };
-    let Some(arr) = data.as_array() else {
+    Some(arr) := data.as_array() else {
         return entries;
     };
     prefix := if go { "opencode-go/" } else { "opencode/" };
     provider := if go { "opencode-go" } else { "opencode" };
     for model in arr {
-        kind := prov_types::text_of(model, "type").bytes().trim().text();
+        kind := prov_types::text_of(model, "type").bytes().trim().to_text_lossy();
         if (kind.len() > 0) && (kind != "chat") {
             continue;
         }
-        raw_id := prov_types::text_of(model, "id").bytes().trim().text();
+        raw_id := prov_types::text_of(model, "id").bytes().trim().to_text_lossy();
         if raw_id.len() == 0 {
             continue;
         }
@@ -425,13 +425,13 @@ pub fn parse_opencode_models(body: &[u8], go: bool) -> ModelEntry[] {
         if (rec_api.len() > 0) && (rec_api != "chat-completions") && (rec_api != "responses") && (rec_api != "messages") {
             continue;
         }
-        mut label := prov_types::text_of(model, "name").bytes().trim().text();
+        mut label := prov_types::text_of(model, "name").bytes().trim().to_text_lossy();
         if label.len() == 0 {
-            label = raw_id.bytes().text();
+            label = raw_id.bytes().to_text_lossy();
         }
         mut ctx := prov_types::uint_of(model, "context_length") ?? 0;
         if ctx == 0 {
-            if let Some(lim) = model.get("limit") {
+            if Some(lim) := model.get("limit") {
                 ctx = prov_types::uint_of(lim, "context") ?? 0;
             }
         }
@@ -468,8 +468,8 @@ pub fn parse_opencode_models(body: &[u8], go: bool) -> ModelEntry[] {
     entries
 }
 
-pub fn default_mistral_vibe_models() -> ModelEntry[] {
-    mut out := ModelEntry[];
+pub fn default_mistral_vibe_models() -> []ModelEntry {
+    mut out := []ModelEntry();
     out.push(ModelEntry {
         id: "mistral-vibe/mistral-large-4-0".to_string(),
         provider: "mistral-vibe".to_string(),
@@ -477,7 +477,7 @@ pub fn default_mistral_vibe_models() -> ModelEntry[] {
         detail: "1M context · Mistral Vibe subscription".to_string(),
         context_window: 1048576,
         max_context_window: 0,
-        efforts: string["low".to_string(), "medium".to_string(), "high".to_string()],
+        efforts: []string["low".to_string(), "medium".to_string(), "high".to_string()],
         reasoning_mandatory: true,
         supports_images: 1,
         recommended_api: "chat-completions".to_string(),
@@ -491,7 +491,7 @@ pub fn default_mistral_vibe_models() -> ModelEntry[] {
         detail: "262k context · Mistral Vibe subscription".to_string(),
         context_window: 262144,
         max_context_window: 0,
-        efforts: string["none".to_string(), "high".to_string()],
+        efforts: []string["none".to_string(), "high".to_string()],
         reasoning_mandatory: false,
         supports_images: 1,
         recommended_api: "chat-completions".to_string(),
@@ -502,44 +502,44 @@ pub fn default_mistral_vibe_models() -> ModelEntry[] {
 }
 
 // Mistral Vibe `GET /v1/model-catalog?surface=vibe-code` parser, merged with the built-in Vibe models.
-pub fn parse_mistral_vibe_catalog(body: &[u8]) -> ModelEntry[] {
+pub fn parse_mistral_vibe_catalog(body: &[u8]) -> []ModelEntry {
     mut entries := default_mistral_vibe_models();
-    let Some(doc) = prov_types::parse_json(body) else {
+    Some(doc) := prov_types::parse_json(body) else {
         return entries;
     };
-    let Some(models) = doc.get("models") else {
+    Some(models) := doc.get("models") else {
         return entries;
     };
-    let Some(arr) = models.as_array() else {
+    Some(arr) := models.as_array() else {
         return entries;
     };
     for m in arr {
-        raw_id := prov_types::text_of(m, "id").bytes().trim().text();
+        raw_id := prov_types::text_of(m, "id").bytes().trim().to_text_lossy();
         if raw_id.len() == 0 {
             continue;
         }
-        if let Some(caps) = m.get("capabilities") {
-            if let Some(cc) = caps.get("completion_chat") {
+        if Some(caps) := m.get("capabilities") {
+            if Some(cc) := caps.get("completion_chat") {
                 if !(cc.as_bool() ?? true) {
                     continue;
                 }
             }
         }
-        full_id := if raw_id.starts_with("mistral-vibe/") { raw_id.bytes().text() } else { f"mistral-vibe/{raw_id}" };
-        mut label := prov_types::text_of(m, "label").bytes().trim().text();
+        full_id := if raw_id.starts_with("mistral-vibe/") { raw_id.bytes().to_text_lossy() } else { f"mistral-vibe/{raw_id}" };
+        mut label := prov_types::text_of(m, "label").bytes().trim().to_text_lossy();
         if label.len() == 0 {
-            label = raw_id.bytes().text();
+            label = raw_id.bytes().to_text_lossy();
         }
         ctx := prov_types::uint_of(m, "max_context_length") ?? 0;
         desc := prov_types::text_of(m, "description");
-        mut efforts := string[];
-        if let Some(params) = m.get("parameters") {
+        mut efforts := []string();
+        if Some(params) := m.get("parameters") {
             efforts = parse_string_list(params, b"reasoning");
         }
         mut img: i8 = -1;
-        if let Some(caps) = m.get("capabilities") {
-            if let Some(vis) = caps.get("vision") {
-                if let Some(b) = vis.as_bool() {
+        if Some(caps) := m.get("capabilities") {
+            if Some(vis) := caps.get("vision") {
+                if Some(b) := vis.as_bool() {
                     img = if b { 1 } else { 0 };
                 }
             }
@@ -547,7 +547,7 @@ pub fn parse_mistral_vibe_catalog(body: &[u8]) -> ModelEntry[] {
         mut found := false;
         for i in entries.len() {
             if entries[i].id == full_id {
-                entries[i].label = label.bytes().text();
+                entries[i].label = label.bytes().to_text_lossy();
                 if ctx > 0 {
                     entries[i].context_window = ctx;
                 }
@@ -596,9 +596,9 @@ fn entry_to_json(e: &ModelEntry) -> json::Value {
         o.set("max_context_window", prov_types::jint(e.max_context_window));
     }
     if e.efforts.len() > 0 {
-        mut ef := json::Value[];
+        mut ef := []json::Value();
         for s in &e.efforts {
-            ef.push(.Str(s.bytes().text()));
+            ef.push(.Str(s.bytes().to_text_lossy()));
         }
         o.set("supported_efforts", .Array(ef));
     }
@@ -621,18 +621,18 @@ fn entry_to_json(e: &ModelEntry) -> json::Value {
 }
 
 fn entry_from_json(v: &json::Value) -> ModelEntry? {
-    id := prov_types::text_of(v, "id").bytes().trim().text();
-    provider := prov_types::text_of(v, "provider").bytes().trim().text();
+    id := prov_types::text_of(v, "id").bytes().trim().to_text_lossy();
+    provider := prov_types::text_of(v, "provider").bytes().trim().to_text_lossy();
     if (id.len() == 0) || (provider.len() == 0) {
         return None;
     }
-    mut label := prov_types::text_of(v, "label").bytes().trim().text();
+    mut label := prov_types::text_of(v, "label").bytes().trim().to_text_lossy();
     if label.len() == 0 {
-        label = id.bytes().text();
+        label = id.bytes().to_text_lossy();
     }
     mut img: i8 = -1;
-    if let Some(si) = v.get("supports_images") {
-        if let Some(b) = si.as_bool() {
+    if Some(si) := v.get("supports_images") {
+        if Some(b) := si.as_bool() {
             img = if b { 1 } else { 0 };
         }
     }
@@ -652,25 +652,25 @@ fn entry_from_json(v: &json::Value) -> ModelEntry? {
     })
 }
 
-pub fn entries_to_json(entries: &ModelEntry[]) -> json::Value {
-    mut arr := json::Value[];
+pub fn entries_to_json(entries: &[ModelEntry]) -> json::Value {
+    mut arr := []json::Value();
     for e in entries {
         arr.push(entry_to_json(e));
     }
     .Array(arr)
 }
 
-pub fn load_cache(path: &[u8]) -> (u64, ModelEntry[]) {
-    mut out := ModelEntry[];
+pub fn load_cache(path: &[u8]) -> (u64, []ModelEntry) {
+    mut out := []ModelEntry();
     raw := fs::read(path) ?? return (0, out);
-    let Some(doc) = prov_types::parse_json(&raw) else {
+    Some(doc) := prov_types::parse_json(&raw) else {
         return (0, out);
     };
     fetched_ms := prov_types::uint_of(&doc, "fetched_ms") ?? 0;
-    if let Some(arr_v) = doc.get("entries") {
-        if let Some(arr) = arr_v.as_array() {
+    if Some(arr_v) := doc.get("entries") {
+        if Some(arr) := arr_v.as_array() {
             for item in arr {
-                if let Some(e) = entry_from_json(item) {
+                if Some(e) := entry_from_json(item) {
                     out.push(e);
                 }
             }
@@ -679,7 +679,7 @@ pub fn load_cache(path: &[u8]) -> (u64, ModelEntry[]) {
     (fetched_ms, out)
 }
 
-pub fn save_cache(path: &[u8], fetched_ms: u64, entries: &ModelEntry[]) {
+pub fn save_cache(path: &[u8], fetched_ms: u64, entries: &[ModelEntry]) {
     mut o := prov_types::JsonObject::new();
     o.set("fetched_ms", prov_types::jint(fetched_ms));
     o.set("entries", entries_to_json(entries));
@@ -689,23 +689,23 @@ pub fn save_cache(path: &[u8], fetched_ms: u64, entries: &ModelEntry[]) {
 
 // ---- Live HTTP fetchers ----------------------------------------------------------------------
 
-fn fetch_get(url: &[u8], api_key: &[u8]) -> u8[]? {
-    fetch_get_with(url, api_key, prov_types::Header[])
+fn fetch_get(url: &[u8], api_key: &[u8]) -> ([]u8)? {
+    fetch_get_with(url, api_key, []prov_types::Header())
 }
 
-fn fetch_get_with(url: &[u8], api_key: &[u8], extra: prov_types::Header[]) -> u8[]? {
-    mut headers := prov_types::Header[];
+fn fetch_get_with(url: &[u8], api_key: &[u8], extra: []prov_types::Header) -> ([]u8)? {
+    mut headers := []prov_types::Header();
     headers.push(prov_types::Header { name: "Accept".to_string(), value: "application/json".to_string() });
     headers.push(prov_types::Header { name: "User-Agent".to_string(), value: "BorgAgent/0.25".to_string() });
     if api_key.trim().len() > 0 {
-        headers.push(prov_types::Header { name: "Authorization".to_string(), value: f"Bearer {api_key.trim().text()}" });
+        headers.push(prov_types::Header { name: "Authorization".to_string(), value: f"Bearer {api_key.trim().to_text_lossy()}" });
     }
     for h in extra {
         headers.push(h);
     }
     req := prov_types::HttpRequest {
         method: "GET".to_string(),
-        url: url.text(),
+        url: url.to_text_lossy(),
         headers,
         body: "".to_string()
     };
@@ -714,13 +714,13 @@ fn fetch_get_with(url: &[u8], api_key: &[u8], extra: prov_types::Header[]) -> u8
     limits.read_timeout_ms = 10000;
     limits.max_body = 8388608;
     mut conn := match prov_router::send(&req, &limits) {
-        c: prov_router::Connection => c,
-        e: prov_router::NetError => { return None; }
+        Ok(c) => c,
+        Err(e) => { return None; }
     };
     status := conn.status();
     body := match conn.read_body() {
-        b: u8[] => b,
-        e: prov_router::NetError => {
+        Ok(b) => b,
+        Err(e) => {
             conn.close();
             return None;
         }
@@ -732,7 +732,7 @@ fn fetch_get_with(url: &[u8], api_key: &[u8], extra: prov_types::Header[]) -> u8
     Some(body)
 }
 
-pub fn fetch_openrouter(api_key: &[u8], base_override: &[u8], test_base: &[u8]) -> ModelEntry[]? {
+pub fn fetch_openrouter(api_key: &[u8], base_override: &[u8], test_base: &[u8]) -> ([]ModelEntry)? {
     base := if base_override.trim().len() > 0 { trim_slash(base_override) } else { OPENROUTER_DEFAULT_BASE.to_string() };
     url := prov_router::rebase_url(f"{base}/models".bytes(), test_base);
     body := fetch_get(url.bytes(), api_key)?;
@@ -743,7 +743,7 @@ pub fn fetch_openrouter(api_key: &[u8], base_override: &[u8], test_base: &[u8]) 
     Some(entries)
 }
 
-pub fn fetch_vercel(api_key: &[u8], base_override: &[u8], test_base: &[u8]) -> ModelEntry[]? {
+pub fn fetch_vercel(api_key: &[u8], base_override: &[u8], test_base: &[u8]) -> ([]ModelEntry)? {
     base := if base_override.trim().len() > 0 { trim_slash(base_override) } else { VERCEL_DEFAULT_BASE.to_string() };
     url := prov_router::rebase_url(f"{base}/models".bytes(), test_base);
     body := fetch_get(url.bytes(), api_key)?;
@@ -756,36 +756,36 @@ pub fn fetch_vercel(api_key: &[u8], base_override: &[u8], test_base: &[u8]) -> M
 
 // The ChatGPT/Codex subscription's models as the backend lists them for the account: listed
 // (not hidden) models with their reasoning levels, context window and image input.
-pub fn parse_codex_models(body: &[u8]) -> ModelEntry[] {
-    mut entries := ModelEntry[];
-    let Some(doc) = prov_types::parse_json(body) else {
+pub fn parse_codex_models(body: &[u8]) -> []ModelEntry {
+    mut entries := []ModelEntry();
+    Some(doc) := prov_types::parse_json(body) else {
         return entries;
     };
-    let Some(models) = doc.get("models") else {
+    Some(models) := doc.get("models") else {
         return entries;
     };
-    let Some(arr) = models.as_array() else {
+    Some(arr) := models.as_array() else {
         return entries;
     };
     for m in arr {
-        id := prov_types::text_of(m, "slug").bytes().trim().text();
+        id := prov_types::text_of(m, "slug").bytes().trim().to_text_lossy();
         if (id.len() == 0) || (prov_types::text_of(m, "visibility") != "list") {
             continue;
         }
-        mut efforts := string[];
-        if let Some(levels) = m.get("supported_reasoning_levels") {
-            if let Some(levels) = levels.as_array() {
+        mut efforts := []string();
+        if Some(levels) := m.get("supported_reasoning_levels") {
+            if Some(levels) := levels.as_array() {
                 for level in levels {
-                    effort := prov_types::text_of(level, "effort").bytes().trim().text();
+                    effort := prov_types::text_of(level, "effort").bytes().trim().to_text_lossy();
                     if effort.len() > 0 {
                         efforts.push(effort);
                     }
                 }
             }
         }
-        mut label := prov_types::text_of(m, "display_name").bytes().trim().text();
+        mut label := prov_types::text_of(m, "display_name").bytes().trim().to_text_lossy();
         if label.len() == 0 {
-            label = id.bytes().text();
+            label = id.bytes().to_text_lossy();
         }
         ctx := prov_types::uint_of(m, "context_window") ?? 0;
         modalities := parse_string_list(m, b"input_modalities");
@@ -816,13 +816,13 @@ pub fn parse_codex_models(body: &[u8]) -> ModelEntry[] {
     entries
 }
 
-pub fn fetch_codex(bearer: &[u8], account_id: &[u8], test_base: &[u8]) -> ModelEntry[]? {
+pub fn fetch_codex(bearer: &[u8], account_id: &[u8], test_base: &[u8]) -> ([]ModelEntry)? {
     if (bearer.trim().len() == 0) || (account_id.trim().len() == 0) {
         return None;
     }
     url := prov_router::rebase_url(f"{CODEX_MODELS_URL}?client_version={CODEX_CATALOG_ALL_MODELS}".bytes(), test_base);
-    mut extra := prov_types::Header[];
-    extra.push(prov_types::Header { name: "ChatGPT-Account-Id".to_string(), value: account_id.trim().text() });
+    mut extra := []prov_types::Header();
+    extra.push(prov_types::Header { name: "ChatGPT-Account-Id".to_string(), value: account_id.trim().to_text_lossy() });
     extra.push(prov_types::Header { name: "originator".to_string(), value: "borg".to_string() });
     body := fetch_get_with(url.bytes(), bearer, extra)?;
     entries := parse_codex_models(&body);
@@ -832,7 +832,7 @@ pub fn fetch_codex(bearer: &[u8], account_id: &[u8], test_base: &[u8]) -> ModelE
     Some(entries)
 }
 
-pub fn fetch_opencode_go(test_base: &[u8]) -> ModelEntry[]? {
+pub fn fetch_opencode_go(test_base: &[u8]) -> ([]ModelEntry)? {
     url := prov_router::rebase_url(OPENCODE_GO_CATALOG_URL.bytes(), test_base);
     body := fetch_get(url.bytes(), b"")?;
     entries := parse_opencode_models(&body, true);
@@ -842,7 +842,7 @@ pub fn fetch_opencode_go(test_base: &[u8]) -> ModelEntry[]? {
     Some(entries)
 }
 
-pub fn fetch_opencode_zen(test_base: &[u8]) -> ModelEntry[]? {
+pub fn fetch_opencode_zen(test_base: &[u8]) -> ([]ModelEntry)? {
     url := prov_router::rebase_url(OPENCODE_ZEN_CATALOG_URL.bytes(), test_base);
     body := fetch_get(url.bytes(), b"")?;
     entries := parse_opencode_models(&body, false);
@@ -852,7 +852,7 @@ pub fn fetch_opencode_zen(test_base: &[u8]) -> ModelEntry[]? {
     Some(entries)
 }
 
-pub fn fetch_mistral_vibe(api_key: &[u8], test_base: &[u8]) -> ModelEntry[]? {
+pub fn fetch_mistral_vibe(api_key: &[u8], test_base: &[u8]) -> ([]ModelEntry)? {
     if api_key.trim().len() == 0 {
         return None;
     }

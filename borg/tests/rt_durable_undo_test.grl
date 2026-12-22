@@ -53,11 +53,11 @@ fn check(t: &mut Tally, ok: bool, what: &str) {
 
 fn report(t: &mut Tally, what: &str, r: BorgError!()) {
     match r {
-        e: BorgError => {
+        Err(e) => {
             t.failed += 1;
             println(f"FAIL {what}: {e.show()}");
         },
-        ok: () => { _ := ok; }
+        Ok(()) => {}
     }
 }
 
@@ -78,15 +78,15 @@ fn sid(n: u8) -> SessionId {
     SessionId { uuid: Uuid::v7(1700000000000 + n.u64(), noise[0..10]).expect("v7 succeeds") }
 }
 
-fn pattern(n: u64, salt: u64) -> u8[] {
-    mut out := u8[];
+fn pattern(n: u64, salt: u64) -> []u8 {
+    mut out := []u8();
     for i in n {
         out.push(((i * 7 + salt) % 251).wrap_u8());
     }
     out
 }
 
-fn read_file(path: &str) -> u8[]? {
+fn read_file(path: &str) -> ([]u8)? {
     data := fs::read(path.bytes()) ?? return None;
     Some(data)
 }
@@ -108,10 +108,10 @@ fn write_file(path: &str, data: &[u8], mode: u32) -> bool {
 
 fn failed_with<T>(r: BorgError!T, kind: ErrorKind) -> bool {
     match r {
-        e: BorgError => {
+        Err(e) => {
             return e.kind == kind;
         },
-        v: T => {
+        Ok(v) => {
             _ := v;
             return false;
         }
@@ -155,7 +155,7 @@ fn sessions(t: &mut Tally, st: &DurableStore) -> BorgError!() {
     );
     child := st.get_session(&b)?;
     mut parent_ok := false;
-    if let Some(p) = child.parent {
+    if Some(p) := child.parent {
         parent_ok = p.eq(&a);
     }
     check(t, parent_ok, "get_session parent");
@@ -557,7 +557,7 @@ fn kill_and_reap(proc: &ffi_sys::BorgProc) -> bool {
     status.state == ffi_sys::BORG_PROC_SIGNALED && status.code == 9
 }
 
-fn find(rs: &RecoveredEffect[], id: &str) -> u64? {
+fn find(rs: &[RecoveredEffect], id: &str) -> u64? {
     for i, r in rs {
         if r.handle.effect_id == id {
             return Some(i);
@@ -590,11 +590,11 @@ fn present<T>(v: &(T?)) -> bool {
 
 fn rejected(r: borg_state_machines::TransitionError!EffectState) -> bool {
     match r {
-        e: borg_state_machines::TransitionError => {
+        Err(e) => {
             _ := e;
             return true;
         },
-        s: EffectState => {
+        Ok(s) => {
             _ := s;
             return false;
         }
@@ -732,7 +732,7 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
     reused := ProcessIdentity {
         pid,
         start_ticks: live.start_ticks + 1,
-        boot_id: live.boot_id.bytes().text(),
+        boot_id: live.boot_id.bytes().to_text_lossy(),
     };
     rt_durable::effect_mark_executing_as(st, &mut forged, Some(reused))?;
     mut captured := false;
@@ -1087,8 +1087,8 @@ fn main() -> u64 {
     fs::write(blocker.bytes(), b"x") ?? ();
     mut open_enotdir := false;
     match DurableStore::open(blocker.bytes()) {
-        bad_st: DurableStore => {},
-        e: BorgError => {
+        Ok(bad_st) => {},
+        Err(e) => {
             open_enotdir = (e.kind == .Io) && e.message.contains("ENOTDIR") && !rt_durable::is_disk_full_error(&e);
         }
     }

@@ -1,4 +1,5 @@
 module ui_sessions;
+use mem;
 use strings;
 use ui_team;
 use fs;
@@ -43,18 +44,18 @@ fn open_client() -> u64 {
 fn open_external(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) { return; }
     argv := if borg_paths::windows() {
-        ["explorer.exe".bytes().copy(), url.bytes().copy()]
+        ["explorer.exe".bytes().to_vec(), url.bytes().to_vec()]
     } else {
-        ["/bin/sh".bytes().copy(), "-c".bytes().copy(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().copy(), "sh".bytes().copy(), url.bytes().copy()]
+        ["/bin/sh".bytes().to_vec(), "-c".bytes().to_vec(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().to_vec(), "sh".bytes().to_vec(), url.bytes().to_vec()]
     };
     match process::spawn(&argv) {
-        c: process::Child => {
+        Ok(c) => {
             match c.wait() {
-                s: process::Status => {},
-                e: process::Error => {}
+                Ok(s) => {},
+                Err(e) => {}
             }
         },
-        e: process::Error => {}
+        Err(e) => {}
     }
 }
 
@@ -77,19 +78,19 @@ pub struct Approval {
     pub tool: string,
     pub title: string,
     pub detail: string,
-    token: u8[],
+    token: []u8,
     expires: u64
 }
 
 pub struct Browser {
-    pub approvals: Approval[] = [],
+    pub approvals: []Approval = [],
     serial: u64 = 0,
     client: u64,
     conn: net_tunnel::Conn,
     gen: u64 = 0,
-    buffer: u8[],
-    pub rows: Row[],
-    pub team: ui_team::Agent[] = [],
+    buffer: []u8,
+    pub rows: []Row,
+    pub team: []ui_team::Agent = [],
     pub images: ui_images::Cache,
     pub transcript: ui_transcript::Transcript,
     pub cursor: u64 = 0,
@@ -99,18 +100,18 @@ pub struct Browser {
     pub running: bool = false,
     pub turn_state: u16 = 0,
     pub running_since_ms: u64 = 0,
-    pub model: string = "".text(),
-    pub effort: string = "".text(),
-    pub cwd: string = "".text(),
+    pub model: string = "".to_string(),
+    pub effort: string = "".to_string(),
+    pub cwd: string = "".to_string(),
     pub access: i64 = -1,
     pub context_used: u64 = 0,
     pub context_max: u64 = 0,
-    pub checkpoint: string = "".text(),
+    pub checkpoint: string = "".to_string(),
     last_tick_s: u64 = 0,
     pub billing: string,
     status_id: [16]u8 = [0; 16],
     status_due: u64 = 0,
-    status_buf: u8[] = [],
+    status_buf: []u8 = [],
     status_total: u64 = 0,
     pub pending: bool = false,
     upload: ui_attachment::Upload? = None,
@@ -125,7 +126,7 @@ pub struct Browser {
     cell: bool = false,
     accepted: bool = false,
     total: u64 = 0,
-    reply: u8[],
+    reply: []u8,
     turn: u64 = 0,
     know_turn: bool = false,
     command: [16]u8 = [0; 16],
@@ -134,7 +135,7 @@ pub struct Browser {
     pub provider: string,
     account_id: [16]u8,
     account_method: string,
-    account_buf: u8[],
+    account_buf: []u8,
     account_total: u64,
     account_waiting: bool,
     account_due: u64,
@@ -143,7 +144,7 @@ pub struct Browser {
     pub dirty: bool = true
 }
 
-fn encode_extension(cmd: &[u8], target: borg_types::Uuid, extension: &[u8], action: &str, payload: &[u8]) -> borg_proto::Status!u8[] {
+fn encode_extension(cmd: &[u8], target: borg_types::Uuid, extension: &[u8], action: &str, payload: &[u8]) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     r := borg_proto::InvokeExtensionBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd)?;
@@ -152,7 +153,7 @@ fn encode_extension(cmd: &[u8], target: borg_types::Uuid, extension: &[u8], acti
     r.set_action(&mut b, action.bytes())?;
     r.set_payload(&mut b, payload)?;
     b.finish(borg_proto::Kind::InvokeExtension.u8().u64())?;
-    b.bytes().copy()
+    b.bytes().to_vec()
 }
 
 fn rejection(e: &ffi_client::BorgClientEvent) -> string {
@@ -195,12 +196,12 @@ impl Browser {
                 return None;
             }
         }
-        Some(Browser { images: ui_images::Cache::new(), client: c, conn: connection(-1), buffer: u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
-            review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: u8[],
+        Some(Browser { images: ui_images::Cache::new(), client: c, conn: connection(-1), buffer: []u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
+            review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: []u8(),
             review_cwd: "".to_string(), review_runtime: "".to_string(), review_code: "".to_string(),
-            rows: Row[], billing: "".text(), transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(),
+            rows: []Row(), billing: "".to_string(), transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(),
             accounts: ui_accounts::new(), provider: "".to_string(), account_id: [0; 16], account_method: "".to_string(),
-            account_buf: u8[], account_total: 0, account_waiting: false, account_due: 0, account_deadline: 0, login_due: 0, .. })
+            account_buf: []u8(), account_total: 0, account_waiting: false, account_due: 0, account_deadline: 0, login_due: 0, .. })
     }
 
     // Welcome replays requests for all sessions. Copy the event before polling again.
@@ -233,7 +234,7 @@ impl Browser {
         self.serial += 1;
         self.approvals.push(Approval { session, id, serial: self.serial, turn: a.turn_id(), risk: a.risk().u16(),
             tool: a.tool_name().to_string(), title: a.title().to_string(), detail: a.detail().to_string(),
-            token: a.confirmation_token().copy(), expires: a.expires_at_ms() });
+            token: a.confirmation_token().to_vec(), expires: a.expires_at_ms() });
         self.dirty = true;
         true
     }
@@ -257,7 +258,7 @@ impl Browser {
         i := self.first_approval(&self.active) ?? return;
         a := &self.approvals[i];
         decision := if allow { borg_proto::APPROVAL_DECISION_APPROVE_ONCE } else { borg_proto::APPROVAL_DECISION_DENY };
-        mut cmd := u8[0; 16];
+        mut cmd := []u8[0; 16];
         rc := unsafe { ffi_client::borg_client_approve_action(self.client, a.session.as_slice().cptr(), a.id.as_slice().cptr(),
             decision.u32(), &a.token, CPtr::null(), net_tunnel::wall_ms(), cmd.cptr_mut()) };
         if self.queued(rc, &cmd, false) { self.approvals.remove(i); }
@@ -358,7 +359,7 @@ impl Browser {
             }
             self.account_waiting = false;
             self.account_method = "".to_string();
-            self.account_buf = u8[];
+            self.account_buf = []u8();
             self.account_total = 0;
             self.account_due = 0;
             for i in 16 { self.account_id[i] = 0; }
@@ -403,7 +404,7 @@ impl Browser {
 
     fn remove_custom_provider(&mut self, provider_id: &str) {
         if !self.begin_account_switch() { return; }
-        payload := json::to_text(&json::Value::Object(json::Member[
+        payload := json::to_text(&json::Value::Object([]json::Member[
             json::Member { key: "id".to_string(), value: json::Value::Str(provider_id.to_string()) }
         ]));
         self.account_call("accounts.custom_provider.remove", &payload);
@@ -414,7 +415,7 @@ impl Browser {
             self.accounts.provider_blocked("Wait for the current login change to finish.");
             return;
         }
-        mut fields := json::Member[
+        mut fields := []json::Member[
             json::Member { key: "id".to_string(), value: json::Value::Str(r.id.to_string()) },
             json::Member { key: "name".to_string(), value: json::Value::Str(r.name.to_string()) },
             json::Member { key: "base_url".to_string(), value: json::Value::Str(r.base_url.to_string()) },
@@ -423,9 +424,9 @@ impl Browser {
         if r.original.len() > 0 {
             fields.push(json::Member { key: "original".to_string(), value: json::Value::Str(r.original.to_string()) });
         } else if r.models.len() > 0 {
-            mut models := json::Value[];
+            mut models := []json::Value();
             for m in &r.models {
-                models.push(json::Value::Object(json::Member[
+                models.push(json::Value::Object([]json::Member[
                     json::Member { key: "id".to_string(), value: json::Value::Str(m.to_string()) }
                 ]));
             }
@@ -456,7 +457,7 @@ impl Browser {
             if self.accounts.signin_draft_active() { self.accounts.signin_draft_blocked("Wait for the current login change to finish."); }
             return;
         }
-        mut fields := json::Member[
+        mut fields := []json::Member[
             json::Member { key: "lane".to_string(), value: json::Value::Str(r.lane.to_string()) }
         ];
         if r.account.len() > 0 {
@@ -473,7 +474,7 @@ impl Browser {
     fn retire_account_request(&mut self) {
         self.account_waiting = false;
         self.account_method = "".to_string();
-        self.account_buf = u8[];
+        self.account_buf = []u8();
         self.account_total = 0;
         self.account_due = 0;
         self.account_deadline = 0;
@@ -517,7 +518,7 @@ impl Browser {
                 return;
             }
         }
-        fields := json::Member[
+        fields := []json::Member[
             json::Member { key: "code".to_string(), value: json::Value::Str(code.to_string()) }
         ];
         payload := json::to_text(&json::Value::Object(fields));
@@ -597,7 +598,7 @@ impl Browser {
             return;
         }
         mut method := "accounts.add_key".to_string();
-        mut fields := json::Member[
+        mut fields := []json::Member[
             json::Member { key: "lane".to_string(), value: json::Value::Str(r.lane.to_string()) },
             json::Member { key: "kind".to_string(), value: json::Value::Str(r.kind.to_string()) },
             json::Member { key: "account".to_string(), value: json::Value::Str(r.account.to_string()) },
@@ -605,7 +606,7 @@ impl Browser {
         ];
         if r.custom {
             method = "accounts.custom_key.add".to_string();
-            fields = json::Member[
+            fields = []json::Member[
                 json::Member { key: "provider_id".to_string(), value: json::Value::Str(r.provider_id.to_string()) },
                 json::Member { key: "name".to_string(), value: json::Value::Str(r.account.to_string()) },
                 json::Member { key: "api_key".to_string(), value: json::Value::Str(r.api_key.to_string()) }
@@ -619,8 +620,8 @@ impl Browser {
         if self.account_waiting { return false; }
         cmd := net_tunnel::uuid_v7();
         data := match encode_extension(&cmd, borg_types::Uuid::nil(), b"borg.control", method, payload.bytes()) {
-            r: u8[] => r,
-            e: borg_proto::Status => {
+            Ok(r) => r,
+            Err(e) => {
                 self.accounts.fail("Cannot encode accounts request");
                 self.dirty = true;
                 return false;
@@ -635,7 +636,7 @@ impl Browser {
         }
         for i in 16 { self.account_id[i] = cmd[i]; }
         self.account_method = method.to_string();
-        self.account_buf = u8[];
+        self.account_buf = []u8();
         self.account_total = 0;
         self.account_waiting = true;
         self.account_due = 0;
@@ -648,7 +649,7 @@ impl Browser {
         if !self.account_waiting { return; }
         self.account_waiting = false;
         self.account_method = "".to_string();
-        self.account_buf = u8[];
+        self.account_buf = []u8();
         self.account_total = 0;
         self.account_due = 0;
         self.login_due = 0;
@@ -657,13 +658,13 @@ impl Browser {
     }
 
     fn finish_account(&mut self, wire: &[u8]) {
-        method := self.account_method.replace("".to_string());
+        method := mem::replace(&mut self.account_method, "".to_string());
         self.account_waiting = false;
-        self.account_buf = u8[];
+        self.account_buf = []u8();
         self.account_total = 0;
         doc := match json::parse(wire) {
-            v: json::Value => v,
-            e: json::Error => {
+            Ok(v) => v,
+            Err(e) => {
                 self.accounts.fail("Unreadable accounts reply from borgd");
                 self.dirty = true;
                 return;
@@ -691,7 +692,7 @@ impl Browser {
             self.dirty = true;
             return;
         }
-        let Some(result) = doc.get("result") else {
+        Some(result) := doc.get("result") else {
             self.accounts.fail("Unreadable accounts reply from borgd");
             self.account_due = 0;
             self.login_due = 0;
@@ -756,12 +757,12 @@ impl Browser {
             return;
         }
         path := match fs::current_dir() {
-            p: fs::Path => borg_paths::slash(p.bytes),
-            e: fs::Error => { self.fail("Cannot read current directory"); return; }
+            Ok(p) => borg_paths::slash(p.bytes),
+            Err(e) => { self.fail("Cannot read current directory"); return; }
         };
         if path.len() == 0 || !path.is_utf8() { self.fail("Invalid current directory"); return; }
         cwd := ffi_client::cstring(&path);
-        mut cmd := u8[0; 16];
+        mut cmd := []u8[0; 16];
         unset := CPtr::null();
         rc := unsafe { ffi_client::borg_client_create_session(self.client, cwd.cptr(), unset, unset, unset, unset,
             net_tunnel::wall_ms(), cmd.cptr_mut()) };
@@ -804,7 +805,7 @@ impl Browser {
         if upload.finishing {
             if receipt != borg_types::hex_encode(&upload.hash) { return self.fail("Unexpected image receipt"); }
             body := ffi_client::cstring(upload.text.bytes());
-            mut cmd := u8[0; 16];
+            mut cmd := []u8[0; 16];
             rc := unsafe { ffi_client::borg_client_send_prompt(self.client, upload.session.as_slice().cptr(),
                 body.cstr(), upload.hash.cptr(), 1, net_tunnel::wall_ms(), cmd.cptr_mut()) };
             return self.queued(rc, &cmd, false);
@@ -834,7 +835,7 @@ impl Browser {
         if text.bytes().len() > 60000 { return self.fail("Message exceeds 60000 bytes"); }
         now := net_tunnel::wall_ms();
         body := ffi_client::cstring(text.bytes());
-        mut cmd := u8[0; 16];
+        mut cmd := []u8[0; 16];
         rc := unsafe {
             sid := target.as_slice().cptr();
             if stop {
@@ -923,7 +924,7 @@ impl Browser {
             self.cancel_review();
             return self.fail("Review the cell again before running");
         }
-        token := self.token.replace("".to_string());
+        token := mem::replace(&mut self.token, "".to_string());
         self.cancel_review();
         self.invoke(target, "run", token.bytes())
     }
@@ -965,8 +966,8 @@ impl Browser {
         self.status_due = 0;
         self.status_buf.clear();
         self.status_total = 0;
-        self.billing = "".text();
-        self.checkpoint = "".text();
+        self.billing = "".to_string();
+        self.checkpoint = "".to_string();
     }
 
     // Read-only and independent from the pending send/approval command.
@@ -998,51 +999,51 @@ impl Browser {
         result := doc.get("result") ?? return;
         sid := (result.get("session_id") ?? return).as_str() ?? return;
         if sid != self.active.format() { return; }
-        if let Some(p) = result.get("provider") {
-            if let Some(ps) = p.as_str() {
+        if Some(p) := result.get("provider") {
+            if Some(ps) := p.as_str() {
                 if ps != self.provider { self.provider = ps.to_string(); self.dirty = true; }
             }
         }
-        if let Some(m) = result.get("model") {
-            if let Some(ms) = m.as_str() {
+        if Some(m) := result.get("model") {
+            if Some(ms) := m.as_str() {
                 if ms.len() > 0 && ms != self.model { self.model = ms.to_string(); self.dirty = true; }
             }
         }
-        if let Some(ef) = result.get("effort") {
-            if let Some(es) = ef.as_str() {
+        if Some(ef) := result.get("effort") {
+            if Some(es) := ef.as_str() {
                 if es != self.effort { self.effort = es.to_string(); self.dirty = true; }
             }
         }
-        if let Some(ac) = result.get("access") {
-            if let Some(av) = ac.as_i64() {
+        if Some(ac) := result.get("access") {
+            if Some(av) := ac.as_i64() {
                 if av != self.access { self.access = av; self.dirty = true; }
             }
         }
-        if let Some(cu) = result.get("context_used") {
-            if let Some(cv) = cu.as_i64() {
+        if Some(cu) := result.get("context_used") {
+            if Some(cv) := cu.as_i64() {
                 u := cv.max(0).u64();
                 if u != self.context_used { self.context_used = u; self.dirty = true; }
             }
         }
-        if let Some(cm) = result.get("context_max") {
-            if let Some(cv) = cm.as_i64() {
+        if Some(cm) := result.get("context_max") {
+            if Some(cv) := cm.as_i64() {
                 u := cv.max(0).u64();
                 if u != self.context_max { self.context_max = u; self.dirty = true; }
             }
         }
-        if let Some(cp) = result.get("checkpoint") {
-            if let Some(cs) = cp.as_str() {
+        if Some(cp) := result.get("checkpoint") {
+            if Some(cs) := cp.as_str() {
                 if cs != self.checkpoint { self.checkpoint = cs.to_string(); self.dirty = true; }
             }
         }
-        if let Some(ts) = result.get("turn_state") {
-            if let Some(tv) = ts.as_i64() {
+        if Some(ts) := result.get("turn_state") {
+            if Some(tv) := ts.as_i64() {
                 st := tv.max(0).u16();
                 if st != self.turn_state { self.turn_state = st; self.dirty = true; }
             }
         }
-        if let Some(ta) = result.get("turn_active") {
-            if let Some(tv) = ta.as_bool() {
+        if Some(ta) := result.get("turn_active") {
+            if Some(tv) := ta.as_bool() {
                 if tv && !self.running {
                     self.running = true;
                     if self.running_since_ms == 0 { self.running_since_ms = net_tunnel::wall_ms(); }
@@ -1055,8 +1056,8 @@ impl Browser {
             }
         }
         bval := match result.get("turn_billing") { Some(x) => Some(x), None => result.get("next_billing") };
-        if let Some(lv) = bval {
-            if let Some(label) = lv.as_str() {
+        if Some(lv) := bval {
+            if Some(label) := lv.as_str() {
                 if label.len() <= 96 && label != self.billing {
                     self.billing = label.to_string();
                     self.dirty = true;
@@ -1094,7 +1095,7 @@ impl Browser {
                 self.status_buf.append(data[have - offset..data.len()]);
             }
             if self.status_buf.len() == total {
-                body := self.status_buf.replace(u8[]);
+                body := mem::replace(&mut self.status_buf, []u8());
                 self.read_status(&body);
             }
             return true;
@@ -1117,7 +1118,7 @@ impl Browser {
                 self.account_buf.append(data[have - offset..data.len()]);
             }
             if self.account_buf.len() == total {
-                wire := self.account_buf.replace(u8[]);
+                wire := mem::replace(&mut self.account_buf, []u8());
                 self.finish_account(&wire);
             }
             return true;
@@ -1191,7 +1192,7 @@ impl Browser {
         } else { 0 };
         self.model = self.rows[self.cursor].model.to_string();
         self.cwd = self.rows[self.cursor].cwd.to_string();
-        self.effort = "".text();
+        self.effort = "".to_string();
         self.access = -1;
         self.context_used = 0;
         self.context_max = 0;
@@ -1209,7 +1210,7 @@ impl Browser {
     fn refresh(&mut self) -> bool {
         mut ptr: CPtr = CPtr::null();
         mut n := ffi_client::SizeOut { val: 0 };
-        mut cached := ffi_client::BorgCachedSession[];
+        mut cached := []ffi_client::BorgCachedSession();
         unsafe {
             if ffi_client::borg_client_cached_sessions(self.client, &mut ptr, &mut n) != 0 { return false; }
             if n.val > 0 { cached = ptr.to_vec<ffi_client::BorgCachedSession>(n.val); }
@@ -1221,7 +1222,7 @@ impl Browser {
             if row.archived != 0 || row.summary_len == 0 { continue; }
             data := unsafe { row.summary.to_vec<u8>(row.summary_len) };
             id := borg_types::Uuid { bytes: row.session_id };
-            if let Some(item) = summary(&data, id) {
+            if Some(item) := summary(&data, id) {
                 if id.eq(&selected) { self.cursor = self.rows.len(); }
                 if id.eq(&self.active) {
                     if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }
@@ -1370,7 +1371,7 @@ impl Browser {
                     if self.first_approval(&sid).is_some() {
                         data := e.capnp.to_vec<u8>(e.capnp_len);
                         if resolved(&data) {
-                            while let Some(i) = self.first_approval(&sid) { self.approvals.remove(i); }
+                            while Some(i) := self.first_approval(&sid) { self.approvals.remove(i); }
                         }
                     }
                     summaries = true;

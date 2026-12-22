@@ -436,8 +436,8 @@ pub extern "C" lib "borg_client" fn borg_client_cached_blocks(
 ) -> i32;
 
 // `text` plus the NUL terminator a `CStr` / string `CPtr` parameter needs.
-pub fn cstring(text: &[u8]) -> u8[] {
-    mut out := u8[];
+pub fn cstring(text: &[u8]) -> []u8 {
+    mut out := []u8();
     for b in text {
         out.push(b);
     }
@@ -446,6 +446,6 @@ pub fn cstring(text: &[u8]) -> u8[] {
 }
 
 // The library's message for a status code.
-pub fn strerror(code: i32) -> u8[] {
-    unsafe { (borg_client_strerror(code).to_bytes() ?? u8[]) }
+pub fn strerror(code: i32) -> []u8 {
+    unsafe { (borg_client_strerror(code).to_bytes() ?? []u8()) }
 }

@@ -3,6 +3,7 @@
 // framing + HPACK) and an FCM HTTP v1 client (RS256 OAuth2 assertion, HTTP/1.1), both over
 // borg_tls and both non-blocking so the relay can step them inside its poll loop.
 module net_push;
+use mem;
 use ffi_push;
 use net_http;
 use net_tunnel;
@@ -28,24 +29,24 @@ const FCM_SCOPE: string = "https://www.googleapis.com/auth/firebase.messaging";
 pub const JWT_REFRESH_SEC: u64 = 3000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 10000;
 
-fn own(s: &[u8]) -> u8[] {
+fn own(s: &[u8]) -> []u8 {
     net_tunnel::own(s)
 }
 
 // ---- borg_wake envelope ---------------------------------------------------------------------
 
 // Seals `payload` for one device; returns the 118-character base64url blob.
-pub fn seal_wake(psk: &[u8], device_id: &[u8], payload: ffi_push::BorgPushWakePayload) -> PushError!u8[] {
+pub fn seal_wake(psk: &[u8], device_id: &[u8], payload: ffi_push::BorgPushWakePayload) -> PushError![]u8 {
     if (psk.len() != 32) || (device_id.len() != 16) {
         return PushError::Seal;
     }
-    mut blob := u8[0; ffi_push::BORG_WAKE_BLOB_LEN];
+    mut blob := []u8[0; ffi_push::BORG_WAKE_BLOB_LEN];
     mut n := ffi_push::SizeOut { val: 0 };
     mut rc := unsafe { ffi_push::borg_push_seal_wake(psk.cptr(), device_id.cptr(), payload, &mut blob, &mut n) };
     if (rc != 0) || (n.val != ffi_push::BORG_WAKE_BLOB_LEN) {
         return PushError::Seal;
     }
-    mut text := u8[0; ffi_push::BORG_WAKE_B64_LEN + 1];
+    mut text := []u8[0; ffi_push::BORG_WAKE_B64_LEN + 1];
     unsafe {
         rc = ffi_push::borg_b64url_encode(&blob, &mut text, &mut n);
     }
@@ -71,7 +72,7 @@ pub fn open_wake(psk: &[u8], device_id: &[u8], b64: &[u8]) -> PushError!ffi_push
 }
 
 // The routing host id visible in a blob (version byte, then host_id): all a relay may read.
-pub fn wake_host_id(b64: &[u8]) -> u8[]? {
+pub fn wake_host_id(b64: &[u8]) -> ([]u8)? {
     if b64.len() != ffi_push::BORG_WAKE_B64_LEN {
         return None;
     }
@@ -101,46 +102,46 @@ fn valid_token(t: &[u8]) -> bool {
 // Where to dial (`addr` host:port), the HTTP authority, the TLS name to verify and an optional
 // CA bundle (empty: system store).
 pub struct Endpoint {
-    pub addr: u8[],
-    pub authority: u8[],
-    pub sni: u8[],
-    pub ca_file: u8[]
+    pub addr: []u8,
+    pub authority: []u8,
+    pub sni: []u8,
+    pub ca_file: []u8
 }
 
 pub fn endpoint(host: &[u8], port: u64) -> Endpoint {
     mut addr := own(host);
     addr.push(b':');
     net_tunnel::push_dec(&mut addr, port);
-    Endpoint { addr, authority: own(host), sni: own(host), ca_file: u8[] }
+    Endpoint { addr, authority: own(host), sni: own(host), ca_file: []u8() }
 }
 
 pub struct ApnsConfig {
     pub endpoint: Endpoint,
-    pub key_pem: u8[],
-    pub key_id: u8[],
-    pub team_id: u8[],
-    pub topic: u8[]
+    pub key_pem: []u8,
+    pub key_id: []u8,
+    pub team_id: []u8,
+    pub topic: []u8
 }
 
 // Caches the ES256 provider token for up to JWT_REFRESH_SEC.
 pub struct ApnsSigner {
     pub cfg: ApnsConfig,
-    pub jwt: u8[],
+    pub jwt: []u8,
     pub iat_sec: u64
 }
 
 impl ApnsSigner {
     pub fn new(cfg: ApnsConfig) -> ApnsSigner {
-        ApnsSigner { cfg, jwt: u8[], iat_sec: 0 }
+        ApnsSigner { cfg, jwt: []u8(), iat_sec: 0 }
     }
 
-    pub fn bearer(&mut self, now_sec: u64) -> PushError!u8[] {
+    pub fn bearer(&mut self, now_sec: u64) -> PushError![]u8 {
         if (self.jwt.len() > 0) && (now_sec >= self.iat_sec) && (now_sec - self.iat_sec < JWT_REFRESH_SEC) {
-            return self.jwt.copy();
+            return self.jwt.clone();
         }
         team := net_tunnel::cz(self.cfg.team_id[..]);
         kid := net_tunnel::cz(self.cfg.key_id[..]);
-        mut out := u8[0; ffi_push::BORG_JWT_MAX_LEN];
+        mut out := []u8[0; ffi_push::BORG_JWT_MAX_LEN];
         mut n := ffi_push::SizeOut { val: 0 };
         rc := unsafe { ffi_push::borg_jwt_sign_apns_es256(&self.cfg.key_pem, team.cstr(), kid.cstr(), now_sec, &mut out, &mut n) };
         if rc != 0 {
@@ -148,26 +149,26 @@ impl ApnsSigner {
         }
         self.jwt = own(out[..n.val]);
         self.iat_sec = now_sec;
-        self.jwt.copy()
+        self.jwt.clone()
     }
 }
 
 pub struct FcmConfig {
     pub endpoint: Endpoint,
     pub token_endpoint: Endpoint,
-    pub token_path: u8[],
-    pub token_uri: u8[],
-    pub key_pem: u8[],
-    pub client_email: u8[],
-    pub project: u8[]
+    pub token_path: []u8,
+    pub token_uri: []u8,
+    pub key_pem: []u8,
+    pub client_email: []u8,
+    pub project: []u8
 }
 
 // RS256 OAuth2 JWT-bearer assertion for the service account.
-fn fcm_assertion(cfg: &FcmConfig, now_sec: u64) -> PushError!u8[] {
+fn fcm_assertion(cfg: &FcmConfig, now_sec: u64) -> PushError![]u8 {
     email := net_tunnel::cz(cfg.client_email[..]);
     aud := net_tunnel::cz(cfg.token_uri[..]);
     scope := net_tunnel::cz(FCM_SCOPE.bytes());
-    mut out := u8[0; ffi_push::BORG_JWT_MAX_LEN];
+    mut out := []u8[0; ffi_push::BORG_JWT_MAX_LEN];
     mut n := ffi_push::SizeOut { val: 0 };
     rc := unsafe { ffi_push::borg_jwt_sign_fcm_rs256(&cfg.key_pem, email.cstr(), aud.cstr(), scope.cstr(), now_sec, now_sec + 3600, &mut out, &mut n) };
     if rc != 0 {
@@ -179,19 +180,19 @@ fn fcm_assertion(cfg: &FcmConfig, now_sec: u64) -> PushError!u8[] {
 // Caches the OAuth2 access token between sends.
 pub struct FcmClient {
     pub cfg: FcmConfig,
-    pub access_token: u8[],
+    pub access_token: []u8,
     expires_sec: u64
 }
 
 impl FcmClient {
     pub fn new(cfg: FcmConfig) -> FcmClient {
-        FcmClient { cfg, access_token: u8[], expires_sec: 0 }
+        FcmClient { cfg, access_token: []u8(), expires_sec: 0 }
     }
 
     // Keeps the access token a finished job obtained.
     pub fn adopt(&mut self, job: &PushJob) {
         if job.access_token.len() > 0 {
-            self.access_token = job.access_token.copy();
+            self.access_token = job.access_token.clone();
             self.expires_sec = job.access_expires_sec;
         }
     }
@@ -200,7 +201,7 @@ impl FcmClient {
 // ---- Payloads -------------------------------------------------------------------------------
 
 // APNs body: wake the app's extension; the only Borg data is the sealed blob.
-fn apns_payload(wake_b64: &[u8]) -> u8[] {
+fn apns_payload(wake_b64: &[u8]) -> []u8 {
     mut out := own(b"{\"aps\":{\"mutable-content\":1,\"content-available\":1},\"borg_wake\":\"");
     out.append(wake_b64);
     out.append(b"\"}");
@@ -208,7 +209,7 @@ fn apns_payload(wake_b64: &[u8]) -> u8[] {
 }
 
 // FCM HTTP v1 data-only message.
-fn fcm_payload(device_token: &[u8], wake_b64: &[u8]) -> u8[] {
+fn fcm_payload(device_token: &[u8], wake_b64: &[u8]) -> []u8 {
     mut out := own(b"{\"message\":{\"token\":\"");
     out.append(device_token);
     out.append(b"\",\"data\":{\"borg_wake\":\"");
@@ -233,15 +234,15 @@ pub const H2_END_HEADERS: u8 = 4;
 const H2_PADDED: u8 = 8;
 const H2_PRIORITY: u8 = 32;
 
-pub fn h2_frame(kind: u8, flags: u8, stream: u64, payload: &[u8]) -> u8[] {
+pub fn h2_frame(kind: u8, flags: u8, stream: u64, payload: &[u8]) -> []u8 {
     n := payload.len();
-    mut out := u8[(n >> 16).wrap_u8(), (n >> 8).wrap_u8(), n.wrap_u8(), kind, flags];
+    mut out := []u8[(n >> 16).wrap_u8(), (n >> 8).wrap_u8(), n.wrap_u8(), kind, flags];
     net_tunnel::put_be32(&mut out, stream & 0x7fffffff);
     out.append(payload);
     out
 }
 
-fn hpack_int(out: &mut u8[], first: u8, prefix_bits: u64, v: u64) {
+fn hpack_int(out: &mut []u8, first: u8, prefix_bits: u64, v: u64) {
     max := (1 << prefix_bits) - 1;
     if v < max {
         out.push(first | v.wrap_u8());
@@ -256,13 +257,13 @@ fn hpack_int(out: &mut u8[], first: u8, prefix_bits: u64, v: u64) {
     out.push(rest.wrap_u8());
 }
 
-fn hpack_str(out: &mut u8[], s: &[u8]) {
+fn hpack_str(out: &mut []u8, s: &[u8]) {
     hpack_int(out, 0, 7, s.len());
     out.append(s);
 }
 
 // Literal header field without indexing, new name (0x00), raw (non-Huffman) strings.
-pub fn hpack_literal(out: &mut u8[], name: &[u8], value: &[u8]) {
+pub fn hpack_literal(out: &mut []u8, name: &[u8], value: &[u8]) {
     out.push(0);
     hpack_str(out, name);
     hpack_str(out, value);
@@ -270,10 +271,10 @@ pub fn hpack_literal(out: &mut u8[], name: &[u8], value: &[u8]) {
 
 // Complete client request: preface, SETTINGS (push disabled), HEADERS and one DATA frame on
 // stream 1.
-fn h2_request(method: &[u8], authority: &[u8], path: &[u8], headers: &net_http::Header[], body: &[u8]) -> u8[] {
+fn h2_request(method: &[u8], authority: &[u8], path: &[u8], headers: &[net_http::Header], body: &[u8]) -> []u8 {
     mut out := own(H2_PREFACE.bytes());
     out.append(h2_frame(H2_SETTINGS, 0, 0, b"\x00\x02\x00\x00\x00\x00")[..]);
-    mut block := u8[];
+    mut block := []u8();
     hpack_literal(&mut block, b":method", method);
     hpack_literal(&mut block, b":scheme", b"https");
     hpack_literal(&mut block, b":path", path);
@@ -292,7 +293,7 @@ fn h2_request(method: &[u8], authority: &[u8], path: &[u8], headers: &net_http::
     out
 }
 
-fn apns_request(authority: &[u8], device_token: &[u8], jwt: &[u8], topic: &[u8], high_priority: bool, wake_b64: &[u8]) -> u8[] {
+fn apns_request(authority: &[u8], device_token: &[u8], jwt: &[u8], topic: &[u8], high_priority: bool, wake_b64: &[u8]) -> []u8 {
     mut path := own(b"/3/device/");
     path.append(device_token);
     mut bearer := own(b"bearer ");
@@ -303,7 +304,7 @@ fn apns_request(authority: &[u8], device_token: &[u8], jwt: &[u8], topic: &[u8],
         push_type = b"background";
         priority = b"5";
     }
-    hs := net_http::Header[
+    hs := []net_http::Header[
         net_http::Header::new(b"authorization", bearer[..]),
         net_http::Header::new(b"apns-topic", topic),
         net_http::Header::new(b"apns-push-type", push_type),
@@ -314,9 +315,9 @@ fn apns_request(authority: &[u8], device_token: &[u8], jwt: &[u8], topic: &[u8],
 }
 
 // RFC 7541 static table entries whose name (and value) a peer may reference.
-fn static_entry(i: u64) -> (u8[], u8[]) {
+fn static_entry(i: u64) -> ([]u8, []u8) {
     if i == 1 {
-        return (own(b":authority"), u8[]);
+        return (own(b":authority"), []u8());
     }
     if (i == 2) || (i == 3) {
         if i == 2 {
@@ -342,20 +343,20 @@ fn static_entry(i: u64) -> (u8[], u8[]) {
         return (own(b":status"), own(codes[at..at + 3]));
     }
     if i == 28 {
-        return (own(b"content-length"), u8[]);
+        return (own(b"content-length"), []u8());
     }
     if i == 31 {
-        return (own(b"content-type"), u8[]);
+        return (own(b"content-type"), []u8());
     }
     if i == 33 {
-        return (own(b"date"), u8[]);
+        return (own(b"date"), []u8());
     }
-    (own(b"x-hpack-static"), u8[])
+    (own(b"x-hpack-static"), []u8())
 }
 
 // Huffman code (RFC 7541 Appendix B) of the digits only, enough for `:status` values.
-fn huffman_digits(data: &[u8]) -> u8[]? {
-    mut out := u8[];
+fn huffman_digits(data: &[u8]) -> ([]u8)? {
+    mut out := []u8();
     mut acc: u64 = 0;
     mut bits: u64 = 0;
     for c in data {
@@ -420,7 +421,7 @@ fn hpack_read_int(b: &[u8], cur: &mut HpackCursor, prefix_bits: u64) -> u64? {
     }
 }
 
-fn hpack_read_str(b: &[u8], cur: &mut HpackCursor) -> u8[]? {
+fn hpack_read_str(b: &[u8], cur: &mut HpackCursor) -> ([]u8)? {
     if cur.pos >= b.len() {
         return None;
     }
@@ -433,24 +434,24 @@ fn hpack_read_str(b: &[u8], cur: &mut HpackCursor) -> u8[]? {
     cur.pos += n;
     if huff {
         // Only digit strings are decoded; anything else is reported empty.
-        return Some(huffman_digits(raw) ?? u8[]);
+        return Some(huffman_digits(raw) ?? []u8());
     }
     Some(own(raw))
 }
 
 // HPACK decoder with a dynamic table (no eviction beyond the 4096-byte default budget).
 pub struct Hpack {
-    names: u8[][],
-    values: u8[][],
+    names: [][]u8,
+    values: [][]u8,
     size: u64
 }
 
 impl Hpack {
     pub fn new() -> Hpack {
-        Hpack { names: u8[][], values: u8[][], size: 0 }
+        Hpack { names: [][]u8(), values: [][]u8(), size: 0 }
     }
 
-    fn entry(&self, i: u64) -> (u8[], u8[])? {
+    fn entry(&self, i: u64) -> ([]u8, []u8)? {
         if i == 0 {
             return None;
         }
@@ -461,7 +462,7 @@ impl Hpack {
         if d >= self.names.len() {
             return None;
         }
-        Some((self.names[d].copy(), self.values[d].copy()))
+        Some((self.names[d].clone(), self.values[d].clone()))
     }
 
     fn add(&mut self, name: &[u8], value: &[u8]) {
@@ -476,8 +477,8 @@ impl Hpack {
         }
     }
 
-    pub fn decode(&mut self, block: &[u8]) -> net_http::Header[]? {
-        mut out := net_http::Header[];
+    pub fn decode(&mut self, block: &[u8]) -> ([]net_http::Header)? {
+        mut out := []net_http::Header();
         mut cur := HpackCursor { pos: 0 };
         while cur.pos < block.len() {
             b := block[cur.pos];
@@ -494,7 +495,7 @@ impl Hpack {
                     prefix = 6;
                 }
                 i := hpack_read_int(block, &mut cur, prefix) ?? return None;
-                mut name := u8[];
+                mut name := []u8();
                 if i == 0 {
                     name = hpack_read_str(block, &mut cur) ?? return None;
                 } else {
@@ -512,10 +513,10 @@ impl Hpack {
     }
 }
 
-fn header_value(hs: &net_http::Header[], name: &[u8]) -> u8[]? {
+fn header_value(hs: &[net_http::Header], name: &[u8]) -> ([]u8)? {
     for h in hs {
         if net_http::eq_ignore_case(h.name[..], name) {
-            return Some(h.value.copy());
+            return Some(h.value.clone());
         }
     }
     None
@@ -525,11 +526,11 @@ pub struct H2Frame {
     pub kind: u8,
     pub flags: u8,
     pub stream: u64,
-    pub payload: u8[]
+    pub payload: []u8
 }
 
 // Splits whole frames off a byte buffer.
-pub fn h2_next_frame(buf: &mut u8[]) -> H2Frame? {
+pub fn h2_next_frame(buf: &mut []u8) -> H2Frame? {
     if buf.len() < 9 {
         return None;
     }
@@ -537,14 +538,14 @@ pub fn h2_next_frame(buf: &mut u8[]) -> H2Frame? {
     if buf.len() < 9 + n {
         return None;
     }
-    f := H2Frame { kind: buf[3], flags: buf[4], stream: net_tunnel::get_be32(buf[5..9]) & 0x7fffffff, payload: buf[9..9 + n].copy() };
-    rest := buf[9 + n..].copy();
+    f := H2Frame { kind: buf[3], flags: buf[4], stream: net_tunnel::get_be32(buf[5..9]) & 0x7fffffff, payload: buf[9..9 + n].to_vec() };
+    rest := buf[9 + n..].to_vec();
     buf.* = rest;
     Some(f)
 }
 
 // Payload of DATA/HEADERS without padding and priority fields.
-pub fn h2_unpad(f: &H2Frame) -> u8[]? {
+pub fn h2_unpad(f: &H2Frame) -> ([]u8)? {
     mut start: u64 = 0;
     mut end := f.payload.len();
     if (f.flags & H2_PADDED) != 0 {
@@ -570,21 +571,21 @@ pub fn h2_unpad(f: &H2Frame) -> u8[]? {
 // Client-side response reader for stream 1: answers SETTINGS and PING, collects `:status`,
 // headers and DATA until END_STREAM.
 pub struct H2Reader {
-    buf: u8[],
+    buf: []u8,
     hpack: Hpack,
-    block: u8[],
+    block: []u8,
     in_headers: bool,
-    pub out: u8[],
+    pub out: []u8,
     pub status: u64,
-    pub headers: net_http::Header[],
-    pub body: u8[],
+    pub headers: []net_http::Header,
+    pub body: []u8,
     pub end: bool,
     pub failed: bool
 }
 
 impl H2Reader {
     pub fn new() -> H2Reader {
-        H2Reader { buf: u8[], hpack: Hpack::new(), block: u8[], in_headers: false, out: u8[], status: 0, headers: net_http::Header[], body: u8[], end: false, failed: false }
+        H2Reader { buf: []u8(), hpack: Hpack::new(), block: []u8(), in_headers: false, out: []u8(), status: 0, headers: []net_http::Header(), body: []u8(), end: false, failed: false }
     }
 
     pub fn feed(&mut self, data: &[u8]) {
@@ -612,7 +613,7 @@ impl H2Reader {
             if f.stream != 1 {
                 return;
             }
-            part := h2_unpad(f) ?? u8[];
+            part := h2_unpad(f) ?? []u8();
             if f.kind == H2_CONTINUATION {
                 self.block.append(f.payload[..]);
             } else {
@@ -623,9 +624,9 @@ impl H2Reader {
             }
             self.in_headers = (f.flags & H2_END_HEADERS) == 0;
             if !self.in_headers {
-                block := self.block.replace(u8[]);
-                hs := self.hpack.decode(block[..]) ?? net_http::Header[];
-                if let Some(s) = header_value(&hs, b":status") {
+                block := mem::replace(&mut self.block, []u8());
+                hs := self.hpack.decode(block[..]) ?? []net_http::Header();
+                if Some(s) := header_value(&hs, b":status") {
                     if self.status == 0 {
                         self.status = net_tunnel::parse_dec(s[..]) ?? 0;
                     }
@@ -636,7 +637,7 @@ impl H2Reader {
             }
         } else if f.kind == H2_DATA {
             if f.stream == 1 {
-                self.body.append((h2_unpad(f) ?? u8[])[..]);
+                self.body.append((h2_unpad(f) ?? []u8())[..]);
                 if (f.flags & H2_END_STREAM) != 0 {
                     self.end = true;
                 }
@@ -658,19 +659,19 @@ pub struct HttpsJob {
     pub conn: net_tunnel::Conn,
     ctx: u64,
     h2: bool,
-    req: u8[],
+    req: []u8,
     sent: bool,
     h1: net_http::HttpParser,
     h2r: H2Reader,
     deadline: u64,
     pub status: u64,
-    pub body: u8[],
+    pub body: []u8,
     pub done: bool,
     pub ok: bool
 }
 
 impl HttpsJob {
-    pub fn start(ep: &Endpoint, h2: bool, request: u8[], timeout_ms: u64) -> PushError!HttpsJob {
+    pub fn start(ep: &Endpoint, h2: bool, request: []u8, timeout_ms: u64) -> PushError!HttpsJob {
         mut alpn: &[u8] = b"http/1.1";
         if h2 {
             alpn = b"h2";
@@ -678,25 +679,25 @@ impl HttpsJob {
         ctx := net_tunnel::tls_client_ctx(ep.ca_file[..], alpn) ?? return PushError::Tls;
         mut tcp := net_tunnel::TcpStream { fd: -1 };
         match net_tunnel::TcpStream::open(ep.addr[..]) {
-            e: net_tunnel::NetError => {
+            Err(e) => {
                 net_tunnel::tls_client_ctx_free(ctx);
                 return PushError::Connect;
             },
-            t: net_tunnel::TcpStream => {
+            Ok(t) => {
                 tcp = t;
             }
         }
         mut s := net_tunnel::TlsStream::plain(tcp);
         match net_tunnel::TlsStream::client(tcp, ctx, ep.sni[..]) {
-            e: net_tunnel::NetError => {
+            Err(e) => {
                 net_tunnel::tls_client_ctx_free(ctx);
                 return PushError::Tls;
             },
-            t: net_tunnel::TlsStream => {
+            Ok(t) => {
                 s = t;
             }
         }
-        HttpsJob { conn: net_tunnel::Conn::pending(s), ctx, h2, req: request, sent: false, h1: net_http::HttpParser::response(), h2r: H2Reader::new(), deadline: net_tunnel::now_ms() + timeout_ms, status: 0, body: u8[], done: false, ok: false }
+        HttpsJob { conn: net_tunnel::Conn::pending(s), ctx, h2, req: request, sent: false, h1: net_http::HttpParser::response(), h2r: H2Reader::new(), deadline: net_tunnel::now_ms() + timeout_ms, status: 0, body: []u8(), done: false, ok: false }
     }
 
     pub fn fd(&self) -> i32 {
@@ -749,7 +750,7 @@ impl HttpsJob {
             if self.h2 {
                 self.h2r.feed(data[..]);
                 if self.h2r.out.len() > 0 {
-                    out := self.h2r.out.replace(u8[]);
+                    out := mem::replace(&mut self.h2r.out, []u8());
                     self.conn.send(out[..]);
                     self.conn.flush_tx();
                 }
@@ -759,13 +760,13 @@ impl HttpsJob {
                 }
                 if self.h2r.end {
                     self.status = self.h2r.status;
-                    self.body = self.h2r.body.copy();
+                    self.body = self.h2r.body.clone();
                     self.finish(true);
                     return true;
                 }
             } else {
                 match self.h1.feed(data[..]) {
-                    e: net_http::HttpError => {
+                    Err(e) => {
                         self.finish(false);
                         return true;
                     },
@@ -782,7 +783,7 @@ impl HttpsJob {
         if self.conn.failed || self.conn.eof {
             if !self.h2 && self.conn.eof && self.h1.head_complete() {
                 match self.h1.finish() {
-                    e: net_http::HttpError => {},
+                    Err(e) => {},
                     _ => {
                         self.body.append(self.h1.take_body()[..]);
                         self.status = self.h1.head.status;
@@ -812,25 +813,25 @@ pub struct PushJob {
     job: HttpsJob,
     token_stage: bool,
     send_ep: Endpoint,
-    send_path: u8[],
-    send_body: u8[],
+    send_path: []u8,
+    send_body: []u8,
     timeout_ms: u64,
     pub done: bool,
     pub ok: bool,
     pub status: u64,
-    pub body: u8[],
-    pub access_token: u8[],
+    pub body: []u8,
+    pub access_token: []u8,
     access_expires_sec: u64
 }
 
 fn copy_ep(e: &Endpoint) -> Endpoint {
-    Endpoint { addr: e.addr.copy(), authority: e.authority.copy(), sni: e.sni.copy(), ca_file: e.ca_file.copy() }
+    Endpoint { addr: e.addr.clone(), authority: e.authority.clone(), sni: e.sni.clone(), ca_file: e.ca_file.clone() }
 }
 
-fn fcm_send_request(ep: &Endpoint, path: &[u8], access_token: &[u8], body: &[u8]) -> PushError!u8[] {
+fn fcm_send_request(ep: &Endpoint, path: &[u8], access_token: &[u8], body: &[u8]) -> PushError![]u8 {
     mut auth := own(b"Bearer ");
     auth.append(access_token);
-    hs := net_http::Header[
+    hs := []net_http::Header[
         net_http::Header::new(b"Authorization", auth[..]),
         net_http::Header::new(b"Content-Type", b"application/json"),
         net_http::Header::new(b"Connection", b"close")
@@ -846,7 +847,7 @@ impl PushJob {
         jwt := signer.bearer(now_sec)?;
         req := apns_request(signer.cfg.endpoint.authority[..], device_token, jwt[..], signer.cfg.topic[..], high_priority, wake_b64);
         job := HttpsJob::start(&signer.cfg.endpoint, true, req, timeout_ms)?;
-        PushJob { provider: .Apns, job, token_stage: false, send_ep: copy_ep(&signer.cfg.endpoint), send_path: u8[], send_body: u8[], timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 }
+        PushJob { provider: .Apns, job, token_stage: false, send_ep: copy_ep(&signer.cfg.endpoint), send_path: []u8(), send_body: []u8(), timeout_ms, done: false, ok: false, status: 0, body: []u8(), access_token: []u8(), access_expires_sec: 0 }
     }
 
     pub fn fcm(client: &FcmClient, device_token: &[u8], wake_b64: &[u8], now_sec: u64, timeout_ms: u64) -> PushError!PushJob {
@@ -861,18 +862,18 @@ impl PushJob {
         if (client.access_token.len() > 0) && (now_sec + 60 < client.expires_sec) {
             req := fcm_send_request(&cfg.endpoint, path[..], client.access_token[..], body[..])?;
             job := HttpsJob::start(&cfg.endpoint, false, req, timeout_ms)?;
-            return PushJob { provider: .Fcm, job, token_stage: false, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 };
+            return PushJob { provider: .Fcm, job, token_stage: false, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms, done: false, ok: false, status: 0, body: []u8(), access_token: []u8(), access_expires_sec: 0 };
         }
         assertion := fcm_assertion(cfg, now_sec)?;
         mut form := own(b"grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=");
         form.append(assertion[..]);
-        hs := net_http::Header[
+        hs := []net_http::Header[
             net_http::Header::new(b"Content-Type", b"application/x-www-form-urlencoded"),
             net_http::Header::new(b"Connection", b"close")
         ];
         req := net_http::write_request(b"POST", cfg.token_path[..], cfg.token_endpoint.authority[..], &hs, form[..]) ?? return PushError::Format;
         job := HttpsJob::start(&cfg.token_endpoint, false, req, timeout_ms)?;
-        PushJob { provider: .Fcm, job, token_stage: true, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 }
+        PushJob { provider: .Fcm, job, token_stage: true, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms, done: false, ok: false, status: 0, body: []u8(), access_token: []u8(), access_expires_sec: 0 }
     }
 
     pub fn fd(&self) -> i32 {
@@ -902,37 +903,37 @@ impl PushJob {
             self.token_stage = false;
             if !self.job.ok || (self.job.status != 200) {
                 self.status = self.job.status;
-                self.body = self.job.body.copy();
+                self.body = self.job.body.clone();
                 self.done = true;
                 return true;
             }
-            mut token := u8[];
+            mut token := []u8();
             mut ttl: u64 = 0;
             v := json::parse(self.job.body[..]) ?? json::Value::Null;
-            if let Some(t) = v.get("access_token") {
-                if let Some(s) = t.as_str() {
+            if Some(t) := v.get("access_token") {
+                if Some(s) := t.as_str() {
                     token = own(s.bytes());
                 }
             }
-            if let Some(e) = v.get("expires_in") {
+            if Some(e) := v.get("expires_in") {
                 ttl = (e.as_i64() ?? 0).wrap_u64();
             }
             if !token_chars_ok(token[..]) {
                 self.done = true;
                 return true;
             }
-            self.access_token = token.copy();
+            self.access_token = token.clone();
             self.access_expires_sec = net_tunnel::wall_ms() / 1000 + ttl;
             match fcm_send_request(&self.send_ep, self.send_path[..], token[..], self.send_body[..]) {
-                e: PushError => {
+                Err(e) => {
                     self.done = true;
                 },
-                req: u8[] => {
+                Ok(req) => {
                     match HttpsJob::start(&self.send_ep, false, req, self.timeout_ms) {
-                        e: PushError => {
+                        Err(e) => {
                             self.done = true;
                         },
-                        j: HttpsJob => {
+                        Ok(j) => {
                             self.job = j;
                         }
                     }
@@ -941,7 +942,7 @@ impl PushJob {
             return true;
         }
         self.status = self.job.status;
-        self.body = self.job.body.copy();
+        self.body = self.job.body.clone();
         self.ok = self.job.ok && (self.status == 200);
         self.done = true;
         true

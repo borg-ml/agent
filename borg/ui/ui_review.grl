@@ -6,7 +6,7 @@ use strings;
 
 // ASCII-only review: ambiguous controls, bidi overrides, missing glyphs and
 // tabs must not hide bytes. The original source stays in the daemon token.
-fn literal(out: &mut u8[], s: &str, code: bool) {
+fn literal(out: &mut []u8, s: &str, code: bool) {
     hex := "0123456789abcdef".bytes();
     for b in s.bytes() {
         if b == 92 { out.append("\\\\"); }
@@ -20,7 +20,7 @@ fn literal(out: &mut u8[], s: &str, code: bool) {
 }
 
 pub struct Review {
-    bytes: u8[],
+    bytes: []u8,
     start: u64 = 0,
     next: u64 = 0,
     pub shown: bool = false,
@@ -86,9 +86,9 @@ impl Review {
             offset := self.start + l.start;
             if offset > 0 && self.bytes[offset - 1] != 10 { w.label(x, y, 16, "↪", 0x95878b, 13.0, 400.0); }
             if w.accessible && l.end > l.start {
-                w.describe(.Label, &part[l.start..l.end].text(), "", false, x+16, y-16, width-16, 22);
+                w.describe(.Label, &part[l.start..l.end].to_text_lossy(), "", false, x+16, y-16, width-16, 22);
             }
-            if l.advance > (width - 16).f64() * w.scale || !w.code(x + 16, y, width - 16, &part[l.start..l.end].text(), 0xe8e0df) { ok = false; }
+            if l.advance > (width - 16).f64() * w.scale || !w.code(x + 16, y, width - 16, &part[l.start..l.end].to_text_lossy(), 0xe8e0df) { ok = false; }
         }
         self.shown = ok && count == lines.len() && end == self.bytes.len();
         self.next = if !ok { self.start } else if count < lines.len() { self.start + lines[count].start } else { end };

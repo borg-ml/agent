@@ -1,4 +1,5 @@
 module rt_context;
+use mem;
 use strings;
 use json;
 use sha256;
@@ -32,12 +33,12 @@ pub const COMPACTION_NOTICE_CODE: string = "compaction_summary";
 // ---- Deterministic binary codec (u32/u64 little-endian, u32-length-prefixed bytes) -------------
 
 pub struct Enc {
-    pub buf: u8[]
+    pub buf: []u8
 }
 
 impl Enc {
     pub fn new() -> Enc {
-        Enc { buf: u8[] }
+        Enc { buf: []u8() }
     }
     pub fn u8(&mut self, v: u8) {
         self.buf.push(v);
@@ -62,13 +63,13 @@ impl Enc {
 
 // Reads an owned copy of an encoded buffer; every accessor is `None` past the end.
 pub struct Dec {
-    data: u8[],
+    data: []u8,
     pos: u64
 }
 
 impl Dec {
     pub fn new(data: &[u8]) -> Dec {
-        Dec { data: data.copy(), pos: 0 }
+        Dec { data: data.to_vec(), pos: 0 }
     }
     pub fn done(&self) -> bool {
         self.pos == self.data.len()
@@ -105,27 +106,27 @@ impl Dec {
         v.wrap_i64()
     }
     // A store `str`/`bytes` field: u32 length (0xFFFFFFFF = SQL NULL, read as empty) + bytes.
-    pub fn bytes(&mut self) -> u8[]? {
+    pub fn bytes(&mut self) -> ([]u8)? {
         n := self.u32()?;
         if n == u32::MAX {
-            return u8[];
+            return []u8();
         }
         len := n.u64();
         if self.pos + len > self.data.len() {
             return None;
         }
-        out := self.data[self.pos..self.pos + len].copy();
+        out := self.data[self.pos..self.pos + len].to_vec();
         self.pos += len;
         out
     }
     pub fn text(&mut self) -> string? {
         b := self.bytes()?;
-        b.text()
+        b.to_text_lossy()
     }
 }
 
 fn store_error(code: i32, what: &str) -> borg_types::BorgError {
-    msg := ffi_store::strerror(code).text();
+    msg := ffi_store::strerror(code).to_text_lossy();
     borg_types::BorgError::about(.Io, what, &msg)
 }
 
@@ -244,7 +245,7 @@ impl ContextPart {
 
 pub struct ContextMessage {
     pub role: ContextRole,
-    pub parts: ContextPart[],
+    pub parts: []ContextPart,
     // Journal seq of the event that recorded it (0 while only in memory).
     pub seq: u64
 }
@@ -254,7 +255,7 @@ impl ContextMessage {
         ContextMessage { role, parts: [ContextPart::Text(text.to_string())], seq: 0 }
     }
     pub fn clone(&self) -> ContextMessage {
-        mut parts := ContextPart[];
+        mut parts := []ContextPart();
         for p in &self.parts {
             parts.push(p.clone());
         }
@@ -317,7 +318,7 @@ impl ContextMessage {
         role := ContextRole::from_u8(d.u8()?)?;
         seq := d.u64()?;
         n := d.u32()?;
-        mut parts := ContextPart[];
+        mut parts := []ContextPart();
         for _ in n.u64() {
             tag := d.u8()?;
             if tag == 0 {
@@ -360,7 +361,7 @@ impl ContextMessage {
         }
         ContextMessage { role, parts, seq }
     }
-    pub fn to_bytes(&self) -> u8[] {
+    pub fn to_bytes(&self) -> []u8 {
         mut e := Enc::new();
         self.encode(&mut e);
         e.buf
@@ -386,18 +387,18 @@ pub struct ToolSchema {
 // with are the ones every later turn sends.
 pub struct StaticPrefix {
     pub system_prompt: string,
-    pub tools: ToolSchema[],
-    bytes: u8[],
+    pub tools: []ToolSchema,
+    bytes: []u8,
     fingerprint: string
 }
 
 impl StaticPrefix {
     // Tool schemas are sorted by name (stable, byte order), so registration order never changes
     // the prefix bytes.
-    pub fn new(system_prompt: &str, project_instructions: &str, tools: ToolSchema[]) -> StaticPrefix {
+    pub fn new(system_prompt: &str, project_instructions: &str, tools: []ToolSchema) -> StaticPrefix {
         mut raw := tools;
         raw.sort_by(|a, b| a.name < b.name);
-        mut sorted := ToolSchema[];
+        mut sorted := []ToolSchema();
         for t in raw {
             if (sorted.len() == 0) || (sorted[sorted.len() - 1].name != t.name) {
                 sorted.push(t);
@@ -470,9 +471,9 @@ pub fn truncate_tool_output(content: &str, max_bytes: u64) -> TruncatedOutput {
         tail_start += 1;
     }
     omitted := tail_start - head;
-    mut out := raw[0..head].text();
+    mut out := raw[0..head].to_text_lossy();
     out.append(&omission_marker(omitted));
-    out.append(&raw[tail_start..raw.len()].text());
+    out.append(&raw[tail_start..raw.len()].to_text_lossy());
     TruncatedOutput { content: out, truncated: true, omitted_bytes: omitted }
 }
 
@@ -509,7 +510,7 @@ pub fn message_tokens(m: &ContextMessage) -> u64 {
     n
 }
 
-fn messages_tokens(messages: &ContextMessage[]) -> u64 {
+fn messages_tokens(messages: &[ContextMessage]) -> u64 {
     mut n: u64 = 0;
     for m in messages {
         n += message_tokens(m);
@@ -521,7 +522,7 @@ fn messages_tokens(messages: &ContextMessage[]) -> u64 {
 
 pub struct PromptProjector {
     pub prefix: StaticPrefix,
-    pub history: ContextMessage[],
+    pub history: []ContextMessage,
     // Highest journal seq folded into the current compaction summary (0 = never compacted).
     pub compacted_through_seq: u64,
     // Highest journal seq applied to `history`.
@@ -531,7 +532,7 @@ pub struct PromptProjector {
 
 impl PromptProjector {
     pub fn new(prefix: StaticPrefix, max_tool_output_bytes: u64) -> PromptProjector {
-        PromptProjector { prefix, history: ContextMessage[], compacted_through_seq: 0, last_seq: 0, max_tool_output_bytes }
+        PromptProjector { prefix, history: []ContextMessage(), compacted_through_seq: 0, last_seq: 0, max_tool_output_bytes }
     }
 
     // Appends in memory, truncating oversized tool outputs first.
@@ -566,7 +567,7 @@ impl PromptProjector {
         seq
     }
 
-    pub fn history_bytes(&self) -> u8[] {
+    pub fn history_bytes(&self) -> []u8 {
         mut e := Enc::new();
         for m in &self.history {
             m.encode(&mut e);
@@ -575,8 +576,8 @@ impl PromptProjector {
     }
 
     // The full request projection: the static prefix followed by the history.
-    pub fn projection(&self) -> u8[] {
-        mut out := self.prefix.bytes().copy();
+    pub fn projection(&self) -> []u8 {
+        mut out := self.prefix.bytes().to_vec();
         out.append(&self.history_bytes());
         out
     }
@@ -593,9 +594,9 @@ impl PromptProjector {
         if !split_is_pair_safe(&self.history, dropped_count) {
             return borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output");
         }
-        mut rest := ContextMessage[];
+        mut rest := []ContextMessage();
         rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::Text(summary.to_string())], seq });
-        old := self.history.replace(ContextMessage[]);
+        old := mem::replace(&mut self.history, []ContextMessage());
         for i, m in old {
             if i >= dropped_count {
                 rest.push(m);
@@ -634,9 +635,9 @@ impl PromptProjector {
         if !split_is_pair_safe(&self.history, dropped_count) {
             return borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output");
         }
-        mut rest := ContextMessage[];
+        mut rest := []ContextMessage();
         rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::ServerCompaction(part)], seq });
-        old := self.history.replace(ContextMessage[]);
+        old := mem::replace(&mut self.history, []ContextMessage());
         for i, m in old {
             if i >= dropped_count {
                 rest.push(m);
@@ -669,7 +670,7 @@ impl PromptProjector {
     }
 
     // Clears the contents of specific tool outputs by call id (durable micro-compaction replay).
-    fn apply_microcompact(&mut self, call_ids: &string[], seq: u64) {
+    fn apply_microcompact(&mut self, call_ids: &[string], seq: u64) {
         for m in &mut self.history {
             for p in &mut m.parts {
                 match p {
@@ -701,9 +702,9 @@ impl PromptProjector {
         session_id: &str,
         keep_recent_tools: u64,
         min_saved_tokens: u64,
-        protected_call_ids: &string[]
+        protected_call_ids: &[string]
     ) -> borg_types::BorgError!(MicrocompactResult?) {
-        mut tool_msg_indices := u64[];
+        mut tool_msg_indices := []u64();
         for idx, m in &self.history {
             mut has_tool := false;
             mut has_image := false;
@@ -724,7 +725,7 @@ impl PromptProjector {
         }
         eligible_end := tool_msg_indices.len() - keep_recent_tools;
         marker_tokens := estimate_tokens(CLEARED_TOOL_OUTPUT_MARKER.bytes());
-        mut call_ids := string[];
+        mut call_ids := []string();
         mut saved: u64 = 0;
         for k in eligible_end {
             mi := tool_msg_indices[k];
@@ -769,7 +770,7 @@ impl PromptProjector {
         Some(MicrocompactResult { cleared: call_ids.len(), saved_tokens: saved })
     }
 
-    pub fn encode_snapshot(&self) -> u8[] {
+    pub fn encode_snapshot(&self) -> []u8 {
         mut e := Enc::new();
         e.u32(SNAPSHOT_MAGIC);
         e.u32(SNAPSHOT_VERSION);
@@ -797,7 +798,7 @@ impl PromptProjector {
         compacted := d.u64() ?? return corrupt("context snapshot");
         last := d.u64() ?? return corrupt("context snapshot");
         n := d.u32() ?? return corrupt("context snapshot");
-        mut history := ContextMessage[];
+        mut history := []ContextMessage();
         for _ in n.u64() {
             history.push(ContextMessage::decode(&mut d) ?? return corrupt("context snapshot"));
         }
@@ -821,12 +822,12 @@ impl PromptProjector {
     // Restores a session's context: the latest snapshot, then every context event after it.
     pub fn restore(store: u64, session_id: &str, prefix: StaticPrefix, max_tool_output_bytes: u64) -> borg_types::BorgError!PromptProjector {
         sid := ffi_store::cstring(session_id.bytes());
-        mut buf := u8[0; 65536];
+        mut buf := []u8[0; 65536];
         mut snap_seq := ffi_store::SizeOut { val: 0 };
         mut len := ffi_store::SizeOut { val: 0 };
         mut rc := unsafe { ffi_store::borg_store_get_snapshot(store, sid.cstr(), &mut snap_seq, &mut buf, &mut len) };
         if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
-            buf = u8[0; len.val];
+            buf = []u8[0; len.val];
             unsafe {
                 rc = ffi_store::borg_store_get_snapshot(store, sid.cstr(), &mut snap_seq, &mut buf, &mut len);
             }
@@ -854,7 +855,7 @@ impl PromptProjector {
             } else if ev.kind == EV_CONTEXT_MICROCOMPACT {
                 mut d := Dec::new(&ev.payload);
                 n := d.u32() ?? return corrupt("microcompact event");
-                mut cids := string[];
+                mut cids := []string();
                 for _ in n.u64() {
                     cids.push(d.text() ?? return corrupt("microcompact event"));
                 }
@@ -897,7 +898,7 @@ pub struct StoredEvent {
     pub seq: u64,
     pub kind: u32,
     pub created_ms: i64,
-    pub payload: u8[]
+    pub payload: []u8
 }
 
 pub fn append_event(store: u64, session_id: &str, kind: u32, payload: &[u8], durable: bool) -> borg_types::BorgError!u64 {
@@ -918,19 +919,19 @@ pub fn append_event(store: u64, session_id: &str, kind: u32, payload: &[u8], dur
 }
 
 // Every event of the session with seq > `after_seq`, oldest first.
-fn read_events(store: u64, session_id: &str, after_seq: u64) -> borg_types::BorgError!StoredEvent[] {
+fn read_events(store: u64, session_id: &str, after_seq: u64) -> borg_types::BorgError![]StoredEvent {
     read_event_kinds(store, session_id, after_seq, None)
 }
 
-pub fn read_event_kinds(store: u64, session_id: &str, after_seq: u64, kinds: (u32, u32)?) -> borg_types::BorgError!StoredEvent[] {
+pub fn read_event_kinds(store: u64, session_id: &str, after_seq: u64, kinds: (u32, u32)?) -> borg_types::BorgError![]StoredEvent {
     (filter, a, b) := match kinds {
         Some(pair) => { (x, y) := pair; (true, x, y) },
         None => (false, 0.wrap_u32(), 0.wrap_u32())
     };
     sid := ffi_store::cstring(session_id.bytes());
-    mut out := StoredEvent[];
+    mut out := []StoredEvent();
     mut after := after_seq;
-    mut buf := u8[0; 65536];
+    mut buf := []u8[0; 65536];
     loop {
         mut len := ffi_store::SizeOut { val: 0 };
         mut count := ffi_store::U32Out { val: 0 };
@@ -943,7 +944,7 @@ pub fn read_event_kinds(store: u64, session_id: &str, after_seq: u64, kinds: (u3
             }
         }
         if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
-            buf = u8[0; len.val + 1024];
+            buf = []u8[0; len.val + 1024];
             continue;
         }
         if rc != ffi_store::BORG_OK && rc != ffi_store::BORG_OK_MORE {
@@ -1071,8 +1072,8 @@ $copy pub struct CompactionSplit {
     pub kept_tokens: u64
 }
 
-fn tool_use_ids(m: &ContextMessage) -> string[] {
-    mut ids := string[];
+fn tool_use_ids(m: &ContextMessage) -> []string {
+    mut ids := []string();
     for p in &m.parts {
         match p {
             .ToolUse(u) => { ids.push(u.call_id.to_string()); },
@@ -1098,7 +1099,7 @@ fn has_output_for(m: &ContextMessage, call_id: &string) -> bool {
 
 // Never split a call from its result. An interrupted call with no result anywhere is
 // no longer pending once the assistant has responded to a later prompt in the prefix.
-pub fn split_is_pair_safe(messages: &ContextMessage[], index: u64) -> bool {
+pub fn split_is_pair_safe(messages: &[ContextMessage], index: u64) -> bool {
     for j, m in messages {
         if j >= index {
             break;
@@ -1148,7 +1149,7 @@ fn is_user_turn(m: &ContextMessage) -> bool {
 
 // Keep the recent token tail and pending calls. A long turn can span multiple checkpoints:
 // once a complete tool batch fits in the prefix, its prompt can go into the summary too.
-pub fn plan_compaction_split(messages: &ContextMessage[], keep_recent_tokens: u64) -> CompactionSplit? {
+pub fn plan_compaction_split(messages: &[ContextMessage], keep_recent_tokens: u64) -> CompactionSplit? {
     n := messages.len();
     if n < 2 {
         return None;
@@ -1217,8 +1218,8 @@ impl CompactionManager {
     }
     fn step(&mut self, ev: borg_state_machines::CompactionEvent) -> borg_types::BorgError!() {
         match self.state.next(&ev) {
-            next: borg_state_machines::CompactionState => { self.state = next; },
-            e: borg_state_machines::TransitionError => { return transition(e); }
+            Ok(next) => { self.state = next; },
+            Err(e) => { return transition(e); }
         }
         ()
     }
@@ -1237,7 +1238,7 @@ impl CompactionManager {
         }
         ()
     }
-    pub fn plan(&self, messages: &ContextMessage[]) -> CompactionSplit? {
+    pub fn plan(&self, messages: &[ContextMessage]) -> CompactionSplit? {
         plan_compaction_split(messages, self.keep_recent_tokens)
     }
     pub fn start(&mut self) -> borg_types::BorgError!() {
@@ -1257,7 +1258,7 @@ impl CompactionManager {
     // Skipped -> Nominal) when no pair-safe split exists.
     pub fn run(&mut self, projector: &mut PromptProjector, store: u64, session_id: &str, summary_text: &str) -> borg_types::BorgError!(CompactionCommit?) {
         self.start()?;
-        let Some(split) = self.plan(&projector.history) else {
+        Some(split) := self.plan(&projector.history) else {
             self.skip(.NothingToCompact)?;
             self.settle()?;
             nothing: CompactionCommit? = None;
@@ -1279,7 +1280,7 @@ impl CompactionManager {
 // ---- Portable handoff projection ----------------------------------------------------------------
 
 fn handoff_json_line(role: &str, content: &str) -> string {
-    doc := json::Value::Object(json::Member[
+    doc := json::Value::Object([]json::Member[
         json::Member { key: "role".to_string(), value: json::Value::Str(role.to_string()) },
         json::Member { key: "content".to_string(), value: json::Value::Str(content.to_string()) }
     ]);
@@ -1374,7 +1375,7 @@ fn handoff_tool_call_count(m: &ContextMessage) -> u64 {
 // byte budget newest-first so recent turns and tool outcomes stay intact, and reports an explicit
 // omission summary for any skipped middle span.
 pub fn render_portable_handoff(
-    hist: &ContextMessage[],
+    hist: &[ContextMessage],
     include_last: bool,
     latest_text: &[u8],
     budget_bytes: u64,
@@ -1382,10 +1383,10 @@ pub fn render_portable_handoff(
     active_plan: &str
 ) -> string {
     if !include_last && (hist.len() <= 1) {
-        return latest_text.text();
+        return latest_text.to_text_lossy();
     }
     if hist.len() == 0 {
-        return latest_text.text();
+        return latest_text.to_text_lossy();
     }
     if include_last && (hist.len() == 1) && (hist[0].role == .User) && (latest_text.len() == 0) {
         mut first := "".to_string();
@@ -1412,7 +1413,7 @@ pub fn render_portable_handoff(
     } else {
         b"Continue this turn from the recorded conversation and tool outputs above and complete the current request."
     };
-    latest_line := handoff_json_line("user", &tail_bytes.text());
+    latest_line := handoff_json_line("user", &tail_bytes.to_text_lossy());
     mut total: u64 = header.len() + latest_line.len() + 2;
 
     mut state_line := "".to_string();
@@ -1479,7 +1480,7 @@ pub fn render_portable_handoff(
     // Reserve room for an omission notice in case middle messages must be dropped.
     omission_reserve: u64 = 200;
     tail_stop := if has_anchor { anchor_idx + 1 } else { 0 };
-    mut tail_lines := string[];
+    mut tail_lines := []string();
     mut first_kept_idx := end;
     mut idx := end;
     mut hit_budget := false;
@@ -1569,8 +1570,8 @@ pub struct HistoryQuery {
     pub sequence: u64,
     pub start_sequence: u64,
     pub end_sequence: u64,
-    pub event_kinds: string[],
-    pub actors: string[],
+    pub event_kinds: []string,
+    pub actors: []string,
     pub newest_first: bool,
     pub case_sensitive: bool,
     pub all_sessions: bool,
@@ -1590,8 +1591,8 @@ impl HistoryQuery {
             sequence: 0,
             start_sequence: 0,
             end_sequence: 0,
-            event_kinds: string[],
-            actors: string[],
+            event_kinds: []string(),
+            actors: []string(),
             newest_first: false,
             case_sensitive: false,
             all_sessions: false,
@@ -1668,8 +1669,8 @@ fn h_find_sub(hay: &[u8], needle: &[u8], start: u64, case_sensitive: bool) -> u6
     None
 }
 
-fn h_split_terms(text: &[u8]) -> string[] {
-    mut out := string[];
+fn h_split_terms(text: &[u8]) -> []string {
+    mut out := []string();
     mut i: u64 = 0;
     while i < text.len() {
         while (i < text.len()) && ((text[i] == 32) || (text[i] == 9) || (text[i] == 10) || (text[i] == 13)) {
@@ -1680,7 +1681,7 @@ fn h_split_terms(text: &[u8]) -> string[] {
             i += 1;
         }
         if i > s {
-            out.push(text[s..i].text());
+            out.push(text[s..i].to_text_lossy());
         }
     }
     out
@@ -1693,7 +1694,7 @@ fn h_lexical_match(hay: &[u8], query: &[u8], case_sensitive: bool) -> (bool, u64
     }
     mut first_pos: u64 = hay.len();
     for t in &terms {
-        let Some(pos) = h_find_sub(hay, t.bytes(), 0, case_sensitive) else {
+        Some(pos) := h_find_sub(hay, t.bytes(), 0, case_sensitive) else {
             return (false, 0);
         };
         if pos < first_pos {
@@ -1825,7 +1826,7 @@ fn h_regex_alt(pat: &[u8], p0: u64, p1: u64, hay: &[u8], pos: u64, cs: bool, ste
     mut i := p0;
     while i <= p1 {
         if i == p1 {
-            if let Some(end_pos) = h_regex_seq(pat, seg, p1, hay, pos, cs, steps) {
+            if Some(end_pos) := h_regex_seq(pat, seg, p1, hay, pos, cs, steps) {
                 return Some(end_pos);
             }
             return None;
@@ -1844,7 +1845,7 @@ fn h_regex_alt(pat: &[u8], p0: u64, p1: u64, hay: &[u8], pos: u64, cs: bool, ste
         } else if (b == 41) && (depth > 0) {
             depth -= 1;
         } else if (b == 124) && (depth == 0) {
-            if let Some(end_pos) = h_regex_seq(pat, seg, i, hay, pos, cs, steps) {
+            if Some(end_pos) := h_regex_seq(pat, seg, i, hay, pos, cs, steps) {
                 return Some(end_pos);
             }
             seg = i + 1;
@@ -1898,27 +1899,27 @@ fn h_regex_seq(pat: &[u8], pi: u64, p1: u64, hay: &[u8], hi: u64, cs: bool, step
         inner_lo := pi + 1;
         inner_hi := if (atom_end > pi + 1) && (pat[atom_end - 1] == 41) { atom_end - 1 } else { atom_end };
         if quant == 0 {
-            let Some(mid) = h_regex_alt(pat, inner_lo, inner_hi, hay, hi, cs, steps) else {
+            Some(mid) := h_regex_alt(pat, inner_lo, inner_hi, hay, hi, cs, steps) else {
                 return None;
             };
             return h_regex_seq(pat, next_pi, p1, hay, mid, cs, steps);
         }
         if quant == 63 { // ?
-            if let Some(mid) = h_regex_alt(pat, inner_lo, inner_hi, hay, hi, cs, steps) {
-                if let Some(end_p) = h_regex_seq(pat, next_pi, p1, hay, mid, cs, steps) {
+            if Some(mid) := h_regex_alt(pat, inner_lo, inner_hi, hay, hi, cs, steps) {
+                if Some(end_p) := h_regex_seq(pat, next_pi, p1, hay, mid, cs, steps) {
                     return Some(end_p);
                 }
             }
             return h_regex_seq(pat, next_pi, p1, hay, hi, cs, steps);
         }
         // * or + on group: collect reachable positions without zero-width infinite loop
-        mut positions := u64[];
+        mut positions := []u64();
         if quant == 42 {
             positions.push(hi);
         }
         mut cur := hi;
         while steps.* < MAX_REGEX_STEPS {
-            let Some(nxt) = h_regex_alt(pat, inner_lo, inner_hi, hay, cur, cs, steps) else {
+            Some(nxt) := h_regex_alt(pat, inner_lo, inner_hi, hay, cur, cs, steps) else {
                 break;
             };
             positions.push(nxt);
@@ -1930,7 +1931,7 @@ fn h_regex_seq(pat: &[u8], pi: u64, p1: u64, hay: &[u8], hi: u64, cs: bool, step
         mut k := positions.len();
         while k > 0 {
             k -= 1;
-            if let Some(end_p) = h_regex_seq(pat, next_pi, p1, hay, positions[k], cs, steps) {
+            if Some(end_p) := h_regex_seq(pat, next_pi, p1, hay, positions[k], cs, steps) {
                 return Some(end_p);
             }
         }
@@ -1944,7 +1945,7 @@ fn h_regex_seq(pat: &[u8], pi: u64, p1: u64, hay: &[u8], hi: u64, cs: bool, step
     }
     if quant == 63 { // ?
         if (hi < hay.len()) && h_atom_match_one(pat, pi, atom_end, hay[hi], cs) {
-            if let Some(end_p) = h_regex_seq(pat, next_pi, p1, hay, hi + 1, cs, steps) {
+            if Some(end_p) := h_regex_seq(pat, next_pi, p1, hay, hi + 1, cs, steps) {
                 return Some(end_p);
             }
         }
@@ -1957,7 +1958,7 @@ fn h_regex_seq(pat: &[u8], pi: u64, p1: u64, hay: &[u8], hi: u64, cs: bool, step
         cur += 1;
     }
     while cur >= hi + min_rep {
-        if let Some(end_p) = h_regex_seq(pat, next_pi, p1, hay, cur, cs, steps) {
+        if Some(end_p) := h_regex_seq(pat, next_pi, p1, hay, cur, cs, steps) {
             return Some(end_p);
         }
         if cur == hi {
@@ -2017,7 +2018,7 @@ fn h_make_snippet(text: &str, match_pos: u64, max_bytes: u64) -> string {
         out.append("...");
     }
     if hi > lo {
-        out.append(&b[lo..hi].text());
+        out.append(&b[lo..hi].to_text_lossy());
     }
     if hi < b.len() {
         out.append("...");
@@ -2025,7 +2026,7 @@ fn h_make_snippet(text: &str, match_pos: u64, max_bytes: u64) -> string {
     out
 }
 
-fn h_in_list(list: &string[], val: &[u8]) -> bool {
+fn h_in_list(list: &[string], val: &[u8]) -> bool {
     if list.len() == 0 {
         return true;
     }
@@ -2047,7 +2048,7 @@ fn h_parse_event_id(raw: &[u8]) -> (string, u64) {
             colon = i;
         }
     }
-    sid := if colon < raw.len() { raw[0..colon].text() } else { "".to_string() };
+    sid := if colon < raw.len() { raw[0..colon].to_text_lossy() } else { "".to_string() };
     num_bytes := if colon < raw.len() { &raw[colon + 1..] } else { raw };
     mut seq: u64 = 0;
     if num_bytes.len() == 0 {
@@ -2075,7 +2076,7 @@ struct DecodedHistoryEntry {
     pub full_text: string,
     pub msg: ContextMessage?,
     pub summary: string,
-    pub cleared_ids: string[]
+    pub cleared_ids: []string
 }
 
 fn h_role_actor(r: ContextRole) -> string {
@@ -2091,7 +2092,7 @@ fn h_role_actor(r: ContextRole) -> string {
 fn h_decode_event(session_id: &str, ev: &StoredEvent) -> DecodedHistoryEntry? {
     mut d := Dec::new(&ev.payload);
     if ev.kind == EV_CONTEXT_MESSAGE {
-        let Some(m) = ContextMessage::decode(&mut d) else {
+        Some(m) := ContextMessage::decode(&mut d) else {
             return None;
         };
         mut actor := h_role_actor(m.role);
@@ -2182,7 +2183,7 @@ fn h_decode_event(session_id: &str, ev: &StoredEvent) -> DecodedHistoryEntry? {
             full_text: full,
             msg: Some(m),
             summary: "".to_string(),
-            cleared_ids: string[]
+            cleared_ids: []string()
         });
     }
     if ev.kind == EV_CONTEXT_COMPACTION {
@@ -2198,15 +2199,15 @@ fn h_decode_event(session_id: &str, ev: &StoredEvent) -> DecodedHistoryEntry? {
             has_tool_use: false,
             has_tool_output: false,
             has_thinking: false,
-            full_text: summary.bytes().text(),
+            full_text: summary.bytes().to_text_lossy(),
             msg: None,
             summary,
-            cleared_ids: string[]
+            cleared_ids: []string()
         });
     }
     if ev.kind == EV_CONTEXT_MICROCOMPACT {
         n := d.u32() ?? return None;
-        mut ids := string[];
+        mut ids := []string();
         mut full := "[microcompact cleared:".to_string();
         for _ in n.u64() {
             cid := d.text() ?? return None;
@@ -2236,7 +2237,7 @@ fn h_decode_event(session_id: &str, ev: &StoredEvent) -> DecodedHistoryEntry? {
         prov := d.text() ?? return None;
         id := d.text() ?? return None;
         content := d.text() ?? return None;
-        full := if content.len() > 0 { content.bytes().text() } else { f"[server_compaction {prov} id={id}]" };
+        full := if content.len() > 0 { content.bytes().to_text_lossy() } else { f"[server_compaction {prov} id={id}]" };
         return Some(DecodedHistoryEntry {
             session_id: session_id.to_string(),
             seq: ev.seq,
@@ -2249,13 +2250,13 @@ fn h_decode_event(session_id: &str, ev: &StoredEvent) -> DecodedHistoryEntry? {
             full_text: full,
             msg: None,
             summary: content,
-            cleared_ids: string[]
+            cleared_ids: []string()
         });
     }
     None
 }
 
-fn h_kind_matches(filter: &string[], e: &DecodedHistoryEntry) -> bool {
+fn h_kind_matches(filter: &[string], e: &DecodedHistoryEntry) -> bool {
     if filter.len() == 0 {
         return true;
     }
@@ -2288,30 +2289,30 @@ fn h_cap_text(s: &str, cap: u64, truncated: &mut bool) -> string {
         truncated.* = true;
         return truncate_tool_output(s, cap).content;
     }
-    s.bytes().text()
+    s.bytes().to_text_lossy()
 }
 
 fn h_parts_json(m: &ContextMessage, per_part_cap: u64, truncated: &mut bool) -> json::Value {
-    mut out := json::Value[];
+    mut out := []json::Value();
     for p in &m.parts {
         match p {
             .Text(t) => {
                 val := h_cap_text(t, per_part_cap, truncated);
-                out.push(json::Value::Object(json::Member[
+                out.push(json::Value::Object([]json::Member[
                     h_jm("type", h_jstr("text")),
                     h_jm("text", h_jstr(&val))
                 ]));
             },
             .Thinking(th) => {
                 val := h_cap_text(&th.text, per_part_cap, truncated);
-                out.push(json::Value::Object(json::Member[
+                out.push(json::Value::Object([]json::Member[
                     h_jm("type", h_jstr("thinking")),
                     h_jm("text", h_jstr(&val))
                 ]));
             },
             .ToolUse(u) => {
                 val := h_cap_text(&u.args_json, per_part_cap, truncated);
-                out.push(json::Value::Object(json::Member[
+                out.push(json::Value::Object([]json::Member[
                     h_jm("type", h_jstr("tool_use")),
                     h_jm("call_id", h_jstr(&u.call_id)),
                     h_jm("tool_name", h_jstr(&u.tool_name)),
@@ -2320,7 +2321,7 @@ fn h_parts_json(m: &ContextMessage, per_part_cap: u64, truncated: &mut bool) -> 
             },
             .ToolOutput(o) => {
                 val := h_cap_text(&o.content, per_part_cap, truncated);
-                out.push(json::Value::Object(json::Member[
+                out.push(json::Value::Object([]json::Member[
                     h_jm("type", h_jstr("tool_output")),
                     h_jm("call_id", h_jstr(&o.call_id)),
                     h_jm("is_error", h_jbool(o.is_error)),
@@ -2328,14 +2329,14 @@ fn h_parts_json(m: &ContextMessage, per_part_cap: u64, truncated: &mut bool) -> 
                 ]));
             },
             .ImageRef(im) => {
-                out.push(json::Value::Object(json::Member[
+                out.push(json::Value::Object([]json::Member[
                     h_jm("type", h_jstr("image_ref")),
                     h_jm("media_type", h_jstr(&im.media_type)),
                     h_jm("blob_sha256", h_jstr(&im.blob_sha256))
                 ]));
             },
             .Fallback(fb) => {
-                out.push(json::Value::Object(json::Member[
+                out.push(json::Value::Object([]json::Member[
                     h_jm("type", h_jstr("fallback")),
                     h_jm("from", h_jstr(&fb.from)),
                     h_jm("to", h_jstr(&fb.to))
@@ -2343,7 +2344,7 @@ fn h_parts_json(m: &ContextMessage, per_part_cap: u64, truncated: &mut bool) -> 
             },
             .ServerCompaction(sc) => {
                 val := h_cap_text(&sc.content, per_part_cap, truncated);
-                out.push(json::Value::Object(json::Member[
+                out.push(json::Value::Object([]json::Member[
                     h_jm("type", h_jstr("server_compaction")),
                     h_jm("provider", h_jstr(&sc.provider)),
                     h_jm("id", h_jstr(&sc.id)),
@@ -2351,7 +2352,7 @@ fn h_parts_json(m: &ContextMessage, per_part_cap: u64, truncated: &mut bool) -> 
                 ]));
             },
             .RedactedThinking(_) => {
-                out.push(json::Value::Object(json::Member[
+                out.push(json::Value::Object([]json::Member[
                     h_jm("type", h_jstr("redacted_thinking"))
                 ]));
             }
@@ -2360,10 +2361,10 @@ fn h_parts_json(m: &ContextMessage, per_part_cap: u64, truncated: &mut bool) -> 
     json::Value::Array(out)
 }
 
-pub fn list_context_session_ids(store: u64) -> borg_types::BorgError!string[] {
-    mut out := string[];
+pub fn list_context_session_ids(store: u64) -> borg_types::BorgError![]string {
+    mut out := []string();
     mut after: u64 = 0;
-    mut buf := u8[0; 32768];
+    mut buf := []u8[0; 32768];
     loop {
         mut len := ffi_store::SizeOut { val: 0 };
         mut count := ffi_store::U32Out { val: 0 };
@@ -2372,7 +2373,7 @@ pub fn list_context_session_ids(store: u64) -> borg_types::BorgError!string[] {
             rc = ffi_store::borg_store_list_sessions(store, after, 256, &mut buf, &mut len, &mut count);
         }
         if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
-            buf = u8[0; len.val + 1024];
+            buf = []u8[0; len.val + 1024];
             continue;
         }
         if (rc != ffi_store::BORG_OK) && (rc != ffi_store::BORG_OK_MORE) {
@@ -2414,7 +2415,7 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
     is_regex := h_eq_bytes(q.mode.bytes(), b"regex", false);
     (ev_sid, ev_seq_parsed) := h_parse_event_id(q.event_id.bytes());
     exact_seq := if q.sequence > 0 { q.sequence } else { ev_seq_parsed };
-    mut target_sessions := string[];
+    mut target_sessions := []string();
     if ev_sid.len() > 0 {
         target_sessions.push(ev_sid);
     } else if q.all_sessions {
@@ -2422,7 +2423,7 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
     } else {
         target_sessions.push(default_session_id.to_string());
     }
-    mut hits := json::Value[];
+    mut hits := []json::Value();
     mut total_events: u64 = 0;
     mut scanned: u64 = 0;
     mut payload_used: u64 = 0;
@@ -2466,7 +2467,7 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
                 break;
             }
             scanned += 1;
-            let Some(entry) = h_decode_event(sid, ev) else {
+            Some(entry) := h_decode_event(sid, ev) else {
                 continue;
             };
             if !h_in_list(&q.actors, entry.actor.bytes()) {
@@ -2510,10 +2511,10 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
                 content_truncated = true;
                 truncate_tool_output(&entry.full_text, per_hit_cap).content
             } else {
-                entry.full_text.bytes().text()
+                entry.full_text.bytes().to_text_lossy()
             };
             payload_used += content_preview.len() + snippet.len();
-            mut members := json::Member[
+            mut members := []json::Member[
                 h_jm("session_id", h_jstr(&entry.session_id)),
                 h_jm("sequence", h_ju64(entry.seq)),
                 h_jm("event_id", h_jstr(&f"{entry.session_id}:{entry.seq}")),
@@ -2525,7 +2526,7 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
                 h_jm("total_bytes", h_ju64(entry.full_text.len())),
                 h_jm("content_truncated", h_jbool(content_truncated))
             ];
-            if let Some(m) = &entry.msg {
+            if Some(m) := &entry.msg {
                 mut part_trunc := content_truncated;
                 members.push(h_jm("parts", h_parts_json(m, per_hit_cap, &mut part_trunc)));
                 if part_trunc && !content_truncated {
@@ -2540,7 +2541,7 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
         }
     }
 
-    json::Value::Object(json::Member[
+    json::Value::Object([]json::Member[
         h_jm("session_id", h_jstr(default_session_id)),
         h_jm("all_sessions", h_jbool(q.all_sessions)),
         h_jm("total_events", h_ju64(total_events)),
@@ -2556,7 +2557,7 @@ pub fn query_history(store: u64, default_session_id: &str, q: &HistoryQuery) -> 
 pub fn history_index(store: u64, session_id: &str, after_sequence: u64, req_limit: u64) -> borg_types::BorgError!json::Value {
     limit := (if req_limit == 0 { DEFAULT_HISTORY_INDEX_LIMIT } else { req_limit }).clamp(1, MAX_HISTORY_INDEX_LIMIT);
     evs := read_event_kinds(store, session_id, after_sequence, Some((EV_CONTEXT_MESSAGE, EV_CONTEXT_SERVER_COMPACTION)))?;
-    mut docs := json::Value[];
+    mut docs := []json::Value();
     mut page_bytes: u64 = 2;
     mut next_after := after_sequence;
     mut page_truncated := false;
@@ -2564,7 +2565,7 @@ pub fn history_index(store: u64, session_id: &str, after_sequence: u64, req_limi
 
     for i in evs.len() {
         ev := &evs[i];
-        let Some(entry) = h_decode_event(session_id, ev) else {
+        Some(entry) := h_decode_event(session_id, ev) else {
             continue;
         };
         if docs.len() >= limit {
@@ -2576,10 +2577,10 @@ pub fn history_index(store: u64, session_id: &str, after_sequence: u64, req_limi
             doc_trunc = true;
             truncate_tool_output(&entry.full_text, MAX_HISTORY_INDEX_DOC_BYTES).content
         } else {
-            entry.full_text.bytes().text()
+            entry.full_text.bytes().to_text_lossy()
         };
         ev_id := f"{session_id}:{entry.seq}";
-        doc := json::Value::Object(json::Member[
+        doc := json::Value::Object([]json::Member[
             h_jm("document_id", h_jstr(&ev_id)),
             h_jm("event_id", h_jstr(&ev_id)),
             h_jm("session_id", h_jstr(session_id)),
@@ -2602,7 +2603,7 @@ pub fn history_index(store: u64, session_id: &str, after_sequence: u64, req_limi
         docs.push(doc);
     }
 
-    json::Value::Object(json::Member[
+    json::Value::Object([]json::Member[
         h_jm("session_id", h_jstr(session_id)),
         h_jm("documents", json::Value::Array(docs)),
         h_jm("after_sequence", h_ju64(after_sequence)),

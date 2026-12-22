@@ -58,7 +58,7 @@ pub struct SignIn {
     pub code: string = "",
     pub needs_code: bool = false,
     pub accepts_code: bool = false,
-    pub code_input: u8[] = []
+    pub code_input: []u8 = []
 }
 
 pub struct AddKeyRequest {
@@ -77,8 +77,8 @@ pub struct AddKey {
     pub custom: bool,
     pub provider_id: string,
     pub default_name: string,
-    pub name: u8[],
-    pub key: u8[],
+    pub name: []u8,
+    pub key: []u8,
     pub focus: u8 = 0,
     pub saving: bool = false,
     pub error: string = ""
@@ -88,7 +88,7 @@ pub struct SignInDraft {
     pub lane: string,
     pub label: string,
     pub default_name: string,
-    pub name: u8[],
+    pub name: []u8,
     pub starting: bool = false,
     pub error: string = ""
 }
@@ -99,7 +99,7 @@ pub struct SaveProviderRequest {
     pub name: string,
     pub base_url: string,
     pub api_format: string,
-    pub models: string[],
+    pub models: []string,
     pub api_key: string,
     pub key_name: string,
     pub replace_auth: bool
@@ -107,13 +107,13 @@ pub struct SaveProviderRequest {
 
 pub struct ProviderDraft {
     pub original: string,
-    pub id: u8[],
-    pub name: u8[],
-    pub base_url: u8[],
+    pub id: []u8,
+    pub name: []u8,
+    pub base_url: []u8,
     pub api_format: string,
-    pub models: u8[],
-    pub api_key: u8[],
-    pub key_name: u8[],
+    pub models: []u8,
+    pub api_key: []u8,
+    pub key_name: []u8,
     pub clear_auth: bool = false,
     pub focus: u8 = 0,
     pub saving: bool = false,
@@ -158,7 +158,7 @@ pub struct Account {
     pub detail: string,
     pub stale: bool,
     pub has_quota: bool,
-    pub banked: BankedReset[],
+    pub banked: []BankedReset,
     pub banked_count: i64
 }
 
@@ -167,7 +167,7 @@ pub struct Lane {
     pub label: string,
     pub billing: string,
     pub strategy: string,
-    pub accounts: Account[],
+    pub accounts: []Account,
     pub usage_summary: string,
     pub usage_detail: string,
     pub usage_stale: bool,
@@ -180,7 +180,7 @@ pub struct Lane {
 
 pub struct Accounts {
     pub open: bool = false,
-    pub lanes: Lane[] = [],
+    pub lanes: []Lane = [],
     pub lane: u64 = 0,
     lane_id: string = "",
     pub cursor: u64 = 0,
@@ -231,7 +231,7 @@ fn bool_at(v: &json::Value, key: &str) -> bool {
     false
 }
 
-fn join(parts: &string[], sep: &str) -> string {
+fn join(parts: &[string], sep: &str) -> string {
     mut out := "".to_string();
     for p in parts {
         if out.len() > 0 { out.append(sep); }
@@ -250,7 +250,7 @@ fn banked_label(n: i64) -> string {
 }
 
 fn usage_summary_of(u: &json::Value) -> string {
-    mut parts := string[];
+    mut parts := []string();
     match u.get("windows") {
         Some(ws) => {
             match ws.as_array() {
@@ -322,9 +322,9 @@ fn next_banked_expiry(a: &Account, now_ms: u64) -> u64 {
 
 fn banked_detail(a: &Account, now_ms: u64) -> string {
     if a.banked_count <= 0 || a.banked.len() == 0 { return "".to_string(); }
-    mut rows := string[];
+    mut rows := []string();
     for b in &a.banked {
-        mut parts := string[];
+        mut parts := []string();
         parts.push(b.label.to_string());
         if b.resets_left > 1 {
             parts.push(f"{b.resets_left} left");
@@ -348,8 +348,8 @@ fn banked_detail(a: &Account, now_ms: u64) -> string {
     join(&rows, "; ")
 }
 
-fn parse_banked(u: &json::Value) -> BankedReset[] {
-    mut out := BankedReset[];
+fn parse_banked(u: &json::Value) -> []BankedReset {
+    mut out := []BankedReset();
     match u.get("banked") {
         Some(bs) => {
             match bs.as_array() {
@@ -407,7 +407,7 @@ fn parse_account(a: &json::Value) -> Account {
     mut detail := "".to_string();
     mut stale := false;
     mut has_quota := false;
-    mut banked := BankedReset[];
+    mut banked := []BankedReset();
     mut banked_count: i64 = 0;
     match a.get("usage") {
         Some(u) => {
@@ -468,7 +468,7 @@ fn parse_account(a: &json::Value) -> Account {
 
 fn parse_lane(l: &json::Value) -> Lane {
     id := text_at(l, "lane");
-    mut accounts := Account[];
+    mut accounts := []Account();
     match l.get("accounts") {
         Some(x) => {
             match x.as_array() {
@@ -521,7 +521,7 @@ fn parse_custom_provider(p: &json::Value) -> Lane? {
     id := text_at(p, "id");
     if id.len() == 0 { return None; }
     base_url := text_at(p, "base_url");
-    mut accounts := Account[];
+    mut accounts := []Account();
     match p.get("keys") {
         Some(x) => {
             match x.as_array() {
@@ -539,7 +539,7 @@ fn parse_custom_provider(p: &json::Value) -> Lane? {
                             detail: base_url.to_string(),
                             stale: false,
                             has_quota: false,
-                            banked: BankedReset[],
+                            banked: []BankedReset(),
                             banked_count: 0
                         });
                     }
@@ -629,7 +629,7 @@ fn can_redeem_account(a: &Account, lane: &str, custom: bool) -> bool {
 }
 
 pub fn redeem_params(r: &ResetChoice) -> json::Value {
-    mut fields := json::Member[
+    mut fields := []json::Member[
         json::Member { key: "lane".to_string(), value: json::Value::Str(r.lane.to_string()) },
         json::Member { key: "account".to_string(), value: json::Value::Str(r.account.to_string()) }
     ];
@@ -684,7 +684,7 @@ fn add_key_kind(lane: &Lane) -> string {
     "".to_string()
 }
 
-fn field_append(dst: &mut u8[], src: &[u8], secret: bool) {
+fn field_append(dst: &mut []u8, src: &[u8], secret: bool) {
     for b in src {
         if (b < 32) || (b == 127) { continue; }
         if secret && ((b == 32) || (b == 9)) { continue; }
@@ -692,7 +692,7 @@ fn field_append(dst: &mut u8[], src: &[u8], secret: bool) {
     }
 }
 
-fn field_backspace(dst: &mut u8[]) {
+fn field_backspace(dst: &mut []u8) {
     if dst.len() == 0 { return; }
     dst.pop();
     while dst.len() > 0 {
@@ -782,26 +782,26 @@ fn valid_provider_base(url: &str) -> bool {
     true
 }
 
-fn provider_model_ids(raw: &str) -> string[] {
-    mut out := string[];
-    mut cur := u8[];
+fn provider_model_ids(raw: &str) -> []string {
+    mut out := []string();
+    mut cur := []u8();
     for b in raw.bytes() {
         if (b == b',') || (b == b'\n') || (b == b'\r') {
             tok := cur.trim();
             if tok.len() > 0 {
-                ts := tok.text().to_string();
+                ts := tok.to_text_lossy();
                 mut dup := false;
                 for x in &out { if x == &ts { dup = true; } }
                 if !dup { out.push(ts); }
             }
-            cur = u8[];
+            cur = []u8();
         } else {
             cur.push(b);
         }
     }
     tok := cur.trim();
     if tok.len() > 0 {
-        ts := tok.text().to_string();
+        ts := tok.to_text_lossy();
         mut dup := false;
         for x in &out { if x == &ts { dup = true; } }
         if !dup { out.push(ts); }
@@ -866,7 +866,7 @@ fn paint_provider_field(w: &mut ui_window::Window, width: i64, row: u64, field: 
     y := provider_field_y(row);
     if focus == field { w.fill(provider_field_rect(row, width), 0x281f24); }
     w.label(40, y, 92, label, MUTED, 13.0, 500.0);
-    mut shown := value.text().to_string();
+    mut shown := value.to_text_lossy();
     if secret && shown.len() > 0 { shown = mask_key(value); }
     mut color := TEXT;
     if shown.len() == 0 { shown = placeholder.to_string(); color = MUTED; }
@@ -876,7 +876,7 @@ fn paint_provider_field(w: &mut ui_window::Window, width: i64, row: u64, field: 
         if 140 + cw + 2 < width - 40 { w.fill(rect(140 + cw + 2, y - 16, 2, 22), ACCENT); }
     }
     if w.accessible {
-        mut val := value.text().to_string();
+        mut val := value.to_text_lossy();
         if secret {
             val = if value.len() == 0 { "Empty, hidden".to_string() } else { f"Hidden, {value.len()} characters" };
         }
@@ -887,7 +887,7 @@ fn paint_provider_field(w: &mut ui_window::Window, width: i64, row: u64, field: 
 const SIGNIN_NAME_ERROR: string = "Login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators, :*?\"<>| and the reserved name strategy are not allowed.";
 
 pub fn new() -> Accounts {
-    Accounts { lanes: Lane[], .. }
+    Accounts { lanes: []Lane(), .. }
 }
 
 fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
@@ -981,7 +981,7 @@ impl Accounts {
     }
 
     pub fn provider_blocked(&mut self, message: &str) {
-        if let Some(d) = &mut self.provider_draft {
+        if Some(d) := &mut self.provider_draft {
             d.saving = false;
             d.error = message.to_string();
         }
@@ -996,8 +996,8 @@ impl Accounts {
         self.pending_reset = "".to_string();
         self.pending_provider_remove = "".to_string();
         self.provider_draft = Some(ProviderDraft {
-            original: "".to_string(), id: u8[], name: u8[], base_url: u8[], api_format: "openai".to_string(),
-            models: u8[], api_key: u8[], key_name: u8[], clear_auth: false, focus: 0, saving: false, error: "".to_string()
+            original: "".to_string(), id: []u8(), name: []u8(), base_url: []u8(), api_format: "openai".to_string(),
+            models: []u8(), api_key: []u8(), key_name: []u8(), clear_auth: false, focus: 0, saving: false, error: "".to_string()
         });
         self.notice = "".to_string();
         self.error = "".to_string();
@@ -1016,16 +1016,16 @@ impl Accounts {
             return;
         }
         self.provider_draft = Some(ProviderDraft {
-            original: lane.provider_id.to_string(), id: lane.provider_id.bytes().copy(), name: lane.label.bytes().copy(),
-            base_url: lane.base_url.bytes().copy(), api_format: lane.api_format.to_string(), models: u8[],
-            api_key: u8[], key_name: u8[], clear_auth: false, focus: 0, saving: false, error: "".to_string()
+            original: lane.provider_id.to_string(), id: lane.provider_id.bytes().to_vec(), name: lane.label.bytes().to_vec(),
+            base_url: lane.base_url.bytes().to_vec(), api_format: lane.api_format.to_string(), models: []u8(),
+            api_key: []u8(), key_name: []u8(), clear_auth: false, focus: 0, saving: false, error: "".to_string()
         });
         self.notice = "".to_string();
         self.error = "".to_string();
     }
 
     fn provider_focus_step(&mut self, delta: i64) {
-        if let Some(d) = &mut self.provider_draft {
+        if Some(d) := &mut self.provider_draft {
             original := d.original.len() > 0;
             mut f := d.focus.i64();
             loop {
@@ -1039,7 +1039,7 @@ impl Accounts {
     }
 
     fn toggle_provider_format(&mut self) {
-        if let Some(d) = &mut self.provider_draft {
+        if Some(d) := &mut self.provider_draft {
             if d.saving { return; }
             d.api_format = if d.api_format == "anthropic" { "openai".to_string() } else { "anthropic".to_string() };
             d.error = "".to_string();
@@ -1048,7 +1048,7 @@ impl Accounts {
     }
 
     pub fn provider_type(&mut self, bytes: &[u8]) {
-        if let Some(d) = &mut self.provider_draft {
+        if Some(d) := &mut self.provider_draft {
             if d.saving || (d.focus == 3) || (d.focus == 7) { return; }
             match d.focus {
                 0 => { field_append(&mut d.id, bytes, false); },
@@ -1066,29 +1066,29 @@ impl Accounts {
 
     fn submit_provider(&mut self) -> Request {
         if self.provider_draft.is_none() { return .None; }
-        mut req := SaveProviderRequest { original: "", id: "", name: "", base_url: "", api_format: "openai", models: string[], api_key: "", key_name: "", replace_auth: false };
+        mut req := SaveProviderRequest { original: "", id: "", name: "", base_url: "", api_format: "openai", models: []string(), api_key: "", key_name: "", replace_auth: false };
         mut problem := "".to_string();
-        if let Some(d) = &mut self.provider_draft {
+        if Some(d) := &mut self.provider_draft {
             if d.saving { return .None; }
-            id := d.id.text().trim().to_lower().to_string();
+            id := d.id.to_text_lossy().trim().to_lower();
             if !valid_provider_id(&id) {
                 d.error = "Provider ID must be 1-40 lowercase letters, digits, hyphens or underscores.".to_string();
                 return .None;
             }
-            url := d.base_url.text().trim().to_string();
+            url := d.base_url.to_text_lossy().trim().to_string();
             if !valid_provider_base(&url) {
                 d.error = "Base URL must start with http:// or https:// and contain no spaces.".to_string();
                 return .None;
             }
-            name := d.name.text().trim().to_string();
-            key := d.api_key.text().trim().to_string();
-            key_name := d.key_name.text().trim().to_string();
+            name := d.name.to_text_lossy().trim().to_string();
+            key := d.api_key.to_text_lossy().trim().to_string();
+            key_name := d.key_name.to_text_lossy().trim().to_string();
             if (key.len() > 0) && (key_name.len() > 0) && (key_name.starts_with("used_") || !valid_login_name(key_name.bytes())) {
                 d.error = "Key name must be 1-40 printable ASCII characters starting with a letter or digit and cannot start with used_.".to_string();
                 return .None;
             }
-            mut models := string[];
-            if d.original.len() == 0 { models = provider_model_ids(&d.models.text()); }
+            mut models := []string();
+            if d.original.len() == 0 { models = provider_model_ids(&d.models.to_text_lossy()); }
             d.saving = true;
             d.error = "".to_string();
             req = SaveProviderRequest {
@@ -1103,7 +1103,7 @@ impl Accounts {
     fn key_provider(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
         if self.provider_draft.is_none() { return .None; }
         mut saving := false;
-        if let Some(d) = &self.provider_draft { saving = d.saving; }
+        if Some(d) := &self.provider_draft { saving = d.saving; }
         if saving || repeat != 0 { return .None; }
         ctrl := (mods & 0xc0) != 0;
         if (code == 41) && !ctrl {
@@ -1114,14 +1114,14 @@ impl Accounts {
         if code == 40 {
             if ctrl { return self.submit_provider(); }
             mut on_toggle := false;
-            if let Some(d) = &self.provider_draft { on_toggle = (d.focus == 3) || (d.focus == 7); }
+            if Some(d) := &self.provider_draft { on_toggle = (d.focus == 3) || (d.focus == 7); }
             if !on_toggle { return self.submit_provider(); }
         }
         if (code == 43) && ((mods & 0xfc3) == 0) {
             self.provider_focus_step(1);
             return .None;
         }
-        if let Some(d) = &mut self.provider_draft {
+        if Some(d) := &mut self.provider_draft {
             if d.focus == 3 && !ctrl && ((code == 40) || (code == 44) || (code == 80) || (code == 79)) {
                 d.api_format = if d.api_format == "anthropic" { "openai".to_string() } else { "anthropic".to_string() };
                 d.error = "".to_string();
@@ -1136,7 +1136,7 @@ impl Accounts {
         if ctrl {
             if code == 25 {
                 clip := ui_window::copied();
-                if let Some(d) = &mut self.provider_draft {
+                if Some(d) := &mut self.provider_draft {
                     match d.focus {
                         0 => { field_append(&mut d.id, &clip, false); },
                         1 => { field_append(&mut d.name, &clip, false); },
@@ -1150,14 +1150,14 @@ impl Accounts {
                 }
                 self.error = "".to_string();
             } else if code == 24 {
-                if let Some(d) = &mut self.provider_draft {
+                if Some(d) := &mut self.provider_draft {
                     match d.focus {
-                        0 => { d.id = u8[]; },
-                        1 => { d.name = u8[]; },
-                        2 => { d.base_url = u8[]; },
-                        4 => { d.models = u8[]; },
-                        5 => { d.api_key = u8[]; },
-                        6 => { d.key_name = u8[]; },
+                        0 => { d.id = []u8(); },
+                        1 => { d.name = []u8(); },
+                        2 => { d.base_url = []u8(); },
+                        4 => { d.models = []u8(); },
+                        5 => { d.api_key = []u8(); },
+                        6 => { d.key_name = []u8(); },
                         _ => {}
                     }
                     d.error = "".to_string();
@@ -1167,7 +1167,7 @@ impl Accounts {
             return .None;
         }
         if (code == 42) || (code == 76) {
-            if let Some(d) = &mut self.provider_draft {
+            if Some(d) := &mut self.provider_draft {
                 match d.focus {
                     0 => { field_backspace(&mut d.id); },
                     1 => { field_backspace(&mut d.name); },
@@ -1185,7 +1185,7 @@ impl Accounts {
     }
 
     fn draft_failed(&mut self, message: &str) {
-        if let Some(d) = &mut self.signin_draft {
+        if Some(d) := &mut self.signin_draft {
             d.starting = false;
             d.error = message.to_string();
         }
@@ -1197,7 +1197,7 @@ impl Accounts {
     }
 
     pub fn signin_draft_type(&mut self, bytes: &[u8]) {
-        if let Some(d) = &mut self.signin_draft {
+        if Some(d) := &mut self.signin_draft {
             if d.starting { return; }
             field_append(&mut d.name, bytes, false);
             d.error = "".to_string();
@@ -1208,9 +1208,9 @@ impl Accounts {
     fn submit_signin_draft(&mut self) -> Request {
         if self.signin.active || self.signin_draft.is_none() { return .None; }
         mut req := SignInStart { lane: "", label: "", account: "" };
-        if let Some(d) = &mut self.signin_draft {
+        if Some(d) := &mut self.signin_draft {
             if d.starting { return .None; }
-            name := d.name.text().trim().to_string();
+            name := d.name.to_text_lossy().trim().to_string();
             if (name.len() != 0) && !valid_login_name(name.bytes()) {
                 d.error = SIGNIN_NAME_ERROR.to_string();
                 return .None;
@@ -1228,7 +1228,7 @@ impl Accounts {
     fn key_signin_draft(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
         if self.signin_draft.is_none() { return .None; }
         mut starting := false;
-        if let Some(d) = &self.signin_draft { starting = d.starting; }
+        if Some(d) := &self.signin_draft { starting = d.starting; }
         if starting || repeat != 0 { return .None; }
         ctrl := (mods & 0xc0) != 0;
         if (code == 41) && !ctrl {
@@ -1240,14 +1240,14 @@ impl Accounts {
         if ctrl {
             if code == 25 {
                 clip := ui_window::copied();
-                if let Some(d) = &mut self.signin_draft {
+                if Some(d) := &mut self.signin_draft {
                     field_append(&mut d.name, &clip, false);
                     d.error = "".to_string();
                 }
                 self.error = "".to_string();
             } else if code == 24 {
-                if let Some(d) = &mut self.signin_draft {
-                    d.name = u8[];
+                if Some(d) := &mut self.signin_draft {
+                    d.name = []u8();
                     d.error = "".to_string();
                 }
                 self.error = "".to_string();
@@ -1255,7 +1255,7 @@ impl Accounts {
             return .None;
         }
         if (code == 42) || (code == 76) {
-            if let Some(d) = &mut self.signin_draft {
+            if Some(d) := &mut self.signin_draft {
                 field_backspace(&mut d.name);
                 d.error = "".to_string();
             }
@@ -1274,7 +1274,7 @@ impl Accounts {
     }
 
     pub fn add_blocked(&mut self, message: &str) {
-        if let Some(add) = &mut self.add {
+        if Some(add) := &mut self.add {
             add.saving = false;
             if add.error.len() == 0 { add.error = message.to_string(); }
         }
@@ -1283,7 +1283,7 @@ impl Accounts {
 
     pub fn add_type(&mut self, bytes: &[u8]) {
         if self.add.is_some() {
-            if let Some(add) = &mut self.add {
+            if Some(add) := &mut self.add {
                 if add.saving { return; }
                 if add.focus == 0 {
                     field_append(&mut add.name, bytes, false);
@@ -1311,10 +1311,10 @@ impl Accounts {
 
     pub fn key_saved(&mut self) {
         self.notice = "".to_string();
-        if let Some(add) = &self.add {
+        if Some(add) := &self.add {
             self.notice = f"Saved {add.default_name} for {add.label}.";
-            if add.name.text().trim().len() > 0 {
-                self.notice = f"Saved {add.name.text().trim().to_string()} for {add.label}.";
+            if add.name.to_text_lossy().trim().len() > 0 {
+                self.notice = f"Saved {add.name.to_text_lossy().trim().to_string()} for {add.label}.";
             }
         }
         self.add = None;
@@ -1325,15 +1325,15 @@ impl Accounts {
         if self.add.is_none() { return .None; }
         mut req := AddKeyRequest { lane: "", kind: "", custom: false, provider_id: "", account: "", api_key: "" };
         mut problem := "".to_string();
-        if let Some(add) = &mut self.add {
+        if Some(add) := &mut self.add {
             if add.saving { return .None; }
-            mut name := add.name.text().trim().to_string();
+            mut name := add.name.to_text_lossy().trim().to_string();
             if name.len() == 0 { name = add.default_name.to_string(); }
             if !valid_login_name(name.bytes()) {
                 add.error = SIGNIN_NAME_ERROR.to_string();
                 return .None;
             }
-            key := add.key.text().trim().to_string();
+            key := add.key.to_text_lossy().trim().to_string();
             if key.len() == 0 {
                 add.error = "The key cannot be empty.".to_string();
                 return .None;
@@ -1356,7 +1356,7 @@ impl Accounts {
     fn key_add(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
         if self.add.is_none() { return .None; }
         mut saving := false;
-        if let Some(add) = &self.add { saving = add.saving; }
+        if Some(add) := &self.add { saving = add.saving; }
         if saving { return .None; }
         ctrl := (mods & 0xc0) != 0;
         if (code == 41) && !ctrl {
@@ -1366,21 +1366,21 @@ impl Accounts {
         }
         if (code == 40) && !ctrl { return self.submit_add(); }
         if (code == 43) && (mods & 0xfc3) == 0 && repeat == 0 {
-            if let Some(add) = &mut self.add { add.focus = if add.focus == 0 { 1 } else { 0 }; }
+            if Some(add) := &mut self.add { add.focus = if add.focus == 0 { 1 } else { 0 }; }
             return .None;
         }
         if ctrl {
             if code == 25 {
                 clip := ui_window::copied();
-                if let Some(add) = &mut self.add {
+                if Some(add) := &mut self.add {
                     if add.focus == 0 { field_append(&mut add.name, &clip, false); }
                     else { field_append(&mut add.key, &clip, true); }
                     add.error = "".to_string();
                 }
                 self.error = "".to_string();
             } else if code == 24 {
-                if let Some(add) = &mut self.add {
-                    if add.focus == 0 { add.name = u8[]; } else { add.key = u8[]; }
+                if Some(add) := &mut self.add {
+                    if add.focus == 0 { add.name = []u8(); } else { add.key = []u8(); }
                     add.error = "".to_string();
                 }
                 self.error = "".to_string();
@@ -1388,7 +1388,7 @@ impl Accounts {
             return .None;
         }
         if (code == 42) || (code == 76) {
-            if let Some(add) = &mut self.add {
+            if Some(add) := &mut self.add {
                 if add.focus == 0 { field_backspace(&mut add.name); }
                 else { field_backspace(&mut add.key); }
                 add.error = "".to_string();
@@ -1478,7 +1478,7 @@ impl Accounts {
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
         self.pending_provider_remove = "".to_string();
-        mut lanes := Lane[];
+        mut lanes := []Lane();
         match document.get("lanes") {
             Some(x) => {
                 match x.as_array() {
@@ -1496,7 +1496,7 @@ impl Accounts {
                 match cp.as_array() {
                     Some(items) => {
                         for p in items {
-                            if let Some(lane) = parse_custom_provider(p) { self.lanes.push(lane); }
+                            if Some(lane) := parse_custom_provider(p) { self.lanes.push(lane); }
                         }
                     },
                     None => {}
@@ -1531,11 +1531,11 @@ impl Accounts {
         if self.signin_draft.is_some() {
             self.draft_failed(message);
         }
-        if let Some(add) = &mut self.add {
+        if Some(add) := &mut self.add {
             add.saving = false;
             add.error = message.to_string();
         }
-        if let Some(d) = &mut self.provider_draft {
+        if Some(d) := &mut self.provider_draft {
             d.saving = false;
             if d.error.len() == 0 { d.error = message.to_string(); }
             self.error = "".to_string();
@@ -1708,12 +1708,12 @@ impl Accounts {
             }
             if self.signin.accepts_code {
                 if plain && code == 40 {
-                    txt := self.signin.code_input.text().trim().to_string();
+                    txt := self.signin.code_input.to_text_lossy().trim().to_string();
                     if txt.len() == 0 {
                         self.notice = "Enter the sign-in code first.".to_string();
                         return .None;
                     }
-                    self.signin.code_input = u8[];
+                    self.signin.code_input = []u8();
                     self.notice = "Submitting sign-in code…".to_string();
                     return .SignInCode(txt);
                 }
@@ -1729,7 +1729,7 @@ impl Accounts {
                     return .None;
                 }
                 if ctrl && ((mods & 0xf03) == 0) && (code == 24) {
-                    self.signin.code_input = u8[];
+                    self.signin.code_input = []u8();
                     self.notice = "".to_string();
                     return .None;
                 }
@@ -1815,7 +1815,7 @@ impl Accounts {
             mut program := "".to_string();
             mut id := "".to_string();
             mut clears := "".to_string();
-            if let Some(i) = chosen {
+            if Some(i) := chosen {
                 b := &a.banked[i];
                 label = b.label.to_string();
                 program = b.program.to_string();
@@ -1883,8 +1883,8 @@ impl Accounts {
                 custom: lane.custom,
                 provider_id: lane.provider_id.to_string(),
                 default_name: next_profile_name(lane),
-                name: u8[],
-                key: u8[],
+                name: []u8(),
+                key: []u8(),
                 focus: 0,
                 saving: false,
                 error: "".to_string()
@@ -1906,7 +1906,7 @@ impl Accounts {
                     lane: lane.id.to_string(),
                     label: lane.label.to_string(),
                     default_name: signin_account(lane),
-                    name: u8[],
+                    name: []u8(),
                     starting: false,
                     error: "".to_string()
                 });
@@ -2052,17 +2052,17 @@ impl Accounts {
                     Some(row) => {
                         if f == 3 {
                             if ui_geometry::contains(provider_format_rect(row, 0), x, y) {
-                                if let Some(d) = &mut self.provider_draft { if !d.saving { d.api_format = "openai".to_string(); d.error = "".to_string(); d.focus = 3; } }
+                                if Some(d) := &mut self.provider_draft { if !d.saving { d.api_format = "openai".to_string(); d.error = "".to_string(); d.focus = 3; } }
                                 self.error = "".to_string();
                                 return .None;
                             }
                             if ui_geometry::contains(provider_format_rect(row, 1), x, y) {
-                                if let Some(d) = &mut self.provider_draft { if !d.saving { d.api_format = "anthropic".to_string(); d.error = "".to_string(); d.focus = 3; } }
+                                if Some(d) := &mut self.provider_draft { if !d.saving { d.api_format = "anthropic".to_string(); d.error = "".to_string(); d.focus = 3; } }
                                 self.error = "".to_string();
                                 return .None;
                             }
                         } else if ui_geometry::contains(provider_field_rect(row, width), x, y) {
-                            if let Some(d) = &mut self.provider_draft {
+                            if Some(d) := &mut self.provider_draft {
                                 if !d.saving {
                                     d.focus = f.u8();
                                     if f == 7 { d.clear_auth = !d.clear_auth; }
@@ -2081,9 +2081,9 @@ impl Accounts {
         if self.add.is_some() {
             if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
             if ui_geometry::contains(rect(32, 202, width - 64, 30), x, y) {
-                if let Some(add) = &mut self.add { add.focus = 0; }
+                if Some(add) := &mut self.add { add.focus = 0; }
             } else if ui_geometry::contains(rect(32, 246, width - 64, 30), x, y) {
-                if let Some(add) = &mut self.add { add.focus = 1; }
+                if Some(add) := &mut self.add { add.focus = 1; }
             }
             return .None;
         }
@@ -2096,7 +2096,7 @@ impl Accounts {
             if x >= width - 60 && x < width - 20 { self.shift_lane(1); return .None; }
         }
         v := self.view(width, height);
-        if let Some(i) = ui_rows::hit(v, x, y) {
+        if Some(i) := ui_rows::hit(v, x, y) {
             if i == self.cursor { return self.activate(); }
             self.cursor = i;
             self.selected = self.lanes[self.lane].accounts[i].name.to_string();
@@ -2112,7 +2112,7 @@ impl Accounts {
         if self.lane >= self.lanes.len() { return "".to_string(); }
         lane := &self.lanes[self.lane];
         n := lane.accounts.len();
-        mut parts := string[];
+        mut parts := []string();
         parts.push(if n == 1 { "1 login".to_string() } else { f"{n} logins" });
         if lane.billing.len() > 0 { parts.push(f"{billing_label(&lane.billing)} billing"); }
         if lane.strategy.len() > 0 { parts.push(f"{strategy_label(&lane.strategy)} switching"); }
@@ -2180,12 +2180,12 @@ impl Accounts {
                 mut prompt := "Paste code or callback URL".to_string();
                 mut prompt_color := MUTED;
                 if si.code_input.len() > 0 {
-                    prompt = si.code_input.text().to_string();
+                    prompt = si.code_input.to_text_lossy();
                     prompt_color = TEXT;
                 }
                 w.label(134, code_y, width - 182, &prompt, prompt_color, 14.0, 450.0);
                 if w.accessible {
-                    val := si.code_input.text().to_string();
+                    val := si.code_input.to_text_lossy();
                     w.describe(.Editor, "Sign-in code", &val, true, 126, code_y - 16, width - 166, 30);
                 }
             }
@@ -2202,7 +2202,7 @@ impl Accounts {
             return;
         }
 
-        if let Some(d) = &self.signin_draft {
+        if Some(d) := &self.signin_draft {
             w.fill(rect(24, 156, width - 48, height - 232), 0x1a1417);
             title := f"Sign in to {d.label} with browser";
             w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
@@ -2212,7 +2212,7 @@ impl Accounts {
             name_y: i64 = 242;
             if !d.starting { w.fill(rect(32, name_y - 16, width - 64, 30), 0x281f24); }
             w.label(40, name_y, 90, "Login name", MUTED, 13.0, 500.0);
-            mut name_text := d.name.text().to_string();
+            mut name_text := d.name.to_text_lossy();
             if name_text.len() == 0 {
                 name_text = if d.default_name.len() > 0 { f"({d.default_name})" } else { "(auto)".to_string() };
             }
@@ -2223,7 +2223,7 @@ impl Accounts {
                 if 150 + cw + 2 < width - 40 { w.fill(rect(150 + cw + 2, name_y - 16, 2, 22), ACCENT); }
             }
             if w.accessible {
-                val := d.name.text().to_string();
+                val := d.name.to_text_lossy();
                 w.describe(.Editor, "Sign-in login name", &val, !d.starting, 32, name_y - 16, width - 64, 30);
             }
             if d.error.len() > 0 {
@@ -2239,7 +2239,7 @@ impl Accounts {
             return;
         }
 
-        if let Some(d) = &self.provider_draft {
+        if Some(d) := &self.provider_draft {
             w.fill(rect(24, 62, width - 48, height - 88), 0x1a1417);
             orig := d.original.len() > 0;
             size := provider_page_size(height);
@@ -2311,7 +2311,7 @@ impl Accounts {
             return;
         }
 
-        if let Some(add) = &self.add {
+        if Some(add) := &self.add {
             w.fill(rect(24, 156, width - 48, height - 232), 0x1a1417);
             kind_label := if add.kind == "api_key" { "API key".to_string() } else { "subscription key".to_string() };
             title := if add.custom { f"Add {add.label} API key" } else { f"Add {add.label} {kind_label}" };
@@ -2322,7 +2322,7 @@ impl Accounts {
             if add.focus == 0 { w.fill(rect(32, name_y - 16, width - 64, 30), 0x281f24); }
             if add.focus == 1 { w.fill(rect(32, key_y - 16, width - 64, 30), 0x281f24); }
             w.label(40, name_y, 90, "Name", MUTED, 13.0, 500.0);
-            mut name_text := add.name.text().to_string();
+            mut name_text := add.name.to_text_lossy();
             if name_text.len() == 0 { name_text = f"({add.default_name})"; }
             name_color := if add.name.len() == 0 { MUTED } else { TEXT };
             w.label(140, name_y, width - 190, &name_text, name_color, 15.0, 450.0);
@@ -2331,7 +2331,7 @@ impl Accounts {
                 if 140 + cw + 2 < width - 40 { w.fill(rect(140 + cw + 2, name_y - 16, 2, 22), ACCENT); }
             }
             if w.accessible {
-                name_value := add.name.text().to_string();
+                name_value := add.name.to_text_lossy();
                 w.describe(.Editor, "Key name", &name_value, add.focus == 0, 32, name_y - 16, width - 64, 30);
             }
             w.label(40, key_y, 90, "Key", MUTED, 13.0, 500.0);
@@ -2409,7 +2409,7 @@ impl Accounts {
             }
         }
         for i in view.first..view.end {
-            let Some(r) = ui_rows::row(view, i) else { continue; };
+            Some(r) := ui_rows::row(view, i) else { continue; };
             a := &self.lanes[self.lane].accounts[i];
             selected := i == self.cursor;
             if selected {

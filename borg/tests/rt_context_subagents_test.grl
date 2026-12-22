@@ -28,7 +28,7 @@ fn check(t: &mut Tally, ok: bool, what: &str) {
     }
 }
 
-fn cs(text: &[u8]) -> u8[] {
+fn cs(text: &[u8]) -> []u8 {
     ffi_store::cstring(text)
 }
 
@@ -74,7 +74,7 @@ struct StoredSession {
 
 fn stored_session(st: u64, s: &borg_types::SessionId) -> StoredSession? {
     sid := cs(s.uuid.format().bytes());
-    mut buf := u8[0; 4096];
+    mut buf := []u8[0; 4096];
     mut len := ffi_store::SizeOut { val: 0 };
     mut rc: i32 = 0;
     unsafe {
@@ -132,15 +132,15 @@ fn watch_of(v: &(borg_types::WatchId?)) -> borg_types::WatchId {
 
 fn failed<T>(r: borg_types::BorgError!T) -> bool {
     match r {
-        _v: T => { return false; },
-        _e: borg_types::BorgError => { return true; }
+        Ok(_v) => { return false; },
+        Err(_e) => { return true; }
     }
 }
 
 fn plan_failed(r: rt_subagents::PlanError!rt_subagents::PlanSnapshot) -> bool {
     match r {
-        _p: rt_subagents::PlanSnapshot => { return false; },
-        _e: rt_subagents::PlanError => { return true; }
+        Ok(_p) => { return false; },
+        Err(_e) => { return true; }
     }
 }
 
@@ -161,7 +161,7 @@ fn schema(name: &str) -> rt_context::ToolSchema {
 }
 
 fn make_prefix(order: u64) -> rt_context::StaticPrefix {
-    mut tools := rt_context::ToolSchema[];
+    mut tools := []rt_context::ToolSchema();
     if order == 0 {
         tools.push(schema("read_file"));
         tools.push(schema("exec"));
@@ -179,7 +179,7 @@ fn user(text: &str) -> rt_context::ContextMessage {
 }
 
 fn tool_use(call: &str, thinking: bool) -> rt_context::ContextMessage {
-    mut parts := rt_context::ContextPart[];
+    mut parts := []rt_context::ContextPart();
     if thinking {
         parts.push(rt_context::ContextPart::Thinking(rt_context::ThinkingPart { text: "plan the call".to_string(), signature: f"sig-{call}==".to_string(), encrypted_content: f"gAAAA{call}opaque/+=".to_string() }));
     }
@@ -224,10 +224,10 @@ fn prefix_cache(t: &mut Tally) {
     check(t, a.bytes() == b.bytes() && a.fingerprint() == b.fingerprint(), "prefix: tool order does not change bytes");
     check(t, a.tools[0].name == "exec" && a.tools[2].name == "write_file", "prefix: tools sorted by name");
     check(t, a.fingerprint().len() == 64, "prefix: fingerprint");
-    c := rt_context::StaticPrefix::new("You are Borg!", "Keep changes small.", rt_context::ToolSchema[]);
+    c := rt_context::StaticPrefix::new("You are Borg!", "Keep changes small.", []rt_context::ToolSchema());
     check(t, c.fingerprint() != a.fingerprint(), "prefix: content change changes fingerprint");
 
-    first_bytes := a.bytes().copy();
+    first_bytes := a.bytes().to_vec();
     first_fp := a.fingerprint().to_string();
     mut p := rt_context::PromptProjector::new(a, 256);
     breakpoint := p.prefix.bytes().len();
@@ -340,7 +340,7 @@ fn compaction(t: &mut Tally, dir: &str) {
     check(t, rt_context::plan_compaction_split(&interrupted, 1).expect("plan_compaction_split succeeds").index == 5, "split: an interrupted call cannot pin all future turns to the checkpoint");
     delayed := [tool_use("slow", false), user("resume"), tool_use("done", false), tool_out("done", "ok"), tool_out("slow", "late")];
     check(t, !rt_context::split_is_pair_safe(&delayed, 4), "split: a late result still belongs to its original call");
-    cfg := borg_config::CompactionConfig { background: true, background_threshold_percent: 65, after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100, budgets: borg_config::CompactionBudgetOverride[] };
+    cfg := borg_config::CompactionConfig { background: true, background_threshold_percent: 65, after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100, budgets: []borg_config::CompactionBudgetOverride() };
     budget := rt_context::TokenBudget::new(&cfg, 3000, 1000);
     check(t, budget.usable() == 2000 && budget.soft_limit() == 1600 && budget.hard_limit() == 1900, "budget: limits");
     check(t, budget.pressure(50) == .Nominal && budget.pressure(1700) == .Soft && budget.pressure(1950) == .Hard, "budget: pressure");
@@ -350,7 +350,7 @@ fn compaction(t: &mut Tally, dir: &str) {
     check(t, before > 1600, "compaction: context over the soft trigger");
     pressure := mgr.observe(before).expect("observe succeeds");
     check(t, pressure != .Nominal && mgr.state.tag() == 1, "fsm: threshold moves to Pending");
-    prefix_before := p.prefix.bytes().copy();
+    prefix_before := p.prefix.bytes().to_vec();
     commit := mgr.run(&mut p, st, &sid, "Summary: listed files, answered two questions.").expect("run succeeds").expect("run succeeds");
     check(t, mgr.state.tag() == 0, "fsm: completed and settled back to Nominal");
     check(t, commit.dropped_count == 9 && commit.after_tokens < commit.before_tokens, "compaction: dropped prefix history");
@@ -370,7 +370,7 @@ fn compaction(t: &mut Tally, dir: &str) {
     check(t, back.projection() == expected && back.history.len() == expected_len, "restore: identical context after reopen");
     check(t, back.compacted_through_seq == 9 && back.last_seq == commit.event_seq + 1, "restore: compaction boundary and head");
     check(t, back.history[0].role == .CompactionSummary, "restore: summary entry first");
-    other := rt_context::StaticPrefix::new("A different system prompt", "", rt_context::ToolSchema[]);
+    other := rt_context::StaticPrefix::new("A different system prompt", "", []rt_context::ToolSchema());
     changed := rt_context::PromptProjector::restore(st2, &sid, other, 4096).expect("restore succeeds");
     check(t, (changed.prefix.bytes() != back.prefix.bytes()) && (changed.history_bytes() == back.history_bytes()) && (changed.last_seq == back.last_seq), "restore: a changed static prefix preserves saved history and replay");
 
@@ -387,7 +387,7 @@ fn compaction(t: &mut Tally, dir: &str) {
 
 // ---- Supervisor, FSM and watchers ---------------------------------------------------------------
 
-fn find_reason(ns: &rt_subagents::WakeupNotification[], reason: rt_subagents::WakeReason) -> u64 {
+fn find_reason(ns: &[rt_subagents::WakeupNotification], reason: rt_subagents::WakeReason) -> u64 {
     mut n: u64 = 0;
     for w in ns {
         if w.reason == reason {
@@ -454,7 +454,7 @@ fn supervisor(t: &mut Tally, dir: &str) {
     hub.wait_agent(root, [ssub]);
     killed := sup.kill_subtree("/root/a", .Stopped).expect("kill_subtree succeeds");
     check(t, killed.len() == 2 && killed[0].eq(&ssub) && killed[1].eq(&sa), "kill: subtree deepest first");
-    mut exits := rt_subagents::WakeupNotification[];
+    mut exits := []rt_subagents::WakeupNotification();
     for k in &killed {
         for n in hub.on_subagent_phase(k.*, &sup.phase_of(&sup.path_of(k).expect("path_of succeeds")).expect("phase_of succeeds")) {
             exits.push(n);
@@ -519,8 +519,8 @@ fn goals_plans(t: &mut Tally, dir: &str) {
     check(t, failed(gm.create_goal(&s, "another", None)), "goal: second open goal refused");
     gm.update_goal(&s, .Blocked, false).expect("update_goal succeeds");
     match gm.update_goal(&s, .Active, false) {
-        _g: rt_subagents::Goal => { check(t, false, "goal: blocked resume needs authorization"); },
-        e: borg_types::BorgError => { check(t, e.kind == .Conflict, "goal: blocked resume needs authorization"); }
+        Ok(_g) => { check(t, false, "goal: blocked resume needs authorization"); },
+        Err(e) => { check(t, e.kind == .Conflict, "goal: blocked resume needs authorization"); }
     }
     check(t, gm.update_goal(&s, .Active, true).expect("update_goal succeeds").status == .Active, "goal: authorized resume");
     gm.update_goal(&s, .Complete, false).expect("update_goal succeeds");
@@ -534,13 +534,13 @@ fn goals_plans(t: &mut Tally, dir: &str) {
     check(t, p2.revision == 2 && p2.items[0].id.eq(&c) && p2.items[1].id.eq(&a) && p2.items[2].id.eq(&b), "plan: reorder preserves exact UUIDs");
     check(t, p2.items[0].status == .InProgress && p2.items[2].status == .InProgress, "plan: several items in progress");
     match gm.update_plan(&s, &[item(Some(a), "x", .Pending)], Some(1)) {
-        e: rt_subagents::PlanError => {
+        Err(e) => {
             match e {
                 .RevisionConflict(cur) => { check(t, cur == 2, "plan: stale revision conflict"); },
                 _ => { check(t, false, "plan: stale revision conflict"); }
             }
         },
-        _p: rt_subagents::PlanSnapshot => { check(t, false, "plan: stale revision conflict"); }
+        Ok(_p) => { check(t, false, "plan: stale revision conflict"); }
     }
     mut long := "".to_string();
     for _ in 501 {
@@ -551,22 +551,22 @@ fn goals_plans(t: &mut Tally, dir: &str) {
         wide.append("é");
     }
     match gm.update_plan(&s, &[item(None, &long, .Pending)], Some(2)) {
-        e: rt_subagents::PlanError => {
+        Err(e) => {
             match e {
                 .ContentTooLong(i) => { check(t, i == 0, "plan: >500 chars refused"); },
                 _ => { check(t, false, "plan: >500 chars refused"); }
             }
         },
-        _p: rt_subagents::PlanSnapshot => { check(t, false, "plan: >500 chars refused"); }
+        Ok(_p) => { check(t, false, "plan: >500 chars refused"); }
     }
     match gm.update_plan(&s, &[item(Some(rt_subagents::new_uuid()), "ghost", .Pending)], None) {
-        e: rt_subagents::PlanError => {
+        Err(e) => {
             match e {
                 .UnknownItem(_) => { check(t, true, "plan: unknown id refused"); },
                 _ => { check(t, false, "plan: unknown id refused"); }
             }
         },
-        _p: rt_subagents::PlanSnapshot => { check(t, false, "plan: unknown id refused"); }
+        Ok(_p) => { check(t, false, "plan: unknown id refused"); }
     }
     p3 := gm.update_plan(&s, &[item(Some(c), "write tests", .Completed), item(Some(b), &wide, .AwaitingReview), item(Some(p2.items[3].id), "land", .Blocked)], Some(2)).expect("update_plan succeeds");
     check(t, p3.revision == 3 && p3.items.len() == 3 && p3.items[1].content.char_count() == 500, "plan: removal and 500-char content");
@@ -655,11 +655,11 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
     p.record(st, &sid, user("next")).expect("record succeeds");
 
     // Micro-compaction declines when min_saved_tokens is not met (leaves cache prefix untouched).
-    none_mc := p.microcompact(st, &sid, 1, 999999, &string[]).expect("microcompact succeeds");
+    none_mc := p.microcompact(st, &sid, 1, 999999, &[]string()).expect("microcompact succeeds");
     check(t, none_mc.is_none(), "microcompact: declines below savings threshold without busting cache");
 
     // Micro-compaction clears old oversized output while keeping recent output intact.
-    mc_opt := p.microcompact(st, &sid, 1, 1000, &string[]).expect("microcompact succeeds");
+    mc_opt := p.microcompact(st, &sid, 1, 1000, &[]string()).expect("microcompact succeeds");
     mc := mc_opt.expect("mc_opt is present");
     check(t, (mc.cleared == 1) && (mc.saved_tokens >= 9000), "microcompact: clears old oversized tool output");
 
@@ -715,7 +715,7 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
     for _ in 80 {
         big_mid.append("middle-log-chunk-0123456789 ");
     }
-    mut h := rt_context::ContextMessage[];
+    mut h := []rt_context::ContextMessage();
     h.push(user("ORIGINAL_OBJECTIVE_ANCHOR: refactor auth cleanly"));
     h.push(rt_context::ContextMessage::text(.Assistant, "Starting refactor."));
     h.push(tool_use("c_mid", false));
@@ -737,7 +737,7 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
     check(t, rendered.contains("middle message(s) omitted") && rendered.contains("tool call(s)"), "handoff: reports omitted middle span and tool count");
 
     // When a CompactionSummary exists, it becomes the head anchor and closes </conversation-summary>.
-    mut hc := rt_context::ContextMessage[];
+    mut hc := []rt_context::ContextMessage();
     hc.push(user("OLD_PRE_COMPACT_MSG"));
     hc.push(rt_context::ContextMessage::text(.CompactionSummary, "COMPACT_ANCHOR_SUMMARY"));
     hc.push(user("POST_COMPACT_TURN"));
@@ -758,7 +758,7 @@ fn history_query_and_index(t: &mut Tally, dir: &str) {
     sid1 := &sid1_s;
     sid2 := &sid2_s;
 
-    mut p1 := rt_context::PromptProjector::new(rt_context::StaticPrefix::new("sys", "", rt_context::ToolSchema[]), 100000);
+    mut p1 := rt_context::PromptProjector::new(rt_context::StaticPrefix::new("sys", "", []rt_context::ToolSchema()), 100000);
     s1 := p1.record(store, sid1, rt_context::ContextMessage::text(.User, "alpha needle first prompt")).expect("m1");
     _ := p1.record(store, sid1, rt_context::ContextMessage {
         role: .Assistant,
@@ -779,10 +779,10 @@ fn history_query_and_index(t: &mut Tally, dir: &str) {
 
     // Microcompact clears call_h1 in the live window and commit_compaction folds early messages,
     // yet query_history must still recover both the original prompt and the cleared tool output.
-    _ := p1.microcompact(store, sid1, 0, 100, &string[]).expect("mc");
+    _ := p1.microcompact(store, sid1, 0, 100, &[]string()).expect("mc");
     _ := p1.commit_compaction(store, sid1, "summary checkpoint", 4, s3).expect("cc");
 
-    mut p2 := rt_context::PromptProjector::new(rt_context::StaticPrefix::new("sys", "", rt_context::ToolSchema[]), 100000);
+    mut p2 := rt_context::PromptProjector::new(rt_context::StaticPrefix::new("sys", "", []rt_context::ToolSchema()), 100000);
     _ := p2.record(store, sid2, rt_context::ContextMessage::text(.User, "cross session token PHOENIX_99")).expect("s2m1");
 
     // Lexical lookup recovers cleared tool output from the durable journal.

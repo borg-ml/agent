@@ -1,4 +1,5 @@
 module tui_signin;
+use mem;
 use strings;
 use tui_term;
 use tui_qr;
@@ -13,42 +14,42 @@ pub struct SignIn {
     // Whether a sign-in runs, and the Settings provider (`tui_settings` lane index) it is for.
     pub active: bool,
     pub lane: u64,
-    pub provider: u8[],
+    pub provider: []u8,
     // The provider's latest instruction.
-    pub status: u8[],
-    pub url: u8[],
+    pub status: []u8,
+    pub url: []u8,
     // The code ChatGPT's device page asks for.
-    pub user_code: u8[],
+    pub user_code: []u8,
     // Claude and Gemini finish from a code, or the address the browser landed on, pasted here.
     pub accepts_code: bool,
-    pub pasted: u8[],
+    pub pasted: []u8,
     // Put away with Esc; the Signing in row in Settings brings it back.
     pub hidden: bool,
     // Dense1x2 rows of `qr_url`, encoded once per link.
-    qr_url: u8[],
-    qr: u8[][]
+    qr_url: []u8,
+    qr: [][]u8
 }
 
 pub enum SignInAction {
     None,
     // Esc or Ctrl+C put the view away; the sign-in keeps running.
     Hide,
-    OpenLink(u8[]),
-    CopyLink(u8[]),
-    SubmitCode(u8[])
+    OpenLink([]u8),
+    CopyLink([]u8),
+    SubmitCode([]u8)
 }
 
 // `text` cut into rows of at most `width` characters: links have no spaces to wrap at.
-fn chunks(text: &[u8], width: u64) -> u8[][] {
-    mut rows := u8[][];
-    mut row := u8[];
+fn chunks(text: &[u8], width: u64) -> [][]u8 {
+    mut rows := [][]u8();
+    mut row := []u8();
     mut n: u64 = 0;
     mut i: u64 = 0;
     while i < text.len() {
         d := tui_term::decode_utf8(text, i);
         step := d.len.max(1);
         if n == width.max(1) {
-            rows.push(row.replace(u8[]));
+            rows.push(mem::replace(&mut row, []u8()));
             n = 0;
         }
         row.append(text[i..(i + step).min(text.len())]);
@@ -62,12 +63,12 @@ fn chunks(text: &[u8], width: u64) -> u8[][] {
 }
 
 // `text` wrapped at spaces into rows of at most `width` characters.
-fn words(text: &[u8], width: u64) -> u8[][] {
-    mut rows := u8[][];
-    mut row := u8[];
+fn words(text: &[u8], width: u64) -> [][]u8 {
+    mut rows := [][]u8();
+    mut row := []u8();
     for word in text.split_whitespace() {
         if (row.len() != 0) && (row.char_count() + 1 + word.char_count() > width) {
-            rows.push(row.replace(u8[]));
+            rows.push(mem::replace(&mut row, []u8()));
         }
         if row.len() != 0 {
             row.push(b' ');
@@ -81,31 +82,31 @@ fn words(text: &[u8], width: u64) -> u8[][] {
 }
 
 // The last `width` characters of `s`, so the end of a long paste stays in view.
-fn tail(s: &[u8], width: u64) -> u8[] {
+fn tail(s: &[u8], width: u64) -> []u8 {
     mut skip := s.char_count().max(width) - width;
     mut i: u64 = 0;
     while (skip > 0) && (i < s.len()) {
         i += tui_term::decode_utf8(s, i).len.max(1);
         skip -= 1;
     }
-    s[i..s.len()].copy()
+    s[i..s.len()].to_vec()
 }
 
 // A word that ends a sentence (`.`, `,` or `)`) without that punctuation.
-fn without_trailing_punctuation(word: &[u8]) -> u8[] {
+fn without_trailing_punctuation(word: &[u8]) -> []u8 {
     mut end := word.len();
     while (end > 0) && ((word[end - 1] == b'.') || (word[end - 1] == b',') || (word[end - 1] == b')')) {
         end -= 1;
     }
-    word[0..end].copy()
+    word[0..end].to_vec()
 }
 
 // `status` with each occurrence of the link replaced by "the link above".
-fn without_link(status: &[u8], url: &[u8]) -> u8[] {
+fn without_link(status: &[u8], url: &[u8]) -> []u8 {
     if url.len() == 0 {
-        return status.copy();
+        return status.to_vec();
     }
-    mut out := u8[];
+    mut out := []u8();
     mut i: u64 = 0;
     while i < status.len() {
         if (i + url.len() <= status.len()) && (status[i..i + url.len()] == url) {
@@ -120,17 +121,17 @@ fn without_link(status: &[u8], url: &[u8]) -> u8[] {
 }
 
 struct Row {
-    text: u8[],
+    text: []u8,
     style: tui_term::Style
 }
 
 fn row(text: &[u8], style: tui_term::Style) -> Row {
-    Row { text: text.copy(), style }
+    Row { text: text.to_vec(), style }
 }
 
 impl SignIn {
     pub fn idle() -> SignIn {
-        SignIn { active: false, lane: 0, provider: u8[], status: u8[], url: u8[], user_code: u8[], accepts_code: false, pasted: u8[], hidden: false, qr_url: u8[], qr: u8[][] }
+        SignIn { active: false, lane: 0, provider: []u8(), status: []u8(), url: []u8(), user_code: []u8(), accepts_code: false, pasted: []u8(), hidden: false, qr_url: []u8(), qr: [][]u8() }
     }
 
     // A sign-in started on the host; nothing shows until it prints a link.
@@ -138,24 +139,24 @@ impl SignIn {
         self.finish();
         self.active = true;
         self.lane = lane;
-        self.provider = provider.copy();
-        self.status = "Starting sign-in…".bytes().copy();
+        self.provider = provider.to_vec();
+        self.status = "Starting sign-in…".bytes().to_vec();
         self.accepts_code = accepts_code;
     }
 
     // A line the running sign-in printed. It becomes the status; the first `https://` word is
     // the link (and `enter code X` the device code), which shows the view. Returns the link the
     // first time one appears, for the host to open in a browser; empty otherwise.
-    pub fn output(&mut self, line: &[u8]) -> u8[] {
+    pub fn output(&mut self, line: &[u8]) -> []u8 {
         text := line.trim();
         if !self.active || (text.len() == 0) {
-            return u8[];
+            return []u8();
         }
-        self.status = text.copy();
+        self.status = text.to_vec();
         if self.url.len() != 0 {
-            return u8[];
+            return []u8();
         }
-        mut url := u8[];
+        mut url := []u8();
         for word in text.split_whitespace() {
             if word.starts_with("https://") {
                 url = without_trailing_punctuation(word);
@@ -163,7 +164,7 @@ impl SignIn {
             }
         }
         if url.len() == 0 {
-            return u8[];
+            return []u8();
         }
         match text.find("enter code ") {
             Some(at) => {
@@ -175,7 +176,7 @@ impl SignIn {
             },
             None => {}
         }
-        self.url = url.copy();
+        self.url = url.clone();
         self.hidden = false;
         url
     }
@@ -218,8 +219,8 @@ impl SignIn {
             },
             .Enter => {
                 if self.pasted.trim().len() != 0 {
-                    self.status = "Checking the pasted code…".bytes().copy();
-                    return .SubmitCode(self.pasted.replace(u8[]));
+                    self.status = "Checking the pasted code…".bytes().to_vec();
+                    return .SubmitCode(mem::replace(&mut self.pasted, []u8()));
                 }
             },
             .Char(c) => {
@@ -227,9 +228,9 @@ impl SignIn {
                     self.hidden = true;
                     return .Hide;
                 } else if ctrl && (c == 111) {
-                    return .OpenLink(self.url.copy());
+                    return .OpenLink(self.url.clone());
                 } else if ctrl && (c == 121) {
-                    return .CopyLink(self.url.copy());
+                    return .CopyLink(self.url.clone());
                 } else if ctrl && (c == 117) {
                     self.pasted.clear();
                 } else if !ctrl && self.accepts_code {
@@ -260,13 +261,13 @@ impl SignIn {
         text_w := width.u64();
         muted := tui_term::fg(tui_term::SIGN_IN_MUTED);
         if self.qr_url != self.url {
-            self.qr = if self.url.len() == 0 { u8[][] } else { tui_qr::lines(&self.url) };
-            self.qr_url = self.url.copy();
+            self.qr = if self.url.len() == 0 { [][]u8() } else { tui_qr::lines(&self.url) };
+            self.qr_url = self.url.clone();
         }
-        mut rows := Row[];
+        mut rows := []Row();
         if self.user_code.len() != 0 {
             rows.push(row("", tui_term::PLAIN));
-            mut code := "Enter code  ".bytes().copy();
+            mut code := "Enter code  ".bytes().to_vec();
             code.append(&self.user_code);
             rows.push(row(&code, tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD)));
         }
@@ -283,7 +284,7 @@ impl SignIn {
         if self.accepts_code {
             rows.push(row("", tui_term::PLAIN));
             rows.push(row("Paste the code, or the address the browser landed on, then press Enter:", muted));
-            mut field := "› ".bytes().copy();
+            mut field := "› ".bytes().to_vec();
             field.append(&self.pasted);
             field.append("▏");
             rows.push(row(&tail(&field, text_w), tui_term::Style { fg: tui_term::WHITE, bg: tui_term::SIGN_IN_FIELD, attrs: 0 }));
@@ -295,17 +296,17 @@ impl SignIn {
         if show_qr && (self.qr.len() + chrome + link.len() > height.u64()) {
             link = [row("", tui_term::PLAIN), row("Scan with your phone · Ctrl+Y copies the link", muted)];
         }
-        mut ordered := Row[];
+        mut ordered := []Row();
         for i, r in rows {
             if i == link_at {
-                for l in link.replace(Row[]) {
+                for l in mem::replace(&mut link, []Row()) {
                     ordered.push(l);
                 }
             }
             ordered.push(r);
         }
         mut y: u16 = 1;
-        mut title := "Sign in to ".bytes().copy();
+        mut title := "Sign in to ".bytes().to_vec();
         title.append(&self.provider);
         grid.put_text(x0, y, right, &title, tui_term::fg_attrs(tui_term::SIGN_IN_ACCENT, tui_term::ATTR_BOLD));
         y += 2;

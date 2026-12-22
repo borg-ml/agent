@@ -434,8 +434,8 @@ pub extern "C" lib "borg_store" fn borg_store_search(
 pub extern "C" lib "borg_store" fn borg_store_search_wait(st: u64, timeout_ms: u32) -> i32;
 
 // `text` plus the NUL terminator a `CStr` parameter needs (`cstring(x).cstr()`).
-pub fn cstring(text: &[u8]) -> u8[] {
-    mut out := u8[];
+pub fn cstring(text: &[u8]) -> []u8 {
+    mut out := []u8();
     for b in text {
         out.push(b);
     }
@@ -444,8 +444,8 @@ pub fn cstring(text: &[u8]) -> u8[] {
 }
 
 // The bytes of a fixed C char buffer up to its first NUL.
-pub fn until_nul(buf: &[u8]) -> u8[] {
-    mut out := u8[];
+pub fn until_nul(buf: &[u8]) -> []u8 {
+    mut out := []u8();
     for b in buf {
         if b == 0 {
             return out;
@@ -456,11 +456,11 @@ pub fn until_nul(buf: &[u8]) -> u8[] {
 }
 
 // The library's message for a status code.
-pub fn strerror(code: i32) -> u8[] {
-    unsafe { (borg_store_strerror(code).to_bytes() ?? u8[]) }
+pub fn strerror(code: i32) -> []u8 {
+    unsafe { (borg_store_strerror(code).to_bytes() ?? []u8()) }
 }
 
 // Thread-local diagnostic message from the most recent failed borg_store_* call (empty if none).
-pub fn last_error() -> u8[] {
-    unsafe { (borg_store_last_error().to_bytes() ?? u8[]) }
+pub fn last_error() -> []u8 {
+    unsafe { (borg_store_last_error().to_bytes() ?? []u8()) }
 }

@@ -338,6 +338,6 @@ pub extern "C" lib "borg_crypto" fn borg_zstd_decompress(
 ) -> i32;
 
 // The library version string ("borg_crypto 1.0.0").
-pub fn version() -> u8[] {
-    unsafe { (borg_crypto_version().to_bytes() ?? u8[]) }
+pub fn version() -> []u8 {
+    unsafe { (borg_crypto_version().to_bytes() ?? []u8()) }
 }

@@ -75,8 +75,8 @@ fn text(b: &[u8]) -> string {
     b.to_text_lossy()
 }
 
-fn until_nul(b: &[u8]) -> u8[] {
-    mut out := u8[];
+fn until_nul(b: &[u8]) -> []u8 {
+    mut out := []u8();
     for c in b {
         if c == 0 {
             break;
@@ -86,7 +86,7 @@ fn until_nul(b: &[u8]) -> u8[] {
     out
 }
 
-fn json_str(out: &mut u8[], s: &[u8]) {
+fn json_str(out: &mut []u8, s: &[u8]) {
     out.push(b'"');
     for c in s {
         if (c == b'"') || (c == b'\\') {
@@ -105,26 +105,26 @@ fn json_str(out: &mut u8[], s: &[u8]) {
 
 // ---- process spawning (borg_proc_spawn) ----
 
-fn le64(out: &mut u8[], v: u64) {
+fn le64(out: &mut []u8, v: u64) {
     for k in 8 {
         out.push(((v >> (8 * k)) & 255).wrap_u8());
     }
 }
 
 // Spawns `argv[0]` with `argv`; stdio inherited unless `detached` (new session, stdio null).
-fn spawn(argv: &u8[][], detached: bool) -> ffi_sys::BorgProc? {
+fn spawn(argv: &[[]u8], detached: bool) -> ffi_sys::BorgProc? {
     spawn_mode(argv, detached, !detached)
 }
 
-fn spawn_mode(argv: &u8[][], new_session: bool, inherit_stdio: bool) -> ffi_sys::BorgProc? {
-    mut strs := u8[][];
+fn spawn_mode(argv: &[[]u8], new_session: bool, inherit_stdio: bool) -> ffi_sys::BorgProc? {
+    mut strs := [][]u8();
     for a in argv {
-        mut s := a.copy();
+        mut s := a.clone();
         s.push(0);
         strs.push(s);
     }
     // NULL-terminated `const char *argv[]`; `strs` outlives the call.
-    mut ptrs := u8[];
+    mut ptrs := []u8();
     unsafe {
         for s in &strs {
             le64(&mut ptrs, (&s[0]).ptr().addr());
@@ -173,7 +173,7 @@ fn wait(proc: &ffi_sys::BorgProc) -> u64 {
     }
 }
 
-fn run_sibling(name: &[u8], rest: &[u8[]]) -> u64 {
+fn run_sibling(name: &[u8], rest: &[[]u8]) -> u64 {
     path := borg_paths::sibling(name);
     if !fs::exists(&path) {
         n := text(name);
@@ -183,9 +183,9 @@ fn run_sibling(name: &[u8], rest: &[u8[]]) -> u64 {
     }
     mut argv := [path];
     for a in rest {
-        argv.push(a.copy());
+        argv.push(a.clone());
     }
-    let Some(p) = spawn(&argv, false) else {
+    Some(p) := spawn(&argv, false) else {
         n := text(name);
         println(f"borg: could not start {n}");
         return 126;
@@ -203,18 +203,18 @@ fn js(s: &[u8]) -> json::Value {
     json::Value::Str(s.to_text_lossy())
 }
 
-fn field_text(v: &json::Value, key: &[u8]) -> u8[] {
-    k := key.to_str() ?? return u8[];
+fn field_text(v: &json::Value, key: &[u8]) -> []u8 {
+    k := key.to_str() ?? return []u8();
     match v.get(k) {
         Some(f) => {
             match f.as_str() {
-                Some(s) => { return s.bytes().copy(); },
+                Some(s) => { return s.bytes().to_vec(); },
                 None => {}
             }
         },
         None => {}
     }
-    u8[]
+    []u8()
 }
 
 fn field_u64(v: &json::Value, key: &[u8]) -> u64 {
@@ -250,7 +250,7 @@ fn local_rpc_at(sock_path: &[u8], method: &[u8], params: json::Value, timeout_ms
         return None;
     }
     mut s := net_tunnel::TcpStream { fd: fd.val.wrap_i32() };
-    mut line := json::to_text(&json::Value::Object(json::Member[jm("id", json::Value::Int(1)), jm("method", js(method)), jm("params", params)])).bytes().copy();
+    mut line := json::to_text(&json::Value::Object([]json::Member[jm("id", json::Value::Int(1)), jm("method", js(method)), jm("params", params)])).bytes().to_vec();
     line.push(b'\n');
     mut off: u64 = 0;
     while off < line.len() {
@@ -261,8 +261,8 @@ fn local_rpc_at(sock_path: &[u8], method: &[u8], params: json::Value, timeout_ms
         }
         off += r.n;
     }
-    mut buf := u8[];
-    mut chunk := u8[0; 65536];
+    mut buf := []u8();
+    mut chunk := []u8[0; 65536];
     mut now := unsafe { ffi_sys::borg_mono_ms() };
     deadline := now + timeout_ms;
     loop {
@@ -284,8 +284,8 @@ fn local_rpc_at(sock_path: &[u8], method: &[u8], params: json::Value, timeout_ms
             Some(end) => {
                 s.close();
                 return match json::parse(&buf[..end]) {
-                    v: json::Value => Some(v),
-                    e: json::Error => None
+                    Ok(v) => Some(v),
+                    Err(e) => None
                 };
             },
             None => {}
@@ -302,7 +302,7 @@ fn local_rpc(method: &[u8], params: json::Value) -> json::Value? {
 // ---- `borg __agent-mcp` (MCP stdio bridge to borgd for ACP providers) ----
 
 fn write_stdout_line(s: &[u8]) -> bool {
-    mut buf := s.copy();
+    mut buf := s.to_vec();
     if (buf.len() == 0) || (buf[buf.len() - 1] != b'\n') {
         buf.push(b'\n');
     }
@@ -310,19 +310,19 @@ fn write_stdout_line(s: &[u8]) -> bool {
     rc == 0
 }
 
-fn fetch_mcp_tools(sock: &[u8], session_id: &[u8]) -> prov_acp::McpTool[] {
-    mut out := prov_acp::McpTool[];
-    params := json::Value::Object(json::Member[jm("session_id", js(session_id))]);
-    let Some(reply) = local_rpc_at(sock, "agent_mcp.tools", params, 10000) else {
+fn fetch_mcp_tools(sock: &[u8], session_id: &[u8]) -> []prov_acp::McpTool {
+    mut out := []prov_acp::McpTool();
+    params := json::Value::Object([]json::Member[jm("session_id", js(session_id))]);
+    Some(reply) := local_rpc_at(sock, "agent_mcp.tools", params, 10000) else {
         return out;
     };
-    let Some(res) = reply.get("result") else {
+    Some(res) := reply.get("result") else {
         return out;
     };
-    let Some(arr_v) = res.get("tools") else {
+    Some(arr_v) := res.get("tools") else {
         return out;
     };
-    let Some(arr) = arr_v.as_array() else {
+    Some(arr) := arr_v.as_array() else {
         return out;
     };
     for item in arr {
@@ -333,7 +333,7 @@ fn fetch_mcp_tools(sock: &[u8], session_id: &[u8]) -> prov_acp::McpTool[] {
         desc := prov_types::text_of(item, "description");
         schema := match item.get("inputSchema") {
             Some(sc) => prov_types::json_clone(sc),
-            None => json::Value::Object(json::Member[])
+            None => json::Value::Object([]json::Member())
         };
         out.push(prov_acp::McpTool { name: nm, description: desc, input_schema: schema });
     }
@@ -344,14 +344,14 @@ struct PendingMcpCall {
     call: prov_acp::HostCall,
     req_key: string,
     sock: net_tunnel::TcpStream,
-    tx: u8[],
+    tx: []u8,
     tx_off: u64,
-    rx: u8[],
+    rx: []u8,
     deadline_ms: u64
 }
 
-fn start_mcp_call(sock_path: &[u8], sid: &[u8], call: &prov_acp::HostCall) -> (net_tunnel::TcpStream, u8[], u64, u64)? {
-    params := json::Value::Object(json::Member[
+fn start_mcp_call(sock_path: &[u8], sid: &[u8], call: &prov_acp::HostCall) -> (net_tunnel::TcpStream, []u8, u64, u64)? {
+    params := json::Value::Object([]json::Member[
         jm("session_id", js(sid)),
         jm("name", js(call.name.bytes())),
         jm("arguments", prov_types::json_clone(&call.arguments))
@@ -364,11 +364,11 @@ fn start_mcp_call(sock_path: &[u8], sid: &[u8], call: &prov_acp::HostCall) -> (n
     }
     _ := unsafe { ffi_sys::borg_ipc_set_nonblocking(fd.val, 1) };
     mut s := net_tunnel::TcpStream { fd: fd.val.wrap_i32() };
-    mut line := json::to_text(&json::Value::Object(json::Member[
+    mut line := json::to_text(&json::Value::Object([]json::Member[
         jm("id", json::Value::Int(1)),
         jm("method", js(b"agent_mcp.call")),
         jm("params", params)
-    ])).bytes().copy();
+    ])).bytes().to_vec();
     line.push(b'\n');
     mut off: u64 = 0;
     while off < line.len() {
@@ -390,29 +390,29 @@ fn start_mcp_call(sock_path: &[u8], sid: &[u8], call: &prov_acp::HostCall) -> (n
 fn emit_mcp_rpc_reply(srv: &prov_acp::McpServer, call: &prov_acp::HostCall, raw: &[u8]) -> bool {
     mut out_text := "".to_string();
     mut is_err := true;
-    mut out_images := json::Value[];
+    mut out_images := []json::Value();
     match json::parse(raw) {
-        reply: json::Value => {
-            if let Some(res) = reply.get("result") {
+        Ok(reply) => {
+            if Some(res) := reply.get("result") {
                 out_text = prov_types::text_of(res, "content");
                 is_err = field_bool(res, "is_error");
-                if let Some(arr_v) = res.get("images") {
-                    if let Some(arr) = arr_v.as_array() {
+                if Some(arr_v) := res.get("images") {
+                    if Some(arr) := arr_v.as_array() {
                         for im in arr {
                             out_images.push(prov_types::json_clone(im));
                         }
                     }
                 }
-            } else if let Some(err) = reply.get("error") {
+            } else if Some(err) := reply.get("error") {
                 out_text = match err.as_str() {
-                    Some(s) => s.bytes().text(),
+                    Some(s) => s.bytes().to_text_lossy(),
                     None => json::to_text(err)
                 };
             } else {
                 out_text = "borgd returned an empty reply".to_string();
             }
         },
-        e: json::Error => {
+        Err(e) => {
             _ := e;
             out_text = "borgd returned invalid JSON for agent_mcp.call".to_string();
         }
@@ -421,7 +421,7 @@ fn emit_mcp_rpc_reply(srv: &prov_acp::McpServer, call: &prov_acp::HostCall, raw:
     write_stdout_line(reply_line.bytes())
 }
 
-fn close_pending_calls(pending: &mut PendingMcpCall[]) {
+fn close_pending_calls(pending: &mut []PendingMcpCall) {
     for i in pending.len() {
         pending[i].sock.close();
     }
@@ -466,7 +466,7 @@ fn spawn_bridge_child() -> ffi_sys::BorgProc? {
     if !fs::exists(&exe) {
         return None;
     }
-    argv := [exe, "__agent-mcp".bytes().copy(), "--supervised-child".bytes().copy()];
+    argv := [exe, "__agent-mcp".bytes().to_vec(), "--supervised-child".bytes().to_vec()];
     spawn_mode(&argv, true, true)
 }
 
@@ -476,19 +476,19 @@ fn agent_mcp_serve() -> u64 {
         Some(v) => if v.len() > 0 { v } else { tui_app::borgd_socket() },
         None => tui_app::borgd_socket()
     };
-    sid := process::var("BORG_AGENT_MCP_SESSION") ?? u8[];
+    sid := process::var("BORG_AGENT_MCP_SESSION") ?? []u8();
     tools := fetch_mcp_tools(&sock, &sid);
     mut srv := prov_acp::McpServer::new("borg_agent", VERSION.bytes(), tools);
     _ := unsafe { ffi_sys::borg_ipc_set_nonblocking(0, 1) };
     stdin_s := net_tunnel::TcpStream { fd: 0 };
-    mut pending := PendingMcpCall[];
-    mut buf := u8[];
-    mut chunk := u8[0; 16384];
-    mut rx_chunk := u8[0; 65536];
+    mut pending := []PendingMcpCall();
+    mut buf := []u8();
+    mut chunk := []u8[0; 16384];
+    mut rx_chunk := []u8[0; 65536];
     mut stdin_eof := false;
     loop {
-        mut fds := i32[];
-        mut events := u64[];
+        mut fds := []i32();
+        mut events := []u64();
         if !stdin_eof {
             fds.push(0);
             events.push(net_tunnel::POLLIN);
@@ -518,14 +518,14 @@ fn agent_mcp_serve() -> u64 {
                 }
             }
             loop {
-                let Some(nl) = buf.find("\n") else {
+                Some(nl) := buf.find("\n") else {
                     break;
                 };
-                mut line := buf[0..nl].copy();
+                mut line := buf[0..nl].to_vec();
                 if (line.len() > 0) && (line[line.len() - 1] == b'\r') {
                     line.pop();
                 }
-                buf = buf[nl + 1..buf.len()].copy();
+                buf = buf[nl + 1..buf.len()].to_vec();
                 if line.trim().len() == 0 {
                     continue;
                 }
@@ -547,12 +547,12 @@ fn agent_mcp_serve() -> u64 {
                                     sock: s,
                                     tx,
                                     tx_off,
-                                    rx: u8[],
+                                    rx: []u8(),
                                     deadline_ms
                                 });
                             },
                             None => {
-                                empty_imgs := json::Value[];
+                                empty_imgs := []json::Value();
                                 reply_line := srv.tool_result_with_images(&call, b"borgd did not answer agent_mcp.call", &empty_imgs, true);
                                 if !write_stdout_line(reply_line.bytes()) {
                                     close_pending_calls(&mut pending);
@@ -628,7 +628,7 @@ fn agent_mcp_serve() -> u64 {
             if failed || (now > pending[k].deadline_ms) {
                 mut p := pending.remove(k);
                 p.sock.close();
-                empty_imgs := json::Value[];
+                empty_imgs := []json::Value();
                 reply_line := srv.tool_result_with_images(&p.call, b"borgd did not answer agent_mcp.call", &empty_imgs, true);
                 if !write_stdout_line(reply_line.bytes()) {
                     close_pending_calls(&mut pending);
@@ -645,7 +645,7 @@ fn agent_mcp_serve() -> u64 {
 // A borgd call for a subcommand: the reply when it carries a `result`, or None after saying why.
 fn call_borgd_timeout(label: &str, method: &[u8], params: json::Value, timeout_ms: u64) -> json::Value? {
     sock := tui_app::borgd_socket();
-    let Some(v) = local_rpc_at(&sock, method, params, timeout_ms) else {
+    Some(v) := local_rpc_at(&sock, method, params, timeout_ms) else {
         s := text(&sock);
         println(f"{label}: borgd is not running or timed out ({s}); start it with `borgd`");
         return None;
@@ -655,7 +655,7 @@ fn call_borgd_timeout(label: &str, method: &[u8], params: json::Value, timeout_m
     }
     mut e := field_text(&v, "error");
     if e.len() == 0 {
-        e = "no reply".bytes().copy();
+        e = "no reply".bytes().to_vec();
     }
     et := text(&e);
     println(f"{label}: {et}");
@@ -663,7 +663,7 @@ fn call_borgd_timeout(label: &str, method: &[u8], params: json::Value, timeout_m
 }
 
 fn call_borgd(label: &str, method: &[u8], params: json::Value) -> json::Value? {
-    let Some(v) = local_rpc(method, params) else {
+    Some(v) := local_rpc(method, params) else {
         s := text(&tui_app::borgd_socket());
         println(f"{label}: borgd is not running ({s}); start it with `borgd`");
         return None;
@@ -673,7 +673,7 @@ fn call_borgd(label: &str, method: &[u8], params: json::Value) -> json::Value? {
     }
     mut e := field_text(&v, "error");
     if e.len() == 0 {
-        e = "no reply".bytes().copy();
+        e = "no reply".bytes().to_vec();
     }
     et := text(&e);
     println(f"{label}: {et}");
@@ -696,7 +696,7 @@ fn ensure_borgd_ready(label: &str) -> bool {
         }
     }
     for _ in 50 {
-        if let Some(v) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 1000) {
+        if Some(v) := local_rpc_at(&sock, b"daemon.status", json::Value::Object([]json::Member()), 1000) {
             if v.get("result").is_some() {
                 return true;
             }
@@ -715,7 +715,7 @@ fn show_pairing(r: &json::Value) {
     ts := text(&field_text(r, "tailscale_hint"));
     lan := text(&field_text(r, "lan_hint"));
     relay := text(&field_text(r, "relay_url"));
-    print(text(&tui_qr::terminal_text(&uri)));
+    print(f"{text(&tui_qr::terminal_text(&uri))}");
     if (ts.len() != 0) || (lan.len() != 0) || (relay.len() != 0) {
         println("Advertised routes:");
         if ts.len() != 0 {
@@ -803,7 +803,7 @@ fn print_remote_status(r: &json::Value) {
             println(f"  keep awake      {ka} (standby)");
         }
         if (ka == "lid") && borg_paths::windows() {
-            if let Some(do_nothing) = borg_service::query_windows_lid_ac_do_nothing() {
+            if Some(do_nothing) := borg_service::query_windows_lid_ac_do_nothing() {
                 if !do_nothing {
                     println("  lid note        Windows AC lid-close is set to Sleep; to stay reachable with lid closed run:");
                     println("                  powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0; powercfg /setactive SCHEME_CURRENT");
@@ -819,8 +819,8 @@ fn print_remote_status(r: &json::Value) {
     }
     println(f"  paired devices  {devices}");
     println(f"  peers           {peers}");
-    if let Some(p_arr) = r.get("peers") {
-        if let Some(rows) = p_arr.as_array() {
+    if Some(p_arr) := r.get("peers") {
+        if Some(rows) := p_arr.as_array() {
             for row in rows {
                 pname := text(&field_text(row, "display_name"));
                 pid := text(&field_text(row, "host_id"));
@@ -869,8 +869,8 @@ fn print_service_status(st: &borg_service::ServiceStatus) {
     }
 }
 
-fn service_cmd(rest: &u8[][]) -> u64 {
-    mut sub := "status".bytes().copy();
+fn service_cmd(rest: &[[]u8]) -> u64 {
+    mut sub := "status".bytes().to_vec();
     mut json_out := false;
     mut saw_sub := false;
     for a in rest {
@@ -888,7 +888,7 @@ fn service_cmd(rest: &u8[][]) -> u64 {
             return 2;
         }
         if !saw_sub {
-            sub = a.copy();
+            sub = a.clone();
             saw_sub = true;
         } else {
             w := text(a);
@@ -918,7 +918,7 @@ fn service_cmd(rest: &u8[][]) -> u64 {
         return 2;
     }
     if json_out {
-        println(json::to_text(&borg_service::status_json(&st)));
+        println(f"{json::to_text(&borg_service::status_json(&st))}");
     } else {
         print_service_status(&st);
     }
@@ -949,16 +949,16 @@ Options:
   --json                 machine-readable output");
 }
 
-fn up_cmd(rest: &u8[][]) -> u64 {
+fn up_cmd(rest: &[[]u8]) -> u64 {
     mut want_direct := true;
-    mut listen := "auto".bytes().copy();
+    mut listen := "auto".bytes().to_vec();
     mut has_relay := false;
-    mut relay := u8[];
+    mut relay := []u8();
     mut has_ca := false;
-    mut ca := u8[];
+    mut ca := []u8();
     mut want_service := true;
     mut want_pair := true;
-    mut keep_awake_arg := "auto".bytes().copy();
+    mut keep_awake_arg := "auto".bytes().to_vec();
     mut set_keep_awake := true;
     mut set_allow_exec := false;
     mut allow_exec_val := true;
@@ -968,7 +968,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     mut json_out := false;
     mut i: u64 = 0;
     while i < rest.len() {
-        a := rest[i].copy();
+        a := rest[i].clone();
         i += 1;
         if (a == "--help") || (a == "-h") || (a == "help") {
             up_usage();
@@ -976,8 +976,8 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         }
         if a == "--json" { json_out = true; continue; }
         if a == "--direct" { want_direct = true; continue; }
-        if a == "--no-direct" { want_direct = false; listen = u8[]; continue; }
-        if a == "--no-relay" { has_relay = true; relay = u8[]; continue; }
+        if a == "--no-direct" { want_direct = false; listen = []u8(); continue; }
+        if a == "--no-relay" { has_relay = true; relay = []u8(); continue; }
         if a == "--service" { want_service = true; continue; }
         if a == "--no-service" { want_service = false; continue; }
         if a == "--no-pair" { want_pair = false; continue; }
@@ -993,7 +993,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
                 println(f"borg up: {f} needs a value");
                 return 2;
             }
-            v := rest[i].copy();
+            v := rest[i].clone();
             i += 1;
             if a == "--listen" {
                 want_direct = true;
@@ -1012,7 +1012,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
                 set_keep_awake = true;
                 keep_awake_arg = v;
             } else {
-                let Some(s) = net_tunnel::parse_dec(&v) else {
+                Some(s) := net_tunnel::parse_dec(&v) else {
                     println("borg up: --ttl needs a number of seconds");
                     return 2;
                 };
@@ -1027,7 +1027,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     if !ensure_borgd_ready("borg up") {
         return 1;
     }
-    mut params := json::Member[
+    mut params := []json::Member[
         jm("listen", js(&listen)),
         jm("persist", json::Value::Bool(true))
     ];
@@ -1046,7 +1046,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     if set_remote_cells {
         params.push(jm("allow_remote_cells", json::Value::Bool(remote_cells_val)));
     }
-    let Some(mut status_reply) = call_borgd("borg up", b"remote.configure", json::Value::Object(params)) else {
+    Some(mut status_reply) := call_borgd("borg up", b"remote.configure", json::Value::Object(params)) else {
         return 1;
     };
     if status_reply.get("result").is_none() {
@@ -1064,9 +1064,9 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     mut reachable := true;
     mut diag := "".to_string();
     mut dp: u64 = 0;
-    mut active_relay := u8[];
+    mut active_relay := []u8();
     mut online := false;
-    if let Some(st0) = status_reply.get("result") {
+    if Some(st0) := status_reply.get("result") {
         dp = field_u64(st0, "direct_port");
         active_relay = field_text(st0, "relay_url");
         online = field_bool(st0, "relay_online");
@@ -1078,8 +1078,8 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         } else {
             probe_addr := f"127.0.0.1:{dp}";
             match net_tunnel::TcpStream::connect(probe_addr.bytes(), 1500) {
-                s: net_tunnel::TcpStream => { mut sc := s; sc.close(); },
-                e: net_tunnel::NetError => {
+                Ok(s) => { mut sc := s; sc.close(); },
+                Err(e) => {
                     reachable = false;
                     why := net_tunnel::net_error_text(e);
                     diag = f"direct listener on port {dp} did not accept local probe ({why})";
@@ -1092,10 +1092,10 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         while !online && (tries < 48) {
             time::sleep_ms(250).ignore();
             tries += 1;
-            if let Some(poll_v) = local_rpc(b"remote.status", json::Value::Object(json::Member[])) {
+            if Some(poll_v) := local_rpc(b"remote.status", json::Value::Object([]json::Member())) {
                 if poll_v.get("result").is_some() {
                     status_reply = poll_v;
-                    if let Some(r2) = status_reply.get("result") {
+                    if Some(r2) := status_reply.get("result") {
                         online = field_bool(r2, "relay_online");
                     }
                 }
@@ -1104,7 +1104,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         if !online {
             reachable = false;
             mut rerr := "".to_string();
-            if let Some(r2) = status_reply.get("result") {
+            if Some(r2) := status_reply.get("result") {
                 rerr = text(&field_text(r2, "relay_error"));
             }
             rurl := text(&active_relay);
@@ -1115,19 +1115,19 @@ fn up_cmd(rest: &u8[][]) -> u64 {
             };
         }
     }
-    let Some(st) = status_reply.get("result") else {
+    Some(st) := status_reply.get("result") else {
         return 1;
     };
 
     mut pair_v := json::Value::Null;
     mut has_pair := false;
     if want_pair && reachable {
-        mut pp := json::Member[];
+        mut pp := []json::Member();
         if ttl > 0 {
             pp.push(jm("ttl_secs", json::Value::Int(ttl.i64())));
         }
-        if let Some(pv) = local_rpc(b"pair.create", json::Value::Object(pp)) {
-            if let Some(pr) = pv.get("result") {
+        if Some(pv) := local_rpc(b"pair.create", json::Value::Object(pp)) {
+            if Some(pr) := pv.get("result") {
                 pair_v = pv;
                 has_pair = true;
             }
@@ -1135,12 +1135,12 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     }
 
     if json_out {
-        mut out := json::Member[
+        mut out := []json::Member[
             jm("ok", json::Value::Bool(reachable)),
             jm("error", js(diag.bytes())),
             jm("service", borg_service::status_json(&svc_status))
         ];
-        if let Some(pr) = pair_v.get("result") {
+        if Some(pr) := pair_v.get("result") {
             out.push(jm("uri", js(&field_text(pr, "uri"))));
             out.push(jm("tailscale_hint", js(&field_text(pr, "tailscale_hint"))));
             out.push(jm("lan_hint", js(&field_text(pr, "lan_hint"))));
@@ -1152,7 +1152,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         out.push(jm("relay_error", js(&field_text(st, "relay_error"))));
         out.push(jm("tailscale_online", json::Value::Bool(field_bool(st, "tailscale_online"))));
         out.push(jm("tailscale_ip", js(&field_text(st, "tailscale_ip"))));
-        println(json::to_text(&json::Value::Object(out)));
+        println(f"{json::to_text(&json::Value::Object(out))}");
         return if reachable { 0 } else { 1 };
     }
 
@@ -1179,7 +1179,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
         }
     }
     if has_pair {
-        if let Some(pr) = pair_v.get("result") {
+        if Some(pr) := pair_v.get("result") {
             println("");
             show_pairing(pr);
         }
@@ -1187,7 +1187,7 @@ fn up_cmd(rest: &u8[][]) -> u64 {
     0
 }
 
-fn down_cmd(rest: &u8[][]) -> u64 {
+fn down_cmd(rest: &[[]u8]) -> u64 {
     mut json_out := false;
     for a in rest {
         if (a == "--help") || (a == "-h") {
@@ -1204,18 +1204,18 @@ Disable remote access (direct listener and relay) on this host without stopping 
             return 2;
         }
     }
-    params := json::Value::Object(json::Member[
+    params := json::Value::Object([]json::Member[
         jm("enabled", json::Value::Bool(false)),
         jm("persist", json::Value::Bool(true))
     ]);
-    let Some(reply) = call_borgd("borg down", b"remote.configure", params) else {
+    Some(reply) := call_borgd("borg down", b"remote.configure", params) else {
         return 1;
     };
-    let Some(r) = reply.get("result") else {
+    Some(r) := reply.get("result") else {
         return 1;
     };
     if json_out {
-        println(json::to_text(r));
+        println(f"{json::to_text(r)}");
     } else {
         println("Borg Remote disabled (local sessions untouched). Re-enable anytime with `borg up`.");
     }
@@ -1242,7 +1242,7 @@ Options:
 // in the user's clipboard or in a temporary file. The ordinary pairing handshake
 // still has to prove the host identity before the receiver reports success.
 fn same_device(ep: &net_endpoints::DetectedEndpoints, target: &[u8]) -> string? {
-    if let Some(ip) = net_endpoints::device_ip(ep, target) { return Some(ip); }
+    if Some(ip) := net_endpoints::device_ip(ep, target) { return Some(ip); }
     println("Borg: choose an online device on your own Tailscale account. If names repeat, use the IP.");
     for p in &ep.tailscale_peers {
         if p.same_owner && p.online && net_endpoints::is_tailscale_ipv4(p.ip.bytes()) {
@@ -1256,11 +1256,11 @@ fn same_device(ep: &net_endpoints::DetectedEndpoints, target: &[u8]) -> string? 
 fn device_label(dns: &str, ip: &str) -> string {
     s := dns.bytes();
     end := s.find(".") ?? s.len();
-    if (end == 0) || (s[0] == b'-') { return ip.bytes().text(); }
+    if (end == 0) || (s[0] == b'-') { return ip.bytes().to_text_lossy(); }
     for c in s[..end] {
-        if !(((c >= b'a') && (c <= b'z')) || ((c >= b'0') && (c <= b'9')) || (c == b'-')) { return ip.bytes().text(); }
+        if !(((c >= b'a') && (c <= b'z')) || ((c >= b'0') && (c <= b'9')) || (c == b'-')) { return ip.bytes().to_text_lossy(); }
     }
-    s[..end].text()
+    s[..end].to_text_lossy()
 }
 
 fn invite_name(from: &str, to: &str, expiry: u64) -> string {
@@ -1277,23 +1277,23 @@ fn send_invite(target: &[u8], json_out: bool) -> u64 {
     ep := net_endpoints::detect();
     dst := same_device(&ep, target) ?? return 1;
     if !ensure_borgd_ready("borg pair") { return 1; }
-    args := json::Value::Object(json::Member[jm("auto_enable", json::Value::Bool(true)), jm("ttl_secs", json::Value::Int(600))]);
+    args := json::Value::Object([]json::Member[jm("auto_enable", json::Value::Bool(true)), jm("ttl_secs", json::Value::Int(600))]);
     reply := call_borgd("borg pair", "pair.create", args) ?? return 1;
-    let Some(r) = reply.get("result") else { return 1; };
+    Some(r) := reply.get("result") else { return 1; };
     if !direct_match(&field_text(r, "tailscale_hint"), &ep.tailscale_ip) {
         println("borg pair: the direct listener is not on Tailscale. Check `borg remote status`.");
         return 1;
     }
     expiry := field_u64(r, "expires_ms");
     filename := invite_name(&ep.tailscale_ip, &dst, expiry);
-    argv := u8[][b"tailscale".copy(), b"file".copy(), b"cp".copy(), f"--name={filename}".bytes().copy(), b"-".copy(), f"{dst}:".bytes().copy()];
+    argv := [][]u8[b"tailscale".to_vec(), b"file".to_vec(), b"cp".to_vec(), f"--name={filename}".bytes().to_vec(), b"-".to_vec(), f"{dst}:".bytes().to_vec()];
     if !ffi_sys::run_feed_stdin(&argv, None, &field_text(r, "uri")) {
         println("borg pair: delivery failed. Check `tailscale file cp --targets` and that Taildrop is enabled.");
         return 1;
     }
     src := device_label(&ep.tailscale_dns, &ep.tailscale_ip);
     if json_out {
-        println(json::to_text(&json::Value::Object(json::Member[jm("sent", json::Value::Bool(true)), jm("to", js(dst.bytes())), jm("connect", js(src.bytes())), jm("expires_ms", json::Value::Int(expiry.i64()))])));
+        println(f"{json::to_text(&json::Value::Object([]json::Member[jm("sent", json::Value::Bool(true)), jm("to", js(dst.bytes())), jm("connect", js(src.bytes())), jm("expires_ms", json::Value::Int(expiry.i64()))]))}");
     } else {
         println(f"Invitation sent to {dst}. On that device, run within 10 minutes:  borg connect {src}");
     }
@@ -1302,10 +1302,10 @@ fn send_invite(target: &[u8], json_out: bool) -> u64 {
 
 // `tailscale file get` drains the entire inbox. Ask the user's local tailscaled
 // for just this pair's newest unexpired file, and remove it only after pairing.
-fn inbox(method: &[u8], filename: &[u8]) -> u8[]? {
-    mut path := b"/localapi/v0/files/".copy();
+fn inbox(method: &[u8], filename: &[u8]) -> ([]u8)? {
+    mut path := b"/localapi/v0/files/".to_vec();
     path.append(filename);
-    argv := u8[][b"tailscale".copy(), b"debug".copy(), b"localapi".copy(), method.copy(), path];
+    argv := [][]u8[b"tailscale".to_vec(), b"debug".to_vec(), b"localapi".to_vec(), method.to_vec(), path];
     out := ffi_sys::run_capture_timeout(&argv, None, 262144, 1024, 3000) ?? return None;
     if (out.state != ffi_sys::BORG_PROC_EXITED) || (out.code != 0) { return None; }
     Some(out.stdout)
@@ -1313,10 +1313,10 @@ fn inbox(method: &[u8], filename: &[u8]) -> u8[]? {
 
 fn latest_invite(files: &[u8], src: &str, dst: &str, now: u64) -> u64 {
     doc := match json::parse(files) {
-        v: json::Value => v,
-        e: json::Error => { return 0; }
+        Ok(v) => v,
+        Err(e) => { return 0; }
     };
-    let Some(rows) = doc.as_array() else { return 0; };
+    Some(rows) := doc.as_array() else { return 0; };
     prefix := f"borg-v2-{src}-{dst}-";
     mut best: u64 = 0;
     for row in rows {
@@ -1330,12 +1330,12 @@ fn latest_invite(files: &[u8], src: &str, dst: &str, now: u64) -> u64 {
 
 // Do not follow fallback routes on first contact: the requested Tailnet IP is
 // what binds this anonymous inbox entry to the named machine.
-fn checked_invite(raw: &[u8], src: &str, expiry: u64) -> (u8[], u8[])? {
+fn checked_invite(raw: &[u8], src: &str, expiry: u64) -> ([]u8, []u8)? {
     if raw.len() > 1024 { return None; }
     mut info: ffi_push::BorgPairInfo;
     if unsafe { ffi_push::borg_pair_decode_uri(raw.trim(), &mut info) } != ffi_push::BORG_PUSH_OK { return None; }
     mut n := ffi_push::SizeOut { val: 0 };
-    mut uri := u8[0; 1024];
+    mut uri := []u8[0; 1024];
     host_id := net_tunnel::hex(&info.host_id);
     ok := (info.expires_ms == expiry) && (expiry > net_tunnel::wall_ms()) && direct_match(&until_nul(&info.tailscale_hint), src);
     info.lan_hint[0] = 0;
@@ -1343,23 +1343,23 @@ fn checked_invite(raw: &[u8], src: &str, expiry: u64) -> (u8[], u8[])? {
     rc := unsafe { ffi_push::borg_pair_encode_uri(info, &mut uri, &mut n) };
     unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
     if !ok || (rc != ffi_push::BORG_PUSH_OK) { return None; }
-    Some((uri[..n.val].copy(), host_id))
+    Some((uri[..n.val].to_vec(), host_id))
 }
 
-fn receive_invite(ep: &net_endpoints::DetectedEndpoints, src: &str, seconds: u64, silent: bool) -> (u8[], u8[], string)? {
+fn receive_invite(ep: &net_endpoints::DetectedEndpoints, src: &str, seconds: u64, silent: bool) -> ([]u8, []u8, string)? {
     dst := device_label(&ep.tailscale_dns, &ep.tailscale_ip);
     deadline := unsafe { ffi_sys::borg_mono_ms() } + seconds * 1000;
     mut prompted := false;
     loop {
-        let Some(files) = inbox("GET", "") else {
+        Some(files) := inbox("GET", "") else {
             println("borg connect: cannot open Taildrop. Check `tailscale status` and `tailscale debug localapi --help`.");
             return None;
         };
         expiry := latest_invite(&files, src, &ep.tailscale_ip, net_tunnel::wall_ms());
         if expiry > 0 {
             file := invite_name(src, &ep.tailscale_ip, expiry);
-            if let Some(raw) = inbox("GET", file.bytes()) {
-                if let Some(result) = checked_invite(&raw, src, expiry) {
+            if Some(raw) := inbox("GET", file.bytes()) {
+                if Some(result) := checked_invite(&raw, src, expiry) {
                     (uri, host) := result;
                     return Some((uri, host, file));
                 }
@@ -1380,12 +1380,12 @@ fn receive_invite(ep: &net_endpoints::DetectedEndpoints, src: &str, seconds: u64
 }
 
 // Reuse enrolled peers by friendly name or endpoint without replacing their pin.
-fn known_peer(name: &[u8], ip: &str, id: &[u8]) -> (u8[], string)? {
-    reply := local_rpc("remote.peers", json::Value::Object(json::Member[])) ?? return None;
-    let Some(r) = reply.get("result") else { return None; };
-    let Some(peers) = r.get("peers") else { return None; };
-    let Some(rows) = peers.as_array() else { return None; };
-    mut found := u8[];
+fn known_peer(name: &[u8], ip: &str, id: &[u8]) -> ([]u8, string)? {
+    reply := local_rpc("remote.peers", json::Value::Object([]json::Member())) ?? return None;
+    Some(r) := reply.get("result") else { return None; };
+    Some(peers) := r.get("peers") else { return None; };
+    Some(rows) := peers.as_array() else { return None; };
+    mut found := []u8();
     mut label := "".to_string();
     for row in rows {
         host := field_text(row, "host_id");
@@ -1401,12 +1401,12 @@ fn known_peer(name: &[u8], ip: &str, id: &[u8]) -> (u8[], string)? {
 
 fn by_device(target: &[u8], name: &[u8], wait_secs: u64, json_out: bool) -> u64 {
     if !ensure_borgd_ready("borg connect") { return 1; }
-    let Some(existing) = known_peer(target, "", "") else { println("borg connect: cannot resolve peer; check `borg remote peers`."); return 1; };
+    Some(existing) := known_peer(target, "", "") else { println("borg connect: cannot resolve peer; check `borg remote peers`."); return 1; };
     (id, label) := existing;
     if id.len() > 0 { return verify_peer(&id, &label, wait_secs, json_out, ""); }
     ep := net_endpoints::detect();
     ip := same_device(&ep, target) ?? return 1;
-    let Some(previous) = known_peer("", &ip, "") else { println("borg connect: ambiguous device. Use its paired name."); return 1; };
+    Some(previous) := known_peer("", &ip, "") else { println("borg connect: ambiguous device. Use its paired name."); return 1; };
     (stored, alias) := previous;
     if stored.len() > 0 { return verify_peer(&stored, &alias, wait_secs, json_out, ""); }
     (uri, invited, file) := receive_invite(&ep, &ip, wait_secs, json_out) ?? return 1;
@@ -1420,17 +1420,17 @@ fn by_device(target: &[u8], name: &[u8], wait_secs: u64, json_out: bool) -> u64 
     enroll(&uri, if name.len() == 0 { target } else { name }, wait_secs, json_out, &file)
 }
 
-fn connect_cmd(rest: &u8[][]) -> u64 {
-    mut uri := u8[];
-    mut name := u8[];
+fn connect_cmd(rest: &[[]u8]) -> u64 {
+    mut uri := []u8();
+    mut name := []u8();
     mut as_tui := false;
-    mut ca_file := u8[];
+    mut ca_file := []u8();
     mut wait_secs: u64 = 15;
     mut wait_set := false;
     mut json_out := false;
     mut i: u64 = 0;
     while i < rest.len() {
-        a := rest[i].copy();
+        a := rest[i].clone();
         i += 1;
         if (a == "--help") || (a == "-h") || (a == "help") {
             connect_usage();
@@ -1444,14 +1444,14 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
                 println(f"borg connect: {f} needs a value");
                 return 2;
             }
-            v := rest[i].copy();
+            v := rest[i].clone();
             i += 1;
             if a == "--name" {
                 name = v;
             } else if a == "--ca" {
                 ca_file = v;
             } else {
-                let Some(s) = net_tunnel::parse_dec(&v) else {
+                Some(s) := net_tunnel::parse_dec(&v) else {
                     println("borg connect: --wait needs a number of seconds");
                     return 2;
                 };
@@ -1480,7 +1480,7 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
         return by_device(&uri, &name, if wait_set { wait_secs } else { 90 }, json_out);
     }
     if as_tui {
-        mut c := tui_app::Cli { command: .Tui, session: u8[], resume_latest: false, peer: u8[], connect: u8[], ca_file, pair_uri: uri, db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
+        mut c := tui_app::Cli { command: .Tui, session: []u8(), resume_latest: false, peer: []u8(), connect: []u8(), ca_file, pair_uri: uri, db: []u8(), prompt: []u8(), decode: []u8(), json: false, rest: [][]u8(), error: []u8() };
         return tui(&c, "");
     }
     if !ensure_borgd_ready("borg connect") {
@@ -1490,14 +1490,14 @@ fn connect_cmd(rest: &u8[][]) -> u64 {
 }
 
 fn enroll(uri: &[u8], name: &[u8], wait_secs: u64, json_out: bool, file: &str) -> u64 {
-    mut params := json::Member[jm("pair_uri", js(uri))];
+    mut params := []json::Member[jm("pair_uri", js(uri))];
     if name.len() != 0 {
         params.push(jm("name", js(name)));
     }
-    let Some(en_reply) = call_borgd("borg connect", b"remote.enroll", json::Value::Object(params)) else {
+    Some(en_reply) := call_borgd("borg connect", b"remote.enroll", json::Value::Object(params)) else {
         return 1;
     };
-    let Some(en) = en_reply.get("result") else {
+    Some(en) := en_reply.get("result") else {
         return 1;
     };
     host_id := field_text(en, "host_id");
@@ -1506,9 +1506,9 @@ fn enroll(uri: &[u8], name: &[u8], wait_secs: u64, json_out: bool, file: &str) -
 }
 
 fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &str) -> u64 {
-    host_id := id.copy();
+    host_id := id.to_vec();
     host_id_s := text(id);
-    label := if display.len() != 0 { display.bytes().text() } else { host_id_s.bytes().text() };
+    label := if display.len() != 0 { display.bytes().to_text_lossy() } else { host_id_s.bytes().to_text_lossy() };
 
     // Poll until the peer completes Hybrid PQC pairing and comes online!
     mut online := false;
@@ -1522,10 +1522,10 @@ fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &
     max_polls := wait_secs * 4;
     mut polls: u64 = 0;
     while polls <= max_polls {
-        if let Some(pr_v) = local_rpc(b"remote.peers", json::Value::Object(json::Member[])) {
-            if let Some(res) = pr_v.get("result") {
-                if let Some(arr_v) = res.get("peers") {
-                    if let Some(rows) = arr_v.as_array() {
+        if Some(pr_v) := local_rpc(b"remote.peers", json::Value::Object([]json::Member())) {
+            if Some(res) := pr_v.get("result") {
+                if Some(arr_v) := res.get("peers") {
+                    if Some(rows) := arr_v.as_array() {
                         for row in rows {
                             if field_text(row, "host_id") == host_id {
                                 online = field_bool(row, "online");
@@ -1555,9 +1555,9 @@ fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &
 
     if online && paired {
         if file.len() != 0 { _ := inbox("DELETE", file.bytes()); }
-        _ := local_rpc(b"remote.sync", json::Value::Object(json::Member[]));
+        _ := local_rpc(b"remote.sync", json::Value::Object([]json::Member()));
         if json_out {
-            out := json::Value::Object(json::Member[
+            out := json::Value::Object([]json::Member[
                 jm("ok", json::Value::Bool(true)),
                 jm("host_id", js(&host_id)),
                 jm("display_name", js(label.bytes())),
@@ -1567,7 +1567,7 @@ fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &
                 jm("addr", js(addr.bytes())),
                 jm("target", js(f"host:{label}".bytes()))
             ]);
-            println(json::to_text(&out));
+            println(f"{json::to_text(&out)}");
         } else {
             println(f"Connected to {label} via {route} ({addr})");
             println(f"  host id    {host_id_s}");
@@ -1582,7 +1582,7 @@ fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &
     // 4-stage actionable diagnosis on failure (modeled on T3 Connect diagnostics).
     ep := net_endpoints::detect();
     if json_out {
-        out := json::Value::Object(json::Member[
+        out := json::Value::Object([]json::Member[
             jm("ok", json::Value::Bool(false)),
             jm("host_id", js(&host_id)),
             jm("display_name", js(label.bytes())),
@@ -1593,7 +1593,7 @@ fn verify_peer(id: &[u8], display: &str, wait_secs: u64, json_out: bool, file: &
             jm("last_error", js(last_err.bytes())),
             jm("local_tailscale_online", json::Value::Bool(ep.tailscale_online))
         ]);
-        println(json::to_text(&out));
+        println(f"{json::to_text(&out)}");
         return 1;
     }
     println(f"Could not connect to {label} within {wait_secs}s (enrolled; borgd will keep retrying).");
@@ -1642,12 +1642,12 @@ Commands:
   unpair [--device <id>] [--peer <id>]     revoke a paired device or remove a peer host");
 }
 
-fn remote(rest: &u8[][]) -> u64 {
+fn remote(rest: &[[]u8]) -> u64 {
     if rest.len() == 0 {
         remote_usage();
         return 2;
     }
-    sub := rest[0].copy();
+    sub := rest[0].clone();
     if (sub == "--help") || (sub == "-h") || (sub == "help") {
         remote_usage();
         return 0;
@@ -1664,20 +1664,20 @@ fn remote(rest: &u8[][]) -> u64 {
     mut send_pending := false;
     mut no_resume := false;
     mut quiet_out := false;
-    mut words := u8[][];
-    mut name := u8[];
-    mut session := u8[];
-    mut relay := u8[];
-    mut ttl := u8[];
-    mut device := u8[];
-    mut peer := u8[];
-    mut cwd := u8[];
-    mut shell := u8[];
+    mut words := [][]u8();
+    mut name := []u8();
+    mut session := []u8();
+    mut relay := []u8();
+    mut ttl := []u8();
+    mut device := []u8();
+    mut peer := []u8();
+    mut cwd := []u8();
+    mut shell := []u8();
     mut timeout_secs: u64 = 120;
     mut literal := false;
     mut i: u64 = 1;
     while i < rest.len() {
-        a := rest[i].copy();
+        a := rest[i].clone();
         i += 1;
         if literal || ((sub == "exec") && (words.len() >= 2)) {
             words.push(a);
@@ -1712,8 +1712,8 @@ fn remote(rest: &u8[][]) -> u64 {
             continue;
         }
         (flag, inline) := match a.find("=") {
-            Some(e) => (a[0..e].copy(), Some(a[e + 1..a.len()].copy())),
-            None => (a.copy(), None)
+            Some(e) => (a[0..e].to_vec(), Some(a[e + 1..a.len()].to_vec())),
+            None => (a.clone(), None)
         };
         takes := (flag == "--name") || (flag == "--session") || (flag == "--relay") || (flag == "--ttl") || (flag == "--device") || (flag == "--peer") || (flag == "--cwd") || (flag == "--shell") || (flag == "--timeout");
         if !takes {
@@ -1721,7 +1721,7 @@ fn remote(rest: &u8[][]) -> u64 {
             println(f"borg remote: unknown option {f} (see borg remote --help)");
             return 2;
         }
-        mut value := u8[];
+        mut value := []u8();
         match inline {
             Some(v) => { value = v; },
             None => {
@@ -1730,7 +1730,7 @@ fn remote(rest: &u8[][]) -> u64 {
                     println(f"borg remote: {f} needs a value");
                     return 2;
                 }
-                value = rest[i].copy();
+                value = rest[i].clone();
                 i += 1;
             }
         }
@@ -1749,7 +1749,7 @@ fn remote(rest: &u8[][]) -> u64 {
         } else if flag == "--shell" {
             shell = value;
         } else if flag == "--timeout" {
-            let Some(secs) = net_tunnel::parse_dec(&value) else {
+            Some(secs) := net_tunnel::parse_dec(&value) else {
                 println("borg remote: --timeout needs a number of seconds");
                 return 2;
             };
@@ -1758,16 +1758,16 @@ fn remote(rest: &u8[][]) -> u64 {
             peer = value;
         }
     }
-    mut method := u8[];
-    mut params := json::Member[];
+    mut method := []u8();
+    mut params := []json::Member();
     if sub == "status" {
-        method = "remote.status".bytes().copy();
+        method = "remote.status".bytes().to_vec();
     } else if sub == "enroll" {
         if (words.len() != 1) || !words[0].starts_with(ffi_push::BORG_PAIR_URI_PREFIX.bytes()) {
             println("usage: borg remote enroll <borg-pair://v2/...> [--name <label>] [--json]");
             return 2;
         }
-        method = "remote.enroll".bytes().copy();
+        method = "remote.enroll".bytes().to_vec();
         params.push(jm("pair_uri", js(&words[0])));
         if name.len() != 0 {
             params.push(jm("name", js(&name)));
@@ -1786,38 +1786,38 @@ fn remote(rest: &u8[][]) -> u64 {
             return 2;
         }
         is_push := d_spec.is_remote;
-        peer_name := if is_push { d_spec.peer.bytes().copy() } else { s_spec.peer.bytes().copy() };
-        rem_path := if is_push { d_spec.path.bytes().copy() } else { s_spec.path.bytes().copy() };
-        loc_path := if is_push { words[0].copy() } else { words[1].copy() };
-        mode_s := if is_push { "push".bytes().copy() } else { "pull".bytes().copy() };
-        tp := json::Value::Object(json::Member[
+        peer_name := if is_push { d_spec.peer.bytes().to_vec() } else { s_spec.peer.bytes().to_vec() };
+        rem_path := if is_push { d_spec.path.bytes().to_vec() } else { s_spec.path.bytes().to_vec() };
+        loc_path := if is_push { words[0].clone() } else { words[1].clone() };
+        mode_s := if is_push { "push".bytes().to_vec() } else { "pull".bytes().to_vec() };
+        tp := json::Value::Object([]json::Member[
             jm("peer", js(&peer_name)),
             jm("mode", js(&mode_s)),
             jm("path", js(&rem_path)),
             jm("resume", json::Value::Bool(!no_resume))
         ]);
-        let Some(reply) = call_borgd_timeout("borg remote cp", b"remote.transfer", tp, 20000) else {
+        Some(reply) := call_borgd_timeout("borg remote cp", b"remote.transfer", tp, 20000) else {
             return 1;
         };
-        let Some(r) = reply.get("result") else {
+        Some(r) := reply.get("result") else {
             return 1;
         };
         tok_hex := field_text(r, "token_hex");
-        let Some(tok_raw) = net_tunnel::unhex(&tok_hex) else {
+        Some(tok_raw) := net_tunnel::unhex(&tok_hex) else {
             println("borg remote cp: peer returned invalid transfer token");
             return 1;
         };
         cert_pem := field_text(r, "cert_pem");
         mut sni := field_text(r, "sni");
         if sni.len() == 0 {
-            sni = net_xfer::XFER_SNI.bytes().copy();
+            sni = net_xfer::XFER_SNI.bytes().to_vec();
         }
-        mut addrs := string[];
-        if let Some(av) = r.get("addrs") {
-            if let Some(arr) = av.as_array() {
+        mut addrs := []string();
+        if Some(av) := r.get("addrs") {
+            if Some(arr) := av.as_array() {
                 for it in arr {
-                    if let Some(s) = it.as_str() {
-                        addrs.push(s.bytes().text());
+                    if Some(s) := it.as_str() {
+                        addrs.push(s.bytes().to_text_lossy());
                     }
                 }
             }
@@ -1829,7 +1829,7 @@ fn remote(rest: &u8[][]) -> u64 {
             net_xfer::run_pull(&loc_path, !no_resume, &addrs, &cert_pem, &sni, &tok_raw, show_prog)
         };
         if json_out {
-            out := json::Value::Object(json::Member[
+            out := json::Value::Object([]json::Member[
                 jm("ok", json::Value::Bool(sum.ok)),
                 jm("mode", js(&mode_s)),
                 jm("peer", js(&field_text(r, "peer"))),
@@ -1843,7 +1843,7 @@ fn remote(rest: &u8[][]) -> u64 {
                 jm("duration_ms", json::Value::Int(sum.duration_ms.i64())),
                 jm("error", js(sum.error.bytes()))
             ]);
-            println(json::to_text(&out));
+            println(f"{json::to_text(&out)}");
             return if sum.ok { 0 } else { 1 };
         }
         if !sum.ok {
@@ -1866,7 +1866,7 @@ fn remote(rest: &u8[][]) -> u64 {
             println("usage: borg remote exec <peer> [--cwd <dir>] [--shell auto|powershell|cmd|sh|bash] [--timeout <secs>] [--json] [--] <cmd...>");
             return 2;
         }
-        mut cmd_buf := u8[];
+        mut cmd_buf := []u8();
         for wi in 1..words.len() {
             if wi > 1 {
                 cmd_buf.push(b' ');
@@ -1874,7 +1874,7 @@ fn remote(rest: &u8[][]) -> u64 {
             cmd_buf.append(&words[wi]);
         }
         timeout_ms := timeout_secs * 1000;
-        mut ep := json::Member[
+        mut ep := []json::Member[
             jm("peer", js(&words[0])),
             jm("cmd", js(&cmd_buf)),
             jm("timeout_ms", json::Value::Int(timeout_ms.i64()))
@@ -1885,14 +1885,14 @@ fn remote(rest: &u8[][]) -> u64 {
         if shell.len() != 0 {
             ep.push(jm("shell", js(&shell)));
         }
-        let Some(reply) = call_borgd_timeout("borg remote exec", b"remote.exec", json::Value::Object(ep), timeout_ms + 15000) else {
+        Some(reply) := call_borgd_timeout("borg remote exec", b"remote.exec", json::Value::Object(ep), timeout_ms + 15000) else {
             return 1;
         };
-        let Some(r) = reply.get("result") else {
+        Some(r) := reply.get("result") else {
             return 1;
         };
         if json_out {
-            println(json::to_text(r));
+            println(f"{json::to_text(r)}");
         } else {
             out := field_text(r, "stdout");
             err := field_text(r, "stderr");
@@ -1917,43 +1917,43 @@ fn remote(rest: &u8[][]) -> u64 {
             println("usage: borg remote run <peer> <prompt...> [--cwd <dir>] [--json]");
             return 2;
         }
-        mut prompt_buf := u8[];
+        mut prompt_buf := []u8();
         for wi in 1..words.len() {
             if wi > 1 {
                 prompt_buf.push(b' ');
             }
             prompt_buf.append(&words[wi]);
         }
-        method = "remote.run".bytes().copy();
+        method = "remote.run".bytes().to_vec();
         params.push(jm("target", js(&words[0])));
         params.push(jm("message", js(&prompt_buf)));
         if cwd.len() != 0 {
             params.push(jm("cwd", js(&cwd)));
         }
     } else if sub == "sync" {
-        method = "remote.sync".bytes().copy();
+        method = "remote.sync".bytes().to_vec();
         if session.len() != 0 {
             params.push(jm("session_id", js(&session)));
         }
         params.push(jm("send_pending", json::Value::Bool(send_pending)));
     } else if sub == "pair" {
-        method = "pair.create".bytes().copy();
+        method = "pair.create".bytes().to_vec();
         params.push(jm("relay_url", js(&relay)));
         if ttl.len() != 0 {
-            let Some(secs) = net_tunnel::parse_dec(&ttl) else {
+            Some(secs) := net_tunnel::parse_dec(&ttl) else {
                 println("borg remote pair: --ttl needs a number of seconds");
                 return 2;
             };
             params.push(jm("ttl_secs", json::Value::Int(secs.i64())));
         }
     } else if sub == "peers" {
-        method = "remote.peers".bytes().copy();
+        method = "remote.peers".bytes().to_vec();
     } else if sub == "unpair" {
         if (device.len() == 0) && (peer.len() == 0) {
             println("usage: borg remote unpair [--device <id>] [--peer <id>] [--json]");
             return 2;
         }
-        method = "remote.unpair".bytes().copy();
+        method = "remote.unpair".bytes().to_vec();
         if device.len() != 0 {
             params.push(jm("device_id", js(&device)));
         }
@@ -1970,14 +1970,14 @@ fn remote(rest: &u8[][]) -> u64 {
         println(f"borg remote: unexpected argument {w}");
         return 2;
     }
-    let Some(reply) = call_borgd("borg remote", &method, json::Value::Object(params)) else {
+    Some(reply) := call_borgd("borg remote", &method, json::Value::Object(params)) else {
         return 1;
     };
-    let Some(r) = reply.get("result") else {
+    Some(r) := reply.get("result") else {
         return 1;
     };
     if json_out {
-        println(json::to_text(r));
+        println(f"{json::to_text(r)}");
     } else if sub == "pair" {
         show_pairing(r);
     } else if sub == "status" {
@@ -1988,7 +1988,7 @@ fn remote(rest: &u8[][]) -> u64 {
         tgt := text(&field_text(r, "target"));
         println(f"Sent task to {tgt} ({st_s}, message_id: {mid})");
     } else {
-        println(json::to_pretty(r));
+        println(f"{json::to_pretty(r)}");
     }
     0
 }
@@ -1996,15 +1996,15 @@ fn remote(rest: &u8[][]) -> u64 {
 // ---- borg login ----
 
 fn login(cli: &tui_app::Cli) -> u64 {
-    mut lane := u8[];
-    mut account := u8[];
+    mut lane := []u8();
+    mut account := []u8();
     mut has_account := false;
     mut want_api_key := false;
-    mut auth_file := u8[];
+    mut auth_file := []u8();
     mut has_auth_file := false;
     mut i: u64 = 0;
     while i < cli.rest.len() {
-        a := cli.rest[i].copy();
+        a := cli.rest[i].clone();
         i += 1;
         if (a == "--help") || (a == "-h") {
             println("usage: borg login [PROVIDER] [--api-key] [--account NAME] [--auth-file PATH]
@@ -2028,13 +2028,13 @@ copying tokens (use with codex/openai; BORG_OPENAI_AUTH_FILE pins another file).
                 return 2;
             }
             has_auth_file = true;
-            auth_file = cli.rest[i].copy();
+            auth_file = cli.rest[i].clone();
             i += 1;
             continue;
         }
         if a.starts_with("--auth-file=") {
             has_auth_file = true;
-            auth_file = a[12..a.len()].copy();
+            auth_file = a[12..a.len()].to_vec();
             continue;
         }
         if a == "--account" {
@@ -2043,13 +2043,13 @@ copying tokens (use with codex/openai; BORG_OPENAI_AUTH_FILE pins another file).
                 return 2;
             }
             has_account = true;
-            account = cli.rest[i].copy();
+            account = cli.rest[i].clone();
             i += 1;
             continue;
         }
         if a.starts_with("--account=") {
             has_account = true;
-            account = a[10..a.len()].copy();
+            account = a[10..a.len()].to_vec();
             continue;
         }
         if a.starts_with("-") {
@@ -2084,13 +2084,13 @@ copying tokens (use with codex/openai; BORG_OPENAI_AUTH_FILE pins another file).
             println("borg login: auth file path must be between 1 and 4096 bytes");
             return 2;
         }
-        resolved_auth := cli_accounts::auth_path_for_daemon(&auth_file).bytes().copy();
+        resolved_auth := cli_accounts::auth_path_for_daemon(&auth_file).bytes().to_vec();
         auth_file = resolved_auth;
         if !ensure_borgd_ready("borg login") {
             return 1;
         }
-        params := json::Value::Object(json::Member[jm("path", js(&auth_file))]);
-        let Some(reply) = call_borgd("borg login", b"accounts.select_auth_file", params) else {
+        params := json::Value::Object([]json::Member[jm("path", js(&auth_file))]);
+        Some(reply) := call_borgd("borg login", b"accounts.select_auth_file", params) else {
             return 1;
         };
         if reply.get("result").is_none() {
@@ -2109,11 +2109,11 @@ copying tokens (use with codex/openai; BORG_OPENAI_AUTH_FILE pins another file).
             return 2;
         }
         if !tui_settings::valid_login_name(&account) {
-            println(tui_settings::NAME_RULE);
+            println(f"{tui_settings::NAME_RULE}");
             return 2;
         }
     }
-    mut slash := if lane.len() != 0 { "/connect".bytes().copy() } else { "/login".bytes().copy() };
+    mut slash := if lane.len() != 0 { "/connect".bytes().to_vec() } else { "/login".bytes().to_vec() };
     if lane.len() != 0 {
         slash.push(b' ');
         slash.append(&lane);
@@ -2137,20 +2137,20 @@ fn pair(cli: &tui_app::Cli) -> u64 {
         if !ensure_borgd_ready("borg pair") {
             return 1;
         }
-        let Some(reply) = call_borgd("borg pair", "pair.create", json::Value::Object(json::Member[jm("auto_enable", json::Value::Bool(true))])) else {
+        Some(reply) := call_borgd("borg pair", "pair.create", json::Value::Object([]json::Member[jm("auto_enable", json::Value::Bool(true))])) else {
             return 1;
         };
-        let Some(r) = reply.get("result") else {
+        Some(r) := reply.get("result") else {
             return 1;
         };
         if cli.json {
-            println(json::to_text(r));
+            println(f"{json::to_text(r)}");
         } else {
             show_pairing(r);
         }
         return 0;
     }
-    uri := cli.decode.trim().copy();
+    uri := cli.decode.trim().to_vec();
     mut info: ffi_push::BorgPairInfo;
     rc := unsafe { ffi_push::borg_pair_decode_uri(&uri, &mut info) };
     if rc != ffi_push::BORG_PUSH_OK {
@@ -2176,7 +2176,7 @@ fn pair(cli: &tui_app::Cli) -> u64 {
         wiped = wiped && (b == 0);
     }
     if cli.json {
-        mut out := "{\"version\":".bytes().copy();
+        mut out := "{\"version\":".bytes().to_vec();
         tui_term::push_dec(&mut out, version.u64());
         out.append(",\"suite\":");
         tui_term::push_dec(&mut out, suite.u64());
@@ -2197,7 +2197,7 @@ fn pair(cli: &tui_app::Cli) -> u64 {
         out.append(",\"psk_wiped\":");
         out.append(if wiped { "true" } else { "false" });
         out.push(b'}');
-        println(text(&out));
+        println(f"{text(&out)}");
     } else {
         println(f"pairing URI v{version} (suite {suite})");
         l := text(&label);
@@ -2219,7 +2219,7 @@ fn pair(cli: &tui_app::Cli) -> u64 {
             println(f"  tailscale {v}");
         }
         println(f"  expires   {expires} (unix ms)");
-        println(if wiped { "  psk       (secret, wiped)" } else { "  psk       (secret, NOT wiped)" });
+        println(f"{if wiped { "  psk       (secret, wiped)" } else { "  psk       (secret, NOT wiped)" }}");
         println("Connect with: borg --pair <uri>");
     }
     0
@@ -2228,18 +2228,18 @@ fn pair(cli: &tui_app::Cli) -> u64 {
 // ---- borg doctor ----
 
 struct Check {
-    name: u8[],
+    name: []u8,
     ok: bool,
     required: bool,
-    detail: u8[]
+    detail: []u8
 }
 
-fn check(checks: &mut Check[], name: &[u8], ok: bool, required: bool, detail: &[u8]) {
-    checks.push(Check { name: name.copy(), ok, required, detail: detail.copy() });
+fn check(checks: &mut []Check, name: &[u8], ok: bool, required: bool, detail: &[u8]) {
+    checks.push(Check { name: name.to_vec(), ok, required, detail: detail.to_vec() });
 }
 
 fn doctor(cli: &tui_app::Cli) -> u64 {
-    mut checks := Check[];
+    mut checks := []Check();
     mut sys_abi: u32 = 0;
     mut media_abi: i32 = 0;
     unsafe {
@@ -2264,37 +2264,37 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
         tty_in = ffi_sys::borg_tty_is_tty(0);
         tty_out = ffi_sys::borg_tty_is_tty(1);
     }
-    term := process::var("TERM") ?? u8[];
-    borg_tui := process::var("BORG_TUI") ?? u8[];
+    term := process::var("TERM") ?? []u8();
+    borg_tui := process::var("BORG_TUI") ?? []u8();
     rich := tui_term::rich_tui_allowed_for_os(&term, &borg_tui, borg_paths::windows());
-    mut tty_detail := "stdin ".bytes().copy();
+    mut tty_detail := "stdin ".bytes().to_vec();
     tty_detail.append(if tty_in == 1 { "tty" } else { "not a tty" });
     tty_detail.append(", stdout ");
     tty_detail.append(if tty_out == 1 { "tty" } else { "not a tty" });
     tty_detail.append(", TERM=");
     tty_detail.append(&term);
     check(&mut checks, "terminal", rich, false, &tty_detail);
-    term_program := process::var("TERM_PROGRAM") ?? u8[];
-    requested := process::var("BORG_IMAGE_PROTOCOL") ?? u8[];
+    term_program := process::var("TERM_PROGRAM") ?? []u8();
+    requested := process::var("BORG_IMAGE_PROTOCOL") ?? []u8();
     proto := tui_widgets::detect_image_protocol(&requested, &term, &term_program);
     check(&mut checks, "image protocol", true, false, &tui_widgets::protocol_name(proto));
     sock := tui_app::borgd_socket();
     alive := tui_app::socket_alive(&sock);
-    mut sock_detail := sock.copy();
+    mut sock_detail := sock.clone();
     sock_detail.append(if alive { " (accepting)" } else { " (not running)" });
     check(&mut checks, "borgd socket", alive, false, &sock_detail);
     if alive {
-        if let Some(st) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 3000) {
-            if let Some(r) = st.get("result") {
+        if Some(st) := local_rpc_at(&sock, b"daemon.status", json::Value::Object([]json::Member()), 3000) {
+            if Some(r) := st.get("result") {
                 dver := field_text(r, "version");
                 if dver.len() != 0 {
                     ver_ok := dver == VERSION.bytes();
                     dver_s := text(&dver);
                     hint := restart_daemon_hint();
                     ver_detail := if ver_ok {
-                        dver.copy()
+                        dver.clone()
                     } else {
-                        f"{dver_s} (client is {VERSION}; run `borg update --force` or `{hint}`)".bytes().copy()
+                        f"{dver_s} (client is {VERSION}; run `borg update --force` or `{hint}`)".bytes().to_vec()
                     };
                     check(&mut checks, "borgd version", ver_ok, false, &ver_detail);
                 }
@@ -2303,15 +2303,15 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
                 serr := field_text(r, "storage_error");
                 serr_s := text(&serr);
                 st_detail := if !degraded {
-                    "durable".bytes().copy()
+                    "durable".bytes().to_vec()
                 } else if df && (serr.len() != 0) {
-                    f"memory-only (disk full: {serr_s})".bytes().copy()
+                    f"memory-only (disk full: {serr_s})".bytes().to_vec()
                 } else if df {
-                    "memory-only (disk full)".bytes().copy()
+                    "memory-only (disk full)".bytes().to_vec()
                 } else if serr.len() != 0 {
-                    f"memory-only ({serr_s})".bytes().copy()
+                    f"memory-only ({serr_s})".bytes().to_vec()
                 } else {
-                    "memory-only (storage unavailable)".bytes().copy()
+                    "memory-only (storage unavailable)".bytes().to_vec()
                 };
                 check(&mut checks, "borgd storage", !degraded, false, &st_detail);
             }
@@ -2322,27 +2322,27 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
     have_psk := read_file(&cfg, "psk").len() == 32;
     have_host := (read_file(&cfg, "host.pub").len() != 0) || (read_file(&cfg, "pair.meta").len() == 48);
     have_identity := have_dev && have_psk && have_host;
-    mut cfg_detail := cfg.copy();
+    mut cfg_detail := cfg.clone();
     cfg_detail.append(if have_identity { " (paired)" } else { " (not paired)" });
     check(&mut checks, "config", have_identity, false, &cfg_detail);
-    db := if cli.db.len() != 0 { cli.db.copy() } else { tui_app::default_db() };
+    db := if cli.db.len() != 0 { cli.db.clone() } else { tui_app::default_db() };
     check(&mut checks, "client db", true, false, &db);
     // Dictation runs in borgd: ask it what is installed.
     mut dict_ok := false;
-    mut dict_detail := "borgd not running".bytes().copy();
+    mut dict_detail := "borgd not running".bytes().to_vec();
     if alive {
-        match local_rpc("dictation.ensure", json::Value::Object(json::Member[])) {
+        match local_rpc("dictation.ensure", json::Value::Object([]json::Member())) {
             Some(v) => {
                 match v.get("result") {
                     Some(r) => {
                         dict_ok = field_bool(r, "ready");
                         missing := field_text(r, "missing");
-                        dict_detail = if dict_ok { "ready".bytes().copy() } else if missing.len() != 0 { missing } else { "not set up (Super+V in the TUI)".bytes().copy() };
+                        dict_detail = if dict_ok { "ready".bytes().to_vec() } else if missing.len() != 0 { missing } else { "not set up (Super+V in the TUI)".bytes().to_vec() };
                     },
                     None => { dict_detail = field_text(&v, "error"); }
                 }
             },
-            None => { dict_detail = "borgd did not answer".bytes().copy(); }
+            None => { dict_detail = "borgd did not answer".bytes().to_vec(); }
         }
     }
     check(&mut checks, "dictation", dict_ok, false, &dict_detail);
@@ -2353,7 +2353,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
         }
     }
     if cli.json {
-        mut out := "{\"ok\":".bytes().copy();
+        mut out := "{\"ok\":".bytes().to_vec();
         out.append(if failed { "false" } else { "true" });
         out.append(",\"version\":");
         json_str(&mut out, VERSION.bytes());
@@ -2373,7 +2373,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
             out.push(b'}');
         }
         out.append("]}");
-        println(text(&out));
+        println(f"{text(&out)}");
     } else {
         println(f"borg doctor ({VERSION})");
         for c in &checks {
@@ -2396,8 +2396,8 @@ fn status() -> u64 {
     sock := tui_app::borgd_socket();
     if tui_app::socket_alive(&sock) {
         s := text(&sock);
-        if let Some(st) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 3000) {
-            if let Some(r) = st.get("result") {
+        if Some(st) := local_rpc_at(&sock, b"daemon.status", json::Value::Object([]json::Member()), 3000) {
+            if Some(r) := st.get("result") {
                 dver := field_text(r, "version");
                 if dver.len() != 0 {
                     dver_s := text(&dver);
@@ -2423,8 +2423,8 @@ fn status() -> u64 {
                         println("  warning: storage is memory-only (storage unavailable)");
                     }
                 }
-                if let Some(rv) = local_rpc_at(&sock, b"remote.status", json::Value::Object(json::Member[]), 2500) {
-                    if let Some(rr) = rv.get("result") {
+                if Some(rv) := local_rpc_at(&sock, b"remote.status", json::Value::Object([]json::Member()), 2500) {
+                    if Some(rr) := rv.get("result") {
                         rsum := text(&field_text(rr, "summary"));
                         println(f"remote: {rsum}");
                     }
@@ -2444,7 +2444,7 @@ fn status() -> u64 {
     1
 }
 
-fn update(rest: &u8[][]) -> u64 {
+fn update(rest: &[[]u8]) -> u64 {
     mut force := false;
     mut check := false;
     for arg in rest {
@@ -2464,9 +2464,9 @@ fn update(rest: &u8[][]) -> u64 {
         }
         return 0;
     }
-    mut running_ver := u8[];
-    if let Some(st) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 3000) {
-        if let Some(r) = st.get("result") {
+    mut running_ver := []u8();
+    if Some(st) := local_rpc_at(&sock, b"daemon.status", json::Value::Object([]json::Member()), 3000) {
+        if Some(r) := st.get("result") {
             running_ver = field_text(r, "version");
         }
     }
@@ -2478,12 +2478,12 @@ fn update(rest: &u8[][]) -> u64 {
         return 0;
     }
     if force {
-        params := json::Value::Object(json::Member[]);
-        let Some(reply) = local_rpc_at(&sock, b"daemon.update.force", params, 5000) else {
+        params := json::Value::Object([]json::Member());
+        Some(reply) := local_rpc_at(&sock, b"daemon.update.force", params, 5000) else {
             println(f"borg update: local daemon did not confirm the forced handoff; restart it manually with `{hint}`.");
             return 1;
         };
-        let Some(result) = reply.get("result") else {
+        Some(result) := reply.get("result") else {
             reason := field_text(&reply, b"error").to_text_lossy();
             println(f"borg update: forced handoff failed ({reason}). Restart borgd manually with `{hint}`, then reopen borg.");
             return 1;
@@ -2503,8 +2503,8 @@ fn update(rest: &u8[][]) -> u64 {
     }
     // Try an immediate idle-safe handoff so `borg update && borg` does not connect to a stale
     // daemon, and so stuck daemons (such as <= 0.25.14 with broken stat/self-update) are caught.
-    if let Some(reply) = local_rpc_at(&sock, b"daemon.update.handoff", json::Value::Object(json::Member[]), 5000) {
-        if let Some(result) = reply.get("result") {
+    if Some(reply) := local_rpc_at(&sock, b"daemon.update.handoff", json::Value::Object([]json::Member()), 5000) {
+        if Some(result) := reply.get("result") {
             st := field_text(result, b"status");
             if st == b"restarting" {
                 if running_ver.len() != 0 {
@@ -2577,43 +2577,43 @@ fn start_borgd(cfg: &[u8]) -> bool {
     false
 }
 
-fn vec_of(a: &[u8]) -> u8[] {
-    a.copy()
+fn vec_of(a: &[u8]) -> []u8 {
+    a.to_vec()
 }
 
-fn read_file(dir: &[u8], name: &[u8]) -> u8[] {
-    mut p := dir.copy();
+fn read_file(dir: &[u8], name: &[u8]) -> []u8 {
+    mut p := dir.to_vec();
     p.push(b'/');
     p.append(name);
-    fs::read(&p) ?? u8[]
+    fs::read(&p) ?? []u8()
 }
 
 struct OpenedClient {
     client: u64,
-    host_id_hex: u8[],
-    pair_relay_url: u8[],
-    pair_host_id: u8[],
-    pair_root_sha: u8[],
-    pair_psk: u8[],
+    host_id_hex: []u8,
+    pair_relay_url: []u8,
+    pair_host_id: []u8,
+    pair_root_sha: []u8,
+    pair_psk: []u8,
     from_pair_uri: bool,
-    reason: u8[]
+    reason: []u8
 }
 
-fn open_err(why: u8[]) -> OpenedClient {
+fn open_err(why: []u8) -> OpenedClient {
     OpenedClient {
         client: 0,
-        host_id_hex: u8[],
-        pair_relay_url: u8[],
-        pair_host_id: u8[],
-        pair_root_sha: u8[],
-        pair_psk: u8[],
+        host_id_hex: []u8(),
+        pair_relay_url: []u8(),
+        pair_host_id: []u8(),
+        pair_root_sha: []u8(),
+        pair_psk: []u8(),
         from_pair_uri: false,
         reason: why
     }
 }
 
 fn write_secret(dir: &[u8], name: &[u8], data: &[u8]) -> bool {
-    mut p := dir.copy();
+    mut p := dir.to_vec();
     p.push(b'/');
     p.append(name);
     pc := tui_app::cstring(&p);
@@ -2621,14 +2621,14 @@ fn write_secret(dir: &[u8], name: &[u8], data: &[u8]) -> bool {
     rc == 0
 }
 
-fn wipe_bytes(buf: &mut u8[]) {
+fn wipe_bytes(buf: &mut []u8) {
     for i in buf.len() {
         buf[i] = 0;
     }
     buf.clear();
 }
 
-fn ensure_device_key(cfg: &[u8]) -> u8[] {
+fn ensure_device_key(cfg: &[u8]) -> []u8 {
     existing := read_file(cfg, "device.key");
     if existing.len() != 0 {
         return existing;
@@ -2640,19 +2640,19 @@ fn ensure_device_key(cfg: &[u8]) -> u8[] {
     mut id := ffi_crypto::PtrOut { val: 0 };
     mut rc := unsafe { ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut id) };
     if (rc != 0) || (id.val == 0) {
-        return u8[];
+        return []u8();
     }
-    mut priv_buf := u8[0; ffi_crypto::BORG_IDENTITY_PRIVATE_LEN];
+    mut priv_buf := []u8[0; ffi_crypto::BORG_IDENTITY_PRIVATE_LEN];
     mut n := ffi_crypto::SizeOut { val: 0 };
     unsafe {
         rc = ffi_crypto::borg_identity_serialize_private(id.val, &mut priv_buf, &mut n);
         ffi_crypto::borg_identity_free(id.val);
     }
     if (rc != 0) || (n.val == 0) {
-        return u8[];
+        return []u8();
     }
-    raw := priv_buf[0..n.val].copy();
-    mut path := cfg.copy();
+    raw := priv_buf[0..n.val].to_vec();
+    mut path := cfg.to_vec();
     path.push(b'/');
     path.append("device.key");
     path_c := tui_app::cstring(&path);
@@ -2673,17 +2673,17 @@ fn ensure_device_key(cfg: &[u8]) -> u8[] {
     const BM_ERRNO_EDQUOT: i32 = 0;
 }
 
-fn client_cache_fallback_reason(db: &[u8], db_dir_rc: i32) -> u8[] {
+fn client_cache_fallback_reason(db: &[u8], db_dir_rc: i32) -> []u8 {
     if db_dir_rc != 0 {
         e := if db_dir_rc < 0 { -db_dir_rc } else { db_dir_rc };
         if (e == 28) || ((BM_ERRNO_EDQUOT != 0) && (e == BM_ERRNO_EDQUOT)) {
-            return "Disk full — client cache running in memory-only mode".bytes().copy();
+            return "Disk full — client cache running in memory-only mode".bytes().to_vec();
         }
         p := db.to_text_lossy();
-        return f"Client cache unavailable (cannot create directory for {p}: errno {e}) — running in memory-only mode".bytes().copy();
+        return f"Client cache unavailable (cannot create directory for {p}: errno {e}) — running in memory-only mode".bytes().to_vec();
     }
     p := db.to_text_lossy();
-    f"Client cache unavailable (failed to open {p}) — running in memory-only mode".bytes().copy()
+    f"Client cache unavailable (failed to open {p}) — running in memory-only mode".bytes().to_vec()
 }
 
 // Opens the client cache with this device's identity; client == 0 and a reason when it cannot.
@@ -2694,7 +2694,7 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
         device = ensure_device_key(&cfg);
     }
     if device.len() == 0 {
-        mut why := "not paired: no device identity in ".bytes().copy();
+        mut why := "not paired: no device identity in ".bytes().to_vec();
         why.append(&cfg);
         return open_err(why);
     }
@@ -2708,12 +2708,12 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
     version := tui_app::cstring(f"borg/{VERSION}".bytes());
     mut out := ffi_client::PtrOut { val: 0 };
     mut rc: i32 = 0;
-    mut mem_fallback_reason := u8[];
-    mut host_id_hex := u8[];
-    mut pair_relay_url := u8[];
-    mut pair_host_id := u8[];
-    mut pair_root_sha := u8[];
-    mut pair_psk := u8[];
+    mut mem_fallback_reason := []u8();
+    mut host_id_hex := []u8();
+    mut pair_relay_url := []u8();
+    mut pair_host_id := []u8();
+    mut pair_root_sha := []u8();
+    mut pair_psk := []u8();
     mut from_pair_uri := false;
     if cli.pair_uri.len() != 0 {
         mut info: ffi_push::BorgPairInfo;
@@ -2721,7 +2721,7 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
             rc = ffi_push::borg_pair_decode_uri(&cli.pair_uri, &mut info);
         }
         if rc != ffi_push::BORG_PUSH_OK {
-            return open_err("invalid pairing URI".bytes().copy());
+            return open_err("invalid pairing URI".bytes().to_vec());
         }
         pair_host_id = vec_of(&info.host_id);
         pair_root_sha = vec_of(&info.root_pubkey_sha256);
@@ -2732,13 +2732,13 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
         if uri_ts.len() != 0 {
             ep := net_endpoints::detect();
             if ep.tailscale_online || ((uri_relay.len() == 0) && (uri_lan.len() == 0)) {
-                mut u := "tls://".bytes().copy();
+                mut u := "tls://".bytes().to_vec();
                 u.append(&uri_ts);
                 pair_relay_url = u;
             }
         }
         if (pair_relay_url.len() == 0) && (uri_lan.len() != 0) && (uri_relay.len() == 0) {
-            mut u := "tls://".bytes().copy();
+            mut u := "tls://".bytes().to_vec();
             u.append(&uri_lan);
             pair_relay_url = u;
         }
@@ -2746,7 +2746,7 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
             pair_relay_url = uri_relay;
         }
         if (pair_relay_url.len() == 0) && (uri_lan.len() != 0) {
-            mut u := "tls://".bytes().copy();
+            mut u := "tls://".bytes().to_vec();
             u.append(&uri_lan);
             pair_relay_url = u;
         }
@@ -2774,10 +2774,10 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
             }
         }
     } else {
-        host := if cli.peer.len() == 0 { read_file(&cfg, "host.pub") } else { peer.host.copy() };
-        mut psk := if cli.peer.len() == 0 { read_file(&cfg, "psk") } else { peer.psk.copy() };
+        host := if cli.peer.len() == 0 { read_file(&cfg, "host.pub") } else { peer.host.clone() };
+        mut psk := if cli.peer.len() == 0 { read_file(&cfg, "psk") } else { peer.psk.clone() };
         if (host.len() != 0) && (psk.len() == 32) {
-            mut host_id := u8[];
+            mut host_id := []u8();
             hid := net_tunnel::identity_from_public(&host);
             if hid != 0 {
                 host_id = net_tunnel::identity_device_id(hid);
@@ -2820,10 +2820,10 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
             meta := read_file(&cfg, "pair.meta");
             if (meta.len() != 48) || (psk.len() != 32) {
                 wipe_bytes(&mut psk);
-                return open_err("not paired: run `borg --pair <uri>` or start borgd".bytes().copy());
+                return open_err("not paired: run `borg --pair <uri>` or start borgd".bytes().to_vec());
             }
-            host_id := meta[0..16].copy();
-            root_sha := meta[16..48].copy();
+            host_id := meta[0..16].to_vec();
+            root_sha := meta[16..48].to_vec();
             host_id_hex = net_tunnel::hex(&host_id);
             pair_relay_url = read_file(&cfg, "relay.url");
             mut cfgc := ffi_client::BorgClientConfig { .. };
@@ -2844,14 +2844,14 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
                     unsafe {
                         ffi_client::borg_client_free(out.val);
                     }
-                    return open_err("pairing cache missing: run `borg --pair <uri>` again".bytes().copy());
+                    return open_err("pairing cache missing: run `borg --pair <uri>` again".bytes().to_vec());
                 }
             }
         }
     }
     if rc != ffi_client::BORG_CLIENT_OK {
         wipe_bytes(&mut pair_psk);
-        mut why := "client cache: ".bytes().copy();
+        mut why := "client cache: ".bytes().to_vec();
         why.append(&ffi_client::strerror(rc));
         return open_err(why);
     }
@@ -2868,21 +2868,21 @@ fn open_client(cli: &tui_app::Cli, db: &[u8], peer: &rt_peers::PeerAttachment) -
 }
 
 fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
-    mut next := u8[];
+    mut next := []u8();
     mut code := run_window(cli, slash, &mut next);
     // No session id, prompt, or outbox can cross the host boundary.
     while next.len() != 0 {
-        mut fresh := tui_app::parse_cli(&u8[][]);
-        if next != "local" { fresh.peer = next.copy(); }
+        mut fresh := tui_app::parse_cli(&[][]u8());
+        if next != "local" { fresh.peer = next.clone(); }
         next.clear();
         code = run_window(&fresh, b"/resume", &mut next);
     }
     code
 }
 
-fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut u8[]) -> u64 {
-    term := process::var("TERM") ?? u8[];
-    borg_tui := process::var("BORG_TUI") ?? u8[];
+fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut []u8) -> u64 {
+    term := process::var("TERM") ?? []u8();
+    borg_tui := process::var("BORG_TUI") ?? []u8();
     if !tui_term::rich_tui_allowed_for_os(&term, &borg_tui, borg_paths::windows()) {
         println("borg: this terminal cannot run the TUI (TERM is dumb/unknown or BORG_TUI is off)");
         return 2;
@@ -2892,7 +2892,7 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut u8[]) -> u64 {
         println("borg: stdin is not a terminal");
         return 2;
     }
-    mut reason := u8[];
+    mut reason := []u8();
     default_sock := tui_app::borgd_socket();
     cfg_dir := tui_app::config_dir();
     has_saved_remote := read_file(&cfg_dir, "pair.meta").len() == 48;
@@ -2902,22 +2902,22 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut u8[]) -> u64 {
     if default_local && !tui_app::socket_alive(&default_sock) {
         wait_local = start_borgd(&cfg_dir);
         if !wait_local {
-            reason = "borgd is not running (offline)".bytes().copy();
+            reason = "borgd is not running (offline)".bytes().to_vec();
         }
     }
-    mut hosts := rt_peers::HostLabel[];
-    mut peer := rt_peers::PeerAttachment { name: "".to_string(), routes: u8[][], has_lan: false, host: u8[], psk: u8[] };
-    mut db := if cli.db.len() != 0 { cli.db.copy() } else { tui_app::default_db() };
+    mut hosts := []rt_peers::HostLabel();
+    mut peer := rt_peers::PeerAttachment { name: "".to_string(), routes: [][]u8(), has_lan: false, host: []u8(), psk: []u8() };
+    mut db := if cli.db.len() != 0 { cli.db.clone() } else { tui_app::default_db() };
     if remote || (default_local && (cli.db.len() == 0)) {
         path := fs::join(&borg_paths::data_dir(), b"borgd/peers.db").bytes;
         match rt_peers::PeerStore::reader(&path) {
-            store: rt_peers::PeerStore => {
+            Ok(store) => {
                 mut reader := store;
-                hosts = reader.paired_hosts() ?? rt_peers::HostLabel[];
+                hosts = reader.paired_hosts() ?? []rt_peers::HostLabel();
                 if remote {
                     match reader.attachment(&cli.peer) {
-                        p: rt_peers::PeerAttachment => { peer = p; },
-                        e: rt_peers::PeerError => {
+                        Ok(p) => { peer = p; },
+                        Err(e) => {
                             reader.close();
                             println(f"borg: {e.message}");
                             return 1;
@@ -2926,7 +2926,7 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut u8[]) -> u64 {
                 }
                 reader.close();
             },
-            e: rt_peers::PeerError => {
+            Err(e) => {
                 if remote { println(f"borg: {e.message}"); return 1; }
             }
         }
@@ -2947,20 +2947,20 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut u8[]) -> u64 {
     }
     client := opened.client;
     if (reason.len() == 0) && (opened.reason.len() != 0) {
-        reason = opened.reason.copy();
+        reason = opened.reason.clone();
     }
-    connect_raw := if cli.connect.len() != 0 { cli.connect.copy() } else { opened.pair_relay_url.copy() };
-    mut targets := tui_app::ConnectTarget[];
+    connect_raw := if cli.connect.len() != 0 { cli.connect.clone() } else { opened.pair_relay_url.clone() };
+    mut targets := []tui_app::ConnectTarget();
     if remote {
         for i, address in &peer.routes {
-            if let Some(t) = tui_app::parse_connect_target(address, &default_sock, &opened.host_id_hex) {
+            if Some(t) := tui_app::parse_connect_target(address, &default_sock, &opened.host_id_hex) {
                 mut route := t;
                 if !route.tls || (route.kind == .Local) { continue; }
                 route.tailscale = (route.kind == .Direct) && (!peer.has_lan || (i != 0));
                 targets.push(route);
             }
         }
-    } else if let Some(t) = tui_app::parse_connect_target(&connect_raw, &default_sock, &opened.host_id_hex) {
+    } else if Some(t) := tui_app::parse_connect_target(&connect_raw, &default_sock, &opened.host_id_hex) {
         targets.push(t);
     }
     if targets.len() == 0 {
@@ -2970,38 +2970,38 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut u8[]) -> u64 {
         println("borg: invalid connection target");
         return 2;
     }
-    ca_file := if cli.ca_file.len() != 0 { cli.ca_file.copy() } else { process::var("BORG_TLS_CA") ?? u8[] };
+    ca_file := if cli.ca_file.len() != 0 { cli.ca_file.clone() } else { process::var("BORG_TLS_CA") ?? []u8() };
     mut pairing := tui_widgets::PairingView::empty();
-    pairing.status = if client == 0 { "not paired".bytes().copy() } else if cli.pair_uri.len() != 0 { "pairing".bytes().copy() } else { "paired".bytes().copy() };
+    pairing.status = if client == 0 { "not paired".bytes().to_vec() } else if cli.pair_uri.len() != 0 { "pairing".bytes().to_vec() } else { "paired".bytes().to_vec() };
     cwd := match fs::current_dir() {
-        p: fs::Path => p.bytes,
-        e: fs::Error => process::var("PWD") ?? borg_paths::home()
+        Ok(p) => p.bytes,
+        Err(e) => process::var("PWD") ?? borg_paths::home()
     };
-    screen := process::var("BORG_TUI_SCREEN") ?? u8[];
+    screen := process::var("BORG_TUI_SCREEN") ?? []u8();
     opts := tui_app::RunOptions {
         hosts,
         targets,
-        peer_id: cli.peer.copy(),
-        peer_label: if peer.name.len() == 0 { cli.peer.copy() } else { peer.name.bytes().copy() },
+        peer_id: cli.peer.clone(),
+        peer_label: if peer.name.len() == 0 { cli.peer.clone() } else { peer.name.bytes().to_vec() },
         cache_path: db,
         client,
-        session_id: tui_app::parse_uuid(&cli.session) ?? u8[],
+        session_id: tui_app::parse_uuid(&cli.session) ?? []u8(),
         resume_latest: cli.resume_latest,
         ca_file,
-        prompt: cli.prompt.copy(),
-        cwd: if remote { u8[] } else { borg_paths::slash(cwd) },
+        prompt: cli.prompt.clone(),
+        cwd: if remote { []u8() } else { borg_paths::slash(cwd) },
         alt_screen: screen != "inline",
         pairing,
         offline_reason: reason,
         wait_local,
-        slash: if remote && !cli.resume_latest && (cli.session.len() == 0) { b"/resume".copy() } else { slash.copy() },
-        client_version: VERSION.bytes().copy()
+        slash: if remote && !cli.resume_latest && (cli.session.len() == 0) { b"/resume".to_vec() } else { slash.to_vec() },
+        client_version: VERSION.bytes().to_vec()
     };
     code := tui_app::run(opts, next);
     if opened.from_pair_uri && (client != 0) {
         paired := unsafe { ffi_client::borg_client_is_paired(client) };
         if (paired == 1) && (opened.pair_host_id.len() == 16) && (opened.pair_root_sha.len() == 32) && (opened.pair_psk.len() == 32) {
-            mut meta := opened.pair_host_id.copy();
+            mut meta := opened.pair_host_id.clone();
             meta.append(&opened.pair_root_sha);
             write_secret(&cfg_dir, "psk", &opened.pair_psk);
             write_secret(&cfg_dir, "pair.meta", &meta);
@@ -3024,18 +3024,18 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut u8[]) -> u64 {
 // Managed local dictation (parakeet.cpp): status from borgd, install the runtime(s) and GGUF model
 // through borg/tools/dictation-install.py, then record that choice in the daemon's settings.
 fn dictation_installer_script() -> string {
-    over := process::var("BORG_DICTATION_INSTALLER") ?? u8[];
+    over := process::var("BORG_DICTATION_INSTALLER") ?? []u8();
     if over.len() > 0 {
-        return over.text();
+        return over.to_text_lossy();
     }
     exe := process::executable();
-    rels := [b"../share/borg/python/dictation-install.py".copy(), b"../../borg/tools/dictation-install.py".copy(), b"borg/tools/dictation-install.py".copy()];
+    rels := [b"../share/borg/python/dictation-install.py".to_vec(), b"../../borg/tools/dictation-install.py".to_vec(), b"borg/tools/dictation-install.py".to_vec()];
     for rel in &rels {
         mut path := borg_paths::dir_of(&exe);
         path.append(b"/");
         path.append(rel);
         if fs::exists(&path) {
-            return path.text();
+            return path.to_text_lossy();
         }
     }
     "".to_string()
@@ -3044,21 +3044,21 @@ fn dictation_installer_script() -> string {
 // ---- borg accounts ----
 
 fn accounts_empty() -> json::Value {
-    json::Value::Object(json::Member[])
+    json::Value::Object([]json::Member())
 }
 
 // A daemon call that returns the method's `result` object, after `call_borgd` reports errors.
 fn accounts_rpc(method: &[u8], params: json::Value) -> json::Value? {
-    let Some(v) = call_borgd("borg accounts", method, params) else {
+    Some(v) := call_borgd("borg accounts", method, params) else {
         return None;
     };
-    let Some(r) = v.get("result") else {
+    Some(r) := v.get("result") else {
         return None;
     };
     Some(prov_types::json_clone(r))
 }
 
-fn accounts_positional_from(items: &string[], start: u64) -> string {
+fn accounts_positional_from(items: &[string], start: u64) -> string {
     mut out := "".to_string();
     mut i := start;
     while i < items.len() {
@@ -3085,16 +3085,16 @@ fn wait_accounts_usage(mut result: json::Value, params: &json::Value) -> json::V
 
 fn accounts_print_result(result: &json::Value, as_json: bool) {
     if as_json {
-        println(json::to_text(result));
+        println(f"{json::to_text(result)}");
         return;
     }
-    println(cli_accounts::format_accounts(result));
+    println(f"{cli_accounts::format_accounts(result)}");
 }
 
-fn accounts_cmd(rest: &u8[][]) -> u64 {
+fn accounts_cmd(rest: &[[]u8]) -> u64 {
     args := cli_accounts::parse_args(rest);
     if args.help {
-        println(cli_accounts::USAGE);
+        println(f"{cli_accounts::USAGE}");
         return 0;
     }
     mut sub := "list".to_string();
@@ -3104,12 +3104,12 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
         first = 1;
     }
     if sub == "help" {
-        println(cli_accounts::USAGE);
+        println(f"{cli_accounts::USAGE}");
         return 0;
     }
     if args.error.len() > 0 {
         println(f"borg accounts: {args.error}");
-        println(cli_accounts::USAGE);
+        println(f"{cli_accounts::USAGE}");
         return 2;
     }
     if !ensure_borgd_ready("borg accounts") {
@@ -3121,7 +3121,7 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             println("borg accounts: list takes no positional arguments");
             return 2;
         }
-        let Some(result) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+        Some(result) := accounts_rpc(b"accounts.list", accounts_empty()) else {
             return 1;
         };
         accounts_print_result(&result, args.json);
@@ -3133,13 +3133,13 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             println("borg accounts: refresh takes at most one provider");
             return 2;
         }
-        let Some(mut result) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+        Some(mut result) := accounts_rpc(b"accounts.list", accounts_empty()) else {
             return 1;
         };
-        mut params := json::Member[jm("compare", json::Value::Bool(true))];
+        mut params := []json::Member[jm("compare", json::Value::Bool(true))];
         if args.positionals.len() == 2 {
             provider := args.positionals[1].to_string();
-            let Some(lane) = cli_accounts::find_lane(&result, &provider) else {
+            Some(lane) := cli_accounts::find_lane(&result, &provider) else {
                 if cli_accounts::find_custom_provider(&result, &provider).is_some() {
                     println("borg accounts: custom providers do not report subscription quota usage");
                     return 1;
@@ -3148,10 +3148,10 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
                 return 2;
             };
             lane_id := cli_accounts::lane_id_of(&lane);
-            params = json::Member[jm("lane", js(&lane_id))];
+            params = []json::Member[jm("lane", js(&lane_id))];
         }
         request := json::Value::Object(params);
-        let Some(fetched) = accounts_rpc(b"usage.fetch", prov_types::json_clone(&request)) else {
+        Some(fetched) := accounts_rpc(b"usage.fetch", prov_types::json_clone(&request)) else {
             return 1;
         };
         result = wait_accounts_usage(fetched, &request);
@@ -3170,10 +3170,10 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             println(f"borg accounts: {sub} needs <provider> <account>");
             return 2;
         }
-        let Some(list) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+        Some(list) := accounts_rpc(b"accounts.list", accounts_empty()) else {
             return 1;
         };
-        if let Some(lane) = cli_accounts::find_lane(&list, &provider) {
+        if Some(lane) := cli_accounts::find_lane(&list, &provider) {
             pick := cli_accounts::resolve_account(&lane, &account, &args.kind);
             if !pick.found {
                 println(f"borg accounts: {pick.error}");
@@ -3187,7 +3187,7 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             }
             if (sub != "remove") && pick.active {
                 if args.json {
-                    println(json::to_text(&list));
+                    println(f"{json::to_text(&list)}");
                 } else if pick.env {
                     println(f"Environment login {account} is already active for {label}.");
                 } else {
@@ -3195,20 +3195,20 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
                 }
                 return 0;
             }
-            mut params := json::Member[
+            mut params := []json::Member[
                 jm("lane", js(&lane_id)),
                 jm("kind", js(&pick.kind)),
                 jm("account", js(&account))
             ];
-            mut method := "accounts.switch".bytes().copy();
+            mut method := "accounts.switch".bytes().to_vec();
             if sub == "remove" {
-                method = b"accounts.remove".copy();
+                method = b"accounts.remove".to_vec();
             }
-            let Some(result) = accounts_rpc(&method, json::Value::Object(params)) else {
+            Some(result) := accounts_rpc(&method, json::Value::Object(params)) else {
                 return 1;
             };
             if args.json {
-                println(json::to_text(&result));
+                println(f"{json::to_text(&result)}");
             } else if sub == "remove" {
                 println(f"Removed {account} from {label}.");
             } else if pick.env {
@@ -3218,7 +3218,7 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             }
             return 0;
         }
-        if let Some(cp) = cli_accounts::find_custom_provider(&list, &provider) {
+        if Some(cp) := cli_accounts::find_custom_provider(&list, &provider) {
             if (args.kind.len() > 0) && (args.kind != "api_key") {
                 println("borg accounts: custom providers keep api_key logins only");
                 return 2;
@@ -3226,23 +3226,23 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             pid := cli_accounts::id_of(&cp);
             label := cli_accounts::label_of(&cp, &pid);
             if sub == "remove" {
-                params := json::Member[jm("provider_id", js(&pid)), jm("name", js(&account))];
-                let Some(result) = accounts_rpc(b"accounts.custom_key.remove", json::Value::Object(params)) else {
+                params := []json::Member[jm("provider_id", js(&pid)), jm("name", js(&account))];
+                Some(result) := accounts_rpc(b"accounts.custom_key.remove", json::Value::Object(params)) else {
                     return 1;
                 };
                 if args.json {
-                    println(json::to_text(&result));
+                    println(f"{json::to_text(&result)}");
                 } else {
                     println(f"Removed {account} from {label}.");
                 }
                 return 0;
             }
-            params := json::Member[jm("provider_id", js(&pid)), jm("name", js(&account))];
-            let Some(result) = accounts_rpc(b"accounts.custom_key.switch", json::Value::Object(params)) else {
+            params := []json::Member[jm("provider_id", js(&pid)), jm("name", js(&account))];
+            Some(result) := accounts_rpc(b"accounts.custom_key.switch", json::Value::Object(params)) else {
                 return 1;
             };
             if args.json {
-                println(json::to_text(&result));
+                println(f"{json::to_text(&result)}");
             } else {
                 println(f"Selected {account} for {label}.");
             }
@@ -3268,21 +3268,21 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             println("borg accounts: strategy needs <provider> <manual|headroom|drain>");
             return 2;
         }
-        let Some(list) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+        Some(list) := accounts_rpc(b"accounts.list", accounts_empty()) else {
             return 1;
         };
-        let Some(lane) = cli_accounts::find_lane(&list, &provider) else {
+        Some(lane) := cli_accounts::find_lane(&list, &provider) else {
             println(f"borg accounts: unknown provider `{provider}`");
             return 2;
         };
         lane_id := cli_accounts::lane_id_of(&lane);
         label := cli_accounts::label_of(&lane, &lane_id);
-        params := json::Member[jm("lane", js(&lane_id)), jm("strategy", js(&strategy))];
-        let Some(result) = accounts_rpc(b"accounts.strategy", json::Value::Object(params)) else {
+        params := []json::Member[jm("lane", js(&lane_id)), jm("strategy", js(&strategy))];
+        Some(result) := accounts_rpc(b"accounts.strategy", json::Value::Object(params)) else {
             return 1;
         };
         if args.json {
-            println(json::to_text(&result));
+            println(f"{json::to_text(&result)}");
         } else {
             println(f"Switching strategy for {label}: {strategy}.");
         }
@@ -3296,10 +3296,10 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
         }
         provider := args.positionals[first].to_string();
         account := accounts_positional_from(&args.positionals, first + 1);
-        let Some(list) = accounts_rpc(b"accounts.list", accounts_empty()) else {
+        Some(list) := accounts_rpc(b"accounts.list", accounts_empty()) else {
             return 1;
         };
-        let Some(lane) = cli_accounts::find_lane(&list, &provider) else {
+        Some(lane) := cli_accounts::find_lane(&list, &provider) else {
             println(f"borg accounts: unknown provider `{provider}`");
             return 2;
         };
@@ -3308,23 +3308,23 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             println("borg accounts: banked resets are only available on Claude and ChatGPT/Codex subscriptions");
             return 2;
         }
-        mut params := json::Member[jm("lane", js(&lane_id)), jm("report", json::Value::Bool(true))];
+        mut params := []json::Member[jm("lane", js(&lane_id)), jm("report", json::Value::Bool(true))];
         if account.len() > 0 {
             params.push(jm("account", js(&account)));
         }
-        let Some(fetched) = accounts_rpc(b"usage.fetch", json::Value::Object(params)) else {
+        Some(fetched) := accounts_rpc(b"usage.fetch", json::Value::Object(params)) else {
             return 1;
         };
-        let Some(report_v) = fetched.get("report") else {
+        Some(report_v) := fetched.get("report") else {
             println("borg accounts: usage report was not returned");
             return 1;
         };
         report := prov_types::json_clone(report_v);
         if !args.confirm {
             if args.json {
-                println(json::to_text(&fetched));
+                println(f"{json::to_text(&fetched)}");
             } else {
-                println(cli_accounts::format_reset_preview(&report, &args.id));
+                println(f"{cli_accounts::format_reset_preview(&report, &args.id)}");
             }
             if cli_accounts::report_has_error(&report) { return 1; }
             if (args.id.len() > 0) && !cli_accounts::pick_reset(&report, &args.id).ok { return 1; }
@@ -3335,7 +3335,7 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             println(f"borg accounts: {pick.error}");
             return 1;
         }
-        mut redeem_params := json::Member[jm("lane", js(&lane_id))];
+        mut redeem_params := []json::Member[jm("lane", js(&lane_id))];
         rep_account := cli_accounts::report_account_of(&report);
         if rep_account.len() > 0 {
             redeem_params.push(jm("account", js(&rep_account)));
@@ -3347,13 +3347,13 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
             id_key := if lane_id == "openai" { "credit_id" } else { "grant_id" };
             redeem_params.push(jm(id_key, js(&pick.id)));
         }
-        let Some(result) = accounts_rpc(b"usage.redeem_reset", json::Value::Object(redeem_params)) else {
+        Some(result) := accounts_rpc(b"usage.redeem_reset", json::Value::Object(redeem_params)) else {
             return 1;
         };
         if args.json {
-            println(json::to_text(&result));
-        } else if let Some(redeem) = result.get("redeem") {
-            println(cli_accounts::format_reset_result(redeem));
+            println(f"{json::to_text(&result)}");
+        } else if Some(redeem) := result.get("redeem") {
+            println(f"{cli_accounts::format_reset_result(redeem)}");
         } else {
             println("Redeemed banked reset.");
         }
@@ -3370,12 +3370,12 @@ fn accounts_cmd(rest: &u8[][]) -> u64 {
     }
 
     println(f"borg accounts: unknown command `{sub}`");
-    println(cli_accounts::USAGE);
+    println(f"{cli_accounts::USAGE}");
     2
 }
 
-fn dictation_cmd(rest: &u8[][]) -> u64 {
-    mut sub := if rest.len() > 0 { rest[0].text() } else { "status".to_string() };
+fn dictation_cmd(rest: &[[]u8]) -> u64 {
+    mut sub := if rest.len() > 0 { rest[0].to_text_lossy() } else { "status".to_string() };
     if (sub == "-h") || (sub == "--help") {
         println("Usage: borg dictation [status | install [--model parakeet-v2|parakeet-v3|lightweight] [--accel auto|nvidia|vulkan|all]]");
         return 0;
@@ -3385,12 +3385,12 @@ fn dictation_cmd(rest: &u8[][]) -> u64 {
         mut accel := "all".to_string();
         mut i: u64 = 1;
         while i < rest.len() {
-            a := rest[i].text();
+            a := rest[i].to_text_lossy();
             if (a == "--model") && (i + 1 < rest.len()) {
-                model = rest[i + 1].text();
+                model = rest[i + 1].to_text_lossy();
                 i += 2;
             } else if (a == "--accel") && (i + 1 < rest.len()) {
-                accel = rest[i + 1].text();
+                accel = rest[i + 1].to_text_lossy();
                 i += 2;
             } else {
                 i += 1;
@@ -3401,9 +3401,9 @@ fn dictation_cmd(rest: &u8[][]) -> u64 {
             println("borg: dictation-install.py not found (set BORG_DICTATION_INSTALLER)");
             return 1;
         }
-        py := if fs::exists(&b"/usr/bin/python3".copy()) { "/usr/bin/python3".to_string() } else { "python3".to_string() };
-        mut argv := u8[][py.bytes().copy(), script.bytes().copy(), b"--model".copy(), model.bytes().copy(), b"--accel".copy(), accel.bytes().copy()];
-        let Some(p) = spawn(&argv, false) else {
+        py := if fs::exists(&b"/usr/bin/python3".to_vec()) { "/usr/bin/python3".to_string() } else { "python3".to_string() };
+        mut argv := [][]u8[py.bytes().to_vec(), script.bytes().to_vec(), b"--model".to_vec(), model.bytes().to_vec(), b"--accel".to_vec(), accel.bytes().to_vec()];
+        Some(p) := spawn(&argv, false) else {
             println("borg: could not start the dictation installer");
             return 1;
         };
@@ -3413,11 +3413,11 @@ fn dictation_cmd(rest: &u8[][]) -> u64 {
             return rc;
         }
         // Record the choice in agent.toml through borgd when it is running.
-        params := json::Value::Object(json::Member[jm("model", json::Value::Str(model)), jm("backend", json::Value::Str(if accel == "all" { "auto".to_string() } else { accel }))]);
+        params := json::Value::Object([]json::Member[jm("model", json::Value::Str(model)), jm("backend", json::Value::Str(if accel == "all" { "auto".to_string() } else { accel }))]);
         match local_rpc("dictation.install", params) {
             Some(v) => {
                 match v.get("result") {
-                    Some(r) => { println(text(&json::to_text(r).bytes())); }
+                    Some(r) => { println(f"{text(&json::to_text(r).bytes())}"); }
                     None => {}
                 }
             },
@@ -3426,11 +3426,11 @@ fn dictation_cmd(rest: &u8[][]) -> u64 {
         sub = "status".to_string();
     }
     if (sub == "status") || (sub == "ensure") {
-        match local_rpc("dictation.ensure", json::Value::Object(json::Member[])) {
+        match local_rpc("dictation.ensure", json::Value::Object([]json::Member())) {
             Some(v) => {
                 match v.get("result") {
                     Some(r) => {
-                        println(text(&json::to_text(r).bytes()));
+                        println(f"{text(&json::to_text(r).bytes())}");
                         return if field_bool(r, "ready") { 0 } else { 1 };
                     },
                     None => {
@@ -3454,8 +3454,8 @@ fn dictation_cmd(rest: &u8[][]) -> u64 {
 
 fn cli_cwd() -> string {
     match fs::current_dir() {
-        p: fs::Path => p.show(),
-        e: fs::Error => { _ := e; ".".to_string() }
+        Ok(p) => p.show(),
+        Err(e) => { _ := e; ".".to_string() }
     }
 }
 
@@ -3483,8 +3483,8 @@ fn cli_ext_dir(cwd: &str, project: bool) -> string {
 
 fn cli_read_text(path: &str) -> string? {
     match fs::read(path.bytes()) {
-        d: u8[] => Some(d.to_text_lossy()),
-        e: fs::Error => { _ := e; None }
+        Ok(d) => Some(d.to_text_lossy()),
+        Err(e) => { _ := e; None }
     }
 }
 
@@ -3499,14 +3499,14 @@ fn cli_copy_tree(src: &[u8], dst: &[u8]) -> bool {
         dp := fs::join(dst, name);
         mut is_dir := false;
         match fs::list_dir(sp.bytes()) {
-            _: u8[][] => { is_dir = true; },
-            _: fs::Error => {}
+            Ok(_) => { is_dir = true; },
+            Err(_) => {}
         }
         if is_dir {
             if !cli_copy_tree(sp.bytes(), dp.bytes()) {
                 return false;
             }
-        } else if let Some(data) = (match fs::read(sp.bytes()) { d: u8[] => Some(d), _: fs::Error => None }) {
+        } else if Some(data) := (match fs::read(sp.bytes()) { Ok(d) => Some(d), Err(_) => None }) {
             fs::write(dp.bytes(), &data) ?? return false;
         }
     }
@@ -3514,25 +3514,26 @@ fn cli_copy_tree(src: &[u8], dst: &[u8]) -> bool {
 }
 
 fn cli_try_reload_borgd(cwd: &str) {
-    _ := local_rpc(b"extensions.reload", json::Value::Object(json::Member[jm("cwd", json::Value::Str(cwd.bytes().text()))]));
+    _ := local_rpc(b"extensions.reload", json::Value::Object([]json::Member[jm("cwd", json::Value::Str(cwd.bytes().to_text_lossy()))]));
 }
 
 fn cli_load_merged_config(cwd: &str) -> string!borg_config::BorgConfig {
     mut cfg := borg_config::BorgConfig::defaults();
     for p in [cli_user_config_path(), cli_project_config_path(cwd)] {
-        let Some(raw) = cli_read_text(&p) else {
+        Some(raw) := cli_read_text(&p) else {
             continue;
         };
-        match borg_config::BorgConfig::parse(&raw) {
-            c: borg_config::BorgConfig => { cfg = c; },
-            e: borg_types::BorgError => { return f"{p}: {e.show()}"; }
-        }
+        r := borg_config::BorgConfig::parse(&raw);
+        mut emsg := "".to_string();
+        if Err(e) := &r { emsg = e.show(); }
+        Ok(c) := r else { return f"{p}: {emsg}"; };
+        cfg = c;
     }
     cfg
 }
 
 fn cli_local_scan_extensions(cwd: &str) -> json::Value {
-    mut items := json::Value[];
+    mut items := []json::Value();
     mut errors: u64 = 0;
     dirs := [cli_ext_dir(cwd, true), cli_ext_dir(cwd, false)];
     for di, d in &dirs {
@@ -3540,47 +3541,47 @@ fn cli_local_scan_extensions(cwd: &str) -> json::Value {
         bpath := cli_blu_path(cwd, is_proj);
         st := match cli_read_text(&bpath) {
             Some(t) => match tool_extensions::parse_blu_state(t.bytes()) {
-                s: tool_extensions::BluState => s,
-                _: tool_extensions::ManifestError => tool_extensions::empty_blu_state()
+                Ok(s) => s,
+                Err(_) => tool_extensions::empty_blu_state()
             },
             None => tool_extensions::empty_blu_state()
         };
-        mut names := fs::list_dir(d.bytes()) ?? u8[][];
+        mut names := fs::list_dir(d.bytes()) ?? [][]u8();
         names.sort();
         for n in &names {
             pkg := fs::join(d.bytes(), n);
-            mut raw_opt: u8[]? = None;
+            mut raw_opt: ([]u8)? = None;
             mut pkg_dir := pkg.show();
             if n.ends_with(b".toml") {
-                raw_opt = match fs::read(pkg.bytes()) { b: u8[] => Some(b), _: fs::Error => None };
-                pkg_dir = d.bytes().text();
+                raw_opt = match fs::read(pkg.bytes()) { Ok(b) => Some(b), Err(_) => None };
+                pkg_dir = d.bytes().to_text_lossy();
             } else {
                 for mn in tool_extensions::manifest_file_names() {
                     mp := fs::join(pkg.bytes(), mn.bytes());
-                    if let Some(b) = (match fs::read(mp.bytes()) { x: u8[] => Some(x), _: fs::Error => None }) {
+                    if Some(b) := (match fs::read(mp.bytes()) { Ok(x) => Some(x), Err(_) => None }) {
                         raw_opt = Some(b);
                         break;
                     }
                 }
             }
-            let Some(raw) = raw_opt else {
+            Some(raw) := raw_opt else {
                 continue;
             };
             mut id := n.to_text_lossy();
             mut ver := "".to_string();
             mut active := false;
             mut reason := "".to_string();
-            mut tools := json::Value[];
-            mut workflows := json::Value[];
-            mut commands := json::Value[];
-            mut hooks := json::Value[];
+            mut tools := []json::Value();
+            mut workflows := []json::Value();
+            mut commands := []json::Value();
+            mut hooks := []json::Value();
             match tool_extensions::parse_manifest(&raw) {
-                m: tool_extensions::Manifest => {
-                    id = m.id.bytes().text();
-                    ver = m.version.bytes().text();
+                Ok(m) => {
+                    id = m.id.bytes().to_text_lossy();
+                    ver = m.version.bytes().to_text_lossy();
                     active = m.enabled;
                     se := tool_extensions::find_state(&st, m.id.bytes());
-                    if let Some(s) = se {
+                    if Some(s) := se {
                         if s.has_enabled { active = s.enabled; }
                     }
                     if !active {
@@ -3588,27 +3589,27 @@ fn cli_local_scan_extensions(cwd: &str) -> json::Value {
                     }
                     if active {
                         match tool_extensions::check_package_files(&m, pkg_dir.bytes()) {
-                            e: tool_extensions::ManifestError => { active = false; reason = e.message; errors += 1; },
+                            Err(e) => { active = false; reason = e.message; errors += 1; },
                             _ => {}
                         }
                     }
                     if active {
                         match tool_extensions::resolve_extension_config(&m, se) {
-                            _: tool_extensions::ResolvedConfig => {},
-                            e: tool_extensions::ManifestError => { active = false; reason = e.message; errors += 1; }
+                            Ok(_) => {},
+                            Err(e) => { active = false; reason = e.message; errors += 1; }
                         }
                     }
                     for t in &m.api.tools { tools.push(json::Value::Str(tool_extensions::tool_wire_name(m.id.bytes(), t.name.bytes()))); }
                     for w in &m.workflows { workflows.push(json::Value::Str(f"{m.id}:{w.name}")); }
-                    for c in &m.api.commands { commands.push(json::Value::Str(c.name.bytes().text())); }
+                    for c in &m.api.commands { commands.push(json::Value::Str(c.name.bytes().to_text_lossy())); }
                     for h in &m.api.hooks { hooks.push(json::Value::Str(f"{h.event}:{h.name}")); }
                 },
-                e: tool_extensions::ManifestError => {
+                Err(e) => {
                     reason = e.message;
                     errors += 1;
                 }
             }
-            items.push(json::Value::Object(json::Member[
+            items.push(json::Value::Object([]json::Member[
                 jm("id", json::Value::Str(id)),
                 jm("version", json::Value::Str(ver)),
                 jm("scope", json::Value::Str(if is_proj { "project".to_string() } else { "user".to_string() })),
@@ -3622,7 +3623,7 @@ fn cli_local_scan_extensions(cwd: &str) -> json::Value {
             ]));
         }
     }
-    json::Value::Object(json::Member[
+    json::Value::Object([]json::Member[
         jm("extensions", json::Value::Array(items)),
         jm("errors", json::Value::Int(errors.i64()))
     ])
@@ -3644,9 +3645,9 @@ Commands:
   reload [--json]                            hot-reload config, extensions, hooks, commands, MCP, and skills in borgd");
 }
 
-fn extensions_cmd(rest: &[u8[]]) -> u64 {
+fn extensions_cmd(rest: &[[]u8]) -> u64 {
     mut sub := "list".to_string();
-    mut pos := string[];
+    mut pos := []string();
     mut json_out := false;
     mut project := false;
     mut force := false;
@@ -3674,18 +3675,18 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
     cwd := cli_cwd();
     if (sub == "list") || (sub == "ls") {
         mut res := cli_local_scan_extensions(&cwd);
-        if let Some(live) = local_rpc(b"extensions.list", json::Value::Object(json::Member[jm("cwd", json::Value::Str(cwd.bytes().text()))])) {
-            if let Some(r) = live.get("result") {
+        if Some(live) := local_rpc(b"extensions.list", json::Value::Object([]json::Member[jm("cwd", json::Value::Str(cwd.bytes().to_text_lossy()))])) {
+            if Some(r) := live.get("result") {
                 res = prov_types::json_clone(r);
             }
         }
         if json_out {
-            println(json::to_text(&res));
+            println(f"{json::to_text(&res)}");
             return 0;
         }
         println("Extensions:");
-        if let Some(arr) = res.get("extensions") {
-            if let Some(items) = arr.as_array() {
+        if Some(arr) := res.get("extensions") {
+            if Some(items) := arr.as_array() {
                 if items.len() == 0 {
                     println("  (none)");
                 }
@@ -3711,11 +3712,11 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
             println("Usage: borg extensions info <id> [--json]");
             return 2;
         }
-        id := pos[0].bytes().text();
-        if let Some(live) = local_rpc(b"extensions.info", json::Value::Object(json::Member[jm("id", json::Value::Str(id.bytes().text()))])) {
-            if let Some(r) = live.get("result") {
+        id := pos[0].bytes().to_text_lossy();
+        if Some(live) := local_rpc(b"extensions.info", json::Value::Object([]json::Member[jm("id", json::Value::Str(id.bytes().to_text_lossy()))])) {
+            if Some(r) := live.get("result") {
                 if json_out {
-                    println(json::to_text(r));
+                    println(f"{json::to_text(r)}");
                     return 0;
                 }
                 found := match r.get("found") { Some(v) => v.as_bool() ?? false, None => false };
@@ -3723,16 +3724,16 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
                     println(f"borg extensions info: unknown extension `{id}`");
                     return 1;
                 }
-                println(json::to_text(r));
+                println(f"{json::to_text(r)}");
                 return 0;
             }
         }
         local := cli_local_scan_extensions(&cwd);
-        if let Some(arr) = local.get("extensions") {
-            if let Some(items) = arr.as_array() {
+        if Some(arr) := local.get("extensions") {
+            if Some(items) := arr.as_array() {
                 for x in items {
                     if text(&field_text(x, "id")) == id {
-                        println(json::to_text(x));
+                        println(f"{json::to_text(x)}");
                         return 0;
                     }
                 }
@@ -3745,10 +3746,10 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
         local := cli_local_scan_extensions(&cwd);
         errs := match local.get("errors") { Some(v) => v.as_i64() ?? 0, None => 0 };
         if json_out {
-            println(json::to_text(&local));
+            println(f"{json::to_text(&local)}");
         } else {
-            if let Some(arr) = local.get("extensions") {
-                if let Some(items) = arr.as_array() {
+            if Some(arr) := local.get("extensions") {
+                if Some(items) := arr.as_array() {
                     for x in items {
                         id := text(&field_text(x, "id"));
                         act := match x.get("active") { Some(v) => v.as_bool() ?? false, None => false };
@@ -3770,14 +3771,14 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
             println(f"Usage: borg extensions {sub} <id> [--project]");
             return 2;
         }
-        id := pos[0].bytes().text();
+        id := pos[0].bytes().to_text_lossy();
         want := sub == "enable";
         spath := cli_blu_path(&cwd, project);
-        doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
-        d1 := borg_config::toml_set(&doc, &string["state_version".to_string()], &borg_config::Toml::Int(1));
-        d2 := borg_config::toml_set(&d1, &string["extensions".to_string(), id.bytes().text(), "enabled".to_string()], &borg_config::Toml::Bool(want));
+        doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table([]borg_config::TomlEntry());
+        d1 := borg_config::toml_set(&doc, &[]string["state_version".to_string()], &borg_config::Toml::Int(1));
+        d2 := borg_config::toml_set(&d1, &[]string["extensions".to_string(), id.bytes().to_text_lossy(), "enabled".to_string()], &borg_config::Toml::Bool(want));
         match borg_config::save_config(&spath, &d2) {
-            e: borg_types::BorgError => {
+            Err(e) => {
                 println(f"borg extensions {sub}: {e.show()}");
                 return 1;
             },
@@ -3792,31 +3793,31 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
             println("Usage: borg extensions config <id> [key=value ...] [--project]");
             return 2;
         }
-        id := pos[0].bytes().text();
+        id := pos[0].bytes().to_text_lossy();
         spath := cli_blu_path(&cwd, project);
         if pos.len() == 1 {
-            doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
-            println(borg_config::toml_to_text(&doc));
+            doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table([]borg_config::TomlEntry());
+            println(f"{borg_config::toml_to_text(&doc)}");
             return 0;
         }
-        mut doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
-        doc = borg_config::toml_set(&doc, &string["state_version".to_string()], &borg_config::Toml::Int(1));
+        mut doc := borg_config::load_toml_file(&spath) ?? borg_config::Toml::Table([]borg_config::TomlEntry());
+        doc = borg_config::toml_set(&doc, &[]string["state_version".to_string()], &borg_config::Toml::Int(1));
         for pi in 1..pos.len() {
             pair := pos[pi].bytes();
-            let Some(eq) = pair.find(b"=") else {
+            Some(eq) := pair.find(b"=") else {
                 println(f"borg extensions config: expected key=value, got `{pos[pi]}`");
                 return 2;
             };
             k := pair[0..eq].trim().to_text_lossy();
             v := pair[eq + 1..].trim().to_text_lossy();
             if v.len() == 0 {
-                doc = borg_config::toml_remove(&doc, &string["extensions".to_string(), id.bytes().text(), "config".to_string(), k]);
+                doc = borg_config::toml_remove(&doc, &[]string["extensions".to_string(), id.bytes().to_text_lossy(), "config".to_string(), k]);
             } else {
-                doc = borg_config::toml_set(&doc, &string["extensions".to_string(), id.bytes().text(), "config".to_string(), k], &borg_config::Toml::Str(v));
+                doc = borg_config::toml_set(&doc, &[]string["extensions".to_string(), id.bytes().to_text_lossy(), "config".to_string(), k], &borg_config::Toml::Str(v));
             }
         }
         match borg_config::save_config(&spath, &doc) {
-            e: borg_types::BorgError => { println(f"borg extensions config: {e.show()}"); return 1; },
+            Err(e) => { println(f"borg extensions config: {e.show()}"); return 1; },
             _ => {}
         }
         cli_try_reload_borgd(&cwd);
@@ -3828,19 +3829,19 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
             println("Usage: borg extensions new <id> [--runtime python|shell|typescript] [--version X.Y.Z] [--project]");
             return 2;
         }
-        id := pos[0].bytes().text();
+        id := pos[0].bytes().to_text_lossy();
         dest := fs::join(cli_ext_dir(&cwd, project).bytes(), id.bytes()).show();
         if fs::exists(dest.bytes()) && !force {
             println(f"borg extensions new: {dest} already exists (pass --force to overwrite)");
             return 1;
         }
         match tool_extensions::scaffold_package(dest.bytes(), id.bytes(), version.bytes(), runtime.bytes()) {
-            mpath: string => {
+            Ok(mpath) => {
                 cli_try_reload_borgd(&cwd);
                 println(f"Scaffolded extension `{id}` at {mpath}");
                 return 0;
             },
-            e: tool_extensions::ManifestError => {
+            Err(e) => {
                 println(f"borg extensions new: {e.message}");
                 return 1;
             }
@@ -3851,28 +3852,28 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
             println("Usage: borg extensions install <local-path> [--project] [--force]");
             return 2;
         }
-        src_dir := pos[0].bytes().text();
-        mut raw_opt: u8[]? = None;
+        src_dir := pos[0].bytes().to_text_lossy();
+        mut raw_opt: ([]u8)? = None;
         for mn in tool_extensions::manifest_file_names() {
             mp := fs::join(src_dir.bytes(), mn.bytes());
-            if let Some(b) = (match fs::read(mp.bytes()) { x: u8[] => Some(x), _: fs::Error => None }) {
+            if Some(b) := (match fs::read(mp.bytes()) { Ok(x) => Some(x), Err(_) => None }) {
                 raw_opt = Some(b);
                 break;
             }
         }
-        let Some(raw) = raw_opt else {
+        Some(raw) := raw_opt else {
             println(f"borg extensions install: no blu.toml or extension.toml found in {src_dir}");
             return 1;
         };
         m := match tool_extensions::parse_manifest(&raw) {
-            ok: tool_extensions::Manifest => ok,
-            e: tool_extensions::ManifestError => {
+            Ok(ok) => ok,
+            Err(e) => {
                 println(f"borg extensions install: invalid manifest: {e.message}");
                 return 1;
             }
         };
         match tool_extensions::check_package_files(&m, src_dir.bytes()) {
-            e: tool_extensions::ManifestError => {
+            Err(e) => {
                 println(f"borg extensions install: {e.message}");
                 return 1;
             },
@@ -3899,14 +3900,14 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
             println("Usage: borg extensions remove <id> [--project]");
             return 2;
         }
-        id := pos[0].bytes().text();
+        id := pos[0].bytes().to_text_lossy();
         dest := fs::join(cli_ext_dir(&cwd, project).bytes(), id.bytes()).show();
         if !fs::exists(dest.bytes()) {
             println(f"borg extensions remove: `{id}` not found at {dest}");
             return 1;
         }
         match fs::remove_dir_all(dest.bytes()) {
-            e: fs::Error => { _ := e; println(f"borg extensions remove: failed to remove {dest}"); return 1; },
+            Err(e) => { _ := e; println(f"borg extensions remove: failed to remove {dest}"); return 1; },
             _ => {}
         }
         cli_try_reload_borgd(&cwd);
@@ -3914,12 +3915,12 @@ fn extensions_cmd(rest: &[u8[]]) -> u64 {
         return 0;
     }
     if sub == "reload" {
-        let Some(v) = call_borgd("borg extensions reload", b"extensions.reload", json::Value::Object(json::Member[jm("cwd", json::Value::Str(cwd.bytes().text()))])) else {
+        Some(v) := call_borgd("borg extensions reload", b"extensions.reload", json::Value::Object([]json::Member[jm("cwd", json::Value::Str(cwd.bytes().to_text_lossy()))])) else {
             return 1;
         };
-        if let Some(r) = v.get("result") {
+        if Some(r) := v.get("result") {
             if json_out {
-                println(json::to_text(r));
+                println(f"{json::to_text(r)}");
             } else {
                 println("Reloaded config, extensions, hooks, commands, MCP servers, and skills.");
             }
@@ -3942,9 +3943,9 @@ Commands:
   edit                     open user agent.toml in $VISUAL / $EDITOR");
 }
 
-fn config_cmd(rest: &[u8[]]) -> u64 {
+fn config_cmd(rest: &[[]u8]) -> u64 {
     mut sub := "show".to_string();
-    mut pos := string[];
+    mut pos := []string();
     mut json_out := false;
     mut project := false;
     mut force := false;
@@ -3966,7 +3967,7 @@ fn config_cmd(rest: &[u8[]]) -> u64 {
     upath := cli_user_config_path();
     ppath := cli_project_config_path(&cwd);
     if sub == "path" {
-        println(upath);
+        println(f"{upath}");
         return 0;
     }
     if sub == "init" {
@@ -3978,27 +3979,28 @@ fn config_cmd(rest: &[u8[]]) -> u64 {
         starter := "# Borg Agent configuration\n\n[prompt]\n# append = \"\"\n# append_file = \"~/.borg/personal.md\"\n# instructions_files = []\n\n[extensions]\nallow_project_mcp = false\ndefault_access = \"trusted\"\nproject_access = \"trusted\"\nnative_access = \"deny\"\n\n[commands.aliases]\nquick = \"/fast on\"\nnormal = \"/fast off\"\ndeep = \"/effort xhigh\"\n\n# [hooks.example]\n# event = \"tool_execute_before\"\n# matcher = \"exec|edit_file\"\n# command = \"echo '{}'\"\n# timeout_ms = 5000\n";
         doc := borg_config::parse_toml(starter).expect("starter parses");
         match borg_config::save_config(&target, &doc) {
-            e: borg_types::BorgError => { println(f"borg config init: {e.show()}"); return 1; },
+            Err(e) => { println(f"borg config init: {e.show()}"); return 1; },
             _ => {}
         }
         println(f"Initialized {target}");
         return 0;
     }
     if sub == "validate" {
-        targets := if pos.len() > 0 { string[pos[0].bytes().text()] } else { string[upath, ppath] };
+        targets := if pos.len() > 0 { []string[pos[0].bytes().to_text_lossy()] } else { []string[upath, ppath] };
         mut checked: u64 = 0;
         for t in &targets {
-            let Some(raw) = cli_read_text(t) else {
+            Some(raw) := cli_read_text(t) else {
                 continue;
             };
             checked += 1;
-            match borg_config::BorgConfig::parse(&raw) {
-                _: borg_config::BorgConfig => { println(f"ok: {t}"); },
-                e: borg_types::BorgError => {
-                    println(f"invalid: {t}: {e.show()}");
-                    return 1;
-                }
-            }
+            r := borg_config::BorgConfig::parse(&raw);
+            mut emsg := "".to_string();
+            if Err(e) := &r { emsg = e.show(); }
+            Ok(_) := r else {
+                println(f"invalid: {t}: {emsg}");
+                return 1;
+            };
+            println(f"ok: {t}");
         }
         if checked == 0 {
             println("ok: using defaults (no agent.toml found)");
@@ -4011,12 +4013,12 @@ fn config_cmd(rest: &[u8[]]) -> u64 {
             return 2;
         }
         match borg_config::set_config_key(&upath, &pos[0], &pos[1]) {
-            _: borg_config::Toml => {
+            Ok(_) => {
                 cli_try_reload_borgd(&cwd);
                 println(f"Set `{pos[0]}` in {upath}");
                 return 0;
             },
-            e: borg_types::BorgError => {
+            Err(e) => {
                 println(f"borg config set: {e.show()}");
                 return 1;
             }
@@ -4030,7 +4032,7 @@ fn config_cmd(rest: &[u8[]]) -> u64 {
                 None => "vi".to_string()
             }
         };
-        argv := u8[][editor.bytes().copy(), upath.bytes().copy()];
+        argv := [][]u8[editor.bytes().to_vec(), upath.bytes().to_vec()];
         mut env := process::environment();
         env_all := env.all();
         match ffi_sys::run_capture(&argv, Some(&env_all), 4096, 4096) {
@@ -4039,23 +4041,23 @@ fn config_cmd(rest: &[u8[]]) -> u64 {
         }
     }
     if sub == "show" {
-        cfg := match cli_load_merged_config(&cwd) {
-            c: borg_config::BorgConfig => c,
-            e: string => { println(f"borg config show: {e}"); return 1; }
-        };
+        cfg_r := cli_load_merged_config(&cwd);
+        mut cfg_err := "".to_string();
+        if Err(e) := &cfg_r { cfg_err = e.clone(); }
+        Ok(cfg) := cfg_r else { println(f"borg config show: {cfg_err}"); return 1; };
         if json_out {
-            mut alias_ms := json::Member[];
-            for a in &cfg.aliases { alias_ms.push(jm(&a.key, json::Value::Str(a.value.bytes().text()))); }
-            mut hook_arr := json::Value[];
+            mut alias_ms := []json::Member();
+            for a in &cfg.aliases { alias_ms.push(jm(&a.key, json::Value::Str(a.value.bytes().to_text_lossy()))); }
+            mut hook_arr := []json::Value();
             for h in &cfg.hooks {
-                hook_arr.push(json::Value::Object(json::Member[
-                    jm("name", json::Value::Str(h.name.bytes().text())),
-                    jm("event", json::Value::Str(h.event.bytes().text())),
-                    jm("matcher", json::Value::Str(h.matcher.bytes().text())),
+                hook_arr.push(json::Value::Object([]json::Member[
+                    jm("name", json::Value::Str(h.name.bytes().to_text_lossy())),
+                    jm("event", json::Value::Str(h.event.bytes().to_text_lossy())),
+                    jm("matcher", json::Value::Str(h.matcher.bytes().to_text_lossy())),
                     jm("enabled", json::Value::Bool(h.enabled))
                 ]));
             }
-            out := json::Value::Object(json::Member[
+            out := json::Value::Object([]json::Member[
                 jm("user_config", json::Value::Str(upath)),
                 jm("project_config", json::Value::Str(ppath)),
                 jm("shell", json::Value::Str(cfg.shell.command)),
@@ -4066,7 +4068,7 @@ fn config_cmd(rest: &[u8[]]) -> u64 {
                 jm("aliases", json::Value::Object(alias_ms)),
                 jm("hooks", json::Value::Array(hook_arr))
             ]);
-            println(json::to_text(&out));
+            println(f"{json::to_text(&out)}");
         } else {
             println(f"User config:    {upath}");
             println(f"Project config: {ppath}");
@@ -4092,9 +4094,9 @@ Commands:
   import <input.json> [--force]    validate and import a customization profile");
 }
 
-fn customize_cmd(rest: &[u8[]]) -> u64 {
+fn customize_cmd(rest: &[[]u8]) -> u64 {
     mut sub := "inspect".to_string();
-    mut pos := string[];
+    mut pos := []string();
     mut json_out := false;
     mut force := false;
     mut i: u64 = 0;
@@ -4115,41 +4117,41 @@ fn customize_cmd(rest: &[u8[]]) -> u64 {
     ublu := cli_blu_path(&cwd, false);
     pblu := cli_blu_path(&cwd, true);
     if sub == "inspect" {
-        if let Some(live) = local_rpc(b"customize.inspect", json::Value::Object(json::Member[jm("cwd", json::Value::Str(cwd.bytes().text()))])) {
-            if let Some(r) = live.get("result") {
+        if Some(live) := local_rpc(b"customize.inspect", json::Value::Object([]json::Member[jm("cwd", json::Value::Str(cwd.bytes().to_text_lossy()))])) {
+            if Some(r) := live.get("result") {
                 if json_out {
-                    println(json::to_text(r));
+                    println(f"{json::to_text(r)}");
                     return 0;
                 }
                 println("Customization (live borgd):");
-                println(json::to_text(r));
+                println(f"{json::to_text(r)}");
                 return 0;
             }
         }
-        cfg := match cli_load_merged_config(&cwd) {
-            c: borg_config::BorgConfig => c,
-            e: string => { println(f"borg customize inspect: {e}"); return 1; }
-        };
+        cfg_r := cli_load_merged_config(&cwd);
+        mut cfg_err := "".to_string();
+        if Err(e) := &cfg_r { cfg_err = e.clone(); }
+        Ok(cfg) := cfg_r else { println(f"borg customize inspect: {cfg_err}"); return 1; };
         exts := cli_local_scan_extensions(&cwd);
-        mut alias_ms := json::Member[];
-        for a in &cfg.aliases { alias_ms.push(jm(&a.key, json::Value::Str(a.value.bytes().text()))); }
-        mut kb_ms := json::Member[];
+        mut alias_ms := []json::Member();
+        for a in &cfg.aliases { alias_ms.push(jm(&a.key, json::Value::Str(a.value.bytes().to_text_lossy()))); }
+        mut kb_ms := []json::Member();
         for kb in &borg_config::merged_keybindings(&cfg.keybindings) {
-            mut ch := json::Value[];
-            for x in &kb.chords { ch.push(json::Value::Str(x.bytes().text())); }
+            mut ch := []json::Value();
+            for x in &kb.chords { ch.push(json::Value::Str(x.bytes().to_text_lossy())); }
             kb_ms.push(jm(&kb.action, json::Value::Array(ch)));
         }
-        out := json::Value::Object(json::Member[
-            jm("user_config", json::Value::Str(upath.bytes().text())),
+        out := json::Value::Object([]json::Member[
+            jm("user_config", json::Value::Str(upath.bytes().to_text_lossy())),
             jm("project_config", json::Value::Str(cli_project_config_path(&cwd))),
-            jm("user_blu_state", json::Value::Str(ublu.bytes().text())),
-            jm("project_blu_state", json::Value::Str(pblu.bytes().text())),
+            jm("user_blu_state", json::Value::Str(ublu.bytes().to_text_lossy())),
+            jm("project_blu_state", json::Value::Str(pblu.bytes().to_text_lossy())),
             jm("aliases", json::Value::Object(alias_ms)),
             jm("keybindings", json::Value::Object(kb_ms)),
             jm("catalog", exts)
         ]);
         if json_out {
-            println(json::to_text(&out));
+            println(f"{json::to_text(&out)}");
         } else {
             println("Customization:");
             println(f"  user config:    {upath}");
@@ -4165,18 +4167,18 @@ fn customize_cmd(rest: &[u8[]]) -> u64 {
             println("Usage: borg customize export <output.json> [--force]");
             return 2;
         }
-        out_path := pos[0].bytes().text();
+        out_path := pos[0].bytes().to_text_lossy();
         if fs::exists(out_path.bytes()) && !force {
             println(f"borg customize export: {out_path} already exists (pass --force to replace)");
             return 1;
         }
-        mut ms := json::Member[jm("profile_version", json::Value::Int(1))];
-        if let Some(t) = cli_read_text(&upath) { ms.push(jm("agent_toml", json::Value::Str(t))); }
-        if let Some(t) = cli_read_text(&ublu) { ms.push(jm("user_blu_toml", json::Value::Str(t))); }
-        if let Some(t) = cli_read_text(&pblu) { ms.push(jm("project_blu_toml", json::Value::Str(t))); }
+        mut ms := []json::Member[jm("profile_version", json::Value::Int(1))];
+        if Some(t) := cli_read_text(&upath) { ms.push(jm("agent_toml", json::Value::Str(t))); }
+        if Some(t) := cli_read_text(&ublu) { ms.push(jm("user_blu_toml", json::Value::Str(t))); }
+        if Some(t) := cli_read_text(&pblu) { ms.push(jm("project_blu_toml", json::Value::Str(t))); }
         payload := json::to_text(&json::Value::Object(ms));
         match fs::write(out_path.bytes(), payload.bytes()) {
-            e: fs::Error => { _ := e; println(f"borg customize export: failed to write {out_path}"); return 1; },
+            Err(e) => { _ := e; println(f"borg customize export: failed to write {out_path}"); return 1; },
             _ => {}
         }
         println(f"Exported customization profile to {out_path}");
@@ -4187,12 +4189,12 @@ fn customize_cmd(rest: &[u8[]]) -> u64 {
             println("Usage: borg customize import <input.json> [--force]");
             return 2;
         }
-        in_path := pos[0].bytes().text();
-        let Some(raw) = cli_read_text(&in_path) else {
+        in_path := pos[0].bytes().to_text_lossy();
+        Some(raw) := cli_read_text(&in_path) else {
             println(f"borg customize import: failed to read {in_path}");
             return 1;
         };
-        let Some(prof) = prov_types::parse_json(raw.bytes()) else {
+        Some(prof) := prov_types::parse_json(raw.bytes()) else {
             println(f"borg customize import: invalid JSON in {in_path}");
             return 1;
         };
@@ -4203,30 +4205,30 @@ fn customize_cmd(rest: &[u8[]]) -> u64 {
         }
         // Validate all TOML blobs BEFORE writing anything.
         mut agent_doc: borg_config::Toml? = None;
-        if let Some(v) = prof.get("agent_toml") {
-            if let Some(s) = v.as_str() {
-                match borg_config::BorgConfig::parse(s) {
-                    _: borg_config::BorgConfig => {},
-                    e: borg_types::BorgError => { println(f"borg customize import: invalid agent_toml: {e.show()}"); return 1; }
-                }
-                agent_doc = match borg_config::parse_toml(s) { d: borg_config::Toml => Some(d), _: borg_config::TomlError => None };
+        if Some(v) := prof.get("agent_toml") {
+            if Some(s) := v.as_str() {
+                pr := borg_config::BorgConfig::parse(s);
+                mut perr := "".to_string();
+                if Err(e) := &pr { perr = e.show(); }
+                Ok(_) := pr else { println(f"borg customize import: invalid agent_toml: {perr}"); return 1; };
+                agent_doc = match borg_config::parse_toml(s) { Ok(d) => Some(d), Err(_) => None };
             }
         }
         mut ublu_doc: borg_config::Toml? = None;
-        if let Some(v) = prof.get("user_blu_toml") {
-            if let Some(s) = v.as_str() {
+        if Some(v) := prof.get("user_blu_toml") {
+            if Some(s) := v.as_str() {
                 match borg_config::parse_toml(s) {
-                    d: borg_config::Toml => { ublu_doc = Some(d); },
-                    e: borg_config::TomlError => { println(f"borg customize import: invalid user_blu_toml (err {e.fault.u8()})"); return 1; }
+                    Ok(d) => { ublu_doc = Some(d); },
+                    Err(e) => { println(f"borg customize import: invalid user_blu_toml (err {e.fault.u8()})"); return 1; }
                 }
             }
         }
         mut pblu_doc: borg_config::Toml? = None;
-        if let Some(v) = prof.get("project_blu_toml") {
-            if let Some(s) = v.as_str() {
+        if Some(v) := prof.get("project_blu_toml") {
+            if Some(s) := v.as_str() {
                 match borg_config::parse_toml(s) {
-                    d: borg_config::Toml => { pblu_doc = Some(d); },
-                    e: borg_config::TomlError => { println(f"borg customize import: invalid project_blu_toml (err {e.fault.u8()})"); return 1; }
+                    Ok(d) => { pblu_doc = Some(d); },
+                    Err(e) => { println(f"borg customize import: invalid project_blu_toml (err {e.fault.u8()})"); return 1; }
                 }
             }
         }
@@ -4235,21 +4237,21 @@ fn customize_cmd(rest: &[u8[]]) -> u64 {
             if (ublu_doc != None) && fs::exists(ublu.bytes()) { println(f"{ublu} already exists; pass --force"); return 1; }
             if (pblu_doc != None) && fs::exists(pblu.bytes()) { println(f"{pblu} already exists; pass --force"); return 1; }
         }
-        if let Some(d) = agent_doc {
+        if Some(d) := agent_doc {
             match borg_config::save_config(&upath, &d) {
-                e: borg_types::BorgError => { println(f"borg customize import: {e.show()}"); return 1; },
+                Err(e) => { println(f"borg customize import: {e.show()}"); return 1; },
                 _ => {}
             }
         }
-        if let Some(d) = ublu_doc {
+        if Some(d) := ublu_doc {
             match borg_config::save_config(&ublu, &d) {
-                e: borg_types::BorgError => { println(f"borg customize import: {e.show()}"); return 1; },
+                Err(e) => { println(f"borg customize import: {e.show()}"); return 1; },
                 _ => {}
             }
         }
-        if let Some(d) = pblu_doc {
+        if Some(d) := pblu_doc {
             match borg_config::save_config(&pblu, &d) {
-                e: borg_types::BorgError => { println(f"borg customize import: {e.show()}"); return 1; },
+                Err(e) => { println(f"borg customize import: {e.show()}"); return 1; },
                 _ => {}
             }
         }
@@ -4263,10 +4265,10 @@ fn customize_cmd(rest: &[u8[]]) -> u64 {
 
 fn main() -> u64 {
     all := env::args();
-    mut args := u8[][];
+    mut args := [][]u8();
     for i, a in &all {
         if i != 0 {
-            args.push(a.bytes().copy());
+            args.push(a.bytes().to_vec());
         }
     }
     if (args.len() > 0) && (args[0] == "__agent-mcp") {
@@ -4282,37 +4284,37 @@ fn main() -> u64 {
         return run_sibling("borg-ui", args[1..]);
     }
     if (args.len() > 0) && (args[0] == "accounts") {
-        mut arest := u8[][];
+        mut arest := [][]u8();
         for i in 1..args.len() {
-            arest.push(args[i].copy());
+            arest.push(args[i].clone());
         }
         return accounts_cmd(&arest);
     }
     if (args.len() > 0) && (args[0] == "dictation") {
-        mut drest := u8[][];
+        mut drest := [][]u8();
         for i in 1..args.len() {
-            drest.push(args[i].copy());
+            drest.push(args[i].clone());
         }
         return dictation_cmd(&drest);
     }
     if (args.len() > 0) && ((args[0] == "extensions") || (args[0] == "ext")) {
-        mut erest := u8[][];
+        mut erest := [][]u8();
         for i in 1..args.len() {
-            erest.push(args[i].copy());
+            erest.push(args[i].clone());
         }
         return extensions_cmd(&erest);
     }
     if (args.len() > 0) && (args[0] == "config") {
-        mut crest := u8[][];
+        mut crest := [][]u8();
         for i in 1..args.len() {
-            crest.push(args[i].copy());
+            crest.push(args[i].clone());
         }
         return config_cmd(&crest);
     }
     if (args.len() > 0) && (args[0] == "customize") {
-        mut krest := u8[][];
+        mut krest := [][]u8();
         for i in 1..args.len() {
-            krest.push(args[i].copy());
+            krest.push(args[i].clone());
         }
         return customize_cmd(&krest);
     }

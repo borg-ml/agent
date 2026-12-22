@@ -20,7 +20,7 @@ fn check(t: &mut Tally, ok: bool, what: &str) {
         t.pass += 1;
     } else {
         t.fail += 1;
-        println("FAIL {}", what);
+        println(f"FAIL {what}");
     }
 }
 
@@ -39,7 +39,7 @@ fn nibble(c: u8) -> u64 {
     (c - 'a').u64() + 10
 }
 
-fn fixture(name: &str) -> u8[] {
+fn fixture(name: &str) -> []u8 {
     fs::read(f"tests/fixtures/search/{name}".bytes()).expect("read succeeds")
 }
 
@@ -56,7 +56,7 @@ fn confirm_tests(t: &mut Tally) {
         tool_registry::ct_eq32(&hash, &want_hash),
         "action hash matches native borg_cua_action_hash"
     );
-    mut secret := u8[];
+    mut secret := []u8();
     for i in 32 {
         secret.push(i.u8());
     }
@@ -70,7 +70,7 @@ fn confirm_tests(t: &mut Tally) {
     );
 
     match tool_registry::ConfirmationVerifier::new(b"too-short") {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             check(t, e.show().contains("16 bytes"), "short secret rejected");
         },
         _ => {
@@ -78,7 +78,7 @@ fn confirm_tests(t: &mut Tally) {
         }
     }
     match tool_registry::action_hash(b"", b"call-9", b"click", canon.bytes()) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             check(t, true, "empty session rejected");
         },
         _ => {
@@ -91,7 +91,7 @@ fn confirm_tests(t: &mut Tally) {
     mut bad_mac := mac;
     bad_mac[31] = bad_mac[31] ^ 1u8;
     match tool_registry::verify_human_approval(&mut v, &hash, &bad_mac, nonce, 1000, 60000) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             check(t, e.show() == "confirmation does not match this action", "wrong MAC rejected");
         },
         _ => {
@@ -99,11 +99,11 @@ fn confirm_tests(t: &mut Tally) {
         }
     }
     // A MAC from another secret is a forgery.
-    mut other_secret := secret.copy();
+    mut other_secret := secret.clone();
     other_secret[0] = 255u8;
     forged := tool_registry::hmac_sha256(&other_secret, &hash);
     match tool_registry::verify_human_approval(&mut v, &hash, &forged, nonce, 1000, 60000) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             check(t, true, "foreign-secret MAC rejected");
         },
         _ => {
@@ -111,7 +111,7 @@ fn confirm_tests(t: &mut Tally) {
         }
     }
     match tool_registry::verify_human_approval(&mut v, &hash, &mac, nonce, 1000, 120001) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             check(t, true, "TTL above 120 s rejected");
         },
         _ => {
@@ -122,17 +122,17 @@ fn confirm_tests(t: &mut Tally) {
     // Mint, then consume for the exact action.
     tok := tool_registry::verify_human_approval(&mut v, &hash, &mac, nonce, 1000, 60000).expect("verify_human_approval succeeds");
     match tool_registry::consume_confirmation(tok, &hash, 2000) {
-        n: [16]u8 => {
+        Ok(n) => {
             check(t, n[0] == 9u8, "token consumed for its action");
         },
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             _ := e;
             check(t, false, "token consumed for its action");
         }
     }
     // The same approval cannot mint a second token.
     match tool_registry::verify_human_approval(&mut v, &hash, &mac, nonce, 1000, 60000) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             check(t, e.show() == "confirmation already used", "approval replay rejected");
         },
         _ => {
@@ -151,7 +151,7 @@ fn confirm_tests(t: &mut Tally) {
         60000
     ).expect("verify_human_approval succeeds");
     match tool_registry::consume_confirmation(other_tok, &hash, 2000) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             check(
                 t,
                 e.show() == "confirmation is bound to a different action",
@@ -174,7 +174,7 @@ fn confirm_tests(t: &mut Tally) {
         5000
     ).expect("verify_human_approval succeeds");
     match tool_registry::consume_confirmation(late_tok, &late, 6000) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             check(t, e.show() == "confirmation expired", "expired token rejected");
         },
         _ => {
@@ -326,7 +326,7 @@ fn call(tool: &str, effect: tool_registry::ToolEffectClass, path: &str) -> tool_
     tool_registry::ToolCall {
         tool: tool.to_string(),
         effect,
-        paths: string[path.to_string()],
+        paths: []string[path.to_string()],
         consequential: false,
     }
 }
@@ -423,7 +423,7 @@ fn def(name: &str, source: tool_registry::ToolSource) -> tool_registry::ToolDef 
 
 fn registers(r: &mut tool_registry::ToolRegistry, d: tool_registry::ToolDef) -> bool {
     match r.register(d) {
-        e: tool_registry::RegistryError => {
+        Err(e) => {
             return false;
         },
         _ => {
@@ -476,7 +476,7 @@ fn registry_tests(t: &mut Tally) {
 // ---------- web search ----------
 
 fn search_req(max: u64) -> tool_search::SearchRequest {
-    tool_search::new_request(b"  borg agent ", max, string[], string[]).expect("new_request succeeds")
+    tool_search::new_request(b"  borg agent ", max, []string(), []string()).expect("new_request succeeds")
 }
 
 fn mock_creds() -> tool_search::Credentials {
@@ -510,7 +510,7 @@ fn check_fixture(
     snippets: bool
 ) {
     match parsed(backend, name, 5, &tool_search::Credentials::none()) {
-        r: tool_search::SearchResponse => {
+        Ok(r) => {
             mut ok := (r.results.len() == count) && (r.backend == backend.name()) && (
                 r.query == "borg agent"
             );
@@ -535,9 +535,9 @@ fn check_fixture(
             }
             check(t, ok, name);
         },
-        e: tool_search::SearchError => {
+        Err(e) => {
             check(t, false, name);
-            println("  {}", e.message);
+            println(f"  {e.message}");
         }
     }
 }
@@ -556,7 +556,7 @@ fn opt_starts(o: &(string?), prefix: &[u8]) -> bool {
 fn body_of(r: &tool_search::HttpRequest) -> string {
     match &r.body {
         Some(b) => {
-            return b.text();
+            return b.to_text_lossy();
         },
         None => {
             return "".to_string();
@@ -631,10 +631,10 @@ fn request_tests(t: &mut Tally) {
 
 fn is_retryable(r: tool_search::SearchError!tool_search::SearchResponse) -> bool {
     match r {
-        e: tool_search::SearchError => {
+        Err(e) => {
             return e.retryable;
         },
-        ok: tool_search::SearchResponse => {
+        Ok(ok) => {
             _ := ok;
             return false;
         }
@@ -660,7 +660,7 @@ fn response_tests(t: &mut Tally) {
 
     // Ten DuckDuckGo results, capped at max_results, with uddg targets decoded.
     match parsed(.DuckDuckGo, "duckduckgo.html", 20, &tool_search::Credentials::none()) {
-        r: tool_search::SearchResponse => {
+        Ok(r) => {
             mut ok := r.results.len() == 10;
             for i, item in &r.results {
                 n := i + 1;
@@ -671,16 +671,16 @@ fn response_tests(t: &mut Tally) {
             }
             check(t, ok, "duckduckgo.html");
         },
-        e: tool_search::SearchError => {
+        Err(e) => {
             check(t, false, "duckduckgo.html");
-            println("  {}", e.message);
+            println(f"  {e.message}");
         }
     }
     match parsed(.DuckDuckGo, "duckduckgo.html", 4, &tool_search::Credentials::none()) {
-        r: tool_search::SearchResponse => {
+        Ok(r) => {
             check(t, r.results.len() == 4, "max_results caps results");
         },
-        e: tool_search::SearchError => {
+        Err(e) => {
             _ := e;
             check(t, false, "max_results caps results");
         }
@@ -692,7 +692,7 @@ fn response_tests(t: &mut Tally) {
     mut one_key := tool_search::Credentials::none();
     one_key.set(.Brave, b"k");
     match parsed(.ExaMcp, "exa_mcp_rate_limited.sse", 5, &one_key) {
-        e: tool_search::SearchError => {
+        Err(e) => {
             check(
                 t,
                 e.retryable
@@ -901,7 +901,7 @@ fn chain_tests(t: &mut Tally) {
         }
     }
     match tool_search::SearchChain::plan(.Only(.Brave), &none) {
-        e: tool_search::SearchError => {
+        Err(e) => {
             check(
                 t,
                 e.message.contains("BRAVE_SEARCH_API_KEY"),
@@ -914,13 +914,13 @@ fn chain_tests(t: &mut Tally) {
     }
 
     // Federated merge: dedup by canonical URL, failures become warnings.
-    mut outcomes: (tool_search::SearchError!tool_search::SearchResponse)[] = [];
+    mut outcomes: [](tool_search::SearchError!tool_search::SearchResponse) = [];
     outcomes.push(parsed(.Exa, "exa.json", 5, &creds));
     outcomes.push(parsed(.Firecrawl, "firecrawl.json", 5, &creds));
     outcomes.push(tool_search::parse_response(.Brave, &search_req(5), &creds, 429, b""));
     outcomes.push(parsed(.Parallel, "parallel.json", 5, &creds));
     match tool_search::merge(&search_req(2), outcomes) {
-        m: tool_search::SearchResponse => {
+        Ok(m) => {
             check(
                 t,
                 (m.backend == "federated") && (m.results.len() == 2) && (m.backends.len() == 3),
@@ -934,14 +934,14 @@ fn chain_tests(t: &mut Tally) {
                 "merge failure warning"
             );
         },
-        e: tool_search::SearchError => {
+        Err(e) => {
             check(t, false, "merge");
         }
     }
-    mut all_failed: (tool_search::SearchError!tool_search::SearchResponse)[] = [];
+    mut all_failed: [](tool_search::SearchError!tool_search::SearchResponse) = [];
     all_failed.push(tool_search::parse_response(.Exa, &search_req(5), &creds, 500, b""));
     match tool_search::merge(&search_req(5), all_failed) {
-        e: tool_search::SearchError => {
+        Err(e) => {
             check(
                 t,
                 e.message.starts_with("all configured web-search backends failed"),
@@ -971,8 +971,8 @@ fn chain_tests(t: &mut Tally) {
     filtered := tool_search::new_request(
         b"q",
         5,
-        string["*.example.com/path".to_string()],
-        string[]
+        []string["*.example.com/path".to_string()],
+        []string()
     ).expect("new_request succeeds");
     check(
         t,
@@ -980,7 +980,7 @@ fn chain_tests(t: &mut Tally) {
             && !tool_search::domain_allowed(b"https://badexample.com/", &filtered),
         "include filter by host suffix"
     );
-    excluded := tool_search::new_request(b"q", 5, string[], string["example.com".to_string()]).expect("new_request succeeds");
+    excluded := tool_search::new_request(b"q", 5, []string(), []string["example.com".to_string()]).expect("new_request succeeds");
     check(
         t,
         !tool_search::domain_allowed(b"https://example.com/", &excluded)
@@ -988,16 +988,16 @@ fn chain_tests(t: &mut Tally) {
         "exclude filter and unparsable URL"
     );
 
-    match tool_search::new_request(b"   ", 5, string[], string[]) {
-        e: tool_search::SearchError => {
+    match tool_search::new_request(b"   ", 5, []string(), []string()) {
+        Err(e) => {
             check(t, true, "empty query rejected");
         },
         _ => {
             check(t, false, "empty query rejected");
         }
     }
-    match tool_search::new_request(b"q", 21, string[], string[]) {
-        e: tool_search::SearchError => {
+    match tool_search::new_request(b"q", 21, []string(), []string()) {
+        Err(e) => {
             check(t, true, "max_results above 20 rejected");
         },
         _ => {
@@ -1005,7 +1005,7 @@ fn chain_tests(t: &mut Tally) {
         }
     }
     match tool_search::parse_choice(b" Keyless ") {
-        c: tool_search::Choice => {
+        Ok(c) => {
             match c {
                 .Only(b) => {
                     check(t, b == tool_search::Backend::ExaMcp, "keyless spelling");
@@ -1015,16 +1015,16 @@ fn chain_tests(t: &mut Tally) {
                 }
             }
         },
-        e: tool_search::SearchError => {
+        Err(e) => {
             _ := e;
             check(t, false, "keyless spelling");
         }
     }
-    mut long := u8[];
+    mut long := []u8();
     for i in 2001 {
         long.push('x');
     }
-    check(t, tool_search::truncate_snippet(&long) == f"{long[..2000].text()}…", "snippet cap");
+    check(t, tool_search::truncate_snippet(&long) == f"{long[..2000].to_text_lossy()}…", "snippet cap");
 }
 
 // ---------- extensions ----------
@@ -1035,10 +1035,10 @@ fn manifest_ok(text: &[u8]) -> tool_extensions::ManifestError!tool_extensions::M
 
 fn rejects(t: &mut Tally, text: &str, needle: &str, what: &str) {
     match tool_extensions::parse_manifest(text.bytes()) {
-        e: tool_extensions::ManifestError => {
+        Err(e) => {
             ok := e.message.contains(needle);
             if !ok {
-                println("  got: {}", e.message);
+                println(f"  got: {e.message}");
             }
             check(t, ok, what);
         },
@@ -1051,7 +1051,7 @@ fn rejects(t: &mut Tally, text: &str, needle: &str, what: &str) {
 fn host(version: &str) -> tool_extensions::HostPolicy {
     tool_extensions::HostPolicy {
         borg_version: version.to_string(),
-        capabilities: string["subagents".to_string()],
+        capabilities: []string["subagents".to_string()],
         project_access: .Sandboxed,
         default_access: .Trusted,
         allow_project_mcp: false,
@@ -1173,9 +1173,9 @@ fn manifest_tests(t: &mut Tally) {
         "surf-lab MCP server"
     );
     match tool_extensions::check_package_files(&surf, b".borg/extensions/surf-lab") {
-        e: tool_extensions::ManifestError => {
+        Err(e) => {
             check(t, false, "surf-lab package files");
-            println("  {}", e.message);
+            println(f"  {e.message}");
         },
         _ => {
             check(t, true, "surf-lab package files");
@@ -1332,7 +1332,7 @@ fn manifest_tests(t: &mut Tally) {
 fn toml_tests(t: &mut Tally) {
     text := "# comment\ntitle = \"caf\\u00e9\\tbar\" # trailing\nraw = 'C:\\path'\nn = 1_000\nh = 0xff\nf = -2.5e3\nmulti = \"\"\"\nline one\nline \\\n    two\"\"\"\nlist = [\n  1,\n  2, # two\n]\ninline = { a = 1, b.c = \"x\" }\n[\"quoted key\".sub]\nok = true\n";
     match tool_extensions::parse_toml(text.bytes()) {
-        doc: tool_extensions::TomlDoc => {
+        Ok(doc) => {
             mut ok := doc.entries.len() == 10;
             ok = ok && match doc.get("title").expect("get succeeds") { .Str(s) => s == "café\tbar", _ => false };
             ok = ok && match doc.get("raw").expect("get succeeds") { .Str(s) => s == "C:\\path", _ => false };
@@ -1348,12 +1348,12 @@ fn toml_tests(t: &mut Tally) {
             ok = ok && match doc.get("quoted key.sub.ok").expect("get succeeds") { .Bool(b) => b, _ => false };
             check(t, ok, "TOML values");
         },
-        e: tool_extensions::TomlError => {
+        Err(e) => {
             check(t, false, "TOML values");
-            println("  line {}: {}", e.line, e.message);
+            println(f"  line {e.line}: {e.message}");
         }
     }
-    bad := string[
+    bad := []string[
         "a = 1\na = 2\n".to_string(),
         "[t]\n[t]\n".to_string(),
         "a = 1\n[a]\n".to_string(),
@@ -1368,11 +1368,11 @@ fn toml_tests(t: &mut Tally) {
     mut rejected: u64 = 0;
     for b in &bad {
         match tool_extensions::parse_toml(b.bytes()) {
-            e: tool_extensions::TomlError => {
+            Err(e) => {
                 rejected += 1;
             },
             _ => {
-                println("  accepted: {}", b);
+                println(f"  accepted: {b}");
             }
         }
     }
@@ -1444,7 +1444,7 @@ fn skill_tests(t: &mut Tally) {
     roots := tool_extensions::skill_roots(
         b"/home/u",
         b"/opt/codex",
-        &string["/repo".to_string(), "/repo/sub".to_string()]
+        &[]string["/repo".to_string(), "/repo/sub".to_string()]
     );
     check(
         t,
@@ -1454,7 +1454,7 @@ fn skill_tests(t: &mut Tally) {
             && (roots[7] == "/repo/sub/.borg/skills"),
         "skill root precedence order"
     );
-    mut catalog := tool_extensions::Skill[];
+    mut catalog := []tool_extensions::Skill();
     tool_extensions::add_skill(
         &mut catalog,
         tool_extensions::parse_skill(b"---\nname: lint\ndescription: user\n---\n", b"lint", b"a").expect("parse_skill succeeds")
@@ -1473,7 +1473,7 @@ fn skill_tests(t: &mut Tally) {
         "later root overrides by name"
     );
     found := tool_extensions::discover_skills(
-        &string[".borg/extensions/surf-lab/skills".to_string()]
+        &[]string[".borg/extensions/surf-lab/skills".to_string()]
     );
     check(
         t,
@@ -1513,8 +1513,8 @@ fn extension_platform_tests(t: &mut Tally) {
     check(t, m.api.keybindings.len() == 1 && m.api.keybindings[0].action == "interrupt" && m.api.keybindings[0].chords.len() == 2, "ext2: api.keybindings parses");
     mut bad_hook_err := false;
     match manifest_ok("manifest_version = 1\nid = \"x\"\nversion = \"1.0.0\"\n[workflows.w]\nruntime = \"shell\"\nentrypoint = \"w.sh\"\n[api]\nversion = 1\n[api.hooks.h]\nevent = \"nope\"\nworkflow = \"w\"\n".bytes()) {
-        _: tool_extensions::Manifest => {},
-        _: tool_extensions::ManifestError => { bad_hook_err = true; }
+        Ok(_) => {},
+        Err(_) => { bad_hook_err = true; }
     }
     check(t, bad_hook_err, "ext2: unknown hook event rejected");
 
@@ -1534,17 +1534,17 @@ fn extension_platform_tests(t: &mut Tally) {
     // Missing required config fails cleanly.
     mut missing_failed := false;
     match tool_extensions::resolve_extension_config(&m, None) {
-        _: tool_extensions::ResolvedConfig => {},
-        _: tool_extensions::ManifestError => { missing_failed = true; }
+        Ok(_) => {},
+        Err(_) => { missing_failed = true; }
     }
     check(t, missing_failed, "ext2: missing required config rejected");
 
     // Dependency resolution: topological order + cycle detection.
-    mut nodes := tool_extensions::DepNode[
-        tool_extensions::DepNode { id: "app".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: tool_extensions::KeyValue[tool_extensions::KeyValue { key: "core".to_string(), value: "^1.0".to_string() }] },
-        tool_extensions::DepNode { id: "core".to_string(), version: "1.2.0".to_string(), active: true, reason: "".to_string(), dependencies: tool_extensions::KeyValue[] },
-        tool_extensions::DepNode { id: "cyc_a".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: tool_extensions::KeyValue[tool_extensions::KeyValue { key: "cyc_b".to_string(), value: "^1.0".to_string() }] },
-        tool_extensions::DepNode { id: "cyc_b".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: tool_extensions::KeyValue[tool_extensions::KeyValue { key: "cyc_a".to_string(), value: "^1.0".to_string() }] }
+    mut nodes := []tool_extensions::DepNode[
+        tool_extensions::DepNode { id: "app".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: []tool_extensions::KeyValue[tool_extensions::KeyValue { key: "core".to_string(), value: "^1.0".to_string() }] },
+        tool_extensions::DepNode { id: "core".to_string(), version: "1.2.0".to_string(), active: true, reason: "".to_string(), dependencies: []tool_extensions::KeyValue() },
+        tool_extensions::DepNode { id: "cyc_a".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: []tool_extensions::KeyValue[tool_extensions::KeyValue { key: "cyc_b".to_string(), value: "^1.0".to_string() }] },
+        tool_extensions::DepNode { id: "cyc_b".to_string(), version: "1.0.0".to_string(), active: true, reason: "".to_string(), dependencies: []tool_extensions::KeyValue[tool_extensions::KeyValue { key: "cyc_a".to_string(), value: "^1.0".to_string() }] }
     ];
     order := tool_extensions::resolve_dependencies(&mut nodes);
     check(t, (order.len() == 2) && (order[0] == "core") && (order[1] == "app"), "ext2: dependency-first topological order");
@@ -1573,7 +1573,7 @@ fn main() {
     skill_tests(&mut t);
     wire_tests(&mut t);
     extension_platform_tests(&mut t);
-    println("tools_foundations_test: {} passed, {} failed", t.pass, t.fail);
+    println(f"tools_foundations_test: {t.pass} passed, {t.fail} failed");
     if t.fail != 0 {
         process::exit(1);
     }

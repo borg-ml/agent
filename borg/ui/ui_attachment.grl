@@ -22,7 +22,7 @@ extern "C" lib "c" fn getuid() -> u32;
 extern "C" lib "c" as "open" fn open_fd(path: CStr, flags: i32) -> i32;
 extern "C" lib "c" as "read" fn read_fd(fd: i32, buf: &mut [u8]) -> i64;
 
-fn local(path: &[u8]) -> u8[] {
+fn local(path: &[u8]) -> []u8 {
     if !path.starts_with(b"/") || path.starts_with(b"//") || path.len() >= 4096 || !path.is_utf8() { return []; }
     for b in path { if b < 32 || b == 127 { return []; } }
     p := ffi_client::cstring(path);
@@ -44,7 +44,7 @@ fn local(path: &[u8]) -> u8[] {
         fd := open_fd(name.cstr(), 0x80800);
         if fd < 0 { return []; }
         defer ffi_sys::borg_fd_close(fd.i64());
-        mut bytes := u8[0; s.size];
+        mut bytes := []u8[0; s.size];
         if read_fd(fd, &mut bytes) != s.size.i64() { return []; }
         bytes
     }
@@ -54,21 +54,21 @@ fn local(path: &[u8]) -> u8[] {
 pub struct Upload {
     pub session: borg_types::Uuid,
     pub text: string,
-    transfer: u8[],
-    pub hash: u8[],
-    data: u8[],
+    transfer: []u8,
+    pub hash: []u8,
+    data: []u8,
     jpeg: bool,
     offset: u64 = 0,
     pub finishing: bool = false
 }
 
 pub fn begin(session: borg_types::Uuid, text: &str, img: &Image) -> Upload {
-    Upload { session, text: if text.bytes().trim().len() == 0 { "Attached image.".text() } else { text.text() },
-        transfer: net_tunnel::uuid_v7(), hash: img.bytes.sha256_digest(), data: img.bytes.copy(), jpeg: img.jpeg, .. }
+    Upload { session, text: if text.bytes().trim().len() == 0 { "Attached image.".to_string() } else { text.to_string() },
+        transfer: net_tunnel::uuid_v7(), hash: img.bytes.sha256_digest(), data: img.bytes.clone(), jpeg: img.jpeg, .. }
 }
 
 impl Upload {
-    pub fn encode(&mut self, cmd: &[u8], start: bool) -> borg_proto::Status!(u32, u8[]) {
+    pub fn encode(&mut self, cmd: &[u8], start: bool) -> borg_proto::Status!(u32, []u8) {
         mut b := borg_proto::Builder::new();
         mut kind := borg_proto::Kind::StartBlobUpload.u8();
         if start {
@@ -95,12 +95,12 @@ impl Upload {
             self.finishing = true;
         }
         b.finish(kind.u64())?;
-        (kind.u32(), b.bytes().copy())
+        (kind.u32(), b.bytes().to_vec())
     }
 }
 
 pub struct Image {
-    pub bytes: u8[] = [],
+    pub bytes: []u8 = [],
     pub width: u32 = 0,
     pub height: u32 = 0,
     pub jpeg: bool = false

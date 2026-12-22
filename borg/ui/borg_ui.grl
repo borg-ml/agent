@@ -90,13 +90,13 @@ fn truncate_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f6
 fn short_cwd(cwd: &str) -> string {
     home := host::env("HOME");
     if home.len() > 1 && cwd.bytes().len() >= home.len() && cwd.bytes()[0..home.len()] == home[..] {
-        if cwd.bytes().len() == home.len() { return "~".text(); }
+        if cwd.bytes().len() == home.len() { return "~".to_string(); }
         if cwd.bytes()[home.len()] == 47 {
             rest := cwd.bytes()[home.len()..].to_str() ?? "";
             return f"~{rest}";
         }
     }
-    cwd.text()
+    cwd.to_string()
 }
 
 fn demo_mode_override() -> ui_glass::Mode? {
@@ -113,7 +113,7 @@ fn demo_mode_override() -> ui_glass::Mode? {
 }
 
 fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64) -> ui_glass::Mode {
-    if let Some(m) = demo_mode_override() { return m; }
+    if Some(m) := demo_mode_override() { return m; }
     if consent_serial != 0 || app.first_approval(&app.active).is_some() { return .Approval; }
     if app.error.len() > 0 { return .Error; }
     if app.transcript.running_cell() != 0 { return .Tool; }
@@ -247,9 +247,9 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if actions { w.label(32, 39, 22, ">", ACCENT, 16.0, 600.0); }
         x: i64 = if actions { 54 } else { 32 };
         prompt := if actions { "Find an action or shortcut…" } else { "Find by title or directory…" };
-        if w.accessible { w.describe(.Editor, prompt, &display.text(), count == 0, 16, 10, width - 32, 46); }
+        if w.accessible { w.describe(.Editor, prompt, &display.to_text_lossy(), count == 0, 16, 10, width - 32, 46); }
         if display.len() == 0 { w.label(x, 39, width - x - 134, prompt, MUTED, 15.0, 400.0); }
-        else { w.label(x, 39, width - x - 134, &display.text(), TEXT, 15.0, 400.0); }
+        else { w.label(x, 39, width - x - 134, &display.to_text_lossy(), TEXT, 15.0, 400.0); }
         style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
         lines := w.layout(false, &display, style, 4096.0);
         field := (width - x - 134).max(1);
@@ -309,7 +309,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     }
 
     if search.open {
-        mut hk := string[]; mut hl := string[];
+        mut hk := []string(); mut hl := []string();
         hk.push("↑ ↓".to_string()); hl.push("Select".to_string());
         hk.push("Enter".to_string()); hl.push("Open".to_string());
         hk.push("Esc".to_string()); hl.push("Cancel".to_string());
@@ -317,7 +317,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     } else if app.error.len() > 0 {
         w.label(list_x + 18, height - 15, list_w - 36, &app.error, 0xff7b88, 12.5, 550.0);
     } else {
-        mut hk := string[]; mut hl := string[];
+        mut hk := []string(); mut hl := []string();
         hk.push("Ctrl+Shift+P".to_string()); hl.push("Actions".to_string());
         hk.push("↑ ↓".to_string()); hl.push("Select".to_string());
         hk.push("Enter".to_string()); hl.push("Open".to_string());
@@ -353,7 +353,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut opening := false;
     keys := ui_switch::bindings();
     mut search := ui_switch::new();
-    mut drafts := ui_composer::Composer[];
+    mut drafts := []ui_composer::Composer();
     mut draft: u64 = 0;
     mut editing := false;
     mut selecting := false;
@@ -381,9 +381,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if closing && delivered { return true; }
             closing = false;
         }
-        if let Some(path) = w.chosen() {
+        if Some(path) := w.chosen() {
             if path.len() == 0 {
-                app.error = "Could not open file picker. Drop a local PNG or JPEG instead.".text();
+                app.error = "Could not open file picker. Drop a local PNG or JPEG instead.".to_string();
                 app.dirty = true;
             } else if reading && !editing { drafts[draft].attach(app, &path); }
         }
@@ -569,7 +569,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             app.dirty = false;
         }
         ms := if batching { 0.i32() } else if reader.moving() || terminal.busy() { app.wait_ms().min(6) } else if mode_glow.active() { app.wait_ms().min(16) } else { app.wait_ms() };
-        let Some(event) = ui_window::wait(ms) else { burst = 0; continue; };
+        Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
             if app.pending {
@@ -669,7 +669,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             (terminal.visible || (reading && !search.open && !editing && !app.reviewing() &&
                 !app.pending && consent.serial == 0 && !drafts[draft].composing())) {
             if !terminal.toggle(w) {
-                app.error = "Set BORG_UI_TERMINAL=1 to enable a local shell; check PTY availability".text();
+                app.error = "Set BORG_UI_TERMINAL=1 to enable a local shell; check PTY availability".to_string();
             }
             reader.interrupt();
             reader.dragging = false;
@@ -730,7 +730,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.kind == 0x300 { search.key(e.code, app, w); }
             click := e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e);
             if click {
-                let Some(i) = ui_rows::hit(list, e.x.i64(), e.y.i64()) else { continue; };
+                Some(i) := ui_rows::hit(list, e.x.i64(), e.y.i64()) else { continue; };
                 search.cursor = i;
             }
             if !click && (e.kind != 0x300 || e.code != 40 || (e.y.to_bits() & 0xfc3) != 0) { continue; }
@@ -761,7 +761,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if reading {
                 if e.code == 65 && w.fresh_key(&e, 0) {
-                    if let Some(i) = app.first_approval(&app.active) {
+                    if Some(i) := app.first_approval(&app.active) {
                         if app.current(app.approvals[i].serial) {
                             reader.dragging = false;
                             consent = ui_review::approval(&app.approvals[i]);
@@ -988,7 +988,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             } else if ui_geometry::contains(new_button(w.width), e.x.i64(), e.y.i64()) {
                 if app.online && !app.creating { app.create(); app.dirty = true; }
-            } else if let Some(i) = ui_rows::hit(list, e.x.i64(), e.y.i64()) {
+            } else if Some(i) := ui_rows::hit(list, e.x.i64(), e.y.i64()) {
                 app.cursor = i;
                 app.dirty = true;
                 opening = app.online;
@@ -1015,12 +1015,12 @@ fn main() -> u64 {
         println(f"Usage: borg ui\nBrowse local sessions. Ctrl+Shift+P for actions, {ui_switch::hint(keys.find)} to find, Ctrl+N to create, Up/Down to select, Enter or click to resume, Esc to quit.");
         return if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { 0 } else { 2 };
     }
-    let Some(browser) = ui_sessions::Browser::open() else {
+    Some(browser) := ui_sessions::Browser::open() else {
         println("borg ui: cannot open the local client; run `borg doctor`");
         return 1;
     };
     mut app := browser;
-    let Some(window) = ui_window::Window::open() else {
+    Some(window) := ui_window::Window::open() else {
         app.close();
         println("borg ui: cannot open Wayland/Vulkan window");
         return 1;

@@ -140,6 +140,6 @@ pub extern "C" lib "borg_push" fn borg_jwt_sign_fcm_rs256(
 pub extern "C" lib "borg_push" fn borg_jwt_verify_rs256(pub_pem: &[u8], jwt: &[u8]) -> i32;
 
 // The library's message for a status code.
-pub fn strerror(code: i32) -> u8[] {
-    unsafe { (borg_push_strerror(code).to_bytes() ?? u8[]) }
+pub fn strerror(code: i32) -> []u8 {
+    unsafe { (borg_push_strerror(code).to_bytes() ?? []u8()) }
 }

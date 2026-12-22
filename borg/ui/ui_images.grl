@@ -8,7 +8,7 @@ use ui_geometry;
 
 use ui_transcript;
 
-fn request(id: &[u8], blob: &[u8]) -> borg_proto::Status!u8[] {
+fn request(id: &[u8], blob: &[u8]) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     r := borg_proto::RequestBlobBuilder::init_root(&mut b)?;
     r.set_transfer_id(&mut b, id)?;
@@ -16,7 +16,7 @@ fn request(id: &[u8], blob: &[u8]) -> borg_proto::Status!u8[] {
     r.set_has_max_len(&mut b, true)?;
     r.set_max_len(&mut b, ui_transcript::IMAGE_LIMIT)?;
     b.finish(borg_proto::Kind::RequestBlob.u8().u64())?;
-    b.bytes().copy()
+    b.bytes().to_vec()
 }
 
 struct Entry { blob: [32]u8, image: ui_window::Image }
@@ -24,15 +24,15 @@ struct Entry { blob: [32]u8, image: ui_window::Image }
 // One request at a time. Keep misses in the same small LRU to avoid
 // repeatedly requesting a missing or invalid image on each paint.
 pub struct Cache {
-    entries: Entry[],
+    entries: []Entry,
     pub preview: u64 = 0,
     large: ui_window::Image? = None,
     actual: bool = false,
     dx: i64 = 0,
     dy: i64 = 0,
-    id: u8[],
+    id: []u8,
     blob: [32]u8 = [0; 32],
-    data: u8[],
+    data: []u8,
     total: u64 = 0,
     deadline: u64 = 0
 }
@@ -41,7 +41,7 @@ impl Cache {
     pub fn new() -> Cache { Cache { entries: [], id: [], data: [], .. } }
 
     pub fn reset(&mut self) {
-        if let Some(image) = self.large { image.release(); }
+        if Some(image) := self.large { image.release(); }
         self.large = None;
         self.preview = 0;
         self.clear_request();
@@ -143,7 +143,7 @@ impl Cache {
         w.label(24, 33, w.width-112, caption, 0xe8e0df, 16.0, 550.0);
         w.describe(.Heading, caption, "", false, 24, 12, w.width-112, 26);
         mut hint := "Loading image…    Esc   Back";
-        if let Some(image) = self.large {
+        if Some(image) := self.large {
             hint = if !w.inspect(image, self.actual, &mut self.dx, &mut self.dy) { "Image unavailable    Esc   Back" }
             else if self.actual { "Space   Fit    Arrows   Pan    Esc   Back" }
             else { "Space   Pixel view    Esc   Back" };

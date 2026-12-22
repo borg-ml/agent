@@ -95,7 +95,7 @@ impl CuaError {
                 return f"request of {n} bytes exceeds the 262144-byte control limit";
             },
             .Invalid(m) => {
-                return m.text();
+                return m.to_text_lossy();
             },
             .Refused(m) => {
                 return f"refused: {m}";
@@ -132,7 +132,7 @@ fn wall_ms() -> i64 {
 
 // Waits until `fd` is ready for `events` or `deadline` (monotonic ms) passes.
 fn wait_fd(fd: i64, events: u64, deadline: u64) -> bool {
-    mut pfd := u8[0; 8];
+    mut pfd := []u8[0; 8];
     v := fd.u64();
     pfd[0] = (v & 255).u8();
     pfd[1] = ((v >> 8) & 255).u8();
@@ -170,13 +170,13 @@ fn close_fd(fd: i64) {
 // carries bytes after the line to the next call.
 fn read_line(
     fd: i64,
-    pending: &mut u8[],
+    pending: &mut []u8,
     cap: u64,
     deadline: u64,
     socket: bool,
     what: &str
-) -> CuaError!u8[] {
-    mut chunk := u8[0; 65536];
+) -> CuaError![]u8 {
+    mut chunk := []u8[0; 65536];
     loop {
         mut nl: u64 = 0;
         mut found := false;
@@ -188,8 +188,8 @@ fn read_line(
             }
         }
         if found {
-            line := pending[0..nl].copy();
-            rest := pending[nl + 1..].copy();
+            line := pending[0..nl].to_vec();
+            rest := pending[nl + 1..].to_vec();
             pending.* = rest;
             return line;
         }
@@ -251,8 +251,8 @@ fn write_all(fd: i64, data: &[u8], deadline: u64, socket: bool) -> CuaError!() {
     ()
 }
 
-fn cstring(text: &[u8]) -> u8[] {
-    mut out := text.copy();
+fn cstring(text: &[u8]) -> []u8 {
+    mut out := text.to_vec();
     out.push(0);
     out
 }
@@ -260,8 +260,8 @@ fn cstring(text: &[u8]) -> u8[] {
 // ---------- NDJSON control connection ----------
 
 // One request line, refused before anything is written when it exceeds MAX_REQUEST.
-pub fn encode_request(request: &json::Value) -> CuaError!u8[] {
-    mut line := json::to_text(request).bytes().copy();
+pub fn encode_request(request: &json::Value) -> CuaError![]u8 {
+    mut line := json::to_text(request).bytes().to_vec();
     line.push('\n');
     if line.len() > MAX_REQUEST {
         return CuaError::TooLarge(line.len());
@@ -271,7 +271,7 @@ pub fn encode_request(request: &json::Value) -> CuaError!u8[] {
 
 struct ControlConn {
     fd: i64,
-    pending: u8[],
+    pending: []u8,
     timeout_ms: u64
 }
 
@@ -280,9 +280,9 @@ fn connect_control(path: &[u8], timeout_ms: u64) -> CuaError!ControlConn {
     mut out := ffi_sys::FdOut { val: -1 };
     rc := unsafe { ffi_sys::borg_ipc_connect(c.cstr(), &mut out) };
     if rc < 0 {
-        return CuaError::Io(f"connect {path.text()} failed (errno {0 - rc})");
+        return CuaError::Io(f"connect {path.to_text_lossy()} failed (errno {0 - rc})");
     }
-    ControlConn { fd: out.val, pending: u8[], timeout_ms }
+    ControlConn { fd: out.val, pending: []u8(), timeout_ms }
 }
 
 impl ControlConn {
@@ -296,19 +296,19 @@ impl ControlConn {
         write_all(self.fd, &line, deadline, true)?;
         reply := read_line(self.fd, &mut self.pending, MAX_RESPONSE, deadline, true, "response")?;
         doc := json::parse(&reply) ?? return CuaError::Protocol("response is not JSON".to_string());
-        let Some(ok) = doc.get("ok") else {
+        Some(ok) := doc.get("ok") else {
             return CuaError::Protocol("response has no ok".to_string());
         };
         if ok.as_bool() == Some(true) {
-            if let Some(r) = doc.get("result") {
+            if Some(r) := doc.get("result") {
                 return clone_json(r);
             }
             return json::Value::Null;
         }
         mut msg := "unknown error".to_string();
-        if let Some(e) = doc.get("error") {
-            if let Some(s) = e.as_str() {
-                msg = s.text();
+        if Some(e) := doc.get("error") {
+            if Some(s) := e.as_str() {
+                msg = s.to_text_lossy();
             }
         }
         CuaError::Remote(msg)
@@ -336,19 +336,19 @@ fn clone_json(v: &json::Value) -> json::Value {
             return json::Value::Float(f);
         },
         .Str(s) => {
-            return json::Value::Str(s.text());
+            return json::Value::Str(s.to_text_lossy());
         },
         .Array(items) => {
-            mut out := json::Value[];
+            mut out := []json::Value();
             for item in items {
                 out.push(clone_json(item));
             }
             return json::Value::Array(out);
         },
         .Object(members) => {
-            mut out := json::Member[];
+            mut out := []json::Member();
             for m in members {
-                out.push(json::Member { key: m.key.text(), value: clone_json(&m.value) });
+                out.push(json::Member { key: m.key.to_string(), value: clone_json(&m.value) });
             }
             return json::Value::Object(out);
         }
@@ -360,38 +360,38 @@ fn member(key: &str, value: json::Value) -> json::Member {
 }
 
 fn jstr(s: &[u8]) -> json::Value {
-    json::Value::Str(s.text())
+    json::Value::Str(s.to_text_lossy())
 }
 
-fn op_request(op: &str) -> json::Member[] {
-    json::Member[member("op", jstr(op.bytes()))]
+fn op_request(op: &str) -> []json::Member {
+    []json::Member[member("op", jstr(op.bytes()))]
 }
 
 fn arg_str(args: &json::Value, key: &str) -> string? {
-    let Some(v) = args.get(key) else {
+    Some(v) := args.get(key) else {
         return None;
     };
-    let Some(s) = v.as_str() else {
+    Some(s) := v.as_str() else {
         return None;
     };
-    Some(s.text())
+    Some(s.to_text_lossy())
 }
 
 fn arg_f64(args: &json::Value, key: &str) -> f64? {
-    let Some(v) = args.get(key) else {
+    Some(v) := args.get(key) else {
         return None;
     };
     v.as_f64()
 }
 
 fn arg_i64(args: &json::Value, key: &str) -> i64? {
-    let Some(v) = args.get(key) else {
+    Some(v) := args.get(key) else {
         return None;
     };
-    if let Some(n) = v.as_i64() {
+    if Some(n) := v.as_i64() {
         return Some(n);
     }
-    let Some(f) = v.as_f64() else {
+    Some(f) := v.as_f64() else {
         return None;
     };
     if (f != f.floor()) || (f > 9007199254740992.0) || (f < -9007199254740992.0) {
@@ -401,14 +401,14 @@ fn arg_i64(args: &json::Value, key: &str) -> i64? {
 }
 
 fn arg_bool(args: &json::Value, key: &str) -> bool {
-    let Some(v) = args.get(key) else {
+    Some(v) := args.get(key) else {
         return false;
     };
     v.as_bool() == Some(true)
 }
 
 fn need_f64(args: &json::Value, key: &str) -> CuaError!f64 {
-    let Some(v) = arg_f64(args, key) else {
+    Some(v) := arg_f64(args, key) else {
         return CuaError::Invalid(f"{key} must be a finite number");
     };
     if v != v {
@@ -443,7 +443,7 @@ impl Window {
     }
     fn to_json(&self) -> json::Value {
         json::Value::Object(
-            json::Member[
+            []json::Member[
                 member("id", jstr(self.handle().bytes())),
                 member("title", jstr(self.title.bytes())),
                 member("app_id", jstr(self.app_id.bytes())),
@@ -451,7 +451,7 @@ impl Window {
                 member(
                     "bounds",
                     json::Value::Object(
-                        json::Member[
+                        []json::Member[
                             member("x", json::Value::Int(self.x)),
                             member("y", json::Value::Int(self.y)),
                             member("width", json::Value::Int(self.width)),
@@ -484,23 +484,23 @@ pub fn parse_window_handle(handle: &[u8]) -> u64? {
     Some(n)
 }
 
-fn parse_windows(result: &json::Value) -> CuaError!Window[] {
-    let Some(list) = result.get("windows") else {
+fn parse_windows(result: &json::Value) -> CuaError![]Window {
+    Some(list) := result.get("windows") else {
         return CuaError::Protocol("windows result has no windows".to_string());
     };
-    let Some(items) = list.as_array() else {
+    Some(items) := list.as_array() else {
         return CuaError::Protocol("windows is not an array".to_string());
     };
-    mut out := Window[];
+    mut out := []Window();
     for w in items {
-        let Some(id) = arg_i64(w, "id") else {
+        Some(id) := arg_i64(w, "id") else {
             return CuaError::Protocol("window without id".to_string());
         };
         mut x: i64 = 0;
         mut y: i64 = 0;
         mut width: i64 = 0;
         mut height: i64 = 0;
-        if let Some(b) = w.get("bounds") {
+        if Some(b) := w.get("bounds") {
             x = arg_i64(b, "x") ?? 0;
             y = arg_i64(b, "y") ?? 0;
             width = arg_i64(b, "width") ?? 0;
@@ -526,9 +526,9 @@ fn parse_windows(result: &json::Value) -> CuaError!Window[] {
 // ---------- processes (sidecar, launched apps, clipboard helpers) ----------
 
 pub struct SpawnSpec {
-    pub argv: string[],
+    pub argv: []string,
     // The child's whole environment as NAME=VALUE; empty inherits this process's.
-    pub env: string[],
+    pub env: []string,
     pub cwd: string,
     pub stdin_pipe: bool,
     pub stdout_pipe: bool,
@@ -541,17 +541,17 @@ pub fn spawn_process(spec: &SpawnSpec) -> CuaError!ffi_sys::BorgProc {
     if spec.argv.len() == 0 {
         return CuaError::Spawn("empty argv".to_string());
     }
-    mut keep := u8[][];
+    mut keep := [][]u8();
     for a in &spec.argv {
         keep.push(cstring(a.bytes()));
     }
-    mut env_keep := u8[][];
+    mut env_keep := [][]u8();
     for e in &spec.env {
         env_keep.push(cstring(e.bytes()));
     }
     cwd := cstring(spec.cwd.bytes());
-    mut argv_ptrs := u8[];
-    mut env_ptrs := u8[];
+    mut argv_ptrs := []u8();
+    mut env_ptrs := []u8();
     unsafe {
         for b in &keep {
             push_addr(&mut argv_ptrs, (&b[0]).ptr().addr());
@@ -605,7 +605,7 @@ pub fn spawn_process(spec: &SpawnSpec) -> CuaError!ffi_sys::BorgProc {
     proc
 }
 
-fn push_addr(out: &mut u8[], addr: u64) {
+fn push_addr(out: &mut []u8, addr: u64) {
     for i in 8 {
         out.push(((addr >> (8 * i)) & 255).u8());
     }
@@ -673,17 +673,17 @@ fn is_seat_env(name: &[u8]) -> bool {
 }
 
 // This process's environment without the seat variables and `drop`, plus `extra`.
-fn private_env(drop: &[u8], extra: &string[]) -> string[] {
-    mut out := string[];
+fn private_env(drop: &[u8], extra: &[string]) -> []string {
+    mut out := []string();
     for e in process::environment_entries() {
         name := env_name(&e);
         if is_seat_env(name) || (name == drop) || (name == b"XDG_RUNTIME_DIR") {
             continue;
         }
-        out.push(e.text());
+        out.push(e.to_text_lossy());
     }
     for e in extra {
-        out.push(e.text());
+        out.push(e.to_text_lossy());
     }
     out
 }
@@ -713,35 +713,35 @@ pub fn default_display_options() -> DisplayOptions {
 
 fn is_executable(path: &[u8]) -> bool {
     match fs::metadata(path) {
-        e: fs::Error => {
+        Err(e) => {
             return false;
         },
-        m: fs::Metadata => {
+        Ok(m) => {
             return m.is_file() && m.is_executable();
         }
     }
 }
 
-fn dirname(path: &[u8]) -> u8[] {
+fn dirname(path: &[u8]) -> []u8 {
     mut cut: u64 = 0;
     for i, b in path {
         if b == '/' {
             cut = i;
         }
     }
-    path[0..cut].copy()
+    path[0..cut].to_vec()
 }
 
 // BORG_DISPLAY_BIN, then a `borg-display` next to this executable, then borg_cua_probe's answer
 // (which also searches PATH).
 fn discover_display_bin() -> string? {
-    if let Some(p) = process::var("BORG_DISPLAY_BIN") {
+    if Some(p) := process::var("BORG_DISPLAY_BIN") {
         if is_executable(&p) {
-            return Some(p.text());
+            return Some(p.to_text_lossy());
         }
     }
     exe_dir := dirname(&process::executable());
-    sibling := f"{exe_dir.text()}/borg-display";
+    sibling := f"{exe_dir.to_text_lossy()}/borg-display";
     if is_executable(sibling.bytes()) {
         return Some(sibling);
     }
@@ -749,7 +749,7 @@ fn discover_display_bin() -> string? {
     mut caps: ffi_media::BorgCuaCaps;
     rc := unsafe { ffi_media::borg_cua_probe(dir_c.cptr(), &mut caps) };
     if (rc == ffi_media::BORG_OK) && (caps.borg_display != 0) {
-        mut path := u8[];
+        mut path := []u8();
         for i in 1024 {
             if caps.borg_display_path[i] == 0 {
                 break;
@@ -757,7 +757,7 @@ fn discover_display_bin() -> string? {
             path.push(caps.borg_display_path[i]);
         }
         if path.len() != 0 {
-            return Some(path.text());
+            return Some(path.to_text_lossy());
         }
     }
     None
@@ -765,22 +765,22 @@ fn discover_display_bin() -> string? {
 
 // BORG_CUA_BIN, then a `borg-cua-linux` next to this executable, then PATH.
 fn discover_host_bin() -> string? {
-    if let Some(p) = process::var("BORG_CUA_BIN") {
+    if Some(p) := process::var("BORG_CUA_BIN") {
         if is_executable(&p) {
-            return Some(p.text());
+            return Some(p.to_text_lossy());
         }
     }
     exe_dir := dirname(&process::executable());
-    sibling := f"{exe_dir.text()}/borg-cua-linux";
+    sibling := f"{exe_dir.to_text_lossy()}/borg-cua-linux";
     if is_executable(sibling.bytes()) {
         return Some(sibling);
     }
-    if let Some(paths) = process::var("PATH") {
+    if Some(paths) := process::var("PATH") {
         for dir in paths.split_byte(':') {
             if dir.len() == 0 {
                 continue;
             }
-            cand := f"{dir.text()}/borg-cua-linux";
+            cand := f"{dir.to_text_lossy()}/borg-cua-linux";
             if is_executable(cand.bytes()) {
                 return Some(cand);
             }
@@ -794,13 +794,13 @@ fn discover_host_bin() -> string? {
 // responses are capped at 8 MiB like the private display's.
 struct HostCua {
     proc: ffi_sys::BorgProc,
-    pending: u8[],
+    pending: []u8,
     running: bool
 }
 
 fn start_host_with(bin_override: &[u8]) -> CuaError!HostCua {
     mut bin := if bin_override.len() > 0 {
-        bin_override.text()
+        bin_override.to_text_lossy()
     } else {
         match discover_host_bin() {
             Some(b) => b,
@@ -813,15 +813,15 @@ fn start_host_with(bin_override: &[u8]) -> CuaError!HostCua {
         return CuaError::Spawn(f"{bin}: not executable".to_string());
     }
     spec := SpawnSpec {
-        argv: string[bin],
-        env: string[],
+        argv: []string[bin],
+        env: []string(),
         cwd: "".to_string(),
         stdin_pipe: true,
         stdout_pipe: true,
         die_with_parent: true,
     };
     proc := spawn_process(&spec)?;
-    HostCua { proc, pending: u8[], running: true }
+    HostCua { proc, pending: []u8(), running: true }
 }
 
 impl HostCua {
@@ -847,17 +847,17 @@ impl HostCua {
             "desktop computer-use response"
         )?;
         resp := match json::parse(&resp_line) {
-            e: json::Error => {
+            Err(e) => {
                 return CuaError::Protocol("desktop helper returned invalid JSON".to_string());
             },
-            v: json::Value => v
+            Ok(v) => v
         };
         if !arg_bool(&resp, "ok") {
             return CuaError::Remote(
                 arg_str(&resp, "error") ?? "desktop helper request failed".to_string()
             );
         }
-        let Some(result) = resp.get("result") else {
+        Some(result) := resp.get("result") else {
             return CuaError::Protocol("desktop helper response has no result".to_string());
         };
         clone_json(result)
@@ -872,17 +872,17 @@ impl HostCua {
 }
 
 fn hex_id() -> string {
-    mut raw := u8[0; 8];
+    mut raw := []u8[0; 8];
     unsafe {
         ffi_sys::borg_csprng(&mut raw);
     }
     digits := b"0123456789abcdef";
-    mut out := u8[];
+    mut out := []u8();
     for b in &raw {
         out.push(digits[(b >> 4).u64()]);
         out.push(digits[(b & 15).u64()]);
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // A running borg-display owned by this process.
@@ -903,15 +903,15 @@ pub fn start_display(opts: &DisplayOptions) -> CuaError!Sidecar {
     if (opts.width < 64) || (opts.width > 8192) || (opts.height < 64) || (opts.height > 8192) {
         return CuaError::Invalid("width and height must be 64..8192".to_string());
     }
-    mut bin := opts.bin.text();
+    mut bin := opts.bin.to_string();
     if bin.len() == 0 {
         bin = discover_display_bin() ?? return CuaError::Spawn(
             "borg-display not found (set BORG_DISPLAY_BIN)".to_string()
         );
     }
-    mut runtime := opts.runtime_dir.text();
+    mut runtime := opts.runtime_dir.to_string();
     if runtime.len() == 0 {
-        runtime = (process::var("XDG_RUNTIME_DIR") ?? b"/tmp".copy()).text();
+        runtime = (process::var("XDG_RUNTIME_DIR") ?? b"/tmp".to_vec()).to_text_lossy();
     }
     id := hex_id();
     dir := f"{runtime}/borg-display-{id}";
@@ -922,31 +922,31 @@ pub fn start_display(opts: &DisplayOptions) -> CuaError!Sidecar {
     }
     control := f"{dir}/control";
     socket := f"borg-private-{id}";
-    mut argv := string[
-        bin.text(),
+    mut argv := []string[
+        bin.to_text_lossy(),
         "--socket".to_string(),
-        socket.text(),
+        socket.to_string(),
         "--control".to_string(),
-        control.text(),
+        control.to_string(),
         "--size".to_string(),
         f"{opts.width}x{opts.height}"
     ];
     if (opts.render_node.len() != 0) && (opts.render_node != "auto") {
         argv.push("--render-node".to_string());
-        argv.push(opts.render_node.text());
+        argv.push(opts.render_node.to_string());
     }
     spec := SpawnSpec {
         argv,
-        env: private_env(b"", &string[f"XDG_RUNTIME_DIR={runtime}"]),
+        env: private_env(b"", &[]string[f"XDG_RUNTIME_DIR={runtime}"]),
         cwd: "".to_string(),
         stdin_pipe: false,
         stdout_pipe: true,
         die_with_parent: true,
     };
     proc := spawn_process(&spec)?;
-    mut pending := u8[];
+    mut pending := []u8();
     deadline := now_ms() + PRIVATE_TIMEOUT_MS;
-    mut line := u8[];
+    mut line := []u8();
     match read_line(
         proc.stdout_fd,
         &mut pending,
@@ -955,23 +955,23 @@ pub fn start_display(opts: &DisplayOptions) -> CuaError!Sidecar {
         false,
         "readiness line"
     ) {
-        e: CuaError => {
+        Err(e) => {
             terminate_process(&proc, 3000);
             fs::remove_dir_all(dir.bytes()) ?? ();
             return e;
         },
-        l: u8[] => {
+        Ok(l) => {
             line = l;
         }
     }
     mut ready := json::Value::Null;
     match json::parse(&line) {
-        e: json::Error => {
+        Err(e) => {
             terminate_process(&proc, 3000);
             fs::remove_dir_all(dir.bytes()) ?? ();
             return CuaError::Protocol("readiness line is not JSON".to_string());
         },
-        v: json::Value => {
+        Ok(v) => {
             ready = v;
         }
     }
@@ -1051,7 +1051,7 @@ pub struct CallCtx {
 
 pub fn call_ctx(call_id: &[u8]) -> CallCtx {
     CallCtx {
-        call_id: call_id.text(),
+        call_id: call_id.to_text_lossy(),
         element_name: "".to_string(),
         element_role: "".to_string(),
         resolvable: true,
@@ -1089,12 +1089,12 @@ pub fn effective_gate(t: &tool_registry::CuaTarget) -> tool_registry::CuaGate {
     }
     if t.private_display && seat_input_op(t.op.bytes()) {
         desktop := tool_registry::CuaTarget {
-            op: t.op.text(),
+            op: t.op.to_string(),
             private_display: false,
             resolvable: t.resolvable,
-            element_name: t.element_name.text(),
-            element_role: t.element_role.text(),
-            keys: t.keys.text(),
+            element_name: t.element_name.to_string(),
+            element_role: t.element_role.to_string(),
+            keys: t.keys.to_string(),
         };
         return tool_registry::classify_cua(&desktop);
     }
@@ -1102,13 +1102,13 @@ pub fn effective_gate(t: &tool_registry::CuaTarget) -> tool_registry::CuaGate {
 }
 
 // `borg_cua_canonical_args`: sorted keys, no whitespace, `confirmed`/`confirmation_token` dropped.
-fn canonical_args(args: &json::Value) -> CuaError!u8[] {
+fn canonical_args(args: &json::Value) -> CuaError![]u8 {
     text := json::to_text(args);
     mut buf: ffi_media::BorgBuf;
     rc := unsafe { ffi_media::borg_cua_canonical_args(text.bytes(), &mut buf) };
     if rc != ffi_media::BORG_OK {
         return CuaError::Invalid(
-            f"arguments cannot be canonicalized: {ffi_media::strerror(rc).text()}"
+            f"arguments cannot be canonicalized: {ffi_media::strerror(rc).to_text_lossy()}"
         );
     }
     ffi_media::take_buf(&mut buf)
@@ -1118,9 +1118,9 @@ fn canonical_args(args: &json::Value) -> CuaError!u8[] {
 
 pub struct ClipboardTools {
     // Reads stdin into the private display's clipboard.
-    pub copy_argv: string[],
+    pub copy_argv: []string,
     // Writes the private display's clipboard to stdout.
-    pub paste_argv: string[]
+    pub paste_argv: []string
 }
 
 struct LaunchedApp {
@@ -1131,7 +1131,7 @@ struct LaunchedApp {
 pub struct CuaOutcome {
     pub result: json::Value,
     // The screenshot PNG (<= MAX_SCREENSHOT_PNG) for `screenshot`, else empty.
-    pub png: u8[]
+    pub png: []u8
 }
 
 // The hash a human approves for `op` with `args` under `call_id` for `session_id`.
@@ -1143,10 +1143,10 @@ pub fn action_hash_for(
 ) -> CuaError![32]u8 {
     canon := canonical_args(args)?;
     match tool_registry::action_hash(session_id, call_id, op, &canon) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             return CuaError::Invalid(e.show());
         },
-        h: [32]u8 => {
+        Ok(h) => {
             return h;
         }
     }
@@ -1172,9 +1172,9 @@ fn authorize_action(
         },
         .RequiresToken => {}
     }
-    let Some(conf) = &ctx.confirmation else {
+    Some(conf) := &ctx.confirmation else {
         return CuaError::Refused(
-            f"`{op.text()}` on `{target.element_name}` is consequential and requires human confirmation"
+            f"`{op.to_text_lossy()}` on `{target.element_name}` is consequential and requires human confirmation"
         );
     };
     hash := action_hash_for(session_id, ctx.call_id.bytes(), op, args)?;
@@ -1183,7 +1183,7 @@ fn authorize_action(
         return CuaError::Refused("confirmation is dated in the future".to_string());
     }
     mut nonce: [16]u8 = [0u8; 16];
-    mut raw := u8[0; 16];
+    mut raw := []u8[0; 16];
     unsafe {
         ffi_sys::borg_csprng(&mut raw);
     }
@@ -1201,15 +1201,15 @@ fn authorize_action(
         conf.approved_ms,
         conf.ttl_ms
     ) {
-        e: tool_registry::ConfirmError => {
+        Err(e) => {
             why = e.show();
         },
-        tok: tool_registry::HumanConfirmationToken => {
+        Ok(tok) => {
             match tool_registry::consume_confirmation(tok, &hash, now) {
-                e: tool_registry::ConfirmError => {
+                Err(e) => {
                     why = e.show();
                 },
-                n: [16]u8 => {
+                Ok(n) => {
                     consumed = n;
                     token_ok = true;
                 }
@@ -1230,7 +1230,7 @@ pub struct CuaClient {
     runtime_dir: string,
     shot_dir: string,
     shots: u64,
-    apps: LaunchedApp[],
+    apps: []LaunchedApp,
     pub clipboard: ClipboardTools,
     // Nonce of the last consumed confirmation, for the journal.
     pub last_confirmation_nonce: [16]u8,
@@ -1253,16 +1253,16 @@ pub fn attach(
     conn := connect_control(control, PRIVATE_TIMEOUT_MS)?;
     mut client := CuaClient {
         conn,
-        session_id: session_id.text(),
+        session_id: session_id.to_text_lossy(),
         verifier,
-        wayland_display: wayland_display.text(),
-        runtime_dir: runtime_dir.text(),
-        shot_dir: shot_dir.text(),
+        wayland_display: wayland_display.to_text_lossy(),
+        runtime_dir: runtime_dir.to_text_lossy(),
+        shot_dir: shot_dir.to_text_lossy(),
         shots: 0,
-        apps: LaunchedApp[],
+        apps: []LaunchedApp(),
         clipboard: ClipboardTools {
-            copy_argv: string["wl-copy".to_string()],
-            paste_argv: string["wl-paste".to_string(), "--no-newline".to_string()],
+            copy_argv: []string["wl-copy".to_string()],
+            paste_argv: []string["wl-paste".to_string(), "--no-newline".to_string()],
         },
         last_confirmation_nonce: [0u8; 16],
         width: 0,
@@ -1275,7 +1275,7 @@ pub fn attach(
 }
 
 fn operations() -> json::Value {
-    mut ops := json::Value[];
+    mut ops := []json::Value();
     for o in b"capabilities health list_windows launch screenshot pointer_move pointer_click scroll drag key type_text clipboard_get clipboard_set close_window".split_byte(
         ' '
     ) {
@@ -1306,10 +1306,10 @@ impl CuaClient {
             args,
             target
         ) {
-            e: CuaError => {
+            Err(e) => {
                 return e;
             },
-            ok: (bool, [16]u8) => {
+            Ok(ok) => {
                 (consumed, n) := ok;
                 if consumed {
                     self.last_confirmation_nonce = n;
@@ -1319,17 +1319,17 @@ impl CuaClient {
         }
     }
 
-    fn wire(&mut self, request: json::Member[]) -> CuaError!json::Value {
+    fn wire(&mut self, request: []json::Member) -> CuaError!json::Value {
         self.conn.call(&json::Value::Object(request))
     }
 
-    pub fn list_windows(&mut self) -> CuaError!Window[] {
+    pub fn list_windows(&mut self) -> CuaError![]Window {
         result := self.wire(op_request("windows"))?;
         parse_windows(&result)
     }
 
     fn find_window(&mut self, handle: &[u8]) -> CuaError!Window {
-        let Some(id) = parse_window_handle(handle) else {
+        Some(id) := parse_window_handle(handle) else {
             return CuaError::Invalid(
                 "window_id must be a pd:<n> handle from list_windows".to_string()
             );
@@ -1370,23 +1370,23 @@ impl CuaClient {
         resolvable: bool,
         keys: &[u8]
     ) -> tool_registry::CuaTarget {
-        mut name := ctx.element_name.text();
+        mut name := ctx.element_name.to_string();
         if name.len() == 0 {
-            name = fallback_name.text();
+            name = fallback_name.to_text_lossy();
         }
         tool_registry::CuaTarget {
             op: op.to_string(),
             private_display: true,
             resolvable,
             element_name: name,
-            element_role: ctx.element_role.text(),
-            keys: keys.text(),
+            element_role: ctx.element_role.to_string(),
+            keys: keys.to_text_lossy(),
         }
     }
 
     // Display coordinates for `x`,`y` given in `window_id`'s space (or the display's when absent).
     fn resolve_point(&mut self, args: &json::Value, x: f64, y: f64) -> CuaError!(f64, f64) {
-        let Some(handle) = arg_str(args, "window_id") else {
+        Some(handle) := arg_str(args, "window_id") else {
             return (x, y);
         };
         w := self.find_window(handle.bytes())?;
@@ -1417,7 +1417,7 @@ impl CuaClient {
                 info := self.wire(op_request("info"))?;
                 return outcome(
                     json::Value::Object(
-                        json::Member[
+                        []json::Member[
                             member("platform", jstr(b"linux")),
                             member("backend", jstr(b"borg-display")),
                             member("private_display", json::Value::Bool(true)),
@@ -1425,7 +1425,7 @@ impl CuaClient {
                             member("input_coordinate_space", jstr(b"window")),
                             member(
                                 "capture_scopes",
-                                json::Value::Array(json::Value[jstr(b"desktop"), jstr(b"window")])
+                                json::Value::Array([]json::Value[jstr(b"desktop"), jstr(b"window")])
                             ),
                             member("display", info)
                         ]
@@ -1438,7 +1438,7 @@ impl CuaClient {
                 lost := arg_bool(&info, "renderer_lost");
                 return outcome(
                     json::Value::Object(
-                        json::Member[
+                        []json::Member[
                             member("healthy", json::Value::Bool(!lost)),
                             member("renderer_lost", json::Value::Bool(lost)),
                             member("width", json::Value::Int(arg_i64(&info, "width") ?? 0)),
@@ -1450,13 +1450,13 @@ impl CuaClient {
             },
             "list_windows" => {
                 self.authorize(ctx, op, args, &self.target("list_windows", ctx, b"", true, b""))?;
-                mut items := json::Value[];
+                mut items := []json::Value();
                 for w in self.list_windows()? {
                     items.push(w.to_json());
                 }
                 return outcome(
                     json::Value::Object(
-                        json::Member[
+                        []json::Member[
                             member("windows", json::Value::Array(items)),
                             member("display", jstr(b"private"))
                         ]
@@ -1496,7 +1496,7 @@ impl CuaClient {
                 hit := self.window_at(x, y)?;
                 mut title := "".to_string();
                 mut resolvable := false;
-                if let Some(w) = hit {
+                if Some(w) := hit {
                     title = w.title;
                     resolvable = true;
                 }
@@ -1513,7 +1513,7 @@ impl CuaClient {
                 }
                 return outcome(
                     json::Value::Object(
-                        json::Member[
+                        []json::Member[
                             member("x", json::Value::Float(x)),
                             member("y", json::Value::Float(y)),
                             member("count", json::Value::Int(count))
@@ -1537,7 +1537,7 @@ impl CuaClient {
                 self.wire(req)?;
                 return outcome(
                     json::Value::Object(
-                        json::Member[
+                        []json::Member[
                             member("notches_x", json::Value::Int(notches(dx))),
                             member("notches_y", json::Value::Int(notches(dy)))
                         ]
@@ -1562,7 +1562,7 @@ impl CuaClient {
                 hit := self.window_at(tx, ty)?;
                 mut title := "".to_string();
                 mut resolvable := false;
-                if let Some(w) = hit {
+                if Some(w) := hit {
                     title = w.title;
                     resolvable = true;
                 }
@@ -1581,11 +1581,11 @@ impl CuaClient {
                 }
                 self.button(BTN_LEFT, false)?;
                 return outcome(
-                    json::Value::Object(json::Member[member("dropped", json::Value::Bool(true))])
+                    json::Value::Object([]json::Member[member("dropped", json::Value::Bool(true))])
                 );
             },
             "key" => {
-                let Some(keys) = arg_str(args, "keys") else {
+                Some(keys) := arg_str(args, "keys") else {
                     return CuaError::Invalid("keys is required (e.g. ctrl+s)".to_string());
                 };
                 if (keys.len() == 0) || (keys.len() > MAX_KEYS_LEN) {
@@ -1613,7 +1613,7 @@ impl CuaClient {
                 self.chord(&codes, hold)?;
                 return outcome(
                     json::Value::Object(
-                        json::Member[
+                        []json::Member[
                             member("keys", jstr(keys.bytes())),
                             member("hold_ms", json::Value::Int(hold.i64()))
                         ]
@@ -1621,7 +1621,7 @@ impl CuaClient {
                 );
             },
             "type_text" => {
-                let Some(text) = arg_str(args, "text") else {
+                Some(text) := arg_str(args, "text") else {
                     return CuaError::Invalid("text is required".to_string());
                 };
                 if char_count(text.bytes()) > MAX_TEXT_CHARS {
@@ -1641,10 +1641,10 @@ impl CuaClient {
             "clipboard_get" => {
                 self.authorize(ctx, op, args, &self.target("observe", ctx, b"", true, b""))?;
                 text := self.clipboard_get()?;
-                return outcome(json::Value::Object(json::Member[member("text", jstr(&text))]));
+                return outcome(json::Value::Object([]json::Member[member("text", jstr(&text))]));
             },
             "clipboard_set" => {
-                let Some(text) = arg_str(args, "text") else {
+                Some(text) := arg_str(args, "text") else {
                     return CuaError::Invalid("text is required".to_string());
                 };
                 if text.len() > CLIPBOARD_MAX {
@@ -1658,11 +1658,11 @@ impl CuaClient {
                 )?;
                 self.clipboard_set(text.bytes())?;
                 return outcome(
-                    json::Value::Object(json::Member[member("set", json::Value::Bool(true))])
+                    json::Value::Object([]json::Member[member("set", json::Value::Bool(true))])
                 );
             },
             "close_window" => {
-                let Some(handle) = arg_str(args, "window_id") else {
+                Some(handle) := arg_str(args, "window_id") else {
                     return CuaError::Invalid("window_id is required".to_string());
                 };
                 w := self.find_window(handle.bytes())?;
@@ -1676,11 +1676,11 @@ impl CuaClient {
                 req.push(member("window", json::Value::Int(w.id.i64())));
                 self.wire(req)?;
                 return outcome(
-                    json::Value::Object(json::Member[member("closing", jstr(w.handle().bytes()))])
+                    json::Value::Object([]json::Member[member("closing", jstr(w.handle().bytes()))])
                 );
             },
             _ => {
-                return CuaError::Invalid(f"unsupported op {op.text()}");
+                return CuaError::Invalid(f"unsupported op {op.to_text_lossy()}");
             }
         }
     }
@@ -1711,12 +1711,12 @@ impl CuaClient {
 
     // Presses `codes` in order, holds, and releases in reverse; already-pressed keys are released
     // even when a later event fails, so no key stays stuck on the private seat.
-    fn chord(&mut self, codes: &u64[], hold_ms: u64) -> CuaError!() {
+    fn chord(&mut self, codes: &[u64], hold_ms: u64) -> CuaError!() {
         mut pressed: u64 = 0;
         mut failure: CuaError? = None;
         for c in codes {
             match self.key_event(c.*, true) {
-                e: CuaError => {
+                Err(e) => {
                     failure = Some(e);
                     break;
                 },
@@ -1731,7 +1731,7 @@ impl CuaClient {
         while pressed > 0 {
             pressed -= 1;
             match self.key_event(codes[pressed], false) {
-                e: CuaError => {
+                Err(e) => {
                     if failure == None {
                         failure = Some(e);
                     }
@@ -1739,7 +1739,7 @@ impl CuaClient {
                 _ => {}
             }
         }
-        if let Some(e) = failure {
+        if Some(e) := failure {
             return e;
         }
         ()
@@ -1752,10 +1752,10 @@ impl CuaClient {
         req.push(member("path", jstr(path.bytes())));
         scope := arg_str(args, "scope") ?? "desktop".to_string();
         if (scope == "window") || (args.get("window_id") != None) {
-            let Some(handle) = arg_str(args, "window_id") else {
+            Some(handle) := arg_str(args, "window_id") else {
                 return CuaError::Invalid("scope window needs window_id".to_string());
             };
-            let Some(id) = parse_window_handle(handle.bytes()) else {
+            Some(id) := parse_window_handle(handle.bytes()) else {
                 return CuaError::Invalid("window_id must be a pd:<n> handle".to_string());
             };
             req.push(member("window", json::Value::Int(id.i64())));
@@ -1769,7 +1769,7 @@ impl CuaClient {
         data := fs::read(path.bytes()) ?? return CuaError::Io(f"reading {path}");
         fs::remove_file(path.bytes()) ?? ();
         fitted := fit_png(&data, MAX_SCREENSHOT_PNG)?;
-        mut members := json::Member[
+        mut members := []json::Member[
             member("width", json::Value::Int(fitted.width.i64())),
             member("height", json::Value::Int(fitted.height.i64())),
             member(
@@ -1783,36 +1783,36 @@ impl CuaClient {
             member("downscaled", json::Value::Bool(fitted.downscaled)),
             member("bytes", json::Value::Int(fitted.png.len().i64()))
         ];
-        if let Some(c) = result.get("cursor") {
+        if Some(c) := result.get("cursor") {
             members.push(member("cursor", clone_json(c)));
         }
         CuaOutcome { result: json::Value::Object(members), png: fitted.png }
     }
 
     fn launch(&mut self, args: &json::Value) -> CuaError!CuaOutcome {
-        let Some(list) = args.get("argv") else {
+        Some(list) := args.get("argv") else {
             return CuaError::Invalid("argv is required".to_string());
         };
-        let Some(items) = list.as_array() else {
+        Some(items) := list.as_array() else {
             return CuaError::Invalid("argv must be an array of strings".to_string());
         };
         if (items.len() == 0) || (items.len() > MAX_LAUNCH_ARGV) {
             return CuaError::Invalid("argv must hold 1..256 strings".to_string());
         }
-        mut argv := string[];
+        mut argv := []string();
         for a in items {
-            let Some(s) = a.as_str() else {
+            Some(s) := a.as_str() else {
                 return CuaError::Invalid("argv must be an array of strings".to_string());
             };
-            argv.push(s.text());
+            argv.push(s.to_text_lossy());
         }
-        mut extra := string[
+        mut extra := []string[
             f"WAYLAND_DISPLAY={self.wayland_display}",
             f"XDG_RUNTIME_DIR={self.runtime_dir}",
             "XDG_SESSION_TYPE=wayland".to_string()
         ];
-        if let Some(env) = args.get("env") {
-            let Some(members) = env.as_object() else {
+        if Some(env) := args.get("env") {
+            Some(members) := env.as_object() else {
                 return CuaError::Invalid("env must be an object of strings".to_string());
             };
             for m in members {
@@ -1821,7 +1821,7 @@ impl CuaClient {
                     || (m.key.len() == 0) {
                     return CuaError::Invalid(f"env may not set {m.key}");
                 }
-                let Some(v) = m.value.as_str() else {
+                Some(v) := m.value.as_str() else {
                     return CuaError::Invalid("env must be an object of strings".to_string());
                 };
                 extra.push(f"{m.key}={v}");
@@ -1856,8 +1856,8 @@ impl CuaClient {
             }
             time::sleep_ms(50).ignore();
         }
-        mut members := json::Member[member("pid", json::Value::Int(pid.i64()))];
-        if let Some(w) = found {
+        mut members := []json::Member[member("pid", json::Value::Int(pid.i64()))];
+        if Some(w) := found {
             members.push(member("window", w.to_json()));
         } else {
             members.push(member("window", json::Value::Null));
@@ -1865,7 +1865,7 @@ impl CuaClient {
         outcome(json::Value::Object(members))
     }
 
-    fn clipboard_get(&mut self) -> CuaError!u8[] {
+    fn clipboard_get(&mut self) -> CuaError![]u8 {
         spec := SpawnSpec {
             argv: copy_strings(&self.clipboard.paste_argv),
             env: self.client_env(),
@@ -1876,8 +1876,8 @@ impl CuaClient {
         };
         proc := spawn_process(&spec)?;
         deadline := now_ms() + self.conn.timeout_ms;
-        mut out := u8[];
-        mut chunk := u8[0; 65536];
+        mut out := []u8();
+        mut chunk := []u8[0; 65536];
         mut failure: CuaError? = None;
         loop {
             if !wait_fd(proc.stdout_fd, POLLIN, deadline) {
@@ -1902,7 +1902,7 @@ impl CuaClient {
             }
         }
         terminate_process(&proc, 1000);
-        if let Some(e) = failure {
+        if Some(e) := failure {
             return e;
         }
         out
@@ -1937,10 +1937,10 @@ impl CuaClient {
         ()
     }
 
-    fn client_env(&self) -> string[] {
+    fn client_env(&self) -> []string {
         private_env(
             b"XDG_SESSION_TYPE",
-            &string[
+            &[]string[
                 f"WAYLAND_DISPLAY={self.wayland_display}",
                 f"XDG_RUNTIME_DIR={self.runtime_dir}",
                 "XDG_SESSION_TYPE=wayland".to_string()
@@ -1956,7 +1956,7 @@ impl CuaClient {
                 terminate_process(&app.proc, 3000);
             }
         }
-        self.apps = LaunchedApp[];
+        self.apps = []LaunchedApp();
         self.conn.close();
     }
 }
@@ -1965,19 +1965,19 @@ impl CuaClient {
 
 // Splits the helper's `borg_attachments: [{media_type, data_base64}]` out of a result: the
 // returned JSON never carries base64 pixels (borgd stores the PNG as a blob instead).
-fn take_attachments(result: &json::Value) -> CuaError!(json::Value, u8[]) {
-    let Some(members) = result.as_object() else {
-        return (clone_json(result), u8[]);
+fn take_attachments(result: &json::Value) -> CuaError!(json::Value, []u8) {
+    Some(members) := result.as_object() else {
+        return (clone_json(result), []u8());
     };
-    mut out := json::Member[];
-    mut png := u8[];
+    mut out := []json::Member();
+    mut png := []u8();
     for m in members {
         if m.key == "borg_attachments" {
-            if let Some(items) = m.value.as_array() {
+            if Some(items) := m.value.as_array() {
                 if items.len() > 0 {
-                    if let Some(b64) = items[0].get("data_base64") {
-                        if let Some(text) = b64.as_str() {
-                            let Some(decoded) = net_http::base64_decode(text.bytes()) else {
+                    if Some(b64) := items[0].get("data_base64") {
+                        if Some(text) := b64.as_str() {
+                            Some(decoded) := net_http::base64_decode(text.bytes()) else {
                                 return CuaError::Protocol(
                                     "screenshot attachment is not valid base64".to_string()
                                 );
@@ -1988,7 +1988,7 @@ fn take_attachments(result: &json::Value) -> CuaError!(json::Value, u8[]) {
                 }
             }
         } else {
-            out.push(json::Member { key: m.key.text(), value: clone_json(&m.value) });
+            out.push(json::Member { key: m.key.to_string(), value: clone_json(&m.value) });
         }
     }
     (json::Value::Object(out), png)
@@ -2017,7 +2017,7 @@ pub fn host_attach(
     host := start_host_with(bin)?;
     HostCuaClient {
         host,
-        session_id: session_id.text(),
+        session_id: session_id.to_text_lossy(),
         verifier,
         last_confirmation_nonce: [0u8; 16]
     }
@@ -2069,16 +2069,16 @@ impl HostCuaClient {
                 | "list_apps"
                 | "launch_app" => {}
             _ => {
-                return CuaError::Invalid(f"unsupported desktop op {op.text()}");
+                return CuaError::Invalid(f"unsupported desktop op {op.to_text_lossy()}");
             }
         }
         target := tool_registry::CuaTarget {
-            op: op.text(),
+            op: op.to_text_lossy(),
             private_display: false,
             resolvable: ctx.resolvable,
-            element_name: ctx.element_name.text(),
-            element_role: ctx.element_role.text(),
-            keys: ctx.keys.text()
+            element_name: ctx.element_name.to_string(),
+            element_role: ctx.element_role.to_string(),
+            keys: ctx.keys.to_string()
         };
         match authorize_action(
             &mut self.verifier,
@@ -2088,10 +2088,10 @@ impl HostCuaClient {
             args,
             &target
         ) {
-            e: CuaError => {
+            Err(e) => {
                 return e;
             },
-            ok: (bool, [16]u8) => {
+            Ok(ok) => {
                 (consumed, n) := ok;
                 if consumed {
                     self.last_confirmation_nonce = n;
@@ -2105,13 +2105,13 @@ impl HostCuaClient {
 }
 
 fn outcome(result: json::Value) -> CuaError!CuaOutcome {
-    CuaOutcome { result, png: u8[] }
+    CuaOutcome { result, png: []u8() }
 }
 
-fn copy_strings(v: &string[]) -> string[] {
-    mut out := string[];
+fn copy_strings(v: &[string]) -> []string {
+    mut out := []string();
     for s in v {
-        out.push(s.text());
+        out.push(s.to_text_lossy());
     }
     out
 }
@@ -2335,11 +2335,11 @@ fn key_code_lower(lower: &[u8]) -> u64? {
     }
 }
 
-fn key_codes(keys: &[u8]) -> CuaError!u64[] {
-    mut out := u64[];
+fn key_codes(keys: &[u8]) -> CuaError![]u64 {
+    mut out := []u64();
     for part in keys.split_byte('+') {
-        let Some(code) = key_code(part) else {
-            return CuaError::Invalid(f"unknown key `{part.text()}` in `{keys.text()}`");
+        Some(code) := key_code(part) else {
+            return CuaError::Invalid(f"unknown key `{part.to_text_lossy()}` in `{keys.to_text_lossy()}`");
         };
         out.push(code);
     }
@@ -2349,7 +2349,7 @@ fn key_codes(keys: &[u8]) -> CuaError!u64[] {
 // ---------- screenshot fitting ----------
 
 struct FittedPng {
-    pub png: u8[],
+    pub png: []u8,
     pub width: u32,
     pub height: u32,
     downscaled: bool
@@ -2369,12 +2369,12 @@ fn png_size(data: &[u8]) -> (u32, u32) {
 fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
     if data.len() <= cap {
         (w, h) := png_size(data);
-        return FittedPng { png: data.copy(), width: w, height: h, downscaled: false };
+        return FittedPng { png: data.to_vec(), width: w, height: h, downscaled: false };
     }
     mut src: ffi_media::BorgImg;
     rc := unsafe { ffi_media::borg_img_decode(data, &mut src) };
     if rc != ffi_media::BORG_OK {
-        return CuaError::Media(f"decoding the screenshot: {ffi_media::strerror(rc).text()}");
+        return CuaError::Media(f"decoding the screenshot: {ffi_media::strerror(rc).to_text_lossy()}");
     }
     defer {
         unsafe {
@@ -2397,14 +2397,14 @@ fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
         mut buf: ffi_media::BorgBuf;
         mut rc2 := unsafe { ffi_media::borg_img_resize(src, w, h, .Lanczos3, &mut small) };
         if rc2 != ffi_media::BORG_OK {
-            return CuaError::Media(f"resizing the screenshot: {ffi_media::strerror(rc2).text()}");
+            return CuaError::Media(f"resizing the screenshot: {ffi_media::strerror(rc2).to_text_lossy()}");
         }
         unsafe {
             rc2 = ffi_media::borg_img_encode_png(small, &mut buf);
             ffi_media::borg_img_free(&mut small);
         }
         if rc2 != ffi_media::BORG_OK {
-            return CuaError::Media(f"encoding the screenshot: {ffi_media::strerror(rc2).text()}");
+            return CuaError::Media(f"encoding the screenshot: {ffi_media::strerror(rc2).to_text_lossy()}");
         }
         png := ffi_media::take_buf(&mut buf);
         if png.len() <= cap {

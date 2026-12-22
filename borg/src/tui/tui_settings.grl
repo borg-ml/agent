@@ -1,4 +1,5 @@
 module tui_settings;
+use mem;
 use strings;
 use json;
 use time;
@@ -172,51 +173,51 @@ pub enum AccountKind: u8 {
 }
 
 pub struct UsageWindow {
-    pub label: u8[],
+    pub label: []u8,
     pub used_percent: u64,
     // Unix ms; 0 when the provider gives no reset time.
     pub resets_at_ms: u64
 }
 
 pub struct BankedReset {
-    pub label: u8[],
+    pub label: []u8,
     pub usable_now: bool,
     // Unix ms; 0 when it does not expire.
     pub expires_at_ms: u64,
     // How many identical resets this entry represents; at least 1.
     pub resets_left: u64,
     // The windows a redeem clears.
-    pub clears: u8[][],
+    pub clears: [][]u8,
     // Why it is not usable now.
-    pub reason: u8[]
+    pub reason: []u8
 }
 
 // One login on a lane.
 pub struct AccountView {
     pub kind: AccountKind,
-    pub name: u8[],
+    pub name: []u8,
     pub active: bool,
     // Active from an environment variable; not selectable, replaceable or removable.
     pub env: bool,
     // Whether the provider reports usage for this login, and its quota windows.
     pub usage: bool,
-    pub windows: UsageWindow[],
-    pub usage_detail: u8[],
+    pub windows: []UsageWindow,
+    pub usage_detail: []u8,
     pub banked_count: u64,
-    pub banked: BankedReset[],
+    pub banked: []BankedReset,
     // Why usage is missing, when it is.
-    pub detail: u8[]
+    pub detail: []u8
 }
 
 // One lane's logins, subscriptions first; `SettingsValues.lanes` is indexed by lane.
 pub struct LaneView {
     pub strategy: u64,
-    pub accounts: AccountView[]
+    pub accounts: []AccountView
 }
 
 pub struct CustomModel {
-    pub id: u8[],
-    pub name: u8[],
+    pub id: []u8,
+    pub name: []u8,
     // Token counts; 0 is unset.
     pub context_window: u64,
     pub max_output: u64,
@@ -224,51 +225,51 @@ pub struct CustomModel {
 }
 
 pub struct CustomLogin {
-    pub name: u8[],
+    pub name: []u8,
     pub active: bool
 }
 
 // An OpenAI-compatible endpoint from the agent config.
 pub struct CustomProvider {
-    pub id: u8[],
-    pub name: u8[],
-    pub base_url: u8[],
-    pub api_format: u8[],
+    pub id: []u8,
+    pub name: []u8,
+    pub base_url: []u8,
+    pub api_format: []u8,
     // A key typed for a new or not-yet-saved provider.
-    pub api_key: u8[],
+    pub api_key: []u8,
     // Whether a key for it is in the credential store.
     pub stored_key: bool,
-    pub models: CustomModel[],
+    pub models: []CustomModel,
     // Named keys of a saved provider.
-    pub logins: CustomLogin[]
+    pub logins: []CustomLogin
 }
 
 fn copy_model(m: &CustomModel) -> CustomModel {
-    CustomModel { id: m.id.copy(), name: m.name.copy(), context_window: m.context_window, max_output: m.max_output, thinking: m.thinking }
+    CustomModel { id: m.id.clone(), name: m.name.clone(), context_window: m.context_window, max_output: m.max_output, thinking: m.thinking }
 }
 
 fn copy_provider(p: &CustomProvider) -> CustomProvider {
-    mut models := CustomModel[];
+    mut models := []CustomModel();
     for m in &p.models {
         models.push(copy_model(m));
     }
-    mut logins := CustomLogin[];
+    mut logins := []CustomLogin();
     for l in &p.logins {
-        logins.push(CustomLogin { name: l.name.copy(), active: l.active });
+        logins.push(CustomLogin { name: l.name.clone(), active: l.active });
     }
-    CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_format: p.api_format.copy(), api_key: p.api_key.copy(), stored_key: p.stored_key, models, logins }
+    CustomProvider { id: p.id.clone(), name: p.name.clone(), base_url: p.base_url.clone(), api_format: p.api_format.clone(), api_key: p.api_key.clone(), stored_key: p.stored_key, models, logins }
 }
 
 fn empty_provider() -> CustomProvider {
-    CustomProvider { id: u8[], name: u8[], base_url: u8[], api_format: "openai".bytes().copy(), api_key: u8[], stored_key: false, models: CustomModel[], logins: CustomLogin[] }
+    CustomProvider { id: []u8(), name: []u8(), base_url: []u8(), api_format: "openai".bytes().to_vec(), api_key: []u8(), stored_key: false, models: []CustomModel(), logins: []CustomLogin() }
 }
 
 fn empty_model() -> CustomModel {
-    CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0, thinking: false }
+    CustomModel { id: []u8(), name: []u8(), context_window: 0, max_output: 0, thinking: false }
 }
 
 pub struct CaptureValues {
-    pub target_workspace: u8[],
+    pub target_workspace: []u8,
     // 0 auto, 1 still, 2 multi-frame.
     pub mode: u64,
     // 0 forward, 1 back, 2 none.
@@ -283,19 +284,19 @@ pub struct CaptureValues {
     // 0 anywhere while recording, 1 hover HUD only, 2 off.
     pub scroll_switch: u64,
     pub notifications: bool,
-    pub screenshot_dir: u8[],
-    pub context_file: u8[],
-    pub context_command: u8[]
+    pub screenshot_dir: []u8,
+    pub context_file: []u8,
+    pub context_command: []u8
 }
 
 // Everything the screen displays. Index fields use `NONE` when unknown.
 pub struct SettingsValues {
     // The provider's label (`Claude`), the model id (empty: the default) and its reasoning.
-    pub provider: u8[],
-    pub model: u8[],
-    pub effort: u8[],
+    pub provider: []u8,
+    pub model: []u8,
+    pub effort: []u8,
     // The model's reasoning levels; empty when it has none to adjust.
-    pub efforts: u8[][],
+    pub efforts: [][]u8,
     // Whether `none` may be chosen (a mandatory model refuses it).
     pub effort_optional: bool,
     pub fast: bool,
@@ -308,12 +309,12 @@ pub struct SettingsValues {
     pub response_language: u64,
     pub steer_active: bool,
     // Indexed by lane (`LANE_*`).
-    pub lanes: LaneView[],
+    pub lanes: []LaneView,
     // The one sign-in that may run.
     pub sign_in: tui_signin::SignIn,
-    pub custom_providers: CustomProvider[],
-    pub pinned_models: u8[][],
-    pub fallback_chain: u8[][],
+    pub custom_providers: []CustomProvider,
+    pub pinned_models: [][]u8,
+    pub fallback_chain: [][]u8,
     // Whether the chain is a plain list this screen may rewrite.
     pub fallback_editable: bool,
     pub streaming_word: bool,
@@ -324,8 +325,8 @@ pub struct SettingsValues {
     pub tool_click_inline: bool,
     pub action_descriptors: bool,
     pub show_done_at: bool,
-    pub user_label: u8[],
-    pub assistant_label: u8[],
+    pub user_label: []u8,
+    pub assistant_label: []u8,
     pub ui_language: u64,
     // 0 underline, 1 bar, 2 block.
     pub cursor: u64,
@@ -346,17 +347,17 @@ pub struct SettingsValues {
     pub keep_awake: u64,
     pub auto_copy: bool,
     // One-line status of the language servers, MCP servers and remote access; empty: unknown.
-    pub lsp_summary: u8[],
-    pub mcp_summary: u8[],
-    pub remote_summary: u8[],
+    pub lsp_summary: []u8,
+    pub mcp_summary: []u8,
+    pub remote_summary: []u8,
     // Local time offset for quota reset times.
     pub utc_offset_s: i64
 }
 
-fn empty_lanes() -> LaneView[] {
-    mut out := LaneView[];
+fn empty_lanes() -> []LaneView {
+    mut out := []LaneView();
     for _ in LANES {
-        out.push(LaneView { strategy: STRATEGY_DRAIN, accounts: AccountView[] });
+        out.push(LaneView { strategy: STRATEGY_DRAIN, accounts: []AccountView() });
     }
     out
 }
@@ -365,10 +366,10 @@ impl SettingsValues {
     // Borg's defaults, before the host reports anything.
     pub fn defaults() -> SettingsValues {
         SettingsValues {
-            provider: u8[],
-            model: u8[],
-            effort: u8[],
-            efforts: u8[][],
+            provider: []u8(),
+            model: []u8(),
+            effort: []u8(),
+            efforts: [][]u8(),
             effort_optional: false,
             fast: false,
             ultrafast: false,
@@ -380,9 +381,9 @@ impl SettingsValues {
             steer_active: true,
             lanes: empty_lanes(),
             sign_in: tui_signin::SignIn::idle(),
-            custom_providers: CustomProvider[],
-            pinned_models: u8[][],
-            fallback_chain: u8[][],
+            custom_providers: []CustomProvider(),
+            pinned_models: [][]u8(),
+            fallback_chain: [][]u8(),
             fallback_editable: true,
             streaming_word: false,
             diff_expansion: 2,
@@ -391,8 +392,8 @@ impl SettingsValues {
             tool_click_inline: false,
             action_descriptors: true,
             show_done_at: false,
-            user_label: "user".bytes().copy(),
-            assistant_label: "borg".bytes().copy(),
+            user_label: "user".bytes().to_vec(),
+            assistant_label: "borg".bytes().to_vec(),
             ui_language: 0,
             cursor: 0,
             icons: .Unicode,
@@ -407,7 +408,7 @@ impl SettingsValues {
             notifications: 1,
             sound: 0,
             capture: CaptureValues {
-                target_workspace: u8[],
+                target_workspace: []u8(),
                 mode: 0,
                 hold_button: 0,
                 region_confirm: true,
@@ -419,15 +420,15 @@ impl SettingsValues {
                 hud: true,
                 scroll_switch: 0,
                 notifications: true,
-                screenshot_dir: u8[],
-                context_file: u8[],
-                context_command: u8[]
+                screenshot_dir: []u8(),
+                context_file: []u8(),
+                context_command: []u8()
             },
             keep_awake: 0,
             auto_copy: false,
-            lsp_summary: u8[],
-            mcp_summary: u8[],
-            remote_summary: u8[],
+            lsp_summary: []u8(),
+            mcp_summary: []u8(),
+            remote_summary: []u8(),
             utc_offset_s: 0
         }
     }
@@ -537,24 +538,24 @@ $copy pub enum SettingId {
 }
 
 pub struct Choice {
-    pub options: u8[][],
+    pub options: [][]u8,
     // NONE when no option is current.
     pub selected: u64,
-    pub disabled: bool[]
+    pub disabled: []bool
 }
 
 pub enum Control {
     Choice(Choice),
-    Text(u8[]),
-    Secret(u8[]),
-    Action(u8[])
+    Text([]u8),
+    Secret([]u8),
+    Action([]u8)
 }
 
 pub struct SettingRow {
     pub id: SettingId,
     pub section: u64,
-    pub label: u8[],
-    pub description: u8[],
+    pub label: []u8,
+    pub description: []u8,
     pub control: Control,
     pub enabled: bool
 }
@@ -577,20 +578,20 @@ pub enum Access: u8 {
 pub struct LoginRef {
     pub lane: u64,
     pub kind: AccountKind,
-    pub account: u8[]
+    pub account: []u8
 }
 
 pub struct KeyLogin {
     pub lane: u64,
     pub kind: AccountKind,
-    pub account: u8[],
-    pub key: u8[]
+    pub account: []u8,
+    pub key: []u8
 }
 
 // A browser sign-in; an empty account renews the login turns use now.
 pub struct Connect {
     pub lane: u64,
-    pub account: u8[]
+    pub account: []u8
 }
 
 $copy pub struct StrategyChange {
@@ -600,23 +601,23 @@ $copy pub struct StrategyChange {
 
 // A named key on a custom provider (`key` empty when switching or removing).
 pub struct CustomKey {
-    pub provider: u8[],
-    pub account: u8[],
-    pub key: u8[]
+    pub provider: []u8,
+    pub account: []u8,
+    pub key: []u8
 }
 
 // The provider draft to validate and write; `original` is the id it was saved under (empty for a
 // new provider). `replace_auth` says authentication in the draft was replaced or cleared.
 pub struct ProviderDraft {
-    pub original: u8[],
+    pub original: []u8,
     pub provider: CustomProvider,
     pub replace_auth: bool
 }
 
 // A preference write: `key` names it as the agent config does, `value` is its text form.
 pub struct ConfigChange {
-    pub key: u8[],
-    pub value: u8[]
+    pub key: []u8,
+    pub value: []u8
 }
 
 pub enum SettingsAction {
@@ -624,14 +625,14 @@ pub enum SettingsAction {
     // Ctrl+C on the first-run screen, which cannot close before a login exists.
     Quit,
     // Show a confirmation or error in the notice bar.
-    Notice(u8[]),
+    Notice([]u8),
     OpenModelPicker,
     OpenDictation,
     // Bring the running sign-in's view back.
     OpenSignIn,
     // Close the screen, then run this slash command.
-    RunCommand(u8[]),
-    SetEffort(u8[]),
+    RunCommand([]u8),
+    SetEffort([]u8),
     SetSpeed(Speed),
     SetAccess(Access),
     ConnectAccount(Connect),
@@ -641,17 +642,17 @@ pub enum SettingsAction {
     SetAccountStrategy(StrategyChange),
     RedeemBankedReset(LoginRef),
     SaveCustomProvider(ProviderDraft),
-    RemoveCustomProvider(u8[]),
+    RemoveCustomProvider([]u8),
     AddCustomKey(CustomKey),
     SwitchCustomKey(CustomKey),
     RemoveCustomKey(CustomKey),
-    SetPinnedModels(u8[][]),
-    SetModelFallback(u8[][]),
+    SetPinnedModels([][]u8),
+    SetModelFallback([][]u8),
     SetConfig(ConfigChange)
 }
 
 fn config(key: &str, value: &[u8]) -> SettingsAction {
-    .SetConfig(ConfigChange { key: key.bytes().copy(), value: value.copy() })
+    .SetConfig(ConfigChange { key: key.bytes().to_vec(), value: value.to_vec() })
 }
 
 fn config_bool(key: &str, on: bool) -> SettingsAction {
@@ -659,27 +660,27 @@ fn config_bool(key: &str, on: bool) -> SettingsAction {
 }
 
 fn config_num(key: &str, n: u64) -> SettingsAction {
-    mut v := u8[];
+    mut v := []u8();
     tui_term::push_dec(&mut v, n);
     config(key, &v)
 }
 
 // ---- text helpers ----
 
-fn txt(s: &str) -> u8[] {
-    s.bytes().copy()
+fn txt(s: &str) -> []u8 {
+    s.bytes().to_vec()
 }
 
-fn cat(parts: &[&[u8]]) -> u8[] {
-    mut out := u8[];
+fn cat(parts: &[&[u8]]) -> []u8 {
+    mut out := []u8();
     for p in parts {
         out.append(p);
     }
     out
 }
 
-fn dec(n: u64) -> u8[] {
-    mut out := u8[];
+fn dec(n: u64) -> []u8 {
+    mut out := []u8();
     tui_term::push_dec(&mut out, n);
     out
 }
@@ -696,8 +697,8 @@ fn has(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn lower(s: &[u8]) -> u8[] {
-    mut out := s.copy();
+fn lower(s: &[u8]) -> []u8 {
+    mut out := s.to_vec();
     for i in out.len() {
         if (out[i] >= b'A') && (out[i] <= b'Z') {
             out[i] = out[i] + 32;
@@ -706,15 +707,15 @@ fn lower(s: &[u8]) -> u8[] {
     out
 }
 
-fn dup(items: &u8[][]) -> u8[][] {
-    mut out := u8[][];
+fn dup(items: &[[]u8]) -> [][]u8 {
+    mut out := [][]u8();
     for item in items {
-        out.push(item.copy());
+        out.push(item.clone());
     }
     out
 }
 
-fn pop_char(s: &mut u8[]) {
+fn pop_char(s: &mut []u8) {
     if s.len() == 0 {
         return;
     }
@@ -725,7 +726,7 @@ fn pop_char(s: &mut u8[]) {
     s.truncate(end);
 }
 
-fn plural(count: u64, noun: &str) -> u8[] {
+fn plural(count: u64, noun: &str) -> []u8 {
     if count == 0 {
         return cat(&["no ".bytes(), noun.bytes(), "s".bytes()]);
     }
@@ -750,16 +751,16 @@ fn month(m: u64) -> &static str {
     "Dec"
 }
 
-fn two(n: u64) -> u8[] {
-    mut out := if n < 10 { txt("0") } else { u8[] };
+fn two(n: u64) -> []u8 {
+    mut out := if n < 10 { txt("0") } else { []u8() };
     out.append(&dec(n));
     out
 }
 
 // `08 Nov`, or `14:59 on 08 Nov` with the clock, in local time.
-fn when(unix_ms: u64, offset_s: i64, clock: bool) -> u8[] {
+fn when(unix_ms: u64, offset_s: i64, clock: bool) -> []u8 {
     d := time::date_time_at((unix_ms / 1000).i64() + offset_s, 0);
-    mut out := u8[];
+    mut out := []u8();
     if clock {
         out.append(&two(d.hour));
         out.push(b':');
@@ -803,7 +804,7 @@ pub fn usage_bar(used_percent: u64) -> string {
     out.append("] ");
     out.append(&dec(left));
     out.append("% left");
-    out.text()
+    out.to_text_lossy()
 }
 
 // When `at_ms` falls in local time: `yesterday|today|tomorrow HH:MM`, a weekday within the
@@ -814,7 +815,7 @@ pub fn local_when(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
     d := time::date_time_at(at, 0);
     days := local_day(at) - local_day(now);
     clock := cat(&[&two(d.hour), ":".bytes(), &two(d.minute)]);
-    mut out := u8[];
+    mut out := []u8();
     if days == -1 {
         out = cat(&["yesterday ".bytes(), &clock]);
     } else if days == 0 {
@@ -830,7 +831,7 @@ pub fn local_when(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
             out.append(&dec(d.year.max(0).u64()));
         }
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // How long until a limit resets, then when: `in 6d 3h (Sun 15:00)`, or `now (today 14:59)`.
@@ -849,29 +850,29 @@ pub fn reset_text(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
     } else {
         cat(&[&dec(minutes / 1440), "d ".bytes(), &dec(minutes % 1440 / 60), "h".bytes()])
     };
-    f"in {until.text()} ({when_text})"
+    f"in {until.to_text_lossy()} ({when_text})"
 }
 
 // `1,234,567`.
 pub fn fmt_count(n: u64) -> string {
     raw := dec(n);
-    mut out := u8[];
+    mut out := []u8();
     for i, c in &raw {
         if (i > 0) && ((raw.len() - i) % 3 == 0) {
             out.push(b',');
         }
         out.push(c);
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // The first letter upper-cased: `max` -> `Max`.
 pub fn title_case(s: &[u8]) -> string {
-    mut out := s.copy();
+    mut out := s.to_vec();
     if (out.len() != 0) && (out[0] >= b'a') && (out[0] <= b'z') {
         out[0] = out[0] - 32;
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // A login name the credential store and `~/.borg/accounts/<provider>/<name>` can carry: 1–40
@@ -901,7 +902,7 @@ pub const NAME_RULE: string = "login name must be 1-40 printable ASCII character
 
 // The first free `Profile N` among `names` (case-insensitive), the name a login gets when the
 // name field is left blank.
-pub fn default_name(names: &u8[][]) -> u8[] {
+pub fn default_name(names: &[[]u8]) -> []u8 {
     mut n: u64 = 1;
     loop {
         candidate := cat(&["Profile ".bytes(), &dec(n)]);
@@ -918,19 +919,19 @@ pub fn default_name(names: &u8[][]) -> u8[] {
     }
 }
 
-fn account_names(view: &LaneView) -> u8[][] {
-    mut out := u8[][];
+fn account_names(view: &LaneView) -> [][]u8 {
+    mut out := [][]u8();
     for a in &view.accounts {
-        if !a.env { out.push(a.name.copy()); }
+        if !a.env { out.push(a.name.clone()); }
     }
     out
 }
 
 // The name the next login takes: what was typed, or the first free default.
-fn named(view: &LaneView, typed: &[u8]) -> u8[] {
+fn named(view: &LaneView, typed: &[u8]) -> []u8 {
     t := typed.trim();
     if t.len() != 0 {
-        return t.copy();
+        return t.to_vec();
     }
     default_name(&account_names(view))
 }
@@ -940,7 +941,7 @@ fn left_percent(w: &UsageWindow) -> u64 {
 }
 
 // One short line per login: what each quota window has left, and banked resets.
-pub fn capacity(a: &AccountView) -> u8[] {
+pub fn capacity(a: &AccountView) -> []u8 {
     if a.kind == .ApiKey {
         return txt("API key · pay per use");
     }
@@ -948,9 +949,9 @@ pub fn capacity(a: &AccountView) -> u8[] {
         return txt("no quota reported");
     }
     if a.windows.len() == 0 {
-        return if a.usage_detail.len() != 0 { a.usage_detail.copy() } else { txt("no quota reported") };
+        return if a.usage_detail.len() != 0 { a.usage_detail.clone() } else { txt("no quota reported") };
     }
-    mut parts := u8[][];
+    mut parts := [][]u8();
     for w in &a.windows {
         parts.push(cat(&[&w.label, " ".bytes(), &dec(left_percent(w)), "%".bytes()]));
     }
@@ -961,8 +962,8 @@ pub fn capacity(a: &AccountView) -> u8[] {
 }
 
 // The focused login's full picture, with when each window resets.
-fn account_detail(a: &AccountView, offset_s: i64) -> u8[] {
-    mut text := u8[];
+fn account_detail(a: &AccountView, offset_s: i64) -> []u8 {
+    mut text := []u8();
     if a.usage && (a.windows.len() != 0) {
         for w in &a.windows {
             if text.len() != 0 {
@@ -1030,13 +1031,13 @@ fn removable(view: &LaneView, lane: u64, index: u64) -> bool {
     same > 1
 }
 
-fn env_pin(view: &LaneView, kind: AccountKind) -> u8[] {
+fn env_pin(view: &LaneView, kind: AccountKind) -> []u8 {
     for a in &view.accounts {
         if a.env && (a.kind == kind) {
-            return a.name.copy();
+            return a.name.clone();
         }
     }
-    u8[]
+    []u8()
 }
 
 fn active_removable(view: &LaneView, lane: u64) -> u64 {
@@ -1069,20 +1070,20 @@ fn usable_reset(a: &AccountView) -> bool {
 // ---- row builders ----
 
 fn row(id: SettingId, section: u64, label: &[u8], description: &[u8], control: Control) -> SettingRow {
-    SettingRow { id, section, label: label.copy(), description: description.copy(), control, enabled: true }
+    SettingRow { id, section, label: label.to_vec(), description: description.to_vec(), control, enabled: true }
 }
 
-fn options(items: &[&str]) -> u8[][] {
-    mut out := u8[][];
+fn options(items: &[&str]) -> [][]u8 {
+    mut out := [][]u8();
     for item in items {
-        out.push(item.bytes().copy());
+        out.push(item.bytes().to_vec());
     }
     out
 }
 
-fn choice_of(opts: u8[][], selected: u64) -> Control {
+fn choice_of(opts: [][]u8, selected: u64) -> Control {
     n := opts.len();
-    .Choice(Choice { options: opts, selected, disabled: bool[false; n] })
+    .Choice(Choice { options: opts, selected, disabled: []bool[false; n] })
 }
 
 fn choice(items: &[&str], selected: u64) -> Control {
@@ -1094,10 +1095,10 @@ fn toggle(on: bool) -> Control {
 }
 
 fn action(text: &[u8]) -> Control {
-    .Action(text.copy())
+    .Action(text.to_vec())
 }
 
-fn position(items: &u8[][], value: &[u8]) -> u64 {
+fn position(items: &[[]u8], value: &[u8]) -> u64 {
     for i, item in items {
         if item == value {
             return i;
@@ -1106,7 +1107,7 @@ fn position(items: &u8[][], value: &[u8]) -> u64 {
     NONE
 }
 
-fn response_languages() -> u8[][] {
+fn response_languages() -> [][]u8 {
     options(&["Auto", "English", "Simplified Chinese", "Traditional Chinese", "Spanish", "Portuguese (Brazil)", "French", "German", "Japanese", "Korean", "Russian", "Arabic"])
 }
 
@@ -1127,7 +1128,7 @@ fn response_language_code(index: u64) -> &static str {
     }
 }
 
-fn ui_languages() -> u8[][] {
+fn ui_languages() -> [][]u8 {
     options(&["Automatic", "English", "简体中文", "Español", "Русский"])
 }
 
@@ -1146,8 +1147,8 @@ fn refresh_rate(index: u64) -> u64 {
     rates[index.min(rates.len() - 1)]
 }
 
-fn refresh_labels() -> u8[][] {
-    mut out := u8[][];
+fn refresh_labels() -> [][]u8 {
+    mut out := [][]u8();
     for i in 7 {
         out.push(cat(&[&dec(refresh_rate(i)), " fps".bytes()]));
     }
@@ -1167,8 +1168,8 @@ fn alert_value(index: u64) -> &static str {
     if index == 0 { "off" } else if index == 2 { "always" } else { "unfocused" }
 }
 
-fn efforts_choice(efforts: &u8[][], current: &[u8], optional: bool) -> Control {
-    mut disabled := bool[];
+fn efforts_choice(efforts: &[[]u8], current: &[u8], optional: bool) -> Control {
+    mut disabled := []bool();
     for e in efforts {
         disabled.push(!optional && (e == "none"));
     }
@@ -1179,18 +1180,18 @@ fn either(cond: bool, a: &static str, b: &static str) -> &static str {
     if cond { a } else { b }
 }
 
-fn pick(cond: bool, a: &[u8], b: &[u8]) -> u8[] {
-    if cond { a.copy() } else { b.copy() }
+fn pick(cond: bool, a: &[u8], b: &[u8]) -> []u8 {
+    if cond { a.to_vec() } else { b.to_vec() }
 }
 
 // Every row outside the Providers pages, in display order (search results keep this order).
-fn setting_rows(v: &SettingsValues) -> SettingRow[] {
-    mut rows := SettingRow[];
-    mut model := u8[];
+fn setting_rows(v: &SettingsValues) -> []SettingRow {
+    mut rows := []SettingRow();
+    mut model := []u8();
     if (v.model.len() != 0) && (v.provider.len() != 0) {
         model = cat(&[&v.model, " · ".bytes(), &v.provider]);
     } else if v.model.len() != 0 {
-        model = v.model.copy();
+        model = v.model.clone();
     } else if v.provider.len() != 0 {
         model = cat(&["Default · ".bytes(), &v.provider]);
     } else {
@@ -1228,8 +1229,8 @@ fn setting_rows(v: &SettingsValues) -> SettingRow[] {
     rows.push(row(.ActionDescriptors, SECTION_TRANSCRIPT, "Action summaries", "Show the short line Borg writes before each tool call.", toggle(v.action_descriptors)));
     rows.push(row(.CompletionTimes, SECTION_TRANSCRIPT, "Completion times", "Show when each group of actions finished.", toggle(v.show_done_at)));
     rows.push(row(.UiLanguage, SECTION_APPEARANCE, "Interface language", "The language of menus, hints and labels.", choice_of(ui_languages(), v.ui_language)));
-    rows.push(row(.UserLabel, SECTION_NAMES, "Your name", "The name shown above your messages.", .Text(v.user_label.copy())));
-    rows.push(row(.AssistantLabel, SECTION_NAMES, "Borg's name", "The name shown above Borg's replies.", .Text(v.assistant_label.copy())));
+    rows.push(row(.UserLabel, SECTION_NAMES, "Your name", "The name shown above your messages.", .Text(v.user_label.clone())));
+    rows.push(row(.AssistantLabel, SECTION_NAMES, "Borg's name", "The name shown above Borg's replies.", .Text(v.assistant_label.clone())));
     rows.push(row(.Cursor, SECTION_APPEARANCE, "Cursor", "The shape of the text cursor in the message box.", choice(&["Underline", "Bar", "Block"], v.cursor)));
     rows.push(row(.Icons, SECTION_APPEARANCE, "Icons", "Pick the set that draws correctly in your terminal font. Used for the microphone, settings and search icons.",
         choice_of([tui_state::IconStyle::NerdFont.preview(), tui_state::IconStyle::Unicode.preview()], if v.icons == .Unicode { 1 } else { 0 })));
@@ -1253,7 +1254,7 @@ fn setting_rows(v: &SettingsValues) -> SettingRow[] {
     rows.push(row(.Remote, SECTION_SYSTEM, "Remote & pairing", "Pair a phone or another computer with this machine over borg-pair://v2, and see how it is reachable.",
         action(&pick(v.remote_summary.len() != 0, &v.remote_summary, "Pair a device"))));
     c := &v.capture;
-    rows.push(row(.CaptureTargetWorkspace, SECTION_CAPTURE, "Target workspace", "Live Borg workspace name or path for `borg capture` (blank = most recently active session).", .Text(c.target_workspace.copy())));
+    rows.push(row(.CaptureTargetWorkspace, SECTION_CAPTURE, "Target workspace", "Live Borg workspace name or path for `borg capture` (blank = most recently active session).", .Text(c.target_workspace.clone())));
     rows.push(row(.CaptureMode, SECTION_CAPTURE, "Capture mode", "Auto uses tap for still screenshot and hold for multi-frame burst; or lock to one mode.", choice(&["Auto (tap / hold)", "Still only", "Multi-frame"], c.mode)));
     rows.push(row(.CaptureHoldButton, SECTION_CAPTURE, "Hold button", "Mouse side button watched on Linux for tap-vs-hold detection.", choice(&["MouseForward", "MouseBack", "Off"], c.hold_button)));
     rows.push(row(.CaptureRegionConfirm, SECTION_CAPTURE, "Region confirm", "Off captures as soon as you release the drag; On keeps the selector confirmation step.", toggle(c.region_confirm)));
@@ -1265,21 +1266,21 @@ fn setting_rows(v: &SettingsValues) -> SettingRow[] {
     rows.push(row(.CaptureHud, SECTION_CAPTURE, "Recording HUD", "Show the floating Wayland recording HUD with thumbnail, live mic meter, and target session switcher.", toggle(c.hud)));
     rows.push(row(.CaptureScrollSwitch, SECTION_CAPTURE, "Scroll session switch", "Use the mouse wheel while recording to cycle between multiple open sessions in the target workspace.", choice(&["Anywhere while recording", "Hover HUD only", "Off"], c.scroll_switch)));
     rows.push(row(.CaptureNotifications, SECTION_CAPTURE, "Capture notifications", "Show desktop notifications while recording, transcribing, and sending (also fallback without HUD).", toggle(c.notifications)));
-    rows.push(row(.CaptureScreenshotDir, SECTION_CAPTURE, "Screenshot directory", "Where `borg capture` saves screenshots and multi-frame bursts (blank = default Screenshots dir).", .Text(c.screenshot_dir.copy())));
-    rows.push(row(.CaptureContextFile, SECTION_CAPTURE, "Context state file", "Optional live JSON/text file (e.g. game camera/coords/FPS) attached to captures; blank also checks <workspace>/.borg/capture-context.json.", .Text(c.context_file.copy())));
-    rows.push(row(.CaptureContextCommand, SECTION_CAPTURE, "Context hook command", "Optional shell command whose stdout is attached as structured capture context.", .Text(c.context_command.copy())));
+    rows.push(row(.CaptureScreenshotDir, SECTION_CAPTURE, "Screenshot directory", "Where `borg capture` saves screenshots and multi-frame bursts (blank = default Screenshots dir).", .Text(c.screenshot_dir.clone())));
+    rows.push(row(.CaptureContextFile, SECTION_CAPTURE, "Context state file", "Optional live JSON/text file (e.g. game camera/coords/FPS) attached to captures; blank also checks <workspace>/.borg/capture-context.json.", .Text(c.context_file.clone())));
+    rows.push(row(.CaptureContextCommand, SECTION_CAPTURE, "Context hook command", "Optional shell command whose stdout is attached as structured capture context.", .Text(c.context_command.clone())));
     rows
 }
 
 // The Providers overview: one row per lane saying which login it spends.
-fn overview_rows(v: &SettingsValues, out: &mut SettingRow[]) {
+fn overview_rows(v: &SettingsValues, out: &mut []SettingRow) {
     for lane in LANES {
         if lane >= v.lanes.len() {
             break;
         }
         view := &v.lanes[lane];
         n := view.accounts.len();
-        mut summary := u8[];
+        mut summary := []u8();
         mut active := NONE;
         for i, a in &view.accounts {
             if a.active && (active == NONE) {
@@ -1314,7 +1315,7 @@ fn strategy_hint(strategy: u64) -> &static str {
 }
 
 // One lane's page; rows for a kind of login the lane does not offer are absent.
-fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove: SettingId?, confirm_redeem: SettingId?, out: &mut SettingRow[]) {
+fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove: SettingId?, confirm_redeem: SettingId?, out: &mut []SettingRow) {
     view := &v.lanes[lane];
     label := lane_label(lane);
     out.push(row(.LaneBack, SECTION_PROVIDERS, "Back to providers", "Return to every provider.", action("‹ Providers")));
@@ -1363,8 +1364,8 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
                 next = 0;
             }
             mut desc := cat(&[&a.name, " · ".bytes(), &plural(a.banked_count, "banked reset"), " available.".bytes()]);
-            mut reason := u8[];
-            mut row_label := "Redeem banked reset".bytes().copy();
+            mut reason := []u8();
+            mut row_label := "Redeem banked reset".bytes().to_vec();
             if next != NONE {
                 b := &a.banked[next];
                 if b.label.len() != 0 {
@@ -1389,7 +1390,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
                     desc.append(" Currently ");
                     desc.append(&b.reason);
                     desc.push(b'.');
-                    reason = b.reason.copy();
+                    reason = b.reason.clone();
                 }
             }
             if usable {
@@ -1435,7 +1436,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
     if lane_subscription_keys(lane) {
         out.push(row(.LaneSaveKey(KeyAt { lane, kind: .Subscription }), SECTION_PROVIDERS, "Add subscription key",
             &cat(&["Press Enter, paste a ".bytes(), label.bytes(), " subscription key, and press Enter to save it as ".bytes(), &next_name, ". ".bytes(), hint.bytes(), "Stored only in Borg's credential store.".bytes()]),
-            .Secret(u8[])));
+            .Secret([]u8())));
     }
     if lane_api_keys(lane) {
         description := if lane_has_subscriptions(lane) {
@@ -1443,12 +1444,12 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
         } else {
             cat(&["Press Enter, paste a ".bytes(), label.bytes(), " API key, and press Enter to save and select it as ".bytes(), &next_name, ". ".bytes(), hint.bytes(), "Stored only in Borg's credential store.".bytes()])
         };
-        out.push(row(.LaneSaveKey(KeyAt { lane, kind: .ApiKey }), SECTION_PROVIDERS, "Add API key", &description, .Secret(u8[])));
+        out.push(row(.LaneSaveKey(KeyAt { lane, kind: .ApiKey }), SECTION_PROVIDERS, "Add API key", &description, .Secret([]u8())));
     }
     if lane_oauth(lane) || lane_subscription_keys(lane) || lane_api_keys(lane) {
         out.push(row(.LaneName(lane), SECTION_PROVIDERS, "Login name (optional)",
             &cat(&["Optional name for the next login, up to 40 printable characters. Leave blank to auto-name it ".bytes(), &default_name(&account_names(view)), ".".bytes()]),
-            .Text(typed_name.copy())));
+            .Text(typed_name.to_vec())));
     }
     active := active_removable(view, lane);
     if active != NONE {
@@ -1460,7 +1461,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
     }
 }
 
-fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut SettingRow[]) {
+fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut []SettingRow) {
     if v.pinned_models.len() == 0 {
         mut r := row(.ModelPin(NONE), SECTION_MODELS, "Pinned models", "No models pinned yet. Open the model picker and press Ctrl+P on a model to pin it here, first in every picker on this machine.", action("None"));
         r.enabled = false;
@@ -1477,8 +1478,8 @@ fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut Sett
     }
     for i, spec in chain {
         step := cat(&[&dec(i + 1), ". ".bytes(), spec]);
-        mut opts := u8[][];
-        mut disabled := bool[];
+        mut opts := [][]u8();
+        mut disabled := []bool();
         opts.push(step);
         disabled.push(true);
         if v.fallback_editable {
@@ -1499,17 +1500,17 @@ fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut Sett
         out.push(r);
     }
     if v.fallback_editable {
-        out.push(row(.FallbackNew, SECTION_MODELS, "New fallback", "A route to add at the end of the chain: a model id, `model@effort`, or `provider/model@effort`.", .Text(new_route.copy())));
+        out.push(row(.FallbackNew, SECTION_MODELS, "New fallback", "A route to add at the end of the chain: a model id, `model@effort`, or `provider/model@effort`.", .Text(new_route.to_vec())));
         out.push(row(.FallbackAdd, SECTION_MODELS, "Add fallback", "Append the route above to the chain. It is saved to the agent configuration, so sessions started afterwards use it.", action("Add")));
     }
 }
 
-fn provider_auth(p: &CustomProvider) -> u8[] {
+fn provider_auth(p: &CustomProvider) -> []u8 {
     if p.logins.len() > 0 {
-        mut active := u8[];
+        mut active := []u8();
         for l in &p.logins {
             if l.active {
-                active = l.name.copy();
+                active = l.name.clone();
                 break;
             }
         }
@@ -1528,12 +1529,12 @@ fn provider_auth(p: &CustomProvider) -> u8[] {
     txt("no API key")
 }
 
-fn format_label(p: &CustomProvider) -> u8[] {
-    if p.api_format == "anthropic".bytes() { return "Anthropic".bytes().copy(); }
-    "OpenAI".bytes().copy()
+fn format_label(p: &CustomProvider) -> []u8 {
+    if p.api_format == "anthropic".bytes() { return "Anthropic".bytes().to_vec(); }
+    "OpenAI".bytes().to_vec()
 }
 
-fn provider_list_rows(v: &SettingsValues, out: &mut SettingRow[]) {
+fn provider_list_rows(v: &SettingsValues, out: &mut []SettingRow) {
     for i, p in &v.custom_providers {
         auth := provider_auth(p);
         description := cat(&[&p.id, " · ".bytes(), &format_label(p), " · ".bytes(), &p.base_url, " · ".bytes(), &auth, " · ".bytes(), &dec(p.models.len()), " models. Enter to edit; changes apply after Save provider.".bytes()]);
@@ -1542,12 +1543,12 @@ fn provider_list_rows(v: &SettingsValues, out: &mut SettingRow[]) {
     out.push(row(.ProviderAdd, SECTION_PROVIDERS, "Add custom provider", "Connect any OpenAI-compatible endpoint: local servers, cloud APIs or your own gateway. No API key is required for an unauthenticated local server.", action("Add provider…")));
 }
 
-fn opt_num(n: u64) -> u8[] {
-    if n == 0 { u8[] } else { dec(n) }
+fn opt_num(n: u64) -> []u8 {
+    if n == 0 { []u8() } else { dec(n) }
 }
 
-fn masked(n: u64) -> u8[] {
-    mut out := u8[];
+fn masked(n: u64) -> []u8 {
+    mut out := []u8();
     for _ in n {
         out.append("•");
     }
@@ -1555,13 +1556,13 @@ fn masked(n: u64) -> u8[] {
 }
 
 // The provider form, or the model form inside it.
-fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: SettingId?, out: &mut SettingRow[]) {
+fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: SettingId?, out: &mut []SettingRow) {
     s := SECTION_PROVIDERS;
     if e.model_open {
         m := &e.model;
         out.push(row(.ProviderBack, s, "Back to provider", "Discard this model's unsaved changes and return to the provider form.", action("Cancel model edit")));
-        out.push(row(.ProviderModelId, s, "Model ID", "Exact upstream model ID, including any slashes. Borg exposes it as provider/model.", .Text(m.id.copy())));
-        out.push(row(.ProviderModelName, s, "Display name", "Optional friendly name for the model picker.", .Text(m.name.copy())));
+        out.push(row(.ProviderModelId, s, "Model ID", "Exact upstream model ID, including any slashes. Borg exposes it as provider/model.", .Text(m.id.clone())));
+        out.push(row(.ProviderModelName, s, "Display name", "Optional friendly name for the model picker.", .Text(m.name.clone())));
         out.push(row(.ProviderModelContext, s, "Context window", "Optional positive token count. Set the real limit so automatic compaction works correctly.", .Text(opt_num(m.context_window))));
         out.push(row(.ProviderModelOutput, s, "Maximum output", "Optional positive output-token limit supported by this endpoint.", .Text(opt_num(m.max_output))));
         out.push(row(.ProviderModelSave, s, "Keep model changes", "Keep this model in the provider draft. Save provider to write all changes to disk.", action("Keep model")));
@@ -1570,9 +1571,9 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
     }
     p := &e.provider;
     out.push(row(.ProviderBack, s, "Back to providers", "Discard the draft and return to configured providers. Nothing is written until Save provider.", action("Cancel provider edit")));
-    out.push(row(.ProviderId, s, "Provider ID", "Stable alias: letters, digits, hyphens or underscores. For example work or ollama. Built-in provider names are reserved.", .Text(p.id.copy())));
-    out.push(row(.ProviderName, s, "Display name", "Optional friendly connection name shown in model pickers.", .Text(p.name.copy())));
-    out.push(row(.ProviderEndpoint, s, "Base URL", "OpenAI- or Anthropic-compatible base URL, e.g. http://localhost:11434/v1, or a complete /chat/completions URL. No connection is made when saving.", .Text(p.base_url.copy())));
+    out.push(row(.ProviderId, s, "Provider ID", "Stable alias: letters, digits, hyphens or underscores. For example work or ollama. Built-in provider names are reserved.", .Text(p.id.clone())));
+    out.push(row(.ProviderName, s, "Display name", "Optional friendly connection name shown in model pickers.", .Text(p.name.clone())));
+    out.push(row(.ProviderEndpoint, s, "Base URL", "OpenAI- or Anthropic-compatible base URL, e.g. http://localhost:11434/v1, or a complete /chat/completions URL. No connection is made when saving.", .Text(p.base_url.clone())));
     out.push(row(.ProviderFormat, s, "API format", "Wire format the endpoint accepts. OpenAI uses Chat Completions; Anthropic uses Messages. Saving does not contact the endpoint.", choice(&["OpenAI", "Anthropic"], if p.api_format == "anthropic".bytes() { 1 } else { 0 })));
     // A saved provider keeps named keys like every other provider; a draft, or one whose key is
     // inline in the config file, edits the single key.
@@ -1597,17 +1598,17 @@ fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: Se
     }
 }
 
-fn key_row(e: &ProviderEditor, out: &mut SettingRow[]) {
+fn key_row(e: &ProviderEditor, out: &mut []SettingRow) {
     p := &e.provider;
-    value := if p.api_key.len() != 0 { p.api_key.copy() } else if !e.replace_auth && p.stored_key { txt("saved in credential store") } else { u8[] };
+    value := if p.api_key.len() != 0 { p.api_key.clone() } else if !e.replace_auth && p.stored_key { txt("saved in credential store") } else { []u8() };
     out.push(row(.ProviderKey, SECTION_PROVIDERS, "API key", "Paste a key for this provider. Blank keeps the saved key unless Clear authentication was used; saving then removes old keys and uses this key if present.", .Secret(value)));
 }
 
-fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: SettingId?, out: &mut SettingRow[]) {
+fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: SettingId?, out: &mut []SettingRow) {
     s := SECTION_PROVIDERS;
-    mut names := u8[][];
+    mut names := [][]u8();
     for i, l in &saved.logins {
-        names.push(l.name.copy());
+        names.push(l.name.clone());
         id := SettingId::ProviderLogin(i);
         mut description := txt(either(l.active, "Turns on this provider use this key now. Enter replaces its key.", "Enter makes this the key turns spend."));
         description.append(" Delete removes it.");
@@ -1616,7 +1617,7 @@ fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: Settin
     }
     out.push(row(.ProviderLoginName, s, "New login name",
         &cat(&["Optional name for the key below, up to 40 printable characters — letters, digits, spaces, and punctuation such as '.' or '@'. Leave it blank to call it ".bytes(), &default_name(&names), ".".bytes()]),
-        .Text(e.login_name.copy())));
+        .Text(e.login_name.clone())));
     out.push(row(.ProviderLoginKey, s, "Key to connect", "Paste the key here, then use the button below to add it under the name above. It is kept in Borg's credential store, never in a session or a journal.",
         .Secret(masked(e.login_key.char_count().min(24)))));
     out.push(row(.ProviderLoginSave, s, "Add API key", "Keep this key under the name above and select it. Takes effect at once; nothing else in the draft is saved.", action("Save API key")));
@@ -1627,22 +1628,22 @@ fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: Settin
 struct ProviderEditor {
     open: bool,
     // The id it was saved under; empty for a new provider.
-    original: u8[],
+    original: []u8,
     provider: CustomProvider,
     model_open: bool,
     // The model's id before this edit; empty for a new model.
-    model_original: u8[],
+    model_original: []u8,
     model: CustomModel,
     confirm_delete: bool,
     replace_auth: bool,
     // The next named key, typed on a saved provider's page.
-    login_name: u8[],
-    login_key: u8[]
+    login_name: []u8,
+    login_key: []u8
 }
 
 impl ProviderEditor {
     fn closed() -> ProviderEditor {
-        ProviderEditor { open: false, original: u8[], provider: empty_provider(), model_open: false, model_original: u8[], model: empty_model(), confirm_delete: false, replace_auth: false, login_name: u8[], login_key: u8[] }
+        ProviderEditor { open: false, original: []u8(), provider: empty_provider(), model_open: false, model_original: []u8(), model: empty_model(), confirm_delete: false, replace_auth: false, login_name: []u8(), login_key: []u8() }
     }
 }
 
@@ -1680,17 +1681,17 @@ pub struct SettingsScreen {
     // First run: the screen stays until some login exists.
     sign_in_required: bool,
     // Hit regions as last drawn, checked last first.
-    pub hits: Hit[],
+    pub hits: []Hit,
     section: u64,
     // Index into the visible rows.
     selected: u64,
     scroll: u64,
-    query: u8[],
+    query: []u8,
     editing: bool,
     edit_id: SettingId,
-    edit: u8[],
-    error: u8[],
-    accounts_error: u8[],
+    edit: []u8,
+    error: []u8,
+    accounts_error: []u8,
     // An open option list: its row and highlighted option.
     list: bool,
     list_id: SettingId,
@@ -1702,11 +1703,11 @@ pub struct SettingsScreen {
     remove_id: SettingId,
     redeem_armed: bool,
     redeem_id: SettingId,
-    pending: Pending[],
+    pending: []Pending,
     // A name typed for each lane's next login, kept between frames.
-    lane_names: u8[][],
+    lane_names: [][]u8,
     // The route being typed on the Models page.
-    new_route: u8[],
+    new_route: []u8,
     editor: ProviderEditor
 }
 
@@ -1722,7 +1723,7 @@ fn removal(v: &SettingsValues, id: SettingId) -> SettingsAction? {
                 return None;
             }
             a := &v.lanes[at.lane].accounts[at.index];
-            return Some(.RemoveAccount(LoginRef { lane: at.lane, kind: a.kind, account: a.name.copy() }));
+            return Some(.RemoveAccount(LoginRef { lane: at.lane, kind: a.kind, account: a.name.clone() }));
         },
         .LaneRemoveActive(lane) => {
             if lane >= v.lanes.len() {
@@ -1733,7 +1734,7 @@ fn removal(v: &SettingsValues, id: SettingId) -> SettingsAction? {
                 return None;
             }
             a := &v.lanes[lane].accounts[i];
-            return Some(.RemoveAccount(LoginRef { lane, kind: a.kind, account: a.name.copy() }));
+            return Some(.RemoveAccount(LoginRef { lane, kind: a.kind, account: a.name.clone() }));
         },
         _ => { return None; }
     }
@@ -1791,23 +1792,23 @@ fn parse_num(s: &[u8]) -> u64? {
 
 impl SettingsScreen {
     pub fn new() -> SettingsScreen {
-        mut names := u8[][];
+        mut names := [][]u8();
         for _ in LANES {
-            names.push(u8[]);
+            names.push([]u8());
         }
         SettingsScreen {
             values: SettingsValues::defaults(),
             sign_in_required: false,
-            hits: Hit[],
+            hits: []Hit(),
             section: 0,
             selected: 0,
             scroll: 0,
-            query: u8[],
+            query: []u8(),
             editing: false,
             edit_id: .Model,
-            edit: u8[],
-            error: u8[],
-            accounts_error: u8[],
+            edit: []u8(),
+            error: []u8(),
+            accounts_error: []u8(),
             list: false,
             list_id: .Model,
             list_at: 0,
@@ -1816,9 +1817,9 @@ impl SettingsScreen {
             remove_id: .Model,
             redeem_armed: false,
             redeem_id: .Model,
-            pending: Pending[],
+            pending: []Pending(),
             lane_names: names,
-            new_route: u8[],
+            new_route: []u8(),
             editor: ProviderEditor::closed()
         }
     }
@@ -1874,7 +1875,7 @@ impl SettingsScreen {
     }
 
     pub fn accounts_result(&mut self, error: &[u8]) {
-        self.accounts_error = error.copy();
+        self.accounts_error = error.to_vec();
     }
 
     // First run: closing would leave a session that cannot answer.
@@ -1901,7 +1902,7 @@ impl SettingsScreen {
 
     pub fn set_lane_name(&mut self, lane: u64, name: &[u8]) {
         if lane < self.lane_names.len() {
-            self.lane_names[lane] = name.trim().copy();
+            self.lane_names[lane] = name.trim().to_vec();
         }
     }
 
@@ -1926,7 +1927,7 @@ impl SettingsScreen {
             }
         }
         if picked {
-            self.start_edit(target, u8[]);
+            self.start_edit(target, []u8());
         }
         picked
     }
@@ -1947,7 +1948,7 @@ impl SettingsScreen {
     // The host saved the provider draft (`error` empty) or refused it.
     pub fn provider_saved(&mut self, error: &[u8]) {
         if error.len() != 0 {
-            self.error = error.copy();
+            self.error = error.to_vec();
             return;
         }
         self.editor = ProviderEditor::closed();
@@ -1972,9 +1973,9 @@ impl SettingsScreen {
 
     // The rows to show, with choices the host has not confirmed yet shown as chosen so a click
     // never appears to bounce back.
-    pub fn rows(&mut self, now_ms: u64) -> SettingRow[] {
+    pub fn rows(&mut self, now_ms: u64) -> []SettingRow {
         mut rows := setting_rows(&self.values);
-        mut providers := SettingRow[];
+        mut providers := []SettingRow();
         if self.editor.open {
             editor_rows(&self.editor, self.saved_provider(), self.armed_remove(), &mut providers);
         } else if (self.open_lane != NONE) && (self.open_lane < self.values.lanes.len()) {
@@ -2031,9 +2032,9 @@ impl SettingsScreen {
     }
 
     // Positions of the rows on screen: the current section, or every match of the search.
-    fn visible(&self, rows: &SettingRow[]) -> u64[] {
+    fn visible(&self, rows: &[SettingRow]) -> []u64 {
         q := lower(self.query.trim());
-        mut out := u64[];
+        mut out := []u64();
         for i, r in rows {
             show := if q.len() == 0 {
                 r.section == self.section
@@ -2047,7 +2048,7 @@ impl SettingsScreen {
         out
     }
 
-    fn selected_row(&self, rows: &SettingRow[]) -> u64 {
+    fn selected_row(&self, rows: &[SettingRow]) -> u64 {
         visible := self.visible(rows);
         if self.selected < visible.len() { visible[self.selected] } else { NONE }
     }
@@ -2077,7 +2078,7 @@ impl SettingsScreen {
         self.redeem_armed = false;
     }
 
-    fn move_selection(&mut self, rows: &SettingRow[], delta: i64) {
+    fn move_selection(&mut self, rows: &[SettingRow], delta: i64) {
         count := self.visible(rows).len();
         if count == 0 {
             return;
@@ -2120,7 +2121,7 @@ impl SettingsScreen {
         }
     }
 
-    fn choose(&mut self, r: &SettingRow, index: u64, now_ms: u64, out: &mut SettingsAction[]) {
+    fn choose(&mut self, r: &SettingRow, index: u64, now_ms: u64, out: &mut []SettingsAction) {
         self.list = false;
         if !r.enabled {
             return;
@@ -2174,16 +2175,16 @@ impl SettingsScreen {
 
     // The action that applies option `index` of a choice row.
     fn choice_action(&mut self, r: &SettingRow, index: u64) -> SettingsAction? {
-        mut option := u8[];
+        mut option := []u8();
         match &r.control {
-            .Choice(c) => { option = c.options[index].copy(); },
+            .Choice(c) => { option = c.options[index].clone(); },
             _ => { return None; }
         }
         on := index == 1;
         match r.id {
             .ProviderFormat => {
                 if self.editor.open {
-                    self.editor.provider.api_format = if index == 1 { "anthropic".bytes().copy() } else { "openai".bytes().copy() };
+                    self.editor.provider.api_format = if index == 1 { "anthropic".bytes().to_vec() } else { "openai".bytes().to_vec() };
                 }
                 return None;
             },
@@ -2225,7 +2226,7 @@ impl SettingsScreen {
         }
     }
 
-    fn close(&mut self, ctrl_c: bool, out: &mut SettingsAction[]) {
+    fn close(&mut self, ctrl_c: bool, out: &mut []SettingsAction) {
         if !self.blocks_close() {
             out.push(.Close);
         } else if ctrl_c {
@@ -2250,7 +2251,7 @@ impl SettingsScreen {
         view := &v.lanes[lane];
         typed := &self.lane_names[lane];
         // Renewing, or a first login, needs no name; another one does.
-        account := if !add { u8[] } else if subscriptions(view) > 0 { named(view, typed) } else { typed.trim().copy() };
+        account := if !add { []u8() } else if subscriptions(view) > 0 { named(view, typed) } else { typed.trim().to_vec() };
         Some(.ConnectAccount(Connect { lane, account }))
     }
 
@@ -2266,7 +2267,7 @@ impl SettingsScreen {
                 if a.active {
                     return None;
                 }
-                return Some(.SwitchAccount(LoginRef { lane: at.lane, kind: a.kind, account: a.name.copy() }));
+                return Some(.SwitchAccount(LoginRef { lane: at.lane, kind: a.kind, account: a.name.clone() }));
             },
             .LaneRedeemReset(at) => {
                 if (at.lane >= v.lanes.len()) || (at.index >= v.lanes[at.lane].accounts.len()) {
@@ -2276,7 +2277,7 @@ impl SettingsScreen {
                 if (a.kind != .Subscription) || !usable_reset(a) {
                     return None;
                 }
-                return Some(.RedeemBankedReset(LoginRef { lane: at.lane, kind: a.kind, account: a.name.copy() }));
+                return Some(.RedeemBankedReset(LoginRef { lane: at.lane, kind: a.kind, account: a.name.clone() }));
             },
             .LaneSignIn(lane) => { return self.sign_in_action(lane, true); },
             .LaneReSignIn(lane) => { return self.sign_in_action(lane, false); },
@@ -2292,7 +2293,7 @@ impl SettingsScreen {
                 match self.saved_provider() {
                     Some(p) => {
                         if i < p.logins.len() {
-                            return Some(.RemoveCustomKey(CustomKey { provider: p.id.copy(), account: p.logins[i].name.copy(), key: u8[] }));
+                            return Some(.RemoveCustomKey(CustomKey { provider: p.id.clone(), account: p.logins[i].name.clone(), key: []u8() }));
                         }
                     },
                     None => {}
@@ -2311,7 +2312,7 @@ impl SettingsScreen {
     }
 
     // Delete (or Backspace with nothing searched): the first press arms, the second removes.
-    fn remove_twice(&mut self, rows: &SettingRow[], out: &mut SettingsAction[]) {
+    fn remove_twice(&mut self, rows: &[SettingRow], out: &mut []SettingsAction) {
         at := self.selected_row(rows);
         if at == NONE {
             return;
@@ -2334,16 +2335,16 @@ impl SettingsScreen {
     fn start_edit(&mut self, id: SettingId, text: &[u8]) {
         self.editing = true;
         self.edit_id = id;
-        self.edit = text.copy();
+        self.edit = text.to_vec();
         self.error.clear();
     }
 
-    fn saved_logins(&self) -> u8[][] {
-        mut names := u8[][];
+    fn saved_logins(&self) -> [][]u8 {
+        mut names := [][]u8();
         match self.saved_provider() {
             Some(p) => {
                 for l in &p.logins {
-                    names.push(l.name.copy());
+                    names.push(l.name.clone());
                 }
             },
             None => {}
@@ -2352,7 +2353,7 @@ impl SettingsScreen {
     }
 
     // The provider form's buttons; true when `id` is one of them.
-    fn provider_action(&mut self, id: SettingId, out: &mut SettingsAction[]) -> bool {
+    fn provider_action(&mut self, id: SettingId, out: &mut []SettingsAction) -> bool {
         match id {
             .ProviderAdd => {
                 self.editor = ProviderEditor::closed();
@@ -2365,7 +2366,7 @@ impl SettingsScreen {
                 p := copy_provider(&self.values.custom_providers[i]);
                 self.editor = ProviderEditor::closed();
                 self.editor.open = true;
-                self.editor.original = p.id.copy();
+                self.editor.original = p.id.clone();
                 self.editor.provider = p;
             },
             .ProviderBack => {
@@ -2380,25 +2381,25 @@ impl SettingsScreen {
             },
             .ProviderLogin(i) => {
                 mut editing := false;
-                mut switch_provider := u8[];
-                mut switch_account := u8[];
+                mut switch_provider := []u8();
+                mut switch_account := []u8();
                 match self.saved_provider() {
                     Some(p) => {
                         if i < p.logins.len() {
                             if p.logins[i].active {
                                 editing = true;
                             } else {
-                                switch_provider = p.id.copy();
-                                switch_account = p.logins[i].name.copy();
+                                switch_provider = p.id.clone();
+                                switch_account = p.logins[i].name.clone();
                             }
                         }
                     },
                     None => {}
                 }
                 if editing {
-                    self.start_edit(id, u8[]);
+                    self.start_edit(id, []u8());
                 } else if switch_provider.len() != 0 {
-                    out.push(.SwitchCustomKey(CustomKey { provider: switch_provider, account: switch_account, key: u8[] }));
+                    out.push(.SwitchCustomKey(CustomKey { provider: switch_provider, account: switch_account, key: []u8() }));
                 }
                 return true;
             },
@@ -2407,12 +2408,12 @@ impl SettingsScreen {
                     out.push(.Notice(txt("Paste the key for that login first.")));
                     return true;
                 }
-                typed := self.editor.login_name.trim().copy();
+                typed := self.editor.login_name.trim().to_vec();
                 account := if typed.len() != 0 { typed } else { default_name(&self.saved_logins()) };
-                key := self.editor.login_key.trim().copy();
+                key := self.editor.login_key.trim().to_vec();
                 self.editor.login_name.clear();
                 self.editor.login_key.clear();
-                out.push(.AddCustomKey(CustomKey { provider: self.editor.original.copy(), account, key }));
+                out.push(.AddCustomKey(CustomKey { provider: self.editor.original.clone(), account, key }));
                 return true;
             },
             .ProviderClearAuth => {
@@ -2430,11 +2431,11 @@ impl SettingsScreen {
                     return false;
                 }
                 self.editor.model = copy_model(&self.editor.provider.models[i]);
-                self.editor.model_original = self.editor.model.id.copy();
+                self.editor.model_original = self.editor.model.id.clone();
                 self.editor.model_open = true;
             },
             .ProviderModelSave => {
-                id_text := self.editor.model.id.trim().copy();
+                id_text := self.editor.model.id.trim().to_vec();
                 if id_text.len() == 0 {
                     self.error = txt("Enter an upstream model ID.");
                     return true;
@@ -2463,12 +2464,12 @@ impl SettingsScreen {
                 self.editor.model_open = false;
             },
             .ProviderSave => {
-                out.push(.SaveCustomProvider(ProviderDraft { original: self.editor.original.copy(), provider: copy_provider(&self.editor.provider), replace_auth: self.editor.replace_auth }));
+                out.push(.SaveCustomProvider(ProviderDraft { original: self.editor.original.clone(), provider: copy_provider(&self.editor.provider), replace_auth: self.editor.replace_auth }));
                 return true;
             },
             .ProviderDelete => {
                 if self.editor.confirm_delete {
-                    out.push(.RemoveCustomProvider(self.editor.original.copy()));
+                    out.push(.RemoveCustomProvider(self.editor.original.clone()));
                 } else {
                     self.editor.confirm_delete = true;
                 }
@@ -2486,7 +2487,7 @@ impl SettingsScreen {
     }
 
     fn drop_draft_model(&mut self) {
-        original := self.editor.model_original.copy();
+        original := self.editor.model_original.clone();
         if original.len() == 0 {
             return;
         }
@@ -2500,7 +2501,7 @@ impl SettingsScreen {
         }
     }
 
-    fn activate(&mut self, r: &SettingRow, now_ms: u64, out: &mut SettingsAction[]) {
+    fn activate(&mut self, r: &SettingRow, now_ms: u64, out: &mut []SettingsAction) {
         if !r.enabled {
             return;
         }
@@ -2510,7 +2511,7 @@ impl SettingsScreen {
         }
         match r.id {
             .FallbackAdd => {
-                spec := self.new_route.trim().copy();
+                spec := self.new_route.trim().to_vec();
                 if spec.len() == 0 {
                     out.push(.Notice(txt("Type a model route to add, such as claude-opus-5-6@max.")));
                     return;
@@ -2628,21 +2629,21 @@ impl SettingsScreen {
     // Keeps the field open with what was typed and says what is wrong.
     fn fail_edit(&mut self, id: SettingId, message: &[u8], keep: &[u8]) {
         self.start_edit(id, keep);
-        self.error = message.copy();
+        self.error = message.to_vec();
     }
 
     // A provider-form field; false when `id` is not one.
     fn provider_edit(&mut self, id: SettingId, value: &[u8]) -> bool {
         bad_count := "Enter a positive token count, or leave blank.";
         e := &mut self.editor;
-        mut problem := u8[];
+        mut problem := []u8();
         match id {
-            .ProviderId => { e.provider.id = value.copy(); },
-            .ProviderName => { e.provider.name = value.copy(); },
-            .ProviderEndpoint => { e.provider.base_url = value.copy(); },
+            .ProviderId => { e.provider.id = value.to_vec(); },
+            .ProviderName => { e.provider.name = value.to_vec(); },
+            .ProviderEndpoint => { e.provider.base_url = value.to_vec(); },
             .ProviderKey => {
                 if value.len() != 0 {
-                    e.provider.api_key = value.copy();
+                    e.provider.api_key = value.to_vec();
                     e.replace_auth = true;
                 }
             },
@@ -2650,12 +2651,12 @@ impl SettingsScreen {
                 if (value.len() != 0) && !valid_login_name(value) {
                     problem = txt(NAME_RULE);
                 } else {
-                    e.login_name = value.copy();
+                    e.login_name = value.to_vec();
                 }
             },
             .ProviderLoginKey => {
                 if value.len() != 0 {
-                    e.login_key = value.copy();
+                    e.login_key = value.to_vec();
                 }
             },
             .ProviderModelId | .ProviderModelName | .ProviderModelContext | .ProviderModelOutput => {
@@ -2665,8 +2666,8 @@ impl SettingsScreen {
                     m := &mut e.model;
                     number := if value.len() == 0 { Some(0) } else { match parse_num(value) { Some(n) => if n > 0 { Some(n) } else { None }, None => None } };
                     match id {
-                        .ProviderModelId => { m.id = value.copy(); },
-                        .ProviderModelName => { m.name = value.copy(); },
+                        .ProviderModelId => { m.id = value.to_vec(); },
+                        .ProviderModelName => { m.name = value.to_vec(); },
                         .ProviderModelContext => {
                             match number {
                                 Some(n) => { m.context_window = n; },
@@ -2693,7 +2694,7 @@ impl SettingsScreen {
         true
     }
 
-    fn number_edit(&mut self, id: SettingId, value: &[u8], min: u64, max: u64, key: &str, out: &mut SettingsAction[]) {
+    fn number_edit(&mut self, id: SettingId, value: &[u8], min: u64, max: u64, key: &str, out: &mut []SettingsAction) {
         match parse_num(value) {
             Some(n) => {
                 if (n >= min) && (n <= max) {
@@ -2708,13 +2709,13 @@ impl SettingsScreen {
     }
 
     // Enter (or a click elsewhere) on the field being edited.
-    fn commit_edit(&mut self, out: &mut SettingsAction[]) {
+    fn commit_edit(&mut self, out: &mut []SettingsAction) {
         if !self.editing {
             return;
         }
         self.editing = false;
         id := self.edit_id;
-        value := self.edit.trim().copy();
+        value := self.edit.trim().to_vec();
         self.edit.clear();
         if self.provider_edit(id, &value) {
             return;
@@ -2727,7 +2728,7 @@ impl SettingsScreen {
             .ProviderLogin(i) => {
                 mut target := "".to_string();
                 match self.saved_provider() {
-                    Some(p) => { if i < p.logins.len() { target = p.logins[i].name.text(); } },
+                    Some(p) => { if i < p.logins.len() { target = p.logins[i].name.to_text_lossy(); } },
                     None => {}
                 }
                 if (target.len() == 0) || (value.len() == 0) {
@@ -2735,7 +2736,7 @@ impl SettingsScreen {
                     return;
                 }
                 self.error.clear();
-                out.push(.AddCustomKey(CustomKey { provider: self.editor.original.copy(), account: target.bytes().copy(), key: value }));
+                out.push(.AddCustomKey(CustomKey { provider: self.editor.original.clone(), account: target.bytes().to_vec(), key: value }));
             },
             .LaneSaveKey(k) => {
                 if value.len() == 0 {
@@ -2756,7 +2757,7 @@ impl SettingsScreen {
                     return;
                 }
                 kind := a.kind;
-                name := a.name.copy();
+                name := a.name.clone();
                 if value.len() == 0 {
                     self.fail_edit(id, &cat(&["Paste the new key for ".bytes(), &name, " and press Enter to save (Esc cancels).".bytes()]), "");
                     return;
@@ -2797,9 +2798,9 @@ impl SettingsScreen {
     // Pasted text goes to the field being edited. On a secret or replaceable-key row it opens
     // masked editing directly, so a pasted key never lands in the plain-text search box.
     pub fn paste(&mut self, text: &[u8], now_ms: u64) {
-        mut piece := u8[];
+        mut piece := []u8();
         for l in text.lines() {
-            piece = l.trim_end().copy();
+            piece = l.trim_end().to_vec();
             break;
         }
         if self.editing {
@@ -2835,8 +2836,8 @@ impl SettingsScreen {
         self.scroll = 0;
     }
 
-    pub fn handle_key(&mut self, k: &tui_term::KeyEvent, now_ms: u64) -> SettingsAction[] {
-        mut out := SettingsAction[];
+    pub fn handle_key(&mut self, k: &tui_term::KeyEvent, now_ms: u64) -> []SettingsAction {
+        mut out := []SettingsAction();
         if k.kind == .Release {
             return out;
         }
@@ -2961,8 +2962,8 @@ impl SettingsScreen {
 
     // Wheel moves the selection; a left press on `hit` (an index into `hits`) clicks. Hover
     // comes from the frame's hover target when the screen is drawn.
-    pub fn handle_mouse(&mut self, ev: &tui_term::MouseEvent, hit: u32?, now_ms: u64) -> SettingsAction[] {
-        mut out := SettingsAction[];
+    pub fn handle_mouse(&mut self, ev: &tui_term::MouseEvent, hit: u32?, now_ms: u64) -> []SettingsAction {
+        mut out := []SettingsAction();
         rows := self.rows(now_ms);
         match ev.kind {
             .ScrollUp => { self.move_selection(&rows, -1); },
@@ -2990,7 +2991,7 @@ impl SettingsScreen {
         }
     }
 
-    fn step_click(&mut self, rows: &SettingRow[], visible: &u64[], i: u64, forward: bool, now_ms: u64, out: &mut SettingsAction[]) {
+    fn step_click(&mut self, rows: &[SettingRow], visible: &[u64], i: u64, forward: bool, now_ms: u64, out: &mut []SettingsAction) {
         self.selected = i;
         if i < visible.len() {
             r := &rows[visible[i]];
@@ -3001,12 +3002,12 @@ impl SettingsScreen {
         }
     }
 
-    fn editing_row(&self, rows: &SettingRow[], index: u64) -> bool {
+    fn editing_row(&self, rows: &[SettingRow], index: u64) -> bool {
         visible := self.visible(rows);
         self.editing && (index < visible.len()) && (rows[visible[index]].id == self.edit_id)
     }
 
-    fn click(&mut self, target: Target?, rows: &SettingRow[], now_ms: u64, out: &mut SettingsAction[]) {
+    fn click(&mut self, target: Target?, rows: &[SettingRow], now_ms: u64, out: &mut []SettingsAction) {
         // Clicking away from the field being edited saves it, like a blur.
         if self.editing {
             mut inside := false;
@@ -3028,7 +3029,7 @@ impl SettingsScreen {
         list_open := self.list;
         list_id := self.list_id;
         self.list = false;
-        let Some(t) = target else {
+        Some(t) := target else {
             return;
         };
         match t {
@@ -3084,7 +3085,7 @@ impl SettingsScreen {
 
     // The hit index (into `hits`) of the hovered target after a redraw.
     fn hit_of(&self, target: Target?) -> u32? {
-        let Some(t) = target else {
+        Some(t) := target else {
             return None;
         };
         mut i := self.hits.len();
@@ -3225,7 +3226,7 @@ impl SettingsScreen {
             self.push_hit(list.x, y, list.w, .Row(index));
             label_style := if !r.enabled { tui_term::fg(tui_term::DARK_GRAY) } else if selected { bold(tui_term::WHITE) } else { tui_term::fg(tui_term::GRAY) };
             lx := put(grid, list.x, y, list_right, if selected { "▌ " } else { "  " }, tui_term::fg(tui_term::BORG_ORANGE));
-            mut label := r.label.copy();
+            mut label := r.label.clone();
             if self.query.len() != 0 {
                 label.append("  ");
             }
@@ -3255,22 +3256,22 @@ impl SettingsScreen {
         }
         at := self.selected_row(&rows);
         (description, description_style) := if self.error.len() != 0 {
-            (self.error.copy(), tui_term::fg(tui_term::LIGHT_RED))
+            (self.error.clone(), tui_term::fg(tui_term::LIGHT_RED))
         } else if self.accounts_error.len() != 0 {
-            (self.accounts_error.copy(), tui_term::fg(tui_term::LIGHT_RED))
+            (self.accounts_error.clone(), tui_term::fg(tui_term::LIGHT_RED))
         } else if self.editing {
             (txt("Type, then Enter to save · Esc to cancel"), tui_term::fg(tui_term::GRAY))
         } else if at != NONE {
-            (rows[at].description.copy(), tui_term::fg(tui_term::GRAY))
+            (rows[at].description.clone(), tui_term::fg(tui_term::GRAY))
         } else {
-            (u8[], tui_term::fg(tui_term::GRAY))
+            ([]u8(), tui_term::fg(tui_term::GRAY))
         };
         lines := wrap(&description, (content.w.max(2) - 2).u64());
         band := (footer_y.max(description_y + 1) - (description_y + 1)).u64();
         room := if lines.len() > band.max(1) - 1 { band } else { band.max(1) - 1 };
         truncated := lines.len() > room;
         for i in lines.len().min(room) {
-            text := if truncated && (i + 1 == room) { cat(&[&first_chars(&lines[i], (content.w.max(3) - 3).u64()), "…".bytes()]) } else { lines[i].copy() };
+            text := if truncated && (i + 1 == room) { cat(&[&first_chars(&lines[i], (content.w.max(3) - 3).u64()), "…".bytes()]) } else { lines[i].clone() };
             put(grid, content.x + 2, description_y + 1 + i.u16(), content_right, &text, description_style);
         }
 
@@ -3290,7 +3291,7 @@ impl SettingsScreen {
             options(&["↑↓ move", "←→ change", "Enter select", "Tab next section", "type to search", "Esc close"])
         };
         error := notice_is_error(notice);
-        shown_notice := if notice.len() == 0 { u8[] } else { cat(&[either(error, "✗ ", "✓ ").bytes(), notice]) };
+        shown_notice := if notice.len() == 0 { []u8() } else { cat(&[either(error, "✗ ", "✓ ").bytes(), notice]) };
         notice_w := if shown_notice.len() == 0 { 0 } else { tui_term::text_width(&shown_notice) + 3 };
         mut shown := keys;
         while (shown.len() > 1) && (tui_term::text_width(&shown.join(" · ")) + notice_w > area.w.u64()) {
@@ -3341,7 +3342,7 @@ impl SettingsScreen {
                         x += w + 1;
                     }
                 } else {
-                    current := if c.selected < c.options.len() { c.options[c.selected].copy() } else { txt("Choose") };
+                    current := if c.selected < c.options.len() { c.options[c.selected].clone() } else { txt("Choose") };
                     value := cat(&[" ".bytes(), &current, " ▾ ".bytes()]);
                     w := tui_term::text_width(&value).u16();
                     start := right.max(w + 4) - (w + 4);
@@ -3381,12 +3382,12 @@ impl SettingsScreen {
             _ => {}
         }
         // Text and Secret fields.
-        mut value := u8[];
+        mut value := []u8();
         mut secret := false;
         match &r.control {
-            .Text(v) => { value = v.copy(); },
+            .Text(v) => { value = v.clone(); },
             .Secret(v) => {
-                value = v.copy();
+                value = v.clone();
                 secret = true;
             },
             _ => {}
@@ -3396,9 +3397,9 @@ impl SettingsScreen {
         } else if secret {
             txt("••••••••")
         } else {
-            value.copy()
+            value.clone()
         };
-        typed := if secret { masked(self.edit.char_count()) } else { self.edit.copy() };
+        typed := if secret { masked(self.edit.char_count()) } else { self.edit.clone() };
         (text, style) := if editing {
             (cat(&[" ".bytes(), &typed, " ".bytes()]), st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0))
         } else {
@@ -3417,7 +3418,7 @@ impl SettingsScreen {
     }
 
     fn render_list(&mut self, grid: &mut tui_term::CellGrid, r: &SettingRow, y: u16, list: tui_term::Rect, bottom: u16, hovered: &(Target?)) {
-        let Control::Choice(c) = &r.control else {
+        Control::Choice(c) := &r.control else {
             return;
         };
         mut width: u64 = 10;
@@ -3515,8 +3516,8 @@ fn put(grid: &mut tui_term::CellGrid, x: u16, y: u16, right: u16, text: &[u8], s
     grid.put_text(x, y, right, text, s)
 }
 
-fn repeat(piece: &str, n: u64) -> u8[] {
-    mut out := u8[];
+fn repeat(piece: &str, n: u64) -> []u8 {
+    mut out := []u8();
     for _ in n {
         out.append(piece);
     }
@@ -3524,22 +3525,22 @@ fn repeat(piece: &str, n: u64) -> u8[] {
 }
 
 // The first `n` characters of `s`.
-fn first_chars(s: &[u8], n: u64) -> u8[] {
+fn first_chars(s: &[u8], n: u64) -> []u8 {
     mut i: u64 = 0;
     mut k: u64 = 0;
     while (i < s.len()) && (k < n) {
         i += tui_term::decode_utf8(s, i).len.max(1);
         k += 1;
     }
-    s[0..i.min(s.len())].copy()
+    s[0..i.min(s.len())].to_vec()
 }
 
 // `s` cut to `w` cells, ending in `…` when cut.
-fn fit(s: &[u8], w: u64) -> u8[] {
+fn fit(s: &[u8], w: u64) -> []u8 {
     if tui_term::text_width(s) <= w {
-        return s.copy();
+        return s.to_vec();
     }
-    mut out := u8[];
+    mut out := []u8();
     mut used: u64 = 0;
     mut i: u64 = 0;
     while i < s.len() {
@@ -3558,26 +3559,26 @@ fn fit(s: &[u8], w: u64) -> u8[] {
 }
 
 // Words wrapped to `width` cells; a word longer than a line is split.
-fn wrap(text: &[u8], width: u64) -> u8[][] {
+fn wrap(text: &[u8], width: u64) -> [][]u8 {
     w := width.max(1);
-    mut lines := u8[][];
-    mut line := u8[];
+    mut lines := [][]u8();
+    mut line := []u8();
     mut line_w: u64 = 0;
     for word in text.split_whitespace() {
-        mut piece := word.copy();
+        mut piece := word.to_vec();
         mut pw := tui_term::text_width(&piece);
         if (line_w != 0) && (line_w + 1 + pw > w) {
-            lines.push(line.replace(u8[]));
+            lines.push(mem::replace(&mut line, []u8()));
             line_w = 0;
         }
         while pw > w {
             head := first_cells(&piece, w);
             if line_w != 0 {
-                lines.push(line.replace(u8[]));
+                lines.push(mem::replace(&mut line, []u8()));
                 line_w = 0;
             }
-            lines.push(head.copy());
-            piece = piece[head.len()..piece.len()].copy();
+            lines.push(head.clone());
+            piece = piece[head.len()..piece.len()].to_vec();
             pw = tui_term::text_width(&piece);
         }
         if line_w != 0 {
@@ -3593,7 +3594,7 @@ fn wrap(text: &[u8], width: u64) -> u8[][] {
     lines
 }
 
-fn first_cells(s: &[u8], w: u64) -> u8[] {
+fn first_cells(s: &[u8], w: u64) -> []u8 {
     mut used: u64 = 0;
     mut i: u64 = 0;
     while i < s.len() {
@@ -3605,7 +3606,7 @@ fn first_cells(s: &[u8], w: u64) -> u8[] {
         used += cw;
         i += d.len.max(1);
     }
-    s[0..i.min(s.len())].copy()
+    s[0..i.min(s.len())].to_vec()
 }
 
 // A notice reads as an error by its first word.

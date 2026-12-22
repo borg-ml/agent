@@ -23,8 +23,8 @@ pub struct DetectedEndpoints {
     pub tailscale_online: bool,
     pub tailscale_ip: string,
     pub tailscale_dns: string,
-    pub tailscale_peers: TailscalePeer[],
-    pub lan_ips: string[]
+    pub tailscale_peers: []TailscalePeer,
+    pub lan_ips: []string
 }
 
 pub fn empty() -> DetectedEndpoints {
@@ -32,38 +32,38 @@ pub fn empty() -> DetectedEndpoints {
         tailscale_online: false,
         tailscale_ip: "".to_string(),
         tailscale_dns: "".to_string(),
-        tailscale_peers: TailscalePeer[],
-        lan_ips: string[]
+        tailscale_peers: []TailscalePeer(),
+        lan_ips: []string()
     }
 }
 
 pub fn clone_endpoints(ep: &DetectedEndpoints) -> DetectedEndpoints {
-    mut peers := TailscalePeer[];
+    mut peers := []TailscalePeer();
     for p in &ep.tailscale_peers {
         peers.push(TailscalePeer {
-            hostname: p.hostname.bytes().text(),
-            dns_name: p.dns_name.bytes().text(),
-            os: p.os.bytes().text(),
-            ip: p.ip.bytes().text(),
+            hostname: p.hostname.bytes().to_text_lossy(),
+            dns_name: p.dns_name.bytes().to_text_lossy(),
+            os: p.os.bytes().to_text_lossy(),
+            ip: p.ip.bytes().to_text_lossy(),
             online: p.online,
             same_owner: p.same_owner
         });
     }
-    mut lans := string[];
+    mut lans := []string();
     for ip in &ep.lan_ips {
-        lans.push(ip.bytes().text());
+        lans.push(ip.bytes().to_text_lossy());
     }
     DetectedEndpoints {
         tailscale_online: ep.tailscale_online,
-        tailscale_ip: ep.tailscale_ip.bytes().text(),
-        tailscale_dns: ep.tailscale_dns.bytes().text(),
+        tailscale_ip: ep.tailscale_ip.bytes().to_text_lossy(),
+        tailscale_dns: ep.tailscale_dns.bytes().to_text_lossy(),
         tailscale_peers: peers,
         lan_ips: lans
     }
 }
 
-fn ascii_lower(s: &[u8]) -> u8[] {
-    mut out := u8[];
+fn ascii_lower(s: &[u8]) -> []u8 {
+    mut out := []u8();
     for b in s {
         if (b >= b'A') && (b <= b'Z') {
             out.push(b + 32);
@@ -117,7 +117,7 @@ pub fn parse_ipv4(s: &[u8]) -> (u64, u64, u64, u64)? {
 
 // True for Tailscale CGNAT IPv4 (100.64.0.0/10).
 pub fn is_tailscale_ipv4(ip: &[u8]) -> bool {
-    let Some(q) = parse_ipv4(ip) else {
+    Some(q) := parse_ipv4(ip) else {
         return false;
     };
     (a, b, _, _) := q;
@@ -126,7 +126,7 @@ pub fn is_tailscale_ipv4(ip: &[u8]) -> bool {
 
 // True for RFC1918 private LAN IPv4 (10/8, 172.16/12, 192.168/16).
 pub fn is_lan_ipv4(ip: &[u8]) -> bool {
-    let Some(q) = parse_ipv4(ip) else {
+    Some(q) := parse_ipv4(ip) else {
         return false;
     };
     (a, b, _, _) := q;
@@ -178,24 +178,24 @@ pub fn format_host_port(host: &[u8], port: u64) -> string {
     }
     has_colon := contains_bytes(t, b":");
     if has_colon && !t.starts_with(b"[") {
-        return f"[{t.text()}]:{port}";
+        return f"[{t.to_text_lossy()}]:{port}";
     }
-    f"{t.text()}:{port}"
+    f"{t.to_text_lossy()}:{port}"
 }
 
-fn push_unique(list: &mut string[], item: &str) {
+fn push_unique(list: &mut []string, item: &str) {
     for x in list {
         if x == item {
             return;
         }
     }
-    list.push(item.bytes().text());
+    list.push(item.bytes().to_text_lossy());
 }
 
 fn jstr(v: &json::Value, key: &str) -> string {
     match v.get(key) {
         Some(f) => match f.as_str() {
-            Some(s) => s.bytes().text(),
+            Some(s) => s.bytes().to_text_lossy(),
             None => "".to_string()
         },
         None => "".to_string()
@@ -210,16 +210,16 @@ fn jbool(v: &json::Value, key: &str) -> bool {
 }
 
 fn first_ipv4_in_array(v: &json::Value, key: &str) -> string {
-    let Some(arr_v) = v.get(key) else {
+    Some(arr_v) := v.get(key) else {
         return "".to_string();
     };
-    let Some(arr) = arr_v.as_array() else {
+    Some(arr) := arr_v.as_array() else {
         return "".to_string();
     };
     for it in arr {
-        if let Some(s) = it.as_str() {
+        if Some(s) := it.as_str() {
             if parse_ipv4(s.bytes()).is_some() {
-                return s.bytes().text();
+                return s.bytes().to_text_lossy();
             }
         }
     }
@@ -229,14 +229,14 @@ fn first_ipv4_in_array(v: &json::Value, key: &str) -> string {
 // Parses `tailscale status --json` output into `ep`.
 pub fn parse_tailscale_status_json(raw: &[u8], ep: &mut DetectedEndpoints) {
     doc := match json::parse(raw) {
-        v: json::Value => v,
-        e: json::Error => { return; }
+        Ok(v) => v,
+        Err(e) => { return; }
     };
     state := jstr(&doc, "BackendState");
     ep.tailscale_online = state == "Running";
     mut owner: i64 = 0;
-    if let Some(self_v) = doc.get("Self") {
-        if let Some(id) = self_v.get("UserID") { owner = id.as_i64() ?? 0; }
+    if Some(self_v) := doc.get("Self") {
+        if Some(id) := self_v.get("UserID") { owner = id.as_i64() ?? 0; }
         ip := first_ipv4_in_array(self_v, "TailscaleIPs");
         if ip.len() > 0 {
             ep.tailscale_ip = ip;
@@ -249,8 +249,8 @@ pub fn parse_tailscale_status_json(raw: &[u8], ep: &mut DetectedEndpoints) {
     if ep.tailscale_ip.len() == 0 {
         ep.tailscale_ip = first_ipv4_in_array(&doc, "TailscaleIPs");
     }
-    if let Some(peers_v) = doc.get("Peer") {
-        if let Some(entries) = peers_v.as_object() {
+    if Some(peers_v) := doc.get("Peer") {
+        if Some(entries) := peers_v.as_object() {
             for e in entries {
                 p := &e.value;
                 ip := first_ipv4_in_array(p, "TailscaleIPs");
@@ -275,16 +275,16 @@ pub fn parse_tailscale_status_json(raw: &[u8], ep: &mut DetectedEndpoints) {
 
 // Parses `ip -4 -o addr show up scope global` on Linux.
 // Line shape: `2: eno1    inet 192.168.0.161/24 brd 192.168.0.255 scope global ...`
-pub fn parse_linux_ip_addr(raw: &[u8], out: &mut string[]) {
+pub fn parse_linux_ip_addr(raw: &[u8], out: &mut []string) {
     for line in raw.split_byte(b'\n') {
         t := line.trim();
         if t.len() == 0 {
             continue;
         }
-        mut toks := u8[][];
+        mut toks := [][]u8();
         for tok in t.split_byte(b' ') {
             if tok.len() > 0 {
-                toks.push(tok.copy());
+                toks.push(tok.to_vec());
             }
         }
         if toks.len() < 4 {
@@ -313,16 +313,16 @@ pub fn parse_linux_ip_addr(raw: &[u8], out: &mut string[]) {
 }
 
 // Parses `ifconfig` on macOS.
-pub fn parse_macos_ifconfig(raw: &[u8], out: &mut string[]) {
-    mut cur_iface := u8[];
+pub fn parse_macos_ifconfig(raw: &[u8], out: &mut []string) {
+    mut cur_iface := []u8();
     for line in raw.split_byte(b'\n') {
         if line.len() == 0 {
             continue;
         }
         if (line[0] != b' ') && (line[0] != b'\t') {
             cur_iface = match line.find(":") {
-                Some(c) => line[..c].copy(),
-                None => u8[]
+                Some(c) => line[..c].to_vec(),
+                None => []u8()
             };
             continue;
         }
@@ -345,15 +345,15 @@ pub fn parse_macos_ifconfig(raw: &[u8], out: &mut string[]) {
 }
 
 // Parses `ipconfig` on Windows.
-pub fn parse_windows_ipconfig(raw: &[u8], out: &mut string[]) {
-    mut cur_iface := u8[];
+pub fn parse_windows_ipconfig(raw: &[u8], out: &mut []string) {
+    mut cur_iface := []u8();
     for line in raw.split_byte(b'\n') {
         t := line.trim();
         if t.len() == 0 {
             continue;
         }
         if (line[0] != b' ') && (line[0] != b'\t') && t.ends_with(b":") {
-            cur_iface = t[..t.len() - 1].copy();
+            cur_iface = t[..t.len() - 1].to_vec();
             continue;
         }
         if is_virtual_iface(&cur_iface) {
@@ -363,12 +363,12 @@ pub fn parse_windows_ipconfig(raw: &[u8], out: &mut string[]) {
         if !contains_bytes(&lo, b"ipv4") {
             continue;
         }
-        let Some(colon) = t.find(":") else {
+        Some(colon) := t.find(":") else {
             continue;
         };
         mut val := t[colon + 1..].trim();
         // Strip "(Preferred)" suffix if present.
-        if let Some(lp) = val.find("(") {
+        if Some(lp) := val.find("(") {
             val = val[..lp].trim();
         }
         if is_lan_ipv4(val) {
@@ -377,7 +377,7 @@ pub fn parse_windows_ipconfig(raw: &[u8], out: &mut string[]) {
     }
 }
 
-fn run_small(argv: &u8[][]) -> u8[]? {
+fn run_small(argv: &[[]u8]) -> ([]u8)? {
     cap := ffi_sys::run_capture_timeout(argv, None, 262144, 16384, 1500) ?? return None;
     if (cap.state != ffi_sys::BORG_PROC_EXITED) || (cap.code != 0) {
         return None;
@@ -399,24 +399,24 @@ pub fn device_ip(ep: &DetectedEndpoints, name: &[u8]) -> string? {
         end := dns.find(".") ?? dns.len();
         if (wanted != p.ip.bytes()) && (wanted != ascii_lower(p.hostname.bytes())) && (wanted != dns) && (wanted != dns[..end]) { continue; }
         if (found.len() != 0) || !p.same_owner || !p.online || !is_tailscale_ipv4(p.ip.bytes()) || (p.ip == ep.tailscale_ip) { return None; }
-        found = p.ip.bytes().text();
+        found = p.ip.bytes().to_text_lossy();
     }
     if found.len() == 0 { return None; }
     Some(found)
 }
 
 fn detect_tailscale(ep: &mut DetectedEndpoints) {
-    mut bins := u8[][];
+    mut bins := [][]u8();
     if borg_paths::windows() {
-        bins.push(b"tailscale.exe".copy());
-        bins.push(b"C:\\Program Files\\Tailscale\\tailscale.exe".copy());
+        bins.push(b"tailscale.exe".to_vec());
+        bins.push(b"C:\\Program Files\\Tailscale\\tailscale.exe".to_vec());
     } else {
-        bins.push(b"tailscale".copy());
-        bins.push(b"/Applications/Tailscale.app/Contents/MacOS/Tailscale".copy());
+        bins.push(b"tailscale".to_vec());
+        bins.push(b"/Applications/Tailscale.app/Contents/MacOS/Tailscale".to_vec());
     }
     for bin in &bins {
-        argv := u8[][bin.copy(), b"status".copy(), b"--json".copy()];
-        if let Some(out) = run_small(&argv) {
+        argv := [][]u8[bin.clone(), b"status".to_vec(), b"--json".to_vec()];
+        if Some(out) := run_small(&argv) {
             parse_tailscale_status_json(&out, ep);
             if ep.tailscale_online || (ep.tailscale_ip.len() > 0) {
                 return;
@@ -427,19 +427,19 @@ fn detect_tailscale(ep: &mut DetectedEndpoints) {
 
 fn detect_lan(ep: &mut DetectedEndpoints) {
     if borg_paths::windows() {
-        argv := u8[][b"ipconfig.exe".copy()];
-        if let Some(out) = run_small(&argv) {
+        argv := [][]u8[b"ipconfig.exe".to_vec()];
+        if Some(out) := run_small(&argv) {
             parse_windows_ipconfig(&out, &mut ep.lan_ips);
         }
         return;
     }
-    linux_argv := u8[][b"ip".copy(), b"-4".copy(), b"-o".copy(), b"addr".copy(), b"show".copy(), b"up".copy(), b"scope".copy(), b"global".copy()];
-    if let Some(out) = run_small(&linux_argv) {
+    linux_argv := [][]u8[b"ip".to_vec(), b"-4".to_vec(), b"-o".to_vec(), b"addr".to_vec(), b"show".to_vec(), b"up".to_vec(), b"scope".to_vec(), b"global".to_vec()];
+    if Some(out) := run_small(&linux_argv) {
         parse_linux_ip_addr(&out, &mut ep.lan_ips);
         return;
     }
-    mac_argv := u8[][b"ifconfig".copy()];
-    if let Some(out) = run_small(&mac_argv) {
+    mac_argv := [][]u8[b"ifconfig".to_vec()];
+    if Some(out) := run_small(&mac_argv) {
         parse_macos_ifconfig(&out, &mut ep.lan_ips);
     }
 }
@@ -458,8 +458,8 @@ pub fn resolve_pairing_hints(listen_spec: &[u8], bound_port: u64, ep: &DetectedE
     if bound_port == 0 {
         return ("".to_string(), "".to_string());
     }
-    mut explicit_host := u8[];
-    if let Some(parts) = net_tunnel::split_host_port(listen_spec) {
+    mut explicit_host := []u8();
+    if Some(parts) := net_tunnel::split_host_port(listen_spec) {
         (h, _) := parts;
         if !is_wildcard_host(&h) {
             explicit_host = h;

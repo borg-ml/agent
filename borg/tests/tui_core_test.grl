@@ -17,7 +17,7 @@ fn check(st: &mut Stats, name: &[u8], ok: bool) {
         st.passed += 1;
     } else {
         st.failed += 1;
-        println(f"FAIL {name.text()}");
+        println(f"FAIL {name.to_text_lossy()}");
     }
 }
 
@@ -41,7 +41,7 @@ fn count(hay: &[u8], needle: &[u8]) -> u64 {
 
 fn grid(st: &mut Stats) {
     mut g := tui_term::CellGrid::new(10, 4);
-    mut out := u8[];
+    mut out := []u8();
     first := g.render(&mut out);
     check(st, "first frame paints every cell", first == 40);
     out.clear();
@@ -77,7 +77,7 @@ fn grid(st: &mut Stats) {
     out.clear();
     check(st, "after the repaint the grid is idle", g.render(&mut out) == 0);
 
-    mut sgr := u8[];
+    mut sgr := []u8();
     tui_term::push_sgr_delta(&mut sgr, Some(tui_term::fg(tui_term::RED)), tui_term::fg_attrs(tui_term::RED, tui_term::ATTR_UNDERLINE));
     check(st, "adding an attribute emits only that attribute", sgr == "\x1b[4m");
     sgr.clear();
@@ -86,45 +86,45 @@ fn grid(st: &mut Stats) {
 }
 
 fn modes(st: &mut Stats) {
-    mut enter := u8[];
+    mut enter := []u8();
     tui_term::enter_modes(&mut enter, true);
     check(st, "enter sequence", enter == "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[4 q\x1b[>31u");
-    mut exit := u8[];
+    mut exit := []u8();
     tui_term::exit_modes(&mut exit, true);
     check(st, "exit sequence", exit == "\x1b[<u\x1b[0 q\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l");
     // Step by step, exit is enter reversed with each switch undone.
     steps := tui_term::mode_steps(true);
-    mut reversed := u8[];
+    mut reversed := []u8();
     mut i := steps.len();
     while i > 0 {
         i -= 1;
         tui_term::push_mode(&mut reversed, steps[i], false);
     }
     check(st, "exit undoes enter in reverse order", reversed == exit);
-    mut inline := u8[];
+    mut inline := []u8();
     tui_term::enter_modes(&mut inline, false);
     check(st, "inline viewport keeps the main screen", inline.find("1049").is_none());
     check(st, "dumb terminals refuse the rich TUI", !tui_term::rich_tui_allowed("dumb", "") && !tui_term::rich_tui_allowed("xterm", "off") && tui_term::rich_tui_allowed("xterm-kitty", ""));
 }
 
-fn parse_all(bytes: &[u8]) -> tui_term::TermEvent[] {
+fn parse_all(bytes: &[u8]) -> []tui_term::TermEvent {
     mut p := tui_term::InputParser::new();
-    mut evs := tui_term::TermEvent[];
+    mut evs := []tui_term::TermEvent();
     p.feed(bytes, &mut evs);
     return evs;
 }
 
 // Feeds one byte per chunk.
-fn parse_bytewise(bytes: &[u8]) -> tui_term::TermEvent[] {
+fn parse_bytewise(bytes: &[u8]) -> []tui_term::TermEvent {
     mut p := tui_term::InputParser::new();
-    mut evs := tui_term::TermEvent[];
+    mut evs := []tui_term::TermEvent();
     for k in bytes.len() {
         p.feed(bytes[k..k + 1], &mut evs);
     }
     return evs;
 }
 
-fn one_key(evs: &tui_term::TermEvent[], code: tui_term::KeyCode, mods: u8, kind: tui_term::KeyKind) -> bool {
+fn one_key(evs: &[tui_term::TermEvent], code: tui_term::KeyCode, mods: u8, kind: tui_term::KeyKind) -> bool {
     return (evs.len() == 1) && key_is(&evs[0], code, mods, kind);
 }
 
@@ -142,7 +142,7 @@ fn focus_is(ev: &tui_term::TermEvent, on: bool) -> bool {
     }
 }
 
-fn one_mouse(evs: &tui_term::TermEvent[], kind: tui_term::MouseKind, button: tui_term::MouseButton, x: u16, y: u16, mods: u8) -> bool {
+fn one_mouse(evs: &[tui_term::TermEvent], kind: tui_term::MouseKind, button: tui_term::MouseButton, x: u16, y: u16, mods: u8) -> bool {
     if evs.len() != 1 {
         return false;
     }
@@ -221,7 +221,7 @@ fn input(st: &mut Stats) {
     check(st, "focus in and out", (focus.len() == 2) && focus_is(&focus[0], true) && focus_is(&focus[1], false));
 
     mut p := tui_term::InputParser::new();
-    mut evs := tui_term::TermEvent[];
+    mut evs := []tui_term::TermEvent();
     p.feed("\x1b", &mut evs);
     check(st, "lone ESC waits for more bytes", (evs.len() == 0) && p.has_pending());
     p.flush(&mut evs);
@@ -251,7 +251,7 @@ fn has_span(line: &tui_markdown::StyledLine, text: &[u8], style: tui_term::Style
     return false;
 }
 
-fn find_line(lines: &tui_markdown::StyledLine[], text: &[u8]) -> u64? {
+fn find_line(lines: &[tui_markdown::StyledLine], text: &[u8]) -> u64? {
     for i, l in lines {
         if l.plain() == text {
             return Some(i);
@@ -301,7 +301,7 @@ fn markdown(st: &mut Stats) {
 
 fn diff(st: &mut Stats) {
     src := "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n let a = 1;\n-let b = 2;\n+let b = 3;\n";
-    mut lines := tui_markdown::StyledLine[];
+    mut lines := []tui_markdown::StyledLine();
     tui_markdown::render_diff(src, 80, &mut lines);
     check(st, "diff rows (headers hidden)", lines.len() == 5);
     check(st, "file header", lines[0].plain() == "x.rs");
@@ -312,10 +312,10 @@ fn diff(st: &mut Stats) {
     check(st, "removed marker", has_span(&lines[3], "−", tui_term::Style { fg: tui_term::LIGHT_RED, bg: tui_term::DIFF_REMOVED_BG, attrs: tui_term::ATTR_BOLD }) && (lines[3].fill == tui_term::DIFF_REMOVED_BG));
     check(st, "added marker", has_span(&lines[4], "+", tui_term::Style { fg: tui_term::LIGHT_GREEN, bg: tui_term::DIFF_ADDED_BG, attrs: tui_term::ATTR_BOLD }) && (lines[4].fill == tui_term::DIFF_ADDED_BG));
     check(st, "diff text highlighted by extension", has_span(&lines[4], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_ADDED_BG, attrs: 0 }));
-    mut narrow := tui_markdown::StyledLine[];
+    mut narrow := []tui_markdown::StyledLine();
     tui_markdown::render_diff("@@ -1 +1 @@\n+abcdefghijklmnop\n", 24, &mut narrow);
     check(st, "wrapped diff row continues with ┊", (narrow.len() == 3) && narrow[2].plain().starts_with("          │ ┊ ") && (narrow[1].width() <= 24));
-    mut bare := tui_markdown::StyledLine[];
+    mut bare := []tui_markdown::StyledLine();
     tui_markdown::render_diff("+new\n-old\n", 40, &mut bare);
     check(st, "diff without hunks has a bare marker gutter", (bare.len() == 2) && (bare[0].plain() == "+ new") && (bare[1].plain() == "− old"));
 }
@@ -461,14 +461,14 @@ fn composer(st: &mut Stats) {
     c.delete_forward();
     check(st, "delete removes the whole grapheme", c.text == "ab");
     c.cursor = c.text.len();
-    big := u8[120; 1500];
-    c.paste_chip(big.copy(), 1);
+    big := []u8[120; 1500];
+    c.paste_chip(big.clone(), 1);
     check(st, "long paste collapses into a token", (c.text == "ab[Pasted text #1 · 1 line]") && (c.attachments.len() == 1));
     c.insert(" end");
     c.cursor = 28;
     check(st, "backspace at a token end removes it", c.backspace() && (c.text == "ab end") && (c.attachments.len() == 0));
     c.cursor = 2;
-    c.paste_chip(big.copy(), 1);
+    c.paste_chip(big.clone(), 1);
     sent := c.submit();
     check(st, "submit expands pasted text", (sent.len() == 2 + 1500 + 4) && c.is_empty());
     check(st, "submit records history", (c.history.len() == 1) && c.history_prev() && (c.text == "ab[Pasted text #2 · 1 line] end"));

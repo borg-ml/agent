@@ -46,8 +46,8 @@ fn now() -> u64 {
     rt_daemon::mono_ms()
 }
 
-fn cstring(text: &[u8]) -> u8[] {
-    mut out := text.copy();
+fn cstring(text: &[u8]) -> []u8 {
+    mut out := text.to_vec();
     out.push(0);
     out
 }
@@ -65,23 +65,23 @@ fn repo_root() -> string {
 
 fn absolute(path: &[u8]) -> string {
     if path.starts_with(b"/") {
-        return path.text();
+        return path.to_text_lossy();
     }
     match fs::current_dir() {
-        p: fs::Path => {
-            return f"{p.show()}/{path.text()}";
+        Ok(p) => {
+            return f"{p.show()}/{path.to_text_lossy()}";
         },
-        e: fs::Error => {
-            return path.text();
+        Err(e) => {
+            return path.to_text_lossy();
         }
     }
 }
 
 fn rm_rf(path: &[u8]) {
-    argv := [b"rm".copy(), b"-rf".copy(), path.copy()];
+    argv := [b"rm".to_vec(), b"-rf".to_vec(), path.to_vec()];
     match process::run(&argv) {
-        o: process::Output => {},
-        e: process::Error => {}
+        Ok(o) => {},
+        Err(e) => {}
     }
 }
 
@@ -107,7 +107,7 @@ fn write_text(path: &str, text: &str) {
 }
 
 fn read_text(path: &str) -> string {
-    (fs::read(path.bytes()) ?? u8[]).to_text_lossy()
+    (fs::read(path.bytes()) ?? []u8()).to_text_lossy()
 }
 
 fn set_env(name: &str, value: &[u8]) {
@@ -121,7 +121,7 @@ fn set_env(name: &str, value: &[u8]) {
 fn get_env(name: &[u8]) -> string {
     for e in process::environment_entries() {
         if (e.len() > name.len()) && (e[name.len()] == '=') && (e[0..name.len()] == name) {
-            return e[name.len() + 1..].text();
+            return e[name.len() + 1..].to_text_lossy();
         }
     }
     "".to_string()
@@ -142,7 +142,7 @@ fn daemon_cfg(root: &str, mock: &str) -> rt_daemon::DaemonConfig {
     c.provider_base = mock.to_string();
     c.workspace = f"{root}/ws";
     c.worker_script = absolute(f"{repo_root()}/python/borg_worker.py".bytes());
-    mut env := prov_types::Header[];
+    mut env := []prov_types::Header();
     env.push(hdr("HOME", &f"{root}/home"));
     env.push(hdr("BORG_HOME", &f"{root}/home/.borg"));
     env.push(hdr("BORG_CLAUDE_CONFIG_DIR", &f"{root}/home/.claude"));
@@ -168,7 +168,7 @@ fn write_claude_login(root: &str, expires_ms: u64) {
 }
 
 fn start_script(path: &str) -> (prov_router::Child, string) {
-    mut argv := string[];
+    mut argv := []string();
     argv.push("python3".to_string());
     argv.push(path.to_string());
     mut child := prov_router::spawn_child(&argv, b"").expect("spawn_child succeeds");
@@ -178,15 +178,15 @@ fn start_script(path: &str) -> (prov_router::Child, string) {
 }
 
 // Every request the mock provider saw.
-fn seen(mock: &str) -> json::Value[] {
-    req := prov_types::HttpRequest { method: "GET".to_string(), url: f"{mock}/_seen", headers: prov_types::Header[], body: "".to_string() };
-    mut out := json::Value[];
+fn seen(mock: &str) -> []json::Value {
+    req := prov_types::HttpRequest { method: "GET".to_string(), url: f"{mock}/_seen", headers: []prov_types::Header(), body: "".to_string() };
+    mut out := []json::Value();
     mut conn := prov_router::send(&req, &prov_router::default_limits()) ?? return out;
-    body := conn.read_body() ?? u8[];
+    body := conn.read_body() ?? []u8();
     conn.close();
     doc := prov_types::parse_json(&body) ?? return out;
-    if let Some(list) = doc.get("seen") {
-        if let Some(items) = list.as_array() {
+    if Some(list) := doc.get("seen") {
+        if Some(items) := list.as_array() {
             for it in items {
                 out.push(prov_types::json_clone(it));
             }
@@ -208,7 +208,7 @@ fn sub(v: &json::Value, key: &[u8]) -> json::Value {
 }
 
 fn last_of(v: &json::Value) -> string {
-    if let Some(items) = v.as_array() && let Some(last) = items.last() {
+    if Some(items) := v.as_array() && Some(last) := items.last() {
         return json::to_text(last);
     }
     "".to_string()
@@ -241,11 +241,11 @@ fn journal(d: &rt_daemon::Daemon, raw: &[u8]) -> Journal {
     mut j := Journal { thinking: "".to_string(), collapsed: false, timed: false, duration_ms: 0, text: "".to_string() };
     u := borg_types::Uuid::from_slice(raw) ?? return j;
     sid := borg_types::SessionId { uuid: u };
-    rows := rt_durable::restore_blocks(&d.store, &sid) ?? rt_durable::JournalBlock[];
+    rows := rt_durable::restore_blocks(&d.store, &sid) ?? []rt_durable::JournalBlock();
     for jb in &rows {
         match &jb.block {
             .Thinking(tb) => {
-                j.thinking = tb.text.bytes().text();
+                j.thinking = tb.text.bytes().to_text_lossy();
                 j.collapsed = tb.collapsed;
                 j.timed = match &tb.duration_ms { Some(x) => { j.duration_ms = x.u64(); true }, None => false };
             },
@@ -315,8 +315,8 @@ fn test_thinking(t: &mut Tally, mock: &str) {
     d.submit_prompt(si, b"And now a quick answer.", false);
     check(t, spin_idle(&mut d, si, 20000), "thinking: second turn completed");
     all := seen(mock);
-    mut token := json::Value[];
-    mut turns := json::Value[];
+    mut token := []json::Value();
+    mut turns := []json::Value();
     for k in all.len() {
         if k < base {
             continue;
@@ -459,7 +459,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     label := text_at(&ctx, b"turn_billing");
     check(t, label == "GLM Coding Plan · old", f"keyed turn: running turn keeps its billing label after a switch ({label})");
     check(t, spin_idle(&mut d, si, 8000), "keyed turn: turn completes after mid-turn switch");
-    mut auths := string[];
+    mut auths := []string();
     for i in base..seen(mock).len() {
         e := &seen(mock)[i];
         if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"TURN_KEY_PROBE") {
@@ -534,7 +534,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
         clabel := text_at(&cctx, b"turn_billing");
         check(t, clabel == "KeyCo · old", f"keyed turn: custom running turn keeps its billing label ({clabel})");
         check(t, spin_idle(&mut d, csi, 8000), "keyed turn: custom turn completes after active key change");
-        mut cauths := string[];
+        mut cauths := []string();
         for i in cbase..seen(mock).len() {
             e := &seen(mock)[i];
             if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"TURN_KEY_PROBE") {
@@ -580,7 +580,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     mut mvbase := seen(mock).len();
     d.submit_prompt(mv_si, b"VIBE_ROTATE_ONE", false);
     check(t, spin_idle(&mut d, mv_si, 8000), "keyed turn: mistral first rotated turn completes");
-    mut mv_auths := string[];
+    mut mv_auths := []string();
     for i in mvbase..seen(mock).len() {
         e := &seen(mock)[i];
         if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"VIBE_ROTATE_ONE") {
@@ -591,7 +591,7 @@ fn test_keyed_turn_login(t: &mut Tally, mock: &str) {
     mvbase = seen(mock).len();
     d.submit_prompt(mv_si, b"VIBE_ROTATE_TWO", false);
     check(t, spin_idle(&mut d, mv_si, 8000), "keyed turn: mistral second rotated turn completes");
-    mv_auths = string[];
+    mv_auths = []string();
     for i in mvbase..seen(mock).len() {
         e := &seen(mock)[i];
         if text_at(e, b"path").starts_with("/v1/chat/completions") && contains(text_at(e, b"body").bytes(), b"VIBE_ROTATE_TWO") {
@@ -615,8 +615,8 @@ fn test_narration(t: &mut Tally, mock: &str) {
     d.submit_prompt(si, b"NARRATION_PROBE: read the plan and report.", false);
     check(t, spin_idle(&mut d, si, 20000), "narration: turn completed");
     mut order := "".to_string();
-    if let Some(u) = borg_types::Uuid::from_slice(&raw) {
-        rows := rt_durable::restore_blocks(&d.store, &borg_types::SessionId { uuid: u }) ?? rt_durable::JournalBlock[];
+    if Some(u) := borg_types::Uuid::from_slice(&raw) {
+        rows := rt_durable::restore_blocks(&d.store, &borg_types::SessionId { uuid: u }) ?? []rt_durable::JournalBlock();
         for jb in &rows {
             match &jb.block {
                 .Thinking(tb) => {
@@ -635,7 +635,7 @@ fn test_narration(t: &mut Tally, mock: &str) {
     want := "thinking[Weighing the plan.\n\n]message[Two options:\n\n1. Read the plan\n2. Report back\n\nReading the plan now.]tool[get_plan]message[The plan is empty; checking the goal.]tool[get_goal]message[The goal is unset, so I am wrapping up.\n\n]message[Done.]";
     check(t, order == want, f"narration: narration and text before a call are shown in full as messages in step order, once each, reasoning alone stays Thinking ({order})");
     all := seen(mock);
-    mut turns := json::Value[];
+    mut turns := []json::Value();
     for k in all.len() {
         if (k >= base) && text_at(&all[k], b"path").starts_with("/v1/messages") {
             turns.push(body_of(&all[k]));
@@ -648,7 +648,7 @@ fn test_narration(t: &mut Tally, mock: &str) {
         check(t, contains(sys.bytes(), b"with `send_user_message` or a `runtime_exec` call's `say` field") && contains(tools.bytes(), b"\"say\""), "narration: the model is told to send user text with send_user_message or say, and runtime_exec offers say");
         mut replayed := "".to_string();
         msgs_v := sub(&turns[1], b"messages");
-        if let Some(msgs) = msgs_v.as_array() {
+        if Some(msgs) := msgs_v.as_array() {
             for m in msgs {
                 if text_at(m, b"role") == "assistant" {
                     replayed = json::to_text(m);
@@ -656,15 +656,15 @@ fn test_narration(t: &mut Tally, mock: &str) {
             }
         }
         check(t, contains(replayed.bytes(), b"CAQSIQoRCBQYAjgBQgluYXJyYXRpb24SDLUexWYLtKlbA/2Pzg==") && contains(replayed.bytes(), b"Reading the plan now.") && !contains(replayed.bytes(), b"\"type\":\"text\""), f"narration: replayed to Claude as the signed thinking block, with no text copy ({replayed})");
-        mut results := string[];
+        mut results := []string();
         for turn in &turns {
             msgs := sub(turn, b"messages");
-            if let Some(last) = msgs.at(msgs.len() - 1) {
+            if Some(last) := msgs.at(msgs.len() - 1) {
                 results.push(json::to_text(last));
             }
         }
-        after_narration := if results.len() == 3 { results[1].bytes().text() } else { "".to_string() };
-        after_text := if results.len() == 3 { results[2].bytes().text() } else { "".to_string() };
+        after_narration := if results.len() == 3 { results[1].bytes().to_text_lossy() } else { "".to_string() };
+        after_text := if results.len() == 3 { results[2].bytes().to_text_lossy() } else { "".to_string() };
         check(t, contains(after_narration.bytes(), b"did not reach the user as you wrote it") && contains(after_narration.bytes(), b"Reading the plan now."), f"narration: the call's result tells the model the user saw only the summary, and quotes it ({after_narration})");
         check(t, !contains(after_text.bytes(), b"did not reach the user"), f"narration: plain text before a call adds no note ({after_text})");
     }
@@ -674,7 +674,7 @@ fn test_narration(t: &mut Tally, mock: &str) {
 
 // ---- borg.control over the PQC tunnel ------------------------------------------------------------
 
-fn msg_hello() -> u8[] {
+fn msg_hello() -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::HelloBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_proto_min(&mut b, 2).expect("set_proto_min succeeds");
@@ -682,10 +682,10 @@ fn msg_hello() -> u8[] {
     m.set_platform(&mut b, borg_proto::Platform(borg_proto::PLATFORM_DESKTOP)).expect("set_platform succeeds");
     m.set_client_version(&mut b, b"parity").expect("set_client_version succeeds");
     b.finish(borg_proto::Kind::Hello.u8().u64()).expect("finish succeeds");
-    b.bytes().copy()
+    b.bytes().to_vec()
 }
 
-fn invoke_frame(cmd: &[u8], action: &str, payload: &str, sid: &[u8]) -> u8[] {
+fn invoke_frame(cmd: &[u8], action: &str, payload: &str, sid: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::InvokeExtensionBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_client_cmd_id(&mut b, cmd).expect("set_client_cmd_id succeeds");
@@ -696,10 +696,10 @@ fn invoke_frame(cmd: &[u8], action: &str, payload: &str, sid: &[u8]) -> u8[] {
         m.set_session_id(&mut b, sid).expect("set_session_id succeeds");
     }
     b.finish(borg_proto::Kind::InvokeExtension.u8().u64()).expect("finish succeeds");
-    b.bytes().copy()
+    b.bytes().to_vec()
 }
 
-fn set_goal_frame(sid: &[u8], objective: &[u8]) -> u8[] {
+fn set_goal_frame(sid: &[u8], objective: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::ControlGoalBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_client_cmd_id(&mut b, &rt_daemon::new_uuid()).expect("set_client_cmd_id succeeds");
@@ -707,7 +707,7 @@ fn set_goal_frame(sid: &[u8], objective: &[u8]) -> u8[] {
     m.set_action(&mut b, borg_proto::GoalAction(borg_proto::GOAL_ACTION_SET)).expect("set_action succeeds");
     m.set_objective(&mut b, objective).expect("set_objective succeeds");
     b.finish(borg_proto::Kind::ControlGoal.u8().u64()).expect("finish succeeds");
-    b.bytes().copy()
+    b.bytes().to_vec()
 }
 
 struct Ctl {
@@ -722,7 +722,7 @@ fn ctl_open(root: &str, d: &mut rt_daemon::Daemon) -> Ctl {
     ca := f"{root}/direct-ca.pem";
     fs::write(ca.bytes(), &d.tls_cert_pem) ?? ();
     cctx := net_tunnel::tls_client_ctx(ca.bytes(), b"").expect("tls_client_ctx succeeds");
-    mut raw := fs::read(f"{root}/cfg/device.key".bytes()) ?? u8[];
+    mut raw := fs::read(f"{root}/cfg/device.key".bytes()) ?? []u8();
     mut h := ffi_crypto::PtrOut { val: 0 };
     unsafe {
         ffi_crypto::borg_identity_deserialize_private(&raw, &mut h);
@@ -730,7 +730,7 @@ fn ctl_open(root: &str, d: &mut rt_daemon::Daemon) -> Ctl {
     for i in raw.len() {
         raw[i] = 0;
     }
-    keys := net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: h.val, psk: fs::read(f"{root}/cfg/psk".bytes()) ?? u8[], server_public: fs::read(f"{root}/cfg/host.pub".bytes()) ?? u8[], host_id: u8[], root_sha256: u8[] };
+    keys := net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: h.val, psk: fs::read(f"{root}/cfg/psk".bytes()) ?? []u8(), server_public: fs::read(f"{root}/cfg/host.pub".bytes()) ?? []u8(), host_id: []u8(), root_sha256: []u8() };
     c := net_tunnel::TunnelClient::connect(f"127.0.0.1:{d.direct_port()}".bytes(), cctx, b"127.0.0.1", &keys, 3000).expect("connect succeeds");
     mut ctl := Ctl { c, identity: h.val, cctx, welcomed: false };
     mut deadline := now() + 10000;
@@ -743,7 +743,7 @@ fn ctl_open(root: &str, d: &mut rt_daemon::Daemon) -> Ctl {
     while !ctl.welcomed && (now() < deadline) {
         ctl.c.step();
         d.step(5);
-        while let Some(f) = ctl.c.tunnel().recv() {
+        while Some(f) := ctl.c.tunnel().recv() {
             if f.kind.u64() == borg_proto::Kind::Welcome.u8().u64() {
                 ctl.welcomed = true;
             }
@@ -761,12 +761,12 @@ fn ctl_close(ctl: &mut Ctl) {
 }
 
 // A BlobChunkEvt of transfer `cmd`: its data and the transfer's total length.
-fn chunk_of(lane: u64, payload: &[u8], cmd: &[u8]) -> (u8[], u64)? {
+fn chunk_of(lane: u64, payload: &[u8], cmd: &[u8]) -> ([]u8, u64)? {
     m := borg_proto::BlobChunkEvt::decode(lane, payload) ?? return None;
     if m.transfer_id() != cmd {
         return None;
     }
-    Some((m.data().copy(), m.total_len()))
+    Some((m.data().to_vec(), m.total_len()))
 }
 
 // The status of the CommandAck for `cmd`.
@@ -781,7 +781,7 @@ fn ack_of(lane: u64, payload: &[u8], cmd: &[u8]) -> u16? {
 fn user_cell_ack_fields(lane: u64, payload: &[u8], cmd: &[u8]) -> (u16, string)? {
     a := borg_proto::CommandAck::decode(lane, payload) ?? return None;
     if a.client_cmd_id() != cmd { return None; }
-    Some((a.status().u16(), a.message_bytes().text()))
+    Some((a.status().u16(), a.message_bytes().to_text_lossy()))
 }
 
 // One `borg.user_cell` call: its CommandAck status and message (no blob on refusal).
@@ -795,17 +795,17 @@ fn user_cell_ack(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, action: &str, payload
     m.set_payload(&mut b, payload.bytes()).expect("payload");
     m.set_session_id(&mut b, sid).expect("sid");
     b.finish(borg_proto::Kind::InvokeExtension.u8().u64()).expect("finish");
-    ctl.c.tunnel().send(1, borg_proto::Kind::InvokeExtension.u8().u64(), 0, b.bytes().copy()) ?? ();
+    ctl.c.tunnel().send(1, borg_proto::Kind::InvokeExtension.u8().u64(), 0, b.bytes().to_vec()) ?? ();
     deadline := now() + 5000;
     while now() < deadline {
         ctl.c.step();
         d.step(5);
-        while let Some(f) = ctl.c.tunnel().recv() {
+        while Some(f) := ctl.c.tunnel().recv() {
             kind := f.kind.u64();
             lane := f.lane.u64();
-            payload := f.payload.copy();
+            payload := f.payload.clone();
             if kind == borg_proto::Kind::CommandAck.u8().u64() {
-                if let Some(fields) = user_cell_ack_fields(lane, &payload, &cmd) {
+                if Some(fields) := user_cell_ack_fields(lane, &payload, &cmd) {
                     return fields;
                 }
             }
@@ -818,7 +818,7 @@ fn user_cell_ack(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, action: &str, payload
 fn control(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, t: &mut Tally, action: &str, payload: &str, sid: &[u8]) -> json::Value {
     cmd := rt_daemon::new_uuid();
     ctl.c.tunnel().send(1, borg_proto::Kind::InvokeExtension.u8().u64(), 0, invoke_frame(&cmd, action, payload, sid)) ?? ();
-    mut data := u8[];
+    mut data := []u8();
     mut total: u64 = 0;
     mut chunked := false;
     mut acked := false;
@@ -827,17 +827,17 @@ fn control(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, t: &mut Tally, action: &str
     while (now() < deadline) && !(acked && chunked && (data.len() >= total)) {
         ctl.c.step();
         d.step(5);
-        while let Some(f) = ctl.c.tunnel().recv() {
+        while Some(f) := ctl.c.tunnel().recv() {
             k := f.kind.u64();
             if k == borg_proto::Kind::BlobChunkEvt.u8().u64() {
-                if let Some(c) = chunk_of(f.lane.u64(), &f.payload, &cmd) {
+                if Some(c) := chunk_of(f.lane.u64(), &f.payload, &cmd) {
                     (part, len) := c;
                     data.append(&part);
                     total = len;
                     chunked = true;
                 }
             } else if k == borg_proto::Kind::CommandAck.u8().u64() {
-                if let Some(s) = ack_of(f.lane.u64(), &f.payload, &cmd) {
+                if Some(s) := ack_of(f.lane.u64(), &f.payload, &cmd) {
                     acked = true;
                     status = s;
                 }
@@ -856,7 +856,7 @@ fn control_ok(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, t: &mut Tally, action: &
 }
 
 fn lane_of(lanes: &json::Value, id: &[u8]) -> json::Value {
-    if let Some(items) = lanes.as_array() {
+    if Some(items) := lanes.as_array() {
         for l in items {
             if prov_types::text_of(l, b"lane").bytes() == id {
                 return prov_types::json_clone(l);
@@ -868,7 +868,7 @@ fn lane_of(lanes: &json::Value, id: &[u8]) -> json::Value {
 
 struct Rpc {
     fd: i64,
-    buf: u8[]
+    buf: []u8
 }
 
 fn rpc_open(sock: &str) -> Rpc {
@@ -878,7 +878,7 @@ fn rpc_open(sock: &str) -> Rpc {
         ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
         ffi_sys::borg_ipc_set_nonblocking(fd.val, 1);
     }
-    Rpc { fd: fd.val, buf: u8[] }
+    Rpc { fd: fd.val, buf: []u8() }
 }
 
 fn rpc_close(r: &Rpc) {
@@ -903,7 +903,7 @@ fn rpc_two(r: &mut Rpc, d1: &mut rt_daemon::Daemon, d2: &mut rt_daemon::Daemon, 
         ffi_sys::borg_tty_write_all(r.fd, line.bytes());
     }
     deadline := now() + 20000;
-    mut chunk := u8[0; 65536];
+    mut chunk := []u8[0; 65536];
     while now() < deadline {
         d1.step(5);
         d2.step(5);
@@ -925,8 +925,8 @@ fn rpc_two(r: &mut Rpc, d1: &mut rt_daemon::Daemon, d2: &mut rt_daemon::Daemon, 
             if !found {
                 break;
             }
-            one := r.buf[..nl].copy();
-            r.buf = r.buf[nl + 1..].copy();
+            one := r.buf[..nl].to_vec();
+            r.buf = r.buf[nl + 1..].to_vec();
             v := prov_types::parse_json(&one) ?? continue;
             if rt_daemon::jget_u64(&v, b"id", 0) == id {
                 return v;
@@ -938,7 +938,7 @@ fn rpc_two(r: &mut Rpc, d1: &mut rt_daemon::Daemon, d2: &mut rt_daemon::Daemon, 
 
 fn rpc_read(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64) -> json::Value {
     deadline := now() + 10000;
-    mut chunk := u8[0; 65536];
+    mut chunk := []u8[0; 65536];
     while now() < deadline {
         d.step(5);
         s := net_tunnel::TcpStream { fd: r.fd.wrap_i32() };
@@ -959,8 +959,8 @@ fn rpc_read(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64) -> json::Value {
             if !found {
                 break;
             }
-            one := r.buf[..nl].copy();
-            r.buf = r.buf[nl + 1..].copy();
+            one := r.buf[..nl].to_vec();
+            r.buf = r.buf[nl + 1..].to_vec();
             v := prov_types::parse_json(&one) ?? continue;
             if rt_daemon::jget_u64(&v, b"id", 0) == id {
                 return v;
@@ -986,7 +986,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"control", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     mut ctl := ctl_open(&root, &mut d);
     check(t, ctl.welcomed, "control: device welcomed over the direct tunnel");
-    none := u8[];
+    none := []u8();
 
     s := control_ok(&mut ctl, &mut d, t, "settings.get", "", &raw);
     check(t, (text_at(&s, b"provider") == "claude") && (text_at(&s, b"model") == "claude-opus-5-6") && (sub(&s, b"efforts").len() == 5), "settings.get: the envelope's session names provider, model and efforts");
@@ -1147,7 +1147,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, read_text(&f"{root}/home/.borg/credentials.json") == before, "usage and reset leave the selected login and billing alone");
     muse_bin := f"{root}/bin";
     write_text(&f"{muse_bin}/muse", "#!/bin/sh\nprintf '%s\\n' '{\"allowance\":{\"tier\":\"Test Tier\",\"window\":{\"usedPercent\":42,\"resetsAtMs\":2000000000000},\"weekly\":{\"usedPercent\":7,\"resetsAtMs\":2100000000000}},\"hint\":null,\"reason\":null,\"schemaVersion\":1}'\n");
-    process::run(&[b"chmod".copy(), b"+x".copy(), f"{muse_bin}/muse".bytes().copy()]).ignore();
+    process::run(&[b"chmod".to_vec(), b"+x".to_vec(), f"{muse_bin}/muse".bytes().to_vec()]).ignore();
     orig_path := get_env(b"PATH");
     set_env("PATH", f"{muse_bin}:{orig_path}".bytes());
     muse_rep := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"muse\",\"report\":true}", &none);
@@ -1176,8 +1176,8 @@ fn test_control(t: &mut Tally, mock: &str) {
     env_list := control_ok(&mut ctl, &mut d, t, "accounts.list", "", &none);
     mut env_active := false;
     mut saved_inactive := true;
-    if let Some(accts) = lane_of(&sub(&env_list, b"lanes"), b"opencode").get("accounts") {
-        if let Some(items) = accts.as_array() {
+    if Some(accts) := lane_of(&sub(&env_list, b"lanes"), b"opencode").get("accounts") {
+        if Some(items) := accts.as_array() {
             for a in items {
                 if (rt_daemon::jget_str(a, b"name") == "$OPENCODE_GO_API_KEY") && rt_daemon::jget_bool(a, b"env") && rt_daemon::jget_bool(a, b"active") { env_active = true; }
                 if (rt_daemon::jget_str(a, b"name") == "red") && rt_daemon::jget_bool(a, b"active") { saved_inactive = false; }
@@ -1235,7 +1235,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, rt_daemon::jget_bool(&di, b"enabled") && (text_at(&di, b"model") == "parakeet-tdt") && contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[dictation]\nenabled = true"), "dictation.install: persisted and enabled");
 
     rs := control_ok(&mut ctl, &mut d, t, "remote.status", "", &none);
-    check(t, (text_at(&rs, b"host_id") == net_tunnel::hex(&d.keys.host_id).text()) && (rt_daemon::jget_u64(&rs, b"direct_port", 0) == d.direct_port()), "remote.status: host and listener");
+    check(t, (text_at(&rs, b"host_id") == net_tunnel::hex(&d.keys.host_id).to_text_lossy()) && (rt_daemon::jget_u64(&rs, b"direct_port", 0) == d.direct_port()), "remote.status: host and listener");
     (deny_st, deny_msg) := user_cell_ack(&mut ctl, &mut d, "review.python", "print(1)", &raw);
     check(t, (deny_st == borg_proto::ACK_STATUS_REJECTED) && contains(deny_msg.bytes(), b"Remote live cells are disabled"), f"user_cell: paired remote client refused by default ({deny_st}, {deny_msg})");
     rc_on := control_ok(&mut ctl, &mut d, t, "remote.configure", "{\"allow_remote_cells\":true,\"persist\":true}", &none);
@@ -1289,8 +1289,8 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, contains(claude_env_txt.bytes(), b"\"name\":\"$BORG_CLAUDE_CONFIG_DIR\",\"active\":true,\"env\":true") && contains(claude_env_txt.bytes(), b"\"name\":\"named\",\"active\":false"), f"accounts: environment-pinned Claude login appears beside named logins ({claude_env_txt})");
     env_usage := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"claude\",\"account\":\"$BORG_CLAUDE_CONFIG_DIR\"}", &none);
     mut env_usage_ok := false;
-    if let Some(accts) = lane_of(&sub(&env_usage, b"lanes"), b"claude").get("accounts") {
-        if let Some(items) = accts.as_array() {
+    if Some(accts) := lane_of(&sub(&env_usage, b"lanes"), b"claude").get("accounts") {
+        if Some(items) := accts.as_array() {
             for a in items {
                 if (rt_daemon::jget_str(a, b"name") == "$BORG_CLAUDE_CONFIG_DIR") && a.get("usage").is_some() && contains(json::to_text(a).bytes(), b"used_percent") { env_usage_ok = true; }
             }
@@ -1341,8 +1341,8 @@ fn has_tool(d: &rt_daemon::Daemon, name: &str) -> bool {
 }
 
 fn server_row(status: &json::Value, name: &str) -> json::Value {
-    if let Some(list) = status.get("servers") {
-        if let Some(items) = list.as_array() {
+    if Some(list) := status.get("servers") {
+        if Some(items) := list.as_array() {
             for s in items {
                 if prov_types::text_of(s, b"name") == name {
                     return prov_types::json_clone(s);
@@ -1405,9 +1405,9 @@ fn test_mcp_lsp(t: &mut Tally, mock: &str) {
     auth_url := text_at(&started_auth, b"authorize_url");
     check(t, rt_daemon::jget_bool(&started_auth, b"started") && contains(auth_url.bytes(), b"code_challenge_method=S256"), f"mcp.auth.start: returns PKCE authorize URL ({json::to_text(&started_auth)})");
     // Simulate user approving on another device and pasting callback URL via mcp.auth.code.
-    mut auth_req := prov_types::HttpRequest { method: "GET".to_string(), url: auth_url, headers: prov_types::Header[], body: "".to_string() };
+    mut auth_req := prov_types::HttpRequest { method: "GET".to_string(), url: auth_url, headers: []prov_types::Header(), body: "".to_string() };
     mut aconn := prov_router::send(&auth_req, &prov_router::default_limits()).expect("mock auth approve");
-    cb_url := (aconn.read_body() ?? u8[]).to_text_lossy();
+    cb_url := (aconn.read_body() ?? []u8()).to_text_lossy();
     aconn.close();
     coded := sub(&rpc(&mut r, &mut d, 22, "mcp.auth.code", &f"{{\"code\":\"{cb_url}\"}}"), b"result");
     check(t, rt_daemon::jget_bool(&coded, b"ok") && !rt_daemon::jget_bool(&coded, b"active"), f"mcp.auth.code: completes OAuth exchange ({json::to_text(&coded)})");
@@ -1509,7 +1509,7 @@ fn test_peers(t: &mut Tally, mock: &str) {
     uri := b.create_pairing_uri(b"", 600).expect("create_pairing_uri succeeds");
     mut ra := rpc_open(&f"{root_a}/run/borgd.sock");
     en := rpc(&mut ra, &mut a, 1, "remote.enroll", &f"{{\"pair_uri\":\"{uri.uri}\",\"name\":\"host-b\"}}");
-    bhost := net_tunnel::hex(&b.keys.host_id).text();
+    bhost := net_tunnel::hex(&b.keys.host_id).to_text_lossy();
     check(t, text_at(&sub(&en, b"result"), b"host_id") == bhost, f"remote.enroll: the pairing URI names host B ({json::to_text(&en)})");
     mut seen_b := false;
     deadline := now() + 20000;
@@ -1574,7 +1574,7 @@ fn test_peers(t: &mut Tally, mock: &str) {
     rpc_close(&ra);
 
     mut ra2 := rpc_open(&f"{root_a}/run/borgd.sock");
-    bhost := net_tunnel::hex(&b.keys.host_id).text();
+    bhost := net_tunnel::hex(&b.keys.host_id).to_text_lossy();
     up := rpc(&mut ra2, &mut a, 5, "remote.unpair", &f"{{\"peer_id\":\"{bhost}\"}}");
     check(t, rt_daemon::jget_bool(&sub(&up, b"result"), b"ok") && (text_at(&sub(&up, b"result"), b"removed") == bhost), "remote.unpair: A removes enrolled peer B");
     rs2 := sub(&rpc(&mut ra2, &mut a, 6, "remote.status", "{}"), b"result");
@@ -1582,7 +1582,7 @@ fn test_peers(t: &mut Tally, mock: &str) {
     rpc_close(&ra2);
 
     mut rb := rpc_open(&f"{root_b}/run/borgd.sock");
-    ahost := net_tunnel::hex(&a.keys.host_id).text();
+    ahost := net_tunnel::hex(&a.keys.host_id).to_text_lossy();
     un := rpc(&mut rb, &mut b, 1, "remote.unpair", &f"{{\"device_id\":\"{ahost}\"}}");
     check(t, rt_daemon::jget_bool(&sub(&un, b"result"), b"ok") && (b.devices.len() == 1), "remote.unpair: B revokes A's device");
     rpc_close(&rb);
@@ -1680,7 +1680,7 @@ fn test_peers(t: &mut Tally, mock: &str) {
     check(t, big_ok && rt_daemon::jget_bool(&ex_after, b"ok") && (text_at(&ex_after, b"stdout") == "credit-ok"), f"remote.exec: PeerLink returns GrantCredit past 4 MiB INITIAL_CREDIT ({json::to_text(&ex_after)})");
 
     // Bidirectional reverse exec: host C executes on host D over the already-open inbound tunnel.
-    d_host_hex := net_tunnel::hex(&d.keys.host_id).text();
+    d_host_hex := net_tunnel::hex(&d.keys.host_id).to_text_lossy();
     mut rc_rev := rpc_open(&f"{root_c}/run/borgd.sock");
     ex_rev := sub(&rpc_two(&mut rc_rev, &mut c, &mut d, 40, "remote.exec", &f"{{\"peer\":\"{d_host_hex}\",\"cmd\":\"printf reverse-ok\"}}"), b"result");
     check(t, rt_daemon::jget_bool(&ex_rev, b"ok") && (text_at(&ex_rev, b"stdout") == "reverse-ok"), f"remote.exec: works bidirectionally over inbound paired tunnel ({json::to_text(&ex_rev)})");
@@ -1730,10 +1730,10 @@ fn test_peers(t: &mut Tally, mock: &str) {
 }
 
 fn chmod_exec(path: &str) {
-    argv := [b"chmod".copy(), b"+x".copy(), path.bytes().copy()];
+    argv := [b"chmod".to_vec(), b"+x".to_vec(), path.bytes().to_vec()];
     match process::run(&argv) {
-        o: process::Output => {},
-        e: process::Error => {}
+        Ok(o) => {},
+        Err(e) => {}
     }
 }
 
@@ -1831,7 +1831,7 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
         + "threading.Thread(target=srv.serve_forever, daemon=True).start()\n"
         + "sys.stdin.read()\n";
     fs::write(srv_py.bytes(), &script) ?? panic("write acct_mock.py");
-    mut argv := string["python3".to_string(), srv_py.bytes().text(), log_path.bytes().text()];
+    mut argv := []string["python3".to_string(), srv_py.bytes().to_text_lossy(), log_path.bytes().to_text_lossy()];
     mut child := prov_router::spawn_child(&argv, b"").expect("spawn acct mock");
     line := child.read_line(10000) ?? "".to_string();
     doc := prov_types::parse_json(line.bytes()) ?? json::Value::Null;
@@ -1860,12 +1860,12 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
     mut cfg := daemon_cfg(&root, &mock_url);
     cfg.provider = "claude".to_string();
     cfg.model = "claude-opus-5-6".to_string();
-    mut env1 := prov_types::Header[];
+    mut env1 := []prov_types::Header();
     for h in &cfg.env {
         if (h.name == "BORG_CLAUDE_CONFIG_DIR") || (h.name == "CLAUDE_CONFIG_DIR") {
-            env1.push(prov_types::Header { name: h.name.bytes().text(), value: "".to_string() });
+            env1.push(prov_types::Header { name: h.name.bytes().to_text_lossy(), value: "".to_string() });
         } else {
-            env1.push(prov_types::Header { name: h.name.bytes().text(), value: h.value.bytes().text() });
+            env1.push(prov_types::Header { name: h.name.bytes().to_text_lossy(), value: h.value.bytes().to_text_lossy() });
         }
     }
     cfg.env = env1;
@@ -1873,7 +1873,7 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
 
     // 1. Multi-provider coding plans: GLM rotates its two keys even while active_subscription == "kimi",
     //    and fails over on 429 usage_limit_reached without crossing billing.
-    mut g_raw := u8[0; 16]; g_raw[0] = 0x71;
+    mut g_raw := []u8[0; 16]; g_raw[0] = 0x71;
     gsi := d.create_session(&g_raw, f"{root}/ws".bytes(), b"glm", b"glm", b"glm-5").expect("glm sess");
     d.submit_prompt(gsi, b"glm turn 1", false);
     check(t, spin_idle(&mut d, gsi, 10000), "multi_acct: glm turn 1 completed");
@@ -1886,7 +1886,7 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
 
     // 2. Claude Turn 1 starts immediately on alpha; complete_turn refreshes idle expired beta OAuth
     //    and fetches both accounts' quota in the background; Turn 2 automatically moves to beta.
-    mut c_raw := u8[0; 16]; c_raw[0] = 0x72;
+    mut c_raw := []u8[0; 16]; c_raw[0] = 0x72;
     csi := d.create_session(&c_raw, f"{root}/ws".bytes(), b"claude", b"claude", b"claude-opus-5-6").expect("claude sess");
     d.submit_prompt(csi, b"claude turn 1", false);
     check(t, spin_idle(&mut d, csi, 10000), "multi_acct: claude turn 1 completed on alpha");
@@ -1919,17 +1919,17 @@ fn test_multi_account_switching_and_quota(t: &mut Tally) {
     cfg2.provider = "claude".to_string();
     cfg2.model = "claude-opus-5-6".to_string();
     // Point HOME/BORG_HOME to the same root/home so it shares the two Claude accounts.
-    mut env2 := prov_types::Header[];
+    mut env2 := []prov_types::Header();
     for h in &cfg2.env {
         if (h.name == "HOME") { env2.push(prov_types::Header { name: "HOME".to_string(), value: f"{root}/home" }); }
         else if (h.name == "BORG_HOME") { env2.push(prov_types::Header { name: "BORG_HOME".to_string(), value: f"{root}/home/.borg" }); }
-        else if (h.name == "BORG_CLAUDE_CONFIG_DIR") || (h.name == "CLAUDE_CONFIG_DIR") { env2.push(prov_types::Header { name: h.name.bytes().text(), value: "".to_string() }); }
-        else { env2.push(prov_types::Header { name: h.name.bytes().text(), value: h.value.bytes().text() }); }
+        else if (h.name == "BORG_CLAUDE_CONFIG_DIR") || (h.name == "CLAUDE_CONFIG_DIR") { env2.push(prov_types::Header { name: h.name.bytes().to_text_lossy(), value: "".to_string() }); }
+        else { env2.push(prov_types::Header { name: h.name.bytes().to_text_lossy(), value: h.value.bytes().to_text_lossy() }); }
     }
     cfg2.env = env2;
     mut d2 := rt_daemon::Daemon::start(cfg2).expect("multi_acct d2 start");
-    mut rA := u8[0; 16]; rA[0] = 0x73;
-    mut rB := u8[0; 16]; rB[0] = 0x74;
+    mut rA := []u8[0; 16]; rA[0] = 0x73;
+    mut rB := []u8[0; 16]; rB[0] = 0x74;
     sA := d2.create_session(&rA, f"{root}/ws".bytes(), b"concA", b"claude", b"claude-opus-5-6").expect("sA");
     sB := d2.create_session(&rB, f"{root}/ws".bytes(), b"concB", b"claude", b"claude-opus-5-6").expect("sB");
     d2.submit_prompt(sA, b"FORCE_429_ALPHA SLOW_429 from A", false);
@@ -1958,31 +1958,32 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.provider = "gemini".to_string();
     cfg.model = "gemini-4-neon".to_string();
-    cfg.self_update_path = fake_exe.bytes().text();
+    cfg.self_update_path = fake_exe.bytes().to_text_lossy();
     cfg.self_update_check_ms = 20;
     cfg.self_update_no_debounce = true;
-    mut d := match rt_daemon::Daemon::start(cfg) {
-        x: rt_daemon::Daemon => x,
-        e: rt_daemon::DaemonError => {
-            check(t, false, &f"self-update daemon start failed: {e.message}");
-            rm_rf(root.bytes());
-            return;
-        }
+    dr := rt_daemon::Daemon::start(cfg);
+    mut derr := "".to_string();
+    if Err(e) := &dr { derr = e.message.clone(); }
+    Ok(d_val) := dr else {
+        check(t, false, &f"self-update daemon start failed: {derr}");
+        rm_rf(root.bytes());
+        return;
     };
+    mut d := d_val;
     raw_sid := b"0123456789abcdef";
     match d.create_session(raw_sid, f"{root}/ws".bytes(), b"infer", b"", b"claude-opus-5-6") {
-        si: u64 => {
+        Ok(si) => {
             match d.store.get_session(&borg_types::SessionId { uuid: borg_types::Uuid::from_slice(raw_sid) ?? borg_types::Uuid::nil() }) {
-                info: rt_durable::SessionInfo => {
+                Ok(info) => {
                     check(t, info.provider == "claude", &f"create_session inferred claude provider (got {info.provider})");
                     check(t, info.model == "claude-opus-5-6", "create_session kept claude-opus-5-6 model");
                 },
-                e: borg_types::BorgError => {
+                Err(e) => {
                     check(t, false, &f"created session persisted: {e.show()}");
                 }
             }
         },
-        e: rt_daemon::DaemonError => {
+        Err(e) => {
             check(t, false, &f"create_session failed: {e.message}");
         }
     }
@@ -2017,8 +2018,8 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
 
     // 3. Valid replacement while busy (active pairing window) must defer until idle.
     d.pairings.push(rt_daemon::PairWindow {
-        psk: b"0123456789abcdef0123456789abcdef".copy(),
-        ticket: b"pair-1".copy(),
+        psk: b"0123456789abcdef0123456789abcdef".to_vec(),
+        ticket: b"pair-1".to_vec(),
         expires_ms: rt_daemon::wall_ms() + 60000
     });
     check(t, !d.is_idle_for_update(), "active pairing window blocks idle self-update");
@@ -2048,19 +2049,20 @@ fn test_agent_mcp_bridge(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.provider = "gemini".to_string();
     cfg.model = "gemini-4-neon".to_string();
-    mut d := match rt_daemon::Daemon::start(cfg) {
-        x: rt_daemon::Daemon => x,
-        e: rt_daemon::DaemonError => {
-            check(t, false, &f"agent-mcp daemon start failed: {e.message}");
-            rm_rf(root.bytes());
-            return;
-        }
+    dr := rt_daemon::Daemon::start(cfg);
+    mut derr := "".to_string();
+    if Err(e) := &dr { derr = e.message.clone(); }
+    Ok(d_val) := dr else {
+        check(t, false, &f"agent-mcp daemon start failed: {derr}");
+        rm_rf(root.bytes());
+        return;
     };
+    mut d := d_val;
     parent_raw := rt_daemon::new_uuid();
     parent_key := rt_daemon::uuid_text(&parent_raw);
     match d.create_session(&parent_raw, f"{root}/ws".bytes(), b"gemini-parent", b"gemini", b"gemini-4-neon") {
-        si: u64 => { _ := si; },
-        e: rt_daemon::DaemonError => {
+        Ok(si) => { _ := si; },
+        Err(e) => {
             check(t, false, &f"agent-mcp parent session created: {e.message}");
             d.shutdown();
             rm_rf(root.bytes());
@@ -2093,7 +2095,7 @@ fn test_agent_mcp_bridge(t: &mut Tally, mock: &str) {
     sl := sub(&rpc(&mut r, &mut d, 5, "sessions.list", "{}"), b"result");
     mut found_claude := false;
     mut found_openai := false;
-    if let Some(arr) = sl.as_array() {
+    if Some(arr) := sl.as_array() {
         for item in arr {
             sid := text_at(item, b"session_id");
             prov := text_at(item, b"provider");
@@ -2147,7 +2149,7 @@ fn test_sota_compaction_reasoning_diff_and_warming(t: &mut Tally, mock: &str) {
     mut cfg := daemon_cfg(&root, mock);
     cfg.env.push(hdr("BORG_CACHE_WARM_DELAY_MS", "250"));
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
-    raw := u8[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+    raw := []u8[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"sota", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
 
     // Turn 1
@@ -2175,17 +2177,17 @@ fn test_sota_compaction_reasoning_diff_and_warming(t: &mut Tally, mock: &str) {
     d1 := prov_types::parse_json(req1_body.bytes()) ?? json::Value::Null;
     d2 := prov_types::parse_json(req2_body.bytes()) ?? json::Value::Null;
     mut sys1 := "".to_string();
-    if let Some(s) = d1.get("system") {
-        if let Some(last_b) = s.at(s.len() - 1) { sys1 = json::to_text(last_b); }
+    if Some(s) := d1.get("system") {
+        if Some(last_b) := s.at(s.len() - 1) { sys1 = json::to_text(last_b); }
     }
     mut sys2 := "".to_string();
-    if let Some(s) = d2.get("system") {
-        if let Some(last_b) = s.at(s.len() - 1) { sys2 = json::to_text(last_b); }
+    if Some(s) := d2.get("system") {
+        if Some(last_b) := s.at(s.len() - 1) { sys2 = json::to_text(last_b); }
     }
     mut tools1 := "".to_string();
-    if let Some(tl) = d1.get("tools") { tools1 = json::to_text(tl); }
+    if Some(tl) := d1.get("tools") { tools1 = json::to_text(tl); }
     mut tools2 := "".to_string();
-    if let Some(tl) = d2.get("tools") { tools2 = json::to_text(tl); }
+    if Some(tl) := d2.get("tools") { tools2 = json::to_text(tl); }
     check(t, (sys1.len() > 0) && (tools1.len() > 0) && (tools1 == tools2), "sota: tools prefix is byte-identical across turns");
     // For API-key mock route, system is identical byte-for-byte across turns
     check(t, sys1 == sys2, "sota: system prefix is byte-identical across turns");
@@ -2208,8 +2210,8 @@ fn test_sota_compaction_reasoning_diff_and_warming(t: &mut Tally, mock: &str) {
                 saw_inplace_prompt = true;
                 cd := prov_types::parse_json(cb.bytes()) ?? json::Value::Null;
                 mut csys := "".to_string();
-                if let Some(s) = cd.get("system") {
-                    if let Some(last_b) = s.at(s.len() - 1) { csys = json::to_text(last_b); }
+                if Some(s) := cd.get("system") {
+                    if Some(last_b) := s.at(s.len() - 1) { csys = json::to_text(last_b); }
                 }
                 inplace_same_sys = csys == sys1;
             }
@@ -2263,7 +2265,7 @@ fn test_sota_compaction_reasoning_diff_and_warming(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
-fn count_compaction_reqs(reqs: &json::Value[], start: u64) -> u64 {
+fn count_compaction_reqs(reqs: &[json::Value], start: u64) -> u64 {
     mut n: u64 = 0;
     for k in start..reqs.len() {
         path := text_at(&reqs[k], b"path");
@@ -2283,7 +2285,7 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     cfg.env.push(hdr("BORG_ANTHROPIC_SERVER_COMPACTION", "0"));
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
     check(t, d.settings.compaction.background && (d.settings.compaction.background_threshold_percent == 80), "bg_compact: enabled by default at 80%");
-    raw := u8[11, 22, 33, 44, 55, 66, 77, 88, 99, 10, 20, 30, 40, 50, 60, 70];
+    raw := []u8[11, 22, 33, 44, 55, 66, 77, 88, 99, 10, 20, 30, 40, 50, 60, 70];
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"bg-compact", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
     mut r := rpc_open(&f"{root}/run/borgd.sock");
     sid_str := rt_daemon::uuid_text(&raw);
@@ -2380,7 +2382,7 @@ fn test_background_compaction(t: &mut Tally, mock: &str) {
     _ := b_inv;
 
     // 7. OpenAI API-key route prepares non-blocking `/v1/responses/compact` in the background and applies it on `/compact`.
-    raw_oai := u8[21, 32, 43, 54, 65, 76, 87, 98, 19, 20, 30, 40, 50, 60, 70, 80];
+    raw_oai := []u8[21, 32, 43, 54, 65, 76, 87, 98, 19, 20, 30, 40, 50, 60, 70, 80];
     si_oai := d.create_session(&raw_oai, f"{root}/ws".bytes(), b"bg-oai", b"openai", b"gpt-5").expect("create_session succeeds");
     sid_oai := rt_daemon::uuid_text(&raw_oai);
     before_oai := seen(mock).len();
@@ -2424,7 +2426,7 @@ fn test_usage_limit_auto_resume(t: &mut Tally, mock: &str) {
     cfg.provider = "openai".to_string();
     cfg.model = "gpt-5".to_string();
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
-    raw := u8[31, 42, 53, 64, 75, 86, 97, 18, 29, 30, 40, 50, 60, 70, 80, 90];
+    raw := []u8[31, 42, 53, 64, 75, 86, 97, 18, 29, 30, 40, 50, 60, 70, 80, 90];
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"ul-resume", b"openai", b"gpt-5").expect("create_session succeeds");
     mut r := rpc_open(&f"{root}/run/borgd.sock");
     sid_str := rt_daemon::uuid_text(&raw);
@@ -2460,7 +2462,7 @@ fn test_usage_limit_auto_resume(t: &mut Tally, mock: &str) {
     check(t, g_body.contains("complete"), "ul_resume: reactivated blocked goal and completed it");
 
     // 3. Cancel clears a scheduled usage-limit auto-resume.
-    raw2 := u8[41, 52, 63, 74, 85, 96, 17, 28, 39, 40, 50, 60, 70, 80, 90, 10];
+    raw2 := []u8[41, 52, 63, 74, 85, 96, 17, 28, 39, 40, 50, 60, 70, 80, 90, 10];
     si_c := d2.create_session(&raw2, f"{root}/ws".bytes(), b"ul-cancel", b"openai", b"gpt-5").expect("create_session succeeds");
     d2.submit_prompt(si_c, b"UL_AUTO_RESUME_PROBE ul-cancel", false);
     check(t, spin_idle(&mut d2, si_c, 10000), "ul_resume: second usage-limited turn settles");
@@ -2482,7 +2484,7 @@ fn test_restart_cancelled_bg_work_notes(t: &mut Tally, mock: &str) {
     write_claude_login(&root, prov_auth::now_ms() + 3600000);
     mut cfg := daemon_cfg(&root, mock);
     mut d := rt_daemon::Daemon::start(cfg).expect("start succeeds");
-    raw := u8[51, 62, 73, 84, 95, 16, 27, 38, 49, 50, 60, 70, 80, 90, 10, 20];
+    raw := []u8[51, 62, 73, 84, 95, 16, 27, 38, 49, 50, 60, 70, 80, 90, 10, 20];
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"restart-bg", b"claude", b"claude-opus-5-6").expect("create_session succeeds");
 
     // 1. Launch an async background python cell (`py-1`, "long build") and let the turn complete while it keeps running.

@@ -7,7 +7,7 @@ use fs;
 // One explicit local viewer per client, never invoked while replaying blocks.
 pub struct Viewer {
     child: ffi_sys::BorgProc?,
-    data: u8[],
+    data: []u8,
     sent: u64 = 0,
     deadline: u64 = 0
 }
@@ -26,16 +26,16 @@ impl Viewer {
         if !borg_artifact::valid(html) { return "Invalid HTML source"; }
         path := borg_paths::sibling(b"borg-html");
         if !fs::path(&path).is_absolute() || !fs::exists(&path) { return "Install borg-html beside this client to open HTML"; }
-        self.child = ffi_sys::spawn_feed(&u8[][path, b"--view".copy()], None, ffi_sys::pdeathsig_flag());
+        self.child = ffi_sys::spawn_feed(&[][]u8[path, b"--view".to_vec()], None, ffi_sys::pdeathsig_flag());
         if self.child.is_none() { return "Cannot start borg-html"; }
-        self.data = html.copy();
+        self.data = html.to_vec();
         self.sent = 0;
         self.deadline = unsafe { ffi_sys::borg_mono_ms() } + 5000;
         self.poll()
     }
 
     pub fn poll(&mut self) -> &static str {
-        let Some(p) = self.child.as_ref() else { return ""; };
+        Some(p) := self.child.as_ref() else { return ""; };
         mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
         rc := unsafe { ffi_sys::borg_proc_try_wait(p.id, &mut status) };
         done := rc != 0 || status.state != ffi_sys::BORG_PROC_RUNNING;

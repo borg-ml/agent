@@ -16,7 +16,7 @@ use json;
 use fs;
 use sha256;
 
-extern "C" blocking lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+$blocking extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_write(fd: i32, buf: &[u8]) -> i64;
 extern "C" lib "c" as "kill" fn c_kill(pid: i32, sig: i32) -> i32;
@@ -60,24 +60,24 @@ impl ToolError {
                 return f"approval required for {a.tool}: {a.reason}";
             },
             .Invalid(m) => {
-                return m.text();
+                return m.to_text_lossy();
             },
             .NotFound(m) => {
                 return f"not found: {m}";
             },
             .Io(m) => {
-                return m.text();
+                return m.to_text_lossy();
             }
         }
     }
 }
 
 fn invalid(m: &[u8]) -> ToolError {
-    ToolError::Invalid(m.text())
+    ToolError::Invalid(m.to_text_lossy())
 }
 
 fn io_err(what: &[u8], rc: i64) -> ToolError {
-    ToolError::Io(f"{what.text()} failed (errno {0 - rc})")
+    ToolError::Io(f"{what.to_text_lossy()} failed (errno {0 - rc})")
 }
 
 // ---------- context ----------
@@ -95,7 +95,7 @@ pub struct ToolContext {
 // `root` must be an existing directory; it is canonicalized so symlinked roots (`/tmp` on macOS)
 // still contain their files.
 pub fn new_context(root: &[u8], mode: tool_registry::PermissionMode) -> ToolError!ToolContext {
-    let Some(lexical) = tool_registry::normalize_path(root) else {
+    Some(lexical) := tool_registry::normalize_path(root) else {
         return invalid(b"workspace root must be an absolute path");
     };
     croot := realpath(lexical.bytes()) ?? return ToolError::NotFound(lexical);
@@ -118,7 +118,7 @@ pub struct PreEditCapture {
     pub path: string,
     pub existed: bool,
     pub mode: u32,
-    pub bytes: u8[],
+    pub bytes: []u8,
     pub sha256: string
 }
 
@@ -137,16 +137,16 @@ fn resolve(
             return invalid(b"path must not contain NUL");
         }
     }
-    mut full := path.text();
+    mut full := path.to_text_lossy();
     if path[0] != '/' {
         full = ctx.root + "/" + path;
     }
-    let Some(norm) = tool_registry::normalize_path(full.bytes()) else {
+    Some(norm) := tool_registry::normalize_path(full.bytes()) else {
         return invalid(b"path escapes the filesystem root");
     };
     gate(ctx, tool, effect, &norm)?;
     // Symlinks: re-check the resolved location of whatever already exists on the path.
-    if let Some(real) = real_prefix(&norm) {
+    if Some(real) := real_prefix(&norm) {
         if real != norm {
             gate(ctx, tool, effect, &real)?;
         }
@@ -161,9 +161,9 @@ fn gate(
     path: &string
 ) -> ToolError!() {
     call := tool_registry::ToolCall {
-        tool: tool.text(),
+        tool: tool.to_text_lossy(),
         effect,
-        paths: [path.text()],
+        paths: [path.to_text_lossy()],
         consequential: false,
     };
     match ctx.policy.evaluate(&call) {
@@ -181,27 +181,27 @@ fn gate(
 
 // The canonical form of the longest existing prefix of `path`, with the missing tail re-appended.
 fn real_prefix(path: &string) -> string? {
-    mut head := path.text();
+    mut head := path.to_text_lossy();
     mut tail := "".to_string();
     loop {
-        if let Some(c) = realpath(head.bytes()) {
+        if Some(c) := realpath(head.bytes()) {
             return c + tail;
         }
-        let Some(slash) = last_slash(head.bytes()) else {
+        Some(slash) := last_slash(head.bytes()) else {
             return None;
         };
         if slash == 0 {
             return None;
         }
-        tail = head.bytes()[slash..head.len()].text() + tail;
-        head = head.bytes()[0..slash].text();
+        tail = head.bytes()[slash..head.len()].to_text_lossy() + tail;
+        head = head.bytes()[0..slash].to_text_lossy();
     }
 }
 
 // realpath(3): the absolute path with every symlink resolved, or None when it does not exist.
 pub fn realpath(path: &[u8]) -> string? {
     c := cstring(path);
-    mut out := u8[0; 4097];
+    mut out := []u8[0; 4097];
     got := unsafe { c_realpath(c.cstr(), out.cptr_mut()) };
     if got == 0 {
         return None;
@@ -210,7 +210,7 @@ pub fn realpath(path: &[u8]) -> string? {
     while (n < out.len()) && (out[n] != 0) {
         n += 1;
     }
-    Some(out[0..n].text())
+    Some(out[0..n].to_text_lossy())
 }
 
 fn last_slash(b: &[u8]) -> u64? {
@@ -231,13 +231,13 @@ fn display_path(ctx: &ToolContext, abs: &[u8]) -> string {
         return ".".to_string();
     }
     if abs.starts_with(r) && (abs.len() > r.len()) && (abs[r.len()] == '/') {
-        return abs[r.len() + 1..abs.len()].text();
+        return abs[r.len() + 1..abs.len()].to_text_lossy();
     }
-    abs.text()
+    abs.to_text_lossy()
 }
 
-fn cstring(text: &[u8]) -> u8[] {
-    mut out := text.copy();
+fn cstring(text: &[u8]) -> []u8 {
+    mut out := text.to_vec();
     out.push(0);
     out
 }
@@ -265,8 +265,8 @@ fn utf8_floor(data: &[u8], at: u64) -> u64 {
 }
 
 // (exists, bytes) of a regular file; a missing file is (false, []).
-fn read_existing(path: &string) -> ToolError!(bool, u8[]) {
-    md := fs::metadata(path.bytes()) ?? return (false, u8[]);
+fn read_existing(path: &string) -> ToolError!(bool, []u8) {
+    md := fs::metadata(path.bytes()) ?? return (false, []u8());
     if md.is_dir() {
         return ToolError::Invalid(f"{path} is a directory");
     }
@@ -277,12 +277,12 @@ fn read_existing(path: &string) -> ToolError!(bool, u8[]) {
     (true, data)
 }
 
-fn capture_of(path: &string, existed: bool, data: u8[], mode: u32) -> PreEditCapture {
+fn capture_of(path: &string, existed: bool, data: []u8, mode: u32) -> PreEditCapture {
     sha256 := if existed { sha_hex(&data) } else { "".to_string() };
-    PreEditCapture { path: path.text(), existed, mode: if existed { mode } else { 0 }, bytes: data, sha256 }
+    PreEditCapture { path: path.to_text_lossy(), existed, mode: if existed { mode } else { 0 }, bytes: data, sha256 }
 }
 
-fn push_all(out: &mut u8[], data: &[u8]) {
+fn push_all(out: &mut []u8, data: &[u8]) {
     for b in data {
         out.push(b);
     }
@@ -405,7 +405,7 @@ fn read_file(ctx: &ToolContext, req: &ReadRequest) -> ToolError!ReadResult {
 
 struct WriteRequest {
     pub path: string,
-    pub content: u8[],
+    pub content: []u8,
     pub overwrite: bool,
     pub create_parent_dirs: bool
 }
@@ -431,11 +431,11 @@ fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
             f"{display_path(ctx, abs.bytes())} exists and overwrite is false"
         );
     }
-    let Some(slash) = last_slash(abs.bytes()) else {
+    Some(slash) := last_slash(abs.bytes()) else {
         return invalid(b"path has no parent directory");
     };
     if slash > 0 {
-        parent := abs.bytes()[0..slash].copy();
+        parent := abs.bytes()[0..slash].to_vec();
         if !fs::exists(&parent) {
             if !req.create_parent_dirs {
                 return ToolError::NotFound(f"parent directory of {display_path(ctx, abs.bytes())}");
@@ -463,8 +463,8 @@ fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
 
 struct EditRequest {
     pub path: string,
-    pub old_text: u8[],
-    pub new_text: u8[],
+    pub old_text: []u8,
+    pub new_text: []u8,
     replace_all: bool
 }
 
@@ -475,8 +475,8 @@ struct EditResult {
     pub capture: PreEditCapture
 }
 
-fn occurrences(hay: &[u8], needle: &[u8]) -> u64[] {
-    mut at := u64[];
+fn occurrences(hay: &[u8], needle: &[u8]) -> []u64 {
+    mut at := []u64();
     mut i: u64 = 0;
     while i + needle.len() <= hay.len() {
         if hay[i..i + needle.len()] == needle {
@@ -513,7 +513,7 @@ fn edit_file(ctx: &ToolContext, req: &EditRequest) -> ToolError!EditResult {
             f"old_text matches {hits.len()} times in {shown}; add context to make it unique or set replace_all"
         );
     }
-    mut out := u8[];
+    mut out := []u8();
     mut from: u64 = 0;
     for h in &hits {
         push_all(&mut out, &data[from..h.*]);
@@ -537,7 +537,7 @@ pub struct ListEntry {
 
 struct ListResult {
     pub path: string,
-    pub entries: ListEntry[],
+    pub entries: []ListEntry,
     pub truncated: bool
 }
 
@@ -552,7 +552,7 @@ fn kind_name(k: fs::Kind) -> string {
         .Symlink => {
             return "symlink".to_string();
         },
-        .Other => {
+        _ => {
             return "other".to_string();
         }
     }
@@ -575,7 +575,7 @@ fn list_files(
     cap := limit.max(1).min(MAX_LIMIT);
     mut out := ListResult {
         path: display_path(ctx, abs.bytes()),
-        entries: ListEntry[],
+        entries: []ListEntry(),
         truncated: false,
     };
     mut depth := 1;
@@ -596,7 +596,7 @@ fn walk_dir(ctx: &ToolContext, dir: &string, depth: u64, cap: u64, out: &mut Lis
             out.truncated = true;
             return;
         }
-        child := dir + "/" + name.text();
+        child := dir + "/" + name.to_text_lossy();
         md := fs::symlink_metadata(child.bytes()) ?? continue;
         out
             .entries
@@ -625,7 +625,7 @@ pub struct SearchMatch {
 }
 
 struct SearchResult {
-    pub matches: SearchMatch[],
+    pub matches: []SearchMatch,
     pub truncated: bool,
     // "rg" or "native".
     pub engine: string
@@ -646,7 +646,7 @@ fn search_files(
         return ToolError::NotFound(display_path(ctx, abs.bytes()));
     }
     cap := limit.max(1).min(MAX_LIMIT);
-    mut argv := string[
+    mut argv := []string[
         "rg".to_string(),
         "--line-number",
         "--no-heading",
@@ -661,10 +661,10 @@ fn search_files(
         argv.push("--fixed-strings".to_string());
     }
     argv.push("--regexp".to_string());
-    argv.push(pattern.text());
-    argv.push(abs.text());
+    argv.push(pattern.to_text_lossy());
+    argv.push(abs.to_text_lossy());
     match run_argv(&argv, ctx.root.bytes(), 30000, 4 * 1024 * 1024) {
-        output: ProcOutput => {
+        Ok(output) => {
             // rg: 0 matches, 1 no match, 2 error.
             if output.exit_code == 0 || output.exit_code == 1 {
                 return parse_rg(ctx, &output.stdout, cap);
@@ -673,25 +673,25 @@ fn search_files(
                 return ToolError::Invalid(f"search failed: {output.stderr.to_text_lossy()}");
             }
         },
-        e: ToolError => { _ := e; }
+        Err(e) => { _ := e; }
     }
     native_search(ctx, pattern, &abs, cap)
 }
 
 fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
-    mut res := SearchResult { matches: SearchMatch[], truncated: false, engine: "rg".to_string() };
+    mut res := SearchResult { matches: []SearchMatch(), truncated: false, engine: "rg".to_string() };
     for row in out.lines() {
         if row.len() == 0 {
             continue;
         }
-        let Some(c1) = row.find(b":") else {
+        Some(c1) := row.find(b":") else {
             continue;
         };
         rest := &row[c1 + 1..row.len()];
-        let Some(c2) = rest.find(b":") else {
+        Some(c2) := rest.find(b":") else {
             continue;
         };
-        let Some(n) = rest[0..c2].parse_u64() else {
+        Some(n) := rest[0..c2].parse_u64() else {
             continue;
         };
         if res.matches.len() >= cap {
@@ -715,7 +715,7 @@ fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
 // files skipped.
 fn native_search(ctx: &ToolContext, pattern: &[u8], abs: &string, cap: u64) -> SearchResult {
     mut res := SearchResult {
-        matches: SearchMatch[],
+        matches: []SearchMatch(),
         truncated: false,
         engine: "native".to_string(),
     };
@@ -741,7 +741,7 @@ fn search_walk(
             if name == ".git" {
                 continue;
             }
-            search_walk(ctx, pattern, &(path + "/" + name.text()), cap, res, depth + 1);
+            search_walk(ctx, pattern, &(path + "/" + name.to_text_lossy()), cap, res, depth + 1);
             if res.truncated {
                 return;
             }
@@ -783,8 +783,8 @@ pub struct ProcOutput {
     // Terminating signal, 0 when the process exited.
     pub signal: i64,
     pub timed_out: bool,
-    pub stdout: u8[],
-    pub stderr: u8[],
+    pub stdout: []u8,
+    pub stderr: []u8,
     pub stdout_dropped: u64,
     pub stderr_dropped: u64,
     pub duration_ms: u64,
@@ -794,12 +794,12 @@ pub struct ProcOutput {
 
 // Non-blocking read of everything available on `fd`: appends up to `cap` bytes into `buf` and counts
 // the rest in `dropped`. Answers false at EOF or on a hard error.
-pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
+pub fn drain_fd(fd: i64, buf: &mut []u8, cap: u64, dropped: &mut u64) -> bool {
     drain_fd_until(fd, buf, cap, dropped, 0)
 }
 
-pub fn drain_fd_until(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64, deadline: u64) -> bool {
-    mut chunk := u8[0; 65536];
+pub fn drain_fd_until(fd: i64, buf: &mut []u8, cap: u64, dropped: &mut u64, deadline: u64) -> bool {
+    mut chunk := []u8[0; 65536];
     loop {
         if deadline != 0 && now_ms() >= deadline { return true; }
         n := unsafe { c_read(fd.i32(), &mut chunk) };
@@ -853,7 +853,7 @@ pub fn write_all_fd_until(fd: i64, data: &[u8], deadline: u64) -> bool {
 
 // poll(2) on `fds` for `events` (1 POLLIN, 4 POLLOUT) up to `ms` milliseconds; also a plain sleep.
 pub fn wait_fds(fds: &[i64], events: u16, ms: u64) {
-    mut pfd := u8[];
+    mut pfd := []u8();
     for fd in fds {
         if fd < 0 {
             continue;
@@ -887,11 +887,11 @@ pub fn close_fd(fd: i64) {
 
 // Spawns `argv` (argv[0] resolved on PATH) in its own session with the parent-death signal set.
 // stdout/stderr are non-blocking pipes; stdin is a pipe when `stdin_pipe`, else /dev/null.
-pub fn spawn(argv: &string[], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys::BorgProc {
+pub fn spawn(argv: &[string], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys::BorgProc {
     if argv.len() == 0 {
         return invalid(b"empty argv");
     }
-    mut cargs := u8[][];
+    mut cargs := [][]u8();
     for a in argv {
         // A truncated chunk must never be joined to the next one.
         for b in a.bytes() {
@@ -899,7 +899,7 @@ pub fn spawn(argv: &string[], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys
         }
         cargs.push(cstring(a.bytes()));
     }
-    mut ptrs := u8[];
+    mut ptrs := []u8();
     for a in &cargs {
         w := a.data_addr();
         for k in 8 {
@@ -937,7 +937,7 @@ pub fn spawn(argv: &string[], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys
     }
     if rc != 0 {
         if rc == -2 {
-            return ToolError::NotFound(argv[0].text());
+            return ToolError::NotFound(argv[0].to_text_lossy());
         }
         return io_err(f"spawn {argv[0]}".bytes(), rc.i64());
     }
@@ -1027,15 +1027,15 @@ pub fn terminate(p: &ffi_sys::BorgProc, grace_ms: u64) -> (i64, i64) {
 }
 
 // Runs `argv` to completion or `timeout_ms`, capturing at most `cap` bytes of each stream.
-fn run_argv(argv: &string[], cwd: &[u8], timeout_ms: u64, cap: u64) -> ToolError!ProcOutput {
+fn run_argv(argv: &[string], cwd: &[u8], timeout_ms: u64, cap: u64) -> ToolError!ProcOutput {
     started := now_ms();
     p := spawn(argv, cwd, false)?;
     mut out := ProcOutput {
         exit_code: -1,
         signal: 0,
         timed_out: false,
-        stdout: u8[],
-        stderr: u8[],
+        stdout: []u8(),
+        stderr: []u8(),
         stdout_dropped: 0,
         stderr_dropped: 0,
         duration_ms: 0,
@@ -1113,7 +1113,7 @@ pub struct ExecRequest {
 // Encodes UTF-8 bytes to UTF-16LE Base64 for PowerShell's `-EncodedCommand`.
 // Eliminates all CreateProcessW/cmd quote, newline, `$var`, and pipe escaping hazards on Windows.
 pub fn ps_encoded_command(utf8: &[u8]) -> string {
-    mut u16le := u8[];
+    mut u16le := []u8();
     mut i: u64 = 0;
     while i < utf8.len() {
         b0 := utf8[i].u64();
@@ -1147,7 +1147,7 @@ pub fn ps_encoded_command(utf8: &[u8]) -> string {
         }
     }
     tbl := b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    mut out := u8[];
+    mut out := []u8();
     mut k: u64 = 0;
     while k < u16le.len() {
         a := u16le[k].u64();
@@ -1162,24 +1162,24 @@ pub fn ps_encoded_command(utf8: &[u8]) -> string {
         out.push(if has_c { tbl[n & 63] } else { b'=' });
         k += 3;
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // Builds OS-appropriate shell argv (`auto`/`powershell`/`pwsh`/`cmd`/`sh`/`bash`).
 // On Windows, defaults to UTF-8 PowerShell via `-EncodedCommand` (UTF-16LE Base64) so quotes,
 // newlines, pipes, and `$variables` never break under CreateProcessW or headless execution.
-pub fn shell_argv_for_os(cmd: &str, shell: &str, is_windows: bool) -> string[] {
+pub fn shell_argv_for_os(cmd: &str, shell: &str, is_windows: bool) -> []string {
     if is_windows {
         if shell == "cmd" {
-            return string["cmd.exe".to_string(), "/d".to_string(), "/s".to_string(), "/c".to_string(), cmd.bytes().text()];
+            return []string["cmd.exe".to_string(), "/d".to_string(), "/s".to_string(), "/c".to_string(), cmd.bytes().to_text_lossy()];
         }
         if (shell == "sh") || (shell == "bash") {
-            return string[shell.bytes().text(), "-c".to_string(), cmd.bytes().text()];
+            return []string[shell.bytes().to_text_lossy(), "-c".to_string(), cmd.bytes().to_text_lossy()];
         }
         wrapped := f"try {{ [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) }} catch {{}}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); {cmd}";
         enc := ps_encoded_command(wrapped.bytes());
         exe := if shell == "pwsh" { "pwsh.exe".to_string() } else { "powershell.exe".to_string() };
-        return string[exe, "-NoProfile".to_string(), "-NonInteractive".to_string(), "-ExecutionPolicy".to_string(), "Bypass".to_string(), "-EncodedCommand".to_string(), enc];
+        return []string[exe, "-NoProfile".to_string(), "-NonInteractive".to_string(), "-ExecutionPolicy".to_string(), "Bypass".to_string(), "-EncodedCommand".to_string(), enc];
     }
     exe := if shell == "bash" { "/bin/bash" } else { "/bin/sh" };
     @if target.os == .linux {
@@ -1187,12 +1187,12 @@ pub fn shell_argv_for_os(cmd: &str, shell: &str, is_windows: bool) -> string[] {
         // stdin and $0 unchanged. Only positional references go into the
         // wrapper; parse the original source once, with no extra parameters.
         if cmd.bytes().len() >= 131072 {
-            mut argv := string[exe.to_string(), "-c".to_string(), "".to_string(), exe.to_string()];
+            mut argv := []string[exe.to_string(), "-c".to_string(), "".to_string(), exe.to_string()];
             mut script := "eval \"set --;".to_string();
             mut at := 0;
             while at < cmd.bytes().len() {
                 end := utf8_floor(cmd.bytes(), at + 65536);
-                argv.push(cmd.bytes()[at..end].text());
+                argv.push(cmd.bytes()[at..end].to_text_lossy());
                 script = script + f"${{{argv.len() - 4}}}";
                 at = end;
             }
@@ -1200,10 +1200,10 @@ pub fn shell_argv_for_os(cmd: &str, shell: &str, is_windows: bool) -> string[] {
             return argv;
         }
     }
-    string[exe.to_string(), "-c".to_string(), cmd.bytes().text()]
+    []string[exe.to_string(), "-c".to_string(), cmd.bytes().to_text_lossy()]
 }
 
-pub fn shell_argv(cmd: &str, shell: &str) -> string[] {
+pub fn shell_argv(cmd: &str, shell: &str) -> []string {
     shell_argv_for_os(cmd, shell, borg_paths::windows())
 }
 
@@ -1211,9 +1211,9 @@ pub fn spawn_exec(ctx: &ToolContext, req: &ExecRequest) -> ToolError!(ffi_sys::B
     if req.cmd.len() == 0 {
         return invalid(b"cmd must not be empty");
     }
-    mut dir := ctx.root.text();
+    mut dir := ctx.root.to_string();
     if req.cwd.len() != 0 {
-        dir = req.cwd.text();
+        dir = req.cwd.to_string();
     }
     abs := resolve(ctx, b"exec", tool_registry::ToolEffectClass::ExecProcess, dir.bytes())?;
     mut timeout := ctx.exec_timeout_ms;
@@ -1233,9 +1233,9 @@ pub fn exec_cmd(ctx: &ToolContext, req: &ExecRequest) -> ToolError!ProcOutput {
     if req.cmd.len() == 0 {
         return invalid(b"cmd must not be empty");
     }
-    mut dir := ctx.root.text();
+    mut dir := ctx.root.to_string();
     if req.cwd.len() != 0 {
-        dir = req.cwd.text();
+        dir = req.cwd.to_string();
     }
     abs := resolve(ctx, b"exec", tool_registry::ToolEffectClass::ExecProcess, dir.bytes())?;
     mut timeout := ctx.exec_timeout_ms;
@@ -1268,7 +1268,7 @@ pub struct ImageInfo {
     pub out_height: u64,
     pub resized: bool,
     // The (possibly downscaled) image re-encoded as PNG.
-    pub png: u8[]
+    pub png: []u8
 }
 
 pub fn image_format(data: &[u8]) -> string? {
@@ -1312,7 +1312,7 @@ pub fn inspect_image_bytes(
     max_dim: u64,
     max_bytes: u64
 ) -> ToolError!ImageInfo {
-    let Some(format) = image_format(data) else {
+    Some(format) := image_format(data) else {
         return ToolError::Invalid(f"{shown} is not a PNG, JPEG, WebP, or GIF image");
     };
     mut dim := DEFAULT_IMAGE_DIM;
@@ -1327,7 +1327,7 @@ pub fn inspect_image_bytes(
     mut rc := unsafe { ffi_media::borg_img_decode(data, &mut src) };
     if rc != 0 {
         return ToolError::Invalid(
-            f"{shown}: cannot decode image ({ffi_media::strerror(rc).text()})"
+            f"{shown}: cannot decode image ({ffi_media::strerror(rc).to_text_lossy()})"
         );
     }
     w := src.width.u64();
@@ -1342,7 +1342,7 @@ pub fn inspect_image_bytes(
         out_width: w,
         out_height: h,
         resized: false,
-        png: u8[],
+        png: []u8(),
     };
     mut limit := dim.max(1);
     mut failure := "".to_string();
@@ -1352,7 +1352,7 @@ pub fn inspect_image_bytes(
             // Keep an already-valid PNG as-is instead of decoding and re-encoding it at full size.
             info.out_width = tw;
             info.out_height = th;
-            info.png = data.copy();
+            info.png = data.to_vec();
             break;
         }
         mut buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
@@ -1375,7 +1375,7 @@ pub fn inspect_image_bytes(
             }
         }
         if rc != 0 {
-            failure = ffi_media::strerror(rc).text();
+            failure = ffi_media::strerror(rc).to_text_lossy();
             break;
         }
         png := ffi_media::take_buf(&mut buf);
@@ -1473,15 +1473,15 @@ pub fn jint(n: u64) -> json::Value {
     json::Value::Int(n.i64())
 }
 
-fn put(ms: &mut json::Member[], key: &str, v: json::Value) {
+fn put(ms: &mut []json::Member, key: &str, v: json::Value) {
     ms.push(json::Member { key: key.to_string(), value: v });
 }
 
 fn arg_str(args: &json::Value, key: &[u8]) -> string? {
     k := key.to_str() ?? return None;
-    if let Some(v) = args.get(k) {
-        if let Some(s) = v.as_str() {
-            return Some(s.text());
+    if Some(v) := args.get(k) {
+        if Some(s) := v.as_str() {
+            return Some(s.to_text_lossy());
         }
     }
     None
@@ -1489,13 +1489,13 @@ fn arg_str(args: &json::Value, key: &[u8]) -> string? {
 
 fn arg_u64(args: &json::Value, key: &[u8], fallback: u64) -> u64 {
     k := key.to_str() ?? return fallback;
-    if let Some(v) = args.get(k) {
-        if let Some(n) = v.as_i64() {
+    if Some(v) := args.get(k) {
+        if Some(n) := v.as_i64() {
             if n >= 0 {
                 return n.u64();
             }
         }
-        if let Some(f) = v.as_f64() {
+        if Some(f) := v.as_f64() {
             if f >= 0.0 {
                 return f.u64();
             }
@@ -1506,8 +1506,8 @@ fn arg_u64(args: &json::Value, key: &[u8], fallback: u64) -> u64 {
 
 fn arg_bool(args: &json::Value, key: &[u8], fallback: bool) -> bool {
     k := key.to_str() ?? return fallback;
-    if let Some(v) = args.get(k) {
-        if let Some(b) = v.as_bool() {
+    if Some(v) := args.get(k) {
+        if Some(b) := v.as_bool() {
             return b;
         }
     }
@@ -1515,7 +1515,7 @@ fn arg_bool(args: &json::Value, key: &[u8], fallback: bool) -> bool {
 }
 
 fn capture_json(c: &PreEditCapture) -> json::Value {
-    mut ms := json::Member[];
+    mut ms := []json::Member();
     put(&mut ms, "existed", json::Value::Bool(c.existed));
     put(&mut ms, "bytes", jint(c.bytes.len()));
     put(&mut ms, "sha256", jstr(c.sha256.bytes()));
@@ -1556,14 +1556,14 @@ pub fn dispatch_value(ctx: &ToolContext, op: &[u8], args: &json::Value) -> Built
             return do_image(ctx, args);
         },
         _ => {
-            return failed(ToolError::Invalid(f"unknown builtin operation `{op.text()}`"));
+            return failed(ToolError::Invalid(f"unknown builtin operation `{op.to_text_lossy()}`"));
         }
     }
 }
 
 fn need_str(args: &json::Value, key: &[u8]) -> ToolError!string {
-    let Some(s) = arg_str(args, key) else {
-        return ToolError::Invalid(f"`{key.text()}` (string) is required");
+    Some(s) := arg_str(args, key) else {
+        return ToolError::Invalid(f"`{key.to_text_lossy()}` (string) is required");
     };
     s
 }
@@ -1577,8 +1577,8 @@ fn do_read(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
         max_bytes: arg_u64(args, b"max_bytes", 0),
     };
     match read_file(ctx, &req) {
-        r: ReadResult => {
-            mut ms := json::Member[];
+        Ok(r) => {
+            mut ms := []json::Member();
             put(&mut ms, "path", jstr(r.path.bytes()));
             put(&mut ms, "text", jstr(r.content.bytes()));
             put(&mut ms, "bytes", jint(r.total_bytes));
@@ -1591,7 +1591,7 @@ fn do_read(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
             }
             return done(json::Value::Object(ms));
         },
-        e: ToolError => {
+        Err(e) => {
             return failed(e);
         }
     }
@@ -1604,13 +1604,13 @@ fn do_write(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     );
     req := WriteRequest {
         path,
-        content: content.bytes().copy(),
+        content: content.bytes().to_vec(),
         overwrite: arg_bool(args, b"overwrite", true),
         create_parent_dirs: arg_bool(args, b"create_parent_dirs", false),
     };
     match write_file(ctx, &req) {
-        r: WriteResult => {
-            mut ms := json::Member[];
+        Ok(r) => {
+            mut ms := []json::Member();
             put(&mut ms, "path", jstr(r.path.bytes()));
             put(&mut ms, "bytes_written", jint(r.bytes_written));
             put(&mut ms, "created", json::Value::Bool(r.created));
@@ -1620,7 +1620,7 @@ fn do_write(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
             reply.capture = Some(r.capture);
             return reply;
         },
-        e: ToolError => {
+        Err(e) => {
             return failed(e);
         }
     }
@@ -1636,13 +1636,13 @@ fn do_edit(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     );
     req := EditRequest {
         path,
-        old_text: old.bytes().copy(),
-        new_text: new.bytes().copy(),
+        old_text: old.bytes().to_vec(),
+        new_text: new.bytes().to_vec(),
         replace_all: arg_bool(args, b"replace_all", false),
     };
     match edit_file(ctx, &req) {
-        r: EditResult => {
-            mut ms := json::Member[];
+        Ok(r) => {
+            mut ms := []json::Member();
             put(&mut ms, "path", jstr(r.path.bytes()));
             put(&mut ms, "replacements", jint(r.replacements));
             put(&mut ms, "sha256", jstr(r.sha256.bytes()));
@@ -1651,7 +1651,7 @@ fn do_edit(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
             reply.capture = Some(r.capture);
             return reply;
         },
-        e: ToolError => {
+        Err(e) => {
             return failed(e);
         }
     }
@@ -1663,22 +1663,22 @@ fn do_list(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     recursive := arg_bool(args, b"recursive", false);
     depth := arg_u64(args, b"max_depth", 8);
     match list_files(ctx, path.bytes(), limit, recursive, depth) {
-        r: ListResult => {
-            mut entries := json::Value[];
+        Ok(r) => {
+            mut entries := []json::Value();
             for e in &r.entries {
-                mut em := json::Member[];
+                mut em := []json::Member();
                 put(&mut em, "path", jstr(e.path.bytes()));
                 put(&mut em, "kind", jstr(e.kind.bytes()));
                 put(&mut em, "size", jint(e.size));
                 entries.push(json::Value::Object(em));
             }
-            mut ms := json::Member[];
+            mut ms := []json::Member();
             put(&mut ms, "path", jstr(r.path.bytes()));
             put(&mut ms, "entries", json::Value::Array(entries));
             put(&mut ms, "truncated", json::Value::Bool(r.truncated));
             return done(json::Value::Object(ms));
         },
-        e: ToolError => {
+        Err(e) => {
             return failed(e);
         }
     }
@@ -1692,29 +1692,29 @@ fn do_search(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     literal := arg_bool(args, b"literal", false);
     limit := arg_u64(args, b"limit", DEFAULT_SEARCH_LIMIT);
     match search_files(ctx, pattern.bytes(), path.bytes(), literal, limit) {
-        r: SearchResult => {
-            mut ms_arr := json::Value[];
+        Ok(r) => {
+            mut ms_arr := []json::Value();
             for m in &r.matches {
-                mut em := json::Member[];
+                mut em := []json::Member();
                 put(&mut em, "path", jstr(m.path.bytes()));
                 put(&mut em, "line", jint(m.line));
                 put(&mut em, "text", jstr(m.text.bytes()));
                 ms_arr.push(json::Value::Object(em));
             }
-            mut ms := json::Member[];
+            mut ms := []json::Member();
             put(&mut ms, "matches", json::Value::Array(ms_arr));
             put(&mut ms, "truncated", json::Value::Bool(r.truncated));
             put(&mut ms, "engine", jstr(r.engine.bytes()));
             return done(json::Value::Object(ms));
         },
-        e: ToolError => {
+        Err(e) => {
             return failed(e);
         }
     }
 }
 
 pub fn exec_json(r: &ProcOutput) -> json::Value {
-    mut ms := json::Member[];
+    mut ms := []json::Member();
     if r.signal == 0 && r.exit_code >= 0 {
         put(&mut ms, "exit_code", json::Value::Int(r.exit_code));
     } else {
@@ -1741,27 +1741,27 @@ fn do_exec(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
         max_output_bytes: arg_u64(args, b"max_output_bytes", 0),
     };
     match exec_cmd(ctx, &req) {
-        r: ProcOutput => {
+        Ok(r) => {
             return done(exec_json(&r));
         },
-        e: ToolError => {
+        Err(e) => {
             return failed(e);
         }
     }
 }
 
 fn do_image(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
-    mut paths := string[];
-    if let Some(v) = args.get("paths") {
-        if let Some(items) = v.as_array() {
+    mut paths := []string();
+    if Some(v) := args.get("paths") {
+        if Some(items) := v.as_array() {
             for item in items {
-                if let Some(s) = item.as_str() {
-                    paths.push(s.text());
+                if Some(s) := item.as_str() {
+                    paths.push(s.to_text_lossy());
                 }
             }
         }
     }
-    if let Some(p) = arg_str(args, b"path") {
+    if Some(p) := arg_str(args, b"path") {
         paths.push(p);
     }
     if paths.len() == 0 {
@@ -1769,11 +1769,11 @@ fn do_image(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     }
     max_dim := arg_u64(args, b"max_dim", 0);
     max_bytes := arg_u64(args, b"max_bytes", 0);
-    mut images := json::Value[];
+    mut images := []json::Value();
     for p in &paths {
         match inspect_image(ctx, p.bytes(), max_dim, max_bytes) {
-            info: ImageInfo => {
-                mut ms := json::Member[];
+            Ok(info) => {
+                mut ms := []json::Member();
                 put(&mut ms, "path", jstr(info.path.bytes()));
                 if info.abs_path.len() > 0 {
                     put(&mut ms, "abs_path", jstr(info.abs_path.bytes()));
@@ -1788,12 +1788,12 @@ fn do_image(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
                 put(&mut ms, "png_base64", jstr(&net_http::base64_encode(&info.png)));
                 images.push(json::Value::Object(ms));
             },
-            e: ToolError => {
+            Err(e) => {
                 return failed(e);
             }
         }
     }
-    mut ms := json::Member[];
+    mut ms := []json::Member();
     put(&mut ms, "images", json::Value::Array(images));
     done(json::Value::Object(ms))
 }

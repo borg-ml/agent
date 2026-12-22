@@ -20,8 +20,8 @@ pub enum Toml {
     Str(string),
     Int(i64),
     Bool(bool),
-    Arr(Toml[]),
-    Table(TomlEntry[])
+    Arr([]Toml),
+    Table([]TomlEntry)
 }
 
 pub struct TomlEntry {
@@ -63,20 +63,20 @@ impl Toml {
 
 fn copy_toml(v: &Toml) -> Toml {
     match v {
-        .Str(s) => { return Toml::Str(s.bytes().text()); },
+        .Str(s) => { return Toml::Str(s.bytes().to_text_lossy()); },
         .Int(n) => { return Toml::Int(n); },
         .Bool(b) => { return Toml::Bool(b); },
         .Arr(items) => {
-            mut out: Toml[] = [];
+            mut out: []Toml = [];
             for item in items {
                 out.push(copy_toml(item));
             }
             return Toml::Arr(out);
         },
         .Table(entries) => {
-            mut out: TomlEntry[] = [];
+            mut out: []TomlEntry = [];
             for e in entries {
-                out.push(TomlEntry { key: e.key.bytes().text(), value: copy_toml(&e.value) });
+                out.push(TomlEntry { key: e.key.bytes().to_text_lossy(), value: copy_toml(&e.value) });
             }
             return Toml::Table(out);
         }
@@ -85,7 +85,7 @@ fn copy_toml(v: &Toml) -> Toml {
 
 // A key/value or header with its full dotted path, before the tree is assembled.
 struct Flat {
-    path: string[],
+    path: []string,
     value: Toml,
     header: bool
 }
@@ -107,7 +107,7 @@ fn hex_digit(c: u8) -> u64? {
     None
 }
 
-fn same_path(a: &string[], b: &string[]) -> bool {
+fn same_path(a: &[string], b: &[string]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -120,7 +120,7 @@ fn same_path(a: &string[], b: &string[]) -> bool {
 }
 
 // Whether `short` is a strict prefix of `long`.
-fn strict_prefix(short: &string[], long: &string[]) -> bool {
+fn strict_prefix(short: &[string], long: &[string]) -> bool {
     if short.len() >= long.len() {
         return false;
     }
@@ -133,7 +133,7 @@ fn strict_prefix(short: &string[], long: &string[]) -> bool {
 }
 
 struct Reader {
-    text: u8[],
+    text: []u8,
     pos: u64
 }
 
@@ -198,12 +198,12 @@ impl Reader {
             return self.fail(.Unsupported);
         }
         self.pos += 1;
-        mut out: u8[] = [];
+        mut out: []u8 = [];
         loop {
             c := self.peek() ?? return self.fail(.UnexpectedEnd);
             if c == quote {
                 self.pos += 1;
-                return out.text();
+                return out.to_text_lossy();
             }
             if c == b'\n' || c == b'\r' {
                 return self.fail(.InvalidString);
@@ -233,7 +233,7 @@ impl Reader {
         }
     }
 
-    fn unicode(&mut self, out: &mut u8[], digits: u64) -> TomlError!() {
+    fn unicode(&mut self, out: &mut []u8, digits: u64) -> TomlError!() {
         if self.pos + digits > self.text.len() {
             return self.fail(.UnexpectedEnd);
         }
@@ -263,14 +263,14 @@ impl Reader {
         if self.pos == start {
             return self.fail(.InvalidKey);
         }
-        mut out: u8[] = [];
+        mut out: []u8 = [];
         out.append(self.text[start..self.pos]);
-        out.text()
+        out.to_text_lossy()
     }
 
     // `a`, `"a b"`, `a.b.c`.
-    fn key_path(&mut self) -> TomlError!string[] {
-        mut path: string[] = [];
+    fn key_path(&mut self) -> TomlError![]string {
+        mut path: []string = [];
         loop {
             path.push(self.key_segment()?);
             self.skip_spaces();
@@ -404,7 +404,7 @@ impl Reader {
 
     fn array(&mut self) -> TomlError!Toml {
         self.pos += 1;
-        mut items: Toml[] = [];
+        mut items: []Toml = [];
         loop {
             self.skip_gaps();
             c := self.peek() ?? return self.fail(.UnexpectedEnd);
@@ -425,7 +425,7 @@ impl Reader {
 
     fn inline_table(&mut self) -> TomlError!Toml {
         self.pos += 1;
-        mut flats: Flat[] = [];
+        mut flats: []Flat = [];
         self.skip_spaces();
         if self.peek() == Some(125) {
             self.pos += 1;
@@ -459,7 +459,7 @@ impl Reader {
 }
 
 // Whether a new leaf (or header) at `path` collides with what is already defined.
-fn conflicts(flats: &Flat[], path: &string[], header: bool) -> bool {
+fn conflicts(flats: &[Flat], path: &[string], header: bool) -> bool {
     for f in flats {
         if same_path(&f.path, path) {
             return true;
@@ -475,10 +475,10 @@ fn conflicts(flats: &Flat[], path: &string[], header: bool) -> bool {
 }
 
 // Builds the table at `prefix` from the flat entries, in first-appearance order.
-fn assemble(flats: &Flat[], prefix: &string[]) -> Toml {
+fn assemble(flats: &[Flat], prefix: &[string]) -> Toml {
     depth := prefix.len();
-    mut entries: TomlEntry[] = [];
-    mut seen: string[] = [];
+    mut entries: []TomlEntry = [];
+    mut seen: []string = [];
     for f in flats {
         if f.path.len() <= depth || (depth > 0 && !strict_prefix(prefix, &f.path)) {
             continue;
@@ -493,26 +493,26 @@ fn assemble(flats: &Flat[], prefix: &string[]) -> Toml {
         if known {
             continue;
         }
-        seen.push(seg.bytes().text());
+        seen.push(seg.bytes().to_text_lossy());
         if f.path.len() == depth + 1 && !f.header {
-            entries.push(TomlEntry { key: seg.bytes().text(), value: copy_toml(&f.value) });
+            entries.push(TomlEntry { key: seg.bytes().to_text_lossy(), value: copy_toml(&f.value) });
         } else {
-            mut child: string[] = [];
+            mut child: []string = [];
             for i in depth + 1 {
-                child.push(f.path[i].bytes().text());
+                child.push(f.path[i].bytes().to_text_lossy());
             }
-            entries.push(TomlEntry { key: seg.bytes().text(), value: assemble(flats, &child) });
+            entries.push(TomlEntry { key: seg.bytes().to_text_lossy(), value: assemble(flats, &child) });
         }
     }
     Toml::Table(entries)
 }
 
 pub fn parse_toml(text: &str) -> TomlError!Toml {
-    mut copy: u8[] = [];
+    mut copy: []u8 = [];
     copy.append(text.bytes());
     mut r := Reader { text: copy, pos: 0 };
-    mut flats: Flat[] = [];
-    mut table: string[] = [];
+    mut flats: []Flat = [];
+    mut table: []string = [];
     loop {
         r.skip_gaps();
         c := r.peek() ?? break;
@@ -532,9 +532,9 @@ pub fn parse_toml(text: &str) -> TomlError!Toml {
             if conflicts(&flats, &path, true) {
                 return TomlError { fault: .DuplicateKey, offset: at };
             }
-            mut copy: string[] = [];
+            mut copy: []string = [];
             for seg in &path {
-                copy.push(seg.bytes().text());
+                copy.push(seg.bytes().to_text_lossy());
             }
             flats.push(Flat { path: copy, value: Toml::Table([]), header: true });
             table = path;
@@ -548,12 +548,12 @@ pub fn parse_toml(text: &str) -> TomlError!Toml {
         r.pos += 1;
         v := r.value()?;
         r.end_line()?;
-        mut path: string[] = [];
+        mut path: []string = [];
         for seg in &table {
-            path.push(seg.bytes().text());
+            path.push(seg.bytes().to_text_lossy());
         }
         for seg in &key {
-            path.push(seg.bytes().text());
+            path.push(seg.bytes().to_text_lossy());
         }
         if conflicts(&flats, &path, false) {
             return TomlError { fault: .DuplicateKey, offset: at };
@@ -651,11 +651,11 @@ pub struct CompactionConfig {
     pub after_answer: bool,
     pub idle_before_cache_expiry: bool,
     pub idle_min_context_tokens: u64,
-    pub budgets: CompactionBudgetOverride[]
+    pub budgets: []CompactionBudgetOverride
 }
 
-fn compaction_budgets_from_toml(root: &Toml) -> borg_types::BorgError!CompactionBudgetOverride[] {
-    mut out := CompactionBudgetOverride[];
+fn compaction_budgets_from_toml(root: &Toml) -> borg_types::BorgError![]CompactionBudgetOverride {
+    mut out := []CompactionBudgetOverride();
     match lookup(root, "compaction", "budgets") {
         Some(node) => {
             match node {
@@ -664,7 +664,7 @@ fn compaction_budgets_from_toml(root: &Toml) -> borg_types::BorgError!Compaction
                         match &e.value {
                             .Table(_) => {
                                 out.push(CompactionBudgetOverride {
-                                    key: e.key.bytes().text(),
+                                    key: e.key.bytes().to_text_lossy(),
                                     reserve_tokens: count(&e.value, "", "reserve_tokens", 0)?,
                                     keep_recent_tokens: count(&e.value, "", "keep_recent_tokens", 0)?,
                                     context_window_tokens: count(&e.value, "", "context_window_tokens", 0)?
@@ -690,19 +690,19 @@ pub struct RouteEntry {
 
 pub struct RouteChain {
     pub name: string,
-    pub routes: RouteEntry[]
+    pub routes: []RouteEntry
 }
 
 pub struct ModelsConfig {
-    pub fallback: RouteEntry[],
-    pub chains: RouteChain[],
+    pub fallback: []RouteEntry,
+    pub chains: []RouteChain,
     pub usage_limit_auto_resume: bool
 }
 
 // `[scout]`: the model scout subagents run on (empty: the caller's default) and its fallbacks.
 pub struct ScoutConfig {
     pub model: string,
-    pub fallback: string[]
+    pub fallback: []string
 }
 
 pub struct ExtensionPolicyConfig {
@@ -714,7 +714,7 @@ pub struct ExtensionPolicyConfig {
 
 pub struct KeybindingEntry {
     pub action: string,
-    pub chords: string[]
+    pub chords: []string
 }
 
 pub struct ShellConfig {
@@ -737,7 +737,7 @@ pub struct HookConfig {
     pub event: string,
     pub matcher: string,
     pub command: string,
-    pub args: string[],
+    pub args: []string,
     pub timeout_ms: u64,
     pub enabled: bool
 }
@@ -746,27 +746,27 @@ pub struct BorgConfig {
     pub capabilities: Capabilities,
     pub prompt_append: string,
     pub prompt_append_file: string,
-    pub instructions_files: string[],
+    pub instructions_files: []string,
     pub updates: UpdateConfig,
     pub compaction: CompactionConfig,
     pub warming: WarmingMode,
     pub allow_project_mcp: bool,
     pub extensions: ExtensionPolicyConfig,
-    pub aliases: KeyValue[],
-    pub keybindings: KeybindingEntry[],
+    pub aliases: []KeyValue,
+    pub keybindings: []KeybindingEntry,
     pub shell: ShellConfig,
     pub git: GitConfig,
     pub team: TeamConfig,
-    pub hooks: HookConfig[],
+    pub hooks: []HookConfig,
     pub models: ModelsConfig,
     pub scout: ScoutConfig,
     pub prefs: Preferences,
     // `[capture]` as written; borg-capture reads and validates it.
     pub capture: Toml,
     pub dictation: DictationSettings,
-    pub mcp_servers: McpServerConfig[],
+    pub mcp_servers: []McpServerConfig,
     pub lsp: LspSettings,
-    pub custom_providers: CustomProvider[]
+    pub custom_providers: []CustomProvider
 }
 
 fn wrong_type(path: &str, want: &str) -> borg_types::BorgError {
@@ -853,9 +853,9 @@ fn text_value(root: &Toml, section: &str, key: &str) -> borg_types::BorgError!st
 }
 
 fn owned(bytes: &[u8]) -> string {
-    mut out: u8[] = [];
+    mut out: []u8 = [];
     out.append(bytes);
-    out.text()
+    out.to_text_lossy()
 }
 
 fn trimmed(text: &string) -> string {
@@ -864,8 +864,8 @@ fn trimmed(text: &string) -> string {
     owned(inner.bytes())
 }
 
-fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError!RouteEntry[] {
-    mut out: RouteEntry[] = [];
+fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError![]RouteEntry {
+    mut out: []RouteEntry = [];
     match node {
         .Arr(items) => {
             for item in items {
@@ -997,7 +997,7 @@ pub fn hook_matcher_matches(matcher: &str, subject: &str) -> bool {
 }
 
 // Expands `/alias [args...]` using configured command aliases (up to 4 hops to prevent cycles).
-pub fn expand_command_alias(aliases: &KeyValue[], line: &str) -> string {
+pub fn expand_command_alias(aliases: &[KeyValue], line: &str) -> string {
     mut cur := owned(line.bytes());
     for _ in 4 {
         mut matched: string? = None;
@@ -1025,7 +1025,7 @@ pub fn expand_command_alias(aliases: &KeyValue[], line: &str) -> string {
                 }
             }
         }
-        let Some(target) = matched else {
+        Some(target) := matched else {
             return cur;
         };
         if rest_text.len() > 0 {
@@ -1038,15 +1038,15 @@ pub fn expand_command_alias(aliases: &KeyValue[], line: &str) -> string {
 }
 
 fn kb_entry(action: &str, chords: &[&str]) -> KeybindingEntry {
-    mut out: string[] = [];
+    mut out: []string = [];
     for c in chords {
         out.push(c.to_string());
     }
     KeybindingEntry { action: action.to_string(), chords: out }
 }
 
-pub fn default_keybindings() -> KeybindingEntry[] {
-    KeybindingEntry[
+pub fn default_keybindings() -> []KeybindingEntry {
+    []KeybindingEntry[
         kb_entry("send", &["enter"]),
         kb_entry("queue", &["tab"]),
         kb_entry("newline", &["shift+enter", "alt+enter"]),
@@ -1067,15 +1067,15 @@ pub fn default_keybindings() -> KeybindingEntry[] {
     ]
 }
 
-pub fn merged_keybindings(overrides: &KeybindingEntry[]) -> KeybindingEntry[] {
+pub fn merged_keybindings(overrides: &[KeybindingEntry]) -> []KeybindingEntry {
     mut out := default_keybindings();
     for o in overrides {
         mut found := false;
         for i in out.len() {
             if out[i].action == o.action {
-                mut copy: string[] = [];
+                mut copy: []string = [];
                 for c in &o.chords {
-                    copy.push(c.bytes().text());
+                    copy.push(c.bytes().to_text_lossy());
                 }
                 out[i].chords = copy;
                 found = true;
@@ -1083,11 +1083,11 @@ pub fn merged_keybindings(overrides: &KeybindingEntry[]) -> KeybindingEntry[] {
             }
         }
         if !found {
-            mut copy: string[] = [];
+            mut copy: []string = [];
             for c in &o.chords {
-                copy.push(c.bytes().text());
+                copy.push(c.bytes().to_text_lossy());
             }
-            out.push(KeybindingEntry { action: o.action.bytes().text(), chords: copy });
+            out.push(KeybindingEntry { action: o.action.bytes().to_text_lossy(), chords: copy });
         }
     }
     out
@@ -1120,8 +1120,8 @@ fn native_access_from_toml(root: &Toml, fallback: &str) -> borg_types::BorgError
     }
 }
 
-fn aliases_from_toml(root: &Toml) -> borg_types::BorgError!KeyValue[] {
-    mut out: KeyValue[] = [];
+fn aliases_from_toml(root: &Toml) -> borg_types::BorgError![]KeyValue {
+    mut out: []KeyValue = [];
     cmds := root.get("commands") ?? return out;
     tbl := cmds.get("aliases") ?? return out;
     match tbl {
@@ -1136,7 +1136,7 @@ fn aliases_from_toml(root: &Toml) -> borg_types::BorgError!KeyValue[] {
                         if !t.starts_with("/") {
                             return wrong_type(&f"commands.aliases.{e.key}", "a slash command starting with `/`");
                         }
-                        out.push(KeyValue { key: e.key.bytes().text(), value: t });
+                        out.push(KeyValue { key: e.key.bytes().to_text_lossy(), value: t });
                     },
                     _ => { return wrong_type(&f"commands.aliases.{e.key}", "a slash command string"); }
                 }
@@ -1147,8 +1147,8 @@ fn aliases_from_toml(root: &Toml) -> borg_types::BorgError!KeyValue[] {
     out
 }
 
-fn keybindings_from_toml(root: &Toml) -> borg_types::BorgError!KeybindingEntry[] {
-    mut out: KeybindingEntry[] = [];
+fn keybindings_from_toml(root: &Toml) -> borg_types::BorgError![]KeybindingEntry {
+    mut out: []KeybindingEntry = [];
     tbl := root.get("keybindings") ?? return out;
     match tbl {
         .Table(entries) => {
@@ -1156,7 +1156,7 @@ fn keybindings_from_toml(root: &Toml) -> borg_types::BorgError!KeybindingEntry[]
                 if !valid_alias_name(&e.key) {
                     return wrong_type(&f"keybindings.{e.key}", "a valid keybinding action name");
                 }
-                mut chords: string[] = [];
+                mut chords: []string = [];
                 match &e.value {
                     .Str(s) => {
                         t := lowered(&trimmed(s));
@@ -1181,7 +1181,7 @@ fn keybindings_from_toml(root: &Toml) -> borg_types::BorgError!KeybindingEntry[]
                     },
                     _ => { return wrong_type(&f"keybindings.{e.key}", "a key chord string or array of strings"); }
                 }
-                out.push(KeybindingEntry { action: e.key.bytes().text(), chords });
+                out.push(KeybindingEntry { action: e.key.bytes().to_text_lossy(), chords });
             }
         },
         _ => { return wrong_type("keybindings", "a table"); }
@@ -1189,8 +1189,8 @@ fn keybindings_from_toml(root: &Toml) -> borg_types::BorgError!KeybindingEntry[]
     out
 }
 
-fn hooks_from_toml(root: &Toml) -> borg_types::BorgError!HookConfig[] {
-    mut out: HookConfig[] = [];
+fn hooks_from_toml(root: &Toml) -> borg_types::BorgError![]HookConfig {
+    mut out: []HookConfig = [];
     tbl := root.get("hooks") ?? return out;
     match tbl {
         .Table(entries) => {
@@ -1211,7 +1211,7 @@ fn hooks_from_toml(root: &Toml) -> borg_types::BorgError!HookConfig[] {
                     return wrong_type(&f"{base}.event", "a known lifecycle event");
                 }
                 mut enabled := true;
-                if let Some(en) = e.value.get("enabled") {
+                if Some(en) := e.value.get("enabled") {
                     match en {
                         .Bool(b) => { enabled = b; },
                         _ => { return wrong_type(&f"{base}.enabled", "a boolean"); }
@@ -1228,7 +1228,7 @@ fn hooks_from_toml(root: &Toml) -> borg_types::BorgError!HookConfig[] {
                     return wrong_type(&f"{base}.command", "a non-empty command");
                 }
                 mut matcher := "*".to_string();
-                if let Some(mnode) = e.value.get("matcher") {
+                if Some(mnode) := e.value.get("matcher") {
                     match mnode {
                         .Str(s) => {
                             ms := trimmed(s);
@@ -1239,14 +1239,14 @@ fn hooks_from_toml(root: &Toml) -> borg_types::BorgError!HookConfig[] {
                         _ => { return wrong_type(&f"{base}.matcher", "a string"); }
                     }
                 }
-                mut args: string[] = [];
-                if let Some(anode) = e.value.get("args") {
+                mut args: []string = [];
+                if Some(anode) := e.value.get("args") {
                     if !strings_of(anode, &mut args) {
                         return wrong_type(&f"{base}.args", "an array of strings");
                     }
                 }
                 mut timeout_ms: u64 = 10000;
-                if let Some(tnode) = e.value.get("timeout_ms") {
+                if Some(tnode) := e.value.get("timeout_ms") {
                     match tnode {
                         .Int(n) => {
                             if (n <= 0) || (n > 60000) {
@@ -1258,7 +1258,7 @@ fn hooks_from_toml(root: &Toml) -> borg_types::BorgError!HookConfig[] {
                     }
                 }
                 out.push(HookConfig {
-                    name: e.key.bytes().text(),
+                    name: e.key.bytes().to_text_lossy(),
                     event: ev_raw,
                     matcher,
                     command: cmd_raw,
@@ -1279,22 +1279,22 @@ impl BorgConfig {
             capabilities: Capabilities::defaults(),
             prompt_append: "".to_string(),
             prompt_append_file: "".to_string(),
-            instructions_files: string[],
+            instructions_files: []string(),
             updates: UpdateConfig { auto_install: true, check_interval_hours: 24 },
-            compaction: CompactionConfig { background: true, background_threshold_percent: 80, after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
+            compaction: CompactionConfig { background: true, background_threshold_percent: 80, after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: []CompactionBudgetOverride() },
             warming: .Idle,
             allow_project_mcp: false,
             extensions: ExtensionPolicyConfig { allow_project_mcp: false, default_access: "trusted".to_string(), project_access: "trusted".to_string(), native_access: "deny".to_string() },
-            aliases: KeyValue[],
-            keybindings: KeybindingEntry[],
+            aliases: []KeyValue(),
+            keybindings: []KeybindingEntry(),
             shell: ShellConfig { command: "".to_string() },
             git: GitConfig { identity: "".to_string() },
             team: TeamConfig { worker_concurrency: 16, preset: "".to_string(), max_tokens: 0, max_wall_time_ms: 0 },
-            hooks: HookConfig[],
+            hooks: []HookConfig(),
             models: ModelsConfig { fallback: [], chains: [], usage_limit_auto_resume: true },
-            scout: ScoutConfig { model: "".to_string(), fallback: string[] },
+            scout: ScoutConfig { model: "".to_string(), fallback: []string() },
             prefs: Preferences::defaults(),
-            capture: Toml::Table(TomlEntry[]),
+            capture: Toml::Table([]TomlEntry()),
             dictation: DictationSettings::defaults(),
             mcp_servers: [],
             lsp: LspSettings { enabled: true, idle_timeout_secs: 600 },
@@ -1304,8 +1304,8 @@ impl BorgConfig {
 
     pub fn parse(text: &str) -> borg_types::BorgError!BorgConfig {
         match parse_toml(text) {
-            doc: Toml => { return BorgConfig::from_toml(&doc); },
-            err: TomlError => {
+            Ok(doc) => { return BorgConfig::from_toml(&doc); },
+            Err(err) => {
                 return borg_types::BorgError::about(.Config, "agent.toml", f"TOML error {err.fault.u8()} at byte {err.offset}");
             }
         }
@@ -1340,19 +1340,19 @@ impl BorgConfig {
             None => {}
         }
 
-        mut fallback: RouteEntry[] = [];
+        mut fallback: []RouteEntry = [];
         match lookup(root, "models", "fallback") {
             Some(node) => { fallback = route_entries(node, "models.fallback")?; },
             None => {}
         }
-        mut chains: RouteChain[] = [];
+        mut chains: []RouteChain = [];
         match lookup(root, "models", "chains") {
             Some(node) => {
                 match node {
                     .Table(entries) => {
                         for e in entries {
                             path := f"models.chains.{e.key}";
-                            chains.push(RouteChain { name: e.key.bytes().text(), routes: route_entries(&e.value, &path)? });
+                            chains.push(RouteChain { name: e.key.bytes().to_text_lossy(), routes: route_entries(&e.value, &path)? });
                         }
                     },
                     _ => { return wrong_type("models.chains", "a table"); }
@@ -1361,7 +1361,7 @@ impl BorgConfig {
             None => {}
         }
 
-        mut scout_fallback: string[] = [];
+        mut scout_fallback: []string = [];
         for spec in string_list(root, "scout", "fallback")? {
             s := trimmed(&spec);
             if s.len() > 0 {
@@ -1433,7 +1433,7 @@ impl BorgConfig {
             models: ModelsConfig { fallback: fallback, chains: chains, usage_limit_auto_resume: flag(root, "models", "usage_limit_auto_resume", d.models.usage_limit_auto_resume)? },
             scout: ScoutConfig { model: trimmed(&scout_model), fallback: scout_fallback },
             prefs: Preferences::from_toml(root)?,
-            capture: copy_toml(root.get("capture") ?? &Toml::Table(TomlEntry[])),
+            capture: copy_toml(root.get("capture") ?? &Toml::Table([]TomlEntry())),
             dictation: DictationSettings::from_toml(root)?,
             mcp_servers: mcp_servers_from_toml(root),
             lsp: LspSettings {
@@ -1458,14 +1458,14 @@ impl BorgConfig {
 
     // `ModelsConfig::resolve`: expands `chain:<name>` includes depth-first, rejects unknown and
     // self-including chains, and keeps the first place of a route listed twice.
-    pub fn resolve_fallback(&self) -> borg_types::BorgError!RouteEntry[] {
-        mut out: RouteEntry[] = [];
-        mut open: string[] = [];
+    pub fn resolve_fallback(&self) -> borg_types::BorgError![]RouteEntry {
+        mut out: []RouteEntry = [];
+        mut open: []string = [];
         self.expand(&self.models.fallback, &mut open, &mut out)?;
         out
     }
 
-    fn expand(&self, entries: &RouteEntry[], open: &mut string[], out: &mut RouteEntry[]) -> borg_types::BorgError!() {
+    fn expand(&self, entries: &[RouteEntry], open: &mut []string, out: &mut []RouteEntry) -> borg_types::BorgError!() {
         for e in entries {
             spec: &str = &e.spec;
             if spec.starts_with("chain:") {
@@ -1496,7 +1496,7 @@ impl BorgConfig {
                 }
             }
             if !known {
-                out.push(RouteEntry { spec: e.spec.bytes().text(), allow_api_billing: e.allow_api_billing });
+                out.push(RouteEntry { spec: e.spec.bytes().to_text_lossy(), allow_api_billing: e.allow_api_billing });
             }
         }
         ()
@@ -1586,14 +1586,14 @@ fn word_index(words: &[&str], text: &str) -> u64? {
 }
 
 fn join_words(words: &[&str]) -> string {
-    mut out: u8[] = [];
+    mut out: []u8 = [];
     for i, w in words {
         if i > 0 {
             out.append(b", ");
         }
         out.append(w.bytes());
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // `true`/`false` and their switch-like spellings.
@@ -1636,7 +1636,7 @@ fn text_or(root: &Toml, section: &str, key: &str, fallback: &str) -> borg_types:
     }
 }
 
-fn strings_of(node: &Toml, out: &mut string[]) -> bool {
+fn strings_of(node: &Toml, out: &mut []string) -> bool {
     match node {
         .Arr(items) => {
             for item in items {
@@ -1651,8 +1651,8 @@ fn strings_of(node: &Toml, out: &mut string[]) -> bool {
     }
 }
 
-fn string_list(root: &Toml, section: &str, key: &str) -> borg_types::BorgError!string[] {
-    mut out: string[] = [];
+fn string_list(root: &Toml, section: &str, key: &str) -> borg_types::BorgError![]string {
+    mut out: []string = [];
     match lookup(root, section, key) {
         Some(node) => {
             if !strings_of(node, &mut out) {
@@ -1718,7 +1718,7 @@ pub struct Preferences {
     pub permission_mode: string,
     pub response_language: string,
     pub steer_active: bool,
-    pub pinned_models: string[],
+    pub pinned_models: []string,
     pub streaming_word: bool,
     // 0 expanded, 1 collapsed, 2 until the next action.
     pub diff_expansion: u64,
@@ -1898,13 +1898,13 @@ pub struct McpServerConfig {
     pub transport: string,
     pub enabled: bool,
     pub command: string,
-    pub args: string[],
-    pub env: KeyValue[],
+    pub args: []string,
+    pub env: []KeyValue,
     pub url: string,
-    pub headers: KeyValue[],
+    pub headers: []KeyValue,
     // 0 = the client's default.
     pub timeout_ms: u64,
-    pub allowed_tools: string[],
+    pub allowed_tools: []string,
     // Optional env var carrying a static Bearer token for HTTP MCP servers.
     pub bearer_token_env: string,
     // Centralized Borg-managed OAuth 2.1 + PKCE settings for HTTP MCP servers.
@@ -1914,13 +1914,13 @@ pub struct McpServerConfig {
     pub oauth_authorization_url: string,
     pub oauth_token_url: string,
     pub oauth_registration_url: string,
-    pub oauth_scopes: string[],
+    pub oauth_scopes: []string,
     pub oauth_redirect_uri: string,
     // Why the entry is malformed ("" when it is not).
     pub config_error: string
 }
 
-fn pairs_of(node: &Toml, out: &mut KeyValue[]) -> bool {
+fn pairs_of(node: &Toml, out: &mut []KeyValue) -> bool {
     match node {
         .Table(entries) => {
             for e in entries {
@@ -2121,8 +2121,8 @@ fn server_nest(node: &Toml) -> bool {
 }
 
 // Every MCP server of the document in source order, disabled and malformed ones included.
-pub fn mcp_servers_from_toml(root: &Toml) -> McpServerConfig[] {
-    mut out: McpServerConfig[] = [];
+pub fn mcp_servers_from_toml(root: &Toml) -> []McpServerConfig {
+    mut out: []McpServerConfig = [];
     mcp := root.get("mcp") ?? return out;
     match mcp {
         .Table(entries) => {
@@ -2150,7 +2150,7 @@ pub fn mcp_servers_from_toml(root: &Toml) -> McpServerConfig[] {
 
 // The `[mcp.<name>]` table of a server, as `mcp.add` writes it.
 pub fn mcp_server_toml(s: &McpServerConfig) -> Toml {
-    mut entries: TomlEntry[] = [];
+    mut entries: []TomlEntry = [];
     entries.push(TomlEntry { key: "transport".to_string(), value: Toml::Str(owned(s.transport.bytes())) });
     if s.command.len() > 0 {
         entries.push(TomlEntry { key: "command".to_string(), value: Toml::Str(owned(s.command.bytes())) });
@@ -2178,7 +2178,7 @@ pub fn mcp_server_toml(s: &McpServerConfig) -> Toml {
     }
     has_oauth_fields := (s.oauth_client_id.len() > 0) || (s.oauth_client_secret_env.len() > 0) || (s.oauth_authorization_url.len() > 0) || (s.oauth_token_url.len() > 0) || (s.oauth_registration_url.len() > 0) || (s.oauth_scopes.len() > 0) || (s.oauth_redirect_uri.len() > 0);
     if has_oauth_fields {
-        mut oe: TomlEntry[] = [];
+        mut oe: []TomlEntry = [];
         oe.push(TomlEntry { key: "enabled".to_string(), value: Toml::Bool(s.oauth_enabled) });
         if s.oauth_client_id.len() > 0 {
             oe.push(TomlEntry { key: "client_id".to_string(), value: Toml::Str(owned(s.oauth_client_id.bytes())) });
@@ -2209,16 +2209,16 @@ pub fn mcp_server_toml(s: &McpServerConfig) -> Toml {
     Toml::Table(entries)
 }
 
-fn pairs_toml(pairs: &KeyValue[]) -> Toml {
-    mut entries: TomlEntry[] = [];
+fn pairs_toml(pairs: &[KeyValue]) -> Toml {
+    mut entries: []TomlEntry = [];
     for p in pairs {
         entries.push(TomlEntry { key: owned(p.key.bytes()), value: Toml::Str(owned(p.value.bytes())) });
     }
     Toml::Table(entries)
 }
 
-pub fn strings_toml(items: &string[]) -> Toml {
-    mut out: Toml[] = [];
+pub fn strings_toml(items: &[string]) -> Toml {
+    mut out: []Toml = [];
     for s in items {
         out.push(Toml::Str(owned(s.bytes())));
     }
@@ -2241,9 +2241,9 @@ pub struct CustomProvider {
     pub base_url: string,
     // "openai" (Chat Completions) or "anthropic" (Messages).
     pub api_format: string,
-    pub keys: string[],
+    pub keys: []string,
     pub active_key: string,
-    pub models: CustomModel[]
+    pub models: []CustomModel
 }
 
 // Provider ids name a TOML table and a credential-store key: [a-z0-9_-], 1..40.
@@ -2294,7 +2294,7 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
         return wrong_type(&path, "openai or anthropic");
     }
     base_url := text_value(node, "", "base_url")? ?? "".to_string();
-    mut keys: string[] = [];
+    mut keys: []string = [];
     match node.get("keys") {
         Some(k) => {
             if !strings_of(k, &mut keys) {
@@ -2304,7 +2304,7 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
         },
         None => {}
     }
-    mut models: CustomModel[] = [];
+    mut models: []CustomModel = [];
     match node.get("models") {
         Some(m) => {
             match m {
@@ -2337,8 +2337,8 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
     }
 }
 
-fn custom_providers_from_toml(root: &Toml) -> borg_types::BorgError!CustomProvider[] {
-    mut out: CustomProvider[] = [];
+fn custom_providers_from_toml(root: &Toml) -> borg_types::BorgError![]CustomProvider {
+    mut out: []CustomProvider = [];
     table := root.get("custom_providers") ?? return out;
     match table {
         .Table(entries) => {
@@ -2353,7 +2353,7 @@ fn custom_providers_from_toml(root: &Toml) -> borg_types::BorgError!CustomProvid
 
 // The `[custom_providers.<id>]` table of a provider.
 pub fn custom_provider_toml(p: &CustomProvider) -> Toml {
-    mut entries: TomlEntry[] = [];
+    mut entries: []TomlEntry = [];
     entries.push(TomlEntry { key: "name".to_string(), value: Toml::Str(owned(p.name.bytes())) });
     entries.push(TomlEntry { key: "base_url".to_string(), value: Toml::Str(owned(p.base_url.bytes())) });
     entries.push(TomlEntry { key: "api_format".to_string(), value: Toml::Str(owned(p.api_format.bytes())) });
@@ -2361,9 +2361,9 @@ pub fn custom_provider_toml(p: &CustomProvider) -> Toml {
     if p.active_key.len() > 0 {
         entries.push(TomlEntry { key: "active_key".to_string(), value: Toml::Str(owned(p.active_key.bytes())) });
     }
-    mut models: Toml[] = [];
+    mut models: []Toml = [];
     for m in &p.models {
-        mut me: TomlEntry[] = [];
+        mut me: []TomlEntry = [];
         me.push(TomlEntry { key: "id".to_string(), value: Toml::Str(owned(m.id.bytes())) });
         me.push(TomlEntry { key: "name".to_string(), value: Toml::Str(owned(m.name.bytes())) });
         if m.context_window > 0 {
@@ -2388,7 +2388,7 @@ fn is_table_node(v: &Toml) -> bool {
     }
 }
 
-fn push_key(out: &mut u8[], key: &str) {
+fn push_key(out: &mut []u8, key: &str) {
     raw := key.bytes();
     mut bare := raw.len() > 0;
     for c in raw {
@@ -2410,7 +2410,7 @@ fn hex_nibble(n: u64) -> u8 {
     (87 + n).wrap_u8()
 }
 
-fn push_quoted(out: &mut u8[], text: &str) {
+fn push_quoted(out: &mut []u8, text: &str) {
     out.push(b'"');
     for c in text.bytes() {
         if c == b'"' {
@@ -2438,7 +2438,7 @@ fn push_quoted(out: &mut u8[], text: &str) {
     out.push(b'"');
 }
 
-fn push_value(out: &mut u8[], v: &Toml) {
+fn push_value(out: &mut []u8, v: &Toml) {
     match v {
         .Str(s) => { push_quoted(out, s); },
         .Int(n) => { out.append(f"{n}".bytes()); },
@@ -2478,7 +2478,7 @@ fn push_value(out: &mut u8[], v: &Toml) {
     }
 }
 
-fn emit_table(out: &mut u8[], path: &string[], node: &Toml) {
+fn emit_table(out: &mut []u8, path: &[string], node: &Toml) {
     match node {
         .Table(entries) => {
             mut leaves: u64 = 0;
@@ -2510,7 +2510,7 @@ fn emit_table(out: &mut u8[], path: &string[], node: &Toml) {
             }
             for e in entries {
                 if is_table_node(&e.value) {
-                    mut child: string[] = [];
+                    mut child: []string = [];
                     for seg in path {
                         child.push(owned(seg.bytes()));
                     }
@@ -2526,26 +2526,26 @@ fn emit_table(out: &mut u8[], path: &string[], node: &Toml) {
 // The document as TOML text this module parses back to the same tree: leaves first, then each
 // table as a `[dotted.header]`; tables inside arrays become inline tables. Comments are not kept.
 pub fn toml_to_text(doc: &Toml) -> string {
-    mut out: u8[] = [];
-    root: string[] = [];
+    mut out: []u8 = [];
+    root: []string = [];
     emit_table(&mut out, &root, doc);
-    out.text()
+    out.to_text_lossy()
 }
 
 // `a.b.c` as its segments.
-pub fn dotted(key: &str) -> string[] {
-    mut out: string[] = [];
+pub fn dotted(key: &str) -> []string {
+    mut out: []string = [];
     for part in key.bytes().split(b".") {
         out.push(owned(part.trim()));
     }
     out
 }
 
-fn set_at(node: &Toml, path: &string[], depth: u64, value: &Toml) -> Toml {
+fn set_at(node: &Toml, path: &[string], depth: u64, value: &Toml) -> Toml {
     if depth >= path.len() {
         return copy_toml(value);
     }
-    mut entries: TomlEntry[] = [];
+    mut entries: []TomlEntry = [];
     mut found := false;
     match node {
         .Table(old) => {
@@ -2569,14 +2569,14 @@ fn set_at(node: &Toml, path: &string[], depth: u64, value: &Toml) -> Toml {
 
 // A copy of `doc` with `value` at `path`; missing tables on the way are created and a non-table in
 // the way becomes one.
-pub fn toml_set(doc: &Toml, path: &string[], value: &Toml) -> Toml {
+pub fn toml_set(doc: &Toml, path: &[string], value: &Toml) -> Toml {
     set_at(doc, path, 0, value)
 }
 
-fn remove_at(node: &Toml, path: &string[], depth: u64) -> Toml {
+fn remove_at(node: &Toml, path: &[string], depth: u64) -> Toml {
     match node {
         .Table(old) => {
-            mut entries: TomlEntry[] = [];
+            mut entries: []TomlEntry = [];
             for e in old {
                 if &e.key == &path[depth] {
                     if depth + 1 >= path.len() {
@@ -2594,7 +2594,7 @@ fn remove_at(node: &Toml, path: &string[], depth: u64) -> Toml {
 }
 
 // A copy of `doc` without the value at `path` (unchanged when it is absent).
-pub fn toml_remove(doc: &Toml, path: &string[]) -> Toml {
+pub fn toml_remove(doc: &Toml, path: &[string]) -> Toml {
     if path.len() == 0 {
         return copy_toml(doc);
     }
@@ -2618,12 +2618,12 @@ pub fn load_toml_file(path: &str) -> borg_types::BorgError!Toml {
         return Toml::Table([]);
     }
     raw := match fs::read(path.bytes()) {
-        b: u8[] => b,
-        e: fs::Error => { return borg_types::BorgError::about(.Io, path, "cannot read"); }
+        Ok(b) => b,
+        Err(e) => { return borg_types::BorgError::about(.Io, path, "cannot read"); }
     };
     match parse_toml(&raw.to_text_lossy()) {
-        doc: Toml => { return doc; },
-        err: TomlError => {
+        Ok(doc) => { return doc; },
+        Err(err) => {
             return borg_types::BorgError::about(.Config, path, f"TOML error {err.fault.u8()} at byte {err.offset}");
         }
     }
@@ -2634,15 +2634,15 @@ pub fn load_toml_file(path: &str) -> borg_types::BorgError!Toml {
 fn save_toml(path: &str, doc: &Toml) -> borg_types::BorgError!() {
     text := toml_to_text(doc);
     match parse_toml(&text) {
-        d: Toml => {},
-        err: TomlError => { return borg_types::BorgError::about(.Internal, path, "serialized TOML does not parse back"); }
+        Ok(d) => {},
+        Err(err) => { return borg_types::BorgError::about(.Internal, path, "serialized TOML does not parse back"); }
     }
     dir := parent_dir(path);
     if dir.len() > 0 {
         fs::create_dir_all(dir.bytes()) ?? ();
     }
     match fs::write_atomic(path.bytes(), text.bytes()) {
-        e: fs::Error => { return borg_types::BorgError::about(.Io, path, "cannot write"); },
+        Err(e) => { return borg_types::BorgError::about(.Io, path, "cannot write"); },
         _ => {}
     }
     ()
@@ -2658,16 +2658,16 @@ pub fn save_config(path: &str, doc: &Toml) -> borg_types::BorgError!() {
 
 // One change a settings write makes to the document.
 struct SettingWrite {
-    pub path: string[],
+    pub path: []string,
     pub value: Toml,
     pub remove: bool
 }
 
-fn put(out: &mut SettingWrite[], path: &str, value: Toml) {
+fn put(out: &mut []SettingWrite, path: &str, value: Toml) {
     out.push(SettingWrite { path: dotted(path), value, remove: false });
 }
 
-fn drop_key(out: &mut SettingWrite[], path: &str) {
+fn drop_key(out: &mut []SettingWrite, path: &str) {
     out.push(SettingWrite { path: dotted(path), value: Toml::Bool(false), remove: true });
 }
 
@@ -2693,8 +2693,8 @@ fn number_in(key: &str, value: &str, low: u64, high: u64) -> borg_types::BorgErr
     Toml::Int(n.i64())
 }
 
-fn list_of(value: &str) -> string[] {
-    mut out: string[] = [];
+fn list_of(value: &str) -> []string {
+    mut out: []string = [];
     for part in value.bytes().split(b",") {
         t := part.trim();
         if t.len() > 0 {
@@ -2708,11 +2708,11 @@ fn list_of(value: &str) -> string[] {
 // names it, `value` its text form. Aliases the screen sends (`response_streaming`,
 // `composer_cursor`, `prevent_sleep`, ...) land on their agent.toml keys; an empty text clears a
 // text setting.
-fn setting_writes(key: &str, value: &str) -> borg_types::BorgError!SettingWrite[] {
+fn setting_writes(key: &str, value: &str) -> borg_types::BorgError![]SettingWrite {
     k := lowered(key);
     view: &str = value.trim();
     v := owned(view.bytes());
-    mut out: SettingWrite[] = [];
+    mut out: []SettingWrite = [];
     match k {
         "provider" | "model" | "user_label" | "assistant_label" => {
             if v.len() == 0 {
@@ -2828,7 +2828,7 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError!SettingWrite[
 }
 
 // Applies the writes to a copy of `doc`.
-fn apply_writes(doc: &Toml, writes: &SettingWrite[]) -> Toml {
+fn apply_writes(doc: &Toml, writes: &[SettingWrite]) -> Toml {
     mut next := copy_toml(doc);
     for w in writes {
         if w.remove {

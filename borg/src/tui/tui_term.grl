@@ -1,4 +1,5 @@
 module tui_term;
+use mem;
 use strings;
 
 // Terminal surface of the Borg TUI (tui_capture_contract.md §0.3, §0.4, §1, §4, §5): the color
@@ -337,7 +338,7 @@ pub fn decode_utf8(s: &[u8], at: u64) -> Decoded {
     Decoded { cp, len: need }
 }
 
-pub fn push_utf8(out: &mut u8[], cp: u32) {
+pub fn push_utf8(out: &mut []u8, cp: u32) {
     if cp < 128 {
         out.push(cp.u8());
     } else if cp < 2048 {
@@ -370,7 +371,7 @@ pub fn text_width(s: &[u8]) -> u64 {
     w
 }
 
-pub fn push_dec(out: &mut u8[], n: u64) {
+pub fn push_dec(out: &mut []u8, n: u64) {
     if n >= 10 {
         push_dec(out, n / 10);
     }
@@ -398,18 +399,18 @@ pub enum Mode: u8 {
 }
 
 // `alt_screen` false is the inline viewport (`BORG_TUI_SCREEN=inline`).
-pub fn mode_steps(alt_screen: bool) -> Mode[] {
-    mut steps := Mode[];
+pub fn mode_steps(alt_screen: bool) -> []Mode {
+    mut steps := []Mode();
     if alt_screen {
         steps.push(.AltScreen);
     }
-    for m in Mode[.HideCursor, .BracketedPaste, .MouseButtons, .MouseDrag, .MouseMotion, .MouseSgr, .FocusChange, .CursorShape, .KittyKeyboard] {
+    for m in []Mode[.HideCursor, .BracketedPaste, .MouseButtons, .MouseDrag, .MouseMotion, .MouseSgr, .FocusChange, .CursorShape, .KittyKeyboard] {
         steps.push(m);
     }
     steps
 }
 
-pub fn push_mode(out: &mut u8[], m: Mode, enable: bool) {
+pub fn push_mode(out: &mut []u8, m: Mode, enable: bool) {
     match m {
         .CursorShape => {
             if enable {
@@ -451,13 +452,13 @@ pub fn push_mode(out: &mut u8[], m: Mode, enable: bool) {
     }
 }
 
-pub fn enter_modes(out: &mut u8[], alt_screen: bool) {
+pub fn enter_modes(out: &mut []u8, alt_screen: bool) {
     for m in mode_steps(alt_screen) {
         push_mode(out, m, true);
     }
 }
 
-pub fn exit_modes(out: &mut u8[], alt_screen: bool) {
+pub fn exit_modes(out: &mut []u8, alt_screen: bool) {
     steps := mode_steps(alt_screen);
     mut i := steps.len();
     while i > 0 {
@@ -473,7 +474,7 @@ pub enum CursorShape: u8 {
     Block = 2
 }
 
-pub fn push_cursor_shape(out: &mut u8[], shape: CursorShape) {
+pub fn push_cursor_shape(out: &mut []u8, shape: CursorShape) {
     out.append("\x1b[");
     push_dec(out, shape.u8().u64());
     out.append(" q");
@@ -501,7 +502,7 @@ pub fn rich_tui_allowed(term: &[u8], borg_tui: &[u8]) -> bool {
 
 // ---- SGR ----
 
-fn push_color(out: &mut u8[], c: Color, background: bool) {
+fn push_color(out: &mut []u8, c: Color, background: bool) {
     if c.kind == COLOR_RGB {
         if background {
             out.append("48;2;");
@@ -534,10 +535,10 @@ const ATTR_CODES: [8]u8 = [1, 2, 3, 4, 5, 7, 8, 9];
 // The SGR that turns `from` into `to`: only added attributes and changed colors when no
 // attribute is removed, else a reset followed by the whole of `to`. `from` None means the
 // terminal's current style is unknown.
-pub fn push_sgr_delta(out: &mut u8[], from: Style?, to: Style) {
+pub fn push_sgr_delta(out: &mut []u8, from: Style?, to: Style) {
     mut base := PLAIN;
     mut reset := true;
-    if let Some(f) = from {
+    if Some(f) := from {
         if f == to {
             return;
         }
@@ -589,7 +590,7 @@ $copy pub struct CursorState {
 pub struct Frame {
     pub cols: u16,
     pub rows: u16,
-    pub cells: Cell[],
+    pub cells: []Cell,
     pub cursor: CursorState
 }
 
@@ -598,14 +599,14 @@ impl Frame {
         Frame {
             cols,
             rows,
-            cells: Cell[fill; cols.u64() * rows.u64()],
+            cells: []Cell[fill; cols.u64() * rows.u64()],
             cursor: CursorState { x: 0, y: 0, visible: false }
         }
     }
 }
 
 
-fn push_cup(out: &mut u8[], x: u64, y: u64) {
+fn push_cup(out: &mut []u8, x: u64, y: u64) {
     out.append("\x1b[");
     push_dec(out, y + 1);
     out.push(b';');
@@ -617,7 +618,7 @@ fn push_cup(out: &mut u8[], x: u64, y: u64) {
 // gets one cursor move and one SGR delta, unchanged cells are skipped, and everything is wrapped
 // in a `?2026` synchronized update. Writes nothing at all when the frames are equal. Frames of
 // different sizes repaint every cell. Returns the number of cells written.
-fn diff_render(prev: &Frame, next: &Frame, out: &mut u8[]) -> u64 {
+fn diff_render(prev: &Frame, next: &Frame, out: &mut []u8) -> u64 {
     cols := next.cols.u64();
     total := next.cells.len();
     same_size := (prev.cols == next.cols) && (prev.rows == next.rows) && (prev.cells.len() == total);
@@ -679,7 +680,7 @@ fn diff_render(prev: &Frame, next: &Frame, out: &mut u8[]) -> u64 {
 
 // Like `diff_render`, but scans only rows marked dirty in `dirty_rows`, so typing, hover, and
 // status-bar animation frames skip untouched rows completely.
-fn diff_render_rows(prev: &Frame, next: &Frame, dirty_rows: &[bool], out: &mut u8[]) -> u64 {
+fn diff_render_rows(prev: &Frame, next: &Frame, dirty_rows: &[bool], out: &mut []u8) -> u64 {
     cols := next.cols.u64();
     rows := next.rows.u64();
     total := next.cells.len();
@@ -755,7 +756,7 @@ fn diff_render_rows(prev: &Frame, next: &Frame, dirty_rows: &[bool], out: &mut u
 pub struct CellGrid {
     pub prev: Frame,
     pub next: Frame,
-    dirty_rows: bool[]
+    dirty_rows: []bool
 }
 
 impl CellGrid {
@@ -763,7 +764,7 @@ impl CellGrid {
         CellGrid {
             prev: Frame::new(cols, rows, STALE),
             next: Frame::new(cols, rows, BLANK),
-            dirty_rows: bool[true; rows.u64()]
+            dirty_rows: []bool[true; rows.u64()]
         }
     }
     pub fn cols(&self) -> u16 {
@@ -780,7 +781,7 @@ impl CellGrid {
         }
         self.prev = Frame::new(cols, rows, STALE);
         self.next = Frame::new(cols, rows, BLANK);
-        self.dirty_rows = bool[true; rows.u64()];
+        self.dirty_rows = []bool[true; rows.u64()];
         true
     }
     // Marks `[x..x+w, y..y+h)` stale so `render` repaints background cells over cleared
@@ -832,7 +833,7 @@ impl CellGrid {
         }
         false
     }
-    pub fn render(&mut self, out: &mut u8[]) -> u64 {
+    pub fn render(&mut self, out: &mut []u8) -> u64 {
         cols := self.next.cols.u64();
         rows := self.next.rows.u64();
         same_size := (self.prev.cols == self.next.cols) && (self.prev.rows == self.next.rows)
@@ -853,8 +854,8 @@ impl CellGrid {
         } else {
             self.prev.cols = self.next.cols;
             self.prev.rows = self.next.rows;
-            self.prev.cells = self.next.cells.copy();
-            self.dirty_rows = bool[false; rows];
+            self.prev.cells = self.next.cells.clone();
+            self.dirty_rows = []bool[false; rows];
         }
         self.prev.cursor = self.next.cursor;
         written
@@ -1017,10 +1018,10 @@ $copy pub struct Size {
 pub enum TermEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
-    Paste(u8[]),
+    Paste([]u8),
     Focus(bool),
     Resize(Size),
-    Unknown(u8[])
+    Unknown([]u8)
 }
 
 pub fn key(code: KeyCode, mods: u8) -> KeyEvent {
@@ -1047,21 +1048,21 @@ const MAX_SEQUENCE: u64 = 256;
 // chunk stays pending too; the reader calls `flush` once the tty has been quiet (with the Kitty
 // protocol Esc arrives as `CSI 27 u`, so this only matters for legacy terminals).
 pub struct InputParser {
-    pending: u8[],
-    paste: u8[],
+    pending: []u8,
+    paste: []u8,
     in_paste: bool
 }
 
 impl InputParser {
     pub fn new() -> InputParser {
-        InputParser { pending: u8[], paste: u8[], in_paste: false }
+        InputParser { pending: []u8(), paste: []u8(), in_paste: false }
     }
 
     pub fn has_pending(&self) -> bool {
         (self.pending.len() != 0) || self.in_paste
     }
 
-    pub fn feed(&mut self, data: &[u8], out: &mut TermEvent[]) {
+    pub fn feed(&mut self, data: &[u8], out: &mut []TermEvent) {
         self.pending.append(data);
         mut i: u64 = 0;
         n := self.pending.len();
@@ -1071,7 +1072,7 @@ impl InputParser {
                 match rest.find("\x1b[201~") {
                     Some(end) => {
                         self.paste.append(rest[0..end]);
-                        out.push(.Paste(self.paste.replace(u8[])));
+                        out.push(.Paste(mem::replace(&mut self.paste, []u8())));
                         self.in_paste = false;
                         i += end + 6;
                     },
@@ -1099,17 +1100,17 @@ impl InputParser {
         if i == n {
             self.pending.clear();
         } else if i > 0 {
-            self.pending = self.pending[i..n].copy();
+            self.pending = self.pending[i..n].to_vec();
         }
     }
 
     // The tty went quiet: whatever is pending is complete as it stands. A lone ESC is the Esc
     // key; ESC + a partial sequence is Alt+its first byte followed by the rest as Unknown.
-    pub fn flush(&mut self, out: &mut TermEvent[]) {
+    pub fn flush(&mut self, out: &mut []TermEvent) {
         if self.in_paste || (self.pending.len() == 0) {
             return;
         }
-        p := self.pending.replace(u8[]);
+        p := mem::replace(&mut self.pending, []u8());
         if p.len() == 1 && (p[0] == 27) {
             out.push(.Key(key(.Esc, 0)));
             return;
@@ -1123,7 +1124,7 @@ const PASTE_START: u64 = u64::MAX;
 
 // Parses one event at the start of `s`, pushing it to `out`; returns the bytes consumed, 0 when
 // `s` holds only the start of an event.
-fn parse_one(s: &[u8], out: &mut TermEvent[]) -> u64 {
+fn parse_one(s: &[u8], out: &mut []TermEvent) -> u64 {
     b := s[0];
     if b != 27 {
         return parse_plain(s, 0, out);
@@ -1183,7 +1184,7 @@ fn parse_one(s: &[u8], out: &mut TermEvent[]) -> u64 {
 }
 
 // A key from one plain byte or UTF-8 character at `s[at]`.
-fn parse_plain(s: &[u8], at: u64, out: &mut TermEvent[]) -> u64 {
+fn parse_plain(s: &[u8], at: u64, out: &mut []TermEvent) -> u64 {
     b := s[at];
     mut k := key(.Char(b.u32()), 0);
     if b == b'\r' {
@@ -1204,7 +1205,7 @@ fn parse_plain(s: &[u8], at: u64, out: &mut TermEvent[]) -> u64 {
             return 0;
         }
         if d.cp == 65533 && (d.len == 1) {
-            out.push(.Unknown(s[at..at + 1].copy()));
+            out.push(.Unknown(s[at..at + 1].to_vec()));
             return 1;
         }
         k.code = .Char(d.cp);
@@ -1235,8 +1236,8 @@ $copy struct Param {
     subs: u64
 }
 
-fn parse_params(p: &[u8]) -> Param[] {
-    mut out := Param[];
+fn parse_params(p: &[u8]) -> []Param {
+    mut out := []Param();
     mut cur := Param { v: [0; 3], subs: 1 };
     for b in p {
         if b == b';' {
@@ -1254,7 +1255,7 @@ fn parse_params(p: &[u8]) -> Param[] {
 }
 
 // Modifier bits and event kind from an xterm/Kitty modifier parameter (`1 + bits[:event]`).
-fn mods_of(ps: &Param[], index: u64) -> KeyEvent {
+fn mods_of(ps: &[Param], index: u64) -> KeyEvent {
     mut k := key(.Unknown(0), 0);
     if index < ps.len() {
         m := ps[index].v[0];
@@ -1271,12 +1272,12 @@ fn mods_of(ps: &Param[], index: u64) -> KeyEvent {
     k
 }
 
-fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
+fn parse_csi(s: &[u8], out: &mut []TermEvent) -> u64 {
     mut j: u64 = 2;
     while (j < s.len()) && (s[j] >= b' ') && (s[j] <= b'?') {
         j += 1;
         if j > MAX_SEQUENCE {
-            out.push(.Unknown(s[0..j].copy()));
+            out.push(.Unknown(s[0..j].to_vec()));
             return j;
         }
     }
@@ -1287,7 +1288,7 @@ fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
     len := j + 1;
     if (fin < 64) || (fin > 126) {
         // A control byte inside the sequence: drop what came before it.
-        out.push(.Unknown(s[0..j].copy()));
+        out.push(.Unknown(s[0..j].to_vec()));
         return j;
     }
     p := s[2..j];
@@ -1310,7 +1311,7 @@ fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
     }
     if (p.len() > 0) && ((p[0] < b'0') || (p[0] > b';')) {
         // Private replies (`CSI ? … u` flag reports, DA) are not input.
-        out.push(.Unknown(s[0..len].copy()));
+        out.push(.Unknown(s[0..len].to_vec()));
         return len;
     }
     ps := parse_params(p);
@@ -1325,7 +1326,7 @@ fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
                 k.code = code;
                 out.push(.Key(k));
             },
-            None => { out.push(.Unknown(s[0..len].copy())); }
+            None => { out.push(.Unknown(s[0..len].to_vec())); }
         }
         return len;
     }
@@ -1339,15 +1340,15 @@ fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
             k.code = code;
             out.push(.Key(k));
         },
-        None => { out.push(.Unknown(s[0..len].copy())); }
+        None => { out.push(.Unknown(s[0..len].to_vec())); }
     }
     len
 }
 
-fn push_or_unknown(ev: MouseEvent?, s: &[u8], len: u64, out: &mut TermEvent[]) -> u64 {
+fn push_or_unknown(ev: MouseEvent?, s: &[u8], len: u64, out: &mut []TermEvent) -> u64 {
     match ev {
         Some(m) => { out.push(.Mouse(m)); },
-        None => { out.push(.Unknown(s[0..len].copy())); }
+        None => { out.push(.Unknown(s[0..len].to_vec())); }
     }
     len
 }
@@ -1376,7 +1377,7 @@ fn tilde_key(n: u32) -> KeyCode? {
 }
 
 // `CSI code[:shifted[:base]] ; mods[:event] ; text u` (Kitty keyboard protocol).
-fn kitty_key(ps: &Param[]) -> KeyEvent {
+fn kitty_key(ps: &[Param]) -> KeyEvent {
     mut k := mods_of(ps, 1);
     code := ps[0].v[0];
     shifted := ps[0].v[1];

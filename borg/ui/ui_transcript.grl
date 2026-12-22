@@ -18,7 +18,7 @@ pub struct Message {
     // Zero for text, one for caption-only, otherwise reserved image lines.
     pub image_rows: u64 = 0,
     // Byte starts after the first fragment. Common short messages need none.
-    pub cuts: u64[] = [],
+    pub cuts: []u64 = [],
     pub detail: string = "".to_string(),
     pub tool_name: string = "".to_string(),
     pub tool_summary: string = "".to_string(),
@@ -80,7 +80,7 @@ fn goal_notice(raw: &[u8]) -> (string, string) {
     }
     mut kind := "active".to_string();
     if (sep > 5) && (raw[0..5] == b"Goal ") {
-        kind = raw[5..sep].text();
+        kind = raw[5..sep].to_text_lossy();
     }
     mut label := kind.to_string();
     if kind == "active" { label = "▶ active".to_string(); }
@@ -88,9 +88,9 @@ fn goal_notice(raw: &[u8]) -> (string, string) {
     else if kind == "blocked" { label = "▮▮ blocked".to_string(); }
     else if kind == "complete" { label = "complete".to_string(); }
     else if kind == "cleared" { label = "cleared".to_string(); }
-    mut objective := raw.text();
+    mut objective := raw.to_text_lossy();
     if sep + 2 <= raw.len() {
-        objective = raw[sep + 2..raw.len()].text();
+        objective = raw[sep + 2..raw.len()].to_text_lossy();
     }
     (label, objective)
 }
@@ -111,8 +111,8 @@ fn text_member(v: &json::Value, key: &str) -> string {
 // A `plan` system notice carries a JSON snapshot; render a compact checklist instead of raw JSON.
 fn plan_notice(raw: &[u8]) -> string {
     doc := match json::parse(raw) {
-        v: json::Value => v,
-        e: json::Error => { return raw.text().to_string(); }
+        Ok(v) => v,
+        Err(_) => { return raw.to_text_lossy(); }
     };
     mut out := "".to_string();
     match doc.get("items") {
@@ -137,7 +137,7 @@ fn plan_notice(raw: &[u8]) -> string {
         },
         None => {}
     }
-    if out.len() == 0 { return raw.text().to_string(); }
+    if out.len() == 0 { return raw.to_text_lossy(); }
     out
 }
 
@@ -148,25 +148,25 @@ fn team_notice(raw: &[u8], code: &[u8]) -> (string, string) {
     if raw.starts_with(b"[team message from ") { prefix_len = "[team message from ".len().u64(); kind = "Team".to_string(); }
     else if raw.starts_with(b"[task from ") { prefix_len = "[task from ".len().u64(); kind = "Task".to_string(); }
     else if raw.starts_with(b"[peer message from ") { prefix_len = "[peer message from ".len().u64(); kind = "Peer".to_string(); }
-    if prefix_len == 0 { return (kind, raw.text().to_string()); }
+    if prefix_len == 0 { return (kind, raw.to_text_lossy()); }
     mut close := raw.len();
     mut i := prefix_len;
     while i < raw.len() {
         if raw[i] == b']' { close = i; break; }
         i += 1;
     }
-    if close >= raw.len() { return (kind, raw.text().to_string()); }
-    sender := raw[prefix_len..close].trim().text();
+    if close >= raw.len() { return (kind, raw.to_text_lossy()); }
+    sender := raw[prefix_len..close].trim().to_text_lossy();
     mut at := close + 1;
     if at < raw.len() && raw[at] == 13 { at += 1; }
     if at < raw.len() && raw[at] == 10 { at += 1; }
     mut label := kind.to_string();
     if sender.len() > 0 { label.append(" · "); label.append(&sender); }
-    (label, raw[at..raw.len()].text())
+    (label, raw[at..raw.len()].to_text_lossy())
 }
 
 fn notice_label(code: &[u8]) -> string {
-    c := code.text();
+    c := code.to_text_lossy();
     if c == "plan" { return "Plan".to_string(); }
     if c == "team_message" { return "Team".to_string(); }
     if c == "peer_message" { return "Peer".to_string(); }
@@ -197,7 +197,7 @@ fn humanize_tool(raw: &str) -> string {
     if s.starts_with("mcp_borg_agent_") { s = s[15..]; }
     else if s.starts_with("mcp_") { s = s[4..]; }
     b := s.bytes();
-    mut out := u8[];
+    mut out := []u8();
     for i in b.len() {
         mut ch := b[i];
         if ch == 95 { ch = 32; }
@@ -205,7 +205,7 @@ fn humanize_tool(raw: &str) -> string {
         out.push(ch);
     }
     if out.len() == 0 { return "Tool".to_string(); }
-    out.text()
+    out.to_text_lossy()
 }
 
 // Tool and diff previews stay distinct from runnable sources. Never surface thinking.
@@ -234,11 +234,11 @@ fn first_line_preview(raw: &str, limit: u64) -> string {
     if slice.len() > limit {
         mut cut := limit;
         while cut > 0 && (slice[cut] & 192) == 128 { cut -= 1; }
-        mut out := slice[0..cut].text();
+        mut out := slice[0..cut].to_text_lossy();
         out.append("…");
         return out;
     }
-    slice.text()
+    slice.to_text_lossy()
 }
 
 fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Message? {
@@ -278,7 +278,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         if state.len() > 0 { title.append(&f" · {state}"); }
         if meta.len() > 0 { title.append(&f" · {meta}"); }
         mut text := if c.input_preview().len() > 0 && c.input_preview().starts_with(c.summary()) && c.input_preview() != c.summary() {
-            "".text()
+            "".to_string()
         } else { c.summary().to_string() };
         if c.input_preview().len() > 0 && c.input_preview() != c.summary() {
             if text.len() != 0 { text.append("\n"); }
@@ -362,7 +362,7 @@ fn cached(id: u64, bytes: &[u8]) -> Message? {
 }
 
 pub struct Transcript {
-    rows: Message[],
+    rows: []Message,
     pub revision: u64 = 0,
     through: u64 = 0,
     running: u64 = 0
@@ -370,7 +370,7 @@ pub struct Transcript {
 
 impl Transcript {
     pub fn new() -> Transcript {
-        Transcript { rows: Message[], .. }
+        Transcript { rows: []Message(), .. }
     }
 
     pub fn len(&self) -> u64 { self.rows.len() }
@@ -396,7 +396,7 @@ impl Transcript {
         mut ptr: CPtr = CPtr::null();
         mut n := ffi_client::SizeOut { val: 0 };
         mut last := ffi_client::SizeOut { val: 0 };
-        mut blocks := ffi_client::BorgCachedBlock[];
+        mut blocks := []ffi_client::BorgCachedBlock();
         unsafe {
             if ffi_client::borg_client_cached_blocks(client, id.as_slice().cptr(), &mut ptr, &mut n, &mut last) != 0 { return false; }
             if n.val > 0 { blocks = ptr.to_vec<ffi_client::BorgCachedBlock>(n.val); }
@@ -405,7 +405,7 @@ impl Transcript {
         self.through = last.val;
         for b in &blocks {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
-            if let Some(row) = cached(b.block_id, &bytes) {
+            if Some(row) := cached(b.block_id, &bytes) {
                 self.rows.push(row);
                 self.rows[self.rows.len() - 1].index_tail();
                 m := &self.rows[self.rows.len() - 1];
@@ -427,7 +427,7 @@ impl Transcript {
         None
     }
 
-    pub fn language(&self, i: u64) -> string { self.rows[i].language.text() }
+    pub fn language(&self, i: u64) -> string { self.rows[i].language.to_string() }
 
     pub fn toggle(&mut self, id: u64) -> bool {
         i := self.locate(id);
@@ -440,11 +440,11 @@ impl Transcript {
     pub fn running_cell(&self) -> u64 { self.running }
 
     // Copy source bytes, preserving hard breaks but not visual wraps or UI labels.
-    pub fn selected(&self, first: u64, start: u64, last: u64, end: u64) -> u8[] {
+    pub fn selected(&self, first: u64, start: u64, last: u64, end: u64) -> []u8 {
         lo := self.locate(first);
         hi := self.locate(last);
         if hi >= self.rows.len() || lo > hi || self.rows[lo].block_id != first || self.rows[hi].block_id != last { return []; }
-        mut out := u8[];
+        mut out := []u8();
         for i in lo..(hi + 1) {
             row := &self.rows[i];
             if row.image_rows > 0 || (row.detail.len() != 0 && !row.expanded) { continue; }
@@ -486,7 +486,7 @@ impl Transcript {
         if commit || delta.has_block() {
             block := if commit { borg_proto::RenderBlockCommit::root(&m).block() } else { delta.block() };
             if self.running == id { self.running = 0; }
-            if let Some(row) = message(id, block, !commit) {
+            if Some(row) := message(id, block, !commit) {
                 if found {
                     expanded := self.rows[at].expanded;
                     self.rows[at] = row;

@@ -124,8 +124,8 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
 }
 
 fn draw_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, cell_running: bool, running: bool) {
-    mut keys := string[];
-    mut labels := string[];
+    mut keys := []string();
+    mut labels := []string();
     if code {
         keys.push("Ctrl+Enter".to_string()); labels.push("Review".to_string());
         keys.push("Esc".to_string()); labels.push("Discard cell".to_string());
@@ -144,7 +144,7 @@ fn draw_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, cell_run
     draw_hint_bar(w, span, y, &keys, &labels);
 }
 
-pub fn draw_hint_bar(w: &mut ui_window::Window, span: i64, y: i64, keys: &string[], labels: &string[]) {
+pub fn draw_hint_bar(w: &mut ui_window::Window, span: i64, y: i64, keys: &[string], labels: &[string]) {
     mut total: i64 = 0;
     sep_w := w.label_width(" · ", 12.5, 450.0) ?? 16;
     for i in keys.len() {
@@ -167,7 +167,7 @@ pub fn draw_hint_bar(w: &mut ui_window::Window, span: i64, y: i64, keys: &string
 }
 
 pub struct Composer {
-    painted: Painted[] = [],
+    painted: []Painted = [],
     id: borg_types::Uuid,
     editor: ui_edit::Editor,
     pub runtime: string,
@@ -175,9 +175,9 @@ pub struct Composer {
     sent: bool = false,
     image: ui_attachment::Image = ui_attachment::Image { .. },
     rejected: bool = false,
-    lines: ui_type::Line[],
+    lines: []ui_type::Line,
     layout_scale: f64 = 0.0,
-    display: u8[] = [],
+    display: []u8 = [],
     top: i64 = 0,
     left: i64 = 0,
     width: i64 = 0,
@@ -195,7 +195,7 @@ fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
     ui_geometry::Rect { x, y, w, h }
 }
 
-fn append(rows: &mut ui_type::Line[], lines: ui_type::Line[], offset: u64) {
+fn append(rows: &mut []ui_type::Line, lines: []ui_type::Line, offset: u64) {
     for line in lines {
         mut row := line;
         row.start += offset;
@@ -216,7 +216,7 @@ impl Composer {
         self.runtime = "python".to_string();
         self.rejected = false;
         app.error = "".to_string();
-        if let Some(i) = app.transcript.latest_cell(block) {
+        if Some(i) := app.transcript.latest_cell(block) {
             cell := app.transcript.get(i) ?? return false;
             if !self.editor.insert(cell.text.bytes()) {
                 app.error = "Cell exceeds editor limit (4096 bytes)".to_string();
@@ -239,11 +239,11 @@ impl Composer {
 
     pub fn attach(&mut self, app: &mut ui_sessions::Browser, path: &[u8]) {
         if self.composing() || app.pending || !self.matches(&app.active) { return; }
-        if self.image.bytes.len() != 0 { app.error = "Remove the current image first".text(); }
-        else if let Some(image) = ui_attachment::load(path) {
+        if self.image.bytes.len() != 0 { app.error = "Remove the current image first".to_string(); }
+        else if Some(image) := ui_attachment::load(path) {
             self.image = image;
-            app.error = "".text();
-        } else { app.error = "Drop one local PNG or JPEG up to 2 MiB".text(); }
+            app.error = "".to_string();
+        } else { app.error = "Drop one local PNG or JPEG up to 2 MiB".to_string(); }
         app.dirty = true;
     }
 
@@ -258,11 +258,11 @@ impl Composer {
         self.sent = false;
     }
 
-    fn tail(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> ui_type::Line[] {
+    fn tail(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> []ui_type::Line {
         while self.painted.len() > 0 && self.painted[self.painted.len()-1].offset >= start { self.painted.pop(); }
         code := self.runtime.len() > 0;
         if !code && ui_window::directional(bytes) {
-            mut rows := ui_type::Line[];
+            mut rows := []ui_type::Line();
             mut at: u64 = 0;
             loop {
                 mut end := at;
@@ -282,10 +282,10 @@ impl Composer {
         self.ordinary(w, bytes, start, style, width, code)
     }
 
-    fn mixed(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> ui_type::Line[]? {
+    fn mixed(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64) -> ([]ui_type::Line)? {
         mixed := ui_window::mixed(w, bytes, style, width)?;
-        mut lines := ui_type::Line[];
-        mut extra := Painted[];
+        mut lines := []ui_type::Line();
+        mut extra := []Painted();
         mut total: u64 = 0;
         for c in &self.painted { total += c.image.rgba.len(); }
         for row in mixed {
@@ -298,10 +298,10 @@ impl Composer {
         Some(lines)
     }
 
-    fn ordinary(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64, code: bool) -> ui_type::Line[] {
+    fn ordinary(&mut self, w: &ui_window::Window, bytes: &[u8], start: u64, style: ui_type::Style, width: f64, code: bool) -> []ui_type::Line {
         if !code && ui_window::pictographs(bytes) {
             lines := w.color_layout(bytes, style, width);
-            mut extra := Painted[];
+            mut extra := []Painted();
             mut total: u64 = 0;
             for c in &self.painted { total += c.image.rgba.len(); }
             for l in &lines {
@@ -312,7 +312,7 @@ impl Composer {
                     if row.image.rgba.len() > 1048576 || total > 2097152 || row.line.advance != l.advance {
                         return w.layout(false, bytes, style, width);
                     }
-                    extra.push(Painted { offset: start+l.start, tint: 0xffffff, key: f"color:{slice.text()}", image: row.image });
+                    extra.push(Painted { offset: start+l.start, tint: 0xffffff, key: f"color:{slice.to_text_lossy()}", image: row.image });
                 }
             }
             if lines.len() != 0 {
@@ -518,10 +518,10 @@ impl Composer {
     fn submit(&mut self, app: &mut ui_sessions::Browser) {
         if !self.composing() && !app.pending && self.lines.len() > 0 {
             if self.runtime.len() > 0 {
-                app.review(self.id, &self.runtime, &self.editor.text().text());
+                app.review(self.id, &self.runtime, &self.editor.text().to_text_lossy());
                 return;
             }
-            self.sent = app.send(self.id, &self.editor.text().text(), &self.image);
+            self.sent = app.send(self.id, &self.editor.text().to_text_lossy(), &self.image);
         }
     }
 
@@ -540,7 +540,7 @@ impl Composer {
         }
         if self.runtime.len() > 0 {
             if code == 43 {
-                self.runtime = if self.runtime == "python" { "javascript".text() } else if self.runtime == "javascript" { "typescript".text() } else { "python".text() };
+                self.runtime = if self.runtime == "python" { "javascript".to_string() } else if self.runtime == "javascript" { "typescript".to_string() } else { "python".to_string() };
                 return;
             }
         }
@@ -557,7 +557,7 @@ impl Composer {
             }
             if code == 76 && self.image.bytes.len() != 0 {
                 self.image = ui_attachment::Image { .. };
-                app.error = "".text();
+                app.error = "".to_string();
                 return;
             }
             if code == 55 {

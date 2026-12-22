@@ -55,7 +55,7 @@ fn hex_value(c: u8) -> u8? {
     None
 }
 
-fn push_hex(out: &mut u8[], byte: u8) {
+fn push_hex(out: &mut []u8, byte: u8) {
     digits := b"0123456789abcdef";
     out.push(digits[(byte >> 4).u64()]);
     out.push(digits[(byte & 15).u64()]);
@@ -63,20 +63,20 @@ fn push_hex(out: &mut u8[], byte: u8) {
 
 // Lowercase hex of `bytes`.
 pub fn hex_encode(bytes: &[u8]) -> string {
-    mut out: u8[] = [];
+    mut out: []u8 = [];
     for b in bytes {
         push_hex(&mut out, b);
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // Decodes an even-length hex string (either case).
-pub fn hex_decode(text: &str) -> ParseError!u8[] {
+pub fn hex_decode(text: &str) -> ParseError![]u8 {
     raw := text.bytes();
     if (raw.len() % 2) != 0 {
         return fault(.Length, raw.len());
     }
-    mut out: u8[] = [];
+    mut out: []u8 = [];
     mut i: u64 = 0;
     while i < raw.len() {
         hi := hex_value(raw[i]) ?? return fault(.Digit, i);
@@ -170,14 +170,14 @@ impl Uuid {
 
     // Canonical lowercase `8-4-4-4-12` form.
     pub fn format(&self) -> string {
-        mut out: u8[] = [];
+        mut out: []u8 = [];
         for i in 16 {
             if i == 4 || i == 6 || i == 8 || i == 10 {
                 out.push(b'-');
             }
             push_hex(&mut out, self.bytes[i]);
         }
-        out.text()
+        out.to_text_lossy()
     }
 
     // Accepts the hyphenated 36-character form in either case. Any version parses; callers that
@@ -516,7 +516,7 @@ impl BorgError {
 
     pub fn show(&self) -> string {
         if self.subject.len() == 0 {
-            return self.message.bytes().text();
+            return self.message.bytes().to_text_lossy();
         }
         f"{self.subject}: {self.message}"
     }
@@ -596,7 +596,7 @@ pub struct NoticeBlock {
 }
 
 pub struct ImageRefBlock {
-    pub blob_id: u8[],
+    pub blob_id: []u8,
     pub mime: string,
     pub width: u32,
     pub height: u32,
@@ -605,7 +605,7 @@ pub struct ImageRefBlock {
 }
 
 pub struct UndoCheckpointBlock {
-    pub checkpoint_id: u8[],
+    pub checkpoint_id: []u8,
     pub label: string,
     pub created_at_ms: u64,
     pub files_changed: u32,
@@ -679,7 +679,7 @@ impl Block {
         }
         if which == BlockKind::ImageRef.u16() {
             im := block.image_ref();
-            mut bid := u8[];
+            mut bid := []u8();
             bid.append(im.blob_id());
             return Block::ImageRef(ImageRefBlock {
                 blob_id: bid,
@@ -692,7 +692,7 @@ impl Block {
         }
         if which == BlockKind::UndoCheckpoint.u16() {
             c := block.undo_checkpoint();
-            mut cid := u8[];
+            mut cid := []u8();
             cid.append(c.checkpoint_id());
             return Block::UndoCheckpoint(UndoCheckpointBlock {
                 checkpoint_id: cid,
@@ -793,12 +793,12 @@ impl Block {
 }
 
 // Encodes a finished `RenderBlockCommit` frame payload for `block`.
-pub fn encode_commit(session: &SessionId, block_id: BlockId, seq: Seq, turn: TurnId, block: &Block) -> borg_proto::Status!u8[] {
+pub fn encode_commit(session: &SessionId, block_id: BlockId, seq: Seq, turn: TurnId, block: &Block) -> borg_proto::Status![]u8 {
     encode_commit_at(session, block_id, seq, turn, block, 0)
 }
 
 // Encodes a finished `RenderBlockCommit` frame payload carrying its wall-clock `created_at_ms`.
-pub fn encode_commit_at(session: &SessionId, block_id: BlockId, seq: Seq, turn: TurnId, block: &Block, created_at_ms: u64) -> borg_proto::Status!u8[] {
+pub fn encode_commit_at(session: &SessionId, block_id: BlockId, seq: Seq, turn: TurnId, block: &Block, created_at_ms: u64) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     root := borg_proto::RenderBlockCommitBuilder::init_root(&mut b)?;
     root.set_session_id(&mut b, session.uuid.as_slice())?;
@@ -809,7 +809,7 @@ pub fn encode_commit_at(session: &SessionId, block_id: BlockId, seq: Seq, turn: 
     slot := root.init_block(&mut b)?;
     block.write(&mut b, &slot)?;
     b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64())?;
-    mut out: u8[] = [];
+    mut out: []u8 = [];
     out.append(b.bytes());
     out
 }

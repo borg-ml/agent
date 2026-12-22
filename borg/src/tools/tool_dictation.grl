@@ -81,24 +81,24 @@ impl DictError {
 }
 
 fn status_text(rc: i32) -> string {
-    ffi_media::strerror(rc).text()
+    ffi_media::strerror(rc).to_text_lossy()
 }
 
-fn cstring(text: &[u8]) -> u8[] {
-    mut out := text.copy();
+fn cstring(text: &[u8]) -> []u8 {
+    mut out := text.to_vec();
     out.push(0);
     out
 }
 
 fn field_text(b: &[1024]u8) -> string {
-    mut out := u8[];
+    mut out := []u8();
     for c in b {
         if c.* == 0 {
             break;
         }
         out.push(c.*);
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // ---------- runtime probe ----------
@@ -142,33 +142,33 @@ impl RuntimeProbe {
 }
 
 fn audio_backend() -> (string, bool) {
-    mut name := u8[];
+    mut name := []u8();
     mut found := false;
     unsafe {
         b := ffi_media::borg_audio_backend_detect(.Auto);
         found = b.i32() != ffi_media::BorgAudioBackend::Auto.i32();
         if found {
-            name = ffi_media::borg_audio_backend_name(b).to_bytes() ?? u8[];
+            name = ffi_media::borg_audio_backend_name(b).to_bytes() ?? []u8();
         }
     }
-    (name.text(), found)
+    (name.to_text_lossy(), found)
 }
 
 fn probe_from(rc: i32, rt: ffi_media::BorgDictRuntime) -> RuntimeProbe {
     (backend, available) := audio_backend();
-    mut model_id := u8[];
-    mut accel := u8[];
+    mut model_id := []u8();
+    mut accel := []u8();
     unsafe {
-        model_id = ffi_media::borg_dict_model_id(rt.model).to_bytes() ?? u8[];
-        accel = ffi_media::borg_dict_accel_id(rt.accel).to_bytes() ?? u8[];
+        model_id = ffi_media::borg_dict_model_id(rt.model).to_bytes() ?? []u8();
+        accel = ffi_media::borg_dict_accel_id(rt.accel).to_bytes() ?? []u8();
     }
     mut error := "".to_string();
     if rc != ffi_media::BORG_OK {
         error = status_text(rc);
     }
     RuntimeProbe {
-        model_id: model_id.text(),
-        accel: accel.text(),
+        model_id: model_id.to_text_lossy(),
+        accel: accel.to_text_lossy(),
         model_installed: (rc == ffi_media::BORG_OK) && (rt.model_installed != 0),
         runtime_installed: (rc == ffi_media::BORG_OK) && (rt.runtime_installed != 0),
         gpu_nvidia: rt.gpu_nvidia != 0,
@@ -260,7 +260,7 @@ pub fn warm_runtime(probe: &RuntimeProbe) -> bool {
 // ---------- PCM ----------
 
 // Level of a block of s16le samples (dBFS floored at -120).
-pub fn level(pcm: &u8[]) -> ffi_media::BorgAudioLevel {
+pub fn level(pcm: &[u8]) -> ffi_media::BorgAudioLevel {
     mut out := ffi_media::BorgAudioLevel {
         rms: 0.0,
         peak: 0.0,
@@ -308,7 +308,7 @@ impl VadTracker {
         self.vad.noise_floor_dbfs
     }
     // One frame of FRAME_BYTES s16le bytes; true while speech is active.
-    pub fn feed_frame(&mut self, frame: &u8[]) -> bool {
+    pub fn feed_frame(&mut self, frame: &[u8]) -> bool {
         mut speaking: i32 = 0;
         unsafe {
             speaking = ffi_media::borg_vad_process_i16(
@@ -333,13 +333,13 @@ impl VadTracker {
 }
 
 // Byte range [start, end) of `pcm` holding speech, padded by `pad_ms`; None without speech.
-fn speech_bounds(pcm: &u8[], pad_ms: u64) -> (u64, u64)? {
+fn speech_bounds(pcm: &[u8], pad_ms: u64) -> (u64, u64)? {
     mut vad := VadTracker::new();
     mut first: u64? = None;
     mut last: u64 = 0;
     mut off: u64 = 0;
     while off + FRAME_BYTES <= pcm.len() {
-        frame := pcm[off..off + FRAME_BYTES].copy();
+        frame := pcm[off..off + FRAME_BYTES].to_vec();
         if vad.feed_frame(&frame) {
             if first == None {
                 first = Some(vad.frames - 1);
@@ -348,7 +348,7 @@ fn speech_bounds(pcm: &u8[], pad_ms: u64) -> (u64, u64)? {
         }
         off += FRAME_BYTES;
     }
-    let Some(onset) = first else {
+    Some(onset) := first else {
         return None;
     };
     // Speech starts `attack` frames before the VAD confirms it; the hangover already covers the
@@ -366,16 +366,16 @@ fn speech_bounds(pcm: &u8[], pad_ms: u64) -> (u64, u64)? {
 }
 
 // `pcm` without the silence before and after speech (empty when there is no speech).
-pub fn trim_silence(pcm: &u8[], pad_ms: u64) -> u8[] {
-    let Some(bounds) = speech_bounds(pcm, pad_ms) else {
-        return u8[];
+pub fn trim_silence(pcm: &[u8], pad_ms: u64) -> []u8 {
+    Some(bounds) := speech_bounds(pcm, pad_ms) else {
+        return []u8();
     };
     (start, end) := bounds;
-    pcm[start..end].copy()
+    pcm[start..end].to_vec()
 }
 
 // 16-bit PCM mono WAV at SAMPLE_RATE.
-pub fn encode_wav(pcm: &u8[]) -> DictError!u8[] {
+pub fn encode_wav(pcm: &[u8]) -> DictError![]u8 {
     mut buf: ffi_media::BorgBuf;
     rc := unsafe { ffi_media::borg_audio_wav_encode_i16(pcm.cptr(), pcm.len() / 2, SAMPLE_RATE, &mut buf) };
     if rc != ffi_media::BORG_OK {
@@ -389,7 +389,7 @@ pub struct WavAudio {
     pub channels: u16,
     pub sample_rate: u32,
     pub bits_per_sample: u16,
-    pub data: u8[]
+    pub data: []u8
 }
 
 pub fn decode_wav(wav: &[u8]) -> DictError!WavAudio {
@@ -406,7 +406,7 @@ pub fn decode_wav(wav: &[u8]) -> DictError!WavAudio {
         channels: info.channels,
         sample_rate: info.sample_rate,
         bits_per_sample: info.bits_per_sample,
-        data: wav[info.data_offset..info.data_offset + info.data_len].copy(),
+        data: wav[info.data_offset..info.data_offset + info.data_len].to_vec(),
     }
 }
 
@@ -420,15 +420,15 @@ pub struct Dictation {
     // Record from the microphone; false when the host feeds PCM itself (`feed`).
     live_capture: bool,
     capture: u64,
-    pcm: u8[],
+    pcm: []u8,
     // Bytes not yet a whole VAD frame.
-    partial: u8[],
+    partial: []u8,
     vad: VadTracker,
     // Level of the last block fed, and the loudest peak this utterance.
     pub level: ffi_media::BorgAudioLevel,
     pub max_peak_dbfs: f32,
     transcript: string,
-    last_wav: u8[]
+    last_wav: []u8
 }
 
 impl Dictation {
@@ -440,13 +440,13 @@ impl Dictation {
             probe,
             live_capture,
             capture: 0,
-            pcm: u8[],
-            partial: u8[],
+            pcm: []u8(),
+            partial: []u8(),
             vad: VadTracker::new(),
-            level: level(&u8[]),
+            level: level(&[]u8()),
             max_peak_dbfs: -120.0,
             transcript: "".to_string(),
-            last_wav: u8[],
+            last_wav: []u8(),
         }
     }
 
@@ -464,7 +464,7 @@ impl Dictation {
         &self.transcript
     }
     // The (trimmed) WAV of the last utterance.
-    pub fn last_wav(&self) -> &u8[] {
+    pub fn last_wav(&self) -> &[u8] {
         &self.last_wav
     }
     pub fn captured_bytes(&self) -> u64 {
@@ -477,7 +477,7 @@ impl Dictation {
             return 0.0;
         }
         start := if self.pcm.len() > 1280 { self.pcm.len() - 1280 } else { 0 };
-        tail := self.pcm[start..].copy();
+        tail := self.pcm[start..].to_vec();
         l := level(&tail);
         v := (l.rms.f64() * 6.5).sqrt();
         if v > 1.0 { 1.0 } else { v }
@@ -537,8 +537,8 @@ impl Dictation {
     // Drops the utterance in progress.
     pub fn cancel(&mut self) {
         self.stop_capture();
-        self.pcm = u8[];
-        self.partial = u8[];
+        self.pcm = []u8();
+        self.partial = []u8();
         self.state = .Idle;
         self.reason = "".to_string();
     }
@@ -550,8 +550,8 @@ impl Dictation {
     }
 
     fn start(&mut self) {
-        self.pcm = u8[];
-        self.partial = u8[];
+        self.pcm = []u8();
+        self.partial = []u8();
         self.vad = VadTracker::new();
         self.max_peak_dbfs = -120.0;
         self.transcript = "".to_string();
@@ -586,7 +586,7 @@ impl Dictation {
 
     // Appends s16le PCM while listening: meters it and runs the VAD over whole frames. Reaching
     // MAX_PCM_BYTES finishes the utterance.
-    pub fn feed(&mut self, chunk: &u8[]) {
+    pub fn feed(&mut self, chunk: &[u8]) {
         if !self.is(.Listening) || (chunk.len() == 0) {
             return;
         }
@@ -594,7 +594,7 @@ impl Dictation {
         if self.pcm.len() + take > MAX_PCM_BYTES {
             take = MAX_PCM_BYTES - self.pcm.len();
         }
-        block := chunk[0..take].copy();
+        block := chunk[0..take].to_vec();
         self.level = level(&block);
         if self.level.peak_dbfs > self.max_peak_dbfs {
             self.max_peak_dbfs = self.level.peak_dbfs;
@@ -603,11 +603,11 @@ impl Dictation {
         self.partial.append(&block);
         mut off: u64 = 0;
         while off + FRAME_BYTES <= self.partial.len() {
-            frame := self.partial[off..off + FRAME_BYTES].copy();
+            frame := self.partial[off..off + FRAME_BYTES].to_vec();
             self.vad.feed_frame(&frame);
             off += FRAME_BYTES;
         }
-        rest := self.partial[off..].copy();
+        rest := self.partial[off..].to_vec();
         self.partial = rest;
         if self.pcm.len() >= MAX_PCM_BYTES {
             self.finish();
@@ -619,7 +619,7 @@ impl Dictation {
         if !self.is(.Listening) || (self.capture == 0) {
             return 0;
         }
-        mut buf := u8[0; 6400];
+        mut buf := []u8[0; 6400];
         n := unsafe { ffi_media::borg_audio_capture_read(self.capture, buf.cptr_mut(), 3200, timeout_ms) };
         if n < 0 {
             self.stop_capture();
@@ -627,7 +627,7 @@ impl Dictation {
             self.reason = f"recorder stopped: {status_text(n)}";
             return 0;
         }
-        bytes := buf[0..(n.u64() * 2)].copy();
+        bytes := buf[0..(n.u64() * 2)].to_vec();
         self.feed(&bytes);
         bytes.len()
     }
@@ -638,18 +638,18 @@ impl Dictation {
         self.state = .Transcribing;
         speech := trim_silence(&self.pcm, TRIM_PAD_MS);
         if speech.len() == 0 {
-            self.last_wav = u8[];
+            self.last_wav = []u8();
             self.state = .Idle;
             self.reason = "no speech detected".to_string();
             return;
         }
         match encode_wav(&speech) {
-            e: DictError => {
+            Err(e) => {
                 self.state = .Error;
                 self.reason = e.show();
                 return;
             },
-            wav: u8[] => {
+            Ok(wav) => {
                 self.last_wav = wav;
             }
         }
@@ -659,11 +659,11 @@ impl Dictation {
             return;
         }
         match self.transcribe() {
-            e: DictError => {
+            Err(e) => {
                 self.state = .Error;
                 self.reason = e.show();
             },
-            text: string => {
+            Ok(text) => {
                 self.transcript = text;
                 self.state = .Idle;
             }
@@ -688,10 +688,10 @@ impl Dictation {
             if body.len() > 0 {
                 if status != 0 {
                     return DictError::Media(
-                        f"transcription failed (HTTP {status}): {body.text()}"
+                        f"transcription failed (HTTP {status}): {body.to_text_lossy()}"
                     );
                 }
-                return DictError::Media(f"transcription failed: {body.text()}");
+                return DictError::Media(f"transcription failed: {body.to_text_lossy()}");
             }
             if status != 0 {
                 return DictError::Media(
@@ -700,7 +700,7 @@ impl Dictation {
             }
             return DictError::Media(f"transcription failed: {status_text(rc)}");
         }
-        body.text()
+        body.to_text_lossy()
     }
 
     // Leaves Degraded/Error for Idle (the next press retries anyway).

@@ -34,7 +34,7 @@ fn check(t: &mut Tally, ok: bool, what: &str) {
     }
 }
 
-fn own(s: &[u8]) -> u8[] {
+fn own(s: &[u8]) -> []u8 {
     return net_tunnel::own(s);
 }
 
@@ -50,20 +50,20 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     return false;
 }
 
-fn addr_of(port: u64) -> u8[] {
-    return f"127.0.0.1:{port}".bytes().copy();
+fn addr_of(port: u64) -> []u8 {
+    return f"127.0.0.1:{port}".bytes().to_vec();
 }
 
-fn scratch(name: &str) -> u8[] {
+fn scratch(name: &str) -> []u8 {
     mut me: ffi_sys::BorgProcId;
     unsafe {
         ffi_sys::borg_proc_self_id(&mut me);
     }
-    return f"/tmp/borg-peers-{me.pid}-{name}".bytes().copy();
+    return f"/tmp/borg-peers-{me.pid}-{name}".bytes().to_vec();
 }
 
-fn sha256(data: &[u8]) -> u8[] {
-    mut out := u8[0; 32];
+fn sha256(data: &[u8]) -> []u8 {
+    mut out := []u8[0; 32];
     unsafe {
         ffi_media::borg_sha256(data, out.cptr_mut());
     }
@@ -74,10 +74,10 @@ fn sha256(data: &[u8]) -> u8[] {
 struct Host {
     identity: u64,
     root: u64,
-    root_pub: u8[],
-    cert: u8[],
-    psk: u8[],
-    host_id: u8[]
+    root_pub: []u8,
+    cert: []u8,
+    psk: []u8,
+    host_id: []u8
 }
 
 fn new_identity() -> u64 {
@@ -92,11 +92,11 @@ fn new_identity() -> u64 {
 fn new_host() -> Host {
     identity := new_identity();
     mut root := ffi_crypto::PtrOut { val: 0 };
-    mut root_pub := u8[0; 32];
+    mut root_pub := []u8[0; 32];
     mut n := ffi_crypto::SizeOut { val: 0 };
-    mut cert := u8[0; 17088];
+    mut cert := []u8[0; 17088];
     mut cn := ffi_crypto::SizeOut { val: 0 };
-    mut psk := u8[0; 32];
+    mut psk := []u8[0; 32];
     server_pub := net_tunnel::identity_public(identity);
     unsafe {
         ffi_crypto::borg_root_generate(&mut root);
@@ -115,16 +115,16 @@ fn free_host(h: &Host) {
 }
 
 fn server_keys(h: &Host) -> net_tunnel::ServerKeys {
-    return net_tunnel::ServerKeys { identity: h.identity, psk: h.psk.copy(), root_pub: h.root_pub.copy(), cert_sig: h.cert.copy(), clients: net_tunnel::PeerIdentity[] };
+    return net_tunnel::ServerKeys { identity: h.identity, psk: h.psk.clone(), root_pub: h.root_pub.clone(), cert_sig: h.cert.clone(), clients: []net_tunnel::PeerIdentity() };
 }
 
 fn pairing_keys(h: &Host, me: u64) -> net_tunnel::ClientKeys {
-    return net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: me, psk: h.psk.copy(), server_public: u8[], host_id: h.host_id.copy(), root_sha256: sha256(h.root_pub[..]) };
+    return net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: me, psk: h.psk.clone(), server_public: []u8(), host_id: h.host_id.clone(), root_sha256: sha256(h.root_pub[..]) };
 }
 
-fn dpop(id: u64, host_id: &[u8]) -> u8[] {
+fn dpop(id: u64, host_id: &[u8]) -> []u8 {
     now := net_tunnel::wall_ms();
-    mut token := u8[0; 6401];
+    mut token := []u8[0; 6401];
     mut n := ffi_crypto::SizeOut { val: 0 };
     unsafe {
         ffi_crypto::borg_dpop_sign(id, host_id.cptr(), now, now + 60000, CMutPtr::null(), &mut token, &mut n);
@@ -132,8 +132,8 @@ fn dpop(id: u64, host_id: &[u8]) -> u8[] {
     return own(token[..n.val]);
 }
 
-fn ticket_raw(h: &Host) -> u8[] {
-    mut raw := u8[0; 32];
+fn ticket_raw(h: &Host) -> []u8 {
+    mut raw := []u8[0; 32];
     unsafe {
         ffi_crypto::borg_pair_relay_ticket(h.host_id.cptr(), h.psk.cptr(), raw.cptr_mut());
     }
@@ -154,7 +154,7 @@ fn plain_relay(listen: &[u8]) -> relay_main::RelayConfig {
     return c;
 }
 
-fn ws_path(prefix: &[u8], host_id: &[u8]) -> u8[] {
+fn ws_path(prefix: &[u8], host_id: &[u8]) -> []u8 {
     mut p := own(prefix);
     p.append(net_tunnel::hex(host_id)[..]);
     return p;
@@ -236,7 +236,7 @@ fn test_relay_liveness(t: &mut Tally) {
 
 struct Upgraded {
     status: u64,
-    protocol: u8[],
+    protocol: []u8,
     accept_ok: bool,
     opened: bool
 }
@@ -248,7 +248,7 @@ fn browser_upgrade(relay: &mut relay_main::RelayServer, hl: &mut net_tunnel::Rel
     tcp := net_tunnel::TcpStream::connect(addr, 3000).expect("connect succeeds");
     mut conn := net_tunnel::Conn::new(net_tunnel::TlsStream::client(tcp, cctx, b"127.0.0.1").expect("client succeeds"));
     key := net_http::ws_key(net_tunnel::random_bytes(16)[..]).expect("ws_key succeeds");
-    hs := net_http::Header[
+    hs := []net_http::Header[
         net_http::Header::new(b"Upgrade", b"websocket"),
         net_http::Header::new(b"Connection", b"Upgrade"),
         net_http::Header::new(b"Sec-WebSocket-Key", key[..]),
@@ -272,11 +272,11 @@ fn browser_upgrade(relay: &mut relay_main::RelayServer, hl: &mut net_tunnel::Rel
         hl.step();
         relay.step(2);
     }
-    mut up := Upgraded { status: p.head.status, protocol: u8[], accept_ok: false, opened: hl.chans.len() > before };
-    if let Some(v) = p.head.header(b"sec-websocket-protocol") {
+    mut up := Upgraded { status: p.head.status, protocol: []u8(), accept_ok: false, opened: hl.chans.len() > before };
+    if Some(v) := p.head.header(b"sec-websocket-protocol") {
         up.protocol = own(v);
     }
-    if let Some(v) = p.head.header(b"sec-websocket-accept") {
+    if Some(v) := p.head.header(b"sec-websocket-accept") {
         up.accept_ok = v == net_http::ws_accept(key[..])[..];
     }
     conn.close();
@@ -354,13 +354,13 @@ const IB1: string = "0190f000-0000-7000-8000-0000000000b1";
 const IB2: string = "0190f000-0000-7000-8000-0000000000b2";
 const IB3: string = "0190f000-0000-7000-8000-0000000000b3";
 
-fn a_local(host_hex: &string) -> rt_peers::Instance[] {
+fn a_local(host_hex: &string) -> []rt_peers::Instance {
     mut i := inst(IA, "local-a", true, 0, 500, 0);
-    i.host_id = host_hex.bytes().text();
-    return rt_peers::Instance[i];
+    i.host_id = host_hex.bytes().to_text_lossy();
+    return []rt_peers::Instance[i];
 }
 
-fn pair_uri(h: &Host, relay_url: &[u8]) -> u8[] {
+fn pair_uri(h: &Host, relay_url: &[u8]) -> []u8 {
     mut info := ffi_push::BorgPairInfo { .. };
     root_sha := sha256(h.root_pub[..]);
     for i in 16 {
@@ -377,7 +377,7 @@ fn pair_uri(h: &Host, relay_url: &[u8]) -> u8[] {
     for i, c in b"peer-b" {
         info.host_label[i] = c;
     }
-    mut out := u8[0; 1024];
+    mut out := []u8[0; 1024];
     mut n := ffi_push::SizeOut { val: 0 };
     unsafe {
         ffi_push::borg_pair_encode_uri(info, &mut out, &mut n);
@@ -385,7 +385,7 @@ fn pair_uri(h: &Host, relay_url: &[u8]) -> u8[] {
     return own(out[..n.val]);
 }
 
-fn pong(nonce: u64) -> u8[] {
+fn pong(nonce: u64) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::PongBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_nonce(&mut b, nonce).expect("set_nonce succeeds");
@@ -406,7 +406,7 @@ struct World {
     b: rt_peers::PeerManager,
     skew: u64,
     serving: bool,
-    admitted: rt_peers::PeerMessage[]
+    admitted: []rt_peers::PeerMessage
 }
 
 impl World {
@@ -421,8 +421,8 @@ impl World {
                 continue;
             }
             peer := net_tunnel::hex(self.host.chans[ci].tunnel.peer_device[..]);
-            mut frames := net_tunnel::Inbound[];
-            while let Some(f) = self.host.chans[ci].tunnel.recv() {
+            mut frames := []net_tunnel::Inbound();
+            while Some(f) := self.host.chans[ci].tunnel.recv() {
                 frames.push(f);
             }
             for f in frames {
@@ -459,8 +459,8 @@ impl World {
         if self.relay_up {
             self.relay.step_at(2, n);
         } else {
-            no_fds: i32[] = [];
-            no_events: u64[] = [];
+            no_fds: []i32 = [];
+            no_events: []u64 = [];
             net_tunnel::poll_fds(no_fds[..], no_events[..], 2);
         }
     }
@@ -484,7 +484,7 @@ fn delivery_state(v: &json::Value) -> string? {
     first := d.at(0) ?? return None;
     s := first.get("state") ?? return None;
     text := s.as_str() ?? return None;
-    return Some(text.bytes().text());
+    return Some(text.bytes().to_text_lossy());
 }
 
 fn state_of(a: &rt_peers::PeerManager, id: &string) -> string {
@@ -494,7 +494,7 @@ fn state_of(a: &rt_peers::PeerManager, id: &string) -> string {
 
 // The last two characters of every listed instance id, in order.
 fn order(v: &json::Value) -> string {
-    mut out := u8[];
+    mut out := []u8();
     arr := (v.get("instances") ?? return "".to_string()).as_array() ?? return "".to_string();
     for i in arr {
         id := (i.get("id") ?? return "".to_string()).as_str() ?? return "".to_string();
@@ -503,17 +503,17 @@ fn order(v: &json::Value) -> string {
         }
         out.append(id.bytes()[34..]);
     }
-    return out.text();
+    return out.to_text_lossy();
 }
 
-fn listing(a: &rt_peers::PeerManager, local: &rt_peers::Instance[], args: &[u8]) -> json::Value {
+fn listing(a: &rt_peers::PeerManager, local: &[rt_peers::Instance], args: &[u8]) -> json::Value {
     return a.list_instances(local, &json::parse(args).expect("parse succeeds")) ?? json::Value::Null;
 }
 
 fn admitted_count(w: &World, id: &string) -> u64 {
     mut n: u64 = 0;
     for m in &w.admitted {
-        if m.msg_id == id.bytes().text() {
+        if m.msg_id == id.bytes().to_text_lossy() {
             n += 1;
         }
     }
@@ -521,7 +521,7 @@ fn admitted_count(w: &World, id: &string) -> u64 {
 }
 
 // True when `actions` is exactly one ack whose body contains `state`.
-fn only_ack(actions: rt_peers::InboundPeerAction[], state: &[u8]) -> bool {
+fn only_ack(actions: []rt_peers::InboundPeerAction, state: &[u8]) -> bool {
     mut acks: u64 = 0;
     mut others: u64 = 0;
     for a in actions {
@@ -544,7 +544,7 @@ fn only_ack(actions: rt_peers::InboundPeerAction[], state: &[u8]) -> bool {
     return (acks == 1) && (others == 0);
 }
 
-fn wake_hints(events: rt_peers::PeerEvent[], host: &[u8]) -> u64 {
+fn wake_hints(events: []rt_peers::PeerEvent, host: &[u8]) -> u64 {
     mut n: u64 = 0;
     for e in events {
         match e {
@@ -566,19 +566,19 @@ fn test_peers(t: &mut Tally) {
     addr := addr_of(port);
     hb := new_host();
     ida := new_identity();
-    bhex := net_tunnel::hex(hb.host_id[..]).text();
-    ahex := net_tunnel::hex(net_tunnel::identity_device_id(ida)[..]).text();
+    bhex := net_tunnel::hex(hb.host_id[..]).to_text_lossy();
+    ahex := net_tunnel::hex(net_tunnel::identity_device_id(ida)[..]).to_text_lossy();
     dir_a := scratch("peer-a");
     dir_b := scratch("peer-b");
     hl := net_tunnel::RelayHost::connect(addr[..], 0, b"127.0.0.1", hb.host_id[..], dpop(hb.identity, hb.host_id[..])[..], net_tunnel::b64url(ticket_raw(&hb)[..])[..], server_keys(&hb), 3000).expect("connect succeeds");
     clock := net_tunnel::now_ms();
     a := rt_peers::PeerManager::open(dir_a[..], ida, b"", clock).expect("open succeeds");
     b := rt_peers::PeerManager::open(dir_b[..], hb.identity, b"", clock).expect("open succeeds");
-    mut w := World { relay, relay_up: true, port, host: hl, a, b, skew: 0, serving: true, admitted: rt_peers::PeerMessage[] };
+    mut w := World { relay, relay_up: true, port, host: hl, a, b, skew: 0, serving: true, admitted: []rt_peers::PeerMessage() };
     check(t, host_up(&mut w.relay, &mut w.host, w.now()), "peers: host B registered at the relay");
-    mut b_local := rt_peers::Instance[inst(IB1, "alpha-worker", true, 0, 100, 0), inst(IB2, "exited-one", false, 0, 900, 50), inst(IB3, "ui-session", true, 1, 10, 0)];
+    mut b_local := []rt_peers::Instance[inst(IB1, "alpha-worker", true, 0, 100, 0), inst(IB2, "exited-one", false, 0, 900, 50), inst(IB3, "ui-session", true, 1, 10, 0)];
     for i in &mut b_local {
-        i.host_id = bhex.bytes().text();
+        i.host_id = bhex.bytes().to_text_lossy();
     }
     w.b.set_local_instances(b_local);
     w.a.set_local_instances(a_local(&ahex));
@@ -589,10 +589,10 @@ fn test_peers(t: &mut Tally) {
     rec := rt_peers::peer_from_pair_uri(pair_uri(&hb, relay_url[..])[..], net_tunnel::wall_ms()).expect("peer_from_pair_uri succeeds");
     check(t, (rec.host_id_hex == bhex) && (rec.display_name == "peer-b") && (rec.relay_url.bytes() == relay_url[..]) && (rec.server_public_hex.len() == 0) && (rec.role == "peer"), "peers: pairing URI decoded into a peer record");
     match rt_peers::peer_from_pair_uri(b"borg-pair://v2/garbage", net_tunnel::wall_ms()) {
-        e: rt_peers::PeerError => {
+        Err(e) => {
             check(t, true, "peers: malformed pairing URI refused");
         },
-        r: rt_peers::PeerRecord => {
+        Ok(r) => {
             check(t, false, "peers: malformed pairing URI refused");
         }
     }
@@ -626,10 +626,10 @@ fn test_peers(t: &mut Tally) {
     check(t, (order(&limited) == "b3") && ((limited.get("truncated") ?? &json::Value::Null).as_bool() ?? false), "peers: limit truncates after ranking");
     check(t, order(&listing(&w.a, &al, b"{\"live\":true,\"cwd\":\"/work\"}")) == "b3,a1,b1", "peers: live and cwd filters");
     match w.a.list_instances(&al, &json::parse(b"{\"bogus\":1}").expect("parse succeeds")) {
-        e: rt_peers::PeerError => {
+        Err(e) => {
             check(t, true, "peers: unknown list_instances field refused");
         },
-        v: json::Value => {
+        Ok(v) => {
             check(t, false, "peers: unknown list_instances field refused");
         }
     }
@@ -711,10 +711,10 @@ fn test_peers(t: &mut Tally) {
     w.relay = relay_main::RelayServer::new(plain_relay(addr[..])).expect("new succeeds");
     w.relay_up = true;
     mut keys := server_keys(&hb);
-    mut publics := u8[][];
+    mut publics := [][]u8();
     for c in &w.host.keys.clients {
-        keys.clients.push(net_tunnel::PeerIdentity { device_id: c.device_id.copy(), public: c.public.copy() });
-        publics.push(c.public.copy());
+        keys.clients.push(net_tunnel::PeerIdentity { device_id: c.device_id.clone(), public: c.public.clone() });
+        publics.push(c.public.clone());
     }
     w.host = net_tunnel::RelayHost::connect(addr[..], 0, b"127.0.0.1", hb.host_id[..], dpop(hb.identity, hb.host_id[..])[..], b"", keys, 3000).expect("connect succeeds");
     check(t, host_up(&mut w.relay, &mut w.host, w.now()), "peers: B back on the restarted relay");
@@ -756,7 +756,7 @@ fn test_peers(t: &mut Tally) {
     w.b.close();
     w.host.close();
     w.relay.shutdown();
-    for d in [dir_a.copy(), dir_b.copy()] {
+    for d in [dir_a.clone(), dir_b.clone()] {
         fs::remove_dir_all(d[..]) ?? ();
     }
     unsafe {
@@ -777,7 +777,7 @@ fn test_config(t: &mut Tally) {
     mut parsed: u64 = 0;
     for s in &schemas {
         v := json::parse(s.input_schema_json.bytes()) ?? json::Value::Null;
-        if let Some(p) = v.get("properties") {
+        if Some(p) := v.get("properties") {
             parsed += p.len().min(1);
         }
     }
@@ -805,7 +805,7 @@ fn test_config(t: &mut Tally) {
         &mut ep.lan_ips
     );
     check(t, (ep.lan_ips.len() == 1) && (ep.lan_ips[0] == "192.168.0.161"), "endpoints: linux ip parser filters docker/bridges/tailscale");
-    mut win_ips := string[];
+    mut win_ips := []string();
     net_endpoints::parse_windows_ipconfig(
         b"Ethernet adapter vEthernet (WSL):\r\n   IPv4 Address. . . . . . . . . . . : 172.24.0.1\r\n\r\nWireless LAN adapter Wi-Fi:\r\n   IPv4 Address. . . . . . . . . . . : 192.168.0.71(Preferred)\r\n",
         &mut win_ips

@@ -27,23 +27,23 @@ fn check(t: &mut T, cond: bool, msg: &str) {
 fn test_reset_gate_capture_rejected_on_readback_reset(t: &mut T) {
     mut gate := display_gpu::ResetGate::new();
     match gate.check(|| -> display_gpu::GpuErr!u32 { return 0; }) {
-        _: () => { check(t, true, "initial healthy check"); },
-        _: display_gpu::GpuErr => { check(t, false, "initial healthy check"); }
+        Ok(_) => { check(t, true, "initial healthy check"); },
+        Err(_) => { check(t, false, "initial healthy check"); }
     }
-    captured: display_gpu::GpuErr!u8[] = u8[1, 2, 3];
+    captured: display_gpu::GpuErr![]u8 = []u8[1, 2, 3];
     match gate.validate_capture(captured, || -> display_gpu::GpuErr!u32 { return 0x8255; }) {
-        _: u8[] => { check(t, false, "reset during readback must fail"); },
-        _: display_gpu::GpuErr => { check(t, true, "reset during readback rejected"); }
+        Ok(_) => { check(t, false, "reset during readback must fail"); },
+        Err(_) => { check(t, true, "reset during readback rejected"); }
     }
     check(t, gate.lost, "gate must be latched lost");
     mut probed_after_lost := false;
-    captured2: display_gpu::GpuErr!u8[] = u8[4];
+    captured2: display_gpu::GpuErr![]u8 = []u8[4];
     match gate.validate_capture(captured2, || -> display_gpu::GpuErr!u32 {
         probed_after_lost = true;
         return 0;
     }) {
-        _: u8[] => { check(t, false, "latched gate must stay failed"); },
-        _: display_gpu::GpuErr => { check(t, true, "latched gate stays failed"); }
+        Ok(_) => { check(t, false, "latched gate must stay failed"); },
+        Err(_) => { check(t, true, "latched gate stays failed"); }
     }
     check(t, !probed_after_lost, "must not probe lost GL context");
 }
@@ -53,8 +53,8 @@ fn test_reset_gate_probe_failure_is_not_healthy(t: &mut T) {
     match gate.check(|| -> display_gpu::GpuErr!u32 {
         return display_gpu::GpuErr { msg: "context probe unavailable".to_string() };
     }) {
-        _: () => { check(t, false, "probe failure must return error"); },
-        _: display_gpu::GpuErr => { check(t, true, "probe failure rejected"); }
+        Ok(_) => { check(t, false, "probe failure must return error"); },
+        Err(_) => { check(t, true, "probe failure rejected"); }
     }
     check(t, gate.lost, "probe failure must latch lost");
     mut probed_again := false;
@@ -62,46 +62,46 @@ fn test_reset_gate_probe_failure_is_not_healthy(t: &mut T) {
         probed_again = true;
         return 0;
     }) {
-        _: () => { check(t, false, "unknown health stays unsafe"); },
-        _: display_gpu::GpuErr => { check(t, true, "unknown health stays unsafe"); }
+        Ok(_) => { check(t, false, "unknown health stays unsafe"); },
+        Err(_) => { check(t, true, "unknown health stays unsafe"); }
     }
     check(t, !probed_again, "must not probe after probe failure");
 }
 
 fn test_reset_gate_healthy_and_readback_error_preserved(t: &mut T) {
     mut gate := display_gpu::ResetGate::new();
-    ok_cap: display_gpu::GpuErr!u8[] = u8[1];
+    ok_cap: display_gpu::GpuErr![]u8 = []u8[1];
     match gate.validate_capture(ok_cap, || -> display_gpu::GpuErr!u32 { return 0; }) {
-        b: u8[] => { check(t, b.len() == 1 && b[0] == 1, "healthy capture preserved"); },
-        _: display_gpu::GpuErr => { check(t, false, "healthy capture should succeed"); }
+        Ok(b) => { check(t, b.len() == 1 && b[0] == 1, "healthy capture preserved"); },
+        Err(_) => { check(t, false, "healthy capture should succeed"); }
     }
-    err_cap: display_gpu::GpuErr!u8[] = display_gpu::GpuErr { msg: "readback failed".to_string() };
+    err_cap: display_gpu::GpuErr![]u8 = display_gpu::GpuErr { msg: "readback failed".to_string() };
     match gate.validate_capture(err_cap, || -> display_gpu::GpuErr!u32 { return 0; }) {
-        _: u8[] => { check(t, false, "readback error must be preserved"); },
-        e: display_gpu::GpuErr => { check(t, e.msg.bytes() == b"readback failed", "original readback error preserved"); }
+        Ok(_) => { check(t, false, "readback error must be preserved"); },
+        Err(e) => { check(t, e.msg.bytes() == b"readback failed", "original readback error preserved"); }
     }
     check(t, !gate.lost, "readback error without reset keeps gate healthy");
 }
 
 fn test_reset_gate_blocks_all_reset_codes_and_latches(t: &mut T) {
-    codes := u32[0x8253, 0x8254, 0x8255];
+    codes := []u32[0x8253, 0x8254, 0x8255];
     for status in codes {
         mut gate := display_gpu::ResetGate::new();
         match gate.check(|| -> display_gpu::GpuErr!u32 { return 0; }) {
-            _: () => {},
-            _: display_gpu::GpuErr => { check(t, false, "initial ok"); }
+            Ok(_) => {},
+            Err(_) => { check(t, false, "initial ok"); }
         }
         mut rendered := false;
         match gate.check(|| -> display_gpu::GpuErr!u32 { return status; }) {
-            _: () => { rendered = true; },
-            _: display_gpu::GpuErr => {}
+            Ok(_) => { rendered = true; },
+            Err(_) => {}
         }
         check(t, !rendered, "reset must block rendering");
         check(t, gate.lost, "reset must latch lost");
         mut touched := false;
         match gate.check(|| -> display_gpu::GpuErr!u32 { touched = true; return 0; }) {
-            _: () => { check(t, false, "latched gate must fail"); },
-            _: display_gpu::GpuErr => { check(t, !touched, "latched gate must not touch GL context"); }
+            Ok(_) => { check(t, false, "latched gate must fail"); },
+            Err(_) => { check(t, !touched, "latched gate must not touch GL context"); }
         }
     }
 }
@@ -122,20 +122,20 @@ fn test_startup_advertises_text_input_v3(t: &mut T) {
 }
 
 fn test_cli_arg_parsing(t: &mut T) {
-    v_args := string["--version".to_string()];
+    v_args := []string["--version".to_string()];
     match display_main::parse_cli_args(&v_args) {
-        a: display_main::DisplayArgs => { check(t, a.show_version, "--version parsed"); },
-        _: display_main::CliErr => { check(t, false, "--version should succeed"); }
+        Ok(a) => { check(t, a.show_version, "--version parsed"); },
+        Err(_) => { check(t, false, "--version should succeed"); }
     }
 
-    ok_args := string[
+    ok_args := []string[
         "--socket".to_string(), "borg-test-1".to_string(),
         "--control".to_string(), "/tmp/ctrl".to_string(),
         "--size".to_string(), "1280x720".to_string(),
         "--render-node".to_string(), "auto".to_string()
     ];
     match display_main::parse_cli_args(&ok_args) {
-        a: display_main::DisplayArgs => {
+        Ok(a) => {
             check(t, a.socket.bytes() == b"borg-test-1", "socket parsed");
             check(t, a.control.bytes() == b"/tmp/ctrl", "control parsed");
             check(t, a.width == 1280 && a.height == 720, "size parsed");
@@ -144,17 +144,17 @@ fn test_cli_arg_parsing(t: &mut T) {
                 Some(_) => { check(t, false, "render-node auto must be None"); }
             }
         },
-        _: display_main::CliErr => { check(t, false, "valid args should succeed"); }
+        Err(_) => { check(t, false, "valid args should succeed"); }
     }
 
-    bad_size := string[
+    bad_size := []string[
         "--socket".to_string(), "s".to_string(),
         "--control".to_string(), "/tmp/c".to_string(),
         "--size".to_string(), "32x32".to_string()
     ];
     match display_main::parse_cli_args(&bad_size) {
-        _: display_main::DisplayArgs => { check(t, false, "32x32 must fail"); },
-        _: display_main::CliErr => { check(t, true, "32x32 rejected"); }
+        Ok(_) => { check(t, false, "32x32 must fail"); },
+        Err(_) => { check(t, true, "32x32 rejected"); }
     }
 }
 
@@ -164,26 +164,26 @@ fn test_xkb_utf8_and_temp_keymap(t: &mut T) {
     check(t, cps[0] == 0x41 && cps[1] == 0xe9 && cps[2] == 0x20ac && cps[3] == 10 && cps[4] == 9, "utf8 values exact");
 
     match display_keymap::build_temporary_keymap_str(&cps) {
-        km: string => {
+        Ok(km) => {
             check(t, km.len() > 40, "temp keymap generated");
             mut mgr := match display_keymap::XkbManager::new_default() {
-                m: display_keymap::XkbManager => m,
-                _: display_keymap::KeymapErr => {
+                Ok(m) => m,
+                Err(_) => {
                     check(t, false, "default xkb keymap loads");
                     return;
                 }
             };
             match mgr.load_keymap_string(&km) {
-                _: () => { check(t, true, "temp keymap compiles with libxkbcommon"); },
-                _: display_keymap::KeymapErr => { check(t, false, "temp keymap must compile"); }
+                Ok(_) => { check(t, true, "temp keymap compiles with libxkbcommon"); },
+                Err(_) => { check(t, false, "temp keymap must compile"); }
             }
             match mgr.restore_default() {
-                _: () => { check(t, true, "default keymap restores cleanly"); },
-                _: display_keymap::KeymapErr => { check(t, false, "restore default must succeed"); }
+                Ok(_) => { check(t, true, "default keymap restores cleanly"); },
+                Err(_) => { check(t, false, "restore default must succeed"); }
             }
             mgr.destroy();
         },
-        _: display_keymap::KeymapErr => { check(t, false, "build_temporary_keymap_str failed"); }
+        Err(_) => { check(t, false, "build_temporary_keymap_str failed"); }
     }
 }
 

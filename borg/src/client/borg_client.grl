@@ -201,11 +201,11 @@ $c struct BorgCachedBlock {
 struct Msg {
     kind: u8,
     flags: u8,
-    data: u8[]
+    data: []u8
 }
 
 struct Lane {
-    items: Msg[],
+    items: []Msg,
     head: u64,
     bytes: u64,
     more: bool
@@ -215,7 +215,7 @@ struct SnapBlock {
     block_id: u64,
     seq: u64,
     created_ms: u64,
-    data: u8[]
+    data: []u8
 }
 
 struct Session {
@@ -233,7 +233,7 @@ struct Session {
     snap_count: u32,
     snap_next: u32,
     snap_base: u64,
-    snap: SnapBlock[],
+    snap: []SnapBlock,
     snap_bytes: u64
 }
 
@@ -242,15 +242,15 @@ struct PendingBlock {
     block_id: u64,
     seq: u64,
     created_ms: u64,
-    base: u8[],
-    text: u8[]
+    base: []u8,
+    text: []u8
 }
 
 const PENDING_FLUSH_MS: u64 = 2000;
 
 struct EvItem {
     e: BorgClientEvent,
-    buf: u8[],
+    buf: []u8,
     gen: u64,
     credit: u32,
     lane: u8
@@ -260,17 +260,17 @@ struct Client {
     // configuration
     self_id: u64,
     server_id: u64,
-    psk: u8[],
-    relay_host: u8[],
+    psk: []u8,
+    relay_host: []u8,
     has_relay_host: bool,
     has_expected_pair: bool,
-    expected_host_id: u8[],
-    expected_root_sha256: u8[],
+    expected_host_id: []u8,
+    expected_root_sha256: []u8,
     suite: u16,
     platform: u16,
     render_caps: u32,
-    client_version: u8[],
-    device_name: u8[],
+    client_version: []u8,
+    device_name: []u8,
     rekey_frames: u64,
     rekey_bytes: u64,
     rekey_interval: u32,
@@ -311,11 +311,11 @@ struct Client {
     epoch_started: u64,
     hs: u64,
     ch: u64,
-    pending: u8[],
-    rx: u8[],
-    pt: u8[],
-    scratch: u8[],
-    token: u8[],
+    pending: []u8,
+    rx: []u8,
+    pt: []u8,
+    scratch: []u8,
+    token: []u8,
     token_exp: u64,
 
     // application session
@@ -324,10 +324,10 @@ struct Client {
     heartbeat: u32,
     window: u32,
     daemon_epoch: u64,
-    resume_token: u8[],
+    resume_token: []u8,
 
     // QoS
-    lanes: Lane[],
+    lanes: []Lane,
     rx_credit: [4]u64,
     rx_consumed: [4]u64,
     rx_frames: [4]u64,
@@ -335,23 +335,23 @@ struct Client {
     frame_lane: u8,
 
     // sync
-    sess: Session[],
-    pending_blocks: PendingBlock[],
+    sess: []Session,
+    pending_blocks: []PendingBlock,
     pending_flush_at: u64,
     has_focus: bool,
     focus_nonempty: bool,
     focus_id: [16]u8,
 
     // events
-    ev: EvItem[],
+    ev: []EvItem,
     ev_head: u64,
-    ev_cur: u8[],
+    ev_cur: []u8,
 
     // cache views (owned byte buffers for C pointers returned by cached_sessions/cached_blocks)
-    view_sess_raw: u8[],
-    view_sess_data: u8[],
-    view_blocks_raw: u8[],
-    view_blocks_data: u8[],
+    view_sess_raw: []u8,
+    view_sess_data: []u8,
+    view_blocks_raw: []u8,
+    view_blocks_data: []u8,
 
     stats: BorgClientStats
 }
@@ -373,20 +373,20 @@ fn vec_addr(v: &[u8]) -> u64 {
     unsafe { (&v[0]).ptr().addr() }
 }
 
-fn c_read_bytes(addr: u64, len: u64) -> u8[] {
+fn c_read_bytes(addr: u64, len: u64) -> []u8 {
     if (addr == 0) || (len == 0) {
-        return u8[];
+        return []u8();
     }
     unsafe { from_exposed<u8>(addr).to_vec(len) }
 }
 
-fn c_read_cstr_bytes(addr: u64) -> u8[] {
+fn c_read_cstr_bytes(addr: u64) -> []u8 {
     if addr == 0 {
-        return u8[];
+        return []u8();
     }
     n := unsafe { strlen(addr) };
     if n == 0 {
-        return u8[];
+        return []u8();
     }
     unsafe { from_exposed<u8>(addr).to_vec(n) }
 }
@@ -414,7 +414,7 @@ fn get_le16(b: &[u8], off: u64) -> u64 {
     b[off].u64() | (b[off + 1].u64() << 8)
 }
 
-fn wipe_vec(v: &mut u8[]) {
+fn wipe_vec(v: &mut []u8) {
     for i in v.len() {
         v[i] = 0;
     }
@@ -465,8 +465,8 @@ fn id16_from_slice(b: &[u8]) -> [16]u8 {
     out
 }
 
-fn id16_to_vec(a: &[16]u8) -> u8[] {
-    mut v := u8[];
+fn id16_to_vec(a: &[16]u8) -> []u8 {
+    mut v := []u8();
     for i in 16 {
         v.push(a[i]);
     }
@@ -775,7 +775,7 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
     }
     if max_outbox_seq > 0 {
         bump := f"DELETE FROM sqlite_sequence WHERE name='outbox'; INSERT INTO sqlite_sequence(name,seq) VALUES('outbox', {max_outbox_seq});";
-        mut bump_z := u8[];
+        mut bump_z := []u8();
         for b in bump.bytes() {
             bump_z.push(b);
         }
@@ -913,7 +913,7 @@ fn ev_push(c: &mut Client, e_in: BorgClientEvent, capnp: &[u8]) {
         return;
     }
     e.capnp_len = capnp.len();
-    mut buf := u8[];
+    mut buf := []u8();
     if capnp.len() > 0 {
         buf.append(capnp);
     }
@@ -925,17 +925,17 @@ fn ev_compact_if_needed(c: &mut Client) {
         return;
     }
     if c.ev_head == c.ev.len() {
-        c.ev = EvItem[];
+        c.ev = []EvItem();
         c.ev_head = 0;
         return;
     }
     if c.ev_head >= 1024 && (c.ev_head * 2 >= c.ev.len()) {
-        mut nv := EvItem[];
+        mut nv := []EvItem();
         mut i := c.ev_head;
         while i < c.ev.len() {
             nv.push(EvItem {
                 e: copy_event(&c.ev[i].e),
-                buf: c.ev[i].buf.copy(),
+                buf: c.ev[i].buf.clone(),
                 gen: c.ev[i].gen,
                 credit: c.ev[i].credit,
                 lane: c.ev[i].lane
@@ -975,14 +975,14 @@ fn sess_add_idx(c: &mut Client, id: &[u8]) -> u64 {
         snap_count: 0,
         snap_next: 0,
         snap_base: 0,
-        snap: SnapBlock[],
+        snap: []SnapBlock(),
         snap_bytes: 0
     });
     idx
 }
 
 fn snap_reset(s: &mut Session) {
-    s.snap = SnapBlock[];
+    s.snap = []SnapBlock();
     s.snap_active = false;
     s.snap_next = 0;
     s.snap_count = 0;
@@ -1012,7 +1012,7 @@ fn sync_set(c: &mut Client, sidx: u64, to: u32, status: i32) -> i32 {
 // ---- Lanes & framing -------------------------------------------------------
 
 fn lane_clear(l: &mut Lane) {
-    l.items = Msg[];
+    l.items = []Msg();
     l.head = 0;
     l.bytes = 0;
     l.more = false;
@@ -1036,7 +1036,7 @@ fn lane_push(c: &mut Client, kind: u8, p: &[u8], bypass_cap: bool) -> i32 {
         return BORG_CLIENT_ERR_BUSY;
     }
     mut flags: u8 = 0;
-    mut stored := u8[];
+    mut stored := []u8();
     if (lane_u64 != 3) && (p.len() > ZSTD_MIN_LEN) {
         mut clen := ffi_crypto::SizeOut { val: 0 };
         zrc := unsafe { ffi_crypto::borg_zstd_compress(p, 3, &mut c.scratch[..], &mut clen) };
@@ -1080,8 +1080,8 @@ fn queue_ping(c: &mut Client) {
 fn queue_hello(c: &mut Client) -> i32 {
     mut b := borg_proto::Builder::new();
     h := match borg_proto::HelloBuilder::init_root(&mut b) {
-        v: borg_proto::HelloBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     h.set_proto_min(&mut b, borg_proto::PROTO_VERSION.wrap_u16()).ignore();
     h.set_proto_max(&mut b, borg_proto::PROTO_VERSION.wrap_u16()).ignore();
@@ -1109,8 +1109,8 @@ fn send_subscribe(c: &mut Client, sidx: u64, want_snapshot: bool, from_seq: u64)
     sid := id16_to_vec(&c.sess[sidx].id);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::SubscribeSessionBuilder::init_root(&mut b) {
-        v: borg_proto::SubscribeSessionBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_session_id(&mut b, sid[..]).ignore();
     r.set_want_snapshot(&mut b, want_snapshot).ignore();
@@ -1125,13 +1125,13 @@ fn send_subscribe(c: &mut Client, sidx: u64, want_snapshot: bool, from_seq: u64)
 }
 
 fn send_focus(c: &mut Client) -> i32 {
-    mut z := u8[];
+    mut z := []u8();
     for _ in 16 { z.push(0); }
     sid := if c.focus_nonempty { id16_to_vec(&c.focus_id) } else { z };
     mut b := borg_proto::Builder::new();
     r := match borg_proto::FocusSessionBuilder::init_root(&mut b) {
-        v: borg_proto::FocusSessionBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_session_id(&mut b, sid[..]).ignore();
     push_built(c, &mut b, borg_proto::Kind::FocusSession.u8())
@@ -1299,8 +1299,8 @@ fn teardown(c: &mut Client) {
         unsafe { ffi_crypto::borg_aead_free(c.ch); }
         c.ch = 0;
     }
-    c.pending = u8[];
-    c.rx = u8[];
+    c.pending = []u8();
+    c.rx = []u8();
     c.probe_deadline = 0;
     c.ping_sent = 0;
     c.frame_credit = 0;
@@ -1317,7 +1317,7 @@ fn teardown(c: &mut Client) {
         }
     }
     wipe_vec(&mut c.token);
-    c.token = u8[];
+    c.token = []u8();
 }
 
 fn backoff_delay(c: &mut Client) -> u64 {
@@ -1349,7 +1349,7 @@ fn enter_backoff(c: &mut Client, cause: i32) -> i32 {
 
 fn mint_token(c: &mut Client) -> i32 {
     exp := c.now + c.dpop_ttl.u64();
-    mut buf := u8[];
+    mut buf := []u8();
     for _ in ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN + 1 {
         buf.push(0);
     }
@@ -1370,7 +1370,7 @@ fn mint_token(c: &mut Client) -> i32 {
         return BORG_CLIENT_ERR_CRYPTO;
     }
     wipe_vec(&mut c.token);
-    c.token = u8[];
+    c.token = []u8();
     c.token.append(buf[0..n_out.val]);
     wipe_vec(&mut buf);
     c.token_exp = exp;
@@ -1612,7 +1612,7 @@ fn on_snapshot_end<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
 
 struct CachedBlockRes {
     rc: i32,
-    bytes: u8[]
+    bytes: []u8
 }
 
 fn cached_block(c: &Client, sid: &[16]u8, block_id: u64) -> CachedBlockRes {
@@ -1629,22 +1629,22 @@ fn cached_block(c: &Client, sid: &[16]u8, block_id: u64) -> CachedBlockRes {
     }
     unsafe { _ := client_sqlite::sqlite3_reset(s); }
     err := if rc == client_sqlite::SQLITE_DONE { BORG_CLIENT_ERR_NOT_FOUND } else { BORG_CLIENT_ERR_DB };
-    CachedBlockRes { rc: err, bytes: u8[] }
+    CachedBlockRes { rc: err, bytes: []u8() }
 }
 
 struct DeltaBlockRes {
     rc: i32,
     has_blk: bool,
-    bytes: u8[]
+    bytes: []u8
 }
 
 fn delta_block<a>(c: &Client, sid: &[16]u8, m: &borg_proto::Message<a>, r: &borg_proto::RenderBlockDelta<a>) -> DeltaBlockRes {
     mut has_base := false;
-    mut base := u8[];
+    mut base := []u8();
     if r.has_block() {
         copied := client_capnp::block_copy(m.buf, r.block().s);
         if copied.rc != BORG_CLIENT_OK {
-            return DeltaBlockRes { rc: copied.rc, has_blk: false, bytes: u8[] };
+            return DeltaBlockRes { rc: copied.rc, has_blk: false, bytes: []u8() };
         }
         has_base = true;
         base = copied.bytes;
@@ -1652,7 +1652,7 @@ fn delta_block<a>(c: &Client, sid: &[16]u8, m: &borg_proto::Message<a>, r: &borg
     op := r.op().u16();
     if op == borg_proto::DELTA_OP_REPLACE {
         if !has_base {
-            return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: u8[] };
+            return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: []u8() };
         }
         return DeltaBlockRes { rc: BORG_CLIENT_OK, has_blk: true, bytes: base };
     }
@@ -1662,19 +1662,19 @@ fn delta_block<a>(c: &Client, sid: &[16]u8, m: &borg_proto::Message<a>, r: &borg
     if !has_base {
         cb := cached_block(c, sid, r.block_id());
         if cb.rc != BORG_CLIENT_OK {
-            return DeltaBlockRes { rc: cb.rc, has_blk: false, bytes: u8[] };
+            return DeltaBlockRes { rc: cb.rc, has_blk: false, bytes: []u8() };
         }
         base = cb.bytes;
     }
     if op == borg_proto::DELTA_OP_APPEND_TEXT {
         if !r.has_text() {
-            return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: u8[] };
+            return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: []u8() };
         }
         out := client_capnp::block_append_text(base[..], r.text_bytes());
         return DeltaBlockRes { rc: out.rc, has_blk: out.rc == BORG_CLIENT_OK, bytes: out.bytes };
     }
     if !r.has_tool_status() {
-        return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: u8[] };
+        return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: []u8() };
     }
     out := client_capnp::block_set_tool_status(base[..], r.tool_status().u16());
     DeltaBlockRes { rc: out.rc, has_blk: out.rc == BORG_CLIENT_OK, bytes: out.bytes }
@@ -1721,7 +1721,7 @@ fn flush_pending_matching(c: &mut Client, one: bool, sid_filter: &[16]u8) -> i32
     if (c.pending_blocks.len() == 0) || (c.db == 0) {
         return BORG_CLIENT_OK;
     }
-    mut indices := u64[];
+    mut indices := []u64();
     for i in c.pending_blocks.len() {
         if !one || id16_eq(&c.pending_blocks[i].sid, sid_filter[..]) {
             indices.push(i);
@@ -1730,7 +1730,7 @@ fn flush_pending_matching(c: &mut Client, one: bool, sid_filter: &[16]u8) -> i32
     if indices.len() == 0 {
         return BORG_CLIENT_OK;
     }
-    mut items := PendingBlock[];
+    mut items := []PendingBlock();
     mut k := indices.len();
     while k > 0 {
         k -= 1;
@@ -1751,7 +1751,7 @@ fn flush_pending_matching(c: &mut Client, one: bool, sid_filter: &[16]u8) -> i32
             merged := if pb.text.len() > 0 {
                 client_capnp::block_append_text(pb.base[..], pb.text[..])
             } else {
-                client_capnp::BlockOut { rc: BORG_CLIENT_OK, bytes: pb.base.copy() }
+                client_capnp::BlockOut { rc: BORG_CLIENT_OK, bytes: pb.base.clone() }
             };
             if merged.rc != BORG_CLIENT_OK {
                 rc = merged.rc;
@@ -1840,7 +1840,7 @@ fn on_live<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8]
                     }
                     if prc == BORG_CLIENT_OK {
                         c.pending_blocks[pi].base = copied.bytes;
-                        c.pending_blocks[pi].text = u8[];
+                        c.pending_blocks[pi].text = []u8();
                     }
                 }
                 if prc == BORG_CLIENT_OK {
@@ -1849,7 +1849,7 @@ fn on_live<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8]
                 }
             },
             None => {
-                mut base := u8[];
+                mut base := []u8();
                 if d.has_block() {
                     copied := client_capnp::block_copy(m.buf, d.block().s);
                     prc = copied.rc;
@@ -1863,7 +1863,7 @@ fn on_live<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8]
                     prc = BORG_CLIENT_ERR_PROTOCOL;
                 }
                 if prc == BORG_CLIENT_OK {
-                    mut txt := u8[];
+                    mut txt := []u8();
                     txt.append(d.text_bytes());
                     c.pending_blocks.push(PendingBlock {
                         sid,
@@ -1897,7 +1897,7 @@ fn on_live<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8]
     }
     mut rc: i32 = BORG_CLIENT_OK;
     mut has_blk := false;
-    mut blk := u8[];
+    mut blk := []u8();
     if commit {
         pending_drop_block(c, &sid, block_id);
         rc = flush_pending_session(c, &sid);
@@ -2098,7 +2098,7 @@ fn on_welcome<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i3
         if rc != BORG_CLIENT_OK {
             return rc;
         }
-        c.resume_token = u8[];
+        c.resume_token = []u8();
         c.resume_token.append(tok);
     }
     c.welcomed = true;
@@ -2248,7 +2248,7 @@ fn handle_frame(c: &mut Client, lane: u8, kind: u8, flags: u8, payload: &[u8]) -
         c.frame_credit = plen.wrap_u32();
         c.frame_lane = lane;
     }
-    mut decomp := u8[];
+    mut decomp := []u8();
     mut use_decomp := false;
     if (flags & ffi_crypto::BORG_FRAME_FLAG_ZSTD) != 0 {
         if lane == 3 {
@@ -2297,11 +2297,11 @@ fn meta_put_blob(c: &Client, k: &[u8], v: &[u8]) -> i32 {
 }
 
 fn adopt_pairing(c: &mut Client) -> i32 {
-    mut root := u8[];
+    mut root := []u8();
     for _ in ffi_crypto::BORG_ROOT_PUBLIC_KEY_LEN { root.push(0); }
-    mut id := u8[];
+    mut id := []u8();
     for _ in ffi_crypto::BORG_IDENTITY_PUBLIC_MAX_LEN { id.push(0); }
-    mut sig := u8[];
+    mut sig := []u8();
     for _ in ffi_crypto::BORG_ROOT_CERT_SIG_LEN { sig.push(0); }
     mut rl := ffi_crypto::SizeOut { val: 0 };
     mut il := ffi_crypto::SizeOut { val: 0 };
@@ -2328,8 +2328,8 @@ fn adopt_pairing(c: &mut Client) -> i32 {
             _ := client_sqlite::sqlite3_bind_int(s, 2, c.suite.i32());
         }
         rc = step_done(s);
-        eh := c.expected_host_id.copy();
-        es := c.expected_root_sha256.copy();
+        eh := c.expected_host_id.clone();
+        es := c.expected_root_sha256.clone();
         if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, b"paired_host_id", eh[..]); }
         if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, b"paired_root_sha256", es[..]); }
         if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, b"paired_root_pub", root[0..rl.val]); }
@@ -2346,7 +2346,7 @@ fn adopt_pairing(c: &mut Client) -> i32 {
 }
 
 fn on_server_hello(c: &mut Client, msg: &[u8]) -> i32 {
-    mut out_buf := u8[];
+    mut out_buf := []u8();
     for _ in ffi_crypto::BORG_HANDSHAKE_MAX_MSG_LEN { out_buf.push(0); }
     mut n_out := ffi_crypto::SizeOut { val: 0 };
     mut ch_out := ffi_crypto::PtrOut { val: 0 };
@@ -2370,7 +2370,7 @@ fn on_server_hello(c: &mut Client, msg: &[u8]) -> i32 {
         _ := link_fail(c, rc);
         return rc;
     }
-    c.pending = u8[];
+    c.pending = []u8();
     c.pending.push((n_out.val & 255).wrap_u8());
     c.pending.push(((n_out.val >> 8) & 255).wrap_u8());
     c.pending.append(out_buf[0..n_out.val]);
@@ -2404,7 +2404,7 @@ fn rx_process(c: &mut Client) -> i32 {
             if avail < 2 + mlen {
                 break;
             }
-            mut msg := u8[];
+            mut msg := []u8();
             msg.append(c.rx[off + 2..off + 2 + mlen]);
             off += 2 + mlen;
             rc = on_server_hello(c, msg[..]);
@@ -2439,7 +2439,7 @@ fn rx_process(c: &mut Client) -> i32 {
             }
             c.last_rx = c.now;
             c.probe_deadline = 0;
-            mut body := u8[];
+            mut body := []u8();
             body.append(c.pt[0..plen.val]);
             rc = handle_frame(c, hdr.lane, hdr.kind, hdr.flags, body[..]);
             if rc != BORG_CLIENT_OK {
@@ -2457,7 +2457,7 @@ fn rx_process(c: &mut Client) -> i32 {
         return rc;
     }
     if off > 0 {
-        mut rem := u8[];
+        mut rem := []u8();
         if off < c.rx.len() {
             rem.append(c.rx[off..c.rx.len()]);
         }
@@ -2521,8 +2521,8 @@ fn queue_token_refresh(c: &mut Client) -> i32 {
     }
     mut b := borg_proto::Builder::new();
     r := match borg_proto::TokenRefreshBuilder::init_root(&mut b) {
-        v: borg_proto::TokenRefreshBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_dpop_token(&mut b, c.token[..]).ignore();
     push_built(c, &mut b, borg_proto::Kind::TokenRefresh.u8())
@@ -2530,8 +2530,8 @@ fn queue_token_refresh(c: &mut Client) -> i32 {
 
 // ---- Outbox & command helpers ----------------------------------------------
 
-fn generate_uuidv7_vec(now_ms: u64) -> u8[]? {
-    mut id := u8[];
+fn generate_uuidv7_vec(now_ms: u64) -> ([]u8)? {
+    mut id := []u8();
     for _ in 16 { id.push(0); }
     if unsafe { ffi_crypto::borg_random_bytes(&mut id[..]) } != ffi_crypto::BORG_CRYPTO_OK {
         return None;
@@ -2545,12 +2545,12 @@ fn generate_uuidv7_vec(now_ms: u64) -> u8[]? {
     Some(id)
 }
 
-fn decode_frame_cmd_id(kind: u64, lane: u64, capnp: &[u8], read_id: bool) -> borg_proto::Status!u8[] {
+fn decode_frame_cmd_id(kind: u64, lane: u64, capnp: &[u8], read_id: bool) -> borg_proto::Status![]u8 {
     m := borg_proto::decode_frame(kind, lane, capnp)?;
     if !read_id {
-        return u8[];
+        return []u8();
     }
-    m.root().data_bytes(0).copy()
+    m.root().data_bytes(0).to_vec()
 }
 
 fn enqueue_command_inner(c: &mut Client, kind_u32: u32, cmd_id: &[u8], has_cmd_id: bool, capnp: &[u8], now_ms: u64) -> i32 {
@@ -2572,10 +2572,10 @@ fn enqueue_command_inner(c: &mut Client, kind_u32: u32, cmd_id: &[u8], has_cmd_i
         return BORG_CLIENT_ERR_ARG;
     }
     lane_u64 := info.lane.u8().u64();
-    mut msg_id := u8[];
+    mut msg_id := []u8();
     match decode_frame_cmd_id(kind_u32.u64(), lane_u64, capnp, info.mutating) {
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); },
-        id_bytes: u8[] => { msg_id = id_bytes; }
+        Err(st) => { return client_capnp::proto_rc(st); },
+        Ok(id_bytes) => { msg_id = id_bytes; }
     }
     c.now = now_ms;
     if !info.mutating {
@@ -2775,11 +2775,11 @@ fn load_paired(c: &mut Client) -> i32 {
         return BORG_CLIENT_ERR_DB;
     }
     s := s_out.val;
-    mut host := u8[];
-    mut sha := u8[];
-    mut root := u8[];
-    mut id := u8[];
-    mut sig := u8[];
+    mut host := []u8();
+    mut sha := []u8();
+    mut root := []u8();
+    mut id := []u8();
+    mut sig := []u8();
     mut suite: i32 = 0;
     mut rc: i32 = client_sqlite::SQLITE_OK;
     while true {
@@ -2835,7 +2835,7 @@ fn load_paired(c: &mut Client) -> i32 {
         return BORG_CLIENT_OK;
     }
     c.server_id = srv_out.val;
-    mut dev := u8[];
+    mut dev := []u8();
     for _ in 16 { dev.push(0); }
     _ := unsafe { ffi_crypto::borg_identity_device_id(c.server_id, dev.cptr_mut()) };
     if (unsafe { ffi_crypto::borg_identity_suite(c.server_id) } != c.suite) || !bytes_eq(dev[..], c.expected_host_id[..]) {
@@ -2894,12 +2894,12 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
     version := if cfg.client_version != 0 {
         c_read_cstr_bytes(cfg.client_version)
     } else {
-        "borg_client/2".bytes().copy()
+        "borg_client/2".bytes().to_vec()
     };
     dev_name := if cfg.device_name != 0 {
         c_read_cstr_bytes(cfg.device_name)
     } else {
-        u8[]
+        []u8()
     };
     suite := if cfg.suite != 0 { cfg.suite } else { ffi_crypto::BORG_SUITE_STANDARD };
     if (unsafe { ffi_crypto::borg_suite_is_supported(suite) } == 0)
@@ -2952,15 +2952,15 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
 
     psk := c_read_bytes(cfg.psk, ffi_crypto::BORG_PSK_LEN);
     mut has_pair := false;
-    mut exp_host := u8[];
-    mut exp_sha := u8[];
+    mut exp_host := []u8();
+    mut exp_sha := []u8();
     if host_id_addr != 0 {
         has_pair = true;
         exp_host = c_read_bytes(host_id_addr, 16);
         exp_sha = c_read_bytes(root_sha_addr, 32);
     }
     mut has_relay := false;
-    mut relay_host := u8[];
+    mut relay_host := []u8();
     if (cfg.relay_host_id != 0) || (host_id_addr != 0) {
         has_relay = true;
         src_r := if cfg.relay_host_id != 0 { cfg.relay_host_id } else { host_id_addr };
@@ -2969,7 +2969,7 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
 
     mut rng := cfg.jitter_seed;
     if rng == 0 {
-        mut rb := u8[];
+        mut rb := []u8();
         for _ in 8 { rb.push(0); }
         if unsafe { ffi_crypto::borg_random_bytes(&mut rb[..]) } != ffi_crypto::BORG_CRYPTO_OK {
             unsafe {
@@ -2981,7 +2981,7 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         rng = rb[0].u64() | (rb[1].u64() << 8) | (rb[2].u64() << 16) | (rb[3].u64() << 24)
             | (rb[4].u64() << 32) | (rb[5].u64() << 40) | (rb[6].u64() << 48) | (rb[7].u64() << 56);
     }
-    mut nb := u8[];
+    mut nb := []u8();
     for _ in 4 { nb.push(0); }
     if unsafe { ffi_crypto::borg_random_bytes(&mut nb[..]) } != ffi_crypto::BORG_CRYPTO_OK {
         unsafe {
@@ -2997,16 +2997,16 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
     }
     owner_id: i64 = ((pid << 32) | owner_nonce).i64();
 
-    mut pt := u8[];
+    mut pt := []u8();
     for _ in ffi_crypto::BORG_FRAME_MAX_PAYLOAD + 1 { pt.push(0); }
     sbound := unsafe { ffi_crypto::borg_zstd_compress_bound(ffi_crypto::BORG_FRAME_MAX_PAYLOAD) };
     scratch_len := if sbound + 1 > borg_proto::MAX_FRAME_PAYLOAD + 1 { sbound + 1 } else { borg_proto::MAX_FRAME_PAYLOAD + 1 };
-    mut scratch := u8[];
+    mut scratch := []u8();
     for _ in scratch_len { scratch.push(0); }
 
-    mut lanes := Lane[];
+    mut lanes := []Lane();
     for _ in 4 {
-        lanes.push(Lane { items: Msg[], head: 0, bytes: 0, more: false });
+        lanes.push(Lane { items: []Msg(), head: 0, bytes: 0, more: false });
     }
     mut lane_cap: [4]u32 = [
         def_u32(cfg.lane_queue_cap[0], 65536),
@@ -3065,37 +3065,37 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         epoch_started: 0,
         hs: 0,
         ch: 0,
-        pending: u8[],
-        rx: u8[],
+        pending: []u8(),
+        rx: []u8(),
         pt,
         scratch,
-        token: u8[],
+        token: []u8(),
         token_exp: 0,
         welcomed: false,
         peer_fatal: false,
         heartbeat: PING_IDLE_MS,
         window: 0,
         daemon_epoch: 0,
-        resume_token: u8[],
+        resume_token: []u8(),
         lanes,
         rx_credit: [0; 4],
         rx_consumed: [0; 4],
         rx_frames: [0; 4],
         frame_credit: 0,
         frame_lane: 0,
-        sess: Session[],
-        pending_blocks: PendingBlock[],
+        sess: []Session(),
+        pending_blocks: []PendingBlock(),
         pending_flush_at: 0,
         has_focus: false,
         focus_nonempty: false,
         focus_id: [0; 16],
-        ev: EvItem[],
+        ev: []EvItem(),
         ev_head: 0,
-        ev_cur: u8[],
-        view_sess_raw: u8[],
-        view_sess_data: u8[],
-        view_blocks_raw: u8[],
-        view_blocks_data: u8[],
+        ev_cur: []u8(),
+        view_sess_raw: []u8(),
+        view_sess_data: []u8(),
+        view_blocks_raw: []u8(),
+        view_blocks_data: []u8(),
         stats: zero_stats()
     };
 
@@ -3190,14 +3190,14 @@ pub extern "C" fn borg_client_pair_relay_ticket(c_addr: u64, out_addr: u64, cap:
     if cap <= tlen {
         return BORG_CLIENT_ERR_BUFFER;
     }
-    mut raw := u8[];
+    mut raw := []u8();
     for _ in ffi_crypto::BORG_PAIR_RELAY_TICKET_LEN + 1 { raw.push(0); }
     if unsafe { ffi_crypto::borg_pair_relay_ticket(c.expected_host_id.cptr(), c.psk.cptr(), raw.cptr_mut()) } != ffi_crypto::BORG_CRYPTO_OK {
         wipe_vec(&mut raw);
         return BORG_CLIENT_ERR_CRYPTO;
     }
     b64 := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".bytes();
-    mut enc := u8[];
+    mut enc := []u8();
     mut i: u64 = 0;
     while i < ffi_crypto::BORG_PAIR_RELAY_TICKET_LEN {
         v := (raw[i].u64() << 16) | (raw[i + 1].u64() << 8) | raw[i + 2].u64();
@@ -3318,14 +3318,14 @@ pub extern "C" fn borg_client_transport_connected(c_addr: u64, link_gen: u64, no
         }
     };
     c.hs = hs_out.val;
-    mut hello_buf := u8[];
+    mut hello_buf := []u8();
     for _ in ffi_crypto::BORG_HANDSHAKE_MAX_MSG_LEN { hello_buf.push(0); }
     mut n_out := ffi_crypto::SizeOut { val: 0 };
     if (hrc != ffi_crypto::BORG_CRYPTO_OK) || (unsafe { ffi_crypto::borg_handshake_client_init(c.hs, &mut hello_buf[..], &mut n_out) } != ffi_crypto::BORG_CRYPTO_OK) {
         _ := link_fail(c, BORG_CLIENT_ERR_CRYPTO);
         return BORG_CLIENT_ERR_CRYPTO;
     }
-    c.pending = u8[];
+    c.pending = []u8();
     c.pending.push((n_out.val & 255).wrap_u8());
     c.pending.push(((n_out.val >> 8) & 255).wrap_u8());
     c.pending.append(hello_buf[0..n_out.val]);
@@ -3396,7 +3396,7 @@ pub extern "C" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: 
             return BORG_CLIENT_ERR_BUFFER;
         }
         c_write_bytes(out_addr, c.pending[..]);
-        c.pending = u8[];
+        c.pending = []u8();
         return BORG_CLIENT_OK;
     }
     if c.link != BORG_LINK_ONLINE {
@@ -3426,7 +3426,7 @@ pub extern "C" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: 
             }
             c.epoch_started = c.now;
         }
-        mut sealed := u8[0; need];
+        mut sealed := []u8[0; need];
         mut n_out := ffi_crypto::SizeOut { val: 0 };
         src_rc := unsafe {
             ffi_crypto::borg_aead_seal(
@@ -3441,19 +3441,19 @@ pub extern "C" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: 
         c_write_u64(out_len_addr, n_out.val);
         c.stats.frames_tx[lane] += 1;
         c.lanes[lane].bytes -= mlen;
-        c.lanes[lane].items[idx].data = u8[];
+        c.lanes[lane].items[idx].data = []u8();
         c.lanes[lane].head += 1;
         if lane_empty(&c.lanes[lane]) {
-            c.lanes[lane].items = Msg[];
+            c.lanes[lane].items = []Msg();
             c.lanes[lane].head = 0;
         } else if (c.lanes[lane].head >= 256) && (c.lanes[lane].head * 2 >= c.lanes[lane].items.len()) {
-            mut nitems := Msg[];
+            mut nitems := []Msg();
             mut j := c.lanes[lane].head;
             while j < c.lanes[lane].items.len() {
                 nitems.push(Msg {
                     kind: c.lanes[lane].items[j].kind,
                     flags: c.lanes[lane].items[j].flags,
-                    data: c.lanes[lane].items[j].data.copy()
+                    data: c.lanes[lane].items[j].data.clone()
                 });
                 j += 1;
             }
@@ -3572,7 +3572,7 @@ pub extern "C" fn borg_client_poll_event(c_addr: u64, ev_addr: u64) -> i32 {
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    c.ev_cur = u8[];
+    c.ev_cur = []u8();
     if c.ev_head >= c.ev.len() {
         return BORG_CLIENT_IDLE;
     }
@@ -3582,8 +3582,8 @@ pub extern "C" fn borg_client_poll_event(c_addr: u64, ev_addr: u64) -> i32 {
     gen := c.ev[idx].gen;
     credit := c.ev[idx].credit;
     lane := c.ev[idx].lane;
-    c.ev_cur = c.ev[idx].buf.copy();
-    c.ev[idx].buf = u8[];
+    c.ev_cur = c.ev[idx].buf.clone();
+    c.ev[idx].buf = []u8();
     ev_compact_if_needed(c);
     e.capnp = vec_addr(c.ev_cur[..]);
     unsafe { _ := memcpy(ev_addr, (&e).ptr().addr(), SIZEOF_EVENT); }
@@ -3652,7 +3652,7 @@ pub extern "C" fn borg_client_relay_token(c_addr: u64, out_addr: u64, cap: u64, 
     if cap <= tlen {
         return BORG_CLIENT_ERR_BUFFER;
     }
-    mut tmp := c.token.copy();
+    mut tmp := c.token.clone();
     tmp.push(0);
     c_write_bytes(out_addr, tmp[..]);
     BORG_CLIENT_OK
@@ -3690,7 +3690,7 @@ pub extern "C" fn borg_client_enqueue_command(c_addr: u64, kind: u32, client_cmd
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
     capnp := c_read_bytes(capnp_addr, capnp_len);
-    mut cid := u8[];
+    mut cid := []u8();
     mut has_cid := false;
     if client_cmd_id != 0 {
         cid = c_read_bytes(client_cmd_id, 16);
@@ -3747,16 +3747,16 @@ pub extern "C" fn borg_client_send_prompt(
     text := c_read_cstr_bytes(text_addr);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::SendPromptBuilder::init_root(&mut b) {
-        v: borg_proto::SendPromptBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_client_cmd_id(&mut b, id[..]).ignore();
     r.set_session_id(&mut b, sid[..]).ignore();
     r.set_text(&mut b, text[..]).ignore();
     if attachment_count != 0 {
         list := match r.init_attachments(&mut b, attachment_count) {
-            v: borg_proto::ListBuilder => v,
-            st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+            Ok(v) => v,
+            Err(st) => { return client_capnp::proto_rc(st); }
         };
         for i in attachment_count {
             aid := c_read_bytes(attachment_ids + 32 * i, 32);
@@ -3784,8 +3784,8 @@ pub extern "C" fn borg_client_steer_turn(
     text := c_read_cstr_bytes(text_addr);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::SteerTurnBuilder::init_root(&mut b) {
-        v: borg_proto::SteerTurnBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_client_cmd_id(&mut b, id[..]).ignore();
     r.set_session_id(&mut b, sid[..]).ignore();
@@ -3811,8 +3811,8 @@ pub extern "C" fn borg_client_cancel_turn(
     sid := c_read_bytes(session_id, 16);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::CancelTurnBuilder::init_root(&mut b) {
-        v: borg_proto::CancelTurnBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_client_cmd_id(&mut b, id[..]).ignore();
     r.set_session_id(&mut b, sid[..]).ignore();
@@ -3843,8 +3843,8 @@ pub extern "C" fn borg_client_approve_action(
     tok := c_read_bytes(confirmation_token, token_len);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::ApproveActionBuilder::init_root(&mut b) {
-        v: borg_proto::ApproveActionBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_client_cmd_id(&mut b, id[..]).ignore();
     r.set_session_id(&mut b, sid[..]).ignore();
@@ -3867,8 +3867,8 @@ fn undo_redo(c: &mut Client, kind: u8, session_id: u64, checkpoint_id: u64, now_
     cid := c_read_bytes(checkpoint_id, 16);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::UndoToBuilder::init_root(&mut b) {
-        v: borg_proto::UndoToBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_client_cmd_id(&mut b, id[..]).ignore();
     r.set_session_id(&mut b, sid[..]).ignore();
@@ -3909,8 +3909,8 @@ pub extern "C" fn borg_client_create_session(
     cwd := c_read_cstr_bytes(cwd_addr);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::CreateSessionBuilder::init_root(&mut b) {
-        v: borg_proto::CreateSessionBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_client_cmd_id(&mut b, id[..]).ignore();
     r.set_cwd(&mut b, cwd[..]).ignore();
@@ -3941,8 +3941,8 @@ pub extern "C" fn borg_client_configure_session(
     sid := c_read_bytes(session_id, 16);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::ConfigureSessionBuilder::init_root(&mut b) {
-        v: borg_proto::ConfigureSessionBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_client_cmd_id(&mut b, id[..]).ignore();
     r.set_session_id(&mut b, sid[..]).ignore();
@@ -3975,8 +3975,8 @@ pub extern "C" fn borg_client_register_push_token(
     app_id := c_read_cstr_bytes(app_id_addr);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::RegisterPushTokenBuilder::init_root(&mut b) {
-        v: borg_proto::RegisterPushTokenBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_client_cmd_id(&mut b, id[..]).ignore();
     r.set_provider(&mut b, borg_proto::PushProvider(provider.wrap_u16())).ignore();
@@ -4001,8 +4001,8 @@ pub extern "C" fn borg_client_list_sessions(
     mut c := client_mut(&anchor, c_addr);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::ListSessionsBuilder::init_root(&mut b) {
-        v: borg_proto::ListSessionsBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_limit(&mut b, if limit != 0 { limit } else { 50 }).ignore();
     r.set_cursor(&mut b, cursor).ignore();
@@ -4029,8 +4029,8 @@ pub extern "C" fn borg_client_search_sessions(
     query := c_read_cstr_bytes(query_addr);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::SearchSessionsBuilder::init_root(&mut b) {
-        v: borg_proto::SearchSessionsBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
     r.set_request_id(&mut b, rid[..]).ignore();
     r.set_query(&mut b, query[..]).ignore();
@@ -4092,8 +4092,8 @@ pub extern "C" fn borg_client_unsubscribe(c_addr: u64, session_id: u64, now_ms: 
     if (c.link == BORG_LINK_ONLINE) && c.welcomed {
         mut b := borg_proto::Builder::new();
         r := match borg_proto::UnsubscribeSessionBuilder::init_root(&mut b) {
-        v: borg_proto::UnsubscribeSessionBuilder => v,
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        Ok(v) => v,
+        Err(st) => { return client_capnp::proto_rc(st); }
     };
         r.set_session_id(&mut b, sid_v[..]).ignore();
         rc = push_built(c, &mut b, borg_proto::Kind::UnsubscribeSession.u8());
@@ -4168,13 +4168,13 @@ pub extern "C" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    c.view_sess_raw = u8[];
-    c.view_sess_data = u8[];
+    c.view_sess_raw = []u8();
+    c.view_sess_data = []u8();
     c_write_u64(out_addr, 0);
     c_write_u64(count_addr, 0);
 
-    mut rows := BorgCachedSession[];
-    mut data := u8[];
+    mut rows := []BorgCachedSession();
+    mut data := []u8();
     s := stmt_reset(c, client_sqlite::S_SESS_LIST);
     mut rc: i32 = client_sqlite::SQLITE_OK;
     while true {
@@ -4220,7 +4220,7 @@ pub extern "C" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_
     }
     c.view_sess_data = data;
     data_base := vec_addr(c.view_sess_data[..]);
-    mut raw := u8[0; n * SIZEOF_CACHED_SESSION];
+    mut raw := []u8[0; n * SIZEOF_CACHED_SESSION];
     raw_base := vec_addr(raw[..]);
     for i in n {
         r := &rows[i];
@@ -4251,16 +4251,16 @@ pub extern "C" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_ad
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    c.view_blocks_raw = u8[];
-    c.view_blocks_data = u8[];
+    c.view_blocks_raw = []u8();
+    c.view_blocks_data = []u8();
     c_write_u64(out_addr, 0);
     c_write_u64(count_addr, 0);
 
     sid_v := c_read_bytes(session_id, 16);
     sid := id16_from_slice(sid_v[..]);
     _ := flush_pending_session(c, &sid);
-    mut rows := BorgCachedBlock[];
-    mut data := u8[];
+    mut rows := []BorgCachedBlock();
+    mut data := []u8();
     s := stmt_reset(c, client_sqlite::S_BLOCK_LIST);
     bind_id16(s, 1, &sid);
     mut rc: i32 = client_sqlite::SQLITE_OK;
@@ -4291,7 +4291,7 @@ pub extern "C" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_ad
     if n > 0 {
         c.view_blocks_data = data;
         data_base := vec_addr(c.view_blocks_data[..]);
-        mut raw := u8[0; n * SIZEOF_CACHED_BLOCK];
+        mut raw := []u8[0; n * SIZEOF_CACHED_BLOCK];
         raw_base := vec_addr(raw[..]);
         for i in n {
             r := &rows[i];

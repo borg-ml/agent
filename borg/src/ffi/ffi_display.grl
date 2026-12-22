@@ -348,11 +348,11 @@ pub fn cbuf_to_string(buf: &[u8]) -> string {
     while n < buf.len() && buf[n] != 0 {
         n += 1;
     }
-    return buf[0..n].text();
+    return buf[0..n].to_text_lossy();
 }
 
-pub fn cstring(s: &[u8]) -> u8[] {
-    mut out := u8[];
+pub fn cstring(s: &[u8]) -> []u8 {
+    mut out := []u8();
     for b in s {
         out.push(b);
     }
@@ -360,8 +360,8 @@ pub fn cstring(s: &[u8]) -> u8[] {
     return out;
 }
 
-pub fn zero_bytes(n: u64) -> u8[] {
-    mut out := u8[];
+pub fn zero_bytes(n: u64) -> []u8 {
+    mut out := []u8();
     mut i: u64 = 0;
     while i < n {
         out.push(0);
@@ -371,7 +371,7 @@ pub fn zero_bytes(n: u64) -> u8[] {
 }
 
 pub fn eprint_line(text: &[u8]) {
-    mut buf := u8[];
+    mut buf := []u8();
     for b in text {
         buf.push(b);
     }

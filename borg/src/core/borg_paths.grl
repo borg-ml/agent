@@ -10,7 +10,7 @@ pub fn windows() -> bool {
     (t == 3) || (t == 4)
 }
 
-pub fn slash(path: u8[]) -> u8[] {
+pub fn slash(path: []u8) -> []u8 {
     mut out := path;
     if windows() {
         for i in out.len() {
@@ -20,26 +20,26 @@ pub fn slash(path: u8[]) -> u8[] {
     out
 }
 
-pub fn dir_of(path: &[u8]) -> u8[] {
-    p := slash(path.copy());
+pub fn dir_of(path: &[u8]) -> []u8 {
+    p := slash(path.to_vec());
     mut i := p.len();
     while (i > 0) && (p[i - 1] != b'/') { i -= 1; }
-    if i == 0 { return b".".copy(); }
+    if i == 0 { return b".".to_vec(); }
     if (i == 1) || (windows() && (i == 3) && (p[1] == b':')) {
-        return p[..i].copy();
+        return p[..i].to_vec();
     }
-    p[..i - 1].copy()
+    p[..i - 1].to_vec()
 }
 
-pub fn exe_name(name: &[u8]) -> u8[] {
-    mut out := name.copy();
+pub fn exe_name(name: &[u8]) -> []u8 {
+    mut out := name.to_vec();
     if windows() { out.append(b".exe"); }
     out
 }
 
-pub fn sibling(name: &[u8]) -> u8[] {
+pub fn sibling(name: &[u8]) -> []u8 {
     exe := process::executable();
-    if exe.len() == 0 { return u8[]; }
+    if exe.len() == 0 { return []u8(); }
     fs::join(&dir_of(&exe), &exe_name(name)).bytes
 }
 
@@ -47,11 +47,11 @@ pub fn local_path(path: &[u8]) -> bool {
     fs::path(path).is_absolute() || path.starts_with(b"./") || (windows() && (path.starts_with(b"\\") || path.starts_with(b".\\")))
 }
 
-fn variable(name: &str) -> u8[] {
-    slash(process::var(name) ?? u8[])
+fn variable(name: &str) -> []u8 {
+    slash(process::var(name) ?? []u8())
 }
 
-pub fn home() -> u8[] {
+pub fn home() -> []u8 {
     h := variable("HOME");
     if h.len() > 0 { return h; }
     @if target.os == .windows {
@@ -65,21 +65,21 @@ pub fn home() -> u8[] {
         }
         return variable("LOCALAPPDATA");
     } else {
-        return b"/tmp".copy();
+        return b"/tmp".to_vec();
     }
 }
 
-pub fn config_home() -> u8[] {
+pub fn config_home() -> []u8 {
     base := variable("XDG_CONFIG_HOME");
     if base.len() > 0 { return base; }
     fs::join(&home(), b".config").bytes
 }
 
-pub fn config_dir() -> u8[] {
+pub fn config_dir() -> []u8 {
     fs::join(&config_home(), b"borg/v2").bytes
 }
 
-pub fn data_dir() -> u8[] {
+pub fn data_dir() -> []u8 {
     mut base := variable("XDG_DATA_HOME");
     if base.len() == 0 { base = fs::join(&home(), b".local/share").bytes; }
     fs::join(&base, b"borg/v2").bytes
@@ -87,7 +87,7 @@ pub fn data_dir() -> u8[] {
 
 extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
 
-pub fn runtime_dir() -> u8[] {
+pub fn runtime_dir() -> []u8 {
     xdg := variable("XDG_RUNTIME_DIR");
     if xdg.len() > 0 { return fs::join(&xdg, b"borg").bytes; }
     @if target.os == .windows {
@@ -101,16 +101,16 @@ pub fn runtime_dir() -> u8[] {
             // A stripped environment should still find the systemd daemon.
             run := f"/run/user/{uid}";
             match fs::metadata(run.bytes()) {
-                m: fs::Metadata => {
-                    if m.is_dir() { return f"{run}/borg".bytes().copy(); }
+                Ok(m) => {
+                    if m.is_dir() { return f"{run}/borg".bytes().to_vec(); }
                 },
-                e: fs::Error => {}
+                Err(e) => {}
             }
         }
-        return f"/tmp/borg-{uid}".bytes().copy();
+        return f"/tmp/borg-{uid}".bytes().to_vec();
     }
 }
 
-pub fn socket_path() -> u8[] {
+pub fn socket_path() -> []u8 {
     fs::join(&runtime_dir(), b"borgd.sock").bytes
 }

@@ -86,8 +86,8 @@ pub extern "C" lib "borg_tls" fn borg_tls_free(conn: u64);
 
 // RFC 7301 wire form of a comma-separated protocol list: `alpn_wire(b"h2,http/1.1")` is
 // "\x02h2\x08http/1.1". Every name must be 1..255 bytes.
-pub fn alpn_wire(names: &[u8]) -> u8[] {
-    mut wire := u8[];
+pub fn alpn_wire(names: &[u8]) -> []u8 {
+    mut wire := []u8();
     mut start: u64 = 0;
     for i in names.len() + 1 {
         if i == names.len() || names[i] == 44 {

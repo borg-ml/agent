@@ -44,7 +44,7 @@ pub struct Rect {
 
 pub struct RegionState {
     pub res: u64,
-    pub rects: Rect[]
+    pub rects: []Rect
 }
 
 pub struct DmabufBuffer {
@@ -107,8 +107,8 @@ pub struct SurfaceState {
     pub scale: i32 = 1,
     pub pending_scale: i32 = 1,
     // Frame callbacks queued on this surface
-    pub pending_callbacks: u64[],
-    pub committed_callbacks: u64[],
+    pub pending_callbacks: []u64,
+    pub committed_callbacks: []u64,
     // Viewport overrides (applied on commit)
     pub vp_has_src: bool = false,
     pub vp_src_x: f64 = 0.0,
@@ -203,7 +203,7 @@ pub struct ConstraintState {
 pub struct DataSourceState {
     pub res: u64,
     pub client: u64,
-    pub mimes: string[]
+    pub mimes: []string
 }
 
 pub struct DataOfferState {
@@ -256,54 +256,54 @@ pub struct CompositorState {
     pub pointer_y: f64 = 0.0,
     pub pointer_focus_surface: u64 = 0,
     pub keyboard_focus_surface: u64 = 0,
-    pub pressed_keys: u32[],
+    pub pressed_keys: []u32,
     pub cursor_kind: CursorKind = CursorKind::Named,
     pub cursor_hotspot_x: i32 = 0,
     pub cursor_hotspot_y: i32 = 0,
 
-    pub surfaces: SurfaceState[],
-    pub regions: RegionState[],
-    pub subsurfaces: SubsurfaceState[],
-    pub viewports: ViewportState[],
-    pub positioners: PositionerState[],
-    pub xdg_surfaces: XdgSurfaceState[],
+    pub surfaces: []SurfaceState,
+    pub regions: []RegionState,
+    pub subsurfaces: []SubsurfaceState,
+    pub viewports: []ViewportState,
+    pub positioners: []PositionerState,
+    pub xdg_surfaces: []XdgSurfaceState,
     // Stacking order: index 0 is bottom, last element is topmost!
-    pub windows: WindowState[],
-    pub popups: PopupState[],
+    pub windows: []WindowState,
+    pub popups: []PopupState,
 
-    pub outputs: ClientRes[],
-    pub pointers: ClientRes[],
-    pub keyboards: ClientRes[],
-    pub rel_pointers: ClientRes[],
-    pub constraints: ConstraintState[],
-    pub text_inputs: ClientRes[],
-    pub data_devices: ClientRes[],
-    pub data_sources: DataSourceState[],
-    pub data_offers: DataOfferState[],
+    pub outputs: []ClientRes,
+    pub pointers: []ClientRes,
+    pub keyboards: []ClientRes,
+    pub rel_pointers: []ClientRes,
+    pub constraints: []ConstraintState,
+    pub text_inputs: []ClientRes,
+    pub data_devices: []ClientRes,
+    pub data_sources: []DataSourceState,
+    pub data_offers: []DataOfferState,
     pub selection_source_res: u64 = 0,
 
-    pub dmabuf_params: DmabufParams[],
-    pub dmabuf_buffers: DmabufBuffer[],
-    pub dead_textures: u64[],
+    pub dmabuf_params: []DmabufParams,
+    pub dmabuf_buffers: []DmabufBuffer,
+    pub dead_textures: []u64,
     pub dmabuf_table_fd: i32 = -1,
     pub dmabuf_table_size: u32 = 0,
-    pub dmabuf_indices: u8[],
+    pub dmabuf_indices: []u8,
     pub dmabuf_index_count: u32 = 0
 }
 
-fn push_u16_le(buf: &mut u8[], v: u16) {
+fn push_u16_le(buf: &mut []u8, v: u16) {
     buf.push((v & 0xff).u8());
     buf.push(((v >> 8) & 0xff).u8());
 }
 
-fn push_u32_le(buf: &mut u8[], v: u32) {
+fn push_u32_le(buf: &mut []u8, v: u32) {
     buf.push((v & 0xff).u8());
     buf.push(((v >> 8) & 0xff).u8());
     buf.push(((v >> 16) & 0xff).u8());
     buf.push(((v >> 24) & 0xff).u8());
 }
 
-fn push_u64_le(buf: &mut u8[], v: u64) {
+fn push_u64_le(buf: &mut []u8, v: u64) {
     push_u32_le(buf, (v & 0xffffffff).u32());
     push_u32_le(buf, ((v >> 32) & 0xffffffff).u32());
 }
@@ -319,16 +319,16 @@ fn is_opaque_fourcc(fourcc: u32) -> bool {
 struct DmabufTable {
     fd: i32,
     size: u32,
-    indices: u8[],
+    indices: []u8,
     count: u32
 }
 
 fn build_dmabuf_format_table(gpu_handle: u64, count: u32) -> DmabufTable {
     if count == 0 {
-        return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+        return DmabufTable { fd: -1, size: 0, indices: []u8(), count: 0 };
     }
-    mut table := u8[];
-    mut indices := u8[];
+    mut table := []u8();
+    mut indices := []u8();
     mut idx: u32 = 0;
     mut written_entries: u32 = 0;
     while idx < count && written_entries < 65535 {
@@ -345,16 +345,16 @@ fn build_dmabuf_format_table(gpu_handle: u64, count: u32) -> DmabufTable {
         idx += 1;
     }
     if written_entries == 0 {
-        return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+        return DmabufTable { fd: -1, size: 0, indices: []u8(), count: 0 };
     }
     name := ffi_display::cstring(b"borg-dmabuf-fmts");
     fd := unsafe { ffi_display::c_memfd_create(name.cstr(), MFD_CLOEXEC) };
     if fd < 0 {
-        return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+        return DmabufTable { fd: -1, size: 0, indices: []u8(), count: 0 };
     }
     if unsafe { ffi_display::c_ftruncate(fd, table.len().i64()) } != 0 {
         unsafe { ffi_display::c_close(fd); }
-        return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+        return DmabufTable { fd: -1, size: 0, indices: []u8(), count: 0 };
     }
     mut off: u64 = 0;
     while off < table.len() {
@@ -362,7 +362,7 @@ fn build_dmabuf_format_table(gpu_handle: u64, count: u32) -> DmabufTable {
         n := unsafe { ffi_display::c_write(fd, s) };
         if n <= 0 {
             unsafe { ffi_display::c_close(fd); }
-            return DmabufTable { fd: -1, size: 0, indices: u8[], count: 0 };
+            return DmabufTable { fd: -1, size: 0, indices: []u8(), count: 0 };
         }
         off += n.u64();
     }
@@ -391,12 +391,12 @@ impl CompositorState {
         requested_render_node: &(string?)
     ) -> CompErr!CompositorState {
         mut gpu := match display_gpu::GpuContext::create(requested_render_node) {
-            g: display_gpu::GpuContext => g,
-            e: display_gpu::GpuErr => { return CompErr { msg: e.msg }; }
+            Ok(g) => g,
+            Err(e) => { return CompErr { msg: e.msg }; }
         };
         mut xkb := match display_keymap::XkbManager::new_default() {
-            x: display_keymap::XkbManager => x,
-            e: display_keymap::KeymapErr => {
+            Ok(x) => x,
+            Err(e) => {
                 gpu.destroy();
                 return CompErr { msg: e.msg };
             }
@@ -421,7 +421,7 @@ impl CompositorState {
 
         mut tbl_fd: i32 = -1;
         mut tbl_sz: u32 = 0;
-        mut tbl_idx := u8[];
+        mut tbl_idx := []u8();
         mut tbl_cnt: u32 = 0;
         if gpu.info.dmabuf {
             tbl := build_dmabuf_format_table(gpu.handle, gpu.dmabuf_format_count);
@@ -441,27 +441,27 @@ impl CompositorState {
             width,
             height,
             start_ns: unsafe { ffi_sys::borg_mono_ns() },
-            pressed_keys: u32[],
-            surfaces: SurfaceState[],
-            regions: RegionState[],
-            subsurfaces: SubsurfaceState[],
-            viewports: ViewportState[],
-            positioners: PositionerState[],
-            xdg_surfaces: XdgSurfaceState[],
-            windows: WindowState[],
-            popups: PopupState[],
-            outputs: ClientRes[],
-            pointers: ClientRes[],
-            keyboards: ClientRes[],
-            rel_pointers: ClientRes[],
-            constraints: ConstraintState[],
-            text_inputs: ClientRes[],
-            data_devices: ClientRes[],
-            data_sources: DataSourceState[],
-            data_offers: DataOfferState[],
-            dmabuf_params: DmabufParams[],
-            dmabuf_buffers: DmabufBuffer[],
-            dead_textures: u64[],
+            pressed_keys: []u32(),
+            surfaces: []SurfaceState(),
+            regions: []RegionState(),
+            subsurfaces: []SubsurfaceState(),
+            viewports: []ViewportState(),
+            positioners: []PositionerState(),
+            xdg_surfaces: []XdgSurfaceState(),
+            windows: []WindowState(),
+            popups: []PopupState(),
+            outputs: []ClientRes(),
+            pointers: []ClientRes(),
+            keyboards: []ClientRes(),
+            rel_pointers: []ClientRes(),
+            constraints: []ConstraintState(),
+            text_inputs: []ClientRes(),
+            data_devices: []ClientRes(),
+            data_sources: []DataSourceState(),
+            data_offers: []DataOfferState(),
+            dmabuf_params: []DmabufParams(),
+            dmabuf_buffers: []DmabufBuffer(),
+            dead_textures: []u64(),
             dmabuf_table_fd: tbl_fd,
             dmabuf_table_size: tbl_sz,
             dmabuf_indices: tbl_idx,
@@ -610,7 +610,7 @@ impl CompositorState {
 
     fn send_toplevel_configure(&self, win_idx: u64) {
         w := &self.windows[win_idx];
-        mut states := u8[];
+        mut states := []u8();
         mut n_states: u32 = 0;
         if w.maximized {
             push_u32_le(&mut states, XDG_STATE_MAXIMIZED);
@@ -660,7 +660,7 @@ impl CompositorState {
     fn send_selection_to_client(&mut self, client_id: u64) {
         if client_id == 0 { return; }
         // Find client's data devices
-        mut devs := u64[];
+        mut devs := []u64();
         for d in &self.data_devices {
             if d.client == client_id {
                 devs.push(d.res);
@@ -690,9 +690,9 @@ impl CompositorState {
             return;
         }
 
-        mut mimes_copy := string[];
+        mut mimes_copy := []string();
         for m in &self.data_sources[src_idx.u64()].mimes {
-            mimes_copy.push(m.bytes().text());
+            mimes_copy.push(m.bytes().to_text_lossy());
         }
         src_res := self.selection_source_res;
         for dev_res in devs {
@@ -744,7 +744,7 @@ impl CompositorState {
         if nsidx >= 0 {
             new_client = self.surfaces[nsidx.u64()].client;
         }
-        mut keys_bytes := u8[];
+        mut keys_bytes := []u8();
         for k in &self.pressed_keys {
             push_u32_le(&mut keys_bytes, k.*);
         }
@@ -785,7 +785,7 @@ impl CompositorState {
         // Raise window to top (end of self.windows)
         u := idx.u64();
         if u + 1 < self.windows.len() {
-            mut next_w := WindowState[];
+            mut next_w := []WindowState();
             mut j: u64 = 0;
             while j < self.windows.len() {
                 if j != u {
@@ -832,7 +832,7 @@ impl CompositorState {
             if sub.parent_res != parent_surf { continue; }
             sx := ox + sub.x.f64();
             sy := oy + sub.y.f64();
-            if let Some(child_hit) = self.hit_test_subsurfaces(sub.surface_res, px, py, sx, sy, win_id) {
+            if Some(child_hit) := self.hit_test_subsurfaces(sub.surface_res, px, py, sx, sy, win_id) {
                 return Some(child_hit);
             }
             (sw, sh) := self.surface_logical_size(sub.surface_res);
@@ -902,7 +902,7 @@ impl CompositorState {
             // Surface top-left in compositor space is (w.x - geom.x, w.y - geom.y).
             sx := (w.x - geom.x).f64();
             sy := (w.y - geom.y).f64();
-            if let Some(sub_hit) = self.hit_test_subsurfaces(w.surface_res, px, py, sx, sy, w.id) {
+            if Some(sub_hit) := self.hit_test_subsurfaces(w.surface_res, px, py, sx, sy, w.id) {
                 return Some(sub_hit);
             }
             if geom.w > 0 && geom.h > 0 &&
@@ -1029,7 +1029,7 @@ impl CompositorState {
                 }
             }
             self.pointer_focus_surface = new_surf;
-            if let Some(h) = hit {
+            if Some(h) := hit {
                 nsidx := self.find_surface_idx(h.surface_res);
                 if nsidx >= 0 {
                     new_client := self.surfaces[nsidx.u64()].client;
@@ -1044,7 +1044,7 @@ impl CompositorState {
                     }
                 }
             }
-        } else if let Some(h) = hit {
+        } else if Some(h) := hit {
             sidx := self.find_surface_idx(h.surface_res);
             if sidx >= 0 {
                 cid := self.surfaces[sidx.u64()].client;
@@ -1124,7 +1124,7 @@ impl CompositorState {
 
     pub fn pointer_button(&mut self, code: u32, pressed: bool) {
         if pressed {
-            if let Some(hit) = self.surface_under(self.pointer_x, self.pointer_y) {
+            if Some(hit) := self.surface_under(self.pointer_x, self.pointer_y) {
                 if hit.window_id != 0 {
                     _ := self.focus_window_by_id(hit.window_id);
                 }
@@ -1201,7 +1201,7 @@ impl CompositorState {
             }
             if !found { self.pressed_keys.push(code); }
         } else {
-            mut next := u32[];
+            mut next := []u32();
             for pk in &self.pressed_keys {
                 if pk.* != code { next.push(pk.*); }
             }
@@ -1238,7 +1238,7 @@ impl CompositorState {
         }
         if all_in_layout {
             for cp in &cps {
-                if let Some(stroke) = self.xkb.lookup_char(cp.*) {
+                if Some(stroke) := self.xkb.lookup_char(cp.*) {
                     if stroke.shift {
                         self.send_key(display_keymap::KEY_LEFTSHIFT, true);
                     }
@@ -1255,7 +1255,7 @@ impl CompositorState {
         // Temporary XKB keymap path (same as wtype / control.rs)
         mut start: u64 = 0;
         while start < cps.len() {
-            mut keys := u32[];
+            mut keys := []u32();
             mut end := start;
             while end < cps.len() {
                 cp := cps[end];
@@ -1270,12 +1270,12 @@ impl CompositorState {
                 end += 1;
             }
             km_str := match display_keymap::build_temporary_keymap_str(&keys) {
-                s: string => s,
-                e: display_keymap::KeymapErr => { return CompErr { msg: e.msg }; }
+                Ok(s) => s,
+                Err(e) => { return CompErr { msg: e.msg }; }
             };
             match self.xkb.load_keymap_string(&km_str) {
-                _: () => {},
-                e: display_keymap::KeymapErr => { return CompErr { msg: e.msg }; }
+                Ok(_) => {},
+                Err(e) => { return CompErr { msg: e.msg }; }
             }
             self.broadcast_keymap();
             mut i := start;
@@ -1295,8 +1295,8 @@ impl CompositorState {
             start = end;
         }
         match self.xkb.restore_default() {
-            _: () => {},
-            e: display_keymap::KeymapErr => { return CompErr { msg: e.msg }; }
+            Ok(_) => {},
+            Err(e) => { return CompErr { msg: e.msg }; }
         }
         self.broadcast_keymap();
         return cps.len();
@@ -1360,11 +1360,11 @@ impl CompositorState {
         mut i: u64 = 0;
         while i < self.surfaces.len() {
             if self.surfaces[i].committed_callbacks.len() > 0 {
-                mut cbs := u64[];
+                mut cbs := []u64();
                 for cb in &self.surfaces[i].committed_callbacks {
                     cbs.push(cb.*);
                 }
-                self.surfaces[i].committed_callbacks = u64[];
+                self.surfaces[i].committed_callbacks = []u64();
                 for cb in cbs {
                     unsafe { ffi_display::bd_wl_send_callback_done(self.wl, cb, now); }
                 }
@@ -1373,18 +1373,18 @@ impl CompositorState {
         }
         // Drain dead DMA-BUF / SHM textures only when renderer is healthy.
         if self.dead_textures.len() > 0 {
-            mut dead := u64[];
+            mut dead := []u64();
             for t in &self.dead_textures {
                 dead.push(t.*);
             }
-            self.dead_textures = u64[];
+            self.dead_textures = []u64();
             match self.gpu.check_reset() {
-                _: () => {
+                Ok(_) => {
                     for t in dead {
                         unsafe { ffi_display::bd_gpu_destroy_texture(self.gpu.handle, t); }
                     }
                 },
-                _: display_gpu::GpuErr => {}
+                Err(_) => {}
             }
         }
         self.flush();
@@ -1407,7 +1407,7 @@ impl CompositorState {
             return "".to_string();
         }
         bytes := unsafe { ev.ptr.to_vec<u8>(ev.ptr_len) };
-        return bytes.text();
+        return bytes.to_text_lossy();
     }
 
     fn handle_wl_event(&mut self, ev: &ffi_display::BdWlEvent) {
@@ -1416,8 +1416,8 @@ impl CompositorState {
             self.surfaces.push(SurfaceState {
                 res: ev.res,
                 client: ev.client,
-                pending_callbacks: u64[],
-                committed_callbacks: u64[]
+                pending_callbacks: []u64(),
+                committed_callbacks: []u64()
             });
             return;
         }
@@ -1440,7 +1440,7 @@ impl CompositorState {
             return;
         }
         if k == ffi_display::BD_EV_REGION_CREATE {
-            self.regions.push(RegionState { res: ev.res, rects: Rect[] });
+            self.regions.push(RegionState { res: ev.res, rects: []Rect() });
             return;
         }
         if k == ffi_display::BD_EV_REGION_ADD {
@@ -1571,7 +1571,7 @@ impl CompositorState {
             return;
         }
         if k == ffi_display::BD_EV_DATA_SOURCE_CREATE {
-            self.data_sources.push(DataSourceState { res: ev.res, client: ev.client, mimes: string[] });
+            self.data_sources.push(DataSourceState { res: ev.res, client: ev.client, mimes: []string() });
             return;
         }
         if k == ffi_display::BD_EV_DATA_SOURCE_OFFER {
@@ -1919,7 +1919,7 @@ impl CompositorState {
         if k == ffi_display::BD_EV_PTR_CONSTRAINT_SET_HINT {
             for c in &self.constraints {
                 if c.res == ev.res && c.active {
-                    if let Some(hit) = self.surface_under(self.pointer_x, self.pointer_y) {
+                    if Some(hit) := self.surface_under(self.pointer_x, self.pointer_y) {
                         if hit.surface_res == c.surface_res {
                             self.pointer_x = hit.origin_x + ev.f0;
                             self.pointer_y = hit.origin_y + ev.f1;
@@ -1991,14 +1991,14 @@ impl CompositorState {
         mut tex: u64 = 0;
         if n_planes > 0 {
             match self.gpu.check_reset() {
-                _: () => {
+                Ok(_) => {
                     tex = unsafe {
                         ffi_display::bd_gpu_import_dmabuf(
                             self.gpu.handle, ev.i0, ev.i1, ev.u0, ev.u1, n_planes, &mut planes
                         )
                     };
                 },
-                _: display_gpu::GpuErr => {}
+                Err(_) => {}
             }
         }
         // Close all plane fds after import attempt (compositor owns them).
@@ -2049,11 +2049,11 @@ impl CompositorState {
 
         // Apply pending scale & callbacks
         self.surfaces[u].scale = self.surfaces[u].pending_scale;
-        mut moved_cbs := u64[];
+        mut moved_cbs := []u64();
         for cb in &self.surfaces[u].pending_callbacks {
             moved_cbs.push(cb.*);
         }
-        self.surfaces[u].pending_callbacks = u64[];
+        self.surfaces[u].pending_callbacks = []u64();
         for cb in moved_cbs {
             self.surfaces[u].committed_callbacks.push(cb);
         }
@@ -2111,14 +2111,14 @@ impl CompositorState {
                 existing: u64 = if self.surfaces[u].tex_owned_shm { self.surfaces[u].tex } else { 0 };
                 mut uploaded: u64 = 0;
                 match self.gpu.check_reset() {
-                    _: () => {
+                    Ok(_) => {
                         uploaded = unsafe {
                             ffi_display::bd_gpu_upload_shm(
                                 self.gpu.handle, ev.i1, ev.i2, ev.i3, ev.u0, ev.ptr, existing
                             )
                         };
                     },
-                    _: display_gpu::GpuErr => {}
+                    Err(_) => {}
                 }
                 if uploaded != 0 {
                     self.surfaces[u].tex = uploaded;
@@ -2199,7 +2199,7 @@ impl CompositorState {
     }
 
     fn handle_buffer_destroyed(&mut self, buf_res: u64) {
-        mut next := DmabufBuffer[];
+        mut next := []DmabufBuffer();
         for db in &self.dmabuf_buffers {
             if db.res == buf_res {
                 self.dead_textures.push(db.tex);
@@ -2221,7 +2221,7 @@ impl CompositorState {
 
     fn handle_resource_destroyed(&mut self, res: u64, kind: i32) {
         if kind == ffi_display::BD_RES_XDG_TOPLEVEL {
-            mut next_w := WindowState[];
+            mut next_w := []WindowState();
             mut removed := false;
             for w in &self.windows {
                 if w.toplevel_res == res {
@@ -2231,7 +2231,7 @@ impl CompositorState {
                         id: w.id, toplevel_res: w.toplevel_res, xdg_surface_res: w.xdg_surface_res,
                         surface_res: w.surface_res, client: w.client, pid: w.pid,
                         parent_toplevel_res: w.parent_toplevel_res,
-                        title: w.title.bytes().text(), app_id: w.app_id.bytes().text(),
+                        title: w.title.bytes().to_text_lossy(), app_id: w.app_id.bytes().to_text_lossy(),
                         x: w.x, y: w.y, maximized: w.maximized, fullscreen: w.fullscreen,
                         activated: w.activated, initial_configure_sent: w.initial_configure_sent,
                         placed: w.placed
@@ -2251,7 +2251,7 @@ impl CompositorState {
             return;
         }
         if kind == ffi_display::BD_RES_XDG_POPUP {
-            mut next_p := PopupState[];
+            mut next_p := []PopupState();
             for p in &self.popups {
                 if p.popup_res != res {
                     next_p.push(PopupState {
@@ -2266,7 +2266,7 @@ impl CompositorState {
             return;
         }
         if kind == ffi_display::BD_RES_XDG_SURFACE {
-            mut next := XdgSurfaceState[];
+            mut next := []XdgSurfaceState();
             for xs in &self.xdg_surfaces {
                 if xs.res != res {
                     next.push(XdgSurfaceState {
@@ -2291,16 +2291,16 @@ impl CompositorState {
                 },
                 _ => {}
             }
-            mut next_s := SurfaceState[];
+            mut next_s := []SurfaceState();
             for s in &self.surfaces {
                 if s.res == res {
                     if s.tex != 0 && s.tex_owned_shm {
                         self.dead_textures.push(s.tex);
                     }
                 } else {
-                    mut pc := u64[];
+                    mut pc := []u64();
                     for c in &s.pending_callbacks { pc.push(c.*); }
-                    mut cc := u64[];
+                    mut cc := []u64();
                     for c in &s.committed_callbacks { cc.push(c.*); }
                     next_s.push(SurfaceState {
                         res: s.res, client: s.client, tex: s.tex, tex_owned_shm: s.tex_owned_shm,
@@ -2317,7 +2317,7 @@ impl CompositorState {
             return;
         }
         if kind == ffi_display::BD_RES_SUBSURFACE {
-            mut next := SubsurfaceState[];
+            mut next := []SubsurfaceState();
             for s in &self.subsurfaces {
                 if s.res != res {
                     next.push(SubsurfaceState {
@@ -2330,7 +2330,7 @@ impl CompositorState {
             return;
         }
         if kind == ffi_display::BD_RES_VIEWPORT {
-            mut next := ViewportState[];
+            mut next := []ViewportState();
             for vp in &self.viewports {
                 if vp.res != res {
                     next.push(ViewportState {
@@ -2370,11 +2370,11 @@ impl CompositorState {
         }
         if kind == ffi_display::BD_RES_DATA_SOURCE {
             if self.selection_source_res == res { self.selection_source_res = 0; }
-            mut next := DataSourceState[];
+            mut next := []DataSourceState();
             for s in &self.data_sources {
                 if s.res != res {
-                    mut mc := string[];
-                    for m in &s.mimes { mc.push(m.bytes().text()); }
+                    mut mc := []string();
+                    for m in &s.mimes { mc.push(m.bytes().to_text_lossy()); }
                     next.push(DataSourceState { res: s.res, client: s.client, mimes: mc });
                 }
             }
@@ -2382,7 +2382,7 @@ impl CompositorState {
             return;
         }
         if kind == ffi_display::BD_RES_DATA_OFFER {
-            mut next := DataOfferState[];
+            mut next := []DataOfferState();
             for o in &self.data_offers {
                 if o.res != res {
                     next.push(DataOfferState { res: o.res, source_res: o.source_res });
@@ -2392,7 +2392,7 @@ impl CompositorState {
             return;
         }
         if kind == ffi_display::BD_RES_LOCKED_POINTER || kind == ffi_display::BD_RES_CONFINED_POINTER {
-            mut next := ConstraintState[];
+            mut next := []ConstraintState();
             for c in &self.constraints {
                 if c.res != res {
                     next.push(ConstraintState {
@@ -2406,7 +2406,7 @@ impl CompositorState {
             return;
         }
         if kind == ffi_display::BD_RES_DMABUF_PARAMS {
-            mut next := DmabufParams[];
+            mut next := []DmabufParams();
             for p in &mut self.dmabuf_params {
                 if p.res == res {
                     mut k: u64 = 0;
@@ -2418,17 +2418,17 @@ impl CompositorState {
                         k += 1;
                     }
                 } else {
-                    next.push(DmabufParams { res: p.res, planes: p.planes.copy() });
+                    next.push(DmabufParams { res: p.res, planes: p.planes.clone() });
                 }
             }
             self.dmabuf_params = next;
             return;
         }
         if kind == ffi_display::BD_RES_REGION {
-            mut next := RegionState[];
+            mut next := []RegionState();
             for r in &self.regions {
                 if r.res != res {
-                    mut rc := Rect[];
+                    mut rc := []Rect();
                     for rect in &r.rects { rc.push(Rect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }); }
                     next.push(RegionState { res: r.res, rects: rc });
                 }
@@ -2437,7 +2437,7 @@ impl CompositorState {
             return;
         }
         if kind == ffi_display::BD_RES_XDG_POSITIONER {
-            mut next := PositionerState[];
+            mut next := []PositionerState();
             for p in &self.positioners {
                 if p.res != res {
                     next.push(PositionerState {
@@ -2527,8 +2527,8 @@ impl CompositorState {
 
     pub fn render_screenshot(&mut self, window_id: u64?, path: &string, cursor: bool) -> CompErr!ScreenshotResult {
         match self.gpu.check_reset() {
-            _: () => {},
-            e: display_gpu::GpuErr => { return CompErr { msg: e.msg }; }
+            Ok(_) => {},
+            Err(e) => { return CompErr { msg: e.msg }; }
         }
 
         mut origin_x: i32 = 0;
@@ -2537,7 +2537,7 @@ impl CompositorState {
         mut out_h: i32 = self.height;
         mut target_win_idx: i64 = -1;
 
-        if let Some(wid) = window_id {
+        if Some(wid) := window_id {
             target_win_idx = self.find_window_by_id_idx(wid);
             if target_win_idx < 0 {
                 return CompErr { msg: "unknown or closed window; list windows again".to_string() };
@@ -2619,12 +2619,12 @@ impl CompositorState {
             return st.u32();
         });
         match validated {
-            _: () => {},
-            e: display_gpu::GpuErr => { return CompErr { msg: e.msg }; }
+            Ok(_) => {},
+            Err(e) => { return CompErr { msg: e.msg }; }
         }
 
         // Encode RGBA8 as PNG using Borg's existing ffi_media libpng encoder!
-        mut png_buf := ffi_media::BorgBuf { data: CPtr::null(), len: 0 };
+        mut png_buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
         enc_rc := unsafe {
             img := ffi_media::BorgImg {
                 width: out_w.u32(),
@@ -2638,8 +2638,8 @@ impl CompositorState {
         }
         png_bytes := ffi_media::take_buf(&mut png_buf);
         match fs::write(path.bytes(), &png_bytes) {
-            _: () => {},
-            _: fs::Error => { return CompErr { msg: f"creating {path} failed" }; }
+            Ok(_) => {},
+            Err(_) => { return CompErr { msg: f"creating {path} failed" }; }
         }
         return ScreenshotResult { width: out_w, height: out_h, cursor: cursor_report };
     }
@@ -2650,15 +2650,15 @@ fn clone_window(w: &WindowState) -> WindowState {
         id: w.id, toplevel_res: w.toplevel_res, xdg_surface_res: w.xdg_surface_res,
         surface_res: w.surface_res, client: w.client, pid: w.pid,
         parent_toplevel_res: w.parent_toplevel_res,
-        title: w.title.bytes().text(), app_id: w.app_id.bytes().text(),
+        title: w.title.bytes().to_text_lossy(), app_id: w.app_id.bytes().to_text_lossy(),
         x: w.x, y: w.y, maximized: w.maximized, fullscreen: w.fullscreen,
         activated: w.activated, initial_configure_sent: w.initial_configure_sent,
         placed: w.placed
     };
 }
 
-fn filter_client_res(list: &ClientRes[], remove_res: u64) -> ClientRes[] {
-    mut out := ClientRes[];
+fn filter_client_res(list: &[ClientRes], remove_res: u64) -> []ClientRes {
+    mut out := []ClientRes();
     for item in list {
         if item.res != remove_res {
             out.push(ClientRes { res: item.res, client: item.client, aux: item.aux });

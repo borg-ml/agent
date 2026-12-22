@@ -50,7 +50,7 @@ pub fn hint(code: u32) -> &static str {
 
 fn parse_keys(data: &[u8]) -> Keys? {
     if !data.is_utf8() { return None; }
-    table := borg_config::parse_toml(&data.text()) ?? return None;
+    table := borg_config::parse_toml(&data.to_text_lossy()) ?? return None;
     mut keys := Keys { .. };
     entries := match table { .Table(list) => list, _ => { return None; } };
     for entry in &entries {
@@ -78,7 +78,7 @@ pub fn bindings() -> Keys {
     if info.is_file() && info.size <= 4096 {
         data := fs::read(&path.bytes) ?? [];
         if data.len() == info.size {
-            if let Some(keys) = parse_keys(&data) { return keys; }
+            if Some(keys) := parse_keys(&data) { return keys; }
         }
     }
     println("borg ui: invalid or conflicting ui-keys.toml; using default shortcuts");
@@ -105,11 +105,11 @@ impl Keys {
 }
 
 pub struct Search {
-    pub actions: Item[],
+    pub actions: []Item,
     pub open: bool = false,
     pub query: ui_edit::Editor,
     pub clause: ui_window::Preedit = ui_window::Preedit { .. },
-    pub hits: u64[],
+    pub hits: []u64,
     pub cursor: u64 = 0,
     focus: borg_types::Uuid
 }

@@ -1,4 +1,5 @@
 module tui_chrome;
+use mem;
 use strings;
 use ffi_sys;
 use fs;
@@ -14,15 +15,15 @@ use tui_markdown;
 // ---- small helpers ----
 
 fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
-    tui_markdown::StyledSpan { text: text.copy(), style, link: 0 }
+    tui_markdown::StyledSpan { text: text.to_vec(), style, link: 0 }
 }
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
     tui_term::Style { fg, bg, attrs }
 }
 
-fn dec(n: u64) -> u8[] {
-    mut out := u8[];
+fn dec(n: u64) -> []u8 {
+    mut out := []u8();
     tui_term::push_dec(&mut out, n);
     out
 }
@@ -34,22 +35,22 @@ fn sub(a: u64, b: u64) -> u64 {
     0
 }
 
-fn bytes_of(s: &[u8]) -> u8[] {
-    s.copy()
+fn bytes_of(s: &[u8]) -> []u8 {
+    s.to_vec()
 }
 
 const NO_OPTION: u64 = u64::MAX;
 const STATUS_SEPARATOR: string = " · ";
 
 // `s` cut to at most `w` cells, ending in `…` when it was cut.
-fn fit_width(s: &[u8], w: u64) -> u8[] {
+fn fit_width(s: &[u8], w: u64) -> []u8 {
     if tui_term::text_width(s) <= w {
-        return s.copy();
+        return s.to_vec();
     }
     if w == 0 {
-        return u8[];
+        return []u8();
     }
-    mut out := u8[];
+    mut out := []u8();
     mut used: u64 = 0;
     mut i: u64 = 0;
     while i < s.len() {
@@ -155,7 +156,7 @@ fn starts_with_ci(hay: &[u8], prefix: &[u8]) -> bool {
     true
 }
 
-fn spans_width(spans: &tui_markdown::StyledSpan[]) -> u64 {
+fn spans_width(spans: &[tui_markdown::StyledSpan]) -> u64 {
     mut w: u64 = 0;
     for s in spans {
         w += tui_term::text_width(&s.text);
@@ -164,7 +165,7 @@ fn spans_width(spans: &tui_markdown::StyledSpan[]) -> u64 {
 }
 
 // Draws spans from (x, y), clipped at `max_x`; a span on the default background takes `bg`.
-fn draw_spans(grid: &mut tui_term::CellGrid, x: u64, y: u64, max_x: u64, spans: &tui_markdown::StyledSpan[], bg: tui_term::Color) -> u64 {
+fn draw_spans(grid: &mut tui_term::CellGrid, x: u64, y: u64, max_x: u64, spans: &[tui_markdown::StyledSpan], bg: tui_term::Color) -> u64 {
     mut cx := x;
     for s in spans {
         if cx >= max_x {
@@ -184,16 +185,16 @@ fn fill_row(grid: &mut tui_term::CellGrid, x: u64, y: u64, w: u64, bg: tui_term:
 }
 
 // Cell-width word wrap of plain text (hard newlines kept, over-long words split).
-pub fn wrap_text(text: &[u8], width: u64) -> u8[][] {
-    mut out := u8[][];
+pub fn wrap_text(text: &[u8], width: u64) -> [][]u8 {
+    mut out := [][]u8();
     w := width.max(1);
     for para in text.lines() {
-        mut line := u8[];
+        mut line := []u8();
         mut lw: u64 = 0;
         for word in para.split_whitespace() {
             ww := tui_term::text_width(word);
             if (lw > 0) && (lw + 1 + ww > w) {
-                out.push(line.replace(u8[]));
+                out.push(mem::replace(&mut line, []u8()));
                 lw = 0;
             }
             if lw > 0 {
@@ -213,7 +214,7 @@ pub fn wrap_text(text: &[u8], width: u64) -> u8[][] {
                 }
                 cw := tui_term::char_width(d.cp);
                 if lw + cw > w {
-                    out.push(line.replace(u8[]));
+                    out.push(mem::replace(&mut line, []u8()));
                     lw = 0;
                 }
                 line.append(word[i..i + d.len]);
@@ -224,7 +225,7 @@ pub fn wrap_text(text: &[u8], width: u64) -> u8[][] {
         out.push(line);
     }
     if out.len() == 0 {
-        out.push(u8[]);
+        out.push([]u8());
     }
     out
 }
@@ -329,12 +330,12 @@ pub fn resume_left_width(width: u64) -> u64 {
 const RESUME_TWO_PANE_MIN_COLS: u16 = 104;
 
 // How long before `now_ms` the epoch-ms `ms` was: `just now`, `5m ago`, `3h ago`, `2d ago`.
-pub fn time_ago(ms: u64, now_ms: u64) -> u8[] {
+pub fn time_ago(ms: u64, now_ms: u64) -> []u8 {
     secs := sub(now_ms, ms) / 1000;
     if secs < 60 {
         return bytes_of("just now");
     }
-    mut out := u8[];
+    mut out := []u8();
     if secs < 3600 {
         out = dec(secs / 60);
         out.append("m");
@@ -350,13 +351,13 @@ pub fn time_ago(ms: u64, now_ms: u64) -> u8[] {
 }
 
 // `/home/u/agent` -> `~/agent`; the home itself is `~`; anything else is unchanged.
-pub fn shorten_home(path: &[u8], home: &[u8]) -> u8[] {
+pub fn shorten_home(path: &[u8], home: &[u8]) -> []u8 {
     mut h := home.len();
     while (h > 1) && (home[h - 1] == b'/') {
         h -= 1;
     }
     if h == 0 {
-        return path.copy();
+        return path.to_vec();
     }
     hh := home[0..h];
     if path == hh {
@@ -367,7 +368,7 @@ pub fn shorten_home(path: &[u8], home: &[u8]) -> u8[] {
         out.append(path[h..path.len()]);
         return out;
     }
-    path.copy()
+    path.to_vec()
 }
 
 // ---- picker engine ----
@@ -396,13 +397,13 @@ pub enum PickerKind: u8 {
 // `category` starts a section heading where it changes, `shortcut` is the right-aligned keycap
 // badge, `current` the checkmarked present value.
 pub struct PickerOption {
-    pub id: u8[],
-    pub label: u8[],
-    pub detail: u8[],
-    pub shortcut: u8[],
-    pub category: u8[],
-    pub preview: u8[],
-    pub provider: u8[],
+    pub id: []u8,
+    pub label: []u8,
+    pub detail: []u8,
+    pub shortcut: []u8,
+    pub category: []u8,
+    pub preview: []u8,
+    pub provider: []u8,
     pub current: bool,
     pub disabled: bool
 }
@@ -410,13 +411,13 @@ pub struct PickerOption {
 impl PickerOption {
     pub fn new(id: &[u8], label: &[u8], detail: &[u8]) -> PickerOption {
         PickerOption {
-            id: id.copy(),
-            label: label.copy(),
-            detail: detail.copy(),
-            shortcut: u8[],
-            category: u8[],
-            preview: u8[],
-            provider: u8[],
+            id: id.to_vec(),
+            label: label.to_vec(),
+            detail: detail.to_vec(),
+            shortcut: []u8(),
+            category: []u8(),
+            preview: []u8(),
+            provider: []u8(),
             current: false,
             disabled: false
         }
@@ -441,25 +442,25 @@ $copy pub enum PickerAction {
 // One drawn list row: an option, or a section heading (`option` NO_OPTION).
 struct DisplayRow {
     option: u64,
-    heading: u8[]
+    heading: []u8
 }
 
 pub struct PickerState {
     pub kind: PickerKind,
-    pub title: u8[],
-    pub options: PickerOption[],
-    pub filter: u8[],
+    pub title: []u8,
+    pub options: []PickerOption,
+    pub filter: []u8,
     // A filterable picker spends typed characters (digits included) on the filter; the others
     // keep OG's 1-9/0 number quick-select.
     filterable: bool,
     // Option indices the filter admits, in display order.
-    pub filtered: u64[],
+    pub filtered: []u64,
     // Position of the selection in `filtered`.
     pub selected: u64,
     // First visible list row. Independent of the selection so hover never snaps the viewport.
     pub scroll: u64,
     pub hovered: u64?,
-    pub hits: PickerHit[],
+    pub hits: []PickerHit,
     // The panel drawn last; a click inside it never dismisses the picker.
     pub frame: PickerHit,
     // List rows visible in the last draw (the PgUp/PgDn step).
@@ -472,18 +473,18 @@ fn kind_filterable(kind: PickerKind) -> bool {
 }
 
 impl PickerState {
-    pub fn new(kind: PickerKind, title: &[u8], options: PickerOption[]) -> PickerState {
+    pub fn new(kind: PickerKind, title: &[u8], options: []PickerOption) -> PickerState {
         mut p := PickerState {
             kind,
-            title: title.copy(),
+            title: title.to_vec(),
             options,
-            filter: u8[],
+            filter: []u8(),
             filterable: kind_filterable(kind),
-            filtered: u64[],
+            filtered: []u64(),
             selected: 0,
             scroll: 0,
             hovered: None,
-            hits: PickerHit[],
+            hits: []PickerHit(),
             frame: PickerHit { x: 0, y: 0, w: 0, h: 0, option_idx: NO_OPTION },
             page_rows: 8,
             two_pane: false
@@ -545,7 +546,7 @@ impl PickerState {
     // Recomputes `filtered`, keeping the selected option when it still matches.
     pub fn refilter(&mut self) {
         keep := self.selected_option();
-        mut f := u64[];
+        mut f := []u64();
         for i in self.options.len() {
             if self.admits(&self.options[i]) {
                 f.push(i);
@@ -566,7 +567,7 @@ impl PickerState {
     }
 
     // Swaps in fresh options (a newer session list), keeping the filter and the selected id.
-    pub fn replace_options(&mut self, options: PickerOption[]) {
+    pub fn replace_options(&mut self, options: []PickerOption) {
         keep := self.selected_id();
         self.options = options;
         self.filtered.clear();
@@ -579,7 +580,7 @@ impl PickerState {
     }
 
     pub fn set_filter(&mut self, filter: &[u8]) {
-        self.filter = filter.copy();
+        self.filter = filter.to_vec();
         self.scroll = 0;
         self.hovered = None;
         self.refilter();
@@ -592,10 +593,10 @@ impl PickerState {
         None
     }
 
-    pub fn selected_id(&self) -> u8[] {
+    pub fn selected_id(&self) -> []u8 {
         match self.selected_option() {
-            Some(i) => self.options[i].id.copy(),
-            None => u8[],
+            Some(i) => self.options[i].id.clone(),
+            None => []u8(),
         }
     }
 
@@ -675,7 +676,7 @@ impl PickerState {
                 while (cut > 0) && ((self.filter[cut] & 192) == 128) {
                     cut -= 1;
                 }
-                mut f := self.filter.copy();
+                mut f := self.filter.clone();
                 f.truncate(cut);
                 self.set_filter(&f);
                 return .Redraw;
@@ -713,7 +714,7 @@ impl PickerState {
                     }
                     return .Idle;
                 }
-                mut f := self.filter.copy();
+                mut f := self.filter.clone();
                 tui_term::push_utf8(&mut f, c);
                 self.set_filter(&f);
                 return .Redraw;
@@ -828,21 +829,21 @@ impl PickerState {
         }
     }
 
-    fn display_rows(&self) -> DisplayRow[] {
-        mut rows := DisplayRow[];
-        mut heading := u8[];
+    fn display_rows(&self) -> []DisplayRow {
+        mut rows := []DisplayRow();
+        mut heading := []u8();
         for i in self.filtered.len() {
             o := &self.options[self.filtered[i]];
             if (o.category.len() > 0) && (o.category != heading) {
-                heading = o.category.copy();
-                rows.push(DisplayRow { option: NO_OPTION, heading: heading.copy() });
+                heading = o.category.clone();
+                rows.push(DisplayRow { option: NO_OPTION, heading: heading.clone() });
             }
-            rows.push(DisplayRow { option: self.filtered[i], heading: u8[] });
+            rows.push(DisplayRow { option: self.filtered[i], heading: []u8() });
         }
         rows
     }
 
-    fn selected_row(&self, rows: &DisplayRow[]) -> u64 {
+    fn selected_row(&self, rows: &[DisplayRow]) -> u64 {
         sel := self.selected_option() ?? return 0;
         for r in rows.len() {
             if rows[r].option == sel {
@@ -853,7 +854,7 @@ impl PickerState {
     }
 
     // Keeps the selected row (and the heading right above it) inside `content_h` rows.
-    fn ensure_visible(&mut self, rows: &DisplayRow[], content_h: u64) {
+    fn ensure_visible(&mut self, rows: &[DisplayRow], content_h: u64) {
         self.page_rows = content_h.max(1);
         if content_h == 0 {
             self.scroll = 0;
@@ -874,7 +875,7 @@ impl PickerState {
     }
 
     // OG header: `> Title`, echoing the live filter.
-    pub fn header(&self) -> u8[] {
+    pub fn header(&self) -> []u8 {
         mut out := bytes_of("> ");
         out.append(&self.title);
         q := self.filter.trim();
@@ -891,22 +892,22 @@ impl PickerState {
 
 // ---- option builders ----
 
-fn cmd(out: &mut PickerOption[], id: &[u8], help: &[u8], category: &[u8]) {
+fn cmd(out: &mut []PickerOption, id: &[u8], help: &[u8], category: &[u8]) {
     mut o := PickerOption::new(id, id, help);
-    o.category = category.copy();
+    o.category = category.to_vec();
     out.push(o);
 }
 
-fn keyrow(out: &mut PickerOption[], action: &[u8], chord: &[u8]) {
+fn keyrow(out: &mut []PickerOption, action: &[u8], chord: &[u8]) {
     mut o := PickerOption::new("", action, "");
-    o.shortcut = chord.copy();
+    o.shortcut = chord.to_vec();
     o.category = bytes_of("Keybindings");
     out.push(o);
 }
 
 // The slash commands, in OG palette order.
-pub fn slash_commands() -> PickerOption[] {
-    mut v := PickerOption[];
+pub fn slash_commands() -> []PickerOption {
+    mut v := []PickerOption();
     cmd(&mut v, "/help", "open commands and keybindings", "");
     cmd(&mut v, "/settings", "open settings", "");
     cmd(&mut v, "/resume", "resume a saved Borg session", "");
@@ -961,8 +962,8 @@ pub fn slash_command_needs_argument(command: &[u8]) -> bool {
 }
 
 // The one list of bindings, shared by the keybindings tooltip and the command palette.
-fn keybinding_reference() -> PickerOption[] {
-    mut v := PickerOption[];
+fn keybinding_reference() -> []PickerOption {
+    mut v := []PickerOption();
     keyrow(&mut v, "send", "Enter");
     keyrow(&mut v, "newline", "Shift+Enter");
     keyrow(&mut v, "commands", "/");
@@ -987,20 +988,20 @@ fn keybinding_reference() -> PickerOption[] {
 }
 
 // Every row of the unified palette: the slash commands, then the keybindings as reference rows.
-pub fn command_palette_options() -> PickerOption[] {
+pub fn command_palette_options() -> []PickerOption {
     mut v := slash_commands();
     for i in v.len() {
         v[i].category = bytes_of("Commands");
     }
     for o in &keybinding_reference() {
-        v.push(PickerOption { id: o.id.copy(), label: o.label.copy(), detail: o.detail.copy(), shortcut: o.shortcut.copy(), category: o.category.copy(), preview: u8[], provider: u8[], current: false, disabled: false });
+        v.push(PickerOption { id: o.id.clone(), label: o.label.clone(), detail: o.detail.clone(), shortcut: o.shortcut.clone(), category: o.category.clone(), preview: []u8(), provider: []u8(), current: false, disabled: false });
     }
     v
 }
 
 // OG `slash_matches`: a `/` prefix without whitespace, matched by command prefix.
-pub fn slash_autocomplete_options(prefix: &[u8]) -> PickerOption[] {
-    mut out := PickerOption[];
+pub fn slash_autocomplete_options(prefix: &[u8]) -> []PickerOption {
+    mut out := []PickerOption();
     p := prefix.trim();
     if (p.len() == 0) || (p[0] != b'/') || (p.split_whitespace().len() != 1) || (p.len() != prefix.trim_start().len()) {
         return out;
@@ -1032,17 +1033,17 @@ const MENTION_SCAN_LIMIT: u64 = 20000;
 // Files under `root` for the `@` mention popup, as root-relative paths: breadth first (shallow
 // files first), generated trees skipped, at most MENTION_SCAN_LIMIT entries visited. Ranked
 // basename-prefix, then substring, then fuzzy; at most `max_results`.
-pub fn scan_workspace_files(root: &[u8], query: &[u8], max_results: u64) -> PickerOption[] {
+pub fn scan_workspace_files(root: &[u8], query: &[u8], max_results: u64) -> []PickerOption {
     q := query.trim();
-    mut tiers: u8[][][] = u8[][][u8[][], u8[][], u8[][]];
-    mut pending := u8[][];
-    pending.push(root.copy());
+    mut tiers: [][][]u8 = [][][]u8[[][]u8(), [][]u8(), [][]u8()];
+    mut pending := [][]u8();
+    pending.push(root.to_vec());
     mut head: u64 = 0;
     mut visited: u64 = 0;
     mut strong: u64 = 0;
     prefix_len := root.len() + 1;
     while (head < pending.len()) && (visited < MENTION_SCAN_LIMIT) && (strong < max_results) {
-        dir := pending[head].copy();
+        dir := pending[head].clone();
         head += 1;
         entries := fs::read_dir(&dir) ?? continue;
         for e in &entries {
@@ -1051,14 +1052,14 @@ pub fn scan_workspace_files(root: &[u8], query: &[u8], max_results: u64) -> Pick
             name := base_name(&path);
             if e.is_dir() {
                 if !skipped_dir(name) {
-                    pending.push(path.copy());
+                    pending.push(path.clone());
                 }
                 continue;
             }
             if !e.is_file() || (path.len() <= prefix_len) {
                 continue;
             }
-            rel := path[prefix_len..path.len()].copy();
+            rel := path[prefix_len..path.len()].to_vec();
             if q.len() == 0 {
                 tiers[0].push(rel);
                 strong += 1;
@@ -1072,7 +1073,7 @@ pub fn scan_workspace_files(root: &[u8], query: &[u8], max_results: u64) -> Pick
             }
         }
     }
-    mut out := PickerOption[];
+    mut out := []PickerOption();
     for t in 3 {
         for rel in &tiers[t] {
             if out.len() >= max_results {
@@ -1087,8 +1088,8 @@ pub fn scan_workspace_files(root: &[u8], query: &[u8], max_results: u64) -> Pick
 }
 
 // Small fixed pickers (`open_*_picker`): one option per value, the current one checkmarked.
-pub fn simple_options(values: &u8[][], current: &[u8]) -> PickerOption[] {
-    mut out := PickerOption[];
+pub fn simple_options(values: &[[]u8], current: &[u8]) -> []PickerOption {
+    mut out := []PickerOption();
     for v in values {
         mut o := PickerOption::new(v, v, "");
         o.current = v == current;
@@ -1109,8 +1110,8 @@ fn effort_rank(effort: &[u8]) -> u64? {
     None
 }
 
-pub fn default_efforts_for(model: &[u8]) -> u8[][] {
-    mut v := u8[][];
+pub fn default_efforts_for(model: &[u8]) -> [][]u8 {
+    mut v := [][]u8();
     m := model.trim().to_lower();
     if m.starts_with("gemini") {
         for e in ["low", "medium", "high", "xhigh"] {
@@ -1136,35 +1137,35 @@ pub fn default_efforts_for(model: &[u8]) -> u8[][] {
     v
 }
 
-pub fn clamp_effort_to(efforts: &u8[][], current: &[u8], optional: bool) -> u8[] {
+pub fn clamp_effort_to(efforts: &[[]u8], current: &[u8], optional: bool) -> []u8 {
     if efforts.len() == 0 {
-        return current.copy();
+        return current.to_vec();
     }
     req := current.trim().to_lower();
     if (req == "none") && optional {
         return bytes_of("none");
     }
     if req.len() == 0 {
-        return current.copy();
+        return current.to_vec();
     }
     for e in efforts {
         if e[..] == req[..] {
-            return e.copy();
+            return e.clone();
         }
     }
-    let Some(want) = effort_rank(&req) else {
-        return current.copy();
+    Some(want) := effort_rank(&req) else {
+        return current.to_vec();
     };
-    mut best := efforts[0].copy();
+    mut best := efforts[0].clone();
     mut best_gap: u64 = 8;
     mut best_rank: u64 = 0;
     for e in efforts {
-        let Some(rank) = effort_rank(e) else {
+        Some(rank) := effort_rank(e) else {
             continue;
         };
         gap := if rank > want { rank - want } else { want - rank };
         if (gap < best_gap) || ((gap == best_gap) && (rank > best_rank)) {
-            best = e.copy();
+            best = e.clone();
             best_gap = gap;
             best_rank = rank;
         }
@@ -1172,12 +1173,12 @@ pub fn clamp_effort_to(efforts: &u8[][], current: &[u8], optional: bool) -> u8[]
     best
 }
 
-pub fn effort_options_for(model: &[u8], current: &[u8]) -> PickerOption[] {
+pub fn effort_options_for(model: &[u8], current: &[u8]) -> []PickerOption {
     v := default_efforts_for(model);
     simple_options(&v, current)
 }
 
-pub fn effort_options(current: &[u8]) -> PickerOption[] {
+pub fn effort_options(current: &[u8]) -> []PickerOption {
     effort_options_for("", current)
 }
 
@@ -1189,14 +1190,14 @@ pub fn context_picker(c: ContextPolicy, window: u64, provider: &[u8], model: &[u
         title.append(" · provider manages compaction");
     }
     c.append_checkpoint(&mut title);
-    mut opts := PickerOption[];
+    mut opts := []PickerOption();
     if (c.ceiling > c.default_window) && (c.default_window != 0) && (provider.len() != 0) && (model.len() != 0) {
         mut scope := bytes_of("Window · ");
         scope.append(provider);
         scope.append(" / ");
         scope.append(model);
         mut d := PickerOption::new("default", f"Default · {c.default_window} tokens".bytes(), "");
-        d.category = scope.copy();
+        d.category = scope.clone();
         d.current = window == c.default_window;
         opts.push(d);
         mut m := PickerOption::new("maximum", f"Maximum · {c.ceiling} tokens".bytes(), "Longer requests use more tokens");
@@ -1208,25 +1209,25 @@ pub fn context_picker(c: ContextPolicy, window: u64, provider: &[u8], model: &[u
     }
     mut scope := bytes_of("Background compaction · global");
     if !c.background_enabled { scope.append(" · off for this session"); }
-    mut choices := u64[65, 75, 80, 85, 90];
+    mut choices := []u64[65, 75, 80, 85, 90];
     if !choices.contains(c.background_percent) { choices.push(c.background_percent); }
     for pct in choices {
         mut label := dec(pct);
         label.append("% used");
         if pct == 80 { label.append(" (default)"); }
         mut o := PickerOption::new(&dec(pct), &label, "");
-        o.category = scope.copy();
+        o.category = scope.clone();
         o.current = pct == c.background_percent;
         if c.background_enabled && (c.limit != 0) {
-            o.detail = f"Prepare checkpoint at {c.limit * pct / 100} tokens".bytes().copy();
+            o.detail = f"Prepare checkpoint at {c.limit * pct / 100} tokens".bytes().to_vec();
         }
         opts.push(o);
     }
     PickerState::new(.Context, &title, opts)
 }
 
-pub fn access_options(current: &[u8]) -> PickerOption[] {
-    mut out := PickerOption[];
+pub fn access_options(current: &[u8]) -> []PickerOption {
+    mut out := []PickerOption();
     mut a := PickerOption::new("manual approvals", "manual approvals", "ask before edits and commands");
     a.current = current == "manual approvals";
     out.push(a);
@@ -1239,9 +1240,9 @@ pub fn access_options(current: &[u8]) -> PickerOption[] {
     out
 }
 
-pub fn icon_style_options(current: IconStyle) -> PickerOption[] {
-    mut out := PickerOption[];
-    for s in IconStyle[.NerdFont, .Unicode, .Ascii] {
+pub fn icon_style_options(current: IconStyle) -> []PickerOption {
+    mut out := []PickerOption();
+    for s in []IconStyle[.NerdFont, .Unicode, .Ascii] {
         name := icon_style_name(s);
         mut detail := bytes_of(mic_glyph(s, false).bytes());
         detail.append("  ");
@@ -1255,8 +1256,8 @@ pub fn icon_style_options(current: IconStyle) -> PickerOption[] {
     out
 }
 
-pub fn goal_options(paused: bool) -> PickerOption[] {
-    mut out := PickerOption[];
+pub fn goal_options(paused: bool) -> []PickerOption {
+    mut out := []PickerOption();
     if paused {
         out.push(PickerOption::new("/goal resume", "Resume automatic continuation", ""));
     } else {
@@ -1267,8 +1268,8 @@ pub fn goal_options(paused: bool) -> PickerOption[] {
     out
 }
 
-pub fn git_action_options(g: &GitWorktreeStatus) -> PickerOption[] {
-    mut out := PickerOption[];
+pub fn git_action_options(g: &GitWorktreeStatus) -> []PickerOption {
+    mut out := []PickerOption();
     mut c := PickerOption::new("commit", "Commit changes", "");
     c.disabled = !g.dirty;
     out.push(c);
@@ -1288,9 +1289,9 @@ pub fn git_action_options(g: &GitWorktreeStatus) -> PickerOption[] {
 // ---- git worktree status ----
 
 pub struct GitWorktreeStatus {
-    pub branch: u8[],
-    pub short_sha: u8[],
-    pub upstream: u8[],
+    pub branch: []u8,
+    pub short_sha: []u8,
+    pub upstream: []u8,
     pub ahead: u64,
     pub behind: u64,
     pub staged: u64,
@@ -1302,14 +1303,14 @@ pub struct GitWorktreeStatus {
 
 impl GitWorktreeStatus {
     pub fn empty() -> GitWorktreeStatus {
-        GitWorktreeStatus { branch: u8[], short_sha: u8[], upstream: u8[], ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0, dirty: false }
+        GitWorktreeStatus { branch: []u8(), short_sha: []u8(), upstream: []u8(), ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0, dirty: false }
     }
 
     pub fn dup(&self) -> GitWorktreeStatus {
         GitWorktreeStatus {
-            branch: self.branch.copy(),
-            short_sha: self.short_sha.copy(),
-            upstream: self.upstream.copy(),
+            branch: self.branch.clone(),
+            short_sha: self.short_sha.clone(),
+            upstream: self.upstream.clone(),
             ahead: self.ahead,
             behind: self.behind,
             staged: self.staged,
@@ -1321,8 +1322,8 @@ impl GitWorktreeStatus {
     }
 
     // The branch token: name plus `*` when the worktree has changes.
-    pub fn branch_label(&self) -> u8[] {
-        mut out := self.branch.copy();
+    pub fn branch_label(&self) -> []u8 {
+        mut out := self.branch.clone();
         if self.dirty {
             out.push(b'*');
         }
@@ -1330,7 +1331,7 @@ impl GitWorktreeStatus {
     }
 
     // OG `compact_label`: `main*`, then ` · ↑2`, ` · ↓1` when ahead/behind.
-    pub fn compact_label(&self) -> u8[] {
+    pub fn compact_label(&self) -> []u8 {
         mut out := self.branch_label();
         if self.ahead > 0 {
             out.append(" · ↑");
@@ -1343,7 +1344,7 @@ impl GitWorktreeStatus {
         out
     }
 
-    pub fn tooltip(&self) -> u8[] {
+    pub fn tooltip(&self) -> []u8 {
         mut out := bytes_of("branch ");
         out.append(&self.branch);
         if self.short_sha.len() > 0 {
@@ -1403,7 +1404,7 @@ pub fn parse_porcelain_v2(out: &[u8]) -> GitWorktreeStatus? {
             seen = true;
             oid := line[13..line.len()];
             if oid != "(initial)" {
-                g.short_sha = oid[0..oid.len().min(7)].copy();
+                g.short_sha = oid[0..oid.len().min(7)].to_vec();
             }
         } else if line.starts_with("# branch.head ") {
             seen = true;
@@ -1411,10 +1412,10 @@ pub fn parse_porcelain_v2(out: &[u8]) -> GitWorktreeStatus? {
             if head == "(detached)" {
                 detached = true;
             } else {
-                g.branch = head.copy();
+                g.branch = head.to_vec();
             }
         } else if line.starts_with("# branch.upstream ") {
-            g.upstream = line[18..line.len()].copy();
+            g.upstream = line[18..line.len()].to_vec();
         } else if line.starts_with("# branch.ab ") {
             for part in line[12..line.len()].split_whitespace() {
                 if part.starts_with("+") {
@@ -1448,10 +1449,10 @@ pub fn parse_porcelain_v2(out: &[u8]) -> GitWorktreeStatus? {
 
 // Runs git for `cwd` (no optional locks, output bounded to 256 KiB).
 fn read_git_status(cwd: &[u8]) -> GitWorktreeStatus? {
-    mut argv := u8[][];
+    mut argv := [][]u8();
     argv.push(bytes_of("git"));
     argv.push(bytes_of("-C"));
-    argv.push(cwd.copy());
+    argv.push(cwd.to_vec());
     argv.push(bytes_of("--no-optional-locks"));
     argv.push(bytes_of("status"));
     argv.push(bytes_of("--porcelain=v2"));
@@ -1464,7 +1465,7 @@ fn read_git_status(cwd: &[u8]) -> GitWorktreeStatus? {
 }
 
 struct GitCacheEntry {
-    cwd: u8[],
+    cwd: []u8,
     value: GitWorktreeStatus?,
     refreshed_ms: u64
 }
@@ -1475,14 +1476,14 @@ pub struct GitStatusCache {
     pub ttl_ms: u64,
     // How many times git was actually run.
     pub refreshes: u64,
-    entries: GitCacheEntry[]
+    entries: []GitCacheEntry
 }
 
 pub const GIT_STATUS_TTL_MS: u64 = 3000;
 
 impl GitStatusCache {
     pub fn new(ttl_ms: u64) -> GitStatusCache {
-        GitStatusCache { ttl_ms, refreshes: 0, entries: GitCacheEntry[] }
+        GitStatusCache { ttl_ms, refreshes: 0, entries: []GitCacheEntry() }
     }
 
     fn index_of(&self, cwd: &[u8]) -> u64? {
@@ -1514,7 +1515,7 @@ impl GitStatusCache {
                 self.entries[i].value = value;
                 self.entries[i].refreshed_ms = now_ms;
             },
-            None => { self.entries.push(GitCacheEntry { cwd: cwd.copy(), value, refreshed_ms: now_ms }); }
+            None => { self.entries.push(GitCacheEntry { cwd: cwd.to_vec(), value, refreshed_ms: now_ms }); }
         }
     }
 
@@ -1546,9 +1547,9 @@ fn interactive_style(hovered: bool, resting: tui_term::Color) -> tui_term::Style
 
 // OG `highlight_footer_git`: branch (clickable to commit when dirty), `↑N` (push) and `↓N` (pull)
 // as their own tokens on the resting gray, underlining white on hover.
-pub fn git_status_spans(g: &GitWorktreeStatus, hovered: bool) -> tui_markdown::StyledSpan[] {
+pub fn git_status_spans(g: &GitWorktreeStatus, hovered: bool) -> []tui_markdown::StyledSpan {
     resting := tui_term::fg(tui_term::GRAY);
-    mut out := tui_markdown::StyledSpan[];
+    mut out := []tui_markdown::StyledSpan();
     if g.dirty {
         out.push(sp(&g.branch_label(), interactive_style(hovered, tui_term::GRAY)));
     } else {
@@ -1587,20 +1588,20 @@ $copy pub enum FindAction {
 // Thread find (Ctrl+F, `/find`): literal search over the rendered lines, smart-case (any
 // uppercase in the query makes it case-sensitive), cycling through matches with wrap-around.
 pub struct ThreadFindState {
-    pub query: u8[],
-    pub matches: FindMatch[],
+    pub query: []u8,
+    pub matches: []FindMatch,
     pub current_match: u64,
     pub active: bool
 }
 
 impl ThreadFindState {
     pub fn new() -> ThreadFindState {
-        ThreadFindState { query: u8[], matches: FindMatch[], current_match: 0, active: true }
+        ThreadFindState { query: []u8(), matches: []FindMatch(), current_match: 0, active: true }
     }
 
     // Re-runs the query, keeping the current match on the first match at or after the row it
     // was on.
-    pub fn recompute(&mut self, lines: &tui_markdown::StyledLine[]) {
+    pub fn recompute(&mut self, lines: &[tui_markdown::StyledLine]) {
         mut anchor: u64 = 0;
         if self.current_match < self.matches.len() {
             anchor = self.matches[self.current_match].row;
@@ -1651,7 +1652,7 @@ impl ThreadFindState {
     }
 
     // Typing edits the query; Enter/↓ next, Shift+Enter/↑ previous, Esc closes.
-    pub fn handle_key(&mut self, k: &tui_term::KeyEvent, lines: &tui_markdown::StyledLine[]) -> FindAction {
+    pub fn handle_key(&mut self, k: &tui_term::KeyEvent, lines: &[tui_markdown::StyledLine]) -> FindAction {
         if k.kind == .Release {
             return .Idle;
         }
@@ -1702,7 +1703,7 @@ impl ThreadFindState {
         hint := "↑↓ Esc ";
         hint_w := tui_term::text_width(hint);
         mut x := grid.put_text(1, y, w.u16(), "Find: ", st(tui_term::DARK_GRAY, bg, 0)).u64();
-        mut count := u8[];
+        mut count := []u8();
         mut count_style := st(tui_term::GRAY, bg, 0);
         if self.query.len() > 0 {
             if self.matches.len() == 0 {
@@ -1761,8 +1762,8 @@ fn push_hit(p: &mut PickerState, x: u64, y: u64, w: u64, option: u64) {
     p.hits.push(PickerHit { x: x.u16(), y: y.u16(), w: w.u16(), h: 1, option_idx: option });
 }
 
-fn copy_hits(hits: &PickerHit[]) -> PickerHit[] {
-    mut out := PickerHit[];
+fn copy_hits(hits: &[PickerHit]) -> []PickerHit {
+    mut out := []PickerHit();
     for h in hits {
         out.push(h.*);
     }
@@ -1874,7 +1875,7 @@ fn draw_scrollbar(grid: &mut tui_term::CellGrid, x: u64, y: u64, h: u64, total: 
 }
 
 // Draws the list rows of `rows` from `p.scroll` into `content_h` rows at (x, y), recording hits.
-fn draw_list(grid: &mut tui_term::CellGrid, p: &mut PickerState, rows: &DisplayRow[], x: u64, y: u64, w: u64, content_h: u64, label_w: u64, hit_w: u64, bg: tui_term::Color) {
+fn draw_list(grid: &mut tui_term::CellGrid, p: &mut PickerState, rows: &[DisplayRow], x: u64, y: u64, w: u64, content_h: u64, label_w: u64, hit_w: u64, bg: tui_term::Color) {
     p.ensure_visible(rows, content_h);
     overflow := rows.len() > content_h;
     mut list_w := w;
@@ -1923,7 +1924,7 @@ fn label_column(p: &PickerState, cap: u64) -> u64 {
 // composer's top row: slash and `@` popups sit directly above it, the other pickers anchor above
 // it in a chat and center on the launch screen; the palette, Resume and the model menu always
 // center.
-pub fn draw_picker(grid: &mut tui_term::CellGrid, picker: &mut PickerState, anchor_y: u16, max_w: u16, max_h: u16, is_launch: bool) -> PickerHit[] {
+pub fn draw_picker(grid: &mut tui_term::CellGrid, picker: &mut PickerState, anchor_y: u16, max_w: u16, max_h: u16, is_launch: bool) -> []PickerHit {
     picker.hits.clear();
     picker.frame.w = 0;
     cols := grid.cols().u64();
@@ -1931,7 +1932,7 @@ pub fn draw_picker(grid: &mut tui_term::CellGrid, picker: &mut PickerState, anch
     mw := max_w.u64().min(cols);
     mh := max_h.u64().min(rows);
     if (mw < 4) || (mh == 0) {
-        return PickerHit[];
+        return []PickerHit();
     }
     k := picker.kind;
     if (k == .SlashComplete) || (k == .FileMention) {
@@ -2077,7 +2078,7 @@ fn draw_panel(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64,
             grid.put_text(x.u16(), (y + dy).u16(), (x + w).u16(), "│", border);
             grid.put_text((x + w - 1).u16(), (y + dy).u16(), (x + w).u16(), "│", border);
         }
-        mut title := " ".bytes().copy();
+        mut title := " ".bytes().to_vec();
         title.append(&fit_width(&p.header(), sub(w, 6)));
         title.push(b' ');
         grid.put_text((x + 2).u16(), y.u16(), (x + w - 1).u16(), &title, st(tui_term::TODO_ORANGE, bg, tui_term::ATTR_BOLD));
@@ -2216,7 +2217,7 @@ impl ContextPolicy {
         if self.limit == 0 { window } else { self.limit }
     }
 
-    fn append_checkpoint(&self, out: &mut u8[]) {
+    fn append_checkpoint(&self, out: &mut []u8) {
         if self.checkpoint == .Preparing {
             out.append(" · checkpoint preparing");
         } else if self.checkpoint == .Ready {
@@ -2232,43 +2233,43 @@ pub struct StatusInput {
     pub approval: bool,
     pub elapsed_ms: u64,
     pub spinner_frame: u8,
-    pub model: u8[],
-    pub effort: u8[],
+    pub model: []u8,
+    pub effort: []u8,
     pub fast: bool,
-    pub fast_label: u8[],
-    pub access: u8[],
+    pub fast_label: []u8,
+    pub access: []u8,
     pub agents_running: u64,
     pub agents_waiting: u64,
     pub agents_total: u64,
-    pub goal_status: u8[],
-    pub goal_objective: u8[],
+    pub goal_status: []u8,
+    pub goal_objective: []u8,
     pub plan_done: u64,
     pub plan_total: u64,
     pub ctx_used: u64,
     pub ctx_max: u64,
     pub context: ContextPolicy,
     pub ctx_cached: u64,
-    pub billing_label: u8[],
+    pub billing_label: []u8,
     pub shells_count: u64,
     pub watches_count: u64,
     pub todos_open: u64,
-    pub cwd: u8[],
-    pub home: u8[],
+    pub cwd: []u8,
+    pub home: []u8,
     pub git: GitWorktreeStatus?,
     pub icon_style: IconStyle,
-    pub copy_notice: u8[],
+    pub copy_notice: []u8,
     pub hovered_pill: PillKind?,
     pub phase_ms: u64,
     pub animations: bool,
     pub hint_context: HintContext,
     pub jump_to_bottom: bool,
     // Label of the director thread to return to; empty when this is the director.
-    pub back_to_director: u8[],
+    pub back_to_director: []u8,
     pub focused_tool: bool,
     // Focused subagent thread view metadata (OG purple status + `to <name>` + `director <path>`).
     pub focused_subagent: bool,
-    pub focused_agent_name: u8[],
-    pub director_status: u8[],
+    pub focused_agent_name: []u8,
+    pub director_status: []u8,
     // In-flight footer git command progress indicators.
     pub git_committing: bool,
     pub git_pushing: bool,
@@ -2284,41 +2285,41 @@ impl StatusInput {
             approval: false,
             elapsed_ms: 0,
             spinner_frame: 0,
-            model: u8[],
-            effort: u8[],
+            model: []u8(),
+            effort: []u8(),
             fast: false,
-            fast_label: u8[],
-            access: u8[],
+            fast_label: []u8(),
+            access: []u8(),
             agents_running: 0,
             agents_waiting: 0,
             agents_total: 0,
-            goal_status: u8[],
-            goal_objective: u8[],
+            goal_status: []u8(),
+            goal_objective: []u8(),
             plan_done: 0,
             plan_total: 0,
             ctx_used: 0,
             ctx_max: 0,
             context: ContextPolicy::empty(),
             ctx_cached: 0,
-            billing_label: u8[],
+            billing_label: []u8(),
             shells_count: 0,
             watches_count: 0,
             todos_open: 0,
-            cwd: u8[],
-            home: u8[],
+            cwd: []u8(),
+            home: []u8(),
             git: None,
             icon_style: .Unicode,
-            copy_notice: u8[],
+            copy_notice: []u8(),
             hovered_pill: None,
             phase_ms: 0,
             animations: true,
             hint_context: .Idle,
             jump_to_bottom: false,
-            back_to_director: u8[],
+            back_to_director: []u8(),
             focused_tool: false,
             focused_subagent: false,
-            focused_agent_name: u8[],
-            director_status: u8[],
+            focused_agent_name: []u8(),
+            director_status: []u8(),
             git_committing: false,
             git_pushing: false,
             git_pulling: false
@@ -2347,19 +2348,19 @@ pub struct PillHit {
     pub w: u16,
     pub h: u16,
     pub kind: PillKind,
-    pub tooltip: u8[]
+    pub tooltip: []u8
 }
 
 // One status-line segment. `prio` orders what a narrow terminal drops first (lowest first).
 struct Seg {
-    spans: tui_markdown::StyledSpan[],
+    spans: []tui_markdown::StyledSpan,
     kind: PillKind,
     clickable: bool,
     prio: u64
 }
 
 fn seg(text: &[u8], style: tui_term::Style, kind: PillKind, prio: u64) -> Seg {
-    mut spans := tui_markdown::StyledSpan[];
+    mut spans := []tui_markdown::StyledSpan();
     spans.push(sp(text, style));
     Seg { spans, kind, clickable: true, prio }
 }
@@ -2409,9 +2410,9 @@ fn access_color(access: &[u8]) -> tui_term::Color {
 }
 
 // Whole-second elapsed: `12s`, `1m 05s`, `2h 07m`.
-fn fmt_elapsed(ms: u64) -> u8[] {
+fn fmt_elapsed(ms: u64) -> []u8 {
     s := ms / 1000;
-    mut out := u8[];
+    mut out := []u8();
     if s < 60 {
         out.append(&dec(s));
         out.push(b's');
@@ -2436,15 +2437,15 @@ fn fmt_elapsed(ms: u64) -> u8[] {
 }
 
 // OG `format_elapsed_duration` for the goal badge: omitted under 60 s, then `Nm`, `Nh Nm`, `Nd Nh Nm`.
-pub fn fmt_goal_elapsed(ms: u64) -> u8[] {
+pub fn fmt_goal_elapsed(ms: u64) -> []u8 {
     secs := ms / 1000;
     if secs < 60 {
-        return u8[];
+        return []u8();
     }
     days := secs / 86400;
     hours := (secs % 86400) / 3600;
     mins := (secs % 3600) / 60;
-    mut out := u8[];
+    mut out := []u8();
     if days > 0 {
         out.append(&dec(days));
         out.push(b'd');
@@ -2463,8 +2464,8 @@ pub fn fmt_goal_elapsed(ms: u64) -> u8[] {
 }
 
 // `128k`, `1.2M` token counts.
-fn fmt_tokens(n: u64) -> u8[] {
-    mut out := u8[];
+fn fmt_tokens(n: u64) -> []u8 {
+    mut out := []u8();
     if n >= 1000000 {
         out.append(&dec(n / 1000000));
         if (n % 1000000) >= 100000 {
@@ -2481,9 +2482,9 @@ fn fmt_tokens(n: u64) -> u8[] {
     out
 }
 
-fn context_label(input: &StatusInput) -> u8[] {
+fn context_label(input: &StatusInput) -> []u8 {
     if input.context.budget(input.ctx_max) == 0 {
-        return u8[];
+        return []u8();
     }
     mut out := dec(input.ctx_left_percent());
     out.append("% context left");
@@ -2491,8 +2492,8 @@ fn context_label(input: &StatusInput) -> u8[] {
 }
 
 // The tooltip shown when hovering a pill.
-pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
-    mut t := u8[];
+pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> []u8 {
+    mut t := []u8();
     match kind {
         .Status => {
             if input.state == .Busy {
@@ -2660,7 +2661,7 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
     t
 }
 
-fn segs_width(segs: &Seg[], sep_w: u64) -> u64 {
+fn segs_width(segs: &[Seg], sep_w: u64) -> u64 {
     mut w: u64 = 0;
     for i in segs.len() {
         if i > 0 {
@@ -2672,7 +2673,7 @@ fn segs_width(segs: &Seg[], sep_w: u64) -> u64 {
 }
 
 // Drops the lowest-priority segment until the line fits `budget`; returns the fitted width.
-fn fit_segs(segs: &mut Seg[], sep_w: u64, budget: u64) -> u64 {
+fn fit_segs(segs: &mut []Seg, sep_w: u64, budget: u64) -> u64 {
     while (segs.len() > 1) && (segs_width(segs, sep_w) > budget) {
         mut lo: u64 = 0;
         for i in segs.len() {
@@ -2685,24 +2686,24 @@ fn fit_segs(segs: &mut Seg[], sep_w: u64, budget: u64) -> u64 {
     segs_width(segs, sep_w)
 }
 
-fn compact_effort_label(effort: &[u8]) -> u8[] {
+fn compact_effort_label(effort: &[u8]) -> []u8 {
     if effort == "persistent" { return bytes_of("pers"); }
     if effort == "medium" { return bytes_of("med"); }
     if effort == "xhigh" { return bytes_of("xhi"); }
     if effort == "high" { return bytes_of("hi"); }
     if effort == "minimal" { return bytes_of("min"); }
     if effort == "default" { return bytes_of("def"); }
-    effort.copy()
+    effort.to_vec()
 }
 
-fn compact_access_label(access: &[u8]) -> u8[] {
+fn compact_access_label(access: &[u8]) -> []u8 {
     if access == "full access" { return bytes_of("full"); }
     if access == "auto approvals" { return bytes_of("auto"); }
     if (access == "manual") || (access == "ask before acting") { return bytes_of("ask"); }
-    access.copy()
+    access.to_vec()
 }
 
-fn compact_goal_label(status: &[u8]) -> u8[] {
+fn compact_goal_label(status: &[u8]) -> []u8 {
     if status == "active" { return bytes_of("▶ goal"); }
     if status == "paused" { return bytes_of("▮▮ goal"); }
     if status == "blocked" { return bytes_of("▮▮ goal"); }
@@ -2712,9 +2713,9 @@ fn compact_goal_label(status: &[u8]) -> u8[] {
     bytes_of("▶ goal")
 }
 
-fn compact_agents_label(input: &StatusInput) -> u8[] {
+fn compact_agents_label(input: &StatusInput) -> []u8 {
     active_and_waiting := input.agents_running + input.agents_waiting;
-    mut label := u8[];
+    mut label := []u8();
     if input.agents_running > 0 {
         label = dec(active_and_waiting);
         label.append(" ag");
@@ -2728,7 +2729,7 @@ fn compact_agents_label(input: &StatusInput) -> u8[] {
     label
 }
 
-fn replace_seg_label(segs: &mut Seg[], kind: PillKind, next: &[u8]) {
+fn replace_seg_label(segs: &mut []Seg, kind: PillKind, next: &[u8]) {
     if next.len() == 0 {
         return;
     }
@@ -2736,17 +2737,17 @@ fn replace_seg_label(segs: &mut Seg[], kind: PillKind, next: &[u8]) {
         if (segs[i].kind == kind) && segs[i].clickable && (segs[i].spans.len() > 0) {
             if kind == .Agents {
                 if segs[i].spans.len() >= 2 {
-                    segs[i].spans[1].text = next.copy();
+                    segs[i].spans[1].text = next.to_vec();
                 }
             } else {
-                segs[i].spans[0].text = next.copy();
+                segs[i].spans[0].text = next.to_vec();
             }
             return;
         }
     }
 }
 
-fn compact_status_segs(segs: &mut Seg[], sep_w: u64, budget: u64, input: &StatusInput) {
+fn compact_status_segs(segs: &mut []Seg, sep_w: u64, budget: u64, input: &StatusInput) {
     if segs_width(segs, sep_w) <= budget {
         return;
     }
@@ -2781,8 +2782,8 @@ fn compact_status_segs(segs: &mut Seg[], sep_w: u64, budget: u64, input: &Status
     }
 }
 
-fn overflow_pill_brief(kind: PillKind, input: &StatusInput) -> u8[] {
-    mut out := u8[];
+fn overflow_pill_brief(kind: PillKind, input: &StatusInput) -> []u8 {
+    mut out := []u8();
     match kind {
         .Context => { out = context_label(input); },
         .Effort => {
@@ -2791,11 +2792,11 @@ fn overflow_pill_brief(kind: PillKind, input: &StatusInput) -> u8[] {
                 out.append(&input.effort);
             }
         },
-        .Access => { out = input.access.copy(); },
+        .Access => { out = input.access.clone(); },
         .Fast => {
-            out = if input.fast_label.len() > 0 { input.fast_label.copy() } else { bytes_of("fast") };
+            out = if input.fast_label.len() > 0 { input.fast_label.clone() } else { bytes_of("fast") };
         },
-        .Model => { out = input.model.copy(); },
+        .Model => { out = input.model.clone(); },
         .Goal => {
             if input.goal_status.len() > 0 {
                 out.append("goal: ");
@@ -2815,7 +2816,7 @@ fn overflow_pill_brief(kind: PillKind, input: &StatusInput) -> u8[] {
                 out.append(" inactive");
             }
         },
-        .Billing => { out = input.billing_label.copy(); },
+        .Billing => { out = input.billing_label.clone(); },
         .Cwd => { out = cwd_display(input); },
         .Git => {
             match &input.git {
@@ -2828,8 +2829,8 @@ fn overflow_pill_brief(kind: PillKind, input: &StatusInput) -> u8[] {
     out
 }
 
-fn overflow_tooltip(dropped: &PillKind[], input: &StatusInput) -> u8[] {
-    mut t := u8[];
+fn overflow_tooltip(dropped: &[PillKind], input: &StatusInput) -> []u8 {
+    mut t := []u8();
     for kind in dropped {
         b := overflow_pill_brief(kind.*, input);
         if b.len() == 0 {
@@ -2850,9 +2851,9 @@ fn overflow_tooltip(dropped: &PillKind[], input: &StatusInput) -> u8[] {
 
 // Compacts verbose status labels first, then drops lowest-priority segments while preserving
 // a clickable `⋯` overflow pill whenever interactive controls had to be hidden.
-fn fit_status_segs(segs: &mut Seg[], sep_w: u64, budget: u64, input: &StatusInput) -> (u64, PillKind[]) {
+fn fit_status_segs(segs: &mut []Seg, sep_w: u64, budget: u64, input: &StatusInput) -> (u64, []PillKind) {
     compact_status_segs(segs, sep_w, budget, input);
-    mut dropped := PillKind[];
+    mut dropped := []PillKind();
     if segs_width(segs, sep_w) <= budget {
         return (segs_width(segs, sep_w), dropped);
     }
@@ -2884,7 +2885,7 @@ fn fit_status_segs(segs: &mut Seg[], sep_w: u64, budget: u64, input: &StatusInpu
     (segs_width(segs, sep_w), dropped)
 }
 
-fn pill_visible(visible: &PillHit[], kind: PillKind) -> bool {
+fn pill_visible(visible: &[PillHit], kind: PillKind) -> bool {
     for h in visible {
         if h.kind == kind {
             return true;
@@ -2893,21 +2894,21 @@ fn pill_visible(visible: &PillHit[], kind: PillKind) -> bool {
     false
 }
 
-fn push_overflow_opt(out: &mut PickerOption[], id: &[u8], label: &[u8], detail: &[u8], shortcut: &[u8], hidden: bool) {
+fn push_overflow_opt(out: &mut []PickerOption, id: &[u8], label: &[u8], detail: &[u8], shortcut: &[u8], hidden: bool) {
     mut opt := PickerOption::new(id, label, detail);
-    opt.shortcut = shortcut.copy();
-    opt.category = (if hidden { "Hidden on narrow bar" } else { "Status controls" }).bytes().copy();
+    opt.shortcut = shortcut.to_vec();
+    opt.category = (if hidden { "Hidden on narrow bar" } else { "Status controls" }).bytes().to_vec();
     out.push(opt);
 }
 
 // Options for clicking the `⋯` status overflow pill: hidden controls first (with live values),
 // followed by other active status controls so every important control is one click away.
-pub fn status_overflow_options(input: &StatusInput, visible: &PillHit[], launch: bool) -> PickerOption[] {
-    mut hidden_opts := PickerOption[];
-    mut shown_opts := PickerOption[];
+pub fn status_overflow_options(input: &StatusInput, visible: &[PillHit], launch: bool) -> []PickerOption {
+    mut hidden_opts := []PickerOption();
+    mut shown_opts := []PickerOption();
     ctx := context_label(input);
     if ctx.len() > 0 {
-        mut det := ctx.copy();
+        mut det := ctx.clone();
         if input.ctx_max > 0 {
             det.append(" · ");
             det.append(&fmt_tokens(input.ctx_used));
@@ -2935,7 +2936,7 @@ pub fn status_overflow_options(input: &StatusInput, visible: &PillHit[], launch:
         }
     }
     if input.fast {
-        fl := if input.fast_label.len() > 0 { input.fast_label.copy() } else { bytes_of("fast") };
+        fl := if input.fast_label.len() > 0 { input.fast_label.clone() } else { bytes_of("fast") };
         if !pill_visible(visible, .Fast) {
             push_overflow_opt(&mut hidden_opts, "fast", "Speed tier", &fl, "/fast", true);
         } else {
@@ -3000,8 +3001,8 @@ pub fn status_overflow_options(input: &StatusInput, visible: &PillHit[], launch:
 
 // Draws segments from x with the dot separator; records a hit per clickable segment (separator
 // excluded, OG); returns the hits. Cut at `max_x` with an ellipsis when even one segment overflows.
-fn draw_segs(grid: &mut tui_term::CellGrid, segs: &Seg[], x0: u64, y: u64, max_x: u64, sep_style: tui_term::Style, input: &StatusInput) -> PillHit[] {
-    mut hits := PillHit[];
+fn draw_segs(grid: &mut tui_term::CellGrid, segs: &[Seg], x0: u64, y: u64, max_x: u64, sep_style: tui_term::Style, input: &StatusInput) -> []PillHit {
+    mut hits := []PillHit();
     mut x := x0;
     for i in segs.len() {
         if x >= max_x {
@@ -3013,7 +3014,7 @@ fn draw_segs(grid: &mut tui_term::CellGrid, segs: &Seg[], x0: u64, y: u64, max_x
         start := x;
         w := spans_width(&segs[i].spans);
         if x + w > max_x {
-            mut text := u8[];
+            mut text := []u8();
             for s in &segs[i].spans {
                 text.append(&s.text);
             }
@@ -3053,7 +3054,7 @@ fn status_seg(input: &StatusInput) -> Seg {
     if highlight {
         attrs = tui_term::ATTR_BOLD;
     }
-    mut spans := tui_markdown::StyledSpan[];
+    mut spans := []tui_markdown::StyledSpan();
     spans.push(sp(&glyph, st(fgc, tui_term::RESET, attrs)));
     mut lattrs: u16 = 0;
     if highlight {
@@ -3072,9 +3073,9 @@ fn status_seg(input: &StatusInput) -> Seg {
     Seg { spans, kind: .Status, clickable: actionable, prio: 1000 }
 }
 
-fn shimmer_spans(spans: &tui_markdown::StyledSpan[], phase_ms: u64) -> tui_markdown::StyledSpan[] {
+fn shimmer_spans(spans: &[tui_markdown::StyledSpan], phase_ms: u64) -> []tui_markdown::StyledSpan {
     len := spans_width(spans);
-    mut out := tui_markdown::StyledSpan[];
+    mut out := []tui_markdown::StyledSpan();
     mut pos: u64 = 0;
     for s in spans {
         mut i: u64 = 0;
@@ -3098,7 +3099,7 @@ fn value_seg(input: &StatusInput, kind: PillKind, text: &[u8], resting: tui_term
 
 fn agents_seg(input: &StatusInput) -> Seg {
     hovered := input.is_hovered(.Agents);
-    mut glyph := u8[];
+    mut glyph := []u8();
     if input.agents_running > 0 {
         glyph.append(spinner_frame_glyph(input.spinner_frame).bytes());
     } else if input.agents_waiting > 0 {
@@ -3108,7 +3109,7 @@ fn agents_seg(input: &StatusInput) -> Seg {
     }
     glyph.push(b' ');
     active_and_waiting := input.agents_running + input.agents_waiting;
-    mut label := u8[];
+    mut label := []u8();
     if input.agents_running > 0 {
         label = dec(active_and_waiting);
         if active_and_waiting == 1 {
@@ -3127,7 +3128,7 @@ fn agents_seg(input: &StatusInput) -> Seg {
     if hovered {
         gc = tui_term::WHITE;
     }
-    mut spans := tui_markdown::StyledSpan[];
+    mut spans := []tui_markdown::StyledSpan();
     spans.push(sp(&glyph, st(gc, tui_term::RESET, tui_term::ATTR_BOLD)));
     spans.push(sp(&label, interactive_style(hovered, tui_term::SUBAGENT_PURPLE)));
     // The team menu's entry outlasts the informational pills, so a narrow row (a subagent's adds
@@ -3135,21 +3136,21 @@ fn agents_seg(input: &StatusInput) -> Seg {
     Seg { spans, kind: .Agents, clickable: true, prio: 920 }
 }
 
-fn cwd_display(input: &StatusInput) -> u8[] {
+fn cwd_display(input: &StatusInput) -> []u8 {
     shorten_home(&input.cwd, &input.home)
 }
 
 // The status row's segments shared by the launch bar and the chat status row.
-fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
-    mut segs := Seg[];
+fn core_segs(input: &StatusInput, launch: bool) -> []Seg {
+    mut segs := []Seg();
     segs.push(status_seg(input));
     if !launch && (input.agents_total > 0) {
         segs.push(agents_seg(input));
     }
     if !launch && (input.goal_status.len() > 0) {
-        mut g := u8[];
+        mut g := []u8();
         if input.goal_status.starts_with("▶") || input.goal_status.starts_with("▮▮") {
-            g = input.goal_status.copy();
+            g = input.goal_status.clone();
         } else if input.goal_status == "active" {
             g = bytes_of("▶ active /goal");
         } else if input.goal_status == "paused" {
@@ -3176,7 +3177,7 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
         segs.push(value_seg(input, .Effort, &input.effort, tui_term::LIGHT_MAGENTA, 760));
     }
     if input.fast {
-        mut f := input.fast_label.copy();
+        mut f := input.fast_label.clone();
         if f.len() == 0 {
             f = bytes_of("fast");
         }
@@ -3196,7 +3197,7 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
         segs.push(value_seg(input, .Context, &ctx, c, prio));
     }
     if !launch && (input.director_status.len() > 0) {
-        mut dlbl := u8[];
+        mut dlbl := []u8();
         if !input.director_status.starts_with("director ") {
             dlbl.append("director ");
         }
@@ -3218,7 +3219,7 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
 // The launch screen's one centered status line (the splash has no footer, so the path and branch
 // close it): `○ ready · claude-opus-5-6 · high · full access · ~/agent · main`. A narrow
 // terminal drops context, fast, git, effort and the path, in that order, before anything clips.
-pub fn draw_launch_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> PillHit[] {
+pub fn draw_launch_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> []PillHit {
     cols := grid.cols().u64();
     mut segs := core_segs(input, true);
     if input.billing_label.len() > 0 {
@@ -3246,14 +3247,14 @@ pub fn draw_launch_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &Sta
         tip := overflow_tooltip(&dropped, input);
         for i in hits.len() {
             if hits[i].kind == .StatusOverflow {
-                hits[i].tooltip = tip.copy();
+                hits[i].tooltip = tip.clone();
             }
         }
     }
     hits
 }
 
-fn button_label(kind: PillKind, input: &StatusInput) -> u8[] {
+fn button_label(kind: PillKind, input: &StatusInput) -> []u8 {
     if kind == .JumpToBottom {
         return bytes_of("↓ Jump to bottom");
     }
@@ -3269,12 +3270,12 @@ fn button_label(kind: PillKind, input: &StatusInput) -> u8[] {
 // The chat status row above the composer: status, agents, goal, plan, model, effort, fast, access
 // and context, left-aligned; the back-to-director and jump-to-bottom buttons own the right edge
 // (one column in), and the status line stops before them.
-pub fn draw_active_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> PillHit[] {
+pub fn draw_active_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> []PillHit {
     cols := grid.cols().u64();
     fill_row(grid, 0, y.u64(), cols, tui_term::RESET);
-    mut hits := PillHit[];
+    mut hits := []PillHit();
     mut right := sub(cols, 1);
-    mut buttons := PillKind[];
+    mut buttons := []PillKind();
     if input.back_to_director.len() > 0 {
         buttons.push(.BackToDirector);
     }
@@ -3307,29 +3308,29 @@ pub fn draw_active_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &Sta
         tip := overflow_tooltip(&dropped, input);
         for i in line.len() {
             if line[i].kind == .StatusOverflow {
-                line[i].tooltip = tip.copy();
+                line[i].tooltip = tip.clone();
             }
         }
     }
     for h in &hits {
-        line.push(PillHit { x: h.x, y: h.y, w: h.w, h: h.h, kind: h.kind, tooltip: h.tooltip.copy() });
+        line.push(PillHit { x: h.x, y: h.y, w: h.w, h: h.h, kind: h.kind, tooltip: h.tooltip.clone() });
     }
     line
 }
 
 struct Hint {
-    key: u8[],
-    action: u8[],
+    key: []u8,
+    action: []u8,
     pill: bool
 }
 
-fn hint(out: &mut Hint[], key: &[u8], action: &[u8]) {
-    out.push(Hint { key: key.copy(), action: action.copy(), pill: false });
+fn hint(out: &mut []Hint, key: &[u8], action: &[u8]) {
+    out.push(Hint { key: key.to_vec(), action: action.to_vec(), pill: false });
 }
 
 // Context-sensitive bottom hints, most important first; a narrow footer drops from the end.
-fn key_hints(ctx: HintContext) -> Hint[] {
-    mut v := Hint[];
+fn key_hints(ctx: HintContext) -> []Hint {
+    mut v := []Hint();
     if ctx == .Busy {
         hint(&mut v, "esc", "interrupt");
         hint(&mut v, "enter", "queue");
@@ -3376,10 +3377,10 @@ fn draw_copy_notice(grid: &mut tui_term::CellGrid, y: u16, cols: u16, notice: &[
 // right with one column of breathing room; a narrow terminal drops settings, watches, billing,
 // then git, never the path. Left: the copy notice or the context key hints, which give way first
 // so the two halves never touch (at least two blank columns between them).
-pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> PillHit[] {
+pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> []PillHit {
     cols := grid.cols().u64();
     fill_row(grid, 0, y.u64(), cols, tui_term::RESET);
-    mut segs := Seg[];
+    mut segs := []Seg();
     if input.billing_label.len() > 0 {
         segs.push(value_seg(input, .Billing, &input.billing_label, tui_term::LIGHT_MAGENTA, 350));
     }
@@ -3552,12 +3553,12 @@ pub fn draw_titled_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, a
 }
 
 pub struct StyledTooltipRow {
-    pub text: u8[],
+    pub text: []u8,
     pub fg: tui_term::Color,
     pub attrs: u16
 }
 
-pub fn draw_styled_titled_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, title: &[u8], items: &StyledTooltipRow[], accent: tui_term::Color, cols: u16, rows: u16) -> tui_term::Rect {
+pub fn draw_styled_titled_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, title: &[u8], items: &[StyledTooltipRow], accent: tui_term::Color, cols: u16, rows: u16) -> tui_term::Rect {
     c := cols.u64().min(grid.cols().u64());
     r := rows.u64().min(grid.rows().u64());
     if (c < 6) || (r < 3) || (items.len() == 0) {
@@ -3572,11 +3573,11 @@ pub fn draw_styled_titled_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, 
     }
     w := max_w.max(30).min(c.min(96));
     cw := sub(w, 4).max(1);
-    mut wrapped := StyledTooltipRow[];
+    mut wrapped := []StyledTooltipRow();
     for it in items {
         wls := wrap_text(&it.text, cw);
         if wls.len() == 0 {
-            wrapped.push(StyledTooltipRow { text: u8[], fg: it.fg, attrs: it.attrs });
+            wrapped.push(StyledTooltipRow { text: []u8(), fg: it.fg, attrs: it.attrs });
         } else {
             for ln in wls {
                 wrapped.push(StyledTooltipRow { text: ln, fg: it.fg, attrs: it.attrs });

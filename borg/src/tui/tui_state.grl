@@ -1,4 +1,5 @@
 module tui_state;
+use mem;
 use tui_term;
 use tui_select;
 
@@ -54,7 +55,7 @@ pub enum AttachmentKind: u8 {
 pub struct Attachment {
     pub kind: AttachmentKind,
     pub number: u32,
-    pub data: u8[]
+    pub data: []u8
 }
 
 // Where a token sits in the composer text, byte range `[start, end)`.
@@ -68,18 +69,18 @@ $copy pub struct PasteMarker {
 pub const HISTORY_LIMIT: u64 = 200;
 
 pub struct ComposerState {
-    pub text: u8[],
+    pub text: []u8,
     // Byte offset, always on a grapheme boundary.
     pub cursor: u64,
-    pub history: u8[][],
+    pub history: [][]u8,
     // Index into `history` while recalling, with the unsent draft stashed.
     pub history_index: u64?,
-    pub draft: u8[],
-    draft_markers: PasteMarker[],
-    draft_attachments: Attachment[],
+    pub draft: []u8,
+    draft_markers: []PasteMarker,
+    draft_attachments: []Attachment,
     // In text order.
-    pub markers: PasteMarker[],
-    pub attachments: Attachment[],
+    pub markers: []PasteMarker,
+    pub attachments: []Attachment,
     // Numbering continues across restore, so it is state rather than derived.
     pub next_image: u32,
     pub next_paste: u32,
@@ -119,15 +120,15 @@ fn attaches(text: &[u8], at: u64) -> bool {
 impl ComposerState {
     pub fn new() -> ComposerState {
         ComposerState {
-            text: u8[],
+            text: []u8(),
             cursor: 0,
-            history: u8[][],
+            history: [][]u8(),
             history_index: None,
-            draft: u8[],
-            draft_markers: PasteMarker[],
-            draft_attachments: Attachment[],
-            markers: PasteMarker[],
-            attachments: Attachment[],
+            draft: []u8(),
+            draft_markers: []PasteMarker(),
+            draft_attachments: []Attachment(),
+            markers: []PasteMarker(),
+            attachments: []Attachment(),
             next_image: 1,
             next_paste: 1,
             preferred_column: None,
@@ -222,7 +223,7 @@ impl ComposerState {
                     break;
                 }
             }
-            if let Some(ts) = token_start {
+            if Some(ts) := token_start {
                 return ts;
             }
             prev := self.prev_boundary(i);
@@ -273,7 +274,7 @@ impl ComposerState {
                     break;
                 }
             }
-            if let Some(te) = token_end {
+            if Some(te) := token_end {
                 return te;
             }
             d := tui_term::decode_utf8(&self.text, i);
@@ -314,7 +315,7 @@ impl ComposerState {
 
     pub fn insert(&mut self, s: &[u8]) {
         at := self.cursor;
-        mut out := self.text[0..at].copy();
+        mut out := self.text[0..at].to_vec();
         out.append(s);
         out.append(self.text[at..self.text.len()]);
         self.text = out;
@@ -341,7 +342,7 @@ impl ComposerState {
             }
             k += 1;
         }
-        mut out := self.text[0..lo].copy();
+        mut out := self.text[0..lo].to_vec();
         out.append(self.text[hi..self.text.len()]);
         self.text = out;
         n := hi - lo;
@@ -434,7 +435,7 @@ impl ComposerState {
     }
 
     // Inserts `label` at the cursor as one atomic token standing for `data`.
-    fn push_token(&mut self, kind: AttachmentKind, number: u32, label: &[u8], data: u8[]) {
+    fn push_token(&mut self, kind: AttachmentKind, number: u32, label: &[u8], data: []u8) {
         at := self.cursor;
         self.insert(label);
         self.attachments.push(Attachment { kind, number, data });
@@ -446,13 +447,13 @@ impl ComposerState {
     }
 
     // OG chips: a collapsed paste as `[Pasted text #N · M lines]`, an image as `[Image #N]`.
-    pub fn paste_chip(&mut self, data: u8[], lines: u64) {
+    pub fn paste_chip(&mut self, data: []u8, lines: u64) {
         number := self.next_number(.PastedText);
         label := tui_select::paste_chip_label(number.u64(), lines);
         self.push_token(.PastedText, number, &label, data);
     }
 
-    pub fn image_chip(&mut self, data: u8[]) {
+    pub fn image_chip(&mut self, data: []u8) {
         number := self.next_number(.Image);
         label := tui_select::image_chip_label(number.u64());
         self.push_token(.Image, number, &label, data);
@@ -471,8 +472,8 @@ impl ComposerState {
 
     // The text to send: `[Pasted Text N]` tokens expanded to what was pasted, `[Image N]` tokens
     // kept (their attachments go through `take_attachments`).
-    pub fn expanded(&self) -> u8[] {
-        mut sent := u8[];
+    pub fn expanded(&self) -> []u8 {
+        mut sent := []u8();
         mut at: u64 = 0;
         for m in &self.markers {
             if self.attachments[m.attachment].kind == .PastedText {
@@ -486,9 +487,9 @@ impl ComposerState {
     }
 
     // Record the raw text in history, then empty the composer.
-    pub fn submit(&mut self) -> u8[] {
+    pub fn submit(&mut self) -> []u8 {
         sent := self.expanded();
-        text := self.text.replace(u8[]);
+        text := mem::replace(&mut self.text, []u8());
         if text.len() != 0 {
             if self.history.len() == HISTORY_LIMIT {
                 self.history.remove(0);
@@ -506,8 +507,8 @@ impl ComposerState {
         sent
     }
 
-    pub fn take_attachments(&mut self) -> Attachment[] {
-        self.attachments.replace(Attachment[])
+    pub fn take_attachments(&mut self) -> []Attachment {
+        mem::replace(&mut self.attachments, []Attachment())
     }
 
     pub fn clear(&mut self) {
@@ -532,9 +533,9 @@ impl ComposerState {
         match &self.history_index {
             Some(i) => { idx = i; },
             None => {
-                self.draft = self.text.copy();
-                self.draft_markers = self.markers.replace(PasteMarker[]);
-                self.draft_attachments = self.attachments.replace(Attachment[]);
+                self.draft = self.text.clone();
+                self.draft_markers = mem::replace(&mut self.markers, []PasteMarker());
+                self.draft_attachments = mem::replace(&mut self.attachments, []Attachment());
             }
         }
         if idx == 0 {
@@ -546,16 +547,16 @@ impl ComposerState {
     }
 
     pub fn history_next(&mut self) -> bool {
-        let Some(r) = &self.history_index else {
+        Some(r) := &self.history_index else {
             return false;
         };
         i := r;
         if i + 1 < self.history.len() {
             self.set_recalled(i + 1);
         } else {
-            self.text = self.draft.replace(u8[]);
-            self.markers = self.draft_markers.replace(PasteMarker[]);
-            self.attachments = self.draft_attachments.replace(Attachment[]);
+            self.text = mem::replace(&mut self.draft, []u8());
+            self.markers = mem::replace(&mut self.draft_markers, []PasteMarker());
+            self.attachments = mem::replace(&mut self.draft_attachments, []Attachment());
             self.cursor = self.text.len();
             self.history_index = None;
         }
@@ -563,7 +564,7 @@ impl ComposerState {
     }
 
     fn set_recalled(&mut self, idx: u64) {
-        self.text = self.history[idx].copy();
+        self.text = self.history[idx].clone();
         self.cursor = self.text.len();
         self.markers.clear();
         self.attachments.clear();
@@ -575,14 +576,14 @@ impl ComposerState {
     // The text and its tokens; a step refers to each token's attachment by kind and number, in
     // text order.
     fn snapshot(&self) -> Snapshot {
-        mut markers := PasteMarker[];
-        mut tokens := TokenRef[];
+        mut markers := []PasteMarker();
+        mut tokens := []TokenRef();
         for k, m in &self.markers {
             a := &self.attachments[m.attachment];
             markers.push(PasteMarker { start: m.start, end: m.end, attachment: k });
             tokens.push(TokenRef { kind: a.kind, number: a.number });
         }
-        Snapshot { text: self.text.copy(), cursor: self.cursor, markers, tokens }
+        Snapshot { text: self.text.clone(), cursor: self.cursor, markers, tokens }
     }
 
     fn at_baseline(&self) -> bool {
@@ -618,10 +619,10 @@ impl ComposerState {
     // Ctrl+Z: back to the state before the latest step (uncommitted edits are that step).
     pub fn undo(&mut self, now_ms: u64) -> bool {
         self.checkpoint(.Discrete, now_ms);
-        let Some(previous) = self.undo.back.pop() else {
+        Some(previous) := self.undo.back.pop() else {
             return false;
         };
-        current := self.undo.baseline.replace(previous.dup());
+        current := mem::replace(&mut self.undo.baseline, previous.dup());
         self.undo.forward.push(current);
         self.undo.coalescing = false;
         self.restore(&previous);
@@ -634,10 +635,10 @@ impl ComposerState {
             self.checkpoint(.Discrete, now_ms);
             return false;
         }
-        let Some(next) = self.undo.forward.pop() else {
+        Some(next) := self.undo.forward.pop() else {
             return false;
         };
-        current := self.undo.baseline.replace(next.dup());
+        current := mem::replace(&mut self.undo.baseline, next.dup());
         self.undo.back.push(current);
         self.undo.coalescing = false;
         self.restore(&next);
@@ -645,14 +646,14 @@ impl ComposerState {
     }
 
     fn restore(&mut self, snap: &Snapshot) {
-        self.text = snap.text.copy();
+        self.text = snap.text.clone();
         mut cursor := snap.cursor.min(self.text.len());
         while (cursor > 0) && (cursor < self.text.len()) && is_continuation(self.text[cursor]) {
             cursor -= 1;
         }
         self.cursor = cursor;
-        self.markers = snap.markers.copy();
-        mut attachments := Attachment[];
+        self.markers = snap.markers.clone();
+        mut attachments := []Attachment();
         for t in &snap.tokens {
             attachments.push(self.undo.recall(t));
         }
@@ -718,15 +719,15 @@ $copy struct TokenRef {
 }
 
 struct Snapshot {
-    text: u8[],
+    text: []u8,
     cursor: u64,
-    markers: PasteMarker[],
-    tokens: TokenRef[]
+    markers: []PasteMarker,
+    tokens: []TokenRef
 }
 
 impl Snapshot {
     fn dup(&self) -> Snapshot {
-        Snapshot { text: self.text.copy(), cursor: self.cursor, markers: self.markers.copy(), tokens: self.tokens.copy() }
+        Snapshot { text: self.text.clone(), cursor: self.cursor, markers: self.markers.clone(), tokens: self.tokens.clone() }
     }
 }
 
@@ -736,25 +737,25 @@ impl Snapshot {
 // is kept once in `pool`, so an image is never copied per step.
 pub struct ComposerUndo {
     baseline: Snapshot,
-    back: Snapshot[],
-    forward: Snapshot[],
+    back: []Snapshot,
+    forward: []Snapshot,
     // The kind and time of the last checkpoint; a step after undo/redo never coalesces.
     last: EditKind,
     last_ms: u64,
     coalescing: bool,
-    pool: Attachment[]
+    pool: []Attachment
 }
 
 impl ComposerUndo {
     pub fn new() -> ComposerUndo {
         ComposerUndo {
-            baseline: Snapshot { text: u8[], cursor: 0, markers: PasteMarker[], tokens: TokenRef[] },
-            back: Snapshot[],
-            forward: Snapshot[],
+            baseline: Snapshot { text: []u8(), cursor: 0, markers: []PasteMarker(), tokens: []TokenRef() },
+            back: []Snapshot(),
+            forward: []Snapshot(),
             last: .Discrete,
             last_ms: 0,
             coalescing: false,
-            pool: Attachment[]
+            pool: []Attachment()
         }
     }
 
@@ -764,21 +765,21 @@ impl ComposerUndo {
                 return;
             }
         }
-        self.pool.push(Attachment { kind: a.kind, number: a.number, data: a.data.copy() });
+        self.pool.push(Attachment { kind: a.kind, number: a.number, data: a.data.clone() });
     }
 
     fn recall(&self, t: &TokenRef) -> Attachment {
         for p in &self.pool {
             if (p.kind == t.kind) && (p.number == t.number) {
-                return Attachment { kind: p.kind, number: p.number, data: p.data.copy() };
+                return Attachment { kind: p.kind, number: p.number, data: p.data.clone() };
             }
         }
-        Attachment { kind: t.kind, number: t.number, data: u8[] }
+        Attachment { kind: t.kind, number: t.number, data: []u8() }
     }
 
     fn commit(&mut self, snap: Snapshot, kind: EditKind, now_ms: u64) {
         coalesce := (self.back.len() != 0) && self.coalescing && self.last.continues(kind) && (now_ms.max(self.last_ms) - self.last_ms <= UNDO_COALESCE_MS);
-        previous := self.baseline.replace(snap);
+        previous := mem::replace(&mut self.baseline, snap);
         if !coalesce {
             self.back.push(previous);
             if self.back.len() > UNDO_STEPS {
@@ -797,12 +798,12 @@ impl ComposerUndo {
 // A picker's cursor and typed filter.
 pub struct Picker {
     pub selected: u32,
-    pub filter: u8[]
+    pub filter: []u8
 }
 
 impl Picker {
     pub fn new() -> Picker {
-        Picker { selected: 0, filter: u8[] }
+        Picker { selected: 0, filter: []u8() }
     }
 }
 
@@ -828,12 +829,12 @@ pub enum OverlayModal {
 
 // The overlay stack: the top owns the keyboard and Esc pops it.
 pub struct OverlayStack {
-    pub items: OverlayModal[]
+    pub items: []OverlayModal
 }
 
 impl OverlayStack {
     pub fn new() -> OverlayStack {
-        OverlayStack { items: OverlayModal[] }
+        OverlayStack { items: []OverlayModal() }
     }
     pub fn is_open(&self) -> bool {
         self.items.len() != 0
@@ -909,8 +910,8 @@ impl IconStyle {
     }
     // The set's name followed by its microphone, settings and search glyphs, as the icon
     // choices show it.
-    pub fn preview(self) -> u8[] {
-        mut out := (if self == .NerdFont { "Nerd Font " } else if self == .Ascii { "ASCII " } else { "Unicode " }).bytes().copy();
+    pub fn preview(self) -> []u8 {
+        mut out := (if self == .NerdFont { "Nerd Font " } else if self == .Ascii { "ASCII " } else { "Unicode " }).bytes().to_vec();
         out.append(self.dictation());
         out.push(b' ');
         out.append(self.settings());
@@ -931,8 +932,8 @@ pub enum DictationStep: u8 {
 pub struct DictationSetup {
     pub step: DictationStep,
     pub selected: u64,
-    pub model: u8[],
-    pub accelerator: u8[],
+    pub model: []u8,
+    pub accelerator: []u8,
     // From the mic button recording starts once enabled; from Settings it only configures.
     pub record: bool,
     gpu: bool,
@@ -941,8 +942,8 @@ pub struct DictationSetup {
 }
 
 pub struct DictationChoice {
-    pub model: u8[],
-    pub accelerator: u8[],
+    pub model: []u8,
+    pub accelerator: []u8,
     pub icons: IconStyle,
     pub record: bool
 }
@@ -953,12 +954,12 @@ pub enum DictationSetupResult {
     Enable(DictationChoice)
 }
 
-fn dictation_models() -> u8[][] {
-    ["parakeet-v2".bytes().copy(), "parakeet-v3".bytes().copy(), "lightweight".bytes().copy()]
+fn dictation_models() -> [][]u8 {
+    ["parakeet-v2".bytes().to_vec(), "parakeet-v3".bytes().to_vec(), "lightweight".bytes().to_vec()]
 }
 
-fn dictation_accelerators() -> u8[][] {
-    ["auto".bytes().copy(), "nvidia".bytes().copy(), "vulkan".bytes().copy()]
+fn dictation_accelerators() -> [][]u8 {
+    ["auto".bytes().to_vec(), "nvidia".bytes().to_vec(), "vulkan".bytes().to_vec()]
 }
 
 impl DictationSetup {
@@ -970,7 +971,7 @@ impl DictationSetup {
                 selected = i;
             }
         }
-        DictationSetup { step: .Model, selected, model: u8[], accelerator: u8[], record, gpu, icons }
+        DictationSetup { step: .Model, selected, model: []u8(), accelerator: []u8(), record, gpu, icons }
     }
 
     pub fn title(&self) -> &static str {
@@ -989,20 +990,20 @@ impl DictationSetup {
         }
     }
 
-    pub fn options(&self) -> u8[][] {
+    pub fn options(&self) -> [][]u8 {
         match self.step {
             .Model => {
                 return [
-                    "Parakeet V2 · balanced, recommended (~609 MB)".bytes().copy(),
-                    "Parakeet V3 · newest, most accurate (~644 MB)".bytes().copy(),
-                    "Lightweight · faster CTC decoding (~582 MB)".bytes().copy()
+                    "Parakeet V2 · balanced, recommended (~609 MB)".bytes().to_vec(),
+                    "Parakeet V3 · newest, most accurate (~644 MB)".bytes().to_vec(),
+                    "Lightweight · faster CTC decoding (~582 MB)".bytes().to_vec()
                 ];
             },
             .Accelerator => {
                 return [
-                    "Automatic · CPU on this platform".bytes().copy(),
-                    "NVIDIA GPU · CUDA 12 (~891 MB)".bytes().copy(),
-                    "GPU · Vulkan, cross-vendor (~35 MB)".bytes().copy()
+                    "Automatic · CPU on this platform".bytes().to_vec(),
+                    "NVIDIA GPU · CUDA 12 (~891 MB)".bytes().to_vec(),
+                    "GPU · Vulkan, cross-vendor (~35 MB)".bytes().to_vec()
                 ];
             },
             .Icons => { return [IconStyle::NerdFont.preview(), IconStyle::Unicode.preview()]; }
@@ -1016,24 +1017,24 @@ impl DictationSetup {
         }
         match self.step {
             .Model => {
-                self.model = dictation_models()[index].copy();
+                self.model = dictation_models()[index].clone();
                 if self.gpu {
                     self.step = .Accelerator;
                     self.selected = 0;
                 } else {
-                    self.accelerator = "auto".bytes().copy();
+                    self.accelerator = "auto".bytes().to_vec();
                     self.open_icons();
                 }
                 return .Pending;
             },
             .Accelerator => {
-                self.accelerator = dictation_accelerators()[index].copy();
+                self.accelerator = dictation_accelerators()[index].clone();
                 self.open_icons();
                 return .Pending;
             },
             .Icons => {
                 icons := if index == 0 { IconStyle::NerdFont } else { IconStyle::Unicode };
-                return .Enable(DictationChoice { model: self.model.copy(), accelerator: self.accelerator.copy(), icons, record: self.record });
+                return .Enable(DictationChoice { model: self.model.clone(), accelerator: self.accelerator.clone(), icons, record: self.record });
             }
         }
     }
@@ -1086,12 +1087,12 @@ pub struct ViewportState {
     // Drag-to-copy selection, anchored to transcript entries so it survives rewrap.
     pub selection: tui_select::TextSelection?,
     // Rebuilt by the renderer each frame; the last region pushed wins on overlap.
-    hit_map: HitRegion[]
+    hit_map: []HitRegion
 }
 
 impl ViewportState {
     pub fn new(cols: u16, rows: u16) -> ViewportState {
-        ViewportState { cols, rows, scroll: 0, follow_tail: true, content_lines: 0, selection: None, hit_map: HitRegion[] }
+        ViewportState { cols, rows, scroll: 0, follow_tail: true, content_lines: 0, selection: None, hit_map: []HitRegion() }
     }
 
     pub fn max_scroll(&self) -> u64 {

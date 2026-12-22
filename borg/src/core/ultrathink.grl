@@ -23,9 +23,9 @@ pub fn is_ultrathink_model(model: &str) -> bool {
 // max, where the turn stays as it is. An empty effort is Claude's default (medium).
 pub fn effective_ultrathink_effort(current: &str) -> string {
     if (current == "xhigh") || (current == "max") {
-        return current.text();
+        return current.to_string();
     }
-    "xhigh".text()
+    "xhigh".to_string()
 }
 
 // A byte range of the prompt text.
@@ -35,14 +35,14 @@ $copy pub struct TextRange {
 }
 
 // Characters outside the text read as NUL, which is neither word-like nor any delimiter tested here.
-fn at(chars: &char[], index: u64) -> char {
+fn at(chars: &[char], index: u64) -> char {
     if index < chars.len() {
         return chars[index];
     }
     '\0'
 }
 
-fn before(chars: &char[], index: u64) -> char {
+fn before(chars: &[char], index: u64) -> char {
     if index == 0 {
         return '\0';
     }
@@ -75,7 +75,7 @@ fn closer(opener: char) -> char {
 
 // Whether `c` opens a quoted or bracketed span: `<` before a tag-like character, an apostrophe not
 // inside a word, or one of `` ` " { [ ( ``.
-fn opens(chars: &char[], index: u64) -> bool {
+fn opens(chars: &[char], index: u64) -> bool {
     c := chars[index];
     if c == '<' {
         next := at(chars, index + 1);
@@ -90,15 +90,15 @@ fn opens(chars: &char[], index: u64) -> bool {
 // Byte ranges of the keyword in `text`, by Claude Code's rule: a whole word in any case, not in a
 // slash command, not inside closed quotes or brackets, and not part of something that looks like
 // a path or file name.
-pub fn ultrathink_ranges(text: &str) -> TextRange[] {
+pub fn ultrathink_ranges(text: &str) -> []TextRange {
     word := "ultrathink".bytes();
     bytes := text.bytes();
-    mut found := TextRange[];
+    mut found := []TextRange();
     if bytes.starts_with("/") || !bytes.to_lower().contains(word) {
         return found;
     }
-    mut offsets := u64[];
-    mut chars := char[];
+    mut offsets := []u64();
+    mut chars := []char();
     for (offset, c) in bytes.char_indices() {
         offsets.push(offset);
         chars.push(c);
@@ -106,7 +106,7 @@ pub fn ultrathink_ranges(text: &str) -> TextRange[] {
     n := chars.len();
     // Quoted and bracketed spans as character index ranges; an opener that never closes quotes
     // nothing.
-    mut quoted := TextRange[];
+    mut quoted := []TextRange();
     mut open := false;
     mut opener := ' ';
     mut start: u64 = 0;

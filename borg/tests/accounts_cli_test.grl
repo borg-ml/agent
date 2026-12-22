@@ -18,10 +18,10 @@ fn check(t: &mut Tally, ok: bool, what: &str) {
     }
 }
 
-fn args(list: &[&str]) -> u8[][] {
-    mut out := u8[][];
+fn args(list: &[&str]) -> [][]u8 {
+    mut out := [][]u8();
     for s in list {
-        out.push(s.bytes().copy());
+        out.push(s.bytes().to_vec());
     }
     out
 }

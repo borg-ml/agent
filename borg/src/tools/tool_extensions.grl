@@ -16,21 +16,21 @@ pub enum TomlValue {
     Int(i64),
     Float(f64),
     Bool(bool),
-    Array(TomlValue[]),
+    Array([]TomlValue),
     // Inline tables inside arrays; every other table is flattened into `TomlDoc.entries`.
-    Table(TomlEntry[])
+    Table([]TomlEntry)
 }
 
 // One leaf value at its full dotted path.
 pub struct TomlEntry {
-    pub path: string[],
+    pub path: []string,
     pub value: TomlValue
 }
 
 // Leaf values in document order plus every table path a `[header]` declared.
 pub struct TomlDoc {
-    pub entries: TomlEntry[],
-    tables: string[][]
+    pub entries: []TomlEntry,
+    tables: [][]string
 }
 
 pub struct TomlError {
@@ -122,8 +122,8 @@ fn is_bare(c: u8) -> bool {
         || (c == '-')
 }
 
-fn parse_key(text: &[u8], cur: &mut Cursor) -> TomlError!string[] {
-    mut parts := string[];
+fn parse_key(text: &[u8], cur: &mut Cursor) -> TomlError![]string {
+    mut parts := []string();
     loop {
         skip_ws(text, cur);
         c := peek(text, cur);
@@ -139,7 +139,7 @@ fn parse_key(text: &[u8], cur: &mut Cursor) -> TomlError!string[] {
             if cur.pos == start {
                 return terr(cur, "expected a key");
             }
-            parts.push(text[start..cur.pos].text());
+            parts.push(text[start..cur.pos].to_text_lossy());
         }
         skip_ws(text, cur);
         if peek(text, cur) != '.' {
@@ -162,7 +162,7 @@ fn hex_digit(c: u8) -> u64? {
     None
 }
 
-fn parse_escape(text: &[u8], cur: &mut Cursor, out: &mut u8[]) -> TomlError!() {
+fn parse_escape(text: &[u8], cur: &mut Cursor, out: &mut []u8) -> TomlError!() {
     cur.pos += 1;
     c := peek(text, cur);
     cur.pos += 1;
@@ -195,7 +195,7 @@ fn parse_escape(text: &[u8], cur: &mut Cursor, out: &mut u8[]) -> TomlError!() {
             }
             mut cp: u64 = 0;
             for i in n {
-                let Some(d) = hex_digit(peek(text, cur)) else {
+                Some(d) := hex_digit(peek(text, cur)) else {
                     return terr(cur, "invalid unicode escape");
                 };
                 cp = cp * 16 + d;
@@ -217,11 +217,11 @@ fn string_char_ok(c: u8) -> bool {
     ((c >= b' ') && (c != 127)) || (c == '\t')
 }
 
-fn validated(bytes: u8[], cur: &Cursor) -> TomlError!string {
+fn validated(bytes: []u8, cur: &Cursor) -> TomlError!string {
     if !bytes.is_utf8() {
         return terr(cur, "invalid UTF-8 in string");
     }
-    bytes.text()
+    bytes.to_text_lossy()
 }
 
 fn parse_basic_string(text: &[u8], cur: &mut Cursor) -> TomlError!string {
@@ -232,7 +232,7 @@ fn parse_basic_string(text: &[u8], cur: &mut Cursor) -> TomlError!string {
     } else {
         cur.pos += 1;
     }
-    mut out := u8[];
+    mut out := []u8();
     loop {
         if cur.pos >= text.len() {
             return terr(cur, "unterminated string");
@@ -292,7 +292,7 @@ fn parse_literal_string(text: &[u8], cur: &mut Cursor) -> TomlError!string {
     } else {
         cur.pos += 1;
     }
-    mut out := u8[];
+    mut out := []u8();
     loop {
         if cur.pos >= text.len() {
             return terr(cur, "unterminated string");
@@ -352,7 +352,7 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
         _ => {}
     }
     // Underscores only between two digits.
-    mut digits := u8[];
+    mut digits := []u8();
     for i, c in raw {
         if c == '_' {
             ok := (i > 0) && (i + 1 < raw.len()) && (hex_digit(raw[i - 1]) != None) && (
@@ -376,7 +376,7 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
         }
         mut v: u64 = 0;
         for c in &digits[2..] {
-            let Some(d) = hex_digit(c) else {
+            Some(d) := hex_digit(c) else {
                 return terr(cur, "invalid number");
             };
             if (d >= base) || (v > (i64::MAX.u64() - d) / base) {
@@ -397,16 +397,16 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
         return terr(cur, "invalid number");
     }
     if digits.contains(b".") || digits.contains(b"e") || digits.contains(b"E") {
-        if let Some(f) = digits.parse_f64() {
+        if Some(f) := digits.parse_f64() {
             return TomlValue::Float(f);
         }
         return terr(cur, "invalid float");
     }
-    mut signed := digits.copy();
+    mut signed := digits.clone();
     if signed[0] == '+' {
-        signed = digits[1..].copy();
+        signed = digits[1..].to_vec();
     }
-    if let Some(n) = signed.parse_i64() {
+    if Some(n) := signed.parse_i64() {
         return TomlValue::Int(n);
     }
     terr(cur, "invalid integer")
@@ -435,7 +435,7 @@ fn parse_value(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
     }
     if c == '[' {
         cur.pos += 1;
-        mut items := TomlValue[];
+        mut items := []TomlValue();
         loop {
             skip_ws_lines(text, cur)?;
             if peek(text, cur) == ']' {
@@ -453,7 +453,7 @@ fn parse_value(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
     }
     if c == '{' {
         cur.pos += 1;
-        mut members := TomlEntry[];
+        mut members := []TomlEntry();
         skip_ws(text, cur);
         if peek(text, cur) == '}' {
             cur.pos += 1;
@@ -485,7 +485,7 @@ fn parse_value(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
     terr(cur, "expected a value")
 }
 
-fn is_prefix(short: &string[], long: &string[]) -> bool {
+fn is_prefix(short: &[string], long: &[string]) -> bool {
     if short.len() > long.len() {
         return false;
     }
@@ -497,21 +497,21 @@ fn is_prefix(short: &string[], long: &string[]) -> bool {
     true
 }
 
-fn concat_path(base: &string[], key: &string[]) -> string[] {
-    mut out := string[];
+fn concat_path(base: &[string], key: &[string]) -> []string {
+    mut out := []string();
     for p in base {
-        out.push(p.text());
+        out.push(p.to_text_lossy());
     }
     for p in key {
-        out.push(p.text());
+        out.push(p.to_text_lossy());
     }
     out
 }
 
 // Adds a leaf, flattening inline tables; duplicate keys and key/table conflicts are errors.
 fn add_entry(
-    entries: &mut TomlEntry[],
-    path: string[],
+    entries: &mut []TomlEntry,
+    path: []string,
     value: TomlValue,
     cur: &Cursor
 ) -> TomlError!() {
@@ -550,8 +550,8 @@ pub fn parse_toml(text: &[u8]) -> TomlError!TomlDoc {
     if !text.is_utf8() {
         return terr(&cur, "document is not valid UTF-8");
     }
-    mut doc := TomlDoc { entries: TomlEntry[], tables: string[][] };
-    mut table := string[];
+    mut doc := TomlDoc { entries: []TomlEntry(), tables: [][]string() };
+    mut table := []string();
     loop {
         skip_ws_lines(text, &mut cur)?;
         if cur.pos >= text.len() {
@@ -583,7 +583,7 @@ pub fn parse_toml(text: &[u8]) -> TomlError!TomlDoc {
                     };
                 }
             }
-            doc.tables.push(concat_path(&path, &string[]));
+            doc.tables.push(concat_path(&path, &[]string()));
             table = path;
             end_line(text, &mut cur)?;
             continue;
@@ -623,7 +623,7 @@ impl TomlDoc {
 fn copy_value(v: &TomlValue) -> TomlValue {
     match v {
         .Str(s) => {
-            return TomlValue::Str(s.text());
+            return TomlValue::Str(s.to_text_lossy());
         },
         .Int(n) => {
             return TomlValue::Int(n);
@@ -635,17 +635,17 @@ fn copy_value(v: &TomlValue) -> TomlValue {
             return TomlValue::Bool(b);
         },
         .Array(items) => {
-            mut out := TomlValue[];
+            mut out := []TomlValue();
             for item in items {
                 out.push(copy_value(item));
             }
             return TomlValue::Array(out);
         },
         .Table(members) => {
-            mut out := TomlEntry[];
+            mut out := []TomlEntry();
             for m in members {
                 out.push(
-                    TomlEntry { path: concat_path(&m.path, &string[]), value: copy_value(&m.value) }
+                    TomlEntry { path: concat_path(&m.path, &[]string()), value: copy_value(&m.value) }
                 );
             }
             return TomlValue::Table(out);
@@ -656,7 +656,7 @@ fn copy_value(v: &TomlValue) -> TomlValue {
 fn toml_to_json(v: &TomlValue) -> json::Value {
     match v {
         .Str(s) => {
-            return json::Value::Str(s.text());
+            return json::Value::Str(s.to_text_lossy());
         },
         .Int(n) => {
             return json::Value::Int(n);
@@ -668,7 +668,7 @@ fn toml_to_json(v: &TomlValue) -> json::Value {
             return json::Value::Bool(b);
         },
         .Array(items) => {
-            mut out := json::Value[];
+            mut out := []json::Value();
             for item in items {
                 out.push(toml_to_json(item));
             }
@@ -681,9 +681,9 @@ fn toml_to_json(v: &TomlValue) -> json::Value {
 }
 
 // The nested object for entries below `depth` path segments, keys in first-appearance order.
-fn entries_to_json(entries: &TomlEntry[], depth: u64) -> json::Value {
-    mut members := json::Member[];
-    mut done := string[];
+fn entries_to_json(entries: &[TomlEntry], depth: u64) -> json::Value {
+    mut members := []json::Member();
+    mut done := []string();
     for e in entries {
         key := &e.path[depth];
         mut seen := false;
@@ -695,20 +695,20 @@ fn entries_to_json(entries: &TomlEntry[], depth: u64) -> json::Value {
         if seen {
             continue;
         }
-        done.push(key.text());
+        done.push(key.to_text_lossy());
         if e.path.len() == depth + 1 {
-            members.push(json::Member { key: key.text(), value: toml_to_json(&e.value) });
+            members.push(json::Member { key: key.to_text_lossy(), value: toml_to_json(&e.value) });
             continue;
         }
-        mut sub := TomlEntry[];
+        mut sub := []TomlEntry();
         for f in entries {
             if (f.path.len() > depth + 1) && (f.path[depth] == key) {
                 sub.push(
-                    TomlEntry { path: concat_path(&f.path, &string[]), value: copy_value(&f.value) }
+                    TomlEntry { path: concat_path(&f.path, &[]string()), value: copy_value(&f.value) }
                 );
             }
         }
-        members.push(json::Member { key: key.text(), value: entries_to_json(&sub, depth + 1) });
+        members.push(json::Member { key: key.to_text_lossy(), value: entries_to_json(&sub, depth + 1) });
     }
     json::Value::Object(members)
 }
@@ -767,9 +767,9 @@ pub struct ConfigField {
 pub struct McpServer {
     pub name: string,
     pub command: string,
-    pub args: string[],
-    pub env: KeyValue[],
-    pub allowed_tools: string[]
+    pub args: []string,
+    pub env: []KeyValue,
+    pub allowed_tools: []string
 }
 
 pub struct Workflow {
@@ -778,7 +778,7 @@ pub struct Workflow {
     pub description: string?,
     pub runtime: WorkflowRuntime,
     pub command: string?,
-    pub args: string[]
+    pub args: []string
 }
 
 pub struct NativeLibrary {
@@ -823,17 +823,17 @@ pub struct ApiCommand {
 
 pub struct ApiKeybinding {
     pub action: string,
-    pub chords: string[]
+    pub chords: []string
 }
 
 pub struct Api {
     pub version: i64,
-    pub tools: ApiTool[],
-    pub transforms: ApiTransform[],
-    pub hooks: ApiHook[],
-    pub commands: ApiCommand[],
-    pub aliases: KeyValue[],
-    pub keybindings: ApiKeybinding[]
+    pub tools: []ApiTool,
+    pub transforms: []ApiTransform,
+    pub hooks: []ApiHook,
+    pub commands: []ApiCommand,
+    pub aliases: []KeyValue,
+    pub keybindings: []ApiKeybinding
 }
 
 pub struct Manifest {
@@ -844,13 +844,13 @@ pub struct Manifest {
     pub enabled: bool,
     pub runtime_access: RuntimeAccess,
     pub borg_version: string?,
-    required_capabilities: string[],
-    pub skill_roots: string[],
-    pub command_roots: string[],
-    pub dependencies: KeyValue[],
-    pub config: ConfigField[],
-    pub mcp: McpServer[],
-    pub workflows: Workflow[],
+    required_capabilities: []string,
+    pub skill_roots: []string,
+    pub command_roots: []string,
+    pub dependencies: []KeyValue,
+    pub config: []ConfigField,
+    pub mcp: []McpServer,
+    pub workflows: []Workflow,
     pub native: NativeLibrary?,
     pub api: Api
 }
@@ -864,8 +864,8 @@ fn merr(message: string) -> ManifestError {
 }
 
 // `*` matches one segment, `**` any remainder (free-form subtrees such as input_schema).
-fn schema_patterns() -> string[] {
-    string[
+fn schema_patterns() -> []string {
+    []string[
         "manifest_version",
         "id",
         "name",
@@ -919,7 +919,7 @@ fn schema_patterns() -> string[] {
 }
 
 // `table`: the path is a `[header]`, which may stop above a pattern's leaf.
-fn pattern_matches(pattern: &[u8], path: &string[], table: bool) -> bool {
+fn pattern_matches(pattern: &[u8], path: &[string], table: bool) -> bool {
     segs := pattern.split_byte('.');
     for i, s in &segs {
         if s == "**" {
@@ -935,7 +935,7 @@ fn pattern_matches(pattern: &[u8], path: &string[], table: bool) -> bool {
     segs.len() == path.len()
 }
 
-fn known_path(path: &string[], table: bool) -> bool {
+fn known_path(path: &[string], table: bool) -> bool {
     for p in schema_patterns() {
         if pattern_matches(p.bytes(), path, table) {
             return true;
@@ -1009,10 +1009,10 @@ fn safe_relative(s: &[u8]) -> bool {
 // MAJOR.MINOR.PATCH[-pre][+build], numeric parts without leading zeros.
 fn parse_semver(s: &[u8]) -> (u64, u64, u64)? {
     mut core := s;
-    if let Some(plus) = core.find(b"+") {
+    if Some(plus) := core.find(b"+") {
         core = &core[..plus];
     }
-    if let Some(dash) = core.find(b"-") {
+    if Some(dash) := core.find(b"-") {
         if dash + 1 >= core.len() {
             return None;
         }
@@ -1022,7 +1022,7 @@ fn parse_semver(s: &[u8]) -> (u64, u64, u64)? {
     if parts.len() != 3 {
         return None;
     }
-    mut nums := u64[];
+    mut nums := []u64();
     for p in &parts {
         if (p.len() == 0) || ((p.len() > 1) && (p[0] == '0')) {
             return None;
@@ -1060,10 +1060,10 @@ fn parse_comparator(raw: &[u8]) -> Comparator? {
         return Comparator { op: '*', major: 0, minor: 0, patch: 0, parts: 0 };
     }
     mut core := s;
-    if let Some(dash) = core.find(b"-") {
+    if Some(dash) := core.find(b"-") {
         core = &core[..dash];
     }
-    mut nums := u64[];
+    mut nums := []u64();
     for p in core.split_byte('.') {
         if (p == "*") || (p == "x") || (p == "X") {
             break;
@@ -1160,13 +1160,13 @@ fn valid_version_req(req: &[u8]) -> bool {
 
 fn str_value(v: (&TomlValue)?, path: &[u8]) -> ManifestError!string? {
     mut out: string? = None;
-    if let Some(x) = v {
+    if Some(x) := v {
         match x {
             .Str(s) => {
-                out = s.text();
+                out = s.to_text_lossy();
             },
             _ => {
-                return merr(f"`{path.text()}` must be a string");
+                return merr(f"`{path.to_text_lossy()}` must be a string");
             }
         }
     }
@@ -1178,21 +1178,21 @@ fn opt_str(doc: &TomlDoc, path: &[u8]) -> ManifestError!string? {
 }
 
 fn req_str(doc: &TomlDoc, path: &[u8]) -> ManifestError!string {
-    let Some(s) = opt_str(doc, path)? else {
-        return merr(f"missing required field `{path.text()}`");
+    Some(s) := opt_str(doc, path)? else {
+        return merr(f"missing required field `{path.to_text_lossy()}`");
     };
     s
 }
 
 fn str_or(doc: &TomlDoc, path: &[u8], fallback: &str) -> ManifestError!string {
-    let Some(s) = opt_str(doc, path)? else {
+    Some(s) := opt_str(doc, path)? else {
         return fallback.to_string();
     };
     s
 }
 
 fn bool_or(doc: &TomlDoc, path: &[u8], fallback: bool) -> ManifestError!bool {
-    let Some(v) = doc.get(path) else {
+    Some(v) := doc.get(path) else {
         return fallback;
     };
     match v {
@@ -1200,13 +1200,13 @@ fn bool_or(doc: &TomlDoc, path: &[u8], fallback: bool) -> ManifestError!bool {
             return b;
         },
         _ => {
-            return merr(f"`{path.text()}` must be a boolean");
+            return merr(f"`{path.to_text_lossy()}` must be a boolean");
         }
     }
 }
 
 fn int_or(doc: &TomlDoc, path: &[u8], fallback: i64) -> ManifestError!i64 {
-    let Some(v) = doc.get(path) else {
+    Some(v) := doc.get(path) else {
         return fallback;
     };
     match v {
@@ -1214,14 +1214,14 @@ fn int_or(doc: &TomlDoc, path: &[u8], fallback: i64) -> ManifestError!i64 {
             return n;
         },
         _ => {
-            return merr(f"`{path.text()}` must be an integer");
+            return merr(f"`{path.to_text_lossy()}` must be an integer");
         }
     }
 }
 
-fn str_list(doc: &TomlDoc, path: &[u8]) -> ManifestError!string[] {
-    mut out := string[];
-    let Some(v) = doc.get(path) else {
+fn str_list(doc: &TomlDoc, path: &[u8]) -> ManifestError![]string {
+    mut out := []string();
+    Some(v) := doc.get(path) else {
         return out;
     };
     match v {
@@ -1229,23 +1229,23 @@ fn str_list(doc: &TomlDoc, path: &[u8]) -> ManifestError!string[] {
             for item in items {
                 match item {
                     .Str(s) => {
-                        out.push(s.text());
+                        out.push(s.to_text_lossy());
                     },
                     _ => {
-                        return merr(f"`{path.text()}` must be an array of strings");
+                        return merr(f"`{path.to_text_lossy()}` must be an array of strings");
                     }
                 }
             }
             return out;
         },
         _ => {
-            return merr(f"`{path.text()}` must be an array of strings");
+            return merr(f"`{path.to_text_lossy()}` must be an array of strings");
         }
     }
 }
 
 // The first `n` segments joined by `.`.
-fn dotted(path: &string[], n: u64) -> string {
+fn dotted(path: &[string], n: u64) -> string {
     mut out := "".to_string();
     for i in n {
         if i > 0 {
@@ -1256,7 +1256,7 @@ fn dotted(path: &string[], n: u64) -> string {
     out
 }
 
-fn add_name(out: &mut string[], path: &string[], prefix: &[u8], depth: u64) {
+fn add_name(out: &mut []string, path: &[string], prefix: &[u8], depth: u64) {
     if (path.len() <= depth) || (dotted(path, depth) != prefix) {
         return;
     }
@@ -1266,13 +1266,13 @@ fn add_name(out: &mut string[], path: &string[], prefix: &[u8], depth: u64) {
             return;
         }
     }
-    out.push(name.text());
+    out.push(name.to_text_lossy());
 }
 
 // Distinct names at `prefix.<name>`, in document order (leaf entries and header tables).
-fn names(doc: &TomlDoc, prefix: &[u8]) -> string[] {
+fn names(doc: &TomlDoc, prefix: &[u8]) -> []string {
     depth := prefix.split_byte('.').len();
-    mut out := string[];
+    mut out := []string();
     for e in &doc.entries {
         add_name(&mut out, &e.path, prefix, depth);
     }
@@ -1282,24 +1282,24 @@ fn names(doc: &TomlDoc, prefix: &[u8]) -> string[] {
     out
 }
 
-fn string_map(doc: &TomlDoc, prefix: &[u8]) -> ManifestError!KeyValue[] {
-    mut out := KeyValue[];
+fn string_map(doc: &TomlDoc, prefix: &[u8]) -> ManifestError![]KeyValue {
+    mut out := []KeyValue();
     for name in names(doc, prefix) {
-        path := f"{prefix.text()}.{name}";
+        path := f"{prefix.to_text_lossy()}.{name}";
         out.push(KeyValue { key: name, value: req_str(doc, path.bytes())? });
     }
     out
 }
 
 // Entries strictly below `prefix`, with paths relative to it.
-fn subtree(doc: &TomlDoc, prefix: &[u8]) -> TomlEntry[] {
+fn subtree(doc: &TomlDoc, prefix: &[u8]) -> []TomlEntry {
     depth := prefix.split_byte('.').len();
-    mut out := TomlEntry[];
+    mut out := []TomlEntry();
     for e in &doc.entries {
         if (e.path.len() > depth) && (dotted(&e.path, depth) == prefix) {
-            mut rel := string[];
+            mut rel := []string();
             for p in &e.path[depth..] {
-                rel.push(p.text());
+                rel.push(p.to_text_lossy());
             }
             out.push(TomlEntry { path: rel, value: copy_value(&e.value) });
         }
@@ -1319,7 +1319,7 @@ fn parse_access(s: &[u8]) -> ManifestError!RuntimeAccess {
             return RuntimeAccess::Native;
         },
         _ => {
-            return merr(f"unknown runtime_access `{s.text()}`");
+            return merr(f"unknown runtime_access `{s.to_text_lossy()}`");
         }
     }
 }
@@ -1336,7 +1336,7 @@ fn parse_effect(s: &[u8]) -> ManifestError!EffectClass {
             return EffectClass::AtMostOnce;
         },
         _ => {
-            return merr(f"unknown effect `{s.text()}`");
+            return merr(f"unknown effect `{s.to_text_lossy()}`");
         }
     }
 }
@@ -1353,7 +1353,7 @@ fn parse_scope(s: &[u8]) -> ManifestError!ApiScope {
             return ApiScope::User;
         },
         _ => {
-            return merr(f"unknown scope `{s.text()}`");
+            return merr(f"unknown scope `{s.to_text_lossy()}`");
         }
     }
 }
@@ -1379,7 +1379,7 @@ fn parse_runtime(s: &[u8]) -> ManifestError!WorkflowRuntime {
             return WorkflowRuntime::Shell;
         },
         _ => {
-            return merr(f"unknown workflow runtime `{s.text()}`");
+            return merr(f"unknown workflow runtime `{s.to_text_lossy()}`");
         }
     }
 }
@@ -1424,14 +1424,14 @@ fn capability_known(c: &[u8]) -> bool {
 }
 
 // Only `${extension_dir}`, `${config.<declared key>}` and `${env.<NAME>}`; NUL is forbidden.
-fn validate_template(input: &[u8], config: &ConfigField[]) -> ManifestError!() {
+fn validate_template(input: &[u8], config: &[ConfigField]) -> ManifestError!() {
     if input.contains(b"\x00") {
         return merr("template contains NUL".to_string());
     }
     mut pos: u64 = 0;
-    while let Some(rel) = input[pos..].find(b"${") {
+    while Some(rel) := input[pos..].find(b"${") {
         start := pos + rel + 2;
-        let Some(len) = input[start..].find(b"}") else {
+        Some(len) := input[start..].find(b"}") else {
             return merr("unterminated Blu template variable".to_string());
         };
         var := &input[start..start + len];
@@ -1444,21 +1444,21 @@ fn validate_template(input: &[u8], config: &ConfigField[]) -> ManifestError!() {
                 }
             }
             if !declared {
-                return merr(f"template references unknown setting `{key.text()}`");
+                return merr(f"template references unknown setting `{key.to_text_lossy()}`");
             }
         } else if var.starts_with(b"env.") {
             if !valid_env_name(&var[4..]) {
-                return merr(f"invalid environment variable `{var[4..].text()}`");
+                return merr(f"invalid environment variable `{var[4..].to_text_lossy()}`");
             }
         } else if var != "extension_dir" {
-            return merr(f"unknown Blu template variable `{var.text()}`");
+            return merr(f"unknown Blu template variable `{var.to_text_lossy()}`");
         }
         pos = start + len + 1;
     }
     ()
 }
 
-fn workflow_declared(workflows: &Workflow[], name: &[u8]) -> bool {
+fn workflow_declared(workflows: &[Workflow], name: &[u8]) -> bool {
     for w in workflows {
         if w.name == name {
             return true;
@@ -1470,21 +1470,21 @@ fn workflow_declared(workflows: &Workflow[], name: &[u8]) -> bool {
 fn api_description(doc: &TomlDoc, path: &[u8]) -> ManifestError!string {
     d := req_str(doc, path)?;
     if (d.len() == 0) || (d.len() > MAX_DESCRIPTION_BYTES) {
-        return merr(f"`{path.text()}` must be 1..4096 bytes");
+        return merr(f"`{path.to_text_lossy()}` must be 1..4096 bytes");
     }
     d
 }
 
 fn check_api_name(kind: &str, name: &[u8]) -> ManifestError!() {
     if !valid_api_name(name) {
-        return merr(f"invalid {kind} name `{name.text()}`");
+        return merr(f"invalid {kind} name `{name.to_text_lossy()}`");
     }
     ()
 }
 
 fn toml_scalar_string(v: &TomlValue) -> string {
     match v {
-        .Str(s) => s.bytes().text(),
+        .Str(s) => s.bytes().to_text_lossy(),
         .Int(n) => f"{n}",
         .Float(x) => f"{x}",
         .Bool(b) => if b { "true".to_string() } else { "false".to_string() },
@@ -1531,8 +1531,8 @@ fn config_default_ok(kind: &[u8], v: &TomlValue) -> bool {
     }
 }
 
-fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
-    mut config := ConfigField[];
+fn parse_config(doc: &TomlDoc) -> ManifestError![]ConfigField {
+    mut config := []ConfigField();
     for key in names(doc, b"config") {
         if !valid_id(&key) {
             return merr(f"invalid extension setting name `{key}`");
@@ -1547,7 +1547,7 @@ fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
             return merr(f"setting `{key}` has unsupported type `{kind}`");
         }
         mut default_value: string? = None;
-        if let Some(d) = doc.get(f"{base}.default".bytes()) {
+        if Some(d) := doc.get(f"{base}.default".bytes()) {
             if !config_default_ok(&kind, d) {
                 return merr(f"setting `{key}` default must be {kind}");
             }
@@ -1555,7 +1555,7 @@ fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
         }
         config.push(
             ConfigField {
-                key: key.text(),
+                key: key.to_text_lossy(),
                 kind,
                 description: opt_str(doc, f"{base}.description".bytes())?,
                 required: bool_or(doc, f"{base}.required".bytes(), false)?,
@@ -1567,8 +1567,8 @@ fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
     config
 }
 
-fn parse_mcp(doc: &TomlDoc, config: &ConfigField[]) -> ManifestError!McpServer[] {
-    mut out := McpServer[];
+fn parse_mcp(doc: &TomlDoc, config: &[ConfigField]) -> ManifestError![]McpServer {
+    mut out := []McpServer();
     for name in names(doc, b"mcp") {
         base := f"mcp.{name}";
         command := req_str(doc, f"{base}.command".bytes())?;
@@ -1597,8 +1597,8 @@ fn parse_mcp(doc: &TomlDoc, config: &ConfigField[]) -> ManifestError!McpServer[]
     out
 }
 
-fn parse_workflows(doc: &TomlDoc, config: &ConfigField[]) -> ManifestError!Workflow[] {
-    mut out := Workflow[];
+fn parse_workflows(doc: &TomlDoc, config: &[ConfigField]) -> ManifestError![]Workflow {
+    mut out := []Workflow();
     for name in names(doc, b"workflows") {
         base := f"workflows.{name}";
         entrypoint := req_str(doc, f"{base}.entrypoint".bytes())?;
@@ -1659,12 +1659,12 @@ fn parse_native(doc: &TomlDoc) -> ManifestError!NativeLibrary? {
     found
 }
 
-fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
+fn parse_api(doc: &TomlDoc, workflows: &[Workflow]) -> ManifestError!Api {
     version := int_or(doc, b"api.version", 0)?;
     if (version != 0) && (version != 1) {
         return merr("api.version must be 0 or 1".to_string());
     }
-    mut tools := ApiTool[];
+    mut tools := []ApiTool();
     for name in names(doc, b"api.tools") {
         check_api_name("tool", &name)?;
         base := f"api.tools.{name}";
@@ -1691,7 +1691,7 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
             }
         );
     }
-    mut transforms := ApiTransform[];
+    mut transforms := []ApiTransform();
     for name in names(doc, b"api.transforms") {
         check_api_name("transform", &name)?;
         base := f"api.transforms.{name}";
@@ -1706,7 +1706,7 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
         scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
         transforms.push(ApiTransform { name, append_system_prompt, append_context, scope });
     }
-    mut hooks := ApiHook[];
+    mut hooks := []ApiHook();
     for name in names(doc, b"api.hooks") {
         check_api_name("hook", &name)?;
         base := f"api.hooks.{name}";
@@ -1723,7 +1723,7 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
         scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
         hooks.push(ApiHook { name, event, workflow, matcher, effect, scope });
     }
-    mut commands := ApiCommand[];
+    mut commands := []ApiCommand();
     for name in names(doc, b"api.commands") {
         check_api_name("command", &name)?;
         base := f"api.commands.{name}";
@@ -1745,21 +1745,21 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
             return merr(f"command alias `{a.key}` must target a slash command starting with `/`");
         }
     }
-    mut keybindings := ApiKeybinding[];
+    mut keybindings := []ApiKeybinding();
     for action in names(doc, b"api.keybindings") {
         if !valid_id(&action) {
             return merr(f"invalid keybinding action `{action}`");
         }
         kpath := f"api.keybindings.{action}";
-        mut chords := string[];
-        if let Some(v) = doc.get(kpath.bytes()) {
+        mut chords := []string();
+        if Some(v) := doc.get(kpath.bytes()) {
             match v {
                 .Str(s) => {
                     t := s.bytes().trim();
                     if t.len() == 0 {
                         return merr(f"keybinding `{action}` chord cannot be empty");
                     }
-                    chords.push(t.text());
+                    chords.push(t.to_text_lossy());
                 },
                 .Array(items) => {
                     for it in items {
@@ -1769,7 +1769,7 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
                                 if t.len() == 0 {
                                     return merr(f"keybinding `{action}` chord cannot be empty");
                                 }
-                                chords.push(t.text());
+                                chords.push(t.to_text_lossy());
                             },
                             _ => { return merr(f"`{kpath}` must contain strings"); }
                         }
@@ -1789,10 +1789,10 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
 
 fn toml_doc(text: &[u8]) -> ManifestError!TomlDoc {
     match parse_toml(text) {
-        d: TomlDoc => {
+        Ok(d) => {
             return d;
         },
-        e: TomlError => {
+        Err(e) => {
             return merr(f"TOML line {e.line}: {e.message}");
         }
     }
@@ -1900,8 +1900,8 @@ pub fn parse_manifest(text: &[u8]) -> ManifestError!Manifest {
 }
 
 // Manifest file names in a package directory, preferred first (§7.1).
-pub fn manifest_file_names() -> string[] {
-    string["blu.toml".to_string(), "extension.toml".to_string()]
+pub fn manifest_file_names() -> []string {
+    []string["blu.toml".to_string(), "extension.toml".to_string()]
 }
 
 // Package-tree checks the schema cannot make: skill roots exist and workflow entrypoints are
@@ -1921,7 +1921,7 @@ pub fn check_package_files(m: &Manifest, package_dir: &[u8]) -> ManifestError!()
     }
     for w in &m.workflows {
         p := fs::join(package_dir, w.entrypoint.bytes());
-        let Some(data) = read_file(p.bytes()) else {
+        Some(data) := read_file(p.bytes()) else {
             return merr(f"workflow `{w.name}` entrypoint is unreadable");
         };
         if (data.len() > MAX_WORKFLOW_BYTES) || data.contains(b"\x00") {
@@ -1931,12 +1931,12 @@ pub fn check_package_files(m: &Manifest, package_dir: &[u8]) -> ManifestError!()
     ()
 }
 
-fn read_file(path: &[u8]) -> u8[]? {
+fn read_file(path: &[u8]) -> ([]u8)? {
     match fs::read(path) {
-        d: u8[] => {
+        Ok(d) => {
             return d;
         },
-        e: fs::Error => {
+        Err(e) => {
             _ := e;
             return None;
         }
@@ -1953,7 +1953,7 @@ pub enum NativeAccess: u8 {
 
 pub struct HostPolicy {
     pub borg_version: string,
-    pub capabilities: string[],
+    pub capabilities: []string,
     pub project_access: RuntimeAccess,
     pub default_access: RuntimeAccess,
     pub allow_project_mcp: bool,
@@ -2020,16 +2020,16 @@ pub fn activate(m: &Manifest, project: bool, host: &HostPolicy) -> Activation {
 // ---------- wire names (§7.3) ----------
 
 pub fn tool_wire_name(id: &[u8], tool: &[u8]) -> string {
-    f"ext__{id.text()}__{tool.text()}"
+    f"ext__{id.to_text_lossy()}__{tool.to_text_lossy()}"
 }
 
 pub fn mcp_server_name(id: &[u8], server: &[u8]) -> string {
-    f"{id.text()}__{server.text()}"
+    f"{id.to_text_lossy()}__{server.to_text_lossy()}"
 }
 
 // The tool wire names a package registers; duplicates are an error.
-pub fn wire_names(m: &Manifest) -> ManifestError!string[] {
-    mut out := string[];
+pub fn wire_names(m: &Manifest) -> ManifestError![]string {
+    mut out := []string();
     for t in &m.api.tools {
         out.push(tool_wire_name(&m.id, &t.name));
     }
@@ -2061,9 +2061,9 @@ fn unquote(v: &[u8]) -> string {
         ((t[0] == '"') && (t[t.len() - 1] == '"')) || ((t[0] == '\'') && (t[t.len() - 1] == '\''))
     );
     if quoted {
-        return t[1..t.len() - 1].text();
+        return t[1..t.len() - 1].to_text_lossy();
     }
-    t.text()
+    t.to_text_lossy()
 }
 
 fn is_yaml_block_scalar(v: &[u8]) -> bool {
@@ -2081,9 +2081,9 @@ pub fn parse_skill(text: &[u8], dir_name: &[u8], path: &[u8]) -> ManifestError!S
     if !text.is_utf8() {
         return merr("SKILL.md is not valid UTF-8".to_string());
     }
-    mut name := dir_name.text();
+    mut name := dir_name.to_text_lossy();
     mut desc := "Reusable agent workflow".to_string();
-    mut body := text.text();
+    mut body := text.to_text_lossy();
     lines := text.lines();
     if (lines.len() > 0) && (lines[0].trim_end() == "---") {
         mut close: u64 = 0;
@@ -2100,13 +2100,13 @@ pub fn parse_skill(text: &[u8], dir_name: &[u8], path: &[u8]) -> ManifestError!S
                 if (l.len() == 0) || (l[0] == ' ') || (l[0] == '\t') {
                     continue;
                 }
-                let Some(colon) = l.find(b":") else {
+                Some(colon) := l.find(b":") else {
                     continue;
                 };
                 key := l[..colon].trim();
                 raw := &l[colon + 1..];
                 mut value := if is_yaml_block_scalar(raw) {
-                    mut acc := u8[];
+                    mut acc := []u8();
                     while idx < close {
                         cont := &lines[idx];
                         if (cont.len() > 0) && (cont[0] != ' ') && (cont[0] != '\t') {
@@ -2121,7 +2121,7 @@ pub fn parse_skill(text: &[u8], dir_name: &[u8], path: &[u8]) -> ManifestError!S
                             acc.append(piece);
                         }
                     }
-                    acc.text()
+                    acc.to_text_lossy()
                 } else {
                     unquote(raw)
                 };
@@ -2131,21 +2131,21 @@ pub fn parse_skill(text: &[u8], dir_name: &[u8], path: &[u8]) -> ManifestError!S
                     desc = value;
                 }
             }
-            mut rest := u8[];
+            mut rest := []u8();
             for l in &lines[close + 1..] {
                 rest.append(l);
                 rest.push('\n');
             }
-            body = rest.text();
+            body = rest.to_text_lossy();
         }
     }
-    Skill { name, description: desc, path: path.text(), body }
+    Skill { name, description: desc, path: path.to_text_lossy(), body }
 }
 
 // Roots in precedence order (later overrides earlier by name): user roots, then `.agents/skills`
 // and `.borg/skills` for each directory from the git root down to cwd (`project_chain`).
-pub fn skill_roots(home: &[u8], codex_home: &[u8], project_chain: &string[]) -> string[] {
-    mut roots := string[
+pub fn skill_roots(home: &[u8], codex_home: &[u8], project_chain: &[string]) -> []string {
+    mut roots := []string[
         fs::join(home, b".agents/skills").show(),
         fs::join(home, b".borg/skills").show(),
         fs::join(home, b".codex/skills").show()
@@ -2161,7 +2161,7 @@ pub fn skill_roots(home: &[u8], codex_home: &[u8], project_chain: &string[]) -> 
 }
 
 // Adds a skill, replacing an earlier one of the same name; false when the catalog is full.
-pub fn add_skill(catalog: &mut Skill[], skill: Skill) -> bool {
+pub fn add_skill(catalog: &mut []Skill, skill: Skill) -> bool {
     for i in catalog.len() {
         if catalog[i].name == skill.name {
             catalog[i] = skill;
@@ -2176,21 +2176,21 @@ pub fn add_skill(catalog: &mut Skill[], skill: Skill) -> bool {
 }
 
 // Every `<root>/<dir>/SKILL.md`, roots in precedence order; unreadable entries are skipped.
-pub fn discover_skills(roots: &string[]) -> Skill[] {
-    mut catalog := Skill[];
+pub fn discover_skills(roots: &[string]) -> []Skill {
+    mut catalog := []Skill();
     for root in roots {
-        mut dirs := fs::list_dir(root.bytes()) ?? u8[][];
+        mut dirs := fs::list_dir(root.bytes()) ?? [][]u8();
         dirs.sort();
         for dir in &dirs {
             p := fs::join(root.bytes(), dir).join("SKILL.md");
-            let Some(data) = read_file(p.bytes()) else {
+            Some(data) := read_file(p.bytes()) else {
                 continue;
             };
             match parse_skill(&data, dir, p.bytes()) {
-                s: Skill => {
+                Ok(s) => {
                     add_skill(&mut catalog, s);
                 },
-                e: ManifestError => { _ := e; }
+                Err(e) => { _ := e; }
             }
         }
     }
@@ -2222,15 +2222,15 @@ pub struct ExtStateEntry {
     pub id: string,
     pub has_enabled: bool,
     pub enabled: bool,
-    pub config: KeyValue[]
+    pub config: []KeyValue
 }
 
 pub struct BluState {
-    pub entries: ExtStateEntry[]
+    pub entries: []ExtStateEntry
 }
 
 pub fn empty_blu_state() -> BluState {
-    BluState { entries: ExtStateEntry[] }
+    BluState { entries: []ExtStateEntry() }
 }
 
 pub fn find_state<a>(state: &a BluState, id: &[u8]) -> (&a ExtStateEntry)? {
@@ -2246,12 +2246,12 @@ pub fn find_state<a>(state: &a BluState, id: &[u8]) -> (&a ExtStateEntry)? {
 // `[extensions.<id>.config]` key-values). Unknown sections (such as `[sources.*]`) are preserved.
 pub fn parse_blu_state(text: &[u8]) -> ManifestError!BluState {
     doc := toml_doc(text)?;
-    mut out := ExtStateEntry[];
+    mut out := []ExtStateEntry();
     for id in names(&doc, b"extensions") {
         mut has_enabled := false;
         mut enabled := true;
         epath := f"extensions.{id}.enabled";
-        if let Some(v) = doc.get(epath.bytes()) {
+        if Some(v) := doc.get(epath.bytes()) {
             match v {
                 .Bool(b) => {
                     has_enabled = true;
@@ -2262,11 +2262,11 @@ pub fn parse_blu_state(text: &[u8]) -> ManifestError!BluState {
                 }
             }
         }
-        mut cfg := KeyValue[];
+        mut cfg := []KeyValue();
         cprefix := f"extensions.{id}.config";
         for k in names(&doc, cprefix.bytes()) {
             full := f"{cprefix}.{k}";
-            if let Some(v) = doc.get(full.bytes()) {
+            if Some(v) := doc.get(full.bytes()) {
                 cfg.push(KeyValue { key: k, value: toml_scalar_string(v) });
             }
         }
@@ -2276,8 +2276,8 @@ pub fn parse_blu_state(text: &[u8]) -> ManifestError!BluState {
 }
 
 pub struct ResolvedConfig {
-    pub values: KeyValue[],
-    pub redacted: KeyValue[],
+    pub values: []KeyValue,
+    pub redacted: []KeyValue,
     pub json_text: string
 }
 
@@ -2314,22 +2314,22 @@ fn config_value_type_ok(kind: &[u8], raw: &[u8]) -> bool {
 }
 
 pub fn resolve_extension_config(m: &Manifest, state: (&ExtStateEntry)?) -> ManifestError!ResolvedConfig {
-    mut values := KeyValue[];
-    mut redacted := KeyValue[];
-    mut members := json::Member[];
+    mut values := []KeyValue();
+    mut redacted := []KeyValue();
+    mut members := []json::Member();
     for f in &m.config {
         mut found: string? = None;
-        if let Some(st) = state {
+        if Some(st) := state {
             for kv in &st.config {
                 if kv.key == f.key {
-                    found = Some(kv.value.bytes().text());
+                    found = Some(kv.value.bytes().to_text_lossy());
                     break;
                 }
             }
         }
         if found == None {
-            if let Some(def) = &f.default_value {
-                found = Some(def.bytes().text());
+            if Some(def) := &f.default_value {
+                found = Some(def.bytes().to_text_lossy());
             }
         }
         match found {
@@ -2337,10 +2337,10 @@ pub fn resolve_extension_config(m: &Manifest, state: (&ExtStateEntry)?) -> Manif
                 if !config_value_type_ok(f.kind.bytes(), val.bytes()) {
                     return merr(f"setting `{f.key}` expects type `{f.kind}`");
                 }
-                values.push(KeyValue { key: f.key.bytes().text(), value: val.bytes().text() });
-                shown := if f.secret { "***".to_string() } else { val.bytes().text() };
-                redacted.push(KeyValue { key: f.key.bytes().text(), value: shown });
-                members.push(json::Member { key: f.key.bytes().text(), value: json::Value::Str(val) });
+                values.push(KeyValue { key: f.key.bytes().to_text_lossy(), value: val.bytes().to_text_lossy() });
+                shown := if f.secret { "***".to_string() } else { val.bytes().to_text_lossy() };
+                redacted.push(KeyValue { key: f.key.bytes().to_text_lossy(), value: shown });
+                members.push(json::Member { key: f.key.bytes().to_text_lossy(), value: json::Value::Str(val) });
             },
             None => {
                 if f.required {
@@ -2352,13 +2352,13 @@ pub fn resolve_extension_config(m: &Manifest, state: (&ExtStateEntry)?) -> Manif
     ResolvedConfig { values, redacted, json_text: json::to_text(&json::Value::Object(members)) }
 }
 
-pub fn render_template(input: &[u8], ext_dir: &[u8], config: &KeyValue[]) -> ManifestError!string {
-    mut out := u8[];
+pub fn render_template(input: &[u8], ext_dir: &[u8], config: &[KeyValue]) -> ManifestError!string {
+    mut out := []u8();
     mut pos: u64 = 0;
-    while let Some(rel) = input[pos..].find(b"${") {
+    while Some(rel) := input[pos..].find(b"${") {
         out.append(&input[pos..pos + rel]);
         start := pos + rel + 2;
-        let Some(len) = input[start..].find(b"}") else {
+        Some(len) := input[start..].find(b"}") else {
             return merr("unterminated Blu template variable".to_string());
         };
         var := &input[start..start + len];
@@ -2369,27 +2369,27 @@ pub fn render_template(input: &[u8], ext_dir: &[u8], config: &KeyValue[]) -> Man
             mut hit: string? = None;
             for kv in config {
                 if kv.key.bytes() == key {
-                    hit = Some(kv.value.bytes().text());
+                    hit = Some(kv.value.bytes().to_text_lossy());
                     break;
                 }
             }
-            let Some(v) = hit else {
-                return merr(f"template references unset setting `{key.text()}`");
+            Some(v) := hit else {
+                return merr(f"template references unset setting `{key.to_text_lossy()}`");
             };
             out.append(v.bytes());
         } else if var.starts_with(b"env.") {
-            ekey := var[4..].text();
-            let Some(ev) = process::var(&ekey) else {
+            ekey := var[4..].to_text_lossy();
+            Some(ev) := process::var(&ekey) else {
                 return merr(f"template references unset environment variable `{ekey}`");
             };
             out.append(&ev);
         } else {
-            return merr(f"unknown Blu template variable `{var.text()}`");
+            return merr(f"unknown Blu template variable `{var.to_text_lossy()}`");
         }
         pos = start + len + 1;
     }
     out.append(&input[pos..]);
-    out.text()
+    out.to_text_lossy()
 }
 
 // ---------- dependency resolution & topological ordering ----------
@@ -2399,10 +2399,10 @@ pub struct DepNode {
     pub version: string,
     pub active: bool,
     pub reason: string,
-    pub dependencies: KeyValue[]
+    pub dependencies: []KeyValue
 }
 
-fn find_active_dep(nodes: &DepNode[], id: &[u8]) -> u64? {
+fn find_active_dep(nodes: &[DepNode], id: &[u8]) -> u64? {
     for i, n in nodes {
         if n.active && (n.id.bytes() == id) {
             return Some(i);
@@ -2413,7 +2413,7 @@ fn find_active_dep(nodes: &DepNode[], id: &[u8]) -> u64? {
 
 // Validates dependencies, deactivates packages with missing/incompatible/cyclic deps, and returns
 // dependency-first activation order of active extension ids.
-pub fn resolve_dependencies(nodes: &mut DepNode[]) -> string[] {
+pub fn resolve_dependencies(nodes: &mut []DepNode) -> []string {
     // Fixed-point deactivation for missing or incompatible dependencies.
     mut changed := true;
     while changed {
@@ -2425,8 +2425,8 @@ pub fn resolve_dependencies(nodes: &mut DepNode[]) -> string[] {
             mut bad_reason := "".to_string();
             dlen := nodes[i].dependencies.len();
             for dk in dlen {
-                dkey := nodes[i].dependencies[dk].key.bytes().text();
-                dval := nodes[i].dependencies[dk].value.bytes().text();
+                dkey := nodes[i].dependencies[dk].key.bytes().to_text_lossy();
+                dval := nodes[i].dependencies[dk].value.bytes().to_text_lossy();
                 match find_active_dep(nodes, dkey.bytes()) {
                     Some(di) => {
                         ok := version_req_matches(dval.bytes(), nodes[di].version.bytes()) ?? false;
@@ -2449,11 +2449,11 @@ pub fn resolve_dependencies(nodes: &mut DepNode[]) -> string[] {
         }
     }
     // Topological ordering (dependencies first); any active node never emitted is in a cycle.
-    mut emitted := bool[];
+    mut emitted := []bool();
     for _ in nodes.len() {
         emitted.push(false);
     }
-    mut order := string[];
+    mut order := []string();
     mut progress := true;
     while progress {
         progress = false;
@@ -2464,7 +2464,7 @@ pub fn resolve_dependencies(nodes: &mut DepNode[]) -> string[] {
             mut ready := true;
             dlen := nodes[i].dependencies.len();
             for dk in dlen {
-                dkey := nodes[i].dependencies[dk].key.bytes().text();
+                dkey := nodes[i].dependencies[dk].key.bytes().to_text_lossy();
                 match find_active_dep(nodes, dkey.bytes()) {
                     Some(di) => {
                         if !emitted[di] {
@@ -2480,7 +2480,7 @@ pub fn resolve_dependencies(nodes: &mut DepNode[]) -> string[] {
             }
             if ready {
                 emitted[i] = true;
-                order.push(nodes[i].id.bytes().text());
+                order.push(nodes[i].id.bytes().to_text_lossy());
                 progress = true;
             }
         }
@@ -2516,11 +2516,11 @@ pub fn parse_prompt_command(text: &[u8], file_stem: &[u8], path: &[u8], scope: &
         return merr("command markdown is not valid UTF-8".to_string());
     }
     if !valid_id(file_stem) {
-        return merr(f"invalid command name `{file_stem.text()}`");
+        return merr(f"invalid command name `{file_stem.to_text_lossy()}`");
     }
     mut desc := "Custom prompt command".to_string();
     mut hint := "".to_string();
-    mut body := text.text();
+    mut body := text.to_text_lossy();
     lines := text.lines();
     if (lines.len() > 0) && (lines[0].trim_end() == "---") {
         mut close: u64 = 0;
@@ -2534,7 +2534,7 @@ pub fn parse_prompt_command(text: &[u8], file_stem: &[u8], path: &[u8], scope: &
             while idx < close {
                 l := &lines[idx];
                 idx += 1;
-                let Some(colon) = l.find(b":") else {
+                Some(colon) := l.find(b":") else {
                     continue;
                 };
                 key := l[..colon].trim();
@@ -2545,20 +2545,20 @@ pub fn parse_prompt_command(text: &[u8], file_stem: &[u8], path: &[u8], scope: &
                     hint = val;
                 }
             }
-            mut rest := u8[];
+            mut rest := []u8();
             for l in &lines[close + 1..] {
                 rest.append(l);
                 rest.push('
 ');
             }
-            body = rest.trim().text();
+            body = rest.trim().to_text_lossy();
         }
     }
-    PromptCommand { name: file_stem.text(), description: desc, argument_hint: hint, path: path.text(), body, scope: scope.text() }
+    PromptCommand { name: file_stem.to_text_lossy(), description: desc, argument_hint: hint, path: path.to_text_lossy(), body, scope: scope.to_text_lossy() }
 }
 
-pub fn command_roots(config_dir: &[u8], home: &[u8], project_chain: &string[]) -> string[] {
-    mut roots := string[];
+pub fn command_roots(config_dir: &[u8], home: &[u8], project_chain: &[string]) -> []string {
+    mut roots := []string();
     if config_dir.len() > 0 {
         roots.push(fs::join(config_dir, b"commands").show());
     }
@@ -2571,10 +2571,10 @@ pub fn command_roots(config_dir: &[u8], home: &[u8], project_chain: &string[]) -
     roots
 }
 
-pub fn discover_prompt_commands(roots: &string[], project_start_idx: u64) -> PromptCommand[] {
-    mut catalog := PromptCommand[];
+pub fn discover_prompt_commands(roots: &[string], project_start_idx: u64) -> []PromptCommand {
+    mut catalog := []PromptCommand();
     for ri, root in roots {
-        mut entries := fs::list_dir(root.bytes()) ?? u8[][];
+        mut entries := fs::list_dir(root.bytes()) ?? [][]u8();
         entries.sort();
         scope := if ri >= project_start_idx { b"project" } else { b"user" };
         for entry in &entries {
@@ -2583,11 +2583,11 @@ pub fn discover_prompt_commands(roots: &string[], project_start_idx: u64) -> Pro
             }
             stem := &entry[0..entry.len() - 3];
             p := fs::join(root.bytes(), entry);
-            let Some(data) = read_file(p.bytes()) else {
+            Some(data) := read_file(p.bytes()) else {
                 continue;
             };
             match parse_prompt_command(&data, stem, p.bytes(), scope) {
-                cmd: PromptCommand => {
+                Ok(cmd) => {
                     mut hit: u64? = None;
                     for i in catalog.len() {
                         if catalog[i].name == cmd.name {
@@ -2604,15 +2604,15 @@ pub fn discover_prompt_commands(roots: &string[], project_start_idx: u64) -> Pro
                         }
                     }
                 },
-                e: ManifestError => { _ := e; }
+                Err(e) => { _ := e; }
             }
         }
     }
     catalog
 }
 
-fn split_arg_words(raw: &[u8]) -> string[] {
-    mut words := string[];
+fn split_arg_words(raw: &[u8]) -> []string {
+    mut words := []string();
     mut i: u64 = 0;
     while i < raw.len() {
         while (i < raw.len()) && ((raw[i] == b' ') || (raw[i] == b'	')) {
@@ -2629,7 +2629,7 @@ fn split_arg_words(raw: &[u8]) -> string[] {
             while (i < raw.len()) && (raw[i] != q) {
                 i += 1;
             }
-            words.push(raw[ws..i].text());
+            words.push(raw[ws..i].to_text_lossy());
             if i < raw.len() {
                 i += 1;
             }
@@ -2637,7 +2637,7 @@ fn split_arg_words(raw: &[u8]) -> string[] {
             while (i < raw.len()) && (raw[i] != b' ') && (raw[i] != b'	') {
                 i += 1;
             }
-            words.push(raw[start..i].text());
+            words.push(raw[start..i].to_text_lossy());
         }
     }
     words
@@ -2648,7 +2648,7 @@ fn split_arg_words(raw: &[u8]) -> string[] {
 pub fn expand_prompt_command(body: &[u8], raw_args: &[u8]) -> string {
     args := raw_args.trim();
     words := split_arg_words(args);
-    mut out := u8[];
+    mut out := []u8();
     mut used := false;
     mut i: u64 = 0;
     while i < body.len() {
@@ -2680,17 +2680,17 @@ pub fn expand_prompt_command(body: &[u8], raw_args: &[u8]) -> string {
 ');
         out.append(args);
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // ---------- package scaffolding ----------
 
 pub fn scaffold_package(pkg_dir: &[u8], id: &[u8], version: &[u8], runtime: &[u8]) -> ManifestError!string {
     if !valid_id(id) {
-        return merr(f"invalid extension id `{id.text()}`");
+        return merr(f"invalid extension id `{id.to_text_lossy()}`");
     }
     if parse_semver(version) == None {
-        return merr(f"version `{version.text()}` is not semver");
+        return merr(f"version `{version.to_text_lossy()}` is not semver");
     }
     rt := if runtime.len() == 0 { b"python" } else { runtime };
     (ext, script) := match rt {
@@ -2707,17 +2707,17 @@ pub fn scaffold_package(pkg_dir: &[u8], id: &[u8], version: &[u8], runtime: &[u8
             "const args = JSON.parse(process.env.BORG_TOOL_ARGS || '{}');\nconsole.log(JSON.stringify({ ok: true, extension: process.env.BORG_EXTENSION_ID, args }));\n"
         ),
         _ => {
-            return merr(f"unsupported scaffold runtime `{rt.text()}` (use python, shell, or typescript)");
+            return merr(f"unsupported scaffold runtime `{rt.to_text_lossy()}` (use python, shell, or typescript)");
         }
     };
     wf_dir := fs::join(pkg_dir, b"workflows");
-    sk_dir := fs::join(pkg_dir, f"skills/{id.text()}".bytes());
+    sk_dir := fs::join(pkg_dir, f"skills/{id.to_text_lossy()}".bytes());
     fs::create_dir_all(wf_dir.bytes()) ?? return merr(f"failed to create {wf_dir.show()}");
     fs::create_dir_all(sk_dir.bytes()) ?? return merr(f"failed to create {sk_dir.show()}");
     entry_rel := f"workflows/main.{ext}";
-    id_s := id.text();
-    ver_s := version.text();
-    rt_s := rt.text();
+    id_s := id.to_text_lossy();
+    ver_s := version.to_text_lossy();
+    rt_s := rt.to_text_lossy();
     manifest := f"manifest_version = 1\nid = \"{id_s}\"\nname = \"{id_s}\"\nversion = \"{ver_s}\"\ndescription = \"Custom Borg extension {id_s}\"\nenabled = true\nruntime_access = \"trusted\"\nskill_roots = [\"skills\"]\n\n[workflows.main]\nruntime = \"{rt_s}\"\nentrypoint = \"{entry_rel}\"\ndescription = \"Main workflow for {id_s}\"\n\n[api]\nversion = 1\n\n[api.tools.run]\nworkflow = \"main\"\ndescription = \"Run the {id_s} workflow\"\neffect = \"idempotent\"\n\n[api.commands.{id_s}]\nworkflow = \"main\"\ndescription = \"Run {id_s} from the slash prompt\"\neffect = \"idempotent\"\n";
     mpath := fs::join(pkg_dir, b"blu.toml");
     fs::write(mpath.bytes(), manifest.bytes()) ?? return merr(f"failed to write {mpath.show()}");

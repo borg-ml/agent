@@ -39,7 +39,7 @@ pub struct Checkpoint {
     // The UNDO_CHECKPOINT event's seq.
     pub journal_seq: Seq,
     pub active: bool,
-    pub files: FileEntry[]
+    pub files: []FileEntry
 }
 
 pub struct FileConflict {
@@ -60,7 +60,7 @@ pub struct UndoApplied {
 pub struct UndoConflict {
     pub checkpoint_id: u64,
     pub state: UndoPointState,
-    pub conflicts: FileConflict[]
+    pub conflicts: []FileConflict
 }
 
 pub enum UndoOutcome {
@@ -73,18 +73,18 @@ pub enum UndoOutcome {
 
 // ---- Manifest ---------------------------------------------------------------------------------
 
-fn put_uint(out: &mut u8[], v: u64, n: u64) {
+fn put_uint(out: &mut []u8, v: u64, n: u64) {
     for i in n {
         out.push((v >> (8 * i)).wrap_u8());
     }
 }
 
-fn put_str(out: &mut u8[], v: &[u8]) {
+fn put_str(out: &mut []u8, v: &[u8]) {
     put_uint(out, v.len(), 4);
     out.append(v);
 }
 
-fn put_image(out: &mut u8[], img: &FileImage) {
+fn put_image(out: &mut []u8, img: &FileImage) {
     mut e: u64 = 0;
     if img.existed {
         e = 1;
@@ -96,8 +96,8 @@ fn put_image(out: &mut u8[], img: &FileImage) {
 
 // u32 magic, u64 turn_seq, u32 count, then per file: str path, pre image, post image; an image
 // is u8 existed, str sha256, u32 mode. Integers little-endian, str = u32 length + bytes.
-fn encode_manifest(turn_seq: Seq, files: &FileEntry[]) -> u8[] {
-    mut out := u8[];
+fn encode_manifest(turn_seq: Seq, files: &[FileEntry]) -> []u8 {
+    mut out := []u8();
     put_uint(&mut out, MANIFEST_MAGIC, 4);
     put_uint(&mut out, turn_seq.u64(), 8);
     put_uint(&mut out, files.len(), 4);
@@ -135,10 +135,10 @@ impl<a> Reader<a> {
             self.bad = true;
             return "".to_string();
         }
-        mut out := u8[];
+        mut out := []u8();
         out.append(self.buf[self.pos..self.pos + n]);
         self.pos += n;
-        out.text()
+        out.to_text_lossy()
     }
 
     fn image(&mut self) -> FileImage {
@@ -149,7 +149,7 @@ impl<a> Reader<a> {
     }
 }
 
-fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, FileEntry[]) {
+fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, []FileEntry) {
     mut r := Reader { buf: bytes, pos: 0, bad: false };
     magic := r.uint(4);
     turn_seq := r.uint(8);
@@ -157,7 +157,7 @@ fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, FileEntry[]) {
     if r.bad || magic != MANIFEST_MAGIC {
         return BorgError::about(.Internal, "undo manifest", "bad magic");
     }
-    mut files: FileEntry[] = [];
+    mut files: []FileEntry = [];
     for _ in count {
         path := r.str();
         pre := r.image();
@@ -171,8 +171,8 @@ fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, FileEntry[]) {
 }
 
 // Every checkpoint of the session, oldest first, with decoded manifests.
-pub fn list_checkpoints(store: &DurableStore, session: &SessionId) -> BorgError!Checkpoint[] {
-    mut out: Checkpoint[] = [];
+pub fn list_checkpoints(store: &DurableStore, session: &SessionId) -> BorgError![]Checkpoint {
+    mut out: []Checkpoint = [];
     for rec in store.list_undo_checkpoints(session)? {
         (turn_seq, files) := decode_manifest(&rec.manifest)?;
         out.push(
@@ -198,11 +198,11 @@ struct Pending {
 }
 
 pub struct UndoEngine {
-    pending: Pending[]
+    pending: []Pending
 }
 
 fn copy_image(img: &FileImage) -> FileImage {
-    FileImage { existed: img.existed, sha256: img.sha256.bytes().text(), mode: img.mode }
+    FileImage { existed: img.existed, sha256: img.sha256.bytes().to_text_lossy(), mode: img.mode }
 }
 
 fn release_image(store: &DurableStore, img: &FileImage) -> BorgError!() {
@@ -291,7 +291,7 @@ impl UndoEngine {
         turn: TurnId,
         journal_seq: Seq
     ) -> BorgError!u64? {
-        mut files: FileEntry[] = [];
+        mut files: []FileEntry = [];
         for p in &self.pending {
             match &p.post {
                 Some(post) => {
@@ -301,7 +301,7 @@ impl UndoEngine {
                     } else {
                         files.push(
                             FileEntry {
-                                path: p.path.bytes().text(),
+                                path: p.path.bytes().to_text_lossy(),
                                 pre: copy_image(&p.pre),
                                 post: copy_image(post),
                             }
@@ -317,7 +317,7 @@ impl UndoEngine {
                 }
             }
         }
-        self.pending = Pending[];
+        self.pending = []Pending();
         if files.len() == 0 {
             none: u64? = None;
             return none;
@@ -344,10 +344,10 @@ fn digest_of(sha: &str) -> Digest {
         return Digest { bytes: [0; 32] };
     }
     match Digest::from_hex(sha) {
-        d: Digest => {
+        Ok(d) => {
             return d;
         },
-        borg_types::ParseError => {
+        Err(_) => {
             return Digest { bytes: [0; 32] };
         }
     }
@@ -355,17 +355,17 @@ fn digest_of(sha: &str) -> Digest {
 
 fn image_sha(img: &FileImage) -> string {
     if img.existed {
-        return img.sha256.bytes().text();
+        return img.sha256.bytes().to_text_lossy();
     }
     "".to_string()
 }
 
 fn transition(state: &UndoPointState, ev: &UndoEvent) -> BorgError!UndoPointState {
     match state.next(ev) {
-        s: UndoPointState => {
+        Ok(s) => {
             return s;
         },
-        e: borg_state_machines::TransitionError => {
+        Err(e) => {
             return rt_durable::transition_error(&e);
         }
     }
@@ -392,7 +392,7 @@ fn apply(
         start = .Undone;
     }
     if !force {
-        mut conflicts: FileConflict[] = [];
+        mut conflicts: []FileConflict = [];
         for f in &cp.files {
             mut from := &f.post;
             if direction == .Redo {
@@ -408,7 +408,7 @@ fn apply(
                 };
                 conflicts.push(
                     FileConflict {
-                        path: f.path.bytes().text(),
+                        path: f.path.bytes().to_text_lossy(),
                         expected_sha256: expected,
                         actual_sha256: probe.current_sha256,
                         diff,

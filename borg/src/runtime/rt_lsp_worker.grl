@@ -2,6 +2,7 @@
 // long-lived spawning thread (on Linux the servers die when their parent thread exits).
 // The pool is checked out of its Mutex without holding the lock across blocking LSP I/O.
 module rt_lsp_worker;
+use mem;
 use rt_lsp;
 use tool_builtins;
 use chan;
@@ -29,9 +30,9 @@ pub struct Pending {
 
 impl Pending {
     pub fn poll(&self) -> rt_lsp::LspToolResult? {
-        if let Some(result) = self.reply.get().try_recv() { return Some(result); }
+        if Some(result) := self.reply.get().try_recv() { return Some(result); }
         if self.deadline != 0 && tool_builtins::now_ms() >= self.deadline {
-            return Some(rt_lsp::LspToolResult { ok: false, content: "Workspace diagnostics timed out (including queue time)".text() });
+            return Some(rt_lsp::LspToolResult { ok: false, content: "Workspace diagnostics timed out (including queue time)".to_string() });
         }
         None
     }
@@ -53,11 +54,11 @@ pub struct Worker {
 }
 
 fn checkout_wait(shared: &Shared) -> rt_lsp::LspPool? {
-    shared.ready.wait(&shared.pool, |slot| slot.pool.is_some(), |slot| slot.pool.replace(None)) ?? None
+    shared.ready.wait(&shared.pool, |slot| slot.pool.is_some(), |slot| mem::replace(&mut slot.pool, None)) ?? None
 }
 
 fn checkout_now(shared: &Shared) -> rt_lsp::LspPool? {
-    shared.pool.lock(|slot| slot.pool.replace(None))
+    shared.pool.lock(|slot| mem::replace(&mut slot.pool, None))
 }
 
 fn checkin(shared: &Shared, p: rt_lsp::LspPool) {
@@ -85,14 +86,14 @@ impl Worker {
         if !self.started {
             s := self.shared.clone();
             mut cfg := thread::config();
-            cfg.name = "borg-lsp".text();
+            cfg.name = "borg-lsp".to_string();
             t := thread::spawn<u64>(cfg, [move s] |ctx: &thread::Ctx| -> u64 {
                 shared := s.get();
                 loop {
-                    let Some(r) = (shared.queue.recv() ?? None) else { break; };
+                    Some(r) := (shared.queue.recv() ?? None) else { break; };
                     if shared.queue.is_closed() { break; }
                     if r.reply.strong_count() == 1 { continue; }
-                    let Some(pool) = checkout_wait(shared) else { break; };
+                    Some(pool) := checkout_wait(shared) else { break; };
                     mut p := pool;
                     now := tool_builtins::now_ms();
                     if r.reply.strong_count() == 1 || (r.deadline != 0 && now >= r.deadline) {
@@ -103,7 +104,7 @@ impl Worker {
                     checkin(shared, p);
                     r.reply.get().send(result).ignore();
                 }
-                if let Some(pool) = checkout_wait(shared) {
+                if Some(pool) := checkout_wait(shared) {
                     mut p := pool;
                     p.shutdown_all();
                     checkin(shared, p);
@@ -122,9 +123,9 @@ impl Worker {
     // Settings, explicit release and housekeeping must never queue behind a scan.
     pub fn execute_tool(&self, name: &[u8], args: &[u8], root: &[u8], home: &[u8], trusted: bool, now: u64) -> rt_lsp::LspToolResult {
         shared := self.shared.get();
-        let Some(pool) = checkout_now(shared) else {
+        Some(pool) := checkout_now(shared) else {
             if name == b"lsp_status" { return rt_lsp::busy_status(args, root); }
-            return rt_lsp::LspToolResult { ok: false, content: "Language server busy".text() };
+            return rt_lsp::LspToolResult { ok: false, content: "Language server busy".to_string() };
         };
         mut p := pool;
         out := p.execute_tool(name, args, root, home, trusted, now);
@@ -134,7 +135,7 @@ impl Worker {
 
     pub fn reap_idle(&self, now: u64) {
         shared := self.shared.get();
-        if let Some(pool) = checkout_now(shared) {
+        if Some(pool) := checkout_now(shared) {
             mut p := pool;
             _ := p.reap_idle(now);
             checkin(shared, p);
@@ -144,7 +145,7 @@ impl Worker {
     pub fn shutdown_all(&self) {
         shared := self.shared.get();
         shared.queue.close();
-        if let Some(pool) = checkout_now(shared) {
+        if Some(pool) := checkout_now(shared) {
             mut p := pool;
             p.shutdown_all();
             checkin(shared, p);

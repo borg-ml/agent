@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.4)
+- Upgraded the pinned Grail toolchain (`borg/.grail-toolchain`) to Phase 3 (`26dc9aff101a5f05a565b5b4b3305d36527745af`) and migrated all 124 `.grl` modules across `proto/gen/grail`, `borg/src`, `borg/tests`, and `borg/ui` to Grail 0.9 syntax (`[]T`, Phase 2 `.to_vec()`/`.to_text_lossy()`/prefix effects, and Phase 3 strict S3 `.Variant` & S4 `Ok`/`Err` patterns). Verified `just install`, `borg-ui`, 30/30 test compile-checks, and 3,669 test assertions with 0 failures.
 - Removed duplicate `Agents` and `Idle`/`Running` pills from `borg-ui`'s top chat header: moved the compact workspace path (`~/agent`) to the top-right header pill, right-aligned `% context left` on the bottom telemetry strip, and made the bottom `● N agents` item clickable to toggle the Agents pane.
 - Fixed inline Markdown `` `code` `` spans nested inside `**bold**`, `*italic*`, and links — plus CommonMark multi-backtick code spans (`` `` `code` `` ``) — so they render as clean inline code chips instead of raw backticks (`ui_reading.grl`).
 - Unified `borg-ui`'s `Send`, `Steer`, `Review`, and `F8 Review` buttons into the sleek translucent mode-tinted Liquid Glass pill style (calm frosted tint when the composer is empty, luminous top-lit tint when typing or hovered) instead of heavy solid neon fills.

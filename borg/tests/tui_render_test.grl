@@ -18,7 +18,7 @@ fn check(st: &mut Stats, name: &[u8], ok: bool) {
         st.passed += 1;
     } else {
         st.failed += 1;
-        println(f"FAIL {name.text()}");
+        println(f"FAIL {name.to_text_lossy()}");
     }
 }
 
@@ -50,8 +50,8 @@ fn has_span(line: &tui_markdown::StyledLine, text: &[u8], style: tui_term::Style
 }
 
 // The cells `a..b` of a row's text.
-fn cells(s: &[u8], a: u64, b: u64) -> u8[] {
-    mut out := u8[];
+fn cells(s: &[u8], a: u64, b: u64) -> []u8 {
+    mut out := []u8();
     mut col: u64 = 0;
     mut i: u64 = 0;
     while i < s.len() {
@@ -81,8 +81,8 @@ fn bar_col(s: &[u8]) -> u64 {
     return u64::MAX;
 }
 
-fn diff_of(src: &[u8], width: u64, hint: &[u8]) -> tui_markdown::StyledLine[] {
-    mut out := tui_markdown::StyledLine[];
+fn diff_of(src: &[u8], width: u64, hint: &[u8]) -> []tui_markdown::StyledLine {
+    mut out := []tui_markdown::StyledLine();
     tui_markdown::highlight_diff_source(src, width, hint, &mut out);
     return out;
 }
@@ -109,15 +109,15 @@ fn diffs(st: &mut Stats) {
     check(st, "split change row pairs removal and addition", has(&wide[1].plain(), "   2 │ − let a") && has(&wide[1].plain(), "   2 │ + let b"));
     check(st, "split syntax over both backgrounds", has_span(&wide[1], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_REMOVED_BG, attrs: 0 }) && has_span(&wide[1], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_ADDED_BG, attrs: 0 }));
     check(st, "split divider is neutral", has_span(&wide[1], " │ ", tui_term::fg(tui_term::DARK_GRAY)));
-    mut infos := tui_markdown::LineInfo[];
+    mut infos := []tui_markdown::LineInfo();
     fence := tui_markdown::render_markdown_lines("```diff:rs\n@@ -1,2 +1,2 @@\n fn keep() {}\n-let a = 1;\n+let b = 2;\n```", 130, tui_term::PLAIN, false, &mut infos);
     sr := fence.lines.len() - 1;
     check(st, "split rows report their divider column", (infos.len() == fence.lines.len()) && (infos[sr].kind == tui_markdown::LINE_SPLIT_DIFF) && (cells(&fence.lines[sr].plain(), infos[sr].divider, infos[sr].divider + 3) == " │ "));
 
     // Tool diffs use OG's compact gutter at any width: one number column (the destination line, or
     // the source line of a deletion), `│ `, no `+`/`−` marker, no split panes; wraps under `┊ `.
-    mut compact := tui_markdown::StyledLine[];
-    mut cinfo := tui_markdown::LineInfo[];
+    mut compact := []tui_markdown::StyledLine();
+    mut cinfo := []tui_markdown::LineInfo();
     tui_markdown::compact_diff_lines("@@ -9,2 +9,3 @@\n keep\n-old\n+new\n+const value = original_value + another_value + a_final_value;", 40, "rs", &mut compact, &mut cinfo);
     check(st, "compact diff gutter", (compact.len() == 5) && (compact[0].plain().starts_with(" 9│ keep")) && compact[1].plain().starts_with("10│ old") && compact[2].plain().starts_with("10│ new") && (compact[1].fill == tui_term::DIFF_REMOVED_BG) && (compact[2].spans[0].style.fg == tui_term::DARK_GRAY) && compact[4].plain().starts_with("  ┊ ") && cinfo[4].cont && (cinfo[2].gutter == 4));
 
@@ -172,11 +172,11 @@ fn diffs(st: &mut Stats) {
 
 fn code(st: &mut Stats) {
     srcs := "fn main() {\nsudo tee /etc/systemd/zram-generator.conf.d/20-memory-guard.conf > /dev/null\n}";
-    mut lines := tui_markdown::StyledLine[];
-    mut infos := tui_markdown::LineInfo[];
+    mut lines := []tui_markdown::StyledLine();
+    mut infos := []tui_markdown::LineInfo();
     tui_markdown::render_code_numbered_info(srcs, .Rust, 30, true, &mut lines, &mut infos);
     check(st, "numbered gutter", lines[0].plain().starts_with("   1 │ fn main") && has_span(&lines[0], "fn", tui_term::fg(tui_term::SYNTAX_KEYWORD)));
-    mut rejoined := u8[];
+    mut rejoined := []u8();
     mut cont_ok := lines.len() > 3;
     for k, l in &lines {
         p := l.plain();
@@ -194,7 +194,7 @@ fn code(st: &mut Stats) {
     }
     check(st, "wrapped code rows are flagged and blank-guttered", cont_ok);
     check(st, "wrapped code rows rejoin into the source", rejoined == srcs);
-    mut cmd := tui_markdown::StyledLine[];
+    mut cmd := []tui_markdown::StyledLine();
     tui_markdown::render_code_numbered("just cli\ncargo check", .Plain, 80, false, &mut cmd);
     check(st, "commands render without line numbers", (cmd.len() == 2) && (cmd[0].plain() == "just cli") && (cmd[1].plain() == "cargo check"));
 
@@ -216,12 +216,12 @@ fn code(st: &mut Stats) {
     check(st, "language names", (tui_markdown::lang_of("go") == .Go) && (tui_markdown::lang_of("yml") == .Yaml) && (tui_markdown::lang_of("css") == .Css) && (tui_markdown::lang_of("md") == .Markdown) && (tui_markdown::lang_of("patch") == .Diff));
     check(st, "python decorators and types", has_span_list(&py, "@cache", tui_markdown::SYNTAX_MACRO) && has_span_list(&py, "int", tui_markdown::SYNTAX_TYPE) && has_span_list(&py, "# c", tui_term::SYNTAX_COMMENT));
 
-    mut info := tui_markdown::LineInfo[];
+    mut info := []tui_markdown::LineInfo();
     md := tui_markdown::render_markdown_lines("text\n\n```diff:rs\n@@ -1 +1 @@\n-let a = 1;\n+let a = 2;\n```", 130, tui_term::PLAIN, false, &mut info);
     check(st, "markdown diff fence uses the width-aware diff", (info.len() == md.lines.len()) && (info[info.len() - 1].kind == tui_markdown::LINE_SPLIT_DIFF));
 }
 
-fn has_span_list(spans: &tui_markdown::StyledSpan[], text: &[u8], fg: tui_term::Color) -> bool {
+fn has_span_list(spans: &[tui_markdown::StyledSpan], text: &[u8], fg: tui_term::Color) -> bool {
     for s in spans {
         if (s.text == text) && (s.style.fg == fg) {
             return true;
@@ -232,17 +232,17 @@ fn has_span_list(spans: &tui_markdown::StyledSpan[], text: &[u8], fg: tui_term::
 
 fn json(st: &mut Stats) {
     src := "{\"name\": \"borg\", \"n\": 3, \"tags\": [\"a\", \"b\"], \"nested\": {\"ok\": true, \"none\": null}, \"text\": \"l1\\nl2\", \"empty\": \"\"}";
-    let Some(rows) = tui_markdown::json_tree_lines(src, 40) else {
+    Some(rows) := tui_markdown::json_tree_lines(src, 40) else {
         check(st, "json tree parses", false);
         return;
     };
-    mut plain := u8[][];
+    mut plain := [][]u8();
     for r in &rows {
         plain.push(r.plain());
     }
     check(st, "json tree outline", (plain.len() == 12) && (plain[0] == "name: borg") && (plain[1] == "n: 3") && (plain[2] == "tags:") && (plain[3] == "  - a") && (plain[4] == "  - b") && (plain[5] == "nested:") && (plain[6] == "  ok: true") && (plain[7] == "  none: null") && (plain[8] == "text:") && (plain[9] == "  l1") && (plain[10] == "  l2") && (plain[11] == "empty: \"\""));
     check(st, "json tree styles", has_span(&rows[0], "name", tui_term::fg_attrs(tui_term::CYAN, tui_term::ATTR_BOLD)) && has_span(&rows[1], "3", tui_term::fg(tui_term::YELLOW)) && has_span(&rows[0], "borg", tui_term::fg(tui_term::WHITE)));
-    arr := tui_markdown::json_tree_lines("[{\"a\": 1, \"b\": 2}]", 40) ?? tui_markdown::StyledLine[];
+    arr := tui_markdown::json_tree_lines("[{\"a\": 1, \"b\": 2}]", 40) ?? []tui_markdown::StyledLine();
     check(st, "array of objects", (arr.len() == 2) && (arr[0].plain() == "- a: 1") && (arr[1].plain() == "  b: 2"));
     check(st, "non-json is none", tui_markdown::json_tree_lines("not json {", 40).is_none() && tui_markdown::json_tree_lines("42", 40).is_none() && tui_markdown::json_tree_lines("{\"a\": 1,}", 40).is_none());
     diag := tui_markdown::diagnostic_lines("{\"items\": [{\"severity\": 1, \"range\": {\"start\": {\"line\": 2, \"character\": 4}}, \"message\": \"bad\\nthing\"}, {\"severity\": 2, \"message\": \"meh\"}]}", 60);
@@ -263,7 +263,7 @@ fn reasoning(st: &mut Stats) {
     whole := tui_markdown::reasoning_lines(doc, 20);
     mut cache := tui_markdown::ReasoningCache::new();
     mut same := true;
-    mut last := tui_markdown::StyledLine[];
+    mut last := []tui_markdown::StyledLine();
     for k in doc.len() + 1 {
         last = cache.lines(doc[0..k], 20);
         fresh := tui_markdown::reasoning_lines(doc[0..k], 20);
@@ -284,8 +284,8 @@ fn tool(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8], started: u64, ende
     return tui_render::RenderEntry::tool(v);
 }
 
-fn big_file() -> u8[] {
-    mut s := u8[];
+fn big_file() -> []u8 {
+    mut s := []u8();
     for k in 40 {
         s.append("let x = ");
         tui_term::push_dec(&mut s, k);
@@ -295,7 +295,7 @@ fn big_file() -> u8[] {
 }
 
 fn accordion(st: &mut Stats) {
-    mut entries := tui_render::RenderEntry[];
+    mut entries := []tui_render::RenderEntry();
     entries.push(tui_render::RenderEntry::new(.User, "go"));
     entries.push(tool("Read", "tui.grl", "rs", &big_file(), 1000, 2000));
     entries.push(tool("Edited", "app.grl", "diff:rs", "@@ -1 +1 @@\n-let a = 1;\n+let a = 2;", 2000, 3000));
@@ -339,7 +339,7 @@ fn accordion(st: &mut Stats) {
 
     // Lowercase ACP tool names capitalize consistently in headers and rows, and all actions cut off
     // at the same column with breathing room before timestamps while keeping background suffixes.
-    mut acp := tui_render::RenderEntry[];
+    mut acp := []tui_render::RenderEntry();
     long_cmd := "grep -rn \"very_long_pattern_one|very_long_pattern_two|very_long_pattern_three|very_long_pattern_four\" src/engine_ui_canvas.grl";
     acp.push(tool("execute", long_cmd, "command", "", 0, 0));
     acp.push(tool("read", long_cmd, "text", "", 1000, 23000));
@@ -359,7 +359,7 @@ fn accordion(st: &mut Stats) {
     check(st, "all action rows cut off consistently before the timestamp column", (ar.meta[ar.runs[0].content_start].content_end == 88) && (ar.meta[ar.runs[0].content_start + 1].content_end == 88) && (ar.meta[ar.runs[0].content_start + 2].content_end == 88) && has(&r_bg, " · Running in background") && r_read.ends_with("        22s "));
 
     // An inline diff preview is capped; expanding the call shows all of it.
-    mut long := u8[];
+    mut long := []u8();
     long.append("@@ -1,30 +1,30 @@\n");
     for k in 30 {
         long.append("-old ");
@@ -368,7 +368,7 @@ fn accordion(st: &mut Stats) {
         tui_term::push_dec(&mut long, k);
         long.push(10);
     }
-    mut solo := tui_render::RenderEntry[];
+    mut solo := []tui_render::RenderEntry();
     solo.push(tool("Edited", "x.rs", "diff:rs", &long, 0, 0));
     solo[0].tool.status = tui_render::TOOL_SUCCEEDED;
     s1 := tui_render::render_transcript(&solo, &tui_render::RenderOptions::new(90));
@@ -383,7 +383,7 @@ fn accordion(st: &mut Stats) {
     check(st, "expanded call shows the whole diff", s2.lines.len() == 61);
 
     // A running run is open, pulses and follows its tail.
-    mut live := tui_render::RenderEntry[];
+    mut live := []tui_render::RenderEntry();
     live.push(tool("Read", "a", "rs", "x", 1000, 2000));
     live.push(tool("Ran", "sleep", "command", "", 2000, 0));
     live[1].tool.status = tui_render::TOOL_RUNNING;
@@ -399,7 +399,7 @@ fn accordion(st: &mut Stats) {
 
     // Legacy inner action grouping: consecutive same-type actions fold at 5+ (even while live)
     // or once a different action follows (unless live); <5 at the end stays open; explicit toggle overrides.
-    mut grouped := tui_render::RenderEntry[];
+    mut grouped := []tui_render::RenderEntry();
     for k in 5 {
         mut th := tui_render::RenderEntry::new(.Thinking, "thought");
         th.started_ms = 1000 + k * 1000;
@@ -449,10 +449,10 @@ fn accordion(st: &mut Stats) {
 }
 
 fn cards(st: &mut Stats) {
-    mut entries := tui_render::RenderEntry[];
+    mut entries := []tui_render::RenderEntry();
     mut u := tui_render::RenderEntry::new(.User, "hello there\nsecond line");
     u.time.append("12:01");
-    u.attachments.push("shot.png".copy());
+    u.attachments.push("shot.png".bytes().to_vec());
     entries.push(u);
     mut a := tui_render::RenderEntry::new(.Assistant, "See [the docs](https://x.y/docs) and [more](https://z) now.\n\n```rust\nfn main() {}\n```");
     a.meta.append("opus high");
@@ -463,7 +463,7 @@ fn cards(st: &mut Stats) {
     entries.push(th);
     mut plan := tui_render::RenderEntry::new(.Plan, "");
     for k in 7 {
-        mut c := u8[];
+        mut c := []u8();
         c.append("step ");
         tui_term::push_dec(&mut c, k);
         mut status := tui_render::PLAN_PENDING;
@@ -548,8 +548,8 @@ fn cards(st: &mut Stats) {
     }
     check(st, "expanded thinking sits in a containment gutter", (tr.end - tr.start == 6) && (ex.lines[tr.start + 1].plain() == "  │ Reading files") && (ex.lines[tr.start + 3].plain() == "  │ "));
 
-    mut plan_rows := u8[][];
-    mut sub_head := u8[];
+    mut plan_rows := [][]u8();
+    mut sub_head := []u8();
     for rr in &r.rows {
         if rr.entry_idx == 3 {
             for k in rr.start..rr.end {
@@ -572,34 +572,34 @@ fn plain_rows(st: &mut Stats) {
     mut cap := tui_render::RenderEntry::new(.Image, "chart.png");
     cap.status = 2;
     mut note := tui_render::RenderEntry::new(.Notice, "Compacted 4 earlier messages.");
-    note.time = "12:01".bytes().copy();
+    note.time = "12:01".bytes().to_vec();
     mut err := tui_render::RenderEntry::new(.Error, "provider unavailable");
-    err.label = "turn_failed".bytes().copy();
-    err.time = "12:02".bytes().copy();
-    r := tui_render::render_transcript(&tui_render::RenderEntry[img, cap, note, err], &tui_render::RenderOptions::new(80));
+    err.label = "turn_failed".bytes().to_vec();
+    err.time = "12:02".bytes().to_vec();
+    r := tui_render::render_transcript(&[]tui_render::RenderEntry[img, cap, note, err], &tui_render::RenderOptions::new(80));
     check(st, "image rows start at the entry and add only a real caption", (r.rows[0].start == 0) && (r.rows[0].end == 3) && (r.rows[1].end - r.rows[1].start == 3) && (r.lines[r.rows[1].start + 2].plain() == "  chart.png"));
     check(st, "notice and error are single activity rows", (r.lines[r.rows[2].start].plain() == "  12:01  Compacted 4 earlier messages.") && (r.rows[2].end - r.rows[2].start == 1) && (r.lines[r.rows[3].start].plain() == "  12:02  Turn failed: provider unavailable") && (r.lines[r.rows[3].start].spans[1].style.fg == tui_term::LIGHT_RED));
 }
 
 fn rich_tool_outcomes(st: &mut Stats) {
     mut read_v := tui_render::ToolCallView::new("Read", "src/engine_ui_canvas.grl:100-180", "rs", "");
-    read_v.outcome = "81 lines".bytes().copy();
-    read_v.output = "fn draw_hud() {\n    let x = 1;\n}\n".bytes().copy();
+    read_v.outcome = "81 lines".bytes().to_vec();
+    read_v.output = "fn draw_hud() {\n    let x = 1;\n}\n".bytes().to_vec();
     read_v.expanded = true;
 
     mut search_v := tui_render::ToolCallView::new("Search", "\"draw_field_hud\" in src/", "text", "");
-    search_v.outcome = "14 matches".bytes().copy();
+    search_v.outcome = "14 matches".bytes().to_vec();
     search_v.started_ms = 1000;
     search_v.ended_ms = 3000;
 
     mut edit_v := tui_render::ToolCallView::new("Edit", "src/hud.rs", "diff:rs", "--- src/hud.rs\n+++ src/hud.rs\n@@ -1,1 +1,2 @@\n-old\n+new1\n+new2\n");
-    edit_v.outcome = "+2 -1".bytes().copy();
+    edit_v.outcome = "+2 -1".bytes().to_vec();
 
     mut fail_v := tui_render::ToolCallView::new("Run", "cargo test", "command", "cargo test");
     fail_v.status = tui_render::TOOL_FAILED;
-    fail_v.outcome = "exit 101".bytes().copy();
+    fail_v.outcome = "exit 101".bytes().to_vec();
 
-    entries := tui_render::RenderEntry[
+    entries := []tui_render::RenderEntry[
         tui_render::RenderEntry::tool(read_v),
         tui_render::RenderEntry::tool(search_v),
         tui_render::RenderEntry::tool(edit_v),
@@ -609,8 +609,8 @@ fn rich_tool_outcomes(st: &mut Stats) {
     opts.viewport_h = 15;
     opts.runs.push(tui_render::RunView { start: 0, expanded: true, scroll: 0, follow: true });
     r := tui_render::render_transcript(&entries, &opts);
-    mut read_line := u8[];
-    mut search_line := u8[];
+    mut read_line := []u8();
+    mut search_line := []u8();
     mut edit_idx: u64 = 0;
     mut fail_idx: u64 = 0;
     mut saw_numbered_code := false;
@@ -651,12 +651,12 @@ fn live_reasoning_and_fullscreen_codemode(st: &mut Stats) {
 
     // Fullscreen Code Mode tool renders Output above Source so a long script cannot push live stdout off-screen.
     mut tv := tui_render::ToolCallView::new("Inspect state", "", "python", "print('hello')\nx = 1");
-    tv.output = "live stdout line 1\nlive stdout line 2".bytes().copy();
+    tv.output = "live stdout line 1\nlive stdout line 2".bytes().to_vec();
     tv.expanded = true;
     tv.focused = true;
     tv.output_first = true;
     tv.status = tui_render::TOOL_RUNNING;
-    entries := tui_render::RenderEntry[tui_render::RenderEntry::tool(tv)];
+    entries := []tui_render::RenderEntry[tui_render::RenderEntry::tool(tv)];
     r := tui_render::render_transcript(&entries, &tui_render::RenderOptions::new(72));
     mut out_row: u64 = 9999;
     mut src_row: u64 = 9999;
@@ -689,7 +689,7 @@ fn main() -> u64 {
         tv_run.status = tui_render::TOOL_RUNNING;
         tv_run.started_ms = 1000;
         mut tv_wait := tui_render::ToolCallView::new("Wait on release".bytes(), b"", "python".bytes(), b"");
-        tv_wait.source = "await_watchers".bytes().copy();
+        tv_wait.source = "await_watchers".bytes().to_vec();
         tv_wait.status = tui_render::TOOL_RUNNING;
         tv_wait.started_ms = 1000;
         mut tv_bg := tui_render::ToolCallView::new("Smoke test keep_awake".bytes(), b"", "python".bytes(), b"");
@@ -704,18 +704,18 @@ fn main() -> u64 {
         opts.now_ms = 5000;
 
         // Run containing only a done + backgrounded action shows ↗ N in background (not ✓).
-        bg_entries := tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_done), tui_render::RenderEntry::tool(tv_bg)];
+        bg_entries := []tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_done), tui_render::RenderEntry::tool(tv_bg)];
         bg_out := tui_render::render_transcript(&bg_entries, &opts);
         bg_hdr := bg_out.lines[bg_out.runs[0].header_row].plain();
         check(&mut st, "action run with backgrounded action shows in-background header", has(&bg_hdr, "↗ 2 actions · 1 in background") && !has(&bg_hdr, "✓"));
 
         // Solo waiting tool shows ◔ and · Waiting; solo running tool shows ◇ and · Running.
-        w_entries := tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_wait)];
+        w_entries := []tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_wait)];
         w_out := tui_render::render_transcript(&w_entries, &opts);
         w_line := w_out.lines[0].plain();
         check(&mut st, "waiting tool renders ◔ and · Waiting", has(&w_line, "◔") && has(&w_line, "· Waiting"));
 
-        r_entries := tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_run)];
+        r_entries := []tui_render::RenderEntry[tui_render::RenderEntry::tool(tv_run)];
         r_out := tui_render::render_transcript(&r_entries, &opts);
         r_line := r_out.lines[0].plain();
         check(&mut st, "foreground running tool renders ◇ and · Running", has(&r_line, "◇") && has(&r_line, "· Running"));

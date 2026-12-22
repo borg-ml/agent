@@ -51,15 +51,15 @@ fn starts_with(a: &[u8], prefix: &[u8]) -> bool {
     true
 }
 
-fn prefix(a: &[u8], n: u64) -> u8[] {
-    mut out := u8[];
+fn prefix(a: &[u8], n: u64) -> []u8 {
+    mut out := []u8();
     for i in n {
         out.push(a[i]);
     }
     out
 }
 
-fn cs(text: &[u8]) -> u8[] {
+fn cs(text: &[u8]) -> []u8 {
     ffi_store::cstring(text)
 }
 
@@ -225,7 +225,7 @@ fn sys_calls(t: &mut Tally, dir: &str) {
         check(t, b >= a && a > 0, "mono_ns is monotonic");
         check(t, ffi_sys::borg_mono_ms() > 0, "mono_ms");
         check(t, ffi_sys::borg_wall_ms() > 1700000000000, "wall_ms is unix ms");
-        mut noise := u8[0; 32];
+        mut noise := []u8[0; 32];
         check(t, ffi_sys::borg_csprng(&mut noise) == 0, "csprng");
         mut nonzero := false;
         for x in &noise {
@@ -255,7 +255,7 @@ fn sys_calls(t: &mut Tally, dir: &str) {
             ffi_sys::borg_fs_write_atomic(file.cstr(), b"atomic bytes", 384) == 0,
             "fs_write_atomic"
         );
-        on_disk := fs::read(prefix(&file, file.len() - 1)) ?? u8[];
+        on_disk := fs::read(prefix(&file, file.len() - 1)) ?? []u8();
         check(t, same(&on_disk, b"atomic bytes"), "atomic write content");
         lock_path := cs(f"{dir}/sys/lock".bytes());
         mut lock := ffi_sys::FdOut { val: -1 };
@@ -325,7 +325,7 @@ fn store_calls(t: &mut Tally, dir: &str) {
         digest := ffi_store::until_nul(&hex.hex);
         check(t, digest.len() == 64, "blob sha256 hex");
         key := cs(&digest);
-        mut back := u8[0; 256];
+        mut back := []u8[0; 256];
         mut n := ffi_store::SizeOut { val: 0 };
         check(
             t,
@@ -337,12 +337,12 @@ fn store_calls(t: &mut Tally, dir: &str) {
         mut info: ffi_store::BorgBlobInfo;
         ok := ffi_store::borg_store_blob_info(st.val, key.cstr(), &mut info) == ffi_store::BORG_OK;
         check(t, ok && info.raw_size == data.len() && info.ref_count == 1, "blob_info");
-        mut tiny := u8[0; 4];
+        mut tiny := []u8[0; 4];
         ok := ffi_store::borg_store_get_blob(st.val, key.cstr(), &mut tiny, &mut n)
             == ffi_store::BORG_ERR_BUFFER_TOO_SMALL;
         check(t, ok && n.val == data.len(), "get_blob size query");
 
-        mut events := u8[0; 4096];
+        mut events := []u8[0; 4096];
         mut len := ffi_store::SizeOut { val: 0 };
         mut count := ffi_store::U32Out { val: 0 };
         ok := ffi_store::borg_store_read_events(
@@ -364,7 +364,7 @@ fn store_calls(t: &mut Tally, dir: &str) {
             ffi_store::borg_store_search_wait(st.val, 5000) == ffi_store::BORG_OK,
             "search_wait"
         );
-        mut hits := u8[0; 4096];
+        mut hits := []u8[0; 4096];
         ok := ffi_store::borg_store_search(
             st.val,
             "grail\0".cstr(),
@@ -393,8 +393,8 @@ fn store_calls(t: &mut Tally, dir: &str) {
 // ---- borg_crypto: identities, SLH-DSA root, 1-RTT pairing handshake, AEAD, DPoP, zstd.
 
 // A generated identity's serialized public form.
-fn public_of(id: u64) -> u8[] {
-    mut out := u8[0; 2648];
+fn public_of(id: u64) -> []u8 {
+    mut out := []u8[0; 2648];
     mut n := ffi_crypto::SizeOut { val: 0 };
     unsafe {
         ffi_crypto::borg_identity_serialize_public(id, &mut out, &mut n);
@@ -440,13 +440,13 @@ fn crypto_calls(t: &mut Tally) {
         ok := ffi_crypto::borg_root_generate(&mut root) == 0;
         check(t, ok && root.val != 0, "SLH-DSA root");
 
-        mut root_pub := u8[0; 32];
+        mut root_pub := []u8[0; 32];
         mut n := ffi_crypto::SizeOut { val: 0 };
         ok := ffi_crypto::borg_root_export_public(root.val, &mut root_pub, &mut n) == 0;
         check(t, ok && n.val == ffi_crypto::BORG_ROOT_PUBLIC_KEY_LEN, "root public");
         server_pub := public_of(server_id.val);
         check(t, server_pub.len() > 1952, "server public identity");
-        mut cert := u8[0; 17088];
+        mut cert := []u8[0; 17088];
         ok := ffi_crypto::borg_root_sign_cert(root.val, &server_pub, &mut cert, &mut n) == 0;
         check(t, ok && n.val == ffi_crypto::BORG_ROOT_CERT_SIG_LEN, "root signs server cert");
         check(
@@ -455,15 +455,15 @@ fn crypto_calls(t: &mut Tally) {
             "root cert verifies"
         );
 
-        mut psk := u8[0; 32];
+        mut psk := []u8[0; 32];
         check(t, ffi_crypto::borg_psk_generate(psk.cptr_mut()) == 0, "psk");
-        mut host_id := u8[0; 16];
+        mut host_id := []u8[0; 16];
         check(
             t,
             ffi_crypto::borg_identity_device_id(server_id.val, host_id.cptr_mut()) == 0,
             "host id"
         );
-        mut root_sha := u8[0; 32];
+        mut root_sha := []u8[0; 32];
         ffi_media::borg_sha256(&root_pub, root_sha.cptr_mut());
 
         // First-contact pairing: the client knows only the QR's host id, root hash and PSK.
@@ -494,7 +494,7 @@ fn crypto_calls(t: &mut Tally) {
                 == 0,
             "new_server_pairing"
         );
-        mut hello := u8[0; 26624];
+        mut hello := []u8[0; 26624];
         mut hello_n := ffi_crypto::SizeOut { val: 0 };
         check(
             t,
@@ -504,7 +504,7 @@ fn crypto_calls(t: &mut Tally) {
         client_hello := prefix(&hello, hello_n.val);
         mut suite := ffi_crypto::U16Out { val: 0 };
         mut flags := ffi_crypto::U16Out { val: 0 };
-        mut peer_dev := u8[0; 16];
+        mut peer_dev := []u8[0; 16];
         check(
             t,
             ffi_crypto::borg_handshake_peek_client_hello_flags(
@@ -524,7 +524,7 @@ fn crypto_calls(t: &mut Tally) {
                 == ffi_crypto::BORG_SUITE_STANDARD,
             "pairing flag in hello"
         );
-        mut no_out := u8[];
+        mut no_out := []u8();
         mut id_len := ffi_crypto::SizeOut { val: 0 };
         ok := ffi_crypto::borg_handshake_verify_pairing_hello(
             &client_hello,
@@ -534,7 +534,7 @@ fn crypto_calls(t: &mut Tally) {
         )
             == 0;
         check(t, ok && id_len.val > 0, "verify_pairing_hello");
-        mut reply := u8[0; 26624];
+        mut reply := []u8[0; 26624];
         mut reply_n := ffi_crypto::SizeOut { val: 0 };
         check(
             t,
@@ -548,7 +548,7 @@ fn crypto_calls(t: &mut Tally) {
             "server_respond"
         );
         server_hello := prefix(&reply, reply_n.val);
-        mut finish := u8[0; 8192];
+        mut finish := []u8[0; 8192];
         mut finish_n := ffi_crypto::SizeOut { val: 0 };
         mut ch_client := ffi_crypto::PtrOut { val: 0 };
         mut ch_server := ffi_crypto::PtrOut { val: 0 };
@@ -570,9 +570,9 @@ fn crypto_calls(t: &mut Tally) {
             == 0;
         check(t, ok && ch_server.val != 0, "server_finish");
 
-        mut got_root := u8[0; 32];
-        mut got_pub := u8[0; 2648];
-        mut got_sig := u8[0; 17088];
+        mut got_root := []u8[0; 32];
+        mut got_pub := []u8[0; 2648];
+        mut got_sig := []u8[0; 17088];
         mut l1 := ffi_crypto::SizeOut { val: 0 };
         mut l2 := ffi_crypto::SizeOut { val: 0 };
         mut l3 := ffi_crypto::SizeOut { val: 0 };
@@ -598,7 +598,7 @@ fn crypto_calls(t: &mut Tally) {
                 == ffi_crypto::BORG_ROOT_CERT_SIG_LEN,
             "paired server matches"
         );
-        mut got_client := u8[0; 2648];
+        mut got_client := []u8[0; 2648];
         ok := ffi_crypto::borg_handshake_export_paired_client(
             hs_server.val,
             &mut got_client,
@@ -610,7 +610,7 @@ fn crypto_calls(t: &mut Tally) {
             ok && same(&prefix(&got_client, l1.val), &public_of(client_id.val)),
             "export_paired_client"
         );
-        mut ticket := u8[0; 32];
+        mut ticket := []u8[0; 32];
         check(
             t,
             ffi_crypto::borg_pair_relay_ticket(host_id.cptr(), psk.cptr(), ticket.cptr_mut()) == 0,
@@ -619,7 +619,7 @@ fn crypto_calls(t: &mut Tally) {
 
         // AEAD round trip over the paired channels.
         message := b"sealed over the pairing channel";
-        mut wire := u8[0; 256];
+        mut wire := []u8[0; 256];
         mut wire_n := ffi_crypto::SizeOut { val: 0 };
         ok := ffi_crypto::borg_aead_seal(
             ch_client.val,
@@ -635,7 +635,7 @@ fn crypto_calls(t: &mut Tally) {
         check(t, ok && wire_n.val == message.len() + ffi_crypto::BORG_FRAME_OVERHEAD, "aead_seal");
         sealed := prefix(&wire, wire_n.val);
         mut hdr: ffi_crypto::BorgFrameHeader;
-        mut opened := u8[0; 256];
+        mut opened := []u8[0; 256];
         mut opened_n := ffi_crypto::SizeOut { val: 0 };
         check(
             t,
@@ -673,9 +673,9 @@ fn crypto_calls(t: &mut Tally) {
         mut cache := ffi_crypto::PtrOut { val: 0 };
         check(t, ffi_crypto::borg_jti_cache_new(64, &mut cache) == 0, "jti cache");
         now := ffi_sys::borg_wall_ms().u64();
-        mut token := u8[0; 6401];
+        mut token := []u8[0; 6401];
         mut token_n := ffi_crypto::SizeOut { val: 0 };
-        mut jti := u8[0; 16];
+        mut jti := []u8[0; 16];
         check(
             t,
             ffi_crypto::borg_dpop_sign(
@@ -727,17 +727,17 @@ fn crypto_calls(t: &mut Tally) {
         );
 
         // zstd.
-        mut text := u8[];
+        mut text := []u8();
         for i in 64 {
             for b in b"borg zstd round trip " {
                 text.push(b);
             }
         }
-        mut packed := u8[0; ffi_crypto::borg_zstd_compress_bound(text.len())];
+        mut packed := []u8[0; ffi_crypto::borg_zstd_compress_bound(text.len())];
         mut packed_n := ffi_crypto::SizeOut { val: 0 };
         ok := ffi_crypto::borg_zstd_compress(&text, 3, &mut packed, &mut packed_n) == 0;
         check(t, ok && packed_n.val < text.len(), "zstd compress");
-        mut unpacked := u8[0; text.len()];
+        mut unpacked := []u8[0; text.len()];
         mut unpacked_n := ffi_crypto::SizeOut { val: 0 };
         ok := ffi_crypto::borg_zstd_decompress(
             &prefix(&packed, packed_n.val),
@@ -762,10 +762,10 @@ fn crypto_calls(t: &mut Tally) {
 // ---- borg_push: pairing URI and push-wake envelope.
 
 fn push_calls(t: &mut Tally) {
-    mut host_id := u8[0; 16];
-    mut root_sha := u8[0; 32];
-    mut psk := u8[0; 32];
-    mut device_id := u8[0; 16];
+    mut host_id := []u8[0; 16];
+    mut root_sha := []u8[0; 32];
+    mut psk := []u8[0; 32];
+    mut device_id := []u8[0; 16];
     unsafe {
         ffi_crypto::borg_random_bytes(&mut host_id);
         ffi_crypto::borg_random_bytes(&mut root_sha);
@@ -787,7 +787,7 @@ fn push_calls(t: &mut Tally) {
     for i, b in b"smoke" {
         info.host_label[i] = b;
     }
-    mut uri := u8[0; 912];
+    mut uri := []u8[0; 912];
     mut n := ffi_push::SizeOut { val: 0 };
     mut decoded: ffi_push::BorgPairInfo;
     unsafe {
@@ -847,7 +847,7 @@ fn push_calls(t: &mut Tally) {
             wake.host_id[i] = host_id[i];
             wake.session_id[i] = device_id[15 - i];
         }
-        mut blob := u8[0; 88];
+        mut blob := []u8[0; 88];
         ok := ffi_push::borg_push_seal_wake(psk.cptr(), device_id.cptr(), wake, &mut blob, &mut n)
             == ffi_push::BORG_PUSH_OK;
         check(t, ok && n.val == ffi_push::BORG_WAKE_BLOB_LEN, "push_seal_wake");
@@ -877,7 +877,7 @@ fn push_calls(t: &mut Tally) {
                 == ffi_push::BORG_PUSH_ERR_AUTH,
             "wake under wrong device refused"
         );
-        mut b64 := u8[0; 119];
+        mut b64 := []u8[0; 119];
         ok := ffi_push::borg_b64url_encode(&blob, &mut b64, &mut n) == ffi_push::BORG_PUSH_OK;
         check(t, ok && n.val == ffi_push::BORG_WAKE_B64_LEN, "b64url wake");
     }
@@ -907,7 +907,7 @@ fn media_calls(t: &mut Tally) {
             same(&ffi_media::take_buf(&mut canon), b"{\"x\":\"Send\",\"y\":2}"),
             "canonical form"
         );
-        mut hash := u8[0; 32];
+        mut hash := []u8[0; 32];
         check(
             t,
             ffi_media::borg_cua_action_hash(
@@ -921,7 +921,7 @@ fn media_calls(t: &mut Tally) {
                 == ffi_media::BORG_OK,
             "action_hash"
         );
-        mut token := u8[0; 32];
+        mut token := []u8[0; 32];
         check(
             t,
             ffi_media::borg_cua_confirm_token(secret, hash.cptr(), token.cptr_mut())
@@ -970,10 +970,10 @@ fn media_calls(t: &mut Tally) {
                 == ffi_media::BORG_E_MISMATCH,
             "token bound to secret"
         );
-        mut mac := u8[0; 32];
+        mut mac := []u8[0; 32];
         ffi_media::borg_hmac_sha256(secret, &hash, mac.cptr_mut());
         check(t, same(&mac, &token), "token is HMAC-SHA256(secret, action_hash)");
-        mut hex := u8[0; 65];
+        mut hex := []u8[0; 65];
         ffi_media::borg_cua_hex(hash.cptr(), hex.cptr_mut());
         check(t, ffi_store::until_nul(&hex).len() == 64, "cua_hex");
         check(
@@ -1013,7 +1013,7 @@ fn media_calls(t: &mut Tally) {
         check(t, proto.i32() == ffi_media::BorgImgProtocol::Kitty.i32(), "img_detect kitty");
         check(
             t,
-            same(&(ffi_media::borg_img_protocol_name(.Sixel).to_bytes() ?? u8[]), b"sixel"),
+            same(&(ffi_media::borg_img_protocol_name(.Sixel).to_bytes() ?? []u8()), b"sixel"),
             "protocol name"
         );
         mut model := ffi_media::I32Out { val: -1 };
@@ -1022,7 +1022,7 @@ fn media_calls(t: &mut Tally) {
         check(t, ok && model.val == ffi_media::BorgDictModel::ParakeetV3.i32(), "dict model id");
         check(
             t,
-            same(&(ffi_media::borg_dict_model_id(.ParakeetV2).to_bytes() ?? u8[]), b"parakeet-v2"),
+            same(&(ffi_media::borg_dict_model_id(.ParakeetV2).to_bytes() ?? []u8()), b"parakeet-v2"),
             "dict model name"
         );
     }
@@ -1042,7 +1042,7 @@ fn tls_calls(t: &mut Tally) {
         }
         bad := ffi_tls::borg_tls_client_ctx_new(CPtr::null(), wire.cptr(), 0, 1);
         check(t, bad == 0, "non-null ALPN with zero length refused");
-        mut msg := u8[0; 256];
+        mut msg := []u8[0; 256];
         check(t, ffi_tls::borg_tls_last_error(0, &mut msg) > 0, "last_error explains");
     }
     return;
@@ -1050,8 +1050,8 @@ fn tls_calls(t: &mut Tally) {
 
 // ---- borg_client: open against a temporary cache, inspect, dial, free.
 
-fn identity_bytes(id: u64, private: bool) -> u8[] {
-    mut out := u8[0; 2648];
+fn identity_bytes(id: u64, private: bool) -> []u8 {
+    mut out := []u8[0; 2648];
     mut n := ffi_crypto::SizeOut { val: 0 };
     unsafe {
         if private {
@@ -1068,9 +1068,9 @@ fn client_calls(t: &mut Tally, dir: &str) {
     pairing_db := cs(f"{dir}/pairing.db".bytes());
     mut me := ffi_crypto::PtrOut { val: 0 };
     mut host := ffi_crypto::PtrOut { val: 0 };
-    mut psk := u8[0; 32];
-    mut host_id := u8[0; 16];
-    mut root_sha := u8[0; 32];
+    mut psk := []u8[0; 32];
+    mut host_id := []u8[0; 16];
+    mut root_sha := []u8[0; 32];
     unsafe {
         ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut me);
         ffi_crypto::borg_identity_generate(
@@ -1190,7 +1190,7 @@ fn client_calls(t: &mut Tally, dir: &str) {
             == ffi_client::BORG_CLIENT_OK;
         check(t, ok && p.val != 0, "client_new_pairing");
         check(t, ffi_client::borg_client_is_paired(p.val) == 0, "pairing client is unpaired");
-        mut ticket := u8[0; 64];
+        mut ticket := []u8[0; 64];
         mut ticket_n := ffi_client::SizeOut { val: 0 };
         ok := ffi_client::borg_client_pair_relay_ticket(p.val, &mut ticket, &mut ticket_n)
             == ffi_client::BORG_CLIENT_OK;

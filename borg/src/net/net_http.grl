@@ -4,6 +4,7 @@
 // byte at a time) and yields exactly what a single whole-buffer feed would. Parsers are
 // poisoned by their first error; after that every `feed` fails.
 module net_http;
+use mem;
 use bytes;
 use strings;
 
@@ -29,8 +30,8 @@ pub enum HttpError: u8 {
 
 // ---- Byte helpers ---------------------------------------------------------------------------
 
-fn own(s: &[u8]) -> u8[] {
-    mut out := u8[];
+fn own(s: &[u8]) -> []u8 {
+    mut out := []u8();
     out.append(s);
     out
 }
@@ -154,14 +155,14 @@ fn hex_val(c: u8) -> u64? {
     None
 }
 
-fn push_dec(out: &mut u8[], n: u64) {
+fn push_dec(out: &mut []u8, n: u64) {
     if n >= 10 {
         push_dec(out, n / 10);
     }
     out.push((48 + n % 10).wrap_u8());
 }
 
-fn push_hex(out: &mut u8[], n: u64) {
+fn push_hex(out: &mut []u8, n: u64) {
     if n >= 16 {
         push_hex(out, n / 16);
     }
@@ -171,8 +172,8 @@ fn push_hex(out: &mut u8[], n: u64) {
 // ---- Messages -------------------------------------------------------------------------------
 
 pub struct Header {
-    pub name: u8[],
-    pub value: u8[]
+    pub name: []u8,
+    pub value: []u8
 }
 
 impl Header {
@@ -181,7 +182,7 @@ impl Header {
     }
 }
 
-fn find_header<a>(headers: &a Header[], name: &[u8]) -> (&a [u8])? {
+fn find_header<a>(headers: &a [Header], name: &[u8]) -> (&a [u8])? {
     for h in headers {
         if eq_ignore_case(h.name[..], name) {
             return Some(h.value[..]);
@@ -192,17 +193,17 @@ fn find_header<a>(headers: &a Header[], name: &[u8]) -> (&a [u8])? {
 
 // Parsed request line or status line plus header fields, in wire order.
 pub struct Head {
-    pub method: u8[],
-    pub target: u8[],
+    pub method: []u8,
+    pub target: []u8,
     pub status: u64,
-    pub reason: u8[],
+    pub reason: []u8,
     pub minor_version: u64,
-    pub headers: Header[]
+    pub headers: []Header
 }
 
 impl Head {
     pub fn empty() -> Head {
-        Head { method: u8[], target: u8[], status: 0, reason: u8[], minor_version: 1, headers: Header[] }
+        Head { method: []u8(), target: []u8(), status: 0, reason: []u8(), minor_version: 1, headers: []Header() }
     }
     // First value of a header, case-insensitive name lookup.
     pub fn header(&self, name: &[u8]) -> (&[u8])? {
@@ -243,16 +244,16 @@ enum State: u8 {
 pub struct HttpParser {
     request: bool,
     state: State,
-    buf: u8[],
+    buf: []u8,
     pos: u64,
     scan: u64,
-    line: u8[],
+    line: []u8,
     head_bytes: u64,
     remaining: u64,
-    body: u8[],
+    body: []u8,
     body_total: u64,
     pub head: Head,
-    pub trailers: Header[],
+    pub trailers: []Header,
     pub framing: Framing,
     pub head_only: bool,
     pub max_head: u64,
@@ -265,16 +266,16 @@ impl HttpParser {
         HttpParser {
             request,
             state: .StartLine,
-            buf: u8[],
+            buf: []u8(),
             pos: 0,
             scan: 0,
-            line: u8[],
+            line: []u8(),
             head_bytes: 0,
             remaining: 0,
-            body: u8[],
+            body: []u8(),
             body_total: 0,
             head: Head::empty(),
-            trailers: Header[],
+            trailers: []Header(),
             framing: .NoBody,
             head_only: false,
             max_head: DEFAULT_MAX_HEAD,
@@ -299,14 +300,14 @@ impl HttpParser {
             return ();
         }
         match self.run() {
-            e: HttpError => {
+            Err(e) => {
                 self.state = .Failed;
                 return e;
             },
             _ => {}
         }
         if self.pos > 0 {
-            self.buf = self.buf[self.pos..].copy();
+            self.buf = self.buf[self.pos..].to_vec();
             if self.scan > self.pos {
                 self.scan -= self.pos;
             } else {
@@ -343,15 +344,15 @@ impl HttpParser {
         self.head_bytes
     }
     // Decoded body bytes received since the previous call.
-    pub fn take_body(&mut self) -> u8[] {
-        self.body.replace(u8[])
+    pub fn take_body(&mut self) -> []u8 {
+        mem::replace(&mut self.body, []u8())
     }
     // Bytes after the end of the message (pipelined data, or the WebSocket stream after 101).
-    pub fn take_remaining(&mut self) -> u8[] {
+    pub fn take_remaining(&mut self) -> []u8 {
         if self.state != .Done {
-            return u8[];
+            return []u8();
         }
-        self.buf.replace(u8[])
+        mem::replace(&mut self.buf, []u8())
     }
 
     // Moves the next complete line (without CR LF / LF) into `self.line`; false when more input
@@ -379,7 +380,7 @@ impl HttpParser {
         if (end > self.pos) && (self.buf[end - 1] == b'\r') {
             end -= 1;
         }
-        self.line = self.buf[self.pos..end].copy();
+        self.line = self.buf[self.pos..end].to_vec();
         self.pos = i + 1;
         self.scan = self.pos;
         true
@@ -560,7 +561,7 @@ impl HttpParser {
                 chunked = eq_ignore_case(trim_ows(codings[codings.len() - 1]), b"chunked");
             } else if eq_ignore_case(h.name[..], b"content-length") {
                 v := parse_dec(h.value[..]) ?? return HttpError::BadContentLength;
-                if let Some(prev) = length {
+                if Some(prev) := length {
                     if prev != v {
                         return HttpError::BadContentLength;
                     }
@@ -591,7 +592,7 @@ impl HttpParser {
             self.state = .Body;
             return ();
         }
-        if let Some(n) = length {
+        if Some(n) := length {
             if n > self.max_body {
                 return HttpError::BodyTooLarge;
             }
@@ -658,7 +659,7 @@ fn is_framing_header(name: &[u8]) -> bool {
     eq_ignore_case(name, b"host") || eq_ignore_case(name, b"content-length") || eq_ignore_case(name, b"transfer-encoding")
 }
 
-fn push_header(out: &mut u8[], name: &[u8], value: &[u8]) -> HttpError!() {
+fn push_header(out: &mut []u8, name: &[u8], value: &[u8]) -> HttpError!() {
     if !is_token(name) || !is_field_value(value) {
         return HttpError::InvalidField;
     }
@@ -669,7 +670,7 @@ fn push_header(out: &mut u8[], name: &[u8], value: &[u8]) -> HttpError!() {
     ()
 }
 
-fn push_user_headers(out: &mut u8[], headers: &Header[]) -> HttpError!() {
+fn push_user_headers(out: &mut []u8, headers: &[Header]) -> HttpError!() {
     for h in headers {
         if is_framing_header(h.name[..]) {
             return HttpError::InvalidField;
@@ -679,11 +680,11 @@ fn push_user_headers(out: &mut u8[], headers: &Header[]) -> HttpError!() {
     ()
 }
 
-fn request_head(method: &[u8], target: &[u8], host: &[u8], headers: &Header[]) -> HttpError!u8[] {
+fn request_head(method: &[u8], target: &[u8], host: &[u8], headers: &[Header]) -> HttpError![]u8 {
     if !is_token(method) || !is_target(target) {
         return HttpError::InvalidField;
     }
-    mut out := u8[];
+    mut out := []u8();
     out.append(method);
     out.push(b' ');
     out.append(target);
@@ -695,7 +696,7 @@ fn request_head(method: &[u8], target: &[u8], host: &[u8], headers: &Header[]) -
 
 // Complete request with a Content-Length body. `headers` must not carry Host,
 // Content-Length or Transfer-Encoding: framing is owned here.
-pub fn write_request(method: &[u8], target: &[u8], host: &[u8], headers: &Header[], body: &[u8]) -> HttpError!u8[] {
+pub fn write_request(method: &[u8], target: &[u8], host: &[u8], headers: &[Header], body: &[u8]) -> HttpError![]u8 {
     mut out := request_head(method, target, host, headers)?;
     if (body.len() > 0) || (method == b"POST") || (method == b"PUT") || (method == b"PATCH") {
         out.append(b"Content-Length: ");
@@ -708,15 +709,15 @@ pub fn write_request(method: &[u8], target: &[u8], host: &[u8], headers: &Header
 }
 
 // Request head for a streamed body; follow with `write_chunk` pieces and `write_last_chunk`.
-pub fn write_request_chunked(method: &[u8], target: &[u8], host: &[u8], headers: &Header[]) -> HttpError!u8[] {
+pub fn write_request_chunked(method: &[u8], target: &[u8], host: &[u8], headers: &[Header]) -> HttpError![]u8 {
     mut out := request_head(method, target, host, headers)?;
     out.append(b"Transfer-Encoding: chunked\r\n\r\n");
     out
 }
 
 // One chunk of a chunked body. Empty input yields no bytes (it would end the body).
-pub fn write_chunk(data: &[u8]) -> u8[] {
-    mut out := u8[];
+pub fn write_chunk(data: &[u8]) -> []u8 {
+    mut out := []u8();
     if data.len() == 0 {
         return out;
     }
@@ -727,11 +728,11 @@ pub fn write_chunk(data: &[u8]) -> u8[] {
     out
 }
 
-pub fn write_last_chunk() -> u8[] {
+pub fn write_last_chunk() -> []u8 {
     own(b"0\r\n\r\n")
 }
 
-pub fn write_response(status: u64, reason: &[u8], headers: &Header[], body: &[u8]) -> HttpError!u8[] {
+pub fn write_response(status: u64, reason: &[u8], headers: &[Header], body: &[u8]) -> HttpError![]u8 {
     if (status < 100) || (status > 999) || !is_field_value(reason) {
         return HttpError::InvalidField;
     }
@@ -756,19 +757,19 @@ pub fn write_response(status: u64, reason: &[u8], headers: &Header[], body: &[u8
 // ---- Server-Sent Events (WHATWG HTML 9.2.6) ------------------------------------------------
 
 pub struct SseEvent {
-    pub event: u8[],
-    pub data: u8[],
-    pub id: u8[]
+    pub event: []u8,
+    pub data: []u8,
+    pub id: []u8
 }
 
 pub struct SseParser {
     bom: u64,
     after_cr: bool,
-    line: u8[],
-    data: u8[],
-    event: u8[],
-    events: SseEvent[],
-    last_event_id: u8[],
+    line: []u8,
+    data: []u8,
+    event: []u8,
+    events: []SseEvent,
+    last_event_id: []u8,
     pub retry_ms: u64?,
     // Bound on one line and on one event's accumulated data.
     pub max_line: u64,
@@ -780,11 +781,11 @@ impl SseParser {
         SseParser {
             bom: 0,
             after_cr: false,
-            line: u8[],
-            data: u8[],
-            event: u8[],
-            events: SseEvent[],
-            last_event_id: u8[],
+            line: []u8(),
+            data: []u8(),
+            event: []u8(),
+            events: []SseEvent(),
+            last_event_id: []u8(),
             retry_ms: None,
             max_line: DEFAULT_MAX_SSE_LINE,
             failed: false,
@@ -842,7 +843,7 @@ impl SseParser {
     }
 
     fn end_line(&mut self) -> HttpError!() {
-        line := self.line.replace(u8[]);
+        line := mem::replace(&mut self.line, []u8());
         if line.len() == 0 {
             self.dispatch();
             return ();
@@ -859,7 +860,7 @@ impl SseParser {
         if (value_at < line.len()) && (line[value_at] == b' ') {
             value_at += 1;
         }
-        mut value := u8[];
+        mut value := []u8();
         if value_at < line.len() {
             value.append(line[value_at..]);
         }
@@ -877,7 +878,7 @@ impl SseParser {
                 self.last_event_id = value;
             }
         } else if name == b"retry" {
-            if let Some(ms) = all_digits(value[..]) {
+            if Some(ms) := all_digits(value[..]) {
                 self.retry_ms = Some(ms);
             }
         }
@@ -885,8 +886,8 @@ impl SseParser {
     }
 
     fn dispatch(&mut self) {
-        mut data := self.data.replace(u8[]);
-        event := self.event.replace(u8[]);
+        mut data := mem::replace(&mut self.data, []u8());
+        event := mem::replace(&mut self.event, []u8());
         if data.len() == 0 {
             return;
         }
@@ -895,7 +896,7 @@ impl SseParser {
         if name.len() == 0 {
             name = own(b"message");
         }
-        self.events.push(SseEvent { event: name, data, id: self.last_event_id.copy() });
+        self.events.push(SseEvent { event: name, data, id: self.last_event_id.clone() });
     }
 }
 
@@ -921,8 +922,8 @@ fn rotl(x: u64, n: u64) -> u64 {
     ((x << n) | (x >> (32 - n))) & MASK32
 }
 
-pub fn sha1(data: &[u8]) -> u8[] {
-    mut h := u64[0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+pub fn sha1(data: &[u8]) -> []u8 {
+    mut h := []u64[0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
     mut msg := own(data);
     msg.push(0x80);
     while msg.len() % 64 != 56 {
@@ -932,7 +933,7 @@ pub fn sha1(data: &[u8]) -> u8[] {
     for i in 8 {
         msg.push((bits >> (56 - i * 8)).wrap_u8());
     }
-    mut w := u64[0; 80];
+    mut w := []u64[0; 80];
     mut at: u64 = 0;
     while at < msg.len() {
         for t in 16 {
@@ -977,7 +978,7 @@ pub fn sha1(data: &[u8]) -> u8[] {
         h[4] = (h[4] + e) & MASK32;
         at += 64;
     }
-    mut out := u8[];
+    mut out := []u8();
     for v in &h {
         out.push((v >> 24).wrap_u8());
         out.push((v >> 16).wrap_u8());
@@ -991,9 +992,9 @@ fn b64_alphabet() -> &static [u8] {
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 }
 
-pub fn base64_encode(data: &[u8]) -> u8[] {
+pub fn base64_encode(data: &[u8]) -> []u8 {
     alpha := b64_alphabet();
-    mut out := u8[];
+    mut out := []u8();
     mut i: u64 = 0;
     while i < data.len() {
         left := data.len() - i;
@@ -1031,12 +1032,12 @@ fn b64_value(c: u8) -> u64? {
 }
 
 // Strict padded standard Base64.
-pub fn base64_decode(text: &[u8]) -> u8[]? {
+pub fn base64_decode(text: &[u8]) -> ([]u8)? {
     n := text.len();
     if n % 4 != 0 {
         return None;
     }
-    mut out := u8[];
+    mut out := []u8();
     mut i: u64 = 0;
     while i < n {
         mut pad: u64 = 0;
@@ -1083,14 +1084,14 @@ pub fn ws_protocol() -> &static [u8] {
 }
 
 // Sec-WebSocket-Accept for a Sec-WebSocket-Key.
-pub fn ws_accept(key: &[u8]) -> u8[] {
+pub fn ws_accept(key: &[u8]) -> []u8 {
     mut s := own(key);
     s.append(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     base64_encode(sha1(s[..])[..])
 }
 
 // Sec-WebSocket-Key from 16 caller-supplied random bytes.
-pub fn ws_key(nonce: &[u8]) -> WsError!u8[] {
+pub fn ws_key(nonce: &[u8]) -> WsError![]u8 {
     if nonce.len() != 16 {
         return WsError::Handshake;
     }
@@ -1099,16 +1100,16 @@ pub fn ws_key(nonce: &[u8]) -> WsError!u8[] {
 
 // Client upgrade request parameters; empty `dpop_*`/`pair_ticket` fields are omitted.
 pub struct WsUpgrade {
-    pub host: u8[],
-    pub path: u8[],
-    pub key: u8[],
-    pub dpop_token: u8[],
-    pub dpop_proof: u8[],
-    pub pair_ticket: u8[]
+    pub host: []u8,
+    pub path: []u8,
+    pub key: []u8,
+    pub dpop_token: []u8,
+    pub dpop_proof: []u8,
+    pub pair_ticket: []u8
 }
 
-pub fn write_ws_upgrade(u: &WsUpgrade) -> HttpError!u8[] {
-    mut hs := Header[
+pub fn write_ws_upgrade(u: &WsUpgrade) -> HttpError![]u8 {
+    mut hs := []Header[
         Header::new(b"Upgrade", b"websocket"),
         Header::new(b"Connection", b"Upgrade"),
         Header::new(b"Sec-WebSocket-Key", u.key[..]),
@@ -1147,7 +1148,7 @@ pub fn verify_ws_upgrade(head: &Head, key: &[u8]) -> WsError!() {
 
 // Server side: validates a client upgrade request and returns the 101 response bytes.
 // Authorization and pairing headers are left to the caller (`head.header(...)`).
-pub fn accept_ws_upgrade(head: &Head) -> WsError!u8[] {
+pub fn accept_ws_upgrade(head: &Head) -> WsError![]u8 {
     if (head.method[..] != b"GET") || (head.minor_version != 1) {
         return WsError::Handshake;
     }
@@ -1201,11 +1202,11 @@ fn opcode_of(v: u64) -> WsOpcode? {
     None
 }
 
-fn encode_frame(fin: bool, op: WsOpcode, payload: &[u8], masked: bool, mask: [4]u8) -> WsError!u8[] {
+fn encode_frame(fin: bool, op: WsOpcode, payload: &[u8], masked: bool, mask: [4]u8) -> WsError![]u8 {
     if (op.u8() >= 8) && (!fin || (payload.len() > 125)) {
         return WsError::Protocol;
     }
-    mut out := u8[];
+    mut out := []u8();
     mut b0 := op.u8();
     if fin {
         b0 = b0 | 0x80;
@@ -1242,30 +1243,30 @@ fn encode_frame(fin: bool, op: WsOpcode, payload: &[u8], masked: bool, mask: [4]
 }
 
 // Server-to-client (unmasked) frame.
-pub fn ws_frame(fin: bool, op: WsOpcode, payload: &[u8]) -> WsError!u8[] {
+pub fn ws_frame(fin: bool, op: WsOpcode, payload: &[u8]) -> WsError![]u8 {
     encode_frame(fin, op, payload, false, [0; 4])
 }
 
 // Client-to-server frame masked with a fresh caller-supplied random key.
-pub fn ws_masked_frame(fin: bool, op: WsOpcode, payload: &[u8], mask: [4]u8) -> WsError!u8[] {
+pub fn ws_masked_frame(fin: bool, op: WsOpcode, payload: &[u8], mask: [4]u8) -> WsError![]u8 {
     encode_frame(fin, op, payload, true, mask)
 }
 
 // A complete message: a reassembled Text/Binary message or a single control frame.
 pub struct WsMessage {
     pub opcode: WsOpcode,
-    pub data: u8[]
+    pub data: []u8
 }
 
 // Incremental frame decoder with fragment reassembly. Control frames interleaved within a
 // fragmented message are delivered immediately, ahead of the message they interrupt.
 pub struct WsDecoder {
     expect_masked: bool,
-    buf: u8[],
+    buf: []u8,
     fragmenting: bool,
     frag_op: WsOpcode,
-    frag: u8[],
-    messages: WsMessage[],
+    frag: []u8,
+    messages: []WsMessage,
     closed: bool,
     failed: bool,
     pub max_frame: u64,
@@ -1276,11 +1277,11 @@ impl WsDecoder {
     fn new(expect_masked: bool) -> WsDecoder {
         WsDecoder {
             expect_masked,
-            buf: u8[],
+            buf: []u8(),
             fragmenting: false,
             frag_op: .Binary,
-            frag: u8[],
-            messages: WsMessage[],
+            frag: []u8(),
+            messages: []WsMessage(),
             closed: false,
             failed: false,
             max_frame: DEFAULT_MAX_WS_FRAME,
@@ -1302,7 +1303,7 @@ impl WsDecoder {
         }
         self.buf.append(data);
         match self.run() {
-            e: WsError => {
+            Err(e) => {
                 self.failed = true;
                 return e;
             },
@@ -1378,7 +1379,7 @@ impl WsDecoder {
                 break;
             }
             start := pos + hdr;
-            mut payload := self.buf[start..start + len].copy();
+            mut payload := self.buf[start..start + len].to_vec();
             if masked {
                 for i in len {
                     payload[i] = payload[i] ^ self.buf[start - 4 + i % 4];
@@ -1388,12 +1389,12 @@ impl WsDecoder {
             self.on_frame(fin, op, payload)?;
         }
         if pos > 0 {
-            self.buf = self.buf[pos..].copy();
+            self.buf = self.buf[pos..].to_vec();
         }
         ()
     }
 
-    fn on_frame(&mut self, fin: bool, op: WsOpcode, payload: u8[]) -> WsError!() {
+    fn on_frame(&mut self, fin: bool, op: WsOpcode, payload: []u8) -> WsError!() {
         if self.closed {
             return WsError::Closed;
         }
@@ -1426,7 +1427,7 @@ impl WsDecoder {
             return ();
         }
         self.fragmenting = false;
-        data := self.frag.replace(u8[]);
+        data := mem::replace(&mut self.frag, []u8());
         if (self.frag_op == .Text) && !data.is_utf8() {
             return WsError::InvalidUtf8;
         }

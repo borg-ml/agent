@@ -3,6 +3,7 @@
 // also fed one byte at a time to prove chunk-boundary invariance, and the request builders are
 // checked against the canonical request documents.
 module providers_golden_test;
+use mem;
 use strings;
 use env;
 use fs;
@@ -24,18 +25,18 @@ impl Suite {
             self.passed += 1;
         } else {
             self.failed += 1;
-            println(f"FAIL {name.text()}");
+            println(f"FAIL {name.to_text_lossy()}");
         }
     }
     fn eq(&mut self, got: &[u8], want: &[u8], name: &[u8]) {
         if got != want {
-            println(f"  got:  {got.text()}");
-            println(f"  want: {want.text()}");
+            println(f"  got:  {got.to_text_lossy()}");
+            println(f"  want: {want.to_text_lossy()}");
         }
         self.check(got == want, name);
     }
-    fn read(&self, rel: &[u8]) -> u8[] {
-        path := f"{self.root}/{rel.text()}";
+    fn read(&self, rel: &[u8]) -> []u8 {
+        path := f"{self.root}/{rel.to_text_lossy()}";
         fs::read(&path).expect("read succeeds")
     }
     fn doc(&self, rel: &[u8]) -> json::Value {
@@ -45,17 +46,17 @@ impl Suite {
 }
 
 fn fixture_root() -> string {
-    if let Some(dir) = env::var("BORG_FIXTURES") {
+    if Some(dir) := env::var("BORG_FIXTURES") {
         return dir;
     }
-    mut candidate := "tests/fixtures".text();
+    mut candidate := "tests/fixtures".to_string();
     for i in 3 {
         if fs::exists(&f"{candidate}/README.md") {
             return candidate;
         }
         candidate = f"../{candidate}";
     }
-    "tests/fixtures".text()
+    "tests/fixtures".to_string()
 }
 
 // ---- Event folding -------------------------------------------------------------------------
@@ -66,7 +67,7 @@ struct Outcome {
     thinking: string,
     signature: string,
     redacted: u64,
-    calls: prov_types::ToolCall[],
+    calls: []prov_types::ToolCall,
     starts: u64,
     usage: prov_types::UsageStats,
     stop: string,
@@ -78,73 +79,73 @@ struct Outcome {
 
 fn stop_name(s: prov_types::StopReason) -> string {
     match s {
-        EndTurn => {
-            return "end_turn".text();
+        .EndTurn => {
+            return "end_turn".to_string();
         },
-        ToolUse => {
-            return "tool_use".text();
+        .ToolUse => {
+            return "tool_use".to_string();
         },
-        MaxTokens => {
-            return "max_tokens".text();
+        .MaxTokens => {
+            return "max_tokens".to_string();
         },
-        Cancelled => {
-            return "cancelled".text();
+        .Cancelled => {
+            return "cancelled".to_string();
         }
     }
 }
 
 fn render(e: &prov_types::ProviderEvent) -> string {
     match e {
-        StreamStart(s) => {
+        .StreamStart(s) => {
             return f"start {s.id} {s.model}";
         },
-        TextDelta(t) => {
+        .TextDelta(t) => {
             return f"text {t}";
         },
-        ThinkingDelta(t) => {
+        .ThinkingDelta(t) => {
             return f"thinking {t}";
         },
-        ThinkingSignature(t) => {
+        .ThinkingSignature(t) => {
             return f"signature {t}";
         },
-        RedactedThinking(t) => {
+        .RedactedThinking(t) => {
             return f"redacted {t}";
         },
-        ThinkingBlockDone(b) => {
+        .ThinkingBlockDone(b) => {
             return f"thinking_done {b.id} {b.text} {b.signature} {b.encrypted_content}";
         },
-        CompactionBlock(c) => {
+        .CompactionBlock(c) => {
             return f"compaction {c.provider} {c.id} {c.content} {c.encrypted_content}";
         },
-        ToolCallStart(s) => {
+        .ToolCallStart(s) => {
             return f"tool_start {s.index} {s.id} {s.name}";
         },
-        ToolCallArgsDelta(a) => {
+        .ToolCallArgsDelta(a) => {
             return f"tool_args {a.index} {a.delta}";
         },
-        ToolCallDone(c) => {
+        .ToolCallDone(c) => {
             return f"tool_done {c.index} {c.id} {c.name} {c.arguments}";
         },
-        UsageUpdate(u) => {
+        .UsageUpdate(u) => {
             return f"usage {u.input_tokens} {u.output_tokens} {u.cache_read_tokens} {u.cache_write_tokens} {u.reasoning_tokens}";
         },
-        TurnDone(s) => {
+        .TurnDone(s) => {
             return f"done {stop_name(s)}";
         },
-        ProviderError(f) => {
+        .ProviderError(f) => {
             return f"error {f.class.u8()} {f.code} {f.message}";
         },
-        RateLimited(r) => {
+        .RateLimited(r) => {
             return f"rate_limited {r.retry_after_secs} {r.code} {r.message}";
         },
-        Fallback(f) => {
+        .Fallback(f) => {
             return f"fallback {f.from} {f.to}";
         }
     }
 }
 
-fn render_all(events: &prov_types::ProviderEvent[]) -> string {
-    mut out := "".text();
+fn render_all(events: &[prov_types::ProviderEvent]) -> string {
+    mut out := "".to_string();
     for e in events {
         out.append(&render(e));
         out.append("\n");
@@ -152,76 +153,76 @@ fn render_all(events: &prov_types::ProviderEvent[]) -> string {
     out
 }
 
-fn fold(events: &prov_types::ProviderEvent[]) -> Outcome {
+fn fold(events: &[prov_types::ProviderEvent]) -> Outcome {
     mut o := Outcome {
-        start_id: "".text(),
-        text: "".text(),
-        thinking: "".text(),
-        signature: "".text(),
+        start_id: "".to_string(),
+        text: "".to_string(),
+        thinking: "".to_string(),
+        signature: "".to_string(),
         redacted: 0,
-        calls: prov_types::ToolCall[],
+        calls: []prov_types::ToolCall(),
         starts: 0,
         usage: prov_types::UsageStats { .. },
-        stop: "".text(),
+        stop: "".to_string(),
         terminals: 0,
-        error_code: "".text(),
+        error_code: "".to_string(),
         error_class: 255,
         retry_after: 0,
     };
     for e in events {
         match e {
-            StreamStart(s) => {
-                o.start_id = s.id.text();
+            .StreamStart(s) => {
+                o.start_id = s.id.to_text_lossy();
             },
-            TextDelta(t) => {
+            .TextDelta(t) => {
                 o.text.append(t);
             },
-            ThinkingDelta(t) => {
+            .ThinkingDelta(t) => {
                 o.thinking.append(t);
             },
-            ThinkingSignature(t) => {
+            .ThinkingSignature(t) => {
                 o.signature.append(t);
             },
-            RedactedThinking(_) => {
+            .RedactedThinking(_) => {
                 o.redacted += 1;
             },
-            ThinkingBlockDone(_) => {},
-            CompactionBlock(_) => {},
-            ToolCallStart(_) => {
+            .ThinkingBlockDone(_) => {},
+            .CompactionBlock(_) => {},
+            .ToolCallStart(_) => {
                 o.starts += 1;
             },
-            ToolCallArgsDelta(_) => {},
-            ToolCallDone(c) => {
+            .ToolCallArgsDelta(_) => {},
+            .ToolCallDone(c) => {
                 o
                     .calls
                     .push(
                         prov_types::ToolCall {
                             index: c.index,
-                            id: c.id.text(),
-                            name: c.name.text(),
-                            arguments: c.arguments.text(),
+                            id: c.id.to_text_lossy(),
+                            name: c.name.to_text_lossy(),
+                            arguments: c.arguments.to_text_lossy(),
                         }
                     );
             },
-            UsageUpdate(u) => {
+            .UsageUpdate(u) => {
                 o.usage = u.*;
             },
-            TurnDone(s) => {
+            .TurnDone(s) => {
                 o.stop = stop_name(s);
                 o.terminals += 1;
             },
-            ProviderError(f) => {
-                o.error_code = f.code.text();
+            .ProviderError(f) => {
+                o.error_code = f.code.to_text_lossy();
                 o.error_class = f.class.u8().u64();
                 o.terminals += 1;
             },
-            RateLimited(r) => {
-                o.error_code = r.code.text();
+            .RateLimited(r) => {
+                o.error_code = r.code.to_text_lossy();
                 o.retry_after = r.retry_after_secs;
-                o.stop = "rate_limited".text();
+                o.stop = "rate_limited".to_string();
                 o.terminals += 1;
             },
-            Fallback(_) => {}
+            .Fallback(_) => {}
         }
     }
     o
@@ -229,8 +230,8 @@ fn fold(events: &prov_types::ProviderEvent[]) -> Outcome {
 
 // ---- Stream drivers (whole body, then one byte at a time) ----------------------------------
 
-fn pieces<a>(data: &a [u8], chunk: u64) -> (&a [u8])[] {
-    mut out := (&a [u8])[];
+fn pieces<a>(data: &a [u8], chunk: u64) -> []&a [u8] {
+    mut out := []&a [u8]();
     mut at: u64 = 0;
     while at < data.len() {
         mut end := at + chunk;
@@ -243,9 +244,9 @@ fn pieces<a>(data: &a [u8], chunk: u64) -> (&a [u8])[] {
     out
 }
 
-fn run_anthropic(data: &[u8], chunk: u64) -> prov_types::ProviderEvent[] {
+fn run_anthropic(data: &[u8], chunk: u64) -> []prov_types::ProviderEvent {
     mut s := prov_anthropic::Stream::new();
-    mut events := prov_types::ProviderEvent[];
+    mut events := []prov_types::ProviderEvent();
     for p in pieces(data, chunk) {
         s.push(p, &mut events);
     }
@@ -253,9 +254,9 @@ fn run_anthropic(data: &[u8], chunk: u64) -> prov_types::ProviderEvent[] {
     events
 }
 
-fn run_responses(data: &[u8], chunk: u64) -> prov_types::ProviderEvent[] {
+fn run_responses(data: &[u8], chunk: u64) -> []prov_types::ProviderEvent {
     mut s := prov_openai::ResponsesStream::new();
-    mut events := prov_types::ProviderEvent[];
+    mut events := []prov_types::ProviderEvent();
     for p in pieces(data, chunk) {
         s.push(p, &mut events);
     }
@@ -263,9 +264,9 @@ fn run_responses(data: &[u8], chunk: u64) -> prov_types::ProviderEvent[] {
     events
 }
 
-fn run_chat(data: &[u8], chunk: u64) -> prov_types::ProviderEvent[] {
+fn run_chat(data: &[u8], chunk: u64) -> []prov_types::ProviderEvent {
     mut s := prov_openai::ChatStream::new();
-    mut events := prov_types::ProviderEvent[];
+    mut events := []prov_types::ProviderEvent();
     for p in pieces(data, chunk) {
         s.push(p, &mut events);
     }
@@ -276,8 +277,8 @@ fn run_chat(data: &[u8], chunk: u64) -> prov_types::ProviderEvent[] {
 // kind: 0 anthropic, 1 responses, 2 chat. Checks byte-at-a-time invariance and returns the fold.
 fn stream(t: &mut Suite, kind: u64, rel: &[u8]) -> Outcome {
     data := t.read(rel);
-    mut whole := prov_types::ProviderEvent[];
-    mut bytewise := prov_types::ProviderEvent[];
+    mut whole := []prov_types::ProviderEvent();
+    mut bytewise := []prov_types::ProviderEvent();
     if kind == 0 {
         whole = run_anthropic(&data, data.len() + 1);
         bytewise = run_anthropic(&data, 1);
@@ -288,37 +289,37 @@ fn stream(t: &mut Suite, kind: u64, rel: &[u8]) -> Outcome {
         whole = run_chat(&data, data.len() + 1);
         bytewise = run_chat(&data, 1);
     }
-    t.eq(&render_all(&bytewise), &render_all(&whole), &f"{rel.text()} chunk-boundary invariance");
-    t.check(whole.len() > 0, &f"{rel.text()} produced events");
+    t.eq(&render_all(&bytewise), &render_all(&whole), &f"{rel.to_text_lossy()} chunk-boundary invariance");
+    t.check(whole.len() > 0, &f"{rel.to_text_lossy()} produced events");
     fold(&whole)
 }
 
 fn call_is(t: &mut Suite, o: &Outcome, i: u64, id: &[u8], name: &[u8], args: &[u8], label: &[u8]) {
     if i >= o.calls.len() {
-        t.check(false, &f"{label.text()} call {i} present");
+        t.check(false, &f"{label.to_text_lossy()} call {i} present");
         return;
     }
     c := &o.calls[i];
-    t.eq(&c.id, id, &f"{label.text()} call {i} id");
-    t.eq(&c.name, name, &f"{label.text()} call {i} name");
+    t.eq(&c.id, id, &f"{label.to_text_lossy()} call {i} id");
+    t.eq(&c.name, name, &f"{label.to_text_lossy()} call {i} name");
     got := json::parse(&c.arguments).expect("parse succeeds");
     want := json::parse(args).expect("parse succeeds");
-    t.check(prov_types::json_same(&got, &want), &f"{label.text()} call {i} arguments");
+    t.check(prov_types::json_same(&got, &want), &f"{label.to_text_lossy()} call {i} arguments");
 }
 
 // An HTTP error record `{status, headers, body}` through a provider's classifier.
 fn http_fixture(t: &Suite, rel: &[u8], openai: bool) -> Outcome {
     doc := t.doc(rel);
     status := prov_types::uint_of(&doc, "status") ?? 0;
-    mut retry := "".text();
-    if let Some(h) = doc.get("headers") {
+    mut retry := "".to_string();
+    if Some(h) := doc.get("headers") {
         retry = prov_types::text_of(h, "retry-after");
     }
-    mut body := "".text();
-    if let Some(b) = doc.get("body") {
+    mut body := "".to_string();
+    if Some(b) := doc.get("body") {
         body = json::to_text(b);
     }
-    mut events := prov_types::ProviderEvent[];
+    mut events := []prov_types::ProviderEvent();
     if openai {
         events.push(prov_openai::http_error(status, &retry, &body));
     } else {
@@ -334,21 +335,21 @@ fn schema(text: &[u8]) -> json::Value {
 }
 
 fn user_text(text: &[u8]) -> prov_types::Message {
-    prov_types::Message { role: .User, content: prov_types::ContentPart[.Text(text.text())] }
+    prov_types::Message { role: .User, content: []prov_types::ContentPart[.Text(text.to_text_lossy())] }
 }
 
 fn base_request(model: &[u8]) -> prov_types::TurnRequest {
     prov_types::TurnRequest {
-        model: model.text(),
-        system: "You are Borg.".text(),
-        messages: prov_types::Message[user_text("List the workspace.")],
-        tools: prov_types::ToolSpec[],
-        thinking: prov_types::ThinkingConfig { mode: .Off, effort: "".text(), budget_tokens: 0 },
+        model: model.to_text_lossy(),
+        system: "You are Borg.".to_string(),
+        messages: []prov_types::Message[user_text("List the workspace.")],
+        tools: []prov_types::ToolSpec(),
+        thinking: prov_types::ThinkingConfig { mode: .Off, effort: "".to_string(), budget_tokens: 0 },
         max_tokens: 0,
         cache: .None,
-        session_id: "".text(),
-        request_id: "".text(),
-        prompt_cache_key: "".text(),
+        session_id: "".to_string(),
+        request_id: "".to_string(),
+        prompt_cache_key: "".to_string(),
     }
 }
 
@@ -358,14 +359,14 @@ fn headers_match(
     expected: &json::Value,
     label: &[u8]
 ) {
-    if let Some(members) = expected.as_object() {
+    if Some(members) := expected.as_object() {
         for m in members {
             want := prov_types::text_of(expected, &m.key);
-            mut got := "<missing>".text();
-            if let Some(v) = req.header(&m.key) {
-                got = v.text();
+            mut got := "<missing>".to_string();
+            if Some(v) := req.header(&m.key) {
+                got = v.to_text_lossy();
             }
-            t.eq(&got, &want, &f"{label.text()} header {m.key}");
+            t.eq(&got, &want, &f"{label.to_text_lossy()} header {m.key}");
         }
     }
 }
@@ -474,8 +475,8 @@ fn anthropic_suite(t: &mut Suite) {
         .tools
         .push(
             prov_types::ToolSpec {
-                name: "read_file".text(),
-                description: "Read a file".text(),
+                name: "read_file".to_string(),
+                description: "Read a file".to_string(),
                 input_schema: schema(
                     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
                 ),
@@ -483,49 +484,49 @@ fn anthropic_suite(t: &mut Suite) {
         );
     req.thinking = prov_types::ThinkingConfig {
         mode: .Adaptive,
-        effort: "".text(),
+        effort: "".to_string(),
         budget_tokens: 0,
     };
     req.max_tokens = 16384;
     req.cache = .Ephemeral;
     route := prov_anthropic::Route {
         refusal_fallback: false,
-        auth: .OAuth("mock-oauth-token".text()),
-        base_url: "".text(),
-        betas: string[],
-        parent_agent_id: "".text(),
+        auth: .OAuth("mock-oauth-token".to_string()),
+        base_url: "".to_string(),
+        betas: []string(),
+        parent_agent_id: "".to_string(),
         fast: false,
-        device_id: "".text(),
-        account_uuid: "".text(),
+        device_id: "".to_string(),
+        account_uuid: "".to_string(),
     };
     built := prov_anthropic::build_request(&req, &route);
     t.eq(&built.url, "https://api.anthropic.com/v1/messages?beta=true", "anthropic oauth url");
     key_route := prov_anthropic::Route {
         refusal_fallback: false,
-        auth: .ApiKey("sk-mock".text()),
-        base_url: "".text(),
-        betas: string[],
-        parent_agent_id: "".text(),
+        auth: .ApiKey("sk-mock".to_string()),
+        base_url: "".to_string(),
+        betas: []string(),
+        parent_agent_id: "".to_string(),
         fast: false,
-        device_id: "".text(),
-        account_uuid: "".text(),
+        device_id: "".to_string(),
+        account_uuid: "".to_string(),
     };
     // The canonical body is the API-key wire; the subscription route adds the 1-hour cache TTL
     // and its betas (providers_thinking_login_test).
     body := prov_anthropic::build_body(&req, &key_route);
-    if let Some(want) = golden.get("body") {
+    if Some(want) := golden.get("body") {
         if !prov_types::json_same(&body, want) {
             println(f"  built: {json::to_text(&body)}");
         }
         t.check(prov_types::json_same(&body, want), "anthropic request body matches golden");
     }
-    if let Some(want) = golden.get("headers") {
-        mut fixed := json::Member[];
-        if let Some(members) = want.as_object() {
+    if Some(want) := golden.get("headers") {
+        mut fixed := []json::Member();
+        if Some(members) := want.as_object() {
             for m in members {
                 if m.key != "anthropic-beta" {
                     fixed.push(
-                        json::Member { key: m.key.text(), value: prov_types::json_clone(&m.value) }
+                        json::Member { key: m.key.to_text_lossy(), value: prov_types::json_clone(&m.value) }
                     );
                 }
             }
@@ -556,21 +557,21 @@ fn anthropic_suite(t: &mut Suite) {
         .push(
             prov_types::Message {
                 role: .Assistant,
-                content: prov_types::ContentPart[
+                content: []prov_types::ContentPart[
                     .Thinking(
-                        prov_types::ThinkingPart { text: "plan".text(), signature: "sig".text() }
+                        prov_types::ThinkingPart { text: "plan".to_string(), signature: "sig".to_string() }
                     ),
                     .ToolUse(
                         prov_types::ToolUsePart {
-                            id: "a".text(),
-                            name: "read_file".text(),
+                            id: "a".to_string(),
+                            name: "read_file".to_string(),
                             input: schema("{\"path\":\"x\"}"),
                         }
                     ),
                     .ToolUse(
                         prov_types::ToolUsePart {
-                            id: "b".text(),
-                            name: "read_file".text(),
+                            id: "b".to_string(),
+                            name: "read_file".to_string(),
                             input: schema("{}"),
                         }
                     )
@@ -582,11 +583,11 @@ fn anthropic_suite(t: &mut Suite) {
         .push(
             prov_types::Message {
                 role: .User,
-                content: prov_types::ContentPart[
+                content: []prov_types::ContentPart[
                     .ToolResult(
                         prov_types::ToolResultPart {
-                            tool_use_id: "a".text(),
-                            content: "ok".text(),
+                            tool_use_id: "a".to_string(),
+                            content: "ok".to_string(),
                             is_error: false,
                         }
                     )
@@ -597,7 +598,7 @@ fn anthropic_suite(t: &mut Suite) {
     want_messages := schema(
         "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"List the workspace.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"sig\"},{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"read_file\",\"input\":{\"path\":\"x\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":\"ok\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]"
     );
-    if let Some(got) = replay_body.get("messages") {
+    if Some(got) := replay_body.get("messages") {
         t.check(
             prov_types::json_same(got, &want_messages),
             "anthropic replay keeps signatures, drops unanswered tool_use"
@@ -614,8 +615,8 @@ fn openai_suite(t: &mut Suite) {
         .tools
         .push(
             prov_types::ToolSpec {
-                name: "exec".text(),
-                description: "Run a command".text(),
+                name: "exec".to_string(),
+                description: "Run a command".to_string(),
                 input_schema: schema(
                     "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}}}"
                 ),
@@ -623,35 +624,35 @@ fn openai_suite(t: &mut Suite) {
         );
     req.thinking = prov_types::ThinkingConfig {
         mode: .Adaptive,
-        effort: "high".text(),
+        effort: "high".to_string(),
         budget_tokens: 0,
     };
-    req.prompt_cache_key = "cache-key-1".text();
+    req.prompt_cache_key = "cache-key-1".to_string();
     route := prov_openai::ResponsesRoute {
-        bearer: "mock-access-token".text(),
-        account_id: "acct-mock".text(),
-        turn_state: "".text(),
-        service_tier: "".text(),
-        baseline_effort: "".text(),
+        bearer: "mock-access-token".to_string(),
+        account_id: "acct-mock".to_string(),
+        turn_state: "".to_string(),
+        service_tier: "".to_string(),
+        baseline_effort: "".to_string(),
     };
     built := prov_openai::build_responses_request(&req, &route);
     t.eq(&built.url, "https://chatgpt.com/backend-api/codex/responses", "codex url");
     body := json::parse(&built.body).expect("parse succeeds");
-    if let Some(want) = golden.get("body") {
+    if Some(want) := golden.get("body") {
         if !prov_types::json_same(&body, want) {
             println(f"  built: {built.body}");
         }
         t.check(prov_types::json_same(&body, want), "responses request body matches golden");
     }
-    if let Some(want) = golden.get("headers") {
+    if Some(want) := golden.get("headers") {
         headers_match(t, &built, want, "codex request");
     }
     api_route := prov_openai::ResponsesRoute {
-        bearer: "sk".text(),
-        account_id: "".text(),
-        turn_state: "".text(),
-        service_tier: "".text(),
-        baseline_effort: "".text(),
+        bearer: "sk".to_string(),
+        account_id: "".to_string(),
+        turn_state: "".to_string(),
+        service_tier: "".to_string(),
+        baseline_effort: "".to_string(),
     };
     api := prov_openai::build_responses_request(&req, &api_route);
     t.eq(&api.url, "https://api.openai.com/v1/responses", "openai api url");
@@ -785,9 +786,9 @@ fn openai_suite(t: &mut Suite) {
         "chat truncation is a lost connection"
     );
 
-    go_route := prov_openai::chat_route(.OpenCodeGo, "", "go-key", string[]);
+    go_route := prov_openai::chat_route(.OpenCodeGo, "", "go-key", []string());
     mut go_req := base_request("opencode-go/kimi-k2");
-    go_req.session_id = "session-1".text();
+    go_req.session_id = "session-1".to_string();
     go := prov_openai::build_chat_request(&go_req, &go_route);
     t.eq(&go.url, "https://opencode.ai/zen/go/v1/chat/completions", "opencode go url");
     t.eq(go.header("x-opencode-session") ?? "", "session-1", "opencode go session header");
@@ -799,33 +800,33 @@ fn openai_suite(t: &mut Suite) {
 
 struct AcpRun {
     mismatches: u64,
-    events: prov_acp::AcpEvent[],
-    history: prov_acp::HistoryEntry[],
+    events: []prov_acp::AcpEvent,
+    history: []prov_acp::HistoryEntry,
     mode: string,
-    models: string[]
+    models: []string
 }
 
-fn borg_mcp() -> prov_acp::McpServerSpec[] {
-    prov_acp::McpServerSpec[
+fn borg_mcp() -> []prov_acp::McpServerSpec {
+    []prov_acp::McpServerSpec[
         prov_acp::McpServerSpec {
-            name: "borg_agent".text(),
-            command: "/usr/bin/borg".text(),
-            args: string["__agent-mcp".text()],
-            env: prov_types::Header[
+            name: "borg_agent".to_string(),
+            command: "/usr/bin/borg".to_string(),
+            args: []string["__agent-mcp".to_string()],
+            env: []prov_types::Header[
                 prov_types::Header {
-                    name: "BORG_AGENT_TOOL_PROVIDER".text(),
-                    value: "antigravity".text(),
+                    name: "BORG_AGENT_TOOL_PROVIDER".to_string(),
+                    value: "antigravity".to_string(),
                 }
             ],
         }
     ]
 }
 
-fn prompt_parts(params: &json::Value) -> prov_types::ContentPart[] {
-    mut parts := prov_types::ContentPart[];
-    if let Some(prompt) = params.get("prompt") {
+fn prompt_parts(params: &json::Value) -> []prov_types::ContentPart {
+    mut parts := []prov_types::ContentPart();
+    if Some(prompt) := params.get("prompt") {
         for i in prompt.len() {
-            if let Some(p) = prompt.at(i) {
+            if Some(p) := prompt.at(i) {
                 kind := prov_types::text_of(p, "type");
                 if kind == "text" {
                     parts.push(.Text(prov_types::text_of(p, "text")));
@@ -849,17 +850,17 @@ fn prompt_parts(params: &json::Value) -> prov_types::ContentPart[] {
 // the golden one; every agent→client line is fed to the adapter as raw NDJSON bytes.
 fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) -> AcpRun {
     data := t.read(rel);
-    mut lines := string[];
+    mut lines := []string();
     mut feed := prov_types::LineFeed::new();
     feed.push(&data, &mut lines);
     is_config_model := vendor.config_model;
     mut client := prov_acp::AcpClient::new(vendor);
     mut run := AcpRun {
         mismatches: 0,
-        events: prov_acp::AcpEvent[],
-        history: prov_acp::HistoryEntry[],
-        mode: "".text(),
-        models: string[],
+        events: []prov_acp::AcpEvent(),
+        history: []prov_acp::HistoryEntry(),
+        mode: "".to_string(),
+        models: []string(),
     };
     mut cancelled := false;
     for record_text in &lines {
@@ -868,7 +869,7 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
         if prov_types::text_of(&record, "dir") == "out" {
             wire := json::to_text(msg);
             mut agent := prov_types::LineFeed::new();
-            mut agent_lines := string[];
+            mut agent_lines := []string();
             agent.push(&f"{wire}\n", &mut agent_lines);
             for l in &agent_lines {
                 client.handle(l, &mut run.events);
@@ -877,10 +878,10 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
         }
         method := prov_types::text_of(msg, "method");
         mut params := json::Value::Null;
-        if let Some(p) = msg.get("params") {
+        if Some(p) := msg.get("params") {
             params = prov_types::json_clone(p);
         }
-        mut ours := "".text();
+        mut ours := "".to_string();
         if method == "initialize" {
             ours = client.initialize("2.0.0");
         } else if method == "session/new" {
@@ -901,19 +902,19 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
                 mut parts := prompt_parts(&params);
                 if is_config_model {
                     // The golden prompt carries the system prefix the client prepends itself.
-                    mut stripped := prov_types::ContentPart[];
+                    mut stripped := []prov_types::ContentPart();
                     for part in &parts {
                         match part {
                             .Text(t) => {
-                                mut s := t.text();
+                                mut s := t.to_text_lossy();
                                 prefix := "You are Borg.\n\n";
                                 if s.bytes().starts_with(prefix.bytes()) {
-                                    s = s.bytes()[prefix.len()..].text();
+                                    s = s.bytes()[prefix.len()..].to_text_lossy();
                                 }
                                 stripped.push(.Text(s));
                             },
                             .Image(ip) => {
-                                stripped.push(.Image(prov_types::ImagePart { media_type: ip.media_type.bytes().text(), data: ip.data.bytes().text() }));
+                                stripped.push(.Image(prov_types::ImagePart { media_type: ip.media_type.bytes().to_text_lossy(), data: ip.data.bytes().to_text_lossy() }));
                             },
                             _ => {}
                         }
@@ -926,7 +927,7 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
             // A reply to the agent's latest permission request, approved by the human.
             for e in &run.events {
                 match e {
-                    Permission(p) => {
+                    .Permission(p) => {
                         ours = client.answer_permission(p, true);
                     },
                     _ => {}
@@ -940,32 +941,32 @@ fn run_acp(t: &mut Suite, rel: &[u8], vendor: prov_acp::Vendor, steer: &[u8]) ->
         if !same {
             run.mismatches += 1;
             println(
-                f"  {rel.text()} line differs\n  ours:   {ours.trim().text()}\n  golden: {json::to_text(msg)}"
+                f"  {rel.to_text_lossy()} line differs\n  ours:   {ours.trim().to_text_lossy()}\n  golden: {json::to_text(msg)}"
             );
         }
     }
-    run.history = client.history.replace(prov_acp::HistoryEntry[]);
-    run.mode = client.current_mode.text();
-    run.models = client.models.replace(string[]);
+    run.history = mem::replace(&mut client.history, []prov_acp::HistoryEntry());
+    run.mode = client.current_mode.to_text_lossy();
+    run.models = mem::replace(&mut client.models, []string());
     run
 }
 
-fn acp_text(events: &prov_acp::AcpEvent[], after_cancel: bool) -> string {
-    mut out := "".text();
+fn acp_text(events: &[prov_acp::AcpEvent], after_cancel: bool) -> string {
+    mut out := "".to_string();
     mut active := !after_cancel;
     for e in events {
         match e {
-            Provider(p) => {
+            .Provider(p) => {
                 match p {
-                    TextDelta(text) => {
+                    .TextDelta(text) => {
                         if active {
                             out.append(text);
                         }
                     },
-                    TurnDone(s) => {
+                    .TurnDone(s) => {
                         if s.u8() == prov_types::StopReason::Cancelled.u8() {
                             active = true;
-                            out = "".text();
+                            out = "".to_string();
                         }
                     },
                     _ => {}
@@ -977,35 +978,35 @@ fn acp_text(events: &prov_acp::AcpEvent[], after_cancel: bool) -> string {
     out
 }
 
-fn acp_summary(events: &prov_acp::AcpEvent[]) -> string {
-    mut out := "".text();
+fn acp_summary(events: &[prov_acp::AcpEvent]) -> string {
+    mut out := "".to_string();
     for e in events {
         match e {
-            Provider(p) => {
+            .Provider(p) => {
                 match p {
-                    TextDelta(_) => {},
+                    .TextDelta(_) => {},
                     _ => {
                         out.append(&render(p));
                         out.append(";");
                     }
                 }
             },
-            ToolRow(r) => {
+            .ToolRow(r) => {
                 out.append(&f"tool {r.id} {r.status};");
             },
-            Plan(_) => {
+            .Plan(_) => {
                 out.append("plan;");
             },
-            Permission(p) => {
+            .Permission(p) => {
                 out.append(&f"permission {p.allow_option};");
             },
-            Reply(_) => {
+            .Reply(_) => {
                 out.append("reply;");
             },
-            SetupDone(m) => {
+            .SetupDone(m) => {
                 out.append(&f"{m};");
             },
-            Compaction(c) => {
+            .Compaction(c) => {
                 out.append(&f"compaction {c.id} {c.status};");
             }
         }
@@ -1013,8 +1014,8 @@ fn acp_summary(events: &prov_acp::AcpEvent[]) -> string {
     out
 }
 
-fn history_is(t: &mut Suite, history: &prov_acp::HistoryEntry[], want: &[u8], label: &[u8]) {
-    mut got := "".text();
+fn history_is(t: &mut Suite, history: &[prov_acp::HistoryEntry], want: &[u8], label: &[u8]) {
+    mut got := "".to_string();
     for h in history {
         if got.len() > 0 {
             got.append("|");
@@ -1026,7 +1027,7 @@ fn history_is(t: &mut Suite, history: &prov_acp::HistoryEntry[], want: &[u8], la
         }
         got.append(&h.text);
     }
-    t.eq(&got, want, &f"{label.text()} projected history");
+    t.eq(&got, want, &f"{label.to_text_lossy()} projected history");
 }
 
 fn acp_suite(t: &mut Suite) {
@@ -1066,7 +1067,7 @@ fn acp_suite(t: &mut Suite) {
     mut saw_content := false;
     for e in &perm.events {
         match e {
-            ToolRow(r) => {
+            .ToolRow(r) => {
                 if r.raw_input.contains("ls -la") {
                     saw_raw_in = true;
                 }
@@ -1092,7 +1093,7 @@ fn acp_suite(t: &mut Suite) {
         "acp muse event sequence"
     );
     t.eq(&muse.mode, "onRequest", "acp muse mode tracked");
-    mut muse_models := "".text();
+    mut muse_models := "".to_string();
     for m in &muse.models {
         if muse_models.len() > 0 {
             muse_models.append(",");
@@ -1107,8 +1108,8 @@ fn acp_suite(t: &mut Suite) {
 
     // Rich ACP tool_call with locations + rawInput line range + diff content block.
     mut rich_client := prov_acp::AcpClient::new(prov_acp::antigravity());
-    rich_client.session_id = "s1".text();
-    mut rich_evs := prov_acp::AcpEvent[];
+    rich_client.session_id = "s1".to_string();
+    mut rich_evs := []prov_acp::AcpEvent();
     rich_client.handle(
         "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"r1\",\"title\":\"File src/engine_ui_canvas.grl\",\"kind\":\"read\",\"status\":\"in_progress\",\"rawInput\":{\"Path\":\"src/engine_ui_canvas.grl\",\"StartLine\":100,\"EndLine\":180},\"locations\":[{\"path\":\"src/engine_ui_canvas.grl\",\"line\":100}]}}}",
         &mut rich_evs
@@ -1121,7 +1122,7 @@ fn acp_suite(t: &mut Suite) {
     mut rich_diff_ok := false;
     for e in &rich_evs {
         match e {
-            ToolRow(r) => {
+            .ToolRow(r) => {
                 line_ok := if r.locations.len() == 1 {
                     match &r.locations[0].line {
                         Some(l) => l == 100,
@@ -1160,7 +1161,7 @@ fn acp_suite(t: &mut Suite) {
     );
 
     // Without the continuity block the agent replays the omitted step; the replay is suppressed.
-    plain := prov_acp::Vendor { meta_key: "antigravity".text(), steer_continuity: false, config_model: false };
+    plain := prov_acp::Vendor { meta_key: "antigravity".to_string(), steer_continuity: false, config_model: false };
     duplicate := run_acp(
         t,
         "acp/cancel_omit_history_duplicate.ndjson",
@@ -1177,7 +1178,7 @@ fn acp_suite(t: &mut Suite) {
 
     // Unknown agent→client requests are refused with -32601.
     mut client := prov_acp::AcpClient::new(prov_acp::antigravity());
-    mut events := prov_acp::AcpEvent[];
+    mut events := []prov_acp::AcpEvent();
     client.handle(
         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"fs/read_text_file\",\"params\":{}}",
         &mut events
@@ -1185,7 +1186,7 @@ fn acp_suite(t: &mut Suite) {
     mut refused := false;
     for e in &events {
         match e {
-            Reply(line) => {
+            .Reply(line) => {
                 refused = line.contains("-32601");
             },
             _ => {}
@@ -1197,19 +1198,19 @@ fn acp_suite(t: &mut Suite) {
     // as an agent_message_chunk followed by stopReason=end_turn: classify as acp_media_budget ProviderError
     // without leaking a visible TextDelta or TurnDone.
     mut err_client := prov_acp::AcpClient::new(prov_acp::antigravity());
-    mut err_ev := prov_acp::AcpEvent[];
+    mut err_ev := []prov_acp::AcpEvent();
     _ := err_client.initialize("test");
     err_client.handle(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"Antigravity ACP Server\"}}}",
         &mut err_ev
     );
-    _ := err_client.new_session("/tmp", &prov_acp::McpServerSpec[], "");
+    _ := err_client.new_session("/tmp", &[]prov_acp::McpServerSpec(), "");
     err_client.handle(
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-err\"}}",
         &mut err_ev
     );
     err_ev.clear();
-    _ := err_client.prompt(&prov_types::ContentPart[prov_types::ContentPart::Text("inspect screenshots".text())]).expect("prompt");
+    _ := err_client.prompt(&[]prov_types::ContentPart[prov_types::ContentPart::Text("inspect screenshots".to_string())]).expect("prompt");
     err_client.handle(
         "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-err\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"\\n⚠ agent executor error: generating and executing: resolving message[255] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\\n\"}}}}",
         &mut err_ev
@@ -1223,15 +1224,15 @@ fn acp_suite(t: &mut Suite) {
     mut saw_err_done := false;
     for e in &err_ev {
         match e {
-            Provider(p) => {
+            .Provider(p) => {
                 match p {
-                    ProviderError(f) => {
+                    .ProviderError(f) => {
                         if (f.code == "acp_media_budget") && f.message.contains("25165824") {
                             saw_budget_err = true;
                         }
                     },
-                    TextDelta(_) => { saw_err_text = true; },
-                    TurnDone(_) => { saw_err_done = true; },
+                    .TextDelta(_) => { saw_err_text = true; },
+                    .TurnDone(_) => { saw_err_done = true; },
                     _ => {}
                 }
             },
@@ -1242,7 +1243,7 @@ fn acp_suite(t: &mut Suite) {
 
     // Mentioning `⚠ agent executor error:` followed by more prose must flush normally as TextDelta + TurnDone.
     err_ev.clear();
-    _ := err_client.prompt(&prov_types::ContentPart[prov_types::ContentPart::Text("explain bug".text())]).expect("prompt");
+    _ := err_client.prompt(&[]prov_types::ContentPart[prov_types::ContentPart::Text("explain bug".to_string())]).expect("prompt");
     err_client.handle(
         "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-err\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"⚠ agent executor error: example\"}}}}",
         &mut err_ev
@@ -1255,16 +1256,16 @@ fn acp_suite(t: &mut Suite) {
         "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}",
         &mut err_ev
     );
-    mut prose_txt := "".text();
+    mut prose_txt := "".to_string();
     mut prose_done := false;
     mut prose_err := false;
     for e in &err_ev {
         match e {
-            Provider(p) => {
+            .Provider(p) => {
                 match p {
-                    TextDelta(s) => { prose_txt.append(s); },
-                    TurnDone(.EndTurn) => { prose_done = true; },
-                    ProviderError(_) => { prose_err = true; },
+                    .TextDelta(s) => { prose_txt.append(s); },
+                    .TurnDone(.EndTurn) => { prose_done = true; },
+                    .ProviderError(_) => { prose_err = true; },
                     _ => {}
                 }
             },
@@ -1275,7 +1276,7 @@ fn acp_suite(t: &mut Suite) {
 
     // Antigravity streams `⚠ Individual quota reached...` before end_turn: classify as usage_limit_reached.
     err_ev.clear();
-    _ := err_client.prompt(&prov_types::ContentPart[prov_types::ContentPart::Text("keep going".text())]).expect("prompt");
+    _ := err_client.prompt(&[]prov_types::ContentPart[prov_types::ContentPart::Text("keep going".to_string())]).expect("prompt");
     err_client.handle(
         "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-err\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 68h23m10s.\\n\"}}}}",
         &mut err_ev
@@ -1289,15 +1290,15 @@ fn acp_suite(t: &mut Suite) {
     mut saw_quota_done := false;
     for e in &err_ev {
         match e {
-            Provider(p) => {
+            .Provider(p) => {
                 match p {
-                    ProviderError(f) => {
+                    .ProviderError(f) => {
                         if (f.code == "usage_limit_reached") && f.message.contains("68h23m10s") {
                             saw_quota_err = true;
                         }
                     },
-                    TextDelta(_) => { saw_quota_text = true; },
-                    TurnDone(_) => { saw_quota_done = true; },
+                    .TextDelta(_) => { saw_quota_text = true; },
+                    .TurnDone(_) => { saw_quota_done = true; },
                     _ => {}
                 }
             },
@@ -1309,15 +1310,15 @@ fn acp_suite(t: &mut Suite) {
 
 fn mcp_suite(t: &mut Suite) {
     tool := prov_acp::McpTool {
-        name: "runtime_exec".text(),
-        description: "Run code".text(),
+        name: "runtime_exec".to_string(),
+        description: "Run code".to_string(),
         input_schema: schema("{\"type\":\"object\"}"),
     };
-    mut server := prov_acp::McpServer::new("borg_agent", "2.0.0", prov_acp::McpTool[tool]);
+    mut server := prov_acp::McpServer::new("borg_agent", "2.0.0", []prov_acp::McpTool[tool]);
     match server.handle(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     ) {
-        Reply(line) => {
+        .Reply(line) => {
             t.check(line.contains("\"protocolVersion\":\"2024-11-05\""), "mcp initialize");
         },
         _ => {
@@ -1325,7 +1326,7 @@ fn mcp_suite(t: &mut Suite) {
         }
     }
     match server.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") {
-        Reply(line) => {
+        .Reply(line) => {
             t.check(
                 line.contains("\"inputSchema\"") && line.contains("runtime_exec"),
                 "mcp tools/list"
@@ -1338,7 +1339,7 @@ fn mcp_suite(t: &mut Suite) {
     match server.handle(
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"runtime_exec\",\"arguments\":{\"action\":\"run\",\"code\":\"1\"}}}"
     ) {
-        Call(call) => {
+        .Call(call) => {
             t.eq(
                 &json::to_text(&call.arguments),
                 "{\"action\":\"run\",\"code\":\"1\"}",
@@ -1358,7 +1359,7 @@ fn mcp_suite(t: &mut Suite) {
         }
     }
     match server.handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/list\"}") {
-        Reply(line) => {
+        .Reply(line) => {
             t.check(line.contains("-32601"), "mcp unknown method");
         },
         _ => {
@@ -1369,7 +1370,7 @@ fn mcp_suite(t: &mut Suite) {
 
 fn beta_of(h: &prov_types::HttpRequest) -> string {
     match h.header(b"anthropic-beta") {
-        Some(v) => { return v.bytes().text(); },
+        Some(v) => { return v.bytes().to_text_lossy(); },
         None => { return "".to_string(); }
     }
 }
@@ -1381,13 +1382,13 @@ fn refusal_fallback_suite(t: &mut Suite) {
     mut req := base_request(b"claude-opus-5-6");
     mut route := prov_anthropic::Route {
         refusal_fallback: false,
-        auth: .ApiKey("k".text()),
-        base_url: "".text(),
-        betas: string[],
-        parent_agent_id: "".text(),
+        auth: .ApiKey("k".to_string()),
+        base_url: "".to_string(),
+        betas: []string(),
+        parent_agent_id: "".to_string(),
         fast: false,
-        device_id: "".text(),
-        account_uuid: "".text(),
+        device_id: "".to_string(),
+        account_uuid: "".to_string(),
     };
     off := prov_anthropic::build_request(&req, &route);
     t.check(!off.body.contains("fallback") && !beta_of(&off).contains("server-side-fallback"), "refusal fallback: off sends nothing");
@@ -1395,13 +1396,13 @@ fn refusal_fallback_suite(t: &mut Suite) {
     on := prov_anthropic::build_request(&req, &route);
     t.check(on.body.contains("\"fallbacks\":[{\"model\":\"claude-opus-4-8\"}]") && beta_of(&on).contains("server-side-fallback-2026-06-01"), "refusal fallback: on asks for claude-opus-4-8 with its beta");
     route.refusal_fallback = false;
-    req.messages.push(prov_types::Message { role: .Assistant, content: prov_types::ContentPart[.Fallback(prov_types::FallbackPart { from: "claude-opus-5-6".to_string(), to: "claude-opus-4-8".to_string() }), .Text("ok".to_string())] });
+    req.messages.push(prov_types::Message { role: .Assistant, content: []prov_types::ContentPart[.Fallback(prov_types::FallbackPart { from: "claude-opus-5-6".to_string(), to: "claude-opus-4-8".to_string() }), .Text("ok".to_string())] });
     req.messages.push(user_text(b"next"));
     replay := prov_anthropic::build_request(&req, &route);
     t.check(replay.body.contains("{\"type\":\"fallback\",\"from\":{\"model\":\"claude-opus-5-6\"},\"to\":{\"model\":\"claude-opus-4-8\"}}") && !replay.body.contains("fallbacks") && beta_of(&replay).contains("server-side-fallback-2026-06-01"), "refusal fallback: a replayed block keeps its beta");
     start := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":3}}}\n\n";
     stop := "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-    answered := run_anthropic((start.text()
+    answered := run_anthropic((start.to_string()
         + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"fallback\",\"from\":{\"model\":\"claude-opus-5-6\"},\"to\":{\"model\":\"claude-opus-4-8\"},\"trigger\":{\"category\":\"x\"}}}\n\n"
         + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
         + "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
@@ -1414,7 +1415,7 @@ fn refusal_fallback_suite(t: &mut Suite) {
         }
     }
     t.check(saw, "refusal fallback: the stream reports the switch");
-    refused := run_anthropic((start.text()
+    refused := run_anthropic((start.to_string()
         + "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":1}}\n\n"
         + stop).bytes(), 7);
     mut declined := false;
@@ -1434,7 +1435,7 @@ fn pre_tool_text_suite(t: &mut Suite) {
     thinking_sig := "CAQSIAoQCBQYAjgBQgh0aGlua2luZxIMtR7FZgu0qVsD/Y/O";
     narration_sig := "CAQSIQoRCBQYAjgBQgluYXJyYXRpb24SDLUexWYLtKlbA/2Pzg==";
     claude := run_anthropic((
-        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":10}}}\n\n".text()
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":10}}}\n\n".to_string()
             + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n"
             + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Weighing it.\"}}\n\n"
             + f"event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{thinking_sig}\"}}}}\n\n"
@@ -1448,10 +1449,10 @@ fn pre_tool_text_suite(t: &mut Suite) {
             + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n"
             + "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n"
             + "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n").bytes(), 7);
-    mut blocks := "".text();
+    mut blocks := "".to_string();
     for e in &claude {
         match e {
-            ThinkingBlockDone(b) => {
+            .ThinkingBlockDone(b) => {
                 blocks.append(&f"{b.text}:{b.narration};");
             },
             _ => {}
@@ -1461,7 +1462,7 @@ fn pre_tool_text_suite(t: &mut Suite) {
     t.check(!prov_anthropic::is_narration_signature("sig1") && !prov_anthropic::is_narration_signature(""), "anthropic: an unparseable signature is reasoning");
 
     responses := run_responses((
-        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.1\",\"status\":\"in_progress\",\"output\":[]}}\n\n".text()
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.1\",\"status\":\"in_progress\",\"output\":[]}}\n\n".to_string()
             + "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n"
             + "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Checking the workspace.\"}\n\n"
             + "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking the workspace.\"}]}}\n\n"
@@ -1473,24 +1474,24 @@ fn pre_tool_text_suite(t: &mut Suite) {
     t.eq(&pre_tool_order(&run_anthropic(&t.read("anthropic/stream_tools.sse"), 7)), "text I'll ;text inspect ;text both ;text locations.;tool;tool;", "anthropic: a text block before tool_use is text, ahead of the calls");
 
     chat := run_chat((
-        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Listing the files.\"},\"finish_reason\":null}]}\n\n".text()
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Listing the files.\"},\"finish_reason\":null}]}\n\n".to_string()
             + "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
             + "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
             + "data: [DONE]\n\n").bytes(), 9);
     t.eq(&pre_tool_order(&chat), "text Listing the files.;tool;", "chat: content before tool_calls is text, ahead of the call");
 
     mut acp := prov_acp::AcpClient::new(prov_acp::antigravity());
-    acp.session_id = "s1".text();
-    mut acp_events := prov_acp::AcpEvent[];
+    acp.session_id = "s1".to_string();
+    mut acp_events := []prov_acp::AcpEvent();
     acp.handle("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Reading the config.\"}}}}", &mut acp_events);
     acp.handle("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"title\":\"Read config\",\"kind\":\"read\",\"status\":\"in_progress\"}}}", &mut acp_events);
-    mut acp_order := "".text();
+    mut acp_order := "".to_string();
     for e in &acp_events {
         match e {
-            Provider(p) => {
+            .Provider(p) => {
                 acp_order.append(&order_token(p));
             },
-            ToolRow(_) => {
+            .ToolRow(_) => {
                 acp_order.append("tool;");
             },
             _ => {}
@@ -1500,8 +1501,8 @@ fn pre_tool_text_suite(t: &mut Suite) {
 }
 
 // Text, reasoning and calls in stream order; reasoning shows only its kind.
-fn pre_tool_order(events: &prov_types::ProviderEvent[]) -> string {
-    mut out := "".text();
+fn pre_tool_order(events: &[prov_types::ProviderEvent]) -> string {
+    mut out := "".to_string();
     for e in events {
         out.append(&order_token(e));
     }
@@ -1510,24 +1511,24 @@ fn pre_tool_order(events: &prov_types::ProviderEvent[]) -> string {
 
 fn order_token(e: &prov_types::ProviderEvent) -> string {
     match e {
-        TextDelta(s) => {
+        .TextDelta(s) => {
             return f"text {s};";
         },
-        ThinkingDelta(_) => {
-            return "thinking;".text();
+        .ThinkingDelta(_) => {
+            return "thinking;".to_string();
         },
-        ToolCallStart(_) => {
-            return "tool;".text();
+        .ToolCallStart(_) => {
+            return "tool;".to_string();
         },
         _ => {}
     }
-    "".text()
+    "".to_string()
 }
 
 fn reasoning_compaction_cache_suite(t: &mut Suite) {
     // 1. Anthropic multi-block thinking + redacted_thinking + compaction_delta SSE
     mut as := prov_anthropic::Stream::new();
-    mut ev := prov_types::ProviderEvent[];
+    mut ev := []prov_types::ProviderEvent();
     as.push(
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":10}}}\n\n"
             + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n"
@@ -1548,9 +1549,9 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
     mut comp_ok := false;
     for e in &ev {
         match e {
-            ThinkingBlockDone(b) => { tb_ok = (b.text == "first") && (b.signature == "sig1"); },
-            RedactedThinking(d) => { red_ok = d == "red-blob"; },
-            CompactionBlock(c) => { comp_ok = (c.provider == "anthropic") && (c.content == "chk"); },
+            .ThinkingBlockDone(b) => { tb_ok = (b.text == "first") && (b.signature == "sig1"); },
+            .RedactedThinking(d) => { red_ok = d == "red-blob"; },
+            .CompactionBlock(c) => { comp_ok = (c.provider == "anthropic") && (c.content == "chk"); },
             _ => {}
         }
     }
@@ -1559,32 +1560,32 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
     // 2. Anthropic replay isolates foreign encrypted reasoning & unsigned thinking, sets 2 sliding msg breakpoints on >=5 turns, and builds compact_20260112
     mut areq := base_request("claude-opus-5-6");
     areq.cache = .Ephemeral;
-    areq.messages = prov_types::Message[
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u1".text())] },
+    areq.messages = []prov_types::Message[
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.Text("u1".to_string())] },
         prov_types::Message {
             role: .Assistant,
-            content: prov_types::ContentPart[
-                .Thinking(prov_types::ThinkingPart { text: "unsigned".text(), signature: "".text() }),
-                .EncryptedReasoning(prov_types::EncryptedReasoningPart { id: "rs_1".text(), summary: "oai".text(), encrypted_content: "enc-oai".text() }),
-                .Thinking(prov_types::ThinkingPart { text: "signed".text(), signature: "sig-a".text() }),
-                .RedactedThinking("red-1".text()),
-                .Compaction(prov_types::CompactionPart { provider: "anthropic".text(), id: "".text(), content: "sum".text(), encrypted_content: "".text() }),
-                .Text("a1".text())
+            content: []prov_types::ContentPart[
+                .Thinking(prov_types::ThinkingPart { text: "unsigned".to_string(), signature: "".to_string() }),
+                .EncryptedReasoning(prov_types::EncryptedReasoningPart { id: "rs_1".to_string(), summary: "oai".to_string(), encrypted_content: "enc-oai".to_string() }),
+                .Thinking(prov_types::ThinkingPart { text: "signed".to_string(), signature: "sig-a".to_string() }),
+                .RedactedThinking("red-1".to_string()),
+                .Compaction(prov_types::CompactionPart { provider: "anthropic".to_string(), id: "".to_string(), content: "sum".to_string(), encrypted_content: "".to_string() }),
+                .Text("a1".to_string())
             ]
         },
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u2".text())] },
-        prov_types::Message { role: .Assistant, content: prov_types::ContentPart[.Text("a2".text())] },
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u3".text())] }
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.Text("u2".to_string())] },
+        prov_types::Message { role: .Assistant, content: []prov_types::ContentPart[.Text("a2".to_string())] },
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.Text("u3".to_string())] }
     ];
     aroute := prov_anthropic::Route {
         refusal_fallback: false,
-        auth: .ApiKey("k".text()),
-        base_url: "".text(),
-        betas: string[],
-        parent_agent_id: "".text(),
+        auth: .ApiKey("k".to_string()),
+        base_url: "".to_string(),
+        betas: []string(),
+        parent_agent_id: "".to_string(),
         fast: false,
-        device_id: "".text(),
-        account_uuid: "".text()
+        device_id: "".to_string(),
+        account_uuid: "".to_string()
     };
     built_a := prov_anthropic::build_request_with_compaction(&areq, &aroute, 80000, "keep state");
     t.check(
@@ -1611,7 +1612,7 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
     mut pos: u64 = 0;
     raw_a := built_a.body.bytes();
     while pos < raw_a.len() {
-        let Some(at) = raw_a[pos..].find(b"\"cache_control\"") else {
+        Some(at) := raw_a[pos..].find(b"\"cache_control\"") else {
             break;
         };
         cc_count += 1;
@@ -1622,25 +1623,25 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
     // 3. OpenAI Responses: EncryptedReasoning + Compaction + CompactionTrigger + max_output_tokens + /responses/compact parser + isolation
     mut oreq := base_request("gpt-6.1");
     oreq.max_tokens = 16;
-    oreq.messages = prov_types::Message[
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u1".text())] },
+    oreq.messages = []prov_types::Message[
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.Text("u1".to_string())] },
         prov_types::Message {
             role: .Assistant,
-            content: prov_types::ContentPart[
-                .Thinking(prov_types::ThinkingPart { text: "claude".text(), signature: "sig-claude".text() }),
-                .RedactedThinking("red-claude".text()),
-                .EncryptedReasoning(prov_types::EncryptedReasoningPart { id: "rs_1".text(), summary: "plan".text(), encrypted_content: "gAAAA_enc".text() }),
-                .Compaction(prov_types::CompactionPart { provider: "openai_responses".text(), id: "cmp_1".text(), content: "".text(), encrypted_content: "gAAAA_cmp".text() })
+            content: []prov_types::ContentPart[
+                .Thinking(prov_types::ThinkingPart { text: "claude".to_string(), signature: "sig-claude".to_string() }),
+                .RedactedThinking("red-claude".to_string()),
+                .EncryptedReasoning(prov_types::EncryptedReasoningPart { id: "rs_1".to_string(), summary: "plan".to_string(), encrypted_content: "gAAAA_enc".to_string() }),
+                .Compaction(prov_types::CompactionPart { provider: "openai_responses".to_string(), id: "cmp_1".to_string(), content: "".to_string(), encrypted_content: "gAAAA_cmp".to_string() })
             ]
         },
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.CompactionTrigger] }
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.CompactionTrigger] }
     ];
     oroute := prov_openai::ResponsesRoute {
-        bearer: "tok".text(),
-        account_id: "acct".text(),
-        turn_state: "ts-123".text(),
-        service_tier: "".text(),
-        baseline_effort: "".text()
+        bearer: "tok".to_string(),
+        account_id: "acct".to_string(),
+        turn_state: "ts-123".to_string(),
+        service_tier: "".to_string(),
+        baseline_effort: "".to_string()
     };
     built_o := prov_openai::build_responses_request(&oreq, &oroute);
     t.check(
@@ -1659,7 +1660,7 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
         "responses: parses /v1/responses/compact payload"
     );
     mut rs := prov_openai::ResponsesStream::new();
-    mut rev := prov_types::ProviderEvent[];
+    mut rev := []prov_types::ProviderEvent();
     rs.push(
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.1\"}}\n\n"
             + "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"c2\",\"encrypted_content\":\"gAAAA_sse\"}}\n\n"
@@ -1669,7 +1670,7 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
     mut sse_cmp_ok := false;
     for e in &rev {
         match e {
-            CompactionBlock(c) => { sse_cmp_ok = (c.encrypted_content == "gAAAA_sse") && (c.provider == "openai_responses"); },
+            .CompactionBlock(c) => { sse_cmp_ok = (c.encrypted_content == "gAAAA_sse") && (c.provider == "openai_responses"); },
             _ => {}
         }
     }
@@ -1678,47 +1679,47 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
     // 4. Chat Completions: active-turn reasoning_content + prompt_cache_key + OpenRouter cache_control
     mut creq := base_request("anthropic/claude-sonnet-5");
     creq.cache = .Ephemeral;
-    creq.prompt_cache_key = "borg-sess-1".text();
+    creq.prompt_cache_key = "borg-sess-1".to_string();
     creq.max_tokens = 1;
-    creq.messages = prov_types::Message[
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("old".text())] },
+    creq.messages = []prov_types::Message[
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.Text("old".to_string())] },
         prov_types::Message {
             role: .Assistant,
-            content: prov_types::ContentPart[
-                .Thinking(prov_types::ThinkingPart { text: "old-thought".text(), signature: "".text() }),
-                .ToolUse(prov_types::ToolUsePart { id: "c0".text(), name: "read".text(), input: schema("{}") })
+            content: []prov_types::ContentPart[
+                .Thinking(prov_types::ThinkingPart { text: "old-thought".to_string(), signature: "".to_string() }),
+                .ToolUse(prov_types::ToolUsePart { id: "c0".to_string(), name: "read".to_string(), input: schema("{}") })
             ]
         },
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.ToolResult(prov_types::ToolResultPart { tool_use_id: "c0".text(), content: "r0".text(), is_error: false })] },
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("now".text())] },
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.ToolResult(prov_types::ToolResultPart { tool_use_id: "c0".to_string(), content: "r0".to_string(), is_error: false })] },
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.Text("now".to_string())] },
         prov_types::Message {
             role: .Assistant,
-            content: prov_types::ContentPart[
-                .Thinking(prov_types::ThinkingPart { text: "active-thought".text(), signature: "".text() }),
-                .ToolUse(prov_types::ToolUsePart { id: "c1".text(), name: "read".text(), input: schema("{}") })
+            content: []prov_types::ContentPart[
+                .Thinking(prov_types::ThinkingPart { text: "active-thought".to_string(), signature: "".to_string() }),
+                .ToolUse(prov_types::ToolUsePart { id: "c1".to_string(), name: "read".to_string(), input: schema("{}") })
             ]
         },
-        prov_types::Message { role: .User, content: prov_types::ContentPart[.ToolResult(prov_types::ToolResultPart { tool_use_id: "c1".text(), content: "r1".text(), is_error: false })] }
+        prov_types::Message { role: .User, content: []prov_types::ContentPart[.ToolResult(prov_types::ToolResultPart { tool_use_id: "c1".to_string(), content: "r1".to_string(), is_error: false })] }
     ];
-    croute := prov_openai::chat_route(.OpenRouter, "https://openrouter.ai/api/v1", "k", string[]);
+    croute := prov_openai::chat_route(.OpenRouter, "https://openrouter.ai/api/v1", "k", []string());
     built_c := prov_openai::build_chat_request(&creq, &croute);
     // 5. Image MIME magic-byte relabeling before send (Anthropic + OpenAI Responses + Chat).
     // JPEG header (FF D8 FF E0) mislabeled as image/png; WebP header (RIFF....WEBP) mislabeled as image/jpeg.
-    jpeg_b64 := "/9j/4AAQSkZJRg==".text();
-    webp_b64 := "UklGRhIAAABXRUJQ".text();
-    gif_b64 := "R0lGODlhAQABAAAA".text();
-    png_b64 := "iVBORw0KGgoAAAANSUhEUg==".text();
+    jpeg_b64 := "/9j/4AAQSkZJRg==".to_string();
+    webp_b64 := "UklGRhIAAABXRUJQ".to_string();
+    gif_b64 := "R0lGODlhAQABAAAA".to_string();
+    png_b64 := "iVBORw0KGgoAAAANSUhEUg==".to_string();
     t.check(prov_types::effective_image_mime("image/png", &jpeg_b64) == "image/jpeg", "mime: relabels JPEG bytes mislabeled as PNG");
     t.check(prov_types::effective_image_mime("image/jpeg", &webp_b64) == "image/webp", "mime: relabels WebP bytes mislabeled as JPEG");
     t.check(prov_types::effective_image_mime("image/png", &gif_b64) == "image/gif", "mime: relabels GIF bytes mislabeled as PNG");
     t.check(prov_types::effective_image_mime("image/jpeg", &png_b64) == "image/png", "mime: relabels PNG bytes mislabeled as JPEG");
     mut ireq := base_request("claude-opus-5-6");
-    ireq.messages = prov_types::Message[
+    ireq.messages = []prov_types::Message[
         prov_types::Message {
             role: .User,
-            content: prov_types::ContentPart[
-                .Image(prov_types::ImagePart { media_type: "image/png".text(), data: jpeg_b64.bytes().text() }),
-                .Image(prov_types::ImagePart { media_type: "image/jpeg".text(), data: webp_b64.bytes().text() })
+            content: []prov_types::ContentPart[
+                .Image(prov_types::ImagePart { media_type: "image/png".to_string(), data: jpeg_b64.bytes().to_text_lossy() }),
+                .Image(prov_types::ImagePart { media_type: "image/jpeg".to_string(), data: webp_b64.bytes().to_text_lossy() })
             ]
         }
     ];
@@ -1743,10 +1744,10 @@ fn acp_resume_suite(t: &mut Suite) {
     // 1. Agent advertising sessionCapabilities.resume uses `session/resume`.
     mut c1 := prov_acp::AcpClient::new(prov_acp::antigravity());
     _ := c1.initialize("borgd/test");
-    mut evs := prov_acp::AcpEvent[];
+    mut evs := []prov_acp::AcpEvent();
     c1.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"Antigravity ACP Server\"},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}},\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":true}}}}}}".bytes(), &mut evs);
     t.check(c1.resume_support && c1.load_session_support, "acp_resume: parses resume & loadSession capabilities");
-    req1 := c1.resume_session(b"conv-123", b"/tmp", &prov_acp::McpServerSpec[], b"sys");
+    req1 := c1.resume_session(b"conv-123", b"/tmp", &[]prov_acp::McpServerSpec(), b"sys");
     t.check(req1.bytes().find(b"\"method\":\"session/resume\"").is_some(), "acp_resume: sends session/resume when supported");
     t.check(req1.bytes().find(b"\"sessionId\":\"conv-123\"").is_some(), "acp_resume: includes target sessionId");
     evs.clear();
@@ -1760,7 +1761,7 @@ fn acp_resume_suite(t: &mut Suite) {
     evs.clear();
     c2.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}".bytes(), &mut evs);
     t.check(!c2.resume_support && c2.load_session_support, "acp_load: parses loadSession without resume");
-    req2 := c2.resume_session(b"conv-456", b"/tmp", &prov_acp::McpServerSpec[], b"sys");
+    req2 := c2.resume_session(b"conv-456", b"/tmp", &[]prov_acp::McpServerSpec(), b"sys");
     t.check(req2.bytes().find(b"\"method\":\"session/load\"").is_some(), "acp_load: sends session/load fallback");
     evs.clear();
     c2.handle("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"conv-456\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"historical replay\"}}}}".bytes(), &mut evs);

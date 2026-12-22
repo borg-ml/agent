@@ -8,6 +8,7 @@
 // brave, tavily, perplexity. When none is keyed it tries the keyless routes one after another:
 // exa-mcp, firecrawl-mcp, then duckduckgo, which scrapes HTML and so comes last.
 module tool_search;
+use mem;
 use env;
 use json;
 use strings;
@@ -34,8 +35,8 @@ pub enum Backend: u8 {
 
 const BACKEND_COUNT: u64 = 9;
 
-fn keyed_order() -> Backend[] {
-    Backend[.Exa, .Firecrawl, .Parallel, .Brave, .Tavily, .Perplexity]
+fn keyed_order() -> []Backend {
+    []Backend[.Exa, .Firecrawl, .Parallel, .Brave, .Tavily, .Perplexity]
 }
 
 impl Backend {
@@ -76,40 +77,40 @@ impl Backend {
             || (self.* == Backend::DuckDuckGo)
     }
     // Credential variables, first non-empty wins (§5.1).
-    pub fn credential_envs(&self) -> string[] {
+    pub fn credential_envs(&self) -> []string {
         match self {
             .Exa => {
-                return string["EXA_API_KEY".to_string(), "BORG_EXA_API_KEY".to_string()];
+                return []string["EXA_API_KEY".to_string(), "BORG_EXA_API_KEY".to_string()];
             },
             .Firecrawl => {
-                return string[
+                return []string[
                     "FIRECRAWL_API_KEY".to_string(),
                     "FIRECRAWL_KEY".to_string(),
                     "BORG_FIRECRAWL_API_KEY".to_string()
                 ];
             },
             .Parallel => {
-                return string["PARALLEL_API_KEY".to_string(), "BORG_PARALLEL_API_KEY".to_string()];
+                return []string["PARALLEL_API_KEY".to_string(), "BORG_PARALLEL_API_KEY".to_string()];
             },
             .Brave => {
-                return string[
+                return []string[
                     "BRAVE_SEARCH_API_KEY".to_string(),
                     "BRAVE_API_KEY".to_string(),
                     "BORG_BRAVE_SEARCH_API_KEY".to_string()
                 ];
             },
             .Tavily => {
-                return string["TAVILY_API_KEY".to_string(), "BORG_TAVILY_API_KEY".to_string()];
+                return []string["TAVILY_API_KEY".to_string(), "BORG_TAVILY_API_KEY".to_string()];
             },
             .Perplexity => {
-                return string[
+                return []string[
                     "PERPLEXITY_API_KEY".to_string(),
                     "PPLX_API_KEY".to_string(),
                     "BORG_PERPLEXITY_API_KEY".to_string()
                 ];
             },
             _ => {
-                return string[];
+                return []string();
             }
         }
     }
@@ -153,12 +154,12 @@ $copy pub enum Choice {
 
 // Credentials never leave this struct except as request headers.
 pub struct Credentials {
-    keys: string[]
+    keys: []string
 }
 
 impl Credentials {
     pub fn none() -> Credentials {
-        mut keys := string[];
+        mut keys := []string();
         for i in BACKEND_COUNT {
             keys.push("".to_string());
         }
@@ -168,7 +169,7 @@ impl Credentials {
         mut creds := Credentials::none();
         for b in keyed_order() {
             for name in b.credential_envs() {
-                if let Some(v) = env::var(name) {
+                if Some(v) := env::var(name) {
                     if v.bytes().trim().len() != 0 {
                         creds.set(b, v.bytes().trim());
                         break;
@@ -179,16 +180,16 @@ impl Credentials {
         creds
     }
     pub fn set(&mut self, backend: Backend, key: &[u8]) {
-        self.keys[backend.u8().u64()] = key.text();
+        self.keys[backend.u8().u64()] = key.to_text_lossy();
     }
     pub fn has(&self, backend: Backend) -> bool {
         !backend.keyless() && (self.keys[backend.u8().u64()].len() != 0)
     }
     fn key(&self, backend: Backend) -> string {
-        self.keys[backend.u8().u64()].text()
+        self.keys[backend.u8().u64()].to_text_lossy()
     }
-    pub fn keyed(&self) -> Backend[] {
-        mut out := Backend[];
+    pub fn keyed(&self) -> []Backend {
+        mut out := []Backend();
         for b in keyed_order() {
             if self.has(b) {
                 out.push(b);
@@ -216,7 +217,7 @@ fn usage_error(message: string) -> SearchError {
 }
 
 pub fn parse_choice(spelling: &[u8]) -> SearchError!Choice {
-    s := spelling.trim().to_lower().text();
+    s := spelling.trim().to_lower().to_text_lossy();
     match s.bytes() {
         "" | "auto" => {
             return Choice::Auto;
@@ -261,11 +262,11 @@ pub fn parse_choice(spelling: &[u8]) -> SearchError!Choice {
 pub struct SearchRequest {
     pub query: string,
     pub max_results: u64,
-    include_domains: string[],
-    exclude_domains: string[]
+    include_domains: []string,
+    exclude_domains: []string
 }
 
-fn validate_domains(domains: &string[], field: &str) -> SearchError!() {
+fn validate_domains(domains: &[string], field: &str) -> SearchError!() {
     if domains.len() > MAX_DOMAIN_FILTERS {
         return usage_error(f"{field} accepts at most 20 domains");
     }
@@ -285,8 +286,8 @@ fn validate_domains(domains: &string[], field: &str) -> SearchError!() {
 pub fn new_request(
     query: &[u8],
     max_results: u64,
-    include_domains: string[],
-    exclude_domains: string[]
+    include_domains: []string,
+    exclude_domains: []string
 ) -> SearchError!SearchRequest {
     q := query.trim();
     if q.len() == 0 {
@@ -305,7 +306,7 @@ pub fn new_request(
     validate_domains(&include_domains, "include_domains")?;
     validate_domains(&exclude_domains, "exclude_domains")?;
     SearchRequest {
-        query: q.text(),
+        query: q.to_text_lossy(),
         max_results: n,
         include_domains,
         exclude_domains,
@@ -320,7 +321,7 @@ pub struct Header {
 pub struct HttpRequest {
     pub method: string,
     pub url: string,
-    pub headers: Header[],
+    pub headers: []Header,
     pub body: string?
 }
 
@@ -329,7 +330,7 @@ impl HttpRequest {
     pub fn header(&self, name: &[u8]) -> string? {
         for h in &self.headers {
             if h.name == name {
-                return h.value.text();
+                return h.value.to_string();
             }
         }
         None
@@ -340,16 +341,16 @@ impl HttpRequest {
         start := (u.find(b"://") ?? 0) + 3;
         rest := &u[start..];
         slash := rest.find(b"/") ?? rest.len();
-        rest[slash..].text()
+        rest[slash..].to_text_lossy()
     }
 }
 
 fn header(name: &str, value: &[u8]) -> Header {
-    Header { name: name.to_string(), value: value.text() }
+    Header { name: name.to_string(), value: value.to_text_lossy() }
 }
 
 fn jstr(s: &[u8]) -> json::Value {
-    json::Value::Str(s.text())
+    json::Value::Str(s.to_text_lossy())
 }
 
 fn jint(n: u64) -> json::Value {
@@ -360,8 +361,8 @@ fn member(key: &str, value: json::Value) -> json::Member {
     json::Member { key: key.to_string(), value }
 }
 
-fn jlist(items: &string[]) -> json::Value {
-    mut out := json::Value[];
+fn jlist(items: &[string]) -> json::Value {
+    mut out := []json::Value();
     for s in items {
         out.push(jstr(s));
     }
@@ -372,18 +373,18 @@ fn post_json(url: &str, auth: Header, body: json::Value) -> HttpRequest {
     HttpRequest {
         method: "POST".to_string(),
         url: url.to_string(),
-        headers: Header[auth, header("content-type", b"application/json")],
+        headers: []Header[auth, header("content-type", b"application/json")],
         body: json::to_text(&body),
     }
 }
 
 // A keyless MCP endpoint's `tools/call`.
-fn mcp_request(url: &str, tool: &[u8], args: json::Member[], version: &[u8]) -> HttpRequest {
+fn mcp_request(url: &str, tool: &[u8], args: []json::Member, version: &[u8]) -> HttpRequest {
     params := json::Value::Object(
-        json::Member[member("name", jstr(tool)), member("arguments", json::Value::Object(args))]
+        []json::Member[member("name", jstr(tool)), member("arguments", json::Value::Object(args))]
     );
     body := json::Value::Object(
-        json::Member[
+        []json::Member[
             member("jsonrpc", jstr(b"2.0")),
             member("id", jint(1)),
             member("method", jstr(b"tools/call")),
@@ -393,10 +394,10 @@ fn mcp_request(url: &str, tool: &[u8], args: json::Member[], version: &[u8]) -> 
     HttpRequest {
         method: "POST".to_string(),
         url: url.to_string(),
-        headers: Header[
+        headers: []Header[
             header("accept", b"application/json, text/event-stream"),
             header("content-type", b"application/json"),
-            header("user-agent", f"borg/{version.text()}".bytes())
+            header("user-agent", f"borg/{version.to_text_lossy()}".bytes())
         ],
         body: json::to_text(&body),
     }
@@ -405,7 +406,7 @@ fn mcp_request(url: &str, tool: &[u8], args: json::Member[], version: &[u8]) -> 
 // application/x-www-form-urlencoded value (space is `+`).
 pub fn form_encode(s: &[u8]) -> string {
     digits := b"0123456789ABCDEF";
-    mut out := u8[];
+    mut out := []u8();
     for b in s {
         unreserved := ((b >= '0') && (b <= '9'))
             || ((b >= 'a') && (b <= 'z'))
@@ -424,7 +425,7 @@ pub fn form_encode(s: &[u8]) -> string {
             out.push(digits[(b & 15).u64()]);
         }
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 // The request for one backend. Keyless backends ignore `creds`; `version` is Borg's package
@@ -439,12 +440,12 @@ pub fn build_request(
     key := creds.key(backend);
     match backend {
         .Exa => {
-            mut m := json::Member[
+            mut m := []json::Member[
                 member("query", jstr(q)),
                 member("numResults", jint(req.max_results)),
                 member(
                     "contents",
-                    json::Value::Object(json::Member[member("highlights", json::Value::Bool(true))])
+                    json::Value::Object([]json::Member[member("highlights", json::Value::Bool(true))])
                 )
             ];
             if req.include_domains.len() != 0 {
@@ -460,10 +461,10 @@ pub fn build_request(
             );
         },
         .Firecrawl => {
-            mut m := json::Member[
+            mut m := []json::Member[
                 member("query", jstr(q)),
                 member("limit", jint(req.max_results)),
-                member("sources", json::Value::Array(json::Value[jstr(b"web")])),
+                member("sources", json::Value::Array([]json::Value[jstr(b"web")])),
                 member("highlights", json::Value::Bool(true))
             ];
             if req.include_domains.len() != 0 {
@@ -479,9 +480,9 @@ pub fn build_request(
             );
         },
         .Parallel => {
-            m := json::Member[
+            m := []json::Member[
                 member("objective", jstr(q)),
-                member("search_queries", json::Value::Array(json::Value[jstr(q)])),
+                member("search_queries", json::Value::Array([]json::Value[jstr(q)])),
                 member("mode", jstr(b"turbo")),
                 member("max_chars_total", jint(req.max_results * MAX_SNIPPET_CHARS))
             ];
@@ -496,7 +497,7 @@ pub fn build_request(
             return HttpRequest {
                 method: "GET".to_string(),
                 url,
-                headers: Header[
+                headers: []Header[
                     header("accept", b"application/json"),
                     header("accept-encoding", b"gzip"),
                     header("x-subscription-token", key.bytes())
@@ -505,7 +506,7 @@ pub fn build_request(
             };
         },
         .Tavily => {
-            mut m := json::Member[
+            mut m := []json::Member[
                 member("query", jstr(q)),
                 member("max_results", jint(req.max_results))
             ];
@@ -523,13 +524,13 @@ pub fn build_request(
         },
         .Perplexity => {
             message := json::Value::Object(
-                json::Member[member("role", jstr(b"user")), member("content", jstr(q))]
+                []json::Member[member("role", jstr(b"user")), member("content", jstr(q))]
             );
-            mut m := json::Member[
+            mut m := []json::Member[
                 member("model", jstr(b"sonar")),
-                member("messages", json::Value::Array(json::Value[message]))
+                member("messages", json::Value::Array([]json::Value[message]))
             ];
-            mut filter := json::Value[];
+            mut filter := []json::Value();
             for d in &req.include_domains {
                 filter.push(jstr(d));
             }
@@ -549,12 +550,12 @@ pub fn build_request(
             return mcp_request(
                 "https://mcp.exa.ai/mcp",
                 b"web_search_exa",
-                json::Member[member("query", jstr(q)), member("numResults", jint(req.max_results))],
+                []json::Member[member("query", jstr(q)), member("numResults", jint(req.max_results))],
                 version
             );
         },
         .FirecrawlMcp => {
-            mut args := json::Member[member("query", jstr(q)), member("limit", jint(req.max_results))];
+            mut args := []json::Member[member("query", jstr(q)), member("limit", jint(req.max_results))];
             if req.include_domains.len() != 0 {
                 args.push(member("includeDomains", jlist(&req.include_domains)));
             }
@@ -567,9 +568,9 @@ pub fn build_request(
             return HttpRequest {
                 method: "GET".to_string(),
                 url: f"https://html.duckduckgo.com/html/?q={form_encode(q)}",
-                headers: Header[
+                headers: []Header[
                     header("accept", b"text/html"),
-                    header("user-agent", f"borg/{version.text()}".bytes())
+                    header("user-agent", f"borg/{version.to_text_lossy()}".bytes())
                 ],
                 body: None,
             };
@@ -590,16 +591,16 @@ pub struct SearchResponse {
     pub backend: string,
     pub query: string,
     pub request_id: string?,
-    pub results: SearchResult[],
+    pub results: []SearchResult,
     // Contributing backends of a federated response; empty for a single backend.
-    pub backends: string[],
-    pub warnings: string[]
+    pub backends: []string,
+    pub warnings: []string
 }
 
 // At most 2000 characters, then `…`.
 pub fn truncate_snippet(text: &[u8]) -> string {
     if text.char_count() <= MAX_SNIPPET_CHARS {
-        return text.text();
+        return text.to_text_lossy();
     }
     mut chars: u64 = 0;
     mut i: u64 = 0;
@@ -607,23 +608,23 @@ pub fn truncate_snippet(text: &[u8]) -> string {
         i += strings::utf8_width(text[i]);
         chars += 1;
     }
-    text[..i].text() + "…"
+    text[..i].to_text_lossy() + "…"
 }
 
 fn str_field(v: &json::Value, key: &str) -> string? {
-    if let Some(f) = v.get(key) {
-        if let Some(s) = f.as_str() {
-            return s.text();
+    if Some(f) := v.get(key) {
+        if Some(s) := f.as_str() {
+            return s.to_text_lossy();
         }
     }
     None
 }
 
-fn first_str(v: &json::Value, keys: &string[]) -> string? {
+fn first_str(v: &json::Value, keys: &[string]) -> string? {
     for k in keys {
-        if let Some(f) = v.get(k) {
-            if let Some(s) = f.as_str() {
-                return s.text();
+        if Some(f) := v.get(k) {
+            if Some(s) := f.as_str() {
+                return s.to_text_lossy();
             }
         }
     }
@@ -631,19 +632,19 @@ fn first_str(v: &json::Value, keys: &string[]) -> string? {
 }
 
 // First field that is a string, or a non-empty array of strings joined by `\n`.
-fn first_text(v: &json::Value, keys: &string[]) -> string {
+fn first_text(v: &json::Value, keys: &[string]) -> string {
     for k in keys {
-        let Some(f) = v.get(k) else {
+        Some(f) := v.get(k) else {
             continue;
         };
-        if let Some(s) = f.as_str() {
+        if Some(s) := f.as_str() {
             return truncate_snippet(s.bytes());
         }
-        if let Some(items) = f.as_array() {
-            mut parts := string[];
+        if Some(items) := f.as_array() {
+            mut parts := []string();
             for item in items {
-                if let Some(s) = item.as_str() {
-                    parts.push(s.text());
+                if Some(s) := item.as_str() {
+                    parts.push(s.to_text_lossy());
                 }
             }
             joined := parts.join("\n");
@@ -655,28 +656,28 @@ fn first_text(v: &json::Value, keys: &string[]) -> string {
     "".to_string()
 }
 
-fn keys(names: &str) -> string[] {
-    mut out := string[];
+fn keys(names: &str) -> []string {
+    mut out := []string();
     for n in names.bytes().split_byte(',') {
-        out.push(n.text());
+        out.push(n.to_text_lossy());
     }
     out
 }
 
 fn at_path<a>(v: &a json::Value, outer: &str, inner: &str) -> (&a json::Value)? {
-    if let Some(x) = v.get(outer) {
+    if Some(x) := v.get(outer) {
         return x.get(inner);
     }
     None
 }
 
 // Results whose `title` and `url` are strings, mapped with the backend's field fallbacks.
-fn map_results(items: (&json::Value)?, backend: Backend) -> SearchResult[] {
-    mut out := SearchResult[];
-    let Some(list) = items else {
+fn map_results(items: (&json::Value)?, backend: Backend) -> []SearchResult {
+    mut out := []SearchResult();
+    Some(list) := items else {
         return out;
     };
-    let Some(arr) = list.as_array() else {
+    Some(arr) := list.as_array() else {
         return out;
     };
     for r in arr {
@@ -690,7 +691,7 @@ fn map_results(items: (&json::Value)?, backend: Backend) -> SearchResult[] {
                 published = str_field(r, "publishedDate");
             },
             .Firecrawl => {
-                if let Some(meta) = r.get("metadata") {
+                if Some(meta) := r.get("metadata") {
                     if title == None {
                         title = str_field(meta, "title");
                     }
@@ -702,7 +703,7 @@ fn map_results(items: (&json::Value)?, backend: Backend) -> SearchResult[] {
                 for k in keys("publishedDate,published_at,date") {
                     published = str_field(r, &k);
                     if published == None {
-                        if let Some(meta) = r.get("metadata") {
+                        if Some(meta) := r.get("metadata") {
                             published = str_field(meta, &k);
                         }
                     }
@@ -729,10 +730,10 @@ fn map_results(items: (&json::Value)?, backend: Backend) -> SearchResult[] {
             },
             _ => {}
         }
-        let Some(t) = title else {
+        Some(t) := title else {
             continue;
         };
-        let Some(u) = url else {
+        Some(u) := url else {
             continue;
         };
         out.push(SearchResult { title: t, url: u, snippet, published_at: published });
@@ -740,13 +741,13 @@ fn map_results(items: (&json::Value)?, backend: Backend) -> SearchResult[] {
     out
 }
 
-fn string_list(v: (&json::Value)?) -> string[] {
-    mut out := string[];
-    if let Some(x) = v {
-        if let Some(items) = x.as_array() {
+fn string_list(v: (&json::Value)?) -> []string {
+    mut out := []string();
+    if Some(x) := v {
+        if Some(items) := x.as_array() {
             for item in items {
-                if let Some(s) = item.as_str() {
-                    out.push(s.text());
+                if Some(s) := item.as_str() {
+                    out.push(s.to_text_lossy());
                 }
             }
         }
@@ -788,8 +789,8 @@ pub fn parse_response(
         return failure(backend, false, f"{backend.label()} response exceeded 8388608 bytes");
     }
     mut request_id: string? = None;
-    mut warnings := string[];
-    mut results := SearchResult[];
+    mut warnings := []string();
+    mut results := []SearchResult();
     match backend {
         .Exa => {
             v := parse_json_body(backend, body)?;
@@ -799,7 +800,7 @@ pub fn parse_response(
         .Firecrawl => {
             v := parse_json_body(backend, body)?;
             request_id = str_field(&v, "id");
-            if let Some(w) = str_field(&v, "warning") {
+            if Some(w) := str_field(&v, "warning") {
                 warnings.push(w);
             }
             results = map_results(at_path(&v, "data", "web"), backend);
@@ -827,7 +828,7 @@ pub fn parse_response(
                 for u in string_list(v.get("citations")) {
                     results.push(
                         SearchResult {
-                            title: u.text(),
+                            title: u.to_text_lossy(),
                             url: u,
                             snippet: "".to_string(),
                             published_at: None,
@@ -856,10 +857,10 @@ pub fn parse_response(
     }
     SearchResponse {
         backend: backend.name(),
-        query: req.query.text(),
+        query: req.query.to_string(),
         request_id,
         results: normalize_results(req, results),
-        backends: string[],
+        backends: []string(),
         warnings,
     }
 }
@@ -873,19 +874,19 @@ fn mcp_payload(backend: Backend, body: &[u8]) -> SearchError!json::Value {
             continue;
         }
         match json::parse(line[5..].trim()) {
-            v: json::Value => {
+            Ok(v) => {
                 if (v.get("result") != None) || (v.get("error") != None) {
                     return v;
                 }
             },
-            e: json::Error => { _ := e; }
+            Err(e) => { _ := e; }
         }
     }
     json::parse(body.trim()) ?? return transport_failure(backend)
 }
 
 fn bool_at(v: (&json::Value)?) -> bool {
-    if let Some(x) = v {
+    if Some(x) := v {
         return x.as_bool() ?? false;
     }
     false
@@ -896,9 +897,9 @@ fn mcp_result_text(
     payload: &json::Value,
     creds: &Credentials
 ) -> SearchError!string {
-    if let Some(err) = payload.get("error") {
+    if Some(err) := payload.get("error") {
         mut retryable := true;
-        if let Some(c) = err.get("code") {
+        if Some(c) := err.get("code") {
             code := c.as_i64() ?? 0;
             retryable = (code != -32700) && (code != -32600) && (code != -32601) && (
                 code != -32602
@@ -910,18 +911,18 @@ fn mcp_result_text(
             f"{backend.label()} failed (possibly rate limited)"
         );
     }
-    let Some(result) = payload.get("result") else {
+    Some(result) := payload.get("result") else {
         return failure(backend, false, f"{backend.label()} returned no content");
     };
-    let Some(content) = result.get("content") else {
+    Some(content) := result.get("content") else {
         return failure(backend, false, f"{backend.label()} returned no content");
     };
-    let Some(items) = content.as_array() else {
+    Some(items) := content.as_array() else {
         return failure(backend, false, f"{backend.label()} returned no content");
     };
-    mut parts := string[];
+    mut parts := []string();
     for item in items {
-        if let Some(t) = str_field(item, "text") {
+        if Some(t) := str_field(item, "text") {
             parts.push(t);
         }
     }
@@ -930,7 +931,7 @@ fn mcp_result_text(
         keyed := creds.keyed();
         mut retry := "no keyed backend is configured on this host; configure EXA_API_KEY, FIRECRAWL_API_KEY, PARALLEL_API_KEY or BRAVE_SEARCH_API_KEY for keyed search".to_string();
         if keyed.len() != 0 {
-            mut names := string[];
+            mut names := []string();
             for b in keyed {
                 names.push(b.name());
             }
@@ -957,7 +958,7 @@ fn missing_value(v: &[u8]) -> bool {
     (t.len() == 0) || (t == "n/a") || (t == "na") || (t == "none") || (t == "unknown") || (t == "-")
 }
 
-fn append_snippet(results: &mut SearchResult[], line: &[u8]) {
+fn append_snippet(results: &mut []SearchResult, line: &[u8]) {
     if (line.len() == 0) || (results.len() == 0) {
         return;
     }
@@ -965,15 +966,15 @@ fn append_snippet(results: &mut SearchResult[], line: &[u8]) {
     if results[last].snippet.len() != 0 {
         results[last].snippet.append("\n");
     }
-    results[last].snippet.append(line.text());
+    results[last].snippet.append(line.to_text_lossy());
 }
 
 // Label lines `Title:/URL:/Published:/Author:/Highlights:/Text:/Summary:`; `Title` starts a result,
 // highlight/text/summary values and unlabeled lines extend the snippet; results without a URL drop.
-fn parse_exa_mcp_text(text: &[u8]) -> SearchResult[] {
-    mut results := SearchResult[];
+fn parse_exa_mcp_text(text: &[u8]) -> []SearchResult {
+    mut results := []SearchResult();
     for line in text.lines() {
-        if let Some(colon) = line.find(b":") {
+        if Some(colon) := line.find(b":") {
             label := line[..colon].trim().to_lower();
             value := line[colon + 1..].trim();
             known := (label == "title")
@@ -988,19 +989,19 @@ fn parse_exa_mcp_text(text: &[u8]) -> SearchResult[] {
                 if label == "title" {
                     results.push(
                         SearchResult {
-                            title: value.text(),
+                            title: value.to_text_lossy(),
                             url: "".to_string(),
                             snippet: "".to_string(),
                             published_at: None,
                         }
                     );
                 } else if (label == "url") && (last != 0) {
-                    results[last - 1].url = value.text();
+                    results[last - 1].url = value.to_text_lossy();
                 } else if (label == "published") && (last != 0) {
                     if missing_value(value) {
                         results[last - 1].published_at = None;
                     } else {
-                        results[last - 1].published_at = value.text();
+                        results[last - 1].published_at = value.to_text_lossy();
                     }
                 } else if (label == "highlights") || (label == "text") || (label == "summary") {
                     append_snippet(&mut results, value);
@@ -1010,7 +1011,7 @@ fn parse_exa_mcp_text(text: &[u8]) -> SearchResult[] {
         }
         append_snippet(&mut results, line.trim());
     }
-    mut out := SearchResult[];
+    mut out := []SearchResult();
     for r in results {
         if r.url.bytes().trim().len() == 0 {
             continue;
@@ -1048,14 +1049,14 @@ fn hex_val(c: u8) -> u64? {
     None
 }
 
-fn percent_decode(s: &[u8]) -> u8[] {
-    mut out := u8[];
+fn percent_decode(s: &[u8]) -> []u8 {
+    mut out := []u8();
     mut i: u64 = 0;
     while i < s.len() {
         c := s[i];
         if (c == '%') && (i + 2 < s.len()) {
-            if let Some(hi) = hex_val(s[i + 1]) {
-                if let Some(lo) = hex_val(s[i + 2]) {
+            if Some(hi) := hex_val(s[i + 1]) {
+                if Some(lo) := hex_val(s[i + 2]) {
                     out.push((hi * 16 + lo).u8());
                     i += 3;
                     continue;
@@ -1074,7 +1075,7 @@ fn percent_decode(s: &[u8]) -> u8[] {
 
 // Tag-stripped, entity-decoded, whitespace-collapsed text.
 fn html_text(s: &[u8]) -> string {
-    mut raw := u8[];
+    mut raw := []u8();
     mut in_tag := false;
     for b in s {
         if b == '<' {
@@ -1086,7 +1087,7 @@ fn html_text(s: &[u8]) -> string {
         }
     }
     decoded := raw
-        .text()
+        .to_text_lossy()
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
@@ -1094,40 +1095,40 @@ fn html_text(s: &[u8]) -> string {
         .replace("&gt;", ">")
         .replace("&nbsp;", " ")
         .replace("&amp;", "&");
-    mut words := string[];
+    mut words := []string();
     for w in decoded.bytes().split_whitespace() {
-        words.push(w.text());
+        words.push(w.to_text_lossy());
     }
     words.join(" ")
 }
 
-fn attr_value(tag: &[u8], name: &str) -> u8[]? {
+fn attr_value(tag: &[u8], name: &str) -> ([]u8)? {
     needle := f"{name}=\"";
-    let Some(at) = tag.find(needle.bytes()) else {
+    Some(at) := tag.find(needle.bytes()) else {
         return None;
     };
     start := at + needle.len();
     end := start + (tag[start..].find(b"\"") ?? 0);
-    tag[start..end].copy()
+    tag[start..end].to_vec()
 }
 
 // DuckDuckGo wraps targets as `//duckduckgo.com/l/?uddg=<percent-encoded>&rut=...`.
 fn ddg_target(href: &[u8]) -> string {
-    if let Some(at) = href.find(b"uddg=") {
+    if Some(at) := href.find(b"uddg=") {
         rest := &href[at + 5..];
         end := rest.find(b"&") ?? rest.len();
-        return percent_decode(&rest[..end]).text();
+        return percent_decode(&rest[..end]).to_text_lossy();
     }
     if href.starts_with(b"//") {
-        return "https:".to_string() + href.text();
+        return "https:".to_string() + href.to_text_lossy();
     }
-    href.text()
+    href.to_text_lossy()
 }
 
 // The element whose class attribute contains `class_name`, from `from`: (tag, inner html, end).
-fn find_element(html: &[u8], from: u64, class_name: &str) -> (u8[], u8[], u64)? {
+fn find_element(html: &[u8], from: u64, class_name: &str) -> ([]u8, []u8, u64)? {
     needle := f"class=\"{class_name}\"";
-    let Some(rel) = html[from..].find(needle.bytes()) else {
+    Some(rel) := html[from..].find(needle.bytes()) else {
         return None;
     };
     at := from + rel;
@@ -1137,10 +1138,10 @@ fn find_element(html: &[u8], from: u64, class_name: &str) -> (u8[], u8[], u64)? 
     }
     tag_end := at + (html[at..].find(b">") ?? 0);
     close := tag_end + (html[tag_end..].find(b"</") ?? (html.len() - tag_end));
-    (html[open..tag_end].copy(), html[tag_end + 1..close].copy(), close)
+    (html[open..tag_end].to_vec(), html[tag_end + 1..close].to_vec(), close)
 }
 
-fn parse_duckduckgo(body: &[u8]) -> SearchError!SearchResult[] {
+fn parse_duckduckgo(body: &[u8]) -> SearchError![]SearchResult {
     if ddg_anomaly(body) {
         return failure(
             .DuckDuckGo,
@@ -1148,15 +1149,15 @@ fn parse_duckduckgo(body: &[u8]) -> SearchError!SearchResult[] {
             "DuckDuckGo returned a bot challenge (anomaly page)".to_string()
         );
     }
-    mut out := SearchResult[];
+    mut out := []SearchResult();
     mut pos: u64 = 0;
-    while let Some(found) = find_element(body, pos, "result__a") {
+    while Some(found) := find_element(body, pos, "result__a") {
         (tag, inner, end) := found;
         pos = end;
-        href := attr_value(&tag, "href") ?? u8[];
+        href := attr_value(&tag, "href") ?? []u8();
         mut snippet := "".to_string();
         next_title := body[pos..].find(b"class=\"result__a\"");
-        if let Some(sn) = find_element(body, pos, "result__snippet") {
+        if Some(sn) := find_element(body, pos, "result__snippet") {
             (_, sinner, send) := sn;
             before_next_title := match next_title {
                 Some(t) => send - pos < t,
@@ -1190,7 +1191,7 @@ struct UrlParts {
 
 fn parse_url(raw: &[u8]) -> UrlParts? {
     s := raw.trim();
-    let Some(sep) = s.find(b"://") else {
+    Some(sep) := s.find(b"://") else {
         return None;
     };
     scheme := s[..sep].to_lower();
@@ -1198,19 +1199,19 @@ fn parse_url(raw: &[u8]) -> UrlParts? {
         return None;
     }
     mut rest := &s[sep + 3..];
-    if let Some(h) = rest.find(b"#") {
+    if Some(h) := rest.find(b"#") {
         rest = &rest[..h];
     }
     auth_end := rest.find(b"/") ?? (rest.find(b"?") ?? rest.len());
     mut authority := &rest[..auth_end];
-    if let Some(at) = authority.find(b"@") {
+    if Some(at) := authority.find(b"@") {
         authority = &authority[at + 1..];
     }
     mut host := authority.to_lower();
     mut port := "".to_string();
-    if let Some(c) = authority.find(b":") {
+    if Some(c) := authority.find(b":") {
         host = authority[..c].to_lower();
-        port = authority[c + 1..].text();
+        port = authority[c + 1..].to_text_lossy();
     }
     if host.len() == 0 {
         return None;
@@ -1218,11 +1219,11 @@ fn parse_url(raw: &[u8]) -> UrlParts? {
     tail := &rest[auth_end..];
     q := tail.find(b"?") ?? tail.len();
     UrlParts {
-        scheme: scheme.text(),
-        host: host.text(),
+        scheme: scheme.to_text_lossy(),
+        host: host.to_text_lossy(),
         port,
-        path: tail[..q].text(),
-        query: tail[q..].text(),
+        path: tail[..q].to_text_lossy(),
+        query: tail[q..].to_text_lossy(),
     }
 }
 
@@ -1236,10 +1237,10 @@ fn trim_trailing_slashes(s: &[u8]) -> &[u8] {
 
 // Dedup key: fragment removed, trailing `/` stripped, empty path => `/`, scheme/host lowercased.
 pub fn result_key(raw: &[u8]) -> string {
-    let Some(u) = parse_url(raw) else {
-        return trim_trailing_slashes(raw).text();
+    Some(u) := parse_url(raw) else {
+        return trim_trailing_slashes(raw).to_text_lossy();
     };
-    mut path := trim_trailing_slashes(u.path.bytes()).text();
+    mut path := trim_trailing_slashes(u.path.bytes()).to_text_lossy();
     if path.len() == 0 {
         path = "/".to_string();
     }
@@ -1247,7 +1248,7 @@ pub fn result_key(raw: &[u8]) -> string {
     if ((u.scheme == "https") && (u.port == "443")) || ((u.scheme == "http") && (u.port == "80")) {
         default_port = true;
     }
-    mut authority := u.host.text();
+    mut authority := u.host.to_string();
     if !default_port {
         authority = authority + ":" + u.port;
     }
@@ -1259,15 +1260,15 @@ fn host_matches(host: &[u8], raw_domain: &[u8]) -> bool {
     if d.starts_with(b"*.") {
         d = &d[2..];
     }
-    if let Some(slash) = d.find(b"/") {
+    if Some(slash) := d.find(b"/") {
         d = &d[..slash];
     }
     domain := d.to_lower();
-    (host == domain) || host.ends_with(f".{domain.text()}".bytes())
+    (host == domain) || host.ends_with(f".{domain.to_text_lossy()}".bytes())
 }
 
 pub fn domain_allowed(url: &[u8], req: &SearchRequest) -> bool {
-    let Some(u) = parse_url(url) else {
+    Some(u) := parse_url(url) else {
         return false;
     };
     for d in &req.exclude_domains {
@@ -1286,8 +1287,8 @@ pub fn domain_allowed(url: &[u8], req: &SearchRequest) -> bool {
     false
 }
 
-fn normalize_results(req: &SearchRequest, results: SearchResult[]) -> SearchResult[] {
-    mut out := SearchResult[];
+fn normalize_results(req: &SearchRequest, results: []SearchResult) -> []SearchResult {
+    mut out := []SearchResult();
     for r in results {
         if out.len() == req.max_results {
             break;
@@ -1310,10 +1311,10 @@ pub enum ChainStep {
 // Route plan plus the sequential-fallback state machine (§5.3). `federated()` plans run every
 // route in parallel and combine them with `merge`; the others step through `start`/`on_result`.
 pub struct SearchChain {
-    routes: Backend[],
+    routes: []Backend,
     federated: bool,
     next: u64,
-    warnings: string[],
+    warnings: []string,
     skipped: string?
 }
 
@@ -1324,10 +1325,10 @@ impl SearchChain {
             .Auto => {
                 if keyed.len() == 0 {
                     return SearchChain {
-                        routes: Backend[.ExaMcp, .FirecrawlMcp, .DuckDuckGo],
+                        routes: []Backend[.ExaMcp, .FirecrawlMcp, .DuckDuckGo],
                         federated: false,
                         next: 0,
-                        warnings: string[],
+                        warnings: []string(),
                         skipped: None,
                     };
                 }
@@ -1336,13 +1337,13 @@ impl SearchChain {
                     routes: keyed,
                     federated: many,
                     next: 0,
-                    warnings: string[],
+                    warnings: []string(),
                     skipped: None,
                 };
             },
             .Only(preferred) => {
                 available := preferred.keyless() || creds.has(preferred);
-                mut routes := Backend[];
+                mut routes := []Backend();
                 if available {
                     routes.push(preferred);
                 }
@@ -1365,13 +1366,13 @@ impl SearchChain {
                     routes,
                     federated: false,
                     next: 0,
-                    warnings: string[],
+                    warnings: []string(),
                     skipped,
                 };
             }
         }
     }
-    pub fn routes(&self) -> &Backend[] {
+    pub fn routes(&self) -> &[Backend] {
         &self.routes
     }
     pub fn federated(&self) -> bool {
@@ -1385,22 +1386,22 @@ impl SearchChain {
     // (even empty) response is final; a non-retryable failure stops the chain.
     pub fn on_result(&mut self, outcome: SearchError!SearchResponse) -> ChainStep {
         match outcome {
-            resp: SearchResponse => {
+            Ok(resp) => {
                 mut r := resp;
-                mut warnings := string[];
-                if let Some(s) = self.skipped.take() {
+                mut warnings := []string();
+                if Some(s) := self.skipped.take() {
                     warnings.push(s);
                 }
-                for w in self.warnings.replace(string[]) {
+                for w in mem::replace(&mut self.warnings, []string()) {
                     warnings.push(w);
                 }
-                for w in r.warnings.replace(string[]) {
+                for w in mem::replace(&mut r.warnings, []string()) {
                     warnings.push(w);
                 }
                 r.warnings = warnings;
                 return ChainStep::Done(r);
             },
-            e: SearchError => {
+            Err(e) => {
                 self.warnings.push(f"{e.backend}: {e.message}");
                 if !e.retryable {
                     return ChainStep::Failed(
@@ -1426,20 +1427,20 @@ impl SearchChain {
 // de-duplicated by `result_key`, truncated to `max_results`.
 pub fn merge(
     req: &SearchRequest,
-    outcomes: (SearchError!SearchResponse)[]
+    outcomes: [](SearchError!SearchResponse)
 ) -> SearchError!SearchResponse {
-    mut responses := SearchResponse[];
-    mut warnings := string[];
-    mut failures := string[];
+    mut responses := []SearchResponse();
+    mut warnings := []string();
+    mut failures := []string();
     for o in outcomes {
         match o {
-            r: SearchResponse => {
+            Ok(r) => {
                 for w in &r.warnings {
                     warnings.push(f"{r.backend}: {w}");
                 }
                 responses.push(r);
             },
-            e: SearchError => {
+            Err(e) => {
                 failures.push(f"{e.backend}: {e.message}");
             }
         }
@@ -1451,10 +1452,10 @@ pub fn merge(
         warnings.push(f"search failed: {f}");
     }
     mut seen: [string: bool] = [:];
-    mut results := SearchResult[];
-    mut backends := string[];
+    mut results := []SearchResult();
+    mut backends := []string();
     for r in responses {
-        backends.push(r.backend.text());
+        backends.push(r.backend.to_string());
         for item in r.results {
             key := result_key(item.url.bytes());
             if seen.contains(&key) {
@@ -1468,7 +1469,7 @@ pub fn merge(
     }
     SearchResponse {
         backend: "federated".to_string(),
-        query: req.query.text(),
+        query: req.query.to_string(),
         request_id: None,
         results,
         backends,

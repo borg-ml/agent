@@ -37,7 +37,7 @@ pub struct Route {
     // API-key route only; "" selects `default_base_url()`.
     pub base_url: string,
     // Approved extra betas, appended after the mandatory ones.
-    pub betas: string[],
+    pub betas: []string,
     // Subagents only.
     pub parent_agent_id: string,
     // Fast mode (`speed: "fast"`), sent only to models that offer it.
@@ -56,7 +56,7 @@ const SERVER_SIDE_FALLBACK_BETA: string = "server-side-fallback-2026-06-01";
 // The model Claude answers a refused request with, for the models that offer a server-side
 // refusal fallback ("" for the rest).
 pub fn refusal_fallback_model(model: &[u8]) -> &static str {
-    match model.trim().to_lower().text().bytes() {
+    match model.trim().to_lower().to_text_lossy().bytes() {
         "claude-sonnet-5-6" | "claude-opus-5" | "claude-opus-5-6" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2" => "claude-opus-4-8",
         _ => "",
     }
@@ -67,7 +67,7 @@ fn replays_fallback(req: &prov_types::TurnRequest) -> bool {
     for m in &req.messages {
         for part in &m.content {
             match part {
-                Fallback(_) => { return true; },
+                .Fallback(_) => { return true; },
                 _ => {}
             }
         }
@@ -79,12 +79,12 @@ fn asks_fallback(req: &prov_types::TurnRequest, route: &Route) -> bool {
     route.refusal_fallback && (refusal_fallback_model(&req.model).len() > 0)
 }
 
-fn push_header(headers: &mut prov_types::Header[], name: &str, value: &str) {
+fn push_header(headers: &mut []prov_types::Header, name: &str, value: &str) {
     headers.push(prov_types::Header { name: name.to_string(), value: value.to_string() });
 }
 
-fn beta_header(base: &str, extra: &string[]) -> string {
-    mut out := base.text();
+fn beta_header(base: &str, extra: &[string]) -> string {
+    mut out := base.to_string();
     for b in extra {
         if out.len() > 0 {
             out.append(",");
@@ -94,21 +94,21 @@ fn beta_header(base: &str, extra: &string[]) -> string {
     out
 }
 
-fn push_unique(list: &mut string[], beta: &[u8]) {
+fn push_unique(list: &mut []string, beta: &[u8]) {
     for b in list.iter() {
         if b == beta {
             return;
         }
     }
-    list.push(beta.text());
+    list.push(beta.to_text_lossy());
 }
 
 fn subscription(route: &Route) -> bool {
     match &route.auth {
-        OAuth(_) => {
+        .OAuth(_) => {
             return true;
         },
-        ApiKey(_) => {
+        .ApiKey(_) => {
             return false;
         }
     }
@@ -119,8 +119,8 @@ fn has_attribution(route: &Route) -> bool {
 }
 
 // Decodes UTF-8 bytes to UTF-16 code units (surrogate pairs for astral scalars, U+FFFD for invalid).
-fn utf8_to_utf16(s: &[u8]) -> u16[] {
-    mut out := u16[];
+fn utf8_to_utf16(s: &[u8]) -> []u16 {
+    mut out := []u16();
     mut i: u64 = 0;
     n := s.len();
     while i < n {
@@ -154,26 +154,26 @@ fn utf8_to_utf16(s: &[u8]) -> u16[] {
     out
 }
 
-fn first_user_text(messages: &prov_types::Message[]) -> string {
+fn first_user_text(messages: &[prov_types::Message]) -> string {
     for m in messages {
         if m.role.u8() == prov_types::Role::User.u8() {
             for part in &m.content {
                 match part {
-                    Text(t) => {
-                        return t.text();
+                    .Text(t) => {
+                        return t.to_text_lossy();
                     },
                     _ => {}
                 }
             }
-            return "".text();
+            return "".to_string();
         }
     }
-    "".text()
+    "".to_string()
 }
 
 fn fingerprint_text(text: &[u8]) -> string {
     units := utf8_to_utf16(text);
-    mut sample := u8[];
+    mut sample := []u8();
     sample.append(b"59cf53e54c78");
     for idx in [4, 7, 20] {
         mut u: u32 = 48; // '0'
@@ -187,10 +187,10 @@ fn fingerprint_text(text: &[u8]) -> string {
     }
     sample.append(CC_VERSION.bytes());
     hex := sample.sha256_hex_digest();
-    hex[..3].text()
+    hex[..3].to_text_lossy()
 }
 
-fn billing_system_text(messages: &prov_types::Message[], subagent: bool) -> string {
+fn billing_system_text(messages: &[prov_types::Message], subagent: bool) -> string {
     fp := fingerprint_text(first_user_text(messages).bytes());
     if subagent {
         return f"x-anthropic-billing-header: cc_version={CC_VERSION}.{fp}; cc_entrypoint=borg; cch=00000; cc_is_subagent=true;";
@@ -326,7 +326,7 @@ fn cch_next_skip(body: &[u8], cursor: u64) -> (u64, u64)? {
     for kind, key in keys {
         mut search := cursor;
         while search < n {
-            let Some(at) = find_bytes(body, search, n, key) else {
+            Some(at) := find_bytes(body, search, n, key) else {
                 break;
             };
             val := at + key.len();
@@ -334,7 +334,7 @@ fn cch_next_skip(body: &[u8], cursor: u64) -> (u64, u64)? {
             if kind == 0 {
                 end_opt = cch_array_end(body, val);
             } else if kind == 1 {
-                if let Some(q) = find_bytes(body, val, n, b"\"") {
+                if Some(q) := find_bytes(body, val, n, b"\"") {
                     end_opt = Some(q + 1);
                 }
             } else {
@@ -346,7 +346,7 @@ fn cch_next_skip(body: &[u8], cursor: u64) -> (u64, u64)? {
                     end_opt = Some(k);
                 }
             }
-            if let Some(end0) = end_opt {
+            if Some(end0) := end_opt {
                 mut s := at;
                 mut e := end0;
                 if (e < n) && (body[e] == b',') {
@@ -370,16 +370,16 @@ fn cch_next_skip(body: &[u8], cursor: u64) -> (u64, u64)? {
     None
 }
 
-fn cch_normalized(body: &[u8]) -> u8[] {
+fn cch_normalized(body: &[u8]) -> []u8 {
     n := body.len();
-    mut out := u8[];
+    mut out := []u8();
     mut cursor: u64 = 0;
     while cursor < n {
         skip := cch_next_skip(body, cursor);
         model := find_bytes(body, cursor, n, b"\"model\":\"");
         mut take_model := false;
         mut model_at: u64 = 0;
-        if let Some(m) = model {
+        if Some(m) := model {
             model_at = m;
             match &skip {
                 Some(se) => {
@@ -392,13 +392,13 @@ fn cch_normalized(body: &[u8]) -> u8[] {
         }
         if take_model {
             val := model_at + 9;
-            let Some(close) = find_bytes(body, val, n, b"\"") else {
+            Some(close) := find_bytes(body, val, n, b"\"") else {
                 out.append(&body[cursor..n]);
                 break;
             };
             out.append(&body[cursor..val]);
             cursor = close;
-        } else if let Some(se) = skip {
+        } else if Some(se) := skip {
             out.append(&body[cursor..se.0]);
             cursor = se.1;
         } else {
@@ -410,16 +410,16 @@ fn cch_normalized(body: &[u8]) -> u8[] {
 }
 
 // Stamps the `cch=00000` placeholder inside the first `"system":[` block in place.
-pub fn stamp_cch(body: &mut u8[]) -> bool {
+pub fn stamp_cch(body: &mut []u8) -> bool {
     n := body.len();
-    let Some(sys) = find_bytes(body, 0, n, b"\"system\":[") else {
+    Some(sys) := find_bytes(body, 0, n, b"\"system\":[") else {
         return false;
     };
     mut end := sys + 300;
     if end > n {
         end = n;
     }
-    let Some(at) = find_bytes(body, sys, end, b"cch=00000") else {
+    Some(at) := find_bytes(body, sys, end, b"cch=00000") else {
         return false;
     };
     slot := at + 4;
@@ -487,8 +487,8 @@ fn interleaved(model: &[u8]) -> bool {
 // Betas the request needs after the mandatory route ones, in order and without repeats: the
 // route's approved betas, interleaved thinking (every model but Claude 3), effort when the body
 // sends one, fast mode when it asks for it, and the 1-hour cache TTL the subscription route uses.
-fn effective_betas(req: &prov_types::TurnRequest, route: &Route) -> string[] {
-    mut out := string[];
+fn effective_betas(req: &prov_types::TurnRequest, route: &Route) -> []string {
+    mut out := []string();
     for b in &route.betas {
         push_unique(&mut out, b);
     }
@@ -526,11 +526,11 @@ pub fn build_request_with_compaction(
     if compact_trigger_tokens > 0 {
         push_unique(&mut extra_betas, "compact-2026-01-12");
     }
-    mut headers := prov_types::Header[];
-    mut url := "".text();
+    mut headers := []prov_types::Header();
+    mut url := "".to_string();
     match &route.auth {
-        OAuth(token) => {
-            url = oauth_url().text();
+        .OAuth(token) => {
+            url = oauth_url().to_text_lossy();
             push_header(&mut headers, "authorization", &f"Bearer {token}");
             push_header(&mut headers, "content-type", "application/json");
             push_header(&mut headers, "accept", "application/json");
@@ -553,13 +553,13 @@ pub fn build_request_with_compaction(
                 &beta_header(oauth_betas(), &extra_betas)
             );
         },
-        ApiKey(key) => {
-            mut base := route.base_url.text();
+        .ApiKey(key) => {
+            mut base := route.base_url.to_string();
             if base.len() == 0 {
-                base = default_base_url().text();
+                base = default_base_url().to_text_lossy();
             }
             if base.ends_with("/") {
-                base = base[..base.len() - 1].text();
+                base = base[..base.len() - 1].to_string();
             }
             url = f"{base}/v1/messages";
             push_header(&mut headers, "x-api-key", key);
@@ -571,15 +571,15 @@ pub fn build_request_with_compaction(
         }
     }
     mut body := build_body_inner(req, route, compact_trigger_tokens, compact_instructions);
-    mut raw := json::to_text(&body).bytes().copy();
+    mut raw := json::to_text(&body).bytes().to_vec();
     if has_attribution(route) {
         stamp_cch(&mut raw);
     }
     prov_types::HttpRequest {
-        method: "POST".text(),
+        method: "POST".to_string(),
         url,
         headers,
-        body: raw.text(),
+        body: raw.to_text_lossy(),
     }
 }
 
@@ -597,18 +597,18 @@ fn ephemeral(hour: bool) -> json::Value {
 // may carry an Anthropic `cache_control` breakpoint.
 struct WireMessage {
     role: prov_types::Role,
-    blocks: prov_types::JsonObject[],
-    cacheable: bool[]
+    blocks: []prov_types::JsonObject,
+    cacheable: []bool
 }
 
 // Ids of tool calls that have a result somewhere in the conversation.
-fn answered_ids(messages: &prov_types::Message[]) -> string[] {
-    mut ids := string[];
+fn answered_ids(messages: &[prov_types::Message]) -> []string {
+    mut ids := []string();
     for m in messages {
         for part in &m.content {
             match part {
-                ToolResult(r) => {
-                    ids.push(r.tool_use_id.text());
+                .ToolResult(r) => {
+                    ids.push(r.tool_use_id.to_text_lossy());
                 },
                 _ => {}
             }
@@ -617,7 +617,7 @@ fn answered_ids(messages: &prov_types::Message[]) -> string[] {
     ids
 }
 
-fn contains(ids: &string[], id: &[u8]) -> bool {
+fn contains(ids: &[string], id: &[u8]) -> bool {
     for x in ids {
         if x == id {
             return true;
@@ -627,14 +627,14 @@ fn contains(ids: &string[], id: &[u8]) -> bool {
 }
 
 // The wire block for one part, or None when it is dropped (unanswered tool_use).
-fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compaction: bool) -> prov_types::JsonObject? {
+fn wire_block(part: &prov_types::ContentPart, answered: &[string], native_compaction: bool) -> prov_types::JsonObject? {
     mut o := prov_types::JsonObject::new();
     match part {
-        Text(text) => {
+        .Text(text) => {
             o.str("type", "text");
             o.str("text", text);
         },
-        Image(img) => {
+        .Image(img) => {
             mime := prov_types::effective_image_mime(&img.media_type, &img.data);
             mut source := prov_types::JsonObject::new();
             source.str("type", "base64");
@@ -643,7 +643,7 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compac
             o.str("type", "image");
             o.set("source", source.value());
         },
-        ToolUse(call) => {
+        .ToolUse(call) => {
             if !contains(answered, &call.id) {
                 return None;
             }
@@ -652,7 +652,7 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compac
             o.str("name", &call.name);
             o.set("input", prov_types::json_clone(&call.input));
         },
-        ToolResult(result) => {
+        .ToolResult(result) => {
             o.str("type", "tool_result");
             o.str("tool_use_id", &result.tool_use_id);
             o.str("content", &result.content);
@@ -660,7 +660,7 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compac
                 o.set("is_error", .Bool(true));
             }
         },
-        Thinking(t) => {
+        .Thinking(t) => {
             // Anthropic requires a non-empty signature on every replayed thinking block;
             // unsigned plaintext reasoning from other providers must be skipped.
             if t.signature.len() == 0 {
@@ -670,14 +670,14 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compac
             o.str("thinking", &t.text);
             o.str("signature", &t.signature);
         },
-        RedactedThinking(data) => {
+        .RedactedThinking(data) => {
             if data.len() == 0 {
                 return None;
             }
             o.str("type", "redacted_thinking");
             o.str("data", data);
         },
-        Fallback(f) => {
+        .Fallback(f) => {
             // Replay carries the switch, not the server's trigger detail.
             mut from := prov_types::JsonObject::new();
             from.str("model", &f.from);
@@ -687,10 +687,10 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compac
             o.set("from", from.value());
             o.set("to", to.value());
         },
-        EncryptedReasoning(_) | CompactionTrigger => {
+        .EncryptedReasoning(_) | .CompactionTrigger => {
             return None;
         },
-        Compaction(c) => {
+        .Compaction(c) => {
             // A native compaction block is accepted only when the request also enables the
             // compaction strategy; otherwise the summary travels as text.
             if native_compaction && (c.provider == "anthropic") && (c.content.len() > 0) {
@@ -709,7 +709,7 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[], native_compac
 
 fn block_cacheable(part: &prov_types::ContentPart) -> bool {
     match part {
-        Text(_) | ToolResult(_) | Image(_) | ToolUse(_) | Compaction(_) => {
+        .Text(_) | .ToolResult(_) | .Image(_) | .ToolUse(_) | .Compaction(_) => {
             return true;
         },
         _ => {
@@ -732,19 +732,19 @@ fn mark_last_cacheable(msg: &mut WireMessage, hour: bool) -> bool {
 
 // Messages with tool-result turns as `user`, unanswered tool_use dropped and consecutive
 // same-role turns merged (the API requires alternation).
-fn wire_messages(messages: &prov_types::Message[], native_compaction: bool) -> WireMessage[] {
+fn wire_messages(messages: &[prov_types::Message], native_compaction: bool) -> []WireMessage {
     answered := answered_ids(messages);
-    mut out := WireMessage[];
+    mut out := []WireMessage();
     for m in messages {
         for part in &m.content {
-            if let Some(block) = wire_block(part, &answered, native_compaction) {
+            if Some(block) := wire_block(part, &answered, native_compaction) {
                 n := out.len();
                 if (n == 0) || (out[n - 1].role.u8() != m.role.u8()) {
                     out.push(
                         WireMessage {
                             role: m.role,
-                            blocks: prov_types::JsonObject[],
-                            cacheable: bool[],
+                            blocks: []prov_types::JsonObject(),
+                            cacheable: []bool(),
                         }
                     );
                 }
@@ -775,11 +775,11 @@ fn build_body_inner(
     cache := req.cache.u8() == prov_types::CacheControl::Ephemeral.u8();
     hour := subscription(route);
     caps := prov_types::claude_caps(&req.model);
-    mut model := req.model.text();
+    mut model := req.model.to_text_lossy();
     mut max_tokens := req.max_tokens;
     match &caps {
         Some(c) => {
-            model = c.model.text();
+            model = c.model.to_text_lossy();
             if max_tokens == 0 {
                 max_tokens = c.default_out;
             }
@@ -802,13 +802,13 @@ fn build_body_inner(
     if asks_fallback(req, route) {
         mut target := prov_types::JsonObject::new();
         target.str("model", refusal_fallback_model(&req.model).bytes());
-        body.set("fallbacks", .Array(json::Value[target.value()]));
+        body.set("fallbacks", .Array([]json::Value[target.value()]));
     }
     body.set("max_tokens", prov_types::jint(max_tokens));
     body.set("stream", .Bool(true));
     attr := has_attribution(route);
     if attr || (req.system.len() > 0) {
-        mut sys := json::Value[];
+        mut sys := []json::Value();
         if attr {
             mut bill := prov_types::JsonObject::new();
             bill.str("type", "text");
@@ -827,7 +827,7 @@ fn build_body_inner(
         body.set("system", .Array(sys));
     }
     if req.tools.len() > 0 {
-        mut tools := json::Value[];
+        mut tools := []json::Value();
         for i, tool in &req.tools {
             mut t := prov_types::JsonObject::new();
             t.str("name", &tool.name);
@@ -906,10 +906,10 @@ fn build_body_inner(
             edit.str("instructions", compact_instructions);
         }
         mut cm := prov_types::JsonObject::new();
-        cm.set("edits", .Array(json::Value[edit.value()]));
+        cm.set("edits", .Array([]json::Value[edit.value()]));
         body.set("context_management", cm.value());
     }
-    mut messages := json::Value[];
+    mut messages := []json::Value();
     for w in wire {
         mut m := prov_types::JsonObject::new();
         if w.role.u8() == prov_types::Role::User.u8() {
@@ -917,7 +917,7 @@ fn build_body_inner(
         } else {
             m.str("role", "assistant");
         }
-        mut blocks := json::Value[];
+        mut blocks := []json::Value();
         for b in w.blocks {
             blocks.push(b.value());
         }
@@ -992,9 +992,9 @@ fn error_event(
 // The event for a non-2xx HTTP response with body `{"type":"error","error":{"type","message"}}`.
 pub fn http_error(status: u64, retry_after: &[u8], body: &[u8]) -> prov_types::ProviderEvent {
     mut kind := f"http_{status}";
-    mut message := "".text();
-    if let Some(doc) = prov_types::parse_json(body) {
-        if let Some(err) = doc.get("error") {
+    mut message := "".to_string();
+    if Some(doc) := prov_types::parse_json(body) {
+        if Some(err) := doc.get("error") {
             t := prov_types::text_of(err, "type");
             if t.len() > 0 {
                 kind = t;
@@ -1025,10 +1025,10 @@ struct Block {
     name: string,
     // `content_block_start.input` (compact JSON), used when no input_json_delta arrives.
     input: string,
-    partial_json: u8[],
-    thinking_text: u8[],
-    thinking_sig: u8[],
-    compaction_text: u8[]
+    partial_json: []u8,
+    thinking_text: []u8,
+    thinking_sig: []u8,
+    compaction_text: []u8
 }
 
 pub struct Stream {
@@ -1037,27 +1037,27 @@ pub struct Stream {
     finished: bool,
     failed: bool,
     stop_reason: string?,
-    blocks: Block[],
+    blocks: []Block,
     usage: prov_types::UsageStats
 }
 
 fn merge_usage(usage: &mut prov_types::UsageStats, u: &json::Value) {
-    if let Some(n) = prov_types::uint_of(u, "input_tokens") {
+    if Some(n) := prov_types::uint_of(u, "input_tokens") {
         usage.input_tokens = n;
     }
-    if let Some(n) = prov_types::uint_of(u, "output_tokens") {
+    if Some(n) := prov_types::uint_of(u, "output_tokens") {
         usage.output_tokens = n;
     }
-    if let Some(n) = prov_types::uint_of(u, "cache_read_input_tokens") {
+    if Some(n) := prov_types::uint_of(u, "cache_read_input_tokens") {
         usage.cache_read_tokens = n;
     }
-    if let Some(n) = prov_types::uint_of(u, "cache_creation_input_tokens") {
+    if Some(n) := prov_types::uint_of(u, "cache_creation_input_tokens") {
         usage.cache_write_tokens = n;
     }
 }
 
 // The first length-delimited field `field` of the protobuf message `msg`.
-fn pb_field(msg: &[u8], field: u64) -> u8[]? {
+fn pb_field(msg: &[u8], field: u64) -> ([]u8)? {
     mut at: u64 = 0;
     while at < msg.len() {
         key := pb_varint(msg, &mut at)?;
@@ -1074,7 +1074,7 @@ fn pb_field(msg: &[u8], field: u64) -> u8[]? {
                 return None;
             }
             if (key >> 3) == field {
-                return Some(msg[at..at + n].copy());
+                return Some(msg[at..at + n].to_vec());
             }
             at += n;
         } else {
@@ -1103,7 +1103,7 @@ fn pb_varint(msg: &[u8], at: &mut u64) -> u64? {
 // thinking block holding its rewrite. Such a block's signature (base64 protobuf) carries the tag
 // `narration` at field 2.1.8, where reasoning carries `thinking`.
 pub fn is_narration_signature(signature: &[u8]) -> bool {
-    mut b64 := u8[];
+    mut b64 := []u8();
     for c in signature {
         if c > b' ' {
             b64.push(c);
@@ -1112,13 +1112,13 @@ pub fn is_narration_signature(signature: &[u8]) -> bool {
     while b64.len() % 4 != 0 {
         b64.push(b'=');
     }
-    let Some(raw) = net_http::base64_decode(&b64) else {
+    Some(raw) := net_http::base64_decode(&b64) else {
         return false;
     };
-    let Some(outer) = pb_field(&raw, 2) else {
+    Some(outer) := pb_field(&raw, 2) else {
         return false;
     };
-    let Some(inner) = pb_field(&outer, 1) else {
+    Some(inner) := pb_field(&outer, 1) else {
         return false;
     };
     match pb_field(&inner, 8) {
@@ -1145,14 +1145,14 @@ impl Stream {
             finished: false,
             failed: false,
             stop_reason: None,
-            blocks: Block[],
+            blocks: []Block(),
             usage: prov_types::UsageStats { .. },
         }
     }
 
     // Raw response bytes, in any chunking.
-    pub fn push(&mut self, chunk: &[u8], out: &mut prov_types::ProviderEvent[]) {
-        mut frames := prov_types::SseFrame[];
+    pub fn push(&mut self, chunk: &[u8], out: &mut []prov_types::ProviderEvent) {
+        mut frames := []prov_types::SseFrame();
         self.sse.push(chunk, &mut frames);
         for f in &frames {
             self.push_frame(f, out);
@@ -1160,8 +1160,8 @@ impl Stream {
     }
 
     // End of the response body: a stream that never completed is a lost connection.
-    pub fn finish(&mut self, out: &mut prov_types::ProviderEvent[]) {
-        mut frames := prov_types::SseFrame[];
+    pub fn finish(&mut self, out: &mut []prov_types::ProviderEvent) {
+        mut frames := []prov_types::SseFrame();
         self.sse.finish(&mut frames);
         for f in &frames {
             self.push_frame(f, out);
@@ -1172,7 +1172,7 @@ impl Stream {
         }
     }
 
-    fn fail(&mut self, out: &mut prov_types::ProviderEvent[], event: prov_types::ProviderEvent) {
+    fn fail(&mut self, out: &mut []prov_types::ProviderEvent, event: prov_types::ProviderEvent) {
         self.failed = true;
         out.push(event);
     }
@@ -1180,7 +1180,7 @@ impl Stream {
     pub fn push_frame(
         &mut self,
         frame: &prov_types::SseFrame,
-        out: &mut prov_types::ProviderEvent[]
+        out: &mut []prov_types::ProviderEvent
     ) {
         if self.failed {
             return;
@@ -1189,11 +1189,11 @@ impl Stream {
         if (data.len() == 0) || (data == "[DONE]") {
             return;
         }
-        let Some(doc) = prov_types::parse_json(data.bytes()) else {
+        Some(doc) := prov_types::parse_json(data.bytes()) else {
             self.fail(out, prov_types::protocol_error("invalid JSON in Anthropic SSE data"));
             return;
         };
-        mut kind := frame.event.text();
+        mut kind := frame.event.to_text_lossy();
         if kind.len() == 0 {
             kind = prov_types::text_of(&doc, "type");
         }
@@ -1221,14 +1221,14 @@ impl Stream {
                 self.block_stop(&doc, out);
             },
             "message_delta" => {
-                if let Some(delta) = doc.get("delta") {
-                    if let Some(reason) = delta.get("stop_reason") {
-                        if let Some(r) = reason.as_str() {
-                            self.stop_reason = Some(r.text());
+                if Some(delta) := doc.get("delta") {
+                    if Some(reason) := delta.get("stop_reason") {
+                        if Some(r) := reason.as_str() {
+                            self.stop_reason = Some(r.to_text_lossy());
                         }
                     }
                 }
-                if let Some(u) = doc.get("usage") {
+                if Some(u) := doc.get("usage") {
                     merge_usage(&mut self.usage, u);
                     out.push(.UsageUpdate(self.usage));
                 }
@@ -1237,9 +1237,9 @@ impl Stream {
                 self.message_stop(out);
             },
             "error" => {
-                mut kind := "error".text();
-                mut message := "".text();
-                if let Some(err) = doc.get("error") {
+                mut kind := "error".to_string();
+                mut message := "".to_string();
+                if Some(err) := doc.get("error") {
                     kind = prov_types::text_of(err, "type");
                     message = prov_types::text_of(err, "message");
                 }
@@ -1251,12 +1251,12 @@ impl Stream {
         }
     }
 
-    fn message_start(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+    fn message_start(&mut self, doc: &json::Value, out: &mut []prov_types::ProviderEvent) {
         if self.started {
             self.fail(out, prov_types::protocol_error("duplicate message_start"));
             return;
         }
-        let Some(message) = doc.get("message") else {
+        Some(message) := doc.get("message") else {
             self.fail(out, prov_types::protocol_error("message_start without message"));
             return;
         };
@@ -1273,7 +1273,7 @@ impl Stream {
                 }
             )
         );
-        if let Some(content) = message.get("content") {
+        if Some(content) := message.get("content") {
             for i in content.len() {
                 self
                     .blocks
@@ -1281,38 +1281,38 @@ impl Stream {
                         Block {
                             kind: .Other,
                             open: false,
-                            id: "".text(),
-                            name: "".text(),
-                            input: "".text(),
-                            partial_json: u8[],
-                            thinking_text: u8[],
-                            thinking_sig: u8[],
-                            compaction_text: u8[],
+                            id: "".to_string(),
+                            name: "".to_string(),
+                            input: "".to_string(),
+                            partial_json: []u8(),
+                            thinking_text: []u8(),
+                            thinking_sig: []u8(),
+                            compaction_text: []u8(),
                         }
                     );
             }
         }
-        if let Some(u) = message.get("usage") {
+        if Some(u) := message.get("usage") {
             merge_usage(&mut self.usage, u);
             out.push(.UsageUpdate(self.usage));
         }
     }
 
-    fn block_start(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+    fn block_start(&mut self, doc: &json::Value, out: &mut []prov_types::ProviderEvent) {
         index := prov_types::uint_of(doc, "index") ?? MAX_BLOCKS;
         if !self.started || (index != self.blocks.len()) || (index >= MAX_BLOCKS) {
             self.fail(out, prov_types::protocol_error("content_block_start out of order"));
             return;
         }
-        let Some(block) = doc.get("content_block") else {
+        Some(block) := doc.get("content_block") else {
             self.fail(out, prov_types::protocol_error("content_block_start without content_block"));
             return;
         };
         t := prov_types::text_of(block, "type");
         mut kind: BlockKind = .Other;
-        mut thinking_text := u8[];
-        mut thinking_sig := u8[];
-        mut compaction_text := u8[];
+        mut thinking_text := []u8();
+        mut thinking_sig := []u8();
+        mut compaction_text := []u8();
         if t == "text" {
             kind = .Text;
             text := prov_types::text_of(block, "text");
@@ -1337,10 +1337,10 @@ impl Stream {
         } else if t == "fallback" {
             mut from := "".to_string();
             mut to := "".to_string();
-            if let Some(f) = block.get("from") {
+            if Some(f) := block.get("from") {
                 from = prov_types::text_of(f, "model");
             }
-            if let Some(v) = block.get("to") {
+            if Some(v) := block.get("to") {
                 to = prov_types::text_of(v, "model");
             }
             out.push(.Fallback(prov_types::FallbackPart { from, to }));
@@ -1353,8 +1353,8 @@ impl Stream {
         } else if t == "tool_use" {
             kind = .ToolUse;
         }
-        mut input := "".text();
-        if let Some(v) = block.get("input") {
+        mut input := "".to_string();
+        if Some(v) := block.get("input") {
             input = json::to_text(v);
         }
         id := prov_types::text_of(block, "id");
@@ -1362,7 +1362,7 @@ impl Stream {
         if kind.u8() == BlockKind::ToolUse.u8() {
             out.push(
                 .ToolCallStart(
-                    prov_types::ToolStart { index, id: id.text(), name: name.text() }
+                    prov_types::ToolStart { index, id: id.to_text_lossy(), name: name.to_text_lossy() }
                 )
             );
         }
@@ -1375,7 +1375,7 @@ impl Stream {
                     id,
                     name,
                     input,
-                    partial_json: u8[],
+                    partial_json: []u8(),
                     thinking_text,
                     thinking_sig,
                     compaction_text,
@@ -1392,12 +1392,12 @@ impl Stream {
         None
     }
 
-    fn block_delta(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
-        let Some(index) = self.open_index(doc) else {
+    fn block_delta(&mut self, doc: &json::Value, out: &mut []prov_types::ProviderEvent) {
+        Some(index) := self.open_index(doc) else {
             self.fail(out, prov_types::protocol_error("content_block_delta for a closed block"));
             return;
         };
-        let Some(delta) = doc.get("delta") else {
+        Some(delta) := doc.get("delta") else {
             self.fail(out, prov_types::protocol_error("content_block_delta without delta"));
             return;
         };
@@ -1447,8 +1447,8 @@ impl Stream {
         }
     }
 
-    fn block_stop(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
-        let Some(index) = self.open_index(doc) else {
+    fn block_stop(&mut self, doc: &json::Value, out: &mut []prov_types::ProviderEvent) {
+        Some(index) := self.open_index(doc) else {
             self.fail(out, prov_types::protocol_error("content_block_stop for a closed block"));
             return;
         };
@@ -1459,10 +1459,10 @@ impl Stream {
                 out.push(
                     .ThinkingBlockDone(
                         prov_types::ThinkingBlock {
-                            id: "".text(),
-                            text: self.blocks[index].thinking_text.text(),
-                            signature: self.blocks[index].thinking_sig.text(),
-                            encrypted_content: "".text(),
+                            id: "".to_string(),
+                            text: self.blocks[index].thinking_text.to_text_lossy(),
+                            signature: self.blocks[index].thinking_sig.to_text_lossy(),
+                            encrypted_content: "".to_string(),
                             narration: is_narration_signature(&self.blocks[index].thinking_sig),
                         }
                     )
@@ -1475,10 +1475,10 @@ impl Stream {
                 out.push(
                     .CompactionBlock(
                         prov_types::CompactionPart {
-                            provider: "anthropic".text(),
-                            id: "".text(),
-                            content: self.blocks[index].compaction_text.text(),
-                            encrypted_content: "".text(),
+                            provider: "anthropic".to_string(),
+                            id: "".to_string(),
+                            content: self.blocks[index].compaction_text.to_text_lossy(),
+                            encrypted_content: "".to_string(),
                         }
                     )
                 );
@@ -1488,19 +1488,19 @@ impl Stream {
         if bk != BlockKind::ToolUse.u8() {
             return;
         }
-        mut text := self.blocks[index].input.text();
+        mut text := self.blocks[index].input.to_string();
         if self.blocks[index].partial_json.len() > 0 {
-            text = self.blocks[index].partial_json.text();
+            text = self.blocks[index].partial_json.to_text_lossy();
         }
         if text.len() == 0 {
-            text = "{}".text();
+            text = "{}".to_string();
         }
-        let Some(input) = prov_types::parse_json(&text) else {
+        Some(input) := prov_types::parse_json(&text) else {
             self.fail(out, prov_types::protocol_error("tool_use input is not valid JSON"));
             return;
         };
-        id := self.blocks[index].id.text();
-        name := self.blocks[index].name.text();
+        id := self.blocks[index].id.to_string();
+        name := self.blocks[index].name.to_string();
         if !prov_types::is_object(&input) || (id.len() == 0) || (name.len() == 0) {
             self.fail(
                 out,
@@ -1520,7 +1520,7 @@ impl Stream {
         );
     }
 
-    fn message_stop(&mut self, out: &mut prov_types::ProviderEvent[]) {
+    fn message_stop(&mut self, out: &mut []prov_types::ProviderEvent) {
         self.finished = true;
         mut open := false;
         for b in &self.blocks {
@@ -1534,7 +1534,7 @@ impl Stream {
             self.fail(out, prov_types::protocol_error("message_stop before message_start"));
             return;
         }
-        let Some(reason) = self.stop_reason.take() else {
+        Some(reason) := self.stop_reason.take() else {
             self.fail(out, prov_types::protocol_error("message_stop without stop_reason"));
             return;
         };

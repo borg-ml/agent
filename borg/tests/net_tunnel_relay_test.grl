@@ -33,7 +33,7 @@ fn check(t: &mut Tally, ok: bool, what: &str) {
     }
 }
 
-fn own(s: &[u8]) -> u8[] {
+fn own(s: &[u8]) -> []u8 {
     return net_tunnel::own(s);
 }
 
@@ -63,36 +63,36 @@ fn lane_of(k: u64) -> u64 {
     return info.lane.u8().u64();
 }
 
-fn sha256(data: &[u8]) -> u8[] {
-    mut out := u8[0; 32];
+fn sha256(data: &[u8]) -> []u8 {
+    mut out := []u8[0; 32];
     unsafe {
         ffi_media::borg_sha256(data, out.cptr_mut());
     }
     return out;
 }
 
-fn addr_of(port: u64) -> u8[] {
-    return f"127.0.0.1:{port}".bytes().copy();
+fn addr_of(port: u64) -> []u8 {
+    return f"127.0.0.1:{port}".bytes().to_vec();
 }
 
-fn write_tmp(name: &str, data: &[u8]) -> u8[] {
+fn write_tmp(name: &str, data: &[u8]) -> []u8 {
     mut me: ffi_sys::BorgProcId;
     unsafe {
         ffi_sys::borg_proc_self_id(&mut me);
     }
     path := f"/tmp/borg-w4b-{me.pid}-{name}";
     fs::write(path.bytes(), data) ?? panic("write tmp");
-    return path.bytes().copy();
+    return path.bytes().to_vec();
 }
 
 // A borgd host: operational identity, SLH-DSA root and root certificate, pairing PSK.
 struct Host {
     identity: u64,
     root: u64,
-    root_pub: u8[],
-    cert: u8[],
-    psk: u8[],
-    host_id: u8[]
+    root_pub: []u8,
+    cert: []u8,
+    psk: []u8,
+    host_id: []u8
 }
 
 fn new_identity() -> u64 {
@@ -107,11 +107,11 @@ fn new_identity() -> u64 {
 fn new_host() -> Host {
     identity := new_identity();
     mut root := ffi_crypto::PtrOut { val: 0 };
-    mut root_pub := u8[0; 32];
+    mut root_pub := []u8[0; 32];
     mut n := ffi_crypto::SizeOut { val: 0 };
-    mut cert := u8[0; 17088];
+    mut cert := []u8[0; 17088];
     mut cn := ffi_crypto::SizeOut { val: 0 };
-    mut psk := u8[0; 32];
+    mut psk := []u8[0; 32];
     server_pub := net_tunnel::identity_public(identity);
     unsafe {
         ffi_crypto::borg_root_generate(&mut root);
@@ -130,20 +130,20 @@ fn free_host(h: &Host) {
 }
 
 fn server_keys(h: &Host) -> net_tunnel::ServerKeys {
-    return net_tunnel::ServerKeys { identity: h.identity, psk: h.psk.copy(), root_pub: h.root_pub.copy(), cert_sig: h.cert.copy(), clients: net_tunnel::PeerIdentity[] };
+    return net_tunnel::ServerKeys { identity: h.identity, psk: h.psk.clone(), root_pub: h.root_pub.clone(), cert_sig: h.cert.clone(), clients: []net_tunnel::PeerIdentity() };
 }
 
 fn pairing_keys(h: &Host, me: u64) -> net_tunnel::ClientKeys {
-    return net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: me, psk: h.psk.copy(), server_public: u8[], host_id: h.host_id.copy(), root_sha256: sha256(h.root_pub[..]) };
+    return net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: me, psk: h.psk.clone(), server_public: []u8(), host_id: h.host_id.clone(), root_sha256: sha256(h.root_pub[..]) };
 }
 
 fn paired_keys(h: &Host, me: u64, server_public: &[u8]) -> net_tunnel::ClientKeys {
-    return net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: me, psk: h.psk.copy(), server_public: own(server_public), host_id: u8[], root_sha256: u8[] };
+    return net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: me, psk: h.psk.clone(), server_public: own(server_public), host_id: []u8(), root_sha256: []u8() };
 }
 
-fn dpop(id: u64, host_id: &[u8]) -> u8[] {
+fn dpop(id: u64, host_id: &[u8]) -> []u8 {
     now := net_tunnel::wall_ms();
-    mut token := u8[0; 6401];
+    mut token := []u8[0; 6401];
     mut n := ffi_crypto::SizeOut { val: 0 };
     unsafe {
         ffi_crypto::borg_dpop_sign(id, host_id.cptr(), now, now + 60000, CMutPtr::null(), &mut token, &mut n);
@@ -151,8 +151,8 @@ fn dpop(id: u64, host_id: &[u8]) -> u8[] {
     return own(token[..n.val]);
 }
 
-fn ticket_b64(h: &Host) -> u8[] {
-    mut raw := u8[0; 32];
+fn ticket_b64(h: &Host) -> []u8 {
+    mut raw := []u8[0; 32];
     unsafe {
         ffi_crypto::borg_pair_relay_ticket(h.host_id.cptr(), h.psk.cptr(), raw.cptr_mut());
     }
@@ -161,7 +161,7 @@ fn ticket_b64(h: &Host) -> u8[] {
 
 // ---- Cap'n Proto v2 messages ----------------------------------------------------------------
 
-fn msg_hello() -> u8[] {
+fn msg_hello() -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::HelloBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_proto_min(&mut b, 2).expect("set_proto_min succeeds");
@@ -172,7 +172,7 @@ fn msg_hello() -> u8[] {
     return own(b.bytes());
 }
 
-fn msg_welcome(host_id: &[u8]) -> u8[] {
+fn msg_welcome(host_id: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::WelcomeBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_proto_version(&mut b, 2).expect("set_proto_version succeeds");
@@ -183,7 +183,7 @@ fn msg_welcome(host_id: &[u8]) -> u8[] {
     return own(b.bytes());
 }
 
-fn msg_prompt(session: &[u8], text: &[u8]) -> u8[] {
+fn msg_prompt(session: &[u8], text: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::SendPromptBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..]).expect("set_client_cmd_id succeeds");
@@ -193,7 +193,7 @@ fn msg_prompt(session: &[u8], text: &[u8]) -> u8[] {
     return own(b.bytes());
 }
 
-fn msg_commit(session: &[u8], seq: u64) -> u8[] {
+fn msg_commit(session: &[u8], seq: u64) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::RenderBlockCommitBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_session_id(&mut b, session).expect("set_session_id succeeds");
@@ -204,7 +204,7 @@ fn msg_commit(session: &[u8], seq: u64) -> u8[] {
     return own(b.bytes());
 }
 
-fn msg_cancel(session: &[u8]) -> u8[] {
+fn msg_cancel(session: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::CancelTurnBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..]).expect("set_client_cmd_id succeeds");
@@ -215,7 +215,7 @@ fn msg_cancel(session: &[u8]) -> u8[] {
     return own(b.bytes());
 }
 
-fn msg_steer(session: &[u8]) -> u8[] {
+fn msg_steer(session: &[u8]) -> []u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::SteerTurnBuilder::init_root(&mut b).expect("init_root succeeds");
     m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..]).expect("set_client_cmd_id succeeds");
@@ -226,7 +226,7 @@ fn msg_steer(session: &[u8]) -> u8[] {
     return own(b.bytes());
 }
 
-fn send(t: &mut net_tunnel::Tunnel, k: u64, payload: u8[]) {
+fn send(t: &mut net_tunnel::Tunnel, k: u64, payload: []u8) {
     t.send(lane_of(k), k, 1, payload).expect("send succeeds");
 }
 
@@ -247,11 +247,11 @@ fn first_of(t: &mut net_tunnel::Tunnel, k: u64) -> net_tunnel::Inbound? {
 fn shuttle(a: &mut net_tunnel::Tunnel, b: &mut net_tunnel::Tunnel) {
     for i in 16 {
         mut moved := false;
-        while let Some(u) = a.poll_transmit() {
+        while Some(u) := a.poll_transmit() {
             b.feed(u[..]);
             moved = true;
         }
-        while let Some(u) = b.poll_transmit() {
+        while Some(u) := b.poll_transmit() {
             a.feed(u[..]);
             moved = true;
         }
@@ -281,7 +281,7 @@ fn test_engine(t: &mut Tally) {
     send(&mut c, kind(.SendPrompt), msg_prompt(&session, b"two"));
     shuttle(&mut c, &mut s);
     check(t, lane != 0 && s.recv().is_some() && s.inbox.len() == 0, "engine: second command waits for credit");
-    if let Some(f) = first_of(&mut c, kind(.GrantCredit)) {
+    if Some(f) := first_of(&mut c, kind(.GrantCredit)) {
         g := borg_proto::GrantCredit::decode(f.lane.u64(), f.payload[..]).expect("credit");
         check(t, g.lane().u64() == lane && g.credit_bytes().u64() == window && g.credit_frames() == 1, "engine: replenish exact lane and bytes");
         c.sched.grant_tx(g.lane().u64(), g.credit_bytes().u64());
@@ -289,7 +289,7 @@ fn test_engine(t: &mut Tally) {
     shuttle(&mut c, &mut s);
     check(t, first_of(&mut s, kind(.SendPrompt)).is_some(), "engine: server credit releases the next command");
     send(&mut c, kind(.Hello), msg_hello());
-    wire := c.poll_transmit() ?? u8[];
+    wire := c.poll_transmit() ?? []u8();
     s.feed(wire[..]);
     check(t, s.inbox.len() == 1 && s.state == .Established, "engine: frame accepted once");
     s.feed(wire[..]);
@@ -333,8 +333,8 @@ fn spin(s: &mut net_tunnel::TunnelServer, c: &mut net_tunnel::TunnelClient) {
     a := s.step();
     b := c.step();
     if !a && !b {
-        mut fds := i32[s.listener.fd];
-        mut ev := u64[net_tunnel::POLLIN];
+        mut fds := []i32[s.listener.fd];
+        mut ev := []u64[net_tunnel::POLLIN];
         for l in &s.links {
             if !l.closed {
                 fds.push(l.fd());
@@ -397,7 +397,7 @@ fn test_direct(t: &mut Tally) {
         verified = ffi_crypto::borg_root_verify_cert(&ph.root_pub, &ph.server_public, &ph.cert_sig);
     }
     check(t, verified == 0 && (ph.server_public == net_tunnel::identity_public(host.identity)), "direct: exported host identity is root-certified");
-    server_public := ph.server_public.copy();
+    server_public := ph.server_public.clone();
     check(t, (server.keys.clients.len() == 1) && (server.keys.clients[0].device_id == net_tunnel::identity_device_id(me)), "direct: host registered the paired client");
 
     // Cap'n Proto v2 exchange.
@@ -406,7 +406,7 @@ fn test_direct(t: &mut Tally) {
     mut got_hello := false;
     while !got_hello && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut client);
-        if let Some(f) = first_of(live(&mut server), kind(.Hello)) {
+        if Some(f) := first_of(live(&mut server), kind(.Hello)) {
             h := borg_proto::Hello::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_hello = (h.client_version_bytes() == b"borg-test") && (h.proto_max() == 2);
         }
@@ -419,11 +419,11 @@ fn test_direct(t: &mut Tally) {
     deadline = net_tunnel::now_ms() + 5000;
     while !(got_welcome && got_prompt) && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut client);
-        if let Some(f) = first_of(client.tunnel(), kind(.Welcome)) {
+        if Some(f) := first_of(client.tunnel(), kind(.Welcome)) {
             w := borg_proto::Welcome::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_welcome = w.host_id() == host.host_id[..];
         }
-        if let Some(f) = first_of(live(&mut server), kind(.SendPrompt)) {
+        if Some(f) := first_of(live(&mut server), kind(.SendPrompt)) {
             p := borg_proto::SendPrompt::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_prompt = (p.text_bytes() == b"run the tests") && (p.session_id() == session[..]);
             send(live(&mut server), kind(.RenderBlockCommit), msg_commit(session[..], 12));
@@ -434,7 +434,7 @@ fn test_direct(t: &mut Tally) {
     deadline = net_tunnel::now_ms() + 5000;
     while !got_commit && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut client);
-        if let Some(f) = first_of(client.tunnel(), kind(.RenderBlockCommit)) {
+        if Some(f) := first_of(client.tunnel(), kind(.RenderBlockCommit)) {
             rc := borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             got_commit = (rc.seq() == 12) && (rc.block_id() == 41);
         }
@@ -464,7 +464,7 @@ fn test_direct(t: &mut Tally) {
     deadline = net_tunnel::now_ms() + 5000;
     while !got_rekeyed && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut c2);
-        if let Some(f) = first_of(live(&mut server), kind(.SendPrompt)) {
+        if Some(f) := first_of(live(&mut server), kind(.SendPrompt)) {
             got_rekeyed = (f.flags.u64() & net_mux::FLAG_KEY_UPDATE) != 0;
         }
     }
@@ -473,7 +473,7 @@ fn test_direct(t: &mut Tally) {
     check(t, got_rekeyed && (ctx_epoch == 1) && (srx_epoch == 1), f"direct: key update followed by the peer ({got_rekeyed} {ctx_epoch} {srx_epoch} {c2.link.tunnel.rekeys})");
 
     // L0 preemption: 200 L3 frames queued, a few on the wire, then Cancel + Steer.
-    mut blob := u8[];
+    mut blob := []u8();
     for i in 200 * 4000 {
         blob.push((i % 251).wrap_u8());
     }
@@ -482,13 +482,13 @@ fn test_direct(t: &mut Tally) {
     c2.step();
     send(c2.tunnel(), kind(.CancelTurn), msg_cancel(session[..]));
     send(c2.tunnel(), kind(.SteerTurn), msg_steer(session[..]));
-    mut order := u64[];
-    mut rebuilt := u8[];
+    mut order := []u64();
+    mut rebuilt := []u8();
     mut fin_last := false;
     deadline = net_tunnel::now_ms() + 15000;
     while (order.len() < 202) && (net_tunnel::now_ms() < deadline) {
         spin(&mut server, &mut c2);
-        while let Some(f) = live(&mut server).recv() {
+        while Some(f) := live(&mut server).recv() {
             order.push(f.kind.u64());
             if f.kind.u64() == kind(.BlobChunkCmd) {
                 check(t, f.payload.len() <= 4096, "direct: bulk frame within 4096 B");
@@ -530,7 +530,7 @@ struct MiniReq {
     parser: net_http::HttpParser,
     done: bool,
     status: u64,
-    body: u8[]
+    body: []u8
 }
 
 fn mini_req(addr: &[u8], cctx: u64, req: &[u8]) -> MiniReq {
@@ -538,7 +538,7 @@ fn mini_req(addr: &[u8], cctx: u64, req: &[u8]) -> MiniReq {
     s := net_tunnel::TlsStream::client(tcp, cctx, b"127.0.0.1").expect("client succeeds");
     mut conn := net_tunnel::Conn::new(s);
     conn.send(req);
-    return MiniReq { conn, parser: net_http::HttpParser::response(), done: false, status: 0, body: u8[] };
+    return MiniReq { conn, parser: net_http::HttpParser::response(), done: false, status: 0, body: []u8() };
 }
 
 impl MiniReq {
@@ -560,11 +560,11 @@ impl MiniReq {
     }
 }
 
-fn get_req(path: &[u8]) -> u8[] {
-    return net_http::write_request(b"GET", path, b"127.0.0.1", &net_http::Header[], b"").expect("write_request succeeds");
+fn get_req(path: &[u8]) -> []u8 {
+    return net_http::write_request(b"GET", path, b"127.0.0.1", &[]net_http::Header(), b"").expect("write_request succeeds");
 }
 
-fn healthz(relay: &mut relay_main::RelayServer, cctx: u64) -> u8[] {
+fn healthz(relay: &mut relay_main::RelayServer, cctx: u64) -> []u8 {
     mut r := mini_req(addr_of(relay.port())[..], cctx, get_req(b"/healthz")[..]);
     deadline := net_tunnel::now_ms() + 5000;
     while !r.done && (net_tunnel::now_ms() < deadline) {
@@ -617,7 +617,7 @@ fn attach(relay: &mut relay_main::RelayServer, host: &mut net_tunnel::RelayHost,
     return false;
 }
 
-fn ws_path(prefix: &[u8], host_id: &[u8]) -> u8[] {
+fn ws_path(prefix: &[u8], host_id: &[u8]) -> []u8 {
     mut p := own(prefix);
     p.append(net_tunnel::hex(host_id)[..]);
     return p;
@@ -689,7 +689,7 @@ fn test_relay(t: &mut Tally) {
         verified = ffi_crypto::borg_root_verify_cert(&ph.root_pub, &ph.server_public, &ph.cert_sig);
     }
     check(t, pc.link.tunnel.pairing && (verified == 0) && (sha256(ph.root_pub[..]) == sha256(host.root_pub[..])), "relay: client verified the SLH-DSA-certified host");
-    server_public := ph.server_public.copy();
+    server_public := ph.server_public.clone();
     check(t, (hl.keys.clients.len() == 1) && (hl.keys.clients[0].device_id == net_tunnel::identity_device_id(me)), "relay: host learned the paired client");
     check(t, contains(healthz(&mut relay, cctx)[..], b"\"hosts\":1,\"clients\":1"), "relay: /healthz counts host and client");
 
@@ -700,11 +700,11 @@ fn test_relay(t: &mut Tally) {
     while (got < 2) && (net_tunnel::now_ms() < deadline) {
         spin_relay(&mut relay, &mut hl, &mut pc);
         ht := host_tunnel(&mut hl);
-        if let Some(f) = first_of(ht, kind(.Hello)) {
+        if Some(f) := first_of(ht, kind(.Hello)) {
             got += 1;
             send(ht, kind(.Welcome), msg_welcome(host.host_id[..]));
         }
-        if let Some(f) = first_of(ht, kind(.SendPrompt)) {
+        if Some(f) := first_of(ht, kind(.SendPrompt)) {
             p := borg_proto::SendPrompt::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds");
             if p.text_bytes() == b"through the relay" {
                 got += 1;
@@ -717,10 +717,10 @@ fn test_relay(t: &mut Tally) {
     deadline = net_tunnel::now_ms() + 5000;
     while !(welcome && commit) && (net_tunnel::now_ms() < deadline) {
         spin_relay(&mut relay, &mut hl, &mut pc);
-        if let Some(f) = first_of(pc.tunnel(), kind(.Welcome)) {
+        if Some(f) := first_of(pc.tunnel(), kind(.Welcome)) {
             welcome = true;
         }
-        if let Some(f) = first_of(pc.tunnel(), kind(.RenderBlockCommit)) {
+        if Some(f) := first_of(pc.tunnel(), kind(.RenderBlockCommit)) {
             commit = borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..]).expect("decode succeeds").seq() == 77;
         }
     }
@@ -778,13 +778,13 @@ fn rsa_pub() -> &static [u8] {
 struct MockTls {
     listener: net_tunnel::TcpListener,
     ctx: u64,
-    cert_file: u8[],
-    key_file: u8[]
+    cert_file: []u8,
+    key_file: []u8
 }
 
 fn mock_tls(name: &str, alpn: &[u8]) -> MockTls {
-    mut cert := u8[0; 32768];
-    mut key := u8[0; 32768];
+    mut cert := []u8[0; 32768];
+    mut key := []u8[0; 32768];
     mut cn := ffi_tls::SizeOut { val: 0 };
     mut kn := ffi_tls::SizeOut { val: 0 };
     unsafe {
@@ -807,7 +807,7 @@ fn mock_close(m: &mut MockTls) {
 
 fn ep(m: &MockTls) -> net_push::Endpoint {
     mut e := net_push::endpoint(b"127.0.0.1", m.listener.port);
-    e.ca_file = m.cert_file.copy();
+    e.ca_file = m.cert_file.clone();
     return e;
 }
 
@@ -819,50 +819,50 @@ struct Seen {
     wake: ffi_push::BorgPushWakePayload
 }
 
-fn header_of(hs: &net_http::Header[], name: &[u8]) -> u8[] {
+fn header_of(hs: &[net_http::Header], name: &[u8]) -> []u8 {
     for h in hs {
         if h.name[..] == name {
-            return h.value.copy();
+            return h.value.clone();
         }
     }
-    return u8[];
+    return []u8();
 }
 
-fn json_field(v: &json::Value, a: &[u8], b: &[u8]) -> u8[] {
+fn json_field(v: &json::Value, a: &[u8], b: &[u8]) -> []u8 {
     mut cur := v;
     if a.len() > 0 {
-        ka := a.to_str() ?? return u8[];
-        cur = v.get(ka) ?? return u8[];
+        ka := a.to_str() ?? return []u8();
+        cur = v.get(ka) ?? return []u8();
     }
-    kb := b.to_str() ?? return u8[];
-    f := cur.get(kb) ?? return u8[];
-    if let Some(s) = f.as_str() {
+    kb := b.to_str() ?? return []u8();
+    f := cur.get(kb) ?? return []u8();
+    if Some(s) := f.as_str() {
         return own(s.bytes());
     }
-    if let Some(n) = f.as_i64() {
-        return f"{n}".bytes().copy();
+    if Some(n) := f.as_i64() {
+        return f"{n}".bytes().to_vec();
     }
-    return u8[];
+    return []u8();
 }
 
 // HTTP/2 APNs mock: server preface, HPACK-decoded request, ES256 JWT check, sealed wake opened.
 struct MockApns {
     tls: MockTls,
-    conns: net_tunnel::Conn[],
-    bufs: u8[][],
+    conns: []net_tunnel::Conn,
+    bufs: [][]u8,
     seen: Seen,
-    psk: u8[],
-    device: u8[],
-    token: u8[]
+    psk: []u8,
+    device: []u8,
+    token: []u8
 }
 
 impl MockApns {
     fn step(&mut self) -> bool {
         mut progress := false;
-        while let Some(tcp) = self.tls.listener.accept() {
+        while Some(tcp) := self.tls.listener.accept() {
             s := net_tunnel::TlsStream::server(tcp, self.tls.ctx).expect("server succeeds");
             self.conns.push(net_tunnel::Conn::new(s));
-            self.bufs.push(u8[]);
+            self.bufs.push([]u8());
             progress = true;
         }
         for i in self.conns.len() {
@@ -878,14 +878,14 @@ impl MockApns {
             if (self.bufs[i].len() < preface.len()) || (self.bufs[i][..preface.len()] != preface) {
                 continue;
             }
-            mut frames := self.bufs[i][preface.len()..].copy();
-            mut hs := net_http::Header[];
-            mut body := u8[];
+            mut frames := self.bufs[i][preface.len()..].to_vec();
+            mut hs := []net_http::Header();
+            mut body := []u8();
             mut ended := false;
             mut hp := net_push::Hpack::new();
-            while let Some(f) = net_push::h2_next_frame(&mut frames) {
+            while Some(f) := net_push::h2_next_frame(&mut frames) {
                 if (f.kind == net_push::H2_HEADERS) && (f.stream == 1) {
-                    hs = hp.decode((net_push::h2_unpad(&f) ?? u8[])[..]) ?? net_http::Header[];
+                    hs = hp.decode((net_push::h2_unpad(&f) ?? []u8())[..]) ?? []net_http::Header();
                 } else if (f.kind == net_push::H2_DATA) && (f.stream == 1) {
                     body.append(f.payload[..]);
                     ended = (f.flags & net_push::H2_END_STREAM) != 0;
@@ -894,11 +894,11 @@ impl MockApns {
             if !ended {
                 continue;
             }
-            self.bufs[i] = u8[];
+            self.bufs[i] = []u8();
             self.seen.requests += 1;
             self.check_request(&hs, body[..]);
             mut out := net_push::h2_frame(net_push::H2_SETTINGS, 0, 0, b"");
-            mut block := u8[0x88];
+            mut block := []u8[0x88];
             net_push::hpack_literal(&mut block, b"apns-id", b"7d6b2c1e-0000-4000-8000-000000000001");
             out.append(net_push::h2_frame(net_push::H2_HEADERS, net_push::H2_END_HEADERS, 1, block[..])[..]);
             out.append(net_push::h2_frame(net_push::H2_DATA, net_push::H2_END_STREAM, 1, b"{}")[..]);
@@ -909,7 +909,7 @@ impl MockApns {
         return progress;
     }
 
-    fn check_request(&mut self, hs: &net_http::Header[], body: &[u8]) {
+    fn check_request(&mut self, hs: &[net_http::Header], body: &[u8]) {
         mut path := own(b"/3/device/");
         path.append(self.token[..]);
         auth := header_of(hs, b"authorization");
@@ -926,17 +926,17 @@ impl MockApns {
         ok = ok && (header_of(hs, b"apns-push-type") == b"alert") && (header_of(hs, b"apns-priority") == b"10");
         ok = ok && (json_field(&v, b"aps", b"mutable-content") == b"1") && (json_field(&v, b"aps", b"content-available") == b"1") && (wake.len() == 118);
         match net_push::open_wake(self.psk[..], self.device[..], wake[..]) {
-            e: net_push::PushError => {
+            Err(e) => {
                 ok = false;
             },
-            p: ffi_push::BorgPushWakePayload => {
+            Ok(p) => {
                 self.seen.wake = p;
             }
         }
         self.seen.ok = ok;
     }
 
-    fn wait(&self, fds: &mut i32[], ev: &mut u64[]) {
+    fn wait(&self, fds: &mut []i32, ev: &mut []u64) {
         fds.push(self.tls.listener.fd);
         ev.push(net_tunnel::POLLIN);
         for c in &self.conns {
@@ -960,18 +960,18 @@ impl MockApns {
 // HTTP/1.1 FCM mock: OAuth2 token endpoint (RS256 assertion verified) and messages:send.
 struct MockFcm {
     tls: MockTls,
-    conns: net_tunnel::Conn[],
-    parsers: net_http::HttpParser[],
+    conns: []net_tunnel::Conn,
+    parsers: []net_http::HttpParser,
     seen: Seen,
-    psk: u8[],
-    device: u8[],
-    token: u8[]
+    psk: []u8,
+    device: []u8,
+    token: []u8
 }
 
 impl MockFcm {
     fn step(&mut self) -> bool {
         mut progress := false;
-        while let Some(tcp) = self.tls.listener.accept() {
+        while Some(tcp) := self.tls.listener.accept() {
             s := net_tunnel::TlsStream::server(tcp, self.tls.ctx).expect("server succeeds");
             self.conns.push(net_tunnel::Conn::new(s));
             self.parsers.push(net_http::HttpParser::request());
@@ -992,11 +992,11 @@ impl MockFcm {
             if !self.parsers[i].is_done() {
                 continue;
             }
-            target := self.parsers[i].head.target.copy();
+            target := self.parsers[i].head.target.clone();
             auth := own(self.parsers[i].head.header(b"authorization") ?? b"");
             body := self.parsers[i].take_body();
-            mut resp := u8[];
-            hs := net_http::Header[net_http::Header::new(b"Content-Type", b"application/json")];
+            mut resp := []u8();
+            hs := []net_http::Header[net_http::Header::new(b"Content-Type", b"application/json")];
             if target[..] == b"/token" {
                 self.seen.token_requests += 1;
                 prefix := b"grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=";
@@ -1019,10 +1019,10 @@ impl MockFcm {
                 mut ok := (target[..] == b"/v1/projects/borg-test/messages:send") && (auth[..] == b"Bearer ya29.test-token");
                 ok = ok && (json_field(msg, b"", b"token") == self.token) && (wake.len() == 118);
                 match net_push::open_wake(self.psk[..], self.device[..], wake[..]) {
-                    e: net_push::PushError => {
+                    Err(e) => {
                         ok = false;
                     },
-                    p: ffi_push::BorgPushWakePayload => {
+                    Ok(p) => {
                         self.seen.wake = p;
                     }
                 }
@@ -1036,7 +1036,7 @@ impl MockFcm {
         return progress;
     }
 
-    fn wait(&self, fds: &mut i32[], ev: &mut u64[]) {
+    fn wait(&self, fds: &mut []i32, ev: &mut []u64) {
         fds.push(self.tls.listener.fd);
         ev.push(net_tunnel::POLLIN);
         for c in &self.conns {
@@ -1063,8 +1063,8 @@ fn run_apns(job: &mut net_push::PushJob, m: &mut MockApns) {
         a := job.step();
         b := m.step();
         if !a && !b && !job.done {
-            mut fds := i32[job.fd()];
-            mut ev := u64[job.events()];
+            mut fds := []i32[job.fd()];
+            mut ev := []u64[job.events()];
             m.wait(&mut fds, &mut ev);
             net_tunnel::poll_fds(fds[..], ev[..], 20);
         }
@@ -1077,8 +1077,8 @@ fn run_fcm(job: &mut net_push::PushJob, m: &mut MockFcm) {
         a := job.step();
         b := m.step();
         if !a && !b && !job.done {
-            mut fds := i32[job.fd()];
-            mut ev := u64[job.events()];
+            mut fds := []i32[job.fd()];
+            mut ev := []u64[job.events()];
             m.wait(&mut fds, &mut ev);
             net_tunnel::poll_fds(fds[..], ev[..], 20);
         }
@@ -1103,7 +1103,7 @@ fn wake_matches(w: &ffi_push::BorgPushWakePayload, host_id: &[u8], kind: u8, seq
 }
 
 fn push_post(relay: &mut relay_main::RelayServer, cctx: u64, token: &[u8], body: &[u8], m: &mut MockApns) -> MiniReq {
-    hs := net_http::Header[net_tunnel::dpop_header(token), net_http::Header::new(b"Content-Type", b"application/json")];
+    hs := []net_http::Header[net_tunnel::dpop_header(token), net_http::Header::new(b"Content-Type", b"application/json")];
     req := net_http::write_request(b"POST", b"/push/wake", b"127.0.0.1", &hs, body).expect("write_request succeeds");
     mut r := mini_req(addr_of(relay.port())[..], cctx, req[..]);
     deadline := net_tunnel::now_ms() + 10000;
@@ -1121,9 +1121,9 @@ fn test_push(t: &mut Tally) {
     apns_token := net_tunnel::hex(net_tunnel::random_bytes(32)[..]);
     blob := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_APPROVAL_NEEDED, 4242, 99)).expect("seal_wake succeeds");
     check(t, blob.len() == ffi_push::BORG_WAKE_B64_LEN, "push: sealed wake is 118 base64url chars");
-    check(t, !contains(blob[..], b"4242") && (net_push::wake_host_id(blob[..]) ?? u8[]) == host.host_id, "push: blob exposes only the routing host id");
+    check(t, !contains(blob[..], b"4242") && (net_push::wake_host_id(blob[..]) ?? []u8()) == host.host_id, "push: blob exposes only the routing host id");
 
-    mut apns := MockApns { tls: mock_tls("apns", b"h2"), conns: net_tunnel::Conn[], bufs: u8[][], seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::BorgPushWakePayload { .. } }, psk: host.psk.copy(), device: device.copy(), token: apns_token.copy() };
+    mut apns := MockApns { tls: mock_tls("apns", b"h2"), conns: []net_tunnel::Conn(), bufs: [][]u8(), seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::BorgPushWakePayload { .. } }, psk: host.psk.clone(), device: device.clone(), token: apns_token.clone() };
     acfg := net_push::ApnsConfig { endpoint: ep(&apns.tls), key_pem: own(ec_key()), key_id: own(b"KEY1234567"), team_id: own(b"TEAM123456"), topic: own(b"dev.borg.app") };
     mut signer := net_push::ApnsSigner::new(acfg);
     now_sec := net_tunnel::wall_ms() / 1000;
@@ -1137,7 +1137,7 @@ fn test_push(t: &mut Tally) {
     check(t, (apns.seen.requests == 1) && apns.seen.ok, "push: APNs mock verified ES256 JWT, headers and payload");
     check(t, wake_matches(&apns.seen.wake, host.host_id[..], ffi_push::BORG_WAKE_APPROVAL_NEEDED, 4242, 99), "push: APNs wake opened with exact fields");
 
-    mut fcm := MockFcm { tls: mock_tls("fcm", b"http/1.1"), conns: net_tunnel::Conn[], parsers: net_http::HttpParser[], seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::BorgPushWakePayload { .. } }, psk: host.psk.copy(), device: device.copy(), token: own(b"fcm-device-token_123:abc") };
+    mut fcm := MockFcm { tls: mock_tls("fcm", b"http/1.1"), conns: []net_tunnel::Conn(), parsers: []net_http::HttpParser(), seen: Seen { requests: 0, token_requests: 0, ok: false, wake: ffi_push::BorgPushWakePayload { .. } }, psk: host.psk.clone(), device: device.clone(), token: own(b"fcm-device-token_123:abc") };
     fcfg := net_push::FcmConfig { endpoint: ep(&fcm.tls), token_endpoint: ep(&fcm.tls), token_path: own(b"/token"), token_uri: own(net_push::FCM_TOKEN_URI.bytes()), key_pem: own(rsa_key()), client_email: own(b"relay@borg-test.iam.gserviceaccount.com"), project: own(b"borg-test") };
     mut fclient := net_push::FcmClient::new(fcfg);
     blob2 := net_push::seal_wake(host.psk[..], device[..], wake_payload(host.host_id[..], ffi_push::BORG_WAKE_TURN_DONE, 7, 0)).expect("seal_wake succeeds");

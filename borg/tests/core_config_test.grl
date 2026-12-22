@@ -47,8 +47,8 @@ fn has_node(node: (&Toml)?) -> bool {
 
 fn toml_fault(text: &str) -> u8 {
     match parse_toml(text) {
-        doc: Toml => { return 255; },
-        err: TomlError => { return err.fault.u8(); }
+        Ok(doc) => { return 255; },
+        Err(err) => { return err.fault.u8(); }
     }
 }
 
@@ -56,7 +56,7 @@ fn str_at(doc: &Toml, table: &str, key: &str) -> string {
     t := doc.get(table) ?? return "<missing table>".to_string();
     v := t.get(key) ?? return "<missing key>".to_string();
     match v {
-        .Str(s) => { return s.bytes().text(); },
+        .Str(s) => { return s.bytes().to_text_lossy(); },
         _ => { return "<not a string>".to_string(); }
     }
 }
@@ -153,15 +153,17 @@ c.d = true
 }
 
 fn config_error(text: &str) -> string {
-    match BorgConfig::parse(text) {
-        c: BorgConfig => { return "<ok>".to_string(); },
-        e: BorgError => {
-            if e.kind != .Config {
-                return "<wrong kind>".to_string();
-            }
-            return e.subject.bytes().text();
+    r := BorgConfig::parse(text);
+    mut out := "<ok>".to_string();
+    if Err(e) := &r {
+        if e.kind != .Config {
+            out = "<wrong kind>".to_string();
+        } else {
+            out = e.subject.bytes().to_text_lossy();
         }
     }
+    Ok(_) := r else { return out; };
+    out
 }
 
 fn config_checks(t: &mut Tally) {
@@ -238,8 +240,8 @@ anything = 1
     check(t, config_error("x = 1.5") == "agent.toml", "config: syntax errors name the file");
     cyc := BorgConfig::parse("[models]\nfallback = [\"chain:a\"]\n[models.chains]\na = [\"chain:b\"]\nb = [\"chain:a\"]").expect("parse succeeds");
     match cyc.resolve_fallback() {
-        r: RouteEntry[] => { check(t, false, "config: self-including chains are rejected"); },
-        err: BorgError => { check(t, err.subject == "models.chains.a", "config: self-including chains are rejected"); }
+        Ok(r) => { check(t, false, "config: self-including chains are rejected"); },
+        Err(err) => { check(t, err.subject == "models.chains.a", "config: self-including chains are rejected"); }
     }
     scout := BorgConfig::parse("[scout]\nmodel = \" opencode-go/x \"\nfallback = [\"claude/a\", \"\"]").expect("parse succeeds");
     check(t, scout.scout.model == "opencode-go/x" && scout.scout.fallback.len() == 1 && scout.scout.fallback[0] == "claude/a", "config: [scout] model and fallback parsed");
@@ -247,15 +249,15 @@ anything = 1
     check(t, config_error("[scout]\nfallback = [1]") == "scout.fallback", "config: scout fallback is strings");
     unknown := BorgConfig::parse("[models]\nfallback = [\"chain:nope\"]").expect("parse succeeds");
     match unknown.resolve_fallback() {
-        r: RouteEntry[] => { check(t, false, "config: unknown chain"); },
-        err: BorgError => { check(t, err.kind == .Config, "config: unknown chain"); }
+        Ok(r) => { check(t, false, "config: unknown chain"); },
+        Err(err) => { check(t, err.kind == .Config, "config: unknown chain"); }
     }
 }
 
 fn write_fails(path: &str, key: &str, value: &str) -> bool {
     match borg_config::set_config_key(path, key, value) {
-        doc: Toml => { return false; },
-        e: BorgError => { return true; }
+        Ok(doc) => { return false; },
+        Err(e) => { return true; }
     }
 }
 
@@ -390,10 +392,9 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
 }
 
 fn cfg_fails(s: &str) -> bool {
-    match BorgConfig::parse(s) {
-        _: BorgConfig => false,
-        _: BorgError => true
-    }
+    r := BorgConfig::parse(s);
+    Ok(_) := r else { return true; };
+    false
 }
 
 fn customization_checks(t: &mut Tally) {

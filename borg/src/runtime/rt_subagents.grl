@@ -25,13 +25,13 @@ fn err(kind: borg_types::ErrorKind, subject: &str, message: &str) -> borg_types:
 }
 
 fn store_err(code: i32, what: &str) -> borg_types::BorgError {
-    msg := ffi_store::strerror(code).text();
+    msg := ffi_store::strerror(code).to_text_lossy();
     borg_types::BorgError::about(.Io, what, &msg)
 }
 
 // A fresh UUIDv7 from the wall clock and the OS CSPRNG.
 pub fn new_uuid() -> borg_types::Uuid {
-    mut random := u8[0; 10];
+    mut random := []u8[0; 10];
     mut ms: i64 = 0;
     unsafe {
         ffi_sys::borg_csprng(&mut random);
@@ -44,7 +44,7 @@ fn now_ms() -> i64 {
     unsafe { ffi_sys::borg_wall_ms() }
 }
 
-fn sid_text(s: &borg_types::SessionId) -> u8[] {
+fn sid_text(s: &borg_types::SessionId) -> []u8 {
     ffi_store::cstring(s.uuid.format().bytes())
 }
 
@@ -69,7 +69,7 @@ fn clone_phase(p: &borg_state_machines::SubagentPhase) -> borg_state_machines::S
         .Starting => { return .Starting; },
         .Running(t) => { return .Running(t); },
         .ParkedOnWatchers(ws) => {
-            mut held: borg_types::WatchId[] = [];
+            mut held: []borg_types::WatchId = [];
             for w in ws {
                 held.push(borg_types::WatchId { uuid: w.uuid });
             }
@@ -155,7 +155,7 @@ pub struct SubagentSupervisor {
     pub model: string,
     pub director: borg_types::SessionId,
     pub director_epoch: u64,
-    nodes: AgentNode[]
+    nodes: []AgentNode
 }
 
 fn is_under(path: &[u8], prefix: &[u8]) -> bool {
@@ -175,7 +175,7 @@ fn depth_of(path: &[u8]) -> u64 {
 impl SubagentSupervisor {
     // Registers (and persists) the `/root` session.
     pub fn new(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str) -> borg_types::BorgError!SubagentSupervisor {
-        mut sup := SubagentSupervisor { store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
+        mut sup := SubagentSupervisor { store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: []AgentNode() };
         sup.persist_session(&root, None, ROOT_PATH.bytes())?;
         sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase: .IdleReady });
         sup.persist_phase(0)?;
@@ -184,7 +184,7 @@ impl SubagentSupervisor {
 
     // Restores a persisted `/root` node into memory without rewriting SQLite.
     pub fn restore_root(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str, phase: borg_state_machines::SubagentPhase) -> SubagentSupervisor {
-        mut sup := SubagentSupervisor { store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
+        mut sup := SubagentSupervisor { store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: []AgentNode() };
         sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase });
         sup
     }
@@ -330,8 +330,8 @@ impl SubagentSupervisor {
         i := self.index_of(path.bytes()) ?? return err(.NotFound, path, "no such agent");
         stepped := self.nodes[i].phase.next(ev);
         match stepped {
-            next: borg_state_machines::SubagentPhase => { self.nodes[i].phase = next; },
-            e: borg_state_machines::TransitionError => {
+            Ok(next) => { self.nodes[i].phase = next; },
+            Err(e) => {
                 return err(.IllegalTransition, path, f"subagent transition rejected (state {e.state}, event {e.event})");
             }
         }
@@ -340,8 +340,8 @@ impl SubagentSupervisor {
     }
 
     // Nodes whose path is under `path_prefix` (all when `None`), in creation order.
-    pub fn list_agents(&self, path_prefix: string?) -> AgentInfo[] {
-        mut out := AgentInfo[];
+    pub fn list_agents(&self, path_prefix: string?) -> []AgentInfo {
+        mut out := []AgentInfo();
         prefix := path_prefix ?? "".to_string();
         for n in &self.nodes {
             if prefix.len() == 0 || is_under(n.path.bytes(), prefix.bytes()) {
@@ -364,18 +364,18 @@ impl SubagentSupervisor {
 
     // Stops and exits `path` and every descendant, deepest first. Returns the sessions that
     // exited (already-exited nodes are skipped).
-    pub fn kill_subtree(&mut self, path: &str, reason: borg_state_machines::ExitReason) -> borg_types::BorgError!borg_types::SessionId[] {
+    pub fn kill_subtree(&mut self, path: &str, reason: borg_state_machines::ExitReason) -> borg_types::BorgError![]borg_types::SessionId {
         if self.index_of(path.bytes()) == None {
             return err(.NotFound, path, "no such agent");
         }
-        mut order := u64[];
+        mut order := []u64();
         for i, n in &self.nodes {
             if is_under(n.path.bytes(), path.bytes()) {
                 order.push(i);
             }
         }
         // Deepest first; ties keep creation order reversed.
-        mut sorted := u64[];
+        mut sorted := []u64();
         mut max_depth: u64 = 0;
         for i in order {
             d := depth_of(self.nodes[i].path.bytes());
@@ -394,7 +394,7 @@ impl SubagentSupervisor {
                 }
             }
         }
-        mut killed := borg_types::SessionId[];
+        mut killed := []borg_types::SessionId();
         for i in sorted {
             node_path := self.nodes[i].path.to_string();
             tag := self.nodes[i].phase.tag();
@@ -457,7 +457,7 @@ impl Goal {
     pub fn clone(&self) -> Goal {
         Goal { goal_id: self.goal_id, session_id: self.session_id, objective: self.objective.to_string(), status: self.status, token_budget: opt_u64(&self.token_budget), updated_ms: self.updated_ms }
     }
-    fn encode(&self) -> u8[] {
+    fn encode(&self) -> []u8 {
         mut e := rt_context::Enc::new();
         e.u8(1);
         put_uuid(&mut e, &self.goal_id);
@@ -532,12 +532,12 @@ pub struct PlanItem {
 
 pub struct PlanSnapshot {
     pub revision: u64,
-    pub items: PlanItem[]
+    pub items: []PlanItem
 }
 
 impl PlanSnapshot {
     pub fn clone(&self) -> PlanSnapshot {
-        mut items := PlanItem[];
+        mut items := []PlanItem();
         for it in &self.items {
             items.push(PlanItem { id: it.id, content: it.content.to_string(), status: it.status });
         }
@@ -570,13 +570,13 @@ struct SessionPlan {
 
 pub struct GoalPlanManager {
     store: u64,
-    goals: Goal[],
-    plans: SessionPlan[]
+    goals: []Goal,
+    plans: []SessionPlan
 }
 
 // The payload of the newest event of `kind` in the session, if any.
-fn latest_payload(store: u64, session: &borg_types::SessionId, kind: u32) -> borg_types::BorgError!(u8[]?) {
-    mut found: u8[]? = None;
+fn latest_payload(store: u64, session: &borg_types::SessionId, kind: u32) -> borg_types::BorgError!(([]u8)?) {
+    mut found: ([]u8)? = None;
     for ev in rt_context::read_event_kinds(store, &session.uuid.format(), 0, Some((kind, kind)))? {
         found = Some(ev.payload);
     }
@@ -585,7 +585,7 @@ fn latest_payload(store: u64, session: &borg_types::SessionId, kind: u32) -> bor
 
 impl GoalPlanManager {
     pub fn new(store: u64) -> GoalPlanManager {
-        GoalPlanManager { store, goals: Goal[], plans: SessionPlan[] }
+        GoalPlanManager { store, goals: []Goal(), plans: []SessionPlan() }
     }
 
     fn goal_index(&self, session: &borg_types::SessionId) -> u64? {
@@ -601,7 +601,7 @@ impl GoalPlanManager {
         payload := goal.encode();
         rt_context::append_event(self.store, &goal.session_id.uuid.format(), EV_GOAL, &payload, true)?;
         out := goal.clone();
-        if let Some(i) = self.goal_index(&goal.session_id) {
+        if Some(i) := self.goal_index(&goal.session_id) {
             self.goals[i] = goal;
         } else {
             self.goals.push(goal);
@@ -611,13 +611,13 @@ impl GoalPlanManager {
 
     // The session's goal, loading it from the journal on first use.
     pub fn get_goal(&mut self, session: &borg_types::SessionId) -> borg_types::BorgError!(Goal?) {
-        if let Some(i) = self.goal_index(session) {
+        if Some(i) := self.goal_index(session) {
             found: Goal? = Some(self.goals[i].clone());
             return found;
         }
         payload := latest_payload(self.store, session, EV_GOAL)?;
         mut none: Goal? = None;
-        if let Some(raw) = payload {
+        if Some(raw) := payload {
             goal := Goal::decode(session.*, &raw) ?? return err(.Protocol, "goal", "corrupt goal event");
             out := goal.clone();
             self.goals.push(goal);
@@ -636,7 +636,7 @@ impl GoalPlanManager {
             return err(.Invalid, "goal", "objective is empty");
         }
         if !replace {
-            if let Some(existing) = self.get_goal(session)? {
+            if Some(existing) := self.get_goal(session)? {
                 if (existing.status != .Complete) && (existing.status != .Cleared) {
                     return err(.Conflict, "goal", "session already has an open goal");
                 }
@@ -666,7 +666,7 @@ impl GoalPlanManager {
             return err(.Conflict, "goal", &f"status is {current.status.name()}; ask the user to run /goal resume");
         }
         mut next_obj := current.objective;
-        if let Some(obj) = objective {
+        if Some(obj) := objective {
             if obj.len() == 0 {
                 return err(.Invalid, "goal", "objective is empty");
             }
@@ -675,7 +675,7 @@ impl GoalPlanManager {
         mut next_budget := current.token_budget;
         if clear_budget {
             next_budget = None;
-        } else if let Some(b) = token_budget {
+        } else if Some(b) := token_budget {
             next_budget = Some(b);
         }
         self.save_goal(Goal {
@@ -699,12 +699,12 @@ impl GoalPlanManager {
 
     fn load_plan(&self, session: &borg_types::SessionId) -> borg_types::BorgError!PlanSnapshot {
         sid := sid_text(session);
-        mut buf := u8[0; 16384];
+        mut buf := []u8[0; 16384];
         mut len := ffi_store::SizeOut { val: 0 };
         mut count := ffi_store::U32Out { val: 0 };
         mut rc := unsafe { ffi_store::borg_store_list_plan_items(self.store, sid.cstr(), &mut buf, &mut len, &mut count) };
         if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
-            buf = u8[0; len.val];
+            buf = []u8[0; len.val];
             unsafe {
                 rc = ffi_store::borg_store_list_plan_items(self.store, sid.cstr(), &mut buf, &mut len, &mut count);
             }
@@ -712,7 +712,7 @@ impl GoalPlanManager {
         if rc != ffi_store::BORG_OK {
             return store_err(rc, "list_plan_items");
         }
-        mut items := PlanItem[];
+        mut items := []PlanItem();
         mut d := rt_context::Dec::new(&buf[0..len.val]);
         for _ in count.val.u64() {
             d.u32() ?? return err(.Protocol, "plan", "corrupt plan record");
@@ -726,7 +726,7 @@ impl GoalPlanManager {
             items.push(PlanItem { id, content, status });
         }
         mut revision: u64 = 0;
-        if let Some(raw) = latest_payload(self.store, session, EV_PLAN_REVISION)? {
+        if Some(raw) := latest_payload(self.store, session, EV_PLAN_REVISION)? {
             mut rd := rt_context::Dec::new(&raw);
             revision = rd.u64() ?? return err(.Protocol, "plan", "corrupt revision event");
         }
@@ -735,7 +735,7 @@ impl GoalPlanManager {
 
     // The session's ordered plan (from plan_items on first use).
     pub fn get_plan(&mut self, session: &borg_types::SessionId) -> borg_types::BorgError!PlanSnapshot {
-        if let Some(i) = self.plan_index(session) {
+        if Some(i) := self.plan_index(session) {
             return self.plans[i].plan.clone();
         }
         plan := self.load_plan(session)?;
@@ -747,23 +747,23 @@ impl GoalPlanManager {
     // Replaces the plan with `items` in order. Existing items keep their exact UUIDs, new ones get
     // fresh UUIDv7s, omitted items are deleted, and the revision advances by one. Any number of
     // items may be InProgress.
-    pub fn update_plan(&mut self, session: &borg_types::SessionId, items: &PlanItemInput[], expected_revision: u64?) -> PlanError!PlanSnapshot {
+    pub fn update_plan(&mut self, session: &borg_types::SessionId, items: &[PlanItemInput], expected_revision: u64?) -> PlanError!PlanSnapshot {
         current := match self.get_plan(session) {
-            p: PlanSnapshot => p,
-            e: borg_types::BorgError => { return PlanError::Store(e); }
+            Ok(p) => p,
+            Err(e) => { return PlanError::Store(e); }
         };
-        if let Some(expected) = expected_revision {
+        if Some(expected) := expected_revision {
             if expected != current.revision {
                 return PlanError::RevisionConflict(current.revision);
             }
         }
-        mut next := PlanItem[];
+        mut next := []PlanItem();
         for i, input in items {
             if input.content.char_count() > MAX_PLAN_CONTENT_CHARS {
                 return PlanError::ContentTooLong(i);
             }
             mut id := new_uuid();
-            if let Some(given) = opt_uuid(&input.id) {
+            if Some(given) := opt_uuid(&input.id) {
                 mut known := false;
                 for it in &current.items {
                     if it.id.eq(&given) {
@@ -811,12 +811,12 @@ impl GoalPlanManager {
         mut e := rt_context::Enc::new();
         e.u64(revision);
         match rt_context::append_event(self.store, &session.uuid.format(), EV_PLAN_REVISION, &e.buf, true) {
-            _seq: u64 => {},
-            e2: borg_types::BorgError => { return PlanError::Store(e2); }
+            Ok(_seq) => {},
+            Err(e2) => { return PlanError::Store(e2); }
         }
         plan := PlanSnapshot { revision, items: next };
         out := plan.clone();
-        if let Some(i) = self.plan_index(session) {
+        if Some(i) := self.plan_index(session) {
             self.plans[i].plan = plan;
         } else {
             self.plans.push(SessionPlan { session: session.*, plan });
@@ -866,7 +866,7 @@ impl TeamMessage {
     pub fn clone(&self) -> TeamMessage {
         TeamMessage { message_id: self.message_id, from: self.from, to: self.to, body: self.body.to_string(), wake: self.wake, delivery: self.delivery, reply_to: opt_uuid(&self.reply_to), state: self.state }
     }
-    fn encode(&self) -> u8[] {
+    fn encode(&self) -> []u8 {
         mut e := rt_context::Enc::new();
         put_uuid(&mut e, &self.message_id);
         put_uuid(&mut e, &self.from.uuid);
@@ -874,7 +874,7 @@ impl TeamMessage {
         e.bytes(self.body.bytes());
         e.u8(bool_u8(self.wake));
         e.u8(self.delivery.u8());
-        if let Some(reply_to) = opt_uuid(&self.reply_to) {
+        if Some(reply_to) := opt_uuid(&self.reply_to) {
             e.u8(1);
             put_uuid(&mut e, &reply_to);
         } else {
@@ -942,17 +942,17 @@ $copy pub struct MessageStatus {
 
 pub struct TeamBus {
     store: u64,
-    members: borg_types::SessionId[],
-    messages: TeamMessage[]
+    members: []borg_types::SessionId,
+    messages: []TeamMessage
 }
 
 impl TeamBus {
     pub fn new(store: u64) -> TeamBus {
-        TeamBus { store, members: borg_types::SessionId[], messages: TeamMessage[] }
+        TeamBus { store, members: []borg_types::SessionId(), messages: []TeamMessage() }
     }
 
     // Rebuilds the bus for `members` from their journals (messages and every state change).
-    pub fn restore(store: u64, members: &borg_types::SessionId[]) -> borg_types::BorgError!TeamBus {
+    pub fn restore(store: u64, members: &[borg_types::SessionId]) -> borg_types::BorgError!TeamBus {
         mut bus := TeamBus::new(store);
         for m in members {
             bus.join(m.*);
@@ -964,7 +964,7 @@ impl TeamBus {
                     mut d := rt_context::Dec::new(&ev.payload);
                     id := get_uuid(&mut d) ?? return err(.Protocol, "team", "corrupt state event");
                     state := DeliveryState::from_u8(d.u8() ?? 255) ?? return err(.Protocol, "team", "corrupt state event");
-                    if let Some(i) = bus.index_of(&id) {
+                    if Some(i) := bus.index_of(&id) {
                         bus.messages[i].state = state;
                     }
                 }
@@ -1031,8 +1031,8 @@ impl TeamBus {
     }
 
     // Unacked messages to `session`, oldest first; marks them Delivered, or Acked when `ack`.
-    pub fn list_unread(&mut self, session: &borg_types::SessionId, ack: bool) -> borg_types::BorgError!TeamMessage[] {
-        mut out := TeamMessage[];
+    pub fn list_unread(&mut self, session: &borg_types::SessionId, ack: bool) -> borg_types::BorgError![]TeamMessage {
+        mut out := []TeamMessage();
         for i in self.messages.len() {
             if !self.messages[i].to.eq(session) || self.messages[i].state == .Acked {
                 continue;
@@ -1078,9 +1078,9 @@ impl TeamBus {
     }
 
     // Sends `body` to every other member; Steer broadcasts also wake their recipients.
-    pub fn broadcast_team(&mut self, from: borg_types::SessionId, body: &str, delivery: Delivery) -> borg_types::BorgError!borg_types::Uuid[] {
-        mut ids := borg_types::Uuid[];
-        mut targets := borg_types::SessionId[];
+    pub fn broadcast_team(&mut self, from: borg_types::SessionId, body: &str, delivery: Delivery) -> borg_types::BorgError![]borg_types::Uuid {
+        mut ids := []borg_types::Uuid();
+        mut targets := []borg_types::SessionId();
         for m in &self.members {
             if !m.eq(&from) {
                 targets.push(m.*);
@@ -1113,7 +1113,7 @@ pub struct AgentWatch {
     pub watch_id: borg_types::WatchId,
     pub owner_session: borg_types::SessionId,
     pub label: string,
-    pub targets: borg_types::SessionId[],
+    pub targets: []borg_types::SessionId,
     pub aggregate: Aggregate
 }
 
@@ -1159,12 +1159,12 @@ pub struct WatchInfo {
 
 struct AgentWatchState {
     watch: AgentWatch,
-    settled: bool[]
+    settled: []bool
 }
 
 struct Waiter {
     owner: borg_types::SessionId,
-    children: borg_types::SessionId[]
+    children: []borg_types::SessionId
 }
 
 pub fn new_watch_id() -> borg_types::WatchId {
@@ -1172,9 +1172,9 @@ pub fn new_watch_id() -> borg_types::WatchId {
 }
 
 pub struct WatcherHub {
-    agents: AgentWatchState[],
-    externals: ExternalWatch[],
-    waiters: Waiter[]
+    agents: []AgentWatchState,
+    externals: []ExternalWatch,
+    waiters: []Waiter
 }
 
 fn wake(recipient: borg_types::SessionId, reason: WakeReason, detail: &str) -> WakeupNotification {
@@ -1183,7 +1183,7 @@ fn wake(recipient: borg_types::SessionId, reason: WakeReason, detail: &str) -> W
 
 impl WatcherHub {
     pub fn new() -> WatcherHub {
-        WatcherHub { agents: AgentWatchState[], externals: ExternalWatch[], waiters: Waiter[] }
+        WatcherHub { agents: []AgentWatchState(), externals: []ExternalWatch(), waiters: []Waiter() }
     }
 
     pub fn register_agent_watch(&mut self, watch: AgentWatch) -> borg_types::BorgError!borg_types::WatchId {
@@ -1191,7 +1191,7 @@ impl WatcherHub {
             return err(.Invalid, &watch.label, "an agent watch needs at least one target");
         }
         id := watch.watch_id;
-        mut settled := bool[];
+        mut settled := []bool();
         for _ in &watch.targets {
             settled.push(false);
         }
@@ -1206,8 +1206,8 @@ impl WatcherHub {
     }
 
     // Watches owned by `owner` (all when `None`).
-    pub fn list_watchers(&self, owner: borg_types::SessionId?) -> WatchInfo[] {
-        mut out := WatchInfo[];
+    pub fn list_watchers(&self, owner: borg_types::SessionId?) -> []WatchInfo {
+        mut out := []WatchInfo();
         all := owner == None;
         who := owner ?? borg_types::SessionId { uuid: borg_types::Uuid::nil() };
         for a in &self.agents {
@@ -1247,7 +1247,7 @@ impl WatcherHub {
 
     // Parks `owner` in wait_agent on `children`; it wakes on the first child to become idle,
     // exit or request approval, or on a wake=true message to `owner`.
-    pub fn wait_agent(&mut self, owner: borg_types::SessionId, children: borg_types::SessionId[]) {
+    pub fn wait_agent(&mut self, owner: borg_types::SessionId, children: []borg_types::SessionId) {
         self.waiters.push(Waiter { owner, children });
     }
 
@@ -1261,8 +1261,8 @@ impl WatcherHub {
     }
 
     // Settles waiters and agent watches on `session` reaching a settling phase.
-    fn settle(&mut self, session: borg_types::SessionId, reason: WakeReason, approval: borg_types::ApprovalId?, detail: &str) -> WakeupNotification[] {
-        mut out := WakeupNotification[];
+    fn settle(&mut self, session: borg_types::SessionId, reason: WakeReason, approval: borg_types::ApprovalId?, detail: &str) -> []WakeupNotification {
+        mut out := []WakeupNotification();
         mut i: u64 = 0;
         while i < self.waiters.len() {
             mut hit := false;
@@ -1328,25 +1328,25 @@ impl WatcherHub {
         }
     }
 
-    pub fn on_subagent_phase(&mut self, session: borg_types::SessionId, phase: &borg_state_machines::SubagentPhase) -> WakeupNotification[] {
+    pub fn on_subagent_phase(&mut self, session: borg_types::SessionId, phase: &borg_state_machines::SubagentPhase) -> []WakeupNotification {
         match phase {
             .IdleReady => { return self.settle(session, .ChildIdle, None, "idle"); },
             .Exited(_) => { return self.settle(session, .ChildExited, None, "exited"); },
             .AwaitingApproval(p) => { return self.on_approval_requested(session, p.approval); },
             _ => {
                 self.unsettle(session);
-                return WakeupNotification[];
+                return []WakeupNotification();
             }
         }
     }
 
-    pub fn on_approval_requested(&mut self, session: borg_types::SessionId, approval: borg_types::ApprovalId) -> WakeupNotification[] {
+    pub fn on_approval_requested(&mut self, session: borg_types::SessionId, approval: borg_types::ApprovalId) -> []WakeupNotification {
         self.settle(session, .ApprovalRequested, Some(approval), "approval requested")
     }
 
     // A wake=true message wakes `to` out of wait_agent; wake=false only lands in the inbox.
-    pub fn on_team_message(&mut self, to: borg_types::SessionId, message_id: borg_types::Uuid, wake_flag: bool) -> WakeupNotification[] {
-        mut out := WakeupNotification[];
+    pub fn on_team_message(&mut self, to: borg_types::SessionId, message_id: borg_types::Uuid, wake_flag: bool) -> []WakeupNotification {
+        mut out := []WakeupNotification();
         if !wake_flag {
             return out;
         }
@@ -1366,8 +1366,8 @@ impl WatcherHub {
 
     // An external watch's event: Attention watches report every event; Exit watches report only
     // `exited` events and then unregister.
-    pub fn on_external_event(&mut self, watch_id: &borg_types::WatchId, detail: &str, exited: bool) -> WakeupNotification[] {
-        mut out := WakeupNotification[];
+    pub fn on_external_event(&mut self, watch_id: &borg_types::WatchId, detail: &str, exited: bool) -> []WakeupNotification {
+        mut out := []WakeupNotification();
         for i in self.externals.len() {
             if !self.externals[i].watch_id.eq(watch_id) {
                 continue;

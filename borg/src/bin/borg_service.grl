@@ -57,8 +57,8 @@ fn is_macos() -> bool {
     fs::exists(b"/System/Library/CoreServices/SystemVersion.plist")
 }
 
-fn run_out(argv: &u8[][], timeout_ms: u64) -> (bool, i32, string, string) {
-    let Some(cap) = ffi_sys::run_capture_timeout(argv, None, 65536, 32768, timeout_ms) else {
+fn run_out(argv: &[[]u8], timeout_ms: u64) -> (bool, i32, string, string) {
+    Some(cap) := ffi_sys::run_capture_timeout(argv, None, 65536, 32768, timeout_ms) else {
         return (false, -1, "".to_string(), "could not launch command".to_string());
     };
     ok := (cap.state == ffi_sys::BORG_PROC_EXITED) && (cap.code == 0);
@@ -66,7 +66,7 @@ fn run_out(argv: &u8[][], timeout_ms: u64) -> (bool, i32, string, string) {
 }
 
 fn has_cmd(name: &[u8]) -> bool {
-    argv := u8[][name.copy(), b"--version".copy()];
+    argv := [][]u8[name.to_vec(), b"--version".to_vec()];
     ffi_sys::run_capture_timeout(&argv, None, 4096, 4096, 1500).is_some()
 }
 
@@ -74,7 +74,7 @@ pub fn borgd_binary_path() -> string {
     p := borg_paths::sibling("borgd");
     if borg_paths::windows() {
         // Native backslash path for Task Scheduler XML.
-        mut out := u8[];
+        mut out := []u8();
         for b in &p {
             out.push(if b == b'/' { b'\\' } else { b });
         }
@@ -84,7 +84,7 @@ pub fn borgd_binary_path() -> string {
 }
 
 fn xml_escape(s: &[u8]) -> string {
-    mut out := u8[];
+    mut out := []u8();
     for b in s {
         if b == b'&' {
             out.append(b"&amp;");
@@ -104,7 +104,7 @@ fn xml_escape(s: &[u8]) -> string {
 }
 
 fn quote_systemd(s: &[u8]) -> string {
-    mut out := u8[];
+    mut out := []u8();
     out.push(b'"');
     for b in s {
         if (b == b'"') || (b == b'\\') {
@@ -117,8 +117,8 @@ fn quote_systemd(s: &[u8]) -> string {
 }
 
 // Encodes ASCII/UTF-8 text as UTF-16LE with BOM (required by `schtasks.exe /Create /XML`).
-pub fn utf16le_bom(s: &[u8]) -> u8[] {
-    mut out := u8[0xFF, 0xFE];
+pub fn utf16le_bom(s: &[u8]) -> []u8 {
+    mut out := []u8[0xFF, 0xFE];
     mut i: u64 = 0;
     while i < s.len() {
         b0 := s[i].u64();
@@ -177,12 +177,12 @@ pub fn render_macos_plist(borgd_path: &str, path_env: &str, log_dir: &str) -> st
 }
 
 fn windows_user_id() -> string {
-    dom := (process::var("USERDOMAIN") ?? u8[]).trim().to_text_lossy();
-    usr := (process::var("USERNAME") ?? u8[]).trim().to_text_lossy();
+    dom := (process::var("USERDOMAIN") ?? []u8()).trim().to_text_lossy();
+    usr := (process::var("USERNAME") ?? []u8()).trim().to_text_lossy();
     if (dom.len() > 0) && (usr.len() > 0) {
         return f"{dom}\\{usr}";
     }
-    argv := u8[][b"whoami.exe".copy()];
+    argv := [][]u8[b"whoami.exe".to_vec()];
     (ok, _, out, _) := run_out(&argv, 2000);
     if ok {
         w := out.bytes().trim().to_text_lossy();
@@ -194,7 +194,7 @@ fn windows_user_id() -> string {
 }
 
 fn windows_conhost_path() -> string {
-    root := (process::var("SystemRoot") ?? (process::var("WINDIR") ?? b"C:\\Windows".copy())).trim().to_text_lossy();
+    root := (process::var("SystemRoot") ?? (process::var("WINDIR") ?? b"C:\\Windows".to_vec())).trim().to_text_lossy();
     if root.len() > 0 {
         return f"{root}\\System32\\conhost.exe";
     }
@@ -202,14 +202,14 @@ fn windows_conhost_path() -> string {
 }
 
 fn windows_home_dir() -> string {
-    if let Some(up) = process::var("USERPROFILE") {
+    if Some(up) := process::var("USERPROFILE") {
         t := up.trim().to_text_lossy();
         if t.len() > 0 {
             return t;
         }
     }
     h := borg_paths::home();
-    mut out := u8[];
+    mut out := []u8();
     for b in &h {
         out.push(if b == b'/' { b'\\' } else { b });
     }
@@ -234,20 +234,20 @@ pub fn render_windows_task_xml(borgd_path: &str, user_id: &str, home_dir: &str, 
     f"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n  <RegistrationInfo>\r\n    <Description>Borg Agent Daemon</Description>\r\n  </RegistrationInfo>\r\n  <Triggers>\r\n    <LogonTrigger>\r\n{uid_xml}    </LogonTrigger>\r\n    <TimeTrigger>\r\n      <StartBoundary>2000-01-01T00:00:00</StartBoundary>\r\n      <Repetition>\r\n        <Interval>PT1M</Interval>\r\n      </Repetition>\r\n    </TimeTrigger>\r\n  </Triggers>\r\n  <Principals>\r\n    <Principal id=\"Author\">\r\n{uid_xml}      <LogonType>InteractiveToken</LogonType>\r\n      <RunLevel>LeastPrivilege</RunLevel>\r\n    </Principal>\r\n  </Principals>\r\n  <Settings>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n    <Priority>5</Priority>\r\n  </Settings>\r\n  <Actions Context=\"Author\">\r\n    <Exec>\r\n      <Command>{ch}</Command>\r\n      <Arguments>--headless &quot;{bd}&quot;</Arguments>\r\n{wd_xml}    </Exec>\r\n  </Actions>\r\n</Task>\r\n"
 }
 
-fn linux_unit_path() -> u8[] {
+fn linux_unit_path() -> []u8 {
     home := borg_paths::home();
     base := process::var("XDG_CONFIG_HOME") ?? fs::join(&home, ".config").to_bytes();
     dir := fs::join(&base, "systemd/user").to_bytes();
     fs::join(&dir, LINUX_UNIT_NAME).to_bytes()
 }
 
-fn macos_plist_path() -> u8[] {
+fn macos_plist_path() -> []u8 {
     home := borg_paths::home();
     dir := fs::join(&home, "Library/LaunchAgents").to_bytes();
     fs::join(&dir, f"{MACOS_LABEL}.plist").to_bytes()
 }
 
-fn windows_task_xml_path() -> u8[] {
+fn windows_task_xml_path() -> []u8 {
     base := process::var("LOCALAPPDATA") ?? borg_paths::home();
     dir := fs::join(&base, "Borg").to_bytes();
     fs::join(&dir, "borgd-task.xml").to_bytes()
@@ -263,11 +263,11 @@ fn write_file_atomic(path: &[u8], data: &[u8]) -> bool {
 }
 
 fn check_linux_linger() -> string {
-    user := process::var("USER") ?? u8[];
+    user := process::var("USER") ?? []u8();
     if user.len() == 0 {
         return "unknown".to_string();
     }
-    argv := u8[][b"loginctl".copy(), b"show-user".copy(), user, b"-p".copy(), b"Linger".copy(), b"--value".copy()];
+    argv := [][]u8[b"loginctl".to_vec(), b"show-user".to_vec(), user, b"-p".to_vec(), b"Linger".to_vec(), b"--value".to_vec()];
     (ok, _, out, _) := run_out(&argv, 2000);
     if !ok {
         return "unknown".to_string();
@@ -284,7 +284,7 @@ pub fn query_status() -> ServiceStatus {
         st.manager = "schtasks".to_string();
         st.supported = true;
         st.unit_path = windows_task_xml_path().to_text_lossy();
-        argv := u8[][b"schtasks.exe".copy(), b"/Query".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy(), b"/FO".copy(), b"LIST".copy()];
+        argv := [][]u8[b"schtasks.exe".to_vec(), b"/Query".to_vec(), b"/TN".to_vec(), WINDOWS_TASK_NAME.bytes().to_vec(), b"/FO".to_vec(), b"LIST".to_vec()];
         (ok, _, out, _) := run_out(&argv, 3000);
         st.installed = ok;
         st.enabled = ok;
@@ -323,10 +323,10 @@ pub fn query_status() -> ServiceStatus {
     }
     st.installed = fs::exists(&p);
     st.linger = check_linux_linger();
-    en_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"is-enabled".copy(), LINUX_UNIT_NAME.bytes().copy()];
+    en_argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"is-enabled".to_vec(), LINUX_UNIT_NAME.bytes().to_vec()];
     (en_ok, _, _, _) := run_out(&en_argv, 2000);
     st.enabled = en_ok;
-    ac_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"is-active".copy(), LINUX_UNIT_NAME.bytes().copy()];
+    ac_argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"is-active".to_vec(), LINUX_UNIT_NAME.bytes().to_vec()];
     (ac_ok, _, _, _) := run_out(&ac_argv, 2000);
     st.active = ac_ok || tui_app::socket_alive(&tui_app::borgd_socket());
     if st.installed {
@@ -338,7 +338,7 @@ pub fn query_status() -> ServiceStatus {
             st.detail = "unit installed, inactive".to_string();
         }
         if st.linger == "no" {
-            user := (process::var("USER") ?? b"$USER".copy()).to_text_lossy();
+            user := (process::var("USER") ?? b"$USER".to_vec()).to_text_lossy();
             st.hint = f"Enable linger so borgd survives logout/reboot: sudo loginctl enable-linger {user}";
         }
     } else {
@@ -351,7 +351,7 @@ pub fn query_status() -> ServiceStatus {
 // starts the service immediately without disturbing an existing active borgd session.
 pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
     bd := borgd_binary_path();
-    path_env := (process::var("PATH") ?? u8[]).to_text_lossy();
+    path_env := (process::var("PATH") ?? []u8()).to_text_lossy();
     already_running := tui_app::socket_alive(&tui_app::borgd_socket());
     if borg_paths::windows() {
         xml_path := windows_task_xml_path();
@@ -365,7 +365,7 @@ pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
             st.detail = "failed to write Task Scheduler XML".to_string();
             return (false, st);
         }
-        create_argv := u8[][b"schtasks.exe".copy(), b"/Create".copy(), b"/XML".copy(), xml_path.copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy(), b"/F".copy()];
+        create_argv := [][]u8[b"schtasks.exe".to_vec(), b"/Create".to_vec(), b"/XML".to_vec(), xml_path.clone(), b"/TN".to_vec(), WINDOWS_TASK_NAME.bytes().to_vec(), b"/F".to_vec()];
         (ok, _, _, err) := run_out(&create_argv, 5000);
         if !ok {
             mut st := query_status();
@@ -373,7 +373,7 @@ pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
             return (false, st);
         }
         if start_if_stopped && !already_running {
-            run_argv := u8[][b"schtasks.exe".copy(), b"/Run".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy()];
+            run_argv := [][]u8[b"schtasks.exe".to_vec(), b"/Run".to_vec(), b"/TN".to_vec(), WINDOWS_TASK_NAME.bytes().to_vec()];
             _ := run_out(&run_argv, 4000);
         }
         return (true, query_status());
@@ -393,7 +393,7 @@ pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
         if start_if_stopped && !already_running {
             uid := unsafe { c_getuid() };
             dom := f"gui/{uid}";
-            boot_argv := u8[][b"launchctl".copy(), b"bootstrap".copy(), dom.bytes().copy(), plist_path.copy()];
+            boot_argv := [][]u8[b"launchctl".to_vec(), b"bootstrap".to_vec(), dom.bytes().to_vec(), plist_path.clone()];
             _ := run_out(&boot_argv, 4000);
         }
         return (true, query_status());
@@ -408,24 +408,24 @@ pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
         st.detail = "failed to write systemd user unit".to_string();
         return (false, st);
     }
-    reload_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"daemon-reload".copy()];
+    reload_argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"daemon-reload".to_vec()];
     (rok, _, _, rerr) := run_out(&reload_argv, 4000);
     if !rok {
         mut st := query_status();
         st.detail = f"systemctl --user daemon-reload failed: {rerr.bytes().trim().to_text_lossy()}";
         return (false, st);
     }
-    en_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"enable".copy(), LINUX_UNIT_NAME.bytes().copy()];
+    en_argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"enable".to_vec(), LINUX_UNIT_NAME.bytes().to_vec()];
     _ := run_out(&en_argv, 4000);
     if start_if_stopped && !already_running {
-        st_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"start".copy(), LINUX_UNIT_NAME.bytes().copy()];
+        st_argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"start".to_vec(), LINUX_UNIT_NAME.bytes().to_vec()];
         _ := run_out(&st_argv, 4000);
     }
     // Best-effort non-interactive linger enable so borgd stays up unattended after logout/reboot.
     if check_linux_linger() == "no" {
-        user := process::var("USER") ?? u8[];
+        user := process::var("USER") ?? []u8();
         if user.len() > 0 {
-            ling_argv := u8[][b"loginctl".copy(), b"enable-linger".copy(), user];
+            ling_argv := [][]u8[b"loginctl".to_vec(), b"enable-linger".to_vec(), user];
             _ := run_out(&ling_argv, 3000);
         }
     }
@@ -434,11 +434,11 @@ pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
 
 pub fn restart() -> (bool, ServiceStatus) {
     if borg_paths::windows() {
-        end_argv := u8[][b"schtasks.exe".copy(), b"/End".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy()];
+        end_argv := [][]u8[b"schtasks.exe".to_vec(), b"/End".to_vec(), b"/TN".to_vec(), WINDOWS_TASK_NAME.bytes().to_vec()];
         _ := run_out(&end_argv, 3000);
-        kill_argv := u8[][b"taskkill.exe".copy(), b"/IM".copy(), b"borgd.exe".copy(), b"/F".copy()];
+        kill_argv := [][]u8[b"taskkill.exe".to_vec(), b"/IM".to_vec(), b"borgd.exe".to_vec(), b"/F".to_vec()];
         _ := run_out(&kill_argv, 3000);
-        run_argv := u8[][b"schtasks.exe".copy(), b"/Run".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy()];
+        run_argv := [][]u8[b"schtasks.exe".to_vec(), b"/Run".to_vec(), b"/TN".to_vec(), WINDOWS_TASK_NAME.bytes().to_vec()];
         (ok, _, _, err) := run_out(&run_argv, 4000);
         mut st := query_status();
         if !ok {
@@ -449,7 +449,7 @@ pub fn restart() -> (bool, ServiceStatus) {
     if is_macos() {
         uid := unsafe { c_getuid() };
         target := f"gui/{uid}/{MACOS_LABEL}";
-        ks_argv := u8[][b"launchctl".copy(), b"kickstart".copy(), b"-k".copy(), target.bytes().copy()];
+        ks_argv := [][]u8[b"launchctl".to_vec(), b"kickstart".to_vec(), b"-k".to_vec(), target.bytes().to_vec()];
         (ok, _, _, err) := run_out(&ks_argv, 4000);
         mut st := query_status();
         if !ok {
@@ -460,7 +460,7 @@ pub fn restart() -> (bool, ServiceStatus) {
     if !has_cmd(b"systemctl") {
         return (false, query_status());
     }
-    argv := u8[][b"systemctl".copy(), b"--user".copy(), b"restart".copy(), LINUX_UNIT_NAME.bytes().copy()];
+    argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"restart".to_vec(), LINUX_UNIT_NAME.bytes().to_vec()];
     (ok, _, _, err) := run_out(&argv, 5000);
     mut st := query_status();
     if !ok {
@@ -471,7 +471,7 @@ pub fn restart() -> (bool, ServiceStatus) {
 
 pub fn uninstall() -> (bool, ServiceStatus) {
     if borg_paths::windows() {
-        del_argv := u8[][b"schtasks.exe".copy(), b"/Delete".copy(), b"/TN".copy(), WINDOWS_TASK_NAME.bytes().copy(), b"/F".copy()];
+        del_argv := [][]u8[b"schtasks.exe".to_vec(), b"/Delete".to_vec(), b"/TN".to_vec(), WINDOWS_TASK_NAME.bytes().to_vec(), b"/F".to_vec()];
         _ := run_out(&del_argv, 4000);
         fs::remove_file(&windows_task_xml_path()).ignore();
         return (true, query_status());
@@ -480,34 +480,34 @@ pub fn uninstall() -> (bool, ServiceStatus) {
         p := macos_plist_path();
         uid := unsafe { c_getuid() };
         dom := f"gui/{uid}";
-        bo_argv := u8[][b"launchctl".copy(), b"bootout".copy(), dom.bytes().copy(), p.copy()];
+        bo_argv := [][]u8[b"launchctl".to_vec(), b"bootout".to_vec(), dom.bytes().to_vec(), p.clone()];
         _ := run_out(&bo_argv, 4000);
         fs::remove_file(&p).ignore();
         return (true, query_status());
     }
     if has_cmd(b"systemctl") {
-        dis_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"disable".copy(), b"--now".copy(), LINUX_UNIT_NAME.bytes().copy()];
+        dis_argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"disable".to_vec(), b"--now".to_vec(), LINUX_UNIT_NAME.bytes().to_vec()];
         _ := run_out(&dis_argv, 4000);
         fs::remove_file(&linux_unit_path()).ignore();
-        rel_argv := u8[][b"systemctl".copy(), b"--user".copy(), b"daemon-reload".copy()];
+        rel_argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"daemon-reload".to_vec()];
         _ := run_out(&rel_argv, 4000);
     }
     (true, query_status())
 }
 
 pub fn status_json(st: &ServiceStatus) -> json::Value {
-    json::Value::Object(json::Member[
-        json::Member { key: "platform".to_string(), value: json::Value::Str(st.platform.bytes().text()) },
-        json::Member { key: "manager".to_string(), value: json::Value::Str(st.manager.bytes().text()) },
+    json::Value::Object([]json::Member[
+        json::Member { key: "platform".to_string(), value: json::Value::Str(st.platform.bytes().to_text_lossy()) },
+        json::Member { key: "manager".to_string(), value: json::Value::Str(st.manager.bytes().to_text_lossy()) },
         json::Member { key: "supported".to_string(), value: json::Value::Bool(st.supported) },
         json::Member { key: "installed".to_string(), value: json::Value::Bool(st.installed) },
         json::Member { key: "enabled".to_string(), value: json::Value::Bool(st.enabled) },
         json::Member { key: "active".to_string(), value: json::Value::Bool(st.active) },
-        json::Member { key: "linger".to_string(), value: json::Value::Str(st.linger.bytes().text()) },
-        json::Member { key: "unit_path".to_string(), value: json::Value::Str(st.unit_path.bytes().text()) },
-        json::Member { key: "borgd_path".to_string(), value: json::Value::Str(st.borgd_path.bytes().text()) },
-        json::Member { key: "detail".to_string(), value: json::Value::Str(st.detail.bytes().text()) },
-        json::Member { key: "hint".to_string(), value: json::Value::Str(st.hint.bytes().text()) }
+        json::Member { key: "linger".to_string(), value: json::Value::Str(st.linger.bytes().to_text_lossy()) },
+        json::Member { key: "unit_path".to_string(), value: json::Value::Str(st.unit_path.bytes().to_text_lossy()) },
+        json::Member { key: "borgd_path".to_string(), value: json::Value::Str(st.borgd_path.bytes().to_text_lossy()) },
+        json::Member { key: "detail".to_string(), value: json::Value::Str(st.detail.bytes().to_text_lossy()) },
+        json::Member { key: "hint".to_string(), value: json::Value::Str(st.hint.bytes().to_text_lossy()) }
     ])
 }
 
@@ -535,7 +535,7 @@ pub fn query_windows_lid_ac_do_nothing() -> bool? {
     if !borg_paths::windows() {
         return None;
     }
-    argv := u8[][b"powercfg.exe".copy(), b"/query".copy(), b"SCHEME_CURRENT".copy(), b"SUB_BUTTONS".copy(), b"LIDACTION".copy()];
+    argv := [][]u8[b"powercfg.exe".to_vec(), b"/query".to_vec(), b"SCHEME_CURRENT".to_vec(), b"SUB_BUTTONS".to_vec(), b"LIDACTION".to_vec()];
     (ok, _, out, _) := run_out(&argv, 1500);
     if !ok {
         return None;

@@ -4,6 +4,7 @@
 // Muse), subscription usage and banked-reset calls, and the `LoginManager` that runs one sign-in
 // at a time. Every endpoint can be rebased onto a test origin (`base`; "" is production).
 module prov_login;
+use mem;
 use strings;
 use json;
 use io;
@@ -79,24 +80,24 @@ fn paste_rejected() -> &static str {
 
 // 32 random bytes, base64url without padding (PKCE verifier and state).
 pub fn random_token() -> prov_auth::AuthError!string {
-    mut buf := u8[0; 32];
+    mut buf := []u8[0; 32];
     rc := unsafe { ffi_sys::borg_csprng(&mut buf) };
     if rc != 0 {
-        return prov_auth::AuthError::Io("Claude PKCE entropy unavailable".text());
+        return prov_auth::AuthError::Io("Claude PKCE entropy unavailable".to_string());
     }
-    net_tunnel::b64url(&buf).text()
+    net_tunnel::b64url(&buf).to_text_lossy()
 }
 
 // The S256 PKCE challenge of `verifier`.
 pub fn pkce_challenge(verifier: &[u8]) -> string {
-    net_tunnel::b64url(&verifier.sha256_digest()).text()
+    net_tunnel::b64url(&verifier.sha256_digest()).to_text_lossy()
 }
 
 // application/x-www-form-urlencoded as URL query builders write it: alphanumerics and `*-._`
 // stay, a space is `+`, every other byte is `%XX`.
 pub fn form_encode(text: &[u8]) -> string {
     hex := "0123456789ABCDEF".bytes();
-    mut out := u8[];
+    mut out := []u8();
     for b in text {
         alnum := ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || (
             (b >= '0') && (b <= '9')
@@ -111,7 +112,7 @@ pub fn form_encode(text: &[u8]) -> string {
             out.push(hex[(b & 15).u64()]);
         }
     }
-    out.text()
+    out.to_text_lossy()
 }
 
 fn hex_digit(b: u8) -> u64? {
@@ -128,7 +129,7 @@ fn hex_digit(b: u8) -> u64? {
 }
 
 pub fn form_decode(text: &[u8]) -> string {
-    mut out := u8[];
+    mut out := []u8();
     mut i: u64 = 0;
     while i < text.len() {
         b := text[i];
@@ -178,21 +179,21 @@ pub struct PastedCode {
 // the `code#state` Claude's page shows. The state still has to be checked against the login's.
 pub fn parse_pasted_code(text: &[u8]) -> PastedCode? {
     t := text.trim();
-    mut code := "".text();
-    mut state := "".text();
+    mut code := "".to_string();
+    mut state := "".to_string();
     if t.contains("://") {
-        let Some(q) = t.find("?") else {
+        Some(q) := t.find("?") else {
             return None;
         };
         mut query := &t[q + 1..];
-        if let Some(hash) = query.find("#") {
+        if Some(hash) := query.find("#") {
             query = &query[..hash];
         }
         mut has_state := false;
         for pair in query.split("&") {
             eq := pair.find("=") ?? pair.len();
             key := form_decode(&pair[..eq]);
-            mut value := "".text();
+            mut value := "".to_string();
             if eq < pair.len() {
                 value = form_decode(&pair[eq + 1..]);
             }
@@ -207,11 +208,11 @@ pub fn parse_pasted_code(text: &[u8]) -> PastedCode? {
             return None;
         }
     } else {
-        let Some(hash) = t.find("#") else {
+        Some(hash) := t.find("#") else {
             return None;
         };
-        code = t[..hash].text();
-        state = t[hash + 1..].text();
+        code = t[..hash].to_text_lossy();
+        state = t[hash + 1..].to_text_lossy();
     }
     if (code.len() == 0) || (code.len() > MAX_CODE_BYTES) {
         return None;
@@ -223,7 +224,7 @@ pub fn parse_pasted_code(text: &[u8]) -> PastedCode? {
 
 struct PendingCallback {
     stream: net_tunnel::TcpStream,
-    buf: u8[],
+    buf: []u8,
     deadline_ms: u64
 }
 
@@ -245,7 +246,7 @@ enum Callback {
 pub struct LoopbackListener {
     listener: net_tunnel::TcpListener,
     pub port: u64,
-    pending: PendingCallback[]
+    pending: []PendingCallback
 }
 
 fn respond(stream: &net_tunnel::TcpStream, accepted: bool) {
@@ -277,8 +278,8 @@ fn parse_callback(head: &[u8], state: &[u8]) -> Callback {
     if (&target[..q] != "/callback") || target.contains("#") {
         return .Reject;
     }
-    mut code := "".text();
-    mut returned := "".text();
+    mut code := "".to_string();
+    mut returned := "".to_string();
     mut seen_code := false;
     mut seen_state := false;
     mut seen_error := false;
@@ -286,7 +287,7 @@ fn parse_callback(head: &[u8], state: &[u8]) -> Callback {
         for pair in target[q + 1..].split("&") {
             eq := pair.find("=") ?? pair.len();
             key := form_decode(&pair[..eq]);
-            mut value := "".text();
+            mut value := "".to_string();
             if eq < pair.len() {
                 value = form_decode(&pair[eq + 1..]);
             }
@@ -325,13 +326,13 @@ fn parse_callback(head: &[u8], state: &[u8]) -> Callback {
 impl LoopbackListener {
     pub fn bind() -> prov_auth::AuthError!LoopbackListener {
         match net_tunnel::TcpListener::bind(b"127.0.0.1:0") {
-            l: net_tunnel::TcpListener => {
+            Ok(l) => {
                 port := l.port;
-                return LoopbackListener { listener: l, port, pending: PendingCallback[] };
+                return LoopbackListener { listener: l, port, pending: []PendingCallback() };
             },
-            e: net_tunnel::NetError => {
+            Err(e) => {
                 _ := e;
-                return prov_auth::AuthError::Io("cannot bind the login callback".text());
+                return prov_auth::AuthError::Io("cannot bind the login callback".to_string());
             }
         }
     }
@@ -340,12 +341,12 @@ impl LoopbackListener {
     // `Waiting`. Every other request is answered 400 and collection continues.
     pub fn poll(&mut self, state: &[u8], now_ms: u64) -> CallbackPoll {
         while (self.listener.fd >= 0) && prov_router::wait_fd(self.listener.fd.u64(), prov_router::POLLIN, 0) {
-            let Some(mut s) = self.listener.accept() else {
+            Some(mut s) := self.listener.accept() else {
                 break;
             };
             tmp := unsafe { socket::stream_from_raw_fd(s.fd.u64()) };
             mut loopback := false;
-            if let Some(peer) = tmp.peer() {
+            if Some(peer) := tmp.peer() {
                 loopback = peer.is_loopback();
             }
             _ := tmp.into_raw_fd();
@@ -355,7 +356,7 @@ impl LoopbackListener {
                     .push(
                         PendingCallback {
                             stream: s,
-                            buf: u8[],
+                            buf: []u8(),
                             deadline_ms: now_ms + HEADER_TIMEOUT_MS,
                         }
                     );
@@ -382,7 +383,7 @@ impl LoopbackListener {
             }
             mut end: u64 = 0;
             mut complete := false;
-            if let Some(at) = self.pending[i].buf.find("\r\n\r\n") {
+            if Some(at) := self.pending[i].buf.find("\r\n\r\n") {
                 end = at;
                 complete = true;
             }
@@ -402,16 +403,16 @@ impl LoopbackListener {
             mut done := self.pending.remove(i);
             callback := parse_callback(&done.buf[..end], state);
             match callback {
-                Reject => {
+                .Reject => {
                     respond(&done.stream, false);
                     done.stream.close();
                 },
-                Denied => {
+                .Denied => {
                     respond(&done.stream, false);
                     done.stream.close();
                     return .Denied;
                 },
-                Code(c) => {
+                .Code(c) => {
                     respond(&done.stream, true);
                     done.stream.close();
                     return .Code(c);
@@ -423,7 +424,7 @@ impl LoopbackListener {
 
     pub fn close(self) {
         mut me := self;
-        for p in me.pending.replace(PendingCallback[]) {
+        for p in mem::replace(&mut me.pending, []PendingCallback()) {
             mut x := p;
             x.stream.close();
         }
@@ -434,73 +435,73 @@ impl LoopbackListener {
 // ---- HTTP ------------------------------------------------------------------------------------
 
 fn header(name: &[u8], value: &[u8]) -> prov_types::Header {
-    prov_types::Header { name: name.text(), value: value.text() }
+    prov_types::Header { name: name.to_text_lossy(), value: value.to_text_lossy() }
 }
 
 // One bounded exchange (10 s connect, 30 s read, 1 MiB body): the status and body.
 fn fetch(
     method: &[u8],
     url: &[u8],
-    headers: prov_types::Header[],
+    headers: []prov_types::Header,
     body: &[u8],
     what: &[u8]
-) -> prov_auth::AuthError!(u64, u8[]) {
+) -> prov_auth::AuthError!(u64, []u8) {
     req := prov_types::HttpRequest {
-        method: method.text(),
-        url: url.text(),
+        method: method.to_text_lossy(),
+        url: url.to_text_lossy(),
         headers,
-        body: body.text(),
+        body: body.to_text_lossy(),
     };
     mut limits := prov_router::default_limits();
     limits.connect_timeout_ms = 10000;
     limits.read_timeout_ms = 30000;
     limits.max_body = 1048576;
     match prov_router::send(&req, &limits) {
-        c: prov_router::Connection => {
+        Ok(c) => {
             mut conn := c;
             data := conn.read_body();
             conn.close();
             match data {
-                d: u8[] => {
+                Ok(d) => {
                     return (conn.status(), d);
                 },
-                e: prov_router::NetError => {
-                    return prov_auth::AuthError::Io(f"{what.text()} response failed ({e.code})");
+                Err(e) => {
+                    return prov_auth::AuthError::Io(f"{what.to_text_lossy()} response failed ({e.code})");
                 }
             }
         },
-        e: prov_router::NetError => {
-            return prov_auth::AuthError::Io(f"{what.text()} connection failed ({e.code})");
+        Err(e) => {
+            return prov_auth::AuthError::Io(f"{what.to_text_lossy()} connection failed ({e.code})");
         }
     }
 }
 
 // The JSON object of a 2xx answer. A rejection names only the status, never the server's text.
-pub fn json_answer(answer: (u64, u8[]), what: &[u8]) -> prov_auth::AuthError!json::Value {
+pub fn json_answer(answer: (u64, []u8), what: &[u8]) -> prov_auth::AuthError!json::Value {
     (status, body) := answer;
     if (status == 400) || (status == 401) || (status == 403) {
-        return prov_auth::AuthError::Invalid(f"{what.text()} rejected (HTTP {status})");
+        return prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} rejected (HTTP {status})");
     }
     if (status < 200) || (status > 299) {
-        return prov_auth::AuthError::Io(f"{what.text()} unavailable (HTTP {status})");
+        return prov_auth::AuthError::Io(f"{what.to_text_lossy()} unavailable (HTTP {status})");
     }
-    let Some(doc) = prov_types::parse_json(&body) else {
-        return prov_auth::AuthError::Invalid(f"{what.text()} answered with invalid JSON");
+    Some(doc) := prov_types::parse_json(&body) else {
+        return prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} answered with invalid JSON");
     };
     if !prov_types::is_object(&doc) {
-        return prov_auth::AuthError::Invalid(f"{what.text()} answered with invalid JSON");
+        return prov_auth::AuthError::Invalid(f"{what.to_text_lossy()} answered with invalid JSON");
     }
     doc
 }
 
-fn json_headers() -> prov_types::Header[] {
-    mut h := prov_types::Header[];
+fn json_headers() -> []prov_types::Header {
+    mut h := []prov_types::Header();
     h.push(header("Content-Type", "application/json"));
     h
 }
 
 // Token endpoints answer a `claude-code/*` agent with 429; Claude Code posts grants as axios.
-fn token_headers() -> prov_types::Header[] {
+fn token_headers() -> []prov_types::Header {
     mut h := json_headers();
     h.push(header("Accept", "application/json, text/plain, */*"));
     h.push(header("User-Agent", "axios/1.15.2"));
@@ -508,9 +509,9 @@ fn token_headers() -> prov_types::Header[] {
 }
 
 // Usage and reset calls identify as Claude Code's CLI so banked-reset entitlements are included.
-fn claude_cli_headers(access_token: &[u8]) -> prov_types::Header[] {
+fn claude_cli_headers(access_token: &[u8]) -> []prov_types::Header {
     mut h := json_headers();
-    h.push(header("Authorization", &f"Bearer {access_token.text()}"));
+    h.push(header("Authorization", &f"Bearer {access_token.to_text_lossy()}"));
     h.push(header("User-Agent", "claude-cli/2.1.332 (external, cli)"));
     h.push(header("x-app", "cli"));
     h.push(header("anthropic-client-platform", "cli"));
@@ -532,7 +533,7 @@ pub struct ClaudePkceLogin {
     pub account: string,
     deadline_ms: u64,
     // The loopback listener; empty for a paste-only login.
-    loopback: LoopbackListener[]
+    loopback: []LoopbackListener
 }
 
 impl ClaudePkceLogin {
@@ -546,8 +547,8 @@ impl ClaudePkceLogin {
     ) -> prov_auth::AuthError!ClaudePkceLogin {
         verifier := random_token()?;
         state := random_token()?;
-        mut loopback := LoopbackListener[];
-        mut redirect := claude_paste_redirect().text();
+        mut loopback := []LoopbackListener();
+        mut redirect := claude_paste_redirect().to_text_lossy();
         if !paste_only {
             l := LoopbackListener::bind()?;
             redirect = f"http://localhost:{l.port}/callback";
@@ -564,8 +565,8 @@ impl ClaudePkceLogin {
             state,
             redirect_uri: redirect,
             authorize_url: url,
-            dir: dir.text(),
-            account: account.text(),
+            dir: dir.to_text_lossy(),
+            account: account.to_text_lossy(),
             deadline_ms: now_ms + LOGIN_TIMEOUT_MS,
             loopback,
         }
@@ -588,7 +589,7 @@ impl ClaudePkceLogin {
 
     // The code in pasted text, when the text carries this login's state.
     pub fn accept_pasted(&self, text: &[u8]) -> string? {
-        let Some(pasted) = parse_pasted_code(text) else {
+        Some(pasted) := parse_pasted_code(text) else {
             return None;
         };
         if !same_secret(&pasted.state, &self.state) {
@@ -598,7 +599,7 @@ impl ClaudePkceLogin {
     }
 
     pub fn close(&mut self) {
-        for l in self.loopback.replace(LoopbackListener[]) {
+        for l in mem::replace(&mut self.loopback, []LoopbackListener()) {
             l.close();
         }
     }
@@ -658,15 +659,15 @@ fn exchange_claude_code(
     h.push(header("Cache-Control", "no-cache"));
     url := prov_router::rebase_url(claude_profile_url().bytes(), base);
     match fetch("GET", &url, h, "", "Claude profile") {
-        answer: (u64, u8[]) => {
+        Ok(answer) => {
             match json_answer(answer, "Claude profile") {
-                doc: json::Value => {
+                Ok(doc) => {
                     prov_auth::apply_claude_profile(&login.dir, &doc)?;
                 },
-                e: prov_auth::AuthError => {}
+                Err(e) => {}
             }
         },
-        e: prov_auth::AuthError => {}
+        Err(e) => {}
     }
     ()
 }
@@ -730,12 +731,12 @@ fn begin_codex_device(
     }
     if !valid_user_code(&code) {
         return prov_auth::AuthError::Invalid(
-            "ChatGPT device login returned an invalid approval code".text()
+            "ChatGPT device login returned an invalid approval code".to_string()
         );
     }
     device := prov_types::text_of(&doc, "device_auth_id");
     if device.len() == 0 {
-        return prov_auth::AuthError::Invalid("ChatGPT device login omitted its identifier".text());
+        return prov_auth::AuthError::Invalid("ChatGPT device login omitted its identifier".to_string());
     }
     mut interval := prov_types::uint_of(&doc, "interval") ?? (
         prov_types::text_of(&doc, "interval").trim().parse_u64() ?? 5
@@ -748,14 +749,14 @@ fn begin_codex_device(
     }
     CodexDeviceLogin {
         user_code: code,
-        verification_url: codex_verification_url().text(),
+        verification_url: codex_verification_url().to_text_lossy(),
         device_auth_id: device,
         interval_ms: interval * 1000,
         next_poll_ms: now_ms + interval * 1000,
         deadline_ms: now_ms + DEVICE_TIMEOUT_MS,
-        file: file.text(),
-        account: account.text(),
-        selection_at_start: selection.text(),
+        file: file.to_text_lossy(),
+        account: account.to_text_lossy(),
+        selection_at_start: selection.to_text_lossy(),
     }
 }
 
@@ -770,7 +771,7 @@ fn poll_codex_device(
 ) -> prov_auth::AuthError!DevicePoll {
     if now_ms >= login.deadline_ms {
         return prov_auth::AuthError::Invalid(
-            "ChatGPT device approval expired; start login again".text()
+            "ChatGPT device approval expired; start login again".to_string()
         );
     }
     if now_ms < login.next_poll_ms {
@@ -796,13 +797,13 @@ fn poll_codex_device(
     verifier := prov_types::text_of(&approval, "code_verifier");
     if (code.len() == 0) || (verifier.len() == 0) {
         return prov_auth::AuthError::Invalid(
-            "ChatGPT device approval omitted its authorization code".text()
+            "ChatGPT device approval omitted its authorization code".to_string()
         );
     }
     client := form_encode(prov_auth::openai_client_id().bytes());
     redirect := form_encode(codex_device_redirect().bytes());
     form := f"grant_type=authorization_code&client_id={client}&code={form_encode(&code)}&code_verifier={form_encode(&verifier)}&redirect_uri={redirect}";
-    mut h := prov_types::Header[];
+    mut h := []prov_types::Header();
     h.push(header("Content-Type", "application/x-www-form-urlencoded"));
     token_url := prov_router::rebase_url(prov_router::openai_token_url().bytes(), base);
     exchanged := fetch("POST", &token_url, h, &form, "ChatGPT authorization exchange")?;
@@ -815,7 +816,7 @@ fn poll_codex_device(
     grant := prov_auth::parse_grant(&data)?;
     if selection != login.selection_at_start {
         return prov_auth::AuthError::Invalid(
-            "ChatGPT credential selection changed during login; saved credentials were kept".text()
+            "ChatGPT credential selection changed during login; saved credentials were kept".to_string()
         );
     }
     auth := prov_auth::store_codex_login(&login.file, &grant, &prov_router::rfc3339(now_ms))?;
@@ -855,7 +856,7 @@ pub fn redeem_claude_reset(
         );
     }
     if !valid {
-        return prov_auth::AuthError::Invalid("invalid Claude organization identifier".text());
+        return prov_auth::AuthError::Invalid("invalid Claude organization identifier".to_string());
     }
     mut body := prov_types::JsonObject::new();
     body.str("program", program);
@@ -866,7 +867,7 @@ pub fn redeem_claude_reset(
         body.str("request_id", request_id);
     }
     url := prov_router::rebase_url(
-        &f"https://api.anthropic.com/api/organizations/{org_uuid.text()}/reset_rate_limits",
+        &f"https://api.anthropic.com/api/organizations/{org_uuid.to_text_lossy()}/reset_rate_limits",
         base
     );
     json_answer(
@@ -893,7 +894,7 @@ pub fn quota_request(lane: prov_auth::Lane, secret: &[u8], account_id: &[u8], ba
     } else {
         (opencode_go_usage_url(), go_headers(secret))
     };
-    prov_types::HttpRequest { method: "GET".text(), url: prov_router::rebase_url(path.bytes(), base), headers, body: "".text() }
+    prov_types::HttpRequest { method: "GET".to_string(), url: prov_router::rebase_url(path.bytes(), base), headers, body: "".to_string() }
 }
 
 // The ChatGPT subscription's usage for `account_id`.
@@ -906,9 +907,9 @@ pub fn fetch_codex_usage(
     json_answer(fetch("GET", &url, codex_headers(access_token, account_id), "", "ChatGPT usage")?, "ChatGPT usage")
 }
 
-fn codex_headers(access_token: &[u8], account_id: &[u8]) -> prov_types::Header[] {
-    mut h := prov_types::Header[];
-    h.push(header("Authorization", &f"Bearer {access_token.text()}"));
+fn codex_headers(access_token: &[u8], account_id: &[u8]) -> []prov_types::Header {
+    mut h := []prov_types::Header();
+    h.push(header("Authorization", &f"Bearer {access_token.to_text_lossy()}"));
     h.push(header("ChatGPT-Account-Id", account_id));
     h.push(header("originator", "borg"));
     h
@@ -949,9 +950,9 @@ pub fn consume_codex_reset_credit(
     )
 }
 
-fn go_headers(api_key: &[u8]) -> prov_types::Header[] {
-    mut h := prov_types::Header[];
-    h.push(header("Authorization", &f"Bearer {api_key.text()}"));
+fn go_headers(api_key: &[u8]) -> []prov_types::Header {
+    mut h := []prov_types::Header();
+    h.push(header("Authorization", &f"Bearer {api_key.to_text_lossy()}"));
     h.push(header("Accept", "application/json"));
     h
 }
@@ -966,20 +967,20 @@ pub fn fetch_opencode_go_usage(api_key: &[u8], base: &[u8]) -> prov_auth::AuthEr
 // API keys removed so the subscription login answers.
 pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
     unavailable := "Antigravity usage is unavailable; run agy acp --login on this host";
-    mut argv := string[];
-    argv.push("agy".text());
-    argv.push("usage".text());
-    argv.push("--json".text());
-    mut keys := string[];
-    keys.push("GEMINI_API_KEY".text());
-    keys.push("GOOGLE_API_KEY".text());
-    mut vals := string[];
-    vals.push("".text());
-    vals.push("".text());
+    mut argv := []string();
+    argv.push("agy".to_string());
+    argv.push("usage".to_string());
+    argv.push("--json".to_string());
+    mut keys := []string();
+    keys.push("GEMINI_API_KEY".to_string());
+    keys.push("GOOGLE_API_KEY".to_string());
+    mut vals := []string();
+    vals.push("".to_string());
+    vals.push("".to_string());
     mut child := match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
-        c: prov_router::Child => c,
-        e: prov_router::NetError => {
-            return prov_auth::AuthError::Io("start agy; install the official Antigravity CLI".text());
+        Ok(c) => c,
+        Err(e) => {
+            return prov_auth::AuthError::Io("start agy; install the official Antigravity CLI".to_string());
         }
     };
     deadline := host::now_ms() + 10000;
@@ -990,32 +991,32 @@ pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
             break;
         }
         match child.read_line(deadline - now) {
-            line: string => {
-                if let Some(v) = prov_types::parse_json(line.bytes().trim()) {
+            Ok(line) => {
+                if Some(v) := prov_types::parse_json(line.bytes().trim()) {
                     if prov_types::is_object(&v) {
                         doc = Some(v);
                     }
                 }
             },
-            e: prov_router::NetError => {
+            Err(e) => {
                 break;
             }
         }
     }
     code := child.close(2000);
-    let Some(v) = doc else {
-        return prov_auth::AuthError::Io(unavailable.text());
+    Some(v) := doc else {
+        return prov_auth::AuthError::Io(unavailable.to_string());
     };
     if (code != 0) && (code != -1) {
-        return prov_auth::AuthError::Io(unavailable.text());
+        return prov_auth::AuthError::Io(unavailable.to_string());
     }
-    mut name := "".text();
-    if let Some(cmd) = v.get("command") {
+    mut name := "".to_string();
+    if Some(cmd) := v.get("command") {
         name = prov_types::text_of(cmd, "name");
     }
     if (prov_types::text_of(&v, "status").bytes() != "SUCCESS".bytes())
         || (name.bytes() != "usage".bytes()) {
-        return prov_auth::AuthError::Io(unavailable.text());
+        return prov_auth::AuthError::Io(unavailable.to_string());
     }
     v
 }
@@ -1023,16 +1024,16 @@ pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
 // Muse quota from the Muse CLI (`muse usage --json`), read within 10 s.
 pub fn fetch_muse_usage() -> prov_auth::AuthError!json::Value {
     unavailable := "Muse usage is unavailable; run muse login on this host";
-    mut argv := string[];
-    argv.push("muse".text());
-    argv.push("usage".text());
-    argv.push("--json".text());
-    mut keys := string[];
-    mut vals := string[];
+    mut argv := []string();
+    argv.push("muse".to_string());
+    argv.push("usage".to_string());
+    argv.push("--json".to_string());
+    mut keys := []string();
+    mut vals := []string();
     mut child := match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
-        c: prov_router::Child => c,
-        e: prov_router::NetError => {
-            return prov_auth::AuthError::Io("start muse; install the Muse CLI".text());
+        Ok(c) => c,
+        Err(e) => {
+            return prov_auth::AuthError::Io("start muse; install the Muse CLI".to_string());
         }
     };
     deadline := host::now_ms() + 10000;
@@ -1043,31 +1044,31 @@ pub fn fetch_muse_usage() -> prov_auth::AuthError!json::Value {
             break;
         }
         match child.read_line(deadline - now) {
-            line: string => {
-                if let Some(v) = prov_types::parse_json(line.bytes().trim()) {
+            Ok(line) => {
+                if Some(v) := prov_types::parse_json(line.bytes().trim()) {
                     if prov_types::is_object(&v) {
                         doc = Some(v);
                     }
                 }
             },
-            e: prov_router::NetError => {
+            Err(e) => {
                 break;
             }
         }
     }
     code := child.close(2000);
-    let Some(v) = doc else {
-        return prov_auth::AuthError::Io(unavailable.text());
+    Some(v) := doc else {
+        return prov_auth::AuthError::Io(unavailable.to_string());
     };
     if (code != 0) && (code != -1) {
-        return prov_auth::AuthError::Io(unavailable.text());
+        return prov_auth::AuthError::Io(unavailable.to_string());
     }
     if v.get("allowance").is_none() {
         reason := prov_types::text_of(&v, "reason");
         if reason.len() > 0 {
             return prov_auth::AuthError::Io(reason);
         }
-        return prov_auth::AuthError::Io(unavailable.text());
+        return prov_auth::AuthError::Io(unavailable.to_string());
     }
     v
 }
@@ -1123,12 +1124,12 @@ fn begin_mistral_vibe_login(
     poll := prov_types::text_of(&doc, "poll_url");
     if (pid.len() == 0) || (sign_in.len() == 0) || (poll.len() == 0) {
         return prov_auth::AuthError::Invalid(
-            "Mistral Vibe sign-in omitted process_id, sign_in_url, or poll_url".text()
+            "Mistral Vibe sign-in omitted process_id, sign_in_url, or poll_url".to_string()
         );
     }
     if !mistral_url_allowed(&sign_in, base) || !mistral_url_allowed(&poll, base) {
         return prov_auth::AuthError::Invalid(
-            "Mistral Vibe sign-in returned an unexpected origin".text()
+            "Mistral Vibe sign-in returned an unexpected origin".to_string()
         );
     }
     MistralVibeLogin {
@@ -1136,7 +1137,7 @@ fn begin_mistral_vibe_login(
         sign_in_url: sign_in,
         poll_url: poll,
         code_verifier: verifier,
-        account: account.text(),
+        account: account.to_text_lossy(),
         interval_ms: 3000,
         next_poll_ms: now_ms + 3000,
         deadline_ms: now_ms + LOGIN_TIMEOUT_MS,
@@ -1150,7 +1151,7 @@ fn poll_mistral_vibe_login(
 ) -> prov_auth::AuthError!MistralVibePoll {
     if now_ms >= login.deadline_ms {
         return prov_auth::AuthError::Invalid(
-            "Mistral Vibe sign-in expired; start login again".text()
+            "Mistral Vibe sign-in expired; start login again".to_string()
         );
     }
     if now_ms < login.next_poll_ms {
@@ -1158,12 +1159,12 @@ fn poll_mistral_vibe_login(
     }
     login.next_poll_ms = now_ms + login.interval_ms;
     poll_url := prov_router::rebase_url(&login.poll_url, base);
-    mut h := prov_types::Header[];
+    mut h := []prov_types::Header();
     h.push(header("Accept", "application/json"));
     answer := fetch("GET", &poll_url, h, "", "Mistral Vibe sign-in status")?;
     if answer.0 == 410 {
         return prov_auth::AuthError::Invalid(
-            "Mistral Vibe sign-in expired; start login again".text()
+            "Mistral Vibe sign-in expired; start login again".to_string()
         );
     }
     doc := json_answer(answer, "Mistral Vibe sign-in status")?;
@@ -1173,7 +1174,7 @@ fn poll_mistral_vibe_login(
     }
     if st == "expired" {
         return prov_auth::AuthError::Invalid(
-            "Mistral Vibe sign-in expired; start login again".text()
+            "Mistral Vibe sign-in expired; start login again".to_string()
         );
     }
     if (st == "denied") || (st == "error") {
@@ -1181,7 +1182,7 @@ fn poll_mistral_vibe_login(
         if msg.len() > 0 {
             return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in failed: {msg}");
         }
-        return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in {st}".text());
+        return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in {st}".to_string());
     }
     if st != "completed" {
         return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in returned unknown state `{st}`");
@@ -1189,7 +1190,7 @@ fn poll_mistral_vibe_login(
     exchange_token := prov_types::text_of(&doc, "exchange_token");
     if exchange_token.len() == 0 {
         return prov_auth::AuthError::Invalid(
-            "Mistral Vibe sign-in completed without an exchange token".text()
+            "Mistral Vibe sign-in completed without an exchange token".to_string()
         );
     }
     mut ex_body := prov_types::JsonObject::new();
@@ -1207,10 +1208,10 @@ fn poll_mistral_vibe_login(
         "Mistral Vibe token exchange"
     )?;
     if ex_ans.0 == 403 {
-        if let Some(err_doc) = prov_types::parse_json(&ex_ans.1) {
+        if Some(err_doc) := prov_types::parse_json(&ex_ans.1) {
             if (prov_types::uint_of(&err_doc, "error_code") ?? 0) == 9004 {
                 return prov_auth::AuthError::Invalid(
-                    "Your current Mistral workspace can't be used for Mistral Vibe. Sign in again and choose another workspace.".text()
+                    "Your current Mistral workspace can't be used for Mistral Vibe. Sign in again and choose another workspace.".to_string()
                 );
             }
         }
@@ -1219,15 +1220,15 @@ fn poll_mistral_vibe_login(
     api_key := prov_types::text_of(&ex_doc, "api_key");
     if api_key.len() == 0 {
         return prov_auth::AuthError::Invalid(
-            "Mistral Vibe token exchange did not return a subscription key".text()
+            "Mistral Vibe token exchange did not return a subscription key".to_string()
         );
     }
     MistralVibePoll::Completed(api_key)
 }
 
-fn mistral_vibe_headers(api_key: &[u8]) -> prov_types::Header[] {
-    mut h := prov_types::Header[];
-    h.push(header("Authorization", &f"Bearer {api_key.text()}"));
+fn mistral_vibe_headers(api_key: &[u8]) -> []prov_types::Header {
+    mut h := []prov_types::Header();
+    h.push(header("Authorization", &f"Bearer {api_key.to_text_lossy()}"));
     h.push(header("Accept", "application/json"));
     h
 }
@@ -1246,21 +1247,21 @@ struct VendorCliLogin {
 }
 
 // The CLI command that signs a lane in, or None for lanes Borg signs in itself.
-fn vendor_login_argv(lane: prov_auth::Lane) -> string[]? {
-    mut argv := string[];
+fn vendor_login_argv(lane: prov_auth::Lane) -> ([]string)? {
+    mut argv := []string();
     match lane {
         .Gemini => {
-            argv.push("agy".text());
-            argv.push("acp".text());
-            argv.push("--login".text());
+            argv.push("agy".to_string());
+            argv.push("acp".to_string());
+            argv.push("--login".to_string());
         },
         .Grok => {
-            argv.push("grok".text());
-            argv.push("login".text());
+            argv.push("grok".to_string());
+            argv.push("login".to_string());
         },
         .Muse => {
-            argv.push("muse".text());
-            argv.push("login".text());
+            argv.push("muse".to_string());
+            argv.push("login".to_string());
         },
         _ => {
             return None;
@@ -1270,26 +1271,26 @@ fn vendor_login_argv(lane: prov_auth::Lane) -> string[]? {
 }
 
 fn begin_vendor_login(lane: prov_auth::Lane) -> prov_auth::AuthError!VendorCliLogin {
-    let Some(argv) = vendor_login_argv(lane) else {
+    Some(argv) := vendor_login_argv(lane) else {
         return prov_auth::AuthError::Invalid(
             f"{prov_auth::lane_label(lane)} is not signed in through its CLI"
         );
     };
     // Antigravity must sign in to the subscription, never pick up an API key from the
     // environment.
-    mut keys := string[];
-    mut vals := string[];
+    mut keys := []string();
+    mut vals := []string();
     if lane == .Gemini {
-        keys.push("GEMINI_API_KEY".text());
-        keys.push("GOOGLE_API_KEY".text());
-        vals.push("".text());
-        vals.push("".text());
+        keys.push("GEMINI_API_KEY".to_string());
+        keys.push("GOOGLE_API_KEY".to_string());
+        vals.push("".to_string());
+        vals.push("".to_string());
     }
     match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
-        c: prov_router::Child => {
+        Ok(c) => {
             return VendorCliLogin { lane, child: c };
         },
-        e: prov_router::NetError => {
+        Err(e) => {
             return prov_auth::AuthError::Io(f"failed to start {argv[0]} login ({e.message})");
         }
     }
@@ -1298,14 +1299,14 @@ fn begin_vendor_login(lane: prov_auth::Lane) -> prov_auth::AuthError!VendorCliLo
 impl VendorCliLogin {
     // Output lines since the last poll and, once the CLI has exited, its exit code (checked first,
     // so everything it wrote before exiting is still read).
-    pub fn poll(&mut self, out: &mut string[]) -> i32? {
+    pub fn poll(&mut self, out: &mut []string) -> i32? {
         exit := self.child.poll_exit();
         loop {
             match self.child.read_line(0) {
-                line: string => {
+                Ok(line) => {
                     out.push(line);
                 },
-                e: prov_router::NetError => {
+                Err(e) => {
                     break;
                 }
             }
@@ -1366,39 +1367,39 @@ pub fn browser_elsewhere(env: &prov_auth::EnvVars) -> bool {
 // A progress line with its first `https://` word as the link and the word after "enter code " as
 // the code to enter.
 fn status_of_line(line: &[u8], accepts_code: bool) -> LoginStatus {
-    mut url := "".text();
+    mut url := "".to_string();
     for word in line.split_whitespace() {
         if word.starts_with("https://") {
-            url = word.text();
+            url = word.to_text_lossy();
             break;
         }
     }
-    mut code := "".text();
-    if let Some(at) = line.find("enter code ") {
+    mut code := "".to_string();
+    if Some(at) := line.find("enter code ") {
         rest := &line[at + "enter code ".len()..];
         words := rest.split_whitespace();
         if words.len() > 0 {
-            code = words[0].text();
+            code = words[0].to_text_lossy();
         }
     }
-    LoginStatus { line: line.text(), url, user_code: code, accepts_code }
+    LoginStatus { line: line.to_text_lossy(), url, user_code: code, accepts_code }
 }
 
 fn status(line: &[u8], url: &[u8], user_code: &[u8], accepts_code: bool) -> LoginEvent {
     .Status(
         LoginStatus {
-            line: line.text(),
-            url: url.text(),
-            user_code: user_code.text(),
+            line: line.to_text_lossy(),
+            url: url.to_text_lossy(),
+            user_code: user_code.to_text_lossy(),
             accepts_code,
         }
     )
 }
 
 fn connected(what: &[u8], account: &[u8]) -> LoginEvent {
-    mut line := f"Connected {what.text()}";
+    mut line := f"Connected {what.to_text_lossy()}";
     if account.len() > 0 {
-        line.append(&f" account {account.text()}");
+        line.append(&f" account {account.to_text_lossy()}");
     }
     line.append(". Saved API credentials were kept.");
     .Connected(line)
@@ -1416,7 +1417,7 @@ pub struct LoginManager {
 impl LoginManager {
     // `base` rebases every endpoint ("" = production).
     pub fn new(env: prov_auth::EnvVars, base: &[u8]) -> LoginManager {
-        LoginManager { env, base: base.text(), active: .Idle, lane: .Claude }
+        LoginManager { env, base: base.to_text_lossy(), active: .Idle, lane: .Claude }
     }
 
     fn auth(&self) -> prov_auth::AuthError!prov_auth::AuthManager {
@@ -1426,7 +1427,7 @@ impl LoginManager {
     // The lane signing in, or "" when idle.
     pub fn active_lane(&self) -> &static str {
         match &self.active {
-            Idle => {
+            .Idle => {
                 return "";
             },
             _ => {
@@ -1440,25 +1441,25 @@ impl LoginManager {
         lane_name: &[u8],
         account: &[u8],
         now_ms: u64
-    ) -> prov_auth::AuthError!LoginEvent[] {
+    ) -> prov_auth::AuthError![]LoginEvent {
         if self.active_lane().len() > 0 {
             return prov_auth::AuthError::Locked(
                 f"Finish the {prov_auth::lane_label(self.lane)} sign-in first."
             );
         }
-        let Some(lane) = prov_auth::parse_lane(lane_name) else {
-            return prov_auth::AuthError::Invalid(f"unknown provider {lane_name.text()}");
+        Some(lane) := prov_auth::parse_lane(lane_name) else {
+            return prov_auth::AuthError::Invalid(f"unknown provider {lane_name.to_text_lossy()}");
         };
         if (account.len() > 0) && prov_auth::oauth_provider(lane).is_none() && (lane != .MistralVibe) {
             return prov_auth::AuthError::Invalid(
-                "named accounts are supported only for Claude, ChatGPT, and Mistral Vibe".text()
+                "named accounts are supported only for Claude, ChatGPT, and Mistral Vibe".to_string()
             );
         }
         if (account.len() > 0) && (!prov_auth::valid_account_name(account) || ((lane == .MistralVibe) && account.starts_with(b"used_"))) {
-            return prov_auth::AuthError::Invalid(f"invalid login name {account.text()}");
+            return prov_auth::AuthError::Invalid(f"invalid login name {account.to_text_lossy()}");
         }
         auth := self.auth()?;
-        mut events := LoginEvent[];
+        mut events := []LoginEvent();
         match lane {
             .Claude => {
                 login := ClaudePkceLogin::begin(
@@ -1522,22 +1523,22 @@ impl LoginManager {
         mut l := login;
         l.close();
         match exchange_claude_code(&l, code, &self.base, now_ms) {
-            e: prov_auth::AuthError => {
+            Err(e) => {
                 return .Failed(e.message());
             },
-            ok: () => { _ := ok; }
+            Ok(()) => {}
         }
         match self.auth() {
-            a: prov_auth::AuthManager => {
+            Ok(a) => {
                 mut auth := a;
                 match auth.register_login(.Claude, &l.account, &l.dir) {
-                    e: prov_auth::AuthError => {
+                    Err(e) => {
                         return .Failed(e.message());
                     },
-                    ok: () => { _ := ok; }
+                    Ok(()) => {}
                 }
             },
-            e: prov_auth::AuthError => {
+            Err(e) => {
                 return .Failed(e.message());
             }
         }
@@ -1545,9 +1546,9 @@ impl LoginManager {
     }
 
     fn finish_mistral_vibe(&self, account: &[u8], api_key: &[u8]) -> LoginEvent {
-        name := if account.len() > 0 { account.text() } else { "default".text() };
+        name := if account.len() > 0 { account.to_text_lossy() } else { "default".to_string() };
         match self.auth() {
-            a: prov_auth::AuthManager => {
+            Ok(a) => {
                 mut auth := a;
                 mut exists := false;
                 for existing in &auth.key_accounts(.MistralVibe, .Subscription) {
@@ -1562,15 +1563,15 @@ impl LoginManager {
                     auth.add_key_account(.MistralVibe, .Subscription, &name, api_key)
                 };
                 match res {
-                    e: prov_auth::AuthError => {
+                    Err(e) => {
                         return .Failed(e.message());
                     },
-                    ok: () => { _ := ok; }
+                    Ok(()) => {}
                 }
                 // The key is saved; if switching to it fails, the previous account stays active.
                 auth.switch_account(.MistralVibe, .Subscription, &name, prov_auth::now_ms()).ignore();
             },
-            e: prov_auth::AuthError => {
+            Err(e) => {
                 return .Failed(e.message());
             }
         }
@@ -1579,16 +1580,16 @@ impl LoginManager {
 
     fn finish_codex(&self, login: &CodexDeviceLogin) -> LoginEvent {
         match self.auth() {
-            a: prov_auth::AuthManager => {
+            Ok(a) => {
                 mut auth := a;
                 match auth.register_login(.OpenAI, &login.account, &login.file) {
-                    e: prov_auth::AuthError => {
+                    Err(e) => {
                         return .Failed(e.message());
                     },
-                    ok: () => { _ := ok; }
+                    Ok(()) => {}
                 }
             },
-            e: prov_auth::AuthError => {
+            Err(e) => {
                 return .Failed(e.message());
             }
         }
@@ -1596,83 +1597,83 @@ impl LoginManager {
     }
 
     // Advances the running sign-in.
-    pub fn poll(&mut self, now_ms: u64) -> LoginEvent[] {
-        mut events := LoginEvent[];
-        active := self.active.replace(.Idle);
+    pub fn poll(&mut self, now_ms: u64) -> []LoginEvent {
+        mut events := []LoginEvent();
+        active := mem::replace(&mut self.active, .Idle);
         match active {
-            Idle => {},
-            Claude(login) => {
+            .Idle => {},
+            .Claude(login) => {
                 mut l := login;
                 if l.expired(now_ms) {
                     l.close();
-                    events.push(.Failed("Claude browser login expired; restart login".text()));
+                    events.push(.Failed("Claude browser login expired; restart login".to_string()));
                     return events;
                 }
                 match l.poll_callback(now_ms) {
-                    Waiting => {
+                    .Waiting => {
                         self.active = .Claude(l);
                     },
-                    Denied => {
+                    .Denied => {
                         l.close();
                         events.push(
-                            .Failed("Claude browser login was not authorized; restart login".text())
+                            .Failed("Claude browser login was not authorized; restart login".to_string())
                         );
                     },
-                    Code(c) => {
+                    .Code(c) => {
                         events.push(self.finish_claude(l, &c.code, now_ms));
                     }
                 }
             },
-            Codex(login) => {
+            .Codex(login) => {
                 mut l := login;
-                mut selection := "".text();
+                mut selection := "".to_string();
                 match self.auth() {
-                    a: prov_auth::AuthManager => {
+                    Ok(a) => {
                         selection = a.openai_auth_file();
                     },
-                    e: prov_auth::AuthError => {
+                    Err(e) => {
                         events.push(.Failed(e.message()));
                         return events;
                     }
                 }
                 match poll_codex_device(&mut l, &selection, &self.base, now_ms) {
-                    p: DevicePoll => {
+                    Ok(p) => {
                         match p {
-                            Pending => {
+                            .Pending => {
                                 self.active = .Codex(l);
                             },
-                            Approved(_) => {
+                            .Approved(_) => {
                                 events.push(self.finish_codex(&l));
                             }
                         }
                     },
-                    e: prov_auth::AuthError => {
+                    Err(e) => {
                         events.push(.Failed(e.message()));
                     }
                 }
             },
-            MistralVibe(login) => {
+            .MistralVibe(login) => {
                 mut l := login;
                 match poll_mistral_vibe_login(&mut l, &self.base, now_ms) {
-                    p: MistralVibePoll => {
+                    Ok(p) => {
                         match p {
-                            Pending => {
+                            .Pending => {
                                 self.active = .MistralVibe(l);
                             },
-                            Completed(api_key) => {
+                            .Completed(api_key) => {
                                 events.push(self.finish_mistral_vibe(&l.account, &api_key));
                             }
                         }
                     },
-                    e: prov_auth::AuthError => {
+                    Err(e) => {
                         events.push(.Failed(e.message()));
                     }
                 }
             },
-            Vendor(login) => {
+            .Vendor(login) => {
                 mut v := login;
                 accepts := v.lane == .Gemini;
-                mut lines := string[];
+                mut lines := []string();
                 exit := v.poll(&mut lines);
                 for line in &lines {
                     events.push(.Status(status_of_line(line, accepts)));
@@ -1699,15 +1700,15 @@ impl LoginManager {
 
     // Text the user pasted: Claude's code or the address the browser landed on (anything else is
     // refused and the sign-in keeps waiting), or a code for a vendor CLI that asks for one.
-    pub fn submit_code(&mut self, text: &[u8], now_ms: u64) -> LoginEvent[] {
-        mut events := LoginEvent[];
-        active := self.active.replace(.Idle);
+    pub fn submit_code(&mut self, text: &[u8], now_ms: u64) -> []LoginEvent {
+        mut events := []LoginEvent();
+        active := mem::replace(&mut self.active, .Idle);
         match active {
-            Claude(login) => {
+            .Claude(login) => {
                 if login.expired(now_ms) {
                     mut l := login;
                     l.close();
-                    events.push(.Failed("Claude browser login expired; restart login".text()));
+                    events.push(.Failed("Claude browser login expired; restart login".to_string()));
                     return events;
                 }
                 match login.accept_pasted(text) {
@@ -1722,40 +1723,40 @@ impl LoginManager {
                     }
                 }
             },
-            Vendor(login) => {
+            .Vendor(login) => {
                 mut v := login;
                 match v.send(text.trim()) {
-                    e: prov_router::NetError => {
+                    Err(e) => {
                         events.push(
                             .Failed(f"{prov_auth::lane_label(v.lane)} sign-in closed its input")
                         );
                         v.close();
                         return events;
                     },
-                    ok: () => { _ := ok; }
+                    Ok(()) => {}
                 }
                 self.active = .Vendor(v);
             },
-            Codex(login) => {
+            .Codex(login) => {
                 self.active = .Codex(login);
             },
-            MistralVibe(login) => {
+            .MistralVibe(login) => {
                 self.active = .MistralVibe(login);
             },
-            Idle => {}
+            .Idle => {}
         }
         events
     }
 
     // Abandons the running sign-in; nothing it started is saved.
     pub fn cancel(&mut self) {
-        active := self.active.replace(.Idle);
+        active := mem::replace(&mut self.active, .Idle);
         match active {
-            Claude(login) => {
+            .Claude(login) => {
                 mut l := login;
                 l.close();
             },
-            Vendor(login) => {
+            .Vendor(login) => {
                 mut v := login;
                 v.close();
             },

@@ -6,6 +6,7 @@
 // caller handler), enforces timeouts (soft `cancel` frame, then a process-group kill and a lazy
 // respawn reported as `namespace_reset`), and shuts down without leaving processes behind.
 module tool_codemode;
+use mem;
 use strings;
 use vecs;
 use borg_paths;
@@ -53,8 +54,8 @@ pub fn default_config(script: &[u8], cwd: &[u8]) -> WorkerConfig {
         python: "python3".to_string(),
         bun: "bun".to_string(),
         runtime: "python".to_string(),
-        script: script.text(),
-        cwd: cwd.text(),
+        script: script.to_text_lossy(),
+        cwd: cwd.to_text_lossy(),
         hello_timeout_ms: 15000,
         cancel_grace_ms: 1000,
     }
@@ -76,7 +77,7 @@ pub fn bun_script_for(python_script: &[u8]) -> string {
             cut = i + 1;
         }
     }
-    f"{python_script[0..cut].text()}borg_worker_bun.js"
+    f"{python_script[0..cut].to_text_lossy()}borg_worker_bun.js"
 }
 
 fn has_path_sep(p: &[u8]) -> bool {
@@ -104,10 +105,10 @@ pub fn script_exists(script: &[u8], cwd: &[u8]) -> bool {
     fs::exists(&joined) || fs::exists(script)
 }
 
-fn candidate_bins(runtime: &[u8], configured: &[u8]) -> string[] {
-    mut out := string[];
+fn candidate_bins(runtime: &[u8], configured: &[u8]) -> []string {
+    mut out := []string();
     if configured.len() > 0 {
-        out.push(configured.text());
+        out.push(configured.to_text_lossy());
     }
     // Only probe standard fallback locations when using a bare default executable name
     // (never bypass an explicit path configured via --python, BORG_BUN_RUNTIME, or tests).
@@ -115,14 +116,14 @@ fn candidate_bins(runtime: &[u8], configured: &[u8]) -> string[] {
         return out;
     }
     home := borg_paths::home();
-    mut extras := string[];
+    mut extras := []string();
     if runtime == b"javascript" {
         if home.len() > 0 {
             if borg_paths::windows() {
-                extras.push(fs::join(&home, ".bun/bin/bun.exe").to_bytes().text());
+                extras.push(fs::join(&home, ".bun/bin/bun.exe").to_bytes().to_text_lossy());
             } else {
-                extras.push(fs::join(&home, ".bun/bin/bun").to_bytes().text());
-                extras.push(fs::join(&home, ".local/bin/bun").to_bytes().text());
+                extras.push(fs::join(&home, ".bun/bin/bun").to_bytes().to_text_lossy());
+                extras.push(fs::join(&home, ".local/bin/bun").to_bytes().to_text_lossy());
             }
         }
         if !borg_paths::windows() {
@@ -139,7 +140,7 @@ fn candidate_bins(runtime: &[u8], configured: &[u8]) -> string[] {
                 extras.push("/usr/local/bin/python3".to_string());
                 extras.push("/usr/bin/python3".to_string());
                 if home.len() > 0 {
-                    extras.push(fs::join(&home, ".local/bin/python3").to_bytes().text());
+                    extras.push(fs::join(&home, ".local/bin/python3").to_bytes().to_text_lossy());
                 }
             } else {
                 @if target.os == .windows {
@@ -175,8 +176,8 @@ fn on_path(name: &[u8]) -> bool {
         return is_exec_file(name);
     }
     path_raw := match env::var("PATH") {
-        Some(v) => v.bytes().copy(),
-        None => if borg_paths::windows() { u8[] } else { b"/usr/local/bin:/usr/bin:/bin".copy() }
+        Some(v) => v.bytes().to_vec(),
+        None => if borg_paths::windows() { []u8() } else { b"/usr/local/bin:/usr/bin:/bin".to_vec() }
     };
     sep: u8 = if borg_paths::windows() { b';' } else { b':' };
     mut start: u64 = 0;
@@ -192,7 +193,7 @@ fn on_path(name: &[u8]) -> bool {
                 return true;
             }
             if borg_paths::windows() && !name.to_lower().ends_with(b".exe") {
-                mut with_exe := name.copy();
+                mut with_exe := name.to_vec();
                 with_exe.append(b".exe");
                 cand_exe := fs::join(dir, &with_exe).to_bytes();
                 if is_exec_file(&cand_exe) {
@@ -241,8 +242,8 @@ struct PendingHostExec {
     pub started_ms: u64,
     pub deadline_ms: u64,
     pub cap: u64,
-    pub stdout: u8[],
-    pub stderr: u8[],
+    pub stdout: []u8,
+    pub stderr: []u8,
     pub stdout_dropped: u64,
     pub stderr_dropped: u64,
     pub out_open: bool,
@@ -254,7 +255,7 @@ struct PendingHostExec {
     pub timed_out: bool,
     killing: bool,
     pub kill_at_ms: u64,
-    html: u8[],
+    html: []u8,
     publish: bool = false,
     written: u64
 }
@@ -276,14 +277,14 @@ fn preview_result(pe: PendingHostExec, run: &mut EvalRun) -> HostReply {
     }
     out := &mut run.outcome;
     if out.images.len() >= MAX_CELL_IMAGES { return HostReply::Err("Image limit reached".to_string()); }
-    out.images.push(json::Value::Object(json::Member[
+    out.images.push(json::Value::Object([]json::Member[
         member("media_type", json::Value::Str("image/png".to_string())),
-        member("data", json::Value::Str(net_http::base64_encode(&pe.stdout).text()))
+        member("data", json::Value::Str(net_http::base64_encode(&pe.stdout).to_text_lossy()))
     ]));
     HostReply::Ok(meta)
 }
 
-pub struct Snapshot { pub id: string, pub html: u8[], pub png: u8[] }
+pub struct Snapshot { pub id: string, pub html: []u8, pub png: []u8 }
 
 pub struct EvalRun {
     pub publisher: bool = false,
@@ -297,8 +298,8 @@ pub struct EvalRun {
     result_received: bool = false,
     pub done: bool,
     pub outcome: EvalOutcome,
-    pending_exec: PendingHostExec[],
-    live_output: u8[]
+    pending_exec: []PendingHostExec,
+    live_output: []u8
 }
 
 impl EvalRun {
@@ -341,17 +342,17 @@ impl EvalRun {
         self.live_output.append(chunk[0..take]);
     }
 
-    pub fn take_live_output(&mut self) -> u8[] {
+    pub fn take_live_output(&mut self) -> []u8 {
         if self.live_output.len() == 0 {
-            return u8[];
+            return []u8();
         }
-        self.live_output.replace(u8[])
+        mem::replace(&mut self.live_output, []u8())
     }
 }
 
 pub struct ImageHostResult {
     pub value: json::Value,
-    pub images: json::Value[]
+    pub images: []json::Value
 }
 
 pub enum HostReply {
@@ -404,10 +405,10 @@ pub struct EvalOutcome {
     pub rss_bytes: u64,
     pub host_calls: u64,
     // Pre-edit captures of files the cell wrote or edited through the host.
-    pub captures: tool_builtins::PreEditCapture[],
+    pub captures: []tool_builtins::PreEditCapture,
     // Pixels the cell inspected with `borg.image` or `borg.show_image` ({media_type, data: base64}),
     // for the caller to attach to the result as image blocks.
-    pub images: json::Value[],
+    pub images: []json::Value,
     // User-cell display data is never part of model-visible `images`.
     pub cell_images: json::Value
 }
@@ -434,16 +435,16 @@ pub struct CodeWorker {
     running: bool,
     started_before: bool,
     reset_pending: bool,
-    rbuf: u8[],
+    rbuf: []u8,
     next_id: u64,
     pub pid: u64,
-    pub checkpoints: json::Member[],
+    pub checkpoints: []json::Member,
     // Capabilities `borg.tools(query)` searches; empty leaves `capabilities` to the caller's handler.
-    pub catalog: rt_context::ToolSchema[],
-    stderr_log: u8[],
+    pub catalog: []rt_context::ToolSchema,
+    stderr_log: []u8,
     stderr_dropped: u64,
     // Host calls the caller deferred and has not answered yet.
-    pub deferred: DeferredCall[],
+    pub deferred: []DeferredCall,
     // When the daemon last returned this worker to its session, for idle release.
     pub idle_since_ms: u64
 }
@@ -464,17 +465,17 @@ fn blank_outcome() -> EvalOutcome {
         execution_count: 0,
         rss_bytes: 0,
         host_calls: 0,
-        captures: tool_builtins::PreEditCapture[],
-        images: json::Value[],
+        captures: []tool_builtins::PreEditCapture(),
+        images: []json::Value(),
         cell_images: json::Value::Null,
     }
 }
 
 fn field_str(m: &json::Value, key: &[u8]) -> string {
     k := key.to_str() ?? return "".to_string();
-    if let Some(v) = m.get(k) {
-        if let Some(s) = v.as_str() {
-            return s.text();
+    if Some(v) := m.get(k) {
+        if Some(s) := v.as_str() {
+            return s.to_text_lossy();
         }
     }
     "".to_string()
@@ -482,8 +483,8 @@ fn field_str(m: &json::Value, key: &[u8]) -> string {
 
 fn field_u64(m: &json::Value, key: &[u8]) -> u64 {
     k := key.to_str() ?? return 0;
-    if let Some(v) = m.get(k) {
-        if let Some(n) = v.as_i64() {
+    if Some(v) := m.get(k) {
+        if Some(n) := v.as_i64() {
             if n >= 0 {
                 return n.u64();
             }
@@ -494,7 +495,7 @@ fn field_u64(m: &json::Value, key: &[u8]) -> u64 {
 
 fn field_bool(m: &json::Value, key: &[u8]) -> bool {
     k := key.to_str() ?? return false;
-    if let Some(v) = m.get(k) {
+    if Some(v) := m.get(k) {
         return v.as_bool() ?? false;
     }
     false
@@ -504,10 +505,10 @@ fn member(key: &str, v: json::Value) -> json::Member {
     json::Member { key: key.to_string(), value: v }
 }
 
-fn encode_frame(v: &json::Value) -> u8[] {
+fn encode_frame(v: &json::Value) -> []u8 {
     body := json::to_text(v);
     n := body.len();
-    mut out := u8[];
+    mut out := []u8();
     out.push(((n >> 24) & 255).u8());
     out.push(((n >> 16) & 255).u8());
     out.push(((n >> 8) & 255).u8());
@@ -533,20 +534,20 @@ impl CodeWorker {
             running: false,
             started_before: false,
             reset_pending: false,
-            rbuf: u8[],
+            rbuf: []u8(),
             next_id: 0,
             pid: 0,
-            checkpoints: json::Member[],
-            catalog: rt_context::ToolSchema[],
-            stderr_log: u8[],
+            checkpoints: []json::Member(),
+            catalog: []rt_context::ToolSchema(),
+            stderr_log: []u8(),
             stderr_dropped: 0,
-            deferred: DeferredCall[],
+            deferred: []DeferredCall(),
             idle_since_ms: 0,
         }
     }
 
     // Sets the capabilities `borg.tools(query)` searches (the model-facing catalog).
-    pub fn set_catalog(&mut self, tools: &rt_context::ToolSchema[]) {
+    pub fn set_catalog(&mut self, tools: &[rt_context::ToolSchema]) {
         self.catalog = copy_tools(tools);
     }
 
@@ -555,17 +556,17 @@ impl CodeWorker {
     }
 
     fn start_with_bin(&mut self, bin: &[u8]) -> tool_builtins::ToolError!() {
-        mut argv := string[bin.text(), "-B", self.config.script.text()];
+        mut argv := []string[bin.to_text_lossy(), "-B", self.config.script.to_string()];
         if self.config.runtime == "javascript" {
-            argv = string[bin.text(), self.config.script.text()];
+            argv = []string[bin.to_text_lossy(), self.config.script.to_string()];
         }
-        self.stderr_log = u8[];
+        self.stderr_log = []u8();
         self.stderr_dropped = 0;
         p := tool_builtins::spawn(&argv, self.config.cwd.bytes(), true)?;
         self.pid = p.id.pid.u64();
         self.proc = p;
         self.running = true;
-        self.rbuf = u8[];
+        self.rbuf = []u8();
         deadline := tool_builtins::now_ms() + self.config.hello_timeout_ms;
         loop {
             match self.read_frame(deadline) {
@@ -604,21 +605,21 @@ impl CodeWorker {
                 f"Code Mode worker script not found: {self.config.script}"
             );
         }
-        primary := if self.config.runtime == "javascript" { self.config.bun.bytes().copy() } else { self.config.python.bytes().copy() };
+        primary := if self.config.runtime == "javascript" { self.config.bun.bytes().to_vec() } else { self.config.python.bytes().to_vec() };
         cands := candidate_bins(self.config.runtime.bytes(), &primary);
         mut first_err: tool_builtins::ToolError? = None;
         for cand in &cands {
             match self.start_with_bin(cand.bytes()) {
-                e: tool_builtins::ToolError => {
+                Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
                 },
                 _ => {
                     if self.config.runtime == "javascript" {
-                        self.config.bun = cand.bytes().text();
+                        self.config.bun = cand.bytes().to_text_lossy();
                     } else {
-                        self.config.python = cand.bytes().text();
+                        self.config.python = cand.bytes().to_text_lossy();
                     }
                     if self.started_before {
                         self.reset_pending = true;
@@ -628,7 +629,7 @@ impl CodeWorker {
                 }
             }
         }
-        if let Some(e) = first_err {
+        if Some(e) := first_err {
             return e;
         }
         tool_builtins::ToolError::Io("Code Mode runtime executable not configured".to_string())
@@ -678,16 +679,16 @@ impl CodeWorker {
                     return Read::Bad(f"incoming frame of {n} bytes exceeds the limit");
                 }
                 if self.rbuf.len() >= 4 + n {
-                    body := self.rbuf[4..4 + n].copy();
-                    self.rbuf = self.rbuf[4 + n..self.rbuf.len()].copy();
+                    body := self.rbuf[4..4 + n].to_vec();
+                    self.rbuf = self.rbuf[4 + n..self.rbuf.len()].to_vec();
                     match json::parse(&body) {
-                        v: json::Value => {
+                        Ok(v) => {
                             if v.as_object().is_none() {
                                 return Read::Bad("frame is not a JSON object".to_string());
                             }
                             return Read::Frame(v);
                         },
-                        e: json::Error => {
+                        Err(e) => {
                             return Read::Bad(f"frame is not valid JSON: {e.show()}");
                         }
                     }
@@ -765,7 +766,7 @@ impl CodeWorker {
         self.proc.stdout_fd = -1;
         self.proc.stderr_fd = -1;
         self.running = false;
-        self.rbuf = u8[];
+        self.rbuf = []u8();
     }
 
     fn next(&mut self, prefix: &str) -> string {
@@ -790,10 +791,10 @@ impl CodeWorker {
             limit = DEFAULT_EVAL_TIMEOUT_MS;
         }
         match self.start() {
-            e: tool_builtins::ToolError => {
+            Err(e) => {
                 out.error = e.show();
                 out.error_type = "WorkerStartError".to_string();
-                return EvalRun { id: "".to_string(), started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] };
+                return EvalRun { id: "".to_string(), started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: []PendingHostExec(), live_output: []u8() };
             },
             _ => {}
         }
@@ -801,11 +802,11 @@ impl CodeWorker {
         self.reset_pending = false;
         id := self.next("e");
         frame := json::Value::Object(
-            json::Member[
+            []json::Member[
                 member("type", json::Value::Str("eval".to_string())),
-                member("id", json::Value::Str(id.text())),
+                member("id", json::Value::Str(id.to_text_lossy())),
                 member("code", json::Value::Str(code.to_text_lossy())),
-                member("runtime", json::Value::Str(runtime.text())),
+                member("runtime", json::Value::Str(runtime.to_text_lossy())),
                 member("user_cell", json::Value::Bool(self.deny_host))
             ]
         );
@@ -816,13 +817,13 @@ impl CodeWorker {
             out.error_type = "WorkerCrashed".to_string();
             out.worker_killed = true;
             out.namespace_reset = true;
-            return EvalRun { id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] };
+            return EvalRun { id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: []PendingHostExec(), live_output: []u8() };
         }
-        EvalRun { id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] }
+        EvalRun { id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out, pending_exec: []PendingHostExec(), live_output: []u8() }
     }
 
     fn send_host_reply(&mut self, call_id: string, reply: HostReply, op: &[u8]) {
-        mut ms := json::Member[
+        mut ms := []json::Member[
             member("type", json::Value::Str("host_result".to_string())),
             member("id", json::Value::Str(call_id))
         ];
@@ -842,7 +843,7 @@ impl CodeWorker {
             .Unhandled => {
                 ms.push(member("ok", json::Value::Bool(false)));
                 ms.push(
-                    member("error", json::Value::Str(f"host operation `{op.text()}` is not available"))
+                    member("error", json::Value::Str(f"host operation `{op.to_text_lossy()}` is not available"))
                 );
             },
             .Defer => {
@@ -924,7 +925,7 @@ impl CodeWorker {
         }
         if preview {
             if pe.proc.stdin_fd >= 0 { tool_builtins::close_fd(pe.proc.stdin_fd); }
-            id := pe.call_id.text();
+            id := pe.call_id.to_string();
             reply := preview_result(pe, run);
             if run.snapshot.is_none() { self.send_host_reply(id, reply, b"preview_html"); }
             return;
@@ -986,11 +987,11 @@ impl CodeWorker {
                         }
                     } else if (kind == "result") && (field_str(&m, b"id") == run.id) {
                         run.outcome.ok = field_bool(&m, b"ok");
-                        if let Some(v) = m.get("value") {
+                        if Some(v) := m.get("value") {
                             run.outcome.value = clone_value(v);
                         }
                         if self.deny_host && run.outcome.ok {
-                            if let Some(images) = m.get("cell_images") {
+                            if Some(images) := m.get("cell_images") {
                                 run.outcome.cell_images = clone_value(images);
                             }
                         }
@@ -1020,9 +1021,9 @@ impl CodeWorker {
                                 self.step_pending_exec(run);
                             }
                             cancel := json::Value::Object(
-                                json::Member[
+                                []json::Member[
                                     member("type", json::Value::Str("cancel".to_string())),
-                                    member("target", json::Value::Str(run.id.text()))
+                                    member("target", json::Value::Str(run.id.to_string()))
                                 ]
                             );
                             if self.send(&cancel) {
@@ -1030,7 +1031,7 @@ impl CodeWorker {
                                 break;
                             }
                         }
-                        if let Some(ep) = run.detach_pending_exec() {
+                        if Some(ep) := run.detach_pending_exec() {
                             tool_builtins::signal_group(&ep, 9);
                         }
                         self.kill();
@@ -1045,7 +1046,7 @@ impl CodeWorker {
                     break;
                 },
                 .Eof => {
-                    if let Some(ep) = run.detach_pending_exec() {
+                    if Some(ep) := run.detach_pending_exec() {
                         tool_builtins::signal_group(&ep, 9);
                     }
                     self.crashed(&mut run.outcome, "the Code Mode worker exited");
@@ -1053,7 +1054,7 @@ impl CodeWorker {
                     break;
                 },
                 .Bad(e) => {
-                    if let Some(ep) = run.detach_pending_exec() {
+                    if Some(ep) := run.detach_pending_exec() {
                         tool_builtins::signal_group(&ep, 9);
                     }
                     self.crashed(&mut run.outcome, f"Code Mode protocol error: {e}".bytes());
@@ -1093,7 +1094,7 @@ impl CodeWorker {
         timeout_ms: u64,
         fallback: &mut F
     ) -> EvalOutcome {
-        runtime := self.config.runtime.text();
+        runtime := self.config.runtime.to_string();
         mut run := self.begin_eval_as(runtime.bytes(), code, timeout_ms);
         while !self.poll_eval(&mut run, ctx, fallback) {
             host::sleep_ms(2);
@@ -1108,7 +1109,7 @@ impl CodeWorker {
         out.worker_killed = true;
         out.namespace_reset = true;
         out.error_type = "WorkerCrashed".to_string();
-        out.error = f"{why.text()}: {self.stderr_log.to_text_lossy()}";
+        out.error = f"{why.to_text_lossy()}: {self.stderr_log.to_text_lossy()}";
     }
 
     fn serve_host_call_async < F: FnMut(
@@ -1122,7 +1123,7 @@ impl CodeWorker {
         fallback: &mut F
     ) {
         op := field_str(m, b"operation");
-        empty := json::Value::Object(json::Member[]);
+        empty := json::Value::Object([]json::Member());
         args := m.get("arguments") ?? &empty;
         if op == "preview_html" || op == "snapshot_html" {
             publish := op == "snapshot_html";
@@ -1139,19 +1140,19 @@ impl CodeWorker {
             } else if !fs::path(&exe).is_absolute() || !fs::exists(&exe) {
                 self.send_host_reply(id, HostReply::Err("Install the optional borg-html helper beside borgd".to_string()), op.bytes());
             } else {
-                argv := string[exe.text(), "--preview".to_string()];
+                argv := []string[exe.to_text_lossy(), "--preview".to_string()];
                 match tool_builtins::spawn(&argv, b"/", true) {
-                    proc: ffi_sys::BorgProc => {
+                    Ok(proc) => {
                         started := tool_builtins::now_ms();
                         run.pending_exec.push(PendingHostExec {
                             call_id: id, proc, started_ms: started, deadline_ms: started + 15000,
-                            cap: 4194304, stdout: u8[], stderr: u8[], stdout_dropped: 0, stderr_dropped: 0,
+                            cap: 4194304, stdout: []u8(), stderr: []u8(), stdout_dropped: 0, stderr_dropped: 0,
                             out_open: true, err_open: true, exited: false, exited_at: 0, exit_code: -1,
                             signal: 0, timed_out: false, killing: false, kill_at_ms: 0,
-                            html: html.bytes().copy(), publish, written: 0
+                            html: html.bytes().to_vec(), publish, written: 0
                         });
                     },
-                    e: tool_builtins::ToolError => { self.send_host_reply(id, HostReply::Err(e.show()), op.bytes()); }
+                    Err(e) => { self.send_host_reply(id, HostReply::Err(e.show()), op.bytes()); }
                 }
             }
             return;
@@ -1204,17 +1205,17 @@ impl CodeWorker {
                 max_output_bytes: field_u64(exec_args, b"max_output_bytes"),
             };
             match tool_builtins::spawn_exec(ctx, &req) {
-                spawned: (ffi_sys::BorgProc, u64, u64) => {
+                Ok(spawned) => {
                     started := tool_builtins::now_ms();
                     run.pending_exec.push(PendingHostExec {
                         call_id,
                         proc: spawned.0,
-                        html: u8[], written: 0,
+                        html: []u8(), written: 0,
                         started_ms: started,
                         deadline_ms: started + spawned.1,
                         cap: spawned.2,
-                        stdout: u8[],
-                        stderr: u8[],
+                        stdout: []u8(),
+                        stderr: []u8(),
                         stdout_dropped: 0,
                         stderr_dropped: 0,
                         out_open: true,
@@ -1228,7 +1229,7 @@ impl CodeWorker {
                         kill_at_ms: 0,
                     });
                 },
-                e: tool_builtins::ToolError => {
+                Err(e) => {
                     self.send_host_reply(call_id, HostReply::Err(e.show()), b"exec");
                 }
             }
@@ -1250,14 +1251,14 @@ impl CodeWorker {
         out.host_calls += 1;
         call_id := field_str(m, b"id");
         op := field_str(m, b"operation");
-        empty := json::Value::Object(json::Member[]);
+        empty := json::Value::Object([]json::Member());
         args := m.get("arguments") ?? &empty;
         mut reply := HostReply::Unhandled;
-        mut called := op.text();
+        mut called := op.to_text_lossy();
         if op == "borg_tool" {
             name := field_str(args, b"name");
             inner := args.get("arguments") ?? &empty;
-            called = name.text();
+            called = name.to_text_lossy();
             // `exec` and `inspect_image` go to the caller first: a host with an event loop runs
             // `exec` without blocking, and the daemon handles `inspect_image` auto-show policy.
             if tool_builtins::is_builtin(name.bytes()) && (name != "exec") && (name != "inspect_image") {
@@ -1289,7 +1290,7 @@ impl CodeWorker {
         } else if op == "runtime_status" {
             reply = HostReply::Ok(
                 json::Value::Object(
-                    json::Member[
+                    []json::Member[
                         member("pid", tool_builtins::jint(self.pid)),
                         member("rss_bytes", tool_builtins::jint(self.rss_bytes())),
                         member("checkpoints", tool_builtins::jint(self.checkpoints.len()))
@@ -1340,7 +1341,7 @@ impl CodeWorker {
     }
 
     fn send_reply(&mut self, call_id: string, what: &[u8], reply: HostReply) {
-        mut ms := json::Member[
+        mut ms := []json::Member[
             member("type", json::Value::Str("host_result".to_string())),
             member("id", json::Value::Str(call_id))
         ];
@@ -1360,7 +1361,7 @@ impl CodeWorker {
             .Unhandled => {
                 ms.push(member("ok", json::Value::Bool(false)));
                 ms.push(
-                    member("error", json::Value::Str(f"{what.text()} is not available"))
+                    member("error", json::Value::Str(f"{what.to_text_lossy()} is not available"))
                 );
             },
             .Defer => {
@@ -1385,16 +1386,16 @@ impl CodeWorker {
                 return HostReply::Ok(saved(&key));
             }
         }
-        self.checkpoints.push(json::Member { key: key.text(), value: clone_value(state) });
+        self.checkpoints.push(json::Member { key: key.to_text_lossy(), value: clone_value(state) });
         HostReply::Ok(saved(&key))
     }
 
     fn restore_checkpoint(&self, args: &json::Value) -> HostReply {
         key := field_str(args, b"key");
         if key.len() == 0 {
-            mut all := json::Member[];
+            mut all := []json::Member();
             for c in &self.checkpoints {
-                all.push(json::Member { key: c.key.text(), value: clone_value(&c.value) });
+                all.push(json::Member { key: c.key.to_string(), value: clone_value(&c.value) });
             }
             return HostReply::Ok(json::Value::Object(all));
         }
@@ -1410,14 +1411,14 @@ impl CodeWorker {
     pub fn command(
         &mut self,
         kind: &[u8],
-        extra: json::Member[],
+        extra: []json::Member,
         timeout_ms: u64
     ) -> tool_builtins::ToolError!json::Value {
         self.start()?;
         id := self.next("q");
-        mut ms := json::Member[
-            member("type", json::Value::Str(kind.text())),
-            member("id", json::Value::Str(id.text()))
+        mut ms := []json::Member[
+            member("type", json::Value::Str(kind.to_text_lossy())),
+            member("id", json::Value::Str(id.to_text_lossy()))
         ];
         for e in extra {
             ms.push(e);
@@ -1439,7 +1440,7 @@ impl CodeWorker {
                 },
                 .Timeout => {
                     return tool_builtins::ToolError::Io(
-                        f"no answer to `{kind.text()}` within {timeout_ms} ms"
+                        f"no answer to `{kind.to_text_lossy()}` within {timeout_ms} ms"
                     );
                 },
                 .Eof => {
@@ -1465,9 +1466,9 @@ impl CodeWorker {
             return report;
         }
         mut answered := false;
-        if let Some(m) = (match self.command(b"shutdown", json::Member[], timeout_ms) {
-            v: json::Value => Some(v),
-            e: tool_builtins::ToolError => { _ := e; None }
+        if Some(m) := (match self.command(b"shutdown", []json::Member(), timeout_ms) {
+            Ok(v) => Some(v),
+            Err(e) => { _ := e; None }
         }) {
             answered = field_bool(&m, b"ok");
         }
@@ -1522,16 +1523,16 @@ pub fn runtime_exec_tool() -> rt_context::ToolSchema {
 
 fn with_say_field(schema_json: &[u8]) -> string {
     mut root := parse_schema(schema_json);
-    if let Some(props) = root.get("properties") {
-        mut ms := json::Member[];
-        if let Some(existing) = props.as_object() {
+    if Some(props) := root.get("properties") {
+        mut ms := []json::Member();
+        if Some(existing) := props.as_object() {
             for m in existing {
                 if m.key != "say" {
-                    ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                    ms.push(json::Member { key: m.key.to_string(), value: clone_value(&m.value) });
                 }
             }
         }
-        ms.push(member("say", json::Value::Object(json::Member[
+        ms.push(member("say", json::Value::Object([]json::Member[
             member("type", json::Value::Str("string".to_string())),
             member("description", json::Value::Str(SAY_FIELD.to_string()))
         ])));
@@ -1542,52 +1543,52 @@ fn with_say_field(schema_json: &[u8]) -> string {
 
 fn parse_schema(text: &[u8]) -> json::Value {
     match json::parse(text) {
-        v: json::Value => {
+        Ok(v) => {
             if v.as_object().is_some() {
                 return v;
             }
         },
-        e: json::Error => {}
+        Err(e) => {}
     }
-    json::Value::Object(json::Member[member("type", json::Value::Str("object".to_string()))])
+    json::Value::Object([]json::Member[member("type", json::Value::Str("object".to_string()))])
 }
 
 // `v` with `key` set to `value` (appended when absent).
 fn replace_member(v: &json::Value, key: &[u8], value: json::Value) -> json::Value {
-    mut ms := json::Member[];
+    mut ms := []json::Member();
     mut placed := false;
-    mut pending := json::Value[value];
-    if let Some(existing) = v.as_object() {
+    mut pending := []json::Value[value];
+    if Some(existing) := v.as_object() {
         for m in existing {
             if m.key.bytes() == key {
                 if !placed {
-                    ms.push(json::Member { key: m.key.text(), value: pending.remove(0) });
+                    ms.push(json::Member { key: m.key.to_string(), value: pending.remove(0) });
                     placed = true;
                 }
             } else {
-                ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                ms.push(json::Member { key: m.key.to_string(), value: clone_value(&m.value) });
             }
         }
     }
     if !placed {
-        ms.push(json::Member { key: key.text(), value: pending.remove(0) });
+        ms.push(json::Member { key: key.to_text_lossy(), value: pending.remove(0) });
     }
     json::Value::Object(ms)
 }
 
 // A tool as an MCP `tools/list` entry ({name, description, inputSchema}), for `agent_mcp.tools`.
 pub fn mcp_tool_json(t: &rt_context::ToolSchema) -> json::Value {
-    json::Value::Object(json::Member[
-        member("name", json::Value::Str(t.name.text())),
-        member("description", json::Value::Str(t.description.text())),
+    json::Value::Object([]json::Member[
+        member("name", json::Value::Str(t.name.to_string())),
+        member("description", json::Value::Str(t.description.to_text_lossy())),
         member("inputSchema", parse_schema(t.input_schema_json.bytes()))
     ])
 }
 
-fn copy_tools(tools: &rt_context::ToolSchema[]) -> rt_context::ToolSchema[] {
-    mut out := rt_context::ToolSchema[];
+fn copy_tools(tools: &[rt_context::ToolSchema]) -> []rt_context::ToolSchema {
+    mut out := []rt_context::ToolSchema();
     for t in tools {
-        out.push(rt_context::ToolSchema { name: t.name.text(), description: t.description.text(), input_schema_json: t.input_schema_json.text() });
+        out.push(rt_context::ToolSchema { name: t.name.to_string(), description: t.description.to_text_lossy(), input_schema_json: t.input_schema_json.to_text_lossy() });
     }
     out
 }
@@ -1644,16 +1645,16 @@ pub fn auto_background_due(run: &EvalRun, a: &RuntimeExecArgs, now_ms: u64) -> b
 
 // The tool result of a finished `runtime_exec` cell (a superset of the old `python` result).
 pub fn outcome_json(out: &EvalOutcome, runtime: &[u8], note: &[u8]) -> json::Value {
-    mut ms := json::Member[
+    mut ms := []json::Member[
         member("ok", json::Value::Bool(out.ok)),
-        member("runtime", json::Value::Str(runtime.text())),
+        member("runtime", json::Value::Str(runtime.to_text_lossy())),
         member("value", clone_value(&out.value)),
-        member("stdout", json::Value::Str(out.stdout.text())),
-        member("stderr", json::Value::Str(out.stderr.text())),
-        member("error", json::Value::Str(out.error.text()))
+        member("stdout", json::Value::Str(out.stdout.to_string())),
+        member("stderr", json::Value::Str(out.stderr.to_string())),
+        member("error", json::Value::Str(out.error.to_string()))
     ];
     if out.error_type.len() > 0 {
-        ms.push(member("error_type", json::Value::Str(out.error_type.text())));
+        ms.push(member("error_type", json::Value::Str(out.error_type.to_string())));
     }
     if out.cancelled {
         ms.push(member("cancelled", json::Value::Bool(true)));
@@ -1665,7 +1666,7 @@ pub fn outcome_json(out: &EvalOutcome, runtime: &[u8], note: &[u8]) -> json::Val
     ms.push(member("execution_count", tool_builtins::jint(out.execution_count)));
     ms.push(member("duration_ms", tool_builtins::jint(out.duration_ms)));
     if note.len() > 0 {
-        ms.push(member("note", json::Value::Str(note.text())));
+        ms.push(member("note", json::Value::Str(note.to_text_lossy())));
     }
     json::Value::Object(ms)
 }
@@ -1673,19 +1674,19 @@ pub fn outcome_json(out: &EvalOutcome, runtime: &[u8], note: &[u8]) -> json::Val
 // The tool result returned when a cell moves to the background; `watch_id` names it for
 // `await_watchers`, `list_watchers` and `stop_watcher`.
 pub fn background_json(watch_id: &[u8], runtime: &[u8], run: &EvalRun, reason: &[u8]) -> json::Value {
-    json::Value::Object(json::Member[
+    json::Value::Object([]json::Member[
         member("status", json::Value::Str("running_in_background".to_string())),
         member("running", json::Value::Bool(true)),
-        member("watch_id", json::Value::Str(watch_id.text())),
-        member("runtime", json::Value::Str(runtime.text())),
+        member("watch_id", json::Value::Str(watch_id.to_text_lossy())),
+        member("runtime", json::Value::Str(runtime.to_text_lossy())),
         member("elapsed_ms", tool_builtins::jint(tool_builtins::now_ms() - run.started_ms)),
-        member("note", json::Value::Str(f"{reason.text()} It keeps running; its result arrives as a background notice. Wait with await_watchers (watch_ids: [\"{watch_id.text()}\"]), check list_watchers, or stop it with stop_watcher. Do not repeat the call."))
+        member("note", json::Value::Str(f"{reason.to_text_lossy()} It keeps running; its result arrives as a background notice. Wait with await_watchers (watch_ids: [\"{watch_id.to_text_lossy()}\"]), check list_watchers, or stop it with stop_watcher. Do not repeat the call."))
     ])
 }
 
 // The note on a result that ran in a fresh temporary worker because `busy_id` holds the namespace.
 pub fn temporary_worker_note(runtime: &[u8], busy_id: &[u8]) -> string {
-    f"The persistent {worker_family(runtime)} namespace is busy with background job {busy_id.text()}, so this call ran in a fresh temporary worker: variables, imports and helpers from earlier calls are not defined here, and nothing defined here persists. Stop that job with stop_watcher (watch_id {busy_id.text()}) or wait for it with await_watchers to use the shared namespace again."
+    f"The persistent {worker_family(runtime)} namespace is busy with background job {busy_id.to_text_lossy()}, so this call ran in a fresh temporary worker: variables, imports and helpers from earlier calls are not defined here, and nothing defined here persists. Stop that job with stop_watcher (watch_id {busy_id.to_text_lossy()}) or wait for it with await_watchers to use the shared namespace again."
 }
 
 // ---- Code Mode system prompt and capability catalog ---------------------------------------------
@@ -1697,7 +1698,7 @@ fn code_mode_prompt() -> string {
 
 // Everything the system prompt needs for Code Mode: the block above, then the compact listing of
 // `capabilities` (the session's full flat tool catalog that `borg.<name>(**kwargs)` reaches).
-pub fn code_mode_instructions(capabilities: &rt_context::ToolSchema[]) -> string {
+pub fn code_mode_instructions(capabilities: &[rt_context::ToolSchema]) -> string {
     mut s := code_mode_prompt();
     s.append("\n\n");
     s.append(&prompt_listing(capabilities, CAPABILITY_LISTING_BUDGET_CHARS));
@@ -1721,38 +1722,38 @@ fn brief_signature(t: &rt_context::ToolSchema) -> string {
 
 fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
     schema := parse_schema(t.input_schema_json.bytes());
-    mut required := string[];
-    if let Some(req) = schema.get("required") {
-        if let Some(items) = req.as_array() {
+    mut required := []string();
+    if Some(req) := schema.get("required") {
+        if Some(items) := req.as_array() {
             for r in items {
-                if let Some(s) = r.as_str() {
-                    required.push(s.text());
+                if Some(s) := r.as_str() {
+                    required.push(s.to_text_lossy());
                 }
             }
         }
     }
-    empty := json::Member[];
-    mut props := &empty;
-    if let Some(p) = schema.get("properties") {
-        if let Some(ms) = p.as_object() {
+    empty := []json::Member();
+    mut props: &[json::Member] = empty[..];
+    if Some(p) := schema.get("properties") {
+        if Some(ms) := p.as_object() {
             props = ms;
         }
     }
     // Required fields first, in the order the schema requires them.
-    mut order := string[];
+    mut order := []string();
     for r in &required {
         for m in props {
             if m.key.bytes() == r.bytes() {
-                order.push(r.text());
+                order.push(r.to_text_lossy());
             }
         }
     }
     for m in props {
         if (m.key != "action") && !required.contains(&m.key) {
-            order.push(m.key.text());
+            order.push(m.key.to_string());
         }
     }
-    mut rendered := string[];
+    mut rendered := []string();
     mut optional_shown: u64 = 0;
     for field in &order {
         optional := !required.contains(field);
@@ -1767,7 +1768,7 @@ fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
         for m in props {
             if m.key.bytes() == field.bytes() {
                 mut long_enum := false;
-                if let Some(e) = m.value.get("enum") {
+                if Some(e) := m.value.get("enum") {
                     long_enum = e.len() > BRIEF_ENUM_VALUES;
                 }
                 kind = if brief && long_enum { "str".to_string() } else { type_name(&m.value) };
@@ -1776,7 +1777,7 @@ fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
         mark := if optional { "?" } else { "" };
         rendered.push(f"{field}{mark}: {kind}");
     }
-    fields := rendered.join(", ").text();
+    fields := rendered.join(", ").to_text_lossy();
     summary := first_sentence(t.description.bytes());
     if brief || (summary.len() == 0) {
         return f"{t.name}({fields})";
@@ -1785,19 +1786,19 @@ fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
 }
 
 fn type_name(p: &json::Value) -> string {
-    if let Some(e) = p.get("enum") {
-        if let Some(values) = e.as_array() {
-            mut parts := string[];
+    if Some(e) := p.get("enum") {
+        if Some(values) := e.as_array() {
+            mut parts := []string();
             for v in values {
                 parts.push(json::to_text(v));
             }
-            return parts.join("|").text();
+            return parts.join("|").to_text_lossy();
         }
     }
-    if let Some(t) = p.get("type") {
-        if let Some(kind) = t.as_str() {
+    if Some(t) := p.get("type") {
+        if Some(kind) := t.as_str() {
             if kind.bytes() == b"array" {
-                if let Some(items) = p.get("items") {
+                if Some(items) := p.get("items") {
                     return f"{type_name(items)}[]";
                 }
                 return "any[]".to_string();
@@ -1811,18 +1812,18 @@ fn type_name(p: &json::Value) -> string {
             if kind.bytes() == b"string" {
                 return "str".to_string();
             }
-            return kind.text();
+            return kind.to_text_lossy();
         }
-        if let Some(kinds) = t.as_array() {
-            mut parts := string[];
+        if Some(kinds) := t.as_array() {
+            mut parts := []string();
             for k in kinds {
-                if let Some(s) = k.as_str() {
+                if Some(s) := k.as_str() {
                     if s.bytes() != b"null" {
-                        parts.push(s.text());
+                        parts.push(s.to_text_lossy());
                     }
                 }
             }
-            return parts.join("|").text();
+            return parts.join("|").to_text_lossy();
         }
     }
     "any".to_string()
@@ -1843,11 +1844,11 @@ fn first_sentence(text: &[u8]) -> string {
             end -= 1;
         }
     }
-    t[0..end].text()
+    t[0..end].to_text_lossy()
 }
 
-fn lower(b: &[u8]) -> u8[] {
-    mut out := u8[];
+fn lower(b: &[u8]) -> []u8 {
+    mut out := []u8();
     for c in b {
         out.push(if (c >= b'A') && (c <= b'Z') { c + 32 } else { c });
     }
@@ -1884,9 +1885,9 @@ fn score(t: &rt_context::ToolSchema, term: &[u8]) -> u64 {
         s += 4;
     }
     schema := parse_schema(t.input_schema_json.bytes());
-    mut fields := u8[];
-    if let Some(p) = schema.get("properties") {
-        if let Some(ms) = p.as_object() {
+    mut fields := []u8();
+    if Some(p) := schema.get("properties") {
+        if Some(ms) := p.as_object() {
             for m in ms {
                 for c in m.key.bytes() {
                     fields.push(c);
@@ -1907,29 +1908,29 @@ struct Ranked {
     index: u64
 }
 
-fn ranked(tools: &rt_context::ToolSchema[], query: &[u8]) -> Ranked[] {
-    mut terms := u8[][];
-    mut cur := u8[];
+fn ranked(tools: &[rt_context::ToolSchema], query: &[u8]) -> []Ranked {
+    mut terms := [][]u8();
+    mut cur := []u8();
     for c in lower(query) {
         alnum := ((c >= b'a') && (c <= b'z')) || ((c >= b'0') && (c <= b'9')) || (c >= 128);
         if alnum {
             cur.push(c);
         } else if cur.len() > 0 {
             terms.push(cur);
-            cur = u8[];
+            cur = []u8();
         }
     }
     if cur.len() > 0 {
         terms.push(cur);
     }
-    mut out := Ranked[];
+    mut out := []Ranked();
     for i in tools.len() {
         mut s: u64 = 0;
         for term in &terms {
             s += score(&tools[i], term);
         }
         if (terms.len() == 0) || (s > 0) {
-            out.push(Ranked { score: s, name: tools[i].name.text(), index: i });
+            out.push(Ranked { score: s, name: tools[i].name.to_string(), index: i });
         }
     }
     out.sort_by(|a, b| (a.score > b.score) || ((a.score == b.score) && (a.name < b.name)));
@@ -1938,17 +1939,17 @@ fn ranked(tools: &rt_context::ToolSchema[], query: &[u8]) -> Ranked[] {
 
 // Capabilities ranked for `query` (name matches first, then description and field names), as
 // [{name, signature, description, input_schema}]; an empty query lists everything by name.
-fn capability_search(tools: &rt_context::ToolSchema[], query: &[u8], limit: u64) -> json::Value {
-    mut items := json::Value[];
+fn capability_search(tools: &[rt_context::ToolSchema], query: &[u8], limit: u64) -> json::Value {
+    mut items := []json::Value();
     for r in &ranked(tools, query) {
         if items.len() >= limit {
             break;
         }
         t := &tools[r.index];
-        items.push(json::Value::Object(json::Member[
-            member("name", json::Value::Str(t.name.text())),
+        items.push(json::Value::Object([]json::Member[
+            member("name", json::Value::Str(t.name.to_string())),
             member("signature", json::Value::Str(signature(t))),
-            member("description", json::Value::Str(t.description.text())),
+            member("description", json::Value::Str(t.description.to_text_lossy())),
             member("input_schema", parse_schema(t.input_schema_json.bytes()))
         ]));
     }
@@ -1958,20 +1959,20 @@ fn capability_search(tools: &rt_context::ToolSchema[], query: &[u8], limit: u64)
 // Brief signatures for the system prompt, as many as fit `budget` characters (shortest first, so
 // a few huge capabilities cost a search instead of crowding out many small ones), then sorted by
 // name under a line saying whether that is every capability or how to find the rest.
-pub fn prompt_listing(tools: &rt_context::ToolSchema[], budget: u64) -> string {
-    mut sigs := string[];
+pub fn prompt_listing(tools: &[rt_context::ToolSchema], budget: u64) -> string {
+    mut sigs := []string();
     for t in tools {
         sigs.push(brief_signature(t));
     }
     sigs.sort_by(|a, b| (a.len() < b.len()) || ((a.len() == b.len()) && (a.bytes() < b.bytes())));
-    mut listed := string[];
+    mut listed := []string();
     mut used: u64 = 0;
     for s in &sigs {
         if used + s.len() > budget {
             break;
         }
         used += s.len() + 1;
-        listed.push(s.text());
+        listed.push(s.to_text_lossy());
     }
     listed.sort_by(|a, b| a.bytes() < b.bytes());
     total := sigs.len();
@@ -1979,7 +1980,7 @@ pub fn prompt_listing(tools: &rt_context::ToolSchema[], budget: u64) -> string {
     if listed.len() == total {
         head = f"All {total} Borg capabilities (call as `borg.<name>(**kwargs)`; full descriptions/fields via `borg.tools(\"query\")`)";
     }
-    body := listed.join("\n").text();
+    body := listed.join("\n").to_text_lossy();
     f"{head}:\n{body}"
 }
 
@@ -1999,19 +2000,19 @@ pub fn clone_value(v: &json::Value) -> json::Value {
             return json::Value::Float(f);
         },
         .Str(s) => {
-            return json::Value::Str(s.text());
+            return json::Value::Str(s.to_text_lossy());
         },
         .Array(items) => {
-            mut out := json::Value[];
+            mut out := []json::Value();
             for item in items {
                 out.push(clone_value(item));
             }
             return json::Value::Array(out);
         },
         .Object(members) => {
-            mut out := json::Member[];
+            mut out := []json::Member();
             for m in members {
-                out.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                out.push(json::Member { key: m.key.to_string(), value: clone_value(&m.value) });
             }
             return json::Value::Object(out);
         }
@@ -2020,8 +2021,8 @@ pub fn clone_value(v: &json::Value) -> json::Value {
 
 fn saved(key: &string) -> json::Value {
     json::Value::Object(
-        json::Member[
-            member("key", json::Value::Str(key.text())),
+        []json::Member[
+            member("key", json::Value::Str(key.to_text_lossy())),
             member("saved", json::Value::Bool(true))
         ]
     )
@@ -2034,7 +2035,7 @@ fn builtin_reply(
     out: &mut EvalOutcome
 ) -> HostReply {
     r := tool_builtins::dispatch_value(ctx, op, args);
-    if let Some(c) = r.capture {
+    if Some(c) := r.capture {
         out.captures.push(c);
     }
     if r.ok {
@@ -2049,23 +2050,23 @@ fn builtin_reply(
 // An `inspect_image` result without its base64: the pixels move to `out.images` so they reach the
 // model as image blocks of the cell's result instead of text in the cell.
 fn take_pixels(result: &json::Value, out: &mut EvalOutcome) -> json::Value {
-    mut items := json::Value[];
-    if let Some(list) = result.get("images") {
-        if let Some(arr) = list.as_array() {
+    mut items := []json::Value();
+    if Some(list) := result.get("images") {
+        if Some(arr) := list.as_array() {
             for im in arr {
                 data := field_str(im, b"png_base64");
                 attached := (data.len() > 0) && (out.images.len() < MAX_CELL_IMAGES);
                 if attached {
-                    out.images.push(json::Value::Object(json::Member[
+                    out.images.push(json::Value::Object([]json::Member[
                         member("media_type", json::Value::Str(field_str(im, b"media_type"))),
                         member("data", json::Value::Str(data))
                     ]));
                 }
-                mut ms := json::Member[];
-                if let Some(fields) = im.as_object() {
+                mut ms := []json::Member();
+                if Some(fields) := im.as_object() {
                     for m in fields {
                         if m.key != "png_base64" {
-                            ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                            ms.push(json::Member { key: m.key.to_string(), value: clone_value(&m.value) });
                         }
                     }
                 }
@@ -2074,7 +2075,7 @@ fn take_pixels(result: &json::Value, out: &mut EvalOutcome) -> json::Value {
             }
         }
     }
-    json::Value::Object(json::Member[
+    json::Value::Object([]json::Member[
         member("images", json::Value::Array(items)),
         member("note", json::Value::Str(f"Images marked attached reach you as image blocks with this runtime_exec result (at most {MAX_CELL_IMAGES} per call); their pixels are not returned to the cell.".to_string()))
     ])
@@ -2082,8 +2083,8 @@ fn take_pixels(result: &json::Value, out: &mut EvalOutcome) -> json::Value {
 
 // Moves model-visible images from a host reply into `out.images` (up to `MAX_CELL_IMAGES`) and
 // updates each corresponding `val.images[i].attached` flag accurately.
-fn attach_cell_images(val: json::Value, imgs: json::Value[], out: &mut EvalOutcome) -> json::Value {
-    mut flags := bool[];
+fn attach_cell_images(val: json::Value, imgs: []json::Value, out: &mut EvalOutcome) -> json::Value {
+    mut flags := []bool();
     for im in imgs {
         has_data := field_str(&im, b"data").len() > 0;
         ok := has_data && (out.images.len() < MAX_CELL_IMAGES);
@@ -2094,18 +2095,18 @@ fn attach_cell_images(val: json::Value, imgs: json::Value[], out: &mut EvalOutco
     }
     match &val {
         .Object(members) => {
-            mut out_ms := json::Member[];
+            mut out_ms := []json::Member();
             for m in members {
                 if m.key == "images" {
-                    if let Some(arr) = m.value.as_array() {
+                    if Some(arr) := m.value.as_array() {
                         if arr.len() == flags.len() {
-                            mut items := json::Value[];
+                            mut items := []json::Value();
                             for i in arr.len() {
-                                if let Some(fields) = arr[i].as_object() {
-                                    mut ims := json::Member[];
+                                if Some(fields) := arr[i].as_object() {
+                                    mut ims := []json::Member();
                                     for f in fields {
                                         if f.key != "attached" {
-                                            ims.push(json::Member { key: f.key.text(), value: clone_value(&f.value) });
+                                            ims.push(json::Member { key: f.key.to_string(), value: clone_value(&f.value) });
                                         }
                                     }
                                     ims.push(member("attached", json::Value::Bool(flags[i])));
@@ -2119,7 +2120,7 @@ fn attach_cell_images(val: json::Value, imgs: json::Value[], out: &mut EvalOutco
                         }
                     }
                 }
-                out_ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                out_ms.push(json::Member { key: m.key.to_string(), value: clone_value(&m.value) });
             }
             return json::Value::Object(out_ms);
         },

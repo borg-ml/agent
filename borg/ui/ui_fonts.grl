@@ -5,7 +5,7 @@ use process;
 use ui_type;
 
 // Missing paths are normal here; host::read_file would abort the client.
-pub fn read(path: &[u8], matched: bool = false) -> u8[] {
+pub fn read(path: &[u8], matched: bool = false) -> []u8 {
     md := fs::metadata(path) ?? return [];
     if !md.is_file() || md.size() == 0 { return []; }
     if md.size() > 64 * 1024 * 1024 {
@@ -21,12 +21,12 @@ pub fn read(path: &[u8], matched: bool = false) -> u8[] {
 
 // Called only after the standard paths fail. Ask for a regular outline;
 // ui_type opens face zero, not TTC subfaces or named variation instances.
-pub fn installed(mono: bool) -> u8[] {
+pub fn installed(mono: bool) -> []u8 {
     if host::env("BORG_UI_FONTCONFIG") != "1" { return []; }
     family := if mono { "monospace:spacing=mono" } else { "Adwaita Sans,sans-serif" };
     spec := f"{family}:weight=regular:slant=roman:outline=true:scalable=true";
     fmt := b"%{index}:%{weight}:%{slant}:%{outline}:%{scalable}:%{file}";
-    args := u8[][b"/usr/bin/fc-match".copy(), b"-f".copy(), fmt.copy(), spec.bytes().copy()];
+    args := [][]u8[b"/usr/bin/fc-match".to_vec(), b"-f".to_vec(), fmt.to_vec(), spec.bytes().to_vec()];
     out := process::run_with(&args, &process::environment(), 8192) ?? return [];
     prefix := b"0:80:0:True:True:";
     if !out.succeeded() || out.truncated || !out.stdout.starts_with(prefix) { return []; }

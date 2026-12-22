@@ -84,22 +84,22 @@ struct Cli {
     error: string
 }
 
-fn parse(args: &string[]) -> Cli {
+fn parse(args: &[string]) -> Cli {
     mut cli := Cli { command: "start".to_string(), cfg: rt_daemon::default_config(), json: false, no_self_update: false, no_warm_acp: false, relay: "".to_string(), ttl: 0, error: "".to_string() };
     mut i: u64 = 0;
     if (args.len() > 0) && !args[0].starts_with("-") {
-        cli.command = args[0].bytes().text();
+        cli.command = args[0].bytes().to_text_lossy();
         i = 1;
     }
     while i < args.len() {
-        a := args[i].bytes().text();
+        a := args[i].bytes().to_text_lossy();
         takes := (a == "--data-dir") || (a == "--config-dir") || (a == "--socket") || (a == "--listen") || (a == "--tls-cert") || (a == "--tls-key") || (a == "--relay") || (a == "--relay-ca") || (a == "--provider-base") || (a == "--provider") || (a == "--model") || (a == "--acp-cmd") || (a == "--push-url") || (a == "--workspace") || (a == "--ttl-secs") || (a == "--search-base") || (a == "--cua-socket") || (a == "--cua-bin");
         if takes {
             if i + 1 >= args.len() {
                 cli.error = f"{a} needs a value";
                 return cli;
             }
-            v := args[i + 1].bytes().text();
+            v := args[i + 1].bytes().to_text_lossy();
             i += 2;
             if a == "--data-dir" {
                 cli.cfg.data_dir = v;
@@ -114,7 +114,7 @@ fn parse(args: &string[]) -> Cli {
             } else if a == "--tls-key" {
                 cli.cfg.tls_key = v;
             } else if a == "--relay" {
-                cli.relay = v.bytes().text();
+                cli.relay = v.bytes().to_text_lossy();
                 cli.cfg.relay_url = v;
             } else if a == "--relay-ca" {
                 cli.cfg.relay_ca = v;
@@ -165,7 +165,7 @@ fn parse(args: &string[]) -> Cli {
 }
 
 fn install_signals() -> i64 {
-    mut set := u8[0; 128];
+    mut set := []u8[0; 128];
     mut fd: i32 = -1;
     unsafe {
         c_signal(13, 1);
@@ -183,7 +183,7 @@ fn install_signals() -> i64 {
 @if target.os != .windows {
     fn raise_soft_limit(resource: i32, cap: u64) {
         // struct rlimit { rlim_t cur, max; } with 64-bit rlim_t on every POSIX target Borg builds.
-        mut limit := u8[0; 16];
+        mut limit := []u8[0; 16];
         unsafe {
             if c_getrlimit(resource, limit.cptr_mut()) != 0 { return; }
         }
@@ -211,18 +211,18 @@ fn install_signals() -> i64 {
     fn raise_fd_limit() {}
 }
 
-fn resolve_self_exe(raw_argv: &string[]) -> string {
+fn resolve_self_exe(raw_argv: &[string]) -> string {
     // argv[0] can be a bare name or omit .exe. Use GetModuleFileNameW on Windows.
-    if borg_paths::windows() { return borg_paths::slash(process::executable()).text(); }
+    if borg_paths::windows() { return borg_paths::slash(process::executable()).to_text_lossy(); }
     if (raw_argv.len() > 0) && raw_argv[0].starts_with("/") && fs::exists(raw_argv[0].bytes()) {
-        return raw_argv[0].bytes().text();
+        return raw_argv[0].bytes().to_text_lossy();
     }
     exe := process::executable();
     suf := b" (deleted)";
     if (exe.len() > suf.len()) && (exe[exe.len() - suf.len()..exe.len()] == suf) {
-        return exe[0..exe.len() - suf.len()].text();
+        return exe[0..exe.len() - suf.len()].to_text_lossy();
     }
-    exe.text()
+    exe.to_text_lossy()
 }
 
 // `<prefix>/bin/borg` beside an installed `<prefix>/bin/borgd`, else "" so build trees never update.
@@ -232,7 +232,7 @@ fn installed_borg_beside(borgd: &[u8]) -> string {
     } else if !borgd.ends_with(b"/bin/borgd") {
         return "".to_string();
     }
-    borg := fs::join(&borg_paths::dir_of(borgd), &borg_paths::exe_name(b"borg")).bytes.text();
+    borg := fs::join(&borg_paths::dir_of(borgd), &borg_paths::exe_name(b"borg")).bytes.to_text_lossy();
     if !fs::exists(borg.bytes()) {
         return "".to_string();
     }
@@ -241,7 +241,7 @@ fn installed_borg_beside(borgd: &[u8]) -> string {
 
 fn env_disabled(name: &[u8]) -> bool {
     k := name.to_str() ?? return false;
-    let Some(v) = env::var(k) else {
+    Some(v) := env::var(k) else {
         return false;
     };
     t := v.bytes().trim().to_lower();
@@ -250,38 +250,38 @@ fn env_disabled(name: &[u8]) -> bool {
 
 fn env_u64(name: &[u8]) -> u64? {
     k := name.to_str() ?? return None;
-    let Some(v) = env::var(k) else {
+    Some(v) := env::var(k) else {
         return None;
     };
     net_tunnel::parse_dec(v.bytes().trim())
 }
 
-fn le64(out: &mut u8[], v: u64) {
+fn le64(out: &mut []u8, v: u64) {
     for k in 8 {
         out.push(((v >> (8 * k)) & 255).wrap_u8());
     }
 }
 
 fn unmask_signals() {
-    mut empty := u8[0; 128];
+    mut empty := []u8[0; 128];
     unsafe {
         c_sigemptyset(empty.cptr_mut());
         c_pthread_sigmask(2, empty.cptr(), CMutPtr::null());
     }
 }
 
-fn reexec(exe: &[u8], raw_argv: &string[]) {
+fn reexec(exe: &[u8], raw_argv: &[string]) {
     path_c := rt_daemon::cz(exe);
-    mut strs := u8[][];
+    mut strs := [][]u8();
     // The UTF-8 execv shim on Windows needs the actual .exe as argv[0].
     if borg_paths::windows() || (raw_argv.len() == 0) {
-        strs.push(path_c.copy());
+        strs.push(path_c.clone());
     }
     for i, a in raw_argv {
         if borg_paths::windows() && (i == 0) { continue; }
         strs.push(rt_daemon::cz(a.bytes()));
     }
-    mut ptrs := u8[];
+    mut ptrs := []u8();
     unsafe {
         for s in &strs {
             le64(&mut ptrs, (&s[0]).ptr().addr());
@@ -296,17 +296,17 @@ fn reexec(exe: &[u8], raw_argv: &string[]) {
     }
 }
 
-fn start(given: Cli, raw_argv: &string[]) -> u64 {
+fn start(given: Cli, raw_argv: &[string]) -> u64 {
     mut cli := given;
     if !cli.no_warm_acp && !env_disabled(b"BORG_NO_WARM_ACP") && (cli.cfg.provider_base.len() == 0) {
         cli.cfg.warm_acp = true;
     }
     if !cli.no_self_update && !env_disabled(b"BORG_NO_SELF_UPDATE") {
         cli.cfg.self_update_path = resolve_self_exe(raw_argv);
-        if let Some(ms) = env_u64(b"BORG_SELF_UPDATE_CHECK_MS") {
+        if Some(ms) := env_u64(b"BORG_SELF_UPDATE_CHECK_MS") {
             cli.cfg.self_update_check_ms = ms;
         }
-        if let Some(ms) = env_u64(b"BORG_SELF_UPDATE_DEBOUNCE_MS") {
+        if Some(ms) := env_u64(b"BORG_SELF_UPDATE_DEBOUNCE_MS") {
             cli.cfg.self_update_debounce_ms = ms;
             if ms == 0 {
                 cli.cfg.self_update_no_debounce = true;
@@ -317,17 +317,17 @@ fn start(given: Cli, raw_argv: &string[]) -> u64 {
     cli.cfg.defer_boot_work = true;
     raise_fd_limit();
     sigfd := install_signals();
-    mut d := match rt_daemon::Daemon::start(cli.cfg) {
-        x: rt_daemon::Daemon => x,
-        e: rt_daemon::DaemonError => {
-            m := e.message;
-            println(f"borgd: {m}");
-            return 1;
-        }
+    dr := rt_daemon::Daemon::start(cli.cfg);
+    mut derr := "".to_string();
+    if Err(e) := &dr { derr = e.message.clone(); }
+    Ok(d_val) := dr else {
+        println(f"borgd: {derr}");
+        return 1;
     };
+    mut d := d_val;
     d.sigfd = sigfd;
-    sock := d.cfg.socket_path.bytes().text();
-    host := net_tunnel::hex(&d.keys.host_id).text();
+    sock := d.cfg.socket_path.bytes().to_text_lossy();
+    host := net_tunnel::hex(&d.keys.host_id).to_text_lossy();
     println(f"borgd {rt_daemon::VERSION}: listening on {sock} (host {host})");
     if d.is_storage_degraded() {
         err := d.storage_error_text();
@@ -358,8 +358,8 @@ fn start(given: Cli, raw_argv: &string[]) -> u64 {
         }
     }
     if d.update_ready {
-        exe := d.cfg.self_update_path.bytes().copy();
-        exe_text := exe.text();
+        exe := d.cfg.self_update_path.bytes().to_vec();
+        exe_text := exe.to_text_lossy();
         println(f"borgd: binary updated on disk; restarting {exe_text}");
         unmask_signals();
         reexec(&exe, raw_argv);
@@ -378,10 +378,10 @@ fn rpc(sock: &[u8], method: &[u8], params: json::Value) -> json::Value? {
         return None;
     }
     mut s := net_tunnel::TcpStream { fd: fd.val.wrap_i32() };
-    mut line := json::to_text(&rt_daemon::jobj(json::Member[rt_daemon::jm("id", rt_daemon::jint(1)), rt_daemon::jm("method", rt_daemon::jstr(method)), rt_daemon::jm("params", params)]));
+    mut line := json::to_text(&rt_daemon::jobj([]json::Member[rt_daemon::jm("id", rt_daemon::jint(1)), rt_daemon::jm("method", rt_daemon::jstr(method)), rt_daemon::jm("params", params)]));
     line.append("\n");
     mut off: u64 = 0;
-    bytes := line.bytes().copy();
+    bytes := line.bytes().to_vec();
     while off < bytes.len() {
         r := s.write(&bytes[off..]);
         if r.st != .Ok {
@@ -390,8 +390,8 @@ fn rpc(sock: &[u8], method: &[u8], params: json::Value) -> json::Value? {
         }
         off += r.n;
     }
-    mut buf := u8[];
-    mut chunk := u8[0; 65536];
+    mut buf := []u8();
+    mut chunk := []u8[0; 65536];
     deadline := rt_daemon::mono_ms() + 10000;
     loop {
         if rt_daemon::mono_ms() > deadline {
@@ -424,17 +424,17 @@ fn rpc(sock: &[u8], method: &[u8], params: json::Value) -> json::Value? {
 }
 
 fn print_value(v: &json::Value) {
-    println(json::to_text(v));
+    println(f"{json::to_text(v)}");
 }
 
 // Asks the running borgd to exec its replaced binary now instead of waiting until it is idle.
 fn handoff(cli: &Cli) -> u64 {
-    sock := cli.cfg.socket_path.bytes().copy();
-    let Some(v) = rpc(&sock, b"daemon.update.force", rt_daemon::jobj(json::Member[])) else {
+    sock := cli.cfg.socket_path.bytes().to_vec();
+    Some(v) := rpc(&sock, b"daemon.update.force", rt_daemon::jobj([]json::Member())) else {
         println("borgd: not running; nothing to hand off");
         return 0;
     };
-    let Some(r) = v.get("result") else {
+    Some(r) := v.get("result") else {
         print_value(&v);
         return 1;
     };
@@ -447,8 +447,8 @@ fn handoff(cli: &Cli) -> u64 {
 }
 
 fn status(cli: &Cli) -> u64 {
-    sock := cli.cfg.socket_path.bytes().copy();
-    let Some(v) = rpc(&sock, b"daemon.status", rt_daemon::jobj(json::Member[])) else {
+    sock := cli.cfg.socket_path.bytes().to_vec();
+    Some(v) := rpc(&sock, b"daemon.status", rt_daemon::jobj([]json::Member())) else {
         if cli.json {
             println("{\"ok\":false,\"running\":false}");
         } else {
@@ -457,7 +457,7 @@ fn status(cli: &Cli) -> u64 {
         }
         return 1;
     };
-    let Some(r) = v.get("result") else {
+    Some(r) := v.get("result") else {
         print_value(&v);
         return 1;
     };
@@ -506,14 +506,14 @@ fn status(cli: &Cli) -> u64 {
 }
 
 fn pair(cli: &Cli) -> u64 {
-    sock := cli.cfg.socket_path.bytes().copy();
-    params := rt_daemon::jobj(json::Member[rt_daemon::jm("relay_url", rt_daemon::jstr(cli.relay.bytes())), rt_daemon::jm("ttl_secs", rt_daemon::jint(cli.ttl))]);
-    let Some(v) = rpc(&sock, b"pair.create", params) else {
+    sock := cli.cfg.socket_path.bytes().to_vec();
+    params := rt_daemon::jobj([]json::Member[rt_daemon::jm("relay_url", rt_daemon::jstr(cli.relay.bytes())), rt_daemon::jm("ttl_secs", rt_daemon::jint(cli.ttl))]);
+    Some(v) := rpc(&sock, b"pair.create", params) else {
         s := text(&sock);
         println(f"borgd pair: borgd is not running ({s}); start it with `borgd`");
         return 1;
     };
-    let Some(r) = v.get("result") else {
+    Some(r) := v.get("result") else {
         e := rt_daemon::jget_str(&v, b"error");
         println(f"borgd pair: {e}");
         return 1;
@@ -541,7 +541,7 @@ struct Check {
 // A running borgd's answer to a status call: whether it answered, and its result's `summary`
 // (or the error).
 fn summary_of(sock: &[u8], method: &[u8]) -> (bool, string) {
-    let Some(v) = rpc(sock, method, rt_daemon::jobj(json::Member[])) else {
+    Some(v) := rpc(sock, method, rt_daemon::jobj([]json::Member())) else {
         return (false, "borgd did not answer".to_string());
     };
     match v.get("result") {
@@ -553,13 +553,13 @@ fn summary_of(sock: &[u8], method: &[u8]) -> (bool, string) {
     }
 }
 
-fn json_str(out: &mut u8[], s: &[u8]) {
+fn json_str(out: &mut []u8, s: &[u8]) {
     v := json::to_text(&rt_daemon::jstr(s));
     out.append(v.bytes());
 }
 
 fn doctor(cli: &Cli) -> u64 {
-    mut checks := Check[];
+    mut checks := []Check();
     mut sys_abi: u32 = 0;
     mut media_abi: i32 = 0;
     unsafe {
@@ -573,10 +573,10 @@ fn doctor(cli: &Cli) -> u64 {
     id := rt_daemon::new_identity();
     checks.push(Check { name: "pqc identity".to_string(), ok: id != 0, required: true, detail: if id != 0 { "Ed25519 + ML-DSA-65 keygen ok".to_string() } else { "keygen failed".to_string() } });
     rt_daemon::free_identity(id);
-    cfg := cli.cfg.config_dir.bytes().copy();
+    cfg := cli.cfg.config_dir.bytes().to_vec();
     mut have := true;
     for f in [b"root.key", b"host.key", b"host.pub", b"host_cert.sig", b"host_id"] {
-        mut p := cfg.copy();
+        mut p := cfg.clone();
         p.push(b'/');
         p.append(f);
         have = have && fs::exists(&p);
@@ -585,19 +585,19 @@ fn doctor(cli: &Cli) -> u64 {
     checks.push(Check { name: "host identity".to_string(), ok: have, required: false, detail: f"{text(&cfg)} ({hs})" });
     mut local := true;
     for f in [b"device.key", b"psk"] {
-        mut p := cfg.copy();
+        mut p := cfg.clone();
         p.push(b'/');
         p.append(f);
         local = local && fs::exists(&p);
     }
     checks.push(Check { name: "local device".to_string(), ok: local, required: false, detail: if local { "provisioned".to_string() } else { "provisioned on first start".to_string() } });
-    checks.push(Check { name: "data dir".to_string(), ok: fs::exists(cli.cfg.data_dir.bytes()), required: false, detail: cli.cfg.data_dir.bytes().text() });
-    sock := cli.cfg.socket_path.bytes().copy();
-    running := rpc(&sock, b"daemon.status", rt_daemon::jobj(json::Member[])).is_some();
+    checks.push(Check { name: "data dir".to_string(), ok: fs::exists(cli.cfg.data_dir.bytes()), required: false, detail: cli.cfg.data_dir.bytes().to_text_lossy() });
+    sock := cli.cfg.socket_path.bytes().to_vec();
+    running := rpc(&sock, b"daemon.status", rt_daemon::jobj([]json::Member())).is_some();
     rn := if running { "running" } else { "not running" };
     checks.push(Check { name: "borgd socket".to_string(), ok: running, required: false, detail: f"{text(&sock)} ({rn})" });
     worker := fs::exists(cli.cfg.worker_script.bytes());
-    checks.push(Check { name: "code mode".to_string(), ok: worker, required: false, detail: cli.cfg.worker_script.bytes().text() });
+    checks.push(Check { name: "code mode".to_string(), ok: worker, required: false, detail: cli.cfg.worker_script.bytes().to_text_lossy() });
     if running {
         (mcp_ok, mcp) := summary_of(&sock, b"mcp.status");
         checks.push(Check { name: "mcp servers".to_string(), ok: mcp_ok, required: false, detail: mcp });
@@ -615,8 +615,8 @@ fn doctor(cli: &Cli) -> u64 {
     mut dict_detail := "".to_string();
     mut asked := false;
     if running {
-        if let Some(v) = rpc(&sock, b"dictation.ensure", rt_daemon::jobj(json::Member[])) {
-            if let Some(r) = v.get("result") {
+        if Some(v) := rpc(&sock, b"dictation.ensure", rt_daemon::jobj([]json::Member())) {
+            if Some(r) := v.get("result") {
                 asked = true;
                 dict_ok = rt_daemon::jget_bool(r, b"ready");
                 backend := rt_daemon::jget_str(r, b"backend");
@@ -639,7 +639,7 @@ fn doctor(cli: &Cli) -> u64 {
         }
     }
     if cli.json {
-        mut out := "{\"ok\":".bytes().copy();
+        mut out := "{\"ok\":".bytes().to_vec();
         out.append(if failed { b"false" } else { b"true" });
         out.append(b",\"version\":");
         json_str(&mut out, rt_daemon::VERSION.bytes());
@@ -659,7 +659,7 @@ fn doctor(cli: &Cli) -> u64 {
             out.push(b'}');
         }
         out.append(b"]}");
-        println(text(&out));
+        println(f"{text(&out)}");
     } else {
         println(f"borgd doctor ({rt_daemon::VERSION})");
         for c in &checks {
@@ -672,15 +672,15 @@ fn doctor(cli: &Cli) -> u64 {
 
 fn main() -> u64 {
     all := env::args();
-    mut args := string[];
+    mut args := []string();
     for i, a in &all {
         if i != 0 {
-            args.push(a.bytes().text());
+            args.push(a.bytes().to_text_lossy());
         }
     }
     cli := parse(&args);
     if cli.error.len() > 0 {
-        e := cli.error.bytes().text();
+        e := cli.error.bytes().to_text_lossy();
         println(f"borgd: {e} (see borgd --help)");
         return 2;
     }
@@ -707,7 +707,7 @@ fn main() -> u64 {
     if cli.command == "start" {
         return start(cli, &all);
     }
-    c := cli.command.bytes().text();
+    c := cli.command.bytes().to_text_lossy();
     println(f"borgd: unknown command {c} (see borgd --help)");
     2
 }

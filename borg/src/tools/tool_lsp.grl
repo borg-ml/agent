@@ -4,6 +4,7 @@
 // version-checked `publishDiagnostics` capture), the 32 KiB workspace-diagnostics summarizer and
 // the JSON schemas of the nine `lsp_*` tools. Process supervision lives in `rt_lsp`.
 module tool_lsp;
+use mem;
 use iter;
 use vecs;
 use json;
@@ -27,7 +28,7 @@ pub struct LspError {
 }
 
 pub fn lsp_error(message: &[u8]) -> LspError {
-    LspError { message: message.text() }
+    LspError { message: message.to_text_lossy() }
 }
 
 // ---------- JSON helpers ----------
@@ -36,7 +37,7 @@ pub fn jm(key: &str, value: json::Value) -> json::Member {
     json::Member { key: key.to_string(), value }
 }
 
-fn jobj(members: json::Member[]) -> json::Value {
+fn jobj(members: []json::Member) -> json::Value {
     json::Value::Object(members)
 }
 
@@ -54,18 +55,18 @@ pub fn clone_value(v: &json::Value) -> json::Value {
         .Bool(b) => json::Value::Bool(b),
         .Int(n) => json::Value::Int(n),
         .Float(f) => json::Value::Float(f),
-        .Str(s) => json::Value::Str(s.text()),
+        .Str(s) => json::Value::Str(s.to_text_lossy()),
         .Array(items) => {
-            mut out := json::Value[];
+            mut out := []json::Value();
             for item in items {
                 out.push(clone_value(item));
             }
             json::Value::Array(out)
         },
         .Object(members) => {
-            mut out := json::Member[];
+            mut out := []json::Member();
             for m in members {
-                out.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                out.push(json::Member { key: m.key.to_string(), value: clone_value(&m.value) });
             }
             json::Value::Object(out)
         }
@@ -77,8 +78,8 @@ pub fn set_member(v: &mut json::Value, key: &str, value: json::Value) {
     if v.as_object().is_none() {
         return;
     }
-    old := v.replace(json::Value::Null);
-    mut out := json::Member[];
+    old := mem::replace(v, json::Value::Null);
+    mut out := []json::Member();
     match old {
         .Object(members) => {
             for m in members {
@@ -95,9 +96,9 @@ pub fn set_member(v: &mut json::Value, key: &str, value: json::Value) {
 
 pub fn get_str(v: &json::Value, key: &[u8]) -> string {
     k := key.to_str() ?? return "".to_string();
-    if let Some(f) = v.get(k) {
-        if let Some(s) = f.as_str() {
-            return s.text();
+    if Some(f) := v.get(k) {
+        if Some(s) := f.as_str() {
+            return s.to_text_lossy();
         }
     }
     "".to_string()
@@ -131,7 +132,7 @@ pub enum Frame {
 
 // Incremental decoder: `push` raw stdout bytes, then call `next` until it answers `Pending`.
 pub struct FrameDecoder {
-    pub buf: u8[]
+    pub buf: []u8
 }
 
 fn header_end(buf: &[u8]) -> u64? {
@@ -164,7 +165,7 @@ fn content_length(header: &[u8]) -> u64? {
 
 impl FrameDecoder {
     pub fn new() -> FrameDecoder {
-        FrameDecoder { buf: u8[] }
+        FrameDecoder { buf: []u8() }
     }
 
     pub fn push(&mut self, data: &[u8]) {
@@ -172,13 +173,13 @@ impl FrameDecoder {
     }
 
     pub fn next(&mut self) -> Frame {
-        let Some(end) = header_end(&self.buf) else {
+        Some(end) := header_end(&self.buf) else {
             if self.buf.len() >= MAX_HEADER_BYTES {
                 return Frame::Invalid(f"LSP header exceeds {MAX_HEADER_BYTES} bytes");
             }
             return Frame::Pending;
         };
-        let Some(length) = content_length(&self.buf[0..end]) else {
+        Some(length) := content_length(&self.buf[0..end]) else {
             return Frame::Invalid("LSP message omitted Content-Length".to_string());
         };
         if length > MAX_FRAME_BYTES {
@@ -188,27 +189,27 @@ impl FrameDecoder {
             return Frame::Pending;
         }
         parsed := json::parse(&self.buf[end..end + length]);
-        self.buf = self.buf[end + length..].copy();
+        self.buf = self.buf[end + length..].to_vec();
         match parsed {
-            v: json::Value => Frame::Message(v),
-            e: json::Error => Frame::Invalid(f"language server sent invalid JSON: {e.show()}")
+            Ok(v) => Frame::Message(v),
+            Err(e) => Frame::Invalid(f"language server sent invalid JSON: {e.show()}")
         }
     }
 }
 
-pub fn encode_frame(v: &json::Value) -> u8[] {
+pub fn encode_frame(v: &json::Value) -> []u8 {
     body := json::to_text(v);
-    mut out: u8[] = f"Content-Length: {body.len()}\r\n\r\n".copy();
+    mut out: []u8 = f"Content-Length: {body.len()}\r\n\r\n".bytes().to_vec();
     out.append(body.bytes());
     out
 }
 
 pub fn request_message(id: u64, method: &str, params: json::Value) -> json::Value {
-    jobj(json::Member[jm("jsonrpc", jstr(b"2.0")), jm("id", jint(id)), jm("method", jstr(method.bytes())), jm("params", params)])
+    jobj([]json::Member[jm("jsonrpc", jstr(b"2.0")), jm("id", jint(id)), jm("method", jstr(method.bytes())), jm("params", params)])
 }
 
 pub fn notification(method: &str, params: json::Value) -> json::Value {
-    jobj(json::Member[jm("jsonrpc", jstr(b"2.0")), jm("method", jstr(method.bytes())), jm("params", params)])
+    jobj([]json::Member[jm("jsonrpc", jstr(b"2.0")), jm("method", jstr(method.bytes())), jm("params", params)])
 }
 
 // The client's answer to a server-to-client request: one `null` per `workspace/configuration`
@@ -217,14 +218,14 @@ pub fn server_request_reply(message: &json::Value) -> json::Value? {
     if message.get("method").is_none() {
         return None;
     }
-    let Some(id) = message.get("id") else {
+    Some(id) := message.get("id") else {
         return None;
     };
     mut result := json::Value::Null;
     if get_str(message, b"method") == "workspace/configuration" {
-        mut nulls := json::Value[];
-        if let Some(params) = message.get("params") {
-            if let Some(items) = params.get("items") {
+        mut nulls := []json::Value();
+        if Some(params) := message.get("params") {
+            if Some(items) := params.get("items") {
                 for i in items.len() {
                     nulls.push(json::Value::Null);
                 }
@@ -232,7 +233,7 @@ pub fn server_request_reply(message: &json::Value) -> json::Value? {
         }
         result = json::Value::Array(nulls);
     }
-    Some(jobj(json::Member[jm("jsonrpc", jstr(b"2.0")), jm("id", clone_value(id)), jm("result", result)]))
+    Some(jobj([]json::Member[jm("jsonrpc", jstr(b"2.0")), jm("id", clone_value(id)), jm("result", result)]))
 }
 
 // ---------- server table ----------
@@ -240,16 +241,16 @@ pub fn server_request_reply(message: &json::Value) -> json::Value? {
 pub struct ServerSpec {
     pub id: string,
     pub command: string,
-    pub args: string[],
+    pub args: []string,
     pub language_id: string,
-    pub extensions: string[],
+    pub extensions: []string,
     // rust-analyzer: skip cache priming, build scripts, proc macros and check-on-save.
     pub initialization_options: json::Value?,
     // clangd: preamble files go to a private per-server temporary directory.
     pub private_preamble: bool
 }
 
-fn spec(id: &str, command: &str, args: string[], language: &str, extensions: string[]) -> ServerSpec {
+fn spec(id: &str, command: &str, args: []string, language: &str, extensions: []string) -> ServerSpec {
     ServerSpec {
         id: id.to_string(),
         command: command.to_string(),
@@ -262,41 +263,41 @@ fn spec(id: &str, command: &str, args: string[], language: &str, extensions: str
 }
 
 fn rust_analyzer_options() -> json::Value {
-    off := || jobj(json::Member[jm("enable", json::Value::Bool(false))]);
+    off := || jobj([]json::Member[jm("enable", json::Value::Bool(false))]);
     jobj(
-        json::Member[
+        []json::Member[
             jm("cachePriming", off()),
-            jm("cargo", jobj(json::Member[jm("allTargets", json::Value::Bool(false)), jm("buildScripts", off())])),
+            jm("cargo", jobj([]json::Member[jm("allTargets", json::Value::Bool(false)), jm("buildScripts", off())])),
             jm("procMacro", off()),
             jm("checkOnSave", json::Value::Bool(false)),
-            jm("check", jobj(json::Member[jm("allTargets", json::Value::Bool(false))]))
+            jm("check", jobj([]json::Member[jm("allTargets", json::Value::Bool(false))]))
         ]
     )
 }
 
-pub fn server_specs() -> ServerSpec[] {
-    mut rust := spec("rust-analyzer", "rust-analyzer", string[], "rust", string["rs"]);
+pub fn server_specs() -> []ServerSpec {
+    mut rust := spec("rust-analyzer", "rust-analyzer", []string(), "rust", []string["rs"]);
     rust.initialization_options = Some(rust_analyzer_options());
-    mut clangd := spec("clangd", "clangd", string["--pch-storage=disk"], "cpp", string["c", "h", "cc", "cpp", "cxx", "hpp"]);
+    mut clangd := spec("clangd", "clangd", []string["--pch-storage=disk"], "cpp", []string["c", "h", "cc", "cpp", "cxx", "hpp"]);
     clangd.private_preamble = true;
-    ServerSpec[
+    []ServerSpec[
         rust,
-        spec("typescript-language-server", "typescript-language-server", string["--stdio"], "typescript", string["ts", "tsx", "js", "jsx", "mjs", "cjs"]),
-        spec("pyright", "pyright-langserver", string["--stdio"], "python", string["py", "pyi"]),
-        spec("gopls", "gopls", string[], "go", string["go"]),
+        spec("typescript-language-server", "typescript-language-server", []string["--stdio"], "typescript", []string["ts", "tsx", "js", "jsx", "mjs", "cjs"]),
+        spec("pyright", "pyright-langserver", []string["--stdio"], "python", []string["py", "pyi"]),
+        spec("gopls", "gopls", []string(), "go", []string["go"]),
         clangd,
-        spec("jdtls", "jdtls", string[], "java", string["java"]),
-        spec("kotlin-language-server", "kotlin-language-server", string[], "kotlin", string["kt", "kts"]),
-        spec("sourcekit-lsp", "sourcekit-lsp", string[], "swift", string["swift"]),
-        spec("csharp-ls", "csharp-ls", string[], "csharp", string["cs"]),
-        spec("solargraph", "solargraph", string["stdio"], "ruby", string["rb", "rake"]),
-        spec("intelephense", "intelephense", string["--stdio"], "php", string["php"]),
-        spec("lua-language-server", "lua-language-server", string[], "lua", string["lua"]),
-        spec("bash-language-server", "bash-language-server", string["start"], "shellscript", string["sh", "bash", "zsh"]),
-        spec("yaml-language-server", "yaml-language-server", string["--stdio"], "yaml", string["yaml", "yml"]),
-        spec("vscode-json-language-server", "vscode-json-language-server", string["--stdio"], "json", string["json", "jsonc"]),
-        spec("vscode-html-language-server", "vscode-html-language-server", string["--stdio"], "html", string["html", "htm"]),
-        spec("vscode-css-language-server", "vscode-css-language-server", string["--stdio"], "css", string["css", "scss", "less"])
+        spec("jdtls", "jdtls", []string(), "java", []string["java"]),
+        spec("kotlin-language-server", "kotlin-language-server", []string(), "kotlin", []string["kt", "kts"]),
+        spec("sourcekit-lsp", "sourcekit-lsp", []string(), "swift", []string["swift"]),
+        spec("csharp-ls", "csharp-ls", []string(), "csharp", []string["cs"]),
+        spec("solargraph", "solargraph", []string["stdio"], "ruby", []string["rb", "rake"]),
+        spec("intelephense", "intelephense", []string["--stdio"], "php", []string["php"]),
+        spec("lua-language-server", "lua-language-server", []string(), "lua", []string["lua"]),
+        spec("bash-language-server", "bash-language-server", []string["start"], "shellscript", []string["sh", "bash", "zsh"]),
+        spec("yaml-language-server", "yaml-language-server", []string["--stdio"], "yaml", []string["yaml", "yml"]),
+        spec("vscode-json-language-server", "vscode-json-language-server", []string["--stdio"], "json", []string["json", "jsonc"]),
+        spec("vscode-html-language-server", "vscode-html-language-server", []string["--stdio"], "html", []string["html", "htm"]),
+        spec("vscode-css-language-server", "vscode-css-language-server", []string["--stdio"], "css", []string["css", "scss", "less"])
     ]
 }
 
@@ -315,10 +316,10 @@ pub fn extension_of(path: &[u8]) -> string {
             dot = Some(i);
         }
     }
-    let Some(d) = dot else {
+    Some(d) := dot else {
         return "".to_string();
     };
-    name[d + 1..].to_lower().text()
+    name[d + 1..].to_lower().to_text_lossy()
 }
 
 pub fn spec_for_path(path: &[u8]) -> ServerSpec? {
@@ -366,22 +367,22 @@ fn command_available(command: &[u8]) -> bool {
 fn process_env(name: &[u8]) -> string {
     for e in process::environment_entries() {
         if (e.len() > name.len()) && (e[name.len()] == '=') && (e[0..name.len()] == name) {
-            return e[name.len() + 1..].text();
+            return e[name.len() + 1..].to_text_lossy();
         }
     }
     "".to_string()
 }
 
 pub fn supported_servers_json() -> json::Value {
-    mut out := json::Value[];
+    mut out := []json::Value();
     for s in server_specs() {
-        mut exts := json::Value[];
+        mut exts := []json::Value();
         for e in &s.extensions {
             exts.push(jstr(e.bytes()));
         }
         out.push(
             jobj(
-                json::Member[
+                []json::Member[
                     jm("id", jstr(s.id.bytes())),
                     jm("command", jstr(s.command.bytes())),
                     jm("language", jstr(s.language_id.bytes())),
@@ -402,31 +403,31 @@ pub fn initialize_params(s: &ServerSpec, root: &[u8], pid: u64) -> json::Value {
         name = "workspace".to_string();
     }
     caps := jobj(
-        json::Member[
-            jm("general", jobj(json::Member[jm("positionEncodings", json::Value::Array(json::Value[jstr(b"utf-16")]))])),
+        []json::Member[
+            jm("general", jobj([]json::Member[jm("positionEncodings", json::Value::Array([]json::Value[jstr(b"utf-16")]))])),
             jm(
                 "textDocument",
                 jobj(
-                    json::Member[
-                        jm("hover", jobj(json::Member[jm("contentFormat", json::Value::Array(json::Value[jstr(b"markdown"), jstr(b"plaintext")]))])),
-                        jm("definition", jobj(json::Member[jm("linkSupport", json::Value::Bool(true))])),
-                        jm("documentSymbol", jobj(json::Member[jm("hierarchicalDocumentSymbolSupport", json::Value::Bool(true))])),
-                        jm("diagnostic", jobj(json::Member[])),
-                        jm("publishDiagnostics", jobj(json::Member[jm("versionSupport", json::Value::Bool(true))]))
+                    []json::Member[
+                        jm("hover", jobj([]json::Member[jm("contentFormat", json::Value::Array([]json::Value[jstr(b"markdown"), jstr(b"plaintext")]))])),
+                        jm("definition", jobj([]json::Member[jm("linkSupport", json::Value::Bool(true))])),
+                        jm("documentSymbol", jobj([]json::Member[jm("hierarchicalDocumentSymbolSupport", json::Value::Bool(true))])),
+                        jm("diagnostic", jobj([]json::Member())),
+                        jm("publishDiagnostics", jobj([]json::Member[jm("versionSupport", json::Value::Bool(true))]))
                     ]
                 )
             ),
-            jm("workspace", jobj(json::Member[jm("symbol", jobj(json::Member[jm("resolveSupport", jobj(json::Member[jm("properties", json::Value::Array(json::Value[]))]))]))]))
+            jm("workspace", jobj([]json::Member[jm("symbol", jobj([]json::Member[jm("resolveSupport", jobj([]json::Member[jm("properties", json::Value::Array([]json::Value()))]))]))]))
         ]
     );
-    mut members := json::Member[
+    mut members := []json::Member[
         jm("processId", jint(pid)),
         jm("rootUri", jstr(root_uri.bytes())),
-        jm("workspaceFolders", json::Value::Array(json::Value[jobj(json::Member[jm("uri", jstr(root_uri.bytes())), jm("name", jstr(name.bytes()))])])),
+        jm("workspaceFolders", json::Value::Array([]json::Value[jobj([]json::Member[jm("uri", jstr(root_uri.bytes())), jm("name", jstr(name.bytes()))])])),
         jm("capabilities", caps),
-        jm("clientInfo", jobj(json::Member[jm("name", jstr(b"borg")), jm("version", jstr(CLIENT_VERSION.bytes()))]))
+        jm("clientInfo", jobj([]json::Member[jm("name", jstr(b"borg")), jm("version", jstr(CLIENT_VERSION.bytes()))]))
     ];
-    if let Some(opts) = s.initialization_options.as_ref() {
+    if Some(opts) := s.initialization_options.as_ref() {
         members.push(jm("initializationOptions", clone_value(opts)));
     }
     jobj(members)
@@ -436,12 +437,12 @@ pub fn initialize_params(s: &ServerSpec, root: &[u8], pid: u64) -> json::Value {
 
 pub fn join_path(dir: &[u8], name: &[u8]) -> string {
     if dir.len() == 0 {
-        return name.text();
+        return name.to_text_lossy();
     }
     if dir[dir.len() - 1] == '/' {
-        return f"{dir.text()}{name.text()}";
+        return f"{dir.to_text_lossy()}{name.to_text_lossy()}";
     }
-    f"{dir.text()}/{name.text()}"
+    f"{dir.to_text_lossy()}/{name.to_text_lossy()}"
 }
 
 // The parent directory of an absolute path; None at `/`.
@@ -460,7 +461,7 @@ pub fn parent_dir(path: &[u8]) -> string? {
             if i == 0 {
                 return Some("/".to_string());
             }
-            return Some(path[0..i].text());
+            return Some(path[0..i].to_text_lossy());
         }
     }
     None
@@ -477,7 +478,7 @@ fn last_component(path: &[u8]) -> string {
     while (end > start) && (path[end - 1] == '/') {
         end -= 1;
     }
-    path[start..end].text()
+    path[start..end].to_text_lossy()
 }
 
 // Component-wise containment: `/a/bc` is not inside `/a/b`.
@@ -515,7 +516,7 @@ impl LspPathPolicy {
     pub fn scope_root(&self) -> string? {
         match self {
             .Unrestricted => None,
-            .SessionWorkspace(root) => Some(root.text())
+            .SessionWorkspace(root) => Some(root.to_text_lossy())
         }
     }
 
@@ -578,14 +579,14 @@ fn cargo_tables(dir: &[u8]) -> (bool, bool) {
 fn cargo_workspace_root(start: &[u8], boundary: &[u8], bounded: bool) -> string {
     (package, workspace) := cargo_tables(start);
     if !package || workspace {
-        return start.text();
+        return start.to_text_lossy();
     }
-    mut current := start.text();
+    mut current := start.to_text_lossy();
     loop {
         if bounded && (current.bytes() == boundary) {
-            return start.text();
+            return start.to_text_lossy();
         }
-        parent := parent_dir(current.bytes()) ?? return start.text();
+        parent := parent_dir(current.bytes()) ?? return start.to_text_lossy();
         current = parent;
         (_, ws) := cargo_tables(current.bytes());
         if ws {
@@ -599,7 +600,7 @@ fn cargo_workspace_root(start: &[u8], boundary: &[u8], bounded: bool) -> string 
 // `scope_root` when the file is inside it (always when restricted), else the file's directory.
 pub fn discover_root(file_path: &[u8], scope_root: &[u8], unrestricted: bool) -> string {
     bounded := !unrestricted;
-    mut current := parent_dir(file_path) ?? file_path.text();
+    mut current := parent_dir(file_path) ?? file_path.to_text_lossy();
     loop {
         if has_project_marker(current.bytes()) {
             return cargo_workspace_root(current.bytes(), scope_root, bounded);
@@ -610,9 +611,9 @@ pub fn discover_root(file_path: &[u8], scope_root: &[u8], unrestricted: bool) ->
         current = parent_dir(current.bytes()) ?? break;
     }
     if bounded || path_within(file_path, scope_root) {
-        return scope_root.text();
+        return scope_root.to_text_lossy();
     }
-    parent_dir(file_path) ?? file_path.text()
+    parent_dir(file_path) ?? file_path.to_text_lossy()
 }
 
 // ---------- positions and URIs ----------
@@ -694,7 +695,7 @@ fn uri_escaped(b: u8) -> bool {
 
 // `file://` + the absolute path, percent-encoding what a URI path segment may not hold.
 pub fn path_to_file_uri(path: &[u8]) -> string {
-    mut out: u8[] = b"file://".copy();
+    mut out: []u8 = b"file://".to_vec();
     for b in path {
         if uri_escaped(b) {
             out.push('%');
@@ -728,7 +729,7 @@ pub fn file_uri_to_path(uri: &[u8]) -> string? {
     if path.len() == 0 {
         return None;
     }
-    mut out := u8[];
+    mut out := []u8();
     mut i: u64 = 0;
     while i < path.len() {
         if (path[i] == '%') && (i + 2 < path.len()) {
@@ -762,12 +763,12 @@ struct Published {
 // of every document ever opened (so a late publication cannot match a reopen), and diagnostics
 // published for the current version of an open document.
 pub struct LspDocState {
-    open: DocVersion[],
-    last: DocVersion[],
-    published: Published[]
+    open: []DocVersion,
+    last: []DocVersion,
+    published: []Published
 }
 
-fn find_doc(docs: &DocVersion[], path: &[u8]) -> u64? {
+fn find_doc(docs: &[DocVersion], path: &[u8]) -> u64? {
     for i, d in docs {
         if d.path.bytes() == path {
             return Some(i);
@@ -778,7 +779,7 @@ fn find_doc(docs: &DocVersion[], path: &[u8]) -> u64? {
 
 impl LspDocState {
     pub fn new() -> LspDocState {
-        LspDocState { open: DocVersion[], last: DocVersion[], published: Published[] }
+        LspDocState { open: []DocVersion(), last: []DocVersion(), published: []Published() }
     }
 
     pub fn open_count(&self) -> u64 {
@@ -814,39 +815,39 @@ impl LspDocState {
     // Notifications that bring the server's copy of `path` to `text` at the next version: a
     // `didClose` for the least recently touched document when the LRU is full, then `didOpen` (or
     // a full-text `didChange` when already open, with clangd's `wantDiagnostics`).
-    pub fn touch(&mut self, path: &[u8], language_id: &[u8], text: &[u8], want_diagnostics: bool) -> json::Value[] {
-        mut out := json::Value[];
+    pub fn touch(&mut self, path: &[u8], language_id: &[u8], text: &[u8], want_diagnostics: bool) -> []json::Value {
+        mut out := []json::Value();
         uri := path_to_file_uri(path);
         was_open := self.is_open(path);
         if !was_open && (self.open.len() >= MAX_OPEN_DOCUMENTS) {
-            oldest := self.open[0].path.text();
-            if let Some(n) = self.close(oldest.bytes()) {
+            oldest := self.open[0].path.to_string();
+            if Some(n) := self.close(oldest.bytes()) {
                 out.push(n);
             }
         }
         mut version: i64 = 1;
-        if let Some(i) = find_doc(&self.last, path) {
+        if Some(i) := find_doc(&self.last, path) {
             version = self.last[i].version + 1;
             self.last[i].version = version;
         } else {
-            self.last.push(DocVersion { path: path.text(), version });
+            self.last.push(DocVersion { path: path.to_text_lossy(), version });
         }
-        if let Some(i) = find_doc(&self.open, path) {
+        if Some(i) := find_doc(&self.open, path) {
             self.open.remove(i);
         }
-        self.open.push(DocVersion { path: path.text(), version });
+        self.open.push(DocVersion { path: path.to_text_lossy(), version });
         self.drop_published(path);
         if !was_open {
             out.push(
                 notification(
                     "textDocument/didOpen",
-                    jobj(json::Member[jm("textDocument", jobj(json::Member[jm("uri", jstr(uri.bytes())), jm("languageId", jstr(language_id)), jm("version", json::Value::Int(version)), jm("text", jstr(text))]))])
+                    jobj([]json::Member[jm("textDocument", jobj([]json::Member[jm("uri", jstr(uri.bytes())), jm("languageId", jstr(language_id)), jm("version", json::Value::Int(version)), jm("text", jstr(text))]))])
                 )
             );
         } else {
-            mut params := json::Member[
-                jm("textDocument", jobj(json::Member[jm("uri", jstr(uri.bytes())), jm("version", json::Value::Int(version))])),
-                jm("contentChanges", json::Value::Array(json::Value[jobj(json::Member[jm("text", jstr(text))])]))
+            mut params := []json::Member[
+                jm("textDocument", jobj([]json::Member[jm("uri", jstr(uri.bytes())), jm("version", json::Value::Int(version))])),
+                jm("contentChanges", json::Value::Array([]json::Value[jobj([]json::Member[jm("text", jstr(text))])]))
             ];
             if want_diagnostics {
                 params.push(jm("wantDiagnostics", json::Value::Bool(true)));
@@ -862,7 +863,7 @@ impl LspDocState {
         self.open.remove(i);
         self.drop_published(path);
         uri := path_to_file_uri(path);
-        Some(notification("textDocument/didClose", jobj(json::Member[jm("textDocument", jobj(json::Member[jm("uri", jstr(uri.bytes()))]))])))
+        Some(notification("textDocument/didClose", jobj([]json::Member[jm("textDocument", jobj([]json::Member[jm("uri", jstr(uri.bytes()))]))])))
     }
 
     // Records a `textDocument/publishDiagnostics` for the current version of an open document. An
@@ -876,7 +877,7 @@ impl LspDocState {
         path := file_uri_to_path(get_str(params, b"uri").bytes()) ?? return None;
         current := self.version(path.bytes()) ?? return None;
         mut versioned := false;
-        if let Some(v) = params.get("version") {
+        if Some(v) := params.get("version") {
             if !v.is_null() {
                 versioned = true;
                 if (v.as_i64() ?? -1) != current {
@@ -910,8 +911,8 @@ impl LspDocState {
 // ---------- workspace diagnostics summarizer ----------
 
 fn severity_rank(sample: &json::Value) -> u64 {
-    if let Some(v) = sample.get("severity") {
-        if let Some(n) = v.as_i64() {
+    if Some(v) := sample.get("severity") {
+        if Some(n) := v.as_i64() {
             return n.u64();
         }
     }
@@ -921,43 +922,43 @@ fn severity_rank(sample: &json::Value) -> u64 {
 fn position_of(item: &json::Value, edge: &str) -> json::Value {
     mut line := json::Value::Null;
     mut character := json::Value::Null;
-    if let Some(range) = item.get("range") {
-        if let Some(p) = range.get(edge) {
-            if let Some(n) = p.get("line") {
+    if Some(range) := item.get("range") {
+        if Some(p) := range.get(edge) {
+            if Some(n) := p.get("line") {
                 if (n.as_i64() ?? -1) >= 0 {
                     line = clone_value(n);
                 }
             }
-            if let Some(n) = p.get("character") {
+            if Some(n) := p.get("character") {
                 if (n.as_i64() ?? -1) >= 0 {
                     character = clone_value(n);
                 }
             }
         }
     }
-    jobj(json::Member[jm("line", line), jm("character", character)])
+    jobj([]json::Member[jm("line", line), jm("character", character)])
 }
 
 struct Tally {
     documents: u64,
     counts: [5]u64,
-    samples: json::Value[]
+    samples: []json::Value
 }
 
 fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally) {
-    mut uri := inherited_uri.text();
-    if let Some(u) = report.get("uri") {
+    mut uri := inherited_uri.to_text_lossy();
+    if Some(u) := report.get("uri") {
         t.documents += 1;
-        if let Some(s) = u.as_str() {
-            uri = s.text();
+        if Some(s) := u.as_str() {
+            uri = s.to_text_lossy();
         }
     }
-    if let Some(items) = report.get("items") {
-        if let Some(list) = items.as_array() {
+    if Some(items) := report.get("items") {
+        if Some(list) := items.as_array() {
             for item in list {
                 if item.get("message").is_some() && item.get("range").is_some() {
                     mut severity: u64 = 0;
-                    if let Some(v) = item.get("severity") {
+                    if Some(v) := item.get("severity") {
                         n := v.as_i64() ?? 0;
                         if (n >= 1) && (n <= 4) {
                             severity = n.u64();
@@ -967,10 +968,10 @@ fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally
                     rank := if severity == 0 { 5 } else { severity };
                     if (t.samples.len() < MAX_REPORT_SAMPLES) || t.samples.iter().any(|s| severity_rank(s) > rank) {
                         sample := jobj(
-                            json::Member[
+                            []json::Member[
                                 jm("uri", jstr(take_chars(uri.bytes(), 1024).bytes())),
                                 jm("severity", if severity == 0 { json::Value::Null } else { jint(severity) }),
-                                jm("range", jobj(json::Member[jm("start", position_of(item, "start")), jm("end", position_of(item, "end"))])),
+                                jm("range", jobj([]json::Member[jm("start", position_of(item, "start")), jm("end", position_of(item, "end"))])),
                                 jm("message", jstr(take_chars(get_str(item, b"message").bytes(), 512).bytes()))
                             ]
                         );
@@ -994,8 +995,8 @@ fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally
             }
         }
     }
-    if let Some(related) = report.get("relatedDocuments") {
-        if let Some(members) = related.as_object() {
+    if Some(related) := report.get("relatedDocuments") {
+        if Some(members) := related.as_object() {
             for m in members {
                 collect_diagnostics(&m.value, m.key.bytes(), t);
             }
@@ -1005,12 +1006,12 @@ fn collect_diagnostics(report: &json::Value, inherited_uri: &[u8], t: &mut Tally
 
 
 fn server_metadata(report: &json::Value) -> json::Value {
-    mut out := json::Member[];
+    mut out := []json::Member();
     for key in ["kind", "unavailable", "partial", "partialReason", "failedDocuments", "documentsScanned", "documentsDiscovered", "compilationContext", "error", "message"] {
-        if let Some(v) = report.get(key) {
+        if Some(v) := report.get(key) {
             text := json::to_text(v);
             if text.len() > 1024 {
-                out.push(jm(key, jobj(json::Member[jm("truncated", json::Value::Bool(true)), jm("detail", jstr(take_chars(text.bytes(), 512).bytes()))])));
+                out.push(jm(key, jobj([]json::Member[jm("truncated", json::Value::Bool(true)), jm("detail", jstr(take_chars(text.bytes(), 512).bytes()))])));
             } else {
                 out.push(jm(key, clone_value(v)));
             }
@@ -1020,13 +1021,13 @@ fn server_metadata(report: &json::Value) -> json::Value {
 }
 
 fn random_uuid() -> string {
-    mut raw := u8[0; 16];
+    mut raw := []u8[0; 16];
     unsafe {
         ffi_sys::borg_csprng(&mut raw);
     }
     raw[6] = (raw[6] & 15) | 64;
     raw[8] = (raw[8] & 63) | 128;
-    mut out := u8[];
+    mut out := []u8();
     for i, b in &raw {
         if (i == 4) || (i == 6) || (i == 8) || (i == 10) {
             out.push('-');
@@ -1037,8 +1038,8 @@ fn random_uuid() -> string {
     out.to_text_lossy()
 }
 
-fn cstring(text: &[u8]) -> u8[] {
-    mut out := text.copy();
+fn cstring(text: &[u8]) -> []u8 {
+    mut out := text.to_vec();
     out.push(0);
     out
 }
@@ -1067,9 +1068,9 @@ pub fn workspace_report_project(report: &json::Value, borg_home: &[u8]) -> LspEr
     if rc != 0 {
         return lsp_error(f"cannot write the full diagnostics report to {path} (errno {0 - rc})".bytes());
     }
-    mut t := Tally { documents: 0, counts: [0; 5], samples: json::Value[] };
-    mut servers := json::Member[];
-    if let Some(members) = report.as_object() {
+    mut t := Tally { documents: 0, counts: [0; 5], samples: []json::Value() };
+    mut servers := []json::Member();
+    if Some(members) := report.as_object() {
         for m in members {
             collect_diagnostics(&m.value, b"", &mut t);
             if servers.len() < MAX_REPORT_SERVERS {
@@ -1083,7 +1084,7 @@ pub fn workspace_report_project(report: &json::Value, borg_home: &[u8]) -> LspEr
     }
     mut truncated := report.len() > MAX_REPORT_SERVERS;
     loop {
-        mut members := json::Member[
+        mut members := []json::Member[
             jm("summarized", json::Value::Bool(true)),
             jm("full_report_path", jstr(path.bytes())),
             jm("full_report_bytes", jint(full.len())),
@@ -1091,7 +1092,7 @@ pub fn workspace_report_project(report: &json::Value, borg_home: &[u8]) -> LspEr
             jm(
                 "diagnostic_counts",
                 jobj(
-                    json::Member[
+                    []json::Member[
                         jm("errors", jint(t.counts[1])),
                         jm("warnings", jint(t.counts[2])),
                         jm("information", jint(t.counts[3])),
@@ -1100,7 +1101,7 @@ pub fn workspace_report_project(report: &json::Value, borg_home: &[u8]) -> LspEr
                     ]
                 )
             ),
-            jm("servers", clone_value(&jobj(servers.iter().map(|m| json::Member { key: m.key.text(), value: clone_value(&m.value) }).collect()))),
+            jm("servers", clone_value(&jobj(servers.iter().map(|m| json::Member { key: m.key.to_string(), value: clone_value(&m.value) }).collect()))),
             jm("samples", clone_value(&json::Value::Array(t.samples.iter().map(|s| clone_value(s)).collect()))),
             jm("instruction", jstr(b"Full diagnostics are preserved in full_report_path. Samples prioritize errors; use targeted lsp_diagnostics or read the file for complete details."))
         ];
@@ -1140,26 +1141,26 @@ pub fn is_lsp_tool(name: &[u8]) -> bool {
 }
 
 // The nine `lsp_*` tools, exactly as Borg 1 declares them.
-pub fn lsp_tool_schemas() -> rt_context::ToolSchema[] {
+pub fn lsp_tool_schemas() -> []rt_context::ToolSchema {
     path_schema := f"{{\"type\":\"object\",\"properties\":{{{PATH_PROPERTY}}},\"required\":[\"path\"],\"additionalProperties\":false}}";
     position_schema := f"{{\"type\":\"object\",\"properties\":{{{PATH_PROPERTY},\"line\":{{\"type\":\"integer\",\"minimum\":1}},\"character\":{{\"type\":\"integer\",\"minimum\":1}}}},\"required\":[\"path\",\"line\",\"character\"],\"additionalProperties\":false}}";
-    rt_context::ToolSchema[
+    []rt_context::ToolSchema[
         schema(
             "lsp_release_idle",
             "Release this session's exclusively leased idle language servers (default 60 seconds without analysis; explicit idle_seconds=0 releases immediately). Skips active/queued requests and servers shared with other live sessions. Does not stop the broker or other workers' tools.",
             "{\"type\":\"object\",\"properties\":{\"idle_seconds\":{\"type\":\"integer\",\"minimum\":0,\"default\":60}},\"additionalProperties\":false}".to_string()
         ),
         schema("lsp_status", "List Borg's supported and currently active session language servers.", "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}".to_string()),
-        schema("lsp_diagnostics", "Read current language-server diagnostics for a source file. Trusted sessions may use an absolute path in another local project; starts the matching server lazily.", path_schema.text()),
+        schema("lsp_diagnostics", "Read current language-server diagnostics for a source file. Trusted sessions may use an absolute path in another local project; starts the matching server lazily.", path_schema.to_string()),
         schema(
             "lsp_workspace_diagnostics",
             "Read diagnostics across active language-server workspaces. An optional source path starts and prioritizes its workspace; trusted sessions may name another local project. Document walks skip ignored, generated and vendored trees. Check partial and unavailable reports before treating results as clean.",
             "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional representative source file. Omit it to query already-active language-server workspaces.\"}},\"additionalProperties\":false}".to_string()
         ),
-        schema("lsp_hover", "Read language-server hover/type information at a one-based source position. Trusted sessions may use an absolute path in another local project.", position_schema.text()),
-        schema("lsp_definition", "Find the definition at a one-based source position. Trusted sessions may use an absolute path in another local project.", position_schema.text()),
-        schema("lsp_references", "Find references, including the declaration, at a one-based source position. Trusted sessions may use an absolute path in another local project.", position_schema.text()),
-        schema("lsp_document_symbols", "List language-server symbols in a source file. Trusted sessions may use an absolute path in another local project.", path_schema.text()),
+        schema("lsp_hover", "Read language-server hover/type information at a one-based source position. Trusted sessions may use an absolute path in another local project.", position_schema.to_string()),
+        schema("lsp_definition", "Find the definition at a one-based source position. Trusted sessions may use an absolute path in another local project.", position_schema.to_string()),
+        schema("lsp_references", "Find references, including the declaration, at a one-based source position. Trusted sessions may use an absolute path in another local project.", position_schema.to_string()),
+        schema("lsp_document_symbols", "List language-server symbols in a source file. Trusted sessions may use an absolute path in another local project.", path_schema.to_string()),
         schema("lsp_workspace_symbols", "Search symbols across active language-server workspaces.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"maxLength\":512}},\"required\":[\"query\"],\"additionalProperties\":false}".to_string())
     ]
 }

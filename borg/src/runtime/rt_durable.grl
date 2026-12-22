@@ -118,8 +118,8 @@ fn kind_of(code: i32) -> ErrorKind {
 // A store status as a `BorgError` whose subject is the operation; the message keeps the code
 // and any underlying OS/SQLite diagnostic from `borg_store_last_error`.
 fn store_error(op: &str, code: i32) -> BorgError {
-    text := ffi_store::strerror(code).text();
-    detail := ffi_store::last_error().text();
+    text := ffi_store::strerror(code).to_text_lossy();
+    detail := ffi_store::last_error().to_text_lossy();
     message := if detail.len() > 0 {
         f"{text}: {detail} (borg_store {code})"
     } else {
@@ -143,24 +143,24 @@ fn proto_error(what: &str) -> BorgError {
 
 // ---- C strings and record decoding ------------------------------------------------------------
 
-fn cs(text: &[u8]) -> u8[] {
+fn cs(text: &[u8]) -> []u8 {
     ffi_store::cstring(text)
 }
 
-fn session_cs(session: &SessionId) -> u8[] {
+fn session_cs(session: &SessionId) -> []u8 {
     cs(session.uuid.format().bytes())
 }
 
-fn turn_cs(turn: TurnId) -> u8[] {
+fn turn_cs(turn: TurnId) -> []u8 {
     cs(f"{turn.u64()}".bytes())
 }
 
 fn parse_session(text: &[u8]) -> BorgError!SessionId {
-    match Uuid::parse(&text.text()) {
-        id: Uuid => {
+    match Uuid::parse(&text.to_text_lossy()) {
+        Ok(id) => {
             return SessionId { uuid: id };
         },
-        borg_types::ParseError => {
+        Err(_) => {
             return corrupt("session id");
         }
     }
@@ -192,8 +192,8 @@ $copy struct Span {
 }
 
 // Splits a result buffer into its length-prefixed records.
-fn records(buf: &[u8]) -> BorgError!Span[] {
-    mut out: Span[] = [];
+fn records(buf: &[u8]) -> BorgError![]Span {
+    mut out: []Span = [];
     mut pos: u64 = 0;
     while pos < buf.len() {
         if pos + 4 > buf.len() {
@@ -239,23 +239,23 @@ impl<a> Cursor<a> {
     }
 
     // `None` for SQL NULL.
-    fn field(&mut self) -> u8[]? {
+    fn field(&mut self) -> ([]u8)? {
         n := self.uint(4);
         if self.bad || n == NULL_LEN || !self.fits(n) {
             return None;
         }
-        mut out := u8[];
+        mut out := []u8();
         out.append(self.buf[self.pos..self.pos + n]);
         self.pos += n;
         Some(out)
     }
 
-    fn blob(&mut self) -> u8[] {
-        self.field() ?? u8[]
+    fn blob(&mut self) -> []u8 {
+        self.field() ?? []u8()
     }
 
     fn str(&mut self) -> string {
-        self.blob().text()
+        self.blob().to_text_lossy()
     }
 
     fn done(&self) -> bool {
@@ -263,13 +263,13 @@ impl<a> Cursor<a> {
     }
 }
 
-fn put_u32(out: &mut u8[], v: u64) {
+fn put_u32(out: &mut []u8, v: u64) {
     for i in 4 {
         out.push((v >> (8 * i)).wrap_u8());
     }
 }
 
-fn put_bytes(out: &mut u8[], v: &[u8]) {
+fn put_bytes(out: &mut []u8, v: &[u8]) {
     put_u32(out, v.len());
     out.append(v);
 }
@@ -293,7 +293,7 @@ pub struct SessionInfo {
 }
 
 pub struct SessionPage {
-    pub sessions: SessionInfo[],
+    pub sessions: []SessionInfo,
     // Pass as `after_catalog_seq` for the next page.
     pub next_after: u64,
     pub more: bool
@@ -304,11 +304,11 @@ pub struct Event {
     pub kind: u32,
     pub created_ms: i64,
     pub turn: TurnId?,
-    pub payload: u8[]
+    pub payload: []u8
 }
 
 struct EventPage {
-    pub events: Event[],
+    pub events: []Event,
     pub next_after: Seq,
     pub more: bool
 }
@@ -317,12 +317,12 @@ pub struct CommandReply {
     pub seq: Seq,
     pub status: i32,
     pub duplicate: bool,
-    pub reply: u8[]
+    pub reply: []u8
 }
 
 pub struct Snapshot {
     pub seq: Seq,
-    pub bytes: u8[]
+    pub bytes: []u8
 }
 
 $copy pub struct BlobInfo {
@@ -337,10 +337,10 @@ pub struct Device {
     pub device_id: string,
     pub name: string,
     pub suite_id: i32,
-    pub root_slh_pub: u8[],
-    pub root_cert: u8[],
-    pub ed25519_pub: u8[],
-    pub mldsa_pub: u8[],
+    pub root_slh_pub: []u8,
+    pub root_cert: []u8,
+    pub ed25519_pub: []u8,
+    pub mldsa_pub: []u8,
     pub psk_keychain_ref: string,
     pub role: string,
     pub revoked: bool,
@@ -378,7 +378,7 @@ pub struct UndoRecord {
     pub turn: TurnId,
     pub journal_seq: Seq,
     pub active: bool,
-    pub manifest: u8[]
+    pub manifest: []u8
 }
 
 struct UndoSaved {
@@ -406,7 +406,7 @@ fn parse_session_record(rec: &[u8]) -> BorgError!SessionInfo {
         return corrupt("SESSION");
     }
     mut parent_id: SessionId? = None;
-    if let Some(p) = parent {
+    if Some(p) := parent {
         if p.len() > 0 {
             parent_id = Some(parse_session(&p)?);
         }
@@ -434,7 +434,7 @@ fn parse_event(rec: &[u8]) -> BorgError!Event {
     kind := c.uint(4).wrap_u32();
     created := c.uint(8).wrap_i64();
     mut turn: TurnId? = None;
-    if let Some(t) = c.field() {
+    if Some(t) := c.field() {
         turn = parse_turn(&t);
     }
     payload := c.blob();
@@ -524,11 +524,11 @@ impl DurableStore {
             why := describe_errno(mrc);
             return BorgError::about(
                 .Io,
-                &dir.text(),
+                &dir.to_text_lossy(),
                 &f"cannot create store directory: {why}"
             );
         }
-        base := dir.text();
+        base := dir.to_text_lossy();
         db := cs(f"{base}/journal.db".bytes());
         search := cs(f"{base}/search.db".bytes());
         blobs := cs(f"{base}/blobs".bytes());
@@ -574,7 +574,7 @@ impl DurableStore {
         if self.handle == 0 {
             return "".to_string();
         }
-        mut buf := u8[0; 512];
+        mut buf := []u8[0; 512];
         mut len := ffi_store::SizeOut { val: 0 };
         rc := unsafe { ffi_store::borg_store_degraded_reason(self.handle, &mut buf, &mut len) };
         if (rc != ffi_store::BORG_OK) || (len.val == 0) {
@@ -619,8 +619,8 @@ impl DurableStore {
         model: &str
     ) -> BorgError!u64 {
         sid := session_cs(session);
-        mut parent_c := u8[];
-        if let Some(p) = parent {
+        mut parent_c := []u8();
+        if Some(p) := parent {
             parent_c = session_cs(p);
         }
         team := cs(team_path.bytes());
@@ -731,7 +731,7 @@ impl DurableStore {
         sid := session_cs(session);
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             rc := unsafe { ffi_store::borg_store_get_session(self.handle, sid.cstr(), &mut buf, &mut len) };
             if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
@@ -754,7 +754,7 @@ impl DurableStore {
     pub fn list_sessions(&self, after_catalog_seq: u64, max_rows: u32) -> BorgError!SessionPage {
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             mut count := ffi_store::U32Out { val: 0 };
             mut rc: i32 = 0;
@@ -815,7 +815,7 @@ impl DurableStore {
         sid := session_cs(session);
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut seq := ffi_store::SizeOut { val: 0 };
             mut len := ffi_store::SizeOut { val: 0 };
             mut rc: i32 = 0;
@@ -835,7 +835,7 @@ impl DurableStore {
             if rc != ffi_store::BORG_OK {
                 return store_error("get_snapshot", rc);
             }
-            mut bytes := u8[];
+            mut bytes := []u8();
             bytes.append(buf[0..len.val]);
             return Snapshot { seq: Seq(seq.val), bytes };
         }
@@ -852,8 +852,8 @@ impl DurableStore {
         durable: bool
     ) -> BorgError!Seq {
         sid := session_cs(session);
-        mut tc := u8[];
-        if let Some(t) = turn {
+        mut tc := []u8();
+        if Some(t) := turn {
             tc = turn_cs(t);
         }
         mut barrier: i32 = 0;
@@ -894,7 +894,7 @@ impl DurableStore {
         sid := session_cs(session);
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             mut count := ffi_store::U32Out { val: 0 };
             mut rc: i32 = 0;
@@ -944,7 +944,7 @@ impl DurableStore {
         sid := session_cs(session);
         mut cap: u64 = if max_rows > 16 { 524288 } else { INITIAL_CAP };
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             mut count := ffi_store::U32Out { val: 0 };
             mut rc: i32 = 0;
@@ -997,8 +997,8 @@ impl DurableStore {
     ) -> BorgError!CommandReply {
         key := cs(idempotency_key.bytes());
         sid := session_cs(session);
-        mut tc := u8[];
-        if let Some(t) = turn {
+        mut tc := []u8();
+        if Some(t) := turn {
             tc = turn_cs(t);
         }
         mut cap := INITIAL_CAP;
@@ -1006,7 +1006,7 @@ impl DurableStore {
             cap = reply.len();
         }
         loop {
-            mut out := u8[0; cap];
+            mut out := []u8[0; cap];
             mut out_len := ffi_store::SizeOut { val: 0 };
             mut res: ffi_store::BorgCommitResult;
             mut rc: i32 = 0;
@@ -1037,7 +1037,7 @@ impl DurableStore {
                 cap = out_len.val;
                 continue;
             }
-            mut cached := u8[];
+            mut cached := []u8();
             cached.append(out[0..out_len.val]);
             return CommandReply {
                 seq: Seq(res.seq),
@@ -1058,15 +1058,15 @@ impl DurableStore {
         if rc != ffi_store::BORG_OK {
             return store_error("put_blob", rc);
         }
-        ffi_store::until_nul(&hex.hex).text()
+        ffi_store::until_nul(&hex.hex).to_text_lossy()
     }
 
     // Verified bytes (`Internal` on a SHA-256 mismatch, `NotFound` when absent).
-    pub fn get_blob(&self, sha256: &str) -> BorgError!u8[] {
+    pub fn get_blob(&self, sha256: &str) -> BorgError![]u8 {
         key := cs(sha256.bytes());
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             rc := unsafe { ffi_store::borg_store_get_blob(self.handle, key.cstr(), &mut buf, &mut len) };
             if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
@@ -1076,7 +1076,7 @@ impl DurableStore {
             if rc != ffi_store::BORG_OK {
                 return store_error("get_blob", rc);
             }
-            mut out := u8[];
+            mut out := []u8();
             out.append(buf[0..len.val]);
             return out;
         }
@@ -1141,7 +1141,7 @@ impl DurableStore {
         id := cs(device_id.bytes());
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             rc := unsafe { ffi_store::borg_store_get_device(self.handle, id.cstr(), &mut buf, &mut len) };
             if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
@@ -1160,14 +1160,14 @@ impl DurableStore {
         }
     }
 
-    pub fn list_devices(&self, include_revoked: bool) -> BorgError!Device[] {
+    pub fn list_devices(&self, include_revoked: bool) -> BorgError![]Device {
         mut flag: i32 = 0;
         if include_revoked {
             flag = 1;
         }
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             mut count := ffi_store::U32Out { val: 0 };
             mut rc: i32 = 0;
@@ -1188,7 +1188,7 @@ impl DurableStore {
                 return store_error("list_devices", rc);
             }
             body := buf[0..len.val];
-            mut out: Device[] = [];
+            mut out: []Device = [];
             for s in records(body)? {
                 out.push(parse_device(body[s.start..s.end])?);
             }
@@ -1217,15 +1217,15 @@ impl DurableStore {
     }
 
     // Up to `limit` hits for an FTS5 MATCH query, best (lowest bm25) first.
-    pub fn search(&self, query: &str, session: (&SessionId)?, limit: u32) -> BorgError!SearchHit[] {
+    pub fn search(&self, query: &str, session: (&SessionId)?, limit: u32) -> BorgError![]SearchHit {
         q := cs(query.bytes());
-        mut sc := u8[];
-        if let Some(s) = session {
+        mut sc := []u8();
+        if Some(s) := session {
             sc = session_cs(s);
         }
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             mut count := ffi_store::U32Out { val: 0 };
             mut rc: i32 = 0;
@@ -1254,7 +1254,7 @@ impl DurableStore {
                 return store_error("search", rc);
             }
             body := buf[0..len.val];
-            mut out: SearchHit[] = [];
+            mut out: []SearchHit = [];
             for s in records(body)? {
                 out.push(parse_hit(body[s.start..s.end])?);
             }
@@ -1285,7 +1285,7 @@ impl DurableStore {
         }
         FileImage {
             existed: existed.val != 0,
-            sha256: ffi_store::until_nul(&hex.hex).text(),
+            sha256: ffi_store::until_nul(&hex.hex).to_text_lossy(),
             mode: mode.val,
         }
     }
@@ -1324,13 +1324,13 @@ impl DurableStore {
         if rc == ffi_store::BORG_ERR_CONFLICT {
             return FileProbe {
                 matches: false,
-                current_sha256: ffi_store::until_nul(&cur.hex).text(),
+                current_sha256: ffi_store::until_nul(&cur.hex).to_text_lossy(),
             };
         }
         if rc != ffi_store::BORG_OK {
             return store_error("restore_file_checked", rc);
         }
-        FileProbe { matches: true, current_sha256: ffi_store::until_nul(&cur.hex).text() }
+        FileProbe { matches: true, current_sha256: ffi_store::until_nul(&cur.hex).to_text_lossy() }
     }
 
     // Side-effect-free CAS check: restoring the expected content over itself with mode 0 is a
@@ -1370,11 +1370,11 @@ impl DurableStore {
     }
 
     // Checkpoints in ascending id order, read from the WAL.
-    pub fn list_undo_checkpoints(&self, session: &SessionId) -> BorgError!UndoRecord[] {
+    pub fn list_undo_checkpoints(&self, session: &SessionId) -> BorgError![]UndoRecord {
         sid := session_cs(session);
         mut cap := INITIAL_CAP;
         loop {
-            mut buf := u8[0; cap];
+            mut buf := []u8[0; cap];
             mut len := ffi_store::SizeOut { val: 0 };
             mut count := ffi_store::U32Out { val: 0 };
             mut rc: i32 = 0;
@@ -1395,7 +1395,7 @@ impl DurableStore {
                 return store_error("list_undo_checkpoints", rc);
             }
             body := buf[0..len.val];
-            mut out: UndoRecord[] = [];
+            mut out: []UndoRecord = [];
             for s in records(body)? {
                 out.push(parse_undo(body[s.start..s.end])?);
             }
@@ -1466,7 +1466,7 @@ impl ReplayClass {
 }
 
 fn class_from_wire(text: &[u8], pre_snapshot: &[u8]) -> ReplayClass? {
-    match text.text() {
+    match text.to_text_lossy() {
         "pure" => {
             return Some(.Pure);
         },
@@ -1519,7 +1519,7 @@ pub fn process_identity(pid: i32) -> ProcessIdentity? {
         ProcessIdentity {
             pid,
             start_ticks: ticks.val,
-            boot_id: ffi_store::until_nul(&boot.id).text(),
+            boot_id: ffi_store::until_nul(&boot.id).to_text_lossy(),
         }
     )
 }
@@ -1537,10 +1537,10 @@ pub struct EffectHandle {
 
 fn advance(state: &EffectState, ev: &EffectEvent) -> BorgError!EffectState {
     match state.next(ev) {
-        s: EffectState => {
+        Ok(s) => {
             return s;
         },
-        e: TransitionError => {
+        Err(e) => {
             return transition_error(&e);
         }
     }
@@ -1616,7 +1616,7 @@ pub fn effect_mark_executing_as(
     mut proc: ProcId? = None;
     mut pid: i32 = 0;
     mut ticks: u64 = 0;
-    mut boot := u8[];
+    mut boot := []u8();
     match &child {
         Some(c) => {
             proc = Some(ProcId(c.pid.u32()));
@@ -1725,7 +1725,7 @@ pub struct RecoveredEffect {
     pub live: ProcessIdentity?,
     // The store's own (pid, start_ticks, boot_id) liveness verdict.
     pub store_alive: bool,
-    pub pre_snapshot: u8[]
+    pub pre_snapshot: []u8
 }
 
 fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
@@ -1751,7 +1751,7 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
     key := EffectKey { seq: Seq(intent_seq), idempotent: replay.idempotent() };
     mut recorded: ProcessIdentity? = None;
     mut fsm := EffectState::IntentLogged(key);
-    if state.text() == "executing" {
+    if state.to_text_lossy() == "executing" {
         mut proc: ProcId? = None;
         if pid > 0 {
             proc = Some(ProcId(pid.u32()));
@@ -1820,14 +1820,14 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
 pub fn reconcile_inflight(
     store: &DurableStore,
     session: (&SessionId)?
-) -> BorgError!RecoveredEffect[] {
-    mut sc := u8[];
-    if let Some(s) = session {
+) -> BorgError![]RecoveredEffect {
+    mut sc := []u8();
+    if Some(s) := session {
         sc = session_cs(s);
     }
     mut cap := INITIAL_CAP;
     loop {
-        mut buf := u8[0; cap];
+        mut buf := []u8[0; cap];
         mut len := ffi_store::SizeOut { val: 0 };
         mut count := ffi_store::U32Out { val: 0 };
         mut rc: i32 = 0;
@@ -1852,7 +1852,7 @@ pub fn reconcile_inflight(
             return store_error("recover_inflight", rc);
         }
         body := buf[0..len.val];
-        mut out: RecoveredEffect[] = [];
+        mut out: []RecoveredEffect = [];
         for s in records(body)? {
             out.push(recover_one(body[s.start..s.end])?);
         }
@@ -1898,10 +1898,10 @@ impl DurableLease {
         }
         ttl := ttl_ms.i64();
         match HeldLease::acquire(key, LeaseToken(token.val), fence, expires.val.i64() - ttl, ttl) {
-            held: HeldLease => {
+            Ok(held) => {
                 return DurableLease { owner: owner.to_string(), ttl_ms, held };
             },
-            e: TransitionError => {
+            Err(e) => {
                 return transition_error(&e);
             }
         }
@@ -1929,10 +1929,10 @@ impl DurableLease {
         }
         ttl := self.ttl_ms.i64();
         match self.held.renew(token, expires.val.i64() - ttl, ttl) {
-            held: HeldLease => {
+            Ok(held) => {
                 return DurableLease { owner: self.owner, ttl_ms: self.ttl_ms, held };
             },
-            e: TransitionError => {
+            Err(e) => {
                 return transition_error(&e);
             }
         }
@@ -1992,12 +1992,12 @@ fn encode_frame(
     turn: TurnId,
     block: &Block,
     created_ms: u64
-) -> BorgError!u8[] {
+) -> BorgError![]u8 {
     match borg_types::encode_commit_at(session, block_id, seq, turn, block, created_ms) {
-        frame: u8[] => {
+        Ok(frame) => {
             return frame;
         },
-        borg_proto::Status => {
+        Err(_) => {
             return proto_error("encode RenderBlockCommit");
         }
     }
@@ -2005,7 +2005,7 @@ fn encode_frame(
 
 fn decode_frame<a>(frame: &a [u8]) -> BorgError!JournalBlock {
     match borg_proto::RenderBlockCommit::decode(borg_proto::Lane::L1Focused.u8().u64(), frame) {
-        c: borg_proto::RenderBlockCommit<a> => {
+        Ok(c) => {
             return JournalBlock {
                 seq: Seq(c.seq()),
                 turn: TurnId(c.turn_id()),
@@ -2014,7 +2014,7 @@ fn decode_frame<a>(frame: &a [u8]) -> BorgError!JournalBlock {
                 created_ms: c.created_at_ms(),
             };
         },
-        borg_proto::Status => {
+        Err(_) => {
             return proto_error("decode RenderBlockCommit");
         }
     }
@@ -2050,8 +2050,8 @@ pub fn read_blocks(
     store: &DurableStore,
     session: &SessionId,
     after: Seq
-) -> BorgError!JournalBlock[] {
-    mut out: JournalBlock[] = [];
+) -> BorgError![]JournalBlock {
+    mut out: []JournalBlock = [];
     mut cursor := after;
     loop {
         page := store.read_event_kinds(session, cursor, EV_RENDER_BLOCK_COMMIT, EV_RENDER_BLOCK_COMMIT, 512)?;
@@ -2073,8 +2073,8 @@ pub fn read_blocks(
 }
 
 // The snapshot blob: magic, count, then length-prefixed RenderBlockCommit frames.
-fn encode_snapshot(session: &SessionId, blocks: &JournalBlock[]) -> BorgError!u8[] {
-    mut out := u8[];
+fn encode_snapshot(session: &SessionId, blocks: &[JournalBlock]) -> BorgError![]u8 {
+    mut out := []u8();
     put_u32(&mut out, SNAPSHOT_MAGIC.u64());
     put_u32(&mut out, blocks.len());
     for b in blocks {
@@ -2084,14 +2084,14 @@ fn encode_snapshot(session: &SessionId, blocks: &JournalBlock[]) -> BorgError!u8
     out
 }
 
-fn decode_snapshot(bytes: &[u8]) -> BorgError!JournalBlock[] {
+fn decode_snapshot(bytes: &[u8]) -> BorgError![]JournalBlock {
     mut c := Cursor::new(bytes);
     magic := c.uint(4);
     count := c.uint(4);
     if c.bad || magic != SNAPSHOT_MAGIC.u64() {
         return corrupt("session snapshot");
     }
-    mut out: JournalBlock[] = [];
+    mut out: []JournalBlock = [];
     for _ in count {
         frame := c.field() ?? return corrupt("session snapshot frame");
         out.push(decode_frame(&frame)?);
@@ -2106,7 +2106,7 @@ fn decode_snapshot(bytes: &[u8]) -> BorgError!JournalBlock[] {
 pub struct RawJournalBlock {
     pub seq: Seq,
     pub created_ms: u64,
-    pub frame: u8[]
+    pub frame: []u8
 }
 
 pub fn decode_raw_block(raw: &RawJournalBlock) -> BorgError!JournalBlock {
@@ -2120,14 +2120,14 @@ pub fn decode_raw_block(raw: &RawJournalBlock) -> BorgError!JournalBlock {
     b
 }
 
-fn decode_raw_snapshot(bytes: &[u8]) -> BorgError!RawJournalBlock[] {
+fn decode_raw_snapshot(bytes: &[u8]) -> BorgError![]RawJournalBlock {
     mut c := Cursor::new(bytes);
     magic := c.uint(4);
     count := c.uint(4);
     if c.bad || magic != SNAPSHOT_MAGIC.u64() {
         return corrupt("session snapshot");
     }
-    mut out: RawJournalBlock[] = [];
+    mut out: []RawJournalBlock = [];
     for _ in count {
         frame := c.field() ?? return corrupt("session snapshot frame");
         out.push(RawJournalBlock { seq: Seq(0), created_ms: 0, frame });
@@ -2140,15 +2140,15 @@ fn decode_raw_snapshot(bytes: &[u8]) -> BorgError!RawJournalBlock[] {
 
 // Raw journaled RenderBlockCommit frames for a session (snapshot + tail), avoiding full
 // Cap'n Proto decode + struct allocation when callers can rewrite frames into SnapshotChunks.
-pub fn restore_raw_block_frames(store: &DurableStore, session: &SessionId) -> BorgError!RawJournalBlock[] {
-    mut out: RawJournalBlock[] = [];
+pub fn restore_raw_block_frames(store: &DurableStore, session: &SessionId) -> BorgError![]RawJournalBlock {
+    mut out: []RawJournalBlock = [];
     mut base := Seq(0);
     match store.get_snapshot(session) {
-        s: Snapshot => {
+        Ok(s) => {
             out = decode_raw_snapshot(&s.bytes)?;
             base = s.seq;
         },
-        e: BorgError => {
+        Err(e) => {
             if e.kind != .NotFound {
                 return e;
             }
@@ -2171,15 +2171,15 @@ pub fn restore_raw_block_frames(store: &DurableStore, session: &SessionId) -> Bo
 }
 
 // The session's blocks: the stored snapshot plus every block journaled after it.
-pub fn restore_blocks(store: &DurableStore, session: &SessionId) -> BorgError!JournalBlock[] {
-    mut blocks: JournalBlock[] = [];
+pub fn restore_blocks(store: &DurableStore, session: &SessionId) -> BorgError![]JournalBlock {
+    mut blocks: []JournalBlock = [];
     mut base := Seq(0);
     match store.get_snapshot(session) {
-        s: Snapshot => {
+        Ok(s) => {
             blocks = decode_snapshot(&s.bytes)?;
             base = s.seq;
         },
-        e: BorgError => {
+        Err(e) => {
             if e.kind != .NotFound {
                 return e;
             }

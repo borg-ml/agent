@@ -56,7 +56,7 @@ fn parse_i32_dec(s: &[u8]) -> i32? {
     return Some(v.i32());
 }
 
-pub fn parse_cli_args(args: &string[]) -> CliErr!DisplayArgs {
+pub fn parse_cli_args(args: &[string]) -> CliErr!DisplayArgs {
     if args.len() >= 1 && args[0].bytes() == b"--version" {
         return DisplayArgs {
             show_version: true,
@@ -75,14 +75,14 @@ pub fn parse_cli_args(args: &string[]) -> CliErr!DisplayArgs {
         flag := args[i].bytes();
         i += 1;
         if i >= args.len() {
-            return CliErr { msg: f"{flag.text()} needs a value" };
+            return CliErr { msg: f"{flag.to_text_lossy()} needs a value" };
         }
         val := args[i].bytes();
         i += 1;
         if flag == b"--socket" {
-            socket = Some(val.text());
+            socket = Some(val.to_text_lossy());
         } else if flag == b"--control" {
-            control = Some(val.text());
+            control = Some(val.to_text_lossy());
         } else if flag == b"--size" {
             mut x_pos: i64 = -1;
             mut j: u64 = 0;
@@ -102,10 +102,10 @@ pub fn parse_cli_args(args: &string[]) -> CliErr!DisplayArgs {
             height = h;
         } else if flag == b"--render-node" {
             if val != b"auto" {
-                render_node = Some(val.text());
+                render_node = Some(val.to_text_lossy());
             }
         } else {
-            return CliErr { msg: f"unknown argument {flag.text()}" };
+            return CliErr { msg: f"unknown argument {flag.to_text_lossy()}" };
         }
     }
 
@@ -130,7 +130,7 @@ pub fn parse_cli_args(args: &string[]) -> CliErr!DisplayArgs {
 struct CtrlConn {
     fd: i64,
     owner: bool,
-    buf: u8[]
+    buf: []u8
 }
 
 fn setup_signalfd() -> i32 {
@@ -162,7 +162,7 @@ fn write_all_fd(fd: i32, data: &[u8]) -> bool {
             continue;
         }
         if err == EAGAIN {
-            mut dummy := u8[];
+            mut dummy := []u8();
             unsafe { c_poll(dummy.cptr_mut(), 0, 1); }
             continue;
         }
@@ -171,7 +171,7 @@ fn write_all_fd(fd: i32, data: &[u8]) -> bool {
     return true;
 }
 
-fn push_pollfd(buf: &mut u8[], fd: i32) {
+fn push_pollfd(buf: &mut []u8, fd: i32) {
     // struct pollfd { int fd; short events; short revents; } = 8 bytes
     u := fd.u32();
     buf.push((u & 0xff).u8());
@@ -203,8 +203,8 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
     mut state := match display_compositor::CompositorState::create(
         &args.socket, args.width, args.height, &args.render_node
     ) {
-        s: display_compositor::CompositorState => s,
-        e: display_compositor::CompErr => {
+        Ok(s) => s,
+        Err(e) => {
             unsafe { ffi_display::c_close(sig_fd); }
             return CliErr { msg: e.msg };
         }
@@ -226,13 +226,13 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
 
     // Emit the single readiness JSON line on stdout, flushed immediately.
     ready := display_control::build_readiness_json(&state, &args.socket, &args.control);
-    mut ready_line := u8[];
+    mut ready_line := []u8();
     for b in ready.bytes() { ready_line.push(b); }
     ready_line.push(b'\n');
     _ := write_all_fd(1, &ready_line);
 
     wl_fd := unsafe { ffi_display::bd_wl_get_fd(state.wl) };
-    mut conns := CtrlConn[];
+    mut conns := []CtrlConn();
     mut owner_claimed := false;
     mut next_tick_ms := unsafe { ffi_sys::borg_mono_ms() } + 16;
 
@@ -247,7 +247,7 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
         }
 
         // pollfd order: [0]=wl_fd, [1]=sig_fd, [2]=listen_fd, [3..]=conns
-        mut pfds := u8[];
+        mut pfds := []u8();
         push_pollfd(&mut pfds, wl_fd);
         push_pollfd(&mut pfds, sig_fd);
         push_pollfd(&mut pfds, listen_fd.i32());
@@ -280,7 +280,7 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
                     unsafe { ffi_sys::borg_ipc_set_nonblocking(cfd.val, 1); }
                     is_owner := !owner_claimed;
                     owner_claimed = true;
-                    conns.push(CtrlConn { fd: cfd.val, owner: is_owner, buf: u8[] });
+                    conns.push(CtrlConn { fd: cfd.val, owner: is_owner, buf: []u8() });
                 }
             }
             // Existing control connections (only indices present in pfds before accept)
@@ -318,13 +318,13 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
                             }
                             if nl_pos < 0 { break; }
                             nl_u := nl_pos.u64();
-                            mut line := u8[];
+                            mut line := []u8();
                             mut li: u64 = 0;
                             while li < nl_u {
                                 line.push(conns[ci].buf[li]);
                                 li += 1;
                             }
-                            mut rem := u8[];
+                            mut rem := []u8();
                             mut ri := nl_u + 1;
                             while ri < conns[ci].buf.len() {
                                 rem.push(conns[ci].buf[ri]);
@@ -333,7 +333,7 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
                             conns[ci].buf = rem;
 
                             reply := display_control::handle_request_line(&mut state, &line);
-                            mut out_bytes := u8[];
+                            mut out_bytes := []u8();
                             for b in reply.bytes() { out_bytes.push(b); }
                             out_bytes.push(b'\n');
                             if !write_all_fd(conns[ci].fd.i32(), &out_bytes) {
@@ -356,10 +356,10 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
                 ci += 1;
             }
             if closed_any {
-                mut live := CtrlConn[];
+                mut live := []CtrlConn();
                 for c in &conns {
                     if c.fd >= 0 {
-                        live.push(CtrlConn { fd: c.fd, owner: c.owner, buf: c.buf.copy() });
+                        live.push(CtrlConn { fd: c.fd, owner: c.owner, buf: c.buf.clone() });
                     }
                 }
                 conns = live;
@@ -390,15 +390,15 @@ fn run_compositor(args: &DisplayArgs) -> CliErr!() {
 
 fn main() {
     raw_args := env::args();
-    mut cli_args := string[];
+    mut cli_args := []string();
     mut i: u64 = 1;
     while i < raw_args.len() {
-        cli_args.push(raw_args[i].bytes().text());
+        cli_args.push(raw_args[i].bytes().to_text_lossy());
         i += 1;
     }
     args := match parse_cli_args(&cli_args) {
-        a: DisplayArgs => a,
-        e: CliErr => {
+        Ok(a) => a,
+        Err(e) => {
             msg := f"borg-display: {e.msg}";
             ffi_display::eprint_line(msg.bytes());
             process::exit(1);
@@ -410,8 +410,8 @@ fn main() {
         return;
     }
     match run_compositor(&args) {
-        _: () => {},
-        e: CliErr => {
+        Ok(_) => {},
+        Err(e) => {
             msg := f"borg-display: {e.msg}";
             ffi_display::eprint_line(msg.bytes());
             process::exit(1);

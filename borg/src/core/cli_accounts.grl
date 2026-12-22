@@ -27,16 +27,16 @@ resets require --confirm and cannot be undone.";
 // on the invoking shell's command line is relative to that shell.
 pub fn auth_path_for_daemon(path: &[u8]) -> string {
     if path.len() == 0 { return "".to_string(); }
-    if fs::path(path).is_absolute() { return path.text(); }
+    if fs::path(path).is_absolute() { return path.to_text_lossy(); }
     match fs::current_dir() {
-        p: fs::Path => { return fs::join(&p.bytes, path).bytes.text(); },
-        e: fs::Error => {}
+        Ok(p) => { return fs::join(&p.bytes, path).bytes.to_text_lossy(); },
+        Err(e) => {}
     }
-    path.text()
+    path.to_text_lossy()
 }
 
 pub struct CliArgs {
-    pub positionals: string[],
+    pub positionals: []string,
     pub json: bool,
     pub kind: string,
     pub id: string,
@@ -90,7 +90,7 @@ fn bool_at(v: &json::Value, key: &str) -> bool {
     false
 }
 
-fn join(parts: &string[], sep: &str) -> string {
+fn join(parts: &[string], sep: &str) -> string {
     mut out := "".to_string();
     for p in parts {
         if out.len() > 0 { out.append(sep); }
@@ -123,12 +123,12 @@ pub fn parse_strategy(text: &str) -> string {
     "".to_string()
 }
 
-pub fn parse_args(rest: &u8[][]) -> CliArgs {
-    mut out := CliArgs { positionals: string[], json: false, kind: "".to_string(), id: "".to_string(), confirm: false, help: false, error: "".to_string() };
+pub fn parse_args(rest: &[[]u8]) -> CliArgs {
+    mut out := CliArgs { positionals: []string(), json: false, kind: "".to_string(), id: "".to_string(), confirm: false, help: false, error: "".to_string() };
     mut literal := false;
     mut i: u64 = 0;
     while i < rest.len() {
-        a := rest[i].text();
+        a := rest[i].to_text_lossy();
         i += 1;
         if literal {
             out.positionals.push(a);
@@ -165,7 +165,7 @@ pub fn parse_args(rest: &u8[][]) -> CliArgs {
                 out.error = "--kind needs subscription or api_key".to_string();
                 return out;
             }
-            kind_value = rest[i].text();
+            kind_value = rest[i].to_text_lossy();
             i += 1;
             have_kind = true;
         } else if a.starts_with("--kind=") {
@@ -188,7 +188,7 @@ pub fn parse_args(rest: &u8[][]) -> CliArgs {
                 out.error = "--id needs a reset id".to_string();
                 return out;
             }
-            id_value = rest[i].text();
+            id_value = rest[i].to_text_lossy();
             i += 1;
             have_id = true;
         } else if a.starts_with("--id=") {
@@ -299,7 +299,7 @@ pub fn resolve_account(lane: &json::Value, account: &str, requested_kind: &str) 
         miss.error = "account name is required".to_string();
         return miss;
     }
-    mut matches := json::Value[];
+    mut matches := []json::Value();
     match lane.get("accounts") {
         Some(arr) => {
             match arr.as_array() {
@@ -343,7 +343,7 @@ pub fn resolve_account(lane: &json::Value, account: &str, requested_kind: &str) 
         }
         chosen = Some(0);
     }
-    let Some(idx) = chosen else {
+    Some(idx) := chosen else {
         miss.error = f"no account named `{account}`".to_string();
         return miss;
     };
@@ -370,7 +370,7 @@ fn banked_label(n: i64) -> string {
 }
 
 pub fn usage_summary(u: &json::Value) -> string {
-    mut parts := string[];
+    mut parts := []string();
     match u.get("windows") {
         Some(ws) => {
             match ws.as_array() {
@@ -453,7 +453,7 @@ pub fn format_accounts(result: &json::Value) -> string {
             match arr.as_array() {
                 Some(lanes) => {
                     for lane in lanes {
-                        mut accounts := json::Value[];
+                        mut accounts := []json::Value();
                         match lane.get("accounts") {
                             Some(a) => {
                                 match a.as_array() {
@@ -477,7 +477,7 @@ pub fn format_accounts(result: &json::Value) -> string {
                         if strategy.len() > 0 { head.append(" · "); head.append(&strategy_label(&strategy)); }
                         add_line(&mut out, &head);
                         if accounts.len() == 0 {
-                            if let Some(u) = lane_usage {
+                            if Some(u) := lane_usage {
                                 summary := usage_summary(u);
                                 if summary.len() > 0 {
                                     add_line(&mut out, &f"    agy  {summary}");
@@ -521,7 +521,7 @@ pub fn format_accounts(result: &json::Value) -> string {
             match arr.as_array() {
                 Some(cps) => {
                     for cp in cps {
-                        mut keys := json::Value[];
+                        mut keys := []json::Value();
                         match cp.get("keys") {
                             Some(k) => {
                                 match k.as_array() {
@@ -567,7 +567,7 @@ pub fn format_reset_preview(report: &json::Value, wanted_id: &str) -> string {
     label := text_at(report, "label");
     account := text_at(report, "account");
     mut out := f"{label} · {account}";
-    mut resets := json::Value[];
+    mut resets := []json::Value();
     match report.get("banked") {
         Some(arr) => {
             match arr.as_array() {
@@ -640,7 +640,7 @@ pub fn format_reset_preview(report: &json::Value, wanted_id: &str) -> string {
 
 pub fn pick_reset(report: &json::Value, wanted_id: &str) -> ResetPick {
     mut miss := ResetPick { ok: false, program: "".to_string(), id: "".to_string(), label: "".to_string(), error: "".to_string() };
-    mut resets := json::Value[];
+    mut resets := []json::Value();
     match report.get("banked") {
         Some(arr) => {
             match arr.as_array() {
@@ -673,7 +673,7 @@ pub fn pick_reset(report: &json::Value, wanted_id: &str) -> ResetPick {
             miss.error = f"no banked reset found with id `{wanted_id}`".to_string();
             return miss;
         }
-        let Some(idx) = chosen else { return miss; };
+        Some(idx) := chosen else { return miss; };
         b := &resets[idx];
         if !bool_at(b, "usable_now") {
             mut reason := text_at(b, "reason");

@@ -20,12 +20,12 @@ fn check(st: &mut Stats, name: &[u8], ok: bool) {
         st.passed += 1;
     } else {
         st.failed += 1;
-        println(f"FAIL {name.text()}");
+        println(f"FAIL {name.to_text_lossy()}");
     }
 }
 
-fn row_text(g: &tui_term::CellGrid, y: u16) -> u8[] {
-    mut out := u8[];
+fn row_text(g: &tui_term::CellGrid, y: u16) -> []u8 {
+    mut out := []u8();
     for x in g.cols().u64() {
         c := g.get(x.u16(), y);
         if c.width == 0 {
@@ -45,8 +45,8 @@ fn grid_has(g: &tui_term::CellGrid, needle: &[u8]) -> bool {
     return false;
 }
 
-fn cells_text(g: &tui_term::CellGrid, x: u16, y: u16, w: u16) -> u8[] {
-    mut out := u8[];
+fn cells_text(g: &tui_term::CellGrid, x: u16, y: u16, w: u16) -> []u8 {
+    mut out := []u8();
     for i in w.u64() {
         c := g.get((x.u64() + i).u16(), y);
         if c.width == 0 {
@@ -99,7 +99,7 @@ fn icons(st: &mut Stats) {
     check(st, "unicode mic glyph", tui_chrome::mic_glyph(.Unicode, false).bytes() == "◉");
     check(st, "ascii mic glyph", (tui_chrome::mic_glyph(.Ascii, false).bytes() == "mic") && (tui_chrome::settings_glyph(.Ascii).bytes() == "*"));
     mut ok := true;
-    for s in tui_chrome::IconStyle[.NerdFont, .Unicode, .Ascii] {
+    for s in []tui_chrome::IconStyle[.NerdFont, .Unicode, .Ascii] {
         for rec in [false, true] {
             ok = ok && no_emoji(tui_chrome::mic_glyph(s, rec).bytes());
         }
@@ -237,9 +237,9 @@ fn mention(st: &mut Stats) {
         fs::write(&f"{root}/{p}", "x") ?? ();
     }
     found := tui_chrome::scan_workspace_files(root.bytes(), "main", 10);
-    mut ids := u8[][];
+    mut ids := [][]u8();
     for o in &found {
-        ids.push(o.id.copy());
+        ids.push(o.id.clone());
     }
     check(st, "@ scan finds matching files", (ids.len() == 2) && (((ids[0] == "a/main.rs") && (ids[1] == "src/lib_main.rs")) || ((ids[1] == "a/main.rs") && (ids[0] == "src/lib_main.rs"))));
     check(st, "@ scan ranks basename prefix first", (ids.len() > 0) && (ids[0] == "a/main.rs"));
@@ -248,11 +248,11 @@ fn mention(st: &mut Stats) {
     fs::remove_dir_all(root) ?? ();
 }
 
-fn resume_opts() -> tui_chrome::PickerOption[] {
-    mut v := tui_chrome::PickerOption[];
+fn resume_opts() -> []tui_chrome::PickerOption {
+    mut v := []tui_chrome::PickerOption();
     for i in 6 {
-        mut o := tui_chrome::PickerOption::new(&f"s{i}".bytes().copy(), &f"Session number {i} title".bytes().copy(), "2h ago · ~/agent");
-        o.preview = f"**Latest** response of session {i}".bytes().copy();
+        mut o := tui_chrome::PickerOption::new(&f"s{i}".bytes().to_vec(), &f"Session number {i} title".bytes().to_vec(), "2h ago · ~/agent");
+        o.preview = f"**Latest** response of session {i}".bytes().to_vec();
         v.push(o);
     }
     return v;
@@ -281,9 +281,9 @@ fn resume(st: &mut Stats) {
     q.set_filter("zzz");
     tui_chrome::draw_picker(&mut wide, &mut q, 26, 126, 28, false);
     check(st, "no match empties the preview", grid_has(&wide, "No matching session"));
-    mut many := tui_chrome::PickerOption[];
+    mut many := []tui_chrome::PickerOption();
     for i in 40 {
-        many.push(tui_chrome::PickerOption::new(&f"s{i}".bytes().copy(), &f"Session {i}".bytes().copy(), "1h ago"));
+        many.push(tui_chrome::PickerOption::new(&f"s{i}".bytes().to_vec(), &f"Session {i}".bytes().to_vec(), "1h ago"));
     }
     mut l := tui_chrome::PickerState::new(.Resume, "Resume session", many);
     mut g := tui_term::CellGrid::new(130, 22);
@@ -295,11 +295,11 @@ fn resume(st: &mut Stats) {
 // The model menu is a near-fullscreen modal: the whole panel is clickable without dismissing it,
 // rows carry right-aligned provider metadata, and a long catalog scrolls with a position readout.
 fn model_menu(st: &mut Stats) {
-    mut opts := tui_chrome::PickerOption[];
+    mut opts := []tui_chrome::PickerOption();
     for i in 60 {
-        id := f"model-{i}".bytes().copy();
+        id := f"model-{i}".bytes().to_vec();
         mut o := tui_chrome::PickerOption::new(&id, &id, if i < 30 { "Claude · flagship" } else { "OpenAI · fast" });
-        o.category = (if i < 30 { "Claude" } else { "OpenAI" }).bytes().copy();
+        o.category = (if i < 30 { "Claude" } else { "OpenAI" }).bytes().to_vec();
         o.current = i == 40;
         opts.push(o);
     }
@@ -323,13 +323,13 @@ fn model_menu(st: &mut Stats) {
 }
 
 fn line(text: &[u8]) -> tui_markdown::StyledLine {
-    mut spans := tui_markdown::StyledSpan[];
-    spans.push(tui_markdown::StyledSpan { text: text.copy(), style: tui_term::PLAIN, link: 0 });
+    mut spans := []tui_markdown::StyledSpan();
+    spans.push(tui_markdown::StyledSpan { text: text.to_vec(), style: tui_term::PLAIN, link: 0 });
     return tui_markdown::StyledLine { spans, fill: tui_term::RESET };
 }
 
 fn find(st: &mut Stats) {
-    mut lines := tui_markdown::StyledLine[];
+    mut lines := []tui_markdown::StyledLine();
     lines.push(line("foo bar foo"));
     lines.push(line("nothing here"));
     lines.push(line("日本 Foo"));
@@ -345,10 +345,10 @@ fn find(st: &mut Stats) {
     check(st, "next wraps around", f.current_match == 0);
     f.prev();
     check(st, "prev wraps around", f.current_match == 2);
-    f.query = "Foo".bytes().copy();
+    f.query = "Foo".bytes().to_vec();
     f.recompute(&lines);
     check(st, "uppercase makes the query case-sensitive", f.matches.len() == 1);
-    f.query = "foo".bytes().copy();
+    f.query = "foo".bytes().to_vec();
     f.recompute(&lines);
     f.current_match = 0;
     mut g := tui_term::CellGrid::new(80, 5);
@@ -380,11 +380,11 @@ fn git(st: &mut Stats) {
     check(st, "detached clean worktree", (clean.branch == "detached") && !clean.dirty && (clean.compact_label() == "detached"));
     check(st, "non-git output is None", tui_chrome::parse_porcelain_v2("fatal: not a git repository\n").is_none());
 
-    tmp := process::run(&[b"mktemp".copy(), b"-d".copy(), b"/tmp/borg-tui-status.XXXXXXXX".copy()]).expect("run mktemp");
+    tmp := process::run(&[b"mktemp".to_vec(), b"-d".to_vec(), b"/tmp/borg-tui-status.XXXXXXXX".to_vec()]).expect("run mktemp");
     if !tmp.succeeded() { panic("create test repository directory"); }
     repo := tmp.stdout.trim();
     defer fs::remove_dir_all(repo).ignore();
-    init := process::run(&[b"git".copy(), b"init".copy(), repo.copy()]).expect("run git init");
+    init := process::run(&[b"git".to_vec(), b"init".to_vec(), repo.to_vec()]).expect("run git init");
     if !init.succeeded() { panic("initialize test repository"); }
 
     mut cache := tui_chrome::GitStatusCache::new(tui_chrome::GIT_STATUS_TTL_MS);
@@ -398,16 +398,16 @@ fn git(st: &mut Stats) {
 
 fn input_full() -> tui_chrome::StatusInput {
     mut i := tui_chrome::StatusInput::new();
-    i.model = "claude-opus-5-6".bytes().copy();
-    i.effort = "high".bytes().copy();
-    i.access = "full access".bytes().copy();
-    i.cwd = "/home/shulgin/agent".bytes().copy();
-    i.home = "/home/shulgin".bytes().copy();
+    i.model = "claude-opus-5-6".bytes().to_vec();
+    i.effort = "high".bytes().to_vec();
+    i.access = "full access".bytes().to_vec();
+    i.cwd = "/home/shulgin/agent".bytes().to_vec();
+    i.home = "/home/shulgin".bytes().to_vec();
     i.git = tui_chrome::parse_porcelain_v2("# branch.oid abc\n# branch.head main\n");
     return i;
 }
 
-fn hits_ok(hits: &tui_chrome::PillHit[], cols: u64) -> bool {
+fn hits_ok(hits: &[tui_chrome::PillHit], cols: u64) -> bool {
     for a in hits.len() {
         h := &hits[a];
         if (h.w == 0) || (h.x.u64() + h.w.u64() > cols) || (h.tooltip.len() == 0) {
@@ -426,7 +426,7 @@ fn hits_ok(hits: &tui_chrome::PillHit[], cols: u64) -> bool {
     return true;
 }
 
-fn hit_of(hits: &tui_chrome::PillHit[], kind: tui_chrome::PillKind) -> u64? {
+fn hit_of(hits: &[tui_chrome::PillHit], kind: tui_chrome::PillKind) -> u64? {
     for i in hits.len() {
         if hits[i].kind == kind {
             return Some(i);
@@ -450,11 +450,11 @@ fn status(st: &mut Stats) {
         None => { check(st, "model pill hitbox covers the model", false); }
     }
     check(st, "launch hits are disjoint and in bounds", hits_ok(&hits, 140) && hit_of(&hits, .Cwd).is_some() && hit_of(&hits, .Git).is_some());
-    for cols in u16[80, 88, 40] {
+    for cols in []u16[80, 88, 40] {
         mut n := tui_term::CellGrid::new(cols, 2);
         nh := tui_chrome::draw_launch_status_bar(&mut n, 0, &inp);
         t := row_text(&n, 0);
-        check(st, &f"launch bar fits at {cols} cols".bytes().copy(), hits_ok(&nh, cols.u64()) && hit_of(&nh, .Model).is_some() && (t.find("…").is_none()) && (t[t.len() - 1] == 32));
+        check(st, &f"launch bar fits at {cols} cols".bytes().to_vec(), hits_ok(&nh, cols.u64()) && hit_of(&nh, .Model).is_some() && (t.find("…").is_none()) && (t[t.len() - 1] == 32));
     }
 
     mut hv := input_full();
@@ -471,7 +471,7 @@ fn status(st: &mut Stats) {
     busy.spinner_frame = 2;
     busy.agents_running = 2;
     busy.agents_total = 3;
-    busy.goal_status = "active".bytes().copy();
+    busy.goal_status = "active".bytes().to_vec();
     busy.plan_done = 2;
     busy.plan_total = 5;
     busy.fast = true;
@@ -479,17 +479,17 @@ fn status(st: &mut Stats) {
     busy.ctx_max = 200000;
     busy.ctx_cached = 90000;
     busy.jump_to_bottom = true;
-    busy.billing_label = "max sub".bytes().copy();
+    busy.billing_label = "max sub".bytes().to_vec();
     busy.watches_count = 2;
     busy.phase_ms = 1000;
     busy.hint_context = .Busy;
-    for cols in u16[140, 88, 80] {
+    for cols in []u16[140, 88, 80] {
         mut a := tui_term::CellGrid::new(cols, 4);
         sh := tui_chrome::draw_active_status_bar(&mut a, 1, &busy);
-        check(st, &f"active status pills at {cols} cols".bytes().copy(), hits_ok(&sh, cols.u64()) && hit_of(&sh, .Status).is_some() && hit_of(&sh, .JumpToBottom).is_some());
+        check(st, &f"active status pills at {cols} cols".bytes().to_vec(), hits_ok(&sh, cols.u64()) && hit_of(&sh, .Status).is_some() && hit_of(&sh, .JumpToBottom).is_some());
         fh := tui_chrome::draw_active_footer(&mut a, 3, &busy);
         ci := hit_of(&fh, .Cwd) ?? 999;
-        check(st, &f"footer keeps the path at {cols} cols".bytes().copy(), hits_ok(&fh, cols.u64()) && (ci != 999) && (cells_text(&a, fh[ci].x, 3, fh[ci].w) == "~/agent"));
+        check(st, &f"footer keeps the path at {cols} cols".bytes().to_vec(), hits_ok(&fh, cols.u64()) && (ci != 999) && (cells_text(&a, fh[ci].x, 3, fh[ci].w) == "~/agent"));
         // The left hints end at least two columns before the first right-side pill.
         mut first_right: u64 = cols.u64();
         for h in &fh {
@@ -509,7 +509,7 @@ fn status(st: &mut Stats) {
             col += tui_term::char_width(d.cp);
             i += d.len.max(1);
         }
-        check(st, &f"footer halves never touch at {cols} cols".bytes().copy(), last_left + 2 <= first_right);
+        check(st, &f"footer halves never touch at {cols} cols".bytes().to_vec(), last_left + 2 <= first_right);
     }
     mut wide := tui_term::CellGrid::new(170, 4);
     wh := tui_chrome::draw_active_status_bar(&mut wide, 1, &busy);
@@ -549,20 +549,20 @@ fn status(st: &mut Stats) {
     // Legacy footer rule: billing leads and stays visible; interactive action tokens follow it
     // and give up their space first when a new action appears.
     mut actions := input_full();
-    actions.billing_label = "API key · $ANTHROPIC_API_KEY".bytes().copy();
+    actions.billing_label = "API key · $ANTHROPIC_API_KEY".bytes().to_vec();
     actions.shells_count = 2;
     actions.watches_count = 3;
     actions.todos_open = 4;
     actions.hint_context = .Busy;
-    for cols in u16[100, 80, 72, 64] {
+    for cols in []u16[100, 80, 72, 64] {
         mut ag := tui_term::CellGrid::new(cols, 2);
         ah := tui_chrome::draw_active_footer(&mut ag, 1, &actions);
         at := row_text(&ag, 1);
         mut bi := hit_of(&ah, .Billing) ?? 999;
-        check(st, &f"billing stays visible when actions appear at {cols} cols".bytes().copy(), (bi != 999) && (at.find("API key · $ANTHROPIC_API_KEY").is_some()));
+        check(st, &f"billing stays visible when actions appear at {cols} cols".bytes().to_vec(), (bi != 999) && (at.find("API key · $ANTHROPIC_API_KEY").is_some()));
     }
     mut order := input_full();
-    order.billing_label = "max sub".bytes().copy();
+    order.billing_label = "max sub".bytes().to_vec();
     order.shells_count = 1;
     order.watches_count = 2;
     order.todos_open = 3;
@@ -572,14 +572,14 @@ fn status(st: &mut Stats) {
     ot := row_text(&og, 1);
     check(st, "action tokens follow legacy precedence after billing", (ot.find("max sub").is_some()) && (ot.find("1 shell").is_some()) && (ot.find("2 watchers").is_none()) && (ot.find("3 to-dos").is_none()));
     mut note := input_full();
-    note.copy_notice = "Copied response".bytes().copy();
+    note.copy_notice = "Copied response".bytes().to_vec();
     mut ng := tui_term::CellGrid::new(80, 2);
     tui_chrome::draw_active_footer(&mut ng, 0, &note);
     check(st, "copy notice replaces the hints", (row_text(&ng, 0).find("  Copied response  ").is_some()) && (ng.get(2, 0).bg == tui_term::LIGHT_GREEN));
 
     // Separate clickable footer git pills (dirty branch* -> GitCommit, ↑N -> GitPush, ↓N -> GitPull).
     mut gf := input_full();
-    gf.git = Some(tui_chrome::GitWorktreeStatus { branch: "main".bytes().copy(), short_sha: u8[], upstream: "origin/main".bytes().copy(), ahead: 2, behind: 1, staged: 0, unstaged: 1, untracked: 0, conflicted: 0, dirty: true });
+    gf.git = Some(tui_chrome::GitWorktreeStatus { branch: "main".bytes().to_vec(), short_sha: []u8(), upstream: "origin/main".bytes().to_vec(), ahead: 2, behind: 1, staged: 0, unstaged: 1, untracked: 0, conflicted: 0, dirty: true });
     mut ggrid := tui_term::CellGrid::new(140, 2);
     ghits := tui_chrome::draw_active_footer(&mut ggrid, 0, &gf);
     gc_i := hit_of(&ghits, .GitCommit) ?? 999;
@@ -595,9 +595,9 @@ fn status(st: &mut Stats) {
     // Focused subagent status bar: purple indicator, `to <name>`, promoted director label, and `← director` button.
     mut sub := input_full();
     sub.focused_subagent = true;
-    sub.focused_agent_name = "explorer".bytes().copy();
-    sub.back_to_director = "director".bytes().copy();
-    sub.director_status = "lead".bytes().copy();
+    sub.focused_agent_name = "explorer".bytes().to_vec();
+    sub.back_to_director = "director".bytes().to_vec();
+    sub.director_status = "lead".bytes().to_vec();
     mut sgrid := tui_term::CellGrid::new(140, 2);
     shits := tui_chrome::draw_active_status_bar(&mut sgrid, 0, &sub);
     stxt := row_text(&sgrid, 0);
@@ -608,7 +608,7 @@ fn status(st: &mut Stats) {
     // Narrow subagent status bar keeps the interactive Goal pill alongside Agents, to <name>, and ← director.
     sub.agents_running = 1;
     sub.agents_total = 2;
-    sub.goal_status = "active".bytes().copy();
+    sub.goal_status = "active".bytes().to_vec();
     sub.fast = true;
     mut sgrid_n := tui_term::CellGrid::new(96, 2);
     shits_n := tui_chrome::draw_active_status_bar(&mut sgrid_n, 0, &sub);

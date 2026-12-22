@@ -38,7 +38,7 @@ fn check(t: &mut Tally, ok: bool, what: &str) {
         t.pass += 1;
     } else {
         t.fail += 1;
-        println("FAIL {}", what);
+        println(f"FAIL {what}");
     }
 }
 
@@ -58,20 +58,20 @@ fn wall_ms() -> i64 {
     ms
 }
 
-fn cstring(text: &[u8]) -> u8[] {
-    mut out := text.copy();
+fn cstring(text: &[u8]) -> []u8 {
+    mut out := text.to_vec();
     out.push(0);
     out
 }
 
-fn dirname(path: &[u8]) -> u8[] {
+fn dirname(path: &[u8]) -> []u8 {
     mut cut: u64 = 0;
     for i, b in path {
         if b == '/' {
             cut = i;
         }
     }
-    path[0..cut].copy()
+    path[0..cut].to_vec()
 }
 
 fn member(key: &str, value: json::Value) -> json::Member {
@@ -79,50 +79,50 @@ fn member(key: &str, value: json::Value) -> json::Member {
 }
 
 fn jstr(s: &[u8]) -> json::Value {
-    json::Value::Str(s.text())
+    json::Value::Str(s.to_text_lossy())
 }
 
-fn obj(members: json::Member[]) -> json::Value {
+fn obj(members: []json::Member) -> json::Value {
     json::Value::Object(members)
 }
 
 fn get_i64(v: &json::Value, key: &str) -> i64 {
-    let Some(f) = v.get(key) else {
+    Some(f) := v.get(key) else {
         return -1;
     };
-    if let Some(n) = f.as_i64() {
+    if Some(n) := f.as_i64() {
         return n;
     }
     (f.as_f64() ?? -1.0).i64()
 }
 
 fn get_f64(v: &json::Value, key: &str) -> f64 {
-    let Some(f) = v.get(key) else {
+    Some(f) := v.get(key) else {
         return -1.0;
     };
     f.as_f64() ?? -1.0
 }
 
 fn get_str(v: &json::Value, key: &str) -> string {
-    let Some(f) = v.get(key) else {
+    Some(f) := v.get(key) else {
         return "".to_string();
     };
-    let Some(s) = f.as_str() else {
+    Some(s) := f.as_str() else {
         return "".to_string();
     };
-    s.text()
+    s.to_text_lossy()
 }
 
 fn get_bool(v: &json::Value, key: &str) -> bool {
-    let Some(f) = v.get(key) else {
+    Some(f) := v.get(key) else {
         return false;
     };
     f.as_bool() == Some(true)
 }
 
 // pollfd entries for `fds`; returns each revents.
-fn poll_many(fds: &i64[], timeout_ms: i32) -> u64[] {
-    mut buf := u8[0; 8 * fds.len()];
+fn poll_many(fds: &[i64], timeout_ms: i32) -> []u64 {
+    mut buf := []u8[0; 8 * fds.len()];
     for i, fd in fds {
         v := fd.*.u64();
         buf[8 * i] = (v & 255).u8();
@@ -134,7 +134,7 @@ fn poll_many(fds: &i64[], timeout_ms: i32) -> u64[] {
     unsafe {
         c_poll(buf.cptr_mut(), fds.len(), timeout_ms);
     }
-    mut out := u64[];
+    mut out := []u64();
     for i in fds.len() {
         out.push(buf[8 * i + 6].u64() + 256 * buf[8 * i + 7].u64());
     }
@@ -177,19 +177,19 @@ struct MockWindow {
 struct AppConn {
     fd: i64,
     pid: u64,
-    buf: u8[]
+    buf: []u8
 }
 
 struct Mock {
     width: i64,
     height: i64,
-    windows: MockWindow[],
+    windows: []MockWindow,
     focused: u64,
     next_id: u64,
     requests: i64,
-    buttons: json::Value[],
-    keys: json::Value[],
-    axes: json::Value[],
+    buttons: []json::Value,
+    keys: []json::Value,
+    axes: []json::Value,
     typed: string,
     px: f64,
     py: f64,
@@ -202,7 +202,7 @@ fn window_json(w: &MockWindow, focused: u64) -> json::Value {
         pid = json::Value::Int(w.pid.i64());
     }
     obj(
-        json::Member[
+        []json::Member[
             member("id", json::Value::Int(w.id.i64())),
             member("title", jstr(w.title.bytes())),
             member("app_id", jstr(w.app_id.bytes())),
@@ -210,7 +210,7 @@ fn window_json(w: &MockWindow, focused: u64) -> json::Value {
             member(
                 "bounds",
                 obj(
-                    json::Member[
+                    []json::Member[
                         member("x", json::Value::Int(w.x)),
                         member("y", json::Value::Int(w.y)),
                         member("width", json::Value::Int(w.w)),
@@ -224,8 +224,8 @@ fn window_json(w: &MockWindow, focused: u64) -> json::Value {
 }
 
 // An RGBA image as PNG: a gradient, or (noise) random bytes that do not compress.
-fn mock_png(w: u32, h: u32, noise: bool) -> u8[] {
-    mut px := u8[0; (w * h * 4).u64()];
+fn mock_png(w: u32, h: u32, noise: bool) -> []u8 {
+    mut px := []u8[0; (w * h * 4).u64()];
     mut seed: u32 = 2463534242;
     mut i: u64 = 0;
     while i < px.len() {
@@ -272,7 +272,7 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
         "info" => {
             return ok(
                 obj(
-                    json::Member[
+                    []json::Member[
                         member("renderer_lost", json::Value::Bool(false)),
                         member("reset_detection", json::Value::Bool(false)),
                         member("renderer_error", json::Value::Null),
@@ -284,7 +284,7 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
                         member(
                             "pointer",
                             obj(
-                                json::Member[
+                                []json::Member[
                                     member("x", json::Value::Float(m.px)),
                                     member("y", json::Value::Float(m.py))
                                 ]
@@ -301,26 +301,26 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
             );
         },
         "windows" => {
-            mut items := json::Value[];
+            mut items := []json::Value();
             for w in &m.windows {
                 items.push(window_json(w, m.focused));
             }
-            return ok(obj(json::Member[member("windows", json::Value::Array(items))]));
+            return ok(obj([]json::Member[member("windows", json::Value::Array(items))]));
         },
         "focus" => {
-            let Some(i) = find_window(m, req) else {
+            Some(i) := find_window(m, req) else {
                 return fail("unknown or closed window; list windows again");
             };
             m.focused = m.windows[i].id;
-            return ok(obj(json::Member[member("focused", json::Value::Int(m.focused.i64()))]));
+            return ok(obj([]json::Member[member("focused", json::Value::Int(m.focused.i64()))]));
         },
         "close" => {
-            let Some(i) = find_window(m, req) else {
+            Some(i) := find_window(m, req) else {
                 return fail("unknown or closed window; list windows again");
             };
             id := m.windows[i].id;
             m.windows.remove(i);
-            return ok(obj(json::Member[member("closing", json::Value::Int(id.i64()))]));
+            return ok(obj([]json::Member[member("closing", json::Value::Int(id.i64()))]));
         },
         "pointer_move" => {
             if req.get("dx") != None {
@@ -335,7 +335,7 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
                 m.px = x;
                 m.py = y;
             }
-            return ok(obj(json::Member[]));
+            return ok(obj([]json::Member()));
         },
         "button" => {
             pressed := get_bool(req, "pressed");
@@ -354,7 +354,7 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
                 .buttons
                 .push(
                     obj(
-                        json::Member[
+                        []json::Member[
                             member("code", json::Value::Int(get_i64(req, "code"))),
                             member("pressed", json::Value::Bool(pressed)),
                             member("x", json::Value::Float(m.px)),
@@ -362,39 +362,39 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
                         ]
                     )
                 );
-            return ok(obj(json::Member[]));
+            return ok(obj([]json::Member()));
         },
         "axis" => {
             m
                 .axes
                 .push(
                     obj(
-                        json::Member[
+                        []json::Member[
                             member("dx", json::Value::Int(get_i64(req, "dx"))),
                             member("dy", json::Value::Int(get_i64(req, "dy")))
                         ]
                     )
                 );
-            return ok(obj(json::Member[]));
+            return ok(obj([]json::Member()));
         },
         "key" => {
             m
                 .keys
                 .push(
                     obj(
-                        json::Member[
+                        []json::Member[
                             member("code", json::Value::Int(get_i64(req, "code"))),
                             member("pressed", json::Value::Bool(get_bool(req, "pressed"))),
                             member("t", json::Value::Int(now))
                         ]
                     )
                 );
-            return ok(obj(json::Member[]));
+            return ok(obj([]json::Member()));
         },
         "type" => {
             text := get_str(req, "text");
             m.typed = m.typed + &text;
-            return ok(obj(json::Member[member("typed", json::Value::Int(text.len().i64()))]));
+            return ok(obj([]json::Member[member("typed", json::Value::Int(text.len().i64()))]));
         },
         "screenshot" => {
             path := get_str(req, "path");
@@ -411,14 +411,14 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
             }
             png := mock_png(w, h, noise);
             match fs::write(path.bytes(), &png) {
-                e: fs::Error => {
+                Err(e) => {
                     return fail("creating the screenshot file");
                 },
                 _ => {}
             }
             return ok(
                 obj(
-                    json::Member[
+                    []json::Member[
                         member("path", jstr(path.bytes())),
                         member("width", json::Value::Int(w.i64())),
                         member("height", json::Value::Int(h.i64()))
@@ -432,8 +432,8 @@ fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
     }
 }
 
-fn clone_all(v: &json::Value[]) -> json::Value[] {
-    mut out := json::Value[];
+fn clone_all(v: &[json::Value]) -> []json::Value {
+    mut out := []json::Value();
     for x in v {
         out.push(json::parse(json::to_text(x).bytes()) ?? json::Value::Null);
     }
@@ -441,11 +441,11 @@ fn clone_all(v: &json::Value[]) -> json::Value[] {
 }
 
 fn ok(result: json::Value) -> json::Value {
-    obj(json::Member[member("ok", json::Value::Bool(true)), member("result", result)])
+    obj([]json::Member[member("ok", json::Value::Bool(true)), member("result", result)])
 }
 
 fn fail(msg: &str) -> json::Value {
-    obj(json::Member[member("ok", json::Value::Bool(false)), member("error", jstr(msg.bytes()))])
+    obj([]json::Member[member("ok", json::Value::Bool(false)), member("error", jstr(msg.bytes()))])
 }
 
 fn listen(path: &[u8]) -> i64 {
@@ -467,8 +467,8 @@ fn accept(fd: i64) -> (i64, u64) {
     (c.val, pid.val.u64())
 }
 
-fn read_some(fd: i64, into: &mut u8[]) -> bool {
-    mut chunk := u8[0; 65536];
+fn read_some(fd: i64, into: &mut []u8) -> bool {
+    mut chunk := []u8[0; 65536];
     mut n: i64 = 0;
     unsafe {
         n = c_recv(fd.i32(), &mut chunk, 0);
@@ -480,7 +480,7 @@ fn read_some(fd: i64, into: &mut u8[]) -> bool {
     true
 }
 
-fn take_line(buf: &mut u8[]) -> u8[]? {
+fn take_line(buf: &mut []u8) -> ([]u8)? {
     mut at: u64? = None;
     for i, b in &buf {
         if b == '\n' {
@@ -488,11 +488,11 @@ fn take_line(buf: &mut u8[]) -> u8[]? {
             break;
         }
     }
-    let Some(i) = at else {
+    Some(i) := at else {
         return None;
     };
-    line := buf[0..i].copy();
-    rest := buf[i + 1..].copy();
+    line := buf[0..i].to_vec();
+    rest := buf[i + 1..].to_vec();
     buf.* = rest;
     Some(line)
 }
@@ -500,35 +500,35 @@ fn take_line(buf: &mut u8[]) -> u8[]? {
 // `borg-display --socket NAME --control PATH --size WxH`, protocol per control.rs: the first
 // control connection is the owner and the display exits when it closes; a request line over 256 KiB
 // drops the connection.
-fn mock_display(args: &string[]) {
+fn mock_display(args: &[string]) {
     mut socket := "".to_string();
     mut control := "".to_string();
     mut width: i64 = 1920;
     mut height: i64 = 1080;
     mut i: u64 = 1;
     while i + 1 < args.len() {
-        flag := args[i].text();
-        value := args[i + 1].text();
+        flag := args[i].to_text_lossy();
+        value := args[i + 1].to_text_lossy();
         if flag == "--socket" {
             socket = value;
         } else if flag == "--control" {
             control = value;
         } else if flag == "--size" {
             parts := value.bytes().split_byte('x');
-            width = parts[0].text().parse_i64() ?? 0;
-            height = parts[1].text().parse_i64() ?? 0;
+            width = parts[0].to_text_lossy().parse_i64() ?? 0;
+            height = parts[1].to_text_lossy().parse_i64() ?? 0;
         }
         i += 2;
     }
     runtime := process::var("XDG_RUNTIME_DIR") ?? dirname(&dirname(control.bytes()));
-    wayland := f"{runtime.text()}/{socket}";
+    wayland := f"{runtime.to_text_lossy()}/{socket}";
     control_fd := listen(control.bytes());
     wayland_fd := listen(wayland.bytes());
     if (control_fd < 0) || (wayland_fd < 0) {
         process::exit(3);
     }
     ready := obj(
-        json::Member[
+        []json::Member[
             member("ready", json::Value::Bool(true)),
             member("reset_detection", json::Value::Bool(false)),
             member("renderer_lost", json::Value::Bool(false)),
@@ -550,7 +550,7 @@ fn mock_display(args: &string[]) {
     mut m := Mock {
         width,
         height,
-        windows: MockWindow[
+        windows: []MockWindow[
             MockWindow {
                 id: 1,
                 title: "Terminal".to_string(),
@@ -577,20 +577,20 @@ fn mock_display(args: &string[]) {
         focused: 1,
         next_id: 10,
         requests: 0,
-        buttons: json::Value[],
-        keys: json::Value[],
-        axes: json::Value[],
+        buttons: []json::Value(),
+        keys: []json::Value(),
+        axes: []json::Value(),
         typed: "".to_string(),
         px: 0.0,
         py: 0.0,
         start: mono_ms(),
     };
     mut owner: i64 = -1;
-    mut owner_buf := u8[];
-    mut apps := AppConn[];
+    mut owner_buf := []u8();
+    mut apps := []AppConn();
     deadline := mono_ms() + 120000;
     while mono_ms() < deadline {
-        mut fds := i64[control_fd, wayland_fd];
+        mut fds := []i64[control_fd, wayland_fd];
         polled_owner := owner;
         if owner >= 0 {
             fds.push(owner);
@@ -613,7 +613,7 @@ fn mock_display(args: &string[]) {
         if rev[1] != 0 {
             (c, pid) := accept(wayland_fd);
             if c >= 0 {
-                apps.push(AppConn { fd: c, pid, buf: u8[] });
+                apps.push(AppConn { fd: c, pid, buf: []u8() });
             }
         }
         mut base: u64 = 2;
@@ -627,13 +627,13 @@ fn mock_display(args: &string[]) {
                     break;
                 }
                 loop {
-                    let Some(l) = take_line(&mut owner_buf) else {
+                    Some(l) := take_line(&mut owner_buf) else {
                         break;
                     };
                     mut reply := fail("invalid JSON");
                     match json::parse(&l) {
-                        e: json::Error => {},
-                        req: json::Value => {
+                        Err(e) => {},
+                        Ok(req) => {
                             reply = handle(&mut m, &req);
                         }
                     }
@@ -645,20 +645,20 @@ fn mock_display(args: &string[]) {
             }
         }
         mut k: u64 = 0;
-        mut gone := u64[];
+        mut gone := []u64();
         for a in &mut apps {
             if (k < polled_apps) && (rev[base + k] != 0) {
                 if !read_some(a.fd, &mut a.buf) {
                     gone.push(a.fd.u64());
-                } else if let Some(l) = take_line(&mut a.buf) {
+                } else if Some(l) := take_line(&mut a.buf) {
                     parts := l.split_byte('\t');
                     m
                         .windows
                         .push(
                             MockWindow {
                                 id: m.next_id,
-                                title: parts[0].text(),
-                                app_id: parts[1].text(),
+                                title: parts[0].to_text_lossy(),
+                                app_id: parts[1].to_text_lossy(),
                                 pid: a.pid,
                                 x: 100,
                                 y: 650,
@@ -702,11 +702,11 @@ fn mock_display(args: &string[]) {
 // A Wayland client stand-in: connects to $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY, announces
 // `title \t XDG_SESSION_TYPE \t DISPLAY`, and stays until the display or a signal ends it.
 fn mock_app(title: &string) {
-    runtime := process::var("XDG_RUNTIME_DIR") ?? u8[];
-    display := process::var("WAYLAND_DISPLAY") ?? u8[];
-    session := process::var("XDG_SESSION_TYPE") ?? u8[];
-    x11 := process::var("DISPLAY") ?? b"-".copy();
-    path := cstring(f"{runtime.text()}/{display.text()}".bytes());
+    runtime := process::var("XDG_RUNTIME_DIR") ?? []u8();
+    display := process::var("WAYLAND_DISPLAY") ?? []u8();
+    session := process::var("XDG_SESSION_TYPE") ?? []u8();
+    x11 := process::var("DISPLAY") ?? b"-".to_vec();
+    path := cstring(f"{runtime.to_text_lossy()}/{display.to_text_lossy()}".bytes());
     mut out := ffi_sys::FdOut { val: -1 };
     mut rc: i32 = 0;
     unsafe {
@@ -715,11 +715,11 @@ fn mock_app(title: &string) {
     if rc < 0 {
         process::exit(4);
     }
-    hello := f"{title}\t{session.text()}\t{x11.text()}\n";
+    hello := f"{title}\t{session.to_text_lossy()}\t{x11.to_text_lossy()}\n";
     send_all(out.val, hello.bytes());
-    mut sink := u8[];
+    mut sink := []u8();
     loop {
-        rev := poll_many(&i64[out.val], 1000);
+        rev := poll_many(&[]i64[out.val], 1000);
         if (rev[0] != 0) && !read_some(out.val, &mut sink) {
             break;
         }
@@ -729,8 +729,8 @@ fn mock_app(title: &string) {
 
 // ---------- CUA tests ----------
 
-fn secret() -> u8[] {
-    mut s := u8[];
+fn secret() -> []u8 {
+    mut s := []u8();
     for i in 32 {
         s.push((i * 7 + 3).u8());
     }
@@ -738,16 +738,16 @@ fn secret() -> u8[] {
 }
 
 fn info(c: &mut tool_cua::CuaClient) -> json::Value {
-    out := c.execute(&tool_cua::call_ctx(b"info"), b"capabilities", &obj(json::Member[]))
+    out := c.execute(&tool_cua::call_ctx(b"info"), b"capabilities", &obj([]json::Member()))
         ?? return json::Value::Null;
-    let Some(d) = out.result.get("display") else {
+    Some(d) := out.result.get("display") else {
         return json::Value::Null;
     };
     json::parse(json::to_text(d).bytes()) ?? json::Value::Null
 }
 
 fn count(v: &json::Value, key: &str) -> u64 {
-    let Some(f) = v.get(key) else {
+    Some(f) := v.get(key) else {
         return 0;
     };
     f.len()
@@ -761,11 +761,11 @@ fn refusal(
     args: &json::Value
 ) -> string {
     match c.execute(ctx, op.bytes(), args) {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             if e.is_refused() {
                 return e.show();
             }
-            println("  {} failed: {}", op, e.show());
+            println(f"  {op} failed: {e.show()}");
             return "not refused".to_string();
         },
         _ => {
@@ -783,7 +783,7 @@ fn refused_with(
 ) -> bool {
     why := refusal(c, ctx, op, args);
     if !why.contains(needle) || (why.len() == 0) {
-        println("  {}: {}", op, why);
+        println(f"  {op}: {why}");
         return false;
     }
     true
@@ -818,46 +818,46 @@ fn cua_tests(t: &mut Tally) {
     fs::create_dir_all(dir.bytes()) ?? ();
 
     // Oversized NDJSON is refused before anything is written.
-    mut big := u8[];
+    mut big := []u8();
     for _ in 270000 {
         big.push('a');
     }
-    huge := obj(json::Member[member("op", jstr(b"type")), member("text", jstr(&big))]);
+    huge := obj([]json::Member[member("op", jstr(b"type")), member("text", jstr(&big))]);
     match tool_cua::encode_request(&huge) {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, e.show().contains("262144-byte"), "oversized request rejected before send");
         },
         _ => {
             check(t, false, "oversized request rejected before send");
         }
     }
-    fits := obj(json::Member[member("op", jstr(b"type")), member("text", jstr(&big[0..262000]))]);
+    fits := obj([]json::Member[member("op", jstr(b"type")), member("text", jstr(&big[0..262000]))]);
     match tool_cua::encode_request(&fits) {
-        line: u8[] => {
+        Ok(line) => {
             check(
                 t,
                 (line.len() <= tool_cua::MAX_REQUEST) && (line[line.len() - 1] == '\n'),
                 "request under the cap is one line"
             );
         },
-        e: tool_cua::CuaError => {
+        Err(e) => {
             _ := e;
             check(t, false, "request under the cap is one line");
         }
     }
 
     mut opts := tool_cua::default_display_options();
-    opts.bin = exe.text();
-    opts.runtime_dir = dir.text();
+    opts.bin = exe.to_text_lossy();
+    opts.runtime_dir = dir.to_string();
     opts.width = 1280;
     opts.height = 960;
     mut sidecar: tool_cua::Sidecar;
     match tool_cua::start_display(&opts) {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, false, f"start_display: {e.show()}".bytes().to_str() ?? "start_display");
             return;
         },
-        s: tool_cua::Sidecar => {
+        Ok(s) => {
             sidecar = s;
         }
     }
@@ -868,18 +868,18 @@ fn cua_tests(t: &mut Tally) {
     approver := tool_registry::ConfirmationVerifier::new(&secret()).expect("new succeeds");
     mut c: tool_cua::CuaClient;
     match sidecar.connect(b"sess-cua", verifier) {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, false, "owner connection");
-            println("  {}", e.show());
+            println(f"  {e.show()}");
             sidecar.stop();
             return;
         },
-        cl: tool_cua::CuaClient => {
+        Ok(cl) => {
             c = cl;
         }
     }
     check(t, c.width == 1280, "client learned the display size");
-    none := obj(json::Member[]);
+    none := obj([]json::Member());
 
     caps := c.execute(&tool_cua::call_ctx(b"c1"), b"capabilities", &none).expect("execute succeeds");
     check(t, json::to_text(&caps.result).contains("\"pointer_click\""), "capabilities lists ops");
@@ -896,13 +896,13 @@ fn cua_tests(t: &mut Tally) {
 
     // launch: env scrubbed, pointed at the private display, window found by pid.
     bad_env := obj(
-        json::Member[
-            member("argv", json::Value::Array(json::Value[jstr(&exe)])),
-            member("env", obj(json::Member[member("DISPLAY", jstr(b":0"))]))
+        []json::Member[
+            member("argv", json::Value::Array([]json::Value[jstr(&exe)])),
+            member("env", obj([]json::Member[member("DISPLAY", jstr(b":0"))]))
         ]
     );
     match c.execute(&tool_cua::call_ctx(b"c4"), b"launch", &bad_env) {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, e.show().contains("DISPLAY"), "launch refuses seat env");
         },
         _ => {
@@ -910,11 +910,11 @@ fn cua_tests(t: &mut Tally) {
         }
     }
     launch := obj(
-        json::Member[
+        []json::Member[
             member(
                 "argv",
                 json::Value::Array(
-                    json::Value[jstr(&exe), jstr(b"--mock-app"), jstr(b"Mock Editor")]
+                    []json::Value[jstr(&exe), jstr(b"--mock-app"), jstr(b"Mock Editor")]
                 )
             ),
             member("wait_ms", json::Value::Int(5000))
@@ -922,13 +922,13 @@ fn cua_tests(t: &mut Tally) {
     );
     mut app_pid: i64 = 0;
     match c.execute(&tool_cua::call_ctx(b"c5"), b"launch", &launch) {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, false, "launch");
-            println("  {}", e.show());
+            println(f"  {e.show()}");
         },
-        out: tool_cua::CuaOutcome => {
+        Ok(out) => {
             app_pid = get_i64(&out.result, "pid");
-            let Some(w) = out.result.get("window") else {
+            Some(w) := out.result.get("window") else {
                 check(t, false, "launch window");
                 return;
             };
@@ -940,7 +940,7 @@ fn cua_tests(t: &mut Tally) {
 
     // pointer_click on a plain window: free, window-relative coordinates.
     click := obj(
-        json::Member[
+        []json::Member[
             member("window_id", jstr(b"pd:1")),
             member("x", json::Value::Int(10)),
             member("y", json::Value::Int(20))
@@ -953,18 +953,18 @@ fn cua_tests(t: &mut Tally) {
     );
     st := info(&mut c);
     check(t, count(&st, "buttons") == 2, "click is one press and one release");
-    if let Some(p) = st.get("pointer") {
+    if Some(p) := st.get("pointer") {
         check(t, (get_i64(p, "x") == 10) && (get_i64(p, "y") == 20), "click lands at the point");
     }
 
     // key with hold_ms: press in order, hold, release in reverse.
     keys := obj(
-        json::Member[member("keys", jstr(b"ctrl+s")), member("hold_ms", json::Value::Int(150))]
+        []json::Member[member("keys", jstr(b"ctrl+s")), member("hold_ms", json::Value::Int(150))]
     );
     check(t, runs(&mut c, &tool_cua::call_ctx(b"c7"), "key", &keys), "key ctrl+s");
     st2 := info(&mut c);
-    if let Some(list) = st2.get("keys") {
-        let Some(ks) = list.as_array() else {
+    if Some(list) := st2.get("keys") {
+        Some(ks) := list.as_array() else {
             check(t, false, "key log");
             return;
         };
@@ -987,7 +987,7 @@ fn cua_tests(t: &mut Tally) {
         }
     }
 
-    typed := obj(json::Member[member("text", jstr("héllo wörld\n".bytes()))]);
+    typed := obj([]json::Member[member("text", jstr("héllo wörld\n".bytes()))]);
     check(t, runs(&mut c, &tool_cua::call_ctx(b"c8"), "type_text", &typed), "type_text");
     check(
         t,
@@ -996,7 +996,7 @@ fn cua_tests(t: &mut Tally) {
     );
 
     scroll := obj(
-        json::Member[member("dy", json::Value::Int(240)), member("dx", json::Value::Int(-30))]
+        []json::Member[member("dy", json::Value::Int(240)), member("dx", json::Value::Int(-30))]
     );
     check(t, runs(&mut c, &tool_cua::call_ctx(b"c9"), "scroll", &scroll), "scroll");
     axes := json::to_text(info(&mut c).get("axes") ?? &json::Value::Null);
@@ -1007,14 +1007,14 @@ fn cua_tests(t: &mut Tally) {
     wshot := c.execute(
         &tool_cua::call_ctx(b"c10"),
         b"screenshot",
-        &obj(json::Member[member("scope", jstr(b"window")), member("window_id", jstr(b"pd:1"))])
+        &obj([]json::Member[member("scope", jstr(b"window")), member("window_id", jstr(b"pd:1"))])
     );
     match wshot {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, false, "window screenshot");
-            println("  {}", e.show());
+            println(f"  {e.show()}");
         },
-        out: tool_cua::CuaOutcome => {
+        Ok(out) => {
             check(
                 t,
                 !get_bool(&out.result, "downscaled") && get_i64(&out.result, "width") == 64,
@@ -1025,11 +1025,11 @@ fn cua_tests(t: &mut Tally) {
     }
     dshot := c.execute(&tool_cua::call_ctx(b"c11"), b"screenshot", &none);
     match dshot {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, false, "display screenshot");
-            println("  {}", e.show());
+            println(f"  {e.show()}");
         },
-        out: tool_cua::CuaOutcome => {
+        Ok(out) => {
             w := get_i64(&out.result, "width");
             h := get_i64(&out.result, "height");
             check(t, get_bool(&out.result, "downscaled"), "oversize screenshot downscaled");
@@ -1043,7 +1043,7 @@ fn cua_tests(t: &mut Tally) {
             check(t, decodes(&out.png, w.u32(), h.u32()), "downscaled screenshot decodes");
         }
     }
-    leftovers := fs::list_dir(sidecar.dir.bytes()) ?? u8[][];
+    leftovers := fs::list_dir(sidecar.dir.bytes()) ?? [][]u8();
     mut shots: u64 = 0;
     for f in &leftovers {
         if f.starts_with(b"shot-") {
@@ -1054,7 +1054,7 @@ fn cua_tests(t: &mut Tally) {
 
     // ---- consequential control: the "Send Payment" window ----
     pay := obj(
-        json::Member[
+        []json::Member[
             member("window_id", jstr(b"pd:2")),
             member("x", json::Value::Int(50)),
             member("y", json::Value::Int(60))
@@ -1074,7 +1074,7 @@ fn cua_tests(t: &mut Tally) {
     );
     // A MAC over a different action (other coordinates) does not verify.
     other := obj(
-        json::Member[
+        []json::Member[
             member("window_id", jstr(b"pd:2")),
             member("x", json::Value::Int(51)),
             member("y", json::Value::Int(60))
@@ -1126,7 +1126,7 @@ fn cua_tests(t: &mut Tally) {
     );
     st3 := info(&mut c);
     check(t, count(&st3, "buttons") == before + 2, "confirmed click delivered");
-    if let Some(p) = st3.get("pointer") {
+    if Some(p) := st3.get("pointer") {
         check(
             t,
             (get_i64(p, "x") == 950) && (get_i64(p, "y") == 160),
@@ -1162,7 +1162,7 @@ fn cua_tests(t: &mut Tally) {
             &mut c,
             &enter_ctx,
             "key",
-            &obj(json::Member[member("keys", jstr(b"enter"))]),
+            &obj([]json::Member[member("keys", jstr(b"enter"))]),
             "requires human confirmation"
         ),
         "enter on a Send control refused"
@@ -1175,13 +1175,13 @@ fn cua_tests(t: &mut Tally) {
             &mut c,
             &pw_ctx,
             "clipboard_set",
-            &obj(json::Member[member("text", jstr(b"hunter2"))]),
+            &obj([]json::Member[member("text", jstr(b"hunter2"))]),
             "requires a human"
         ),
         "password field is human-only"
     );
     drag := obj(
-        json::Member[
+        []json::Member[
             member("from_x", json::Value::Int(100)),
             member("from_y", json::Value::Int(100)),
             member("to_x", json::Value::Int(1000)),
@@ -1201,7 +1201,7 @@ fn cua_tests(t: &mut Tally) {
     );
     // Clicking the bare background has no hit-testable target: fail closed.
     bare := obj(
-        json::Member[member("x", json::Value::Int(1270)), member("y", json::Value::Int(950))]
+        []json::Member[member("x", json::Value::Int(1270)), member("y", json::Value::Int(950))]
     );
     check(
         t,
@@ -1218,19 +1218,19 @@ fn cua_tests(t: &mut Tally) {
     // Clipboard helpers run as clients of the private display.
     c
         .clipboard
-        .paste_argv = string[
+        .paste_argv = []string[
             "/bin/sh".to_string(),
             "-c".to_string(),
             "printf %s \"$WAYLAND_DISPLAY\"".to_string()
         ];
     clip_file := f"{dir}/clip.txt";
-    c.clipboard.copy_argv = string["/bin/sh".to_string(), "-c".to_string(), f"cat > {clip_file}"];
+    c.clipboard.copy_argv = []string["/bin/sh".to_string(), "-c".to_string(), f"cat > {clip_file}"];
     match c.execute(&tool_cua::call_ctx(b"c12"), b"clipboard_get", &none) {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, false, "clipboard_get");
-            println("  {}", e.show());
+            println(f"  {e.show()}");
         },
-        out: tool_cua::CuaOutcome => {
+        Ok(out) => {
             check(
                 t,
                 get_str(&out.result, "text") == sidecar.wayland_display,
@@ -1244,13 +1244,13 @@ fn cua_tests(t: &mut Tally) {
             &mut c,
             &tool_cua::call_ctx(b"c13"),
             "clipboard_set",
-            &obj(json::Member[member("text", jstr(b"copied text"))])
+            &obj([]json::Member[member("text", jstr(b"copied text"))])
         ),
         "clipboard_set"
     );
     check(
         t,
-        (fs::read(clip_file.bytes()) ?? u8[]) == b"copied text",
+        (fs::read(clip_file.bytes()) ?? []u8()) == b"copied text",
         "clipboard_set feeds the helper"
     );
 
@@ -1260,7 +1260,7 @@ fn cua_tests(t: &mut Tally) {
             &mut c,
             &tool_cua::call_ctx(b"c14"),
             "close_window",
-            &obj(json::Member[member("window_id", jstr(b"pd:1"))])
+            &obj([]json::Member[member("window_id", jstr(b"pd:1"))])
         ),
         "close_window"
     );
@@ -1269,9 +1269,9 @@ fn cua_tests(t: &mut Tally) {
     match c.execute(
         &tool_cua::call_ctx(b"c16"),
         b"pointer_move",
-        &obj(json::Member[member("x", json::Value::Int(5000)), member("y", json::Value::Int(1))])
+        &obj([]json::Member[member("x", json::Value::Int(5000)), member("y", json::Value::Int(1))])
     ) {
-        e: tool_cua::CuaError => {
+        Err(e) => {
             check(t, e.show().contains("outside"), "point outside the display rejected");
         },
         _ => {
@@ -1292,7 +1292,7 @@ fn cua_tests(t: &mut Tally) {
     fs::remove_dir_all(dir.bytes()) ?? ();
 }
 
-fn decodes(png: &u8[], w: u32, h: u32) -> bool {
+fn decodes(png: &[u8], w: u32, h: u32) -> bool {
     mut img: ffi_media::BorgImg;
     mut rc: i32 = 0;
     unsafe {
@@ -1311,8 +1311,8 @@ fn decodes(png: &u8[], w: u32, h: u32) -> bool {
 // ---------- dictation tests ----------
 
 // 16 kHz s16le: ~-73 dBFS room noise, with a 0.1-amplitude 220 Hz tone in [from, to) frames.
-fn synth(frames: u64, from: u64, to: u64) -> u8[] {
-    mut out := u8[];
+fn synth(frames: u64, from: u64, to: u64) -> []u8 {
+    mut out := []u8();
     mut seed: u32 = 12345;
     for fr in frames {
         for i in tool_dictation::FRAME_SAMPLES {
@@ -1334,20 +1334,13 @@ fn synth(frames: u64, from: u64, to: u64) -> u8[] {
 
 fn dictation_tests(t: &mut Tally) {
     probe := tool_dictation::probe_runtime();
-    println(
-        "  dictation: model {} accel {} installed {} runtime {} recorder {}",
-        probe.model_id,
-        probe.accel,
-        probe.model_installed,
-        probe.runtime_installed,
-        probe.audio_backend
-    );
+    println(f"  dictation: model {probe.model_id} accel {probe.accel} installed {probe.model_installed} runtime {probe.runtime_installed} recorder {probe.audio_backend}");
     check(t, probe.model_id.starts_with(b"parakeet"), "probe_runtime names the model");
     check(t, probe.ready() == (probe.missing().len() == 0), "probe ready iff nothing missing");
 
     pcm := synth(150, 50, 100);
-    quiet := pcm[0..tool_dictation::FRAME_BYTES * 10].copy();
-    loud := pcm[tool_dictation::FRAME_BYTES * 60..tool_dictation::FRAME_BYTES * 70].copy();
+    quiet := pcm[0..tool_dictation::FRAME_BYTES * 10].to_vec();
+    loud := pcm[tool_dictation::FRAME_BYTES * 60..tool_dictation::FRAME_BYTES * 70].to_vec();
     silence := tool_dictation::level(&quiet);
     tone := tool_dictation::level(&loud);
     check(t, silence.rms_dbfs < -60.0, "silence meters below -60 dBFS");
@@ -1358,7 +1351,7 @@ fn dictation_tests(t: &mut Tally) {
     mut early := false;
     mut off: u64 = 0;
     while off < pcm.len() {
-        frame := pcm[off..off + tool_dictation::FRAME_BYTES].copy();
+        frame := pcm[off..off + tool_dictation::FRAME_BYTES].to_vec();
         speaking := vad.feed_frame(&frame);
         if speaking && (vad.frames <= 50) {
             early = true;
@@ -1393,7 +1386,7 @@ fn dictation_tests(t: &mut Tally) {
     );
     check(t, back.data == trimmed, "WAV round-trips the samples");
     match tool_dictation::decode_wav(b"RIFF....nope") {
-        e: tool_dictation::DictError => {
+        Err(e) => {
             check(t, true, "garbage WAV rejected");
         },
         _ => {
@@ -1423,7 +1416,7 @@ fn dictation_tests(t: &mut Tally) {
         if end > pcm.len() {
             end = pcm.len();
         }
-        chunk := pcm[i..end].copy();
+        chunk := pcm[i..end].to_vec();
         d.feed(&chunk);
         i = end;
     }
@@ -1444,7 +1437,7 @@ fn dictation_tests(t: &mut Tally) {
 
     // Cancel drops the utterance.
     d.press();
-    head := pcm[0..64000].copy();
+    head := pcm[0..64000].to_vec();
     d.feed(&head);
     d.cancel();
     check(t, d.is(.Idle) && (d.captured_bytes() == 0), "cancel discards audio");
@@ -1499,7 +1492,7 @@ fn main() {
     mut t := Tally { pass: 0, fail: 0 };
     cua_tests(&mut t);
     dictation_tests(&mut t);
-    println("tools_cua_dict_test: {} passed, {} failed", t.pass, t.fail);
+    println(f"tools_cua_dict_test: {t.pass} passed, {t.fail} failed");
     if t.fail != 0 {
         process::exit(1);
     }
