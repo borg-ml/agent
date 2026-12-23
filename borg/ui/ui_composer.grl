@@ -61,15 +61,15 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         rem := ((app.context_max.saturating_sub(app.context_used)) * 100) / app.context_max;
         clbl := f"{rem}% context left";
         ccol: u32 = if rem <= 10 { 0xff7b88 } else if rem <= 20 { 0xf0ad32 } else { 0x9b9095 };
-        clw := w.label_width(&clbl, 12.0, 480.0) ?? 92;
+        clw := w.label_width(&clbl, 13.0, 480.0) ?? 92;
         if end_x - clw > cx + 120 {
-            cr := rect(end_x - clw - 6, sy - 14, clw + 12, 20);
+            cr := rect(end_x - clw - 6, sy - 15, clw + 12, 22);
             hits.context = cr;
             hov := has_ptr && ui_geometry::contains(cr, px.i64(), py.i64());
             if hov {
                 w.pill(cr, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.22);
             }
-            w.label(end_x - clw, sy, clw + 2, &clbl, if hov { 0xfaf4f1 } else { ccol }, 12.0, 480.0);
+            w.label(end_x - clw, sy, clw + 2, &clbl, if hov { 0xfaf4f1 } else { ccol }, 13.0, 480.0);
             w.describe(.Button, &clbl, "", false, cr.x, cr.y, cr.w, cr.h);
             end_x -= clw + 18;
         }
@@ -116,17 +116,17 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             else if run_secs >= 60 { "running 59m 59s" }
             else { "running 59s" }
         };
-        bw := w.label_width_tabular(bucket, 12.0, st_wt) ?? 68;
-        aw := w.label_width_tabular(&st_txt, 12.0, st_wt) ?? 48;
+        bw := w.label_width_tabular(bucket, 13.0, st_wt) ?? 68;
+        aw := w.label_width_tabular(&st_txt, 13.0, st_wt) ?? 48;
         bw.max(aw)
     } else {
-        w.label_width(&st_txt, 12.0, st_wt) ?? 48
+        w.label_width(&st_txt, 13.0, st_wt) ?? 48
     };
-    iw_raw := if is_run { (w.label_width("Interrupt", 12.0, 580.0) ?? 52) } else { 0 };
+    iw_raw := if is_run { (w.label_width("Interrupt", 13.0, 580.0) ?? 52) } else { 0 };
     pill_inner := sw_raw.max(if is_run { (iw_raw - icon_w + 8).max(0) } else { 0 });
     sw := pill_inner.min((end_x - cx - icon_w).max(0));
     if sw > 0 {
-        sr := rect(st_x0 - 6, sy - 14, sw + icon_w + 12, 20);
+        sr := rect(st_x0 - 6, sy - 15, sw + icon_w + 12, 22);
         hits.status = sr;
         hov_st := has_ptr && ui_geometry::contains(sr, px.i64(), py.i64());
         if hov_st {
@@ -134,16 +134,16 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.pill(sr, hcol, 0.16, hcol, 0.10, hcol, 0.38);
         }
         if hov_st && is_run {
-            iw := w.label_width("Interrupt", 12.0, 580.0) ?? 52;
-            w.label(sr.x + (sr.w - iw) / 2, sy, sr.w - 4, "Interrupt", 0xff8a96, 12.0, 580.0);
+            iw := w.label_width("Interrupt", 13.0, 580.0) ?? 52;
+            w.label(sr.x + (sr.w - iw) / 2, sy, sr.w - 4, "Interrupt", 0xff8a96, 13.0, 580.0);
             w.describe(.Button, "Interrupt", "", false, sr.x, sr.y, sr.w, sr.h);
             cx += icon_w + sw;
         } else {
             disp_col: u32 = if hov_st { 0xfaf4f1 } else { st_col };
             if is_run || !app.live {
-                w.spinner(cx, sy - 9, disp_col, 0.96);
+                w.spinner(cx, sy - 10, disp_col, 0.96);
             } else {
-                w.pill(rect(cx, sy - 7, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
+                w.pill(rect(cx, sy - 8, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
             }
             cx += icon_w;
             if is_run {
@@ -151,26 +151,25 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
                 sb_col: u32 = if app.focused_subagent { 0x9b7bf7 } else { 0xff8470 };
                 txt_col: u32 = if do_sweep { sb_col } else { disp_col };
                 if do_sweep {
-                    act_w := (w.label_width_tabular(&st_txt, 12.0, st_wt) ?? sw).min(sw);
+                    act_w := (w.label_width_tabular(&st_txt, 13.0, st_wt) ?? sw).min(sw);
                     w.set_sweep_status(cx, act_w, app.focused_subagent);
                 }
-                w.label_tabular(cx, sy, sw + 2, &st_txt, txt_col, 12.0, st_wt);
+                w.label_tabular(cx, sy, sw + 2, &st_txt, txt_col, 13.0, st_wt);
                 if do_sweep { w.clear_sweep(); }
             } else {
-                w.label(cx, sy, sw + 2, &st_txt, disp_col, 12.0, st_wt);
+                w.label(cx, sy, sw + 2, &st_txt, disp_col, 13.0, st_wt);
             }
             w.describe(.Button, &st_txt, "", false, sr.x, sr.y, sr.w, sr.h);
             cx += sw;
         }
     }
 
-    sep_w := w.label_width(" · ", 12.0, 450.0) ?? 14;
+    gap: i64 = 20;
 
     // 2. Clickable/hoverable TUI-parity Agents pill (hover previews Team popover, click or F6 pins it)
     (ag_run, ag_wait, ag_tot) := ui_team::counts(&app.team);
-    if (pane_open || ag_tot > 0 || app.focused_subagent) && cx + sep_w + 68 < end_x {
-        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
-        cx += sep_w + 4;
+    if (pane_open || ag_tot > 0 || app.focused_subagent) && cx + gap + 68 < end_x {
+        cx += gap;
         active_and_wait := ag_run + ag_wait;
         ag_lbl := if ag_run > 0 {
             if active_and_wait == 1 { "1 subagent".to_string() } else { f"{active_and_wait} subagents" }
@@ -183,8 +182,8 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         };
         ag_icon_w: i64 = if ag_run > 0 { 14 } else { 10 };
         ag_x := cx;
-        aw := (w.label_width(&ag_lbl, 12.0, 520.0) ?? 56).min((end_x - cx - ag_icon_w).max(0));
-        tr := rect(ag_x - 6, sy - 14, aw + ag_icon_w + 12, 20);
+        aw := (w.label_width(&ag_lbl, 13.0, 520.0) ?? 56).min((end_x - cx - ag_icon_w).max(0));
+        tr := rect(ag_x - 6, sy - 15, aw + ag_icon_w + 12, 22);
         hits.team = tr;
         hover_ag := has_ptr && ui_geometry::contains(tr, px.i64(), py.i64());
         if hover_ag || pane_open {
@@ -193,106 +192,100 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         ag_active := ag_run > 0 || ag_wait > 0;
         ag_col: u32 = if hover_ag || pane_open { 0xe5ddff } else if ag_active { 0xa78bfa } else { 0x8c8288 };
         if ag_run > 0 {
-            w.spinner(cx, sy - 9, ag_col, 0.96);
+            w.spinner(cx, sy - 10, ag_col, 0.96);
         } else if ag_wait > 0 {
-            w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.35, ag_col, 0.35, ag_col, 0.95);
+            w.pill(rect(cx, sy - 8, 6, 6), ag_col, 0.35, ag_col, 0.35, ag_col, 0.95);
         } else {
-            w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.72, ag_col, 0.72, 0, 0.0);
+            w.pill(rect(cx, sy - 8, 6, 6), ag_col, 0.72, ag_col, 0.72, 0, 0.0);
         }
         cx += ag_icon_w;
         ag_txt_col: u32 = if hover_ag || pane_open { 0xe5ddff } else if ag_active { 0xb59ef5 } else { 0x9b9095 };
-        w.label(cx, sy, aw + 2, &ag_lbl, ag_txt_col, 12.0, 500.0);
+        w.label(cx, sy, aw + 2, &ag_lbl, ag_txt_col, 13.0, 500.0);
         w.describe(.Button, &ag_lbl, "", false, tr.x, tr.y, tr.w, tr.h);
         cx += aw;
     }
 
     // 2b. When focused on a subagent: show `to <name>` target badge + clickable `← director` pill (exact TUI behavior)
-    if app.focused_subagent && app.focused_agent_name.len() > 0 && cx + sep_w + 64 < end_x {
-        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
-        cx += sep_w + 4;
+    if app.focused_subagent && app.focused_agent_name.len() > 0 && cx + gap + 64 < end_x {
+        cx += gap;
         to_lbl := f"to {app.focused_agent_name}";
-        tw := (w.label_width(&to_lbl, 12.0, 560.0) ?? 56).min((end_x - cx).max(0));
-        w.label(cx, sy, tw + 2, &to_lbl, 0xc4b5fd, 12.0, 560.0);
+        tw := (w.label_width(&to_lbl, 13.0, 560.0) ?? 56).min((end_x - cx).max(0));
+        w.label(cx, sy, tw + 2, &to_lbl, 0xc4b5fd, 13.0, 560.0);
         cx += tw;
         back_lbl := "← director";
-        bw := w.label_width(back_lbl, 12.0, 520.0) ?? 58;
-        if cx + sep_w + bw + 14 < end_x {
-            w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
-            cx += sep_w + 4;
-            br := rect(cx - 5, sy - 14, bw + 10, 20);
+        bw := w.label_width(back_lbl, 13.0, 520.0) ?? 58;
+        if cx + gap + bw + 14 < end_x {
+            cx += gap;
+            br := rect(cx - 5, sy - 15, bw + 10, 22);
             hits.back_director = br;
             hb := has_ptr && ui_geometry::contains(br, px.i64(), py.i64());
             w.pill(br, 0xa78bfa, if hb { 0.22 } else { 0.10 }, 0x8b6bff, if hb { 0.15 } else { 0.06 }, 0xc4b5fd, if hb { 0.45 } else { 0.22 });
-            w.label(cx, sy, bw + 2, back_lbl, if hb { 0xffffff } else { 0xd8ccff }, 12.0, 520.0);
+            w.label(cx, sy, bw + 2, back_lbl, if hb { 0xffffff } else { 0xd8ccff }, 13.0, 520.0);
             w.describe(.Button, "Back to director (Esc)", "", false, br.x, br.y, br.w, br.h);
             cx += bw + 4;
         }
     }
 
     // 3. Clickable Model pill (opens floating Model Picker)
-    if app.model.len() > 0 && cx + sep_w + 48 < end_x {
-        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
-        cx += sep_w + 4;
-        mw := (w.label_width(&app.model, 12.0, 500.0) ?? 80).min((end_x - cx).max(0));
-        mr := rect(cx - 6, sy - 14, mw + 12, 20);
+    if app.model.len() > 0 && cx + gap + 48 < end_x {
+        cx += gap;
+        mw := (w.label_width(&app.model, 13.0, 500.0) ?? 80).min((end_x - cx).max(0));
+        mr := rect(cx - 6, sy - 15, mw + 12, 22);
         hits.model = mr;
         hov_m := has_ptr && ui_geometry::contains(mr, px.i64(), py.i64());
         if hov_m {
             w.pill(mr, 0xf27d24, 0.16, 0xdc6418, 0.10, 0xffb570, 0.36);
         }
-        w.label(cx, sy, mw + 2, &app.model, if hov_m { 0xfaf4f1 } else { 0xd6cad0 }, 12.0, 500.0);
+        w.label(cx, sy, mw + 2, &app.model, if hov_m { 0xfaf4f1 } else { 0xd6cad0 }, 13.0, 500.0);
         w.describe(.Button, &app.model, "", false, mr.x, mr.y, mr.w, mr.h);
         cx += mw;
     }
 
     // 4. Clickable Effort pill (opens Effort Picker)
-    if app.effort.len() > 0 && cx + sep_w + 32 < end_x {
-        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
-        cx += sep_w + 4;
+    if app.effort.len() > 0 && cx + gap + 32 < end_x {
+        cx += gap;
         ef_col: u32 = 0xa3989d;
-        ew := (w.label_width(&app.effort, 12.0, 540.0) ?? 36).min((end_x - cx).max(0));
-        er := rect(cx - 6, sy - 14, ew + 12, 20);
+        ew := (w.label_width(&app.effort, 13.0, 540.0) ?? 36).min((end_x - cx).max(0));
+        er := rect(cx - 6, sy - 15, ew + 12, 22);
         hits.effort = er;
         hov_e := has_ptr && ui_geometry::contains(er, px.i64(), py.i64());
         if hov_e {
             w.pill(er, 0xf29a4b, 0.18, 0xdc6418, 0.10, 0xffb570, 0.38);
         }
-        w.label(cx, sy, ew + 2, &app.effort, if hov_e { 0xfaf4f1 } else { ef_col }, 12.0, 540.0);
+        w.label(cx, sy, ew + 2, &app.effort, if hov_e { 0xfaf4f1 } else { ef_col }, 13.0, 540.0);
         w.describe(.Button, &app.effort, "", false, er.x, er.y, er.w, er.h);
         cx += ew;
     }
 
     // 5. Clickable Speed pill (shown when fast/ultrafast is offered or active)
-    if (app.fast_offered || app.ultrafast_offered || app.fast || app.ultrafast) && cx + sep_w + 40 < end_x {
+    if (app.fast_offered || app.ultrafast_offered || app.fast || app.ultrafast) && cx + gap + 40 < end_x {
         sp := if app.ultrafast { "ultrafast" } else if app.fast { "fast" } else { "standard" };
-        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
-        cx += sep_w + 4;
-        spw := (w.label_width(sp, 12.0, 500.0) ?? 40).min((end_x - cx).max(0));
-        spr := rect(cx - 6, sy - 14, spw + 12, 20);
+        cx += gap;
+        spw := (w.label_width(sp, 13.0, 500.0) ?? 40).min((end_x - cx).max(0));
+        spr := rect(cx - 6, sy - 15, spw + 12, 22);
         hits.speed = spr;
         hov_sp := has_ptr && ui_geometry::contains(spr, px.i64(), py.i64());
         if hov_sp {
             w.pill(spr, 0xf29a4b, 0.16, 0xdc6418, 0.10, 0xffb570, 0.36);
         }
         sp_col: u32 = if hov_sp { 0xfaf4f1 } else if app.fast || app.ultrafast { 0xf29a4b } else { 0x9c9095 };
-        w.label(cx, sy, spw + 2, sp, sp_col, 12.0, 500.0);
+        w.label(cx, sy, spw + 2, sp, sp_col, 13.0, 500.0);
         w.describe(.Button, sp, "", false, spr.x, spr.y, spr.w, spr.h);
         cx += spw;
     }
 
     // 6. Clickable Access mode pill (opens Access Picker)
-    if app.access >= 0 && cx + sep_w + 48 < end_x {
+    if app.access >= 0 && cx + gap + 48 < end_x {
         acc := if app.access == 0 { "full access" } else if app.access == 1 { "auto" } else { "manual" };
-        w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
-        cx += sep_w + 4;
-        acw := (w.label_width(acc, 12.0, 480.0) ?? 56).min((end_x - cx).max(0));
-        ar := rect(cx - 6, sy - 14, acw + 12, 20);
+        cx += gap;
+        acw := (w.label_width(acc, 13.0, 480.0) ?? 56).min((end_x - cx).max(0));
+        ar := rect(cx - 6, sy - 15, acw + 12, 22);
         hits.access = ar;
         hov_a := has_ptr && ui_geometry::contains(ar, px.i64(), py.i64());
         if hov_a {
             w.pill(ar, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.24);
         }
-        w.label(cx, sy, acw + 2, acc, if hov_a { 0xfaf4f1 } else { 0xa5999e }, 12.0, 480.0);
+        w.label(cx, sy, acw + 2, acc, if hov_a { 0xfaf4f1 } else { 0xa5999e }, 13.0, 480.0);
         w.describe(.Button, acc, "", false, ar.x, ar.y, ar.w, ar.h);
     }
 }
@@ -807,7 +800,7 @@ impl Composer {
         has_input := display.len() > 0 || self.image.bytes.len() > 0 || code;
         is_stop_btn := !app.pending && !code && !has_input && app.running;
         action := if app.pending { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Steer" } else { "Queue" } } else { "Send" };
-        btn_w: i64 = if code { 72 } else { 36 };
+        btn_w: i64 = if code { 72 } else { 32 };
         btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, btn_y, btn_w, btn_h);
         self.hits.send = btn_r;
         hover_btn := !app.pending && px > 0.0 && py > 0.0 && ui_geometry::contains(btn_r, px.i64(), py.i64());
