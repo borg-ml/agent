@@ -335,6 +335,8 @@ pub struct Window {
     picker_open: bool = false,
     picked_at: u64 = 0,
     layer: i32 = 0,
+    // Added to every x drawn, so a pane paints in its own coordinates.
+    pub origin_x: i64 = 0,
     text_alpha: f32 = 1.0,
     sweep_mode: i32 = 0,
     sweep_center_x: f32 = 0.0,
@@ -621,7 +623,7 @@ impl Window {
         (cx, cy, cw, ch) := self.active_clip();
         unsafe {
             gui_vk_push_rect(self.vk, self.layer,
-                rect.x.f32() * s, rect.y.f32() * s, rect.w.f32() * s, rect.h.f32() * s,
+                (rect.x + self.origin_x).f32() * s, rect.y.f32() * s, rect.w.f32() * s, rect.h.f32() * s,
                 cx, cy, cw, ch, 0.0, 2.0, 0.0,
                 rgb, 1.0, rgb, 1.0, 0, 0.0);
         }
@@ -634,7 +636,7 @@ impl Window {
         a := alpha.clamp(0.0, 1.0).f32();
         unsafe {
             gui_vk_push_rect(self.vk, self.layer,
-                rect.x.f32() * s, rect.y.f32() * s, rect.w.f32() * s, rect.h.f32() * s,
+                (rect.x + self.origin_x).f32() * s, rect.y.f32() * s, rect.w.f32() * s, rect.h.f32() * s,
                 cx, cy, cw, ch, 0.0, 2.0, 0.0,
                 rgb, a, rgb, a, 0, 0.0);
         }
@@ -647,7 +649,7 @@ impl Window {
         (cx, cy, cw, ch) := self.active_clip();
         unsafe {
             gui_vk_push_rect(self.vk, self.layer,
-                rect.x.f32() * s, rect.y.f32() * s, rect.w.f32() * s, rect.h.f32() * s,
+                (rect.x + self.origin_x).f32() * s, rect.y.f32() * s, rect.w.f32() * s, rect.h.f32() * s,
                 cx, cy, cw, ch,
                 (radius * self.scale).f32(), squircle_n.f32(), (border_px * self.scale).f32(),
                 top_rgb, top_a.f32(), bot_rgb, bot_a.f32(), brd_rgb, brd_a.f32());
@@ -1065,7 +1067,7 @@ impl Window {
         if text.len() == 0 { return true; }
         if width <= 0 { return false; }
         i := self.label_slot_opts(text, size, weight, code, tabular) ?? return false;
-        self.blit(i, x, baseline, width, rgb)
+        self.blit(i, x + self.origin_x, baseline, width, rgb)
     }
 
     fn rebuild_width_buckets(&mut self) {
@@ -1376,7 +1378,7 @@ impl Window {
         if !self.accessible { return; }
         if Some(b) := &mut self.access {
             s := self.scale;
-            b.item(role, name, value, focused, x.f64()*s, y.f64()*s, width.f64()*s, height.f64()*s);
+            b.item(role, name, value, focused, (x + self.origin_x).f64()*s, y.f64()*s, width.f64()*s, height.f64()*s);
         }
     }
 
@@ -1423,4 +1425,32 @@ pub fn wait(ms: i32) -> Event? {
         if rc == 0 { return None; }
         Some(translate_event(&raw))
     }
+}
+
+// `text` cut to `max_w` with a trailing ellipsis, at a word boundary when one is near.
+pub fn ellipsis(w: &mut Window, text: &str, max_w: i64, size: f64, weight: f64) -> string {
+    if (w.label_width(text, size, weight) ?? 0) <= max_w { return text.to_string(); }
+    ell_w := w.label_width("…", size, weight) ?? 12;
+    budget := (max_w - ell_w).max(20);
+    b := text.bytes();
+    mut lo: u64 = 0;
+    mut hi: u64 = b.len();
+    while lo < hi {
+        mid := (lo + hi + 1) / 2;
+        mut cut := mid;
+        while cut > 0 && (b[cut] & 0xc0) == 0x80 { cut -= 1; }
+        sub := b[0..cut].to_str() ?? "";
+        if (w.label_width(sub, size, weight) ?? 0) <= budget { lo = mid; }
+        else { hi = mid - 1; }
+    }
+    while lo > 0 && lo < b.len() && (b[lo] & 0xc0) == 0x80 { lo -= 1; }
+    // Snap back to word boundary when within 18 bytes of cut so we never chop mid-word
+    mut end := lo;
+    mut back := end;
+    while back > 0 && end - back < 18 && b[back - 1] != 32 { back -= 1; }
+    if back > 8 && b[back - 1] == 32 { end = back - 1; }
+    while end > 0 && b[end - 1] == 32 { end -= 1; }
+    while end > 0 && (b[end] & 0xc0) == 0x80 { end -= 1; }
+    prefix := b[0..end].to_str() ?? "";
+    f"{prefix}…"
 }

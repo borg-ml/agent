@@ -459,6 +459,7 @@ impl Settings {
         }
         for i in self.nav_rects.len() {
             if ui_geometry::contains(self.nav_rects[i], x, y) {
+                if i == SEC_PROVIDERS { self.close(); return ACT_OPEN_ACCOUNTS; }
                 self.section = i;
                 self.scroll = 0;
                 return ACT_NONE;

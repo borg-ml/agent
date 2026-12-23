@@ -6,13 +6,12 @@ use ui_rows;
 use ui_window;
 
 const TEXT: u32 = 0xe8e0df;
-const SOFT: u32 = 0xc9d3dc;
 const MUTED: u32 = 0x95878b;
 const ACCENT: u32 = 0xf27d24;
 const WARN: u32 = 0xf0ad32;
-const BG: u32 = 0x120f10;
-const EDGE: u32 = 0x3b2c32;
-const ROW: i64 = 66;
+const ROW: i64 = 96;
+const PROVIDER_ROW: i64 = 46;
+const NO_ROW: u64 = 18446744073709551615;
 
 pub struct SwitchLogin {
     pub lane: string,
@@ -148,7 +147,22 @@ pub enum Request {
     SaveProvider(SaveProviderRequest)
 }
 
+struct Quota {
+    label: string,
+    left: i64,
+    resets_at_ms: i64
+}
+
+// A painted button acts as the key it names, on login `row` when it belongs to one.
+struct Button {
+    r: ui_geometry::Rect,
+    code: u32,
+    mods: u32,
+    row: u64
+}
+
 pub struct Account {
+    quotas: []Quota,
     pub kind: string,
     pub name: string,
     pub active: bool,
@@ -199,7 +213,9 @@ pub struct Accounts {
     pub signin: SignIn = SignIn{ .. },
     signin_draft: SignInDraft? = None,
     provider_draft: ProviderDraft? = None,
-    add: AddKey? = None
+    add: AddKey? = None,
+    buttons: []Button = [],
+    side_first: u64 = 0
 }
 
 fn text_at(v: &json::Value, key: &str) -> string {
@@ -407,6 +423,7 @@ fn parse_account(a: &json::Value) -> Account {
     mut detail := "".to_string();
     mut stale := false;
     mut has_quota := false;
+    mut quotas := []Quota();
     mut banked := []BankedReset();
     mut banked_count: i64 = 0;
     match a.get("usage") {
@@ -422,7 +439,12 @@ fn parse_account(a: &json::Value) -> Account {
                 match u.get("windows") {
                     Some(ws) => {
                         match ws.as_array() {
-                            Some(items) => { has_quota = items.len() > 0; },
+                            Some(items) => {
+                                has_quota = items.len() > 0;
+                                for q in items {
+                                    quotas.push(Quota { label: text_at(q, "label"), left: left_percent(int_at(q, "used_percent")), resets_at_ms: int_at(q, "resets_at_ms") });
+                                }
+                            },
                             None => {}
                         }
                     },
@@ -452,6 +474,7 @@ fn parse_account(a: &json::Value) -> Account {
         if plan.len() > 0 { summary = f"{plan} plan"; }
     }
     Account {
+        quotas,
         kind,
         name: text_at(a, "name"),
         active: bool_at(a, "active"),
@@ -530,6 +553,7 @@ fn parse_custom_provider(p: &json::Value) -> Lane? {
                         name := text_at(k, "name");
                         if name.len() == 0 { continue; }
                         accounts.push(Account {
+                            quotas: []Quota(),
                             kind: "api_key".to_string(),
                             name,
                             active: bool_at(k, "active"),
@@ -864,7 +888,7 @@ fn provider_format_rect(row: u64, index: u8) -> ui_geometry::Rect {
 
 fn paint_provider_field(w: &mut ui_window::Window, width: i64, row: u64, field: u8, focus: u8, label: &str, value: &[u8], placeholder: &str, secret: bool, editing: bool) {
     y := provider_field_y(row);
-    if focus == field { w.fill(provider_field_rect(row, width), 0x281f24); }
+    if focus == field { input_box(w, provider_field_rect(row, width)); }
     w.label(40, y, 92, label, MUTED, 13.0, 500.0);
     mut shown := value.to_text_lossy();
     if secret && shown.len() > 0 { shown = mask_key(value); }
@@ -885,6 +909,35 @@ fn paint_provider_field(w: &mut ui_window::Window, width: i64, row: u64, field: 
 }
 
 const SIGNIN_NAME_ERROR: string = "Login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators, :*?\"<>| and the reserved name strategy are not allowed.";
+
+fn side_width(width: i64) -> i64 { if width >= 760 { 256 } else { 0 } }
+
+// The pane right of the provider list, kept to a readable width.
+fn pane_width(width: i64) -> i64 { (width - side_width(width)).min(1008) }
+
+fn panel(w: &ui_window::Window, r: ui_geometry::Rect) {
+    w.card(r, 18.0, 4.0, 1.0, 0x1c1619, 0.92, 0x161114, 0.94, 0xffffff, 0.08);
+}
+
+fn input_box(w: &ui_window::Window, r: ui_geometry::Rect) {
+    w.card(rect(r.x, r.y - 4, r.w, r.h), 9.0, 4.0, 1.0, 0x2a2025, 0.95, 0x261d22, 0.95, 0xf2a15f, 0.34);
+}
+
+// Draws a pill button and returns the x just past it.
+fn button(w: &mut ui_window::Window, out: &mut []Button, x: i64, y: i64, label: &str, tone: u8, code: u32, mods: u32, row: u64) -> i64 {
+    tw := w.label_width(label, 12.5, 560.0) ?? 60;
+    r := rect(x, y, tw + 26, 28);
+    real := rect(x + w.origin_x, y, r.w, r.h);
+    (px, py) := w.pointer_pos();
+    hot := px > 0.0 && ui_geometry::contains(real, px.i64(), py.i64());
+    rgb: u32 = if tone == 1 { 0xf27d24 } else if tone == 2 { 0xff7b88 } else { 0xffffff };
+    a := if tone == 0 { 0.022 } else { 0.10 };
+    w.pill(r, rgb, if hot { a + 0.05 } else { a }, rgb, if hot { a + 0.03 } else { a * 0.6 }, rgb, if hot { 0.24 } else { if tone == 0 { 0.06 } else { 0.22 } });
+    w.label(x + 13, y + 19, tw + 2, label, if tone == 2 { 0xffb3bb } else { TEXT }, 12.5, 560.0);
+    if w.accessible { w.describe(.Button, label, "", false, r.x, r.y, r.w, r.h); }
+    out.push(Button { r: real, code, mods, row });
+    x + r.w + 8
+}
 
 pub fn new() -> Accounts {
     Accounts { lanes: []Lane(), .. }
@@ -1625,13 +1678,6 @@ impl Accounts {
         }
     }
 
-    fn can_redeem(&self) -> bool {
-        if self.lane >= self.lanes.len() { return false; }
-        lane := &self.lanes[self.lane];
-        if self.cursor >= lane.accounts.len() { return false; }
-        can_redeem_account(&lane.accounts[self.cursor], &lane.id, lane.custom)
-    }
-
     fn shift_lane(&mut self, step: i64) {
         if self.lanes.len() < 2 { return; }
         mut next := self.lane.i64() + step;
@@ -1828,7 +1874,7 @@ impl Accounts {
                 self.error = "".to_string();
                 mut msg := f"Redeem {label} for {a.name}";
                 if clears.len() > 0 { msg.append(f" (clears {clears})"); }
-                msg.append("? Press U again to redeem (cannot be undone).");
+                msg.append("? Press U or click Confirm. This cannot be undone.");
                 self.notice = msg;
                 return .None;
             }
@@ -1850,7 +1896,7 @@ impl Accounts {
             if self.pending_provider_remove != id {
                 self.pending_provider_remove = id;
                 self.error = "".to_string();
-                self.notice = f"Press X again to remove provider {lane.label} and its saved keys.";
+                self.notice = f"Remove provider {lane.label} and its saved keys? Press X or click Confirm.";
                 return .None;
             }
             self.pending_provider_remove = "".to_string();
@@ -1938,7 +1984,7 @@ impl Accounts {
             if self.pending_remove != key {
                 self.pending_remove = key;
                 self.error = "".to_string();
-                self.notice = f"Press Delete again to remove {a.name} from {lane.label}.";
+                self.notice = f"Remove {a.name} from {lane.label}? Press Delete or click Confirm.";
                 return .None;
             }
             self.pending_remove = "".to_string();
@@ -1975,21 +2021,40 @@ impl Accounts {
         .None
     }
 
-    fn close_rect(width: i64) -> ui_geometry::Rect {
-        rect(width - 112, 8, 98, 32)
-    }
-
     fn list_bounds(width: i64, height: i64) -> ui_geometry::Rect {
-        rect(16, 142, width - 32, (height - 142 - 86).max(52))
+        side := side_width(width);
+        rect(side + 24, 164, pane_width(width) - 48, (height - 164 - 92).max(ROW))
     }
 
     fn view(&self, width: i64, height: i64) -> ui_rows::View {
         ui_rows::reveal(Self::list_bounds(width, height), ROW, self.count(), self.first, self.cursor)
     }
 
-    pub fn pointer(&self, x: i64, y: i64, width: i64, height: i64) -> ui_window::Pointer {
+    fn side_view(&self, width: i64, height: i64) -> ui_rows::View {
+        side := side_width(width);
+        ui_rows::reveal(rect(12, 68, side - 24, height - 116), PROVIDER_ROW, if side == 0 { 0 } else { self.lanes.len() }, self.side_first, self.lane)
+    }
+
+    fn form_open(&self) -> bool {
+        self.signin.active || self.signin_draft.is_some() || self.provider_draft.is_some() || self.add.is_some()
+    }
+
+    fn button_at(&self, x: i64, y: i64) -> u64? {
+        for i in self.buttons.len() {
+            if ui_geometry::contains(self.buttons[i].r, x, y) { return Some(i); }
+        }
+        None
+    }
+
+    pub fn pointer(&self, at_x: i64, y: i64, full: i64, height: i64) -> ui_window::Pointer {
+        if self.button_at(at_x, y).is_some() { return .Hand; }
+        if !self.form_open() {
+            if ui_rows::hit(self.side_view(full, height), at_x, y).is_some() || ui_rows::hit(self.view(full, height), at_x, y).is_some() { return .Hand; }
+            return .Default;
+        }
+        x := at_x - side_width(full);
+        width := pane_width(full);
         if self.signin.active {
-            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             if self.signin.accepts_code {
                 code_y: i64 = if self.signin.code.len() > 0 { 314 } else { 282 };
                 if ui_geometry::contains(rect(126, code_y - 16, width - 166, 30), x, y) { return .Text; }
@@ -1997,12 +2062,10 @@ impl Accounts {
             return .Default;
         }
         if self.signin_draft.is_some() {
-            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             if ui_geometry::contains(rect(32, 226, width - 64, 30), x, y) { return .Text; }
             return .Default;
         }
         if self.provider_draft.is_some() {
-            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
             focus := match &self.provider_draft { Some(d) => d.focus, None => 0 };
             for f in 8 {
@@ -2022,29 +2085,24 @@ impl Accounts {
             return .Default;
         }
         if self.add.is_some() {
-            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
             if ui_geometry::contains(rect(32, 202, width - 64, 30), x, y) || ui_geometry::contains(rect(32, 246, width - 64, 30), x, y) {
                 return .Text;
             }
             return .Default;
         }
-        if ui_geometry::contains(Self::close_rect(width), x, y) { return .Hand; }
-        if self.lanes.len() > 1 && y >= 54 && y < 90 && ((x >= 20 && x < 60) || (x >= width - 60 && x < width - 20)) { return .Hand; }
-        if ui_rows::hit(self.view(width, height), x, y).is_some() { return .Hand; }
         .Default
     }
 
-    pub fn click(&mut self, x: i64, y: i64, width: i64, height: i64) -> Request {
-        if self.signin.active {
-            if ui_geometry::contains(Self::close_rect(width), x, y) { return .SignInCancel; }
-            return .None;
+    pub fn click(&mut self, at_x: i64, y: i64, full: i64, height: i64) -> Request {
+        if Some(i) := self.button_at(at_x, y) {
+            (code, mods, row) := (self.buttons[i].code, self.buttons[i].mods, self.buttons[i].row);
+            if row != NO_ROW { self.select(row); }
+            return self.key(code, mods, 0);
         }
-        if self.signin_draft.is_some() {
-            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
-            return .None;
-        }
+        x := at_x - side_width(full);
+        width := pane_width(full);
+        if self.signin.active || self.signin_draft.is_some() { return .None; }
         if self.provider_draft.is_some() {
-            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
             orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
             focus := match &self.provider_draft { Some(d) => d.focus, None => 0 };
             for f in 8 {
@@ -2079,7 +2137,6 @@ impl Accounts {
             return .None;
         }
         if self.add.is_some() {
-            if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
             if ui_geometry::contains(rect(32, 202, width - 64, 30), x, y) {
                 if Some(add) := &mut self.add { add.focus = 0; }
             } else if ui_geometry::contains(rect(32, 246, width - 64, 30), x, y) {
@@ -2090,20 +2147,26 @@ impl Accounts {
         self.pending_remove = "".to_string();
         self.pending_reset = "".to_string();
         self.pending_provider_remove = "".to_string();
-        if ui_geometry::contains(Self::close_rect(width), x, y) { return .Close; }
-        if y >= 54 && y < 90 {
-            if x >= 20 && x < 60 { self.shift_lane(-1); return .None; }
-            if x >= width - 60 && x < width - 20 { self.shift_lane(1); return .None; }
+        if Some(i) := ui_rows::hit(self.side_view(full, height), at_x, y) {
+            self.shift_lane(i.i64() - self.lane.i64());
+            return .None;
         }
-        v := self.view(width, height);
-        if Some(i) := ui_rows::hit(v, x, y) {
-            if i == self.cursor { return self.activate(); }
-            self.cursor = i;
-            self.selected = self.lanes[self.lane].accounts[i].name.to_string();
+        if Some(i) := ui_rows::hit(self.view(full, height), at_x, y) {
+            self.select(i);
             self.notice = "".to_string();
             self.error = "".to_string();
         }
         .None
+    }
+
+    fn select(&mut self, row: u64) {
+        if row >= self.count() { return; }
+        if row != self.cursor {
+            self.pending_remove = "".to_string();
+            self.pending_reset = "".to_string();
+        }
+        self.cursor = row;
+        self.selected = self.lanes[self.lane].accounts[row].name.to_string();
     }
 
     fn summary(&self, reading: bool) -> string {
@@ -2121,44 +2184,68 @@ impl Accounts {
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, now_ms: u64) {
-        width := w.width;
+        full := w.width;
         height := w.height;
-        w.label(24, 36, width - 148, "Accounts & usage", TEXT, 20.0, 600.0);
+        side := side_width(full);
+        mut btns := []Button();
+        w.label(24, 36, full - 360, "Accounts & usage", TEXT, 20.0, 600.0);
         if w.accessible {
-            w.describe(.Heading, "Accounts & usage", "Choose the login new turns spend in this provider", false, 12, 8, width - 148, 42);
+            w.describe(.Heading, "Accounts & usage", "Choose the login new turns spend in this provider", false, 12, 8, full - 360, 42);
         }
-        close := Self::close_rect(width);
-        w.label(close.x + 12, 34, close.w - 12, "✕ Close", MUTED, 13.0, 500.0);
-        if w.accessible { w.describe(.Button, "Close accounts", "", false, close.x, close.y, close.w, close.h); }
-        w.divider(49, EDGE);
-
-        prev_active := self.lanes.len() > 1 && self.lane > 0;
-        next_active := self.lanes.len() > 1 && self.lane + 1 < self.lanes.len();
-        prev := rect(24, 54, 34, 36);
-        next := rect(width - 58, 54, 34, 36);
-        if w.accessible {
-            w.describe(.Button, "Previous provider", "", false, prev.x, prev.y, prev.w, prev.h);
-            w.describe(.Button, "Next provider", "", false, next.x, next.y, next.w, next.h);
+        mut hx := full - 92;
+        _ := button(w, &mut btns, hx, 12, "× Close", 0, 41, 0, NO_ROW);
+        if !self.form_open() {
+            if full >= 480 {
+                hx -= 88;
+                _ := button(w, &mut btns, hx, 12, "Refresh", 0, 21, 0, NO_ROW);
+            }
+            if full >= 620 {
+                hx -= 128;
+                _ := button(w, &mut btns, hx, 12, "+ Add provider", 0, 19, 0, NO_ROW);
+            }
         }
-        w.label(prev.x + 8, 79, 24, "‹", if prev_active { ACCENT } else { EDGE }, 20.0, 500.0);
-        w.label(next.x + 8, 79, 24, "›", if next_active { ACCENT } else { EDGE }, 20.0, 500.0);
+        w.fill_alpha(rect(0, 52, full, 1), 0xffffff, 0.014);
+        (px, py) := w.pointer_pos();
 
-        mut title := "Accounts".to_string();
-        if self.lane < self.lanes.len() { title = self.lanes[self.lane].label.to_string(); }
-        span := w.label_width(&title, 17.0, 550.0) ?? 0;
-        mid := width - 136;
-        x := 68 + ((mid - span).max(0) / 2);
-        w.label(x, 79, mid, &title, TEXT, 17.0, 550.0);
-        if w.accessible { w.describe(.Status, "Provider", &title, true, 58, 48, mid, 40); }
+        // Every provider at once: a green dot has a login, the rest can be connected here.
+        sv := self.side_view(full, height);
+        self.side_first = sv.first;
+        if side > 0 { w.fill_alpha(rect(side, 53, 1, height - 53), 0xffffff, 0.014); }
+        for i in sv.first..sv.end {
+            r := ui_rows::row(sv, i) ?? continue;
+            l := &self.lanes[i];
+            on := i == self.lane;
+            cr := rect(r.x, r.y + 1, r.w, r.h - 2);
+            if on { w.card(cr, 12.0, 4.0, 1.0, 0xf27d24, 0.08, 0xdc6418, 0.05, 0xffb570, 0.16); }
+            else if px > 0.0 && ui_geometry::contains(cr, px.i64(), py.i64()) { w.card(cr, 12.0, 4.0, 0.0, 0xffffff, 0.045, 0xffffff, 0.03, 0, 0.0); }
+            connected := l.accounts.len() > 0 || l.usage_summary.len() > 0;
+            w.pill(rect(r.x + 14, r.y + 14, 7, 7), if connected { 0x9fcb67 } else { 0x6b5f64 }, 0.95, if connected { 0x9fcb67 } else { 0x6b5f64 }, 0.95, 0, 0.0);
+            w.label(r.x + 32, r.y + 21, r.w - 44, &l.label, if on || connected { TEXT } else { 0xb0a4a8 }, 13.5, if on { 600.0 } else { 500.0 });
+            sub := ui_window::ellipsis(w, &provider_line(l), r.w - 44, 11.5, 420.0);
+            w.label(r.x + 32, r.y + 37, r.w - 44, &sub, MUTED, 11.5, 420.0);
+            if w.accessible { w.describe(.Option, &l.label, &sub, on, r.x, r.y, r.w, r.h); }
+        }
 
-        info := self.summary(self.reading);
-        w.label(24, 118, width - 48, &info, MUTED, 13.5, 400.0);
-        if w.accessible { w.describe(.Status, "Account summary", &info, false, 24, 94, width - 48, 28); }
-        w.divider(132, EDGE);
+        w.origin_x = side;
+        width := pane_width(full);
+        if self.provider_draft.is_none() {
+            mut title := "Accounts".to_string();
+            if self.lane < self.lanes.len() { title = self.lanes[self.lane].label.to_string(); }
+            tx: i64 = if side == 0 && self.lanes.len() > 1 { 64 } else { 24 };
+            if side == 0 && self.lanes.len() > 1 && !self.form_open() {
+                _ := button(w, &mut btns, 20, 66, "‹", 0, 80, 0, NO_ROW);
+                _ := button(w, &mut btns, width - 56, 66, "›", 0, 79, 0, NO_ROW);
+            }
+            w.label(tx, 86, width - tx - 64, &title, TEXT, 18.0, 620.0);
+            if w.accessible { w.describe(.Status, "Provider", &title, true, tx, 64, width - tx - 64, 28); }
+            info := self.summary(self.reading);
+            w.label(tx, 106, width - tx - 64, &info, MUTED, 12.5, 420.0);
+            if w.accessible { w.describe(.Status, "Account summary", &info, false, tx, 92, width - tx - 64, 20); }
+        }
 
         if self.signin.active {
             si := &self.signin;
-            w.fill(rect(24, 156, width - 48, height - 232), 0x1a1417);
+            panel(w, rect(24, 156, width - 48, (height - 216).min(250)));
             w.label(40, 184, width - 80, "Sign in with browser", TEXT, 17.0, 600.0);
             if w.accessible { w.describe(.Heading, "Sign in with browser", "", true, 40, 166, width - 80, 30); }
             mut status := f"{si.label}   ·   {si.status}";
@@ -2176,7 +2263,7 @@ impl Accounts {
             if si.accepts_code {
                 code_y: i64 = if si.code.len() > 0 { 314 } else { 282 };
                 w.label(40, code_y, 90, "Code", MUTED, 13.0, 500.0);
-                w.fill(rect(126, code_y - 16, width - 166, 30), 0x281f24);
+                input_box(w, rect(126, code_y - 16, width - 166, 30));
                 mut prompt := "Paste code or callback URL".to_string();
                 mut prompt_color := MUTED;
                 if si.code_input.len() > 0 {
@@ -2190,27 +2277,35 @@ impl Accounts {
                 }
             }
             if self.notice.len() > 0 {
-                w.label(40, height - 110, width - 80, &self.notice, ACCENT, 13.5, 500.0);
+                w.label(40, (height - 116).min(346), width - 80, &self.notice, ACCENT, 13.5, 500.0);
             }
             mut hint := if si.accepts_code {
                 "Ctrl+O   Open link    Ctrl+C   Copy link    Enter   Submit code    Esc   Cancel sign-in".to_string()
             } else {
                 "O   Open link    C   Copy link    Esc   Cancel sign-in".to_string()
             };
+            mut bx: i64 = 40;
+            by := (height - 100).min(362);
+            if si.url.len() > 0 { bx = button(w, &mut btns, bx, by, "Open link", 1, 18, 0x40, NO_ROW); }
+            if si.url.len() > 0 || si.code.len() > 0 { bx = button(w, &mut btns, bx, by, if si.url.len() > 0 { "Copy link" } else { "Copy code" }, 0, 6, 0x40, NO_ROW); }
+            if si.accepts_code { bx = button(w, &mut btns, bx, by, "Submit code", 0, 40, 0, NO_ROW); }
+            _ := button(w, &mut btns, bx, by, "Cancel sign-in", 0, 41, 0, NO_ROW);
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+            w.origin_x = 0;
+            self.buttons = btns;
             return;
         }
 
         if Some(d) := &self.signin_draft {
-            w.fill(rect(24, 156, width - 48, height - 232), 0x1a1417);
+            panel(w, rect(24, 156, width - 48, (height - 216).min(200)));
             title := f"Sign in to {d.label} with browser";
             w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
             if w.accessible { w.describe(.Heading, &title, "", true, 40, 166, width - 80, 30); }
             desc := "Optional name for this login. Leave blank to use the automatic name. Borg keeps working while the browser sign-in waits.";
             w.label(40, 202, width - 80, &desc, MUTED, 12.5, 400.0);
             name_y: i64 = 242;
-            if !d.starting { w.fill(rect(32, name_y - 16, width - 64, 30), 0x281f24); }
+            if !d.starting { input_box(w, rect(32, name_y - 16, width - 64, 30)); }
             w.label(40, name_y, 90, "Login name", MUTED, 13.0, 500.0);
             mut name_text := d.name.to_text_lossy();
             if name_text.len() == 0 {
@@ -2234,13 +2329,19 @@ impl Accounts {
                 if w.accessible { w.describe(.Status, "Sign-in status", "Opening browser sign-in…", false, 40, 274, width - 80, 26); }
             }
             hint := if d.starting { "Opening browser sign-in…" } else { "Type optional login name    Enter  start sign-in    Esc  cancel" };
+            if !d.starting {
+                bx := button(w, &mut btns, 40, (height - 100).min(312), "Start sign-in", 1, 40, 0, NO_ROW);
+                _ := button(w, &mut btns, bx, (height - 100).min(312), "Cancel", 0, 41, 0, NO_ROW);
+            }
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+            w.origin_x = 0;
+            self.buttons = btns;
             return;
         }
 
         if Some(d) := &self.provider_draft {
-            w.fill(rect(24, 62, width - 48, height - 88), 0x1a1417);
+            panel(w, rect(24, 62, width - 48, (provider_field_y(8) - 10).min(height - 104)));
             orig := d.original.len() > 0;
             size := provider_page_size(height);
             pages := provider_page_count(orig, height);
@@ -2266,11 +2367,11 @@ impl Accounts {
                             paint_provider_field(w, width, row, 2, d.focus, "Base URL", &d.base_url, "https://api.example.com/v1", false, !d.saving);
                         } else if f == 3 {
                             fy := provider_field_y(row);
-                            if d.focus == 3 { w.fill(provider_field_rect(row, width), 0x281f24); }
+                            if d.focus == 3 { input_box(w, provider_field_rect(row, width)); }
                             w.label(40, fy, 92, "API format", MUTED, 13.0, 500.0);
                             openai_sel := d.api_format == "openai";
-                            if openai_sel { w.fill(provider_format_rect(row, 0), 0x34272d); }
-                            else { w.fill(provider_format_rect(row, 1), 0x34272d); }
+                            if openai_sel { input_box(w, provider_format_rect(row, 0)); }
+                            else { input_box(w, provider_format_rect(row, 1)); }
                             w.label(150, fy, 78, "OpenAI", if openai_sel { ACCENT } else { MUTED }, 14.0, if openai_sel { 600.0 } else { 450.0 });
                             w.label(246, fy, 84, "Anthropic", if !openai_sel { ACCENT } else { MUTED }, 14.0, if !openai_sel { 600.0 } else { 450.0 });
                             if w.accessible {
@@ -2285,7 +2386,7 @@ impl Accounts {
                             paint_provider_field(w, width, row, 6, d.focus, "Key name", &d.key_name, "default", false, !d.saving);
                         } else {
                             fy := provider_field_y(row);
-                            if d.focus == 7 { w.fill(provider_field_rect(row, width), 0x281f24); }
+                            if d.focus == 7 { input_box(w, provider_field_rect(row, width)); }
                             w.label(40, fy, 150, "Clear saved keys", MUTED, 13.0, 500.0);
                             mut toggle := if d.clear_auth { "On — remove saved keys when saved" } else { "Off — saved keys stay unchanged" };
                             if d.clear_auth && d.api_key.trim().len() > 0 { toggle = "On — replace saved keys with the new key"; }
@@ -2306,21 +2407,27 @@ impl Accounts {
                 w.label(40, ey, width - 80, "Saving provider…", ACCENT, 13.5, 500.0);
             }
             hint := if d.saving { "Saving provider…" } else if pages > 1 { "Type or paste   Tab  next field (pages follow)   Enter  save   Esc  cancel" } else if d.focus == 7 { "Space/Enter  toggle   Ctrl+Enter  save   Tab  next   Esc  cancel" } else if d.focus == 3 { "Enter/Left/Right  switch format   Ctrl+Enter  save   Tab  next   Esc  cancel" } else { "Type or paste   Tab  next field   Enter  save   Esc  cancel" };
+            if !d.saving {
+                bx := button(w, &mut btns, width - 230, 73, "Save provider", 1, 40, 0x40, NO_ROW);
+                _ := button(w, &mut btns, bx, 73, "Cancel", 0, 41, 0, NO_ROW);
+            }
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+            w.origin_x = 0;
+            self.buttons = btns;
             return;
         }
 
         if Some(add) := &self.add {
-            w.fill(rect(24, 156, width - 48, height - 232), 0x1a1417);
+            panel(w, rect(24, 156, width - 48, (height - 216).min(218)));
             kind_label := if add.kind == "api_key" { "API key".to_string() } else { "subscription key".to_string() };
             title := if add.custom { f"Add {add.label} API key" } else { f"Add {add.label} {kind_label}" };
             w.label(40, 184, width - 80, &title, TEXT, 17.0, 600.0);
             if w.accessible { w.describe(.Heading, &title, "", true, 40, 166, width - 80, 30); }
             name_y: i64 = 218;
             key_y: i64 = 262;
-            if add.focus == 0 { w.fill(rect(32, name_y - 16, width - 64, 30), 0x281f24); }
-            if add.focus == 1 { w.fill(rect(32, key_y - 16, width - 64, 30), 0x281f24); }
+            if add.focus == 0 { input_box(w, rect(32, name_y - 16, width - 64, 30)); }
+            if add.focus == 1 { input_box(w, rect(32, key_y - 16, width - 64, 30)); }
             w.label(40, name_y, 90, "Name", MUTED, 13.0, 500.0);
             mut name_text := add.name.to_text_lossy();
             if name_text.len() == 0 { name_text = f"({add.default_name})"; }
@@ -2353,164 +2460,149 @@ impl Accounts {
                 w.label(40, 310, width - 80, "Saving key…", ACCENT, 13.5, 500.0);
             }
             hint := if add.saving { "Saving key…" } else { "Type or paste    Tab  switch field    Enter  save    Esc  cancel" };
+            if !add.saving {
+                bx := button(w, &mut btns, 40, (height - 100).min(330), "Save key", 1, 40, 0, NO_ROW);
+                _ := button(w, &mut btns, bx, (height - 100).min(330), "Cancel", 0, 41, 0, NO_ROW);
+            }
             w.label(24, height - 17, width - 48, hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, hint, "", false, 24, height - 42, width - 48, 28); }
+            w.origin_x = 0;
+            self.buttons = btns;
             return;
         }
 
-        mut current_detail := "".to_string();
-        mut current_summary := "".to_string();
-        mut current_name := "".to_string();
-        if self.lane < self.lanes.len() && self.cursor < self.lanes[self.lane].accounts.len() {
-            a := &self.lanes[self.lane].accounts[self.cursor];
-            current_detail = a.detail.to_string();
-            current_summary = a.summary.to_string();
-            current_name = a.name.to_string();
-            if (current_detail.len() != 0) && (current_detail == current_summary) { current_detail = "".to_string(); }
-            bd := banked_detail(a, now_ms);
-            if bd.len() > 0 {
-                if current_detail.len() > 0 { current_detail.append(" · "); }
-                current_detail.append("Banked resets: ");
-                current_detail.append(&bd);
+        if self.lane < self.lanes.len() {
+            lane := &self.lanes[self.lane];
+            mut bx: i64 = 24;
+            can_sign := !lane.custom && signin_supported(&lane.id);
+            if can_sign { bx = button(w, &mut btns, bx, 122, if lane.accounts.len() == 0 { "Sign in" } else { "Add login" }, 1, 4, 0, NO_ROW); }
+            if add_key_kind(lane).len() > 0 { bx = button(w, &mut btns, bx, 122, "Add key", if can_sign { 0 } else { 1 }, 14, 0, NO_ROW); }
+            if !lane.custom && lane.strategy.len() > 0 && lane.accounts.len() > 0 {
+                bx = button(w, &mut btns, bx, 122, &f"Switching: {strategy_label(&lane.strategy)}", 0, 22, 0, NO_ROW);
             }
-        }
-        view := self.view(width, height);
-        self.first = view.first;
-        n := self.count();
-        if n == 0 {
-            lane_id := if self.lane < self.lanes.len() { self.lanes[self.lane].id.to_string() } else { "".to_string() };
-            mut empty := "No switchable logins for this provider.".to_string();
-            if (self.lane < self.lanes.len()) && self.lanes[self.lane].custom {
-                empty = "No saved API keys for this custom provider. Manage them in Settings › Providers.".to_string();
-            }
-            else if lane_id == "google" { empty = "Gemini signs in through the official agy CLI; no named logins to switch.".to_string(); }
-            else if lane_id == "grok" { empty = "Grok uses the vendor login; no named logins to switch.".to_string(); }
-            else if lane_id == "muse" { empty = "Muse uses the vendor login; no named logins to switch.".to_string(); }
-            else if self.loaded { empty = "No saved logins for this provider. Add one in the terminal with /login.".to_string(); }
-            w.label(28, 176, width - 56, &empty, MUTED, 14.0, 400.0);
-            if self.lane < self.lanes.len() {
-                u := &self.lanes[self.lane];
-                if (u.usage_summary.len() > 0) || (u.email.len() > 0) {
-                    mut head := "Provider usage".to_string();
-                    if u.email.len() > 0 {
-                        head.append("   ·   configured email ");
-                        head.append(&u.email);
-                    }
-                    w.label(28, 204, width - 56, &head, MUTED, 12.5, 500.0);
-                    if u.usage_summary.len() > 0 { w.label(28, 228, width - 56, &u.usage_summary, TEXT, 15.0, 450.0); }
-                    if u.usage_detail.len() > 0 { w.label(28, 252, width - 56, &u.usage_detail, MUTED, 13.0, 400.0); }
-                    if w.accessible {
-                        mut desc := head.to_string();
-                        if u.usage_summary.len() > 0 { desc.append(" · "); desc.append(&u.usage_summary); }
-                        if u.usage_detail.len() > 0 { desc.append(" · "); desc.append(&u.usage_detail); }
-                        w.describe(.Status, "Provider usage", &desc, false, 28, 186, width - 56, 100);
-                    }
-                }
-            }
-        }
-        for i in view.first..view.end {
-            Some(r) := ui_rows::row(view, i) else { continue; };
-            a := &self.lanes[self.lane].accounts[i];
-            selected := i == self.cursor;
-            if selected {
-                w.fill(r, 0x231b1f);
-                w.fill(rect(r.x, r.y + 10, 2, ROW - 20), ACCENT);
-            }
-            w.label(r.x + 12, r.y + 25, 20, if a.active { "●" } else { "○" }, if a.active { ACCENT } else { MUTED }, 15.0, 500.0);
-            tag := state_label(a);
-            tag_w := (w.label_width(&tag, 12.5, 500.0) ?? 48).min(124).max(44);
-            name_color := if a.active || selected { TEXT } else { SOFT };
-            w.label(r.x + 32, r.y + 24, (r.w - 44 - tag_w - 8).max(24), &a.name, name_color, 15.0, if a.active { 550.0 } else { 450.0 });
-            tag_color := if a.env { if a.active { WARN } else { MUTED } }
-                else if a.active { ACCENT } else if a.stale || (a.status.len() > 0 && a.status != "ready" && a.status != "ok") { WARN }
-                else { MUTED };
-            w.label(r.x + r.w - tag_w - 12, r.y + 24, tag_w, &tag, tag_color, 12.5, 500.0);
-            mut summary := a.summary.to_string();
-            if summary.len() == 0 {
-                if a.kind == "api_key" || a.kind == "api-key" { summary = "API key · pay per use".to_string(); }
-                else if self.reading { summary = "Checking usage…".to_string(); }
-                else if self.loaded { summary = "No usage reported yet".to_string(); }
-                else { summary = "Loading account…".to_string(); }
-            }
-            if a.banked_count > 0 {
-                next := next_banked_expiry(a, now_ms);
-                if next > 0 {
-                    when := expiry_in(now_ms, next);
-                    if when.len() > 0 {
-                        summary.append(" · expires ");
-                        summary.append(&when);
-                    }
-                }
-            }
-            w.label(r.x + 32, r.y + 47, r.w - 44, &summary, MUTED, 13.5, 400.0);
-            if w.accessible {
-                mut desc := f"{a.name}, {tag}, {summary}";
-                if a.detail.len() > 0 { desc.append(" · "); desc.append(&a.detail); }
-                bd := banked_detail(a, now_ms);
-                if bd.len() > 0 { desc.append(" · banked resets: "); desc.append(&bd); }
-                w.describe(.Option, &desc, "", selected, r.x, r.y, r.w, r.h);
+            if lane.custom && lane.provider_id.len() > 0 {
+                bx = button(w, &mut btns, bx, 122, "Edit provider", 0, 8, 0, NO_ROW);
+                sure := self.pending_provider_remove == lane.provider_id;
+                _ := button(w, &mut btns, bx, 122, if sure { "Confirm" } else { "Remove provider" }, if sure { 2 } else { 0 }, 27, 0, NO_ROW);
             }
         }
 
-        w.divider(height - 44, EDGE);
-        if self.error.len() > 0 {
-            w.label(24, height - 64, width - 48, &self.error, WARN, 13.5, 500.0);
-            if w.accessible { w.describe(.Status, "Accounts error", &self.error, true, 24, height - 86, width - 48, 26); }
-        } else if self.notice.len() > 0 {
-            w.label(24, height - 64, width - 48, &self.notice, ACCENT, 13.5, 500.0);
-            if w.accessible { w.describe(.Status, "Accounts notice", &self.notice, true, 24, height - 86, width - 48, 26); }
-        } else if current_detail.len() > 0 {
-            detail := f"{current_name} · {current_detail}";
-            w.label(24, height - 64, width - 48, &detail, MUTED, 13.5, 400.0);
-            if w.accessible { w.describe(.Status, "Selected login detail", &detail, false, 24, height - 86, width - 48, 26); }
+        w.origin_x = 0;
+        view := self.view(full, height);
+        self.first = view.first;
+        if self.count() == 0 {
+            ex := side + 24;
+            ew := width - 48;
+            panel(w, rect(ex, 164, ew, 116));
+            mut empty := "Loading providers…".to_string();
+            mut more := "".to_string();
+            if self.lane < self.lanes.len() {
+                u := &self.lanes[self.lane];
+                empty = if u.usage_summary.len() > 0 { u.usage_summary.to_string() } else { f"{u.label} is not connected" };
+                more = if u.custom { "Add an API key for this provider.".to_string() }
+                    else if u.id == "google" { "Gemini signs in through the official agy CLI.".to_string() }
+                    else if u.id == "grok" || u.id == "muse" { f"{u.label} uses its own app's login." }
+                    else if signin_supported(&u.id) { "Sign in with the browser to use its models.".to_string() }
+                    else { "Add a key to use its models.".to_string() };
+                if u.email.len() > 0 { more = f"Signed in as {u.email}"; }
+                if u.usage_detail.len() > 0 { more = u.usage_detail.to_string(); }
+            }
+            w.label(ex + 22, 206, ew - 44, &empty, TEXT, 15.0, 550.0);
+            w.label(ex + 22, 232, ew - 44, &more, MUTED, 13.0, 420.0);
+            if w.accessible { w.describe(.Status, &empty, &more, false, ex, 164, ew, 116); }
         }
-        mut can_strategy := false;
-        if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && self.lanes[self.lane].strategy.len() > 0 { can_strategy = true; }
-        mut can_remove := false;
-        if self.lane < self.lanes.len() && removable_account(&self.lanes[self.lane], self.cursor) { can_remove = true; }
-        mut can_signin := false;
-        if self.lane < self.lanes.len() && !self.lanes[self.lane].custom && signin_supported(&self.lanes[self.lane].id) { can_signin = true; }
-        mut can_addkey := false;
-        if self.lane < self.lanes.len() && add_key_kind(&self.lanes[self.lane]).len() > 0 { can_addkey = true; }
-        mut can_remove_provider := false;
-        if self.lane < self.lanes.len() && self.lanes[self.lane].custom && self.lanes[self.lane].provider_id.len() > 0 { can_remove_provider = true; }
-        can_reset := self.can_redeem();
-        mut hint := "".to_string();
-        if width >= 620 {
-            hint = "↑ ↓  Select    ← →  Provider    Enter  Switch login".to_string();
-            if can_signin { hint.append("    A  Sign in"); }
-            if can_addkey { hint.append("    K  Add key"); }
-            if can_strategy { hint.append("    S  Strategy"); }
-            if can_reset { hint.append("    U  Redeem"); }
-            if can_remove { hint.append("    Del  Remove"); }
-            if can_remove_provider { hint.append("    X  Remove"); }
-            hint.append("    P  Add provider");
-            if can_remove_provider { hint.append("    E  Edit provider"); }
-            hint.append("    R  Refresh usage    Esc  Close");
-        } else if width >= 440 {
-            hint = "↑↓ Select   ←→ Provider   Enter Switch".to_string();
-            if can_signin { hint.append("   A Sign in"); }
-            if can_addkey { hint.append("   K Add key"); }
-            if can_strategy { hint.append("   S Strategy"); }
-            if can_reset { hint.append("   U Redeem"); }
-            if can_remove { hint.append("   Del Remove"); }
-            if can_remove_provider { hint.append("   X Remove"); }
-            hint.append("   P Add provider");
-            if can_remove_provider { hint.append("   E Edit"); }
-            hint.append("   R Refresh   Esc Close");
-        } else {
-            hint = "↑↓   ←→   Enter".to_string();
-            if can_signin { hint.append("   A"); }
-            if can_addkey { hint.append("   K"); }
-            if can_strategy { hint.append("   S"); }
-            if can_reset { hint.append("   U"); }
-            if can_remove { hint.append("   Del"); }
-            if can_remove_provider { hint.append("   X"); }
-            hint.append("   P");
-            if can_remove_provider { hint.append("   E"); }
-            hint.append("   R   Esc");
+        for i in view.first..view.end {
+            r := ui_rows::row(view, i) ?? continue;
+            lane := &self.lanes[self.lane];
+            a := &lane.accounts[i];
+            on := i == self.cursor;
+            cr := rect(r.x, r.y, r.w, r.h - 8);
+            w.card(cr, 16.0, 4.0, 1.0, if on { 0x2a2025 } else { 0x1c1619 }, 0.92, if on { 0x231a1f } else { 0x161114 }, 0.94, if on { 0xffb570 } else { 0xffffff }, if on { 0.26 } else { 0.07 });
+            // Actions, right to left, so the name keeps whatever is left.
+            mut right := r.x + r.w - 14;
+            mut acts := [](string, u8, u32)();
+            key := f"{lane.id}:{a.kind}:{a.name}";
+            if removable_account(lane, i) {
+                sure := self.pending_remove == key;
+                acts.push((if sure { "Confirm".to_string() } else { "Remove".to_string() }, if sure { 2 } else { 0 }, 76));
+            }
+            if can_redeem_account(a, &lane.id, lane.custom) {
+                sure := on && self.pending_reset.len() > 0;
+                acts.push((if sure { "Confirm".to_string() } else { "Redeem reset".to_string() }, if sure { 2 } else { 0 }, 24));
+            }
+            if !a.active { acts.push(("Use".to_string(), 1, 40)); }
+            for (label, tone, code) in &acts {
+                bw := (w.label_width(label, 12.5, 560.0) ?? 60) + 26;
+                right -= bw;
+                _ := button(w, &mut btns, right, r.y + 10, label, tone, code, 0, i);
+                right -= 8;
+            }
+            tag := state_label(a);
+            tag_color := if a.active { 0x9fcb67.u32() } else if a.stale || (a.status.len() > 0 && a.status != "ready" && a.status != "ok") { WARN } else { MUTED };
+            tag_w := w.label_width(&tag, 11.5, 560.0) ?? 48;
+            room := (right - (r.x + 18) - tag_w - 34).max(40);
+            name := ui_window::ellipsis(w, &a.name, room, 15.0, 580.0);
+            name_w := (w.label_width(&name, 15.0, 580.0) ?? 0).min(room);
+            w.label(r.x + 18, r.y + 29, room, &name, TEXT, 15.0, 580.0);
+            w.pill(rect(r.x + 28 + name_w, r.y + 14, tag_w + 16, 20), tag_color, 0.13, tag_color, 0.09, tag_color, 0.26);
+            w.label(r.x + 36 + name_w, r.y + 28, tag_w + 2, &tag, tag_color, 11.5, 560.0);
+
+            mut summary := a.summary.to_string();
+            if summary.len() == 0 { summary = if self.reading { "Checking usage…".to_string() } else { "No usage reported yet".to_string() }; }
+            n := a.quotas.len().min(4).i64();
+            if n > 0 {
+                gap: i64 = 18;
+                qw := ((r.w - 36 - gap * (n - 1)) / n).min(260);
+                for k in n.u64() {
+                    q := &a.quotas[k];
+                    qx := r.x + 18 + k.i64() * (qw + gap);
+                    color: u32 = if q.left > 40 { 0x9fcb67 } else if q.left > 15 { WARN } else { 0xff7b88 };
+                    left := f"{q.left}% left";
+                    lw := w.label_width(&left, 12.0, 550.0) ?? 50;
+                    mut lab := q.label.to_string();
+                    if q.resets_at_ms > 0 && q.resets_at_ms.u64() > now_ms { lab.append(&f"  ·  resets {expiry_in(now_ms, q.resets_at_ms.u64())}"); }
+                    lab = ui_window::ellipsis(w, &lab, qw - lw - 8, 12.0, 430.0);
+                    w.label(qx, r.y + 60, qw - lw - 8, &lab, MUTED, 12.0, 430.0);
+                    w.label(qx + qw - lw, r.y + 60, lw + 2, &left, color, 12.0, 550.0);
+                    w.pill(rect(qx, r.y + 69, qw, 5), 0xffffff, 0.09, 0xffffff, 0.09, 0, 0.0);
+                    if q.left > 0 { w.pill(rect(qx, r.y + 69, (qw * q.left / 100).max(5), 5), color, 0.95, color, 0.80, 0, 0.0); }
+                }
+            } else {
+                w.label(r.x + 18, r.y + 62, r.w - 36, &summary, MUTED, 13.0, 420.0);
+            }
+            if w.accessible { w.describe(.Option, &f"{a.name}, {tag}, {summary}", &a.detail, on, r.x, r.y, r.w, r.h); }
         }
-        w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
-        if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
+
+        mut note := "".to_string();
+        mut note_color := MUTED;
+        if self.error.len() > 0 { note = self.error.to_string(); note_color = WARN; }
+        else if self.notice.len() > 0 { note = self.notice.to_string(); note_color = ACCENT; }
+        else if self.lane < self.lanes.len() && self.cursor < self.count() {
+            a := &self.lanes[self.lane].accounts[self.cursor];
+            if a.detail != a.summary { note = a.detail.to_string(); }
+            bd := banked_detail(a, now_ms);
+            if bd.len() > 0 {
+                if note.len() > 0 { note.append(" · "); }
+                note.append("Banked resets: ");
+                note.append(&bd);
+            }
+        }
+        if note.len() > 0 {
+            shown := ui_window::ellipsis(w, &note, width - 48, 13.0, 480.0);
+            w.label(side + 24, height - 58, width - 48, &shown, note_color, 13.0, 480.0);
+            if w.accessible { w.describe(.Status, "Accounts status", &note, self.error.len() > 0, side + 24, height - 76, width - 48, 26); }
+        }
+        w.label(side + 24, height - 20, width - 48, "← →  provider   ·   ↑ ↓  login   ·   Enter  use   ·   Esc  close", MUTED, 12.5, 450.0);
+        self.buttons = btns;
     }
+}
+
+fn provider_line(l: &Lane) -> string {
+    for a in &l.accounts {
+        if a.active { return if a.summary.len() > 0 { a.summary.to_string() } else { a.name.to_string() }; }
+    }
+    n := l.accounts.len();
+    if n > 0 { return if n == 1 { "1 login".to_string() } else { f"{n} logins" }; }
+    if l.usage_summary.len() > 0 { return l.usage_summary.to_string(); }
+    "Not connected".to_string()
 }

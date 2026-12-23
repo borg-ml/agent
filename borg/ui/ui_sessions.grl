@@ -18,6 +18,9 @@ use ui_transcript;
 use ui_images;
 use ui_attachment;
 use ui_accounts;
+use tui_chrome;
+use tui_models;
+use tui_settings;
 
 fn open_client() -> u64 {
     dir := borg_paths::config_dir();
@@ -160,9 +163,16 @@ pub struct Browser {
     pub ultrafast: bool = false,
     pub fast_offered: bool = false,
     pub ultrafast_offered: bool = false,
-    pub models: []string = [],
-    pub model_providers: []string = [],
-    pub models_loading: bool = false,
+    models: [][]u8 = [],
+    catalog: []tui_models::CatalogModel = [],
+    custom_models: []tui_settings::CustomProvider = [],
+    custom_sig: string = "",
+    pinned_models: [][]u8 = [],
+    connected_lanes: []u64 = [],
+    catalog_ms: i64 = 0,
+    catalog_seen: u64 = 0,
+    catalog_asked: bool = false,
+    pub models_rev: u64 = 0,
     pub dict_state: u8 = 0,
     pub dict_enabled: bool = false,
     pub dict_ready: bool = false,
@@ -174,10 +184,7 @@ pub struct Browser {
     pub notice: string = "".to_string(),
     pub notice_started_ms: u64 = 0,
     pub notice_until_ms: u64 = 0,
-    ctrl_id: [16]u8 = [0; 16],
-    ctrl_kind: string = "".to_string(),
-    ctrl_buf: []u8 = [],
-    ctrl_total: u64 = 0,
+    calls: []ControlCall = [],
     last_tick_s: u64 = 0,
     pub billing: string,
     status_id: [16]u8 = [0; 16],
@@ -200,7 +207,7 @@ pub struct Browser {
     list_rpc_buf: []u8 = [],
     list_rpc_total: u64 = 0,
     list_due: u64 = 0,
-    list_loaded: bool = false,
+    pub list_loaded: bool = false,
     team_rpc_id: [16]u8 = [0; 16],
     team_rpc_buf: []u8 = [],
     team_rpc_total: u64 = 0,
@@ -261,6 +268,56 @@ fn rejection_text(wire: &[u8]) -> string {
     ack.message().to_string()
 }
 
+// Full settings replies carry every provider's model catalog.
+const REPLY_LIMIT: u64 = 8388608;
+
+// A `borg.control` request waiting for its reply.
+struct ControlCall { id: []u8, kind: string, reply: []u8 }
+
+fn text(v: &json::Value, key: &str) -> []u8 {
+    match v.get(key) { Some(x) => (x.as_str() ?? "").bytes().to_vec(), None => []u8() }
+}
+
+fn texts(v: &json::Value, key: &str) -> ([][]u8)? {
+    items := v.get(key)?.as_array()?;
+    mut out := [][]u8();
+    for x in items { out.push((x.as_str() ?? continue).bytes().to_vec()); }
+    Some(out)
+}
+
+fn same(a: &[[]u8], b: &[[]u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// Message text without its Markdown marks, for the session list.
+fn preview_text(s: &str) -> string {
+    b := s.bytes();
+    mut out := []u8();
+    mut i: u64 = 0;
+    while i < b.len() {
+        line := i == 0 || b[i - 1] == 10;
+        if line && b[i] == 35 {
+            while i < b.len() && (b[i] == 35 || b[i] == 32) { i += 1; }
+            continue;
+        }
+        if b[i] == 96 { i += 1; continue; }
+        if b[i] == 42 && i + 1 < b.len() && b[i + 1] == 42 { i += 2; continue; }
+        if b[i] == 93 && i + 1 < b.len() && b[i + 1] == 40 {
+            if Some(end) := b[i..].find(")") { i += end + 1; continue; }
+        }
+        if b[i] == 91 {
+            if Some(end) := b[i..].find("](") {
+                if b[i..i + end].find("\n").is_none() { i += 1; continue; }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out.to_text_lossy()
+}
+
 fn connection(fd: i32) -> net_tunnel::Conn {
     net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd }))
 }
@@ -274,7 +331,7 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
     m := borg_proto::Message::parse(data) ?? return None;
     s := borg_proto::SessionSummary::root(&m);
     Some(Row { id, title: if s.title_bytes().len() == 0 { id.format() } else { s.title().to_string() },
-        cwd: s.cwd().to_string(), model: s.model().to_string(), prompt: s.preview().to_string(),
+        cwd: s.cwd().to_string(), model: s.model().to_string(), prompt: preview_text(s.preview()),
         response: "".to_string(), updated_ms: s.updated_at_ms(),
         state: s.state().u16(), pending_approvals: s.pending_approvals() })
 }
@@ -453,19 +510,65 @@ impl Browser {
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
             cmd.cptr(), &data, net_tunnel::wall_ms()) };
         if rc != 0 { return false; }
-        for i in 16 { self.ctrl_id[i] = cmd[i]; }
-        self.ctrl_kind = kind.to_string();
-        self.ctrl_buf.clear();
-        self.ctrl_total = 0;
+        // A reply lost with its link would wait here for good.
+        if self.calls.len() >= 32 { self.calls.remove(0); }
+        self.calls.push(ControlCall { id: cmd.to_vec(), kind: kind.to_string(), reply: []u8() });
         true
     }
 
-    pub fn fetch_models(&mut self) {
-        if self.models_loading { return; }
-        if self.invoke_control("models.list", "{}", "models.list") {
-            self.models_loading = true;
-            self.dirty = true;
+    // The full `settings.get` carries the model menu's sources; the status poll reads a compact one.
+    pub fn refresh_catalog(&mut self) {
+        payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
+        _ := self.invoke_control("settings.get", &payload, "settings.get");
+    }
+
+    pub fn model_options(&self) -> []tui_chrome::PickerOption {
+        if self.models_rev == 0 { return []; }
+        tui_models::options(&self.models, &self.catalog, &self.custom_models, &self.pinned_models, &self.connected_lanes, self.model.bytes(), self.provider.bytes())
+    }
+
+    fn apply_models(&mut self, v: &json::Value) {
+        mut changed := false;
+        if Some(names) := texts(v, "models") {
+            if !same(&names, &self.models) { self.models = names; changed = true; }
         }
+        if Some(pins) := texts(v, "pinned_models") {
+            if !same(&pins, &self.pinned_models) { self.pinned_models = pins; changed = true; }
+        }
+        if Some(lanes_v) := v.get("lanes") {
+            if Some(lanes) := lanes_v.as_array() {
+                mut on := []u64();
+                for l in lanes {
+                    n := match l.get("accounts") { Some(a) => match a.as_array() { Some(x) => x.len(), None => 0 }, None => 0 };
+                    if n > 0 { on.push(tui_models::lane_index(&text(l, "lane"))); }
+                }
+                if on[..] != self.connected_lanes[..] { self.connected_lanes = on; changed = true; }
+            }
+        }
+        if Some(custom_v) := v.get("custom_providers") {
+            if Some(items) := custom_v.as_array() {
+                sig := json::to_text(custom_v);
+                if sig != self.custom_sig {
+                    self.custom_sig = sig;
+                    mut out := []tui_settings::CustomProvider();
+                    for p in items { out.push(tui_models::custom_provider(p)); }
+                    self.custom_models = out;
+                    changed = true;
+                }
+            }
+        }
+        stamp := match v.get("catalog_fetched_ms") { Some(x) => x.as_i64() ?? 0, None => match v.get("fetched_ms") { Some(x) => x.as_i64() ?? 0, None => 0 } };
+        if Some(entries_v) := v.get("model_entries") {
+            if Some(entries) := entries_v.as_array() {
+                if stamp != self.catalog_ms || entries.len() != self.catalog_seen {
+                    self.catalog_ms = stamp;
+                    self.catalog_seen = entries.len();
+                    self.catalog = tui_models::catalog(entries);
+                    changed = true;
+                }
+            }
+        }
+        if changed { self.models_rev += 1; self.dirty = true; }
     }
 
     pub fn set_model(&mut self, provider: &str, model: &str) {
@@ -641,8 +744,8 @@ impl Browser {
         for it in arr {
             sid_s := match it.get("session_id") { Some(v) => v.as_str() ?? "", None => "" };
             if sid_s.len() == 0 { continue; }
-            lp := match it.get("latest_prompt") { Some(v) => v.as_str() ?? "", None => "" };
-            lr := match it.get("latest_response") { Some(v) => v.as_str() ?? "", None => "" };
+            lp := preview_text(match it.get("latest_prompt") { Some(v) => v.as_str() ?? "", None => "" });
+            lr := preview_text(match it.get("latest_response") { Some(v) => v.as_str() ?? "", None => "" });
             for i in self.rows.len() {
                 if self.rows[i].id.format() == sid_s {
                     if lp.len() > 0 && self.rows[i].prompt != lp {
@@ -657,7 +760,9 @@ impl Browser {
                 }
             }
         }
+        first := !self.list_loaded;
         self.list_loaded = true;
+        if first { _ := self.refresh(); }
         if changed { self.dirty = true; }
     }
 
@@ -1863,13 +1968,9 @@ impl Browser {
     }
 
     fn read_ctrl(&mut self, kind: &str, data: &[u8]) {
-        self.ctrl_id = [0; 16];
-        self.ctrl_kind = "".to_string();
-        self.ctrl_total = 0;
         doc := json::parse(data) ?? return;
         ok := (doc.get("ok") ?? return).as_bool() ?? false;
         if !ok {
-            if kind == "models.list" { self.models_loading = false; }
             if kind == "goal.control" { self.goal_busy = false; }
             if kind == "dictation.start" || kind == "dictation.stop" || kind == "dictation.cancel" {
                 self.dict_state = 0;
@@ -1888,40 +1989,16 @@ impl Browser {
             self.dirty = true;
             return;
         }
-        if kind == "models.list" {
-            self.models_loading = false;
-            if Some(res) := doc.get("result") {
-                if Some(entries) := res.get("model_entries") {
-                    if Some(arr) := entries.as_array() {
-                        mut ms := []string();
-                        mut ps := []string();
-                        for item in arr {
-                            mid_v := match item.get("model") { Some(x) => Some(x), None => item.get("id") };
-                            mid := (mid_v ?? continue).as_str() ?? continue;
-                            if mid.len() == 0 { continue; }
-                            prov := match item.get("provider") {
-                                Some(pv) => pv.as_str() ?? "",
-                                None => ""
-                            };
-                            mut seen := false;
-                            for k in ms.len() {
-                                if ms[k] == mid && ps[k] == prov { seen = true; break; }
-                            }
-                            if !seen {
-                                ms.push(mid.to_string());
-                                ps.push(prov.to_string());
-                            }
-                        }
-                        if ms.len() > 0 {
-                            self.models = ms;
-                            self.model_providers = ps;
-                        }
-                    }
-                }
+        if kind == "settings.get" || kind == "models.refresh" {
+            if Some(res) := doc.get("result") { self.apply_models(res); }
+            // A daemon that never fetched the provider catalogs is asked to, once.
+            if self.catalog_ms == 0 && !self.catalog_asked {
+                self.catalog_asked = self.invoke_control("models.refresh", "{}", "models.refresh");
             }
             self.dirty = true;
         } else if kind == "settings.set" {
             self.apply_status(&doc);
+            if Some(res) := doc.get("result") { self.apply_models(res); }
             self.dirty = true;
         } else if kind == "session.compact" {
             self.status_due = 0;
@@ -2022,35 +2099,22 @@ impl Browser {
 
     fn append_chunk(&mut self, wire: &[u8]) -> bool {
         part := borg_proto::BlobChunkEvt::decode(borg_proto::Lane::L3Bulk.u8().u64(), wire) ?? return false;
-        if self.ctrl_kind.len() > 0 && part.transfer_id() == self.ctrl_id[..] {
+        for i in self.calls.len() {
+            if part.transfer_id() != self.calls[i].id[..] { continue; }
             total := part.total_len();
             offset := part.offset();
             data := part.data();
-            if total == 0 || total > 524288 || offset > total || offset + data.len() > total {
-                self.ctrl_id = [0; 16];
-                self.ctrl_kind = "".to_string();
-                self.ctrl_buf.clear();
-                self.ctrl_total = 0;
-                self.models_loading = false;
+            if total == 0 || total > REPLY_LIMIT || offset > total || offset + data.len() > total {
+                self.calls.remove(i);
                 return true;
             }
-            if self.ctrl_total == 0 { self.ctrl_total = total; }
-            if self.ctrl_total != total {
-                self.ctrl_id = [0; 16];
-                self.ctrl_kind = "".to_string();
-                self.ctrl_buf.clear();
-                self.ctrl_total = 0;
-                self.models_loading = false;
-                return true;
-            }
-            have := self.ctrl_buf.len();
+            have := self.calls[i].reply.len();
             if offset <= have && offset + data.len() > have {
-                self.ctrl_buf.append(data[have - offset..data.len()]);
+                self.calls[i].reply.append(data[have - offset..data.len()]);
             }
-            if self.ctrl_buf.len() == total {
-                body := mem::replace(&mut self.ctrl_buf, []u8());
-                kind := self.ctrl_kind.to_string();
-                self.read_ctrl(&kind, &body);
+            if self.calls[i].reply.len() == total {
+                done := self.calls.remove(i);
+                self.read_ctrl(&done.kind, &done.reply);
             }
             return true;
         }
@@ -2331,6 +2395,8 @@ impl Browser {
                         break;
                     }
                 }
+                // Sessions opened and never used say nothing in the list.
+                if self.list_loaded && item.title == "New session" && item.prompt.len() == 0 && item.response.len() == 0 && !id.eq(&self.active) { continue; }
                 if id.eq(&selected) { self.cursor = self.rows.len(); }
                 if id.eq(&self.active) {
                     if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }

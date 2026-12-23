@@ -75,6 +75,9 @@ use rt_durable::DurableStore;
 extern "C" lib "c" as "gethostname" fn c_gethostname(buf: &mut [u8]) -> i32;
 
 pub const VERSION: string = "0.28.8";
+// Bytes of the latest prompt and reply the session list carries.
+const PREVIEW_CHARS: u64 = 500;
+const REPLY_CHARS: u64 = 1600;
 const HEARTBEAT_MS: u64 = 15000;
 const INITIAL_CREDIT: u64 = 4194304;
 const APPROVAL_TTL_MS: u64 = 120000;
@@ -1947,6 +1950,9 @@ struct Session {
     secrets: []Secret,
     unread: u64,
     preview: string,
+    // The last reply read back from the journal, and whether the journal was read for it.
+    saved_reply: string,
+    preview_loaded: bool,
     // Team path (`/root/...`) once the session is part of a subagent team, else "".
     agent: string,
     // The parent session's raw id for a spawned subagent, else empty.
@@ -3933,6 +3939,51 @@ impl Daemon {
         (borg_proto::TURN_STATE_IDLE, "".to_string())
     }
 
+    // Prompts and replies live in memory while a session runs. After a restart the session list
+    // reads the latest of each back from the journal's tail.
+    fn load_preview(&mut self, si: u64) {
+        if self.sessions[si].preview_loaded {
+            return;
+        }
+        self.sessions[si].preview_loaded = true;
+        if (self.sessions[si].preview.len() > 0) && (self.sessions[si].last_text.len() > 0) {
+            return;
+        }
+        sid := self.sessions[si].sid;
+        info := self.store.get_session(&sid) ?? return;
+        head := info.head_seq.u64();
+        mut prompt := "".to_string();
+        mut reply := "".to_string();
+        for window in []u64[128, 2048, 16384] {
+            from: u64 = if head > window { head - window } else { 0 };
+            blocks := rt_durable::read_blocks(&self.store, &sid, borg_types::Seq(from)) ?? return;
+            mut k := blocks.len();
+            while (k > 0) && ((prompt.len() == 0) || (reply.len() == 0)) {
+                k -= 1;
+                match &blocks[k].block {
+                    .Notice(nb) => {
+                        if (prompt.len() == 0) && (nb.code == "user_prompt") {
+                            prompt = trunc_text(nb.text.bytes().trim(), PREVIEW_CHARS).to_text_lossy();
+                        }
+                    },
+                    .Markdown(m) => {
+                        if reply.len() == 0 {
+                            reply = trunc_text(m.text.bytes().trim(), REPLY_CHARS).to_text_lossy();
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            if (from == 0) || ((prompt.len() > 0) && (reply.len() > 0)) {
+                break;
+            }
+        }
+        if self.sessions[si].preview.len() == 0 {
+            self.sessions[si].preview = prompt;
+        }
+        self.sessions[si].saved_reply = reply;
+    }
+
     fn ensure_turn_state(&mut self, si: u64) {
         if self.sessions[si].turn_state_inferred {
             return;
@@ -4080,6 +4131,8 @@ impl Daemon {
             secrets: []Secret(),
             unread: 0,
             preview: "".to_string(),
+            saved_reply: "".to_string(),
+            preview_loaded: false,
             agent: if info.parent != None { info.team_path.bytes().to_text_lossy() } else { "".to_string() },
             parent: match &info.parent { Some(p) => p.uuid.as_slice().to_vec(), None => []u8() },
             last_text: "".to_string(),
@@ -7233,7 +7286,7 @@ impl Daemon {
     // to finish instead of cancelling an in-flight ACP prompt or HTTP stream.
     // `shown`, when non-empty, is the transcript notice text in place of `text`.
     fn submit_message_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, blobs: &[string], emit_blocks: bool, code: &[u8], shown: &[u8], team_msg_id: &[u8]) {
-        self.sessions[si].preview = trunc_text(text, 200).to_text_lossy();
+        self.sessions[si].preview = trunc_text(text, PREVIEW_CHARS).to_text_lossy();
         if (code == b"user_prompt") && ((self.sessions[si].title.len() == 0) || (self.sessions[si].title == "New session")) {
             mut first := text.trim();
             if Some(nl) := first.find("\n") {
@@ -7852,7 +7905,9 @@ impl Daemon {
         self.sessions[si].turn.user_direct = user_direct;
         self.sessions[si].turn.last_user_visible_ms = mono_ms();
         self.sessions[si].interrupted_by_parent = false;
-        self.sessions[si].last_text = "".to_string();
+        if self.sessions[si].last_text.len() > 0 {
+            self.sessions[si].saved_reply = mem::replace(&mut self.sessions[si].last_text, "".to_string());
+        }
         ps_payload := jobj([]json::Member[
             jm("event", jstr(b"prompt_submit")),
             jm("prompt", jstr(&trunc_text(text, 16384))),
@@ -12465,6 +12520,9 @@ impl Daemon {
             batch.push(self.sessions[si].turn.pending_steers.remove(0));
         }
         if ph == Phase::Stream {
+            // A half-generated call never runs. Left open it stays "Generating" and lends its
+            // reserved slot above the user's message to the next reply.
+            self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED);
             self.close_step(si, false);
             self.retire_stream(si);
             self.sessions[si].turn.calls.clear();
@@ -21618,6 +21676,9 @@ impl Daemon {
                 if !include_subs && (self.sessions[si].parent.len() > 0) {
                     continue;
                 }
+                if self.sessions[si].parent.len() == 0 {
+                    self.load_preview(si);
+                }
                 v := self.attached_viewers(&self.sessions[si].raw);
                 s := &self.sessions[si];
                 mut at := order.len();
@@ -21675,7 +21736,7 @@ impl Daemon {
                     jm("last_focus_at", jstr(focus.bytes())),
                     jm("activity_at", jstr(act.bytes())),
                     jm("latest_prompt", jstr(s.preview.bytes())),
-                    jm("latest_response", jstr(&trunc_text(s.last_text.bytes(), 200))),
+                    jm("latest_response", jstr(&trunc_text(if s.last_text.len() > 0 { s.last_text.bytes() } else { s.saved_reply.bytes() }, REPLY_CHARS))),
                     jm("live", jbool(true)),
                     jm("top_level", jbool(parent_id.len() == 0)),
                     jm("busy", jbool(s.turn.active)),
@@ -29026,8 +29087,16 @@ fn strip_mcp_tool_prefix(s: &[u8]) -> []u8 {
         t := low[9..low.len()].trim().to_vec();
         low = t;
     }
+    if low.starts_with(b"run ") && (low[4..low.len()].trim().starts_with(b"mcp_")) {
+        t := low[4..low.len()].trim().to_vec();
+        low = t;
+    }
     if low.starts_with(b"mcp__borg_agent__") && (low.len() > 17) {
         t := low[17..low.len()].to_vec();
+        low = t;
+    } else if low.starts_with(b"mcp_borg_agent_") && (low.len() > 15) {
+        // Antigravity joins server and tool with single underscores.
+        t := low[15..low.len()].to_vec();
         low = t;
     } else if low.starts_with(b"borg_agent__") && (low.len() > 12) {
         t := low[12..low.len()].to_vec();

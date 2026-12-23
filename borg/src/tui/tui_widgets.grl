@@ -1,6 +1,7 @@
 module tui_widgets;
 use mem;
 use strings;
+use json;
 use tui_term;
 use tui_state;
 use tui_markdown;
@@ -8,6 +9,7 @@ use tui_settings;
 use tui_render;
 use tui_select;
 use tui_chrome;
+use tui_models;
 use tui_export;
 use ffi_media;
 
@@ -522,15 +524,6 @@ $copy struct RenderSegCache {
     pub span: tui_render::SegmentSpan
 }
 
-// One dynamic catalog model reported by borgd (OpenRouter, Vercel AI Gateway, OpenCode Go,
-// OpenCode, Mistral Vibe).
-pub struct CatalogModel {
-    pub id: []u8,
-    pub provider: []u8,
-    pub label: []u8,
-    pub detail: []u8
-}
-
 // Everything the widgets draw besides `TuiState`.
 pub struct Model {
     pub header: Header,
@@ -541,7 +534,7 @@ pub struct Model {
     pub pairing: PairingView,
     pub sessions: []SessionRow,
     pub models: [][]u8,
-    pub catalog_models: []CatalogModel,
+    pub catalog_models: []tui_models::CatalogModel,
     pub catalog_fetched_ms: u64,
     pub checkpoints: []u64,
     pub notice: []u8,
@@ -671,7 +664,7 @@ impl Model {
             pairing: PairingView::empty(),
             sessions: []SessionRow(),
             models: [][]u8(),
-            catalog_models: []CatalogModel(),
+            catalog_models: []tui_models::CatalogModel(),
             catalog_fetched_ms: 0,
             checkpoints: []u64(),
             notice: []u8(),
@@ -918,6 +911,10 @@ fn strip_borg_mcp_prefix(raw: &[u8]) -> []u8 {
     low := raw.to_lower();
     if low.starts_with("mcp__borg_agent__") && (raw.len() > 17) {
         return raw[17..raw.len()].to_vec();
+    }
+    // Antigravity joins server and tool with single underscores.
+    if low.starts_with("mcp_borg_agent_") && (raw.len() > 15) {
+        return raw[15..raw.len()].to_vec();
     }
     raw.to_vec()
 }
@@ -1320,6 +1317,18 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         }
     }
     lower := strip_borg_mcp_prefix(&it.label).to_lower();
+    if (lower == "runtime_exec") || (lower == "python") {
+        // Older journals keep the whole argument object as the input.
+        if body.trim().starts_with("{") {
+            args := json::parse(body.trim()) ?? json::Value::Null;
+            code := match args.get("code") { Some(c) => c.as_str() ?? "", None => "" };
+            if code.len() != 0 {
+                act := match args.get("action") { Some(a) => a.as_str() ?? "", None => "" };
+                detail = act.bytes().to_vec();
+                body = code.bytes().to_vec();
+            }
+        }
+    }
     mcp_tool := detail.to_lower();
     // A code cell's output is whatever the script printed, never an edit to preview inline.
     code_cell := (lower == "python") || (lower == "runtime_exec") || ((lower == "execute") && (mcp_tool.starts_with("mcp tool runtime_exec") || mcp_tool.starts_with("mcp tool python")));
@@ -1361,13 +1370,13 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             name = detail.clone();
             detail = []u8();
         } else {
-            cmd := extract_borg_exec_cmd(&it.input);
+            cmd := extract_borg_exec_cmd(&body);
             if cmd.len() != 0 {
                 name = "Run".bytes().to_vec();
                 detail = cmd;
                 lang = "command".bytes().to_vec();
             } else if detail.len() == 0 {
-                (sn, sd) := summarize_codemode_code(&it.input);
+                (sn, sd) := summarize_codemode_code(&body);
                 if sn.len() != 0 {
                     name = sn;
                     detail = sd;
@@ -1378,13 +1387,13 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         stripped := detail[9..detail.len()].trim().to_vec();
         sl := stripped.to_lower();
         if (sl == "runtime_exec") || (sl == "python") {
-            cmd := extract_borg_exec_cmd(&it.input);
+            cmd := extract_borg_exec_cmd(&body);
             if cmd.len() != 0 {
                 name = "Run".bytes().to_vec();
                 detail = cmd;
                 lang = "command".bytes().to_vec();
             } else {
-                (sn, sd) := summarize_codemode_code(&it.input);
+                (sn, sd) := summarize_codemode_code(&body);
                 if sn.len() != 0 {
                     name = sn;
                     detail = sd;
@@ -1467,7 +1476,7 @@ pub fn export_entries(m: &Model, width: u64) -> []tui_render::RenderEntry {
 
 // `send_user_message` calls are drawn as their message, not as a call.
 fn is_user_message_call(it: &Item) -> bool {
-    (it.label == "send_user_message") || (it.label == "mcp__borg_agent__send_user_message")
+    strip_borg_mcp_prefix(&it.label) == "send_user_message"
 }
 
 fn can_show_responding(m: &Model) -> bool {

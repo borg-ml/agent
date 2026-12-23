@@ -85,32 +85,6 @@ fn format_age(updated_ms: u64, now_ms: u64) -> string {
     f"{day / 30}mo"
 }
 
-fn truncate_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, weight: f64) -> string {
-    if (w.label_width(text, size, weight) ?? 0) <= max_w { return text.to_string(); }
-    ell_w := w.label_width("…", size, weight) ?? 12;
-    budget := (max_w - ell_w).max(20);
-    b := text.bytes();
-    mut lo: u64 = 0;
-    mut hi: u64 = b.len();
-    while lo < hi {
-        mid := (lo + hi + 1) / 2;
-        mut cut := mid;
-        while cut > 0 && (b[cut] & 0xc0) == 0x80 { cut -= 1; }
-        sub := b[0..cut].to_str() ?? "";
-        if (w.label_width(sub, size, weight) ?? 0) <= budget { lo = cut; }
-        else { hi = if cut > 0 { cut - 1 } else { 0 }; }
-    }
-    // Snap back to word boundary when within 18 bytes of cut so we never chop mid-word
-    mut end := lo;
-    mut back := end;
-    while back > 0 && end - back < 18 && b[back - 1] != 32 { back -= 1; }
-    if back > 8 && b[back - 1] == 32 { end = back - 1; }
-    while end > 0 && b[end - 1] == 32 { end -= 1; }
-    while end > 0 && (b[end] & 0xc0) == 0x80 { end -= 1; }
-    prefix := b[0..end].to_str() ?? "";
-    f"{prefix}…"
-}
-
 fn demo_mode_override() -> ui_glass::Mode? {
     v := host::env("BORG_UI_DEMO_MODE");
     if v.len() == 0 { return None; }
@@ -190,7 +164,7 @@ fn draw_wrapped_preview(w: &mut ui_window::Window, x: i64, y0: i64, max_w: i64, 
         } else {
             lines := w.layout(false, slice, style, wrap_w);
             if lines.len() == 0 {
-                seg := truncate_ellipsis(w, &slice.to_text_lossy(), max_w, 13.5, 400.0);
+                seg := ui_window::ellipsis(w, &slice.to_text_lossy(), max_w, 13.5, 400.0);
                 w.label(x, y, max_w, &seg, col, 13.5, 400.0);
                 y += 19;
                 drawn += 1;
@@ -200,7 +174,7 @@ fn draw_wrapped_preview(w: &mut ui_window::Window, x: i64, y0: i64, max_w: i64, 
                     l := &lines[li];
                     mut seg := slice[l.start..l.end].to_text_lossy();
                     more := (drawn + 1 == max_lines) && (li + 1 < lines.len() || stop < b.len());
-                    if more { seg = truncate_ellipsis(w, &f"{seg}…", max_w, 13.5, 400.0); }
+                    if more { seg = ui_window::ellipsis(w, &f"{seg}…", max_w, 13.5, 400.0); }
                     w.label(x, y, max_w, &seg, col, 13.5, 400.0);
                     y += 19;
                     drawn += 1;
@@ -224,11 +198,11 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     cursor := if search.open { search.cursor } else { app.cursor };
     position := (cursor + 1).min(count);
     split := !actions && width >= 940 && count > 0;
-    total_w := (width - 48).min(1160);
+    total_w := (width - 48).min(1480);
     total_x := (width - total_w) / 2;
-    list_w := if split { ((total_w * 54) / 100).min(640) } else { (width - 48).min(900) };
+    list_w := if split { ((total_w * 50) / 100).min(700) } else { (width - 48).min(900) };
     list_x := if split { total_x } else { (width - list_w) / 2 };
-    row_h: i64 = if actions { 46 } else if split { 68 } else { 88 };
+    row_h: i64 = if actions { 46 } else { 88 };
     list := ui_rows::reveal(rect(list_x, 74, list_w, height - 120), row_h, count, first, cursor);
 
     // Layer 0: calm centered session list (card on selected & hovered rows, whisper-thin white hairlines otherwise)
@@ -313,14 +287,19 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         }
         room := (right_edge - (r.x + 18)).max(80);
         raw_t := if row.title.len() >= 60 && !row.title.ends_with("…") && !row.title.ends_with(".") && !row.title.ends_with("?") && !row.title.ends_with("!") { f"{row.title}…" } else { row.title.to_string() };
-        title_s := truncate_ellipsis(w, &raw_t, room, 15.0, 550.0);
+        title_s := ui_window::ellipsis(w, &raw_t, room, 15.0, 550.0);
         w.label(r.x + 18, r.y + 26, room, &title_s, TEXT, 15.0, 550.0);
         if has_app {
             w.label(r.x + 18, r.y + 46, r.w - 36, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
         } else if split {
             cwd_s := ui_composer::short_cwd(&row.cwd);
             sub := if row.model.len() > 0 { f"{cwd_s}   ·   {row.model}" } else { cwd_s };
-            w.label(r.x + 18, r.y + 48, r.w - 36, &sub, MUTED, 12.0, 400.0);
+            w.label(r.x + 18, r.y + 46, r.w - 36, &sub, MUTED, 12.0, 400.0);
+            last := clean_one_line(if row.response.len() > 0 { &row.response } else { &row.prompt }, 160);
+            if last.len() > 0 {
+                tail := ui_window::ellipsis(w, &last, r.w - 36, 12.5, 400.0);
+                w.label(r.x + 18, r.y + 66, r.w - 36, &tail, 0xb0a5a9, 12.5, 400.0);
+            }
         } else {
             cwd_s := ui_composer::short_cwd(&row.cwd);
             sub := if row.model.len() > 0 { f"{cwd_s}   ·   {row.model}" } else { cwd_s };
@@ -331,14 +310,14 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             if p_line.len() > 0 {
                 uw := w.label_width("user", 11.5, 600.0) ?? 26;
                 w.label(r.x + 18, py_row, uw + 2, "user", 0x8cc8ff, 11.5, 600.0);
-                ptxt := truncate_ellipsis(w, &p_line, (r.w - 44 - uw).max(60), 12.0, 420.0);
+                ptxt := ui_window::ellipsis(w, &p_line, (r.w - 44 - uw).max(60), 12.0, 420.0);
                 w.label(r.x + 24 + uw, py_row, (r.w - 42 - uw).max(60), &ptxt, 0xc8bfc3, 12.0, 420.0);
                 py_row += 16;
             }
             if r_line.len() > 0 {
                 bw := w.label_width("borg", 11.5, 600.0) ?? 26;
                 w.label(r.x + 18, py_row, bw + 2, "borg", 0xf5a356, 11.5, 600.0);
-                rtxt := truncate_ellipsis(w, &r_line, (r.w - 44 - bw).max(60), 12.0, 420.0);
+                rtxt := ui_window::ellipsis(w, &r_line, (r.w - 44 - bw).max(60), 12.0, 420.0);
                 w.label(r.x + 24 + bw, py_row, (r.w - 42 - bw).max(60), &rtxt, 0xa89ea3, 12.0, 400.0);
             }
         }
@@ -365,7 +344,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         inner_x := pr.x + 20;
         inner_w := pr.w - 40;
         mut cy := pr.y + 30;
-        pt := truncate_ellipsis(w, &srow.title, inner_w, 15.5, 600.0);
+        pt := ui_window::ellipsis(w, &srow.title, inner_w, 15.5, 600.0);
         w.label(inner_x, cy, inner_w, &pt, TEXT, 15.5, 600.0);
         cy += 22;
         scwd := ui_composer::short_cwd(&srow.cwd);
@@ -373,14 +352,14 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         mut meta_s := scwd;
         if srow.model.len() > 0 { meta_s.append(&f"  ·  {srow.model}"); }
         if sage.len() > 0 { meta_s.append(&f"  ·  {sage}"); }
-        meta_clip := truncate_ellipsis(w, &meta_s, inner_w, 12.0, 440.0);
+        meta_clip := ui_window::ellipsis(w, &meta_s, inner_w, 12.0, 440.0);
         w.label(inner_x, cy, inner_w, &meta_clip, MUTED, 12.0, 440.0);
         cy += 14;
         w.fill_alpha(rect(inner_x, cy, inner_w, 1), 0xffffff, 0.07);
         cy += 22;
         max_body_y := pr.y + pr.h - 24;
         if srow.prompt.len() == 0 && srow.response.len() == 0 {
-            w.label(inner_x, cy, inner_w, "No messages yet.", MUTED, 13.5, 420.0);
+            w.label(inner_x, cy, inner_w, if app.list_loaded { "No messages yet." } else { "Loading…" }, MUTED, 13.5, 420.0);
         } else {
             if srow.prompt.len() > 0 && cy + 28 < max_body_y {
                 is_tm := srow.prompt.starts_with("[team message from ") || srow.prompt.starts_with("[peer message from ") || srow.prompt.starts_with("[task from ");
@@ -388,14 +367,14 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
                 pcol: u32 = if is_tm { 0xa78bfa } else { 0x8cc8ff };
                 w.label(inner_x, cy, 80, plbl, pcol, 12.0, 620.0);
                 cy += 20;
-                p_lines: u64 = ((max_body_y - cy) / 19).max(1).u64().min(6);
+                p_lines: u64 = ((max_body_y - cy) / 19).max(1).u64().min(10);
                 cy = draw_wrapped_preview(w, inner_x, cy, inner_w, &srow.prompt, 0xe8e0df, p_lines);
                 cy += 14;
             }
             if srow.response.len() > 0 && cy + 28 < max_body_y {
                 w.label(inner_x, cy, 60, "borg", 0xf5a356, 12.0, 620.0);
                 cy += 20;
-                r_lines: u64 = ((max_body_y - cy) / 19).max(1).u64().min(16);
+                r_lines: u64 = ((max_body_y - cy) / 19).max(1).u64().min(28);
                 _ := draw_wrapped_preview(w, inner_x, cy, inner_w, &srow.response, 0xc8bfc3, r_lines);
             }
         }
@@ -903,7 +882,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 mut pill_t_show := "".to_string();
                 if pill_title.len() > 0 {
                     max_tw := ((width - 180).min(380)).max(80);
-                    pill_t_show = truncate_ellipsis(w, &pill_title, max_tw, 13.5, 520.0);
+                    pill_t_show = ui_window::ellipsis(w, &pill_title, max_tw, 13.5, 520.0);
                     ptw := w.label_width(&pill_t_show, 13.5, 520.0) ?? 0;
                     if ptw > 0 { pill_w = back_btn_w + 10 + ptw + 14; }
                 }
@@ -1375,7 +1354,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if e.kind == 0x303 {
                 data := ui_window::input(e);
-                if picker.text_input(&data.bytes, app) { app.dirty = true; }
+                if picker.text_input(&data.bytes) { app.dirty = true; }
                 continue;
             }
         }

@@ -4,6 +4,12 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.8)
+- `borg-ui`'s model picker is now the TUI's: a centered menu with one section per provider (Claude and Gemini included, which it used to miss), connected markers, custom and pinned models, the same fuzzy filter ("openrouter opus") and the same keys. Both build their list from the shared `tui_models.grl`. Effort, speed and access popovers take the TUI's number and wrap-around keys too.
+- Redesigned `borg-ui`'s Accounts & usage screen: every provider in a sidebar with its status, a card per login with quota bars and reset times, and buttons for sign-in, adding keys, switching, redeeming, removing and custom providers. Settings → Providers opens it directly.
+- Fixed the session list showing "No messages yet" for every session after `borgd` restarts: the latest prompt and reply are read back from the journal. `borg-ui` shows the last reply on each row, longer previews without Markdown marks, and leaves out sessions that were never used.
+- Fixed transcript order after steering while a tool call was still being written: the half-written call is closed as cancelled instead of staying on "Generating", and the reply appears below your message instead of above it.
+- Borg tools called over MCP by Antigravity (`mcp_borg_agent_*`) show like any other tool call in the TUI and `borg-ui`: same names, summaries and collapsing.
+- Fixed `borg-ui` freezing when text was shortened in the middle of a multi-byte character, and control replies being lost when another request was sent before they arrived.
 
 ## 0.28.8 (2026-12-23)
 - Redesigned `borg-ui`'s fullscreen tool inspector (`borg_ui.grl`, `ui_reading.grl`) and composer image-attachment chip (`ui_composer.grl`): removed the nested orange Back pill, redundant second title header, harsh divider, and clipped `13.5 px`-measured code boxes in favor of a borderless `‹ Back | Title` glass pill, quiet Title-Case section headers with right-aligned hover-only `Copy`, exact `14.0 px` mono wrapping with `16 px` padding, and a smoked dark glass `[paperclip] PNG  W×H · KB  ×` attachment pill.

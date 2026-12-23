@@ -701,8 +701,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         mut tsum := if raw_sum.len() > 0 && raw_sum != c.tool_name() { first_line_preview(raw_sum, 96) } else { "".to_string() };
         if low_tool == "python" || low_tool == "runtime_exec" {
             dl := to_lower_ascii(&tsum);
-            if dl == "python" || dl == "javascript" || dl == "typescript" || dl == "mcp tool runtime_exec"
-                || dl == "mcp tool python" || dl == "mcp_borg_agent_runtime_exec" || dl == "mcp__borg_agent__runtime_exec" {
+            if dl == "python" || dl == "javascript" || dl == "typescript" || dl.ends_with("runtime_exec") || dl == "mcp tool python" {
                 tsum = "".to_string();
             }
             if tsum.len() == 0 && json_title.len() > 0 {

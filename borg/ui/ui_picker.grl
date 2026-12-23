@@ -3,6 +3,9 @@ use ui_geometry;
 use ui_glass;
 use ui_sessions;
 use ui_window;
+use strings;
+use tui_chrome;
+use tui_models;
 
 $copy pub enum Kind: u8 { None = 0, Model = 1, Effort = 2, Access = 3, Speed = 4, Context = 5 }
 
@@ -25,27 +28,43 @@ pub struct Picker {
     opened_ns: u64 = 0,
     sel_y: f64 = -1.0,
     last_ns: u64 = 0,
-    pub query: string = "".to_string(),
-    pub items: []Option = []
+    pub items: []Option = [],
+    // The model menu keeps the TUI picker's state, so both filter and move alike.
+    menu: tui_chrome::PickerState? = None,
+    menu_rev: u64 = 0,
+    offset: i64 = 0
+}
+
+const HEADING_H: i64 = 34;
+const MODEL_H: i64 = 34;
+const MENU_HEAD: i64 = 98;
+const MENU_FOOT: i64 = 40;
+const NO_OPTION: u64 = 18446744073709551615;
+
+struct MenuRow { option: u64, y: i64, h: i64 }
+
+fn menu_rows(m: &tui_chrome::PickerState) -> []MenuRow {
+    mut rows := []MenuRow();
+    mut y: i64 = 0;
+    for i in m.filtered.len() {
+        o := &m.options[m.filtered[i]];
+        if i == 0 || m.options[m.filtered[i - 1]].category != o.category {
+            rows.push(MenuRow { option: NO_OPTION, y, h: HEADING_H });
+            y += HEADING_H;
+        }
+        rows.push(MenuRow { option: m.filtered[i], y, h: MODEL_H });
+        y += MODEL_H;
+    }
+    rows
+}
+
+fn rows_height(rows: &[MenuRow]) -> i64 {
+    if rows.len() == 0 { return 0; }
+    rows[rows.len() - 1].y + rows[rows.len() - 1].h
 }
 
 pub fn new() -> Picker {
     Picker { .. }
-}
-
-fn fold(b: u8) -> u8 {
-    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
-}
-
-fn matches(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.len() == 0 { return true; }
-    if needle.len() > hay.len() { return false; }
-    for i in (hay.len() - needle.len() + 1) {
-        mut j: u64 = 0;
-        while j < needle.len() && fold(hay[i + j]) == fold(needle[j]) { j += 1; }
-        if j == needle.len() { return true; }
-    }
-    false
 }
 
 fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
@@ -58,6 +77,7 @@ impl Picker {
     pub fn animating(&self) -> bool {
         if !self.open() { return false; }
         if ui_window::ticks().saturating_sub(self.opened_ns) < 130_000_000 { return true; }
+        if self.kind == .Model { return false; }
         if self.items.len() > 0 && self.sel_y >= 0.0 {
             top := self.box.y + self.header_height();
             rh := self.row_height();
@@ -76,7 +96,7 @@ impl Picker {
         self.cursor = 0;
         self.opened_ns = 0;
         self.sel_y = -1.0;
-        self.query = "".to_string();
+        self.menu = None;
         self.items.clear();
         self.box = rect(0, 0, 0, 0);
         self.close_rect = rect(0, 0, 0, 0);
@@ -95,60 +115,220 @@ impl Picker {
         self.opened_ns = ui_window::ticks();
         self.last_ns = self.opened_ns;
         self.sel_y = -1.0;
-        self.query = "".to_string();
-        if kind == .Model && app.models.len() == 0 {
-            app.fetch_models();
+        self.menu = None;
+        if kind == .Model {
+            app.refresh_catalog();
+            self.menu = Some(tui_chrome::PickerState::new(.Model, b"Choose model", app.model_options()));
+            self.menu_rev = app.models_rev;
+            self.offset = 0;
+            self.box = rect(0, 0, 0, 0);
+            return;
         }
         self.rebuild(app);
+        for i in self.items.len() {
+            if self.items[i].active { self.cursor = i; }
+        }
+    }
+
+    fn list_height(&self) -> i64 { (self.box.h - MENU_HEAD - MENU_FOOT).max(0) }
+
+    // Keep the selection (and the heading right above it) in view.
+    fn reveal(&mut self) {
+        m := match &self.menu { Some(m) => m, None => { return; } };
+        rows := menu_rows(m);
+        sel := m.selected_option() ?? return;
+        h := self.list_height();
+        if h == 0 { return; }
+        for i in rows.len() {
+            if rows[i].option != sel { continue; }
+            top := if i > 0 && rows[i - 1].option == NO_OPTION { rows[i - 1].y } else { rows[i].y };
+            if top < self.offset { self.offset = top; }
+            if rows[i].y + rows[i].h > self.offset + h { self.offset = rows[i].y + rows[i].h - h; }
+            break;
+        }
+        self.offset = self.offset.min((rows_height(&rows) - h).max(0)).max(0);
+    }
+
+    fn menu_at(&self, x: i64, y: i64) -> u64? {
+        list := rect(self.box.x + 10, self.box.y + MENU_HEAD, self.box.w - 20, self.list_height());
+        if !ui_geometry::contains(list, x, y) { return None; }
+        m := match &self.menu { Some(m) => m, None => { return None; } };
+        at := y - list.y + self.offset;
+        for r in menu_rows(m) {
+            if at >= r.y && at < r.y + r.h { return if r.option == NO_OPTION { None } else { Some(r.option) }; }
+        }
+        None
+    }
+
+    fn choose(&mut self, option: u64, app: &mut ui_sessions::Browser) {
+        mut id := "".to_string();
+        mut provider := "".to_string();
+        if Some(m) := &self.menu {
+            id = m.options[option].id.to_text_lossy();
+            provider = m.options[option].provider.to_text_lossy();
+        }
+        self.close();
+        app.set_model(&provider, &id);
+    }
+
+    fn set_filter(&mut self, text: &[u8]) {
+        if Some(m) := &mut self.menu {
+            m.set_filter(text);
+            if text.trim().len() != 0 { m.selected = 0; }
+        }
+        self.offset = 0;
+        self.reveal();
+    }
+
+    fn menu_key(&mut self, code: u32, mods: u32, app: &mut ui_sessions::Browser) {
+        shift := (mods & 3) != 0;
+        ctrl := (mods & 0xc0) != 0;
+        page := (self.list_height() / MODEL_H).max(1);
+        mut chosen: u64? = None;
+        mut filter: ([]u8)? = None;
+        if Some(m) := &mut self.menu {
+            if code == 82 || (code == 43 && shift) || (ctrl && code == 19) { m.move_by(-1, true); }
+            else if code == 81 || code == 43 || (ctrl && code == 17) { m.move_by(1, true); }
+            else if code == 75 { m.move_by(-page, false); }
+            else if code == 78 { m.move_by(page, false); }
+            else if code == 74 { m.selected = 0; }
+            else if code == 77 { m.selected = m.filtered.len().saturating_sub(1); }
+            else if code == 40 || code == 88 { chosen = m.selected_option(); }
+            else if ctrl && code == 24 { filter = Some([]u8()); }
+            else if (code == 42 || (ctrl && code == 26)) && m.filter.len() > 0 {
+                mut b := m.filter.clone();
+                if (mods & 0x3c0) != 0 {
+                    while b.len() > 0 && b[b.len() - 1] == 32 { b.pop(); }
+                    while b.len() > 0 && b[b.len() - 1] != 32 { b.pop(); }
+                } else {
+                    while b.len() > 1 && (b[b.len() - 1] & 0xc0) == 0x80 { b.pop(); }
+                    b.pop();
+                }
+                filter = Some(b);
+            }
+        }
+        if Some(o) := chosen { self.choose(o, app); return; }
+        if Some(f) := filter { self.set_filter(&f); return; }
+        self.reveal();
+    }
+
+    fn paint_menu(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, span: i64, height: i64) {
+        if self.menu_rev != app.models_rev {
+            self.menu_rev = app.models_rev;
+            if Some(m) := &mut self.menu {
+                fresh := m.options.len() == 0;
+                m.replace_options(app.model_options());
+                if fresh {
+                    for i in m.options.len() {
+                        if m.options[i].current { m.select_option(i); }
+                    }
+                }
+            }
+        }
+        bw := (span - 48).min(820).max(260);
+        bh := (height - 112).min(780).max(200);
+        first := self.box.h == 0;
+        resized := self.box.h != bh;
+        self.box = rect((span - bw) / 2, (height - bh) / 2, bw, bh);
+        self.close_rect = rect(self.box.x + bw - 38, self.box.y + 12, 26, 26);
+        if first || resized { self.reveal(); }
+        m := match &self.menu { Some(m) => m, None => { return; } };
+        rows := menu_rows(m);
+        lh := self.list_height();
+        self.offset = self.offset.min((rows_height(&rows) - lh).max(0)).max(0);
+        t := ((ui_window::ticks().saturating_sub(self.opened_ns)).f64() / 115_000_000.0).clamp(0.0, 1.0);
+        ease := if w.prefs.reduced { 1.0 } else { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) };
+        b := self.box;
+        (px, py) := w.pointer_pos();
+        w.glass(b, 22.0, 4.0, ui_glass::sheet(), px, py, 0.25 * ease);
+        w.set_layer(1);
+        w.card(b, 22.0, 4.0, 1.0, 0x161115, 0.90 * ease, 0x120e12, 0.94 * ease, 0xffffff, 0.09 * ease);
+        w.set_text_alpha(ease);
+        w.label(b.x + 22, b.y + 32, b.w - 90, "Choose model", 0xf2e9e7, 16.0, 620.0);
+        if w.accessible { w.describe(.Heading, "Choose model", "", false, b.x, b.y, b.w, 44); }
+        hov := px > 0.0 && ui_geometry::contains(self.close_rect, px.i64(), py.i64());
+        w.pill(self.close_rect, 0xffffff, if hov { 0.14 } else { 0.05 }, 0xffffff, if hov { 0.10 } else { 0.03 }, 0xffffff, if hov { 0.24 } else { 0.10 });
+        w.label(self.close_rect.x + 9, self.close_rect.y + 18, 12, "×", 0xd4c8cc, 14.0, 560.0);
+        inp := rect(b.x + 14, b.y + 48, b.w - 28, 36);
+        w.card(inp, 12.0, 4.0, 1.0, 0x0e0b0e, 0.75, 0x0e0b0e, 0.75, 0xf2a15f, 0.30);
+        q := m.filter.to_text_lossy();
+        if q.len() == 0 {
+            w.label(inp.x + 16, inp.y + 23, inp.w - 28, "Type to filter models or providers…", 0x867b80, 13.5, 420.0);
+            w.fill_alpha(rect(inp.x + 12, inp.y + 10, 2, 17), 0xf27d24, 0.9 * ease);
+        } else {
+            w.label(inp.x + 13, inp.y + 23, inp.w - 28, &q, 0xf2e9e7, 13.5, 500.0);
+            qw := w.label_width(&q, 13.5, 500.0) ?? 0;
+            w.fill_alpha(rect(inp.x + 14 + qw, inp.y + 10, 2, 17), 0xf27d24, 0.9 * ease);
+        }
+        if w.accessible { w.describe(.Editor, "Filter models", &q, true, inp.x, inp.y, inp.w, inp.h); }
+        top := b.y + MENU_HEAD;
+        w.fill_alpha(rect(b.x + 14, top - 5, b.w - 28, 1), 0xffffff, 0.06 * ease);
+        if rows.len() == 0 {
+            msg := if m.options.len() == 0 { "Loading models…" } else { "No models match" };
+            w.label(b.x + 24, top + 28, b.w - 48, msg, 0x95878b, 13.5, 420.0);
+        }
+        sel := m.selected_option() ?? NO_OPTION;
+        w.clip_rows(top, lh);
+        lx := b.x + 44;
+        detail_x := b.x + (b.w * 48) / 100;
+        right := b.x + b.w - 30;
+        wide := b.w >= 520;
+        for i in rows.len() {
+            r := &rows[i];
+            ry := top + r.y - self.offset;
+            if ry + r.h <= top { continue; }
+            if ry >= top + lh { break; }
+            if r.option == NO_OPTION {
+                cat := m.options[rows[i + 1].option].category.to_text_lossy();
+                w.label(b.x + 24, ry + 23, b.w - 48, &cat, 0xf0a868, 12.0, 640.0);
+                if cat != "Pinned" && m.options[rows[i + 1].option].detail.ends_with(" · connected") {
+                    cw := w.label_width(&cat, 12.0, 640.0) ?? 0;
+                    w.pill(rect(b.x + 34 + cw, ry + 16, 6, 6), 0x9fcb67, 0.95 * ease, 0x9fcb67, 0.95 * ease, 0, 0.0);
+                    w.label(b.x + 45 + cw, ry + 23, 90, "connected", 0x9fcb67, 11.5, 450.0);
+                }
+                continue;
+            }
+            o := &m.options[r.option];
+            rr := rect(b.x + 12, ry + 1, b.w - 24, r.h - 2);
+            on := r.option == sel;
+            if on { w.card(rr, 10.0, 4.0, 1.0, 0xf27d24, 0.20 * ease, 0xdc6418, 0.14 * ease, 0xffb570, 0.36 * ease); }
+            else if px > 0.0 && ui_geometry::contains(rr, px.i64(), py.i64()) && py.i64() < top + lh && py.i64() >= top {
+                w.card(rr, 10.0, 4.0, 0.0, 0xffffff, 0.04 * ease, 0xffffff, 0.03 * ease, 0, 0.0);
+            }
+            if o.current { w.label(b.x + 24, ry + 22, 16, "✓", 0x9fcb67, 13.0, 680.0); }
+            mut detail := o.detail.to_text_lossy();
+            if detail.ends_with(" · connected") { detail = detail[0..detail.len() - " · connected".len()].to_string(); }
+            cat := o.category.to_text_lossy();
+            if detail == cat { detail = "".to_string(); }
+            else if detail.bytes().starts_with(cat.bytes()) && detail[cat.len()..].starts_with(" · ") { detail = detail[cat.len() + " · ".len()..].to_string(); }
+            name_w := if wide { detail_x - lx - 16 } else { right - lx };
+            label := ui_window::ellipsis(w, &o.label.to_text_lossy(), name_w, 13.5, 540.0);
+            w.label(lx, ry + 22, name_w, &label, if on || o.current { 0xfaf4f1 } else { 0xe2d8dc }, 13.5, 540.0);
+            if wide && detail.len() > 0 {
+                d := ui_window::ellipsis(w, &detail, right - detail_x, 12.5, 420.0);
+                w.label(detail_x, ry + 22, right - detail_x, &d, if on { 0xcdbfc4 } else { 0x9b8e93 }, 12.5, 420.0);
+            }
+            if w.accessible { w.describe(.Option, &o.label.to_text_lossy(), &detail, on, rr.x, rr.y, rr.w, rr.h); }
+        }
+        w.unclip();
+        total := rows_height(&rows);
+        if total > lh && lh > 40 {
+            th := (lh * lh / total).max(28);
+            ty := top + (lh - th) * self.offset / (total - lh);
+            w.card(rect(b.x + b.w - 8, ty, 3, th), 1.5, 2.0, 0.0, 0xffffff, 0.24 * ease, 0xffffff, 0.24 * ease, 0, 0.0);
+        }
+        fy := b.y + b.h - MENU_FOOT;
+        w.fill_alpha(rect(b.x + 14, fy, b.w - 28, 1), 0xffffff, 0.06 * ease);
+        count := if q.trim().len() > 0 { f"{m.filtered.len()} of {m.options.len()}" } else { f"{m.options.len()} models" };
+        cw := w.label_width(&count, 12.0, 450.0) ?? 60;
+        w.label(b.x + b.w - 22 - cw, fy + 25, cw + 2, &count, 0x95878b, 12.0, 450.0);
+        w.label(b.x + 22, fy + 25, b.w - 60 - cw, "↑↓ move  ·  Enter choose  ·  Esc close", 0x95878b, 12.0, 450.0);
+        w.set_text_alpha(1.0);
     }
 
     pub fn rebuild(&mut self, app: &ui_sessions::Browser) {
         self.items.clear();
-        if self.kind == .Model {
-            q := self.query.bytes();
-            if app.models.len() > 0 {
-                for i in app.models.len() {
-                    m := &app.models[i];
-                    p := if i < app.model_providers.len() { app.model_providers[i].to_string() } else { "".to_string() };
-                    if matches(m.bytes(), q) || matches(p.bytes(), q) {
-                        self.items.push(Option {
-                            label: m.to_string(),
-                            detail: p.to_string(),
-                            value: m.to_string(),
-                            extra: p.to_string(),
-                            active: m == &app.model && (p.len() == 0 || app.provider.len() == 0 || p == app.provider)
-                        });
-                    }
-                }
-            } else {
-                // Curated fallback while models.list loads
-                defaults := [
-                    "gemini-4-neon", "claude-opus-5-6", "claude-sonnet-5-6",
-                    "gpt-6.2-sol", "gpt-6.3-astra", "kimi-k3", "glm-5.3", "qwen3.7-plus"
-                ];
-                if app.model.len() > 0 && matches(app.model.bytes(), q) {
-                    self.items.push(Option {
-                        label: app.model.to_string(),
-                        detail: app.provider.to_string(),
-                        value: app.model.to_string(),
-                        extra: app.provider.to_string(),
-                        active: true
-                    });
-                }
-                for dm in defaults {
-                    if dm == app.model { continue; }
-                    if matches(dm.bytes(), q) {
-                        self.items.push(Option {
-                            label: dm.to_string(),
-                            detail: "".to_string(),
-                            value: dm.to_string(),
-                            extra: "".to_string(),
-                            active: false
-                        });
-                    }
-                }
-            }
-        } else if self.kind == .Effort {
+        if self.kind == .Effort {
             if app.efforts.len() > 0 {
                 for e in &app.efforts {
                     self.items.push(Option {
@@ -260,22 +440,20 @@ impl Picker {
     }
 
     fn header_height(&self) -> i64 {
-        if self.kind == .Model { 74 } else { 42 }
+        42
     }
 
     fn row_height(&self) -> i64 {
-        if self.kind == .Model { 34 } else { 42 }
+        42
     }
 
     fn visible_rows(&self) -> u64 {
-        max_rows: u64 = if self.kind == .Model { 9 } else { 6 };
-        self.items.len().min(max_rows).max(1)
+        self.items.len().min(8).max(1)
     }
 
     pub fn layout(&mut self, span: i64, height: i64) {
         if !self.open() { return; }
-        base_w: i64 = if self.kind == .Model { 400 } else { 336 };
-        pw := base_w.min(span - 32).max(220);
+        pw := 336.i64().min(span - 32).max(220);
         vis_u := self.visible_rows();
         vis := vis_u.i64();
         ph := self.header_height() + vis * self.row_height() + 14;
@@ -300,20 +478,21 @@ impl Picker {
     pub fn hover_key(&self, x: i64, y: i64) -> u64 {
         if !self.open() { return 0; }
         if ui_geometry::contains(self.close_rect, x, y) { return 1; }
+        if self.kind == .Model { return 10 + (self.menu_at(x, y) ?? return 0); }
         if Some(idx) := self.row_at(x, y) { return 10 + idx; }
         0
     }
 
     pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
         if !self.open() { return .Default; }
-        if ui_geometry::contains(self.close_rect, x, y) || self.row_at(x, y).is_some() {
+        if ui_geometry::contains(self.close_rect, x, y) || (self.kind == .Model && self.menu_at(x, y).is_some()) || (self.kind != .Model && self.row_at(x, y).is_some()) {
             return .Hand;
         }
         .Default
     }
 
     pub fn hover(&mut self, x: i64, y: i64) -> bool {
-        if !self.open() { return false; }
+        if !self.open() || self.kind == .Model { return false; }
         if Some(idx) := self.row_at(x, y) {
             if idx != self.cursor {
                 self.cursor = idx;
@@ -324,6 +503,16 @@ impl Picker {
     }
 
     pub fn wheel(&mut self, delta: f64) -> bool {
+        if self.kind == .Model {
+            if Some(m) := &self.menu {
+                max := (rows_height(&menu_rows(m)) - self.list_height()).max(0);
+                next := (self.offset + (delta * 3.0).round().i64()).max(0).min(max);
+                moved := next != self.offset;
+                self.offset = next;
+                return moved;
+            }
+            return false;
+        }
         if !self.open() || self.items.len() <= self.visible_rows() { return false; }
         max_sc := self.items.len() - self.visible_rows();
         prev := self.scroll;
@@ -341,9 +530,7 @@ impl Picker {
         extra := self.items[index].extra.to_string();
         k := self.kind;
         self.close();
-        if k == .Model {
-            app.set_model(&extra, &val);
-        } else if k == .Effort {
+        if k == .Effort {
             app.set_effort(&val);
         } else if k == .Access {
             av: i64 = if val == "0" { 0 } else if val == "2" { 2 } else { 1 };
@@ -363,6 +550,10 @@ impl Picker {
             self.close();
             return true;
         }
+        if self.kind == .Model {
+            if Some(o) := self.menu_at(x, y) { self.choose(o, app); }
+            return true;
+        }
         if Some(idx) := self.row_at(x, y) {
             self.activate(idx, app);
             return true;
@@ -373,62 +564,32 @@ impl Picker {
     pub fn key(&mut self, code: u32, mods: u32, app: &mut ui_sessions::Browser) -> bool {
         if !self.open() { return false; }
         if code == 41 { self.close(); return true; }
-        if code == 82 && self.cursor > 0 {
-            self.cursor -= 1;
-            if self.cursor < self.scroll { self.scroll = self.cursor; }
-            return true;
-        }
-        if code == 81 && self.cursor + 1 < self.items.len() {
-            self.cursor += 1;
-            vis := self.visible_rows();
-            if self.cursor >= self.scroll + vis { self.scroll = self.cursor + 1 - vis; }
-            return true;
-        }
-        if code == 40 {
-            if self.items.len() > 0 { self.activate(self.cursor, app); }
-            else { self.close(); }
-            return true;
-        }
-        word_mod := (mods & 0x3c0) != 0;
-        if ((code == 42 && word_mod) || (code == 26 && (mods & 0xc0) != 0)) && self.kind == .Model && self.query.len() > 0 {
-            mut b := self.query.bytes().to_vec();
-            while b.len() > 0 && (b[b.len() - 1] == 32 || b[b.len() - 1] == 45 || b[b.len() - 1] == 47) { b.pop(); }
-            while b.len() > 0 && b[b.len() - 1] != 32 && b[b.len() - 1] != 45 && b[b.len() - 1] != 47 { b.pop(); }
-            self.query = b.to_text_lossy();
-            self.scroll = 0;
-            self.cursor = 0;
-            self.rebuild(app);
-            return true;
-        }
-        if code == 42 && self.kind == .Model && self.query.len() > 0 {
-            mut b := self.query.bytes().to_vec();
-            b.pop();
-            while b.len() > 0 && (b[b.len() - 1] & 0xc0) == 0x80 { b.pop(); }
-            self.query = b.to_text_lossy();
-            self.scroll = 0;
-            self.cursor = 0;
-            self.rebuild(app);
-            return true;
-        }
+        if self.kind == .Model { self.menu_key(code, mods, app); return true; }
+        n := self.items.len();
+        if n == 0 { return true; }
+        // The TUI's keys: arrows, Tab and j/k wrap, a digit picks its row.
+        if code >= 30 && code <= 38 && (code - 30).u64() < n { self.activate((code - 30).u64(), app); return true; }
+        if code == 82 || code == 14 || (code == 43 && (mods & 3) != 0) { self.cursor = (self.cursor + n - 1) % n; }
+        else if code == 81 || code == 13 || code == 43 { self.cursor = (self.cursor + 1) % n; }
+        else if code == 40 || code == 88 { self.activate(self.cursor, app); return true; }
+        if self.cursor < self.scroll { self.scroll = self.cursor; }
+        vis := self.visible_rows();
+        if self.cursor >= self.scroll + vis { self.scroll = self.cursor + 1 - vis; }
         true
     }
 
-    pub fn text_input(&mut self, bytes: &[u8], app: &ui_sessions::Browser) -> bool {
-        if !self.open() || self.kind != .Model { return false; }
-        if bytes.len() == 0 { return false; }
-        mut next := self.query.bytes().to_vec();
+    pub fn text_input(&mut self, bytes: &[u8]) -> bool {
+        mut next := match &self.menu { Some(m) => m.filter.clone(), None => { return false; } };
         for b in bytes {
-            if b >= 32 && next.len() < 48 { next.push(b); }
+            if b >= 32 && next.len() < 96 { next.push(b); }
         }
-        self.query = next.to_text_lossy();
-        self.scroll = 0;
-        self.cursor = 0;
-        self.rebuild(app);
+        self.set_filter(&next);
         true
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, span: i64, height: i64) {
         if !self.open() { return; }
+        if self.kind == .Model { self.paint_menu(w, app, span, height); return; }
         self.rebuild(app);
         self.layout(span, height);
         now_ns := ui_window::ticks();
@@ -445,9 +606,7 @@ impl Picker {
         w.set_layer(1);
         w.card(b, 18.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP * ease, 0x120e12, ui_glass::POPOVER_FILL_BOT * ease, 0xffffff, 0.08 * ease);
         w.set_text_alpha(ease);
-        title := if self.kind == .Model {
-            if app.models_loading { "Model  ·  loading…" } else { "Switch model" }
-        } else if self.kind == .Effort { "Reasoning effort" }
+        title := if self.kind == .Effort { "Reasoning effort" }
         else if self.kind == .Access { "Tool access mode" }
         else if self.kind == .Speed { "Response speed" }
         else { "Session context" };
@@ -456,17 +615,6 @@ impl Picker {
         hover_x := px > 0.0 && py > 0.0 && ui_geometry::contains(self.close_rect, px.i64(), py.i64());
         w.pill(self.close_rect, 0xffffff, if hover_x { 0.14 } else { 0.05 }, 0xffffff, if hover_x { 0.10 } else { 0.03 }, 0xffffff, if hover_x { 0.24 } else { 0.10 });
         w.label(self.close_rect.x + 8, self.close_rect.y + 16, 12, "×", if hover_x { 0xf6ede8 } else { 0xb4a7ac }, 14.0, 560.0);
-
-        // Model filter input box
-        if self.kind == .Model {
-            inp := rect(b.x + 12, b.y + 38, b.w - 24, 28);
-            w.card(inp, 10.0, 4.0, 1.0, 0x0e0b0e, 0.75, 0x0e0b0e, 0.75, 0xffffff, 0.07);
-            if self.query.len() == 0 {
-                w.label(inp.x + 10, inp.y + 19, inp.w - 20, "Type to filter models…", 0x867b80, 12.5, 420.0);
-            } else {
-                w.label(inp.x + 10, inp.y + 19, inp.w - 20, &self.query, 0xf2e9e7, 12.5, 500.0);
-            }
-        }
 
         top := b.y + self.header_height();
         rh := self.row_height();
@@ -500,23 +648,12 @@ impl Picker {
                 w.card(rr, 10.0, 4.0, 1.0, 0xffffff, 0.05 * ease, 0xffffff, 0.035 * ease, 0xffffff, 0.08 * ease);
             }
             if it.active {
-                ck_y: i64 = if self.kind == .Model { 22 } else { 20 };
-                w.label(rr.x + 10, ry + ck_y, 14, "✓", 0x9fcb67, 13.0, 680.0);
+                w.label(rr.x + 10, ry + 20, 14, "✓", 0x9fcb67, 13.0, 680.0);
             }
             lx := rr.x + 26;
-            if self.kind == .Model {
-                mut r_edge := rr.x + rr.w - 10;
-                if it.detail.len() > 0 {
-                    dw := (w.label_width(&it.detail, 11.5, 450.0) ?? 48).min(96);
-                    w.label(r_edge - dw, ry + 21, dw + 4, &it.detail, 0x95878b, 11.5, 450.0);
-                    r_edge -= dw + 10;
-                }
-                w.label(lx, ry + 22, (r_edge - lx).max(60), &it.label, if it.active || selected { 0xfaf4f1 } else { 0xe2d8dc }, 13.0, if it.active { 600.0 } else { 500.0 });
-            } else {
-                w.label(lx, ry + 18, rr.w - 36, &it.label, if it.active || selected { 0xfaf4f1 } else { 0xe2d8dc }, 13.0, if it.active { 620.0 } else { 540.0 });
-                if it.detail.len() > 0 {
-                    w.label(lx, ry + 34, rr.w - 36, &it.detail, 0x9b8e93, 11.5, 420.0);
-                }
+            w.label(lx, ry + 18, rr.w - 36, &it.label, if it.active || selected { 0xfaf4f1 } else { 0xe2d8dc }, 13.0, if it.active { 620.0 } else { 540.0 });
+            if it.detail.len() > 0 {
+                w.label(lx, ry + 34, rr.w - 36, &it.detail, 0x9b8e93, 11.5, 420.0);
             }
         }
         // Thin scroll thumb when overflowing

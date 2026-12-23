@@ -1,0 +1,442 @@
+module tui_models;
+use strings;
+use json;
+use tui_term;
+use tui_settings;
+use tui_chrome;
+
+// The model menu's contents, shared by the TUI and the GUI.
+
+// One dynamic catalog model reported by borgd (OpenRouter, Vercel AI Gateway, OpenCode Go,
+// OpenCode, Mistral Vibe).
+pub struct CatalogModel {
+    pub id: []u8,
+    pub provider: []u8,
+    pub label: []u8,
+    pub detail: []u8
+}
+
+// Models offered beside what borgd reports and the custom providers' models, aligned with OG:
+// Gemini 4 Neon on top (only Gemini model offered), then Claude, Codex, Muse Code, GLM, Kimi,
+// Qwen, Grok, and OpenRouter.
+fn frontier_models() -> [][]u8 {
+    mut out := [][]u8();
+    for m in [
+        "gemini-4-neon",
+        "claude-opus-5-6",
+        "claude-fable-5-2",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "muse-wonder-1.0",
+        "muse-wonder-full-1.0",
+        "muse-ember-1.1",
+        "muse-spark-1.3",
+        "muse-spark-1.2",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "kimi-k3",
+        "qwen3.7-plus",
+        "qwen3.6-plus",
+        "qwen3-coder-plus",
+        "qwen3-coder-next",
+        "grok-4.6",
+        "mistral-vibe/mistral-large-4-0",
+        "mistral-vibe/mistral-vibe-cli-latest",
+        "openrouter/auto"
+    ] {
+        out.push(m.bytes().to_vec());
+    }
+    out
+}
+
+fn provider_name(p: &tui_settings::CustomProvider) -> []u8 {
+    if p.name.len() != 0 { p.name.clone() } else { p.id.clone() }
+}
+
+fn lane_for_section(sec: &[u8]) -> u64? {
+    if sec == "Gemini" { return Some(tui_settings::LANE_GEMINI); }
+    if sec == "Claude" { return Some(tui_settings::LANE_CLAUDE); }
+    if sec == "Codex" { return Some(tui_settings::LANE_CODEX); }
+    if (sec == "OpenCode Go") || (sec == "OpenCode") { return Some(tui_settings::LANE_OPENCODE); }
+    if sec == "GLM" { return Some(tui_settings::LANE_GLM); }
+    if sec == "Kimi" { return Some(tui_settings::LANE_KIMI); }
+    if sec == "Qwen" { return Some(tui_settings::LANE_QWEN); }
+    if sec == "OpenRouter" { return Some(tui_settings::LANE_OPENROUTER); }
+    if (sec == "Vercel") || (sec == "Vercel AI Gateway") { return Some(tui_settings::LANE_VERCEL); }
+    if sec == "Grok" { return Some(tui_settings::LANE_GROK); }
+    if sec == "Muse Code" { return Some(tui_settings::LANE_MUSE); }
+    if sec == "Mistral Vibe" { return Some(tui_settings::LANE_MISTRAL_VIBE); }
+    None
+}
+
+fn section_for_provider(prov: &[u8]) -> &static str {
+    if (prov == "openai") || (prov == "codex") { return "Codex"; }
+    if prov == "openrouter" { return "OpenRouter"; }
+    if prov == "vercel" { return "Vercel AI Gateway"; }
+    if prov == "opencode-go" { return "OpenCode Go"; }
+    if prov == "opencode" { return "OpenCode"; }
+    if (prov == "mistral-vibe") || (prov == "mistral") { return "Mistral Vibe"; }
+    "Other"
+}
+
+// A model's provider (its section in the model menu) and a short OG display name/description.
+fn model_meta(id: &[u8], custom: &[tui_settings::CustomProvider]) -> ([]u8, []u8) {
+    for p in custom {
+        for cm in &p.models {
+            if cm.id == id {
+                mut about := if cm.name != id { cm.name.clone() } else { []u8() };
+                if cm.context_window != 0 {
+                    if about.len() != 0 {
+                        about.append(" · ");
+                    }
+                    tui_term::push_dec(&mut about, cm.context_window / 1000);
+                    about.append("k context");
+                }
+                return (provider_name(p), about);
+            }
+        }
+    }
+    provider := if id.starts_with("gemini") {
+        "Gemini"
+    } else if id.starts_with("claude") {
+        "Claude"
+    } else if id.starts_with("gpt-") || id.starts_with("gpt") || id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") || id.starts_with("codex") {
+        "Codex"
+    } else if id.starts_with("muse") {
+        "Muse Code"
+    } else if id.starts_with("opencode-go/") {
+        "OpenCode Go"
+    } else if id.starts_with("opencode/") || id.starts_with("opencode") {
+        "OpenCode"
+    } else if id.starts_with("mistral-vibe/") || id.starts_with("mistral-vibe-cli") || id.starts_with("mistral-large-4") {
+        "Mistral Vibe"
+    } else if id.starts_with("glm") {
+        "GLM"
+    } else if id.starts_with("kimi") {
+        "Kimi"
+    } else if id.starts_with("qwen") {
+        "Qwen"
+    } else if id.starts_with("grok") {
+        "Grok"
+    } else if id.starts_with("openrouter/") {
+        "OpenRouter"
+    } else if id.starts_with("vercel/") {
+        "Vercel AI Gateway"
+    } else {
+        "Other"
+    };
+    about := if id == "gemini-4-neon" {
+        "Gemini 4 Neon"
+    } else if id == "claude-opus-5-6" {
+        "Opus 5.6"
+    } else if id == "claude-fable-5-2" {
+        "Fable 5.2"
+    } else if id == "claude-sonnet-5-6" {
+        "Sonnet 5.6"
+    } else if id == "claude-haiku-5-5" {
+        "Haiku 5.5"
+    } else if id == "gpt-6.2-sol" {
+        "Sol 6.2"
+    } else if id == "gpt-6.3-astra" {
+        "Astra 6.3"
+    } else if id == "gpt-6.2-astra" {
+        "Astra 6.2"
+    } else if id == "gpt-6.1-sol" {
+        "Sol 6.1"
+    } else if id == "gpt-6.1-terra" {
+        "Terra 6.1"
+    } else if id == "gpt-6-astra" {
+        "Astra"
+    } else if id == "gpt-6-sol" {
+        "Sol"
+    } else if id == "gpt-6-luna" {
+        "Luna"
+    } else if id == "muse-wonder-1.0" {
+        "Muse Wonder"
+    } else if id == "muse-wonder-full-1.0" {
+        "Muse Wonder Full"
+    } else if id == "muse-ember-1.1" {
+        "Muse Ember 1.1"
+    } else if id == "muse-spark-1.3" {
+        "Muse Spark 1.3"
+    } else if id == "muse-spark-1.2" {
+        "Muse Spark 1.2"
+    } else if (id == "mistral-vibe/mistral-large-4-0") || (id == "mistral-large-4-0") {
+        "Mistral Large 4 · 1M context"
+    } else if (id == "mistral-vibe/mistral-vibe-cli-latest") || (id == "mistral-vibe-cli-latest") {
+        "Mistral Medium 3.5 · 262k context"
+    } else if id == "openrouter/auto" {
+        "Auto router"
+    } else if (id.find("opus").is_some()) || (id.find("-sol").is_some()) || (id.find("-pro").is_some()) || (id.find("-neon").is_some()) {
+        "flagship"
+    } else if id.find("sonnet").is_some() {
+        "balanced"
+    } else if (id.find("haiku").is_some()) || (id.find("mini").is_some()) || (id.find("flash").is_some()) {
+        "fast"
+    } else {
+        ""
+    };
+    (provider.bytes().to_vec(), about.bytes().to_vec())
+}
+
+fn text_of(v: &json::Value, key: &str) -> []u8 {
+    match v.get(key) { Some(x) => (x.as_str() ?? "").bytes().to_vec(), None => []u8() }
+}
+
+fn opt_u64(v: &json::Value, key: &str) -> u64? {
+    n := v.get(key)?.as_i64()?;
+    if n < 0 { None } else { Some(n.u64()) }
+}
+
+fn opt_bool(v: &json::Value, key: &str) -> bool? { v.get(key)?.as_bool() }
+
+pub fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
+    mut models := []tui_settings::CustomModel();
+    match p.get("models") {
+        Some(x) => {
+            match x.as_array() {
+                Some(items) => {
+                    for m in items {
+                        models.push(tui_settings::CustomModel {
+                            id: text_of(m, "id"),
+                            name: text_of(m, "name"),
+                            context_window: opt_u64(m, "context_window") ?? 0,
+                            max_output: opt_u64(m, "max_output") ?? 0,
+                            thinking: opt_bool(m, "thinking") ?? false
+                        });
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    mut logins := []tui_settings::CustomLogin();
+    match p.get("keys") {
+        Some(x) => {
+            match x.as_array() {
+                Some(items) => {
+                    for k in items {
+                        logins.push(tui_settings::CustomLogin { name: text_of(k, "name"), active: opt_bool(k, "active") ?? false });
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    stored := (opt_bool(p, "stored_key") ?? false) || (logins.len() != 0);
+    tui_settings::CustomProvider {
+        id: text_of(p, "id"),
+        name: text_of(p, "name"),
+        base_url: text_of(p, "base_url"),
+        api_format: if text_of(p, "api_format").len() > 0 { text_of(p, "api_format") } else { "openai".bytes().to_vec() },
+        api_key: []u8(),
+        stored_key: stored,
+        models,
+        logins
+    }
+}
+
+// The daemon's `model_entries`.
+pub fn catalog(items: &[json::Value]) -> []CatalogModel {
+    mut out := []CatalogModel();
+    for item in items {
+        id := text_of(item, "id");
+        provider := text_of(item, "provider");
+        if (id.len() == 0) || (provider.len() == 0) { continue; }
+        out.push(CatalogModel { id, provider, label: text_of(item, "label"), detail: text_of(item, "detail") });
+    }
+    out
+}
+
+pub fn lane_index(name: &[u8]) -> u64 {
+    want := name.trim().to_lower();
+    if (want == "codex") || (want == "gpt") || (want == "chatgpt") {
+        return tui_settings::LANE_CODEX;
+    }
+    if want == "anthropic" {
+        return tui_settings::LANE_CLAUDE;
+    }
+    if (want == "agy") || (want == "antigravity") {
+        return tui_settings::LANE_GEMINI;
+    }
+    if want == "opencode-go" {
+        return tui_settings::LANE_OPENCODE;
+    }
+    if (want == "mistral") || (want == "vibe") || (want == "mistral_vibe") {
+        return tui_settings::LANE_MISTRAL_VIBE;
+    }
+    for i in tui_settings::LANES {
+        if (tui_settings::lane_id(i).bytes() == want[..]) || (tui_settings::lane_label(i).bytes().to_lower() == want) {
+            return i;
+        }
+    }
+    tui_settings::NONE
+}
+
+fn lane_connected(connected: &[u64], sec: &[u8]) -> bool {
+    lane := lane_for_section(sec) ?? return false;
+    for c in connected {
+        if c == lane { return true; }
+    }
+    false
+}
+
+// The model menu: pinned models first, then one section per provider, custom providers' models
+// under their names. `connected` holds the lanes with a login.
+pub fn options(models: &[[]u8], catalog: &[CatalogModel], custom: &[tui_settings::CustomProvider], pins: &[[]u8], connected: &[u64], current: &[u8], cur_prov: &[u8]) -> []tui_chrome::PickerOption {
+    mut sections := [][]u8();
+    for sec in ["Pinned", "Gemini", "Claude", "Codex", "Muse Code", "Mistral Vibe", "OpenCode Go", "OpenCode", "GLM", "Kimi", "Qwen", "Grok", "OpenRouter", "Vercel AI Gateway"] {
+        sections.push(sec.bytes().to_vec());
+    }
+    for p in custom {
+        sections.push(provider_name(p));
+    }
+    sections.push("Other".bytes().to_vec());
+    mut buckets := [][]tui_chrome::PickerOption();
+    for _ in sections.len() {
+        buckets.push([]tui_chrome::PickerOption());
+    }
+
+    // 1. Static / frontier / configured / custom models.
+    mut names := [][]u8();
+    for n in models {
+        names.push(n.clone());
+    }
+    for n in frontier_models() {
+        names.push(n);
+    }
+    for p in custom {
+        for cm in &p.models {
+            names.push(cm.id.clone());
+        }
+    }
+    for i, n in &names {
+        mut dup := n.len() == 0;
+        for prev in 0..i {
+            if names[prev] == n {
+                dup = true;
+                break;
+            }
+        }
+        if dup {
+            continue;
+        }
+        mut pinned := false;
+        for pin in pins {
+            if pin == n {
+                pinned = true;
+                break;
+            }
+        }
+        // Only Gemini 4 Neon is offered under Gemini right now (unless active/pinned).
+        if n.starts_with("gemini") && (n != "gemini-4-neon") && (n != current) && !pinned {
+            continue;
+        }
+        (provider, about) := model_meta(n, custom);
+        section := if pinned { "Pinned".bytes().to_vec() } else { provider.clone() };
+        mut bi := sections.len() - 1;
+        for si in sections.len() {
+            if sections[si] == section {
+                bi = si;
+                break;
+            }
+        }
+        mut detail := provider.clone();
+        if about.len() != 0 {
+            detail.append(" · ");
+            detail.append(&about);
+        }
+        if lane_connected(connected, &provider) {
+            detail.append(" · connected");
+        }
+        mut o := tui_chrome::PickerOption::new(n, n, &detail);
+        o.category = section;
+        o.current = n == current;
+        if provider == "Mistral Vibe" {
+            o.provider = "mistral-vibe".bytes().to_vec();
+        } else if provider == "OpenRouter" {
+            o.provider = "openrouter".bytes().to_vec();
+        } else if provider == "Vercel AI Gateway" {
+            o.provider = "vercel".bytes().to_vec();
+        } else if provider == "OpenCode Go" {
+            o.provider = "opencode-go".bytes().to_vec();
+        } else if provider == "OpenCode" {
+            o.provider = "opencode".bytes().to_vec();
+        }
+        buckets[bi].push(o);
+    }
+
+    // 2. Dynamic catalog models (OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode, Mistral Vibe).
+    for cm in catalog {
+        if cm.id.len() == 0 {
+            continue;
+        }
+        sec_str := section_for_provider(&cm.provider);
+        sec_bytes := sec_str.bytes();
+        mut pinned := false;
+        for pin in pins {
+            if pin == cm.id {
+                pinned = true;
+                break;
+            }
+        }
+        mut bi := sections.len() - 1;
+        if pinned {
+            bi = 0;
+        } else {
+            for si in sections.len() {
+                if sections[si] == sec_bytes {
+                    bi = si;
+                    break;
+                }
+            }
+        }
+        // Skip if already present in this bucket (e.g. openrouter/auto or Mistral Vibe defaults).
+        mut exists := false;
+        for ex in &buckets[bi] {
+            if ex.id == cm.id {
+                exists = true;
+                break;
+            }
+        }
+        if exists {
+            continue;
+        }
+        mut detail := []u8();
+        if (cm.label.len() != 0) && (cm.label != cm.id) {
+            detail.append(&cm.label);
+        }
+        if cm.detail.len() != 0 {
+            if detail.len() != 0 {
+                detail.append(" · ");
+            }
+            detail.append(&cm.detail);
+        }
+        if detail.len() == 0 {
+            detail.append(sec_bytes);
+        }
+        if lane_connected(connected, sec_bytes) {
+            detail.append(" · connected");
+        }
+        mut o := tui_chrome::PickerOption::new(&cm.id, &cm.id, &detail);
+        o.category = if pinned { "Pinned".bytes().to_vec() } else { sec_bytes.to_vec() };
+        o.preview = cm.label.clone();
+        o.provider = cm.provider.clone();
+        o.current = (cm.id == current) && ((cur_prov.len() == 0) || (cur_prov == cm.provider));
+        buckets[bi].push(o);
+    }
+
+    mut opts := []tui_chrome::PickerOption();
+    for b in buckets {
+        for o in b {
+            opts.push(o);
+        }
+    }
+    opts
+}
