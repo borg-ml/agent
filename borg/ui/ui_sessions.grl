@@ -1,6 +1,7 @@
 module ui_sessions;
 use mem;
 use strings;
+use ui_bg;
 use ui_goal;
 use ui_team;
 use fs;
@@ -66,6 +67,8 @@ pub struct Row {
     pub title: string,
     pub cwd: string,
     pub model: string,
+    pub prompt: string = "".to_string(),
+    pub response: string = "".to_string(),
     pub updated_ms: u64 = 0,
     pub state: u16 = 0,
     pub pending_approvals: u16 = 0
@@ -187,6 +190,15 @@ pub struct Browser {
     pub plan_steps: []ui_transcript::PlanStep = [],
     pub plan_done: u64 = 0,
     plan_hydrated: bool = false,
+    pub shells_count: u64 = 0,
+    pub watches_count: u64 = 0,
+    pub shells: []ui_bg::ShellRow = [],
+    pub watchers: []ui_bg::WatcherRow = [],
+    list_rpc_id: [16]u8 = [0; 16],
+    list_rpc_buf: []u8 = [],
+    list_rpc_total: u64 = 0,
+    list_due: u64 = 0,
+    list_loaded: bool = false,
     team_rpc_id: [16]u8 = [0; 16],
     team_rpc_buf: []u8 = [],
     team_rpc_total: u64 = 0,
@@ -260,7 +272,8 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
     m := borg_proto::Message::parse(data) ?? return None;
     s := borg_proto::SessionSummary::root(&m);
     Some(Row { id, title: if s.title_bytes().len() == 0 { id.format() } else { s.title().to_string() },
-        cwd: s.cwd().to_string(), model: s.model().to_string(), updated_ms: s.updated_at_ms(),
+        cwd: s.cwd().to_string(), model: s.model().to_string(), prompt: s.preview().to_string(),
+        response: "".to_string(), updated_ms: s.updated_at_ms(),
         state: s.state().u16(), pending_approvals: s.pending_approvals() })
 }
 
@@ -555,6 +568,10 @@ impl Browser {
         self.plan_steps.clear();
         self.plan_done = 0;
         self.plan_hydrated = false;
+        self.shells_count = 0;
+        self.watches_count = 0;
+        self.shells.clear();
+        self.watchers.clear();
     }
 
     fn sync_plan_from_transcript(&mut self) {
@@ -582,6 +599,90 @@ impl Browser {
         ec := Browser::json_escape_str(content);
         payload := f"{{\"session_id\":\"{self.active.format()}\",\"content\":\"{ec}\"}}";
         self.invoke_control("plan.add", &payload, "plan.add")
+    }
+
+    pub fn refresh_sessions_list(&mut self) {
+        if !self.online || self.conn.failed { return; }
+        cmd := net_tunnel::uuid_v7();
+        payload := "{\"include_subagents\":false}";
+        data := encode_extension(&cmd, borg_types::Uuid::nil(), b"borg.control", "sessions.list", payload.bytes()) ?? return;
+        rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
+            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+        if rc != 0 { return; }
+        for i in 16 { self.list_rpc_id[i] = cmd[i]; }
+        self.list_rpc_buf.clear();
+        self.list_rpc_total = 0;
+        self.list_due = net_tunnel::now_ms() + 15000;
+        self.flush_tx(net_tunnel::now_ms());
+    }
+
+    pub fn refresh_sessions_list_now(&mut self) {
+        self.list_due = 0;
+        self.refresh_sessions_list();
+    }
+
+    fn apply_sessions_list(&mut self, data: &[u8]) {
+        doc := json::parse(data) ?? return;
+        ok := (doc.get("ok") ?? return).as_bool() ?? false;
+        if !ok { return; }
+        res := doc.get("result") ?? return;
+        arr := res.as_array() ?? return;
+        mut changed := false;
+        for it in arr {
+            sid_s := match it.get("session_id") { Some(v) => v.as_str() ?? "", None => "" };
+            if sid_s.len() == 0 { continue; }
+            lp := match it.get("latest_prompt") { Some(v) => v.as_str() ?? "", None => "" };
+            lr := match it.get("latest_response") { Some(v) => v.as_str() ?? "", None => "" };
+            for i in self.rows.len() {
+                if self.rows[i].id.format() == sid_s {
+                    if lp.len() > 0 && self.rows[i].prompt != lp {
+                        self.rows[i].prompt = lp.to_string();
+                        changed = true;
+                    }
+                    if lr.len() > 0 && self.rows[i].response != lr {
+                        self.rows[i].response = lr.to_string();
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        self.list_loaded = true;
+        if changed { self.dirty = true; }
+    }
+
+    pub fn refresh_shells(&mut self) {
+        if !self.online || self.conn.failed || self.active.is_nil() { return; }
+        payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
+        _ := self.invoke_control("shells.list", &payload, "shells.list");
+    }
+
+    pub fn refresh_watchers(&mut self) {
+        if !self.online || self.conn.failed || self.active.is_nil() { return; }
+        payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
+        _ := self.invoke_control("watchers.list", &payload, "watchers.list");
+    }
+
+    pub fn background_action(&mut self, block_id: u64, source: &str) -> bool {
+        if !self.online || self.conn.failed || self.active.is_nil() {
+            return self.fail("Not connected");
+        }
+        es := Browser::json_escape_str(source);
+        payload := if block_id != 0 {
+            f"{{\"session_id\":\"{self.active.format()}\",\"source\":\"{es}\",\"block_id\":{block_id}}}"
+        } else {
+            f"{{\"session_id\":\"{self.active.format()}\",\"source\":\"{es}\"}}"
+        };
+        self.invoke_control("shells.background", &payload, "shells.background")
+    }
+
+    pub fn stop_watcher(&mut self, watch_id: &str) -> bool {
+        if !self.online || self.conn.failed || self.active.is_nil() || watch_id.len() == 0 {
+            return false;
+        }
+        ew := Browser::json_escape_str(watch_id);
+        payload := f"{{\"session_id\":\"{self.active.format()}\",\"watch_id\":\"{ew}\"}}";
+        self.invoke_control("watchers.stop", &payload, "watchers.stop")
     }
 
     pub fn refresh_goal(&mut self) {
@@ -1690,6 +1791,18 @@ impl Browser {
             if Some(v) := cap.get("sounds") { if Some(b) := v.as_bool() { self.cfg.capture_sounds = b; } }
             if Some(v) := cap.get("notifications") { if Some(b) := v.as_bool() { self.cfg.capture_notifications = b; } }
         }
+        if Some(sc) := result.get("shells_count") {
+            if Some(sv) := sc.as_i64() {
+                u := sv.max(0).u64();
+                if u != self.shells_count { self.shells_count = u; self.dirty = true; }
+            }
+        }
+        if Some(wc) := result.get("watches_count") {
+            if Some(wv) := wc.as_i64() {
+                u := wv.max(0).u64();
+                if u != self.watches_count { self.watches_count = u; self.dirty = true; }
+            }
+        }
         if Some(ts) := result.get("turn_state") {
             if Some(tv) := ts.as_i64() {
                 st := tv.max(0).u16();
@@ -1856,6 +1969,30 @@ impl Browser {
                 }
             }
             self.dirty = true;
+        } else if kind == "shells.list" {
+            if Some(res) := doc.get("result") {
+                self.shells = ui_bg::parse_shells_json(res);
+                self.shells_count = self.shells.len();
+            }
+            self.dirty = true;
+        } else if kind == "watchers.list" {
+            if Some(res) := doc.get("result") {
+                self.watchers = ui_bg::parse_watchers_json(res);
+                self.watches_count = self.watchers.len();
+            }
+            self.dirty = true;
+        } else if kind == "watchers.stop" {
+            if Some(res) := doc.get("result") {
+                self.watchers = ui_bg::parse_watchers_json(res);
+                self.watches_count = self.watchers.len();
+            }
+            self.status_due = net_tunnel::now_ms() + 250;
+            self.toast("Watcher stopped");
+            self.dirty = true;
+        } else if kind == "shells.background" {
+            self.status_due = net_tunnel::now_ms() + 250;
+            self.toast("Moved action to background");
+            self.dirty = true;
         }
     }
 
@@ -1890,6 +2027,35 @@ impl Browser {
                 body := mem::replace(&mut self.ctrl_buf, []u8());
                 kind := self.ctrl_kind.to_string();
                 self.read_ctrl(&kind, &body);
+            }
+            return true;
+        }
+        if part.transfer_id() == self.list_rpc_id[..] && self.list_due != 0 {
+            total := part.total_len();
+            offset := part.offset();
+            data := part.data();
+            if total == 0 || total > 1048576 || offset > total || offset + data.len() > total {
+                self.list_rpc_id = [0; 16];
+                self.list_rpc_buf.clear();
+                self.list_rpc_total = 0;
+                return true;
+            }
+            if self.list_rpc_total == 0 { self.list_rpc_total = total; }
+            if self.list_rpc_total != total {
+                self.list_rpc_id = [0; 16];
+                self.list_rpc_buf.clear();
+                self.list_rpc_total = 0;
+                return true;
+            }
+            have := self.list_rpc_buf.len();
+            if offset <= have && offset + data.len() > have {
+                self.list_rpc_buf.append(data[have - offset..data.len()]);
+            }
+            if self.list_rpc_buf.len() == total {
+                body := mem::replace(&mut self.list_rpc_buf, []u8());
+                self.list_rpc_total = 0;
+                self.list_rpc_id = [0; 16];
+                self.apply_sessions_list(&body);
             }
             return true;
         }
@@ -2125,13 +2291,20 @@ impl Browser {
             if n.val > 0 { cached = ptr.to_vec<ffi_client::BorgCachedSession>(n.val); }
         }
         selected := if self.cursor < self.rows.len() { self.rows[self.cursor].id } else { borg_types::Uuid::nil() };
-        self.rows.clear();
+        prev_rows := mem::replace(&mut self.rows, []Row());
         self.cursor = 0;
         for row in &cached {
             if row.archived != 0 || row.summary_len == 0 { continue; }
             data := unsafe { row.summary.to_vec<u8>(row.summary_len) };
             id := borg_types::Uuid { bytes: row.session_id };
-            if Some(item) := summary(&data, id) {
+            if Some(mut item) := summary(&data, id) {
+                for old in &prev_rows {
+                    if old.id.eq(&id) {
+                        if item.prompt.len() == 0 && old.prompt.len() > 0 { item.prompt = old.prompt.to_string(); }
+                        if old.response.len() > 0 { item.response = old.response.to_string(); }
+                        break;
+                    }
+                }
                 if id.eq(&selected) { self.cursor = self.rows.len(); }
                 if id.eq(&self.active) {
                     if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }
@@ -2139,6 +2312,9 @@ impl Browser {
                 }
                 self.rows.push(item);
             }
+        }
+        if !self.list_loaded && self.list_due == 0 && self.online && self.rows.len() > 0 {
+            self.refresh_sessions_list();
         }
         self.dirty = true;
         true
@@ -2228,6 +2404,8 @@ impl Browser {
                 } else if e.type == ffi_client::BorgEventType::Welcome.u32() {
                     self.approvals.clear();
                     self.online = true;
+                    self.list_loaded = false;
+                    self.list_due = 0;
                     if self.accounts.open && !self.account_waiting {
                         self.account_due = net_tunnel::now_ms();
                         self.accounts.reading = true;

@@ -1,4 +1,5 @@
 module ui_composer;
+use borg_proto;
 use strings;
 use ui_buffer;
 use ui_edit;
@@ -32,6 +33,8 @@ pub struct StripHits {
     pub team: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub goal: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub plan: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub shells: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub watchers: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub back_director: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub model: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub effort: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -106,6 +109,9 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         } else {
             st_txt = verb.to_string();
         }
+    } else if app.turn_state == borg_proto::TURN_STATE_AWAITING_INPUT || app.shells_count > 0 || app.watches_count > 0 || app.transcript.has_background_tool() {
+        st_col = if app.shells_count > 0 || app.transcript.has_background_tool() { 0x6ec3f8 } else { 0xc4b5fd };
+        st_txt = if app.shells_count > 0 || app.watches_count > 0 { "waiting".to_string() } else { "background".to_string() };
     }
     st_x0 := cx;
     st_wt := if is_run || has_app { 580.0 } else { 500.0 };
@@ -286,6 +292,48 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.label_tabular(cx, sy, pw + 2, &plbl, if hov_p { 0xfaf4f1 } else { if all_done { 0x86c873 } else { 0xd8ccd0 } }, 13.0, 500.0);
             w.describe(.Button, &plbl, "", false, pr.x, pr.y, pr.w, pr.h);
             cx += pw;
+        }
+    }
+
+    // 2e. Active Background Shells indicator (borderless sky-blue item, opens Shells popover)
+    if app.shells_count > 0 && cx + gap + 58 < end_x {
+        cx += gap;
+        slbl := if app.shells_count == 1 { "1 shell".to_string() } else { f"{app.shells_count} shells" };
+        s_icon_w: i64 = 13;
+        sw_sh := (w.label_width_tabular(&slbl, 13.0, 500.0) ?? 52).min((end_x - cx - s_icon_w).max(0));
+        if sw_sh > 0 {
+            shr := rect(cx - 6, sy - 15, sw_sh + s_icon_w + 12, 22);
+            hits.shells = shr;
+            hov_s := has_ptr && ui_geometry::contains(shr, px.i64(), py.i64());
+            if hov_s {
+                w.pill(shr, 0x6ec3f8, 0.16, 0x6ec3f8, 0.10, 0x6ec3f8, 0.36);
+            }
+            w.label(cx, sy, 13, "↗", if hov_s { 0xffffff } else { 0x6ec3f8 }, 12.5, 620.0);
+            cx += s_icon_w;
+            w.label_tabular(cx, sy, sw_sh + 2, &slbl, if hov_s { 0xffffff } else { 0x82ccfc }, 13.0, 500.0);
+            w.describe(.Button, &slbl, "", false, shr.x, shr.y, shr.w, shr.h);
+            cx += sw_sh;
+        }
+    }
+
+    // 2f. Active Watchers indicator (borderless violet item, opens Watchers popover)
+    if app.watches_count > 0 && cx + gap + 66 < end_x {
+        cx += gap;
+        wlbl := if app.watches_count == 1 { "1 watcher".to_string() } else { f"{app.watches_count} watchers" };
+        w_icon_w: i64 = 13;
+        ww_wt := (w.label_width_tabular(&wlbl, 13.0, 500.0) ?? 64).min((end_x - cx - w_icon_w).max(0));
+        if ww_wt > 0 {
+            wtr := rect(cx - 6, sy - 15, ww_wt + w_icon_w + 12, 22);
+            hits.watchers = wtr;
+            hov_w := has_ptr && ui_geometry::contains(wtr, px.i64(), py.i64());
+            if hov_w {
+                w.pill(wtr, 0xc4b5fd, 0.16, 0xc4b5fd, 0.10, 0xc4b5fd, 0.36);
+            }
+            w.label(cx, sy, 13, "◎", if hov_w { 0xffffff } else { 0xc4b5fd }, 12.0, 580.0);
+            cx += w_icon_w;
+            w.label_tabular(cx, sy, ww_wt + 2, &wlbl, if hov_w { 0xffffff } else { 0xc4b5fd }, 13.0, 500.0);
+            w.describe(.Button, &wlbl, "", false, wtr.x, wtr.y, wtr.w, wtr.h);
+            cx += ww_wt;
         }
     }
 
@@ -1011,6 +1059,12 @@ impl Composer {
             return;
         }
         if trimmed.len() == 0 && self.image.bytes.len() == 0 { return; }
+        if self.image.bytes.len() == 0 && (trimmed == b"/bg" || trimmed == b"/background") {
+            _ := app.background_action(0, "slash_command");
+            self.editor.clear();
+            self.rejected = false;
+            return;
+        }
         self.sent = app.send(self.id, &self.editor.text().to_text_lossy(), &self.image);
         if self.sent { self.last_send_ms = net_tunnel::now_ms(); }
     }
@@ -1140,6 +1194,8 @@ impl Composer {
         (h.team.w > 0 && ui_geometry::contains(h.team, x, y)) ||
         (h.goal.w > 0 && ui_geometry::contains(h.goal, x, y)) ||
         (h.plan.w > 0 && ui_geometry::contains(h.plan, x, y)) ||
+        (h.shells.w > 0 && ui_geometry::contains(h.shells, x, y)) ||
+        (h.watchers.w > 0 && ui_geometry::contains(h.watchers, x, y)) ||
             (h.back_director.w > 0 && ui_geometry::contains(h.back_director, x, y)) ||
         (h.model.w > 0 && ui_geometry::contains(h.model, x, y)) ||
         (h.effort.w > 0 && ui_geometry::contains(h.effort, x, y)) ||
@@ -1165,6 +1221,8 @@ impl Composer {
         if h.team.w > 0 && ui_geometry::contains(h.team, x, y) { return 2; }
         if h.goal.w > 0 && ui_geometry::contains(h.goal, x, y) { return 19; }
         if h.plan.w > 0 && ui_geometry::contains(h.plan, x, y) { return 20; }
+        if h.shells.w > 0 && ui_geometry::contains(h.shells, x, y) { return 21; }
+        if h.watchers.w > 0 && ui_geometry::contains(h.watchers, x, y) { return 22; }
         if h.back_director.w > 0 && ui_geometry::contains(h.back_director, x, y) { return 18; }
         if h.model.w > 0 && ui_geometry::contains(h.model, x, y) { return 3; }
         if h.effort.w > 0 && ui_geometry::contains(h.effort, x, y) { return 4; }

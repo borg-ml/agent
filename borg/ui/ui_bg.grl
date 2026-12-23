@@ -1,0 +1,383 @@
+module ui_bg;
+use json;
+use net_tunnel;
+use ui_geometry;
+use ui_glass;
+use ui_transcript;
+use ui_window;
+
+pub const MODE_NONE: u8 = 0;
+pub const MODE_SHELLS: u8 = 1;
+pub const MODE_WATCHERS: u8 = 2;
+
+pub const CMD_NONE: u8 = 0;
+pub const CMD_INSPECT_SHELL: u8 = 1;
+pub const CMD_STOP_WATCHER: u8 = 2;
+
+pub struct ShellRow {
+    pub id: string = "".to_string(),
+    pub label: string = "".to_string(),
+    pub block_id: u64 = 0,
+    pub started_ms: u64 = 0,
+    pub running: bool = true
+}
+
+pub struct WatcherRow {
+    pub watch_id: string = "".to_string(),
+    pub label: string = "".to_string(),
+    pub pending: u64 = 0,
+    pub running: bool = true
+}
+
+pub struct Command {
+    pub kind: u8 = CMD_NONE,
+    pub block_id: u64 = 0,
+    pub watch_id: string = "".to_string()
+}
+
+pub fn cmd_none() -> Command { Command { .. } }
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+fn jstr(v: &json::Value, key: &str) -> string {
+    if Some(f) := v.get(key) {
+        if Some(s) := f.as_str() { return s.to_string(); }
+    }
+    "".to_string()
+}
+
+fn ju64(v: &json::Value, key: &str) -> u64 {
+    if Some(f) := v.get(key) {
+        if Some(n) := f.as_i64() { if n > 0 { return n.u64(); } }
+    }
+    0
+}
+
+fn jbool(v: &json::Value, key: &str, fallback: bool) -> bool {
+    if Some(f) := v.get(key) {
+        if Some(b) := f.as_bool() { return b; }
+    }
+    fallback
+}
+
+pub fn parse_shells_json(v: &json::Value) -> []ShellRow {
+    mut out := []ShellRow();
+    arr := (v.get("shells") ?? return out).as_array() ?? return out;
+    for sh in arr {
+        out.push(ShellRow {
+            id: jstr(sh, "id"),
+            label: jstr(sh, "label"),
+            block_id: ju64(sh, "block_id"),
+            started_ms: ju64(sh, "started_ms"),
+            running: jbool(sh, "running", true)
+        });
+    }
+    out
+}
+
+pub fn parse_watchers_json(v: &json::Value) -> []WatcherRow {
+    mut out := []WatcherRow();
+    arr := (v.get("watchers") ?? return out).as_array() ?? return out;
+    for w in arr {
+        out.push(WatcherRow {
+            watch_id: jstr(w, "watch_id"),
+            label: jstr(w, "label"),
+            pending: ju64(w, "pending"),
+            running: jbool(w, "running", true)
+        });
+    }
+    out
+}
+
+fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, px: f64, weight: f64) -> string {
+    if max_w <= 12 || text.len() == 0 { return "".to_string(); }
+    if (w.label_width(text, px, weight) ?? max_w) <= max_w { return text.to_string(); }
+    b := text.bytes();
+    mut lo: u64 = 0;
+    mut hi: u64 = b.len();
+    while lo < hi {
+        mut mid := (lo + hi + 1) / 2;
+        while mid > lo && (b[mid] & 192) == 128 { mid -= 1; }
+        if mid == lo { break; }
+        cand := f"{b[0..mid].to_text_lossy()}…";
+        if (w.label_width(&cand, px, weight) ?? max_w + 1) <= max_w { lo = mid; }
+        else { hi = mid - 1; }
+    }
+    if lo == 0 { return "…".to_string(); }
+    f"{b[0..lo].to_text_lossy()}…"
+}
+
+pub struct Popover {
+    pub mode: u8 = MODE_NONE,
+    pub anchor_x: i64 = 0,
+    pub anchor_y: i64 = 0,
+    pub box: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub close_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub list_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    row_rects: []ui_geometry::Rect = [],
+    opened_ns: u64 = 0,
+    scroll_px: i64 = 0,
+    max_scroll: i64 = 0
+}
+
+pub fn new() -> Popover { Popover { .. } }
+
+impl Popover {
+    pub fn open(&self) -> bool { self.mode != MODE_NONE }
+    pub fn is_shells(&self) -> bool { self.mode == MODE_SHELLS }
+    pub fn is_watchers(&self) -> bool { self.mode == MODE_WATCHERS }
+
+    pub fn animating(&self) -> bool {
+        if self.mode == MODE_NONE { return false; }
+        ui_window::ticks().saturating_sub(self.opened_ns) < 130_000_000
+    }
+
+    pub fn close(&mut self) {
+        self.mode = MODE_NONE;
+        self.opened_ns = 0;
+        self.scroll_px = 0;
+        self.max_scroll = 0;
+        self.row_rects.clear();
+    }
+
+    pub fn toggle(&mut self, mode: u8, anchor_x: i64, anchor_y: i64) {
+        if self.mode == mode {
+            self.close();
+            return;
+        }
+        self.mode = mode;
+        self.anchor_x = anchor_x;
+        self.anchor_y = anchor_y;
+        self.opened_ns = ui_window::ticks();
+        self.scroll_px = 0;
+        self.max_scroll = 0;
+        self.row_rects.clear();
+    }
+
+    pub fn wheel(&mut self, x: i64, y: i64, delta: i64) -> bool {
+        if self.mode == MODE_NONE || !ui_geometry::contains(self.box, x, y) { return false; }
+        if self.max_scroll <= 0 { return true; }
+        self.scroll_px = (self.scroll_px - delta * 28).clamp(0, self.max_scroll);
+        true
+    }
+
+    pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
+        if self.mode == MODE_NONE { return .Default; }
+        if ui_geometry::contains(self.close_rect, x, y) { return .Hand; }
+        for r in &self.row_rects {
+            if ui_geometry::contains(r.*, x, y) { return .Hand; }
+        }
+        .Default
+    }
+
+    pub fn hover_key(&self, x: i64, y: i64) -> u64 {
+        if self.mode == MODE_NONE { return 0; }
+        if ui_geometry::contains(self.close_rect, x, y) { return 1; }
+        for i in self.row_rects.len() {
+            if ui_geometry::contains(self.row_rects[i], x, y) { return 10 + i; }
+        }
+        if ui_geometry::contains(self.box, x, y) { return 2; }
+        0
+    }
+
+    pub fn key(&mut self, code: u32) -> bool {
+        if self.mode == MODE_NONE { return false; }
+        if code == 41 { self.close(); return true; }
+        if code == 82 { self.scroll_px = (self.scroll_px - 36).clamp(0, self.max_scroll); return true; }
+        if code == 81 { self.scroll_px = (self.scroll_px + 36).clamp(0, self.max_scroll); return true; }
+        false
+    }
+
+    pub fn click(&mut self, x: i64, y: i64, shells: &[ShellRow], watchers: &[WatcherRow]) -> (bool, Command) {
+        if self.mode == MODE_NONE { return (false, cmd_none()); }
+        if !ui_geometry::contains(self.box, x, y) {
+            self.close();
+            return (true, cmd_none());
+        }
+        if ui_geometry::contains(self.close_rect, x, y) {
+            self.close();
+            return (true, cmd_none());
+        }
+        for i in self.row_rects.len() {
+            if ui_geometry::contains(self.row_rects[i], x, y) {
+                if self.mode == MODE_SHELLS && i < shells.len() {
+                    bid := shells[i].block_id;
+                    self.close();
+                    if bid != 0 {
+                        return (true, Command { kind: CMD_INSPECT_SHELL, block_id: bid, .. });
+                    }
+                    return (true, cmd_none());
+                } else if self.mode == MODE_WATCHERS && i < watchers.len() {
+                    wid := watchers[i].watch_id.to_string();
+                    return (true, Command { kind: CMD_STOP_WATCHER, watch_id: wid, .. });
+                }
+            }
+        }
+        (true, cmd_none())
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, shells: &[ShellRow], watchers: &[WatcherRow],
+                 chat_w: i64, win_h: i64, animate: bool) {
+        if self.mode == MODE_NONE { return; }
+        (px, py) := w.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+        t_open := if w.prefs.reduced || !animate { 1.0 }
+            else { (ui_window::ticks().saturating_sub(self.opened_ns).f64() / 130_000_000.0).clamp(0.0, 1.0) };
+        ease := 1.0 - (1.0 - t_open) * (1.0 - t_open) * (1.0 - t_open);
+
+        pop_w := (chat_w - 48).min(540).max(340);
+        row_h: i64 = 34;
+        count: u64 = if self.mode == MODE_SHELLS { shells.len() } else { watchers.len() };
+        body_h: i64 = if count == 0 { 42 } else { (count.i64() * row_h) + 8 };
+        hdr_h: i64 = 44;
+        foot_h: i64 = 26;
+        max_h := (win_h - 170).clamp(160, 440);
+        pop_h := (hdr_h + body_h + foot_h).min(max_h);
+        vis_body_h := (pop_h - hdr_h - foot_h).max(40);
+        self.max_scroll = (body_h - vis_body_h).max(0);
+        self.scroll_px = self.scroll_px.clamp(0, self.max_scroll);
+
+        x := if self.anchor_x > 0 { (self.anchor_x - 24).clamp(24, (chat_w - pop_w - 24).max(24)) }
+            else { ((chat_w - pop_w) / 2).max(24) };
+        base_y := if self.anchor_y > 0 { (self.anchor_y - pop_h - 12).max(76) }
+            else { (win_h - pop_h - 132).max(76) };
+        y := base_y + ((1.0 - ease) * 8.0).i64();
+
+        self.box = rect(x, y, pop_w, pop_h);
+        self.close_rect = rect(x + pop_w - 34, y + 10, 24, 24);
+        self.list_rect = rect(x + 8, y + hdr_h, pop_w - 16, vis_body_h);
+        self.row_rects.clear();
+
+        // Native Liquid Glass sheet
+        mut mat := ui_glass::sheet();
+        mat.tint_rgb = 0x1a1519;
+        mat.tint_alpha = (ui_glass::GLASS_SHEET_TINT + 0.14).min(0.84);
+        mat.shadow_px = 26.0;
+        mat.shadow_alpha = 0.32;
+        w.glass(self.box, 16.0, 2.0, mat, px, py, if has_ptr { 0.35 } else { 0.0 });
+        w.card(self.box, 16.0, 2.0, 1.0, 0x181317, ui_glass::POPOVER_FILL_TOP * 0.56,
+            0x120e12, ui_glass::POPOVER_FILL_BOT * 0.62, 0xffffff, 0.10);
+
+        // Header
+        is_sh := self.mode == MODE_SHELLS;
+        accent: u32 = if is_sh { 0x6ec3f8 } else { 0xc4b5fd };
+        glyph := if is_sh { "↗" } else { "◎" };
+        w.label(x + 16, y + 27, 16, glyph, accent, 14.0, 620.0);
+        title := if is_sh {
+            if shells.len() == 1 { "Background shell".to_string() } else { f"Background shells · {shells.len()}" }
+        } else {
+            mut n_run: u64 = 0;
+            for wt in watchers { if wt.running { n_run += 1; } }
+            if n_run == 1 { "Watchers · 1 running".to_string() } else { f"Watchers · {n_run} running" }
+        };
+        w.label(x + 36, y + 27, pop_w - 86, &title, 0xf2e9e7, 14.0, 620.0);
+
+        hov_x := has_ptr && ui_geometry::contains(self.close_rect, px.i64(), py.i64());
+        if hov_x {
+            w.pill(self.close_rect, 0xffffff, 0.12, 0xffffff, 0.08, 0xffffff, 0.24);
+        }
+        w.label(self.close_rect.x + 7, self.close_rect.y + 17, 14, "×",
+            if hov_x { 0xffffff } else { 0x9b9095 }, 15.0, 500.0);
+        w.describe(.Button, "Close", "", false, self.close_rect.x, self.close_rect.y, self.close_rect.w, self.close_rect.h);
+        w.fill_alpha(rect(x + 14, y + hdr_h - 1, pop_w - 28, 1), 0xffffff, 0.08);
+
+        // Scrollable rows
+        w.clip_rows(self.list_rect.y, self.list_rect.h);
+        mut cy := self.list_rect.y + 4 - self.scroll_px;
+        now := net_tunnel::wall_ms();
+        if count == 0 {
+            empty := if is_sh { "No active background shells" } else { "No active watchers" };
+            w.label(x + 18, cy + 20, pop_w - 36, empty, 0x8c8288, 13.0, 440.0);
+        } else if is_sh {
+            for i in shells.len() {
+                sh := &shells[i];
+                rr := rect(x + 10, cy, pop_w - 20, row_h - 2);
+                vis := rr.y + rr.h > self.list_rect.y && rr.y < self.list_rect.y + self.list_rect.h;
+                hov := vis && has_ptr && ui_geometry::contains(rr, px.i64(), py.i64());
+                self.row_rects.push(if vis { rr } else { rect(0, 0, 0, 0) });
+                if vis {
+                    if hov {
+                        w.card(rr, 8.0, 2.0, 1.0, 0x6ec3f8, 0.14, 0x6ec3f8, 0.08, 0x6ec3f8, 0.28);
+                    }
+                    if sh.running && animate && !w.prefs.reduced {
+                        w.spinner(rr.x + 10, rr.y + 11, 0x6ec3f8, 0.96);
+                    } else {
+                        w.label(rr.x + 10, rr.y + 21, 14, "↗", 0x6ec3f8, 13.0, 600.0);
+                    }
+                    mut right_w: i64 = 12;
+                    if hov && sh.block_id != 0 {
+                        act := "Inspect ›";
+                        aw := w.label_width(act, 12.0, 560.0) ?? 56;
+                        w.label(rr.x + rr.w - aw - 10, rr.y + 21, aw + 4, act, 0x8ad0ff, 12.0, 560.0);
+                        right_w += aw + 14;
+                    } else if sh.started_ms > 0 && now > sh.started_ms {
+                        el := ui_transcript::format_duration(now - sh.started_ms);
+                        if el.len() > 0 {
+                            ew := w.label_width_tabular(&el, 12.0, 480.0) ?? 38;
+                            w.label_tabular(rr.x + rr.w - ew - 10, rr.y + 21, ew + 4, &el, 0x8c8288, 12.0, 480.0);
+                            right_w += ew + 14;
+                        }
+                    }
+                    lbl_max := (rr.w - 32 - right_w).max(60);
+                    lbl := clip_ellipsis(w, if sh.label.len() > 0 { &sh.label } else { &sh.id }, lbl_max, 13.0, 480.0);
+                    w.label(rr.x + 28, rr.y + 21, lbl_max + 4, &lbl, if hov { 0xffffff } else { 0xe8e0e2 }, 13.0, 480.0);
+                    w.describe(.Button, &lbl, "", false, rr.x, rr.y, rr.w, rr.h);
+                }
+                cy += row_h;
+            }
+        } else {
+            for i in watchers.len() {
+                wt := &watchers[i];
+                rr := rect(x + 10, cy, pop_w - 20, row_h - 2);
+                vis := rr.y + rr.h > self.list_rect.y && rr.y < self.list_rect.y + self.list_rect.h;
+                hov := vis && has_ptr && ui_geometry::contains(rr, px.i64(), py.i64());
+                self.row_rects.push(if vis { rr } else { rect(0, 0, 0, 0) });
+                if vis {
+                    if hov {
+                        w.card(rr, 8.0, 2.0, 1.0, 0xc4b5fd, 0.14, 0xc4b5fd, 0.08, 0xc4b5fd, 0.30);
+                    }
+                    if wt.running && animate && !w.prefs.reduced {
+                        w.spinner(rr.x + 10, rr.y + 11, 0xc4b5fd, 0.94);
+                    } else {
+                        w.pill(rect(rr.x + 11, rr.y + 13, 6, 6), if wt.running { 0xc4b5fd } else { 0x7d7378 }, 0.9,
+                            if wt.running { 0xc4b5fd } else { 0x7d7378 }, 0.9, 0, 0.0);
+                    }
+                    mut right_w: i64 = 12;
+                    if hov {
+                        act := "Stop";
+                        aw := w.label_width(act, 12.0, 600.0) ?? 32;
+                        w.label(rr.x + rr.w - aw - 10, rr.y + 21, aw + 4, act, 0xff8a96, 12.0, 600.0);
+                        right_w += aw + 14;
+                    } else {
+                        st := if wt.pending > 0 { f"{wt.pending} queued" } else if wt.running { "running".to_string() } else { "exited".to_string() };
+                        sw := w.label_width(&st, 12.0, 480.0) ?? 52;
+                        scol: u32 = if wt.pending > 0 { 0xf0ad32 } else if wt.running { 0xb59ef5 } else { 0x7d7378 };
+                        w.label(rr.x + rr.w - sw - 10, rr.y + 21, sw + 4, &st, scol, 12.0, 480.0);
+                        right_w += sw + 14;
+                    }
+                    lbl_max := (rr.w - 32 - right_w).max(60);
+                    lbl := clip_ellipsis(w, if wt.label.len() > 0 { &wt.label } else { &wt.watch_id }, lbl_max, 13.0, 480.0);
+                    w.label(rr.x + 28, rr.y + 21, lbl_max + 4, &lbl, if hov { 0xffffff } else { 0xe8e0e2 }, 13.0, 480.0);
+                    w.describe(.Button, &lbl, "", false, rr.x, rr.y, rr.w, rr.h);
+                }
+                cy += row_h;
+            }
+        }
+        w.unclip();
+
+        // Scrollbar thumb when list overflows
+        if self.max_scroll > 0 {
+            track_h := (vis_body_h - 8).max(20);
+            thumb_h := ((vis_body_h * track_h) / body_h.max(1)).clamp(24, track_h);
+            thumb_y := self.list_rect.y + 4 + ((self.scroll_px * (track_h - thumb_h)) / self.max_scroll.max(1));
+            w.pill(rect(x + pop_w - 7, thumb_y, 3, thumb_h), 0xffffff, 0.28, 0xffffff, 0.28, 0, 0.0);
+        }
+
+        // Subtle footer hint
+        hint := if is_sh { "Click a shell to inspect live output · Ctrl+B backgrounds active action" }
+            else { "Click a watcher to stop it · Esc closes" };
+        w.label(x + 16, y + pop_h - 9, pop_w - 32, hint, 0x7d7378, 11.5, 430.0);
+    }
+}

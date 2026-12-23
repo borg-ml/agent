@@ -12,6 +12,7 @@ use ui_geometry;
 use ui_rows;
 use ui_reading;
 use ui_sessions;
+use ui_bg;
 use ui_goal;
 use ui_plan;
 use ui_team;
@@ -168,6 +169,63 @@ fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32) {
     }
 }
 
+fn clean_one_line(s: &str, max_bytes: u64) -> string {
+    b := s.bytes();
+    mut out := []u8();
+    mut prev_sp := true;
+    for ch in b {
+        if out.len() >= max_bytes { break; }
+        if ch == 10 || ch == 13 || ch == 9 || ch == 32 {
+            if !prev_sp { out.push(32); prev_sp = true; }
+        } else if ch >= 32 {
+            out.push(ch);
+            prev_sp = false;
+        }
+    }
+    out.trim().to_text_lossy()
+}
+
+fn draw_wrapped_preview(w: &mut ui_window::Window, x: i64, y0: i64, max_w: i64, text: &str, col: u32, max_lines: u64) -> i64 {
+    if text.len() == 0 || max_w <= 40 || max_lines == 0 { return y0; }
+    style := ui_type::Style { px: 13.5 * w.scale, weight: 400.0, tabular: false };
+    wrap_w := max_w.f64() * w.scale;
+    b := text.bytes();
+    mut y := y0;
+    mut drawn: u64 = 0;
+    mut at: u64 = 0;
+    while at < b.len() && drawn < max_lines {
+        mut stop := at;
+        while stop < b.len() && b[stop] != 10 && b[stop] != 13 { stop += 1; }
+        slice := b[at..stop];
+        if slice.len() == 0 {
+            if drawn > 0 { y += 8; }
+        } else {
+            lines := w.layout(false, slice, style, wrap_w);
+            if lines.len() == 0 {
+                seg := truncate_ellipsis(w, &slice.to_text_lossy(), max_w, 13.5, 400.0);
+                w.label(x, y, max_w, &seg, col, 13.5, 400.0);
+                y += 19;
+                drawn += 1;
+            } else {
+                for li in lines.len() {
+                    if drawn >= max_lines { break; }
+                    l := &lines[li];
+                    mut seg := slice[l.start..l.end].to_text_lossy();
+                    more := (drawn + 1 == max_lines) && (li + 1 < lines.len() || stop < b.len());
+                    if more { seg = truncate_ellipsis(w, &f"{seg}…", max_w, 13.5, 400.0); }
+                    w.label(x, y, max_w, &seg, col, 13.5, 400.0);
+                    y += 19;
+                    drawn += 1;
+                }
+            }
+        }
+        if stop >= b.len() { break; }
+        at = stop + 1;
+        if b[stop] == 13 && at < b.len() && b[at] == 10 { at += 1; }
+    }
+    y
+}
+
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
     settings: &mut ui_settings::Settings, keys: ui_switch::Keys, first: u64, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64) -> ui_rows::View {
     width := w.width;
@@ -177,9 +235,13 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     count := if search.open { search.hits.len() } else { app.rows.len() };
     cursor := if search.open { search.cursor } else { app.cursor };
     position := (cursor + 1).min(count);
-    list_w := (width - 48).min(900);
-    list_x := (width - list_w) / 2;
-    list := ui_rows::reveal(rect(list_x, 74, list_w, height - 120), if actions { 46 } else { 64 }, count, first, cursor);
+    split := !actions && width >= 940 && count > 0;
+    total_w := (width - 48).min(1160);
+    total_x := (width - total_w) / 2;
+    list_w := if split { ((total_w * 54) / 100).min(640) } else { (width - 48).min(900) };
+    list_x := if split { total_x } else { (width - list_w) / 2 };
+    row_h: i64 = if actions { 46 } else if split { 68 } else { 88 };
+    list := ui_rows::reveal(rect(list_x, 74, list_w, height - 120), row_h, count, first, cursor);
 
     // Layer 0: calm centered session list (card on selected & hovered rows, whisper-thin white hairlines otherwise)
     (px, py) := w.pointer_pos();
@@ -267,10 +329,30 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         w.label(r.x + 18, r.y + 26, room, &title_s, TEXT, 15.0, 550.0);
         if has_app {
             w.label(r.x + 18, r.y + 46, r.w - 36, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
+        } else if split {
+            cwd_s := short_cwd(&row.cwd);
+            sub := if row.model.len() > 0 { f"{cwd_s}   ·   {row.model}" } else { cwd_s };
+            w.label(r.x + 18, r.y + 48, r.w - 36, &sub, MUTED, 12.0, 400.0);
         } else {
             cwd_s := short_cwd(&row.cwd);
             sub := if row.model.len() > 0 { f"{cwd_s}   ·   {row.model}" } else { cwd_s };
-            w.label(r.x + 18, r.y + 46, r.w - 36, &sub, MUTED, 12.0, 400.0);
+            w.label(r.x + 18, r.y + 43, r.w - 36, &sub, MUTED, 11.5, 400.0);
+            p_line := clean_one_line(&row.prompt, 140);
+            r_line := clean_one_line(&row.response, 140);
+            mut py_row := r.y + 60;
+            if p_line.len() > 0 {
+                uw := w.label_width("user", 11.5, 600.0) ?? 26;
+                w.label(r.x + 18, py_row, uw + 2, "user", 0x8cc8ff, 11.5, 600.0);
+                ptxt := truncate_ellipsis(w, &p_line, (r.w - 44 - uw).max(60), 12.0, 420.0);
+                w.label(r.x + 24 + uw, py_row, (r.w - 42 - uw).max(60), &ptxt, 0xc8bfc3, 12.0, 420.0);
+                py_row += 16;
+            }
+            if r_line.len() > 0 {
+                bw := w.label_width("borg", 11.5, 600.0) ?? 26;
+                w.label(r.x + 18, py_row, bw + 2, "borg", 0xf5a356, 11.5, 600.0);
+                rtxt := truncate_ellipsis(w, &r_line, (r.w - 44 - bw).max(60), 12.0, 420.0);
+                w.label(r.x + 24 + bw, py_row, (r.w - 42 - bw).max(60), &rtxt, 0xa89ea3, 12.0, 400.0);
+            }
         }
     }
     // Whisper-thin 3px scroll indicator when session list overflows
@@ -282,6 +364,53 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         max_first := (count - shown_cnt).max(1);
         thumb_y := track_y + ((track_h - thumb_h).f64() * list.first.f64() / max_first.f64()).round().i64();
         w.card(rect(list_x + list_w + 8, thumb_y, 3, thumb_h), 1.5, 2.0, 0.0, 0xffffff, 0.055, 0xffffff, 0.055, 0, 0.0);
+    }
+    if split && cursor < count {
+        prev_pos := match hov_idx { Some(hi) => if hi < count { hi } else { cursor }, None => cursor };
+        sel_idx := if search.open { search.hits[prev_pos] } else { prev_pos };
+        srow := &app.rows[sel_idx];
+        px_pane := list_x + list_w + 18;
+        pw_pane := (total_x + total_w - px_pane).max(260);
+        ph_pane := (height - 122).max(220);
+        pr := rect(px_pane, 76, pw_pane, ph_pane);
+        w.card(pr, 16.0, 4.0, 1.0, 0x181418, 0.56, 0x130f13, 0.64, 0xffffff, 0.085);
+        inner_x := pr.x + 20;
+        inner_w := pr.w - 40;
+        mut cy := pr.y + 30;
+        pt := truncate_ellipsis(w, &srow.title, inner_w, 15.5, 600.0);
+        w.label(inner_x, cy, inner_w, &pt, TEXT, 15.5, 600.0);
+        cy += 22;
+        scwd := short_cwd(&srow.cwd);
+        sage := format_age(srow.updated_ms, now_ms);
+        mut meta_s := scwd;
+        if srow.model.len() > 0 { meta_s.append(&f"  ·  {srow.model}"); }
+        if sage.len() > 0 { meta_s.append(&f"  ·  {sage}"); }
+        meta_clip := truncate_ellipsis(w, &meta_s, inner_w, 12.0, 440.0);
+        w.label(inner_x, cy, inner_w, &meta_clip, MUTED, 12.0, 440.0);
+        cy += 14;
+        w.fill_alpha(rect(inner_x, cy, inner_w, 1), 0xffffff, 0.07);
+        cy += 22;
+        max_body_y := pr.y + pr.h - 24;
+        if srow.prompt.len() == 0 && srow.response.len() == 0 {
+            w.label(inner_x, cy, inner_w, "No messages yet.", MUTED, 13.5, 420.0);
+        } else {
+            if srow.prompt.len() > 0 && cy + 28 < max_body_y {
+                is_tm := srow.prompt.starts_with("[team message from ") || srow.prompt.starts_with("[peer message from ") || srow.prompt.starts_with("[task from ");
+                plbl := if is_tm { "subagent" } else { "user" };
+                pcol: u32 = if is_tm { 0xa78bfa } else { 0x8cc8ff };
+                w.label(inner_x, cy, 80, plbl, pcol, 12.0, 620.0);
+                cy += 20;
+                p_lines: u64 = ((max_body_y - cy) / 19).max(1).u64().min(6);
+                cy = draw_wrapped_preview(w, inner_x, cy, inner_w, &srow.prompt, 0xe8e0df, p_lines);
+                cy += 14;
+            }
+            if srow.response.len() > 0 && cy + 28 < max_body_y {
+                w.label(inner_x, cy, 60, "borg", 0xf5a356, 12.0, 620.0);
+                cy += 20;
+                r_lines: u64 = ((max_body_y - cy) / 19).max(1).u64().min(16);
+                _ := draw_wrapped_preview(w, inner_x, cy, inner_w, &srow.response, 0xc8bfc3, r_lines);
+            }
+        }
     }
     w.glow(rect(0, 0, width, height), glow, 0.50);
 
@@ -495,7 +624,8 @@ fn activate_team_row(
     reader: &mut ui_reading::Reader,
     picker: &mut ui_picker::Picker,
     goal_pop: &mut ui_goal::Popover,
-    plan_pop: &mut ui_plan::Popover
+    plan_pop: &mut ui_plan::Popover,
+    bg_pop: &mut ui_bg::Popover
 ) {
     if idx >= team_pop.visible.len() { return; }
     tk := team_pop.visible[idx].target_kind;
@@ -513,6 +643,7 @@ fn activate_team_row(
                 picker.close();
                 goal_pop.close();
                 plan_pop.close();
+                bg_pop.close();
             }
         }
         team_pop.close();
@@ -526,6 +657,7 @@ fn activate_team_row(
         picker.close();
         goal_pop.close();
         plan_pop.close();
+        bg_pop.close();
     }
     team_pop.close();
     app.dirty = true;
@@ -538,6 +670,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut picker := ui_picker::new();
     mut goal_pop := ui_goal::new();
     mut plan_pop := ui_plan::new();
+    mut bg_pop := ui_bg::new();
     mut settings := ui_settings::new();
     mut last_hover_key: u64 = 0;
     mut back_rect := rect(0, 0, 0, 0);
@@ -904,7 +1037,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
 
                 // Floating Liquid Glass Picker popover (Model / Effort / Speed / Access / Context)
-                if team_pop.open() && chat > 0 && !editing && !picker.open() && !goal_pop.open() && !plan_pop.open() && !settings.open {
+                if team_pop.open() && chat > 0 && !editing && !picker.open() && !goal_pop.open() && !plan_pop.open() && !bg_pop.open() && !settings.open {
                     rm := if app.focused_subagent && app.root_model.len() > 0 { &app.root_model } else { &app.model };
                     re := if app.focused_subagent && app.root_effort.len() > 0 { &app.root_effort } else { &app.effort };
                     rf := if app.focused_subagent { app.root_fast } else { app.fast };
@@ -920,6 +1053,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if plan_pop.open() && chat > 0 && !editing {
                     plan_pop.paint(w, &app.plan_steps, app.plan_done, app.running, chat, height, app.cfg.animations);
+                }
+                if bg_pop.open() && chat > 0 && !editing {
+                    bg_pop.paint(w, &app.shells, &app.watchers, chat, height, app.cfg.animations);
                 }
                 // Floating Liquid Glass Settings modal (Ctrl+, or Settings cog)
                 if settings.open {
@@ -951,7 +1087,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         spinner_anim := (reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running;
         pulse_anim := reading && app.dict_state == 1;
-        anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || toast_anim || mode_glow.active();
+        anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || toast_anim || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
@@ -1395,6 +1531,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if e.code == 17 && (mods & 3) == 0 && !reading { action = Action::Create; }
                 if e.code == 10 && (mods & 3) == 0 && reading { action = Action::Goal; }
+                if e.code == 5 && (mods & 3) == 0 && reading { action = Action::Background; }
             }
             if reading {
                 if e.code == 65 && w.fresh_key(&e, 0) {
@@ -1445,6 +1582,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if action == Action::Team {
                 goal_pop.close();
                 plan_pop.close();
+                bg_pop.close();
                 if team_pop.open() { team_pop.close(); }
                 else { team_pop.open_pinned(); app.refresh_team_roster(); }
             }
@@ -1463,6 +1601,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 picker.close();
                 team_pop.close();
                 goal_pop.close();
+                bg_pop.close();
                 pr := drafts[draft].hits.plan;
                 ax := if pr.w > 0 { pr.x } else { (w.width / 2) - 220 };
                 ay := if pr.w > 0 { pr.y } else { w.height - 130 };
@@ -1470,17 +1609,48 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if plan_pop.open() { app.refresh_plan(); }
                 continue;
             }
+            if action == Action::Background && reading {
+                bid := if reader.focused_tool != 0 { reader.focused_tool } else { app.transcript.foreground_running_tool_block() };
+                _ := app.background_action(bid, "shortcut");
+                app.dirty = true;
+                continue;
+            }
+            if action == Action::Shells && reading {
+                picker.close();
+                team_pop.close();
+                goal_pop.close();
+                plan_pop.close();
+                sr := drafts[draft].hits.shells;
+                ax := if sr.w > 0 { sr.x } else { (w.width / 2) - 220 };
+                ay := if sr.w > 0 { sr.y } else { w.height - 130 };
+                bg_pop.toggle(ui_bg::MODE_SHELLS, ax, ay);
+                if bg_pop.is_shells() { app.refresh_shells(); }
+                continue;
+            }
+            if action == Action::Watchers && reading {
+                picker.close();
+                team_pop.close();
+                goal_pop.close();
+                plan_pop.close();
+                wr := drafts[draft].hits.watchers;
+                ax := if wr.w > 0 { wr.x } else { (w.width / 2) - 220 };
+                ay := if wr.w > 0 { wr.y } else { w.height - 130 };
+                bg_pop.toggle(ui_bg::MODE_WATCHERS, ax, ay);
+                if bg_pop.is_watchers() { app.refresh_watchers(); }
+                continue;
+            }
             if action == Action::Create { app.create(); }
             if action == Action::Back {
                 if reader.close_tool() {}
                 else if reader.target != 0 { reader.target = 0; }
                 else if app.focused_subagent {
-                    if app.focus_director() { reader = ui_reading::new(); picker.close(); goal_pop.close(); plan_pop.close(); team_pop.close(); }
+                    if app.focus_director() { reader = ui_reading::new(); picker.close(); goal_pop.close(); plan_pop.close(); bg_pop.close(); team_pop.close(); }
                 } else {
                     team_pop.close();
                     goal_pop.close();
                     plan_pop.close();
                     reading = false;
+                    app.refresh_sessions_list_now();
                     drafts[draft].cancel();
                     w.typing(false);
                 }
@@ -1563,7 +1733,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if e.code == 81 { team_pop.move_sel(1); app.dirty = true; continue; }
                     if e.code == 40 {
                         sel := team_pop.selected;
-                        activate_team_row(sel, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop);
+                        activate_team_row(sel, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop, &mut bg_pop);
                         continue;
                     }
                     if e.code >= 30 && e.code <= 39 {
@@ -1571,7 +1741,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         team_eat_text = true;
                         for vi in team_pop.visible.len() {
                             if team_pop.visible[vi].shortcut_idx == target_sc {
-                                activate_team_row(vi, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop);
+                                activate_team_row(vi, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop, &mut bg_pop);
                                 break;
                             }
                         }
@@ -1669,7 +1839,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 cy := e.y.i64();
                 if team_pop.open() {
                     if Some(ri) := team_pop.hit_row(cx, cy) {
-                        activate_team_row(ri, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop);
+                        activate_team_row(ri, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop, &mut bg_pop);
                         continue;
                     }
                     if team_pop.contains(cx, cy) {
@@ -1797,7 +1967,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         continue;
                     }
                     if h.back_director.w > 0 && ui_geometry::contains(h.back_director, cx, cy) {
-                        if app.focus_director() { reader = ui_reading::new(); picker.close(); goal_pop.close(); plan_pop.close(); team_pop.close(); }
+                        if app.focus_director() { reader = ui_reading::new(); picker.close(); goal_pop.close(); plan_pop.close(); bg_pop.close(); team_pop.close(); }
                         app.dirty = true;
                         continue;
                     }
@@ -1814,8 +1984,29 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         picker.close();
                         team_pop.close();
                         goal_pop.close();
+                        bg_pop.close();
                         plan_pop.toggle(h.plan.x, h.plan.y);
                         if plan_pop.open() { app.refresh_plan(); }
+                        app.dirty = true;
+                        continue;
+                    }
+                    if h.shells.w > 0 && ui_geometry::contains(h.shells, cx, cy) {
+                        picker.close();
+                        team_pop.close();
+                        goal_pop.close();
+                        plan_pop.close();
+                        bg_pop.toggle(ui_bg::MODE_SHELLS, h.shells.x, h.shells.y);
+                        if bg_pop.is_shells() { app.refresh_shells(); }
+                        app.dirty = true;
+                        continue;
+                    }
+                    if h.watchers.w > 0 && ui_geometry::contains(h.watchers, cx, cy) {
+                        picker.close();
+                        team_pop.close();
+                        goal_pop.close();
+                        plan_pop.close();
+                        bg_pop.toggle(ui_bg::MODE_WATCHERS, h.watchers.x, h.watchers.y);
+                        if bg_pop.is_watchers() { app.refresh_watchers(); }
                         app.dirty = true;
                         continue;
                     }
@@ -1886,6 +2077,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 if reader.scrollbar_press(cx, cy, &app.transcript) {
+                    app.dirty = true;
+                    continue;
+                }
+                bg_blk := reader.bg_at(cx, cy);
+                if bg_blk != 0 {
+                    _ := app.background_action(bg_blk, "row_button");
                     app.dirty = true;
                     continue;
                 }

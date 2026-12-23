@@ -12,6 +12,10 @@ pub const COMPACT_RUNNING: u16 = 0;
 pub const COMPACT_DONE: u16 = 1;
 pub const COMPACT_FAILED: u16 = 2;
 
+pub const TOOL_STATUS_BACKGROUND: u16 = 5;
+pub const TOOL_STATUS_INACTIVE: u16 = 6;
+pub const TOOL_STATUS_WAITING: u16 = 7;
+
 pub const PLAN_PENDING: u8 = 0;
 pub const PLAN_IN_PROGRESS: u8 = 1;
 pub const PLAN_COMPLETED: u8 = 2;
@@ -82,8 +86,28 @@ impl Message {
             || low == "exec" || low == "shell" || low == "bash" || low == "run_command" || low == "execute"
     }
 
+    pub fn is_background_tool(&self) -> bool {
+        self.status == TOOL_STATUS_BACKGROUND
+    }
+
+    pub fn is_waiting_tool(&self) -> bool {
+        self.status == TOOL_STATUS_WAITING
+    }
+
+    pub fn is_inactive_tool(&self) -> bool {
+        self.status == TOOL_STATUS_INACTIVE
+    }
+
+    pub fn is_foreground_running_tool(&self) -> bool {
+        (self.language == "tool" || self.language == "diff")
+            && (self.status == borg_proto::TOOL_STATUS_PENDING || self.status == borg_proto::TOOL_STATUS_RUNNING)
+    }
+
     pub fn is_running_tool(&self) -> bool {
-        self.status == borg_proto::TOOL_STATUS_PENDING || self.status == borg_proto::TOOL_STATUS_RUNNING
+        self.status == borg_proto::TOOL_STATUS_PENDING
+            || self.status == borg_proto::TOOL_STATUS_RUNNING
+            || self.status == TOOL_STATUS_BACKGROUND
+            || self.status == TOOL_STATUS_WAITING
     }
 
     pub fn is_inspectable(&self) -> bool {
@@ -207,6 +231,44 @@ pub fn plan_summary_text(steps: &[PlanStep]) -> string {
 }
 
 // Team, task and peer messages are framed as `[<kind> from <sender>]\n<body>`.
+fn short_sender_name(sender: &str) -> string {
+    b := sender.bytes();
+    mut cut := b.len();
+    while cut > 0 && b[cut - 1] != b'/' { cut -= 1; }
+    if cut > 0 && cut < b.len() { return b[cut..b.len()].to_text_lossy(); }
+    sender.to_string()
+}
+
+fn parse_agent_or_peer_msg(raw: &[u8], code: &[u8]) -> (bool, bool, string, string) {
+    // Returns (matched, is_peer, short_sender, body)
+    mut is_peer := code == "peer_message";
+    mut prefix_len: u64 = 0;
+    if raw.starts_with(b"[team message from ") { prefix_len = 19; is_peer = false; }
+    else if raw.starts_with(b"[task from ") { prefix_len = 11; is_peer = false; }
+    else if raw.starts_with(b"[peer message from ") { prefix_len = 19; is_peer = true; }
+    if prefix_len > 0 {
+        mut close := raw.len();
+        mut i := prefix_len;
+        while i < raw.len() {
+            if raw[i] == b']' { close = i; break; }
+            i += 1;
+        }
+        if close < raw.len() {
+            sender := raw[prefix_len..close].trim().to_text_lossy();
+            mut at := close + 1;
+            if at < raw.len() && raw[at] == 13 { at += 1; }
+            if at < raw.len() && raw[at] == 10 { at += 1; }
+            short := if sender.len() > 0 { short_sender_name(&sender) } else if is_peer { "Peer".to_string() } else { "Subagent".to_string() };
+            return (true, is_peer, short, raw[at..raw.len()].to_text_lossy());
+        }
+    }
+    if code == "team_message" || code == "peer_message" || code == "task_message" {
+        fallback := if is_peer { "Peer".to_string() } else { "Subagent".to_string() };
+        return (true, is_peer, fallback, raw.to_text_lossy());
+    }
+    (false, false, "".to_string(), "".to_string())
+}
+
 fn team_notice(raw: &[u8], code: &[u8]) -> (string, string) {
     mut kind := if code == "peer_message" { "Peer".to_string() } else { "Team".to_string() };
     mut prefix_len: u64 = 0;
@@ -611,10 +673,38 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
     }
     if block.has_tool_call_card() {
         c := block.tool_call_card();
-        status := c.status().u16();
+        mut status := c.status().u16();
         raw_tool := strip_borg_mcp_prefix(c.tool_name());
         low_tool := to_lower_ascii(raw_tool);
-        raw_sum := c.summary();
+        orig_sum := c.summary();
+        mut clean_sum := orig_sum.to_string();
+        if status == borg_proto::TOOL_STATUS_RUNNING {
+            if orig_sum.starts_with("[background] ") {
+                status = TOOL_STATUS_BACKGROUND;
+                clean_sum = orig_sum[13..].to_string();
+            } else if orig_sum == "[background]" {
+                status = TOOL_STATUS_BACKGROUND;
+                clean_sum = "".to_string();
+            } else if orig_sum.find("Running in background").is_some()
+                || c.output_preview().find("running_in_background").is_some()
+                || c.output_preview().find("moved to the background").is_some()
+                || c.output_preview().find("moved to background").is_some() {
+                status = TOOL_STATUS_BACKGROUND;
+            } else if orig_sum.starts_with("[inactive] ") {
+                status = TOOL_STATUS_INACTIVE;
+                clean_sum = orig_sum[11..].to_string();
+            } else if orig_sum == "[inactive]" {
+                status = TOOL_STATUS_INACTIVE;
+                clean_sum = "".to_string();
+            } else if orig_sum.starts_with("[waiting] ") {
+                status = TOOL_STATUS_WAITING;
+                clean_sum = orig_sum[10..].to_string();
+            } else if orig_sum == "[waiting]" {
+                status = TOOL_STATUS_WAITING;
+                clean_sum = "".to_string();
+            }
+        }
+        raw_sum := clean_sum[..];
         raw_inp := c.input_preview();
         (json_title, clean_inp) := unwrap_tool_input(raw_inp);
         mut base_name := humanize_tool(c.tool_name());
@@ -687,6 +777,9 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         }
         state := if status == borg_proto::TOOL_STATUS_PENDING { "Generating" }
             else if status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
+            else if status == TOOL_STATUS_BACKGROUND { "Running in background" }
+            else if status == TOOL_STATUS_WAITING { "Waiting" }
+            else if status == TOOL_STATUS_INACTIVE { "Inactive" }
             else if status == borg_proto::TOOL_STATUS_SUCCEEDED { "" }
             else if status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
             else if status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" } else { "" };
@@ -762,8 +855,41 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             return Some(Message { block_id: id, user: false, language: "result", text: notice.text().to_string(), streaming, .. });
         }
         language := borg_artifact::language(notice.code_bytes());
-        if user || language.len() > 0 || notice.code_bytes() == "user_notice" {
-            return Some(Message { block_id: id, user, language, text: notice.text().to_string(), streaming: false, .. });
+        if user {
+            raw_u := notice.text();
+            (is_msg, is_peer, sender, mbody) := parse_agent_or_peer_msg(raw_u.bytes(), b"user_prompt");
+            if is_msg {
+                sum := first_line_preview(&mbody, 110);
+                lang: &static str = if is_peer { "peer_msg" } else { "agent_msg" };
+                return Some(Message {
+                    block_id: id, user: false, language: lang, text: mbody.to_string(),
+                    detail: f"← {sender}", tool_name: sender, tool_summary: sum,
+                    tool_output: mbody, status: borg_proto::TOOL_STATUS_SUCCEEDED,
+                    expanded: false, streaming: false, ..
+                });
+            }
+            if raw_u.starts_with("<background-updates>") {
+                if Some(close_i) := raw_u.find("</background-updates>") {
+                    bg_inner := raw_u[20..close_i].bytes().trim().to_text_lossy();
+                    rest := raw_u[close_i + 21..].bytes().trim().to_text_lossy();
+                    if rest.len() == 0 {
+                        sum := first_line_preview(&bg_inner, 110);
+                        is_err := bg_inner.find("failed").is_some() || bg_inner.find("terminated by signal").is_some() || bg_inner.find("exit 1").is_some();
+                        st: u16 = if is_err { borg_proto::TOOL_STATUS_FAILED } else { borg_proto::TOOL_STATUS_SUCCEEDED };
+                        tname := if is_err { "Background failed".to_string() } else { "Background update".to_string() };
+                        return Some(Message {
+                            block_id: id, user: false, language: "tool", text: bg_inner.to_string(),
+                            detail: f"{tname}  {sum}", tool_name: tname, tool_summary: sum,
+                            tool_output: bg_inner, status: st, streaming: false, ..
+                        });
+                    }
+                    return Some(Message { block_id: id, user: true, language: "", text: rest, streaming: false, .. });
+                }
+            }
+            return Some(Message { block_id: id, user: true, language: "", text: raw_u.to_string(), streaming: false, .. });
+        }
+        if language.len() > 0 || notice.code_bytes() == "user_notice" {
+            return Some(Message { block_id: id, user: false, language, text: notice.text().to_string(), streaming: false, .. });
         }
         code := notice.code_bytes();
         level := notice.level().u16();
@@ -796,12 +922,29 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         mut label := notice_label(code);
         mut text := notice.text().to_string();
         if (code == "team_message") || (code == "peer_message") || (code == "task_message") {
-            parsed := team_notice(text.bytes(), code);
-            (lab, body) := parsed;
-            label = lab;
-            text = body;
-        } else if code == "background_done" && level >= 2 {
-            label = "Background failed".to_string();
+            (_, is_peer, sender, mbody) := parse_agent_or_peer_msg(text.bytes(), code);
+            sum := first_line_preview(&mbody, 110);
+            lang: &static str = if is_peer { "peer_msg" } else { "agent_msg" };
+            return Some(Message {
+                block_id: id, user: false, language: lang, text: mbody.to_string(),
+                detail: f"← {sender}", tool_name: sender, tool_summary: sum,
+                tool_output: mbody, status: borg_proto::TOOL_STATUS_SUCCEEDED,
+                level, expanded: false, streaming: false, ..
+            });
+        } else if code == "background_done" || code == "restart_bg_cancelled" {
+            st: u16 = if level >= 2 { borg_proto::TOOL_STATUS_FAILED }
+                else if code == "restart_bg_cancelled" { borg_proto::TOOL_STATUS_CANCELLED }
+                else { borg_proto::TOOL_STATUS_SUCCEEDED };
+            tname := if code == "restart_bg_cancelled" { "Background cancelled".to_string() }
+                else if level >= 2 { "Background failed".to_string() }
+                else { "Background".to_string() };
+            sum := first_line_preview(&text, 110);
+            return Some(Message {
+                block_id: id, user: false, language: "tool", text: text.to_string(),
+                detail: if sum.len() > 0 { f"{tname}  {sum}" } else { tname.to_string() },
+                tool_name: tname, tool_summary: sum, tool_output: text,
+                status: st, level, streaming: false, ..
+            });
         }
         return Some(Message { block_id: id, user: false, language: "notice", text, detail: label,
             level, streaming: false, .. });
@@ -911,6 +1054,22 @@ impl Transcript {
     }
 
     pub fn running_cell(&self) -> u64 { self.running }
+
+    pub fn has_background_tool(&self) -> bool {
+        for r in &self.rows {
+            if r.status == TOOL_STATUS_BACKGROUND { return true; }
+        }
+        false
+    }
+
+    pub fn foreground_running_tool_block(&self) -> u64 {
+        mut i := self.rows.len();
+        while i > 0 {
+            i -= 1;
+            if self.rows[i].is_foreground_running_tool() { return self.rows[i].block_id; }
+        }
+        0
+    }
 
     pub fn has_active_tool(&self) -> bool {
         mut i := self.rows.len();
