@@ -228,25 +228,31 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
     }
 
-    // 2c. Open Goal pill (active/paused/blocked): prominent amber/coral status + live active timer
+    // 2c. Open Goal status (active/paused/blocked): clean borderless item matching the status strip,
+    // with crisp vector Play/Pause icons and subtle hover pill.
     if app.goal.is_open() && cx + gap + 64 < end_x {
         cx += gap;
         glbl := app.goal.pill_label(net_tunnel::now_ms());
         gcol := app.goal.status_color();
-        g_icon_w: i64 = 12;
-        gw := (w.label_width_tabular(&glbl, 13.0, 560.0) ?? 72).min((end_x - cx - g_icon_w).max(0));
+        g_icon_w: i64 = 14;
+        gw := (w.label_width_tabular(&glbl, 13.0, 520.0) ?? 72).min((end_x - cx - g_icon_w).max(0));
         if gw > 0 {
             gr := rect(cx - 6, sy - 15, gw + g_icon_w + 12, 22);
             hits.goal = gr;
             hov_g := has_ptr && ui_geometry::contains(gr, px.i64(), py.i64());
-            w.pill(gr, gcol, if hov_g { 0.22 } else { 0.11 }, gcol, if hov_g { 0.14 } else { 0.06 }, gcol, if hov_g { 0.48 } else { 0.26 });
+            if hov_g {
+                w.pill(gr, gcol, 0.14, gcol, 0.08, gcol, 0.34);
+            }
+            ic_col: u32 = if hov_g { 0xfaf4f1 } else { gcol };
             if app.goal.is_active() {
-                w.pill(rect(cx + 1, sy - 8, 6, 6), gcol, 0.96, gcol, 0.96, 0, 0.0);
+                w.play_icon((cx + 4).f64(), (sy - 4).f64(), 4.6, ic_col, 0.95);
+            } else if app.goal.status == "paused" {
+                w.pause_icon((cx + 4).f64(), (sy - 4).f64(), 5.0, ic_col, 0.92);
             } else {
-                w.label(cx, sy, 12, "‖", gcol, 12.0, 650.0);
+                w.pill(rect(cx + 1, sy - 7, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
             }
             cx += g_icon_w;
-            w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { gcol }, 13.0, 540.0);
+            w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { gcol }, 13.0, 500.0);
             w.describe(.Button, &glbl, "", false, gr.x, gr.y, gr.w, gr.h);
             cx += gw;
         }

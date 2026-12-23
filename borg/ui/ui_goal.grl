@@ -195,7 +195,7 @@ impl State {
     pub fn status_color(&self) -> u32 {
         if !self.has_goal { 0x9b9095 }
         else if self.status == "active" { 0xf29a4b }
-        else if self.status == "paused" { 0xf0ad32 }
+        else if self.status == "paused" { 0xdcb056 }
         else if self.status == "blocked" { 0xff7b88 }
         else if self.status == "complete" { 0x9fcb67 }
         else { 0x9b9095 }
@@ -258,9 +258,8 @@ pub struct Popover {
     cancel_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub cursor: u64 = 0,
     opened_ns: u64 = 0,
-    sel_y: f64 = -1.0,
-    last_ns: u64 = 0,
     actions: []ActionRow = [],
+    action_rects: []ui_geometry::Rect = [],
     pub obj_buf: ui_buffer::Buffer,
     pub bud_buf: ui_buffer::Buffer,
     obj_lines: []ui_type::Line = [],
@@ -269,7 +268,7 @@ pub struct Popover {
     obj_display: []u8 = [],
     pub form_error: string = "".to_string(),
     list_top: i64 = 0,
-    row_h: i64 = 40
+    row_h: i64 = 32
 }
 
 pub fn new() -> Popover {
@@ -286,12 +285,7 @@ impl Popover {
 
     pub fn animating(&self) -> bool {
         if !self.shown { return false; }
-        if ui_window::ticks().saturating_sub(self.opened_ns) < 130_000_000 { return true; }
-        if !self.editing && self.actions.len() > 0 && self.sel_y >= 0.0 && self.cursor < self.actions.len() {
-            target := (self.list_top + self.cursor.i64() * self.row_h + 2).f64();
-            if (target - self.sel_y).abs() > 0.6 { return true; }
-        }
-        false
+        ui_window::ticks().saturating_sub(self.opened_ns) < 130_000_000
     }
 
     pub fn close(&mut self) {
@@ -300,9 +294,9 @@ impl Popover {
         self.focus_field = 0;
         self.cursor = 0;
         self.opened_ns = 0;
-        self.sel_y = -1.0;
         self.form_error = "".to_string();
         self.actions.clear();
+        self.action_rects.clear();
         self.box = rect(0, 0, 0, 0);
         self.close_rect = rect(0, 0, 0, 0);
     }
@@ -336,8 +330,6 @@ impl Popover {
         self.anchor_y = anchor_y;
         self.cursor = 0;
         self.opened_ns = ui_window::ticks();
-        self.last_ns = self.opened_ns;
-        self.sel_y = -1.0;
         self.form_error = "".to_string();
         if st.is_open() {
             self.editing = false;
@@ -352,34 +344,34 @@ impl Popover {
         if !st.is_open() { return; }
         if st.status == "active" {
             self.actions.push(ActionRow {
-                label: "Pause goal".to_string(),
-                detail: "Hold automatic continuation until resumed".to_string(),
+                label: "Pause".to_string(),
+                detail: "".to_string(),
                 value: "pause".to_string(),
                 danger: false
             });
         } else {
             self.actions.push(ActionRow {
-                label: "Resume goal".to_string(),
-                detail: "Continue working toward this objective".to_string(),
+                label: "Resume".to_string(),
+                detail: "".to_string(),
                 value: "resume".to_string(),
                 danger: false
             });
         }
         self.actions.push(ActionRow {
-            label: "Edit objective & budget".to_string(),
-            detail: "Update the goal text or token budget".to_string(),
+            label: "Edit".to_string(),
+            detail: "".to_string(),
             value: "edit".to_string(),
             danger: false
         });
         self.actions.push(ActionRow {
-            label: "Mark complete".to_string(),
-            detail: "Finish this goal and stop continuation".to_string(),
+            label: "Complete".to_string(),
+            detail: "".to_string(),
             value: "complete".to_string(),
             danger: false
         });
         self.actions.push(ActionRow {
-            label: "Clear goal".to_string(),
-            detail: "Abandon and remove the active goal".to_string(),
+            label: "Clear".to_string(),
+            detail: "".to_string(),
             value: "clear".to_string(),
             danger: true
         });
@@ -388,10 +380,10 @@ impl Popover {
 
     fn row_at(&self, x: i64, y: i64) -> u64? {
         if self.editing || !ui_geometry::contains(self.box, x, y) { return None; }
-        if y < self.list_top { return None; }
-        idx := ((y - self.list_top) / self.row_h).u64();
-        if idx >= self.actions.len() { return None; }
-        Some(idx)
+        for i in self.action_rects.len().min(self.actions.len()) {
+            if ui_geometry::contains(self.action_rects[i], x, y) { return Some(i); }
+        }
+        None
     }
 
     pub fn hover_key(&self, x: i64, y: i64) -> u64 {
@@ -536,13 +528,16 @@ impl Popover {
             return (true, cmd_none());
         }
         if !self.editing {
-            if code == 82 && self.cursor > 0 {
+            if (code == 82 || code == 80) && self.cursor > 0 {
                 self.cursor -= 1;
                 return (true, cmd_none());
             }
-            if code == 81 && self.cursor + 1 < self.actions.len() {
+            if (code == 81 || code == 79) && self.cursor + 1 < self.actions.len() {
                 self.cursor += 1;
                 return (true, cmd_none());
+            }
+            if code == 44 && self.actions.len() > 0 {
+                return (true, self.apply_action(0, st));
             }
             if code == 40 && self.actions.len() > 0 {
                 return (true, self.apply_action(self.cursor, st));
@@ -740,7 +735,7 @@ impl Popover {
             obj_rows := prev_lines.len().max(1).i64();
             more_h: i64 = if prev_more > 0 { 16 } else { 0 };
             bar_h: i64 = if st.token_budget > 0 { 12 } else { 0 };
-            76 + bar_h + (obj_rows * 19 + 18 + more_h) + self.actions.len().i64() * self.row_h + 18
+            78 + bar_h + (obj_rows * 19 + 18 + more_h) + 46
         };
 
         px0 := (self.anchor_x - 24).max(16).min((span - pw - 16).max(16));
@@ -749,8 +744,6 @@ impl Popover {
         self.close_rect = rect(px0 + pw - 34, py0 + 8, 24, 24);
 
         now_ns := ui_window::ticks();
-        dt := ((now_ns.saturating_sub(self.last_ns)).f64() / 1_000_000_000.0).clamp(0.0, 0.05);
-        self.last_ns = now_ns;
         t_in := ((now_ns.saturating_sub(self.opened_ns)).f64() / 115_000_000.0).clamp(0.0, 1.0);
         inv := 1.0 - t_in;
         ease := 1.0 - inv * inv * inv;
@@ -776,21 +769,28 @@ impl Popover {
         tw := w.label_width(&title, 13.5, 620.0) ?? 52;
         w.label(b.x + 16, b.y + 26, b.w - 130, &title, 0xf2e9e7, 13.5, 620.0);
 
-        if st.has_goal {
+        if st.is_open() || (!self.editing && st.has_goal) {
             badge := if busy { "Updating…" } else { st.status_label() };
             bcol := st.status_color();
-            bw := (w.label_width(badge, 11.5, 580.0) ?? 46) + 14;
-            bx := b.x + 16 + tw + 10;
+            bx := b.x + 16 + tw + 12;
+            bw := (w.label_width(badge, 12.0, 540.0) ?? 46) + 14;
             if bx + bw < self.close_rect.x - 8 {
-                br := rect(bx, b.y + 11, bw, 20);
-                w.pill(br, bcol, 0.16 * ease, bcol, 0.10 * ease, bcol, 0.42 * ease);
-                w.label(bx + 7, b.y + 25, bw - 10, badge, bcol, 11.5, 580.0);
+                if st.is_active() {
+                    w.play_icon((bx + 4).f64(), (b.y + 21).f64(), 4.2, bcol, 0.95 * ease);
+                } else if st.status == "paused" {
+                    w.pause_icon((bx + 4).f64(), (b.y + 21).f64(), 4.6, bcol, 0.92 * ease);
+                } else {
+                    w.pill(rect(bx + 1, b.y + 18, 6, 6), bcol, 0.92 * ease, bcol, 0.92 * ease, 0, 0.0);
+                }
+                w.label(bx + 14, b.y + 25, bw, badge, bcol, 12.0, 540.0);
             }
         }
 
         hover_x := has_ptr && ui_geometry::contains(self.close_rect, mx.i64(), my.i64());
-        w.pill(self.close_rect, 0xffffff, if hover_x { 0.14 } else { 0.05 }, 0xffffff, if hover_x { 0.10 } else { 0.03 }, 0xffffff, if hover_x { 0.24 } else { 0.10 });
-        w.label(self.close_rect.x + 8, self.close_rect.y + 16, 12, "×", if hover_x { 0xf6ede8 } else { 0xb4a7ac }, 14.0, 560.0);
+        if hover_x {
+            w.pill(self.close_rect, 0xffffff, 0.12 * ease, 0xffffff, 0.08 * ease, 0xffffff, 0.22 * ease);
+        }
+        w.label(self.close_rect.x + 8, self.close_rect.y + 16, 12, "×", if hover_x { 0xf6ede8 } else { 0x9b9095 }, 14.0, 520.0);
 
         if self.editing {
             // Objective field
@@ -916,55 +916,68 @@ impl Popover {
             cur_y += 12;
         }
 
-        // Objective preview card
+        // Objective text block (clean subtle surface, no heavy dark box)
         obj_rows := prev_lines.len().max(1).i64();
         more_h: i64 = if prev_more > 0 { 16 } else { 0 };
         card_h := obj_rows * 19 + 16 + more_h;
-        card_r := rect(b.x + 12, cur_y, b.w - 24, card_h);
-        w.card(card_r, 11.0, 4.0, 1.0, 0x0e0b0e, 0.65 * ease, 0x0e0b0e, 0.65 * ease, 0xffffff, 0.07 * ease);
+        card_r := rect(b.x + 14, cur_y, b.w - 28, card_h);
+        w.card(card_r, 11.0, 4.0, 1.0, 0xffffff, 0.032 * ease, 0xffffff, 0.022 * ease, 0xffffff, 0.055 * ease);
         if prev_lines.len() == 0 {
-            w.label(card_r.x + 10, card_r.y + 20, card_r.w - 20, "(empty objective)", 0x8d8186, 13.0, 420.0);
+            w.label(card_r.x + 12, card_r.y + 20, card_r.w - 24, "(empty objective)", 0x8d8186, 13.0, 420.0);
         } else {
             for i in prev_lines.len() {
-                w.label(card_r.x + 10, card_r.y + 20 + i.i64() * 19, card_r.w - 20, &prev_lines[i], 0xf0e7e5, 13.5, 420.0);
+                w.label(card_r.x + 12, card_r.y + 20 + i.i64() * 19, card_r.w - 24, &prev_lines[i], 0xf0e7e5, 13.5, 430.0);
             }
             if prev_more > 0 {
                 ml := f"+{prev_more} more lines";
-                w.label(card_r.x + 10, card_r.y + 20 + obj_rows * 19, card_r.w - 20, &ml, 0x95878b, 11.5, 450.0);
+                w.label(card_r.x + 12, card_r.y + 20 + obj_rows * 19, card_r.w - 24, &ml, 0x95878b, 11.5, 450.0);
             }
         }
-        cur_y += card_h + 10;
+        cur_y += card_h + 12;
 
-        // Action list with smooth 85ms selection glide
+        // Compact horizontal pill action bar with crisp GPU Play / Pause symbols
         self.list_top = cur_y;
-        if self.actions.len() > 0 && self.cursor < self.actions.len() {
-            tgt_y := (cur_y + self.cursor.i64() * self.row_h + 2).f64();
-            if self.sel_y < 0.0 || dt <= 0.0 { self.sel_y = tgt_y; }
-            else {
-                alpha_g := (1.0 - (-dt * 32.0).exp()).clamp(0.0, 1.0);
-                self.sel_y = self.sel_y + (tgt_y - self.sel_y) * alpha_g;
-                if (tgt_y - self.sel_y).abs() <= 0.6 { self.sel_y = tgt_y; }
-            }
-            sr := rect(b.x + 8, self.sel_y.round().i64(), b.w - 16, self.row_h - 4);
-            dng := self.actions[self.cursor].danger;
-            w.card(sr, 10.0, 4.0, 1.0,
-                if dng { 0xff5e6e } else { 0xf27d24 }, 0.18 * ease,
-                if dng { 0xd9384a } else { 0xdc6418 }, 0.12 * ease,
-                if dng { 0xff8a96 } else { 0xffb570 }, 0.36 * ease);
-        }
-
+        self.action_rects.clear();
+        btn_h: i64 = 30;
+        mut bx_cur := b.x + 14;
         for i in self.actions.len() {
             act := &self.actions[i];
-            ry := cur_y + i.i64() * self.row_h;
-            rr := rect(b.x + 8, ry + 2, b.w - 16, self.row_h - 4);
-            selected := i == self.cursor;
-            lcol: u32 = if act.danger {
-                if selected { 0xffb8c0 } else { 0xe6848e }
+            has_media := act.value == "pause" || act.value == "resume";
+            icon_pad: i64 = if has_media { 15 } else { 0 };
+            lw := w.label_width(&act.label, 12.5, 560.0) ?? 46;
+            bw := lw + icon_pad + 22;
+            mut br := rect(bx_cur, cur_y, bw, btn_h);
+            if act.danger {
+                br = rect((b.x + b.w - 14 - bw).max(bx_cur), cur_y, bw, btn_h);
             } else {
-                if selected { 0xfaf4f1 } else { 0xe2d8dc }
-            };
-            w.label(rr.x + 12, ry + 17, rr.w - 24, &act.label, lcol, 13.0, if selected { 600.0 } else { 520.0 });
-            w.label(rr.x + 12, ry + 32, rr.w - 24, &act.detail, 0x9b8e93, 11.5, 420.0);
+                bx_cur += bw + 8;
+            }
+            self.action_rects.push(br);
+            hov := has_ptr && ui_geometry::contains(br, mx.i64(), my.i64());
+            selected := i == self.cursor || hov;
+            if has_media {
+                pcol := st.status_color();
+                w.pill(br, pcol, (if selected { 0.26 } else { 0.15 }) * ease,
+                    pcol, (if selected { 0.16 } else { 0.09 }) * ease,
+                    pcol, (if selected { 0.60 } else { 0.36 }) * ease);
+                ic_col: u32 = if selected { 0xfaf4f1 } else { pcol };
+                if act.value == "resume" {
+                    w.play_icon((br.x + 15).f64(), (br.y + btn_h / 2).f64(), 4.5, ic_col, 0.96 * ease);
+                } else {
+                    w.pause_icon((br.x + 15).f64(), (br.y + btn_h / 2).f64(), 4.8, ic_col, 0.96 * ease);
+                }
+                w.label(br.x + 25, br.y + 20, bw - 26, &act.label, if selected { 0xfaf4f1 } else { pcol }, 12.5, 580.0);
+            } else if act.danger {
+                w.pill(br, 0xff5e6e, (if selected { 0.18 } else { 0.05 }) * ease,
+                    0xd9384a, (if selected { 0.12 } else { 0.03 }) * ease,
+                    0xff8a96, (if selected { 0.42 } else { 0.14 }) * ease);
+                w.label(br.x + 11, br.y + 20, bw - 16, &act.label, if selected { 0xffc6cc } else { 0xc97b84 }, 12.5, 540.0);
+            } else {
+                w.pill(br, 0xffffff, (if selected { 0.13 } else { 0.05 }) * ease,
+                    0xffffff, (if selected { 0.08 } else { 0.03 }) * ease,
+                    0xffffff, (if selected { 0.28 } else { 0.11 }) * ease);
+                w.label(br.x + 11, br.y + 20, bw - 16, &act.label, if selected { 0xfaf4f1 } else { 0xd2c7cb }, 12.5, 540.0);
+            }
         }
         w.set_text_alpha(1.0);
     }

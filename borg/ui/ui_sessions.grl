@@ -700,11 +700,17 @@ impl Browser {
     }
 
     pub fn inspect_image(&mut self, i: u64) {
-        if self.online && self.live { self.images.open(self.client, self.transcript.view(i)); }
+        if self.online && self.live {
+            self.images.open(self.client, self.transcript.view(i));
+            self.flush_tx(net_tunnel::wall_ms());
+        }
     }
 
     pub fn fetch_image(&mut self, blob: [32]u8) {
-        if self.online && self.live { self.images.fetch(self.client, blob); }
+        if self.online && self.live {
+            self.images.fetch(self.client, blob);
+            self.flush_tx(net_tunnel::wall_ms());
+        }
     }
 
     pub fn open_accounts(&mut self) {

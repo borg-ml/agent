@@ -5,6 +5,7 @@ use net_tunnel;
 use sha256;
 use ui_window;
 use ui_geometry;
+use ui_glass;
 
 use ui_transcript;
 
@@ -30,6 +31,8 @@ pub struct Cache {
     actual: bool = false,
     dx: i64 = 0,
     dy: i64 = 0,
+    pub back_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub zoom_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     id: []u8,
     blob: [32]u8 = [0; 32],
     data: []u8,
@@ -44,6 +47,8 @@ impl Cache {
         if Some(image) := self.large { image.release(); }
         self.large = None;
         self.preview = 0;
+        self.back_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.zoom_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.clear_request();
     }
 
@@ -135,21 +140,54 @@ impl Cache {
             return;
         }
         msg := t.view(i);
-        caption := &msg.text;
+        caption := if msg.text.len() == 0 { "Image" } else { &msg.text };
         w.begin("Borg image");
-        w.fill(ui_geometry::Rect { x: 0, y: 0, w: w.width+1, h: w.height+1 }, 0x120f10);
-        w.label(w.width-68, 33, 52, "Back", 0xf27d24, 14.0, 550.0);
-        w.describe(.Button, "Back", "", false, w.width-80, 8, 72, 36);
-        w.label(24, 33, w.width-112, caption, 0xe8e0df, 16.0, 550.0);
-        w.describe(.Heading, caption, "", false, 24, 12, w.width-112, 26);
-        mut hint := "Loading image…    Esc   Back";
+        w.set_layer(0);
+        w.fill_alpha(ui_geometry::Rect { x: 0, y: 0, w: w.width + 1, h: w.height + 1 }, 0x0b090b, 0.72);
+
+        mut hint := "Loading image…   ·   Esc Back";
         if Some(image) := self.large {
-            hint = if !w.inspect(image, self.actual, &mut self.dx, &mut self.dy) { "Image unavailable    Esc   Back" }
-            else if self.actual { "Space   Fit    Arrows   Pan    Esc   Back" }
-            else { "Space   Pixel view    Esc   Back" };
+            hint = if !w.inspect(image, self.actual, &mut self.dx, &mut self.dy) { "Image unavailable   ·   Esc Back" }
+            else if self.actual { "Click or Space Fit   ·   Arrows Pan   ·   Esc Back" }
+            else { "Click or Space 1:1 Pixel view   ·   Esc Back" };
+        } else if Some(thumb) := self.find(self.blob) {
+            if w.inspect(thumb, false, &mut self.dx, &mut self.dy) {
+                hint = "Loading full resolution…   ·   Esc Back";
+            }
         }
-        w.describe(.Status, hint, "", true, 24, w.height-36, w.width-48, 24);
-        w.label(24, w.height-18, w.width-48, hint, 0xf27d24, 14.0, 550.0);
+
+        (px, py) := w.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+        hdr_r := ui_geometry::Rect { x: 16, y: 10, w: (w.width - 32).max(200), h: 46 };
+        hover_hdr := has_ptr && py <= 72.0;
+        w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if hover_hdr { 0.30 } else { 0.0 });
+
+        w.set_layer(1);
+        self.back_rect = ui_geometry::Rect { x: 24, y: 18, w: 78, h: 30 };
+        hov_back := has_ptr && ui_geometry::contains(self.back_rect, px.i64(), py.i64());
+        w.pill(self.back_rect, 0xf27d24, if hov_back { 0.28 } else { 0.16 }, 0xdc6418, if hov_back { 0.18 } else { 0.10 }, 0xffb870, if hov_back { 0.60 } else { 0.38 });
+        w.label(34, 38, 68, "‹  Back", if hov_back { 0xffffff } else { 0xffdec0 }, 14.0, 560.0);
+        w.describe(.Button, "Back", "", false, self.back_rect.x, self.back_rect.y, self.back_rect.w, self.back_rect.h);
+
+        z_lbl := if self.actual { "Fit" } else { "1:1" };
+        zw := (w.label_width(z_lbl, 13.0, 540.0) ?? 28) + 22;
+        self.zoom_rect = ui_geometry::Rect { x: hdr_r.x + hdr_r.w - zw - 9, y: 18, w: zw, h: 30 };
+        hov_z := has_ptr && ui_geometry::contains(self.zoom_rect, px.i64(), py.i64());
+        if hov_z || self.actual {
+            w.pill(self.zoom_rect, 0xffffff, if hov_z { 0.14 } else { 0.08 }, 0xffffff, if hov_z { 0.09 } else { 0.05 }, 0xffffff, if hov_z { 0.28 } else { 0.16 });
+        }
+        w.label(self.zoom_rect.x + 11, 38, zw - 12, z_lbl, if hov_z || self.actual { 0xfaf4f1 } else { 0xcac0c4 }, 13.0, 540.0);
+        w.describe(.Button, z_lbl, "", self.actual, self.zoom_rect.x, self.zoom_rect.y, self.zoom_rect.w, self.zoom_rect.h);
+
+        cap_x := self.back_rect.x + self.back_rect.w + 16;
+        cap_w := (self.zoom_rect.x - cap_x - 16).max(60);
+        w.label(cap_x, 38, cap_w, caption, 0xf2e9e7, 14.5, 540.0);
+        w.describe(.Heading, caption, "", false, cap_x, 18, cap_w, 28);
+
+        hw := w.label_width(hint, 12.5, 440.0) ?? 260;
+        hx := ((w.width - hw) / 2).max(24);
+        w.describe(.Status, hint, "", true, hx, w.height - 34, hw + 8, 22);
+        w.label(hx, w.height - 16, (w.width - 48).max(80), hint, 0x9b9095, 12.5, 440.0);
         w.present();
     }
 

@@ -726,6 +726,26 @@ impl Window {
         }
     }
 
+    pub fn play_icon(&self, cx: f64, cy: f64, radius: f64, rgb: u32, alpha: f64) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, 9, cx.f32() * s, cy.f32() * s, radius.f32() * s, 1.0 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
+        }
+    }
+
+    pub fn pause_icon(&self, cx: f64, cy: f64, radius: f64, rgb: u32, alpha: f64) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, 10, cx.f32() * s, cy.f32() * s, radius.f32() * s, 1.0 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
+        }
+    }
+
     pub fn glow(&self, rect: ui_geometry::Rect, state: ui_glass::GlowState, focus_x: f64) {
         if state.intensity <= 0.005 || state.height_frac <= 0.001 { return; }
         s := self.scale.f32();

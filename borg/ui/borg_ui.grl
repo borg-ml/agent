@@ -985,7 +985,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 sk := settings.hover_key(x, y);
                 if sk != 0 { hkey = 4000 + sk; }
             } else if app.images.preview != 0 {
-                if y >= 64 || (y < 50 && x >= w.width-80) { shape = .Hand; hkey = 1; }
+                if ui_geometry::contains(app.images.back_rect, x, y) { shape = .Hand; hkey = 1; }
+                else if ui_geometry::contains(app.images.zoom_rect, x, y) { shape = .Hand; hkey = 2; }
+                else if y >= 64 { shape = .Hand; hkey = 3; }
             } else if terminal.visible {
                 shape = terminal.pointer(x, y, w.width);
             } else if consent.serial != 0 {
@@ -1103,8 +1105,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if app.images.preview != 0 {
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
-                if e.y < 50.0 && e.x.i64() >= w.width-80 { app.images.reset(); }
-                else if e.y >= 64.0 { app.images.key(44); }
+                cx := e.x.i64();
+                cy := e.y.i64();
+                if ui_geometry::contains(app.images.back_rect, cx, cy) { app.images.reset(); }
+                else if ui_geometry::contains(app.images.zoom_rect, cx, cy) || cy >= 64 { app.images.key(44); }
                 app.dirty = true;
             }
             if e.kind == 0x300 && (e.repeat == 0 || (e.code >= 79 && e.code <= 82)) {

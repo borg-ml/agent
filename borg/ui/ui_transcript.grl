@@ -7,7 +7,7 @@ use borg_types;
 use ffi_client;
 use net_tunnel;
 
-pub const IMAGE_LIMIT: u64 = 4194304;
+pub const IMAGE_LIMIT: u64 = 52428800;
 pub const COMPACT_RUNNING: u16 = 0;
 pub const COMPACT_DONE: u16 = 1;
 pub const COMPACT_FAILED: u16 = 2;

@@ -1910,6 +1910,7 @@ impl Reader {
         left := (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
         Some(i) := self.row_at_y(y) else { return 0; };
+        if self.rows[i].picture { return self.rows[i].block; }
         if self.rows[i].heading && (self.rows[i].code || self.rows[i].inspect || self.rows[i].toggle) && !self.rows[i].output { return self.rows[i].block; }
         0
     }
@@ -2042,6 +2043,7 @@ impl Reader {
         Some(i) := self.row_at_y(y) else { return 0; };
         row := &self.rows[i];
         if row.group_row { return 200000 + row.block; }
+        if row.picture { return 300000 + row.block; }
         if row.heading && (row.tool_row || row.borg_badge || row.user || row.code || row.inspect || row.toggle) {
             return 300000 + row.block;
         }
