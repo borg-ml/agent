@@ -9,7 +9,7 @@ files, build `grail-ui`'s native archives, and build `borg-ui` from the
 repository root:
 
 ```sh
-git clone https://github.com/sashaduke/grail-ui.git ~/grail-ui
+git clone https://github.com/graillang/grail-ui.git ~/grail-ui
 make -C ~/grail-ui native
 borg/tools/build.sh build --module-root borg/ui \
   --module-root "$HOME/grail-ui/src" \
@@ -250,7 +250,7 @@ This uses one additional texture while open. Only explicitly published
 screenshots appear here; private computer-use observations stay private.
 
 On Linux x86-64 with GLib 2.74+, set `BORG_UI_ACCESSKIT` to the absolute
-path of a trusted [AccessKit C 0.24.0 library](https://github.com/sashaduke/grail-ui/tree/161f2bb/access).
+path of a trusted [AccessKit C 0.24.0 library](https://github.com/graillang/grail-ui/tree/161f2bb/access).
 This loads native code. With desktop accessibility enabled it exposes session
 names and paths, visible conversation and review lines, controls, draft values
 and keyboard focus to local assistive technology via AT-SPI. The bridge is
