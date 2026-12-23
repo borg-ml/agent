@@ -1,6 +1,7 @@
 module ui_settings;
 use ui_geometry;
 use ui_window;
+use ui_glass;
 use ui_sessions;
 
 pub const ACT_NONE: u8 = 0;
@@ -502,7 +503,7 @@ impl Settings {
         self.modal_r = mr;
 
         // Main dark frosted panel + crisp specular rim
-        w.card(mr, 20.0, 4.0, 1.0, 0x191519, 0.96 * ease, 0x131014, 0.97 * ease, 0xffffff, 0.08 * ease);
+        w.card(mr, 20.0, 4.0, 1.0, 0x191519, ui_glass::MODAL_FILL_TOP * ease, 0x131014, ui_glass::MODAL_FILL_BOT * ease, 0xffffff, 0.08 * ease);
 
         // Header bar inside modal
         hdr_h: i64 = 52;

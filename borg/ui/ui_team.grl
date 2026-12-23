@@ -415,6 +415,7 @@ pub struct Popover {
     pub selected: u64 = 0,
     pub scroll: u64 = 0,
     pub opened_ns: u64 = 0,
+    pub settled: bool = true,
     pub box_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub visible: []VisibleRow = [],
     pub row_rects: []ui_geometry::Rect = [],
@@ -425,12 +426,14 @@ impl Popover {
     pub fn open(&self) -> bool { self.pinned || self.hover_open }
 
     pub fn animating(&self) -> bool {
-        if !self.open() || self.opened_ns == 0 { return false; }
-        ui_window::ticks().saturating_sub(self.opened_ns) < 110_000_000
+        self.open() && !self.settled
     }
 
     pub fn open_pinned(&mut self) {
-        if !self.open() { self.opened_ns = ui_window::ticks(); }
+        if !self.open() {
+            self.opened_ns = ui_window::ticks();
+            self.settled = false;
+        }
         self.pinned = true;
         self.hover_open = false;
     }
@@ -440,12 +443,14 @@ impl Popover {
         if !self.hover_open {
             self.hover_open = true;
             self.opened_ns = ui_window::ticks();
+            self.settled = false;
         }
     }
 
     pub fn close(&mut self) {
         self.pinned = false;
         self.hover_open = false;
+        self.settled = true;
         self.box_r = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.row_rects.clear();
         self.row_indices.clear();
@@ -538,11 +543,12 @@ impl Popover {
         foot_h: i64 = 10;
         pop_h := hdr_h + shown.i64() * row_h + foot_h;
 
-        // Subtle 110ms spring rise animation
-        el_ns := if self.opened_ns > 0 { ui_window::ticks().saturating_sub(self.opened_ns) } else { 110_000_000 };
-        t := (el_ns.f64() / 110_000_000.0).clamp(0.0, 1.0);
+        // Subtle 95ms ease-out rise animation with guaranteed final settled frame
+        el_ns := if self.opened_ns > 0 { ui_window::ticks().saturating_sub(self.opened_ns) } else { 95_000_000 };
+        if el_ns >= 95_000_000 { self.settled = true; }
+        t := (el_ns.f64() / 95_000_000.0).clamp(0.0, 1.0);
         ease := 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
-        y_off := ((1.0 - ease) * 8.0).round().i64();
+        y_off := ((1.0 - ease) * 6.0).round().i64();
 
         bx := (anchor.x - 10).clamp(16, (w.width - pop_w - 16).max(16));
         by := (anchor.y - pop_h - 8 + y_off).max(60);
@@ -554,7 +560,8 @@ impl Popover {
         w.unclip();
         w.glass(br, 14.0, 4.0, ui_glass::sheet(), gpx, gpy, 0.22 * ease);
         w.set_layer(1);
-        w.card(br, 14.0, 4.0, 1.0, 0x1e1922, 0.68 * ease, 0x161219, 0.74 * ease, 0xc4b5fd, 0.28 * ease);
+        w.card(br, 14.0, 4.0, 1.0, 0x1e1922, ui_glass::POPOVER_FILL_TOP * ease, 0x161219, ui_glass::POPOVER_FILL_BOT * ease, 0xc4b5fd, 0.28 * ease);
+        w.set_text_alpha(ease);
 
         (running_n, waiting_n, _) := counts(rows);
         mut title := f"Team  ·  {running_n} working";
@@ -661,5 +668,6 @@ impl Popover {
             }
             w.describe(.Button, &r.name, &r.state_label, r.is_focused, rr.x, rr.y, rr.w, rr.h);
         }
+        w.set_text_alpha(1.0);
     }
 }

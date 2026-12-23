@@ -436,7 +436,7 @@ impl Picker {
         // Elevated frosted Liquid Glass popover card with crisp 115ms cubic-out rise
         w.glass(b, 18.0, 4.0, ui_glass::sheet(), px, py, 0.25 * ease);
         w.set_layer(1);
-        w.card(b, 18.0, 4.0, 1.0, 0x161115, 0.72 * ease, 0x120e12, 0.78 * ease, 0xffffff, 0.08 * ease);
+        w.card(b, 18.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP * ease, 0x120e12, ui_glass::POPOVER_FILL_BOT * ease, 0xffffff, 0.08 * ease);
         w.set_text_alpha(ease);
         title := if self.kind == .Model {
             if app.models_loading { "Model  ·  loading…" } else { "Switch model" }

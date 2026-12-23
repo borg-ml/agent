@@ -924,7 +924,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         spinner_anim := (reading && (app.running || app.transcript.has_active_tool() || !app.live)) || resume_running;
         pulse_anim := reading && app.dict_state == 1;
-        anim_active := picker.animating() || settings.animating() || list_anim || toast_anim || mode_glow.active();
+        anim_active := picker.animating() || settings.animating() || team_pop.animating() || list_anim || toast_anim || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }

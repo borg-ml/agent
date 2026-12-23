@@ -1224,7 +1224,7 @@ impl Window {
         self.text_alpha = 1.0;
         self.clip_on = false;
         // Linear clear color for deep warm obsidian #110e10 (translucent by default; 0.91 balances crisp dark contrast with subtle wallpaper blur)
-        ca: f32 = if self.transparent_window { 0.91 } else { 1.0 };
+        ca: f32 = if self.transparent_window { ui_glass::WINDOW_ALPHA.f32() } else { 1.0 };
         unsafe {
             gui_vk_begin_frame(self.vk, 0.066, 0.055, 0.061, ca);
         }
