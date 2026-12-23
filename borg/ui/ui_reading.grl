@@ -588,7 +588,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                     }
                 }
                 if n_act >= 2 && (grp_collapsed || pos < off || pos >= off + win_vis) { return; }
-                tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
+                        tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
                 tsum := msg.tool_summary.to_string();
                 tmeta := msg.tool_meta.to_string();
                 is_th := msg.language == "thinking";
@@ -1268,13 +1268,14 @@ fn append_inspector_mono(rows: &mut []Row, w: &mut ui_window::Window, block_id: 
     if body.len() == 0 { return; }
     rows.push(Row {
         block: block_id, start: 0, text: title.to_string(),
-        heading: true, user: false, code: false, h: 24,
+        heading: true, user: false, code: false, h: 26,
         section_hdr: true, output: is_output,
-        tint: if is_output { 0xf29a4b } else if is_diff { 0x8ab8ff } else { 0x9b9095 }, ..
+        tint: if is_diff { 0x8ab8ff } else { 0x9b9095 }, ..
     });
-    rows.push(Row { block: block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 4, spacer: true, .. });
-    mono_style := ui_type::Style { px: 13.5 * w.scale, weight: 400.0, tabular: false };
-    wrap_w := (width - 28).max(80).f64() * w.scale;
+    rows.push(Row { block: block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 6, spacer: true, .. });
+    // Match w.code() exact 14.0 px mono font and leave 16 px padding on both sides so text never clips!
+    mono_style := ui_type::Style { px: 14.0 * w.scale, weight: 400.0, tabular: false };
+    wrap_w := (width - 36).max(80).f64() * w.scale;
     b := body.bytes();
     mut at: u64 = 0;
     while at <= b.len() {
@@ -1319,8 +1320,8 @@ fn append_inspector_prose(rows: &mut []Row, w: &mut ui_window::Window, block_id:
     if body.len() == 0 { return; }
     rows.push(Row {
         block: block_id, start: 0, text: title.to_string(),
-        heading: true, user: false, code: false, h: 24,
-        section_hdr: true, tint: 0xa89ca1, ..
+        heading: true, user: false, code: false, h: 26,
+        section_hdr: true, tint: 0x9b9095, ..
     });
     rows.push(Row { block: block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 6, spacer: true, .. });
     style := ui_type::Style { px: 15.0 * w.scale, weight: 400.0, tabular: false };
@@ -1553,65 +1554,70 @@ impl Reader {
     fn rebuild_focused_tool(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, width: i64, height: i64) {
         msg := t.view(idx);
         mut batch := []Row();
-        tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
         is_th := msg.language == "thinking";
         is_am := msg.language == "agent_msg";
         is_pm := msg.language == "peer_msg";
         running := msg.is_running_tool();
         generating := msg.status == borg_proto::TOOL_STATUS_PENDING;
-        batch.push(Row {
-            code: true, block: msg.block_id, start: 0, text: msg.detail.to_string(),
-            h: 28, heading: true, user: false, tool_row: true,
-            is_thinking: is_th, is_agent_msg: is_am, is_peer_msg: is_pm, tool_status: msg.status,
-            tool_expanded: true, tool_name: tname, tool_summary: msg.tool_summary.to_string(),
-            tool_meta: msg.tool_meta.to_string(), tint: 0xdfd5d4, ..
-        });
-        batch.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 10, spacer: true, .. });
+        // Top breathing room below the floating top-left navigation pill (title already lives in the pill!)
+        batch.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 6, spacer: true, .. });
 
         if is_th {
-            append_inspector_prose(&mut batch, w, msg.block_id, "REASONING", &msg.text, width);
+            append_inspector_prose(&mut batch, w, msg.block_id, "Reasoning", &msg.text, width);
         } else if is_am || is_pm {
-            hdr := if is_pm { "PEER MESSAGE" } else { "SUBAGENT MESSAGE" };
+            hdr := if is_pm { "Peer message" } else { "Subagent message" };
             append_inspector_prose(&mut batch, w, msg.block_id, hdr, &msg.text, width);
         } else if msg.language == "diff" || msg.tool_input.starts_with("--- ") {
             src := if msg.tool_input.len() > 0 { &msg.tool_input } else { &msg.text };
-            append_inspector_mono(&mut batch, w, msg.block_id, "DIFF", src, true, false, width);
+            append_inspector_mono(&mut batch, w, msg.block_id, "Diff", src, true, false, width);
             if msg.tool_output.len() > 0 {
-                olbl := if running { "LIVE OUTPUT" } else { "OUTPUT" };
+                olbl := if running { "Live output" } else { "Output" };
                 append_inspector_mono(&mut batch, w, msg.block_id, olbl, &msg.tool_output, false, true, width);
             }
         } else if msg.is_codemode() {
             // Matching TUI fullscreen Code Mode inspector: live stdout/stderr renders above source!
             if msg.tool_output.len() > 0 {
-                olbl := if running { "LIVE OUTPUT" } else { "OUTPUT" };
+                olbl := if running { "Live output" } else { "Output" };
                 append_inspector_mono(&mut batch, w, msg.block_id, olbl, &msg.tool_output, false, true, width);
             }
             if msg.tool_input.len() > 0 {
-                slbl := if generating { "STREAMING SOURCE" } else { "SOURCE" };
+                slbl := if generating { "Streaming source" } else { "Source" };
                 append_inspector_mono(&mut batch, w, msg.block_id, slbl, &msg.tool_input, false, false, width);
             }
             if msg.tool_output.len() == 0 && msg.tool_input.len() == 0 {
                 if msg.text.len() > 0 {
-                    append_inspector_mono(&mut batch, w, msg.block_id, "DETAIL", &msg.text, false, false, width);
+                    append_inspector_mono(&mut batch, w, msg.block_id, "Detail", &msg.text, false, false, width);
                 } else if running {
                     batch.push(Row { code: false, block: msg.block_id, start: 0, text: "Waiting for live output…".to_string(), heading: false, user: false, h: 24, tint: 0x8f8489, .. });
                 }
             }
         } else {
             if msg.tool_input.len() > 0 {
-                slbl := if generating { "STREAMING INPUT" } else { "INPUT" };
+                slbl := if generating { "Streaming input" } else { "Input" };
                 append_inspector_mono(&mut batch, w, msg.block_id, slbl, &msg.tool_input, false, false, width);
             }
             if msg.tool_output.len() > 0 {
-                olbl := if running { "LIVE OUTPUT" } else { "OUTPUT" };
+                olbl := if running { "Live output" } else { "Output" };
                 append_inspector_mono(&mut batch, w, msg.block_id, olbl, &msg.tool_output, false, true, width);
             }
             if msg.tool_input.len() == 0 && msg.tool_output.len() == 0 {
                 if msg.text.len() > 0 {
-                    append_inspector_mono(&mut batch, w, msg.block_id, "DETAIL", &msg.text, false, false, width);
+                    append_inspector_mono(&mut batch, w, msg.block_id, "Detail", &msg.text, false, false, width);
                 } else if running {
                     batch.push(Row { code: false, block: msg.block_id, start: 0, text: "Running…".to_string(), heading: false, user: false, h: 24, tint: 0x8f8489, .. });
                 }
+            }
+        }
+        // Tag first section header with tool metadata so quiet right-aligned Copy & optional Bg ↗ actions attach cleanly
+        for bi in batch.len() {
+            if batch[bi].section_hdr {
+                batch[bi].tool_status = msg.status;
+                batch[bi].is_thinking = is_th;
+                batch[bi].is_agent_msg = is_am;
+                batch[bi].is_peer_msg = is_pm;
+                batch[bi].tool_meta = msg.tool_meta.to_string();
+                batch[bi].toggle = true;
+                break;
             }
         }
 
@@ -3011,9 +3017,10 @@ impl Reader {
             bg_bot: u32 = if r0.output { 0x141013 } else { 0x171216 };
             card_x := if r0.inspector_body { left } else { left - 14 };
             card_w := if r0.inspector_body { width } else { width + 28 };
-            brd_a: f64 = if r0.inspector_body { 0.06 } else { 0.014 };
-            w.card(ui_geometry::Rect { x: card_x, y: y0 - 2, w: card_w, h: (y1 - y0 + 4).max(26) },
-                10.0, 4.0, 1.0, bg_top, if r0.inspector_body { 0.72 } else { 0.62 }, bg_bot, if r0.inspector_body { 0.72 } else { 0.62 }, 0xffffff, brd_a);
+            brd_a: f64 = if r0.inspector_body { 0.038 } else { 0.014 };
+            card_r: f64 = if r0.inspector_body { 12.0 } else { 10.0 };
+            w.card(ui_geometry::Rect { x: card_x, y: y0 - 4, w: card_w, h: (y1 - y0 + 8).max(28) },
+                card_r, 4.0, 1.0, bg_top, if r0.inspector_body { 0.50 } else { 0.62 }, bg_bot, if r0.inspector_body { 0.54 } else { 0.62 }, 0xffffff, brd_a);
             bi = bj;
         }
 
@@ -3145,7 +3152,37 @@ impl Reader {
                     Reader::draw_compact_header(w, left, y, width, row, app.utc_offset_s, fade, app.cfg.animations);
                 } else if row.section_hdr {
                     stint: u32 = if row.tint != 0 { row.tint } else { 0x9b9095 };
-                    w.label(left, y, width, &row.text, stint, 11.0, 620.0);
+                    w.label(left + 2, y, width - 120, &row.text, stint, 12.5, 560.0);
+                    if self.focused_tool != 0 && row.toggle {
+                        mut rx := left + width;
+                        cr := ui_geometry::Rect { x: rx - 48, y: row_top + 2, w: 48, h: 22 };
+                        self.copy_rects.push(cr);
+                        self.copy_blocks.push(row.block);
+                        chov := has_ptr && ui_geometry::contains(cr, ptr_x.i64(), ptr_y.i64());
+                        if chov {
+                            w.pill(cr, 0xffffff, 0.11, 0xffffff, 0.06, 0xffffff, 0.22);
+                        }
+                        w.label(cr.x + 10, cr.y + 15, 32, "Copy", if chov { 0xfaf4f1 } else { 0x9b9095 }, 12.0, 520.0);
+                        rx -= 54;
+                        can_bg_s := !row.is_thinking && !row.is_agent_msg && !row.is_peer_msg && (row.tool_status == borg_proto::TOOL_STATUS_RUNNING || row.tool_status == borg_proto::TOOL_STATUS_PENDING);
+                        if can_bg_s {
+                            br := ui_geometry::Rect { x: rx - 48, y: row_top + 2, w: 48, h: 22 };
+                            self.bg_rects.push(br);
+                            self.bg_blocks.push(row.block);
+                            bhov := has_ptr && ui_geometry::contains(br, ptr_x.i64(), ptr_y.i64());
+                            if bhov {
+                                w.pill(br, 0x6ec3f8, 0.18, 0x6ec3f8, 0.10, 0x6ec3f8, 0.36);
+                            }
+                            w.label(br.x + 8, br.y + 15, 36, "Bg ↗", if bhov { 0xffffff } else { 0x6ec3f8 }, 12.0, 540.0);
+                            rx -= 56;
+                        }
+                        if row.tool_meta.len() > 0 {
+                            mw := w.label_width(&row.tool_meta, 12.0, 440.0) ?? 0;
+                            if mw > 0 {
+                                w.label(rx - mw - 6, row_top + 17, mw + 4, &row.tool_meta, 0x7b7176, 12.0, 440.0);
+                            }
+                        }
+                    }
                 } else if row.tool_row {
                     can_bg := !row.is_thinking && !row.is_agent_msg && !row.is_peer_msg && (row.tool_status == borg_proto::TOOL_STATUS_RUNNING || row.tool_status == borg_proto::TOOL_STATUS_PENDING);
                     if self.focused_tool != 0 {
@@ -3223,7 +3260,7 @@ impl Reader {
                 w.fill_alpha(ui_geometry::Rect { x: left, y: row_top + 7, w: width, h: 1 }, 0xffffff, 0.08 * fade);
             } else if row.code {
                 if row.inspector_body {
-                    w.code(left + 12, y, (width - 24).max(40), &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
+                    w.code(left + 16, y, (width - 32).max(40), &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
                 } else if row.group_head != 0 {
                     ccol: u32 = if row.tint != 0 { row.tint } else if row.pi_stream { 0xc8bfc3 } else { 0xdfd5d4 };
                     w.code(left + 18, y, (width - 32).max(40), &row.text, ccol);

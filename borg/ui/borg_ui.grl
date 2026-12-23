@@ -924,11 +924,21 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 back_rect = if pill_t_show.len() > 0 { rect(20, 15, back_btn_w - 4, 30) } else { hdr_r };
                 hov_back := !app.pending && has_ptr && ui_geometry::contains(back_rect, px.i64(), py.i64());
                 if in_tool {
-                    w.pill(back_rect, 0xf27d24, if hov_back { 0.28 } else { 0.16 }, 0xdc6418, if hov_back { 0.18 } else { 0.10 }, 0xffb870, if hov_back { 0.60 } else { 0.38 });
-                    w.label(back_rect.x + 10, 35, back_rect.w - 12, "‹  Back", if hov_back { 0xffffff } else { 0xffdec0 }, 13.5, 560.0);
+                    if hov_back {
+                        w.pill(rect(hdr_r.x + 3, hdr_r.y + 3, back_btn_w - 6, hdr_r.h - 6), 0xffffff, 0.11, 0xffffff, 0.06, 0xffffff, 0.20);
+                    }
+                    w.label(hdr_r.x + 12, 35, back_btn_w - 14, "‹  Back", if hov_back { 0xffffff } else { 0xd8ced2 }, 13.5, 540.0);
+                    if pill_t_show.len() > 0 {
+                        w.fill_alpha(rect(hdr_r.x + back_btn_w + 1, hdr_r.y + 10, 1, 16), 0xffffff, 0.11);
+                    }
                 } else if app.focused_subagent {
-                    w.pill(back_rect, 0x9e7bff, if hov_back { 0.28 } else { 0.16 }, 0x6f4ad8, if hov_back { 0.18 } else { 0.10 }, 0xc8b5ff, if hov_back { 0.56 } else { 0.36 });
-                    w.label(back_rect.x + 10, 35, back_rect.w - 12, "‹  Director", if hov_back { 0xffffff } else { 0xe9dcff }, 13.5, 560.0);
+                    if hov_back {
+                        w.pill(rect(hdr_r.x + 3, hdr_r.y + 3, back_btn_w - 6, hdr_r.h - 6), 0x9e7bff, 0.16, 0x6f4ad8, 0.10, 0xc8b5ff, 0.28);
+                    }
+                    w.label(hdr_r.x + 12, 35, back_btn_w - 14, "‹  Director", if hov_back { 0xffffff } else { 0xd6c4ff }, 13.5, 540.0);
+                    if pill_t_show.len() > 0 {
+                        w.fill_alpha(rect(hdr_r.x + back_btn_w + 1, hdr_r.y + 10, 1, 16), 0xffffff, 0.11);
+                    }
                 } else {
                     if hov_back {
                         w.pill(rect(hdr_r.x + 2, hdr_r.y + 2, hdr_r.w - 4, hdr_r.h - 4), 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22);
@@ -938,7 +948,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     w.label(bx_ch, 36, cw_b + 4, "‹", if hov_back { 0xffffff } else { 0xd4cacf }, 20.0, 500.0);
                 }
                 if pill_t_show.len() > 0 {
-                    tx_p := hdr_r.x + back_btn_w + 8;
+                    tx_p := hdr_r.x + back_btn_w + 11;
                     w.label(tx_p, 35, hdr_r.x + hdr_r.w - tx_p - 12, &pill_t_show, TEXT, 13.5, 520.0);
                 }
                 w.describe(.Button, if in_tool { "Back to transcript" } else if app.focused_subagent { "Back to Director" } else { "Sessions" }, "", false, back_rect.x, back_rect.y, back_rect.w, back_rect.h);
