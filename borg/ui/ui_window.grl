@@ -97,6 +97,7 @@ extern "C" lib "grail_ui_vk" fn gui_vk_atlas_clear(vk: u64);
 extern "C" lib "grail_ui_vk" fn gui_vk_begin_frame(vk: u64, r: f32, g: f32, b: f32, a: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_rect(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, radius: f32, squircle_n: f32, border_px: f32, top_rgb: u32, top_a: f32, bot_rgb: u32, bot_a: f32, brd_rgb: u32, brd_a: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glow(vk: u64, x: f32, y: f32, w: f32, h: f32, primary_rgb: u32, secondary_rgb: u32, intensity: f32, height_frac: f32, rim_strength: f32, focus_x: f32);
+extern "C" lib "grail_ui_vk" fn gui_vk_push_spinner(vk: u64, layer: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, phase_rad: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glyph(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, u0: f32, v0: f32, u1: f32, v1: f32, tex_id: u32, tint_rgb: u32, tint_a: f32, is_color: i32, nearest: i32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glass(vk: u64, desc: &mut VkGlassDesc);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_damage(vk: u64, x: i32, y: i32, w: u32, h: u32);
@@ -608,29 +609,17 @@ impl Window {
         self.card(rect, r, 2.0, 1.0, top_rgb, top_a, bot_rgb, bot_a, brd_rgb, brd_a);
     }
 
-    // Crisp TUI-exact 8-frame braille spinner (⠋⠙⠹⠸⠼⠴⠦⠧, 120 ms/frame), drawn directly
-    // as GPU subpixel dots (zero font fallback / zero glyph-atlas churn).
+    // Smooth 60 fps native GPU anti-aliased Liquid Glass comet-ring spinner.
     pub fn spinner(&self, x: i64, y: i64, rgb: u32, alpha: f64) {
         if alpha <= 0.01 { return; }
-        frame := ((ticks() / 120_000_000) % 8).u64();
-        mask: u32 = if frame == 0 { 0x0b }
-            else if frame == 1 { 0x19 }
-            else if frame == 2 { 0x39 }
-            else if frame == 3 { 0x38 }
-            else if frame == 4 { 0x3c }
-            else if frame == 5 { 0x34 }
-            else if frame == 6 { 0x26 }
-            else { 0x27 };
-        // Braille 6-dot layout: col0=(bit0,bit1,bit2), col1=(bit3,bit4,bit5)
-        for col in 2.u64() {
-            for row in 3.u64() {
-                bit := (col * 3 + row).u32();
-                lit := ((mask >> bit) & 1) != 0;
-                a := if lit { 0.95 * alpha } else { 0.11 * alpha };
-                dx := x + col.i64() * 3;
-                dy := y + row.i64() * 3;
-                self.pill(ui_geometry::Rect { x: dx, y: dy, w: 2, h: 2 }, rgb, a, rgb, a, 0, 0.0);
-            }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        phase := (((ticks() % 920_000_000).f64() / 920_000_000.0) * 6.28318530718).f32();
+        cx := (x.f32() + 4.5) * s;
+        cy := (y.f32() + 4.5) * s;
+        unsafe {
+            gui_vk_push_spinner(self.vk, self.layer, cx, cy, 4.4 * s, 1.6 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), phase);
         }
     }
 

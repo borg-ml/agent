@@ -260,15 +260,16 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if st.len() > 0 {
             scol: u32 = if row_app { GOLD } else if row_run { 0xf29a4b } else if row_wait { 0x5cc8fa } else { 0xff7b88 };
             sw := w.label_width(st, 12.0, 560.0) ?? 48;
-            pw := sw + 24;
+            pw := sw + (if row_run { 28.i64() } else { 24.i64() });
             px0 := right_edge - pw;
             w.pill(rect(px0, r.y + 11, pw, 22), scol, 0.14, scol, 0.08, scol, 0.34);
             if row_run {
                 w.spinner(px0 + 8, r.y + 17, scol, 0.96);
+                w.label(px0 + 22, r.y + 26, sw + 2, st, scol, 12.0, 560.0);
             } else {
                 w.pill(rect(px0 + 8, r.y + 19, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0);
+                w.label(px0 + 18, r.y + 26, sw + 2, st, scol, 12.0, 560.0);
             }
-            w.label(px0 + 18, r.y + 26, sw + 2, st, scol, 12.0, 560.0);
             right_edge -= pw + 12;
         }
         room := (right_edge - (r.x + 18)).max(80);
@@ -735,7 +736,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
             else if anim_active { app.wait_ms().min(14) }
             else if pulse_anim { app.wait_ms().min(33) }
-            else if spinner_anim { app.wait_ms().min(120) }
+            else if spinner_anim { app.wait_ms().min(16) }
             else { app.wait_ms() };
         if (pulse_anim || spinner_anim) && !app.dirty { app.dirty = true; }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };

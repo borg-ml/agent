@@ -305,9 +305,9 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                         if gm.status == borg_proto::TOOL_STATUS_PENDING { n_run += 1; n_pend += 1; }
                         tot_ms += gm.duration_ms;
                     }
-                    gst: u16 = if n_fail > 0 { borg_proto::TOOL_STATUS_FAILED }
-                        else if n_run > 0 && n_run == n_pend { borg_proto::TOOL_STATUS_PENDING }
+                    gst: u16 = if n_run > 0 && n_run == n_pend { borg_proto::TOOL_STATUS_PENDING }
                         else if n_run > 0 { borg_proto::TOOL_STATUS_RUNNING }
+                        else if n_fail > 0 { borg_proto::TOOL_STATUS_FAILED }
                         else { borg_proto::TOOL_STATUS_SUCCEEDED };
                     glbl := if n_act == 1 { "1 action".to_string() } else { f"{n_act} actions" };
                     gmeta := ui_transcript::format_duration(tot_ms);
@@ -1413,8 +1413,8 @@ impl Reader {
         generating := row.tool_status == borg_proto::TOOL_STATUS_PENDING;
         running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING || generating;
         if running {
-            w.spinner(cx + 1, y - 9, 0xf29a4b, fade);
-            cx += 13;
+            w.spinner(cx, y - 9, 0xf29a4b, fade);
+            cx += 14;
         } else {
             glyph := if failed { "!" } else { "✓" };
             gcol: u32 = if failed { 0xd96b77 } else { 0x7ea852 };
@@ -1479,7 +1479,7 @@ impl Reader {
         }
         if row.streaming_badge && cx + 64 < end_x {
             w.spinner(cx, y - 10, 0xf29a4b, fade);
-            w.label(cx + 11, y - 1, end_x - cx - 11, "responding", 0xa89ca1, 12.0, 480.0);
+            w.label(cx + 14, y - 1, end_x - cx - 11, "responding", 0xa89ca1, 12.0, 480.0);
         }
     }
 
@@ -1518,8 +1518,8 @@ impl Reader {
         running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING;
         cancelled := row.tool_status == borg_proto::TOOL_STATUS_CANCELLED;
         if generating || running {
-            w.spinner(cx + 1, y - 9, 0xf29a4b, fade);
-            cx += 13;
+            w.spinner(cx, y - 9, 0xf29a4b, fade);
+            cx += 14;
         } else {
             glyph := if failed { "!" } else if row.tool_expanded { "−" } else { "›" };
             gcol: u32 = if failed { 0xd96b77 } else if cancelled { 0xcfa03e } else { 0x655c61 };

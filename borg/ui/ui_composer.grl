@@ -119,7 +119,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             disp_col: u32 = if hov_st { 0xfaf4f1 } else { st_col };
             if is_run || !app.live {
                 w.spinner(cx, sy - 9, disp_col, 0.96);
-                cx += 11;
+                cx += 14;
             } else {
                 w.pill(rect(cx, sy - 7, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
                 cx += 10;
