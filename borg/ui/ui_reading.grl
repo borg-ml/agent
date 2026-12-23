@@ -366,7 +366,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
     }
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image".to_string() } else { msg.text.to_string() };
-        rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, inspect: msg.image_rows > 1, .. });
+        rows.push(Row { code: false, block: msg.block_id, start: 0, text: caption, heading: true, user: false, inspect: msg.image_rows > 1, tint: 0x9b9095, .. });
         if msg.image_rows == 1 { return; }
         for i in msg.image_rows {
             rows.push(Row { code: false, block: msg.block_id, start: i + 1, text: "".to_string(), heading: false, user: false, picture: true, .. });
@@ -1417,16 +1417,13 @@ impl Reader {
             w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x6b6166, 12.0, 450.0);
             end_x -= mw + 16;
         }
-        failed := row.tool_status == borg_proto::TOOL_STATUS_FAILED;
         generating := row.tool_status == borg_proto::TOOL_STATUS_PENDING;
         running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING || generating;
         if running {
             w.spinner(cx, y - 9, 0xf29a4b, fade);
             cx += 14;
         } else {
-            glyph := if failed { "!" } else { "✓" };
-            gcol: u32 = if failed { 0xd96b77 } else { 0x7ea852 };
-            w.label(cx, y, 14, glyph, gcol, 12.5, 650.0);
+            w.label(cx, y, 14, "✓", 0x7ea852, 12.5, 650.0);
             cx += 14;
         }
         if row.tool_name.len() > 0 && cx < end_x {
@@ -1439,10 +1436,6 @@ impl Reader {
             rw := w.label_width(rlbl, 12.0, 520.0) ?? 64;
             w.label(cx, y, (end_x - cx).min(rw + 4), rlbl, 0xd99048, 12.0, 520.0);
             cx += rw + 8;
-        } else if failed && cx + 42 < end_x {
-            fw := w.label_width("·  failed", 12.0, 520.0) ?? 48;
-            w.label(cx, y, (end_x - cx).min(fw + 4), "·  failed", 0xd96b77, 12.0, 520.0);
-            cx += fw + 8;
         }
         if row.tool_summary.len() > 0 && cx + 36 < end_x {
             w.label(cx, y, end_x - cx, &row.tool_summary, 0x73696e, 11.5, 450.0);
@@ -1983,7 +1976,8 @@ impl Reader {
                     label: i64 = if row.html { 120 } else if row.source || row.inspect { 56 } else { 0 };
                     w.label(left, y, width - label, &row.text, tint, 12.5, 600.0);
                     if label > 0 {
-                        w.label(left + width - label, y, label, action, 0xf27d24, 12.5, 550.0);
+                        act_col: u32 = if row.inspect { if row_hov { 0xc8bfc3 } else { 0x8f8489 } } else { 0xf27d24 };
+                        w.label(left + width - label, y, label, action, act_col, 12.5, 550.0);
                     }
                 }
             } else if Some(v) := &row.visual {
