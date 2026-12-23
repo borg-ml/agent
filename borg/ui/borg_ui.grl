@@ -58,20 +58,6 @@ fn settings_button(width: i64) -> ui_geometry::Rect {
 }
 
 // Clean vector Settings gear/cog icon (no font glyph dependency, razor-sharp at any DPI)
-fn draw_cog_icon(w: &ui_window::Window, cx: i64, cy: i64, col: u32, bg: u32) {
-    // 4 axial teeth (N/S/E/W)
-    w.card(rect(cx - 1, cy - 7, 2, 14), 1.0, 2.0, 0.0, col, 0.95, col, 0.95, 0, 0.0);
-    w.card(rect(cx - 7, cy - 1, 14, 2), 1.0, 2.0, 0.0, col, 0.95, col, 0.95, 0, 0.0);
-    // 4 diagonal teeth
-    w.pill(rect(cx - 6, cy - 6, 3, 3), col, 0.92, col, 0.92, 0, 0.0);
-    w.pill(rect(cx + 3, cy - 6, 3, 3), col, 0.92, col, 0.92, 0, 0.0);
-    w.pill(rect(cx - 6, cy + 3, 3, 3), col, 0.92, col, 0.92, 0, 0.0);
-    w.pill(rect(cx + 3, cy + 3, 3, 3), col, 0.92, col, 0.92, 0, 0.0);
-    // Gear body + hollow hub
-    w.pill(rect(cx - 5, cy - 5, 10, 10), col, 0.98, col, 0.98, 0, 0.0);
-    w.pill(rect(cx - 2, cy - 2, 4, 4), bg, 1.0, bg, 1.0, 0, 0.0);
-}
-
 fn search_trigger(width: i64) -> ui_geometry::Rect {
     if width < 920 { return rect(0, 0, 0, 0); }
     w: i64 = 240;
@@ -355,7 +341,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if set_b.w > 0 {
             hov_set := !settings.open && has_ptr && ui_geometry::contains(set_b, px.i64(), py.i64());
             w.pill(set_b, 0xffffff, if hov_set { 0.14 } else { 0.05 }, 0xffffff, if hov_set { 0.09 } else { 0.03 }, 0xffffff, if hov_set { 0.28 } else { 0.11 });
-            draw_cog_icon(w, set_b.x + set_b.w / 2, set_b.y + set_b.h / 2, if hov_set { 0xfaf4f1 } else { 0xc4b9be }, 0x1b161a);
+            w.cog_icon((set_b.x + set_b.w / 2).f64(), (set_b.y + set_b.h / 2).f64(), 7.8, if hov_set { 0xfaf4f1 } else { 0xb5aab0 }, if hov_set { 0.98 } else { 0.86 });
             w.describe(.Button, "Settings (Ctrl+,)", "", false, set_b.x, set_b.y, set_b.w, set_b.h);
         }
         acc_b := accounts_button(width);
@@ -820,7 +806,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if hov_act {
                         w.pill(hdr_actions_rect, 0xffffff, 0.11, 0xffffff, 0.07, 0xffffff, 0.22);
                     }
-                    draw_cog_icon(w, ax0 + 14, 33, if hov_act { 0xfaf4f1 } else { 0xa3989d }, 0x1b161a);
+                    w.cog_icon(ax0.f64() + 14.0, 33.0, 7.8, if hov_act { 0xfaf4f1 } else { 0xb5aab0 }, if hov_act { 0.98 } else { 0.86 });
                     w.describe(.Button, "Settings (Ctrl+,)", "", false, ax0, 19, 28, 28);
                     right_cursor = ax0 - 8;
                 }
