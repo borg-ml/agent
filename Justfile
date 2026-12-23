@@ -65,6 +65,16 @@ release-minor version="":
 install:
     ./borg/tools/build.sh install --release
 
+# Build and atomically install `borg-ui` into ~/.local/bin (running windows hot-reload automatically).
+gui:
+    ./borg/tools/build.sh gui --release
+
+alias ui := gui
+
+# Fast incremental dev build + atomic install of `borg-ui`.
+gui-dev:
+    ./borg/tools/build.sh gui
+
 # Aliases kept for scripts that call `just cli` / `just cli-dev`.
 cli: install
 

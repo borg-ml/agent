@@ -240,8 +240,34 @@ case "$cmd" in
       echo "Installed $pydir/dictation-install.py"
     fi
     ;;
+  gui)
+    ensure_native_dist
+    rel_flags=()
+    prefix=""
+    for arg in "$@"; do
+      if [ "$arg" = "--release" ]; then
+        rel_flags+=(--release)
+      elif [ -z "$prefix" ]; then
+        prefix="$arg"
+      fi
+    done
+    prefix="${prefix:-$HOME/.local}"
+    bindir="$prefix/bin"
+    mkdir -p "$bindir" "$BORG_OUT_DIR"
+    gui_dir="${GRAIL_UI_DIR:-$HOME/grail-ui}"
+    gfx_dir="${GRAIL_GRAPHICS_LIB_DIR:-$HOME/grail/.work/graphics}"
+    if [ "$(uname -s)" != "Linux" ] || [ ! -f "$BORG_DIR/ui/borg_ui.grl" ] || [ ! -d "$gui_dir/src" ] || [ ! -d "$gfx_dir" ]; then
+      echo "borg-ui requires Linux, $gui_dir/src, and $gfx_dir" >&2
+      exit 1
+    fi
+    echo "=== BUILD borg-ui (${rel_flags[*]:-dev}) ==="
+    GRAIL_UI_DIR="$gui_dir"     GRAIL_GRAPHICS_LIB_DIR="$gfx_dir"     BORG_NATIVE_LIB="$REPO_ROOT/native/dist/lib"     "$GRAIL_COMPILER" build --cache "${rel_flags[@]}"       --module-root "$BORG_DIR/ui"       --module-root "$BORG_DIR/src/core"       --module-root "$BORG_DIR/src/ffi"       --module-root "$BORG_DIR/src/net"       --module-root "$BORG_DIR/src/client"       --module-root "$BORG_DIR/src/tui"       --module-root "$gui_dir/src"       --module-root "$gui_dir/access/src"       --module-root "$gui_dir/text/src"       -o "$BORG_OUT_DIR/borg-ui" "$BORG_DIR/ui/borg_ui.grl"
+    install -m 0755 "$BORG_OUT_DIR/borg-ui" "$bindir/borg-ui.new"
+    mv -f "$bindir/borg-ui.new" "$bindir/borg-ui"
+    echo "Installed $bindir/borg-ui"
+    ;;
   *)
-    echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|install [--release] [PREFIX]}" >&2
+    echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|gui [--release] [PREFIX]|install [--release] [PREFIX]}" >&2
     exit 2
     ;;
 esac
