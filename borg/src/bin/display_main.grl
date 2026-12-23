@@ -11,7 +11,7 @@ use display_compositor;
 use display_control;
 use process;
 
-const VERSION: string = "0.28.7";
+const VERSION: string = "0.28.8";
 
 const PR_SET_PDEATHSIG: i32 = 1;
 const SIGHUP: i32 = 1;

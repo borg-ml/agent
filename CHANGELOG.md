@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.7)
+## Unreleased (since 0.28.8)
+
+## 0.28.8 (2026-12-23)
 - Redesigned `borg-ui`'s fullscreen tool inspector (`borg_ui.grl`, `ui_reading.grl`) and composer image-attachment chip (`ui_composer.grl`): removed the nested orange Back pill, redundant second title header, harsh divider, and clipped `13.5 px`-measured code boxes in favor of a borderless `‹ Back | Title` glass pill, quiet Title-Case section headers with right-aligned hover-only `Copy`, exact `14.0 px` mono wrapping with `16 px` padding, and a smoked dark glass `[paperclip] PNG  W×H · KB  ×` attachment pill.
 - Matched `borg-ui`'s `% context left` and Context popover readout to `borg-tui` (`ui_sessions.grl`, `ui_composer.grl`, `ui_picker.grl`): compute remaining percentage against `context_limit` (compaction budget, e.g. Gemini's 45% proactive threshold) using `context_used.max(context_budget_used)` instead of raw `context_max`.
 
