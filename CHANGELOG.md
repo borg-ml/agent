@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.4)
+## Unreleased (since 0.28.5)
+
+## 0.28.5 (2026-12-23)
 - Promoted `borg-ui` (native Wayland + Vulkan Liquid Glass GUI) and `borg-tui` (TUI) to twin first-class release interfaces with GUI listed first: added `--version` to `borg-ui`, bundled `borg-ui` + `borg-tui` + portable `borg-ui.desktop` & Borg icons into Linux GitHub release tarballs (`scripts/release.sh`, `borg/tools/build.sh`), wired `borg-ui` + desktop entry into `borg update` and `scripts/install.sh`, and updated Grail 0.9 CI checks (`borg_client.grl`, `client_capnp.grl`, `tools/gen_capnp.py`, `proto/test_proto.py`).
 - Restored visible curved-bevel optical refraction, convex magnification, crisp crystal lip clarity, and subtle prismatic RGB dispersion in Liquid Glass (`liquid_glass.frag`, `ui_glass.grl`) while preserving the 3D curved lens edge, and moved header text dissolve to `10..26 px` so scrolling content refracts through the full lens.
 - Replaced the blocky rectangle settings cog in `borg-ui` with a crisp antialiased GPU SDF outline gear icon (`kind == 8` in `ui_quad.frag`, transparent hollow center), and upgraded running tool/action sweeps from a white flash to the warm orange-to-gold sunburst gradient.

@@ -74,7 +74,7 @@ use rt_durable::DurableStore;
 
 extern "C" lib "c" as "gethostname" fn c_gethostname(buf: &mut [u8]) -> i32;
 
-pub const VERSION: string = "0.28.4";
+pub const VERSION: string = "0.28.5";
 const HEARTBEAT_MS: u64 = 15000;
 const INITIAL_CREDIT: u64 = 4194304;
 const APPROVAL_TTL_MS: u64 = 120000;
@@ -28413,13 +28413,15 @@ fn partial_json_str(raw: &[u8], key: &[u8], max_bytes: u64) -> (bool, string) {
     mut i: u64 = 0;
     n := raw.len();
     // Skip leading whitespace and opening '{'
-    while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'') || (raw[i] == b'
+    while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'
+') || (raw[i] == b'
 ')) { i += 1; }
     if (i >= n) || (raw[i] != b'{') { return (false, "".to_string()); }
     i += 1;
     mut depth: i64 = 1;
     while i < n {
-        while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'') || (raw[i] == b'
+        while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'
+') || (raw[i] == b'
 ') || (raw[i] == b',')) { i += 1; }
         if i >= n { break; }
         if (depth == 1) && (raw[i] == b'"') {
@@ -28431,11 +28433,13 @@ fn partial_json_str(raw: &[u8], key: &[u8], max_bytes: u64) -> (bool, string) {
             if i >= n { break; }
             kslice := raw[kstart..i];
             i += 1; // skip closing '"'
-            while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'') || (raw[i] == b'
+            while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'
+') || (raw[i] == b'
 ')) { i += 1; }
             if (i >= n) || (raw[i] != b':') { continue; }
             i += 1;
-            while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'') || (raw[i] == b'
+            while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'
+') || (raw[i] == b'
 ')) { i += 1; }
             if i >= n { break; }
             matched := kslice == key;
@@ -28454,7 +28458,8 @@ fn partial_json_str(raw: &[u8], key: &[u8], max_bytes: u64) -> (bool, string) {
                         if matched && (out.len() < max_bytes) {
                             if esc == b'n' { out.push(b'
 '); }
-                            else if esc == b'r' { out.push(b''); }
+                            else if esc == b'r' { out.push(b'
+'); }
                             else if esc == b't' { out.push(b'	'); }
                             else if esc == b'"' { out.push(b'"'); }
                             else if esc == b'\\' { out.push(b'\\'); }
