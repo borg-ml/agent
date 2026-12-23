@@ -117,16 +117,6 @@ impl Message {
         self.tool_input.len() > 0 || self.tool_output.len() > 0 || self.text.len() > 0
     }
 
-    // Reader offsets reserve zero for a heading, then count bytes from one.
-    pub fn fragment(&self, offset: u64) -> u64 {
-        mut lo: u64 = 0;
-        mut hi := self.cuts.len();
-        while lo < hi {
-            mid := lo + (hi - lo) / 2;
-            if self.cuts[mid] < offset { lo = mid + 1; } else { hi = mid; }
-        }
-        lo
-    }
 }
 
 // A daemon goal notice is `Goal <status>: <objective>`; return its status label and objective.

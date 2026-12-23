@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed `borg-ui` scrolling lockups and ping-pong jumps across Plan, Compaction, Goal, and action-group blocks by replacing byte-offset anchor matching with exact `(block, part, part_row)` row indexing, preserving anchors on the `above` fast-path, fixing spring wheel timestamp initialization, and lowering action-group scroll stall thresholds.
+- Replaced the full-width `borg-ui` reading header bar with a compact floating Liquid Glass back pill on the top-left and moved the clickable workspace `~/path` and redesigned 6-tooth Settings cog to the right side of the bottom status strip alongside the refined minimal outline mic icon.
+
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 

@@ -721,7 +721,7 @@ impl Window {
         s := self.scale.f32();
         (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
         unsafe {
-            gui_vk_push_icon(self.vk, self.layer, 8, cx.f32() * s, cy.f32() * s, radius.f32() * s, 1.30 * s,
+            gui_vk_push_icon(self.vk, self.layer, 8, cx.f32() * s, cy.f32() * s, radius.f32() * s, 1.35 * s,
                 clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
         }
     }

@@ -12,13 +12,13 @@ use net_tunnel;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
-const TOP_Y: i64 = 62;
+const TOP_Y: i64 = 54;
 const TAIL_PAD: i64 = 18;
 const ACTION_VIEWPORT_MAX: u64 = 8;
 const PI_PREVIEW_LINES: u64 = 10;
 
 struct Row {
-    block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
+    block: u64, start: u64, part: u64 = 0, part_row: u64 = 0, text: string, heading: bool, user: bool, code: bool,
     h: i64 = 24,
     spacer: bool = false,
     md_heading: bool = false,
@@ -162,12 +162,12 @@ pub struct Reader {
     pub focused_tool: u64 = 0,
     tool_return_follow: bool = true,
     tool_return_block: u64 = 0,
-    tool_return_offset: u64 = 0,
+    tool_return_part: u64 = 0,
     tool_return_row_idx: u64 = 0,
     tool_return_shift: i64 = 0,
     inspector_total: u64 = 0,
     block: u64 = 0,
-    offset: u64 = 0,
+    anchor_part: u64 = 0,
     row_idx: u64 = 0,
     jump_since_ns: u64 = 0,
     revision: u64 = 0,
@@ -335,6 +335,15 @@ fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, w
 }
 
 fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], stream_tools: bool) {
+    start_n := rows.len();
+    append_inner(rows, w, t, idx, part, width, collapsed, scrolls, stream_tools);
+    for k in start_n..rows.len() {
+        rows[k].part = part;
+        rows[k].part_row = k - start_n;
+    }
+}
+
+fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], stream_tools: bool) {
     msg := t.view(idx);
     if msg.language == "compaction" {
         if msg.level == 99 { return; }
@@ -1346,14 +1355,14 @@ impl Reader {
         if self.focused_tool == 0 {
             self.tool_return_follow = self.follow;
             self.tool_return_block = self.block;
-            self.tool_return_offset = self.offset;
+            self.tool_return_part = self.anchor_part;
             self.tool_return_row_idx = self.row_idx;
             self.tool_return_shift = self.shift;
         }
         self.focused_tool = block_id;
         self.follow = running;
         self.block = block_id;
-        self.offset = 0;
+        self.anchor_part = 0;
         self.row_idx = 0;
         self.shift = 0;
         self.px_delta = 0;
@@ -1370,7 +1379,7 @@ impl Reader {
         self.inspector_total = 0;
         self.follow = self.tool_return_follow;
         self.block = self.tool_return_block;
-        self.offset = self.tool_return_offset;
+        self.anchor_part = self.tool_return_part;
         self.row_idx = self.tool_return_row_idx;
         self.shift = self.tool_return_shift;
         self.px_delta = 0;
@@ -1409,14 +1418,14 @@ impl Reader {
                 self.interrupt();
                 now_ns := ui_window::ticks();
                 if self.group_wheel_head != hit_head
-                    || now_ns.saturating_sub(self.group_wheel_ns) > 300_000_000
+                    || now_ns.saturating_sub(self.group_wheel_ns) > 900_000_000
                     || (self.group_wheel_accum * delta < 0.0) {
                     self.group_wheel_accum = 0.0;
                 }
                 self.group_wheel_head = hit_head;
                 self.group_wheel_ns = now_ns;
                 self.group_wheel_accum += delta;
-                thresh := 0.65;
+                thresh := 0.35;
                 mut steps: i64 = 0;
                 if self.group_wheel_accum >= thresh {
                     steps = (self.group_wheel_accum / thresh).floor().i64().clamp(1, 3);
@@ -1447,7 +1456,7 @@ impl Reader {
                             loc := t.locate(self.block).min(t.len() - 1);
                             if is_tool_msg(t.view(loc)) && group_head_block(t, loc) == hit_head {
                                 self.block = hit_head;
-                                self.offset = 0;
+                                self.anchor_part = 0;
                                 self.row_idx = 0;
                                 self.shift = 0;
                             }
@@ -1470,13 +1479,13 @@ impl Reader {
             self.interrupt();
             return self.move_pixels(pixels);
         }
-        if !self.moving() { self.last = ui_window::ticks(); }
+        if !self.spring.active() { self.last = ui_window::ticks(); }
         self.spring.push(pixels);
-        false
+        true
     }
 
     pub fn animate(&mut self) -> bool {
-        if !self.moving() { return false; }
+        if !self.spring.active() { return false; }
         now := ui_window::ticks();
         dt := (now - self.last).f64() / 1000000000.0;
         self.last = now;
@@ -1644,7 +1653,7 @@ impl Reader {
         }
         start := index.u64().min(batch.len() - 1);
         self.block = msg.block_id;
-        self.offset = 0;
+        self.anchor_part = 0;
         self.row_idx = start;
 
         mut ab_from := start;
@@ -1691,10 +1700,39 @@ impl Reader {
         mut at := if self.follow { t.len() - 1 } else { t.locate(self.block).min(t.len() - 1) };
         mut batch := []Row();
         msg := t.view(at);
-        mut part := if (msg.language != "notice") && (msg.language != "compaction") && (msg.detail.len() > 0) && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
+        mut part := if self.follow { msg.last_part() } else { self.anchor_part.min(msg.last_part()) };
         append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
         mut last := at;
         mut tail := part;
+        if !self.follow && batch.len() == 0 {
+            // Anchor block currently renders 0 rows (e.g., hidden tool inside a scrolled/collapsed group
+            // or superseded compaction row). Step to the nearest rendered block without jumping erratically.
+            mut found := false;
+            while batch.len() == 0 {
+                if tail < t.view(last).last_part() { tail += 1; }
+                else if last + 1 < t.len() { last += 1; tail = 0; }
+                else { break; }
+                at = last;
+                part = tail;
+                append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
+                if batch.len() > 0 { found = true; }
+            }
+            if !found {
+                at = t.locate(self.block).min(t.len() - 1);
+                part = self.anchor_part.min(t.view(at).last_part());
+                last = at;
+                tail = part;
+                while batch.len() == 0 && (at > 0 || part > 0) {
+                    if part > 0 { part -= 1; }
+                    else { at -= 1; part = t.view(at).last_part(); }
+                    last = at;
+                    tail = part;
+                    append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
+                }
+            }
+            self.row_idx = 0;
+            self.shift = 0;
+        }
 
         // Prepend messages if following and batch height doesn't yet fill viewport + header buffer
         if self.follow {
@@ -1725,14 +1763,7 @@ impl Reader {
             index = si;
             self.shift = if acc > content_h { acc - content_h } else { 0 };
         } else {
-            if self.offset == 0 {
-                index = if batch.len() > 0 { self.row_idx.min(batch.len() - 1).i64() } else { 0 };
-            } else {
-                index = 0;
-                for i in batch.len() {
-                    if batch[i].start <= self.offset { index = i.i64(); }
-                }
-            }
+            index = if batch.len() > 0 { self.row_idx.min(batch.len() - 1).i64() } else { 0 };
         }
 
         // Apply row steps (Up/Down/PageUp/PageDown/focus)
@@ -1825,6 +1856,17 @@ impl Reader {
         if at_end && vis_h <= content_h {
             self.follow = true;
             self.interrupt();
+            mut total_bh: i64 = 0;
+            for r in &batch { total_bh += r.h; }
+            while total_bh < content_h + 80 && (at > 0 || part > 0) {
+                if part > 0 { part -= 1; }
+                else { at -= 1; part = t.view(at).last_part(); }
+                mut previous := []Row();
+                append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
+                for r in &previous { total_bh += r.h; }
+                for r in batch { previous.push(r); }
+                batch = previous;
+            }
             mut acc: i64 = 0;
             mut si: i64 = batch.len().i64();
             while si > 0 && acc < content_h {
@@ -1839,25 +1881,15 @@ impl Reader {
 
         if batch.len() == 0 {
             self.block = 0;
-            self.offset = 0;
+            self.anchor_part = 0;
             self.row_idx = 0;
             self.shift = 0;
             return;
         }
         start := index.u64().min(batch.len() - 1);
         self.block = batch[start].block;
-        self.offset = batch[start].start;
-        if self.offset == 0 {
-            mut ri: u64 = 0;
-            mut back := start;
-            while back > 0 && batch[back - 1].block == self.block && batch[back - 1].start == 0 {
-                back -= 1;
-                ri += 1;
-            }
-            self.row_idx = ri;
-        } else {
-            self.row_idx = 0;
-        }
+        self.anchor_part = batch[start].part;
+        self.row_idx = batch[start].part_row;
 
         // Collect preceding rows (up to ~72px) into self.above and visible rows into self.rows
         mut ab_from := start;
@@ -1898,7 +1930,8 @@ impl Reader {
                 if !self.visible() {
                     self.shift = 0;
                     self.block = m.block_id;
-                    self.offset = 0;
+                    self.anchor_part = 0;
+                    self.row_idx = 0;
                     self.width = 0;
                 }
                 return;
@@ -1924,7 +1957,7 @@ impl Reader {
             if self.rows[i].block == block { self.step = -i.i64(); break; }
         }
         self.block = block;
-        self.offset = 0;
+        self.anchor_part = 0;
         self.row_idx = 0;
         self.follow = false;
     }
@@ -2167,12 +2200,12 @@ impl Reader {
         self.interrupt();
         if self.focused_tool != 0 && self.inspector_total > 0 {
             self.row_idx = ((self.inspector_total - 1).f64() * frac).round().u64().min(self.inspector_total - 1);
-            self.offset = 0;
+            self.anchor_part = 0;
             self.shift = 0;
         } else {
             idx := ((t.len() - 1).f64() * frac).round().u64().min(t.len() - 1);
             self.block = t.view(idx).block_id;
-            self.offset = 0;
+            self.anchor_part = 0;
             self.row_idx = 0;
             self.shift = 0;
         }
@@ -2771,7 +2804,11 @@ impl Reader {
         if self.step == 0 && self.px_delta != 0 && self.revision == t.revision &&
             self.width == width && self.scale == w.scale && self.height == height && self.rows.len() > 0 {
             np := self.shift + self.px_delta;
-            if !self.follow && np >= 0 && np < self.rows[0].h {
+            mut total_rh: i64 = 0;
+            if self.px_delta > 0 {
+                for r in &self.rows { total_rh += r.h; }
+            }
+            if !self.follow && np >= 0 && np < self.rows[0].h && (self.px_delta < 0 || total_rh - np > (height - TAIL_PAD).max(24)) {
                 self.shift = np;
                 self.px_delta = 0;
             } else if self.px_delta < 0 && self.above.len() > 0 && np < 0 {
@@ -2804,8 +2841,8 @@ impl Reader {
                     self.px_delta = 0;
                     self.follow = false;
                     self.block = self.rows[0].block;
-                    self.offset = self.rows[0].start;
-                    self.row_idx = 0;
+                    self.anchor_part = self.rows[0].part;
+                    self.row_idx = self.rows[0].part_row;
                 }
             }
         }
@@ -2836,7 +2873,7 @@ impl Reader {
         // Single continuous transcript pass from y=12..bottom so content runs seamlessly behind the
         // Liquid Glass header lip (visible curved refraction + smooth edge dissolve y=54..72!)
         // while keeping bottom card borders completely unclipped above the composer UI.
-        w.clip_rows(12, (bottom - 12).max(1));
+        w.clip_rows(0, bottom.max(1));
 
         // Pass 1: Track bounded scrollable action boxes (spanning expanded & Pi-stream rows too) & draw subtle Code/Output surfaces
         mut bi: u64 = 0;

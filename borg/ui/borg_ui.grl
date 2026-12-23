@@ -111,18 +111,6 @@ fn truncate_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f6
     f"{prefix}…"
 }
 
-fn short_cwd(cwd: &str) -> string {
-    home := host::env("HOME");
-    if home.len() > 1 && cwd.bytes().len() >= home.len() && cwd.bytes()[0..home.len()] == home[..] {
-        if cwd.bytes().len() == home.len() { return "~".to_string(); }
-        if cwd.bytes()[home.len()] == 47 {
-            rest := cwd.bytes()[home.len()..].to_str() ?? "";
-            return f"~{rest}";
-        }
-    }
-    cwd.to_string()
-}
-
 fn demo_mode_override() -> ui_glass::Mode? {
     v := host::env("BORG_UI_DEMO_MODE");
     if v.len() == 0 { return None; }
@@ -330,11 +318,11 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if has_app {
             w.label(r.x + 18, r.y + 46, r.w - 36, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
         } else if split {
-            cwd_s := short_cwd(&row.cwd);
+            cwd_s := ui_composer::short_cwd(&row.cwd);
             sub := if row.model.len() > 0 { f"{cwd_s}   ·   {row.model}" } else { cwd_s };
             w.label(r.x + 18, r.y + 48, r.w - 36, &sub, MUTED, 12.0, 400.0);
         } else {
-            cwd_s := short_cwd(&row.cwd);
+            cwd_s := ui_composer::short_cwd(&row.cwd);
             sub := if row.model.len() > 0 { f"{cwd_s}   ·   {row.model}" } else { cwd_s };
             w.label(r.x + 18, r.y + 43, r.w - 36, &sub, MUTED, 11.5, 400.0);
             p_line := clean_one_line(&row.prompt, 140);
@@ -380,7 +368,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         pt := truncate_ellipsis(w, &srow.title, inner_w, 15.5, 600.0);
         w.label(inner_x, cy, inner_w, &pt, TEXT, 15.5, 600.0);
         cy += 22;
-        scwd := short_cwd(&srow.cwd);
+        scwd := ui_composer::short_cwd(&srow.cwd);
         sage := format_age(srow.updated_ms, now_ms);
         mut meta_s := scwd;
         if srow.model.len() > 0 { meta_s.append(&f"  ·  {srow.model}"); }
@@ -473,7 +461,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if set_b.w > 0 {
             hov_set := !settings.open && has_ptr && ui_geometry::contains(set_b, px.i64(), py.i64());
             w.pill(set_b, 0xffffff, if hov_set { 0.14 } else { 0.05 }, 0xffffff, if hov_set { 0.09 } else { 0.03 }, 0xffffff, if hov_set { 0.28 } else { 0.11 });
-            w.cog_icon((set_b.x + set_b.w / 2).f64(), (set_b.y + set_b.h / 2).f64(), 7.8, if hov_set { 0xfaf4f1 } else { 0xb5aab0 }, if hov_set { 0.98 } else { 0.86 });
+            w.cog_icon((set_b.x + set_b.w / 2).f64(), (set_b.y + set_b.h / 2).f64(), 8.4, if hov_set { 0xfaf4f1 } else { 0xb5aab0 }, if hov_set { 0.98 } else { 0.86 });
             w.describe(.Button, "Settings (Ctrl+,)", "", false, set_b.x, set_b.y, set_b.w, set_b.h);
         }
         acc_b := accounts_button(width);
@@ -685,9 +673,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut settings := ui_settings::new();
     mut last_hover_key: u64 = 0;
     mut back_rect := rect(0, 0, 0, 0);
-    mut title_rect := rect(0, 0, 0, 0);
-    mut path_rect := rect(0, 0, 0, 0);
-    mut hdr_actions_rect := rect(0, 0, 0, 0);
     mut hdr_review_rect := rect(0, 0, 0, 0);
     mut hdr_reload_rect := rect(0, 0, 0, 0);
     boot_stamp := ui_window::exe_stamp();
@@ -897,11 +882,34 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if drafts[draft].composing() { drafts[draft].cancel(); }
                 }
 
-                // ---- Liquid Glass Pass: floating capsule header (R=23, n=2) + floating composer dock ----
+                // ---- Liquid Glass Pass: minimal floating top-left back pill + floating composer dock ----
                 (px, py) := w.pointer_pos();
-                hdr_r := rect(16, 10, width - 32, 46);
-                hover_hdr := px > 0.0 && py > 0.0 && py <= 76.0;
-                w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(58.0), if hover_hdr { 0.30 } else { 0.0 });
+                has_ptr := px > 0.0 && py > 0.0;
+                in_tool := reader.focused_tool != 0;
+                mut pill_title := "".to_string();
+                if in_tool {
+                    ti := app.transcript.locate(reader.focused_tool);
+                    if ti < app.transcript.len() && app.transcript.view(ti).block_id == reader.focused_tool {
+                        tm := app.transcript.view(ti);
+                        pill_title = if tm.tool_summary.len() > 0 { f"{tm.tool_name}  ·  {tm.tool_summary}" }
+                            else if tm.tool_name.len() > 0 { tm.tool_name.to_string() }
+                            else { tm.detail.to_string() };
+                    }
+                } else if app.focused_subagent {
+                    pill_title = f"{app.focused_agent_name}  ·  subagent";
+                }
+                back_btn_w: i64 = if in_tool { 72 } else if app.focused_subagent { 92 } else { 36 };
+                mut pill_w: i64 = back_btn_w;
+                mut pill_t_show := "".to_string();
+                if pill_title.len() > 0 {
+                    max_tw := ((width - 180).min(380)).max(80);
+                    pill_t_show = truncate_ellipsis(w, &pill_title, max_tw, 13.5, 520.0);
+                    ptw := w.label_width(&pill_t_show, 13.5, 520.0) ?? 0;
+                    if ptw > 0 { pill_w = back_btn_w + 10 + ptw + 14; }
+                }
+                hdr_r := rect(16, 12, pill_w, 36);
+                hover_hdr := has_ptr && ui_geometry::contains(hdr_r, px.i64(), py.i64());
+                w.glass(hdr_r, 18.0, 2.0, ui_glass::sheet(), px, py, if hover_hdr { 0.45 } else { 0.0 });
 
                 if chat > 0 {
                     if editing {
@@ -911,44 +919,44 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                 }
 
-                // ---- Layer 1: Concentric floating header (Sessions · Title · Path · Actions) ----
+                // ---- Layer 1: Minimal floating top-left navigation pill + transient alert chips ----
                 w.set_layer(1);
-                has_ptr := px > 0.0 && py > 0.0;
-                in_tool := reader.focused_tool != 0;
-                back_lbl := if in_tool { "‹  Back" } else if app.focused_subagent { "‹  Director" } else { "‹  Sessions" };
-                back_rect = rect(24, 18, if in_tool { 78 } else if app.focused_subagent { 98 } else { 96 }, 30);
+                back_rect = if pill_t_show.len() > 0 { rect(20, 15, back_btn_w - 4, 30) } else { hdr_r };
                 hov_back := !app.pending && has_ptr && ui_geometry::contains(back_rect, px.i64(), py.i64());
                 if in_tool {
                     w.pill(back_rect, 0xf27d24, if hov_back { 0.28 } else { 0.16 }, 0xdc6418, if hov_back { 0.18 } else { 0.10 }, 0xffb870, if hov_back { 0.60 } else { 0.38 });
-                    w.label(34, 38, 68, back_lbl, if hov_back { 0xffffff } else { 0xffdec0 }, 14.0, 560.0);
+                    w.label(back_rect.x + 10, 35, back_rect.w - 12, "‹  Back", if hov_back { 0xffffff } else { 0xffdec0 }, 13.5, 560.0);
                 } else if app.focused_subagent {
                     w.pill(back_rect, 0x9e7bff, if hov_back { 0.28 } else { 0.16 }, 0x6f4ad8, if hov_back { 0.18 } else { 0.10 }, 0xc8b5ff, if hov_back { 0.56 } else { 0.36 });
-                    w.label(34, 38, 88, back_lbl, if hov_back { 0xffffff } else { 0xe9dcff }, 14.0, 560.0);
+                    w.label(back_rect.x + 10, 35, back_rect.w - 12, "‹  Director", if hov_back { 0xffffff } else { 0xe9dcff }, 13.5, 560.0);
                 } else {
                     if hov_back {
-                        w.pill(back_rect, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22);
+                        w.pill(rect(hdr_r.x + 2, hdr_r.y + 2, hdr_r.w - 4, hdr_r.h - 4), 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22);
                     }
-                    w.label(34, 38, 86, back_lbl, if hov_back { 0xffffff } else { 0xcac0c4 }, 14.0, 520.0);
+                    cw_b := w.label_width("‹", 20.0, 500.0) ?? 8;
+                    bx_ch := hdr_r.x + (hdr_r.w - cw_b) / 2 - 1;
+                    w.label(bx_ch, 36, cw_b + 4, "‹", if hov_back { 0xffffff } else { 0xd4cacf }, 20.0, 500.0);
+                }
+                if pill_t_show.len() > 0 {
+                    tx_p := hdr_r.x + back_btn_w + 8;
+                    w.label(tx_p, 35, hdr_r.x + hdr_r.w - tx_p - 12, &pill_t_show, TEXT, 13.5, 520.0);
                 }
                 w.describe(.Button, if in_tool { "Back to transcript" } else if app.focused_subagent { "Back to Director" } else { "Sessions" }, "", false, back_rect.x, back_rect.y, back_rect.w, back_rect.h);
 
-                mut right_cursor := (width - 16) - 9;
-                path_rect = rect(0, 0, 0, 0);
-                hdr_actions_rect = rect(0, 0, 0, 0);
+                mut right_cursor := width - 16;
                 hdr_review_rect = rect(0, 0, 0, 0);
                 hdr_reload_rect = rect(0, 0, 0, 0);
-                title_rect = rect(0, 0, 0, 0);
 
                 // Deferred hot-reload pill when a newer binary is on disk while busy
-                if update_ready && right_cursor > 260 {
+                if update_ready && right_cursor > hdr_r.x + hdr_r.w + 90 {
                     rlbl := "Reload";
                     rlw := (w.label_width(rlbl, 12.5, 580.0) ?? 44) + 24;
                     rx0 := right_cursor - rlw;
-                    hdr_reload_rect = rect(rx0, 19, rlw, 28);
+                    hdr_reload_rect = rect(rx0, 16, rlw, 28);
                     hov_rel := has_ptr && ui_geometry::contains(hdr_reload_rect, px.i64(), py.i64());
                     w.pill(hdr_reload_rect, 0x5be082, if hov_rel { 0.28 } else { 0.16 }, 0x2ea054, if hov_rel { 0.18 } else { 0.10 }, 0x8ef5ad, if hov_rel { 0.65 } else { 0.42 });
-                    w.label(rx0 + 12, 37, rlw - 16, rlbl, 0xebfff1, 12.5, 580.0);
-                    w.describe(.Button, "Reload updated Borg UI", "", false, rx0, 19, rlw, 28);
+                    w.label(rx0 + 12, 34, rlw - 16, rlbl, 0xebfff1, 12.5, 580.0);
+                    w.describe(.Button, "Reload updated Borg UI", "", false, rx0, 16, rlw, 28);
                     right_cursor = rx0 - 8;
                 }
 
@@ -959,97 +967,25 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     cw := w.label_width(conn_txt, 12.5, 560.0) ?? 52;
                     bw := cw + 30;
                     bx := right_cursor - bw;
-                    w.pill(rect(bx, 19, bw, 28), conn_col, 0.16, conn_col, 0.09, conn_col, 0.40);
-                    w.pill(rect(bx + 10, 30, 6, 6), conn_col, 1.0, conn_col, 1.0, 0, 0.0);
-                    w.label(bx + 21, 37, cw + 4, conn_txt, 0xf6ede8, 12.5, 560.0);
-                    w.describe(.Status, conn_txt, "", false, bx, 19, bw, 28);
+                    w.pill(rect(bx, 16, bw, 28), conn_col, 0.18, conn_col, 0.10, conn_col, 0.44);
+                    w.pill(rect(bx + 10, 27, 6, 6), conn_col, 1.0, conn_col, 1.0, 0, 0.0);
+                    w.label(bx + 21, 34, cw + 4, conn_txt, 0xf6ede8, 12.5, 560.0);
+                    w.describe(.Status, conn_txt, "", false, bx, 16, bw, 28);
                     right_cursor = bx - 8;
                 }
 
-                // Clickable Settings cog button at top-right (hover pill only — no nested capsules)
-                if !editing && right_cursor > 240 {
-                    ax0 := right_cursor - 28;
-                    hdr_actions_rect = rect(ax0, 19, 28, 28);
-                    hov_act := !settings.open && has_ptr && ui_geometry::contains(hdr_actions_rect, px.i64(), py.i64());
-                    if hov_act {
-                        w.pill(hdr_actions_rect, 0xffffff, 0.11, 0xffffff, 0.07, 0xffffff, 0.22);
-                    }
-                    w.cog_icon(ax0.f64() + 14.0, 33.0, 7.8, if hov_act { 0xfaf4f1 } else { 0xb5aab0 }, if hov_act { 0.98 } else { 0.86 });
-                    w.describe(.Button, "Settings (Ctrl+,)", "", false, ax0, 19, 28, 28);
-                    right_cursor = ax0 - 8;
-                }
-
-                // Clickable Workspace path label at top-right (hover pill only — click copies full path)
-                cwd_short := short_cwd(&app.cwd);
-                if cwd_short.len() > 0 && right_cursor > 280 {
-                    max_pw := ((width / 3).min(240)).max(96);
-                    path_lbl := truncate_ellipsis(w, &cwd_short, max_pw - 20, 12.5, 480.0);
-                    pw := (w.label_width(&path_lbl, 12.5, 480.0) ?? 64) + 20;
-                    px0 := right_cursor - pw;
-                    path_rect = rect(px0, 19, pw, 28);
-                    hov_p := has_ptr && ui_geometry::contains(path_rect, px.i64(), py.i64());
-                    if hov_p {
-                        w.pill(path_rect, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.20);
-                    }
-                    w.label(px0 + 10, 37, pw - 16, &path_lbl, if hov_p { 0xfaf4f1 } else { 0x9b9095 }, 12.5, 480.0);
-                    w.describe(.Button, &cwd_short, "", false, px0, 19, pw, 28);
-                    right_cursor = px0 - 8;
-                }
-                show := false;
-
                 // Clickable amber F8 Review pill during pending approval
                 approval := !editing && app.first_approval(&app.active).is_some();
-                if approval && right_cursor > 260 {
+                if approval && right_cursor > hdr_r.x + hdr_r.w + 110 {
                     albl := "F8  Review";
                     alw := (w.label_width(albl, 12.5, 600.0) ?? 64) + 22;
                     arx := right_cursor - alw;
-                    hdr_review_rect = rect(arx, 19, alw, 28);
+                    hdr_review_rect = rect(arx, 16, alw, 28);
                     hov_rev := has_ptr && ui_geometry::contains(hdr_review_rect, px.i64(), py.i64());
                     w.pill(hdr_review_rect, 0xf0ad32, if hov_rev { 0.34 } else { 0.22 }, 0xd98e1a, if hov_rev { 0.22 } else { 0.13 }, 0xffe0a0, if hov_rev { 0.78 } else { 0.56 });
-                    w.label(arx + 11, 37, alw - 16, albl, 0xfff4e0, 12.5, 580.0);
-                    w.describe(.Button, "Review approval (F8)", "", false, arx, 19, alw, 28);
-                    right_cursor = arx - 12;
-                }
-
-                title_row := (!show || width >= 460) && (app.focused_subagent || (app.cursor < app.rows.len() && app.active.eq(&app.rows[app.cursor].id)));
-                live_billing := app.live && app.billing.len() > 0;
-                if title_row || live_billing {
-                    space := (right_cursor - 130).max(0);
-                    mut content_width := space;
-                    if live_billing && space > 0 {
-                        span := w.label_width(&app.billing, 12.5, 500.0) ?? 0;
-                        gap: i64 = 14;
-                        min_content: i64 = if title_row { 126 } else { 0 };
-                        if span > 0 && span + gap + min_content <= space {
-                            content_width = space - span - gap;
-                            x := 130 + space - span;
-                            w.label(x, 38, span, &app.billing, MUTED, 12.5, 500.0);
-                            w.describe(.Status, &app.billing, "", false, x, 18, span, 22);
-                        }
-                    }
-                    if content_width > 0 && (title_row || in_tool) {
-                        mut raw_hdr_t := if app.focused_subagent { f"{app.focused_agent_name}  ·  subagent" }
-                            else if title_row { app.rows[app.cursor].title.to_string() }
-                            else { "".to_string() };
-                        if in_tool {
-                            ti := app.transcript.locate(reader.focused_tool);
-                            if ti < app.transcript.len() && app.transcript.view(ti).block_id == reader.focused_tool {
-                                tm := app.transcript.view(ti);
-                                raw_hdr_t = if tm.tool_summary.len() > 0 { f"{tm.tool_name}  ·  {tm.tool_summary}" }
-                                    else if tm.tool_name.len() > 0 { tm.tool_name.to_string() }
-                                    else { tm.detail.to_string() };
-                            }
-                        }
-                        title_x0: i64 = if in_tool { 114 } else { 134 };
-                        t_show := truncate_ellipsis(w, &raw_hdr_t, (right_cursor - title_x0 - 8).max(0), 15.0, 550.0);
-                        tw := (w.label_width(&t_show, 15.0, 550.0) ?? 120).min((right_cursor - title_x0 - 8).max(0));
-                        title_rect = rect(title_x0 - 8, 18, tw + 16, 30);
-                        hov_t := !editing && !in_tool && has_ptr && ui_geometry::contains(title_rect, px.i64(), py.i64());
-                        if hov_t {
-                            w.pill(title_rect, 0xffffff, 0.08, 0xffffff, 0.05, 0xffffff, 0.16);
-                        }
-                        w.label(title_x0, 38, (right_cursor - title_x0 - 8).max(0), &t_show, if hov_t { 0xffffff } else { TEXT }, 15.0, 550.0);
-                    }
+                    w.label(arx + 11, 34, alw - 16, albl, 0xfff4e0, 12.5, 580.0);
+                    w.describe(.Button, "Review approval (F8)", "", false, arx, 16, alw, 28);
+                    right_cursor = arx - 8;
                 }
 
                 if chat > 0 && reader.target != 0 && !editing && app.error.len() == 0 {
@@ -1223,14 +1159,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         else { hkey = 7001; }
                     } else if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, x, y) {
                         shape = .Hand; hkey = 8001;
-                    } else if hdr_actions_rect.w > 0 && ui_geometry::contains(hdr_actions_rect, x, y) {
+                    } else if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, x, y) {
                         shape = .Hand; hkey = 8002;
-                    } else if path_rect.w > 0 && ui_geometry::contains(path_rect, x, y) {
-                        shape = .Hand; hkey = 8003;
                     } else if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, x, y) {
                         shape = .Hand; hkey = 8004;
-                    } else if title_rect.w > 0 && ui_geometry::contains(title_rect, x, y) {
-                        shape = .Hand; hkey = 8005;
                     } else if chat > 0 && x < chat {
                         ck := drafts[draft].hover_key(app, x, y);
                         if ck != 0 {
@@ -1880,8 +1812,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 reader.clear_selection();
                 reader.target = 0;
-                // 1. Floating top header clicks
-                if !app.pending && ((back_rect.w > 0 && ui_geometry::contains(back_rect, cx, cy)) || (cx < 112 && cy < 50)) {
+                // 1. Floating top-left navigation pill clicks
+                if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, cx, cy) {
                     picker.close();
                     team_pop.close();
                     if reader.close_tool() {
@@ -1903,20 +1835,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     w.close();
                     ui_window::reexec(&rpath);
                 }
-                if hdr_actions_rect.w > 0 && ui_geometry::contains(hdr_actions_rect, cx, cy) {
-                    picker.close();
-                    settings.show(app);
-                    last_hover_key = 0;
-                    app.dirty = true;
-                    continue;
-                }
-                if path_rect.w > 0 && ui_geometry::contains(path_rect, cx, cy) {
-                    if app.cwd.len() > 0 && ui_window::copy(app.cwd.bytes()) {
-                        app.toast("Copied workspace path");
-                    }
-                    app.dirty = true;
-                    continue;
-                }
+
                 if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, cx, cy) {
                     if Some(ai) := app.first_approval(&app.active) {
                         if app.current(app.approvals[ai].serial) {
@@ -1927,12 +1846,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     app.dirty = true;
                     continue;
                 }
-                if title_rect.w > 0 && ui_geometry::contains(title_rect, cx, cy) {
-                    picker.close();
-                    search.begin(app);
-                    app.dirty = true;
-                    continue;
-                }
+
                 // 2. Bottom telemetry strip, inline approval bar, attach, error dismiss, and hint chips
                 if !drafts[draft].composing() {
                     h := &drafts[draft].hits;
@@ -2061,6 +1975,24 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                     if h.context.w > 0 && ui_geometry::contains(h.context, cx, cy) {
                         picker.toggle(.Context, h.context.x, h.context.y, app);
+                        app.dirty = true;
+                        continue;
+                    }
+                    if h.cwd_path.w > 0 && ui_geometry::contains(h.cwd_path, cx, cy) {
+                        if app.cwd.len() > 0 && ui_window::copy(app.cwd.bytes()) {
+                            app.toast("Copied workspace path");
+                        }
+                        app.dirty = true;
+                        continue;
+                    }
+                    if h.settings.w > 0 && ui_geometry::contains(h.settings, cx, cy) {
+                        picker.close();
+                        team_pop.close();
+                        goal_pop.close();
+                        plan_pop.close();
+                        bg_pop.close();
+                        settings.show(app);
+                        last_hover_key = 0;
                         app.dirty = true;
                         continue;
                     }

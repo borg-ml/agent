@@ -13,6 +13,7 @@ use ui_team;
 use ui_transcript;
 use borg_types;
 use net_tunnel;
+use host;
 
 struct Painted { offset: u64, key: string, image: ui_type::Run, tint: u32 }
 
@@ -28,6 +29,39 @@ pub const HINT_FIND: u8 = 8;
 pub const HINT_DISCARD_CELL: u8 = 9;
 pub const HINT_REVIEW: u8 = 10;
 
+pub fn short_cwd(cwd: &str) -> string {
+    home := host::env("HOME");
+    if home.len() > 1 && cwd.bytes().len() >= home.len() && cwd.bytes()[0..home.len()] == home[..] {
+        if cwd.bytes().len() == home.len() { return "~".to_string(); }
+        if cwd.bytes()[home.len()] == 47 {
+            rest := cwd.bytes()[home.len()..].to_str() ?? "";
+            return f"~{rest}";
+        }
+    }
+    cwd.to_string()
+}
+
+fn truncate_cwd(w: &mut ui_window::Window, text: &str, max_w: i64) -> string {
+    if max_w <= 12 || text.len() == 0 { return "".to_string(); }
+    if (w.label_width(text, 13.0, 480.0) ?? 0) <= max_w { return text.to_string(); }
+    ell_w := w.label_width("…", 13.0, 480.0) ?? 10;
+    b := text.bytes();
+    mut lo: u64 = 0;
+    mut hi: u64 = b.len();
+    while lo < hi {
+        mid := (lo + hi + 1) / 2;
+        mut cut := mid;
+        while cut > lo && (b[cut] & 0xc0) == 0x80 { cut -= 1; }
+        if cut == lo { break; }
+        s := b[0..cut].to_str() ?? "";
+        if (w.label_width(s, 13.0, 480.0) ?? 0) + ell_w <= max_w { lo = cut; } else { hi = cut - 1; }
+    }
+    mut end := lo;
+    while end > 0 && (b[end - 1] & 0xc0) == 0x80 { end -= 1; }
+    prefix := b[0..end].to_str() ?? "";
+    f"{prefix}…"
+}
+
 pub struct StripHits {
     pub status: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub team: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -41,6 +75,8 @@ pub struct StripHits {
     pub speed: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub access: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub context: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub cwd_path: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub settings: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub attach: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub send: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub dictation: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -62,7 +98,19 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
 
-    // Right side: clickable context remaining % (opens Context / Compact popover)
+    // Right side (right-to-left): Settings cog, % context left, workspace ~/path
+    if end_x - 24 > cx + 80 {
+        sr := rect(end_x - 24, sy - 16, 24, 24);
+        hits.settings = sr;
+        hov_s := has_ptr && ui_geometry::contains(sr, px.i64(), py.i64());
+        if hov_s {
+            w.pill(sr, 0xffffff, 0.11, 0xffffff, 0.07, 0xffffff, 0.22);
+        }
+        w.cog_icon(sr.x.f64() + 12.0, sr.y.f64() + 12.0, 8.2, if hov_s { 0xfaf4f1 } else { 0xb5aab0 }, if hov_s { 0.98 } else { 0.84 });
+        w.describe(.Button, "Settings (Ctrl+,)", "", false, sr.x, sr.y, sr.w, sr.h);
+        end_x -= 32;
+    }
+
     if app.context_max > 0 {
         rem := ((app.context_max.saturating_sub(app.context_used)) * 100) / app.context_max;
         clbl := f"{rem}% context left";
@@ -78,6 +126,24 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.label(end_x - clw, sy, clw + 2, &clbl, if hov { 0xfaf4f1 } else { ccol }, 13.0, 480.0);
             w.describe(.Button, &clbl, "", false, cr.x, cr.y, cr.w, cr.h);
             end_x -= clw + 18;
+        }
+    }
+
+    cwd_s := short_cwd(&app.cwd);
+    if cwd_s.len() > 0 && end_x > cx + 220 {
+        max_pw := ((dock_r.w / 4).min(190)).max(72);
+        plbl := truncate_cwd(w, &cwd_s, max_pw);
+        plw := w.label_width(&plbl, 13.0, 480.0) ?? 56;
+        if plw > 0 && end_x - plw > cx + 160 {
+            pr := rect(end_x - plw - 6, sy - 15, plw + 12, 22);
+            hits.cwd_path = pr;
+            hov_p := has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
+            if hov_p {
+                w.pill(pr, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.22);
+            }
+            w.label(end_x - plw, sy, plw + 2, &plbl, if hov_p { 0xfaf4f1 } else { 0x8f858a }, 13.0, 480.0);
+            w.describe(.Button, &cwd_s, "", false, pr.x, pr.y, pr.w, pr.h);
+            end_x -= plw + 18;
         }
     }
 
@@ -1017,7 +1083,7 @@ impl Composer {
                 phase := ((ui_window::ticks() / 1_000_000) % 1000).f64() / 500.0;
                 tri := if phase <= 1.0 { phase } else { 2.0 - phase };
                 w.pill(mic_r, 0xff4d5e, 0.24 + 0.14 * tri, 0xd93040, 0.14 + 0.08 * tri, 0xff7b88, 0.56 + 0.26 * tri);
-                w.mic_icon(mic_r.x.f64() + 15.0, mic_r.y.f64() + 15.0, 7.6, 0xffedf0, 0.98, true);
+                w.mic_icon(mic_r.x.f64() + 15.0, mic_r.y.f64() + 15.0, 8.2, 0xffedf0, 0.98, true);
                 w.describe(.Button, "Stop dictation", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
             } else if app.dict_state == 2 {
                 w.pill(mic_r, 0xf27d24, 0.20, 0xdc6418, 0.12, 0xffb570, 0.44);
@@ -1026,7 +1092,7 @@ impl Composer {
             } else {
                 w.pill(mic_r, 0xffffff, if h_mic { 0.13 } else { 0.045 }, 0xffffff, if h_mic { 0.08 } else { 0.025 }, 0xffffff, if h_mic { 0.26 } else { 0.10 });
                 mc: u32 = if h_mic { 0xfaf4f1 } else { 0xbdb1b6 };
-                w.mic_icon(mic_r.x.f64() + 15.0, mic_r.y.f64() + 15.0, 7.6, mc, if h_mic { 0.96 } else { 0.82 }, false);
+                w.mic_icon(mic_r.x.f64() + 15.0, mic_r.y.f64() + 15.0, 8.2, mc, if h_mic { 0.96 } else { 0.82 }, false);
                 w.describe(.Button, "Start dictation", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
             }
         }
@@ -1211,6 +1277,8 @@ impl Composer {
         (h.speed.w > 0 && ui_geometry::contains(h.speed, x, y)) ||
         (h.access.w > 0 && ui_geometry::contains(h.access, x, y)) ||
         (h.context.w > 0 && ui_geometry::contains(h.context, x, y)) ||
+        (h.cwd_path.w > 0 && ui_geometry::contains(h.cwd_path, x, y)) ||
+        (h.settings.w > 0 && ui_geometry::contains(h.settings, x, y)) ||
         (h.attach.w > 0 && ui_geometry::contains(h.attach, x, y)) ||
         (h.dictation.w > 0 && ui_geometry::contains(h.dictation, x, y)) ||
         (h.runtime.w > 0 && ui_geometry::contains(h.runtime, x, y)) ||
@@ -1238,6 +1306,8 @@ impl Composer {
         if h.speed.w > 0 && ui_geometry::contains(h.speed, x, y) { return 5; }
         if h.access.w > 0 && ui_geometry::contains(h.access, x, y) { return 6; }
         if h.context.w > 0 && ui_geometry::contains(h.context, x, y) { return 7; }
+        if h.cwd_path.w > 0 && ui_geometry::contains(h.cwd_path, x, y) { return 23; }
+        if h.settings.w > 0 && ui_geometry::contains(h.settings, x, y) { return 24; }
         if h.attach.w > 0 && ui_geometry::contains(h.attach, x, y) { return 8; }
         if h.dictation.w > 0 && ui_geometry::contains(h.dictation, x, y) { return 16; }
         if h.runtime.w > 0 && ui_geometry::contains(h.runtime, x, y) { return 9; }
