@@ -1958,27 +1958,27 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if h.model.w > 0 && ui_geometry::contains(h.model, cx, cy) {
                         goal_pop.close();
                         plan_pop.close();
-                        picker.toggle(.Model, h.model.x, h.model.y, app);
+                        picker.toggle(.Model, h.model.x, h.popover_y, app);
                         app.dirty = true;
                         continue;
                     }
                     if h.effort.w > 0 && ui_geometry::contains(h.effort, cx, cy) {
-                        picker.toggle(.Effort, h.effort.x, h.effort.y, app);
+                        picker.toggle(.Effort, h.effort.x, h.popover_y, app);
                         app.dirty = true;
                         continue;
                     }
                     if h.speed.w > 0 && ui_geometry::contains(h.speed, cx, cy) {
-                        picker.toggle(.Speed, h.speed.x, h.speed.y, app);
+                        picker.toggle(.Speed, h.speed.x, h.popover_y, app);
                         app.dirty = true;
                         continue;
                     }
                     if h.access.w > 0 && ui_geometry::contains(h.access, cx, cy) {
-                        picker.toggle(.Access, h.access.x, h.access.y, app);
+                        picker.toggle(.Access, h.access.x, h.popover_y, app);
                         app.dirty = true;
                         continue;
                     }
                     if h.context.w > 0 && ui_geometry::contains(h.context, cx, cy) {
-                        picker.toggle(.Context, h.context.x, h.context.y, app);
+                        picker.toggle(.Context, h.context.x, h.popover_y, app);
                         app.dirty = true;
                         continue;
                     }
@@ -2022,13 +2022,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     hid := drafts[draft].hit_hint(cx, cy);
                     if hid != ui_composer::HINT_NONE {
                         if hid == ui_composer::HINT_ACTIONS { search.palette(reading, reader.target != 0, app.online, keys); }
-                        else if hid == ui_composer::HINT_FIND { search.begin(app); }
-                        else if hid == ui_composer::HINT_SESSIONS && !app.pending { reading = false; }
                         else if hid == ui_composer::HINT_STOP { app.stop(app.active); app.toast("Stopping turn…"); }
                         else if hid == ui_composer::HINT_STOP_CELL { app.stop_cell(app.active, app.transcript.running_cell()); }
                         else if hid == ui_composer::HINT_EDIT_CELL { editing = cell.edit(app, 0); }
-                        else if hid == ui_composer::HINT_ATTACH { w.choose_file(); }
-                        else if hid == ui_composer::HINT_ACCOUNTS { app.open_accounts(); w.typing(false); }
                         app.dirty = true;
                         continue;
                     }

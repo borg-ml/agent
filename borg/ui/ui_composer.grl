@@ -19,13 +19,9 @@ struct Painted { offset: u64, key: string, image: ui_type::Run, tint: u32 }
 
 pub const HINT_NONE: u8 = 0;
 pub const HINT_ACTIONS: u8 = 1;
-pub const HINT_SESSIONS: u8 = 2;
 pub const HINT_STOP: u8 = 3;
 pub const HINT_STOP_CELL: u8 = 4;
 pub const HINT_EDIT_CELL: u8 = 5;
-pub const HINT_ATTACH: u8 = 6;
-pub const HINT_ACCOUNTS: u8 = 7;
-pub const HINT_FIND: u8 = 8;
 pub const HINT_DISCARD_CELL: u8 = 9;
 pub const HINT_REVIEW: u8 = 10;
 
@@ -87,6 +83,7 @@ pub struct StripHits {
     pub allow_once: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub allow_session: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub review_btn: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub popover_y: i64 = 0,
     pub hint_rects: []ui_geometry::Rect = [],
     pub hint_ids: []u8 = []
 }
@@ -94,59 +91,9 @@ pub struct StripHits {
 fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, pane_open: bool, hits: &mut StripHits) {
     sy := dock_r.y - 10;
     mut cx := dock_r.x + 12;
-    mut end_x := dock_r.x + dock_r.w - 12;
+    end_x := dock_r.x + dock_r.w - 12;
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
-
-    // Right side (right-to-left): Settings cog, % context left, workspace ~/path
-    if end_x - 24 > cx + 80 {
-        sr := rect(end_x - 24, sy - 16, 24, 24);
-        hits.settings = sr;
-        hov_s := has_ptr && ui_geometry::contains(sr, px.i64(), py.i64());
-        if hov_s {
-            w.pill(sr, 0xffffff, 0.11, 0xffffff, 0.07, 0xffffff, 0.22);
-        }
-        w.cog_icon(sr.x.f64() + 12.0, sr.y.f64() + 12.0, 8.2, if hov_s { 0xfaf4f1 } else { 0xb5aab0 }, if hov_s { 0.98 } else { 0.84 });
-        w.describe(.Button, "Settings (Ctrl+,)", "", false, sr.x, sr.y, sr.w, sr.h);
-        end_x -= 32;
-    }
-
-    ctx_budget := app.effective_context_budget();
-    if ctx_budget > 0 {
-        rem := ((ctx_budget.saturating_sub(app.effective_context_used())) * 100) / ctx_budget;
-        clbl := f"{rem}% context left";
-        ccol: u32 = if rem <= 10 { 0xff7b88 } else if rem <= 20 { 0xf0ad32 } else { 0x9b9095 };
-        clw := w.label_width(&clbl, 13.0, 480.0) ?? 92;
-        if end_x - clw > cx + 120 {
-            cr := rect(end_x - clw - 6, sy - 15, clw + 12, 22);
-            hits.context = cr;
-            hov := has_ptr && ui_geometry::contains(cr, px.i64(), py.i64());
-            if hov {
-                w.pill(cr, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.22);
-            }
-            w.label(end_x - clw, sy, clw + 2, &clbl, if hov { 0xfaf4f1 } else { ccol }, 13.0, 480.0);
-            w.describe(.Button, &clbl, "", false, cr.x, cr.y, cr.w, cr.h);
-            end_x -= clw + 18;
-        }
-    }
-
-    cwd_s := short_cwd(&app.cwd);
-    if cwd_s.len() > 0 && end_x > cx + 220 {
-        max_pw := ((dock_r.w / 4).min(190)).max(72);
-        plbl := truncate_cwd(w, &cwd_s, max_pw);
-        plw := w.label_width(&plbl, 13.0, 480.0) ?? 56;
-        if plw > 0 && end_x - plw > cx + 160 {
-            pr := rect(end_x - plw - 6, sy - 15, plw + 12, 22);
-            hits.cwd_path = pr;
-            hov_p := has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
-            if hov_p {
-                w.pill(pr, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.22);
-            }
-            w.label(end_x - plw, sy, plw + 2, &plbl, if hov_p { 0xfaf4f1 } else { 0x8f858a }, 13.0, 480.0);
-            w.describe(.Button, &cwd_s, "", false, pr.x, pr.y, pr.w, pr.h);
-            end_x -= plw + 18;
-        }
-    }
 
     // 1. Clickable Running / Compacting / Approval / Offline / Idle state (click running to Stop!)
     has_app := app.first_approval(&app.active).is_some();
@@ -404,71 +351,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
     }
 
-    // 3. Clickable Model pill (opens floating Model Picker)
-    if app.model.len() > 0 && cx + gap + 48 < end_x {
-        cx += gap;
-        mw := (w.label_width(&app.model, 13.0, 500.0) ?? 80).min((end_x - cx).max(0));
-        mr := rect(cx - 6, sy - 15, mw + 12, 22);
-        hits.model = mr;
-        hov_m := has_ptr && ui_geometry::contains(mr, px.i64(), py.i64());
-        if hov_m {
-            w.pill(mr, 0xf27d24, 0.16, 0xdc6418, 0.10, 0xffb570, 0.36);
-        }
-        w.label(cx, sy, mw + 2, &app.model, if hov_m { 0xfaf4f1 } else { 0xd6cad0 }, 13.0, 500.0);
-        w.describe(.Button, &app.model, "", false, mr.x, mr.y, mr.w, mr.h);
-        cx += mw;
-    }
-
-    // 4. Clickable Effort pill (opens Effort Picker)
-    if app.effort.len() > 0 && cx + gap + 32 < end_x {
-        cx += gap;
-        ef_col: u32 = 0xa3989d;
-        ew := (w.label_width(&app.effort, 13.0, 540.0) ?? 36).min((end_x - cx).max(0));
-        er := rect(cx - 6, sy - 15, ew + 12, 22);
-        hits.effort = er;
-        hov_e := has_ptr && ui_geometry::contains(er, px.i64(), py.i64());
-        if hov_e {
-            w.pill(er, 0xf29a4b, 0.18, 0xdc6418, 0.10, 0xffb570, 0.38);
-        }
-        w.label(cx, sy, ew + 2, &app.effort, if hov_e { 0xfaf4f1 } else { ef_col }, 13.0, 540.0);
-        w.describe(.Button, &app.effort, "", false, er.x, er.y, er.w, er.h);
-        cx += ew;
-    }
-
-    // 5. Clickable Speed pill (shown when fast/ultrafast is offered or active)
-    if (app.fast_offered || app.ultrafast_offered || app.fast || app.ultrafast) && cx + gap + 40 < end_x {
-        sp := if app.ultrafast { "ultrafast" } else if app.fast { "fast" } else { "standard" };
-        cx += gap;
-        spw := (w.label_width(sp, 13.0, 500.0) ?? 40).min((end_x - cx).max(0));
-        spr := rect(cx - 6, sy - 15, spw + 12, 22);
-        hits.speed = spr;
-        hov_sp := has_ptr && ui_geometry::contains(spr, px.i64(), py.i64());
-        if hov_sp {
-            w.pill(spr, 0xf29a4b, 0.16, 0xdc6418, 0.10, 0xffb570, 0.36);
-        }
-        sp_col: u32 = if hov_sp { 0xfaf4f1 } else if app.fast || app.ultrafast { 0xf29a4b } else { 0x9c9095 };
-        w.label(cx, sy, spw + 2, sp, sp_col, 13.0, 500.0);
-        w.describe(.Button, sp, "", false, spr.x, spr.y, spr.w, spr.h);
-        cx += spw;
-    }
-
-    // 6. Clickable Access mode pill (opens Access Picker)
-    if app.access >= 0 && cx + gap + 48 < end_x {
-        acc := if app.access == 0 { "full access" } else if app.access == 1 { "auto" } else { "manual" };
-        cx += gap;
-        acw := (w.label_width(acc, 13.0, 480.0) ?? 56).min((end_x - cx).max(0));
-        ar := rect(cx - 6, sy - 15, acw + 12, 22);
-        hits.access = ar;
-        hov_a := has_ptr && ui_geometry::contains(ar, px.i64(), py.i64());
-        if hov_a {
-            w.pill(ar, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.24);
-        }
-        w.label(cx, sy, acw + 2, acc, if hov_a { 0xfaf4f1 } else { 0xa5999e }, 13.0, 480.0);
-        w.describe(.Button, acc, "", false, ar.x, ar.y, ar.w, ar.h);
-        cx += acw;
-    }
-
-    // 7. Subtle hover-only Goal trigger when no goal is currently open (Ctrl+G)
+    // 3. Subtle hover-only Goal trigger when no goal is currently open (Ctrl+G)
     if !app.goal.is_open() && cx + gap + 36 < end_x {
         cx += gap;
         glbl := "goal";
@@ -484,6 +367,99 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.describe(.Button, "Set goal (Ctrl+G)", "", false, gr.x, gr.y, gr.w, gr.h);
         }
     }
+}
+
+// One quiet clickable item in the row under the composer; returns its hit box.
+fn config_item(w: &mut ui_window::Window, x: i64, y: i64, tw: i64, text: &str, desc: &str, col: u32) -> ui_geometry::Rect {
+    (px, py) := w.pointer_pos();
+    r := rect(x - 6, y - 15, tw + 12, 22);
+    hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
+    if hov { w.pill(r, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.22); }
+    w.label(x, y, tw + 2, text, if hov { 0xfaf4f1 } else { col }, 13.0, 480.0);
+    w.describe(.Button, desc, "", false, r.x, r.y, r.w, r.h);
+    r
+}
+
+// How the session is set up, under the composer. Whole items drop out as the window
+// narrows (path, speed, access, effort) so none is ever cut mid-word.
+fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, y: i64, hits: &mut StripHits) {
+    gap: i64 = 20;
+    speed := if app.ultrafast { "ultrafast" } else if app.fast { "fast" } else { "standard" };
+    access := if app.access == 0 { "full access" } else if app.access == 1 { "auto" } else { "manual" };
+    cwd := short_cwd(&app.cwd);
+    path := truncate_cwd(w, &cwd, (dock_r.w / 4).min(220).max(72));
+    budget := app.effective_context_budget();
+    left_pct := if budget > 0 { (budget.saturating_sub(app.effective_context_used()) * 100) / budget } else { 0 };
+    ctx := if budget > 0 { f"{left_pct}% context left" } else { "".to_string() };
+
+    mut mw := w.label_width(&app.model, 13.0, 480.0) ?? 0;
+    mut ew := w.label_width(&app.effort, 13.0, 480.0) ?? 0;
+    mut sw: i64 = 0;
+    if app.fast_offered || app.ultrafast_offered || app.fast || app.ultrafast { sw = w.label_width(speed, 13.0, 480.0) ?? 0; }
+    mut aw: i64 = 0;
+    if app.access >= 0 { aw = w.label_width(access, 13.0, 480.0) ?? 0; }
+    mut pw := w.label_width(&path, 13.0, 480.0) ?? 0;
+    xw := w.label_width(&ctx, 13.0, 480.0) ?? 0;
+
+    x0 := dock_r.x + 12;
+    x1 := dock_r.x + dock_r.w - 12;
+    room := x1 - x0 - 24;
+    mut used: i64 = 0;
+    for iw in [mw, ew, sw, aw, pw, xw] { if iw > 0 { used += iw + gap; } }
+    if used > room && pw > 0 { used -= pw + gap; pw = 0; }
+    if used > room && sw > 0 { used -= sw + gap; sw = 0; }
+    if used > room && aw > 0 { used -= aw + gap; aw = 0; }
+    if used > room && ew > 0 { used -= ew + gap; ew = 0; }
+    if used > room { mw = (mw - (used - room)).max(0); }
+
+    mut cx := x0;
+    if mw > 0 {
+        hits.model = config_item(w, cx, y, mw, &app.model, &app.model, 0xd6cad0);
+        cx += mw + gap;
+    }
+    if ew > 0 {
+        hits.effort = config_item(w, cx, y, ew, &app.effort, &app.effort, 0xa3989d);
+        cx += ew + gap;
+    }
+    if sw > 0 {
+        hits.speed = config_item(w, cx, y, sw, speed, speed, if app.fast || app.ultrafast { 0xf29a4b } else { 0x9c9095 });
+        cx += sw + gap;
+    }
+    if aw > 0 {
+        hits.access = config_item(w, cx, y, aw, access, access, 0xa5999e);
+        cx += aw + gap;
+    }
+
+    mut rx := x1 - 24;
+    sr := rect(rx, y - 16, 24, 24);
+    hits.settings = sr;
+    (px, py) := w.pointer_pos();
+    hov := px > 0.0 && py > 0.0 && ui_geometry::contains(sr, px.i64(), py.i64());
+    if hov { w.pill(sr, 0xffffff, 0.11, 0xffffff, 0.07, 0xffffff, 0.22); }
+    w.cog_icon(sr.x.f64() + 12.0, sr.y.f64() + 12.0, 8.2, if hov { 0xfaf4f1 } else { 0xb5aab0 }, if hov { 0.98 } else { 0.84 });
+    w.describe(.Button, "Settings (Ctrl+,)", "", false, sr.x, sr.y, sr.w, sr.h);
+    rx -= 12;
+    if xw > 0 {
+        ccol: u32 = if left_pct <= 10 { 0xff7b88 } else if left_pct <= 20 { 0xf0ad32 } else { 0x9b9095 };
+        hits.context = config_item(w, rx - xw, y, xw, &ctx, &ctx, ccol);
+        rx -= xw + gap;
+    }
+    if pw > 0 {
+        hits.cwd_path = config_item(w, rx - pw, y, pw, &path, &cwd, 0x8f858a);
+        rx -= pw + gap;
+    }
+
+    // Shortcuts only when the row has room to spare.
+    mut keys := []string();
+    mut labels := []string();
+    mut ids := []u8();
+    if app.running {
+        keys.push("Esc".to_string()); labels.push("Interrupt".to_string()); ids.push(HINT_STOP);
+        keys.push("Enter".to_string()); labels.push(if app.cfg.steer_active { "Steer".to_string() } else { "Queue".to_string() }); ids.push(HINT_NONE);
+    } else {
+        keys.push("Ctrl+Shift+P".to_string()); labels.push("Commands".to_string()); ids.push(HINT_ACTIONS);
+    }
+    draw_hint_bar_interactive(w, cx + 16, rx - 16, y, &keys, &labels, &ids, hits);
 }
 
 fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, hits: &mut StripHits) {
@@ -533,31 +509,22 @@ fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     w.label(bar.x + 24, bar.y + 23, (rx - (bar.x + 24)).max(40), &lbl, 0xf5d48a, 12.5, 560.0);
 }
 
-fn draw_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, cell_running: bool, running: bool, hits: &mut StripHits) {
+fn draw_cell_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, hits: &mut StripHits) {
     mut keys := []string();
     mut labels := []string();
     mut ids := []u8();
     if code {
         keys.push("Ctrl+Enter".to_string()); labels.push("Review".to_string()); ids.push(HINT_REVIEW);
         keys.push("Esc".to_string()); labels.push("Discard cell".to_string()); ids.push(HINT_DISCARD_CELL);
-    } else if cell_running {
+    } else {
         keys.push("Ctrl+Shift+.".to_string()); labels.push("Stop cell".to_string()); ids.push(HINT_STOP_CELL);
         keys.push("F5".to_string()); labels.push("Edit cell".to_string()); ids.push(HINT_EDIT_CELL);
-    } else if running {
-        keys.push("Esc".to_string()); labels.push("Interrupt".to_string()); ids.push(HINT_STOP);
-        keys.push("Enter".to_string()); labels.push("Steer".to_string()); ids.push(HINT_NONE);
-        keys.push("Ctrl+Shift+P".to_string()); labels.push("Commands".to_string()); ids.push(HINT_ACTIONS);
-    } else {
-        keys.push("Ctrl+Shift+P".to_string()); labels.push("Commands".to_string()); ids.push(HINT_ACTIONS);
-        keys.push("Ctrl+K".to_string()); labels.push("Find".to_string()); ids.push(HINT_FIND);
-        keys.push("+".to_string()); labels.push("Attach".to_string()); ids.push(HINT_ATTACH);
-        keys.push("Accounts".to_string()); labels.push("".to_string()); ids.push(HINT_ACCOUNTS);
-        keys.push("Esc".to_string()); labels.push("Sessions".to_string()); ids.push(HINT_SESSIONS);
     }
-    draw_hint_bar_interactive(w, span, y, &keys, &labels, &ids, hits);
+    draw_hint_bar_interactive(w, 0, span, y, &keys, &labels, &ids, hits);
 }
 
-fn draw_hint_bar_interactive(w: &mut ui_window::Window, span: i64, y: i64, keys: &[string], labels: &[string], ids: &[u8], hits: &mut StripHits) {
+// Centred in x0..x1, or absent when it does not fit.
+fn draw_hint_bar_interactive(w: &mut ui_window::Window, x0: i64, x1: i64, y: i64, keys: &[string], labels: &[string], ids: &[u8], hits: &mut StripHits) {
     hits.hint_rects.clear();
     hits.hint_ids.clear();
     mut total: i64 = 0;
@@ -570,7 +537,8 @@ fn draw_hint_bar_interactive(w: &mut ui_window::Window, span: i64, y: i64, keys:
     }
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
-    mut cx := ((span - total) / 2).max(24);
+    if total > x1 - x0 { return; }
+    mut cx := x0 + (x1 - x0 - total) / 2;
     for i in keys.len() {
         if i > 0 {
             w.label(cx + 4, y, sep_w + 4, " · ", 0x7a6f74, 12.0, 450.0);
@@ -946,7 +914,7 @@ impl Composer {
 
         // Switch to Layer 1: crisp typography, TUI-inspired clickable telemetry status strip, & controls above Liquid Glass
         w.set_layer(1);
-        self.hits = StripHits { .. };
+        self.hits = StripHits { popover_y: dock_r.y - 28, .. };
         draw_status_strip(w, app, dock_r, pane_open, &mut self.hits);
         self.team_rect = self.hits.team;
         has_app_bar := !code && app.first_approval(&app.active).is_some();
@@ -1118,16 +1086,14 @@ impl Composer {
             er := rect(dock_r.x + 12, height - 28, width, 20);
             self.hits.error = er;
             w.label(dock_r.x + 16, height - 15, width, &err_msg, 0xff7b88, 12.5, 550.0);
-        } else if self.image.bytes.len() > 0 && !app.pending {
-            msg := if app.running { "Enter  Steer with image   ·   Click × Remove above" } else { "Enter  Send with image   ·   Click × Remove above" };
-            mw := w.label_width(msg, 12.5, 450.0) ?? 260;
-            w.label((span - mw) / 2, height - 15, span - 48, msg, 0xd2c6cb, 12.5, 450.0);
         } else if self.rejected || self.lines.len() == 0 {
             msg := if code { "Invalid edit or over 16384 bytes" } else { "Invalid edit or over 1 MiB" };
             mw := w.label_width(msg, 12.5, 500.0) ?? 200;
             w.label((span - mw) / 2, height - 15, span - 48, msg, 0xffb830, 12.5, 500.0);
+        } else if code || app.transcript.running_cell() != 0 {
+            draw_cell_hints(w, span, height - 15, code, &mut self.hits);
         } else {
-            draw_hints(w, span, height - 15, code, app.transcript.running_cell() != 0, app.running, &mut self.hits);
+            draw_config_strip(w, app, dock_r, height - 15, &mut self.hits);
         }
         if has_app_bar { bottom - 34 } else { bottom }
     }
