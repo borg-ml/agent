@@ -129,42 +129,9 @@ if [[ -f $gui_dir/cocoa/grail_cocoa.m && -d $grail_dir/graphics ]]; then
         "${libs[@]}"
     )
     {
-        printf '#!/usr/bin/env bash\nset -euo pipefail\n'
-        printf 'out_bin=""\nprev=""\nfor a in "$@"; do\n  if [[ $prev == -o ]]; then out_bin=$a; fi\n  prev=$a\ndone\n'
-        printf '%q "$@"' "$cc"
+        printf '#!/usr/bin/env bash\n# link-macos-ui.sh -o borg-ui borg-ui.o\nset -euo pipefail\n%q "$@"' "$cc"
         printf ' %q' "${ui_libs[@]}" -lz -framework Cocoa -framework QuartzCore -framework Metal -framework Security -framework CoreFoundation
-        printf '\n'
-        printf 'if [[ -n $out_bin ]]; then\n'
-        printf '  bin_dir=$(dirname "$out_bin")\n'
-        printf '  cp -f %q "$bin_dir/libMoltenVK.dylib"\n' "$mvk_dylib"
-        printf '  chmod 755 "$bin_dir/libMoltenVK.dylib"\n'
-        printf '  install_name_tool -id "@executable_path/libMoltenVK.dylib" "$bin_dir/libMoltenVK.dylib"\n'
-        printf '  bundle_deps() {\n'
-        printf '    local target=$1 dep base dst\n'
-        printf '    while read -r dep; do\n'
-        printf '      [[ -n $dep ]] || continue\n'
-        printf '      case $dep in /System/*|/usr/lib/*|@executable_path/*|@loader_path/*|@rpath/*) continue ;; esac\n'
-        printf '      [[ -f $dep ]] || continue\n'
-        printf '      base=$(basename "$dep")\n'
-        printf '      dst="$bin_dir/$base"\n'
-        printf '      if [[ ! -f $dst ]]; then\n'
-        printf '        cp -L "$dep" "$dst"\n'
-        printf '        chmod 755 "$dst"\n'
-        printf '        install_name_tool -id "@executable_path/$base" "$dst"\n'
-        printf '        bundle_deps "$dst"\n'
-        printf '      fi\n'
-        printf '      install_name_tool -change "$dep" "@executable_path/$base" "$target"\n'
-        printf '    done < <(otool -L "$target" | tail -n +2 | awk "{print \$1}")\n'
-        printf '  }\n'
-        printf '  bundle_deps "$out_bin"\n'
-        printf '  bundle_deps "$bin_dir/libMoltenVK.dylib"\n'
-        printf '  for f in "$bin_dir"/*.dylib "$out_bin"; do\n'
-        printf '    codesign --force --sign - "$f" >/dev/null 2>&1 || true\n'
-        printf '    if otool -L "$f" | tail -n +2 | awk "{print \$1}" | grep -E "^(/opt/homebrew/|/usr/local/)"; then\n'
-        printf '      echo "unbundled Homebrew dependency in $f" >&2; exit 1\n'
-        printf '    fi\n'
-        printf '  done\n'
-        printf 'fi\n'
+        printf '\nbash %q "$2" %q\n' "$PWD/bundle-macos.sh" "$mvk_dylib"
     } >dist/link-macos-ui.sh
     chmod +x dist/link-macos-ui.sh
 fi
