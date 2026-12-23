@@ -192,11 +192,9 @@ fn draw_wrapped_preview(w: &mut ui_window::Window, x: i64, y0: i64, max_w: i64, 
 fn draw_restart(w: &mut ui_window::Window, right: i64, y: i64) -> ui_geometry::Rect {
     label := "Restart UI";
     lw := w.label_width(label, 12.5, 580.0) ?? 62;
-    r := rect(right - lw - 24, y, lw + 24, 28);
-    (px, py) := w.pointer_pos();
-    hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
-    w.pill(r, 0x5be082, if hov { 0.28 } else { 0.16 }, 0x2ea054, if hov { 0.18 } else { 0.10 }, 0x8ef5ad, if hov { 0.65 } else { 0.42 });
-    w.label(r.x + 12, r.y + 18, lw + 4, label, 0xebfff1, 12.5, 580.0);
+    r := rect(right - lw - 32, y, lw + 32, 36);
+    hov := w.glass_pill(r, 0x5be082);
+    w.label(r.x + 16, r.y + 23, lw + 4, label, if hov { 0xffffff } else { 0xa9ecbd }, 12.5, 580.0);
     w.describe(.Button, "Restart UI to finish updating", "", false, r.x, r.y, r.w, r.h);
     r
 }
@@ -952,7 +950,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 hdr_reload_rect = rect(0, 0, 0, 0);
 
                 if update_ready {
-                    hdr_reload_rect = draw_restart(w, right_cursor, 16);
+                    hdr_reload_rect = draw_restart(w, right_cursor, 12);
                     right_cursor = hdr_reload_rect.x - 8;
                 }
 
@@ -961,12 +959,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     conn_txt := if closing { "Closing" } else if !app.online { "Offline" } else { "Syncing…" };
                     conn_col: u32 = if !app.online { 0xff7b88 } else { GOLD };
                     cw := w.label_width(conn_txt, 12.5, 560.0) ?? 52;
-                    bw := cw + 30;
+                    bw := cw + 40;
                     bx := right_cursor - bw;
-                    w.pill(rect(bx, 16, bw, 28), conn_col, 0.18, conn_col, 0.10, conn_col, 0.44);
-                    w.pill(rect(bx + 10, 27, 6, 6), conn_col, 1.0, conn_col, 1.0, 0, 0.0);
-                    w.label(bx + 21, 34, cw + 4, conn_txt, 0xf6ede8, 12.5, 560.0);
-                    w.describe(.Status, conn_txt, "", false, bx, 16, bw, 28);
+                    w.glass_pill(rect(bx, 12, bw, 36), conn_col);
+                    w.pill(rect(bx + 15, 27, 6, 6), conn_col, 1.0, conn_col, 1.0, 0, 0.0);
+                    w.label(bx + 27, 35, cw + 4, conn_txt, 0xf6ede8, 12.5, 560.0);
+                    w.describe(.Status, conn_txt, "", false, bx, 12, bw, 36);
                     right_cursor = bx - 8;
                 }
 
@@ -974,13 +972,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 approval := !editing && app.first_approval(&app.active).is_some();
                 if approval && right_cursor > hdr_r.x + hdr_r.w + 110 {
                     albl := "F8  Review";
-                    alw := (w.label_width(albl, 12.5, 600.0) ?? 64) + 22;
+                    alw := (w.label_width(albl, 12.5, 600.0) ?? 64) + 32;
                     arx := right_cursor - alw;
-                    hdr_review_rect = rect(arx, 16, alw, 28);
-                    hov_rev := has_ptr && ui_geometry::contains(hdr_review_rect, px.i64(), py.i64());
-                    w.pill(hdr_review_rect, 0xf0ad32, if hov_rev { 0.34 } else { 0.22 }, 0xd98e1a, if hov_rev { 0.22 } else { 0.13 }, 0xffe0a0, if hov_rev { 0.78 } else { 0.56 });
-                    w.label(arx + 11, 34, alw - 16, albl, 0xfff4e0, 12.5, 580.0);
-                    w.describe(.Button, "Review approval (F8)", "", false, arx, 16, alw, 28);
+                    hdr_review_rect = rect(arx, 12, alw, 36);
+                    hov_rev := w.glass_pill(hdr_review_rect, 0xf0ad32);
+                    w.label(arx + 16, 35, alw - 24, albl, if hov_rev { 0xffffff } else { 0xffd891 }, 12.5, 580.0);
+                    w.describe(.Button, "Review approval (F8)", "", false, arx, 12, alw, 36);
                     right_cursor = arx - 8;
                 }
 
@@ -1022,7 +1019,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             } else {
                 list = draw(w, app, &mut search, &mut settings, keys, list.first, glow_state, &mut list_sel_y, dt);
                 corner_x := w.width - 16;
-                corner_y := w.height - 40;
+                corner_y := w.height - 48;
                 hdr_reload_rect = if update_ready && !settings.open { draw_restart(w, corner_x, corner_y) } else { rect(0, 0, 0, 0) };
                 w.present();
             }

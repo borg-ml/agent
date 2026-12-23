@@ -930,9 +930,9 @@ impl Composer {
             draw_approval_bar(w, app, dock_r, &mut self.hits);
         } else if app.notice.len() > 0 {
             nw := w.label_width(&app.notice, 12.0, 560.0) ?? 110;
-            nr := rect((span - (nw + 24)) / 2, dock_r.y - 54, nw + 24, 24);
-            w.pill(nr, 0x1a1518, 0.90, 0x151114, 0.90, 0xf29a4b, 0.36);
-            w.label(nr.x + 12, nr.y + 16, nw + 4, &app.notice, 0xf6ede8, 12.0, 560.0);
+            nr := rect((span - (nw + 32)) / 2, dock_r.y - 62, nw + 32, 32);
+            w.glass_pill(nr, 0xf29a4b);
+            w.label(nr.x + 16, nr.y + 20, nw + 4, &app.notice, 0xf6ede8, 12.0, 560.0);
         }
         if code {
             title := if self.runtime == "python" { "python   ·   Click or Tab to switch runtime" }

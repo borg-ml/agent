@@ -819,6 +819,18 @@ impl Window {
         self.card(rect, r, 2.0, 1.0, top_rgb, top_a, bot_rgb, bot_a, brd_rgb, brd_a);
     }
 
+    // Every small control floating over content: the composer's glass, a faint tint of its
+    // state colour, and the same hover light. Leaves layer 1 set for its label.
+    pub fn glass_pill(&mut self, r: ui_geometry::Rect, accent: u32) -> bool {
+        (px, py) := self.pointer_pos();
+        hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
+        self.glass(r, r.h.f64() * 0.5, 2.0, ui_glass::dock(), px, py, if hov { 0.45 } else { 0.0 });
+        self.layer = 1;
+        inner := ui_geometry::Rect { x: r.x + 2, y: r.y + 2, w: r.w - 4, h: r.h - 4 };
+        self.pill(inner, accent, if hov { 0.16 } else { 0.07 }, accent, if hov { 0.09 } else { 0.03 }, 0xffffff, if hov { 0.20 } else { 0.0 });
+        hov
+    }
+
     // Smooth 60 fps native GPU anti-aliased Liquid Glass comet-ring spinner.
     pub fn spinner(&self, x: i64, y: i64, rgb: u32, alpha: f64) {
         if alpha <= 0.01 { return; }

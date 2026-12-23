@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.8)
+- Every small control floating over a `borg-ui` chat (Restart UI, Jump to bottom, connection state, Review, notices) is made of the composer's glass.
 - `borg-ui` no longer restarts itself when an update is installed. A "Restart UI" button appears instead, and clicking it brings back the open thread and typed prompt.
 - The status row counts open to-dos ("2 to-dos") instead of "plan 4/6", and hides the count once all are done.
 - An action parked in `await_watchers` or `wait_agent` is marked as waiting again, and so is its group in `borg-ui`. The daemon tried to mark it while the action was briefly off its list, so it kept showing as running.
