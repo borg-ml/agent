@@ -1329,7 +1329,13 @@ impl Browser {
                 self.dict_since_ms = 0;
             }
             if Some(ev) := doc.get("error") {
-                if Some(es) := ev.as_str() { self.fail(es); }
+                if Some(es) := ev.as_str() {
+                    if kind == "dictation.stop" && es == "no speech detected" {
+                        self.toast("No speech detected — check microphone mute/input");
+                    } else {
+                        self.fail(es);
+                    }
+                }
             }
             self.dirty = true;
             return;

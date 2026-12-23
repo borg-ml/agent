@@ -435,7 +435,7 @@ impl Composer {
         else if Some(image) := ui_attachment::load(path) {
             self.image = image;
             app.error = "".to_string();
-        } else { app.error = "Drop one local PNG or JPEG up to 2 MiB".to_string(); }
+        } else { app.error = "Drop one local PNG or JPEG up to 50 MiB".to_string(); }
         app.dirty = true;
     }
 
@@ -447,7 +447,7 @@ impl Composer {
             return false;
         }
         Some(image) := ui_attachment::load_bytes(bytes) else {
-            app.error = "Clipboard image is unsupported or over 2 MiB".to_string();
+            app.error = "Clipboard image is unsupported or over 50 MiB".to_string();
             app.dirty = true;
             return false;
         };
@@ -798,13 +798,15 @@ impl Composer {
     }
 
     fn submit(&mut self, app: &mut ui_sessions::Browser) {
-        if !self.composing() && !app.pending && self.lines.len() > 0 {
-            if self.runtime.len() > 0 {
-                app.review(self.id, &self.runtime, &self.editor.text().to_text_lossy());
-                return;
-            }
-            self.sent = app.send(self.id, &self.editor.text().to_text_lossy(), &self.image);
+        if self.composing() || app.pending { return; }
+        trimmed := self.editor.text().trim();
+        if self.runtime.len() > 0 {
+            if trimmed.len() == 0 { return; }
+            app.review(self.id, &self.runtime, &self.editor.text().to_text_lossy());
+            return;
         }
+        if trimmed.len() == 0 && self.image.bytes.len() == 0 { return; }
+        self.sent = app.send(self.id, &self.editor.text().to_text_lossy(), &self.image);
     }
 
     pub fn multiline(&self) -> bool { self.lines.len() > 1 || self.composing() }

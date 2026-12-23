@@ -43,6 +43,7 @@ extern "C" lib "grail_wl" fn gui_wl_set_title(w: u64, title: CStr);
 extern "C" lib "grail_wl" fn gui_wl_set_cursor(w: u64, shape: i32);
 extern "C" lib "grail_wl" fn gui_wl_set_text_input(w: u64, enabled: i32, x: i32, y: i32, width: i32, height: i32, surrounding: CStr, cursor: i32, anchor: i32);
 extern "C" lib "grail_wl" fn gui_wl_clipboard_get(w: u64, out: CMutPtr, cap: u64) -> u64;
+extern "C" lib "grail_wl" fn gui_wl_clipboard_has_image(w: u64) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_clipboard_get_image(w: u64, out: CMutPtr, cap: u64, is_jpeg: CMutPtr) -> u64;
 extern "C" lib "grail_wl" fn gui_wl_clipboard_set(w: u64, utf8: CPtr, len: u64) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_wait_event(w: u64, out: &mut WlEvent, timeout_ms: i32) -> i32;
@@ -78,7 +79,21 @@ extern "C" lib "grail_ui_vk" fn gui_vk_destroy(vk: u64);
 extern "C" lib "grail_ui_vk" fn gui_vk_resize(vk: u64, w: u32, h: u32) -> i32;
 extern "C" lib "grail_ui_vk" fn gui_vk_create_texture(vk: u64, w: u32, h: u32, rgba: CPtr) -> u32;
 extern "C" lib "grail_ui_vk" fn gui_vk_update_texture(vk: u64, tex_id: u32, x: u32, y: u32, w: u32, h: u32, rgba: CPtr) -> i32;
+$c struct AtlasRect {
+    tex_id: u32,
+    page: u32,
+    gen: u32,
+    x: u32,
+    y: u32,
+    atlas_w: u32,
+    atlas_h: u32
+}
+
 extern "C" lib "grail_ui_vk" fn gui_vk_destroy_texture(vk: u64, tex_id: u32);
+extern "C" lib "grail_ui_vk" fn gui_vk_atlas_pack(vk: u64, w: u32, h: u32, rgba: CPtr, out: &mut AtlasRect) -> i32;
+extern "C" lib "grail_ui_vk" fn gui_vk_atlas_gen(vk: u64, page: u32) -> u32;
+extern "C" lib "grail_ui_vk" fn gui_vk_atlas_touch(vk: u64, page: u32);
+extern "C" lib "grail_ui_vk" fn gui_vk_atlas_clear(vk: u64);
 extern "C" lib "grail_ui_vk" fn gui_vk_begin_frame(vk: u64, r: f32, g: f32, b: f32, a: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_rect(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, radius: f32, squircle_n: f32, border_px: f32, top_rgb: u32, top_a: f32, bot_rgb: u32, bot_a: f32, brd_rgb: u32, brd_a: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glow(vk: u64, x: f32, y: f32, w: f32, h: f32, primary_rgb: u32, secondary_rgb: u32, intensity: f32, height_frac: f32, rim_strength: f32, focus_x: f32);
@@ -191,8 +206,8 @@ pub fn copied() -> []u8 {
 pub fn copied_image() -> []u8 {
     unsafe {
         wl := gui_wl_active();
-        if wl == 0 { return []; }
-        mut buf := []u8[0; 2097152];
+        if wl == 0 || gui_wl_clipboard_has_image(wl) == 0 { return []; }
+        mut buf := []u8[0; 52428800];
         cap := buf.len();
         n := gui_wl_clipboard_get_image(wl, buf.cptr_mut(), cap, CMutPtr::null());
         if n == 0 || n > buf.len() { return []; }
@@ -230,11 +245,20 @@ struct Atlas {
 
 const LABEL_CAP: u64 = 1536;
 const LABEL_BUCKETS: u64 = 4096;
+const WIDTH_CAP: u64 = 4096;
+const WIDTH_BUCKETS: u64 = 8192;
 
 struct Label {
     hash: u64,
     text: string, visual: bool, code: bool, color: bool, px: f64, weight: f64, optical_pt: f64,
-    texture: u32, w: i64, h: i64, left: i64, top: i64, advance: f64
+    texture: u32, page: u32, gen: u32, ax: u32, ay: u32, aw: u32, ah: u32,
+    w: i64, h: i64, left: i64, top: i64, advance: f64
+}
+
+struct WidthEntry {
+    hash: u64,
+    text: string, code: bool, px: f64, weight: f64, optical_pt: f64,
+    advance: f64
 }
 
 fn label_hash(text: &str, style: ui_type::Style, code: bool, visual: bool) -> u64 {
@@ -277,7 +301,8 @@ pub struct Window {
     pub height: i64 = 740,
     pub scale: f64 = 1.0,
     font: []u8, mono: []u8, fallback: []u8, rtl: []u8, emoji: []u8,
-    labels: []Label, label_buckets: []u32 = [], next: u64 = 0
+    labels: []Label, label_buckets: []u32 = [], next: u64 = 0,
+    widths: []WidthEntry = [], width_buckets: []u32 = [], width_next: u64 = 0
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -486,10 +511,13 @@ impl Window {
             ph := gui_wl_pixel_height(self.wl).max(1);
             scale := gui_wl_scale(self.wl).f64().max(0.5);
             if scale != self.scale {
-                for l in &self.labels { gui_vk_destroy_texture(self.vk, l.texture); }
+                gui_vk_atlas_clear(self.vk);
                 self.labels = [];
                 self.label_buckets.clear();
                 self.next = 0;
+                self.widths.clear();
+                self.width_buckets.clear();
+                self.width_next = 0;
                 self.clear_cells();
             }
             self.width = lw;
@@ -522,7 +550,6 @@ impl Window {
     pub fn close(&mut self) {
         self.clear_cells();
         unsafe {
-            for l in &self.labels { gui_vk_destroy_texture(self.vk, l.texture); }
             if self.vk != 0 { gui_vk_destroy(self.vk); self.vk = 0; }
             if self.wl != 0 { gui_wl_close(self.wl); self.wl = 0; }
         }
@@ -687,7 +714,7 @@ impl Window {
 
     pub fn toggle_contrast(&mut self) {
         self.contrast = !self.contrast;
-        unsafe { for l in &self.labels { gui_vk_destroy_texture(self.vk, l.texture); } }
+        unsafe { gui_vk_atlas_clear(self.vk); }
         self.labels = [];
         self.label_buckets.clear();
         self.next = 0;
@@ -741,7 +768,9 @@ impl Window {
                 if i < self.labels.len() {
                     l := &self.labels[i];
                     if l.hash == h && l.code == code && l.visual == visual && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text {
-                        return Some(i);
+                        if unsafe { gui_vk_atlas_gen(self.vk, l.page) } == l.gen {
+                            return Some(i);
+                        }
                     }
                 }
                 b = (b + 1) & mask;
@@ -769,13 +798,14 @@ impl Window {
         }
         unsafe {
             pixels := if adjusted.len() == 0 { &run.rgba } else { &adjusted };
-            tex := gui_vk_create_texture(self.vk, run.w.u32(), run.h.u32(), pixels.cptr());
-            if tex == 0 { return None; }
+            mut ar := AtlasRect { tex_id: 0, page: 0, gen: 0, x: 0, y: 0, atlas_w: 0, atlas_h: 0 };
+            if gui_vk_atlas_pack(self.vk, run.w.u32(), run.h.u32(), pixels.cptr(), &mut ar) != 0 { return None; }
             h := label_hash(text, style, code, visual);
             label := Label {
                 hash: h, code, visual, color: is_color, text: text.to_string(),
                 px: style.px, weight: style.weight, optical_pt: style.optical_pt,
-                texture: tex, w: run.w, h: run.h, left: run.left, top: run.top, advance: run.advance
+                texture: ar.tex_id, page: ar.page, gen: ar.gen, ax: ar.x, ay: ar.y, aw: ar.atlas_w, ah: ar.atlas_h,
+                w: run.w, h: run.h, left: run.left, top: run.top, advance: run.advance
             };
             if self.labels.len() < LABEL_CAP {
                 slot := self.labels.len();
@@ -784,7 +814,6 @@ impl Window {
                 return Some(slot);
             }
             slot := self.next;
-            gui_vk_destroy_texture(self.vk, self.labels[slot].texture);
             self.labels[slot] = label;
             self.next = (slot + 1) % self.labels.len();
             self.rebuild_buckets();
@@ -865,24 +894,97 @@ impl Window {
         self.blit(i, x, baseline, width, rgb)
     }
 
-    pub fn label_width(&mut self, text: &str, size: f64, weight: f64) -> i64? {
-        if Some(i) := self.label_slot(text, size, weight, false) {
-            l := &self.labels[i];
-            return Some((l.advance / self.scale).ceil().i64());
+    fn rebuild_width_buckets(&mut self) {
+        self.width_buckets.clear();
+        for _ in WIDTH_BUCKETS { self.width_buckets.push(0); }
+        mask := WIDTH_BUCKETS - 1;
+        for i in self.widths.len() {
+            mut b := self.widths[i].hash & mask;
+            for _ in 32 {
+                if self.width_buckets[b] == 0 {
+                    self.width_buckets[b] = (i + 1).u32();
+                    break;
+                }
+                b = (b + 1) & mask;
+            }
         }
-        style := ui_type::Style { px: self.scale * size, weight, tabular: false };
-        lines := self.layout(false, text.bytes(), style, 16384.0);
-        if lines.len() > 0 { Some((lines[0].advance / self.scale).ceil().i64()) } else { None }
+    }
+
+    fn width_insert(&mut self, slot: u64, h: u64) {
+        if self.width_buckets.len() != WIDTH_BUCKETS {
+            self.rebuild_width_buckets();
+            return;
+        }
+        mask := WIDTH_BUCKETS - 1;
+        mut b := h & mask;
+        for _ in 32 {
+            v := self.width_buckets[b];
+            if v == 0 || v == (slot + 1).u32() {
+                self.width_buckets[b] = (slot + 1).u32();
+                return;
+            }
+            b = (b + 1) & mask;
+        }
+        self.rebuild_width_buckets();
+    }
+
+    fn width_lookup(&self, text: &str, style: ui_type::Style, code: bool) -> f64? {
+        if self.widths.len() == 0 || self.width_buckets.len() != WIDTH_BUCKETS { return None; }
+        h := label_hash(text, style, code, false);
+        mask := WIDTH_BUCKETS - 1;
+        mut b := h & mask;
+        for _ in 32 {
+            v := self.width_buckets[b];
+            if v == 0 { return None; }
+            i := (v - 1).u64();
+            if i < self.widths.len() {
+                e := &self.widths[i];
+                if e.hash == h && e.code == code && e.px == style.px && e.weight == style.weight && e.optical_pt == style.optical_pt && e.text == text {
+                    return Some(e.advance);
+                }
+            }
+            b = (b + 1) & mask;
+        }
+        None
+    }
+
+    fn measure_cached(&mut self, text: &str, size: f64, weight: f64, code: bool) -> i64? {
+        if text.len() == 0 { return Some(0); }
+        s := self.scale;
+        optical_pt := if size >= 20.0 && !code { size * 0.75 } else { 0.0 };
+        style := ui_type::Style { px: s * size, weight, tabular: false, optical_pt };
+        // Fast path 1: already rasterized as a GPU label
+        if Some(i) := self.lookup(text, style, code, false) {
+            return Some((self.labels[i].advance / s).ceil().i64());
+        }
+        // Fast path 2: pure-CPU width cache hit (zero GPU upload, zero HarfBuzz)
+        if Some(adv) := self.width_lookup(text, style, code) {
+            return Some((adv / s).ceil().i64());
+        }
+        // Slow path: pure-CPU HarfBuzz advance only (NO rasterization, NO Vulkan texture upload!)
+        face := if code { &self.mono } else { &self.font };
+        adv := ui_type::measure_width(face, &self.fallback, text.bytes(), style) ?? return None;
+        h := label_hash(text, style, code, false);
+        entry := WidthEntry { hash: h, text: text.to_string(), code, px: style.px, weight: style.weight, optical_pt: style.optical_pt, advance: adv };
+        if self.widths.len() < WIDTH_CAP {
+            slot := self.widths.len();
+            self.widths.push(entry);
+            self.width_insert(slot, h);
+        } else {
+            slot := self.width_next;
+            self.widths[slot] = entry;
+            self.width_next = (slot + 1) % self.widths.len();
+            self.rebuild_width_buckets();
+        }
+        Some((adv / s).ceil().i64())
+    }
+
+    pub fn label_width(&mut self, text: &str, size: f64, weight: f64) -> i64? {
+        self.measure_cached(text, size, weight, false)
     }
 
     pub fn code_width(&mut self, text: &str) -> i64? {
-        if Some(i) := self.label_slot(text, 14.0, 400.0, true) {
-            l := &self.labels[i];
-            return Some((l.advance / self.scale).ceil().i64());
-        }
-        style := ui_type::Style { px: self.scale * 14.0, weight: 400.0, tabular: false };
-        lines := self.layout(true, text.bytes(), style, 16384.0);
-        if lines.len() > 0 { Some((lines[0].advance / self.scale).ceil().i64()) } else { None }
+        self.measure_cached(text, 14.0, 400.0, true)
     }
 
     fn label_slot(&mut self, text: &str, size: f64, weight: f64, code: bool) -> u64? {
@@ -904,7 +1006,8 @@ impl Window {
 
     fn blit(&self, i: u64, x: i64, baseline: i64, width: i64, rgb: u32) -> bool {
         l := &self.labels[i];
-        self.blit_mask(l.texture, l.w.f32(), l.h.f32(), 0.0, 0.0, l.w, l.h, l.left, l.top,
+        unsafe { gui_vk_atlas_touch(self.vk, l.page); }
+        self.blit_mask(l.texture, l.aw.f32(), l.ah.f32(), l.ax.f32(), l.ay.f32(), l.w, l.h, l.left, l.top,
             x, baseline, width, rgb, (x.f64() * self.scale).round(), l.color, true)
     }
 

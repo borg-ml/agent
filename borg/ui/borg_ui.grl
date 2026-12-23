@@ -208,7 +208,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         hov_row := has_ptr && py > 62.0 && ui_geometry::contains(card_r, px.i64(), py.i64());
         if i != cursor {
             if hov_row {
-                w.card(card_r, 14.0, 4.0, 1.0, 0xffffff, 0.016, 0xffffff, 0.011, 0xffffff, 0.024);
+                w.card(card_r, 14.0, 4.0, 1.0, 0xffffff, 0.036, 0xffffff, 0.024, 0xffffff, 0.068);
             } else if i + 1 < list.end && i + 1 != cursor {
                 w.fill_alpha(rect(r.x + 18, r.y + r.h - 1, r.w - 36, 1), 0xffffff, 0.012);
             }
@@ -463,6 +463,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if !reading && (app.take_created() || (opening && app.online && app.cursor < app.rows.len())) {
             reading = true;
+            last_hover_key = 0;
             pane = ui_team::Pane { size: pane.size, .. };
             if !app.resume() { return false; }
             reader = ui_reading::new();
@@ -693,7 +694,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         anim_active := picker.animating() || list_anim || toast_anim || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
-            else if reader.moving() || terminal.busy() { app.wait_ms().min(6) }
+            else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
             else if anim_active { app.wait_ms().min(14) }
             else if pulse_anim { app.wait_ms().min(33) }
             else { app.wait_ms() };
@@ -1175,10 +1176,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.kind == 0x403 {
                 // Wheel vertical delta overlays button.x; direction overlays button.y.
                 delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
-                (mpx, _) := w.pointer_pos();
+                (mpx, mpy) := w.pointer_pos();
                 if pane.open && mpx.i64() >= chat {
                     if pane.wheel(delta, w.height, app.team.len()) { app.dirty = true; }
-                } else if reader.wheel(delta, reduced) {
+                } else if reader.wheel_at(mpx.i64(), mpy.i64(), delta, reduced, &app.transcript) {
                     app.dirty = true;
                 }
                 continue;
@@ -1448,8 +1449,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if e.kind == 0x403 {
             delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
-            if delta > 0.0 && app.cursor + 1 < app.rows.len() { app.cursor += 1; app.dirty = true; }
-            else if delta < 0.0 && app.cursor > 0 { app.cursor -= 1; app.dirty = true; }
+            if delta > 0.0 && app.cursor + 1 < app.rows.len() { app.cursor += 1; last_hover_key = 0; app.dirty = true; }
+            else if delta < 0.0 && app.cursor > 0 { app.cursor -= 1; last_hover_key = 0; app.dirty = true; }
         }
         if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
             cx := e.x.i64();
