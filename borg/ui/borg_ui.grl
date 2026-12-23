@@ -416,12 +416,16 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
 fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::Browser,
     cell: &mut ui_composer::Composer, viewer: &mut client_html::Viewer) -> bool {
     if block == 0 || app.pending { return false; }
+    i := app.transcript.locate(block);
+    if i >= app.transcript.len() || app.transcript.view(i).block_id != block { return false; }
+    if app.transcript.view(i).is_inspectable() {
+        reader.open_tool(block, app.transcript.view(i).is_running_tool());
+        return false;
+    }
     if app.transcript.toggle(block) {
         reader.focus(block);
         return false;
     }
-    i := app.transcript.locate(block);
-    if i >= app.transcript.len() || app.transcript.view(i).block_id != block { return false; }
     if app.transcript.view(i).image_rows > 1 { app.inspect_image(i); return false; }
     if app.transcript.view(i).language == "html" {
         app.error = viewer.open(app.transcript.view(i).text.bytes()).to_string();
@@ -756,10 +760,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 // ---- Layer 1: Concentric floating header (Sessions · Title · Path · Actions) ----
                 w.set_layer(1);
                 has_ptr := px > 0.0 && py > 0.0;
-                back_lbl := if app.focused_subagent { "‹  Director" } else { "‹  Sessions" };
-                back_rect = rect(24, 18, if app.focused_subagent { 98 } else { 96 }, 30);
+                in_tool := reader.focused_tool != 0;
+                back_lbl := if in_tool { "‹  Back" } else if app.focused_subagent { "‹  Director" } else { "‹  Sessions" };
+                back_rect = rect(24, 18, if in_tool { 78 } else if app.focused_subagent { 98 } else { 96 }, 30);
                 hov_back := !app.pending && has_ptr && ui_geometry::contains(back_rect, px.i64(), py.i64());
-                if app.focused_subagent {
+                if in_tool {
+                    w.pill(back_rect, 0xf27d24, if hov_back { 0.28 } else { 0.16 }, 0xdc6418, if hov_back { 0.18 } else { 0.10 }, 0xffb870, if hov_back { 0.60 } else { 0.38 });
+                    w.label(34, 38, 68, back_lbl, if hov_back { 0xffffff } else { 0xffdec0 }, 14.0, 560.0);
+                } else if app.focused_subagent {
                     w.pill(back_rect, 0x9e7bff, if hov_back { 0.28 } else { 0.16 }, 0x6f4ad8, if hov_back { 0.18 } else { 0.10 }, 0xc8b5ff, if hov_back { 0.56 } else { 0.36 });
                     w.label(34, 38, 88, back_lbl, if hov_back { 0xffffff } else { 0xe9dcff }, 14.0, 560.0);
                 } else {
@@ -768,7 +776,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                     w.label(34, 38, 86, back_lbl, if hov_back { 0xffffff } else { 0xcac0c4 }, 14.0, 520.0);
                 }
-                w.describe(.Button, if app.focused_subagent { "Back to Director" } else { "Sessions" }, "", false, back_rect.x, back_rect.y, back_rect.w, back_rect.h);
+                w.describe(.Button, if in_tool { "Back to transcript" } else if app.focused_subagent { "Back to Director" } else { "Sessions" }, "", false, back_rect.x, back_rect.y, back_rect.w, back_rect.h);
 
                 mut right_cursor := (width - 16) - 9;
                 path_rect = rect(0, 0, 0, 0);
@@ -861,16 +869,28 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                             w.describe(.Status, &app.billing, "", false, x, 18, span, 22);
                         }
                     }
-                    if content_width > 0 && title_row {
-                        raw_hdr_t := if app.focused_subagent { f"{app.focused_agent_name}  ·  subagent" } else { app.rows[app.cursor].title.to_string() };
-                        t_show := truncate_ellipsis(w, &raw_hdr_t, content_width, 15.0, 550.0);
-                        tw := (w.label_width(&t_show, 15.0, 550.0) ?? 120).min(content_width);
-                        title_rect = rect(126, 18, tw + 16, 30);
-                        hov_t := !editing && has_ptr && ui_geometry::contains(title_rect, px.i64(), py.i64());
+                    if content_width > 0 && (title_row || in_tool) {
+                        mut raw_hdr_t := if app.focused_subagent { f"{app.focused_agent_name}  ·  subagent" }
+                            else if title_row { app.rows[app.cursor].title.to_string() }
+                            else { "".to_string() };
+                        if in_tool {
+                            ti := app.transcript.locate(reader.focused_tool);
+                            if ti < app.transcript.len() && app.transcript.view(ti).block_id == reader.focused_tool {
+                                tm := app.transcript.view(ti);
+                                raw_hdr_t = if tm.tool_summary.len() > 0 { f"{tm.tool_name}  ·  {tm.tool_summary}" }
+                                    else if tm.tool_name.len() > 0 { tm.tool_name.to_string() }
+                                    else { tm.detail.to_string() };
+                            }
+                        }
+                        title_x0: i64 = if in_tool { 114 } else { 134 };
+                        t_show := truncate_ellipsis(w, &raw_hdr_t, (right_cursor - title_x0 - 8).max(0), 15.0, 550.0);
+                        tw := (w.label_width(&t_show, 15.0, 550.0) ?? 120).min((right_cursor - title_x0 - 8).max(0));
+                        title_rect = rect(title_x0 - 8, 18, tw + 16, 30);
+                        hov_t := !editing && !in_tool && has_ptr && ui_geometry::contains(title_rect, px.i64(), py.i64());
                         if hov_t {
                             w.pill(title_rect, 0xffffff, 0.08, 0xffffff, 0.05, 0xffffff, 0.16);
                         }
-                        w.label(134, 38, content_width, &t_show, if hov_t { 0xffffff } else { TEXT }, 15.0, 550.0);
+                        w.label(title_x0, 38, (right_cursor - title_x0 - 8).max(0), &t_show, if hov_t { 0xffffff } else { TEXT }, 15.0, 550.0);
                     }
                 }
 
@@ -924,7 +944,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         spinner_anim := (reading && (app.running || app.transcript.has_active_tool() || !app.live)) || resume_running;
         pulse_anim := reading && app.dict_state == 1;
-        anim_active := picker.animating() || settings.animating() || team_pop.animating() || list_anim || toast_anim || mode_glow.active();
+        anim_active := picker.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || toast_anim || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
@@ -1313,6 +1333,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if e.code == 63 && e.repeat == 0 && (mods & 0xfc3) == 0 { action = Action::Team; }
                 if e.code == 41 && e.repeat == 0 && (mods & 0xfc3) == 0 {
                     if team_pop.open() { action = Action::Team; }
+                    else if reader.focused_tool != 0 { action = Action::Back; }
                     else if reader.target != 0 { action = Action::Back; }
                     else if app.running {
                         app.stop(app.active);
@@ -1350,7 +1371,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if action == Action::Create { app.create(); }
             if action == Action::Back {
-                if reader.target != 0 { reader.target = 0; }
+                if reader.close_tool() {}
+                else if reader.target != 0 { reader.target = 0; }
                 else if app.focused_subagent {
                     if app.focus_director() { reader = ui_reading::new(); picker.close(); team_pop.close(); }
                 } else {
@@ -1561,6 +1583,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if !app.pending && ((back_rect.w > 0 && ui_geometry::contains(back_rect, cx, cy)) || (cx < 112 && cy < 50)) {
                     picker.close();
                     team_pop.close();
+                    if reader.close_tool() {
+                        app.dirty = true;
+                        continue;
+                    }
                     if app.focused_subagent {
                         if app.focus_director() { reader = ui_reading::new(); }
                     } else {
@@ -1742,7 +1768,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if copy_blk != 0 {
                     txt := app.transcript.block_text(copy_blk);
                     if txt.len() > 0 && ui_window::copy(&txt) {
-                        app.toast("Copied message");
+                        app.toast(if reader.focused_tool != 0 { "Copied tool details" } else { "Copied message" });
                     }
                     app.dirty = true;
                     continue;

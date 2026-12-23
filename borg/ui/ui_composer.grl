@@ -141,7 +141,15 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             }
             cx += icon_w;
             if is_run {
-                w.label_tabular(cx, sy, sw + 2, &st_txt, disp_col, 12.0, st_wt);
+                do_sweep := app.cfg.animations && !hov_st;
+                sb_col: u32 = if app.focused_subagent { 0x9b7bf7 } else { 0xff8470 };
+                txt_col: u32 = if do_sweep { sb_col } else { disp_col };
+                if do_sweep {
+                    act_w := (w.label_width_tabular(&st_txt, 12.0, st_wt) ?? sw).min(sw);
+                    w.set_sweep_status(cx, act_w, app.focused_subagent);
+                }
+                w.label_tabular(cx, sy, sw + 2, &st_txt, txt_col, 12.0, st_wt);
+                if do_sweep { w.clear_sweep(); }
             } else {
                 w.label(cx, sy, sw + 2, &st_txt, disp_col, 12.0, st_wt);
             }

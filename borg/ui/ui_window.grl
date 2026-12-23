@@ -102,6 +102,7 @@ extern "C" lib "grail_ui_vk" fn gui_vk_push_glow(vk: u64, x: f32, y: f32, w: f32
 extern "C" lib "grail_ui_vk" fn gui_vk_push_spinner(vk: u64, layer: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, phase_rad: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_icon(vk: u64, layer: i32, icon_kind: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, extra0: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glyph(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, u0: f32, v0: f32, u1: f32, v1: f32, tex_id: u32, tint_rgb: u32, tint_a: f32, is_color: i32, nearest: i32);
+extern "C" lib "grail_ui_vk" fn gui_vk_push_glyph_sweep(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, u0: f32, v0: f32, u1: f32, v1: f32, tex_id: u32, tint_rgb: u32, tint_a: f32, nearest: i32, sweep_mode: i32, sweep_center_x: f32, sweep_half_px: f32, mid_rgb: u32, peak_rgb: u32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glass(vk: u64, desc: &mut VkGlassDesc);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_damage(vk: u64, x: i32, y: i32, w: u32, h: u32);
 extern "C" lib "grail_ui_vk" fn gui_vk_end_frame(vk: u64) -> i32;
@@ -305,6 +306,11 @@ pub struct Window {
     picked_at: u64 = 0,
     layer: i32 = 0,
     text_alpha: f32 = 1.0,
+    sweep_mode: i32 = 0,
+    sweep_center_x: f32 = 0.0,
+    sweep_half_px: f32 = 0.0,
+    sweep_mid_rgb: u32 = 0,
+    sweep_peak_rgb: u32 = 0,
     clip_on: bool = false,
     clip_x: f32 = 0.0,
     clip_y: f32 = 0.0,
@@ -636,6 +642,18 @@ impl Window {
         }
     }
 
+    pub fn chevron(&self, x: i64, y: i64, rgb: u32, alpha: f64, ccw_rad: f64) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        cx := (x.f32() + 4.5) * s;
+        cy := (y.f32() + 4.5) * s;
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, 7, cx, cy, 4.6 * s, 1.45 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), ccw_rad.f32());
+        }
+    }
+
 
     pub fn paper_plane(&self, cx: f64, cy: f64, radius: f64, rgb: u32, alpha: f64) {
         if alpha <= 0.01 { return; }
@@ -885,6 +903,37 @@ impl Window {
 
     pub fn set_text_alpha(&mut self, a: f64) { self.text_alpha = a.clamp(0.0, 1.0).f32(); }
 
+    // TUI-style sunburst sweep for running status (3.555 s pass, 4.74 s cycle, salmon -> orange -> gold).
+    pub fn set_sweep_status(&mut self, x: i64, span_w: i64, subagent: bool) {
+        if self.prefs.reduced || span_w <= 0 { self.sweep_mode = 0; return; }
+        phase_ms := (ticks() / 1_000_000) % 4740;
+        pad: f64 = 56.0;
+        period := span_w.f64() + pad * 2.0;
+        cx := x.f64() - pad + (phase_ms.f64() / 3555.0) * period;
+        self.sweep_mode = 2;
+        self.sweep_center_x = (cx * self.scale).f32();
+        self.sweep_half_px = (30.0 * self.scale).f32();
+        self.sweep_mid_rgb = if subagent { 0xc4b5fd } else { 0xffa840 };
+        self.sweep_peak_rgb = if subagent { 0xf2ecff } else { 0xffde78 };
+    }
+
+    // TUI-style activity pulse sweep for running tool/reasoning headers (2.0 s pass, 2.0 s rest).
+    pub fn set_sweep_tool(&mut self, x: i64, span_w: i64) {
+        if self.prefs.reduced || span_w <= 0 { self.sweep_mode = 0; return; }
+        phase_ms := (ticks() / 1_000_000) % 4000;
+        if phase_ms >= 2100 { self.sweep_mode = 0; return; }
+        pad: f64 = 72.0;
+        period := span_w.f64() + pad * 2.0;
+        cx := x.f64() - pad + (phase_ms.f64() / 2000.0) * period;
+        self.sweep_mode = 1;
+        self.sweep_center_x = (cx * self.scale).f32();
+        self.sweep_half_px = (42.0 * self.scale).f32();
+        self.sweep_mid_rgb = 0;
+        self.sweep_peak_rgb = 0;
+    }
+
+    pub fn clear_sweep(&mut self) { self.sweep_mode = 0; }
+
     pub fn label(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64) {
         self.draw_opts(x, baseline, width, text, rgb, size, weight, false, false);
     }
@@ -1099,11 +1148,21 @@ impl Window {
         v1 := (sy + mh.f32()) / tex_h;
         (cx, cy, cw, ch) := self.active_clip();
         unsafe {
-            gui_vk_push_glyph(self.vk, self.layer,
-                left.f32(), top.f32(), w.f32(), mh.f32(),
-                cx, cy, cw, ch,
-                u0, v0, u1, v1,
-                texture, rgb, self.text_alpha, if is_color { 1 } else { 0 }, if nearest { 1 } else { 0 });
+            if self.sweep_mode != 0 && !is_color {
+                gui_vk_push_glyph_sweep(self.vk, self.layer,
+                    left.f32(), top.f32(), w.f32(), mh.f32(),
+                    cx, cy, cw, ch,
+                    u0, v0, u1, v1,
+                    texture, rgb, self.text_alpha, if nearest { 1 } else { 0 },
+                    self.sweep_mode, self.sweep_center_x, self.sweep_half_px,
+                    self.sweep_mid_rgb, self.sweep_peak_rgb);
+            } else {
+                gui_vk_push_glyph(self.vk, self.layer,
+                    left.f32(), top.f32(), w.f32(), mh.f32(),
+                    cx, cy, cw, ch,
+                    u0, v0, u1, v1,
+                    texture, rgb, self.text_alpha, if is_color { 1 } else { 0 }, if nearest { 1 } else { 0 });
+            }
         }
         true
     }
@@ -1222,6 +1281,7 @@ impl Window {
     pub fn begin(&mut self, title: &str) {
         self.layer = 0;
         self.text_alpha = 1.0;
+        self.sweep_mode = 0;
         self.clip_on = false;
         // Linear clear color for deep warm obsidian #110e10 (translucent by default; 0.91 balances crisp dark contrast with subtle wallpaper blur)
         ca: f32 = if self.transparent_window { ui_glass::WINDOW_ALPHA.f32() } else { 1.0 };

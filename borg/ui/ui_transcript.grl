@@ -21,9 +21,14 @@ pub struct Message {
     // Byte starts after the first fragment. Common short messages need none.
     pub cuts: []u64 = [],
     pub detail: string = "".to_string(),
+    pub raw_tool: string = "".to_string(),
     pub tool_name: string = "".to_string(),
     pub tool_summary: string = "".to_string(),
     pub tool_meta: string = "".to_string(),
+    pub tool_input: string = "".to_string(),
+    pub tool_output: string = "".to_string(),
+    pub has_exit: bool = false,
+    pub exit_code: i32 = 0,
     pub duration_ms: u64 = 0,
     pub created_ms: u64 = 0,
     pub status: u16 = 0,
@@ -53,6 +58,23 @@ impl Message {
 
     pub fn last_part(&self) -> u64 {
         if (self.language != "notice") && (self.detail.len() > 0) && !self.expanded { 0 } else { self.cuts.len() }
+    }
+
+    pub fn is_codemode(&self) -> bool {
+        low := to_lower_ascii(&self.raw_tool);
+        low == "runtime_exec" || low == "python" || low == "javascript" || low == "typescript"
+            || low == "exec" || low == "shell" || low == "bash" || low == "run_command" || low == "execute"
+    }
+
+    pub fn is_running_tool(&self) -> bool {
+        self.status == borg_proto::TOOL_STATUS_PENDING || self.status == borg_proto::TOOL_STATUS_RUNNING
+    }
+
+    pub fn is_inspectable(&self) -> bool {
+        if self.detail.len() == 0 { return false; }
+        if self.language == "goal" || self.language == "notice" { return false; }
+        if self.is_running_tool() { return true; }
+        self.tool_input.len() > 0 || self.tool_output.len() > 0 || self.text.len() > 0
     }
 
     // Reader offsets reserve zero for a heading, then count bytes from one.
@@ -326,6 +348,87 @@ fn extract_borg_exec_cmd(code: &str) -> string {
     extract_quoted_arg(code, "borg.sh(")
 }
 
+fn json_str_field(v: &json::Value, key: &str) -> string {
+    if Some(f) := v.get(key) {
+        if Some(s) := f.as_str() { return s.to_string(); }
+    }
+    "".to_string()
+}
+
+fn unwrap_tool_input(raw_inp: &str) -> (string, string) {
+    trimmed := raw_inp.bytes().trim();
+    if trimmed.len() == 0 || trimmed[0] != 123 { return ("".to_string(), raw_inp.to_string()); }
+    match json::parse(trimmed) {
+        Ok(v) => {
+            mut title := json_str_field(&v, "action");
+            if title.len() == 0 { title = json_str_field(&v, "toolSummary"); }
+            code := json_str_field(&v, "code");
+            if code.len() > 0 { return (title, code); }
+            cmd := json_str_field(&v, "cmd");
+            if cmd.len() > 0 { return (title, cmd); }
+            command := json_str_field(&v, "command");
+            if command.len() > 0 { return (title, command); }
+            cmdline := json_str_field(&v, "CommandLine");
+            if cmdline.len() > 0 { return (title, cmdline); }
+            // Pretty-format other JSON argument objects cleanly one key per line
+            if Some(obj) := v.as_object() {
+                mut out := "".to_string();
+                for m in obj {
+                    if out.len() > 0 { out.append("\n"); }
+                    out.append(&m.key);
+                    out.append(": ");
+                    if Some(s) := m.value.as_str() {
+                        if s.find("\n").is_some() {
+                            out.append("\n");
+                            out.append(s);
+                        } else {
+                            out.append(s);
+                        }
+                    } else {
+                        out.append(&json::to_text(&m.value));
+                    }
+                }
+                if out.len() > 0 { return (title, out); }
+            }
+            (title, raw_inp.to_string())
+        },
+        Err(_e) => ("".to_string(), raw_inp.to_string())
+    }
+}
+
+fn unwrap_tool_output(raw_out: &str) -> string {
+    trimmed := raw_out.bytes().trim();
+    if trimmed.len() == 0 || trimmed[0] != 123 { return raw_out.to_string(); }
+    match json::parse(trimmed) {
+        Ok(v) => {
+            stdout := json_str_field(&v, "stdout");
+            stderr := json_str_field(&v, "stderr");
+            err := json_str_field(&v, "error");
+            output := json_str_field(&v, "output");
+            text := json_str_field(&v, "text");
+            if stdout.len() > 0 || stderr.len() > 0 || err.len() > 0 || output.len() > 0 || text.len() > 0 {
+                mut out := "".to_string();
+                if stdout.len() > 0 { out.append(&stdout); }
+                else if output.len() > 0 { out.append(&output); }
+                else if text.len() > 0 { out.append(&text); }
+                if stderr.len() > 0 {
+                    if out.len() > 0 && !out.ends_with("\n") { out.append("\n"); }
+                    out.append("STDERR:\n");
+                    out.append(&stderr);
+                }
+                if err.len() > 0 {
+                    if out.len() > 0 && !out.ends_with("\n") { out.append("\n"); }
+                    out.append("ERROR:\n");
+                    out.append(&err);
+                }
+                return out;
+            }
+            raw_out.to_string()
+        },
+        Err(_e) => raw_out.to_string()
+    }
+}
+
 fn summarize_codemode_code(code: &str) -> (string, string) {
     if code.len() == 0 { return ("".to_string(), "".to_string()); }
     r := extract_quoted_arg(code, "borg.read(");
@@ -472,30 +575,49 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         low_tool := to_lower_ascii(raw_tool);
         raw_sum := c.summary();
         raw_inp := c.input_preview();
+        (json_title, clean_inp) := unwrap_tool_input(raw_inp);
         mut base_name := humanize_tool(c.tool_name());
         mut tsum := if raw_sum.len() > 0 && raw_sum != c.tool_name() { first_line_preview(raw_sum, 96) } else { "".to_string() };
         if low_tool == "python" || low_tool == "runtime_exec" {
             dl := to_lower_ascii(&tsum);
-            if dl == "python" || dl == "javascript" || dl == "typescript" || dl == "mcp tool runtime_exec" || dl == "mcp tool python" {
+            if dl == "python" || dl == "javascript" || dl == "typescript" || dl == "mcp tool runtime_exec"
+                || dl == "mcp tool python" || dl == "mcp_borg_agent_runtime_exec" || dl == "mcp__borg_agent__runtime_exec" {
                 tsum = "".to_string();
+            }
+            if tsum.len() == 0 && json_title.len() > 0 {
+                tsum = first_line_preview(&json_title, 96);
             }
             if tsum.len() > 0 && !looks_like_code_snippet(&tsum) {
                 base_name = tsum.to_string();
                 tsum = "".to_string();
             } else {
-                cmd := extract_borg_exec_cmd(raw_inp);
+                cmd := extract_borg_exec_cmd(&clean_inp);
                 if cmd.len() > 0 {
                     base_name = "Run".to_string();
                     tsum = cmd;
                 } else if tsum.len() == 0 {
-                    (sn, sd) := summarize_codemode_code(raw_inp);
+                    (sn, sd) := summarize_codemode_code(&clean_inp);
                     if sn.len() > 0 {
                         base_name = sn;
                         tsum = sd;
                     }
                 }
             }
-        } else if low_tool == "execute" && to_lower_ascii(&tsum).starts_with("mcp tool ") {
+        } else if tsum.len() == 0 && json_title.len() > 0 {
+            tsum = first_line_preview(&json_title, 96);
+        } else if low_tool == "execute" && (to_lower_ascii(&tsum).starts_with("mcp tool ") || to_lower_ascii(&tsum).starts_with("mcp_borg_agent_") || to_lower_ascii(&tsum).starts_with("mcp__borg_agent__")) {
+            if json_title.len() > 0 {
+                base_name = first_line_preview(&json_title, 96);
+                tsum = "".to_string();
+            } else if to_lower_ascii(&tsum).starts_with("mcp_borg_agent_") || to_lower_ascii(&tsum).starts_with("mcp__borg_agent__") {
+                cmd := extract_borg_exec_cmd(&clean_inp);
+                if cmd.len() > 0 { base_name = "Run".to_string(); tsum = cmd; }
+                else {
+                    (sn, sd) := summarize_codemode_code(&clean_inp);
+                    if sn.len() > 0 { base_name = sn; tsum = sd; }
+                    else { base_name = "Run Python".to_string(); tsum = "".to_string(); }
+                }
+            } else {
             stripped := tsum[9..].bytes().trim().to_text_lossy();
             sl := to_lower_ascii(&stripped);
             if sl == "runtime_exec" || sl == "python" {
@@ -511,6 +633,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             } else if stripped.len() > 0 {
                 base_name = humanize_tool(&stripped);
                 tsum = "".to_string();
+            }
             }
         }
         tname := tool_lifecycle_label(&base_name, status);
@@ -549,15 +672,22 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
                 text.append(c.output_preview());
             }
         }
+        has_ec := c.has_exit_code();
+        ec: i32 = if has_ec { c.exit_code() } else { 0 };
+        t_in := clean_inp;
+        t_out := unwrap_tool_output(c.output_preview());
+        rt_name := raw_tool.to_string();
         if raw_inp.starts_with("--- ") {
-            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, tool_name: tname, tool_summary: tsum, tool_meta: meta, duration_ms: dms, status, streaming, .. });
+            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, .. });
         }
-        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, tool_name: tname, tool_summary: tsum, tool_meta: meta, duration_ms: dms, status, streaming, .. });
+        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, .. });
     }
     if block.has_diff_hunk() {
         d := block.diff_hunk();
-        return Some(Message { block_id: id, user: false, language: "diff", text: d.unified().to_string(),
-            detail: f"Diff   ·   {d.path()}", streaming, .. });
+        uni := d.unified().to_string();
+        return Some(Message { block_id: id, user: false, language: "diff", text: uni.to_string(),
+            detail: f"Diff   ·   {d.path()}", tool_name: "Diff".to_string(), tool_summary: d.path().to_string(),
+            tool_input: uni, streaming, .. });
     }
     if block.has_image_ref() {
         im := block.image_ref();
@@ -700,7 +830,19 @@ impl Transcript {
     pub fn block_text(&self, id: u64) -> []u8 {
         i := self.locate(id);
         if i >= self.rows.len() || self.rows[i].block_id != id { return []; }
-        self.rows[i].text.bytes().to_vec()
+        r := &self.rows[i];
+        if (r.language == "tool" || r.language == "diff") && (r.tool_input.len() > 0 || r.tool_output.len() > 0) {
+            mut out := "".to_string();
+            if r.tool_input.len() > 0 {
+                out.append(&r.tool_input);
+            }
+            if r.tool_output.len() > 0 {
+                if out.len() > 0 { out.append("\n\n--- Output ---\n"); }
+                out.append(&r.tool_output);
+            }
+            return out.bytes().to_vec();
+        }
+        r.text.bytes().to_vec()
     }
 
     pub fn running_cell(&self) -> u64 { self.running }
@@ -772,7 +914,11 @@ impl Transcript {
                 if found {
                     expanded := self.rows[at].expanded;
                     prev_ts := self.rows[at].created_ms;
+                    prev_out := self.rows[at].tool_output.to_string();
                     row.created_ms = if prev_ts > 0 { prev_ts } else { net_tunnel::wall_ms() };
+                    if row.tool_output.len() == 0 && prev_out.len() > 0 && row.is_running_tool() {
+                        row.tool_output = prev_out;
+                    }
                     self.rows[at] = row;
                     self.rows[at].expanded = expanded;
                 } else {
@@ -787,7 +933,11 @@ impl Transcript {
             }
         } else if !found { return; }
         if !commit && delta.op().u16() == borg_proto::DELTA_OP_APPEND_TEXT {
-            self.rows[at].text.append(delta.text());
+            chunk := delta.text();
+            if self.rows[at].language == "tool" || self.rows[at].language == "diff" {
+                self.rows[at].tool_output.append(chunk);
+            }
+            self.rows[at].text.append(chunk);
             self.rows[at].streaming = true;
             self.revision += 1;
         }
