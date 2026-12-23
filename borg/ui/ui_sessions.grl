@@ -151,7 +151,9 @@ pub struct Browser {
     pub cwd: string = "".to_string(),
     pub access: i64 = -1,
     pub context_used: u64 = 0,
+    pub context_budget_used: u64 = 0,
     pub context_max: u64 = 0,
+    pub context_limit: u64 = 0,
     pub checkpoint: string = "".to_string(),
     pub efforts: []string = [],
     pub fast: bool = false,
@@ -278,6 +280,14 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
 }
 
 impl Browser {
+    pub fn effective_context_used(&self) -> u64 {
+        self.context_used.max(self.context_budget_used)
+    }
+
+    pub fn effective_context_budget(&self) -> u64 {
+        if self.context_limit > 0 { self.context_limit } else { self.context_max }
+    }
+
     pub fn open() -> Browser? {
         net_tunnel::ignore_sigpipe();
         c := open_client();
@@ -786,7 +796,9 @@ impl Browser {
             }
         }
         self.context_used = 0;
+        self.context_budget_used = 0;
         self.context_max = 0;
+        self.context_limit = 0;
         self.error = "".to_string();
         self.transcript.clear();
         self.reset_status();
@@ -1755,6 +1767,18 @@ impl Browser {
                 if u != self.context_max { self.context_max = u; self.dirty = true; }
             }
         }
+        if Some(cbu) := result.get("context_budget_used") {
+            if Some(cv) := cbu.as_i64() {
+                u := cv.max(0).u64();
+                if u != self.context_budget_used { self.context_budget_used = u; self.dirty = true; }
+            }
+        }
+        if Some(cl) := result.get("context_limit") {
+            if Some(cv) := cl.as_i64() {
+                u := cv.max(0).u64();
+                if u != self.context_limit { self.context_limit = u; self.dirty = true; }
+            }
+        }
         if Some(cp) := result.get("checkpoint") {
             if Some(cs) := cp.as_str() {
                 if cs != self.checkpoint { self.checkpoint = cs.to_string(); self.dirty = true; }
@@ -2259,7 +2283,9 @@ impl Browser {
         self.effort = "".to_string();
         self.access = -1;
         self.context_used = 0;
+        self.context_budget_used = 0;
         self.context_max = 0;
+        self.context_limit = 0;
         self.error = "".to_string();
         self.transcript.clear();
         self.team.clear();

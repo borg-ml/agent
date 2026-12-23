@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.7)
+- Matched `borg-ui`'s `% context left` and Context popover readout to `borg-tui` (`ui_sessions.grl`, `ui_composer.grl`, `ui_picker.grl`): compute remaining percentage against `context_limit` (compaction budget, e.g. Gemini's 45% proactive threshold) using `context_used.max(context_budget_used)` instead of raw `context_max`.
 
 ## 0.28.7 (2026-12-23)
 - Fixed `borg-ui` action-group scroll isolation (`ui_reading.grl`): scrolling up inside a scrollable action box no longer leaks queued delta/inertia into the background transcript or jumps the viewport anchor when the top of the group is partially off-screen, and adds a brief edge-dwell at group boundaries.

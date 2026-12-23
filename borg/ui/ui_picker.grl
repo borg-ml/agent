@@ -226,9 +226,16 @@ impl Picker {
                 });
             }
         } else if self.kind == .Context {
-            used_k := app.context_used / 1000;
+            used_k := app.effective_context_used() / 1000;
+            budget_k := app.effective_context_budget() / 1000;
             max_k := app.context_max / 1000;
-            info := if app.context_max > 0 { f"{used_k}k / {max_k}k tokens used" } else { "Summarize & trim conversation context".to_string() };
+            info := if budget_k > 0 && app.context_limit > 0 && app.context_limit < app.context_max {
+                f"{used_k}k / {budget_k}k before compact ({max_k}k window)"
+            } else if budget_k > 0 {
+                f"{used_k}k / {budget_k}k tokens used"
+            } else {
+                "Summarize & trim conversation context".to_string()
+            };
             self.items.push(Option {
                 label: "Compact context".to_string(),
                 detail: info,

@@ -111,8 +111,9 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         end_x -= 32;
     }
 
-    if app.context_max > 0 {
-        rem := ((app.context_max.saturating_sub(app.context_used)) * 100) / app.context_max;
+    ctx_budget := app.effective_context_budget();
+    if ctx_budget > 0 {
+        rem := ((ctx_budget.saturating_sub(app.effective_context_used())) * 100) / ctx_budget;
         clbl := f"{rem}% context left";
         ccol: u32 = if rem <= 10 { 0xff7b88 } else if rem <= 20 { 0xf0ad32 } else { 0x9b9095 };
         clw := w.label_width(&clbl, 13.0, 480.0) ?? 92;
@@ -970,14 +971,29 @@ impl Composer {
         }
         if self.image.bytes.len() != 0 {
             format := if self.image.jpeg { "JPEG" } else { "PNG" };
-            badge := f"{format}  {self.image.width}×{self.image.height}   ·   × Remove";
-            bw := w.label_width(&badge, 13.0, 550.0) ?? 180;
-            ir := rect(x - 6, self.top - 60, bw + 12, 22);
+            kb := (self.image.bytes.len() + 512) / 1024;
+            sz_lbl := if kb >= 1024 {
+                f"{kb / 1024}.{(kb % 1024) * 10 / 1024} MB"
+            } else {
+                f"{kb.max(1)} KB"
+            };
+            meta_lbl := f"{self.image.width}×{self.image.height} · {sz_lbl}";
+            fw := w.label_width(format, 12.0, 580.0) ?? 32;
+            mw := w.label_width(&meta_lbl, 12.0, 440.0) ?? 110;
+            chip_w := 28 + fw + 8 + mw + 26;
+            ir := rect(x - 2, self.top - 66, chip_w, 26);
             self.hits.image_remove = ir;
             hi := px > 0.0 && py > 0.0 && ui_geometry::contains(ir, px.i64(), py.i64());
-            if hi { w.pill(ir, 0xff5e6e, 0.18, 0xd9384a, 0.10, 0xff7b88, 0.40); }
-            w.label(x, self.top - 46, width, &badge, if hi { 0xffd6da } else { 0xf27d24 }, 13.0, 550.0);
-            w.describe(.Button, &badge, "", false, ir.x, ir.y, ir.w, ir.h);
+            w.card(ir, 13.0, 3.0, 1.0,
+                if hi { 0x262025 } else { 0x1b161b }, if hi { 0.84 } else { 0.72 },
+                if hi { 0x1f1a1e } else { 0x151116 }, if hi { 0.86 } else { 0.76 },
+                0xffffff, if hi { 0.18 } else { 0.09 });
+            w.paperclip_icon(ir.x.f64() + 14.0, ir.y.f64() + 13.0, 6.2, if hi { 0xe6dedf } else { 0xa3989d }, 0.90);
+            w.label(ir.x + 26, ir.y + 17, fw + 4, format, 0xe8e0df, 12.0, 580.0);
+            w.label(ir.x + 26 + fw + 8, ir.y + 17, mw + 4, &meta_lbl, 0x9b9095, 12.0, 440.0);
+            w.label(ir.x + chip_w - 17, ir.y + 17, 14, "×", if hi { 0xfaf4f1 } else { 0x8f8489 }, 14.0, 520.0);
+            desc := f"Remove attached {format} ({meta_lbl})";
+            w.describe(.Button, &desc, "", false, ir.x, ir.y, ir.w, ir.h);
         }
         tx := x + (if code { 3.i64() } else { 34.i64() });
         tw_max := if code { (width - 108).max(120) } else { (width - 124).max(120) };
