@@ -1,0 +1,52 @@
+module ui_regressions_test;
+use ui_window;
+use ui_reading;
+
+fn assert_true(cond: bool, msg: &str) {
+    if !cond {
+        println(f"FAIL: {msg}");
+        panic(msg);
+    }
+}
+
+fn test_sweep_bounds() {
+    // Wide reasoning & action rows (e.g. 780 px rendered text) must never be capped at 200/380/420 px.
+    wide_span := ui_reading::sweep_row_span(48, 48 + 780);
+    assert_true(wide_span == 780, "wide reasoning/action span must equal full rendered width 780");
+
+    short_span := ui_reading::sweep_row_span(48, 48 + 24);
+    assert_true(short_span == 48, "short span keeps minimum 48 px floor");
+
+    // Verify tool/reasoning sweep traverses cleanly from before left edge to past right edge across wide spans.
+    x0: i64 = 48;
+    span: i64 = 780;
+    c_start := ui_window::tool_sweep_center(x0, span, 0) ?? panic("expected start sweep");
+    assert_true(c_start + ui_window::tool_sweep_half() < x0.f64(), "sweep must start cleanly before left edge");
+
+    c_mid := ui_window::tool_sweep_center(x0, span, ui_window::TOOL_SWEEP_PASS_MS / 2) ?? panic("expected mid sweep");
+    expected_mid := x0.f64() + span.f64() * 0.5;
+    assert_true((c_mid - expected_mid).abs() < 0.5, "sweep midpoint must align with center of wide text");
+
+    // Past 420 px (old buggy cap) the wave must still be sweeping through the remaining text.
+    c_three_quarter := ui_window::tool_sweep_center(x0, span, (ui_window::TOOL_SWEEP_PASS_MS * 3) / 4) ?? panic("expected 3/4 sweep");
+    assert_true(c_three_quarter > (x0 + 500).f64() && c_three_quarter < (x0 + span).f64(), "sweep must travel past 500 px on wide rows");
+
+    c_end := ui_window::tool_sweep_center(x0, span, ui_window::TOOL_SWEEP_PASS_MS) ?? panic("expected end sweep");
+    assert_true(c_end - ui_window::tool_sweep_half() > (x0 + span).f64(), "sweep must exit cleanly past full right edge");
+
+    // Rest window returns None.
+    assert_true(ui_window::tool_sweep_center(x0, span, ui_window::TOOL_SWEEP_CUTOFF_MS).is_none(), "rest window must return None");
+    assert_true(ui_window::tool_sweep_center(x0, 0, 500).is_none(), "zero span returns None");
+
+    // Status sunburst sweep covers full width and wraps cleanly.
+    s_start := ui_window::status_sweep_center(20, 140, 0) ?? panic("expected status start");
+    s_end := ui_window::status_sweep_center(20, 140, ui_window::STATUS_SWEEP_PASS_MS) ?? panic("expected status end");
+    assert_true(s_start + ui_window::status_sweep_half() < 20.0, "status sweep starts before left edge");
+    assert_true(s_end - ui_window::status_sweep_half() > 160.0, "status sweep exits past right edge");
+    println("  ok test_sweep_bounds");
+}
+
+fn main() {
+    test_sweep_bounds();
+    println("ui_regressions_test: all passed");
+}

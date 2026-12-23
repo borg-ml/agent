@@ -130,9 +130,26 @@ case "$cmd" in
       if [ "$stem" = "display_test" ] && [ "$(uname -s)" != "Linux" ]; then
         continue
       fi
+      extra_roots=()
+      if [[ "$stem" == ui_* ]]; then
+        gui_dir="${GRAIL_UI_DIR:-$HOME/grail-ui}"
+        gfx_dir="${GRAIL_GRAPHICS_LIB_DIR:-$HOME/grail/.work/graphics}"
+        if [ "$(uname -s)" != "Linux" ] || [ ! -d "$gui_dir/src" ] || [ ! -d "$gfx_dir" ]; then
+          continue
+        fi
+        export GRAIL_UI_DIR="$gui_dir"
+        export GRAIL_GRAPHICS_LIB_DIR="$gfx_dir"
+        export BORG_NATIVE_LIB="$REPO_ROOT/native/dist/lib"
+        extra_roots=(
+          --module-root "$BORG_DIR/ui"
+          --module-root "$gui_dir/src"
+          --module-root "$gui_dir/access/src"
+          --module-root "$gui_dir/text/src"
+        )
+      fi
       out="$BORG_OUT_DIR/${stem}${suffix}"
       echo "=== TEST $stem${suffix} ==="
-      if "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$t" && "$out"; then
+      if "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${extra_roots[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$t" && "$out"; then
         passed=$((passed + 1))
       else
         failed=$((failed + 1))

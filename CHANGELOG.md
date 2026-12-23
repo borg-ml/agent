@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.5)
+- Fixed `borg-ui` running sweep/shimmer animations stopping partway across wide reasoning, action, and action-group rows (`ui_reading.grl`, `ui_window.grl`): removed the fixed `200`/`380`/`420 px` span caps in favor of exact rendered text width measurement and extended action-group sweeps across the summary text.
 
 ## 0.28.5 (2026-12-23)
 - Promoted `borg-ui` (native Wayland + Vulkan Liquid Glass GUI) and `borg-tui` (TUI) to twin first-class release interfaces with GUI listed first: added `--version` to `borg-ui`, bundled `borg-ui` + `borg-tui` + portable `borg-ui.desktop` & Borg icons into Linux GitHub release tarballs (`scripts/release.sh`, `borg/tools/build.sh`), wired `borg-ui` + desktop entry into `borg update` and `scripts/install.sh`, and updated Grail 0.9 CI checks (`borg_client.grl`, `client_capnp.grl`, `tools/gen_capnp.py`, `proto/test_proto.py`).

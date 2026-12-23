@@ -242,6 +242,11 @@ fn mixed(rows: &mut []Row, w: &ui_window::Window, msg: &ui_transcript::Message, 
 
 const GOAL_PREVIEW_ROWS: u64 = 4;
 
+// Full rendered logical-pixel span for running reasoning/action/group sweeps (never artificially capped).
+pub fn sweep_row_span(start_x: i64, end_x: i64) -> i64 {
+    (end_x - start_x).max(48)
+}
+
 fn goal_preview(rows: &mut []Row, msg: &ui_transcript::Message, start: u64) {
     if msg.language != "goal" || msg.expanded { return; }
     total := rows.len().saturating_sub(start);
@@ -2085,26 +2090,43 @@ impl Reader {
         generating := row.tool_status == borg_proto::TOOL_STATUS_PENDING;
         running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING || generating;
         succeeded := row.tool_status == borg_proto::TOOL_STATUS_SUCCEEDED;
-        do_sweep := running && animate;
-        if do_sweep {
-            w.set_sweep_tool(cx, (end_x - cx).min(200).max(80));
+        start_x := cx;
+        mut nw: i64 = 0;
+        has_name := row.tool_name.len() > 0 && cx < end_x;
+        if has_name {
+            nw = (w.label_width(&row.tool_name, 12.5, 500.0) ?? 60).min(end_x - cx);
         }
-        if row.tool_name.len() > 0 && cx < end_x {
-            nw := (w.label_width(&row.tool_name, 12.5, 500.0) ?? 60).min(end_x - cx);
+        after_name := if has_name { cx + nw + 7 } else { cx };
+        show_spin := running && after_name + 14 < end_x;
+        show_tick := !running && succeeded && after_name + 14 < end_x;
+        sum_x := after_name + (if show_spin { 16.i64() } else if show_tick { 15.i64() } else { 0.i64() });
+        mut sum := "".to_string();
+        mut sw: i64 = 0;
+        if row.tool_summary.len() > 0 && sum_x + 36 < end_x {
+            avail := end_x - sum_x;
+            sum = clip_ellipsis(w, &row.tool_summary, avail, 11.5, 450.0);
+            sw = (w.label_width(&sum, 11.5, 450.0) ?? avail).min(avail);
+        }
+        text_end := if sw > 0 { sum_x + sw } else if has_name { start_x + nw } else { start_x };
+        do_sweep := running && animate && text_end > start_x;
+        if do_sweep {
+            w.set_sweep_tool(start_x, sweep_row_span(start_x, text_end));
+        }
+        if has_name {
             w.label(cx, y, nw + 2, &row.tool_name, if hovered { 0xd8ced1 } else { 0xa89ea3 }, 12.5, 500.0);
             cx += nw + 7;
         }
-        if do_sweep { w.clear_sweep(); }
-        if running && cx + 14 < end_x {
+        if show_spin {
             w.spinner(cx, y - 9, 0xf29a4b, fade);
             cx += 16;
-        } else if succeeded && cx + 14 < end_x {
+        } else if show_tick {
             w.label(cx, y, 14, "✓", 0x7ea852, 12.5, 650.0);
             cx += 15;
         }
-        if row.tool_summary.len() > 0 && cx + 36 < end_x {
-            w.label(cx, y, end_x - cx, &row.tool_summary, 0x8c8288, 11.5, 450.0);
+        if sum.len() > 0 {
+            w.label(cx, y, end_x - cx, &sum, 0x8c8288, 11.5, 450.0);
         }
+        if do_sweep { w.clear_sweep(); }
     }
 
     fn draw_compact_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64, animate: bool) {
@@ -2223,17 +2245,25 @@ impl Reader {
                 w.label(cx, y, 12, g, 0x8c8288, 12.5, 500.0);
             }
             cx += 13;
-            do_th_sweep := th_run && animate;
-            if do_th_sweep {
-                w.set_sweep_tool(cx, (end_x - cx).min(380).max(96));
-            }
+            start_x := cx;
             lbl := if th_run { "Reasoning" } else { "Reasoned" };
             rw := w.label_width(lbl, 12.5, 450.0) ?? 56;
+            sum_x := cx + rw + 10;
+            mut sum := "".to_string();
+            mut sw: i64 = 0;
+            if row.tool_summary.len() > 0 && sum_x + 16 < end_x {
+                avail := end_x - sum_x - 4;
+                sum = clip_ellipsis(w, &row.tool_summary, avail, 12.5, 400.0);
+                sw = (w.label_width(&sum, 12.5, 400.0) ?? (end_x - sum_x)).min(end_x - sum_x);
+            }
+            text_end := if sw > 0 { sum_x + sw } else { start_x + rw };
+            do_th_sweep := th_run && animate;
+            if do_th_sweep {
+                w.set_sweep_tool(start_x, sweep_row_span(start_x, text_end));
+            }
             w.label(cx, y, rw + 2, lbl, if th_run { 0xd99a5b } else { 0x9b9196 }, 12.5, 450.0);
-            cx += rw + 10;
-            if row.tool_summary.len() > 0 && cx + 16 < end_x {
-                sum := clip_ellipsis(w, &row.tool_summary, end_x - cx - 4, 12.5, 400.0);
-                w.label(cx, y, end_x - cx, &sum, 0x8c8288, 12.5, 400.0);
+            if sum.len() > 0 {
+                w.label(sum_x, y, end_x - sum_x, &sum, 0x8c8288, 12.5, 400.0);
             }
             if do_th_sweep { w.clear_sweep(); }
             return;
@@ -2251,27 +2281,40 @@ impl Reader {
             w.label(cx, y, 13, glyph, gcol, 12.5, 550.0);
             cx += 13;
         }
-        do_tool_sweep := (generating || running) && animate;
+        start_x := cx;
+        has_name := row.tool_name.len() > 0 && cx < end_x;
+        nw: i64 = if has_name { (w.label_width(&row.tool_name, 12.5, 450.0) ?? 54).min(end_x - cx) } else { 0 };
+        after_name := if has_name { cx + nw + 10 } else { cx };
+        st_lbl := if failed { "·  Failed" } else if generating { "·  Generating" } else if running { "·  Running" } else if cancelled { "·  Cancelled" } else { "" };
+        st_w: i64 = if st_lbl.len() > 0 { w.label_width(st_lbl, 12.0, 500.0) ?? 56 } else { 0 };
+        st_reserve: i64 = if st_w > 0 { st_w + 12 } else { 0 };
+        mut sum := "".to_string();
+        mut sw: i64 = 0;
+        if row.tool_summary.len() > 0 && after_name + 24 < end_x - st_reserve {
+            avail := (end_x - st_reserve - after_name - 4).max(20);
+            sum = clip_ellipsis(w, &row.tool_summary, avail, 12.5, 400.0);
+            sw = (w.label_width(&sum, 12.5, 400.0) ?? avail).min(avail);
+        }
+        after_sum := if sw > 0 { after_name + sw + 10 } else { after_name };
+        show_st := st_lbl.len() > 0 && after_sum + 16 < end_x;
+        text_end := if show_st { (after_sum + st_w).min(end_x) }
+            else if sw > 0 { after_name + sw }
+            else if has_name { start_x + nw }
+            else { start_x };
+        do_tool_sweep := (generating || running) && animate && text_end > start_x;
         if do_tool_sweep {
-            w.set_sweep_tool(cx, (end_x - cx).min(420).max(100));
+            w.set_sweep_tool(start_x, sweep_row_span(start_x, text_end));
         }
         name_col: u32 = if failed { 0xe6848e } else if generating || running { 0xd99a5b } else { 0xa89ea3 };
-        if row.tool_name.len() > 0 && cx < end_x {
-            nw := (w.label_width(&row.tool_name, 12.5, 450.0) ?? 54).min(end_x - cx);
+        if has_name {
             w.label(cx, y, nw + 2, &row.tool_name, name_col, 12.5, 450.0);
-            cx += nw + 10;
+            cx = after_name;
         }
-        st_lbl := if failed { "·  Failed" } else if generating { "·  Generating" } else if running { "·  Running" } else if cancelled { "·  Cancelled" } else { "" };
-        mut st_reserve: i64 = 0;
-        if st_lbl.len() > 0 { st_reserve = (w.label_width(st_lbl, 12.0, 500.0) ?? 56) + 12; }
-        if row.tool_summary.len() > 0 && cx + 24 < end_x - st_reserve {
-            avail := (end_x - st_reserve - cx - 4).max(20);
-            sum := clip_ellipsis(w, &row.tool_summary, avail, 12.5, 400.0);
-            sw := (w.label_width(&sum, 12.5, 400.0) ?? avail).min(avail);
+        if sum.len() > 0 {
             w.label(cx, y, sw + 2, &sum, 0x8c8288, 12.5, 400.0);
-            cx += sw + 10;
+            cx = after_sum;
         }
-        if st_lbl.len() > 0 && cx + 16 < end_x {
+        if show_st {
             st_col: u32 = if failed { 0xe67c87 } else if generating || running { 0xd99048 } else { 0xcfa03e };
             w.label(cx, y, end_x - cx, st_lbl, st_col, 12.0, 500.0);
         }

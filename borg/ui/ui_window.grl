@@ -259,6 +259,38 @@ struct Atlas {
 const LABEL_CAP: u64 = 1536;
 const LABEL_BUCKETS: u64 = 4096;
 const WIDTH_CAP: u64 = 4096;
+
+const STATUS_SWEEP_PAD: f64 = 56.0;
+const STATUS_SWEEP_HALF: f64 = 30.0;
+pub const STATUS_SWEEP_PASS_MS: u64 = 3555;
+pub const STATUS_SWEEP_CYCLE_MS: u64 = 4740;
+
+const TOOL_SWEEP_PAD: f64 = 72.0;
+const TOOL_SWEEP_HALF: f64 = 42.0;
+pub const TOOL_SWEEP_PASS_MS: u64 = 2000;
+pub const TOOL_SWEEP_CUTOFF_MS: u64 = 2100;
+pub const TOOL_SWEEP_CYCLE_MS: u64 = 4000;
+
+pub fn tool_sweep_half() -> f64 { TOOL_SWEEP_HALF }
+pub fn status_sweep_half() -> f64 { STATUS_SWEEP_HALF }
+
+// Logical-pixel center X of the status-strip sunburst sweep crest across [x, x + span_w].
+pub fn status_sweep_center(x: i64, span_w: i64, phase_ms: u64) -> f64? {
+    if span_w <= 0 { return None; }
+    p := phase_ms % STATUS_SWEEP_CYCLE_MS;
+    period := span_w.f64() + STATUS_SWEEP_PAD * 2.0;
+    Some(x.f64() - STATUS_SWEEP_PAD + (p.f64() / STATUS_SWEEP_PASS_MS.f64()) * period)
+}
+
+// Logical-pixel center X of the tool/reasoning sweep crest across [x, x + span_w].
+// Returns None during the rest window or for non-positive spans.
+pub fn tool_sweep_center(x: i64, span_w: i64, phase_ms: u64) -> f64? {
+    if span_w <= 0 { return None; }
+    p := phase_ms % TOOL_SWEEP_CYCLE_MS;
+    if p >= TOOL_SWEEP_CUTOFF_MS { return None; }
+    period := span_w.f64() + TOOL_SWEEP_PAD * 2.0;
+    Some(x.f64() - TOOL_SWEEP_PAD + (p.f64() / TOOL_SWEEP_PASS_MS.f64()) * period)
+}
 const WIDTH_BUCKETS: u64 = 8192;
 
 struct Label {
@@ -915,13 +947,11 @@ impl Window {
     // TUI-style sunburst sweep for running status (3.555 s pass, 4.74 s cycle, salmon -> orange -> gold).
     pub fn set_sweep_status(&mut self, x: i64, span_w: i64, subagent: bool) {
         if self.prefs.reduced || span_w <= 0 { self.sweep_mode = 0; return; }
-        phase_ms := (ticks() / 1_000_000) % 4740;
-        pad: f64 = 56.0;
-        period := span_w.f64() + pad * 2.0;
-        cx := x.f64() - pad + (phase_ms.f64() / 3555.0) * period;
+        phase_ms := (ticks() / 1_000_000) % STATUS_SWEEP_CYCLE_MS;
+        Some(cx) := status_sweep_center(x, span_w, phase_ms) else { self.sweep_mode = 0; return; };
         self.sweep_mode = 2;
         self.sweep_center_x = (cx * self.scale).f32();
-        self.sweep_half_px = (30.0 * self.scale).f32();
+        self.sweep_half_px = (STATUS_SWEEP_HALF * self.scale).f32();
         self.sweep_mid_rgb = if subagent { 0xc4b5fd } else { 0xffa840 };
         self.sweep_peak_rgb = if subagent { 0xd8ccff } else { 0xffcf56 };
     }
@@ -929,14 +959,11 @@ impl Window {
     // TUI-style activity pulse sweep for running tool/reasoning headers (2.0 s pass, 2.0 s rest).
     pub fn set_sweep_tool(&mut self, x: i64, span_w: i64) {
         if self.prefs.reduced || span_w <= 0 { self.sweep_mode = 0; return; }
-        phase_ms := (ticks() / 1_000_000) % 4000;
-        if phase_ms >= 2100 { self.sweep_mode = 0; return; }
-        pad: f64 = 72.0;
-        period := span_w.f64() + pad * 2.0;
-        cx := x.f64() - pad + (phase_ms.f64() / 2000.0) * period;
+        phase_ms := (ticks() / 1_000_000) % TOOL_SWEEP_CYCLE_MS;
+        Some(cx) := tool_sweep_center(x, span_w, phase_ms) else { self.sweep_mode = 0; return; };
         self.sweep_mode = 1;
         self.sweep_center_x = (cx * self.scale).f32();
-        self.sweep_half_px = (42.0 * self.scale).f32();
+        self.sweep_half_px = (TOOL_SWEEP_HALF * self.scale).f32();
         self.sweep_mid_rgb = 0;
         self.sweep_peak_rgb = 0;
     }
