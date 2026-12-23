@@ -71,6 +71,7 @@ $c struct VkGlassDesc {
     rim_strength: f32,
     shadow_px: f32,
     shadow_alpha: f32,
+    opacity: f32,
     light_x: f32, light_y: f32, light_strength: f32
 }
 
@@ -431,6 +432,15 @@ fn label_hash(text: &str, style: ui_type::Style, code: bool, visual: bool) -> u6
 
 $copy pub enum Pointer { Default, Text, Split, Hand }
 
+// Floating pills, for Window::presence.
+pub const FADE_NOTICE: u8 = 1;
+pub const FADE_RESTART: u8 = 2;
+pub const FADE_CONNECTION: u8 = 3;
+pub const FADE_REVIEW: u8 = 4;
+pub const FADE_JUMP: u8 = 5;
+
+struct Fade { id: u8, value: f64, at_ns: u64 }
+
 pub struct Window {
     cells: Atlas = Atlas { .. },
     pointer: Pointer = .Default,
@@ -448,6 +458,9 @@ pub struct Window {
     // Added to every x drawn, so a pane paints in its own coordinates.
     pub origin_x: i64 = 0,
     text_alpha: f32 = 1.0,
+    glass_opacity: f32 = 1.0,
+    fades: []Fade = [],
+    pub fading: bool = false,
     sweep_mode: i32 = 0,
     sweep_center_x: f32 = 0.0,
     sweep_half_px: f32 = 0.0,
@@ -821,14 +834,38 @@ impl Window {
 
     // Every small control floating over content: the composer's glass, a faint tint of its
     // state colour, and the same hover light. Leaves layer 1 set for its label.
-    pub fn glass_pill(&mut self, r: ui_geometry::Rect, accent: u32) -> bool {
+    pub fn glass_pill(&mut self, r: ui_geometry::Rect, accent: u32, shown: f64) -> bool {
         (px, py) := self.pointer_pos();
         hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
+        self.glass_opacity = shown.f32();
         self.glass(r, r.h.f64() * 0.5, 2.0, ui_glass::dock(), px, py, if hov { 0.45 } else { 0.0 });
+        self.glass_opacity = 1.0;
         self.layer = 1;
         inner := ui_geometry::Rect { x: r.x + 2, y: r.y + 2, w: r.w - 4, h: r.h - 4 };
-        self.pill(inner, accent, if hov { 0.16 } else { 0.07 }, accent, if hov { 0.09 } else { 0.03 }, 0xffffff, if hov { 0.20 } else { 0.0 });
+        self.pill(inner, accent, (if hov { 0.16 } else { 0.07 }) * shown, accent, (if hov { 0.09 } else { 0.03 }) * shown, 0xffffff, (if hov { 0.20 } else { 0.0 }) * shown);
         hov
+    }
+
+    // How visible a floating pill is, 0..1, easing in over 140 ms and out over 110. Call once a
+    // frame and keep drawing until it reaches 0.
+    pub fn presence(&mut self, id: u8, on: bool) -> f64 {
+        if self.prefs.reduced { return if on { 1.0 } else { 0.0 }; }
+        now := ticks();
+        mut k: u64 = 0;
+        while k < self.fades.len() && self.fades[k].id != id { k += 1; }
+        if k == self.fades.len() {
+            if !on { return 0.0; }
+            self.fades.push(Fade { id, value: 0.0, at_ns: now });
+        }
+        f := &mut self.fades[k];
+        // At rest the clock is stale: start counting from this frame.
+        settled := f.value <= 0.0 || f.value >= 1.0;
+        dt := if settled { 0.008 } else { (now.saturating_sub(f.at_ns).f64() / 1.0e9).min(0.05) };
+        f.at_ns = now;
+        f.value = (f.value + (if on { dt / 0.14 } else { -dt / 0.11 })).clamp(0.0, 1.0);
+        v := f.value;
+        if v > 0.0 && v < 1.0 { self.fading = true; }
+        1.0 - (1.0 - v) * (1.0 - v) * (1.0 - v)
     }
 
     // Smooth 60 fps native GPU anti-aliased Liquid Glass comet-ring spinner.
@@ -952,6 +989,7 @@ impl Window {
             rim_strength: m.rim_strength.f32(),
             shadow_px: (m.shadow_px * self.scale).f32(),
             shadow_alpha: m.shadow_alpha.f32(),
+            opacity: self.glass_opacity,
             light_x: (light_x * self.scale).f32(),
             light_y: (light_y * self.scale).f32(),
             light_strength: light_strength.f32()
@@ -1514,6 +1552,7 @@ impl Window {
     pub fn begin(&mut self, title: &str) {
         self.layer = 0;
         self.text_alpha = 1.0;
+        self.fading = false;
         self.sweep_mode = 0;
         self.clip_on = false;
         // Linear clear color for deep warm obsidian #110e10 (translucent by default; 0.91 balances crisp dark contrast with subtle wallpaper blur)

@@ -171,7 +171,6 @@ pub struct Reader {
     block: u64 = 0,
     anchor_part: u64 = 0,
     row_idx: u64 = 0,
-    jump_since_ns: u64 = 0,
     revision: u64 = 0,
     width: i64 = 0,
     height: i64 = 0,
@@ -1397,12 +1396,7 @@ impl Reader {
         true
     }
     pub fn moving(&self) -> bool {
-        if self.spring.active() { return true; }
-        if !self.follow && self.jump_since_ns != 0 {
-            elapsed := ui_window::ticks().saturating_sub(self.jump_since_ns);
-            if elapsed < 140_000_000 { return true; }
-        }
-        false
+        self.spring.active()
     }
 
     pub fn wheel_at(&mut self, x: i64, y: i64, delta: f64, reduced: bool, t: &ui_transcript::Transcript) -> bool {
@@ -3327,24 +3321,19 @@ impl Reader {
         // Floating '↓ Jump to bottom' Liquid Glass pill with crisp 115ms cubic-out entrance
         show_jump := !self.follow && bottom > TOP_Y + 60
             && (self.focused_tool == 0 || (self.row_idx + self.rows.len() < self.inspector_total));
-        if show_jump {
-            if self.jump_since_ns == 0 { self.jump_since_ns = ui_window::ticks(); }
-            t_in := ((ui_window::ticks().saturating_sub(self.jump_since_ns)).f64() / 115_000_000.0).clamp(0.0, 1.0);
-            inv := 1.0 - t_in;
-            ease := 1.0 - inv * inv * inv;
+        ease := w.presence(ui_window::FADE_JUMP, show_jump);
+        if ease > 0.0 {
             rise := ((1.0 - ease) * 6.0).round().i64();
             jlbl := "↓  Jump to bottom";
             jw := (w.label_width(jlbl, 12.0, 560.0) ?? 108) + 32;
             jr := ui_geometry::Rect { x: (span - jw) / 2, y: bottom - 40 + rise, w: jw, h: 32 };
-            self.jump_rect = jr;
-            jhov := w.glass_pill(jr, 0xf29a4b);
+            if show_jump { self.jump_rect = jr; }
+            jhov := w.glass_pill(jr, 0xf29a4b, ease);
             w.set_text_alpha(ease);
             w.label(jr.x + 16, jr.y + 20, jw - 24, jlbl, if jhov { 0xffffff } else { 0xf2c79a }, 12.0, 560.0);
             w.set_text_alpha(1.0);
             w.set_layer(0);
             w.describe(.Button, "Jump to bottom", "", false, jr.x, jr.y, jr.w, jr.h);
-        } else {
-            self.jump_since_ns = 0;
         }
     }
 }

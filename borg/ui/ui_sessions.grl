@@ -182,7 +182,6 @@ pub struct Browser {
     dict_text: string = "".to_string(),
     pub dict_since_ms: u64 = 0,
     pub notice: string = "".to_string(),
-    pub notice_started_ms: u64 = 0,
     pub notice_until_ms: u64 = 0,
     calls: []ControlCall = [],
     last_tick_s: u64 = 0,
@@ -436,10 +435,8 @@ impl Browser {
     }
 
     pub fn toast(&mut self, msg: &str) {
-        now := net_tunnel::now_ms();
         self.notice = msg.to_string();
-        self.notice_started_ms = now;
-        self.notice_until_ms = now + 2600;
+        self.notice_until_ms = net_tunnel::now_ms() + 2600;
         self.dirty = true;
     }
 

@@ -189,12 +189,14 @@ fn draw_wrapped_preview(w: &mut ui_window::Window, x: i64, y0: i64, max_w: i64, 
 }
 
 // A newer borg-ui is installed. It takes over when this is clicked, never on its own.
-fn draw_restart(w: &mut ui_window::Window, right: i64, y: i64) -> ui_geometry::Rect {
+fn draw_restart(w: &mut ui_window::Window, right: i64, y: i64, shown: f64) -> ui_geometry::Rect {
     label := "Restart UI";
     lw := w.label_width(label, 12.5, 580.0) ?? 62;
     r := rect(right - lw - 32, y, lw + 32, 36);
-    hov := w.glass_pill(r, 0x5be082);
+    hov := w.glass_pill(r, 0x5be082, shown);
+    w.set_text_alpha(shown);
     w.label(r.x + 16, r.y + 23, lw + 4, label, if hov { 0xffffff } else { 0xa9ecbd }, 12.5, 580.0);
+    w.set_text_alpha(1.0);
     w.describe(.Button, "Restart UI to finish updating", "", false, r.x, r.y, r.w, r.h);
     r
 }
@@ -949,34 +951,41 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 hdr_review_rect = rect(0, 0, 0, 0);
                 hdr_reload_rect = rect(0, 0, 0, 0);
 
-                if update_ready {
-                    hdr_reload_rect = draw_restart(w, right_cursor, 12);
+                re_in := w.presence(ui_window::FADE_RESTART, update_ready);
+                if re_in > 0.0 {
+                    hdr_reload_rect = draw_restart(w, right_cursor, 12 - ((1.0 - re_in) * 6.0).round().i64(), re_in);
                     right_cursor = hdr_reload_rect.x - 8;
                 }
 
                 // Exceptional connection state pill only when disconnected / syncing / closing
+                conn_in := w.presence(ui_window::FADE_CONNECTION, closing || !app.online || !app.live);
                 if closing || !app.online || !app.live {
                     conn_txt := if closing { "Closing" } else if !app.online { "Offline" } else { "Syncing…" };
                     conn_col: u32 = if !app.online { 0xff7b88 } else { GOLD };
                     cw := w.label_width(conn_txt, 12.5, 560.0) ?? 52;
                     bw := cw + 40;
                     bx := right_cursor - bw;
-                    w.glass_pill(rect(bx, 12, bw, 36), conn_col);
-                    w.pill(rect(bx + 15, 27, 6, 6), conn_col, 1.0, conn_col, 1.0, 0, 0.0);
+                    w.glass_pill(rect(bx, 12, bw, 36), conn_col, conn_in);
+                    w.set_text_alpha(conn_in);
+                    w.pill(rect(bx + 15, 27, 6, 6), conn_col, conn_in, conn_col, conn_in, 0, 0.0);
                     w.label(bx + 27, 35, cw + 4, conn_txt, 0xf6ede8, 12.5, 560.0);
+                    w.set_text_alpha(1.0);
                     w.describe(.Status, conn_txt, "", false, bx, 12, bw, 36);
                     right_cursor = bx - 8;
                 }
 
                 // Clickable amber F8 Review pill during pending approval
                 approval := !editing && app.first_approval(&app.active).is_some();
+                rev_in := w.presence(ui_window::FADE_REVIEW, approval);
                 if approval && right_cursor > hdr_r.x + hdr_r.w + 110 {
                     albl := "F8  Review";
                     alw := (w.label_width(albl, 12.5, 600.0) ?? 64) + 32;
                     arx := right_cursor - alw;
                     hdr_review_rect = rect(arx, 12, alw, 36);
-                    hov_rev := w.glass_pill(hdr_review_rect, 0xf0ad32);
+                    hov_rev := w.glass_pill(hdr_review_rect, 0xf0ad32, rev_in);
+                    w.set_text_alpha(rev_in);
                     w.label(arx + 16, 35, alw - 24, albl, if hov_rev { 0xffffff } else { 0xffd891 }, 12.5, 580.0);
+                    w.set_text_alpha(1.0);
                     w.describe(.Button, "Review approval (F8)", "", false, arx, 12, alw, 36);
                     right_cursor = arx - 8;
                 }
@@ -1020,7 +1029,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 list = draw(w, app, &mut search, &mut settings, keys, list.first, glow_state, &mut list_sel_y, dt);
                 corner_x := w.width - 16;
                 corner_y := w.height - 48;
-                hdr_reload_rect = if update_ready && !settings.open { draw_restart(w, corner_x, corner_y) } else { rect(0, 0, 0, 0) };
+                re_in := w.presence(ui_window::FADE_RESTART, update_ready && !settings.open);
+                hdr_reload_rect = if re_in > 0.0 { draw_restart(w, corner_x, corner_y + ((1.0 - re_in) * 6.0).round().i64(), re_in) } else { rect(0, 0, 0, 0) };
                 w.present();
             }
             app.dirty = false;
@@ -1033,8 +1043,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if ((cr.y + 2).f64() - list_sel_y).abs() > 0.6 { list_anim = true; }
             }
         }
-        now_ms_a := net_tunnel::now_ms();
-        toast_anim := app.notice.len() > 0 && (now_ms_a.saturating_sub(app.notice_started_ms) < 130 || (app.notice_until_ms > now_ms_a && app.notice_until_ms - now_ms_a < 200));
         mut resume_running := false;
         if !reading {
             for r in &app.rows {
@@ -1046,7 +1054,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         spinner_anim := (reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running;
         pulse_anim := reading && app.dict_state == 1;
-        anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || toast_anim || mode_glow.active();
+        anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }

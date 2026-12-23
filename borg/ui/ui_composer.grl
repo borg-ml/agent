@@ -599,6 +599,7 @@ pub fn draw_hint_bar(w: &mut ui_window::Window, span: i64, y: i64, keys: &[strin
 }
 
 pub struct Composer {
+    notice: string = "".to_string(), // last toast, kept while it fades out
     painted: []Painted = [],
     id: borg_types::Uuid,
     editor: ui_buffer::Buffer,
@@ -880,7 +881,6 @@ impl Composer {
         mut bot := self.top - 50;
         if code || self.image.bytes.len() > 0 { bot = bot.min(self.top - 72); }
         if !code && app.first_approval(&app.active).is_some() { bot = bot.min(self.top - 94); }
-        else if app.notice.len() > 0 { bot = bot.min(self.top - 80); }
         bot
     }
 
@@ -928,11 +928,16 @@ impl Composer {
         has_app_bar := !code && app.first_approval(&app.active).is_some();
         if has_app_bar {
             draw_approval_bar(w, app, dock_r, &mut self.hits);
-        } else if app.notice.len() > 0 {
-            nw := w.label_width(&app.notice, 12.0, 560.0) ?? 110;
-            nr := rect((span - (nw + 32)) / 2, dock_r.y - 62, nw + 32, 32);
-            w.glass_pill(nr, 0xf29a4b);
-            w.label(nr.x + 16, nr.y + 20, nw + 4, &app.notice, 0xf6ede8, 12.0, 560.0);
+        }
+        if app.notice.len() > 0 { self.notice = app.notice.to_string(); }
+        in_n := w.presence(ui_window::FADE_NOTICE, app.notice.len() > 0 && !has_app_bar);
+        if in_n > 0.0 && !has_app_bar {
+            nw := w.label_width(&self.notice, 12.0, 560.0) ?? 110;
+            nr := rect((span - (nw + 32)) / 2, dock_r.y - 62 + ((1.0 - in_n) * 6.0).round().i64(), nw + 32, 32);
+            w.glass_pill(nr, 0xf29a4b, in_n);
+            w.set_text_alpha(in_n);
+            w.label(nr.x + 16, nr.y + 20, nw + 4, &self.notice, 0xf6ede8, 12.0, 560.0);
+            w.set_text_alpha(1.0);
         }
         if code {
             title := if self.runtime == "python" { "python   ·   Click or Tab to switch runtime" }
