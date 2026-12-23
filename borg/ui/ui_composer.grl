@@ -99,7 +99,11 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     has_app := app.first_approval(&app.active).is_some();
     cell_run := app.transcript.running_cell() != 0;
     is_compact := app.compacting || app.transcript.has_active_compaction();
-    is_run := app.running || cell_run || is_compact;
+    // Blocked on subagents or watchers: same calm look as an idle session parked on them.
+    blocked := app.running && !is_compact && !cell_run && app.turn_state == borg_proto::TURN_STATE_AWAITING_INPUT;
+    stopping := app.running && app.turn_state == borg_proto::TURN_STATE_CANCELLING;
+    can_stop := (app.running || cell_run || is_compact) && !stopping;
+    is_run := can_stop && !blocked;
     mut st_col: u32 = if app.focused_subagent { 0xa78bfa } else { 0x9b9095 };
     mut st_txt := "idle".to_string();
     mut run_secs: u64 = 0;
@@ -112,6 +116,12 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     } else if has_app {
         st_col = 0xf0ad32;
         st_txt = "approval required".to_string();
+    } else if stopping {
+        st_col = 0xf0ad32;
+        st_txt = "stopping".to_string();
+    } else if blocked {
+        st_col = 0x6ebed2;
+        st_txt = "waiting".to_string();
     } else if is_run {
         st_col = if app.focused_subagent { 0xa78bfa } else { 0xf29a4b };
         verb := if is_compact { "compacting" } else { "running" };
@@ -124,12 +134,13 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             st_txt = verb.to_string();
         }
     } else if app.turn_state == borg_proto::TURN_STATE_AWAITING_INPUT || app.shells_count > 0 || app.watches_count > 0 || app.transcript.has_background_tool() {
-        st_col = if app.shells_count > 0 || app.transcript.has_background_tool() { 0x6ec3f8 } else { 0xc4b5fd };
-        st_txt = if app.shells_count > 0 || app.watches_count > 0 { "waiting".to_string() } else { "background".to_string() };
+        st_col = 0x6ebed2;
+        st_txt = "waiting".to_string();
     }
     st_x0 := cx;
     st_wt := if is_run || has_app { 580.0 } else { 500.0 };
-    icon_w: i64 = if is_run || !app.live { 14 } else { 10 };
+    waiting := st_txt == "waiting";
+    icon_w: i64 = if is_run || stopping || waiting || !app.live { 14 } else { 10 };
     // Reserve stable bucketed width with tabular numerals so ticking digits NEVER shift the rest of the UI!
     sw_raw := if is_run {
         bucket := if is_compact {
@@ -145,26 +156,28 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     } else {
         w.label_width(&st_txt, 13.0, st_wt) ?? 48
     };
-    iw_raw := if is_run { (w.label_width("Interrupt", 13.0, 580.0) ?? 52) } else { 0 };
-    pill_inner := sw_raw.max(if is_run { (iw_raw - icon_w + 8).max(0) } else { 0 });
+    iw_raw := if can_stop { (w.label_width("Interrupt", 13.0, 580.0) ?? 52) } else { 0 };
+    pill_inner := sw_raw.max(if can_stop { (iw_raw - icon_w + 8).max(0) } else { 0 });
     sw := pill_inner.min((end_x - cx - icon_w).max(0));
     if sw > 0 {
         sr := rect(st_x0 - 6, sy - 15, sw + icon_w + 12, 22);
         hits.status = sr;
         hov_st := has_ptr && ui_geometry::contains(sr, px.i64(), py.i64());
         if hov_st {
-            hcol: u32 = if is_run { 0xff5e6e } else if has_app { 0xf0ad32 } else { 0xffffff };
+            hcol: u32 = if can_stop { 0xff5e6e } else if has_app { 0xf0ad32 } else { 0xffffff };
             w.pill(sr, hcol, 0.16, hcol, 0.10, hcol, 0.38);
         }
-        if hov_st && is_run {
+        if hov_st && can_stop {
             iw := w.label_width("Interrupt", 13.0, 580.0) ?? 52;
             w.label(sr.x + (sr.w - iw) / 2, sy, sr.w - 4, "Interrupt", 0xff8a96, 13.0, 580.0);
             w.describe(.Button, "Interrupt", "", false, sr.x, sr.y, sr.w, sr.h);
             cx += icon_w + sw;
         } else {
             disp_col: u32 = if hov_st { 0xfaf4f1 } else { st_col };
-            if is_run || !app.live {
+            if is_run || stopping || !app.live {
                 w.spinner(cx, sy - 10, disp_col, 0.96);
+            } else if waiting {
+                w.pill(rect(cx, sy - 9, 8, 8), disp_col, 0.25, disp_col, 0.25, disp_col, 0.95);
             } else {
                 w.pill(rect(cx, sy - 8, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
             }
@@ -182,7 +195,8 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             } else {
                 w.label(cx, sy, sw + 2, &st_txt, disp_col, 13.0, st_wt);
             }
-            w.describe(.Button, &st_txt, "", false, sr.x, sr.y, sr.w, sr.h);
+            tip := if !waiting { st_txt } else if app.shells_count > 0 || app.watches_count > 0 { "Waiting on background tasks or watchers".to_string() } else { "Waiting for subagents or events".to_string() };
+            w.describe(.Button, &tip, "", false, sr.x, sr.y, sr.w, sr.h);
             cx += sw;
         }
     }

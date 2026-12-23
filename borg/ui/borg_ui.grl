@@ -2148,7 +2148,7 @@ fn main() -> u64 {
     mut app := browser;
     Some(window) := ui_window::Window::open() else {
         app.close();
-        println("borg ui: cannot open Wayland/Vulkan window");
+        println("borg ui: cannot open a Vulkan window");
         return 1;
     };
     mut w := window;

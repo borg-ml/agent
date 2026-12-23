@@ -766,7 +766,7 @@ fn entry_elapsed_ms(started_ms: u64, ended_ms: u64) -> u64 {
 }
 
 fn tool_status_word(status: u16) -> []u8 {
-    if status == tui_render::TOOL_PENDING { return "pending".bytes().to_vec(); }
+    if (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_QUEUED) { return "pending".bytes().to_vec(); }
     if status == tui_render::TOOL_RUNNING { return "running".bytes().to_vec(); }
     if status == tui_render::TOOL_SUCCEEDED { return "ok".bytes().to_vec(); }
     if status == tui_render::TOOL_FAILED { return "error".bytes().to_vec(); }

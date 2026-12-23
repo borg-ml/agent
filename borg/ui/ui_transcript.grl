@@ -15,6 +15,7 @@ pub const COMPACT_FAILED: u16 = 2;
 pub const TOOL_STATUS_BACKGROUND: u16 = 5;
 pub const TOOL_STATUS_INACTIVE: u16 = 6;
 pub const TOOL_STATUS_WAITING: u16 = 7;
+pub const TOOL_STATUS_QUEUED: u16 = 8;
 
 pub const PLAN_PENDING: u8 = 0;
 pub const PLAN_IN_PROGRESS: u8 = 1;
@@ -108,6 +109,7 @@ impl Message {
             || self.status == borg_proto::TOOL_STATUS_RUNNING
             || self.status == TOOL_STATUS_BACKGROUND
             || self.status == TOOL_STATUS_WAITING
+            || self.status == TOOL_STATUS_QUEUED
     }
 
     pub fn is_inspectable(&self) -> bool {
@@ -668,6 +670,10 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         low_tool := to_lower_ascii(raw_tool);
         orig_sum := c.summary();
         mut clean_sum := orig_sum.to_string();
+        if status == borg_proto::TOOL_STATUS_PENDING && orig_sum.starts_with("[queued] ") {
+            status = TOOL_STATUS_QUEUED;
+            clean_sum = orig_sum[9..].to_string();
+        }
         if status == borg_proto::TOOL_STATUS_RUNNING {
             if orig_sum.starts_with("[background] ") {
                 status = TOOL_STATUS_BACKGROUND;
@@ -768,6 +774,7 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             else if status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
             else if status == TOOL_STATUS_BACKGROUND { "Running in background" }
             else if status == TOOL_STATUS_WAITING { "Waiting" }
+            else if status == TOOL_STATUS_QUEUED { "Queued" }
             else if status == TOOL_STATUS_INACTIVE { "Inactive" }
             else if status == borg_proto::TOOL_STATUS_SUCCEEDED { "" }
             else if status == borg_proto::TOOL_STATUS_FAILED { "Failed" }

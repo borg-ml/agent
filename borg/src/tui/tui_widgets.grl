@@ -1308,6 +1308,12 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             detail = []u8();
         }
     }
+    if (status == tui_render::TOOL_PENDING) && it.text.starts_with("[queued] ") {
+        status = tui_render::TOOL_QUEUED;
+        if detail.starts_with("[queued] ") {
+            detail = detail[9..detail.len()].to_vec();
+        }
+    }
     if (status == tui_render::TOOL_RUNNING) && it.text.starts_with("[waiting]") {
         status = tui_render::TOOL_WAITING;
         if detail.starts_with("[waiting] ") {
@@ -1422,7 +1428,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         t := it.input.trim();
         lang = (if command { "command" } else if t.starts_with("{") || t.starts_with("[") { "json" } else { "text" }).bytes().to_vec();
     }
-    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_WAITING) || (status == tui_render::TOOL_BACKGROUND);
+    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_QUEUED) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_WAITING) || (status == tui_render::TOOL_BACKGROUND);
     if (outcome.len() == 0) && !running && it.has_exit && (it.exit_code != 0) {
         outcome = "exit ".bytes().to_vec();
         if it.exit_code < 0 {
@@ -1446,7 +1452,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
     v.kind = tool_kind(&it.label);
     v.output = output;
     v.status = status;
-    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_WAITING) || (status == tui_render::TOOL_BACKGROUND);
+    running := (status == tui_render::TOOL_PENDING) || (status == tui_render::TOOL_QUEUED) || (status == tui_render::TOOL_RUNNING) || (status == tui_render::TOOL_WAITING) || (status == tui_render::TOOL_BACKGROUND);
     if running || (it.elapsed_ms != 0) {
         v.started_ms = it.at_ms;
     }

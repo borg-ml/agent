@@ -392,7 +392,7 @@ impl SettingsValues {
             auto_expand_thinking: false,
             tool_click_inline: false,
             action_descriptors: true,
-            stream_tool_calls: true,
+            stream_tool_calls: false,
             show_done_at: false,
             user_label: "user".bytes().to_vec(),
             assistant_label: "borg".bytes().to_vec(),

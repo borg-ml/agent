@@ -98,7 +98,7 @@ pub struct SettingsState {
     pub auto_expand_thinking: bool = false,
     pub tool_click_inline: bool = true,
     pub action_descriptors: bool = true,
-    pub stream_tool_calls: bool = true,
+    pub stream_tool_calls: bool = false,
     pub show_done_at: bool = false,
     pub animations: bool = true,
     pub show_footer: bool = true,

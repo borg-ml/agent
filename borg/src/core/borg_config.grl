@@ -1767,7 +1767,7 @@ impl Preferences {
             auto_expand_thinking: false,
             tool_click_inline: false,
             action_descriptors: true,
-            stream_tool_calls: true,
+            stream_tool_calls: false,
             show_done_at: false,
             user_label: "user".to_string(),
             assistant_label: "borg".to_string(),

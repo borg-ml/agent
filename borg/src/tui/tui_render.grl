@@ -28,6 +28,7 @@ pub const TOOL_BACKGROUND: u16 = 5;
 pub const TOOL_INACTIVE: u16 = 6;
 // A foreground action (e.g. Code Mode cell) currently parked in wait_agent / await_watchers.
 pub const TOOL_WAITING: u16 = 7;
+pub const TOOL_QUEUED: u16 = 8;
 
 // Plan item status, the `PlanItemStatus` values of borg_proto.
 pub const PLAN_PENDING: u8 = 0;
@@ -1257,7 +1258,7 @@ fn tool_kind_marker(name: &[u8]) -> &static [u8] {
 }
 
 fn tool_running(t: &ToolCallView) -> bool {
-    (t.status == TOOL_PENDING) || (t.status == TOOL_RUNNING) || (t.status == TOOL_WAITING)
+    (t.status == TOOL_PENDING) || (t.status == TOOL_QUEUED) || (t.status == TOOL_RUNNING) || (t.status == TOOL_WAITING)
 }
 
 fn tool_waiting(t: &ToolCallView) -> bool {
@@ -1364,6 +1365,8 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
         " · Waiting"
     } else if t.status == TOOL_PENDING {
         " · Generating"
+    } else if t.status == TOOL_QUEUED {
+        " · Queued"
     } else if is_fg_run {
         " · Running"
     } else {

@@ -10960,7 +10960,9 @@ impl Daemon {
             summary = s;
             preview = p;
         }
-        card := make_tool_card(c.id.bytes(), c.name.bytes(), borg_proto::TOOL_STATUS_PENDING, summary.bytes(), preview.bytes(), b"", None, None);
+        // Written in full: it now waits for its turn to run (behind an earlier call, say).
+        queued := f"[queued] {summary}";
+        card := make_tool_card(c.id.bytes(), c.name.bytes(), borg_proto::TOOL_STATUS_PENDING, queued.bytes(), preview.bytes(), b"", None, None);
         self.block_replace(si, bid, card);
     }
 

@@ -4,6 +4,9 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.8)
+- `borg-ui` shows a turn blocked on subagents or watchers as a calm "waiting", like an idle session parked on them, instead of "running" with a timer and shimmer. Waiting actions lose their spinner, interrupting shows "stopping", and a waiting turn can still be interrupted.
+- A tool call that is fully written but held behind an earlier one says "Queued" instead of "Generating", in the TUI and `borg-ui`.
+- Code being written by a tool call is collapsed by default. Settings → Stream tool generation turns the live view back on.
 - `borg-ui` splits its crowded status row: live activity (running, subagents, goal, plan, shells) stays above the composer, and model, effort, speed, access, path, context and Settings move below it. Items drop out whole on narrow windows instead of being cut off, and their menus open above the composer.
 - `borg-ui` builds for macOS (Cocoa and Metal through a bundled MoltenVK) and Windows (Win32 and Vulkan), and ships in those desktop packages. `borg` opens it by default there, as on Linux.
 - `borg-ui`'s model picker is now the TUI's: a centered menu with one section per provider (Claude and Gemini included, which it used to miss), connected markers, custom and pinned models, the same fuzzy filter ("openrouter opus") and the same keys. Both build their list from the shared `tui_models.grl`. Effort, speed and access popovers take the TUI's number and wrap-around keys too.

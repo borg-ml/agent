@@ -150,7 +150,7 @@ pub struct Reader {
     group_wheel_ns: u64 = 0,
     group_edge_head: u64 = 0,
     group_edge_ns: u64 = 0,
-    stream_tools: bool = true,
+    stream_tools: bool = false,
     copy_rects: []ui_geometry::Rect = [],
     copy_blocks: []u64 = [],
     bg_rects: []ui_geometry::Rect = [],
@@ -552,6 +552,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                             if gm.status == borg_proto::TOOL_STATUS_PENDING { n_run += 1; n_pend += 1; }
                             if gm.status == ui_transcript::TOOL_STATUS_BACKGROUND { n_bg += 1; }
                             if gm.status == ui_transcript::TOOL_STATUS_WAITING { n_wait += 1; }
+                            if gm.status == ui_transcript::TOOL_STATUS_QUEUED { n_run += 1; }
                             if gm.status == ui_transcript::TOOL_STATUS_INACTIVE { n_inact += 1; }
                             if gm.status != ui_transcript::TOOL_STATUS_INACTIVE { tot_ms += gm.duration_ms; }
                         }
@@ -2318,7 +2319,7 @@ impl Reader {
             nw = (w.label_width(&row.tool_name, 12.5, 500.0) ?? 60).min(end_x - cx);
         }
         after_name := if has_name { cx + nw + 7 } else { cx };
-        show_spin := (running || is_wait) && after_name + 14 < end_x;
+        show_spin := running && after_name + 14 < end_x;
         show_bg := is_bg && after_name + 14 < end_x;
         show_inact := is_inact && after_name + 14 < end_x;
         show_tick := !running && !is_bg && !is_wait && !is_inact && succeeded && after_name + 14 < end_x;
@@ -2336,7 +2337,7 @@ impl Reader {
             w.set_sweep_tool(start_x, sweep_row_span(start_x, text_end));
         }
         if has_name {
-            g_col: u32 = if hovered { 0xd8ced1 } else if is_bg { 0x82ccfc } else if is_wait { 0xc4b5fd } else { 0xa89ea3 };
+            g_col: u32 = if hovered { 0xd8ced1 } else if is_bg { 0x82ccfc } else if is_wait { 0x6ebed2 } else { 0xa89ea3 };
             w.label(cx, y, nw + 2, &row.tool_name, g_col, 12.5, 500.0);
             cx += nw + 7;
         }
@@ -2356,7 +2357,7 @@ impl Reader {
         }
         if sum.len() > 0 {
             sum_col: u32 = if is_bg || sum.find("in background").is_some() { 0x6ec3f8 }
-                else if is_wait { 0xc4b5fd }
+                else if is_wait { 0x6ebed2 }
                 else { 0x8c8288 };
             w.label(cx, y, end_x - cx, &sum, sum_col, 11.5, 450.0);
         }
@@ -2610,6 +2611,7 @@ impl Reader {
         is_bg := row.tool_status == ui_transcript::TOOL_STATUS_BACKGROUND;
         is_wait := row.tool_status == ui_transcript::TOOL_STATUS_WAITING;
         is_inact := row.tool_status == ui_transcript::TOOL_STATUS_INACTIVE;
+        is_queued := row.tool_status == ui_transcript::TOOL_STATUS_QUEUED;
         cancelled := row.tool_status == borg_proto::TOOL_STATUS_CANCELLED;
         if generating || running {
             w.spinner(cx, y - 9, 0xf29a4b, fade);
@@ -2618,9 +2620,9 @@ impl Reader {
             w.label(cx, y, 14, "↗", 0x6ec3f8, 12.5, 650.0);
             cx += 14;
         } else if is_wait {
-            w.spinner(cx, y - 9, 0xc4b5fd, fade);
+            w.pill(ui_geometry::Rect { x: cx, y: y - 8, w: 8, h: 8 }, 0x6ebed2, 0.25 * fade, 0x6ebed2, 0.25 * fade, 0x6ebed2, 0.95 * fade);
             cx += 14;
-        } else if is_inact {
+        } else if is_inact || is_queued {
             w.label(cx, y, 13, "○", 0x7d7378, 12.0, 500.0);
             cx += 13;
         } else {
@@ -2638,6 +2640,7 @@ impl Reader {
             else if is_bg { "·  Running in background" }
             else if is_wait { "·  Waiting" }
             else if is_inact { "·  inactive" }
+            else if is_queued { "·  Queued" }
             else if cancelled { "·  Cancelled" }
             else { "" };
         st_w: i64 = if st_lbl.len() > 0 { w.label_width(st_lbl, 12.0, 500.0) ?? 56 } else { 0 };
@@ -2662,7 +2665,7 @@ impl Reader {
         name_col: u32 = if failed { 0xe6848e }
             else if generating || running { 0xd99a5b }
             else if is_bg { 0x82ccfc }
-            else if is_wait { 0xc4b5fd }
+            else if is_wait { 0x6ebed2 }
             else if is_inact { 0x7d7378 }
             else { 0xa89ea3 };
         if has_name {
@@ -2677,8 +2680,8 @@ impl Reader {
             st_col: u32 = if failed { 0xe67c87 }
                 else if generating || running { 0xd99048 }
                 else if is_bg { 0x6ec3f8 }
-                else if is_wait { 0xc4b5fd }
-                else if is_inact { 0x70676c }
+                else if is_wait { 0x6ebed2 }
+                else if is_inact || is_queued { 0x8c8288 }
                 else { 0xcfa03e };
             w.label(cx, y, end_x - cx, st_lbl, st_col, 12.0, 500.0);
         }
