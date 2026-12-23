@@ -1,14 +1,11 @@
 # Changelog
 
-## Unreleased
-
-- Fixed `borg-ui` scrolling lockups and ping-pong jumps across Plan, Compaction, Goal, and action-group blocks by replacing byte-offset anchor matching with exact `(block, part, part_row)` row indexing, preserving anchors on the `above` fast-path, fixing spring wheel timestamp initialization, and lowering action-group scroll stall thresholds.
-- Replaced the full-width `borg-ui` reading header bar with a compact floating Liquid Glass back pill on the top-left and moved the clickable workspace `~/path` and redesigned 6-tooth Settings cog to the right side of the bottom status strip alongside the refined minimal outline mic icon.
-
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.6)
+- Fixed `borg-ui` scrolling lockups and ping-pong jumps across Plan, Compaction, Goal, and action-group blocks by replacing byte-offset anchor matching with exact `(block, part, part_row)` row indexing, preserving anchors on the `above` fast-path, fixing spring wheel timestamp initialization, and lowering action-group scroll stall thresholds.
+- Replaced the full-width `borg-ui` reading header bar with a compact floating Liquid Glass back pill on the top-left and moved the clickable workspace `~/path` and redesigned 6-tooth Settings cog to the right side of the bottom status strip alongside the refined minimal outline mic icon.
 
 ## 0.28.6 (2026-12-23)
 - Fixed `borg-ui` auto-update / hot-reload persistence and composer Undo/Redo (`borg_ui.grl`, `ui_composer.grl`, `ui_buffer.grl`, `ui_reading.grl`): isolated hot-reload state per process PID (`borg-ui-restore-<pid>.json`) so simultaneous tiled windows never overwrite or steal each other's thread/draft on update, waited for the target session's summary before completing restore, restored exact caret position and `w.typing(true)` focus, upgraded composer undo/redo (`Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y`) with word/burst coalescing and a 256-step stack while preventing `reader.target` from swallowing editing keys, and removed the horizontal divider hairline below scrolled action group headers.
@@ -292,7 +289,6 @@ Git comparison.
 
 - Claude and Codex turns keep their original login through tool approvals, retries and compaction. Changing the selected login affects new turns, not another session’s running work. Quota failover clears account-specific continuation state.
 
-
 - Settings compares saved Claude, Codex and OpenCode Go subscriptions concurrently, showing limits or a refresh error per login. A slow quota response no longer holds up the other HTTP reads.
 
 - The terminal shows the selected login on launch and after switching. Click the billing label to open the provider. `/usage codex Work Team` and `/usage claude NAME` inspect another subscription without selecting it.
@@ -485,7 +481,6 @@ Git comparison.
 - Fixed outbound daemon-to-daemon peer links (`rt_peers::PeerLink`) stalling permanently on L1–L3 frames (including `borg remote exec`, `borg remote cp` setup, and peer messages) after receiving 4 MiB (`INITIAL_CREDIT`) from a paired host: `PeerLink` now returns `GrantCredit` on consumed L1–L3 bytes (and honors `Welcome.initial_credit_bytes` and inbound `GrantCredit`).
 
 - Fixed `borg remote cp` (`net_xfer::safe_rel_path`) rejecting POSIX filenames containing colons (such as Arch package epochs `pkg-1:1.9.1.pkg.tar.zst` or timestamps): colons are now rejected only on Windows targets (`safe_rel_path_for_os`) where drive prefixes and NTFS alternate data streams are unsafe.
-
 
 - Fixed Windows remote/local PowerShell execution (`tool_builtins::shell_argv`) to pass UTF-16LE Base64 `-EncodedCommand` with console-safe UTF-8 setup (preventing silent failures on detached sessions, quotes, newlines, and `$variables`), updated `borg_proc_spawn` on Windows (`borg_sys_win32.c`) to use `CREATE_NO_WINDOW` for piped/null children so headless commands never flash a console window, and added a Linux `ufw` firewall hint in `borg up` / `borg remote status` when `/etc/ufw/ufw.conf` has `ENABLED=yes`.
 
