@@ -21549,14 +21549,22 @@ impl Daemon {
             si := self.find_session(&raw) ?? return derr(b"unknown session");
             mid := parse_uuid_text(jget_str(params, b"message_id").bytes()) ?? return derr(b"message_id must be a UUID");
             text := jget_str(params, b"text");
+            text_blob_id := jget_str(params, b"text_blob_id");
             attachments := jget_strs(params, b"attachments");
             blob_ids := jget_strs(params, b"blob_ids");
-            if (text.len() == 0) && (attachments.len() == 0) && (blob_ids.len() == 0) {
+            mut prompt_buf := text.bytes().to_vec();
+            if (prompt_buf.len() == 0) && (text_blob_id.len() > 0) {
+                tb := self.store_get_blob(&text_blob_id) ?? return derr(b"unknown text_blob_id");
+                if (tb.len() == 0) || (tb.len() > 2097152) || !tb.is_utf8() {
+                    return derr(b"invalid text_blob_id payload");
+                }
+                prompt_buf = tb;
+            }
+            if (prompt_buf.len() == 0) && (attachments.len() == 0) && (blob_ids.len() == 0) {
                 return derr(b"empty prompt");
             }
             steer := jget_str(params, b"delivery") == "steer";
             kind := if steer { kind_u(.SteerTurn) } else { kind_u(.SendPrompt) };
-            mut prompt_buf := text.bytes().to_vec();
             if (prompt_buf.len() == 0) && ((attachments.len() > 0) || (blob_ids.len() > 0)) {
                 prompt_buf.append(b"Attached capture.");
             }

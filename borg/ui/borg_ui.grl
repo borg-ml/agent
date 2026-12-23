@@ -1517,6 +1517,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 (mpx, mpy) := w.pointer_pos();
                 if team_pop.contains(mpx.i64(), mpy.i64()) {
                     if team_pop.wheel(delta) { app.dirty = true; }
+                } else if drafts[draft].wheel(mpx.i64(), mpy.i64(), delta) {
+                    app.dirty = true;
                 } else if reader.wheel_at(mpx.i64(), mpy.i64(), delta, reduced, &app.transcript) {
                     app.dirty = true;
                 }

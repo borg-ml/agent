@@ -1,0 +1,447 @@
+module ui_buffer;
+use mem;
+use ui_edit;
+use ui_type;
+
+pub const CHAT_MAX_BYTES: u64 = 1048576;
+pub const CELL_MAX_BYTES: u64 = 16384;
+pub const GOAL_MAX_BYTES: u64 = 65536;
+pub const LAYOUT_CHUNK_BYTES: u64 = 3072;
+
+struct Revision { bytes: []u8, fixed: u64, head: u64, first: u64 }
+
+// High-capacity UTF-8 text buffer for borg-ui editors (chat composer, cells, goal editor).
+// Reuses ui_type::Line/Cluster layout geometry without ui_edit's 4096-byte ceiling.
+pub struct Buffer {
+    bytes: []u8,
+    preview: []u8,
+    fixed: u64,
+    head: u64,
+    multiline: bool,
+    pub max_bytes: u64 = CHAT_MAX_BYTES,
+    pub first: u64 = 0,
+    tracking: bool = false,
+    past: []Revision = [],
+    future: []Revision = []
+}
+
+pub fn singleline(max_bytes: u64) -> Buffer {
+    Buffer { bytes: []u8(), preview: []u8(), fixed: 0, head: 0, multiline: false, max_bytes, .. }
+}
+
+pub fn multiline(max_bytes: u64) -> Buffer {
+    Buffer { bytes: []u8(), preview: []u8(), fixed: 0, head: 0, multiline: true, max_bytes, .. }
+}
+
+fn boundary(text: &[u8], at: u64) -> bool {
+    at == text.len() || (at < text.len() && (text[at] < 128 || text[at] >= 192))
+}
+
+fn byte_word_class(b: u8) -> u8 {
+    if b == 32 || b == 9 || b == 10 || b == 13 { return 0; }
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128 { return 1; }
+    2
+}
+
+fn word_left(text: &[u8], at: u64) -> u64 {
+    mut p := at.min(text.len());
+    if p == 0 { return 0; }
+    if text[p - 1] == 10 {
+        p -= 1;
+        if p > 0 && text[p - 1] == 13 { p -= 1; }
+        return p;
+    }
+    while p > 0 && (text[p - 1] == 32 || text[p - 1] == 9) { p -= 1; }
+    if p == 0 || text[p - 1] == 10 { return p; }
+    cls := byte_word_class(text[p - 1]);
+    while p > 0 && text[p - 1] != 10 && byte_word_class(text[p - 1]) == cls { p -= 1; }
+    while p > 0 && !boundary(text, p) { p -= 1; }
+    p
+}
+
+fn word_right(text: &[u8], at: u64) -> u64 {
+    n := text.len();
+    mut p := at.min(n);
+    if p >= n { return n; }
+    if text[p] == 10 { return p + 1; }
+    while p < n && (text[p] == 32 || text[p] == 9) { p += 1; }
+    if p >= n || text[p] == 10 { return p; }
+    cls := byte_word_class(text[p]);
+    while p < n && text[p] != 10 && byte_word_class(text[p]) == cls { p += 1; }
+    while p < n && !boundary(text, p) { p += 1; }
+    p
+}
+
+fn valid(text: &[u8], line: &ui_type::Line) -> bool {
+    mut at := line.start;
+    if !boundary(text, at) { return false; }
+    for i in line.clusters.len() {
+        c := line.clusters[i];
+        if c.start != at || c.end <= at || !boundary(text, c.end) { return false; }
+        at = c.end;
+    }
+    at == line.end
+}
+
+fn adjacent(text: &[u8], lines: &[ui_type::Line], at: u64, forward: bool) -> ui_type::Cluster? {
+    if lines.len() == 0 || lines[lines.len() - 1].end != text.len() {
+        return None;
+    }
+    for i in lines.len() {
+        line := &lines[i];
+        if i > 0 && lines[i - 1].end < line.start {
+            left := lines[i - 1].end;
+            right := line.start;
+            if (forward && at == left) || (!forward && at == right) {
+                if right > text.len() { return None; }
+                gap := text[left..right];
+                if gap == "\n" || gap == "\r" || gap == "\r\n" {
+                    return Some(ui_type::Cluster { start: left, end: right, x: 0.0, advance: 0.0 });
+                }
+                return None;
+            }
+        }
+        if at < line.start || at > line.end { continue; }
+        if !valid(text, line) { return None; }
+        for j in line.clusters.len() {
+            c := line.clusters[j];
+            if (forward && c.start <= at && at < c.end)
+                || (!forward && c.start < at && at <= c.end) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+// Normalize CRLF and bare CR to LF for multiline pastes; keep single-line strict.
+fn normalize_multiline(bytes: &[u8]) -> []u8 {
+    mut has_cr := false;
+    for b in bytes {
+        if b == 13 { has_cr = true; break; }
+    }
+    if !has_cr { return bytes.to_vec(); }
+    mut out := []u8::with_capacity(bytes.len());
+    mut i: u64 = 0;
+    while i < bytes.len() {
+        if bytes[i] == 13 {
+            out.push(10);
+            if i + 1 < bytes.len() && bytes[i + 1] == 10 { i += 2; }
+            else { i += 1; }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+// Compute a UTF-8 safe chunk end <= start + max_chunk for a single paragraph (no newlines)
+// so ui_type::layout never exceeds its 4096-byte shaping limit even on huge single-line pastes.
+pub fn next_chunk_end(bytes: &[u8], start: u64, max_chunk: u64) -> u64 {
+    n := bytes.len();
+    if start >= n { return n; }
+    limit := max_chunk.max(16);
+    if n - start <= limit { return n; }
+    mut end := start + limit;
+    while end > start && !boundary(bytes, end) { end -= 1; }
+    if end == start {
+        // Single codepoint cannot exceed 4 bytes, so limit >= 16 guarantees progress.
+        end = (start + 1).min(n);
+        while end < n && !boundary(bytes, end) { end += 1; }
+        return end;
+    }
+    // Prefer splitting right after whitespace in the second half of the chunk to avoid breaking words.
+    half := start + (end - start) / 2;
+    mut scan := end;
+    while scan > half {
+        b := bytes[scan - 1];
+        if b == 32 || b == 9 {
+            return scan;
+        }
+        scan -= 1;
+    }
+    end
+}
+
+impl Buffer {
+    pub fn text(&self) -> &[u8] { self.bytes[..] }
+    pub fn marked(&self) -> &[u8] { self.preview[..] }
+    pub fn anchor(&self) -> u64 { self.fixed }
+    pub fn caret(&self) -> u64 { self.head }
+    pub fn selected(&self) -> &[u8] {
+        self.bytes[self.fixed.min(self.head)..self.fixed.max(self.head)]
+    }
+
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.preview.clear();
+        self.fixed = 0;
+        self.head = 0;
+        self.first = 0;
+        self.past.clear();
+        self.future.clear();
+    }
+
+    pub fn set_text(&mut self, bytes: &[u8]) -> bool {
+        self.clear();
+        if bytes.len() == 0 { return true; }
+        self.insert(bytes)
+    }
+
+    fn accepts_clean(&self, bytes: &[u8]) -> bool {
+        avail := self.max_bytes.saturating_sub(self.bytes.len() - self.selected().len());
+        if bytes.len() > avail || !bytes.is_utf8() {
+            return false;
+        }
+        for b in bytes {
+            if b == 0 || (!self.multiline && (b == 10 || b == 13)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn splice(&self, bytes: &[u8]) -> []u8 {
+        mut out := []u8::with_capacity(self.bytes.len() - self.selected().len() + bytes.len());
+        lo := self.fixed.min(self.head);
+        hi := self.fixed.max(self.head);
+        if lo > 0 { out.append(self.bytes[..lo]); }
+        if bytes.len() > 0 { out.append(bytes); }
+        if hi < self.bytes.len() { out.append(self.bytes[hi..]); }
+        out
+    }
+
+    pub fn display(&self) -> []u8 {
+        if self.preview.len() == 0 {
+            return self.text().to_vec();
+        }
+        self.splice(self.marked())
+    }
+
+    pub fn mark(&mut self, bytes: &[u8]) -> bool {
+        if !self.accepts_clean(bytes) { return false; }
+        self.preview = bytes.to_vec();
+        true
+    }
+
+    pub fn cancel(&mut self) { self.preview = []u8(); }
+
+    pub fn history(&mut self, enabled: bool) {
+        self.tracking = enabled;
+        self.past.clear();
+        self.future.clear();
+    }
+
+    fn swap(&mut self, revision: Revision) -> Revision {
+        old := Revision { bytes: mem::replace(&mut self.bytes, revision.bytes), fixed: self.fixed, head: self.head, first: self.first };
+        self.first = revision.first;
+        self.fixed = revision.fixed;
+        self.head = revision.head;
+        old
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.preview.len() > 0 { return false; }
+        old := self.past.pop() ?? return false;
+        current := self.swap(old);
+        self.future.push(current);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.preview.len() > 0 { return false; }
+        next := self.future.pop() ?? return false;
+        current := self.swap(next);
+        self.past.push(current);
+        true
+    }
+
+    fn replace(&mut self, bytes: &[u8], fixed: u64, head: u64) {
+        next := self.splice(bytes);
+        if self.tracking {
+            self.future.clear();
+            hist_cap: u64 = if next.len() > 262144 { 8 } else { 32 };
+            while self.past.len() >= hist_cap { self.past.remove(0); }
+            self.past.push(Revision { bytes: mem::replace(&mut self.bytes, next), fixed, head, first: self.first });
+        } else {
+            self.bytes = next;
+        }
+        self.head = ui_type::edit_stop(self.text(), self.fixed.min(self.head) + bytes.len());
+        self.fixed = self.head;
+        self.cancel();
+    }
+
+    pub fn insert(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() == 0 { return false; }
+        if self.multiline {
+            norm := normalize_multiline(bytes);
+            if !self.accepts_clean(&norm) { return false; }
+            self.replace(&norm, self.fixed, self.head);
+            return true;
+        }
+        if !self.accepts_clean(bytes) { return false; }
+        self.replace(bytes, self.fixed, self.head);
+        true
+    }
+
+    pub fn select_all(&mut self) {
+        if self.preview.len() == 0 {
+            self.fixed = 0;
+            self.head = self.bytes.len();
+        }
+    }
+
+    fn place(&mut self, at: u64, extend: bool) {
+        self.head = at;
+        if !extend { self.fixed = at; }
+    }
+
+    pub fn click(&mut self, line: &ui_type::Line, x: f64, extend: bool) {
+        if self.preview.len() > 0 || x != x || !valid(self.text(), line) { return; }
+        for c in &line.clusters {
+            if c.advance <= 0.0 { continue; }
+            right := c.x + c.advance;
+            if (x >= c.x || c.x == 0.0) && (x < right || right == line.advance) {
+                past := x >= c.x + c.advance * 0.5;
+                self.place(if past != c.rtl { c.end } else { c.start }, extend);
+                return;
+            }
+        }
+        self.place(line.end, extend);
+    }
+
+    pub fn vertical(&mut self, lines: &[ui_type::Line], down: bool, extend: bool) {
+        if self.preview.len() != 0 || lines.len() == 0 { return; }
+        mut i: u64 = 0;
+        while i + 1 < lines.len() && lines[i + 1].start <= self.head { i += 1; }
+        if (down && i + 1 == lines.len()) || (!down && i == 0) { return; }
+        x := ui_edit::caret_x(&lines[i], self.head);
+        target := if down { i + 1 } else { i - 1 };
+        self.click(&lines[target], x, extend);
+    }
+
+    pub fn step(&mut self, lines: &[ui_type::Line], forward: bool, extend: bool) {
+        if self.preview.len() > 0 { return; }
+        if !extend && self.head != self.fixed {
+            at := if forward { self.head.max(self.fixed) } else { self.head.min(self.fixed) };
+            self.place(at, false);
+            return;
+        }
+        if Some(c) := adjacent(self.text(), lines, self.head, forward) {
+            if extend && self.head == self.fixed {
+                self.fixed = if forward { c.start } else { c.end };
+            }
+            self.place(if forward { c.end } else { c.start }, extend);
+        } else if lines.len() == 0 {
+            // Fallback UTF-8 byte stepping when lines haven't been laid out yet (e.g. headless/tests).
+            if forward && self.head < self.bytes.len() {
+                mut p := self.head + 1;
+                while p < self.bytes.len() && !boundary(&self.bytes, p) { p += 1; }
+                self.place(p, extend);
+            } else if !forward && self.head > 0 {
+                mut p := self.head - 1;
+                while p > 0 && !boundary(&self.bytes, p) { p -= 1; }
+                self.place(p, extend);
+            }
+        }
+    }
+
+    pub fn delete(&mut self, lines: &[ui_type::Line], forward: bool) {
+        if self.preview.len() > 0 { return; }
+        fixed := self.fixed;
+        head := self.head;
+        if self.head == self.fixed {
+            if Some(c) := adjacent(self.text(), lines, self.head, forward) {
+                self.fixed = c.start;
+                self.head = c.end;
+            } else if lines.len() == 0 {
+                if forward && self.head < self.bytes.len() {
+                    mut p := self.head + 1;
+                    while p < self.bytes.len() && !boundary(&self.bytes, p) { p += 1; }
+                    self.fixed = self.head;
+                    self.head = p;
+                } else if !forward && self.head > 0 {
+                    mut p := self.head - 1;
+                    while p > 0 && !boundary(&self.bytes, p) { p -= 1; }
+                    self.fixed = p;
+                    self.head = self.head;
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        self.replace("", fixed, head);
+    }
+
+    pub fn select_word(&mut self, line: &ui_type::Line, x: f64) {
+        if self.preview.len() > 0 || x != x || !valid(self.text(), line) { return; }
+        self.click(line, x, false);
+        (lo, hi) := ui_edit::word_span(self.text(), self.head);
+        self.fixed = lo;
+        self.head = hi;
+    }
+
+    pub fn select_line(&mut self, line: &ui_type::Line) {
+        if self.preview.len() > 0 || !valid(self.text(), line) { return; }
+        self.fixed = line.start;
+        self.head = line.end;
+    }
+
+    pub fn step_word(&mut self, forward: bool, extend: bool) {
+        if self.preview.len() > 0 { return; }
+        at := if !extend && self.head != self.fixed {
+            if forward { self.head.max(self.fixed) } else { self.head.min(self.fixed) }
+        } else { self.head };
+        next := if forward { word_right(self.text(), at) } else { word_left(self.text(), at) };
+        self.place(next, extend);
+    }
+
+    pub fn delete_word(&mut self, forward: bool) {
+        if self.preview.len() > 0 { return; }
+        fixed := self.fixed;
+        head := self.head;
+        if self.head == self.fixed {
+            target := if forward { word_right(self.text(), self.head) } else { word_left(self.text(), self.head) };
+            if target == self.head { return; }
+            self.fixed = self.head.min(target);
+            self.head = self.head.max(target);
+        }
+        self.replace("", fixed, head);
+    }
+
+    pub fn delete_to_line_edge(&mut self, forward: bool) {
+        if self.preview.len() > 0 { return; }
+        fixed := self.fixed;
+        head := self.head;
+        if self.head == self.fixed {
+            text := self.text();
+            mut target := self.head;
+            if forward {
+                while target < text.len() && text[target] != 10 { target += 1; }
+            } else {
+                while target > 0 && text[target - 1] != 10 { target -= 1; }
+            }
+            if target == self.head { return; }
+            self.fixed = self.head.min(target);
+            self.head = self.head.max(target);
+        }
+        self.replace("", fixed, head);
+    }
+
+    pub fn line_edge(&mut self, lines: &[ui_type::Line], end: bool, extend: bool) {
+        if self.preview.len() > 0 || lines.len() == 0 { return; }
+        mut i: u64 = 0;
+        while i + 1 < lines.len() && lines[i + 1].start <= self.head { i += 1; }
+        target := if end { lines[i].end } else { lines[i].start };
+        self.place(target, extend);
+    }
+
+    pub fn move_edge(&mut self, end: bool, extend: bool) {
+        if self.preview.len() > 0 { return; }
+        target := if end { self.bytes.len() } else { 0 };
+        self.place(target, extend);
+    }
+}

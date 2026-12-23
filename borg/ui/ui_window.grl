@@ -207,8 +207,7 @@ pub fn copied() -> []u8 {
     unsafe {
         wl := gui_wl_active();
         if wl == 0 { return []; }
-        mut buf := []u8();
-        for _ in 65536 { buf.push(0); }
+        mut buf := []u8[0; 2097152];
         cap := buf.len();
         n := gui_wl_clipboard_get(wl, buf.cptr_mut(), cap);
         if n == 0 { return []; }

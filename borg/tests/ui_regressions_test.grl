@@ -1,6 +1,9 @@
 module ui_regressions_test;
 use ui_window;
 use ui_reading;
+use ui_buffer;
+use ui_composer;
+use borg_types;
 
 fn assert_true(cond: bool, msg: &str) {
     if !cond {
@@ -46,7 +49,73 @@ fn test_sweep_bounds() {
     println("  ok test_sweep_bounds");
 }
 
+fn test_long_paste_buffer_and_chunking() {
+    // 1. Multi-line markdown paste > 24 KB (previously rejected at 4096 bytes).
+    mut md := []u8();
+    line := "## Section — UTF-8 check: café 日本語 🚀 `inline_code` and **bold** text across lines.\r\n";
+    for _ in 300 {
+        md.append(line.bytes());
+    }
+    assert_true(md.len() > 24000, "fixture should exceed 24 KB");
+
+    mut comp := ui_composer::new(borg_types::Uuid::nil());
+    assert_true(comp.paste_bytes(&md), "Composer must accept 24 KB+ multi-line CRLF markdown paste");
+    // CRLF normalized to LF (300 fewer bytes than raw CRLF input).
+    assert_true(comp.text().len() == md.len() - 300, "CRLF line endings normalized cleanly to LF");
+    assert_true(comp.text().is_utf8(), "pasted text remains valid UTF-8");
+
+    // 2. Second large paste pushing total past 120 KB (past old 64 KB clipboard cap and 60 KB frame cap).
+    mut huge := []u8();
+    for _ in 1200 {
+        huge.append(line.bytes());
+    }
+    assert_true(huge.len() > 100000, "second fixture exceeds 100 KB");
+    assert_true(comp.paste_bytes(&huge), "Composer must accept cumulative 120 KB+ paste");
+    assert_true(comp.text().len() > 120000, "composer retains full 120 KB+ buffer");
+
+    // 3. Single unbroken 20 KB UTF-8 line (no newlines) chunks cleanly <= LAYOUT_CHUNK_BYTES without splitting codepoints.
+    mut single := []u8();
+    seg := "alpha-beta-γδ-漢字 ";
+    for _ in 1000 {
+        single.append(seg.bytes());
+    }
+    assert_true(single.len() > 20000, "single-line fixture exceeds 20 KB");
+    mut pos: u64 = 0;
+    mut chunks: u64 = 0;
+    while pos < single.len() {
+        end := ui_buffer::next_chunk_end(&single, pos, ui_buffer::LAYOUT_CHUNK_BYTES);
+        assert_true(end > pos, "chunker must always advance");
+        assert_true(end - pos <= ui_buffer::LAYOUT_CHUNK_BYTES, "every chunk must stay <= LAYOUT_CHUNK_BYTES (< 4096)");
+        assert_true(single[pos..end].is_utf8(), "chunk slice must preserve UTF-8 boundaries");
+        pos = end;
+        chunks += 1;
+    }
+    assert_true(chunks >= 7, "20 KB line splits into multiple safe shaping chunks");
+
+    // 4. Undo/redo and cap enforcement on ui_buffer.
+    mut buf := ui_buffer::multiline(ui_buffer::CHAT_MAX_BYTES);
+    buf.history(true);
+    assert_true(buf.insert(b"hello "), "first insert");
+    assert_true(buf.insert(&single), "20 KB paste insert");
+    assert_true(buf.text().len() == 6 + single.len(), "buffer holds full combined text");
+    assert_true(buf.undo(), "undo reverts 20 KB paste cleanly");
+    assert_true(buf.text() == b"hello ", "undo restored exact prior text");
+    assert_true(buf.redo(), "redo restores 20 KB paste cleanly");
+    assert_true(buf.text().len() == 6 + single.len(), "redo restored full length");
+
+    // NUL byte rejected without corrupting existing content.
+    assert_true(!buf.insert(b"bad\x00bytes"), "NUL bytes rejected");
+    assert_true(buf.text().len() == 6 + single.len(), "rejected insert preserves buffer");
+
+    // Cell limit (16384 bytes) rejects >16 KiB cleanly.
+    mut cell_buf := ui_buffer::multiline(ui_buffer::CELL_MAX_BYTES);
+    assert_true(!cell_buf.insert(&single), "20 KB paste rejected by 16 KB cell buffer");
+    assert_true(cell_buf.text().len() == 0, "rejected cell paste leaves buffer empty");
+    println("  ok test_long_paste_buffer_and_chunking");
+}
+
 fn main() {
     test_sweep_bounds();
+    test_long_paste_buffer_and_chunking();
     println("ui_regressions_test: all passed");
 }

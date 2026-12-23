@@ -182,7 +182,8 @@ without headings, images or extra newlines from visual wrapping.
 Enter sends the draft (or steers a running turn); Ctrl+. stops that turn.
 Shift+Enter inserts a newline. Up/Down move within a multiline draft;
 Page Up/Down still scroll the transcript. The composer accepts up to
-4096 UTF-8 bytes including pasted line breaks. Use Ctrl+A/C/X/V
+1 MiB of UTF-8 text including long multi-line pastes (over 60 KB uploads via
+chunked text blobs automatically). Use Ctrl+A/C/X/V
 for selection and clipboard, Shift+Left/Right to extend, and click to place
 the caret. Chat drafts are per session, kept in memory by default, and clear on acknowledgement.
 Closing the window during a chat send waits for that acknowledgement. If
@@ -219,7 +220,7 @@ offer a decision. Check the action independently before proceeding.
 
 Click an Edit cell heading, or press F5 in chat to edit the latest source
 (default Python if none). The multiline cell editor is independent of your
-chat draft and accepts up to 4096 bytes. Tab switches Python, JavaScript and
+chat draft and accepts up to 16384 bytes. Tab switches Python, JavaScript and
 TypeScript. Enter inserts a newline; Ctrl+Enter reviews. Read the full source
 (Page Down), then press F5 in the focused window after the last page appears
 to run once. Losing focus cancels review. Esc returns to editing, then

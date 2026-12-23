@@ -55,6 +55,9 @@ fn local(path: &[u8]) -> []u8 {
 pub struct Upload {
     pub session: borg_types::Uuid,
     pub text: string,
+    pub text_blob: bool = false,
+    pub text_hash_hex: string = "".to_string(),
+    pub next_image: Image = Image { .. },
     transfer: []u8,
     pub hash: []u8,
     data: []u8,
@@ -68,6 +71,15 @@ pub fn begin(session: borg_types::Uuid, text: &str, img: &Image) -> Upload {
         transfer: net_tunnel::uuid_v7(), hash: img.bytes.sha256_digest(), data: img.bytes.clone(), jpeg: img.jpeg, .. }
 }
 
+pub fn begin_text(session: borg_types::Uuid, text: &str, img: &Image) -> Upload {
+    bytes := text.bytes().to_vec();
+    Upload {
+        session, text: "".to_string(), text_blob: true,
+        next_image: Image { bytes: img.bytes.clone(), width: img.width, height: img.height, jpeg: img.jpeg },
+        transfer: net_tunnel::uuid_v7(), hash: bytes.sha256_digest(), data: bytes, jpeg: false, ..
+    }
+}
+
 impl Upload {
     pub fn encode(&mut self, cmd: &[u8], start: bool) -> borg_proto::Status!(u32, []u8) {
         mut b := borg_proto::Builder::new();
@@ -78,7 +90,8 @@ impl Upload {
             r.set_transfer_id(&mut b, &self.transfer)?;
             r.set_total_len(&mut b, self.data.len())?;
             r.set_sha256(&mut b, &self.hash)?;
-            r.set_mime(&mut b, if self.jpeg { b"image/jpeg" } else { b"image/png" })?;
+            mime := if self.text_blob { b"text/plain; charset=utf-8" } else if self.jpeg { b"image/jpeg" } else { b"image/png" };
+            r.set_mime(&mut b, mime)?;
         } else if self.offset < self.data.len() {
             kind = borg_proto::Kind::BlobChunkCmd.u8();
             end := (self.offset + net_tunnel::BLOB_CHUNK_DATA).min(self.data.len());

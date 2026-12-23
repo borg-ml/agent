@@ -1779,7 +1779,7 @@ pub fn desktop_text(path: &[u8]) -> ([]u8)? {
     if !private_desktop_dir() { return None; }
     md := fs::symlink_metadata(path) ?? return None;
     if md.nlink() != 1 || (md.permissions() & 0o077) != 0 { return None; }
-    if !md.is_file() || md.size() == 0 || md.size() > 4096 { return None; }
+    if !md.is_file() || md.size() == 0 || md.size() > 1048576 { return None; }
     text := fs::read(path) ?? return None;
     if text.len() != md.size() || !text.is_utf8() { return None; }
     for b in &text { if (b < 32 && b != 10 && b != 9) || b == 127 { return None; } }

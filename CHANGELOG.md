@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.5)
+- Fixed pasting and sending long messages in `borg-ui` (`ui_buffer.grl`, `ui_composer.grl`, `ui_window.grl`, `ui_attachment.grl`, `ui_sessions.grl`, `tui_select.grl`, `rt_daemon.grl`): replaced the 4096-byte editor/layout cap with a 1 MiB UTF-8 buffer and layout-safe paragraph/UTF-8 chunking, raised Wayland clipboard reads to 2 MiB and desktop draft recovery to 1 MiB, added `Shift+Insert` paste and multiline composer wheel scrolling, and added chunked `text_blob_id` upload support in `session.prompt` for messages over 60 KB.
 - Fixed `borg-ui` running sweep/shimmer animations stopping partway across wide reasoning, action, and action-group rows (`ui_reading.grl`, `ui_window.grl`): removed the fixed `200`/`380`/`420 px` span caps in favor of exact rendered text width measurement and extended action-group sweeps across the summary text.
 
 ## 0.28.5 (2026-12-23)
