@@ -61,7 +61,7 @@ if [[ -f $gui_dir/win32/grail_win32.c && -d $grail_dir/graphics ]]; then
         -I"$gfx_stage/include" \
         -o "$tmp/grail_graphics.dll" \
         "$gfx_stage"/src/{grail_core,grail_reflect,grail_wire,grail_shader_library,grail_vk_common,grail_vk_probe,grail_vulkan,grail_d3d12,grail_graph,grail_sdl,grail_null,grail_null_window}.c \
-        -ld3d12 -ldxgi
+        -ld3d12 -ldxgi -ldxguid -luuid
 
     dll grail_ui_vk -I"$gui_dir/gpu" -I"$gfx_stage/include" \
         "$gui_dir/gpu/grail_ui_vk.c" "$tmp/libgrail_graphics.dll.a" -lm
