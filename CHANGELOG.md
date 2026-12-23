@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.8)
+## Unreleased (since 0.28.9)
+
+## 0.28.9 (2026-12-23)
 - Every small control floating over a `borg-ui` chat (Restart UI, Jump to bottom, connection state, Review, notices) is made of the composer's glass.
 - `borg-ui` no longer restarts itself when an update is installed. A "Restart UI" button appears instead, and clicking it brings back the open thread and typed prompt.
 - The status row counts open to-dos ("2 to-dos") instead of "plan 4/6", and hides the count once all are done.
