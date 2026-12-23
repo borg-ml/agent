@@ -12,6 +12,7 @@ use ui_sessions;
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
 const TOP_Y: i64 = 62;
+const TAIL_PAD: i64 = 18;
 
 struct Row {
     block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
@@ -327,7 +328,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                 rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 14, spacer: true, .. });
             }
             is_borg := !msg.user && msg.language.len() == 0;
-            role := if msg.user { "You" } else { "borg" };
+            role := if msg.user { "user" } else { "borg" };
             output := msg.language == "result";
             title := if output { "Cell output" } else if msg.language == "html" { "HTML" }
                 else if msg.language == "python" { "Python" } else if msg.language == "javascript" { "JavaScript" }
@@ -337,7 +338,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                 else if msg.text.starts_with("Running · ") { 0xf28c28 }
                 else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa39a9e };
             rows.push(Row { code, output, html, tint, source: code && !output, borg_badge: is_borg,
-                streaming_badge: is_borg && msg.streaming, h: if is_borg { 26 } else { 24 },
+                streaming_badge: is_borg && msg.streaming, h: if is_borg || msg.user { 26 } else { 24 },
                 block: msg.block_id, start: 0, text: title.to_text_lossy(), heading: true, user: msg.user, .. });
         }
     }
@@ -790,17 +791,19 @@ impl Reader {
             }
         }
 
+        // Leave TAIL_PAD px at the bottom so card lower borders and padding never clip above the status strip.
+        content_h := (height - TAIL_PAD).max(24);
         // Find anchor index in batch
         mut index: i64 = 0;
         if self.follow {
             mut acc: i64 = 0;
             mut si: i64 = batch.len().i64();
-            while si > 0 && acc < height {
+            while si > 0 && acc < content_h {
                 si -= 1;
                 acc += batch[si.u64()].h;
             }
             index = si;
-            self.shift = if acc > height { acc - height } else { 0 };
+            self.shift = if acc > content_h { acc - content_h } else { 0 };
         } else {
             if self.offset == 0 {
                 index = if batch.len() > 0 { self.row_idx.min(batch.len() - 1).i64() } else { 0 };
@@ -897,19 +900,19 @@ impl Reader {
             for j in old_n..batch.len() { vis_h += batch[j].h; }
         }
 
-        // Clamp bottom so we never scroll past the end of the transcript
+        // Clamp bottom so we never scroll past the end of the transcript (preserving TAIL_PAD clearance)
         at_end := last + 1 == t.len() && tail == t.view(last).last_part();
-        if at_end && vis_h <= height {
+        if at_end && vis_h <= content_h {
             self.follow = true;
             self.interrupt();
             mut acc: i64 = 0;
             mut si: i64 = batch.len().i64();
-            while si > 0 && acc < height {
+            while si > 0 && acc < content_h {
                 si -= 1;
                 acc += batch[si.u64()].h;
             }
             index = si;
-            self.shift = if acc > height { acc - height } else { 0 };
+            self.shift = if acc > content_h { acc - content_h } else { 0 };
         } else {
             self.follow = false;
         }
@@ -1049,6 +1052,46 @@ impl Reader {
         moved := p.block != self.head.block || p.byte != self.head.byte;
         self.head = p;
         start || moved
+    }
+
+    pub fn select_clicks(&mut self, x: i64, y: i64, width: i64, clicks: u32) -> bool {
+        if clicks <= 1 { return self.select(x, y, width, true); }
+        left := (width - self.width) / 2;
+        if self.shown() == 0 || !self.selectable(x, y, width) { return false; }
+        Some(i) := self.row_at_y(y) else { return false; };
+        row := &self.rows[i];
+        if row.heading || row.picture || row.spacer || row.text.len() != row.line.end { return false; }
+        dx := (x - left).f64() * self.scale;
+        mut caret: u64 = 0;
+        if Some(v) := &row.visual {
+            for c in &v.clusters {
+                if c.advance <= 0.0 { continue; }
+                if dx < c.x + c.advance * 0.5 {
+                    caret = if c.rtl { c.end } else { c.start };
+                    break;
+                }
+                caret = if c.rtl { c.start } else { c.end };
+                if dx < c.x + c.advance { break; }
+            }
+        } else {
+            mut hit := ui_edit::multiline();
+            if row.text.len() != 0 && !hit.insert(row.text.bytes()) { return false; }
+            hit.click(&row.line, dx, false);
+            caret = hit.caret();
+        }
+        mut d_lo: u64 = 0;
+        mut d_hi: u64 = row.line.end;
+        if clicks == 2 {
+            (wlo, whi) := ui_edit::word_span(row.text.bytes(), caret);
+            d_lo = wlo;
+            d_hi = whi;
+        }
+        s_lo := disp_to_src(row, d_lo);
+        s_hi := disp_to_src(row, d_hi);
+        self.fixed = Point { block: row.block, byte: row.start - 1 + s_lo };
+        self.head = Point { block: row.block, byte: row.start - 1 + s_hi };
+        self.dragging = false;
+        true
     }
 
     pub fn copy(&self, t: &ui_transcript::Transcript) -> bool {
@@ -1223,6 +1266,13 @@ impl Reader {
         } else if failed && cx + 42 < end_x {
             w.label(cx, y, end_x - cx, "·  failed", 0xff7b88, 12.0, 550.0);
         }
+    }
+
+    fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, fade: f64) {
+        uw := w.label_width("user", 12.0, 650.0) ?? 28;
+        w.card(ui_geometry::Rect { x: left, y: y - 15, w: uw + 14, h: 19 }, 5.5, 3.0, 1.0,
+            0x7cc4ff, 0.14 * fade, 0x4aa3ff, 0.09 * fade, 0x9cd4ff, 0.28 * fade);
+        w.label(left + 7, y - 1, uw + 4, "user", 0xa6d8ff, 12.0, 650.0);
     }
 
     fn draw_borg_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, app: &ui_sessions::Browser, fade: f64) {
@@ -1452,7 +1502,7 @@ impl Reader {
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &mut ui_sessions::Browser, bottom: i64, span: i64) {
-        width := (span - 48).min(780);
+        width := (span - 64).max(240);
         left := (span - width) / 2;
         height := bottom - TOP_Y;
         app.images.prepare(w);
@@ -1483,56 +1533,27 @@ impl Reader {
         (ptr_x, ptr_y) := w.pointer_pos();
         has_ptr := ptr_x > 0.0 && ptr_y > 0.0;
 
-        // Single continuous transcript pass from y=12..bottom-4 so content runs seamlessly behind the
-        // Liquid Glass header lip (visible curved refraction + smooth edge dissolve y=54..72!).
-        w.clip_rows(12, (bottom - 12 - 4).max(1));
+        // Single continuous transcript pass from y=12..bottom so content runs seamlessly behind the
+        // Liquid Glass header lip (visible curved refraction + smooth edge dissolve y=54..72!)
+        // while keeping bottom card borders completely unclipped above the composer UI.
+        w.clip_rows(12, (bottom - 12).max(1));
 
-        // Pass 1: Unified G2 squircle cards for User prompts, Action groups, & Code/Output blocks (linear-gamma corrected borders!)
+        // Pass 1: Subtle surfaces for Code/Output blocks only (open canvas for user/borg messages & actions)
         mut bi: u64 = 0;
         while bi < shown_n {
             r0 := &self.rows[bi];
-            if r0.spacer { bi += 1; continue; }
-            if r0.group_row || r0.tool_row {
-                mut gj := bi + 1;
-                while gj < shown_n && (self.rows[gj].group_row || self.rows[gj].tool_row) && !self.rows[gj].spacer {
-                    if self.rows[gj].group_row { break; }
-                    gj += 1;
-                }
-                cont_above := bi == 0 && self.above.len() > 0 && (self.above[self.above.len() - 1].group_row || self.above[self.above.len() - 1].tool_row);
-                y0 := if cont_above { -6 } else { self.row_y(bi) - 5 };
-                y1 := self.row_y(gj - 1) + self.rows[gj - 1].h + 5;
-                w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(28) },
-                    10.0, 4.0, 1.0, 0x191418, 0.54, 0x141014, 0.54, 0xffffff, 0.015);
-                bi = gj;
-                continue;
-            }
-            blk := r0.block;
-            is_user_blk := r0.user;
+            if r0.spacer || r0.group_row || r0.tool_row { bi += 1; continue; }
             is_code_blk := r0.code && (!r0.heading || r0.output || r0.source);
+            if !is_code_blk { bi += 1; continue; }
+            blk := r0.block;
             mut bj := bi + 1;
-            while bj < shown_n && self.rows[bj].block == blk && !self.rows[bj].spacer {
-                if self.rows[bj].code && !self.rows[bj].heading { break; }
-                bj += 1;
-            }
-            if is_code_blk {
-                bj = bi + 1;
-                while bj < shown_n && self.rows[bj].block == blk && self.rows[bj].code && !self.rows[bj].spacer { bj += 1; }
-                y0 := self.row_y(bi) - 3;
-                y1 := self.row_y(bj - 1) + self.rows[bj - 1].h + 2;
-                bg_top: u32 = if r0.output { 0x181316 } else { 0x1d171b };
-                bg_bot: u32 = if r0.output { 0x141013 } else { 0x171216 };
-                w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(26) },
-                    10.0, 4.0, 1.0, bg_top, 0.68, bg_bot, 0.68, 0xffffff, 0.014);
-            } else if is_user_blk {
-                // If user message continues above the viewport, run card up under header (no fake top corners mid-message!)
-                cont_above := bi == 0 && self.above.len() > 0 && self.above[self.above.len() - 1].block == blk;
-                y0 := if cont_above { -6 } else { self.row_y(bi) - 3 };
-                y1 := self.row_y(bj - 1) + self.rows[bj - 1].h + 2;
-                w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(28) },
-                    12.0, 4.0, 1.0, 0x201a26, 0.70, 0x191420, 0.70, 0xffffff, 0.016);
-                w.card(ui_geometry::Rect { x: left - 9, y: y0 + 13, w: 3, h: ((y1 - y0) - 26).max(8) },
-                    1.5, 2.0, 0.0, 0x4aa3ff, 0.95, 0x2563eb, 0.95, 0, 0.0);
-            }
+            while bj < shown_n && self.rows[bj].block == blk && self.rows[bj].code && !self.rows[bj].spacer { bj += 1; }
+            y0 := self.row_y(bi) - 3;
+            y1 := self.row_y(bj - 1) + self.rows[bj - 1].h + 2;
+            bg_top: u32 = if r0.output { 0x181316 } else { 0x1d171b };
+            bg_bot: u32 = if r0.output { 0x141013 } else { 0x171216 };
+            w.card(ui_geometry::Rect { x: left - 14, y: y0, w: width + 28, h: (y1 - y0).max(26) },
+                10.0, 4.0, 1.0, bg_top, 0.62, bg_bot, 0.62, 0xffffff, 0.014);
             bi = bj;
         }
 
@@ -1545,7 +1566,7 @@ impl Reader {
                 ar := &self.above[ai];
                 ay_top -= ar.h;
                 if ar.spacer || ar.picture || ay_top + ar.h <= 12 { continue; }
-                a_off: i64 = if ar.tool_row || ar.group_row { 15 } else if ar.borg_badge { 19 } else { 17 };
+                a_off: i64 = if ar.tool_row || ar.group_row { 15 } else if ar.borg_badge || (ar.heading && ar.user) { 19 } else { 17 };
                 ay := ay_top + a_off;
                 fade := 0.42 + 0.58 * smoothstep(54.0, 72.0, ay.f64());
                 w.set_text_alpha(fade);
@@ -1555,13 +1576,16 @@ impl Reader {
                     Reader::draw_tool_row(w, left, ay, width, ar, fade);
                 } else if ar.borg_badge {
                     Reader::draw_borg_header(w, left, ay, width, ar, app, fade);
+                } else if ar.heading && ar.user {
+                    Reader::draw_user_header(w, left, ay, fade);
                 } else if ar.heading {
-                    atint: u32 = if ar.tint != 0 { ar.tint } else if ar.user { 0x4aa3ff } else { 0xf27d24 };
+                    atint: u32 = if ar.tint != 0 { ar.tint } else { 0xf27d24 };
                     w.label(left, ay, width, &ar.text, atint, 12.5, 600.0);
                 } else if ar.code {
                     w.code(left, ay, width, &ar.text, 0xdfd5d4);
                 } else {
-                    Reader::draw_prose_inline(w, left, ay, width, &ar.text, 0xe8e0df, ar.md_heading, ar.code_in, ar.code_out, ar.style_in, fade);
+                    aprose: u32 = if ar.user { 0xcde4ff } else { 0xe8e0df };
+                    Reader::draw_prose_inline(w, left, ay, width, &ar.text, aprose, ar.md_heading, ar.code_in, ar.code_out, ar.style_in, fade);
                 }
             }
             w.set_text_alpha(1.0);
@@ -1585,7 +1609,7 @@ impl Reader {
                 }
                 continue;
             }
-            r_off: i64 = if row.tool_row || row.group_row { 15 } else if row.borg_badge { 19 } else { 17 };
+            r_off: i64 = if row.tool_row || row.group_row { 15 } else if row.borg_badge || (row.heading && row.user) { 19 } else { 17 };
             y := row_top + r_off;
             fade := if y < 72 { 0.42 + 0.58 * smoothstep(54.0, 72.0, y.f64()) } else { 1.0 };
             w.set_text_alpha(fade);
@@ -1643,32 +1667,34 @@ impl Reader {
                         w.pill(cr, 0xffffff, if chov { 0.14 } else { 0.06 }, 0xffffff, if chov { 0.09 } else { 0.04 }, 0xffffff, if chov { 0.28 } else { 0.12 });
                         w.label(cr.x + 10, cr.y + 13, 32, "Copy", if chov { 0xfaf4f1 } else { 0xc6bac0 }, 11.0, 540.0);
                     }
+                } else if row.user {
+                    Reader::draw_user_header(w, left, y, fade);
+                    cr := ui_geometry::Rect { x: left + width - 48, y: row_top + 3, w: 48, h: 19 };
+                    self.copy_rects.push(cr);
+                    self.copy_blocks.push(row.block);
+                    chov := has_ptr && ui_geometry::contains(cr, ptr_x.i64(), ptr_y.i64());
+                    if row_hov || chov {
+                        w.pill(cr, 0xffffff, if chov { 0.14 } else { 0.06 }, 0xffffff, if chov { 0.09 } else { 0.04 }, 0xffffff, if chov { 0.28 } else { 0.12 });
+                        w.label(cr.x + 10, cr.y + 13, 32, "Copy", if chov { 0xfaf4f1 } else { 0xc6bac0 }, 11.0, 540.0);
+                    }
                 } else {
-                    tint: u32 = if row.tint != 0 { row.tint } else if row.user { 0x4aa3ff }
+                    tint: u32 = if row.tint != 0 { row.tint }
                         else if row.source { 0xe0d6d4 } else { 0xf27d24 };
                     label: i64 = if row.html { 120 } else if row.source || row.inspect { 56 } else { 0 };
                     w.label(left, y, width - label, &row.text, tint, 12.5, 600.0);
                     if label > 0 {
                         w.label(left + width - label, y, label, action, 0xf27d24, 12.5, 550.0);
-                    } else if row.user {
-                        cr := ui_geometry::Rect { x: left + width - 48, y: row_top + 2, w: 48, h: 19 };
-                        self.copy_rects.push(cr);
-                        self.copy_blocks.push(row.block);
-                        chov := has_ptr && ui_geometry::contains(cr, ptr_x.i64(), ptr_y.i64());
-                        if row_hov || chov {
-                            w.pill(cr, 0xffffff, if chov { 0.14 } else { 0.06 }, 0xffffff, if chov { 0.09 } else { 0.04 }, 0xffffff, if chov { 0.28 } else { 0.12 });
-                            w.label(cr.x + 10, cr.y + 13, 32, "Copy", if chov { 0xfaf4f1 } else { 0xc6bac0 }, 11.0, 540.0);
-                        }
                     }
                 }
             } else if Some(v) := &row.visual {
-                w.shaped(left, y, width, &row.key, &v.image, 0xe8e0df);
+                w.shaped(left, y, width, &row.key, &v.image, if row.user { 0xcde4ff } else { 0xe8e0df });
             } else if Some(run) := &row.color {
                 w.shaped(left, y, width, &row.key, run, 0xffffff);
             } else if row.code {
                 w.code(left, y, width, &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
             } else {
-                Reader::draw_prose_inline(w, left, y, width, &row.text, 0xe8e0df, row.md_heading, row.code_in, row.code_out, row.style_in, fade);
+                prose_col: u32 = if row.user { 0xcde4ff } else { 0xe8e0df };
+                Reader::draw_prose_inline(w, left, y, width, &row.text, prose_col, row.md_heading, row.code_in, row.code_out, row.style_in, fade);
             }
         }
         w.set_text_alpha(1.0);
@@ -1677,7 +1703,7 @@ impl Reader {
         // Interactive right-edge scrollbar track & draggable thumb when transcript overflows
         total_blks := app.transcript.len();
         if total_blks > 2 && (!self.follow || self.above.len() > 0) {
-            track_x := (left + width + 18).min(span - 10);
+            track_x := (span - 10).max(left + width + 15);
             track_y := TOP_Y + 6;
             track_h := (bottom - track_y - 12).max(40);
             self.sb_track = ui_geometry::Rect { x: track_x, y: track_y, w: 4, h: track_h };

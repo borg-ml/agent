@@ -103,7 +103,7 @@ impl Review {
             self.bytes.append("\n\n");
             literal(&mut self.bytes, &app.review_code, true);
         }
-        width := (w.width - 48).min(780);
+        width := (w.width - 64).max(240);
         x := (w.width - width) / 2;
         if self.serial != 0 {
             w.label(x, 34, width, "Approval request", 0xe8e0df, 18.0, 600.0);

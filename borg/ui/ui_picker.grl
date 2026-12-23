@@ -363,7 +363,7 @@ impl Picker {
         true
     }
 
-    pub fn key(&mut self, code: u32, app: &mut ui_sessions::Browser) -> bool {
+    pub fn key(&mut self, code: u32, mods: u32, app: &mut ui_sessions::Browser) -> bool {
         if !self.open() { return false; }
         if code == 41 { self.close(); return true; }
         if code == 82 && self.cursor > 0 {
@@ -380,6 +380,17 @@ impl Picker {
         if code == 40 {
             if self.items.len() > 0 { self.activate(self.cursor, app); }
             else { self.close(); }
+            return true;
+        }
+        word_mod := (mods & 0x3c0) != 0;
+        if ((code == 42 && word_mod) || (code == 26 && (mods & 0xc0) != 0)) && self.kind == .Model && self.query.len() > 0 {
+            mut b := self.query.bytes().to_vec();
+            while b.len() > 0 && (b[b.len() - 1] == 32 || b[b.len() - 1] == 45 || b[b.len() - 1] == 47) { b.pop(); }
+            while b.len() > 0 && b[b.len() - 1] != 32 && b[b.len() - 1] != 45 && b[b.len() - 1] != 47 { b.pop(); }
+            self.query = b.to_text_lossy();
+            self.scroll = 0;
+            self.cursor = 0;
+            self.rebuild(app);
             return true;
         }
         if code == 42 && self.kind == .Model && self.query.len() > 0 {

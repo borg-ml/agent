@@ -545,8 +545,8 @@ impl Composer {
         w.layout(code, bytes, style, width)
     }
 
-    pub fn prepare(&mut self, w: &ui_window::Window, span: i64) -> i64 {
-        width := (span - 48).min(780);
+    pub fn prepare(&mut self, w: &ui_window::Window, app: &ui_sessions::Browser, span: i64) -> i64 {
+        width := (span - 64).max(240);
         x := (span - width) / 2;
         height := w.height;
         s := w.scale;
@@ -586,12 +586,16 @@ impl Composer {
         self.editor.first = self.editor.first.min(focus).min(self.lines.len().max(count) - count);
         if focus >= self.editor.first + count { self.editor.first = focus + 1 - count; }
         self.top = height - 56 - count.i64() * 22;
-        if code || self.image.bytes.len() > 0 { self.top - 72 } else { self.top - 48 }
+        mut bot := self.top - 50;
+        if code || self.image.bytes.len() > 0 { bot = bot.min(self.top - 72); }
+        if !code && app.first_approval(&app.active).is_some() { bot = bot.min(self.top - 94); }
+        else if app.notice.len() > 0 { bot = bot.min(self.top - 80); }
+        bot
     }
 
     pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, focused: bool, span: i64,
         pane_open: bool, btn_top: u32, btn_bot: u32, caret_col: u32, btn_brd: u32) -> i64 {
-        bottom := self.prepare(w, span);
+        bottom := self.prepare(w, app, span);
         width := self.width;
         x := self.left;
         height := w.height;
@@ -808,12 +812,15 @@ impl Composer {
     pub fn key(&mut self, app: &mut ui_sessions::Browser, code: u32, mods: u32) {
         if app.pending || self.composing() { return; }
         ctrl := (mods & 0xc0) != 0;
-        if code == 40 && !ctrl && (self.runtime.len() > 0 || (mods & 3) != 0) {
+        alt := (mods & 0x300) != 0;
+        shift := (mods & 3) != 0;
+        word_mod := ctrl || alt;
+        if code == 40 && !ctrl && (self.runtime.len() > 0 || shift) {
             self.rejected = !self.editor.insert("\n");
             return;
         }
         if (code == 81 || code == 82) && self.multiline() {
-            self.editor.vertical(&self.lines, code == 81, (mods & 3) != 0);
+            self.editor.vertical(&self.lines, code == 81, shift);
             return;
         }
         if self.runtime.len() > 0 {
@@ -826,20 +833,37 @@ impl Composer {
             if self.image.bytes.len() == 0 || (ctrl && (mods & 0xf03) == 0) { self.submit(app); }
             return;
         }
-        if ctrl {
-            if (mods & 0xf00) == 0 && (code == 29 || code == 28) {
-                if code == 29 && (mods & 3) == 0 { self.editor.undo(); }
-                else { self.editor.redo(); }
-                self.rejected = false;
-                return;
-            }
-            if code == 76 && self.image.bytes.len() != 0 {
+        if (code == 42 || code == 76) && word_mod {
+            if code == 76 && ctrl && self.image.bytes.len() != 0 && (self.editor.text().len() == 0 || shift) {
                 self.image = ui_attachment::Image { .. };
                 app.error = "".to_string();
                 return;
             }
+            self.editor.delete_word(code == 76);
+            self.rejected = false;
+            return;
+        }
+        if (code == 79 || code == 80) && word_mod {
+            self.editor.step_word(code == 79, shift);
+            return;
+        }
+        if code == 74 || code == 77 {
+            if ctrl { self.editor.move_edge(code == 77, shift); }
+            else { self.editor.line_edge(&self.lines, code == 77, shift); }
+            return;
+        }
+        if ctrl {
+            if (mods & 0xf00) == 0 && (code == 29 || code == 28) {
+                if code == 29 && !shift { self.editor.undo(); }
+                else { self.editor.redo(); }
+                self.rejected = false;
+                return;
+            }
+            if code == 26 { self.editor.delete_word(false); self.rejected = false; return; }
+            if code == 24 { self.editor.delete_to_line_edge(false); self.rejected = false; return; }
+            if code == 14 { self.editor.delete_to_line_edge(true); self.rejected = false; return; }
             if code == 55 {
-                if (mods & 3) != 0 { app.stop_cell(self.id, app.transcript.running_cell()); }
+                if shift { app.stop_cell(self.id, app.transcript.running_cell()); }
                 else if self.runtime.len() == 0 { app.stop(self.id); }
             }
             if code == 4 { self.editor.select_all(); }
@@ -859,7 +883,8 @@ impl Composer {
             }
             return;
         }
-        if code == 79 || code == 80 { self.editor.step(&self.lines, code == 79, (mods & 3) != 0); }
+        if alt { return; }
+        if code == 79 || code == 80 { self.editor.step(&self.lines, code == 79, shift); }
         if code == 42 || code == 76 { self.editor.delete(&self.lines, code == 76); self.rejected = false; }
     }
 
@@ -954,12 +979,21 @@ impl Composer {
         .Text
     }
 
-    pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64) -> bool {
+    pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64, clicks: u32) -> bool {
         hit := self.pointer(app, x, y);
-        if hit == .Hand { self.submit(app); }
+        if hit == .Hand { self.submit(app); return false; }
         if hit != .Text { return false; }
         i := self.editor.first + ((y - self.top) / 22).u64();
-        self.editor.click(&self.lines[i], (x - (self.left + 3)).f64() * scale, false);
+        lx := (x - (self.left + 3)).f64() * scale;
+        if clicks >= 3 {
+            self.editor.select_line(&self.lines[i]);
+            return false;
+        }
+        if clicks == 2 {
+            self.editor.select_word(&self.lines[i], lx);
+            return false;
+        }
+        self.editor.click(&self.lines[i], lx, false);
         true
     }
 
