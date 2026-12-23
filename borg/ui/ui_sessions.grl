@@ -1,6 +1,7 @@
 module ui_sessions;
 use mem;
 use strings;
+use ui_goal;
 use ui_team;
 use fs;
 use json;
@@ -176,6 +177,13 @@ pub struct Browser {
     pub billing: string,
     status_id: [16]u8 = [0; 16],
     status_due: u64 = 0,
+    pub goal: ui_goal::State = ui_goal::empty(),
+    goal_rpc_id: [16]u8 = [0; 16],
+    goal_rpc_buf: []u8 = [],
+    goal_rpc_total: u64 = 0,
+    goal_due: u64 = 0,
+    pub goal_busy: bool = false,
+    goal_notice_block: u64 = 0,
     team_rpc_id: [16]u8 = [0; 16],
     team_rpc_buf: []u8 = [],
     team_rpc_total: u64 = 0,
@@ -533,6 +541,58 @@ impl Browser {
         self.dirty = true;
     }
 
+    pub fn reset_goal(&mut self) {
+        self.goal = ui_goal::empty();
+        self.goal_rpc_id = [0; 16];
+        self.goal_rpc_buf.clear();
+        self.goal_rpc_total = 0;
+        self.goal_due = 0;
+        self.goal_busy = false;
+        self.goal_notice_block = 0;
+    }
+
+    pub fn refresh_goal(&mut self) {
+        if !self.online || self.conn.failed || self.active.is_nil() { return; }
+        cmd := net_tunnel::uuid_v7();
+        payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
+        data := encode_extension(&cmd, self.active, b"borg.control", "goal.get", payload.bytes()) ?? return;
+        rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
+            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+        if rc != 0 { return; }
+        for i in 16 { self.goal_rpc_id[i] = cmd[i]; }
+        self.goal_rpc_buf.clear();
+        self.goal_rpc_total = 0;
+        now := net_tunnel::now_ms();
+        self.goal_due = if self.running || self.goal.is_active() { now + 5000 } else { now + 15000 };
+    }
+
+    pub fn refresh_goal_now(&mut self) {
+        self.goal_due = 0;
+        self.refresh_goal();
+    }
+
+    pub fn control_goal(&mut self, action: &str, objective: &str, token_budget: u64) -> bool {
+        if !self.online || self.conn.failed || self.active.is_nil() {
+            return self.fail("Not connected");
+        }
+        ea := Browser::json_escape_str(action);
+        mut payload := f"{{\"session_id\":\"{self.active.format()}\",\"action\":\"{ea}\"";
+        if objective.len() > 0 {
+            eo := Browser::json_escape_str(objective);
+            payload.append(f",\"objective\":\"{eo}\"");
+        }
+        if token_budget > 0 {
+            payload.append(f",\"token_budget\":{token_budget}");
+        }
+        payload.append("}");
+        if self.invoke_control("goal.control", &payload, "goal.control") {
+            self.goal_busy = true;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
     pub fn refresh_team_roster(&mut self) {
         if !self.online || self.conn.failed { return; }
         target := if !self.root_session.is_nil() { self.root_session } else { self.active };
@@ -596,6 +656,7 @@ impl Browser {
         self.error = "".to_string();
         self.transcript.clear();
         self.reset_status();
+        self.reset_goal();
         self.active = target;
         self.focused_subagent = subagent;
         self.focused_agent_name = if subagent { ui_team::short_agent_name(name) } else { "".to_string() };
@@ -1437,6 +1498,9 @@ impl Browser {
         if !self.active.is_nil() && (self.team_due == 0 || now >= self.team_due) {
             self.refresh_team_roster();
         }
+        if !self.active.is_nil() && (self.goal_due == 0 || now >= self.goal_due) {
+            self.refresh_goal();
+        }
         self.status_buf.clear();
         self.status_total = 0;
         cmd := net_tunnel::uuid_v7();
@@ -1602,6 +1666,7 @@ impl Browser {
         ok := (doc.get("ok") ?? return).as_bool() ?? false;
         if !ok {
             if kind == "models.list" { self.models_loading = false; }
+            if kind == "goal.control" { self.goal_busy = false; }
             if kind == "dictation.start" || kind == "dictation.stop" || kind == "dictation.cancel" {
                 self.dict_state = 0;
                 self.dict_rec_id = "".to_string();
@@ -1700,6 +1765,19 @@ impl Browser {
             self.dict_rec_id = "".to_string();
             self.dict_since_ms = 0;
             self.dirty = true;
+        } else if kind == "goal.control" {
+            self.goal_busy = false;
+            if Some(res) := doc.get("result") {
+                self.goal = ui_goal::parse_json(res, net_tunnel::now_ms());
+                self.goal_due = net_tunnel::now_ms() + 15000;
+                msg := if !self.goal.has_goal { "Goal cleared" }
+                    else if self.goal.status == "paused" { "Goal paused" }
+                    else if self.goal.status == "complete" { "Goal completed" }
+                    else if self.goal.status == "blocked" { "Goal marked blocked" }
+                    else { "Goal active" };
+                self.toast(msg);
+            }
+            self.dirty = true;
         }
     }
 
@@ -1734,6 +1812,44 @@ impl Browser {
                 body := mem::replace(&mut self.ctrl_buf, []u8());
                 kind := self.ctrl_kind.to_string();
                 self.read_ctrl(&kind, &body);
+            }
+            return true;
+        }
+        if part.transfer_id() == self.goal_rpc_id[..] && self.goal_due != 0 {
+            total := part.total_len();
+            offset := part.offset();
+            data := part.data();
+            if total == 0 || total > 131072 || offset > total || offset + data.len() > total {
+                self.goal_rpc_id = [0; 16];
+                self.goal_rpc_buf.clear();
+                self.goal_rpc_total = 0;
+                return true;
+            }
+            if self.goal_rpc_total == 0 { self.goal_rpc_total = total; }
+            if self.goal_rpc_total != total {
+                self.goal_rpc_id = [0; 16];
+                self.goal_rpc_buf.clear();
+                self.goal_rpc_total = 0;
+                return true;
+            }
+            have := self.goal_rpc_buf.len();
+            if offset <= have && offset + data.len() > have {
+                self.goal_rpc_buf.append(data[have - offset..data.len()]);
+            }
+            if self.goal_rpc_buf.len() == total {
+                body := mem::replace(&mut self.goal_rpc_buf, []u8());
+                self.goal_rpc_total = 0;
+                self.goal_rpc_id = [0; 16];
+                if Ok(doc) := json::parse(&body) {
+                    if Some(ov) := doc.get("ok") {
+                        if ov.as_bool() ?? false {
+                            if Some(res) := doc.get("result") {
+                                self.goal = ui_goal::parse_json(res, net_tunnel::now_ms());
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
             }
             return true;
         }
@@ -1913,6 +2029,7 @@ impl Browser {
         self.root_ultrafast = false;
         self.root_running = self.running;
         self.reset_status();
+        self.reset_goal();
         self.team_due = 0;
         self.active = id;
         self.live = false;
@@ -2010,6 +2127,7 @@ impl Browser {
                     self.dial(e.link_gen, now);
                 } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
                     self.reset_status();
+                    self.reset_goal();
                     self.abort_account_call("Connection lost. Waiting to reconnect…");
                     self.images.reset();
                     self.approvals.clear();
@@ -2087,6 +2205,7 @@ impl Browser {
                     self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::TurnStateChanged.u32() && e.session_id == self.active.bytes {
                     self.reset_status();
+                    self.goal_due = 0;
                     self.know_turn = true;
                     self.turn = e.turn_id;
                     self.turn_state = e.state.u16();
@@ -2125,12 +2244,23 @@ impl Browser {
                     if self.live {
                         if !self.transcript.load(c, &self.active) { return false; }
                         self.transcript.reconcile_compactions(self.running && self.compacting);
+                        self.goal_due = 0;
                     }
                     self.dirty = true;
                 } else if self.live && e.session_id == self.active.bytes {
                     before := self.transcript.revision;
                     self.transcript.update(&e);
-                    if before != self.transcript.revision { self.dirty = true; }
+                    if before != self.transcript.revision {
+                        self.dirty = true;
+                        n := self.transcript.len();
+                        if n > 0 && self.transcript.language(n - 1) == "goal" {
+                            bid := self.transcript.view(n - 1).block_id;
+                            if bid != self.goal_notice_block {
+                                self.goal_notice_block = bid;
+                                self.goal_due = 0;
+                            }
+                        }
+                    }
                 }
             }
             if self.approvals.len() > 0 {
@@ -2178,7 +2308,7 @@ impl Browser {
             self.notice_until_ms = 0;
             self.dirty = true;
         }
-        if self.running {
+        if self.running || self.goal.is_active() {
             sec := net_tunnel::wall_ms() / 1000;
             if sec != self.last_tick_s { self.last_tick_s = sec; self.dirty = true; }
         }

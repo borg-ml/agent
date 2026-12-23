@@ -30,6 +30,7 @@ pub const HINT_REVIEW: u8 = 10;
 pub struct StripHits {
     pub status: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub team: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub goal: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub back_director: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub model: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub effort: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -227,6 +228,30 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
     }
 
+    // 2c. Open Goal pill (active/paused/blocked): prominent amber/coral status + live active timer
+    if app.goal.is_open() && cx + gap + 64 < end_x {
+        cx += gap;
+        glbl := app.goal.pill_label(net_tunnel::now_ms());
+        gcol := app.goal.status_color();
+        g_icon_w: i64 = 12;
+        gw := (w.label_width_tabular(&glbl, 13.0, 560.0) ?? 72).min((end_x - cx - g_icon_w).max(0));
+        if gw > 0 {
+            gr := rect(cx - 6, sy - 15, gw + g_icon_w + 12, 22);
+            hits.goal = gr;
+            hov_g := has_ptr && ui_geometry::contains(gr, px.i64(), py.i64());
+            w.pill(gr, gcol, if hov_g { 0.22 } else { 0.11 }, gcol, if hov_g { 0.14 } else { 0.06 }, gcol, if hov_g { 0.48 } else { 0.26 });
+            if app.goal.is_active() {
+                w.pill(rect(cx + 1, sy - 8, 6, 6), gcol, 0.96, gcol, 0.96, 0, 0.0);
+            } else {
+                w.label(cx, sy, 12, "‖", gcol, 12.0, 650.0);
+            }
+            cx += g_icon_w;
+            w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { gcol }, 13.0, 540.0);
+            w.describe(.Button, &glbl, "", false, gr.x, gr.y, gr.w, gr.h);
+            cx += gw;
+        }
+    }
+
     // 3. Clickable Model pill (opens floating Model Picker)
     if app.model.len() > 0 && cx + gap + 48 < end_x {
         cx += gap;
@@ -288,6 +313,24 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
         w.label(cx, sy, acw + 2, acc, if hov_a { 0xfaf4f1 } else { 0xa5999e }, 13.0, 480.0);
         w.describe(.Button, acc, "", false, ar.x, ar.y, ar.w, ar.h);
+        cx += acw;
+    }
+
+    // 7. Subtle hover-only Goal trigger when no goal is currently open (Ctrl+G)
+    if !app.goal.is_open() && cx + gap + 36 < end_x {
+        cx += gap;
+        glbl := "goal";
+        gw := (w.label_width(glbl, 13.0, 480.0) ?? 30).min((end_x - cx).max(0));
+        if gw > 0 {
+            gr := rect(cx - 6, sy - 15, gw + 12, 22);
+            hits.goal = gr;
+            hov_g := has_ptr && ui_geometry::contains(gr, px.i64(), py.i64());
+            if hov_g {
+                w.pill(gr, 0xf27d24, 0.16, 0xdc6418, 0.10, 0xffb570, 0.36);
+            }
+            w.label(cx, sy, gw + 2, glbl, if hov_g { 0xfaf4f1 } else { 0x9b9095 }, 13.0, 480.0);
+            w.describe(.Button, "Set goal (Ctrl+G)", "", false, gr.x, gr.y, gr.w, gr.h);
+        }
     }
 }
 
@@ -1058,6 +1101,7 @@ impl Composer {
         h := &self.hits;
         (h.status.w > 0 && ui_geometry::contains(h.status, x, y)) ||
         (h.team.w > 0 && ui_geometry::contains(h.team, x, y)) ||
+        (h.goal.w > 0 && ui_geometry::contains(h.goal, x, y)) ||
             (h.back_director.w > 0 && ui_geometry::contains(h.back_director, x, y)) ||
         (h.model.w > 0 && ui_geometry::contains(h.model, x, y)) ||
         (h.effort.w > 0 && ui_geometry::contains(h.effort, x, y)) ||
@@ -1081,6 +1125,7 @@ impl Composer {
         h := &self.hits;
         if h.status.w > 0 && ui_geometry::contains(h.status, x, y) { return 1; }
         if h.team.w > 0 && ui_geometry::contains(h.team, x, y) { return 2; }
+        if h.goal.w > 0 && ui_geometry::contains(h.goal, x, y) { return 19; }
         if h.back_director.w > 0 && ui_geometry::contains(h.back_director, x, y) { return 18; }
         if h.model.w > 0 && ui_geometry::contains(h.model, x, y) { return 3; }
         if h.effort.w > 0 && ui_geometry::contains(h.effort, x, y) { return 4; }

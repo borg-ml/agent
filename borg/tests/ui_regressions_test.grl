@@ -4,6 +4,8 @@ use ui_reading;
 use ui_buffer;
 use ui_composer;
 use borg_types;
+use json;
+use ui_goal;
 
 fn assert_true(cond: bool, msg: &str) {
     if !cond {
@@ -114,8 +116,84 @@ fn test_long_paste_buffer_and_chunking() {
     println("  ok test_long_paste_buffer_and_chunking");
 }
 
+fn test_goal_ui_state_and_popover() {
+    // 1. Parse daemon goal.get / goal.control JSON payload with budget and active timer.
+    raw := "{\"session_id\":\"s1\",\"path\":\"/root\",\"goal\":{\"goal_id\":\"g1\",\"objective\":\"Ship native Goal UI in borg-ui\",\"status\":\"active\",\"created_ms\":1000,\"updated_ms\":2000,\"active_ms\":65000,\"tokens_used\":42500,\"token_budget\":200000}}";
+    doc := json::parse(raw.bytes()) ?? panic("goal json parse failed");
+    st := ui_goal::parse_json(&doc, 10000);
+    assert_true(st.has_goal && st.is_open() && st.is_active(), "parsed active goal state");
+    assert_true(st.objective == "Ship native Goal UI in borg-ui", "objective parsed");
+    assert_true(st.tokens_used == 42500 && st.token_budget == 200000, "token usage & budget parsed");
+    // Live elapsed time ticks forward while active
+    assert_true(st.elapsed_ms(15000) == 70000, "active elapsed ticks +5s");
+    assert_true(st.pill_label(15000) == "goal 1m 10s", "active pill label formats live duration");
+    assert_true(st.budget_summary() == "42.5k / 200k tokens (21%)", "budget summary matches expected format");
+    assert_true((st.budget_frac() - 0.2125).abs() < 0.001, "budget progress fraction accurate");
+
+    // 2. Cleared / null goal parses as empty state.
+    null_doc := json::parse(b"{\"goal\":null}") ?? panic("null goal json parse");
+    empty_st := ui_goal::parse_json(&null_doc, 10000);
+    assert_true(!empty_st.has_goal && !empty_st.is_open(), "null goal is empty");
+    assert_true(empty_st.pill_label(10000) == "goal", "idle pill label is subtle 'goal'");
+
+    // 3. Budget parser handles blank, raw ints, k/m suffixes, decimals, separators, and rejects invalid input.
+    assert_true((ui_goal::parse_budget("") ?? 1) == 0, "blank budget -> unlimited (0)");
+    assert_true((ui_goal::parse_budget("200000") ?? 0) == 200000, "plain int budget");
+    assert_true((ui_goal::parse_budget("250k") ?? 0) == 250000, "k suffix budget");
+    assert_true((ui_goal::parse_budget("1.5M") ?? 0) == 1500000, "fractional M suffix budget");
+    assert_true((ui_goal::parse_budget("100_000") ?? 0) == 100000, "underscore separator budget");
+    assert_true(ui_goal::parse_budget("abc").is_none(), "non-numeric budget rejected");
+    assert_true(ui_goal::parse_budget("0").is_none(), "zero budget rejected");
+
+    // 4. Popover opens in create form when no goal exists, validates empty objective & bad budget, then submits "set".
+    mut pop := ui_goal::new();
+    pop.toggle(200, 500, &empty_st);
+    assert_true(pop.open() && pop.editing, "popover opens in create form when no open goal");
+    (_, c_empty) := pop.key(40, 0, &empty_st); // Enter on empty objective
+    assert_true(c_empty.kind == ui_goal::CMD_NONE && pop.form_error.len() > 0, "empty objective blocked with error");
+    assert_true(pop.text_input(b"Verify all three fixes"), "typing into objective field");
+    (_, _) := pop.key(43, 0, &empty_st); // Tab -> budget field
+    assert_true(pop.focus_field == 1, "Tab switches focus to token budget");
+    assert_true(pop.text_input(b"bad"), "typing invalid budget");
+    (_, c_bad) := pop.key(40, 0, &empty_st);
+    assert_true(c_bad.kind == ui_goal::CMD_NONE && pop.form_error.len() > 0, "invalid budget rejected");
+    (_, _) := pop.key(24, 0x40, &empty_st); // Ctrl+U clears budget
+    assert_true(pop.text_input(b"500k"), "valid budget typed");
+    (_, c_set) := pop.key(40, 0, &empty_st); // Enter submits
+    assert_true(c_set.kind == ui_goal::CMD_CONTROL && c_set.action == "set", "form submits goal.control set");
+    assert_true(c_set.objective == "Verify all three fixes", "submitted objective matches");
+    assert_true(c_set.token_budget == 500000, "submitted token budget parsed to 500000");
+    assert_true(!pop.open(), "popover closes after submit");
+
+    // 5. Popover opens in view mode for active goal: Pause (row 0), Edit (row 1), Complete (row 2), Clear (row 3).
+    pop.toggle(200, 500, &st);
+    assert_true(pop.open() && !pop.editing, "popover opens in view mode for active goal");
+    (_, c_pause) := pop.key(40, 0, &st); // Row 0 = Pause goal
+    assert_true(c_pause.kind == ui_goal::CMD_CONTROL && c_pause.action == "pause", "active goal row 0 pauses");
+
+    // Paused goal freezes elapsed timer and offers Resume on row 0; Edit preserves paused status.
+    paused_raw := "{\"goal\":{\"goal_id\":\"g1\",\"objective\":\"Ship native Goal UI\",\"status\":\"paused\",\"active_ms\":65000,\"tokens_used\":1000}}";
+    pdoc := json::parse(paused_raw.bytes()) ?? panic("paused json");
+    pst := ui_goal::parse_json(&pdoc, 10000);
+    assert_true(pst.elapsed_ms(99999) == 65000, "paused goal elapsed timer stays frozen");
+    assert_true(pst.pill_label(99999) == "goal paused", "paused pill label");
+    pop.toggle(200, 500, &pst);
+    (_, c_res) := pop.key(40, 0, &pst);
+    assert_true(c_res.kind == ui_goal::CMD_CONTROL && c_res.action == "resume", "paused goal row 0 resumes");
+
+    // Navigate down to Clear goal (row 3) and activate.
+    pop.toggle(200, 500, &pst);
+    (_, _) := pop.key(81, 0, &pst); // row 1 (edit)
+    (_, _) := pop.key(81, 0, &pst); // row 2 (complete)
+    (_, _) := pop.key(81, 0, &pst); // row 3 (clear)
+    (_, c_clr) := pop.key(40, 0, &pst);
+    assert_true(c_clr.kind == ui_goal::CMD_CONTROL && c_clr.action == "clear", "row 3 clears goal");
+    println("  ok test_goal_ui_state_and_popover");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
+    test_goal_ui_state_and_popover();
     println("ui_regressions_test: all passed");
 }

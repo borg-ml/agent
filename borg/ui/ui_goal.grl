@@ -1,0 +1,971 @@
+module ui_goal;
+use json;
+use ui_buffer;
+use ui_edit;
+use ui_geometry;
+use ui_glass;
+use ui_type;
+use ui_window;
+
+pub const CMD_NONE: u8 = 0;
+pub const CMD_CONTROL: u8 = 1;
+pub const CMD_REFRESH: u8 = 2;
+
+pub struct Command {
+    pub kind: u8 = CMD_NONE,
+    pub action: string = "".to_string(),
+    pub objective: string = "".to_string(),
+    pub token_budget: u64 = 0
+}
+
+pub fn cmd_none() -> Command { Command { .. } }
+
+pub fn cmd_control(action: &str, objective: &str, token_budget: u64) -> Command {
+    Command { kind: CMD_CONTROL, action: action.to_string(), objective: objective.to_string(), token_budget }
+}
+
+pub struct State {
+    pub has_goal: bool = false,
+    pub goal_id: string = "".to_string(),
+    pub objective: string = "".to_string(),
+    pub status: string = "".to_string(),
+    pub active_ms: u64 = 0,
+    pub synced_mono_ms: u64 = 0,
+    pub tokens_used: u64 = 0,
+    pub token_budget: u64 = 0,
+    pub created_ms: u64 = 0,
+    pub updated_ms: u64 = 0
+}
+
+pub fn empty() -> State { State { .. } }
+
+pub fn format_duration(ms: u64) -> string {
+    secs := ms / 1000;
+    if secs == 0 { return "0s".to_string(); }
+    if secs < 60 { return f"{secs}s"; }
+    mins := secs / 60;
+    rem_s := secs % 60;
+    if mins < 60 {
+        if rem_s == 0 { return f"{mins}m"; }
+        return f"{mins}m {rem_s}s";
+    }
+    hrs := mins / 60;
+    rem_m := mins % 60;
+    if rem_m == 0 { return f"{hrs}h"; }
+    f"{hrs}h {rem_m}m"
+}
+
+pub fn format_tokens(n: u64) -> string {
+    if n < 1000 { return f"{n}"; }
+    if n < 1000000 {
+        whole := n / 1000;
+        tenth := (n % 1000) / 100;
+        if whole >= 100 || tenth == 0 { return f"{whole}k"; }
+        return f"{whole}.{tenth}k";
+    }
+    whole := n / 1000000;
+    tenth := (n % 1000000) / 100000;
+    if tenth == 0 { return f"{whole}m"; }
+    f"{whole}.{tenth}m"
+}
+
+// Parse optional token budget input: empty -> Some(0) (unlimited); accepts "200000", "200k", "1.5m", commas/underscores.
+pub fn parse_budget(raw: &str) -> u64? {
+    s := raw.bytes().trim();
+    if s.len() == 0 { return Some(0); }
+    mut mult: u64 = 1;
+    mut end := s.len();
+    last := s[end - 1];
+    if last == b'k' || last == b'K' {
+        mult = 1000;
+        end -= 1;
+    } else if last == b'm' || last == b'M' {
+        mult = 1000000;
+        end -= 1;
+    }
+    if end == 0 { return None; }
+    mut whole: u64 = 0;
+    mut frac: u64 = 0;
+    mut frac_div: u64 = 1;
+    mut seen_dot := false;
+    mut digits: u64 = 0;
+    for i in end {
+        b := s[i];
+        if b == b',' || b == b'_' || b == b' ' { continue; }
+        if b == b'.' {
+            if seen_dot || mult == 1 { return None; }
+            seen_dot = true;
+            continue;
+        }
+        if b < b'0' || b > b'9' { return None; }
+        d := (b - b'0').u64();
+        digits += 1;
+        if !seen_dot {
+            if whole > 1_000_000_000 { return None; }
+            whole = whole * 10 + d;
+        } else if frac_div < 1000000 {
+            frac = frac * 10 + d;
+            frac_div *= 10;
+        }
+    }
+    if digits == 0 { return None; }
+    val := whole * mult + (frac * mult) / frac_div;
+    if val == 0 { return None; }
+    Some(val)
+}
+
+pub fn parse_json(result: &json::Value, now_mono_ms: u64) -> State {
+    Some(gv) := result.get("goal") else { return empty(); };
+    // JSON null returns None for get("status")
+    st := match gv.get("status") {
+        Some(v) => v.as_str() ?? "",
+        None => ""
+    };
+    if st.len() == 0 || st == "cleared" {
+        return empty();
+    }
+    obj := match gv.get("objective") {
+        Some(v) => v.as_str() ?? "",
+        None => ""
+    };
+    gid := match gv.get("goal_id") {
+        Some(v) => v.as_str() ?? "",
+        None => ""
+    };
+    active_ms := match gv.get("active_ms") {
+        Some(v) => (v.as_i64() ?? 0).max(0).u64(),
+        None => 0
+    };
+    tokens_used := match gv.get("tokens_used") {
+        Some(v) => (v.as_i64() ?? 0).max(0).u64(),
+        None => 0
+    };
+    token_budget := match gv.get("token_budget") {
+        Some(v) => (v.as_i64() ?? 0).max(0).u64(),
+        None => 0
+    };
+    created_ms := match gv.get("created_ms") {
+        Some(v) => (v.as_i64() ?? 0).max(0).u64(),
+        None => 0
+    };
+    updated_ms := match gv.get("updated_ms") {
+        Some(v) => (v.as_i64() ?? 0).max(0).u64(),
+        None => 0
+    };
+    State {
+        has_goal: true,
+        goal_id: gid.to_string(),
+        objective: obj.to_string(),
+        status: st.to_string(),
+        active_ms,
+        synced_mono_ms: now_mono_ms,
+        tokens_used,
+        token_budget,
+        created_ms,
+        updated_ms
+    }
+}
+
+impl State {
+    pub fn is_open(&self) -> bool {
+        self.has_goal && (self.status == "active" || self.status == "paused" || self.status == "blocked")
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.has_goal && self.status == "active"
+    }
+
+    pub fn elapsed_ms(&self, now_mono_ms: u64) -> u64 {
+        if !self.has_goal { return 0; }
+        if self.status == "active" && self.synced_mono_ms > 0 && now_mono_ms > self.synced_mono_ms {
+            return self.active_ms + (now_mono_ms - self.synced_mono_ms);
+        }
+        self.active_ms
+    }
+
+    pub fn status_label(&self) -> &static str {
+        if !self.has_goal { "None" }
+        else if self.status == "active" { "Active" }
+        else if self.status == "paused" { "Paused" }
+        else if self.status == "blocked" { "Blocked" }
+        else if self.status == "complete" { "Complete" }
+        else { "Cleared" }
+    }
+
+    pub fn status_color(&self) -> u32 {
+        if !self.has_goal { 0x9b9095 }
+        else if self.status == "active" { 0xf29a4b }
+        else if self.status == "paused" { 0xf0ad32 }
+        else if self.status == "blocked" { 0xff7b88 }
+        else if self.status == "complete" { 0x9fcb67 }
+        else { 0x9b9095 }
+    }
+
+    pub fn pill_label(&self, now_mono_ms: u64) -> string {
+        if !self.is_open() { return "goal".to_string(); }
+        if self.status == "paused" { return "goal paused".to_string(); }
+        if self.status == "blocked" { return "goal blocked".to_string(); }
+        el := self.elapsed_ms(now_mono_ms);
+        if el >= 1000 {
+            d := format_duration(el);
+            return f"goal {d}";
+        }
+        "goal active".to_string()
+    }
+
+    pub fn budget_frac(&self) -> f64 {
+        if self.token_budget == 0 { return -1.0; }
+        (self.tokens_used.f64() / self.token_budget.f64()).clamp(0.0, 1.0)
+    }
+
+    pub fn budget_summary(&self) -> string {
+        if self.token_budget > 0 {
+            used_s := format_tokens(self.tokens_used);
+            bud_s := format_tokens(self.token_budget);
+            pct := ((self.tokens_used * 100) / self.token_budget).min(999);
+            return f"{used_s} / {bud_s} tokens ({pct}%)";
+        }
+        if self.tokens_used > 0 {
+            used_s := format_tokens(self.tokens_used);
+            return f"{used_s} tokens used";
+        }
+        "No token limit".to_string()
+    }
+}
+
+struct ActionRow {
+    label: string,
+    detail: string,
+    value: string,
+    danger: bool = false
+}
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+pub struct Popover {
+    pub shown: bool = false,
+    pub editing: bool = false,
+    pub focus_field: u8 = 0, // 0 = objective, 1 = token budget
+    pub anchor_x: i64 = 0,
+    pub anchor_y: i64 = 0,
+    pub box: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub close_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    obj_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    bud_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    save_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    cancel_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub cursor: u64 = 0,
+    opened_ns: u64 = 0,
+    sel_y: f64 = -1.0,
+    last_ns: u64 = 0,
+    actions: []ActionRow = [],
+    pub obj_buf: ui_buffer::Buffer,
+    pub bud_buf: ui_buffer::Buffer,
+    obj_lines: []ui_type::Line = [],
+    obj_scale: f64 = 0.0,
+    obj_width: i64 = 0,
+    obj_display: []u8 = [],
+    pub form_error: string = "".to_string(),
+    list_top: i64 = 0,
+    row_h: i64 = 40
+}
+
+pub fn new() -> Popover {
+    mut ob := ui_buffer::multiline(ui_buffer::GOAL_MAX_BYTES);
+    ob.history(true);
+    mut bb := ui_buffer::singleline(24);
+    bb.history(true);
+    Popover { obj_buf: ob, bud_buf: bb, .. }
+}
+
+impl Popover {
+    pub fn open(&self) -> bool { self.shown }
+    pub fn typing_active(&self) -> bool { self.shown && self.editing }
+
+    pub fn animating(&self) -> bool {
+        if !self.shown { return false; }
+        if ui_window::ticks().saturating_sub(self.opened_ns) < 130_000_000 { return true; }
+        if !self.editing && self.actions.len() > 0 && self.sel_y >= 0.0 && self.cursor < self.actions.len() {
+            target := (self.list_top + self.cursor.i64() * self.row_h + 2).f64();
+            if (target - self.sel_y).abs() > 0.6 { return true; }
+        }
+        false
+    }
+
+    pub fn close(&mut self) {
+        self.shown = false;
+        self.editing = false;
+        self.focus_field = 0;
+        self.cursor = 0;
+        self.opened_ns = 0;
+        self.sel_y = -1.0;
+        self.form_error = "".to_string();
+        self.actions.clear();
+        self.box = rect(0, 0, 0, 0);
+        self.close_rect = rect(0, 0, 0, 0);
+    }
+
+    pub fn start_edit(&mut self, st: &State) {
+        self.editing = true;
+        self.focus_field = 0;
+        self.form_error = "".to_string();
+        self.obj_buf.clear();
+        self.bud_buf.clear();
+        if st.is_open() {
+            if st.objective.len() > 0 { _ := self.obj_buf.insert(st.objective.bytes()); }
+            if st.token_budget > 0 {
+                bs := f"{st.token_budget}";
+                _ := self.bud_buf.insert(bs.bytes());
+            }
+        }
+        self.obj_buf.history(true);
+        self.bud_buf.history(true);
+        self.obj_display.clear();
+        self.obj_lines.clear();
+    }
+
+    pub fn toggle(&mut self, anchor_x: i64, anchor_y: i64, st: &State) {
+        if self.shown {
+            self.close();
+            return;
+        }
+        self.shown = true;
+        self.anchor_x = anchor_x;
+        self.anchor_y = anchor_y;
+        self.cursor = 0;
+        self.opened_ns = ui_window::ticks();
+        self.last_ns = self.opened_ns;
+        self.sel_y = -1.0;
+        self.form_error = "".to_string();
+        if st.is_open() {
+            self.editing = false;
+            self.rebuild_actions(st);
+        } else {
+            self.start_edit(st);
+        }
+    }
+
+    pub fn rebuild_actions(&mut self, st: &State) {
+        self.actions.clear();
+        if !st.is_open() { return; }
+        if st.status == "active" {
+            self.actions.push(ActionRow {
+                label: "Pause goal".to_string(),
+                detail: "Hold automatic continuation until resumed".to_string(),
+                value: "pause".to_string(),
+                danger: false
+            });
+        } else {
+            self.actions.push(ActionRow {
+                label: "Resume goal".to_string(),
+                detail: "Continue working toward this objective".to_string(),
+                value: "resume".to_string(),
+                danger: false
+            });
+        }
+        self.actions.push(ActionRow {
+            label: "Edit objective & budget".to_string(),
+            detail: "Update the goal text or token budget".to_string(),
+            value: "edit".to_string(),
+            danger: false
+        });
+        self.actions.push(ActionRow {
+            label: "Mark complete".to_string(),
+            detail: "Finish this goal and stop continuation".to_string(),
+            value: "complete".to_string(),
+            danger: false
+        });
+        self.actions.push(ActionRow {
+            label: "Clear goal".to_string(),
+            detail: "Abandon and remove the active goal".to_string(),
+            value: "clear".to_string(),
+            danger: true
+        });
+        if self.cursor >= self.actions.len() { self.cursor = self.actions.len() - 1; }
+    }
+
+    fn row_at(&self, x: i64, y: i64) -> u64? {
+        if self.editing || !ui_geometry::contains(self.box, x, y) { return None; }
+        if y < self.list_top { return None; }
+        idx := ((y - self.list_top) / self.row_h).u64();
+        if idx >= self.actions.len() { return None; }
+        Some(idx)
+    }
+
+    pub fn hover_key(&self, x: i64, y: i64) -> u64 {
+        if !self.shown { return 0; }
+        if ui_geometry::contains(self.close_rect, x, y) { return 1; }
+        if self.editing {
+            if ui_geometry::contains(self.save_rect, x, y) { return 2; }
+            if ui_geometry::contains(self.cancel_rect, x, y) { return 3; }
+            if ui_geometry::contains(self.obj_rect, x, y) { return 4; }
+            if ui_geometry::contains(self.bud_rect, x, y) { return 5; }
+            return 0;
+        }
+        if Some(idx) := self.row_at(x, y) { return 10 + idx; }
+        0
+    }
+
+    pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
+        if !self.shown { return .Default; }
+        if ui_geometry::contains(self.close_rect, x, y) { return .Hand; }
+        if self.editing {
+            if ui_geometry::contains(self.save_rect, x, y) || ui_geometry::contains(self.cancel_rect, x, y) {
+                return .Hand;
+            }
+            if ui_geometry::contains(self.obj_rect, x, y) || ui_geometry::contains(self.bud_rect, x, y) {
+                return .Text;
+            }
+            return .Default;
+        }
+        if self.row_at(x, y).is_some() { return .Hand; }
+        .Default
+    }
+
+    pub fn hover(&mut self, x: i64, y: i64) -> bool {
+        if !self.shown || self.editing { return false; }
+        if Some(idx) := self.row_at(x, y) {
+            if idx != self.cursor {
+                self.cursor = idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn submit_form(&mut self, st: &State) -> Command {
+        obj := self.obj_buf.text().trim().to_text_lossy();
+        if obj.len() == 0 {
+            self.form_error = "Enter a goal objective".to_string();
+            return cmd_none();
+        }
+        Some(budget) := parse_budget(&self.bud_buf.text().to_text_lossy()) else {
+            self.form_error = "Budget must be a number like 200k or 1m".to_string();
+            return cmd_none();
+        };
+        self.form_error = "".to_string();
+        action := if st.is_open() {
+            if st.status == "paused" { "pause" }
+            else if st.status == "blocked" { "blocked" }
+            else { "resume" }
+        } else {
+            "set"
+        };
+        // Updating an open goal keeps its status unless brand new ("set").
+        self.close();
+        cmd_control(action, &obj, budget)
+    }
+
+    fn apply_action(&mut self, idx: u64, st: &State) -> Command {
+        if idx >= self.actions.len() { return cmd_none(); }
+        val := self.actions[idx].value.to_string();
+        if val == "edit" {
+            self.start_edit(st);
+            return cmd_none();
+        }
+        self.close();
+        cmd_control(&val, "", 0)
+    }
+
+    pub fn click(&mut self, x: i64, y: i64, st: &State) -> (bool, Command) {
+        if !self.shown { return (false, cmd_none()); }
+        if ui_geometry::contains(self.close_rect, x, y) {
+            self.close();
+            return (true, cmd_none());
+        }
+        if !ui_geometry::contains(self.box, x, y) {
+            self.close();
+            return (true, cmd_none());
+        }
+        if self.editing {
+            if ui_geometry::contains(self.obj_rect, x, y) {
+                self.focus_field = 0;
+                return (true, cmd_none());
+            }
+            if ui_geometry::contains(self.bud_rect, x, y) {
+                self.focus_field = 1;
+                return (true, cmd_none());
+            }
+            if ui_geometry::contains(self.save_rect, x, y) {
+                return (true, self.submit_form(st));
+            }
+            if ui_geometry::contains(self.cancel_rect, x, y) {
+                if st.is_open() {
+                    self.editing = false;
+                    self.form_error = "".to_string();
+                    self.rebuild_actions(st);
+                } else {
+                    self.close();
+                }
+                return (true, cmd_none());
+            }
+            return (true, cmd_none());
+        }
+        if Some(idx) := self.row_at(x, y) {
+            return (true, self.apply_action(idx, st));
+        }
+        (true, cmd_none())
+    }
+
+    pub fn text_input(&mut self, bytes: &[u8]) -> bool {
+        if !self.shown || !self.editing || bytes.len() == 0 { return false; }
+        self.form_error = "".to_string();
+        if self.focus_field == 0 {
+            _ := self.obj_buf.insert(bytes);
+        } else {
+            _ := self.bud_buf.insert(bytes);
+        }
+        true
+    }
+
+    pub fn key(&mut self, code: u32, mods: u32, st: &State) -> (bool, Command) {
+        if !self.shown { return (false, cmd_none()); }
+        ctrl := (mods & 0xc0) != 0;
+        shift := (mods & 3) != 0;
+        if code == 41 {
+            // Esc: return to view mode when editing an open goal, otherwise close popover.
+            if self.editing && st.is_open() {
+                self.editing = false;
+                self.form_error = "".to_string();
+                self.rebuild_actions(st);
+            } else {
+                self.close();
+            }
+            return (true, cmd_none());
+        }
+        if !self.editing {
+            if code == 82 && self.cursor > 0 {
+                self.cursor -= 1;
+                return (true, cmd_none());
+            }
+            if code == 81 && self.cursor + 1 < self.actions.len() {
+                self.cursor += 1;
+                return (true, cmd_none());
+            }
+            if code == 40 && self.actions.len() > 0 {
+                return (true, self.apply_action(self.cursor, st));
+            }
+            return (true, cmd_none());
+        }
+
+        // Form mode key handling
+        if code == 43 {
+            // Tab toggles between Objective and Token budget
+            self.focus_field = if self.focus_field == 0 { 1 } else { 0 };
+            return (true, cmd_none());
+        }
+        if code == 40 {
+            if self.focus_field == 0 && shift && !ctrl {
+                _ := self.obj_buf.insert(b"\n");
+                return (true, cmd_none());
+            }
+            return (true, self.submit_form(st));
+        }
+        if ctrl {
+            if code == 4 {
+                if self.focus_field == 0 { self.obj_buf.select_all(); } else { self.bud_buf.select_all(); }
+                return (true, cmd_none());
+            }
+            if code == 6 || code == 27 {
+                sel := if self.focus_field == 0 { self.obj_buf.selected() } else { self.bud_buf.selected() };
+                ok := ui_window::copy(sel);
+                if code == 27 && ok {
+                    if self.focus_field == 0 { self.obj_buf.delete(&self.obj_lines, true); }
+                    else { self.bud_buf.delete(&[], true); }
+                }
+                return (true, cmd_none());
+            }
+            if code == 25 {
+                clip := ui_window::copied();
+                if clip.len() > 0 {
+                    self.form_error = "".to_string();
+                    if self.focus_field == 0 { _ := self.obj_buf.insert(&clip); }
+                    else { _ := self.bud_buf.insert(&clip); }
+                }
+                return (true, cmd_none());
+            }
+            if code == 24 {
+                if self.focus_field == 0 { self.obj_buf.delete_to_line_edge(false); }
+                else { self.bud_buf.clear(); }
+                return (true, cmd_none());
+            }
+            if code == 29 && !shift {
+                if self.focus_field == 0 { _ := self.obj_buf.undo(); } else { _ := self.bud_buf.undo(); }
+                return (true, cmd_none());
+            }
+            if code == 28 || (code == 29 && shift) {
+                if self.focus_field == 0 { _ := self.obj_buf.redo(); } else { _ := self.bud_buf.redo(); }
+                return (true, cmd_none());
+            }
+            if code == 26 || code == 42 {
+                if self.focus_field == 0 { self.obj_buf.delete_word(false); } else { self.bud_buf.delete_word(false); }
+                return (true, cmd_none());
+            }
+            if code == 74 || code == 77 {
+                if self.focus_field == 0 { self.obj_buf.move_edge(code == 77, shift); }
+                else { self.bud_buf.move_edge(code == 77, shift); }
+                return (true, cmd_none());
+            }
+            return (true, cmd_none());
+        }
+        if shift && code == 73 {
+            clip := ui_window::copied();
+            if clip.len() > 0 {
+                self.form_error = "".to_string();
+                if self.focus_field == 0 { _ := self.obj_buf.insert(&clip); }
+                else { _ := self.bud_buf.insert(&clip); }
+            }
+            return (true, cmd_none());
+        }
+        if code == 42 || code == 76 {
+            self.form_error = "".to_string();
+            if self.focus_field == 0 { self.obj_buf.delete(&self.obj_lines, code == 76); }
+            else { self.bud_buf.delete(&[], code == 76); }
+            return (true, cmd_none());
+        }
+        if code == 79 || code == 80 {
+            if self.focus_field == 0 { self.obj_buf.step(&self.obj_lines, code == 79, shift); }
+            else { self.bud_buf.step(&[], code == 79, shift); }
+            return (true, cmd_none());
+        }
+        if (code == 81 || code == 82) && self.focus_field == 0 && self.obj_lines.len() > 1 {
+            self.obj_buf.vertical(&self.obj_lines, code == 81, shift);
+            return (true, cmd_none());
+        }
+        if code == 74 || code == 77 {
+            if self.focus_field == 0 { self.obj_buf.line_edge(&self.obj_lines, code == 77, shift); }
+            else { self.bud_buf.move_edge(code == 77, shift); }
+            return (true, cmd_none());
+        }
+        (true, cmd_none())
+    }
+
+    fn reflow_objective(&mut self, w: &ui_window::Window, width: i64) {
+        s := w.scale;
+        if self.obj_scale == s && self.obj_width == width && self.obj_display[..] == self.obj_buf.text() {
+            return;
+        }
+        style := ui_type::Style { px: 13.5 * s, weight: 420.0, tabular: false };
+        bytes := self.obj_buf.text();
+        mut rows := []ui_type::Line();
+        mut at: u64 = 0;
+        loop {
+            mut end := at;
+            while end < bytes.len() && bytes[end] != 10 { end += 1; }
+            para := bytes[at..end];
+            if para.len() <= ui_buffer::LAYOUT_CHUNK_BYTES {
+                ls := w.layout(false, para, style, width.f64() * s);
+                for l in ls {
+                    mut r := l;
+                    r.start += at;
+                    r.end += at;
+                    for j in r.clusters.len() {
+                        r.clusters[j].start += at;
+                        r.clusters[j].end += at;
+                    }
+                    rows.push(r);
+                }
+            } else {
+                mut pos: u64 = 0;
+                while pos < para.len() {
+                    cend := ui_buffer::next_chunk_end(para, pos, ui_buffer::LAYOUT_CHUNK_BYTES);
+                    ls := w.layout(false, para[pos..cend], style, width.f64() * s);
+                    for l in ls {
+                        mut r := l;
+                        r.start += at + pos;
+                        r.end += at + pos;
+                        for j in r.clusters.len() {
+                            r.clusters[j].start += at + pos;
+                            r.clusters[j].end += at + pos;
+                        }
+                        rows.push(r);
+                    }
+                    pos = cend;
+                }
+            }
+            if end == bytes.len() { break; }
+            at = end + 1;
+        }
+        self.obj_lines = rows;
+        self.obj_display = bytes.to_vec();
+        self.obj_scale = s;
+        self.obj_width = width;
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, st: &State, subagent: bool, agent_name: &str, busy: bool, span: i64, height: i64, now_mono_ms: u64) {
+        if !self.shown { return; }
+        if !self.editing && !st.is_open() {
+            self.start_edit(st);
+        } else if !self.editing {
+            self.rebuild_actions(st);
+        }
+
+        pw := (440.i64()).min(span - 32).max(280);
+        text_w := pw - 44;
+
+        // Pre-wrap preview lines in view mode so height adapts cleanly
+        mut prev_lines := []string();
+        mut prev_more: u64 = 0;
+        if !self.editing && st.objective.len() > 0 {
+            s := w.scale;
+            style := ui_type::Style { px: 13.5 * s, weight: 420.0, tabular: false };
+            b := st.objective.bytes();
+            mut at: u64 = 0;
+            loop {
+                mut end := at;
+                while end < b.len() && b[end] != 10 { end += 1; }
+                para := b[at..end];
+                slice := if para.len() > ui_buffer::LAYOUT_CHUNK_BYTES {
+                    para[0..ui_buffer::next_chunk_end(para, 0, ui_buffer::LAYOUT_CHUNK_BYTES)]
+                } else { para };
+                ls := w.layout(false, slice, style, text_w.f64() * s);
+                for l in &ls {
+                    if prev_lines.len() < 5 {
+                        prev_lines.push(slice[l.start..l.end].to_text_lossy());
+                    } else {
+                        prev_more += 1;
+                    }
+                }
+                if end == b.len() { break; }
+                at = end + 1;
+            }
+        }
+
+        ph := if self.editing {
+            err_h: i64 = if self.form_error.len() > 0 { 22 } else { 0 };
+            274 + err_h
+        } else {
+            obj_rows := prev_lines.len().max(1).i64();
+            more_h: i64 = if prev_more > 0 { 16 } else { 0 };
+            bar_h: i64 = if st.token_budget > 0 { 12 } else { 0 };
+            76 + bar_h + (obj_rows * 19 + 18 + more_h) + self.actions.len().i64() * self.row_h + 18
+        };
+
+        px0 := (self.anchor_x - 24).max(16).min((span - pw - 16).max(16));
+        py0 := (self.anchor_y - ph - 10).max(62).min((height - ph - 16).max(62));
+        self.box = rect(px0, py0, pw, ph);
+        self.close_rect = rect(px0 + pw - 34, py0 + 8, 24, 24);
+
+        now_ns := ui_window::ticks();
+        dt := ((now_ns.saturating_sub(self.last_ns)).f64() / 1_000_000_000.0).clamp(0.0, 0.05);
+        self.last_ns = now_ns;
+        t_in := ((now_ns.saturating_sub(self.opened_ns)).f64() / 115_000_000.0).clamp(0.0, 1.0);
+        inv := 1.0 - t_in;
+        ease := 1.0 - inv * inv * inv;
+        rise := ((1.0 - ease) * 6.0).round().i64();
+        b := rect(self.box.x, self.box.y + rise, self.box.w, self.box.h);
+        (mx, my) := w.pointer_pos();
+        has_ptr := mx > 0.0 && my > 0.0;
+
+        // Elevated frosted Liquid Glass popover card
+        w.glass(b, 18.0, 4.0, ui_glass::sheet(), mx, my, 0.25 * ease);
+        w.set_layer(1);
+        w.card(b, 18.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP * ease, 0x120e12, ui_glass::POPOVER_FILL_BOT * ease, 0xffffff, 0.08 * ease);
+        w.set_text_alpha(ease);
+
+        // Header title + status badge + close button
+        title := if self.editing {
+            if st.is_open() { "Edit goal".to_string() } else { "Set goal".to_string() }
+        } else if subagent && agent_name.len() > 0 {
+            f"Goal  ·  {agent_name}"
+        } else {
+            "Goal".to_string()
+        };
+        tw := w.label_width(&title, 13.5, 620.0) ?? 52;
+        w.label(b.x + 16, b.y + 26, b.w - 130, &title, 0xf2e9e7, 13.5, 620.0);
+
+        if st.has_goal {
+            badge := if busy { "Updating…" } else { st.status_label() };
+            bcol := st.status_color();
+            bw := (w.label_width(badge, 11.5, 580.0) ?? 46) + 14;
+            bx := b.x + 16 + tw + 10;
+            if bx + bw < self.close_rect.x - 8 {
+                br := rect(bx, b.y + 11, bw, 20);
+                w.pill(br, bcol, 0.16 * ease, bcol, 0.10 * ease, bcol, 0.42 * ease);
+                w.label(bx + 7, b.y + 25, bw - 10, badge, bcol, 11.5, 580.0);
+            }
+        }
+
+        hover_x := has_ptr && ui_geometry::contains(self.close_rect, mx.i64(), my.i64());
+        w.pill(self.close_rect, 0xffffff, if hover_x { 0.14 } else { 0.05 }, 0xffffff, if hover_x { 0.10 } else { 0.03 }, 0xffffff, if hover_x { 0.24 } else { 0.10 });
+        w.label(self.close_rect.x + 8, self.close_rect.y + 16, 12, "×", if hover_x { 0xf6ede8 } else { 0xb4a7ac }, 14.0, 560.0);
+
+        if self.editing {
+            // Objective field
+            w.label(b.x + 16, b.y + 52, b.w - 32, "Objective", 0xc9bec3, 12.0, 540.0);
+            self.obj_rect = rect(b.x + 14, b.y + 60, b.w - 28, 92);
+            ofoc := self.focus_field == 0;
+            w.card(self.obj_rect, 11.0, 4.0, 1.0, 0x0e0b0e, 0.78 * ease, 0x0e0b0e, 0.78 * ease,
+                if ofoc { 0xf29a4b } else { 0xffffff }, (if ofoc { 0.48 } else { 0.09 }) * ease);
+
+            inner_w := (self.obj_rect.w - 20).max(80);
+            self.reflow_objective(w, inner_w);
+            s := w.scale;
+            caret := self.obj_buf.caret();
+            anchor := self.obj_buf.anchor();
+            lo := anchor.min(caret);
+            hi := anchor.max(caret);
+            mut focus_row: u64 = 0;
+            for i in self.obj_lines.len() {
+                if self.obj_lines[i].start <= caret { focus_row = i; }
+            }
+            vis_rows: u64 = 4;
+            max_first := self.obj_lines.len().max(vis_rows) - vis_rows;
+            self.obj_buf.first = self.obj_buf.first.min(focus_row).min(max_first);
+            if focus_row >= self.obj_buf.first + vis_rows { self.obj_buf.first = focus_row + 1 - vis_rows; }
+
+            if self.obj_buf.text().len() == 0 {
+                w.label(self.obj_rect.x + 10, self.obj_rect.y + 22, inner_w, "Describe the durable objective…", 0x867b80, 13.5, 400.0);
+                if ofoc {
+                    w.card(rect(self.obj_rect.x + 9, self.obj_rect.y + 9, 2, 16), 1.0, 2.0, 0.0, 0xf29a4b, 0.96 * ease, 0xf29a4b, 0.96 * ease, 0, 0.0);
+                }
+            } else {
+                disp := self.obj_display[..];
+                for i in self.obj_buf.first..(self.obj_buf.first + vis_rows).min(self.obj_lines.len()) {
+                    l := &self.obj_lines[i];
+                    ry := self.obj_rect.y + 8 + (i - self.obj_buf.first).i64() * 20;
+                    if hi > lo && hi > l.start && lo < l.end {
+                        for c in &l.clusters {
+                            if c.start >= hi || c.end <= lo { continue; }
+                            sx := (c.x / s).round().i64();
+                            ex := ((c.x + c.advance) / s).round().i64();
+                            if ex > sx {
+                                w.fill_alpha(rect(self.obj_rect.x + 10 + sx, ry, ex - sx, 19), 0x432b38, 0.85 * ease);
+                            }
+                        }
+                    }
+                    row_s := disp[l.start..l.end].to_str() ?? continue;
+                    w.label(self.obj_rect.x + 10, ry + 14, inner_w, row_s, 0xf2e9e7, 13.5, 420.0);
+                    if ofoc && i == focus_row {
+                        cx := (ui_edit::caret_x(l, caret) / s).round().i64().min(inner_w);
+                        w.card(rect(self.obj_rect.x + 10 + cx - 1, ry + 1, 2, 16), 1.0, 2.0, 0.0, 0xf29a4b, 0.96 * ease, 0xf29a4b, 0.96 * ease, 0, 0.0);
+                    }
+                }
+            }
+
+            // Token budget field
+            w.label(b.x + 16, b.y + 172, b.w - 32, "Token budget (optional)", 0xc9bec3, 12.0, 540.0);
+            self.bud_rect = rect(b.x + 14, b.y + 180, b.w - 28, 30);
+            bfoc := self.focus_field == 1;
+            w.card(self.bud_rect, 10.0, 4.0, 1.0, 0x0e0b0e, 0.78 * ease, 0x0e0b0e, 0.78 * ease,
+                if bfoc { 0xf29a4b } else { 0xffffff }, (if bfoc { 0.48 } else { 0.09 }) * ease);
+            btxt := self.bud_buf.text().to_text_lossy();
+            if btxt.len() == 0 {
+                w.label(self.bud_rect.x + 10, self.bud_rect.y + 20, self.bud_rect.w - 20, "e.g. 200k, 1m, or blank for unlimited", 0x867b80, 13.0, 400.0);
+                if bfoc {
+                    w.card(rect(self.bud_rect.x + 9, self.bud_rect.y + 7, 2, 16), 1.0, 2.0, 0.0, 0xf29a4b, 0.96 * ease, 0xf29a4b, 0.96 * ease, 0, 0.0);
+                }
+            } else {
+                w.label(self.bud_rect.x + 10, self.bud_rect.y + 20, self.bud_rect.w - 20, &btxt, 0xf2e9e7, 13.0, 500.0);
+                if bfoc {
+                    bw := (w.label_width(&btxt[0..self.bud_buf.caret().min(btxt.len())], 13.0, 500.0) ?? 0).min(self.bud_rect.w - 22);
+                    w.card(rect(self.bud_rect.x + 10 + bw, self.bud_rect.y + 7, 2, 16), 1.0, 2.0, 0.0, 0xf29a4b, 0.96 * ease, 0xf29a4b, 0.96 * ease, 0, 0.0);
+                }
+            }
+
+            mut btn_y := b.y + 220;
+            if self.form_error.len() > 0 {
+                w.label(b.x + 16, btn_y + 12, b.w - 32, &self.form_error, 0xff7b88, 12.0, 540.0);
+                btn_y += 22;
+            }
+
+            // Primary Save/Start button + Cancel button
+            save_lbl := if st.is_open() { "Save goal" } else { "Start goal" };
+            sw := (w.label_width(save_lbl, 12.5, 600.0) ?? 64) + 24;
+            self.save_rect = rect(b.x + b.w - 14 - sw, btn_y, sw, 28);
+            h_save := has_ptr && ui_geometry::contains(self.save_rect, mx.i64(), my.i64());
+            w.pill(self.save_rect, 0xf27d24, (if h_save { 0.36 } else { 0.24 }) * ease, 0xdc6418, (if h_save { 0.24 } else { 0.14 }) * ease, 0xffb570, (if h_save { 0.78 } else { 0.54 }) * ease);
+            w.label(self.save_rect.x + 12, self.save_rect.y + 19, sw - 16, save_lbl, 0xfaf4f1, 12.5, 600.0);
+
+            cancel_lbl := "Cancel";
+            cw := (w.label_width(cancel_lbl, 12.5, 520.0) ?? 44) + 20;
+            self.cancel_rect = rect(self.save_rect.x - cw - 8, btn_y, cw, 28);
+            h_can := has_ptr && ui_geometry::contains(self.cancel_rect, mx.i64(), my.i64());
+            w.pill(self.cancel_rect, 0xffffff, (if h_can { 0.14 } else { 0.05 }) * ease, 0xffffff, (if h_can { 0.09 } else { 0.03 }) * ease, 0xffffff, (if h_can { 0.28 } else { 0.11 }) * ease);
+            w.label(self.cancel_rect.x + 10, self.cancel_rect.y + 19, cw - 12, cancel_lbl, if h_can { 0xfaf4f1 } else { 0xbdb1b6 }, 12.5, 520.0);
+
+            w.label(b.x + 16, btn_y + 19, (self.cancel_rect.x - b.x - 24).max(60), "Enter save · Tab budget · Esc", 0x8d8186, 11.5, 420.0);
+            w.set_text_alpha(1.0);
+            return;
+        }
+
+        // View mode: telemetry row (elapsed time + token usage/budget)
+        mut cur_y := b.y + 42;
+        el := format_duration(st.elapsed_ms(now_mono_ms));
+        el_lbl := if st.is_active() { f"Active {el}" } else { f"Elapsed {el}" };
+        w.label_tabular(b.x + 16, cur_y + 12, 160, &el_lbl, 0xd8ccd0, 12.0, 520.0);
+        bud_s := st.budget_summary();
+        bsw := w.label_width_tabular(&bud_s, 12.0, 480.0) ?? 120;
+        bcol_txt: u32 = if st.token_budget > 0 && st.tokens_used >= st.token_budget { 0xff7b88 }
+            else if st.token_budget > 0 && st.tokens_used * 5 >= st.token_budget * 4 { 0xf0ad32 }
+            else { 0xa3979c };
+        w.label_tabular(b.x + b.w - 16 - bsw.min(b.w - 180), cur_y + 12, bsw + 4, &bud_s, bcol_txt, 12.0, 480.0);
+        cur_y += 22;
+
+        frac := st.budget_frac();
+        if frac >= 0.0 {
+            track := rect(b.x + 16, cur_y, b.w - 32, 4);
+            w.card(track, 2.0, 2.0, 0.0, 0xffffff, 0.08 * ease, 0xffffff, 0.08 * ease, 0, 0.0);
+            fw := ((track.w.f64() * frac).round().i64()).max(if st.tokens_used > 0 { 4 } else { 0 }).min(track.w);
+            if fw > 0 {
+                fcol: u32 = if frac >= 1.0 { 0xff7b88 } else if frac >= 0.8 { 0xf0ad32 } else { 0xf29a4b };
+                w.card(rect(track.x, track.y, fw, 4), 2.0, 2.0, 0.0, fcol, 0.85 * ease, fcol, 0.85 * ease, 0, 0.0);
+            }
+            cur_y += 12;
+        }
+
+        // Objective preview card
+        obj_rows := prev_lines.len().max(1).i64();
+        more_h: i64 = if prev_more > 0 { 16 } else { 0 };
+        card_h := obj_rows * 19 + 16 + more_h;
+        card_r := rect(b.x + 12, cur_y, b.w - 24, card_h);
+        w.card(card_r, 11.0, 4.0, 1.0, 0x0e0b0e, 0.65 * ease, 0x0e0b0e, 0.65 * ease, 0xffffff, 0.07 * ease);
+        if prev_lines.len() == 0 {
+            w.label(card_r.x + 10, card_r.y + 20, card_r.w - 20, "(empty objective)", 0x8d8186, 13.0, 420.0);
+        } else {
+            for i in prev_lines.len() {
+                w.label(card_r.x + 10, card_r.y + 20 + i.i64() * 19, card_r.w - 20, &prev_lines[i], 0xf0e7e5, 13.5, 420.0);
+            }
+            if prev_more > 0 {
+                ml := f"+{prev_more} more lines";
+                w.label(card_r.x + 10, card_r.y + 20 + obj_rows * 19, card_r.w - 20, &ml, 0x95878b, 11.5, 450.0);
+            }
+        }
+        cur_y += card_h + 10;
+
+        // Action list with smooth 85ms selection glide
+        self.list_top = cur_y;
+        if self.actions.len() > 0 && self.cursor < self.actions.len() {
+            tgt_y := (cur_y + self.cursor.i64() * self.row_h + 2).f64();
+            if self.sel_y < 0.0 || dt <= 0.0 { self.sel_y = tgt_y; }
+            else {
+                alpha_g := (1.0 - (-dt * 32.0).exp()).clamp(0.0, 1.0);
+                self.sel_y = self.sel_y + (tgt_y - self.sel_y) * alpha_g;
+                if (tgt_y - self.sel_y).abs() <= 0.6 { self.sel_y = tgt_y; }
+            }
+            sr := rect(b.x + 8, self.sel_y.round().i64(), b.w - 16, self.row_h - 4);
+            dng := self.actions[self.cursor].danger;
+            w.card(sr, 10.0, 4.0, 1.0,
+                if dng { 0xff5e6e } else { 0xf27d24 }, 0.18 * ease,
+                if dng { 0xd9384a } else { 0xdc6418 }, 0.12 * ease,
+                if dng { 0xff8a96 } else { 0xffb570 }, 0.36 * ease);
+        }
+
+        for i in self.actions.len() {
+            act := &self.actions[i];
+            ry := cur_y + i.i64() * self.row_h;
+            rr := rect(b.x + 8, ry + 2, b.w - 16, self.row_h - 4);
+            selected := i == self.cursor;
+            lcol: u32 = if act.danger {
+                if selected { 0xffb8c0 } else { 0xe6848e }
+            } else {
+                if selected { 0xfaf4f1 } else { 0xe2d8dc }
+            };
+            w.label(rr.x + 12, ry + 17, rr.w - 24, &act.label, lcol, 13.0, if selected { 600.0 } else { 520.0 });
+            w.label(rr.x + 12, ry + 32, rr.w - 24, &act.detail, 0x9b8e93, 11.5, 420.0);
+        }
+        w.set_text_alpha(1.0);
+    }
+}

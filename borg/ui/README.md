@@ -129,6 +129,8 @@ While scrolled back, typing is ignored. Shift+End returns to live input,
 where Ctrl+C sends an interrupt. No mouse reporting, paste or shell access
 to the clipboard. F7 is reserved for return.
 
+In chat, click the **goal** status pill, press **Ctrl+G**, or choose **Goal** from **Ctrl+Shift+P** to inspect or manage the session's durable goal: view active elapsed time and token budget/usage, create or edit the objective and optional token budget (`200k`, `1m`), and pause, resume, complete, or clear it.
+
 In chat, **F6** or **Agents** toggles a live, read-only list of child agents.
 Drag the divider or press Left Alt+Left/Right to resize. Alt+Page Up / Page
 Down page through longer teams.
