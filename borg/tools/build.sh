@@ -215,6 +215,13 @@ case "$cmd" in
     for b in borg borgd borg-relay borg-capture borg-display; do
       install_atomic "$BORG_OUT_DIR/$b" "$b"
     done
+    ln -sf borg "$bindir/borg-tui"
+    echo "Installed $bindir/borg-tui -> borg"
+    if [ "$(uname -s)" = "Linux" ] && [ -f "$BORG_DIR/ui/borg_ui.grl" ] && [ -d "${GRAIL_UI_DIR:-$HOME/grail-ui}/src" ] && [ -d "${GRAIL_GRAPHICS_LIB_DIR:-$HOME/grail/.work/graphics}" ]; then
+      echo "=== BUILD borg-ui (${rel_flags[*]:-dev}) ==="
+      GRAIL_UI_DIR="${GRAIL_UI_DIR:-$HOME/grail-ui}"       GRAIL_GRAPHICS_LIB_DIR="${GRAIL_GRAPHICS_LIB_DIR:-$HOME/grail/.work/graphics}"       BORG_NATIVE_LIB="$REPO_ROOT/native/dist/lib"       "$GRAIL_COMPILER" build --cache "${rel_flags[@]}"         --module-root "$BORG_DIR/ui"         --module-root "$BORG_DIR/src/core"         --module-root "$BORG_DIR/src/ffi"         --module-root "$BORG_DIR/src/net"         --module-root "$BORG_DIR/src/client"         --module-root "$BORG_DIR/src/tui"         --module-root "${GRAIL_UI_DIR:-$HOME/grail-ui}/src"         --module-root "${GRAIL_UI_DIR:-$HOME/grail-ui}/access/src"         --module-root "${GRAIL_UI_DIR:-$HOME/grail-ui}/text/src"         -o "$BORG_OUT_DIR/borg-ui" "$BORG_DIR/ui/borg_ui.grl"
+      install_atomic "$BORG_OUT_DIR/borg-ui" "borg-ui"
+    fi
     for h in borg-capture-hud borg-evdev borg-cua-linux; do
       install_atomic "$REPO_ROOT/native/dist/bin/$h" "$h"
     done

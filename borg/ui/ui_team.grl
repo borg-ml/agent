@@ -1,53 +1,161 @@
 module ui_team;
 use borg_proto;
-use ui_geometry;
-use ui_split;
-use ui_window;
 use borg_types;
+use json;
+use ui_geometry;
+use ui_window;
+use ui_glass;
+
+pub const TARGET_DIRECTOR: u8 = 0;
+pub const TARGET_CHILD: u8 = 1;
+pub const TARGET_INACTIVE: u8 = 2;
 
 pub struct Agent {
     pub id: []u8,
     pub name: string,
     pub model: string,
-    pub state: string,
-    pub tint: u32
+    pub effort: string = "".to_string(),
+    pub fast: bool = false,
+    pub ultrafast: bool = false,
+    pub state_u16: u16 = 0,
+    pub phase: string = "".to_string(),
+    pub usage: string = "".to_string(),
+    pub is_root: bool = false,
+    pub is_director: bool = false,
+    pub waiting: bool = false
 }
 
-fn phase(state: u16, hint: &str) -> (string, u32) {
-    if state == borg_proto::TURN_STATE_RUNNING { return ("Running".to_string(), 0xf27d24); }
-    if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { return ("Approval".to_string(), 0xf0ad32); }
-    if state == borg_proto::TURN_STATE_AWAITING_INPUT {
-        if hint == "parked_on_watchers" { return ("Watching".to_string(), 0xd86ca8); }
-        return ("Waiting".to_string(), 0xd86ca8);
-    }
-    if state == borg_proto::TURN_STATE_FAILED { return ("Failed".to_string(), 0xe5384f); }
-    if state == borg_proto::TURN_STATE_CANCELLED {
-        if hint == "exited" { return ("Exited".to_string(), 0x95878b); }
-        return ("Stopped".to_string(), 0x95878b);
-    }
-    if state == borg_proto::TURN_STATE_IDLE { return ("Idle".to_string(), 0x95878b); }
-    ("Pending".to_string(), 0x95878b)
+pub struct VisibleRow {
+    pub target_kind: u8,
+    pub id: []u8,
+    pub name: string,
+    pub model: string,
+    pub effort: string,
+    pub mode: string,
+    pub state_label: string,
+    pub usage: string,
+    pub is_focused: bool,
+    pub is_working: bool,
+    pub is_waiting: bool,
+    pub is_approval: bool,
+    pub is_failed: bool,
+    pub shortcut_idx: u64
 }
 
-// Subscribe snapshots and subsequent updates arrive on the same lane. A
-// snapshot can span several frames. Never treat a batch as the whole team.
+pub fn short_agent_name(path: &str) -> string {
+    mut s := path;
+    if s.starts_with("/root/") && s.len() > 6 { s = s[6..]; }
+    else if s.starts_with("/") && s.len() > 1 { s = s[1..]; }
+    if s.len() == 0 { return "subagent".to_string(); }
+    s.to_string()
+}
+
+pub fn is_working(a: &Agent) -> bool {
+    if a.waiting { return false; }
+    a.state_u16 == borg_proto::TURN_STATE_RUNNING
+        || a.state_u16 == borg_proto::TURN_STATE_QUEUED
+        || a.state_u16 == borg_proto::TURN_STATE_AWAITING_APPROVAL
+        || a.state_u16 == borg_proto::TURN_STATE_CANCELLING
+}
+
+pub fn is_waiting(a: &Agent) -> bool {
+    a.waiting || a.state_u16 == borg_proto::TURN_STATE_AWAITING_INPUT
+}
+
+pub fn state_label(a: &Agent) -> string {
+    if a.state_u16 == borg_proto::TURN_STATE_AWAITING_APPROVAL { return "approval".to_string(); }
+    if is_waiting(a) {
+        if a.phase == "parked_on_watchers" { return "watching".to_string(); }
+        return "waiting".to_string();
+    }
+    if a.state_u16 == borg_proto::TURN_STATE_QUEUED { return "starting".to_string(); }
+    if a.state_u16 == borg_proto::TURN_STATE_RUNNING || a.state_u16 == borg_proto::TURN_STATE_CANCELLING {
+        return "working".to_string();
+    }
+    if a.state_u16 == borg_proto::TURN_STATE_FAILED { return "failed".to_string(); }
+    if a.state_u16 == borg_proto::TURN_STATE_CANCELLED {
+        if a.phase == "exited" { return "exited".to_string(); }
+        return "stopped".to_string();
+    }
+    if a.is_root { "ready".to_string() } else { "idle".to_string() }
+}
+
+fn mode_label(fast: bool, ultrafast: bool) -> string {
+    if ultrafast { "ultra".to_string() } else if fast { "fast".to_string() } else { "".to_string() }
+}
+
+fn format_tok_compact(n: u64) -> string {
+    if n == 0 { return "".to_string(); }
+    if n >= 1_000_000 {
+        whole := n / 1_000_000;
+        tenth := (n % 1_000_000) / 100_000;
+        if tenth > 0 { return f"{whole}.{tenth}M"; }
+        return f"{whole}M";
+    }
+    if n >= 1000 {
+        return f"{n / 1000}k";
+    }
+    f"{n}"
+}
+
+pub fn counts(rows: &[Agent]) -> (u64, u64, u64) {
+    mut running: u64 = 0;
+    mut waiting: u64 = 0;
+    mut total: u64 = 0;
+    for a in rows {
+        if a.is_root { continue; }
+        total += 1;
+        if is_working(a) { running += 1; }
+        else if is_waiting(a) { waiting += 1; }
+    }
+    (running, waiting, total)
+}
+
+pub fn has_working(rows: &[Agent]) -> bool {
+    for a in rows {
+        if !a.is_root && is_working(a) { return true; }
+    }
+    false
+}
+
+// Subscribe snapshots and subsequent updates arrive on the same lane.
+// Preserve rich fields (effort, fast, ultrafast, usage, is_root, is_director) already populated by team.roster.
 pub fn apply(rows: &mut []Agent, root: &borg_types::Uuid, bytes: &[u8]) {
     m := borg_proto::Message::parse(bytes) ?? return;
     m.validate(borg_proto::DESC_SUBAGENT_TREE_DELTA) ?? return;
     d := borg_proto::SubagentTreeDelta::root(&m);
-    if root.is_nil() || d.session_id() != root.as_slice() { return; }
+    if root.is_nil() { return; }
     up := d.upserts();
     for i in up.len() {
         n := up.get(i);
-        if n.agent_id().len() != 16 || n.agent_id() == root.as_slice() { continue; }
+        if n.agent_id().len() != 16 { continue; }
+        is_rt := n.agent_id() == root.as_slice();
         mut at := rows.len();
         for j in rows.len() {
             if rows[j].id == n.agent_id() { at = j; break; }
         }
-        (label, tint) := phase(n.state().u16(), n.summary());
-        item := Agent { id: n.agent_id().to_vec(), name: n.name().to_string(), state: label, model: n.model().to_string(), tint };
-        if at == rows.len() { rows.push(item); }
-        else { rows[at] = item; }
+        st := n.state().u16();
+        sum := n.summary().to_string();
+        if at == rows.len() {
+            rows.push(Agent {
+                id: n.agent_id().to_vec(),
+                name: n.name().to_string(),
+                model: n.model().to_string(),
+                state_u16: st,
+                phase: sum,
+                is_root: is_rt,
+                is_director: is_rt,
+                waiting: st == borg_proto::TURN_STATE_AWAITING_INPUT,
+                ..
+            });
+        } else {
+            if n.name().len() > 0 { rows[at].name = n.name().to_string(); }
+            if n.model().len() > 0 { rows[at].model = n.model().to_string(); }
+            rows[at].state_u16 = st;
+            if sum.len() > 0 { rows[at].phase = sum; }
+            rows[at].waiting = st == borg_proto::TURN_STATE_AWAITING_INPUT;
+            if is_rt { rows[at].is_root = true; }
+        }
     }
     gone := d.removed();
     for i in gone.len() {
@@ -57,67 +165,304 @@ pub fn apply(rows: &mut []Agent, root: &borg_types::Uuid, bytes: &[u8]) {
     }
 }
 
-pub struct Pane {
-    pub open: bool = false,
-    pub dragging: bool = false,
-    pub offset: i64 = 0,
-    pub size: i64 = 280,
-    pub first: u64 = 0,
-    pub close_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+fn jstr_of(v: &json::Value, key: &str) -> string {
+    if Some(f) := v.get(key) {
+        if Some(s) := f.as_str() { return s.to_string(); }
+    }
+    "".to_string()
+}
+
+fn jbool_of(v: &json::Value, key: &str) -> bool {
+    if Some(f) := v.get(key) {
+        if Some(b) := f.as_bool() { return b; }
+    }
+    false
+}
+
+fn ju64_of(v: &json::Value, key: &str) -> u64 {
+    if Some(f) := v.get(key) {
+        if Some(n) := f.as_i64() { return n.max(0).u64(); }
+    }
+    0
+}
+
+fn hex_val(b: u8) -> u8? {
+    if b >= 48 && b <= 57 { return Some(b - 48); }
+    if b >= 97 && b <= 102 { return Some(b - 87); }
+    if b >= 65 && b <= 70 { return Some(b - 55); }
+    None
+}
+
+pub fn parse_uuid_bytes(s: &str) -> []u8 {
+    mut out := []u8();
+    b := s.bytes();
+    mut hi: u8 = 0;
+    mut have_hi := false;
+    for ch in b {
+        if ch == 45 { continue; }
+        Some(v) := hex_val(ch) else { return []; };
+        if !have_hi {
+            hi = v;
+            have_hi = true;
+        } else {
+            out.push((hi << 4) | v);
+            have_hi = false;
+        }
+    }
+    if out.len() != 16 || have_hi { return []; }
+    out
+}
+
+pub fn apply_roster_json(rows: &mut []Agent, v: &json::Value) -> (borg_types::Uuid?, borg_types::Uuid?) {
+    mut root_u: borg_types::Uuid? = None;
+    mut dir_u: borg_types::Uuid? = None;
+    rs := jstr_of(v, "root_session_id");
+    if rs.len() > 0 {
+        rb := parse_uuid_bytes(&rs);
+        if rb.len() == 16 {
+            mut arr: [16]u8 = [0; 16];
+            for i in 16 { arr[i] = rb[i]; }
+            root_u = Some(borg_types::Uuid { bytes: arr });
+        }
+    }
+    ds := jstr_of(v, "director_session_id");
+    if ds.len() > 0 {
+        db := parse_uuid_bytes(&ds);
+        if db.len() == 16 {
+            mut arr: [16]u8 = [0; 16];
+            for i in 16 { arr[i] = db[i]; }
+            dir_u = Some(borg_types::Uuid { bytes: arr });
+        }
+    }
+    if Some(list) := v.get("agents") {
+        if Some(items) := list.as_array() {
+            rows.clear();
+            for a in items {
+                sid := parse_uuid_bytes(&jstr_of(a, "session_id"));
+                if sid.len() != 16 { continue; }
+                st := ju64_of(a, "state").u16();
+                ctx := ju64_of(a, "context_used");
+                rows.push(Agent {
+                    id: sid,
+                    name: jstr_of(a, "path"),
+                    model: jstr_of(a, "model"),
+                    effort: jstr_of(a, "effort"),
+                    fast: jbool_of(a, "fast"),
+                    ultrafast: jbool_of(a, "ultrafast"),
+                    state_u16: st,
+                    phase: jstr_of(a, "phase"),
+                    usage: format_tok_compact(ctx),
+                    is_root: jbool_of(a, "is_root"),
+                    is_director: jbool_of(a, "is_director"),
+                    waiting: jbool_of(a, "waiting") || st == borg_proto::TURN_STATE_AWAITING_INPUT
+                });
+            }
+        }
+    }
+    (root_u, dir_u)
+}
+
+fn child_visible_row(a: &Agent, active: &borg_types::Uuid, focused_subagent: bool, sc: u64) -> VisibleRow {
+    foc := focused_subagent && a.id == active.as_slice();
+    st_lbl := state_label(a);
+    VisibleRow {
+        target_kind: TARGET_CHILD,
+        id: a.id.clone(),
+        name: short_agent_name(&a.name),
+        model: a.model.to_string(),
+        effort: a.effort.to_string(),
+        mode: mode_label(a.fast, a.ultrafast),
+        state_label: st_lbl,
+        usage: a.usage.to_string(),
+        is_focused: foc,
+        is_working: is_working(a),
+        is_waiting: is_waiting(a),
+        is_approval: a.state_u16 == borg_proto::TURN_STATE_AWAITING_APPROVAL,
+        is_failed: a.state_u16 == borg_proto::TURN_STATE_FAILED,
+        shortcut_idx: sc
+    }
+}
+
+pub fn build_visible_rows(
+    rows: &[Agent],
+    active: &borg_types::Uuid,
+    root_model: &str,
+    root_effort: &str,
+    root_fast: bool,
+    root_ultrafast: bool,
+    root_running: bool,
+    focused_subagent: bool,
+    inactive_expanded: bool
+) -> []VisibleRow {
+    mut out := []VisibleRow();
+    mut root_is_dir := true;
+    for a in rows {
+        if !a.is_root && a.is_director { root_is_dir = false; }
+    }
+    mut has_root := false;
+    for a in rows {
+        if a.is_root {
+            has_root = true;
+            lbl := if root_is_dir { "director".to_string() } else { "host".to_string() };
+            out.push(VisibleRow {
+                target_kind: TARGET_DIRECTOR,
+                id: a.id.clone(),
+                name: lbl,
+                model: if a.model.len() > 0 { a.model.to_string() } else { root_model.to_string() },
+                effort: if a.effort.len() > 0 { a.effort.to_string() } else { root_effort.to_string() },
+                mode: mode_label(a.fast, a.ultrafast),
+                state_label: state_label(a),
+                usage: a.usage.to_string(),
+                is_focused: !focused_subagent,
+                is_working: is_working(a),
+                is_waiting: is_waiting(a),
+                is_approval: a.state_u16 == borg_proto::TURN_STATE_AWAITING_APPROVAL,
+                is_failed: a.state_u16 == borg_proto::TURN_STATE_FAILED,
+                shortcut_idx: 0
+            });
+            break;
+        }
+    }
+    if !has_root {
+        lbl := if root_is_dir { "director".to_string() } else { "host".to_string() };
+        out.push(VisibleRow {
+            target_kind: TARGET_DIRECTOR,
+            id: [],
+            name: lbl,
+            model: root_model.to_string(),
+            effort: root_effort.to_string(),
+            mode: mode_label(root_fast, root_ultrafast),
+            state_label: if root_running { "working".to_string() } else { "ready".to_string() },
+            usage: "".to_string(),
+            is_focused: !focused_subagent,
+            is_working: root_running,
+            is_waiting: false,
+            is_approval: false,
+            is_failed: false,
+            shortcut_idx: 0
+        });
+    }
+    mut working_i := []u64();
+    mut waiting_i := []u64();
+    mut inactive_i := []u64();
+    for i in rows.len() {
+        if rows[i].is_root { continue; }
+        if is_working(&rows[i]) { working_i.push(i); }
+        else if is_waiting(&rows[i]) { waiting_i.push(i); }
+        else { inactive_i.push(i); }
+    }
+    mut sc: u64 = 1;
+    for i in working_i {
+        out.push(child_visible_row(&rows[i], active, focused_subagent, sc));
+        sc += 1;
+    }
+    for i in waiting_i {
+        out.push(child_visible_row(&rows[i], active, focused_subagent, sc));
+        sc += 1;
+    }
+    if inactive_i.len() > 0 {
+        chev := if inactive_expanded { "−" } else { "›" };
+        out.push(VisibleRow {
+            target_kind: TARGET_INACTIVE,
+            id: [],
+            name: f"{chev}  Inactive · {inactive_i.len()}",
+            model: "".to_string(),
+            effort: "".to_string(),
+            mode: "".to_string(),
+            state_label: "".to_string(),
+            usage: "".to_string(),
+            is_focused: false,
+            is_working: false,
+            is_waiting: false,
+            is_approval: false,
+            is_failed: false,
+            shortcut_idx: 9999
+        });
+        if inactive_expanded {
+            for i in inactive_i {
+                out.push(child_visible_row(&rows[i], active, focused_subagent, sc));
+                sc += 1;
+            }
+        }
+    }
+    out
+}
+
+fn clip_str(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, weight: f64) -> string {
+    if text.len() == 0 || max_w <= 8 { return "".to_string(); }
+    if (w.label_width(text, size, weight) ?? 0) <= max_w { return text.to_string(); }
+    b := text.bytes();
+    mut lo: u64 = 0;
+    mut hi: u64 = b.len();
+    while lo < hi {
+        mid := (lo + hi + 1) / 2;
+        mut cut := mid;
+        while cut > 0 && (b[cut] & 0xc0) == 0x80 { cut -= 1; }
+        cand := f"{b[0..cut].to_text_lossy()}…";
+        if (w.label_width(&cand, size, weight) ?? max_w + 1) <= max_w { lo = mid; }
+        else { hi = mid - 1; }
+    }
+    mut cut := lo;
+    while cut > 0 && (b[cut] & 0xc0) == 0x80 { cut -= 1; }
+    if cut == 0 { return "…".to_string(); }
+    f"{b[0..cut].to_text_lossy()}…"
+}
+
+pub struct Popover {
+    pub pinned: bool = false,
+    pub hover_open: bool = false,
+    pub inactive_expanded: bool = false,
+    pub selected: u64 = 0,
+    pub scroll: u64 = 0,
+    pub opened_ns: u64 = 0,
+    pub box_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub visible: []VisibleRow = [],
     pub row_rects: []ui_geometry::Rect = [],
     pub row_indices: []u64 = []
 }
 
-impl Pane {
-    fn divider(&self, width: i64) -> ui_split::Divider? {
-        ui_split::arrange(width, 360, 240, 520, self.size)
+impl Popover {
+    pub fn open(&self) -> bool { self.pinned || self.hover_open }
+
+    pub fn animating(&self) -> bool {
+        if !self.open() || self.opened_ns == 0 { return false; }
+        ui_window::ticks().saturating_sub(self.opened_ns) < 110_000_000
     }
 
-    pub fn left(&self, width: i64) -> i64 {
-        if !self.open { return width; }
-        split := self.divider(width) ?? return 0;
-        split.edge
+    pub fn open_pinned(&mut self) {
+        if !self.open() { self.opened_ns = ui_window::ticks(); }
+        self.pinned = true;
+        self.hover_open = false;
     }
 
-    pub fn handle(&self, width: i64, x: i64) -> bool {
-        split := self.divider(width) ?? return false;
-        ui_split::grab(split, x, 6).is_some()
+    pub fn open_hover(&mut self) {
+        if self.pinned { return; }
+        if !self.hover_open {
+            self.hover_open = true;
+            self.opened_ns = ui_window::ticks();
+        }
     }
 
-    pub fn press(&mut self, width: i64, x: i64) -> bool {
-        split := self.divider(width) ?? return true;
-        self.offset = ui_split::grab(split, x, 6) ?? return x >= split.edge;
-        self.dragging = true;
-        true
+    pub fn close(&mut self) {
+        self.pinned = false;
+        self.hover_open = false;
+        self.box_r = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.row_rects.clear();
+        self.row_indices.clear();
     }
 
-    pub fn resize(&mut self, width: i64, target: i64) {
-        split := self.divider(width) ?? return;
-        offset := if self.dragging { self.offset } else { 0 };
-        self.size = width - ui_split::move_to(split, target - offset);
+    pub fn close_hover(&mut self) {
+        if !self.pinned && self.hover_open {
+            self.close();
+        }
     }
 
-    pub fn page(&mut self, up: bool, height: i64, count: u64) {
-        page := ((height - 118).max(52) / 52).u64();
-        self.first = if up { self.first - self.first.min(page) } else { (self.first + page).min(count - count.min(page)) };
-    }
-
-    pub fn wheel(&mut self, delta: f64, height: i64, count: u64) -> bool {
-        page := ((height - 118).max(52) / 52).u64();
-        if count <= page { return false; }
-        max_f := count - page;
-        prev := self.first;
-        if delta > 0.0 { self.first = (self.first + 1).min(max_f); }
-        else if delta < 0.0 { self.first = self.first - self.first.min(1); }
-        self.first != prev
-    }
-
-    pub fn hit_close(&self, x: i64, y: i64) -> bool {
-        self.open && self.close_rect.w > 0 && ui_geometry::contains(self.close_rect, x, y)
+    pub fn contains(&self, x: i64, y: i64) -> bool {
+        self.open() && self.box_r.w > 0 && ui_geometry::contains(self.box_r, x, y)
     }
 
     pub fn hit_row(&self, x: i64, y: i64) -> u64? {
-        if !self.open { return None; }
+        if !self.open() { return None; }
         for i in self.row_rects.len() {
             if ui_geometry::contains(self.row_rects[i], x, y) {
                 return Some(self.row_indices[i]);
@@ -126,53 +471,195 @@ impl Pane {
         None
     }
 
-    pub fn pointer(&self, width: i64, x: i64, y: i64) -> ui_window::Pointer {
-        if !self.open || y < 50 { return .Default; }
-        if self.handle(width, x) { return .Split; }
-        if self.hit_close(x, y) || self.hit_row(x, y).is_some() { return .Hand; }
-        .Default
+    pub fn move_sel(&mut self, delta: i64) {
+        if self.visible.len() == 0 { return; }
+        next := (self.selected.i64() + delta).clamp(0, (self.visible.len() - 1).i64()).u64();
+        self.selected = next;
     }
 
-    pub fn paint(&mut self, w: &mut ui_window::Window, rows: &[Agent]) {
+    pub fn wheel(&mut self, delta: f64) -> bool {
+        cap: u64 = 10;
+        if self.visible.len() <= cap { return false; }
+        max_s := self.visible.len() - cap;
+        prev := self.scroll;
+        if delta > 0.0 { self.scroll = (self.scroll + 1).min(max_s); }
+        else if delta < 0.0 { self.scroll = self.scroll - self.scroll.min(1); }
+        self.scroll != prev
+    }
+
+    pub fn paint(
+        &mut self,
+        w: &mut ui_window::Window,
+        anchor: ui_geometry::Rect,
+        rows: &[Agent],
+        active: &borg_types::Uuid,
+        root_model: &str,
+        root_effort: &str,
+        root_fast: bool,
+        root_ultrafast: bool,
+        root_running: bool,
+        focused_subagent: bool
+    ) {
         self.row_rects.clear();
         self.row_indices.clear();
-        x := self.left(w.width);
-        span := w.width - x;
+        if !self.open() {
+            self.box_r = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+            return;
+        }
+        self.visible = build_visible_rows(
+            rows, active, root_model, root_effort, root_fast, root_ultrafast,
+            root_running, focused_subagent, self.inactive_expanded
+        );
+        if self.visible.len() == 0 {
+            self.box_r = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+            return;
+        }
+        if self.selected >= self.visible.len() { self.selected = self.visible.len() - 1; }
+        cap: u64 = 10;
+        shown := self.visible.len().min(cap);
+        max_s := self.visible.len() - shown;
+        if self.scroll > max_s { self.scroll = max_s; }
+        if self.selected < self.scroll { self.scroll = self.selected; }
+        else if self.selected >= self.scroll + shown { self.scroll = self.selected + 1 - shown; }
+
+        // Dynamic TUI-inspired table width (clamped to viewport)
+        mut show_effort := false;
+        mut show_mode := false;
+        mut show_usage := false;
+        for r in &self.visible {
+            if r.target_kind == TARGET_INACTIVE { continue; }
+            if r.effort.len() > 0 { show_effort = true; }
+            if r.mode.len() > 0 { show_mode = true; }
+            if r.usage.len() > 0 { show_usage = true; }
+        }
+        pop_w := ((w.width - 32).min(if show_usage || show_mode { 700.i64() } else { 580.i64() })).max(360);
+        row_h: i64 = 30;
+        hdr_h: i64 = 56; // title + column header
+        foot_h: i64 = 10;
+        pop_h := hdr_h + shown.i64() * row_h + foot_h;
+
+        // Subtle 110ms spring rise animation
+        el_ns := if self.opened_ns > 0 { ui_window::ticks().saturating_sub(self.opened_ns) } else { 110_000_000 };
+        t := (el_ns.f64() / 110_000_000.0).clamp(0.0, 1.0);
+        ease := 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+        y_off := ((1.0 - ease) * 8.0).round().i64();
+
+        bx := (anchor.x - 10).clamp(16, (w.width - pop_w - 16).max(16));
+        by := (anchor.y - pop_h - 8 + y_off).max(60);
+        br := ui_geometry::Rect { x: bx, y: by, w: pop_w, h: pop_h };
+        self.box_r = br;
+
+        // Floating Apple Liquid Glass Popover surface (real frosted Liquid Glass!)
+        (gpx, gpy) := w.pointer_pos();
+        w.unclip();
+        w.glass(br, 14.0, 4.0, ui_glass::sheet(), gpx, gpy, 0.22 * ease);
+        w.set_layer(1);
+        w.card(br, 14.0, 4.0, 1.0, 0x1e1922, 0.68 * ease, 0x161219, 0.74 * ease, 0xc4b5fd, 0.28 * ease);
+
+        (running_n, waiting_n, _) := counts(rows);
+        mut title := f"Team  ·  {running_n} working";
+        if waiting_n > 0 { title.append(&f"  ·  {waiting_n} waiting"); }
+        w.label(bx + 16, by + 23, pop_w - 180, &title, 0xd8ccff, 13.0, 620.0);
+        hint := "1–9 switch · Esc";
+        hw := w.label_width(hint, 11.0, 450.0) ?? 86;
+        w.label(bx + pop_w - hw - 16, by + 22, hw + 4, hint, 0x73696e, 11.0, 450.0);
+
+        // Column positions
+        col_num := bx + 14;
+        col_agent := bx + 34;
+        col_usage := bx + pop_w - 14;
+        usage_w: i64 = if show_usage { 56 } else { 0 };
+        state_w: i64 = 78;
+        mode_w: i64 = if show_mode { 46 } else { 0 };
+        eff_w: i64 = if show_effort { 58 } else { 0 };
+        col_state := col_usage - usage_w - state_w;
+        col_mode := col_state - mode_w;
+        col_eff := col_mode - eff_w;
+        mdl_w: i64 = ((pop_w - 280).min(156)).max(96);
+        col_model := (col_eff - mdl_w - 10).max(col_agent + 110);
+        agent_w := (col_model - col_agent - 12).max(80);
+
+        // Table header row
+        hy := by + 44;
+        w.label(col_agent, hy, agent_w, "AGENT", 0x73696e, 10.5, 600.0);
+        w.label(col_model, hy, mdl_w, "MODEL", 0x73696e, 10.5, 600.0);
+        if show_effort { w.label(col_eff, hy, eff_w, "EFFORT", 0x73696e, 10.5, 600.0); }
+        if show_mode { w.label(col_mode, hy, mode_w, "MODE", 0x73696e, 10.5, 600.0); }
+        w.label(col_state, hy, state_w, "STATE", 0x73696e, 10.5, 600.0);
+        if show_usage {
+            tw := w.label_width("CTX", 10.5, 600.0) ?? 24;
+            w.label(col_usage - tw, hy, tw + 2, "CTX", 0x73696e, 10.5, 600.0);
+        }
+        w.fill_alpha(ui_geometry::Rect { x: bx + 12, y: by + 51, w: pop_w - 24, h: 1 }, 0xffffff, 0.06);
+
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
-        w.fill_alpha(ui_geometry::Rect { x, y: 50, w: span + 1, h: w.height }, 0x181315, 0.62);
-        if x > 0 {
-            w.vertical(x, 50, if self.dragging { 0xf27d24 } else { 0x3f2f36 });
-            w.fill(ui_geometry::Rect { x: x-1, y: w.height/2, w: 3, h: 32 }, 0x57444c);
-        }
-        w.label(x+16, 80, span-64, "Agents", 0xe8e0df, 16.0, 580.0);
-        // Close × pill
-        self.close_rect = ui_geometry::Rect { x: x + span - 38, y: 61, w: 24, h: 24 };
-        hov_x := has_ptr && ui_geometry::contains(self.close_rect, px.i64(), py.i64());
-        w.pill(self.close_rect, 0xffffff, if hov_x { 0.16 } else { 0.05 }, 0xffffff, if hov_x { 0.10 } else { 0.03 }, 0xffffff, if hov_x { 0.28 } else { 0.10 });
-        w.label(self.close_rect.x + 8, self.close_rect.y + 16, 12, "×", if hov_x { 0xffffff } else { 0xb4a7ac }, 14.0, 560.0);
 
-        page := ((w.height - 118).max(52) / 52).u64();
-        self.first = self.first.min(rows.len() - rows.len().min(page));
-        if rows.len() == 0 { w.label(x+16, 114, span-32, "No agents", 0x95878b, 14.0, 400.0); }
-        for j in page.min(rows.len()) {
-            idx := self.first + j;
-            a := &rows[idx];
-            y := 112 + j.i64()*52;
-            rr := ui_geometry::Rect { x: x + 8, y: y - 18, w: (span - 16).max(40), h: 46 };
+        for k in shown {
+            idx := self.scroll + k;
+            r := &self.visible[idx];
+            ry := by + hdr_h + k.i64() * row_h;
+            rr := ui_geometry::Rect { x: bx + 8, y: ry, w: pop_w - 16, h: row_h - 2 };
             self.row_rects.push(rr);
             self.row_indices.push(idx);
             hov := has_ptr && ui_geometry::contains(rr, px.i64(), py.i64());
-            if hov {
-                w.card(rr, 10.0, 4.0, 1.0, 0xffffff, 0.08, 0xffffff, 0.05, 0xffffff, 0.16);
+            sel := self.pinned && idx == self.selected;
+            if hov || sel {
+                w.card(rr, 8.0, 3.0, 1.0,
+                    0xa78bfa, if hov { 0.22 } else { 0.14 },
+                    0x8b6bff, if hov { 0.15 } else { 0.09 },
+                    0xc4b5fd, if hov { 0.42 } else { 0.26 });
+            } else if r.is_focused {
+                w.card(rr, 8.0, 3.0, 1.0, 0xa78bfa, 0.09, 0x8b6bff, 0.05, 0xc4b5fd, 0.18);
             }
-            if w.accessible { w.describe(.Status, &f"{a.name}   {a.state}   {a.model}", "", false, rr.x, rr.y, rr.w, rr.h); }
-            w.label(x+16, y, span-32, &a.name, if hov { 0xfaf4f1 } else { 0xe8e0df }, 14.0, 520.0);
-            w.label(x+16, y+19, 76, &a.state, a.tint, 13.0, 520.0);
-            w.label(x+96, y+19, span-112, &a.model, 0x95878b, 13.0, 400.0);
-        }
-        if rows.len() > page {
-            w.label(x+16, w.height-15, span-32, &f"{self.first+1}–{self.first+page} of {rows.len()}   Scroll / Alt+PgUp", 0x95878b, 13.0, 450.0);
+            base_y := ry + 19;
+            if r.target_kind == TARGET_INACTIVE {
+                w.label(col_agent, base_y, pop_w - 48, &r.name, if hov { 0xe5ddff } else { 0x8a7e84 }, 12.0, 560.0);
+                w.describe(.Button, &r.name, "", false, rr.x, rr.y, rr.w, rr.h);
+                continue;
+            }
+            // Shortcut digit 1..9, 0
+            if r.shortcut_idx < 10 {
+                d := (r.shortcut_idx + 1) % 10;
+                ds := f"{d}";
+                w.label_tabular(col_num, base_y, 16, &ds, if hov || r.is_focused { 0xc4b5fd } else { 0x6b6166 }, 11.5, 520.0);
+            }
+            // Agent name (with subtle focused marker)
+            nm_col: u32 = if hov { 0xffffff } else if r.is_focused { 0xd8ccff } else if r.is_working { 0xf5d0a9 } else if r.is_waiting { 0xc4b5fd } else { 0xbab0b4 };
+            nm := clip_str(w, &r.name, agent_w, 12.5, if r.is_focused || r.is_working { 600.0 } else { 480.0 });
+            w.label(col_agent, base_y, agent_w, &nm, nm_col, 12.5, if r.is_focused || r.is_working { 600.0 } else { 480.0 });
+
+            // Model
+            if r.model.len() > 0 {
+                ms := clip_str(w, &r.model, mdl_w - 6, 12.0, 450.0);
+                w.label(col_model, base_y, mdl_w, &ms, if hov { 0xf2e9e4 } else { 0x9b9095 }, 12.0, 450.0);
+            }
+            // Effort
+            if show_effort && r.effort.len() > 0 {
+                w.label(col_eff, base_y, eff_w - 4, &r.effort, 0x8a7e84, 11.5, 450.0);
+            }
+            // Mode
+            if show_mode && r.mode.len() > 0 {
+                w.label(col_mode, base_y, mode_w - 4, &r.mode, 0xf29a4b, 11.5, 520.0);
+            }
+            // State (with live GPU ring spinner for working!)
+            st_col: u32 = if r.is_approval { 0xf0ad32 }
+                else if r.is_working { 0xf29a4b }
+                else if r.is_waiting { 0xa78bfa }
+                else if r.is_failed { 0xff7b88 }
+                else { 0x7a7075 };
+            if r.is_working && !r.is_approval {
+                w.spinner(col_state, base_y - 9, st_col, 0.96);
+                w.label(col_state + 14, base_y, state_w - 16, &r.state_label, st_col, 12.0, 560.0);
+            } else {
+                w.label(col_state, base_y, state_w - 2, &r.state_label, st_col, 12.0, if r.is_approval || r.is_waiting { 560.0 } else { 460.0 });
+            }
+            // Context usage
+            if show_usage && r.usage.len() > 0 {
+                uw := w.label_width_tabular(&r.usage, 11.5, 450.0) ?? 28;
+                w.label_tabular(col_usage - uw, base_y, uw + 2, &r.usage, 0x857a80, 11.5, 450.0);
+            }
+            w.describe(.Button, &r.name, &r.state_label, r.is_focused, rr.x, rr.y, rr.w, rr.h);
         }
     }
 }

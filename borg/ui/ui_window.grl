@@ -51,6 +51,8 @@ extern "C" lib "grail_wl" fn gui_wl_peek_event(w: u64, out: &mut WlEvent) -> i32
 extern "C" lib "grail_wl" fn gui_wl_open_file_dialog(w: u64) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_poll_file_dialog(w: u64, out: CMutPtr, cap: u64) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_ticks_ns() -> u64;
+extern "C" lib "grail_wl" fn gui_wl_exe_stamp() -> u64;
+extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
 
 // ---- Liquid Glass Vulkan GPU renderer (libgrail_ui_vk.a + libgrail_graphics.a) ----
 $c struct VkGlassDesc {
@@ -98,6 +100,7 @@ extern "C" lib "grail_ui_vk" fn gui_vk_begin_frame(vk: u64, r: f32, g: f32, b: f
 extern "C" lib "grail_ui_vk" fn gui_vk_push_rect(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, radius: f32, squircle_n: f32, border_px: f32, top_rgb: u32, top_a: f32, bot_rgb: u32, bot_a: f32, brd_rgb: u32, brd_a: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glow(vk: u64, x: f32, y: f32, w: f32, h: f32, primary_rgb: u32, secondary_rgb: u32, intensity: f32, height_frac: f32, rim_strength: f32, focus_x: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_spinner(vk: u64, layer: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, phase_rad: f32);
+extern "C" lib "grail_ui_vk" fn gui_vk_push_icon(vk: u64, layer: i32, icon_kind: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, extra0: f32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glyph(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, u0: f32, v0: f32, u1: f32, v1: f32, tex_id: u32, tint_rgb: u32, tint_a: f32, is_color: i32, nearest: i32);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glass(vk: u64, desc: &mut VkGlassDesc);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_damage(vk: u64, x: i32, y: i32, w: u32, h: u32);
@@ -130,6 +133,15 @@ $copy pub struct Preedit { pub start: u64 = 0, pub end: u64 = 0 }
 pub struct Input { pub bytes: []u8, pub clause: Preedit }
 
 pub fn ticks() -> u64 { unsafe { gui_wl_ticks_ns() } }
+pub fn exe_stamp() -> u64 {
+    unsafe { gui_wl_exe_stamp() }
+}
+
+pub fn reexec(restore_path: &str) {
+    mut buf := restore_path.bytes().to_vec();
+    buf.push(0);
+    unsafe { gui_wl_reexec(buf.cptr()); }
+}
 
 fn translate_event(raw: &WlEvent) -> Event {
     mut e := Event {
@@ -251,14 +263,14 @@ const WIDTH_BUCKETS: u64 = 8192;
 
 struct Label {
     hash: u64,
-    text: string, visual: bool, code: bool, color: bool, px: f64, weight: f64, optical_pt: f64,
+    text: string, visual: bool, code: bool, color: bool, tabular: bool, px: f64, weight: f64, optical_pt: f64,
     texture: u32, page: u32, gen: u32, ax: u32, ay: u32, aw: u32, ah: u32,
     w: i64, h: i64, left: i64, top: i64, advance: f64
 }
 
 struct WidthEntry {
     hash: u64,
-    text: string, code: bool, px: f64, weight: f64, optical_pt: f64,
+    text: string, code: bool, tabular: bool, px: f64, weight: f64, optical_pt: f64,
     advance: f64
 }
 
@@ -266,6 +278,7 @@ fn label_hash(text: &str, style: ui_type::Style, code: bool, visual: bool) -> u6
     mut h: u64 = 0xcbf29ce484222325;
     h = (h ^ (if code { 1u64 } else { 0u64 })).wrap_mul(0x100000001b3);
     h = (h ^ (if visual { 2u64 } else { 0u64 })).wrap_mul(0x100000001b3);
+    h = (h ^ (if style.tabular { 4u64 } else { 0u64 })).wrap_mul(0x100000001b3);
     h = (h ^ style.px.to_bits()).wrap_mul(0x100000001b3);
     h = (h ^ style.weight.to_bits()).wrap_mul(0x100000001b3);
     h = (h ^ style.optical_pt.to_bits()).wrap_mul(0x100000001b3);
@@ -624,6 +637,36 @@ impl Window {
     }
 
 
+    pub fn paper_plane(&self, cx: f64, cy: f64, radius: f64, rgb: u32, alpha: f64) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, 4, cx.f32() * s, cy.f32() * s, radius.f32() * s, 1.4 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
+        }
+    }
+
+    pub fn mic_icon(&self, cx: f64, cy: f64, radius: f64, rgb: u32, alpha: f64, filled: bool) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, 5, cx.f32() * s, cy.f32() * s, radius.f32() * s, 1.35 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), if filled { 1.0 } else { 0.0 });
+        }
+    }
+
+    pub fn paperclip_icon(&self, cx: f64, cy: f64, radius: f64, rgb: u32, alpha: f64) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, 6, cx.f32() * s, cy.f32() * s, radius.f32() * s, 1.35 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
+        }
+    }
+
     pub fn glow(&self, rect: ui_geometry::Rect, state: ui_glass::GlowState, focus_x: f64) {
         if state.intensity <= 0.005 || state.height_frac <= 0.001 { return; }
         s := self.scale.f32();
@@ -729,6 +772,7 @@ impl Window {
     }
 
     pub fn is_contrast(&self) -> bool { self.contrast }
+    pub fn picking(&self) -> bool { self.picker_open }
 
     pub fn toggle_contrast(&mut self) {
         self.contrast = !self.contrast;
@@ -785,7 +829,7 @@ impl Window {
                 i := (v - 1).u64();
                 if i < self.labels.len() {
                     l := &self.labels[i];
-                    if l.hash == h && l.code == code && l.visual == visual && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text {
+                    if l.hash == h && l.code == code && l.visual == visual && l.tabular == style.tabular && l.px == style.px && l.weight == style.weight && l.optical_pt == style.optical_pt && l.text == text {
                         if unsafe { gui_vk_atlas_gen(self.vk, l.page) } == l.gen {
                             return Some(i);
                         }
@@ -820,7 +864,7 @@ impl Window {
             if gui_vk_atlas_pack(self.vk, run.w.u32(), run.h.u32(), pixels.cptr(), &mut ar) != 0 { return None; }
             h := label_hash(text, style, code, visual);
             label := Label {
-                hash: h, code, visual, color: is_color, text: text.to_string(),
+                hash: h, code, visual, color: is_color, tabular: style.tabular, text: text.to_string(),
                 px: style.px, weight: style.weight, optical_pt: style.optical_pt,
                 texture: ar.tex_id, page: ar.page, gen: ar.gen, ax: ar.x, ay: ar.y, aw: ar.atlas_w, ah: ar.atlas_h,
                 w: run.w, h: run.h, left: run.left, top: run.top, advance: run.advance
@@ -842,7 +886,11 @@ impl Window {
     pub fn set_text_alpha(&mut self, a: f64) { self.text_alpha = a.clamp(0.0, 1.0).f32(); }
 
     pub fn label(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64) {
-        self.draw(x, baseline, width, text, rgb, size, weight, false);
+        self.draw_opts(x, baseline, width, text, rgb, size, weight, false, false);
+    }
+
+    pub fn label_tabular(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64) {
+        self.draw_opts(x, baseline, width, text, rgb, size, weight, false, true);
     }
 
     fn clear_cells(&mut self) {
@@ -906,9 +954,13 @@ impl Window {
     }
 
     fn draw(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64, code: bool) -> bool {
+        self.draw_opts(x, baseline, width, text, rgb, size, weight, code, false)
+    }
+
+    fn draw_opts(&mut self, x: i64, baseline: i64, width: i64, text: &str, rgb: u32, size: f64, weight: f64, code: bool, tabular: bool) -> bool {
         if text.len() == 0 { return true; }
         if width <= 0 { return false; }
-        i := self.label_slot(text, size, weight, code) ?? return false;
+        i := self.label_slot_opts(text, size, weight, code, tabular) ?? return false;
         self.blit(i, x, baseline, width, rgb)
     }
 
@@ -957,7 +1009,7 @@ impl Window {
             i := (v - 1).u64();
             if i < self.widths.len() {
                 e := &self.widths[i];
-                if e.hash == h && e.code == code && e.px == style.px && e.weight == style.weight && e.optical_pt == style.optical_pt && e.text == text {
+                if e.hash == h && e.code == code && e.tabular == style.tabular && e.px == style.px && e.weight == style.weight && e.optical_pt == style.optical_pt && e.text == text {
                     return Some(e.advance);
                 }
             }
@@ -966,11 +1018,11 @@ impl Window {
         None
     }
 
-    fn measure_cached(&mut self, text: &str, size: f64, weight: f64, code: bool) -> i64? {
+    fn measure_cached_opts(&mut self, text: &str, size: f64, weight: f64, code: bool, tabular: bool) -> i64? {
         if text.len() == 0 { return Some(0); }
         s := self.scale;
         optical_pt := if size >= 20.0 && !code { size * 0.75 } else { 0.0 };
-        style := ui_type::Style { px: s * size, weight, tabular: false, optical_pt };
+        style := ui_type::Style { px: s * size, weight, tabular, optical_pt };
         // Fast path 1: already rasterized as a GPU label
         if Some(i) := self.lookup(text, style, code, false) {
             return Some((self.labels[i].advance / s).ceil().i64());
@@ -983,7 +1035,7 @@ impl Window {
         face := if code { &self.mono } else { &self.font };
         adv := ui_type::measure_width(face, &self.fallback, text.bytes(), style) ?? return None;
         h := label_hash(text, style, code, false);
-        entry := WidthEntry { hash: h, text: text.to_string(), code, px: style.px, weight: style.weight, optical_pt: style.optical_pt, advance: adv };
+        entry := WidthEntry { hash: h, text: text.to_string(), code, tabular: style.tabular, px: style.px, weight: style.weight, optical_pt: style.optical_pt, advance: adv };
         if self.widths.len() < WIDTH_CAP {
             slot := self.widths.len();
             self.widths.push(entry);
@@ -998,17 +1050,21 @@ impl Window {
     }
 
     pub fn label_width(&mut self, text: &str, size: f64, weight: f64) -> i64? {
-        self.measure_cached(text, size, weight, false)
+        self.measure_cached_opts(text, size, weight, false, false)
+    }
+
+    pub fn label_width_tabular(&mut self, text: &str, size: f64, weight: f64) -> i64? {
+        self.measure_cached_opts(text, size, weight, false, true)
     }
 
     pub fn code_width(&mut self, text: &str) -> i64? {
-        self.measure_cached(text, 14.0, 400.0, true)
+        self.measure_cached_opts(text, 14.0, 400.0, true, false)
     }
 
-    fn label_slot(&mut self, text: &str, size: f64, weight: f64, code: bool) -> u64? {
+    fn label_slot_opts(&mut self, text: &str, size: f64, weight: f64, code: bool, tabular: bool) -> u64? {
         s := self.scale;
         optical_pt := if size >= 20.0 && !code { size * 0.75 } else { 0.0 };
-        style := ui_type::Style { px: s * size, weight, tabular: false, optical_pt };
+        style := ui_type::Style { px: s * size, weight, tabular, optical_pt };
         if Some(i) := self.lookup(text, style, code, false) { return Some(i); }
         face := if code { &self.mono } else { &self.font };
         run := ui_type::raster_with_fallback(face, &self.fallback, text.bytes(), style)?;

@@ -4277,11 +4277,29 @@ fn main() -> u64 {
         }
         return agent_mcp();
     }
+    invoked_tui := (all.len() > 0) && (all[0].ends_with("/borg-tui") || (all[0] == "borg-tui"));
+    if (args.len() > 0) && (args[0] == "tui") {
+        mut trest := [][]u8();
+        for i in 1..args.len() { trest.push(args[i].clone()); }
+        tcli := tui_app::parse_cli(&trest);
+        return tui(&tcli, "");
+    }
     if (args.len() > 0) && (args[0] == "ui") {
         if (args.len() == 1) && fs::exists(&borg_paths::sibling("borg-ui")) && !ensure_borgd_ready("borg ui") {
             return 1;
         }
         return run_sibling("borg-ui", args[1..]);
+    }
+    // Plain `borg` opens the native desktop GUI (`borg-ui`) when a Wayland session is available;
+    // `borg-tui` (or `borg tui` / headless SSH) opens the terminal UI.
+    if !invoked_tui && (args.len() == 0) && fs::exists(&borg_paths::sibling("borg-ui")) {
+        has_wl := match env::var("WAYLAND_DISPLAY") { Some(v) => v.len() > 0, None => false };
+        if has_wl {
+            if !ensure_borgd_ready("borg") {
+                return 1;
+            }
+            return run_sibling("borg-ui", &[]);
+        }
     }
     if (args.len() > 0) && (args[0] == "accounts") {
         mut arest := [][]u8();
