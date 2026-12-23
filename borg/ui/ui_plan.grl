@@ -1,0 +1,461 @@
+module ui_plan;
+use ui_buffer;
+use ui_geometry;
+use ui_glass;
+use ui_transcript;
+use ui_type;
+use ui_window;
+
+pub const CMD_NONE: u8 = 0;
+pub const CMD_ADD: u8 = 1;
+
+pub struct Command {
+    pub kind: u8 = CMD_NONE,
+    pub content: string = "".to_string()
+}
+
+pub fn cmd_none() -> Command { Command { .. } }
+pub fn cmd_add(content: &str) -> Command { Command { kind: CMD_ADD, content: content.to_string() } }
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+struct PlanLine {
+    text: string,
+    status: u8,
+    first: bool,
+    h: i64
+}
+
+pub struct Popover {
+    pub shown: bool = false,
+    pub adding: bool = false,
+    pub anchor_x: i64 = 0,
+    pub anchor_y: i64 = 0,
+    pub box: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub close_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub add_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub input_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub save_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub cancel_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub list_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    opened_ns: u64 = 0,
+    scroll_px: i64 = 0,
+    max_scroll: i64 = 0,
+    auto_scroll: bool = false,
+    pub buf: ui_buffer::Buffer,
+    pub form_error: string = "".to_string()
+}
+
+pub fn new() -> Popover {
+    mut b := ui_buffer::singleline(500);
+    b.history(true);
+    Popover { buf: b, .. }
+}
+
+impl Popover {
+    pub fn open(&self) -> bool { self.shown }
+    pub fn typing_active(&self) -> bool { self.shown && self.adding }
+
+    pub fn animating(&self) -> bool {
+        if !self.shown { return false; }
+        ui_window::ticks().saturating_sub(self.opened_ns) < 130_000_000
+    }
+
+    pub fn close(&mut self) {
+        self.shown = false;
+        self.adding = false;
+        self.opened_ns = 0;
+        self.scroll_px = 0;
+        self.max_scroll = 0;
+        self.form_error = "".to_string();
+        self.box = rect(0, 0, 0, 0);
+        self.close_rect = rect(0, 0, 0, 0);
+        self.add_rect = rect(0, 0, 0, 0);
+        self.input_rect = rect(0, 0, 0, 0);
+        self.save_rect = rect(0, 0, 0, 0);
+        self.cancel_rect = rect(0, 0, 0, 0);
+        self.list_rect = rect(0, 0, 0, 0);
+    }
+
+    pub fn toggle(&mut self, ax: i64, ay: i64) {
+        if self.shown {
+            self.close();
+            return;
+        }
+        self.shown = true;
+        self.adding = false;
+        self.anchor_x = ax;
+        self.anchor_y = ay;
+        self.scroll_px = 0;
+        self.auto_scroll = true;
+        self.form_error = "".to_string();
+        self.opened_ns = ui_window::ticks();
+    }
+
+    fn begin_add(&mut self) {
+        self.adding = true;
+        self.form_error = "".to_string();
+        self.buf.clear();
+    }
+
+    pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
+        if !self.shown { return .Default; }
+        if self.adding && ui_geometry::contains(self.input_rect, x, y) { return .Text; }
+        if ui_geometry::contains(self.close_rect, x, y) ||
+           ui_geometry::contains(self.add_rect, x, y) ||
+           ui_geometry::contains(self.save_rect, x, y) ||
+           ui_geometry::contains(self.cancel_rect, x, y) {
+            return .Hand;
+        }
+        .Default
+    }
+
+    pub fn hover_key(&self, x: i64, y: i64) -> u64 {
+        if !self.shown { return 0; }
+        if ui_geometry::contains(self.close_rect, x, y) { return 1; }
+        if ui_geometry::contains(self.add_rect, x, y) { return 2; }
+        if ui_geometry::contains(self.save_rect, x, y) { return 3; }
+        if ui_geometry::contains(self.cancel_rect, x, y) { return 4; }
+        if ui_geometry::contains(self.input_rect, x, y) { return 5; }
+        0
+    }
+
+    pub fn wheel(&mut self, x: i64, y: i64, dy: f64) -> bool {
+        if !self.shown || !ui_geometry::contains(self.box, x, y) { return false; }
+        if self.max_scroll <= 0 { return true; }
+        delta := (-dy * 36.0).round().i64();
+        self.scroll_px = (self.scroll_px + delta).clamp(0, self.max_scroll);
+        true
+    }
+
+    fn submit_add(&mut self) -> Command {
+        raw := self.buf.text().to_text_lossy();
+        trimmed := raw.bytes().trim().to_text_lossy();
+        if trimmed.len() == 0 {
+            self.form_error = "Enter a step description".to_string();
+            return cmd_none();
+        }
+        self.adding = false;
+        self.buf.clear();
+        self.form_error = "".to_string();
+        cmd_add(&trimmed)
+    }
+
+    pub fn click(&mut self, x: i64, y: i64) -> (bool, Command) {
+        if !self.shown { return (false, cmd_none()); }
+        if !ui_geometry::contains(self.box, x, y) {
+            self.close();
+            return (true, cmd_none());
+        }
+        if ui_geometry::contains(self.close_rect, x, y) {
+            self.close();
+            return (true, cmd_none());
+        }
+        if self.adding {
+            if ui_geometry::contains(self.cancel_rect, x, y) {
+                self.adding = false;
+                self.form_error = "".to_string();
+                return (true, cmd_none());
+            }
+            if ui_geometry::contains(self.save_rect, x, y) {
+                return (true, self.submit_add());
+            }
+            return (true, cmd_none());
+        }
+        if ui_geometry::contains(self.add_rect, x, y) {
+            self.begin_add();
+            return (true, cmd_none());
+        }
+        (true, cmd_none())
+    }
+
+    pub fn text_input(&mut self, bytes: &[u8]) -> bool {
+        if !self.shown || !self.adding || bytes.len() == 0 { return false; }
+        self.form_error = "".to_string();
+        _ := self.buf.insert(bytes);
+        true
+    }
+
+    pub fn key(&mut self, code: u32, mods: u32) -> (bool, Command) {
+        if !self.shown { return (false, cmd_none()); }
+        ctrl := (mods & 0xc0) != 0;
+        shift := (mods & 3) != 0;
+        if code == 41 {
+            if self.adding {
+                self.adding = false;
+                self.form_error = "".to_string();
+            } else {
+                self.close();
+            }
+            return (true, cmd_none());
+        }
+        if self.adding {
+            if code == 40 || code == 88 {
+                return (true, self.submit_add());
+            }
+            self.form_error = "".to_string();
+            empty := []ui_type::Line();
+            if ctrl && code == 4 { self.buf.select_all(); }
+            else if ctrl && code == 29 { _ := self.buf.undo(); }
+            else if ctrl && code == 28 { _ := self.buf.redo(); }
+            else if code == 42 {
+                if ctrl || (mods & 0x300) != 0 { self.buf.delete_word(false); }
+                else { self.buf.delete(&empty, false); }
+            } else if code == 76 {
+                if ctrl || (mods & 0x300) != 0 { self.buf.delete_word(true); }
+                else { self.buf.delete(&empty, true); }
+            } else if code == 80 {
+                if ctrl { self.buf.step_word(false, shift); }
+                else { self.buf.step(&empty, false, shift); }
+            } else if code == 79 {
+                if ctrl { self.buf.step_word(true, shift); }
+                else { self.buf.step(&empty, true, shift); }
+            } else if code == 74 { self.buf.move_edge(false, shift); }
+            else if code == 77 { self.buf.move_edge(true, shift); }
+            return (true, cmd_none());
+        }
+        if code == 4 { // 'a' -> add step
+            self.begin_add();
+            return (true, cmd_none());
+        }
+        if code == 81 { // Down
+            self.scroll_px = (self.scroll_px + 36).clamp(0, self.max_scroll);
+            return (true, cmd_none());
+        }
+        if code == 82 { // Up
+            self.scroll_px = (self.scroll_px - 36).clamp(0, self.max_scroll);
+            return (true, cmd_none());
+        }
+        (true, cmd_none())
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, steps: &[ui_transcript::PlanStep], done: u64, running: bool, chat_w: i64, win_h: i64, animate: bool) {
+        if !self.shown { return; }
+        dt_ms := ui_window::ticks().saturating_sub(self.opened_ns).f64() / 1_000_000.0;
+        t := (dt_ms / 120.0).clamp(0.0, 1.0);
+        ease := if w.prefs.reduced || !animate { 1.0 } else { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) };
+
+        bw := (chat_w - 32).clamp(460, 600);
+        text_w := (bw - 68).max(180);
+        mut lines := []PlanLine();
+        mut total_list_h: i64 = 0;
+        mut focus_y: i64 = -1;
+        for s in steps {
+            if focus_y < 0 && s.status != ui_transcript::PLAN_COMPLETED {
+                focus_y = total_list_h;
+            }
+            spx: f64 = if s.status == ui_transcript::PLAN_IN_PROGRESS { 13.5 } else { 13.0 };
+            swt: f64 = if s.status == ui_transcript::PLAN_IN_PROGRESS { 520.0 } else { 400.0 };
+            st := ui_type::Style { px: spx * w.scale, weight: swt, tabular: false };
+            sb := s.content.bytes();
+            shaped := w.layout(false, sb, st, text_w.f64() * w.scale);
+            if shaped.len() == 0 {
+                lines.push(PlanLine { text: s.content.to_string(), status: s.status, first: true, h: 26 });
+                total_list_h += 26;
+            } else {
+                for li in shaped.len() {
+                    l := &shaped[li];
+                    txt := sb[l.start..l.end].to_text_lossy();
+                    is_f := li == 0;
+                    is_l := li + 1 == shaped.len();
+                    rh: i64 = if is_f && is_l { 26 } else if is_f { 21 } else if is_l { 25 } else { 19 };
+                    lines.push(PlanLine { text: txt, status: s.status, first: is_f, h: rh });
+                    total_list_h += rh;
+                }
+            }
+        }
+        max_list_h: i64 = (win_h - 240).clamp(140, 380);
+        list_h: i64 = if steps.len() == 0 { 44 } else { (total_list_h + 14).min(max_list_h).max(48) };
+        self.max_scroll = (total_list_h + 14 - list_h).max(0);
+        if self.auto_scroll {
+            self.auto_scroll = false;
+            if focus_y >= 0 && self.max_scroll > 0 {
+                // Keep 2 completed context items above the active item, with upcoming items visible below
+                self.scroll_px = (focus_y - 56).clamp(0, self.max_scroll);
+            } else if self.max_scroll > 0 {
+                self.scroll_px = self.max_scroll;
+            }
+        }
+        self.scroll_px = self.scroll_px.clamp(0, self.max_scroll);
+
+        footer_h: i64 = if self.adding { if self.form_error.len() > 0 { 86 } else { 68 } } else { 42 };
+        header_h: i64 = 52;
+        bh := header_h + list_h + footer_h;
+
+        mut bx := self.anchor_x - 20;
+        if bx + bw > chat_w - 16 { bx = chat_w - 16 - bw; }
+        if bx < 16 { bx = 16; }
+        mut by := self.anchor_y - bh - 12;
+        if by < 64 { by = 64; }
+        by += ((1.0 - ease) * 8.0).round().i64();
+
+        b := rect(bx, by, bw, bh);
+        self.box = b;
+        (mx, my) := w.pointer_pos();
+        has_ptr := mx > 0.0 && my > 0.0;
+        hov_box := has_ptr && ui_geometry::contains(b, mx.i64(), my.i64());
+
+        w.set_layer(1);
+        w.glass(b, 18.0, 2.0, ui_glass::sheet(), mx, my, if hov_box { 0.30 } else { 0.0 });
+        w.set_text_alpha(ease);
+
+        // Header: Plan + counter + close + full-width progress bar
+        total := steps.len();
+        all_done := total > 0 && done == total;
+        w.label(b.x + 16, b.y + 26, 80, "Plan", 0xf2e9e7, 14.5, 620.0);
+        if total > 0 {
+            cnt := f"{done} / {total}";
+            cw := w.label_width_tabular(&cnt, 12.5, 540.0) ?? 40;
+            w.label_tabular(b.x + 56, b.y + 26, cw + 4, &cnt, if all_done { 0x86c873 } else { 0xb5aab0 }, 12.5, 540.0);
+            if all_done {
+                w.label(b.x + 56 + cw + 10, b.y + 26, 80, "All done", 0x86c873, 12.0, 560.0);
+            }
+        }
+
+        self.close_rect = rect(b.x + b.w - 34, b.y + 10, 24, 24);
+        hov_c := has_ptr && ui_geometry::contains(self.close_rect, mx.i64(), my.i64());
+        if hov_c {
+            w.pill(self.close_rect, 0xffffff, 0.12 * ease, 0xffffff, 0.07 * ease, 0xffffff, 0.22 * ease);
+        }
+        w.label(self.close_rect.x + 7, self.close_rect.y + 17, 16, "×", if hov_c { 0xfaf4f1 } else { 0x9b9095 }, 14.0, 500.0);
+
+        // Full-width sleek progress track
+        track := rect(b.x + 16, b.y + 39, b.w - 32, 4);
+        w.card(track, 2.0, 2.0, 0.0, 0xffffff, 0.08 * ease, 0xffffff, 0.08 * ease, 0, 0.0);
+        if total > 0 {
+            fw := ((track.w.f64() * done.f64() / total.f64()).round().i64()).max(if done > 0 { 6 } else { 0 }).min(track.w);
+            if fw > 0 {
+                fcol: u32 = if all_done { 0x86c873 } else { 0xf28c28 };
+                w.card(rect(track.x, track.y, fw, 4), 2.0, 2.0, 0.0, fcol, 0.88 * ease, fcol, 0.88 * ease, 0, 0.0);
+            }
+        }
+
+        // Scrollable checklist body
+        self.list_rect = rect(b.x + 10, b.y + header_h, b.w - 20, list_h);
+        if steps.len() == 0 {
+            w.label(b.x + 18, b.y + header_h + 26, b.w - 36, "No plan items yet. Click Add step or ask Borg to plan.", 0x95878b, 13.0, 420.0);
+        } else {
+            w.clip_rows(self.list_rect.y, self.list_rect.h);
+            // Active step highlight pass
+            mut py := self.list_rect.y + 6 - self.scroll_px;
+            mut li: u64 = 0;
+            while li < lines.len() {
+                ln := &lines[li];
+                if ln.status == ui_transcript::PLAN_IN_PROGRESS && ln.first {
+                    mut lj := li + 1;
+                    mut span_h := ln.h;
+                    while lj < lines.len() && !lines[lj].first && lines[lj].status == ui_transcript::PLAN_IN_PROGRESS {
+                        span_h += lines[lj].h;
+                        lj += 1;
+                    }
+                    if py + span_h > self.list_rect.y && py < self.list_rect.y + self.list_rect.h {
+                        w.card(rect(b.x + 12, py - 1, b.w - 28, (span_h - 1).max(24)), 8.0, 3.0, 1.0,
+                            0xf27d24, 0.08 * ease, 0xdc6418, 0.05 * ease, 0xf29a4b, 0.18 * ease);
+                    }
+                    py += span_h;
+                    li = lj;
+                } else {
+                    py += ln.h;
+                    li += 1;
+                }
+            }
+            // Rows text + status icons
+            py = self.list_rect.y + 6 - self.scroll_px;
+            for ln in &lines {
+                if py + ln.h >= self.list_rect.y && py <= self.list_rect.y + self.list_rect.h {
+                    ty := py + 16;
+                    if ln.first {
+                        ix := b.x + 25;
+                        iy := py + 12;
+                        if ln.status == ui_transcript::PLAN_COMPLETED {
+                            w.label(b.x + 19, ty, 18, "✓", 0x76bc6a, 13.0, 650.0);
+                        } else if ln.status == ui_transcript::PLAN_IN_PROGRESS {
+                            if running && animate && !w.prefs.reduced {
+                                w.spinner(b.x + 19, ty - 9, 0xf29a4b, 0.96 * ease);
+                            } else {
+                                w.card(rect(ix - 3, iy - 3, 6, 6), 3.0, 2.0, 0.0, 0xf28c28, 0.96 * ease, 0xf28c28, 0.96 * ease, 0, 0.0);
+                            }
+                        } else if ln.status == ui_transcript::PLAN_BLOCKED {
+                            w.label(b.x + 19, ty, 18, "⊘", 0xf0ad32, 13.0, 600.0);
+                        } else if ln.status == ui_transcript::PLAN_AWAITING_REVIEW {
+                            w.label(b.x + 19, ty, 18, "◇", 0xb59aff, 13.0, 600.0);
+                        } else {
+                            w.label(b.x + 19, ty, 18, "○", 0x6d6368, 12.5, 500.0);
+                        }
+                    }
+                    col: u32 = if ln.status == ui_transcript::PLAN_COMPLETED { 0x7c7278 }
+                        else if ln.status == ui_transcript::PLAN_IN_PROGRESS { 0xfaf4f1 }
+                        else if ln.status == ui_transcript::PLAN_BLOCKED { 0xe8c78d }
+                        else if ln.status == ui_transcript::PLAN_AWAITING_REVIEW { 0xdad2ec }
+                        else { 0xd2c9cd };
+                    spx: f64 = if ln.status == ui_transcript::PLAN_IN_PROGRESS { 13.5 } else { 13.0 };
+                    swt: f64 = if ln.status == ui_transcript::PLAN_IN_PROGRESS { 520.0 } else { 400.0 };
+                    w.label(b.x + 40, ty, text_w, &ln.text, col, spx, swt);
+                }
+                py += ln.h;
+            }
+            w.unclip();
+
+            // Subtle scrollbar thumb when list overflows
+            if self.max_scroll > 0 {
+                tx := b.x + b.w - 11;
+                ty0 := self.list_rect.y + 4;
+                th_tot := (self.list_rect.h - 8).max(20);
+                w.card(rect(tx, ty0, 3, th_tot), 1.5, 2.0, 0.0, 0xffffff, 0.05 * ease, 0xffffff, 0.05 * ease, 0, 0.0);
+                thumb_h := ((th_tot.f64() * list_h.f64() / (total_list_h + 12).max(1).f64()).round().i64()).max(22).min(th_tot);
+                thumb_y := ty0 + ((th_tot - thumb_h).f64() * self.scroll_px.f64() / self.max_scroll.f64()).round().i64();
+                w.card(rect(tx, thumb_y, 3, thumb_h), 1.5, 2.0, 0.0, 0xf29a4b, 0.45 * ease, 0xf29a4b, 0.45 * ease, 0, 0.0);
+            }
+        }
+
+        // Footer: Add step button OR inline input form
+        fy := b.y + header_h + list_h;
+        w.fill_alpha(rect(b.x + 14, fy, b.w - 28, 1), 0xffffff, 0.06 * ease);
+        self.add_rect = rect(0, 0, 0, 0);
+        self.input_rect = rect(0, 0, 0, 0);
+        self.save_rect = rect(0, 0, 0, 0);
+        self.cancel_rect = rect(0, 0, 0, 0);
+
+        if self.adding {
+            self.input_rect = rect(b.x + 14, fy + 10, b.w - 28, 28);
+            w.card(self.input_rect, 8.0, 3.0, 1.0, 0x0f0c0e, 0.72 * ease, 0x0f0c0e, 0.72 * ease, 0xf29a4b, 0.48 * ease);
+            txt := self.buf.text().to_text_lossy();
+            if txt.len() == 0 {
+                w.label(self.input_rect.x + 10, self.input_rect.y + 19, self.input_rect.w - 20, "Describe next step…", 0x766c71, 13.0, 400.0);
+                w.fill_alpha(rect(self.input_rect.x + 10, self.input_rect.y + 6, 1, 16), 0xf29a4b, 0.90 * ease);
+            } else {
+                w.label(self.input_rect.x + 10, self.input_rect.y + 19, self.input_rect.w - 20, &txt, 0xfaf4f1, 13.0, 420.0);
+                pref := self.buf.text()[0..self.buf.caret().min(self.buf.text().len())].to_text_lossy();
+                cx_off := (w.label_width(&pref, 13.0, 420.0) ?? 0).min(self.input_rect.w - 22);
+                w.fill_alpha(rect(self.input_rect.x + 10 + cx_off, self.input_rect.y + 6, 1, 16), 0xf29a4b, 0.90 * ease);
+            }
+            mut btn_y := fy + 44;
+            if self.form_error.len() > 0 {
+                w.label(b.x + 16, fy + 52, b.w - 32, &self.form_error, 0xff7b88, 11.5, 450.0);
+                btn_y = fy + 58;
+            }
+            sw: i64 = 58;
+            self.save_rect = rect(b.x + b.w - 14 - sw, btn_y - 4, sw, 24);
+            h_save := has_ptr && ui_geometry::contains(self.save_rect, mx.i64(), my.i64());
+            w.pill(self.save_rect, 0xf27d24, (if h_save { 0.36 } else { 0.24 }) * ease, 0xdc6418, (if h_save { 0.24 } else { 0.14 }) * ease, 0xffb570, (if h_save { 0.78 } else { 0.54 }) * ease);
+            w.label(self.save_rect.x + 16, self.save_rect.y + 16, 40, "Add", 0xfaf4f1, 12.0, 600.0);
+
+            cw: i64 = 62;
+            self.cancel_rect = rect(self.save_rect.x - cw - 8, btn_y - 4, cw, 24);
+            h_can := has_ptr && ui_geometry::contains(self.cancel_rect, mx.i64(), my.i64());
+            w.pill(self.cancel_rect, 0xffffff, (if h_can { 0.14 } else { 0.05 }) * ease, 0xffffff, (if h_can { 0.09 } else { 0.03 }) * ease, 0xffffff, (if h_can { 0.28 } else { 0.11 }) * ease);
+            w.label(self.cancel_rect.x + 11, self.cancel_rect.y + 16, 48, "Cancel", if h_can { 0xfaf4f1 } else { 0xbdb1b6 }, 12.0, 520.0);
+
+            w.label(b.x + 16, btn_y + 12, (self.cancel_rect.x - b.x - 24).max(60), "Enter add · Esc cancel", 0x8d8186, 11.5, 420.0);
+        } else {
+            self.add_rect = rect(b.x + 14, fy + 8, 92, 26);
+            h_add := has_ptr && ui_geometry::contains(self.add_rect, mx.i64(), my.i64());
+            w.pill(self.add_rect, 0xffffff, (if h_add { 0.14 } else { 0.05 }) * ease, 0xffffff, (if h_add { 0.09 } else { 0.03 }) * ease, 0xffffff, (if h_add { 0.28 } else { 0.12 }) * ease);
+            w.label(self.add_rect.x + 12, self.add_rect.y + 17, 74, "+ Add step", if h_add { 0xfaf4f1 } else { 0xcac0c4 }, 12.0, 540.0);
+            w.label(b.x + b.w - 134, fy + 25, 120, "a add · Esc close", 0x8d8186, 11.5, 420.0);
+        }
+        w.set_text_alpha(1.0);
+    }
+}

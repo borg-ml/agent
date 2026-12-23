@@ -26,6 +26,16 @@ struct Row {
     md_hr: bool = false,
     compact_hdr: bool = false,
     compact_body: bool = false,
+    plan_hdr: bool = false,
+    plan_step: bool = false,
+    plan_footer: bool = false,
+    plan_first_line: bool = false,
+    plan_status: u8 = 0,
+    plan_done: u64 = 0,
+    plan_total: u64 = 0,
+    plan_has_active: bool = false,
+    plan_blocked: u64 = 0,
+    plan_card_block: u64 = 0,
     code_in: bool = false,
     code_out: bool = false,
     style_in: u8 = 0,
@@ -267,7 +277,7 @@ fn goal_preview(rows: &mut []Row, msg: &ui_transcript::Message, start: u64) {
 }
 
 fn is_tool_msg(m: &ui_transcript::Message) -> bool {
-    m.detail.len() > 0 && m.language != "goal" && m.language != "notice" && m.language != "compaction"
+    m.detail.len() > 0 && m.language != "goal" && m.language != "notice" && m.language != "compaction" && m.language != "plan"
 }
 
 // True when block `i` belongs to a user turn (a user prompt or attached user image block).
@@ -360,6 +370,108 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
         if part == msg.cuts.len() {
             rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 12, spacer: true, .. });
         }
+        return;
+    }
+    if msg.language == "plan" {
+        if part != 0 { return; }
+        if idx > 0 {
+            rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 12, spacer: true, .. });
+        }
+        total := msg.plan_steps.len();
+        done := msg.plan_done;
+        mut has_active := false;
+        mut blocked_n: u64 = 0;
+        for s in &msg.plan_steps {
+            if s.status == ui_transcript::PLAN_IN_PROGRESS { has_active = true; }
+            else if s.status == ui_transcript::PLAN_BLOCKED { blocked_n += 1; }
+        }
+        if total == 0 {
+            rows.push(Row {
+                block: msg.block_id, start: 0, text: "Plan cleared".to_string(),
+                heading: true, user: false, code: false, h: 34,
+                plan_hdr: true, plan_card_block: msg.block_id,
+                plan_done: 0, plan_total: 0, ..
+            });
+            rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 10, spacer: true, .. });
+            return;
+        }
+        collapsible := total > 6;
+        rows.push(Row {
+            block: msg.block_id, start: 0, text: f"Plan  {done}/{total}",
+            heading: true, user: false, code: false, h: 36, toggle: collapsible,
+            tool_expanded: msg.expanded, plan_hdr: true, plan_card_block: msg.block_id,
+            plan_done: done, plan_total: total, plan_has_active: has_active, plan_blocked: blocked_n, ..
+        });
+        mut first_step: u64 = 0;
+        mut last_step := total;
+        if collapsible && !msg.expanded {
+            mut focus := total;
+            for k in total {
+                if focus == total && msg.plan_steps[k].status != ui_transcript::PLAN_COMPLETED {
+                    focus = k;
+                }
+            }
+            if focus == total {
+                first_step = total - 5;
+            } else if focus > 0 {
+                first_step = (focus - 1).min(total - 5);
+            } else {
+                first_step = 0;
+            }
+            last_step = (first_step + 5).min(total);
+        }
+        step_wrap_w := (width - 56).max(120);
+        for k in first_step..last_step {
+            st := &msg.plan_steps[k];
+            spx: f64 = if st.status == ui_transcript::PLAN_IN_PROGRESS { 14.0 } else { 13.5 };
+            swt: f64 = if st.status == ui_transcript::PLAN_IN_PROGRESS { 520.0 } else if st.status == ui_transcript::PLAN_BLOCKED || st.status == ui_transcript::PLAN_AWAITING_REVIEW { 480.0 } else { 400.0 };
+            sstyle := ui_type::Style { px: spx * w.scale, weight: swt, tabular: false };
+            sb := st.content.bytes();
+            slines := w.layout(false, sb, sstyle, step_wrap_w.f64() * w.scale);
+            if slines.len() == 0 {
+                rows.push(Row {
+                    block: msg.block_id, start: 1, text: st.content.to_string(),
+                    heading: false, user: false, code: false, h: 25,
+                    plan_step: true, plan_first_line: true, plan_status: st.status, plan_card_block: msg.block_id, ..
+                });
+            } else {
+                n_sl := slines.len();
+                mut li: u64 = 0;
+                for shaped in slines {
+                    mut l := shaped;
+                    s0 := l.start;
+                    localize(&mut l);
+                    txt := sb[s0..(s0 + l.end)].to_text_lossy();
+                    is_first := li == 0;
+                    is_last := li + 1 == n_sl;
+                    rh: i64 = if is_first && is_last { 25 } else if is_first { 22 } else if is_last { 23 } else { 20 };
+                    rows.push(Row {
+                        block: msg.block_id, start: 1, text: txt,
+                        heading: false, user: false, code: false, h: rh,
+                        plan_step: true, plan_first_line: is_first, plan_status: st.status, plan_card_block: msg.block_id,
+                        line: l, ..
+                    });
+                    li += 1;
+                }
+            }
+        }
+        if collapsible {
+            flbl := if msg.expanded {
+                "Show fewer steps".to_string()
+            } else if first_step > 0 && last_step < total {
+                f"Show all {total} steps  ·  {first_step} earlier, {total - last_step} remaining"
+            } else if first_step > 0 {
+                f"Show all {total} steps  ·  {first_step} earlier completed"
+            } else {
+                f"Show all {total} steps  ·  +{total - last_step} more"
+            };
+            rows.push(Row {
+                block: msg.block_id, start: 0, text: flbl,
+                heading: true, user: false, code: false, h: 28, toggle: true,
+                plan_footer: true, plan_card_block: msg.block_id, ..
+            });
+        }
+        rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 12, spacer: true, .. });
         return;
     }
     goal := msg.language == "goal";
@@ -2131,6 +2243,93 @@ impl Reader {
         if do_sweep { w.clear_sweep(); }
     }
 
+    fn draw_plan_header(w: &mut ui_window::Window, left: i64, row_top: i64, width: i64, row: &Row, fade: f64, hovered: bool) {
+        mut hx := left + 14;
+        if row.toggle {
+            crad := if row.tool_expanded { 0.0 } else { CHEV_CLOSED_RAD };
+            w.chevron(hx, row_top + 13, if hovered { 0xfaf4f1 } else { 0x9b9095 }, 0.90 * fade, crad);
+            hx += 16;
+        }
+        all_done := row.plan_total > 0 && row.plan_done == row.plan_total;
+        title := if row.plan_total == 0 { "Plan cleared" } else { "Plan" };
+        tcol: u32 = if row.plan_total == 0 { 0x95878b } else { 0xf2e9e7 };
+        w.label(hx, row_top + 22, 160, title, tcol, 13.5, 620.0);
+        tw := w.label_width(title, 13.5, 620.0) ?? 34;
+        hx += tw + 10;
+        if all_done {
+            w.label(hx, row_top + 22, 90, "All done", 0x86c873, 12.0, 560.0);
+        } else if row.plan_blocked > 0 {
+            bl := f"{row.plan_blocked} blocked";
+            w.label(hx, row_top + 22, 100, &bl, 0xf0ad32, 12.0, 540.0);
+        }
+        if row.plan_total > 0 {
+            bar_w: i64 = 68;
+            bar_x := left + width - 14 - bar_w;
+            bar_y := row_top + 15;
+            w.card(ui_geometry::Rect { x: bar_x, y: bar_y, w: bar_w, h: 5 }, 2.5, 2.0, 0.0,
+                0xffffff, 0.09 * fade, 0xffffff, 0.09 * fade, 0, 0.0);
+            fw := ((bar_w.f64() * row.plan_done.f64() / row.plan_total.f64()).round().i64()).max(if row.plan_done > 0 { 5 } else { 0 }).min(bar_w);
+            if fw > 0 {
+                fcol: u32 = if all_done { 0x86c873 } else { 0xf28c28 };
+                w.card(ui_geometry::Rect { x: bar_x, y: bar_y, w: fw, h: 5 }, 2.5, 2.0, 0.0,
+                    fcol, 0.88 * fade, fcol, 0.88 * fade, 0, 0.0);
+            }
+            cnt := f"{row.plan_done} / {row.plan_total}";
+            cw := w.label_width_tabular(&cnt, 12.5, 540.0) ?? 44;
+            w.label_tabular(bar_x - cw - 10, row_top + 22, cw + 4, &cnt, if all_done { 0x86c873 } else { 0xb6abb0 }, 12.5, 540.0);
+            w.fill_alpha(ui_geometry::Rect { x: left + 12, y: row_top + row.h - 2, w: width - 24, h: 1 }, 0xffffff, 0.055 * fade);
+        }
+    }
+
+    fn draw_plan_step(w: &mut ui_window::Window, left: i64, row_top: i64, width: i64, row: &Row, running: bool, fade: f64, animate: bool) {
+        tx := left + 38;
+        tw := (width - 52).max(80);
+        ty := row_top + 17;
+        st := row.plan_status;
+        if row.plan_first_line {
+            ix := left + 22;
+            iy := row_top + 12;
+            if st == ui_transcript::PLAN_COMPLETED {
+                w.label(left + 16, ty, 20, "✓", 0x76bc6a, 13.5, 650.0);
+            } else if st == ui_transcript::PLAN_IN_PROGRESS {
+                if running && animate && !w.prefs.reduced {
+                    w.spinner(left + 16, ty - 9, 0xf29a4b, 0.96 * fade);
+                } else {
+                    w.card(ui_geometry::Rect { x: ix - 3, y: iy - 3, w: 7, h: 7 }, 3.5, 2.0, 0.0,
+                        0xf28c28, 0.96 * fade, 0xf28c28, 0.96 * fade, 0, 0.0);
+                }
+            } else if st == ui_transcript::PLAN_BLOCKED {
+                w.label(left + 16, ty, 20, "⊘", 0xf0ad32, 13.5, 600.0);
+            } else if st == ui_transcript::PLAN_AWAITING_REVIEW {
+                w.label(left + 16, ty, 20, "◇", 0xb59aff, 13.5, 600.0);
+            } else {
+                w.label(left + 16, ty, 20, "○", 0x6d6368, 13.0, 500.0);
+            }
+        }
+        mut col: u32 = 0xd2c9cd;
+        mut px: f64 = 13.5;
+        mut wt: f64 = 400.0;
+        if st == ui_transcript::PLAN_COMPLETED {
+            col = 0x7c7278;
+        } else if st == ui_transcript::PLAN_IN_PROGRESS {
+            col = 0xfaf4f1;
+            px = 14.0;
+            wt = 520.0;
+        } else if st == ui_transcript::PLAN_BLOCKED {
+            col = 0xe8c78d;
+            wt = 480.0;
+        } else if st == ui_transcript::PLAN_AWAITING_REVIEW {
+            col = 0xdad2ec;
+            wt = 480.0;
+        }
+        w.label(tx, ty, tw, &row.text, col, px, wt);
+    }
+
+    fn draw_plan_footer(w: &mut ui_window::Window, left: i64, row_top: i64, width: i64, row: &Row, fade: f64, hovered: bool) {
+        w.fill_alpha(ui_geometry::Rect { x: left + 12, y: row_top + 2, w: width - 24, h: 1 }, 0xffffff, 0.045 * fade);
+        w.label(left + 38, row_top + 19, (width - 52).max(80), &row.text, if hovered { 0xf29a4b } else { 0x958a90 }, 12.0, 520.0);
+    }
+
     fn draw_compact_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64, animate: bool) {
         is_run := row.tool_status == ui_transcript::COMPACT_RUNNING && row.streaming_badge;
         is_fail := row.tool_status == ui_transcript::COMPACT_FAILED;
@@ -2610,6 +2809,38 @@ impl Reader {
                 bi = gj;
                 continue;
             }
+            if r0.plan_card_block != 0 {
+                pblk := r0.plan_card_block;
+                mut pj := bi + 1;
+                while pj < shown_n && self.rows[pj].plan_card_block == pblk { pj += 1; }
+                py0 := self.row_y(bi) - 4;
+                py1 := self.row_y(pj - 1) + self.rows[pj - 1].h + 5;
+                all_done := r0.plan_hdr && r0.plan_total > 0 && r0.plan_done == r0.plan_total;
+                has_act := r0.plan_hdr && r0.plan_has_active;
+                bcol: u32 = if all_done { 0x86c873 } else if has_act { 0xf29a4b } else { 0xffffff };
+                ba: f64 = if all_done { 0.18 } else if has_act { 0.16 } else { 0.075 };
+                w.card(ui_geometry::Rect { x: left - 2, y: py0, w: width + 4, h: (py1 - py0).max(34) },
+                    12.0, 4.0, 1.0, 0x1b161a, 0.78, 0x141013, 0.82, bcol, ba);
+                // Soft warm highlight behind any in-progress step (spanning wrapped lines)
+                mut si := bi;
+                while si < pj {
+                    if self.rows[si].plan_step && self.rows[si].plan_status == ui_transcript::PLAN_IN_PROGRESS {
+                        mut sj := si + 1;
+                        while sj < pj && self.rows[sj].plan_step && !self.rows[sj].plan_first_line && self.rows[sj].plan_status == ui_transcript::PLAN_IN_PROGRESS {
+                            sj += 1;
+                        }
+                        ay0 := self.row_y(si);
+                        ay1 := self.row_y(sj - 1) + self.rows[sj - 1].h;
+                        w.card(ui_geometry::Rect { x: left + 6, y: ay0 + 1, w: width - 12, h: (ay1 - ay0 - 2).max(22) },
+                            7.0, 3.0, 1.0, 0xf27d24, 0.075, 0xdc6418, 0.045, 0xf29a4b, 0.16);
+                        si = sj;
+                    } else {
+                        si += 1;
+                    }
+                }
+                bi = pj;
+                continue;
+            }
             is_code_blk := r0.code && (!r0.heading || r0.output || r0.source);
             if !is_code_blk { bi += 1; continue; }
             blk := r0.block;
@@ -2644,6 +2875,12 @@ impl Reader {
                 if ar.group_row {
                     crad := self.group_chevron_rad(ar.group_head, ar.tool_expanded, w.prefs.reduced || !app.cfg.animations);
                     Reader::draw_group_row(w, left, ay, width, ar, app.utc_offset_s, fade, false, app.cfg.animations, crad);
+                } else if ar.plan_hdr {
+                    Reader::draw_plan_header(w, left, ay_top, width, ar, fade, false);
+                } else if ar.plan_step {
+                    Reader::draw_plan_step(w, left, ay_top, width, ar, app.running, fade, app.cfg.animations);
+                } else if ar.plan_footer {
+                    Reader::draw_plan_footer(w, left, ay_top, width, ar, fade, false);
                 } else if ar.compact_hdr {
                     Reader::draw_compact_header(w, left, ay, width, ar, app.utc_offset_s, fade, app.cfg.animations);
                 } else if ar.compact_body {
@@ -2733,7 +2970,7 @@ impl Reader {
                 crad := self.group_chevron_rad(row.group_head, row.tool_expanded, w.prefs.reduced || !app.cfg.animations);
                 Reader::draw_group_row(w, left, y, width, row, app.utc_offset_s, fade, row_hov, app.cfg.animations, crad);
             } else if row.heading {
-                if self.target != 0 && row.block == self.target {
+                if self.target != 0 && row.block == self.target && !row.plan_hdr && !row.plan_footer {
                     w.card(ui_geometry::Rect { x: left - 12, y: row_top, w: width + 24, h: row.h }, 6.0, 4.0, 1.0,
                         0x2a1e24, 0.96, 0x22181d, 0.96, 0xf27d24, 0.55);
                     w.fill(ui_geometry::Rect { x: left - 12, y: row_top + 1, w: 3, h: row.h - 2 }, 0xf27d24);
@@ -2741,7 +2978,11 @@ impl Reader {
                     w.card(ui_geometry::Rect { x: left - 8, y: row_top, w: width + 16, h: row.h }, 6.0, 4.0, 0.0,
                         0xffffff, 0.005 * fade, 0xffffff, 0.004 * fade, 0, 0.0);
                 }
-                if row.compact_hdr {
+                if row.plan_hdr {
+                    Reader::draw_plan_header(w, left, row_top, width, row, fade, row_hov);
+                } else if row.plan_footer {
+                    Reader::draw_plan_footer(w, left, row_top, width, row, fade, row_hov);
+                } else if row.compact_hdr {
                     Reader::draw_compact_header(w, left, y, width, row, app.utc_offset_s, fade, app.cfg.animations);
                 } else if row.section_hdr {
                     stint: u32 = if row.tint != 0 { row.tint } else { 0x9b9095 };
@@ -2794,6 +3035,8 @@ impl Reader {
                 w.shaped(left, y, width, &row.key, &v.image, if row.user { 0xcde4ff } else { 0xe8e0df });
             } else if Some(run) := &row.color {
                 w.shaped(left, y, width, &row.key, run, 0xffffff);
+            } else if row.plan_step {
+                Reader::draw_plan_step(w, left, row_top, width, row, app.running, fade, app.cfg.animations);
             } else if row.compact_body {
                 cw := (w.label_width(&row.text, 12.5, 400.0) ?? 120).min(width - 24);
                 w.label(left + ((width - cw) / 2).max(12), y, width - 24, &row.text, if row.tint != 0 { row.tint } else { 0x8c8288 }, 12.5, 400.0);

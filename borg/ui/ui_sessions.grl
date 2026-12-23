@@ -184,6 +184,9 @@ pub struct Browser {
     goal_due: u64 = 0,
     pub goal_busy: bool = false,
     goal_notice_block: u64 = 0,
+    pub plan_steps: []ui_transcript::PlanStep = [],
+    pub plan_done: u64 = 0,
+    plan_hydrated: bool = false,
     team_rpc_id: [16]u8 = [0; 16],
     team_rpc_buf: []u8 = [],
     team_rpc_total: u64 = 0,
@@ -549,6 +552,36 @@ impl Browser {
         self.goal_due = 0;
         self.goal_busy = false;
         self.goal_notice_block = 0;
+        self.plan_steps.clear();
+        self.plan_done = 0;
+        self.plan_hydrated = false;
+    }
+
+    fn sync_plan_from_transcript(&mut self) {
+        if Some(idx) := self.transcript.latest_plan_index() {
+            m := self.transcript.view(idx);
+            self.plan_steps.clear();
+            for s in &m.plan_steps {
+                self.plan_steps.push(ui_transcript::PlanStep { content: s.content.to_string(), status: s.status });
+            }
+            self.plan_done = m.plan_done;
+            self.plan_hydrated = true;
+        }
+    }
+
+    pub fn refresh_plan(&mut self) {
+        if !self.online || self.conn.failed || self.active.is_nil() { return; }
+        payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
+        _ := self.invoke_control("plan.get", &payload, "plan.get");
+    }
+
+    pub fn add_plan_item(&mut self, content: &str) -> bool {
+        if !self.online || self.conn.failed || self.active.is_nil() {
+            return self.fail("Not connected");
+        }
+        ec := Browser::json_escape_str(content);
+        payload := f"{{\"session_id\":\"{self.active.format()}\",\"content\":\"{ec}\"}}";
+        self.invoke_control("plan.add", &payload, "plan.add")
     }
 
     pub fn refresh_goal(&mut self) {
@@ -1812,6 +1845,17 @@ impl Browser {
                 self.toast(msg);
             }
             self.dirty = true;
+        } else if kind == "plan.get" || kind == "plan.add" {
+            if Some(res) := doc.get("result") {
+                (ok, steps) := ui_transcript::parse_plan_json(res);
+                if ok {
+                    self.plan_done = ui_transcript::count_plan_done(&steps);
+                    self.plan_steps = steps;
+                    self.plan_hydrated = true;
+                    if kind == "plan.add" { self.toast("Added plan step"); }
+                }
+            }
+            self.dirty = true;
         }
     }
 
@@ -2278,6 +2322,8 @@ impl Browser {
                     if self.live {
                         if !self.transcript.load(c, &self.active) { return false; }
                         self.transcript.reconcile_compactions(self.running && self.compacting);
+                        self.sync_plan_from_transcript();
+                        if !self.plan_hydrated { self.refresh_plan(); }
                         self.goal_due = 0;
                     }
                     self.dirty = true;
@@ -2293,6 +2339,8 @@ impl Browser {
                                 self.goal_notice_block = bid;
                                 self.goal_due = 0;
                             }
+                        } else if n > 0 && self.transcript.language(n - 1) == "plan" {
+                            self.sync_plan_from_transcript();
                         }
                     }
                 }

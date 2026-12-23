@@ -31,6 +31,7 @@ pub struct StripHits {
     pub status: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub team: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub goal: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub plan: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub back_director: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub model: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub effort: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -255,6 +256,36 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { gcol }, 13.0, 500.0);
             w.describe(.Button, &glbl, "", false, gr.x, gr.y, gr.w, gr.h);
             cx += gw;
+        }
+    }
+
+    // 2d. Live Plan progress indicator (borderless item matching Goal, opens Plan popover)
+    if app.plan_steps.len() > 0 && cx + gap + 64 < end_x {
+        cx += gap;
+        ptot := app.plan_steps.len();
+        pdone := app.plan_done;
+        all_done := pdone == ptot;
+        plbl := f"plan {pdone}/{ptot}";
+        pcol: u32 = if all_done { 0x86c873 } else { 0xf29a4b };
+        p_icon_w: i64 = 12;
+        pw := (w.label_width_tabular(&plbl, 13.0, 500.0) ?? 64).min((end_x - cx - p_icon_w).max(0));
+        if pw > 0 {
+            pr := rect(cx - 6, sy - 15, pw + p_icon_w + 12, 22);
+            hits.plan = pr;
+            hov_p := has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
+            if hov_p {
+                w.pill(pr, pcol, 0.14, pcol, 0.08, pcol, 0.34);
+            }
+            ic_col: u32 = if hov_p { 0xfaf4f1 } else { pcol };
+            if all_done {
+                w.label(cx, sy, 12, "✓", ic_col, 12.0, 620.0);
+            } else {
+                w.pill(rect(cx + 1, sy - 7, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
+            }
+            cx += p_icon_w;
+            w.label_tabular(cx, sy, pw + 2, &plbl, if hov_p { 0xfaf4f1 } else { if all_done { 0x86c873 } else { 0xd8ccd0 } }, 13.0, 500.0);
+            w.describe(.Button, &plbl, "", false, pr.x, pr.y, pr.w, pr.h);
+            cx += pw;
         }
     }
 
@@ -1108,6 +1139,7 @@ impl Composer {
         (h.status.w > 0 && ui_geometry::contains(h.status, x, y)) ||
         (h.team.w > 0 && ui_geometry::contains(h.team, x, y)) ||
         (h.goal.w > 0 && ui_geometry::contains(h.goal, x, y)) ||
+        (h.plan.w > 0 && ui_geometry::contains(h.plan, x, y)) ||
             (h.back_director.w > 0 && ui_geometry::contains(h.back_director, x, y)) ||
         (h.model.w > 0 && ui_geometry::contains(h.model, x, y)) ||
         (h.effort.w > 0 && ui_geometry::contains(h.effort, x, y)) ||
@@ -1132,6 +1164,7 @@ impl Composer {
         if h.status.w > 0 && ui_geometry::contains(h.status, x, y) { return 1; }
         if h.team.w > 0 && ui_geometry::contains(h.team, x, y) { return 2; }
         if h.goal.w > 0 && ui_geometry::contains(h.goal, x, y) { return 19; }
+        if h.plan.w > 0 && ui_geometry::contains(h.plan, x, y) { return 20; }
         if h.back_director.w > 0 && ui_geometry::contains(h.back_director, x, y) { return 18; }
         if h.model.w > 0 && ui_geometry::contains(h.model, x, y) { return 3; }
         if h.effort.w > 0 && ui_geometry::contains(h.effort, x, y) { return 4; }

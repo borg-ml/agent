@@ -13,6 +13,7 @@ use ui_rows;
 use ui_reading;
 use ui_sessions;
 use ui_goal;
+use ui_plan;
 use ui_team;
 use ui_terminal;
 use ui_drafts;
@@ -493,7 +494,8 @@ fn activate_team_row(
     app: &mut ui_sessions::Browser,
     reader: &mut ui_reading::Reader,
     picker: &mut ui_picker::Picker,
-    goal_pop: &mut ui_goal::Popover
+    goal_pop: &mut ui_goal::Popover,
+    plan_pop: &mut ui_plan::Popover
 ) {
     if idx >= team_pop.visible.len() { return; }
     tk := team_pop.visible[idx].target_kind;
@@ -510,6 +512,7 @@ fn activate_team_row(
                 reader.* = ui_reading::new();
                 picker.close();
                 goal_pop.close();
+                plan_pop.close();
             }
         }
         team_pop.close();
@@ -522,6 +525,7 @@ fn activate_team_row(
         reader.* = ui_reading::new();
         picker.close();
         goal_pop.close();
+        plan_pop.close();
     }
     team_pop.close();
     app.dirty = true;
@@ -533,6 +537,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut team_eat_text := false;
     mut picker := ui_picker::new();
     mut goal_pop := ui_goal::new();
+    mut plan_pop := ui_plan::new();
     mut settings := ui_settings::new();
     mut last_hover_key: u64 = 0;
     mut back_rect := rect(0, 0, 0, 0);
@@ -899,7 +904,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
 
                 // Floating Liquid Glass Picker popover (Model / Effort / Speed / Access / Context)
-                if team_pop.open() && chat > 0 && !editing && !picker.open() && !goal_pop.open() && !settings.open {
+                if team_pop.open() && chat > 0 && !editing && !picker.open() && !goal_pop.open() && !plan_pop.open() && !settings.open {
                     rm := if app.focused_subagent && app.root_model.len() > 0 { &app.root_model } else { &app.model };
                     re := if app.focused_subagent && app.root_effort.len() > 0 { &app.root_effort } else { &app.effort };
                     rf := if app.focused_subagent { app.root_fast } else { app.fast };
@@ -912,6 +917,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if goal_pop.open() && chat > 0 && !editing {
                     goal_pop.paint(w, &app.goal, app.focused_subagent, &app.focused_agent_name, app.goal_busy, chat, height, net_tunnel::now_ms());
+                }
+                if plan_pop.open() && chat > 0 && !editing {
+                    plan_pop.paint(w, &app.plan_steps, app.plan_done, app.running, chat, height, app.cfg.animations);
                 }
                 // Floating Liquid Glass Settings modal (Ctrl+, or Settings cog)
                 if settings.open {
@@ -943,7 +951,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         spinner_anim := (reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running;
         pulse_anim := reading && app.dict_state == 1;
-        anim_active := picker.animating() || goal_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || toast_anim || mode_glow.active();
+        anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || toast_anim || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
@@ -1018,6 +1026,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if goal_pop.hover(x, y) { app.dirty = true; }
                 gk := goal_pop.hover_key(x, y);
                 if gk != 0 { hkey = 5500 + gk; }
+            } else if plan_pop.open() {
+                shape = plan_pop.pointer(x, y);
+                plk := plan_pop.hover_key(x, y);
+                if plk != 0 { hkey = 5600 + plk; }
             } else if picker.open() {
                 shape = picker.pointer(x, y);
                 picker.hover(x, y);
@@ -1030,7 +1042,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if ck != 0 { hkey = 6000 + ck; }
                 } else {
                     chat := w.width;
-                    if !settings.open && !picker.open() && !goal_pop.open() && !editing {
+                    if !settings.open && !picker.open() && !goal_pop.open() && !plan_pop.open() && !editing {
                         ag_r := drafts[draft].hits.team;
                         in_ag := ag_r.w > 0 && ui_geometry::contains(ag_r, x, y);
                         in_pop := team_pop.contains(x, y);
@@ -1238,6 +1250,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if e.kind == 0x300 && e.code == 54 && (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0x303) == 0 && !app.accounts.open && !terminal.visible && !editing && consent.serial == 0 {
             picker.close();
             goal_pop.close();
+            plan_pop.close();
             search = ui_switch::new();
             settings.show(app);
             last_hover_key = 0;
@@ -1284,6 +1297,31 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.kind == 0x303 {
                 data := ui_window::input(e);
                 if goal_pop.text_input(&data.bytes) { app.dirty = true; }
+                continue;
+            }
+        }
+        if reading && plan_pop.open() && !search.open && !editing {
+            if e.kind == 0x403 {
+                (mx, my) := w.pointer_pos();
+                delta := if e.y.to_bits() == 1 { -e.x.f64() } else { e.x.f64() };
+                if plan_pop.wheel(mx.i64(), my.i64(), delta) { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                (handled, cmd) := plan_pop.click(e.x.i64(), e.y.i64());
+                if cmd.kind == ui_plan::CMD_ADD { _ := app.add_plan_item(&cmd.content); }
+                if handled { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x300 {
+                (handled, cmd) := plan_pop.key(e.code, e.y.to_bits());
+                if cmd.kind == ui_plan::CMD_ADD { _ := app.add_plan_item(&cmd.content); }
+                if handled { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x303 {
+                data := ui_window::input(e);
+                if plan_pop.text_input(&data.bytes) { app.dirty = true; }
                 continue;
             }
         }
@@ -1406,12 +1444,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if action == Action::Accounts { app.open_accounts(); w.typing(false); continue; }
             if action == Action::Team {
                 goal_pop.close();
+                plan_pop.close();
                 if team_pop.open() { team_pop.close(); }
                 else { team_pop.open_pinned(); app.refresh_team_roster(); }
             }
             if action == Action::Goal && reading {
                 picker.close();
                 team_pop.close();
+                plan_pop.close();
                 gr := drafts[draft].hits.goal;
                 ax := if gr.w > 0 { gr.x } else { (w.width / 2) - 200 };
                 ay := if gr.w > 0 { gr.y } else { w.height - 130 };
@@ -1419,15 +1459,27 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if goal_pop.open() { app.refresh_goal_now(); }
                 continue;
             }
+            if action == Action::Plan && reading {
+                picker.close();
+                team_pop.close();
+                goal_pop.close();
+                pr := drafts[draft].hits.plan;
+                ax := if pr.w > 0 { pr.x } else { (w.width / 2) - 220 };
+                ay := if pr.w > 0 { pr.y } else { w.height - 130 };
+                plan_pop.toggle(ax, ay);
+                if plan_pop.open() { app.refresh_plan(); }
+                continue;
+            }
             if action == Action::Create { app.create(); }
             if action == Action::Back {
                 if reader.close_tool() {}
                 else if reader.target != 0 { reader.target = 0; }
                 else if app.focused_subagent {
-                    if app.focus_director() { reader = ui_reading::new(); picker.close(); goal_pop.close(); team_pop.close(); }
+                    if app.focus_director() { reader = ui_reading::new(); picker.close(); goal_pop.close(); plan_pop.close(); team_pop.close(); }
                 } else {
                     team_pop.close();
                     goal_pop.close();
+                    plan_pop.close();
                     reading = false;
                     drafts[draft].cancel();
                     w.typing(false);
@@ -1511,7 +1563,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     if e.code == 81 { team_pop.move_sel(1); app.dirty = true; continue; }
                     if e.code == 40 {
                         sel := team_pop.selected;
-                        activate_team_row(sel, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop);
+                        activate_team_row(sel, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop);
                         continue;
                     }
                     if e.code >= 30 && e.code <= 39 {
@@ -1519,7 +1571,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         team_eat_text = true;
                         for vi in team_pop.visible.len() {
                             if team_pop.visible[vi].shortcut_idx == target_sc {
-                                activate_team_row(vi, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop);
+                                activate_team_row(vi, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop);
                                 break;
                             }
                         }
@@ -1617,7 +1669,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 cy := e.y.i64();
                 if team_pop.open() {
                     if Some(ri) := team_pop.hit_row(cx, cy) {
-                        activate_team_row(ri, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop);
+                        activate_team_row(ri, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop);
                         continue;
                     }
                     if team_pop.contains(cx, cy) {
@@ -1745,20 +1797,31 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         continue;
                     }
                     if h.back_director.w > 0 && ui_geometry::contains(h.back_director, cx, cy) {
-                        if app.focus_director() { reader = ui_reading::new(); picker.close(); goal_pop.close(); team_pop.close(); }
+                        if app.focus_director() { reader = ui_reading::new(); picker.close(); goal_pop.close(); plan_pop.close(); team_pop.close(); }
                         app.dirty = true;
                         continue;
                     }
                     if h.goal.w > 0 && ui_geometry::contains(h.goal, cx, cy) {
                         picker.close();
                         team_pop.close();
+                        plan_pop.close();
                         goal_pop.toggle(h.goal.x, h.goal.y, &app.goal);
                         if goal_pop.open() { app.refresh_goal_now(); }
                         app.dirty = true;
                         continue;
                     }
+                    if h.plan.w > 0 && ui_geometry::contains(h.plan, cx, cy) {
+                        picker.close();
+                        team_pop.close();
+                        goal_pop.close();
+                        plan_pop.toggle(h.plan.x, h.plan.y);
+                        if plan_pop.open() { app.refresh_plan(); }
+                        app.dirty = true;
+                        continue;
+                    }
                     if h.model.w > 0 && ui_geometry::contains(h.model, cx, cy) {
                         goal_pop.close();
+                        plan_pop.close();
                         picker.toggle(.Model, h.model.x, h.model.y, app);
                         app.dirty = true;
                         continue;

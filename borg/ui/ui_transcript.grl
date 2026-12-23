@@ -12,6 +12,17 @@ pub const COMPACT_RUNNING: u16 = 0;
 pub const COMPACT_DONE: u16 = 1;
 pub const COMPACT_FAILED: u16 = 2;
 
+pub const PLAN_PENDING: u8 = 0;
+pub const PLAN_IN_PROGRESS: u8 = 1;
+pub const PLAN_COMPLETED: u8 = 2;
+pub const PLAN_BLOCKED: u8 = 3;
+pub const PLAN_AWAITING_REVIEW: u8 = 4;
+
+pub struct PlanStep {
+    pub content: string,
+    pub status: u8 = PLAN_PENDING
+}
+
 pub struct Message {
     pub block_id: u64,
     pub user: bool,
@@ -36,14 +47,16 @@ pub struct Message {
     pub created_ms: u64 = 0,
     pub status: u16 = 0,
     pub level: u16 = 0,
-    pub expanded: bool = false
+    pub expanded: bool = false,
+    pub plan_steps: []PlanStep = [],
+    pub plan_done: u64 = 0
 }
 
 impl Message {
     // Only the unfinished tail can change on append. Prefer a hard break,
     // keeping CRLF together. Never split a UTF-8 code point.
     fn index_tail(&mut self) {
-        if self.image_rows != 0 { return; }
+        if self.image_rows != 0 || self.language == "plan" { return; }
         b := self.text.bytes();
         mut start := self.cuts.last().map_or(0, |cut| cut.*);
         // Keep short paragraphs near the viewport. A long unbroken line
@@ -75,7 +88,7 @@ impl Message {
 
     pub fn is_inspectable(&self) -> bool {
         if self.detail.len() == 0 { return false; }
-        if self.language == "goal" || self.language == "notice" { return false; }
+        if self.language == "goal" || self.language == "notice" || self.language == "plan" || self.language == "compaction" { return false; }
         if self.is_running_tool() { return true; }
         self.tool_input.len() > 0 || self.tool_output.len() > 0 || self.text.len() > 0
     }
@@ -135,36 +148,61 @@ fn text_member(v: &json::Value, key: &str) -> string {
     "".to_string()
 }
 
-// A `plan` system notice carries a JSON snapshot; render a compact checklist instead of raw JSON.
-fn plan_notice(raw: &[u8]) -> string {
+pub fn parse_plan_json(doc: &json::Value) -> (bool, []PlanStep) {
+    mut out := []PlanStep();
+    arr := match doc.get("items") {
+        Some(v) => v.as_array(),
+        None => match doc.get("plan") {
+            Some(v) => v.as_array(),
+            None => None
+        }
+    };
+    Some(items) := arr else { return (false, out); };
+    for it in items {
+        status_s := text_member(it, "status");
+        st: u8 = if status_s == "completed" { PLAN_COMPLETED }
+            else if status_s == "in_progress" { PLAN_IN_PROGRESS }
+            else if status_s == "blocked" { PLAN_BLOCKED }
+            else if status_s == "awaiting_review" { PLAN_AWAITING_REVIEW }
+            else { PLAN_PENDING };
+        content := text_member(it, "content");
+        if content.len() > 0 {
+            out.push(PlanStep { content, status: st });
+        }
+    }
+    (true, out)
+}
+
+pub fn parse_plan_bytes(raw: &[u8]) -> (bool, []PlanStep) {
     doc := match json::parse(raw) {
         Ok(v) => v,
-        Err(_) => { return raw.to_text_lossy(); }
+        Err(_) => { return (false, []PlanStep()); }
     };
-    mut out := "".to_string();
-    match doc.get("items") {
-        Some(v) => {
-            match v.as_array() {
-                Some(items) => {
-                    for it in items {
-                        status := text_member(it, "status");
-                        mut mark := "[ ]";
-                        if status == "completed" { mark = "[x]"; }
-                        else if status == "in_progress" { mark = "[~]"; }
-                        else if status == "blocked" { mark = "[!]"; }
-                        else if status == "awaiting_review" { mark = "[?]"; }
-                        if out.len() > 0 { out.append("\n"); }
-                        out.append(mark);
-                        out.append(" ");
-                        out.append(&text_member(it, "content"));
-                    }
-                },
-                None => {}
-            }
-        },
-        None => {}
+    parse_plan_json(&doc)
+}
+
+pub fn count_plan_done(steps: &[PlanStep]) -> u64 {
+    mut n: u64 = 0;
+    for s in steps {
+        if s.status == PLAN_COMPLETED { n += 1; }
     }
-    if out.len() == 0 { return raw.to_text_lossy(); }
+    n
+}
+
+pub fn plan_summary_text(steps: &[PlanStep]) -> string {
+    if steps.len() == 0 { return "Plan cleared".to_string(); }
+    mut out := "".to_string();
+    for s in steps {
+        if out.len() > 0 { out.append("\n"); }
+        mark := if s.status == PLAN_COMPLETED { "✓" }
+            else if s.status == PLAN_IN_PROGRESS { "●" }
+            else if s.status == PLAN_BLOCKED { "⊘" }
+            else if s.status == PLAN_AWAITING_REVIEW { "◇" }
+            else { "○" };
+        out.append(mark);
+        out.append("  ");
+        out.append(&s.content);
+    }
     out
 }
 
@@ -743,11 +781,21 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
                 status: st, level, streaming: st == COMPACT_RUNNING, ..
             });
         }
+        if code == "plan" {
+            (ok, steps) := parse_plan_bytes(notice.text().bytes());
+            if ok {
+                done := count_plan_done(&steps);
+                detail := if steps.len() == 0 { "Plan cleared".to_string() } else { "Plan".to_string() };
+                text := plan_summary_text(&steps);
+                return Some(Message {
+                    block_id: id, user: false, language: "plan", text, detail,
+                    plan_steps: steps, plan_done: done, streaming: false, ..
+                });
+            }
+        }
         mut label := notice_label(code);
         mut text := notice.text().to_string();
-        if code == "plan" {
-            text = plan_notice(text.bytes());
-        } else if (code == "team_message") || (code == "peer_message") || (code == "task_message") {
+        if (code == "team_message") || (code == "peer_message") || (code == "task_message") {
             parsed := team_notice(text.bytes(), code);
             (lab, body) := parsed;
             label = lab;
@@ -787,7 +835,7 @@ impl Transcript {
     pub fn get(&self, index: u64) -> Message? {
         if index >= self.rows.len() { return None; }
         m := &self.rows[index];
-        Some(Message { block_id: m.block_id, user: m.user, language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows })
+        Some(Message { block_id: m.block_id, user: m.user, language: m.language, text: m.text.to_string(), streaming: m.streaming, blob: m.blob, image_rows: m.image_rows, .. })
     }
 
     pub fn clear(&mut self) {
@@ -963,6 +1011,15 @@ impl Transcript {
         }
         if !out.is_utf8() { return []; }
         out
+    }
+
+    pub fn latest_plan_index(&self) -> u64? {
+        mut k := self.rows.len();
+        while k > 0 {
+            k -= 1;
+            if self.rows[k].language == "plan" { return Some(k); }
+        }
+        None
     }
 
     pub fn locate(&self, id: u64) -> u64 {

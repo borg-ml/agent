@@ -25,7 +25,7 @@ $no_alloc fn contains(text: &[u8], query: &[u8]) -> bool {
 }
 
 // Only navigation and opening editors belong here, never draft or review commands.
-$copy pub enum Action { Idle, Find, Create, Back, Next, Previous, Earlier, Later, Follow, Cell, Team, Goal, Contrast, Attach, Accounts }
+$copy pub enum Action { Idle, Find, Create, Back, Next, Previous, Earlier, Later, Follow, Cell, Team, Goal, Plan, Contrast, Attach, Accounts }
 $copy pub struct Item { pub action: Action, pub title: &static str, pub hint: &static str }
 
 // Only these six actions may be rebound. Keep the palette and all consent,
@@ -130,6 +130,7 @@ impl Search {
         }
         self.actions.push(Item { action: .Attach, title: "Attach image…", hint: "" });
         self.actions.push(Item { action: .Goal, title: "Goal", hint: "Ctrl+G" });
+        self.actions.push(Item { action: .Plan, title: "Plan", hint: "/plan" });
         self.actions.push(Item { action: .Team, title: "Show or hide agents", hint: "F6" });
         self.actions.push(Item { action: .Back, title: if focused { "Focus draft" } else { "Show sessions" }, hint: "Esc" });
         self.actions.push(Item { action: .Next, title: "Next transcript heading", hint: hint(keys.next) });
