@@ -29,9 +29,12 @@ pub struct Cache {
     pub preview: u64 = 0,
     large: ui_window::Image? = None,
     actual: bool = false,
+    can_pan_x: bool = false,
     dx: i64 = 0,
     dy: i64 = 0,
     pub back_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub prev_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub next_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub zoom_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     id: []u8,
     blob: [32]u8 = [0; 32],
@@ -47,10 +50,15 @@ impl Cache {
         if Some(image) := self.large { image.release(); }
         self.large = None;
         self.preview = 0;
+        self.can_pan_x = false;
         self.back_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.prev_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.next_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.zoom_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.clear_request();
     }
+
+    pub fn navigates_x(&self) -> bool { !self.actual || !self.can_pan_x }
 
     fn clear_request(&mut self) {
         self.id.clear();
@@ -139,20 +147,41 @@ impl Cache {
             self.reset();
             return;
         }
+        mut total: u64 = 0;
+        mut pos: u64 = 0;
+        for k in t.len() {
+            if t.view(k).image_rows > 1 {
+                if k == i { pos = total; }
+                total += 1;
+            }
+        }
+        has_prev := total > 1 && pos > 0;
+        has_next := total > 1 && pos + 1 < total;
+
         msg := t.view(i);
         caption := if msg.text.len() == 0 { "Image" } else { &msg.text };
         w.begin("Borg image");
         w.set_layer(0);
         w.fill_alpha(ui_geometry::Rect { x: 0, y: 0, w: w.width + 1, h: w.height + 1 }, 0x0b090b, 0.72);
 
-        mut hint := "Loading image…   ·   Esc Back";
+        self.can_pan_x = false;
+        mut hint := if total > 1 { "Loading image…   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Loading image…   ·   Esc Back" };
         if Some(image) := self.large {
-            hint = if !w.inspect(image, self.actual, &mut self.dx, &mut self.dy) { "Image unavailable   ·   Esc Back" }
-            else if self.actual { "Click or Space Fit   ·   Arrows Pan   ·   Esc Back" }
-            else { "Click or Space 1:1 Pixel view   ·   Esc Back" };
+            self.can_pan_x = w.inspect_can_pan_x(image);
+            hint = if !w.inspect(image, self.actual, &mut self.dx, &mut self.dy) {
+                if total > 1 { "Image unavailable   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Image unavailable   ·   Esc Back" }
+            } else if self.actual {
+                if self.can_pan_x { "Click or Space Fit   ·   Arrows Pan   ·   Esc Back" }
+                else if total > 1 { "←/→ Prev/Next   ·   Click or Space Fit   ·   Esc Back" }
+                else { "Click or Space Fit   ·   Esc Back" }
+            } else if total > 1 {
+                "←/→ Prev/Next   ·   Click or Space 1:1   ·   Esc Back"
+            } else {
+                "Click or Space 1:1 Pixel view   ·   Esc Back"
+            };
         } else if Some(thumb) := self.find(self.blob) {
             if w.inspect(thumb, false, &mut self.dx, &mut self.dy) {
-                hint = "Loading full resolution…   ·   Esc Back";
+                hint = if total > 1 { "Loading full resolution…   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Loading full resolution…   ·   Esc Back" };
             }
         }
 
@@ -179,8 +208,41 @@ impl Cache {
         w.label(self.zoom_rect.x + 11, 38, zw - 12, z_lbl, if hov_z || self.actual { 0xfaf4f1 } else { 0xcac0c4 }, 13.0, 540.0);
         w.describe(.Button, z_lbl, "", self.actual, self.zoom_rect.x, self.zoom_rect.y, self.zoom_rect.w, self.zoom_rect.h);
 
+        self.prev_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.next_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        mut right_edge := self.zoom_rect.x;
+        if total > 1 {
+            nr := ui_geometry::Rect { x: self.zoom_rect.x - 38, y: 18, w: 30, h: 30 };
+            ctr := f"{pos + 1} / {total}";
+            cw := (w.label_width(&ctr, 12.5, 500.0) ?? 30) + 14;
+            cx_lbl := nr.x - cw;
+            pr := ui_geometry::Rect { x: cx_lbl - 30, y: 18, w: 30, h: 30 };
+            hov_p := has_prev && has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
+            hov_n := has_next && has_ptr && ui_geometry::contains(nr, px.i64(), py.i64());
+            if hov_p {
+                w.pill(pr, 0xffffff, 0.14, 0xffffff, 0.09, 0xffffff, 0.28);
+            }
+            if hov_n {
+                w.pill(nr, 0xffffff, 0.14, 0xffffff, 0.09, 0xffffff, 0.28);
+            }
+            pw := w.label_width("‹", 16.0, 540.0) ?? 7;
+            nw := w.label_width("›", 16.0, 540.0) ?? 7;
+            w.label(pr.x + (pr.w - pw) / 2, 38, pr.w, "‹", if !has_prev { 0x5c5358 } else if hov_p { 0xffffff } else { 0xd8ced2 }, 16.0, 540.0);
+            w.label(cx_lbl + 7, 37, cw, &ctr, 0xa89ea3, 12.5, 500.0);
+            w.label(nr.x + (nr.w - nw) / 2, 38, nr.w, "›", if !has_next { 0x5c5358 } else if hov_n { 0xffffff } else { 0xd8ced2 }, 16.0, 540.0);
+            if has_prev {
+                self.prev_rect = pr;
+                w.describe(.Button, "Previous image", "", false, pr.x, pr.y, pr.w, pr.h);
+            }
+            if has_next {
+                self.next_rect = nr;
+                w.describe(.Button, "Next image", "", false, nr.x, nr.y, nr.w, nr.h);
+            }
+            right_edge = pr.x;
+        }
+
         cap_x := self.back_rect.x + self.back_rect.w + 16;
-        cap_w := (self.zoom_rect.x - cap_x - 16).max(60);
+        cap_w := (right_edge - cap_x - 16).max(60);
         w.label(cap_x, 38, cap_w, caption, 0xf2e9e7, 14.5, 540.0);
         w.describe(.Heading, caption, "", false, cap_x, 18, cap_w, 28);
 

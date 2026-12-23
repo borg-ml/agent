@@ -986,6 +986,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if sk != 0 { hkey = 4000 + sk; }
             } else if app.images.preview != 0 {
                 if ui_geometry::contains(app.images.back_rect, x, y) { shape = .Hand; hkey = 1; }
+                else if ui_geometry::contains(app.images.prev_rect, x, y) { shape = .Hand; hkey = 4; }
+                else if ui_geometry::contains(app.images.next_rect, x, y) { shape = .Hand; hkey = 5; }
                 else if ui_geometry::contains(app.images.zoom_rect, x, y) { shape = .Hand; hkey = 2; }
                 else if y >= 64 { shape = .Hand; hkey = 3; }
             } else if terminal.visible {
@@ -1108,11 +1110,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 cx := e.x.i64();
                 cy := e.y.i64();
                 if ui_geometry::contains(app.images.back_rect, cx, cy) { app.images.reset(); }
+                else if ui_geometry::contains(app.images.prev_rect, cx, cy) { app.step_image(-1); }
+                else if ui_geometry::contains(app.images.next_rect, cx, cy) { app.step_image(1); }
                 else if ui_geometry::contains(app.images.zoom_rect, cx, cy) || cy >= 64 { app.images.key(44); }
                 app.dirty = true;
             }
             if e.kind == 0x300 && (e.repeat == 0 || (e.code >= 79 && e.code <= 82)) {
-                app.images.key(e.code);
+                if e.code == 80 && app.images.navigates_x() { app.step_image(-1); }
+                else if e.code == 79 && app.images.navigates_x() { app.step_image(1); }
+                else { app.images.key(e.code); }
                 app.dirty = true;
             }
             continue;

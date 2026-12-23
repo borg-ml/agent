@@ -1242,6 +1242,12 @@ impl Window {
         }
     }
 
+    pub fn inspect_can_pan_x(&self, image: Image) -> bool {
+        if image.texture == 0 { return false; }
+        width := (self.width - 32).max(1);
+        image.width.i64() > (width.f64() * self.scale).i64()
+    }
+
     pub fn inspect(&self, image: Image, actual: bool, dx: &mut i64, dy: &mut i64) -> bool {
         if image.texture == 0 { return false; }
         width := (self.width - 32).max(1);

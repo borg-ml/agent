@@ -706,6 +706,34 @@ impl Browser {
         }
     }
 
+    pub fn step_image(&mut self, dir: i64) -> bool {
+        if self.images.preview == 0 || dir == 0 { return false; }
+        cur := self.transcript.locate(self.images.preview);
+        if cur >= self.transcript.len() || self.transcript.view(cur).block_id != self.images.preview {
+            return false;
+        }
+        if dir < 0 {
+            mut i := cur;
+            while i > 0 {
+                i -= 1;
+                if self.transcript.view(i).image_rows > 1 {
+                    self.inspect_image(i);
+                    return true;
+                }
+            }
+            return false;
+        }
+        mut i := cur + 1;
+        while i < self.transcript.len() {
+            if self.transcript.view(i).image_rows > 1 {
+                self.inspect_image(i);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     pub fn fetch_image(&mut self, blob: [32]u8) {
         if self.online && self.live {
             self.images.fetch(self.client, blob);
