@@ -34,6 +34,7 @@ pub struct StripHits {
     pub access: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub context: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub attach: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub dictation: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub runtime: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub image_remove: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub error: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -109,7 +110,12 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
         disp_st := if hov_st && is_run { "stop turn".to_string() } else { st_txt };
         disp_col: u32 = if hov_st && is_run { 0xff8a96 } else if hov_st { 0xfaf4f1 } else { st_col };
-        w.pill(rect(cx, sy - 7, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
+        dot_a: f64 = if is_run && !hov_st {
+            phase := ((ui_window::ticks() / 1_000_000) % 1600).f64() / 800.0;
+            tri := if phase <= 1.0 { phase } else { 2.0 - phase };
+            0.62 + 0.36 * tri
+        } else { 0.96 };
+        w.pill(rect(cx, sy - 7, 6, 6), disp_col, dot_a, disp_col, dot_a, 0, 0.0);
         cx += 10;
         w.label(cx, sy, sw + 2, &disp_st, disp_col, 12.0, if is_run || has_app { 580.0 } else { 500.0 });
         w.describe(.Button, &disp_st, "", false, sr.x, sr.y, sr.w, sr.h);
@@ -433,6 +439,36 @@ impl Composer {
         app.dirty = true;
     }
 
+    pub fn attach_bytes(&mut self, app: &mut ui_sessions::Browser, bytes: &[u8]) -> bool {
+        if self.composing() || app.pending || !self.matches(&app.active) || bytes.len() == 0 { return false; }
+        if self.image.bytes.len() != 0 {
+            app.error = "Remove the current image first".to_string();
+            app.dirty = true;
+            return false;
+        }
+        Some(image) := ui_attachment::load_bytes(bytes) else {
+            app.error = "Clipboard image is unsupported or over 2 MiB".to_string();
+            app.dirty = true;
+            return false;
+        };
+        fmt := if image.jpeg { "JPEG" } else { "PNG" };
+        w_px := image.width;
+        h_px := image.height;
+        self.image = image;
+        app.error = "".to_string();
+        app.toast(&f"Pasted {fmt} ({w_px}×{h_px})");
+        true
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        if text.len() == 0 { return; }
+        cur := self.editor.text();
+        if cur.len() > 0 && cur[cur.len() - 1] != 32 && cur[cur.len() - 1] != 10 {
+            self.editor.insert(b" ");
+        }
+        self.rejected = !self.editor.insert(text.bytes());
+    }
+
     pub fn sending(&self) -> bool { self.sent }
 
     pub fn resolve(&mut self, delivered: bool) {
@@ -525,7 +561,7 @@ impl Composer {
                     if next[i] == 10 { start = i + 1; }
                 }
             }
-            tail := self.tail(w, next[start..], start, style, (width - 96).f64() * s);
+            tail := self.tail(w, next[start..], start, style, (width - 154).f64() * s);
             if start == 0 || tail.len() == 0 { self.lines = tail; }
             else {
                 while self.lines.len() > 0 && self.lines[self.lines.len()-1].start >= start { self.lines.pop(); }
@@ -657,8 +693,8 @@ impl Composer {
                 }
             }
             if !drawn {
-                if code { w.code(tx, y + 16, width - 96, row, 0xe8e0df); }
-                else { w.label(tx, y + 16, width - 96, row, 0xe8e0df, 15.0, 400.0); }
+                if code { w.code(tx, y + 16, width - 154, row, 0xe8e0df); }
+                else { w.label(tx, y + 16, width - 154, row, 0xe8e0df, 15.0, 400.0); }
             }
             if focused && i == focus && !app.pending {
                 cursor := (ui_edit::caret_x(l, caret) / s).round().i64();
@@ -703,6 +739,30 @@ impl Composer {
             w.pill(att_r, 0xffffff, if h_att { 0.14 } else { 0.05 }, 0xffffff, if h_att { 0.09 } else { 0.03 }, 0xffffff, if h_att { 0.28 } else { 0.12 });
             w.label(att_r.x + 10, att_r.y + 20, 14, "+", if h_att { 0xfaf4f1 } else { 0xc8bcc1 }, 16.0, 520.0);
             w.describe(.Button, "Attach image", "", false, att_r.x, att_r.y, att_r.w, att_r.h);
+
+            // Crisp vector Mic / Dictation glass pill (pulses crimson-amber while recording)
+            mic_r := rect(att_r.x - 36, btn_r.y + 1, 30, 30);
+            self.hits.dictation = mic_r;
+            h_mic := px > 0.0 && py > 0.0 && ui_geometry::contains(mic_r, px.i64(), py.i64());
+            if app.dict_state == 1 {
+                phase := ((ui_window::ticks() / 1_000_000) % 1000).f64() / 500.0;
+                tri := if phase <= 1.0 { phase } else { 2.0 - phase };
+                w.pill(mic_r, 0xff4d5e, 0.24 + 0.14 * tri, 0xd93040, 0.14 + 0.08 * tri, 0xff7b88, 0.56 + 0.26 * tri);
+                w.card(rect(mic_r.x + 10, mic_r.y + 10, 10, 10), 2.5, 3.0, 0.0, 0xffedf0, 0.96, 0xffedf0, 0.96, 0, 0.0);
+                w.describe(.Button, "Stop dictation", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
+            } else if app.dict_state == 2 {
+                w.pill(mic_r, 0xf27d24, 0.20, 0xdc6418, 0.12, 0xffb570, 0.44);
+                w.label(mic_r.x + 9, mic_r.y + 19, 14, "…", 0xfaf4f1, 14.0, 600.0);
+                w.describe(.Button, "Transcribing", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
+            } else {
+                w.pill(mic_r, 0xffffff, if h_mic { 0.14 } else { 0.05 }, 0xffffff, if h_mic { 0.09 } else { 0.03 }, 0xffffff, if h_mic { 0.28 } else { 0.12 });
+                mc: u32 = if h_mic { 0xfaf4f1 } else { 0xc8bcc1 };
+                w.pill(rect(mic_r.x + 12, mic_r.y + 7, 6, 10), mc, 0.92, mc, 0.92, 0, 0.0);
+                w.card(rect(mic_r.x + 9, mic_r.y + 12, 12, 8), 6.0, 2.0, 1.4, 0, 0.0, 0, 0.0, mc, 0.88);
+                w.fill_alpha(rect(mic_r.x + 14, mic_r.y + 20, 2, 3), mc, 0.92);
+                w.fill_alpha(rect(mic_r.x + 11, mic_r.y + 23, 8, 1), mc, 0.92);
+                w.describe(.Button, "Start dictation", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
+            }
         }
 
         if app.error.len() > 0 {
@@ -787,7 +847,16 @@ impl Composer {
                 ok := ui_window::copy(self.editor.selected());
                 if code == 27 && ok { self.editor.delete(&self.lines, true); }
             }
-            if code == 25 { self.rejected = !self.editor.insert(&ui_window::copied()); }
+            if code == 25 {
+                if self.runtime.len() == 0 {
+                    img_bytes := ui_window::copied_image();
+                    if img_bytes.len() > 0 {
+                        self.attach_bytes(app, &img_bytes);
+                        return;
+                    }
+                }
+                self.rejected = !self.editor.insert(&ui_window::copied());
+            }
             return;
         }
         if code == 79 || code == 80 { self.editor.step(&self.lines, code == 79, (mods & 3) != 0); }
@@ -829,6 +898,7 @@ impl Composer {
         (h.access.w > 0 && ui_geometry::contains(h.access, x, y)) ||
         (h.context.w > 0 && ui_geometry::contains(h.context, x, y)) ||
         (h.attach.w > 0 && ui_geometry::contains(h.attach, x, y)) ||
+        (h.dictation.w > 0 && ui_geometry::contains(h.dictation, x, y)) ||
         (h.runtime.w > 0 && ui_geometry::contains(h.runtime, x, y)) ||
         (h.image_remove.w > 0 && ui_geometry::contains(h.image_remove, x, y)) ||
         (h.error.w > 0 && ui_geometry::contains(h.error, x, y)) ||
@@ -850,6 +920,7 @@ impl Composer {
         if h.access.w > 0 && ui_geometry::contains(h.access, x, y) { return 6; }
         if h.context.w > 0 && ui_geometry::contains(h.context, x, y) { return 7; }
         if h.attach.w > 0 && ui_geometry::contains(h.attach, x, y) { return 8; }
+        if h.dictation.w > 0 && ui_geometry::contains(h.dictation, x, y) { return 16; }
         if h.runtime.w > 0 && ui_geometry::contains(h.runtime, x, y) { return 9; }
         if h.image_remove.w > 0 && ui_geometry::contains(h.image_remove, x, y) { return 10; }
         if h.error.w > 0 && ui_geometry::contains(h.error, x, y) { return 11; }
@@ -877,7 +948,7 @@ impl Composer {
         if x >= btn_x && x <= btn_x + 74 && y >= btn_y && y <= btn_y + 32 {
             return .Hand;
         }
-        if y < self.top || x < self.left || x >= btn_x - 42 { return .Default; }
+        if y < self.top || x < self.left || x >= btn_x - 78 { return .Default; }
         i := self.editor.first + ((y - self.top) / 22).u64();
         if i >= self.lines.len() || i >= self.editor.first + self.count { return .Default; }
         .Text

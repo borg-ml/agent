@@ -115,8 +115,15 @@ pub struct Browser {
     pub models: []string = [],
     pub model_providers: []string = [],
     pub models_loading: bool = false,
+    pub dict_state: u8 = 0,
+    pub dict_enabled: bool = false,
+    pub dict_ready: bool = false,
+    dict_rec_id: string = "".to_string(),
+    dict_text: string = "".to_string(),
+    pub dict_since_ms: u64 = 0,
     pub notice: string = "".to_string(),
-    notice_until_ms: u64 = 0,
+    pub notice_started_ms: u64 = 0,
+    pub notice_until_ms: u64 = 0,
     ctrl_id: [16]u8 = [0; 16],
     ctrl_kind: string = "".to_string(),
     ctrl_buf: []u8 = [],
@@ -283,9 +290,51 @@ impl Browser {
     }
 
     pub fn toast(&mut self, msg: &str) {
+        now := net_tunnel::now_ms();
         self.notice = msg.to_string();
-        self.notice_until_ms = net_tunnel::now_ms() + 2600;
+        self.notice_started_ms = now;
+        self.notice_until_ms = now + 2600;
         self.dirty = true;
+    }
+
+    pub fn take_dictation_text(&mut self) -> string {
+        if self.dict_text.len() == 0 { return "".to_string(); }
+        out := self.dict_text.to_string();
+        self.dict_text = "".to_string();
+        out
+    }
+
+    pub fn toggle_dictation(&mut self) {
+        if !self.online || self.conn.failed {
+            self.toast("borgd is offline");
+            return;
+        }
+        if self.dict_state == 1 {
+            if self.dict_rec_id.len() == 0 {
+                self.invoke_control("dictation.cancel", "{}", "dictation.cancel");
+                self.dict_state = 0;
+                self.dict_since_ms = 0;
+                self.toast("Dictation cancelled");
+                return;
+            }
+            rid := Browser::json_escape_str(&self.dict_rec_id);
+            payload := f"{{\"recording_id\":\"{rid}\"}}";
+            if self.invoke_control("dictation.stop", &payload, "dictation.stop") {
+                self.dict_state = 2;
+                self.toast("Transcribing…");
+            }
+            return;
+        }
+        if self.dict_state == 2 {
+            self.toast("Transcribing…");
+            return;
+        }
+        self.dict_rec_id = "".to_string();
+        if self.invoke_control("dictation.start", "{}", "dictation.start") {
+            self.dict_state = 1;
+            self.dict_since_ms = net_tunnel::wall_ms();
+            self.toast("Listening… click Mic to stop");
+        }
     }
 
     pub fn dismiss_error(&mut self) {
@@ -1201,6 +1250,14 @@ impl Browser {
         if Some(uo) := result.get("ultrafast_offered") {
             if Some(ub) := uo.as_bool() { self.ultrafast_offered = ub; }
         }
+        if Some(dv) := result.get("dictation") {
+            if Some(en) := dv.get("enabled") {
+                if Some(eb) := en.as_bool() { self.dict_enabled = eb; }
+            }
+            if Some(rd) := dv.get("ready") {
+                if Some(rb) := rd.as_bool() { self.dict_ready = rb; }
+            }
+        }
         if Some(ac) := result.get("access") {
             if Some(av) := ac.as_i64() {
                 if av != self.access { self.access = av; self.dirty = true; }
@@ -1266,6 +1323,11 @@ impl Browser {
         ok := (doc.get("ok") ?? return).as_bool() ?? false;
         if !ok {
             if kind == "models.list" { self.models_loading = false; }
+            if kind == "dictation.start" || kind == "dictation.stop" || kind == "dictation.cancel" {
+                self.dict_state = 0;
+                self.dict_rec_id = "".to_string();
+                self.dict_since_ms = 0;
+            }
             if Some(ev) := doc.get("error") {
                 if Some(es) := ev.as_str() { self.fail(es); }
             }
@@ -1310,6 +1372,38 @@ impl Browser {
         } else if kind == "session.compact" {
             self.status_due = 0;
             self.toast("Context compacted");
+        } else if kind == "dictation.start" {
+            if self.dict_state == 1 {
+                if Some(res) := doc.get("result") {
+                    if Some(rv) := res.get("recording_id") {
+                        if Some(rs) := rv.as_str() { self.dict_rec_id = rs.to_string(); }
+                    }
+                }
+            }
+            self.dirty = true;
+        } else if kind == "dictation.stop" {
+            self.dict_state = 0;
+            self.dict_rec_id = "".to_string();
+            self.dict_since_ms = 0;
+            if Some(res) := doc.get("result") {
+                if Some(tv) := res.get("text") {
+                    if Some(ts) := tv.as_str() {
+                        trimmed := ts.bytes().trim().to_text_lossy();
+                        if trimmed.len() > 0 {
+                            self.dict_text = trimmed;
+                            self.toast("Dictation inserted");
+                        } else {
+                            self.toast("Nothing transcribed");
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+        } else if kind == "dictation.cancel" {
+            self.dict_state = 0;
+            self.dict_rec_id = "".to_string();
+            self.dict_since_ms = 0;
+            self.dirty = true;
         }
     }
 

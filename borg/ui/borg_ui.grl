@@ -163,7 +163,7 @@ fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32) {
 }
 
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
-    keys: ui_switch::Keys, first: u64, glow: ui_glass::GlowState) -> ui_rows::View {
+    keys: ui_switch::Keys, first: u64, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64) -> ui_rows::View {
     width := w.width;
     height := w.height;
     if search.open { search.refresh(app); }
@@ -182,18 +182,36 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     if (search.open || app.online) && count == 0 {
         w.label(list_x + 18, 112, list_w - 36, if search.open { "No matches" } else { "No local sessions yet." }, MUTED, 14.5, 400.0);
     }
+    // Crisp 85ms critically-damped glide for the active selection card & accent bar
+    if count > 0 && cursor >= list.first && cursor < list.end {
+        if Some(cr) := ui_rows::row(list, cursor) {
+            tgt := (cr.y + 2).f64();
+            if sel_y.* < 0.0 || dt <= 0.0 || (tgt - sel_y.*).abs() > 360.0 {
+                sel_y.* = tgt;
+            } else {
+                ag := (1.0 - (-dt * 30.0).exp()).clamp(0.0, 1.0);
+                sel_y.* = sel_y.* + (tgt - sel_y.*) * ag;
+                if (tgt - sel_y.*).abs() <= 0.6 { sel_y.* = tgt; }
+            }
+            sc_r := rect(cr.x, sel_y.*.round().i64(), cr.w, cr.h - 4);
+            hov_sel := has_ptr && py > 62.0 && ui_geometry::contains(sc_r, px.i64(), py.i64());
+            w.card(sc_r, 14.0, 4.0, 1.0, 0x4a3a42, if hov_sel { 0.42 } else { 0.36 }, 0x3d3037, if hov_sel { 0.42 } else { 0.36 }, 0xffffff, if hov_sel { 0.05 } else { 0.030 });
+            w.card(rect(sc_r.x + 7, sc_r.y + 14, 3, (sc_r.h - 28).max(16)), 1.5, 2.0, 0.0, ACCENT, 1.0, ACCENT, 1.0, 0, 0.0);
+        }
+    } else {
+        sel_y.* = -1.0;
+    }
     for i in list.first..list.end {
         index := if search.open { search.hits[i] } else { i };
         r := ui_rows::row(list, i) ?? continue;
         card_r := rect(r.x, r.y + 2, r.w, r.h - 4);
         hov_row := has_ptr && py > 62.0 && ui_geometry::contains(card_r, px.i64(), py.i64());
-        if i == cursor {
-            w.card(card_r, 14.0, 4.0, 1.0, 0x4a3a42, if hov_row { 0.44 } else { 0.36 }, 0x3d3037, if hov_row { 0.44 } else { 0.36 }, 0xffffff, if hov_row { 0.06 } else { 0.030 });
-            w.card(rect(card_r.x + 7, card_r.y + 14, 3, (card_r.h - 28).max(16)), 1.5, 2.0, 0.0, ACCENT, 1.0, ACCENT, 1.0, 0, 0.0);
-        } else if hov_row {
-            w.card(card_r, 14.0, 4.0, 1.0, 0xffffff, 0.016, 0xffffff, 0.011, 0xffffff, 0.024);
-        } else if i + 1 < list.end && i + 1 != cursor {
-            w.fill_alpha(rect(r.x + 18, r.y + r.h - 1, r.w - 36, 1), 0xffffff, 0.012);
+        if i != cursor {
+            if hov_row {
+                w.card(card_r, 14.0, 4.0, 1.0, 0xffffff, 0.016, 0xffffff, 0.011, 0xffffff, 0.024);
+            } else if i + 1 < list.end && i + 1 != cursor {
+                w.fill_alpha(rect(r.x + 18, r.y + r.h - 1, r.w - 36, 1), 0xffffff, 0.012);
+            }
         }
         if actions {
             item := search.actions[index];
@@ -417,11 +435,19 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut mode_glow := ui_glass::mode_glow();
     mut last_glow_ns := ui_window::ticks();
     mut glow_state := mode_glow.advance(0.0, true);
+    mut list_sel_y: f64 = -1.0;
     loop {
         if !editing && cell.runtime.len() != 0 { cell = ui_composer::new(borg_types::Uuid::nil()); }
         if drafts.len() > 0 { store.observe(drafts[draft].text()); }
         if !app.pump() { return false; }
         // Retire the saved draft on receipt, even if the editor is hidden.
+        if reading && !editing && drafts.len() > draft {
+            dt_txt := app.take_dictation_text();
+            if dt_txt.len() > 0 {
+                drafts[draft].insert_text(&dt_txt);
+                app.dirty = true;
+            }
+        }
         if reading && drafts[draft].sending() && !app.pending {
             delivered := app.error.len() == 0;
             drafts[draft].resolve(delivered);
@@ -649,10 +675,28 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     picker.paint(w, app, chat, height);
                 }
                 if w.present() { terminal.resume_chat(); }
-            } else { list = draw(w, app, &mut search, keys, list.first, glow_state); }
+            } else { list = draw(w, app, &mut search, keys, list.first, glow_state, &mut list_sel_y, dt); }
             app.dirty = false;
         }
-        ms := if batching { 0.i32() } else if reader.moving() || terminal.busy() { app.wait_ms().min(6) } else if mode_glow.active() { app.wait_ms().min(16) } else { app.wait_ms() };
+        // Keep animations silky at 60fps ONLY while actively settling, 0% CPU when idle!
+        mut list_anim := false;
+        if (!reading || search.open) && list_sel_y >= 0.0 {
+            cur_c := if search.open { search.cursor } else { app.cursor };
+            if Some(cr) := ui_rows::row(list, cur_c) {
+                if ((cr.y + 2).f64() - list_sel_y).abs() > 0.6 { list_anim = true; }
+            }
+        }
+        now_ms_a := net_tunnel::now_ms();
+        toast_anim := app.notice.len() > 0 && (now_ms_a.saturating_sub(app.notice_started_ms) < 130 || (app.notice_until_ms > now_ms_a && app.notice_until_ms - now_ms_a < 200));
+        pulse_anim := reading && (app.running || app.dict_state == 1);
+        anim_active := picker.animating() || list_anim || toast_anim || mode_glow.active();
+        if anim_active || reader.moving() { app.dirty = true; }
+        ms := if batching { 0.i32() }
+            else if reader.moving() || terminal.busy() { app.wait_ms().min(6) }
+            else if anim_active { app.wait_ms().min(14) }
+            else if pulse_anim { app.wait_ms().min(33) }
+            else { app.wait_ms() };
+        if pulse_anim && !app.dirty { app.dirty = true; }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
@@ -1320,6 +1364,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                     if h.attach.w > 0 && ui_geometry::contains(h.attach, cx, cy) {
                         w.choose_file();
+                        app.dirty = true;
+                        continue;
+                    }
+                    if h.dictation.w > 0 && ui_geometry::contains(h.dictation, cx, cy) {
+                        app.toggle_dictation();
                         app.dirty = true;
                         continue;
                     }

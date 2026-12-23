@@ -96,6 +96,8 @@ pub struct Reader {
     pub target: u64 = 0,
     block: u64 = 0,
     offset: u64 = 0,
+    row_idx: u64 = 0,
+    jump_since_ns: u64 = 0,
     revision: u64 = 0,
     width: i64 = 0,
     height: i64 = 0,
@@ -696,7 +698,14 @@ fn plain(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Messa
 
 impl Reader {
     pub fn interrupt(&mut self) { self.spring = ui_motion::rest(); }
-    pub fn moving(&self) -> bool { self.spring.active() }
+    pub fn moving(&self) -> bool {
+        if self.spring.active() { return true; }
+        if !self.follow && self.jump_since_ns != 0 {
+            elapsed := ui_window::ticks().saturating_sub(self.jump_since_ns);
+            if elapsed < 140_000_000 { return true; }
+        }
+        false
+    }
 
     pub fn wheel(&mut self, delta: f64, reduced: bool) -> bool {
         if !delta.is_finite() || delta == 0.0 { return false; }
@@ -793,9 +802,13 @@ impl Reader {
             index = si;
             self.shift = if acc > height { acc - height } else { 0 };
         } else {
-            index = 0;
-            for i in batch.len() {
-                if batch[i].start <= self.offset { index = i.i64(); }
+            if self.offset == 0 {
+                index = if batch.len() > 0 { self.row_idx.min(batch.len() - 1).i64() } else { 0 };
+            } else {
+                index = 0;
+                for i in batch.len() {
+                    if batch[i].start <= self.offset { index = i.i64(); }
+                }
             }
         }
 
@@ -901,13 +914,27 @@ impl Reader {
             self.follow = false;
         }
 
-        mut start := index.u64().min(if batch.len() > 0 { batch.len() - 1 } else { 0 });
-        if batch[start].spacer && start + 1 < batch.len() {
-            start += 1;
+        if batch.len() == 0 {
+            self.block = 0;
+            self.offset = 0;
+            self.row_idx = 0;
             self.shift = 0;
+            return;
         }
+        start := index.u64().min(batch.len() - 1);
         self.block = batch[start].block;
         self.offset = batch[start].start;
+        if self.offset == 0 {
+            mut ri: u64 = 0;
+            mut back := start;
+            while back > 0 && batch[back - 1].block == self.block && batch[back - 1].start == 0 {
+                back -= 1;
+                ri += 1;
+            }
+            self.row_idx = ri;
+        } else {
+            self.row_idx = 0;
+        }
 
         // Collect preceding rows (up to ~72px) into self.above and visible rows into self.rows
         mut ab_from := start;
@@ -975,6 +1002,7 @@ impl Reader {
         }
         self.block = block;
         self.offset = 0;
+        self.row_idx = 0;
         self.follow = false;
     }
 
@@ -1123,6 +1151,7 @@ impl Reader {
         self.interrupt();
         self.block = t.view(idx).block_id;
         self.offset = 0;
+        self.row_idx = 0;
         self.shift = 0;
         self.width = 0;
         true
@@ -1197,14 +1226,12 @@ impl Reader {
     }
 
     fn draw_borg_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, app: &ui_sessions::Browser, fade: f64) {
-        // Signature sleek Borg tag (inspired by TUI | borg | model effort)
-        w.card(ui_geometry::Rect { x: left, y: y - 13, w: 3, h: 15 }, 1.5, 2.0, 0.0,
-            0xf28c28, 0.96 * fade, 0xdc6418, 0.96 * fade, 0, 0.0);
+        // Clean Borg squircle tag (no side bar) + model/effort metadata
         bw := w.label_width("borg", 12.0, 650.0) ?? 28;
-        w.card(ui_geometry::Rect { x: left + 6, y: y - 15, w: bw + 14, h: 19 }, 5.0, 3.0, 1.0,
+        w.card(ui_geometry::Rect { x: left, y: y - 15, w: bw + 14, h: 19 }, 5.5, 3.0, 1.0,
             0xf27d24, 0.14 * fade, 0xdc6418, 0.09 * fade, 0xf29a4b, 0.24 * fade);
-        w.label(left + 13, y - 1, bw + 4, "borg", 0xf5b169, 12.0, 650.0);
-        mut cx := left + 6 + bw + 14 + 10;
+        w.label(left + 7, y - 1, bw + 4, "borg", 0xf5b169, 12.0, 650.0);
+        mut cx := left + bw + 14 + 10;
         end_x := left + width;
         if app.model.len() > 0 && cx + 32 < end_x {
             mw := (w.label_width(&app.model, 12.0, 450.0) ?? 72).min(end_x - cx);
@@ -1430,6 +1457,15 @@ impl Reader {
         height := bottom - TOP_Y;
         app.images.prepare(w);
         t := &app.transcript;
+        // Fast-path sub-row pixel scrolling without re-shaping paragraphs!
+        if self.step == 0 && self.px_delta != 0 && !self.follow && self.revision == t.revision &&
+            self.width == width && self.scale == w.scale && self.height == height && self.rows.len() > 0 {
+            np := self.shift + self.px_delta;
+            if np >= 0 && np < self.rows[0].h {
+                self.shift = np;
+                self.px_delta = 0;
+            }
+        }
         if self.step != 0 || self.px_delta != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
             self.rebuild(w, t, width, height);
         }
@@ -1660,16 +1696,25 @@ impl Reader {
             }
         }
 
-        // Floating '↓ Latest' Liquid Glass pill whenever scrolled away from live tail
+        // Floating '↓ Jump to bottom' Liquid Glass pill with crisp 115ms cubic-out entrance
         if !self.follow && bottom > TOP_Y + 60 {
+            if self.jump_since_ns == 0 { self.jump_since_ns = ui_window::ticks(); }
+            t_in := ((ui_window::ticks().saturating_sub(self.jump_since_ns)).f64() / 115_000_000.0).clamp(0.0, 1.0);
+            inv := 1.0 - t_in;
+            ease := 1.0 - inv * inv * inv;
+            rise := ((1.0 - ease) * 6.0).round().i64();
             jlbl := "↓  Jump to bottom";
             jw := (w.label_width(jlbl, 12.0, 560.0) ?? 108) + 24;
-            jr := ui_geometry::Rect { x: (span - jw) / 2, y: bottom - 34, w: jw, h: 26 };
+            jr := ui_geometry::Rect { x: (span - jw) / 2, y: bottom - 34 + rise, w: jw, h: 26 };
             self.jump_rect = jr;
             jhov := has_ptr && ui_geometry::contains(jr, ptr_x.i64(), ptr_y.i64());
-            w.pill(jr, 0x1e171c, if jhov { 0.92 } else { 0.84 }, 0x161115, if jhov { 0.92 } else { 0.84 }, 0xf29a4b, if jhov { 0.72 } else { 0.40 });
+            w.pill(jr, 0x1e171c, (if jhov { 0.92 } else { 0.84 }) * ease, 0x161115, (if jhov { 0.92 } else { 0.84 }) * ease, 0xf29a4b, (if jhov { 0.72 } else { 0.40 }) * ease);
+            w.set_text_alpha(ease);
             w.label(jr.x + 12, jr.y + 17, jw - 16, jlbl, if jhov { 0xfaf4f1 } else { 0xf2b980 }, 12.0, 560.0);
+            w.set_text_alpha(1.0);
             w.describe(.Button, "Jump to bottom", "", false, jr.x, jr.y, jr.w, jr.h);
+        } else {
+            self.jump_since_ns = 0;
         }
     }
 }

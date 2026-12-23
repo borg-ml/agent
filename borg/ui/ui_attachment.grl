@@ -137,14 +137,14 @@ fn fits(data: &[u8], jpeg: bool) -> bool {
 }
 
 // Keep only pixels: do not upload paths, EXIF or arbitrary trailing bytes.
-pub fn load(path: &[u8]) -> Image? {
-    bytes := local(path);
+pub fn load_bytes(bytes: &[u8]) -> Image? {
+    if bytes.len() == 0 || bytes.len() > LIMIT { return None; }
     jpeg := bytes.starts_with(b"\xff\xd8\xff") && bytes.ends_with(b"\xff\xd9");
     if !jpeg && !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.ends_with(b"IEND\xaeB\x60\x82")) { return None; }
-    if !fits(&bytes, jpeg) { return None; }
+    if !fits(bytes, jpeg) { return None; }
     unsafe {
         mut img: ffi_media::BorgImg;
-        if ffi_media::borg_img_decode(&bytes, &mut img) != 0 { return None; }
+        if ffi_media::borg_img_decode(bytes, &mut img) != 0 { return None; }
         defer ffi_media::borg_img_free(&mut img);
         if img.width.u64() * img.height.u64() > 16000000 { return None; }
         mut buf: ffi_media::BorgBuf;
@@ -154,4 +154,9 @@ pub fn load(path: &[u8]) -> Image? {
         if buf.len == 0 || buf.len > LIMIT { return None; }
         Some(Image { bytes: buf.data.to_vec<u8>(buf.len), width: img.width, height: img.height, jpeg })
     }
+}
+
+pub fn load(path: &[u8]) -> Image? {
+    bytes := local(path);
+    load_bytes(&bytes)
 }
