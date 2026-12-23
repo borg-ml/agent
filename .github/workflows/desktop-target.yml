@@ -14,19 +14,27 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
-      - name: Read the pinned Grail commit
-        id: grail
-        run: echo "commit=$(cat borg/.grail-toolchain)" >> "$GITHUB_OUTPUT"
+      - name: Read pinned Grail and grail-ui commits
+        id: pins
+        run: |
+          echo "grail=$(cat borg/.grail-toolchain)" >> "$GITHUB_OUTPUT"
+          echo "grail_ui=$(cat borg/.grail-ui-commit)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: graillang/grail
-          ref: ${{ steps.grail.outputs.commit }}
+          ref: ${{ steps.pins.outputs.grail }}
           path: .grail
-      - name: Build the desktop CLI, daemon and relay
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: sashaduke/grail-ui
+          ref: ${{ steps.pins.outputs.grail_ui }}
+          path: .grail-ui
+      - name: Build the desktop CLI, GUI, daemon and relay
         run: |
           sudo apt-get update
           sudo apt-get install -y clang llvm lld
           export GRAIL_HOME="$PWD/.grail"
+          export GRAIL_UI_DIR="$PWD/.grail-ui"
           GRAIL_BIN=$(cd .grail && bun tools/native.mjs build | tail -n1)
           export GRAIL_BIN
           bash tools/desktop/codegen.sh '${{ inputs.code }}' objects
@@ -43,6 +51,22 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Read pinned Grail and grail-ui commits
+        id: pins
+        shell: bash
+        run: |
+          echo "grail=$(cat borg/.grail-toolchain)" >> "$GITHUB_OUTPUT"
+          echo "grail_ui=$(cat borg/.grail-ui-commit)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: graillang/grail
+          ref: ${{ steps.pins.outputs.grail }}
+          path: .grail
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: sashaduke/grail-ui
+          ref: ${{ steps.pins.outputs.grail_ui }}
+          path: .grail-ui
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: code-${{ inputs.code }}
@@ -54,12 +78,13 @@ jobs:
           # Intel runners ship compatible kegs but no longer get new bottles.
           HOMEBREW_NO_INSTALL_UPGRADE: '1'
         run: |
-          brew install openssl@3 sqlite zstd libpng jpeg-turbo webp giflib
+          brew install openssl@3 sqlite zstd libpng jpeg-turbo webp giflib harfbuzz molten-vk vulkan-headers
           bash native/build-macos.sh
           mkdir -p stage/bin
           for name in borg borgd borg-relay; do
             bash native/dist/link-macos.sh -o "stage/bin/$name" "objects/$name.o"
           done
+          bash native/dist/link-macos-ui.sh -o stage/bin/borg-ui objects/borg-ui.o
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         if: runner.os == 'Windows'
         with:
@@ -70,7 +95,7 @@ jobs:
         shell: msys2 {0}
         run: |
           set -eu
-          pacman -S --needed --noconfirm "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib}
+          pacman -S --needed --noconfirm "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib,harfbuzz,vulkan-headers}
           mkdir -p stage/bin
           cp objects/*.exe stage/bin/
           bash native/build-windows.sh stage/bin

@@ -4,6 +4,7 @@ use ui_window;
 use ui_geometry;
 use tui_term;
 
+@if target.os == .linux {
 // libvterm 0.3, Linux LP64. Reading cells never installs an OSC handler,
 // title callback or selection/clipboard bridge.
 $c struct Cell {
@@ -255,4 +256,29 @@ impl Screen {
             }
         }
     }
+}
+
+}
+
+@if target.os != .linux {
+pub struct Screen {
+    pub cols: u64 = 80,
+    pub rows: u64 = 24,
+    pub dragging: bool = false
+}
+pub fn open(_rows: u64, _cols: u64) -> Screen? { None }
+impl Screen {
+    pub fn clear_selection(&mut self) { self.dragging = false; }
+    pub fn point(&mut self, _x: i64, _y: i64, _start: bool) {}
+    pub fn copy(&self) {}
+    pub fn resize(&mut self, _rows: u64, _cols: u64) {}
+    pub fn close(&mut self) {}
+    pub fn feed(&mut self, _data: &[u8]) {}
+    pub fn offset(&self) -> u64 { 0 }
+    pub fn backlog(&self) -> u64 { 0 }
+    pub fn scroll(&mut self, _rows: i64) {}
+    pub fn key(&mut self, _code: u32, _mods: u32) {}
+    pub fn drain(&mut self) -> []u8 { [] }
+    pub fn paint(&self, _w: &mut ui_window::Window, _show_cursor: bool) {}
+}
 }

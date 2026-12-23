@@ -42,7 +42,7 @@ try {
 
     # The root borg.exe is a bootstrapper, not the CLI. Never unpack arbitrary paths.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $files = @('share/borg/python/borg_worker.py','share/borg/python/borg_sdk.py','share/borg/python/protocol.py','share/borg/python/borg_worker_bun.js','bin/borg-relay.exe','bin/borgd.exe','bin/borg-cli.exe')
+    $files = @('share/borg/python/borg_worker.py','share/borg/python/borg_sdk.py','share/borg/python/protocol.py','share/borg/python/borg_worker_bun.js','bin/borg-relay.exe','bin/borg-ui.exe','bin/borgd.exe','bin/borg-cli.exe')
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
         $entries = @{}
@@ -68,6 +68,7 @@ try {
     $files[-1] = 'bin/borg.exe'
     Check-Version 'borg'
     Check-Version 'borgd'
+    Check-Version 'borg-ui'
 
     # Rename rather than overwrite mapped images. Reap previous backups once no longer in use.
     foreach ($file in $files) {
@@ -170,7 +171,8 @@ get 268435456 \"$asset\"
 # Validate the published checksum against the fixed, locally chosen file name.
 awk -v asset=\"$asset\" 'NR==1 && NF==2 && length($1)==64 && $1 !~ /[^0-9a-fA-F]/ && ($2==asset || $2==\"*\" asset) { print tolower($1) \"  \" asset; good=1 } END { if (!good || NR!=1) exit 1 }' \"$asset.sha256\" > checksum
 if command -v sha256sum >/dev/null 2>&1; then sha256sum -c checksum; else shasum -a 256 -c checksum; fi
-for file do
+dylibs=$(tar -tzf \"$asset\" | awk '$0 ~ \"^bin/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\\.dylib$\"')
+for file in $dylibs \"$@\"; do
     mkdir -p \"stage/${file%/*}\"
     tar -xOzf \"$asset\" \"$file\" > \"stage/$file\"
     test -s \"stage/$file\"
@@ -182,13 +184,13 @@ if [ -x stage/bin/borg-ui ]; then
     case \"$(stage/bin/borg-ui --version)\" in \"borg-ui ${tag#v}\"|\"borg-ui ${tag#v} \"*) ;; *) echo 'downloaded borg-ui has the wrong version' >&2; exit 1 ;; esac
 fi
 # Check every destination before changing any file. Swap the daemon and CLI last.
-for file do
+for file in $dylibs \"$@\"; do
     dest=\"$prefix/$file\"
     mkdir -p \"${dest%/*}\"
     test -w \"${dest%/*}\"
     if [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; then echo \"not a file: $dest\" >&2; exit 1; fi
 done
-for file do mv -f \"stage/$file\" \"$prefix/$file\"; done
+for file in $dylibs \"$@\"; do mv -f \"stage/$file\" \"$prefix/$file\"; done
 ln -sf borg \"$prefix/bin/borg-tui\"
 if [ -d \"$prefix/share/applications\" ]; then
     update-desktop-database \"$prefix/share/applications\" >/dev/null 2>&1 || true
@@ -209,6 +211,9 @@ fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
     args.push(b"share/borg/python/protocol.py".to_vec());
     args.push(b"share/borg/python/borg_worker_bun.js".to_vec());
     args.push(b"bin/borg-relay".to_vec());
+    if triple.ends_with(b"-apple-darwin") {
+        args.push(b"bin/borg-ui".to_vec());
+    }
     if linux {
         args.push(b"share/applications/borg-ui.desktop".to_vec());
         args.push(b"share/icons/hicolor/512x512/apps/borg-ui.png".to_vec());

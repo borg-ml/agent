@@ -52,9 +52,15 @@ def wrapper(match):
     return f'pub fn {name}({params}){result} {{ {setup}unsafe {{ {call} }} }}'
 
 
-main = src / 'bin/borg_main.grl'
-main.write_text(re.sub(r'(ffi_client::borg_client_new(?:_pairing)?\()cfgc,',
-                       r'\1&cfgc,', main.read_text()))
+for root in sys.argv[1:]:
+    for grl in Path(root).rglob('*.grl'):
+        if grl.is_symlink():
+            continue
+        txt = grl.read_text()
+        updated = re.sub(r'(ffi_client::borg_client_new(?:_pairing)?\()([A-Za-z_][A-Za-z0-9_]*),',
+                         r'\1&\2,', txt)
+        if updated != txt:
+            grl.write_text(updated)
 bindings = re.sub(r'pub extern "C" lib "borg_client" fn (\w+)\(([^)]*)\)([^;]*);',
                   wrapper, ffi.read_text())
 ffi.write_text(bindings.replace('extern "C" lib "borg_client";',

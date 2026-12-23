@@ -41,7 +41,7 @@ extern "C" lib "grail_wl" fn gui_wl_pointer_y(w: u64) -> f32;
 extern "C" lib "grail_wl" fn gui_wl_last_text(w: u64) -> CStr;
 extern "C" lib "grail_wl" fn gui_wl_set_title(w: u64, title: CStr);
 extern "C" lib "grail_wl" fn gui_wl_set_cursor(w: u64, shape: i32);
-extern "C" lib "grail_wl" fn gui_wl_set_text_input(w: u64, enabled: i32, x: i32, y: i32, width: i32, height: i32, surrounding: CStr, cursor: i32, anchor: i32);
+extern "C" lib "grail_wl" fn gui_wl_set_text_input(w: u64, enabled: i32, x: i32, y: i32, width: i32, height: i32);
 extern "C" lib "grail_wl" fn gui_wl_clipboard_get(w: u64, out: CMutPtr, cap: u64) -> u64;
 extern "C" lib "grail_wl" fn gui_wl_clipboard_has_image(w: u64) -> i32;
 extern "C" lib "grail_wl" fn gui_wl_clipboard_get_image(w: u64, out: CMutPtr, cap: u64, is_jpeg: CMutPtr) -> u64;
@@ -96,22 +96,132 @@ extern "C" lib "grail_ui_vk" fn gui_vk_atlas_gen(vk: u64, page: u32) -> u32;
 extern "C" lib "grail_ui_vk" fn gui_vk_atlas_touch(vk: u64, page: u32);
 extern "C" lib "grail_ui_vk" fn gui_vk_atlas_clear(vk: u64);
 extern "C" lib "grail_ui_vk" fn gui_vk_begin_frame(vk: u64, r: f32, g: f32, b: f32, a: f32);
-extern "C" lib "grail_ui_vk" fn gui_vk_push_rect(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, radius: f32, squircle_n: f32, border_px: f32, top_rgb: u32, top_a: f32, bot_rgb: u32, bot_a: f32, brd_rgb: u32, brd_a: f32);
+$c struct VkRectDesc {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    radius: f32,
+    squircle_n: f32,
+    border_px: f32,
+    top_rgb: u32,
+    top_a: f32,
+    bot_rgb: u32,
+    bot_a: f32,
+    brd_rgb: u32,
+    brd_a: f32
+}
+extern "C" lib "grail_ui_vk" as "gui_vk_push_rect" fn vk_push_rect(vk: u64, layer: i32, desc: &mut VkRectDesc);
+fn gui_vk_push_rect(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, radius: f32, squircle_n: f32, border_px: f32, top_rgb: u32, top_a: f32, bot_rgb: u32, bot_a: f32, brd_rgb: u32, brd_a: f32) {
+    mut d := VkRectDesc { x, y, w, h, cx, cy, cw, ch, radius, squircle_n, border_px, top_rgb, top_a, bot_rgb, bot_a, brd_rgb, brd_a };
+    unsafe { vk_push_rect(vk, layer, &mut d); }
+}
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glow(vk: u64, x: f32, y: f32, w: f32, h: f32, primary_rgb: u32, secondary_rgb: u32, intensity: f32, height_frac: f32, rim_strength: f32, focus_x: f32);
-extern "C" lib "grail_ui_vk" fn gui_vk_push_spinner(vk: u64, layer: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, phase_rad: f32);
-extern "C" lib "grail_ui_vk" fn gui_vk_push_icon(vk: u64, layer: i32, icon_kind: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, extra0: f32);
-extern "C" lib "grail_ui_vk" fn gui_vk_push_glyph(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, u0: f32, v0: f32, u1: f32, v1: f32, tex_id: u32, tint_rgb: u32, tint_a: f32, is_color: i32, nearest: i32);
-extern "C" lib "grail_ui_vk" fn gui_vk_push_glyph_sweep(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, u0: f32, v0: f32, u1: f32, v1: f32, tex_id: u32, tint_rgb: u32, tint_a: f32, nearest: i32, sweep_mode: i32, sweep_center_x: f32, sweep_half_px: f32, mid_rgb: u32, peak_rgb: u32);
+$c struct VkSpinnerDesc {
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_px: f32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+    rgb: u32,
+    alpha: f32,
+    phase_rad: f32
+}
+extern "C" lib "grail_ui_vk" as "gui_vk_push_spinner" fn vk_push_spinner(vk: u64, layer: i32, desc: &mut VkSpinnerDesc);
+fn gui_vk_push_spinner(vk: u64, layer: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, phase_rad: f32) {
+    mut d := VkSpinnerDesc { cx, cy, radius, stroke_px, clip_x, clip_y, clip_w, clip_h, rgb, alpha, phase_rad };
+    unsafe { vk_push_spinner(vk, layer, &mut d); }
+}
+$c struct VkIconDesc {
+    icon_kind: i32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_px: f32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+    rgb: u32,
+    alpha: f32,
+    extra0: f32
+}
+extern "C" lib "grail_ui_vk" as "gui_vk_push_icon" fn vk_push_icon(vk: u64, layer: i32, desc: &mut VkIconDesc);
+fn gui_vk_push_icon(vk: u64, layer: i32, icon_kind: i32, cx: f32, cy: f32, radius: f32, stroke_px: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, rgb: u32, alpha: f32, extra0: f32) {
+    mut d := VkIconDesc { icon_kind, cx, cy, radius, stroke_px, clip_x, clip_y, clip_w, clip_h, rgb, alpha, extra0 };
+    unsafe { vk_push_icon(vk, layer, &mut d); }
+}
+$c struct VkGlyphDesc {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tex_id: u32,
+    tint_rgb: u32,
+    tint_a: f32,
+    is_color: i32,
+    nearest: i32
+}
+extern "C" lib "grail_ui_vk" as "gui_vk_push_glyph" fn vk_push_glyph(vk: u64, layer: i32, desc: &mut VkGlyphDesc);
+fn gui_vk_push_glyph(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, u0: f32, v0: f32, u1: f32, v1: f32, tex_id: u32, tint_rgb: u32, tint_a: f32, is_color: i32, nearest: i32) {
+    mut d := VkGlyphDesc { x, y, w, h, cx, cy, cw, ch, u0, v0, u1, v1, tex_id, tint_rgb, tint_a, is_color, nearest };
+    unsafe { vk_push_glyph(vk, layer, &mut d); }
+}
+$c struct VkGlyphSweepDesc {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tex_id: u32,
+    tint_rgb: u32,
+    tint_a: f32,
+    nearest: i32,
+    sweep_mode: i32,
+    sweep_center_x: f32,
+    sweep_half_px: f32,
+    mid_rgb: u32,
+    peak_rgb: u32
+}
+extern "C" lib "grail_ui_vk" as "gui_vk_push_glyph_sweep" fn vk_push_glyph_sweep(vk: u64, layer: i32, desc: &mut VkGlyphSweepDesc);
+fn gui_vk_push_glyph_sweep(vk: u64, layer: i32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, cw: f32, ch: f32, u0: f32, v0: f32, u1: f32, v1: f32, tex_id: u32, tint_rgb: u32, tint_a: f32, nearest: i32, sweep_mode: i32, sweep_center_x: f32, sweep_half_px: f32, mid_rgb: u32, peak_rgb: u32) {
+    mut d := VkGlyphSweepDesc { x, y, w, h, cx, cy, cw, ch, u0, v0, u1, v1, tex_id, tint_rgb, tint_a, nearest, sweep_mode, sweep_center_x, sweep_half_px, mid_rgb, peak_rgb };
+    unsafe { vk_push_glyph_sweep(vk, layer, &mut d); }
+}
 extern "C" lib "grail_ui_vk" fn gui_vk_push_glass(vk: u64, desc: &mut VkGlassDesc);
 extern "C" lib "grail_ui_vk" fn gui_vk_push_damage(vk: u64, x: i32, y: i32, w: u32, h: u32);
 extern "C" lib "grail_ui_vk" fn gui_vk_end_frame(vk: u64) -> i32;
 
 // Link transitive native libraries required by libgrail_ui_vk and libgrail_wl
 extern "C" lib "grail_graphics" fn gr_device_destroy(dev: u64);
-extern "C" lib "wayland-client" fn wl_display_flush(d: u64) -> i32;
-extern "C" lib "xkbcommon" fn xkb_context_unref(c: u64);
-extern "C" lib "dl" fn dlclose(h: u64) -> i32;
-extern "C" lib "m" fn sqrtf(x: f32) -> f32;
+@if target.os == .linux {
+    extern "C" lib "wayland-client" fn wl_display_flush(d: u64) -> i32;
+    extern "C" lib "xkbcommon" fn xkb_context_unref(c: u64);
+    extern "C" lib "dl" fn dlclose(h: u64) -> i32;
+    extern "C" lib "m" fn sqrtf(x: f32) -> f32;
+}
 
 // Event wire-compatible with borg/ui's existing key/pointer/IME/drop handlers.
 $c pub struct Event {
@@ -370,7 +480,19 @@ fn env_falsy(name: &str) -> bool {
 fn face() -> []u8 {
     path := host::env("BORG_UI_FONT");
     if path.len() > 0 { return ui_fonts::read(&path); }
-    for p in ["/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"] {
+    for p in [
+        "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Geneva.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/calibri.ttf",
+        "C:/Windows/Fonts/tahoma.ttf"
+    ] {
         data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
@@ -380,7 +502,16 @@ fn face() -> []u8 {
 fn alternate() -> []u8 {
     path := host::env("BORG_UI_FALLBACK");
     if path.len() > 0 { return ui_fonts::read(&path); }
-    for p in ["/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"] {
+    for p in [
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/YuGothR.ttc",
+        "C:/Windows/Fonts/malgun.ttf"
+    ] {
         data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
@@ -461,7 +592,12 @@ pub fn pictographs(text: &[u8]) -> bool {
 fn emoji_face() -> []u8 {
     path := host::env("BORG_UI_EMOJI");
     if path.len() > 0 { return ui_fonts::read(&path); }
-    for p in ["/usr/share/fonts/noto/NotoColorEmoji.ttf", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"] {
+    for p in [
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/System/Library/Fonts/Apple Color Emoji.ttc",
+        "C:/Windows/Fonts/seguiemj.ttf"
+    ] {
         data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
@@ -471,8 +607,16 @@ fn emoji_face() -> []u8 {
 fn rtl_face() -> []u8 {
     path := host::env("BORG_UI_RTL");
     if path.len() > 0 { return ui_fonts::read(&path); }
-    for p in ["/usr/share/fonts/noto/NotoSansArabic-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"] {
+    for p in [
+        "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/GeezaPro.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf"
+    ] {
         data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
@@ -482,7 +626,19 @@ fn rtl_face() -> []u8 {
 fn monospace(font: &[u8]) -> []u8 {
     path := host::env("BORG_UI_MONO");
     if path.len() > 0 { return ui_fonts::read(&path); }
-    for p in ["/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"] {
+    for p in [
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        "/System/Library/Fonts/Monaco.ttf",
+        "C:/Windows/Fonts/cascadiamono.ttf",
+        "C:/Windows/Fonts/consola.ttf",
+        "C:/Windows/Fonts/lucon.ttf",
+        "C:/Windows/Fonts/cour.ttf"
+    ] {
         data := ui_fonts::read(p.bytes());
         if data.len() > 0 { return data; }
     }
@@ -552,7 +708,7 @@ impl Window {
     pub fn typing(&mut self, on: bool) {
         self.typing_on = on;
         unsafe {
-            gui_wl_set_text_input(self.wl, if on { 1 } else { 0 }, 0, 0, 0, 0, b"\0".cstr(), 0, 0);
+            gui_wl_set_text_input(self.wl, if on { 1 } else { 0 }, 0, 0, 0, 0);
         }
     }
 
@@ -583,7 +739,7 @@ impl Window {
     pub fn input_area(&self, x: i64, y: i64, width: i64, cursor: i64) {
         if !self.typing_on { return; }
         unsafe {
-            gui_wl_set_text_input(self.wl, 1, (x + cursor).i32(), y.i32(), 2, 22, b"\0".cstr(), 0, 0);
+            gui_wl_set_text_input(self.wl, 1, (x + cursor).i32(), y.i32(), 2, 22);
         }
     }
 

@@ -40,7 +40,7 @@ fn help() {
 
 Usage:
   borg                            open the Borg GUI on Wayland (falls back to TUI)
-  borg ui | borg-ui               open the native Wayland + Vulkan Liquid Glass GUI
+  borg ui | borg-ui               open the native Vulkan Liquid Glass GUI
   borg tui | borg-tui [PROMPT]    open the terminal UI (and send PROMPT)
   borg resume [UUID]              resume the latest session (or a specific UUID)
   borg --session <uuid>           open a session
@@ -4291,11 +4291,18 @@ fn main() -> u64 {
         }
         return run_sibling("borg-ui", args[1..]);
     }
-    // Plain `borg` opens the native desktop GUI (`borg-ui`) when a Wayland session is available;
+    // Plain `borg` opens the native desktop GUI (`borg-ui`) when a local desktop session is available;
     // `borg-tui` (or `borg tui` / headless SSH) opens the terminal UI.
     if !invoked_tui && (args.len() == 0) && fs::exists(&borg_paths::sibling("borg-ui")) {
-        has_wl := match env::var("WAYLAND_DISPLAY") { Some(v) => v.len() > 0, None => false };
-        if has_wl {
+        mut has_gui := false;
+        @if target.os == .linux {
+            has_gui = match env::var("WAYLAND_DISPLAY") { Some(v) => v.len() > 0, None => false };
+        }
+        @if target.os != .linux {
+            has_ssh := match env::var("SSH_CONNECTION") { Some(v) => v.len() > 0, None => false };
+            has_gui = !has_ssh;
+        }
+        if has_gui {
             if !ensure_borgd_ready("borg") {
                 return 1;
             }

@@ -434,7 +434,10 @@ def main(target):
     workers.mkdir(parents=True)
     for name in ('borg_worker.py', 'borg_sdk.py', 'protocol.py', 'borg_worker_bun.js'):
         shutil.copyfile(Path('python') / name, workers / name)
-    for name in ('borg', 'borgd', 'borg-relay'):
+    bins = ['borg', 'borgd', 'borg-relay']
+    if (stage / 'bin' / ('borg-ui' + suffix)).is_file():
+        bins.append('borg-ui')
+    for name in bins:
         actual = run(stage / 'bin' / (name + suffix), '--version')
         if actual.split()[:2] != [name, version]:
             raise SystemExit(f'wrong {name} build: {actual}')

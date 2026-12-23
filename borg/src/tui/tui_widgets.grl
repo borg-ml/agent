@@ -3459,7 +3459,7 @@ fn draw_dictation_button(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state
 // white near the crest. `phase` is the time into the sweep interval; None draws it at rest. The
 // lift is 0.8 × ½(1 + cos(π·d/3)) at crest distance d, which is 8, 6, 2 and 0 tenths.
 pub fn ultrathink_color(letter: u64, letters: u64, phase: u64?) -> tui_term::Color {
-    base := tui_chrome::RAINBOW[letter % 7];
+    base := tui_chrome::rainbow(letter);
     mut tenths: u64 = 0;
     match &phase {
         Some(p) => {

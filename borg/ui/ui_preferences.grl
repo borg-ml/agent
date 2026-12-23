@@ -1,38 +1,46 @@
 module ui_preferences;
 use host;
 
-// Read desktop settings once, before the first layout. A minimal desktop
-// may not have the GNOME schema (g_settings_new alone would abort).
-extern "C" lib "gio-2.0" fn g_settings_schema_source_get_default() -> u64;
-extern "C" lib "gio-2.0" fn g_settings_schema_source_lookup(source: u64, name: CStr, recursive: i32) -> u64;
-extern "C" lib "gio-2.0" fn g_settings_schema_has_key(schema: u64, key: CStr) -> i32;
-extern "C" lib "gio-2.0" fn g_settings_schema_unref(schema: u64);
-extern "C" lib "gio-2.0" fn g_settings_new_full(schema: u64, backend: u64, path: u64) -> u64;
-extern "C" lib "gio-2.0" fn g_settings_get_boolean(settings: u64, key: CStr) -> i32;
-extern "C" lib "gio-2.0" fn g_settings_get_double(settings: u64, key: CStr) -> f64;
-extern "C" lib "gobject-2.0" fn g_object_unref(obj: u64);
-
 $copy pub struct Preferences { pub reduced: bool, pub zoom: f64 = 1.0 }
 
-pub fn read() -> Preferences {
-    mut p := Preferences { reduced: host::env("BORG_UI_REDUCED_MOTION") == "1", .. };
-    unsafe {
-        source := g_settings_schema_source_get_default();
-        if source == 0 { return p; }
-        schema := g_settings_schema_source_lookup(source, "org.gnome.desktop.interface\0".cstr(), 1);
-        if schema == 0 { return p; }
-        settings := g_settings_new_full(schema, 0, 0);
-        if settings != 0 {
-            if g_settings_schema_has_key(schema, "enable-animations\0".cstr()) != 0 {
-                p.reduced = p.reduced || g_settings_get_boolean(settings, "enable-animations\0".cstr()) == 0;
+@if target.os == .linux {
+    // Read desktop settings once, before the first layout. A minimal desktop
+    // may not have the GNOME schema (g_settings_new alone would abort).
+    extern "C" lib "gio-2.0" fn g_settings_schema_source_get_default() -> u64;
+    extern "C" lib "gio-2.0" fn g_settings_schema_source_lookup(source: u64, name: CStr, recursive: i32) -> u64;
+    extern "C" lib "gio-2.0" fn g_settings_schema_has_key(schema: u64, key: CStr) -> i32;
+    extern "C" lib "gio-2.0" fn g_settings_schema_unref(schema: u64);
+    extern "C" lib "gio-2.0" fn g_settings_new_full(schema: u64, backend: u64, path: u64) -> u64;
+    extern "C" lib "gio-2.0" fn g_settings_get_boolean(settings: u64, key: CStr) -> i32;
+    extern "C" lib "gio-2.0" fn g_settings_get_double(settings: u64, key: CStr) -> f64;
+    extern "C" lib "gobject-2.0" fn g_object_unref(obj: u64);
+
+    pub fn read() -> Preferences {
+        mut p := Preferences { reduced: host::env("BORG_UI_REDUCED_MOTION") == "1", .. };
+        unsafe {
+            source := g_settings_schema_source_get_default();
+            if source == 0 { return p; }
+            schema := g_settings_schema_source_lookup(source, "org.gnome.desktop.interface\0".cstr(), 1);
+            if schema == 0 { return p; }
+            settings := g_settings_new_full(schema, 0, 0);
+            if settings != 0 {
+                if g_settings_schema_has_key(schema, "enable-animations\0".cstr()) != 0 {
+                    p.reduced = p.reduced || g_settings_get_boolean(settings, "enable-animations\0".cstr()) == 0;
+                }
+                if g_settings_schema_has_key(schema, "text-scaling-factor\0".cstr()) != 0 {
+                    z := g_settings_get_double(settings, "text-scaling-factor\0".cstr());
+                    if z.is_finite() { p.zoom = z.clamp(0.5, 3.0); }
+                }
+                g_object_unref(settings);
             }
-            if g_settings_schema_has_key(schema, "text-scaling-factor\0".cstr()) != 0 {
-                z := g_settings_get_double(settings, "text-scaling-factor\0".cstr());
-                if z.is_finite() { p.zoom = z.clamp(0.5, 3.0); }
-            }
-            g_object_unref(settings);
+            g_settings_schema_unref(schema);
         }
-        g_settings_schema_unref(schema);
+        p
     }
-    p
+}
+
+@if target.os != .linux {
+    pub fn read() -> Preferences {
+        Preferences { reduced: host::env("BORG_UI_REDUCED_MOTION") == "1", .. }
+    }
 }

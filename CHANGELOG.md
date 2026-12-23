@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.8)
+- `borg-ui` builds for macOS (Cocoa and Metal through a bundled MoltenVK) and Windows (Win32 and Vulkan), and ships in those desktop packages. `borg` opens it by default there, as on Linux.
 - `borg-ui`'s model picker is now the TUI's: a centered menu with one section per provider (Claude and Gemini included, which it used to miss), connected markers, custom and pinned models, the same fuzzy filter ("openrouter opus") and the same keys. Both build their list from the shared `tui_models.grl`. Effort, speed and access popovers take the TUI's number and wrap-around keys too.
 - Redesigned `borg-ui`'s Accounts & usage screen: every provider in a sidebar with its status, a card per login with quota bars and reset times, and buttons for sign-in, adding keys, switching, redeeming, removing and custom providers. Settings → Providers opens it directly.
 - Fixed the session list showing "No messages yet" for every session after `borgd` restarts: the latest prompt and reply are read back from the journal. `borg-ui` shows the last reply on each row, longer previews without Markdown marks, and leaves out sessions that were never used.

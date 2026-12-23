@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # MSYS2 UCRT64 or CLANGARM64:
-#   pacman -S --needed "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib}
+#   pacman -S --needed "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib,harfbuzz,vulkan-headers}
 #   bash native/build-windows.sh <directory containing Grail executables>
 # borg_client.grl is part of the Grail build, not a separate C library.
 set -euo pipefail
@@ -17,6 +17,7 @@ esac
 mkdir -p -- "$1"
 out=$(cd -- "$1" && pwd)
 cd "$(dirname "$0")"
+repo_root=$(cd .. && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -44,6 +45,38 @@ cp "$MINGW_PREFIX"/bin/libsqlite3-*.dll "$tmp/sqlite3.dll"
 "${tools}dlltool" -m "$machine" -D sqlite3.dll -d "$tmp/sqlite.def" -l "$tmp/sqlite.a"
 dll borg_store borg_store/borg_store.c "$tmp/sqlite.a" -lzstd -lcrypto -lwinpthread
 
+# Build native Liquid Glass UI DLLs (Win32 + Vulkan) when grail-ui & grail/graphics are present.
+gui_dir=${GRAIL_UI_DIR:-$repo_root/.grail-ui}
+grail_dir=${GRAIL_HOME:-$repo_root/.grail}
+if [[ -f $gui_dir/win32/grail_win32.c && -d $grail_dir/graphics ]]; then
+    gfx_stage=$tmp/graphics
+    cp -RL "$grail_dir/graphics" "$gfx_stage"
+    patch -d "$gfx_stage" -p1 < "$gui_dir/gpu/grail_graphics_crossplatform.patch"
+
+    echo "Building grail_graphics.dll"
+    "${CC:-$cc}" -std=c11 -O2 -Wall -Wextra -shared -Wl,--export-all-symbols \
+        -Wl,--out-implib,"$tmp/libgrail_graphics.dll.a" \
+        -I"$gfx_stage/include" \
+        -o "$tmp/grail_graphics.dll" \
+        "$gfx_stage"/src/{grail_core,grail_reflect,grail_wire,grail_shader_library,grail_vk_common,grail_vk_probe,grail_vulkan,grail_d3d12,grail_graph,grail_sdl,grail_null,grail_null_window}.c \
+        -ld3d12 -ldxgi
+
+    dll grail_ui_vk -I"$gui_dir/gpu" -I"$gfx_stage/include" \
+        "$gui_dir/gpu/grail_ui_vk.c" "$tmp/libgrail_graphics.dll.a" -lm
+
+    dll grail_wl -I"$gui_dir/wayland" \
+        "$gui_dir/win32/grail_win32.c" \
+        -luser32 -lgdi32 -ldwmapi -limm32 -lcomdlg32 -lshell32 -lole32
+
+    for hbdll in libharfbuzz-0.dll libharfbuzz-raster-0.dll; do
+        if [[ ! -f $MINGW_PREFIX/bin/$hbdll ]]; then
+            echo "missing $MINGW_PREFIX/bin/$hbdll" >&2
+            exit 1
+        fi
+        cp "$MINGW_PREFIX/bin/$hbdll" "$tmp/"
+    done
+fi
+
 # Follow the PE import table, including indirect dependencies such as zlib,
 # without shipping system DLLs or relying on the user's PATH.
 copy_deps() {
@@ -61,4 +94,5 @@ copy_deps() {
     done <<< "$imports"
 }
 for file in "$tmp"/*.dll; do copy_deps "$file"; done
+for exe in "$out"/*.exe; do [[ -f $exe ]] && copy_deps "$exe"; done
 cp "$tmp"/*.dll "$out/"

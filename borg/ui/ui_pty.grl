@@ -5,6 +5,7 @@ use ffi_sys;
 use process;
 use time;
 
+@if target.os == .linux {
 // Linux/glibc. Aligned opaque storage for the libc-owned spawn objects.
 $c struct Actions { storage: [16]u64 }
 $c struct Attributes { storage: [48]u64 }
@@ -196,4 +197,19 @@ impl Pty {
             time::sleep_ms(2).ignore();
         }
     }
+}
+
+}
+
+@if target.os != .linux {
+pub struct Pty {
+    pub done: bool = true
+}
+pub fn start(_rows: u64, _cols: u64) -> Pty? { None }
+impl Pty {
+    pub fn resize(&mut self, _rows: u64, _cols: u64) {}
+    pub fn send(&mut self, _data: &[u8]) -> bool { false }
+    pub fn poll(&mut self) -> []u8 { [] }
+    pub fn close(&mut self) { self.done = true; }
+}
 }

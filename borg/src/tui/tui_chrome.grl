@@ -3692,20 +3692,22 @@ pub fn status_shimmer_color(pos: u64, len: u64, phase_ms: u64) -> tui_term::Colo
     sunburst_color(crest_status(dist(pos + SHIMMER_PADDING, center)))
 }
 
-pub const RAINBOW: [7]tui_term::Color = [
-    tui_term::Color { kind: 2, r: 235, g: 95, b: 87 },
-    tui_term::Color { kind: 2, r: 245, g: 145, b: 70 },
-    tui_term::Color { kind: 2, r: 240, g: 200, b: 80 },
-    tui_term::Color { kind: 2, r: 120, g: 200, b: 120 },
-    tui_term::Color { kind: 2, r: 95, g: 165, b: 235 },
-    tui_term::Color { kind: 2, r: 125, g: 120, b: 225 },
-    tui_term::Color { kind: 2, r: 190, g: 115, b: 210 }
-];
+pub fn rainbow(i: u64) -> tui_term::Color {
+    match i % 7 {
+        0 => tui_term::Color::rgb(235, 95, 87),
+        1 => tui_term::Color::rgb(245, 145, 70),
+        2 => tui_term::Color::rgb(240, 200, 80),
+        3 => tui_term::Color::rgb(120, 200, 120),
+        4 => tui_term::Color::rgb(95, 165, 235),
+        5 => tui_term::Color::rgb(125, 120, 225),
+        _ => tui_term::Color::rgb(190, 115, 210),
+    }
+}
 
 // OG `ultrathink::color`: letter `pos` of a `len`-letter keyword takes its rainbow color, lifted
 // toward white by 0.8 × crest intensity as the crest passes (1.6 s pass, 0.8 s rest).
 pub fn rainbow_color(pos: u64, len: u64, phase_ms: u64) -> tui_term::Color {
-    base := RAINBOW[pos % 7];
+    base := rainbow(pos);
     center := (phase_ms % RAINBOW_INTERVAL_MS) * (len + 6) / RAINBOW_PASS_MS;
     k := crest_rainbow(dist(pos + 3, center)) * 8 / 10;
     tui_term::Color::rgb(lift(base.r, k), lift(base.g, k), lift(base.b, k))

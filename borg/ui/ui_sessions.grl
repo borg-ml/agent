@@ -2467,7 +2467,14 @@ impl Browser {
                     if ffi_client::borg_client_transport_recv(c, self.gen, self.buffer[..read.n], now) != 0 { break; }
                 }
             }
-            mut e: ffi_client::BorgClientEvent;
+            mut e := ffi_client::BorgClientEvent {
+                link_gen: 0, seq: 0, block_id: 0, turn_id: 0, expires_at_ms: 0,
+                daemon_epoch: 0, capnp: CPtr::null(), capnp_len: 0, type: 0, state: 0,
+                prev_state: 0, route: 0, status: 0, kind: 0, lane: 0,
+                risk: 0, ack_status: 0, has_error_code: 0, error_code: 0, heartbeat_ms: 0,
+                initial_credit: 0, reserved: 0, session_id: [0; 16], cmd_id: [0; 16], approval_id: [0; 16],
+                result_id: [0; 16]
+            };
             while ffi_client::borg_client_poll_event(c, &mut e) == 0 {
                 if e.type == ffi_client::BorgEventType::Dial.u32() {
                     self.dial(e.link_gen, now);

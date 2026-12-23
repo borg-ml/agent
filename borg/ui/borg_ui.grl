@@ -519,8 +519,18 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     cell.edit(app, block)
 }
 
-extern "C" lib "c" fn getpid() -> i32;
-extern "C" lib "c" fn unsetenv(name: CStr) -> i32;
+@if target.os != .windows {
+    extern "C" lib "c" fn getpid() -> i32;
+    extern "C" lib "c" fn unsetenv(name: CStr) -> i32;
+    fn current_pid() -> i32 { unsafe { getpid() } }
+    fn clear_restore_env() { _ := unsafe { unsetenv(b"BORG_UI_RESTORE\0".cstr()) }; }
+}
+@if target.os == .windows {
+    extern "C" lib "kernel32" fn GetCurrentProcessId() -> u32;
+    extern "C" lib "kernel32" fn SetEnvironmentVariableA(name: CStr, value: CPtr) -> i32;
+    fn current_pid() -> i32 { unsafe { GetCurrentProcessId().i32() } }
+    fn clear_restore_env() { _ := unsafe { SetEnvironmentVariableA(b"BORG_UI_RESTORE\0".cstr(), CPtr::null()) }; }
+}
 
 struct HotRestore {
     pending: bool = false,
@@ -537,11 +547,16 @@ struct HotRestore {
 }
 
 fn restore_file_path() -> string {
-    pid := unsafe { getpid() };
+    pid := current_pid();
     rt := host::env("XDG_RUNTIME_DIR");
     if rt.len() > 0 {
         rts := rt.to_text_lossy();
         return f"{rts}/borg-ui-restore-{pid}.json";
+    }
+    tmp := host::env("TEMP");
+    if tmp.len() > 0 {
+        tmps := tmp.to_text_lossy();
+        return f"{tmps}/borg-ui-restore-{pid}.json";
     }
     f"/tmp/borg-ui-restore-{pid}.json"
 }
@@ -550,7 +565,7 @@ fn load_hot_restore() -> HotRestore {
     mut out := HotRestore { .. };
     path := host::env("BORG_UI_RESTORE");
     if path.len() == 0 { return out; }
-    _ := unsafe { unsetenv(b"BORG_UI_RESTORE\0".cstr()) };
+    clear_restore_env();
     bytes := fs::read(&path) ?? return out;
     fs::remove_file(&path) ?? ();
     Ok(doc) := json::parse(&bytes) else { return out; };
@@ -2127,7 +2142,7 @@ fn main() -> u64 {
     }
     if args.len() != 1 {
         keys := ui_switch::bindings();
-        println(f"borg-ui {VERSION} - Borg GUI (native Wayland + Vulkan Liquid Glass)\nUsage: borg-ui (or `borg` on Wayland)\nCtrl+Shift+P for commands, {ui_switch::hint(keys.find)} to find, Ctrl+N for a new session, Ctrl+, for Settings, Esc to interrupt.");
+        println(f"borg-ui {VERSION} - Borg GUI (native Vulkan Liquid Glass)\nUsage: borg-ui (or `borg` on desktop)\nCtrl+Shift+P for commands, {ui_switch::hint(keys.find)} to find, Ctrl+N for a new session, Ctrl+, for Settings, Esc to interrupt.");
         return if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { 0 } else { 2 };
     }
     Some(browser) := ui_sessions::Browser::open() else {

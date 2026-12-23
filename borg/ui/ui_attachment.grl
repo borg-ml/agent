@@ -1,5 +1,6 @@
 module ui_attachment;
 use strings;
+use fs;
 use ffi_media;
 use ffi_sys;
 use ffi_client;
@@ -11,43 +12,55 @@ use sha256;
 const LIMIT: u64 = 52428800;
 const SOFT_PNG_LIMIT: u64 = 12582912;
 
-// Linux: pin first, without opening devices, following links or blocking on pipes.
-$c struct How { flags: u64, mode: u64, resolve: u64 }
-$c struct Stat { mask: u32, block: u32, attrs: u64, links: u32, uid: u32, gid: u32,
-    mode: u16, pad: u16, inode: u64, size: u64, tail: [26]u64 }
-$c struct Fs { kind: u64, rest: [31]u64 }
-extern "C" lib "c" as "syscall" fn openat2(n: i64, dir: i64, path: CStr, how: &mut How, size: u64) -> i64;
-extern "C" lib "c" fn statx(fd: i32, path: CStr, flags: i32, mask: u32, out: &mut Stat) -> i32;
-extern "C" lib "c" fn fstatfs(fd: i32, out: &mut Fs) -> i32;
-extern "C" lib "c" fn getuid() -> u32;
-extern "C" lib "c" as "open" fn open_fd(path: CStr, flags: i32) -> i32;
-extern "C" lib "c" as "read" fn read_fd(fd: i32, buf: &mut [u8]) -> i64;
+@if target.os == .linux {
+    // Linux: pin first, without opening devices, following links or blocking on pipes.
+    $c struct How { flags: u64, mode: u64, resolve: u64 }
+    $c struct Stat { mask: u32, block: u32, attrs: u64, links: u32, uid: u32, gid: u32,
+        mode: u16, pad: u16, inode: u64, size: u64, tail: [26]u64 }
+    $c struct Fs { kind: u64, rest: [31]u64 }
+    extern "C" lib "c" as "syscall" fn openat2(n: i64, dir: i64, path: CStr, how: &mut How, size: u64) -> i64;
+    extern "C" lib "c" fn statx(fd: i32, path: CStr, flags: i32, mask: u32, out: &mut Stat) -> i32;
+    extern "C" lib "c" fn fstatfs(fd: i32, out: &mut Fs) -> i32;
+    extern "C" lib "c" fn getuid() -> u32;
+    extern "C" lib "c" as "open" fn open_fd(path: CStr, flags: i32) -> i32;
+    extern "C" lib "c" as "read" fn read_fd(fd: i32, buf: &mut [u8]) -> i64;
 
-fn local(path: &[u8]) -> []u8 {
-    if !path.starts_with(b"/") || path.starts_with(b"//") || path.len() >= 4096 || !path.is_utf8() { return []; }
-    for b in path { if b < 32 || b == 127 { return []; } }
-    p := ffi_client::cstring(path);
-    unsafe {
-        // O_PATH | O_CLOEXEC, RESOLVE_NO_SYMLINKS. Fail closed on older kernels.
-        mut how := How { flags: 0x280000, mode: 0, resolve: 4 };
-        pin := openat2(437, -100, p.cstr(), &mut how, 24);
-        if pin < 0 { return []; }
-        defer ffi_sys::borg_fd_close(pin);
-        mut fs: Fs;
-        if fstatfs(pin.i32(), &mut fs) != 0 { return []; }
-        // ext, btrfs, xfs, tmpfs, overlayfs. Exclude virtual and network mounts.
-        if fs.kind != 0xef53 && fs.kind != 0x9123683e && fs.kind != 0x58465342 && fs.kind != 0x1021994 && fs.kind != 0x794c7630 { return []; }
-        mut s: Stat;
-        if statx(pin.i32(), "\0".cstr(), 0x1000, 0x20f, &mut s) != 0 { return []; }
-        if (s.mask & 0x20f) != 0x20f ||
-            (s.mode & 0xf012) != 0x8000 || s.uid != getuid() || s.links != 1 || s.size == 0 || s.size > LIMIT { return []; }
-        name := ffi_client::cstring(f"/proc/self/fd/{pin}".bytes());
-        fd := open_fd(name.cstr(), 0x80800);
-        if fd < 0 { return []; }
-        defer ffi_sys::borg_fd_close(fd.i64());
-        mut bytes := []u8[0; s.size];
-        if read_fd(fd, &mut bytes) != s.size.i64() { return []; }
-        bytes
+    fn local(path: &[u8]) -> []u8 {
+        if !path.starts_with(b"/") || path.starts_with(b"//") || path.len() >= 4096 || !path.is_utf8() { return []; }
+        for b in path { if b < 32 || b == 127 { return []; } }
+        p := ffi_client::cstring(path);
+        unsafe {
+            // O_PATH | O_CLOEXEC, RESOLVE_NO_SYMLINKS. Fail closed on older kernels.
+            mut how := How { flags: 0x280000, mode: 0, resolve: 4 };
+            pin := openat2(437, -100, p.cstr(), &mut how, 24);
+            if pin < 0 { return []; }
+            defer ffi_sys::borg_fd_close(pin);
+            mut fs_info: Fs;
+            if fstatfs(pin.i32(), &mut fs_info) != 0 { return []; }
+            // ext, btrfs, xfs, tmpfs, overlayfs. Exclude virtual and network mounts.
+            if fs_info.kind != 0xef53 && fs_info.kind != 0x9123683e && fs_info.kind != 0x58465342 && fs_info.kind != 0x1021994 && fs_info.kind != 0x794c7630 { return []; }
+            mut s: Stat;
+            if statx(pin.i32(), "\0".cstr(), 0x1000, 0x20f, &mut s) != 0 { return []; }
+            if (s.mask & 0x20f) != 0x20f ||
+                (s.mode & 0xf012) != 0x8000 || s.uid != getuid() || s.links != 1 || s.size == 0 || s.size > LIMIT { return []; }
+            name := ffi_client::cstring(f"/proc/self/fd/{pin}".bytes());
+            fd := open_fd(name.cstr(), 0x80800);
+            if fd < 0 { return []; }
+            defer ffi_sys::borg_fd_close(fd.i64());
+            mut bytes := []u8[0; s.size];
+            if read_fd(fd, &mut bytes) != s.size.i64() { return []; }
+            bytes
+        }
+    }
+}
+
+@if target.os != .linux {
+    fn local(path: &[u8]) -> []u8 {
+        if path.len() == 0 || path.len() >= 4096 || !path.is_utf8() { return []; }
+        for b in path { if b < 32 || b == 127 { return []; } }
+        md := fs::metadata(path) ?? return [];
+        if !md.is_file() || md.size() == 0 || md.size() > LIMIT { return []; }
+        fs::read(path) ?? []
     }
 }
 

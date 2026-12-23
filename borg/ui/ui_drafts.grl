@@ -5,29 +5,44 @@ use tui_select;
 use borg_types;
 use ui_window;
 
-extern "C" lib "c" fn umask(mode: u32) -> u32;
-extern "C" lib "c" fn mkdir(path: CStr, mode: u32) -> i32;
+@if target.os != .windows {
+    extern "C" lib "c" fn umask(mode: u32) -> u32;
+    extern "C" lib "c" fn mkdir(path: CStr, mode: u32) -> i32;
 
-// Keep recovery files private and don't let two windows race to replace them.
-fn prepare() -> bool {
-    dir := tui_select::desktop_drafts();
-    name := f"{dir.to_text_lossy()}\0";
-    unsafe {
-        umask(0o077);
-        mkdir(name.cstr(), 0o700);
+    // Keep recovery files private and don't let two windows race to replace them.
+    fn prepare() -> bool {
+        dir := tui_select::desktop_drafts();
+        name := f"{dir.to_text_lossy()}\0";
+        unsafe {
+            umask(0o077);
+            mkdir(name.cstr(), 0o700);
+        }
+        tui_select::private_desktop_dir()
     }
-    tui_select::private_desktop_dir()
+
+    pub fn enabled() -> bool {
+        if host::env("BORG_UI_DRAFTS") != "1" { return false; }
+        base := host::env("XDG_DATA_HOME");
+        if base.len() != 0 { return base.starts_with(b"/") && prepare(); }
+        host::env("HOME").starts_with(b"/") && prepare()
+    }
+}
+
+@if target.os == .windows {
+    fn prepare() -> bool {
+        dir := tui_select::desktop_drafts();
+        if dir.len() == 0 { return false; }
+        match fs::create_dir_all(&dir) { Ok(_) => true, Err(_) => false }
+    }
+
+    pub fn enabled() -> bool {
+        if host::env("BORG_UI_DRAFTS") != "1" { return false; }
+        (host::env("LOCALAPPDATA").len() > 0 || host::env("USERPROFILE").len() > 0) && prepare()
+    }
 }
 
 pub fn lock() -> fs::Error!fs::File {
     fs::open(&tui_select::desktop_drafts())
-}
-
-pub fn enabled() -> bool {
-    if host::env("BORG_UI_DRAFTS") != "1" { return false; }
-    base := host::env("XDG_DATA_HOME");
-    if base.len() != 0 { return base.starts_with(b"/") && prepare(); }
-    host::env("HOME").starts_with(b"/") && prepare()
 }
 
 pub struct Store {
