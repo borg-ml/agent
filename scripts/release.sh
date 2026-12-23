@@ -317,7 +317,16 @@ desktop_packages() {
     sleep 5
   done
   [[ $run =~ ^[0-9]+$ ]] || die "no desktop.yml run for $tag at $commit"
-  gh run watch "$run" --exit-status --interval 15 || die "desktop builds failed; inspect gh run view $run"
+  # GitHub drops a job it finds no runner for within 15 minutes, Apple Silicon above all.
+  for attempt in 1 2 3 4 5; do
+    gh run watch "$run" --exit-status --interval 15 >/dev/null && break
+    ((attempt < 5)) || die "desktop builds failed; inspect gh run view $run"
+    [[ -z $(gh run view "$run" --json jobs --jq '.jobs[] | select(.conclusion == "failure") | .name') ]] ||
+      die "desktop builds failed; inspect gh run view $run"
+    echo "release: no runner was free; retrying the remaining desktop builds" >&2
+    gh run rerun "$run" --failed
+    sleep 10
+  done
   gh run download "$run" --pattern 'borg-*' --dir "$destination"
   for name in borg-{x86_64,aarch64}-apple-darwin.tar.gz borg-{x86_64,aarch64}-pc-windows-msvc.zip; do
     dir="$destination/${name%.tar.gz}"
