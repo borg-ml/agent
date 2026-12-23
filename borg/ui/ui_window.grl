@@ -712,6 +712,8 @@ impl Window {
             ((e.kind >= 0x300 && e.kind <= 0x403) || e.kind == 0x1000))
     }
 
+    pub fn is_contrast(&self) -> bool { self.contrast }
+
     pub fn toggle_contrast(&mut self) {
         self.contrast = !self.contrast;
         unsafe { gui_vk_atlas_clear(self.vk); }

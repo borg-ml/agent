@@ -28,6 +28,7 @@ struct Row {
     group_total: u64 = 0,
     group_offset: u64 = 0,
     group_visible: u64 = 0,
+    created_ms: u64 = 0,
     borg_badge: bool = false,
     streaming_badge: bool = false,
     tool_row: bool = false,
@@ -299,6 +300,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                         code: false, block: msg.block_id, start: 0, text: glbl.to_string(),
                         h: 22, heading: false, user: false, group_row: true,
                         group_head: head_blk, group_total: n_act, group_offset: off, group_visible: win_vis,
+                        created_ms: msg.created_ms,
                         tool_status: gst, tool_expanded: !grp_collapsed,
                         tool_name: glbl, tool_summary: gscroll_hint, tool_meta: gmeta, ..
                     });
@@ -370,6 +372,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                 else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa39a9e };
             rows.push(Row { code, output, html, tint, source: code && !output, borg_badge: is_borg,
                 streaming_badge: is_borg && msg.streaming, h: if is_borg || msg.user { 26 } else { 24 },
+                created_ms: msg.created_ms,
                 block: msg.block_id, start: 0, text: title.to_text_lossy(), heading: true, user: msg.user, .. });
         }
     }
@@ -1288,6 +1291,11 @@ impl Reader {
         if row.heading && (row.tool_row || row.borg_badge || row.user || row.code || row.inspect || row.toggle) {
             return 300000 + row.block;
         }
+        for gb in &self.group_boxes {
+            if gb.total > gb.visible && ui_geometry::contains(gb.rect, x, y) {
+                return 400000 + gb.head;
+            }
+        }
         0
     }
 
@@ -1302,7 +1310,7 @@ impl Reader {
         self.heading(x, y, width) != 0
     }
 
-    fn draw_group_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, fade: f64, hovered: bool) {
+    fn draw_group_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64, hovered: bool) {
         if hovered {
             w.card(ui_geometry::Rect { x: left - 8, y: y - 15, w: width + 16, h: 22 }, 6.0, 4.0, 0.0,
                 0xffffff, 0.022 * fade, 0xffffff, 0.015 * fade, 0, 0.0);
@@ -1312,6 +1320,13 @@ impl Reader {
         chev := if row.tool_expanded { "−" } else { "›" };
         w.label(cx, y, 12, chev, if hovered { 0xf5b169 } else { 0x8a7e84 }, 12.5, 600.0);
         cx += 13;
+        ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
+        if ts.len() > 0 && cx + 52 < end_x {
+            ts_lbl := f"{ts} · ";
+            tw := w.label_width(&ts_lbl, 11.5, 450.0) ?? 42;
+            w.label(cx, y, tw + 2, &ts_lbl, 0x6b6166, 11.5, 450.0);
+            cx += tw + 2;
+        }
         if row.tool_meta.len() > 0 {
             mw := w.label_width(&row.tool_meta, 12.0, 450.0) ?? 32;
             w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x6b6166, 12.0, 450.0);
@@ -1347,11 +1362,16 @@ impl Reader {
         }
     }
 
-    fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, fade: f64) {
+    fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64) {
         uw := w.label_width("user", 12.0, 650.0) ?? 28;
         w.card(ui_geometry::Rect { x: left, y: y - 15, w: uw + 14, h: 19 }, 5.5, 3.0, 1.0,
             0x7cc4ff, 0.14 * fade, 0x4aa3ff, 0.09 * fade, 0x9cd4ff, 0.28 * fade);
         w.label(left + 7, y - 1, uw + 4, "user", 0xa6d8ff, 12.0, 650.0);
+        ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
+        cx := left + uw + 14 + 10;
+        if ts.len() > 0 && cx + 36 < left + width {
+            w.label(cx, y - 1, 44, &ts, 0x73696e, 11.5, 450.0);
+        }
     }
 
     fn draw_borg_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, app: &ui_sessions::Browser, fade: f64) {
@@ -1371,6 +1391,12 @@ impl Reader {
             ew := (w.label_width(&app.effort, 12.0, 500.0) ?? 36).min(end_x - cx);
             w.label(cx, y - 1, ew + 2, &app.effort, 0x7d7277, 12.0, 500.0);
             cx += ew + 10;
+        }
+        ts := ui_transcript::format_hhmm(row.created_ms, app.utc_offset_s);
+        if ts.len() > 0 && cx + 38 < end_x {
+            tw := w.label_width(&ts, 11.5, 450.0) ?? 34;
+            w.label(cx, y - 1, tw + 2, &ts, 0x6f656a, 11.5, 450.0);
+            cx += tw + 10;
         }
         if row.streaming_badge && cx + 64 < end_x {
             w.pill(ui_geometry::Rect { x: cx, y: y - 8, w: 6, h: 6 }, 0xf29a4b, 0.90 * fade, 0xf29a4b, 0.90 * fade, 0, 0.0);
@@ -1726,13 +1752,13 @@ impl Reader {
                 fade := 0.42 + 0.58 * smoothstep(54.0, 72.0, ay.f64());
                 w.set_text_alpha(fade);
                 if ar.group_row {
-                    Reader::draw_group_row(w, left, ay, width, ar, fade, false);
+                    Reader::draw_group_row(w, left, ay, width, ar, app.utc_offset_s, fade, false);
                 } else if ar.tool_row {
                     Reader::draw_tool_row(w, left, ay, width, ar, fade);
                 } else if ar.borg_badge {
                     Reader::draw_borg_header(w, left, ay, width, ar, app, fade);
                 } else if ar.heading && ar.user {
-                    Reader::draw_user_header(w, left, ay, fade);
+                    Reader::draw_user_header(w, left, ay, width, ar, app.utc_offset_s, fade);
                 } else if ar.heading {
                     atint: u32 = if ar.tint != 0 { ar.tint } else { 0xf27d24 };
                     w.label(left, ay, width, &ar.text, atint, 12.5, 600.0);
@@ -1800,7 +1826,7 @@ impl Reader {
             }
             row_hov := has_ptr && ptr_x.i64() >= left - 12 && ptr_x.i64() <= left + width + 12 && ptr_y.i64() >= row_top && ptr_y.i64() < row_top + row.h;
             if row.group_row {
-                Reader::draw_group_row(w, left, y, width, row, fade, row_hov);
+                Reader::draw_group_row(w, left, y, width, row, app.utc_offset_s, fade, row_hov);
             } else if row.heading {
                 if self.target != 0 && row.block == self.target {
                     w.card(ui_geometry::Rect { x: left - 12, y: row_top, w: width + 24, h: row.h }, 6.0, 4.0, 1.0,
@@ -1823,7 +1849,7 @@ impl Reader {
                         w.label(cr.x + 10, cr.y + 13, 32, "Copy", if chov { 0xfaf4f1 } else { 0xc6bac0 }, 11.0, 540.0);
                     }
                 } else if row.user {
-                    Reader::draw_user_header(w, left, y, fade);
+                    Reader::draw_user_header(w, left, y, width, row, app.utc_offset_s, fade);
                     cr := ui_geometry::Rect { x: left + width - 48, y: row_top + 3, w: 48, h: 19 };
                     self.copy_rects.push(cr);
                     self.copy_blocks.push(row.block);

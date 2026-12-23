@@ -18,6 +18,7 @@ use ui_switch;
 use ui_switch::Action;
 use ui_composer;
 use ui_picker;
+use ui_settings;
 use ui_review;
 use borg_types;
 use borg_proto;
@@ -49,10 +50,25 @@ fn accounts_button(width: i64) -> ui_geometry::Rect {
     rect(nb.x - 86 - 8, 18, 86, 30)
 }
 
-fn actions_button(width: i64) -> ui_geometry::Rect {
-    if width < 740 { return rect(0, 0, 0, 0); }
+fn settings_button(width: i64) -> ui_geometry::Rect {
+    if width < 700 { return rect(0, 0, 0, 0); }
     ab := accounts_button(width);
-    rect(ab.x - 74 - 8, 18, 74, 30)
+    rect(ab.x - 30 - 8, 18, 30, 30)
+}
+
+// Clean vector Settings gear/cog icon (no font glyph dependency, razor-sharp at any DPI)
+fn draw_cog_icon(w: &ui_window::Window, cx: i64, cy: i64, col: u32, bg: u32) {
+    // 4 axial teeth (N/S/E/W)
+    w.card(rect(cx - 1, cy - 7, 2, 14), 1.0, 2.0, 0.0, col, 0.95, col, 0.95, 0, 0.0);
+    w.card(rect(cx - 7, cy - 1, 14, 2), 1.0, 2.0, 0.0, col, 0.95, col, 0.95, 0, 0.0);
+    // 4 diagonal teeth
+    w.pill(rect(cx - 6, cy - 6, 3, 3), col, 0.92, col, 0.92, 0, 0.0);
+    w.pill(rect(cx + 3, cy - 6, 3, 3), col, 0.92, col, 0.92, 0, 0.0);
+    w.pill(rect(cx - 6, cy + 3, 3, 3), col, 0.92, col, 0.92, 0, 0.0);
+    w.pill(rect(cx + 3, cy + 3, 3, 3), col, 0.92, col, 0.92, 0, 0.0);
+    // Gear body + hollow hub
+    w.pill(rect(cx - 5, cy - 5, 10, 10), col, 0.98, col, 0.98, 0, 0.0);
+    w.pill(rect(cx - 2, cy - 2, 4, 4), bg, 1.0, bg, 1.0, 0, 0.0);
 }
 
 fn search_trigger(width: i64) -> ui_geometry::Rect {
@@ -163,7 +179,7 @@ fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32) {
 }
 
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
-    keys: ui_switch::Keys, first: u64, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64) -> ui_rows::View {
+    settings: &mut ui_settings::Settings, keys: ui_switch::Keys, first: u64, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64) -> ui_rows::View {
     width := w.width;
     height := w.height;
     if search.open { search.refresh(app); }
@@ -178,6 +194,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     // Layer 0: calm centered session list (card on selected & hovered rows, whisper-thin white hairlines otherwise)
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
+    hov_idx := if has_ptr && py > 62.0 { ui_rows::hit(list, px.i64(), py.i64()) } else { None };
     now_ms := net_tunnel::wall_ms();
     if (search.open || app.online) && count == 0 {
         w.label(list_x + 18, 112, list_w - 36, if search.open { "No matches" } else { "No local sessions yet." }, MUTED, 14.5, 400.0);
@@ -194,8 +211,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
                 if (tgt - sel_y.*).abs() <= 0.6 { sel_y.* = tgt; }
             }
             sc_r := rect(cr.x, sel_y.*.round().i64(), cr.w, cr.h - 4);
-            hov_sel := has_ptr && py > 62.0 && ui_geometry::contains(sc_r, px.i64(), py.i64());
-            w.card(sc_r, 14.0, 4.0, 1.0, 0x4a3a42, if hov_sel { 0.42 } else { 0.36 }, 0x3d3037, if hov_sel { 0.42 } else { 0.36 }, 0xffffff, if hov_sel { 0.05 } else { 0.030 });
+            hov_sel := hov_idx == Some(cursor);
+            w.card(sc_r, 14.0, 4.0, 1.0, 0x4a3a42, if hov_sel { 0.44 } else { 0.36 }, 0x3d3037, if hov_sel { 0.44 } else { 0.36 }, 0xffffff, if hov_sel { 0.065 } else { 0.030 });
             w.card(rect(sc_r.x + 7, sc_r.y + 14, 3, (sc_r.h - 28).max(16)), 1.5, 2.0, 0.0, ACCENT, 1.0, ACCENT, 1.0, 0, 0.0);
         }
     } else {
@@ -205,7 +222,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         index := if search.open { search.hits[i] } else { i };
         r := ui_rows::row(list, i) ?? continue;
         card_r := rect(r.x, r.y + 2, r.w, r.h - 4);
-        hov_row := has_ptr && py > 62.0 && ui_geometry::contains(card_r, px.i64(), py.i64());
+        hov_row := hov_idx == Some(i);
         if i != cursor {
             if hov_row {
                 w.card(card_r, 14.0, 4.0, 1.0, 0xffffff, 0.036, 0xffffff, 0.024, 0xffffff, 0.068);
@@ -329,13 +346,12 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             w.label(kc_r.x + 7, 37, khw + 4, &kh, 0xcac0c4, 11.5, 550.0);
             w.describe(.Button, "Search sessions", "", false, st_r.x, st_r.y, st_r.w, st_r.h);
         }
-        act_b := actions_button(width);
-        if act_b.w > 0 {
-            hov_act := has_ptr && ui_geometry::contains(act_b, px.i64(), py.i64());
-            w.pill(act_b, 0xffffff, if hov_act { 0.12 } else { 0.05 }, 0xffffff, if hov_act { 0.08 } else { 0.03 }, 0xffffff, if hov_act { 0.24 } else { 0.10 });
-            alw := w.label_width("Actions", 12.5, 520.0) ?? 46;
-            w.label(act_b.x + (act_b.w - alw) / 2, 37, act_b.w - 8, "Actions", if hov_act { 0xfaf4f1 } else { 0xcac0c4 }, 12.5, 520.0);
-            w.describe(.Button, "Actions", "", false, act_b.x, act_b.y, act_b.w, act_b.h);
+        set_b := settings_button(width);
+        if set_b.w > 0 {
+            hov_set := !settings.open && has_ptr && ui_geometry::contains(set_b, px.i64(), py.i64());
+            w.pill(set_b, 0xffffff, if hov_set { 0.14 } else { 0.05 }, 0xffffff, if hov_set { 0.09 } else { 0.03 }, 0xffffff, if hov_set { 0.28 } else { 0.11 });
+            draw_cog_icon(w, set_b.x + set_b.w / 2, set_b.y + set_b.h / 2, if hov_set { 0xfaf4f1 } else { 0xc4b9be }, 0x1b161a);
+            w.describe(.Button, "Settings (Ctrl+,)", "", false, set_b.x, set_b.y, set_b.w, set_b.h);
         }
         acc_b := accounts_button(width);
         if acc_b.w > 0 && app.online {
@@ -378,11 +394,15 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         w.label(list_x + 18, height - 15, list_w - 36, &app.error, 0xff7b88, 12.5, 550.0);
     } else {
         mut hk := []string(); mut hl := []string();
-        hk.push("Ctrl+Shift+P".to_string()); hl.push("Actions".to_string());
+        hk.push("Ctrl+,".to_string()); hl.push("Settings".to_string());
         hk.push("↑ ↓".to_string()); hl.push("Select".to_string());
         hk.push("Enter".to_string()); hl.push("Open".to_string());
         hk.push("Esc".to_string()); hl.push("Quit".to_string());
         ui_composer::draw_hint_bar(w, width, height - 15, &hk, &hl);
+    }
+    if settings.open {
+        hc := w.is_contrast();
+        settings.paint(w, app, hc);
     }
     w.present();
     list
@@ -409,6 +429,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     w.resize();
     mut pane := ui_team::Pane { .. };
     mut picker := ui_picker::new();
+    mut settings := ui_settings::new();
     mut last_hover_key: u64 = 0;
     mut back_rect := rect(0, 0, 0, 0);
     mut title_rect := rect(0, 0, 0, 0);
@@ -593,16 +614,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     right_cursor = bx - 8;
                 }
 
-                // Clickable Actions glass button at top-right (1-click Command Palette)
-                if !editing && right_cursor > 260 {
-                    act_lbl := "Actions";
-                    acw := (w.label_width(act_lbl, 12.5, 520.0) ?? 46) + 22;
-                    ax0 := right_cursor - acw;
-                    hdr_actions_rect = rect(ax0, 19, acw, 28);
-                    hov_act := has_ptr && ui_geometry::contains(hdr_actions_rect, px.i64(), py.i64());
-                    w.pill(hdr_actions_rect, 0xffffff, if hov_act { 0.13 } else { 0.05 }, 0xffffff, if hov_act { 0.08 } else { 0.03 }, 0xffffff, if hov_act { 0.28 } else { 0.11 });
-                    w.label(ax0 + 11, 37, acw - 16, act_lbl, if hov_act { 0xfaf4f1 } else { 0xcac0c4 }, 12.5, 520.0);
-                    w.describe(.Button, "Actions (Ctrl+Shift+P)", "", false, ax0, 19, acw, 28);
+                // Clickable Settings cog glass button at top-right (Ctrl+,)
+                if !editing && right_cursor > 240 {
+                    ax0 := right_cursor - 28;
+                    hdr_actions_rect = rect(ax0, 19, 28, 28);
+                    hov_act := !settings.open && has_ptr && ui_geometry::contains(hdr_actions_rect, px.i64(), py.i64());
+                    w.pill(hdr_actions_rect, 0xffffff, if hov_act { 0.14 } else { 0.05 }, 0xffffff, if hov_act { 0.09 } else { 0.03 }, 0xffffff, if hov_act { 0.28 } else { 0.11 });
+                    draw_cog_icon(w, ax0 + 14, 33, if hov_act { 0xfaf4f1 } else { 0xc4b9be }, 0x1b161a);
+                    w.describe(.Button, "Settings (Ctrl+,)", "", false, ax0, 19, 28, 28);
                     right_cursor = ax0 - 8;
                 }
 
@@ -676,8 +695,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if picker.open() && chat > 0 && !editing {
                     picker.paint(w, app, chat, height);
                 }
+                // Floating Liquid Glass Settings modal (Ctrl+, or Settings cog)
+                if settings.open {
+                    hc := w.is_contrast();
+        settings.paint(w, app, hc);
+                }
                 if w.present() { terminal.resume_chat(); }
-            } else { list = draw(w, app, &mut search, keys, list.first, glow_state, &mut list_sel_y, dt); }
+            } else { list = draw(w, app, &mut search, &mut settings, keys, list.first, glow_state, &mut list_sel_y, dt); }
             app.dirty = false;
         }
         // Keep animations silky at 60fps ONLY while actively settling, 0% CPU when idle!
@@ -691,7 +715,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         now_ms_a := net_tunnel::now_ms();
         toast_anim := app.notice.len() > 0 && (now_ms_a.saturating_sub(app.notice_started_ms) < 130 || (app.notice_until_ms > now_ms_a && app.notice_until_ms - now_ms_a < 200));
         pulse_anim := reading && (app.running || app.dict_state == 1);
-        anim_active := picker.animating() || list_anim || toast_anim || mode_glow.active();
+        anim_active := picker.animating() || settings.animating() || list_anim || toast_anim || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
@@ -725,6 +749,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             mut hkey: u64 = 0;
             if app.accounts.open {
                 shape = app.accounts.pointer(x, y, w.width, w.height);
+                hkey = 900000 + ((y / 8).max(0).u64() * 32) + (x / 40).max(0).u64();
+            } else if settings.open {
+                shape = settings.pointer(x, y);
+                sk := settings.hover_key(x, y);
+                if sk != 0 { hkey = 4000 + sk; }
             } else if app.images.preview != 0 {
                 if y >= 64 || (y < 50 && x >= w.width-80) { shape = .Hand; hkey = 1; }
             } else if terminal.visible {
@@ -738,15 +767,17 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             } else if !reading || search.open {
                 st_r := search_trigger(w.width);
                 acc_r := accounts_button(w.width);
-                act_r := actions_button(w.width);
+                set_r := settings_button(w.width);
                 sc_r := search_close_button(w.width);
                 if !app.creating {
                     if search.open && ui_geometry::contains(sc_r, x, y) { shape = .Hand; hkey = 301; }
                     else if !search.open && st_r.w > 0 && ui_geometry::contains(st_r, x, y) { shape = .Hand; hkey = 302; }
-                    else if !search.open && act_r.w > 0 && ui_geometry::contains(act_r, x, y) { shape = .Hand; hkey = 303; }
+                    else if !search.open && set_r.w > 0 && ui_geometry::contains(set_r, x, y) { shape = .Hand; hkey = 303; }
                     else if !search.open && app.online && acc_r.w > 0 && ui_geometry::contains(acc_r, x, y) { shape = .Hand; hkey = 304; }
                     else if !search.open && app.online && ui_geometry::contains(new_button(w.width), x, y) { shape = .Hand; hkey = 305; }
-                    else if Some(ri) := ui_rows::hit(list, x, y) { shape = .Hand; hkey = 1000 + ri; }
+                    else if y > 62 {
+                        if Some(ri) := ui_rows::hit(list, x, y) { shape = .Hand; hkey = 1000 + ri; }
+                    }
                 }
             } else if picker.open() {
                 shape = picker.pointer(x, y);
@@ -907,6 +938,51 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     app.dirty = true;
                 }
             }
+            continue;
+        }
+        if settings.open {
+            mut act: u8 = ui_settings::ACT_NONE;
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                act = settings.click(e.x.i64(), e.y.i64(), app);
+                app.dirty = true;
+            } else if e.kind == 0x403 {
+                delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
+                if settings.wheel(delta) { app.dirty = true; }
+            } else if e.kind == 0x300 {
+                act = settings.key(e.code);
+                app.dirty = true;
+            }
+            if act == ui_settings::ACT_OPEN_ACCOUNTS {
+                app.open_accounts();
+                w.typing(false);
+                app.dirty = true;
+            } else if act == ui_settings::ACT_OPEN_MODELS {
+                if reading {
+                    picker.toggle(.Model, (w.width / 2) - 180, w.height - 130, app);
+                } else {
+                    app.toast("Open a session to pick its model");
+                }
+                app.dirty = true;
+            } else if act == ui_settings::ACT_OPEN_PALETTE {
+                search.palette(reading, reading && reader.target != 0, app.online, keys);
+                w.typing(true);
+                app.dirty = true;
+            } else if act == ui_settings::ACT_TOGGLE_CONTRAST {
+                w.toggle_contrast();
+                app.dirty = true;
+            } else if act == ui_settings::ACT_CLOSE {
+                last_hover_key = 0;
+                app.dirty = true;
+            }
+            continue;
+        }
+        // Ctrl+, opens Settings from anywhere (Resume menu or Chat)
+        if e.kind == 0x300 && e.code == 54 && (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0x303) == 0 && !app.accounts.open && !terminal.visible && !editing && consent.serial == 0 {
+            picker.close();
+            search = ui_switch::new();
+            settings.show(app);
+            last_hover_key = 0;
+            app.dirty = true;
             continue;
         }
         if reading && picker.open() && !search.open && !editing {
@@ -1253,7 +1329,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if hdr_actions_rect.w > 0 && ui_geometry::contains(hdr_actions_rect, cx, cy) {
                     picker.close();
-                    search.palette(reading, reader.target != 0, app.online, keys);
+                    settings.show(app);
+                    last_hover_key = 0;
                     app.dirty = true;
                     continue;
                 }
@@ -1456,15 +1533,15 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             cx := e.x.i64();
             cy := e.y.i64();
             st_r := search_trigger(w.width);
-            act_r := actions_button(w.width);
+            set_r := settings_button(w.width);
             acc_r := accounts_button(w.width);
             if st_r.w > 0 && ui_geometry::contains(st_r, cx, cy) {
                 search.begin(app);
                 w.typing(true);
                 app.dirty = true;
-            } else if act_r.w > 0 && ui_geometry::contains(act_r, cx, cy) {
-                search.palette(false, false, app.online, keys);
-                w.typing(true);
+            } else if set_r.w > 0 && ui_geometry::contains(set_r, cx, cy) {
+                settings.show(app);
+                last_hover_key = 0;
                 app.dirty = true;
             } else if app.online && acc_r.w > 0 && ui_geometry::contains(acc_r, cx, cy) {
                 app.open_accounts();

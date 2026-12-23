@@ -82,6 +82,36 @@ pub struct Approval {
     expires: u64
 }
 
+pub struct SettingsState {
+    pub steer_active: bool = true,
+    pub streaming_word: bool = true,
+    pub diff_expansion: u64 = 2,
+    pub auto_expand_tools: bool = false,
+    pub auto_expand_thinking: bool = false,
+    pub tool_click_inline: bool = true,
+    pub action_descriptors: bool = true,
+    pub show_done_at: bool = false,
+    pub animations: bool = true,
+    pub show_footer: bool = true,
+    pub key_hints: bool = false,
+    pub cursor: u64 = 1,
+    pub notifications: u64 = 1,
+    pub sound: u64 = 0,
+    pub keep_awake: u64 = 0,
+    pub auto_copy: bool = false,
+    pub capture_mode: u64 = 0,
+    pub capture_hold_button: u64 = 0,
+    pub capture_region_confirm: bool = false,
+    pub capture_multiframe_window: bool = false,
+    pub capture_dictation: bool = true,
+    pub capture_hud: bool = true,
+    pub capture_sounds: bool = true,
+    pub capture_notifications: bool = true,
+    pub lsp_summary: string = "".to_string(),
+    pub mcp_summary: string = "".to_string(),
+    pub remote_summary: string = "".to_string()
+}
+
 pub struct Browser {
     pub approvals: []Approval = [],
     serial: u64 = 0,
@@ -118,6 +148,8 @@ pub struct Browser {
     pub dict_state: u8 = 0,
     pub dict_enabled: bool = false,
     pub dict_ready: bool = false,
+    pub cfg: SettingsState = SettingsState { .. },
+    pub utc_offset_s: i64 = 0,
     dict_rec_id: string = "".to_string(),
     dict_text: string = "".to_string(),
     pub dict_since_ms: u64 = 0,
@@ -443,6 +475,21 @@ impl Browser {
                 self.status_due = net_tunnel::now_ms() + 300;
                 self.toast("Speed: standard");
             }
+        }
+    }
+
+    pub fn set_config_key(&mut self, key: &str, value: &str) {
+        if !self.online || self.conn.failed { return; }
+        ek := Browser::json_escape_str(key);
+        ev := Browser::json_escape_str(value);
+        payload := if !self.active.is_nil() {
+            sid := self.active.format();
+            f"{{\"key\":\"{ek}\",\"value\":\"{ev}\",\"session_id\":\"{sid}\"}}"
+        } else {
+            f"{{\"key\":\"{ek}\",\"value\":\"{ev}\"}}"
+        };
+        if self.invoke_control("settings.set", &payload, "settings.set") {
+            self.toast("Setting saved");
         }
     }
 
@@ -1279,6 +1326,36 @@ impl Browser {
             if Some(cs) := cp.as_str() {
                 if cs != self.checkpoint { self.checkpoint = cs.to_string(); self.dirty = true; }
             }
+        }
+        if Some(v) := result.get("steer_active") { if Some(b) := v.as_bool() { self.cfg.steer_active = b; } }
+        if Some(v) := result.get("streaming_word") { if Some(b) := v.as_bool() { self.cfg.streaming_word = b; } }
+        if Some(v) := result.get("diff_expansion") { if Some(n) := v.as_i64() { self.cfg.diff_expansion = n.max(0).u64(); } }
+        if Some(v) := result.get("auto_expand_tools") { if Some(b) := v.as_bool() { self.cfg.auto_expand_tools = b; } }
+        if Some(v) := result.get("auto_expand_thinking") { if Some(b) := v.as_bool() { self.cfg.auto_expand_thinking = b; } }
+        if Some(v) := result.get("tool_click_inline") { if Some(b) := v.as_bool() { self.cfg.tool_click_inline = b; } }
+        if Some(v) := result.get("action_descriptors") { if Some(b) := v.as_bool() { self.cfg.action_descriptors = b; } }
+        if Some(v) := result.get("show_done_at") { if Some(b) := v.as_bool() { self.cfg.show_done_at = b; } }
+        if Some(v) := result.get("animations") { if Some(b) := v.as_bool() { self.cfg.animations = b; } }
+        if Some(v) := result.get("show_footer") { if Some(b) := v.as_bool() { self.cfg.show_footer = b; } }
+        if Some(v) := result.get("key_hints") { if Some(b) := v.as_bool() { self.cfg.key_hints = b; } }
+        if Some(v) := result.get("cursor") { if Some(n) := v.as_i64() { self.cfg.cursor = n.max(0).u64(); } }
+        if Some(v) := result.get("notifications") { if Some(n) := v.as_i64() { self.cfg.notifications = n.max(0).u64(); } }
+        if Some(v) := result.get("sound") { if Some(n) := v.as_i64() { self.cfg.sound = n.max(0).u64(); } }
+        if Some(v) := result.get("keep_awake") { if Some(n) := v.as_i64() { self.cfg.keep_awake = n.max(0).u64(); } }
+        if Some(v) := result.get("auto_copy") { if Some(b) := v.as_bool() { self.cfg.auto_copy = b; } }
+        if Some(v) := result.get("lsp_summary") { if Some(sv) := v.as_str() { self.cfg.lsp_summary = sv.to_string(); } }
+        if Some(v) := result.get("mcp_summary") { if Some(sv) := v.as_str() { self.cfg.mcp_summary = sv.to_string(); } }
+        if Some(v) := result.get("remote_summary") { if Some(sv) := v.as_str() { self.cfg.remote_summary = sv.to_string(); } }
+        if Some(v) := result.get("utc_offset_s") { if Some(o) := v.as_i64() { if o != self.utc_offset_s { self.utc_offset_s = o; self.dirty = true; } } }
+        if Some(cap) := result.get("capture") {
+            if Some(v) := cap.get("mode") { if Some(n) := v.as_i64() { self.cfg.capture_mode = n.max(0).u64(); } }
+            if Some(v) := cap.get("hold_button") { if Some(n) := v.as_i64() { self.cfg.capture_hold_button = n.max(0).u64(); } }
+            if Some(v) := cap.get("region_confirm") { if Some(b) := v.as_bool() { self.cfg.capture_region_confirm = b; } }
+            if Some(v) := cap.get("multiframe_window") { if Some(b) := v.as_bool() { self.cfg.capture_multiframe_window = b; } }
+            if Some(v) := cap.get("dictation") { if Some(b) := v.as_bool() { self.cfg.capture_dictation = b; } }
+            if Some(v) := cap.get("hud") { if Some(b) := v.as_bool() { self.cfg.capture_hud = b; } }
+            if Some(v) := cap.get("sounds") { if Some(b) := v.as_bool() { self.cfg.capture_sounds = b; } }
+            if Some(v) := cap.get("notifications") { if Some(b) := v.as_bool() { self.cfg.capture_notifications = b; } }
         }
         if Some(ts) := result.get("turn_state") {
             if Some(tv) := ts.as_i64() {

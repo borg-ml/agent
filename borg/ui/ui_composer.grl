@@ -99,7 +99,9 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     }
     st_x0 := cx;
     sw_raw := w.label_width(&st_txt, 12.0, if is_run || has_app { 580.0 } else { 500.0 }) ?? 48;
-    sw := sw_raw.min((end_x - cx - 10).max(0));
+    iw_raw := if is_run { (w.label_width("Interrupt", 12.0, 580.0) ?? 52) } else { 0 };
+    pill_inner := sw_raw.max(if is_run { iw_raw - 4 } else { 0 });
+    sw := pill_inner.min((end_x - cx - 10).max(0));
     if sw > 0 {
         sr := rect(st_x0 - 6, sy - 14, sw + 22, 20);
         hits.status = sr;
@@ -108,18 +110,24 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             hcol: u32 = if is_run { 0xff5e6e } else if has_app { 0xf0ad32 } else { 0xffffff };
             w.pill(sr, hcol, 0.16, hcol, 0.10, hcol, 0.38);
         }
-        disp_st := if hov_st && is_run { "stop turn".to_string() } else { st_txt };
-        disp_col: u32 = if hov_st && is_run { 0xff8a96 } else if hov_st { 0xfaf4f1 } else { st_col };
-        dot_a: f64 = if is_run && !hov_st {
-            phase := ((ui_window::ticks() / 1_000_000) % 1600).f64() / 800.0;
-            tri := if phase <= 1.0 { phase } else { 2.0 - phase };
-            0.62 + 0.36 * tri
-        } else { 0.96 };
-        w.pill(rect(cx, sy - 7, 6, 6), disp_col, dot_a, disp_col, dot_a, 0, 0.0);
-        cx += 10;
-        w.label(cx, sy, sw + 2, &disp_st, disp_col, 12.0, if is_run || has_app { 580.0 } else { 500.0 });
-        w.describe(.Button, &disp_st, "", false, sr.x, sr.y, sr.w, sr.h);
-        cx += sw;
+        if hov_st && is_run {
+            iw := w.label_width("Interrupt", 12.0, 580.0) ?? 52;
+            w.label(sr.x + (sr.w - iw) / 2, sy, sr.w - 4, "Interrupt", 0xff8a96, 12.0, 580.0);
+            w.describe(.Button, "Interrupt", "", false, sr.x, sr.y, sr.w, sr.h);
+            cx += 10 + sw;
+        } else {
+            disp_col: u32 = if hov_st { 0xfaf4f1 } else { st_col };
+            dot_a: f64 = if is_run {
+                phase := ((ui_window::ticks() / 1_000_000) % 1600).f64() / 800.0;
+                tri := if phase <= 1.0 { phase } else { 2.0 - phase };
+                0.62 + 0.36 * tri
+            } else { 0.96 };
+            w.pill(rect(cx, sy - 7, 6, 6), disp_col, dot_a, disp_col, dot_a, 0, 0.0);
+            cx += 10;
+            w.label(cx, sy, sw + 2, &st_txt, disp_col, 12.0, if is_run || has_app { 580.0 } else { 500.0 });
+            w.describe(.Button, &st_txt, "", false, sr.x, sr.y, sr.w, sr.h);
+            cx += sw;
+        }
     }
 
     sep_w := w.label_width(" · ", 12.0, 450.0) ?? 14;

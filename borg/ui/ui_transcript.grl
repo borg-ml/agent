@@ -5,6 +5,7 @@ use json;
 use borg_artifact;
 use borg_types;
 use ffi_client;
+use net_tunnel;
 
 pub const IMAGE_LIMIT: u64 = 4194304;
 
@@ -24,6 +25,7 @@ pub struct Message {
     pub tool_summary: string = "".to_string(),
     pub tool_meta: string = "".to_string(),
     pub duration_ms: u64 = 0,
+    pub created_ms: u64 = 0,
     pub status: u16 = 0,
     pub level: u16 = 0,
     pub expanded: bool = false
@@ -210,18 +212,28 @@ fn humanize_tool(raw: &str) -> string {
 
 // Tool and diff previews stay distinct from runnable sources. Never surface thinking.
 pub fn format_duration(dms: u64) -> string {
-    if dms == 0 { return "".to_string(); }
-    if dms < 1000 { return f"{dms}ms"; }
-    if dms < 10000 { return f"{dms / 1000}.{(dms % 1000) / 100}s"; }
-    if dms < 60000 { return f"{dms / 1000}s"; }
-    if dms < 3600000 {
-        m := dms / 60000;
-        s := (dms % 60000) / 1000;
+    secs := dms / 1000;
+    if secs == 0 { return "".to_string(); }
+    if secs < 60 { return f"{secs}s"; }
+    if secs < 3600 {
+        m := secs / 60;
+        s := secs % 60;
         return if s < 10 { f"{m}m 0{s}s" } else { f"{m}m {s}s" };
     }
-    h := dms / 3600000;
-    m := (dms % 3600000) / 60000;
+    h := secs / 3600;
+    m := (secs % 3600) / 60;
     if m < 10 { f"{h}h 0{m}m" } else { f"{h}h {m}m" }
+}
+
+pub fn format_hhmm(ms: u64, utc_offset_s: i64) -> string {
+    if ms == 0 { return "".to_string(); }
+    sec := (ms / 1000).i64() + utc_offset_s;
+    day_sec := ((sec % 86400) + 86400) % 86400;
+    hh := day_sec / 3600;
+    mm := (day_sec % 3600) / 60;
+    h_s := if hh < 10 { f"0{hh}" } else { f"{hh}" };
+    m_s := if mm < 10 { f"0{mm}" } else { f"{mm}" };
+    f"{h_s}:{m_s}"
 }
 
 fn first_line_preview(raw: &str, limit: u64) -> string {
@@ -405,7 +417,8 @@ impl Transcript {
         self.through = last.val;
         for b in &blocks {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
-            if Some(row) := cached(b.block_id, &bytes) {
+            if Some(mut row) := cached(b.block_id, &bytes) {
+                row.created_ms = b.created_ms;
                 self.rows.push(row);
                 self.rows[self.rows.len() - 1].index_tail();
                 m := &self.rows[self.rows.len() - 1];
@@ -492,12 +505,17 @@ impl Transcript {
         if commit || delta.has_block() {
             block := if commit { borg_proto::RenderBlockCommit::root(&m).block() } else { delta.block() };
             if self.running == id { self.running = 0; }
-            if Some(row) := message(id, block, !commit) {
+            if Some(mut row) := message(id, block, !commit) {
                 if found {
                     expanded := self.rows[at].expanded;
+                    prev_ts := self.rows[at].created_ms;
+                    row.created_ms = if prev_ts > 0 { prev_ts } else { net_tunnel::wall_ms() };
                     self.rows[at] = row;
                     self.rows[at].expanded = expanded;
-                } else { self.rows.insert(at, row); }
+                } else {
+                    row.created_ms = net_tunnel::wall_ms();
+                    self.rows.insert(at, row);
+                }
                 if !commit && self.rows[at].language == "result" && self.rows[at].text.starts_with("Running · ") { self.running = id; }
                 self.revision += 1;
             } else {

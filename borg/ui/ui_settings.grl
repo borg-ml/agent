@@ -1,0 +1,631 @@
+module ui_settings;
+use ui_geometry;
+use ui_window;
+use ui_sessions;
+
+pub const ACT_NONE: u8 = 0;
+pub const ACT_CLOSE: u8 = 1;
+pub const ACT_OPEN_ACCOUNTS: u8 = 2;
+pub const ACT_OPEN_MODELS: u8 = 3;
+pub const ACT_OPEN_PALETTE: u8 = 4;
+pub const ACT_TOGGLE_CONTRAST: u8 = 5;
+
+const SEC_AGENT: u64 = 0;
+const SEC_PROVIDERS: u64 = 1;
+const SEC_TRANSCRIPT: u64 = 2;
+const SEC_APPEARANCE: u64 = 3;
+const SEC_NOTIFICATIONS: u64 = 4;
+const SEC_CAPTURE: u64 = 5;
+const SEC_SYSTEM: u64 = 6;
+const SEC_COUNT: u64 = 7;
+
+fn section_name(i: u64) -> &static str {
+    if i == SEC_AGENT { "Agent" }
+    else if i == SEC_PROVIDERS { "Providers" }
+    else if i == SEC_TRANSCRIPT { "Transcript" }
+    else if i == SEC_APPEARANCE { "Appearance" }
+    else if i == SEC_NOTIFICATIONS { "Notifications" }
+    else if i == SEC_CAPTURE { "Capture" }
+    else { "System" }
+}
+
+// Kind: 0 = toggle, 1 = segmented choice, 2 = action button, 3 = info/summary row
+struct SettingItem {
+    id: string,
+    title: string,
+    desc: string,
+    kind: u8,
+    on: bool = false,
+    selected: u64 = 0,
+    opts: []string = [],
+    action_label: string = "".to_string(),
+    value_text: string = "".to_string()
+}
+
+struct HitOpt {
+    item_idx: u64,
+    opt_idx: u64,
+    rect: ui_geometry::Rect
+}
+
+pub struct Settings {
+    pub open: bool = false,
+    pub section: u64 = 0,
+    pub scroll: i64 = 0,
+    max_scroll: i64 = 0,
+    opened_ns: u64 = 0,
+    modal_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    close_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    nav_rects: []ui_geometry::Rect = [],
+    row_rects: []ui_geometry::Rect = [],
+    opt_hits: []HitOpt = [],
+    items: []SettingItem = []
+}
+
+pub fn new() -> Settings { Settings { .. } }
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> ui_geometry::Rect {
+    ui_geometry::Rect { x, y, w, h }
+}
+
+fn s(v: &str) -> string { v.to_string() }
+
+impl Settings {
+    pub fn show(&mut self, app: &mut ui_sessions::Browser) {
+        self.open = true;
+        self.scroll = 0;
+        self.opened_ns = ui_window::ticks();
+        app.refresh_status_now();
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.scroll = 0;
+    }
+
+    pub fn animating(&self) -> bool {
+        if !self.open || self.opened_ns == 0 { return false; }
+        ui_window::ticks().saturating_sub(self.opened_ns) < 130_000_000
+    }
+
+    fn build_items(&mut self, app: &ui_sessions::Browser, contrast: bool) {
+        self.items.clear();
+        st := &app.cfg;
+        if self.section == SEC_AGENT {
+            mdl := if app.model.len() > 0 { app.model.to_string() } else { s("default") };
+            self.items.push(SettingItem {
+                id: s("model"), title: s("Model"),
+                desc: s("Active model for this session. Click to pick or filter models."),
+                kind: 2, action_label: mdl, ..
+            });
+            mut eff_opts := []string();
+            mut eff_sel: u64 = 0;
+            if app.efforts.len() > 0 {
+                for i in app.efforts.len() {
+                    eff_opts.push(app.efforts[i].to_string());
+                    if app.efforts[i] == app.effort { eff_sel = i; }
+                }
+            } else {
+                for v in ["low", "medium", "high", "xhigh"] {
+                    if v == app.effort { eff_sel = eff_opts.len(); }
+                    eff_opts.push(s(v));
+                }
+            }
+            self.items.push(SettingItem {
+                id: s("effort"), title: s("Reasoning effort"),
+                desc: s("Thinking depth before replying (higher is more thorough)."),
+                kind: 1, selected: eff_sel, opts: eff_opts, ..
+            });
+            self.items.push(SettingItem {
+                id: s("access"), title: s("Access mode"),
+                desc: s("How much Borg may execute before asking for approval."),
+                kind: 1, selected: app.access.clamp(0, 2).u64(),
+                opts: []string[s("Full access"), s("Auto"), s("Manual")], ..
+            });
+            sp_sel: u64 = if app.ultrafast { 2 } else if app.fast { 1 } else { 0 };
+            self.items.push(SettingItem {
+                id: s("speed"), title: s("Response speed"),
+                desc: s("Standard, Fast, or Ultrafast model routing when supported."),
+                kind: 1, selected: sp_sel,
+                opts: []string[s("Standard"), s("Fast"), s("Ultrafast")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("steer_active"), title: s("Messages while working"),
+                desc: s("Redirect Borg mid-turn immediately, or queue messages until the turn ends."),
+                kind: 1, selected: if st.steer_active { 0 } else { 1 },
+                opts: []string[s("Steer now"), s("Queue")], ..
+            });
+        } else if self.section == SEC_PROVIDERS {
+            prov := if app.provider.len() > 0 { app.provider.to_string() } else { s("Not set") };
+            self.items.push(SettingItem {
+                id: s("accounts"), title: s("Accounts & providers"),
+                desc: s("Manage OAuth subscriptions, API keys, usage windows, custom providers, and routing."),
+                kind: 2, action_label: s("Open Accounts…"), ..
+            });
+            self.items.push(SettingItem {
+                id: s("active_prov"), title: s("Active provider"),
+                desc: s("Current upstream provider serving this session."),
+                kind: 3, value_text: prov, ..
+            });
+            mdl := if app.model.len() > 0 { app.model.to_string() } else { s("—") };
+            self.items.push(SettingItem {
+                id: s("active_mdl"), title: s("Active model"),
+                desc: s("Click Change to browse all available models across connected providers."),
+                kind: 2, action_label: mdl, ..
+            });
+        } else if self.section == SEC_TRANSCRIPT {
+            self.items.push(SettingItem {
+                id: s("response_streaming"), title: s("Replies appear"),
+                desc: s("Stream replies word by word as tokens arrive, or by paragraph."),
+                kind: 1, selected: if st.streaming_word { 1 } else { 0 },
+                opts: []string[s("By paragraph"), s("Word by word")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("diff_expansion"), title: s("File edits"),
+                desc: s("How file diffs expand in the transcript."),
+                kind: 1, selected: st.diff_expansion.min(2),
+                opts: []string[s("Expanded"), s("Collapsed"), s("Until next")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("auto_expand_tools"), title: s("Open tool details"),
+                desc: s("Automatically expand details of every tool call, not just edits."),
+                kind: 0, on: st.auto_expand_tools, ..
+            });
+            self.items.push(SettingItem {
+                id: s("auto_expand_thinking"), title: s("Show thinking"),
+                desc: s("Keep model reasoning expanded while streaming."),
+                kind: 0, on: st.auto_expand_thinking, ..
+            });
+            self.items.push(SettingItem {
+                id: s("tool_click"), title: s("Clicking a tool"),
+                desc: s("Expand tool output inline in the thread or open fullscreen."),
+                kind: 1, selected: if st.tool_click_inline { 1 } else { 0 },
+                opts: []string[s("Fullscreen"), s("In place")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("action_descriptors"), title: s("Action summaries"),
+                desc: s("Show short inline summaries next to each tool call."),
+                kind: 0, on: st.action_descriptors, ..
+            });
+            self.items.push(SettingItem {
+                id: s("show_action_done_at"), title: s("Completion times"),
+                desc: s("Show when each group of actions finished."),
+                kind: 0, on: st.show_done_at, ..
+            });
+        } else if self.section == SEC_APPEARANCE {
+            self.items.push(SettingItem {
+                id: s("running_sweeps"), title: s("Animations"),
+                desc: s("Subtle motion cues for running rows, popovers, and selection glides."),
+                kind: 0, on: st.animations, ..
+            });
+            self.items.push(SettingItem {
+                id: s("show_footer"), title: s("Status footer"),
+                desc: s("Show bottom shortcut hints and status controls."),
+                kind: 0, on: st.show_footer, ..
+            });
+            self.items.push(SettingItem {
+                id: s("key_hints"), title: s("Shortcut numbers"),
+                desc: s("Show numbered Ctrl/Cmd shortcuts on controls."),
+                kind: 0, on: st.key_hints, ..
+            });
+            self.items.push(SettingItem {
+                id: s("composer_cursor"), title: s("Cursor shape"),
+                desc: s("Cursor style used in the TUI composer."),
+                kind: 1, selected: st.cursor.min(2),
+                opts: []string[s("Underline"), s("Bar"), s("Block")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("contrast"), title: s("High-contrast text"),
+                desc: s("Boost glyph alpha contrast in Borg UI (live toggle)."),
+                kind: 0, on: contrast, ..
+            });
+        } else if self.section == SEC_NOTIFICATIONS {
+            self.items.push(SettingItem {
+                id: s("completion_notifications"), title: s("Desktop notification"),
+                desc: s("Show a desktop notification when Borg finishes a turn."),
+                kind: 1, selected: st.notifications.min(2),
+                opts: []string[s("Off"), s("Unfocused"), s("Always")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("completion_sound"), title: s("Completion sound"),
+                desc: s("Play an audio cue when Borg finishes a turn."),
+                kind: 1, selected: st.sound.min(2),
+                opts: []string[s("Off"), s("Unfocused"), s("Always")], ..
+            });
+        } else if self.section == SEC_CAPTURE {
+            self.items.push(SettingItem {
+                id: s("capture.mode"), title: s("Capture mode"),
+                desc: s("Auto uses tap for still screenshot and hold for multi-frame burst."),
+                kind: 1, selected: st.capture_mode.min(2),
+                opts: []string[s("Auto"), s("Still"), s("Multi-frame")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("capture.hold_button"), title: s("Hold button"),
+                desc: s("Mouse side button watched on Linux for tap-vs-hold capture."),
+                kind: 1, selected: st.capture_hold_button.min(2),
+                opts: []string[s("Forward"), s("Back"), s("Off")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("capture.region_confirm"), title: s("Region confirm"),
+                desc: s("Off captures immediately on drag release; On keeps confirmation step."),
+                kind: 0, on: st.capture_region_confirm, ..
+            });
+            self.items.push(SettingItem {
+                id: s("capture.multiframe_target"), title: s("Multi-frame surface"),
+                desc: s("Focused display is fastest; focused window crops to the active window."),
+                kind: 1, selected: if st.capture_multiframe_window { 1 } else { 0 },
+                opts: []string[s("Display"), s("Window")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("capture.dictation"), title: s("Capture voice dictation"),
+                desc: s("Start local GPU dictation right after capturing a screenshot."),
+                kind: 0, on: st.capture_dictation, ..
+            });
+            self.items.push(SettingItem {
+                id: s("capture.hud"), title: s("Recording HUD"),
+                desc: s("Show floating Wayland HUD with thumbnail and live mic meter."),
+                kind: 0, on: st.capture_hud, ..
+            });
+            self.items.push(SettingItem {
+                id: s("capture.sounds"), title: s("Capture sounds"),
+                desc: s("Play audio cues when capture recording starts, stops, or delivers."),
+                kind: 0, on: st.capture_sounds, ..
+            });
+            self.items.push(SettingItem {
+                id: s("capture.notifications"), title: s("Capture notifications"),
+                desc: s("Show desktop notifications while recording, transcribing, and sending."),
+                kind: 0, on: st.capture_notifications, ..
+            });
+        } else {
+            // SEC_SYSTEM
+            self.items.push(SettingItem {
+                id: s("prevent_sleep"), title: s("Keep computer awake"),
+                desc: s("Prevent sleep while Borg is working or remote access is enabled."),
+                kind: 1, selected: st.keep_awake.min(2),
+                opts: []string[s("Off"), s("On"), s("Lid closed")], ..
+            });
+            self.items.push(SettingItem {
+                id: s("auto_copy_selection"), title: s("Copy on select"),
+                desc: s("Copy selected text to clipboard automatically on mouse release."),
+                kind: 0, on: st.auto_copy, ..
+            });
+            d_st := if app.dict_ready { s("Ready (local parakeet)") } else if app.dict_enabled { s("Enabled · installing/not ready") } else { s("Not configured") };
+            self.items.push(SettingItem {
+                id: s("dict_info"), title: s("Voice dictation"),
+                desc: s("Click the Mic button in the composer to dictate; run `borg dictation install` to configure."),
+                kind: 3, value_text: d_st, ..
+            });
+            lsp_t := if st.lsp_summary.len() > 0 { st.lsp_summary.to_string() } else { s("None active") };
+            self.items.push(SettingItem {
+                id: s("lsp_info"), title: s("Language servers"),
+                desc: s("LSP servers available to Borg for code navigation and diagnostics."),
+                kind: 3, value_text: lsp_t, ..
+            });
+            mcp_t := if st.mcp_summary.len() > 0 { st.mcp_summary.to_string() } else { s("None configured") };
+            self.items.push(SettingItem {
+                id: s("mcp_info"), title: s("MCP servers"),
+                desc: s("Connected MCP servers and exposed external tools."),
+                kind: 3, value_text: mcp_t, ..
+            });
+            rem_t := if st.remote_summary.len() > 0 { st.remote_summary.to_string() } else { s("Local only") };
+            self.items.push(SettingItem {
+                id: s("remote_info"), title: s("Remote & pairing"),
+                desc: s("Cross-device pairing and remote daemon reachability."),
+                kind: 3, value_text: rem_t, ..
+            });
+            self.items.push(SettingItem {
+                id: s("palette"), title: s("Command palette"),
+                desc: s("Run any quick action or keyboard command (Ctrl+Shift+P)."),
+                kind: 2, action_label: s("Open Palette"), ..
+            });
+        }
+    }
+
+    pub fn hover_key(&self, x: i64, y: i64) -> u64 {
+        if !self.open { return 0; }
+        if ui_geometry::contains(self.close_r, x, y) { return 1; }
+        for i in self.nav_rects.len() {
+            if ui_geometry::contains(self.nav_rects[i], x, y) { return 10 + i; }
+        }
+        for i in self.opt_hits.len() {
+            if ui_geometry::contains(self.opt_hits[i].rect, x, y) { return 1000 + i; }
+        }
+        for i in self.row_rects.len() {
+            if ui_geometry::contains(self.row_rects[i], x, y) { return 100 + i; }
+        }
+        0
+    }
+
+    pub fn pointer(&self, x: i64, y: i64) -> ui_window::Pointer {
+        if !self.open { return .Default; }
+        if ui_geometry::contains(self.close_r, x, y) { return .Hand; }
+        for r in &self.nav_rects {
+            if ui_geometry::contains(r.*, x, y) { return .Hand; }
+        }
+        for o in &self.opt_hits {
+            if ui_geometry::contains(o.rect, x, y) { return .Hand; }
+        }
+        .Default
+    }
+
+    pub fn wheel(&mut self, delta: f64) -> bool {
+        if !self.open || self.max_scroll <= 0 { return false; }
+        next := (self.scroll + (delta * 36.0).round().i64()).clamp(0, self.max_scroll);
+        if next == self.scroll { return false; }
+        self.scroll = next;
+        true
+    }
+
+    pub fn key(&mut self, code: u32) -> u8 {
+        if !self.open { return ACT_NONE; }
+        if code == 41 { self.close(); return ACT_CLOSE; }
+        if code == 82 && self.section > 0 { self.section -= 1; self.scroll = 0; }
+        if code == 81 && self.section + 1 < SEC_COUNT { self.section += 1; self.scroll = 0; }
+        ACT_NONE
+    }
+
+    fn apply_item(&mut self, item_idx: u64, opt_idx: u64, app: &mut ui_sessions::Browser) -> u8 {
+        if item_idx >= self.items.len() { return ACT_NONE; }
+        id := self.items[item_idx].id.to_string();
+        kind := self.items[item_idx].kind;
+        if id == "accounts" { self.close(); return ACT_OPEN_ACCOUNTS; }
+        if id == "model" || id == "active_mdl" { self.close(); return ACT_OPEN_MODELS; }
+        if id == "palette" { self.close(); return ACT_OPEN_PALETTE; }
+        if id == "contrast" { return ACT_TOGGLE_CONTRAST; }
+        if id == "effort" && opt_idx < self.items[item_idx].opts.len() {
+            v := self.items[item_idx].opts[opt_idx].to_string();
+            app.set_effort(&v);
+            return ACT_NONE;
+        }
+        if id == "access" {
+            lbl := if opt_idx == 0 { "full access" } else if opt_idx == 2 { "manual" } else { "auto" };
+            app.set_access(opt_idx.i64(), lbl);
+            return ACT_NONE;
+        }
+        if id == "speed" {
+            app.set_speed(opt_idx.u8());
+            return ACT_NONE;
+        }
+        if kind == 0 {
+            next := !self.items[item_idx].on;
+            // Optimistic local state update
+            if id == "auto_expand_tools" { app.cfg.auto_expand_tools = next; }
+            else if id == "auto_expand_thinking" { app.cfg.auto_expand_thinking = next; }
+            else if id == "action_descriptors" { app.cfg.action_descriptors = next; }
+            else if id == "show_action_done_at" { app.cfg.show_done_at = next; }
+            else if id == "running_sweeps" { app.cfg.animations = next; }
+            else if id == "show_footer" { app.cfg.show_footer = next; }
+            else if id == "key_hints" { app.cfg.key_hints = next; }
+            else if id == "auto_copy_selection" { app.cfg.auto_copy = next; }
+            else if id == "capture.region_confirm" { app.cfg.capture_region_confirm = next; }
+            else if id == "capture.dictation" { app.cfg.capture_dictation = next; }
+            else if id == "capture.hud" { app.cfg.capture_hud = next; }
+            else if id == "capture.sounds" { app.cfg.capture_sounds = next; }
+            else if id == "capture.notifications" { app.cfg.capture_notifications = next; }
+            app.set_config_key(&id, if next { "true" } else { "false" });
+            return ACT_NONE;
+        }
+        if kind == 1 {
+            if id == "steer_active" {
+                app.cfg.steer_active = opt_idx == 0;
+                app.set_config_key("steer_active", if opt_idx == 0 { "true" } else { "false" });
+            } else if id == "response_streaming" {
+                app.cfg.streaming_word = opt_idx == 1;
+                app.set_config_key("response_streaming", if opt_idx == 1 { "token" } else { "paragraph" });
+            } else if id == "diff_expansion" {
+                app.cfg.diff_expansion = opt_idx;
+                app.set_config_key("diff_expansion", if opt_idx == 0 { "expanded" } else if opt_idx == 1 { "collapsed" } else { "until_next_action" });
+            } else if id == "tool_click" {
+                app.cfg.tool_click_inline = opt_idx == 1;
+                app.set_config_key("tool_click", if opt_idx == 1 { "inline" } else { "fullscreen" });
+            } else if id == "composer_cursor" {
+                app.cfg.cursor = opt_idx;
+                app.set_config_key("composer_cursor", if opt_idx == 0 { "underline" } else if opt_idx == 1 { "bar" } else { "block" });
+            } else if id == "completion_notifications" {
+                app.cfg.notifications = opt_idx;
+                app.set_config_key("completion_notifications", if opt_idx == 0 { "off" } else if opt_idx == 1 { "unfocused" } else { "always" });
+            } else if id == "completion_sound" {
+                app.cfg.sound = opt_idx;
+                app.set_config_key("completion_sound", if opt_idx == 0 { "off" } else if opt_idx == 1 { "unfocused" } else { "always" });
+            } else if id == "prevent_sleep" {
+                app.cfg.keep_awake = opt_idx;
+                app.set_config_key("prevent_sleep", if opt_idx == 0 { "off" } else if opt_idx == 1 { "on" } else { "lid" });
+            } else if id == "capture.mode" {
+                app.cfg.capture_mode = opt_idx;
+                app.set_config_key("capture.mode", if opt_idx == 1 { "still" } else if opt_idx == 2 { "multiframe" } else { "auto" });
+            } else if id == "capture.hold_button" {
+                app.cfg.capture_hold_button = opt_idx;
+                app.set_config_key("capture.hold_button", if opt_idx == 1 { "back" } else if opt_idx == 2 { "none" } else { "forward" });
+            } else if id == "capture.multiframe_target" {
+                app.cfg.capture_multiframe_window = opt_idx == 1;
+                app.set_config_key("capture.multiframe_target", if opt_idx == 1 { "window" } else { "full" });
+            }
+        }
+        ACT_NONE
+    }
+
+    pub fn click(&mut self, x: i64, y: i64, app: &mut ui_sessions::Browser) -> u8 {
+        if !self.open { return ACT_NONE; }
+        if ui_geometry::contains(self.close_r, x, y) || !ui_geometry::contains(self.modal_r, x, y) {
+            self.close();
+            return ACT_CLOSE;
+        }
+        for i in self.nav_rects.len() {
+            if ui_geometry::contains(self.nav_rects[i], x, y) {
+                self.section = i;
+                self.scroll = 0;
+                return ACT_NONE;
+            }
+        }
+        for k in self.opt_hits.len() {
+            if ui_geometry::contains(self.opt_hits[k].rect, x, y) {
+                ii := self.opt_hits[k].item_idx;
+                oi := self.opt_hits[k].opt_idx;
+                return self.apply_item(ii, oi, app);
+            }
+        }
+        ACT_NONE
+    }
+
+    pub fn paint(&mut self, w: &mut ui_window::Window, app: &ui_sessions::Browser, contrast: bool) {
+        if !self.open { return; }
+        self.build_items(app, contrast);
+        sw := w.width;
+        sh := w.height;
+        (px, py) := w.pointer_pos();
+        has_ptr := px > 0.0 && py > 0.0;
+
+        // Crisp 115ms cubic-out scale/rise entrance
+        t_in := if self.opened_ns > 0 {
+            ((ui_window::ticks().saturating_sub(self.opened_ns)).f64() / 115_000_000.0).clamp(0.0, 1.0)
+        } else { 1.0 };
+        inv := 1.0 - t_in;
+        ease := 1.0 - inv * inv * inv;
+        rise := ((1.0 - ease) * 10.0).round().i64();
+
+        // Subtle dark obsidian backdrop scrim
+        w.set_layer(1);
+        w.fill_alpha(rect(0, 0, sw, sh), 0x090708, 0.56 * ease);
+
+        // Centered floating Liquid Glass Settings sheet
+        mw := (sw - 96).min(900).max(540);
+        mh := (sh - 96).min(620).max(380);
+        mx := (sw - mw) / 2;
+        my := (sh - mh) / 2 + rise;
+        mr := rect(mx, my, mw, mh);
+        self.modal_r = mr;
+
+        // Main dark frosted panel + crisp specular rim
+        w.card(mr, 20.0, 4.0, 1.0, 0x191519, 0.96 * ease, 0x131014, 0.97 * ease, 0xffffff, 0.08 * ease);
+
+        // Header bar inside modal
+        hdr_h: i64 = 52;
+        w.fill_alpha(rect(mx + 1, my + hdr_h, mw - 2, 1), 0xffffff, 0.025 * ease);
+        w.set_text_alpha(ease);
+        w.label(mx + 22, my + 32, 180, "Settings", 0xf7f1ee, 16.0, 620.0);
+        sec_t := section_name(self.section);
+        w.label(mx + 210, my + 32, mw - 280, sec_t, 0xa89ea3, 14.0, 520.0);
+
+        // Close button (×)
+        cr := rect(mx + mw - 40, my + 12, 28, 28);
+        self.close_r = cr;
+        chov := has_ptr && ui_geometry::contains(cr, px.i64(), py.i64());
+        w.pill(cr, 0xffffff, (if chov { 0.14 } else { 0.05 }) * ease, 0xffffff, (if chov { 0.09 } else { 0.03 }) * ease, 0xffffff, (if chov { 0.28 } else { 0.10 }) * ease);
+        w.label(cr.x + 9, cr.y + 19, 14, "×", if chov { 0xffffff } else { 0xc6bac0 }, 15.0, 550.0);
+
+        // Left category sidebar (190px)
+        side_w: i64 = 188;
+        w.fill_alpha(rect(mx + side_w, my + hdr_h + 1, 1, mh - hdr_h - 2), 0xffffff, 0.025 * ease);
+        self.nav_rects.clear();
+        for i in SEC_COUNT {
+            ny := my + hdr_h + 14 + i.i64() * 38;
+            nr := rect(mx + 12, ny, side_w - 24, 32);
+            self.nav_rects.push(nr);
+            sel := i == self.section;
+            nhov := has_ptr && ui_geometry::contains(nr, px.i64(), py.i64());
+            if sel {
+                w.card(nr, 9.0, 4.0, 1.0, 0xf27d24, 0.18 * ease, 0xdc6418, 0.11 * ease, 0xffb570, 0.34 * ease);
+            } else if nhov {
+                w.card(nr, 9.0, 4.0, 0.0, 0xffffff, 0.036 * ease, 0xffffff, 0.022 * ease, 0, 0.0);
+            }
+            lbl := section_name(i);
+            col: u32 = if sel { 0xfaf4f1 } else if nhov { 0xe6dce0 } else { 0xa89ea3 };
+            w.label(nr.x + 12, nr.y + 21, nr.w - 20, lbl, col, 13.5, if sel { 580.0 } else { 480.0 });
+        }
+        // Bottom hint in sidebar
+        w.label(mx + 22, my + mh - 18, side_w - 32, "Ctrl+,  ·  Esc", 0x6f666b, 11.5, 450.0);
+
+        // Right scrollable content pane
+        cx := mx + side_w + 18;
+        cw := mw - side_w - 36;
+        cy0 := my + hdr_h + 12;
+        ch := mh - hdr_h - 24;
+        row_h: i64 = 66;
+        total_h := self.items.len().i64() * row_h;
+        self.max_scroll = (total_h - ch).max(0);
+        self.scroll = self.scroll.clamp(0, self.max_scroll);
+
+        self.row_rects.clear();
+        self.opt_hits.clear();
+        w.clip_rows(cy0, ch.max(1));
+        for i in self.items.len() {
+            it := &self.items[i];
+            ry := cy0 + i.i64() * row_h - self.scroll;
+            if ry + row_h < cy0 || ry > cy0 + ch { continue; }
+            rr := rect(cx, ry, cw, row_h - 6);
+            self.row_rects.push(rr);
+            rhov := has_ptr && ui_geometry::contains(rr, px.i64(), py.i64());
+            w.card(rr, 12.0, 4.0, 1.0, 0xffffff, (if rhov { 0.026 } else { 0.014 }) * ease,
+                0xffffff, (if rhov { 0.018 } else { 0.009 }) * ease, 0xffffff, (if rhov { 0.055 } else { 0.024 }) * ease);
+
+            // Control on right side
+            mut ctrl_left := rr.x + rr.w - 14;
+            if it.kind == 0 {
+                // Apple-style toggle switch pill (42x24)
+                tw: i64 = 42; th: i64 = 24;
+                tr := rect(rr.x + rr.w - 14 - tw, rr.y + (rr.h - th) / 2, tw, th);
+                self.opt_hits.push(HitOpt { item_idx: i, opt_idx: 0, rect: tr });
+                thov := has_ptr && ui_geometry::contains(tr, px.i64(), py.i64());
+                if it.on {
+                    w.pill(tr, 0xf27d24, (if thov { 0.92 } else { 0.80 }) * ease, 0xdc6418, (if thov { 0.88 } else { 0.76 }) * ease, 0xffb570, 0.55 * ease);
+                    w.pill(rect(tr.x + tw - 21, tr.y + 3, 18, 18), 0xffffff, 0.98 * ease, 0xf5ece8, 0.98 * ease, 0, 0.0);
+                } else {
+                    w.pill(tr, 0xffffff, (if thov { 0.14 } else { 0.08 }) * ease, 0xffffff, (if thov { 0.10 } else { 0.05 }) * ease, 0xffffff, (if thov { 0.28 } else { 0.16 }) * ease);
+                    w.pill(rect(tr.x + 3, tr.y + 3, 18, 18), 0xc8bec2, 0.92 * ease, 0xafa5aa, 0.92 * ease, 0, 0.0);
+                }
+                ctrl_left = tr.x - 14;
+            } else if it.kind == 1 {
+                // Right-aligned segmented choice pills
+                mut rx := rr.x + rr.w - 12;
+                mut oi := it.opts.len();
+                while oi > 0 {
+                    oi -= 1;
+                    lbl := &it.opts[oi];
+                    lw := (w.label_width(lbl, 12.0, 540.0) ?? 48) + 18;
+                    pr := rect(rx - lw, rr.y + (rr.h - 26) / 2, lw, 26);
+                    self.opt_hits.push(HitOpt { item_idx: i, opt_idx: oi, rect: pr });
+                    sel := oi == it.selected;
+                    phov := has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
+                    if sel {
+                        w.pill(pr, 0xf27d24, (if phov { 0.34 } else { 0.24 }) * ease, 0xdc6418, (if phov { 0.22 } else { 0.15 }) * ease, 0xffb570, (if phov { 0.72 } else { 0.50 }) * ease);
+                        w.label(pr.x + 9, pr.y + 17, lw - 12, lbl, 0xfaf4f1, 12.0, 580.0);
+                    } else {
+                        w.pill(pr, 0xffffff, (if phov { 0.11 } else { 0.04 }) * ease, 0xffffff, (if phov { 0.07 } else { 0.025 }) * ease, 0xffffff, (if phov { 0.24 } else { 0.09 }) * ease);
+                        w.label(pr.x + 9, pr.y + 17, lw - 12, lbl, if phov { 0xf2e9e6 } else { 0xa89ea3 }, 12.0, 500.0);
+                    }
+                    rx -= lw + 6;
+                }
+                ctrl_left = rx - 10;
+            } else if it.kind == 2 {
+                // Action pill button
+                lw := ((w.label_width(&it.action_label, 12.5, 560.0) ?? 80) + 22).min(210);
+                ar := rect(rr.x + rr.w - 14 - lw, rr.y + (rr.h - 28) / 2, lw, 28);
+                self.opt_hits.push(HitOpt { item_idx: i, opt_idx: 0, rect: ar });
+                ahov := has_ptr && ui_geometry::contains(ar, px.i64(), py.i64());
+                w.pill(ar, 0xf27d24, (if ahov { 0.30 } else { 0.18 }) * ease, 0xdc6418, (if ahov { 0.18 } else { 0.11 }) * ease, 0xffb570, (if ahov { 0.70 } else { 0.44 }) * ease);
+                w.label(ar.x + 11, ar.y + 18, lw - 16, &it.action_label, 0xfaf4f1, 12.5, 560.0);
+                ctrl_left = ar.x - 14;
+            } else {
+                // Info summary value on right
+                vw := ((w.label_width(&it.value_text, 12.5, 500.0) ?? 90)).min(220);
+                w.label(rr.x + rr.w - 14 - vw, rr.y + 34, vw + 4, &it.value_text, 0x9c9196, 12.5, 500.0);
+                ctrl_left = rr.x + rr.w - 14 - vw - 14;
+            }
+
+            txt_w := (ctrl_left - (rr.x + 14)).max(100);
+            w.label(rr.x + 14, rr.y + 24, txt_w, &it.title, 0xf4edea, 14.0, 560.0);
+            w.label(rr.x + 14, rr.y + 44, txt_w, &it.desc, 0x8d8287, 11.8, 420.0);
+        }
+        w.unclip();
+
+        // Mini scrollbar on right pane if overflowing
+        if self.max_scroll > 0 {
+            sb_x := mx + mw - 10;
+            sb_h := (ch - 8).max(32);
+            th := ((sb_h.f64() * ch.f64() / total_h.max(1).f64()).round().i64()).max(28).min(sb_h);
+            ty := cy0 + 4 + ((sb_h - th).f64() * self.scroll.f64() / self.max_scroll.f64()).round().i64();
+            w.card(rect(sb_x, ty, 3, th), 1.5, 2.0, 0.0, 0xffffff, 0.16 * ease, 0xffffff, 0.16 * ease, 0, 0.0);
+        }
+        w.set_text_alpha(1.0);
+    }
+}
