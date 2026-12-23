@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.6)
+## Unreleased (since 0.28.7)
+
+## 0.28.7 (2026-12-23)
 - Fixed `borg-ui` action-group scroll isolation (`ui_reading.grl`): scrolling up inside a scrollable action box no longer leaks queued delta/inertia into the background transcript or jumps the viewport anchor when the top of the group is partially off-screen, and adds a brief edge-dwell at group boundaries.
 - Fixed Windows DNS resolution, drive-letter tool paths, and >4 KB named-pipe IPC freezes (`net_tunnel.grl`, `prov_router.grl`, `tool_registry.grl`, `tool_builtins.grl`, `borg_libc_win32.c`, `borg_sys_win32.c`): routed provider DNS through OS `getaddrinfo` instead of reading `/etc/resolv.conf`, added native Windows drive (`C:\...`, `C:/...`) and UNC path support to tool normalization and permission containment, waited briefly for async `ERROR_IO_PENDING` named-pipe kernel copies instead of immediately cancelling >4 KB reads/writes at 0 ms, and stopped setting unsupported `PIPE_NOWAIT` on overlapped named pipes.
 - Fixed `borg-ui` scrolling lockups and ping-pong jumps across Plan, Compaction, Goal, and action-group blocks by replacing byte-offset anchor matching with exact `(block, part, part_row)` row indexing, preserving anchors on the `above` fast-path, fixing spring wheel timestamp initialization, and lowering action-group scroll stall thresholds.
