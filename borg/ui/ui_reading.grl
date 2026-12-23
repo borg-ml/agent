@@ -290,7 +290,8 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
             if part == 0 {
                 // Start of a contiguous action/reasoning group -> emit turn-start borg header if right after user (or idx 0), then group header
                 if !prev_tool {
-                    if !prev_exists || t.view(idx - 1).user {
+                    turn_start := !prev_exists || t.view(idx - 1).user;
+                    if turn_start {
                         if prev_exists {
                             rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 14, spacer: true, .. });
                         }
@@ -326,7 +327,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                         code: false, block: msg.block_id, start: 0, text: glbl.to_string(),
                         h: 22, heading: false, user: false, group_row: true,
                         group_head: head_blk, group_total: n_act, group_offset: off, group_visible: win_vis,
-                        created_ms: msg.created_ms,
+                        created_ms: if turn_start || (prev_exists && (msg.created_ms / 60000) == (t.view(idx - 1).created_ms / 60000)) { 0 } else { msg.created_ms },
                         tool_status: gst, tool_expanded: !grp_collapsed,
                         tool_name: glbl, tool_summary: gscroll_hint, tool_meta: gmeta, ..
                     });
