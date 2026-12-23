@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.9)
+- The `borg-ui` Sessions screen matches the chat: floating glass controls instead of a full-width bar, a glass selection, compact two-line rows without dividers, and an unboxed preview. Restart UI sits at its top right when there is room.
 - `borg-ui`'s notices, Restart UI, Jump to bottom, connection and Review pills fade and slide in; notices, Restart UI and Jump to bottom also fade out. Reduced motion turns this off, and a notice no longer nudges the transcript up.
 
 ## 0.28.9 (2026-12-23)

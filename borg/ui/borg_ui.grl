@@ -45,27 +45,26 @@ fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
 }
 
 fn new_button(width: i64) -> ui_geometry::Rect {
-    // 7px concentric inset inside hdr_r = (16, 10, width - 32, 46, R=23) -> R_inner = 16
-    rect(width - 16 - 7 - 156, 17, 156, 32)
+    rect(width - 16 - 156, 12, 156, 36)
 }
 
 fn accounts_button(width: i64) -> ui_geometry::Rect {
     if width < 640 { return rect(0, 0, 0, 0); }
     nb := new_button(width);
-    rect(nb.x - 86 - 8, 18, 86, 30)
+    rect(nb.x - 92 - 8, 12, 92, 36)
 }
 
 fn settings_button(width: i64) -> ui_geometry::Rect {
     if width < 700 { return rect(0, 0, 0, 0); }
     ab := accounts_button(width);
-    rect(ab.x - 30 - 8, 18, 30, 30)
+    rect(ab.x - 36 - 8, 12, 36, 36)
 }
 
 // Clean vector Settings gear/cog icon (no font glyph dependency, razor-sharp at any DPI)
 fn search_trigger(width: i64) -> ui_geometry::Rect {
     if width < 920 { return rect(0, 0, 0, 0); }
-    w: i64 = 240;
-    rect((width - w) / 2 - 40, 18, w, 30)
+    w: i64 = 260;
+    rect((width - w) / 2 - 40, 12, w, 36)
 }
 
 fn search_close_button(width: i64) -> ui_geometry::Rect {
@@ -188,6 +187,12 @@ fn draw_wrapped_preview(w: &mut ui_window::Window, x: i64, y0: i64, max_w: i64, 
     y
 }
 
+// The daemon cuts long titles without a mark.
+fn full_title(title: &str) -> string {
+    if title.len() >= 60 && !title.ends_with("…") && !title.ends_with(".") && !title.ends_with("?") && !title.ends_with("!") { return f"{title}…"; }
+    title.to_string()
+}
+
 // A newer borg-ui is installed. It takes over when this is clicked, never on its own.
 fn draw_restart(w: &mut ui_window::Window, right: i64, y: i64, shown: f64) -> ui_geometry::Rect {
     label := "Restart UI";
@@ -215,10 +220,10 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     total_x := (width - total_w) / 2;
     list_w := if split { ((total_w * 50) / 100).min(700) } else { (width - 48).min(900) };
     list_x := if split { total_x } else { (width - list_w) / 2 };
-    row_h: i64 = if actions { 46 } else { 88 };
-    list := ui_rows::reveal(rect(list_x, 74, list_w, height - 120), row_h, count, first, cursor);
+    row_h: i64 = if actions { 46 } else { 62 };
+    list := ui_rows::reveal(rect(list_x, 72, list_w, height - 118), row_h, count, first, cursor);
 
-    // Layer 0: calm centered session list (card on selected & hovered rows, whisper-thin white hairlines otherwise)
+    w.glow(rect(0, 0, width, height), glow, 0.50);
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
     hov_idx := if has_ptr && py > 62.0 { ui_rows::hit(list, px.i64(), py.i64()) } else { None };
@@ -238,24 +243,19 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
                 if (tgt - sel_y.*).abs() <= 0.6 { sel_y.* = tgt; }
             }
             sc_r := rect(cr.x, sel_y.*.round().i64(), cr.w, cr.h - 4);
-            hov_sel := hov_idx == Some(cursor);
-            w.card(sc_r, 14.0, 4.0, 1.0, 0x4a3a42, if hov_sel { 0.46 } else { 0.36 }, 0x3d3037, if hov_sel { 0.46 } else { 0.36 }, 0xffffff, if hov_sel { 0.12 } else { 0.065 });
+            w.glass(sc_r, 16.0, 4.0, ui_glass::sheet(), px, py, if hov_idx == Some(cursor) { 0.30 } else { 0.0 });
         }
     } else {
         sel_y.* = -1.0;
     }
+    // Text sits above the selection's glass.
+    w.set_layer(1);
     for i in list.first..list.end {
         index := if search.open { search.hits[i] } else { i };
         r := ui_rows::row(list, i) ?? continue;
         card_r := rect(r.x, r.y + 2, r.w, r.h - 4);
         hov_row := hov_idx == Some(i);
-        if i != cursor {
-            if hov_row {
-                w.card(card_r, 14.0, 4.0, 1.0, 0xffffff, 0.036, 0xffffff, 0.024, 0xffffff, 0.068);
-            } else if i + 1 < list.end && i + 1 != cursor {
-                w.fill_alpha(rect(r.x + 18, r.y + r.h - 1, r.w - 36, 1), 0xffffff, 0.012);
-            }
-        }
+        if i != cursor && hov_row { w.card(card_r, 16.0, 4.0, 0.0, 0xffffff, 0.045, 0xffffff, 0.03, 0, 0.0); }
         if actions {
             item := search.actions[index];
             if w.accessible { w.describe(.Option, &f"{item.title}   {item.hint}", "", i == cursor, r.x, r.y, r.w, r.h); }
@@ -276,62 +276,36 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if age_s.len() > 0 {
             aw := w.label_width(&age_s, 12.0, 450.0) ?? 28;
             w.label(right_edge - aw, r.y + 26, aw + 4, &age_s, MUTED, 12.0, 450.0);
-            right_edge -= aw + 14;
+            right_edge = (right_edge - 34).min(right_edge - aw - 12);
         }
         row_app := has_app || row.pending_approvals > 0 || row.state == borg_proto::TURN_STATE_AWAITING_APPROVAL;
-        row_run := row.state == borg_proto::TURN_STATE_RUNNING || row.state == borg_proto::TURN_STATE_QUEUED || (active && app.running);
+        row_run := row.state == borg_proto::TURN_STATE_RUNNING || row.state == borg_proto::TURN_STATE_QUEUED || (active && app.running && app.turn_state != borg_proto::TURN_STATE_AWAITING_INPUT);
         row_wait := row.state == borg_proto::TURN_STATE_AWAITING_INPUT;
         row_fail := row.state == borg_proto::TURN_STATE_FAILED;
-        st := if row_app { "Approval" } else if row_run { "Running" } else if row_wait { "Waiting" } else if row_fail { "Failed" } else { "" };
+        st := if row_app { "approval" } else if row_run { "running" } else if row_wait { "waiting" } else if row_fail { "failed" } else { "" };
         if st.len() > 0 {
-            scol: u32 = if row_app { GOLD } else if row_run { 0xf29a4b } else if row_wait { 0x5cc8fa } else { 0xff7b88 };
-            sw := w.label_width(st, 12.0, 560.0) ?? 48;
-            pw := sw + (if row_run { 28.i64() } else { 24.i64() });
-            px0 := right_edge - pw;
-            w.pill(rect(px0, r.y + 11, pw, 22), scol, 0.14, scol, 0.08, scol, 0.34);
-            if row_run {
-                w.spinner(px0 + 8, r.y + 17, scol, 0.96);
-                w.label(px0 + 22, r.y + 26, sw + 2, st, scol, 12.0, 560.0);
-            } else {
-                w.pill(rect(px0 + 8, r.y + 19, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0);
-                w.label(px0 + 18, r.y + 26, sw + 2, st, scol, 12.0, 560.0);
-            }
-            right_edge -= pw + 12;
+            scol: u32 = if row_app { GOLD } else if row_run { 0xf29a4b } else if row_wait { 0x6ebed2 } else { 0xff7b88 };
+            sw := w.label_width(st, 12.0, 500.0) ?? 48;
+            w.label(right_edge - sw, r.y + 26, sw + 4, st, scol, 12.0, 500.0);
+            right_edge -= sw + 14;
+            if row_run { w.spinner(right_edge, r.y + 17, scol, 0.96); }
+            else { w.pill(rect(right_edge + 2, r.y + 19, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0); }
+            right_edge -= 14;
         }
         room := (right_edge - (r.x + 18)).max(80);
-        raw_t := if row.title.len() >= 60 && !row.title.ends_with("…") && !row.title.ends_with(".") && !row.title.ends_with("?") && !row.title.ends_with("!") { f"{row.title}…" } else { row.title.to_string() };
-        title_s := ui_window::ellipsis(w, &raw_t, room, 15.0, 550.0);
-        w.label(r.x + 18, r.y + 26, room, &title_s, TEXT, 15.0, 550.0);
+        title_s := ui_window::ellipsis(w, &full_title(&row.title), room, 14.5, 550.0);
+        w.label(r.x + 18, r.y + 26, room, &title_s, if i == cursor { 0xffffff } else { TEXT }, 14.5, 550.0);
         if has_app {
             w.label(r.x + 18, r.y + 46, r.w - 36, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
-        } else if split {
-            cwd_s := ui_composer::short_cwd(&row.cwd);
-            sub := if row.model.len() > 0 { f"{cwd_s}   ·   {row.model}" } else { cwd_s };
-            w.label(r.x + 18, r.y + 46, r.w - 36, &sub, MUTED, 12.0, 400.0);
-            last := clean_one_line(if row.response.len() > 0 { &row.response } else { &row.prompt }, 160);
-            if last.len() > 0 {
-                tail := ui_window::ellipsis(w, &last, r.w - 36, 12.5, 400.0);
-                w.label(r.x + 18, r.y + 66, r.w - 36, &tail, 0xb0a5a9, 12.5, 400.0);
-            }
         } else {
             cwd_s := ui_composer::short_cwd(&row.cwd);
-            sub := if row.model.len() > 0 { f"{cwd_s}   ·   {row.model}" } else { cwd_s };
-            w.label(r.x + 18, r.y + 43, r.w - 36, &sub, MUTED, 11.5, 400.0);
-            p_line := clean_one_line(&row.prompt, 140);
-            r_line := clean_one_line(&row.response, 140);
-            mut py_row := r.y + 60;
-            if p_line.len() > 0 {
-                uw := w.label_width("user", 11.5, 600.0) ?? 26;
-                w.label(r.x + 18, py_row, uw + 2, "user", 0x8cc8ff, 11.5, 600.0);
-                ptxt := ui_window::ellipsis(w, &p_line, (r.w - 44 - uw).max(60), 12.0, 420.0);
-                w.label(r.x + 24 + uw, py_row, (r.w - 42 - uw).max(60), &ptxt, 0xc8bfc3, 12.0, 420.0);
-                py_row += 16;
-            }
-            if r_line.len() > 0 {
-                bw := w.label_width("borg", 11.5, 600.0) ?? 26;
-                w.label(r.x + 18, py_row, bw + 2, "borg", 0xf5a356, 11.5, 600.0);
-                rtxt := ui_window::ellipsis(w, &r_line, (r.w - 44 - bw).max(60), 12.0, 420.0);
-                w.label(r.x + 24 + bw, py_row, (r.w - 42 - bw).max(60), &rtxt, 0xa89ea3, 12.0, 400.0);
+            cw := (w.label_width(&cwd_s, 12.5, 450.0) ?? 60).min(r.w / 2);
+            w.label(r.x + 18, r.y + 46, cw + 2, &cwd_s, 0xb5a9ae, 12.5, 450.0);
+            last := clean_one_line(if row.response.len() > 0 { &row.response } else { &row.prompt }, 160);
+            tail_w := r.w - 36 - cw - 12;
+            if tail_w > 60 {
+                tail := ui_window::ellipsis(w, if last.len() > 0 { &last } else { &row.model }, tail_w, 12.5, 400.0);
+                w.label(r.x + 18 + cw + 12, r.y + 46, tail_w, &tail, 0x857a7f, 12.5, 400.0);
             }
         }
     }
@@ -349,17 +323,12 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         prev_pos := match hov_idx { Some(hi) => if hi < count { hi } else { cursor }, None => cursor };
         sel_idx := if search.open { search.hits[prev_pos] } else { prev_pos };
         srow := &app.rows[sel_idx];
-        px_pane := list_x + list_w + 18;
-        pw_pane := (total_x + total_w - px_pane).max(260);
-        ph_pane := (height - 122).max(220);
-        pr := rect(px_pane, 76, pw_pane, ph_pane);
-        w.card(pr, 16.0, 4.0, 1.0, 0x181418, 0.56, 0x130f13, 0.64, 0xffffff, 0.085);
-        inner_x := pr.x + 20;
-        inner_w := pr.w - 40;
-        mut cy := pr.y + 30;
-        pt := ui_window::ellipsis(w, &srow.title, inner_w, 15.5, 600.0);
-        w.label(inner_x, cy, inner_w, &pt, TEXT, 15.5, 600.0);
-        cy += 22;
+        inner_x := list_x + list_w + 44;
+        inner_w := (total_x + total_w - inner_x).max(240).min(720);
+        mut cy: i64 = 100;
+        pt := ui_window::ellipsis(w, &full_title(&srow.title), inner_w, 18.0, 600.0);
+        w.label(inner_x, cy, inner_w, &pt, TEXT, 18.0, 600.0);
+        cy += 24;
         scwd := ui_composer::short_cwd(&srow.cwd);
         sage := format_age(srow.updated_ms, now_ms);
         mut meta_s := scwd;
@@ -367,10 +336,8 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         if sage.len() > 0 { meta_s.append(&f"  ·  {sage}"); }
         meta_clip := ui_window::ellipsis(w, &meta_s, inner_w, 12.0, 440.0);
         w.label(inner_x, cy, inner_w, &meta_clip, MUTED, 12.0, 440.0);
-        cy += 14;
-        w.fill_alpha(rect(inner_x, cy, inner_w, 1), 0xffffff, 0.07);
-        cy += 22;
-        max_body_y := pr.y + pr.h - 24;
+        cy += 34;
+        max_body_y := height - 70;
         if srow.prompt.len() == 0 && srow.response.len() == 0 {
             w.label(inner_x, cy, inner_w, if app.list_loaded { "No messages yet." } else { "Loading…" }, MUTED, 13.5, 420.0);
         } else {
@@ -392,16 +359,9 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             }
         }
     }
-    w.glow(rect(0, 0, width, height), glow, 0.50);
 
-    // Floating Liquid Glass capsule header bar (R=23, n=2 -> exact concentricity with + New session R=16 @ inset 7!)
-    hdr_r := rect(16, 10, width - 32, 46);
-    hover_hdr := px > 0.0 && py > 0.0 && py <= 76.0;
-    w.glass(hdr_r, 23.0, 2.0, ui_glass::sheet(), px, py.min(60.0), if hover_hdr { 0.30 } else { 0.0 });
-
-    // Layer 1: crisp typography & controls above glass
-    w.set_layer(1);
     if search.open {
+        w.glass(rect(16, 10, width - 32, 46), 23.0, 2.0, ui_glass::dock(), px, py.min(60.0), if has_ptr && py <= 76.0 { 0.30 } else { 0.0 });
         display := search.query.display();
         if actions { w.label(32, 39, 22, ">", ACCENT, 16.0, 600.0); }
         x: i64 = if actions { 54 } else { 32 };
@@ -433,57 +393,45 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         cw := w.label_width(&cnt_s, 13.0, 550.0) ?? 56;
         w.label(sc_r.x - 12 - cw, 38, cw + 4, &cnt_s, ACCENT, 13.0, 550.0);
     } else {
-        dot_col := if app.online { GREEN } else { GOLD };
-        w.pill(rect(34, 29, 8, 8), dot_col, 1.0, dot_col, 1.0, 0, 0.0);
-        w.label(50, 39, 104, "Sessions", TEXT, 18.0, 600.0);
-        if width >= 430 { w.label(146, 38, 94, f"{position} of {count}", MUTED, 13.0, 450.0); }
+        w.label(24, 36, 104, "Sessions", TEXT, 17.0, 600.0);
+        tw := w.label_width("Sessions", 17.0, 600.0) ?? 74;
+        if width >= 430 && count > 0 { w.label(24 + tw + 10, 36, 60, f"{count}", MUTED, 13.0, 450.0); }
         st_r := search_trigger(width);
         if st_r.w > 0 {
-            hov_st := has_ptr && ui_geometry::contains(st_r, px.i64(), py.i64());
-            w.pill(st_r, 0xffffff, if hov_st { 0.10 } else { 0.055 }, 0xffffff, if hov_st { 0.07 } else { 0.04 }, 0xffffff, if hov_st { 0.20 } else { 0.08 });
-            w.label(st_r.x + 14, 37, st_r.w - 72, "Search sessions…", if hov_st { 0xe8e0df } else { MUTED }, 12.5, 450.0);
+            hov_st := w.glass_pill(st_r, 0xffffff, 1.0);
+            w.label(st_r.x + 18, 35, st_r.w - 80, "Search sessions…", if hov_st { 0xe8e0df } else { MUTED }, 12.5, 450.0);
             kh := ui_switch::hint(keys.find);
-            khw := w.label_width(&kh, 11.5, 550.0) ?? 38;
-            kc_r := rect(st_r.x + st_r.w - khw - 18, 22, khw + 14, 22);
-            w.pill(kc_r, 0xffffff, 0.09, 0xffffff, 0.07, 0, 0.0);
-            w.label(kc_r.x + 7, 37, khw + 4, &kh, 0xcac0c4, 11.5, 550.0);
+            khw := w.label_width(&kh, 11.5, 500.0) ?? 38;
+            w.label(st_r.x + st_r.w - khw - 18, 35, khw + 4, &kh, 0x857a7f, 11.5, 500.0);
             w.describe(.Button, "Search sessions", "", false, st_r.x, st_r.y, st_r.w, st_r.h);
         }
         set_b := settings_button(width);
         if set_b.w > 0 {
-            hov_set := !settings.open && has_ptr && ui_geometry::contains(set_b, px.i64(), py.i64());
-            w.pill(set_b, 0xffffff, if hov_set { 0.14 } else { 0.05 }, 0xffffff, if hov_set { 0.09 } else { 0.03 }, 0xffffff, if hov_set { 0.28 } else { 0.11 });
+            hov_set := w.glass_pill(set_b, 0xffffff, 1.0);
             w.cog_icon((set_b.x + set_b.w / 2).f64(), (set_b.y + set_b.h / 2).f64(), 8.4, if hov_set { 0xfaf4f1 } else { 0xb5aab0 }, if hov_set { 0.98 } else { 0.86 });
             w.describe(.Button, "Settings (Ctrl+,)", "", false, set_b.x, set_b.y, set_b.w, set_b.h);
         }
         acc_b := accounts_button(width);
         if acc_b.w > 0 && app.online {
-            hov_acc := has_ptr && ui_geometry::contains(acc_b, px.i64(), py.i64());
-            w.pill(acc_b, 0xffffff, if hov_acc { 0.12 } else { 0.05 }, 0xffffff, if hov_acc { 0.08 } else { 0.03 }, 0xffffff, if hov_acc { 0.24 } else { 0.10 });
+            hov_acc := w.glass_pill(acc_b, 0xffffff, 1.0);
             acw := w.label_width("Accounts", 12.5, 520.0) ?? 56;
-            w.label(acc_b.x + (acc_b.w - acw) / 2, 37, acc_b.w - 8, "Accounts", if hov_acc { 0xfaf4f1 } else { 0xcac0c4 }, 12.5, 520.0);
+            w.label(acc_b.x + (acc_b.w - acw) / 2, 35, acc_b.w - 8, "Accounts", if hov_acc { 0xfaf4f1 } else { 0xcac0c4 }, 12.5, 520.0);
             w.describe(.Button, "Accounts", "", false, acc_b.x, acc_b.y, acc_b.w, acc_b.h);
         }
         button := new_button(width);
-        if !app.online && width >= 560 { w.label(button.x - 102, 38, 92, "Connecting…", GOLD, 13.0, 550.0); }
         ready := app.online && !app.creating;
-        hover_new := ready && px > 0.0 && py > 0.0 && ui_geometry::contains(button, px.i64(), py.i64());
+        hover_new := w.glass_pill(button, if ready { 0xf27d24 } else { 0xffffff }, 1.0) && ready;
         if ready {
-            top_a: f64 = if hover_new { 0.28 } else { 0.17 };
-            bot_a: f64 = if hover_new { 0.18 } else { 0.10 };
-            rim_a: f64 = if hover_new { 0.68 } else { 0.44 };
-            w.pill(button, 0xf27d24, top_a, 0xdc6418, bot_a, 0xffb570, rim_a);
             w.describe(.Button, "+ New session Ctrl+N", "", count == 0, button.x, button.y, button.w, button.h);
-            w.label(button.x + 14, 38, 14, "+", 0xf5a255, 14.5, 620.0);
-            w.label(button.x + 28, 37, 94, "New session", 0xf6ede8, 13.0, 560.0);
+            w.label(button.x + 16, 36, 14, "+", 0xf5a255, 14.5, 620.0);
+            w.label(button.x + 30, 35, 94, "New session", if hover_new { 0xffffff } else { 0xf6ede8 }, 13.0, 560.0);
             kw := w.label_width("^N", 11.5, 500.0) ?? 18;
-            w.label(button.x + button.w - kw - 14, 37, kw + 4, "^N", 0xb8a8ae, 11.5, 500.0);
+            w.label(button.x + button.w - kw - 16, 35, kw + 4, "^N", 0xb8a8ae, 11.5, 500.0);
         } else {
-            w.pill(button, 0xffffff, 0.04, 0xffffff, 0.025, 0xffffff, 0.10);
             action := if app.creating { "Creating…" } else { "Connecting…" };
             w.describe(.Button, action, "", count == 0, button.x, button.y, button.w, button.h);
             aw := w.label_width(action, 12.5, 520.0) ?? 80;
-            w.label(button.x + (button.w - aw) / 2, 37, button.w - 12, action, MUTED, 12.5, 520.0);
+            w.label(button.x + (button.w - aw) / 2, 35, button.w - 12, action, MUTED, 12.5, 520.0);
         }
     }
 
@@ -1027,8 +975,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if w.present() { terminal.resume_chat(); }
             } else {
                 list = draw(w, app, &mut search, &mut settings, keys, list.first, glow_state, &mut list_sel_y, dt);
-                corner_x := w.width - 16;
-                corner_y := w.height - 48;
+                wide := w.width >= 1140 && !search.open;
+                corner_x := if wide { settings_button(w.width).x - 8 } else { w.width - 16 };
+                corner_y := if wide { 12.i64() } else { w.height - 48 };
                 re_in := w.presence(ui_window::FADE_RESTART, update_ready && !settings.open);
                 hdr_reload_rect = if re_in > 0.0 { draw_restart(w, corner_x, corner_y + ((1.0 - re_in) * 6.0).round().i64(), re_in) } else { rect(0, 0, 0, 0) };
                 w.present();
