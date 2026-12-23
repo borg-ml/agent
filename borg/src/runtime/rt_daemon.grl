@@ -1702,6 +1702,16 @@ struct PendingMcpInput {
     raw_input: string
 }
 
+struct StreamingTool {
+    index: u64,
+    call_id: string,
+    tool_name: string,
+    block_id: u64,
+    pre_block_id: u64,
+    raw_args: string,
+    last_push_ms: u64
+}
+
 struct Turn {
     active: bool,
     id: u64,
@@ -1755,6 +1765,8 @@ struct Turn {
     // Active foreground non-blocking shell (`Phase::Exec`) or python cell (`Phase::Python`).
     running_shell: []BgShell,
     running_cell: []BgCell,
+    // Live tool-call cards opened while the provider is still streaming tool call arguments.
+    streaming_tools: []StreamingTool,
     // Live tool-call cards emitted by an ACP agent during this turn.
     acp_tools: []AcpToolBlock,
     // Recent `agent_mcp.call` inputs buffered if MCP call arrives just before ACP's `tool_call` frame.
@@ -1847,6 +1859,7 @@ fn idle_turn() -> Turn {
         pending_steers: []QueuedPrompt(),
         running_shell: []BgShell(),
         running_cell: []BgCell(),
+        streaming_tools: []StreamingTool(),
         acp_tools: []AcpToolBlock(),
         pending_mcp_inputs: []PendingMcpInput(),
         acp_steer_after_tool: false,
@@ -10522,7 +10535,14 @@ impl Daemon {
                     encrypted_content: cb.encrypted_content
                 }));
             },
+            .ToolCallStart(ts) => {
+                self.on_tool_call_start(si, ts.index, ts.id.bytes(), ts.name.bytes());
+            },
+            .ToolCallArgsDelta(ta) => {
+                self.on_tool_call_args_delta(si, ta.index, ta.delta.bytes());
+            },
             .ToolCallDone(c) => {
+                self.on_tool_call_done_preview(si, &c);
                 self.sessions[si].turn.calls.push(c);
             },
             .TurnDone(stop) => {
@@ -10772,8 +10792,160 @@ impl Daemon {
         self.sessions[si].turn.ordered_reasoning.clear();
     }
 
+    fn on_tool_call_start(&mut self, si: u64, index: u64, id: &[u8], name: &[u8]) {
+        if !self.sessions[si].turn.active || (name.len() == 0) || (name == b"send_user_message") {
+            return;
+        }
+        // Close any open streaming thinking block once tool-call generation begins.
+        self.close_thinking(si);
+        turn := self.sessions[si].turn.id;
+        // Avoid duplicating if the provider emits multiple start events for the same index/id.
+        for i in self.sessions[si].turn.streaming_tools.len() {
+            if (self.sessions[si].turn.streaming_tools[i].index == index)
+                || ((id.len() > 0) && (self.sessions[si].turn.streaming_tools[i].call_id.bytes() == id)) {
+                if id.len() > 0 {
+                    self.sessions[si].turn.streaming_tools[i].call_id = id.to_text_lossy();
+                }
+                return;
+            }
+        }
+        pre_bid := self.new_block_id();
+        card := make_tool_card(id, name, borg_proto::TOOL_STATUS_PENDING, b"", b"", b"", None, None);
+        bid := self.block_open(si, turn, card);
+        self.sessions[si].turn.streaming_tools.push(StreamingTool {
+            index,
+            call_id: id.to_text_lossy(),
+            tool_name: name.to_text_lossy(),
+            block_id: bid,
+            pre_block_id: pre_bid,
+            raw_args: "".to_string(),
+            last_push_ms: mono_ms()
+        });
+    }
+
+    fn on_tool_call_args_delta(&mut self, si: u64, index: u64, delta: &[u8]) {
+        if !self.sessions[si].turn.active || (delta.len() == 0) {
+            return;
+        }
+        mut found: u64? = None;
+        for i in self.sessions[si].turn.streaming_tools.len() {
+            if self.sessions[si].turn.streaming_tools[i].index == index {
+                found = Some(i);
+                break;
+            }
+        }
+        if found.is_none() && (self.sessions[si].turn.streaming_tools.len() > 0) {
+            found = Some(self.sessions[si].turn.streaming_tools.len() - 1);
+        }
+        Some(ti) := found else { return; };
+        max_raw: u64 = 65536;
+        if self.sessions[si].turn.streaming_tools[ti].raw_args.len() < max_raw {
+            rem := max_raw - self.sessions[si].turn.streaming_tools[ti].raw_args.len();
+            mut take_len := rem.min(delta.len());
+            if take_len < delta.len() {
+                while (take_len > 0) && ((delta[take_len] & 192) == 128) { take_len -= 1; }
+            }
+            self.sessions[si].turn.streaming_tools[ti].raw_args.append(&delta[0..take_len].to_text_lossy());
+        }
+        now := mono_ms();
+        has_nl := delta.find("\n").is_some() || delta.find("
+").is_some();
+        prev_ms := self.sessions[si].turn.streaming_tools[ti].last_push_ms;
+        if !has_nl && (now >= prev_ms) && ((now - prev_ms) < 40) {
+            return;
+        }
+        self.sessions[si].turn.streaming_tools[ti].last_push_ms = now;
+        bid := self.sessions[si].turn.streaming_tools[ti].block_id;
+        cid := self.sessions[si].turn.streaming_tools[ti].call_id.bytes().to_vec();
+        tname := self.sessions[si].turn.streaming_tools[ti].tool_name.bytes().to_vec();
+        raw := self.sessions[si].turn.streaming_tools[ti].raw_args.bytes().to_vec();
+        cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
+        (summary, preview) := partial_tool_view(&cwd_bytes, &tname, &raw);
+        card := make_tool_card(&cid, &tname, borg_proto::TOOL_STATUS_PENDING, summary.bytes(), preview.bytes(), b"", None, None);
+        self.block_replace(si, bid, card);
+    }
+
+    fn on_tool_call_done_preview(&mut self, si: u64, c: &prov_types::ToolCall) {
+        if !self.sessions[si].turn.active || (c.name == "send_user_message") {
+            return;
+        }
+        mut found: u64? = None;
+        for i in self.sessions[si].turn.streaming_tools.len() {
+            st := &self.sessions[si].turn.streaming_tools[i];
+            if (c.id.len() > 0) && (st.call_id == c.id) {
+                found = Some(i);
+                break;
+            }
+        }
+        if found.is_none() {
+            for i in self.sessions[si].turn.streaming_tools.len() {
+                st := &self.sessions[si].turn.streaming_tools[i];
+                if (st.tool_name == c.name) && (st.call_id.len() == 0) {
+                    found = Some(i);
+                    break;
+                }
+            }
+        }
+        Some(ti) := found else { return; };
+        if c.id.len() > 0 {
+            self.sessions[si].turn.streaming_tools[ti].call_id = c.id.bytes().to_text_lossy();
+        }
+        bid := self.sessions[si].turn.streaming_tools[ti].block_id;
+        cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
+        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj([]json::Member());
+        mut summary := "".to_string();
+        mut preview := "".to_string();
+        if (c.name == "python") || (c.name == tool_codemode::RUNTIME_EXEC_TOOL) {
+            ra := tool_codemode::parse_runtime_exec(&args);
+            (def_sum, inp) := tool_start_view(&cwd_bytes, c.name.bytes(), &args, c.arguments.bytes());
+            summary = if ra.action.len() > 0 { ra.action } else { def_sum };
+            preview = inp;
+        } else {
+            (s, p) := tool_start_view(&cwd_bytes, c.name.bytes(), &args, c.arguments.bytes());
+            summary = s;
+            preview = p;
+        }
+        card := make_tool_card(c.id.bytes(), c.name.bytes(), borg_proto::TOOL_STATUS_PENDING, summary.bytes(), preview.bytes(), b"", None, None);
+        self.block_replace(si, bid, card);
+    }
+
+    fn take_streaming_tool_block(&mut self, si: u64, call_id: &[u8]) -> u64? {
+        if call_id.len() == 0 {
+            return None;
+        }
+        for i in self.sessions[si].turn.streaming_tools.len() {
+            if self.sessions[si].turn.streaming_tools[i].call_id.bytes() == call_id {
+                st := self.sessions[si].turn.streaming_tools.remove(i);
+                return Some(st.block_id);
+            }
+        }
+        None
+    }
+
+    fn open_or_reuse_tool_block(&mut self, si: u64, turn: u64, call_id: &[u8], card: Block) -> u64 {
+        if Some(bid) := self.take_streaming_tool_block(si, call_id) {
+            self.block_replace(si, bid, card);
+            return bid;
+        }
+        self.block_open(si, turn, card)
+    }
+
+    fn finalize_streaming_tools(&mut self, si: u64, status: u16) {
+        while self.sessions[si].turn.streaming_tools.len() > 0 {
+            st := self.sessions[si].turn.streaming_tools.remove(0);
+            cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
+            (summary, preview) := partial_tool_view(&cwd_bytes, st.tool_name.bytes(), st.raw_args.bytes());
+            done := make_tool_card(st.call_id.bytes(), st.tool_name.bytes(), status, summary.bytes(), preview.bytes(), b"", None, None);
+            self.block_replace(si, st.block_id, done);
+            self.block_commit(si, st.block_id);
+        }
+    }
+
     fn finish_step(&mut self, si: u64, use_tools: bool, cancelled: bool) {
         self.finalize_acp_tools(si, cancelled);
+        if !use_tools {
+            self.finalize_streaming_tools(si, if cancelled { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_FAILED });
+        }
         self.close_step(si, use_tools);
         self.retire_stream(si);
         self.sessions[si].turn.retries = 0;
@@ -11085,6 +11257,7 @@ impl Daemon {
         self.sessions[si].turn.acp_cancelling = false;
         self.sessions[si].turn.acp_cancel_deadline_ms = 0;
         self.finalize_acp_tools(si, true);
+        self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED);
         self.close_thinking(si);
         id := self.sessions[si].turn.text_block;
         if id != 0 {
@@ -11681,6 +11854,7 @@ impl Daemon {
 
     fn complete_turn(&mut self, si: u64, state: u16, detail: &[u8]) {
         turn := self.sessions[si].turn.id;
+        self.finalize_streaming_tools(si, if state == borg_proto::TURN_STATE_CANCELLED { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_FAILED });
         self.commit_undo(si, turn);
         self.clear_acp_turn_state(si);
         self.sessions[si].turn.active = false;
@@ -12445,6 +12619,11 @@ impl Daemon {
                 self.start_or_execute_tool(si, &c, None);
             },
             .Deny(why) => {
+                if Some(bid) := self.take_streaming_tool_block(si, c.id.bytes()) {
+                    done := make_tool_card(c.id.bytes(), c.name.bytes(), borg_proto::TOOL_STATUS_FAILED, b"", b"", f"denied: {why}".bytes(), None, Some(0));
+                    self.block_replace(si, bid, done);
+                    self.block_commit(si, bid);
+                }
                 self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().to_text_lossy(), content: f"denied: {why}", is_error: true });
                 self.sessions[si].turn.call_index += 1;
             },
@@ -12500,10 +12679,26 @@ impl Daemon {
         }
         self.reset_visible_update_clock(si);
         turn := self.sessions[si].turn.id;
+        mut eff_id := explicit_id;
         mut ins := self.sessions[si].blocks.len();
-        if explicit_id != 0 {
-            while (ins > 0) && (self.sessions[si].blocks[ins - 1].block_id > explicit_id) {
+        if eff_id != 0 {
+            while (ins > 0) && (self.sessions[si].blocks[ins - 1].block_id > eff_id) {
                 ins -= 1;
+            }
+        } else {
+            // Skip past any live TOOL_STATUS_PENDING cards opened during streaming so
+            // preamble deduplication checks the message right before the tool call and
+            // standalone `say` / `send_user_message` updates land before the tool card.
+            while (ins > 0) && (self.sessions[si].blocks[ins - 1].turn == turn) {
+                is_pending_tool := match &self.sessions[si].blocks[ins - 1].block {
+                    .ToolCall(tc) => tc.status == borg_proto::ToolStatus(borg_proto::TOOL_STATUS_PENDING),
+                    _ => false
+                };
+                if is_pending_tool {
+                    ins -= 1;
+                } else {
+                    break;
+                }
             }
         }
         mut drop := false;
@@ -12522,8 +12717,17 @@ impl Daemon {
             self.sessions[si].blocks[ins - 1].from_stream = false;
             return;
         }
+        if eff_id == 0 {
+            for k in self.sessions[si].turn.streaming_tools.len() {
+                if self.sessions[si].turn.streaming_tools[k].pre_block_id != 0 {
+                    eff_id = self.sessions[si].turn.streaming_tools[k].pre_block_id;
+                    self.sessions[si].turn.streaming_tools[k].pre_block_id = 0;
+                    break;
+                }
+            }
+        }
         meta := self.assistant_meta(si);
-        self.commit_new_at(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.to_text_lossy(), meta }), explicit_id, created_ms_cap);
+        self.commit_new_at(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.to_text_lossy(), meta }), eff_id, created_ms_cap);
         if self.sessions[si].turn.phase == Phase::Acp {
             self.record(si, rt_context::ContextMessage::text(.Assistant, &text.to_text_lossy()));
         }
@@ -12626,7 +12830,7 @@ impl Daemon {
         cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
         (summary, inp) := tool_start_view(&cwd_bytes, b"exec", &args, c.arguments.bytes());
         card := make_tool_card(c.id.bytes(), b"exec", borg_proto::TOOL_STATUS_RUNNING, summary.bytes(), inp.bytes(), b"", None, None);
-        block := self.block_open(si, turn, card);
+        block := self.open_or_reuse_tool_block(si, turn, c.id.bytes(), card);
         sid := self.sessions[si].sid;
         mut handle: []rt_durable::EffectHandle = [];
         eid := uuid_text(&new_uuid());
@@ -12950,7 +13154,7 @@ impl Daemon {
         (def_summary, inp) := tool_start_view(&cwd_bytes, tname.bytes(), &args, c.arguments.bytes());
         summary := if ra.action.len() > 0 { ra.action.bytes().to_text_lossy() } else { def_summary };
         card := make_tool_card(c.id.bytes(), tname.bytes(), borg_proto::TOOL_STATUS_RUNNING, summary.bytes(), inp.bytes(), b"", None, None);
-        block := self.block_open(si, turn, card);
+        block := self.open_or_reuse_tool_block(si, turn, c.id.bytes(), card);
         sid := self.sessions[si].sid;
         mut handle: []rt_durable::EffectHandle = [];
         eid := uuid_text(&new_uuid());
@@ -14140,7 +14344,7 @@ impl Daemon {
         args_text_now := json::to_text(&args);
         (card_summary, card_input) := tool_start_view(&cwd_bytes, name.bytes(), &args, args_text_now.bytes());
         card := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_RUNNING, card_summary.bytes(), card_input.bytes(), b"", None, None);
-        block := self.block_open(si, turn, card);
+        block := self.open_or_reuse_tool_block(si, turn, c.id.bytes(), card);
         if before_hook.blocked {
             why := if before_hook.reason.len() > 0 { before_hook.reason } else { f"blocked by tool_execute_before hook for `{name}`" };
             done_b := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_FAILED, card_summary.bytes(), card_input.bytes(), why.bytes(), None, Some(0));
@@ -16958,14 +17162,14 @@ impl Daemon {
         if has_unseen || (active_sids.len() == 0) || self.has_new_input(si) {
             report := self.build_wait_agent_report(si, false);
             done := make_tool_card(c.id.bytes(), b"wait_agent", borg_proto::TOOL_STATUS_SUCCEEDED, b"waiting for subagents", b"", report.bytes(), None, Some(0));
-            bid := self.block_open(si, turn, done);
+            bid := self.open_or_reuse_tool_block(si, turn, c.id.bytes(), done);
             self.block_commit(si, bid);
             self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().to_text_lossy(), content: report, is_error: false });
             self.sessions[si].turn.call_index += 1;
             return;
         }
         card := make_tool_card(c.id.bytes(), b"wait_agent", borg_proto::TOOL_STATUS_RUNNING, b"waiting for subagents", b"", b"", None, None);
-        bid := self.block_open(si, turn, card);
+        bid := self.open_or_reuse_tool_block(si, turn, c.id.bytes(), card);
         self.watchers.wait_agent(self.sessions[si].sid, active_sids);
         self.sessions[si].turn.wait_call_id = c.id.bytes().to_text_lossy();
         self.sessions[si].turn.wait_block_id = bid;
@@ -24224,6 +24428,7 @@ impl Daemon {
             jm("auto_expand_thinking", jbool(prefs.auto_expand_thinking)),
             jm("tool_click_inline", jbool(prefs.tool_click_inline)),
             jm("action_descriptors", jbool(prefs.action_descriptors)),
+            jm("stream_tool_calls", jbool(prefs.stream_tool_calls)),
             jm("show_done_at", jbool(prefs.show_done_at)),
             jm("user_label", jstr(prefs.user_label.bytes())),
             jm("assistant_label", jstr(prefs.assistant_label.bytes())),
@@ -28176,6 +28381,215 @@ fn with_outcome(detail: &[u8], outcome: &[u8]) -> string {
         return detail.to_text_lossy();
     }
     f"{detail.to_text_lossy()}\noutcome: {outcome.to_text_lossy()}"
+}
+
+fn hex_nibble(b: u8) -> u32? {
+    if (b >= b'0') && (b <= b'9') { return Some((b - b'0').u32()); }
+    if (b >= b'a') && (b <= b'f') { return Some((b - b'a' + 10).u32()); }
+    if (b >= b'A') && (b <= b'F') { return Some((b - b'A' + 10).u32()); }
+    None
+}
+
+fn push_utf8_cp(out: &mut []u8, cp: u32) {
+    if cp < 128 {
+        out.push(cp.u8());
+    } else if cp < 2048 {
+        out.push((192 | (cp >> 6)).u8());
+        out.push((128 | (cp & 63)).u8());
+    } else if cp < 65536 {
+        out.push((224 | (cp >> 12)).u8());
+        out.push((128 | ((cp >> 6) & 63)).u8());
+        out.push((128 | (cp & 63)).u8());
+    } else {
+        out.push((240 | (cp >> 18)).u8());
+        out.push((128 | ((cp >> 12) & 63)).u8());
+        out.push((128 | ((cp >> 6) & 63)).u8());
+        out.push((128 | (cp & 63)).u8());
+    }
+}
+
+// Extracts a top-level JSON string field even while the JSON object or string is still streaming.
+fn partial_json_str(raw: &[u8], key: &[u8], max_bytes: u64) -> (bool, string) {
+    mut i: u64 = 0;
+    n := raw.len();
+    // Skip leading whitespace and opening '{'
+    while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'') || (raw[i] == b'
+')) { i += 1; }
+    if (i >= n) || (raw[i] != b'{') { return (false, "".to_string()); }
+    i += 1;
+    mut depth: i64 = 1;
+    while i < n {
+        while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'') || (raw[i] == b'
+') || (raw[i] == b',')) { i += 1; }
+        if i >= n { break; }
+        if (depth == 1) && (raw[i] == b'"') {
+            i += 1;
+            kstart := i;
+            while (i < n) && (raw[i] != b'"') {
+                if (raw[i] == b'\\') && (i + 1 < n) { i += 2; } else { i += 1; }
+            }
+            if i >= n { break; }
+            kslice := raw[kstart..i];
+            i += 1; // skip closing '"'
+            while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'') || (raw[i] == b'
+')) { i += 1; }
+            if (i >= n) || (raw[i] != b':') { continue; }
+            i += 1;
+            while (i < n) && ((raw[i] == b' ') || (raw[i] == b'	') || (raw[i] == b'') || (raw[i] == b'
+')) { i += 1; }
+            if i >= n { break; }
+            matched := kslice == key;
+            if raw[i] == b'"' {
+                i += 1;
+                mut out := []u8();
+                while i < n {
+                    b := raw[i];
+                    if b == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    if b == b'\\' {
+                        if i + 1 >= n { break; }
+                        esc := raw[i + 1];
+                        if matched && (out.len() < max_bytes) {
+                            if esc == b'n' { out.push(b'
+'); }
+                            else if esc == b'r' { out.push(b''); }
+                            else if esc == b't' { out.push(b'	'); }
+                            else if esc == b'"' { out.push(b'"'); }
+                            else if esc == b'\\' { out.push(b'\\'); }
+                            else if esc == b'/' { out.push(b'/'); }
+                            else if (esc == b'u') && (i + 5 < n) {
+                                h0 := hex_nibble(raw[i + 2]);
+                                h1 := hex_nibble(raw[i + 3]);
+                                h2 := hex_nibble(raw[i + 4]);
+                                h3 := hex_nibble(raw[i + 5]);
+                                if h0.is_some() && h1.is_some() && h2.is_some() && h3.is_some() {
+                                    cp := ((h0 ?? 0) << 12) | ((h1 ?? 0) << 8) | ((h2 ?? 0) << 4) | (h3 ?? 0);
+                                    push_utf8_cp(&mut out, cp);
+                                    i += 6;
+                                    continue;
+                                }
+                            } else {
+                                out.push(esc);
+                            }
+                        } else if (esc == b'u') && (i + 5 < n) {
+                            i += 6;
+                            continue;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if matched && (out.len() < max_bytes) {
+                        out.push(b);
+                    }
+                    i += 1;
+                }
+                if matched {
+                    return (true, out.to_text_lossy());
+                }
+                continue;
+            }
+            // Non-string value: skip nested containers or scalar
+            if (raw[i] == b'{') || (raw[i] == b'[') {
+                mut d: i64 = 1;
+                i += 1;
+                while (i < n) && (d > 0) {
+                    if raw[i] == b'"' {
+                        i += 1;
+                        while (i < n) && (raw[i] != b'"') {
+                            if (raw[i] == b'\\') && (i + 1 < n) { i += 2; } else { i += 1; }
+                        }
+                        if i < n { i += 1; }
+                    } else {
+                        if (raw[i] == b'{') || (raw[i] == b'[') { d += 1; }
+                        else if (raw[i] == b'}') || (raw[i] == b']') { d -= 1; }
+                        i += 1;
+                    }
+                }
+            } else {
+                while (i < n) && (raw[i] != b',') && (raw[i] != b'}') { i += 1; }
+            }
+            continue;
+        }
+        if raw[i] == b'{' { depth += 1; }
+        else if raw[i] == b'}' { depth -= 1; if depth <= 0 { break; } }
+        i += 1;
+    }
+    (false, "".to_string())
+}
+
+fn partial_tool_view(cwd: &[u8], name: &[u8], raw_args: &[u8]) -> (string, string) {
+    (has_act, act) := partial_json_str(raw_args, b"action", 240);
+    if (name == b"python") || (name == b"runtime_exec") {
+        (has_code, code) := partial_json_str(raw_args, b"code", 16384);
+        summary := if has_act && (act.bytes().trim().len() > 0) {
+            trunc_text(act.bytes().trim(), 240).to_text_lossy()
+        } else {
+            "".to_string()
+        };
+        preview := if has_code { code } else { "".to_string() };
+        return (summary, preview);
+    }
+    if name == b"exec" {
+        (has_cmd, cmd) := partial_json_str(raw_args, b"cmd", 8192);
+        summary := if has_act && (act.bytes().trim().len() > 0) {
+            trunc_text(act.bytes().trim(), 240).to_text_lossy()
+        } else if has_cmd && (cmd.bytes().trim().len() > 0) {
+            trunc_text(unwrap_shell_cmd(cmd.bytes()).bytes(), 240).to_text_lossy()
+        } else {
+            "".to_string()
+        };
+        return (summary, if has_cmd { cmd } else { "".to_string() });
+    }
+    if name == b"write_file" {
+        (has_path, path) := partial_json_str(raw_args, b"path", 240);
+        (has_content, content) := partial_json_str(raw_args, b"content", 16384);
+        summary := if has_path && (path.len() > 0) { trunc_text(rel_display_path(cwd, path.bytes()).bytes(), 240).to_text_lossy() }
+            else if has_act { trunc_text(act.bytes().trim(), 240).to_text_lossy() } else { "".to_string() };
+        return (summary, if has_content { content } else { "".to_string() });
+    }
+    if name == b"edit_file" {
+        (has_path, path) := partial_json_str(raw_args, b"path", 240);
+        (has_new, new_t) := partial_json_str(raw_args, b"new_text", 16384);
+        (has_old, old_t) := partial_json_str(raw_args, b"old_text", 8192);
+        summary := if has_path && (path.len() > 0) { trunc_text(rel_display_path(cwd, path.bytes()).bytes(), 240).to_text_lossy() }
+            else if has_act { trunc_text(act.bytes().trim(), 240).to_text_lossy() } else { "".to_string() };
+        preview := if has_new && (new_t.len() > 0) { new_t } else if has_old { old_t } else { "".to_string() };
+        return (summary, preview);
+    }
+    if (name == b"read_file") || (name == b"list_files") {
+        (has_path, path) := partial_json_str(raw_args, b"path", 240);
+        summary := if has_path && (path.len() > 0) { trunc_text(rel_display_path(cwd, path.bytes()).bytes(), 240).to_text_lossy() }
+            else if has_act { trunc_text(act.bytes().trim(), 240).to_text_lossy() } else { "".to_string() };
+        return (summary, "".to_string());
+    }
+    if name == b"search_files" {
+        (has_pat, pat) := partial_json_str(raw_args, b"pattern", 120);
+        summary := if has_pat && (pat.len() > 0) { f"\"{pat}\"" }
+            else if has_act { trunc_text(act.bytes().trim(), 240).to_text_lossy() } else { "".to_string() };
+        return (summary, "".to_string());
+    }
+    if (name == b"spawn_agent") || (name == b"scout") {
+        (has_task, task) := partial_json_str(raw_args, b"task_name", 120);
+        (has_msg, msg) := partial_json_str(raw_args, b"message", 8192);
+        summary := if has_task && (task.len() > 0) { task }
+            else if has_act { trunc_text(act.bytes().trim(), 240).to_text_lossy() } else { "".to_string() };
+        return (summary, if has_msg { msg } else { "".to_string() });
+    }
+    // Generic fallback: lead with action/query/path/message, stream raw partial JSON if no dedicated field.
+    mut summary := if has_act && (act.bytes().trim().len() > 0) { trunc_text(act.bytes().trim(), 240).to_text_lossy() } else { "".to_string() };
+    if summary.len() == 0 {
+        (hq, q) := partial_json_str(raw_args, b"query", 160);
+        if hq && (q.len() > 0) { summary = q; }
+        else {
+            (hp, p) := partial_json_str(raw_args, b"path", 160);
+            if hp && (p.len() > 0) { summary = rel_display_path(cwd, p.bytes()); }
+        }
+    }
+    (hm, msg) := partial_json_str(raw_args, b"message", 8192);
+    preview := if hm && (msg.len() > 0) { msg } else { trunc_text(raw_args, 4096).to_text_lossy() };
+    (summary, preview)
 }
 
 fn tool_start_view(cwd: &[u8], name: &[u8], args: &json::Value, raw_args: &[u8]) -> (string, string) {

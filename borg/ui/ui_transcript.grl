@@ -194,20 +194,216 @@ fn notice_label(code: &[u8]) -> string {
     "Notice".to_string()
 }
 
+fn to_lower_ascii(raw: &str) -> string {
+    b := raw.bytes();
+    mut out := []u8();
+    for ch in b {
+        out.push(if ch >= 65 && ch <= 90 { ch + 32 } else { ch });
+    }
+    out.to_text_lossy()
+}
+
+fn capitalize_first(raw: &str) -> string {
+    b := raw.bytes();
+    if b.len() == 0 { return "".to_string(); }
+    mut out := b.to_vec();
+    if out[0] >= 97 && out[0] <= 122 { out[0] -= 32; }
+    out.to_text_lossy()
+}
+
+fn strip_borg_mcp_prefix(raw: &str) -> &str {
+    low := to_lower_ascii(raw);
+    if low.starts_with("mcp__borg_agent__") && raw.len() > 17 { return raw[17..]; }
+    if low.starts_with("mcp_borg_agent_") && raw.len() > 15 { return raw[15..]; }
+    if low.starts_with("mcp__") && raw.len() > 5 { return raw[5..]; }
+    if low.starts_with("mcp_") && raw.len() > 4 { return raw[4..]; }
+    raw
+}
+
 fn humanize_tool(raw: &str) -> string {
-    mut s := raw;
-    if s.starts_with("mcp_borg_agent_") { s = s[15..]; }
-    else if s.starts_with("mcp_") { s = s[4..]; }
+    s := strip_borg_mcp_prefix(raw);
+    low := to_lower_ascii(s);
+    if low == "read_file" || low == "read" || low == "view_file" { return "Read".to_string(); }
+    if low == "view" || low == "view_image" { return "View".to_string(); }
+    if low == "write_file" || low == "write" || low == "write_to_file" { return "Write".to_string(); }
+    if low == "edit_file" || low == "edit" || low == "apply_patch" || low == "replace_file_content" || low == "multi_replace_file_content" { return "Edit".to_string(); }
+    if low == "delete_file" || low == "delete" || low == "remove" { return "Delete".to_string(); }
+    if low == "move_file" || low == "move" || low == "rename" { return "Move".to_string(); }
+    if low == "search_files" || low == "grep" || low == "grep_search" || low == "search" { return "Search".to_string(); }
+    if low == "find_files" || low == "find_by_name" || low == "glob" || low == "find" { return "Find".to_string(); }
+    if low == "list_files" || low == "list_dir" || low == "list" || low == "ls" { return "List".to_string(); }
+    if low == "exec" || low == "execute" || low == "shell" || low == "bash" || low == "run" || low == "run_command" { return "Run".to_string(); }
+    if low == "fetch" || low == "web_fetch" || low == "read_url_content" { return "Fetch".to_string(); }
+    if low == "think" { return "Reasoning".to_string(); }
+    if low == "switch_mode" { return "Switch mode".to_string(); }
+    if low == "python" || low == "runtime_exec" { return "Run Python".to_string(); }
+    if low == "web_search" || low == "search_web" { return "Search web".to_string(); }
+    if low == "show_image" { return "Show image".to_string(); }
+    if low == "show_code" { return "Show code".to_string(); }
+    if low == "show_html" { return "Show HTML".to_string(); }
+    if low == "spawn_agent" || low == "invoke_subagent" { return "Spawn".to_string(); }
+    if low == "configure_agent" { return "Configure agent".to_string(); }
+    if low == "list_agents" { return "List agents".to_string(); }
+    if low == "list_models" { return "List models".to_string(); }
+    if low == "interrupt_agent" { return "Stop agent".to_string(); }
+    if low == "inspect_agent" { return "Inspect agent".to_string(); }
+    if low == "send_message" || low == "send_user_message" { return "Send message".to_string(); }
+    if low == "followup_task" { return "Follow up".to_string(); }
+    if low == "wait_agent" { return "Wait for agent".to_string(); }
+    if low == "scout" { return "Scout".to_string(); }
+    if low == "broadcast_team" { return "Broadcast".to_string(); }
+    if low == "list_unread_team_messages" { return "Read team messages".to_string(); }
+    if low == "acknowledge_team_message" { return "Acknowledge message".to_string(); }
+    if low == "list_instances" { return "List peers".to_string(); }
+    if low == "get_message_status" { return "Check message".to_string(); }
+    if low == "watch" { return "Watch".to_string(); }
+    if low == "list_watchers" { return "List watchers".to_string(); }
+    if low == "stop_watcher" { return "Stop watcher".to_string(); }
+    if low == "await_watchers" { return "Await watchers".to_string(); }
+    if low == "computer_use" { return "Inspect desktop".to_string(); }
+    if low == "lsp_diagnostics" || low == "lsp_workspace_diagnostics" { return "Check diagnostics".to_string(); }
+    if low == "lsp_definition" { return "Find definition".to_string(); }
+    if low == "lsp_references" { return "Find references".to_string(); }
+    if low == "lsp_hover" { return "Inspect symbol".to_string(); }
+    if low == "lsp_document_symbols" || low == "lsp_workspace_symbols" { return "List symbols".to_string(); }
+    if low == "get_goal" { return "Check goal".to_string(); }
+    if low == "create_goal" || low == "update_goal" { return "Update goal".to_string(); }
+    if low == "get_plan" { return "Check plan".to_string(); }
+    if low == "update_plan" { return "Update plan".to_string(); }
+    if low == "manage_task" { return "Manage task".to_string(); }
+    if low == "query_history" || low == "history_index" { return "Search history".to_string(); }
     b := s.bytes();
     mut out := []u8();
-    for i in b.len() {
-        mut ch := b[i];
-        if ch == 95 { ch = 32; }
-        if i == 0 && ch >= 97 && ch <= 122 { ch -= 32; }
-        out.push(ch);
+    mut cap := true;
+    for ch in b {
+        if ch == 95 {
+            if out.len() > 0 && out[out.len() - 1] != 32 { out.push(32); }
+        } else if cap && ch >= 97 && ch <= 122 {
+            out.push(ch - 32);
+            cap = false;
+        } else {
+            out.push(ch);
+            if ch != 32 { cap = false; }
+        }
     }
     if out.len() == 0 { return "Tool".to_string(); }
     out.to_text_lossy()
+}
+
+fn looks_like_code_snippet(s: &str) -> bool {
+    t := s.bytes().trim();
+    if t.len() == 0 { return false; }
+    if t.starts_with("import ") || t.starts_with("from ") || t.starts_with("def ") || t.starts_with("class ")
+        || t.starts_with("for ") || t.starts_with("while ") || t.starts_with("if ") || t.starts_with("with ")
+        || t.starts_with("const ") || t.starts_with("let ") || t.starts_with("var ") || t.starts_with("function ")
+        || t.starts_with("async ") || t.starts_with("borg.") || t.starts_with("print(") || t.starts_with("console.")
+        || t.starts_with("{") || t.starts_with("[") || t.starts_with("#") || t.starts_with("//") {
+        return true;
+    }
+    t.find(":=").is_some() || t.find(" = ").is_some() || t.find("borg.").is_some() || t.find("();").is_some()
+}
+
+fn extract_quoted_arg(s: &str, needle: &str) -> string {
+    b := s.bytes();
+    Some(pos) := b.find(needle) else { return "".to_string(); };
+    mut i := pos + needle.len();
+    while i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) { i += 1; }
+    if i >= b.len() { return "".to_string(); }
+    q := b[i];
+    if q != 34 && q != 39 { return "".to_string(); }
+    i += 1;
+    start := i;
+    while i < b.len() && b[i] != q && b[i] != 10 && b[i] != 13 {
+        if b[i] == 92 && i + 1 < b.len() { i += 2; } else { i += 1; }
+    }
+    if i <= start { return "".to_string(); }
+    first_line_preview(&b[start..i].to_text_lossy(), 92)
+}
+
+fn extract_borg_exec_cmd(code: &str) -> string {
+    c1 := extract_quoted_arg(code, "borg.exec(");
+    if c1.len() > 0 { return c1; }
+    extract_quoted_arg(code, "borg.sh(")
+}
+
+fn summarize_codemode_code(code: &str) -> (string, string) {
+    if code.len() == 0 { return ("".to_string(), "".to_string()); }
+    r := extract_quoted_arg(code, "borg.read(");
+    if r.len() > 0 { return ("Read".to_string(), r); }
+    e := extract_quoted_arg(code, "borg.edit(");
+    if e.len() > 0 { return ("Edit".to_string(), e); }
+    w := extract_quoted_arg(code, "borg.write(");
+    if w.len() > 0 { return ("Write".to_string(), w); }
+    s := extract_quoted_arg(code, "borg.search(");
+    if s.len() > 0 { return ("Search".to_string(), s); }
+    l := extract_quoted_arg(code, "borg.list(");
+    if l.len() > 0 { return ("List".to_string(), l); }
+    ("".to_string(), "".to_string())
+}
+
+fn tool_lifecycle_label(name: &str, status: u16) -> string {
+    norm := capitalize_first(name);
+    if status == borg_proto::TOOL_STATUS_FAILED || status == borg_proto::TOOL_STATUS_CANCELLED {
+        return norm;
+    }
+    complete := status == borg_proto::TOOL_STATUS_SUCCEEDED;
+    if norm == "Reasoning" || norm == "Reasoned" || norm == "Thinking" || norm == "Think" {
+        return if complete { "Reasoned".to_string() } else { "Reasoning".to_string() };
+    }
+    b := norm.bytes();
+    mut split := b.len();
+    for i in b.len() {
+        if b[i] == 32 { split = i; break; }
+    }
+    verb := b[0..split].to_text_lossy();
+    rest := if split < b.len() { b[split + 1..].to_text_lossy() } else { "".to_string() };
+    mut run_form := "";
+    mut done_form := "";
+    if verb == "Run" || verb == "Ran" || verb == "Running" { run_form = "Running"; done_form = "Ran"; }
+    else if verb == "Read" || verb == "Reading" { run_form = "Reading"; done_form = "Read"; }
+    else if verb == "Edit" || verb == "Edited" || verb == "Editing" { run_form = "Editing"; done_form = "Edited"; }
+    else if verb == "Write" || verb == "Wrote" || verb == "Writing" { run_form = "Writing"; done_form = "Wrote"; }
+    else if verb == "Search" || verb == "Searched" || verb == "Searching" { run_form = "Searching"; done_form = "Searched"; }
+    else if verb == "List" || verb == "Listed" || verb == "Listing" { run_form = "Listing"; done_form = "Listed"; }
+    else if verb == "Inspect" || verb == "Inspected" || verb == "Inspecting" { run_form = "Inspecting"; done_form = "Inspected"; }
+    else if verb == "Check" || verb == "Checked" || verb == "Checking" { run_form = "Checking"; done_form = "Checked"; }
+    else if verb == "Build" || verb == "Built" || verb == "Building" { run_form = "Building"; done_form = "Built"; }
+    else if verb == "Test" || verb == "Tested" || verb == "Testing" { run_form = "Testing"; done_form = "Tested"; }
+    else if verb == "Audit" || verb == "Audited" || verb == "Auditing" { run_form = "Auditing"; done_form = "Audited"; }
+    else if verb == "Verify" || verb == "Verified" || verb == "Verifying" { run_form = "Verifying"; done_form = "Verified"; }
+    else if verb == "Patch" || verb == "Patched" || verb == "Patching" { run_form = "Patching"; done_form = "Patched"; }
+    else if verb == "Fix" || verb == "Fixed" || verb == "Fixing" { run_form = "Fixing"; done_form = "Fixed"; }
+    else if verb == "Create" || verb == "Created" || verb == "Creating" { run_form = "Creating"; done_form = "Created"; }
+    else if verb == "Update" || verb == "Updated" || verb == "Updating" { run_form = "Updating"; done_form = "Updated"; }
+    else if verb == "Delete" || verb == "Deleted" || verb == "Deleting" { run_form = "Deleting"; done_form = "Deleted"; }
+    else if verb == "Move" || verb == "Moved" || verb == "Moving" { run_form = "Moving"; done_form = "Moved"; }
+    else if verb == "Find" || verb == "Found" || verb == "Finding" { run_form = "Finding"; done_form = "Found"; }
+    else if verb == "Fetch" || verb == "Fetched" || verb == "Fetching" { run_form = "Fetching"; done_form = "Fetched"; }
+    else if verb == "View" || verb == "Viewed" || verb == "Viewing" { run_form = "Viewing"; done_form = "Viewed"; }
+    else if verb == "Show" || verb == "Showed" || verb == "Showing" { run_form = "Showing"; done_form = "Showed"; }
+    else if verb == "Spawn" || verb == "Spawned" || verb == "Spawning" { run_form = "Spawning"; done_form = "Spawned"; }
+    else if verb == "Wait" || verb == "Waited" || verb == "Waiting" { run_form = "Waiting"; done_form = "Waited"; }
+    else if verb == "Send" || verb == "Sent" || verb == "Sending" { run_form = "Sending"; done_form = "Sent"; }
+    else if verb == "Manage" || verb == "Managed" || verb == "Managing" { run_form = "Managing"; done_form = "Managed"; }
+    else if verb == "Stop" || verb == "Stopped" || verb == "Stopping" { run_form = "Stopping"; done_form = "Stopped"; }
+    else if verb == "Watch" || verb == "Watched" || verb == "Watching" { run_form = "Watching"; done_form = "Watched"; }
+    else if verb == "Scout" || verb == "Scouted" || verb == "Scouting" { run_form = "Scouting"; done_form = "Scouted"; }
+    else if verb == "Broadcast" || verb == "Broadcasting" { run_form = "Broadcasting"; done_form = "Broadcast"; }
+    else if verb == "Follow" || verb == "Followed" || verb == "Following" { run_form = "Following"; done_form = "Followed"; }
+    else if verb == "Configure" || verb == "Configured" || verb == "Configuring" { run_form = "Configuring"; done_form = "Configured"; }
+    else if verb == "Add" || verb == "Added" || verb == "Adding" { run_form = "Adding"; done_form = "Added"; }
+    else if verb == "Port" || verb == "Ported" || verb == "Porting" { run_form = "Porting"; done_form = "Ported"; }
+    else if verb == "Wire" || verb == "Wired" || verb == "Wiring" { run_form = "Wiring"; done_form = "Wired"; }
+    else if verb == "Implement" || verb == "Implemented" || verb == "Implementing" { run_form = "Implementing"; done_form = "Implemented"; }
+    if run_form.len() == 0 { return norm; }
+    chosen := if complete { done_form } else { run_form };
+    mut out := chosen.to_string();
+    if rest.len() > 0 {
+        out.append(" ");
+        out.append(&rest);
+    }
+    if !complete { out.append("…"); }
+    out
 }
 
 // Tool and diff previews stay distinct from runnable sources. Never surface thinking.
@@ -260,20 +456,64 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         if body.len() == 0 && !streaming { return None; }
         dms: u64 = if th.has_duration_ms() { th.duration_ms().u64() } else { 0 };
         meta := format_duration(dms);
-        preview := if body.len() > 0 { first_line_preview(&body, 112) } else { "Reasoning…".to_string() };
-        mut title := "Reasoned".to_string();
+        preview := if body.len() > 0 { first_line_preview(&body, 112) } else { "".to_string() };
+        st := if streaming { borg_proto::TOOL_STATUS_RUNNING } else { borg_proto::TOOL_STATUS_SUCCEEDED };
+        lbl := if streaming { "Reasoning".to_string() } else { "Reasoned".to_string() };
+        mut title := lbl.to_string();
         if preview.len() > 0 { title.append(&f"  {preview}"); }
         if meta.len() > 0 { title.append(&f" · {meta}"); }
-        st := if streaming { borg_proto::TOOL_STATUS_RUNNING } else { borg_proto::TOOL_STATUS_SUCCEEDED };
         return Some(Message { block_id: id, user: false, language: "thinking", text: body, detail: title,
-            tool_name: "Reasoned".to_string(), tool_summary: preview, tool_meta: meta, duration_ms: dms, status: st, streaming, .. });
+            tool_name: lbl, tool_summary: preview, tool_meta: meta, duration_ms: dms, status: st, streaming, .. });
     }
     if block.has_tool_call_card() {
         c := block.tool_call_card();
         status := c.status().u16();
-        tname := humanize_tool(c.tool_name());
+        raw_tool := strip_borg_mcp_prefix(c.tool_name());
+        low_tool := to_lower_ascii(raw_tool);
         raw_sum := c.summary();
-        tsum := if raw_sum.len() > 0 && raw_sum != c.tool_name() { first_line_preview(raw_sum, 92) } else { "".to_string() };
+        raw_inp := c.input_preview();
+        mut base_name := humanize_tool(c.tool_name());
+        mut tsum := if raw_sum.len() > 0 && raw_sum != c.tool_name() { first_line_preview(raw_sum, 96) } else { "".to_string() };
+        if low_tool == "python" || low_tool == "runtime_exec" {
+            dl := to_lower_ascii(&tsum);
+            if dl == "python" || dl == "javascript" || dl == "typescript" || dl == "mcp tool runtime_exec" || dl == "mcp tool python" {
+                tsum = "".to_string();
+            }
+            if tsum.len() > 0 && !looks_like_code_snippet(&tsum) {
+                base_name = tsum.to_string();
+                tsum = "".to_string();
+            } else {
+                cmd := extract_borg_exec_cmd(raw_inp);
+                if cmd.len() > 0 {
+                    base_name = "Run".to_string();
+                    tsum = cmd;
+                } else if tsum.len() == 0 {
+                    (sn, sd) := summarize_codemode_code(raw_inp);
+                    if sn.len() > 0 {
+                        base_name = sn;
+                        tsum = sd;
+                    }
+                }
+            }
+        } else if low_tool == "execute" && to_lower_ascii(&tsum).starts_with("mcp tool ") {
+            stripped := tsum[9..].bytes().trim().to_text_lossy();
+            sl := to_lower_ascii(&stripped);
+            if sl == "runtime_exec" || sl == "python" {
+                cmd := extract_borg_exec_cmd(raw_inp);
+                if cmd.len() > 0 {
+                    base_name = "Run".to_string();
+                    tsum = cmd;
+                } else {
+                    (sn, sd) := summarize_codemode_code(raw_inp);
+                    if sn.len() > 0 { base_name = sn; tsum = sd; }
+                    else { base_name = "Run Python".to_string(); tsum = "".to_string(); }
+                }
+            } else if stripped.len() > 0 {
+                base_name = humanize_tool(&stripped);
+                tsum = "".to_string();
+            }
+        }
+        tname := tool_lifecycle_label(&base_name, status);
         mut meta := "".to_string();
         if c.has_exit_code() && c.exit_code() != 0 { meta.append(&f"exit {c.exit_code()}"); }
         dms: u64 = if c.has_duration_ms() { c.duration_ms().u64() } else { 0 };
@@ -281,28 +521,35 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
             if meta.len() > 0 { meta.append("  "); }
             meta.append(&format_duration(dms));
         }
-        state := if status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
+        state := if status == borg_proto::TOOL_STATUS_PENDING { "Generating" }
+            else if status == borg_proto::TOOL_STATUS_RUNNING { "Running" }
             else if status == borg_proto::TOOL_STATUS_SUCCEEDED { "" }
             else if status == borg_proto::TOOL_STATUS_FAILED { "Failed" }
-            else if status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" } else { "Pending" };
+            else if status == borg_proto::TOOL_STATUS_CANCELLED { "Cancelled" } else { "" };
         mut title := tname.to_string();
         if tsum.len() > 0 { title.append(&f"  {tsum}"); }
         if state.len() > 0 { title.append(&f" · {state}"); }
         if meta.len() > 0 { title.append(&f" · {meta}"); }
-        mut text := if c.input_preview().len() > 0 && c.input_preview().starts_with(c.summary()) && c.input_preview() != c.summary() {
-            "".to_string()
-        } else { c.summary().to_string() };
-        if c.input_preview().len() > 0 && c.input_preview() != c.summary() {
-            if text.len() != 0 { text.append("\n"); }
-            text.append("Input\n");
-            text.append(c.input_preview());
+        mut text := "".to_string();
+        if status == borg_proto::TOOL_STATUS_PENDING {
+            // Pure live-streaming code/args payload for Pi-style preview beneath the action title.
+            text = raw_inp.to_string();
+        } else {
+            text = if raw_inp.len() > 0 && raw_inp.starts_with(raw_sum) && raw_inp != raw_sum {
+                "".to_string()
+            } else { raw_sum.to_string() };
+            if raw_inp.len() > 0 && raw_inp != raw_sum {
+                if text.len() != 0 { text.append("\n"); }
+                text.append("Input\n");
+                text.append(raw_inp);
+            }
+            if c.output_preview().len() > 0 {
+                if text.len() != 0 { text.append("\n"); }
+                text.append("Output\n");
+                text.append(c.output_preview());
+            }
         }
-        if c.output_preview().len() > 0 {
-            if text.len() != 0 { text.append("\n"); }
-            text.append("Output\n");
-            text.append(c.output_preview());
-        }
-        if c.input_preview().starts_with("--- ") {
+        if raw_inp.starts_with("--- ") {
             return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, tool_name: tname, tool_summary: tsum, tool_meta: meta, duration_ms: dms, status, streaming, .. });
         }
         return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, tool_name: tname, tool_summary: tsum, tool_meta: meta, duration_ms: dms, status, streaming, .. });
@@ -457,6 +704,22 @@ impl Transcript {
     }
 
     pub fn running_cell(&self) -> u64 { self.running }
+
+    pub fn has_active_tool(&self) -> bool {
+        mut i := self.rows.len();
+        mut checked: u64 = 0;
+        while i > 0 && checked < 24 {
+            i -= 1;
+            checked += 1;
+            r := &self.rows[i];
+            if r.language == "tool" || r.language == "diff" || r.language == "thinking" {
+                if r.status == borg_proto::TOOL_STATUS_PENDING || r.status == borg_proto::TOOL_STATUS_RUNNING {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 
     // Copy source bytes, preserving hard breaks but not visual wraps or UI labels.
     pub fn selected(&self, first: u64, start: u64, last: u64, end: u64) -> []u8 {

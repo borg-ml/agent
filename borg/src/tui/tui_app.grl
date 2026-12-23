@@ -1237,6 +1237,7 @@ fn apply_settings_values(s: &mut tui_settings::SettingsValues, v: &json::Value) 
     set_bool(&mut s.auto_expand_thinking, v, "auto_expand_thinking");
     set_bool(&mut s.tool_click_inline, v, "tool_click_inline");
     set_bool(&mut s.action_descriptors, v, "action_descriptors");
+    set_bool(&mut s.stream_tool_calls, v, "stream_tool_calls");
     set_bool(&mut s.show_done_at, v, "show_done_at");
     set_text(&mut s.user_label, v, "user_label");
     set_text(&mut s.assistant_label, v, "assistant_label");

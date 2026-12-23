@@ -324,6 +324,7 @@ pub struct SettingsValues {
     pub auto_expand_thinking: bool,
     pub tool_click_inline: bool,
     pub action_descriptors: bool,
+    pub stream_tool_calls: bool,
     pub show_done_at: bool,
     pub user_label: []u8,
     pub assistant_label: []u8,
@@ -391,6 +392,7 @@ impl SettingsValues {
             auto_expand_thinking: false,
             tool_click_inline: false,
             action_descriptors: true,
+            stream_tool_calls: true,
             show_done_at: false,
             user_label: "user".bytes().to_vec(),
             assistant_label: "borg".bytes().to_vec(),
@@ -504,6 +506,7 @@ $copy pub enum SettingId {
     Thinking,
     ToolClick,
     ActionDescriptors,
+    StreamToolCalls,
     CompletionTimes,
     UiLanguage,
     UserLabel,
@@ -1227,6 +1230,7 @@ fn setting_rows(v: &SettingsValues) -> []SettingRow {
     rows.push(row(.Thinking, SECTION_TRANSCRIPT, "Show thinking", "Keep the model's reasoning expanded while it streams.", toggle(v.auto_expand_thinking)));
     rows.push(row(.ToolClick, SECTION_TRANSCRIPT, "Clicking a tool", "Open a tool's details fullscreen, or expand them where they are.", choice(&["Fullscreen", "In place"], if v.tool_click_inline { 1 } else { 0 })));
     rows.push(row(.ActionDescriptors, SECTION_TRANSCRIPT, "Action summaries", "Show the short line Borg writes before each tool call.", toggle(v.action_descriptors)));
+    rows.push(row(.StreamToolCalls, SECTION_TRANSCRIPT, "Stream tool generation", "Stream tool call code and arguments live as the model generates them (Pi style).", toggle(v.stream_tool_calls)));
     rows.push(row(.CompletionTimes, SECTION_TRANSCRIPT, "Completion times", "Show when each group of actions finished.", toggle(v.show_done_at)));
     rows.push(row(.UiLanguage, SECTION_APPEARANCE, "Interface language", "The language of menus, hints and labels.", choice_of(ui_languages(), v.ui_language)));
     rows.push(row(.UserLabel, SECTION_NAMES, "Your name", "The name shown above your messages.", .Text(v.user_label.clone())));
@@ -2200,6 +2204,7 @@ impl SettingsScreen {
             .Thinking => Some(config_bool("auto_expand_thinking", on)),
             .ToolClick => Some(config("tool_click", if on { "inline" } else { "fullscreen" })),
             .ActionDescriptors => Some(config_bool("action_descriptors", on)),
+            .StreamToolCalls => Some(config_bool("stream_tool_calls", on)),
             .CompletionTimes => Some(config_bool("show_action_done_at", on)),
             .UiLanguage => Some(config("ui_language", ui_language_code(index).bytes())),
             .Cursor => Some(config("composer_cursor", if index == 0 { "underline" } else if index == 1 { "bar" } else { "block" })),

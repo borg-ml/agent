@@ -263,7 +263,11 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             pw := sw + 24;
             px0 := right_edge - pw;
             w.pill(rect(px0, r.y + 11, pw, 22), scol, 0.14, scol, 0.08, scol, 0.34);
-            w.pill(rect(px0 + 8, r.y + 19, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0);
+            if row_run {
+                w.spinner(px0 + 8, r.y + 17, scol, 0.96);
+            } else {
+                w.pill(rect(px0 + 8, r.y + 19, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0);
+            }
             w.label(px0 + 18, r.y + 26, sw + 2, st, scol, 12.0, 560.0);
             right_edge -= pw + 12;
         }
@@ -714,15 +718,26 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         now_ms_a := net_tunnel::now_ms();
         toast_anim := app.notice.len() > 0 && (now_ms_a.saturating_sub(app.notice_started_ms) < 130 || (app.notice_until_ms > now_ms_a && app.notice_until_ms - now_ms_a < 200));
-        pulse_anim := reading && (app.running || app.dict_state == 1);
+        mut resume_running := false;
+        if !reading {
+            for r in &app.rows {
+                if r.state == borg_proto::TURN_STATE_RUNNING || r.state == borg_proto::TURN_STATE_QUEUED {
+                    resume_running = true;
+                    break;
+                }
+            }
+        }
+        spinner_anim := (reading && (app.running || app.transcript.has_active_tool() || !app.live)) || resume_running;
+        pulse_anim := reading && app.dict_state == 1;
         anim_active := picker.animating() || settings.animating() || list_anim || toast_anim || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
             else if anim_active { app.wait_ms().min(14) }
             else if pulse_anim { app.wait_ms().min(33) }
+            else if spinner_anim { app.wait_ms().min(120) }
             else { app.wait_ms() };
-        if pulse_anim && !app.dirty { app.dirty = true; }
+        if (pulse_anim || spinner_anim) && !app.dirty { app.dirty = true; }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {

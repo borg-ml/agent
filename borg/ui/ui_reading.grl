@@ -13,7 +13,8 @@ use ui_sessions;
 // end of the newest block. Otherwise it is a stable block and byte position.
 const TOP_Y: i64 = 62;
 const TAIL_PAD: i64 = 18;
-const ACTION_VIEWPORT_MAX: u64 = 6;
+const ACTION_VIEWPORT_MAX: u64 = 8;
+const PI_PREVIEW_LINES: u64 = 10;
 
 struct Row {
     block: u64, start: u64, text: string, heading: bool, user: bool, code: bool,
@@ -32,6 +33,7 @@ struct Row {
     borg_badge: bool = false,
     streaming_badge: bool = false,
     tool_row: bool = false,
+    pi_stream: bool = false,
     is_thinking: bool = false,
     tool_status: u16 = 0,
     tool_expanded: bool = false,
@@ -97,6 +99,10 @@ pub struct Reader {
     collapsed_groups: []u64 = [],
     group_scrolls: []GroupScroll = [],
     group_boxes: []GroupBox = [],
+    group_wheel_head: u64 = 0,
+    group_wheel_accum: f64 = 0.0,
+    group_wheel_ns: u64 = 0,
+    stream_tools: bool = true,
     copy_rects: []ui_geometry::Rect = [],
     copy_blocks: []u64 = [],
     tap: u64 = 0,
@@ -251,7 +257,7 @@ fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, w
     f"{prefix}…"
 }
 
-fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll]) {
+fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], stream_tools: bool) {
     msg := t.view(idx);
     goal := msg.language == "goal";
     notice := msg.language == "notice";
@@ -260,6 +266,11 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
     prev_prose := prev_exists && !t.view(idx - 1).user && t.view(idx - 1).detail.len() == 0 && t.view(idx - 1).language.len() == 0;
     cont := continues_borg_turn(t, idx);
 
+    mut grp_tag_head: u64 = 0;
+    mut grp_tag_tot: u64 = 0;
+    mut grp_tag_off: u64 = 0;
+    mut grp_tag_vis: u64 = 0;
+    mut pi_live_stream := false;
     if msg.detail.len() > 0 {
         if !goal && !notice {
             mut grp_start := idx;
@@ -272,6 +283,10 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
             win_vis := n_act.min(ACTION_VIEWPORT_MAX);
             max_off := n_act - win_vis;
             off := group_scroll_offset(scrolls, head_blk, max_off);
+            grp_tag_head = head_blk;
+            grp_tag_tot = n_act;
+            grp_tag_off = off;
+            grp_tag_vis = win_vis;
             grp_collapsed := is_in_u64(collapsed, head_blk);
             if part == 0 {
                 // Start of a contiguous action/reasoning group -> emit clickable group header row
@@ -281,14 +296,17 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                     }
                     mut n_fail: u64 = 0;
                     mut n_run: u64 = 0;
+                    mut n_pend: u64 = 0;
                     mut tot_ms: u64 = 0;
                     for gj in grp_start..grp_end {
                         gm := t.view(gj);
                         if gm.status == borg_proto::TOOL_STATUS_FAILED { n_fail += 1; }
                         if gm.status == borg_proto::TOOL_STATUS_RUNNING { n_run += 1; }
+                        if gm.status == borg_proto::TOOL_STATUS_PENDING { n_run += 1; n_pend += 1; }
                         tot_ms += gm.duration_ms;
                     }
                     gst: u16 = if n_fail > 0 { borg_proto::TOOL_STATUS_FAILED }
+                        else if n_run > 0 && n_run == n_pend { borg_proto::TOOL_STATUS_PENDING }
                         else if n_run > 0 { borg_proto::TOOL_STATUS_RUNNING }
                         else { borg_proto::TOOL_STATUS_SUCCEEDED };
                     glbl := if n_act == 1 { "1 action".to_string() } else { f"{n_act} actions" };
@@ -335,7 +353,8 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
             rows.push(Row { code: false, block: msg.block_id, start: 0, text: f"{prefix}  {msg.detail}",
                 heading: true, user: false, tint, toggle: goal, .. });
         }
-        if !msg.expanded && !goal && !notice { return; }
+        pi_live_stream = !goal && !notice && stream_tools && !msg.expanded && (msg.status == borg_proto::TOOL_STATUS_PENDING) && (msg.text.len() > 0);
+        if !msg.expanded && !pi_live_stream && !goal && !notice { return; }
     }
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image".to_string() } else { msg.text.to_string() };
@@ -398,6 +417,32 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
     }
     plain(rows, w, msg, first, end, style, width, code);
     goal_preview(rows, msg, body_start);
+    if pi_live_stream && rows.len() > body_start {
+        emitted := rows.len() - body_start;
+        if emitted > PI_PREVIEW_LINES {
+            drop_n := emitted - PI_PREVIEW_LINES;
+            for _ in drop_n {
+                rows.remove(body_start);
+            }
+            rows.insert(body_start, Row {
+                code: true, pi_stream: true, block: msg.block_id, start: 0,
+                text: f"… {drop_n} earlier lines", heading: false, user: false, h: 19,
+                tint: 0x73696e, ..
+            });
+        }
+        for k in body_start..rows.len() {
+            rows[k].pi_stream = true;
+            if rows[k].h > 20 { rows[k].h = 20; }
+        }
+    }
+    if grp_tag_head != 0 {
+        for k in body_start..rows.len() {
+            rows[k].group_head = grp_tag_head;
+            rows[k].group_total = grp_tag_tot;
+            rows[k].group_offset = grp_tag_off;
+            rows[k].group_visible = grp_tag_vis;
+        }
+    }
 }
 
 // The reader anchors in the block, ui_edit addresses one visual row.
@@ -744,42 +789,74 @@ impl Reader {
 
     pub fn wheel_at(&mut self, x: i64, y: i64, delta: f64, reduced: bool, t: &ui_transcript::Transcript) -> bool {
         if !delta.is_finite() || delta == 0.0 { return false; }
+        mut hit_head: u64 = 0;
+        mut hit_max: u64 = 0;
         for gb in &self.group_boxes {
             if gb.total > gb.visible && ui_geometry::contains(gb.rect, x, y) {
-                max_off := gb.total - gb.visible;
-                cur := group_scroll_offset(&self.group_scrolls, gb.head, max_off);
-                step_i := if delta < 0.0 { -(delta.abs().ceil().i64().clamp(1, 3)) } else { delta.ceil().i64().clamp(1, 3) };
-                next_i := (cur.i64() + step_i).clamp(0, max_off.i64());
-                next_u := next_i.u64();
-                if next_u != cur {
-                    mut found := false;
-                    for si in self.group_scrolls.len() {
-                        if self.group_scrolls[si].head == gb.head {
-                            self.group_scrolls[si].offset = next_u;
-                            self.group_scrolls[si].follow = next_u >= max_off;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        self.group_scrolls.push(GroupScroll { head: gb.head, offset: next_u, follow: next_u >= max_off });
-                    }
-                    // Keep viewport steady if anchored inside this action group
-                    if !self.follow && t.len() > 0 {
-                        loc := t.locate(self.block).min(t.len() - 1);
-                        if is_tool_msg(t.view(loc)) && group_head_block(t, loc) == gb.head {
-                            self.block = gb.head;
-                            self.offset = 0;
-                            self.row_idx = 0;
-                            self.shift = 0;
-                        }
-                    }
-                    self.width = 0; // force rebuild for updated bounded slice
-                    return true;
-                }
-                break; // at top or bottom of action box -> fall through to scroll main chat thread!
+                hit_head = gb.head;
+                hit_max = gb.total - gb.visible;
+                break;
             }
         }
+        if hit_head != 0 {
+            cur := group_scroll_offset(&self.group_scrolls, hit_head, hit_max);
+            has_room := (delta < 0.0 && cur > 0) || (delta > 0.0 && cur < hit_max);
+            if has_room {
+                // Cancel any background transcript inertia immediately while scrolling inside an action box.
+                self.interrupt();
+                now_ns := ui_window::ticks();
+                if self.group_wheel_head != hit_head
+                    || now_ns.saturating_sub(self.group_wheel_ns) > 300_000_000
+                    || (self.group_wheel_accum * delta < 0.0) {
+                    self.group_wheel_accum = 0.0;
+                }
+                self.group_wheel_head = hit_head;
+                self.group_wheel_ns = now_ns;
+                self.group_wheel_accum += delta;
+                thresh := 0.65;
+                mut steps: i64 = 0;
+                if self.group_wheel_accum >= thresh {
+                    steps = (self.group_wheel_accum / thresh).floor().i64().clamp(1, 3);
+                    self.group_wheel_accum -= steps.f64() * thresh;
+                } else if self.group_wheel_accum <= -thresh {
+                    steps = -((-self.group_wheel_accum) / thresh).floor().i64().clamp(1, 3);
+                    self.group_wheel_accum -= steps.f64() * thresh;
+                } else if delta.abs() >= 0.99 {
+                    steps = if delta < 0.0 { -1 } else { 1 };
+                    self.group_wheel_accum = 0.0;
+                }
+                if steps != 0 {
+                    next_u := (cur.i64() + steps).clamp(0, hit_max.i64()).u64();
+                    if next_u != cur {
+                        mut found := false;
+                        for si in self.group_scrolls.len() {
+                            if self.group_scrolls[si].head == hit_head {
+                                self.group_scrolls[si].offset = next_u;
+                                self.group_scrolls[si].follow = next_u >= hit_max;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            self.group_scrolls.push(GroupScroll { head: hit_head, offset: next_u, follow: next_u >= hit_max });
+                        }
+                        if !self.follow && t.len() > 0 {
+                            loc := t.locate(self.block).min(t.len() - 1);
+                            if is_tool_msg(t.view(loc)) && group_head_block(t, loc) == hit_head {
+                                self.block = hit_head;
+                                self.offset = 0;
+                                self.row_idx = 0;
+                                self.shift = 0;
+                            }
+                        }
+                        self.width = 0;
+                    }
+                }
+                return true;
+            }
+            self.group_wheel_accum = 0.0;
+        }
+        self.group_wheel_accum = 0.0;
         self.wheel(delta, reduced)
     }
 
@@ -847,7 +924,7 @@ impl Reader {
         mut batch := []Row();
         msg := t.view(at);
         mut part := if (msg.language != "notice") && (msg.detail.len() > 0) && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
-        append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls);
+        append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
         mut last := at;
         mut tail := part;
 
@@ -859,7 +936,7 @@ impl Reader {
                 if part > 0 { part -= 1; }
                 else { at -= 1; part = t.view(at).last_part(); }
                 mut previous := []Row();
-                append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls);
+                append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
                 for r in &previous { total_h += r.h; }
                 for r in batch { previous.push(r); }
                 batch = previous;
@@ -906,7 +983,7 @@ impl Reader {
                     if part > 0 { part -= 1; }
                     else { at -= 1; part = t.view(at).last_part(); }
                     mut previous := []Row();
-                    append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls);
+                    append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
                     index += previous.len().i64();
                     for r in batch { previous.push(r); }
                     batch = previous;
@@ -925,7 +1002,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
-            append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls);
+            append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
             index += previous.len().i64();
             for r in batch { previous.push(r); }
             batch = previous;
@@ -938,7 +1015,7 @@ impl Reader {
                 if tail < t.view(last).last_part() { tail += 1; }
                 else if last + 1 < t.len() { last += 1; tail = 0; }
                 else { break; }
-                append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls);
+                append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
             }
             if index.u64() >= batch.len() { break; }
             rh := batch[index.u64()].h;
@@ -955,7 +1032,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
-            append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls);
+            append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
             for r in &previous { pre_h += r.h; }
             index += previous.len().i64();
             for r in batch { previous.push(r); }
@@ -971,7 +1048,7 @@ impl Reader {
             else if last + 1 < t.len() { last += 1; tail = 0; }
             else { break; }
             old_n := batch.len();
-            append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls);
+            append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
             for j in old_n..batch.len() { vis_h += batch[j].h; }
         }
 
@@ -1333,9 +1410,10 @@ impl Reader {
             end_x -= mw + 16;
         }
         failed := row.tool_status == borg_proto::TOOL_STATUS_FAILED;
-        running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING;
+        generating := row.tool_status == borg_proto::TOOL_STATUS_PENDING;
+        running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING || generating;
         if running {
-            w.pill(ui_geometry::Rect { x: cx + 1, y: y - 7, w: 6, h: 6 }, 0xd99048, 0.92 * fade, 0xd99048, 0.92 * fade, 0, 0.0);
+            w.spinner(cx + 1, y - 9, 0xf29a4b, fade);
             cx += 13;
         } else {
             glyph := if failed { "!" } else { "✓" };
@@ -1349,8 +1427,9 @@ impl Reader {
             cx += nw + 8;
         }
         if running && cx + 48 < end_x {
-            rw := w.label_width("·  running", 12.0, 520.0) ?? 56;
-            w.label(cx, y, (end_x - cx).min(rw + 4), "·  running", 0xd99048, 12.0, 520.0);
+            rlbl := if generating { "·  generating" } else { "·  running" };
+            rw := w.label_width(rlbl, 12.0, 520.0) ?? 64;
+            w.label(cx, y, (end_x - cx).min(rw + 4), rlbl, 0xd99048, 12.0, 520.0);
             cx += rw + 8;
         } else if failed && cx + 42 < end_x {
             fw := w.label_width("·  failed", 12.0, 520.0) ?? 48;
@@ -1399,8 +1478,8 @@ impl Reader {
             cx += tw + 10;
         }
         if row.streaming_badge && cx + 64 < end_x {
-            w.pill(ui_geometry::Rect { x: cx, y: y - 8, w: 6, h: 6 }, 0xf29a4b, 0.90 * fade, 0xf29a4b, 0.90 * fade, 0, 0.0);
-            w.label(cx + 10, y - 1, end_x - cx - 10, "responding", 0xa89ca1, 12.0, 480.0);
+            w.spinner(cx, y - 10, 0xf29a4b, fade);
+            w.label(cx + 11, y - 1, end_x - cx - 11, "responding", 0xa89ca1, 12.0, 480.0);
         }
     }
 
@@ -1416,11 +1495,17 @@ impl Reader {
             }
         }
         if row.is_thinking {
-            g := if row.tool_expanded { "−" } else { "•" };
-            w.label(cx, y, 12, g, 0x62595e, 12.5, 500.0);
+            th_run := row.tool_status == borg_proto::TOOL_STATUS_RUNNING;
+            if th_run {
+                w.spinner(cx + 1, y - 9, 0xf29a4b, fade);
+            } else {
+                g := if row.tool_expanded { "−" } else { "•" };
+                w.label(cx, y, 12, g, 0x62595e, 12.5, 500.0);
+            }
             cx += 13;
-            rw := w.label_width("Reasoned", 12.5, 520.0) ?? 56;
-            w.label(cx, y, rw + 2, "Reasoned", 0x82787d, 12.5, 520.0);
+            lbl := if th_run { "Reasoning" } else { "Reasoned" };
+            rw := w.label_width(lbl, 12.5, 520.0) ?? 56;
+            w.label(cx, y, rw + 2, lbl, if th_run { 0xd99a5b } else { 0x82787d }, 12.5, 520.0);
             cx += rw + 10;
             if row.tool_summary.len() > 0 && cx + 16 < end_x {
                 sum := clip_ellipsis(w, &row.tool_summary, end_x - cx - 4, 12.5, 400.0);
@@ -1429,10 +1514,11 @@ impl Reader {
             return;
         }
         failed := row.tool_status == borg_proto::TOOL_STATUS_FAILED;
+        generating := row.tool_status == borg_proto::TOOL_STATUS_PENDING;
         running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING;
         cancelled := row.tool_status == borg_proto::TOOL_STATUS_CANCELLED;
-        if running {
-            w.pill(ui_geometry::Rect { x: cx + 1, y: y - 7, w: 5, h: 5 }, 0xd99048, 0.92 * fade, 0xd99048, 0.92 * fade, 0, 0.0);
+        if generating || running {
+            w.spinner(cx + 1, y - 9, 0xf29a4b, fade);
             cx += 13;
         } else {
             glyph := if failed { "!" } else if row.tool_expanded { "−" } else { "›" };
@@ -1440,15 +1526,15 @@ impl Reader {
             w.label(cx, y, 13, glyph, gcol, 12.5, 600.0);
             cx += 13;
         }
-        name_col: u32 = if failed { 0xde7a85 } else if running { 0xd99a5b } else { 0x998e93 };
+        name_col: u32 = if failed { 0xde7a85 } else if generating || running { 0xd99a5b } else { 0x998e93 };
         if row.tool_name.len() > 0 && cx < end_x {
             nw := (w.label_width(&row.tool_name, 12.5, 520.0) ?? 54).min(end_x - cx);
             w.label(cx, y, nw + 2, &row.tool_name, name_col, 12.5, 520.0);
             cx += nw + 10;
         }
-        st_lbl := if failed { "Failed" } else if running { "Running" } else if cancelled { "Cancelled" } else { "" };
+        st_lbl := if failed { "·  Failed" } else if generating { "·  Generating" } else if running { "·  Running" } else if cancelled { "·  Cancelled" } else { "" };
         mut st_reserve: i64 = 0;
-        if st_lbl.len() > 0 { st_reserve = (w.label_width(st_lbl, 12.0, 520.0) ?? 46) + 22; }
+        if st_lbl.len() > 0 { st_reserve = (w.label_width(st_lbl, 12.0, 520.0) ?? 56) + 12; }
         if row.tool_summary.len() > 0 && cx + 24 < end_x - st_reserve {
             avail := (end_x - st_reserve - cx - 4).max(20);
             sum := clip_ellipsis(w, &row.tool_summary, avail, 12.5, 400.0);
@@ -1457,9 +1543,7 @@ impl Reader {
             cx += sw + 10;
         }
         if st_lbl.len() > 0 && cx + 16 < end_x {
-            st_col: u32 = if failed { 0xd96b77 } else if running { 0xd99048 } else { 0xcfa03e };
-            w.pill(ui_geometry::Rect { x: cx, y: y - 7, w: 5, h: 5 }, st_col, 0.90 * fade, st_col, 0.90 * fade, 0, 0.0);
-            cx += 9;
+            st_col: u32 = if failed { 0xd96b77 } else if generating || running { 0xd99048 } else { 0xcfa03e };
             w.label(cx, y, end_x - cx, st_lbl, st_col, 12.0, 520.0);
         }
     }
@@ -1654,6 +1738,10 @@ impl Reader {
                 }
             }
         }
+        if self.stream_tools != app.cfg.stream_tool_calls {
+            self.stream_tools = app.cfg.stream_tool_calls;
+            self.width = 0;
+        }
         if self.step != 0 || self.px_delta != 0 || self.revision != t.revision || self.width != width || self.scale != w.scale || self.height != height {
             self.rebuild(w, t, width, height);
         }
@@ -1677,31 +1765,30 @@ impl Reader {
         // while keeping bottom card borders completely unclipped above the composer UI.
         w.clip_rows(12, (bottom - 12).max(1));
 
-        // Pass 1: Track bounded scrollable action boxes & draw subtle Code/Output block surfaces
+        // Pass 1: Track bounded scrollable action boxes (spanning expanded & Pi-stream rows too) & draw subtle Code/Output surfaces
         mut bi: u64 = 0;
         while bi < shown_n {
             r0 := &self.rows[bi];
             if r0.spacer { bi += 1; continue; }
-            if r0.group_row || r0.tool_row {
+            if r0.group_head != 0 {
                 ghead := r0.group_head;
                 gtot := r0.group_total;
                 goff := r0.group_offset;
                 gvis := r0.group_visible;
                 mut gj := bi + 1;
-                while gj < shown_n && (self.rows[gj].group_row || self.rows[gj].tool_row) && !self.rows[gj].spacer && self.rows[gj].group_head == ghead {
+                while gj < shown_n && !self.rows[gj].spacer && self.rows[gj].group_head == ghead {
                     if self.rows[gj].group_row { break; }
                     gj += 1;
                 }
                 if gtot > gvis && gvis > 0 {
-                    // Find first tool row (skip header row if present so scrollbar spans the scrollable action rows)
                     mut body_i := bi;
                     if self.rows[body_i].group_row && body_i + 1 < gj { body_i += 1; }
                     box_y0 := self.row_y(bi);
                     body_y0 := self.row_y(body_i);
                     box_y1 := self.row_y(gj - 1) + self.rows[gj - 1].h;
-                    box_r := ui_geometry::Rect { x: left - 8, y: box_y0, w: width + 16, h: (box_y1 - box_y0).max(24) };
+                    // Full-row horizontal hit box (matching TUI) so aiming anywhere on the action box captures scroll cleanly.
+                    box_r := ui_geometry::Rect { x: 0, y: box_y0, w: left + width + 48, h: (box_y1 - box_y0).max(24) };
                     self.group_boxes.push(GroupBox { head: ghead, rect: box_r, total: gtot, offset: goff, visible: gvis });
-                    // Subtle bounded box hairlines & 3px right-edge mini scrollbar (TUI-style bounded action viewport)
                     ghov := has_ptr && ui_geometry::contains(box_r, ptr_x.i64(), ptr_y.i64());
                     track_h := (box_y1 - body_y0 - 4).max(24);
                     track_y := body_y0 + 2;
@@ -1720,6 +1807,30 @@ impl Reader {
                     w.card(ui_geometry::Rect { x: track_x, y: ty, w: 3, h: th }, 1.5, 2.0, 0.0,
                         if ghov { 0xf29a4b } else { 0xffffff }, if ghov { 0.55 } else { 0.14 },
                         if ghov { 0xdc6418 } else { 0xffffff }, if ghov { 0.55 } else { 0.14 }, 0, 0.0);
+                }
+                // Also draw subtle code surfaces for any expanded tool or Pi-streaming code rows inside this group.
+                mut ci := bi;
+                while ci < gj {
+                    cr := &self.rows[ci];
+                    if cr.code && !cr.heading && !cr.tool_row && !cr.group_row {
+                        cblk := cr.block;
+                        is_pi := cr.pi_stream;
+                        mut cj := ci + 1;
+                        while cj < gj && self.rows[cj].block == cblk && self.rows[cj].code && !self.rows[cj].heading && !self.rows[cj].tool_row {
+                            cj += 1;
+                        }
+                        cy0 := self.row_y(ci) - 2;
+                        cy1 := self.row_y(cj - 1) + self.rows[cj - 1].h + 2;
+                        cw := if gtot > gvis { width - 22 } else { width - 10 };
+                        w.card(ui_geometry::Rect { x: left + 10, y: cy0, w: cw.max(40), h: (cy1 - cy0).max(22) },
+                            8.0, 3.0, 1.0,
+                            if is_pi { 0x1e181c } else { 0x1d171b }, if is_pi { 0.52 } else { 0.62 },
+                            if is_pi { 0x161115 } else { 0x171216 }, if is_pi { 0.52 } else { 0.62 },
+                            if is_pi { 0xf29a4b } else { 0xffffff }, if is_pi { 0.14 } else { 0.025 });
+                        ci = cj;
+                    } else {
+                        ci += 1;
+                    }
                 }
                 bi = gj;
                 continue;
@@ -1872,7 +1983,12 @@ impl Reader {
             } else if Some(run) := &row.color {
                 w.shaped(left, y, width, &row.key, run, 0xffffff);
             } else if row.code {
-                w.code(left, y, width, &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
+                if row.group_head != 0 {
+                    ccol: u32 = if row.tint != 0 { row.tint } else if row.pi_stream { 0xc8bfc3 } else { 0xdfd5d4 };
+                    w.code(left + 18, y, (width - 32).max(40), &row.text, ccol);
+                } else {
+                    w.code(left, y, width, &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
+                }
             } else {
                 prose_col: u32 = if row.user { 0xcde4ff } else { 0xe8e0df };
                 Reader::draw_prose_inline(w, left, y, width, &row.text, prose_col, row.md_heading, row.code_in, row.code_out, row.style_in, fade);

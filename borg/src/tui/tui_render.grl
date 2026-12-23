@@ -1362,6 +1362,8 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
         " · inactive"
     } else if is_wait {
         " · Waiting"
+    } else if t.status == TOOL_PENDING {
+        " · Generating"
     } else if is_fg_run {
         " · Running"
     } else {
@@ -1495,7 +1497,8 @@ fn tool_output_lang(t: &ToolCallView, width: u64) -> []u8 {
 
 fn tool_body(idx: u64, t: &ToolCallView, width: u64, r: &mut Rows) {
     diff := is_diff_lang(&t.lang) && t.preview;
-    if !t.expanded && !diff {
+    gen_stream := (t.status == TOOL_PENDING) && t.preview && (t.body.len() > 0);
+    if !t.expanded && !diff && !gen_stream {
         return;
     }
     // Fullscreen Code Mode inspector: live stdout renders above source so a long script never pushes
@@ -1516,15 +1519,30 @@ fn tool_body(idx: u64, t: &ToolCallView, width: u64, r: &mut Rows) {
         mut body := Rows { lines: []tui_markdown::StyledLine(), meta: []LineMeta() };
         view_rows(&mut body, idx, &t.lang, &t.body, width);
         cap := tui_markdown::INLINE_DIFF_PREVIEW_ROWS;
+        mut start_k: u64 = 0;
         mut hidden: u64 = 0;
         if !t.expanded && (body.lines.len() > cap) {
             hidden = body.lines.len() - cap;
+            if gen_stream {
+                start_k = hidden;
+            }
         }
-        for k in body.lines.len() - hidden {
+        if gen_stream && (start_k > 0) {
+            mut t2 := []u8();
+            t2.append("… ");
+            tui_term::push_dec(&mut t2, start_k);
+            t2.append(" earlier lines");
+            l := line_of([]tui_markdown::StyledSpan[span(&t2, tui_term::fg(tui_term::DARK_GRAY))]);
+            m := text_meta(idx, &l);
+            r.lines.push(l);
+            r.meta.push(m);
+        }
+        end_k := if gen_stream { body.lines.len() } else { body.lines.len() - hidden };
+        for k in start_k..end_k {
             r.lines.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&body.lines[k].spans), fill: body.lines[k].fill });
             r.meta.push(body.meta[k]);
         }
-        if hidden > 0 {
+        if !gen_stream && (hidden > 0) {
             mut t2 := []u8();
             t2.append("… ");
             tui_term::push_dec(&mut t2, hidden);

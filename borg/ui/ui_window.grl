@@ -608,6 +608,33 @@ impl Window {
         self.card(rect, r, 2.0, 1.0, top_rgb, top_a, bot_rgb, bot_a, brd_rgb, brd_a);
     }
 
+    // Crisp TUI-exact 8-frame braille spinner (⠋⠙⠹⠸⠼⠴⠦⠧, 120 ms/frame), drawn directly
+    // as GPU subpixel dots (zero font fallback / zero glyph-atlas churn).
+    pub fn spinner(&self, x: i64, y: i64, rgb: u32, alpha: f64) {
+        if alpha <= 0.01 { return; }
+        frame := ((ticks() / 120_000_000) % 8).u64();
+        mask: u32 = if frame == 0 { 0x0b }
+            else if frame == 1 { 0x19 }
+            else if frame == 2 { 0x39 }
+            else if frame == 3 { 0x38 }
+            else if frame == 4 { 0x3c }
+            else if frame == 5 { 0x34 }
+            else if frame == 6 { 0x26 }
+            else { 0x27 };
+        // Braille 6-dot layout: col0=(bit0,bit1,bit2), col1=(bit3,bit4,bit5)
+        for col in 2.u64() {
+            for row in 3.u64() {
+                bit := (col * 3 + row).u32();
+                lit := ((mask >> bit) & 1) != 0;
+                a := if lit { 0.95 * alpha } else { 0.11 * alpha };
+                dx := x + col.i64() * 3;
+                dy := y + row.i64() * 3;
+                self.pill(ui_geometry::Rect { x: dx, y: dy, w: 2, h: 2 }, rgb, a, rgb, a, 0, 0.0);
+            }
+        }
+    }
+
+
     pub fn glow(&self, rect: ui_geometry::Rect, state: ui_glass::GlowState, focus_x: f64) {
         if state.intensity <= 0.005 || state.height_frac <= 0.001 { return; }
         s := self.scale.f32();

@@ -90,6 +90,7 @@ pub struct SettingsState {
     pub auto_expand_thinking: bool = false,
     pub tool_click_inline: bool = true,
     pub action_descriptors: bool = true,
+    pub stream_tool_calls: bool = true,
     pub show_done_at: bool = false,
     pub animations: bool = true,
     pub show_footer: bool = true,
@@ -1334,6 +1335,7 @@ impl Browser {
         if Some(v) := result.get("auto_expand_thinking") { if Some(b) := v.as_bool() { self.cfg.auto_expand_thinking = b; } }
         if Some(v) := result.get("tool_click_inline") { if Some(b) := v.as_bool() { self.cfg.tool_click_inline = b; } }
         if Some(v) := result.get("action_descriptors") { if Some(b) := v.as_bool() { self.cfg.action_descriptors = b; } }
+        if Some(v) := result.get("stream_tool_calls") { if Some(b) := v.as_bool() { self.cfg.stream_tool_calls = b; } }
         if Some(v) := result.get("show_done_at") { if Some(b) := v.as_bool() { self.cfg.show_done_at = b; } }
         if Some(v) := result.get("animations") { if Some(b) := v.as_bool() { self.cfg.animations = b; } }
         if Some(v) := result.get("show_footer") { if Some(b) := v.as_bool() { self.cfg.show_footer = b; } }

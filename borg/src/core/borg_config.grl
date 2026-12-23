@@ -1726,6 +1726,7 @@ pub struct Preferences {
     pub auto_expand_thinking: bool,
     pub tool_click_inline: bool,
     pub action_descriptors: bool,
+    pub stream_tool_calls: bool,
     pub show_done_at: bool,
     pub user_label: string,
     pub assistant_label: string,
@@ -1766,6 +1767,7 @@ impl Preferences {
             auto_expand_thinking: false,
             tool_click_inline: false,
             action_descriptors: true,
+            stream_tool_calls: true,
             show_done_at: false,
             user_label: "user".to_string(),
             assistant_label: "borg".to_string(),
@@ -1814,6 +1816,7 @@ impl Preferences {
             auto_expand_thinking: flag(root, "", "auto_expand_thinking", d.auto_expand_thinking)?,
             tool_click_inline: flag(root, "", "tool_click_inline", d.tool_click_inline)?,
             action_descriptors: flag(root, "", "action_descriptors", d.action_descriptors)?,
+            stream_tool_calls: flag(root, "", "stream_tool_calls", d.stream_tool_calls)?,
             show_done_at: flag(root, "", "show_done_at", d.show_done_at)?,
             user_label: text_or(root, "", "user_label", "user")?,
             assistant_label: text_or(root, "", "assistant_label", "borg")?,
@@ -2744,7 +2747,7 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError![]SettingWrit
             put(&mut out, "fast", Toml::Bool(i == 1));
             put(&mut out, "ultrafast", Toml::Bool(i == 2));
         },
-        "steer_active" | "streaming_word" | "auto_expand_tools" | "auto_expand_thinking" | "tool_click_inline" | "action_descriptors" | "show_done_at" | "animations" | "show_footer" | "key_hints" | "auto_copy" => {
+        "steer_active" | "streaming_word" | "auto_expand_tools" | "auto_expand_thinking" | "tool_click_inline" | "action_descriptors" | "stream_tool_calls" | "show_done_at" | "animations" | "show_footer" | "key_hints" | "auto_copy" => {
             put(&mut out, &k, Toml::Bool(switch_of(&k, &v)?));
         },
         "auto_copy_selection" => { put(&mut out, "auto_copy", Toml::Bool(switch_of(&k, &v)?)); },

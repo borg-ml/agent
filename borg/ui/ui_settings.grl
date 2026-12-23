@@ -188,6 +188,11 @@ impl Settings {
                 kind: 0, on: st.action_descriptors, ..
             });
             self.items.push(SettingItem {
+                id: s("stream_tool_calls"), title: s("Stream tool generation"),
+                desc: s("Stream tool call code and arguments live as the model generates them (Pi style)."),
+                kind: 0, on: st.stream_tool_calls, ..
+            });
+            self.items.push(SettingItem {
                 id: s("show_action_done_at"), title: s("Completion times"),
                 desc: s("Show when each group of actions finished."),
                 kind: 0, on: st.show_done_at, ..
@@ -392,6 +397,7 @@ impl Settings {
             if id == "auto_expand_tools" { app.cfg.auto_expand_tools = next; }
             else if id == "auto_expand_thinking" { app.cfg.auto_expand_thinking = next; }
             else if id == "action_descriptors" { app.cfg.action_descriptors = next; }
+            else if id == "stream_tool_calls" { app.cfg.stream_tool_calls = next; }
             else if id == "show_action_done_at" { app.cfg.show_done_at = next; }
             else if id == "running_sweeps" { app.cfg.animations = next; }
             else if id == "show_footer" { app.cfg.show_footer = next; }

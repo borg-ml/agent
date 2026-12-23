@@ -1540,7 +1540,7 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
         }
     } else if (k == .Tool) || (k == .Diff) {
         e = tui_render::RenderEntry::tool(tool_view(it));
-        e.tool.preview = (v.diff_expansion == 0) || ((v.diff_expansion == 2) && (i == last_call));
+        e.tool.preview = (v.diff_expansion == 0) || ((v.diff_expansion == 2) && (i == last_call)) || (v.stream_tool_calls && (e.tool.status == tui_render::TOOL_PENDING) && (e.tool.body.len() > 0));
     } else if k == .Plan {
         e = tui_render::RenderEntry::new(.Plan, "");
         e.expanded = it.expanded;
@@ -1829,7 +1829,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     can_resp := can_show_responding(m);
     v := &m.settings.values;
     h = mix_bytes(mix_bytes(h, &v.user_label), &v.assistant_label);
-    h = mix(mix(mix(h, v.utc_offset_s.wrap_u64()), flag(v.auto_expand_tools)), v.diff_expansion);
+    h = mix(mix(mix(mix(h, v.utc_offset_s.wrap_u64()), flag(v.auto_expand_tools)), flag(v.stream_tool_calls)), v.diff_expansion);
     h = mix(mix(h, flag(can_resp)), flag(m.turn_active));
     mut sec: u64 = 0;
     if running {
