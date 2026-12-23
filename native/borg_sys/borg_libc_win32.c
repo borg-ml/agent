@@ -321,13 +321,17 @@ static int handle_io(int fd, void *buf, size_t size, int writing) {
         }
         if (!usable) return fail(11);
         if (count > usable) count = usable;
+        if (count > 65536u) count = 65536u;
         ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (!ov.hEvent) return fail(12);
     }
     OVERLAPPED *op = ov.hEvent ? &ov : NULL;
     BOOL ok = writing ? WriteFile(h, buf, count, &n, op) : ReadFile(h, buf, count, &n, op);
     if (!ok && op && GetLastError() == ERROR_IO_PENDING) {
-        if (WaitForSingleObject(ov.hEvent, 0) != WAIT_OBJECT_0) CancelIoEx(h, op);
+        /* Windows NPFS completes transfers >4 KB asynchronously via ERROR_IO_PENDING even when
+         * PeekNamedPipe / WriteQuotaAvailable confirmed the bytes/space are ready. Wait briefly
+         * for the kernel copy instead of cancelling immediately at 0 ms (which livelocks >4 KB I/O). */
+        if (WaitForSingleObject(ov.hEvent, 250) != WAIT_OBJECT_0) CancelIoEx(h, op);
         ok = GetOverlappedResult(h, op, &n, TRUE);
     }
     DWORD error = GetLastError();

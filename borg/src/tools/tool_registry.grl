@@ -91,7 +91,7 @@ impl PermissionPolicy {
             return false;
         }
         mut full := path.to_text_lossy();
-        if (path.len() == 0) || (path[0] != '/') {
+        if !is_abs_path(path) {
             full = self.roots[0] + "/" + path;
         }
         Some(norm) := normalize_path(&full) else {
@@ -146,18 +146,77 @@ fn approval(call: &ToolCall, reason: &str, token: bool) -> ApprovalRequest {
     }
 }
 
-// Absolute paths only; `None` when `..` climbs above `/`.
+fn is_ascii_alpha(c: u8) -> bool {
+    ((c >= b'A') && (c <= b'Z')) || ((c >= b'a') && (c <= b'z'))
+}
+
+fn upper_ascii(c: u8) -> u8 {
+    if (c >= b'a') && (c <= b'z') { c - 32 } else { c }
+}
+
+fn is_sep(c: u8) -> bool {
+    (c == b'/') || (c == b'\\')
+}
+
+// True for Unix absolute paths (`/foo`), Windows drive paths (`C:\foo`, `C:/foo`), and UNC (`\\server\share`).
+pub fn is_abs_path(path: &[u8]) -> bool {
+    n := path.len();
+    if n == 0 {
+        return false;
+    }
+    if path[0] == b'/' {
+        return true;
+    }
+    if (n >= 2) && (path[0] == b'\\') && (path[1] == b'\\') {
+        return true;
+    }
+    if (n >= 3) && is_ascii_alpha(path[0]) && (path[1] == b':') && is_sep(path[2]) {
+        return true;
+    }
+    (n == 2) && is_ascii_alpha(path[0]) && (path[1] == b':')
+}
+
+// Absolute paths only (Unix `/...`, Windows `C:/...` or `C:\...`, UNC `//server/share/...`);
+// `None` when `..` climbs above the root. Normalizes `\` to `/` and uppercases Windows drive letters.
 pub fn normalize_path(path: &[u8]) -> string? {
-    if (path.len() == 0) || (path[0] != '/') {
+    if !is_abs_path(path) {
         return None;
     }
+    mut prefix := "/".to_string();
+    mut start: u64 = 1;
+    mut min_parts: u64 = 0;
+    if (path.len() >= 2) && is_ascii_alpha(path[0]) && (path[1] == b':') {
+        mut drive := []u8();
+        drive.push(upper_ascii(path[0]));
+        drive.push(b':');
+        drive.push(b'/');
+        prefix = drive.to_text_lossy();
+        start = if (path.len() >= 3) && is_sep(path[2]) { 3 } else { 2 };
+    } else if (path.len() >= 2) && is_sep(path[0]) && is_sep(path[1]) {
+        prefix = "//".to_string();
+        start = 2;
+        min_parts = 2;
+    }
     mut parts := []string();
-    for seg in path.split_byte('/') {
+    mut i := start;
+    while i < path.len() {
+        while (i < path.len()) && is_sep(path[i]) {
+            i += 1;
+        }
+        if i >= path.len() {
+            break;
+        }
+        mut j := i;
+        while (j < path.len()) && !is_sep(path[j]) {
+            j += 1;
+        }
+        seg := path[i..j];
+        i = j;
         if (seg.len() == 0) || (seg == ".") {
             continue;
         }
         if seg == ".." {
-            if parts.len() == 0 {
+            if parts.len() <= min_parts {
                 return None;
             }
             parts.pop();
@@ -165,14 +224,21 @@ pub fn normalize_path(path: &[u8]) -> string? {
         }
         parts.push(seg.to_text_lossy());
     }
-    "/".to_string() + parts.join("/")
+    if (min_parts > 0) && (parts.len() < min_parts) {
+        return None;
+    }
+    prefix + parts.join("/")
 }
 
 fn path_within(path: &string, root: &string) -> bool {
     if (path == root) || (root == "/") {
         return true;
     }
-    path.starts_with(root.bytes()) && (path.len() > root.len()) && (path.bytes()[root.len()] == '/')
+    rb := root.bytes();
+    if (rb.len() > 0) && (rb[rb.len() - 1] == b'/') {
+        return path.starts_with(rb);
+    }
+    path.starts_with(rb) && (path.len() > root.len()) && (path.bytes()[root.len()] == b'/')
 }
 
 // ---------- consequential-action classification (§6.5) ----------

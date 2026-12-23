@@ -1097,7 +1097,10 @@ int borg_ipc_set_nonblocking(BorgFd fd, int enabled) {
         u_long mode = enabled ? 1 : 0;
         return ioctlsocket((SOCKET)(uintptr_t)fd, FIONBIO, &mode) == 0 ? 0 : werr((DWORD)WSAGetLastError());
     }
-    DWORD mode = PIPE_READMODE_BYTE | (enabled ? PIPE_NOWAIT : PIPE_WAIT);
+    /* Keep OVERLAPPED named pipes in PIPE_WAIT mode; borg_libc_win32 implements non-blocking
+     * I/O via PeekNamedPipe / WriteQuotaAvailable + OVERLAPPED. Mixing PIPE_NOWAIT with
+     * FILE_FLAG_OVERLAPPED causes spurious ERROR_NO_DATA disconnects on multi-chunk transfers. */
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_WAIT;
     return SetNamedPipeHandleState(H(fd), &mode, NULL, NULL) ? 0 : last_err();
 }
 

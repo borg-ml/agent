@@ -138,7 +138,7 @@ fn resolve(
         }
     }
     mut full := path.to_text_lossy();
-    if path[0] != '/' {
+    if !tool_registry::is_abs_path(path) {
         full = ctx.root + "/" + path;
     }
     Some(norm) := tool_registry::normalize_path(full.bytes()) else {
@@ -185,12 +185,22 @@ fn real_prefix(path: &string) -> string? {
     mut tail := "".to_string();
     loop {
         if Some(c) := realpath(head.bytes()) {
-            return c + tail;
+            norm_c := tool_registry::normalize_path(c.bytes()) ?? c;
+            if (tail.len() > 0) && norm_c.ends_with("/") && tail.starts_with("/") {
+                return norm_c + tail.bytes()[1..tail.len()].to_text_lossy();
+            }
+            return norm_c + tail;
         }
         Some(slash) := last_slash(head.bytes()) else {
             return None;
         };
-        if slash == 0 {
+        // Stop before stripping the leading `/` of Unix root or `C:/` of a Windows drive root.
+        if (slash == 0) || ((slash == 2) && (head.len() >= 3) && (head.bytes()[1] == b':')) {
+            if (slash == 2) && (head.len() > 3) {
+                tail = head.bytes()[2..head.len()].to_text_lossy() + tail;
+                head = head.bytes()[0..3].to_text_lossy();
+                continue;
+            }
             return None;
         }
         tail = head.bytes()[slash..head.len()].to_text_lossy() + tail;
@@ -229,6 +239,9 @@ fn display_path(ctx: &ToolContext, abs: &[u8]) -> string {
     r := ctx.root.bytes();
     if abs == r {
         return ".".to_string();
+    }
+    if (r.len() > 0) && (r[r.len() - 1] == b'/') && abs.starts_with(r) && (abs.len() > r.len()) {
+        return abs[r.len()..abs.len()].to_text_lossy();
     }
     if abs.starts_with(r) && (abs.len() > r.len()) && (abs[r.len()] == '/') {
         return abs[r.len() + 1..abs.len()].to_text_lossy();

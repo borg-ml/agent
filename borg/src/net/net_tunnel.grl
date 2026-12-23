@@ -14,6 +14,7 @@ use strings;
 use ffi_crypto;
 use ffi_tls;
 use ffi_sys;
+use ip;
 use net_http;
 use net_mux;
 use borg_proto;
@@ -358,6 +359,51 @@ fn resolve(addr: &[u8], passive: bool) -> NetError![]SockAddr {
         return NetError::Resolve;
     }
     out
+}
+
+// Resolves a hostname through the OS resolver (getaddrinfo on POSIX and Winsock on Windows),
+// returning the first IPv4 or IPv6 address without reading `/etc/resolv.conf`.
+pub fn resolve_host_ip(host: &[u8]) -> ip::Ip? {
+    if Some(addr) := ip::Ip::parse(host) {
+        return Some(addr);
+    }
+    mut target := []u8();
+    has_colon := host.find(":").is_some();
+    if has_colon {
+        target.push(b'[');
+        target.append(host);
+        target.push(b']');
+    } else {
+        target.append(host);
+    }
+    target.append(b":443");
+    addrs := resolve(&target, false) ?? return None;
+    for sa in &addrs {
+        if (sa.family == AF_INET) && (sa.bytes.len() >= 8) {
+            bits := (sa.bytes[4].u64() << 24)
+                | (sa.bytes[5].u64() << 16)
+                | (sa.bytes[6].u64() << 8)
+                | sa.bytes[7].u64();
+            return Some(ip::Ip::V4(ip::Ipv4 { bits }));
+        }
+        if (sa.family == AF_INET6) && (sa.bytes.len() >= 24) {
+            mut hi: u64 = 0;
+            mut lo: u64 = 0;
+            for k in 8 {
+                hi = (hi << 8) | sa.bytes[8 + k].u64();
+                lo = (lo << 8) | sa.bytes[16 + k].u64();
+            }
+            mut zone: u64 = 0;
+            if sa.bytes.len() >= 28 {
+                zone = sa.bytes[24].u64()
+                    | (sa.bytes[25].u64() << 8)
+                    | (sa.bytes[26].u64() << 16)
+                    | (sa.bytes[27].u64() << 24);
+            }
+            return Some(ip::Ip::V6(ip::Ipv6 { hi, lo, zone }));
+        }
+    }
+    None
 }
 
 fn set_nonblocking(fd: i32) -> bool {

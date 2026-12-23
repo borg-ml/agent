@@ -148,6 +148,8 @@ pub struct Reader {
     group_wheel_head: u64 = 0,
     group_wheel_accum: f64 = 0.0,
     group_wheel_ns: u64 = 0,
+    group_edge_head: u64 = 0,
+    group_edge_ns: u64 = 0,
     stream_tools: bool = true,
     copy_rects: []ui_geometry::Rect = [],
     copy_blocks: []u64 = [],
@@ -1403,20 +1405,27 @@ impl Reader {
         if !delta.is_finite() || delta == 0.0 { return false; }
         mut hit_head: u64 = 0;
         mut hit_max: u64 = 0;
+        mut hit_vis: u64 = 0;
         for gb in &self.group_boxes {
             if gb.total > gb.visible && ui_geometry::contains(gb.rect, x, y) {
                 hit_head = gb.head;
                 hit_max = gb.total - gb.visible;
+                hit_vis = gb.visible;
                 break;
             }
         }
         if hit_head != 0 {
+            now_ns := ui_window::ticks();
             cur := group_scroll_offset(&self.group_scrolls, hit_head, hit_max);
             has_room := (delta < 0.0 && cur > 0) || (delta > 0.0 && cur < hit_max);
             if has_room {
-                // Cancel any background transcript inertia immediately while scrolling inside an action box.
+                // Stop all background transcript inertia/queued delta immediately while scrolling inside an action box.
                 self.interrupt();
-                now_ns := ui_window::ticks();
+                self.px_delta = 0;
+                self.residual = 0.0;
+                self.step = 0;
+                self.group_edge_head = 0;
+                self.group_edge_ns = 0;
                 if self.group_wheel_head != hit_head
                     || now_ns.saturating_sub(self.group_wheel_ns) > 900_000_000
                     || (self.group_wheel_accum * delta < 0.0) {
@@ -1425,15 +1434,15 @@ impl Reader {
                 self.group_wheel_head = hit_head;
                 self.group_wheel_ns = now_ns;
                 self.group_wheel_accum += delta;
-                thresh := 0.35;
+                thresh := 0.50;
                 mut steps: i64 = 0;
                 if self.group_wheel_accum >= thresh {
-                    steps = (self.group_wheel_accum / thresh).floor().i64().clamp(1, 3);
+                    steps = (self.group_wheel_accum / thresh).floor().i64().clamp(1, 2);
                     self.group_wheel_accum -= steps.f64() * thresh;
                 } else if self.group_wheel_accum <= -thresh {
-                    steps = -((-self.group_wheel_accum) / thresh).floor().i64().clamp(1, 3);
+                    steps = -((-self.group_wheel_accum) / thresh).floor().i64().clamp(1, 2);
                     self.group_wheel_accum -= steps.f64() * thresh;
-                } else if delta.abs() >= 0.99 {
+                } else if delta.abs() >= 0.40 {
                     steps = if delta < 0.0 { -1 } else { 1 };
                     self.group_wheel_accum = 0.0;
                 }
@@ -1452,18 +1461,36 @@ impl Reader {
                         if !found {
                             self.group_scrolls.push(GroupScroll { head: hit_head, offset: next_u, follow: next_u >= hit_max });
                         }
-                        if !self.follow && t.len() > 0 {
+                        if next_u == 0 || next_u >= hit_max {
+                            self.group_edge_head = hit_head;
+                            self.group_edge_ns = now_ns;
+                        }
+                        // Only adjust viewport anchor if the current anchor tool row itself just scrolled out
+                        // of the box's visible window, keeping shift intact so the background stays locked in place.
+                        if !self.follow && t.len() > 0 && self.block != hit_head {
                             loc := t.locate(self.block).min(t.len() - 1);
                             if is_tool_msg(t.view(loc)) && group_head_block(t, loc) == hit_head {
-                                self.block = hit_head;
-                                self.anchor_part = 0;
-                                self.row_idx = 0;
-                                self.shift = 0;
+                                mut gs := loc;
+                                while gs > 0 && is_tool_msg(t.view(gs - 1)) { gs -= 1; }
+                                pos := loc - gs;
+                                if pos < next_u || pos >= next_u + hit_vis {
+                                    repl := (gs + next_u).min(t.len() - 1);
+                                    self.block = t.view(repl).block_id;
+                                    self.anchor_part = 0;
+                                    self.row_idx = 0;
+                                }
                             }
                         }
                         self.width = 0;
                     }
                 }
+                return true;
+            }
+            // Brief edge-dwell when an action box just hit its top/bottom so flick inertia doesn't immediately jump the background.
+            if self.group_edge_head == hit_head && now_ns.saturating_sub(self.group_edge_ns) < 220_000_000 {
+                self.interrupt();
+                self.px_delta = 0;
+                self.residual = 0.0;
                 return true;
             }
             self.group_wheel_accum = 0.0;
@@ -2893,7 +2920,8 @@ impl Reader {
                 if gtot > gvis && gvis > 0 {
                     mut body_i := bi;
                     if self.rows[body_i].group_row && body_i + 1 < gj { body_i += 1; }
-                    box_y0 := self.row_y(bi);
+                    mut box_y0 := self.row_y(bi);
+                    if bi == 0 && self.above.len() > 0 && self.above[self.above.len() - 1].group_head == ghead { box_y0 = 0; }
                     body_y0 := self.row_y(body_i);
                     box_y1 := self.row_y(gj - 1) + self.rows[gj - 1].h;
                     // Full-row horizontal hit box (matching TUI) so aiming anywhere on the action box captures scroll cleanly.

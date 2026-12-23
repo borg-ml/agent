@@ -16,7 +16,7 @@ use env;
 use fs;
 use io;
 use ip;
-use dns;
+use net_tunnel;
 use socket;
 use host;
 use time;
@@ -195,16 +195,9 @@ fn resolve_host(host: &[u8]) -> NetError!ip::Ip {
     if host == "localhost" {
         return ip::Ip::parse("127.0.0.1").expect("127.0.0.1 is an IPv4 address");
     }
-    match dns::Resolver::configured().resolve_all(host) {
-        Ok(addrs) => {
-            if addrs.len() == 0 {
-                return net_error("dns", &f"{host.to_text_lossy()} has no address");
-            }
-            return addrs[0];
-        },
-        Err(e) => {
-            return net_error("dns", &f"cannot resolve {host.to_text_lossy()}: {e.show()}");
-        }
+    match net_tunnel::resolve_host_ip(host) {
+        Some(addr) => addr,
+        None => net_error("dns", &f"cannot resolve {host.to_text_lossy()}")
     }
 }
 

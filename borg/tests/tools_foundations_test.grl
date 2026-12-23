@@ -357,6 +357,13 @@ fn policy_tests(t: &mut Tally) {
     check(t, !p.contains_path(b"/work/repo/../other/x"), "dotdot escape is outside");
     check(t, !p.contains_path(b"../../etc/passwd"), "relative escape is outside");
     check(t, !p.contains_path(b"/../../.."), "climb above / is outside");
+    wp := tool_registry::PermissionPolicy::new(.Auto, b"C:\\Users\\User\\BorgUI");
+    check(t, wp.contains_path(b"C:\\Users\\User\\BorgUI\\src\\app.ts"), "win drive path inside root");
+    check(t, wp.contains_path(b"c:/Users/User/BorgUI/README.md"), "win lowercase drive normalized");
+    check(t, wp.contains_path(b"src\\..\\README.md"), "win relative backslash path inside root");
+    check(t, !wp.contains_path(b"C:\\Users\\User\\BorgUI2\\x"), "win sibling prefix is outside");
+    check(t, !wp.contains_path(b"C:\\Users\\User\\BorgUI\\..\\..\\..\\Windows"), "win climb above drive root is outside");
+    check(t, !wp.contains_path(b"D:\\Users\\User\\BorgUI\\x"), "different win drive is outside");
 
     check(
         t,
