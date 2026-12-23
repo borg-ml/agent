@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # MSYS2 UCRT64 or CLANGARM64:
-#   pacman -S --needed "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib,harfbuzz,vulkan-headers}
+#   pacman -S --needed patch "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib,harfbuzz,vulkan-headers}
 #   bash native/build-windows.sh <directory containing Grail executables>
 # borg_client.grl is part of the Grail build, not a separate C library.
 set -euo pipefail
@@ -51,7 +51,9 @@ grail_dir=${GRAIL_HOME:-$repo_root/.grail}
 if [[ -f $gui_dir/win32/grail_win32.c && -d $grail_dir/graphics ]]; then
     gfx_stage=$tmp/graphics
     cp -RL "$grail_dir/graphics" "$gfx_stage"
-    patch -d "$gfx_stage" -p1 < "$gui_dir/gpu/grail_graphics_crossplatform.patch"
+    # Checkouts here may have CRLF endings, which patch rejects.
+    find "$gfx_stage" -name '*.[ch]' -exec sed -i 's/\r$//' {} +
+    sed 's/\r$//' "$gui_dir/gpu/grail_graphics_crossplatform.patch" | patch -d "$gfx_stage" -p1
 
     echo "Building grail_graphics.dll"
     "${CC:-$cc}" -std=c11 -O2 -Wall -Wextra -shared -Wl,--export-all-symbols \

@@ -95,7 +95,7 @@ jobs:
         shell: msys2 {0}
         run: |
           set -eu
-          pacman -S --needed --noconfirm "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib,harfbuzz,vulkan-headers}
+          pacman -S --needed --noconfirm patch "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib,harfbuzz,vulkan-headers}
           mkdir -p stage/bin
           cp objects/*.exe stage/bin/
           bash native/build-windows.sh stage/bin
