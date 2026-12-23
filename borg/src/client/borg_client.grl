@@ -874,7 +874,7 @@ fn return_credit(c: &mut Client, gen: u64, lane: u8, n: u32) {
     }
     mut b := borg_proto::Builder::new();
     match borg_proto::GrantCreditBuilder::init_root(&mut b) {
-        g: borg_proto::GrantCreditBuilder => {
+        Ok(g) => {
             g.set_lane(&mut b, lane.u16()).ignore();
             g.set_credit_bytes(&mut b, c.rx_consumed[li].wrap_u32()).ignore();
             g.set_credit_frames(&mut b, c.rx_frames[li].wrap_u32()).ignore();
@@ -884,7 +884,7 @@ fn return_credit(c: &mut Client, gen: u64, lane: u8, n: u32) {
                 c.rx_frames[li] = 0;
             }
         },
-        borg_proto::Status => {}
+        Err(_) => {}
     }
 }
 
@@ -1029,7 +1029,7 @@ fn lane_push(c: &mut Client, kind: u8, p: &[u8], bypass_cap: bool) -> i32 {
     }
     lane_u64 := info.lane.u8().u64();
     match borg_proto::decode_frame(kind.u64(), lane_u64, p) {
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); },
+        Err(st) => { return client_capnp::proto_rc(st); },
         _ => {}
     }
     if !bypass_cap && (c.lanes[lane_u64].bytes + p.len() > c.lane_cap[lane_u64].u64()) {
@@ -1056,7 +1056,7 @@ fn lane_push(c: &mut Client, kind: u8, p: &[u8], bypass_cap: bool) -> i32 {
 
 fn push_built(c: &mut Client, b: &mut borg_proto::Builder, kind: u8) -> i32 {
     match b.finish(kind.u64()) {
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); },
+        Err(st) => { return client_capnp::proto_rc(st); },
         _ => {}
     }
     lane_push(c, kind, b.bytes(), true)
@@ -1066,14 +1066,14 @@ fn queue_ping(c: &mut Client) {
     c.ping_nonce += 1;
     mut b := borg_proto::Builder::new();
     match borg_proto::PingBuilder::init_root(&mut b) {
-        p: borg_proto::PingBuilder => {
+        Ok(p) => {
             p.set_nonce(&mut b, c.ping_nonce).ignore();
             p.set_sent_at_ms(&mut b, c.now).ignore();
             if push_built(c, &mut b, borg_proto::Kind::Ping.u8()) == BORG_CLIENT_OK {
                 c.ping_sent = c.now;
             }
         },
-        borg_proto::Status => {}
+        Err(_) => {}
     }
 }
 
@@ -2619,7 +2619,7 @@ fn enqueue_command_inner(c: &mut Client, kind_u32: u32, cmd_id: &[u8], has_cmd_i
 
 fn submit_builder(c: &mut Client, b: &mut borg_proto::Builder, kind: u8, cmd_id: &[u8], has_cmd_id: bool, now_ms: u64, cmd_id_out: u64) -> i32 {
     match b.finish(kind.u64()) {
-        st: borg_proto::Status => { return client_capnp::proto_rc(st); },
+        Err(st) => { return client_capnp::proto_rc(st); },
         _ => {}
     }
     rc := enqueue_command_inner(c, kind.u32(), cmd_id, has_cmd_id, b.bytes(), now_ms);
@@ -3416,7 +3416,7 @@ pub extern "C" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: 
         mkind := c.lanes[lane].items[idx].kind;
         mflags := c.lanes[lane].items[idx].flags;
         match borg_proto::frame_check(mkind.u64(), lane, mlen) {
-            borg_proto::Status => { return BORG_CLIENT_ERR_PROTOCOL; },
+            Err(_) => { return BORG_CLIENT_ERR_PROTOCOL; },
             _ => {}
         }
         if rekey_due(c) {

@@ -178,6 +178,9 @@ for file do
 done
 case \"$(stage/bin/borg --version)\" in \"borg ${tag#v}\"|\"borg ${tag#v} \"*) ;; *) echo 'downloaded borg has the wrong version' >&2; exit 1 ;; esac
 case \"$(stage/bin/borgd --version)\" in \"borgd ${tag#v}\"|\"borgd ${tag#v} \"*) ;; *) echo 'downloaded borgd has the wrong version' >&2; exit 1 ;; esac
+if [ -x stage/bin/borg-ui ]; then
+    case \"$(stage/bin/borg-ui --version)\" in \"borg-ui ${tag#v}\"|\"borg-ui ${tag#v} \"*) ;; *) echo 'downloaded borg-ui has the wrong version' >&2; exit 1 ;; esac
+fi
 # Check every destination before changing any file. Swap the daemon and CLI last.
 for file do
     dest=\"$prefix/$file\"
@@ -186,6 +189,10 @@ for file do
     if [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; then echo \"not a file: $dest\" >&2; exit 1; fi
 done
 for file do mv -f \"stage/$file\" \"$prefix/$file\"; done
+ln -sf borg \"$prefix/bin/borg-tui\"
+if [ -d \"$prefix/share/applications\" ]; then
+    update-desktop-database \"$prefix/share/applications\" >/dev/null 2>&1 || true
+fi
 ";
 
 fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
@@ -203,11 +210,15 @@ fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
     args.push(b"share/borg/python/borg_worker_bun.js".to_vec());
     args.push(b"bin/borg-relay".to_vec());
     if linux {
+        args.push(b"share/applications/borg-ui.desktop".to_vec());
+        args.push(b"share/icons/hicolor/512x512/apps/borg-ui.png".to_vec());
+        args.push(b"share/icons/hicolor/scalable/apps/borg-ui.svg".to_vec());
         args.push(b"bin/borg-capture".to_vec());
         args.push(b"bin/borg-capture-hud".to_vec());
         args.push(b"bin/borg-evdev".to_vec());
         args.push(b"bin/borg-cua-linux".to_vec());
         args.push(b"bin/borg-display".to_vec());
+        args.push(b"bin/borg-ui".to_vec());
     }
     args.push(b"bin/borgd".to_vec());
     args.push(b"bin/borg".to_vec());

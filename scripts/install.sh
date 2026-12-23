@@ -100,13 +100,23 @@ else
   step "Installing Borg into $PREFIX..."
   mkdir -p "$PREFIX"
   tar -xzf "$TMP/$ASSET" -C "$PREFIX"
+  if [ -d "$PREFIX/share/applications" ] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
+  fi
+  if [ -d "$PREFIX/share/icons/hicolor" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$PREFIX/share/icons/hicolor" >/dev/null 2>&1 || true
+  fi
   BORG_BIN="$PREFIX/bin/borg"
   INSTALL_DIR="$PREFIX/bin"
 fi
 
 step "Verifying installation..."
+if [ "$IS_MACOS" -eq 0 ] && [ -x "$PREFIX/bin/borg-ui" ]; then
+  GUI_VER="$("$PREFIX/bin/borg-ui" --version)"
+  say "Installed $GUI_VER (GUI)"
+fi
 VER="$("$BORG_BIN" --version)"
-say "Installed $VER"
+say "Installed $VER (CLI / TUI)"
 
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
@@ -119,5 +129,10 @@ esac
 
 say ""
 say "Next steps:"
+if [ "$IS_MACOS" -eq 0 ] && [ -x "$PREFIX/bin/borg-ui" ]; then
+  say "  borg               Launch Borg GUI (or run 'borg-ui' / open Borg from your app launcher)"
+  say "  borg-tui           Launch Borg TUI in this terminal"
+else
+  say "  borg               Launch Borg in this terminal"
+fi
 say "  borg up            Enable remote access, start background service, and show pairing code"
-say "  borg               Start Borg in this terminal"

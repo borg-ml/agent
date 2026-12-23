@@ -1,6 +1,6 @@
 # Borg Agent
 
-Borg Agent is a local-first coding agent built in **Grail** (the commit pinned in `borg/.grail-toolchain`) with a native **C11** substrate, durable SQLite WAL event/CAS store, Hybrid PQC Remote v2 transport (`X25519MLKEM768` + `SLH-DSA` QR pairing), full-featured terminal UI, persistent Python Code Mode, MCP/LSP tooling, and shared TypeScript/mobile clients.
+Borg Agent is a local-first coding agent built in **Grail** (the commit pinned in `borg/.grail-toolchain`) with a native **C11** substrate, a first-class native **Wayland + Vulkan Liquid Glass GUI** (`borg-ui`, default `borg` on Wayland), a first-class **terminal UI** (`borg-tui` / `borg tui`), durable SQLite WAL event/CAS store, Hybrid PQC Remote v2 transport (`X25519MLKEM768` + `SLH-DSA` QR pairing), persistent Python/Bun Code Mode, Blu extensions & lifecycle hooks, MCP/LSP tooling, and shared TypeScript/mobile clients.
 
 > **Looking for Borg `v0.24` (Rust)?** The frozen v0.24 Rust codebase (`v0.24.3` + post-release fixes) is archived on the [`legacy-agent`](https://github.com/borg-ml/agent/tree/legacy-agent) branch, tag `legacy-v1`, and [`borg-ml/legacy-agent`](https://github.com/borg-ml/legacy-agent).
 
@@ -117,7 +117,7 @@ This is separate from the agent SDK's path-based `borg.show_image`.
 
 | Path | Description |
 | --- | --- |
-| `borg/` | Borg Grail binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`, `borg-display`), TUI, daemon runtime, headless Wayland compositor, providers, tools, and test suites |
+| `borg/` | Borg Grail binaries (`borg-ui` GUI, `borg` / `borg-tui` TUI, `borgd`, `borg-relay`, `borg-capture`, `borg-display`), Liquid Glass GUI (`borg/ui/`), TUI, daemon runtime, headless Wayland compositor, providers, tools, and test suites |
 | `native/` | C11 native substrate (`borg_crypto`, `borg_tls`, `borg_store`, `borg_client`, `borg_sys`, `borg_media`, `borg_push`, `borg_capture_wl`, `borg_display_ffi`, `borg_cua_helpers`) |
 | `proto/` | Cap'n Proto v2 wire schema (`borg_proto_v2.capnp`) and zero-dependency codecs (C11, Grail, TypeScript, Swift 6, Kotlin) |
 | `packages/borg-client-ts/` | Shared `@borg/client` pure-TypeScript Hybrid PQC + IndexedDB client used by web and mobile |
@@ -178,8 +178,7 @@ The Grail builds use the Grail commit pinned in `borg/.grail-toolchain`. On firs
 `tools/toolchain.mjs` (from the `../grail` checkout) checks it out and builds it once under
 `~/.cache/grail/toolchains`. Set `GRAIL_HOME` to build with another Grail checkout instead. When a
 Grail upgrade needs code changes, bump the pin in the same commit (Grail `docs/toolchains.md`) after
-`tools/grail-pin-check.sh` passes with the new pin. Build the [optional Linux browser](borg/ui/README.md)
-separately against its documented grail-ui revision.
+`tools/grail-pin-check.sh` passes with the new pin. The first-class [Linux Wayland/Vulkan GUI](borg/ui/README.md) (`borg-ui`) is built and installed alongside the TUI (`borg-tui`) by `just install` (or standalone with `just gui`).
 
 Import extension modules directly in each Grail source or test (`use strings;` for `.trim()`,
 `use iter;` for `.iter()`, `use vecs;` for `.sort()`). Slice and vector `.get(i)`, `.first()`
@@ -187,11 +186,14 @@ and `.last()` need no import. For text, use `.get(start..end)` for a checked sub
 `.bytes().get(i)` for a byte.
 
 ```bash
-# Build all 5 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`, `borg-display`)
-just bins
+# Build and atomically install Borg GUI (`borg-ui`) into ~/.local/bin (hot-reloads running windows)
+just gui
 
-# Install Borg + `borg-display` into ~/.local/bin (borgd upgrades when idle)
+# Install Borg GUI (`borg-ui`), TUI (`borg-tui`), daemon, and tools into ~/.local/bin (borgd upgrades when idle)
 just install
+
+# Build all core CLI/daemon release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`, `borg-display`)
+just bins
 
 # Run Grail test suites (dev and --release)
 just test
@@ -206,6 +208,7 @@ just e2e
 
 ## Key capabilities
 
+- **Native Liquid Glass GUI (`borg-ui`, default on Wayland)**: Pure native Wayland + linear-HDR Vulkan Liquid Glass desktop UI with curved 3D lens optics, ambient mode glow, 60 fps GPU SDF icons & spinners, warm sunburst activity sweeps, collapsible action groups with cubic-bezier disclosure chevrons, fullscreen live-streaming tool inspector, full markdown rendering, hairline compaction divider, floating Team/Agents & model/effort/access/context popovers, two-column Settings modal (`Ctrl+,`), instant pipelined image paste/attach, local voice dictation, and state-preserving `execv()` hot-reload.
+- **First-class terminal UI (`borg-tui` / `borg tui`)**: Responsive vertical half-screen & wide launch/chat layouts, syntax-highlighted code and width-aware unified/split diffs, collapsible grouped tool-run accordions with nested scroll, intelligent drag-to-copy selection that skips chrome/gutters/diff markers/timers, rich mouse hover/click controls, unified Command Palette (`Tab`/`?`), `/` slash autocomplete, `@` file mentions, 1-/2-pane `/resume`, Thread Find (`Ctrl+F`), 10-section Settings (`Ctrl+,`), QR Sign-In modal, clickable mic + `Super+V` local dictation, and OpenCode-style `/export` (Markdown/JSON modal, clipboard, `$EDITOR`).
 - **Providers & thinking**: Native Anthropic, OpenAI/Codex, OpenCode Go, OpenRouter/custom providers, and Gemini ACP+MCP (with non-preemptive subagent steering); per-session reasoning effort (`min`..`xhigh`), `ultrathink` + shimmer, automatic OAuth refresh, and 11-lane interactive subscription logins + live quota usage.
-- **OG-parity terminal UI**: Responsive vertical half-screen & wide launch/chat layouts, syntax-highlighted code and width-aware unified/split diffs, collapsible grouped tool-run accordions with nested scroll, intelligent drag-to-copy selection that skips chrome/gutters/diff markers/timers, rich mouse hover/click controls, unified Command Palette (`Tab`/`?`), `/` slash autocomplete, `@` file mentions, 1-/2-pane `/resume`, Thread Find (`Ctrl+F`), 10-section Settings (`Ctrl+,`), QR Sign-In modal, clickable mic + `Super+V` local dictation, and OpenCode-style `/export` (Markdown/JSON modal, clipboard, `$EDITOR`).
 - **Remote v2**: Local `AF_UNIX`, direct TLS 1.3 `X25519MLKEM768`, and zero-plaintext `borg-relay` WSS/DPoP tunnels with terminal QR pairing, Day-2 zero-flag reconnect, and cross-instance peer messaging (`borg remote`).

@@ -481,7 +481,7 @@ class OtherTargets(unittest.TestCase):
         src = _strip_comments_and_strings((HERE / "gen" / "grail" / "proto.grl").read_text())
         banned = {
             "Box<T>": r"\bBox\s*<|Box::new", "record": r"\brecord\b", "unit": r"\bunit\b",
-            "prefix cast": r"(?<![\w.:])(u8|u16|u32|u64|usize|i8|i16|i32|i64|isize|f32|f64|char)\(",
+            "prefix cast": r"(?<![\w.:\]])(u8|u16|u32|u64|usize|i8|i16|i32|i64|isize|f32|f64|char)\(",
             "[T; N] type": r":\s*\[[^\]]*;\s*\d+\]\s*[,;=)]", "mut x = e": r"\bmut\s+\w+\s*=",
             "x: T := e": r"\w+\s*:\s*[\w\[\]?<>&]+\s*:=", "prefix deref": r"(?<![\w)\].*])\*[a-z_]\w*\s*[.=;)]",
             "load()": r"\bload\(", "wrapping_*": r"\bwrapping_\w+\(", "Vec<>/Map<>/Option<>": r"\b(Vec|Map|Option)<",
@@ -492,7 +492,7 @@ class OtherTargets(unittest.TestCase):
             m = re.search(pat, src)
             self.assertIsNone(m, f"Grail 0.4.0 forbids {name}: {m and src[max(0, m.start() - 60):m.end() + 20]!r}")
         for required in (r"\$c struct FrameHeader", r"pub enum Lane: u8", r"pub enum Kind: u8", r"pub distinct \w+ = u16;",
-                         r"\?\? return", r"mut \w+ := ", r"\bu8\[\]", r"&\[u8\]", r"\w+!\w+"):
+                         r"\?\? return", r"mut \w+ := ", r"\[\]u8", r"&\[u8\]", r"\w+!\w+"):
             self.assertRegex(src, required)
         for s in MODEL.structs.values():
             self.assertRegex(src, rf"pub struct {s.name}\b")

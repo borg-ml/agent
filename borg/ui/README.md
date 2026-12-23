@@ -1,4 +1,4 @@
-# Optional native session browser (Linux)
+# Borg GUI — Native Wayland + Vulkan Liquid Glass (Linux)
 
 `borg ui` runs `borg-ui` next to `borg` on pure native Wayland + linear-HDR
 Vulkan Liquid Glass (zero SDL3 dependency). With the normal Borg build

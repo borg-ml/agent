@@ -29,6 +29,7 @@ const TEXT: u32 = 0xe8e0df;
 const MUTED: u32 = 0xb2a5aa;
 const ACCENT: u32 = 0xf27d24;
 const ACCENT_DEEP: u32 = 0xc84b24;
+const VERSION: string = "0.28.4";
 const BG: u32 = 0x120f10;
 const EDGE: u32 = 0x3b2c32;
 const GREEN: u32 = 0x9fcb67;
@@ -1841,9 +1842,13 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut
 
 fn main() -> u64 {
     args := env::args();
+    if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
+        println(f"borg-ui {VERSION}");
+        return 0;
+    }
     if args.len() != 1 {
         keys := ui_switch::bindings();
-        println(f"Usage: borg ui\nBrowse local sessions. Ctrl+Shift+P for actions, {ui_switch::hint(keys.find)} to find, Ctrl+N to create, Up/Down to select, Enter or click to resume, Esc to quit.");
+        println(f"borg-ui {VERSION} - Borg GUI (native Wayland + Vulkan Liquid Glass)\nUsage: borg-ui (or `borg` on Wayland)\nCtrl+Shift+P for commands, {ui_switch::hint(keys.find)} to find, Ctrl+N for a new session, Ctrl+, for Settings, Esc to interrupt.");
         return if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { 0 } else { 2 };
     }
     Some(browser) := ui_sessions::Browser::open() else {

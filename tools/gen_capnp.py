@@ -6045,7 +6045,7 @@ pub fn decode_frame<a>(kind: u64, lane: u64, bytes: &a [u8]) -> Status!Message<a
 
 // Same for a standard packed frame body, unpacked into at most `max_unpacked` bytes. Returns
 // the validated unpacked bytes; view them with `Message::parse` (or `S::root`).
-pub fn decode_frame_packed<a>(kind: u64, lane: u64, packed: &a [u8], max_unpacked: u64) -> Status!u8[] {
+pub fn decode_frame_packed<a>(kind: u64, lane: u64, packed: &a [u8], max_unpacked: u64) -> Status![]u8 {
     frame_check(kind, lane, packed.len())?;
     info := message_info(kind) ?? return Status::ERR_KIND;
     out := unpack(packed, max_unpacked)?;
@@ -6064,12 +6064,12 @@ fn zero_word<a>(b: &a [u8], i: u64) -> bool {
     return true;
 }
 
-pub fn pack<a>(input: &a [u8]) -> Status!u8[] {
+pub fn pack<a>(input: &a [u8]) -> Status![]u8 {
     n := input.len();
     if (n % 8) != 0 {
         return Status::ERR_ARG;
     }
-    mut out := u8[];
+    mut out := []u8();
     mut i: u64 = 0;
     while i < n {
         tag_at := out.len();
@@ -6116,9 +6116,9 @@ pub fn pack<a>(input: &a [u8]) -> Status!u8[] {
     return out;
 }
 
-pub fn unpack<a>(input: &a [u8], max_len: u64) -> Status!u8[] {
+pub fn unpack<a>(input: &a [u8], max_len: u64) -> Status![]u8 {
     n := input.len();
-    mut out := u8[];
+    mut out := []u8();
     mut i: u64 = 0;
     while i < n {
         tag := input[i].u64();
@@ -6168,13 +6168,13 @@ pub fn unpack<a>(input: &a [u8], max_len: u64) -> Status!u8[] {
 
 // Single-segment builder over a growable arena; word 0 of the segment is the root pointer.
 pub struct Builder {
-    buf: u8[],
+    buf: []u8,
     pub used: u64
 }
 
 impl Builder {
     pub fn new() -> Builder {
-        mut buf := u8[];
+        mut buf := []u8();
         for i in 256 {
             buf.push(0);
         }

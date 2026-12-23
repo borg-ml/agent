@@ -36,11 +36,12 @@ use vecs;
 const VERSION: string = "0.28.4";
 
 fn help() {
-    println(f"borg {VERSION} - Borg terminal client
+    println(f"borg {VERSION} - Borg Agent (GUI & TUI)
 
 Usage:
-  borg [PROMPT]                   open the TUI (and send PROMPT)
-  borg ui                         open the optional native session browser
+  borg                            open the Borg GUI on Wayland (falls back to TUI)
+  borg ui | borg-ui               open the native Wayland + Vulkan Liquid Glass GUI
+  borg tui | borg-tui [PROMPT]    open the terminal UI (and send PROMPT)
   borg resume [UUID]              resume the latest session (or a specific UUID)
   borg --session <uuid>           open a session
   borg --peer <host-id>          browse paired sessions, or append resume <UUID>

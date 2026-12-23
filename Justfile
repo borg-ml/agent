@@ -61,11 +61,7 @@ release version="":
 release-minor version="":
     ./scripts/release.sh --minor {{ quote(version) }}
 
-# Install Borg release binaries (including `borg-display`) into ~/.local. borgd upgrades when idle.
-install:
-    ./borg/tools/build.sh install --release
-
-# Build and atomically install `borg-ui` into ~/.local/bin (running windows hot-reload automatically).
+# Build and atomically install the Borg GUI (`borg-ui`) + launcher/icon into ~/.local (hot-reloads running windows).
 gui:
     ./borg/tools/build.sh gui --release
 
@@ -74,6 +70,10 @@ alias ui := gui
 # Fast incremental dev build + atomic install of `borg-ui`.
 gui-dev:
     ./borg/tools/build.sh gui
+
+# Install all Borg release binaries (GUI `borg-ui`, TUI `borg-tui`, `borg`, `borgd`, `borg-relay`, `borg-capture`, `borg-display`) into ~/.local.
+install:
+    ./borg/tools/build.sh install --release
 
 # Aliases kept for scripts that call `just cli` / `just cli-dev`.
 cli: install

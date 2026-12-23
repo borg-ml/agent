@@ -217,10 +217,54 @@ case "$cmd" in
     done
     ln -sf borg "$bindir/borg-tui"
     echo "Installed $bindir/borg-tui -> borg"
-    if [ "$(uname -s)" = "Linux" ] && [ -f "$BORG_DIR/ui/borg_ui.grl" ] && [ -d "${GRAIL_UI_DIR:-$HOME/grail-ui}/src" ] && [ -d "${GRAIL_GRAPHICS_LIB_DIR:-$HOME/grail/.work/graphics}" ]; then
-      echo "=== BUILD borg-ui (${rel_flags[*]:-dev}) ==="
-      GRAIL_UI_DIR="${GRAIL_UI_DIR:-$HOME/grail-ui}"       GRAIL_GRAPHICS_LIB_DIR="${GRAIL_GRAPHICS_LIB_DIR:-$HOME/grail/.work/graphics}"       BORG_NATIVE_LIB="$REPO_ROOT/native/dist/lib"       "$GRAIL_COMPILER" build --cache "${rel_flags[@]}"         --module-root "$BORG_DIR/ui"         --module-root "$BORG_DIR/src/core"         --module-root "$BORG_DIR/src/ffi"         --module-root "$BORG_DIR/src/net"         --module-root "$BORG_DIR/src/client"         --module-root "$BORG_DIR/src/tui"         --module-root "${GRAIL_UI_DIR:-$HOME/grail-ui}/src"         --module-root "${GRAIL_UI_DIR:-$HOME/grail-ui}/access/src"         --module-root "${GRAIL_UI_DIR:-$HOME/grail-ui}/text/src"         -o "$BORG_OUT_DIR/borg-ui" "$BORG_DIR/ui/borg_ui.grl"
-      install_atomic "$BORG_OUT_DIR/borg-ui" "borg-ui"
+    install_gui_desktop() {
+      local pfx="$1"
+      local appdir="$pfx/share/applications"
+      local icondir512="$pfx/share/icons/hicolor/512x512/apps"
+      local icondirsvg="$pfx/share/icons/hicolor/scalable/apps"
+      mkdir -p "$appdir" "$icondir512" "$icondirsvg"
+      if [ -f "$REPO_ROOT/assets/borg-logo-solid.png" ]; then
+        install -m 0644 "$REPO_ROOT/assets/borg-logo-solid.png" "$icondir512/borg-ui.png.new"
+        mv -f "$icondir512/borg-ui.png.new" "$icondir512/borg-ui.png"
+      fi
+      if [ -f "$REPO_ROOT/assets/borg-logo-vector.svg" ]; then
+        install -m 0644 "$REPO_ROOT/assets/borg-logo-vector.svg" "$icondirsvg/borg-ui.svg.new"
+        mv -f "$icondirsvg/borg-ui.svg.new" "$icondirsvg/borg-ui.svg"
+      fi
+      cat >"$appdir/borg-ui.desktop.new" <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Borg
+GenericName=AI Coding Agent
+Comment=Native Wayland & Vulkan Liquid Glass GUI for Borg Agent
+Exec=borg-ui
+Icon=borg-ui
+Terminal=false
+Type=Application
+Categories=Development;Utility;
+Keywords=borg;agent;ai;coding;chat;assistant;
+StartupNotify=true
+StartupWMClass=borg-ui
+EOF
+      chmod 0644 "$appdir/borg-ui.desktop.new"
+      mv -f "$appdir/borg-ui.desktop.new" "$appdir/borg-ui.desktop"
+      echo "Installed $appdir/borg-ui.desktop"
+    }
+    if [ "$(uname -s)" = "Linux" ]; then
+      gui_dir="${GRAIL_UI_DIR:-$HOME/grail-ui}"
+      gfx_dir="${GRAIL_GRAPHICS_LIB_DIR:-$HOME/grail/.work/graphics}"
+      if [ -f "$BORG_DIR/ui/borg_ui.grl" ] && [ -d "$gui_dir/src" ] && [ -d "$gfx_dir" ]; then
+        echo "=== BUILD borg-ui (${rel_flags[*]:-dev}) ==="
+        GRAIL_UI_DIR="$gui_dir" GRAIL_GRAPHICS_LIB_DIR="$gfx_dir" BORG_NATIVE_LIB="$REPO_ROOT/native/dist/lib"           "$GRAIL_COMPILER" build --cache "${rel_flags[@]}"             --module-root "$BORG_DIR/ui"             --module-root "$BORG_DIR/src/core"             --module-root "$BORG_DIR/src/ffi"             --module-root "$BORG_DIR/src/net"             --module-root "$BORG_DIR/src/client"             --module-root "$BORG_DIR/src/tui"             --module-root "$gui_dir/src"             --module-root "$gui_dir/access/src"             --module-root "$gui_dir/text/src"             -o "$BORG_OUT_DIR/borg-ui" "$BORG_DIR/ui/borg_ui.grl"
+        if [ "${#rel_flags[@]}" -gt 0 ] && command -v strip >/dev/null 2>&1; then
+          strip --strip-all "$BORG_OUT_DIR/borg-ui"
+        fi
+        install_atomic "$BORG_OUT_DIR/borg-ui" "borg-ui"
+        install_gui_desktop "$prefix"
+      elif [ "${BORG_REQUIRE_GUI:-0}" = "1" ]; then
+        echo "error: BORG_REQUIRE_GUI=1 but borg-ui prerequisites missing ($gui_dir/src, $gfx_dir)" >&2
+        exit 1
+      fi
     fi
     for h in borg-capture-hud borg-evdev borg-cua-linux; do
       install_atomic "$REPO_ROOT/native/dist/bin/$h" "$h"
@@ -262,9 +306,41 @@ case "$cmd" in
     fi
     echo "=== BUILD borg-ui (${rel_flags[*]:-dev}) ==="
     GRAIL_UI_DIR="$gui_dir"     GRAIL_GRAPHICS_LIB_DIR="$gfx_dir"     BORG_NATIVE_LIB="$REPO_ROOT/native/dist/lib"     "$GRAIL_COMPILER" build --cache "${rel_flags[@]}"       --module-root "$BORG_DIR/ui"       --module-root "$BORG_DIR/src/core"       --module-root "$BORG_DIR/src/ffi"       --module-root "$BORG_DIR/src/net"       --module-root "$BORG_DIR/src/client"       --module-root "$BORG_DIR/src/tui"       --module-root "$gui_dir/src"       --module-root "$gui_dir/access/src"       --module-root "$gui_dir/text/src"       -o "$BORG_OUT_DIR/borg-ui" "$BORG_DIR/ui/borg_ui.grl"
+    if [ "${#rel_flags[@]}" -gt 0 ] && command -v strip >/dev/null 2>&1; then
+      strip --strip-all "$BORG_OUT_DIR/borg-ui"
+    fi
     install -m 0755 "$BORG_OUT_DIR/borg-ui" "$bindir/borg-ui.new"
     mv -f "$bindir/borg-ui.new" "$bindir/borg-ui"
     echo "Installed $bindir/borg-ui"
+    appdir="$prefix/share/applications"
+    icondir512="$prefix/share/icons/hicolor/512x512/apps"
+    icondirsvg="$prefix/share/icons/hicolor/scalable/apps"
+    mkdir -p "$appdir" "$icondir512" "$icondirsvg"
+    if [ -f "$REPO_ROOT/assets/borg-logo-solid.png" ]; then
+      install -m 0644 "$REPO_ROOT/assets/borg-logo-solid.png" "$icondir512/borg-ui.png.new"
+      mv -f "$icondir512/borg-ui.png.new" "$icondir512/borg-ui.png"
+    fi
+    if [ -f "$REPO_ROOT/assets/borg-logo-vector.svg" ]; then
+      install -m 0644 "$REPO_ROOT/assets/borg-logo-vector.svg" "$icondirsvg/borg-ui.svg.new"
+      mv -f "$icondirsvg/borg-ui.svg.new" "$icondirsvg/borg-ui.svg"
+    fi
+    cat >"$appdir/borg-ui.desktop.new" <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Borg
+GenericName=AI Coding Agent
+Comment=Native Wayland & Vulkan Liquid Glass GUI for Borg Agent
+Exec=borg-ui
+Icon=borg-ui
+Terminal=false
+Type=Application
+Categories=Development;Utility;
+Keywords=borg;agent;ai;coding;chat;assistant;
+StartupNotify=true
+StartupWMClass=borg-ui
+EOF
+    chmod 0644 "$appdir/borg-ui.desktop.new"
+    mv -f "$appdir/borg-ui.desktop.new" "$appdir/borg-ui.desktop"
     ;;
   *)
     echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|gui [--release] [PREFIX]|install [--release] [PREFIX]}" >&2

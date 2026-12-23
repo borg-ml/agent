@@ -184,7 +184,7 @@ fn ar_alloc(a: &mut Arena, words: u64) -> u64 {
         if ncap < need {
             ncap = need;
         }
-        mut nb := []u8[0; ncap];
+        nb := []u8[0; ncap];
         if a.buf.len() > 0 {
             unsafe { _ := memcpy((&nb[0]).ptr().addr(), (&a.buf[0]).ptr().addr(), a.buf.len()); }
         }
@@ -382,7 +382,7 @@ fn arena_finish_opt(a_in: Arena, rc_in: borg_proto::Status, revalidate: bool) ->
         put32(&mut a.buf, 4, a.used);
         if revalidate {
             match validate_rb(a.buf[..]) {
-                e: borg_proto::Status => { rc = e; },
+                Err(e) => { rc = e; },
                 _ => {}
             }
         }

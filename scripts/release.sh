@@ -15,6 +15,7 @@ readonly RELEASE_FILES=(
   borg/src/bin/capture_main.grl
   borg/src/bin/display_main.grl
   borg/src/bin/relay_main.grl
+  borg/ui/borg_ui.grl
   borg/src/runtime/rt_daemon.grl
   borg/src/tools/tool_lsp.grl
   borg/src/tools/tool_mcp.grl
@@ -134,6 +135,11 @@ replacements = [
         rf'\g<1>{target}\g<3>',
     ),
     (
+        "borg/ui/borg_ui.grl",
+        r'(?m)^(const VERSION: string = ")([^"]+)(";)$',
+        rf'\g<1>{target}\g<3>',
+    ),
+    (
         "borg/src/runtime/rt_daemon.grl",
         r'(?m)^(pub const VERSION: string = ")([^"]+)(";)$',
         rf'\g<1>{target}\g<3>',
@@ -244,6 +250,10 @@ run_release_checks() (
   TMPDIR="$test_tmp" run_build just proto-test
   TMPDIR="$test_tmp" run_build just client-test
   TMPDIR="$test_tmp" run_build just bins
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    TMPDIR="$test_tmp" run_build ./borg/tools/build.sh gui --release "$test_tmp/gui-stage"
+    "$test_tmp/gui-stage/bin/borg-ui" --version >/dev/null
+  fi
   TMPDIR="$test_tmp" run_build just test
   TMPDIR="$test_tmp" run_build just test-release
   TMPDIR="$test_tmp" run_build just e2e
@@ -325,8 +335,12 @@ publish_github_release() {
   work="$(mktemp -d "${TMPDIR:-/tmp}/borg-gh-release.XXXXXX")"
   stage="$work/stage"
   mkdir -p -- "$stage"
-  ./borg/tools/build.sh install --release "$stage"
-  for b in borg borgd borg-relay borg-capture borg-display; do
+  BORG_REQUIRE_GUI=1 ./borg/tools/build.sh install --release "$stage"
+  [[ -x "$stage/bin/borg-ui" ]] || die "staged release is missing first-class GUI binary bin/borg-ui"
+  [[ -L "$stage/bin/borg-tui" || -x "$stage/bin/borg-tui" ]] || die "staged release is missing first-class TUI binary bin/borg-tui"
+  [[ -f "$stage/share/applications/borg-ui.desktop" ]] || die "staged release is missing share/applications/borg-ui.desktop"
+  [[ -f "$stage/share/icons/hicolor/512x512/apps/borg-ui.png" ]] || die "staged release is missing borg-ui icon"
+  for b in borg-ui borg borgd borg-relay borg-capture borg-display; do
     if [ -x "$stage/bin/$b" ]; then
       ldd_out="$(ldd "$stage/bin/$b")"
       if printf '%s\n' "$ldd_out" | grep -qE "not found|$repo_root/native/dist/lib"; then
