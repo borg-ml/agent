@@ -542,6 +542,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                         mut n_pend: u64 = 0;
                         mut n_bg: u64 = 0;
                         mut n_wait: u64 = 0;
+                        mut n_queue: u64 = 0;
                         mut n_inact: u64 = 0;
                         mut tot_ms: u64 = 0;
                         for gj in grp_start..grp_end {
@@ -552,13 +553,14 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                             if gm.status == borg_proto::TOOL_STATUS_PENDING { n_run += 1; n_pend += 1; }
                             if gm.status == ui_transcript::TOOL_STATUS_BACKGROUND { n_bg += 1; }
                             if gm.status == ui_transcript::TOOL_STATUS_WAITING { n_wait += 1; }
-                            if gm.status == ui_transcript::TOOL_STATUS_QUEUED { n_run += 1; }
+                            if gm.status == ui_transcript::TOOL_STATUS_QUEUED { n_queue += 1; }
                             if gm.status == ui_transcript::TOOL_STATUS_INACTIVE { n_inact += 1; }
                             if gm.status != ui_transcript::TOOL_STATUS_INACTIVE { tot_ms += gm.duration_ms; }
                         }
                         gst: u16 = if n_run > 0 && n_run == n_pend { borg_proto::TOOL_STATUS_PENDING }
                             else if n_run > 0 { borg_proto::TOOL_STATUS_RUNNING }
                             else if n_wait > 0 { ui_transcript::TOOL_STATUS_WAITING }
+                            else if n_queue > 0 { borg_proto::TOOL_STATUS_RUNNING }
                             else if n_bg > 0 { ui_transcript::TOOL_STATUS_BACKGROUND }
                             else if n_inact > 0 && n_fail == 0 && n_canc == 0 { ui_transcript::TOOL_STATUS_INACTIVE }
                             else if n_fail > 0 { borg_proto::TOOL_STATUS_FAILED }
@@ -567,10 +569,10 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                         glbl := f"{n_act} actions";
                         gmeta := ui_transcript::format_duration(tot_ms);
                         mut gscroll_hint := "".to_string();
-                        if n_bg > 0 {
-                            gscroll_hint = f"{n_bg} in background";
-                        } else if n_wait > 0 && n_run == 0 {
+                        if n_wait > 0 && n_run == 0 {
                             gscroll_hint = "waiting".to_string();
+                        } else if n_bg > 0 {
+                            gscroll_hint = f"{n_bg} in background";
                         } else if n_inact > 0 && n_run == 0 && n_fail == 0 {
                             gscroll_hint = f"{n_inact} inactive";
                         }
@@ -2322,8 +2324,9 @@ impl Reader {
         show_spin := running && after_name + 14 < end_x;
         show_bg := is_bg && after_name + 14 < end_x;
         show_inact := is_inact && after_name + 14 < end_x;
+        show_wait := is_wait && after_name + 14 < end_x;
         show_tick := !running && !is_bg && !is_wait && !is_inact && succeeded && after_name + 14 < end_x;
-        sum_x := after_name + (if show_spin { 16.i64() } else if show_bg || show_tick || show_inact { 15.i64() } else { 0.i64() });
+        sum_x := after_name + (if show_spin { 16.i64() } else if show_bg || show_tick || show_inact || show_wait { 15.i64() } else { 0.i64() });
         mut sum := "".to_string();
         mut sw: i64 = 0;
         if row.tool_summary.len() > 0 && sum_x + 36 < end_x {
@@ -2342,9 +2345,11 @@ impl Reader {
             cx += nw + 7;
         }
         if show_spin {
-            sp_col: u32 = if is_wait { 0xc4b5fd } else { 0xf29a4b };
-            w.spinner(cx, y - 9, sp_col, fade);
+            w.spinner(cx, y - 9, 0xf29a4b, fade);
             cx += 16;
+        } else if show_wait {
+            w.pill(ui_geometry::Rect { x: cx, y: y - 8, w: 8, h: 8 }, 0x6ebed2, 0.25 * fade, 0x6ebed2, 0.25 * fade, 0x6ebed2, 0.95 * fade);
+            cx += 15;
         } else if show_bg {
             w.label(cx, y, 14, "↗", 0x6ec3f8, 12.5, 650.0);
             cx += 15;

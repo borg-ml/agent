@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.8)
+- An action parked in `await_watchers` or `wait_agent` is marked as waiting again, and so is its group in `borg-ui`. The daemon tried to mark it while the action was briefly off its list, so it kept showing as running.
 - `borg-ui` shows a turn blocked on subagents or watchers as a calm "waiting", like an idle session parked on them, instead of "running" with a timer and shimmer. Waiting actions lose their spinner, interrupting shows "stopping", and a waiting turn can still be interrupted.
 - A tool call that is fully written but held behind an earlier one says "Queued" instead of "Generating", in the TUI and `borg-ui`.
 - Code being written by a tool call is collapsed by default. Settings → Stream tool generation turns the live view back on.

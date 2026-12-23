@@ -13368,6 +13368,8 @@ impl Daemon {
             }
             auto_bg := tool_codemode::auto_background_due(&cell.run, &cell.args, now) && (now >= cell.last_wait_ms + tool_codemode::AUTO_BACKGROUND_MS);
             self.sessions[si].turn.running_cell.push(cell);
+            // A wait begun or ended by this step saw no running cell to mark.
+            self.sync_cell_wait_card(si);
             if auto_bg {
                 self.background_running_cell(si, b"Auto-backgrounded after 10s; the cell keeps running.", false);
                 self.sessions[si].turn.call_index += 1;
@@ -21204,6 +21206,7 @@ impl Daemon {
             self.block_append_tool_output(si, mc.acp_block_id, &live);
             if !finished {
                 self.mcp_cells.insert(k, mc);
+                self.sync_cell_wait_card(si);
                 k += 1;
                 continue;
             }
