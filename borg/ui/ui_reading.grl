@@ -260,13 +260,29 @@ fn is_tool_msg(m: &ui_transcript::Message) -> bool {
     m.detail.len() > 0 && m.language != "goal" && m.language != "notice"
 }
 
+// True when block `i` belongs to a user turn (a user prompt or attached user image block).
+fn is_user_block(t: &ui_transcript::Transcript, i: u64) -> bool {
+    m := t.view(i);
+    if m.user { return true; }
+    if m.image_rows == 0 { return false; }
+    if m.text == "attached image" { return true; }
+    mut j := i;
+    while j > 0 {
+        j -= 1;
+        prev := t.view(j);
+        if prev.user { return true; }
+        if prev.image_rows == 0 { return false; }
+    }
+    false
+}
+
 // Only show `borg | model effort` once at the start of an assistant turn (right after a user
-// message or at index 0), never repeating it between action groups and prose within the same turn.
+// message or attached user image, or at index 0), never repeating within the same turn.
 fn continues_borg_turn(t: &ui_transcript::Transcript, idx: u64) -> bool {
     if idx == 0 { return false; }
     msg := t.view(idx);
     if msg.user || msg.detail.len() > 0 || msg.language.len() > 0 { return false; }
-    !t.view(idx - 1).user
+    !is_user_block(t, idx - 1)
 }
 
 fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, wt: f64) -> string {
@@ -326,7 +342,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
             if part == 0 {
                 // Start of a contiguous action/reasoning group -> emit turn-start borg header if right after user (or idx 0), then group header
                 if !prev_tool {
-                    turn_start := !prev_exists || t.view(idx - 1).user;
+                    turn_start := !prev_exists || is_user_block(t, idx - 1);
                     if turn_start {
                         if prev_exists {
                             rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 14, spacer: true, .. });
