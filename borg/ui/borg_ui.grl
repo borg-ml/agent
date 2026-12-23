@@ -812,30 +812,34 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     right_cursor = bx - 8;
                 }
 
-                // Clickable Settings cog glass button at top-right (Ctrl+,)
+                // Clickable Settings cog button at top-right (hover pill only — no nested capsules)
                 if !editing && right_cursor > 240 {
                     ax0 := right_cursor - 28;
                     hdr_actions_rect = rect(ax0, 19, 28, 28);
                     hov_act := !settings.open && has_ptr && ui_geometry::contains(hdr_actions_rect, px.i64(), py.i64());
-                    w.pill(hdr_actions_rect, 0xffffff, if hov_act { 0.14 } else { 0.05 }, 0xffffff, if hov_act { 0.09 } else { 0.03 }, 0xffffff, if hov_act { 0.28 } else { 0.11 });
-                    draw_cog_icon(w, ax0 + 14, 33, if hov_act { 0xfaf4f1 } else { 0xc4b9be }, 0x1b161a);
+                    if hov_act {
+                        w.pill(hdr_actions_rect, 0xffffff, 0.11, 0xffffff, 0.07, 0xffffff, 0.22);
+                    }
+                    draw_cog_icon(w, ax0 + 14, 33, if hov_act { 0xfaf4f1 } else { 0xa3989d }, 0x1b161a);
                     w.describe(.Button, "Settings (Ctrl+,)", "", false, ax0, 19, 28, 28);
                     right_cursor = ax0 - 8;
                 }
 
-                // Clickable Workspace path pill at top-right (click copies full path)
+                // Clickable Workspace path label at top-right (hover pill only — click copies full path)
                 cwd_short := short_cwd(&app.cwd);
                 if cwd_short.len() > 0 && right_cursor > 280 {
                     max_pw := ((width / 3).min(240)).max(96);
-                    path_lbl := truncate_ellipsis(w, &cwd_short, max_pw - 24, 12.5, 480.0);
-                    pw := (w.label_width(&path_lbl, 12.5, 480.0) ?? 64) + 24;
+                    path_lbl := truncate_ellipsis(w, &cwd_short, max_pw - 20, 12.5, 480.0);
+                    pw := (w.label_width(&path_lbl, 12.5, 480.0) ?? 64) + 20;
                     px0 := right_cursor - pw;
                     path_rect = rect(px0, 19, pw, 28);
                     hov_p := has_ptr && ui_geometry::contains(path_rect, px.i64(), py.i64());
-                    w.pill(path_rect, 0xffffff, if hov_p { 0.12 } else { 0.045 }, 0xffffff, if hov_p { 0.07 } else { 0.025 }, 0xffffff, if hov_p { 0.24 } else { 0.10 });
-                    w.label(px0 + 12, 37, pw - 20, &path_lbl, if hov_p { 0xfaf4f1 } else { 0xbab0b4 }, 12.5, 480.0);
+                    if hov_p {
+                        w.pill(path_rect, 0xffffff, 0.10, 0xffffff, 0.06, 0xffffff, 0.20);
+                    }
+                    w.label(px0 + 10, 37, pw - 16, &path_lbl, if hov_p { 0xfaf4f1 } else { 0x9b9095 }, 12.5, 480.0);
                     w.describe(.Button, &cwd_short, "", false, px0, 19, pw, 28);
-                    right_cursor = px0 - 10;
+                    right_cursor = px0 - 8;
                 }
                 show := false;
 
@@ -942,7 +946,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
             }
         }
-        spinner_anim := (reading && (app.running || app.transcript.has_active_tool() || !app.live)) || resume_running;
+        spinner_anim := (reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running;
         pulse_anim := reading && app.dict_state == 1;
         anim_active := picker.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || toast_anim || mode_glow.active();
         if anim_active || reader.moving() { app.dirty = true; }

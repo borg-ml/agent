@@ -71,7 +71,6 @@ $c struct VkGlassDesc {
     rim_strength: f32,
     shadow_px: f32,
     shadow_alpha: f32,
-    alpha_bias: f32,
     light_x: f32, light_y: f32, light_strength: f32
 }
 
@@ -420,6 +419,7 @@ pub fn mixed(w: &Window, text: &[u8], style: ui_type::Style, width: f64) -> ([]M
 pub fn pictographs(text: &[u8]) -> bool {
     for (_, c) in text.char_indices() {
         u := c.u32();
+        if u == 0x2713 || u == 0x2717 || u == 0x26a0 { continue; }
         if (u >= 0x1f000 && u <= 0x1faff) || (u >= 0x2600 && u <= 0x27bf) || u == 0xfe0f { return true; }
     }
     false
@@ -719,7 +719,6 @@ impl Window {
             rim_strength: m.rim_strength.f32(),
             shadow_px: (m.shadow_px * self.scale).f32(),
             shadow_alpha: m.shadow_alpha.f32(),
-            alpha_bias: m.alpha_bias.f32(),
             light_x: (light_x * self.scale).f32(),
             light_y: (light_y * self.scale).f32(),
             light_strength: light_strength.f32()

@@ -8,6 +8,7 @@ use ui_geometry;
 use ui_window;
 use ui_transcript;
 use ui_sessions;
+use net_tunnel;
 
 // Cache only the screenful at the anchor. With follow on the anchor is the
 // end of the newest block. Otherwise it is a stable block and byte position.
@@ -21,6 +22,10 @@ struct Row {
     h: i64 = 24,
     spacer: bool = false,
     md_heading: bool = false,
+    md_quote: bool = false,
+    md_hr: bool = false,
+    compact_hdr: bool = false,
+    compact_body: bool = false,
     code_in: bool = false,
     code_out: bool = false,
     style_in: u8 = 0,
@@ -257,7 +262,7 @@ fn goal_preview(rows: &mut []Row, msg: &ui_transcript::Message, start: u64) {
 }
 
 fn is_tool_msg(m: &ui_transcript::Message) -> bool {
-    m.detail.len() > 0 && m.language != "goal" && m.language != "notice"
+    m.detail.len() > 0 && m.language != "goal" && m.language != "notice" && m.language != "compaction"
 }
 
 // True when block `i` belongs to a user turn (a user prompt or attached user image block).
@@ -282,6 +287,8 @@ fn continues_borg_turn(t: &ui_transcript::Transcript, idx: u64) -> bool {
     if idx == 0 { return false; }
     msg := t.view(idx);
     if msg.user || msg.detail.len() > 0 || msg.language.len() > 0 { return false; }
+    prev := t.view(idx - 1);
+    if prev.language == "compaction" { return false; }
     !is_user_block(t, idx - 1)
 }
 
@@ -310,6 +317,46 @@ fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, w
 
 fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], stream_tools: bool) {
     msg := t.view(idx);
+    if msg.language == "compaction" {
+        if msg.level == 99 { return; }
+        if part == 0 {
+            if idx > 0 {
+                rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 12, spacer: true, .. });
+            }
+            el := ui_transcript::format_duration(msg.duration_ms);
+            rows.push(Row {
+                block: msg.block_id, start: 0, text: msg.detail.to_string(),
+                heading: true, user: false, code: false, h: 28,
+                compact_hdr: true, streaming_badge: msg.streaming,
+                tool_status: msg.status, tool_name: msg.detail.to_string(), tool_meta: el,
+                created_ms: msg.created_ms, ..
+            });
+        }
+        b_c := msg.text.bytes();
+        first_c := if part == 0 { 0 } else { msg.cuts[part - 1] };
+        end_c := if part == msg.cuts.len() { b_c.len() } else { msg.cuts[part] };
+        if end_c > first_c {
+            cstyle := ui_type::Style { px: 12.5 * w.scale, weight: 400.0, tabular: false };
+            clines := w.layout(false, b_c[first_c..end_c], cstyle, (width - 24).max(80).f64() * w.scale);
+            ctint: u32 = if msg.status == ui_transcript::COMPACT_FAILED { 0xf08c96 } else { 0x8c8288 };
+            for shaped in clines {
+                mut l := shaped;
+                s0 := first_c + l.start;
+                if s0 == end_c && first_c != end_c && end_c < b_c.len() { continue; }
+                localize(&mut l);
+                txt := b_c[s0..(s0 + l.end)].to_text_lossy();
+                rows.push(Row {
+                    block: msg.block_id, start: s0 + 1, text: txt,
+                    heading: false, user: false, code: false, h: 19,
+                    compact_body: true, tint: ctint, line: l, ..
+                });
+            }
+        }
+        if part == msg.cuts.len() {
+            rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 12, spacer: true, .. });
+        }
+        return;
+    }
     goal := msg.language == "goal";
     notice := msg.language == "notice";
     prev_exists := idx > 0;
@@ -340,51 +387,57 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
             grp_tag_vis = win_vis;
             grp_collapsed := is_in_u64(collapsed, head_blk);
             if part == 0 {
-                // Start of a contiguous action/reasoning group -> emit turn-start borg header if right after user (or idx 0), then group header
+                // Start of a contiguous action/reasoning group -> emit turn-start borg header if right after user/compaction (or idx 0)
                 if !prev_tool {
-                    turn_start := !prev_exists || is_user_block(t, idx - 1);
+                    turn_start := !prev_exists || is_user_block(t, idx - 1) || t.view(idx - 1).language == "compaction";
                     if turn_start {
                         if prev_exists {
-                            rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 14, spacer: true, .. });
+                            rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 26, spacer: true, .. });
                         }
                         rows.push(Row {
-                            code: false, borg_badge: true, streaming_badge: false, h: 26,
+                            code: false, borg_badge: true, streaming_badge: false, h: 24,
                             created_ms: msg.created_ms,
                             block: msg.block_id, start: 0, text: "borg".to_string(), heading: true, user: false, ..
                         });
                     } else if prev_exists {
-                        rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 8, spacer: true, .. });
+                        rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 10, spacer: true, .. });
                     }
-                    mut n_fail: u64 = 0;
-                    mut n_run: u64 = 0;
-                    mut n_pend: u64 = 0;
-                    mut tot_ms: u64 = 0;
-                    for gj in grp_start..grp_end {
-                        gm := t.view(gj);
-                        if gm.status == borg_proto::TOOL_STATUS_FAILED { n_fail += 1; }
-                        if gm.status == borg_proto::TOOL_STATUS_RUNNING { n_run += 1; }
-                        if gm.status == borg_proto::TOOL_STATUS_PENDING { n_run += 1; n_pend += 1; }
-                        tot_ms += gm.duration_ms;
+                    // Only emit a collapsible group header when 2+ actions are grouped (no noisy "1 action" wrapper!)
+                    if n_act >= 2 {
+                        mut n_fail: u64 = 0;
+                        mut n_canc: u64 = 0;
+                        mut n_run: u64 = 0;
+                        mut n_pend: u64 = 0;
+                        mut tot_ms: u64 = 0;
+                        for gj in grp_start..grp_end {
+                            gm := t.view(gj);
+                            if gm.status == borg_proto::TOOL_STATUS_FAILED { n_fail += 1; }
+                            if gm.status == borg_proto::TOOL_STATUS_CANCELLED { n_canc += 1; }
+                            if gm.status == borg_proto::TOOL_STATUS_RUNNING { n_run += 1; }
+                            if gm.status == borg_proto::TOOL_STATUS_PENDING { n_run += 1; n_pend += 1; }
+                            tot_ms += gm.duration_ms;
+                        }
+                        gst: u16 = if n_run > 0 && n_run == n_pend { borg_proto::TOOL_STATUS_PENDING }
+                            else if n_run > 0 { borg_proto::TOOL_STATUS_RUNNING }
+                            else if n_fail > 0 { borg_proto::TOOL_STATUS_FAILED }
+                            else if n_canc > 0 { borg_proto::TOOL_STATUS_CANCELLED }
+                            else { borg_proto::TOOL_STATUS_SUCCEEDED };
+                        glbl := f"{n_act} actions";
+                        gmeta := ui_transcript::format_duration(tot_ms);
+                        gscroll_hint := if !grp_collapsed && n_act > win_vis {
+                            f"·  {off + 1}–{off + win_vis} of {n_act}  ↕"
+                        } else { "".to_string() };
+                        rows.push(Row {
+                            code: false, block: msg.block_id, start: 0, text: glbl.to_string(),
+                            h: 22, heading: false, user: false, group_row: true,
+                            group_head: head_blk, group_total: n_act, group_offset: off, group_visible: win_vis,
+                            created_ms: if turn_start || (prev_exists && (msg.created_ms / 60000) == (t.view(idx - 1).created_ms / 60000)) { 0 } else { msg.created_ms },
+                            tool_status: gst, tool_expanded: !grp_collapsed,
+                            tool_name: glbl, tool_summary: gscroll_hint, tool_meta: gmeta, ..
+                        });
                     }
-                    gst: u16 = if n_run > 0 && n_run == n_pend { borg_proto::TOOL_STATUS_PENDING }
-                        else if n_run > 0 { borg_proto::TOOL_STATUS_RUNNING }
-                        else if n_fail > 0 { borg_proto::TOOL_STATUS_FAILED }
-                        else { borg_proto::TOOL_STATUS_SUCCEEDED };
-                    glbl := if n_act == 1 { "1 action".to_string() } else { f"{n_act} actions" };
-                    gmeta := ui_transcript::format_duration(tot_ms);
-                    gscroll_hint := if !grp_collapsed && n_act > win_vis {
-                        f"·  {off + 1}–{off + win_vis} of {n_act}  ↕"
-                    } else { "".to_string() };
-                    rows.push(Row {
-                        code: false, block: msg.block_id, start: 0, text: glbl.to_string(),
-                        h: 22, heading: false, user: false, group_row: true,
-                        group_head: head_blk, group_total: n_act, group_offset: off, group_visible: win_vis,
-                        created_ms: if turn_start || (prev_exists && (msg.created_ms / 60000) == (t.view(idx - 1).created_ms / 60000)) { 0 } else { msg.created_ms },
-                        tool_status: gst, tool_expanded: !grp_collapsed,
-                        tool_name: glbl, tool_summary: gscroll_hint, tool_meta: gmeta, ..
-                    });
                 }
-                if grp_collapsed || pos < off || pos >= off + win_vis { return; }
+                if n_act >= 2 && (grp_collapsed || pos < off || pos >= off + win_vis) { return; }
                 tname := if msg.tool_name.len() > 0 { msg.tool_name.to_string() } else { msg.detail.to_string() };
                 tsum := msg.tool_summary.to_string();
                 tmeta := msg.tool_meta.to_string();
@@ -396,7 +449,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                     is_thinking: is_th, tool_status: msg.status,
                     tool_expanded: msg.expanded, tool_name: tname, tool_summary: tsum, tool_meta: tmeta, tint: 0x7d7378, ..
                 });
-            } else if grp_collapsed || pos < off || pos >= off + win_vis {
+            } else if n_act >= 2 && (grp_collapsed || pos < off || pos >= off + win_vis) {
                 return;
             }
         } else if part == 0 {
@@ -429,7 +482,8 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
     b := msg.text.bytes();
     code := (msg.language.len() != 0) && !goal && !notice;
     mut body_start := rows.len();
-    style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: 400.0, tabular: false };
+    prose_wt: f64 = if !code && msg.user { 550.0 } else { 400.0 };
+    style := ui_type::Style { px: (if code { 14.0 } else { 15.0 }) * w.scale, weight: prose_wt, tabular: false };
     if part == 0 && msg.detail.len() == 0 {
         if cont {
             // 10px breathing gap after a tool group or preceding prose paragraph
@@ -438,7 +492,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
             }
         } else {
             if prev_exists {
-                rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 14, spacer: true, .. });
+                rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 26, spacer: true, .. });
             }
             is_borg := !msg.user && msg.language.len() == 0;
             role := if msg.user { "user" } else { "borg" };
@@ -451,7 +505,7 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
                 else if msg.text.starts_with("Running · ") { 0xf28c28 }
                 else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa39a9e };
             rows.push(Row { code, output, html, tint, source: code && !output, borg_badge: is_borg,
-                streaming_badge: is_borg && msg.streaming, h: if is_borg || msg.user { 26 } else { 24 },
+                streaming_badge: is_borg && msg.streaming, h: if is_borg || msg.user { 24 } else { 24 },
                 created_ms: msg.created_ms,
                 block: msg.block_id, start: 0, text: title.to_text_lossy(), heading: true, user: msg.user, .. });
         }
@@ -460,14 +514,21 @@ fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transc
     end := if part == msg.cuts.len() { b.len() } else { msg.cuts[part] };
     if first == end { return; }
     if !code && (ui_window::directional(b[first..end]) || ui_window::pictographs(b[first..end])) {
+        mut in_f := fence_open_before(b, first);
         mut at := first;
         while at <= end {
             if at == end && end < b.len() { break; }
             mut stop := at;
             while stop < end && b[stop] != 10 && b[stop] != 13 { stop += 1; }
-            sc := w.scale;
-            if !special(rows, w, msg, at, b[at..stop], style, width.f64() * sc) {
+            line_b := b[at..stop];
+            if is_fence_delim(line_b) {
+                in_f = !in_f;
                 plain(rows, w, msg, at, stop, style, width, false);
+            } else {
+                sc := w.scale;
+                if in_f || line_has_md(line_b) || !special(rows, w, msg, at, line_b, style, width.f64() * sc) {
+                    plain(rows, w, msg, at, stop, style, width, false);
+                }
             }
             if stop == end { break; }
             at = stop + 1;
@@ -661,18 +722,89 @@ fn format_md_line(src: &[u8]) -> ([]u8, []u64, bool) {
     (out, smap, is_hd)
 }
 
-// Measure prose + inline mono code tokens accurately so inline code chips never clip on the right edge.
+fn is_fence_delim(line: &[u8]) -> bool {
+    mut i: u64 = 0;
+    while i < line.len() && line[i] == 32 && i < 4 { i += 1; }
+    if i + 3 > line.len() { return false; }
+    ch := line[i];
+    if ch != 96 && ch != 126 { return false; }
+    line[i + 1] == ch && line[i + 2] == ch
+}
+
+fn fence_open_before(b: &[u8], first: u64) -> bool {
+    mut open := false;
+    mut at: u64 = 0;
+    while at < first {
+        mut stop := at;
+        while stop < first && b[stop] != 10 && b[stop] != 13 { stop += 1; }
+        if is_fence_delim(b[at..stop]) { open = !open; }
+        if stop == first { break; }
+        at = stop + 1;
+        if b[stop] == 13 && at < first && b[at] == 10 { at += 1; }
+    }
+    open
+}
+
+fn is_md_hr(line: &[u8]) -> bool {
+    mut ch: u8 = 0;
+    mut cnt: u64 = 0;
+    for c in line {
+        if c == 32 || c == 9 { continue; }
+        if c != 45 && c != 42 && c != 95 { return false; }
+        if ch == 0 { ch = c; } else if c != ch { return false; }
+        cnt += 1;
+    }
+    cnt >= 3
+}
+
+fn is_md_table_row(line: &[u8]) -> bool {
+    mut s: u64 = 0;
+    while s < line.len() && line[s] == 32 { s += 1; }
+    mut e := line.len();
+    while e > s && line[e - 1] == 32 { e -= 1; }
+    if e < s + 3 || line[s] != 124 || line[e - 1] != 124 { return false; }
+    mut pipes: u64 = 0;
+    for k in s..e { if line[k] == 124 { pipes += 1; } }
+    pipes >= 2
+}
+
+fn is_md_table_sep(line: &[u8]) -> bool {
+    if !is_md_table_row(line) { return false; }
+    mut dashes: u64 = 0;
+    for c in line {
+        if c == 45 { dashes += 1; }
+        else if c != 124 && c != 58 && c != 32 && c != 9 { return false; }
+    }
+    dashes >= 2
+}
+
+fn line_has_md(line: &[u8]) -> bool {
+    if is_fence_delim(line) || is_md_hr(line) || is_md_table_row(line) { return true; }
+    if line.len() >= 2 && (line[0] == 35 || line[0] == 62) { return true; }
+    mut i: u64 = 0;
+    while i < line.len() {
+        c := line[i];
+        if c == 96 || c == 91 { return true; }
+        if c == 42 && i + 1 < line.len() && line[i + 1] == 42 { return true; }
+        i += 1;
+    }
+    false
+}
+
+// Measure prose + inline mono code + bold tokens at their exact painted weights so rows never clip.
 fn wrap_prose_with_code(w: &mut ui_window::Window, clean: &[u8], width: i64, base_size: f64, base_wt: f64) -> [](u64, u64) {
     mut spans := [](u64, u64)();
     n := clean.len();
     if n == 0 { return spans; }
+    sp_w := ((w.label_width("a b", base_size, base_wt) ?? 12) - (w.label_width("ab", base_size, base_wt) ?? 8)).max(4);
     mut line_start: u64 = 0;
     mut line_w: i64 = 0;
     mut i: u64 = 0;
     mut in_code := false;
+    mut cur_st: u8 = 0;
     while i < n {
-        // Consume one word/delimiter token (break at spaces, respecting backtick boundaries)
-        mut tok_start := i;
+        // Consume one word/delimiter token (break at spaces, respecting backtick & style boundaries)
+        tok_start := i;
         mut tok_end := i;
         if clean[i] == 32 {
             while tok_end < n && clean[tok_end] == 32 { tok_end += 1; }
@@ -683,25 +815,29 @@ fn wrap_prose_with_code(w: &mut ui_window::Window, clean: &[u8], width: i64, bas
                 if clean[tok_end - 1] == 96 { break; }
             }
         }
-        // Measure token width in its actual font (mono + chip padding for code, sans for prose)
         mut tok_w: i64 = 0;
         mut next_in_code := in_code;
+        mut next_st := cur_st;
         if tok_end == tok_start + 1 && clean[tok_start] == 96 {
-            if !in_code { tok_w = 5; } else { tok_w = 5; }
+            tok_w = 5;
             next_in_code = !in_code;
+        } else if clean[tok_start] == 32 {
+            tok_w = (tok_end - tok_start).i64() * (if in_code { w.code_width(" ") ?? sp_w } else { sp_w });
         } else {
-            // Strip control markers for measurement
             mut vis := []u8();
+            mut has_bold := cur_st == 4;
             for k in tok_start..tok_end {
                 c := clean[k];
-                if c == 2 || c == 3 || c == 4 || c == 5 || c == 6 || c == 7 { continue; }
+                if c == 2 || c == 4 || c == 6 { next_st = c; if c == 4 { has_bold = true; } continue; }
+                if c == 3 || c == 5 || c == 7 { next_st = 0; continue; }
                 mut ch: u8 = c;
                 if ch == 8 { ch = 96; }
                 vis.push(ch);
             }
             if vis.len() > 0 {
                 s := vis.to_str() ?? "";
-                tok_w = if in_code { w.code_width(s) ?? 0 } else { w.label_width(s, base_size, base_wt) ?? 0 };
+                wt := if has_bold { 620.0 } else { base_wt };
+                tok_w = if in_code { (w.code_width(s) ?? 0) + 1 } else { (w.label_width(s, base_size, wt) ?? 0) + 1 };
             }
         }
         if line_w > 0 && line_w + tok_w > width && clean[tok_start] != 32 {
@@ -709,11 +845,12 @@ fn wrap_prose_with_code(w: &mut ui_window::Window, clean: &[u8], width: i64, bas
             while e > line_start && clean[e - 1] == 32 { e -= 1; }
             if e > line_start { spans.push((line_start, e)); }
             line_start = tok_start;
-            line_w = if in_code { tok_w + 4 } else { tok_w };
+            line_w = if in_code { tok_w + 5 } else { tok_w };
         } else {
             line_w += tok_w;
         }
         in_code = next_in_code;
+        cur_st = next_st;
         i = tok_end;
     }
     if line_start < n {
@@ -746,24 +883,140 @@ fn plain(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Messa
         return;
     }
 
-    // Prose: process paragraph by paragraph, tracking exact display->source offsets and multi-line inline code spans.
+    // Prose: process line by line with full markdown support (fences across parts, lists, quotes, HR, tables, inline code/bold/italic/links).
+    mut in_fence := fence_open_before(b, first);
+    mono_style := ui_type::Style { px: 14.0 * w.scale, weight: 400.0, tabular: false };
     mut at := first;
     while at <= end {
         if at == end && first != end { break; }
         mut stop := at;
         while stop < end && b[stop] != 10 && b[stop] != 13 { stop += 1; }
-        if stop == at {
-            rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: "".to_string(), heading: false, user: msg.user, .. });
+        raw_line := b[at..stop];
+        if is_fence_delim(raw_line) {
+            in_fence = !in_fence;
+        } else if in_fence {
+            if stop == at {
+                rows.push(Row { code: true, block: msg.block_id, start: at + 1, text: "".to_string(), heading: false, user: msg.user, h: 19, .. });
+            } else {
+                flines := w.layout(true, raw_line, mono_style, (width - 16).max(80).f64() * w.scale);
+                if flines.len() == 0 {
+                    rows.push(Row { code: true, block: msg.block_id, start: at + 1, text: raw_line.to_text_lossy(), heading: false, user: msg.user, h: 20, .. });
+                } else {
+                    for shaped in flines {
+                        mut l := shaped;
+                        s0 := at + l.start;
+                        localize(&mut l);
+                        rows.push(Row { code: true, block: msg.block_id, start: s0 + 1, text: b[s0..(s0 + l.end)].to_text_lossy(), heading: false, user: msg.user, h: 20, line: l, .. });
+                    }
+                }
+            }
+        } else if stop == at {
+            rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: "".to_string(), heading: false, user: msg.user, h: 12, .. });
+        } else if is_md_hr(raw_line) {
+            rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: "".to_string(), heading: false, user: msg.user, h: 14, md_hr: true, .. });
+        } else if is_md_table_sep(raw_line) {
+            // Skip raw |---|---| separator rows cleanly
+        } else if is_md_table_row(raw_line) {
+            // Convert `| col1 | col2 |` into clean readable cells preserving inline markdown (`code`, **bold**, links)
+            mut cells := []u8();
+            mut ts: u64 = 0;
+            mut te := raw_line.len();
+            while ts < te && (raw_line[ts] == 32 || raw_line[ts] == 124) { ts += 1; }
+            while te > ts && (raw_line[te - 1] == 32 || raw_line[te - 1] == 124) { te -= 1; }
+            mut ci := ts;
+            mut first_cell := true;
+            while ci < te {
+                mut cj := ci;
+                while cj < te && raw_line[cj] != 124 { cj += 1; }
+                mut cs := ci;
+                mut ce := cj;
+                while cs < ce && raw_line[cs] == 32 { cs += 1; }
+                while ce > cs && raw_line[ce - 1] == 32 { ce -= 1; }
+                if !first_cell {
+                    cells.push(32); cells.push(32);
+                    cells.push(0xc2); cells.push(0xb7);
+                    cells.push(32); cells.push(32);
+                }
+                first_cell = false;
+                for k in cs..ce { cells.push(raw_line[k]); }
+                ci = if cj < te { cj + 1 } else { te };
+            }
+            (tclean, _, _) := format_md_line(&cells);
+            tspans := wrap_prose_with_code(w, &tclean, (width - 14).max(80), 14.0, 420.0);
+            mut topen := false;
+            mut tst: u8 = 0;
+            mut tli: u64 = 0;
+            for sp in tspans {
+                mut s0 := sp.0;
+                e0 := sp.1;
+                if tli > 0 && s0 < e0 && tclean[s0] == 32 { s0 += 1; }
+                rin := topen;
+                rst := tst;
+                for k in s0..e0 {
+                    ch := tclean[k];
+                    if ch == 96 { topen = !topen; }
+                    else if !topen {
+                        if ch == 2 || ch == 4 || ch == 6 { tst = ch; }
+                        else if ch == 3 || ch == 5 || ch == 7 { tst = 0; }
+                    }
+                }
+                rout := topen;
+                tshape := w.layout(false, &tclean[s0..e0], ui_type::Style { px: 14.0 * w.scale, weight: 420.0, tabular: false }, 4096.0 * w.scale);
+                mut tl := ui_type::Line { start: 0, end: e0 - s0, advance: 0.0, clusters: [] };
+                for sh in tshape { tl = sh; break; }
+                localize(&mut tl);
+                rows.push(Row {
+                    code: false, block: msg.block_id, start: at + 1, text: tclean[s0..e0].to_text_lossy(),
+                    heading: false, user: msg.user, md_quote: true, h: 22,
+                    code_in: rin, code_out: rout, style_in: rst, line: tl, ..
+                });
+                tli += 1;
+            }
         } else {
-            (clean, smap, is_hd) := format_md_line(b[at..stop]);
-            mut ticks: u64 = 0;
-            for k in clean.len() { if clean[k] == 96 { ticks += 1; } }
+            // Detect blockquote (`> `) and unordered bullet lists (`- ` / `* ` / `+ `)
+            mut line_off: u64 = 0;
+            mut is_quote := false;
+            mut bullet_indent: u64 = 0;
+            mut has_bullet := false;
+            mut scan: u64 = 0;
+            while scan < raw_line.len() && raw_line[scan] == 32 { scan += 1; }
+            if scan < raw_line.len() && raw_line[scan] == 62 && (scan + 1 == raw_line.len() || raw_line[scan + 1] == 32) {
+                is_quote = true;
+                line_off = if scan + 1 < raw_line.len() && raw_line[scan + 1] == 32 { scan + 2 } else { scan + 1 };
+            } else if scan + 1 < raw_line.len() && (raw_line[scan] == 45 || raw_line[scan] == 42 || raw_line[scan] == 43) && raw_line[scan + 1] == 32 {
+                has_bullet = true;
+                bullet_indent = scan;
+                line_off = scan + 2;
+            }
+            sub_line := raw_line[line_off..raw_line.len()];
+            (raw_clean, raw_smap, is_hd) := format_md_line(sub_line);
+            mut clean := []u8();
+            mut smap := []u64();
+            if has_bullet {
+                for _ in bullet_indent { clean.push(32); smap.push(0); }
+                clean.push(0xe2); smap.push(bullet_indent);
+                clean.push(0x80); smap.push(bullet_indent);
+                clean.push(0xa2); smap.push(bullet_indent);
+                clean.push(32); smap.push(bullet_indent + 1);
+            }
+            for k in raw_clean.len() {
+                clean.push(raw_clean[k]);
+                smap.push(line_off + raw_smap[k]);
+            }
+            smap.push(raw_line.len());
+
+            mut has_inline_md := false;
+            for k in clean.len() {
+                c := clean[k];
+                if c == 96 || c == 8 || (c >= 2 && c <= 7) { has_inline_md = true; break; }
+            }
             base_size: f64 = if is_hd { 16.0 } else { 15.0 };
-            base_wt: f64 = if is_hd { 600.0 } else { 400.0 };
+            base_wt: f64 = if is_hd { 600.0 } else if msg.user { 550.0 } else { 400.0 };
+            eff_w := if is_quote { (width - 14).max(80) } else { width };
             hd_style := if is_hd { ui_type::Style { px: 16.0 * w.scale, weight: 600.0, tabular: false } } else { style };
 
-            if ticks >= 2 {
-                spans := wrap_prose_with_code(w, &clean, width, base_size, base_wt);
+            if has_inline_md {
+                spans := wrap_prose_with_code(w, &clean, eff_w, base_size, base_wt);
                 mut open := false;
                 mut cur_st: u8 = 0;
                 mut li: u64 = 0;
@@ -791,15 +1044,16 @@ fn plain(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Messa
                     localize(&mut l);
                     rows.push(Row {
                         code: false, block: msg.block_id, start: at + src_base + 1, text: clean[s0..e0].to_text_lossy(),
-                        heading: false, user: msg.user, md_heading: is_hd, code_in: row_in, code_out: row_out,
+                        heading: false, user: msg.user, md_heading: is_hd, md_quote: is_quote,
+                        h: if is_hd { 26 } else { 24 }, code_in: row_in, code_out: row_out,
                         style_in: row_st, src_map: rmap, line: l, ..
                     });
                     li += 1;
                 }
             } else {
-                lines := w.layout(false, &clean, hd_style, width.f64() * w.scale);
+                lines := w.layout(false, &clean, hd_style, eff_w.f64() * w.scale);
                 if lines.len() == 0 {
-                    rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: clean.to_text_lossy(), heading: false, user: msg.user, md_heading: is_hd, src_map: smap, .. });
+                    rows.push(Row { code: false, block: msg.block_id, start: at + 1, text: clean.to_text_lossy(), heading: false, user: msg.user, md_heading: is_hd, md_quote: is_quote, h: if is_hd { 26 } else { 24 }, src_map: smap, .. });
                 } else {
                     mut cur_st: u8 = 0;
                     mut li: u64 = 0;
@@ -824,7 +1078,8 @@ fn plain(rows: &mut []Row, w: &mut ui_window::Window, msg: &ui_transcript::Messa
                         for k in s0..(e0 + 1) { rmap.push(smap[k] - src_base); }
                         rows.push(Row {
                             code: false, block: msg.block_id, start: at + src_base + 1, text: clean[s0..e0].to_text_lossy(),
-                            heading: false, user: msg.user, md_heading: is_hd, style_in: row_st, src_map: rmap, line: l, ..
+                            heading: false, user: msg.user, md_heading: is_hd, md_quote: is_quote,
+                            h: if is_hd { 26 } else { 24 }, style_in: row_st, src_map: rmap, line: l, ..
                         });
                         li += 1;
                     }
@@ -1290,7 +1545,7 @@ impl Reader {
         mut at := if self.follow { t.len() - 1 } else { t.locate(self.block).min(t.len() - 1) };
         mut batch := []Row();
         msg := t.view(at);
-        mut part := if (msg.language != "notice") && (msg.detail.len() > 0) && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
+        mut part := if (msg.language != "notice") && (msg.language != "compaction") && (msg.detail.len() > 0) && !msg.expanded { 0 } else if self.follow { msg.cuts.len() } else { msg.fragment(self.offset) };
         append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, self.stream_tools);
         mut last := at;
         mut tail := part;
@@ -1806,90 +2061,135 @@ impl Reader {
 
     fn draw_group_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64, hovered: bool, animate: bool, chev_rad: f64) {
         if hovered {
-            w.card(ui_geometry::Rect { x: left - 8, y: y - 15, w: width + 16, h: 22 }, 6.0, 4.0, 0.0,
-                0xffffff, 0.022 * fade, 0xffffff, 0.015 * fade, 0, 0.0);
+            hw := width.min(380);
+            w.card(ui_geometry::Rect { x: left - 8, y: y - 15, w: hw + 16, h: 22 }, 6.0, 4.0, 0.0,
+                0xffffff, 0.005 * fade, 0xffffff, 0.004 * fade, 0, 0.0);
         }
         mut cx := left;
         mut end_x := left + width;
-        chev_col: u32 = if hovered { 0xf5b169 } else { 0x8a7e84 };
+        chev_col: u32 = if hovered { 0xf5b169 } else { 0x8c8288 };
         w.chevron(cx, y - 9, chev_col, fade, chev_rad);
         cx += 14;
         ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
         if ts.len() > 0 && cx + 52 < end_x {
             ts_lbl := f"{ts} · ";
             tw := w.label_width(&ts_lbl, 11.5, 450.0) ?? 42;
-            w.label(cx, y, tw + 2, &ts_lbl, 0x6b6166, 11.5, 450.0);
+            w.label(cx, y, tw + 2, &ts_lbl, 0x8c8288, 11.5, 450.0);
             cx += tw + 2;
         }
         if row.tool_meta.len() > 0 {
             mw := w.label_width(&row.tool_meta, 12.0, 450.0) ?? 32;
-            w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x6b6166, 12.0, 450.0);
+            w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x8c8288, 12.0, 450.0);
             end_x -= mw + 16;
         }
         generating := row.tool_status == borg_proto::TOOL_STATUS_PENDING;
         running := row.tool_status == borg_proto::TOOL_STATUS_RUNNING || generating;
-        if running {
-            w.spinner(cx, y - 9, 0xf29a4b, fade);
-            cx += 14;
-        } else {
-            w.label(cx, y, 14, "✓", 0x7ea852, 12.5, 650.0);
-            cx += 14;
-        }
+        succeeded := row.tool_status == borg_proto::TOOL_STATUS_SUCCEEDED;
         do_sweep := running && animate;
         if do_sweep {
-            w.set_sweep_tool(cx, (end_x - cx).min(240).max(96));
+            w.set_sweep_tool(cx, (end_x - cx).min(200).max(80));
         }
         if row.tool_name.len() > 0 && cx < end_x {
-            nw := (w.label_width(&row.tool_name, 12.5, 560.0) ?? 60).min(end_x - cx);
-            w.label(cx, y, nw + 2, &row.tool_name, if hovered { 0xc4b9be } else { 0xa3989d }, 12.5, 560.0);
-            cx += nw + 8;
+            nw := (w.label_width(&row.tool_name, 12.5, 500.0) ?? 60).min(end_x - cx);
+            w.label(cx, y, nw + 2, &row.tool_name, if hovered { 0xd8ced1 } else { 0xa89ea3 }, 12.5, 500.0);
+            cx += nw + 7;
         }
-        if running && cx + 48 < end_x {
-            rlbl := if generating { "·  generating" } else { "·  running" };
-            rw := w.label_width(rlbl, 12.0, 520.0) ?? 64;
-            w.label(cx, y, (end_x - cx).min(rw + 4), rlbl, 0xd99048, 12.0, 520.0);
-            cx += rw + 8;
+        if do_sweep { w.clear_sweep(); }
+        if running && cx + 14 < end_x {
+            w.spinner(cx, y - 9, 0xf29a4b, fade);
+            cx += 16;
+        } else if succeeded && cx + 14 < end_x {
+            w.label(cx, y, 14, "✓", 0x7ea852, 12.5, 650.0);
+            cx += 15;
         }
         if row.tool_summary.len() > 0 && cx + 36 < end_x {
-            w.label(cx, y, end_x - cx, &row.tool_summary, 0x73696e, 11.5, 450.0);
+            w.label(cx, y, end_x - cx, &row.tool_summary, 0x8c8288, 11.5, 450.0);
+        }
+    }
+
+    fn draw_compact_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64, animate: bool) {
+        is_run := row.tool_status == ui_transcript::COMPACT_RUNNING && row.streaming_badge;
+        is_fail := row.tool_status == ui_transcript::COMPACT_FAILED;
+        is_done := row.tool_status == ui_transcript::COMPACT_DONE;
+        mut label := row.tool_name.to_string();
+        if label.len() == 0 { label = "Compaction".to_string(); }
+        mut tail := "".to_string();
+        if is_run {
+            now := net_tunnel::wall_ms();
+            if row.created_ms > 0 && now > row.created_ms {
+                el := ui_transcript::format_duration(((now - row.created_ms) / 1000) * 1000);
+                if el.len() > 0 { tail = f" · {el}"; }
+            }
+        } else if row.tool_meta.len() > 0 {
+            tail = f" · {row.tool_meta}";
+        }
+        ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
+        if !is_run && ts.len() > 0 {
+            if tail.len() > 0 { tail.append(f" · {ts}"); }
+            else { tail = f" · {ts}"; }
+        }
+        icon_w: i64 = if is_run { 16 } else if is_fail { 12 } else { 0 };
+        tick_w: i64 = if is_done { 16 } else { 0 };
+        lw := w.label_width(&label, 12.5, 550.0) ?? 110;
+        tw := if tail.len() > 0 { w.label_width_tabular(&tail, 12.0, 450.0) ?? 36 } else { 0 };
+        content_w := (icon_w + lw + tick_w + tw).min(width - 40);
+        cx0 := left + ((width - content_w) / 2).max(16);
+        line_y := y - 4;
+        line_col: u32 = if is_run { 0xf29a4b } else if is_fail { 0xff7b88 } else { 0xffffff };
+        line_a: f64 = (if is_run { 0.22 } else if is_fail { 0.24 } else { 0.08 }) * fade;
+        left_w := (cx0 - left - 12).max(0);
+        if left_w > 8 {
+            w.fill_alpha(ui_geometry::Rect { x: left, y: line_y, w: left_w, h: 1 }, line_col, line_a);
+        }
+        right_x := cx0 + content_w + 12;
+        right_w := (left + width - right_x).max(0);
+        if right_w > 8 {
+            w.fill_alpha(ui_geometry::Rect { x: right_x, y: line_y, w: right_w, h: 1 }, line_col, line_a);
+        }
+        mut cx := cx0;
+        if is_run {
+            w.spinner(cx, y - 9, 0xf29a4b, fade);
+            cx += 16;
+        } else if is_fail {
+            w.label(cx, y, 12, "!", 0xff7b88, 12.5, 650.0);
+            cx += 12;
+        }
+        do_sweep := is_run && animate;
+        if do_sweep {
+            w.set_sweep_tool(cx, (lw + tw).max(96));
+        }
+        lbl_col: u32 = if is_run { 0xf5b878 } else if is_fail { 0xff9aa5 } else { 0xc8bfc3 };
+        w.label(cx, y, lw + 4, &label, lbl_col, 12.5, 550.0);
+        cx += lw;
+        if is_done {
+            w.label(cx + 6, y, 14, "✓", 0x7ea852, 12.5, 650.0);
+            cx += 16;
+        }
+        if tail.len() > 0 {
+            w.label_tabular(cx, y, tw + 6, &tail, 0x8c8288, 12.0, 450.0);
         }
         if do_sweep { w.clear_sweep(); }
     }
 
     fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64) {
-        uw := w.label_width("user", 12.0, 650.0) ?? 28;
-        w.card(ui_geometry::Rect { x: left, y: y - 15, w: uw + 14, h: 19 }, 5.5, 3.0, 1.0,
-            0x7cc4ff, 0.14 * fade, 0x4aa3ff, 0.09 * fade, 0x9cd4ff, 0.28 * fade);
-        w.label(left + 7, y - 1, uw + 4, "user", 0xa6d8ff, 12.0, 650.0);
+        uw := w.label_width("user", 12.5, 620.0) ?? 30;
+        w.label(left, y - 1, uw + 4, "user", 0x8cc8ff, 12.5, 620.0);
         ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
-        cx := left + uw + 14 + 10;
+        cx := left + uw + 10;
         if ts.len() > 0 && cx + 36 < left + width {
-            w.label(cx, y - 1, 44, &ts, 0x73696e, 11.5, 450.0);
+            w.label(cx, y - 1, 44, &ts, 0x8c8288, 11.5, 450.0);
         }
     }
 
     fn draw_borg_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, app: &ui_sessions::Browser, fade: f64) {
-        // Clean Borg squircle tag (no side bar) + model/effort metadata
-        bw := w.label_width("borg", 12.0, 650.0) ?? 28;
-        w.card(ui_geometry::Rect { x: left, y: y - 15, w: bw + 14, h: 19 }, 5.5, 3.0, 1.0,
-            0xf27d24, 0.14 * fade, 0xdc6418, 0.09 * fade, 0xf29a4b, 0.24 * fade);
-        w.label(left + 7, y - 1, bw + 4, "borg", 0xf5b169, 12.0, 650.0);
-        mut cx := left + bw + 14 + 10;
+        bw := w.label_width("borg", 12.5, 620.0) ?? 30;
+        w.label(left, y - 1, bw + 4, "borg", 0xf5a356, 12.5, 620.0);
+        mut cx := left + bw + 10;
         end_x := left + width;
-        if app.model.len() > 0 && cx + 32 < end_x {
-            mw := (w.label_width(&app.model, 12.0, 450.0) ?? 72).min(end_x - cx);
-            w.label(cx, y - 1, mw + 2, &app.model, 0x8f8489, 12.0, 450.0);
-            cx += mw + 8;
-        }
-        if app.effort.len() > 0 && cx + 24 < end_x {
-            ew := (w.label_width(&app.effort, 12.0, 500.0) ?? 36).min(end_x - cx);
-            w.label(cx, y - 1, ew + 2, &app.effort, 0x7d7277, 12.0, 500.0);
-            cx += ew + 10;
-        }
         ts := ui_transcript::format_hhmm(row.created_ms, app.utc_offset_s);
         if ts.len() > 0 && cx + 38 < end_x {
             tw := w.label_width(&ts, 11.5, 450.0) ?? 34;
-            w.label(cx, y - 1, tw + 2, &ts, 0x6f656a, 11.5, 450.0);
+            w.label(cx, y - 1, tw + 2, &ts, 0x8c8288, 11.5, 450.0);
             cx += tw + 10;
         }
         if row.streaming_badge && cx + 64 < end_x {
@@ -1904,13 +2204,13 @@ impl Reader {
     }
 
     fn draw_tool_row(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, fade: f64, animate: bool) {
-        mut cx := left + 10;
+        mut cx := left + (if row.group_total >= 2 { 14.i64() } else { 0.i64() });
         mut end_x := left + width - (if row.group_total > row.group_visible { 12.i64() } else { 0.i64() });
-        // Right-aligned duration (muted TUI column rhythm)
+        // Right-aligned duration (readable #8C8288 contrast)
         if row.tool_meta.len() > 0 {
             mw := w.label_width(&row.tool_meta, 12.0, 450.0) ?? 28;
             if end_x - mw > cx + 60 {
-                w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x665d62, 12.0, 450.0);
+                w.label(end_x - mw, y, mw + 2, &row.tool_meta, 0x8c8288, 12.0, 450.0);
                 end_x -= mw + 14;
             }
         }
@@ -1920,7 +2220,7 @@ impl Reader {
                 w.spinner(cx + 1, y - 9, 0xf29a4b, fade);
             } else {
                 g := if row.tool_expanded { "−" } else { "•" };
-                w.label(cx, y, 12, g, 0x62595e, 12.5, 500.0);
+                w.label(cx, y, 12, g, 0x8c8288, 12.5, 500.0);
             }
             cx += 13;
             do_th_sweep := th_run && animate;
@@ -1928,12 +2228,12 @@ impl Reader {
                 w.set_sweep_tool(cx, (end_x - cx).min(380).max(96));
             }
             lbl := if th_run { "Reasoning" } else { "Reasoned" };
-            rw := w.label_width(lbl, 12.5, 520.0) ?? 56;
-            w.label(cx, y, rw + 2, lbl, if th_run { 0xd99a5b } else { 0x82787d }, 12.5, 520.0);
+            rw := w.label_width(lbl, 12.5, 450.0) ?? 56;
+            w.label(cx, y, rw + 2, lbl, if th_run { 0xd99a5b } else { 0x9b9196 }, 12.5, 450.0);
             cx += rw + 10;
             if row.tool_summary.len() > 0 && cx + 16 < end_x {
                 sum := clip_ellipsis(w, &row.tool_summary, end_x - cx - 4, 12.5, 400.0);
-                w.label(cx, y, end_x - cx, &sum, if th_run { 0x857a80 } else { 0x635a5f }, 12.5, 400.0);
+                w.label(cx, y, end_x - cx, &sum, 0x8c8288, 12.5, 400.0);
             }
             if do_th_sweep { w.clear_sweep(); }
             return;
@@ -1947,43 +2247,43 @@ impl Reader {
             cx += 14;
         } else {
             glyph := if failed { "!" } else if row.tool_expanded { "−" } else { "›" };
-            gcol: u32 = if failed { 0xd96b77 } else if cancelled { 0xcfa03e } else { 0x655c61 };
-            w.label(cx, y, 13, glyph, gcol, 12.5, 600.0);
+            gcol: u32 = if failed { 0xe67c87 } else if cancelled { 0xcfa03e } else { 0x8c8288 };
+            w.label(cx, y, 13, glyph, gcol, 12.5, 550.0);
             cx += 13;
         }
         do_tool_sweep := (generating || running) && animate;
         if do_tool_sweep {
             w.set_sweep_tool(cx, (end_x - cx).min(420).max(100));
         }
-        name_col: u32 = if failed { 0xde7a85 } else if generating || running { 0xd99a5b } else { 0x998e93 };
+        name_col: u32 = if failed { 0xe6848e } else if generating || running { 0xd99a5b } else { 0xa89ea3 };
         if row.tool_name.len() > 0 && cx < end_x {
-            nw := (w.label_width(&row.tool_name, 12.5, 520.0) ?? 54).min(end_x - cx);
-            w.label(cx, y, nw + 2, &row.tool_name, name_col, 12.5, 520.0);
+            nw := (w.label_width(&row.tool_name, 12.5, 450.0) ?? 54).min(end_x - cx);
+            w.label(cx, y, nw + 2, &row.tool_name, name_col, 12.5, 450.0);
             cx += nw + 10;
         }
         st_lbl := if failed { "·  Failed" } else if generating { "·  Generating" } else if running { "·  Running" } else if cancelled { "·  Cancelled" } else { "" };
         mut st_reserve: i64 = 0;
-        if st_lbl.len() > 0 { st_reserve = (w.label_width(st_lbl, 12.0, 520.0) ?? 56) + 12; }
+        if st_lbl.len() > 0 { st_reserve = (w.label_width(st_lbl, 12.0, 500.0) ?? 56) + 12; }
         if row.tool_summary.len() > 0 && cx + 24 < end_x - st_reserve {
             avail := (end_x - st_reserve - cx - 4).max(20);
             sum := clip_ellipsis(w, &row.tool_summary, avail, 12.5, 400.0);
             sw := (w.label_width(&sum, 12.5, 400.0) ?? avail).min(avail);
-            w.label(cx, y, sw + 2, &sum, if generating || running { 0x8a7e84 } else { 0x6e6469 }, 12.5, 400.0);
+            w.label(cx, y, sw + 2, &sum, 0x8c8288, 12.5, 400.0);
             cx += sw + 10;
         }
         if st_lbl.len() > 0 && cx + 16 < end_x {
-            st_col: u32 = if failed { 0xd96b77 } else if generating || running { 0xd99048 } else { 0xcfa03e };
-            w.label(cx, y, end_x - cx, st_lbl, st_col, 12.0, 520.0);
+            st_col: u32 = if failed { 0xe67c87 } else if generating || running { 0xd99048 } else { 0xcfa03e };
+            w.label(cx, y, end_x - cx, st_lbl, st_col, 12.0, 500.0);
         }
         if do_tool_sweep { w.clear_sweep(); }
     }
 
     fn draw_prose_inline(w: &mut ui_window::Window, x: i64, y: i64, width: i64, text: &str, rgb: u32,
-                         md_heading: bool, code_in: bool, code_out: bool, style_in: u8, fade: f64) {
+                         md_heading: bool, user_prompt: bool, code_in: bool, code_out: bool, style_in: u8, fade: f64) {
         b := text.bytes();
         if b.len() == 0 { return; }
         base_size: f64 = if md_heading { 16.0 } else { 15.0 };
-        base_wt: f64 = if md_heading { 600.0 } else { 400.0 };
+        base_wt: f64 = if md_heading { 600.0 } else if user_prompt { 550.0 } else { 400.0 };
         base_rgb: u32 = if md_heading { 0xf5efee } else { rgb };
 
         mut has_special := code_in || code_out || style_in != 0;
@@ -2068,10 +2368,10 @@ impl Reader {
                     cw := (w.code_width(code_str) ?? 0).max(6);
                     chip_w := (cw + 8).min(end_x - cx);
                     if chip_w > 4 {
-                        // Quiet borderless frosted chip (no wireframe outline!)
+                        // Subtle borderless frosted chip (0.008 linear -> calm ~14-level lift)
                         w.card(ui_geometry::Rect { x: cx, y: y - 13, w: chip_w, h: 18 }, 5.0, 4.0, 0.0,
-                            0xffffff, 0.020 * fade, 0xffffff, 0.016 * fade, 0, 0.0);
-                        w.code(cx + 4, y, chip_w - 6, code_str, 0xefd2b8);
+                            0xffffff, 0.008 * fade, 0xffffff, 0.006 * fade, 0, 0.0);
+                        w.code(cx + 4, y, chip_w - 6, code_str, 0xe8d5c2);
                     }
                     next_b := if j + 1 < b.len() { b[j + 1] } else { 0 };
                     gap: i64 = if next_b == 39 { 2 } else { 0 };
@@ -2291,13 +2591,21 @@ impl Reader {
                 ar := &self.above[ai];
                 ay_top -= ar.h;
                 if ar.spacer || ar.picture || ay_top + ar.h <= 12 { continue; }
-                a_off: i64 = if ar.tool_row || ar.group_row { 15 } else if ar.borg_badge || (ar.heading && ar.user) { 19 } else { 17 };
+                a_off: i64 = if ar.tool_row || ar.group_row { 15 } else if ar.compact_hdr { 18 } else if ar.borg_badge || (ar.heading && ar.user) { 17 } else { 17 };
                 ay := ay_top + a_off;
-                fade := 0.42 + 0.58 * smoothstep(54.0, 72.0, ay.f64());
+                fade := smoothstep(42.0, 64.0, ay.f64());
+                if fade <= 0.004 { continue; }
                 w.set_text_alpha(fade);
                 if ar.group_row {
                     crad := self.group_chevron_rad(ar.group_head, ar.tool_expanded, w.prefs.reduced || !app.cfg.animations);
                     Reader::draw_group_row(w, left, ay, width, ar, app.utc_offset_s, fade, false, app.cfg.animations, crad);
+                } else if ar.compact_hdr {
+                    Reader::draw_compact_header(w, left, ay, width, ar, app.utc_offset_s, fade, app.cfg.animations);
+                } else if ar.compact_body {
+                    cw := (w.label_width(&ar.text, 12.5, 400.0) ?? 120).min(width - 24);
+                    w.label(left + ((width - cw) / 2).max(12), ay, width - 24, &ar.text, if ar.tint != 0 { ar.tint } else { 0x8c8288 }, 12.5, 400.0);
+                } else if ar.md_hr {
+                    w.fill_alpha(ui_geometry::Rect { x: left, y: ay_top + 7, w: width, h: 1 }, 0xffffff, 0.08 * fade);
                 } else if ar.tool_row {
                     Reader::draw_tool_row(w, left, ay, width, ar, fade, app.cfg.animations);
                 } else if ar.borg_badge {
@@ -2310,8 +2618,13 @@ impl Reader {
                 } else if ar.code {
                     w.code(left, ay, width, &ar.text, 0xdfd5d4);
                 } else {
-                    aprose: u32 = if ar.user { 0xcde4ff } else { 0xe8e0df };
-                    Reader::draw_prose_inline(w, left, ay, width, &ar.text, aprose, ar.md_heading, ar.code_in, ar.code_out, ar.style_in, fade);
+                    aprose: u32 = if ar.md_quote { 0xbdb2b7 } else if ar.user { 0xdceeff } else { 0xe8e0df };
+                    qx := if ar.md_quote { left + 12 } else { left };
+                    qw := if ar.md_quote { (width - 14).max(80) } else { width };
+                    if ar.md_quote {
+                        w.fill_alpha(ui_geometry::Rect { x: left + 2, y: ay_top + 2, w: 2, h: ar.h - 4 }, 0xffffff, 0.16 * fade);
+                    }
+                    Reader::draw_prose_inline(w, qx, ay, qw, &ar.text, aprose, ar.md_heading, ar.user, ar.code_in, ar.code_out, ar.style_in, fade);
                 }
             }
             w.set_text_alpha(1.0);
@@ -2335,9 +2648,10 @@ impl Reader {
                 }
                 continue;
             }
-            r_off: i64 = if row.tool_row || row.group_row { 15 } else if row.borg_badge || (row.heading && row.user) { 19 } else { 17 };
+            r_off: i64 = if row.tool_row || row.group_row { 15 } else if row.compact_hdr { 18 } else if row.borg_badge || (row.heading && row.user) { 17 } else { 17 };
             y := row_top + r_off;
-            fade := if y < 72 { 0.42 + 0.58 * smoothstep(54.0, 72.0, y.f64()) } else { 1.0 };
+            fade := if y < 66 { smoothstep(42.0, 64.0, y.f64()) } else { 1.0 };
+            if fade <= 0.004 { continue; }
             w.set_text_alpha(fade);
             action := if row.inspect { "Inspect" } else if row.html { "Open isolated view" } else { "Edit cell" };
             if w.accessible && row.text.len() > 0 {
@@ -2380,9 +2694,11 @@ impl Reader {
                     w.fill(ui_geometry::Rect { x: left - 12, y: row_top + 1, w: 3, h: row.h - 2 }, 0xf27d24);
                 } else if row_hov && row.tool_row && self.focused_tool == 0 {
                     w.card(ui_geometry::Rect { x: left - 8, y: row_top, w: width + 16, h: row.h }, 6.0, 4.0, 0.0,
-                        0xffffff, 0.020 * fade, 0xffffff, 0.014 * fade, 0, 0.0);
+                        0xffffff, 0.005 * fade, 0xffffff, 0.004 * fade, 0, 0.0);
                 }
-                if row.section_hdr {
+                if row.compact_hdr {
+                    Reader::draw_compact_header(w, left, y, width, row, app.utc_offset_s, fade, app.cfg.animations);
+                } else if row.section_hdr {
                     stint: u32 = if row.tint != 0 { row.tint } else { 0x9b9095 };
                     w.label(left, y, width, &row.text, stint, 11.0, 620.0);
                 } else if row.tool_row {
@@ -2433,6 +2749,11 @@ impl Reader {
                 w.shaped(left, y, width, &row.key, &v.image, if row.user { 0xcde4ff } else { 0xe8e0df });
             } else if Some(run) := &row.color {
                 w.shaped(left, y, width, &row.key, run, 0xffffff);
+            } else if row.compact_body {
+                cw := (w.label_width(&row.text, 12.5, 400.0) ?? 120).min(width - 24);
+                w.label(left + ((width - cw) / 2).max(12), y, width - 24, &row.text, if row.tint != 0 { row.tint } else { 0x8c8288 }, 12.5, 400.0);
+            } else if row.md_hr {
+                w.fill_alpha(ui_geometry::Rect { x: left, y: row_top + 7, w: width, h: 1 }, 0xffffff, 0.08 * fade);
             } else if row.code {
                 if row.inspector_body {
                     w.code(left + 12, y, (width - 24).max(40), &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
@@ -2443,8 +2764,13 @@ impl Reader {
                     w.code(left, y, width, &row.text, if row.tint == 0 { 0xdfd5d4 } else { row.tint });
                 }
             } else {
-                prose_col: u32 = if row.user { 0xcde4ff } else { 0xe8e0df };
-                Reader::draw_prose_inline(w, left, y, width, &row.text, prose_col, row.md_heading, row.code_in, row.code_out, row.style_in, fade);
+                prose_col: u32 = if row.md_quote { 0xbdb2b7 } else if row.user { 0xdceeff } else { 0xe8e0df };
+                qx := if row.md_quote { left + 12 } else { left };
+                qw := if row.md_quote { (width - 14).max(80) } else { width };
+                if row.md_quote {
+                    w.fill_alpha(ui_geometry::Rect { x: left + 2, y: row_top + 2, w: 2, h: row.h - 4 }, 0xffffff, 0.16 * fade);
+                }
+                Reader::draw_prose_inline(w, qx, y, qw, &row.text, prose_col, row.md_heading, row.user, row.code_in, row.code_out, row.style_in, fade);
             }
         }
         w.set_text_alpha(1.0);

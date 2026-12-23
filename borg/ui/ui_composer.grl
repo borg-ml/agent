@@ -75,10 +75,11 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
     }
 
-    // 1. Clickable Running / Approval / Offline / Idle state (click running to Stop!)
+    // 1. Clickable Running / Compacting / Approval / Offline / Idle state (click running to Stop!)
     has_app := app.first_approval(&app.active).is_some();
     cell_run := app.transcript.running_cell() != 0;
-    is_run := app.running || cell_run;
+    is_compact := app.compacting || app.transcript.has_active_compaction();
+    is_run := app.running || cell_run || is_compact;
     mut st_col: u32 = if app.focused_subagent { 0xa78bfa } else { 0x9b9095 };
     mut st_txt := "idle".to_string();
     mut run_secs: u64 = 0;
@@ -93,13 +94,14 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         st_txt = "approval required".to_string();
     } else if is_run {
         st_col = if app.focused_subagent { 0xa78bfa } else { 0xf29a4b };
+        verb := if is_compact { "compacting" } else { "running" };
         now := net_tunnel::wall_ms();
         if app.running_since_ms > 0 && now > app.running_since_ms {
             run_secs = (now - app.running_since_ms) / 1000;
             el := ui_transcript::format_duration(run_secs * 1000);
-            st_txt = if el.len() > 0 { f"running {el}" } else { "running".to_string() };
+            st_txt = if el.len() > 0 { f"{verb} {el}" } else { verb.to_string() };
         } else {
-            st_txt = "running".to_string();
+            st_txt = verb.to_string();
         }
     }
     st_x0 := cx;
@@ -107,9 +109,13 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     icon_w: i64 = if is_run || !app.live { 14 } else { 10 };
     // Reserve stable bucketed width with tabular numerals so ticking digits NEVER shift the rest of the UI!
     sw_raw := if is_run {
-        bucket := if run_secs >= 3600 { "running 99h 59m" }
+        bucket := if is_compact {
+            if run_secs >= 60 { "compacting 59m 59s" } else { "compacting 59s" }
+        } else {
+            if run_secs >= 3600 { "running 99h 59m" }
             else if run_secs >= 60 { "running 59m 59s" }
-            else { "running 59s" };
+            else { "running 59s" }
+        };
         bw := w.label_width_tabular(bucket, 12.0, st_wt) ?? 68;
         aw := w.label_width_tabular(&st_txt, 12.0, st_wt) ?? 48;
         bw.max(aw)
@@ -184,16 +190,18 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         if hover_ag || pane_open {
             w.pill(tr, 0xa78bfa, if hover_ag { 0.20 } else { 0.12 }, 0x8b6bff, if hover_ag { 0.14 } else { 0.07 }, 0xc4b5fd, if hover_ag { 0.44 } else { 0.26 });
         }
-        ag_col: u32 = if hover_ag || pane_open { 0xe5ddff } else { 0xa78bfa };
+        ag_active := ag_run > 0 || ag_wait > 0;
+        ag_col: u32 = if hover_ag || pane_open { 0xe5ddff } else if ag_active { 0xa78bfa } else { 0x8c8288 };
         if ag_run > 0 {
             w.spinner(cx, sy - 9, ag_col, 0.96);
         } else if ag_wait > 0 {
             w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.35, ag_col, 0.35, ag_col, 0.95);
         } else {
-            w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.94, ag_col, 0.94, 0, 0.0);
+            w.pill(rect(cx, sy - 7, 6, 6), ag_col, 0.72, ag_col, 0.72, 0, 0.0);
         }
         cx += ag_icon_w;
-        w.label(cx, sy, aw + 2, &ag_lbl, if hover_ag || pane_open { 0xe5ddff } else { 0xb59ef5 }, 12.0, 520.0);
+        ag_txt_col: u32 = if hover_ag || pane_open { 0xe5ddff } else if ag_active { 0xb59ef5 } else { 0x9b9095 };
+        w.label(cx, sy, aw + 2, &ag_lbl, ag_txt_col, 12.0, 500.0);
         w.describe(.Button, &ag_lbl, "", false, tr.x, tr.y, tr.w, tr.h);
         cx += aw;
     }
@@ -241,8 +249,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     if app.effort.len() > 0 && cx + sep_w + 32 < end_x {
         w.label(cx + 2, sy, sep_w + 2, " · ", 0x5c5358, 12.0, 450.0);
         cx += sep_w + 4;
-        hi_ef := app.effort == "xhigh" || app.effort == "max" || app.effort == "high" || app.effort == "ultra";
-        ef_col: u32 = if hi_ef { 0xf29a4b } else { 0xa3989d };
+        ef_col: u32 = 0xa3989d;
         ew := (w.label_width(&app.effort, 12.0, 540.0) ?? 36).min((end_x - cx).max(0));
         er := rect(cx - 6, sy - 14, ew + 12, 20);
         hits.effort = er;
@@ -350,9 +357,9 @@ fn draw_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, cell_run
     } else if running {
         keys.push("Esc".to_string()); labels.push("Interrupt".to_string()); ids.push(HINT_STOP);
         keys.push("Enter".to_string()); labels.push("Steer".to_string()); ids.push(HINT_NONE);
-        keys.push("Ctrl+Shift+P".to_string()); labels.push("Actions".to_string()); ids.push(HINT_ACTIONS);
+        keys.push("Ctrl+Shift+P".to_string()); labels.push("Commands".to_string()); ids.push(HINT_ACTIONS);
     } else {
-        keys.push("Ctrl+Shift+P".to_string()); labels.push("Actions".to_string()); ids.push(HINT_ACTIONS);
+        keys.push("Ctrl+Shift+P".to_string()); labels.push("Commands".to_string()); ids.push(HINT_ACTIONS);
         keys.push("Ctrl+K".to_string()); labels.push("Find".to_string()); ids.push(HINT_FIND);
         keys.push("+".to_string()); labels.push("Attach".to_string()); ids.push(HINT_ATTACH);
         keys.push("Accounts".to_string()); labels.push("".to_string()); ids.push(HINT_ACCOUNTS);
@@ -433,6 +440,7 @@ pub struct Composer {
     pub runtime: string,
     clause: ui_window::Preedit = ui_window::Preedit { .. },
     sent: bool = false,
+    last_send_ms: u64 = 0,
     image: ui_attachment::Image = ui_attachment::Image { .. },
     rejected: bool = false,
     lines: []ui_type::Line,
@@ -739,7 +747,10 @@ impl Composer {
         tx := x + (if code { 3.i64() } else { 34.i64() });
         tw_max := if code { (width - 108).max(120) } else { (width - 124).max(120) };
         if display.len() == 0 {
-            w.label(tx, self.top + 16, tw_max, if code { "Enter code…" } else { "Ask Borg anything…" }, 0xb4a7ac, 15.0, 400.0);
+            ph := if code { "Enter code…" }
+                else if app.running { if app.cfg.steer_active { "Steer this run…" } else { "Queue next message…" } }
+                else { "Ask Borg anything…" };
+            w.label(tx, self.top + 16, tw_max, ph, 0x9b9095, 15.0, 400.0);
         }
         for i in self.editor.first..(self.editor.first + count).min(self.lines.len()) {
             l := &self.lines[i];
@@ -792,12 +803,13 @@ impl Composer {
             w.describe(.Button, "Attach image", "", false, att_r.x, att_r.y, att_r.w, att_r.h);
         }
 
-        // Right-side Paper Airplane send/steer/queue button (or Review pill for code cell editing)
-        action := if app.pending { "Pending" } else if code { "Review" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Steer" } else { "Queue" } } else { "Send" };
+        // Right-side Paper Airplane send/steer/queue button, or Stop when running with empty input
+        has_input := display.len() > 0 || self.image.bytes.len() > 0 || code;
+        is_stop_btn := !app.pending && !code && !has_input && app.running;
+        action := if app.pending { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Steer" } else { "Queue" } } else { "Send" };
         btn_w: i64 = if code { 72 } else { 36 };
         btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, btn_y, btn_w, btn_h);
         self.hits.send = btn_r;
-        has_input := display.len() > 0 || self.image.bytes.len() > 0 || code;
         hover_btn := !app.pending && px > 0.0 && py > 0.0 && ui_geometry::contains(btn_r, px.i64(), py.i64());
         if app.pending {
             w.pill(btn_r, 0xffffff, 0.04, 0xffffff, 0.025, 0xffffff, 0.10);
@@ -809,6 +821,13 @@ impl Composer {
             w.pill(btn_r, btn_top, ta, btn_bot, ba, btn_brd, ra);
             aw := w.label_width(action, 13.0, 580.0) ?? 38;
             w.label(btn_r.x + (btn_r.w - aw) / 2, btn_r.y + 21, btn_r.w - 8, action, 0xfaf4f1, 13.0, 580.0);
+        } else if is_stop_btn {
+            ta: f64 = if hover_btn { 0.32 } else { 0.18 };
+            ba: f64 = if hover_btn { 0.20 } else { 0.11 };
+            ra: f64 = if hover_btn { 0.72 } else { 0.44 };
+            w.pill(btn_r, 0xff5e6e, ta, 0xd9384a, ba, 0xff8a96, ra);
+            sq_col: u32 = if hover_btn { 0xffffff } else { 0xffb3bc };
+            w.card(rect(btn_r.x + (btn_r.w - 10) / 2, btn_r.y + (btn_r.h - 10) / 2, 10, 10), 2.5, 3.0, 0.0, sq_col, 0.96, sq_col, 0.96, 0, 0.0);
         } else {
             ta: f64 = if has_input { if hover_btn { 0.36 } else { 0.25 } } else { if hover_btn { 0.18 } else { 0.09 } };
             ba: f64 = if has_input { if hover_btn { 0.22 } else { 0.15 } } else { if hover_btn { 0.11 } else { 0.05 } };
@@ -881,6 +900,7 @@ impl Composer {
         }
         if trimmed.len() == 0 && self.image.bytes.len() == 0 { return; }
         self.sent = app.send(self.id, &self.editor.text().to_text_lossy(), &self.image);
+        if self.sent { self.last_send_ms = net_tunnel::now_ms(); }
     }
 
     pub fn multiline(&self) -> bool { self.lines.len() > 1 || self.composing() }
@@ -1059,7 +1079,20 @@ impl Composer {
 
     pub fn click(&mut self, app: &mut ui_sessions::Browser, x: i64, y: i64, scale: f64, clicks: u32) -> bool {
         hit := self.pointer(app, x, y);
-        if hit == .Hand { self.submit(app); return false; }
+        if hit == .Hand {
+            if self.hits.send.w > 0 && ui_geometry::contains(self.hits.send, x, y) {
+                empty_chat := self.runtime.len() == 0 && self.editor.text().trim().len() == 0 && self.image.bytes.len() == 0;
+                if empty_chat && app.running {
+                    if net_tunnel::now_ms().saturating_sub(self.last_send_ms) >= 500 {
+                        app.stop(self.id);
+                        app.toast("Stopping turn…");
+                    }
+                    return false;
+                }
+            }
+            self.submit(app);
+            return false;
+        }
         if hit != .Text { return false; }
         i := self.editor.first + ((y - self.top) / 22).u64();
         tx := self.text_origin_x();

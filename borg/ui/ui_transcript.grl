@@ -8,6 +8,9 @@ use ffi_client;
 use net_tunnel;
 
 pub const IMAGE_LIMIT: u64 = 4194304;
+pub const COMPACT_RUNNING: u16 = 0;
+pub const COMPACT_DONE: u16 = 1;
+pub const COMPACT_FAILED: u16 = 2;
 
 pub struct Message {
     pub block_id: u64,
@@ -57,7 +60,7 @@ impl Message {
     }
 
     pub fn last_part(&self) -> u64 {
-        if (self.language != "notice") && (self.detail.len() > 0) && !self.expanded { 0 } else { self.cuts.len() }
+        if (self.language != "notice") && (self.language != "compaction") && (self.detail.len() > 0) && !self.expanded { 0 } else { self.cuts.len() }
     }
 
     pub fn is_codemode(&self) -> bool {
@@ -726,6 +729,20 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         }
         code := notice.code_bytes();
         level := notice.level().u16();
+        if (code == "compaction_started") || (code == "compaction_summary") || (code == "compaction_completed") || (code == "context_microcompaction") || (code == "compaction_failed") {
+            st: u16 = if code == "compaction_started" { COMPACT_RUNNING }
+                else if code == "compaction_failed" { COMPACT_FAILED }
+                else { COMPACT_DONE };
+            lbl := if code == "compaction_started" { "Compacting context".to_string() }
+                else if code == "compaction_failed" { "Compaction failed".to_string() }
+                else if code == "context_microcompaction" { "Micro-compacted".to_string() }
+                else { "Compacted context".to_string() };
+            return Some(Message {
+                block_id: id, user: false, language: "compaction",
+                text: notice.text().to_string(), detail: lbl,
+                status: st, level, streaming: st == COMPACT_RUNNING, ..
+            });
+        }
         mut label := notice_label(code);
         mut text := notice.text().to_string();
         if code == "plan" {
@@ -863,6 +880,72 @@ impl Transcript {
         false
     }
 
+    pub fn has_active_compaction(&self) -> bool {
+        mut i := self.rows.len();
+        mut checked: u64 = 0;
+        while i > 0 && checked < 24 {
+            i -= 1;
+            checked += 1;
+            r := &self.rows[i];
+            if r.language == "compaction" && r.status == COMPACT_RUNNING && r.streaming && r.level != 99 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn settle_running_compactions(&mut self, ended_ms: u64, hide_superseded: bool) -> u64 {
+        mut elapsed: u64 = 0;
+        mut changed := false;
+        for i in self.rows.len() {
+            if self.rows[i].language == "compaction" && self.rows[i].status == COMPACT_RUNNING && self.rows[i].streaming {
+                self.rows[i].streaming = false;
+                if ended_ms > 0 && self.rows[i].created_ms > 0 && ended_ms > self.rows[i].created_ms {
+                    el := ended_ms - self.rows[i].created_ms;
+                    self.rows[i].duration_ms = el;
+                    elapsed = el;
+                }
+                if hide_superseded { self.rows[i].level = 99; }
+                changed = true;
+            }
+        }
+        if changed { self.revision += 1; }
+        elapsed
+    }
+
+    pub fn reconcile_compactions(&mut self, still_compacting: bool) {
+        mut has_run := false;
+        mut run_i: u64 = 0;
+        mut changed := false;
+        for i in self.rows.len() {
+            if self.rows[i].language != "compaction" { continue; }
+            if self.rows[i].status == COMPACT_RUNNING {
+                if has_run {
+                    self.rows[run_i].streaming = false;
+                    self.rows[run_i].level = 99;
+                    changed = true;
+                }
+                has_run = true;
+                run_i = i;
+            } else if has_run {
+                self.rows[run_i].streaming = false;
+                self.rows[run_i].level = 99;
+                e_ms := self.rows[i].created_ms;
+                s_ms := self.rows[run_i].created_ms;
+                if e_ms > 0 && s_ms > 0 && e_ms > s_ms {
+                    self.rows[i].duration_ms = e_ms - s_ms;
+                }
+                has_run = false;
+                changed = true;
+            }
+        }
+        if has_run && !still_compacting {
+            self.rows[run_i].streaming = false;
+            changed = true;
+        }
+        if changed { self.revision += 1; }
+    }
+
     // Copy source bytes, preserving hard breaks but not visual wraps or UI labels.
     pub fn selected(&self, first: u64, start: u64, last: u64, end: u64) -> []u8 {
         lo := self.locate(first);
@@ -922,8 +1005,13 @@ impl Transcript {
                     self.rows[at] = row;
                     self.rows[at].expanded = expanded;
                 } else {
-                    row.created_ms = net_tunnel::wall_ms();
+                    now_ts := net_tunnel::wall_ms();
+                    row.created_ms = now_ts;
                     self.rows.insert(at, row);
+                    if self.rows[at].language == "compaction" && self.rows[at].status != COMPACT_RUNNING {
+                        el := self.settle_running_compactions(now_ts, true);
+                        if self.rows[at].duration_ms == 0 && el > 0 { self.rows[at].duration_ms = el; }
+                    }
                 }
                 if !commit && self.rows[at].language == "result" && self.rows[at].text.starts_with("Running · ") { self.running = id; }
                 self.revision += 1;

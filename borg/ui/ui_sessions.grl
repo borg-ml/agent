@@ -139,6 +139,7 @@ pub struct Browser {
     pub online: bool = false,
     pub live: bool = false,
     pub running: bool = false,
+    pub compacting: bool = false,
     pub turn_state: u16 = 0,
     pub running_since_ms: u64 = 0,
     pub model: string = "".to_string(),
@@ -575,6 +576,7 @@ impl Browser {
         self.know_turn = false;
         self.turn_state = 0;
         self.running = false;
+        self.compacting = false;
         self.running_since_ms = 0;
         // Seed model/effort/state from cached team roster if available
         for ag in &self.team {
@@ -1610,7 +1612,18 @@ impl Browser {
             self.dirty = true;
         } else if kind == "session.compact" {
             self.status_due = 0;
-            self.toast("Context compacted");
+            mut did_compact := true;
+            if Some(res) := doc.get("result") {
+                if Some(cv) := res.get("compacted") {
+                    did_compact = cv.as_bool() ?? true;
+                }
+            }
+            if !did_compact {
+                self.compacting = false;
+                self.toast("Nothing to compact yet");
+            } else {
+                self.toast("Context compacted");
+            }
         } else if kind == "dictation.start" {
             if self.dict_state == 1 {
                 if Some(res) := doc.get("result") {
@@ -1831,6 +1844,7 @@ impl Browser {
         self.know_turn = false;
         row_st := self.rows[self.cursor].state;
         self.turn_state = row_st;
+        self.compacting = false;
         self.running = row_st >= borg_proto::TURN_STATE_QUEUED && row_st <= borg_proto::TURN_STATE_CANCELLING;
         self.running_since_ms = if self.running {
             u := self.rows[self.cursor].updated_ms;
@@ -2034,8 +2048,22 @@ impl Browser {
                     self.turn_state = e.state.u16();
                     was_running := self.running;
                     self.running = e.state >= borg_proto::TURN_STATE_QUEUED.u32() && e.state <= borg_proto::TURN_STATE_CANCELLING.u32();
-                    if self.running && !was_running { self.running_since_ms = net_tunnel::wall_ms(); }
-                    else if !self.running { self.running_since_ms = 0; }
+                    mut ts_detail := "".to_string();
+                    if e.capnp_len > 0 {
+                        raw_ts := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
+                        if Ok(tm) := borg_proto::Message::parse(&raw_ts) {
+                            ts_detail = borg_proto::TurnStateChanged::root(&tm).detail().to_string();
+                        }
+                    }
+                    if self.running {
+                        if !was_running { self.running_since_ms = net_tunnel::wall_ms(); }
+                        if ts_detail == "compacting" { self.compacting = true; }
+                        else if ts_detail != "pending_updated" { self.compacting = false; }
+                    } else {
+                        self.running_since_ms = 0;
+                        self.compacting = false;
+                        self.transcript.settle_running_compactions(net_tunnel::wall_ms(), false);
+                    }
                     if !self.focused_subagent { self.root_running = self.running; }
                     self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::SessionSummary.u32() {
@@ -2050,7 +2078,10 @@ impl Browser {
                 } else if e.type == ffi_client::BorgEventType::SyncState.u32() && e.session_id == self.active.bytes {
                     self.live = e.state == ffi_client::BorgSyncState::Live.u32();
                     if !self.live { self.cancel_review(); }
-                    if self.live && !self.transcript.load(c, &self.active) { return false; }
+                    if self.live {
+                        if !self.transcript.load(c, &self.active) { return false; }
+                        self.transcript.reconcile_compactions(self.running && self.compacting);
+                    }
                     self.dirty = true;
                 } else if self.live && e.session_id == self.active.bytes {
                     before := self.transcript.revision;
