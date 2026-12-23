@@ -4,6 +4,8 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.8)
+- `borg-ui` no longer restarts itself when an update is installed. A "Restart UI" button appears instead, and clicking it brings back the open thread and typed prompt.
+- The status row counts open to-dos ("2 to-dos") instead of "plan 4/6", and hides the count once all are done.
 - An action parked in `await_watchers` or `wait_agent` is marked as waiting again, and so is its group in `borg-ui`. The daemon tried to mark it while the action was briefly off its list, so it kept showing as running.
 - `borg-ui` shows a turn blocked on subagents or watchers as a calm "waiting", like an idle session parked on them, instead of "running" with a timer and shimmer. Waiting actions lose their spinner, interrupting shows "stopping", and a waiting turn can still be interrupted.
 - A tool call that is fully written but held behind an earlier one says "Queued" instead of "Generating", in the TUI and `borg-ui`.

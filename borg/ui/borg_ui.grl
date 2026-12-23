@@ -188,6 +188,19 @@ fn draw_wrapped_preview(w: &mut ui_window::Window, x: i64, y0: i64, max_w: i64, 
     y
 }
 
+// A newer borg-ui is installed. It takes over when this is clicked, never on its own.
+fn draw_restart(w: &mut ui_window::Window, right: i64, y: i64) -> ui_geometry::Rect {
+    label := "Restart UI";
+    lw := w.label_width(label, 12.5, 580.0) ?? 62;
+    r := rect(right - lw - 24, y, lw + 24, 28);
+    (px, py) := w.pointer_pos();
+    hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
+    w.pill(r, 0x5be082, if hov { 0.28 } else { 0.16 }, 0x2ea054, if hov { 0.18 } else { 0.10 }, 0x8ef5ad, if hov { 0.65 } else { 0.42 });
+    w.label(r.x + 12, r.y + 18, lw + 4, label, 0xebfff1, 12.5, 580.0);
+    w.describe(.Button, "Restart UI to finish updating", "", false, r.x, r.y, r.w, r.h);
+    r
+}
+
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
     settings: &mut ui_settings::Settings, keys: ui_switch::Keys, first: u64, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64) -> ui_rows::View {
     width := w.width;
@@ -494,7 +507,6 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         hc := w.is_contrast();
         settings.paint(w, app, hc);
     }
-    w.present();
     list
 }
 
@@ -672,7 +684,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     boot_stamp := ui_window::exe_stamp();
     boot_ns := ui_window::ticks();
     mut last_stamp_ns := boot_ns;
-    mut last_input_ns := boot_ns;
     mut update_ready := false;
     mut restore := load_hot_restore();
     mut reading := false;
@@ -750,17 +761,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 update_ready = true;
                 app.dirty = true;
             }
-        }
-        if update_ready && now_hot_ns.saturating_sub(boot_ns) > 5_000_000_000
-            && now_hot_ns.saturating_sub(last_input_ns) > 900_000_000
-            && !selecting && !reader.dragging && !reader.sb_dragging && !w.picking()
-            && app.dict_state == 0 && !terminal.busy() && !editing
-            && (!reading || drafts.len() == 0 || !drafts[draft].has_image()) {
-            dtxt: &[u8] = if reading && draft < drafts.len() { drafts[draft].text() } else { b"" };
-            dcar: u64 = if reading && draft < drafts.len() { drafts[draft].caret() } else { 0 };
-            rpath := save_hot_restore(reading, app, dtxt, dcar, settings.open, team_pop.pinned);
-            w.close();
-            ui_window::reexec(&rpath);
         }
         // Retire the saved draft on receipt, even if the editor is hidden.
         if reading && !app.active.is_nil() && (draft >= drafts.len() || !drafts[draft].matches(&app.active)) {
@@ -951,17 +951,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 hdr_review_rect = rect(0, 0, 0, 0);
                 hdr_reload_rect = rect(0, 0, 0, 0);
 
-                // Deferred hot-reload pill when a newer binary is on disk while busy
-                if update_ready && right_cursor > hdr_r.x + hdr_r.w + 90 {
-                    rlbl := "Reload";
-                    rlw := (w.label_width(rlbl, 12.5, 580.0) ?? 44) + 24;
-                    rx0 := right_cursor - rlw;
-                    hdr_reload_rect = rect(rx0, 16, rlw, 28);
-                    hov_rel := has_ptr && ui_geometry::contains(hdr_reload_rect, px.i64(), py.i64());
-                    w.pill(hdr_reload_rect, 0x5be082, if hov_rel { 0.28 } else { 0.16 }, 0x2ea054, if hov_rel { 0.18 } else { 0.10 }, 0x8ef5ad, if hov_rel { 0.65 } else { 0.42 });
-                    w.label(rx0 + 12, 34, rlw - 16, rlbl, 0xebfff1, 12.5, 580.0);
-                    w.describe(.Button, "Reload updated Borg UI", "", false, rx0, 16, rlw, 28);
-                    right_cursor = rx0 - 8;
+                if update_ready {
+                    hdr_reload_rect = draw_restart(w, right_cursor, 16);
+                    right_cursor = hdr_reload_rect.x - 8;
                 }
 
                 // Exceptional connection state pill only when disconnected / syncing / closing
@@ -1027,7 +1019,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         settings.paint(w, app, hc);
                 }
                 if w.present() { terminal.resume_chat(); }
-            } else { list = draw(w, app, &mut search, &mut settings, keys, list.first, glow_state, &mut list_sel_y, dt); }
+            } else {
+                list = draw(w, app, &mut search, &mut settings, keys, list.first, glow_state, &mut list_sel_y, dt);
+                corner_x := w.width - 16;
+                corner_y := w.height - 40;
+                hdr_reload_rect = if update_ready && !settings.open { draw_restart(w, corner_x, corner_y) } else { rect(0, 0, 0, 0) };
+                w.present();
+            }
             app.dirty = false;
         }
         // Keep animations silky at 60fps ONLY while actively settling, 0% CPU when idle!
@@ -1058,6 +1056,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             else if anim_active { app.wait_ms().min(14) }
             else if pulse_anim { app.wait_ms().min(33) }
             else if spinner_anim { app.wait_ms().min(16) }
+            else if !update_ready { app.wait_ms().min(2000) } // keep looking for an installed update
             else { app.wait_ms() };
         if (pulse_anim || spinner_anim) && !app.dirty { app.dirty = true; }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
@@ -1077,7 +1076,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if w.dialog_event(&e) { continue; }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 { w.cursor(.Default); }
-        if e.kind == 0x300 || e.kind == 0x302 || e.kind == 0x303 || e.kind == 0x401 || e.kind == 0x403 { last_input_ns = ui_window::ticks(); }
         if terminal.visible && e.kind == 0x400 && (e.code & 1) == 0 { terminal.select(w, &mut e); }
         if e.kind == 0x400 && (e.code & 1) == 0 && !selecting && !reader.dragging && !reader.sb_dragging {
             if e.device == u32::MAX || !w.coordinates(&mut e) { continue; }
@@ -1117,6 +1115,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     else if !search.open && set_r.w > 0 && ui_geometry::contains(set_r, x, y) { shape = .Hand; hkey = 303; }
                     else if !search.open && app.online && acc_r.w > 0 && ui_geometry::contains(acc_r, x, y) { shape = .Hand; hkey = 304; }
                     else if !search.open && app.online && ui_geometry::contains(new_button(w.width), x, y) { shape = .Hand; hkey = 305; }
+                    else if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, x, y) { shape = .Hand; hkey = 8002; }
                     else if y > 62 {
                         if Some(ri) := ui_rows::hit(list, x, y) { shape = .Hand; hkey = 1000 + ri; }
                     }
@@ -1833,6 +1832,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, cx, cy) {
+                    if draft < drafts.len() && drafts[draft].has_image() {
+                        app.toast("Send or remove the attached image first");
+                        app.dirty = true;
+                        continue;
+                    }
                     dtxt := if draft < drafts.len() { drafts[draft].text() } else { b"" };
                     dcar: u64 = if draft < drafts.len() { drafts[draft].caret() } else { 0 };
                     rpath := save_hot_restore(reading, app, dtxt, dcar, settings.open, team_pop.pinned);
@@ -2108,6 +2112,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.open_accounts();
                 w.typing(false);
                 app.dirty = true;
+            } else if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, cx, cy) {
+                rpath := save_hot_restore(false, app, b"", 0, settings.open, false);
+                w.close();
+                ui_window::reexec(&rpath);
             } else if ui_geometry::contains(new_button(w.width), cx, cy) {
                 if app.online && !app.creating { app.create(); app.dirty = true; }
             } else if Some(i) := ui_rows::hit(list, cx, cy) {
