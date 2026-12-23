@@ -1,4 +1,6 @@
 module ui_window;
+use borg_alert;
+use ffi_client;
 use strings;
 use ffi_media;
 use ui_geometry;
@@ -36,6 +38,9 @@ extern "C" lib "grail_wl" fn gui_wl_pixel_width(w: u64) -> u32;
 extern "C" lib "grail_wl" fn gui_wl_pixel_height(w: u64) -> u32;
 extern "C" lib "grail_wl" fn gui_wl_scale(w: u64) -> f32;
 extern "C" lib "grail_wl" fn gui_wl_focused(w: u64) -> i32;
+@if target.os == .windows {
+    extern "C" lib "grail_wl" fn gui_wl_alert(w: u64, title: CPtr, body: CPtr, sound: i32);
+}
 extern "C" lib "grail_wl" fn gui_wl_pointer_x(w: u64) -> f32;
 extern "C" lib "grail_wl" fn gui_wl_pointer_y(w: u64) -> f32;
 extern "C" lib "grail_wl" fn gui_wl_last_text(w: u64) -> CStr;
@@ -838,7 +843,7 @@ impl Window {
         (px, py) := self.pointer_pos();
         hov := px > 0.0 && py > 0.0 && ui_geometry::contains(r, px.i64(), py.i64());
         self.glass_opacity = shown.f32();
-        self.glass(r, r.h.f64() * 0.5, 2.0, ui_glass::dock(), px, py, if hov { 0.45 } else { 0.0 });
+        self.glass(r, r.h.f64() * 0.5, 2.0, ui_glass::pill(), px, py, if hov { 0.45 } else { 0.0 });
         self.glass_opacity = 1.0;
         self.layer = 1;
         inner := ui_geometry::Rect { x: r.x + 2, y: r.y + 2, w: r.w - 4, h: r.h - 4 };
@@ -1534,6 +1539,24 @@ impl Window {
 
     pub fn fresh_key(&self, e: &Event, after: u64) -> bool {
         (e.y.to_bits() & 0xfc3) == 0 && self.focused_key(e, after)
+    }
+
+    // Tells the user work has stopped, as the two Notifications settings ask.
+    pub fn alert(&self, title: &str, body: &str, notify: u64, sound: u64) {
+        focused := unsafe { gui_wl_focused(self.wl) != 0 };
+        show := borg_alert::wanted(notify, focused);
+        chime := borg_alert::wanted(sound, focused);
+        @if target.os == .windows {
+            if show || chime {
+                t := ffi_client::cstring(if show { title.bytes() } else { b"" });
+                b := ffi_client::cstring(body.bytes());
+                unsafe { gui_wl_alert(self.wl, t.cptr(), b.cptr(), if chime { 1 } else { 0 }); }
+            }
+        }
+        @if target.os != .windows {
+            if show { _ := borg_alert::notify(title, body); }
+            if chime { borg_alert::chime(); }
+        }
     }
 
     pub fn focused_key(&self, e: &Event, after: u64) -> bool {

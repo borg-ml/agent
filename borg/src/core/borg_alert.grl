@@ -1,0 +1,43 @@
+module borg_alert;
+use process;
+
+// How long work must stay stopped before it counts: a goal or a queued prompt starts the next
+// turn at once, and the watcher count needs a moment to arrive.
+pub const SETTLE_MS: u64 = 1500;
+
+// `policy` is the off / unfocused / always setting.
+pub fn wanted(policy: u64, focused: bool) -> bool {
+    policy == 2 || (policy == 1 && !focused)
+}
+
+@if target.os != .windows {
+    // Over SSH the desktop and speakers are the wrong ones.
+    // The shell detaches the program, so nothing waits for it and no zombie is left.
+    fn detach(script: &str, title: &str, body: &str) -> bool {
+        argv := [][]u8[b"/bin/sh".to_vec(), b"-c".to_vec(), f"[ -z \"$SSH_CONNECTION$SSH_TTY\" ] || exit 1; {script}".bytes().to_vec(), b"borg".to_vec(), title.bytes().to_vec(), body.bytes().to_vec()];
+        out := process::run(&argv) ?? return false;
+        out.succeeded()
+    }
+}
+
+// False when this machine's desktop cannot be reached (SSH, no service); a terminal can still
+// ask its own emulator.
+pub fn notify(title: &str, body: &str) -> bool {
+    mut sent := false;
+    @if target.os == .linux {
+        sent = detach("[ -n \"$DBUS_SESSION_BUS_ADDRESS\" ] && command -v notify-send >/dev/null || exit 1; notify-send --app-name=Borg --icon=borg-ui --hint=boolean:suppress-sound:true -- \"$1\" \"$2\" >/dev/null 2>&1 </dev/null &", title, body);
+    }
+    @if target.os == .macos {
+        sent = detach("/usr/bin/osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 1 of a)' -e 'end run' -- \"$1\" \"$2\" >/dev/null 2>&1 </dev/null &", title, body);
+    }
+    sent
+}
+
+pub fn chime() {
+    @if target.os == .linux {
+        _ := detach("s=/usr/share/sounds/freedesktop/stereo/complete.oga; { canberra-gtk-play --id complete --volume=-12.0 || paplay --volume=16384 $s || pw-play --volume=0.25 $s; } >/dev/null 2>&1 </dev/null &", "", "");
+    }
+    @if target.os == .macos {
+        _ := detach("/usr/bin/afplay -v 0.25 /System/Library/Sounds/Glass.aiff >/dev/null 2>&1 </dev/null &", "", "");
+    }
+}

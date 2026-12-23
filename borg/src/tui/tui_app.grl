@@ -4,6 +4,7 @@ use bytes;
 use strings;
 use process;
 use fs;
+use borg_alert;
 use borg_paths;
 use borg_config;
 use borg_types;
@@ -2047,6 +2048,8 @@ pub struct AppController {
     context_target: ContextTarget?,
     next_context_ms: u64,
     quota_poll_ms: u64,
+    window_focused: bool,
+    alert_due_ms: u64,
     // Avoid spamming `models.refresh` before a reply returns.
     catalog_refresh_sent: bool,
     local_catalog_path: []u8,
@@ -2205,6 +2208,8 @@ impl AppController {
             context_target: None,
             next_context_ms: 0,
             quota_poll_ms: 0,
+            window_focused: true,
+            alert_due_ms: 0,
             catalog_refresh_sent: false,
             local_catalog_path: []u8(),
             pending_default_model: []u8(),
@@ -5356,6 +5361,7 @@ impl AppController {
             },
             .Resize(sz) => { self.resize(sz.cols, sz.rows); },
             .Focus(gained) => {
+                self.window_focused = gained;
                 if gained {
                     self.focus_dirty = true;
                 }
@@ -8182,6 +8188,10 @@ impl AppController {
                 self.call_rpc("usage.fetch", "{\"compare\":true}");
             }
         }
+        if (self.alert_due_ms != 0) && (now_ms >= self.alert_due_ms) {
+            self.alert_due_ms = 0;
+            self.alert_stopped();
+        }
         if (now_ms >= self.next_context_ms) && self.needs_context_update() {
             self.next_context_ms = now_ms + 2000;
             if !self.rpc_pending("settings.context") && !self.rpc_pending("settings.get") {
@@ -10789,6 +10799,11 @@ impl AppController {
             }
         }
         self.model.turn_active = now_active;
+        if now_active {
+            self.alert_due_ms = 0;
+        } else if was && !self.model.focused_subagent && ((state == borg_proto::TURN_STATE_COMPLETED) || (state == borg_proto::TURN_STATE_FAILED)) {
+            self.alert_due_ms = self.now_ms + borg_alert::SETTLE_MS;
+        }
         if now_active && !was {
             self.next_context_ms = 0;
             self.model.turn_started_ms = self.now_ms;
@@ -10813,6 +10828,26 @@ impl AppController {
         keep_pulse := now_active || self.any_running();
         self.state.set_streaming(keep_pulse);
         self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_COMPOSER);
+    }
+
+    // The turn ended and no other began. Work parked on a watcher or a subagent resumes on its own.
+    fn alert_stopped(&mut self) {
+        if self.model.turn_active || (self.model.watches_count > 0) || (self.model.shells_count > 0) {
+            return;
+        }
+        for t in &self.model.team {
+            if !t.is_root && t.is_working() { return; }
+        }
+        notify := borg_alert::wanted(self.model.settings.values.notifications, self.window_focused);
+        if notify {
+            title := if self.model.header.title.len() != 0 { self.model.header.title.to_text_lossy() } else { "Borg".to_string() };
+            body := if self.turn_state == borg_proto::TURN_STATE_FAILED { "Stopped with an error" } else { "Finished working" };
+            if !borg_alert::notify(&title, body) {
+                // The terminal may still show it; OSC 9 is the widely supported form.
+                self.clipboard.append(f"\x1b]9;Borg: {body}\x1b\\".bytes());
+            }
+        }
+        if borg_alert::wanted(self.model.settings.values.sound, self.window_focused) { borg_alert::chime(); }
     }
 
     fn apply_tree_delta(&mut self, capnp: &[u8]) {
@@ -11584,6 +11619,7 @@ impl AppController {
         mut due := self.state.pulse.next_wake_ms(now_ms, self.animate_child_spinner()) ?? never;
         if self.needs_context_update() { due = due.min(self.next_context_ms); }
         if self.quota_poll_ms != 0 { due = due.min(self.quota_poll_ms); }
+        if self.alert_due_ms != 0 { due = due.min(self.alert_due_ms); }
         if self.cell.deadline != 0 { due = due.min(self.cell.deadline); }
         if self.viewer.delay() != never { due = due.min(now_ms + self.viewer.delay()); }
         if self.wheel.is_active() {

@@ -4,6 +4,10 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.9)
+- Borg tells you when work has stopped: a desktop notification with the session's title, and an optional chime, as Settings → Notifications asks (by default, a notification while its window is unfocused). It stays quiet while a session waits on subagents, shells or watchers and when the next turn starts at once. Works in `borg-ui` and the TUI, which falls back to the terminal's own notification over SSH.
+- Fixed `borg-ui` hanging on "Creating…" for a new session once the session list had loaded.
+- `borg-ui` applies saved preferences (notifications, sound, animations and others) from the first session opened, not only after the model picker.
+- Softer rims and shadows on `borg-ui`'s glass, most of all on small floating controls.
 - The `borg-ui` Sessions screen matches the chat: floating glass controls instead of a full-width bar, a glass selection, compact two-line rows without dividers, and an unboxed preview. Restart UI sits at its top right when there is room.
 - `borg-ui`'s notices, Restart UI, Jump to bottom, connection and Review pills fade and slide in; notices, Restart UI and Jump to bottom also fade out. Reduced motion turns this off, and a notice no longer nudges the transcript up.
 

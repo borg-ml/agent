@@ -605,7 +605,8 @@ fn idle_and_redraw(st: &mut Stats) {
     check(st, "streamed markdown renders", find_row(&app, "Hello world").is_some() && find_row(&app, "◌ responding").is_some());
     app.ingest(&turn_event(&sid(), tui_widgets::TURN_COMPLETED));
     frame(&mut app, 30900);
-    check(st, "turn done: pulse off, idle again", !app.state.pulse.is_active() && (app.next_timeout(31000) == -1) && find_row(&app, "◌ responding").is_none());
+    app.tick(33000);
+    check(st, "turn done: pulse off, idle again", !app.state.pulse.is_active() && (app.next_timeout(33000) == -1) && find_row(&app, "◌ responding").is_none());
     check(st, "after the turn zero bytes", frame(&mut app, 31000).len() == 0);
 }
 

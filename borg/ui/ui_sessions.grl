@@ -6,6 +6,7 @@ use ui_goal;
 use ui_team;
 use fs;
 use json;
+use borg_alert;
 use borg_paths;
 use borg_proto;
 use borg_types;
@@ -183,6 +184,9 @@ pub struct Browser {
     pub dict_since_ms: u64 = 0,
     pub notice: string = "".to_string(),
     pub notice_until_ms: u64 = 0,
+    alert_due_ms: u64 = 0,
+    prefs_loaded: bool = false,
+    alert_failed: bool = false,
     calls: []ControlCall = [],
     last_tick_s: u64 = 0,
     pub billing: string,
@@ -434,6 +438,16 @@ impl Browser {
         if self.queued(rc, &cmd, false) { self.approvals.remove(i); }
     }
 
+    // The body of a notification once the open session's work has stopped: its turn ended, no
+    // other began, and nothing it is parked on will resume it.
+    pub fn take_alert(&mut self) -> string? {
+        if self.alert_due_ms == 0 || net_tunnel::now_ms() < self.alert_due_ms { return None; }
+        self.alert_due_ms = 0;
+        if self.running || self.shells_count > 0 || self.watches_count > 0 || self.transcript.has_background_tool() { return None; }
+        for a in &self.team { if !a.is_root && ui_team::is_working(a) { return None; } }
+        Some(if self.alert_failed { "Stopped with an error".to_string() } else { "Finished working".to_string() })
+    }
+
     pub fn toast(&mut self, msg: &str) {
         self.notice = msg.to_string();
         self.notice_until_ms = net_tunnel::now_ms() + 2600;
@@ -678,6 +692,7 @@ impl Browser {
         self.plan_steps.clear();
         self.plan_done = 0;
         self.plan_hydrated = false;
+        self.alert_due_ms = 0;
         self.shells_count = 0;
         self.watches_count = 0;
         self.shells.clear();
@@ -1987,6 +2002,7 @@ impl Browser {
             return;
         }
         if kind == "settings.get" || kind == "models.refresh" {
+            if kind == "settings.get" { self.apply_status(&doc); }
             if Some(res) := doc.get("result") { self.apply_models(res); }
             // A daemon that never fetched the provider catalogs is asked to, once.
             if self.catalog_ms == 0 && !self.catalog_asked {
@@ -2393,7 +2409,7 @@ impl Browser {
                     }
                 }
                 // Sessions opened and never used say nothing in the list.
-                if self.list_loaded && item.title == "New session" && item.prompt.len() == 0 && item.response.len() == 0 && !id.eq(&self.active) { continue; }
+                if self.list_loaded && item.title == "New session" && item.prompt.len() == 0 && item.response.len() == 0 && !id.eq(&self.active) && !(self.creating && id.bytes == self.command) { continue; }
                 if id.eq(&selected) { self.cursor = self.rows.len(); }
                 if id.eq(&self.active) {
                     if item.model.len() > 0 && self.model.len() == 0 { self.model = item.model.to_string(); }
@@ -2563,6 +2579,11 @@ impl Browser {
                     self.turn_state = e.state.u16();
                     was_running := self.running;
                     self.running = e.state >= borg_proto::TURN_STATE_QUEUED.u32() && e.state <= borg_proto::TURN_STATE_CANCELLING.u32();
+                    self.alert_failed = self.turn_state == borg_proto::TURN_STATE_FAILED;
+                    if self.running { self.alert_due_ms = 0; }
+                    else if was_running && self.live && !self.focused_subagent && (self.alert_failed || self.turn_state == borg_proto::TURN_STATE_COMPLETED) {
+                        self.alert_due_ms = net_tunnel::now_ms() + borg_alert::SETTLE_MS;
+                    }
                     mut ts_detail := "".to_string();
                     if e.capnp_len > 0 {
                         raw_ts := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
@@ -2594,6 +2615,8 @@ impl Browser {
                     self.live = e.state == ffi_client::BorgSyncState::Live.u32();
                     if !self.live { self.cancel_review(); }
                     if self.live {
+                        // The status poll leaves out saved preferences (notifications, animations).
+                        if !self.prefs_loaded { self.prefs_loaded = true; self.refresh_catalog(); }
                         if !self.transcript.load(c, &self.active) { return false; }
                         self.transcript.reconcile_compactions(self.running && self.compacting);
                         self.sync_plan_from_transcript();
