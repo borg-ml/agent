@@ -622,9 +622,18 @@ impl Composer {
     }
 
     pub fn text(&self) -> &[u8] { self.editor.text() }
+    pub fn caret(&self) -> u64 { self.editor.caret() }
     pub fn has_image(&self) -> bool { self.image.bytes.len() != 0 }
     pub fn restore(&mut self, bytes: &[u8]) {
         self.rejected = !self.editor.insert(bytes);
+        self.editor.history(true);
+    }
+    pub fn restore_at(&mut self, bytes: &[u8], caret: u64) {
+        self.editor.clear();
+        if bytes.len() > 0 {
+            self.rejected = !self.editor.insert(bytes);
+            self.editor.set_caret(caret);
+        }
         self.editor.history(true);
     }
     pub fn matches(&self, id: &borg_types::Uuid) -> bool { self.id.eq(id) }
@@ -1115,9 +1124,9 @@ impl Composer {
             return;
         }
         if ctrl {
-            if (mods & 0xf00) == 0 && (code == 29 || code == 28) {
-                if code == 29 && !shift { self.editor.undo(); }
-                else { self.editor.redo(); }
+            if !alt && (code == 29 || code == 28) {
+                if code == 29 && !shift { _ := self.editor.undo(); }
+                else { _ := self.editor.redo(); }
                 self.rejected = false;
                 return;
             }

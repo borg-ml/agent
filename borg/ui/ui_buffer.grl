@@ -22,7 +22,9 @@ pub struct Buffer {
     pub first: u64 = 0,
     tracking: bool = false,
     past: []Revision = [],
-    future: []Revision = []
+    future: []Revision = [],
+    last_op: u8 = 0,
+    last_op_at: u64 = 0
 }
 
 pub fn singleline(max_bytes: u64) -> Buffer {
@@ -181,6 +183,15 @@ impl Buffer {
         self.first = 0;
         self.past.clear();
         self.future.clear();
+        self.last_op = 0;
+        self.last_op_at = 0;
+    }
+
+    pub fn set_caret(&mut self, pos: u64) {
+        at := ui_type::edit_stop(self.text(), pos.min(self.bytes.len()));
+        self.fixed = at;
+        self.head = at;
+        self.last_op = 0;
     }
 
     pub fn set_text(&mut self, bytes: &[u8]) -> bool {
@@ -231,6 +242,8 @@ impl Buffer {
         self.tracking = enabled;
         self.past.clear();
         self.future.clear();
+        self.last_op = 0;
+        self.last_op_at = 0;
     }
 
     fn swap(&mut self, revision: Revision) -> Revision {
@@ -246,6 +259,7 @@ impl Buffer {
         old := self.past.pop() ?? return false;
         current := self.swap(old);
         self.future.push(current);
+        self.last_op = 0;
         true
     }
 
@@ -254,34 +268,65 @@ impl Buffer {
         next := self.future.pop() ?? return false;
         current := self.swap(next);
         self.past.push(current);
+        self.last_op = 0;
         true
     }
 
-    fn replace(&mut self, bytes: &[u8], fixed: u64, head: u64) {
+    fn replace_op(&mut self, bytes: &[u8], fixed: u64, head: u64, op_kind: u8) {
         next := self.splice(bytes);
         if self.tracking {
             self.future.clear();
-            hist_cap: u64 = if next.len() > 262144 { 8 } else { 32 };
-            while self.past.len() >= hist_cap { self.past.remove(0); }
-            self.past.push(Revision { bytes: mem::replace(&mut self.bytes, next), fixed, head, first: self.first });
+            coalesce := op_kind != 0 && self.last_op == op_kind && self.past.len() > 0
+                && fixed == head && self.last_op_at == head;
+            if coalesce {
+                self.bytes = next;
+            } else {
+                hist_cap: u64 = if next.len() > 262144 { 16 } else if next.len() > 65536 { 64 } else { 256 };
+                while self.past.len() >= hist_cap { self.past.remove(0); }
+                self.past.push(Revision { bytes: mem::replace(&mut self.bytes, next), fixed, head, first: self.first });
+            }
         } else {
             self.bytes = next;
         }
         self.head = ui_type::edit_stop(self.text(), self.fixed.min(self.head) + bytes.len());
         self.fixed = self.head;
+        self.last_op = op_kind;
+        self.last_op_at = self.head;
         self.cancel();
+    }
+
+    fn replace(&mut self, bytes: &[u8], fixed: u64, head: u64) {
+        self.replace_op(bytes, fixed, head, 0);
+    }
+
+    fn insert_op_kind(bytes: &[u8], had_sel: bool) -> u8 {
+        if had_sel || bytes.len() == 0 || bytes.len() > 4 { return 0; }
+        if bytes.len() == 1 {
+            c := byte_word_class(bytes[0]);
+            if c == 1 { return 1; }
+            if bytes[0] == 32 { return 2; }
+            return 0;
+        }
+        // Multi-byte single UTF-8 character
+        if bytes[0] >= 192 {
+            mut cont: u64 = 1;
+            while cont < bytes.len() && (bytes[cont] & 192) == 128 { cont += 1; }
+            if cont == bytes.len() { return 1; }
+        }
+        0
     }
 
     pub fn insert(&mut self, bytes: &[u8]) -> bool {
         if bytes.len() == 0 { return false; }
+        had_sel := self.fixed != self.head;
         if self.multiline {
             norm := normalize_multiline(bytes);
             if !self.accepts_clean(&norm) { return false; }
-            self.replace(&norm, self.fixed, self.head);
+            self.replace_op(&norm, self.fixed, self.head, Buffer::insert_op_kind(&norm, had_sel));
             return true;
         }
         if !self.accepts_clean(bytes) { return false; }
-        self.replace(bytes, self.fixed, self.head);
+        self.replace_op(bytes, self.fixed, self.head, Buffer::insert_op_kind(bytes, had_sel));
         true
     }
 
@@ -295,6 +340,7 @@ impl Buffer {
     fn place(&mut self, at: u64, extend: bool) {
         self.head = at;
         if !extend { self.fixed = at; }
+        self.last_op = 0;
     }
 
     pub fn click(&mut self, line: &ui_type::Line, x: f64, extend: bool) {
@@ -373,7 +419,8 @@ impl Buffer {
                 return;
             }
         }
-        self.replace("", fixed, head);
+        op: u8 = if !forward && fixed == head { 3 } else { 0 };
+        self.replace_op("", fixed, head, op);
     }
 
     pub fn select_word(&mut self, line: &ui_type::Line, x: f64) {

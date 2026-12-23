@@ -2866,12 +2866,7 @@ impl Reader {
                     track_h := (box_y1 - body_y0 - 4).max(24);
                     track_y := body_y0 + 2;
                     track_x := left + width - 3;
-                    if goff > 0 {
-                        w.fill_alpha(ui_geometry::Rect { x: left + 10, y: body_y0, w: width - 18, h: 1 }, 0xffffff, 0.025);
-                    }
-                    if goff + gvis < gtot {
-                        w.fill_alpha(ui_geometry::Rect { x: left + 10, y: box_y1 - 1, w: width - 18, h: 1 }, 0xffffff, 0.025);
-                    }
+                    // Keep the scrollable action box borderless (right-edge thumb indicates scroll offset)
                     w.card(ui_geometry::Rect { x: track_x, y: track_y, w: 3, h: track_h }, 1.5, 2.0, 0.0,
                         0xffffff, if ghov { 0.055 } else { 0.028 }, 0xffffff, if ghov { 0.055 } else { 0.028 }, 0, 0.0);
                     th := ((track_h.f64() * gvis.f64() / gtot.f64()).round().i64()).max(18).min(track_h);

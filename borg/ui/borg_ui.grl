@@ -552,41 +552,50 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     cell.edit(app, block)
 }
 
+extern "C" lib "c" fn getpid() -> i32;
+extern "C" lib "c" fn unsetenv(name: CStr) -> i32;
+
 struct HotRestore {
     pending: bool = false,
+    deadline_ns: u64 = 0,
     reading: bool = false,
     active_hex: string = "".to_string(),
     root_hex: string = "".to_string(),
     subagent: bool = false,
     agent_name: string = "".to_string(),
     draft: string = "".to_string(),
+    caret: u64 = 0,
     settings_open: bool = false,
     team_pinned: bool = false
 }
 
 fn restore_file_path() -> string {
+    pid := unsafe { getpid() };
     rt := host::env("XDG_RUNTIME_DIR");
     if rt.len() > 0 {
         rts := rt.to_text_lossy();
-        return f"{rts}/borg-ui-restore.json";
+        return f"{rts}/borg-ui-restore-{pid}.json";
     }
-    "/tmp/borg-ui-restore.json".to_string()
+    f"/tmp/borg-ui-restore-{pid}.json"
 }
 
 fn load_hot_restore() -> HotRestore {
     mut out := HotRestore { .. };
     path := host::env("BORG_UI_RESTORE");
     if path.len() == 0 { return out; }
+    _ := unsafe { unsetenv(b"BORG_UI_RESTORE\0".cstr()) };
     bytes := fs::read(&path) ?? return out;
     fs::remove_file(&path) ?? ();
     Ok(doc) := json::parse(&bytes) else { return out; };
     out.pending = true;
+    out.deadline_ns = ui_window::ticks() + 8_000_000_000;
     if Some(v) := doc.get("reading") { out.reading = v.as_bool() ?? false; }
     if Some(v) := doc.get("active") { if Some(s) := v.as_str() { out.active_hex = s.to_string(); } }
     if Some(v) := doc.get("root") { if Some(s) := v.as_str() { out.root_hex = s.to_string(); } }
     if Some(v) := doc.get("subagent") { out.subagent = v.as_bool() ?? false; }
     if Some(v) := doc.get("agent_name") { if Some(s) := v.as_str() { out.agent_name = s.to_string(); } }
     if Some(v) := doc.get("draft") { if Some(s) := v.as_str() { out.draft = s.to_string(); } }
+    if Some(v) := doc.get("caret") { if Some(n) := v.as_i64() { if n > 0 { out.caret = n.u64(); } } }
     if Some(v) := doc.get("settings_open") { out.settings_open = v.as_bool() ?? false; }
     if Some(v) := doc.get("team_pinned") { out.team_pinned = v.as_bool() ?? false; }
     out
@@ -596,6 +605,7 @@ fn save_hot_restore(
     reading: bool,
     app: &ui_sessions::Browser,
     draft_text: &[u8],
+    caret: u64,
     settings_open: bool,
     team_pinned: bool
 ) -> string {
@@ -609,6 +619,7 @@ fn save_hot_restore(
         json::Member { key: "subagent".to_string(), value: json::Value::Bool(app.focused_subagent) },
         json::Member { key: "agent_name".to_string(), value: json::Value::Str(app.focused_agent_name.to_string()) },
         json::Member { key: "draft".to_string(), value: json::Value::Str(draft_text.to_text_lossy()) },
+        json::Member { key: "caret".to_string(), value: json::Value::Int(caret.i64()) },
         json::Member { key: "settings_open".to_string(), value: json::Value::Bool(settings_open) },
         json::Member { key: "team_pinned".to_string(), value: json::Value::Bool(team_pinned) }
     ]);
@@ -710,12 +721,17 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if !editing && cell.runtime.len() != 0 { cell = ui_composer::new(borg_types::Uuid::nil()); }
         if drafts.len() > 0 { store.observe(drafts[draft].text()); }
         if !app.pump() { return false; }
-        // Apply state-preserving hot-reload restore once sessions load
-        if restore.pending && app.online && (app.rows.len() > 0 || !restore.reading) {
-            restore.pending = false;
-            if restore.reading && restore.root_hex.len() > 0 {
+        // Apply state-preserving hot-reload restore once the target session's summary arrives
+        if restore.pending && app.online {
+            if !restore.reading || restore.root_hex.len() == 0 {
+                restore.pending = false;
+                if restore.settings_open { settings.show(app); }
+                app.toast("Borg UI updated");
+                app.dirty = true;
+            } else {
                 rb := ui_team::parse_uuid_bytes(&restore.root_hex);
                 if rb.len() == 16 && app.open_session_by_id(&rb) {
+                    restore.pending = false;
                     reading = true;
                     reader = ui_reading::new();
                     if restore.subagent && restore.active_hex.len() > 0 && restore.active_hex != restore.root_hex {
@@ -729,15 +745,22 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         if drafts[i].matches(&app.active) { draft = i; break; }
                     }
                     if draft == drafts.len() { drafts.push(ui_composer::new(app.active)); }
-                    if restore.draft.len() > 0 && drafts[draft].text().len() == 0 {
-                        drafts[draft].insert_text(&restore.draft);
+                    _ := store.switch(app.active, false);
+                    if restore.draft.len() > 0 {
+                        drafts[draft].restore_at(restore.draft.bytes(), restore.caret);
                     }
                     if restore.team_pinned { team_pop.open_pinned(); }
+                    if restore.settings_open { settings.show(app); }
+                    w.typing(true);
+                    app.toast("Borg UI updated");
+                    app.dirty = true;
+                } else if ui_window::ticks() >= restore.deadline_ns {
+                    restore.pending = false;
+                    if restore.settings_open { settings.show(app); }
+                    app.toast("Borg UI updated");
+                    app.dirty = true;
                 }
             }
-            if restore.settings_open { settings.show(app); }
-            app.toast("Borg UI updated");
-            app.dirty = true;
         }
         // Check once every 1.2s if ~/.local/bin/borg-ui was atomically updated on disk
         now_hot_ns := ui_window::ticks();
@@ -755,7 +778,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             && app.dict_state == 0 && !terminal.busy() && !editing
             && (!reading || drafts.len() == 0 || !drafts[draft].has_image()) {
             dtxt: &[u8] = if reading && draft < drafts.len() { drafts[draft].text() } else { b"" };
-            rpath := save_hot_restore(reading, app, dtxt, settings.open, team_pop.pinned);
+            dcar: u64 = if reading && draft < drafts.len() { drafts[draft].caret() } else { 0 };
+            rpath := save_hot_restore(reading, app, dtxt, dcar, settings.open, team_pop.pinned);
             w.close();
             ui_window::reexec(&rpath);
         }
@@ -1819,6 +1843,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if e.code == 41 && drafts[draft].composing() { drafts[draft].cancel(); }
                 if e.code == 6 && (e.y.to_bits() & 0xc0) != 0 && !drafts[draft].composing() && reader.copy(&app.transcript) { continue; }
                 if e.code == 74 || e.code == 76 || e.code == 77 || e.code == 79 || e.code == 80 || (e.code >= 4 && e.code <= 56) { reader.clear_selection(); }
+                edit_key := e.code == 42 || e.code == 76 || ((mods & 0xc0) != 0 && (e.code == 29 || e.code == 28 || e.code == 25 || e.code == 26 || e.code == 24 || e.code == 14 || e.code == 4 || e.code == 27));
+                if reader.target != 0 && edit_key { reader.target = 0; }
                 if reader.target != 0 && e.code != 55 {
                     if e.code == 6 && (mods & 0xc0) != 0 && reader.visible() {
                         i := app.transcript.locate(reader.target);
@@ -1872,7 +1898,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if hdr_reload_rect.w > 0 && ui_geometry::contains(hdr_reload_rect, cx, cy) {
                     dtxt := if draft < drafts.len() { drafts[draft].text() } else { b"" };
-                    rpath := save_hot_restore(reading, app, dtxt, settings.open, team_pop.pinned);
+                    dcar: u64 = if draft < drafts.len() { drafts[draft].caret() } else { 0 };
+                    rpath := save_hot_restore(reading, app, dtxt, dcar, settings.open, team_pop.pinned);
                     w.close();
                     ui_window::reexec(&rpath);
                 }
