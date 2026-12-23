@@ -654,7 +654,9 @@ impl Window {
         mut prefs := ui_preferences::read();
         if env_truthy("BORG_UI_REDUCED_MOTION") { prefs.reduced = true; }
         reduced_t := env_truthy("BORG_UI_REDUCED_TRANSPARENCY");
-        transparent := !reduced_t && !env_truthy("BORG_UI_OPAQUE") && !env_falsy("BORG_UI_TRANSPARENT");
+        mut transparent := !reduced_t && !env_truthy("BORG_UI_OPAQUE") && !env_falsy("BORG_UI_TRANSPARENT");
+        // A plain Win32 swapchain cannot blend per pixel: translucent edges come out as noise.
+        @if target.os == .windows { transparent = false; }
         unsafe {
             wl := gui_wl_open(b"Borg\0".cstr(), b"borg-ui\0".cstr(), 1120, 740, 480, 360,
                 if transparent { 1 } else { 0 }, 0x120f10);
