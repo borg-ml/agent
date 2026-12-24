@@ -20347,7 +20347,9 @@ impl Daemon {
             self.sessions[si].turn.ran_non_wait_tool = true;
         }
         low_nm := acp_effective_mcp_name(row.name.bytes(), row.title.bytes(), row.raw_input.bytes());
-        if (low_nm == b"send_user_message") || low_nm.ends_with(b"__send_user_message") {
+        // Calls over an MCP bridge (`mcp_borg_agent_*`, `mcp__borg_agent__*`) stay visible as tool calls.
+        mcp_row := (row.name.to_lower().find("mcp").is_some()) || (row.title.to_lower().find("mcp").is_some());
+        if !mcp_row && ((low_nm == b"send_user_message") || low_nm.ends_with(b"__send_user_message")) {
             return;
         }
         self.close_thinking(si);

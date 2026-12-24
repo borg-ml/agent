@@ -463,12 +463,18 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     if block == 0 || app.pending { return false; }
     i := app.transcript.locate(block);
     if i >= app.transcript.len() || app.transcript.view(i).block_id != block { return false; }
-    if app.transcript.view(i).is_inspectable() {
+    inspectable := app.transcript.view(i).is_inspectable();
+    // Settings -> Clicking a tool picks inline expansion or the fullscreen inspector.
+    if inspectable && !app.cfg.tool_click_inline {
         reader.open_tool(block, app.transcript.view(i).is_running_tool());
         return false;
     }
     if app.transcript.toggle(block) {
         reader.focus(block);
+        return false;
+    }
+    if inspectable {
+        reader.open_tool(block, app.transcript.view(i).is_running_tool());
         return false;
     }
     if app.transcript.view(i).image_rows > 1 { app.inspect_image(i); return false; }
@@ -1376,6 +1382,31 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.kind == 0x303 {
                 data := ui_window::input(e);
                 if plan_pop.text_input(&data.bytes) { app.dirty = true; }
+                continue;
+            }
+        }
+        if reading && bg_pop.open() && !search.open && !editing && !picker.open() && !goal_pop.open() && !plan_pop.open() {
+            if e.kind == 0x403 {
+                (mx, my) := w.pointer_pos();
+                delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
+                if bg_pop.wheel(mx.i64(), my.i64(), delta.round().i64()) { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                (handled, cmd) := bg_pop.click(e.x.i64(), e.y.i64(), &app.shells, &app.watchers);
+                if cmd.kind == ui_bg::CMD_INSPECT_SHELL {
+                    i := app.transcript.locate(cmd.block_id);
+                    running := i < app.transcript.len() && app.transcript.view(i).is_running_tool();
+                    reader.open_tool(cmd.block_id, running);
+                } else if cmd.kind == ui_bg::CMD_STOP_WATCHER {
+                    _ := app.stop_watcher(&cmd.watch_id);
+                }
+                if handled { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x300 {
+                // Esc closes the popover here instead of interrupting the turn.
+                if bg_pop.key(e.code) { app.dirty = true; }
                 continue;
             }
         }

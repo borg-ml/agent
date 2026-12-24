@@ -1482,7 +1482,8 @@ pub fn export_entries(m: &Model, width: u64) -> []tui_render::RenderEntry {
 
 // `send_user_message` calls are drawn as their message, not as a call.
 fn is_user_message_call(it: &Item) -> bool {
-    strip_borg_mcp_prefix(&it.label) == "send_user_message"
+    // Only the native tool; calls arriving over an MCP bridge stay visible as tool calls.
+    it.label == "send_user_message"
 }
 
 fn can_show_responding(m: &Model) -> bool {

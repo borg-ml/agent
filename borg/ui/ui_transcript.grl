@@ -958,7 +958,10 @@ pub struct Transcript {
     rows: []Message,
     pub revision: u64 = 0,
     through: u64 = 0,
-    running: u64 = 0
+    running: u64 = 0,
+    // Settings that decide whether a new tool call or reasoning block starts open.
+    pub auto_expand_tools: bool = false,
+    pub auto_expand_thinking: bool = false
 }
 
 impl Transcript {
@@ -1000,6 +1003,7 @@ impl Transcript {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
             if Some(mut row) := cached(b.block_id, &bytes) {
                 row.created_ms = b.created_ms;
+                self.expand_new(&mut row);
                 self.rows.push(row);
                 self.rows[self.rows.len() - 1].index_tail();
                 m := &self.rows[self.rows.len() - 1];
@@ -1022,6 +1026,13 @@ impl Transcript {
     }
 
     pub fn language(&self, i: u64) -> string { self.rows[i].language.to_string() }
+
+    // A new tool call or reasoning block opens when Settings asks for it.
+    fn expand_new(&self, row: &mut Message) {
+        if row.detail.len() == 0 { return; }
+        if row.language == "tool" || row.language == "diff" { row.expanded = self.auto_expand_tools; }
+        else if row.language == "thinking" { row.expanded = self.auto_expand_thinking; }
+    }
 
     pub fn toggle(&mut self, id: u64) -> bool {
         i := self.locate(id);
@@ -1219,6 +1230,7 @@ impl Transcript {
                 } else {
                     now_ts := net_tunnel::wall_ms();
                     row.created_ms = now_ts;
+                    self.expand_new(&mut row);
                     self.rows.insert(at, row);
                     if self.rows[at].language == "compaction" && self.rows[at].status != COMPACT_RUNNING {
                         el := self.settle_running_compactions(now_ts, true);
@@ -1239,6 +1251,15 @@ impl Transcript {
             }
             self.rows[at].text.append(chunk);
             self.rows[at].streaming = true;
+            // The preview comes from the first commit, which may carry only the opening word.
+            if self.rows[at].language == "thinking" {
+                preview := first_line_preview(&self.rows[at].text, 112);
+                mut title := "Reasoning".to_string();
+                if preview.len() > 0 { title.append(&f"  {preview}"); }
+                if self.rows[at].tool_meta.len() > 0 { title.append(&f" · {self.rows[at].tool_meta}"); }
+                self.rows[at].tool_summary = preview;
+                self.rows[at].detail = title;
+            }
             self.revision += 1;
         }
         self.rows[at].index_tail();

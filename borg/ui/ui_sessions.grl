@@ -1906,6 +1906,8 @@ impl Browser {
         if Some(v) := result.get("diff_expansion") { if Some(n) := v.as_i64() { self.cfg.diff_expansion = n.max(0).u64(); } }
         if Some(v) := result.get("auto_expand_tools") { if Some(b) := v.as_bool() { self.cfg.auto_expand_tools = b; } }
         if Some(v) := result.get("auto_expand_thinking") { if Some(b) := v.as_bool() { self.cfg.auto_expand_thinking = b; } }
+        self.transcript.auto_expand_tools = self.cfg.auto_expand_tools;
+        self.transcript.auto_expand_thinking = self.cfg.auto_expand_thinking;
         if Some(v) := result.get("tool_click_inline") { if Some(b) := v.as_bool() { self.cfg.tool_click_inline = b; } }
         if Some(v) := result.get("action_descriptors") { if Some(b) := v.as_bool() { self.cfg.action_descriptors = b; } }
         if Some(v) := result.get("stream_tool_calls") { if Some(b) := v.as_bool() { self.cfg.stream_tool_calls = b; } }
