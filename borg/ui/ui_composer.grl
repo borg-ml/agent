@@ -1200,7 +1200,7 @@ impl Composer {
             }
             if code == 4 { self.editor.select_all(); }
             if code == 6 || code == 27 {
-                ok := ui_window::copy(self.editor.selected());
+                ok := ui_window::clone(self.editor.selected());
                 if code == 27 && ok { self.editor.delete(&self.lines, true); }
             }
             if code == 25 {

@@ -294,10 +294,10 @@ fn store_calls(t: &mut Tally, dir: &str) {
             st.val,
             session.cstr(),
             CPtr::null(),
-            "/root/w3a\0".cstr(),
-            "/tmp\0".cstr(),
-            "claude\0".cstr(),
-            "opus\0".cstr(),
+            "/root/w3a".cstr(),
+            "/tmp".cstr(),
+            "claude".cstr(),
+            "opus".cstr(),
             &mut catalog
         );
         check(t, rc2 == ffi_store::BORG_OK && catalog.val > 0, "upsert_session");
@@ -318,7 +318,7 @@ fn store_calls(t: &mut Tally, dir: &str) {
         mut hex: ffi_store::Sha256Hex;
         check(
             t,
-            ffi_store::borg_store_put_blob(st.val, data, "text/plain\0".cstr(), &mut hex)
+            ffi_store::borg_store_put_blob(st.val, data, "text/plain".cstr(), &mut hex)
                 == ffi_store::BORG_OK,
             "put_blob"
         );
@@ -367,7 +367,7 @@ fn store_calls(t: &mut Tally, dir: &str) {
         mut hits := []u8[0; 4096];
         ok := ffi_store::borg_store_search(
             st.val,
-            "grail\0".cstr(),
+            "grail".cstr(),
             CPtr::null(),
             10,
             &mut hits,
@@ -911,9 +911,9 @@ fn media_calls(t: &mut Tally) {
         check(
             t,
             ffi_media::borg_cua_action_hash(
-                "ses\0".cstr(),
-                "call-1\0".cstr(),
-                "click\0".cstr(),
+                "ses".cstr(),
+                "call-1".cstr(),
+                "click".cstr(),
                 args.cptr(),
                 args.len(),
                 hash.cptr_mut()
@@ -932,9 +932,9 @@ fn media_calls(t: &mut Tally) {
             t,
             ffi_media::borg_cua_confirm_verify(
                 secret,
-                "ses\0".cstr(),
-                "call-1\0".cstr(),
-                "click\0".cstr(),
+                "ses".cstr(),
+                "call-1".cstr(),
+                "click".cstr(),
                 args.cptr(),
                 args.len(),
                 token.cptr()
@@ -946,9 +946,9 @@ fn media_calls(t: &mut Tally) {
             t,
             ffi_media::borg_cua_confirm_verify(
                 secret,
-                "ses\0".cstr(),
-                "call-1\0".cstr(),
-                "click\0".cstr(),
+                "ses".cstr(),
+                "call-1".cstr(),
+                "click".cstr(),
                 other.cptr(),
                 other.len(),
                 token.cptr()
@@ -960,9 +960,9 @@ fn media_calls(t: &mut Tally) {
             t,
             ffi_media::borg_cua_confirm_verify(
                 b"another-runtime-secret-of-equal-length",
-                "ses\0".cstr(),
-                "call-1\0".cstr(),
-                "click\0".cstr(),
+                "ses".cstr(),
+                "call-1".cstr(),
+                "click".cstr(),
                 args.cptr(),
                 args.len(),
                 token.cptr()
@@ -978,13 +978,13 @@ fn media_calls(t: &mut Tally) {
         check(t, ffi_store::until_nul(&hex).len() == 64, "cua_hex");
         check(
             t,
-            ffi_media::borg_cua_action_is_consequential("click\0".cstr(), "Send message\0".cstr())
+            ffi_media::borg_cua_action_is_consequential("click".cstr(), "Send message".cstr())
                 == 1,
             "send is consequential"
         );
         check(
             t,
-            ffi_media::borg_cua_action_is_consequential("click\0".cstr(), "Sender list\0".cstr())
+            ffi_media::borg_cua_action_is_consequential("click".cstr(), "Sender list".cstr())
                 == 0,
             "whole-word match"
         );
@@ -1017,7 +1017,7 @@ fn media_calls(t: &mut Tally) {
             "protocol name"
         );
         mut model := ffi_media::I32Out { val: -1 };
-        ok := ffi_media::borg_dict_model_from_id("parakeet-v3\0".cstr(), &mut model)
+        ok := ffi_media::borg_dict_model_from_id("parakeet-v3".cstr(), &mut model)
             == ffi_media::BORG_OK;
         check(t, ok && model.val == ffi_media::BorgDictModel::ParakeetV3.i32(), "dict model id");
         check(

@@ -20,15 +20,15 @@ $copy pub struct Preferences { pub reduced: bool, pub zoom: f64 = 1.0 }
         unsafe {
             source := g_settings_schema_source_get_default();
             if source == 0 { return p; }
-            schema := g_settings_schema_source_lookup(source, "org.gnome.desktop.interface\0".cstr(), 1);
+            schema := g_settings_schema_source_lookup(source, "org.gnome.desktop.interface".cstr(), 1);
             if schema == 0 { return p; }
             settings := g_settings_new_full(schema, 0, 0);
             if settings != 0 {
-                if g_settings_schema_has_key(schema, "enable-animations\0".cstr()) != 0 {
-                    p.reduced = p.reduced || g_settings_get_boolean(settings, "enable-animations\0".cstr()) == 0;
+                if g_settings_schema_has_key(schema, "enable-animations".cstr()) != 0 {
+                    p.reduced = p.reduced || g_settings_get_boolean(settings, "enable-animations".cstr()) == 0;
                 }
-                if g_settings_schema_has_key(schema, "text-scaling-factor\0".cstr()) != 0 {
-                    z := g_settings_get_double(settings, "text-scaling-factor\0".cstr());
+                if g_settings_schema_has_key(schema, "text-scaling-factor".cstr()) != 0 {
+                    z := g_settings_get_double(settings, "text-scaling-factor".cstr());
                     if z.is_finite() { p.zoom = z.clamp(0.5, 3.0); }
                 }
                 g_object_unref(settings);

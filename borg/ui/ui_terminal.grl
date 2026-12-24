@@ -129,7 +129,7 @@ impl Terminal {
             }
             if e.kind == 0x300 && e.code == 6 && (e.y.to_bits() & 3) != 0 &&
                 (e.y.to_bits() & 0xc0) != 0 && (e.y.to_bits() & 0xf00) == 0 {
-                if e.repeat == 0 { s.screen.copy(); }
+                if e.repeat == 0 { s.screen.clone(); }
                 return true;
             }
             start := e.kind == 0x401 && (e.code & 255) == 1;

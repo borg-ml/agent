@@ -483,13 +483,13 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     extern "C" lib "c" fn getpid() -> i32;
     extern "C" lib "c" fn unsetenv(name: CStr) -> i32;
     fn current_pid() -> i32 { unsafe { getpid() } }
-    fn clear_restore_env() { _ := unsafe { unsetenv(b"BORG_UI_RESTORE\0".cstr()) }; }
+    fn clear_restore_env() { _ := unsafe { unsetenv(b"BORG_UI_RESTORE".cstr()) }; }
 }
 @if target.os == .windows {
     extern "C" lib "kernel32" fn GetCurrentProcessId() -> u32;
     extern "C" lib "kernel32" fn SetEnvironmentVariableA(name: CStr, value: CPtr) -> i32;
     fn current_pid() -> i32 { unsafe { GetCurrentProcessId().i32() } }
-    fn clear_restore_env() { _ := unsafe { SetEnvironmentVariableA(b"BORG_UI_RESTORE\0".cstr(), CPtr::null()) }; }
+    fn clear_restore_env() { _ := unsafe { SetEnvironmentVariableA(b"BORG_UI_RESTORE".cstr(), CPtr::null()) }; }
 }
 
 struct HotRestore {
@@ -1735,7 +1735,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     continue;
                 }
                 if e.code == 41 && drafts[draft].composing() { drafts[draft].cancel(); }
-                if e.code == 6 && (e.y.to_bits() & 0xc0) != 0 && !drafts[draft].composing() && reader.copy(&app.transcript) { continue; }
+                if e.code == 6 && (e.y.to_bits() & 0xc0) != 0 && !drafts[draft].composing() && reader.clone(&app.transcript) { continue; }
                 if e.code == 74 || e.code == 76 || e.code == 77 || e.code == 79 || e.code == 80 || (e.code >= 4 && e.code <= 56) { reader.clear_selection(); }
                 edit_key := e.code == 42 || e.code == 76 || ((mods & 0xc0) != 0 && (e.code == 29 || e.code == 28 || e.code == 25 || e.code == 26 || e.code == 24 || e.code == 14 || e.code == 4 || e.code == 27));
                 if reader.target != 0 && edit_key { reader.target = 0; }
@@ -1745,7 +1745,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         if i < app.transcript.len() {
                             m := app.transcript.view(i);
                             if m.block_id == reader.target && (m.detail.len() == 0 || m.expanded) {
-                                ui_window::copy(m.text.bytes());
+                                ui_window::clone(m.text.bytes());
                             }
                         }
                     }
@@ -1946,7 +1946,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         continue;
                     }
                     if h.cwd_path.w > 0 && ui_geometry::contains(h.cwd_path, cx, cy) {
-                        if app.cwd.len() > 0 && ui_window::copy(app.cwd.bytes()) {
+                        if app.cwd.len() > 0 && ui_window::clone(app.cwd.bytes()) {
                             app.toast("Copied workspace path");
                         }
                         app.dirty = true;
@@ -2011,7 +2011,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 copy_blk := reader.copy_at(cx, cy);
                 if copy_blk != 0 {
                     txt := app.transcript.block_text(copy_blk);
-                    if txt.len() > 0 && ui_window::copy(&txt) {
+                    if txt.len() > 0 && ui_window::clone(&txt) {
                         app.toast(if reader.focused_tool != 0 { "Copied tool details" } else { "Copied message" });
                     }
                     app.dirty = true;

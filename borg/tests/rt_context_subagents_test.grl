@@ -60,7 +60,7 @@ fn upsert(st: u64, s: &borg_types::SessionId, path: &str) -> bool {
     mut cat := ffi_store::SizeOut { val: 0 };
     mut rc: i32 = 0;
     unsafe {
-        rc = ffi_store::borg_store_upsert_session(st, sid.cstr(), CPtr::null(), team.cstr(), "/tmp\0".cstr(), "claude\0".cstr(), "opus\0".cstr(), &mut cat);
+        rc = ffi_store::borg_store_upsert_session(st, sid.cstr(), CPtr::null(), team.cstr(), "/tmp".cstr(), "claude".cstr(), "opus".cstr(), &mut cat);
     }
     rc == ffi_store::BORG_OK
 }

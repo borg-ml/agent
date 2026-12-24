@@ -2077,12 +2077,12 @@ impl Reader {
         true
     }
 
-    pub fn copy(&self, t: &ui_transcript::Transcript) -> bool {
+    pub fn clone(&self, t: &ui_transcript::Transcript) -> bool {
         if self.fixed.block == self.head.block && self.fixed.byte == self.head.byte { return false; }
         forward := before(self.fixed, self.head);
         a := if forward { self.fixed } else { self.head };
         b := if forward { self.head } else { self.fixed };
-        ui_window::copy(&t.selected(a.block, a.byte, b.block, b.byte));
+        ui_window::clone(&t.selected(a.block, a.byte, b.block, b.byte));
         true
     }
 

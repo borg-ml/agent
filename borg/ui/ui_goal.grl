@@ -565,7 +565,7 @@ impl Popover {
             }
             if code == 6 || code == 27 {
                 sel := if self.focus_field == 0 { self.obj_buf.selected() } else { self.bud_buf.selected() };
-                ok := ui_window::copy(sel);
+                ok := ui_window::clone(sel);
                 if code == 27 && ok {
                     if self.focus_field == 0 { self.obj_buf.delete(&self.obj_lines, true); }
                     else { self.bud_buf.delete(&[], true); }

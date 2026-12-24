@@ -148,7 +148,7 @@ impl Screen {
     }
 
     // Copy only displayed cells, never PTY bytes or concealed characters.
-    pub fn copy(&self) {
+    pub fn clone(&self) {
         if !self.selected { return; }
         mut out := []u8();
         first := self.anchor.min(self.head)/self.cols;
@@ -172,7 +172,7 @@ impl Screen {
                 append_cell(&mut out, &c);
             }
         }
-        ui_window::copy(&out);
+        ui_window::clone(&out);
     }
 
     pub fn resize(&mut self, rows: u64, cols: u64) {
@@ -270,7 +270,7 @@ pub fn open(_rows: u64, _cols: u64) -> Screen? { None }
 impl Screen {
     pub fn clear_selection(&mut self) { self.dragging = false; }
     pub fn point(&mut self, _x: i64, _y: i64, _start: bool) {}
-    pub fn copy(&self) {}
+    pub fn clone(&self) {}
     pub fn resize(&mut self, _rows: u64, _cols: u64) {}
     pub fn close(&mut self) {}
     pub fn feed(&mut self, _data: &[u8]) {}

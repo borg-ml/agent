@@ -475,7 +475,7 @@ pub struct PeerRecord {
 }
 
 impl PeerRecord {
-    pub fn copy(&self) -> PeerRecord {
+    pub fn clone(&self) -> PeerRecord {
         PeerRecord {
             host_id_hex: self.host_id_hex.bytes().to_text_lossy(),
             display_name: self.display_name.bytes().to_text_lossy(),
@@ -939,7 +939,7 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub fn copy(&self) -> Instance {
+    pub fn clone(&self) -> Instance {
         Instance {
             id: self.id.bytes().to_text_lossy(),
             display_name: self.display_name.bytes().to_text_lossy(),
@@ -1127,7 +1127,7 @@ impl PeerDirectory {
             mut found := false;
             for r in &mut self.rows {
                 if (r.inst.id == inst.id) && (r.inst.host_id == inst.host_id) {
-                    r.inst = inst.copy();
+                    r.inst = inst.clone();
                     r.seen_at_ms = now_ms;
                     found = true;
                 }
@@ -1191,12 +1191,12 @@ impl PeerDirectory {
         }
         mut all := []Candidate();
         for i in local {
-            mut inst := i.copy();
+            mut inst := i.clone();
             inst.local = true;
             all.push(Candidate { inst, stale: false });
         }
         for r in &self.rows {
-            mut inst := r.inst.copy();
+            mut inst := r.inst.clone();
             mut up := false;
             for h in online_hosts {
                 if h.bytes() == inst.host_id.bytes() {
@@ -1554,7 +1554,7 @@ impl PeerManager {
     pub fn peers(&self) -> []PeerRecord {
         mut out := []PeerRecord();
         for l in &self.links {
-            out.push(l.peer.copy());
+            out.push(l.peer.clone());
         }
         out
     }
@@ -2114,7 +2114,7 @@ impl PeerManager {
         self.links[li].last_rx_ms = now_ms;
         self.links[li].last_ping_ms = now_ms;
         self.links[li].frames_rx = 0;
-        p := self.links[li].peer.copy();
+        p := self.links[li].peer.clone();
         host_id := net_tunnel::unhex(p.host_id_hex.bytes()) ?? []u8();
         mut keys := net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: self.identity, psk: net_tunnel::unhex(p.psk_hex.bytes()) ?? []u8(), server_public: net_tunnel::unhex(p.server_public_hex.bytes()) ?? []u8(), host_id: []u8(), root_sha256: []u8() };
         pairing := keys.server_public.len() == 0;

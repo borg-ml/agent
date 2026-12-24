@@ -63,8 +63,8 @@ fn test_long_paste_buffer_and_chunking() {
     mut comp := ui_composer::new(borg_types::Uuid::nil());
     assert_true(comp.paste_bytes(&md), "Composer must accept 24 KB+ multi-line CRLF markdown paste");
     // CRLF normalized to LF (300 fewer bytes than raw CRLF input).
-    assert_true(comp.text().len() == md.len() - 300, "CRLF line endings normalized cleanly to LF");
-    assert_true(comp.text().is_utf8(), "pasted text remains valid UTF-8");
+    assert_true(comp.to_text_lossy().len() == md.len() - 300, "CRLF line endings normalized cleanly to LF");
+    assert_true(comp.to_text_lossy().is_utf8(), "pasted text remains valid UTF-8");
 
     // 2. Second large paste pushing total past 120 KB (past old 64 KB clipboard cap and 60 KB frame cap).
     mut huge := []u8();
@@ -73,7 +73,7 @@ fn test_long_paste_buffer_and_chunking() {
     }
     assert_true(huge.len() > 100000, "second fixture exceeds 100 KB");
     assert_true(comp.paste_bytes(&huge), "Composer must accept cumulative 120 KB+ paste");
-    assert_true(comp.text().len() > 120000, "composer retains full 120 KB+ buffer");
+    assert_true(comp.to_text_lossy().len() > 120000, "composer retains full 120 KB+ buffer");
 
     // 3. Single unbroken 20 KB UTF-8 line (no newlines) chunks cleanly <= LAYOUT_CHUNK_BYTES without splitting codepoints.
     mut single := []u8();
@@ -99,20 +99,20 @@ fn test_long_paste_buffer_and_chunking() {
     buf.history(true);
     assert_true(buf.insert(b"hello "), "first insert");
     assert_true(buf.insert(&single), "20 KB paste insert");
-    assert_true(buf.text().len() == 6 + single.len(), "buffer holds full combined text");
+    assert_true(buf.to_text_lossy().len() == 6 + single.len(), "buffer holds full combined text");
     assert_true(buf.undo(), "undo reverts 20 KB paste cleanly");
-    assert_true(buf.text() == b"hello ", "undo restored exact prior text");
+    assert_true(buf.to_text_lossy() == b"hello ", "undo restored exact prior text");
     assert_true(buf.redo(), "redo restores 20 KB paste cleanly");
-    assert_true(buf.text().len() == 6 + single.len(), "redo restored full length");
+    assert_true(buf.to_text_lossy().len() == 6 + single.len(), "redo restored full length");
 
     // NUL byte rejected without corrupting existing content.
     assert_true(!buf.insert(b"bad\x00bytes"), "NUL bytes rejected");
-    assert_true(buf.text().len() == 6 + single.len(), "rejected insert preserves buffer");
+    assert_true(buf.to_text_lossy().len() == 6 + single.len(), "rejected insert preserves buffer");
 
     // Cell limit (16384 bytes) rejects >16 KiB cleanly.
     mut cell_buf := ui_buffer::multiline(ui_buffer::CELL_MAX_BYTES);
     assert_true(!cell_buf.insert(&single), "20 KB paste rejected by 16 KB cell buffer");
-    assert_true(cell_buf.text().len() == 0, "rejected cell paste leaves buffer empty");
+    assert_true(cell_buf.to_text_lossy().len() == 0, "rejected cell paste leaves buffer empty");
     println("  ok test_long_paste_buffer_and_chunking");
 }
 

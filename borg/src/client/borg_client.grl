@@ -593,7 +593,7 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
         return BORG_CLIENT_ERR_DB;
     }
     if c.in_batch {
-        _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() });
+        _ := db_exec(c, unsafe { "ROLLBACK".cstr() });
         c.in_batch = false;
     }
     mut mem_out := client_sqlite::PtrOut { val: 0 };
@@ -606,7 +606,7 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
         return BORG_CLIENT_ERR_DB;
     }
     mem := mem_out.val;
-    if (unsafe { client_sqlite::sqlite3_exec(mem, "PRAGMA temp_store=MEMORY;\0".cstr(), 0, 0, 0) } != client_sqlite::SQLITE_OK)
+    if (unsafe { client_sqlite::sqlite3_exec(mem, "PRAGMA temp_store=MEMORY;".cstr(), 0, 0, 0) } != client_sqlite::SQLITE_OK)
         || (unsafe { client_sqlite::sqlite3_exec(mem, client_sqlite::schema_sql(), 0, 0, 0) } != client_sqlite::SQLITE_OK)
     {
         unsafe { _ := client_sqlite::sqlite3_close(mem); }
@@ -628,7 +628,7 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
     }
     // Best-effort copy of readable meta, sessions, blocks, and outbox rows into memory.
     mut q_out := client_sqlite::PtrOut { val: 0 };
-    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT k,v FROM meta\0".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT k,v FROM meta".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
         q := q_out.val;
         while unsafe { client_sqlite::sqlite3_step(q) } == client_sqlite::SQLITE_ROW {
             ins := nst[client_sqlite::S_META_PUT];
@@ -665,10 +665,10 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
         }
     }
     q_out.val = 0;
-    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,subscribed,last_applied_seq,updated_at_ms,state,unread,pending_approvals,archived,title,summary FROM sessions\0".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,subscribed,last_applied_seq,updated_at_ms,state,unread,pending_approvals,archived,title,summary FROM sessions".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
         q := q_out.val;
         mut ins_out := client_sqlite::PtrOut { val: 0 };
-        if unsafe { client_sqlite::sqlite3_prepare_v2(mem, "INSERT OR REPLACE INTO sessions(session_id,subscribed,last_applied_seq,updated_at_ms,state,unread,pending_approvals,archived,title,summary) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)\0".cstr(), -1, &mut ins_out, 0) } == client_sqlite::SQLITE_OK {
+        if unsafe { client_sqlite::sqlite3_prepare_v2(mem, "INSERT OR REPLACE INTO sessions(session_id,subscribed,last_applied_seq,updated_at_ms,state,unread,pending_approvals,archived,title,summary) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)".cstr(), -1, &mut ins_out, 0) } == client_sqlite::SQLITE_OK {
             ins := ins_out.val;
             while unsafe { client_sqlite::sqlite3_step(q) } == client_sqlite::SQLITE_ROW {
                 unsafe {
@@ -702,7 +702,7 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
         unsafe { _ := client_sqlite::sqlite3_finalize(q); }
     }
     q_out.val = 0;
-    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,block_id,seq,block,created_ms FROM blocks\0".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,block_id,seq,block,created_ms FROM blocks".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
         q := q_out.val;
         while unsafe { client_sqlite::sqlite3_step(q) } == client_sqlite::SQLITE_ROW {
             ins := nst[client_sqlite::S_BLOCK_PUT];
@@ -727,10 +727,10 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
         unsafe { _ := client_sqlite::sqlite3_finalize(q); }
     }
     q_out.val = 0;
-    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT seq,cmd_id,kind,payload,created_ms,sent_gen FROM outbox ORDER BY seq\0".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT seq,cmd_id,kind,payload,created_ms,sent_gen FROM outbox ORDER BY seq".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
         q := q_out.val;
         mut ins_out := client_sqlite::PtrOut { val: 0 };
-        if unsafe { client_sqlite::sqlite3_prepare_v2(mem, "INSERT OR IGNORE INTO outbox(seq,cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5,?6)\0".cstr(), -1, &mut ins_out, 0) } == client_sqlite::SQLITE_OK {
+        if unsafe { client_sqlite::sqlite3_prepare_v2(mem, "INSERT OR IGNORE INTO outbox(seq,cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5,?6)".cstr(), -1, &mut ins_out, 0) } == client_sqlite::SQLITE_OK {
             ins := ins_out.val;
             while unsafe { client_sqlite::sqlite3_step(q) } == client_sqlite::SQLITE_ROW {
                 ro := unsafe { client_sqlite::sqlite3_column_int64(q, 5) };
@@ -817,20 +817,20 @@ fn db_switch_to_memory(c: &mut Client) -> i32 {
 
 fn mut_begin(c: &mut Client) -> i32 {
     if !c.in_batch {
-        if db_exec(c, unsafe { "BEGIN IMMEDIATE\0".cstr() }) != BORG_CLIENT_OK {
+        if db_exec(c, unsafe { "BEGIN IMMEDIATE".cstr() }) != BORG_CLIENT_OK {
             return BORG_CLIENT_ERR_DB;
         }
         c.in_batch = true;
     }
-    db_exec(c, unsafe { "SAVEPOINT m\0".cstr() })
+    db_exec(c, unsafe { "SAVEPOINT m".cstr() })
 }
 
 fn mut_end(c: &Client, rc: i32) -> i32 {
-    if (rc == BORG_CLIENT_OK) && (db_exec(c, unsafe { "RELEASE m\0".cstr() }) == BORG_CLIENT_OK) {
+    if (rc == BORG_CLIENT_OK) && (db_exec(c, unsafe { "RELEASE m".cstr() }) == BORG_CLIENT_OK) {
         return BORG_CLIENT_OK;
     }
-    _ := db_exec(c, unsafe { "ROLLBACK TO m\0".cstr() });
-    _ := db_exec(c, unsafe { "RELEASE m\0".cstr() });
+    _ := db_exec(c, unsafe { "ROLLBACK TO m".cstr() });
+    _ := db_exec(c, unsafe { "RELEASE m".cstr() });
     if rc != 0 { rc } else { BORG_CLIENT_ERR_DB }
 }
 
@@ -2320,7 +2320,7 @@ fn adopt_pairing(c: &mut Client) -> i32 {
         return BORG_CLIENT_ERR_CRYPTO;
     }
     c.server_id = srv_out.val;
-    mut rc := db_exec(c, unsafe { "BEGIN IMMEDIATE\0".cstr() });
+    mut rc := db_exec(c, unsafe { "BEGIN IMMEDIATE".cstr() });
     if rc == BORG_CLIENT_OK {
         s := stmt_reset(c, client_sqlite::S_META_PUT);
         unsafe {
@@ -2335,8 +2335,8 @@ fn adopt_pairing(c: &mut Client) -> i32 {
         if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, b"paired_root_pub", root[0..rl.val]); }
         if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, b"paired_server_id_pub", id[0..il.val]); }
         if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, b"paired_server_cert_sig", sig[0..sl.val]); }
-        if rc == BORG_CLIENT_OK { rc = db_exec(c, unsafe { "COMMIT\0".cstr() }); }
-        if rc != BORG_CLIENT_OK { _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() }); }
+        if rc == BORG_CLIENT_OK { rc = db_exec(c, unsafe { "COMMIT".cstr() }); }
+        if rc != BORG_CLIENT_OK { _ := db_exec(c, unsafe { "ROLLBACK".cstr() }); }
     }
     if rc != BORG_CLIENT_OK {
         unsafe { ffi_crypto::borg_identity_free(c.server_id); }
@@ -2471,16 +2471,16 @@ fn batch_commit(c: &mut Client) -> i32 {
         return BORG_CLIENT_OK;
     }
     c.in_batch = false;
-    if db_exec(c, unsafe { "COMMIT\0".cstr() }) == BORG_CLIENT_OK {
+    if db_exec(c, unsafe { "COMMIT".cstr() }) == BORG_CLIENT_OK {
         return BORG_CLIENT_OK;
     }
     if db_switch_to_memory(c) == BORG_CLIENT_OK {
         return BORG_CLIENT_OK;
     }
-    _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() });
+    _ := db_exec(c, unsafe { "ROLLBACK".cstr() });
     for i in c.sess.len() {
         mut st_out := client_sqlite::PtrOut { val: 0 };
-        if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT last_applied_seq FROM sessions WHERE session_id=?1\0".cstr(), -1, &mut st_out, 0) } == client_sqlite::SQLITE_OK {
+        if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT last_applied_seq FROM sessions WHERE session_id=?1".cstr(), -1, &mut st_out, 0) } == client_sqlite::SQLITE_OK {
             st := st_out.val;
             bind_id16(st, 1, &c.sess[i].id);
             if unsafe { client_sqlite::sqlite3_step(st) } == client_sqlite::SQLITE_ROW {
@@ -2661,7 +2661,7 @@ $copy struct VerOut {
 
 fn db_read_user_version(db: u64) -> VerOut {
     mut s_out := client_sqlite::PtrOut { val: 0 };
-    if unsafe { client_sqlite::sqlite3_prepare_v2(db, "PRAGMA user_version\0".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
+    if unsafe { client_sqlite::sqlite3_prepare_v2(db, "PRAGMA user_version".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
         return VerOut { rc: BORG_CLIENT_ERR_DB, ver: 0 };
     }
     s := s_out.val;
@@ -2693,9 +2693,9 @@ fn db_open(c: &mut Client, path_addr: u64) -> i32 {
     no_out: u64 = 0;
     unsafe { _ := client_sqlite::sqlite3_db_config(c.db, client_sqlite::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, on, no_out); }
     pragmas := if c.memory_only {
-        unsafe { "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;\0".cstr() }
+        unsafe { "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;".cstr() }
     } else {
-        unsafe { "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456; PRAGMA cache_size=-32768; PRAGMA wal_autocheckpoint=8192; PRAGMA journal_size_limit=33554432;\0".cstr() }
+        unsafe { "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456; PRAGMA cache_size=-32768; PRAGMA wal_autocheckpoint=8192; PRAGMA journal_size_limit=33554432;".cstr() }
     };
     if db_exec(c, pragmas) != BORG_CLIENT_OK {
         return BORG_CLIENT_ERR_DB;
@@ -2706,23 +2706,23 @@ fn db_open(c: &mut Client, path_addr: u64) -> i32 {
     }
     mut version := v0.ver;
     if version != client_sqlite::SCHEMA_VERSION {
-        if db_exec(c, unsafe { "BEGIN IMMEDIATE\0".cstr() }) != BORG_CLIENT_OK {
+        if db_exec(c, unsafe { "BEGIN IMMEDIATE".cstr() }) != BORG_CLIENT_OK {
             return BORG_CLIENT_ERR_DB;
         }
         v1 := db_read_user_version(c.db);
         mut vrc := v1.rc;
         version = v1.ver;
         if (vrc == BORG_CLIENT_OK) && (version != 0) && (version != client_sqlite::SCHEMA_VERSION) {
-            vrc = db_exec(c, unsafe { "DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS outbox;DROP TABLE IF EXISTS meta;\0".cstr() });
+            vrc = db_exec(c, unsafe { "DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS outbox;DROP TABLE IF EXISTS meta;".cstr() });
         }
         if (vrc == BORG_CLIENT_OK) && (version != client_sqlite::SCHEMA_VERSION) {
             vrc = db_exec(c, client_sqlite::schema_sql());
         }
         if vrc == BORG_CLIENT_OK {
-            vrc = db_exec(c, unsafe { "COMMIT\0".cstr() });
+            vrc = db_exec(c, unsafe { "COMMIT".cstr() });
         }
         if vrc != BORG_CLIENT_OK {
-            _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() });
+            _ := db_exec(c, unsafe { "ROLLBACK".cstr() });
             return BORG_CLIENT_ERR_DB;
         }
     }
@@ -2734,7 +2734,7 @@ fn db_open(c: &mut Client, path_addr: u64) -> i32 {
         c.st[i] = sout.val;
     }
     mut s_out := client_sqlite::PtrOut { val: 0 };
-    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT v FROM meta WHERE k='resume_token'\0".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT v FROM meta WHERE k='resume_token'".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
         return BORG_CLIENT_ERR_DB;
     }
     sr := s_out.val;
@@ -2747,7 +2747,7 @@ fn db_open(c: &mut Client, path_addr: u64) -> i32 {
     }
     unsafe { _ := client_sqlite::sqlite3_finalize(sr); }
     s_out.val = 0;
-    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,last_applied_seq,subscribed FROM sessions\0".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,last_applied_seq,subscribed FROM sessions".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
         return BORG_CLIENT_ERR_DB;
     }
     ss := s_out.val;
@@ -2771,7 +2771,7 @@ fn db_open(c: &mut Client, path_addr: u64) -> i32 {
 
 fn load_paired(c: &mut Client) -> i32 {
     mut s_out := client_sqlite::PtrOut { val: 0 };
-    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT k,v FROM meta WHERE k GLOB 'paired_*'\0".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT k,v FROM meta WHERE k GLOB 'paired_*'".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
         return BORG_CLIENT_ERR_DB;
     }
     s := s_out.val;
@@ -2867,7 +2867,7 @@ fn client_destroy(c: &mut Client) {
     }
     if (c.db != 0) && !c.memory_only && c.ob_has_owned && (c.st[client_sqlite::S_OB_RELEASE] != 0) {
         if c.in_batch {
-            _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() });
+            _ := db_exec(c, unsafe { "ROLLBACK".cstr() });
             c.in_batch = false;
         }
         s := stmt_reset(c, client_sqlite::S_OB_RELEASE);
@@ -3117,33 +3117,33 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
 // C11 ABI Exports (all 48 BORG_CLIENT_API symbols from borg_client.h)
 // ============================================================================
 
-pub extern "C" fn borg_client_strerror(code: i32) -> CStr {
-    if code == BORG_CLIENT_OK { return unsafe { "ok\0".cstr() }; }
-    if code == BORG_CLIENT_IDLE { return unsafe { "idle\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_ARG { return unsafe { "invalid argument\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_STATE { return unsafe { "illegal state transition\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_STALE_GEN { return unsafe { "stale link generation\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_BUFFER { return unsafe { "output buffer too small\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_NOMEM { return unsafe { "out of memory\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_BUSY { return unsafe { "lane queue full\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_AUTH { return unsafe { "authentication failed\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_PROTOCOL { return unsafe { "protocol violation\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_CRYPTO { return unsafe { "crypto failure\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_DB { return unsafe { "cache database failure\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_LIMIT { return unsafe { "limit exceeded\0".cstr() }; }
-    if code == BORG_CLIENT_ERR_NOT_FOUND { return unsafe { "not found\0".cstr() }; }
-    unsafe { "unknown error\0".cstr() }
+pub extern "C" as "borg_client_strerror" fn borg_client_strerror(code: i32) -> CStr {
+    if code == BORG_CLIENT_OK { return unsafe { "ok".cstr() }; }
+    if code == BORG_CLIENT_IDLE { return unsafe { "idle".cstr() }; }
+    if code == BORG_CLIENT_ERR_ARG { return unsafe { "invalid argument".cstr() }; }
+    if code == BORG_CLIENT_ERR_STATE { return unsafe { "illegal state transition".cstr() }; }
+    if code == BORG_CLIENT_ERR_STALE_GEN { return unsafe { "stale link generation".cstr() }; }
+    if code == BORG_CLIENT_ERR_BUFFER { return unsafe { "output buffer too small".cstr() }; }
+    if code == BORG_CLIENT_ERR_NOMEM { return unsafe { "out of memory".cstr() }; }
+    if code == BORG_CLIENT_ERR_BUSY { return unsafe { "lane queue full".cstr() }; }
+    if code == BORG_CLIENT_ERR_AUTH { return unsafe { "authentication failed".cstr() }; }
+    if code == BORG_CLIENT_ERR_PROTOCOL { return unsafe { "protocol violation".cstr() }; }
+    if code == BORG_CLIENT_ERR_CRYPTO { return unsafe { "crypto failure".cstr() }; }
+    if code == BORG_CLIENT_ERR_DB { return unsafe { "cache database failure".cstr() }; }
+    if code == BORG_CLIENT_ERR_LIMIT { return unsafe { "limit exceeded".cstr() }; }
+    if code == BORG_CLIENT_ERR_NOT_FOUND { return unsafe { "not found".cstr() }; }
+    unsafe { "unknown error".cstr() }
 }
 
-pub extern "C" fn borg_link_transition_allowed(from: u32, to: u32) -> i32 {
+pub extern "C" as "borg_link_transition_allowed" fn borg_link_transition_allowed(from: u32, to: u32) -> i32 {
     if borg_state_machines::link_transition_allowed(from, to) { 1 } else { 0 }
 }
 
-pub extern "C" fn borg_sync_transition_allowed(from: u32, to: u32) -> i32 {
+pub extern "C" as "borg_sync_transition_allowed" fn borg_sync_transition_allowed(from: u32, to: u32) -> i32 {
     if borg_state_machines::sync_transition_allowed(from, to) { 1 } else { 0 }
 }
 
-pub extern "C" fn borg_client_new(cfg_addr: u64, out_addr: u64) -> i32 {
+pub extern "C" as "borg_client_new" fn borg_client_new(cfg_addr: u64, out_addr: u64) -> i32 {
     if (cfg_addr == 0) || (out_addr == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3155,7 +3155,7 @@ pub extern "C" fn borg_client_new(cfg_addr: u64, out_addr: u64) -> i32 {
     client_open(&cfg, 0, 0, out_addr)
 }
 
-pub extern "C" fn borg_client_new_pairing(cfg_addr: u64, expected_host_id: u64, expected_root_sha256: u64, out_addr: u64) -> i32 {
+pub extern "C" as "borg_client_new_pairing" fn borg_client_new_pairing(cfg_addr: u64, expected_host_id: u64, expected_root_sha256: u64, out_addr: u64) -> i32 {
     if (cfg_addr == 0) || (out_addr == 0) || (expected_host_id == 0) || (expected_root_sha256 == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3167,7 +3167,7 @@ pub extern "C" fn borg_client_new_pairing(cfg_addr: u64, expected_host_id: u64, 
     client_open(&cfg, expected_host_id, expected_root_sha256, out_addr)
 }
 
-pub extern "C" fn borg_client_is_paired(c_addr: u64) -> i32 {
+pub extern "C" as "borg_client_is_paired" fn borg_client_is_paired(c_addr: u64) -> i32 {
     if c_addr == 0 {
         return 0;
     }
@@ -3176,7 +3176,7 @@ pub extern "C" fn borg_client_is_paired(c_addr: u64) -> i32 {
     if c.server_id != 0 { 1 } else { 0 }
 }
 
-pub extern "C" fn borg_client_pair_relay_ticket(c_addr: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
+pub extern "C" as "borg_client_pair_relay_ticket" fn borg_client_pair_relay_ticket(c_addr: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
     if (c_addr == 0) || (out_len_addr == 0) || ((out_addr == 0) && (cap != 0)) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3214,7 +3214,7 @@ pub extern "C" fn borg_client_pair_relay_ticket(c_addr: u64, out_addr: u64, cap:
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_free(c_addr: u64) {
+pub extern "C" as "borg_client_free" fn borg_client_free(c_addr: u64) {
     if c_addr == 0 {
         return;
     }
@@ -3223,7 +3223,7 @@ pub extern "C" fn borg_client_free(c_addr: u64) {
     client_destroy(&mut client);
 }
 
-pub extern "C" fn borg_client_set_route(c_addr: u64, route: u32, enabled: i32) -> i32 {
+pub extern "C" as "borg_client_set_route" fn borg_client_set_route(c_addr: u64, route: u32, enabled: i32) -> i32 {
     if (c_addr == 0) || (route >= BORG_ROUTE_COUNT) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3241,7 +3241,7 @@ pub extern "C" fn borg_client_set_route(c_addr: u64, route: u32, enabled: i32) -
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_start(c_addr: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_start" fn borg_client_start(c_addr: u64, now_ms: u64) -> i32 {
     if c_addr == 0 {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3259,7 +3259,7 @@ pub extern "C" fn borg_client_start(c_addr: u64, now_ms: u64) -> i32 {
     dial(c, 0)
 }
 
-pub extern "C" fn borg_client_stop(c_addr: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_stop" fn borg_client_stop(c_addr: u64, now_ms: u64) -> i32 {
     if c_addr == 0 {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3274,7 +3274,7 @@ pub extern "C" fn borg_client_stop(c_addr: u64, now_ms: u64) -> i32 {
     link_set(c, BORG_LINK_DISCONNECTED, 0)
 }
 
-pub extern "C" fn borg_client_notify_network_change(c_addr: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_notify_network_change" fn borg_client_notify_network_change(c_addr: u64, now_ms: u64) -> i32 {
     if c_addr == 0 {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3293,7 +3293,7 @@ pub extern "C" fn borg_client_notify_network_change(c_addr: u64, now_ms: u64) ->
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_transport_connected(c_addr: u64, link_gen: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_transport_connected" fn borg_client_transport_connected(c_addr: u64, link_gen: u64, now_ms: u64) -> i32 {
     if c_addr == 0 {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3332,7 +3332,7 @@ pub extern "C" fn borg_client_transport_connected(c_addr: u64, link_gen: u64, no
     link_set(c, BORG_LINK_HANDSHAKING, 0)
 }
 
-pub extern "C" fn borg_client_transport_recv(c_addr: u64, link_gen: u64, data_addr: u64, len_in: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_transport_recv" fn borg_client_transport_recv(c_addr: u64, link_gen: u64, data_addr: u64, len_in: u64, now_ms: u64) -> i32 {
     if (c_addr == 0) || ((data_addr == 0) && (len_in != 0)) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3361,7 +3361,7 @@ pub extern "C" fn borg_client_transport_recv(c_addr: u64, link_gen: u64, data_ad
     if rc != BORG_CLIENT_OK { rc } else { crc }
 }
 
-pub extern "C" fn borg_client_transport_failed(c_addr: u64, link_gen: u64, error: u32, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_transport_failed" fn borg_client_transport_failed(c_addr: u64, link_gen: u64, error: u32, now_ms: u64) -> i32 {
     if (c_addr == 0) || (error > BORG_TRANSPORT_AUTH) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3382,7 +3382,7 @@ pub extern "C" fn borg_client_transport_failed(c_addr: u64, link_gen: u64, error
     link_fail(c, cause)
 }
 
-pub extern "C" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: u64, out_cap: u64, out_len_addr: u64) -> i32 {
+pub extern "C" as "borg_client_poll_transmit" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: u64, out_cap: u64, out_len_addr: u64) -> i32 {
     if (c_addr == 0) || (out_len_addr == 0) || ((out_addr == 0) && (out_cap != 0)) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3469,7 +3469,7 @@ pub extern "C" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: 
     BORG_CLIENT_IDLE
 }
 
-pub extern "C" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_tick" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
     if c_addr == 0 {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3526,7 +3526,7 @@ pub extern "C" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
+pub extern "C" as "borg_client_next_deadline_ms" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
     if c_addr == 0 {
         return u64::MAX;
     }
@@ -3566,7 +3566,7 @@ pub extern "C" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
     u64::MAX
 }
 
-pub extern "C" fn borg_client_poll_event(c_addr: u64, ev_addr: u64) -> i32 {
+pub extern "C" as "borg_client_poll_event" fn borg_client_poll_event(c_addr: u64, ev_addr: u64) -> i32 {
     if (c_addr == 0) || (ev_addr == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3591,39 +3591,39 @@ pub extern "C" fn borg_client_poll_event(c_addr: u64, ev_addr: u64) -> i32 {
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_link_state(c_addr: u64) -> u32 {
+pub extern "C" as "borg_client_link_state" fn borg_client_link_state(c_addr: u64) -> u32 {
     if c_addr == 0 { return BORG_LINK_DISCONNECTED; }
     anchor: u64 = 0;
     client_ref(&anchor, c_addr).link
 }
 
-pub extern "C" fn borg_client_link_gen(c_addr: u64) -> u64 {
+pub extern "C" as "borg_client_link_gen" fn borg_client_link_gen(c_addr: u64) -> u64 {
     if c_addr == 0 { return 0; }
     anchor: u64 = 0;
     client_ref(&anchor, c_addr).gen
 }
 
-pub extern "C" fn borg_client_route(c_addr: u64) -> u32 {
+pub extern "C" as "borg_client_route" fn borg_client_route(c_addr: u64) -> u32 {
     if c_addr == 0 { return BORG_ROUTE_NONE; }
     anchor: u64 = 0;
     client_ref(&anchor, c_addr).route
 }
 
-pub extern "C" fn borg_client_ready(c_addr: u64) -> i32 {
+pub extern "C" as "borg_client_ready" fn borg_client_ready(c_addr: u64) -> i32 {
     if c_addr == 0 { return 0; }
     anchor: u64 = 0;
     c := client_ref(&anchor, c_addr);
     if (c.link == BORG_LINK_ONLINE) && c.welcomed { 1 } else { 0 }
 }
 
-pub extern "C" fn borg_client_retry_at_ms(c_addr: u64) -> u64 {
+pub extern "C" as "borg_client_retry_at_ms" fn borg_client_retry_at_ms(c_addr: u64) -> u64 {
     if c_addr == 0 { return 0; }
     anchor: u64 = 0;
     c := client_ref(&anchor, c_addr);
     if c.link == BORG_LINK_BACKOFF { c.retry_at } else { 0 }
 }
 
-pub extern "C" fn borg_client_epochs(c_addr: u64, tx_addr: u64, rx_addr: u64) -> i32 {
+pub extern "C" as "borg_client_epochs" fn borg_client_epochs(c_addr: u64, tx_addr: u64, rx_addr: u64) -> i32 {
     if c_addr == 0 { return BORG_CLIENT_ERR_ARG; }
     anchor: u64 = 0;
     c := client_ref(&anchor, c_addr);
@@ -3638,7 +3638,7 @@ pub extern "C" fn borg_client_epochs(c_addr: u64, tx_addr: u64, rx_addr: u64) ->
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_relay_token(c_addr: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
+pub extern "C" as "borg_client_relay_token" fn borg_client_relay_token(c_addr: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
     if (c_addr == 0) || (out_len_addr == 0) || ((out_addr == 0) && (cap != 0)) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3658,7 +3658,7 @@ pub extern "C" fn borg_client_relay_token(c_addr: u64, out_addr: u64, cap: u64, 
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_stats(c_addr: u64, out_addr: u64) -> i32 {
+pub extern "C" as "borg_client_stats" fn borg_client_stats(c_addr: u64, out_addr: u64) -> i32 {
     if (c_addr == 0) || (out_addr == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3674,7 +3674,7 @@ pub extern "C" fn borg_client_stats(c_addr: u64, out_addr: u64) -> i32 {
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_generate_uuidv7(out_id: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_generate_uuidv7" fn borg_client_generate_uuidv7(out_id: u64, now_ms: u64) -> i32 {
     if out_id == 0 {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3683,7 +3683,7 @@ pub extern "C" fn borg_client_generate_uuidv7(out_id: u64, now_ms: u64) -> i32 {
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_enqueue_command(c_addr: u64, kind: u32, client_cmd_id: u64, capnp_addr: u64, capnp_len: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_enqueue_command" fn borg_client_enqueue_command(c_addr: u64, kind: u32, client_cmd_id: u64, capnp_addr: u64, capnp_len: u64, now_ms: u64) -> i32 {
     if (c_addr == 0) || (capnp_addr == 0) || (kind > 255) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3699,7 +3699,7 @@ pub extern "C" fn borg_client_enqueue_command(c_addr: u64, kind: u32, client_cmd
     enqueue_command_inner(c, kind, cid[..], has_cid, capnp[..], now_ms)
 }
 
-pub extern "C" fn borg_client_outbox_count(c_addr: u64, count_addr: u64) -> i32 {
+pub extern "C" as "borg_client_outbox_count" fn borg_client_outbox_count(c_addr: u64, count_addr: u64) -> i32 {
     if (c_addr == 0) || (count_addr == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -3728,7 +3728,7 @@ pub extern "C" fn borg_client_outbox_count(c_addr: u64, count_addr: u64) -> i32 
 
 // ---- Typed command builders ------------------------------------------------
 
-pub extern "C" fn borg_client_send_prompt(
+pub extern "C" as "borg_client_send_prompt" fn borg_client_send_prompt(
     c_addr: u64,
     session_id: u64,
     text_addr: u64,
@@ -3766,7 +3766,7 @@ pub extern "C" fn borg_client_send_prompt(
     return submit_builder(c, &mut b, borg_proto::Kind::SendPrompt.u8(), id[..], true, now_ms, cmd_id_out);
 }
 
-pub extern "C" fn borg_client_steer_turn(
+pub extern "C" as "borg_client_steer_turn" fn borg_client_steer_turn(
     c_addr: u64,
     session_id: u64,
     turn_id: u64,
@@ -3794,7 +3794,7 @@ pub extern "C" fn borg_client_steer_turn(
     return submit_builder(c, &mut b, borg_proto::Kind::SteerTurn.u8(), id[..], true, now_ms, cmd_id_out);
 }
 
-pub extern "C" fn borg_client_cancel_turn(
+pub extern "C" as "borg_client_cancel_turn" fn borg_client_cancel_turn(
     c_addr: u64,
     session_id: u64,
     has_turn_id: i32,
@@ -3821,7 +3821,7 @@ pub extern "C" fn borg_client_cancel_turn(
     return submit_builder(c, &mut b, borg_proto::Kind::CancelTurn.u8(), id[..], true, now_ms, cmd_id_out);
 }
 
-pub extern "C" fn borg_client_approve_action(
+pub extern "C" as "borg_client_approve_action" fn borg_client_approve_action(
     c_addr: u64,
     session_id: u64,
     approval_id: u64,
@@ -3876,21 +3876,21 @@ fn undo_redo(c: &mut Client, kind: u8, session_id: u64, checkpoint_id: u64, now_
     submit_builder(c, &mut b, kind, id[..], true, now_ms, cmd_id_out)
 }
 
-pub extern "C" fn borg_client_undo_turn(c_addr: u64, session_id: u64, checkpoint_id: u64, now_ms: u64, cmd_id_out: u64) -> i32 {
+pub extern "C" as "borg_client_undo_turn" fn borg_client_undo_turn(c_addr: u64, session_id: u64, checkpoint_id: u64, now_ms: u64, cmd_id_out: u64) -> i32 {
     if c_addr == 0 { return BORG_CLIENT_ERR_ARG; }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
     undo_redo(c, borg_proto::Kind::UndoTo.u8(), session_id, checkpoint_id, now_ms, cmd_id_out)
 }
 
-pub extern "C" fn borg_client_redo_turn(c_addr: u64, session_id: u64, checkpoint_id: u64, now_ms: u64, cmd_id_out: u64) -> i32 {
+pub extern "C" as "borg_client_redo_turn" fn borg_client_redo_turn(c_addr: u64, session_id: u64, checkpoint_id: u64, now_ms: u64, cmd_id_out: u64) -> i32 {
     if c_addr == 0 { return BORG_CLIENT_ERR_ARG; }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
     undo_redo(c, borg_proto::Kind::RedoTo.u8(), session_id, checkpoint_id, now_ms, cmd_id_out)
 }
 
-pub extern "C" fn borg_client_create_session(
+pub extern "C" as "borg_client_create_session" fn borg_client_create_session(
     c_addr: u64,
     cwd_addr: u64,
     title_addr: u64,
@@ -3921,7 +3921,7 @@ pub extern "C" fn borg_client_create_session(
     return submit_builder(c, &mut b, borg_proto::Kind::CreateSession.u8(), id[..], true, now_ms, cmd_id_out);
 }
 
-pub extern "C" fn borg_client_configure_session(
+pub extern "C" as "borg_client_configure_session" fn borg_client_configure_session(
     c_addr: u64,
     session_id: u64,
     provider_addr: u64,
@@ -3955,7 +3955,7 @@ pub extern "C" fn borg_client_configure_session(
     return submit_builder(c, &mut b, borg_proto::Kind::ConfigureSession.u8(), id[..], true, now_ms, cmd_id_out);
 }
 
-pub extern "C" fn borg_client_register_push_token(
+pub extern "C" as "borg_client_register_push_token" fn borg_client_register_push_token(
     c_addr: u64,
     provider: u32,
     token_addr: u64,
@@ -3986,7 +3986,7 @@ pub extern "C" fn borg_client_register_push_token(
     return submit_builder(c, &mut b, borg_proto::Kind::RegisterPushToken.u8(), id[..], true, now_ms, cmd_id_out);
 }
 
-pub extern "C" fn borg_client_list_sessions(
+pub extern "C" as "borg_client_list_sessions" fn borg_client_list_sessions(
     c_addr: u64,
     limit: u32,
     cursor: u64,
@@ -4013,7 +4013,7 @@ pub extern "C" fn borg_client_list_sessions(
     return submit_builder(c, &mut b, borg_proto::Kind::ListSessions.u8(), "".bytes(), false, now_ms, 0);
 }
 
-pub extern "C" fn borg_client_search_sessions(
+pub extern "C" as "borg_client_search_sessions" fn borg_client_search_sessions(
     c_addr: u64,
     request_id: u64,
     query_addr: u64,
@@ -4040,7 +4040,7 @@ pub extern "C" fn borg_client_search_sessions(
 
 // ---- Session sync API ------------------------------------------------------
 
-pub extern "C" fn borg_client_subscribe(c_addr: u64, session_id: u64, want_snapshot: i32, from_seq: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_subscribe" fn borg_client_subscribe(c_addr: u64, session_id: u64, want_snapshot: i32, from_seq: u64, now_ms: u64) -> i32 {
     if (c_addr == 0) || (session_id == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -4070,7 +4070,7 @@ pub extern "C" fn borg_client_subscribe(c_addr: u64, session_id: u64, want_snaps
     send_subscribe(c, sidx, !resume, from_seq)
 }
 
-pub extern "C" fn borg_client_unsubscribe(c_addr: u64, session_id: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_unsubscribe" fn borg_client_unsubscribe(c_addr: u64, session_id: u64, now_ms: u64) -> i32 {
     if (c_addr == 0) || (session_id == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -4104,7 +4104,7 @@ pub extern "C" fn borg_client_unsubscribe(c_addr: u64, session_id: u64, now_ms: 
     rc
 }
 
-pub extern "C" fn borg_client_focus(c_addr: u64, session_id: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_focus" fn borg_client_focus(c_addr: u64, session_id: u64, now_ms: u64) -> i32 {
     if c_addr == 0 {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -4125,7 +4125,7 @@ pub extern "C" fn borg_client_focus(c_addr: u64, session_id: u64, now_ms: u64) -
     send_focus(c)
 }
 
-pub extern "C" fn borg_client_request_snapshot(c_addr: u64, session_id: u64, from_seq: u64, now_ms: u64) -> i32 {
+pub extern "C" as "borg_client_request_snapshot" fn borg_client_request_snapshot(c_addr: u64, session_id: u64, from_seq: u64, now_ms: u64) -> i32 {
     if (c_addr == 0) || (session_id == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -4147,7 +4147,7 @@ pub extern "C" fn borg_client_request_snapshot(c_addr: u64, session_id: u64, fro
     send_subscribe(c, sidx, true, from_seq)
 }
 
-pub extern "C" fn borg_client_sync_state(c_addr: u64, session_id: u64, state_addr: u64, last_seq_addr: u64) -> i32 {
+pub extern "C" as "borg_client_sync_state" fn borg_client_sync_state(c_addr: u64, session_id: u64, state_addr: u64, last_seq_addr: u64) -> i32 {
     if (c_addr == 0) || (session_id == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -4162,7 +4162,7 @@ pub extern "C" fn borg_client_sync_state(c_addr: u64, session_id: u64, state_add
 
 // ---- Cold-start cache reads ------------------------------------------------
 
-pub extern "C" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_addr: u64) -> i32 {
+pub extern "C" as "borg_client_cached_sessions" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_addr: u64) -> i32 {
     if (c_addr == 0) || (out_addr == 0) || (count_addr == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
@@ -4245,7 +4245,7 @@ pub extern "C" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_
     BORG_CLIENT_OK
 }
 
-pub extern "C" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_addr: u64, count_addr: u64, last_seq_addr: u64) -> i32 {
+pub extern "C" as "borg_client_cached_blocks" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_addr: u64, count_addr: u64, last_seq_addr: u64) -> i32 {
     if (c_addr == 0) || (session_id == 0) || (out_addr == 0) || (count_addr == 0) {
         return BORG_CLIENT_ERR_ARG;
     }

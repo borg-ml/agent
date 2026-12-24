@@ -874,7 +874,7 @@ impl SseParser {
         } else if name == b"event" {
             self.event = value;
         } else if name == b"id" {
-            if value.find_byte(0, 0) == value.len() {
+            if value.find_byte(0, 0) == None {
                 self.last_event_id = value;
             }
         } else if name == b"retry" {

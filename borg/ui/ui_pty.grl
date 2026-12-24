@@ -84,7 +84,7 @@ fn shell(fd: i32) -> i32 {
         args := [b"/bin/sh\0".to_vec(), b"-i\0".to_vec()];
         argv := pointers(&args);
         mut pid: Pid;
-        if posix_spawn(&mut pid, "/bin/sh\0".cstr(), actions, attr, argv.cptr(), envp.cptr()) != 0 { return -1; }
+        if posix_spawn(&mut pid, "/bin/sh".cstr(), actions, attr, argv.cptr(), envp.cptr()) != 0 { return -1; }
         pid.value
     }
 }

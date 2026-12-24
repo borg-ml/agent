@@ -284,7 +284,7 @@ fn find_bytes(data: &[u8], start: u64, end: u64, needle: &[u8]) -> u64? {
     limit := end - needle.len() + 1;
     mut i := start;
     loop {
-        i = data.find_byte(i, needle[0].u64());
+        i = data.find_byte(i, needle[0]) ?? return None;
         if i >= limit {
             return None;
         }

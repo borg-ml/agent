@@ -71,56 +71,56 @@ pub extern "C" lib "sqlite3" fn sqlite3_column_int64(stmt: u64, col: i32) -> i64
 
 pub fn sql_text(id: u64) -> CStr {
     if id == S_SESS_ENSURE {
-        return unsafe { "INSERT OR IGNORE INTO sessions(session_id) VALUES(?1)\0".cstr() };
+        return unsafe { "INSERT OR IGNORE INTO sessions(session_id) VALUES(?1)".cstr() };
     }
     if id == S_SESS_SEQ {
-        return unsafe { "UPDATE sessions SET last_applied_seq=?2 WHERE session_id=?1\0".cstr() };
+        return unsafe { "UPDATE sessions SET last_applied_seq=?2 WHERE session_id=?1".cstr() };
     }
     if id == S_SESS_SUB {
-        return unsafe { "UPDATE sessions SET subscribed=?2 WHERE session_id=?1\0".cstr() };
+        return unsafe { "UPDATE sessions SET subscribed=?2 WHERE session_id=?1".cstr() };
     }
     if id == S_SUMMARY_PUT {
-        return unsafe { "INSERT INTO sessions(session_id,updated_at_ms,state,unread,pending_approvals,archived,title,summary) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_id) DO UPDATE SET updated_at_ms=excluded.updated_at_ms,state=excluded.state,unread=excluded.unread,pending_approvals=excluded.pending_approvals,archived=excluded.archived,title=excluded.title,summary=excluded.summary WHERE excluded.updated_at_ms>=sessions.updated_at_ms\0".cstr() };
+        return unsafe { "INSERT INTO sessions(session_id,updated_at_ms,state,unread,pending_approvals,archived,title,summary) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_id) DO UPDATE SET updated_at_ms=excluded.updated_at_ms,state=excluded.state,unread=excluded.unread,pending_approvals=excluded.pending_approvals,archived=excluded.archived,title=excluded.title,summary=excluded.summary WHERE excluded.updated_at_ms>=sessions.updated_at_ms".cstr() };
     }
     if id == S_SESS_LIST {
-        return unsafe { "SELECT session_id,last_applied_seq,updated_at_ms,subscribed,state,unread,pending_approvals,archived,summary FROM sessions ORDER BY updated_at_ms DESC, session_id\0".cstr() };
+        return unsafe { "SELECT session_id,last_applied_seq,updated_at_ms,subscribed,state,unread,pending_approvals,archived,summary FROM sessions ORDER BY updated_at_ms DESC, session_id".cstr() };
     }
     if id == S_BLOCK_PUT {
-        return unsafe { "INSERT INTO blocks(session_id,block_id,seq,block,created_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_id,block_id) DO UPDATE SET seq=excluded.seq,block=excluded.block,created_ms=CASE WHEN excluded.created_ms>0 THEN excluded.created_ms ELSE blocks.created_ms END\0".cstr() };
+        return unsafe { "INSERT INTO blocks(session_id,block_id,seq,block,created_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_id,block_id) DO UPDATE SET seq=excluded.seq,block=excluded.block,created_ms=CASE WHEN excluded.created_ms>0 THEN excluded.created_ms ELSE blocks.created_ms END".cstr() };
     }
     if id == S_BLOCK_GET {
-        return unsafe { "SELECT block FROM blocks WHERE session_id=?1 AND block_id=?2\0".cstr() };
+        return unsafe { "SELECT block FROM blocks WHERE session_id=?1 AND block_id=?2".cstr() };
     }
     if id == S_BLOCK_DEL_ALL {
-        return unsafe { "DELETE FROM blocks WHERE session_id=?1\0".cstr() };
+        return unsafe { "DELETE FROM blocks WHERE session_id=?1".cstr() };
     }
     if id == S_BLOCK_LIST {
-        return unsafe { "SELECT block_id,seq,block,created_ms FROM blocks WHERE session_id=?1 ORDER BY block_id\0".cstr() };
+        return unsafe { "SELECT block_id,seq,block,created_ms FROM blocks WHERE session_id=?1 ORDER BY block_id".cstr() };
     }
     if id == S_OB_PUT {
-        return unsafe { "INSERT OR IGNORE INTO outbox(cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5)\0".cstr() };
+        return unsafe { "INSERT OR IGNORE INTO outbox(cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5)".cstr() };
     }
     if id == S_OB_NEXT {
-        return unsafe { "SELECT seq,kind,payload,sent_gen FROM outbox WHERE seq>?1 ORDER BY seq LIMIT 1\0".cstr() };
+        return unsafe { "SELECT seq,kind,payload,sent_gen FROM outbox WHERE seq>?1 ORDER BY seq LIMIT 1".cstr() };
     }
     if id == S_OB_CLAIM {
-        return unsafe { "UPDATE outbox SET sent_gen=?2 WHERE seq=?1 AND sent_gen=?3\0".cstr() };
+        return unsafe { "UPDATE outbox SET sent_gen=?2 WHERE seq=?1 AND sent_gen=?3".cstr() };
     }
     if id == S_OB_RELEASE {
-        return unsafe { "UPDATE outbox SET sent_gen=0 WHERE sent_gen=?1\0".cstr() };
+        return unsafe { "UPDATE outbox SET sent_gen=0 WHERE sent_gen=?1".cstr() };
     }
     if id == S_OB_DEL {
-        return unsafe { "DELETE FROM outbox WHERE cmd_id=?1\0".cstr() };
+        return unsafe { "DELETE FROM outbox WHERE cmd_id=?1".cstr() };
     }
     if id == S_OB_DROP {
-        return unsafe { "DELETE FROM outbox WHERE seq=?1\0".cstr() };
+        return unsafe { "DELETE FROM outbox WHERE seq=?1".cstr() };
     }
     if id == S_OB_COUNT {
-        return unsafe { "SELECT sent_gen FROM outbox\0".cstr() };
+        return unsafe { "SELECT sent_gen FROM outbox".cstr() };
     }
-    unsafe { "INSERT OR REPLACE INTO meta(k,v) VALUES(?1,?2)\0".cstr() }
+    unsafe { "INSERT OR REPLACE INTO meta(k,v) VALUES(?1,?2)".cstr() }
 }
 
 pub fn schema_sql() -> CStr {
-    unsafe { "CREATE TABLE IF NOT EXISTS sessions( session_id BLOB PRIMARY KEY NOT NULL, subscribed INTEGER NOT NULL DEFAULT 0, last_applied_seq INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, pending_approvals INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, title TEXT, summary BLOB) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS sessions_recent ON sessions(updated_at_ms DESC);CREATE TABLE IF NOT EXISTS blocks( session_id BLOB NOT NULL, block_id INTEGER NOT NULL, seq INTEGER NOT NULL, block BLOB NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id, block_id)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS outbox( seq INTEGER PRIMARY KEY AUTOINCREMENT, cmd_id BLOB NOT NULL UNIQUE, kind INTEGER NOT NULL, payload BLOB NOT NULL, created_ms INTEGER NOT NULL, sent_gen INTEGER NOT NULL DEFAULT 0);CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID;PRAGMA user_version=3;\0".cstr() }
+    unsafe { "CREATE TABLE IF NOT EXISTS sessions( session_id BLOB PRIMARY KEY NOT NULL, subscribed INTEGER NOT NULL DEFAULT 0, last_applied_seq INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, pending_approvals INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, title TEXT, summary BLOB) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS sessions_recent ON sessions(updated_at_ms DESC);CREATE TABLE IF NOT EXISTS blocks( session_id BLOB NOT NULL, block_id INTEGER NOT NULL, seq INTEGER NOT NULL, block BLOB NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id, block_id)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS outbox( seq INTEGER PRIMARY KEY AUTOINCREMENT, cmd_id BLOB NOT NULL UNIQUE, kind INTEGER NOT NULL, payload BLOB NOT NULL, created_ms INTEGER NOT NULL, sent_gen INTEGER NOT NULL DEFAULT 0);CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID;PRAGMA user_version=3;".cstr() }
 }

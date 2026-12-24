@@ -40,7 +40,7 @@ const SOFT_PNG_LIMIT: u64 = 12582912;
             // ext, btrfs, xfs, tmpfs, overlayfs. Exclude virtual and network mounts.
             if fs_info.kind != 0xef53 && fs_info.kind != 0x9123683e && fs_info.kind != 0x58465342 && fs_info.kind != 0x1021994 && fs_info.kind != 0x794c7630 { return []; }
             mut s: Stat;
-            if statx(pin.i32(), "\0".cstr(), 0x1000, 0x20f, &mut s) != 0 { return []; }
+            if statx(pin.i32(), "".cstr(), 0x1000, 0x20f, &mut s) != 0 { return []; }
             if (s.mask & 0x20f) != 0x20f ||
                 (s.mode & 0xf012) != 0x8000 || s.uid != getuid() || s.links != 1 || s.size == 0 || s.size > LIMIT { return []; }
             name := ffi_client::cstring(f"/proc/self/fd/{pin}".bytes());

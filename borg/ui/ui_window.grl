@@ -343,7 +343,7 @@ pub fn copied_image() -> []u8 {
     }
 }
 
-pub fn copy(text: &[u8]) -> bool {
+pub fn clone(text: &[u8]) -> bool {
     if text.len() == 0 { return false; }
     unsafe {
         wl := gui_wl_active();
@@ -676,7 +676,7 @@ impl Window {
         // A plain Win32 swapchain cannot blend per pixel: translucent edges come out as noise.
         @if target.os == .windows { transparent = false; }
         unsafe {
-            wl := gui_wl_open(b"Borg\0".cstr(), b"borg-ui\0".cstr(), 1120, 740, 480, 360,
+            wl := gui_wl_open(b"Borg".cstr(), b"borg-ui".cstr(), 1120, 740, 480, 360,
                 if transparent { 1 } else { 0 }, 0x120f10);
             if wl == 0 { return None; }
             drm := gui_wl_drm_device(wl);

@@ -1693,7 +1693,7 @@ pub fn effect_settle(
         rc = ffi_store::borg_store_effect_settle(
             store.handle,
             eid.cstr(),
-            "settled\0".cstr(),
+            "settled".cstr(),
             post_snapshot,
             outcome_payload,
             &mut res

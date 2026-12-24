@@ -1747,7 +1747,7 @@ impl Accounts {
             if (can_shortcut && plain && code == 18) || (bare_ctrl && code == 18) { return .OpenSignIn; }
             if (can_shortcut && plain && code == 6) || (bare_ctrl && code == 6) {
                 target := if self.signin.url.len() > 0 { self.signin.url.to_string() } else { self.signin.code.to_string() };
-                if target.len() > 0 && ui_window::copy(target.bytes()) {
+                if target.len() > 0 && ui_window::clone(target.bytes()) {
                     self.notice = if self.signin.url.len() > 0 { "Copied sign-in link.".to_string() } else { "Copied sign-in code.".to_string() };
                 }
                 return .None;
