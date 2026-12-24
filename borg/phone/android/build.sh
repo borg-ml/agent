@@ -55,7 +55,7 @@ for abi in "${abis[@]}"; do
         --module-root "$borg/src/ffi" -o "$obj/libborg_client.a" "$borg/src/client/borg_client.grl"
     "$GRAIL_BIN" build --staticlib --release --target "android-$arch" "${roots[@]}" -o "$obj/libborg_ui.a" "$borg/ui/borg_ui.grl"
     "$bin/$arch-linux-android30-clang++" -shared -static-libstdc++ -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,--gc-sections \
-        -Wl,-soname,libborgapp.so -u ANativeActivity_onCreate -Wl,--export-dynamic-symbol=ANativeActivity_onCreate \
+        -Wl,-soname,libborgapp.so -u ANativeActivity_onCreate -Wl,--export-dynamic-symbol=ANativeActivity_onCreate -Wl,--export-dynamic-symbol=Java_* \
         "$obj"/*.o "$obj/libborg_ui.a" "$obj/libborg_client.a" \
         "$deps"/lib/lib{ssl,crypto,sqlite3,zstd,png,jpeg,webp,sharpyuv,gif,vterm}.a -landroid -llog -lz -ldl -lm \
         -o "$stage/lib/$abi/libborgapp.so"
@@ -67,8 +67,8 @@ cp "$here/icon.png" "$work/res/mipmap-xxxhdpi/icon.png"
 "$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
 "$tools/aapt2" link -o "$work/unaligned.apk" -I "$jar" --manifest "$here/AndroidManifest.xml" \
     --version-name "$version" --version-code $((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch)) "$work/res.zip"
-"$JAVA_HOME/bin/javac" --release 11 -cp "$jar" -d "$work/classes" "$here"/java/ml/borg/app/*.java
-"$tools/d8" --release --lib "$jar" --min-api 30 --output "$stage" "$work"/classes/ml/borg/app/*.class
+"$JAVA_HOME/bin/javac" --release 11 -cp "$jar" -d "$work/classes" "$ui"/android/java/ml/grail/ui/*.java
+"$tools/d8" --release --lib "$jar" --min-api 30 --output "$stage" "$work"/classes/ml/grail/ui/*.class
 (cd "$stage" && zip -qr "$work/unaligned.apk" classes.dex lib)
 "$tools/zipalign" -f -P 16 4 "$work/unaligned.apk" "$out"
 key=${BORG_KEYSTORE:-$work/debug.jks}; pass=${BORG_KEYSTORE_PASS:-android}

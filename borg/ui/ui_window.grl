@@ -815,7 +815,8 @@ impl Window {
         @if target.env != .host {
             if e.kind != 0x401 { return; }
             want := self.typing_on && ui_geometry::contains(self.editor, e.x.i64(), e.y.i64());
-            if want == self.keyboard_on { return; }
+            // A tap in the editor also moves the caret, which the keyboard has to be told.
+            if !want && !self.keyboard_on { return; }
             self.keyboard_on = want;
             unsafe { gui_wl_set_text_input(self.wl, if want { 1 } else { 0 }, 0, 0, 0, 0); }
         }

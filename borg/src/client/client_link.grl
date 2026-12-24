@@ -4,8 +4,10 @@ use ffi_client;
 use ffi_client::cstring;
 use ffi_crypto;
 use ffi_sys;
+use fs;
 use net_http;
 use net_tunnel;
+use process;
 
 // The transport between a client engine (`ffi_client`) and a daemon: local IPC, direct TLS 1.3 or
 // the thin relay. The terminal, desktop and phone clients share it.
@@ -256,6 +258,40 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
     })
 }
 
+// The CA bundle for a relay's public certificate; empty for OpenSSL's own default.
+@if target.env == .android {
+    // Android keeps one PEM file per root, under names OpenSSL's directory lookup does not use.
+    // They are joined once into the app's own files, and again when the system's set may have changed.
+    fn system_roots() -> []u8 {
+        out := fs::join(&borg_paths::config_dir(), b"roots.pem").bytes;
+        match fs::metadata(&out) {
+            Ok(md) => { if md.size() != 0 && md.modified.seconds.u64() * 1000 + 7 * 24 * 3600 * 1000 > net_tunnel::wall_ms() { return out; } },
+            Err(_) => {}
+        }
+        for dir in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
+            mut pem := []u8();
+            for e in fs::read_dir(dir.bytes()) ?? continue {
+                data := fs::read(&e.path) ?? continue;
+                start := data.find(b"-----BEGIN CERTIFICATE-----") ?? continue;
+                pem.append(data[start..]);
+                pem.push(b'\n');
+            }
+            if pem.len() == 0 { continue; }
+            unsafe {
+                ffi_sys::borg_fs_mkdir_p(cstring(&borg_paths::config_dir()).cstr(), 0o700);
+                if ffi_sys::borg_fs_write_atomic(cstring(&out).cstr(), &pem, 0o600) != 0 { return []; }
+            }
+            return out;
+        }
+        []
+    }
+}
+@if target.env == .ios {
+    // The app carries Mozilla's bundle: iOS has no file of its roots.
+    fn system_roots() -> []u8 { process::var("BORG_APP_ROOTS") ?? [] }
+}
+@if target.env == .host { fn system_roots() -> []u8 { [] } }
+
 fn dummy_conn() -> net_tunnel::Conn {
     mut c := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: -1 }));
     c.failed = true;
@@ -306,7 +342,8 @@ impl Link {
             // (SLH-DSA root digest + X25519MLKEM768), so ephemeral self-signed outer TLS certs
             // work without --ca unless the user explicitly supplied a CA bundle.
             verify := (target.kind != .Direct) || (ca_file.len() > 0);
-            match net_tunnel::tls_client_ctx_opts(ca_file, b"", verify) {
+            roots := if verify && (ca_file.len() == 0) { system_roots() } else { ca_file.to_vec() };
+            match net_tunnel::tls_client_ctx_opts(&roots, b"", verify) {
                 Ok(h) => { ctx = h; },
                 Err(e) => {
                     tls_err = "cannot create TLS client context (check --ca)".bytes().to_vec();

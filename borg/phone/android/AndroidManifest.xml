@@ -5,7 +5,7 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x403000" android:required="true" />
     <application android:label="Borg" android:icon="@mipmap/icon" android:allowBackup="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-        <activity android:name=".BorgActivity" android:exported="true" android:launchMode="singleTask"
+        <activity android:name="ml.grail.ui.GrailActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|density|fontScale|uiMode"
             android:windowSoftInputMode="adjustResize">
             <meta-data android:name="android.app.lib_name" android:value="borgapp" />

@@ -81,7 +81,9 @@ impl Review {
         .Default
     }
 
-    fn draw_btn(&mut self, w: &mut ui_window::Window, cx: &mut i64, y: i64, label: &str, id: u8, top: u32, bot: u32, brd: u32, txt: u32, px: f64, py: f64) {
+    fn draw_btn(&mut self, w: &mut ui_window::Window, cx: &mut i64, y: i64, named: &str, id: u8, top: u32, bot: u32, brd: u32, txt: u32, px: f64, py: f64) {
+        // A phone has no key to name.
+        label := if ui_window::phone() { named[..named.find(" (") ?? named.len()] } else { named };
         lw := w.label_width(label, 13.0, 580.0) ?? 64;
         bw := lw + 26;
         r := rect(cx.*, y, bw, 32);
@@ -129,7 +131,7 @@ impl Review {
             l := &lines[i];
             y := 150 + i.i64() * 22;
             offset := self.start + l.start;
-            if offset > 0 && self.bytes[offset - 1] != 10 { w.label(x, y, 16, "↪", 0x95878b, 13.0, 400.0); }
+            if offset > 0 && self.bytes[offset - 1] != 10 { w.label(x, y, 16, (if ui_window::phone() { "\u{203A}" } else { "↪" }), 0x95878b, 13.0, 400.0); }
             if w.accessible && l.end > l.start {
                 w.describe(.Label, &part[l.start..l.end].to_text_lossy(), "", false, x+16, y-16, width-16, 22);
             }

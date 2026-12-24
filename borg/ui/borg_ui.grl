@@ -941,7 +941,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 approval := !editing && app.first_approval(&app.active).is_some();
                 rev_in := w.presence(ui_window::FADE_REVIEW, approval);
                 if approval && right_cursor > hdr_r.x + hdr_r.w + 110 {
-                    albl := "F8  Review";
+                    albl := if ui_window::phone() { "Review" } else { "F8  Review" };
                     alw := (w.label_width(albl, 12.5, 600.0) ?? 64) + 32;
                     arx := right_cursor - alw;
                     hdr_review_rect = rect(arx, 12, alw, 36);
