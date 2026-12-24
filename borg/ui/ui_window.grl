@@ -1532,7 +1532,10 @@ impl Window {
     pub fn drop_path(&self, e: Event) -> []u8 {
         if e.kind != 0x1000 { return []; }
         unsafe {
-            if gui_wl_focused(self.wl) == 0 { return []; }
+            // Windows keeps the folder a file is dragged from active, so the window may not have the focus.
+            @if target.os != .windows {
+                if gui_wl_focused(self.wl) == 0 { return []; }
+            }
             gui_wl_last_text(self.wl).to_bytes() ?? []
         }
     }
