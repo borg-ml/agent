@@ -1023,11 +1023,12 @@ pub fn base64_encode(data: &[u8]) -> []u8 {
 }
 
 fn b64_value(c: u8) -> u64? {
-    for i, a in b64_alphabet() {
-        if a == c {
-            return Some(i);
-        }
-    }
+    v := c.u64();
+    if (v >= 65) && (v <= 90) { return Some(v - 65); }
+    if (v >= 97) && (v <= 122) { return Some(v - 71); }
+    if (v >= 48) && (v <= 57) { return Some(v + 4); }
+    if c == b'+' { return Some(62); }
+    if c == b'/' { return Some(63); }
     None
 }
 
