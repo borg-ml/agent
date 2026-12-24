@@ -4,6 +4,9 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.10)
+- Borg's phone app opens a session with its newest messages and fetches older ones as you scroll up, instead of downloading the whole transcript. This needs an updated `borgd` on the computer.
+- Scrolling a transcript in `borg-ui` reuses text it has already laid out, for a fraction of the work per frame.
+- The Android app is upright and fills the screen on unfolded and turned displays, paints down to the bottom edge, and leaves the keyboard closed until it is asked for. A failure is written to the system log at the next start.
 - Borg for Android and iOS: `borg-ui` itself, connected to a computer over Tailscale, the local network or a relay. Scan the code from `borg pair` with the phone's camera, or paste it. `borg/phone/README.md` has how to build it and what is missing.
 - `borg-ui` keeps an approval on screen until it is answered. It used to disappear after two minutes while the session went on waiting for it.
 - `borg-ui`'s Settings fits narrow windows: sections across the top, and each choice under its description.

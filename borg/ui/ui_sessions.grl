@@ -327,6 +327,9 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
         state: s.state().u16(), pending_approvals: s.pending_approvals() })
 }
 
+// A phone opens a session with its newest messages and fetches the rest as they are scrolled to.
+fn page_phone(client: u64) { if ui_window::phone() { unsafe { ffi_client::borg_client_set_page(client, 80); } } }
+
 impl Browser {
     pub fn effective_context_used(&self) -> u64 {
         self.context_used.max(self.context_budget_used)
@@ -343,6 +346,7 @@ impl Browser {
 
     pub fn attached(host: client_host::Attached) -> Browser {
         c := host.client;
+        page_phone(c);
         mut b := Browser { images: ui_images::Cache::new(), client: c, link: client_link::Link::new(c, host.targets, b""),
             pending_pair: host.pending, host: host.label,
             review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: []u8(),
@@ -1785,6 +1789,13 @@ impl Browser {
         self.show_waiting();
     }
 
+    // Fetches the messages before the ones held, if a session was opened with only its newest.
+    pub fn load_older(&mut self) {
+        if !self.live || !self.online || self.active.is_nil() { return; }
+        _ := unsafe { ffi_client::borg_client_load_older(self.client, self.active.as_slice().cptr(), net_tunnel::wall_ms()) };
+        self.flush_tx(net_tunnel::wall_ms());
+    }
+
     pub fn drop_echo(&mut self) {
         if self.echo.is_none() { return; }
         self.echo = None;
@@ -2362,6 +2373,7 @@ impl Browser {
         self.creating = false;
         Some(host) := client_host::open() else { self.client = 0; return false; };
         self.client = host.client;
+        page_phone(self.client);
         self.link = client_link::Link::new(self.client, host.targets, b"");
         now := net_tunnel::wall_ms();
         unsafe {
@@ -2647,6 +2659,10 @@ impl Browser {
                     }
                     self.dirty = true;
                 } else if self.live && e.session_id == self.active.bytes {
+                    if e.type == ffi_client::BorgEventType::SnapshotApplied.u32() && e.state == 1 && e.block_id > 0 {
+                        if !self.transcript.load(c, &self.active) { return false; }
+                        self.show_waiting();
+                    }
                     before := self.transcript.revision;
                     self.transcript.update(&e);
                     if self.echo.is_some() && self.transcript.user_after(self.echo_after) { self.echo = None; self.show_waiting(); }

@@ -61,6 +61,7 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
 @if target.env != .host {
     extern "C" lib "grail_wl" fn gui_wl_origin_x(w: u64) -> f32;
     extern "C" lib "grail_wl" fn gui_wl_origin_y(w: u64) -> f32;
+    extern "C" lib "grail_wl" fn gui_wl_below(w: u64) -> f32;
     extern "C" lib "grail_wl" fn gui_wl_generation(w: u64) -> u32;
     extern "C" lib "grail_wl" fn gui_wl_take_resumed(w: u64) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_take_link(w: u64, out: CMutPtr, cap: u64) -> u64;
@@ -106,6 +107,8 @@ extern "C" lib "grail_ui_vk" fn gui_vk_select_icd_for_drm(drm_dev: u64);
 extern "C" lib "grail_ui_vk" fn gui_vk_create_wayland(wl_display: u64, wl_surface: u64, w: u32, h: u32, transparent: i32, low_power: i32, cache_path: CPtr) -> u64;
 extern "C" lib "grail_ui_vk" fn gui_vk_destroy(vk: u64);
 extern "C" lib "grail_ui_vk" fn gui_vk_resize(vk: u64, w: u32, h: u32) -> i32;
+extern "C" lib "grail_ui_vk" fn gui_vk_width(vk: u64) -> u32;
+extern "C" lib "grail_ui_vk" fn gui_vk_height(vk: u64) -> u32;
 extern "C" lib "grail_ui_vk" fn gui_vk_create_texture(vk: u64, w: u32, h: u32, rgba: CPtr) -> u32;
 extern "C" lib "grail_ui_vk" fn gui_vk_update_texture(vk: u64, tex_id: u32, x: u32, y: u32, w: u32, h: u32, rgba: CPtr) -> i32;
 $c struct AtlasRect {
@@ -1053,9 +1056,15 @@ impl Window {
     pub fn glow(&self, rect: ui_geometry::Rect, state: ui_glass::GlowState, focus_x: f64) {
         if state.intensity <= 0.005 || state.height_frac <= 0.001 { return; }
         s := self.scale.f32();
+        mut h := rect.h.f32() * s;
+        // Down to the edge of the screen, past the home bar, but not behind a keyboard.
+        @if target.env != .host {
+            below := unsafe { gui_wl_below(self.wl) };
+            if below < 60.0 * s { h += below; }
+        }
         unsafe {
             gui_vk_push_glow(self.vk,
-                rect.x.f32() * s, rect.y.f32() * s, rect.w.f32() * s, rect.h.f32() * s,
+                rect.x.f32() * s, rect.y.f32() * s, rect.w.f32() * s, h,
                 state.primary_rgb.u32(), state.secondary_rgb.u32(),
                 state.intensity.f32(), state.height_frac.f32(),
                 state.rim_strength.f32(), focus_x.clamp(0.0, 1.0).f32());
@@ -1657,7 +1666,19 @@ impl Window {
         e.timestamp > after && unsafe { gui_wl_focused(self.wl) != 0 }
     }
 
-    pub fn requested(&self) -> bool {
+    pub fn requested(&mut self) -> bool {
+        @if target.env != .host {
+            // A screen that turns or unfolds settles after it has said so, or without a word.
+            unsafe {
+                pw := gui_wl_pixel_width(self.wl);
+                ph := gui_wl_pixel_height(self.wl);
+                if pw != 0 && ph != 0 && gui_wl_generation(self.wl) == self.generation && (gui_vk_width(self.vk) != pw || gui_vk_height(self.vk) != ph) {
+                    self.stale = true;
+                    self.resize();
+                    return true;
+                }
+            }
+        }
         if Some(b) := &self.access { return b.requested(); }
         false
     }

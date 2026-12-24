@@ -1032,6 +1032,8 @@ impl Transcript {
             if ffi_client::borg_client_cached_blocks(client, id.as_slice().cptr(), &mut ptr, &mut n, &mut last) != 0 { return false; }
             if n.val > 0 { blocks = ptr.to_vec<ffi_client::BorgCachedBlock>(n.val); }
         }
+        mut opened := []u64();
+        for r in &self.rows { if r.expanded { opened.push(r.block_id); } }
         self.clear();
         self.through = last.val;
         for b in &blocks {
@@ -1039,6 +1041,7 @@ impl Transcript {
             if Some(mut row) := cached(b.block_id, &bytes) {
                 row.created_ms = b.created_ms;
                 self.expand_new(&mut row);
+                if opened.contains(row.block_id) { row.expanded = true; }
                 self.rows.push(row);
                 self.rows[self.rows.len() - 1].index_tail();
                 m := &self.rows[self.rows.len() - 1];

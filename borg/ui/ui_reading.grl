@@ -20,6 +20,7 @@ const PI_PREVIEW_LINES: u64 = 10;
 const TOOL_BODY_ROWS: u64 = 14;
 
 struct Row {
+    stamp: u64 = 0, plain: bool = false,
     block: u64, start: u64, part: u64 = 0, part_row: u64 = 0, text: string, heading: bool, user: bool, code: bool,
     h: i64 = 24,
     spacer: bool = false,
@@ -138,6 +139,10 @@ fn src_to_disp(row: &Row, rel_src: u64) -> u64 {
 pub struct Reader {
     rows: []Row,
     above: []Row,
+    // The rest of the last build: before `above`, after `rows`, and parts it had no use for.
+    spare_head: []Row = [],
+    spare_tail: []Row = [],
+    parts: []Part = [],
     fixed: Point,
     head: Point,
     pub dragging: bool = false,
@@ -151,6 +156,8 @@ pub struct Reader {
     group_scrolls: []GroupScroll = [],
     group_boxes: []GroupBox = [],
     tool_scrolls: []GroupScroll = [],
+    // The first messages held are close: time to fetch the ones before them.
+    pub near_start: bool = false,
     tool_boxes: []ToolBox = [],
     tool_wheel_accum: f64 = 0.0,
     tool_wheel_ns: u64 = 0,
@@ -332,6 +339,36 @@ fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, w
     while end > 0 && (b[end] & 0xc0) == 0x80 { end -= 1; }
     prefix := b[0..end].to_str() ?? "";
     f"{prefix}…"
+}
+
+// A part of a message as laid out, with what it was laid out from.
+struct Part { block: u64, part: u64, stamp: u64, plain: bool, rows: []Row }
+struct Pool { parts: []Part }
+
+impl Pool {
+    // `append`, from the pool when it holds the part. Shaping text is most of a frame.
+    fn append(&mut self, rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
+        msg := t.view(idx);
+        plain := msg.language.len() == 0 && msg.detail.len() == 0 && msg.image_rows == 0 && !msg.streaming;
+        prev := if idx > 0 { t.view(idx - 1).block_id } else { 0 };
+        stamp := (prev << 32) ^ (msg.text.len() << 8) ^ msg.tool_meta.len();
+        for i in self.parts.len() {
+            if self.parts[i].block == msg.block_id && self.parts[i].part == part {
+                found := self.parts.remove(i);
+                if found.stamp == stamp {
+                    for r in found.rows { rows.push(r); }
+                    return;
+                }
+                break;
+            }
+        }
+        start_n := rows.len();
+        append(rows, w, t, idx, part, width, collapsed, scrolls, tool_scrolls, stream_tools);
+        for k in start_n..rows.len() {
+            rows[k].stamp = stamp;
+            rows[k].plain = plain;
+        }
+    }
 }
 
 fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
@@ -1788,13 +1825,39 @@ impl Reader {
         }
     }
 
+    // The laid-out rows of the last build, for the next one. `stale` 1 keeps only plain messages,
+    // which nothing around them changes; 2 keeps none.
+    fn take_pool(&mut self, stale: u64) -> Pool {
+        mut pool := Pool { parts: mem::replace(&mut self.parts, []Part()) };
+        lists := [][]Row[mem::replace(&mut self.spare_head, []Row()), mem::replace(&mut self.above, []Row()),
+            mem::replace(&mut self.rows, []Row()), mem::replace(&mut self.spare_tail, []Row())];
+        if stale == 2 { pool.parts.clear(); return pool; }
+        mut open := false;
+        for list in lists {
+            for row in list {
+                n := pool.parts.len();
+                if !(open && pool.parts[n - 1].block == row.block && pool.parts[n - 1].part == row.part) {
+                    pool.parts.push(Part { block: row.block, part: row.part, stamp: row.stamp, plain: row.plain, rows: []Row() });
+                    open = true;
+                }
+                m := pool.parts.len() - 1;
+                pool.parts[m].rows.push(row);
+            }
+        }
+        if stale == 1 {
+            mut kept := []Part();
+            for part in pool.parts { if part.plain { kept.push(part); } }
+            pool.parts = kept;
+        }
+        pool
+    }
+
     fn rebuild(&mut self, w: &mut ui_window::Window, t: &ui_transcript::Transcript, width: i64, height: i64) {
+        mut pool := self.take_pool(if self.width != width || self.scale != w.scale { 2 } else if self.revision != t.revision { 1 } else { 0 });
         self.width = width;
         self.height = height;
         self.scale = w.scale;
         self.revision = t.revision;
-        self.rows.clear();
-        self.above.clear();
         if t.len() == 0 || height < 24 || width < 1 { return; }
         if self.focused_tool != 0 {
             fi := t.locate(self.focused_tool);
@@ -1810,7 +1873,7 @@ impl Reader {
         mut batch := []Row();
         msg := t.view(at);
         mut part := if self.follow { msg.last_part() } else { self.anchor_part.min(msg.last_part()) };
-        append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+        pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
         mut last := at;
         mut tail := part;
         if !self.follow && batch.len() == 0 {
@@ -1823,7 +1886,7 @@ impl Reader {
                 else { break; }
                 at = last;
                 part = tail;
-                append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                 if batch.len() > 0 { found = true; }
             }
             if !found {
@@ -1836,7 +1899,7 @@ impl Reader {
                     else { at -= 1; part = t.view(at).last_part(); }
                     last = at;
                     tail = part;
-                    append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                    pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                 }
             }
             self.row_idx = 0;
@@ -1851,7 +1914,7 @@ impl Reader {
                 if part > 0 { part -= 1; }
                 else { at -= 1; part = t.view(at).last_part(); }
                 mut previous := []Row();
-                append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                 for r in &previous { total_h += r.h; }
                 for r in batch { previous.push(r); }
                 batch = previous;
@@ -1891,7 +1954,7 @@ impl Reader {
                     if part > 0 { part -= 1; }
                     else { at -= 1; part = t.view(at).last_part(); }
                     mut previous := []Row();
-                    append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                    pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                     index += previous.len().i64();
                     for r in batch { previous.push(r); }
                     batch = previous;
@@ -1910,7 +1973,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
-            append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+            pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
             index += previous.len().i64();
             for r in batch { previous.push(r); }
             batch = previous;
@@ -1923,7 +1986,7 @@ impl Reader {
                 if tail < t.view(last).last_part() { tail += 1; }
                 else if last + 1 < t.len() { last += 1; tail = 0; }
                 else { break; }
-                append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                pool.append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
             }
             if index.u64() >= batch.len() { break; }
             rh := batch[index.u64()].h;
@@ -1932,6 +1995,7 @@ impl Reader {
             index += 1;
         }
         self.shift = p.max(0);
+        self.near_start = at < 16;
 
         // Ensure at least 72px of rows precede `index` for smooth glass refraction under header
         mut pre_h: i64 = 0;
@@ -1940,7 +2004,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
-            append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+            pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
             for r in &previous { pre_h += r.h; }
             index += previous.len().i64();
             for r in batch { previous.push(r); }
@@ -1956,7 +2020,7 @@ impl Reader {
             else if last + 1 < t.len() { last += 1; tail = 0; }
             else { break; }
             old_n := batch.len();
-            append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+            pool.append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
             for j in old_n..batch.len() { vis_h += batch[j].h; }
         }
 
@@ -1971,7 +2035,7 @@ impl Reader {
                 if part > 0 { part -= 1; }
                 else { at -= 1; part = t.view(at).last_part(); }
                 mut previous := []Row();
-                append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                 for r in &previous { total_bh += r.h; }
                 for r in batch { previous.push(r); }
                 batch = previous;
@@ -2010,14 +2074,21 @@ impl Reader {
         mut used: i64 = -self.shift;
         mut j: u64 = 0;
         for r in batch {
-            if j >= ab_from && j < start {
+            if j < ab_from {
+                self.spare_head.push(r);
+            } else if j < start {
                 self.above.push(r);
-            } else if j >= start && used < height + 24 {
+            } else if used < height + 24 {
                 used += r.h;
                 self.rows.push(r);
+            } else {
+                self.spare_tail.push(r);
             }
             j += 1;
         }
+        self.parts = pool.parts;
+        // Scrolled past, and the likeliest to come back.
+        while self.parts.len() > 48 { self.parts.remove(0); }
     }
 
     fn shown(&self) -> u64 { self.rows.len() }
