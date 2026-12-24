@@ -283,13 +283,16 @@ fn find_bytes(data: &[u8], start: u64, end: u64, needle: &[u8]) -> u64? {
     }
     limit := end - needle.len() + 1;
     mut i := start;
-    while i < limit {
+    loop {
+        i = data.find_byte(i, needle[0].u64());
+        if i >= limit {
+            return None;
+        }
         if data[i..i + needle.len()] == needle {
             return Some(i);
         }
         i += 1;
     }
-    None
 }
 
 fn cch_array_end(body: &[u8], start: u64) -> u64? {
@@ -579,7 +582,7 @@ pub fn build_request_with_compaction(
         method: "POST".to_string(),
         url,
         headers,
-        body: raw.to_text_lossy(),
+        body: prov_types::owned_text(&raw),
     }
 }
 

@@ -888,8 +888,17 @@ pub fn parse_json(text: &[u8]) -> json::Value? {
     }
 }
 
+// `to_text_lossy` for text that is nearly always valid: one check and one copy, where the lossy
+// path decodes and re-encodes every character (seconds per request on Windows builds).
+pub fn owned_text(text: &[u8]) -> string {
+    match text.to_string() {
+        Ok(s) => s,
+        Err(_) => text.to_text_lossy()
+    }
+}
+
 pub fn jstr(text: &[u8]) -> json::Value {
-    .Str(text.to_text_lossy())
+    .Str(owned_text(text))
 }
 
 pub fn jint(n: u64) -> json::Value {

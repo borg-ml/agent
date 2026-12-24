@@ -3169,13 +3169,13 @@ fn static_prefix(tools: &[rt_context::ToolSchema], notes: &str) -> rt_context::S
 fn clone_http_request(src: &prov_types::HttpRequest) -> prov_types::HttpRequest {
     mut headers := []prov_types::Header();
     for h in &src.headers {
-        headers.push(prov_types::Header { name: h.name.bytes().to_text_lossy(), value: h.value.bytes().to_text_lossy() });
+        headers.push(prov_types::Header { name: h.name.to_string(), value: h.value.to_string() });
     }
     prov_types::HttpRequest {
-        method: src.method.bytes().to_text_lossy(),
-        url: src.url.bytes().to_text_lossy(),
+        method: src.method.to_string(),
+        url: src.url.to_string(),
         headers,
-        body: src.body.bytes().to_text_lossy()
+        body: src.body.to_string()
     }
 }
 
@@ -8085,50 +8085,50 @@ impl Daemon {
                 match part {
                     .Text(t) => {
                         if t.len() > 0 {
-                            parts.push(prov_types::ContentPart::Text(t.bytes().to_text_lossy()));
+                            parts.push(prov_types::ContentPart::Text(t.to_string()));
                         }
                     },
                     .Thinking(t) => {
                         if t.encrypted_content.len() > 0 {
                             parts.push(prov_types::ContentPart::EncryptedReasoning(prov_types::EncryptedReasoningPart {
                                 id: "".to_string(),
-                                summary: t.text.bytes().to_text_lossy(),
-                                encrypted_content: t.encrypted_content.bytes().to_text_lossy()
+                                summary: t.text.to_string(),
+                                encrypted_content: t.encrypted_content.to_string()
                             }));
                         } else if t.signature.len() > 0 {
                             parts.push(prov_types::ContentPart::Thinking(prov_types::ThinkingPart {
-                                text: t.text.bytes().to_text_lossy(),
-                                signature: t.signature.bytes().to_text_lossy()
+                                text: t.text.to_string(),
+                                signature: t.signature.to_string()
                             }));
                         } else if t.text.len() > 0 {
                             parts.push(prov_types::ContentPart::Thinking(prov_types::ThinkingPart {
-                                text: t.text.bytes().to_text_lossy(),
+                                text: t.text.to_string(),
                                 signature: "".to_string()
                             }));
                         }
                     },
                     .RedactedThinking(d) => {
                         if d.len() > 0 {
-                            parts.push(prov_types::ContentPart::RedactedThinking(d.bytes().to_text_lossy()));
+                            parts.push(prov_types::ContentPart::RedactedThinking(d.to_string()));
                         }
                     },
                     .Fallback(f) => {
-                        parts.push(prov_types::ContentPart::Fallback(prov_types::FallbackPart { from: f.from.bytes().to_text_lossy(), to: f.to.bytes().to_text_lossy() }));
+                        parts.push(prov_types::ContentPart::Fallback(prov_types::FallbackPart { from: f.from.to_string(), to: f.to.to_string() }));
                     },
                     .ServerCompaction(c) => {
                         parts.push(prov_types::ContentPart::Compaction(prov_types::CompactionPart {
-                            provider: c.provider.bytes().to_text_lossy(),
-                            id: c.id.bytes().to_text_lossy(),
-                            content: c.content.bytes().to_text_lossy(),
-                            encrypted_content: c.encrypted_content.bytes().to_text_lossy()
+                            provider: c.provider.to_string(),
+                            id: c.id.to_string(),
+                            content: c.content.to_string(),
+                            encrypted_content: c.encrypted_content.to_string()
                         }));
                     },
                     .ToolUse(u) => {
                         input := prov_types::parse_json(u.args_json.bytes()) ?? jobj([]json::Member());
-                        parts.push(prov_types::ContentPart::ToolUse(prov_types::ToolUsePart { id: u.call_id.bytes().to_text_lossy(), name: u.tool_name.bytes().to_text_lossy(), input }));
+                        parts.push(prov_types::ContentPart::ToolUse(prov_types::ToolUsePart { id: u.call_id.to_string(), name: u.tool_name.to_string(), input }));
                     },
                     .ToolOutput(o) => {
-                        parts.push(prov_types::ContentPart::ToolResult(prov_types::ToolResultPart { tool_use_id: o.call_id.bytes().to_text_lossy(), content: o.content.bytes().to_text_lossy(), is_error: o.is_error }));
+                        parts.push(prov_types::ContentPart::ToolResult(prov_types::ToolResultPart { tool_use_id: o.call_id.to_string(), content: o.content.to_string(), is_error: o.is_error }));
                     },
                     .ImageRef(im) => {
                         if self.sessions[si].turn.omit_images {
@@ -8137,7 +8137,7 @@ impl Daemon {
                             if (bytes.len() > 0) && Daemon::valid_image_bytes(&bytes) {
                                 parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
                                     media_type: Daemon::detect_mime(&bytes),
-                                    data: net_http::base64_encode(&bytes).to_text_lossy()
+                                    data: prov_types::owned_text(&net_http::base64_encode(&bytes))
                                 }));
                             } else {
                                 parts.push(prov_types::ContentPart::Text("[omitted unreadable image]".to_string()));
