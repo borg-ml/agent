@@ -15,6 +15,10 @@ use net_http;
 use json;
 use fs;
 use sha256;
+use chan;
+use rc;
+use sync;
+use thread;
 
 $blocking extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
@@ -31,6 +35,7 @@ const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_LIST_LIMIT: u64 = 200;
 const DEFAULT_SEARCH_LIMIT: u64 = 100;
 const MAX_LIMIT: u64 = 10000;
+const SEARCH_TIMEOUT_MS: u64 = 30000;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 120000;
 pub const MAX_EXEC_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 const DEFAULT_EXEC_OUTPUT_BYTES: u64 = 64 * 1024;
@@ -640,8 +645,26 @@ pub struct SearchMatch {
 struct SearchResult {
     pub matches: []SearchMatch,
     pub truncated: bool,
+    // Stopped early: `matches` holds what was found until then.
+    timed_out: bool,
     // "rg" or "native".
     pub engine: string
+}
+
+// A search ends at its deadline, or once nobody waits for its answer.
+struct SearchStop {
+    deadline: u64,
+    cancelled: Mutex<bool>
+}
+
+impl SearchStop {
+    fn new() -> SearchStop {
+        SearchStop { deadline: now_ms() + SEARCH_TIMEOUT_MS, cancelled: Mutex::new(false) }
+    }
+
+    fn hit(&self) -> bool {
+        (now_ms() >= self.deadline) || self.cancelled.lock(|flag| flag.*)
+    }
 }
 
 fn search_files(
@@ -649,7 +672,8 @@ fn search_files(
     pattern: &[u8],
     path: &[u8],
     literal: bool,
-    limit: u64
+    limit: u64,
+    stop: &SearchStop
 ) -> ToolError!SearchResult {
     if pattern.len() == 0 {
         return invalid(b"pattern must not be empty");
@@ -676,11 +700,16 @@ fn search_files(
     argv.push("--regexp".to_string());
     argv.push(pattern.to_text_lossy());
     argv.push(abs.to_text_lossy());
-    match run_argv(&argv, ctx.root.bytes(), 30000, 4 * 1024 * 1024) {
+    match run_argv(&argv, ctx.root.bytes(), SEARCH_TIMEOUT_MS, 4 * 1024 * 1024) {
         Ok(output) => {
             // rg: 0 matches, 1 no match, 2 error.
-            if output.exit_code == 0 || output.exit_code == 1 {
-                return parse_rg(ctx, &output.stdout, cap);
+            if output.exit_code == 0 || output.exit_code == 1 || output.timed_out {
+                mut res := parse_rg(ctx, &output.stdout, cap);
+                if output.timed_out {
+                    res.truncated = true;
+                    res.timed_out = true;
+                }
+                return res;
             }
             if !literal {
                 return ToolError::Invalid(f"search failed: {output.stderr.to_text_lossy()}");
@@ -688,11 +717,11 @@ fn search_files(
         },
         Err(e) => { _ := e; }
     }
-    native_search(ctx, pattern, &abs, cap)
+    native_search(ctx, pattern, &abs, cap, stop)
 }
 
 fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
-    mut res := SearchResult { matches: []SearchMatch(), truncated: false, engine: "rg".to_string() };
+    mut res := SearchResult { matches: []SearchMatch(), truncated: false, timed_out: false, engine: "rg".to_string() };
     for row in out.lines() {
         if row.len() == 0 {
             continue;
@@ -726,13 +755,14 @@ fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
 
 // Deterministic literal fallback when `rg` is unavailable: sorted walk, `.git` skipped, binary
 // files skipped.
-fn native_search(ctx: &ToolContext, pattern: &[u8], abs: &string, cap: u64) -> SearchResult {
+fn native_search(ctx: &ToolContext, pattern: &[u8], abs: &string, cap: u64, stop: &SearchStop) -> SearchResult {
     mut res := SearchResult {
         matches: []SearchMatch(),
         truncated: false,
+        timed_out: false,
         engine: "native".to_string(),
     };
-    search_walk(ctx, pattern, abs, cap, &mut res, 0);
+    search_walk(ctx, pattern, abs, cap, stop, &mut res, 0);
     res
 }
 
@@ -741,10 +771,16 @@ fn search_walk(
     pattern: &[u8],
     path: &string,
     cap: u64,
+    stop: &SearchStop,
     res: &mut SearchResult,
     depth: u64
 ) {
     if res.truncated || (depth > 64) {
+        return;
+    }
+    if stop.hit() {
+        res.truncated = true;
+        res.timed_out = true;
         return;
     }
     md := fs::symlink_metadata(path.bytes()) ?? return;
@@ -754,7 +790,7 @@ fn search_walk(
             if name == ".git" {
                 continue;
             }
-            search_walk(ctx, pattern, &(path + "/" + name.to_text_lossy()), cap, res, depth + 1);
+            search_walk(ctx, pattern, &(path + "/" + name.to_text_lossy()), cap, stop, res, depth + 1);
             if res.truncated {
                 return;
             }
@@ -771,6 +807,11 @@ fn search_walk(
     mut n: u64 = 0;
     for row in data.lines() {
         n += 1;
+        if (n % 1024 == 0) && stop.hit() {
+            res.truncated = true;
+            res.timed_out = true;
+            return;
+        }
         if row.find(pattern).is_some() {
             if res.matches.len() >= cap {
                 res.truncated = true;
@@ -787,6 +828,61 @@ fn search_walk(
                 );
         }
     }
+}
+
+pub struct SearchReply {
+    pub ok: bool,
+    pub content: string
+}
+
+struct SearchShared {
+    ctx: ToolContext,
+    args: string,
+    stop: SearchStop,
+    reply: chan::Channel<SearchReply>
+}
+
+// A search on its own thread. Dropping the job stops it.
+pub struct SearchJob {
+    shared: rc::Arc<SearchShared>
+}
+
+impl SearchJob {
+    pub fn poll(&self) -> SearchReply? {
+        s := self.shared.get();
+        if Some(r) := s.reply.try_recv() {
+            return Some(r);
+        }
+        // The thread stops itself at the deadline, unless one read never returns.
+        if now_ms() >= s.stop.deadline + 5000 {
+            return Some(SearchReply { ok: false, content: "search timed out".to_string() });
+        }
+        None
+    }
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) {
+        self.shared.get().stop.cancelled.lock(|flag| { flag.* = true; });
+    }
+}
+
+// Starts `search_files` with JSON `args`; None when no thread can start.
+pub fn start_search(ctx: ToolContext, args: string) -> SearchJob? {
+    shared := rc::Arc::new(SearchShared { ctx, args, stop: SearchStop::new(), reply: chan::bounded<SearchReply>(1) });
+    peer := shared.clone();
+    mut cfg := thread::config();
+    cfg.name = "borg-search".to_string();
+    t := thread::spawn<u64>(cfg, [move peer] |tc: &thread::Ctx| -> u64 {
+        s := peer.get();
+        parsed := json::parse(s.args.bytes()) ?? json::Value::Null;
+        r := do_search(&s.ctx, &parsed, &s.stop);
+        content := if r.ok { json::to_text(&r.result) } else { r.error.bytes().to_text_lossy() };
+        s.reply.send(SearchReply { ok: r.ok, content }).ignore();
+        0
+    }) ?? return None;
+    t.detach();
+    Some(SearchJob { shared })
 }
 
 // ---------- supervised subprocesses ----------
@@ -1560,7 +1656,8 @@ pub fn dispatch_value(ctx: &ToolContext, op: &[u8], args: &json::Value) -> Built
             return do_list(ctx, args);
         },
         "search_files" => {
-            return do_search(ctx, args);
+            stop := SearchStop::new();
+            return do_search(ctx, args, &stop);
         },
         "exec" => {
             return do_exec(ctx, args);
@@ -1697,14 +1794,14 @@ fn do_list(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     }
 }
 
-fn do_search(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
+fn do_search(ctx: &ToolContext, args: &json::Value, stop: &SearchStop) -> BuiltinReply {
     pattern := need_str(args, b"pattern") ?? return failed(
         invalid(b"`pattern` (string) is required")
     );
     path := arg_str(args, b"path") ?? ".".to_string();
     literal := arg_bool(args, b"literal", false);
     limit := arg_u64(args, b"limit", DEFAULT_SEARCH_LIMIT);
-    match search_files(ctx, pattern.bytes(), path.bytes(), literal, limit) {
+    match search_files(ctx, pattern.bytes(), path.bytes(), literal, limit, stop) {
         Ok(r) => {
             mut ms_arr := []json::Value();
             for m in &r.matches {
@@ -1717,6 +1814,7 @@ fn do_search(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
             mut ms := []json::Member();
             put(&mut ms, "matches", json::Value::Array(ms_arr));
             put(&mut ms, "truncated", json::Value::Bool(r.truncated));
+            put(&mut ms, "timed_out", json::Value::Bool(r.timed_out));
             put(&mut ms, "engine", jstr(r.engine.bytes()));
             return done(json::Value::Object(ms));
         },
