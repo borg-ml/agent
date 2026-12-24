@@ -451,7 +451,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     } else if ui_window::phone() {
         // Where these sessions run, in place of the keys a phone does not have.
         name := if app.online { app.host.to_string() } else { f"{app.host} is offline. Reconnecting\u{2026}" };
-        nw := w.label_width(&name, 12.5, 450.0) ?? 80;
+        nw := (w.label_width(&name, 12.5, 450.0) ?? 80).min(width - 32);
         w.label((width - nw) / 2, height - 15, nw + 4, &name, MUTED, 12.5, 450.0);
     } else {
         mut hk := []string(); mut hl := []string();
@@ -1028,6 +1028,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             else if !update_ready { app.wait_ms().min(2000) } // keep looking for an installed update
             else { app.wait_ms() };
         if (pulse_anim || spinner_anim) && !app.dirty { app.dirty = true; }
+        // The composer takes no typing until the daemon has the last message, a round trip away.
+        @if target.env != .host { ui_window::hold_typing(reading && app.pending); }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         @if target.env != .host {
             w.tapped(&event);

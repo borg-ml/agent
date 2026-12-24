@@ -63,6 +63,7 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
     extern "C" lib "grail_wl" fn gui_wl_origin_y(w: u64) -> f32;
     extern "C" lib "grail_wl" fn gui_wl_generation(w: u64) -> u32;
     extern "C" lib "grail_wl" fn gui_wl_take_resumed(w: u64) -> i32;
+    extern "C" lib "grail_wl" fn gui_wl_hold_typing(w: u64, hold: i32);
     extern "C" lib "grail_wl" fn gui_wl_take_link(w: u64, out: CMutPtr, cap: u64) -> u64;
     extern "C" lib "grail_wl" fn gui_wl_open_url(w: u64, url: CStr) -> i32;
     extern "C" lib "grail_ui_vk" fn gui_vk_set_origin(vk: u64, x: f32, y: f32);
@@ -77,6 +78,7 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
             buf[..n].to_vec()
         }
     }
+    pub fn hold_typing(on: bool) { unsafe { wl := gui_wl_active(); if wl != 0 { gui_wl_hold_typing(wl, if on { 1 } else { 0 }); } } }
     pub fn take_resumed() -> bool { unsafe { wl := gui_wl_active(); wl != 0 && gui_wl_take_resumed(wl) != 0 } }
     pub fn open_url(url: &str) { unsafe { wl := gui_wl_active(); if wl != 0 { gui_wl_open_url(wl, ffi_client::cstring(url.bytes()).cstr()); } } }
 }
@@ -476,6 +478,9 @@ pub struct Window {
     pub prefs: ui_preferences::Preferences,
     // A phone's: which surface `vk` draws to, and where a tap opens the keyboard.
     generation: u32 = 1,
+    // The renderer's size, and whether its surface asked to be set up again.
+    pixels: (u32, u32) = (0, 0),
+    stale: bool = false,
     editor: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     keyboard_on: bool = false,
     access: ui_access::Bridge?,
@@ -651,12 +656,14 @@ pub fn pictographs(text: &[u8]) -> bool {
 fn emoji_face() -> []u8 {
     path := host::env("BORG_UI_EMOJI");
     if path.len() > 0 { return ui_fonts::read(&path); }
+    // Apple's own is 190 MB, more than a phone should hold for this.
+    own := carried("NotoColorEmoji.ttf");
+    if own.len() > 0 { return own; }
     for p in [
         "/usr/share/fonts/noto/NotoColorEmoji.ttf",
         "/system/fonts/NotoColorEmoji.ttf",
         "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
         "/System/Library/Fonts/Apple Color Emoji.ttc",
-        "/System/Library/Fonts/Core/AppleColorEmoji.ttc",
         "C:/Windows/Fonts/seguiemj.ttf"
     ] {
         data := ui_fonts::read(p.bytes());
@@ -797,6 +804,7 @@ impl Window {
                 // The surface went with the app's last visit to the foreground; so did its renderer.
                 generation := gui_wl_generation(self.wl);
                 if generation != self.generation {
+                    self.pixels = (pw, ph);
                     self.generation = generation;
                     self.forget_textures();
                     gui_vk_destroy(self.vk);
@@ -805,7 +813,12 @@ impl Window {
                     return;
                 }
             }
-            gui_vk_resize(self.vk, pw, ph);
+            // A phone's keyboard changes the space for the UI, not the surface.
+            if self.stale || pw != self.pixels.0 || ph != self.pixels.1 {
+                self.stale = false;
+                self.pixels = (pw, ph);
+                gui_vk_resize(self.vk, pw, ph);
+            }
         }
     }
 
@@ -1697,6 +1710,7 @@ impl Window {
     pub fn present(&mut self) -> bool {
         rc := unsafe { gui_vk_end_frame(self.vk) };
         if rc == 1 {
+            self.stale = true;
             self.resize();
         }
         if self.accessible {
