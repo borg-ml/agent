@@ -1074,7 +1074,8 @@ impl Composer {
         w.describe(.Button, action, "", false, btn_r.x, btn_r.y, btn_r.w, btn_r.h);
 
         // Right-side minimal outline Mic / Dictation glass pill (pulses crimson-amber while recording)
-        if !code && !app.pending {
+        // A phone's keyboard has its own.
+        if !code && !app.pending && !ui_window::phone() {
             mic_r := rect(btn_r.x - 36, btn_y + 1, 30, 30);
             self.hits.dictation = mic_r;
             h_mic := px > 0.0 && py > 0.0 && ui_geometry::contains(mic_r, px.i64(), py.i64());

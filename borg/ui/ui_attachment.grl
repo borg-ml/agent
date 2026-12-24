@@ -12,7 +12,7 @@ use sha256;
 const LIMIT: u64 = 52428800;
 const SOFT_PNG_LIMIT: u64 = 12582912;
 
-@if target.os == .linux {
+@if (target.os == .linux) && (target.env == .host) {
     // Linux: pin first, without opening devices, following links or blocking on pipes.
     $c struct How { flags: u64, mode: u64, resolve: u64 }
     $c struct Stat { mask: u32, block: u32, attrs: u64, links: u32, uid: u32, gid: u32,
@@ -54,7 +54,7 @@ const SOFT_PNG_LIMIT: u64 = 12582912;
     }
 }
 
-@if target.os != .linux {
+@if (target.os != .linux) || (target.env != .host) {
     fn local(path: &[u8]) -> []u8 {
         if path.len() == 0 || path.len() >= 4096 || !path.is_utf8() { return []; }
         for b in path { if b < 32 || b == 127 { return []; } }
