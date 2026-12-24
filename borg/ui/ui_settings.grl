@@ -496,8 +496,11 @@ impl Settings {
         w.fill_alpha(rect(0, 0, sw, sh), 0x090708, 0.56 * ease);
 
         // Centered floating Liquid Glass Settings sheet
-        mw := (sw - 96).min(900).max(540);
-        mh := (sh - 96).min(620).max(380);
+        // A window too narrow for a sidebar: the whole of it, sections as chips under the title and
+        // each row's choices under its text.
+        narrow := sw < 640;
+        mw := if narrow { sw } else { (sw - 96).min(900).max(540) };
+        mh := if narrow { sh } else { (sh - 96).min(620).max(380) };
         mx := (sw - mw) / 2;
         my := (sh - mh) / 2 + rise;
         mr := rect(mx, my, mw, mh);
@@ -512,7 +515,7 @@ impl Settings {
         w.set_text_alpha(ease);
         w.label(mx + 22, my + 32, 180, "Settings", 0xf7f1ee, 16.0, 620.0);
         sec_t := section_name(self.section);
-        w.label(mx + 210, my + 32, mw - 280, sec_t, 0xa89ea3, 14.0, 520.0);
+        if !narrow { w.label(mx + 210, my + 32, mw - 280, sec_t, 0xa89ea3, 14.0, 520.0); }
 
         // Close button (×)
         cr := rect(mx + mw - 40, my + 12, 28, 28);
@@ -522,12 +525,19 @@ impl Settings {
         w.label(cr.x + 9, cr.y + 19, 14, "×", if chov { 0xffffff } else { 0xc6bac0 }, 15.0, 550.0);
 
         // Left category sidebar (190px)
-        side_w: i64 = 188;
-        w.fill_alpha(rect(mx + side_w, my + hdr_h + 1, 1, mh - hdr_h - 2), 0xffffff, 0.025 * ease);
+        side_w: i64 = if narrow { 0 } else { 188 };
+        if !narrow { w.fill_alpha(rect(mx + side_w, my + hdr_h + 1, 1, mh - hdr_h - 2), 0xffffff, 0.025 * ease); }
         self.nav_rects.clear();
+        mut chip_x := mx + 14;
+        mut chip_y := my + hdr_h + 12;
         for i in SEC_COUNT {
-            ny := my + hdr_h + 14 + i.i64() * 38;
-            nr := rect(mx + 12, ny, side_w - 24, 32);
+            mut nr := rect(mx + 12, my + hdr_h + 14 + i.i64() * 38, side_w - 24, 32);
+            if narrow {
+                nw := (w.label_width(section_name(i), 13.5, 580.0) ?? 70) + 26;
+                if chip_x + nw > mx + mw - 14 { chip_x = mx + 14; chip_y += 42; }
+                nr = rect(chip_x, chip_y, nw, 36);
+                chip_x += nw + 6;
+            }
             self.nav_rects.push(nr);
             sel := i == self.section;
             nhov := has_ptr && ui_geometry::contains(nr, px.i64(), py.i64());
@@ -538,17 +548,18 @@ impl Settings {
             }
             lbl := section_name(i);
             col: u32 = if sel { 0xfaf4f1 } else if nhov { 0xe6dce0 } else { 0xa89ea3 };
-            w.label(nr.x + 12, nr.y + 21, nr.w - 20, lbl, col, 13.5, if sel { 580.0 } else { 480.0 });
+            w.label(nr.x + 12, nr.y + nr.h / 2 + 5, nr.w - 12, lbl, col, 13.5, if sel { 580.0 } else { 480.0 });
         }
         // Bottom hint in sidebar
-        w.label(mx + 22, my + mh - 18, side_w - 32, "Ctrl+,  ·  Esc", 0x6f666b, 11.5, 450.0);
+        if !narrow { w.label(mx + 22, my + mh - 18, side_w - 32, "Ctrl+,  ·  Esc", 0x6f666b, 11.5, 450.0); }
 
         // Right scrollable content pane
-        cx := mx + side_w + 18;
-        cw := mw - side_w - 36;
-        cy0 := my + hdr_h + 12;
-        ch := mh - hdr_h - 24;
-        row_h: i64 = 66;
+        pad: i64 = if narrow { 12 } else { 18 };
+        cx := mx + side_w + pad;
+        cw := mw - side_w - 2 * pad;
+        cy0 := if narrow { chip_y + 48 } else { my + hdr_h + 12 };
+        ch := my + mh - 12 - cy0;
+        row_h: i64 = if narrow { 106 } else { 66 };
         total_h := self.items.len().i64() * row_h;
         self.max_scroll = (total_h - ch).max(0);
         self.scroll = self.scroll.clamp(0, self.max_scroll);
@@ -585,25 +596,31 @@ impl Settings {
             } else if it.kind == 1 {
                 // Right-aligned segmented choice pills
                 mut rx := rr.x + rr.w - 12;
+                pill_h: i64 = if narrow { 34 } else { 26 };
+                if narrow {
+                    mut all: i64 = 0;
+                    for o in &it.opts { all += (w.label_width(o, 12.0, 540.0) ?? 48) + 24; }
+                    rx = rr.x + 8 + all;
+                }
                 mut oi := it.opts.len();
                 while oi > 0 {
                     oi -= 1;
                     lbl := &it.opts[oi];
                     lw := (w.label_width(lbl, 12.0, 540.0) ?? 48) + 18;
-                    pr := rect(rx - lw, rr.y + (rr.h - 26) / 2, lw, 26);
+                    pr := rect(rx - lw, if narrow { rr.y + 56 } else { rr.y + (rr.h - pill_h) / 2 }, lw, pill_h);
                     self.opt_hits.push(HitOpt { item_idx: i, opt_idx: oi, rect: pr });
                     sel := oi == it.selected;
                     phov := has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
                     if sel {
                         w.pill(pr, 0xf27d24, (if phov { 0.34 } else { 0.24 }) * ease, 0xdc6418, (if phov { 0.22 } else { 0.15 }) * ease, 0xffb570, (if phov { 0.72 } else { 0.50 }) * ease);
-                        w.label(pr.x + 9, pr.y + 17, lw - 12, lbl, 0xfaf4f1, 12.0, 580.0);
+                        w.label(pr.x + 9, pr.y + pill_h / 2 + 4, lw - 12, lbl, 0xfaf4f1, 12.0, 580.0);
                     } else {
                         w.pill(pr, 0xffffff, (if phov { 0.11 } else { 0.04 }) * ease, 0xffffff, (if phov { 0.07 } else { 0.025 }) * ease, 0xffffff, (if phov { 0.24 } else { 0.09 }) * ease);
-                        w.label(pr.x + 9, pr.y + 17, lw - 12, lbl, if phov { 0xf2e9e6 } else { 0xa89ea3 }, 12.0, 500.0);
+                        w.label(pr.x + 9, pr.y + pill_h / 2 + 4, lw - 12, lbl, if phov { 0xf2e9e6 } else { 0xa89ea3 }, 12.0, 500.0);
                     }
                     rx -= lw + 6;
                 }
-                ctrl_left = rx - 10;
+                ctrl_left = if narrow { rr.x + rr.w - 14 } else { rx - 10 };
             } else if it.kind == 2 {
                 // Action pill button
                 lw := ((w.label_width(&it.action_label, 12.5, 560.0) ?? 80) + 22).min(210);

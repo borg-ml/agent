@@ -1472,11 +1472,18 @@ impl Browser {
             self.fail("Not connected");
             return;
         }
-        path := match fs::current_dir() {
-            Ok(p) => borg_paths::slash(p.bytes),
-            Err(e) => { self.fail("Cannot read current directory"); return; }
-        };
-        if path.len() == 0 || !path.is_utf8() { self.fail("Invalid current directory"); return; }
+        mut path := []u8();
+        @if target.env == .host {
+            path = match fs::current_dir() {
+                Ok(p) => borg_paths::slash(p.bytes),
+                Err(e) => { self.fail("Cannot read current directory"); return; }
+            };
+        }
+        @if target.env != .host {
+            // The folder is the computer's: the latest session's, else the daemon's own default.
+            if self.rows.len() != 0 { path = self.rows[0].cwd.bytes().to_vec(); }
+        }
+        if (path.len() == 0 && !ui_window::phone()) || !path.is_utf8() { self.fail("Invalid current directory"); return; }
         cwd := ffi_client::cstring(&path);
         mut cmd := []u8[0; 16];
         unset := CPtr::null();

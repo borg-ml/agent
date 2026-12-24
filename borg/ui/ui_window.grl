@@ -511,7 +511,7 @@ pub struct Window {
     widths: []WidthEntry = [], width_buckets: []u32 = [], width_next: u64 = 0
 }
 
-fn target_phone() -> bool {
+pub fn phone() -> bool {
     @if target.env != .host { return true; } else { return false; }
 }
 
@@ -764,7 +764,7 @@ impl Window {
     pub fn typing(&mut self, on: bool) {
         self.typing_on = on;
         @if target.env != .host { self.keyboard_on = self.keyboard_on && on; }
-        up := if target_phone() { self.keyboard_on } else { on };
+        up := if phone() { self.keyboard_on } else { on };
         unsafe {
             gui_wl_set_text_input(self.wl, if up { 1 } else { 0 }, 0, 0, 0, 0);
         }
