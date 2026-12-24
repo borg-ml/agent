@@ -958,8 +958,17 @@ pub struct Transcript {
     rows: []Message,
     pub revision: u64 = 0,
     through: u64 = 0,
-    running: u64 = 0
+    running: u64 = 0,
+    // Settings that decide whether a new tool call or reasoning block starts open.
+    pub auto_expand_tools: bool = false,
+    pub auto_expand_thinking: bool = false,
+    // Rows at the end that the journal does not hold yet: messages on their way or queued.
+    waiting: u64 = 0
 }
+
+pub struct Waiting { pub text: string, pub queued: bool }
+
+const WAITING_ID: u64 = 18446744073709551000;
 
 impl Transcript {
     pub fn new() -> Transcript {
@@ -967,6 +976,34 @@ impl Transcript {
     }
 
     pub fn len(&self) -> u64 { self.rows.len() }
+    pub fn journal_len(&self) -> u64 { self.rows.len() - self.waiting }
+
+    // Whether the journal shows a message from the user newer than `block`.
+    pub fn user_after(&self, block: u64) -> bool {
+        mut i := self.journal_len();
+        while i > 0 {
+            i -= 1;
+            if self.rows[i].block_id <= block { return false; }
+            if self.rows[i].user { return true; }
+        }
+        false
+    }
+
+    pub fn newest(&self) -> u64 { if self.journal_len() == 0 { 0 } else { self.rows[self.journal_len() - 1].block_id } }
+
+    // Their ids sort after every journaled block, so new blocks go in above them.
+    pub fn set_waiting(&mut self, items: &[Waiting]) {
+        if self.waiting == 0 && items.len() == 0 { return; }
+        while self.waiting > 0 { self.rows.pop(); self.waiting -= 1; }
+        for k, m in items {
+            if k == 64 { break; }
+            self.rows.push(Message { block_id: WAITING_ID + k, user: true, text: m.text.to_string(), streaming: false,
+                tool_meta: (if m.queued { "queued" } else { "" }).to_string(), created_ms: net_tunnel::wall_ms(), .. });
+            self.waiting += 1;
+            self.rows[self.rows.len() - 1].index_tail();
+        }
+        self.revision += 1;
+    }
 
     pub fn view(&self, index: u64) -> &Message { &self.rows[index] }
 
@@ -979,6 +1016,7 @@ impl Transcript {
 
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.waiting = 0;
         self.through = 0;
         self.running = 0;
         self.revision += 1;
@@ -1000,6 +1038,7 @@ impl Transcript {
             bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
             if Some(mut row) := cached(b.block_id, &bytes) {
                 row.created_ms = b.created_ms;
+                self.expand_new(&mut row);
                 self.rows.push(row);
                 self.rows[self.rows.len() - 1].index_tail();
                 m := &self.rows[self.rows.len() - 1];
@@ -1022,6 +1061,13 @@ impl Transcript {
     }
 
     pub fn language(&self, i: u64) -> string { self.rows[i].language.to_string() }
+
+    // A new tool call or reasoning block opens when Settings asks for it.
+    fn expand_new(&self, row: &mut Message) {
+        if row.detail.len() == 0 { return; }
+        if row.language == "tool" || row.language == "diff" { row.expanded = self.auto_expand_tools; }
+        else if row.language == "thinking" { row.expanded = self.auto_expand_thinking; }
+    }
 
     pub fn toggle(&mut self, id: u64) -> bool {
         i := self.locate(id);
@@ -1219,6 +1265,7 @@ impl Transcript {
                 } else {
                     now_ts := net_tunnel::wall_ms();
                     row.created_ms = now_ts;
+                    self.expand_new(&mut row);
                     self.rows.insert(at, row);
                     if self.rows[at].language == "compaction" && self.rows[at].status != COMPACT_RUNNING {
                         el := self.settle_running_compactions(now_ts, true);
@@ -1239,6 +1286,15 @@ impl Transcript {
             }
             self.rows[at].text.append(chunk);
             self.rows[at].streaming = true;
+            // The preview comes from the first commit, which may carry only the opening word.
+            if self.rows[at].language == "thinking" {
+                preview := first_line_preview(&self.rows[at].text, 112);
+                mut title := "Reasoning".to_string();
+                if preview.len() > 0 { title.append(&f"  {preview}"); }
+                if self.rows[at].tool_meta.len() > 0 { title.append(&f" · {self.rows[at].tool_meta}"); }
+                self.rows[at].tool_summary = preview;
+                self.rows[at].detail = title;
+            }
             self.revision += 1;
         }
         self.rows[at].index_tail();

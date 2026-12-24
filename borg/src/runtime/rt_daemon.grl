@@ -1770,6 +1770,8 @@ struct Turn {
     running_cell: []BgCell,
     // Live tool-call cards opened while the provider is still streaming tool call arguments.
     streaming_tools: []StreamingTool,
+    // The user steered while a call was being written: it starts, then moves to the background.
+    steer_after_call: bool,
     // Live tool-call cards emitted by an ACP agent during this turn.
     acp_tools: []AcpToolBlock,
     // Recent `agent_mcp.call` inputs buffered if MCP call arrives just before ACP's `tool_call` frame.
@@ -1863,6 +1865,7 @@ fn idle_turn() -> Turn {
         running_shell: []BgShell(),
         running_cell: []BgCell(),
         streaming_tools: []StreamingTool(),
+        steer_after_call: false,
         acp_tools: []AcpToolBlock(),
         pending_mcp_inputs: []PendingMcpInput(),
         acp_steer_after_tool: false,
@@ -7309,7 +7312,7 @@ impl Daemon {
         // Defer transcript emission for human messages that cannot be admitted to the provider yet
         // (queued behind an active turn, or steering ACP / compaction) so they live cleanly in
         // Pending Input until admitted, can be recalled with Up, and never duplicate images.
-        defer_human := is_user_direct && self.sessions[si].turn.active && (!steer || !preempt || (self.sessions[si].turn.phase == Phase::Acp) || (self.sessions[si].turn.phase == Phase::Compact) || ((self.sessions[si].turn.phase == Phase::Approval) && self.has_acp_approval(si)));
+        defer_human := is_user_direct && self.sessions[si].turn.active && (!steer || !preempt || self.writing_call(si) || (self.sessions[si].turn.phase == Phase::Acp) || (self.sessions[si].turn.phase == Phase::Compact) || ((self.sessions[si].turn.phase == Phase::Approval) && self.has_acp_approval(si)));
         mut ready_blobs := copy_strings(blobs);
         mut pass_emit := emit_blocks;
         if !defer_human {
@@ -10495,6 +10498,7 @@ impl Daemon {
             }
         } else if ph == Phase::Tools {
             self.run_next_tool(si);
+            self.steer_after_call(si);
         } else if ph == Phase::Exec {
             self.step_running_exec(si);
         } else if ph == Phase::Python {
@@ -12483,6 +12487,41 @@ impl Daemon {
         self.record_results(si);
     }
 
+    // The reasoning of a step a steer cuts short. A provider takes back only a finished, signed
+    // block, so the unfinished rest has to reach the model as text.
+    fn take_cut_thinking(&mut self, si: u64) -> string {
+        if self.sessions[si].turn.signature.len() > 0 { return "".to_string(); }
+        all := self.sessions[si].turn.thinking.bytes().to_vec();
+        mut done: u64 = 0;
+        for p in &self.sessions[si].turn.ordered_reasoning {
+            match p { .Thinking(t) => { done += t.text.len(); }, _ => {} }
+        }
+        if done >= all.len() { return "".to_string(); }
+        if done == 0 { self.sessions[si].turn.thinking = "".to_string(); }
+        rest := all[done..].to_text_lossy();
+        trunc_text(rest.bytes().trim(), 24000).to_text_lossy()
+    }
+
+    // The model is part way through a tool call.
+    fn writing_call(&self, si: u64) -> bool {
+        (self.sessions[si].turn.phase == Phase::Stream) && (self.sessions[si].turn.streaming_tools.len() > 0)
+    }
+
+    // Delivers a steer that waited for the call being written, once that call runs or asks. One
+    // that finished at once leaves the steer to the end of the step.
+    fn steer_after_call(&mut self, si: u64) {
+        if !self.sessions[si].turn.steer_after_call { return; }
+        if self.sessions[si].turn.pending_steers.len() == 0 {
+            self.sessions[si].turn.steer_after_call = false;
+            return;
+        }
+        ph := self.sessions[si].turn.phase;
+        if (ph == Phase::Exec) || (ph == Phase::Python) || (ph == Phase::WaitAgent) || (ph == Phase::Approval) {
+            self.sessions[si].turn.steer_after_call = false;
+            self.apply_pending_steers(si);
+        }
+    }
+
     fn apply_pending_steers(&mut self, si: u64) {
         turn := self.sessions[si].turn.id;
         ph := self.sessions[si].turn.phase;
@@ -12517,14 +12556,21 @@ impl Daemon {
             self.broadcast_pending_update(si);
             return;
         }
+        if self.writing_call(si) {
+            self.sessions[si].turn.steer_after_call = true;
+            self.broadcast_pending_update(si);
+            return;
+        }
         mut batch := []QueuedPrompt();
         while self.sessions[si].turn.pending_steers.len() > 0 {
             batch.push(self.sessions[si].turn.pending_steers.remove(0));
         }
+        mut parts := []rt_context::ContextPart();
         if ph == Phase::Stream {
-            // A half-generated call never runs. Left open it stays "Generating" and lends its
-            // reserved slot above the user's message to the next reply.
-            self.finalize_streaming_tools(si, borg_proto::TOOL_STATUS_CANCELLED);
+            cut := self.take_cut_thinking(si);
+            if cut.len() > 0 {
+                parts.push(rt_context::ContextPart::Text(f"<interrupted-reasoning>\nYour reasoning up to when this message arrived. The user has not had it as a reply.\n{cut}\n</interrupted-reasoning>"));
+            }
             self.close_step(si, false);
             self.retire_stream(si);
             self.sessions[si].turn.calls.clear();
@@ -12563,7 +12609,6 @@ impl Daemon {
                 }
             }
         }
-        mut parts := []rt_context::ContextPart();
         bg_notes := self.drain_bg_notes(si);
         if bg_notes.len() > 0 {
             parts.push(rt_context::ContextPart::Text(f"<background-updates>\n{bg_notes}\n</background-updates>"));
@@ -20347,7 +20392,9 @@ impl Daemon {
             self.sessions[si].turn.ran_non_wait_tool = true;
         }
         low_nm := acp_effective_mcp_name(row.name.bytes(), row.title.bytes(), row.raw_input.bytes());
-        if (low_nm == b"send_user_message") || low_nm.ends_with(b"__send_user_message") {
+        // Calls over an MCP bridge (`mcp_borg_agent_*`, `mcp__borg_agent__*`) stay visible as tool calls.
+        mcp_row := (row.name.to_lower().find("mcp").is_some()) || (row.title.to_lower().find("mcp").is_some());
+        if !mcp_row && ((low_nm == b"send_user_message") || low_nm.ends_with(b"__send_user_message")) {
             return;
         }
         self.close_thinking(si);

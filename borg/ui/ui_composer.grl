@@ -1,4 +1,5 @@
 module ui_composer;
+use mem;
 use borg_proto;
 use strings;
 use ui_buffer;
@@ -515,8 +516,9 @@ fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     rx -= iw + 10;
     // Title on left
     w.pill(rect(bar.x + 12, bar.y + 16, 6, 6), 0xf0ad32, 0.96, 0xf0ad32, 0.96, 0, 0.0);
-    lbl := f"Approve {a.tool}: {a.title}";
-    w.label(bar.x + 24, bar.y + 23, (rx - (bar.x + 24)).max(40), &lbl, 0xf5d48a, 12.5, 560.0);
+    room := (rx - (bar.x + 24)).max(40);
+    lbl := if room < 160 { "Approve?".to_string() } else { f"Approve {a.tool}: {a.title}" };
+    w.label(bar.x + 24, bar.y + 23, room, &lbl, 0xf5d48a, 12.5, 560.0);
 }
 
 fn draw_cell_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, hits: &mut StripHits) {
@@ -608,6 +610,10 @@ pub struct Composer {
     pub runtime: string,
     clause: ui_window::Preedit = ui_window::Preedit { .. },
     sent: bool = false,
+    // What is on its way, given back if it fails, and an Enter that came before it arrived.
+    out_text: []u8 = [],
+    out_image: ui_attachment::Image = ui_attachment::Image { .. },
+    again: bool = false,
     last_send_ms: u64 = 0,
     image: ui_attachment::Image = ui_attachment::Image { .. },
     rejected: bool = false,
@@ -728,15 +734,27 @@ impl Composer {
 
     pub fn sending(&self) -> bool { self.sent }
 
+    // The message left the editor when it was sent; one that failed comes back above what was
+    // typed since.
     pub fn resolve(&mut self, delivered: bool) {
-        if delivered {
-            cap := if self.runtime.len() > 0 { ui_buffer::CELL_MAX_BYTES } else { ui_buffer::CHAT_MAX_BYTES };
-            self.editor = ui_buffer::multiline(cap);
-            self.editor.history(true);
-            self.image = ui_attachment::Image { .. };
-            self.rejected = false;
+        if !delivered {
+            mut text := mem::replace(&mut self.out_text, []u8());
+            typed := self.editor.text().to_vec();
+            if typed.len() > 0 { if text.len() > 0 { text.append("\n"); } text.append(&typed); }
+            self.restore_at(&text, text.len());
+            if self.image.bytes.len() == 0 { self.image = mem::replace(&mut self.out_image, ui_attachment::Image { .. }); }
+            self.again = false;
         }
+        self.out_text = [];
+        self.out_image = ui_attachment::Image { .. };
         self.sent = false;
+    }
+
+    // Sends what an Enter asked for while the last message was still on its way.
+    pub fn follow_up(&mut self, app: &mut ui_sessions::Browser) {
+        if !self.again || app.pending { return; }
+        self.again = false;
+        self.submit(app);
     }
 
     pub fn paste_bytes(&mut self, bytes: &[u8]) -> bool {
@@ -1017,7 +1035,7 @@ impl Composer {
                 if code { w.code(tx, y + 16, tw_max, row, 0xe8e0df); }
                 else { w.label(tx, y + 16, tw_max, row, 0xe8e0df, 15.0, 400.0); }
             }
-            if focused && i == focus && !app.pending {
+            if focused && i == focus {
                 cursor := (ui_edit::caret_x(l, caret) / s).round().i64();
                 w.card(rect(tx + cursor - 2, y + 2, 2, 18), 1.0, 2.0, 0.0, caret_col, 1.0, caret_col, 1.0, 0, 0.0);
                 w.input_area(tx, y, tw_max, cursor);
@@ -1028,7 +1046,9 @@ impl Composer {
         btn_inset: i64 = 9;
         btn_h: i64 = 32;
         btn_y := dock_r.y + dock_r.h - btn_inset - btn_h;
-        if !code && !app.pending {
+        // A send is only worth showing once it takes a while.
+        slow := app.pending && (!self.sent || net_tunnel::now_ms() > self.last_send_ms + 700);
+        if !code {
             att_r := rect(dock_r.x + 10, btn_y + 1, 30, 30);
             self.hits.attach = att_r;
             h_att := px > 0.0 && py > 0.0 && ui_geometry::contains(att_r, px.i64(), py.i64());
@@ -1039,13 +1059,13 @@ impl Composer {
 
         // Right-side Paper Airplane send/steer/queue button, or Stop when running with empty input
         has_input := display.len() > 0 || self.image.bytes.len() > 0 || code;
-        is_stop_btn := !app.pending && !code && !has_input && app.running;
-        action := if app.pending { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Steer" } else { "Queue" } } else { "Send" };
+        is_stop_btn := !slow && !code && !has_input && app.running;
+        action := if slow { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Steer" } else { "Queue" } } else { "Send" };
         btn_w: i64 = if code { 72 } else { 32 };
         btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, btn_y, btn_w, btn_h);
         self.hits.send = btn_r;
-        hover_btn := !app.pending && px > 0.0 && py > 0.0 && ui_geometry::contains(btn_r, px.i64(), py.i64());
-        if app.pending {
+        hover_btn := !slow && px > 0.0 && py > 0.0 && ui_geometry::contains(btn_r, px.i64(), py.i64());
+        if slow {
             w.pill(btn_r, 0xffffff, 0.04, 0xffffff, 0.025, 0xffffff, 0.10);
             w.spinner(btn_r.x + (btn_r.w - 9) / 2, btn_r.y + 11, 0xbab0b4, 0.88);
         } else if code {
@@ -1075,7 +1095,7 @@ impl Composer {
 
         // Right-side minimal outline Mic / Dictation glass pill (pulses crimson-amber while recording)
         // A phone's keyboard has its own.
-        if !code && !app.pending && !ui_window::phone() {
+        if !code && !slow && !ui_window::phone() {
             mic_r := rect(btn_r.x - 36, btn_y + 1, 30, 30);
             self.hits.dictation = mic_r;
             h_mic := px > 0.0 && py > 0.0 && ui_geometry::contains(mic_r, px.i64(), py.i64());
@@ -1124,8 +1144,12 @@ impl Composer {
     }
 
     fn submit(&mut self, app: &mut ui_sessions::Browser) {
-        if self.composing() || app.pending { return; }
+        if self.composing() { return; }
         trimmed := self.editor.text().trim();
+        if app.pending {
+            self.again = self.runtime.len() == 0 && (trimmed.len() > 0 || self.image.bytes.len() > 0);
+            return;
+        }
         if self.runtime.len() > 0 {
             if trimmed.len() == 0 { return; }
             app.review(self.id, &self.runtime, &self.editor.text().to_text_lossy());
@@ -1138,14 +1162,22 @@ impl Composer {
             self.rejected = false;
             return;
         }
-        self.sent = app.send(self.id, &self.editor.text().to_text_lossy(), &self.image);
-        if self.sent { self.last_send_ms = net_tunnel::now_ms(); }
+        text := self.editor.text().to_text_lossy();
+        if !app.send(self.id, &text, &self.image) { return; }
+        self.sent = true;
+        self.last_send_ms = net_tunnel::now_ms();
+        self.out_text = text.bytes().to_vec();
+        self.out_image = mem::replace(&mut self.image, ui_attachment::Image { .. });
+        self.editor = ui_buffer::multiline(ui_buffer::CHAT_MAX_BYTES);
+        self.editor.history(true);
+        self.rejected = false;
+        app.echo_sent(&text);
     }
 
     pub fn multiline(&self) -> bool { self.lines.len() > 1 || self.composing() }
 
     pub fn key(&mut self, app: &mut ui_sessions::Browser, code: u32, mods: u32) {
-        if app.pending || self.composing() { return; }
+        if self.composing() { return; }
         ctrl := (mods & 0xc0) != 0;
         alt := (mods & 0x300) != 0;
         shift := (mods & 3) != 0;

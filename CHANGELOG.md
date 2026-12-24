@@ -7,6 +7,17 @@ Git comparison.
 - Borg for Android and iOS: `borg-ui` itself, connected to a computer over Tailscale, the local network or a relay. Scan the code from `borg pair` with the phone's camera, or paste it. `borg/phone/README.md` has how to build it and what is missing.
 - `borg-ui` keeps an approval on screen until it is answered. It used to disappear after two minutes while the session went on waiting for it.
 - `borg-ui`'s Settings fits narrow windows: sections across the top, and each choice under its description.
+- Sending is instant in `borg-ui`: the message appears and the composer clears at once. You can go on typing, and an Enter before the last message has arrived sends when it can instead of being lost. A message that fails comes back to the composer.
+- `borg-ui` shows messages that are waiting for the current action, marked "queued".
+- A message that interrupts Claude's thinking hands the unfinished thought on to it, which it used to lose.
+- `borg-ui`'s plan and goal read like the action lists around them, without the box and highlights. The glow at the bottom is orange while a tool runs, no longer blue.
+- Steering while a tool call is still being written lets it finish: the action starts, moves to the background, and your message is answered. The half-written call used to be thrown away. Steering during thinking or text still interrupts at once.
+- The model menu opens with the current model at the top and Gemini and Claude under it, instead of scrolled down to the current model. Its search takes `5.6` and `5-6` as the same, so "opus 5.6" finds `claude-opus-5-6`.
+- Signing in to Gemini, or any provider, works again after an earlier sign-in was left unfinished: the new one replaces it. It used to be refused until the daemon restarted. A provider's sign-in error shows in its card.
+- `borg-ui`'s Reasoning row now keeps its preview current as reasoning streams in, instead of showing only the opening words until the step ends.
+- Expanded tool and action output in `borg-ui` stays inside a bounded box about 14 lines tall, with its own scrollbar; the mouse wheel scrolls the output without moving the transcript. Settings → Clicking a tool (inline or fullscreen) and Open tool details now apply, as does opening new reasoning.
+- MCP bridge tool calls (`mcp__borg_agent__*`, `mcp_borg_agent_*`) render like every other tool call again in the TUI and `borg-ui`; only Borg's own `send_user_message` stays drawn as its message.
+- Fixed pressing Esc while the Shells or Watchers popover was open cancelling the running turn; Esc now closes the popover, and its rows take clicks and wheel scrolling.
 
 ## 0.28.10 (2026-12-24)
 - Borg tells you when work has stopped: a desktop notification with the session's title, and an optional chime, as Settings → Notifications asks (by default, a notification while its window is unfocused). It stays quiet while a session waits on subagents, shells or watchers and when the next turn starts at once. Works in `borg-ui` and the TUI, which falls back to the terminal's own notification over SSH.

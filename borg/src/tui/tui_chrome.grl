@@ -87,16 +87,19 @@ fn has_upper(s: &[u8]) -> bool {
 }
 
 // OG `fuzzy_matches`: every non-space needle character appears in order, case-insensitively.
+// Model ids write a version 5-6 where people say 5.6: either finds the other.
+fn loose(c: u8) -> u8 { if c == b'.' { b'-' } else { lower(c) } }
+
 fn fuzzy_matches(hay: &[u8], needle: &[u8]) -> bool {
     mut j: u64 = 0;
     for c in needle {
         if c == b' ' {
             continue;
         }
-        want := lower(c);
+        want := loose(c);
         mut found := false;
         while j < hay.len() {
-            h := lower(hay[j]);
+            h := loose(hay[j]);
             j += 1;
             if h == want {
                 found = true;

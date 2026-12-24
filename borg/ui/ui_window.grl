@@ -63,7 +63,6 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
     extern "C" lib "grail_wl" fn gui_wl_origin_y(w: u64) -> f32;
     extern "C" lib "grail_wl" fn gui_wl_generation(w: u64) -> u32;
     extern "C" lib "grail_wl" fn gui_wl_take_resumed(w: u64) -> i32;
-    extern "C" lib "grail_wl" fn gui_wl_hold_typing(w: u64, hold: i32);
     extern "C" lib "grail_wl" fn gui_wl_take_link(w: u64, out: CMutPtr, cap: u64) -> u64;
     extern "C" lib "grail_wl" fn gui_wl_open_url(w: u64, url: CStr) -> i32;
     extern "C" lib "grail_ui_vk" fn gui_vk_set_origin(vk: u64, x: f32, y: f32);
@@ -78,7 +77,6 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
             buf[..n].to_vec()
         }
     }
-    pub fn hold_typing(on: bool) { unsafe { wl := gui_wl_active(); if wl != 0 { gui_wl_hold_typing(wl, if on { 1 } else { 0 }); } } }
     pub fn take_resumed() -> bool { unsafe { wl := gui_wl_active(); wl != 0 && gui_wl_take_resumed(wl) != 0 } }
     pub fn open_url(url: &str) { unsafe { wl := gui_wl_active(); if wl != 0 { gui_wl_open_url(wl, ffi_client::cstring(url.bytes()).cstr()); } } }
 }

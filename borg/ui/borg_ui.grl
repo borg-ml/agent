@@ -105,15 +105,15 @@ fn detect_mode(app: &ui_sessions::Browser, consent_serial: u64) -> ui_glass::Mod
     if consent_serial != 0 || app.first_approval(&app.active).is_some() { return .Approval; }
     if app.error.len() > 0 { return .Error; }
     if app.transcript.running_cell() != 0 { return .Tool; }
-    if app.transcript.len() > 0 {
-        mut i := app.transcript.len();
+    if app.transcript.journal_len() > 0 {
+        mut i := app.transcript.journal_len();
         while i > 0 {
             i -= 1;
             m := app.transcript.view(i);
             if m.user { break; }
             if m.status == borg_proto::TOOL_STATUS_RUNNING { return .Tool; }
         }
-        last := app.transcript.view(app.transcript.len() - 1);
+        last := app.transcript.view(app.transcript.journal_len() - 1);
         if app.running && last.streaming && last.text.len() > 0 { return .Streaming; }
     }
     if app.running || app.pending { return .Thinking; }
@@ -126,7 +126,7 @@ fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32) {
         .Ready     => (0xf27d24, 0xdc6418, 0xf27d24, 0xffb570),
         .Streaming => (0xf27d24, 0xdc6418, 0xf27d24, 0xffb570),
         .Thinking  => (0x8b6bff, 0x6246ea, 0x9b7bff, 0xc4b5fd),
-        .Tool      => (0x38bdf8, 0x0ea5e9, 0x38bdf8, 0x8cd8ff),
+        .Tool      => (0xf27d24, 0xdc6418, 0xf27d24, 0xffb570),
         .Approval  => (0xf0ad32, 0xd98e1a, 0xf0ad32, 0xffe0a0),
         .Listening => (0xe5384f, 0xb51c33, 0xe5384f, 0xff8fa0),
         .Error     => (0xe5384f, 0xb51c33, 0xe5384f, 0xff8fa0)
@@ -473,12 +473,18 @@ fn activate(block: u64, reader: &mut ui_reading::Reader, app: &mut ui_sessions::
     if block == 0 || app.pending { return false; }
     i := app.transcript.locate(block);
     if i >= app.transcript.len() || app.transcript.view(i).block_id != block { return false; }
-    if app.transcript.view(i).is_inspectable() {
+    inspectable := app.transcript.view(i).is_inspectable();
+    // Settings -> Clicking a tool picks inline expansion or the fullscreen inspector.
+    if inspectable && !app.cfg.tool_click_inline {
         reader.open_tool(block, app.transcript.view(i).is_running_tool());
         return false;
     }
     if app.transcript.toggle(block) {
         reader.focus(block);
+        return false;
+    }
+    if inspectable {
+        reader.open_tool(block, app.transcript.view(i).is_running_tool());
         return false;
     }
     if app.transcript.view(i).image_rows > 1 { app.inspect_image(i); return false; }
@@ -743,10 +749,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if reading && drafts[draft].sending() && !app.pending {
             delivered := app.error.len() == 0;
             drafts[draft].resolve(delivered);
+            if !delivered { app.drop_echo(); }
             store.observe(drafts[draft].text());
             if closing && delivered { return true; }
             closing = false;
         }
+        if reading && !app.pending { drafts[draft].follow_up(app); }
         if Some(path) := w.chosen() {
             if path.len() == 0 {
                 app.error = "Could not open file picker. Drop a local PNG or JPEG instead.".to_string();
@@ -776,7 +784,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if reader.animate() { app.dirty = true; }
         if terminal.pump() { app.dirty = true; }
         cur_mode := detect_mode(app, consent.serial);
-        mode_glow.set_mode(cur_mode);
+        // Working is one colour, whether it writes or runs a tool.
+        mode_glow.set_mode(if cur_mode == .Tool { .Streaming } else { cur_mode });
         now_ns := ui_window::ticks();
         dt := ((now_ns - last_glow_ns).f64() / 1_000_000_000.0).clamp(0.0, 0.05);
         last_glow_ns = now_ns;
@@ -1028,8 +1037,6 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             else if !update_ready { app.wait_ms().min(2000) } // keep looking for an installed update
             else { app.wait_ms() };
         if (pulse_anim || spinner_anim) && !app.dirty { app.dirty = true; }
-        // The composer takes no typing until the daemon has the last message, a round trip away.
-        @if target.env != .host { ui_window::hold_typing(reading && app.pending); }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         @if target.env != .host {
             w.tapped(&event);
@@ -1397,6 +1404,31 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 continue;
             }
         }
+        if reading && bg_pop.open() && !search.open && !editing && !picker.open() && !goal_pop.open() && !plan_pop.open() {
+            if e.kind == 0x403 {
+                (mx, my) := w.pointer_pos();
+                delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
+                if bg_pop.wheel(mx.i64(), my.i64(), delta.round().i64()) { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                (handled, cmd) := bg_pop.click(e.x.i64(), e.y.i64(), &app.shells, &app.watchers);
+                if cmd.kind == ui_bg::CMD_INSPECT_SHELL {
+                    i := app.transcript.locate(cmd.block_id);
+                    running := i < app.transcript.len() && app.transcript.view(i).is_running_tool();
+                    reader.open_tool(cmd.block_id, running);
+                } else if cmd.kind == ui_bg::CMD_STOP_WATCHER {
+                    _ := app.stop_watcher(&cmd.watch_id);
+                }
+                if handled { app.dirty = true; }
+                continue;
+            }
+            if e.kind == 0x300 {
+                // Esc closes the popover here instead of interrupting the turn.
+                if bg_pop.key(e.code) { app.dirty = true; }
+                continue;
+            }
+        }
         mut action := Action::Idle;
         if search.open {
             if e.kind == 0x403 {
@@ -1694,12 +1726,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     team_eat_text = false;
                     continue;
                 }
-                if !app.pending {
-                    reader.clear_selection();
-                    reader.target = 0;
-                    drafts[draft].input(e);
-                    app.dirty = true;
-                }
+                reader.clear_selection();
+                reader.target = 0;
+                drafts[draft].input(e);
+                app.dirty = true;
                 continue;
             }
             if reader.touching && e.device == u32::MAX && (e.kind == 0x400 || e.kind == 0x402) {

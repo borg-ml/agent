@@ -185,6 +185,7 @@ impl Cache {
             }
         }
 
+        if ui_window::phone() { hint = if self.large.is_none() { "Loading image…" } else if self.actual { "Tap to fit" } else { "Tap for full size" }; }
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
         hdr_r := ui_geometry::Rect { x: 16, y: 10, w: (w.width - 32).max(200), h: 46 };

@@ -1442,11 +1442,6 @@ impl LoginManager {
         account: &[u8],
         now_ms: u64
     ) -> prov_auth::AuthError![]LoginEvent {
-        if self.active_lane().len() > 0 {
-            return prov_auth::AuthError::Locked(
-                f"Finish the {prov_auth::lane_label(self.lane)} sign-in first."
-            );
-        }
         Some(lane) := prov_auth::parse_lane(lane_name) else {
             return prov_auth::AuthError::Invalid(f"unknown provider {lane_name.to_text_lossy()}");
         };
@@ -1459,6 +1454,8 @@ impl LoginManager {
             return prov_auth::AuthError::Invalid(f"invalid login name {account.to_text_lossy()}");
         }
         auth := self.auth()?;
+        // One sign-in at a time: a new one replaces the last, which a closed window may have left.
+        self.cancel();
         mut events := []LoginEvent();
         match lane {
             .Claude => {
