@@ -4,6 +4,9 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.10)
+- Borg for Android and iOS: `borg-ui` itself, connected to a computer over Tailscale, the local network or a relay. Scan the code from `borg pair` with the phone's camera, or paste it. `borg/phone/README.md` has how to build it and what is missing.
+- `borg-ui` keeps an approval on screen until it is answered. It used to disappear after two minutes while the session went on waiting for it.
+- `borg-ui`'s Settings fits narrow windows: sections across the top, and each choice under its description.
 
 ## 0.28.10 (2026-12-24)
 - Borg tells you when work has stopped: a desktop notification with the session's title, and an optional chime, as Settings → Notifications asks (by default, a notification while its window is unfocused). It stays quiet while a session waits on subagents, shells or watchers and when the next turn starts at once. Works in `borg-ui` and the TUI, which falls back to the terminal's own notification over SSH.

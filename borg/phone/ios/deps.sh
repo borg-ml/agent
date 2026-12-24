@@ -14,7 +14,8 @@ get webp.tgz https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar
 get gif.tgz https://downloads.sourceforge.net/project/giflib/giflib-5.x/giflib-5.2.2.tar.gz
 get vterm.tgz https://www.leonerd.org.uk/code/libvterm/libvterm-0.3.3.tar.gz
 get harfbuzz.tgz https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz
-get moltenvk.tgz https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
+# The iOS-only package lacks the simulator.
+get moltenvk.tgz https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-all.tar
 curl -fLsS --retry 3 -o "$out/cacert.pem" https://curl.se/ca/cacert.pem
 
 min=16.0; jobs=$(sysctl -n hw.ncpu)
