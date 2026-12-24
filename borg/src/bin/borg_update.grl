@@ -30,7 +30,7 @@ function Check-Version($name) {
     if ($LASTEXITCODE -ne 0 -or $line -isnot [string] -or ($line -cne $expected -and $line -cnotlike ($expected + ' *'))) { throw ('Wrong version: ' + $name) }
 }
 $lockPath = [IO.Path]::Combine($prefix, 'bin', '.borg-update-lock')
-$lock = [IO.FileStream]::new($lockPath, 'CreateNew', 'Write', 'None', 4096, [IO.FileOptions]::DeleteOnClose)
+$lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
 try {
     [void][IO.Directory]::CreateDirectory($stage)
     $sum = Download ($asset + '.sha256') 4096
