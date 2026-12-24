@@ -107,12 +107,12 @@ fn test_long_paste_buffer_and_chunking() {
 
     // NUL byte rejected without corrupting existing content.
     assert_true(!buf.insert(b"bad\x00bytes"), "NUL bytes rejected");
-    assert_true(buf.to_text_lossy().len() == 6 + single.len(), "rejected insert preserves buffer");
+    assert_true(buf.text().len() == 6 + single.len(), "rejected insert preserves buffer");
 
     // Cell limit (16384 bytes) rejects >16 KiB cleanly.
     mut cell_buf := ui_buffer::multiline(ui_buffer::CELL_MAX_BYTES);
     assert_true(!cell_buf.insert(&single), "20 KB paste rejected by 16 KB cell buffer");
-    assert_true(cell_buf.to_text_lossy().len() == 0, "rejected cell paste leaves buffer empty");
+    assert_true(cell_buf.text().len() == 0, "rejected cell paste leaves buffer empty");
     println("  ok test_long_paste_buffer_and_chunking");
 }
 
