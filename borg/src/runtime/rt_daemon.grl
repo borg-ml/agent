@@ -12487,6 +12487,21 @@ impl Daemon {
         self.record_results(si);
     }
 
+    // The reasoning of a step a steer cuts short. A provider takes back only a finished, signed
+    // block, so the unfinished rest has to reach the model as text.
+    fn take_cut_thinking(&mut self, si: u64) -> string {
+        if self.sessions[si].turn.signature.len() > 0 { return "".to_string(); }
+        all := self.sessions[si].turn.thinking.bytes().to_vec();
+        mut done: u64 = 0;
+        for p in &self.sessions[si].turn.ordered_reasoning {
+            match p { .Thinking(t) => { done += t.text.len(); }, _ => {} }
+        }
+        if done >= all.len() { return "".to_string(); }
+        if done == 0 { self.sessions[si].turn.thinking = "".to_string(); }
+        rest := all[done..].to_text_lossy();
+        trunc_text(rest.bytes().trim(), 24000).to_text_lossy()
+    }
+
     // The model is part way through a tool call.
     fn writing_call(&self, si: u64) -> bool {
         (self.sessions[si].turn.phase == Phase::Stream) && (self.sessions[si].turn.streaming_tools.len() > 0)
@@ -12550,7 +12565,12 @@ impl Daemon {
         while self.sessions[si].turn.pending_steers.len() > 0 {
             batch.push(self.sessions[si].turn.pending_steers.remove(0));
         }
+        mut parts := []rt_context::ContextPart();
         if ph == Phase::Stream {
+            cut := self.take_cut_thinking(si);
+            if cut.len() > 0 {
+                parts.push(rt_context::ContextPart::Text(f"<interrupted-reasoning>\nYour reasoning up to when this message arrived. The user has not had it as a reply.\n{cut}\n</interrupted-reasoning>"));
+            }
             self.close_step(si, false);
             self.retire_stream(si);
             self.sessions[si].turn.calls.clear();
@@ -12589,7 +12609,6 @@ impl Daemon {
                 }
             }
         }
-        mut parts := []rt_context::ContextPart();
         bg_notes := self.drain_bg_notes(si);
         if bg_notes.len() > 0 {
             parts.push(rt_context::ContextPart::Text(f"<background-updates>\n{bg_notes}\n</background-updates>"));

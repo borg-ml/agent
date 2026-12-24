@@ -35,9 +35,7 @@ struct Row {
     plan_status: u8 = 0,
     plan_done: u64 = 0,
     plan_total: u64 = 0,
-    plan_has_active: bool = false,
     plan_blocked: u64 = 0,
-    plan_card_block: u64 = 0,
     code_in: bool = false,
     code_out: bool = false,
     style_in: u8 = 0,
@@ -276,30 +274,10 @@ fn mixed(rows: &mut []Row, w: &ui_window::Window, msg: &ui_transcript::Message, 
     true
 }
 
-const GOAL_PREVIEW_ROWS: u64 = 4;
 
 // Full rendered logical-pixel span for running reasoning/action/group sweeps (never artificially capped).
 pub fn sweep_row_span(start_x: i64, end_x: i64) -> i64 {
     (end_x - start_x).max(48)
-}
-
-fn goal_preview(rows: &mut []Row, msg: &ui_transcript::Message, start: u64) {
-    if msg.language != "goal" || msg.expanded { return; }
-    total := rows.len().saturating_sub(start);
-    mut hint: string = "".to_string();
-    if total > GOAL_PREVIEW_ROWS {
-        while rows.len() > start + GOAL_PREVIEW_ROWS { rows.pop(); }
-        rest := total - GOAL_PREVIEW_ROWS;
-        hint = f"    + {rest} more line";
-        if rest != 1 { hint.append("s"); }
-        hint.append(" · click to expand");
-    } else if msg.cuts.len() > 0 {
-        hint = "    + more lines · click to expand".to_string();
-    }
-    if hint.len() > 0 {
-        rows.push(Row { code: false, block: msg.block_id, start: 0, text: hint,
-            heading: true, user: false, toggle: true, tint: 0x97a5b5, .. });
-    }
 }
 
 fn is_tool_msg(m: &ui_transcript::Message) -> bool {
@@ -414,28 +392,24 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
         }
         total := msg.plan_steps.len();
         done := msg.plan_done;
-        mut has_active := false;
         mut blocked_n: u64 = 0;
-        for s in &msg.plan_steps {
-            if s.status == ui_transcript::PLAN_IN_PROGRESS { has_active = true; }
-            else if s.status == ui_transcript::PLAN_BLOCKED { blocked_n += 1; }
-        }
+        for s in &msg.plan_steps { if s.status == ui_transcript::PLAN_BLOCKED { blocked_n += 1; } }
         if total == 0 {
             rows.push(Row {
                 block: msg.block_id, start: 0, text: "Plan cleared".to_string(),
-                heading: true, user: false, code: false, h: 34,
-                plan_hdr: true, plan_card_block: msg.block_id,
+                heading: true, user: false, code: false, h: 24,
+                plan_hdr: true,
                 plan_done: 0, plan_total: 0, ..
             });
-            rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 10, spacer: true, .. });
+            rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 8, spacer: true, .. });
             return;
         }
         collapsible := total > 6;
         rows.push(Row {
             block: msg.block_id, start: 0, text: f"Plan  {done}/{total}",
-            heading: true, user: false, code: false, h: 36, toggle: collapsible,
-            tool_expanded: msg.expanded, plan_hdr: true, plan_card_block: msg.block_id,
-            plan_done: done, plan_total: total, plan_has_active: has_active, plan_blocked: blocked_n, ..
+            heading: true, user: false, code: false, h: 24, toggle: collapsible,
+            tool_expanded: msg.expanded, plan_hdr: true,
+            plan_done: done, plan_total: total, plan_blocked: blocked_n, ..
         });
         mut first_step: u64 = 0;
         mut last_step := total;
@@ -455,19 +429,17 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             }
             last_step = (first_step + 5).min(total);
         }
-        step_wrap_w := (width - 56).max(120);
+        step_wrap_w := (width - 40).max(120);
         for k in first_step..last_step {
             st := &msg.plan_steps[k];
-            spx: f64 = if st.status == ui_transcript::PLAN_IN_PROGRESS { 14.0 } else { 13.5 };
-            swt: f64 = if st.status == ui_transcript::PLAN_IN_PROGRESS { 520.0 } else if st.status == ui_transcript::PLAN_BLOCKED || st.status == ui_transcript::PLAN_AWAITING_REVIEW { 480.0 } else { 400.0 };
-            sstyle := ui_type::Style { px: spx * w.scale, weight: swt, tabular: false };
+            sstyle := ui_type::Style { px: 13.0 * w.scale, weight: if st.status == ui_transcript::PLAN_IN_PROGRESS { 500.0 } else { 400.0 }, tabular: false };
             sb := st.content.bytes();
             slines := w.layout(false, sb, sstyle, step_wrap_w.f64() * w.scale);
             if slines.len() == 0 {
                 rows.push(Row {
                     block: msg.block_id, start: 1, text: st.content.to_string(),
-                    heading: false, user: false, code: false, h: 25,
-                    plan_step: true, plan_first_line: true, plan_status: st.status, plan_card_block: msg.block_id, ..
+                    heading: false, user: false, code: false, h: 22,
+                    plan_step: true, plan_first_line: true, plan_status: st.status, ..
                 });
             } else {
                 n_sl := slines.len();
@@ -479,11 +451,11 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                     txt := sb[s0..(s0 + l.end)].to_text_lossy();
                     is_first := li == 0;
                     is_last := li + 1 == n_sl;
-                    rh: i64 = if is_first && is_last { 25 } else if is_first { 22 } else if is_last { 23 } else { 20 };
+                    rh: i64 = if is_last { 22 } else { 19 };
                     rows.push(Row {
                         block: msg.block_id, start: 1, text: txt,
                         heading: false, user: false, code: false, h: rh,
-                        plan_step: true, plan_first_line: is_first, plan_status: st.status, plan_card_block: msg.block_id,
+                        plan_step: true, plan_first_line: is_first, plan_status: st.status,
                         line: l, ..
                     });
                     li += 1;
@@ -502,11 +474,11 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             };
             rows.push(Row {
                 block: msg.block_id, start: 0, text: flbl,
-                heading: true, user: false, code: false, h: 28, toggle: true,
-                plan_footer: true, plan_card_block: msg.block_id, ..
+                heading: true, user: false, code: false, h: 22, toggle: true,
+                plan_footer: true, ..
             });
         }
-        rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 12, spacer: true, .. });
+        rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 8, spacer: true, .. });
         return;
     }
     goal := msg.language == "goal";
@@ -633,17 +605,23 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             if goal {
                 if (msg.detail.find("blocked").is_some()) || (msg.detail.find("paused").is_some()) { tint = 0xf0ad32; }
                 else if (msg.detail.find("complete").is_some()) || (msg.detail.find("cleared").is_some()) { tint = 0x95878b; }
-                else { tint = 0x9fcb67; }
+                else { tint = 0x9b9196; }
             } else if notice {
                 if msg.level >= 2 { tint = 0xff7b88; }
                 else if msg.level == 1 { tint = 0xf0ad32; }
                 else { tint = 0xd86ca8; }
             }
-            rows.push(Row { code: false, block: msg.block_id, start: 0, text: f"{prefix}  {msg.detail}",
+            mut head := f"{prefix}  {msg.detail}";
+            if goal && !msg.expanded {
+                tw := w.label_width(&head, 12.5, 600.0) ?? 120;
+                line := msg.text.trim().lines();
+                if line.len() > 0 { head.append(&f"   {clip_ellipsis(w, line[0], (width - tw - 24).max(40), 12.5, 600.0)}"); }
+            }
+            rows.push(Row { code: false, block: msg.block_id, start: 0, text: head,
                 heading: true, user: false, tint, toggle: goal, .. });
         }
         pi_live_stream = !goal && !notice && stream_tools && !msg.expanded && (msg.status == borg_proto::TOOL_STATUS_PENDING) && (msg.text.len() > 0);
-        if !msg.expanded && !pi_live_stream && !goal && !notice { return; }
+        if !msg.expanded && !pi_live_stream && !notice { return; }
     }
     if msg.image_rows > 0 {
         caption := if msg.text.len() == 0 { "Image".to_string() } else { msg.text.to_string() };
@@ -670,7 +648,7 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 26, spacer: true, .. });
             }
             is_borg := !msg.user && msg.language.len() == 0;
-            role := if msg.user { "user" } else { "borg" };
+            role := if !msg.user { "borg" } else if msg.tool_meta.len() > 0 { "user · queued" } else { "user" };
             output := msg.language == "result";
             title := if output { "Cell output" } else if msg.language == "html" { "HTML" }
                 else if msg.language == "python" { "Python" } else if msg.language == "javascript" { "JavaScript" }
@@ -709,11 +687,9 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             at = stop + 1;
             if b[stop] == 13 && at < end && b[at] == 10 { at += 1; }
         }
-        goal_preview(rows, msg, body_start);
         return;
     }
     plain(rows, w, msg, first, end, style, width, code);
-    goal_preview(rows, msg, body_start);
     if pi_live_stream && rows.len() > body_start {
         emitted := rows.len() - body_start;
         if emitted > PI_PREVIEW_LINES {
@@ -2466,91 +2442,45 @@ impl Reader {
         if do_sweep { w.clear_sweep(); }
     }
 
+    // A plan reads like the action groups around it: a quiet title, then a marker and a line a step.
+    // Colour is only for the state worth a glance.
     fn draw_plan_header(w: &mut ui_window::Window, left: i64, row_top: i64, width: i64, row: &Row, fade: f64, hovered: bool) {
-        mut hx := left + 14;
+        y := row_top + 16;
+        mut x := left;
         if row.toggle {
-            crad := if row.tool_expanded { 0.0 } else { CHEV_CLOSED_RAD };
-            w.chevron(hx, row_top + 13, if hovered { 0xfaf4f1 } else { 0x9b9095 }, 0.90 * fade, crad);
-            hx += 16;
+            w.chevron(x, y - 9, if hovered { 0xf5b169 } else { 0x8c8288 }, fade, if row.tool_expanded { 0.0 } else { CHEV_CLOSED_RAD });
         }
-        all_done := row.plan_total > 0 && row.plan_done == row.plan_total;
-        title := if row.plan_total == 0 { "Plan cleared" } else { "Plan" };
-        tcol: u32 = if row.plan_total == 0 { 0x95878b } else { 0xf2e9e7 };
-        w.label(hx, row_top + 22, 160, title, tcol, 13.5, 620.0);
-        tw := w.label_width(title, 13.5, 620.0) ?? 34;
-        hx += tw + 10;
-        if all_done {
-            w.label(hx, row_top + 22, 90, "All done", 0x86c873, 12.0, 560.0);
-        } else if row.plan_blocked > 0 {
-            bl := f"{row.plan_blocked} blocked";
-            w.label(hx, row_top + 22, 100, &bl, 0xf0ad32, 12.0, 540.0);
-        }
-        if row.plan_total > 0 {
-            bar_w: i64 = 68;
-            bar_x := left + width - 14 - bar_w;
-            bar_y := row_top + 15;
-            w.card(ui_geometry::Rect { x: bar_x, y: bar_y, w: bar_w, h: 5 }, 2.5, 2.0, 0.0,
-                0xffffff, 0.09 * fade, 0xffffff, 0.09 * fade, 0, 0.0);
-            fw := ((bar_w.f64() * row.plan_done.f64() / row.plan_total.f64()).round().i64()).max(if row.plan_done > 0 { 5 } else { 0 }).min(bar_w);
-            if fw > 0 {
-                fcol: u32 = if all_done { 0x86c873 } else { 0xf28c28 };
-                w.card(ui_geometry::Rect { x: bar_x, y: bar_y, w: fw, h: 5 }, 2.5, 2.0, 0.0,
-                    fcol, 0.88 * fade, fcol, 0.88 * fade, 0, 0.0);
-            }
-            cnt := f"{row.plan_done} / {row.plan_total}";
-            cw := w.label_width_tabular(&cnt, 12.5, 540.0) ?? 44;
-            w.label_tabular(bar_x - cw - 10, row_top + 22, cw + 4, &cnt, if all_done { 0x86c873 } else { 0xb6abb0 }, 12.5, 540.0);
-            w.fill_alpha(ui_geometry::Rect { x: left + 12, y: row_top + row.h - 2, w: width - 24, h: 1 }, 0xffffff, 0.055 * fade);
+        x += 14;
+        done := row.plan_total > 0 && row.plan_done == row.plan_total;
+        title := if row.plan_total == 0 { "Plan cleared".to_string() } else if done { "Plan done".to_string() }
+            else { f"Plan · {row.plan_done} of {row.plan_total}" };
+        tw := w.label_width(&title, 12.5, 500.0) ?? 80;
+        w.label(x, y, tw + 2, &title, if hovered { 0xd2c9cd } else { 0x9b9196 }, 12.5, 500.0);
+        if row.plan_blocked > 0 {
+            w.label(x + tw + 8, y, (width - tw - 22).max(20), &f"{row.plan_blocked} blocked", 0xf0ad32, 12.5, 500.0);
         }
     }
 
     fn draw_plan_step(w: &mut ui_window::Window, left: i64, row_top: i64, width: i64, row: &Row, running: bool, fade: f64, animate: bool) {
-        tx := left + 38;
-        tw := (width - 52).max(80);
-        ty := row_top + 17;
+        y := row_top + 15;
         st := row.plan_status;
+        active := st == ui_transcript::PLAN_IN_PROGRESS;
         if row.plan_first_line {
-            ix := left + 22;
-            iy := row_top + 12;
-            if st == ui_transcript::PLAN_COMPLETED {
-                w.label(left + 16, ty, 20, "✓", 0x76bc6a, 13.5, 650.0);
-            } else if st == ui_transcript::PLAN_IN_PROGRESS {
-                if running && animate && !w.prefs.reduced {
-                    w.spinner(left + 16, ty - 9, 0xf29a4b, 0.96 * fade);
-                } else {
-                    w.card(ui_geometry::Rect { x: ix - 3, y: iy - 3, w: 7, h: 7 }, 3.5, 2.0, 0.0,
-                        0xf28c28, 0.96 * fade, 0xf28c28, 0.96 * fade, 0, 0.0);
-                }
-            } else if st == ui_transcript::PLAN_BLOCKED {
-                w.label(left + 16, ty, 20, "⊘", 0xf0ad32, 13.5, 600.0);
-            } else if st == ui_transcript::PLAN_AWAITING_REVIEW {
-                w.label(left + 16, ty, 20, "◇", 0xb59aff, 13.5, 600.0);
-            } else {
-                w.label(left + 16, ty, 20, "○", 0x6d6368, 13.0, 500.0);
+            x := left + 14;
+            if active && running && animate && !w.prefs.reduced { w.spinner(x, y - 9, 0xf29a4b, fade); }
+            else {
+                (mark, tint) := if active { ("•", 0xf29a4b.u32()) } else if st == ui_transcript::PLAN_COMPLETED { ("✓", 0x76bc6a.u32()) }
+                    else if st == ui_transcript::PLAN_BLOCKED { ("!", 0xf0ad32.u32()) } else if st == ui_transcript::PLAN_AWAITING_REVIEW { ("◇", 0xb59aff.u32()) }
+                    else { ("○", 0x6d6368.u32()) };
+                w.label(x, y, 14, mark, tint, 12.5, 500.0);
             }
         }
-        mut col: u32 = 0xd2c9cd;
-        mut px: f64 = 13.5;
-        mut wt: f64 = 400.0;
-        if st == ui_transcript::PLAN_COMPLETED {
-            col = 0x7c7278;
-        } else if st == ui_transcript::PLAN_IN_PROGRESS {
-            col = 0xfaf4f1;
-            px = 14.0;
-            wt = 520.0;
-        } else if st == ui_transcript::PLAN_BLOCKED {
-            col = 0xe8c78d;
-            wt = 480.0;
-        } else if st == ui_transcript::PLAN_AWAITING_REVIEW {
-            col = 0xdad2ec;
-            wt = 480.0;
-        }
-        w.label(tx, ty, tw, &row.text, col, px, wt);
+        col: u32 = if active { 0xe8e0df } else if st == ui_transcript::PLAN_COMPLETED { 0x7c7278 } else { 0xa9a0a4 };
+        w.label(left + 32, y, (width - 32).max(80), &row.text, col, 13.0, if active { 500.0 } else { 400.0 });
     }
 
     fn draw_plan_footer(w: &mut ui_window::Window, left: i64, row_top: i64, width: i64, row: &Row, fade: f64, hovered: bool) {
-        w.fill_alpha(ui_geometry::Rect { x: left + 12, y: row_top + 2, w: width - 24, h: 1 }, 0xffffff, 0.045 * fade);
-        w.label(left + 38, row_top + 19, (width - 52).max(80), &row.text, if hovered { 0xf29a4b } else { 0x958a90 }, 12.0, 520.0);
+        w.label(left + 32, row_top + 15, (width - 32).max(80), &row.text, if hovered { 0xf29a4b } else { 0x8c8288 }, 12.0, 450.0);
     }
 
     fn draw_compact_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64, animate: bool) {
@@ -2618,8 +2548,8 @@ impl Reader {
     }
 
     fn draw_user_header(w: &mut ui_window::Window, left: i64, y: i64, width: i64, row: &Row, utc_off: i64, fade: f64) {
-        uw := w.label_width("user", 12.5, 620.0) ?? 30;
-        w.label(left, y - 1, uw + 4, "user", 0x8cc8ff, 12.5, 620.0);
+        uw := w.label_width(&row.text, 12.5, 620.0) ?? 30;
+        w.label(left, y - 1, uw + 4, &row.text, 0x8cc8ff, 12.5, 620.0);
         ts := ui_transcript::format_hhmm(row.created_ms, utc_off);
         cx := left + uw + 10;
         if ts.len() > 0 && cx + 36 < left + width {
@@ -3078,38 +3008,6 @@ impl Reader {
                     }
                 }
                 bi = gj;
-                continue;
-            }
-            if r0.plan_card_block != 0 {
-                pblk := r0.plan_card_block;
-                mut pj := bi + 1;
-                while pj < shown_n && self.rows[pj].plan_card_block == pblk { pj += 1; }
-                py0 := self.row_y(bi) - 4;
-                py1 := self.row_y(pj - 1) + self.rows[pj - 1].h + 5;
-                all_done := r0.plan_hdr && r0.plan_total > 0 && r0.plan_done == r0.plan_total;
-                has_act := r0.plan_hdr && r0.plan_has_active;
-                bcol: u32 = if all_done { 0x86c873 } else if has_act { 0xf29a4b } else { 0xffffff };
-                ba: f64 = if all_done { 0.18 } else if has_act { 0.16 } else { 0.075 };
-                w.card(ui_geometry::Rect { x: left - 2, y: py0, w: width + 4, h: (py1 - py0).max(34) },
-                    12.0, 4.0, 1.0, 0x1b161a, 0.78, 0x141013, 0.82, bcol, ba);
-                // Soft warm highlight behind any in-progress step (spanning wrapped lines)
-                mut si := bi;
-                while si < pj {
-                    if self.rows[si].plan_step && self.rows[si].plan_status == ui_transcript::PLAN_IN_PROGRESS {
-                        mut sj := si + 1;
-                        while sj < pj && self.rows[sj].plan_step && !self.rows[sj].plan_first_line && self.rows[sj].plan_status == ui_transcript::PLAN_IN_PROGRESS {
-                            sj += 1;
-                        }
-                        ay0 := self.row_y(si);
-                        ay1 := self.row_y(sj - 1) + self.rows[sj - 1].h;
-                        w.card(ui_geometry::Rect { x: left + 6, y: ay0 + 1, w: width - 12, h: (ay1 - ay0 - 2).max(22) },
-                            7.0, 3.0, 1.0, 0xf27d24, 0.075, 0xdc6418, 0.045, 0xf29a4b, 0.16);
-                        si = sj;
-                    } else {
-                        si += 1;
-                    }
-                }
-                bi = pj;
                 continue;
             }
             is_code_blk := r0.code && (!r0.heading || r0.output || r0.source);

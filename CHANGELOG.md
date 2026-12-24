@@ -4,6 +4,10 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.10)
+- Sending is instant in `borg-ui`: the message appears and the composer clears at once. You can go on typing, and an Enter before the last message has arrived sends when it can instead of being lost. A message that fails comes back to the composer.
+- `borg-ui` shows messages that are waiting for the current action, marked "queued".
+- A message that interrupts Claude's thinking hands the unfinished thought on to it, which it used to lose.
+- `borg-ui`'s plan and goal read like the action lists around them, without the box and highlights. The glow at the bottom is orange while a tool runs, no longer blue.
 - Steering while a tool call is still being written lets it finish: the action starts, moves to the background, and your message is answered. The half-written call used to be thrown away. Steering during thinking or text still interrupts at once.
 - The model menu opens with the current model at the top and Gemini and Claude under it, instead of scrolled down to the current model. Its search takes `5.6` and `5-6` as the same, so "opus 5.6" finds `claude-opus-5-6`.
 - Signing in to Gemini, or any provider, works again after an earlier sign-in was left unfinished: the new one replaces it. It used to be refused until the daemon restarted. A provider's sign-in error shows in its card.

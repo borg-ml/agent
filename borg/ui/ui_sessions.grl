@@ -174,6 +174,11 @@ pub struct Browser {
     catalog_seen: u64 = 0,
     catalog_asked: bool = false,
     pub models_rev: u64 = 0,
+    // A message shown before the journal has it, and the ones the daemon holds in its queue.
+    echo: string? = None,
+    echo_after: u64 = 0,
+    echo_until: u64 = 0,
+    queued_texts: []string = [],
     pub dict_state: u8 = 0,
     pub dict_enabled: bool = false,
     pub dict_ready: bool = false,
@@ -917,6 +922,8 @@ impl Browser {
         self.context_max = 0;
         self.context_limit = 0;
         self.error = "".to_string();
+        self.echo = None;
+        self.queued_texts = [];
         self.transcript.clear();
         self.reset_status();
         self.reset_goal();
@@ -1777,6 +1784,47 @@ impl Browser {
         true
     }
 
+    // Shows a message as sent before the daemon has it. The journal's own copy, or the queue, takes
+    // over from it.
+    pub fn echo_sent(&mut self, text: &str) {
+        self.echo = Some(if text.bytes().trim().len() == 0 { "Attached image.".to_string() } else { text.to_string() });
+        self.echo_after = self.transcript.newest();
+        self.echo_until = 0;
+        self.show_waiting();
+    }
+
+    pub fn drop_echo(&mut self) {
+        if self.echo.is_none() { return; }
+        self.echo = None;
+        self.show_waiting();
+    }
+
+    fn show_waiting(&mut self) {
+        mut items := []ui_transcript::Waiting();
+        for t in &self.queued_texts { items.push(ui_transcript::Waiting { text: t.to_string(), queued: true }); }
+        if Some(t) := &self.echo { items.push(ui_transcript::Waiting { text: t.to_string(), queued: false }); }
+        self.transcript.set_waiting(&items);
+        self.dirty = true;
+    }
+
+    fn apply_queue(&mut self, result: &json::Value) {
+        items := (result.get("pending_prompts") ?? return).as_array() ?? return;
+        mut texts := []string();
+        for item in items {
+            if Some(t) := item.get("text") { if Some(v) := t.as_str() { texts.push(v.to_string()); } }
+        }
+        mut changed := texts.len() != self.queued_texts.len();
+        for i in texts.len().min(self.queued_texts.len()) { if texts[i] != self.queued_texts[i] { changed = true; } }
+        grew := texts.len() > self.queued_texts.len();
+        self.queued_texts = texts;
+        // Queued, or gone without a trace since the daemon took it.
+        if self.echo.is_some() && !self.pending && (grew || (self.echo_until != 0 && net_tunnel::now_ms() > self.echo_until)) {
+            self.echo = None;
+            changed = true;
+        }
+        if changed { self.show_waiting(); }
+    }
+
     fn reset_status(&mut self) {
         self.status_id = [0; 16];
         self.status_due = 0;
@@ -1821,6 +1869,7 @@ impl Browser {
         result := doc.get("result") ?? return;
         sid := (result.get("session_id") ?? return).as_str() ?? return;
         if sid != self.active.format() { return; }
+        self.apply_queue(result);
         if Some(p) := result.get("provider") {
             if Some(ps) := p.as_str() {
                 if ps != self.provider { self.provider = ps.to_string(); self.dirty = true; }
@@ -2366,6 +2415,8 @@ impl Browser {
         self.context_max = 0;
         self.context_limit = 0;
         self.error = "".to_string();
+        self.echo = None;
+        self.queued_texts = [];
         self.transcript.clear();
         self.team.clear();
         self.root_session = id;
@@ -2553,6 +2604,8 @@ impl Browser {
                         }
                     } else {
                         self.pending = false;
+                        // Ask at once whether it was queued.
+                        if self.echo.is_some() { self.echo_until = net_tunnel::now_ms() + 2000; self.reset_status(); }
                     }
                     self.dirty = true;
                 } else if e.type == ffi_client::BorgEventType::CommandAck.u32() && self.account_waiting && e.cmd_id == self.account_id {
@@ -2620,6 +2673,7 @@ impl Browser {
                         // The status poll leaves out saved preferences (notifications, animations).
                         if !self.prefs_loaded { self.prefs_loaded = true; self.refresh_catalog(); }
                         if !self.transcript.load(c, &self.active) { return false; }
+                        self.show_waiting();
                         self.transcript.reconcile_compactions(self.running && self.compacting);
                         self.sync_plan_from_transcript();
                         if !self.plan_hydrated { self.refresh_plan(); }
@@ -2629,9 +2683,10 @@ impl Browser {
                 } else if self.live && e.session_id == self.active.bytes {
                     before := self.transcript.revision;
                     self.transcript.update(&e);
+                    if self.echo.is_some() && self.transcript.user_after(self.echo_after) { self.echo = None; self.show_waiting(); }
                     if before != self.transcript.revision {
                         self.dirty = true;
-                        n := self.transcript.len();
+                        n := self.transcript.journal_len();
                         if n > 0 && self.transcript.language(n - 1) == "goal" {
                             bid := self.transcript.view(n - 1).block_id;
                             if bid != self.goal_notice_block {
