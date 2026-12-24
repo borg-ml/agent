@@ -2509,6 +2509,7 @@ impl Accounts {
             }
             w.label(ex + 22, 206, ew - 44, &empty, TEXT, 15.0, 550.0);
             w.label(ex + 22, 232, ew - 44, &more, MUTED, 13.0, 420.0);
+            if self.error.len() > 0 { w.label(ex + 22, 258, ew - 44, &self.error, WARN, 13.0, 500.0); }
             if w.accessible { w.describe(.Status, &empty, &more, false, ex, 164, ew, 116); }
         }
         for i in view.first..view.end {

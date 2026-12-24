@@ -5,6 +5,8 @@ use process;
 use tui_term;
 use tui_markdown;
 use tui_chrome;
+use tui_settings;
+use tui_models;
 
 // Contracts of the TUI chrome: responsive sizing, emoji-free icons, picker filtering and
 // keyboard/mouse navigation, the `@` scan, Resume's pane split, thread find, porcelain v2 parsing,
@@ -278,6 +280,14 @@ fn resume(st: &mut Stats) {
     check(st, "the filter matches ids and titles", (q.filtered.len() == 1) && (q.selected_id() == "s3"));
     q.set_filter("~/agent");
     check(st, "the filter matches workspaces", q.filtered.len() == 6);
+    ids := [][]u8["claude-opus-5-6".bytes().to_vec(), "gpt-6.2-sol".bytes().to_vec()];
+    opts := tui_models::options(&ids, &[]tui_models::CatalogModel(), &[]tui_settings::CustomProvider(), &[][]u8(), &[]u64(), "gpt-6.2-sol", "openai");
+    check(st, "the current model heads the menu", (opts[0].id == "gpt-6.2-sol") && (opts[0].category == "Current") && opts[0].current);
+    mut models := tui_chrome::PickerState::new(.Model, "Choose model", opts);
+    models.set_filter("opus 5.6");
+    check(st, "a dotted version finds a hyphenated id", models.selected_id() == "claude-opus-5-6");
+    models.set_filter("6-2-sol");
+    check(st, "a hyphenated version finds a dotted id", models.selected_id() == "gpt-6.2-sol");
     q.set_filter("zzz");
     tui_chrome::draw_picker(&mut wide, &mut q, 26, 126, 28, false);
     check(st, "no match empties the preview", grid_has(&wide, "No matching session"));

@@ -287,11 +287,11 @@ fn lane_connected(connected: &[u64], sec: &[u8]) -> bool {
     false
 }
 
-// The model menu: pinned models first, then one section per provider, custom providers' models
+// The model menu: the current model, so that a menu opens at its top, then pinned models and one section per provider, custom providers' models
 // under their names. `connected` holds the lanes with a login.
 pub fn options(models: &[[]u8], catalog: &[CatalogModel], custom: &[tui_settings::CustomProvider], pins: &[[]u8], connected: &[u64], current: &[u8], cur_prov: &[u8]) -> []tui_chrome::PickerOption {
     mut sections := [][]u8();
-    for sec in ["Pinned", "Gemini", "Claude", "Codex", "Muse Code", "Mistral Vibe", "OpenCode Go", "OpenCode", "GLM", "Kimi", "Qwen", "Grok", "OpenRouter", "Vercel AI Gateway"] {
+    for sec in ["Current", "Pinned", "Gemini", "Claude", "Codex", "Muse Code", "Mistral Vibe", "OpenCode Go", "OpenCode", "GLM", "Kimi", "Qwen", "Grok", "OpenRouter", "Vercel AI Gateway"] {
         sections.push(sec.bytes().to_vec());
     }
     for p in custom {
@@ -339,7 +339,7 @@ pub fn options(models: &[[]u8], catalog: &[CatalogModel], custom: &[tui_settings
             continue;
         }
         (provider, about) := model_meta(n, custom);
-        section := if pinned { "Pinned".bytes().to_vec() } else { provider.clone() };
+        section := if n == current { "Current".bytes().to_vec() } else if pinned { "Pinned".bytes().to_vec() } else { provider.clone() };
         mut bi := sections.len() - 1;
         for si in sections.len() {
             if sections[si] == section {
@@ -387,8 +387,11 @@ pub fn options(models: &[[]u8], catalog: &[CatalogModel], custom: &[tui_settings
             }
         }
         mut bi := sections.len() - 1;
-        if pinned {
+        is_current := (cm.id == current) && ((cur_prov.len() == 0) || (cur_prov == cm.provider));
+        if is_current {
             bi = 0;
+        } else if pinned {
+            bi = 1;
         } else {
             for si in sections.len() {
                 if sections[si] == sec_bytes {
@@ -425,10 +428,10 @@ pub fn options(models: &[[]u8], catalog: &[CatalogModel], custom: &[tui_settings
             detail.append(" · connected");
         }
         mut o := tui_chrome::PickerOption::new(&cm.id, &cm.id, &detail);
-        o.category = if pinned { "Pinned".bytes().to_vec() } else { sec_bytes.to_vec() };
+        o.category = if is_current { "Current".bytes().to_vec() } else if pinned { "Pinned".bytes().to_vec() } else { sec_bytes.to_vec() };
         o.preview = cm.label.clone();
         o.provider = cm.provider.clone();
-        o.current = (cm.id == current) && ((cur_prov.len() == 0) || (cur_prov == cm.provider));
+        o.current = is_current;
         buckets[bi].push(o);
     }
 

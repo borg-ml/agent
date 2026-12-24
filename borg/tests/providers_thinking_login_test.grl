@@ -1216,7 +1216,7 @@ fn login_suite(t: &mut Suite) {
     mut mgr := prov_login::LoginManager::new(env_for(&home), &base);
 
     // Claude, paste-only on a headless host.
-    started := first_status(&mgr.start("claude", "", now).expect("start succeeds"));
+    mut started := first_status(&mgr.start("claude", "", now).expect("start succeeds"));
     t.check(
         started.accepts_code
             && started
@@ -1230,15 +1230,11 @@ fn login_suite(t: &mut Suite) {
         started.line.contains("then paste the code it shows"),
         "claude login: paste instructions"
     );
+    // A window that closed mid-way leaves its sign-in running: the next one takes over.
+    abandoned := started.url;
+    started = first_status(&mgr.start("claude", "", now).expect("a new sign-in replaces the last"));
+    t.check((started.url != abandoned) && (mgr.active_lane() == "claude"), "login: a new sign-in replaces the last");
     state := query_value(&started.url, "state");
-    match mgr.start("codex", "", now) {
-        Err(e) => {
-            t.eq(&e.message(), "Finish the Claude sign-in first.", "login: one sign-in at a time");
-        },
-        _ => {
-            t.check(false, "login: one sign-in at a time");
-        }
-    }
     rejected := first_status(&mgr.submit_code("login-code#wrong", now));
     t.check(
         rejected.line.starts_with("That text is not from this sign-in")

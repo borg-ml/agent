@@ -281,7 +281,7 @@ impl Picker {
             if r.option == NO_OPTION {
                 cat := m.options[rows[i + 1].option].category.to_text_lossy();
                 w.label(b.x + 24, ry + 23, b.w - 48, &cat, 0xf0a868, 12.0, 640.0);
-                if cat != "Pinned" && m.options[rows[i + 1].option].detail.ends_with(" · connected") {
+                if cat != "Pinned" && cat != "Current" && m.options[rows[i + 1].option].detail.ends_with(" · connected") {
                     cw := w.label_width(&cat, 12.0, 640.0) ?? 0;
                     w.pill(rect(b.x + 34 + cw, ry + 16, 6, 6), 0x9fcb67, 0.95 * ease, 0x9fcb67, 0.95 * ease, 0, 0.0);
                     w.label(b.x + 45 + cw, ry + 23, 90, "connected", 0x9fcb67, 11.5, 450.0);
