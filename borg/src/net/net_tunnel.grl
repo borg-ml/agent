@@ -49,6 +49,9 @@ const SO_ERROR: i32 = 4;
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
 }
+// `ai_addr` in struct addrinfo: bionic keeps BSD's order, the canonical name first.
+@if target.env == .android { const AI_ADDR: u64 = 32; }
+@if target.env != .android { const AI_ADDR: u64 = 24; }
 const IPPROTO_TCP: i32 = 6;
 const TCP_NODELAY: i32 = 1;
 const AI_PASSIVE: u8 = 1;
@@ -344,7 +347,7 @@ fn resolve(addr: &[u8], passive: bool) -> NetError![]SockAddr {
         mut sa_ptr: u64 = 0;
         mut next: u64 = 0;
         for i in 8 {
-            sa_ptr = sa_ptr | (ai[24 + i].u64() << (i * 8));
+            sa_ptr = sa_ptr | (ai[AI_ADDR + i].u64() << (i * 8));
             next = next | (ai[40 + i].u64() << (i * 8));
         }
         if ((family == AF_INET) || (family == AF_INET6)) && (sa_ptr != 0) && (alen <= 28) {

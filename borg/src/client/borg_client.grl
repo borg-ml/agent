@@ -3176,6 +3176,30 @@ pub extern "C" as "borg_client_is_paired" fn borg_client_is_paired(c_addr: u64) 
     if c.server_id != 0 { 1 } else { 0 }
 }
 
+// The paired host's public identity (what `server_identity_public` takes), so a first contact can be
+// saved and later opened with borg_client_new.
+pub extern "C" as "borg_client_server_identity" fn borg_client_server_identity(c_addr: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
+    if (c_addr == 0) || (out_addr == 0) || (out_len_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    if c.server_id == 0 {
+        return BORG_CLIENT_ERR_NOT_FOUND;
+    }
+    mut raw := []u8[0; ffi_crypto::BORG_IDENTITY_PUBLIC_MAX_LEN];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    if unsafe { ffi_crypto::borg_identity_serialize_public(c.server_id, &mut raw, &mut n) } != ffi_crypto::BORG_CRYPTO_OK {
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    c_write_u64(out_len_addr, n.val);
+    if cap < n.val {
+        return BORG_CLIENT_ERR_BUFFER;
+    }
+    c_write_bytes(out_addr, raw[..n.val]);
+    BORG_CLIENT_OK
+}
+
 pub extern "C" as "borg_client_pair_relay_ticket" fn borg_client_pair_relay_ticket(c_addr: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
     if (c_addr == 0) || (out_len_addr == 0) || ((out_addr == 0) && (cap != 0)) {
         return BORG_CLIENT_ERR_ARG;

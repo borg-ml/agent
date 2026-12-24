@@ -58,6 +58,28 @@ extern "C" lib "grail_wl" fn gui_wl_poll_file_dialog(w: u64, out: CMutPtr, cap: 
 extern "C" lib "grail_wl" fn gui_wl_ticks_ns() -> u64;
 extern "C" lib "grail_wl" fn gui_wl_exe_stamp() -> u64;
 extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
+@if target.env != .host {
+    extern "C" lib "grail_wl" fn gui_wl_origin_x(w: u64) -> f32;
+    extern "C" lib "grail_wl" fn gui_wl_origin_y(w: u64) -> f32;
+    extern "C" lib "grail_wl" fn gui_wl_generation(w: u64) -> u32;
+    extern "C" lib "grail_wl" fn gui_wl_take_resumed(w: u64) -> i32;
+    extern "C" lib "grail_wl" fn gui_wl_take_link(w: u64, out: CMutPtr, cap: u64) -> u64;
+    extern "C" lib "grail_wl" fn gui_wl_open_url(w: u64, url: CStr) -> i32;
+    extern "C" lib "grail_ui_vk" fn gui_vk_set_origin(vk: u64, x: f32, y: f32);
+
+    // A link the system opened the app with (a scanned pairing code), once.
+    pub fn take_link() -> []u8 {
+        mut buf := []u8[0; 4096];
+        unsafe {
+            wl := gui_wl_active();
+            if wl == 0 { return []; }
+            n := gui_wl_take_link(wl, buf.cptr_mut(), 4096);
+            buf[..n].to_vec()
+        }
+    }
+    pub fn take_resumed() -> bool { unsafe { wl := gui_wl_active(); wl != 0 && gui_wl_take_resumed(wl) != 0 } }
+    pub fn open_url(url: &str) { unsafe { wl := gui_wl_active(); if wl != 0 { gui_wl_open_url(wl, ffi_client::cstring(url.bytes()).cstr()); } } }
+}
 
 // ---- Liquid Glass Vulkan GPU renderer (libgrail_ui_vk.a + libgrail_graphics.a) ----
 $c struct VkGlassDesc {
@@ -452,6 +474,10 @@ pub struct Window {
     wl: u64,
     vk: u64,
     pub prefs: ui_preferences::Preferences,
+    // A phone's: which surface `vk` draws to, and where a tap opens the keyboard.
+    generation: u32 = 1,
+    editor: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    keyboard_on: bool = false,
     access: ui_access::Bridge?,
     pub accessible: bool = false,
     contrast: bool = false,
@@ -485,6 +511,10 @@ pub struct Window {
     widths: []WidthEntry = [], width_buckets: []u32 = [], width_next: u64 = 0
 }
 
+fn target_phone() -> bool {
+    @if target.env != .host { return true; } else { return false; }
+}
+
 fn env_truthy(name: &str) -> bool {
     v := host::env(name);
     v == b"1" || v == b"true" || v == b"TRUE" || v == b"yes"
@@ -500,6 +530,7 @@ fn face() -> []u8 {
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in [
         "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/System/Library/Fonts/SFNS.ttf",
@@ -522,6 +553,7 @@ fn alternate() -> []u8 {
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in [
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
@@ -612,6 +644,7 @@ fn emoji_face() -> []u8 {
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in [
         "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/system/fonts/NotoColorEmoji.ttf",
         "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
         "/System/Library/Fonts/Apple Color Emoji.ttc",
         "C:/Windows/Fonts/seguiemj.ttf"
@@ -627,6 +660,7 @@ fn rtl_face() -> []u8 {
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in [
         "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+        "/system/fonts/NotoNaskhArabic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -646,6 +680,7 @@ fn monospace(font: &[u8]) -> []u8 {
     if path.len() > 0 { return ui_fonts::read(&path); }
     for p in [
         "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+        "/system/fonts/DroidSansMono.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
         "/System/Library/Fonts/SFNSMono.ttf",
@@ -675,6 +710,7 @@ impl Window {
         mut transparent := !reduced_t && !env_truthy("BORG_UI_OPAQUE") && !env_falsy("BORG_UI_TRANSPARENT");
         // A plain Win32 swapchain cannot blend per pixel: translucent edges come out as noise.
         @if target.os == .windows { transparent = false; }
+        @if target.env != .host { transparent = false; }
         unsafe {
             wl := gui_wl_open(b"Borg".cstr(), b"borg-ui".cstr(), 1120, 740, 480, 360,
                 if transparent { 1 } else { 0 }, 0x120f10);
@@ -727,8 +763,10 @@ impl Window {
 
     pub fn typing(&mut self, on: bool) {
         self.typing_on = on;
+        @if target.env != .host { self.keyboard_on = self.keyboard_on && on; }
+        up := if target_phone() { self.keyboard_on } else { on };
         unsafe {
-            gui_wl_set_text_input(self.wl, if on { 1 } else { 0 }, 0, 0, 0, 0);
+            gui_wl_set_text_input(self.wl, if up { 1 } else { 0 }, 0, 0, 0, 0);
         }
     }
 
@@ -739,27 +777,55 @@ impl Window {
             pw := gui_wl_pixel_width(self.wl).max(1);
             ph := gui_wl_pixel_height(self.wl).max(1);
             scale := gui_wl_scale(self.wl).f64().max(0.5);
-            if scale != self.scale {
-                gui_vk_atlas_clear(self.vk);
-                self.labels = [];
-                self.label_buckets.clear();
-                self.next = 0;
-                self.widths.clear();
-                self.width_buckets.clear();
-                self.width_next = 0;
-                self.clear_cells();
-            }
+            if scale != self.scale { self.forget_textures(); }
             self.width = lw;
             self.height = lh;
             self.scale = scale;
+            @if target.env != .host {
+                // The surface went with the app's last visit to the foreground; so did its renderer.
+                generation := gui_wl_generation(self.wl);
+                if generation != self.generation {
+                    self.generation = generation;
+                    self.forget_textures();
+                    gui_vk_destroy(self.vk);
+                    self.vk = gui_vk_create_wayland(gui_wl_display(self.wl), gui_wl_surface(self.wl), pw, ph, 0, 1, CPtr::null());
+                    if self.vk == 0 { panic("cannot create a renderer for the new surface"); }
+                    return;
+                }
+            }
             gui_vk_resize(self.vk, pw, ph);
         }
     }
 
-    pub fn input_area(&self, x: i64, y: i64, width: i64, cursor: i64) {
+    // Every label is drawn again at the next frame.
+    fn forget_textures(&mut self) {
+        unsafe { gui_vk_atlas_clear(self.vk); }
+        self.labels = [];
+        self.label_buckets.clear();
+        self.next = 0;
+        self.widths.clear();
+        self.width_buckets.clear();
+        self.width_next = 0;
+        self.clear_cells();
+    }
+
+    // A phone has no keys until its keyboard is up: a tap in the editor raises it and one
+    // elsewhere puts it away.
+    pub fn tapped(&mut self, e: &Event) {
+        @if target.env != .host {
+            if e.kind != 0x401 { return; }
+            want := self.typing_on && ui_geometry::contains(self.editor, e.x.i64(), e.y.i64());
+            if want == self.keyboard_on { return; }
+            self.keyboard_on = want;
+            unsafe { gui_wl_set_text_input(self.wl, if want { 1 } else { 0 }, 0, 0, 0, 0); }
+        }
+    }
+
+    pub fn input_area(&mut self, x: i64, y: i64, width: i64, cursor: i64) {
         if !self.typing_on { return; }
-        unsafe {
-            gui_wl_set_text_input(self.wl, 1, (x + cursor).i32(), y.i32(), 2, 22);
+        @if target.env != .host { self.editor = ui_geometry::Rect { x: x - 16, y: y - 24, w: width + 32, h: 72 }; }
+        @if target.env == .host {
+            unsafe { gui_wl_set_text_input(self.wl, 1, (x + cursor).i32(), y.i32(), 2, 22); }
         }
     }
 
@@ -1582,6 +1648,7 @@ impl Window {
         ca: f32 = if self.transparent_window { ui_glass::WINDOW_ALPHA.f32() } else { 1.0 };
         unsafe {
             gui_vk_begin_frame(self.vk, 0.066, 0.055, 0.061, ca);
+            @if target.env != .host { gui_vk_set_origin(self.vk, gui_wl_origin_x(self.wl), gui_wl_origin_y(self.wl)); }
         }
         if Some(b) := &mut self.access {
             self.accessible = b.begin(title, unsafe { gui_wl_focused(self.wl) != 0 });

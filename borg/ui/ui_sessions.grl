@@ -1,4 +1,7 @@
 module ui_sessions;
+use ui_window;
+use client_host;
+use client_link;
 use mem;
 use strings;
 use ui_bg;
@@ -23,31 +26,12 @@ use tui_chrome;
 use tui_models;
 use tui_settings;
 
-fn open_client() -> u64 {
-    dir := borg_paths::config_dir();
-    mut key := fs::read(&fs::join(&dir, b"device.key").bytes) ?? return 0;
-    host := fs::read(&fs::join(&dir, b"host.pub").bytes) ?? return 0;
-    mut psk := fs::read(&fs::join(&dir, b"psk").bytes) ?? return 0;
-    if key.len() == 0 || host.len() == 0 || psk.len() != 32 { return 0; }
-    mut out := ffi_client::PtrOut { val: 0 };
-    mut cfg := ffi_client::BorgClientConfig { platform: borg_proto::PLATFORM_DESKTOP, .. };
-    cfg.identity_private_len = key.len();
-    cfg.server_identity_public_len = host.len();
-    // Never replay the shell's outbox or inherit its subscriptions.
-    unsafe {
-        cfg.db_path = b":memory:\0".cptr();
-        cfg.client_version = b"borg-ui\0".cptr();
-        cfg.identity_private = key.cptr();
-        cfg.server_identity_public = host.cptr();
-        cfg.psk = psk.cptr();
-        rc := ffi_client::borg_client_new(cfg, &mut out);
-        for i in key.len() { key[i] = 0; }
-        for i in psk.len() { psk[i] = 0; }
-        if rc != 0 { return 0; }
+@if target.env != .host {
+    fn open_external(url: &str) {
+        if url.starts_with("https://") || url.starts_with("http://") { ui_window::open_url(url); }
     }
-    out.val
 }
-
+@if target.env == .host {
 fn open_external(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) { return; }
     argv := if borg_paths::windows() {
@@ -64,6 +48,7 @@ fn open_external(url: &str) {
         },
         Err(e) => {}
     }
+}
 }
 
 pub struct Row {
@@ -126,9 +111,11 @@ pub struct Browser {
     pub approvals: []Approval = [],
     serial: u64 = 0,
     client: u64,
-    conn: net_tunnel::Conn,
-    gen: u64 = 0,
-    buffer: []u8,
+    link: client_link::Link,
+    // A pairing under way, and the paired computer's name (empty on the computer itself).
+    pub pending_pair: client_host::Pending?,
+    pub host: string,
+    pub opened_link: []u8 = [],
     pub rows: []Row,
     pub team: []ui_team::Agent = [],
     pub root_session: borg_types::Uuid = borg_types::Uuid::nil(),
@@ -321,10 +308,6 @@ fn preview_text(s: &str) -> string {
     out.to_text_lossy()
 }
 
-fn connection(fd: i32) -> net_tunnel::Conn {
-    net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd }))
-}
-
 fn resolved(data: &[u8]) -> bool {
     m := borg_proto::Message::parse(data) ?? return false;
     borg_proto::SessionSummary::root(&m).pending_approvals() == 0
@@ -350,16 +333,13 @@ impl Browser {
 
     pub fn open() -> Browser? {
         net_tunnel::ignore_sigpipe();
-        c := open_client();
-        if c == 0 { return None; }
-        unsafe {
-            ffi_client::borg_client_set_route(c, ffi_client::BorgRoute::LocalIpc.u32(), 1);
-            if ffi_client::borg_client_start(c, net_tunnel::wall_ms()) != 0 {
-                ffi_client::borg_client_free(c);
-                return None;
-            }
-        }
-        mut b := Browser { images: ui_images::Cache::new(), client: c, conn: connection(-1), buffer: []u8[0; ffi_client::BORG_CLIENT_MAX_UNIT],
+        Some(Browser::attached(client_host::open() ?? return None))
+    }
+
+    pub fn attached(host: client_host::Attached) -> Browser {
+        c := host.client;
+        mut b := Browser { images: ui_images::Cache::new(), client: c, link: client_link::Link::new(c, host.targets, b""),
+            pending_pair: host.pending, host: host.label,
             review_target: borg_types::Uuid::nil(), token: "".to_string(), reply: []u8(),
             review_cwd: "".to_string(), review_runtime: "".to_string(), review_code: "".to_string(),
             rows: []Row(), billing: "".to_string(), transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(),
@@ -371,12 +351,12 @@ impl Browser {
             if b.online && b.rows.len() > 0 { break; }
             if step >= 1 { time::sleep_ms(1) ?? (); }
         }
-        Some(b)
+        b
     }
 
     // Welcome replays requests for all sessions. Copy the event before polling again.
     fn request(&mut self, e: &ffi_client::BorgClientEvent) -> bool {
-        if !self.online || self.gen != e.link_gen { return true; }
+        if !self.online || self.link.gen != e.link_gen { return true; }
         wire := unsafe { e.capnp.to_vec<u8>(e.capnp_len) };
         self.decode_request(e, &wire)
     }
@@ -417,7 +397,7 @@ impl Browser {
     }
 
     pub fn current(&self, serial: u64) -> bool {
-        if !self.online || !self.live || self.conn.failed || self.pending || self.reviewing() { return false; }
+        if !self.online || !self.live || self.link.conn.failed || self.pending || self.reviewing() { return false; }
         i := self.first_approval(&self.active) ?? return false;
         self.approvals[i].serial == serial && self.approvals[i].expires > net_tunnel::wall_ms()
     }
@@ -429,7 +409,7 @@ impl Browser {
 
     pub fn decide_mode(&mut self, serial: u64, decision: u16) {
         if !self.current(serial) || unsafe { ffi_client::borg_client_ready(self.client) != 1 ||
-            ffi_client::borg_client_link_gen(self.client) != self.gen } { return; }
+            ffi_client::borg_client_link_gen(self.client) != self.link.gen } { return; }
         i := self.first_approval(&self.active) ?? return;
         a := &self.approvals[i];
         mut cmd := []u8[0; 16];
@@ -462,7 +442,7 @@ impl Browser {
     }
 
     pub fn toggle_dictation(&mut self) {
-        if !self.online || self.conn.failed {
+        if !self.online || self.link.conn.failed {
             self.toast("borgd is offline");
             return;
         }
@@ -514,7 +494,7 @@ impl Browser {
     }
 
     fn invoke_control(&mut self, action: &str, payload: &str, kind: &str) -> bool {
-        if !self.online || self.conn.failed { return false; }
+        if !self.online || self.link.conn.failed { return false; }
         cmd := net_tunnel::uuid_v7();
         target := if self.active.is_nil() { borg_types::Uuid::nil() } else { self.active };
         data := encode_extension(&cmd, target, b"borg.control", action, payload.bytes()) ?? return false;
@@ -650,7 +630,7 @@ impl Browser {
     }
 
     pub fn set_config_key(&mut self, key: &str, value: &str) {
-        if !self.online || self.conn.failed { return; }
+        if !self.online || self.link.conn.failed { return; }
         ek := Browser::json_escape_str(key);
         ev := Browser::json_escape_str(value);
         payload := if !self.active.is_nil() {
@@ -712,13 +692,13 @@ impl Browser {
     }
 
     pub fn refresh_plan(&mut self) {
-        if !self.online || self.conn.failed || self.active.is_nil() { return; }
+        if !self.online || self.link.conn.failed || self.active.is_nil() { return; }
         payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
         _ := self.invoke_control("plan.get", &payload, "plan.get");
     }
 
     pub fn add_plan_item(&mut self, content: &str) -> bool {
-        if !self.online || self.conn.failed || self.active.is_nil() {
+        if !self.online || self.link.conn.failed || self.active.is_nil() {
             return self.fail("Not connected");
         }
         ec := Browser::json_escape_str(content);
@@ -727,7 +707,7 @@ impl Browser {
     }
 
     pub fn refresh_sessions_list(&mut self) {
-        if !self.online || self.conn.failed { return; }
+        if !self.online || self.link.conn.failed { return; }
         cmd := net_tunnel::uuid_v7();
         payload := "{\"include_subagents\":false}";
         data := encode_extension(&cmd, borg_types::Uuid::nil(), b"borg.control", "sessions.list", payload.bytes()) ?? return;
@@ -779,19 +759,19 @@ impl Browser {
     }
 
     pub fn refresh_shells(&mut self) {
-        if !self.online || self.conn.failed || self.active.is_nil() { return; }
+        if !self.online || self.link.conn.failed || self.active.is_nil() { return; }
         payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
         _ := self.invoke_control("shells.list", &payload, "shells.list");
     }
 
     pub fn refresh_watchers(&mut self) {
-        if !self.online || self.conn.failed || self.active.is_nil() { return; }
+        if !self.online || self.link.conn.failed || self.active.is_nil() { return; }
         payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
         _ := self.invoke_control("watchers.list", &payload, "watchers.list");
     }
 
     pub fn background_action(&mut self, block_id: u64, source: &str) -> bool {
-        if !self.online || self.conn.failed || self.active.is_nil() {
+        if !self.online || self.link.conn.failed || self.active.is_nil() {
             return self.fail("Not connected");
         }
         es := Browser::json_escape_str(source);
@@ -804,7 +784,7 @@ impl Browser {
     }
 
     pub fn stop_watcher(&mut self, watch_id: &str) -> bool {
-        if !self.online || self.conn.failed || self.active.is_nil() || watch_id.len() == 0 {
+        if !self.online || self.link.conn.failed || self.active.is_nil() || watch_id.len() == 0 {
             return false;
         }
         ew := Browser::json_escape_str(watch_id);
@@ -813,7 +793,7 @@ impl Browser {
     }
 
     pub fn refresh_goal(&mut self) {
-        if !self.online || self.conn.failed || self.active.is_nil() { return; }
+        if !self.online || self.link.conn.failed || self.active.is_nil() { return; }
         cmd := net_tunnel::uuid_v7();
         payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
         data := encode_extension(&cmd, self.active, b"borg.control", "goal.get", payload.bytes()) ?? return;
@@ -833,7 +813,7 @@ impl Browser {
     }
 
     pub fn control_goal(&mut self, action: &str, objective: &str, token_budget: u64) -> bool {
-        if !self.online || self.conn.failed || self.active.is_nil() {
+        if !self.online || self.link.conn.failed || self.active.is_nil() {
             return self.fail("Not connected");
         }
         ea := Browser::json_escape_str(action);
@@ -855,7 +835,7 @@ impl Browser {
     }
 
     pub fn refresh_team_roster(&mut self) {
-        if !self.online || self.conn.failed { return; }
+        if !self.online || self.link.conn.failed { return; }
         target := if !self.root_session.is_nil() { self.root_session } else { self.active };
         if target.is_nil() { return; }
         cmd := net_tunnel::uuid_v7();
@@ -1013,7 +993,7 @@ impl Browser {
             self.flush_tx(net_tunnel::wall_ms());
         }
         if self.account_waiting { return; }
-        if !self.online || self.conn.failed {
+        if !self.online || self.link.conn.failed {
             self.accounts.fail("borgd is not connected");
             return;
         }
@@ -1064,7 +1044,7 @@ impl Browser {
     }
 
     fn refresh_accounts(&mut self, manual: bool) {
-        if !self.online || self.conn.failed {
+        if !self.online || self.link.conn.failed {
             self.accounts.fail("borgd is not connected");
             self.dirty = true;
             return;
@@ -1100,7 +1080,7 @@ impl Browser {
             self.account_due = 0;
             for i in 16 { self.account_id[i] = 0; }
         }
-        if !self.online || self.conn.failed {
+        if !self.online || self.link.conn.failed {
             self.accounts.pending_switch = "".to_string();
             self.accounts.fail("borgd is not connected");
             return false;
@@ -1219,7 +1199,7 @@ impl Browser {
 
     fn cancel_signin(&mut self) {
         self.login_due = 0;
-        if !self.online || self.conn.failed {
+        if !self.online || self.link.conn.failed {
             self.accounts.login_ended(false, "borgd is not connected");
             self.dirty = true;
             return;
@@ -1240,7 +1220,7 @@ impl Browser {
 
     fn submit_signin_code(&mut self, code: &str) {
         if !self.accounts.signin_active() { return; }
-        if !self.online || self.conn.failed {
+        if !self.online || self.link.conn.failed {
             self.accounts.login_ended(false, "borgd is not connected");
             self.dirty = true;
             return;
@@ -1476,7 +1456,7 @@ impl Browser {
     pub fn close(&mut self) {
         self.images.reset();
         self.cancel_review();
-        if self.conn.fd() >= 0 { self.conn.close(); }
+        self.link.destroy();
         unsafe { ffi_client::borg_client_free(self.client); }
     }
 
@@ -1555,7 +1535,7 @@ impl Browser {
         if text.bytes().len() <= 60000 && image.bytes.len() == 0 { return self.submit(target, text, false); }
         if self.pending || text.bytes().find(b"\x00").is_some() { return false; }
         if text.bytes().trim().len() == 0 && image.bytes.len() == 0 { return self.fail("Enter non-empty text without NUL"); }
-        if target.is_nil() || !self.active.eq(&target) || !self.online || !self.live || self.conn.failed ||
+        if target.is_nil() || !self.active.eq(&target) || !self.online || !self.live || self.link.conn.failed ||
             !self.know_turn || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
             return self.fail("Session is not ready");
         }
@@ -1567,7 +1547,7 @@ impl Browser {
 
     fn advance(&mut self, _start: bool, receipt: &str) -> bool {
         upload := self.upload.take() ?? return false;
-        if upload.session.is_nil() || !self.active.eq(&upload.session) || !self.online || !self.live || self.conn.failed ||
+        if upload.session.is_nil() || !self.active.eq(&upload.session) || !self.online || !self.live || self.link.conn.failed ||
             !self.know_turn || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
             return self.fail("Session is not ready");
         }
@@ -1689,7 +1669,7 @@ impl Browser {
 
     fn invoke(&mut self, target: borg_types::Uuid, action: &str, payload: &[u8]) -> bool {
         if self.pending { return false; }
-        if target.is_nil() || !self.active.eq(&target) || !self.online || !self.live || self.conn.failed ||
+        if target.is_nil() || !self.active.eq(&target) || !self.online || !self.live || self.link.conn.failed ||
             unsafe { ffi_client::borg_client_ready(self.client) } != 1 { return self.fail("Session is not ready"); }
         cmd := net_tunnel::uuid_v7();
         data := encode_extension(&cmd, target, b"borg.user_cell", action, payload) ?? return self.fail("Cannot encode cell command");
@@ -1717,7 +1697,7 @@ impl Browser {
 
     pub fn reviewing(&self) -> bool {
         self.token.len() != 0 && self.review_target.eq(&self.active) && self.online && self.live &&
-            !self.conn.failed && net_tunnel::now_ms() < self.expires
+            !self.link.conn.failed && net_tunnel::now_ms() < self.expires
     }
 
     pub fn cancel_review(&mut self) {
@@ -1788,7 +1768,7 @@ impl Browser {
 
     // Read-only and independent from the pending send/approval command.
     fn request_status(&mut self) {
-        if !self.online || !self.live || self.active.is_nil() || self.conn.failed { return; }
+        if !self.online || !self.live || self.active.is_nil() || self.link.conn.failed { return; }
         now := net_tunnel::now_ms();
         if now < self.status_due { return; }
         self.status_due = if self.running { now + 2500 } else { now + 15000 };
@@ -2307,7 +2287,7 @@ impl Browser {
         self.team.clear();
         self.approvals.clear();
         self.upload = None;
-        self.conn.failed = true;
+        self.link.conn.failed = true;
         self.close();
         self.online = false;
         self.live = false;
@@ -2317,15 +2297,15 @@ impl Browser {
         self.fail(if self.creating { "Creation uncertain. Check sessions before retrying." }
             else { "Delivery unknown. Check the transcript before sending again." });
         self.creating = false;
-        self.client = open_client();
-        if self.client == 0 { return false; }
+        Some(host) := client_host::open() else { self.client = 0; return false; };
+        self.client = host.client;
+        self.link = client_link::Link::new(self.client, host.targets, b"");
         now := net_tunnel::wall_ms();
         unsafe {
             c := self.client;
             sid := self.active.as_slice().cptr();
-            ffi_client::borg_client_set_route(c, ffi_client::BorgRoute::LocalIpc.u32(), 1);
             (self.active.is_nil() || (ffi_client::borg_client_subscribe(c, sid, 1, 0, now) == 0 &&
-                ffi_client::borg_client_focus(c, sid, now) == 0)) && ffi_client::borg_client_start(c, now) == 0
+                ffi_client::borg_client_focus(c, sid, now) == 0))
         }
     }
 
@@ -2425,37 +2405,22 @@ impl Browser {
         true
     }
 
-    fn flush_tx(&mut self, now: u64) {
-        if self.client == 0 || self.conn.fd() < 0 { return; }
-        mut n := ffi_client::SizeOut { val: 0 };
-        unsafe {
-            while ffi_client::borg_client_poll_transmit(self.client, now, &mut self.buffer, &mut n) == 0 {
-                self.conn.send(self.buffer[..n.val]);
-            }
-        }
+    // Back from the background: the old connection is probably dead, so try again at once.
+    pub fn woke(&mut self) {
+        if self.client != 0 { unsafe { ffi_client::borg_client_notify_network_change(self.client, net_tunnel::wall_ms()); } }
+        self.dirty = true;
     }
 
-    fn dial(&mut self, gen: u64, now: u64) {
-        self.gen = gen;
-        sock := ffi_client::cstring(&borg_paths::socket_path());
-        mut fd := ffi_sys::FdOut { val: -1 };
-        unsafe {
-            if ffi_sys::borg_ipc_connect(sock.cstr(), &mut fd) != 0 {
-                ffi_client::borg_client_transport_failed(self.client, gen, ffi_client::BorgTransportError::Io.u32(), now);
-                return;
-            }
-            self.conn = connection(fd.val.i32());
-            ffi_client::borg_client_transport_connected(self.client, gen, now);
-        }
-        self.flush_tx(now);
+    fn flush_tx(&mut self, now: u64) {
+        if self.client != 0 { self.link.transmit(now); }
     }
 
     // Poll tightly during connect/sync/accounts RPCs (2ms), then relax to 80ms when idle.
     pub fn wait_ms(&self) -> i32 {
-        if !self.online { return if self.conn.fd() >= 0 { 2 } else { 25 }; }
+        if !self.online { return if self.link.conn.fd() >= 0 { 2 } else { 25 }; }
         if self.pending || (!self.active.is_nil() && !self.live) { return 2; }
         if self.accounts.open && self.account_waiting { return 2; }
-        if net_tunnel::now_ms() < self.conn.last_rx_ms + 200 { return 4; }
+        if net_tunnel::now_ms() < self.link.conn.last_rx_ms + 200 { return 4; }
         if self.accounts.open && (self.account_due != 0 || self.login_due != 0 || self.accounts.signin_active()) { return 16; }
         80
     }
@@ -2467,19 +2432,7 @@ impl Browser {
         mut summaries := false;
         unsafe {
             ffi_client::borg_client_tick(c, now);
-            if self.conn.fd() >= 0 {
-                // Bound work per SDL wake and reuse the transmit buffer for reads.
-                for _ in 64 {
-                    read := self.conn.s.read(&mut self.buffer);
-                    if read.st == .WantRead { break; }
-                    if read.st != .Ok {
-                        ffi_client::borg_client_transport_failed(c, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
-                        break;
-                    }
-                    self.conn.last_rx_ms = net_tunnel::now_ms();
-                    if ffi_client::borg_client_transport_recv(c, self.gen, self.buffer[..read.n], now) != 0 { break; }
-                }
-            }
+            self.link.recv(now);
             mut e := ffi_client::BorgClientEvent {
                 link_gen: 0, seq: 0, block_id: 0, turn_id: 0, expires_at_ms: 0,
                 daemon_epoch: 0, capnp: CPtr::null(), capnp_len: 0, type: 0, state: 0,
@@ -2490,7 +2443,8 @@ impl Browser {
             };
             while ffi_client::borg_client_poll_event(c, &mut e) == 0 {
                 if e.type == ffi_client::BorgEventType::Dial.u32() {
-                    self.dial(e.link_gen, now);
+                    self.link.dial(e.link_gen, e.route, now);
+                    self.flush_tx(now);
                 } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
                     self.reset_status();
                     self.reset_goal();
@@ -2502,8 +2456,7 @@ impl Browser {
                     if self.accounts.signin_active() {
                         self.accounts.login_ended(false, "Connection lost. Sign-in cancelled.");
                     }
-                    self.conn.failed = true; // Never flush a retired generation.
-                    if self.conn.fd() >= 0 { self.conn.close(); }
+                    self.link.close();
                     if self.pending { return self.uncertain(); }
                     self.cancel_review();
                     self.know_turn = false;
@@ -2514,6 +2467,7 @@ impl Browser {
                 } else if e.type == ffi_client::BorgEventType::LinkState.u32() && e.state == ffi_client::BorgLinkState::AuthBlocked.u32() {
                     return false;
                 } else if e.type == ffi_client::BorgEventType::Welcome.u32() {
+                    if !client_host::save(c, &self.host, &mut self.pending_pair) { self.error = "Could not save this pairing".to_string(); }
                     self.approvals.clear();
                     self.online = true;
                     self.list_loaded = false;
@@ -2671,17 +2625,8 @@ impl Browser {
                     }
                 }
             }
-            if self.conn.fd() >= 0 {
-                mut n := ffi_client::SizeOut { val: 0 };
-                while ffi_client::borg_client_poll_transmit(c, now, &mut self.buffer, &mut n) == 0 {
-                    self.conn.send(self.buffer[..n.val]);
-                }
-                self.conn.flush_tx();
-                if self.conn.failed {
-                    ffi_client::borg_client_transport_failed(c, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
-                }
-            }
         }
+        self.link.transmit(now);
         if self.notice_until_ms != 0 && net_tunnel::now_ms() >= self.notice_until_ms {
             self.notice = "".to_string();
             self.notice_until_ms = 0;

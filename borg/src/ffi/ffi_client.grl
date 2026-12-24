@@ -223,6 +223,7 @@ pub extern "C" lib "borg_client" fn borg_client_new_pairing(
     out: &mut PtrOut
 ) -> i32;
 pub extern "C" lib "borg_client" fn borg_client_is_paired(c: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_server_identity(c: u64, out: &mut [u8], out_len: &mut SizeOut) -> i32;
 pub extern "C" lib "borg_client" fn borg_client_pair_relay_ticket(
     c: u64,
     out: &mut [u8],

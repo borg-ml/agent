@@ -6,6 +6,7 @@
 //            `conhost.exe --headless "<borgd.exe>"` with LogonTrigger + 1-minute watchdog trigger.
 module borg_service;
 
+use client_link;
 use strings;
 use fs;
 use json;
@@ -289,7 +290,7 @@ pub fn query_status() -> ServiceStatus {
         st.installed = ok;
         st.enabled = ok;
         if ok {
-            st.active = tui_app::socket_alive(&tui_app::borgd_socket());
+            st.active = client_link::socket_alive(&tui_app::borgd_socket());
             st.detail = if st.active { "task installed, borgd running".to_string() } else { "task installed, borgd stopped".to_string() };
         } else {
             st.detail = "not installed".to_string();
@@ -304,7 +305,7 @@ pub fn query_status() -> ServiceStatus {
         st.unit_path = p.to_text_lossy();
         st.installed = fs::exists(&p);
         st.enabled = st.installed;
-        st.active = tui_app::socket_alive(&tui_app::borgd_socket());
+        st.active = client_link::socket_alive(&tui_app::borgd_socket());
         st.detail = if st.installed {
             if st.active { "LaunchAgent installed, borgd running".to_string() } else { "LaunchAgent installed, borgd stopped".to_string() }
         } else {
@@ -328,7 +329,7 @@ pub fn query_status() -> ServiceStatus {
     st.enabled = en_ok;
     ac_argv := [][]u8[b"systemctl".to_vec(), b"--user".to_vec(), b"is-active".to_vec(), LINUX_UNIT_NAME.bytes().to_vec()];
     (ac_ok, _, _, _) := run_out(&ac_argv, 2000);
-    st.active = ac_ok || tui_app::socket_alive(&tui_app::borgd_socket());
+    st.active = ac_ok || client_link::socket_alive(&tui_app::borgd_socket());
     if st.installed {
         if ac_ok {
             st.detail = "systemd --user active".to_string();
@@ -352,7 +353,7 @@ pub fn query_status() -> ServiceStatus {
 pub fn install(start_if_stopped: bool) -> (bool, ServiceStatus) {
     bd := borgd_binary_path();
     path_env := (process::var("PATH") ?? []u8()).to_text_lossy();
-    already_running := tui_app::socket_alive(&tui_app::borgd_socket());
+    already_running := client_link::socket_alive(&tui_app::borgd_socket());
     if borg_paths::windows() {
         xml_path := windows_task_xml_path();
         uid := windows_user_id();

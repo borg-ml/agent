@@ -3,7 +3,7 @@ use host;
 
 $copy pub struct Preferences { pub reduced: bool, pub zoom: f64 = 1.0 }
 
-@if target.os == .linux {
+@if (target.os == .linux) && (target.env == .host) {
     // Read desktop settings once, before the first layout. A minimal desktop
     // may not have the GNOME schema (g_settings_new alone would abort).
     extern "C" lib "gio-2.0" fn g_settings_schema_source_get_default() -> u64;
@@ -39,7 +39,7 @@ $copy pub struct Preferences { pub reduced: bool, pub zoom: f64 = 1.0 }
     }
 }
 
-@if target.os != .linux {
+@if (target.os != .linux) || (target.env != .host) {
     pub fn read() -> Preferences {
         Preferences { reduced: host::env("BORG_UI_REDUCED_MOTION") == "1", .. }
     }

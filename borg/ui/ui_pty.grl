@@ -5,7 +5,7 @@ use ffi_sys;
 use process;
 use time;
 
-@if target.os == .linux {
+@if (target.os == .linux) && (target.env == .host) {
 // Linux/glibc. Aligned opaque storage for the libc-owned spawn objects.
 $c struct Actions { storage: [16]u64 }
 $c struct Attributes { storage: [48]u64 }
@@ -201,7 +201,7 @@ impl Pty {
 
 }
 
-@if target.os != .linux {
+@if (target.os != .linux) || (target.env != .host) {
 pub struct Pty {
     pub done: bool = true
 }

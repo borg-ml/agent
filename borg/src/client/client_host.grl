@@ -1,0 +1,202 @@
+module client_host;
+use borg_paths;
+use borg_proto;
+use client_link;
+use ffi_client;
+use ffi_client::cstring;
+use ffi_crypto;
+use ffi_push;
+use ffi_sys;
+use fs;
+use net_tunnel;
+
+// The host a graphical client is attached to: this computer's daemon, or, on a phone, a computer
+// paired by its `borg-pair://` code. A pairing is one directory: `device.key` (this device),
+// `host.pub` and `psk` (the host), `routes` (one URL per line, best first) and `label`.
+
+@if target.env == .android { const PLATFORM: u16 = borg_proto::PLATFORM_ANDROID; }
+@if target.env == .ios { const PLATFORM: u16 = borg_proto::PLATFORM_IOS; }
+@if target.env == .host { const PLATFORM: u16 = borg_proto::PLATFORM_DESKTOP; }
+
+pub struct Attached {
+    pub client: u64,
+    pub targets: []client_link::ConnectTarget,
+    pub label: string,
+    // Set while the first contact with a scanned host is under way; `save` keeps it once it worked.
+    pub pending: Pending?
+}
+
+pub struct Pending { device: []u8, psk: []u8, routes: [][]u8 }
+
+fn wipe(b: &mut []u8) { for i in b.len() { b[i] = 0; } }
+
+fn file(name: &[u8]) -> []u8 { fs::join(&borg_paths::config_dir(), name).bytes }
+fn read(name: &[u8]) -> []u8 { fs::read(&file(name)) ?? [] }
+
+fn write(name: &[u8], data: &[u8]) -> bool {
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(cstring(&borg_paths::config_dir()).cstr(), 0o700);
+        ffi_sys::borg_fs_write_atomic(cstring(&file(name)).cstr(), data, 0o600) == 0
+    }
+}
+
+pub fn paired() -> bool { read(b"host.pub").len() != 0 && read(b"psk").len() == 32 }
+
+fn new_device_key() -> []u8 {
+    mut id := ffi_crypto::PtrOut { val: 0 };
+    mut raw := []u8[0; ffi_crypto::BORG_IDENTITY_PRIVATE_LEN];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    unsafe {
+        made := ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut id);
+        if made != 0 || id.val == 0 { return []; }
+        rc := ffi_crypto::borg_identity_serialize_private(id.val, &mut raw, &mut n);
+        ffi_crypto::borg_identity_free(id.val);
+        if rc != 0 { return []; }
+    }
+    raw[..n.val].to_vec()
+}
+
+fn host_id_of(host: &[u8]) -> []u8 {
+    key := net_tunnel::identity_from_public(host);
+    if key == 0 { return []; }
+    id := net_tunnel::identity_device_id(key);
+    unsafe { ffi_crypto::borg_identity_free(key); }
+    id
+}
+
+// Tailscale first: it works at home and away, and a stale LAN address costs a timeout.
+fn targets_of(routes: &[[]u8], host_id: &[u8]) -> []client_link::ConnectTarget {
+    mut out := []client_link::ConnectTarget();
+    hex := net_tunnel::hex(host_id);
+    for r in routes {
+        tailscale := r.starts_with(b"tailscale+");
+        url := if tailscale { r[10..].to_vec() } else { r.clone() };
+        if Some(mut t) := client_link::parse_connect_target(&url, b"", &hex) {
+            // A stored route never names a local socket or an unencrypted transport.
+            if !t.tls || t.kind == .Local { continue; }
+            t.tailscale = tailscale;
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn arm(client: u64, targets: &[client_link::ConnectTarget]) -> bool {
+    unsafe {
+        for t in targets { ffi_client::borg_client_set_route(client, client_link::Link::route_id(t), 1); }
+        ffi_client::borg_client_start(client, net_tunnel::wall_ms()) == 0
+    }
+}
+
+// Opens the paired host, or this computer's daemon where one can run. The cache is in memory: never
+// replay the shell's outbox or inherit its subscriptions.
+pub fn open() -> Attached? {
+    mut device := read(b"device.key");
+    host := read(b"host.pub");
+    mut psk := read(b"psk");
+    if device.len() == 0 || host.len() == 0 || psk.len() != 32 { return None; }
+    host_id := host_id_of(&host);
+    mut targets := []client_link::ConnectTarget();
+    @if target.env != .host {
+        mut routes := [][]u8();
+        for line in read(b"routes").split(b"\n") { if line.len() != 0 { routes.push(line.to_vec()); } }
+        targets = targets_of(&routes, &host_id);
+    } else {
+        targets.push(client_link::local_target(&borg_paths::socket_path()));
+    }
+    if targets.len() == 0 { return None; }
+    mut out := ffi_client::PtrOut { val: 0 };
+    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
+    cfg.identity_private_len = device.len();
+    cfg.server_identity_public_len = host.len();
+    rc := unsafe {
+        cfg.db_path = b":memory:\0".cptr();
+        cfg.client_version = b"borg-ui\0".cptr();
+        cfg.identity_private = device.cptr();
+        cfg.server_identity_public = host.cptr();
+        cfg.psk = psk.cptr();
+        if host_id.len() == 16 { cfg.relay_host_id = host_id.cptr(); }
+        ffi_client::borg_client_new(cfg, &mut out)
+    };
+    wipe(&mut device);
+    wipe(&mut psk);
+    if rc != 0 { return None; }
+    if !arm(out.val, &targets) {
+        unsafe { ffi_client::borg_client_free(out.val); }
+        return None;
+    }
+    Some(Attached { client: out.val, targets, label: read(b"label").to_text_lossy(), pending: None })
+}
+
+fn text(field: &[u8]) -> []u8 {
+    mut n := 0;
+    while n < field.len() && field[n] != 0 { n += 1; }
+    field[..n].to_vec()
+}
+
+// First contact with the host in a scanned or pasted code.
+pub fn pair(uri: &[u8]) -> string!Attached {
+    mut code := uri.trim().to_vec();
+    if code.starts_with(b"borg://pair?uri=") { code = code[16..].to_vec(); }
+    mut info: ffi_push::BorgPairInfo;
+    if unsafe { ffi_push::borg_pair_decode_uri(&code, &mut info) } != ffi_push::BORG_PUSH_OK {
+        return "That is not a Borg pairing code".to_string();
+    }
+    if info.expires_ms != 0 && info.expires_ms < net_tunnel::wall_ms() {
+        unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
+        return "This code has expired. Run `borg pair` again".to_string();
+    }
+    host_id := info.host_id[..].to_vec();
+    root := info.root_pubkey_sha256[..].to_vec();
+    psk := info.psk[..].to_vec();
+    label := text(&info.host_label).to_text_lossy();
+    mut routes := [][]u8();
+    for hint in [("tailscale+tls://", text(&info.tailscale_hint)), ("tls://", text(&info.lan_hint)), ("", text(&info.relay_url))] {
+        if hint.1.len() == 0 { continue; }
+        mut r := hint.0.bytes().to_vec();
+        r.append(&hint.1);
+        routes.push(r);
+    }
+    unsafe { ffi_push::borg_pair_info_wipe(&mut info); }
+    targets := targets_of(&routes, &host_id);
+    if targets.len() == 0 { return "This code has no address a phone can reach. Run `borg up`, then `borg pair`".to_string(); }
+    mut device := read(b"device.key");
+    if device.len() == 0 { device = new_device_key(); }
+    if device.len() == 0 { return "Could not create this device's key".to_string(); }
+    mut out := ffi_client::PtrOut { val: 0 };
+    mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
+    cfg.identity_private_len = device.len();
+    rc := unsafe {
+        cfg.db_path = b":memory:\0".cptr();
+        cfg.client_version = b"borg-ui\0".cptr();
+        cfg.identity_private = device.cptr();
+        cfg.psk = psk.cptr();
+        cfg.relay_host_id = host_id.cptr();
+        ffi_client::borg_client_new_pairing(cfg, host_id.cptr(), root.cptr(), &mut out)
+    };
+    if rc != 0 { return "Could not start pairing".to_string(); }
+    if !arm(out.val, &targets) {
+        unsafe { ffi_client::borg_client_free(out.val); }
+        return "Could not start pairing".to_string();
+    }
+    Attached { client: out.val, targets, label, pending: Some(Pending { device, psk, routes }) }
+}
+
+// Keeps a pairing once its host has proved itself. True when there is nothing left to save.
+pub fn save(client: u64, label: &str, pending: &mut (Pending?)) -> bool {
+    Some(p) := pending else { return true; };
+    mut host := []u8[0; ffi_crypto::BORG_IDENTITY_PUBLIC_MAX_LEN];
+    mut n := ffi_client::SizeOut { val: 0 };
+    if unsafe { ffi_client::borg_client_server_identity(client, &mut host, &mut n) } != 0 { return false; }
+    mut lines := []u8();
+    for r in &p.routes { lines.append(r); lines.push(b'\n'); }
+    // `psk` last: `paired` needs it, so an interrupted save is not a pairing.
+    if !(write(b"device.key", &p.device) && write(b"host.pub", host[..n.val]) && write(b"routes", &lines) &&
+        write(b"label", label.bytes()) && write(b"psk", &p.psk)) { return false; }
+    pending.* = None;
+    true
+}
+
+pub fn forget() {
+    for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec()] { fs::remove_file(&file(&name)).ignore(); }
+}

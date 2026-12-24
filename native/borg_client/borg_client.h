@@ -170,6 +170,9 @@ BORG_CLIENT_API int borg_client_new_pairing(const BorgClientConfig *cfg, const u
                                             const uint8_t *expected_root_pubkey_sha256, BorgClient **out);
 /* 1 once the host identity is known (paired), 0 while first-contact pairing is pending. */
 BORG_CLIENT_API int borg_client_is_paired(const BorgClient *c);
+/* The paired host's public identity, to save and pass to borg_client_new later. */
+BORG_CLIENT_API int borg_client_server_identity(const BorgClient *c, uint8_t *out, size_t cap,
+                                                size_t *out_len);
 /* Relay admission ticket (base64url of borg_pair_relay_ticket, 43 chars + NUL) to present with
  * the DPoP token while unpaired; NOT_FOUND once paired or without pairing data. */
 BORG_CLIENT_API int borg_client_pair_relay_ticket(const BorgClient *c, char *out, size_t cap, size_t *out_len);

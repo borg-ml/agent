@@ -1,4 +1,5 @@
 module borg_main;
+use client_link;
 use strings;
 use env;
 use process;
@@ -684,13 +685,13 @@ fn call_borgd(label: &str, method: &[u8], params: json::Value) -> json::Value? {
 // Ensures local borgd is running and answering `daemon.status` (auto-starts it if needed).
 fn ensure_borgd_ready(label: &str) -> bool {
     sock := tui_app::borgd_socket();
-    if tui_app::socket_alive(&sock) {
+    if client_link::socket_alive(&sock) {
         return true;
     }
     cfg := tui_app::config_dir();
     if !start_borgd(&cfg) {
         // start_borgd waits for provisioning files; also accept a live socket directly.
-        if !tui_app::socket_alive(&sock) {
+        if !client_link::socket_alive(&sock) {
             s := text(&sock);
             println(f"{label}: could not start borgd ({s}); run `borg doctor`");
             return false;
@@ -2280,7 +2281,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
     proto := tui_widgets::detect_image_protocol(&requested, &term, &term_program);
     check(&mut checks, "image protocol", true, false, &tui_widgets::protocol_name(proto));
     sock := tui_app::borgd_socket();
-    alive := tui_app::socket_alive(&sock);
+    alive := client_link::socket_alive(&sock);
     mut sock_detail := sock.clone();
     sock_detail.append(if alive { " (accepting)" } else { " (not running)" });
     check(&mut checks, "borgd socket", alive, false, &sock_detail);
@@ -2395,7 +2396,7 @@ fn restart_daemon_hint() -> &static str {
 
 fn status() -> u64 {
     sock := tui_app::borgd_socket();
-    if tui_app::socket_alive(&sock) {
+    if client_link::socket_alive(&sock) {
         s := text(&sock);
         if Some(st) := local_rpc_at(&sock, b"daemon.status", json::Value::Object([]json::Member()), 3000) {
             if Some(r) := st.get("result") {
@@ -2459,7 +2460,7 @@ fn update(rest: &[[]u8]) -> u64 {
     installed_s := installed.to_text_lossy();
     hint := restart_daemon_hint();
     sock := tui_app::borgd_socket();
-    if !tui_app::socket_alive(&sock) {
+    if !client_link::socket_alive(&sock) {
         if !check && (installed != VERSION.bytes()) {
             println(f"New clients and borgd will use {installed_s} on next launch.");
         }
@@ -2900,7 +2901,7 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut []u8) -> u64 {
     mut wait_local := false;
     remote := cli.peer.len() != 0;
     default_local := !remote && (cli.connect.len() == 0) && (cli.pair_uri.len() == 0) && !has_saved_remote;
-    if default_local && !tui_app::socket_alive(&default_sock) {
+    if default_local && !client_link::socket_alive(&default_sock) {
         wait_local = start_borgd(&cfg_dir);
         if !wait_local {
             reason = "borgd is not running (offline)".bytes().to_vec();
@@ -2951,17 +2952,17 @@ fn run_window(cli: &tui_app::Cli, slash: &[u8], next: &mut []u8) -> u64 {
         reason = opened.reason.clone();
     }
     connect_raw := if cli.connect.len() != 0 { cli.connect.clone() } else { opened.pair_relay_url.clone() };
-    mut targets := []tui_app::ConnectTarget();
+    mut targets := []client_link::ConnectTarget();
     if remote {
         for i, address in &peer.routes {
-            if Some(t) := tui_app::parse_connect_target(address, &default_sock, &opened.host_id_hex) {
+            if Some(t) := client_link::parse_connect_target(address, &default_sock, &opened.host_id_hex) {
                 mut route := t;
                 if !route.tls || (route.kind == .Local) { continue; }
                 route.tailscale = (route.kind == .Direct) && (!peer.has_lan || (i != 0));
                 targets.push(route);
             }
         }
-    } else if Some(t) := tui_app::parse_connect_target(&connect_raw, &default_sock, &opened.host_id_hex) {
+    } else if Some(t) := client_link::parse_connect_target(&connect_raw, &default_sock, &opened.host_id_hex) {
         targets.push(t);
     }
     if targets.len() == 0 {

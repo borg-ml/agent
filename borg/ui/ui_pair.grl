@@ -1,0 +1,93 @@
+module ui_pair;
+use client_host;
+use net_tunnel;
+use ui_geometry;
+use ui_sessions;
+use ui_window;
+
+// A phone's first screen: how to pair with a computer, then the first contact with it. The system's
+// camera opens the app with the code it scanned, so the app needs no camera of its own.
+
+static STEPS: [3]string = ["On your computer, run  borg pair", "Scan the code with your phone\u{2019}s camera", "Or copy the code and tap Paste"];
+
+fn paint(w: &mut ui_window::Window, status: &str, error: &str, busy: bool) -> ui_geometry::Rect {
+    w.begin("Pair with a computer");
+    x: i64 = 28;
+    width := w.width - 2 * x;
+    mut y := (w.height / 2 - 170).max(40);
+    w.label(x, y, width, "Borg", 0xf2ecea, 34.0, 700.0);
+    y += 40;
+    w.label(x, y, width, "Pair with your computer", 0xb5a9ae, 18.0, 450.0);
+    y += 52;
+    for i in 3 {
+        w.label(x, y, 24, &f"{i + 1}", 0xe08a5a, 16.0, 650.0);
+        w.label(x + 24, y, width - 24, STEPS[i], 0xe8e0df, 16.0, 450.0);
+        y += 32;
+    }
+    button := ui_geometry::Rect { x, y: y + 12, w: width, h: 52 };
+    name := if busy { "Cancel" } else { "Paste code" };
+    w.pill(button, 0xe08a5a, if busy { 0.18 } else { 0.95 }, 0xd97e4e, if busy { 0.18 } else { 0.95 }, 0xffffff, 0.12);
+    tw := w.label_width(name, 17.0, 600.0) ?? 60;
+    w.label(button.x + (button.w - tw) / 2, button.y + 32, tw + 4, name, if busy { 0xe8e0df } else { 0x1a1210 }, 17.0, 600.0);
+    y = button.y + 92;
+    if error.len() != 0 { w.label(x, y, width, error, 0xf08a7a, 15.0, 500.0); }
+    else if status.len() != 0 { w.label(x, y, width, status, 0xb5a9ae, 15.0, 450.0); }
+    w.present();
+    button
+}
+
+@if target.env != .host {
+// Returns the paired computer's sessions, or None when the app closes.
+pub fn screen(w: &mut ui_window::Window, link: &[u8], why: &str) -> ui_sessions::Browser? {
+    mut code := link.to_vec();
+    mut error := why.to_string();
+    w.typing(false);
+    loop {
+        mut busy: ui_sessions::Browser? = None;
+        if code.len() != 0 {
+            match client_host::pair(&code) {
+                Ok(host) => { busy = Some(ui_sessions::Browser::attached(host)); error = "".to_string(); },
+                Err(e) => { error = e; }
+            }
+            code = [];
+        }
+        started := net_tunnel::now_ms();
+        mut button := ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        mut dirty := true;
+        loop {
+            if Some(b) := &mut busy {
+                alive := b.pump();
+                if b.online && b.pending_pair.is_none() { return busy; }
+                late := net_tunnel::now_ms() > started + 30000;
+                if !alive || late {
+                    b.close();
+                    busy = None;
+                    error = if late { "Could not reach your computer. Is Tailscale on, or the same Wi-Fi?".to_string() }
+                        else { "Your computer refused this code. Run  borg pair  again".to_string() };
+                    dirty = true;
+                }
+            }
+            if dirty {
+                status := if Some(b) := &busy { f"Connecting to {b.host}\u{2026}" } else { "".to_string() };
+                button = paint(w, &status, &error, busy.is_some());
+                dirty = false;
+            }
+            Some(event) := ui_window::wait(if busy.is_some() { 30 } else { -1 }) else { continue; };
+            mut e := event;
+            if e.kind == 0x100 { if Some(b) := &mut busy { b.close(); } return None; }
+            if e.kind == 0x206 { w.resize(); }
+            dirty = true;
+            if e.kind == 0x20e || e.kind == 0x206 { code = ui_window::take_link(); }
+            if e.kind == 0x401 && w.coordinates(&mut e) && ui_geometry::contains(button, e.x.i64(), e.y.i64()) {
+                if Some(b) := &mut busy { b.close(); busy = None; continue; }
+                code = ui_window::copied();
+                if code.len() == 0 { error = "Nothing copied yet".to_string(); }
+            }
+            if code.len() != 0 {
+                if Some(b) := &mut busy { b.close(); }
+                break;
+            }
+        }
+    }
+}
+}

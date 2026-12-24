@@ -1,4 +1,6 @@
 module borg_ui;
+use ui_pair;
+use client_host;
 use env;
 use fs;
 use json;
@@ -1019,6 +1021,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             else { app.wait_ms() };
         if (pulse_anim || spinner_anim) && !app.dirty { app.dirty = true; }
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
+        @if target.env != .host {
+            w.tapped(&event);
+            if ui_window::take_resumed() { app.woke(); }
+            // A code scanned while the app was open: the caller pairs with it.
+            if event.kind == 0x20e { app.opened_link = ui_window::take_link(); if app.opened_link.len() != 0 { return true; } }
+        }
         mut e := event;
         if e.kind == 0x100 || e.kind == 0x210 {
             if app.pending {
@@ -2097,6 +2105,32 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut
     ok
 }
 
+@if target.env != .host {
+    pub extern "C" as "app_main_v1" fn app_main() -> i32 {
+        Some(window) := ui_window::Window::open() else { return 1; };
+        mut w := window;
+        mut terminal := ui_terminal::new();
+        mut link := ui_window::take_link();
+        mut why := "".to_string();
+        loop {
+            mut app := if link.len() == 0 && why.len() == 0 && client_host::paired() { ui_sessions::Browser::open() } else { None };
+            if app.is_none() { app = ui_pair::screen(&mut w, &link, &why); }
+            link = [];
+            why = "".to_string();
+            Some(mut b) := app else { break; };
+            ok := run(&mut w, &mut b, &mut terminal);
+            link = b.opened_link.clone();
+            b.close();
+            if link.len() == 0 {
+                if ok { break; }
+                why = "This phone is no longer paired. Pair it again".to_string();
+            }
+        }
+        w.close();
+        0
+    }
+}
+@if target.env == .host {
 fn main() -> u64 {
     args := env::args();
     if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
@@ -2126,4 +2160,5 @@ fn main() -> u64 {
     w.close();
     if !ok { println("borg ui: session sync failed; run `borg doctor`"); return 1; }
     0
+}
 }
