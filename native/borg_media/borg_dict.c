@@ -38,7 +38,7 @@ typedef SOCKET sock_t;
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <crt_externs.h>
+extern char ***_NSGetEnviron(void); /* crt_externs.h, which the iOS SDK lacks */
 #define environ (*_NSGetEnviron())
 #else
 extern char **environ;

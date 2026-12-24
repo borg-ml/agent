@@ -525,9 +525,18 @@ fn env_falsy(name: &str) -> bool {
     v == b"0" || v == b"false" || v == b"FALSE" || v == b"no"
 }
 
+// A font the app carries (iOS, whose own files an app should not count on).
+fn carried(name: &str) -> []u8 {
+    dir := host::env("GRAIL_APP_RESOURCES");
+    if dir.len() == 0 { return []; }
+    ui_fonts::read(f"{dir.to_text_lossy()}/{name}".bytes())
+}
+
 fn face() -> []u8 {
     path := host::env("BORG_UI_FONT");
     if path.len() > 0 { return ui_fonts::read(&path); }
+    own := carried("AdwaitaSans-Regular.ttf");
+    if own.len() > 0 { return own; }
     for p in [
         "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
         "/system/fonts/Roboto-Regular.ttf",
@@ -647,6 +656,7 @@ fn emoji_face() -> []u8 {
         "/system/fonts/NotoColorEmoji.ttf",
         "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
         "/System/Library/Fonts/Apple Color Emoji.ttc",
+        "/System/Library/Fonts/Core/AppleColorEmoji.ttc",
         "C:/Windows/Fonts/seguiemj.ttf"
     ] {
         data := ui_fonts::read(p.bytes());
@@ -678,6 +688,8 @@ fn rtl_face() -> []u8 {
 fn monospace(font: &[u8]) -> []u8 {
     path := host::env("BORG_UI_MONO");
     if path.len() > 0 { return ui_fonts::read(&path); }
+    own := carried("AdwaitaMono-Regular.ttf");
+    if own.len() > 0 { return own; }
     for p in [
         "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
         "/system/fonts/DroidSansMono.ttf",

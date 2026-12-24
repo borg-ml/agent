@@ -369,7 +369,6 @@ impl Browser {
             a.turn_id() != e.turn_id || a.risk().u16().u32() != e.risk || a.expires_at_ms() != e.expires_at_ms ||
             a.confirmation_token().len() != 32 || a.risk().u16() > borg_proto::RISK_LEVEL_CRITICAL ||
             a.title_bytes().len() == 0 || a.detail_bytes().len() == 0 { return false; }
-        if a.expires_at_ms() <= net_tunnel::wall_ms() { return true; }
         for i in self.approvals.len() {
             p := &self.approvals[i];
             if !p.session.eq(&session) || !p.id.eq(&id) { continue; }
@@ -399,7 +398,7 @@ impl Browser {
     pub fn current(&self, serial: u64) -> bool {
         if !self.online || !self.live || self.link.conn.failed || self.pending || self.reviewing() { return false; }
         i := self.first_approval(&self.active) ?? return false;
-        self.approvals[i].serial == serial && self.approvals[i].expires > net_tunnel::wall_ms()
+        self.approvals[i].serial == serial
     }
 
     pub fn decide(&mut self, serial: u64, allow: bool) {
@@ -412,6 +411,12 @@ impl Browser {
             ffi_client::borg_client_link_gen(self.client) != self.link.gen } { return; }
         i := self.first_approval(&self.active) ?? return;
         a := &self.approvals[i];
+        // The daemon waits for an answer however long it takes, but the screen a computer_use action
+        // was aimed at has changed by then: that one can only be denied.
+        if decision != borg_proto::APPROVAL_DECISION_DENY && a.tool == "computer_use" && a.expires <= net_tunnel::wall_ms() {
+            self.fail("This action is too old to allow. Deny it and ask again.");
+            return;
+        }
         mut cmd := []u8[0; 16];
         rc := unsafe { ffi_client::borg_client_approve_action(self.client, a.session.as_slice().cptr(), a.id.as_slice().cptr(),
             decision.u32(), &a.token, CPtr::null(), net_tunnel::wall_ms(), cmd.cptr_mut()) };
@@ -2601,14 +2606,6 @@ impl Browser {
                             self.sync_plan_from_transcript();
                         }
                     }
-                }
-            }
-            if self.approvals.len() > 0 {
-                time := net_tunnel::wall_ms();
-                mut i := self.approvals.len();
-                while i > 0 {
-                    i -= 1;
-                    if self.approvals[i].expires <= time { self.approvals.remove(i); self.dirty = true; }
                 }
             }
             self.request_status();

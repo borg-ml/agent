@@ -461,7 +461,9 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     mut keys := []string();
     mut labels := []string();
     mut ids := []u8();
-    if app.running {
+    if ui_window::phone() {
+        // No keys to name.
+    } else if app.running {
         keys.push("Esc".to_string()); labels.push("Interrupt".to_string()); ids.push(HINT_STOP);
         keys.push("Enter".to_string()); labels.push(if app.cfg.steer_active { "Steer".to_string() } else { "Queue".to_string() }); ids.push(HINT_NONE);
     } else {

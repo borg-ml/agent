@@ -44,7 +44,8 @@ for abi in "${abis[@]}"; do
         "${cc[@]}" -std=c11 -I"$work/graphics/include" -c "$work/graphics/src/$src.c" -o "$obj/gfx_$src.o"
     done
     "${cc[@]}" -std=gnu11 -I"$ui/gpu" -I"$work/graphics/include" -c "$ui/gpu/grail_ui_vk.c" -o "$obj/ui_vk.o"
-    "${cc[@]}" -std=gnu11 -Werror -I"$ui/wayland" -I"$glue" -c "$ui/android/grail_android.c" -o "$obj/platform.o"
+    "${cc[@]}" -std=gnu11 -Werror -I"$ui/wayland" -I"$ui/phone" -I"$glue" -c "$ui/android/grail_android.c" -o "$obj/platform.o"
+    "${cc[@]}" -std=gnu11 -Werror -I"$ui/wayland" -I"$ui/phone" -I"$glue" -c "$ui/phone/grail_phone.c" -o "$obj/phone.o"
     "${cc[@]}" -w -I"$glue" -c "$glue/android_native_app_glue.c" -o "$obj/glue.o"
     for src in borg_crypto/borg_crypto borg_tls/borg_tls borg_push/borg_push borg_sys/borg_sys_posix \
                borg_media/borg_img borg_media/borg_dict borg_media/borg_cua ../proto/gen/c/borg_proto; do

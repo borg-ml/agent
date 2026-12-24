@@ -11,7 +11,11 @@ use sha256;
 
 extern "C" lib "c" fn getpid() -> i32;
 extern "C" lib "c" fn kill(pid: i32, sig: i32) -> i32;
-extern "C" lib "c" fn __errno_location() -> CPtr;
+@if target.os == .macos {
+    extern "C" lib "borg_sys" as "borg_grl_errno" fn c_errno() -> CPtr;
+} else {
+    extern "C" lib "c" as "__errno_location" fn c_errno() -> CPtr;
+}
 extern "C" lib "c" fn strlen(s: u64) -> u64;
 extern "C" lib "c" fn memcpy(dst: u64, src: u64, n: u64) -> u64;
 
@@ -509,7 +513,7 @@ fn def_u32(v: u32, d: u32) -> u32 {
 }
 
 fn get_errno() -> i32 {
-    unsafe { __errno_location().to_vec<i32>(1)[0] }
+    unsafe { c_errno().to_vec<i32>(1)[0] }
 }
 
 // ---- DB helpers ------------------------------------------------------------

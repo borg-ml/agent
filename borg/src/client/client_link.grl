@@ -288,7 +288,7 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
 }
 @if target.env == .ios {
     // The app carries Mozilla's bundle: iOS has no file of its roots.
-    fn system_roots() -> []u8 { process::var("BORG_APP_ROOTS") ?? [] }
+    fn system_roots() -> []u8 { fs::join(&(process::var("GRAIL_APP_RESOURCES") ?? return []), b"cacert.pem").bytes }
 }
 @if target.env == .host { fn system_roots() -> []u8 { [] } }
 

@@ -37,7 +37,10 @@
 #if defined(__APPLE__)
 #  include <CoreFoundation/CoreFoundation.h>
 #  include <Security/Security.h>
-#  include <libproc.h>
+#  include <TargetConditionals.h>
+#  if !TARGET_OS_IPHONE
+#    include <libproc.h> /* iOS keeps processes from each other */
+#  endif
 #  include <sys/sysctl.h>
 #else
 #  include <openssl/core_names.h>
@@ -548,7 +551,7 @@ static int proc_stat_raw(uint32_t pid, uint64_t *start, char *state) {
     if (errno || end == p) return -EIO;
     *start = v;
     return 0;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
     struct proc_bsdinfo info;
     int n = proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof info);
     if (n != (int)sizeof info) return errno == EPERM ? -EPERM : -ESRCH;
@@ -707,7 +710,7 @@ int64_t borg_proc_rss_bytes(const BorgProcId *id) {
     if (sscanf(buf, "%llu %llu", &size, &resident) != 2) return -EIO;
     long page = sysconf(_SC_PAGESIZE);
     bytes = (int64_t)(resident * (unsigned long long)(page > 0 ? page : 4096));
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
     struct proc_taskinfo ti;
     if (proc_pidinfo((int)id->pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) != (int)sizeof ti)
         return errno == EPERM ? -EPERM : -ESRCH;

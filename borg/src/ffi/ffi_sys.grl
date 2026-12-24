@@ -180,8 +180,13 @@ pub extern "C" lib "borg_sys" fn borg_sleep_inhibit_end(handle: u64) -> i32;
 extern "C" lib "c" as "poll" fn c_sys_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_sys_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_sys_write(fd: i32, buf: &[u8]) -> i64;
-// As lib/socket declares it: a C symbol has one prototype in a program.
-extern "C" lib "c" as "__errno_location" fn c_sys_errno() -> CPtr;
+@if target.os == .macos {
+    // Linux's numbers for Darwin's errno (native/borg_sys/borg_libc_darwin.c).
+    extern "C" lib "borg_sys" as "borg_grl_errno" fn c_sys_errno() -> CPtr;
+} else {
+    // As lib/socket declares it: a C symbol has one prototype in a program.
+    extern "C" lib "c" as "__errno_location" fn c_sys_errno() -> CPtr;
+}
 extern "C" lib "c" as "signal" fn c_sys_signal(sig: i32, handler: u64) -> u64;
 
 pub const EINTR: i32 = 4;
