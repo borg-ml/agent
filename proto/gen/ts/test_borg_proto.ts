@@ -221,6 +221,8 @@ function dumpSubscribeSession(r: P.SubscribeSession): string {
   out.push(`"wantSnapshot":` + String(r.wantSnapshot));
   out.push(`"hasFromSeq":` + String(r.hasFromSeq));
   out.push(`"fromSeq":` + String(r.fromSeq));
+  out.push(`"maxBlocks":` + String(r.maxBlocks));
+  out.push(`"beforeSeq":` + String(r.beforeSeq));
   return "{" + out.join(",") + "}";
 }
 function dumpFocusSession(r: P.FocusSession): string {
@@ -513,6 +515,8 @@ function dumpSnapshotBegin(r: P.SnapshotBegin): string {
   out.push(`"snapshotId":` + String(r.snapshotId));
   out.push(`"blockCount":` + String(r.blockCount));
   out.push(`"baseSeq":` + String(r.baseSeq));
+  out.push(`"olderSeq":` + String(r.olderSeq));
+  out.push(`"older":` + String(r.older));
   return "{" + out.join(",") + "}";
 }
 function dumpSnapshotChunk(r: P.SnapshotChunk): string {
@@ -767,8 +771,10 @@ const VECTORS: Vector[] = [
       r.setWantSnapshot(true);
       r.setHasFromSeq(true);
       r.setFromSeq(17293822572577657427n);
+      r.setMaxBlocks(2591853273);
+      r.setBeforeSeq(17293822572291685439n);
     },
-    json: "{\"sessionId\":\"7499bee3082d52779cc1e60b30557a9f\",\"wantSnapshot\":true,\"hasFromSeq\":true,\"fromSeq\":17293822572577657427}",
+    json: "{\"sessionId\":\"7499bee3082d52779cc1e60b30557a9f\",\"wantSnapshot\":true,\"hasFromSeq\":true,\"fromSeq\":17293822572577657427,\"maxBlocks\":2591853273,\"beforeSeq\":17293822572291685439}",
   },
   {
     name: "FocusSession",
@@ -1227,8 +1233,10 @@ const VECTORS: Vector[] = [
       r.setSnapshotId(3557402233);
       r.setBlockCount(2515437111);
       r.setBaseSeq(17293822570712884333n);
+      r.setOlderSeq(17293822570557619040n);
+      r.setOlder(false);
     },
-    json: "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333}",
+    json: "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333,\"olderSeq\":17293822570557619040,\"older\":false}",
   },
   {
     name: "SnapshotChunk",

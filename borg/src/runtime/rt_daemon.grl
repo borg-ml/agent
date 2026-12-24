@@ -990,13 +990,40 @@ fn enc_delta(sid: &[u8], block_id: u64, seq: u64, replace: bool, text: &[u8], bl
     own(b.bytes())
 }
 
-fn enc_snap_begin(sid: &[u8], snap: u64, count: u64, base: u64) -> borg_proto::Status![]u8 {
+// What a page of transcript holds when the client did not say, and the most it may weigh.
+const PAGE_BLOCKS: u64 = 120;
+const PAGE_BYTES: u64 = 393216;
+
+// Snapshot chunks for journaled blocks; `ids` receives the block of each.
+fn snap_chunks(blocks: []rt_durable::RawJournalBlock, raw: &[u8], snap: u64, ids: &mut []u64) -> [][]u8 {
+    mut chunks := [][]u8();
+    for rjb in blocks {
+        idx := chunks.len();
+        mut frame := rjb.frame;
+        (fast_ok, bid) := commit_frame_to_snap_chunk(&mut frame, raw, snap, idx, rjb.seq.u64(), rjb.created_ms);
+        if fast_ok {
+            ids.push(bid);
+            chunks.push(frame);
+        } else if Ok(jb) := rt_durable::decode_raw_block(&rt_durable::RawJournalBlock { seq: rjb.seq, created_ms: rjb.created_ms, frame }) {
+            chunk := enc_snap_chunk(raw, snap, idx, jb.block_id.u64(), jb.seq.u64(), jb.created_ms, &jb.block) ?? []u8();
+            if chunk.len() > 0 {
+                ids.push(jb.block_id.u64());
+                chunks.push(chunk);
+            }
+        }
+    }
+    chunks
+}
+
+fn enc_snap_begin(sid: &[u8], snap: u64, count: u64, base: u64, older_seq: u64, older: bool) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     m := borg_proto::SnapshotBeginBuilder::init_root(&mut b)?;
     m.set_session_id(&mut b, sid)?;
     m.set_snapshot_id(&mut b, snap.wrap_u32())?;
     m.set_block_count(&mut b, count.wrap_u32())?;
     m.set_base_seq(&mut b, base)?;
+    m.set_older_seq(&mut b, older_seq)?;
+    m.set_older(&mut b, older)?;
     b.finish(kind_u(.SnapshotBegin))?;
     own(b.bytes())
 }
@@ -6558,7 +6585,25 @@ impl Daemon {
         }
     }
 
-    fn subscribe(&mut self, i: u64, raw: &[u8], want_snapshot: bool, has_from: bool, from: u64) {
+    // The page of blocks before `before`, for a client that took only the newest ones.
+    fn send_older_blocks(&mut self, i: u64, raw: &[u8], before: u64, max_blocks: u64) {
+        si := self.find_session(raw) ?? return;
+        if !self.conns[i].subscribed(raw) { return; }
+        snap := self.next_snap;
+        self.next_snap += 1;
+        sid := self.sessions[si].sid;
+        page := rt_durable::read_block_page(&self.store, &sid, Seq(before), if max_blocks == 0 { PAGE_BLOCKS } else { max_blocks }, PAGE_BYTES) ??
+            rt_durable::BlockPage { blocks: []rt_durable::RawJournalBlock(), older: Seq(0) };
+        older := page.older.u64();
+        mut ids := []u64();
+        chunks := snap_chunks(page.blocks, raw, snap, &mut ids);
+        self.send(i, .SnapshotBegin, enc_snap_begin(raw, snap, chunks.len(), 0, older, true) ?? []u8());
+        for chunk in chunks { self.send(i, .SnapshotChunk, chunk); }
+        self.send(i, .SnapshotEnd, enc_snap_end(raw, snap, before) ?? []u8());
+        self.flush_peer(i);
+    }
+
+    fn subscribe(&mut self, i: u64, raw: &[u8], want_snapshot: bool, has_from: bool, from: u64, max_blocks: u64) {
         si := self.find_session(raw) ?? return;
         if !self.conns[i].subscribed(raw) {
             self.conns[i].subs.push(own(raw));
@@ -6580,11 +6625,18 @@ impl Daemon {
             self.flush_peer(i);
             return;
         }
-        incremental := has_from && (from > base_epoch) && (from <= cur);
+        mut incremental := has_from && (from > base_epoch) && (from <= cur);
+        if incremental && max_blocks != 0 {
+            // Away for longer than a page: the newest page replaces what the client has.
+            mut missed: u64 = 0;
+            for b in &self.sessions[si].blocks { if b.last_seq > from { missed += 1; } }
+            incremental = missed <= max_blocks;
+        }
         snap := self.next_snap;
         self.next_snap += 1;
         base := if incremental { from } else { 0 };
         mut chunks := [][]u8();
+        mut older: u64 = 0;
         if incremental {
             mut idx: u64 = 0;
             for b in &self.sessions[si].blocks {
@@ -6598,7 +6650,13 @@ impl Daemon {
             }
         } else {
             sid := self.sessions[si].sid;
-            raw_journal := rt_durable::restore_raw_block_frames(&self.store, &sid) ?? []rt_durable::RawJournalBlock();
+            mut raw_journal := []rt_durable::RawJournalBlock();
+            if max_blocks == 0 {
+                raw_journal = rt_durable::restore_raw_block_frames(&self.store, &sid) ?? []rt_durable::RawJournalBlock();
+            } else if Ok(page) := rt_durable::read_block_page(&self.store, &sid, Seq(0), max_blocks, PAGE_BYTES) {
+                older = page.older.u64();
+                raw_journal = page.blocks;
+            }
             mut has_live := false;
             for b in &self.sessions[si].blocks {
                 if b.open || b.mem_only {
@@ -6607,32 +6665,8 @@ impl Daemon {
                 }
             }
             mut ids := []u64();
-            mut idx: u64 = 0;
-            for rjb in raw_journal {
-                mut frame := rjb.frame;
-                (fast_ok, bid) := commit_frame_to_snap_chunk(&mut frame, raw, snap, idx, rjb.seq.u64(), rjb.created_ms);
-                if fast_ok {
-                    if has_live {
-                        ids.push(bid);
-                    }
-                    chunks.push(frame);
-                    idx += 1;
-                } else {
-                    match rt_durable::decode_raw_block(&rt_durable::RawJournalBlock { seq: rjb.seq, created_ms: rjb.created_ms, frame }) {
-                        Ok(jb) => {
-                            chunk := enc_snap_chunk(raw, snap, idx, jb.block_id.u64(), jb.seq.u64(), jb.created_ms, &jb.block) ?? []u8();
-                            if chunk.len() > 0 {
-                                if has_live {
-                                    ids.push(jb.block_id.u64());
-                                }
-                                chunks.push(chunk);
-                                idx += 1;
-                            }
-                        },
-                        Err(e) => { _ := e; }
-                    }
-                }
-            }
+            chunks = snap_chunks(raw_journal, raw, snap, &mut ids);
+            mut idx := chunks.len();
             if has_live {
                 for b in &self.sessions[si].blocks {
                     if b.open || b.mem_only {
@@ -6655,7 +6689,7 @@ impl Daemon {
                 }
             }
         }
-        self.send(i, .SnapshotBegin, enc_snap_begin(raw, snap, chunks.len(), base) ?? []u8());
+        self.send(i, .SnapshotBegin, enc_snap_begin(raw, snap, chunks.len(), base, older, false) ?? []u8());
         for chunk in chunks {
             self.send(i, .SnapshotChunk, chunk);
         }
@@ -6747,7 +6781,11 @@ impl Daemon {
         } else if k == kind_u(.SubscribeSession) {
             m := borg_proto::SubscribeSession::decode(lane, p) ?? return;
             raw := own(m.session_id());
-            self.subscribe(i, &raw, m.want_snapshot(), m.has_from_seq(), m.from_seq());
+            if m.before_seq() != 0 {
+                self.send_older_blocks(i, &raw, m.before_seq(), m.max_blocks().u64());
+            } else {
+                self.subscribe(i, &raw, m.want_snapshot(), m.has_from_seq(), m.from_seq(), m.max_blocks().u64());
+            }
         } else if k == kind_u(.UnsubscribeSession) {
             m := borg_proto::UnsubscribeSession::decode(lane, p) ?? return;
             raw := own(m.session_id());

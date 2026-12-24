@@ -198,6 +198,8 @@ fun dumpSubscribeSession(r: SubscribeSession): String {
     out.add("\"wantSnapshot\":" + r.wantSnapshot.toString())
     out.add("\"hasFromSeq\":" + r.hasFromSeq.toString())
     out.add("\"fromSeq\":" + java.lang.Long.toUnsignedString(r.fromSeq))
+    out.add("\"maxBlocks\":" + r.maxBlocks.toString())
+    out.add("\"beforeSeq\":" + java.lang.Long.toUnsignedString(r.beforeSeq))
     return "{" + out.joinToString(",") + "}"
 }
 fun dumpFocusSession(r: FocusSession): String {
@@ -490,6 +492,8 @@ fun dumpSnapshotBegin(r: SnapshotBegin): String {
     out.add("\"snapshotId\":" + r.snapshotId.toString())
     out.add("\"blockCount\":" + r.blockCount.toString())
     out.add("\"baseSeq\":" + java.lang.Long.toUnsignedString(r.baseSeq))
+    out.add("\"olderSeq\":" + java.lang.Long.toUnsignedString(r.olderSeq))
+    out.add("\"older\":" + r.older.toString())
     return "{" + out.joinToString(",") + "}"
 }
 fun dumpSnapshotChunk(r: SnapshotChunk): String {
@@ -676,6 +680,8 @@ fun build1(b: Builder) {
     r.setWantSnapshot(true)
     r.setHasFromSeq(true)
     r.setFromSeq((-1152921501131894189L))
+    r.setMaxBlocks(2591853273L)
+    r.setBeforeSeq((-1152921501417866177L))
 }
 fun build2(b: Builder) {
     val r = FocusSessionBuilder.initRoot(b)
@@ -966,6 +972,8 @@ fun build35(b: Builder) {
     r.setSnapshotId(3557402233L)
     r.setBlockCount(2515437111L)
     r.setBaseSeq((-1152921502996667283L))
+    r.setOlderSeq((-1152921503151932576L))
+    r.setOlder(false)
 }
 fun build36(b: Builder) {
     val r = SnapshotChunkBuilder.initRoot(b)
@@ -1375,7 +1383,7 @@ fun build60(b: Builder) {
 }
 val VECTORS: List<Vec> = listOf(
     Vec("Hello", 1, ::build0, "{\"protoMin\":2,\"protoMax\":2,\"platform\":4,\"clientVersion\":\"clientVersion \u00fc\u2713\ud83d\ude80 #435\\n\\\"q\\\"\\\\\",\"renderCaps\":3973482257,\"deviceName\":\"deviceName \u00fc\u2713\ud83d\ude80 #366\\n\\\"q\\\"\\\\\",\"resumeToken\":\"e0052a4f7499bee3082d52779cc1e60b30557a\",\"hasLastEventSeq\":true,\"lastEventSeq\":17293822570244988367}"),
-    Vec("SubscribeSession", 2, ::build1, "{\"sessionId\":\"7499bee3082d52779cc1e60b30557a9f\",\"wantSnapshot\":true,\"hasFromSeq\":true,\"fromSeq\":17293822572577657427}"),
+    Vec("SubscribeSession", 2, ::build1, "{\"sessionId\":\"7499bee3082d52779cc1e60b30557a9f\",\"wantSnapshot\":true,\"hasFromSeq\":true,\"fromSeq\":17293822572577657427,\"maxBlocks\":2591853273,\"beforeSeq\":17293822572291685439}"),
     Vec("FocusSession", 3, ::build2, "{\"sessionId\":\"aacff4193e6388add2f71c41668bb0d5\"}"),
     Vec("SendPrompt", 4, ::build3, "{\"clientCmdId\":\"0b30557a9fc4790eb3587da2c7ec1136\",\"sessionId\":\"cbf0153a5f84a9cef3183d6287acd1f6\",\"text\":\"text \u00fc\u2713\ud83d\ude80 #941\\n\\\"q\\\"\\\\\",\"attachments\":[\"6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd\",\"153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90\",\"193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94\"]}"),
     Vec("SteerTurn", 5, ::build4, "{\"clientCmdId\":\"ccf1163b60857acfb4193e6388add2f7\",\"sessionId\":\"b9de03284d7297bce1062b50759abfe4\",\"turnId\":17293822571177395006,\"text\":\"text \u00fc\u2713\ud83d\ude80 #165\\n\\\"q\\\"\\\\\"}"),
@@ -1409,7 +1417,7 @@ val VECTORS: List<Vec> = listOf(
     Vec("SessionSummary", 65, ::build32, "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u00fc\u2713\ud83d\ude80 #398\\n\\\"q\\\"\\\\\",\"model\":null}"),
     Vec("RenderBlockDelta", 66, ::build33, "{\"sessionId\":\"f0153a5f84a9cef3183d6287acd1f61b\",\"blockId\":17293822572874351650,\"seq\":17293822572096888785,\"op\":3,\"text\":null,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \u00fc\u2713\ud83d\ude80 #950\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \u00fc\u2713\ud83d\ude80 #351\\n\\\"q\\\"\\\\\",\"version\":4269881126,\"contentType\":\"contentType \u00fc\u2713\ud83d\ude80 #192\\n\\\"q\\\"\\\\\",\"payload\":\"3f6489aed3f81d42678cb1\"}},\"hasToolStatus\":true,\"toolStatus\":1}"),
     Vec("RenderBlockCommit", 67, ::build34, "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}},\"createdAtMs\":17293822570103071209}"),
-    Vec("SnapshotBegin", 68, ::build35, "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333}"),
+    Vec("SnapshotBegin", 68, ::build35, "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333,\"olderSeq\":17293822570557619040,\"older\":false}"),
     Vec("SnapshotChunk", 69, ::build36, "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u00fc\u2713\ud83d\ude80 #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \u00fc\u2713\ud83d\ude80 #737\\n\\\"q\\\"\\\\\",\"language\":\"language \u00fc\u2713\ud83d\ude80 #708\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572937891762}"),
     Vec("SnapshotEnd", 70, ::build37, "{\"sessionId\":\"799ec3e80d32577ca1c6eb10355a7fa4\",\"snapshotId\":3747639382,\"lastSeq\":17293822570902304682}"),
     Vec("ResyncRequired", 71, ::build38, "{\"reason\":1,\"lastGoodSeq\":17293822573158656298,\"sessionId\":\"d3f81d42678cb1d6fb20456a8fb4d9fe\"}"),

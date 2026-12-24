@@ -1092,7 +1092,7 @@ object Desc {
     val D_PlanItem: StructDesc = StructDesc("PlanItem", 1, 2, false, 0)
     val D_SearchHit: StructDesc = StructDesc("SearchHit", 2, 3, false, 0)
     val D_Hello: StructDesc = StructDesc("Hello", 3, 3, false, 0)
-    val D_SubscribeSession: StructDesc = StructDesc("SubscribeSession", 2, 1, false, 0)
+    val D_SubscribeSession: StructDesc = StructDesc("SubscribeSession", 3, 1, false, 0)
     val D_FocusSession: StructDesc = StructDesc("FocusSession", 0, 1, false, 0)
     val D_SendPrompt: StructDesc = StructDesc("SendPrompt", 0, 4, false, 0)
     val D_SteerTurn: StructDesc = StructDesc("SteerTurn", 1, 3, false, 0)
@@ -1126,7 +1126,7 @@ object Desc {
     val D_SessionSummary: StructDesc = StructDesc("SessionSummary", 3, 5, false, 0)
     val D_RenderBlockDelta: StructDesc = StructDesc("RenderBlockDelta", 3, 3, false, 0)
     val D_RenderBlockCommit: StructDesc = StructDesc("RenderBlockCommit", 4, 2, false, 0)
-    val D_SnapshotBegin: StructDesc = StructDesc("SnapshotBegin", 2, 1, false, 0)
+    val D_SnapshotBegin: StructDesc = StructDesc("SnapshotBegin", 4, 1, false, 0)
     val D_SnapshotChunk: StructDesc = StructDesc("SnapshotChunk", 4, 2, false, 0)
     val D_SnapshotEnd: StructDesc = StructDesc("SnapshotEnd", 2, 1, false, 0)
     val D_ResyncRequired: StructDesc = StructDesc("ResyncRequired", 2, 1, false, 0)
@@ -2397,11 +2397,13 @@ class SubscribeSession(val _s: StructReader) {
     val wantSnapshot: Boolean get() = _s.bool(0) != true
     val hasFromSeq: Boolean get() = _s.bool(1)
     val fromSeq: Long get() = _s.u64(8)
+    val maxBlocks: Long get() = _s.u32(4)
+    val beforeSeq: Long get() = _s.u64(16)
 }
 
 class SubscribeSessionBuilder(val _s: StructBuilder) {
     companion object {
-        fun initRoot(b: Builder): SubscribeSessionBuilder = SubscribeSessionBuilder(b.root(2, 1))
+        fun initRoot(b: Builder): SubscribeSessionBuilder = SubscribeSessionBuilder(b.root(3, 1))
     }
 
     fun finish(): ByteBuffer = _s.b.finish(2)
@@ -2424,6 +2426,14 @@ class SubscribeSessionBuilder(val _s: StructBuilder) {
     }
     fun setFromSeq(v: Long): SubscribeSessionBuilder {
         _s.setU64(8, v)
+        return this
+    }
+    fun setMaxBlocks(v: Long): SubscribeSessionBuilder {
+        _s.setU32(4, v)
+        return this
+    }
+    fun setBeforeSeq(v: Long): SubscribeSessionBuilder {
+        _s.setU64(16, v)
         return this
     }
 }
@@ -4403,11 +4413,13 @@ class SnapshotBegin(val _s: StructReader) {
     val snapshotId: Long get() = _s.u32(0)
     val blockCount: Long get() = _s.u32(4)
     val baseSeq: Long get() = _s.u64(8)
+    val olderSeq: Long get() = _s.u64(16)
+    val older: Boolean get() = _s.bool(192)
 }
 
 class SnapshotBeginBuilder(val _s: StructBuilder) {
     companion object {
-        fun initRoot(b: Builder): SnapshotBeginBuilder = SnapshotBeginBuilder(b.root(2, 1))
+        fun initRoot(b: Builder): SnapshotBeginBuilder = SnapshotBeginBuilder(b.root(4, 1))
     }
 
     fun finish(): ByteBuffer = _s.b.finish(68)
@@ -4430,6 +4442,14 @@ class SnapshotBeginBuilder(val _s: StructBuilder) {
     }
     fun setBaseSeq(v: Long): SnapshotBeginBuilder {
         _s.setU64(8, v)
+        return this
+    }
+    fun setOlderSeq(v: Long): SnapshotBeginBuilder {
+        _s.setU64(16, v)
+        return this
+    }
+    fun setOlder(v: Boolean): SnapshotBeginBuilder {
+        _s.setBool(192, v)
         return this
     }
 }

@@ -1113,7 +1113,7 @@ public enum Desc {
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 2, flags: 1, disc: 65535, slot: 2, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
-    public static let subscribeSession = StructDesc(name: "SubscribeSession", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
+    public static let subscribeSession = StructDesc(name: "SubscribeSession", dataWords: 3, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let focusSession = StructDesc(name: "FocusSession", dataWords: 0, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
@@ -1287,7 +1287,7 @@ public enum Desc {
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 3, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 0, fixedLen: 0, maxCount: 0, enumCount: 0, sub: Desc.renderBlock),
     ])
-    public static let snapshotBegin = StructDesc(name: "SnapshotBegin", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
+    public static let snapshotBegin = StructDesc(name: "SnapshotBegin", dataWords: 4, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let snapshotChunk = StructDesc(name: "SnapshotChunk", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
@@ -2321,13 +2321,15 @@ public struct SubscribeSession: ProtoStruct {
     public var wantSnapshot: Bool { !_s.bool(0) }
     public var hasFromSeq: Bool { _s.bool(1) }
     public var fromSeq: UInt64 { _s.u64(8) }
+    public var maxBlocks: UInt32 { _s.u32(4) }
+    public var beforeSeq: UInt64 { _s.u64(16) }
 }
 
 public struct SubscribeSessionBuilder: ProtoStructBuilder {
     public let _s: StructBuilder
     public init(_ s: StructBuilder) { _s = s }
     public static func initRoot(_ b: MessageBuilder) throws -> SubscribeSessionBuilder {
-        SubscribeSessionBuilder(try b.root(dataWords: 2, ptrCount: 1))
+        SubscribeSessionBuilder(try b.root(dataWords: 3, ptrCount: 1))
     }
     @discardableResult public func setSessionId(_ v: Data) throws -> SubscribeSessionBuilder {
         try _s.setBlob(0, v)
@@ -2343,6 +2345,14 @@ public struct SubscribeSessionBuilder: ProtoStructBuilder {
     }
     @discardableResult public func setFromSeq(_ v: UInt64) throws -> SubscribeSessionBuilder {
         try _s.setU64(8, v)
+        return self
+    }
+    @discardableResult public func setMaxBlocks(_ v: UInt32) throws -> SubscribeSessionBuilder {
+        try _s.setU32(4, v)
+        return self
+    }
+    @discardableResult public func setBeforeSeq(_ v: UInt64) throws -> SubscribeSessionBuilder {
+        try _s.setU64(16, v)
         return self
     }
 }
@@ -4029,13 +4039,15 @@ public struct SnapshotBegin: ProtoStruct {
     public var snapshotId: UInt32 { _s.u32(0) }
     public var blockCount: UInt32 { _s.u32(4) }
     public var baseSeq: UInt64 { _s.u64(8) }
+    public var olderSeq: UInt64 { _s.u64(16) }
+    public var older: Bool { _s.bool(192) }
 }
 
 public struct SnapshotBeginBuilder: ProtoStructBuilder {
     public let _s: StructBuilder
     public init(_ s: StructBuilder) { _s = s }
     public static func initRoot(_ b: MessageBuilder) throws -> SnapshotBeginBuilder {
-        SnapshotBeginBuilder(try b.root(dataWords: 2, ptrCount: 1))
+        SnapshotBeginBuilder(try b.root(dataWords: 4, ptrCount: 1))
     }
     @discardableResult public func setSessionId(_ v: Data) throws -> SnapshotBeginBuilder {
         try _s.setBlob(0, v)
@@ -4051,6 +4063,14 @@ public struct SnapshotBeginBuilder: ProtoStructBuilder {
     }
     @discardableResult public func setBaseSeq(_ v: UInt64) throws -> SnapshotBeginBuilder {
         try _s.setU64(8, v)
+        return self
+    }
+    @discardableResult public func setOlderSeq(_ v: UInt64) throws -> SnapshotBeginBuilder {
+        try _s.setU64(16, v)
+        return self
+    }
+    @discardableResult public func setOlder(_ v: Bool) throws -> SnapshotBeginBuilder {
+        try _s.setBool(192, v)
         return self
     }
 }

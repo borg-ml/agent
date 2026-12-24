@@ -1046,7 +1046,7 @@ const D_SystemNotice: StructDesc = { name: "SystemNotice", dataWords: 1, ptrCoun
 const D_PlanItem: StructDesc = { name: "PlanItem", dataWords: 1, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_SearchHit: StructDesc = { name: "SearchHit", dataWords: 2, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
 const D_Hello: StructDesc = { name: "Hello", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
-const D_SubscribeSession: StructDesc = { name: "SubscribeSession", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
+const D_SubscribeSession: StructDesc = { name: "SubscribeSession", dataWords: 3, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_FocusSession: StructDesc = { name: "FocusSession", dataWords: 0, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_SendPrompt: StructDesc = { name: "SendPrompt", dataWords: 0, ptrCount: 4, hasUnion: false, discOffset: 0, fields: [] };
 const D_SteerTurn: StructDesc = { name: "SteerTurn", dataWords: 1, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
@@ -1080,7 +1080,7 @@ const D_Welcome: StructDesc = { name: "Welcome", dataWords: 3, ptrCount: 3, hasU
 const D_SessionSummary: StructDesc = { name: "SessionSummary", dataWords: 3, ptrCount: 5, hasUnion: false, discOffset: 0, fields: [] };
 const D_RenderBlockDelta: StructDesc = { name: "RenderBlockDelta", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
 const D_RenderBlockCommit: StructDesc = { name: "RenderBlockCommit", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
-const D_SnapshotBegin: StructDesc = { name: "SnapshotBegin", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
+const D_SnapshotBegin: StructDesc = { name: "SnapshotBegin", dataWords: 4, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_SnapshotChunk: StructDesc = { name: "SnapshotChunk", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_SnapshotEnd: StructDesc = { name: "SnapshotEnd", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_ResyncRequired: StructDesc = { name: "ResyncRequired", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
@@ -2697,6 +2697,12 @@ export class SubscribeSession {
   get fromSeq(): bigint {
     return this._s.u64(8);
   }
+  get maxBlocks(): number {
+    return this._s.u32(4);
+  }
+  get beforeSeq(): bigint {
+    return this._s.u64(16);
+  }
 }
 
 export class SubscribeSessionBuilder {
@@ -2705,7 +2711,7 @@ export class SubscribeSessionBuilder {
     this._s = s;
   }
   static initRoot(b: Builder): SubscribeSessionBuilder {
-    return new SubscribeSessionBuilder(b.root(2, 1));
+    return new SubscribeSessionBuilder(b.root(3, 1));
   }
   setSessionId(v: Uint8Array): this {
     this._s.setData(0, v);
@@ -2721,6 +2727,14 @@ export class SubscribeSessionBuilder {
   }
   setFromSeq(v: bigint): this {
     this._s.setU64(8, v);
+    return this;
+  }
+  setMaxBlocks(v: number): this {
+    this._s.setU32(4, v);
+    return this;
+  }
+  setBeforeSeq(v: bigint): this {
+    this._s.setU64(16, v);
     return this;
   }
 }
@@ -5027,6 +5041,12 @@ export class SnapshotBegin {
   get baseSeq(): bigint {
     return this._s.u64(8);
   }
+  get olderSeq(): bigint {
+    return this._s.u64(16);
+  }
+  get older(): boolean {
+    return this._s.bool(192);
+  }
 }
 
 export class SnapshotBeginBuilder {
@@ -5035,7 +5055,7 @@ export class SnapshotBeginBuilder {
     this._s = s;
   }
   static initRoot(b: Builder): SnapshotBeginBuilder {
-    return new SnapshotBeginBuilder(b.root(2, 1));
+    return new SnapshotBeginBuilder(b.root(4, 1));
   }
   setSessionId(v: Uint8Array): this {
     this._s.setData(0, v);
@@ -5051,6 +5071,14 @@ export class SnapshotBeginBuilder {
   }
   setBaseSeq(v: bigint): this {
     this._s.setU64(8, v);
+    return this;
+  }
+  setOlderSeq(v: bigint): this {
+    this._s.setU64(16, v);
+    return this;
+  }
+  setOlder(v: boolean): this {
+    this._s.setBool(192, v);
     return this;
   }
 }

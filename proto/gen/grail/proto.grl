@@ -1495,7 +1495,7 @@ fn struct_desc(d: u64) -> StructDesc {
         return sd(3, 3, false, 0, 3);
     }
     if d == 17 {
-        return sd(2, 1, false, 0, 1);
+        return sd(3, 1, false, 0, 1);
     }
     if d == 18 {
         return sd(0, 1, false, 0, 1);
@@ -1597,7 +1597,7 @@ fn struct_desc(d: u64) -> StructDesc {
         return sd(4, 2, false, 0, 2);
     }
     if d == 51 {
-        return sd(2, 1, false, 0, 1);
+        return sd(4, 1, false, 0, 1);
     }
     if d == 52 {
         return sd(4, 2, false, 0, 2);
@@ -3778,6 +3778,12 @@ impl<a> SubscribeSession<a> {
     pub fn from_seq(&self) -> u64 {
         return self.s.read_u64(8);
     }
+    pub fn max_blocks(&self) -> u32 {
+        return self.s.read_u32(4).wrap_u32();
+    }
+    pub fn before_seq(&self) -> u64 {
+        return self.s.read_u64(16);
+    }
 }
 
 $copy pub struct SubscribeSessionBuilder {
@@ -3786,7 +3792,7 @@ $copy pub struct SubscribeSessionBuilder {
 
 impl SubscribeSessionBuilder {
     pub fn init_root(b: &mut Builder) -> Status!SubscribeSessionBuilder {
-        r := b.root(2, 1)?;
+        r := b.root(3, 1)?;
         return SubscribeSessionBuilder { s: r };
     }
     pub fn set_session_id(&self, b: &mut Builder, v: &[u8]) -> Status!() {
@@ -3800,6 +3806,12 @@ impl SubscribeSessionBuilder {
     }
     pub fn set_from_seq(&self, b: &mut Builder, v: u64) -> Status!() {
         return self.s.set_u64(b, 8, v);
+    }
+    pub fn set_max_blocks(&self, b: &mut Builder, v: u32) -> Status!() {
+        return self.s.set_u32(b, 4, v.u64());
+    }
+    pub fn set_before_seq(&self, b: &mut Builder, v: u64) -> Status!() {
+        return self.s.set_u64(b, 16, v);
     }
 }
 
@@ -6027,6 +6039,12 @@ impl<a> SnapshotBegin<a> {
     pub fn base_seq(&self) -> u64 {
         return self.s.read_u64(8);
     }
+    pub fn older_seq(&self) -> u64 {
+        return self.s.read_u64(16);
+    }
+    pub fn older(&self) -> bool {
+        return self.s.read_bool(192);
+    }
 }
 
 $copy pub struct SnapshotBeginBuilder {
@@ -6035,7 +6053,7 @@ $copy pub struct SnapshotBeginBuilder {
 
 impl SnapshotBeginBuilder {
     pub fn init_root(b: &mut Builder) -> Status!SnapshotBeginBuilder {
-        r := b.root(2, 1)?;
+        r := b.root(4, 1)?;
         return SnapshotBeginBuilder { s: r };
     }
     pub fn set_session_id(&self, b: &mut Builder, v: &[u8]) -> Status!() {
@@ -6049,6 +6067,12 @@ impl SnapshotBeginBuilder {
     }
     pub fn set_base_seq(&self, b: &mut Builder, v: u64) -> Status!() {
         return self.s.set_u64(b, 8, v);
+    }
+    pub fn set_older_seq(&self, b: &mut Builder, v: u64) -> Status!() {
+        return self.s.set_u64(b, 16, v);
+    }
+    pub fn set_older(&self, b: &mut Builder, v: bool) -> Status!() {
+        return self.s.set_bool(b, 192, v);
     }
 }
 
