@@ -521,6 +521,20 @@ fn create_session(c: &mut Client, d: &mut rt_daemon::Daemon, cwd: &str, provider
     ack.result_id.clone()
 }
 
+fn cached_ids(c: &Client, sid: &[u8]) -> []u64 {
+    mut ids := []u64();
+    mut ptr := CPtr::null();
+    mut n := ffi_client::SizeOut { val: 0 };
+    mut last := ffi_client::SizeOut { val: 0 };
+    unsafe {
+        rc := ffi_client::borg_client_cached_blocks(c.c, sid.cptr(), &mut ptr, &mut n, &mut last);
+        if rc == 0 && n.val > 0 {
+            for b in ptr.to_vec<ffi_client::BorgCachedBlock>(n.val) { ids.push(b.block_id); }
+        }
+    }
+    ids
+}
+
 fn subscribe(c: &mut Client, d: &mut rt_daemon::Daemon, sid: &[u8]) -> bool {
     before := c.count(.SnapshotApplied);
     unsafe {
@@ -576,6 +590,35 @@ fn test_local(t: &mut Tally, mock: &str) {
     check(t, c.count(.RenderBlockDelta) >= 3, f"local: live RenderBlockDelta stream ({c.count(.RenderBlockDelta)})");
     check(t, c.count(.ResyncRequired) == 0, "local: contiguous view seq (no resync)");
 
+    // A client that takes a page at a time ends up with the same blocks as one that takes them all.
+    for _ in 5 {
+        send_prompt(&mut c, &sid, b"hello");
+        spin_until_idle(&mut c, &mut d, si, 15000);
+        spin(&mut c, &mut d, 100);
+    }
+    mut whole := client_local(&f"{root}/cfg", &f"{root}/whole.db", &f"{root}/run/borgd.sock");
+    whole.start();
+    check(t, spin_until_ready(&mut whole, &mut d, 10000) && subscribe(&mut whole, &mut d, &sid), "pages: a client without pages gets a snapshot");
+    all := cached_ids(&whole, &sid);
+    mut paged := client_local(&f"{root}/cfg", &f"{root}/paged.db", &f"{root}/run/borgd.sock");
+    unsafe { ffi_client::borg_client_set_page(paged.c, 3); }
+    paged.start();
+    check(t, spin_until_ready(&mut paged, &mut d, 10000) && subscribe(&mut paged, &mut d, &sid), "pages: the newest page arrives");
+    first := cached_ids(&paged, &sid);
+    check(t, (all.len() > 9) && (first.len() == 3) && (first[2] == all[all.len() - 1]), f"pages: three of {all.len()} blocks, the newest");
+    mut asks: u64 = 0;
+    while asks < 40 {
+        seen := paged.count(.SnapshotApplied);
+        rc_o := unsafe { ffi_client::borg_client_load_older(paged.c, sid.cptr(), now()) };
+        if rc_o != 0 { break; }
+        asks += 1;
+        until := now() + 3000;
+        while (paged.count(.SnapshotApplied) == seen) && (now() < until) { paged.pump(); d.step(5); paged.pump(); }
+    }
+    check(t, (asks > 2) && (cached_ids(&paged, &sid) == all), f"pages: {asks} more pages complete the transcript");
+    whole.free();
+    paged.free();
+
     // The same clientCmdId from another engine is a replay: Duplicate, applied once.
     mut c2 := client_local(&f"{root}/cfg", &f"{root}/client2.db", &f"{root}/run/borgd.sock");
     c2.start();
@@ -591,7 +634,7 @@ fn test_local(t: &mut Tally, mock: &str) {
         check(t, a.ack_status == borg_proto::ACK_STATUS_DUPLICATE.u32(), "local: replay is Duplicate");
     }
     spin(&mut c2, &mut d, 200);
-    check(t, !d.session_busy(si) && (d.turns_completed == 1), "local: duplicate started no second turn");
+    check(t, !d.session_busy(si) && (d.turns_completed == 6), "local: duplicate started no second turn");
     st := d.status_json();
     check(t, rt_daemon::jget_u64(&st, b"clients", 0) == 2, "local: daemon.status counts both clients");
     c2.free();

@@ -941,10 +941,10 @@ static inline uint64_t borg_hello_last_event_seq(BorgHello r) { return (uint64_t
 static inline void borg_hello_set_last_event_seq(BorgHelloBuilder b, uint64_t v) { borg_wr_u64(b.s, 16u, (uint64_t)((uint64_t)v)); }
 
 /* ---- SubscribeSession (kind 2, l0Control) */
-#define BORG_SUBSCRIBE_SESSION_DATA_WORDS 2u
+#define BORG_SUBSCRIBE_SESSION_DATA_WORDS 3u
 #define BORG_SUBSCRIBE_SESSION_POINTERS 1u
 static inline BorgSubscribeSession borg_subscribe_session_root(const BorgMsg *m) { BorgSubscribeSession r = {borg_msg_root(m)}; return r; }
-static inline BorgSubscribeSessionBuilder borg_subscribe_session_init_root(BorgBuilder *b) { BorgSubscribeSessionBuilder r = {borg_builder_root(b, 2, 1)}; return r; }
+static inline BorgSubscribeSessionBuilder borg_subscribe_session_init_root(BorgBuilder *b) { BorgSubscribeSessionBuilder r = {borg_builder_root(b, 3, 1)}; return r; }
 static inline BorgData borg_subscribe_session_session_id(BorgSubscribeSession r) { return borg_rd_data(r.s, 0u); }
 static inline void borg_subscribe_session_set_session_id(BorgSubscribeSessionBuilder b, const uint8_t *p, size_t n) { borg_wr_data(b.s, 0u, p, n); }
 static inline bool borg_subscribe_session_has_session_id(BorgSubscribeSession r) { return borg_rd_has(r.s, 0u); }
@@ -954,6 +954,10 @@ static inline bool borg_subscribe_session_has_from_seq(BorgSubscribeSession r) {
 static inline void borg_subscribe_session_set_has_from_seq(BorgSubscribeSessionBuilder b, bool v) { borg_wr_bool(b.s, 1u, v); }
 static inline uint64_t borg_subscribe_session_from_seq(BorgSubscribeSession r) { return (uint64_t)(borg_rd_u64(r.s, 8u)); }
 static inline void borg_subscribe_session_set_from_seq(BorgSubscribeSessionBuilder b, uint64_t v) { borg_wr_u64(b.s, 8u, (uint64_t)((uint64_t)v)); }
+static inline uint32_t borg_subscribe_session_max_blocks(BorgSubscribeSession r) { return (uint32_t)(borg_rd_u32(r.s, 4u)); }
+static inline void borg_subscribe_session_set_max_blocks(BorgSubscribeSessionBuilder b, uint32_t v) { borg_wr_u32(b.s, 4u, (uint32_t)((uint32_t)v)); }
+static inline uint64_t borg_subscribe_session_before_seq(BorgSubscribeSession r) { return (uint64_t)(borg_rd_u64(r.s, 16u)); }
+static inline void borg_subscribe_session_set_before_seq(BorgSubscribeSessionBuilder b, uint64_t v) { borg_wr_u64(b.s, 16u, (uint64_t)((uint64_t)v)); }
 
 /* ---- FocusSession (kind 3, l0Control) */
 #define BORG_FOCUS_SESSION_DATA_WORDS 0u
@@ -1563,10 +1567,10 @@ static inline uint64_t borg_render_block_commit_created_at_ms(BorgRenderBlockCom
 static inline void borg_render_block_commit_set_created_at_ms(BorgRenderBlockCommitBuilder b, uint64_t v) { borg_wr_u64(b.s, 24u, (uint64_t)((uint64_t)v)); }
 
 /* ---- SnapshotBegin (kind 68, l1Focused) */
-#define BORG_SNAPSHOT_BEGIN_DATA_WORDS 2u
+#define BORG_SNAPSHOT_BEGIN_DATA_WORDS 4u
 #define BORG_SNAPSHOT_BEGIN_POINTERS 1u
 static inline BorgSnapshotBegin borg_snapshot_begin_root(const BorgMsg *m) { BorgSnapshotBegin r = {borg_msg_root(m)}; return r; }
-static inline BorgSnapshotBeginBuilder borg_snapshot_begin_init_root(BorgBuilder *b) { BorgSnapshotBeginBuilder r = {borg_builder_root(b, 2, 1)}; return r; }
+static inline BorgSnapshotBeginBuilder borg_snapshot_begin_init_root(BorgBuilder *b) { BorgSnapshotBeginBuilder r = {borg_builder_root(b, 4, 1)}; return r; }
 static inline BorgData borg_snapshot_begin_session_id(BorgSnapshotBegin r) { return borg_rd_data(r.s, 0u); }
 static inline void borg_snapshot_begin_set_session_id(BorgSnapshotBeginBuilder b, const uint8_t *p, size_t n) { borg_wr_data(b.s, 0u, p, n); }
 static inline bool borg_snapshot_begin_has_session_id(BorgSnapshotBegin r) { return borg_rd_has(r.s, 0u); }
@@ -1576,6 +1580,10 @@ static inline uint32_t borg_snapshot_begin_block_count(BorgSnapshotBegin r) { re
 static inline void borg_snapshot_begin_set_block_count(BorgSnapshotBeginBuilder b, uint32_t v) { borg_wr_u32(b.s, 4u, (uint32_t)((uint32_t)v)); }
 static inline uint64_t borg_snapshot_begin_base_seq(BorgSnapshotBegin r) { return (uint64_t)(borg_rd_u64(r.s, 8u)); }
 static inline void borg_snapshot_begin_set_base_seq(BorgSnapshotBeginBuilder b, uint64_t v) { borg_wr_u64(b.s, 8u, (uint64_t)((uint64_t)v)); }
+static inline uint64_t borg_snapshot_begin_older_seq(BorgSnapshotBegin r) { return (uint64_t)(borg_rd_u64(r.s, 16u)); }
+static inline void borg_snapshot_begin_set_older_seq(BorgSnapshotBeginBuilder b, uint64_t v) { borg_wr_u64(b.s, 16u, (uint64_t)((uint64_t)v)); }
+static inline bool borg_snapshot_begin_older(BorgSnapshotBegin r) { return borg_rd_bool(r.s, 192u); }
+static inline void borg_snapshot_begin_set_older(BorgSnapshotBeginBuilder b, bool v) { borg_wr_bool(b.s, 192u, v); }
 
 /* ---- SnapshotChunk (kind 69, l1Focused) */
 #define BORG_SNAPSHOT_CHUNK_DATA_WORDS 4u

@@ -1297,7 +1297,7 @@
   {
    "name": "SubscribeSession",
    "id": "0xa1b2a3e66fb152c4",
-   "dataWords": 2,
+   "dataWords": 3,
    "pointers": 1,
    "annotations": {
     "kind": 2,
@@ -1337,6 +1337,22 @@
      "name": "fromSeq",
      "ordinal": 3,
      "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "maxBlocks",
+     "ordinal": 4,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "beforeSeq",
+     "ordinal": 5,
+     "offset": 2,
      "type": {
       "kind": "uint64"
      }
@@ -3395,7 +3411,7 @@
   {
    "name": "SnapshotBegin",
    "id": "0xd721cb105a4312a1",
-   "dataWords": 2,
+   "dataWords": 4,
    "pointers": 1,
    "annotations": {
     "kind": 68,
@@ -3436,6 +3452,22 @@
      "offset": 1,
      "type": {
       "kind": "uint64"
+     }
+    },
+    {
+     "name": "olderSeq",
+     "ordinal": 4,
+     "offset": 2,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "older",
+     "ordinal": 5,
+     "offset": 192,
+     "type": {
+      "kind": "bool"
      }
     }
    ]

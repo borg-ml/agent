@@ -243,6 +243,8 @@ func dumpSubscribeSession(_ r: SubscribeSession) -> String {
     out.append("\"wantSnapshot\":" + String(r.wantSnapshot))
     out.append("\"hasFromSeq\":" + String(r.hasFromSeq))
     out.append("\"fromSeq\":" + String(r.fromSeq))
+    out.append("\"maxBlocks\":" + String(r.maxBlocks))
+    out.append("\"beforeSeq\":" + String(r.beforeSeq))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpFocusSession(_ r: FocusSession) -> String {
@@ -535,6 +537,8 @@ func dumpSnapshotBegin(_ r: SnapshotBegin) -> String {
     out.append("\"snapshotId\":" + String(r.snapshotId))
     out.append("\"blockCount\":" + String(r.blockCount))
     out.append("\"baseSeq\":" + String(r.baseSeq))
+    out.append("\"olderSeq\":" + String(r.olderSeq))
+    out.append("\"older\":" + String(r.older))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpSnapshotChunk(_ r: SnapshotChunk) -> String {
@@ -782,7 +786,9 @@ let VECTORS: [Vector] = [
         try r.setWantSnapshot(true)
         try r.setHasFromSeq(true)
         try r.setFromSeq(17293822572577657427)
-    }, json: "{\"sessionId\":\"7499bee3082d52779cc1e60b30557a9f\",\"wantSnapshot\":true,\"hasFromSeq\":true,\"fromSeq\":17293822572577657427}"),
+        try r.setMaxBlocks(2591853273)
+        try r.setBeforeSeq(17293822572291685439)
+    }, json: "{\"sessionId\":\"7499bee3082d52779cc1e60b30557a9f\",\"wantSnapshot\":true,\"hasFromSeq\":true,\"fromSeq\":17293822572577657427,\"maxBlocks\":2591853273,\"beforeSeq\":17293822572291685439}"),
     Vector(name: "FocusSession", kind: 3, build: { b in
         let r = try FocusSessionBuilder.initRoot(b)
         try r.setSessionId(hex("aacff4193e6388add2f71c41668bb0d5"))
@@ -1072,7 +1078,9 @@ let VECTORS: [Vector] = [
         try r.setSnapshotId(3557402233)
         try r.setBlockCount(2515437111)
         try r.setBaseSeq(17293822570712884333)
-    }, json: "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333}"),
+        try r.setOlderSeq(17293822570557619040)
+        try r.setOlder(false)
+    }, json: "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333,\"olderSeq\":17293822570557619040,\"older\":false}"),
     Vector(name: "SnapshotChunk", kind: 69, build: { b in
         let r = try SnapshotChunkBuilder.initRoot(b)
         try r.setSessionId(hex("4f7499bee3082d52779cc1e60b30557a"))

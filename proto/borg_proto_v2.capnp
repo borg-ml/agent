@@ -355,6 +355,10 @@ struct SubscribeSession $kind(2) $lane(l0Control) $direction(clientToDaemon) {
   wantSnapshot @1 :Bool = true;
   hasFromSeq @2 :Bool;
   fromSeq @3 :UInt64;
+  # Newest blocks to send, 0 for all. `SnapshotBegin.olderSeq` says where the page before starts;
+  # asking with it as `beforeSeq` gets that page, marked `older`, and leaves the subscription alone.
+  maxBlocks @4 :UInt32;
+  beforeSeq @5 :UInt64;
 }
 
 struct FocusSession $kind(3) $lane(l0Control) $direction(clientToDaemon) {
@@ -615,6 +619,8 @@ struct SnapshotBegin $kind(68) $lane(l1Focused) $direction(daemonToClient) {
   snapshotId @1 :UInt32;
   blockCount @2 :UInt32;
   baseSeq @3 :UInt64;
+  olderSeq @4 :UInt64;
+  older @5 :Bool;
 }
 
 struct SnapshotChunk $kind(69) $lane(l1Focused) $direction(daemonToClient) {

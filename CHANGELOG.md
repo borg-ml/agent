@@ -4,6 +4,7 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.10)
+- `borgd` can send a transcript a page at a time, so the phone app opens long sessions at once instead of downloading all of them.
 - Sending is instant in `borg-ui`: the message appears and the composer clears at once. You can go on typing, and an Enter before the last message has arrived sends when it can instead of being lost. A message that fails comes back to the composer.
 - `borg-ui` shows messages that are waiting for the current action, marked "queued".
 - A message that interrupts Claude's thinking hands the unfinished thought on to it, which it used to lose.

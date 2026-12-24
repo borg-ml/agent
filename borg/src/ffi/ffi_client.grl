@@ -402,6 +402,8 @@ pub extern "C" lib "borg_client" fn borg_client_unsubscribe(
     session_id: CPtr,
     now_ms: u64
 ) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_set_page(c: u64, blocks: u32);
+pub extern "C" lib "borg_client" fn borg_client_load_older(c: u64, session_id: CPtr, now_ms: u64) -> i32;
 pub extern "C" lib "borg_client" fn borg_client_focus(
     c: u64,
     session_id: CPtr,

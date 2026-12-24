@@ -2170,6 +2170,66 @@ pub fn restore_raw_block_frames(store: &DurableStore, session: &SessionId) -> Bo
     }
 }
 
+pub struct BlockPage {
+    pub blocks: []RawJournalBlock,
+    // Where the page before this one starts, 0 when there is none.
+    pub older: Seq
+}
+
+// The newest `max` blocks journaled before `before` (0 for the end), within `max_bytes` once there
+// is one. Walks back from the end, so a long session costs no more than a short one.
+pub fn read_block_page(store: &DurableStore, session: &SessionId, before: Seq, max: u64, max_bytes: u64) -> BorgError!BlockPage {
+    mut back: []RawJournalBlock = [];
+    mut bytes: u64 = 0;
+    // A stored snapshot is one blob, read whole.
+    if Ok(_) := store.get_snapshot(session) {
+        mut all := restore_raw_block_frames(store, session)?;
+        while Some(b) := all.pop() {
+            if before.u64() != 0 && b.seq.u64() >= before.u64() { continue; }
+            if back.len() == max || (back.len() > 0 && bytes + b.frame.len() > max_bytes) {
+                return BlockPage { older: back[back.len() - 1].seq, blocks: reversed(back) };
+            }
+            bytes += b.frame.len();
+            back.push(b);
+        }
+        return BlockPage { older: Seq(0), blocks: reversed(back) };
+    }
+    mut end := if before.u64() != 0 { before.u64() } else { store.get_session(session)?.head_seq.u64() + 1 };
+    while end > 1 {
+        start := end.saturating_sub(BLOCK_WINDOW).max(1);
+        mut found: []RawJournalBlock = [];
+        mut cursor := Seq(start - 1);
+        loop {
+            page := store.read_event_kinds(session, cursor, EV_RENDER_BLOCK_COMMIT, EV_RENDER_BLOCK_COMMIT, 64)?;
+            mut past := false;
+            for ev in page.events {
+                if ev.seq.u64() >= end { past = true; break; }
+                found.push(RawJournalBlock { seq: ev.seq, created_ms: ev.created_ms.max(0).u64(), frame: ev.payload });
+            }
+            if past || !page.more { break; }
+            cursor = page.next_after;
+        }
+        while Some(b) := found.pop() {
+            if back.len() == max || (back.len() > 0 && bytes + b.frame.len() > max_bytes) {
+                return BlockPage { older: back[back.len() - 1].seq, blocks: reversed(back) };
+            }
+            bytes += b.frame.len();
+            back.push(b);
+        }
+        end = start;
+    }
+    BlockPage { older: Seq(0), blocks: reversed(back) }
+}
+
+const BLOCK_WINDOW: u64 = 256;
+
+fn reversed(items: []RawJournalBlock) -> []RawJournalBlock {
+    mut from := items;
+    mut out: []RawJournalBlock = [];
+    while Some(b) := from.pop() { out.push(b); }
+    out
+}
+
 // The session's blocks: the stored snapshot plus every block journaled after it.
 pub fn restore_blocks(store: &DurableStore, session: &SessionId) -> BorgError![]JournalBlock {
     mut blocks: []JournalBlock = [];

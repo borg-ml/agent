@@ -444,6 +444,10 @@ static void dump_subscribe_session(Out *o, BorgSubscribeSession r) {
     put(o, borg_subscribe_session_has_from_seq(r) ? "true" : "false");
     put(o, ",\"fromSeq\":");
     put_u64(o, borg_subscribe_session_from_seq(r));
+    put(o, ",\"maxBlocks\":");
+    put_u64(o, borg_subscribe_session_max_blocks(r));
+    put(o, ",\"beforeSeq\":");
+    put_u64(o, borg_subscribe_session_before_seq(r));
     put(o, "}");
 }
 static void dump_focus_session(Out *o, BorgFocusSession r) {
@@ -892,6 +896,10 @@ static void dump_snapshot_begin(Out *o, BorgSnapshotBegin r) {
     put_u64(o, borg_snapshot_begin_block_count(r));
     put(o, ",\"baseSeq\":");
     put_u64(o, borg_snapshot_begin_base_seq(r));
+    put(o, ",\"olderSeq\":");
+    put_u64(o, borg_snapshot_begin_older_seq(r));
+    put(o, ",\"older\":");
+    put(o, borg_snapshot_begin_older(r) ? "true" : "false");
     put(o, "}");
 }
 static void dump_snapshot_chunk(Out *o, BorgSnapshotChunk r) {
@@ -1142,6 +1150,8 @@ static void build_1(BorgBuilder *b) { /* SubscribeSession */
     borg_subscribe_session_set_want_snapshot(r, true);
     borg_subscribe_session_set_has_from_seq(r, true);
     borg_subscribe_session_set_from_seq(r, UINT64_C(17293822572577657427));
+    borg_subscribe_session_set_max_blocks(r, 2591853273u);
+    borg_subscribe_session_set_before_seq(r, UINT64_C(17293822572291685439));
 }
 static void build_2(BorgBuilder *b) { /* FocusSession */
     BorgFocusSessionBuilder r = borg_focus_session_init_root(b);
@@ -1432,6 +1442,8 @@ static void build_35(BorgBuilder *b) { /* SnapshotBegin */
     borg_snapshot_begin_set_snapshot_id(r, 3557402233u);
     borg_snapshot_begin_set_block_count(r, 2515437111u);
     borg_snapshot_begin_set_base_seq(r, UINT64_C(17293822570712884333));
+    borg_snapshot_begin_set_older_seq(r, UINT64_C(17293822570557619040));
+    borg_snapshot_begin_set_older(r, false);
 }
 static void build_36(BorgBuilder *b) { /* SnapshotChunk */
     BorgSnapshotChunkBuilder r = borg_snapshot_chunk_init_root(b);
@@ -1845,7 +1857,7 @@ static const Vector VECTORS[] = {
     {"Hello", 1, build_0,
      "{\"protoMin\":2,\"protoMax\":2,\"platform\":4,\"clientVersion\":\"clientVersion \303\274\342\234\223\360\237\232\200 #435\\n\\\"q\\\"\\\\\",\"renderCaps\":3973482257,\"deviceName\":\"deviceName \303\274\342\234\223\360\237\232\200 #366\\n\\\"q\\\"\\\\\",\"resumeToken\":\"e0052a4f7499bee3082d52779cc1e60b30557a\",\"hasLastEventSeq\":true,\"lastEventSeq\":17293822570244988367}"},
     {"SubscribeSession", 2, build_1,
-     "{\"sessionId\":\"7499bee3082d52779cc1e60b30557a9f\",\"wantSnapshot\":true,\"hasFromSeq\":true,\"fromSeq\":17293822572577657427}"},
+     "{\"sessionId\":\"7499bee3082d52779cc1e60b30557a9f\",\"wantSnapshot\":true,\"hasFromSeq\":true,\"fromSeq\":17293822572577657427,\"maxBlocks\":2591853273,\"beforeSeq\":17293822572291685439}"},
     {"FocusSession", 3, build_2,
      "{\"sessionId\":\"aacff4193e6388add2f71c41668bb0d5\"}"},
     {"SendPrompt", 4, build_3,
@@ -1913,7 +1925,7 @@ static const Vector VECTORS[] = {
     {"RenderBlockCommit", 67, build_34,
      "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}},\"createdAtMs\":17293822570103071209}"},
     {"SnapshotBegin", 68, build_35,
-     "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333}"},
+     "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333,\"olderSeq\":17293822570557619040,\"older\":false}"},
     {"SnapshotChunk", 69, build_36,
      "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \303\274\342\234\223\360\237\232\200 #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \303\274\342\234\223\360\237\232\200 #737\\n\\\"q\\\"\\\\\",\"language\":\"language \303\274\342\234\223\360\237\232\200 #708\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572937891762}"},
     {"SnapshotEnd", 70, build_37,

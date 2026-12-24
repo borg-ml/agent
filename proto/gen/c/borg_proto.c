@@ -752,7 +752,7 @@ const BorgStructDesc borg_hello_desc = {"Hello", 3, 3, 0, 0, 3, borg_hello_field
 static const BorgFieldDesc borg_subscribe_session_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
 };
-const BorgStructDesc borg_subscribe_session_desc = {"SubscribeSession", 2, 1, 0, 0, 1, borg_subscribe_session_fields};
+const BorgStructDesc borg_subscribe_session_desc = {"SubscribeSession", 3, 1, 0, 0, 1, borg_subscribe_session_fields};
 static const BorgFieldDesc borg_focus_session_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
 };
@@ -959,7 +959,7 @@ const BorgStructDesc borg_render_block_commit_desc = {"RenderBlockCommit", 4, 2,
 static const BorgFieldDesc borg_snapshot_begin_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
 };
-const BorgStructDesc borg_snapshot_begin_desc = {"SnapshotBegin", 2, 1, 0, 0, 1, borg_snapshot_begin_fields};
+const BorgStructDesc borg_snapshot_begin_desc = {"SnapshotBegin", 4, 1, 0, 0, 1, borg_snapshot_begin_fields};
 static const BorgFieldDesc borg_snapshot_chunk_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
     {3, 0, 65535, 1, 0, 0, 0, 0, 0, &borg_render_block_desc}, /* block */
