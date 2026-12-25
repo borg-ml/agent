@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.28.12)
 
+- `search_files` now runs on its own cancellable worker thread with a 30s timeout so a massive directory search never freezes `borgd` or blocks turn cancellation/steering (#8).
+- Windows fixes: load Segoe UI Symbol for ticks and status glyphs (#6), report local UTC offset via `FileTimeToLocalFileTime` (#7), open OAuth/external links with `rundll32 url.dll,FileProtocolHandler` instead of Explorer (#9), fix Claude named login lock paths and `net_tunnel` connections for logins/usage checks (#10), and accept drag-and-drop files when the window is unfocused (#11).
 - Phone apps (Android and iOS) now include the composer microphone button backed by native speech recognition (`SpeechRecognizer` + runtime `RECORD_AUDIO` permission on Android; `SFSpeechRecognizer` + `AVAudioEngine` with usage descriptions on iOS), inserting transcribed speech at the caret.
 - Session list and composer paths now shorten remote host home prefixes (`/home/<user>`, `/Users/<user>`, `<drive>:\Users\<user>`) to `~/` even when viewing from a phone or another machine.
 - Action rows now truncate long titles cleanly with an ellipsis instead of clipping mid-character, and finished action groups of 2+ steps auto-collapse once a later block breaks up the group (manual expand/collapse overrides are preserved).
