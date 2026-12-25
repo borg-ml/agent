@@ -1,6 +1,10 @@
 module ui_images;
+use borg_paths;
 use borg_proto;
 use ffi_client;
+use ffi_client::cstring;
+use ffi_sys;
+use fs;
 use net_tunnel;
 use sha256;
 use ui_window;
@@ -9,15 +13,44 @@ use ui_glass;
 use ui_motion;
 use ui_transcript;
 
-fn request(id: &[u8], blob: &[u8]) -> borg_proto::Status![]u8 {
+const RANGE_LEN: u64 = 262144;
+const STALL_MS: u64 = 12000;
+const RETRY_COOLDOWN_MS: u64 = 2000;
+
+fn request_range(id: &[u8], blob: &[u8], offset: u64, max_len: u64) -> borg_proto::Status![]u8 {
     mut b := borg_proto::Builder::new();
     r := borg_proto::RequestBlobBuilder::init_root(&mut b)?;
     r.set_transfer_id(&mut b, id)?;
     r.set_blob_id(&mut b, blob)?;
+    r.set_offset(&mut b, offset)?;
     r.set_has_max_len(&mut b, true)?;
-    r.set_max_len(&mut b, ui_transcript::IMAGE_LIMIT)?;
+    r.set_max_len(&mut b, max_len)?;
     b.finish(borg_proto::Kind::RequestBlob.u8().u64())?;
     b.bytes().to_vec()
+}
+
+fn cache_dir() -> []u8 { fs::join(&borg_paths::config_dir(), b"blob-cache").bytes }
+
+fn disk_path(blob: [32]u8) -> []u8 {
+    name := f"{net_tunnel::hex(blob[..]).to_text_lossy()}.bin";
+    fs::join(&cache_dir(), name.bytes()).bytes
+}
+
+fn load_disk(blob: [32]u8) -> ([]u8)? {
+    data := fs::read(&disk_path(blob)) ?? return None;
+    if data.len() == 0 || data.len() > ui_transcript::IMAGE_LIMIT { return None; }
+    if data.sha256_digest() != blob[..] { return None; }
+    Some(data)
+}
+
+fn save_disk(blob: [32]u8, data: &[u8]) {
+    if data.len() == 0 || data.len() > ui_transcript::IMAGE_LIMIT { return; }
+    dir := cache_dir();
+    p := disk_path(blob);
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(cstring(&dir).cstr(), 0o700);
+        _ := ffi_sys::borg_fs_write_atomic(cstring(&p).cstr(), data, 0o600);
+    }
 }
 
 // A phone's hold on the open image: how much it is magnified over its fitted size and where its
@@ -57,11 +90,14 @@ impl Lens {
 }
 
 struct Entry { blob: [32]u8, image: ui_window::Image }
+struct RetryWait { blob: [32]u8, until_ms: u64 }
 
-// One request at a time. Keep misses in the same small LRU to avoid
-// repeatedly requesting a missing or invalid image on each paint.
+// Ranged 256 KiB image fetcher with renderer-generation invalidation, progress-based
+// stall timeouts, retryable misses, and a hash-keyed disk cache shared with fullscreen.
 pub struct Cache {
     entries: []Entry,
+    retries: []RetryWait,
+    vk_gen: u32 = 0,
     pub preview: u64 = 0,
     large: ui_window::Image? = None,
     actual: bool = false,
@@ -74,15 +110,35 @@ pub struct Cache {
     pub prev_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub next_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub zoom_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    client_handle: u64 = 0,
     id: []u8,
     blob: [32]u8 = [0; 32],
     data: []u8,
     total: u64 = 0,
-    deadline: u64 = 0
+    range_end: u64 = 0,
+    deadline: u64 = 0,
+    timed_out: bool = false,
+    permanent_miss: bool = false,
+    pub range_tx_needed: bool = false
 }
 
 impl Cache {
-    pub fn new() -> Cache { Cache { entries: [], id: [], data: [], .. } }
+    pub fn new() -> Cache { Cache { entries: [], retries: [], id: [], data: [], .. } }
+
+    // Drops Vulkan texture handles without releasing into a destroyed renderer when
+    // Android/iOS recreates the surface and GPU context.
+    pub fn sync_generation(&mut self, gen: u32) {
+        if self.vk_gen != 0 && self.vk_gen != gen {
+            self.entries.clear();
+            self.large = None;
+            self.retries.clear();
+        }
+        self.vk_gen = gen;
+    }
+
+    pub fn sync_renderer(&mut self, w: &ui_window::Window) {
+        self.sync_generation(w.renderer_generation());
+    }
 
     pub fn reset(&mut self) {
         self.lens = Lens { .. };
@@ -94,6 +150,7 @@ impl Cache {
         self.prev_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.next_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.zoom_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.retries.clear();
         self.clear_request();
     }
 
@@ -103,31 +160,110 @@ impl Cache {
         self.id.clear();
         self.data.clear();
         self.total = 0;
+        self.range_end = 0;
         self.deadline = 0;
+        self.timed_out = false;
+        self.permanent_miss = false;
+        self.range_tx_needed = false;
+    }
+
+    fn in_cooldown(&mut self, blob: [32]u8, now: u64) -> bool {
+        mut i: u64 = 0;
+        while i < self.retries.len() {
+            if now >= self.retries[i].until_ms {
+                _ := self.retries.remove(i);
+                continue;
+            }
+            if self.retries[i].blob == blob { return true; }
+            i += 1;
+        }
+        false
+    }
+
+    fn mark_retry(&mut self, blob: [32]u8, now: u64) {
+        for i in self.retries.len() {
+            if self.retries[i].blob == blob {
+                self.retries[i].until_ms = now + RETRY_COOLDOWN_MS;
+                return;
+            }
+        }
+        if self.retries.len() >= 16 { _ := self.retries.remove(0); }
+        self.retries.push(RetryWait { blob, until_ms: now + RETRY_COOLDOWN_MS });
+    }
+
+    fn enqueue_range(&mut self, client: u64, blob: [32]u8, offset: u64, len: u64) -> bool {
+        if client == 0 { return false; }
+        id := net_tunnel::uuid_v7();
+        wire := request_range(&id, blob[..], offset, len) ?? return false;
+        rc := unsafe { ffi_client::borg_client_enqueue_command(client, borg_proto::Kind::RequestBlob.u8().u32(),
+            CPtr::null(), &wire, net_tunnel::now_ms()) };
+        if rc != 0 { return false; }
+        self.client_handle = client;
+        self.id = id;
+        self.blob = blob;
+        self.range_end = offset + len;
+        self.deadline = net_tunnel::now_ms() + STALL_MS;
+        self.range_tx_needed = true;
+        true
+    }
+
+    pub fn has_cached(&self, blob: [32]u8) -> bool {
+        load_disk(blob).is_some()
     }
 
     pub fn fetch(&mut self, client: u64, blob: [32]u8) {
         if self.id.len() > 0 { return; }
-        id := net_tunnel::uuid_v7();
-        wire := request(&id, blob[..]) ?? return;
-        rc := unsafe { ffi_client::borg_client_enqueue_command(client, borg_proto::Kind::RequestBlob.u8().u32(),
-            CPtr::null(), &wire, net_tunnel::wall_ms()) };
-        if rc != 0 { return; }
-        self.id = id;
-        self.blob = blob;
-        self.deadline = net_tunnel::now_ms() + 15000;
+        now := net_tunnel::now_ms();
+        if self.preview == 0 && self.in_cooldown(blob, now) { return; }
+        // Fast path: hash-verified disk cache hits in 0 ms, even offline.
+        if Some(cached) := load_disk(blob) {
+            self.id = b"disk".to_vec();
+            self.blob = blob;
+            self.total = cached.len();
+            self.data = cached;
+            self.deadline = 0;
+            self.timed_out = false;
+            self.permanent_miss = false;
+            return;
+        }
+        self.data.clear();
+        self.total = 0;
+        self.timed_out = false;
+        self.permanent_miss = false;
+        _ := self.enqueue_range(client, blob, 0, RANGE_LEN);
     }
 
     pub fn receive<a>(&mut self, part: borg_proto::BlobChunkEvt<a>) -> bool {
         if self.deadline == 0 || self.id != part.transfer_id() { return false; }
         n := part.total_len();
+        // Progress-based deadline: every chunk extends the stall window.
+        self.deadline = net_tunnel::now_ms() + STALL_MS;
+        if n == 0 {
+            self.data.clear();
+            self.permanent_miss = true;
+            self.deadline = 0;
+            return true;
+        }
         if n > ui_transcript::IMAGE_LIMIT || (self.total != 0 && self.total != n) || part.offset() != self.data.len() ||
             part.data().len() == 0 || self.data.len() + part.data().len() > n {
             self.data.clear();
-        } else {
-            self.total = n;
-            self.data.append(part.data());
-            if self.data.len() < n { return false; }
+            self.timed_out = true;
+            self.deadline = 0;
+            return true;
+        }
+        self.total = n;
+        self.data.append(part.data());
+        if self.data.len() < n {
+            if self.data.len() >= self.range_end {
+                next_len := (n - self.data.len()).min(RANGE_LEN);
+                if !self.enqueue_range(self.client_handle, self.blob, self.data.len(), next_len) {
+                    self.data.clear();
+                    self.timed_out = true;
+                    self.deadline = 0;
+                    return true;
+                }
+            }
+            return false;
         }
         self.deadline = 0;
         true
@@ -137,23 +273,37 @@ impl Cache {
         if self.deadline == 0 || net_tunnel::now_ms() < self.deadline { return false; }
         self.deadline = 0;
         self.data.clear();
+        self.timed_out = true;
         true
     }
 
     pub fn prepare(&mut self, w: &ui_window::Window) {
+        self.sync_renderer(w);
         if self.id.len() == 0 || self.deadline != 0 { return; }
         mut image := ui_window::Image::missing();
+        mut valid := false;
         if self.total > 0 && self.total == self.data.len() && self.data.sha256_digest() == self.blob[..] {
+            if self.id != b"disk" { save_disk(self.blob, &self.data); }
             image = w.decode(&self.data, self.preview != 0);
+            valid = true;
         }
         if self.preview != 0 {
-            self.large = Some(image);
+            if valid || self.permanent_miss || self.timed_out {
+                self.large = Some(image);
+            }
             self.clear_request();
+            return;
+        }
+        // Never permanently cache a transient timeout/disconnect as missing: back off briefly and retry.
+        if !valid && !self.permanent_miss {
+            b := self.blob;
+            self.clear_request();
+            self.mark_retry(b, net_tunnel::now_ms());
             return;
         }
         if self.entries.len() >= 12 { self.entries.remove(0).image.release(); }
         self.entries.push(Entry { blob: self.blob, image });
-        self.reset();
+        self.clear_request();
     }
 
     // Only the selected, published ImageRef may use this larger texture.

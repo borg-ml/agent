@@ -5994,7 +5994,14 @@ impl Daemon {
         if self.conns[i].closed {
             return;
         }
+        const MAX_SEALED_BACKLOG: u64 = 131072;
+        base_backlog := if self.conns[i].wire == Wire::Relay {
+            if self.relay.live { self.relay.conn.backlog() } else { 0 }
+        } else {
+            self.conns[i].conn.backlog()
+        };
         mut units := [][]u8();
+        mut sealed_bytes := base_backlog;
         if self.conns[i].has_tunnel {
             loop {
                 if self.conns[i].tunnel.established() {
@@ -6002,7 +6009,15 @@ impl Daemon {
                 }
                 mut got: u64 = 0;
                 loop {
+                    // Never let L3 bulk image chunks fill the socket beyond 128 KiB and
+                    // starve high-priority L0/L1 pings, cancels, or approvals.
+                    has_urgent := (self.conns[i].tunnel.sched.queued_frames(0) > 0)
+                        || (self.conns[i].tunnel.sched.queued_bytes(1) > 0);
+                    if (sealed_bytes >= MAX_SEALED_BACKLOG) && !has_urgent {
+                        break;
+                    }
                     u := self.conns[i].tunnel.poll_transmit() ?? break;
+                    sealed_bytes += u.len();
                     units.push(u);
                     got += 1;
                 }

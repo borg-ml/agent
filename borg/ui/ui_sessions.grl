@@ -973,9 +973,12 @@ impl Browser {
     }
 
     pub fn inspect_image(&mut self, i: u64) {
-        if self.online && self.live {
-            self.images.open(self.client, self.transcript.view(i));
-            self.flush_tx(net_tunnel::wall_ms());
+        m := self.transcript.view(i);
+        if (self.online && self.live) || self.images.has_cached(m.blob) {
+            c := if self.online && self.live { self.client } else { 0 };
+            self.images.open(c, m);
+            if c != 0 { self.flush_tx(net_tunnel::now_ms()); }
+            self.dirty = true;
         }
     }
 
@@ -1008,9 +1011,15 @@ impl Browser {
     }
 
     pub fn fetch_image(&mut self, blob: [32]u8) {
-        if self.online && self.live {
-            self.images.fetch(self.client, blob);
-            self.flush_tx(net_tunnel::wall_ms());
+        if (self.online && self.live) || self.images.has_cached(blob) {
+            c := if self.online && self.live { self.client } else { 0 };
+            self.images.fetch(c, blob);
+            if self.images.range_tx_needed {
+                self.images.range_tx_needed = false;
+                if c != 0 { self.flush_tx(net_tunnel::now_ms()); }
+            } else if self.images.has_cached(blob) {
+                self.dirty = true;
+            }
         }
     }
 
@@ -2358,6 +2367,10 @@ impl Browser {
         }
         if !self.pending || self.review_target.is_nil() || part.transfer_id() != self.command[..] {
             if self.images.receive(part) { self.dirty = true; }
+            if self.images.range_tx_needed {
+                self.images.range_tx_needed = false;
+                self.flush_tx(net_tunnel::now_ms());
+            }
             return true;
         }
         n := part.total_len();

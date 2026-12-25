@@ -5,6 +5,7 @@ use ui_transcript;
 use borg_proto;
 use ui_buffer;
 use ui_composer;
+use ui_images;
 use ui_attachment;
 use borg_types;
 use json;
@@ -385,6 +386,17 @@ fn test_multi_image_upload_queue() {
     println("  ok test_multi_image_upload_queue");
 }
 
+fn test_image_cache_generation_and_retry() {
+    mut c := ui_images::Cache::new();
+    c.sync_generation(1);
+    c.sync_generation(2);
+    mut b: [32]u8 = [0; 32];
+    b[0] = 0xab;
+    assert_true(!c.has_cached(b), "uncached blob reports false");
+    assert_true(!c.expire(), "idle cache does not expire");
+    println("  ok test_image_cache_generation_and_retry");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
@@ -394,5 +406,6 @@ fn main() {
     test_action_group_auto_collapse();
     test_short_cwd_remote_homes();
     test_multi_image_upload_queue();
+    test_image_cache_generation_and_retry();
     println("ui_regressions_test: all passed");
 }
