@@ -402,7 +402,9 @@ impl Link {
         }
         if self.has_conn {
             self.conn.flush_tx();
-            if self.conn.failed { self.fail(now); }
+            if self.conn.failed {
+                if !self.promote_rival() { self.fail(now); }
+            }
         }
     }
 
@@ -458,7 +460,19 @@ impl Link {
             }
             return;
         }
-        Some(stream) := self.dial_remote_stream() else {
+        mut stream_opt := self.dial_remote_stream();
+        if stream_opt.is_none() && self.targets[0].kind == .Direct {
+            // If the first direct address fails immediately (e.g. Tailscale off -> ENETUNREACH),
+            // try another direct address with the same TLS config before failing the generation.
+            for i in 1..self.targets.len() {
+                if self.targets[i].kind == .Direct && self.targets[i].tls == self.targets[0].tls {
+                    self.targets.swap(0, i);
+                    stream_opt = self.dial_remote_stream();
+                    if stream_opt.is_some() { break; }
+                }
+            }
+        }
+        Some(stream) := stream_opt else {
             self.fail(now);
             return;
         };
@@ -468,15 +482,19 @@ impl Link {
             self.ws_upgrading = false;
             for i in 1..self.targets.len() {
                 if self.targets[i].kind == .Direct && self.targets[i].tls == self.targets[0].tls {
-                    if Ok(tcp) := net_tunnel::TcpStream::open(&self.targets[i].addr) { self.rival = Some(tcp); }
-                    self.rival_target = i;
+                    if Ok(tcp) := net_tunnel::TcpStream::open(&self.targets[i].addr) {
+                        self.rival = Some(tcp);
+                        self.rival_target = i;
+                    }
                     break;
                 }
             }
             self.conn.flush_tx();
             if self.conn.failed {
-                self.fail(now);
-                return;
+                if !self.promote_rival() {
+                    self.fail(now);
+                    return;
+                }
             }
             if self.conn.established() {
                 self.transport_up = true;
@@ -536,6 +554,32 @@ impl Link {
         }
     }
 
+    // Promotes a still-connecting rival direct socket if the primary address died first.
+    fn promote_rival(&mut self) -> bool {
+        if self.transport_up { return false; }
+        Some(tcp) := self.rival.take() else { return false; };
+        mut s := tcp;
+        idx := self.rival_target;
+        self.rival_target = 0;
+        mut stream_opt: net_tunnel::TlsStream? = None;
+        if self.targets[idx].tls {
+            if self.tls_ctx == 0 { s.close(); return false; }
+            match net_tunnel::TlsStream::client(s, self.tls_ctx, &self.targets[idx].sni) {
+                Ok(st) => { stream_opt = Some(st); },
+                Err(_) => { return false; }
+            }
+        } else {
+            stream_opt = Some(net_tunnel::TlsStream::plain(s));
+        }
+        Some(stream) := stream_opt else { return false; };
+        self.targets.swap(0, idx);
+        self.conn.failed = true;
+        self.conn.close();
+        self.conn = net_tunnel::Conn::pending(stream);
+        self.conn.flush_tx();
+        !self.conn.failed
+    }
+
     // Whichever address answers first carries the link. The tunnel inside proves the host either way.
     fn race(&mut self) {
         Some(tcp) := self.rival.take() else { return; };
@@ -544,7 +588,10 @@ impl Link {
         match s.finish_connect() {
             Ok(up) => {
                 if !up { self.rival = Some(s); return; }
-                Ok(stream) := net_tunnel::TlsStream::client(s, self.tls_ctx, &self.targets[self.rival_target].sni) else { return; };
+                idx := self.rival_target;
+                self.rival_target = 0;
+                Ok(stream) := net_tunnel::TlsStream::client(s, self.tls_ctx, &self.targets[idx].sni) else { return; };
+                self.targets.swap(0, idx);
                 self.conn.failed = true;
                 self.conn.close();
                 self.conn = net_tunnel::Conn::pending(stream);
@@ -660,7 +707,9 @@ impl Link {
             }
         }
         if self.has_conn && self.conn.is_dead() {
-            self.fail(now);
+            if !self.promote_rival() {
+                self.fail(now);
+            }
         }
     }
 

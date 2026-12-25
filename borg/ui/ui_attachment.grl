@@ -64,13 +64,20 @@ const SOFT_PNG_LIMIT: u64 = 12582912;
     }
 }
 
+pub const MAX_IMAGES: u64 = 16;
+
+fn clone_image(img: &Image) -> Image {
+    Image { bytes: img.bytes.clone(), width: img.width, height: img.height, jpeg: img.jpeg }
+}
+
 // Advance one command per matched ACK: no cross-lane Finish before the last chunk.
 pub struct Upload {
     pub session: borg_types::Uuid,
     pub text: string,
     pub text_blob: bool = false,
     pub text_hash_hex: string = "".to_string(),
-    pub next_image: Image = Image { .. },
+    pub queue: []Image = [],
+    pub uploaded_hashes: [][]u8 = [],
     transfer: []u8,
     pub hash: []u8,
     data: []u8,
@@ -79,17 +86,43 @@ pub struct Upload {
     pub finishing: bool = false
 }
 
-pub fn begin(session: borg_types::Uuid, text: &str, img: &Image) -> Upload {
-    Upload { session, text: if text.bytes().trim().len() == 0 { "Attached image.".to_string() } else { text.to_string() },
-        transfer: net_tunnel::uuid_v7(), hash: img.bytes.sha256_digest(), data: img.bytes.clone(), jpeg: img.jpeg, .. }
+pub fn begin(session: borg_types::Uuid, text: &str, images: &[Image]) -> Upload {
+    count := images.len().min(MAX_IMAGES);
+    first := &images[0];
+    mut rest := []Image();
+    for i in 1..count { rest.push(clone_image(&images[i])); }
+    default_txt := if count > 1 { f"Attached {count} images." } else { "Attached image.".to_string() };
+    body := if text.bytes().trim().len() == 0 { default_txt } else { text.to_string() };
+    Upload {
+        session, text: body, queue: rest,
+        transfer: net_tunnel::uuid_v7(), hash: first.bytes.sha256_digest(),
+        data: first.bytes.clone(), jpeg: first.jpeg, ..
+    }
 }
 
-pub fn begin_text(session: borg_types::Uuid, text: &str, img: &Image) -> Upload {
+pub fn begin_text(session: borg_types::Uuid, text: &str, images: &[Image]) -> Upload {
     bytes := text.bytes().to_vec();
+    count := images.len().min(MAX_IMAGES);
+    mut rest := []Image();
+    for i in count { rest.push(clone_image(&images[i])); }
     Upload {
-        session, text: "".to_string(), text_blob: true,
-        next_image: Image { bytes: img.bytes.clone(), width: img.width, height: img.height, jpeg: img.jpeg },
+        session, text: "".to_string(), text_blob: true, queue: rest,
         transfer: net_tunnel::uuid_v7(), hash: bytes.sha256_digest(), data: bytes, jpeg: false, ..
+    }
+}
+
+pub fn next_image_upload(
+    session: borg_types::Uuid,
+    text: string,
+    text_hash_hex: string,
+    uploaded_hashes: [][]u8,
+    mut queue: []Image
+) -> Upload {
+    next := queue.remove(0);
+    Upload {
+        session, text, text_hash_hex, queue, uploaded_hashes,
+        transfer: net_tunnel::uuid_v7(), hash: next.bytes.sha256_digest(),
+        data: next.bytes, jpeg: next.jpeg, ..
     }
 }
 

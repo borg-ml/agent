@@ -104,7 +104,7 @@ pub struct StripHits {
     pub send: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub dictation: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub runtime: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
-    pub image_remove: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub image_removes: []ui_geometry::Rect = [],
     pub error: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub deny: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub allow_once: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -636,10 +636,11 @@ pub struct Composer {
     sent: bool = false,
     // What is on its way, given back if it fails, and an Enter that came before it arrived.
     out_text: []u8 = [],
-    out_image: ui_attachment::Image = ui_attachment::Image { .. },
+    out_images: []ui_attachment::Image = [],
     again: bool = false,
     last_send_ms: u64 = 0,
-    image: ui_attachment::Image = ui_attachment::Image { .. },
+    images: []ui_attachment::Image = [],
+    image_chip_rows: i64 = 0,
     rejected: bool = false,
     lines: []ui_type::Line,
     layout_scale: f64 = 0.0,
@@ -699,8 +700,9 @@ impl Composer {
 
     pub fn text(&self) -> &[u8] { self.editor.text() }
     pub fn caret(&self) -> u64 { self.editor.caret() }
-    pub fn has_image(&self) -> bool { self.image.bytes.len() != 0 }
-    pub fn image_bytes(&self) -> &[u8] { self.image.bytes[..] }
+    pub fn has_image(&self) -> bool { self.images.len() != 0 }
+    pub fn image_count(&self) -> u64 { self.images.len() }
+    pub fn image_bytes(&self) -> &[u8] { if self.images.len() > 0 { self.images[0].bytes[..] } else { b"" } }
     pub fn restore(&mut self, bytes: &[u8]) {
         self.rejected = !self.editor.insert(bytes);
         self.editor.history(true);
@@ -719,18 +721,27 @@ impl Composer {
 
     pub fn attach(&mut self, app: &mut ui_sessions::Browser, path: &[u8]) {
         if self.composing() || app.pending || !self.matches(&app.active) { return; }
-        if self.image.bytes.len() != 0 { app.error = "Remove the current image first".to_string(); }
-        else if Some(image) := ui_attachment::load(path) {
-            self.image = image;
+        if self.images.len() >= ui_attachment::MAX_IMAGES {
+            app.error = f"Up to {ui_attachment::MAX_IMAGES} images per message".to_string();
+        } else if Some(image) := ui_attachment::load(path) {
+            fmt := if image.jpeg { "JPEG" } else { "PNG" };
+            w_px := image.width;
+            h_px := image.height;
+            self.images.push(image);
             app.error = "".to_string();
-        } else { app.error = "Drop one local PNG or JPEG up to 50 MiB".to_string(); }
+            if self.images.len() > 1 {
+                app.toast(&f"Attached {fmt} ({w_px}×{h_px}) · {self.images.len()} images");
+            } else {
+                app.toast(&f"Attached {fmt} ({w_px}×{h_px})");
+            }
+        } else { app.error = "Unsupported image or over 50 MiB".to_string(); }
         app.dirty = true;
     }
 
     pub fn attach_bytes(&mut self, app: &mut ui_sessions::Browser, bytes: &[u8]) -> bool {
         if self.composing() || app.pending || !self.matches(&app.active) || bytes.len() == 0 { return false; }
-        if self.image.bytes.len() != 0 {
-            app.error = "Remove the current image first".to_string();
+        if self.images.len() >= ui_attachment::MAX_IMAGES {
+            app.error = f"Up to {ui_attachment::MAX_IMAGES} images per message".to_string();
             app.dirty = true;
             return false;
         }
@@ -742,9 +753,14 @@ impl Composer {
         fmt := if image.jpeg { "JPEG" } else { "PNG" };
         w_px := image.width;
         h_px := image.height;
-        self.image = image;
+        self.images.push(image);
         app.error = "".to_string();
-        app.toast(&f"Pasted {fmt} ({w_px}×{h_px})");
+        if self.images.len() > 1 {
+            app.toast(&f"Pasted {fmt} ({w_px}×{h_px}) · {self.images.len()} images");
+        } else {
+            app.toast(&f"Pasted {fmt} ({w_px}×{h_px})");
+        }
+        app.dirty = true;
         true
     }
 
@@ -767,11 +783,11 @@ impl Composer {
             typed := self.editor.text().to_vec();
             if typed.len() > 0 { if text.len() > 0 { text.append("\n"); } text.append(&typed); }
             self.restore_at(&text, text.len());
-            if self.image.bytes.len() == 0 { self.image = mem::replace(&mut self.out_image, ui_attachment::Image { .. }); }
+            if self.images.len() == 0 { self.images = mem::replace(&mut self.out_images, []ui_attachment::Image()); }
             self.again = false;
         }
         self.out_text = [];
-        self.out_image = ui_attachment::Image { .. };
+        self.out_images = []ui_attachment::Image();
         self.sent = false;
     }
 
@@ -924,7 +940,11 @@ impl Composer {
         }
         self.top = height - 50 - count.i64() * 22;
         mut bot := self.top - 52;
-        if code || self.image.bytes.len() > 0 { bot = bot.min(self.top - 72); }
+        if code { bot = bot.min(self.top - 72); }
+        if self.images.len() > 0 {
+            rows_n := self.image_chip_rows.max(1);
+            bot = bot.min(self.top - 40 - rows_n * 32);
+        }
         if !code && app.first_approval(&app.active).is_some() { bot = bot.min(self.top - 94); }
         bot
     }
@@ -995,31 +1015,68 @@ impl Composer {
             if hr { w.pill(rr, 0xf27d24, 0.16, 0xdc6418, 0.10, 0xffb570, 0.38); }
             w.label(x, self.top - 46, width, title, if hr { 0xfaf4f1 } else { 0xf27d24 }, 13.0, 550.0);
         }
-        if self.image.bytes.len() != 0 {
-            format := if self.image.jpeg { "JPEG" } else { "PNG" };
-            kb := (self.image.bytes.len() + 512) / 1024;
-            sz_lbl := if kb >= 1024 {
-                f"{kb / 1024}.{(kb % 1024) * 10 / 1024} MB"
-            } else {
-                f"{kb.max(1)} KB"
-            };
-            meta_lbl := f"{self.image.width}×{self.image.height} · {sz_lbl}";
-            fw := w.label_width(format, 12.0, 580.0) ?? 32;
-            mw := w.label_width(&meta_lbl, 12.0, 440.0) ?? 110;
-            chip_w := 28 + fw + 8 + mw + 26;
-            ir := rect(x - 2, self.top - 66, chip_w, 26);
-            self.hits.image_remove = ir;
-            hi := px > 0.0 && py > 0.0 && ui_geometry::contains(ir, px.i64(), py.i64());
-            w.card(ir, 13.0, 3.0, 1.0,
-                if hi { 0x262025 } else { 0x1b161b }, if hi { 0.84 } else { 0.72 },
-                if hi { 0x1f1a1e } else { 0x151116 }, if hi { 0.86 } else { 0.76 },
-                0xffffff, if hi { 0.18 } else { 0.09 });
-            w.paperclip_icon(ir.x.f64() + 14.0, ir.y.f64() + 13.0, 6.2, if hi { 0xe6dedf } else { 0xa3989d }, 0.90);
-            w.label(ir.x + 26, ir.y + 17, fw + 4, format, 0xe8e0df, 12.0, 580.0);
-            w.label(ir.x + 26 + fw + 8, ir.y + 17, mw + 4, &meta_lbl, 0x9b9095, 12.0, 440.0);
-            w.label(ir.x + chip_w - 17, ir.y + 17, 14, "×", if hi { 0xfaf4f1 } else { 0x8f8489 }, 14.0, 520.0);
-            desc := f"Remove attached {format} ({meta_lbl})";
-            w.describe(.Button, &desc, "", false, ir.x, ir.y, ir.w, ir.h);
+        if self.images.len() != 0 {
+            multi := self.images.len() > 1;
+            mut chip_fmts := []string();
+            mut chip_metas := []string();
+            mut chip_fws := []i64();
+            mut chip_mws := []i64();
+            mut chip_ws := []i64();
+            mut chip_xs := []i64();
+            mut chip_rows := []i64();
+            mut cur_x: i64 = x - 2;
+            mut cur_row: i64 = 0;
+            max_x := x + width + 2;
+            for i in self.images.len() {
+                im := &self.images[i];
+                fmt_s := if multi {
+                    if im.jpeg { f"#{i + 1} JPEG" } else { f"#{i + 1} PNG" }
+                } else {
+                    if im.jpeg { "JPEG".to_string() } else { "PNG".to_string() }
+                };
+                kb := (im.bytes.len() + 512) / 1024;
+                sz_lbl := if kb >= 1024 {
+                    f"{kb / 1024}.{(kb % 1024) * 10 / 1024} MB"
+                } else {
+                    f"{kb.max(1)} KB"
+                };
+                meta_lbl := if multi { sz_lbl } else { f"{im.width}×{im.height} · {sz_lbl}" };
+                fw := w.label_width(&fmt_s, 12.0, 580.0) ?? 38;
+                mw := w.label_width(&meta_lbl, 12.0, 440.0) ?? 64;
+                cw := (28 + fw + 8 + mw + 26).min(width);
+                if cur_x > x - 2 && cur_x + cw > max_x {
+                    cur_x = x - 2;
+                    cur_row += 1;
+                }
+                chip_fmts.push(fmt_s);
+                chip_metas.push(meta_lbl);
+                chip_fws.push(fw);
+                chip_mws.push(mw);
+                chip_ws.push(cw);
+                chip_xs.push(cur_x);
+                chip_rows.push(cur_row);
+                cur_x += cw + 8;
+            }
+            total_rows := cur_row + 1;
+            self.image_chip_rows = total_rows;
+            base_y := self.top - 66 - (total_rows - 1) * 32;
+            for i in self.images.len() {
+                ir := rect(chip_xs[i], base_y + chip_rows[i] * 32, chip_ws[i], 26);
+                self.hits.image_removes.push(ir);
+                hi := px > 0.0 && py > 0.0 && ui_geometry::contains(ir, px.i64(), py.i64());
+                w.card(ir, 13.0, 3.0, 1.0,
+                    if hi { 0x262025 } else { 0x1b161b }, if hi { 0.84 } else { 0.72 },
+                    if hi { 0x1f1a1e } else { 0x151116 }, if hi { 0.86 } else { 0.76 },
+                    0xffffff, if hi { 0.18 } else { 0.09 });
+                w.paperclip_icon(ir.x.f64() + 14.0, ir.y.f64() + 13.0, 6.2, if hi { 0xe6dedf } else { 0xa3989d }, 0.90);
+                w.label(ir.x + 26, ir.y + 17, chip_fws[i] + 4, &chip_fmts[i], 0xe8e0df, 12.0, 580.0);
+                w.label(ir.x + 26 + chip_fws[i] + 8, ir.y + 17, chip_mws[i] + 4, &chip_metas[i], 0x9b9095, 12.0, 440.0);
+                w.label(ir.x + chip_ws[i] - 17, ir.y + 17, 14, "×", if hi { 0xfaf4f1 } else { 0x8f8489 }, 14.0, 520.0);
+                desc := f"Remove attached {chip_fmts[i]} ({chip_metas[i]})";
+                w.describe(.Button, &desc, "", false, ir.x, ir.y, ir.w, ir.h);
+            }
+        } else {
+            self.image_chip_rows = 0;
         }
         tx := x + (if code { 3.i64() } else { 36.i64() });
         tw_max := if code { (width - 108).max(120) } else { (width - 132).max(120) };
@@ -1083,9 +1140,9 @@ impl Composer {
         }
 
         // Right-side Paper Airplane send/steer/queue button, or Stop when running with empty input
-        has_input := display.len() > 0 || self.image.bytes.len() > 0 || code;
+        has_input := display.len() > 0 || self.images.len() > 0 || code;
         is_stop_btn := !slow && !code && !has_input && app.running;
-        action := if slow { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.image.bytes.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Steer" } else { "Queue" } } else { "Send" };
+        action := if slow { "Pending" } else if code { "Review" } else if is_stop_btn { "Interrupt" } else if self.images.len() > 0 { "Send" } else if app.running { if app.cfg.steer_active { "Steer" } else { "Queue" } } else { "Send" };
         btn_w: i64 = if code { 72 } else { 32 };
         btn_r := rect(dock_r.x + dock_r.w - btn_inset - btn_w, btn_y, btn_w, btn_h);
         self.hits.send = btn_r;
@@ -1171,7 +1228,7 @@ impl Composer {
         if self.composing() { return; }
         trimmed := self.editor.text().trim();
         if app.pending {
-            self.again = self.runtime.len() == 0 && (trimmed.len() > 0 || self.image.bytes.len() > 0);
+            self.again = self.runtime.len() == 0 && (trimmed.len() > 0 || self.images.len() > 0);
             return;
         }
         if self.runtime.len() > 0 {
@@ -1179,19 +1236,19 @@ impl Composer {
             app.review(self.id, &self.runtime, &self.editor.text().to_text_lossy());
             return;
         }
-        if trimmed.len() == 0 && self.image.bytes.len() == 0 { return; }
-        if self.image.bytes.len() == 0 && (trimmed == b"/bg" || trimmed == b"/background") {
+        if trimmed.len() == 0 && self.images.len() == 0 { return; }
+        if self.images.len() == 0 && (trimmed == b"/bg" || trimmed == b"/background") {
             _ := app.background_action(0, "slash_command");
             self.editor.clear();
             self.rejected = false;
             return;
         }
         text := self.editor.text().to_text_lossy();
-        if !app.send(self.id, &text, &self.image) { return; }
+        if !app.send(self.id, &text, &self.images) { return; }
         self.sent = true;
         self.last_send_ms = net_tunnel::now_ms();
         self.out_text = text.bytes().to_vec();
-        self.out_image = mem::replace(&mut self.image, ui_attachment::Image { .. });
+        self.out_images = mem::replace(&mut self.images, []ui_attachment::Image());
         self.editor = ui_buffer::multiline(ui_buffer::CHAT_MAX_BYTES);
         self.editor.history(true);
         self.rejected = false;
@@ -1225,8 +1282,8 @@ impl Composer {
             return;
         }
         if (code == 42 || code == 76) && word_mod {
-            if code == 76 && ctrl && self.image.bytes.len() != 0 && (self.editor.text().len() == 0 || shift) {
-                self.image = ui_attachment::Image { .. };
+            if code == 76 && ctrl && self.images.len() != 0 && (self.editor.text().len() == 0 || shift) {
+                if shift { self.images.clear(); } else { _ := self.images.pop(); }
                 app.error = "".to_string();
                 return;
             }
@@ -1299,9 +1356,23 @@ impl Composer {
             else { "python".to_string() };
     }
 
-    pub fn clear_image(&mut self, app: &mut ui_sessions::Browser) {
-        self.image = ui_attachment::Image { .. };
+    pub fn remove_image(&mut self, app: &mut ui_sessions::Browser, idx: u64) {
+        if idx < self.images.len() {
+            _ := self.images.remove(idx);
+        }
         app.error = "".to_string();
+    }
+
+    pub fn clear_image(&mut self, app: &mut ui_sessions::Browser) {
+        self.images.clear();
+        app.error = "".to_string();
+    }
+
+    pub fn hit_image_remove(&self, x: i64, y: i64) -> u64? {
+        for i in self.hits.image_removes.len() {
+            if ui_geometry::contains(self.hits.image_removes[i], x, y) { return Some(i); }
+        }
+        None
     }
 
     pub fn submit_now(&mut self, app: &mut ui_sessions::Browser) {
@@ -1336,7 +1407,7 @@ impl Composer {
         (h.attach.w > 0 && ui_geometry::contains(h.attach, x, y)) ||
         (h.dictation.w > 0 && ui_geometry::contains(h.dictation, x, y)) ||
         (h.runtime.w > 0 && ui_geometry::contains(h.runtime, x, y)) ||
-        (h.image_remove.w > 0 && ui_geometry::contains(h.image_remove, x, y)) ||
+        self.hit_image_remove(x, y).is_some() ||
         (h.error.w > 0 && ui_geometry::contains(h.error, x, y)) ||
         (h.deny.w > 0 && ui_geometry::contains(h.deny, x, y)) ||
         (h.allow_once.w > 0 && ui_geometry::contains(h.allow_once, x, y)) ||
@@ -1365,7 +1436,7 @@ impl Composer {
         if h.attach.w > 0 && ui_geometry::contains(h.attach, x, y) { return 8; }
         if h.dictation.w > 0 && ui_geometry::contains(h.dictation, x, y) { return 16; }
         if h.runtime.w > 0 && ui_geometry::contains(h.runtime, x, y) { return 9; }
-        if h.image_remove.w > 0 && ui_geometry::contains(h.image_remove, x, y) { return 10; }
+        if Some(ii) := self.hit_image_remove(x, y) { return 100 + ii; }
         if h.error.w > 0 && ui_geometry::contains(h.error, x, y) { return 11; }
         if h.deny.w > 0 && ui_geometry::contains(h.deny, x, y) { return 12; }
         if h.allow_once.w > 0 && ui_geometry::contains(h.allow_once, x, y) { return 13; }
@@ -1401,7 +1472,7 @@ impl Composer {
         hit := self.pointer(app, x, y);
         if hit == .Hand {
             if self.hits.send.w > 0 && ui_geometry::contains(self.hits.send, x, y) {
-                empty_chat := self.runtime.len() == 0 && self.editor.text().trim().len() == 0 && self.image.bytes.len() == 0;
+                empty_chat := self.runtime.len() == 0 && self.editor.text().trim().len() == 0 && self.images.len() == 0;
                 if empty_chat && app.running {
                     if net_tunnel::now_ms().saturating_sub(self.last_send_ms) >= 500 {
                         app.stop(self.id);

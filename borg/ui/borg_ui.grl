@@ -2116,8 +2116,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         app.dirty = true;
                         continue;
                     }
-                    if h.image_remove.w > 0 && ui_geometry::contains(h.image_remove, cx, cy) {
-                        drafts[draft].clear_image(app);
+                    if Some(img_idx) := drafts[draft].hit_image_remove(cx, cy) {
+                        drafts[draft].remove_image(app, img_idx);
                         app.dirty = true;
                         continue;
                     }

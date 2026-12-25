@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.29.0)
 
+- `borg-ui` (desktop and phone) now supports attaching and pasting up to 16 images per message (matching TUI and `SendPrompt`), with individual removable chips above the composer and sequential pipelined blob uploads.
+- Fixed direct-route failover in `client_link`: if the primary direct address fails immediately or drops while the rival direct address is still connecting, the surviving address is now promoted instead of cancelling both.
 ## 0.29.0 (2026-12-25)
 
 - `search_files` now runs on its own cancellable worker thread with a 30s timeout so a massive directory search never freezes `borgd` or blocks turn cancellation/steering (#8).

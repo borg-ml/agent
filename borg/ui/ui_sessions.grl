@@ -1564,23 +1564,23 @@ impl Browser {
 
     // Bind to the editor's session, never to a mutable list index. Success means
     // queued: keep the draft until pending clears without an error.
-    pub fn send(&mut self, target: borg_types::Uuid, text: &str, image: &ui_attachment::Image) -> bool {
+    pub fn send(&mut self, target: borg_types::Uuid, text: &str, images: &[ui_attachment::Image]) -> bool {
         if text.bytes().len() > 1048576 { return self.fail("Message exceeds 1 MiB"); }
-        if text.bytes().len() <= 60000 && image.bytes.len() == 0 { return self.submit(target, text, false); }
+        if text.bytes().len() <= 60000 && images.len() == 0 { return self.submit(target, text, false); }
         if self.pending || text.bytes().find(b"\x00").is_some() { return false; }
-        if text.bytes().trim().len() == 0 && image.bytes.len() == 0 { return self.fail("Enter non-empty text without NUL"); }
+        if text.bytes().trim().len() == 0 && images.len() == 0 { return self.fail("Enter non-empty text without NUL"); }
         if target.is_nil() || !self.active.eq(&target) || !self.online || !self.live || self.link.conn.failed ||
             !self.know_turn || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
             return self.fail("Session is not ready");
         }
         if text.bytes().len() > 60000 {
-            return self.start_upload(ui_attachment::begin_text(target, text, image));
+            return self.start_upload(ui_attachment::begin_text(target, text, images));
         }
-        self.start_upload(ui_attachment::begin(target, text, image))
+        self.start_upload(ui_attachment::begin(target, text, images))
     }
 
     fn advance(&mut self, _start: bool, receipt: &str) -> bool {
-        upload := self.upload.take() ?? return false;
+        mut upload := self.upload.take() ?? return false;
         if upload.session.is_nil() || !self.active.eq(&upload.session) || !self.online || !self.live || self.link.conn.failed ||
             !self.know_turn || unsafe { ffi_client::borg_client_ready(self.client) } != 1 {
             return self.fail("Session is not ready");
@@ -1589,9 +1589,8 @@ impl Browser {
         if receipt != hex_hash { return self.fail("Unexpected upload receipt"); }
         now := net_tunnel::wall_ms();
         if upload.text_blob {
-            if upload.next_image.bytes.len() > 0 {
-                mut next := ui_attachment::begin(upload.session, "", &upload.next_image);
-                next.text_hash_hex = hex_hash;
+            if upload.queue.len() > 0 {
+                next := ui_attachment::next_image_upload(upload.session, "".to_string(), hex_hash, [][]u8(), upload.queue);
                 return self.start_upload(next);
             }
             cmd := net_tunnel::uuid_v7();
@@ -1608,42 +1607,44 @@ impl Browser {
                 cmd.cptr(), &data, now) };
             return self.queued(rc, &cmd, false);
         }
-        if upload.text_hash_hex.len() > 0 {
+        upload.uploaded_hashes.push(upload.hash);
+        if upload.queue.len() > 0 {
+            next := ui_attachment::next_image_upload(upload.session, upload.text, upload.text_hash_hex, upload.uploaded_hashes, upload.queue);
+            return self.start_upload(next);
+        }
+        if upload.text_hash_hex.len() > 0 || self.running {
+            mut blob_vals := []json::Value();
+            for h in &upload.uploaded_hashes {
+                blob_vals.push(json::Value::Str(borg_types::hex_encode(h)));
+            }
             cmd := net_tunnel::uuid_v7();
             mid := borg_types::Uuid::from_slice(&cmd) ?? borg_types::Uuid::nil();
             delivery := if self.running && self.cfg.steer_active { "steer" } else { "queue" };
-            params := json::to_text(&json::Value::Object([]json::Member[
+            mut members := []json::Member[
                 json::Member { key: "session_id".to_string(), value: json::Value::Str(upload.session.format()) },
                 json::Member { key: "message_id".to_string(), value: json::Value::Str(mid.format()) },
-                json::Member { key: "text_blob_id".to_string(), value: json::Value::Str(upload.text_hash_hex) },
                 json::Member { key: "delivery".to_string(), value: json::Value::Str(delivery.to_string()) },
-                json::Member { key: "blob_ids".to_string(), value: json::Value::Array([]json::Value[json::Value::Str(hex_hash)]) }
-            ]));
-            data := encode_extension(&cmd, upload.session, b"borg.control", "session.prompt", params.bytes()) ?? return self.fail("Cannot encode long prompt with image");
+                json::Member { key: "blob_ids".to_string(), value: json::Value::Array(blob_vals) }
+            ];
+            if upload.text_hash_hex.len() > 0 {
+                members.push(json::Member { key: "text_blob_id".to_string(), value: json::Value::Str(upload.text_hash_hex) });
+            } else {
+                members.push(json::Member { key: "text".to_string(), value: json::Value::Str(upload.text.to_string()) });
+            }
+            params := json::to_text(&json::Value::Object(members));
+            data := encode_extension(&cmd, upload.session, b"borg.control", "session.prompt", params.bytes()) ?? return self.fail("Cannot encode prompt with images");
             rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
                 cmd.cptr(), &data, now) };
             return self.queued(rc, &cmd, false);
         }
-        if self.running {
-            // Steer active turn with image attachment via borg.control session.prompt RPC (matches TUI).
-            cmd := net_tunnel::uuid_v7();
-            mid := borg_types::Uuid::from_slice(&cmd) ?? borg_types::Uuid::nil();
-            params := json::to_text(&json::Value::Object([]json::Member[
-                json::Member { key: "session_id".to_string(), value: json::Value::Str(upload.session.format()) },
-                json::Member { key: "message_id".to_string(), value: json::Value::Str(mid.format()) },
-                json::Member { key: "text".to_string(), value: json::Value::Str(upload.text.to_string()) },
-                json::Member { key: "delivery".to_string(), value: json::Value::Str("steer".to_string()) },
-                json::Member { key: "blob_ids".to_string(), value: json::Value::Array([]json::Value[json::Value::Str(hex_hash)]) }
-            ]));
-            data := encode_extension(&cmd, upload.session, b"borg.control", "session.prompt", params.bytes()) ?? return self.fail("Cannot encode image steer");
-            rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
-                cmd.cptr(), &data, now) };
-            return self.queued(rc, &cmd, false);
+        mut flat := []u8();
+        for h in &upload.uploaded_hashes {
+            for b in h { flat.push(b); }
         }
         body := ffi_client::cstring(upload.text.bytes());
         mut cmd := []u8[0; 16];
         rc := unsafe { ffi_client::borg_client_send_prompt(self.client, upload.session.as_slice().cptr(),
-            body.cstr(), upload.hash.cptr(), 1, now, cmd.cptr_mut()) };
+            body.cstr(), flat.cptr(), upload.uploaded_hashes.len(), now, cmd.cptr_mut()) };
         self.queued(rc, &cmd, false)
     }
 

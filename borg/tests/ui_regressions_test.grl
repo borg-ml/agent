@@ -5,6 +5,7 @@ use ui_transcript;
 use borg_proto;
 use ui_buffer;
 use ui_composer;
+use ui_attachment;
 use borg_types;
 use json;
 use ui_geometry;
@@ -354,6 +355,36 @@ fn test_short_cwd_remote_homes() {
     println("  ok test_short_cwd_remote_homes");
 }
 
+fn test_multi_image_upload_queue() {
+    sid := borg_types::Uuid::nil();
+    mut imgs := []ui_attachment::Image();
+    imgs.push(ui_attachment::Image { bytes: b"img-one".to_vec(), width: 100, height: 100, jpeg: false });
+    imgs.push(ui_attachment::Image { bytes: b"img-two".to_vec(), width: 200, height: 150, jpeg: true });
+    imgs.push(ui_attachment::Image { bytes: b"img-three".to_vec(), width: 300, height: 200, jpeg: false });
+
+    u0 := ui_attachment::begin(sid, "", &imgs);
+    assert_true(u0.text == "Attached 3 images.", "default multi-image prompt names image count");
+    assert_true(u0.queue.len() == 2, "first upload queues remaining 2 images");
+    assert_true(u0.hash.len() == 32, "first image has 32-byte sha256");
+
+    mut hashes := [][]u8();
+    hashes.push(u0.hash);
+    u1 := ui_attachment::next_image_upload(u0.session, u0.text, u0.text_hash_hex, hashes, u0.queue);
+    assert_true(u1.queue.len() == 1, "second upload queues final image");
+    assert_true(u1.uploaded_hashes.len() == 1, "carries previous uploaded hash");
+
+    mut hashes2 := u1.uploaded_hashes;
+    hashes2.push(u1.hash);
+    u2 := ui_attachment::next_image_upload(u1.session, u1.text, u1.text_hash_hex, hashes2, u1.queue);
+    assert_true(u2.queue.len() == 0, "third upload drains queue");
+    assert_true(u2.uploaded_hashes.len() == 2, "carries first two uploaded hashes");
+
+    // Long text + multiple images queues all images behind the text blob
+    ut := ui_attachment::begin_text(sid, "long text body", &imgs);
+    assert_true(ut.text_blob && ut.queue.len() == 3, "begin_text queues all 3 images");
+    println("  ok test_multi_image_upload_queue");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
@@ -362,5 +393,6 @@ fn main() {
     test_hover_tag_near_u64_max();
     test_action_group_auto_collapse();
     test_short_cwd_remote_homes();
+    test_multi_image_upload_queue();
     println("ui_regressions_test: all passed");
 }
