@@ -308,14 +308,19 @@ pub struct Link {
     pub tls_error: []u8,
     pub has_conn: bool,
     pub conn: net_tunnel::Conn,
-    // A connect to the host's other direct address, tried alongside: at home it is far quicker.
-    rival: net_tunnel::TcpStream?,
+    // A connect to the host's other direct address, raced to TLS completion.
+    rival: net_tunnel::Conn?,
     rival_target: u64,
+    raced_route: u32,
+    raced_at_ms: u64,
     ws_upgrading: bool,
     ws_upgrader: net_tunnel::WsUpgrader,
     ws_dec: net_http::WsDecoder,
     pub transport_up: bool,
-    pub gen: u64
+    pub gen: u64,
+    pub last_error: string,
+    pub active_route_label: string,
+    pub log: []string
 }
 
 impl Link {
@@ -331,12 +336,44 @@ impl Link {
             conn: dummy_conn(),
             rival: None,
             rival_target: 0,
+            raced_route: 99,
+            raced_at_ms: 0,
             ws_upgrading: false,
             ws_upgrader: net_tunnel::WsUpgrader::new([]u8()),
             ws_dec: net_http::WsDecoder::client(),
             transport_up: false,
-            gen: 0
+            gen: 0,
+            last_error: "".to_string(),
+            active_route_label: "".to_string(),
+            log: []string()
         }
+    }
+
+    pub fn route_label(t: &ConnectTarget) -> string {
+        if t.tailscale { return f"Tailscale ({t.addr.to_text_lossy()})"; }
+        match t.kind {
+            .Local => "Local IPC".to_string(),
+            .Direct => f"LAN ({t.addr.to_text_lossy()})",
+            .Relay => f"Relay ({t.authority.to_text_lossy()})"
+        }
+    }
+
+    pub fn note(&mut self, msg: &str) {
+        secs := (net_tunnel::wall_ms() / 1000) % 86400;
+        hh := secs / 3600;
+        mm := (secs / 60) % 60;
+        ss := secs % 60;
+        h0 := if hh < 10 { "0" } else { "" };
+        m0 := if mm < 10 { "0" } else { "" };
+        s0 := if ss < 10 { "0" } else { "" };
+        line := f"{h0}{hh}:{m0}{mm}:{s0}{ss} {msg}";
+        self.log.push(line);
+        if self.log.len() > 64 { _ := self.log.remove(0); }
+    }
+
+    pub fn clear_race(&mut self) {
+        self.raced_route = 99;
+        self.raced_at_ms = 0;
     }
 
     fn tls_context(target: &ConnectTarget, ca_file: &[u8]) -> (u64, []u8) {
@@ -408,20 +445,41 @@ impl Link {
         }
     }
 
-    fn dial_remote_stream(&mut self) -> net_tunnel::TlsStream? {
-        tcp := net_tunnel::TcpStream::open(&self.targets[0].addr) ?? return None;
-        if self.targets[0].tls {
-            if self.tls_ctx == 0 {
+    fn dial_stream_for(&mut self, idx: u64) -> net_tunnel::TlsStream? {
+        tcp := match net_tunnel::TcpStream::open(&self.targets[idx].addr) {
+            Ok(s) => s,
+            Err(_) => {
+                err := ffi_sys::errno();
+                self.last_error = f"{Link::route_label(&self.targets[idx])}: connect errno {err}";
+                err_msg := self.last_error.clone();
+                self.note(&err_msg);
                 return None;
             }
-            return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.targets[0].sni) {
+        };
+        if self.targets[idx].tls {
+            if self.tls_ctx == 0 {
+                self.last_error = if self.tls_error.len() > 0 { self.tls_error.to_text_lossy() } else { "TLS context unavailable".to_string() };
+                err_msg := self.last_error.clone();
+                self.note(&err_msg);
+                mut s := tcp;
+                s.close();
+                return None;
+            }
+            return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.targets[idx].sni) {
                 Ok(s) => Some(s),
-                Err(e) => {
+                Err(_) => {
+                    self.last_error = f"{Link::route_label(&self.targets[idx])}: TLS setup failed";
+                    err_msg := self.last_error.clone();
+                self.note(&err_msg);
                     None
                 }
             };
         }
         Some(net_tunnel::TlsStream::plain(tcp))
+    }
+
+    fn dial_remote_stream(&mut self) -> net_tunnel::TlsStream? {
+        self.dial_stream_for(0)
     }
 
     pub fn dial(&mut self, gen: u64, route: u32, now: u64) {
@@ -442,9 +500,23 @@ impl Link {
         }
         self.gen = gen;
         if route != Link::route_id(&self.targets[0]) {
+            self.last_error = f"No endpoint for route {route}";
+            err_msg := self.last_error.clone();
+                self.note(&err_msg);
             self.fail(now);
             return;
         }
+        // Skip a second 10s direct timeout if we just raced this exact direct route and it died.
+        if self.targets[0].kind == .Direct && route == self.raced_route && now < self.raced_at_ms + 15000 {
+            self.clear_race();
+            skip_msg := f"Skip already-raced {Link::route_label(&self.targets[0])}";
+            self.note(&skip_msg);
+            self.fail(now);
+            return;
+        }
+        self.active_route_label = Link::route_label(&self.targets[0]);
+        dial_msg := f"Dial #{gen} {self.active_route_label}";
+        self.note(&dial_msg);
         if self.targets[0].kind == .Local {
             (fd, _) := dial_local(&self.targets[0].socket_path);
             if fd < 0 {
@@ -480,11 +552,22 @@ impl Link {
             self.conn = net_tunnel::Conn::pending(stream);
             self.has_conn = true;
             self.ws_upgrading = false;
+            self.clear_race();
             for i in 1..self.targets.len() {
                 if self.targets[i].kind == .Direct && self.targets[i].tls == self.targets[0].tls {
-                    if Ok(tcp) := net_tunnel::TcpStream::open(&self.targets[i].addr) {
-                        self.rival = Some(tcp);
-                        self.rival_target = i;
+                    self.raced_route = Link::route_id(&self.targets[i]);
+                    self.raced_at_ms = now;
+                    if Some(rs) := self.dial_stream_for(i) {
+                        mut rc := net_tunnel::Conn::pending(rs);
+                        rc.flush_tx();
+                        if !rc.failed {
+                            race_msg := f"Race {Link::route_label(&self.targets[i])}";
+                            self.note(&race_msg);
+                            self.rival = Some(rc);
+                            self.rival_target = i;
+                        } else {
+                            rc.close();
+                        }
                     }
                     break;
                 }
@@ -492,11 +575,18 @@ impl Link {
             self.conn.flush_tx();
             if self.conn.failed {
                 if !self.promote_rival() {
+                    self.last_error = f"{self.active_route_label}: connection failed";
+                    err_msg := self.last_error.clone();
+                self.note(&err_msg);
                     self.fail(now);
                     return;
                 }
             }
             if self.conn.established() {
+                self.clear_race();
+                self.last_error = "".to_string();
+                conn_msg := f"Connected {self.active_route_label}";
+                self.note(&conn_msg);
                 self.transport_up = true;
                 unsafe {
                     ffi_client::borg_client_transport_connected(self.client, gen, now);
@@ -554,55 +644,55 @@ impl Link {
         }
     }
 
-    // Promotes a still-connecting rival direct socket if the primary address died first.
+    // Promotes a still-connecting rival direct TLS connection if the primary died first.
     fn promote_rival(&mut self) -> bool {
         if self.transport_up { return false; }
-        Some(tcp) := self.rival.take() else { return false; };
-        mut s := tcp;
+        Some(rc) := self.rival.take() else { return false; };
+        mut c := rc;
         idx := self.rival_target;
         self.rival_target = 0;
-        mut stream_opt: net_tunnel::TlsStream? = None;
-        if self.targets[idx].tls {
-            if self.tls_ctx == 0 { s.close(); return false; }
-            match net_tunnel::TlsStream::client(s, self.tls_ctx, &self.targets[idx].sni) {
-                Ok(st) => { stream_opt = Some(st); },
-                Err(_) => { return false; }
-            }
-        } else {
-            stream_opt = Some(net_tunnel::TlsStream::plain(s));
+        if c.is_dead() {
+            c.close();
+            return false;
         }
-        Some(stream) := stream_opt else { return false; };
         self.targets.swap(0, idx);
+        self.active_route_label = Link::route_label(&self.targets[0]);
+        fb_msg := f"Fallback to rival {self.active_route_label}";
+        self.note(&fb_msg);
         self.conn.failed = true;
         self.conn.close();
-        self.conn = net_tunnel::Conn::pending(stream);
+        self.conn = c;
         self.conn.flush_tx();
         !self.conn.failed
     }
 
-    // Whichever address answers first carries the link. The tunnel inside proves the host either way.
+    // Whichever direct address finishes TLS first carries the link.
     fn race(&mut self) {
-        Some(tcp) := self.rival.take() else { return; };
-        mut s := tcp;
-        if self.transport_up { s.close(); return; }
-        match s.finish_connect() {
-            Ok(up) => {
-                if !up { self.rival = Some(s); return; }
-                idx := self.rival_target;
-                self.rival_target = 0;
-                Ok(stream) := net_tunnel::TlsStream::client(s, self.tls_ctx, &self.targets[idx].sni) else { return; };
-                self.targets.swap(0, idx);
-                self.conn.failed = true;
-                self.conn.close();
-                self.conn = net_tunnel::Conn::pending(stream);
-                self.conn.flush_tx();
-            },
-            Err(_) => { s.close(); }
+        Some(rc) := self.rival.take() else { return; };
+        mut c := rc;
+        if self.transport_up { c.failed = true; c.close(); return; }
+        c.pump();
+        if c.is_dead() {
+            c.close();
+            return;
         }
+        if c.established() {
+            idx := self.rival_target;
+            self.rival_target = 0;
+            self.targets.swap(0, idx);
+            self.active_route_label = Link::route_label(&self.targets[0]);
+            rw_msg := f"Rival won TLS: {self.active_route_label}";
+            self.note(&rw_msg);
+            self.conn.failed = true;
+            self.conn.close();
+            self.conn = c;
+            return;
+        }
+        self.rival = Some(c);
     }
 
     pub fn close(&mut self) {
-        if Some(tcp) := self.rival.take() { mut s := tcp; s.close(); }
+        if Some(rc) := self.rival.take() { mut c := rc; c.failed = true; c.close(); }
         if self.has_conn {
             // A retired generation must not flush stale bytes or wait for the peer.
             self.conn.failed = true;
@@ -668,6 +758,10 @@ impl Link {
         self.conn.pump();
         if self.targets[0].kind != .Relay {
             if !self.transport_up && self.conn.established() {
+                self.clear_race();
+                self.last_error = "".to_string();
+                conn_msg := f"Connected {self.active_route_label}";
+                self.note(&conn_msg);
                 self.transport_up = true;
                 unsafe {
                     ffi_client::borg_client_transport_connected(self.client, self.gen, now);
@@ -687,6 +781,9 @@ impl Link {
                     if self.ws_upgrader.done {
                         self.ws_upgrading = false;
                         if !self.ws_upgrader.ok {
+                            self.last_error = f"{self.active_route_label}: HTTP {self.ws_upgrader.status}";
+                            err_msg := self.last_error.clone();
+                self.note(&err_msg);
                             err := if (self.ws_upgrader.status == 401) || (self.ws_upgrader.status == 403) {
                                 ffi_client::BorgTransportError::Auth.u32()
                             } else {
@@ -695,6 +792,10 @@ impl Link {
                             self.fail_with(err, now);
                             return;
                         }
+                        self.clear_race();
+                        self.last_error = "".to_string();
+                        conn_msg := f"Connected {self.active_route_label}";
+                self.note(&conn_msg);
                         self.transport_up = true;
                         unsafe {
                             ffi_client::borg_client_transport_connected(self.client, self.gen, now);
@@ -708,6 +809,9 @@ impl Link {
         }
         if self.has_conn && self.conn.is_dead() {
             if !self.promote_rival() {
+                self.last_error = f"{self.active_route_label}: connection closed";
+                err_msg := self.last_error.clone();
+                self.note(&err_msg);
                 self.fail(now);
             }
         }

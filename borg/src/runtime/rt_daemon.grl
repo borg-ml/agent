@@ -8989,10 +8989,19 @@ impl Daemon {
                         if cred.billing == .Subscription { return (n, ce.max_context_window); }
                     }
                 }
+                // Claude Code defaults 1M Claude models to a 400k auto-compact window
+                // (matching Codex's ~272k effective code capacity after tokenizer ratio)
+                // with opt-in to the full 1M ceiling via Settings / [compaction.budgets].
+                if (prov == "claude") && (n >= 1000000) {
+                    return (400000, n);
+                }
                 return (n, n);
             }
         }
         n := model_context_window(s.model.bytes(), &self.settings.custom_providers);
+        if (prov == "claude") && (n >= 1000000) {
+            return (400000, n);
+        }
         (n, n)
     }
 
@@ -9039,10 +9048,17 @@ impl Daemon {
 
     // Antigravity (`agy acp`, 1.5.29) compacts on its own without any ACP compaction update, even for
     // `/compact`. Unless it starts reporting them, Borg drives its compaction to show it.
+    // Keep returning true while the ACP child is temporarily restarting (e.g. on interrupt)
+    // so the UI's context budget doesn't flicker between 480k and 1M.
     fn acp_silent_compactor(&self, si: u64) -> bool {
-        (self.sessions[si].acp.len() > 0)
-            && !self.sessions[si].acp_reports_compaction
-            && self.sessions[si].acp[0].client.agent_name.bytes().find(b"Antigravity").is_some()
+        s := &self.sessions[si];
+        if s.acp_reports_compaction {
+            return false;
+        }
+        if s.acp.len() > 0 {
+            return s.acp[0].client.agent_name.bytes().find(b"Antigravity").is_some();
+        }
+        self.is_acp(si) && ((s.acp_resume_vendor == "antigravity") || (self.provider_id(si) == "gemini"))
     }
 
     fn acp_media_over_soft_limit(&self, si: u64) -> bool {
@@ -9065,7 +9081,7 @@ impl Daemon {
                 return budget.soft_limit();
             }
         }
-        proactive := budget.context_window * 45 / 100;
+        proactive := budget.context_window * 48 / 100;
         soft := budget.soft_limit();
         if (proactive > 0) && (proactive < soft) { proactive } else { soft }
     }
@@ -9098,7 +9114,9 @@ impl Daemon {
         s := &self.sessions[si];
         // An ACP client owns (and may silently compact) its context: its reported usage is
         // authoritative, while the projector only mirrors Borg's transcript and never drops.
-        if self.is_acp(si) && (s.context_used > 0) {
+        // Never fall through to the uncompacted lifetime projector when context_used == 0
+        // (e.g. right after compaction or before the first usage_update).
+        if self.is_acp(si) {
             return s.context_used;
         }
         if !s.history_loaded {

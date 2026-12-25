@@ -1821,6 +1821,33 @@ static void test_supervisor(const Keys *k) {
     pump(c, &s, &p, t);
     OK(p.last_rc);
     CHECK(s.list_requests == 1);
+    /* M1 regressions: backward clock step, +40s wake probe-over-liveness, and 0ms first redial */
+    {
+        BorgClientConfig mc = base_cfg(k, ":memory:");
+        BorgClient *m = client_new(&mc);
+        OK(borg_client_set_route(m, BORG_ROUTE_DIRECT_LAN, 1));
+        Srv ms; srv_init(&ms, k);
+        Pipe mp;
+        uint64_t t = 500000;
+        go_online(m, &ms, &mp, t, false);
+        CHECK(borg_client_link_state(m) == BORG_LINK_ONLINE && borg_client_ready(m));
+        /* 5 ms backward clock step must not wrap_sub underflow and drop the link */
+        OK(borg_client_tick(m, t - 5));
+        CHECK(borg_client_link_state(m) == BORG_LINK_ONLINE);
+        /* +40 s screen-off wake: notify_network_change sets 2.5 s probe overriding 12 s liveness */
+        uint64_t wake = t + 40000;
+        OK(borg_client_notify_network_change(m, wake));
+        OK(borg_client_tick(m, wake + 100));
+        CHECK(borg_client_link_state(m) == BORG_LINK_ONLINE);
+        pump(m, &ms, &mp, wake + 200);
+        CHECK(borg_client_link_state(m) == BORG_LINK_ONLINE);
+        /* First online IO drop enters BACKOFF with retry_at == now for instant redial */
+        OK(borg_client_transport_failed(m, borg_client_link_gen(m), BORG_TRANSPORT_IO, wake + 300));
+        CHECK(borg_client_link_state(m) == BORG_LINK_BACKOFF && borg_client_retry_at_ms(m) == wake + 300);
+        OK(borg_client_tick(m, wake + 300));
+        CHECK(borg_client_link_state(m) == BORG_LINK_DIALING);
+        pipe_close(&mp); srv_free(&ms); borg_client_free(m);
+    }
     printf("ok  supervisor: route priority + failover, stale gen, jittered backoff (cap 30 s), network change, "
            "AUTH_BLOCKED, liveness/probe, relay over TLS + TokenRefresh(DPoP)\n");
     borg_jti_cache_free(jti);

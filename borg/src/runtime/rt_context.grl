@@ -1015,6 +1015,21 @@ impl TokenBudget {
         }
         mut reserve := if ov_reserve > 0 {
             ov_reserve
+        } else if (provider == "openai") || (provider == "codex") {
+            // Codex auto-compacts at ~95% of its working window (258.4k of 272k).
+            r := win * 5 / 100;
+            if r > 64000 { 64000 } else { r }
+        } else if provider == "claude" {
+            // Claude Code keeps ~33k reserve on 200k-400k windows (367k of 400k,
+            // matching Codex's ~258k after the ~1.42x tokenizer ratio), scaling to 120k at 1M.
+            if win <= 400000 {
+                r := 33000;
+                cap := win * 18 / 100;
+                if r > cap { cap } else { r }
+            } else {
+                r := win * 12 / 100;
+                if r > 120000 { 120000 } else { r }
+            }
         } else {
             r := win * 15 / 100;
             if r > 120000 { 120000 } else { r }

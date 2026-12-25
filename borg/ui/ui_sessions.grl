@@ -112,7 +112,7 @@ pub struct Browser {
     pub approvals: []Approval = [],
     serial: u64 = 0,
     client: u64,
-    link: client_link::Link,
+    pub link: client_link::Link,
     // A pairing under way, and the paired computer's name (empty on the computer itself).
     pub pending_pair: client_host::Pending?,
     pub host: string,
@@ -134,6 +134,9 @@ pub struct Browser {
     pub active: borg_types::Uuid,
     pub online: bool = false,
     pub live: bool = false,
+    pub auth_blocked: bool = false,
+    pub unpair_requested: bool = false,
+    pub link_state: u32 = 0,
     pub running: bool = false,
     pub compacting: bool = false,
     pub turn_state: u16 = 0,
@@ -2501,10 +2504,55 @@ impl Browser {
         true
     }
 
-    // Back from the background: the old connection is probably dead, so try again at once.
-    pub fn woke(&mut self) {
-        if self.client != 0 { unsafe { ffi_client::borg_client_notify_network_change(self.client, net_tunnel::wall_ms()); } }
+    // Back from the background or network switch: probe live links or redial immediately.
+    pub fn woke(&mut self, reason: &str) {
+        self.link.clear_race();
+        self.link.note(reason);
+        if self.client != 0 {
+            now := net_tunnel::now_ms();
+            unsafe {
+                ffi_client::borg_client_set_wall_ms(self.client, net_tunnel::wall_ms());
+                ffi_client::borg_client_notify_network_change(self.client, now);
+            }
+        }
         self.dirty = true;
+    }
+
+    pub fn retry_now(&mut self) {
+        self.woke("Manual retry");
+    }
+
+    pub fn unpair(&mut self) {
+        client_host::forget();
+        self.unpair_requested = true;
+        self.dirty = true;
+    }
+
+    pub fn link_state_label(&self) -> string {
+        if self.online && self.live { return "Connected".to_string(); }
+        if self.online { return "Syncing".to_string(); }
+        if self.link_state == ffi_client::BorgLinkState::Dialing.u32() { return "Dialing".to_string(); }
+        if self.link_state == ffi_client::BorgLinkState::Handshaking.u32() { return "Handshaking".to_string(); }
+        if self.link_state == ffi_client::BorgLinkState::Backoff.u32() { return "Reconnecting".to_string(); }
+        if self.link_state == ffi_client::BorgLinkState::AuthBlocked.u32() { return "Auth blocked".to_string(); }
+        "Offline".to_string()
+    }
+
+    pub fn diagnostics_text(&self) -> string {
+        mut out := f"Host: {self.host}\nState: {self.link_state_label()}\n";
+        if self.link.active_route_label.len() > 0 { out.append(&f"Active route: {self.link.active_route_label}\n"); }
+        if self.link.last_error.len() > 0 { out.append(&f"Last error: {self.link.last_error}\n"); }
+        out.append("Routes:\n");
+        for t in &self.link.targets {
+            out.append(&f"  - {client_link::Link::route_label(t)}\n");
+        }
+        out.append("Link log:\n");
+        for line in &self.link.log {
+            out.append("  ");
+            out.append(line);
+            out.append("\n");
+        }
+        out
     }
 
     fn flush_tx(&mut self, now: u64) {
@@ -2522,13 +2570,16 @@ impl Browser {
     }
 
     pub fn pump(&mut self) -> bool {
-        if self.client == 0 { return false; }
-        now := net_tunnel::wall_ms();
+        if self.client == 0 || self.unpair_requested { return false; }
+        now := net_tunnel::now_ms();
         c := self.client;
         mut summaries := false;
         unsafe {
-            ffi_client::borg_client_tick(c, now);
+            ffi_client::borg_client_set_wall_ms(c, net_tunnel::wall_ms());
+            // Read arriving packets before ticking liveness timers so valid data
+            // queued while the screen was off isn't dropped as a stale timeout.
             self.link.recv(now);
+            ffi_client::borg_client_tick(c, now);
             mut e := ffi_client::BorgClientEvent {
                 link_gen: 0, seq: 0, block_id: 0, turn_id: 0, expires_at_ms: 0,
                 daemon_epoch: 0, capnp: CPtr::null(), capnp_len: 0, type: 0, state: 0,
@@ -2560,9 +2611,17 @@ impl Browser {
                     self.online = false;
                     self.live = false;
                     self.dirty = true;
-                } else if e.type == ffi_client::BorgEventType::LinkState.u32() && e.state == ffi_client::BorgLinkState::AuthBlocked.u32() {
-                    return false;
+                } else if e.type == ffi_client::BorgEventType::LinkState.u32() {
+                    self.link_state = e.state;
+                    self.dirty = true;
+                    if e.state == ffi_client::BorgLinkState::AuthBlocked.u32() {
+                        self.link.note("Auth blocked by host/relay");
+                        self.auth_blocked = true;
+                        return false;
+                    }
                 } else if e.type == ffi_client::BorgEventType::Welcome.u32() {
+                    wmsg := f"Welcome ({self.link.active_route_label})";
+                    self.link.note(&wmsg);
                     if !client_host::save(c, &self.host, &mut self.pending_pair) { self.error = "Could not save this pairing".to_string(); }
                     self.approvals.clear();
                     self.online = true;

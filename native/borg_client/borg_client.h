@@ -213,6 +213,9 @@ BORG_CLIENT_API int borg_client_poll_transmit(BorgClient *c, uint64_t now_ms, ui
  * silence (5 s before Welcome), liveness timeout max(12 s, 2 * heartbeat, 8 * srtt),
  * time-based rekey, relay DPoP TokenRefresh 60 s before expiry. */
 BORG_CLIENT_API int borg_client_tick(BorgClient *c, uint64_t now_ms);
+/* Optional real wall-clock Unix epoch ms used only for relay DPoP token signing
+ * while now_ms stays purely monotonic. Tests that omit it use now_ms for both. */
+BORG_CLIENT_API void borg_client_set_wall_ms(BorgClient *c, uint64_t wall_ms);
 /* Earliest now_ms at which tick() has work (UINT64_MAX = none). */
 BORG_CLIENT_API uint64_t borg_client_next_deadline_ms(const BorgClient *c);
 

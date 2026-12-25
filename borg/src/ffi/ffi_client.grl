@@ -260,6 +260,7 @@ pub extern "C" lib "borg_client" fn borg_client_poll_transmit(
     out_len: &mut SizeOut
 ) -> i32;
 pub extern "C" lib "borg_client" fn borg_client_tick(c: u64, now_ms: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_set_wall_ms(c: u64, wall_ms: u64);
 pub extern "C" lib "borg_client" fn borg_client_next_deadline_ms(c: u64) -> u64;
 
 // ---- Events and introspection

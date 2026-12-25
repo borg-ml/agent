@@ -12476,7 +12476,8 @@ pub fn run(opts: RunOptions, next_host: &mut []u8) -> i32 {
             for alt in &link.targets {
                 ffi_client::borg_client_set_route(opts.client, client_link::Link::route_id(alt), 1);
             }
-            if !opts.wait_local { ffi_client::borg_client_start(opts.client, net_tunnel::wall_ms()); }
+            ffi_client::borg_client_set_wall_ms(opts.client, net_tunnel::wall_ms());
+            if !opts.wait_local { ffi_client::borg_client_start(opts.client, mono_ms()); }
         }
     }
     if opts.client != 0 {
@@ -12564,12 +12565,13 @@ pub fn run(opts: RunOptions, next_host: &mut []u8) -> i32 {
         now_ns := mono_ns();
         now := now_ns / 1000000;
         wnow := net_tunnel::wall_ms();
+        if opts.client != 0 { unsafe { ffi_client::borg_client_set_wall_ms(opts.client, wnow); } }
         if waiting && ((now >= boot_deadline) || client_link::socket_alive(&link.targets[0].socket_path)) {
             waiting = false;
-            unsafe { ffi_client::borg_client_start(opts.client, wnow); }
+            unsafe { ffi_client::borg_client_start(opts.client, now); }
         }
         app.tick(now);
-        pump_link(&mut link, &mut app, wnow);
+        pump_link(&mut link, &mut app, now);
         if app.pending_image.len() != 0 {
             app.open_pending_image();
         }
@@ -12589,7 +12591,7 @@ pub fn run(opts: RunOptions, next_host: &mut []u8) -> i32 {
                 last_draw_ns = if (last_draw_ns != 0) && (next_phase + iv_ns > now_ns) { next_phase } else { now_ns };
             }
             if app.pending_blobs.len() > blobs_before {
-                pump_link(&mut link, &mut app, net_tunnel::wall_ms());
+                pump_link(&mut link, &mut app, mono_ms());
             }
         } else if app.has_pending_draw(now) {
             wait_ns := (last_draw_ns + iv_ns) - now_ns;
@@ -12602,8 +12604,7 @@ pub fn run(opts: RunOptions, next_host: &mut []u8) -> i32 {
         poll_add(&mut fds, winch.val);
         poll_add_events(&mut fds, link.poll_fd(), link.poll_events());
         now_after := mono_ms();
-        wnow_after := net_tunnel::wall_ms();
-        link_dl := link.deadline_in(wnow_after);
+        link_dl := link.deadline_in(now_after);
         mut timeout := min_timeout(app.next_timeout(now_after), link_dl);
         if !can_draw && (defer_ms > 0) {
             if (timeout == 0) && (link_dl != 0) {
@@ -12618,14 +12619,14 @@ pub fn run(opts: RunOptions, next_host: &mut []u8) -> i32 {
         }
         ready := unsafe { c_poll(fds.cptr_mut(), 3, timeout) };
         now2 := mono_ms();
-        wnow2 := net_tunnel::wall_ms();
+        if link.client != 0 { unsafe { ffi_client::borg_client_set_wall_ms(link.client, net_tunnel::wall_ms()); } }
         // Notice hangup before accepting Enter from the same poll batch.
         if ((ready > 0) && poll_ready_any(&fds, 2)) || link.has_pending() {
-            link.recv(wnow2);
+            link.recv(now2);
         }
-        if link.client != 0 && (link.deadline_in(wnow2) == 0) {
+        if link.client != 0 && (link.deadline_in(now2) == 0) {
             unsafe {
-                ffi_client::borg_client_tick(link.client, wnow2);
+                ffi_client::borg_client_tick(link.client, now2);
             }
         }
         if ready > 0 {

@@ -1,6 +1,7 @@
 module borg_ui;
 use ui_pair;
 use client_host;
+use client_link;
 use env;
 use fs;
 use json;
@@ -663,6 +664,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut back_rect := rect(0, 0, 0, 0);
     mut hdr_review_rect := rect(0, 0, 0, 0);
     mut hdr_reload_rect := rect(0, 0, 0, 0);
+    mut hdr_conn_rect := rect(0, 0, 0, 0);
+    mut conn_sheet := false;
+    mut conn_hits := ConnSheetHits { card: rect(0, 0, 0, 0), close: rect(0, 0, 0, 0), retry: rect(0, 0, 0, 0), copy: rect(0, 0, 0, 0), unpair: rect(0, 0, 0, 0) };
     boot_stamp := ui_window::exe_stamp();
     boot_ns := ui_window::ticks();
     mut last_stamp_ns := boot_ns;
@@ -694,6 +698,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     loop {
         if !editing && cell.runtime.len() != 0 { cell = ui_composer::new(borg_types::Uuid::nil()); }
         if drafts.len() > 0 { store.observe(drafts[draft].text()); }
+        @if target.env != .host {
+            if ui_window::take_resumed() { app.woke("App resumed"); }
+            if ui_window::take_net_changed() { app.woke("Network changed"); }
+        }
         if !app.pump() { return false; }
         if Some(body) := app.take_alert() {
             mut title := "Borg".to_string();
@@ -965,6 +973,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 mut right_cursor := width - 16;
                 hdr_review_rect = rect(0, 0, 0, 0);
                 hdr_reload_rect = rect(0, 0, 0, 0);
+                hdr_conn_rect = rect(0, 0, 0, 0);
 
                 re_in := w.presence(ui_window::FADE_RESTART, update_ready);
                 if re_in > 0.0 {
@@ -980,7 +989,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     cw := w.label_width(conn_txt, 12.5, 560.0) ?? 52;
                     bw := cw + 40;
                     bx := right_cursor - bw;
-                    w.glass_pill(rect(bx, 12, bw, 36), conn_col, conn_in);
+                    hdr_conn_rect = rect(bx, 12, bw, 36);
+                    w.glass_pill(hdr_conn_rect, conn_col, conn_in);
                     w.set_text_alpha(conn_in);
                     w.pill(rect(bx + 15, 27, 6, 6), conn_col, conn_in, conn_col, conn_in, 0, 0.0);
                     w.label(bx + 27, 35, cw + 4, conn_txt, 0xf6ede8, 12.5, 560.0);
@@ -1039,6 +1049,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     hc := w.is_contrast();
         settings.paint(w, app, hc);
                 }
+                if conn_sheet { conn_hits = draw_conn_sheet(w, app); }
                 if w.present() { terminal.resume_chat(); }
             } else {
                 list = draw(w, app, &mut search, &mut settings, keys, list.first, &pane, glow_state, &mut list_sel_y, dt);
@@ -1047,6 +1058,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 corner_y := if wide { 12.i64() } else { w.height - 48 };
                 re_in := w.presence(ui_window::FADE_RESTART, update_ready && !settings.open);
                 hdr_reload_rect = if re_in > 0.0 { draw_restart(w, corner_x, corner_y + ((1.0 - re_in) * 6.0).round().i64(), re_in) } else { rect(0, 0, 0, 0) };
+                if conn_sheet { conn_hits = draw_conn_sheet(w, app); }
                 w.present();
             }
             app.dirty = false;
@@ -1083,7 +1095,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         Some(event) := ui_window::wait(ms) else { burst = 0; continue; };
         @if target.env != .host {
             w.tapped(&event);
-            if ui_window::take_resumed() { app.woke(); }
+            if ui_window::take_resumed() { app.woke("App resumed"); }
+            if ui_window::take_net_changed() { app.woke("Network changed"); }
             // A code scanned while the app was open: the caller pairs with it.
             if event.kind == 0x20e { app.opened_link = ui_window::take_link(); if app.opened_link.len() != 0 { return true; } }
         }
@@ -1102,6 +1115,27 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             app.dirty = true;
         }
         if w.dialog_event(&e) { continue; }
+        if conn_sheet {
+            if e.kind == 0x300 && e.code == 41 { conn_sheet = false; app.dirty = true; continue; }
+            if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
+                cx := e.x.i64();
+                cy := e.y.i64();
+                if ui_geometry::contains(conn_hits.close, cx, cy) || !ui_geometry::contains(conn_hits.card, cx, cy) {
+                    conn_sheet = false;
+                } else if ui_geometry::contains(conn_hits.retry, cx, cy) {
+                    app.retry_now();
+                    app.toast("Retrying connection…");
+                } else if ui_geometry::contains(conn_hits.copy, cx, cy) {
+                    diag := app.diagnostics_text();
+                    if ui_window::clone(diag.bytes()) { app.toast("Copied link log"); }
+                } else if conn_hits.unpair.w > 0 && ui_geometry::contains(conn_hits.unpair, cx, cy) {
+                    conn_sheet = false;
+                    app.unpair();
+                }
+                app.dirty = true;
+            }
+            continue;
+        }
         if e.kind == 0x20f || e.kind == 0x300 || e.kind == 0x401 { w.cursor(.Default); }
         if terminal.visible && e.kind == 0x400 && (e.code & 1) == 0 { terminal.select(w, &mut e); }
         if e.kind == 0x400 && (e.code & 1) == 0 && !selecting && !reader.dragging && !reader.sb_dragging {
@@ -1932,6 +1966,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     app.dirty = true;
                     continue;
                 }
+                if hdr_conn_rect.w > 0 && ui_geometry::contains(hdr_conn_rect, cx, cy) {
+                    conn_sheet = true;
+                    app.dirty = true;
+                    continue;
+                }
                 if hdr_review_rect.w > 0 && ui_geometry::contains(hdr_review_rect, cx, cy) {
                     if Some(ai) := app.first_approval(&app.active) {
                         if app.current(app.approvals[ai].serial) {
@@ -2221,6 +2260,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             } else if ui_geometry::contains(new_button(w.width), cx, cy) {
                 if app.online && !app.creating { app.create(); app.dirty = true; }
+                else if ui_window::phone() && !app.online { conn_sheet = true; app.dirty = true; }
+            } else if ui_window::phone() && cy >= w.height - 44 {
+                conn_sheet = true;
+                app.dirty = true;
             } else if Some(i) := ui_rows::hit(list, cx, cy) {
                 app.cursor = i;
                 app.dirty = true;
@@ -2228,6 +2271,88 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
         }
     }
+}
+
+
+struct ConnSheetHits {
+    card: ui_geometry::Rect,
+    close: ui_geometry::Rect,
+    retry: ui_geometry::Rect,
+    copy: ui_geometry::Rect,
+    unpair: ui_geometry::Rect
+}
+
+fn draw_conn_sheet(w: &mut ui_window::Window, app: &ui_sessions::Browser) -> ConnSheetHits {
+    cw := (w.width - 28).min(520).max(280);
+    ch := (w.height - 64).min(560).max(320);
+    cx := (w.width - cw) / 2;
+    cy := (w.height - ch) / 2;
+    card := rect(cx, cy, cw, ch);
+    w.fill_alpha(rect(0, 0, w.width, w.height), 0x050408, 0.56);
+    w.card(card, 18.0, 4.0, 1.0, 0x17131d, 0.95, 0x100d15, 0.97, 0xf6ede8, 0.14);
+    w.set_text_alpha(1.0);
+
+    // Header
+    w.label(cx + 18, cy + 32, cw - 90, "Connection", 0xf6ede8, 16.0, 620.0);
+    close_r := rect(cx + cw - 72, cy + 12, 56, 30);
+    w.glass_pill(close_r, 0x8c8288, 0.92);
+    w.label(close_r.x + 11, close_r.y + 20, 44, "Close", 0xf6ede8, 12.0, 520.0);
+
+    // Host + State
+    st := app.link_state_label();
+    st_col: u32 = if app.online && app.live { 0x4ade80 } else if app.online { GOLD } else { 0xff7b88 };
+    host_name := if app.host.len() > 0 { app.host.to_string() } else { "Local daemon".to_string() };
+    w.label(cx + 18, cy + 56, cw - 36, &f"{host_name} · {st}", st_col, 13.5, 550.0);
+
+    mut y := cy + 78;
+    if app.link.active_route_label.len() > 0 {
+        w.label(cx + 18, y, cw - 36, &f"Active: {app.link.active_route_label}", MUTED, 12.0, 450.0);
+        y += 19;
+    }
+    if app.link.last_error.len() > 0 {
+        w.label(cx + 18, y, cw - 36, &f"Last error: {app.link.last_error}", 0xff7b88, 12.0, 480.0);
+        y += 20;
+    }
+
+    // Configured routes
+    w.label(cx + 18, y + 4, cw - 36, "Routes", 0xc8bfc3, 12.0, 560.0);
+    y += 22;
+    for t in &app.link.targets {
+        lbl := client_link::Link::route_label(t);
+        w.label(cx + 24, y, cw - 42, &lbl, MUTED, 11.5, 440.0);
+        y += 17;
+    }
+
+    // Link log (newest first)
+    y += 6;
+    w.label(cx + 18, y, cw - 36, "Link log", 0xc8bfc3, 12.0, 560.0);
+    y += 18;
+    btn_y := cy + ch - 46;
+    log_bottom := btn_y - 12;
+    mut li := app.link.log.len();
+    while li > 0 && y + 14 <= log_bottom {
+        li -= 1;
+        w.label(cx + 20, y, cw - 40, &app.link.log[li], MUTED, 11.0, 430.0);
+        y += 16;
+    }
+    if app.link.log.len() == 0 {
+        w.label(cx + 20, y, cw - 40, "No events yet.", MUTED, 11.5, 430.0);
+    }
+
+    // Action buttons
+    retry_r := rect(cx + 18, btn_y, 94, 32);
+    copy_r := rect(retry_r.x + retry_r.w + 10, btn_y, 92, 32);
+    w.glass_pill(retry_r, 0xf2a94b, 0.95);
+    w.label(retry_r.x + 15, retry_r.y + 21, 70, "Retry now", 0xf6ede8, 12.0, 560.0);
+    w.glass_pill(copy_r, 0x8c8288, 0.92);
+    w.label(copy_r.x + 17, copy_r.y + 21, 66, "Copy log", 0xf6ede8, 12.0, 540.0);
+    mut unpair_r := rect(0, 0, 0, 0);
+    if ui_window::phone() {
+        unpair_r = rect(cx + cw - 92, btn_y, 74, 32);
+        w.glass_pill(unpair_r, 0xff5a6e, 0.92);
+        w.label(unpair_r.x + 15, unpair_r.y + 21, 52, "Unpair", 0xf6ede8, 12.0, 560.0);
+    }
+    ConnSheetHits { card, close: close_r, retry: retry_r, copy: copy_r, unpair: unpair_r }
 }
 
 fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut ui_terminal::Terminal) -> bool {
@@ -2257,9 +2382,15 @@ fn run(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, terminal: &mut
             ok := run(&mut w, &mut b, &mut terminal);
             link = b.opened_link.clone();
             b.close();
+            auth_blocked := b.auth_blocked;
+            unpaired := b.unpair_requested;
             if link.len() == 0 {
-                if ok { break; }
-                why = "This phone is no longer paired. Pair it again".to_string();
+                if ok || (!auth_blocked && !unpaired) { break; }
+                why = if auth_blocked {
+                    "This phone is no longer paired. Pair it again".to_string()
+                } else {
+                    "Unpaired from host. Scan a pairing code to connect".to_string()
+                };
             }
         }
         w.close();

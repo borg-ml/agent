@@ -705,9 +705,12 @@ fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
         budgets: [ov]
     };
     (b_haiku, k_haiku) := rt_context::TokenBudget::for_model_window(&cfg, "claude", "claude-haiku-5-5", 1000000);
-    check(t, (b_haiku.context_window == 100000) && (b_haiku.reserve_output == 15000) && (k_haiku == 10000), "budget: honors provider/model context_window cap");
+    check(t, (b_haiku.context_window == 100000) && (b_haiku.reserve_output == 18000) && (k_haiku == 10000), "budget: honors provider/model context_window cap");
     (b_opus, k_opus) := rt_context::TokenBudget::for_model_window(&cfg, "claude", "claude-opus-5-6", 1000000);
     check(t, (b_opus.context_window == 1000000) && (b_opus.reserve_output == 120000) && (k_opus == 64000), "budget: scales 1M window reserve & tail sensibly");
+    (b_c400, _) := rt_context::TokenBudget::for_model_window(&cfg, "claude", "claude-opus-5-6", 400000);
+    (b_x272, _) := rt_context::TokenBudget::for_model_window(&cfg, "openai", "gpt-6.3-astra", 272000);
+    check(t, (b_c400.soft_limit() == 367000) && (b_x272.soft_limit() == 258400), "budget: aligns Claude 400k (367k) and Codex 272k (258.4k) with first-party defaults");
 
     // Budgeted portable handoff: preserves original request + active goal/plan + newest turns + full new prompt,
     // closes <conversation-summary>, distinguishes tool errors, and reports omitted middle span.

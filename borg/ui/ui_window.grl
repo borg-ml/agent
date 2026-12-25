@@ -66,6 +66,7 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
     extern "C" lib "grail_wl" fn gui_wl_stop_scroll(w: u64);
     extern "C" lib "grail_wl" fn gui_wl_generation(w: u64) -> u32;
     extern "C" lib "grail_wl" fn gui_wl_take_resumed(w: u64) -> i32;
+    extern "C" lib "grail_wl" fn gui_wl_take_net_changed(w: u64) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_take_link(w: u64, out: CMutPtr, cap: u64) -> u64;
     extern "C" lib "grail_wl" fn gui_wl_open_url(w: u64, url: CStr) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_dictate_start(w: u64) -> i32;
@@ -85,6 +86,7 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
         }
     }
     pub fn take_resumed() -> bool { unsafe { wl := gui_wl_active(); wl != 0 && gui_wl_take_resumed(wl) != 0 } }
+    pub fn take_net_changed() -> bool { unsafe { wl := gui_wl_active(); wl != 0 && gui_wl_take_net_changed(wl) != 0 } }
     pub fn open_url(url: &str) { unsafe { wl := gui_wl_active(); if wl != 0 { gui_wl_open_url(wl, ffi_client::cstring(url.bytes()).cstr()); } } }
 }
 
@@ -826,6 +828,8 @@ impl Window {
             gui_wl_set_text_input(self.wl, if up { 1 } else { 0 }, 0, 0, 0, 0);
         }
     }
+
+    pub fn renderer_generation(&self) -> u32 { self.generation }
 
     pub fn resize(&mut self) {
         unsafe {

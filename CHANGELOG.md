@@ -3,7 +3,10 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.29.1)
+## Unreleased
+- Hardened remote reconnection on phone and desktop: monotonic timers in `borg_client` (eliminating wall-clock jump drops while keeping real wall-clock DPoP tokens), `recv`-before-`tick` and wake/network-change hooks (`APP_CMD_RESUME`, Android `ConnectivityManager.NetworkCallback`, iOS `NWPathMonitor`), probe-over-liveness after screen-off wake, instant first redial on online drop, TLS-completion direct route racing without duplicate timeouts, safe pairing-exit handling, iOS backup exclusion, and an in-app Connection Details sheet with a 64-entry Link Log, Retry, Copy log, and Unpair.
+- Fixed `0% context left` and `0% → 52% → 0%` flicker on ACP (Gemini/Antigravity) sessions by stopping `projected_usage` from falling back to the uncompacted lifetime projector when `context_used == 0` and preserving `acp_silent_compactor` across temporary ACP restarts.
+- Aligned default context/compaction budgets with first-party harnesses: Claude 1M models default to Claude Code's 400k working window (~367k compaction limit) with opt-in to 1M in Settings, and Codex 272k models use Codex's ~95% (~258k) auto-compact threshold (matching effective code capacity across tokenizers).
 
 - Replaced the missing Unicode watcher glyph (`◎`) in `borg-ui`'s status strip and Watchers popover with a vector concentric ring icon, and drew vector pause bars (`||`) for both `goal paused` and `goal blocked` to match TUI.
 ## 0.29.1 (2026-12-25)

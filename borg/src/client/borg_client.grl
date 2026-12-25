@@ -328,6 +328,9 @@ struct Client {
     scratch: []u8,
     token: []u8,
     token_exp: u64,
+    token_refresh_at: u64,
+    wall_now: u64,
+    has_wall_clock: bool,
 
     // application session
     welcomed: bool,
@@ -1353,9 +1356,10 @@ fn backoff_delay(c: &mut Client) -> u64 {
     (d / 2) + (r % (d / 2 + 1))
 }
 
-fn enter_backoff(c: &mut Client, cause: i32) -> i32 {
+fn enter_backoff_mode(c: &mut Client, cause: i32, immediate_if_first: bool) -> i32 {
+    immediate := immediate_if_first && (c.link == BORG_LINK_ONLINE) && c.welcomed && (c.attempt == 0);
     teardown(c);
-    c.retry_at = c.now + backoff_delay(c);
+    c.retry_at = if immediate { c.now } else { c.now + backoff_delay(c) };
     if c.attempt < 64 {
         c.attempt += 1;
     }
@@ -1366,8 +1370,14 @@ fn enter_backoff(c: &mut Client, cause: i32) -> i32 {
     link_set(c, BORG_LINK_BACKOFF, cause)
 }
 
+fn enter_backoff(c: &mut Client, cause: i32) -> i32 {
+    enter_backoff_mode(c, cause, false)
+}
+
 fn mint_token(c: &mut Client) -> i32 {
-    exp := c.now + c.dpop_ttl.u64();
+    iat := if c.has_wall_clock { c.wall_now } else { c.now };
+    ttl := c.dpop_ttl.u64();
+    exp := iat + ttl;
     mut buf := []u8();
     for _ in ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN + 1 {
         buf.push(0);
@@ -1377,7 +1387,7 @@ fn mint_token(c: &mut Client) -> i32 {
         ffi_crypto::borg_dpop_sign(
             c.self_id,
             c.relay_host.cptr(),
-            c.now,
+            iat,
             exp,
             CMutPtr::null(),
             &mut buf[..],
@@ -1393,6 +1403,8 @@ fn mint_token(c: &mut Client) -> i32 {
     c.token.append(buf[0..n_out.val]);
     wipe_vec(&mut buf);
     c.token_exp = exp;
+    lead := if ttl > DPOP_REFRESH_EARLY_MS { ttl - DPOP_REFRESH_EARLY_MS } else { 0 };
+    c.token_refresh_at = c.now + lead;
     BORG_CLIENT_OK
 }
 
@@ -2596,7 +2608,7 @@ fn rekey_due(c: &Client) -> bool {
     if unsafe { ffi_crypto::borg_aead_needs_rekey(c.ch) } != 0 {
         return true;
     }
-    c.now.wrap_sub(c.epoch_started) >= c.rekey_interval.u64()
+    c.now.saturating_sub(c.epoch_started) >= c.rekey_interval.u64()
 }
 
 fn liveness_ms(c: &Client) -> u64 {
@@ -3164,6 +3176,9 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         scratch,
         token: []u8(),
         token_exp: 0,
+        token_refresh_at: 0,
+        wall_now: 0,
+        has_wall_clock: false,
         welcomed: false,
         peer_fatal: false,
         heartbeat: PING_IDLE_MS,
@@ -3496,7 +3511,10 @@ pub extern "C" as "borg_client_transport_failed" fn borg_client_transport_failed
         return auth_block(c, BORG_CLIENT_ERR_AUTH);
     }
     cause := if error == BORG_TRANSPORT_TIMEOUT { BORG_CLIENT_ERR_LIMIT } else { BORG_CLIENT_ERR_PROTOCOL };
-    link_fail(c, cause)
+    if c.link == BORG_LINK_ONLINE {
+        return enter_backoff_mode(c, cause, true);
+    }
+    dial(c, cause)
 }
 
 pub extern "C" as "borg_client_poll_transmit" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: u64, out_cap: u64, out_len_addr: u64) -> i32 {
@@ -3621,19 +3639,26 @@ pub extern "C" as "borg_client_tick" fn borg_client_tick(c_addr: u64, now_ms: u6
         }
         // Crypto completion alone does not open the outbox. Bound the entire startup
         // through Welcome, even if non-fatal protocol notices keep last_rx fresh.
-        if (!c.welcomed && (now_ms >= c.deadline)) || (now_ms.wrap_sub(c.last_rx) >= liveness_ms(c)) || ((c.probe_deadline != 0) && (now_ms >= c.probe_deadline)) {
-            return link_fail(c, BORG_CLIENT_ERR_LIMIT);
+        // When a wake/network probe is active, give the probe its 2.5 s window even if
+        // the device slept longer than liveness_ms.
+        liveness_dead := if c.probe_deadline != 0 {
+            now_ms >= c.probe_deadline
+        } else {
+            now_ms.saturating_sub(c.last_rx) >= liveness_ms(c)
+        };
+        if (!c.welcomed && (now_ms >= c.deadline)) || liveness_dead {
+            return enter_backoff_mode(c, BORG_CLIENT_ERR_LIMIT, liveness_dead);
         }
-        if (now_ms.wrap_sub(c.last_rx) >= c.heartbeat.u64()) && (now_ms.wrap_sub(c.ping_sent) >= c.heartbeat.u64()) {
+        if (now_ms.saturating_sub(c.last_rx) >= c.heartbeat.u64()) && (now_ms.saturating_sub(c.ping_sent) >= c.heartbeat.u64()) {
             queue_ping(c);
         }
-        if now_ms.wrap_sub(c.epoch_started) >= c.rekey_interval.u64() {
+        if now_ms.saturating_sub(c.epoch_started) >= c.rekey_interval.u64() {
             if unsafe { ffi_crypto::borg_aead_rekey(c.ch) } != ffi_crypto::BORG_CRYPTO_OK {
                 return link_fail(c, BORG_CLIENT_ERR_CRYPTO);
             }
             c.epoch_started = now_ms;
         }
-        if (c.route == BORG_ROUTE_THIN_RELAY) && (now_ms.wrap_add(DPOP_REFRESH_EARLY_MS) >= c.token_exp) {
+        if (c.route == BORG_ROUTE_THIN_RELAY) && (now_ms >= c.token_refresh_at) {
             if mint_token(c) != BORG_CLIENT_OK {
                 return auth_block(c, BORG_CLIENT_ERR_CRYPTO);
             }
@@ -3641,6 +3666,14 @@ pub extern "C" as "borg_client_tick" fn borg_client_tick(c_addr: u64, now_ms: u6
         }
     }
     BORG_CLIENT_OK
+}
+
+pub extern "C" as "borg_client_set_wall_ms" fn borg_client_set_wall_ms(c_addr: u64, wall_ms: u64) {
+    if c_addr == 0 { return; }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.wall_now = wall_ms;
+    c.has_wall_clock = true;
 }
 
 pub extern "C" as "borg_client_next_deadline_ms" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
@@ -3656,7 +3689,7 @@ pub extern "C" as "borg_client_next_deadline_ms" fn borg_client_next_deadline_ms
         return c.deadline;
     }
     if c.link == BORG_LINK_ONLINE {
-        mut t := c.last_rx.wrap_add(liveness_ms(c));
+        mut t := if c.probe_deadline != 0 { c.probe_deadline } else { c.last_rx.wrap_add(liveness_ms(c)) };
         if !c.welcomed {
             t = min_u64(t, c.deadline);
         }
@@ -3671,7 +3704,7 @@ pub extern "C" as "borg_client_next_deadline_ms" fn borg_client_next_deadline_ms
         }
         t = min_u64(t, c.epoch_started.wrap_add(c.rekey_interval.u64()));
         if c.route == BORG_ROUTE_THIN_RELAY {
-            t = min_u64(t, c.token_exp.wrap_sub(DPOP_REFRESH_EARLY_MS));
+            t = min_u64(t, c.token_refresh_at);
         }
         for i in c.sess.len() {
             if (c.sess[i].state == BORG_SYNC_NEEDS_RESYNC) && (c.sess[i].resync_retry_ms != 0) {

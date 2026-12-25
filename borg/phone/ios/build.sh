@@ -30,7 +30,7 @@ rm -rf "$app"; mkdir -p "$app"
 libs=(); for l in ssl crypto zstd png16 jpeg webp sharpyuv gif vterm harfbuzz MoltenVK; do libs+=("$DEPS/lib/lib$l.a"); done
 xcrun --sdk "$sdk" clang++ -arch arm64 "$minflag" -Wl,-dead_strip -o "$app/Borg" "$work"/*.o "$OBJECTS/borg_ui.o" "$OBJECTS/borg_client.o" \
     "${libs[@]}" -lsqlite3 -lz -framework UIKit -framework PhotosUI -framework Foundation -framework QuartzCore -framework Metal \
-    -framework IOSurface -framework CoreGraphics -framework Security -framework CoreFoundation -framework Speech -framework AVFoundation -framework AVFAudio
+    -framework IOSurface -framework CoreGraphics -framework Security -framework CoreFoundation -framework Speech -framework AVFoundation -framework AVFAudio -framework Network
 [[ $sdk == iphoneos ]] && xcrun --sdk "$sdk" strip -x "$app/Borg"
 version=$(sed -n 's/^const VERSION: string = "\(.*\)";.*/\1/p' "$borg/ui/borg_ui.grl")
 [[ -n $version ]] || { echo "no VERSION in borg_ui.grl" >&2; exit 1; }

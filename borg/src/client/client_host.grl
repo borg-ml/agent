@@ -83,8 +83,9 @@ fn targets_of(routes: &[[]u8], host_id: &[u8]) -> []client_link::ConnectTarget {
 
 fn arm(client: u64, targets: &[client_link::ConnectTarget]) -> bool {
     unsafe {
+        ffi_client::borg_client_set_wall_ms(client, net_tunnel::wall_ms());
         for t in targets { ffi_client::borg_client_set_route(client, client_link::Link::route_id(t), 1); }
-        ffi_client::borg_client_start(client, net_tunnel::wall_ms()) == 0
+        ffi_client::borg_client_start(client, net_tunnel::now_ms()) == 0
     }
 }
 
