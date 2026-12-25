@@ -46,6 +46,10 @@ struct Row {
     group_offset: u64 = 0,
     group_visible: u64 = 0,
     created_ms: u64 = 0,
+    turn_end_ms: u64 = 0,
+    turn_meta: string = "".to_string(),
+    meta_changed: bool = false,
+    date_divider: bool = false,
     borg_badge: bool = false,
     streaming_badge: bool = false,
     tool_row: bool = false,
@@ -311,15 +315,61 @@ fn is_user_block(t: &ui_transcript::Transcript, i: u64) -> bool {
     false
 }
 
-// Only show `borg | model effort` once at the start of an assistant turn (right after a user
-// message or attached user image, or at index 0), never repeating within the same turn.
+fn is_turn_preamble(m: &ui_transcript::Message) -> bool {
+    m.language == "goal" || m.language == "notice" || m.language == "plan"
+}
+
+// True when `idx` is the first visible assistant block of its turn (skipping Goal/Plan/Notice
+// preamble cards so `borg` is never dropped when a turn starts with a Goal block).
+fn needs_borg_header(t: &ui_transcript::Transcript, idx: u64) -> bool {
+    mut j := idx;
+    while j > 0 {
+        j -= 1;
+        prev := t.view(j);
+        if is_turn_preamble(prev) { continue; }
+        return is_user_block(t, j) || prev.language == "compaction";
+    }
+    true
+}
+
+// Scan the current assistant turn starting at `idx` to find its model attribution and end time.
+fn turn_info(t: &ui_transcript::Transcript, idx: u64) -> (string, u64) {
+    mut meta := "".to_string();
+    mut end_ms := t.view(idx).created_ms;
+    mut j := idx;
+    while j < t.len() {
+        m := t.view(j);
+        if j > idx && (m.user || m.language == "compaction") { break; }
+        if meta.len() == 0 && m.meta.len() > 0 { meta = ui_transcript::pretty_meta(&m.meta); }
+        if m.created_ms > end_ms { end_ms = m.created_ms; }
+        j += 1;
+    }
+    (meta, end_ms)
+}
+
+// Formatted model attribution of the immediately preceding assistant turn (for change highlight).
+fn prev_turn_meta(t: &ui_transcript::Transcript, idx: u64) -> string {
+    mut j := idx;
+    mut saw_sep := false;
+    while j > 0 {
+        j -= 1;
+        m := t.view(j);
+        if m.user || m.language == "compaction" {
+            saw_sep = true;
+            continue;
+        }
+        if saw_sep && m.meta.len() > 0 {
+            return ui_transcript::pretty_meta(&m.meta);
+        }
+    }
+    "".to_string()
+}
+
 fn continues_borg_turn(t: &ui_transcript::Transcript, idx: u64) -> bool {
     if idx == 0 { return false; }
     msg := t.view(idx);
     if msg.user || msg.detail.len() > 0 || msg.language.len() > 0 { return false; }
-    prev := t.view(idx - 1);
-    if prev.language == "compaction" { return false; }
-    !is_user_block(t, idx - 1)
+    !needs_borg_header(t, idx)
 }
 
 fn clip_ellipsis(w: &mut ui_window::Window, text: &str, max_w: i64, size: f64, wt: f64) -> string {
@@ -570,16 +620,20 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
                 else if is_in_u64(collapsed, head_blk) { true }
                 else { auto_col };
             if part == 0 {
-                // Start of a contiguous action/reasoning group -> emit turn-start borg header if right after user/compaction (or idx 0)
+                // Start of a contiguous action/reasoning group -> emit turn-start borg header if first visible assistant block of turn
                 if !prev_tool {
-                    turn_start := !prev_exists || is_user_block(t, idx - 1) || t.view(idx - 1).language == "compaction";
+                    turn_start := needs_borg_header(t, idx);
                     if turn_start {
                         if prev_exists {
                             rows.push(Row { block: msg.block_id, start: 0, text: "".to_string(), heading: false, user: false, code: false, h: 26, spacer: true, .. });
                         }
+                        (tm, tend) := turn_info(t, idx);
+                        pm := prev_turn_meta(t, idx);
+                        mchg := tm.len() > 0 && pm.len() > 0 && tm != pm;
                         rows.push(Row {
                             code: false, borg_badge: true, streaming_badge: false, h: 24,
-                            created_ms: msg.created_ms,
+                            created_ms: msg.created_ms, turn_end_ms: tend,
+                            turn_meta: tm, meta_changed: mchg,
                             block: msg.block_id, start: 0, text: "borg".to_string(), heading: true, user: false, ..
                         });
                     } else if prev_exists {
@@ -716,9 +770,20 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             tint: u32 = if !output { 0 } else if msg.text.starts_with("Failed · ") { 0xff7b88 }
                 else if msg.text.starts_with("Running · ") { 0xf28c28 }
                 else if msg.text.starts_with("Completed · ") { 0x9fcb67 } else { 0xa39a9e };
+            mut tm := "".to_string();
+            mut tend: u64 = msg.created_ms;
+            mut mchg := false;
+            if is_borg {
+                (ti_m, ti_e) := turn_info(t, idx);
+                tm = ti_m;
+                tend = ti_e;
+                pm := prev_turn_meta(t, idx);
+                mchg = tm.len() > 0 && pm.len() > 0 && tm != pm;
+            }
             rows.push(Row { code, output, html, tint, source: code && !output, borg_badge: is_borg,
-                streaming_badge: is_borg && msg.streaming, h: if is_borg || msg.user { 24 } else { 24 },
-                created_ms: msg.created_ms,
+                streaming_badge: is_borg && msg.streaming, h: 24,
+                created_ms: msg.created_ms, turn_end_ms: tend,
+                turn_meta: tm, meta_changed: mchg,
                 block: msg.block_id, start: 0, text: title.to_text_lossy(), heading: true, user: msg.user, .. });
         }
     }
@@ -2685,13 +2750,36 @@ impl Reader {
         w.label(left, y - 1, bw + 4, "borg", 0xf5a356, 12.5, 620.0);
         mut cx := left + bw + 10;
         end_x := left + width;
-        ts := ui_transcript::format_hhmm(row.created_ms, app.utc_offset_s);
+        ts0 := ui_transcript::format_hhmm(row.created_ms, app.utc_offset_s);
+        mut ts := ts0.to_string();
+        if ts0.len() > 0 && !row.streaming_badge && row.turn_end_ms > row.created_ms + 59000 {
+            ts1 := ui_transcript::format_hhmm(row.turn_end_ms, app.utc_offset_s);
+            if ts1.len() > 0 && ts1 != ts0 {
+                d0 := ui_transcript::local_day(row.created_ms, app.utc_offset_s);
+                d1 := ui_transcript::local_day(row.turn_end_ms, app.utc_offset_s);
+                if d1 != d0 {
+                    dd := ui_transcript::format_date_divider(row.turn_end_ms, app.utc_offset_s);
+                    ts = f"{ts0}–{dd} {ts1}";
+                } else {
+                    ts = f"{ts0}–{ts1}";
+                }
+            }
+        }
         if ts.len() > 0 && cx + 38 < end_x {
-            tw := w.label_width(&ts, 11.5, 450.0) ?? 34;
-            w.label(cx, y - 1, tw + 2, &ts, 0x8c8288, 11.5, 450.0);
+            tw := w.label_width_tabular(&ts, 11.5, 450.0) ?? 34;
+            w.label_tabular(cx, y - 1, tw + 4, &ts, 0x8c8288, 11.5, 450.0);
             cx += tw + 10;
         }
-        if row.streaming_badge && cx + 64 < end_x {
+        if row.turn_meta.len() > 0 && cx + 48 < end_x {
+            pad_s: i64 = if row.streaming_badge { 88 } else { 4 };
+            room := (end_x - cx - pad_s).max(40);
+            ml := ui_window::ellipsis(w, &row.turn_meta, room, 11.5, if row.meta_changed { 500.0 } else { 440.0 });
+            mw := w.label_width(&ml, 11.5, if row.meta_changed { 500.0 } else { 440.0 }) ?? 48;
+            mcol: u32 = if row.meta_changed { 0xc8bfc3 } else { 0x8c8288 };
+            w.label(cx, y - 1, mw + 4, &ml, mcol, 11.5, if row.meta_changed { 500.0 } else { 440.0 });
+            cx += mw + 10;
+        }
+        if row.streaming_badge && app.online && cx + 64 < end_x {
             w.spinner(cx, y - 10, 0xf29a4b, fade);
             if app.cfg.animations {
                 rw := w.label_width("responding", 12.0, 480.0) ?? 68;
@@ -3204,8 +3292,8 @@ impl Reader {
             } else { ti += 1; }
         }
 
-        // Pass 2a: Preceding scrolled rows above TOP_Y (continuous refraction behind header glass + dissolve fade)
-        if self.above.len() > 0 {
+        // Pass 2a: Preceding scrolled rows above TOP_Y (desktop header glass refraction only; phones clip cleanly at TOP_Y)
+        if !ui_window::phone() && self.above.len() > 0 {
             mut ay_top := TOP_Y - self.shift;
             mut ai := self.above.len();
             while ai > 0 {
@@ -3258,7 +3346,8 @@ impl Reader {
             w.set_text_alpha(1.0);
         }
 
-        // Pass 2b: Visible transcript rows with smooth header-edge dissolve (y=54..72)
+        // Pass 2b: Visible transcript rows (clipped cleanly below TOP_Y on phone)
+        if ui_window::phone() { w.clip_rows(TOP_Y, (bottom - TOP_Y).max(1)); }
         mut cur_y := TOP_Y - self.shift;
         for i in shown_n {
             row := &self.rows[i];
@@ -3457,6 +3546,7 @@ impl Reader {
                 Reader::draw_prose_inline(w, qx, y, qw, &row.text, prose_col, row.md_heading, row.user, row.code_in, row.code_out, row.style_in, fade);
             }
         }
+        if ui_window::phone() { w.unclip(); }
         w.set_text_alpha(1.0);
         if ui_window::phone() { w.nudge(0.0); }
         w.unclip();

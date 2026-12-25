@@ -57,8 +57,13 @@ pub struct Row {
     pub title: string,
     pub cwd: string,
     pub model: string,
+    pub effort: string = "".to_string(),
+    pub speed: string = "".to_string(),
     pub prompt: string = "".to_string(),
     pub response: string = "".to_string(),
+    pub latest_text: string = "".to_string(),
+    pub latest_from_user: bool = false,
+    pub turn_at_ms: u64 = 0,
     pub updated_ms: u64 = 0,
     pub state: u16 = 0,
     pub pending_approvals: u16 = 0
@@ -326,9 +331,15 @@ fn resolved(data: &[u8]) -> bool {
 fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
     m := borg_proto::Message::parse(data) ?? return None;
     s := borg_proto::SessionSummary::root(&m);
+    lt := preview_text(s.latest_text());
     Some(Row { id, title: if s.title_bytes().len() == 0 { id.format() } else { s.title().to_string() },
-        cwd: s.cwd().to_string(), model: s.model().to_string(), prompt: preview_text(s.preview()),
-        response: "".to_string(), updated_ms: s.updated_at_ms(),
+        cwd: s.cwd().to_string(), model: s.model().to_string(),
+        effort: s.effort().to_string(), speed: s.speed().to_string(),
+        prompt: preview_text(s.preview()),
+        response: "".to_string(),
+        latest_text: lt, latest_from_user: s.latest_from_user(),
+        turn_at_ms: if s.turn_at_ms() > 0 { s.turn_at_ms() } else { s.updated_at_ms() },
+        updated_ms: s.updated_at_ms(),
         state: s.state().u16(), pending_approvals: s.pending_approvals() })
 }
 

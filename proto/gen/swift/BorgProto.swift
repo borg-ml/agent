@@ -1043,15 +1043,17 @@ public enum Desc {
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
-    public static let thinking = StructDesc(name: "Thinking", dataWords: 1, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
+    public static let thinking = StructDesc(name: "Thinking", dataWords: 1, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
-    public static let toolCallCard = StructDesc(name: "ToolCallCard", dataWords: 2, ptrCount: 5, hasUnion: false, discOffset: 0, fields: [
+    public static let toolCallCard = StructDesc(name: "ToolCallCard", dataWords: 2, ptrCount: 6, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 2, minLen: 0, maxLen: 1024, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 3, minLen: 0, maxLen: 8192, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 4, minLen: 0, maxLen: 16384, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 5, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let diffHunk = StructDesc(name: "DiffHunk", dataWords: 2, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 1024, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
@@ -1271,12 +1273,15 @@ public enum Desc {
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 2, flags: 1, disc: 65535, slot: 2, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
-    public static let sessionSummary = StructDesc(name: "SessionSummary", dataWords: 3, ptrCount: 5, hasUnion: false, discOffset: 0, fields: [
+    public static let sessionSummary = StructDesc(name: "SessionSummary", dataWords: 4, ptrCount: 8, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 256, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 2, minLen: 0, maxLen: 512, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 3, minLen: 0, maxLen: 1024, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 4, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 5, minLen: 0, maxLen: 512, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 6, minLen: 0, maxLen: 32, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 7, minLen: 0, maxLen: 32, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let renderBlockDelta = StructDesc(name: "RenderBlockDelta", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
@@ -1468,11 +1473,11 @@ public struct RenderBlockBuilder: ProtoStructBuilder {
     }
     public func initThinking() throws -> ThinkingBuilder {
         try _s.setU16(0, 1)
-        return ThinkingBuilder(try _s.initStruct(0, 1, 1))
+        return ThinkingBuilder(try _s.initStruct(0, 1, 2))
     }
     public func initToolCallCard() throws -> ToolCallCardBuilder {
         try _s.setU16(0, 2)
-        return ToolCallCardBuilder(try _s.initStruct(0, 2, 5))
+        return ToolCallCardBuilder(try _s.initStruct(0, 2, 6))
     }
     public func initDiffHunk() throws -> DiffHunkBuilder {
         try _s.setU16(0, 3)
@@ -1555,6 +1560,9 @@ public struct Thinking: ProtoStruct {
     public var collapsed: Bool { _s.bool(0) }
     public var hasDurationMs: Bool { _s.bool(1) }
     public var durationMs: UInt32 { _s.u32(4) }
+    public var hasMeta: Bool { _s.has(1) }
+    public var meta: String { _s.text(1) }
+    public var metaBytes: Data { _s.textBytes(1) }
 }
 
 public struct ThinkingBuilder: ProtoStructBuilder {
@@ -1578,6 +1586,14 @@ public struct ThinkingBuilder: ProtoStructBuilder {
     }
     @discardableResult public func setDurationMs(_ v: UInt32) throws -> ThinkingBuilder {
         try _s.setU32(4, v)
+        return self
+    }
+    @discardableResult public func setMeta(_ v: String) throws -> ThinkingBuilder {
+        try _s.setText(1, v)
+        return self
+    }
+    @discardableResult public func setMeta(_ v: Data) throws -> ThinkingBuilder {
+        try _s.setText(1, bytes: v)
         return self
     }
 }
@@ -1606,6 +1622,9 @@ public struct ToolCallCard: ProtoStruct {
     public var exitCode: Int32 { _s.i32(4) }
     public var hasDurationMs: Bool { _s.bool(17) }
     public var durationMs: UInt32 { _s.u32(8) }
+    public var hasMeta: Bool { _s.has(5) }
+    public var meta: String { _s.text(5) }
+    public var metaBytes: Data { _s.textBytes(5) }
 }
 
 public struct ToolCallCardBuilder: ProtoStructBuilder {
@@ -1669,6 +1688,14 @@ public struct ToolCallCardBuilder: ProtoStructBuilder {
     }
     @discardableResult public func setDurationMs(_ v: UInt32) throws -> ToolCallCardBuilder {
         try _s.setU32(8, v)
+        return self
+    }
+    @discardableResult public func setMeta(_ v: String) throws -> ToolCallCardBuilder {
+        try _s.setText(5, v)
+        return self
+    }
+    @discardableResult public func setMeta(_ v: Data) throws -> ToolCallCardBuilder {
+        try _s.setText(5, bytes: v)
         return self
     }
 }
@@ -3843,13 +3870,24 @@ public struct SessionSummary: ProtoStruct {
     public var hasModel: Bool { _s.has(4) }
     public var model: String { _s.text(4) }
     public var modelBytes: Data { _s.textBytes(4) }
+    public var hasLatestText: Bool { _s.has(5) }
+    public var latestText: String { _s.text(5) }
+    public var latestTextBytes: Data { _s.textBytes(5) }
+    public var latestFromUser: Bool { _s.bool(129) }
+    public var turnAtMs: UInt64 { _s.u64(24) }
+    public var hasEffort: Bool { _s.has(6) }
+    public var effort: String { _s.text(6) }
+    public var effortBytes: Data { _s.textBytes(6) }
+    public var hasSpeed: Bool { _s.has(7) }
+    public var speed: String { _s.text(7) }
+    public var speedBytes: Data { _s.textBytes(7) }
 }
 
 public struct SessionSummaryBuilder: ProtoStructBuilder {
     public let _s: StructBuilder
     public init(_ s: StructBuilder) { _s = s }
     public static func initRoot(_ b: MessageBuilder) throws -> SessionSummaryBuilder {
-        SessionSummaryBuilder(try b.root(dataWords: 3, ptrCount: 5))
+        SessionSummaryBuilder(try b.root(dataWords: 4, ptrCount: 8))
     }
     @discardableResult public func setSessionId(_ v: Data) throws -> SessionSummaryBuilder {
         try _s.setBlob(0, v)
@@ -3905,6 +3943,38 @@ public struct SessionSummaryBuilder: ProtoStructBuilder {
     }
     @discardableResult public func setModel(_ v: Data) throws -> SessionSummaryBuilder {
         try _s.setText(4, bytes: v)
+        return self
+    }
+    @discardableResult public func setLatestText(_ v: String) throws -> SessionSummaryBuilder {
+        try _s.setText(5, v)
+        return self
+    }
+    @discardableResult public func setLatestText(_ v: Data) throws -> SessionSummaryBuilder {
+        try _s.setText(5, bytes: v)
+        return self
+    }
+    @discardableResult public func setLatestFromUser(_ v: Bool) throws -> SessionSummaryBuilder {
+        try _s.setBool(129, v)
+        return self
+    }
+    @discardableResult public func setTurnAtMs(_ v: UInt64) throws -> SessionSummaryBuilder {
+        try _s.setU64(24, v)
+        return self
+    }
+    @discardableResult public func setEffort(_ v: String) throws -> SessionSummaryBuilder {
+        try _s.setText(6, v)
+        return self
+    }
+    @discardableResult public func setEffort(_ v: Data) throws -> SessionSummaryBuilder {
+        try _s.setText(6, bytes: v)
+        return self
+    }
+    @discardableResult public func setSpeed(_ v: String) throws -> SessionSummaryBuilder {
+        try _s.setText(7, v)
+        return self
+    }
+    @discardableResult public func setSpeed(_ v: Data) throws -> SessionSummaryBuilder {
+        try _s.setText(7, bytes: v)
         return self
     }
 }

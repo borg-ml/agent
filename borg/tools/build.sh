@@ -326,6 +326,12 @@ EOF
     if [ "${#rel_flags[@]}" -gt 0 ] && command -v strip >/dev/null 2>&1; then
       strip --strip-all "$BORG_OUT_DIR/borg-ui"
     fi
+    libdir="$prefix/lib"
+    mkdir -p "$libdir"
+    if [ -f "$REPO_ROOT/native/dist/lib/libborg_client.so" ]; then
+      install -m 0755 "$REPO_ROOT/native/dist/lib/libborg_client.so" "$libdir/libborg_client.so.new"
+      mv -f "$libdir/libborg_client.so.new" "$libdir/libborg_client.so"
+    fi
     install -m 0755 "$BORG_OUT_DIR/borg-ui" "$bindir/borg-ui.new"
     mv -f "$bindir/borg-ui.new" "$bindir/borg-ui"
     echo "Installed $bindir/borg-ui"

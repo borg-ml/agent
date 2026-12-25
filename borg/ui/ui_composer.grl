@@ -206,10 +206,12 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             cx += icon_w + sw;
         } else {
             disp_col: u32 = if hov_st { 0xfaf4f1 } else { st_col };
-            if is_run || stopping || !app.live {
+            if !app.online {
+                w.pill(rect(cx, sy - 8, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
+            } else if is_run || stopping || !app.live {
                 w.spinner(cx, sy - 9, disp_col, 0.96);
             } else if waiting {
-                w.pill(rect(cx, sy - 9, 8, 8), disp_col, 0.25, disp_col, 0.25, disp_col, 0.95);
+                w.label(cx - 1, sy, 14, "◔", disp_col, 13.5, 500.0);
             } else {
                 w.pill(rect(cx, sy - 8, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
             }
@@ -263,7 +265,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         if ag_run > 0 {
             w.spinner(cx, sy - 9, ag_col, 0.96);
         } else if ag_wait > 0 {
-            w.pill(rect(cx, sy - 8, 6, 6), ag_col, 0.35, ag_col, 0.35, ag_col, 0.95);
+            w.label(cx - 1, sy, 14, "◔", ag_col, 13.0, 500.0);
         } else {
             w.pill(rect(cx, sy - 8, 6, 6), ag_col, 0.72, ag_col, 0.72, 0, 0.0);
         }
@@ -314,7 +316,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
                 w.card(rect(cx + 1, sy - 9, 2, 8), 0.7, 2.0, 0.0, ic_col, 0.96, ic_col, 0.96, 0, 0.0);
                 w.card(rect(cx + 5, sy - 9, 2, 8), 0.7, 2.0, 0.0, ic_col, 0.96, ic_col, 0.96, 0, 0.0);
             } else {
-                w.pill(rect(cx + 1, sy - 8, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
+                w.label(cx, sy, 12, "▶", ic_col, 10.5, 560.0);
             }
             cx += g_icon_w;
             w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { 0xd8ccd0 }, 13.0, 500.0);
@@ -430,9 +432,10 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     path := truncate_cwd(w, &cwd, (dock_r.w / 4).min(220).max(72));
     budget := app.effective_context_budget();
     left_pct := if budget > 0 { (budget.saturating_sub(app.effective_context_used()) * 100) / budget } else { 0 };
-    ctx := if budget > 0 { f"{left_pct}% context left" } else { "".to_string() };
+    ctx := if budget > 0 { f"{left_pct}% left" } else { "".to_string() };
+    model_lbl := ui_transcript::pretty_model(&app.model);
 
-    mut mw := w.label_width(&app.model, 13.0, 480.0) ?? 0;
+    mut mw := w.label_width(&model_lbl, 13.0, 480.0) ?? 0;
     mut ew := w.label_width(&app.effort, 13.0, 480.0) ?? 0;
     mut sw: i64 = 0;
     if app.fast_offered || app.ultrafast_offered || app.fast || app.ultrafast { sw = w.label_width(speed, 13.0, 480.0) ?? 0; }
@@ -454,7 +457,7 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
 
     mut cx := x0;
     if mw > 0 {
-        hits.model = config_item(w, cx, y, mw, &app.model, &app.model, 0xd6cad0);
+        hits.model = config_item(w, cx, y, mw, &model_lbl, &app.model, 0xd6cad0);
         cx += mw + gap;
     }
     if ew > 0 {

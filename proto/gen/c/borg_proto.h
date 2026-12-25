@@ -635,10 +635,10 @@ static inline BorgMarkdown borg_render_block_markdown(BorgRenderBlock r) { BorgM
 static inline BorgMarkdownBuilder borg_render_block_init_markdown(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 0u); BorgMarkdownBuilder x = {borg_wr_struct(b.s, 0u, 0, 2)}; return x; }
 static inline bool borg_render_block_has_markdown(BorgRenderBlock r) { return borg_render_block_which(r) == 0 && borg_rd_has(r.s, 0u); }
 static inline BorgThinking borg_render_block_thinking(BorgRenderBlock r) { BorgThinking x = {borg_rd_struct(r.s, 0u)}; if (!(borg_render_block_which(r) == 1)) x.s.data_words = x.s.ptr_count = 0; return x; }
-static inline BorgThinkingBuilder borg_render_block_init_thinking(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 1u); BorgThinkingBuilder x = {borg_wr_struct(b.s, 0u, 1, 1)}; return x; }
+static inline BorgThinkingBuilder borg_render_block_init_thinking(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 1u); BorgThinkingBuilder x = {borg_wr_struct(b.s, 0u, 1, 2)}; return x; }
 static inline bool borg_render_block_has_thinking(BorgRenderBlock r) { return borg_render_block_which(r) == 1 && borg_rd_has(r.s, 0u); }
 static inline BorgToolCallCard borg_render_block_tool_call_card(BorgRenderBlock r) { BorgToolCallCard x = {borg_rd_struct(r.s, 0u)}; if (!(borg_render_block_which(r) == 2)) x.s.data_words = x.s.ptr_count = 0; return x; }
-static inline BorgToolCallCardBuilder borg_render_block_init_tool_call_card(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 2u); BorgToolCallCardBuilder x = {borg_wr_struct(b.s, 0u, 2, 5)}; return x; }
+static inline BorgToolCallCardBuilder borg_render_block_init_tool_call_card(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 2u); BorgToolCallCardBuilder x = {borg_wr_struct(b.s, 0u, 2, 6)}; return x; }
 static inline bool borg_render_block_has_tool_call_card(BorgRenderBlock r) { return borg_render_block_which(r) == 2 && borg_rd_has(r.s, 0u); }
 static inline BorgDiffHunk borg_render_block_diff_hunk(BorgRenderBlock r) { BorgDiffHunk x = {borg_rd_struct(r.s, 0u)}; if (!(borg_render_block_which(r) == 3)) x.s.data_words = x.s.ptr_count = 0; return x; }
 static inline BorgDiffHunkBuilder borg_render_block_init_diff_hunk(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 3u); BorgDiffHunkBuilder x = {borg_wr_struct(b.s, 0u, 2, 3)}; return x; }
@@ -680,7 +680,7 @@ static inline bool borg_markdown_has_meta(BorgMarkdown r) { return borg_rd_has(r
 
 /* ---- Thinking */
 #define BORG_THINKING_DATA_WORDS 1u
-#define BORG_THINKING_POINTERS 1u
+#define BORG_THINKING_POINTERS 2u
 static inline BorgText borg_thinking_text(BorgThinking r) { return borg_rd_text(r.s, 0u); }
 static inline void borg_thinking_set_text(BorgThinkingBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 0u, p, n); }
 static inline bool borg_thinking_has_text(BorgThinking r) { return borg_rd_has(r.s, 0u); }
@@ -690,10 +690,13 @@ static inline bool borg_thinking_has_duration_ms(BorgThinking r) { return borg_r
 static inline void borg_thinking_set_has_duration_ms(BorgThinkingBuilder b, bool v) { borg_wr_bool(b.s, 1u, v); }
 static inline uint32_t borg_thinking_duration_ms(BorgThinking r) { return (uint32_t)(borg_rd_u32(r.s, 4u)); }
 static inline void borg_thinking_set_duration_ms(BorgThinkingBuilder b, uint32_t v) { borg_wr_u32(b.s, 4u, (uint32_t)((uint32_t)v)); }
+static inline BorgText borg_thinking_meta(BorgThinking r) { return borg_rd_text(r.s, 1u); }
+static inline void borg_thinking_set_meta(BorgThinkingBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 1u, p, n); }
+static inline bool borg_thinking_has_meta(BorgThinking r) { return borg_rd_has(r.s, 1u); }
 
 /* ---- ToolCallCard */
 #define BORG_TOOL_CALL_CARD_DATA_WORDS 2u
-#define BORG_TOOL_CALL_CARD_POINTERS 5u
+#define BORG_TOOL_CALL_CARD_POINTERS 6u
 static inline BorgText borg_tool_call_card_call_id(BorgToolCallCard r) { return borg_rd_text(r.s, 0u); }
 static inline void borg_tool_call_card_set_call_id(BorgToolCallCardBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 0u, p, n); }
 static inline bool borg_tool_call_card_has_call_id(BorgToolCallCard r) { return borg_rd_has(r.s, 0u); }
@@ -719,6 +722,9 @@ static inline bool borg_tool_call_card_has_duration_ms(BorgToolCallCard r) { ret
 static inline void borg_tool_call_card_set_has_duration_ms(BorgToolCallCardBuilder b, bool v) { borg_wr_bool(b.s, 17u, v); }
 static inline uint32_t borg_tool_call_card_duration_ms(BorgToolCallCard r) { return (uint32_t)(borg_rd_u32(r.s, 8u)); }
 static inline void borg_tool_call_card_set_duration_ms(BorgToolCallCardBuilder b, uint32_t v) { borg_wr_u32(b.s, 8u, (uint32_t)((uint32_t)v)); }
+static inline BorgText borg_tool_call_card_meta(BorgToolCallCard r) { return borg_rd_text(r.s, 5u); }
+static inline void borg_tool_call_card_set_meta(BorgToolCallCardBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 5u, p, n); }
+static inline bool borg_tool_call_card_has_meta(BorgToolCallCard r) { return borg_rd_has(r.s, 5u); }
 
 /* ---- DiffHunk */
 #define BORG_DIFF_HUNK_DATA_WORDS 2u
@@ -1491,10 +1497,10 @@ static inline void borg_welcome_set_resume_token(BorgWelcomeBuilder b, const uin
 static inline bool borg_welcome_has_resume_token(BorgWelcome r) { return borg_rd_has(r.s, 2u); }
 
 /* ---- SessionSummary (kind 65, l2BgSummary) */
-#define BORG_SESSION_SUMMARY_DATA_WORDS 3u
-#define BORG_SESSION_SUMMARY_POINTERS 5u
+#define BORG_SESSION_SUMMARY_DATA_WORDS 4u
+#define BORG_SESSION_SUMMARY_POINTERS 8u
 static inline BorgSessionSummary borg_session_summary_root(const BorgMsg *m) { BorgSessionSummary r = {borg_msg_root(m)}; return r; }
-static inline BorgSessionSummaryBuilder borg_session_summary_init_root(BorgBuilder *b) { BorgSessionSummaryBuilder r = {borg_builder_root(b, 3, 5)}; return r; }
+static inline BorgSessionSummaryBuilder borg_session_summary_init_root(BorgBuilder *b) { BorgSessionSummaryBuilder r = {borg_builder_root(b, 4, 8)}; return r; }
 static inline BorgData borg_session_summary_session_id(BorgSessionSummary r) { return borg_rd_data(r.s, 0u); }
 static inline void borg_session_summary_set_session_id(BorgSessionSummaryBuilder b, const uint8_t *p, size_t n) { borg_wr_data(b.s, 0u, p, n); }
 static inline bool borg_session_summary_has_session_id(BorgSessionSummary r) { return borg_rd_has(r.s, 0u); }
@@ -1520,6 +1526,19 @@ static inline bool borg_session_summary_has_cwd(BorgSessionSummary r) { return b
 static inline BorgText borg_session_summary_model(BorgSessionSummary r) { return borg_rd_text(r.s, 4u); }
 static inline void borg_session_summary_set_model(BorgSessionSummaryBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 4u, p, n); }
 static inline bool borg_session_summary_has_model(BorgSessionSummary r) { return borg_rd_has(r.s, 4u); }
+static inline BorgText borg_session_summary_latest_text(BorgSessionSummary r) { return borg_rd_text(r.s, 5u); }
+static inline void borg_session_summary_set_latest_text(BorgSessionSummaryBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 5u, p, n); }
+static inline bool borg_session_summary_has_latest_text(BorgSessionSummary r) { return borg_rd_has(r.s, 5u); }
+static inline bool borg_session_summary_latest_from_user(BorgSessionSummary r) { return borg_rd_bool(r.s, 129u); }
+static inline void borg_session_summary_set_latest_from_user(BorgSessionSummaryBuilder b, bool v) { borg_wr_bool(b.s, 129u, v); }
+static inline uint64_t borg_session_summary_turn_at_ms(BorgSessionSummary r) { return (uint64_t)(borg_rd_u64(r.s, 24u)); }
+static inline void borg_session_summary_set_turn_at_ms(BorgSessionSummaryBuilder b, uint64_t v) { borg_wr_u64(b.s, 24u, (uint64_t)((uint64_t)v)); }
+static inline BorgText borg_session_summary_effort(BorgSessionSummary r) { return borg_rd_text(r.s, 6u); }
+static inline void borg_session_summary_set_effort(BorgSessionSummaryBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 6u, p, n); }
+static inline bool borg_session_summary_has_effort(BorgSessionSummary r) { return borg_rd_has(r.s, 6u); }
+static inline BorgText borg_session_summary_speed(BorgSessionSummary r) { return borg_rd_text(r.s, 7u); }
+static inline void borg_session_summary_set_speed(BorgSessionSummaryBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 7u, p, n); }
+static inline bool borg_session_summary_has_speed(BorgSessionSummary r) { return borg_rd_has(r.s, 7u); }
 
 /* ---- RenderBlockDelta (kind 66, l1Focused) */
 #define BORG_RENDER_BLOCK_DELTA_DATA_WORDS 3u

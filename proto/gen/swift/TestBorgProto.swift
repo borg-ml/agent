@@ -103,6 +103,7 @@ func dumpThinking(_ r: Thinking) -> String {
     out.append("\"collapsed\":" + String(r.collapsed))
     out.append("\"hasDurationMs\":" + String(r.hasDurationMs))
     out.append("\"durationMs\":" + String(r.durationMs))
+    out.append("\"meta\":" + (r.hasMeta ? js(r.meta) : "null"))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpToolCallCard(_ r: ToolCallCard) -> String {
@@ -117,6 +118,7 @@ func dumpToolCallCard(_ r: ToolCallCard) -> String {
     out.append("\"exitCode\":" + String(r.exitCode))
     out.append("\"hasDurationMs\":" + String(r.hasDurationMs))
     out.append("\"durationMs\":" + String(r.durationMs))
+    out.append("\"meta\":" + (r.hasMeta ? js(r.meta) : "null"))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpDiffHunk(_ r: DiffHunk) -> String {
@@ -507,6 +509,11 @@ func dumpSessionSummary(_ r: SessionSummary) -> String {
     out.append("\"preview\":" + (r.hasPreview ? js(r.preview) : "null"))
     out.append("\"cwd\":" + (r.hasCwd ? js(r.cwd) : "null"))
     out.append("\"model\":" + (r.hasModel ? js(r.model) : "null"))
+    out.append("\"latestText\":" + (r.hasLatestText ? js(r.latestText) : "null"))
+    out.append("\"latestFromUser\":" + String(r.latestFromUser))
+    out.append("\"turnAtMs\":" + String(r.turnAtMs))
+    out.append("\"effort\":" + (r.hasEffort ? js(r.effort) : "null"))
+    out.append("\"speed\":" + (r.hasSpeed ? js(r.speed) : "null"))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpRenderBlockDelta(_ r: RenderBlockDelta) -> String {
@@ -1033,7 +1040,12 @@ let VECTORS: [Vector] = [
         try r.setPendingApprovals(63528)
         try r.setArchived(true)
         try r.setCwd("cwd \u{fc}\u{2713}\u{1f680} #398\u{a}\"q\"\\")
-    }, json: "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u{fc}\u{2713}\u{1f680} #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u{fc}\u{2713}\u{1f680} #398\\n\\\"q\\\"\\\\\",\"model\":null}"),
+        try r.setLatestText("latestText \u{fc}\u{2713}\u{1f680} #661\u{a}\"q\"\\")
+        try r.setLatestFromUser(true)
+        try r.setTurnAtMs(17293822569525851514)
+        try r.setEffort("effort \u{fc}\u{2713}\u{1f680} #749\u{a}\"q\"\\")
+        try r.setSpeed("speed \u{fc}\u{2713}\u{1f680} #856\u{a}\"q\"\\")
+    }, json: "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u{fc}\u{2713}\u{1f680} #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u{fc}\u{2713}\u{1f680} #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText \u{fc}\u{2713}\u{1f680} #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort \u{fc}\u{2713}\u{1f680} #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed \u{fc}\u{2713}\u{1f680} #856\\n\\\"q\\\"\\\\\"}"),
     Vector(name: "RenderBlockDelta", kind: 66, build: { b in
         let r = try RenderBlockDeltaBuilder.initRoot(b)
         try r.setSessionId(hex("f0153a5f84a9cef3183d6287acd1f61b"))
@@ -1068,10 +1080,11 @@ let VECTORS: [Vector] = [
                 try s2.setCollapsed(true)
                 try s2.setHasDurationMs(true)
                 try s2.setDurationMs(2504437774)
+                try s2.setMeta("meta \u{fc}\u{2713}\u{1f680} #125\u{a}\"q\"\\")
             }
         }
         try r.setCreatedAtMs(17293822570103071209)
-    }, json: "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}},\"createdAtMs\":17293822570103071209}"),
+    }, json: "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774,\"meta\":\"meta \u{fc}\u{2713}\u{1f680} #125\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570103071209}"),
     Vector(name: "SnapshotBegin", kind: 68, build: { b in
         let r = try SnapshotBeginBuilder.initRoot(b)
         try r.setSessionId(hex("01264b7095badf04294e7398bde2072c"))
@@ -1267,10 +1280,11 @@ let VECTORS: [Vector] = [
                 try s2.setCollapsed(false)
                 try s2.setHasDurationMs(true)
                 try s2.setDurationMs(3250721236)
+                try s2.setMeta("meta \u{fc}\u{2713}\u{1f680} #525\u{a}\"q\"\\")
             }
         }
         try r.setCreatedAtMs(17293822573109730440)
-    }, json: "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}},\"createdAtMs\":17293822573109730440}"),
+    }, json: "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236,\"meta\":\"meta \u{fc}\u{2713}\u{1f680} #525\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822573109730440}"),
     Vector(name: "RenderBlockCommit.toolCallCard", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("3d6287acd1f61b40658aafd4f91e4368"))
@@ -1290,10 +1304,11 @@ let VECTORS: [Vector] = [
                 try s2.setExitCode(-840222307)
                 try s2.setHasDurationMs(true)
                 try s2.setDurationMs(3462057998)
+                try s2.setMeta("meta \u{fc}\u{2713}\u{1f680} #273\u{a}\"q\"\\")
             }
         }
         try r.setCreatedAtMs(17293822573252341633)
-    }, json: "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \u{fc}\u{2713}\u{1f680} #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \u{fc}\u{2713}\u{1f680} #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \u{fc}\u{2713}\u{1f680} #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \u{fc}\u{2713}\u{1f680} #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}},\"createdAtMs\":17293822573252341633}"),
+    }, json: "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \u{fc}\u{2713}\u{1f680} #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \u{fc}\u{2713}\u{1f680} #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \u{fc}\u{2713}\u{1f680} #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \u{fc}\u{2713}\u{1f680} #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998,\"meta\":\"meta \u{fc}\u{2713}\u{1f680} #273\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822573252341633}"),
     Vector(name: "RenderBlockCommit.diffHunk", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("54799ec3e80d32577ca1c6eb10355a7f"))

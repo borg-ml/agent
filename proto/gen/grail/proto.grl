@@ -1450,10 +1450,10 @@ fn struct_desc(d: u64) -> StructDesc {
         return sd(0, 2, false, 0, 2);
     }
     if d == 2 {
-        return sd(1, 1, false, 0, 1);
+        return sd(1, 2, false, 0, 2);
     }
     if d == 3 {
-        return sd(2, 5, false, 0, 5);
+        return sd(2, 6, false, 0, 6);
     }
     if d == 4 {
         return sd(2, 3, false, 0, 3);
@@ -1588,7 +1588,7 @@ fn struct_desc(d: u64) -> StructDesc {
         return sd(3, 3, false, 0, 3);
     }
     if d == 48 {
-        return sd(3, 5, false, 0, 5);
+        return sd(4, 8, false, 0, 8);
     }
     if d == 49 {
         return sd(3, 3, false, 0, 3);
@@ -1692,6 +1692,9 @@ fn field_desc(d: u64, k: u64) -> FieldDesc {
         if k == 0 {
             return fd(1, 0, 65535, 0, 0, 60000, 0, 0, 0, 0);
         }
+        if k == 1 {
+            return fd(1, 1, 65535, 1, 0, 128, 0, 0, 0, 0);
+        }
     }
     if d == 3 {
         if k == 0 {
@@ -1708,6 +1711,9 @@ fn field_desc(d: u64, k: u64) -> FieldDesc {
         }
         if k == 4 {
             return fd(1, 1, 65535, 4, 0, 16384, 0, 0, 0, 0);
+        }
+        if k == 5 {
+            return fd(1, 1, 65535, 5, 0, 128, 0, 0, 0, 0);
         }
     }
     if d == 4 {
@@ -2204,6 +2210,15 @@ fn field_desc(d: u64, k: u64) -> FieldDesc {
         }
         if k == 4 {
             return fd(1, 1, 65535, 4, 0, 64, 0, 0, 0, 0);
+        }
+        if k == 5 {
+            return fd(1, 1, 65535, 5, 0, 512, 0, 0, 0, 0);
+        }
+        if k == 6 {
+            return fd(1, 1, 65535, 6, 0, 32, 0, 0, 0, 0);
+        }
+        if k == 7 {
+            return fd(1, 1, 65535, 7, 0, 32, 0, 0, 0, 0);
         }
     }
     if d == 49 {
@@ -2729,12 +2744,12 @@ impl RenderBlockBuilder {
     }
     pub fn init_thinking(&self, b: &mut Builder) -> Status!ThinkingBuilder {
         self.s.set_u16(b, 0, 1)?;
-        c := self.s.init_struct(b, 0, 1, 1)?;
+        c := self.s.init_struct(b, 0, 1, 2)?;
         return ThinkingBuilder { s: c };
     }
     pub fn init_tool_call_card(&self, b: &mut Builder) -> Status!ToolCallCardBuilder {
         self.s.set_u16(b, 0, 2)?;
-        c := self.s.init_struct(b, 0, 2, 5)?;
+        c := self.s.init_struct(b, 0, 2, 6)?;
         return ToolCallCardBuilder { s: c };
     }
     pub fn init_diff_hunk(&self, b: &mut Builder) -> Status!DiffHunkBuilder {
@@ -2847,6 +2862,15 @@ impl<a> Thinking<a> {
     pub fn duration_ms(&self) -> u32 {
         return self.s.read_u32(4).wrap_u32();
     }
+    pub fn has_meta(&self) -> bool {
+        return self.s.has(1);
+    }
+    pub fn meta(&self) -> &a str {
+        return self.s.text(1);
+    }
+    pub fn meta_bytes(&self) -> &a [u8] {
+        return self.s.text_bytes(1);
+    }
 }
 
 $copy pub struct ThinkingBuilder {
@@ -2865,6 +2889,9 @@ impl ThinkingBuilder {
     }
     pub fn set_duration_ms(&self, b: &mut Builder, v: u32) -> Status!() {
         return self.s.set_u32(b, 4, v.u64());
+    }
+    pub fn set_meta(&self, b: &mut Builder, v: &[u8]) -> Status!() {
+        return self.s.set_text(b, 1, v);
     }
 }
 
@@ -2934,6 +2961,15 @@ impl<a> ToolCallCard<a> {
     pub fn duration_ms(&self) -> u32 {
         return self.s.read_u32(8).wrap_u32();
     }
+    pub fn has_meta(&self) -> bool {
+        return self.s.has(5);
+    }
+    pub fn meta(&self) -> &a str {
+        return self.s.text(5);
+    }
+    pub fn meta_bytes(&self) -> &a [u8] {
+        return self.s.text_bytes(5);
+    }
 }
 
 $copy pub struct ToolCallCardBuilder {
@@ -2970,6 +3006,9 @@ impl ToolCallCardBuilder {
     }
     pub fn set_duration_ms(&self, b: &mut Builder, v: u32) -> Status!() {
         return self.s.set_u32(b, 8, v.u64());
+    }
+    pub fn set_meta(&self, b: &mut Builder, v: &[u8]) -> Status!() {
+        return self.s.set_text(b, 5, v);
     }
 }
 
@@ -5812,6 +5851,39 @@ impl<a> SessionSummary<a> {
     pub fn model_bytes(&self) -> &a [u8] {
         return self.s.text_bytes(4);
     }
+    pub fn has_latest_text(&self) -> bool {
+        return self.s.has(5);
+    }
+    pub fn latest_text(&self) -> &a str {
+        return self.s.text(5);
+    }
+    pub fn latest_text_bytes(&self) -> &a [u8] {
+        return self.s.text_bytes(5);
+    }
+    pub fn latest_from_user(&self) -> bool {
+        return self.s.read_bool(129);
+    }
+    pub fn turn_at_ms(&self) -> u64 {
+        return self.s.read_u64(24);
+    }
+    pub fn has_effort(&self) -> bool {
+        return self.s.has(6);
+    }
+    pub fn effort(&self) -> &a str {
+        return self.s.text(6);
+    }
+    pub fn effort_bytes(&self) -> &a [u8] {
+        return self.s.text_bytes(6);
+    }
+    pub fn has_speed(&self) -> bool {
+        return self.s.has(7);
+    }
+    pub fn speed(&self) -> &a str {
+        return self.s.text(7);
+    }
+    pub fn speed_bytes(&self) -> &a [u8] {
+        return self.s.text_bytes(7);
+    }
 }
 
 $copy pub struct SessionSummaryBuilder {
@@ -5820,7 +5892,7 @@ $copy pub struct SessionSummaryBuilder {
 
 impl SessionSummaryBuilder {
     pub fn init_root(b: &mut Builder) -> Status!SessionSummaryBuilder {
-        r := b.root(3, 5)?;
+        r := b.root(4, 8)?;
         return SessionSummaryBuilder { s: r };
     }
     pub fn set_session_id(&self, b: &mut Builder, v: &[u8]) -> Status!() {
@@ -5852,6 +5924,21 @@ impl SessionSummaryBuilder {
     }
     pub fn set_model(&self, b: &mut Builder, v: &[u8]) -> Status!() {
         return self.s.set_text(b, 4, v);
+    }
+    pub fn set_latest_text(&self, b: &mut Builder, v: &[u8]) -> Status!() {
+        return self.s.set_text(b, 5, v);
+    }
+    pub fn set_latest_from_user(&self, b: &mut Builder, v: bool) -> Status!() {
+        return self.s.set_bool(b, 129, v);
+    }
+    pub fn set_turn_at_ms(&self, b: &mut Builder, v: u64) -> Status!() {
+        return self.s.set_u64(b, 24, v);
+    }
+    pub fn set_effort(&self, b: &mut Builder, v: &[u8]) -> Status!() {
+        return self.s.set_text(b, 6, v);
+    }
+    pub fn set_speed(&self, b: &mut Builder, v: &[u8]) -> Status!() {
+        return self.s.set_text(b, 7, v);
     }
 }
 

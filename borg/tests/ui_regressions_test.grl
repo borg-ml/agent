@@ -397,6 +397,18 @@ fn test_image_cache_generation_and_retry() {
     println("  ok test_image_cache_generation_and_retry");
 }
 
+fn test_pretty_model_and_dates() {
+    assert_true(ui_transcript::pretty_model("claude-opus-5-6") == "Opus 5.6", "pretty opus");
+    assert_true(ui_transcript::pretty_model("claude-sonnet-5-6") == "Sonnet 5.6", "pretty sonnet");
+    assert_true(ui_transcript::pretty_model("gemini-4-neon") == "Gemini 4 Neon", "pretty gemini");
+    assert_true(ui_transcript::pretty_model("gpt-6.3-astra") == "GPT-6.3 Astra", "pretty gpt");
+    assert_true(ui_transcript::pretty_model("opencode-go/deepseek-v4.1-flash") == "DeepSeek V4.1 Flash", "pretty deepseek");
+    assert_true(ui_transcript::pretty_model("mistral-vibe/mistral-large-4-0") == "Mistral Large 4", "pretty mistral");
+    assert_true(ui_transcript::pretty_meta("claude-opus-5-6 high fast") == "Opus 5.6 high fast", "pretty meta");
+    assert_true(ui_transcript::format_date_divider(1766620800000, 0) == "Thu 25 Dec", "date divider");
+    println("  ok test_pretty_model_and_dates");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
@@ -407,5 +419,6 @@ fn main() {
     test_short_cwd_remote_homes();
     test_multi_image_upload_queue();
     test_image_cache_generation_and_retry();
+    test_pretty_model_and_dates();
     println("ui_regressions_test: all passed");
 }

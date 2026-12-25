@@ -1767,6 +1767,9 @@ struct Turn {
     phase: Phase,
     // True when this turn was initiated directly by a human prompt (not spawn_agent / team_message).
     user_direct: bool,
+    // Frozen `model effort [speed]` attribution captured when this turn started.
+    meta: string = "".to_string(),
+    meta_stamped: bool = false,
     stream: []prov_router::TurnStream,
     family: prov_router::Family,
     text_block: u64,
@@ -2005,6 +2008,12 @@ struct Session {
     // The last reply read back from the journal, and whether the journal was read for it.
     saved_reply: string,
     preview_loaded: bool,
+    // Latest user or assistant text & timestamp pushed on SessionSummary for live list rows.
+    latest_text: string = "".to_string(),
+    latest_from_user: bool = false,
+    turn_at_ms: u64 = 0,
+    title_frozen: bool = false,
+    summary_pushed_ms: u64 = 0,
     // Team path (`/root/...`) once the session is part of a subagent team, else "".
     agent: string,
     // The parent session's raw id for a spawned subagent, else empty.
@@ -2126,6 +2135,25 @@ fn enc_summary(s: &Session) -> borg_proto::Status![]u8 {
     }
     m.set_cwd(&mut b, &trunc_text(s.cwd.bytes(), 1000))?;
     m.set_model(&mut b, &trunc_text(s.model.bytes(), 60))?;
+    if s.latest_text.len() > 0 {
+        m.set_latest_text(&mut b, &trunc_text(s.latest_text.bytes(), 500))?;
+    } else if s.last_text.len() > 0 {
+        m.set_latest_text(&mut b, &trunc_text(s.last_text.bytes(), 500))?;
+    } else if s.saved_reply.len() > 0 {
+        m.set_latest_text(&mut b, &trunc_text(s.saved_reply.bytes(), 500))?;
+    } else if s.preview.len() > 0 {
+        m.set_latest_text(&mut b, &trunc_text(s.preview.bytes(), 500))?;
+    }
+    m.set_latest_from_user(&mut b, s.latest_from_user)?;
+    m.set_turn_at_ms(&mut b, if s.turn_at_ms > 0 { s.turn_at_ms } else { s.updated_ms })?;
+    if s.effort.len() > 0 {
+        m.set_effort(&mut b, &trunc_text(s.effort.bytes(), 30))?;
+    }
+    (_, _, offers_fast, offers_ultrafast) := model_offers(s.provider.bytes(), s.model.bytes());
+    spd := if s.ultrafast && offers_ultrafast { "ultrafast" } else if (s.fast || s.ultrafast) && offers_fast { "fast" } else { "" };
+    if spd.len() > 0 {
+        m.set_speed(&mut b, spd.bytes())?;
+    }
     b.finish(kind_u(.SessionSummary))?;
     own(b.bytes())
 }
@@ -4036,6 +4064,9 @@ impl Daemon {
         head := info.head_seq.u64();
         mut prompt := "".to_string();
         mut reply := "".to_string();
+        mut latest := "".to_string();
+        mut latest_user := false;
+        mut latest_ts: u64 = 0;
         for window in []u64[128, 2048, 16384] {
             from: u64 = if head > window { head - window } else { 0 };
             blocks := rt_durable::read_blocks(&self.store, &sid, borg_types::Seq(from)) ?? return;
@@ -4045,12 +4076,24 @@ impl Daemon {
                 match &blocks[k].block {
                     .Notice(nb) => {
                         if (prompt.len() == 0) && (nb.code == "user_prompt") {
-                            prompt = trunc_text(nb.text.bytes().trim(), PREVIEW_CHARS).to_text_lossy();
+                            txt := trunc_text(nb.text.bytes().trim(), PREVIEW_CHARS).to_text_lossy();
+                            prompt = txt.bytes().to_text_lossy();
+                            if (latest.len() == 0) && (txt.len() > 0) {
+                                latest = txt;
+                                latest_user = true;
+                                latest_ts = blocks[k].created_ms;
+                            }
                         }
                     },
                     .Markdown(m) => {
                         if reply.len() == 0 {
-                            reply = trunc_text(m.text.bytes().trim(), REPLY_CHARS).to_text_lossy();
+                            txt := trunc_text(m.text.bytes().trim(), REPLY_CHARS).to_text_lossy();
+                            reply = txt.bytes().to_text_lossy();
+                            if (latest.len() == 0) && (txt.len() > 0) {
+                                latest = txt;
+                                latest_user = false;
+                                latest_ts = blocks[k].created_ms;
+                            }
                         }
                     },
                     _ => {}
@@ -4064,6 +4107,11 @@ impl Daemon {
             self.sessions[si].preview = prompt;
         }
         self.sessions[si].saved_reply = reply;
+        if (self.sessions[si].latest_text.len() == 0) && (latest.len() > 0) {
+            self.sessions[si].latest_text = latest;
+            self.sessions[si].latest_from_user = latest_user;
+            if latest_ts > 0 { self.sessions[si].turn_at_ms = latest_ts; }
+        }
     }
 
     fn ensure_turn_state(&mut self, si: u64) {
@@ -4215,6 +4263,11 @@ impl Daemon {
             preview: "".to_string(),
             saved_reply: "".to_string(),
             preview_loaded: false,
+            latest_text: "".to_string(),
+            latest_from_user: false,
+            turn_at_ms: info.updated_ms,
+            title_frozen: info.title_frozen,
+            summary_pushed_ms: 0,
             agent: if info.parent != None { info.team_path.bytes().to_text_lossy() } else { "".to_string() },
             parent: match &info.parent { Some(p) => p.uuid.as_slice().to_vec(), None => []u8() },
             last_text: "".to_string(),
@@ -6826,6 +6879,7 @@ impl Daemon {
                 if self.sessions[si].parent.len() > 0 {
                     continue;
                 }
+                self.load_preview(si);
                 summary := enc_summary(&self.sessions[si]) ?? []u8();
                 self.send(i, .SessionSummary, summary);
             }
@@ -7027,6 +7081,7 @@ impl Daemon {
                 if self.sessions[si].parent.len() > 0 {
                     continue;
                 }
+                self.load_preview(si);
                 summary := enc_summary(&self.sessions[si]) ?? []u8();
                 self.send(i, .SessionSummary, summary);
             }
@@ -7307,6 +7362,7 @@ impl Daemon {
         }
         if m.has_title() {
             self.sessions[si].title = m.title_bytes().to_text_lossy();
+            self.sessions[si].title_frozen = true;
             self.store.set_session_title(&sid, m.title(), true) ?? 0;
         }
         if m.has_archived() {
@@ -7396,13 +7452,21 @@ impl Daemon {
     // to finish instead of cancelling an in-flight ACP prompt or HTTP stream.
     // `shown`, when non-empty, is the transcript notice text in place of `text`.
     fn submit_message_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, blobs: &[string], emit_blocks: bool, code: &[u8], shown: &[u8], team_msg_id: &[u8]) {
-        self.sessions[si].preview = trunc_text(text, PREVIEW_CHARS).to_text_lossy();
-        if (code == b"user_prompt") && ((self.sessions[si].title.len() == 0) || (self.sessions[si].title == "New session")) {
+        prev_txt := trunc_text(text.trim(), PREVIEW_CHARS).to_text_lossy();
+        self.sessions[si].preview = prev_txt.bytes().to_text_lossy();
+        if (code == b"user_prompt") && (prev_txt.len() > 0) {
+            self.sessions[si].latest_text = prev_txt;
+            self.sessions[si].latest_from_user = true;
+            self.sessions[si].turn_at_ms = wall_ms();
+        }
+        cur_t := self.sessions[si].title.bytes().to_lower();
+        weak_t := (cur_t.len() == 0) || (cur_t == b"new session") || (cur_t == b"hi") || (cur_t == b"hello") || (cur_t == b"hey") || (cur_t == b"yo") || (cur_t == b"test");
+        if (code == b"user_prompt") && !self.sessions[si].title_frozen && weak_t {
             mut first := text.trim();
             if Some(nl) := first.find("\n") {
                 first = first[0..nl].trim();
             }
-            if first.len() > 0 {
+            if (first.len() > 0) && ((cur_t.len() == 0) || (cur_t == b"new session") || (first.len() >= 8)) {
                 t := trunc_text(first, 64).to_text_lossy();
                 self.sessions[si].title = t.bytes().to_text_lossy();
                 sid := self.sessions[si].sid;
@@ -7410,8 +7474,10 @@ impl Daemon {
                     Ok(n) => { _ := n; },
                     Err(e) => { _ := e; }
                 }
-                self.broadcast_summary(si);
             }
+        }
+        if code == b"user_prompt" {
+            self.broadcast_summary(si);
         }
         turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
         is_team := (team_msg_id.len() > 0) || (code == b"peer_message") || (code == b"team_message");
@@ -8013,6 +8079,8 @@ impl Daemon {
         self.sessions[si].turn.active = true;
         self.sessions[si].turn.id = id;
         self.sessions[si].turn.user_direct = user_direct;
+        self.sessions[si].turn.meta = self.assistant_meta(si);
+        self.sessions[si].turn.meta_stamped = false;
         self.sessions[si].turn.last_user_visible_ms = mono_ms();
         self.sessions[si].interrupted_by_parent = false;
         if self.sessions[si].last_text.len() > 0 {
@@ -8619,6 +8687,35 @@ impl Daemon {
     }
 
     // Display metadata stamped onto assistant messages: model, effort, and non-standard priority tier.
+    fn frozen_turn_meta(&self, si: u64) -> string {
+        if self.sessions[si].turn.meta.len() > 0 {
+            return self.sessions[si].turn.meta.bytes().to_text_lossy();
+        }
+        self.assistant_meta(si)
+    }
+
+    fn take_first_turn_meta(&mut self, si: u64) -> string {
+        if self.sessions[si].turn.meta_stamped {
+            return "".to_string();
+        }
+        self.sessions[si].turn.meta_stamped = true;
+        self.frozen_turn_meta(si)
+    }
+
+    fn push_live_reply(&mut self, si: u64, text: &[u8], force: bool) {
+        trimmed := text.trim();
+        if trimmed.len() == 0 { return; }
+        self.sessions[si].latest_text = trunc_text(trimmed, REPLY_CHARS).to_text_lossy();
+        self.sessions[si].latest_from_user = false;
+        now_w := wall_ms();
+        self.sessions[si].turn_at_ms = now_w;
+        now_m := mono_ms();
+        if force || (now_m >= self.sessions[si].summary_pushed_ms + 2000) {
+            self.sessions[si].summary_pushed_ms = now_m;
+            self.broadcast_summary(si);
+        }
+    }
+
     fn assistant_meta(&self, si: u64) -> string {
         s := &self.sessions[si];
         mut out := s.model.bytes().trim().to_text_lossy();
@@ -10657,8 +10754,10 @@ impl Daemon {
                 self.sessions[si].turn.last_text_delta_ms = mono_ms();
                 self.note_visible_text(si, t.bytes());
                 if self.sessions[si].turn.text_block == 0 {
-                    meta := self.assistant_meta(si);
+                    meta := self.frozen_turn_meta(si);
+                    self.sessions[si].turn.meta_stamped = true;
                     id := self.block_open(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: t.bytes().to_text_lossy(), meta }));
+                    self.push_live_reply(si, t.bytes(), false);
                     if Some(bi) := self.live_index(si, id) {
                         self.sessions[si].blocks[bi].from_stream = true;
                     }
@@ -10677,7 +10776,8 @@ impl Daemon {
                 turn := self.sessions[si].turn.id;
                 now := mono_ms();
                 if self.sessions[si].turn.thinking_block == 0 {
-                    id := self.block_open(si, turn, Block::Thinking(borg_types::ThinkingBlock { text: t.bytes().to_text_lossy(), collapsed: false, duration_ms: None }));
+                    tmeta := self.take_first_turn_meta(si);
+                    id := self.block_open(si, turn, Block::Thinking(borg_types::ThinkingBlock { text: t.bytes().to_text_lossy(), collapsed: false, duration_ms: None, meta: tmeta }));
                     self.sessions[si].turn.thinking_block = id;
                     self.sessions[si].turn.thinking_ms = now;
                 } else {
@@ -10797,7 +10897,8 @@ impl Daemon {
             self.block_commit(si, tid);
             self.sessions[si].turn.text_block = 0;
         }
-        message := Block::Markdown(borg_types::MarkdownBlock { text: text.to_text_lossy(), meta: self.assistant_meta(si) });
+        self.sessions[si].turn.meta_stamped = true;
+        message := Block::Markdown(borg_types::MarkdownBlock { text: text.to_text_lossy(), meta: self.frozen_turn_meta(si) });
         id := self.sessions[si].turn.thinking_block;
         mut before: ([]u8)? = None;
         if Some(bi) := self.live_index(si, id) {
@@ -10856,7 +10957,12 @@ impl Daemon {
             end = mono_ms();
         }
         dur := (end - self.sessions[si].turn.thinking_ms).min(u32::MAX.u64()).u32();
-        self.block_replace(si, id, Block::Thinking(borg_types::ThinkingBlock { text, collapsed: true, duration_ms: Some(dur) }));
+        mut prev_meta := "".to_string();
+        match &self.sessions[si].blocks[bi].block {
+            .Thinking(tb) => { prev_meta = tb.meta.bytes().to_text_lossy(); },
+            _ => {}
+        }
+        self.block_replace(si, id, Block::Thinking(borg_types::ThinkingBlock { text, collapsed: true, duration_ms: Some(dur), meta: prev_meta }));
         self.block_commit(si, id);
     }
 
@@ -10965,6 +11071,7 @@ impl Daemon {
             } else {
                 self.sessions[si].turn.text.bytes().to_text_lossy()
             };
+            self.push_live_reply(si, final_reply.bytes(), !with_calls);
             self.sessions[si].last_text = final_reply;
         }
         if with_calls {
@@ -12973,8 +13080,10 @@ impl Daemon {
                 }
             }
         }
-        meta := self.assistant_meta(si);
+        meta := self.frozen_turn_meta(si);
+        self.sessions[si].turn.meta_stamped = true;
         self.commit_new_at(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: text.to_text_lossy(), meta }), eff_id, created_ms_cap);
+        self.push_live_reply(si, text, false);
         if self.sessions[si].turn.phase == Phase::Acp {
             self.record(si, rt_context::ContextMessage::text(.Assistant, &text.to_text_lossy()));
         }
@@ -20765,6 +20874,7 @@ impl Daemon {
         } else {
             txt.bytes().to_text_lossy()
         };
+        self.push_live_reply(si, final_reply.bytes(), true);
         self.sessions[si].last_text = final_reply;
         self.record(si, rt_context::ContextMessage::text(.Assistant, &txt));
         self.sessions[si].turn.text = "".to_string();
@@ -29937,8 +30047,8 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
 fn clone_block(b: &Block) -> Block {
     match b {
         .Markdown(m) => Block::Markdown(borg_types::MarkdownBlock { text: m.text.bytes().to_text_lossy(), meta: m.meta.bytes().to_text_lossy() }),
-        .Thinking(t) => Block::Thinking(borg_types::ThinkingBlock { text: t.text.bytes().to_text_lossy(), collapsed: t.collapsed, duration_ms: opt_u32(&t.duration_ms) }),
-        .ToolCall(c) => Block::ToolCall(borg_types::ToolCallBlock { call_id: c.call_id.bytes().to_text_lossy(), tool_name: c.tool_name.bytes().to_text_lossy(), status: c.status, summary: c.summary.bytes().to_text_lossy(), input_preview: c.input_preview.bytes().to_text_lossy(), output_preview: c.output_preview.bytes().to_text_lossy(), exit_code: opt_i32(&c.exit_code), duration_ms: opt_u32(&c.duration_ms) }),
+        .Thinking(t) => Block::Thinking(borg_types::ThinkingBlock { text: t.text.bytes().to_text_lossy(), collapsed: t.collapsed, duration_ms: opt_u32(&t.duration_ms), meta: t.meta.bytes().to_text_lossy() }),
+        .ToolCall(c) => Block::ToolCall(borg_types::ToolCallBlock { call_id: c.call_id.bytes().to_text_lossy(), tool_name: c.tool_name.bytes().to_text_lossy(), status: c.status, summary: c.summary.bytes().to_text_lossy(), input_preview: c.input_preview.bytes().to_text_lossy(), output_preview: c.output_preview.bytes().to_text_lossy(), exit_code: opt_i32(&c.exit_code), duration_ms: opt_u32(&c.duration_ms), meta: c.meta.bytes().to_text_lossy() }),
         .ImageRef(im) => Block::ImageRef(borg_types::ImageRefBlock { blob_id: own(&im.blob_id), mime: im.mime.bytes().to_text_lossy(), width: im.width, height: im.height, byte_len: im.byte_len, alt: im.alt.bytes().to_text_lossy() }),
         .UndoCheckpoint(c) => Block::UndoCheckpoint(borg_types::UndoCheckpointBlock { checkpoint_id: own(&c.checkpoint_id), label: c.label.bytes().to_text_lossy(), created_at_ms: c.created_at_ms, files_changed: c.files_changed, can_redo: c.can_redo }),
         .Notice(n) => Block::Notice(borg_types::NoticeBlock { level: n.level, text: n.text.bytes().to_text_lossy(), code: n.code.bytes().to_text_lossy() }),

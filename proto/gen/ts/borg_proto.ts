@@ -1031,8 +1031,8 @@ export class StructListBuilder<T> {
 
 const D_RenderBlock: StructDesc = { name: "RenderBlock", dataWords: 1, ptrCount: 1, hasUnion: true, discOffset: 0, fields: [] };
 const D_Markdown: StructDesc = { name: "Markdown", dataWords: 0, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
-const D_Thinking: StructDesc = { name: "Thinking", dataWords: 1, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
-const D_ToolCallCard: StructDesc = { name: "ToolCallCard", dataWords: 2, ptrCount: 5, hasUnion: false, discOffset: 0, fields: [] };
+const D_Thinking: StructDesc = { name: "Thinking", dataWords: 1, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
+const D_ToolCallCard: StructDesc = { name: "ToolCallCard", dataWords: 2, ptrCount: 6, hasUnion: false, discOffset: 0, fields: [] };
 const D_DiffHunk: StructDesc = { name: "DiffHunk", dataWords: 2, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
 const D_ImageRef: StructDesc = { name: "ImageRef", dataWords: 2, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
 const D_ApprovalCard: StructDesc = { name: "ApprovalCard", dataWords: 2, ptrCount: 4, hasUnion: false, discOffset: 0, fields: [] };
@@ -1077,7 +1077,7 @@ const D_UnsubscribeSession: StructDesc = { name: "UnsubscribeSession", dataWords
 const D_SearchSessions: StructDesc = { name: "SearchSessions", dataWords: 1, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_TokenRefresh: StructDesc = { name: "TokenRefresh", dataWords: 0, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_Welcome: StructDesc = { name: "Welcome", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
-const D_SessionSummary: StructDesc = { name: "SessionSummary", dataWords: 3, ptrCount: 5, hasUnion: false, discOffset: 0, fields: [] };
+const D_SessionSummary: StructDesc = { name: "SessionSummary", dataWords: 4, ptrCount: 8, hasUnion: false, discOffset: 0, fields: [] };
 const D_RenderBlockDelta: StructDesc = { name: "RenderBlockDelta", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
 const D_RenderBlockCommit: StructDesc = { name: "RenderBlockCommit", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_SnapshotBegin: StructDesc = { name: "SnapshotBegin", dataWords: 4, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
@@ -1114,6 +1114,7 @@ D_Markdown.fields = [
 ];
 D_Thinking.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_ToolCallCard.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
@@ -1121,6 +1122,7 @@ D_ToolCallCard.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 2, minLen: 0, maxLen: 1024, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
   { kind: 1, flags: 1, disc: 65535, slot: 3, minLen: 0, maxLen: 8192, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
   { kind: 1, flags: 1, disc: 65535, slot: 4, minLen: 0, maxLen: 16384, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 1, disc: 65535, slot: 5, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_DiffHunk.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 1024, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
@@ -1345,6 +1347,9 @@ D_SessionSummary.fields = [
   { kind: 1, flags: 1, disc: 65535, slot: 2, minLen: 0, maxLen: 512, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
   { kind: 1, flags: 1, disc: 65535, slot: 3, minLen: 0, maxLen: 1024, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
   { kind: 1, flags: 1, disc: 65535, slot: 4, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 1, disc: 65535, slot: 5, minLen: 0, maxLen: 512, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 1, disc: 65535, slot: 6, minLen: 0, maxLen: 32, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 1, disc: 65535, slot: 7, minLen: 0, maxLen: 32, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_RenderBlockDelta.fields = [
   { kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: null },
@@ -1582,11 +1587,11 @@ export class RenderBlockBuilder {
   }
   initThinking(): ThinkingBuilder {
     this._s.setU16(0, 1);
-    return new ThinkingBuilder(this._s.initStruct(0, 1, 1));
+    return new ThinkingBuilder(this._s.initStruct(0, 1, 2));
   }
   initToolCallCard(): ToolCallCardBuilder {
     this._s.setU16(0, 2);
-    return new ToolCallCardBuilder(this._s.initStruct(0, 2, 5));
+    return new ToolCallCardBuilder(this._s.initStruct(0, 2, 6));
   }
   initDiffHunk(): DiffHunkBuilder {
     this._s.setU16(0, 3);
@@ -1691,6 +1696,15 @@ export class Thinking {
   get durationMs(): number {
     return this._s.u32(4);
   }
+  get hasMeta(): boolean {
+    return this._s.has(1);
+  }
+  get meta(): string {
+    return this._s.text(1);
+  }
+  get metaBytes(): Uint8Array {
+    return this._s.textBytes(1);
+  }
 }
 
 export class ThinkingBuilder {
@@ -1712,6 +1726,10 @@ export class ThinkingBuilder {
   }
   setDurationMs(v: number): this {
     this._s.setU32(4, v);
+    return this;
+  }
+  setMeta(v: string | Uint8Array): this {
+    this._s.setText(1, v);
     return this;
   }
 }
@@ -1782,6 +1800,15 @@ export class ToolCallCard {
   get durationMs(): number {
     return this._s.u32(8);
   }
+  get hasMeta(): boolean {
+    return this._s.has(5);
+  }
+  get meta(): string {
+    return this._s.text(5);
+  }
+  get metaBytes(): Uint8Array {
+    return this._s.textBytes(5);
+  }
 }
 
 export class ToolCallCardBuilder {
@@ -1827,6 +1854,10 @@ export class ToolCallCardBuilder {
   }
   setDurationMs(v: number): this {
     this._s.setU32(8, v);
+    return this;
+  }
+  setMeta(v: string | Uint8Array): this {
+    this._s.setText(5, v);
     return this;
   }
 }
@@ -4800,6 +4831,39 @@ export class SessionSummary {
   get modelBytes(): Uint8Array {
     return this._s.textBytes(4);
   }
+  get hasLatestText(): boolean {
+    return this._s.has(5);
+  }
+  get latestText(): string {
+    return this._s.text(5);
+  }
+  get latestTextBytes(): Uint8Array {
+    return this._s.textBytes(5);
+  }
+  get latestFromUser(): boolean {
+    return this._s.bool(129);
+  }
+  get turnAtMs(): bigint {
+    return this._s.u64(24);
+  }
+  get hasEffort(): boolean {
+    return this._s.has(6);
+  }
+  get effort(): string {
+    return this._s.text(6);
+  }
+  get effortBytes(): Uint8Array {
+    return this._s.textBytes(6);
+  }
+  get hasSpeed(): boolean {
+    return this._s.has(7);
+  }
+  get speed(): string {
+    return this._s.text(7);
+  }
+  get speedBytes(): Uint8Array {
+    return this._s.textBytes(7);
+  }
 }
 
 export class SessionSummaryBuilder {
@@ -4808,7 +4872,7 @@ export class SessionSummaryBuilder {
     this._s = s;
   }
   static initRoot(b: Builder): SessionSummaryBuilder {
-    return new SessionSummaryBuilder(b.root(3, 5));
+    return new SessionSummaryBuilder(b.root(4, 8));
   }
   setSessionId(v: Uint8Array): this {
     this._s.setData(0, v);
@@ -4848,6 +4912,26 @@ export class SessionSummaryBuilder {
   }
   setModel(v: string | Uint8Array): this {
     this._s.setText(4, v);
+    return this;
+  }
+  setLatestText(v: string | Uint8Array): this {
+    this._s.setText(5, v);
+    return this;
+  }
+  setLatestFromUser(v: boolean): this {
+    this._s.setBool(129, v);
+    return this;
+  }
+  setTurnAtMs(v: bigint): this {
+    this._s.setU64(24, v);
+    return this;
+  }
+  setEffort(v: string | Uint8Array): this {
+    this._s.setText(6, v);
+    return this;
+  }
+  setSpeed(v: string | Uint8Array): this {
+    this._s.setText(7, v);
     return this;
   }
 }

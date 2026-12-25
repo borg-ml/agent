@@ -666,16 +666,18 @@ static const BorgFieldDesc borg_markdown_fields[] = {
 const BorgStructDesc borg_markdown_desc = {"Markdown", 0, 2, 0, 0, 2, borg_markdown_fields};
 static const BorgFieldDesc borg_thinking_fields[] = {
     {1, 0, 65535, 0, 0, 60000, 0, 0, 0, NULL}, /* text */
+    {1, 1, 65535, 1, 0, 128, 0, 0, 0, NULL}, /* meta */
 };
-const BorgStructDesc borg_thinking_desc = {"Thinking", 1, 1, 0, 0, 1, borg_thinking_fields};
+const BorgStructDesc borg_thinking_desc = {"Thinking", 1, 2, 0, 0, 2, borg_thinking_fields};
 static const BorgFieldDesc borg_tool_call_card_fields[] = {
     {1, 0, 65535, 0, 0, 128, 0, 0, 0, NULL}, /* callId */
     {1, 0, 65535, 1, 0, 128, 0, 0, 0, NULL}, /* toolName */
     {1, 0, 65535, 2, 0, 1024, 0, 0, 0, NULL}, /* summary */
     {1, 1, 65535, 3, 0, 8192, 0, 0, 0, NULL}, /* inputPreview */
     {1, 1, 65535, 4, 0, 16384, 0, 0, 0, NULL}, /* outputPreview */
+    {1, 1, 65535, 5, 0, 128, 0, 0, 0, NULL}, /* meta */
 };
-const BorgStructDesc borg_tool_call_card_desc = {"ToolCallCard", 2, 5, 0, 0, 5, borg_tool_call_card_fields};
+const BorgStructDesc borg_tool_call_card_desc = {"ToolCallCard", 2, 6, 0, 0, 6, borg_tool_call_card_fields};
 static const BorgFieldDesc borg_diff_hunk_fields[] = {
     {1, 0, 65535, 0, 0, 1024, 0, 0, 0, NULL}, /* path */
     {1, 0, 65535, 1, 0, 32768, 0, 0, 0, NULL}, /* unified */
@@ -943,8 +945,11 @@ static const BorgFieldDesc borg_session_summary_fields[] = {
     {1, 1, 65535, 2, 0, 512, 0, 0, 0, NULL}, /* preview */
     {1, 1, 65535, 3, 0, 1024, 0, 0, 0, NULL}, /* cwd */
     {1, 1, 65535, 4, 0, 64, 0, 0, 0, NULL}, /* model */
+    {1, 1, 65535, 5, 0, 512, 0, 0, 0, NULL}, /* latestText */
+    {1, 1, 65535, 6, 0, 32, 0, 0, 0, NULL}, /* effort */
+    {1, 1, 65535, 7, 0, 32, 0, 0, 0, NULL}, /* speed */
 };
-const BorgStructDesc borg_session_summary_desc = {"SessionSummary", 3, 5, 0, 0, 5, borg_session_summary_fields};
+const BorgStructDesc borg_session_summary_desc = {"SessionSummary", 4, 8, 0, 0, 8, borg_session_summary_fields};
 static const BorgFieldDesc borg_render_block_delta_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
     {1, 1, 65535, 1, 0, 8192, 0, 0, 0, NULL}, /* text */

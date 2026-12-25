@@ -3,6 +3,7 @@ use borg_proto;
 use borg_types;
 use json;
 use ui_geometry;
+use ui_transcript;
 use ui_window;
 use ui_glass;
 
@@ -439,7 +440,7 @@ fn meta_line(r: &VisibleRow) -> string {
     }
     if r.model.len() > 0 {
         if out.len() > 0 { out.append(" · "); }
-        out.append(&r.model);
+        out.append(&ui_transcript::pretty_model(&r.model));
     }
     if r.effort.len() > 0 {
         if out.len() > 0 { out.append(" · "); }
@@ -671,11 +672,14 @@ impl Popover {
                 } else if r.is_focused {
                     w.label(ix, rr.y + 20, 14, "✓", 0x9fcb67, 13.0, 680.0);
                 } else {
-                    dcol: u32 = if r.is_approval { 0xf0ad32 }
-                        else if r.is_failed { 0xff7b88 }
-                        else if r.is_waiting { 0xb5aab0 }
-                        else { 0x6d6368 };
-                    w.pill(ui_geometry::Rect { x: ix + 2, y: rr.y + 13, w: 6, h: 6 }, dcol, 0.90 * ease, dcol, 0.90 * ease, 0, 0.0);
+                    if r.is_waiting {
+                        w.label(ix - 1, rr.y + 20, 14, "◔", 0x6ebed2, 13.0, 500.0);
+                    } else {
+                        dcol: u32 = if r.is_approval { 0xf0ad32 }
+                            else if r.is_failed { 0xff7b88 }
+                            else { 0x6d6368 };
+                        w.pill(ui_geometry::Rect { x: ix + 2, y: rr.y + 13, w: 6, h: 6 }, dcol, 0.90 * ease, dcol, 0.90 * ease, 0, 0.0);
+                    }
                 }
 
                 // Right-aligned quiet state + optional context usage

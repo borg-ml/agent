@@ -81,6 +81,7 @@ function dumpThinking(r: P.Thinking): string {
   out.push(`"collapsed":` + String(r.collapsed));
   out.push(`"hasDurationMs":` + String(r.hasDurationMs));
   out.push(`"durationMs":` + String(r.durationMs));
+  out.push(`"meta":` + (r.hasMeta ? JSON.stringify(r.meta) : "null"));
   return "{" + out.join(",") + "}";
 }
 function dumpToolCallCard(r: P.ToolCallCard): string {
@@ -95,6 +96,7 @@ function dumpToolCallCard(r: P.ToolCallCard): string {
   out.push(`"exitCode":` + String(r.exitCode));
   out.push(`"hasDurationMs":` + String(r.hasDurationMs));
   out.push(`"durationMs":` + String(r.durationMs));
+  out.push(`"meta":` + (r.hasMeta ? JSON.stringify(r.meta) : "null"));
   return "{" + out.join(",") + "}";
 }
 function dumpDiffHunk(r: P.DiffHunk): string {
@@ -485,6 +487,11 @@ function dumpSessionSummary(r: P.SessionSummary): string {
   out.push(`"preview":` + (r.hasPreview ? JSON.stringify(r.preview) : "null"));
   out.push(`"cwd":` + (r.hasCwd ? JSON.stringify(r.cwd) : "null"));
   out.push(`"model":` + (r.hasModel ? JSON.stringify(r.model) : "null"));
+  out.push(`"latestText":` + (r.hasLatestText ? JSON.stringify(r.latestText) : "null"));
+  out.push(`"latestFromUser":` + String(r.latestFromUser));
+  out.push(`"turnAtMs":` + String(r.turnAtMs));
+  out.push(`"effort":` + (r.hasEffort ? JSON.stringify(r.effort) : "null"));
+  out.push(`"speed":` + (r.hasSpeed ? JSON.stringify(r.speed) : "null"));
   return "{" + out.join(",") + "}";
 }
 function dumpRenderBlockDelta(r: P.RenderBlockDelta): string {
@@ -1173,8 +1180,13 @@ const VECTORS: Vector[] = [
       r.setPendingApprovals(63528);
       r.setArchived(true);
       r.setCwd("cwd ü✓🚀 #398\n\"q\"\\");
+      r.setLatestText("latestText ü✓🚀 #661\n\"q\"\\");
+      r.setLatestFromUser(true);
+      r.setTurnAtMs(17293822569525851514n);
+      r.setEffort("effort ü✓🚀 #749\n\"q\"\\");
+      r.setSpeed("speed ü✓🚀 #856\n\"q\"\\");
     },
-    json: "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title ü✓🚀 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd ü✓🚀 #398\\n\\\"q\\\"\\\\\",\"model\":null}",
+    json: "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title ü✓🚀 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd ü✓🚀 #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText ü✓🚀 #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort ü✓🚀 #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed ü✓🚀 #856\\n\\\"q\\\"\\\\\"}",
   },
   {
     name: "RenderBlockDelta",
@@ -1218,11 +1230,12 @@ const VECTORS: Vector[] = [
           s2.setCollapsed(true);
           s2.setHasDurationMs(true);
           s2.setDurationMs(2504437774);
+          s2.setMeta("meta ü✓🚀 #125\n\"q\"\\");
         }
       }
       r.setCreatedAtMs(17293822570103071209n);
     },
-    json: "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text ü✓🚀 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}},\"createdAtMs\":17293822570103071209}",
+    json: "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text ü✓🚀 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774,\"meta\":\"meta ü✓🚀 #125\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570103071209}",
   },
   {
     name: "SnapshotBegin",
@@ -1497,11 +1510,12 @@ const VECTORS: Vector[] = [
           s2.setCollapsed(false);
           s2.setHasDurationMs(true);
           s2.setDurationMs(3250721236);
+          s2.setMeta("meta ü✓🚀 #525\n\"q\"\\");
         }
       }
       r.setCreatedAtMs(17293822573109730440n);
     },
-    json: "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text ü✓🚀 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}},\"createdAtMs\":17293822573109730440}",
+    json: "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text ü✓🚀 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236,\"meta\":\"meta ü✓🚀 #525\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822573109730440}",
   },
   {
     name: "RenderBlockCommit.toolCallCard",
@@ -1525,11 +1539,12 @@ const VECTORS: Vector[] = [
           s2.setExitCode(-840222307);
           s2.setHasDurationMs(true);
           s2.setDurationMs(3462057998);
+          s2.setMeta("meta ü✓🚀 #273\n\"q\"\\");
         }
       }
       r.setCreatedAtMs(17293822573252341633n);
     },
-    json: "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId ü✓🚀 #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName ü✓🚀 #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary ü✓🚀 #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview ü✓🚀 #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}},\"createdAtMs\":17293822573252341633}",
+    json: "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId ü✓🚀 #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName ü✓🚀 #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary ü✓🚀 #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview ü✓🚀 #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998,\"meta\":\"meta ü✓🚀 #273\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822573252341633}",
   },
   {
     name: "RenderBlockCommit.diffHunk",

@@ -564,7 +564,8 @@ impl BlockKind {
 pub struct ThinkingBlock {
     pub text: string,
     pub collapsed: bool,
-    pub duration_ms: u32?
+    pub duration_ms: u32?,
+    pub meta: string = "".to_string()
 }
 
 fn trunc_utf8(b: &[u8], max_len: u64) -> &[u8] {
@@ -586,7 +587,8 @@ pub struct ToolCallBlock {
     pub input_preview: string,
     pub output_preview: string,
     pub exit_code: i32?,
-    pub duration_ms: u32?
+    pub duration_ms: u32?,
+    pub meta: string = "".to_string()
 }
 
 pub struct NoticeBlock {
@@ -654,7 +656,7 @@ impl Block {
             if t.has_duration_ms() {
                 duration = Some(t.duration_ms());
             }
-            return Block::Thinking(ThinkingBlock { text: t.text().to_string(), collapsed: t.collapsed(), duration_ms: duration });
+            return Block::Thinking(ThinkingBlock { text: t.text().to_string(), collapsed: t.collapsed(), duration_ms: duration, meta: t.meta().to_string() });
         }
         if which == BlockKind::ToolCallCard.u16() {
             c := block.tool_call_card();
@@ -674,7 +676,8 @@ impl Block {
                 input_preview: c.input_preview().to_string(),
                 output_preview: c.output_preview().to_string(),
                 exit_code: exit,
-                duration_ms: duration
+                duration_ms: duration,
+                meta: c.meta().to_string()
             });
         }
         if which == BlockKind::ImageRef.u16() {
@@ -731,6 +734,9 @@ impl Block {
                     },
                     None => {}
                 }
+                if t.meta.len() != 0 {
+                    w.set_meta(b, trunc_utf8(t.meta.bytes(), 128))?;
+                }
             },
             .ToolCall(c) => {
                 w := at.init_tool_call_card(b)?;
@@ -757,6 +763,9 @@ impl Block {
                         w.set_duration_ms(b, ms)?;
                     },
                     None => {}
+                }
+                if c.meta.len() != 0 {
+                    w.set_meta(b, trunc_utf8(c.meta.bytes(), 128))?;
                 }
             },
             .ImageRef(im) => {

@@ -385,7 +385,7 @@
    "name": "Thinking",
    "id": "0xb0251932cf2455fa",
    "dataWords": 1,
-   "pointers": 1,
+   "pointers": 2,
    "fields": [
     {
      "name": "text",
@@ -421,6 +421,18 @@
      "type": {
       "kind": "uint32"
      }
+    },
+    {
+     "name": "meta",
+     "ordinal": 4,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 128
+     }
     }
    ]
   },
@@ -428,7 +440,7 @@
    "name": "ToolCallCard",
    "id": "0xe3ae8f0a307aa4ab",
    "dataWords": 2,
-   "pointers": 5,
+   "pointers": 6,
    "fields": [
     {
      "name": "callId",
@@ -526,6 +538,18 @@
      "offset": 2,
      "type": {
       "kind": "uint32"
+     }
+    },
+    {
+     "name": "meta",
+     "ordinal": 10,
+     "offset": 5,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 128
      }
     }
    ]
@@ -3144,8 +3168,8 @@
   {
    "name": "SessionSummary",
    "id": "0xf399bf02f6abd0d0",
-   "dataWords": 3,
-   "pointers": 5,
+   "dataWords": 4,
+   "pointers": 8,
    "annotations": {
     "kind": 65,
     "lane": 2,
@@ -3249,6 +3273,58 @@
      "annotations": {
       "optional": true,
       "maxLen": 64
+     }
+    },
+    {
+     "name": "latestText",
+     "ordinal": 10,
+     "offset": 5,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 512
+     }
+    },
+    {
+     "name": "latestFromUser",
+     "ordinal": 11,
+     "offset": 129,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "turnAtMs",
+     "ordinal": 12,
+     "offset": 3,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "effort",
+     "ordinal": 13,
+     "offset": 6,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 32
+     }
+    },
+    {
+     "name": "speed",
+     "ordinal": 14,
+     "offset": 7,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 32
      }
     }
    ]

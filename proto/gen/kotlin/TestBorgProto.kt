@@ -58,6 +58,7 @@ fun dumpThinking(r: Thinking): String {
     out.add("\"collapsed\":" + r.collapsed.toString())
     out.add("\"hasDurationMs\":" + r.hasDurationMs.toString())
     out.add("\"durationMs\":" + r.durationMs.toString())
+    out.add("\"meta\":" + (if (r.hasMeta) js(r.meta) else "null"))
     return "{" + out.joinToString(",") + "}"
 }
 fun dumpToolCallCard(r: ToolCallCard): String {
@@ -72,6 +73,7 @@ fun dumpToolCallCard(r: ToolCallCard): String {
     out.add("\"exitCode\":" + r.exitCode.toString())
     out.add("\"hasDurationMs\":" + r.hasDurationMs.toString())
     out.add("\"durationMs\":" + r.durationMs.toString())
+    out.add("\"meta\":" + (if (r.hasMeta) js(r.meta) else "null"))
     return "{" + out.joinToString(",") + "}"
 }
 fun dumpDiffHunk(r: DiffHunk): String {
@@ -462,6 +464,11 @@ fun dumpSessionSummary(r: SessionSummary): String {
     out.add("\"preview\":" + (if (r.hasPreview) js(r.preview) else "null"))
     out.add("\"cwd\":" + (if (r.hasCwd) js(r.cwd) else "null"))
     out.add("\"model\":" + (if (r.hasModel) js(r.model) else "null"))
+    out.add("\"latestText\":" + (if (r.hasLatestText) js(r.latestText) else "null"))
+    out.add("\"latestFromUser\":" + r.latestFromUser.toString())
+    out.add("\"turnAtMs\":" + java.lang.Long.toUnsignedString(r.turnAtMs))
+    out.add("\"effort\":" + (if (r.hasEffort) js(r.effort) else "null"))
+    out.add("\"speed\":" + (if (r.hasSpeed) js(r.speed) else "null"))
     return "{" + out.joinToString(",") + "}"
 }
 fun dumpRenderBlockDelta(r: RenderBlockDelta): String {
@@ -927,6 +934,11 @@ fun build32(b: Builder) {
     r.setPendingApprovals(63528)
     r.setArchived(true)
     r.setCwd("cwd \u00fc\u2713\ud83d\ude80 #398\n\"q\"\\")
+    r.setLatestText("latestText \u00fc\u2713\ud83d\ude80 #661\n\"q\"\\")
+    r.setLatestFromUser(true)
+    r.setTurnAtMs((-1152921504183700102L))
+    r.setEffort("effort \u00fc\u2713\ud83d\ude80 #749\n\"q\"\\")
+    r.setSpeed("speed \u00fc\u2713\ud83d\ude80 #856\n\"q\"\\")
 }
 fun build33(b: Builder) {
     val r = RenderBlockDeltaBuilder.initRoot(b)
@@ -962,6 +974,7 @@ fun build34(b: Builder) {
             s2.setCollapsed(true)
             s2.setHasDurationMs(true)
             s2.setDurationMs(2504437774L)
+            s2.setMeta("meta \u00fc\u2713\ud83d\ude80 #125\n\"q\"\\")
         }
     }
     r.setCreatedAtMs((-1152921503606480407L))
@@ -1161,6 +1174,7 @@ fun build50(b: Builder) {
             s2.setCollapsed(false)
             s2.setHasDurationMs(true)
             s2.setDurationMs(3250721236L)
+            s2.setMeta("meta \u00fc\u2713\ud83d\ude80 #525\n\"q\"\\")
         }
     }
     r.setCreatedAtMs((-1152921500599821176L))
@@ -1184,6 +1198,7 @@ fun build51(b: Builder) {
             s2.setExitCode((-840222307))
             s2.setHasDurationMs(true)
             s2.setDurationMs(3462057998L)
+            s2.setMeta("meta \u00fc\u2713\ud83d\ude80 #273\n\"q\"\\")
         }
     }
     r.setCreatedAtMs((-1152921500457209983L))
@@ -1414,9 +1429,9 @@ val VECTORS: List<Vec> = listOf(
     Vec("SearchSessions", 30, ::build29, "{\"requestId\":\"94b9de03284d7297bce1062b50759abf\",\"query\":\"query \u00fc\u2713\ud83d\ude80 #450\\n\\\"q\\\"\\\\\",\"limit\":2857789026}"),
     Vec("TokenRefresh", 31, ::build30, "{\"dpopToken\":\"dpopToken \u00fc\u2713\ud83d\ude80 #254\\n\\\"q\\\"\\\\\"}"),
     Vec("Welcome", 64, ::build31, "{\"protoVersion\":47544,\"serverVersion\":\"serverVersion \u00fc\u2713\ud83d\ude80 #314\\n\\\"q\\\"\\\\\",\"hostId\":\"44698eb3d8fd22476c91b6db00254a6f\",\"daemonEpoch\":17293822572452974125,\"heartbeatMs\":15000,\"initialCreditBytes\":2381676251,\"renderCaps\":3887434109,\"resumeToken\":\"30557a9fc4e90e33587d\"}"),
-    Vec("SessionSummary", 65, ::build32, "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u00fc\u2713\ud83d\ude80 #398\\n\\\"q\\\"\\\\\",\"model\":null}"),
+    Vec("SessionSummary", 65, ::build32, "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u00fc\u2713\ud83d\ude80 #398\\n\\\"q\\\"\\\\\",\"model\":null,\"latestText\":\"latestText \u00fc\u2713\ud83d\ude80 #661\\n\\\"q\\\"\\\\\",\"latestFromUser\":true,\"turnAtMs\":17293822569525851514,\"effort\":\"effort \u00fc\u2713\ud83d\ude80 #749\\n\\\"q\\\"\\\\\",\"speed\":\"speed \u00fc\u2713\ud83d\ude80 #856\\n\\\"q\\\"\\\\\"}"),
     Vec("RenderBlockDelta", 66, ::build33, "{\"sessionId\":\"f0153a5f84a9cef3183d6287acd1f61b\",\"blockId\":17293822572874351650,\"seq\":17293822572096888785,\"op\":3,\"text\":null,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \u00fc\u2713\ud83d\ude80 #950\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \u00fc\u2713\ud83d\ude80 #351\\n\\\"q\\\"\\\\\",\"version\":4269881126,\"contentType\":\"contentType \u00fc\u2713\ud83d\ude80 #192\\n\\\"q\\\"\\\\\",\"payload\":\"3f6489aed3f81d42678cb1\"}},\"hasToolStatus\":true,\"toolStatus\":1}"),
-    Vec("RenderBlockCommit", 67, ::build34, "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}},\"createdAtMs\":17293822570103071209}"),
+    Vec("RenderBlockCommit", 67, ::build34, "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774,\"meta\":\"meta \u00fc\u2713\ud83d\ude80 #125\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570103071209}"),
     Vec("SnapshotBegin", 68, ::build35, "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333,\"olderSeq\":17293822570557619040,\"older\":false}"),
     Vec("SnapshotChunk", 69, ::build36, "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u00fc\u2713\ud83d\ude80 #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \u00fc\u2713\ud83d\ude80 #737\\n\\\"q\\\"\\\\\",\"language\":\"language \u00fc\u2713\ud83d\ude80 #708\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572937891762}"),
     Vec("SnapshotEnd", 70, ::build37, "{\"sessionId\":\"799ec3e80d32577ca1c6eb10355a7fa4\",\"snapshotId\":3747639382,\"lastSeq\":17293822570902304682}"),
@@ -1432,8 +1447,8 @@ val VECTORS: List<Vec> = listOf(
     Vec("ProtocolError", 80, ::build47, "{\"code\":4,\"fatal\":true,\"message\":\"message \u00fc\u2713\ud83d\ude80 #313\\n\\\"q\\\"\\\\\",\"hasOffendingKind\":true,\"offendingKind\":221,\"clientCmdId\":null}"),
     Vec("SearchResults", 81, ::build48, "{\"requestId\":\"e90e33587da2c7ec11365b80a5caef14\",\"hits\":[{\"sessionId\":\"abd0f51a3f6489aed3f81d42678cb1d6\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #894\\n\\\"q\\\"\\\\\",\"snippet\":\"snippet \u00fc\u2713\ud83d\ude80 #897\\n\\\"q\\\"\\\\\",\"updatedAtMs\":17293822570739086960,\"score\":3024116104},{\"sessionId\":\"769bc0e50a2f54799ec3e80d32577ca1\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #116\\n\\\"q\\\"\\\\\",\"snippet\":\"snippet \u00fc\u2713\ud83d\ude80 #465\\n\\\"q\\\"\\\\\",\"updatedAtMs\":17293822570786531618,\"score\":2942969328}],\"total\":2538441313}"),
     Vec("RenderBlockCommit.markdown", 67, ::build49, "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #349\\n\\\"q\\\"\\\\\",\"meta\":null}},\"createdAtMs\":17293822570177263409}"),
-    Vec("RenderBlockCommit.thinking", 67, ::build50, "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}},\"createdAtMs\":17293822573109730440}"),
-    Vec("RenderBlockCommit.toolCallCard", 67, ::build51, "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \u00fc\u2713\ud83d\ude80 #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \u00fc\u2713\ud83d\ude80 #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \u00fc\u2713\ud83d\ude80 #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \u00fc\u2713\ud83d\ude80 #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}},\"createdAtMs\":17293822573252341633}"),
+    Vec("RenderBlockCommit.thinking", 67, ::build50, "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236,\"meta\":\"meta \u00fc\u2713\ud83d\ude80 #525\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822573109730440}"),
+    Vec("RenderBlockCommit.toolCallCard", 67, ::build51, "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \u00fc\u2713\ud83d\ude80 #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \u00fc\u2713\ud83d\ude80 #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \u00fc\u2713\ud83d\ude80 #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \u00fc\u2713\ud83d\ude80 #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998,\"meta\":\"meta \u00fc\u2713\ud83d\ude80 #273\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822573252341633}"),
     Vec("RenderBlockCommit.diffHunk", 67, ::build52, "{\"sessionId\":\"54799ec3e80d32577ca1c6eb10355a7f\",\"blockId\":17293822570743096300,\"seq\":17293822572350381808,\"turnId\":17293822570988289664,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u00fc\u2713\ud83d\ude80 #984\\n\\\"q\\\"\\\\\",\"oldStart\":2938650963,\"oldLines\":4143566365,\"newStart\":4060318765,\"newLines\":2588150762,\"unified\":\"unified \u00fc\u2713\ud83d\ude80 #211\\n\\\"q\\\"\\\\\",\"language\":\"language \u00fc\u2713\ud83d\ude80 #633\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570078838586}"),
     Vec("RenderBlockCommit.imageRef", 67, ::build53, "{\"sessionId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"blockId\":17293822573162697301,\"seq\":17293822569687786638,\"turnId\":17293822569669034842,\"block\":{\"which\":4,\"imageRef\":{\"blobId\":\"c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44\",\"mime\":\"mime \u00fc\u2713\ud83d\ude80 #483\\n\\\"q\\\"\\\\\",\"width\":2575948963,\"height\":2868259999,\"byteLen\":17293822572421665629,\"alt\":\"alt \u00fc\u2713\ud83d\ude80 #772\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822569287734354}"),
     Vec("RenderBlockCommit.approvalCard", 67, ::build54, "{\"sessionId\":\"7ca1c6eb10355a7fa4c9ee13385d82a7\",\"blockId\":17293822571791683426,\"seq\":17293822572903685427,\"turnId\":17293822570393911925,\"block\":{\"which\":5,\"approvalCard\":{\"approvalId\":\"1d42678cb1d6fb20456a8fb4d9fe2348\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #760\\n\\\"q\\\"\\\\\",\"detail\":\"detail \u00fc\u2713\ud83d\ude80 #246\\n\\\"q\\\"\\\\\",\"risk\":3,\"toolName\":\"toolName \u00fc\u2713\ud83d\ude80 #754\\n\\\"q\\\"\\\\\",\"hasDecision\":true,\"decision\":3,\"hasExpiresAtMs\":true,\"expiresAtMs\":17293822571288322465}},\"createdAtMs\":17293822569187002123}"),

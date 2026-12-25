@@ -54,7 +54,8 @@ pub struct Message {
     pub level: u16 = 0,
     pub expanded: bool = false,
     pub plan_steps: []PlanStep = [],
-    pub plan_done: u64 = 0
+    pub plan_done: u64 = 0,
+    pub meta: string = "".to_string()
 }
 
 impl Message {
@@ -619,6 +620,181 @@ pub fn format_duration(dms: u64) -> string {
     if m < 10 { f"{h}h 0{m}m" } else { f"{h}h {m}m" }
 }
 
+
+fn is_ascii_digit(b: u8) -> bool { b >= b'0' && b <= b'9' }
+fn is_ascii_lower(b: u8) -> bool { b >= b'a' && b <= b'z' }
+fn has_digit(s: &[u8]) -> bool {
+    for b in s { if is_ascii_digit(b) { return true; } }
+    false
+}
+fn is_all_digits(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    for b in s { if !is_ascii_digit(b) { return false; } }
+    true
+}
+fn is_version_tok(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    mut saw_d := false;
+    for i in s.len() {
+        b := s[i];
+        if is_ascii_digit(b) { saw_d = true; continue; }
+        if b == b'.' { continue; }
+        if i == 0 && (b == b'v' || b == b'V') { continue; }
+        return false;
+    }
+    saw_d
+}
+
+fn format_model_token(tok: &[u8]) -> string {
+    low := tok.to_lower();
+    if low == b"gpt" { return "GPT".to_string(); }
+    if low == b"deepseek" { return "DeepSeek".to_string(); }
+    if low == b"glm" { return "GLM".to_string(); }
+    if low == b"cli" { return "CLI".to_string(); }
+    if low == b"ai" { return "AI".to_string(); }
+    if low == b"pro" { return "Pro".to_string(); }
+    if low == b"o1" || low == b"o3" || low == b"o4" { return low.to_text_lossy(); }
+    if low.len() >= 2 && low[0] == b'v' && is_ascii_digit(low[1]) {
+        mut out := []u8();
+        out.push(b'V');
+        out.append(low[1..]);
+        return out.to_text_lossy();
+    }
+    mut out := []u8();
+    for i in tok.len() {
+        b := tok[i];
+        if i == 0 && is_ascii_lower(b) {
+            out.push(b - 32);
+        } else {
+            out.push(b);
+        }
+    }
+    out.to_text_lossy()
+}
+
+// Human-friendly capitalized short model name (e.g. `claude-opus-5-6` -> `Opus 5.6`,
+// `gemini-4-neon` -> `Gemini 4 Neon`, `gpt-6.3-astra` -> `GPT-6.3 Astra`,
+// `opencode-go/deepseek-v4.1-flash` -> `DeepSeek V4.1 Flash`).
+pub fn pretty_model(raw: &str) -> string {
+    trimmed := raw.bytes().trim();
+    if trimmed.len() == 0 { return "".to_string(); }
+    mut body := trimmed;
+    mut prefix := b"";
+    if Some(sl) := trimmed.find(b"/") {
+        prefix = trimmed[..sl];
+        body = trimmed[sl + 1..];
+    }
+    // Strip trailing `:batch` / `-latest` tags cleanly.
+    if Some(col) := body.find(b":") { body = body[..col]; }
+    if body.ends_with(b"-latest") && body.len() > 7 { body = body[..body.len() - 7]; }
+    // Split on '-'
+    mut parts := [][]u8();
+    mut start: u64 = 0;
+    for i in body.len() {
+        if body[i] == b'-' {
+            if i > start { parts.push(body[start..i].to_vec()); }
+            start = i + 1;
+        }
+    }
+    if start < body.len() { parts.push(body[start..].to_vec()); }
+    if parts.len() == 0 { return raw.to_string(); }
+    // Drop redundant `claude-` prefix when followed by Opus/Sonnet/Haiku/Fable/Mythos.
+    mut p0: u64 = 0;
+    if parts.len() >= 2 && parts[0].to_lower() == b"claude" {
+        nxt := parts[1].to_lower();
+        if nxt == b"opus" || nxt == b"sonnet" || nxt == b"haiku" || nxt == b"fable" || nxt == b"mythos" {
+            p0 = 1;
+        }
+    }
+    // Drop trailing `-0` on e.g. `mistral-large-4-0` -> `Mistral Large 4`
+    mut pn := parts.len();
+    if pn >= 3 && parts[pn - 1] == b"0" && is_all_digits(&parts[pn - 2]) {
+        pn -= 1;
+    }
+    // Special case: `gpt` + version joins with a hyphen (`GPT-6.3 Astra`, `GPT-5.4`).
+    mut out := "".to_string();
+    mut i := p0;
+    while i < pn {
+        tok := &parts[i];
+        // Join adjacent numeric version parts with a dot (`5`, `6` -> `5.6`).
+        if is_all_digits(tok) && (i + 1 < pn) && is_all_digits(&parts[i + 1]) {
+            if out.len() > 0 { out.append(" "); }
+            out.append(&tok.to_text_lossy());
+            out.append(".");
+            out.append(&parts[i + 1].to_text_lossy());
+            i += 2;
+            continue;
+        }
+        if tok.to_lower() == b"gpt" && (i + 1 < pn) && is_version_tok(&parts[i + 1]) {
+            if out.len() > 0 { out.append(" "); }
+            out.append("GPT-");
+            if is_all_digits(&parts[i + 1]) && (i + 2 < pn) && is_all_digits(&parts[i + 2]) {
+                out.append(&parts[i + 1].to_text_lossy());
+                out.append(".");
+                out.append(&parts[i + 2].to_text_lossy());
+                i += 3;
+            } else {
+                out.append(&parts[i + 1].to_text_lossy());
+                i += 2;
+            }
+            continue;
+        }
+        if out.len() > 0 { out.append(" "); }
+        out.append(&format_model_token(tok));
+        i += 1;
+    }
+    // Keep provider prefix if remainder has no digit and isn't a well-known family.
+    if prefix.len() > 0 && !has_digit(body) && out.len() > 0 {
+        low0 := parts[0].to_lower();
+        if low0 != b"claude" && low0 != b"gemini" && low0 != b"gpt" && low0 != b"deepseek" && low0 != b"mistral" {
+            return f"{format_model_token(prefix)} {out}";
+        }
+    }
+    out
+}
+
+// Formats `model effort [speed]` attribution with capitalized model name + lowercase effort/speed.
+pub fn pretty_meta(raw: &str) -> string {
+    b := raw.bytes().trim();
+    if b.len() == 0 { return "".to_string(); }
+    if Some(sp) := b.find(b" ") {
+        model_part := b[..sp].to_text_lossy();
+        rest := b[sp + 1..].trim().to_text_lossy();
+        pm := pretty_model(&model_part);
+        if rest.len() > 0 { return f"{pm} {rest}"; }
+        return pm;
+    }
+    pretty_model(&b.to_text_lossy())
+}
+
+pub fn local_day(ms: u64, utc_offset_s: i64) -> i64 {
+    if ms == 0 { return 0; }
+    sec := (ms / 1000).i64() + utc_offset_s;
+    if sec >= 0 { sec / 86400 } else { (sec - 86399) / 86400 }
+}
+
+pub fn format_date_divider(ms: u64, utc_offset_s: i64) -> string {
+    if ms == 0 { return "".to_string(); }
+    days := local_day(ms, utc_offset_s);
+    // Civil date from Unix days (Howard Hinnant's algorithm)
+    z := days + 719468;
+    era := if z >= 0 { z / 146097 } else { (z - 146096) / 146097 };
+    doe := z - era * 146097;
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp := (5 * doy + 2) / 153;
+    day := doy - (153 * mp + 2) / 5 + 1;
+    mon := if mp < 10 { mp + 3 } else { mp - 9 };
+    dow := ((days + 4) % 7 + 7) % 7; // 0=Sun..6=Sat
+    wday := if dow == 0 { "Sun" } else if dow == 1 { "Mon" } else if dow == 2 { "Tue" }
+        else if dow == 3 { "Wed" } else if dow == 4 { "Thu" } else if dow == 5 { "Fri" } else { "Sat" };
+    mname := if mon == 1 { "Jan" } else if mon == 2 { "Feb" } else if mon == 3 { "Mar" }
+        else if mon == 4 { "Apr" } else if mon == 5 { "May" } else if mon == 6 { "Jun" }
+        else if mon == 7 { "Jul" } else if mon == 8 { "Aug" } else if mon == 9 { "Sep" }
+        else if mon == 10 { "Oct" } else if mon == 11 { "Nov" } else { "Dec" };
+    f"{wday} {day} {mname}"
+}
+
 pub fn format_hhmm(ms: u64, utc_offset_s: i64) -> string {
     if ms == 0 { return "".to_string(); }
     sec := (ms / 1000).i64() + utc_offset_s;
@@ -807,10 +983,11 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         t_in := clean_inp;
         t_out := unwrap_tool_output(c.output_preview());
         rt_name := raw_tool.to_string();
+        turn_m := c.meta().to_string();
         if raw_inp.starts_with("--- ") {
-            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, .. });
+            return Some(Message { block_id: id, user: false, language: "diff", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, meta: turn_m, .. });
         }
-        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, .. });
+        return Some(Message { block_id: id, user: false, language: "tool", text, detail: title, raw_tool: rt_name, tool_name: tname, tool_summary: tsum, tool_meta: meta, tool_input: t_in, tool_output: t_out, has_exit: has_ec, exit_code: ec, duration_ms: dms, status, streaming, meta: turn_m, .. });
     }
     if block.has_diff_hunk() {
         d := block.diff_hunk();
@@ -831,7 +1008,8 @@ fn message<a>(id: u64, block: borg_proto::RenderBlock<a>, streaming: bool) -> Me
         return Some(row);
     }
     if block.has_markdown() {
-        return Some(Message { block_id: id, user: false, text: block.markdown().text().to_string(), streaming, .. });
+        md := block.markdown();
+        return Some(Message { block_id: id, user: false, text: md.text().to_string(), meta: md.meta().to_string(), streaming, .. });
     }
     if block.has_system_notice() {
         notice := block.system_notice();
@@ -1257,20 +1435,21 @@ impl Transcript {
         delta := borg_proto::RenderBlockDelta::root(&m);
         if commit || delta.has_block() {
             block := if commit { borg_proto::RenderBlockCommit::root(&m).block() } else { delta.block() };
+            wire_ts: u64 = if commit { borg_proto::RenderBlockCommit::root(&m).created_at_ms() } else { 0 };
             if self.running == id { self.running = 0; }
             if Some(mut row) := message(id, block, !commit) {
                 if found {
                     expanded := self.rows[at].expanded;
                     prev_ts := self.rows[at].created_ms;
                     prev_out := self.rows[at].tool_output.to_string();
-                    row.created_ms = if prev_ts > 0 { prev_ts } else { net_tunnel::wall_ms() };
+                    row.created_ms = if wire_ts > 0 { wire_ts } else if prev_ts > 0 { prev_ts } else { net_tunnel::wall_ms() };
                     if row.tool_output.len() == 0 && prev_out.len() > 0 && row.is_running_tool() {
                         row.tool_output = prev_out;
                     }
                     self.rows[at] = row;
                     self.rows[at].expanded = expanded;
                 } else {
-                    now_ts := net_tunnel::wall_ms();
+                    now_ts := if wire_ts > 0 { wire_ts } else { net_tunnel::wall_ms() };
                     row.created_ms = now_ts;
                     self.expand_new(&mut row);
                     self.rows.insert(at, row);

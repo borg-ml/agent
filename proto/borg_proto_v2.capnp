@@ -228,6 +228,7 @@ struct Thinking {
   collapsed @1 :Bool;
   hasDurationMs @2 :Bool;
   durationMs @3 :UInt32;
+  meta @4 :Text $optional $maxLen(128);
 }
 
 struct ToolCallCard {
@@ -241,6 +242,7 @@ struct ToolCallCard {
   exitCode @7 :Int32;
   hasDurationMs @8 :Bool;
   durationMs @9 :UInt32;
+  meta @10 :Text $optional $maxLen(128);
 }
 
 struct DiffHunk {
@@ -592,6 +594,11 @@ struct SessionSummary $kind(65) $lane(l2BgSummary) $direction(daemonToClient) {
   preview @7 :Text $optional $maxLen(512);
   cwd @8 :Text $optional $maxLen(1024);
   model @9 :Text $optional $maxLen(64);
+  latestText @10 :Text $optional $maxLen(512);
+  latestFromUser @11 :Bool;
+  turnAtMs @12 :UInt64;
+  effort @13 :Text $optional $maxLen(32);
+  speed @14 :Text $optional $maxLen(32);
 }
 
 struct RenderBlockDelta $kind(66) $lane(l1Focused) $direction(daemonToClient) {

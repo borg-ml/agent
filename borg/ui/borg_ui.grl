@@ -2,6 +2,7 @@ module borg_ui;
 use ui_pair;
 use client_host;
 use client_link;
+use ui_transcript;
 use env;
 use fs;
 use json;
@@ -226,10 +227,10 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     split := !actions && width >= 940 && count > 0;
     total_w := (width - 48).min(1480);
     total_x := (width - total_w) / 2;
-    list_w := if split { ((total_w * 50) / 100).min(700) } else { (width - 48).min(900) };
-    list_x := if split { total_x } else { (width - list_w) / 2 };
-    row_h: i64 = if actions { 46 } else { 62 };
     touch := ui_window::phone();
+    list_w := if touch { (width - 16).max(200) } else if split { ((total_w * 50) / 100).min(700) } else { (width - 48).min(900) };
+    list_x: i64 = if touch { 8 } else if split { total_x } else { (width - list_w) / 2 };
+    row_h: i64 = if actions { 46 } else if touch { 78 } else { 62 };
     at := pane.shown().min(list_travel(count, row_h, height) + 200.0);
     list := if touch { ui_rows::scrolled(rect(list_x, 72, list_w, height - 118), row_h, count, at.floor().i64()) }
         else { ui_rows::reveal(rect(list_x, 72, list_w, height - 118), row_h, count, first, cursor) };
@@ -286,41 +287,90 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
             state := if has_app { "Approval requested" } else if active { "Current" } else { "" };
             w.describe(.Option, &f"{row.title}, {row.cwd}, {row.model} {state}", "", i == cursor, r.x, r.y, r.w, r.h);
         }
-        mut right_edge := r.x + r.w - 18;
-        age_s := format_age(row.updated_ms, now_ms);
-        if age_s.len() > 0 {
-            aw := w.label_width(&age_s, 12.0, 450.0) ?? 28;
-            w.label(right_edge - aw, r.y + 26, aw + 4, &age_s, MUTED, 12.0, 450.0);
-            right_edge = (right_edge - 34).min(right_edge - aw - 12);
-        }
+        pad_x: i64 = if touch { 12 } else { 18 };
+        // Subtle hairline separating live (running/waiting/approval) sessions from settled ones
         row_app := has_app || row.pending_approvals > 0 || row.state == borg_proto::TURN_STATE_AWAITING_APPROVAL;
         row_run := row.state == borg_proto::TURN_STATE_RUNNING || row.state == borg_proto::TURN_STATE_QUEUED || (active && app.running && app.turn_state != borg_proto::TURN_STATE_AWAITING_INPUT);
         row_wait := row.state == borg_proto::TURN_STATE_AWAITING_INPUT;
         row_fail := row.state == borg_proto::TURN_STATE_FAILED;
-        st := if row_app { "approval" } else if row_run { "running" } else if row_wait { "waiting" } else if row_fail { "failed" } else { "" };
-        if st.len() > 0 {
-            scol: u32 = if row_app { GOLD } else if row_run { 0xf29a4b } else if row_wait { 0x6ebed2 } else { 0xff7b88 };
-            sw := w.label_width(st, 12.0, 500.0) ?? 48;
-            w.label(right_edge - sw, r.y + 26, sw + 4, st, scol, 12.0, 500.0);
-            right_edge -= sw + 14;
-            if row_run { w.spinner(right_edge, r.y + 17, scol, 0.96); }
-            else { w.pill(rect(right_edge + 2, r.y + 19, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0); }
-            right_edge -= 14;
+        row_live := row_app || row_run || row_wait;
+        if !search.open && i > 0 && !row_live {
+            pr := &app.rows[i - 1];
+            prev_live := pr.pending_approvals > 0 || pr.state == borg_proto::TURN_STATE_AWAITING_APPROVAL || pr.state == borg_proto::TURN_STATE_RUNNING || pr.state == borg_proto::TURN_STATE_QUEUED || pr.state == borg_proto::TURN_STATE_AWAITING_INPUT;
+            if prev_live {
+                w.fill_alpha(rect(r.x + pad_x, r.y, r.w - pad_x * 2, 1), 0xffffff, 0.08);
+            }
         }
-        room := (right_edge - (r.x + 18)).max(80);
+        mut right_edge := r.x + r.w - pad_x;
+        ts_ms := if row.turn_at_ms > 0 { row.turn_at_ms } else { row.updated_ms };
+        age_s := format_age(ts_ms, now_ms);
+        if age_s.len() > 0 {
+            aw := w.label_width_tabular(&age_s, 12.0, 450.0) ?? 28;
+            w.label_tabular(right_edge - aw, r.y + 24, aw + 4, &age_s, MUTED, 12.0, 450.0);
+            right_edge = (right_edge - 30).min(right_edge - aw - 10);
+        }
+        st := if row_app { "approval" } else if row_run { if touch { "" } else { "running" } } else if row_wait { if touch { "" } else { "waiting" } } else if row_fail { "failed" } else { "" };
+        scol: u32 = if row_app { GOLD } else if row_run { 0xf29a4b } else if row_wait { 0x6ebed2 } else { 0xff7b88 };
+        if st.len() > 0 {
+            sw := w.label_width(st, 12.0, 500.0) ?? 48;
+            w.label(right_edge - sw, r.y + 24, sw + 4, st, scol, 12.0, 500.0);
+            right_edge -= sw + 14;
+        }
+        if row_app || row_run || row_wait || row_fail {
+            off_sp: i64 = if st.len() == 0 { 10 } else { 0 };
+            off_wt: i64 = if st.len() == 0 { 10 } else { 2 };
+            off_dt: i64 = if st.len() == 0 { 8 } else { -2 };
+            if row_run && app.online { w.spinner(right_edge - off_sp, r.y + 15, scol, 0.96); }
+            else if row_wait { w.label(right_edge - off_wt, r.y + 24, 14, "◔", scol, 13.0, 500.0); }
+            else { w.pill(rect(right_edge - off_dt, r.y + 17, 6, 6), scol, 0.96, scol, 0.96, 0, 0.0); }
+            step_r: i64 = if st.len() == 0 { 18 } else { 14 };
+            right_edge -= step_r;
+        }
+        room := (right_edge - (r.x + pad_x)).max(80);
         title_s := ui_window::ellipsis(w, &full_title(&row.title), room, 14.5, 550.0);
-        w.label(r.x + 18, r.y + 26, room, &title_s, if i == cursor && !touch { 0xffffff } else { TEXT }, 14.5, 550.0);
-        if has_app {
-            w.label(r.x + 18, r.y + 46, r.w - 36, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
+        w.label(r.x + pad_x, r.y + 24, room, &title_s, if i == cursor && !touch { 0xffffff } else { TEXT }, 14.5, 550.0);
+        mut model_s := ui_transcript::pretty_model(&row.model);
+        if row.effort.len() > 0 && model_s.len() > 0 { model_s.append(&f" {row.effort}"); }
+        if row.speed.len() > 0 && model_s.len() > 0 { model_s.append(&f" {row.speed}"); }
+        raw_last := if row.latest_text.len() > 0 {
+            if row.latest_from_user { f"You: {row.latest_text}" } else { row.latest_text.to_string() }
+        } else if row.response.len() > 0 { row.response.to_string() }
+        else { row.prompt.to_string() };
+        last := clean_one_line(&raw_last, 160);
+        cwd_s := ui_composer::short_cwd(&row.cwd);
+        if touch {
+            // Phone 3-line row: Line 2 = latest message preview (consistent x), Line 3 = ~/dir (left) + model (right)
+            if has_app {
+                w.label(r.x + pad_x, r.y + 44, r.w - pad_x * 2, "Approval requested · Tap to review", GOLD, 12.5, 520.0);
+            } else if last.len() > 0 {
+                p_s := ui_window::ellipsis(w, &last, r.w - pad_x * 2, 12.5, 420.0);
+                w.label(r.x + pad_x, r.y + 44, r.w - pad_x * 2, &p_s, 0xa89ea3, 12.5, 420.0);
+            }
+            mut l3_right := r.x + r.w - pad_x;
+            if model_s.len() > 0 {
+                mw := (w.label_width(&model_s, 11.5, 450.0) ?? 64).min((r.w - pad_x * 2) * 55 / 100);
+                ms := ui_window::ellipsis(w, &model_s, mw, 11.5, 450.0);
+                w.label(l3_right - mw, r.y + 63, mw + 4, &ms, 0x8c8288, 11.5, 450.0);
+                l3_right -= mw + 12;
+            }
+            cw_room := (l3_right - (r.x + pad_x)).max(40);
+            cs := ui_window::ellipsis(w, &cwd_s, cw_room, 11.5, 450.0);
+            w.label(r.x + pad_x, r.y + 63, cw_room, &cs, 0x8c8288, 11.5, 450.0);
+        } else if has_app {
+            w.label(r.x + pad_x, r.y + 46, r.w - pad_x * 2, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
         } else {
-            cwd_s := ui_composer::short_cwd(&row.cwd);
-            cw := (w.label_width(&cwd_s, 12.5, 450.0) ?? 60).min(r.w / 2);
-            w.label(r.x + 18, r.y + 46, cw + 2, &cwd_s, 0xb5a9ae, 12.5, 450.0);
-            last := clean_one_line(if row.response.len() > 0 { &row.response } else { &row.prompt }, 160);
-            tail_w := r.w - 36 - cw - 12;
-            if tail_w > 60 {
-                tail := ui_window::ellipsis(w, if last.len() > 0 { &last } else { &row.model }, tail_w, 12.5, 400.0);
-                w.label(r.x + 18 + cw + 12, r.y + 46, tail_w, &tail, 0x857a7f, 12.5, 400.0);
+            mut meta_l := cwd_s.to_string();
+            if model_s.len() > 0 {
+                if meta_l.len() > 0 { meta_l.append(" · "); }
+                meta_l.append(&model_s);
+            }
+            mw := (w.label_width(&meta_l, 12.0, 450.0) ?? 80).min(r.w * 48 / 100);
+            ml := ui_window::ellipsis(w, &meta_l, mw, 12.0, 450.0);
+            w.label(r.x + pad_x, r.y + 46, mw + 2, &ml, 0xb5a9ae, 12.0, 450.0);
+            tail_w := r.w - pad_x * 2 - mw - 12;
+            if tail_w > 60 && last.len() > 0 {
+                tail := ui_window::ellipsis(w, &last, tail_w, 12.5, 400.0);
+                w.label(r.x + pad_x + mw + 12, r.y + 46, tail_w, &tail, 0x857a7f, 12.5, 400.0);
             }
         }
     }
@@ -351,7 +401,11 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         scwd := ui_composer::short_cwd(&srow.cwd);
         sage := format_age(srow.updated_ms, now_ms);
         mut meta_s := scwd;
-        if srow.model.len() > 0 { meta_s.append(&f"  ·  {srow.model}"); }
+        if srow.model.len() > 0 {
+            pm := ui_transcript::pretty_model(&srow.model);
+            meta_s.append(&f"  ·  {pm}");
+            if srow.effort.len() > 0 { meta_s.append(&f" {srow.effort}"); }
+        }
         if sage.len() > 0 { meta_s.append(&f"  ·  {sage}"); }
         meta_clip := ui_window::ellipsis(w, &meta_s, inner_w, 12.0, 440.0);
         w.label(inner_x, cy, inner_w, &meta_clip, MUTED, 12.0, 440.0);
@@ -914,6 +968,13 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                 } else if app.focused_subagent {
                     pill_title = f"{app.focused_agent_name}  ·  subagent";
+                } else if ui_window::phone() {
+                    for rr in &app.rows {
+                        if rr.id.eq(&app.active) && rr.title.len() > 0 {
+                            pill_title = full_title(&rr.title);
+                            break;
+                        }
+                    }
                 }
                 back_btn_w: i64 = if in_tool { 72 } else if app.focused_subagent { 92 } else { 36 };
                 mut pill_w: i64 = back_btn_w;
@@ -981,9 +1042,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     right_cursor = hdr_reload_rect.x - 8;
                 }
 
-                // Exceptional connection state pill only when disconnected / syncing / closing
-                conn_in := w.presence(ui_window::FADE_CONNECTION, closing || !app.online || !app.live);
-                if closing || !app.online || !app.live {
+                // Exceptional connection state pill (on phone, skip duplicate Offline pill when composer strip shows it)
+                show_conn_pill := closing || (!app.online && !ui_window::phone()) || (app.online && !app.live);
+                conn_in := w.presence(ui_window::FADE_CONNECTION, show_conn_pill);
+                if show_conn_pill {
                     conn_txt := if closing { "Closing" } else if !app.online { "Offline" } else { "Syncing…" };
                     conn_col: u32 = if !app.online { 0xff7b88 } else { GOLD };
                     cw := w.label_width(conn_txt, 12.5, 560.0) ?? 52;
@@ -1080,7 +1142,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
             }
         }
-        spinner_anim := (reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running;
+        spinner_anim := app.online && ((reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running);
         pulse_anim := reading && (app.dict_state == 1 || app.dict_state == 2);
         anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding();
         if anim_active || reader.moving() { app.dirty = true; }
@@ -2019,6 +2081,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         continue;
                     }
                     if h.status.w > 0 && ui_geometry::contains(h.status, cx, cy) {
+                        if !app.online { conn_sheet = true; app.dirty = true; continue; }
                         if app.first_approval(&app.active).is_some() {
                             if Some(ai) := app.first_approval(&app.active) {
                                 if app.current(app.approvals[ai].serial) {
@@ -2231,7 +2294,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             app.dirty = true;
         }
         if e.kind == 0x403 && e.finger != 0 {
-            if pane.finger(e.finger_y.f64(), e.finger, list_travel(app.rows.len(), 62, w.height), ui_window::ticks()) { w.stop_scroll(); }
+            if pane.finger(e.finger_y.f64(), e.finger, list_travel(app.rows.len(), if ui_window::phone() { 78 } else { 62 }, w.height), ui_window::ticks()) { w.stop_scroll(); }
             app.dirty = true;
             continue;
         }

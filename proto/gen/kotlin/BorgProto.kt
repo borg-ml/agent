@@ -1077,8 +1077,8 @@ class StructListBuilder<T>(val list: ListBuilder, private val wrap: (StructBuild
 object Desc {
     val D_RenderBlock: StructDesc = StructDesc("RenderBlock", 1, 1, true, 0)
     val D_Markdown: StructDesc = StructDesc("Markdown", 0, 2, false, 0)
-    val D_Thinking: StructDesc = StructDesc("Thinking", 1, 1, false, 0)
-    val D_ToolCallCard: StructDesc = StructDesc("ToolCallCard", 2, 5, false, 0)
+    val D_Thinking: StructDesc = StructDesc("Thinking", 1, 2, false, 0)
+    val D_ToolCallCard: StructDesc = StructDesc("ToolCallCard", 2, 6, false, 0)
     val D_DiffHunk: StructDesc = StructDesc("DiffHunk", 2, 3, false, 0)
     val D_ImageRef: StructDesc = StructDesc("ImageRef", 2, 3, false, 0)
     val D_ApprovalCard: StructDesc = StructDesc("ApprovalCard", 2, 4, false, 0)
@@ -1123,7 +1123,7 @@ object Desc {
     val D_SearchSessions: StructDesc = StructDesc("SearchSessions", 1, 2, false, 0)
     val D_TokenRefresh: StructDesc = StructDesc("TokenRefresh", 0, 1, false, 0)
     val D_Welcome: StructDesc = StructDesc("Welcome", 3, 3, false, 0)
-    val D_SessionSummary: StructDesc = StructDesc("SessionSummary", 3, 5, false, 0)
+    val D_SessionSummary: StructDesc = StructDesc("SessionSummary", 4, 8, false, 0)
     val D_RenderBlockDelta: StructDesc = StructDesc("RenderBlockDelta", 3, 3, false, 0)
     val D_RenderBlockCommit: StructDesc = StructDesc("RenderBlockCommit", 4, 2, false, 0)
     val D_SnapshotBegin: StructDesc = StructDesc("SnapshotBegin", 4, 1, false, 0)
@@ -1162,6 +1162,7 @@ object Desc {
         )
         D_Thinking.fields = arrayOf(
             FieldDesc(1, 0, 65535, 0, 0, 60000, 0, 0, 0, null),
+            FieldDesc(1, 1, 65535, 1, 0, 128, 0, 0, 0, null),
         )
         D_ToolCallCard.fields = arrayOf(
             FieldDesc(1, 0, 65535, 0, 0, 128, 0, 0, 0, null),
@@ -1169,6 +1170,7 @@ object Desc {
             FieldDesc(1, 0, 65535, 2, 0, 1024, 0, 0, 0, null),
             FieldDesc(1, 1, 65535, 3, 0, 8192, 0, 0, 0, null),
             FieldDesc(1, 1, 65535, 4, 0, 16384, 0, 0, 0, null),
+            FieldDesc(1, 1, 65535, 5, 0, 128, 0, 0, 0, null),
         )
         D_DiffHunk.fields = arrayOf(
             FieldDesc(1, 0, 65535, 0, 0, 1024, 0, 0, 0, null),
@@ -1393,6 +1395,9 @@ object Desc {
             FieldDesc(1, 1, 65535, 2, 0, 512, 0, 0, 0, null),
             FieldDesc(1, 1, 65535, 3, 0, 1024, 0, 0, 0, null),
             FieldDesc(1, 1, 65535, 4, 0, 64, 0, 0, 0, null),
+            FieldDesc(1, 1, 65535, 5, 0, 512, 0, 0, 0, null),
+            FieldDesc(1, 1, 65535, 6, 0, 32, 0, 0, 0, null),
+            FieldDesc(1, 1, 65535, 7, 0, 32, 0, 0, 0, null),
         )
         D_RenderBlockDelta.fields = arrayOf(
             FieldDesc(2, 0, 65535, 0, 0, 0, 16, 0, 0, null),
@@ -1567,11 +1572,11 @@ class RenderBlockBuilder(val _s: StructBuilder) {
     }
     fun initThinking(): ThinkingBuilder {
         _s.setU16(0, 1)
-        return ThinkingBuilder(_s.initStruct(0, 1, 1))
+        return ThinkingBuilder(_s.initStruct(0, 1, 2))
     }
     fun initToolCallCard(): ToolCallCardBuilder {
         _s.setU16(0, 2)
-        return ToolCallCardBuilder(_s.initStruct(0, 2, 5))
+        return ToolCallCardBuilder(_s.initStruct(0, 2, 6))
     }
     fun initDiffHunk(): DiffHunkBuilder {
         _s.setU16(0, 3)
@@ -1648,6 +1653,9 @@ class Thinking(val _s: StructReader) {
     val collapsed: Boolean get() = _s.bool(0)
     val hasDurationMs: Boolean get() = _s.bool(1)
     val durationMs: Long get() = _s.u32(4)
+    val hasMeta: Boolean get() = _s.has(1)
+    val meta: String get() = _s.text(1)
+    val metaBytes: ByteBuffer get() = _s.textBytes(1)
 }
 
 class ThinkingBuilder(val _s: StructBuilder) {
@@ -1669,6 +1677,14 @@ class ThinkingBuilder(val _s: StructBuilder) {
     }
     fun setDurationMs(v: Long): ThinkingBuilder {
         _s.setU32(4, v)
+        return this
+    }
+    fun setMeta(v: String): ThinkingBuilder {
+        _s.setText(1, v)
+        return this
+    }
+    fun setMeta(v: ByteArray): ThinkingBuilder {
+        _s.setText(1, v)
         return this
     }
 }
@@ -1695,6 +1711,9 @@ class ToolCallCard(val _s: StructReader) {
     val exitCode: Int get() = _s.i32(4)
     val hasDurationMs: Boolean get() = _s.bool(17)
     val durationMs: Long get() = _s.u32(8)
+    val hasMeta: Boolean get() = _s.has(5)
+    val meta: String get() = _s.text(5)
+    val metaBytes: ByteBuffer get() = _s.textBytes(5)
 }
 
 class ToolCallCardBuilder(val _s: StructBuilder) {
@@ -1756,6 +1775,14 @@ class ToolCallCardBuilder(val _s: StructBuilder) {
     }
     fun setDurationMs(v: Long): ToolCallCardBuilder {
         _s.setU32(8, v)
+        return this
+    }
+    fun setMeta(v: String): ToolCallCardBuilder {
+        _s.setText(5, v)
+        return this
+    }
+    fun setMeta(v: ByteArray): ToolCallCardBuilder {
+        _s.setText(5, v)
         return this
     }
 }
@@ -4202,11 +4229,22 @@ class SessionSummary(val _s: StructReader) {
     val hasModel: Boolean get() = _s.has(4)
     val model: String get() = _s.text(4)
     val modelBytes: ByteBuffer get() = _s.textBytes(4)
+    val hasLatestText: Boolean get() = _s.has(5)
+    val latestText: String get() = _s.text(5)
+    val latestTextBytes: ByteBuffer get() = _s.textBytes(5)
+    val latestFromUser: Boolean get() = _s.bool(129)
+    val turnAtMs: Long get() = _s.u64(24)
+    val hasEffort: Boolean get() = _s.has(6)
+    val effort: String get() = _s.text(6)
+    val effortBytes: ByteBuffer get() = _s.textBytes(6)
+    val hasSpeed: Boolean get() = _s.has(7)
+    val speed: String get() = _s.text(7)
+    val speedBytes: ByteBuffer get() = _s.textBytes(7)
 }
 
 class SessionSummaryBuilder(val _s: StructBuilder) {
     companion object {
-        fun initRoot(b: Builder): SessionSummaryBuilder = SessionSummaryBuilder(b.root(3, 5))
+        fun initRoot(b: Builder): SessionSummaryBuilder = SessionSummaryBuilder(b.root(4, 8))
     }
 
     fun finish(): ByteBuffer = _s.b.finish(65)
@@ -4269,6 +4307,38 @@ class SessionSummaryBuilder(val _s: StructBuilder) {
     }
     fun setModel(v: ByteArray): SessionSummaryBuilder {
         _s.setText(4, v)
+        return this
+    }
+    fun setLatestText(v: String): SessionSummaryBuilder {
+        _s.setText(5, v)
+        return this
+    }
+    fun setLatestText(v: ByteArray): SessionSummaryBuilder {
+        _s.setText(5, v)
+        return this
+    }
+    fun setLatestFromUser(v: Boolean): SessionSummaryBuilder {
+        _s.setBool(129, v)
+        return this
+    }
+    fun setTurnAtMs(v: Long): SessionSummaryBuilder {
+        _s.setU64(24, v)
+        return this
+    }
+    fun setEffort(v: String): SessionSummaryBuilder {
+        _s.setText(6, v)
+        return this
+    }
+    fun setEffort(v: ByteArray): SessionSummaryBuilder {
+        _s.setText(6, v)
+        return this
+    }
+    fun setSpeed(v: String): SessionSummaryBuilder {
+        _s.setText(7, v)
+        return this
+    }
+    fun setSpeed(v: ByteArray): SessionSummaryBuilder {
+        _s.setText(7, v)
         return this
     }
 }
