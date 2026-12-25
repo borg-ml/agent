@@ -74,9 +74,6 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
     extern "C" lib "grail_wl" fn gui_wl_dictate_cancel(w: u64);
     extern "C" lib "grail_wl" fn gui_wl_dictate_poll(w: u64, out: CMutPtr, cap: u64) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_push_token(w: u64, out: CMutPtr, cap: u64) -> i32;
-    extern "C" lib "grail_wl" fn gui_wl_secret_set(w: u64, key: CStr, data: CPtr, len: u64) -> i32;
-    extern "C" lib "grail_wl" fn gui_wl_secret_get(w: u64, key: CStr, out: CMutPtr, cap: u64) -> i32;
-    extern "C" lib "grail_wl" fn gui_wl_secret_del(w: u64, key: CStr) -> i32;
     extern "C" lib "grail_ui_vk" fn gui_vk_set_origin(vk: u64, x: f32, y: f32);
 
     // A link the system opened the app with (a scanned pairing code), once.
@@ -102,29 +99,6 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
             mut n: u64 = 0;
             while n < 512 && buf[n] != 0 { n += 1; }
             (prov.u32(), buf[..n].to_text_lossy())
-        }
-    }
-    pub fn secret_set(key: &[u8], data: &[u8]) -> bool {
-        unsafe {
-            wl := gui_wl_active();
-            if wl == 0 { return false; }
-            gui_wl_secret_set(wl, ffi_client::cstring(key).cstr(), data.cptr(), data.len()) == 0
-        }
-    }
-    pub fn secret_get(key: &[u8]) -> ([]u8)? {
-        mut buf := []u8[0; 8192];
-        unsafe {
-            wl := gui_wl_active();
-            if wl == 0 { return None; }
-            n := gui_wl_secret_get(wl, ffi_client::cstring(key).cstr(), buf.cptr_mut(), 8192);
-            if n < 0 { return None; }
-            Some(buf[..n.u64()].to_vec())
-        }
-    }
-    pub fn secret_del(key: &[u8]) {
-        unsafe {
-            wl := gui_wl_active();
-            if wl != 0 { _ := gui_wl_secret_del(wl, ffi_client::cstring(key).cstr()); }
         }
     }
 }

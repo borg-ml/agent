@@ -9,7 +9,36 @@ use ffi_push;
 use ffi_sys;
 use fs;
 use net_tunnel;
-@if target.env != .host { use ui_window; }
+@if target.env != .host {
+    extern "C" lib "grail_wl" fn gui_wl_active() -> u64;
+    extern "C" lib "grail_wl" fn gui_wl_secret_set(w: u64, key: CStr, data: CPtr, len: u64) -> i32;
+    extern "C" lib "grail_wl" fn gui_wl_secret_get(w: u64, key: CStr, out: CMutPtr, cap: u64) -> i32;
+    extern "C" lib "grail_wl" fn gui_wl_secret_del(w: u64, key: CStr) -> i32;
+
+    fn secret_set(key: &[u8], data: &[u8]) -> bool {
+        unsafe {
+            wl := gui_wl_active();
+            if wl == 0 { return false; }
+            gui_wl_secret_set(wl, cstring(key).cstr(), data.cptr(), data.len()) == 0
+        }
+    }
+    fn secret_get(key: &[u8]) -> ([]u8)? {
+        mut buf := []u8[0; 8192];
+        unsafe {
+            wl := gui_wl_active();
+            if wl == 0 { return None; }
+            n := gui_wl_secret_get(wl, cstring(key).cstr(), buf.cptr_mut(), 8192);
+            if n < 0 { return None; }
+            Some(buf[..n.u64()].to_vec())
+        }
+    }
+    fn secret_del(key: &[u8]) {
+        unsafe {
+            wl := gui_wl_active();
+            if wl != 0 { _ := gui_wl_secret_del(wl, cstring(key).cstr()); }
+        }
+    }
+}
 
 // The host a graphical client is attached to: this computer's daemon, or, on a phone, one or more
 // computers paired by their `borg-pair://` codes. Each paired host lives under `hosts/<host_hex>/`
@@ -58,12 +87,12 @@ fn psk_secret_key(hex: &[u8]) -> []u8 {
 fn read_root(name: &[u8]) -> []u8 {
     @if target.env != .host {
         if name == b"device.key" || name == b"psk" {
-            if Some(v) := ui_window::secret_get(name) {
+            if Some(v) := secret_get(name) {
                 if v.len() > 0 { return v; }
             }
             legacy := fs::read(&root_file(name)) ?? [];
             if legacy.len() > 0 {
-                if ui_window::secret_set(name, &legacy) {
+                if secret_set(name, &legacy) {
                     fs::remove_file(&root_file(name)).ignore();
                 }
                 return legacy;
@@ -77,7 +106,7 @@ fn read_root(name: &[u8]) -> []u8 {
 fn write_root(name: &[u8], data: &[u8]) -> bool {
     @if target.env != .host {
         if name == b"device.key" || name == b"psk" {
-            if ui_window::secret_set(name, data) {
+            if secret_set(name, data) {
                 fs::remove_file(&root_file(name)).ignore();
                 return true;
             }
@@ -94,12 +123,12 @@ fn read_host(hex: &[u8], name: &[u8]) -> []u8 {
     @if target.env != .host {
         if name == b"psk" {
             sk := psk_secret_key(hex);
-            if Some(v) := ui_window::secret_get(&sk) {
+            if Some(v) := secret_get(&sk) {
                 if v.len() > 0 { return v; }
             }
             legacy := fs::read(&host_file(hex, name)) ?? [];
             if legacy.len() > 0 {
-                if ui_window::secret_set(&sk, &legacy) {
+                if secret_set(&sk, &legacy) {
                     fs::remove_file(&host_file(hex, name)).ignore();
                 }
                 return legacy;
@@ -115,7 +144,7 @@ fn write_host(hex: &[u8], name: &[u8], data: &[u8]) -> bool {
     @if target.env != .host {
         if name == b"psk" {
             sk := psk_secret_key(hex);
-            if ui_window::secret_set(&sk, data) {
+            if secret_set(&sk, data) {
                 fs::remove_file(&host_file(hex, name)).ignore();
                 return true;
             }
@@ -194,7 +223,7 @@ fn migrate_legacy() {
         add_host_to_list(&hex);
         _ := write_root(b"active_host", &hex);
         // Clean up migrated legacy files (keep device.key at root since it identifies this phone).
-        ui_window::secret_del(b"psk");
+        secret_del(b"psk");
         for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec(), b"last_route".to_vec()] {
             fs::remove_file(&root_file(&name)).ignore();
         }
@@ -467,8 +496,8 @@ pub fn forget() {
     hex := active_hex();
     drop_cache_for(&hex);
     @if target.env != .host {
-        if hex.len() > 0 { ui_window::secret_del(&psk_secret_key(&hex)); }
-        ui_window::secret_del(b"psk");
+        if hex.len() > 0 { secret_del(&psk_secret_key(&hex)); }
+        secret_del(b"psk");
     }
     for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec(), b"last_route".to_vec()] {
         if hex.len() > 0 { fs::remove_file(&host_file(&hex, &name)).ignore(); }
