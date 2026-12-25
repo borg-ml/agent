@@ -534,7 +534,6 @@ impl Browser {
             if path.len() == 0 { return; }
             @if target.env != .host {
                 if ui_window::clone(path.bytes()) { self.toast("Copied path"); }
-                return;
             }
             @if target.env == .host {
                 if fs::exists(path.bytes()) {
@@ -546,8 +545,8 @@ impl Browser {
                     if ui_window::clone(path.bytes()) { self.toast("Not found locally — copied path"); }
                     else { self.toast("File not found locally"); }
                 }
-                return;
             }
+            return;
         }
         if ui_window::clone(url.bytes()) { self.toast("Copied link"); }
     }

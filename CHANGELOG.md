@@ -5,6 +5,7 @@ Git comparison.
 
 ## Unreleased (since 0.29.2)
 
+- Fixed a mobile (`Android`/`iOS`) Grail compile error in `ui_sessions::open_link` (`unreachable statement after transfer` across `@if target.env` blocks) and included the full `0.29.2` changeset in the published release.
 ## 0.29.2 (2026-12-25)
 
 - Replaced the missing Unicode waiting glyph (`◔`) across `borg-ui` (status strip, subagents indicator, Sessions list, and Team popover) with a crisp GPU SDF vector hourglass icon.
