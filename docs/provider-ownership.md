@@ -230,9 +230,7 @@ their starting login, key and custom endpoint.
   Python/JavaScript/TypeScript cell source and outputs render in the mobile
   transcript with show-all controls; editing, explicit review, run, rerun and
   stop use the same one-shot `borg.user_cell` host authority as desktop when
-  the host opts in with `borg up --remote-cells` (default off). The screen is
-  available in the native Expo development build, not Expo Go or a browser
-  fallback.
+  the host opts in with `borg up --remote-cells` (default off).
 - **Other hosts:** all account writes go through Borg daemon RPCs, so the TUI
   `/login`, CLI/remote clients and native UIs share one credential store and
   selection. A host or workflow without a native account screen uses the TUI

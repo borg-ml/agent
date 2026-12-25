@@ -1,7 +1,7 @@
 # @borg/client
 
-TypeScript runtime shared by `borg/apps/web-react` and the Expo / React Native app, so both
-render the same state from the same reducer. Its only dependencies are the audited pure-TS
+Pure-TypeScript Borg Remote v2 client SDK (`@borg/client`) for web, Bun, and Node
+(the phone app itself is now native Grail in [`borg/phone/`](../../borg/phone/README.md)). Its only dependencies are the audited pure-TS
 `@noble/*` crypto libraries and `fzstd`, so it runs under a strict production CSP (no
 `'wasm-unsafe-eval'`, no eval, no native bindings) as well as in Bun and Node.
 
@@ -16,8 +16,8 @@ render the same state from the same reducer. Its only dependencies are the audit
   `BorgClientBase`, which encodes every command for both clients below.
 - `client.ts`: `BorgClient` (web) over a `BorgTransport`, with an offline outbox keyed by UUIDv7
   `clientCmdId` and automatic resync.
-- `native_client.ts`: `NativeBorgClient` (React Native) over the `BorgNativeBridge` JSI contract,
-  which is 1-to-1 with `native/borg_client/borg_client.h`. The C11 engine owns the PQC channel,
+- `native_client.ts`: `NativeBorgClient` adapter over the `BorgNativeBridge` interface,
+  which is 1-to-1 with `native/borg_client/borg_client.h` (verified against `libborg_client.so` via `bun:ffi`). The C11 engine owns the PQC channel,
   Hello/Welcome, lanes, the durable outbox, the sync FSM and the SQLite WAL cache. The client
   hydrates `BorgStore` from that cache synchronously, folds `BorgClientEvent`s into the store and
   passes commands to `enqueueCommand`.
@@ -36,7 +36,7 @@ render the same state from the same reducer. Its only dependencies are the audit
   - **Admission:** the first contact is admitted with the pairing ticket. Once paired (persist
     what `onPaired` reports), each dial mints a fresh DPoP and the client sends a `TokenRefresh`
     before it expires.
-  - **Credential transport:** Bun, Node and React Native send credentials as headers
+  - **Credential transport:** Bun and Node send credentials as headers
     (`Authorization: DPoP`, `X-Borg-Pair-Ticket`, subprotocol `borg.v2`). Browsers send them as
     subprotocols (`borg-v2`, `borg-dpop.<token>`, `borg-ticket.<hex>`).
   - **Direct connections:** borgd's direct listener is raw TLS rather than WebSocket, so browsers
@@ -48,9 +48,6 @@ render the same state from the same reducer. Its only dependencies are the audit
   `createWebStorage()` picks IndexedDB first, then localStorage, then memory.
 - `web_adapter.ts`: `createExternalStoreBinding` / `bindSelector` for React 18/19 without a
   React dependency.
-
-React Native needs a `crypto.getRandomValues` polyfill (for example
-`react-native-get-random-values`).
 
 ## Verify
 

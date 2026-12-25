@@ -1,34 +1,62 @@
 # Borg on phones
 
-The latest Android build: <https://github.com/borg-ml/agent/releases/download/android/borg-android.apk>.
-`android/publish.sh FILE.apk` replaces it.
+The latest signed Android ARM64 build:
+<https://github.com/borg-ml/agent/releases/download/android/borg-android.apk>
+(matching checksum: `borg-android.apk.sha256` on the [`android` release page](https://github.com/borg-ml/agent/releases/tag/android)).
+`borg/phone/android/publish.sh FILE.apk` updates both assets.
 
-The Android and iOS apps are the desktop GUI (`borg/ui`) as a library, with a remote connection
-instead of the local socket and a screen to pair (`ui_pair`). `client_host` keeps the pairing,
-`client_link` is the transport the TUI and desktop share, and grail-ui has the window layers
-(`android/`, `ios/`, `phone/`). `@if target.env != .host` marks what only phones do.
+## Architecture
 
-Pair with `borg pair` on the computer: the phone's camera opens the app with the code, or copy the
-code and tap **Paste code**. A pairing gives the phone full control of Borg on that computer.
+The Android and iOS apps compile the desktop Liquid Glass GUI (`borg/ui`) as a
+native library (`libborg_ui.a` + `libborg_client.a`), paired with `grail-ui`'s
+native platform layers (`android/`, `ios/`, `phone/` in `graillang/grail-ui`).
+`@if target.env != .host` isolates mobile-only hooks.
 
-## Android (API 30, Vulkan 1.3)
+- **Pairing & multi-host:** Run `borg pair` (or `borg up`) on the host computer
+  and scan the QR code or tap **Paste code**. Multiple paired hosts are stored
+  under `hosts/<host_id>/` and can be switched from **Connection Details** (which
+  also shows live route latency, transport status, and a 64-entry Link Log).
+- **Secrets & push:** Device keys and PSKs are stored in hardware-backed storage
+  (Android Keystore AES-256-GCM / iOS Keychain `AfterFirstUnlockThisDeviceOnly`,
+  excluded from iCloud backups). Push tokens (FCM / APNs) register automatically
+  with `borgd` for high-priority approval and completion alerts.
+- **Reconnect & sync:** Direct routes (Tailscale/LAN) race to TLS completion
+  alongside relay failover with last-good route memory, 0 ms immediate redial on
+  online drops, OS network-change hooks (`NetworkCallback` / `NWPathMonitor`),
+  SQLite WAL outbox + session cache, 200-block paged transcripts, and
+  hash-verified on-disk image blob caching.
+- **Touch UI:** 120 Hz frame pacing, 1:1 touch tracking with native fling &
+  overscroll physics, 3-line live session rows, clickable web links (tapping
+  `file://` links copies the path), multi-image attachment queue, and
+  pinch-to-zoom / double-tap / swipe image inspection.
 
-    export ANDROID_HOME=... JAVA_HOME=... ANDROID_NDK=... GRAIL_HOME=... GRAIL_BIN=... GRAIL_UI_DIR=...
-    borg/phone/android/deps.sh ~/borg-deps arm64-v8a
-    BORG_ANDROID_DEPS=~/borg-deps HARFBUZZ=~/borg-deps/src/harfbuzz borg/phone/android/build.sh borg.apk
+## Android (API 30+, Vulkan 1.3)
 
-Without `BORG_KEYSTORE` the APK is signed with a debug key made in `borg/build/android`. An update has
-to be signed with the key of the installed app.
+```sh
+export ANDROID_HOME=... JAVA_HOME=... ANDROID_NDK=... GRAIL_HOME=... GRAIL_BIN=... GRAIL_UI_DIR=...
+borg/phone/android/deps.sh ~/borg-deps arm64-v8a
+BORG_ANDROID_DEPS=~/borg-deps HARFBUZZ=~/borg-deps/src/harfbuzz borg/phone/android/build.sh borg.apk arm64-v8a
+```
 
-## iOS (16)
+`build.sh` defaults to `~/.local/share/borg-android/app-key.jks` when present
+(override with `BORG_KEYSTORE`), otherwise creates a debug key in
+`borg/build/android`. Android only accepts in-place updates signed with the same
+key as the installed app.
 
-    borg/phone/ios/objects.sh objects ios-aarch64           # any host with Grail
-    borg/phone/ios/deps.sh deps iphoneos                    # on a Mac, with Xcode and cmake
-    OBJECTS=objects DEPS=deps GRAIL_HOME=... GRAIL_UI_DIR=... borg/phone/ios/build.sh Borg.app iphoneos
+## iOS (iOS 16+, Metal / MoltenVK)
 
-For the simulator use `ios-simulator-aarch64` and `iphonesimulator`. A device needs `SIGN_IDENTITY`
-and `PROFILE` from an Apple developer account.
+```sh
+borg/phone/ios/objects.sh objects ios-aarch64           # any host with Grail + llvm-objcopy
+borg/phone/ios/deps.sh deps iphoneos                    # on a Mac, with Xcode and cmake
+OBJECTS=objects DEPS=deps GRAIL_HOME=... GRAIL_UI_DIR=... borg/phone/ios/build.sh Borg.app iphoneos
+```
 
-## Not there yet
+For the simulator use `ios-simulator-aarch64` and `iphonesimulator`. Device
+builds require `SIGN_IDENTITY` and `PROFILE` from an Apple Developer account.
 
-Pasting images, the terminal panel, and notifications while the app is closed.
+## Known limitations
+
+- Clipboard image paste from the OS keyboard and the embedded terminal panel are
+  desktop-only for now.
+- Closed-app push delivery requires a configured `[remote] push_url` relay on
+  the host `borgd`.

@@ -26,10 +26,9 @@ proto-test:
       uv run --with pycapnp python3 proto/test_proto.py
     fi
 
-# Verify the shared @borg/client TypeScript package and mobile client suites.
+# Verify the @borg/client TypeScript package suite and types.
 client-test:
     cd packages/borg-client-ts && bun test && bunx tsc --noEmit
-    cd mobile && bun test
 
 # Run live multi-binary E2E, bad-network chaos, and v1->v2 migration suites.
 e2e:

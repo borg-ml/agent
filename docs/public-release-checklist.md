@@ -55,6 +55,9 @@ with default parallelism to catch races hidden by the serial workspace gate.
   and use `scripts/release.sh --resume-publish vX.Y.Z` from the original clean
   release commit at the tip of main. Never move a tag or overwrite a public
   release. If fixes are needed, make a new patch release.
+- When phone-app changes are included, rebuild the signed ARM64 APK and update
+  the `android` pre-release (plus `borg-android.apk.sha256`) with
+  `borg/phone/android/publish.sh` (see [`borg/phone/README.md`](../borg/phone/README.md)).
 
 ## Rollback
 

@@ -1,6 +1,6 @@
 # Borg Agent
 
-Borg Agent is a local-first coding agent built in **Grail** (the commit pinned in `borg/.grail-toolchain`) with a native **C11** substrate, a first-class native **Wayland + Vulkan Liquid Glass GUI** (`borg-ui`, default `borg` on Wayland), a first-class **terminal UI** (`borg-tui` / `borg tui`), durable SQLite WAL event/CAS store, Hybrid PQC Remote v2 transport (`X25519MLKEM768` + `SLH-DSA` QR pairing), persistent Python/Bun Code Mode, Blu extensions & lifecycle hooks, MCP/LSP tooling, and shared TypeScript/mobile clients.
+Borg Agent is a local-first coding agent built in **Grail** (the commit pinned in `borg/.grail-toolchain`) with a native **C11** substrate, a first-class native **Liquid Glass GUI** (`borg-ui` on desktop Linux/macOS/Windows and native [Android & iOS](borg/phone/README.md)), a first-class **terminal UI** (`borg-tui` / `borg tui`), durable SQLite WAL event/CAS store, Hybrid PQC Remote v2 transport (`X25519MLKEM768` + `SLH-DSA` QR pairing), persistent Python/Bun Code Mode, Blu extensions & lifecycle hooks, MCP/LSP tooling, and a pure-TypeScript `@borg/client` SDK.
 
 > **Looking for Borg `v0.24` (Rust)?** The frozen v0.24 Rust codebase (`v0.24.3` + post-release fixes) is archived on the [`legacy-agent`](https://github.com/borg-ml/agent/tree/legacy-agent) branch, tag `legacy-v1`, and [`borg-ml/legacy-agent`](https://github.com/borg-ml/legacy-agent).
 
@@ -45,7 +45,7 @@ Use `--name my-laptop` on first connect to choose a friendly name.
    ```sh
    borg connect '<borg-pair://v2/...>'
    ```
-   Enrolls the peer, completes and verifies the live Hybrid PQC handshake (preferring Tailscale -> LAN -> Relay with automatic failover and zero CA cert setup for direct links), and lets you run remote shell commands (`borg remote exec <host> '<cmd>'` or `borg.exec(cmd, host="<host>")`), copy files/directories at wire speed (`borg remote cp <src> <host>:<dst>` — zero OpenSSH/SFTP setup required) and remote agent tasks (`borg remote run <host> "<prompt>"` or `followup_task(target="host:<host>")`, even when the peer has zero open TUI windows) right away. Pass `--tui` to attach a remote TUI directly.
+   Enrolls the peer, completes and verifies the live Hybrid PQC handshake (racing Tailscale/LAN direct routes with Relay failover and zero CA cert setup for direct links), and lets you copy files/directories at wire speed (`borg remote cp <src> <host>:<dst>`), forward TCP ports over the E2E PQC tunnel (`borg remote forward <host> [local:]<remote>`), hand off an active thread with recent context and git state (`borg remote handoff <host>`), run remote agent tasks (`borg remote run <host> "<prompt>"` or `followup_task(target="host:<host>")`, even when the peer has zero open TUI windows), and—when the host opts in with `borg up --allow-peer-exec`—run remote shell commands (`borg remote exec <host> '<cmd>'` or `borg.exec(cmd, host="<host>")`). Pass `--tui` to attach a remote TUI directly. For phones, pair with the [native Android / iOS app](borg/phone/README.md) ([latest Android APK](https://github.com/borg-ml/agent/releases/download/android/borg-android.apk)).
 
 ### Share a running session between two computers
 
@@ -120,8 +120,8 @@ This is separate from the agent SDK's path-based `borg.show_image`.
 | `borg/` | Borg Grail binaries (`borg-ui` GUI, `borg` / `borg-tui` TUI, `borgd`, `borg-relay`, `borg-capture`, `borg-display`), Liquid Glass GUI (`borg/ui/`), TUI, daemon runtime, headless Wayland compositor, providers, tools, and test suites |
 | `native/` | C11 native substrate (`borg_crypto`, `borg_tls`, `borg_store`, `borg_client`, `borg_sys`, `borg_media`, `borg_push`, `borg_capture_wl`, `borg_display_ffi`, `borg_cua_helpers`) |
 | `proto/` | Cap'n Proto v2 wire schema (`borg_proto_v2.capnp`) and zero-dependency codecs (C11, Grail, TypeScript, Swift 6, Kotlin) |
-| `packages/borg-client-ts/` | Shared `@borg/client` pure-TypeScript Hybrid PQC + IndexedDB client used by web and mobile |
-| `borg/phone/` | Native Android & iOS Borg app (Grail + Vulkan/Metal) |
+| `packages/borg-client-ts/` | Pure-TypeScript `@borg/client` Hybrid PQC + IndexedDB client for web, Bun, and Node |
+| `borg/phone/` | Native [Android & iOS Borg app](borg/phone/README.md) (Grail + Vulkan/Metal; [Android APK](https://github.com/borg-ml/agent/releases/download/android/borg-android.apk)) |
 | `python/` | Persistent Python Code Mode runtime worker |
 | `tools/` | Cap'n Proto codegen (`gen_capnp.py`), mock providers, and companion utilities |
 | `tests/` | Multi-binary E2E and bad-network chaos test suites |
@@ -160,25 +160,18 @@ borg update
 This updates older Rust installations to v0.24.3 or leaves v0.24.3 in place.
 It does not install v0.25. Remove the override to resume checking GitHub Latest.
 
-**Linux x86-64 (v0.25):** Run `borg update` to download and verify the latest GitHub release for your
-platform and update the installation containing the running `borg` command.
-The local daemon also runs it in the background a minute after it starts and
-then every `[updates] check_interval_hours` (24 by default) when it is installed
-as `<prefix>/bin/borgd` beside `<prefix>/bin/borg`; `[updates] auto_install =
-false` turns that off. The local daemon adopts the
-replacement when idle. `borg update --check` only
-reports availability; `borg update --force` asks the local daemon to hand off a
-pending update immediately and may interrupt active work. It does not reinstall
-the current release. If the forced handoff fails, the local daemon still
-upgrades when idle.
+**Self-updating (`borg update`):** Run `borg update` to download and verify the latest GitHub release for your
+platform and update the installation containing the running `borg` command. Before replacing binaries, `borg update` snapshots `borg.db*` (keeping the last 3 backups) and rolls back automatically if the new binary fails its `--version` smoke check.
+The local daemon also checks in the background a minute after startup and
+then every `[updates] check_interval_hours` (24 by default) when installed
+as `<prefix>/bin/borgd` beside `<prefix>/bin/borg` (`[updates] auto_install =
+false` turns that off), adopting the replacement when idle. `borg update --check` only
+reports availability; `borg update --force` hands off immediately (interrupted
+root turns resume automatically on restart unless a recovery approval is pending).
 
 ## Building and testing
 
-The Grail builds use the Grail commit pinned in `borg/.grail-toolchain`. On first use, Grail's
-`tools/toolchain.mjs` (from the `../grail` checkout) checks it out and builds it once under
-`~/.cache/grail/toolchains`. Set `GRAIL_HOME` to build with another Grail checkout instead. When a
-Grail upgrade needs code changes, bump the pin in the same commit (Grail `docs/toolchains.md`) after
-`tools/grail-pin-check.sh` passes with the new pin. The first-class [Linux Wayland/Vulkan GUI](borg/ui/README.md) (`borg-ui`) is built and installed alongside the TUI (`borg-tui`) by `just install` (or standalone with `just gui`).
+The Grail builds use the Grail commit pinned in `borg/.grail-toolchain` and the `grail-ui` commit pinned in `borg/.grail-ui-commit`. On first use, `borg/tools/grail-toolchain.sh` checks out and caches the pinned Grail compiler under `~/.cache/grail/toolchains`. Set `GRAIL_HOME` or `GRAIL_UI_DIR` to build against local checkouts instead. When a Grail upgrade needs code changes, bump the pin in the same commit after `tools/grail-pin-check.sh` passes. The native [Liquid Glass GUI](borg/ui/README.md) (`borg-ui`) is built and installed alongside the TUI (`borg-tui`) by `just install` (or standalone with `just gui`); see [borg/phone/README.md](borg/phone/README.md) for Android and iOS builds and [CONTRIBUTING.md](CONTRIBUTING.md) for the full developer workflow.
 
 Import extension modules directly in each Grail source or test (`use strings;` for `.trim()`,
 `use iter;` for `.iter()`, `use vecs;` for `.sort()`). Slice and vector `.get(i)`, `.first()`
@@ -199,7 +192,7 @@ just bins
 just test
 just test-release
 
-# Run Cap'n Proto codec, @borg/client, mobile, borg-display, and live E2E suites
+# Run Cap'n Proto codec, @borg/client, borg-display, and live E2E suites
 just proto-test
 just client-test
 just display-verify
@@ -208,7 +201,7 @@ just e2e
 
 ## Key capabilities
 
-- **Native Liquid Glass GUI (`borg-ui`, default on Wayland)**: Pure native Wayland + linear-HDR Vulkan Liquid Glass desktop UI with curved 3D lens optics, ambient mode glow, 60 fps GPU SDF icons & spinners, warm sunburst activity sweeps, collapsible action groups with cubic-bezier disclosure chevrons, fullscreen live-streaming tool inspector, full markdown rendering, hairline compaction divider, floating Team/Agents & model/effort/access/context popovers, two-column Settings modal (`Ctrl+,`), instant pipelined image paste/attach, local voice dictation, and state-preserving `execv()` hot-reload.
+- **Native Liquid Glass GUI (`borg-ui` on desktop & phones)**: Pure native Vulkan/Metal Liquid Glass UI (`borg-ui`, default `borg` on Wayland, plus native [Android & iOS](borg/phone/README.md)) with curved 3D lens optics, ambient mode glow, GPU SDF icons & spinners, collapsible action groups, fullscreen live-streaming tool inspector, clickable markdown/web/`file://` links, per-turn timestamps & capitalized model attribution, automatic paged transcripts for huge sessions, Up/Down prompt history, floating Team/Agents & model/effort/access/context popovers, two-column Settings modal (`Ctrl+,`), multi-image paste/attach queue, pinch-to-zoom/swipe image viewer, local voice dictation, and state-preserving `execv()` hot-reload.
 - **First-class terminal UI (`borg-tui` / `borg tui`)**: Responsive vertical half-screen & wide launch/chat layouts, syntax-highlighted code and width-aware unified/split diffs, collapsible grouped tool-run accordions with nested scroll, intelligent drag-to-copy selection that skips chrome/gutters/diff markers/timers, rich mouse hover/click controls, unified Command Palette (`Tab`/`?`), `/` slash autocomplete, `@` file mentions, 1-/2-pane `/resume`, Thread Find (`Ctrl+F`), 10-section Settings (`Ctrl+,`), QR Sign-In modal, clickable mic + `Super+V` local dictation, and OpenCode-style `/export` (Markdown/JSON modal, clipboard, `$EDITOR`).
-- **Providers & thinking**: Native Anthropic, OpenAI/Codex, OpenCode Go, OpenRouter/custom providers, and Gemini ACP+MCP (with non-preemptive subagent steering); per-session reasoning effort (`min`..`xhigh`), `ultrathink` + shimmer, automatic OAuth refresh, and 11-lane interactive subscription logins + live quota usage.
-- **Remote v2**: Local `AF_UNIX`, direct TLS 1.3 `X25519MLKEM768`, and zero-plaintext `borg-relay` WSS/DPoP tunnels with terminal QR pairing, Day-2 zero-flag reconnect, and cross-instance peer messaging (`borg remote`).
+- **Providers & thinking**: Native Anthropic, OpenAI/Codex, OpenCode Go, OpenRouter/custom providers, and Gemini ACP+MCP (with non-preemptive subagent steering); per-session reasoning effort (`min`..`xhigh`), `ultrathink` + shimmer, first-party-aligned compaction budgets, automatic OAuth refresh, and 11-lane interactive subscription logins + live quota usage.
+- **Remote v2**: Local `AF_UNIX`, direct TLS 1.3 `X25519MLKEM768` (with last-good route memory and direct-route racing), and zero-plaintext `borg-relay` WSS/DPoP tunnels with QR/Taildrop pairing, multi-host pairing registry, device roles (`view`/`approve`/`operate`/`owner`) with live revocation, native FCM/APNs push wakeups, E2E PQC TCP port forwarding (`borg remote forward`), cross-machine thread handoff (`borg remote handoff`), and cross-instance peer messaging (`borg remote`).

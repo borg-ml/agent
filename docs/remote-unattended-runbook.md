@@ -35,21 +35,29 @@ override config values when supplied. `borg remote status` reports Tailscale,
 LAN, direct, relay errors, paired devices, and per-peer routes; `borg remote
 peers` lists enrolled peer hosts and their instances.
 
-## Paired devices
+## Paired devices, roles, and peer capabilities
 
-Every paired device can control this host. The relay forwards only devices the
-host has allowed, plus first-contact connections that carry the ticket of an
-open pairing window; it relays ciphertext and never decrypts it. A pairing
-window closes when a device pairs through it or when it expires.
+Each paired device has a role (`owner`, `operate`, `approve`, or `view`,
+configurable via the `device.set_role` RPC; newly paired devices default to
+`owner`). The relay forwards only devices the host has allowed, plus
+first-contact connections carrying the ticket of an open pairing window; it
+relays ciphertext and never decrypts it, enforces per-host client quotas, and
+applies a short allowlist-sync grace window (`503`) on fresh host reconnects. A
+pairing window closes when a device pairs through it or when it expires.
 
 ```sh
 borg remote unpair --device <DEVICE_ID>
 borg remote unpair --peer <HOST_ID>
+borg remote forward <peer> [local_port:]<remote_port>   # E2E PQC TCP port forward (`list`, `stop <id>`)
+borg remote handoff <peer> [--session <id>] [--cwd <dir>] [note...]
 ```
 
-Revoking a device ends its live connections at once and removes it from the
-relay's allow list. `--peer` removes an enrolled peer host and its directory
-entries.
+Revoking a device sends an authenticated fatal `UNAUTHORIZED` close on live
+connections immediately and removes it from the relay's allow list. `--peer`
+removes an enrolled peer host and its directory entries. Remote shell execution
+from peers (`borg remote exec` / `borg.exec(..., host=...)`) is **opt-in** and
+disabled by default (`borg up --allow-peer-exec` or `allow_peer_exec = true`
+under `[remote]` in `agent.toml`).
 
 ## Linux unattended operation
 
@@ -69,9 +77,13 @@ platform-native background service for `borgd`:
 Manage it with `borg service status`, `borg service restart`, and `borg service uninstall`.
 
 When idle, borgd re-execs itself with the same arguments once its binary is
-replaced (`--no-self-update` disables this; `borgd handoff` forces it,
-interrupting running turns). Background updates follow `[updates]
-auto_install` and `check_interval_hours` in agent.toml.
+replaced (`--no-self-update` disables this; `borgd handoff` forces an immediate
+handoff). Interrupted root turns auto-resume cleanly after a daemon restart or
+handoff (capped at 2 consecutive automatic resumes for crash-loop safety, and
+still pausing whenever a recovery approval is pending). `borg update` snapshots
+`borg.db*` before replacing binaries and rolls back automatically on a failed
+`--version` smoke check. Background updates follow `[updates] auto_install` and
+`check_interval_hours` in `agent.toml`.
 
 ## Preflight before leaving
 

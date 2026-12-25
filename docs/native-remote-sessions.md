@@ -32,9 +32,12 @@ the PC, so direct clipboard APIs see the PC clipboard. Bracketed text paste and
 OSC 52 copy continue to cross SSH.
 
 For phone and other-computer access without SSH, Borg Remote v2 pairs a device
-with `borg pair` (a `borg-pair://v2` URI and QR code) and connects over a direct
-TLS 1.3 listener (`borgd --listen`) or a `borg-relay` tunnel. `borg remote
-status` lists paired devices and `borg remote unpair` revokes one; see the
-[unattended-host runbook](remote-unattended-runbook.md). The Unix control
-socket stays local-only; exposing it over TCP would weaken the single-owner
-trust boundary.
+with `borg up` / `borg pair` (a `borg-pair://v2` URI + QR code, or Taildrop via
+`borg pair --to <device>`) and connects over a direct TLS 1.3 listener
+(`borgd --listen`) or a `borg-relay` tunnel. Use the native
+[Android / iOS app](../borg/phone/README.md) on phones, or `borg connect`,
+`borg remote forward`, and `borg remote handoff` between computers.
+`borg remote status` lists paired devices and `borg remote unpair` revokes one
+immediately; see the [unattended-host runbook](remote-unattended-runbook.md).
+The Unix control socket stays local-only; exposing it over TCP would weaken the
+single-owner trust boundary.

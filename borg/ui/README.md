@@ -1,22 +1,25 @@
-# Borg GUI — Native Wayland + Vulkan Liquid Glass (Linux)
+# Borg GUI — Native Liquid Glass (`borg-ui`)
 
-`borg ui` runs `borg-ui` next to `borg` on pure native Wayland + linear-HDR
-Vulkan Liquid Glass (zero SDL3 dependency). With the normal Borg build
-prerequisites, `native/dist/lib`, and `grail/graphics` (`make -C ~/grail/graphics lib`)
-in place, install glibc 2.34+, libvterm 0.3, `wayland-client`, `xkbcommon`,
-GLib 2.74+ (GIO), and HarfBuzz 15.2 (including `harfbuzz-raster`) development
-files, build `grail-ui`'s native archives, and build `borg-ui` from the
-repository root:
+`borg ui` runs `borg-ui` next to `borg` on native Wayland + linear-HDR Vulkan
+Liquid Glass on Linux (zero SDL3 dependency), with native macOS, Windows,
+Android, and iOS builds sharing the same `borg/ui` codebase (see
+[`borg/phone/README.md`](../phone/README.md) for phones).
+
+With the normal Borg prerequisites, `native/dist/lib`, and `grail-ui` (at the
+commit pinned in `borg/.grail-ui-commit`) built (`make -C ../grail-ui native`),
+build and atomically install `borg-ui` and its matching `libborg_client.so` from
+the repository root:
 
 ```sh
-git clone https://github.com/graillang/grail-ui.git ~/grail-ui
-make -C ~/grail-ui native
-borg/tools/build.sh build --module-root borg/ui \
-  --module-root "$HOME/grail-ui/src" \
-  --module-root "$HOME/grail-ui/access/src" \
-  --module-root "$HOME/grail-ui/text/src" -o borg/build/borg-ui borg/ui/borg_ui.grl
-borg/build/borg ui
+git clone https://github.com/graillang/grail-ui.git ../grail-ui
+make -C ../grail-ui native
+just gui          # release build + atomic install into ~/.local/bin (or `just gui-dev`)
+borg ui
 ```
+
+On Linux, prerequisites include glibc 2.34+, `libvterm` 0.3, `wayland-client`,
+`xkbcommon`, GLib 2.74+ (GIO), Vulkan, and HarfBuzz 15.2+ (including
+`harfbuzz-raster`).
 
 Compositor desktop translucency and backdrop blur (`ext-background-effect-v1`)
 are enabled by default. Optional environment toggles: `BORG_UI_OPAQUE=1` (or
@@ -176,14 +179,18 @@ Drag in chat drafts and cell editors to select text across lines. Ctrl+C copies
 the selection and Ctrl+X cuts it. Ctrl+Z undoes a text edit, Ctrl+Shift+Z or
 Ctrl+Y redoes it. Up to 32 edits stay in memory per editor. Sending a chat
 message clears its history on acknowledgement. Undo never sends, runs,
-changes runtime or modifies attachments. With SDL’s touch-to-mouse
-events enabled, swipe to scroll the transcript or tap a heading to activate
-it on release. With a mouse, drag to select visible transcript text;
-Ctrl+C copies the original text
-without headings, images or extra newlines from visual wrapping.
+changes runtime or modifies attachments. Swipe or drag on touch devices to scroll the transcript, or tap a heading or
+link to activate it on release. With a mouse, drag to select visible transcript
+text (Ctrl+C copies the original text without headings, images or extra newlines
+from visual wrapping), or click / Ctrl+click any markdown link, autolink, or
+bare `http(s)://` URL to open it (`file://` links normalize local paths and
+strip `#L...` fragments before opening in your system editor; non-local paths
+copy to the clipboard). Very large sessions page automatically (200 blocks per
+page) and load older history on scroll-up.
 Enter sends the draft (or steers a running turn); Ctrl+. stops that turn.
-Shift+Enter inserts a newline. Up/Down move within a multiline draft;
-Page Up/Down still scroll the transcript. The composer accepts up to
+Shift+Enter inserts a newline. Up/Down move within a multiline draft and cycle
+prompt history at the top/bottom boundary (sharing `<data dir>/drafts/prompt_history.txt`
+with the TUI); Page Up/Down still scroll the transcript. The composer accepts up to
 1 MiB of UTF-8 text including long multi-line pastes (over 60 KB uploads via
 chunked text blobs automatically). Use Ctrl+A/C/X/V
 for selection and clipboard, Shift+Left/Right to extend, and click to place
@@ -202,15 +209,12 @@ the desktop if you switch clients. Turning recovery off does not erase files.
 If delivery is unknown after a disconnect, inspect the transcript before
 resending.
 
-In chat press Ctrl+Shift+P and choose **Attach image** to open the desktop
-file picker (SDL3, requires a working portal or Zenity). Or drop one trusted
-local PNG or JPEG into chat. Either attaches to the current in-memory draft
-(Linux 5.6+, user-owned regular files only, no symlinks).
-The client decodes and re-encodes the pixels without file metadata. Both
-input and output must fit 2 MiB; the image must fit 16 megapixels.
-Ctrl+Delete removes the image. **Ctrl+Enter** or **Send** uploads and sends
-it when the session is idle. A drop or plain Enter alone never uploads.
-If sending fails after upload, the daemon may already have the image.
+In chat, click the attach button, paste an image from the clipboard (`Ctrl+V`),
+drop local PNG/JPEG/WebP/GIF files into chat, or press `Ctrl+Shift+P` and choose
+**Attach image** to open the native file picker. Multiple images can be queued
+on a single message; each thumbnail badge can be removed individually or with
+`Ctrl+Delete`. The client decodes and re-encodes pixels without file metadata
+and uploads queued attachments when you send the message.
 
 **Approvals:** Open the marked session and press F8 in live chat. Check the
 session, risk, tool and request text. Page Down advances; Home restarts.
@@ -242,9 +246,10 @@ on replay. Without this helper the source is still readable.
 Visible transcript images (including cell plots) load from verified session
 blobs up to 4 MiB. The client requests one blob at a time and retains up to
 12 fitted textures per window. Larger or missing images show the caption.
-Choose **Inspect** on an image heading (or Tab, then Enter) for a larger
-view. Click the picture or press Space to switch between fit and pixel
-view. Arrow keys pan; Back or Esc returns. Pixel view maps each decoded
+Click an image (or **Inspect**, or Tab then Enter) for the full-screen viewer:
+pinch or double-tap to zoom, drag to pan while zoomed, swipe sideways between
+images, or swipe down / press Esc to close. On desktop, Space also switches
+between fit and 1:1 pixel view and arrow keys pan. Pixel view maps each decoded
 pixel to one backing pixel, after fitting oversized sources to 2560×1600.
 This uses one additional texture while open. Only explicitly published
 screenshots appear here; private computer-use observations stay private.
