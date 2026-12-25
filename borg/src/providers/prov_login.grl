@@ -963,10 +963,35 @@ pub fn fetch_opencode_go_usage(api_key: &[u8], base: &[u8]) -> prov_auth::AuthEr
     json_answer(fetch("GET", &url, go_headers(api_key), "", "OpenCode Go usage")?, "OpenCode Go usage")
 }
 
+// The Google account `agy` is signed in to, or None.
+pub fn antigravity_account() -> string? {
+    argv := []string["agy".to_string(), "login".to_string(), "--status".to_string()];
+    keys := []string["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string()];
+    vals := []string["".to_string(), "".to_string()];
+    mut child := prov_router::spawn_child_env(&argv, "", &keys, &vals) ?? return None;
+    deadline := host::now_ms() + 3000;
+    mut who: string? = None;
+    loop {
+        now := host::now_ms();
+        if now >= deadline { break; }
+        match child.read_line(deadline - now) {
+            Ok(line) => {
+                if Some(at) := line.find("Signed in as ") {
+                    words := line.bytes()[at + "Signed in as ".len()..].split_whitespace();
+                    if words.len() > 0 { who = Some(words[0].to_text_lossy()); }
+                }
+            },
+            Err(_) => { break; }
+        }
+    }
+    child.close(500);
+    who
+}
+
 // Gemini quota from the official Antigravity CLI (`agy usage --json`), read within 10 s with
 // API keys removed so the subscription login answers.
 pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
-    unavailable := "Antigravity usage is unavailable; run agy acp --login on this host";
+    unavailable := "Antigravity usage is unavailable; run agy login on this host";
     mut argv := []string();
     argv.push("agy".to_string());
     argv.push("usage".to_string());
@@ -1251,9 +1276,10 @@ fn vendor_login_argv(lane: prov_auth::Lane) -> ([]string)? {
     mut argv := []string();
     match lane {
         .Gemini => {
+            // `agy acp --login` refuses while an account is signed in; this one replaces it.
             argv.push("agy".to_string());
-            argv.push("acp".to_string());
-            argv.push("--login".to_string());
+            argv.push("login".to_string());
+            argv.push("--no-browser".to_string());
         },
         .Grok => {
             argv.push("grok".to_string());

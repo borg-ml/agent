@@ -2837,6 +2837,9 @@ pub struct Daemon {
     // so warm and per-session `agy acp` processes do not keep using a cached previous account.
     acp_auth_gen: u64,
     acp_auth_sig: string,
+    // The Google account agy is signed in to, as last asked.
+    gemini_account: string?,
+    gemini_asked_ms: u64,
     // Non-blocking child process reaper, async `agent_mcp.call` cells, and paired-peer remote execs.
     reaping: []ReapingProc,
     mcp_cells: []PendingMcpCell,
@@ -3537,6 +3540,8 @@ impl Daemon {
             warm_acp_pending_full: false,
             acp_auth_gen: 1,
             acp_auth_sig: "".to_string(),
+            gemini_account: None,
+            gemini_asked_ms: 0,
             reaping: []ReapingProc(),
             mcp_cells: []PendingMcpCell(),
             bridge_execs: []BridgeExecPending(),
@@ -10638,7 +10643,15 @@ impl Daemon {
             .ToolCallArgsDelta(ta) => {
                 self.on_tool_call_args_delta(si, ta.index, ta.delta.bytes());
             },
-            .ToolCallDone(c) => {
+            .ToolCallDone(done) => {
+                mut c := done;
+                // A model that picked up another CLI's wrapper from the history means the tool inside.
+                if acp_is_generic_wrapper_name(c.name.bytes()) {
+                    if Some(inner) := unwrap_mcp_args(c.arguments.bytes()) {
+                        c.name = acp_effective_mcp_name(c.name.bytes(), b"", c.arguments.bytes()).to_text_lossy();
+                        c.arguments = inner;
+                    }
+                }
                 self.on_tool_call_done_preview(si, &c);
                 self.sessions[si].turn.calls.push(c);
             },
@@ -19142,6 +19155,10 @@ impl Daemon {
             },
             Err(e) => { _ := e; }
         }
+        // Antigravity's newer sign-in keeps its token in the OS keyring and leaves this marker.
+        if Ok(meta) := fs::metadata(&fs::join(home.bytes(), b".gemini/antigravity-unified-session").bytes) {
+            return f"unified:{meta.size()}:{meta.modified.seconds}:{meta.modified.nanos}";
+        }
         // Fallback when Antigravity stores its token in an OS keyring instead of the JSON file.
         state_path := fs::join(home.bytes(), b".gemini/antigravity-cli/cache/acp-auth-state.json").bytes;
         match fs::metadata(&state_path) {
@@ -19157,6 +19174,14 @@ impl Daemon {
             Err(e) => { _ := e; }
         }
         "".to_string()
+    }
+
+    // Asks agy who is signed in, at most once a minute.
+    fn ask_gemini_account(&mut self) {
+        now := mono_ms();
+        if (self.gemini_asked_ms != 0) && (now < self.gemini_asked_ms + 60000) { return; }
+        self.gemini_asked_ms = now;
+        self.gemini_account = prov_login::antigravity_account();
     }
 
     // Detects Antigravity/Gemini credential changes (or forces invalidation after `login.start`
@@ -20397,7 +20422,11 @@ impl Daemon {
         }
         self.flush_acp_text(si);
         call_id := sanitize_canonical_ident(at.call_id.bytes(), &f"acp_{mono_ms()}");
-        raw_name := if at.raw_name.len() > 0 {
+        // The tool itself, not the CLI's wrapper around it: another model picks the name up from here.
+        real := acp_effective_mcp_name(at.raw_name.bytes(), at.title.bytes(), at.raw_input.bytes());
+        raw_name := if (real.len() > 0) && !acp_is_generic_wrapper_name(&real) {
+            real
+        } else if at.raw_name.len() > 0 {
             strip_mcp_tool_prefix(at.raw_name.bytes())
         } else if at.tool_name.len() > 0 {
             strip_mcp_tool_prefix(at.tool_name.bytes())
@@ -23633,7 +23662,11 @@ impl Daemon {
             mut v := login_event_json(ev);
             if jget_str(&v, b"type") == "succeeded" {
                 if Some(lane) := prov_auth::parse_lane(self.login_lane.bytes()) {
-                    if lane == .Gemini { self.refresh_acp_auth(true); }
+                    if lane == .Gemini {
+                        self.refresh_acp_auth(true);
+                        self.gemini_asked_ms = 0;
+                        self.ask_gemini_account();
+                    }
                     name := if self.login_account.len() == 0 { "default".to_string() } else { self.login_account.bytes().to_text_lossy() };
                     self.forget_limits(lane, name.bytes());
                 }
@@ -24113,6 +24146,19 @@ impl Daemon {
                                     if u.error.len() > 0 {
                                         am.push(jm("stale_error", jstr(u.error.bytes())));
                                     }
+                                }
+                            }
+                            accounts.push(jobj(am));
+                        }
+                    }
+                    if (id == "google") && (accounts.len() == 0) {
+                        if Some(who) := &self.gemini_account {
+                            mut am := []json::Member[jm("kind", jstr(b"subscription")), jm("name", jstr(who.bytes())), jm("active", jbool(true))];
+                            for u in &self.usage {
+                                if (u.lane == id) && (u.account.len() == 0) {
+                                    am.push(jm("usage", prov_types::json_clone(&u.data)));
+                                    am.push(jm("usage_fetched_ms", jint(u.fetched_ms)));
+                                    if u.error.len() > 0 { am.push(jm("stale_error", jstr(u.error.bytes()))); }
                                 }
                             }
                             accounts.push(jobj(am));
@@ -25992,6 +26038,7 @@ impl Daemon {
             return self.settings_json(si);
         }
         if method == b"models.list" {
+            if self.gemini_asked_ms == 0 { self.ask_gemini_account(); }
             eff := self.effective_catalog();
             return jobj([]json::Member[
                 jm("ok", jbool(true)),
@@ -26141,6 +26188,7 @@ impl Daemon {
             return self.settings_json(si);
         }
         if method == b"accounts.list" {
+            self.ask_gemini_account();
             return self.accounts_json();
         }
         if method.starts_with(b"accounts.") {
@@ -26189,7 +26237,8 @@ impl Daemon {
         if method == b"usage.fetch" {
             if jget_bool(params, b"compare") {
                 // Gemini has one CLI login rather than named HTTP subscriptions.
-                if self.quota_reads.len() == 0 && (self.antigravity_auth_sig().len() > 0) {
+                self.ask_gemini_account();
+                if self.quota_reads.len() == 0 && self.gemini_account.is_some() {
                     self.fetch_usage(b"gemini", b"", false) ?? ();
                 }
                 self.compare_quota()?;
@@ -29121,7 +29170,20 @@ fn acp_tool_clone(at: &AcpToolBlock) -> AcpToolBlock {
     }
 }
 
+// The arguments inside a CLI's generic MCP call (`call_mcp_tool` with a server, a tool and its
+// arguments), or None for a call that is not wrapped.
+fn unwrap_mcp_args(raw: &[u8]) -> string? {
+    v := prov_types::parse_json(raw)?;
+    if v.get("ToolName").is_none() || v.get("ServerName").is_none() { return None; }
+    inner := v.get("Arguments")?;
+    if Some(t) := inner.as_str() { return Some(t.to_string()); }
+    Some(json::to_text(inner))
+}
+
 fn acp_canonical_args_json(at: &AcpToolBlock) -> string {
+    if Some(inner) := unwrap_mcp_args(at.raw_input.bytes()) {
+        if inner.len() <= 4096 { return inner; }
+    }
     if at.raw_input.len() > 0 {
         if Some(v) := prov_types::parse_json(at.raw_input.bytes()) {
             if v.as_object().is_some() {
