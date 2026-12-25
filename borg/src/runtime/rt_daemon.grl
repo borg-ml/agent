@@ -1374,6 +1374,7 @@ $copy enum Phase {
     Acp,
     Exec,
     Python,
+    Search,
     WaitAgent,
     Compact
 }
@@ -1546,6 +1547,24 @@ struct LspWait {
     block: u64,
     started: u64,
     call_id: string
+}
+
+// A tool call between its before hook and its result.
+struct OpenTool {
+    turn: u64,
+    block: u64,
+    started: u64,
+    summary: string,
+    input: string,
+    // Why the before hook blocked the call; empty when it may run.
+    blocked: string
+}
+
+struct RunningSearch {
+    call: prov_types::ToolCall,
+    args: json::Value,
+    open: OpenTool,
+    job: tool_builtins::SearchJob
 }
 
 struct AcpToolBlock {
@@ -1795,6 +1814,8 @@ struct Turn {
     // Active foreground non-blocking shell (`Phase::Exec`) or python cell (`Phase::Python`).
     running_shell: []BgShell,
     running_cell: []BgCell,
+    // Active `search_files` (`Phase::Search`).
+    running_search: []RunningSearch,
     // Live tool-call cards opened while the provider is still streaming tool call arguments.
     streaming_tools: []StreamingTool,
     // The user steered while a call was being written: it starts, then moves to the background.
@@ -1891,6 +1912,7 @@ fn idle_turn() -> Turn {
         pending_steers: []QueuedPrompt(),
         running_shell: []BgShell(),
         running_cell: []BgCell(),
+        running_search: []RunningSearch(),
         streaming_tools: []StreamingTool(),
         steer_after_call: false,
         acp_tools: []AcpToolBlock(),
@@ -5150,7 +5172,7 @@ impl Daemon {
             if s.cells.running { timeout = timeout.min(25); }
             if s.turn.active {
                 ph := s.turn.phase;
-                if (ph == Phase::Exec) || (ph == Phase::Python) {
+                if (ph == Phase::Exec) || (ph == Phase::Python) || (ph == Phase::Search) {
                     running_io = true;
                 } else if ph == Phase::Tools {
                     non_io = true;
@@ -10573,6 +10595,8 @@ impl Daemon {
             self.step_running_exec(si);
         } else if ph == Phase::Python {
             self.step_running_python(si);
+        } else if ph == Phase::Search {
+            self.step_running_search(si);
         } else if ph == Phase::Acp {
             self.acp_pump(si);
         } else if ph == Phase::WaitAgent {
@@ -12319,6 +12343,7 @@ impl Daemon {
             self.block_commit(si, wbid);
             self.sessions[si].turn.wait_block_id = 0;
         }
+        self.cancel_running_search(si, notice_why);
         while self.sessions[si].turn.running_shell.len() > 0 {
             mut sh := self.sessions[si].turn.running_shell.remove(0);
             tool_builtins::close_fd(sh.proc.stdout_fd);
@@ -12663,6 +12688,9 @@ impl Daemon {
             // Move the running Python cell to the background instead of killing it.
             self.background_running_cell(si, b"Python cell moved to background so you can answer the user's new message while it keeps running.", true);
             self.defer_unanswered_calls(si);
+        } else if ph == Phase::Search {
+            self.cancel_running_search(si, b"stopped: the user sent a new message");
+            self.defer_unanswered_calls(si);
         } else if ph == Phase::WaitAgent {
             if self.sessions[si].turn.wait_block_id != 0 {
                 wcid := self.sessions[si].turn.wait_call_id.bytes().to_text_lossy();
@@ -12980,7 +13008,8 @@ impl Daemon {
     }
 
     // Dispatches an approved turn tool: `exec` and `python` run non-blockingly so incoming user
-    // messages can background them without blocking or killing the child process.
+    // messages can background them without blocking or killing the child process. `search_files`
+    // may read a whole tree, so it runs on its own thread.
     fn start_or_execute_tool(&mut self, si: u64, c: &prov_types::ToolCall, conf: tool_cua::Confirmation?) {
         if !Daemon::is_blocking_wait_tool_name(c.name.bytes()) && (c.name != "get_goal") && (c.name != "get_plan") && (c.name != "list_agents") && (c.name != "list_models") && (c.name != "list_watchers") && (c.name != "query_history") && (c.name != "history_index") {
             self.sessions[si].turn.ran_non_wait_tool = true;
@@ -12997,9 +13026,65 @@ impl Daemon {
             self.start_wait_agent_tool(si, c);
             return;
         }
+        if c.name == "search_files" {
+            self.start_search_tool(si, c);
+            return;
+        }
         r := self.execute_tool_with(si, c, conf);
         self.sessions[si].turn.results.push(r);
         self.sessions[si].turn.call_index += 1;
+    }
+
+    fn start_search_tool(&mut self, si: u64, c: &prov_types::ToolCall) {
+        (args, open) := self.open_tool(si, c);
+        if open.blocked.len() > 0 {
+            self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().to_text_lossy(), content: open.blocked, is_error: true });
+            self.sessions[si].turn.call_index += 1;
+            return;
+        }
+        mut err := "cannot start the search thread".to_string();
+        match self.tool_context(si) {
+            Ok(ctx) => {
+                if Some(job) := tool_builtins::start_search(ctx, json::to_text(&args)) {
+                    self.sessions[si].turn.running_search.push(RunningSearch { call: clone_call(c), args, open, job });
+                    self.sessions[si].turn.phase = Phase::Search;
+                    return;
+                }
+            },
+            Err(e) => { err = e.show(); }
+        }
+        self.finish_search(si, c, &args, &open, false, err);
+    }
+
+    fn step_running_search(&mut self, si: u64) {
+        if self.sessions[si].turn.running_search.len() == 0 {
+            self.sessions[si].turn.phase = Phase::Tools;
+            return;
+        }
+        r := self.sessions[si].turn.running_search[0].job.poll() ?? return;
+        s := self.sessions[si].turn.running_search.remove(0);
+        self.finish_search(si, &s.call, &s.args, &s.open, r.ok, r.content);
+        self.sessions[si].turn.phase = Phase::Tools;
+    }
+
+    fn finish_search(&mut self, si: u64, c: &prov_types::ToolCall, args: &json::Value, open: &OpenTool, ok: bool, result: string) {
+        content := self.close_tool(si, c, args, open, ok, result, None);
+        self.sessions[si].turn.results.push(ToolResult {
+            id: c.id.bytes().to_text_lossy(),
+            content: rt_context::truncate_tool_output(&content, 65536).content,
+            is_error: !ok
+        });
+        self.sessions[si].turn.call_index += 1;
+    }
+
+    fn cancel_running_search(&mut self, si: u64, why: &[u8]) {
+        while self.sessions[si].turn.running_search.len() > 0 {
+            s := self.sessions[si].turn.running_search.remove(0);
+            dur := (mono_ms() - s.open.started).min(u32::MAX.u64()).u32();
+            done := make_tool_card(s.call.id.bytes(), b"search_files", borg_proto::TOOL_STATUS_CANCELLED, s.open.summary.bytes(), s.open.input.bytes(), why, None, Some(dur));
+            self.block_replace(si, s.open.block, done);
+            self.block_commit(si, s.open.block);
+        }
     }
 
     fn start_exec_tool(&mut self, si: u64, c: &prov_types::ToolCall) {
@@ -14495,10 +14580,8 @@ impl Daemon {
         self.execute_tool_with_images(si, c, conf, true).0
     }
 
-    fn execute_tool_with_images(&mut self, si: u64, c: &prov_types::ToolCall, conf: tool_cua::Confirmation?, attach_to_turn: bool) -> (ToolResult, []json::Value) {
-        if c.name == SEND_USER_MESSAGE_TOOL {
-            return (self.send_user_message(si, c), []json::Value());
-        }
+    // Runs the before hook and shows the running card.
+    fn open_tool(&mut self, si: u64, c: &prov_types::ToolCall) -> (json::Value, OpenTool) {
         turn := self.sessions[si].turn.id;
         name := c.name.bytes().to_text_lossy();
         started := mono_ms();
@@ -14533,12 +14616,60 @@ impl Daemon {
         (card_summary, card_input) := tool_start_view(&cwd_bytes, name.bytes(), &args, args_text_now.bytes());
         card := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_RUNNING, card_summary.bytes(), card_input.bytes(), b"", None, None);
         block := self.open_or_reuse_tool_block(si, turn, c.id.bytes(), card);
+        mut blocked := "".to_string();
         if before_hook.blocked {
-            why := if before_hook.reason.len() > 0 { before_hook.reason } else { f"blocked by tool_execute_before hook for `{name}`" };
-            done_b := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_FAILED, card_summary.bytes(), card_input.bytes(), why.bytes(), None, Some(0));
+            blocked = if before_hook.reason.len() > 0 { before_hook.reason } else { f"blocked by tool_execute_before hook for `{name}`" };
+            done_b := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_FAILED, card_summary.bytes(), card_input.bytes(), blocked.bytes(), None, Some(0));
             self.block_replace(si, block, done_b);
             self.block_commit(si, block);
-            return (ToolResult { id: c.id.bytes().to_text_lossy(), content: why, is_error: true }, []json::Value());
+        }
+        (args, OpenTool { turn, block, started, summary: card_summary, input: card_input, blocked })
+    }
+
+    // Runs the after hook and shows the finished card. Answers the call's final output.
+    fn close_tool(&mut self, si: u64, c: &prov_types::ToolCall, args: &json::Value, open: &OpenTool, ok: bool, output: string, exit: i32?) -> string {
+        name := c.name.bytes().to_text_lossy();
+        mut content := output;
+        after_payload := jobj([]json::Member[
+            jm("event", jstr(b"tool_execute_after")),
+            jm("tool", jstr(name.bytes())),
+            jm("ok", jbool(ok)),
+            jm("output", jstr(&trunc_text(content.bytes(), 16384))),
+            jm("session_id", jstr(self.sessions[si].key.bytes())),
+            jm("cwd", jstr(self.sessions[si].cwd.bytes()))
+        ]);
+        after_hook := self.run_hooks(si, b"tool_execute_after", name.bytes(), &after_payload);
+        for n in &after_hook.notices {
+            self.notice(si, open.turn, borg_proto::NOTICE_LEVEL_INFO, n.bytes(), b"extension_hook");
+        }
+        if Some(repl) := after_hook.replace_output {
+            content = repl;
+        }
+        if after_hook.append_text.len() > 0 {
+            if (content.len() > 0) && !content.ends_with("\n") {
+                content.append("\n");
+            }
+            content.append(&after_hook.append_text);
+        }
+        dur := (mono_ms() - open.started).min(u32::MAX.u64()).u32();
+        status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
+        cwd_bytes := self.sessions[si].cwd.bytes().to_vec();
+        (done_summary, done_input, done_output) := tool_done_view(&cwd_bytes, name.bytes(), args, open.summary.bytes(), open.input.bytes(), ok, content.bytes(), opt_i32(&exit));
+        done := make_tool_card(c.id.bytes(), name.bytes(), status, done_summary.bytes(), done_input.bytes(), done_output.bytes(), opt_i32(&exit), Some(dur));
+        self.block_replace(si, open.block, done);
+        self.block_commit(si, open.block);
+        content
+    }
+
+    fn execute_tool_with_images(&mut self, si: u64, c: &prov_types::ToolCall, conf: tool_cua::Confirmation?, attach_to_turn: bool) -> (ToolResult, []json::Value) {
+        if c.name == SEND_USER_MESSAGE_TOOL {
+            return (self.send_user_message(si, c), []json::Value());
+        }
+        turn := self.sessions[si].turn.id;
+        name := c.name.bytes().to_text_lossy();
+        (args, open) := self.open_tool(si, c);
+        if open.blocked.len() > 0 {
+            return (ToolResult { id: c.id.bytes().to_text_lossy(), content: open.blocked, is_error: true }, []json::Value());
         }
         effect := self.effect_of(name.bytes());
         side_effect := (effect != .ReadOnly);
@@ -14610,33 +14741,7 @@ impl Daemon {
             outcome := json::to_text(&jobj([]json::Member[jm("ok", jbool(ok))]));
             rt_durable::effect_settle(&self.store, &mut handle[0], ok, b"", outcome.bytes()) ?? ();
         }
-        after_payload := jobj([]json::Member[
-            jm("event", jstr(b"tool_execute_after")),
-            jm("tool", jstr(name.bytes())),
-            jm("ok", jbool(ok)),
-            jm("output", jstr(&trunc_text(content.bytes(), 16384))),
-            jm("session_id", jstr(self.sessions[si].key.bytes())),
-            jm("cwd", jstr(self.sessions[si].cwd.bytes()))
-        ]);
-        after_hook := self.run_hooks(si, b"tool_execute_after", name.bytes(), &after_payload);
-        for n in &after_hook.notices {
-            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, n.bytes(), b"extension_hook");
-        }
-        if Some(repl) := after_hook.replace_output {
-            content = repl;
-        }
-        if after_hook.append_text.len() > 0 {
-            if (content.len() > 0) && !content.ends_with("\n") {
-                content.append("\n");
-            }
-            content.append(&after_hook.append_text);
-        }
-        dur := (mono_ms() - started).min(u32::MAX.u64()).u32();
-        status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-        (done_summary, done_input, done_output) := tool_done_view(&cwd_bytes, name.bytes(), &args, card_summary.bytes(), card_input.bytes(), ok, content.bytes(), opt_i32(&exit));
-        done := make_tool_card(c.id.bytes(), name.bytes(), status, done_summary.bytes(), done_input.bytes(), done_output.bytes(), opt_i32(&exit), Some(dur));
-        self.block_replace(si, block, done);
-        self.block_commit(si, block);
+        content = self.close_tool(si, c, &args, &open, ok, content, exit);
         out_content := if (name == "wait_agent") || (name == "inspect_agent") || (name == "list_agents") || (name == "get_message_status") || (name == "list_unread_team_messages") {
             content
         } else if (name == "python") || (name == tool_codemode::RUNTIME_EXEC_TOOL) {
@@ -29220,6 +29325,7 @@ fn tool_done_view(cwd: &[u8], name: &[u8], args: &json::Value, start_detail: &[u
                     n := arr.len();
                     more := if trunc { "+" } else { "" };
                     outcome = if n == 0 { "no matches".to_string() } else if (n == 1) && !trunc { "1 match".to_string() } else { f"{n}{more} matches" };
+                    if jget_bool(&v, b"timed_out") { outcome.append(", timed out"); }
                     for m in arr {
                         if out_prev.len() > 11500 {
                             break;
