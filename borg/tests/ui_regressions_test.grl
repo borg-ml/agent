@@ -5,7 +5,9 @@ use ui_buffer;
 use ui_composer;
 use borg_types;
 use json;
+use ui_geometry;
 use ui_goal;
+use ui_team;
 
 fn assert_true(cond: bool, msg: &str) {
     if !cond {
@@ -188,6 +190,37 @@ fn test_goal_ui_state_and_popover() {
     (_, _) := pop.key(81, 0, &pst); // row 3 (clear)
     (_, c_clr) := pop.key(40, 0, &pst);
     assert_true(c_clr.kind == ui_goal::CMD_CONTROL && c_clr.action == "clear", "row 3 clears goal");
+    // 6. Long goal supports wheel scrolling and click/key expand & collapse.
+    pop.toggle(200, 500, &st);
+    pop.box = ui_geometry::Rect { x: 100, y: 100, w: 480, h: 240 };
+    pop.body_rect = ui_geometry::Rect { x: 110, y: 162, w: 460, h: 120 };
+    pop.toggle_rect = ui_geometry::Rect { x: 114, y: 282, w: 452, h: 22 };
+    pop.total_lines = 14;
+    pop.max_scroll = 160;
+    assert_true(pop.pointer(200, 220) == .Hand, "long goal body is clickable to expand");
+    assert_true(pop.wheel(200, 220, 2.0) && pop.scroll_px == 56, "wheel scrolls goal objective down");
+    assert_true(pop.wheel(200, 220, 100.0) && pop.scroll_px == 160, "wheel clamps at max_scroll");
+    assert_true(pop.wheel(200, 220, -100.0) && pop.scroll_px == 0, "wheel clamps at top");
+    (_, _) := pop.key(78, 0, &st); // PageDown
+    assert_true(pop.scroll_px == 120, "PageDown scrolls goal objective");
+    (_, _) := pop.key(75, 0, &st); // PageUp
+    assert_true(pop.scroll_px == 0, "PageUp scrolls goal objective back up");
+    (clicked_exp, c_exp) := pop.click(200, 220, &st);
+    assert_true(clicked_exp && c_exp.kind == ui_goal::CMD_NONE && pop.expanded, "clicking long goal body expands it");
+    (clicked_col, _) := pop.click(200, 290, &st);
+    assert_true(clicked_col && !pop.expanded && pop.scroll_px == 0, "clicking toggle collapses and resets scroll");
+
+    // 7. Subagents popover supports pixel scrolling and pinned close button.
+    mut tpop := ui_team::Popover { .. };
+    tpop.open_pinned();
+    tpop.box_r = ui_geometry::Rect { x: 100, y: 100, w: 460, h: 300 };
+    tpop.close_rect = ui_geometry::Rect { x: 526, y: 110, w: 24, h: 24 };
+    tpop.max_scroll = 200;
+    assert_true(tpop.close_hit(535, 120), "pinned subagents popover exposes close hit");
+    assert_true(tpop.wheel(2.0) && tpop.scroll_px == 56, "subagents popover scrolls smoothly in pixels");
+    assert_true(tpop.wheel(20.0) && tpop.scroll_px == 200, "subagents popover clamps scroll");
+    tpop.close();
+    assert_true(!tpop.open() && tpop.scroll_px == 0, "closing subagents popover resets scroll");
     println("  ok test_goal_ui_state_and_popover");
 }
 

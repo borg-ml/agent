@@ -917,9 +917,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     }
                 } else if app.focused_subagent {
                     if hov_back {
-                        w.pill(rect(hdr_r.x + 3, hdr_r.y + 3, back_btn_w - 6, hdr_r.h - 6), 0x9e7bff, 0.16, 0x6f4ad8, 0.10, 0xc8b5ff, 0.28);
+                        w.pill(rect(hdr_r.x + 3, hdr_r.y + 3, back_btn_w - 6, hdr_r.h - 6), 0xffffff, 0.11, 0xffffff, 0.06, 0xffffff, 0.20);
                     }
-                    w.label(hdr_r.x + 12, 35, back_btn_w - 14, "‹  Director", if hov_back { 0xffffff } else { 0xd6c4ff }, 13.5, 540.0);
+                    w.label(hdr_r.x + 12, 35, back_btn_w - 14, "‹  Director", if hov_back { 0xffffff } else { 0xd8ced2 }, 13.5, 540.0);
                     if pill_t_show.len() > 0 {
                         w.fill_alpha(rect(hdr_r.x + back_btn_w + 1, hdr_r.y + 10, 1, 16), 0xffffff, 0.11);
                     }
@@ -1160,7 +1160,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                         }
                     }
                     if team_pop.open() && team_pop.contains(x, y) {
-                        if Some(ri) := team_pop.hit_row(x, y) { shape = .Hand; hkey = 7100 + ri; }
+                        if team_pop.close_hit(x, y) { shape = .Hand; hkey = 7002; }
+                        else if Some(ri) := team_pop.hit_row(x, y) { shape = .Hand; hkey = 7100 + ri; }
                         else { hkey = 7001; }
                     } else if !app.pending && back_rect.w > 0 && ui_geometry::contains(back_rect, x, y) {
                         shape = .Hand; hkey = 8001;
@@ -1383,6 +1384,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
         }
         if reading && goal_pop.open() && !search.open && !editing {
+            if e.kind == 0x403 {
+                (mx, my) := w.pointer_pos();
+                delta := w.scrolled(&e, 28.0, false);
+                if goal_pop.wheel(mx.i64(), my.i64(), delta) { app.dirty = true; }
+                continue;
+            }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
                 (handled, cmd) := goal_pop.click(e.x.i64(), e.y.i64(), &app.goal);
                 if cmd.kind == ui_goal::CMD_CONTROL {
@@ -1799,11 +1806,14 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             if e.kind == 0x403 {
                 // Wheel vertical delta overlays button.x; direction overlays button.y.
-                delta := w.scrolled(&e, 40.0, true);
                 (mpx, mpy) := w.pointer_pos();
                 if team_pop.contains(mpx.i64(), mpy.i64()) {
-                    if team_pop.wheel(delta) { app.dirty = true; }
-                } else if drafts[draft].wheel(mpx.i64(), mpy.i64(), delta) {
+                    td := w.scrolled(&e, 28.0, false);
+                    if team_pop.wheel(td) { app.dirty = true; }
+                    continue;
+                }
+                delta := w.scrolled(&e, 40.0, true);
+                if drafts[draft].wheel(mpx.i64(), mpy.i64(), delta) {
                     app.dirty = true;
                 } else if reader.wheel_at(mpx.i64(), mpy.i64(), delta, reduced, &app.transcript) {
                     app.dirty = true;
@@ -1844,6 +1854,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 cx := e.x.i64();
                 cy := e.y.i64();
                 if team_pop.open() {
+                    if team_pop.close_hit(cx, cy) {
+                        team_pop.close();
+                        app.dirty = true;
+                        continue;
+                    }
                     if Some(ri) := team_pop.hit_row(cx, cy) {
                         activate_team_row(ri, &mut team_pop, app, &mut reader, &mut picker, &mut goal_pop, &mut plan_pop, &mut bg_pop);
                         continue;

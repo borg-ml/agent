@@ -414,12 +414,42 @@ pub struct Popover {
     pub inactive_expanded: bool = false,
     pub selected: u64 = 0,
     pub scroll: u64 = 0,
+    pub scroll_px: i64 = 0,
+    pub max_scroll: i64 = 0,
+    pub auto_reveal: bool = false,
     pub opened_ns: u64 = 0,
     pub settled: bool = true,
     pub box_r: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub close_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub list_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub visible: []VisibleRow = [],
     pub row_rects: []ui_geometry::Rect = [],
     pub row_indices: []u64 = []
+}
+
+fn team_row_height(r: &VisibleRow) -> i64 {
+    if r.target_kind == TARGET_INACTIVE { 28 } else { 44 }
+}
+
+fn meta_line(r: &VisibleRow) -> string {
+    mut out := "".to_string();
+    if r.shortcut_idx < 10 {
+        d := (r.shortcut_idx + 1) % 10;
+        out = f"{d}";
+    }
+    if r.model.len() > 0 {
+        if out.len() > 0 { out.append(" · "); }
+        out.append(&r.model);
+    }
+    if r.effort.len() > 0 {
+        if out.len() > 0 { out.append(" · "); }
+        out.append(&r.effort);
+    }
+    if r.mode.len() > 0 {
+        if out.len() > 0 { out.append(" · "); }
+        out.append(&r.mode);
+    }
+    out
 }
 
 impl Popover {
@@ -433,6 +463,7 @@ impl Popover {
         if !self.open() {
             self.opened_ns = ui_window::ticks();
             self.settled = false;
+            self.scroll_px = 0;
         }
         self.pinned = true;
         self.hover_open = false;
@@ -444,6 +475,7 @@ impl Popover {
             self.hover_open = true;
             self.opened_ns = ui_window::ticks();
             self.settled = false;
+            self.scroll_px = 0;
         }
     }
 
@@ -451,7 +483,11 @@ impl Popover {
         self.pinned = false;
         self.hover_open = false;
         self.settled = true;
+        self.scroll_px = 0;
+        self.max_scroll = 0;
         self.box_r = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.close_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+        self.list_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.row_rects.clear();
         self.row_indices.clear();
     }
@@ -466,8 +502,12 @@ impl Popover {
         self.open() && self.box_r.w > 0 && ui_geometry::contains(self.box_r, x, y)
     }
 
+    pub fn close_hit(&self, x: i64, y: i64) -> bool {
+        self.pinned && self.close_rect.w > 0 && ui_geometry::contains(self.close_rect, x, y)
+    }
+
     pub fn hit_row(&self, x: i64, y: i64) -> u64? {
-        if !self.open() { return None; }
+        if !self.open() || !ui_geometry::contains(self.list_rect, x, y) { return None; }
         for i in self.row_rects.len() {
             if ui_geometry::contains(self.row_rects[i], x, y) {
                 return Some(self.row_indices[i]);
@@ -480,16 +520,15 @@ impl Popover {
         if self.visible.len() == 0 { return; }
         next := (self.selected.i64() + delta).clamp(0, (self.visible.len() - 1).i64()).u64();
         self.selected = next;
+        self.auto_reveal = true;
     }
 
     pub fn wheel(&mut self, delta: f64) -> bool {
-        cap: u64 = 10;
-        if self.visible.len() <= cap { return false; }
-        max_s := self.visible.len() - cap;
-        prev := self.scroll;
-        if delta > 0.0 { self.scroll = (self.scroll + 1).min(max_s); }
-        else if delta < 0.0 { self.scroll = self.scroll - self.scroll.min(1); }
-        self.scroll != prev
+        if self.max_scroll <= 0 { return false; }
+        prev := self.scroll_px;
+        step := (delta * 28.0).round().i64();
+        self.scroll_px = (self.scroll_px + step).clamp(0, self.max_scroll);
+        self.scroll_px != prev
     }
 
     pub fn paint(
@@ -509,6 +548,8 @@ impl Popover {
         self.row_indices.clear();
         if !self.open() {
             self.box_r = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+            self.close_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+            self.list_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
             return;
         }
         self.visible = build_visible_rows(
@@ -517,157 +558,176 @@ impl Popover {
         );
         if self.visible.len() == 0 {
             self.box_r = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+            self.close_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
+            self.list_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
             return;
         }
         if self.selected >= self.visible.len() { self.selected = self.visible.len() - 1; }
-        cap: u64 = 10;
-        shown := self.visible.len().min(cap);
-        max_s := self.visible.len() - shown;
-        if self.scroll > max_s { self.scroll = max_s; }
-        if self.selected < self.scroll { self.scroll = self.selected; }
-        else if self.selected >= self.scroll + shown { self.scroll = self.selected + 1 - shown; }
 
-        // Dynamic TUI-inspired table width (clamped to viewport)
-        mut show_effort := false;
-        mut show_mode := false;
-        mut show_usage := false;
-        for r in &self.visible {
-            if r.target_kind == TARGET_INACTIVE { continue; }
-            if r.effort.len() > 0 { show_effort = true; }
-            if r.mode.len() > 0 { show_mode = true; }
-            if r.usage.len() > 0 { show_usage = true; }
+        // Compute total scrollable list height and reveal keyboard selection when moved
+        mut total_h: i64 = 8;
+        mut sel_top: i64 = 0;
+        mut sel_h: i64 = 44;
+        for i in self.visible.len() {
+            rh := team_row_height(&self.visible[i]);
+            if i == self.selected { sel_top = total_h; sel_h = rh; }
+            total_h += rh;
         }
-        pop_w := ((w.width - 32).min(if show_usage || show_mode { 700.i64() } else { 580.i64() })).max(360);
-        row_h: i64 = 30;
-        hdr_h: i64 = 56; // title + column header
-        foot_h: i64 = 10;
-        pop_h := hdr_h + shown.i64() * row_h + foot_h;
 
-        // Subtle 95ms ease-out rise animation with guaranteed final settled frame
-        el_ns := if self.opened_ns > 0 { ui_window::ticks().saturating_sub(self.opened_ns) } else { 95_000_000 };
-        if el_ns >= 95_000_000 { self.settled = true; }
-        t := (el_ns.f64() / 95_000_000.0).clamp(0.0, 1.0);
-        ease := 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+        pop_w := (w.width - 32).min(480).max(300);
+        hdr_h: i64 = 46;
+        foot_h: i64 = 30;
+        max_list_h: i64 = (w.height - 200).clamp(160, 400);
+        list_h := total_h.min(max_list_h).max(48);
+        self.max_scroll = (total_h - list_h).max(0);
+        if self.auto_reveal {
+            self.auto_reveal = false;
+            if sel_top < self.scroll_px { self.scroll_px = sel_top; }
+            else if sel_top + sel_h > self.scroll_px + list_h { self.scroll_px = sel_top + sel_h - list_h; }
+        }
+        self.scroll_px = self.scroll_px.clamp(0, self.max_scroll);
+        pop_h := hdr_h + list_h + foot_h;
+
+        el_ns := if self.opened_ns > 0 { ui_window::ticks().saturating_sub(self.opened_ns) } else { 115_000_000 };
+        if el_ns >= 115_000_000 { self.settled = true; }
+        t := (el_ns.f64() / 115_000_000.0).clamp(0.0, 1.0);
+        ease := if w.prefs.reduced { 1.0 } else { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) };
         y_off := ((1.0 - ease) * 6.0).round().i64();
 
         bx := (anchor.x - 10).clamp(16, (w.width - pop_w - 16).max(16));
-        by := (anchor.y - pop_h - 8 + y_off).max(60);
+        by := (anchor.y - pop_h - 10 + y_off).max(62);
         br := ui_geometry::Rect { x: bx, y: by, w: pop_w, h: pop_h };
         self.box_r = br;
+        self.list_rect = ui_geometry::Rect { x: bx + 8, y: by + hdr_h, w: pop_w - 16, h: list_h };
+        self.close_rect = if self.pinned {
+            ui_geometry::Rect { x: bx + pop_w - 34, y: by + 10, w: 24, h: 24 }
+        } else {
+            ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 }
+        };
 
-        // Floating Apple Liquid Glass Popover surface (real frosted Liquid Glass!)
-        (gpx, gpy) := w.pointer_pos();
-        w.unclip();
-        w.glass(br, 14.0, 4.0, ui_glass::sheet(), gpx, gpy, 0.22 * ease);
-        w.set_layer(1);
-        w.card(br, 14.0, 4.0, 1.0, 0x1e1922, ui_glass::POPOVER_FILL_TOP * ease, 0x161219, ui_glass::POPOVER_FILL_BOT * ease, 0xc4b5fd, 0.28 * ease);
-        w.set_text_alpha(ease);
-
-        (running_n, waiting_n, _) := counts(rows);
-        mut title := f"Team  ·  {running_n} working";
-        if waiting_n > 0 { title.append(&f"  ·  {waiting_n} waiting"); }
-        w.label(bx + 16, by + 23, pop_w - 180, &title, 0xd8ccff, 13.0, 620.0);
-        hint := "1–9 switch · Esc";
-        hw := w.label_width(hint, 11.0, 450.0) ?? 86;
-        w.label(bx + pop_w - hw - 16, by + 22, hw + 4, hint, 0x73696e, 11.0, 450.0);
-
-        // Column positions
-        col_num := bx + 14;
-        col_agent := bx + 34;
-        col_usage := bx + pop_w - 14;
-        usage_w: i64 = if show_usage { 56 } else { 0 };
-        state_w: i64 = 78;
-        mode_w: i64 = if show_mode { 46 } else { 0 };
-        eff_w: i64 = if show_effort { 58 } else { 0 };
-        col_state := col_usage - usage_w - state_w;
-        col_mode := col_state - mode_w;
-        col_eff := col_mode - eff_w;
-        mdl_w: i64 = ((pop_w - 280).min(156)).max(96);
-        col_model := (col_eff - mdl_w - 10).max(col_agent + 110);
-        agent_w := (col_model - col_agent - 12).max(80);
-
-        // Table header row
-        hy := by + 44;
-        w.label(col_agent, hy, agent_w, "AGENT", 0x73696e, 10.5, 600.0);
-        w.label(col_model, hy, mdl_w, "MODEL", 0x73696e, 10.5, 600.0);
-        if show_effort { w.label(col_eff, hy, eff_w, "EFFORT", 0x73696e, 10.5, 600.0); }
-        if show_mode { w.label(col_mode, hy, mode_w, "MODE", 0x73696e, 10.5, 600.0); }
-        w.label(col_state, hy, state_w, "STATE", 0x73696e, 10.5, 600.0);
-        if show_usage {
-            tw := w.label_width("CTX", 10.5, 600.0) ?? 24;
-            w.label(col_usage - tw, hy, tw + 2, "CTX", 0x73696e, 10.5, 600.0);
-        }
-        w.fill_alpha(ui_geometry::Rect { x: bx + 12, y: by + 51, w: pop_w - 24, h: 1 }, 0xffffff, 0.06);
-
+        // Unified Liquid Glass popover card (matches ui_picker, ui_plan, ui_goal)
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
+        w.unclip();
+        w.glass(br, 18.0, 4.0, ui_glass::sheet(), px, py, 0.25 * ease);
+        w.set_layer(1);
+        w.card(br, 18.0, 4.0, 1.0, 0x161115, ui_glass::POPOVER_FILL_TOP * ease, 0x120e12, ui_glass::POPOVER_FILL_BOT * ease, 0xffffff, 0.08 * ease);
+        w.set_text_alpha(ease);
 
-        for k in shown {
-            idx := self.scroll + k;
-            r := &self.visible[idx];
-            ry := by + hdr_h + k.i64() * row_h;
-            rr := ui_geometry::Rect { x: bx + 8, y: ry, w: pop_w - 16, h: row_h - 2 };
-            self.row_rects.push(rr);
-            self.row_indices.push(idx);
-            hov := has_ptr && ui_geometry::contains(rr, px.i64(), py.i64());
-            sel := self.pinned && idx == self.selected;
-            if hov || sel {
-                w.card(rr, 8.0, 3.0, 1.0,
-                    0xa78bfa, if hov { 0.22 } else { 0.14 },
-                    0x8b6bff, if hov { 0.15 } else { 0.09 },
-                    0xc4b5fd, if hov { 0.42 } else { 0.26 });
-            } else if r.is_focused {
-                w.card(rr, 8.0, 3.0, 1.0, 0xa78bfa, 0.09, 0x8b6bff, 0.05, 0xc4b5fd, 0.18);
-            }
-            base_y := ry + 19;
-            if r.target_kind == TARGET_INACTIVE {
-                w.label(col_agent, base_y, pop_w - 48, &r.name, if hov { 0xe5ddff } else { 0x8a7e84 }, 12.0, 560.0);
-                w.describe(.Button, &r.name, "", false, rr.x, rr.y, rr.w, rr.h);
-                continue;
-            }
-            // Shortcut digit 1..9, 0
-            if r.shortcut_idx < 10 {
-                d := (r.shortcut_idx + 1) % 10;
-                ds := f"{d}";
-                w.label_tabular(col_num, base_y, 16, &ds, if hov || r.is_focused { 0xc4b5fd } else { 0x6b6166 }, 11.5, 520.0);
-            }
-            // Agent name (with subtle focused marker)
-            nm_col: u32 = if hov { 0xffffff } else if r.is_focused { 0xd8ccff } else if r.is_working { 0xf5d0a9 } else if r.is_waiting { 0xc4b5fd } else { 0xbab0b4 };
-            nm := clip_str(w, &r.name, agent_w, 12.5, if r.is_focused || r.is_working { 600.0 } else { 480.0 });
-            w.label(col_agent, base_y, agent_w, &nm, nm_col, 12.5, if r.is_focused || r.is_working { 600.0 } else { 480.0 });
-
-            // Model
-            if r.model.len() > 0 {
-                ms := clip_str(w, &r.model, mdl_w - 6, 12.0, 450.0);
-                w.label(col_model, base_y, mdl_w, &ms, if hov { 0xf2e9e4 } else { 0x9b9095 }, 12.0, 450.0);
-            }
-            // Effort
-            if show_effort && r.effort.len() > 0 {
-                w.label(col_eff, base_y, eff_w - 4, &r.effort, 0x8a7e84, 11.5, 450.0);
-            }
-            // Mode
-            if show_mode && r.mode.len() > 0 {
-                w.label(col_mode, base_y, mode_w - 4, &r.mode, 0xf29a4b, 11.5, 520.0);
-            }
-            // State (with live GPU ring spinner for working!)
-            st_col: u32 = if r.is_approval { 0xf0ad32 }
-                else if r.is_working { 0xf29a4b }
-                else if r.is_waiting { 0xa78bfa }
-                else if r.is_failed { 0xff7b88 }
-                else { 0x7a7075 };
-            if r.is_working && !r.is_approval {
-                w.spinner(col_state, base_y - 9, st_col, 0.96);
-                w.label(col_state + 14, base_y, state_w - 16, &r.state_label, st_col, 12.0, 560.0);
-            } else {
-                w.label(col_state, base_y, state_w - 2, &r.state_label, st_col, 12.0, if r.is_approval || r.is_waiting { 560.0 } else { 460.0 });
-            }
-            // Context usage
-            if show_usage && r.usage.len() > 0 {
-                uw := w.label_width_tabular(&r.usage, 11.5, 450.0) ?? 28;
-                w.label_tabular(col_usage - uw, base_y, uw + 2, &r.usage, 0x857a80, 11.5, 450.0);
-            }
-            w.describe(.Button, &r.name, &r.state_label, r.is_focused, rr.x, rr.y, rr.w, rr.h);
+        // Header: Subagents + quiet live count + × close button (when pinned)
+        (running_n, waiting_n, _) := counts(rows);
+        w.label(bx + 16, by + 27, 110, "Subagents", 0xf2e9e7, 14.5, 620.0);
+        tw := w.label_width("Subagents", 14.5, 620.0) ?? 78;
+        mut sub := "".to_string();
+        if running_n > 0 { sub = f"{running_n} working"; }
+        if waiting_n > 0 {
+            if sub.len() > 0 { sub.append(" · "); }
+            sub.append(&f"{waiting_n} waiting");
         }
+        if sub.len() > 0 {
+            w.label_tabular(bx + 16 + tw + 10, by + 27, pop_w - tw - 74, &sub, 0x9b9095, 12.5, 500.0);
+        }
+        if self.pinned {
+            hov_x := has_ptr && ui_geometry::contains(self.close_rect, px.i64(), py.i64());
+            w.pill(self.close_rect, 0xffffff, (if hov_x { 0.14 } else { 0.05 }) * ease,
+                0xffffff, (if hov_x { 0.09 } else { 0.03 }) * ease,
+                0xffffff, (if hov_x { 0.24 } else { 0.10 }) * ease);
+            w.label(self.close_rect.x + 8, self.close_rect.y + 16, 12, "×", if hov_x { 0xf6ede8 } else { 0xb4a7ac }, 14.0, 540.0);
+        }
+        w.fill_alpha(ui_geometry::Rect { x: bx + 14, y: by + hdr_h - 1, w: pop_w - 28, h: 1 }, 0xffffff, 0.06 * ease);
+
+        // Clipped scrollable rows
+        w.clip_rows(self.list_rect.y, self.list_rect.h);
+        mut ry := self.list_rect.y + 4 - self.scroll_px;
+        for idx in self.visible.len() {
+            r := &self.visible[idx];
+            rh := team_row_height(r);
+            rr := ui_geometry::Rect { x: bx + 10, y: ry + 1, w: pop_w - 20, h: rh - 2 };
+            vis := rr.y + rr.h > self.list_rect.y && rr.y < self.list_rect.y + self.list_rect.h;
+            if vis {
+                self.row_rects.push(rr);
+                self.row_indices.push(idx);
+                hov := has_ptr && ui_geometry::contains(self.list_rect, px.i64(), py.i64()) && ui_geometry::contains(rr, px.i64(), py.i64());
+                sel := self.pinned && idx == self.selected;
+                if sel {
+                    w.card(rr, 10.0, 4.0, 1.0, 0xf27d24, 0.18 * ease, 0xdc6418, 0.12 * ease, 0xffb570, 0.34 * ease);
+                } else if hov {
+                    w.card(rr, 10.0, 4.0, 0.0, 0xffffff, 0.055 * ease, 0xffffff, 0.035 * ease, 0, 0.0);
+                } else if r.is_focused {
+                    w.card(rr, 10.0, 4.0, 1.0, 0xffffff, 0.045 * ease, 0xffffff, 0.03 * ease, 0xffffff, 0.08 * ease);
+                }
+
+                if r.target_kind == TARGET_INACTIVE {
+                    w.label(rr.x + 12, rr.y + 18, rr.w - 24, &r.name, if hov || sel { 0xf2e9e7 } else { 0x8c8288 }, 12.0, 520.0);
+                    w.describe(.Button, &r.name, "", false, rr.x, rr.y, rr.w, rr.h);
+                    ry += rh;
+                    continue;
+                }
+
+                // Left status glyph (matches ui_picker ✓ and ui_plan spinner/dot)
+                ix := rr.x + 12;
+                if r.is_working && !r.is_approval {
+                    w.spinner(ix, rr.y + 11, 0xf29a4b, 0.96 * ease);
+                } else if r.is_focused {
+                    w.label(ix, rr.y + 20, 14, "✓", 0x9fcb67, 13.0, 680.0);
+                } else {
+                    dcol: u32 = if r.is_approval { 0xf0ad32 }
+                        else if r.is_failed { 0xff7b88 }
+                        else if r.is_waiting { 0xb5aab0 }
+                        else { 0x6d6368 };
+                    w.pill(ui_geometry::Rect { x: ix + 2, y: rr.y + 13, w: 6, h: 6 }, dcol, 0.90 * ease, dcol, 0.90 * ease, 0, 0.0);
+                }
+
+                // Right-aligned quiet state + optional context usage
+                mut right_lbl := r.state_label.to_string();
+                if r.usage.len() > 0 {
+                    if right_lbl.len() > 0 { right_lbl.append(" · "); }
+                    right_lbl.append(&r.usage);
+                }
+                rw := if right_lbl.len() > 0 { w.label_width_tabular(&right_lbl, 12.0, 500.0) ?? 56 } else { 0 };
+                st_col: u32 = if r.is_approval { 0xf0ad32 }
+                    else if r.is_failed { 0xff7b88 }
+                    else if r.is_working { 0xf29a4b }
+                    else if sel || hov { 0xd2c7cb }
+                    else { 0x8c8288 };
+                if rw > 0 {
+                    w.label_tabular(rr.x + rr.w - rw - 12, rr.y + 20, rw + 4, &right_lbl, st_col, 12.0, if r.is_working || r.is_approval { 540.0 } else { 460.0 });
+                }
+
+                // Line 1: Agent name
+                tx := rr.x + 30;
+                name_w := (rr.w - 42 - rw - 10).max(80);
+                nm := clip_str(w, &r.name, name_w, 13.5, if r.is_focused || sel { 600.0 } else { 540.0 });
+                w.label(tx, rr.y + 20, name_w, &nm, if r.is_focused || sel || hov { 0xfaf4f1 } else { 0xe2d8dc }, 13.5, if r.is_focused || sel { 600.0 } else { 540.0 });
+
+                // Line 2: Compact quiet metadata (shortcut · model · effort · mode)
+                meta := meta_line(r);
+                if meta.len() > 0 {
+                    mw := (rr.w - 42).max(80);
+                    ms := clip_str(w, &meta, mw, 11.5, 430.0);
+                    w.label(tx, rr.y + 36, mw, &ms, if sel { 0xcdbfc4 } else { 0x8c8288 }, 11.5, 430.0);
+                }
+                w.describe(.Button, &r.name, &r.state_label, r.is_focused, rr.x, rr.y, rr.w, rr.h);
+            }
+            ry += rh;
+        }
+        w.unclip();
+
+        // Thin neutral scroll thumb when overflowing (matches ui_picker)
+        if self.max_scroll > 0 {
+            tx := bx + pop_w - 8;
+            ty0 := self.list_rect.y + 6;
+            th_tot := (self.list_rect.h - 12).max(20);
+            thumb_h := ((th_tot.f64() * list_h.f64() / total_h.max(1).f64()).round().i64()).max(20).min(th_tot);
+            thumb_y := ty0 + ((th_tot - thumb_h).f64() * self.scroll_px.f64() / self.max_scroll.f64()).round().i64();
+            w.card(ui_geometry::Rect { x: tx, y: thumb_y, w: 3, h: thumb_h }, 1.5, 2.0, 0.0, 0xffffff, 0.22 * ease, 0xffffff, 0.22 * ease, 0, 0.0);
+        }
+
+        // Quiet footer hairline + hint
+        fy := by + hdr_h + list_h;
+        w.fill_alpha(ui_geometry::Rect { x: bx + 14, y: fy, w: pop_w - 28, h: 1 }, 0xffffff, 0.06 * ease);
+        hint := "1–9 switch · ↑↓ move · Enter open · Esc";
+        w.label(bx + 16, fy + 19, pop_w - 32, hint, 0x8d8186, 11.5, 420.0);
         w.set_text_alpha(1.0);
     }
 }
