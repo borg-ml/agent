@@ -2733,7 +2733,7 @@ impl Reader {
         show_inact := is_inact && after_name + 14 < end_x;
         show_wait := is_wait && after_name + 14 < end_x;
         show_tick := !running && !is_bg && !is_wait && !is_inact && succeeded && after_name + 14 < end_x;
-        sum_x := after_name + (if show_spin { 16.i64() } else if show_bg || show_tick || show_inact || show_wait { 15.i64() } else { 0.i64() });
+        sum_x := after_name + (if show_spin { 16.i64() } else if show_wait { 14.i64() } else if show_bg || show_tick || show_inact { 15.i64() } else { 0.i64() });
         mut sum := "".to_string();
         mut sw: i64 = 0;
         if row.tool_summary.len() > 0 && sum_x + 36 < end_x {
@@ -2755,10 +2755,10 @@ impl Reader {
             w.spinner(cx, y - 9, 0xf29a4b, fade);
             cx += 16;
         } else if show_wait {
-            w.pill(ui_geometry::Rect { x: cx, y: y - 8, w: 8, h: 8 }, 0x6ebed2, 0.25 * fade, 0x6ebed2, 0.25 * fade, 0x6ebed2, 0.95 * fade);
-            cx += 15;
+            w.hourglass_icon(cx, y - 9, 0x6ebed2, 0.96 * fade);
+            cx += 14;
         } else if show_bg {
-            w.label(cx, y, 14, "↗", 0x6ec3f8, 12.5, 650.0);
+            w.label(cx, y - 1, 14, "↗", 0x6ec3f8, 12.5, 650.0);
             cx += 15;
         } else if show_inact {
             w.label(cx, y, 14, "○", 0x7d7378, 12.0, 500.0);
@@ -3011,10 +3011,10 @@ impl Reader {
             w.spinner(cx, y - 9, 0xf29a4b, fade);
             cx += 14;
         } else if is_bg {
-            w.label(cx, y, 14, "↗", 0x6ec3f8, 12.5, 650.0);
+            w.label(cx, y - 1, 14, "↗", 0x6ec3f8, 12.5, 650.0);
             cx += 14;
         } else if is_wait {
-            w.pill(ui_geometry::Rect { x: cx, y: y - 8, w: 8, h: 8 }, 0x6ebed2, 0.25 * fade, 0x6ebed2, 0.25 * fade, 0x6ebed2, 0.95 * fade);
+            w.hourglass_icon(cx, y - 9, 0x6ebed2, 0.96 * fade);
             cx += 14;
         } else if is_inact || is_queued {
             w.label(cx, y, 13, "○", 0x7d7378, 12.0, 500.0);

@@ -3,6 +3,7 @@ use ui_window;
 use ui_reading;
 use ui_sessions;
 use ui_transcript;
+use borg_alert;
 use borg_proto;
 use ui_buffer;
 use ui_composer;
@@ -441,7 +442,135 @@ fn main() {
     test_pretty_model_and_dates();
     test_composer_prompt_history();
     test_markdown_link_parsing_and_file_url_decode();
+    test_alert_policy_and_suppression();
+    test_ui_alert_state_and_global_prefs();
+    test_status_strip_spacing_layout();
     println("ui_regressions_test: all passed");
+}
+
+fn test_alert_policy_and_suppression() {
+    // Policy matrix: 0 = Off, 1 = When unfocused, 2 = Always.
+    assert_true(!borg_alert::wanted(0, false), "off unfocused -> false");
+    assert_true(!borg_alert::wanted(0, true), "off focused -> false");
+    assert_true(borg_alert::wanted(1, false), "unfocused when unfocused -> true");
+    assert_true(!borg_alert::wanted(1, true), "unfocused when focused -> false");
+    assert_true(borg_alert::wanted(2, false), "always when unfocused -> true");
+    assert_true(borg_alert::wanted(2, true), "always when focused -> true");
+
+    // Silent audio/notify test safety guards.
+    assert_true(!borg_alert::audio_suppressed_values(b"", b""), "default audio enabled");
+    assert_true(!borg_alert::audio_suppressed_values(b"0", b"pipewire"), "BORG_NO_AUDIO=0 audio enabled");
+    assert_true(borg_alert::audio_suppressed_values(b"1", b""), "BORG_NO_AUDIO=1 suppresses audio");
+    assert_true(borg_alert::audio_suppressed_values(b"", b"dummy"), "SDL_AUDIODRIVER=dummy suppresses audio");
+    assert_true(!borg_alert::notify_suppressed_value(b""), "default notify enabled");
+    assert_true(!borg_alert::notify_suppressed_value(b"0"), "BORG_NO_NOTIFY=0 notify enabled");
+    assert_true(borg_alert::notify_suppressed_value(b"1"), "BORG_NO_NOTIFY=1 suppresses notify");
+
+    // Linux scripts include XDG_RUNTIME_DIR/bus fallback for GUI launchers lacking DBUS_SESSION_BUS_ADDRESS,
+    // and direct paplay/pw-play + canberra fallback for the completion chime.
+    ns := borg_alert::linux_notify_script();
+    assert_true(ns.find("XDG_RUNTIME_DIR/bus").is_some(), "linux notify script falls back to XDG_RUNTIME_DIR/bus");
+    assert_true(ns.find("notify-send --app-name=Borg --icon=borg-ui").is_some(), "linux notify script invokes notify-send with Borg icon");
+    assert_true(ns.find("suppress-sound:true").is_some(), "linux notify script suppresses double notification sound");
+
+    cs := borg_alert::linux_chime_script();
+    assert_true(cs.find("complete.oga").is_some(), "linux chime script uses complete.oga");
+    assert_true(cs.find("paplay").is_some() && cs.find("pw-play").is_some() && cs.find("canberra-gtk-play").is_some(), "linux chime script covers paplay, pw-play, and canberra fallback");
+    println("  ok test_alert_policy_and_suppression");
+}
+
+fn test_ui_alert_state_and_global_prefs() {
+    // Turn-completion alert arming & deduplication across TurnStateChanged / status-poll ordering.
+    assert_true(
+        ui_sessions::should_arm_completion_alert(true, false, true, false, borg_proto::TURN_STATE_COMPLETED, 7, 6),
+        "running -> completed on live root session arms alert"
+    );
+    assert_true(
+        ui_sessions::should_arm_completion_alert(true, false, true, false, borg_proto::TURN_STATE_FAILED, 8, 7),
+        "running -> failed on live root session arms alert"
+    );
+    assert_true(
+        !ui_sessions::should_arm_completion_alert(true, false, true, false, borg_proto::TURN_STATE_COMPLETED, 7, 7),
+        "duplicate turn_id does not re-arm"
+    );
+    assert_true(
+        !ui_sessions::should_arm_completion_alert(true, false, true, true, borg_proto::TURN_STATE_COMPLETED, 9, 7),
+        "focused subagent does not arm root completion alert"
+    );
+    assert_true(
+        !ui_sessions::should_arm_completion_alert(true, false, true, false, borg_proto::TURN_STATE_CANCELLED, 9, 7),
+        "cancelled turn does not arm alert"
+    );
+    assert_true(
+        !ui_sessions::should_arm_completion_alert(true, false, false, false, borg_proto::TURN_STATE_COMPLETED, 9, 7),
+        "non-live session does not arm alert"
+    );
+    assert_true(
+        !ui_sessions::should_arm_completion_alert(false, false, true, false, borg_proto::TURN_STATE_COMPLETED, 9, 7),
+        "already-idle session does not arm alert"
+    );
+
+    assert_true(ui_sessions::completion_alert_body(false) == "Finished working", "completed body matches TUI");
+    assert_true(ui_sessions::completion_alert_body(true) == "Stopped with an error", "failed body matches TUI");
+    assert_true(ui_sessions::approval_alert_body("Run shell command") == "Approval required: Run shell command", "approval body includes title");
+    assert_true(ui_sessions::approval_alert_body("") == "Approval required", "approval body handles empty title");
+
+    // Global preferences apply from settings.get even when session_id is empty (Sessions list view).
+    raw := "{\"session_id\":\"\",\"notifications\":2,\"sound\":1,\"animations\":false,\"keep_awake\":2,\"auto_copy\":true,\"capture\":{\"sounds\":false,\"notifications\":false}}";
+    doc := json::parse(raw.bytes()) ?? panic("prefs json parse failed");
+    mut cfg := ui_sessions::SettingsState { .. };
+    assert_true(cfg.notifications == 1 && cfg.sound == 0, "default prefs are unfocused notify, off sound");
+    ui_sessions::Browser::apply_global_prefs(&mut cfg, &doc);
+    assert_true(cfg.notifications == 2, "notifications updated to Always (2)");
+    assert_true(cfg.sound == 1, "sound updated to When unfocused (1)");
+    assert_true(!cfg.animations && cfg.keep_awake == 2 && cfg.auto_copy, "other global prefs updated cleanly");
+    assert_true(!cfg.capture_sounds && !cfg.capture_notifications, "capture prefs updated cleanly");
+    println("  ok test_ui_alert_state_and_global_prefs");
+}
+
+fn test_status_strip_spacing_layout() {
+    // Waiting status (46px label + 14px hourglass slot = 60px) must NOT add trailing dead space
+    // when can_stop is true (blocked on subagents/watchers), yet Interrupt (55px) still fits cleanly
+    // inside its hover pill (60 + 12 = 72px >= 55 + 12 = 67px).
+    wait_w: i64 = 46;
+    interrupt_w: i64 = 55;
+    sw := ui_composer::status_pill_inner(wait_w, ui_composer::ICON_SLOT_HOURGLASS, interrupt_w, true);
+    assert_true(sw == wait_w, "waiting status adds zero trailing dead width when can_stop=true");
+    sr := ui_composer::strip_pill_rect(14, 100, sw + ui_composer::ICON_SLOT_HOURGLASS);
+    assert_true(sr.w >= interrupt_w + 2 * ui_composer::STRIP_PILL_PAD_X, "Interrupt label fits with full side padding inside waiting hover pill");
+
+    // Short status ("idle" = 22px) with can_stop=true expands just enough for Interrupt to fit without +8 bloat.
+    short_sw := ui_composer::status_pill_inner(22, ui_composer::ICON_SLOT_DOT, interrupt_w, true);
+    assert_true(short_sw == interrupt_w - ui_composer::ICON_SLOT_DOT, "short stoppable status expands minimally to fit Interrupt");
+
+    // Adjacent items separated by STRIP_ITEM_GAP (18px) must leave clean non-overlapping hover pills (6px gap).
+    x0: i64 = 14;
+    item1_w := ui_composer::ICON_SLOT_HOURGLASS + wait_w;
+    r1 := ui_composer::strip_pill_rect(x0, 100, item1_w);
+    x1 := x0 + item1_w + ui_composer::STRIP_ITEM_GAP;
+    item2_w := ui_composer::ICON_SLOT_DOT + 61; // "• 2 inactive"
+    r2 := ui_composer::strip_pill_rect(x1, 100, item2_w);
+    x2 := x1 + item2_w + ui_composer::STRIP_ITEM_GAP;
+    item3_w := ui_composer::ICON_SLOT_ARROW + 42; // "↗ 1 shell"
+    r3 := ui_composer::strip_pill_rect(x2, 100, item3_w);
+    x3 := x2 + item3_w + ui_composer::STRIP_ITEM_GAP;
+    r4 := ui_composer::strip_pill_rect(x3, 100, 28); // "goal"
+
+    pill_gap := ui_composer::STRIP_ITEM_GAP - 2 * ui_composer::STRIP_PILL_PAD_X;
+    assert_true(pill_gap == 6, "adjacent hover pills keep 6px breathing room");
+    assert_true(r2.x - (r1.x + r1.w) == pill_gap, "uniform gap between waiting and team hover pills");
+    assert_true(r3.x - (r2.x + r2.w) == pill_gap, "uniform gap between team and shells hover pills");
+    assert_true(r4.x - (r3.x + r3.w) == pill_gap, "uniform gap between shells and goal hover pills");
+
+    // All icon slots reserve icon width + uniform ~5px optical gap.
+    assert_true(ui_composer::ICON_SLOT_DOT == 11, "6px dot + 5px gap = 11");
+    assert_true(ui_composer::ICON_SLOT_PAUSE == 11, "6px pause bars + 5px gap = 11");
+    assert_true(ui_composer::ICON_SLOT_PLAY == 12, "play icon slot = 12");
+    assert_true(ui_composer::ICON_SLOT_HOURGLASS == 14, "hourglass slot = 14");
+    assert_true(ui_composer::ICON_SLOT_ARROW == 14, "arrow slot = 14");
+    assert_true(ui_composer::ICON_SLOT_SPINNER == 15, "spinner slot = 15");
+    assert_true(ui_composer::ICON_SLOT_WATCHER == 17, "watcher eye slot = 17");
+    println("  ok test_status_strip_spacing_layout");
 }
 
 fn test_markdown_link_parsing_and_file_url_decode() {

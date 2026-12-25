@@ -266,8 +266,7 @@ impl Popover {
         if is_sh {
             w.label(x + 16, y + 27, 16, "↗", accent, 14.0, 620.0);
         } else {
-            w.pill(rect(x + 16, y + 17, 11, 11), accent, 0.14, accent, 0.14, accent, 0.92);
-            w.pill(rect(x + 19, y + 20, 5, 5), accent, 0.98, accent, 0.98, 0, 0.0);
+            w.eye_icon(x + 15, y + 18, accent, 0.96);
         }
         title := if is_sh {
             if shells.len() == 1 { "Background shell".to_string() } else { f"Background shells · {shells.len()}" }

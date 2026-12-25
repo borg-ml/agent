@@ -1,4 +1,5 @@
 module borg_alert;
+use host;
 use process;
 
 // How long work must stay stopped before it counts: a goal or a queued prompt starts the next
@@ -10,7 +11,34 @@ pub fn wanted(policy: u64, focused: bool) -> bool {
     policy == 2 || (policy == 1 && !focused)
 }
 
-@if target.os != .windows {
+pub fn audio_suppressed_values(no_audio: &[u8], sdl_driver: &[u8]) -> bool {
+    (no_audio.len() > 0 && no_audio != b"0"[..]) || sdl_driver == b"dummy"[..]
+}
+
+pub fn audio_suppressed() -> bool {
+    no_audio := host::env("BORG_NO_AUDIO");
+    sdl_driver := host::env("SDL_AUDIODRIVER");
+    audio_suppressed_values(&no_audio, &sdl_driver)
+}
+
+pub fn notify_suppressed_value(no_notify: &[u8]) -> bool {
+    no_notify.len() > 0 && no_notify != b"0"[..]
+}
+
+pub fn notify_suppressed() -> bool {
+    no_notify := host::env("BORG_NO_NOTIFY");
+    notify_suppressed_value(&no_notify)
+}
+
+pub fn linux_notify_script() -> &static str {
+    "if [ -z \"$DBUS_SESSION_BUS_ADDRESS\" ] && [ -n \"$XDG_RUNTIME_DIR\" ] && [ -S \"$XDG_RUNTIME_DIR/bus\" ]; then DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"; export DBUS_SESSION_BUS_ADDRESS; fi; [ -n \"$DBUS_SESSION_BUS_ADDRESS\" ] && command -v notify-send >/dev/null || exit 1; notify-send --app-name=Borg --icon=borg-ui --hint=boolean:suppress-sound:true -- \"$1\" \"$2\" >/dev/null 2>&1 </dev/null &"
+}
+
+pub fn linux_chime_script() -> &static str {
+    "s=/usr/share/sounds/freedesktop/stereo/complete.oga; { [ -f \"$s\" ] && { paplay --volume=24576 \"$s\" || pw-play --volume=0.38 \"$s\"; } || canberra-gtk-play --id complete --volume=-8.0; } >/dev/null 2>&1 </dev/null &"
+}
+
+@if (target.os != .windows) && (target.env == .host) {
     // Over SSH the desktop and speakers are the wrong ones.
     // The shell detaches the program, so nothing waits for it and no zombie is left.
     fn detach(script: &str, title: &str, body: &str) -> bool {
@@ -23,21 +51,23 @@ pub fn wanted(policy: u64, focused: bool) -> bool {
 // False when this machine's desktop cannot be reached (SSH, no service); a terminal can still
 // ask its own emulator.
 pub fn notify(title: &str, body: &str) -> bool {
+    if notify_suppressed() { return false; }
     mut sent := false;
-    @if target.os == .linux {
-        sent = detach("[ -n \"$DBUS_SESSION_BUS_ADDRESS\" ] && command -v notify-send >/dev/null || exit 1; notify-send --app-name=Borg --icon=borg-ui --hint=boolean:suppress-sound:true -- \"$1\" \"$2\" >/dev/null 2>&1 </dev/null &", title, body);
+    @if (target.os == .linux) && (target.env == .host) {
+        sent = detach(linux_notify_script(), title, body);
     }
-    @if target.os == .macos {
+    @if (target.os == .macos) && (target.env == .host) {
         sent = detach("/usr/bin/osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 1 of a)' -e 'end run' -- \"$1\" \"$2\" >/dev/null 2>&1 </dev/null &", title, body);
     }
     sent
 }
 
 pub fn chime() {
-    @if target.os == .linux {
-        _ := detach("s=/usr/share/sounds/freedesktop/stereo/complete.oga; { canberra-gtk-play --id complete --volume=-12.0 || paplay --volume=16384 $s || pw-play --volume=0.25 $s; } >/dev/null 2>&1 </dev/null &", "", "");
+    if audio_suppressed() { return; }
+    @if (target.os == .linux) && (target.env == .host) {
+        _ := detach(linux_chime_script(), "", "");
     }
-    @if target.os == .macos {
+    @if (target.os == .macos) && (target.env == .host) {
         _ := detach("/usr/bin/afplay -v 0.25 /System/Library/Sounds/Glass.aiff >/dev/null 2>&1 </dev/null &", "", "");
     }
 }

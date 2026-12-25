@@ -1139,6 +1139,19 @@ impl Window {
         }
     }
 
+    // Crisp anti-aliased SDF eye icon (watchers indicator; aligns optically with status-strip icons).
+    pub fn eye_icon(&self, x: i64, y: i64, rgb: u32, alpha: f64) {
+        if alpha <= 0.01 { return; }
+        s := self.scale.f32();
+        (clip_x, clip_y, clip_w, clip_h) := self.active_clip();
+        cx := (x.f32() + 6.0) * s;
+        cy := (y.f32() + 4.5) * s;
+        unsafe {
+            gui_vk_push_icon(self.vk, self.layer, 12, cx, cy, 5.8 * s, 1.25 * s,
+                clip_x, clip_y, clip_w, clip_h, rgb, alpha.f32(), 0.0);
+        }
+    }
+
     pub fn glow(&self, rect: ui_geometry::Rect, state: ui_glass::GlowState, focus_x: f64) {
         if state.intensity <= 0.005 || state.height_frac <= 0.001 { return; }
         s := self.scale.f32();
@@ -1803,21 +1816,23 @@ impl Window {
         (e.y.to_bits() & 0xfc3) == 0 && self.focused_key(e, after)
     }
 
-    // Tells the user work has stopped, as the two Notifications settings ask.
+    // Tells the user work has stopped or needs approval, as the two Notifications settings ask.
     pub fn alert(&self, title: &str, body: &str, notify: u64, sound: u64) {
-        focused := unsafe { gui_wl_focused(self.wl) != 0 };
-        show := borg_alert::wanted(notify, focused);
-        chime := borg_alert::wanted(sound, focused);
-        @if target.os == .windows {
-            if show || chime {
-                t := ffi_client::cstring(if show { title.bytes() } else { b"" });
-                b := ffi_client::cstring(body.bytes());
-                unsafe { gui_wl_alert(self.wl, t.cptr(), b.cptr(), if chime { 1 } else { 0 }); }
+        @if target.env == .host {
+            focused := unsafe { gui_wl_focused(self.wl) != 0 };
+            show := !borg_alert::notify_suppressed() && borg_alert::wanted(notify, focused);
+            chime := !borg_alert::audio_suppressed() && borg_alert::wanted(sound, focused);
+            @if target.os == .windows {
+                if show || chime {
+                    t := ffi_client::cstring(if show { title.bytes() } else { b"" });
+                    b := ffi_client::cstring(body.bytes());
+                    unsafe { gui_wl_alert(self.wl, t.cptr(), b.cptr(), if chime { 1 } else { 0 }); }
+                }
             }
-        }
-        @if target.os != .windows {
-            if show { _ := borg_alert::notify(title, body); }
-            if chime { borg_alert::chime(); }
+            @if target.os != .windows {
+                if show { _ := borg_alert::notify(title, body); }
+                if chime { borg_alert::chime(); }
+            }
         }
     }
 

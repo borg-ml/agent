@@ -768,7 +768,12 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if !app.pump() { return false; }
         if Some(body) := app.take_alert() {
             mut title := "Borg".to_string();
-            for r in &app.rows { if r.id.eq(&app.active) && r.title.len() > 0 { title = full_title(&r.title); } }
+            for r in &app.rows {
+                if (r.id.eq(&app.active) || (!app.root_session.is_nil() && r.id.eq(&app.root_session))) && r.title.len() > 0 {
+                    title = full_title(&r.title);
+                    if r.id.eq(&app.active) { break; }
+                }
+            }
             w.alert(&title, &body, app.cfg.notifications, app.cfg.sound);
         }
         // Apply state-preserving hot-reload restore once the target session's summary arrives

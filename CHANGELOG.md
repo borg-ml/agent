@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.29.3)
 
+- Brought `borg-ui` desktop notifications and completion chime to full parity with the TUI: added `$XDG_RUNTIME_DIR/bus` D-Bus fallback in `borg_alert::notify` (so GUI launches without an explicit `DBUS_SESSION_BUS_ADDRESS` deliver `notify-send` alerts), switched Linux completion chime to direct `paplay`/`pw-play` with `canberra-gtk-play` fallback and silent test env guards (`BORG_NO_AUDIO` / `SDL_AUDIODRIVER=dummy`), loaded/refreshed global notification and sound preferences on connect, Settings open, and turn end (even from the Sessions list), eliminated the status-poll vs `TurnStateChanged` completion-alert race, added live approval-required notifications, aligned Notifications settings labels (`Off` / `When unfocused` / `Always`), and kept Android/iOS builds cleanly guarded under `@if target.env == .host`.
+- Polished `borg-ui` status-strip spacing and vector icons: removed trailing dead width on stoppable `waiting` status (`status_pill_inner`), fixed the Team label weight measurement mismatch, unified icon-to-label optical spacing and vertical alignment across all status-strip items (including optically raising `↗` and switching active `goal` to the vector SDF play triangle), replaced transcript waiting indicators (group header `waiting` badge and individual waiting action rows) with the vector SDF hourglass icon, and replaced the Watchers bullseye dot in the status strip and Watchers popover with a vector SDF eye icon (`icon_kind = 12`).
+
 ## 0.29.3 (2026-12-25)
 
 - Fixed a mobile (`Android`/`iOS`) Grail compile error in `ui_sessions::open_link` (`unreachable statement after transfer` across `@if target.env` blocks) and included the full `0.29.2` changeset in the published release.

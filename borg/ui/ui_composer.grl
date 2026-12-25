@@ -118,6 +118,30 @@ pub struct StripHits {
     pub hint_ids: []u8 = []
 }
 
+pub const STRIP_ITEM_GAP: i64 = 18;
+pub const STRIP_ICON_GAP: i64 = 5;
+pub const STRIP_PILL_PAD_X: i64 = 6;
+
+// Icon slot advance (visual ink width + uniform STRIP_ICON_GAP before label).
+pub const ICON_SLOT_DOT: i64 = 11;       // 6px dot + 5px gap
+pub const ICON_SLOT_PAUSE: i64 = 11;     // 6px pause bars + 5px gap
+pub const ICON_SLOT_HOURGLASS: i64 = 14; // ~9px hourglass (at cx) + 5px gap
+pub const ICON_SLOT_PLAY: i64 = 12;      // ~7px play triangle + 5px gap
+pub const ICON_SLOT_ARROW: i64 = 14;     // ~8.5px ↗ glyph + 5.5px gap
+pub const ICON_SLOT_SPINNER: i64 = 15;   // 10px spinner + 5px gap
+pub const ICON_SLOT_WATCHER: i64 = 17;   // 12px SDF eye icon + 5px gap
+
+pub fn status_pill_inner(sw_raw: i64, icon_w: i64, interrupt_w: i64, can_stop: bool) -> i64 {
+    // The hover pill already adds 2 * STRIP_PILL_PAD_X (12 px) around `icon_w + sw`,
+    // so `sw >= interrupt_w - icon_w` keeps "Interrupt" centered with 6 px side padding
+    // without adding dead trailing space after short labels like "waiting".
+    sw_raw.max(if can_stop { (interrupt_w - icon_w).max(0) } else { 0 })
+}
+
+pub fn strip_pill_rect(x: i64, sy: i64, content_w: i64) -> ui_geometry::Rect {
+    rect(x - STRIP_PILL_PAD_X, sy - 15, content_w + 2 * STRIP_PILL_PAD_X, 22)
+}
+
 fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, pane_open: bool, hits: &mut StripHits) {
     sy := dock_r.y - 12;
     mut cx := dock_r.x + 14;
@@ -170,7 +194,8 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     st_x0 := cx;
     st_wt := if is_run || has_app { 580.0 } else { 500.0 };
     waiting := st_txt == "waiting";
-    icon_w: i64 = if is_run || stopping || waiting || !app.live { 14 } else { 10 };
+    st_spin := app.online && (is_run || stopping || !app.live);
+    icon_w: i64 = if st_spin { ICON_SLOT_SPINNER } else if app.online && waiting { ICON_SLOT_HOURGLASS } else { ICON_SLOT_DOT };
     // Reserve stable bucketed width with tabular numerals so ticking digits NEVER shift the rest of the UI!
     sw_raw := if is_run {
         bucket := if is_compact {
@@ -192,10 +217,10 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         w.label_width(&st_txt, 13.0, st_wt) ?? 48
     };
     iw_raw := if can_stop { (w.label_width("Interrupt", 13.0, 580.0) ?? 52) } else { 0 };
-    pill_inner := sw_raw.max(if can_stop { (iw_raw - icon_w + 8).max(0) } else { 0 });
+    pill_inner := status_pill_inner(sw_raw, icon_w, iw_raw, can_stop);
     sw := pill_inner.min((end_x - cx - icon_w).max(0));
     if sw > 0 {
-        sr := rect(st_x0 - 6, sy - 15, sw + icon_w + 12, 22);
+        sr := strip_pill_rect(st_x0, sy, sw + icon_w);
         hits.status = sr;
         hov_st := has_ptr && ui_geometry::contains(sr, px.i64(), py.i64());
         if hov_st {
@@ -211,7 +236,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             disp_col: u32 = if hov_st { 0xfaf4f1 } else { st_col };
             if !app.online {
                 w.pill(rect(cx, sy - 8, 6, 6), disp_col, 0.96, disp_col, 0.96, 0, 0.0);
-            } else if is_run || stopping || !app.live {
+            } else if st_spin {
                 w.spinner(cx, sy - 9, disp_col, 0.96);
             } else if waiting {
                 w.hourglass_icon(cx, sy - 9, disp_col, 0.96);
@@ -238,7 +263,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
     }
 
-    gap: i64 = 18;
+    gap: i64 = STRIP_ITEM_GAP;
 
     // 2. Clickable/hoverable TUI-parity Agents pill (hover previews Team popover, click or F6 pins it)
     (ag_run, ag_wait, ag_tot) := ui_team::counts(&app.team);
@@ -254,10 +279,10 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         } else {
             "team".to_string()
         };
-        ag_icon_w: i64 = if ag_run > 0 || ag_wait > 0 { 14 } else { 10 };
+        ag_icon_w: i64 = if ag_run > 0 { ICON_SLOT_SPINNER } else if ag_wait > 0 { ICON_SLOT_HOURGLASS } else { ICON_SLOT_DOT };
         ag_x := cx;
-        aw := (w.label_width(&ag_lbl, 13.0, 520.0) ?? 56).min((end_x - cx - ag_icon_w).max(0));
-        tr := rect(ag_x - 6, sy - 15, aw + ag_icon_w + 12, 22);
+        aw := (w.label_width(&ag_lbl, 13.0, 500.0) ?? 56).min((end_x - cx - ag_icon_w).max(0));
+        tr := strip_pill_rect(ag_x, sy, aw + ag_icon_w);
         hits.team = tr;
         hover_ag := has_ptr && ui_geometry::contains(tr, px.i64(), py.i64());
         if hover_ag || pane_open {
@@ -296,7 +321,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
             w.pill(br, 0xffffff, if hb { 0.13 } else { 0.05 }, 0xffffff, if hb { 0.08 } else { 0.03 }, 0xffffff, if hb { 0.24 } else { 0.12 });
             w.label(cx, sy, bw + 2, back_lbl, if hb { 0xfaf4f1 } else { 0xc9bec3 }, 13.0, 500.0);
             w.describe(.Button, "Back to director (Esc)", "", false, br.x, br.y, br.w, br.h);
-            cx += bw + 4;
+            cx += bw + 5;
         }
     }
 
@@ -305,21 +330,22 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         cx += gap;
         glbl := app.goal.pill_label(net_tunnel::now_ms());
         gcol := app.goal.status_color();
-        g_icon_w: i64 = 12;
+        g_paused := app.goal.status == "paused" || app.goal.status == "blocked";
+        g_icon_w: i64 = if g_paused { ICON_SLOT_PAUSE } else { ICON_SLOT_PLAY };
         gw := (w.label_width_tabular(&glbl, 13.0, 500.0) ?? 72).min((end_x - cx - g_icon_w).max(0));
         if gw > 0 {
-            gr := rect(cx - 6, sy - 15, gw + g_icon_w + 12, 22);
+            gr := strip_pill_rect(cx, sy, gw + g_icon_w);
             hits.goal = gr;
             hov_g := has_ptr && ui_geometry::contains(gr, px.i64(), py.i64());
             if hov_g {
                 w.pill(gr, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22);
             }
             ic_col: u32 = if hov_g { 0xfaf4f1 } else { gcol };
-            if app.goal.status == "paused" || app.goal.status == "blocked" {
-                w.card(rect(cx + 1, sy - 9, 2, 8), 0.7, 2.0, 0.0, ic_col, 0.96, ic_col, 0.96, 0, 0.0);
-                w.card(rect(cx + 5, sy - 9, 2, 8), 0.7, 2.0, 0.0, ic_col, 0.96, ic_col, 0.96, 0, 0.0);
+            if g_paused {
+                w.card(rect(cx, sy - 9, 2, 8), 0.7, 2.0, 0.0, ic_col, 0.96, ic_col, 0.96, 0, 0.0);
+                w.card(rect(cx + 4, sy - 9, 2, 8), 0.7, 2.0, 0.0, ic_col, 0.96, ic_col, 0.96, 0, 0.0);
             } else {
-                w.label(cx, sy, 12, "▶", ic_col, 10.5, 560.0);
+                w.play_icon(cx.f64() + 3.5, (sy - 5).f64() + 0.5, 4.5, ic_col, 0.96);
             }
             cx += g_icon_w;
             w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { 0xd8ccd0 }, 13.0, 500.0);
@@ -334,17 +360,17 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         cx += gap;
         plbl := if todos == 1 { "1 to-do".to_string() } else { f"{todos} to-dos" };
         pcol: u32 = 0xf29a4b;
-        p_icon_w: i64 = 12;
+        p_icon_w: i64 = ICON_SLOT_DOT;
         pw := (w.label_width_tabular(&plbl, 13.0, 500.0) ?? 64).min((end_x - cx - p_icon_w).max(0));
         if pw > 0 {
-            pr := rect(cx - 6, sy - 15, pw + p_icon_w + 12, 22);
+            pr := strip_pill_rect(cx, sy, pw + p_icon_w);
             hits.plan = pr;
             hov_p := has_ptr && ui_geometry::contains(pr, px.i64(), py.i64());
             if hov_p {
                 w.pill(pr, pcol, 0.14, pcol, 0.08, pcol, 0.34);
             }
             ic_col: u32 = if hov_p { 0xfaf4f1 } else { pcol };
-            w.pill(rect(cx + 1, sy - 8, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
+            w.pill(rect(cx, sy - 8, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
             cx += p_icon_w;
             w.label_tabular(cx, sy, pw + 2, &plbl, if hov_p { 0xfaf4f1 } else { 0xd8ccd0 }, 13.0, 500.0);
             w.describe(.Button, &plbl, "", false, pr.x, pr.y, pr.w, pr.h);
@@ -356,16 +382,16 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     if app.shells_count > 0 && cx + gap + 58 < end_x {
         cx += gap;
         slbl := if app.shells_count == 1 { "1 shell".to_string() } else { f"{app.shells_count} shells" };
-        s_icon_w: i64 = 13;
+        s_icon_w: i64 = ICON_SLOT_ARROW;
         sw_sh := (w.label_width_tabular(&slbl, 13.0, 500.0) ?? 52).min((end_x - cx - s_icon_w).max(0));
         if sw_sh > 0 {
-            shr := rect(cx - 6, sy - 15, sw_sh + s_icon_w + 12, 22);
+            shr := strip_pill_rect(cx, sy, sw_sh + s_icon_w);
             hits.shells = shr;
             hov_s := has_ptr && ui_geometry::contains(shr, px.i64(), py.i64());
             if hov_s {
                 w.pill(shr, 0x6ec3f8, 0.16, 0x6ec3f8, 0.10, 0x6ec3f8, 0.36);
             }
-            w.label(cx, sy, 13, "↗", if hov_s { 0xffffff } else { 0x6ec3f8 }, 12.5, 620.0);
+            w.label(cx, sy - 1, 14, "↗", if hov_s { 0xffffff } else { 0x6ec3f8 }, 12.5, 620.0);
             cx += s_icon_w;
             w.label_tabular(cx, sy, sw_sh + 2, &slbl, if hov_s { 0xffffff } else { 0x82ccfc }, 13.0, 500.0);
             w.describe(.Button, &slbl, "", false, shr.x, shr.y, shr.w, shr.h);
@@ -377,18 +403,17 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     if app.watches_count > 0 && cx + gap + 66 < end_x {
         cx += gap;
         wlbl := if app.watches_count == 1 { "1 watcher".to_string() } else { f"{app.watches_count} watchers" };
-        w_icon_w: i64 = 15;
+        w_icon_w: i64 = ICON_SLOT_WATCHER;
         ww_wt := (w.label_width_tabular(&wlbl, 13.0, 500.0) ?? 64).min((end_x - cx - w_icon_w).max(0));
         if ww_wt > 0 {
-            wtr := rect(cx - 6, sy - 15, ww_wt + w_icon_w + 12, 22);
+            wtr := strip_pill_rect(cx, sy, ww_wt + w_icon_w);
             hits.watchers = wtr;
             hov_w := has_ptr && ui_geometry::contains(wtr, px.i64(), py.i64());
             if hov_w {
                 w.pill(wtr, 0xc4b5fd, 0.16, 0xc4b5fd, 0.10, 0xc4b5fd, 0.36);
             }
             wc: u32 = if hov_w { 0xffffff } else { 0xc4b5fd };
-            w.pill(rect(cx, sy - 10, 10, 10), wc, 0.14, wc, 0.14, wc, 0.92);
-            w.pill(rect(cx + 3, sy - 7, 4, 4), wc, 0.98, wc, 0.98, 0, 0.0);
+            w.eye_icon(cx, sy - 9, wc, 0.96);
             cx += w_icon_w;
             w.label_tabular(cx, sy, ww_wt + 2, &wlbl, if hov_w { 0xffffff } else { 0xc4b5fd }, 13.0, 500.0);
             w.describe(.Button, &wlbl, "", false, wtr.x, wtr.y, wtr.w, wtr.h);
@@ -402,7 +427,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         glbl := "goal";
         gw := (w.label_width(glbl, 13.0, 480.0) ?? 30).min((end_x - cx).max(0));
         if gw > 0 {
-            gr := rect(cx - 6, sy - 15, gw + 12, 22);
+            gr := strip_pill_rect(cx, sy, gw);
             hits.goal = gr;
             hov_g := has_ptr && ui_geometry::contains(gr, px.i64(), py.i64());
             if hov_g {

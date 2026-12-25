@@ -76,6 +76,7 @@ impl Settings {
         self.open = true;
         self.scroll = 0;
         self.opened_ns = ui_window::ticks();
+        app.refresh_catalog();
         app.refresh_status_now();
     }
 
@@ -228,15 +229,15 @@ impl Settings {
         } else if self.section == SEC_NOTIFICATIONS {
             self.items.push(SettingItem {
                 id: s("completion_notifications"), title: s("Desktop notification"),
-                desc: s("Show a desktop notification when Borg finishes a turn."),
+                desc: s("Show a desktop notification when Borg finishes a turn or needs approval."),
                 kind: 1, selected: st.notifications.min(2),
-                opts: []string[s("Off"), s("Unfocused"), s("Always")], ..
+                opts: []string[s("Off"), s("When unfocused"), s("Always")], ..
             });
             self.items.push(SettingItem {
-                id: s("completion_sound"), title: s("Completion sound"),
-                desc: s("Play an audio cue when Borg finishes a turn."),
+                id: s("completion_sound"), title: s("Sound"),
+                desc: s("Play a chime when Borg finishes a turn or needs approval."),
                 kind: 1, selected: st.sound.min(2),
-                opts: []string[s("Off"), s("Unfocused"), s("Always")], ..
+                opts: []string[s("Off"), s("When unfocused"), s("Always")], ..
             });
         } else if self.section == SEC_CAPTURE {
             self.items.push(SettingItem {
