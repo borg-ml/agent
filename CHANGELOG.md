@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.29.1)
+## Unreleased (since 0.29.2)
+
+## 0.29.2 (2026-12-25)
 
 - Replaced the missing Unicode waiting glyph (`◔`) across `borg-ui` (status strip, subagents indicator, Sessions list, and Team popover) with a crisp GPU SDF vector hourglass icon.
 - Updated `CONTRIBUTING.md`, `README.md`, `NOTICE.md`, `borg/ui/README.md`, `borg/phone/README.md`, `packages/borg-client-ts/README.md`, and remote/release docs to match the current Grail/`grail-ui` workflow, native phone app, and Remote v2 capabilities; removed the stale `mobile/` call from `just client-test`.
