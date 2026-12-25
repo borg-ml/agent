@@ -12,6 +12,7 @@ use ffi_sys;
 use ffi_media;
 use tool_registry;
 use tool_builtins;
+use tool_regex;
 use tool_codemode;
 use rt_context;
 
@@ -338,6 +339,35 @@ fn list_search_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &strin
         b"{\"pattern\":\"needle\",\"limit\":1,\"literal\":true}"
     );
     check(t, s3.ok && bool_of(&s3, b"truncated"), "search_files respects limit");
+}
+
+// The matcher behind `search_files` on a machine without `rg`.
+fn regex_tests(t: &mut Tally) {
+    mut m := tool_regex::matcher();
+    for (pattern, row, wanted) in [
+        ("foo|bar", "a bar", true),
+        ("(a|ab)c", "abc", true),
+        ("fn \\w+\\(", "pub fn run(&self)", true),
+        ("^\\s*//", "    // note", true),
+        ("^fn", "pub fn run", false),
+        ("\\bcat\\b", "concat cats", false),
+        ("a{2,3}$", "baaa", true),
+        ("a{3}", "aab", false),
+        ("[^a-c]", "abc", false),
+        ("(?i)todo", "// ToDo", true),
+        ("n\u{e9}e?$", "n\u{e9}", true),
+        ("\\W", "\u{e9}", false),
+        ("(x+x+)+y", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", false)
+    ] {
+        ok := match tool_regex::compile(pattern.bytes()) {
+            Ok(r) => r.matches(row.bytes(), &mut m) == wanted,
+            Err(e) => { _ := e; false }
+        };
+        check(t, ok, f"tool_regex: {pattern} on {row}");
+    }
+    for pattern in ["(", "a)", "[a", "*a", "a{2,1}", "(?=a)", "\\p{L}"] {
+        check(t, match tool_regex::compile(pattern.bytes()) { Ok(r) => { _ := r; false }, Err(e) => { _ := e; true } }, f"tool_regex refuses {pattern}");
+    }
 }
 
 fn exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext) {
@@ -749,6 +779,7 @@ fn main() {
     ctx.policy.grant(b"exec");
     file_tests(&mut t, &ctx, &ws);
     list_search_tests(&mut t, &ctx, &ws);
+    regex_tests(&mut t);
     exec_tests(&mut t, &ctx);
     image_tests(&mut t, &ctx, &ws);
     codemode_tests(&mut t, &ctx, &ws);
