@@ -90,9 +90,9 @@ pub struct StripHits {
 }
 
 fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, pane_open: bool, hits: &mut StripHits) {
-    sy := dock_r.y - 10;
-    mut cx := dock_r.x + 12;
-    end_x := dock_r.x + dock_r.w - 12;
+    sy := dock_r.y - 12;
+    mut cx := dock_r.x + 14;
+    end_x := dock_r.x + dock_r.w - 14;
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
 
@@ -145,11 +145,16 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     // Reserve stable bucketed width with tabular numerals so ticking digits NEVER shift the rest of the UI!
     sw_raw := if is_run {
         bucket := if is_compact {
-            if run_secs >= 60 { "compacting 59m 59s" } else { "compacting 59s" }
+            if run_secs >= 600 { "compacting 59m 59s" }
+            else if run_secs >= 60 { "compacting 9m 59s" }
+            else if run_secs >= 10 { "compacting 59s" }
+            else { "compacting 9s" }
         } else {
             if run_secs >= 3600 { "running 99h 59m" }
-            else if run_secs >= 60 { "running 59m 59s" }
-            else { "running 59s" }
+            else if run_secs >= 600 { "running 59m 59s" }
+            else if run_secs >= 60 { "running 9m 59s" }
+            else if run_secs >= 10 { "running 59s" }
+            else { "running 9s" }
         };
         bw := w.label_width_tabular(bucket, 13.0, st_wt) ?? 68;
         aw := w.label_width_tabular(&st_txt, 13.0, st_wt) ?? 48;
@@ -176,7 +181,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         } else {
             disp_col: u32 = if hov_st { 0xfaf4f1 } else { st_col };
             if is_run || stopping || !app.live {
-                w.spinner(cx, sy - 10, disp_col, 0.96);
+                w.spinner(cx, sy - 9, disp_col, 0.96);
             } else if waiting {
                 w.pill(rect(cx, sy - 9, 8, 8), disp_col, 0.25, disp_col, 0.25, disp_col, 0.95);
             } else {
@@ -202,7 +207,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         }
     }
 
-    gap: i64 = 20;
+    gap: i64 = 18;
 
     // 2. Clickable/hoverable TUI-parity Agents pill (hover previews Team popover, click or F6 pins it)
     (ag_run, ag_wait, ag_tot) := ui_team::counts(&app.team);
@@ -230,7 +235,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
         ag_active := ag_run > 0 || ag_wait > 0;
         ag_col: u32 = if hover_ag || pane_open { 0xfaf4f1 } else if ag_run > 0 { 0xf29a4b } else if ag_wait > 0 { 0xb5aab0 } else { 0x8c8288 };
         if ag_run > 0 {
-            w.spinner(cx, sy - 10, ag_col, 0.96);
+            w.spinner(cx, sy - 9, ag_col, 0.96);
         } else if ag_wait > 0 {
             w.pill(rect(cx, sy - 8, 6, 6), ag_col, 0.35, ag_col, 0.35, ag_col, 0.95);
         } else {
@@ -279,7 +284,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
                 w.pill(gr, 0xffffff, 0.12, 0xffffff, 0.07, 0xffffff, 0.22);
             }
             ic_col: u32 = if hov_g { 0xfaf4f1 } else { gcol };
-            w.pill(rect(cx + 1, sy - 7, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
+            w.pill(rect(cx + 1, sy - 8, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
             cx += g_icon_w;
             w.label_tabular(cx, sy, gw + 2, &glbl, if hov_g { 0xfaf4f1 } else { 0xd8ccd0 }, 13.0, 500.0);
             w.describe(.Button, &glbl, "", false, gr.x, gr.y, gr.w, gr.h);
@@ -303,7 +308,7 @@ fn draw_status_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
                 w.pill(pr, pcol, 0.14, pcol, 0.08, pcol, 0.34);
             }
             ic_col: u32 = if hov_p { 0xfaf4f1 } else { pcol };
-            w.pill(rect(cx + 1, sy - 7, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
+            w.pill(rect(cx + 1, sy - 8, 6, 6), ic_col, 0.95, ic_col, 0.95, 0, 0.0);
             cx += p_icon_w;
             w.label_tabular(cx, sy, pw + 2, &plbl, if hov_p { 0xfaf4f1 } else { 0xd8ccd0 }, 13.0, 500.0);
             w.describe(.Button, &plbl, "", false, pr.x, pr.y, pr.w, pr.h);
@@ -385,7 +390,7 @@ fn config_item(w: &mut ui_window::Window, x: i64, y: i64, tw: i64, text: &str, d
 // How the session is set up, under the composer. Whole items drop out as the window
 // narrows (path, speed, access, effort) so none is ever cut mid-word.
 fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, y: i64, hits: &mut StripHits) {
-    gap: i64 = 20;
+    gap: i64 = 18;
     speed := if app.ultrafast { "ultrafast" } else if app.fast { "fast" } else { "standard" };
     access := if app.access == 0 { "full access" } else if app.access == 1 { "auto" } else { "manual" };
     cwd := short_cwd(&app.cwd);
@@ -403,8 +408,8 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     mut pw := w.label_width(&path, 13.0, 480.0) ?? 0;
     xw := w.label_width(&ctx, 13.0, 480.0) ?? 0;
 
-    x0 := dock_r.x + 12;
-    x1 := dock_r.x + dock_r.w - 12;
+    x0 := dock_r.x + 14;
+    x1 := dock_r.x + dock_r.w - 14;
     room := x1 - x0 - 24;
     mut used: i64 = 0;
     for iw in [mw, ew, sw, aw, pw, xw] { if iw > 0 { used += iw + gap; } }
@@ -433,14 +438,14 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     }
 
     mut rx := x1 - 24;
-    sr := rect(rx, y - 16, 24, 24);
+    sr := rect(rx, y - 17, 24, 24);
     hits.settings = sr;
     (px, py) := w.pointer_pos();
     hov := px > 0.0 && py > 0.0 && ui_geometry::contains(sr, px.i64(), py.i64());
     if hov { w.pill(sr, 0xffffff, 0.11, 0xffffff, 0.07, 0xffffff, 0.22); }
-    w.cog_icon(sr.x.f64() + 12.0, sr.y.f64() + 12.0, 8.2, if hov { 0xfaf4f1 } else { 0xb5aab0 }, if hov { 0.98 } else { 0.84 });
+    w.cog_icon(sr.x.f64() + 12.0, sr.y.f64() + 12.0, 7.0, if hov { 0xfaf4f1 } else { 0xb5aab0 }, if hov { 0.98 } else { 0.84 });
     w.describe(.Button, "Settings (Ctrl+,)", "", false, sr.x, sr.y, sr.w, sr.h);
-    rx -= 12;
+    rx -= 14;
     if xw > 0 {
         ccol: u32 = if left_pct <= 10 { 0xff7b88 } else if left_pct <= 20 { 0xf0ad32 } else { 0x9b9095 };
         hits.context = config_item(w, rx - xw, y, xw, &ctx, &ctx, ccol);
@@ -463,7 +468,7 @@ fn draw_config_strip(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock
     } else {
         keys.push("Ctrl+Shift+P".to_string()); labels.push("Commands".to_string()); ids.push(HINT_ACTIONS);
     }
-    draw_hint_bar_interactive(w, cx + 16, rx - 16, y, &keys, &labels, &ids, hits);
+    draw_hint_bar_interactive(w, cx + 16, rx - 16, dock_r.x + dock_r.w / 2, y, &keys, &labels, &ids, hits);
 }
 
 fn draw_approval_bar(w: &mut ui_window::Window, app: &ui_sessions::Browser, dock_r: ui_geometry::Rect, hits: &mut StripHits) {
@@ -525,11 +530,11 @@ fn draw_cell_hints(w: &mut ui_window::Window, span: i64, y: i64, code: bool, hit
         keys.push("Ctrl+Shift+.".to_string()); labels.push("Stop cell".to_string()); ids.push(HINT_STOP_CELL);
         keys.push("F5".to_string()); labels.push("Edit cell".to_string()); ids.push(HINT_EDIT_CELL);
     }
-    draw_hint_bar_interactive(w, 0, span, y, &keys, &labels, &ids, hits);
+    draw_hint_bar_interactive(w, 0, span, span / 2, y, &keys, &labels, &ids, hits);
 }
 
 // Centred in x0..x1, or absent when it does not fit.
-fn draw_hint_bar_interactive(w: &mut ui_window::Window, x0: i64, x1: i64, y: i64, keys: &[string], labels: &[string], ids: &[u8], hits: &mut StripHits) {
+fn draw_hint_bar_interactive(w: &mut ui_window::Window, x0: i64, x1: i64, anchor_cx: i64, y: i64, keys: &[string], labels: &[string], ids: &[u8], hits: &mut StripHits) {
     hits.hint_rects.clear();
     hits.hint_ids.clear();
     mut total: i64 = 0;
@@ -543,7 +548,7 @@ fn draw_hint_bar_interactive(w: &mut ui_window::Window, x0: i64, x1: i64, y: i64
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
     if total > x1 - x0 { return; }
-    mut cx := x0 + (x1 - x0 - total) / 2;
+    mut cx := (anchor_cx - total / 2).clamp(x0, x1 - total);
     for i in keys.len() {
         if i > 0 {
             w.label(cx + 4, y, sep_w + 4, " · ", 0x7a6f74, 12.0, 450.0);
@@ -859,7 +864,7 @@ impl Composer {
                     if next[i] == 10 { start = i + 1; }
                 }
             }
-            text_w := if code { (width - 108).max(120) } else { (width - 124).max(120) };
+            text_w := if code { (width - 108).max(120) } else { (width - 132).max(120) };
             tail := self.tail(w, next[start..], start, style, text_w.f64() * s);
             if start == 0 || tail.len() == 0 { self.lines = tail; }
             else {
@@ -891,8 +896,8 @@ impl Composer {
         } else if self.editor.first > max_first {
             self.editor.first = max_first;
         }
-        self.top = height - 56 - count.i64() * 22;
-        mut bot := self.top - 50;
+        self.top = height - 50 - count.i64() * 22;
+        mut bot := self.top - 52;
         if code || self.image.bytes.len() > 0 { bot = bot.min(self.top - 72); }
         if !code && app.first_approval(&app.active).is_some() { bot = bot.min(self.top - 94); }
         bot
@@ -936,7 +941,7 @@ impl Composer {
 
         // Switch to Layer 1: crisp typography, TUI-inspired clickable telemetry status strip, & controls above Liquid Glass
         w.set_layer(1);
-        self.hits = StripHits { popover_y: dock_r.y - 28, .. };
+        self.hits = StripHits { popover_y: dock_r.y - 30, .. };
         draw_status_strip(w, app, dock_r, pane_open, &mut self.hits);
         self.team_rect = self.hits.team;
         has_app_bar := !code && app.first_approval(&app.active).is_some();
@@ -990,8 +995,8 @@ impl Composer {
             desc := f"Remove attached {format} ({meta_lbl})";
             w.describe(.Button, &desc, "", false, ir.x, ir.y, ir.w, ir.h);
         }
-        tx := x + (if code { 3.i64() } else { 34.i64() });
-        tw_max := if code { (width - 108).max(120) } else { (width - 124).max(120) };
+        tx := x + (if code { 3.i64() } else { 36.i64() });
+        tw_max := if code { (width - 108).max(120) } else { (width - 132).max(120) };
         if display.len() == 0 {
             ph := if code { "Enter code…" }
                 else if app.running { if app.cfg.steer_active { "Steer this run…" } else { "Queue next message…" } }
@@ -1043,11 +1048,11 @@ impl Composer {
         // A send is only worth showing once it takes a while.
         slow := app.pending && (!self.sent || net_tunnel::now_ms() > self.last_send_ms + 700);
         if !code {
-            att_r := rect(dock_r.x + 10, btn_y + 1, 30, 30);
+            att_r := rect(dock_r.x + btn_inset, btn_y, btn_h, btn_h);
             self.hits.attach = att_r;
             h_att := px > 0.0 && py > 0.0 && ui_geometry::contains(att_r, px.i64(), py.i64());
             w.pill(att_r, 0xffffff, if h_att { 0.13 } else { 0.045 }, 0xffffff, if h_att { 0.08 } else { 0.025 }, 0xffffff, if h_att { 0.26 } else { 0.10 });
-            w.paperclip_icon(att_r.x.f64() + 15.0, att_r.y.f64() + 15.0, 7.6, if h_att { 0xfaf4f1 } else { 0xbdb1b6 }, if h_att { 0.96 } else { 0.82 });
+            w.paperclip_icon(att_r.x.f64() + 16.0, att_r.y.f64() + 16.0, 7.6, if h_att { 0xfaf4f1 } else { 0xbdb1b6 }, if h_att { 0.96 } else { 0.82 });
             w.describe(.Button, "Attach image", "", false, att_r.x, att_r.y, att_r.w, att_r.h);
         }
 
@@ -1090,40 +1095,40 @@ impl Composer {
         // Right-side minimal outline Mic / Dictation glass pill (pulses crimson-amber while recording)
         // A phone's keyboard has its own.
         if !code && !slow && !ui_window::phone() {
-            mic_r := rect(btn_r.x - 36, btn_y + 1, 30, 30);
+            mic_r := rect(btn_r.x - 8 - btn_h, btn_y, btn_h, btn_h);
             self.hits.dictation = mic_r;
             h_mic := px > 0.0 && py > 0.0 && ui_geometry::contains(mic_r, px.i64(), py.i64());
             if app.dict_state == 1 {
                 phase := ((ui_window::ticks() / 1_000_000) % 1000).f64() / 500.0;
                 tri := if phase <= 1.0 { phase } else { 2.0 - phase };
                 w.pill(mic_r, 0xff4d5e, 0.24 + 0.14 * tri, 0xd93040, 0.14 + 0.08 * tri, 0xff7b88, 0.56 + 0.26 * tri);
-                w.mic_icon(mic_r.x.f64() + 15.0, mic_r.y.f64() + 15.0, 8.2, 0xffedf0, 0.98, true);
+                w.mic_icon(mic_r.x.f64() + 16.0, mic_r.y.f64() + 16.0, 7.8, 0xffedf0, 0.98, true);
                 w.describe(.Button, "Stop dictation", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
             } else if app.dict_state == 2 {
                 w.pill(mic_r, 0xf27d24, 0.20, 0xdc6418, 0.12, 0xffb570, 0.44);
-                w.spinner(mic_r.x + 10, mic_r.y + 10, 0xfaf4f1, 0.94);
+                w.spinner(mic_r.x + 11, mic_r.y + 11, 0xfaf4f1, 0.94);
                 w.describe(.Button, "Transcribing", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
             } else {
                 w.pill(mic_r, 0xffffff, if h_mic { 0.13 } else { 0.045 }, 0xffffff, if h_mic { 0.08 } else { 0.025 }, 0xffffff, if h_mic { 0.26 } else { 0.10 });
                 mc: u32 = if h_mic { 0xfaf4f1 } else { 0xbdb1b6 };
-                w.mic_icon(mic_r.x.f64() + 15.0, mic_r.y.f64() + 15.0, 8.2, mc, if h_mic { 0.96 } else { 0.82 }, false);
+                w.mic_icon(mic_r.x.f64() + 16.0, mic_r.y.f64() + 16.0, 7.8, mc, if h_mic { 0.96 } else { 0.82 }, false);
                 w.describe(.Button, "Start dictation", "", false, mic_r.x, mic_r.y, mic_r.w, mic_r.h);
             }
         }
 
         if app.error.len() > 0 {
             err_msg := f"{app.error}   ·   dismiss";
-            er := rect(dock_r.x + 12, height - 28, width, 20);
+            er := rect(dock_r.x + 14, height - 26, width, 20);
             self.hits.error = er;
-            w.label(dock_r.x + 16, height - 15, width, &err_msg, 0xff7b88, 12.5, 550.0);
+            w.label(dock_r.x + 14, height - 13, width, &err_msg, 0xff7b88, 12.5, 550.0);
         } else if self.rejected || self.lines.len() == 0 {
             msg := if code { "Invalid edit or over 16384 bytes" } else { "Invalid edit or over 1 MiB" };
             mw := w.label_width(msg, 12.5, 500.0) ?? 200;
-            w.label((span - mw) / 2, height - 15, span - 48, msg, 0xffb830, 12.5, 500.0);
+            w.label((span - mw) / 2, height - 13, span - 48, msg, 0xffb830, 12.5, 500.0);
         } else if code || app.transcript.running_cell() != 0 {
-            draw_cell_hints(w, span, height - 15, code, &mut self.hits);
+            draw_cell_hints(w, span, height - 13, code, &mut self.hits);
         } else {
-            draw_config_strip(w, app, dock_r, height - 15, &mut self.hits);
+            draw_config_strip(w, app, dock_r, height - 13, &mut self.hits);
         }
         if has_app_bar { bottom - 34 } else { bottom }
     }
@@ -1348,7 +1353,7 @@ impl Composer {
     }
 
     fn text_origin_x(&self) -> i64 {
-        self.left + (if self.runtime.len() > 0 { 3.i64() } else { 34.i64() })
+        self.left + (if self.runtime.len() > 0 { 3.i64() } else { 36.i64() })
     }
 
     pub fn pointer(&self, app: &ui_sessions::Browser, x: i64, y: i64) -> ui_window::Pointer {

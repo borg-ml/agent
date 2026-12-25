@@ -4,6 +4,8 @@ use json;
 use ui_geometry;
 use ui_rows;
 use ui_window;
+use ui_edit;
+use ui_type;
 
 const TEXT: u32 = 0xe8e0df;
 const MUTED: u32 = 0x95878b;
@@ -57,7 +59,12 @@ pub struct SignIn {
     pub code: string = "",
     pub needs_code: bool = false,
     pub accepts_code: bool = false,
-    pub code_input: []u8 = []
+    pub code_edit: ui_edit::Editor = ui_edit::empty(),
+    code_scroll: i64 = 0,
+    code_box: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
+    code_line: []ui_type::Line = [],
+    code_scale: f64 = 1.0,
+    last_click_ns: u64 = 0
 }
 
 pub struct AddKeyRequest {
@@ -726,6 +733,46 @@ fn field_backspace(dst: &mut []u8) {
     }
 }
 
+fn sanitize_single_line(src: &[u8], secret: bool) -> []u8 {
+    mut out := []u8::with_capacity(src.len().min(4096));
+    for b in src {
+        if (b < 32) || (b == 127) { continue; }
+        if secret && ((b == 32) || (b == 9)) { continue; }
+        if out.len() < 4096 { out.push(b); }
+    }
+    out
+}
+
+fn is_paste_key(code: u32, mods: u32) -> bool {
+    ctrl := (mods & 0xc0) != 0;
+    alt := (mods & 0x300) != 0;
+    super_m := (mods & 0xc00) != 0;
+    shift := (mods & 3) != 0;
+    if (ctrl || super_m) && !alt && (code == 25) { return true; }
+    if shift && !ctrl && !alt && !super_m && (code == 73) { return true; }
+    false
+}
+
+fn is_primary_mod(mods: u32) -> bool {
+    ((mods & 0xcc0) != 0) && ((mods & 0x300) == 0)
+}
+
+fn is_enter_key(code: u32, mods: u32) -> bool {
+    ((code == 40) || (code == 88)) && ((mods & 0xfc0) == 0)
+}
+
+fn fallback_code_line(text: &[u8]) -> []ui_type::Line {
+    mut clusters := []ui_type::Cluster();
+    mut i: u64 = 0;
+    while i < text.len() {
+        mut end := i + 1;
+        while end < text.len() && (text[end] & 0xc0) == 0x80 { end += 1; }
+        clusters.push(ui_type::Cluster { start: i, end, x: i.f64(), advance: 1.0, rtl: false });
+        i = end;
+    }
+    []ui_type::Line[ui_type::Line { start: 0, end: text.len(), advance: text.len().f64(), clusters, color: false }]
+}
+
 fn mask_key(key: &[u8]) -> string {
     n := key.len().min(24);
     mut out := "".to_string();
@@ -949,8 +996,10 @@ fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
 
 impl Accounts {
     pub fn begin_signin(&mut self, lane: &str, label: &str, account: &str) {
+        mut ed := ui_edit::empty();
+        ed.history(true);
         self.signin = SignIn { active: true, lane: lane.to_string(), label: label.to_string(),
-            account: account.to_string(), status: "Starting browser sign-in…".to_string(), .. };
+            account: account.to_string(), status: "Starting browser sign-in…".to_string(), code_edit: ed, .. };
         self.error = "".to_string();
         self.notice = "".to_string();
         self.reading = false;
@@ -1157,8 +1206,43 @@ impl Accounts {
         if self.provider_draft.is_none() { return .None; }
         mut saving := false;
         if Some(d) := &self.provider_draft { saving = d.saving; }
-        if saving || repeat != 0 { return .None; }
+        if saving { return .None; }
         ctrl := (mods & 0xc0) != 0;
+        if is_paste_key(code, mods) {
+            if repeat != 0 { return .None; }
+            clip := ui_window::copied();
+            if Some(d) := &mut self.provider_draft {
+                match d.focus {
+                    0 => { field_append(&mut d.id, &clip, false); },
+                    1 => { field_append(&mut d.name, &clip, false); },
+                    2 => { field_append(&mut d.base_url, &clip, false); },
+                    4 => { field_append(&mut d.models, &clip, false); },
+                    5 => { field_append(&mut d.api_key, &clip, true); },
+                    6 => { field_append(&mut d.key_name, &clip, false); },
+                    _ => { return .None; }
+                }
+                d.error = "".to_string();
+            }
+            self.error = "".to_string();
+            return .None;
+        }
+        if (code == 42) || (code == 76) {
+            if Some(d) := &mut self.provider_draft {
+                match d.focus {
+                    0 => { field_backspace(&mut d.id); },
+                    1 => { field_backspace(&mut d.name); },
+                    2 => { field_backspace(&mut d.base_url); },
+                    4 => { field_backspace(&mut d.models); },
+                    5 => { field_backspace(&mut d.api_key); },
+                    6 => { field_backspace(&mut d.key_name); },
+                    _ => {}
+                }
+                d.error = "".to_string();
+            }
+            self.error = "".to_string();
+            return .None;
+        }
+        if repeat != 0 { return .None; }
         if (code == 41) && !ctrl {
             self.provider_draft = None;
             self.error = "".to_string();
@@ -1289,7 +1373,17 @@ impl Accounts {
             self.error = "".to_string();
             return .None;
         }
-        if (code == 40) && !ctrl { return self.submit_signin_draft(); }
+        if is_enter_key(code, mods) { return self.submit_signin_draft(); }
+        if is_paste_key(code, mods) {
+            if repeat != 0 { return .None; }
+            clip := ui_window::copied();
+            if Some(d) := &mut self.signin_draft {
+                field_append(&mut d.name, &clip, false);
+                d.error = "".to_string();
+            }
+            self.error = "".to_string();
+            return .None;
+        }
         if ctrl {
             if code == 25 {
                 clip := ui_window::copied();
@@ -1319,9 +1413,40 @@ impl Accounts {
 
     pub fn signin_accepts_code(&self) -> bool { self.signin.active && self.signin.accepts_code }
 
+    pub fn signin_code_text(&self) -> string {
+        self.signin.code_edit.text().to_text_lossy()
+    }
+
+    fn signin_lines(&self) -> []ui_type::Line {
+        fallback_code_line(self.signin.code_edit.text())
+    }
+
+    pub fn signin_clear_code(&mut self) {
+        if self.signin.code_edit.text().len() > 0 {
+            lines := self.signin_lines();
+            self.signin.code_edit.select_all();
+            self.signin.code_edit.delete(&lines, false);
+        }
+        self.signin.code_scroll = 0;
+    }
+
+    pub fn signin_paste_bytes(&mut self, raw: &[u8]) {
+        if !self.signin.active || !self.signin.accepts_code { return; }
+        clean := sanitize_single_line(raw, false);
+        if clean.len() == 0 {
+            self.notice = "Clipboard is empty.".to_string();
+            return;
+        }
+        _ := self.signin.code_edit.insert(&clean);
+        self.notice = "".to_string();
+        self.error = "".to_string();
+    }
+
     pub fn signin_type(&mut self, bytes: &[u8]) {
         if !self.signin.active || !self.signin.accepts_code { return; }
-        field_append(&mut self.signin.code_input, bytes, false);
+        clean := sanitize_single_line(bytes, false);
+        if clean.len() == 0 { return; }
+        _ := self.signin.code_edit.insert(&clean);
         self.notice = "".to_string();
         self.error = "".to_string();
     }
@@ -1417,9 +1542,20 @@ impl Accounts {
             self.error = "".to_string();
             return .None;
         }
-        if (code == 40) && !ctrl { return self.submit_add(); }
+        if is_enter_key(code, mods) { return self.submit_add(); }
         if (code == 43) && (mods & 0xfc3) == 0 && repeat == 0 {
             if Some(add) := &mut self.add { add.focus = if add.focus == 0 { 1 } else { 0 }; }
+            return .None;
+        }
+        if is_paste_key(code, mods) {
+            if repeat != 0 { return .None; }
+            clip := ui_window::copied();
+            if Some(add) := &mut self.add {
+                if add.focus == 0 { field_append(&mut add.name, &clip, false); }
+                else { field_append(&mut add.key, &clip, true); }
+                add.error = "".to_string();
+            }
+            self.error = "".to_string();
             return .None;
         }
         if ctrl {
@@ -1738,14 +1874,27 @@ impl Accounts {
     pub fn key(&mut self, code: u32, mods: u32, repeat: u8) -> Request {
         if self.add.is_some() { return self.key_add(code, mods, repeat); }
         if self.signin.active {
-            if repeat != 0 { return .None; }
             ctrl := (mods & 0xc0) != 0;
+            alt := (mods & 0x300) != 0;
+            super_m := (mods & 0xc00) != 0;
+            shift := (mods & 3) != 0;
+            prim := is_primary_mod(mods);
             plain := (mods & 0xfc3) == 0;
-            bare_ctrl := ctrl && ((mods & 0xf03) == 0);
-            if plain && code == 41 { return .SignInCancel; }
+            if plain && code == 41 {
+                if repeat != 0 { return .None; }
+                return .SignInCancel;
+            }
             can_shortcut := !self.signin.accepts_code;
-            if (can_shortcut && plain && code == 18) || (bare_ctrl && code == 18) { return .OpenSignIn; }
-            if (can_shortcut && plain && code == 6) || (bare_ctrl && code == 6) {
+            if (can_shortcut && plain && code == 18) || (prim && code == 18) {
+                if repeat != 0 { return .None; }
+                return .OpenSignIn;
+            }
+            if (can_shortcut && plain && code == 6) || (prim && code == 6) {
+                if repeat != 0 { return .None; }
+                if self.signin.accepts_code && self.signin.code_edit.selected().len() > 0 {
+                    _ := ui_window::clone(self.signin.code_edit.selected());
+                    return .None;
+                }
                 target := if self.signin.url.len() > 0 { self.signin.url.to_string() } else { self.signin.code.to_string() };
                 if target.len() > 0 && ui_window::clone(target.bytes()) {
                     self.notice = if self.signin.url.len() > 0 { "Copied sign-in link.".to_string() } else { "Copied sign-in code.".to_string() };
@@ -1753,31 +1902,91 @@ impl Accounts {
                 return .None;
             }
             if self.signin.accepts_code {
-                if plain && code == 40 {
-                    txt := self.signin.code_input.to_text_lossy().trim().to_string();
+                if is_enter_key(code, mods) {
+                    if repeat != 0 { return .None; }
+                    txt := self.signin.code_edit.text().to_text_lossy().trim().to_string();
                     if txt.len() == 0 {
-                        self.notice = "Enter the sign-in code first.".to_string();
+                        self.notice = "Paste or enter the sign-in code first.".to_string();
                         return .None;
                     }
-                    self.signin.code_input = []u8();
+                    self.signin_clear_code();
                     self.notice = "Submitting sign-in code…".to_string();
                     return .SignInCode(txt);
                 }
-                if plain && ((code == 42) || (code == 76)) {
-                    field_backspace(&mut self.signin.code_input);
-                    self.notice = "".to_string();
-                    return .None;
-                }
-                if ctrl && ((mods & 0xf03) == 0) && (code == 25) {
+                if is_paste_key(code, mods) {
+                    if repeat != 0 { return .None; }
                     clip := ui_window::copied();
-                    field_append(&mut self.signin.code_input, &clip, false);
-                    self.notice = "".to_string();
+                    self.signin_paste_bytes(&clip);
                     return .None;
                 }
-                if ctrl && ((mods & 0xf03) == 0) && (code == 24) {
-                    self.signin.code_input = []u8();
-                    self.notice = "".to_string();
+                if prim {
+                    if code == 4 && !shift {
+                        self.signin.code_edit.select_all();
+                        self.notice = "".to_string();
+                        return .None;
+                    }
+                    if code == 27 && !shift {
+                        if repeat != 0 { return .None; }
+                        sel := self.signin.code_edit.selected();
+                        if sel.len() > 0 && ui_window::clone(sel) {
+                            lines := self.signin_lines();
+                            self.signin.code_edit.delete(&lines, true);
+                            self.notice = "".to_string();
+                        }
+                        return .None;
+                    }
+                    if code == 24 && !shift {
+                        if repeat != 0 { return .None; }
+                        self.signin_clear_code();
+                        self.notice = "".to_string();
+                        return .None;
+                    }
+                    if code == 29 && !shift {
+                        _ := self.signin.code_edit.undo();
+                        self.notice = "".to_string();
+                        return .None;
+                    }
+                    if code == 28 || (code == 29 && shift) {
+                        _ := self.signin.code_edit.redo();
+                        self.notice = "".to_string();
+                        return .None;
+                    }
+                    if code == 26 || code == 42 {
+                        self.signin.code_edit.delete_word(false);
+                        self.notice = "".to_string();
+                        return .None;
+                    }
+                    if code == 76 {
+                        self.signin.code_edit.delete_word(true);
+                        self.notice = "".to_string();
+                        return .None;
+                    }
+                    if code == 79 || code == 80 {
+                        self.signin.code_edit.step_word(code == 79, shift);
+                        return .None;
+                    }
+                    if code == 74 || code == 77 {
+                        self.signin.code_edit.move_edge(code == 77, shift);
+                        return .None;
+                    }
                     return .None;
+                }
+                if !ctrl && !alt && !super_m {
+                    if code == 42 || code == 76 {
+                        lines := self.signin_lines();
+                        self.signin.code_edit.delete(&lines, code == 76);
+                        self.notice = "".to_string();
+                        return .None;
+                    }
+                    if code == 79 || code == 80 {
+                        lines := self.signin_lines();
+                        self.signin.code_edit.step(&lines, code == 79, shift);
+                        return .None;
+                    }
+                    if code == 74 || code == 77 {
+                        self.signin.code_edit.move_edge(code == 77, shift);
+                        return .None;
+                    }
                 }
             }
             return .None;
@@ -2055,9 +2264,8 @@ impl Accounts {
         x := at_x - side_width(full);
         width := pane_width(full);
         if self.signin.active {
-            if self.signin.accepts_code {
-                code_y: i64 = if self.signin.code.len() > 0 { 314 } else { 282 };
-                if ui_geometry::contains(rect(126, code_y - 16, width - 166, 30), x, y) { return .Text; }
+            if self.signin.accepts_code && ui_geometry::contains(self.signin.code_box, at_x, y) {
+                return .Text;
             }
             return .Default;
         }
@@ -2101,7 +2309,25 @@ impl Accounts {
         }
         x := at_x - side_width(full);
         width := pane_width(full);
-        if self.signin.active || self.signin_draft.is_some() { return .None; }
+        if self.signin.active {
+            if self.signin.accepts_code && ui_geometry::contains(self.signin.code_box, at_x, y) {
+                now_ns := ui_window::ticks();
+                if self.signin.last_click_ns != 0 && now_ns >= self.signin.last_click_ns && (now_ns - self.signin.last_click_ns) < 400_000_000 {
+                    self.signin.code_edit.select_all();
+                    self.signin.last_click_ns = 0;
+                } else {
+                    self.signin.last_click_ns = now_ns;
+                    if self.signin.code_line.len() > 0 {
+                        rel_x := ((at_x - (self.signin.code_box.x + 11) + self.signin.code_scroll).f64() * self.signin.code_scale).max(0.0);
+                        self.signin.code_edit.click(&self.signin.code_line[0], rel_x, false);
+                    }
+                }
+                self.notice = "".to_string();
+                self.error = "".to_string();
+            }
+            return .None;
+        }
+        if self.signin_draft.is_some() { return .None; }
         if self.provider_draft.is_some() {
             orig := match &self.provider_draft { Some(d) => d.original.len() > 0, None => false };
             focus := match &self.provider_draft { Some(d) => d.focus, None => 0 };
@@ -2244,52 +2470,157 @@ impl Accounts {
         }
 
         if self.signin.active {
-            si := &self.signin;
-            panel(w, rect(24, 156, width - 48, (height - 216).min(250)));
-            w.label(40, 184, width - 80, "Sign in with browser", TEXT, 17.0, 600.0);
-            if w.accessible { w.describe(.Heading, "Sign in with browser", "", true, 40, 166, width - 80, 30); }
-            mut status := f"{si.label}   ·   {si.status}";
-            w.label(40, 218, width - 80, &status, ACCENT, 14.0, 450.0);
-            if w.accessible { w.describe(.Status, "Sign-in status", &status, false, 40, 200, width - 80, 26); }
-            if si.url.len() > 0 {
-                w.label(40, 250, width - 80, &si.url, TEXT, 13.0, 450.0);
-                if w.accessible { w.describe(.Label, "Sign-in link", &si.url, false, 40, 234, width - 80, 24); }
+            has_url := self.signin.url.len() > 0;
+            has_dev_code := self.signin.code.len() > 0;
+            accepts := self.signin.accepts_code;
+            has_input := self.signin.code_edit.text().len() > 0;
+            has_notice := self.notice.len() > 0;
+            py0: i64 = 148;
+            mut cy := py0 + 56;
+            if has_url { cy += 24; }
+            if has_dev_code { cy += 28; }
+            if accepts { cy += 74; }
+            if has_notice { cy += 24; }
+            by := (cy + 16).min(height - 96);
+            panel_h := (by + 46 - py0).max(168).min(height - py0 - 44);
+            panel(w, rect(24, py0, width - 48, panel_h));
+
+            mut y := py0 + 28;
+            w.label(40, y, width - 80, "Sign in with browser", TEXT, 17.0, 600.0);
+            if w.accessible { w.describe(.Heading, "Sign in with browser", "", true, 40, y - 18, width - 80, 30); }
+            y += 28;
+            status := f"{self.signin.label}   ·   {self.signin.status}";
+            w.label(40, y, width - 80, &status, ACCENT, 13.5, 480.0);
+            if w.accessible { w.describe(.Status, "Sign-in status", &status, false, 40, y - 18, width - 80, 26); }
+            if has_url {
+                y += 24;
+                short_url := ui_window::ellipsis(w, &self.signin.url, width - 80, 12.5, 420.0);
+                w.label(40, y, width - 80, &short_url, 0xbdb1b6, 12.5, 420.0);
+                if w.accessible { w.describe(.Label, "Sign-in link", &self.signin.url, false, 40, y - 16, width - 80, 22); }
             }
-            if si.code.len() > 0 {
-                mut code_line := f"Code   {si.code}";
-                w.label(40, 282, width - 80, &code_line, TEXT, 15.0, 600.0);
-                if w.accessible { w.describe(.Status, "Sign-in code", &code_line, false, 40, 264, width - 80, 28); }
+            if has_dev_code {
+                y += 28;
+                code_line := f"Code   {self.signin.code}";
+                w.label(40, y, width - 80, &code_line, TEXT, 15.0, 600.0);
+                if w.accessible { w.describe(.Status, "Sign-in code", &code_line, false, 40, y - 18, width - 80, 28); }
             }
-            if si.accepts_code {
-                code_y: i64 = if si.code.len() > 0 { 314 } else { 282 };
-                w.label(40, code_y, 90, "Code", MUTED, 13.0, 500.0);
-                input_box(w, rect(126, code_y - 16, width - 166, 30));
-                mut prompt := "Paste code or callback URL".to_string();
-                mut prompt_color := MUTED;
-                if si.code_input.len() > 0 {
-                    prompt = si.code_input.to_text_lossy();
-                    prompt_color = TEXT;
+            if accepts {
+                y += 26;
+                w.label(40, y, width - 80, "Authorization code or callback URL", 0xc9bec3, 12.0, 540.0);
+                box_y := y + 8;
+                paste_w := (w.label_width("Paste", 12.5, 560.0) ?? 38) + 26;
+                clear_w := if has_input { (w.label_width("Clear", 12.5, 560.0) ?? 36) + 26 + 8 } else { 0 };
+                box_w := (width - 80 - paste_w - 8 - clear_w).max(140);
+                box := rect(40, box_y, box_w, 34);
+                self.signin.code_box = rect(box.x + w.origin_x, box.y, box.w, box.h);
+                w.card(box, 10.0, 4.0, 1.0, 0x110d10, 0.88, 0x0e0b0e, 0.90, 0xf29a4b, 0.56);
+
+                inner_x := box.x + 11;
+                inner_w := (box.w - 22).max(20);
+                s := w.scale;
+                if !has_input {
+                    self.signin.code_line = [];
+                    self.signin.code_scroll = 0;
+                    w.card(rect(inner_x - 1, box.y + 8, 2, 18), 1.0, 2.0, 0.0, 0xf29a4b, 0.98, 0xf29a4b, 0.98, 0, 0.0);
+                    w.label(inner_x + 4, box.y + 22, inner_w - 6, "Paste code or callback URL…", 0x867b80, 13.5, 400.0);
+                    w.input_area(inner_x + w.origin_x, box.y + 6, inner_w, 0);
+                } else {
+                    style := ui_type::Style { px: 13.5 * s, weight: 450.0, tabular: false };
+                    raw_bytes := self.signin.code_edit.text();
+                    lines := w.layout(false, raw_bytes, style, 1_000_000.0);
+                    caret := self.signin.code_edit.caret();
+                    anchor := self.signin.code_edit.anchor();
+                    lo := anchor.min(caret);
+                    hi := anchor.max(caret);
+                    mut caret_px: i64 = 0;
+                    mut total_px: i64 = 0;
+                    if lines.len() > 0 {
+                        caret_px = (ui_edit::caret_x(&lines[0], caret) / s).round().i64();
+                        total_px = (lines[0].advance / s).round().i64();
+                    }
+                    max_scroll := (total_px - inner_w + 10).max(0);
+                    mut scroll := self.signin.code_scroll.clamp(0, max_scroll);
+                    if caret_px < scroll + 6 { scroll = (caret_px - 6).max(0); }
+                    if caret_px > scroll + inner_w - 6 { scroll = (caret_px - inner_w + 6).min(max_scroll); }
+                    self.signin.code_scroll = scroll;
+                    self.signin.code_scale = s;
+
+                    w.clip_rect(rect(box.x + 8, box.y + 1, box.w - 16, box.h - 2));
+                    if lines.len() > 0 {
+                        l := &lines[0];
+                        if hi > lo {
+                            for c in &l.clusters {
+                                if c.start >= hi || c.end <= lo { continue; }
+                                sx := (c.x / s).round().i64() - scroll;
+                                ex := ((c.x + c.advance) / s).round().i64() - scroll;
+                                if ex > sx && ex > 0 && sx < inner_w {
+                                    w.fill_alpha(rect(inner_x + sx, box.y + 7, ex - sx, 20), 0x432b38, 0.90);
+                                }
+                            }
+                        }
+                        mut vis_start: u64 = raw_bytes.len();
+                        mut vis_end: u64 = 0;
+                        mut vis_x: i64 = 0;
+                        for c in &l.clusters {
+                            c_left := (c.x / s).round().i64();
+                            c_right := ((c.x + c.advance) / s).round().i64();
+                            if c_right < scroll - 12 { continue; }
+                            if c_left > scroll + inner_w + 12 { break; }
+                            if vis_start == raw_bytes.len() {
+                                vis_start = c.start;
+                                vis_x = c_left;
+                            }
+                            if c.end > vis_end { vis_end = c.end; }
+                        }
+                        if vis_start < vis_end && vis_end <= raw_bytes.len() {
+                            if Ok(vis_str) := raw_bytes[vis_start..vis_end].to_str() {
+                                w.label(inner_x + vis_x - scroll, box.y + 22, inner_w + 64, vis_str, TEXT, 13.5, 450.0);
+                            }
+                        }
+                    } else {
+                        fallback := raw_bytes.to_text_lossy();
+                        w.label(inner_x, box.y + 22, inner_w, &fallback, TEXT, 13.5, 450.0);
+                    }
+                    caret_vis := (caret_px - scroll).clamp(0, inner_w);
+                    w.card(rect(inner_x + caret_vis - 1, box.y + 8, 2, 18), 1.0, 2.0, 0.0, 0xf29a4b, 0.98, 0xf29a4b, 0.98, 0, 0.0);
+                    w.unclip();
+                    w.input_area(inner_x + w.origin_x, box.y + 6, inner_w, caret_vis);
+                    self.signin.code_line = lines;
                 }
-                w.label(134, code_y, width - 182, &prompt, prompt_color, 14.0, 450.0);
                 if w.accessible {
-                    val := si.code_input.to_text_lossy();
-                    w.describe(.Editor, "Sign-in code", &val, true, 126, code_y - 16, width - 166, 30);
+                    val := self.signin.code_edit.text().to_text_lossy();
+                    w.describe(.Editor, "Sign-in code", &val, true, box.x, box.y, box.w, box.h);
                 }
+                mut ibx := box.x + box.w + 8;
+                ibx = button(w, &mut btns, ibx, box_y + 3, "Paste", if has_input { 0 } else { 1 }, 25, 0x40, NO_ROW);
+                if has_input {
+                    _ := button(w, &mut btns, ibx, box_y + 3, "Clear", 0, 24, 0x40, NO_ROW);
+                }
+                y = box_y + 34;
+            } else {
+                self.signin.code_box = rect(0, 0, 0, 0);
+                self.signin.code_line = [];
             }
-            if self.notice.len() > 0 {
-                w.label(40, (height - 116).min(346), width - 80, &self.notice, ACCENT, 13.5, 500.0);
+            if has_notice {
+                y += 22;
+                w.label(40, y, width - 80, &self.notice, ACCENT, 13.0, 500.0);
             }
-            mut hint := if si.accepts_code {
-                "Ctrl+O   Open link    Ctrl+C   Copy link    Enter   Submit code    Esc   Cancel sign-in".to_string()
+            mut bx: i64 = 40;
+            if accepts {
+                bx = button(w, &mut btns, bx, by, "Submit code", if has_input { 1 } else { 0 }, 40, 0, NO_ROW);
+            }
+            if has_url {
+                bx = button(w, &mut btns, bx, by, "Open link", if !accepts { 1 } else { 0 }, 18, 0x40, NO_ROW);
+            }
+            if has_url || has_dev_code {
+                bx = button(w, &mut btns, bx, by, if has_url { "Copy link" } else { "Copy code" }, 0, 6, 0x40, NO_ROW);
+            }
+            _ := button(w, &mut btns, bx, by, "Cancel sign-in", 0, 41, 0, NO_ROW);
+            hint := if accepts {
+                "Ctrl+V / Ctrl+Shift+V   Paste    Enter   Submit    Ctrl+O   Open link    Esc   Cancel".to_string()
             } else {
                 "O   Open link    C   Copy link    Esc   Cancel sign-in".to_string()
             };
-            mut bx: i64 = 40;
-            by := (height - 100).min(362);
-            if si.url.len() > 0 { bx = button(w, &mut btns, bx, by, "Open link", 1, 18, 0x40, NO_ROW); }
-            if si.url.len() > 0 || si.code.len() > 0 { bx = button(w, &mut btns, bx, by, if si.url.len() > 0 { "Copy link" } else { "Copy code" }, 0, 6, 0x40, NO_ROW); }
-            if si.accepts_code { bx = button(w, &mut btns, bx, by, "Submit code", 0, 40, 0, NO_ROW); }
-            _ := button(w, &mut btns, bx, by, "Cancel sign-in", 0, 41, 0, NO_ROW);
             w.label(24, height - 17, width - 48, &hint, MUTED, 13.0, 450.0);
             if w.accessible { w.describe(.Status, &hint, "", false, 24, height - 42, width - 48, 28); }
             w.origin_x = 0;

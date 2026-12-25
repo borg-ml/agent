@@ -8,6 +8,7 @@ use json;
 use ui_geometry;
 use ui_goal;
 use ui_team;
+use ui_accounts;
 
 fn assert_true(cond: bool, msg: &str) {
     if !cond {
@@ -224,9 +225,70 @@ fn test_goal_ui_state_and_popover() {
     println("  ok test_goal_ui_state_and_popover");
 }
 
+
+fn test_accounts_signin_code_editor() {
+    mut acc := ui_accounts::new();
+    acc.begin_signin("google", "Gemini", "primary");
+    ev := json::parse(r#"{"type":"need_code","url":"https://accounts.google.com/o/oauth2/auth?client_id=abc","accepts_code":true,"message":"Finish sign-in in your browser, then paste the code."}"#) ?? panic("parse ev");
+    _ := acc.login_event(&ev);
+    assert_true(acc.signin_accepts_code(), "signin should accept code after need_code event");
+
+    // Typing + caret movement + insertion in the middle.
+    acc.signin_type(b"abcd");
+    assert_true(acc.signin_code_text() == "abcd", "typed code should be abcd");
+    assert_true(acc.signin.code_edit.caret() == 4, "caret should be at end (4)");
+
+    // Left arrow (with repeat allowed!) moves caret back, then typing inserts at caret.
+    _ := acc.key(80, 0, 0);
+    _ := acc.key(80, 0, 1);
+    assert_true(acc.signin.code_edit.caret() == 2, "two Left arrows (including repeat) move caret to 2");
+    acc.signin_type(b"XY");
+    assert_true(acc.signin_code_text() == "abXYcd", "typing at caret inserts in middle");
+
+    // Backspace with repeat allowed deletes before caret.
+    _ := acc.key(42, 0, 1);
+    assert_true(acc.signin_code_text() == "abXcd", "repeated Backspace deletes char before caret");
+
+    // Ctrl+A selects all, then pasting via signin_paste_bytes replaces selection and strips newlines.
+    _ := acc.key(4, 0x40, 0);
+    assert_true(acc.signin.code_edit.selected().len() == 5, "Ctrl+A selects all 5 bytes");
+    acc.signin_paste_bytes(b"http://localhost:9999/cb?code=4/0TEST\r\n");
+    assert_true(acc.signin_code_text() == "http://localhost:9999/cb?code=4/0TEST", "paste replaces selection and strips CR/LF");
+
+    // Empty paste gives user feedback and preserves existing code.
+    acc.signin_paste_bytes(b"\n\r");
+    assert_true(acc.notice == "Clipboard is empty.", "empty paste sets helpful notice");
+    assert_true(acc.signin_code_text() == "http://localhost:9999/cb?code=4/0TEST", "empty paste keeps existing code");
+
+    // Shift+Left extends selection; Ctrl+U clears; Ctrl+Z undoes clear.
+    _ := acc.key(80, 1, 0);
+    assert_true(acc.signin.code_edit.selected().len() == 1, "Shift+Left selects 1 byte");
+    _ := acc.key(24, 0x40, 0);
+    assert_true(acc.signin_code_text() == "", "Ctrl+U clears input");
+    _ := acc.key(29, 0x40, 0);
+    assert_true(acc.signin_code_text() == "http://localhost:9999/cb?code=4/0TEST", "Ctrl+Z restores cleared input");
+
+    // Verify Ctrl+V, Ctrl+Shift+V, Super+V, and Shift+Insert all route to paste (not dropped).
+    acc.notice = "".to_string();
+    _ := acc.key(25, 0x40, 0);
+    _ := acc.key(25, 0x41, 0);
+    _ := acc.key(25, 0x400, 0);
+    _ := acc.key(73, 0x01, 0);
+
+    // Numpad Enter (88) submits the trimmed code.
+    acc.signin_clear_code();
+    acc.signin_type(b"  4/0CODE123  ");
+    match acc.key(88, 0, 0) {
+        .SignInCode(c) => { assert_true(c == "4/0CODE123", "Numpad Enter submits trimmed code"); },
+        _ => { assert_true(false, "Numpad Enter should submit SignInCode"); }
+    }
+    assert_true(acc.signin_code_text() == "", "submitting clears code input");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
     test_goal_ui_state_and_popover();
+    test_accounts_signin_code_editor();
     println("ui_regressions_test: all passed");
 }

@@ -800,6 +800,8 @@ impl Window {
         ui_type::visual_line(&self.font, alt, text, style, runs)
     }
 
+    pub fn is_typing(&self) -> bool { self.typing_on }
+
     pub fn typing(&mut self, on: bool) {
         self.typing_on = on;
         @if target.env != .host { self.keyboard_on = self.keyboard_on && on; }
@@ -1689,6 +1691,15 @@ impl Window {
         self.clip_y = top.f32() * s;
         self.clip_w = self.width.f32() * s + 2.0;
         self.clip_h = height.f32() * s;
+    }
+
+    pub fn clip_rect(&mut self, r: ui_geometry::Rect) {
+        s := self.scale.f32();
+        self.clip_on = true;
+        self.clip_x = (r.x + self.origin_x).f32() * s;
+        self.clip_y = r.y.f32() * s;
+        self.clip_w = r.w.max(0).f32() * s;
+        self.clip_h = r.h.max(0).f32() * s;
     }
 
     pub fn unclip(&mut self) {

@@ -1,3 +1,9 @@
+## Unreleased
+
+- Accounts sign-in code input now uses a real single-line editor (`ui_edit::Editor`) with a visible caret, text selection (`Ctrl+A`), horizontal scrolling for long callback URLs, click/double-click caret placement, inline `Paste` and `Clear` buttons, key-repeat support on editing/navigation keys, and permissive paste shortcuts (`Ctrl+V`, `Ctrl+Shift+V`, `Super+V`, `Shift+Insert`, plus `Numpad Enter` to submit).
+- Switched the `Approval` bottom aurora glow and composer tint in `borg-ui` / `grail-ui` from amber to deep blue (`0x2563eb` / `0x1e3a8a`).
+- Polished `borg-ui` composer dock spacing and symmetry: balanced vertical margins above and below the input pill, matched all three inner circular buttons (attach, dictation, send/stop) to concentric `32×32` sizing, aligned status-row spinners/dots and the footer settings cog to the text optical center, tightened running-timer width buckets, and anchored center footer hints to the dock's true midpoint.
+
 # Changelog
 
 User-visible changes. Release pages use these highlights and link to the full

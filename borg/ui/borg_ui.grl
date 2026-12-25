@@ -35,7 +35,7 @@ const TEXT: u32 = 0xe8e0df;
 const MUTED: u32 = 0xb2a5aa;
 const ACCENT: u32 = 0xf27d24;
 const ACCENT_DEEP: u32 = 0xc84b24;
-const VERSION: string = "0.28.11";
+const VERSION: string = "0.28.10";
 const BG: u32 = 0x120f10;
 const EDGE: u32 = 0x3b2c32;
 const GREEN: u32 = 0x9fcb67;
@@ -128,7 +128,7 @@ fn mode_button_style(m: ui_glass::Mode) -> (u32, u32, u32, u32) {
         .Streaming => (0xf27d24, 0xdc6418, 0xf27d24, 0xffb570),
         .Thinking  => (0x8b6bff, 0x6246ea, 0x9b7bff, 0xc4b5fd),
         .Tool      => (0xf27d24, 0xdc6418, 0xf27d24, 0xffb570),
-        .Approval  => (0xf0ad32, 0xd98e1a, 0xf0ad32, 0xffe0a0),
+        .Approval  => (0x2563eb, 0x1d4ed8, 0x60a5fa, 0x93c5fd),
         .Listening => (0xe5384f, 0xb51c33, 0xe5384f, 0xff8fa0),
         .Error     => (0xe5384f, 0xb51c33, 0xe5384f, 0xff8fa0)
     }
@@ -817,6 +817,10 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         batching := burst != 0 && burst < 64 && ui_window::queued_typing();
         if !batching { burst = 0; }
+        if app.accounts.open {
+            want_typing := app.accounts.add_active() || app.accounts.signin_draft_active() || app.accounts.provider_active() || app.accounts.signin_accepts_code();
+            if w.is_typing() != want_typing { w.typing(want_typing); }
+        }
         if app.dirty && app.accounts.open {
             w.begin("Borg accounts");
             app.accounts.paint(w, net_tunnel::wall_ms());
