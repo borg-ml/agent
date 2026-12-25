@@ -17,7 +17,6 @@ use fs;
 use io;
 use ip;
 use net_tunnel;
-use socket;
 use host;
 use time;
 use ffi_sys;
@@ -811,14 +810,18 @@ fn reserved_header(name: &[u8]) -> bool {
     }
 }
 
-fn connect_tcp_addr(addr: &ip::Ip, url: &Url, timeout_ms: u64) -> NetError!socket::Stream {
-    match socket::connect(addr, url.port, timeout_ms) {
+// Through net_tunnel, like the pooled path: on Windows `socket::connect` failed at once with `os error 0`,
+// so logins, token renewal and usage never connected there.
+fn connect_tcp_addr(addr: &ip::Ip, url: &Url, timeout_ms: u64) -> NetError!u64 {
+    ip_str := addr.format();
+    host_port := if addr.family() == 6 { f"[{ip_str}]:{url.port}" } else { f"{ip_str}:{url.port}" };
+    match net_tunnel::TcpStream::connect(host_port.bytes(), timeout_ms) {
         Ok(s) => {
-            set_tcp_nodelay(s.fd());
-            return s;
+            set_tcp_nodelay(s.fd.u64());
+            return s.fd.u64();
         },
         Err(e) => {
-            return net_error("connect", &f"cannot connect to {url.host}:{url.port}: {e.show()}");
+            return net_error("connect", &f"cannot connect to {url.host}:{url.port}");
         }
     }
 }
@@ -866,9 +869,9 @@ fn open_connection_fresh(
         },
         None => resolve_host(&url.host)?,
     };
-    stream := connect_tcp_addr(&addr, url, limits.connect_timeout_ms)?;
+    fd := connect_tcp_addr(&addr, url, limits.connect_timeout_ms)?;
     mut conn := Connection::closed();
-    conn.fd = stream.into_raw_fd();
+    conn.fd = fd;
     conn.open = true;
     conn.keep_alive = keep_alive;
     conn.read_timeout_ms = limits.read_timeout_ms;

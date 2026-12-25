@@ -11,6 +11,7 @@ module prov_auth;
 use mem;
 use strings;
 use json;
+use borg_paths;
 use fs;
 use env;
 use time;
@@ -379,6 +380,13 @@ impl DirLock {
     }
 }
 
+// `canonicalize` answers `/C:/...` for a Windows drive path, which Windows refuses (EINVAL).
+fn without_drive_slash(path: string) -> string {
+    b := path.bytes();
+    if borg_paths::windows() && b.len() > 2 && b[0] == 47 && b[2] == 58 { return b[1..].to_text_lossy(); }
+    path
+}
+
 fn canonical_dir(dir: &[u8]) -> AuthError!string {
     p := cpath(dir);
     rc := unsafe { ffi_sys::borg_fs_mkdir_p(p.cstr(), DIR_MODE) };
@@ -387,7 +395,7 @@ fn canonical_dir(dir: &[u8]) -> AuthError!string {
     }
     match fs::path(dir).canonicalize() {
         Ok(c) => {
-            return c.show();
+            return without_drive_slash(c.show());
         },
         Err(e) => {
             return AuthError::Io(f"cannot resolve {dir.to_text_lossy()}");
@@ -2180,14 +2188,14 @@ impl AuthManager {
         }
         mut resolved := "".to_string();
         match fs::path(path).canonicalize() {
-            Ok(c) => { resolved = c.show(); },
+            Ok(c) => { resolved = without_drive_slash(c.show()); },
             Err(e) => { return AuthError::NotConfigured("cannot locate saved ChatGPT login".to_string()); }
         }
         pinned := self.env.get("BORG_OPENAI_AUTH_FILE");
         if pinned.len() > 0 {
             mut pinned_resolved := "".to_string();
             match fs::path(pinned).canonicalize() {
-                Ok(c) => { pinned_resolved = c.show(); },
+                Ok(c) => { pinned_resolved = without_drive_slash(c.show()); },
                 Err(e) => { return AuthError::EnvOverride("BORG_OPENAI_AUTH_FILE overrides the requested authority; unset it before selecting another file".to_string()); }
             }
             if pinned_resolved != resolved {
