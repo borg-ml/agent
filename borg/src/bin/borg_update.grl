@@ -183,14 +183,41 @@ case \"$(stage/bin/borgd --version)\" in \"borgd ${tag#v}\"|\"borgd ${tag#v} \"*
 if [ -x stage/bin/borg-ui ]; then
     case \"$(stage/bin/borg-ui --version)\" in \"borg-ui ${tag#v}\"|\"borg-ui ${tag#v} \"*) ;; *) echo 'downloaded borg-ui has the wrong version' >&2; exit 1 ;; esac
 fi
-# Check every destination before changing any file. Swap the daemon and CLI last.
+# Snapshot durable SQLite database before upgrading (keep last 3 backups).
+data_dir=\"${XDG_DATA_HOME:-$HOME/.local/share}/borg\"
+if [ -f \"$data_dir/borg.db\" ]; then
+    bdir=\"$data_dir/backups/pre-update-$(date +%Y%m%d-%H%M%S)\"
+    mkdir -p \"$bdir\"
+    for f in borg.db borg.db-wal borg.db-shm; do
+        if [ -f \"$data_dir/$f\" ]; then cp -p \"$data_dir/$f\" \"$bdir/$f\" 2>/dev/null || true; fi
+    done
+    ls -1dt \"$data_dir/backups\"/pre-update-* 2>/dev/null | tail -n +4 | xargs rm -rf 2>/dev/null || true
+fi
+# Check every destination and back up previous binaries for automatic rollback.
 for file in $dylibs \"$@\"; do
     dest=\"$prefix/$file\"
     mkdir -p \"${dest%/*}\"
     test -w \"${dest%/*}\"
     if [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; then echo \"not a file: $dest\" >&2; exit 1; fi
+    if [ -f \"$dest\" ]; then
+        mkdir -p \"prev/${file%/*}\"
+        cp -p \"$dest\" \"prev/$file\"
+    fi
 done
+rollback() {
+    echo \"borg update: post-install health check failed; rolling back previous binaries\" >&2
+    for file in $dylibs \"$@\"; do
+        if [ -f \"prev/$file\" ]; then mv -f \"prev/$file\" \"$prefix/$file\"; fi
+    done
+    exit 1
+}
 for file in $dylibs \"$@\"; do mv -f \"stage/$file\" \"$prefix/$file\"; done
+# Post-install smoke health check: ensure installed binaries execute cleanly.
+\"$prefix/bin/borg\" --version >/dev/null 2>&1 || rollback \"$@\"
+\"$prefix/bin/borgd\" --version >/dev/null 2>&1 || rollback \"$@\"
+if [ -x \"$prefix/bin/borg-ui\" ]; then
+    \"$prefix/bin/borg-ui\" --version >/dev/null 2>&1 || rollback \"$@\"
+fi
 ln -sf borg \"$prefix/bin/borg-tui\"
 if [ -d \"$prefix/share/applications\" ]; then
     update-desktop-database \"$prefix/share/applications\" >/dev/null 2>&1 || true

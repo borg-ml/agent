@@ -1713,6 +1713,25 @@ struct PendingRemoteExec {
     deadline_ms: u64
 }
 
+struct PortForward {
+    id: u64,
+    peer_host: []u8,
+    peer_label: string,
+    conn_id: u64,
+    local_port: u64,
+    remote_port: u64,
+    listener: net_tunnel::TcpListener
+}
+
+struct PortStream {
+    stream_id: string,
+    peer_host: []u8,
+    conn_id: u64,
+    sock: net_tunnel::TcpStream,
+    tx_buf: []u8,
+    closing: bool
+}
+
 // An in-flight `remote.transfer` waiting for the peer to open an ephemeral TLS 1.3 data port.
 struct PendingRemoteTransfer {
     req_id: string,
@@ -2927,6 +2946,9 @@ pub struct Daemon {
     xfer_cert_pem: []u8,
     xfers: []net_xfer::ServerTransfer,
     remote_xfers: []PendingRemoteTransfer,
+    port_forwards: []PortForward,
+    port_streams: []PortStream,
+    next_fwd_id: u64,
     mem_cmds: []string,
     mem_blobs: []MemBlob,
     mem_blobs_bytes: u64,
@@ -3644,6 +3666,9 @@ impl Daemon {
             xfer_cert_pem: []u8(),
             xfers: []net_xfer::ServerTransfer(),
             remote_xfers: []PendingRemoteTransfer(),
+            port_forwards: []PortForward(),
+            port_streams: []PortStream(),
+            next_fwd_id: 1,
             mem_cmds: []string(),
             mem_blobs: []MemBlob(),
             mem_blobs_bytes: 0,
@@ -5554,6 +5579,7 @@ impl Daemon {
         self.step_peers();
         self.step_peer_execs();
         self.step_xfers();
+        self.step_port_forwards();
         self.step_lsp();
         self.expire_pairings();
         for i in self.conns.len() {
@@ -23036,6 +23062,320 @@ impl Daemon {
             self.handle_peer_transfer_req(conn_id, peer_host, &f.payload);
         } else if f.kind == rt_peers::PEER_KIND_TRANSFER_RES {
             self.handle_peer_transfer_res(peer_host, &f.payload);
+        } else if f.kind == rt_peers::PEER_KIND_PORT_OPEN {
+            self.handle_peer_port_open(conn_id, peer_host, &f.payload);
+        } else if f.kind == rt_peers::PEER_KIND_PORT_DATA {
+            self.handle_peer_port_data(peer_host, &f.payload);
+        } else if f.kind == rt_peers::PEER_KIND_PORT_CLOSE {
+            self.handle_peer_port_close(peer_host, &f.payload);
+        }
+    }
+
+
+    // ---- native PQC-tunneled TCP port forwarding (`borg remote forward`) -----------------------
+
+    fn send_port_close(&mut self, conn_id: u64, peer_host: &[u8], stream_id: &str) {
+        doc := jobj([]json::Member[jm("id", jstr(stream_id.bytes()))]);
+        frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_PORT_CLOSE, payload: json::to_text(&doc).bytes().to_vec() };
+        _ := self.send_peer_frame_to(conn_id, peer_host, &frame);
+    }
+
+    fn handle_peer_port_open(&mut self, conn_id: u64, peer_host: &[u8], payload: &[u8]) {
+        v := match json::parse(payload) { Ok(x) => x, Err(_e) => { return; } };
+        sid := jget_str(&v, b"id");
+        port := jget_u64(&v, b"port", 0);
+        if sid.len() == 0 { return; }
+        if !self.cfg.allow_peer_exec || (port == 0) || (port > 65535) || (self.port_streams.len() >= 128) {
+            self.send_port_close(conn_id, peer_host, &sid);
+            return;
+        }
+        addr := f"127.0.0.1:{port}";
+        sock := match net_tunnel::TcpStream::connect(addr.bytes(), 3000) {
+            Ok(s) => s,
+            Err(_e) => {
+                self.send_port_close(conn_id, peer_host, &sid);
+                return;
+            }
+        };
+        self.port_streams.push(PortStream {
+            stream_id: sid,
+            peer_host: own(peer_host),
+            conn_id,
+            sock,
+            tx_buf: []u8(),
+            closing: false
+        });
+    }
+
+    fn handle_peer_port_data(&mut self, peer_host: &[u8], payload: &[u8]) {
+        v := match json::parse(payload) { Ok(x) => x, Err(_e) => { return; } };
+        sid := jget_str(&v, b"id");
+        b64 := jget_str(&v, b"data");
+        if (sid.len() == 0) || (b64.len() == 0) { return; }
+        raw := net_tunnel::unb64url(b64.bytes()) ?? return;
+        for si in self.port_streams.len() {
+            if (self.port_streams[si].stream_id == sid) && (self.port_streams[si].peer_host == peer_host) {
+                if self.port_streams[si].tx_buf.len() + raw.len() <= 4194304 {
+                    self.port_streams[si].tx_buf.append(&raw);
+                }
+                return;
+            }
+        }
+    }
+
+    fn handle_peer_port_close(&mut self, peer_host: &[u8], payload: &[u8]) {
+        v := match json::parse(payload) { Ok(x) => x, Err(_e) => { return; } };
+        sid := jget_str(&v, b"id");
+        if sid.len() == 0 { return; }
+        for si in self.port_streams.len() {
+            if (self.port_streams[si].stream_id == sid) && (self.port_streams[si].peer_host == peer_host) {
+                self.port_streams[si].closing = true;
+                return;
+            }
+        }
+    }
+
+    fn step_port_forwards(&mut self) {
+        // 1. Accept local connections on active forward listeners.
+        mut accepted := []PortStream();
+        mut opens := [](u64, []u8, string, u64)();
+        for fi in self.port_forwards.len() {
+            for _ in 8 {
+                if self.port_streams.len() + accepted.len() >= 128 { break; }
+                Some(sock) := self.port_forwards[fi].listener.accept() else { break; };
+                sid := f"pf-{self.next_fwd_id}";
+                self.next_fwd_id += 1;
+                ph := self.port_forwards[fi].peer_host.clone();
+                cid := self.port_forwards[fi].conn_id;
+                rp := self.port_forwards[fi].remote_port;
+                accepted.push(PortStream {
+                    stream_id: sid.to_string(),
+                    peer_host: ph.clone(),
+                    conn_id: cid,
+                    sock,
+                    tx_buf: []u8(),
+                    closing: false
+                });
+                opens.push((cid, ph, sid, rp));
+            }
+        }
+        for s in accepted { self.port_streams.push(s); }
+        for op in &opens {
+            doc := jobj([]json::Member[jm("id", jstr(op.2.bytes())), jm("port", jint(op.3))]);
+            frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_PORT_OPEN, payload: json::to_text(&doc).bytes().to_vec() };
+            if !self.send_peer_frame_to(op.0, &op.1, &frame) {
+                for si in self.port_streams.len() {
+                    if self.port_streams[si].stream_id == op.2 { self.port_streams[si].closing = true; }
+                }
+            }
+        }
+        // 2. Pump bidirectional stream IO.
+        mut buf := []u8[0; 8192];
+        mut i: u64 = 0;
+        while i < self.port_streams.len() {
+            mut dead := false;
+            if self.port_streams[i].tx_buf.len() > 0 {
+                w := self.port_streams[i].sock.write(&self.port_streams[i].tx_buf);
+                if w.st == .Ok && w.n > 0 {
+                    if w.n >= self.port_streams[i].tx_buf.len() {
+                        self.port_streams[i].tx_buf.clear();
+                    } else {
+                        self.port_streams[i].tx_buf = self.port_streams[i].tx_buf[w.n..].to_vec();
+                    }
+                } else if w.st == .Error || w.st == .Eof {
+                    dead = true;
+                }
+            }
+            if !dead && !self.port_streams[i].closing {
+                for _ in 4 {
+                    rd := self.port_streams[i].sock.read(&mut buf);
+                    if rd.st == .Ok && rd.n > 0 {
+                        b64 := net_tunnel::b64url(&buf[..rd.n]);
+                        doc := jobj([]json::Member[jm("id", jstr(self.port_streams[i].stream_id.bytes())), jm("data", jstr(&b64))]);
+                        frame := rt_peers::PeerFrame { kind: rt_peers::PEER_KIND_PORT_DATA, payload: json::to_text(&doc).bytes().to_vec() };
+                        cid := self.port_streams[i].conn_id;
+                        ph := self.port_streams[i].peer_host.clone();
+                        if !self.send_peer_frame_to(cid, &ph, &frame) {
+                            dead = true;
+                            break;
+                        }
+                    } else if rd.st == .Eof || rd.st == .Error {
+                        dead = true;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if self.port_streams[i].closing && self.port_streams[i].tx_buf.len() == 0 {
+                dead = true;
+            }
+            if dead {
+                mut st := self.port_streams.remove(i);
+                st.sock.close();
+                if !st.closing {
+                    self.send_port_close(st.conn_id, &st.peer_host, &st.stream_id);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn rpc_remote_forward(&mut self, params: &json::Value) -> DaemonError!json::Value {
+        action := jget_str(params, b"action");
+        if action == "list" {
+            mut items := []json::Value();
+            for f in &self.port_forwards {
+                items.push(jobj([]json::Member[
+                    jm("id", jint(f.id)),
+                    jm("peer", jstr(f.peer_label.bytes())),
+                    jm("local_port", jint(f.local_port)),
+                    jm("remote_port", jint(f.remote_port))
+                ]));
+            }
+            return jobj([]json::Member[jm("ok", jbool(true)), jm("forwards", json::Value::Array(items))]);
+        }
+        if action == "stop" {
+            fid := jget_u64(params, b"id", 0);
+            mut i: u64 = 0;
+            while i < self.port_forwards.len() {
+                if (fid == 0) || (self.port_forwards[i].id == fid) {
+                    mut f := self.port_forwards.remove(i);
+                    f.listener.close();
+                    return jobj([]json::Member[jm("ok", jbool(true)), jm("stopped", jint(f.id))]);
+                }
+                i += 1;
+            }
+            return derr(b"unknown port forward id");
+        }
+        peer_q := jget_str(params, b"peer");
+        rport := jget_u64(params, b"remote_port", 0);
+        lport := jget_u64(params, b"local_port", 0);
+        if (rport == 0) || (rport > 65535) || (lport > 65535) {
+            return derr(b"remote.forward requires valid remote_port (1..65535)");
+        }
+        (peer_host_str, peer_label, conn_id) := self.resolve_live_peer(peer_q.bytes())?;
+        peer_host := peer_host_str.bytes().to_vec();
+        bind_addr := f"127.0.0.1:{lport}";
+        listener := match net_tunnel::TcpListener::bind(bind_addr.bytes()) {
+            Ok(l) => l,
+            Err(_e) => { return derr(f"remote.forward: failed to bind {bind_addr}".bytes()); }
+        };
+        bound_port := listener.port.u64();
+        fid := self.next_fwd_id;
+        self.next_fwd_id += 1;
+        self.port_forwards.push(PortForward {
+            id: fid,
+            peer_host,
+            peer_label: peer_label.to_string(),
+            conn_id,
+            local_port: bound_port,
+            remote_port: rport,
+            listener
+        });
+        jobj([]json::Member[
+            jm("ok", jbool(true)),
+            jm("id", jint(fid)),
+            jm("peer", jstr(peer_label.bytes())),
+            jm("local_port", jint(bound_port)),
+            jm("remote_port", jint(rport))
+        ])
+    }
+
+    fn rpc_remote_handoff(&mut self, params: &json::Value) -> DaemonError!json::Value {
+        raw_target := jget_str(params, b"target").bytes().trim().to_text_lossy();
+        if raw_target.len() == 0 {
+            return derr(b"remote.handoff needs target peer");
+        }
+        sid_str := jget_str(params, b"session_id");
+        mut si_opt: u64? = None;
+        if sid_str.len() > 0 {
+            for idx in self.sessions.len() {
+                if self.sessions[idx].key == sid_str || self.sessions[idx].key.bytes().starts_with(sid_str.bytes()) {
+                    si_opt = Some(idx);
+                    break;
+                }
+            }
+        } else {
+            for idx in self.sessions.len() {
+                if self.sessions[idx].parent.len() == 0 {
+                    si_opt = Some(idx);
+                    break;
+                }
+            }
+        }
+        si := si_opt ?? return derr(b"remote.handoff: no matching session found");
+        s_title := self.sessions[si].title.to_string();
+        s_cwd := self.sessions[si].cwd.to_string();
+        s_key := self.sessions[si].key.to_string();
+        remote_cwd := jget_str(params, b"cwd");
+        note := jget_str(params, b"note");
+        mut body := f"Thread handoff from session {s_key} (`{s_title}`, cwd `{s_cwd}`):\n";
+        if note.len() > 0 {
+            body.append(&f"\nNote: {note}\n");
+        }
+        if s_cwd.len() > 0 {
+            if Ok(br) := process::run(&[][]u8[b"git".to_vec(), b"-C".to_vec(), s_cwd.bytes().to_vec(), b"rev-parse".to_vec(), b"--abbrev-ref".to_vec(), b"HEAD".to_vec()]) {
+                if br.succeeded() {
+                    branch := br.stdout.trim().to_text_lossy();
+                    mut rev := "".to_string();
+                    if Ok(rv) := process::run(&[][]u8[b"git".to_vec(), b"-C".to_vec(), s_cwd.bytes().to_vec(), b"rev-parse".to_vec(), b"--short".to_vec(), b"HEAD".to_vec()]) {
+                        if rv.succeeded() { rev = rv.stdout.trim().to_text_lossy(); }
+                    }
+                    body.append(&f"\nGit: branch `{branch}` @ `{rev}`\n");
+                    if Ok(st) := process::run(&[][]u8[b"git".to_vec(), b"-C".to_vec(), s_cwd.bytes().to_vec(), b"status".to_vec(), b"--short".to_vec()]) {
+                        if st.succeeded() && st.stdout.trim().len() > 0 {
+                            st_txt := st.stdout.trim().to_text_lossy();
+                            body.append(&f"Status:\n```\n{st_txt}\n```\n");
+                        }
+                    }
+                    if Ok(df) := process::run(&[][]u8[b"git".to_vec(), b"-C".to_vec(), s_cwd.bytes().to_vec(), b"diff".to_vec()]) {
+                        if df.succeeded() && df.stdout.len() > 0 {
+                            take := df.stdout.len().min(16384);
+                            df_txt := df.stdout[..take].to_text_lossy();
+                            body.append(&f"Uncommitted diff:\n```diff\n{df_txt}\n```\n");
+                        }
+                    }
+                }
+            }
+        }
+        body.append("\nRecent conversation:\n");
+        if Ok(jblocks) := rt_durable::read_blocks(&self.store, &self.sessions[si].sid, borg_types::Seq(0)) {
+            mut turns := []string();
+            for jb in &jblocks {
+                match &jb.block {
+                    .Markdown(md) => {
+                        tb := md.text.bytes().trim();
+                        if tb.len() > 0 {
+                            clip := if tb.len() > 600 { tb[..600].to_text_lossy() } else { tb.to_text_lossy() };
+                            who := if md.meta == "user" { "User" } else { "Assistant" };
+                            turns.push(f"- **{who}:** {clip}\n");
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            start := if turns.len() > 10 { turns.len() - 10 } else { 0 };
+            for ti in start..turns.len() {
+                body.append(&turns[ti]);
+            }
+        }
+        target := if raw_target.starts_with("host:") || raw_target.starts_with("participant:") || parse_uuid_text(raw_target.bytes()).is_some() {
+            raw_target
+        } else {
+            f"host:{raw_target}"
+        };
+        from_id := f"participant:{s_key}";
+        match self.peers[0].queue_message_opts(from_id.bytes(), target.bytes(), body.bytes(), b"steer", true, b"", remote_cwd.bytes(), mono_ms()) {
+            Ok(r) => jobj([]json::Member[
+                jm("ok", jbool(true)),
+                jm("message_id", jstr(r.msg_id.bytes())),
+                jm("status", jstr(r.status.bytes())),
+                jm("target", jstr(target.bytes())),
+                jm("session_id", jstr(s_key.bytes()))
+            ]),
+            Err(e) => derr(e.message.bytes())
         }
     }
 
@@ -27224,6 +27564,12 @@ impl Daemon {
                     return derr(e.message.bytes());
                 }
             }
+        }
+        if method == b"remote.forward" {
+            return self.rpc_remote_forward(params);
+        }
+        if method == b"remote.handoff" {
+            return self.rpc_remote_handoff(params);
         }
         derr(f"unknown method {method.to_text_lossy()}".bytes())
     }

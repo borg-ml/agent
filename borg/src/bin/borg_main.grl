@@ -943,7 +943,7 @@ Options:
   --ca <pem-path>        CA bundle for a private wss:// relay
   --keep-awake <mode>    sleep prevention while running or remote is up: lid (default), on, off
   --no-keep-awake        do not change the keep_awake setting
-  --exec / --no-exec     allow (default) or disable remote shell execution from paired peers
+  --exec / --no-exec     allow or disable (default) remote shell execution from paired peers
   --remote-cells / --no-remote-cells  allow or disable live code cells from paired remote clients (default: off)
   --no-service           do not install/configure the OS background service
   --no-pair              skip creating a pairing URI / QR code
@@ -1638,6 +1638,8 @@ Commands:
                                            run a shell command directly on a paired peer (no SSH)
   cp [--no-resume] [--quiet] <src> <dst>   wire-speed TLS 1.3 file/dir copy (<peer>:<path>)
   run <peer> <prompt...> [--cwd DIR]       spawn & run a task on a paired peer host
+  forward <peer> [local:]<remote_port>     forward localhost:<port> over the E2E PQC peer tunnel
+  handoff <peer> [--session ID] [--cwd D]  hand off a session + git branch/diff to a paired peer
   sync [--session <id>] [--send-pending]   refresh peer discovery, retry pending messages
   pair [--relay <url>] [--ttl <secs>]      create a pairing URI and show its QR code
   peers                                    enrolled peer hosts and their instances
@@ -1931,6 +1933,57 @@ fn remote(rest: &[[]u8]) -> u64 {
         params.push(jm("message", js(&prompt_buf)));
         if cwd.len() != 0 {
             params.push(jm("cwd", js(&cwd)));
+        }
+    } else if sub == "forward" {
+        method = "remote.forward".bytes().to_vec();
+        if words.len() == 0 || (words.len() == 1 && (words[0] == "list" || words[0] == "--list")) {
+            params.push(jm("action", js(b"list")));
+        } else if words.len() >= 2 && (words[0] == "stop" || words[0] == "--stop") {
+            fid := net_tunnel::parse_dec(&words[1]) ?? 0;
+            params.push(jm("action", js(b"stop")));
+            params.push(jm("id", json::Value::Int(fid.i64())));
+        } else if words.len() >= 2 {
+            params.push(jm("peer", js(&words[0])));
+            spec := words[1].clone();
+            mut colon: u64 = spec.len();
+            for ci in spec.len() {
+                if spec[ci] == b':' { colon = ci; break; }
+            }
+            mut lp: u64 = 0;
+            mut rp: u64 = 0;
+            if colon < spec.len() {
+                lp = net_tunnel::parse_dec(&spec[..colon]) ?? 0;
+                rp = net_tunnel::parse_dec(&spec[colon + 1..]) ?? 0;
+            } else {
+                rp = net_tunnel::parse_dec(&spec) ?? 0;
+                lp = rp;
+            }
+            if rp == 0 {
+                println("usage: borg remote forward <peer> [local_port:]<remote_port> | list | stop <id>");
+                return 2;
+            }
+            params.push(jm("local_port", json::Value::Int(lp.i64())));
+            params.push(jm("remote_port", json::Value::Int(rp.i64())));
+        } else {
+            println("usage: borg remote forward <peer> [local_port:]<remote_port> | list | stop <id>");
+            return 2;
+        }
+    } else if sub == "handoff" {
+        if words.len() < 1 {
+            println("usage: borg remote handoff <peer> [--session <id>] [--cwd <dir>] [note...]");
+            return 2;
+        }
+        method = "remote.handoff".bytes().to_vec();
+        params.push(jm("target", js(&words[0])));
+        if session.len() != 0 { params.push(jm("session_id", js(&session))); }
+        if cwd.len() != 0 { params.push(jm("cwd", js(&cwd))); }
+        if words.len() > 1 {
+            mut note_buf := []u8();
+            for wi in 1..words.len() {
+                if wi > 1 { note_buf.push(b' '); }
+                note_buf.append(&words[wi]);
+            }
+            params.push(jm("note", js(&note_buf)));
         }
     } else if sub == "sync" {
         method = "remote.sync".bytes().to_vec();

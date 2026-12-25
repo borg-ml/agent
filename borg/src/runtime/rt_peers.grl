@@ -37,6 +37,9 @@ pub const PEER_KIND_EXEC_RES: u8 = 37;
 pub const PEER_KIND_EXEC_CHUNK: u8 = 38;
 pub const PEER_KIND_TRANSFER_REQ: u8 = 39;
 pub const PEER_KIND_TRANSFER_RES: u8 = 40;
+pub const PEER_KIND_PORT_OPEN: u8 = 41;
+pub const PEER_KIND_PORT_DATA: u8 = 42;
+pub const PEER_KIND_PORT_CLOSE: u8 = 43;
 const PEER_EXTENSION_ID: string = "borg.peer";
 const PEER_ROLE: string = "peer";
 const PEER_PROTO: u64 = 1;
@@ -835,11 +838,20 @@ fn kind_action(kind: u8) -> &static str {
     if kind == PEER_KIND_TRANSFER_RES {
         return "transfer_res";
     }
+    if kind == PEER_KIND_PORT_OPEN {
+        return "port_open";
+    }
+    if kind == PEER_KIND_PORT_DATA {
+        return "port_data";
+    }
+    if kind == PEER_KIND_PORT_CLOSE {
+        return "port_close";
+    }
     "directory"
 }
 
 fn action_kind(action: &[u8]) -> u8? {
-    for k in 9 {
+    for k in 12 {
         kind := (PEER_KIND_HELLO.u64() + k).wrap_u8();
         if action == kind_action(kind).bytes() {
             return Some(kind);
