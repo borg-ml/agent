@@ -722,6 +722,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut bg_pop := ui_bg::new();
     mut settings := ui_settings::new();
     mut last_hover_key: u64 = 0;
+    mut pending_link := "".to_string();
+    mut pending_link_x: i64 = 0;
+    mut pending_link_y: i64 = 0;
     mut back_rect := rect(0, 0, 0, 0);
     mut hdr_review_rect := rect(0, 0, 0, 0);
     mut hdr_reload_rect := rect(0, 0, 0, 0);
@@ -1177,7 +1180,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             }
             return true;
         }
-        if e.kind == 0x20e || e.kind == 0x20f { if e.kind == 0x20f { last_hover_key = 0; } app.dirty = true; }
+        if e.kind == 0x20e || e.kind == 0x20f { if e.kind == 0x20f { last_hover_key = 0; pending_link = "".to_string(); } app.dirty = true; }
         if e.kind == 0x204 || e.kind == 0x206 || e.kind == 0x207 || e.kind == 0x214 {
             w.resize();
             reader.touching = false;
@@ -1937,6 +1940,9 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 block := reader.pan(e.x.f64(), e.y.f64(), chat, e.kind == 0x402);
                 if block != 0 && !drafts[draft].composing() {
                     editing = activate(block, &mut reader, app, &mut cell, &mut viewer);
+                } else if e.kind == 0x402 && !drafts[draft].composing() {
+                    tlink := reader.take_tapped_link();
+                    if tlink.len() > 0 { app.open_link(&tlink); }
                 }
                 app.dirty = true;
                 continue;
@@ -1949,6 +1955,33 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if w.coordinates(&mut e) && reader.scrollbar_drag(e.y.i64(), &app.transcript) { app.dirty = true; }
                 continue;
+            }
+            if pending_link.len() > 0 && (e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1)) {
+                if e.kind == 0x400 {
+                    if (e.code & 1) == 0 {
+                        pending_link = "".to_string();
+                    } else if w.coordinates(&mut e) {
+                        if (e.x.i64() - pending_link_x).abs() > 5 || (e.y.i64() - pending_link_y).abs() > 5 {
+                            pending_link = "".to_string();
+                        }
+                    }
+                } else {
+                    mut fire := true;
+                    if w.coordinates(&mut e) {
+                        if (e.x.i64() - pending_link_x).abs() > 5 || (e.y.i64() - pending_link_y).abs() > 5 {
+                            fire = false;
+                        }
+                    }
+                    url := pending_link.to_string();
+                    pending_link = "".to_string();
+                    if fire {
+                        reader.dragging = false;
+                        reader.clear_selection();
+                        app.open_link(&url);
+                        app.dirty = true;
+                        continue;
+                    }
+                }
             }
             if reader.dragging && (e.kind == 0x400 || (e.kind == 0x402 && (e.code & 255) == 1)) {
                 if e.kind == 0x400 && (e.code & 1) == 0 { reader.dragging = false; continue; }
@@ -2294,11 +2327,26 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                     app.dirty = true;
                     continue;
                 }
+                pending_link = "".to_string();
                 block := reader.heading(cx, cy, chat);
                 if block != 0 && !drafts[draft].composing() {
                     editing = activate(block, &mut reader, app, &mut cell, &mut viewer);
+                } else {
+                    clicks := (e.code >> 16) & 255;
+                    if clicks <= 1 && !drafts[draft].composing() {
+                        lk := reader.link_at(cx, cy);
+                        if lk.len() > 0 {
+                            pending_link = lk;
+                            pending_link_x = cx;
+                            pending_link_y = cy;
+                        }
+                    }
+                    if !reader.select_clicks(cx, cy, chat, clicks) {
+                        if pending_link.len() == 0 {
+                            selecting = drafts[draft].click(app, cx, cy, w.scale, clicks);
+                        }
+                    }
                 }
-                else if !reader.select_clicks(cx, cy, chat, (e.code >> 16) & 255) { selecting = drafts[draft].click(app, cx, cy, w.scale, (e.code >> 16) & 255); }
                 app.dirty = true;
             }
             if !reading {

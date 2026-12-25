@@ -26,19 +26,69 @@ use tui_chrome;
 use tui_models;
 use tui_settings;
 
+fn hex_nibble(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return (b - 48).i32(); }
+    if b >= 65 && b <= 70 { return (b - 55).i32(); }
+    if b >= 97 && b <= 102 { return (b - 87).i32(); }
+    -1
+}
+
+// Convert a file:// URI (including optional #L10-L20 fragment and %XX escapes) into a local path.
+pub fn decode_file_url(url: &str) -> string {
+    b := url.bytes();
+    if !b.starts_with(b"file://") { return "".to_string(); }
+    mut start: u64 = 7;
+    if b[start..b.len()].starts_with(b"localhost/") { start += 9; }
+    mut end := start;
+    while end < b.len() && b[end] != 35 && b[end] != 63 { end += 1; }
+    mut out := []u8();
+    mut i := start;
+    while i < end {
+        if b[i] == 37 && i + 2 < end {
+            hi := hex_nibble(b[i + 1]);
+            lo := hex_nibble(b[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo).u8());
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    if borg_paths::windows() && out.len() >= 3 && out[0] == 47 && out[2] == 58 {
+        return out[1..out.len()].to_text_lossy();
+    }
+    out.to_text_lossy()
+}
+
+fn path_basename(path: &str) -> string {
+    b := path.bytes();
+    mut end := b.len();
+    while end > 1 && (b[end - 1] == 47 || b[end - 1] == 92) { end -= 1; }
+    mut i := end;
+    while i > 0 && b[i - 1] != 47 && b[i - 1] != 92 { i -= 1; }
+    b[i..end].to_text_lossy()
+}
+
 @if target.env != .host {
     fn open_external(url: &str) {
-        if url.starts_with("https://") || url.starts_with("http://") { ui_window::open_url(url); }
+        if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
+            ui_window::open_url(url);
+        }
+    }
+    fn open_external_target(target: &str) {
+        open_external(target);
     }
 }
 @if target.env == .host {
-fn open_external(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) { return; }
+fn open_external_target(target: &str) {
+    if target.len() == 0 { return; }
     argv := if borg_paths::windows() {
         // Not explorer.exe: it answers a long link with parameters (every sign-in link) by opening Documents.
-        ["rundll32.exe".bytes().to_vec(), "url.dll,FileProtocolHandler".bytes().to_vec(), url.bytes().to_vec()]
+        ["rundll32.exe".bytes().to_vec(), "url.dll,FileProtocolHandler".bytes().to_vec(), target.bytes().to_vec()]
     } else {
-        ["/bin/sh".bytes().to_vec(), "-c".bytes().to_vec(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().to_vec(), "sh".bytes().to_vec(), url.bytes().to_vec()]
+        ["/bin/sh".bytes().to_vec(), "-c".bytes().to_vec(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().to_vec(), "sh".bytes().to_vec(), target.bytes().to_vec()]
     };
     match process::spawn(&argv) {
         Ok(c) => {
@@ -49,6 +99,10 @@ fn open_external(url: &str) {
         },
         Err(e) => {}
     }
+}
+fn open_external(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) { return; }
+    open_external_target(url);
 }
 }
 
@@ -466,6 +520,36 @@ impl Browser {
         self.notice = msg.to_string();
         self.notice_until_ms = net_tunnel::now_ms() + 2600;
         self.dirty = true;
+    }
+
+    pub fn open_link(&mut self, url: &str) {
+        if url.len() == 0 { return; }
+        if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
+            open_external(url);
+            self.toast("Opened link");
+            return;
+        }
+        if url.starts_with("file://") {
+            path := decode_file_url(url);
+            if path.len() == 0 { return; }
+            @if target.env != .host {
+                if ui_window::clone(path.bytes()) { self.toast("Copied path"); }
+                return;
+            }
+            @if target.env == .host {
+                if fs::exists(path.bytes()) {
+                    open_external_target(&path);
+                    name := path_basename(&path);
+                    if name.len() > 0 { self.toast(&f"Opened {name}"); }
+                    else { self.toast("Opened file"); }
+                } else {
+                    if ui_window::clone(path.bytes()) { self.toast("Not found locally — copied path"); }
+                    else { self.toast("File not found locally"); }
+                }
+                return;
+            }
+        }
+        if ui_window::clone(url.bytes()) { self.toast("Copied link"); }
     }
 
     pub fn take_dictation_text(&mut self) -> string {

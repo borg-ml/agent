@@ -1,6 +1,7 @@
 module ui_regressions_test;
 use ui_window;
 use ui_reading;
+use ui_sessions;
 use ui_transcript;
 use borg_proto;
 use ui_buffer;
@@ -439,5 +440,30 @@ fn main() {
     test_image_cache_generation_and_retry();
     test_pretty_model_and_dates();
     test_composer_prompt_history();
+    test_markdown_link_parsing_and_file_url_decode();
     println("ui_regressions_test: all passed");
+}
+
+fn test_markdown_link_parsing_and_file_url_decode() {
+    (out1, _, _, links1) := ui_reading::format_md_line(b"See [ui_composer.grl](file:///home/shulgin/agent/borg/ui/ui_composer.grl#L10-L20) and [borg_ui.grl](file:///home/shulgin/agent/borg/ui/borg_ui.grl).");
+    assert_true(links1.len() == 2, "two markdown file links extracted");
+    assert_true(links1[0] == "file:///home/shulgin/agent/borg/ui/ui_composer.grl#L10-L20", "first file link preserved with fragment");
+    assert_true(links1[1] == "file:///home/shulgin/agent/borg/ui/borg_ui.grl", "second file link preserved");
+    mut has_open := false; mut has_close := false;
+    for b in out1 { if b == 2 { has_open = true; } if b == 3 { has_close = true; } }
+    assert_true(has_open && has_close, "link markers emitted");
+
+    (_, _, _, links2) := ui_reading::format_md_line(b"Wiki [link](https://en.wikipedia.org/wiki/Foo_(bar)) and bare https://github.com/borg-ml/agent. Also <https://example.com/a>.");
+    assert_true(links2.len() == 3, "balanced-paren link, bare url, and angle autolink extracted");
+    assert_true(links2[0] == "https://en.wikipedia.org/wiki/Foo_(bar)", "balanced parens in markdown link URL");
+    assert_true(links2[1] == "https://github.com/borg-ml/agent", "bare url trims trailing period");
+    assert_true(links2[2] == "https://example.com/a", "angle autolink extracted");
+
+    (_, _, _, links3) := ui_reading::format_md_line(b"Ignore `[code](file:///nope)` and `https://nope.invalid` inside backticks.");
+    assert_true(links3.len() == 0, "code spans do not create links");
+
+    assert_true(ui_sessions::decode_file_url("file:///home/shulgin/agent/borg/ui/ui_composer.grl#L10-L20") == "/home/shulgin/agent/borg/ui/ui_composer.grl", "decode_file_url strips file:// and #L fragment");
+    assert_true(ui_sessions::decode_file_url("file://localhost/tmp/my%20file.txt?x=1") == "/tmp/my file.txt", "decode_file_url strips localhost, query, and decodes %20");
+    assert_true(ui_sessions::decode_file_url("https://example.com") == "", "decode_file_url rejects non-file URLs");
+    println("  ok test_markdown_link_parsing_and_file_url_decode");
 }

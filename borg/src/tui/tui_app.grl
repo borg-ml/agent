@@ -1612,13 +1612,49 @@ fn reset_unsupported(lane: u64) -> []u8 {
     out
 }
 
+fn tui_hex_nibble(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return (b - 48).i32(); }
+    if b >= 65 && b <= 70 { return (b - 55).i32(); }
+    if b >= 97 && b <= 102 { return (b - 87).i32(); }
+    -1
+}
+
+// Convert file:///path/to/file#L10-L20 into a plain local path so xdg-open/open opens it cleanly.
+fn normalize_external_target(url: &[u8]) -> []u8 {
+    if !url.starts_with(b"file://") { return url.to_vec(); }
+    mut start: u64 = 7;
+    if url[start..url.len()].starts_with(b"localhost/") { start += 9; }
+    mut end := start;
+    while end < url.len() && url[end] != 35 && url[end] != 63 { end += 1; }
+    mut out := []u8();
+    mut i := start;
+    while i < end {
+        if url[i] == 37 && i + 2 < end {
+            hi := tui_hex_nibble(url[i + 1]);
+            lo := tui_hex_nibble(url[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo).u8());
+                i += 3;
+                continue;
+            }
+        }
+        out.push(url[i]);
+        i += 1;
+    }
+    if borg_paths::windows() && out.len() >= 3 && out[0] == 47 && out[2] == 58 {
+        return out[1..out.len()].to_vec();
+    }
+    out
+}
+
 // Open a URL or an absolute local image path in the desktop's default handler.
 fn open_external(url: &[u8]) {
+    target := normalize_external_target(url);
     argv := if borg_paths::windows() {
         // Not explorer.exe: it answers a long link with parameters (every sign-in link) by opening Documents.
-        ["rundll32.exe".bytes().to_vec(), "url.dll,FileProtocolHandler".bytes().to_vec(), url.to_vec()]
+        ["rundll32.exe".bytes().to_vec(), "url.dll,FileProtocolHandler".bytes().to_vec(), target]
     } else {
-        ["/bin/sh".bytes().to_vec(), "-c".bytes().to_vec(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().to_vec(), "sh".bytes().to_vec(), url.to_vec()]
+        ["/bin/sh".bytes().to_vec(), "-c".bytes().to_vec(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().to_vec(), "sh".bytes().to_vec(), target]
     };
     match process::spawn(&argv) {
         Ok(c) => {
