@@ -328,9 +328,10 @@ desktop_packages() {
     sleep 10
   done
   gh run download "$run" --pattern 'borg-*' --dir "$destination"
-  for name in borg-{x86_64,aarch64}-apple-darwin.tar.gz borg-{x86_64,aarch64}-pc-windows-msvc.zip; do
+  for name in borg-{x86_64,aarch64}-apple-darwin.tar.gz borg-{x86_64,aarch64}-pc-windows-msvc.zip borg-ios-unsigned.ipa; do
     dir="$destination/${name%.tar.gz}"
     dir=${dir%.zip}
+    dir=${dir%.ipa}
     [[ -s $dir/$name && -s $dir/$name.sha256 ]] || die "missing $name or checksum from run $run"
     (cd "$dir" && [[ $(sha256sum "$name") == "$(cat "$name.sha256")" ]]) || die "invalid checksum for $name"
     mv "$dir/$name" "$dir/$name.sha256" "$destination/"
@@ -360,20 +361,29 @@ publish_github_release() {
   tarball=borg-x86_64-unknown-linux-gnu.tar.gz
   tar -C "$stage" -czf "$work/$tarball" bin lib share
   (cd "$work" && sha256sum "$tarball" > "$tarball.sha256")
+  apk=borg-android-arm64.apk
+  echo "Building signed Android arm64 APK ($version)..."
+  bash borg/phone/android/build.sh "$work/$apk" arm64-v8a
+  PATH="${JAVA_HOME:-$HOME/Android/jdk}/bin:$PATH" "${ANDROID_HOME:-$HOME/Android/Sdk}/build-tools/35.0.0/apksigner" \
+    verify --print-certs "$work/$apk" | grep -q "SHA-256 digest: f8dded541d0649e75b2f646fafb13534fa26c5544f5aa3fa34993c57e8dd07fe" ||
+    die "$apk is not signed with the published app key (BORG_KEYSTORE)"
+  (cd "$work" && sha256sum "$apk" > "$apk.sha256")
   desktop_packages "$tag" "$work"
   notes="$work/release-notes.md"
   python3 "$script_dir/release-notes.py" extract "$version" CHANGELOG.md > "$notes"
   if prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${tag}^" 2>/dev/null)"; then
     printf '\n[Full changelog](%s/compare/%s...%s)\n' "$REPOSITORY_URL" "$prev_tag" "$tag" >> "$notes"
   fi
-  echo "Staging GitHub Release $tag with verified Linux, macOS and Windows packages..."
+  echo "Staging GitHub Release $tag with verified Linux, macOS, Windows, Android and iOS packages..."
   if gh release view "$tag" >/dev/null 2>&1; then
     [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]] || die "$tag is already public"
   else
     gh release create "$tag" --draft --verify-tag --title "Borg Agent $version" --notes-file "$notes"
   fi
-  gh release upload "$tag" "$work"/borg-*.{tar.gz,zip,sha256} --clobber
+  gh release upload "$tag" "$work"/borg-*.{tar.gz,zip,apk,ipa,sha256} --clobber
   gh release edit "$tag" --notes-file "$notes" --draft=false --latest
+  echo "Updating rolling Android pre-release link..."
+  bash borg/phone/android/publish.sh "$work/$apk"
   rm -rf -- "$work"
 }
 

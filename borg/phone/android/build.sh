@@ -10,6 +10,14 @@ set -euo pipefail
 out=$(realpath -m "$1"); shift
 abis=("$@"); [[ ${#abis[@]} -gt 0 ]] || abis=(arm64-v8a)
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../.." && pwd); borg=$repo/borg; n=$repo/native
+[[ -n ${GRAIL_BIN:-} && -n ${GRAIL_HOME:-} ]] || . "$borg/tools/grail-toolchain.sh"
+: "${ANDROID_HOME:=$HOME/Android/Sdk}"
+: "${JAVA_HOME:=$HOME/Android/jdk}"
+: "${ANDROID_NDK:=$(ls -d "$HOME/Android/ndk/"* "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -n1)}"
+: "${BORG_ANDROID_DEPS:=$HOME/Android/borg-deps}"
+: "${HARFBUZZ:=$(ls -d "$HOME/Android/dl/harfbuzz-"* "$BORG_ANDROID_DEPS/src/harfbuzz" 2>/dev/null | sort -V | tail -n1)}"
+if [[ -z ${GRAIL_UI_DIR:-} ]]; then [[ -d $repo/../grail-ui ]] && GRAIL_UI_DIR=$repo/../grail-ui || GRAIL_UI_DIR=$HOME/grail-ui; fi
+export PATH="$JAVA_HOME/bin:$PATH"
 ui=$GRAIL_UI_DIR; work=$borg/build/android; stage=$work/stage
 bin=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
 glue=$ANDROID_NDK/sources/android/native_app_glue
@@ -63,8 +71,22 @@ for abi in "${abis[@]}"; do
     "$bin/llvm-strip" "$stage/lib/$abi/libborgapp.so"
 done
 
-mkdir -p "$work/res/mipmap-xxxhdpi"
+mkdir -p "$work/res/mipmap-xxxhdpi" "$work/res/mipmap-anydpi-v26" "$work/res/values"
 cp "$here/icon.png" "$work/res/mipmap-xxxhdpi/icon.png"
+cp "$here/icon_fg.png" "$work/res/mipmap-xxxhdpi/icon_fg.png"
+cat > "$work/res/values/colors.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#FF6A00</color>
+</resources>
+XML
+cat > "$work/res/mipmap-anydpi-v26/icon.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background"/>
+    <foreground android:drawable="@mipmap/icon_fg"/>
+</adaptive-icon>
+XML
 "$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
 "$tools/aapt2" link -o "$work/unaligned.apk" -I "$jar" --manifest "$here/AndroidManifest.xml" \
     --version-name "$version" --version-code $((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch)) "$work/res.zip"

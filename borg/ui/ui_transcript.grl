@@ -975,6 +975,10 @@ impl Transcript {
         Transcript { rows: []Message(), .. }
     }
 
+    pub fn from_rows(rows: []Message) -> Transcript {
+        Transcript { rows, .. }
+    }
+
     pub fn len(&self) -> u64 { self.rows.len() }
     pub fn journal_len(&self) -> u64 { self.rows.len() - self.waiting }
 

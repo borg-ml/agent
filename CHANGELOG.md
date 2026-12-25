@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.28.12)
 
+- Action rows now truncate long titles cleanly with an ellipsis instead of clipping mid-character, and finished action groups of 2+ steps auto-collapse once a later block breaks up the group (manual expand/collapse overrides are preserved).
+- Android launcher icon is now a full-bleed `#FF6A00` adaptive icon (`mipmap-anydpi-v26/icon.xml` + centered foreground) with no white circular border.
+- Releases now automatically build and publish the signed Android arm64 APK (and refresh the rolling `android` pre-release) plus the iOS unsigned `.ipa` from GitHub Actions alongside Linux, macOS, and Windows bundles.
 ## 0.28.12 (2026-12-25)
 - Fixed a `borg-ui` crash (`arithmetic overflow` in `ui_reading::Reader::hover_key`) when moving the pointer over a queued/waiting user message whose synthetic `block_id` (`WAITING_ID`) sits near `u64::MAX`.
 - Redesigned the Accounts & usage page in `borg-ui`: removed capsule pill clutter in favour of flat hairline buttons, borderless secondary actions, and inline status labels; switched quota meters to a responsive 2-column grid with sleek 3px bars so long labels (`Gemini · 5-hour`, `Claude/GPT · Weekly`) never truncate; and surfaced reset countdowns on every quota row, the provider header, and the provider sidebar.

@@ -3,7 +3,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x403000" android:required="true" />
-    <application android:label="Borg" android:icon="@mipmap/icon" android:allowBackup="false"
+    <application android:label="Borg" android:icon="@mipmap/icon" android:roundIcon="@mipmap/icon" android:allowBackup="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity android:name="ml.grail.ui.GrailActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|density|fontScale|uiMode"

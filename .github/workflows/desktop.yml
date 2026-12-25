@@ -32,3 +32,93 @@ jobs:
       target: ${{ matrix.target }}
       os: ${{ matrix.os }}
       msystem: ${{ matrix.msystem || '' }}
+
+  ios-codegen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
+      - name: Read pinned Grail and grail-ui commits
+        id: pins
+        run: |
+          echo "grail=$(cat borg/.grail-toolchain)" >> "$GITHUB_OUTPUT"
+          echo "grail_ui=$(cat borg/.grail-ui-commit)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: graillang/grail
+          ref: ${{ steps.pins.outputs.grail }}
+          path: .grail
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: graillang/grail-ui
+          ref: ${{ steps.pins.outputs.grail_ui }}
+          path: .grail-ui
+      - name: Compile Grail objects for iOS (arm64)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld
+          export GRAIL_HOME="$PWD/.grail"
+          export GRAIL_UI_DIR="$PWD/.grail-ui"
+          GRAIL_BIN=$(cd .grail && bun tools/native.mjs build | tail -n1)
+          export GRAIL_BIN
+          bash borg/phone/ios/objects.sh ios-objects ios-aarch64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: code-ios-aarch64
+          path: ios-objects/
+          if-no-files-found: error
+          retention-days: 2
+
+  ios:
+    needs: ios-codegen
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Read pinned Grail and grail-ui commits
+        id: pins
+        run: |
+          echo "grail=$(cat borg/.grail-toolchain)" >> "$GITHUB_OUTPUT"
+          echo "grail_ui=$(cat borg/.grail-ui-commit)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: graillang/grail
+          ref: ${{ steps.pins.outputs.grail }}
+          path: .grail
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: graillang/grail-ui
+          ref: ${{ steps.pins.outputs.grail_ui }}
+          path: .grail-ui
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: code-ios-aarch64
+          path: ios-objects
+      - uses: actions/cache@v4
+        id: ios-deps
+        with:
+          path: ios-deps
+          key: ios-deps-iphoneos-v1-${{ hashFiles('borg/phone/ios/deps.sh') }}
+      - name: Build iOS static dependencies
+        if: steps.ios-deps.outputs.cache-hit != 'true'
+        run: |
+          command -v cmake >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
+          bash borg/phone/ios/deps.sh ios-deps iphoneos
+      - name: Build and package Borg iOS IPA
+        run: |
+          mkdir -p Payload packages
+          OBJECTS="$PWD/ios-objects" GRAIL_HOME="$PWD/.grail" GRAIL_UI_DIR="$PWD/.grail-ui" DEPS="$PWD/ios-deps" \
+            bash borg/phone/ios/build.sh Payload/Borg.app iphoneos
+          zip -qr packages/borg-ios-unsigned.ipa Payload
+          python3 -c '
+          import hashlib, pathlib
+          p = pathlib.Path("packages/borg-ios-unsigned.ipa")
+          d = hashlib.sha256(p.read_bytes()).hexdigest()
+          pathlib.Path(str(p) + ".sha256").write_text(f"{d}  {p.name}\n")
+          '
+          ls -lh packages/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: borg-ios-unsigned
+          path: packages/borg-ios-unsigned.*
+          if-no-files-found: error

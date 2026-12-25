@@ -1,6 +1,8 @@
 module ui_regressions_test;
 use ui_window;
 use ui_reading;
+use ui_transcript;
+use borg_proto;
 use ui_buffer;
 use ui_composer;
 use borg_types;
@@ -303,11 +305,50 @@ fn test_hover_tag_near_u64_max() {
     println("  ok test_hover_tag_near_u64_max");
 }
 
+
+fn test_action_group_auto_collapse() {
+    // 2 finished actions at the end of transcript (nothing breaking them up yet) -> stay expanded.
+    mut rows := []ui_transcript::Message();
+    rows.push(ui_transcript::Message { block_id: 10, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read a".to_string(), status: borg_proto::TOOL_STATUS_SUCCEEDED, .. });
+    rows.push(ui_transcript::Message { block_id: 11, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read b".to_string(), status: borg_proto::TOOL_STATUS_SUCCEEDED, .. });
+    tr_trailing := ui_transcript::Transcript::from_rows(rows);
+    assert_true(!ui_reading::group_should_auto_collapse(&tr_trailing, 0, 2), "trailing finished group stays expanded until broken up");
+
+    // Add assistant prose after the group -> broken up and nothing running -> auto-collapse!
+    mut rows_broken := []ui_transcript::Message();
+    rows_broken.push(ui_transcript::Message { block_id: 10, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read a".to_string(), status: borg_proto::TOOL_STATUS_SUCCEEDED, .. });
+    rows_broken.push(ui_transcript::Message { block_id: 11, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read b".to_string(), status: borg_proto::TOOL_STATUS_SUCCEEDED, .. });
+    rows_broken.push(ui_transcript::Message { block_id: 12, user: false, language: "", text: "Done.".to_string(), streaming: false, .. });
+    tr_broken := ui_transcript::Transcript::from_rows(rows_broken);
+    assert_true(ui_reading::group_should_auto_collapse(&tr_broken, 0, 2), "finished group followed by prose auto-collapses");
+
+    // Single action (not a group) never auto-collapses.
+    assert_true(!ui_reading::group_should_auto_collapse(&tr_broken, 0, 1), "single action is not a group");
+
+    // If one action in the broken-up group is still running or waiting -> stay expanded!
+    mut rows_run := []ui_transcript::Message();
+    rows_run.push(ui_transcript::Message { block_id: 10, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read a".to_string(), status: borg_proto::TOOL_STATUS_SUCCEEDED, .. });
+    rows_run.push(ui_transcript::Message { block_id: 11, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read b".to_string(), status: borg_proto::TOOL_STATUS_RUNNING, .. });
+    rows_run.push(ui_transcript::Message { block_id: 12, user: false, language: "", text: "Working...".to_string(), streaming: false, .. });
+    tr_run := ui_transcript::Transcript::from_rows(rows_run);
+    assert_true(!ui_reading::group_should_auto_collapse(&tr_run, 0, 2), "group with running action must not auto-collapse");
+
+    mut rows_wait := []ui_transcript::Message();
+    rows_wait.push(ui_transcript::Message { block_id: 10, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read a".to_string(), status: borg_proto::TOOL_STATUS_SUCCEEDED, .. });
+    rows_wait.push(ui_transcript::Message { block_id: 11, user: false, language: "tool", text: "".to_string(), streaming: false, detail: "Read b".to_string(), status: ui_transcript::TOOL_STATUS_WAITING, .. });
+    rows_wait.push(ui_transcript::Message { block_id: 12, user: false, language: "", text: "Waiting...".to_string(), streaming: false, .. });
+    tr_wait := ui_transcript::Transcript::from_rows(rows_wait);
+    assert_true(!ui_reading::group_should_auto_collapse(&tr_wait, 0, 2), "group with waiting action must not auto-collapse");
+
+    println("  ok test_action_group_auto_collapse");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
     test_goal_ui_state_and_popover();
     test_accounts_signin_code_editor();
     test_hover_tag_near_u64_max();
+    test_action_group_auto_collapse();
     println("ui_regressions_test: all passed");
 }

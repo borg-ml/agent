@@ -152,6 +152,7 @@ pub struct Reader {
     pub sb_thumb: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     pub jump_rect: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     collapsed_groups: []u64 = [],
+    expanded_groups: []u64 = [],
     group_anims: []GroupAnim = [],
     group_scrolls: []GroupScroll = [],
     group_boxes: []GroupBox = [],
@@ -350,7 +351,7 @@ struct Pool { parts: []Part }
 
 impl Pool {
     // `append`, from the pool when it holds the part. Shaping text is most of a frame.
-    fn append(&mut self, rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
+    fn append(&mut self, rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], expanded: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
         msg := t.view(idx);
         plain := msg.language.len() == 0 && msg.detail.len() == 0 && msg.image_rows == 0 && !msg.streaming;
         prev := if idx > 0 { t.view(idx - 1).block_id } else { 0 };
@@ -366,7 +367,7 @@ impl Pool {
             }
         }
         start_n := rows.len();
-        append(rows, w, t, idx, part, width, collapsed, scrolls, tool_scrolls, stream_tools);
+        append(rows, w, t, idx, part, width, collapsed, expanded, scrolls, tool_scrolls, stream_tools);
         for k in start_n..rows.len() {
             rows[k].stamp = stamp;
             rows[k].plain = plain;
@@ -374,16 +375,30 @@ impl Pool {
     }
 }
 
-fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
+fn append(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], expanded: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
     start_n := rows.len();
-    append_inner(rows, w, t, idx, part, width, collapsed, scrolls, tool_scrolls, stream_tools);
+    append_inner(rows, w, t, idx, part, width, collapsed, expanded, scrolls, tool_scrolls, stream_tools);
     for k in start_n..rows.len() {
         rows[k].part = part;
         rows[k].part_row = k - start_n;
     }
 }
 
-fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
+pub fn group_should_auto_collapse(t: &ui_transcript::Transcript, grp_start: u64, grp_end: u64) -> bool {
+    if grp_end <= grp_start + 1 || grp_end >= t.len() { return false; }
+    for gj in grp_start..grp_end {
+        st := t.view(gj).status;
+        if st == borg_proto::TOOL_STATUS_RUNNING
+            || st == borg_proto::TOOL_STATUS_PENDING
+            || st == ui_transcript::TOOL_STATUS_WAITING
+            || st == ui_transcript::TOOL_STATUS_QUEUED {
+            return false;
+        }
+    }
+    true
+}
+
+fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::Transcript, idx: u64, part: u64, width: i64, collapsed: &[u64], expanded: &[u64], scrolls: &[GroupScroll], tool_scrolls: &[GroupScroll], stream_tools: bool) {
     msg := t.view(idx);
     if msg.language == "compaction" {
         if msg.level == 99 { return; }
@@ -550,7 +565,10 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             grp_tag_tot = n_act;
             grp_tag_off = off;
             grp_tag_vis = win_vis;
-            grp_collapsed := is_in_u64(collapsed, head_blk);
+            auto_col := n_act >= 2 && group_should_auto_collapse(t, grp_start, grp_end);
+            grp_collapsed := if is_in_u64(expanded, head_blk) { false }
+                else if is_in_u64(collapsed, head_blk) { true }
+                else { auto_col };
             if part == 0 {
                 // Start of a contiguous action/reasoning group -> emit turn-start borg header if right after user/compaction (or idx 0)
                 if !prev_tool {
@@ -1893,7 +1911,7 @@ impl Reader {
         mut batch := []Row();
         msg := t.view(at);
         mut part := if self.follow { msg.last_part() } else { self.anchor_part.min(msg.last_part()) };
-        pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+        pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
         mut last := at;
         mut tail := part;
         if !self.follow && batch.len() == 0 {
@@ -1906,7 +1924,7 @@ impl Reader {
                 else { break; }
                 at = last;
                 part = tail;
-                pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                 if batch.len() > 0 { found = true; }
             }
             if !found {
@@ -1919,7 +1937,7 @@ impl Reader {
                     else { at -= 1; part = t.view(at).last_part(); }
                     last = at;
                     tail = part;
-                    pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                    pool.append(&mut batch, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                 }
             }
             self.row_idx = 0;
@@ -1934,7 +1952,7 @@ impl Reader {
                 if part > 0 { part -= 1; }
                 else { at -= 1; part = t.view(at).last_part(); }
                 mut previous := []Row();
-                pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                 for r in &previous { total_h += r.h; }
                 for r in batch { previous.push(r); }
                 batch = previous;
@@ -1974,7 +1992,7 @@ impl Reader {
                     if part > 0 { part -= 1; }
                     else { at -= 1; part = t.view(at).last_part(); }
                     mut previous := []Row();
-                    pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                    pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                     index += previous.len().i64();
                     for r in batch { previous.push(r); }
                     batch = previous;
@@ -1995,7 +2013,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
-            pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+            pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
             index += previous.len().i64();
             for r in batch { previous.push(r); }
             batch = previous;
@@ -2008,7 +2026,7 @@ impl Reader {
                 if tail < t.view(last).last_part() { tail += 1; }
                 else if last + 1 < t.len() { last += 1; tail = 0; }
                 else { break; }
-                pool.append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                pool.append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
             }
             if index.u64() >= batch.len() { break; }
             rh := batch[index.u64()].h;
@@ -2026,7 +2044,7 @@ impl Reader {
             if part > 0 { part -= 1; }
             else { at -= 1; part = t.view(at).last_part(); }
             mut previous := []Row();
-            pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+            pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
             for r in &previous { pre_h += r.h; }
             index += previous.len().i64();
             for r in batch { previous.push(r); }
@@ -2042,7 +2060,7 @@ impl Reader {
             else if last + 1 < t.len() { last += 1; tail = 0; }
             else { break; }
             old_n := batch.len();
-            pool.append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+            pool.append(&mut batch, w, t, last, tail, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
             for j in old_n..batch.len() { vis_h += batch[j].h; }
         }
 
@@ -2057,7 +2075,7 @@ impl Reader {
                 if part > 0 { part -= 1; }
                 else { at -= 1; part = t.view(at).last_part(); }
                 mut previous := []Row();
-                pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
+                pool.append(&mut previous, w, t, at, part, width, &self.collapsed_groups, &self.expanded_groups, &self.group_scrolls, &self.tool_scrolls, self.stream_tools);
                 for r in &previous { total_bh += r.h; }
                 for r in batch { previous.push(r); }
                 batch = previous;
@@ -2324,12 +2342,10 @@ impl Reader {
 
     pub fn toggle_group(&mut self, head_block: u64) -> bool {
         if head_block == 0 { return false; }
-        mut was_collapsed := false;
-        mut idx: u64 = 0;
-        for i in self.collapsed_groups.len() {
-            if self.collapsed_groups[i] == head_block {
-                was_collapsed = true;
-                idx = i;
+        mut was_collapsed := is_in_u64(&self.collapsed_groups, head_block);
+        for r in &self.rows {
+            if r.group_row && r.group_head == head_block {
+                was_collapsed = !r.tool_expanded;
                 break;
             }
         }
@@ -2347,8 +2363,18 @@ impl Reader {
         if !updated {
             self.group_anims.push(GroupAnim { head: head_block, from_rad: cur_rad, to_rad: target_rad, start_ns: now });
         }
+        mut ci := self.collapsed_groups.len();
+        while ci > 0 {
+            ci -= 1;
+            if self.collapsed_groups[ci] == head_block { self.collapsed_groups.remove(ci); }
+        }
+        mut ei := self.expanded_groups.len();
+        while ei > 0 {
+            ei -= 1;
+            if self.expanded_groups[ei] == head_block { self.expanded_groups.remove(ei); }
+        }
         if was_collapsed {
-            self.collapsed_groups.remove(idx);
+            self.expanded_groups.push(head_block);
         } else {
             self.collapsed_groups.push(head_block);
         }
@@ -2723,9 +2749,14 @@ impl Reader {
             mcol: u32 = if row.is_peer_msg { 0xc084fc } else { 0xa78bfa };
             w.label(cx, y, 14, "←", mcol, 12.5, 620.0);
             cx += 15;
-            nw: i64 = if row.tool_name.len() > 0 && cx < end_x { (w.label_width(&row.tool_name, 12.5, 550.0) ?? 64).min(end_x - cx) } else { 0 };
+            mut am_name := "".to_string();
+            mut nw: i64 = 0;
+            if row.tool_name.len() > 0 && cx < end_x {
+                am_name = clip_ellipsis(w, &row.tool_name, (end_x - cx - 2).max(20), 12.5, 550.0);
+                nw = (w.label_width(&am_name, 12.5, 550.0) ?? 64).min(end_x - cx);
+            }
             if nw > 0 {
-                w.label(cx, y, nw + 2, &row.tool_name, mcol, 12.5, 550.0);
+                w.label(cx, y, nw + 2, &am_name, mcol, 12.5, 550.0);
                 cx += nw + 10;
             }
             if row.tool_summary.len() > 0 && cx + 24 < end_x {
@@ -2761,9 +2792,6 @@ impl Reader {
             cx += 13;
         }
         start_x := cx;
-        has_name := row.tool_name.len() > 0 && cx < end_x;
-        nw: i64 = if has_name { (w.label_width(&row.tool_name, 12.5, 450.0) ?? 54).min(end_x - cx) } else { 0 };
-        after_name := if has_name { cx + nw + 10 } else { cx };
         st_lbl := if failed { "·  Failed" }
             else if generating { "·  Generating" }
             else if is_bg { "·  Running in background" }
@@ -2774,6 +2802,19 @@ impl Reader {
             else { "" };
         st_w: i64 = if st_lbl.len() > 0 { w.label_width(st_lbl, 12.0, 500.0) ?? 56 } else { 0 };
         st_reserve: i64 = if st_w > 0 { st_w + 12 } else { 0 };
+        has_name := row.tool_name.len() > 0 && cx < end_x;
+        mut name_disp := "".to_string();
+        mut nw: i64 = 0;
+        if has_name {
+            name_avail := if row.tool_summary.len() == 0 && (end_x - cx) > st_reserve + 32 {
+                (end_x - cx - st_reserve - 2).max(24)
+            } else {
+                (end_x - cx - 2).max(24)
+            };
+            name_disp = clip_ellipsis(w, &row.tool_name, name_avail, 12.5, 450.0);
+            nw = (w.label_width(&name_disp, 12.5, 450.0) ?? name_avail).min(end_x - cx);
+        }
+        after_name := if has_name { cx + nw + 10 } else { cx };
         mut sum := "".to_string();
         mut sw: i64 = 0;
         if row.tool_summary.len() > 0 && after_name + 24 < end_x - st_reserve {
@@ -2798,7 +2839,7 @@ impl Reader {
             else if is_inact { 0x7d7378 }
             else { 0xa89ea3 };
         if has_name {
-            w.label(cx, y, nw + 2, &row.tool_name, name_col, 12.5, 450.0);
+            w.label(cx, y, nw + 2, &name_disp, name_col, 12.5, 450.0);
             cx = after_name;
         }
         if sum.len() > 0 {

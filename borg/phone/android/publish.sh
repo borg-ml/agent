@@ -4,6 +4,9 @@
 # A pre-release of its own, never the "latest" one: `borg update` and the installer take that.
 set -euo pipefail
 apk=$1; repo=${BORG_REPO:-borg-ml/agent}
+: "${ANDROID_HOME:=$HOME/Android/Sdk}"
+: "${JAVA_HOME:=$HOME/Android/jdk}"
+export PATH="$JAVA_HOME/bin:$PATH"
 tools=$ANDROID_HOME/build-tools/35.0.0
 # An update installs only over an app signed with the same key.
 want=f8dded541d0649e75b2f646fafb13534fa26c5544f5aa3fa34993c57e8dd07fe
