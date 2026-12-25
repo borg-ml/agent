@@ -347,7 +347,7 @@ fn summary(data: &[u8], id: borg_types::Uuid) -> Row? {
 }
 
 // A phone opens a session with its newest messages and fetches the rest as they are scrolled to.
-fn page_phone(client: u64) { if ui_window::phone() { unsafe { ffi_client::borg_client_set_page(client, 80); } } }
+fn page_phone(client: u64) { unsafe { ffi_client::borg_client_set_page(client, if ui_window::phone() { 80 } else { 200 }); } }
 
 impl Browser {
     pub fn effective_context_used(&self) -> u64 {
@@ -448,7 +448,7 @@ impl Browser {
         }
         mut cmd := []u8[0; 16];
         rc := unsafe { ffi_client::borg_client_approve_action(self.client, a.session.as_slice().cptr(), a.id.as_slice().cptr(),
-            decision.u32(), &a.token, CPtr::null(), net_tunnel::wall_ms(), cmd.cptr_mut()) };
+            decision.u32(), &a.token, CPtr::null(), net_tunnel::now_ms(), cmd.cptr_mut()) };
         if self.queued(rc, &cmd, false) { self.approvals.remove(i); }
     }
 
@@ -533,7 +533,7 @@ impl Browser {
         target := if self.active.is_nil() { borg_types::Uuid::nil() } else { self.active };
         data := encode_extension(&cmd, target, b"borg.control", action, payload.bytes()) ?? return false;
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
-            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+            cmd.cptr(), &data, net_tunnel::now_ms()) };
         if rc != 0 { return false; }
         // A reply lost with its link would wait here for good.
         if self.calls.len() >= 32 { self.calls.remove(0); }
@@ -746,7 +746,7 @@ impl Browser {
         payload := "{\"include_subagents\":false}";
         data := encode_extension(&cmd, borg_types::Uuid::nil(), b"borg.control", "sessions.list", payload.bytes()) ?? return;
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
-            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+            cmd.cptr(), &data, net_tunnel::now_ms()) };
         if rc != 0 { return; }
         for i in 16 { self.list_rpc_id[i] = cmd[i]; }
         self.list_rpc_buf.clear();
@@ -840,7 +840,7 @@ impl Browser {
         payload := f"{{\"session_id\":\"{self.active.format()}\"}}";
         data := encode_extension(&cmd, self.active, b"borg.control", "goal.get", payload.bytes()) ?? return;
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
-            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+            cmd.cptr(), &data, net_tunnel::now_ms()) };
         if rc != 0 { return; }
         for i in 16 { self.goal_rpc_id[i] = cmd[i]; }
         self.goal_rpc_buf.clear();
@@ -884,7 +884,7 @@ impl Browser {
         payload := f"{{\"session_id\":\"{target.format()}\"}}";
         data := encode_extension(&cmd, target, b"borg.control", "team.roster", payload.bytes()) ?? return;
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
-            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+            cmd.cptr(), &data, net_tunnel::now_ms()) };
         if rc != 0 { return; }
         for i in 16 { self.team_rpc_id[i] = cmd[i]; }
         self.team_rpc_buf.clear();
@@ -905,7 +905,7 @@ impl Browser {
         }
         self.images.reset();
         self.cancel_review();
-        now := net_tunnel::wall_ms();
+        now := net_tunnel::now_ms();
         c := self.client;
         mut state := ffi_client::U32Out { val: 0 };
         mut seq := ffi_client::SizeOut { val: 0 };
@@ -1043,7 +1043,7 @@ impl Browser {
         self.dirty = true;
         if self.online && !self.account_waiting {
             self.refresh_accounts(false);
-            self.flush_tx(net_tunnel::wall_ms());
+            self.flush_tx(net_tunnel::now_ms());
         }
         if self.account_waiting { return; }
         if !self.online || self.link.conn.failed {
@@ -1397,7 +1397,7 @@ impl Browser {
             }
         };
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
-            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+            cmd.cptr(), &data, net_tunnel::now_ms()) };
         if rc != 0 {
             self.accounts.fail("Could not queue accounts request");
             self.dirty = true;
@@ -1541,7 +1541,7 @@ impl Browser {
         mut cmd := []u8[0; 16];
         unset := CPtr::null();
         rc := unsafe { ffi_client::borg_client_create_session(self.client, cwd.cptr(), unset, unset, unset, unset,
-            net_tunnel::wall_ms(), cmd.cptr_mut()) };
+            net_tunnel::now_ms(), cmd.cptr_mut()) };
         self.creating = true;
         if !self.queued(rc, &cmd, false) { self.creating = false; }
     }
@@ -1564,7 +1564,7 @@ impl Browser {
     }
 
     fn start_upload(&mut self, mut upload: ui_attachment::Upload) -> bool {
-        now := net_tunnel::wall_ms();
+        now := net_tunnel::now_ms();
         // Pipeline StartBlobUpload + all BlobChunkCmd + FinishBlobUpload in FIFO order on L3Bulk.
         mut first := true;
         mut n_enq: u64 = 0;
@@ -1613,7 +1613,7 @@ impl Browser {
         }
         hex_hash := borg_types::hex_encode(&upload.hash);
         if receipt != hex_hash { return self.fail("Unexpected upload receipt"); }
-        now := net_tunnel::wall_ms();
+        now := net_tunnel::now_ms();
         if upload.text_blob {
             if upload.queue.len() > 0 {
                 next := ui_attachment::next_image_upload(upload.session, "".to_string(), hex_hash, [][]u8(), upload.queue);
@@ -1689,7 +1689,7 @@ impl Browser {
             return self.fail("Enter non-empty text without NUL");
         }
         if text.bytes().len() > 60000 { return self.fail("Message exceeds 60000 bytes"); }
-        now := net_tunnel::wall_ms();
+        now := net_tunnel::now_ms();
         body := ffi_client::cstring(text.bytes());
         mut cmd := []u8[0; 16];
         rc := unsafe {
@@ -1724,7 +1724,7 @@ impl Browser {
         self.pending = true;
         self.error = "".to_string();
         self.dirty = true;
-        self.flush_tx(net_tunnel::wall_ms());
+        self.flush_tx(net_tunnel::now_ms());
         true
     }
 
@@ -1735,7 +1735,7 @@ impl Browser {
         cmd := net_tunnel::uuid_v7();
         data := encode_extension(&cmd, target, b"borg.user_cell", action, payload) ?? return self.fail("Cannot encode cell command");
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
-            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+            cmd.cptr(), &data, net_tunnel::now_ms()) };
         self.queued(rc, &cmd, true)
     }
 
@@ -1830,8 +1830,8 @@ impl Browser {
     // Fetches the messages before the ones held, if a session was opened with only its newest.
     pub fn load_older(&mut self) {
         if !self.live || !self.online || self.active.is_nil() { return; }
-        _ := unsafe { ffi_client::borg_client_load_older(self.client, self.active.as_slice().cptr(), net_tunnel::wall_ms()) };
-        self.flush_tx(net_tunnel::wall_ms());
+        _ := unsafe { ffi_client::borg_client_load_older(self.client, self.active.as_slice().cptr(), net_tunnel::now_ms()) };
+        self.flush_tx(net_tunnel::now_ms());
     }
 
     pub fn drop_echo(&mut self) {
@@ -1893,7 +1893,7 @@ impl Browser {
         payload := f"{{\"session_id\":\"{self.active.format()}\",\"compact\":true}}";
         data := encode_extension(&cmd, self.active, b"borg.control", "settings.get", payload.bytes()) ?? return;
         rc := unsafe { ffi_client::borg_client_enqueue_command(self.client, borg_proto::Kind::InvokeExtension.u8().u32(),
-            cmd.cptr(), &data, net_tunnel::wall_ms()) };
+            cmd.cptr(), &data, net_tunnel::now_ms()) };
         if rc == 0 { for i in 16 { self.status_id[i] = cmd[i]; } }
     }
 
@@ -2417,7 +2417,7 @@ impl Browser {
         self.client = host.client;
         page_phone(self.client);
         self.link = client_link::Link::new(self.client, host.targets, b"");
-        now := net_tunnel::wall_ms();
+        now := net_tunnel::now_ms();
         unsafe {
             c := self.client;
             sid := self.active.as_slice().cptr();
@@ -2432,7 +2432,7 @@ impl Browser {
         if self.active.eq(&id) { return true; }
         self.images.reset();
         self.cancel_review();
-        now := net_tunnel::wall_ms();
+        now := net_tunnel::now_ms();
         c := self.client;
         mut state := ffi_client::U32Out { val: 0 };
         mut seq := ffi_client::SizeOut { val: 0 };

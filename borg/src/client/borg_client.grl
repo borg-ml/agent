@@ -2646,6 +2646,10 @@ fn queue_token_refresh(c: &mut Client) -> i32 {
 
 // ---- Outbox & command helpers ----------------------------------------------
 
+fn wall_clock(c: &Client, fallback: u64) -> u64 {
+    if c.has_wall_clock { c.wall_now } else { fallback }
+}
+
 fn generate_uuidv7_vec(now_ms: u64) -> ([]u8)? {
     mut id := []u8();
     for _ in 16 { id.push(0); }
@@ -3154,7 +3158,7 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         dpop_ttl: def_u32(cfg.dpop_ttl_ms, 600000),
         initial_credit: def_u32(cfg.initial_credit, 262144),
         lane_cap,
-        snap_max: def_u32(cfg.max_snapshot_bytes, 67108864),
+        snap_max: def_u32(cfg.max_snapshot_bytes, 268435456),
         page_blocks: 0,
         db: 0,
         st: [0; 17],
@@ -3907,7 +3911,7 @@ pub extern "C" as "borg_client_send_prompt" fn borg_client_send_prompt(
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    id := generate_uuidv7_vec(wall_clock(c, now_ms)) ?? return BORG_CLIENT_ERR_CRYPTO;
     sid := c_read_bytes(session_id, 16);
     text := c_read_cstr_bytes(text_addr);
     mut b := borg_proto::Builder::new();
@@ -3944,7 +3948,7 @@ pub extern "C" as "borg_client_steer_turn" fn borg_client_steer_turn(
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    id := generate_uuidv7_vec(wall_clock(c, now_ms)) ?? return BORG_CLIENT_ERR_CRYPTO;
     sid := c_read_bytes(session_id, 16);
     text := c_read_cstr_bytes(text_addr);
     mut b := borg_proto::Builder::new();
@@ -3972,7 +3976,7 @@ pub extern "C" as "borg_client_cancel_turn" fn borg_client_cancel_turn(
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    id := generate_uuidv7_vec(wall_clock(c, now_ms)) ?? return BORG_CLIENT_ERR_CRYPTO;
     sid := c_read_bytes(session_id, 16);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::CancelTurnBuilder::init_root(&mut b) {
@@ -4002,7 +4006,7 @@ pub extern "C" as "borg_client_approve_action" fn borg_client_approve_action(
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    id := generate_uuidv7_vec(wall_clock(c, now_ms)) ?? return BORG_CLIENT_ERR_CRYPTO;
     sid := c_read_bytes(session_id, 16);
     aid := c_read_bytes(approval_id, 16);
     tok := c_read_bytes(confirmation_token, token_len);
@@ -4027,7 +4031,7 @@ fn undo_redo(c: &mut Client, kind: u8, session_id: u64, checkpoint_id: u64, now_
     if (session_id == 0) || (checkpoint_id == 0) {
         return BORG_CLIENT_ERR_ARG;
     }
-    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    id := generate_uuidv7_vec(wall_clock(c, now_ms)) ?? return BORG_CLIENT_ERR_CRYPTO;
     sid := c_read_bytes(session_id, 16);
     cid := c_read_bytes(checkpoint_id, 16);
     mut b := borg_proto::Builder::new();
@@ -4070,7 +4074,7 @@ pub extern "C" as "borg_client_create_session" fn borg_client_create_session(
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    id := generate_uuidv7_vec(wall_clock(c, now_ms)) ?? return BORG_CLIENT_ERR_CRYPTO;
     cwd := c_read_cstr_bytes(cwd_addr);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::CreateSessionBuilder::init_root(&mut b) {
@@ -4102,7 +4106,7 @@ pub extern "C" as "borg_client_configure_session" fn borg_client_configure_sessi
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    id := generate_uuidv7_vec(wall_clock(c, now_ms)) ?? return BORG_CLIENT_ERR_CRYPTO;
     sid := c_read_bytes(session_id, 16);
     mut b := borg_proto::Builder::new();
     r := match borg_proto::ConfigureSessionBuilder::init_root(&mut b) {
@@ -4135,7 +4139,7 @@ pub extern "C" as "borg_client_register_push_token" fn borg_client_register_push
     }
     anchor: u64 = 0;
     mut c := client_mut(&anchor, c_addr);
-    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    id := generate_uuidv7_vec(wall_clock(c, now_ms)) ?? return BORG_CLIENT_ERR_CRYPTO;
     tok := c_read_bytes(token_addr, token_len);
     app_id := c_read_cstr_bytes(app_id_addr);
     mut b := borg_proto::Builder::new();

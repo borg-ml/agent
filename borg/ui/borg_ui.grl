@@ -889,7 +889,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
         if w.requested() { app.dirty = true; }
         if reader.animate() || pane.rubber.relax(ui_window::ticks()) || app.images.animate() { app.dirty = true; }
-        if reading && reader.near_start && ui_window::phone() { app.load_older(); }
+        if reading && reader.near_start { app.load_older(); }
         if terminal.pump() { app.dirty = true; }
         cur_mode := detect_mode(app, consent.serial);
         // Working is one colour, whether it writes or runs a tool.
