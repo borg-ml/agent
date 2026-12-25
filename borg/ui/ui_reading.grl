@@ -2415,6 +2415,10 @@ impl Reader {
         true
     }
 
+    pub fn hover_tag(kind: u64, id: u64) -> u64 {
+        ((kind & 0x7f) << 56) | (id & 0x00ff_ffff_ffff_ffff)
+    }
+
     pub fn hover_key(&self, x: i64, y: i64, width: i64) -> u64 {
         if self.jump_rect.w > 0 && ui_geometry::contains(self.jump_rect, x, y) { return 1; }
         if self.sb_track.w > 0 {
@@ -2422,19 +2426,19 @@ impl Reader {
             if ui_geometry::contains(hit, x, y) { return 2; }
         }
         cp := self.copy_at(x, y);
-        if cp != 0 { return 100000 + cp; }
+        if cp != 0 { return Self::hover_tag(1, cp); }
         left := (width - self.width) / 2;
         if y < TOP_Y || y >= self.bottom() || x < left - 12 || x >= left + self.width + 12 { return 0; }
         Some(i) := self.row_at_y(y) else { return 0; };
         row := &self.rows[i];
-        if row.group_row { return 200000 + row.block; }
-        if row.picture { return 300000 + row.block; }
+        if row.group_row { return Self::hover_tag(2, row.block); }
+        if row.picture { return Self::hover_tag(3, row.block); }
         if row.heading && (row.tool_row || row.borg_badge || row.user || row.code || row.inspect || row.toggle) {
-            return 300000 + row.block;
+            return Self::hover_tag(3, row.block);
         }
         for gb in &self.group_boxes {
             if gb.total > gb.visible && ui_geometry::contains(gb.rect, x, y) {
-                return 400000 + gb.head;
+                return Self::hover_tag(4, gb.head);
             }
         }
         0

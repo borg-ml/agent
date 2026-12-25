@@ -292,10 +292,22 @@ fn test_accounts_signin_code_editor() {
     assert_true(ui_accounts::format_reset_left(1_000_000, 1_000_000 + 4009 * 60_000) == "resets in 2d 18h", "2d 18h reset formats cleanly");
 }
 
+
+fn test_hover_tag_near_u64_max() {
+    waiting_id: u64 = 18446744073709551000;
+    k1 := ui_reading::Reader::hover_tag(3, waiting_id);
+    k2 := ui_reading::Reader::hover_tag(3, waiting_id + 1);
+    k3 := ui_reading::Reader::hover_tag(1, u64::MAX);
+    assert_true(k1 != 0 && k2 != 0 && k3 != 0, "hover_tag with WAITING_ID / u64::MAX must be non-zero");
+    assert_true(k1 != k2 && k1 != k3, "hover_tag must distinguish adjacent waiting IDs and kinds");
+    println("  ok test_hover_tag_near_u64_max");
+}
+
 fn main() {
     test_sweep_bounds();
     test_long_paste_buffer_and_chunking();
     test_goal_ui_state_and_popover();
     test_accounts_signin_code_editor();
+    test_hover_tag_near_u64_max();
     println("ui_regressions_test: all passed");
 }

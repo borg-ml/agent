@@ -1186,7 +1186,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                             rk := reader.hover_key(x, y, chat);
                             if rk != 0 {
                                 if !drafts[draft].composing() && reader.interactive_at(x, y, chat) { shape = .Hand; }
-                                hkey = 100000 + rk;
+                                hkey = (1u64 << 63) | rk;
                             } else if reader.selectable(x, y, chat) {
                                 shape = .Text;
                             } else {
