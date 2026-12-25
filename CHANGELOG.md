@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.11)
+## Unreleased (since 0.28.12)
+
+## 0.28.12 (2026-12-25)
 - Fixed a `borg-ui` crash (`arithmetic overflow` in `ui_reading::Reader::hover_key`) when moving the pointer over a queued/waiting user message whose synthetic `block_id` (`WAITING_ID`) sits near `u64::MAX`.
 - Redesigned the Accounts & usage page in `borg-ui`: removed capsule pill clutter in favour of flat hairline buttons, borderless secondary actions, and inline status labels; switched quota meters to a responsive 2-column grid with sleek 3px bars so long labels (`Gemini · 5-hour`, `Claude/GPT · Weekly`) never truncate; and surfaced reset countdowns on every quota row, the provider header, and the provider sidebar.
 - Accounts sign-in code input now uses a real single-line editor (`ui_edit::Editor`) with a visible caret, text selection (`Ctrl+A`), horizontal scrolling for long callback URLs, click/double-click caret placement, inline `Paste` and `Clear` buttons, key-repeat support on editing/navigation keys, and permissive paste shortcuts (`Ctrl+V`, `Ctrl+Shift+V`, `Super+V`, `Shift+Insert`, plus `Numpad Enter` to submit).
