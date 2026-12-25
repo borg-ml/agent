@@ -74,7 +74,7 @@ use rt_durable::DurableStore;
 
 extern "C" lib "c" as "gethostname" fn c_gethostname(buf: &mut [u8]) -> i32;
 
-pub const VERSION: string = "0.29.2";
+pub const VERSION: string = "0.29.3";
 // Bytes of the latest prompt and reply the session list carries.
 const PREVIEW_CHARS: u64 = 500;
 const REPLY_CHARS: u64 = 1600;
