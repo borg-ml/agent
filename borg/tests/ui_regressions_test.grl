@@ -283,6 +283,13 @@ fn test_accounts_signin_code_editor() {
         _ => { assert_true(false, "Numpad Enter should submit SignInCode"); }
     }
     assert_true(acc.signin_code_text() == "", "submitting clears code input");
+
+    // Reset countdown formatting
+    assert_true(ui_accounts::format_reset_left(1_000_000, 0) == "", "zero reset returns empty");
+    assert_true(ui_accounts::format_reset_left(1_000_000, 1_000_000 + 180 * 60_000) == "resets in 3h", "3h reset formats cleanly");
+    assert_true(ui_accounts::format_reset_left(1_000_000, 1_000_000 + 209 * 60_000) == "resets in 3h 29m", "3h 29m reset formats cleanly");
+    assert_true(ui_accounts::format_reset_left(1_000_000, 1_000_000 + 2454 * 60_000) == "resets in 40h 54m", "40h 54m reset formats cleanly");
+    assert_true(ui_accounts::format_reset_left(1_000_000, 1_000_000 + 4009 * 60_000) == "resets in 2d 18h", "2d 18h reset formats cleanly");
 }
 
 fn main() {

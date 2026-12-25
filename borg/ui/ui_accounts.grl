@@ -334,6 +334,33 @@ fn expiry_in(now_ms: u64, at_ms: u64) -> string {
     f"in {days}d {rem_h}h"
 }
 
+fn compact_window_label(label: &str) -> string {
+    lo := label.trim().to_lower();
+    if lo == "5-hour" || lo == "5 hour" || lo == "5h" { return "5h".to_string(); }
+    if lo == "weekly" || lo == "7-day" || lo == "7d" { return "7d".to_string(); }
+    if lo == "monthly" || lo == "30-day" || lo == "30d" { return "30d".to_string(); }
+    if lo == "rolling" { return "Rolling".to_string(); }
+    label.trim().to_string()
+}
+
+pub fn soonest_reset_ms(quotas: &[Quota], now_ms: u64) -> u64 {
+    mut best: u64 = 0;
+    for q in quotas {
+        if q.resets_at_ms > 0 {
+            at := q.resets_at_ms.u64();
+            if at > now_ms && (best == 0 || at < best) { best = at; }
+        }
+    }
+    best
+}
+
+pub fn format_reset_left(now_ms: u64, resets_at_ms: i64) -> string {
+    if resets_at_ms <= 0 { return "".to_string(); }
+    at := resets_at_ms.u64();
+    if at <= now_ms { return "resetting".to_string(); }
+    f"resets {expiry_in(now_ms, at)}"
+}
+
 fn next_banked_expiry(a: &Account, now_ms: u64) -> u64 {
     mut next: u64 = 0;
     for b in &a.banked {
@@ -963,24 +990,35 @@ fn side_width(width: i64) -> i64 { if width >= 760 { 256 } else { 0 } }
 fn pane_width(width: i64) -> i64 { (width - side_width(width)).min(1008) }
 
 fn panel(w: &ui_window::Window, r: ui_geometry::Rect) {
-    w.card(r, 18.0, 4.0, 1.0, 0x1c1619, 0.92, 0x161114, 0.94, 0xffffff, 0.08);
+    w.card(r, 12.0, 3.0, 1.0, 0x1a1518, 0.92, 0x151114, 0.94, 0xffffff, 0.07);
 }
 
 fn input_box(w: &ui_window::Window, r: ui_geometry::Rect) {
     w.card(rect(r.x, r.y - 4, r.w, r.h), 9.0, 4.0, 1.0, 0x2a2025, 0.95, 0x261d22, 0.95, 0xf2a15f, 0.34);
 }
 
-// Draws a pill button and returns the x just past it.
+// Draws a crisp rounded-rectangle button (not a bubbly pill) and returns the x just past it.
+// tone: 0 = hairline secondary, 1 = primary accent, 2 = destructive, 3 = quiet ghost (borderless until hover).
 fn button(w: &mut ui_window::Window, out: &mut []Button, x: i64, y: i64, label: &str, tone: u8, code: u32, mods: u32, row: u64) -> i64 {
-    tw := w.label_width(label, 12.5, 560.0) ?? 60;
-    r := rect(x, y, tw + 26, 28);
+    tw := w.label_width(label, 12.5, 540.0) ?? 56;
+    pad: i64 = if tone == 3 { 10 } else { 12 };
+    r := rect(x, y, tw + pad * 2, 28);
     real := rect(x + w.origin_x, y, r.w, r.h);
     (px, py) := w.pointer_pos();
     hot := px > 0.0 && ui_geometry::contains(real, px.i64(), py.i64());
-    rgb: u32 = if tone == 1 { 0xf27d24 } else if tone == 2 { 0xff7b88 } else { 0xffffff };
-    a := if tone == 0 { 0.022 } else { 0.10 };
-    w.pill(r, rgb, if hot { a + 0.05 } else { a }, rgb, if hot { a + 0.03 } else { a * 0.6 }, rgb, if hot { 0.24 } else { if tone == 0 { 0.06 } else { 0.22 } });
-    w.label(x + 13, y + 19, tw + 2, label, if tone == 2 { 0xffb3bb } else { TEXT }, 12.5, 560.0);
+    if tone == 1 {
+        w.card(r, 7.0, 3.0, 1.0, 0xf27d24, if hot { 0.24 } else { 0.16 }, 0xdc6418, if hot { 0.18 } else { 0.11 }, 0xffb570, if hot { 0.44 } else { 0.28 });
+    } else if tone == 2 {
+        w.card(r, 7.0, 3.0, 1.0, 0xff7b88, if hot { 0.20 } else { 0.12 }, 0xff7b88, if hot { 0.14 } else { 0.08 }, 0xff7b88, if hot { 0.38 } else { 0.24 });
+    } else if tone == 3 {
+        if hot {
+            w.card(r, 7.0, 3.0, 1.0, 0xffffff, 0.07, 0xffffff, 0.04, 0xffffff, 0.14);
+        }
+    } else {
+        w.card(r, 7.0, 3.0, 1.0, 0xffffff, if hot { 0.08 } else { 0.03 }, 0xffffff, if hot { 0.05 } else { 0.015 }, 0xffffff, if hot { 0.18 } else { 0.08 });
+    }
+    fg: u32 = if tone == 2 { 0xffb3bb } else if tone == 3 && !hot { 0xa59a9f } else if tone == 1 { 0xfaf4f1 } else { TEXT };
+    w.label(x + pad, y + 19, tw + 2, label, fg, 12.5, if tone == 1 { 580.0 } else { 520.0 });
     if w.accessible { w.describe(.Button, label, "", false, r.x, r.y, r.w, r.h); }
     out.push(Button { r: real, code, mods, row });
     x + r.w + 8
@@ -2230,13 +2268,32 @@ impl Accounts {
         .None
     }
 
+    fn quota_cols(card_w: i64) -> i64 {
+        if card_w >= 600 { 2 } else { 1 }
+    }
+
+    fn lane_row_height(&self, width: i64) -> i64 {
+        mut max_q: u64 = 0;
+        if self.lane < self.lanes.len() {
+            for a in &self.lanes[self.lane].accounts {
+                q := a.quotas.len().min(6);
+                if q > max_q { max_q = q; }
+            }
+        }
+        if max_q == 0 { return 84; }
+        cols := Self::quota_cols(pane_width(width) - 48);
+        rows := (max_q.i64() + cols - 1) / cols;
+        56 + rows * 38 + 10
+    }
+
     fn list_bounds(width: i64, height: i64) -> ui_geometry::Rect {
         side := side_width(width);
         rect(side + 24, 164, pane_width(width) - 48, (height - 164 - 92).max(ROW))
     }
 
     fn view(&self, width: i64, height: i64) -> ui_rows::View {
-        ui_rows::reveal(Self::list_bounds(width, height), ROW, self.count(), self.first, self.cursor)
+        rh := self.lane_row_height(width);
+        ui_rows::reveal(Self::list_bounds(width, height), rh, self.count(), self.first, self.cursor)
     }
 
     fn side_view(&self, width: i64, height: i64) -> ui_rows::View {
@@ -2395,7 +2452,7 @@ impl Accounts {
         self.selected = self.lanes[self.lane].accounts[row].name.to_string();
     }
 
-    fn summary(&self, reading: bool) -> string {
+    fn summary(&self, reading: bool, now_ms: u64) -> string {
         if !self.loaded { return "Contacting borgd…".to_string(); }
         if self.lanes.len() == 0 { return "No providers reported".to_string(); }
         if self.lane >= self.lanes.len() { return "".to_string(); }
@@ -2405,6 +2462,14 @@ impl Accounts {
         parts.push(if n == 1 { "1 login".to_string() } else { f"{n} logins" });
         if lane.billing.len() > 0 { parts.push(f"{billing_label(&lane.billing)} billing"); }
         if lane.strategy.len() > 0 { parts.push(f"{strategy_label(&lane.strategy)} switching"); }
+        mut soonest: u64 = 0;
+        for a in &lane.accounts {
+            at := soonest_reset_ms(&a.quotas, now_ms);
+            if at > 0 && (soonest == 0 || at < soonest) { soonest = at; }
+        }
+        if soonest > 0 {
+            parts.push(f"Next reset {expiry_in(now_ms, soonest)}");
+        }
         if reading { parts.push("Checking usage…".to_string()); }
         join(&parts, " · ")
     }
@@ -2418,15 +2483,15 @@ impl Accounts {
         if w.accessible {
             w.describe(.Heading, "Accounts & usage", "Choose the login new turns spend in this provider", false, 12, 8, full - 360, 42);
         }
-        mut hx := full - 92;
-        _ := button(w, &mut btns, hx, 12, "× Close", 0, 41, 0, NO_ROW);
+        mut hx := full - 86;
+        _ := button(w, &mut btns, hx, 12, "× Close", 3, 41, 0, NO_ROW);
         if !self.form_open() {
             if full >= 480 {
-                hx -= 88;
-                _ := button(w, &mut btns, hx, 12, "Refresh", 0, 21, 0, NO_ROW);
+                hx -= 78;
+                _ := button(w, &mut btns, hx, 12, "Refresh", 3, 21, 0, NO_ROW);
             }
             if full >= 620 {
-                hx -= 128;
+                hx -= 126;
                 _ := button(w, &mut btns, hx, 12, "+ Add provider", 0, 19, 0, NO_ROW);
             }
         }
@@ -2442,12 +2507,12 @@ impl Accounts {
             l := &self.lanes[i];
             on := i == self.lane;
             cr := rect(r.x, r.y + 1, r.w, r.h - 2);
-            if on { w.card(cr, 12.0, 4.0, 1.0, 0xf27d24, 0.08, 0xdc6418, 0.05, 0xffb570, 0.16); }
-            else if px > 0.0 && ui_geometry::contains(cr, px.i64(), py.i64()) { w.card(cr, 12.0, 4.0, 0.0, 0xffffff, 0.045, 0xffffff, 0.03, 0, 0.0); }
+            if on { w.card(cr, 8.0, 3.0, 1.0, 0xf27d24, 0.09, 0xdc6418, 0.05, 0xffb570, 0.16); }
+            else if px > 0.0 && ui_geometry::contains(cr, px.i64(), py.i64()) { w.card(cr, 8.0, 3.0, 0.0, 0xffffff, 0.04, 0xffffff, 0.025, 0, 0.0); }
             connected := l.accounts.len() > 0 || l.usage_summary.len() > 0;
-            w.pill(rect(r.x + 14, r.y + 14, 7, 7), if connected { 0x9fcb67 } else { 0x6b5f64 }, 0.95, if connected { 0x9fcb67 } else { 0x6b5f64 }, 0.95, 0, 0.0);
-            w.label(r.x + 32, r.y + 21, r.w - 44, &l.label, if on || connected { TEXT } else { 0xb0a4a8 }, 13.5, if on { 600.0 } else { 500.0 });
-            sub := ui_window::ellipsis(w, &provider_line(l), r.w - 44, 11.5, 420.0);
+            w.pill(rect(r.x + 14, r.y + 15, 6, 6), if connected { 0x9fcb67 } else { 0x5c5257 }, 0.95, if connected { 0x9fcb67 } else { 0x5c5257 }, 0.95, 0, 0.0);
+            w.label(r.x + 30, r.y + 21, r.w - 42, &l.label, if on || connected { TEXT } else { 0xb0a4a8 }, 13.5, if on { 600.0 } else { 500.0 });
+            sub := ui_window::ellipsis(w, &provider_line(l, now_ms), r.w - 42, 11.5, 420.0);
             w.label(r.x + 32, r.y + 37, r.w - 44, &sub, MUTED, 11.5, 420.0);
             if w.accessible { w.describe(.Option, &l.label, &sub, on, r.x, r.y, r.w, r.h); }
         }
@@ -2464,7 +2529,7 @@ impl Accounts {
             }
             w.label(tx, 86, width - tx - 64, &title, TEXT, 18.0, 620.0);
             if w.accessible { w.describe(.Status, "Provider", &title, true, tx, 64, width - tx - 64, 28); }
-            info := self.summary(self.reading);
+            info := self.summary(self.reading, now_ms);
             w.label(tx, 106, width - tx - 64, &info, MUTED, 12.5, 420.0);
             if w.accessible { w.describe(.Status, "Account summary", &info, false, tx, 92, width - tx - 64, 20); }
         }
@@ -2848,15 +2913,15 @@ impl Accounts {
             lane := &self.lanes[self.lane];
             a := &lane.accounts[i];
             on := i == self.cursor;
-            cr := rect(r.x, r.y, r.w, r.h - 8);
-            w.card(cr, 16.0, 4.0, 1.0, if on { 0x2a2025 } else { 0x1c1619 }, 0.92, if on { 0x231a1f } else { 0x161114 }, 0.94, if on { 0xffb570 } else { 0xffffff }, if on { 0.26 } else { 0.07 });
+            cr := rect(r.x, r.y, r.w, r.h - 10);
+            w.card(cr, 10.0, 3.0, 1.0, if on { 0x221b1f } else { 0x181317 }, 0.92, if on { 0x1c161a } else { 0x141013 }, 0.94, if on { 0xffb570 } else { 0xffffff }, if on { 0.24 } else { 0.06 });
             // Actions, right to left, so the name keeps whatever is left.
             mut right := r.x + r.w - 14;
             mut acts := [](string, u8, u32)();
             key := f"{lane.id}:{a.kind}:{a.name}";
             if removable_account(lane, i) {
                 sure := self.pending_remove == key;
-                acts.push((if sure { "Confirm".to_string() } else { "Remove".to_string() }, if sure { 2 } else { 0 }, 76));
+                acts.push((if sure { "Confirm".to_string() } else { "Remove".to_string() }, if sure { 2 } else { 3 }, 76));
             }
             if can_redeem_account(a, &lane.id, lane.custom) {
                 sure := on && self.pending_reset.len() > 0;
@@ -2864,43 +2929,61 @@ impl Accounts {
             }
             if !a.active { acts.push(("Use".to_string(), 1, 40)); }
             for (label, tone, code) in &acts {
-                bw := (w.label_width(label, 12.5, 560.0) ?? 60) + 26;
+                pad: i64 = if tone == 3 { 10 } else { 12 };
+                bw := (w.label_width(label, 12.5, 540.0) ?? 56) + pad * 2;
                 right -= bw;
                 _ := button(w, &mut btns, right, r.y + 10, label, tone, code, 0, i);
-                right -= 8;
+                right -= 6;
             }
             tag := state_label(a);
             tag_color := if a.active { 0x9fcb67.u32() } else if a.stale || (a.status.len() > 0 && a.status != "ready" && a.status != "ok") { WARN } else { MUTED };
-            tag_w := w.label_width(&tag, 11.5, 560.0) ?? 48;
-            room := (right - (r.x + 18) - tag_w - 34).max(40);
-            name := ui_window::ellipsis(w, &a.name, room, 15.0, 580.0);
-            name_w := (w.label_width(&name, 15.0, 580.0) ?? 0).min(room);
-            w.label(r.x + 18, r.y + 29, room, &name, TEXT, 15.0, 580.0);
-            w.pill(rect(r.x + 28 + name_w, r.y + 14, tag_w + 16, 20), tag_color, 0.13, tag_color, 0.09, tag_color, 0.26);
-            w.label(r.x + 36 + name_w, r.y + 28, tag_w + 2, &tag, tag_color, 11.5, 560.0);
+            tag_disp := if a.active { tag.to_string() } else { f"·  {tag}" };
+            tag_w := w.label_width(&tag_disp, 12.0, if a.active { 560.0 } else { 440.0 }) ?? 48;
+            dot_w: i64 = if a.active { 14 } else { 0 };
+            room := (right - (r.x + 18) - tag_w - dot_w - 18).max(40);
+            name := ui_window::ellipsis(w, &a.name, room, 14.5, 580.0);
+            name_w := (w.label_width(&name, 14.5, 580.0) ?? 0).min(room);
+            w.label(r.x + 18, r.y + 29, room, &name, TEXT, 14.5, 580.0);
+            if a.active {
+                w.pill(rect(r.x + 28 + name_w, r.y + 21, 6, 6), tag_color, 0.96, tag_color, 0.96, 0, 0.0);
+                w.label(r.x + 38 + name_w, r.y + 29, tag_w + 4, &tag_disp, tag_color, 12.0, 560.0);
+            } else {
+                w.label(r.x + 26 + name_w, r.y + 29, tag_w + 4, &tag_disp, tag_color, 12.0, 440.0);
+            }
 
             mut summary := a.summary.to_string();
             if summary.len() == 0 { summary = if self.reading { "Checking usage…".to_string() } else { "No usage reported yet".to_string() }; }
-            n := a.quotas.len().min(4).i64();
+            n := a.quotas.len().min(6).i64();
             if n > 0 {
-                gap: i64 = 18;
-                qw := ((r.w - 36 - gap * (n - 1)) / n).min(260);
+                cols := Self::quota_cols(r.w);
+                col_gap: i64 = 24;
+                qw := (r.w - 36 - col_gap * (cols - 1)) / cols;
                 for k in n.u64() {
                     q := &a.quotas[k];
-                    qx := r.x + 18 + k.i64() * (qw + gap);
+                    col := k.i64() % cols;
+                    qrow := k.i64() / cols;
+                    qx := r.x + 18 + col * (qw + col_gap);
+                    qy := r.y + 60 + qrow * 38;
                     color: u32 = if q.left > 40 { 0x9fcb67 } else if q.left > 15 { WARN } else { 0xff7b88 };
-                    left := f"{q.left}% left";
-                    lw := w.label_width(&left, 12.0, 550.0) ?? 50;
-                    mut lab := q.label.to_string();
-                    if q.resets_at_ms > 0 && q.resets_at_ms.u64() > now_ms { lab.append(&f"  ·  resets {expiry_in(now_ms, q.resets_at_ms.u64())}"); }
-                    lab = ui_window::ellipsis(w, &lab, qw - lw - 8, 12.0, 430.0);
-                    w.label(qx, r.y + 60, qw - lw - 8, &lab, MUTED, 12.0, 430.0);
-                    w.label(qx + qw - lw, r.y + 60, lw + 2, &left, color, 12.0, 550.0);
-                    w.pill(rect(qx, r.y + 69, qw, 5), 0xffffff, 0.09, 0xffffff, 0.09, 0, 0.0);
-                    if q.left > 0 { w.pill(rect(qx, r.y + 69, (qw * q.left / 100).max(5), 5), color, 0.95, color, 0.80, 0, 0.0); }
+                    pct_txt := f"{q.left}% left";
+                    pct_w := w.label_width(&pct_txt, 12.0, 560.0) ?? 52;
+                    reset_txt := format_reset_left(now_ms, q.resets_at_ms);
+                    reset_w := if reset_txt.len() > 0 { w.label_width(&reset_txt, 11.5, 440.0) ?? 68 } else { 0 };
+                    right_used := pct_w + (if reset_w > 0 { reset_w + 12 } else { 0 });
+                    lab_max := (qw - right_used - 10).max(48);
+                    lab := ui_window::ellipsis(w, &q.label, lab_max, 12.5, 480.0);
+                    w.label(qx, qy, lab_max + 2, &lab, 0xd4c8cc, 12.5, 480.0);
+                    if reset_w > 0 && qw - pct_w - reset_w - 18 >= 48 {
+                        w.label(qx + qw - pct_w - reset_w - 12, qy, reset_w + 2, &reset_txt, 0x8d8187, 11.5, 440.0);
+                    }
+                    w.label(qx + qw - pct_w, qy, pct_w + 2, &pct_txt, color, 12.0, 560.0);
+                    w.card(rect(qx, qy + 9, qw, 3), 1.5, 2.0, 0.0, 0xffffff, 0.08, 0xffffff, 0.08, 0, 0.0);
+                    if q.left > 0 {
+                        w.card(rect(qx, qy + 9, (qw * q.left / 100).max(4), 3), 1.5, 2.0, 0.0, color, 0.92, color, 0.80, 0, 0.0);
+                    }
                 }
             } else {
-                w.label(r.x + 18, r.y + 62, r.w - 36, &summary, MUTED, 13.0, 420.0);
+                w.label(r.x + 18, r.y + 60, r.w - 36, &summary, MUTED, 13.0, 420.0);
             }
             if w.accessible { w.describe(.Option, &f"{a.name}, {tag}, {summary}", &a.detail, on, r.x, r.y, r.w, r.h); }
         }
@@ -2929,9 +3012,34 @@ impl Accounts {
     }
 }
 
-fn provider_line(l: &Lane) -> string {
+fn provider_line(l: &Lane, now_ms: u64) -> string {
     for a in &l.accounts {
-        if a.active { return if a.summary.len() > 0 { a.summary.to_string() } else { a.name.to_string() }; }
+        if a.active {
+            if a.quotas.len() > 0 {
+                // Pick the most constrained window (or soonest reset) so the sidebar never truncates mid-word.
+                mut best_i: u64 = 0;
+                for i in a.quotas.len() {
+                    q := &a.quotas[i];
+                    b := &a.quotas[best_i];
+                    q_has_reset := q.resets_at_ms > 0 && q.resets_at_ms.u64() > now_ms;
+                    b_has_reset := b.resets_at_ms > 0 && b.resets_at_ms.u64() > now_ms;
+                    if q.left < b.left || (q.left == b.left && q_has_reset && (!b_has_reset || q.resets_at_ms < b.resets_at_ms)) {
+                        best_i = i;
+                    }
+                }
+                q := &a.quotas[best_i];
+                reset := format_reset_left(now_ms, q.resets_at_ms);
+                if a.quotas.len() == 1 {
+                    if reset.len() > 0 { return f"{q.left}% left · {reset}"; }
+                    return f"{compact_window_label(&q.label)} {q.left}%";
+                }
+                if reset.len() > 0 {
+                    return f"{q.left}% left · {reset}";
+                }
+                return if a.summary.len() > 0 { a.summary.to_string() } else { a.name.to_string() };
+            }
+            return if a.summary.len() > 0 { a.summary.to_string() } else { a.name.to_string() };
+        }
     }
     n := l.accounts.len();
     if n > 0 { return if n == 1 { "1 login".to_string() } else { f"{n} logins" }; }
