@@ -4,6 +4,9 @@ User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.10)
+- Scrolling in the phone app moves with the finger, pixel for pixel, slows down as the system's own lists do, and resists and springs back at the ends. The session list scrolls instead of stepping through its rows. A tap that stops a fling is not a tap on what is under it.
+- The phone app's image viewer: pinch or double-tap to magnify, drag to move, swipe to the next image, swipe down to close.
+- The phone app starts with the sessions and messages it had, and connects over the local network or Tailscale, whichever answers first.
 - Borg's phone app opens a session with its newest messages and fetches older ones as you scroll up, instead of downloading the whole transcript. This needs an updated `borgd` on the computer.
 - Scrolling a transcript in `borg-ui` reuses text it has already laid out, for a fraction of the work per frame.
 - The Android app is upright and fills the screen on unfolded and turned displays, paints down to the bottom edge, and leaves the keyboard closed until it is asked for. A failure is written to the system log at the next start.

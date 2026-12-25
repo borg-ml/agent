@@ -601,7 +601,7 @@ fn test_local(t: &mut Tally, mock: &str) {
     check(t, spin_until_ready(&mut whole, &mut d, 10000) && subscribe(&mut whole, &mut d, &sid), "pages: a client without pages gets a snapshot");
     all := cached_ids(&whole, &sid);
     mut paged := client_local(&f"{root}/cfg", &f"{root}/paged.db", &f"{root}/run/borgd.sock");
-    unsafe { ffi_client::borg_client_set_page(paged.c, 3); }
+    unsafe { ffi_client::borg_client_set_page(paged.c, 6); }
     paged.start();
     check(t, spin_until_ready(&mut paged, &mut d, 10000) && subscribe(&mut paged, &mut d, &sid), "pages: the newest page arrives");
     first := cached_ids(&paged, &sid);
@@ -615,7 +615,7 @@ fn test_local(t: &mut Tally, mock: &str) {
         until := now() + 3000;
         while (paged.count(.SnapshotApplied) == seen) && (now() < until) { paged.pump(); d.step(5); paged.pump(); }
     }
-    check(t, (asks > 2) && (cached_ids(&paged, &sid) == all), f"pages: {asks} more pages complete the transcript");
+    check(t, (asks == 2) && (cached_ids(&paged, &sid) == all), f"pages: {asks} more pages complete the transcript");
     whole.free();
     paged.free();
 

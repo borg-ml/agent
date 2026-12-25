@@ -88,8 +88,16 @@ fn arm(client: u64, targets: &[client_link::ConnectTarget]) -> bool {
     }
 }
 
-// Opens the paired host, or this computer's daemon where one can run. The cache is in memory: never
-// replay the shell's outbox or inherit its subscriptions.
+// Where a phone keeps what it has seen of its host. A computer's daemon is always at hand, and its
+// shell has a cache of its own whose outbox is not ours to replay.
+@if target.env != .host { fn cache() -> []u8 { file(b"cache.db") } }
+@if target.env == .host { fn cache() -> []u8 { b":memory:".to_vec() } }
+
+fn drop_cache() {
+    @if target.env != .host { for name in [b"cache.db".to_vec(), b"cache.db-wal".to_vec(), b"cache.db-shm".to_vec()] { fs::remove_file(&file(&name)).ignore(); } }
+}
+
+// Opens the paired host, or this computer's daemon where one can run.
 pub fn open() -> Attached? {
     mut device := read(b"device.key");
     host := read(b"host.pub");
@@ -109,8 +117,9 @@ pub fn open() -> Attached? {
     mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
     cfg.identity_private_len = device.len();
     cfg.server_identity_public_len = host.len();
+    db := cstring(&cache());
     rc := unsafe {
-        cfg.db_path = b":memory:\0".cptr();
+        cfg.db_path = db.cptr();
         cfg.client_version = b"borg-ui\0".cptr();
         cfg.identity_private = device.cptr();
         cfg.server_identity_public = host.cptr();
@@ -121,6 +130,8 @@ pub fn open() -> Attached? {
     wipe(&mut device);
     wipe(&mut psk);
     if rc != 0 { return None; }
+    // Sessions and transcripts are kept for the next start; what was on its way out is not.
+    unsafe { ffi_client::borg_client_forget_intent(out.val); }
     if !arm(out.val, &targets) {
         unsafe { ffi_client::borg_client_free(out.val); }
         return None;
@@ -166,8 +177,10 @@ pub fn pair(uri: &[u8]) -> string!Attached {
     mut out := ffi_client::PtrOut { val: 0 };
     mut cfg := ffi_client::BorgClientConfig { platform: PLATFORM, .. };
     cfg.identity_private_len = device.len();
+    drop_cache();
+    db := cstring(&cache());
     rc := unsafe {
-        cfg.db_path = b":memory:\0".cptr();
+        cfg.db_path = db.cptr();
         cfg.client_version = b"borg-ui\0".cptr();
         cfg.identity_private = device.cptr();
         cfg.psk = psk.cptr();
@@ -198,5 +211,6 @@ pub fn save(client: u64, label: &str, pending: &mut (Pending?)) -> bool {
 }
 
 pub fn forget() {
+    drop_cache();
     for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec()] { fs::remove_file(&file(&name)).ignore(); }
 }

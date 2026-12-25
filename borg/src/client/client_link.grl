@@ -308,6 +308,9 @@ pub struct Link {
     pub tls_error: []u8,
     pub has_conn: bool,
     pub conn: net_tunnel::Conn,
+    // A connect to the host's other direct address, tried alongside: at home it is far quicker.
+    rival: net_tunnel::TcpStream?,
+    rival_target: u64,
     ws_upgrading: bool,
     ws_upgrader: net_tunnel::WsUpgrader,
     ws_dec: net_http::WsDecoder,
@@ -326,6 +329,8 @@ impl Link {
             tls_error: tls_err,
             has_conn: false,
             conn: dummy_conn(),
+            rival: None,
+            rival_target: 0,
             ws_upgrading: false,
             ws_upgrader: net_tunnel::WsUpgrader::new([]u8()),
             ws_dec: net_http::WsDecoder::client(),
@@ -461,6 +466,13 @@ impl Link {
             self.conn = net_tunnel::Conn::pending(stream);
             self.has_conn = true;
             self.ws_upgrading = false;
+            for i in 1..self.targets.len() {
+                if self.targets[i].kind == .Direct && self.targets[i].tls == self.targets[0].tls {
+                    if Ok(tcp) := net_tunnel::TcpStream::open(&self.targets[i].addr) { self.rival = Some(tcp); }
+                    self.rival_target = i;
+                    break;
+                }
+            }
             self.conn.flush_tx();
             if self.conn.failed {
                 self.fail(now);
@@ -524,7 +536,26 @@ impl Link {
         }
     }
 
+    // Whichever address answers first carries the link. The tunnel inside proves the host either way.
+    fn race(&mut self) {
+        Some(tcp) := self.rival.take() else { return; };
+        mut s := tcp;
+        if self.transport_up { s.close(); return; }
+        match s.finish_connect() {
+            Ok(up) => {
+                if !up { self.rival = Some(s); return; }
+                Ok(stream) := net_tunnel::TlsStream::client(s, self.tls_ctx, &self.targets[self.rival_target].sni) else { return; };
+                self.conn.failed = true;
+                self.conn.close();
+                self.conn = net_tunnel::Conn::pending(stream);
+                self.conn.flush_tx();
+            },
+            Err(_) => { s.close(); }
+        }
+    }
+
     pub fn close(&mut self) {
+        if Some(tcp) := self.rival.take() { mut s := tcp; s.close(); }
         if self.has_conn {
             // A retired generation must not flush stale bytes or wait for the peer.
             self.conn.failed = true;
@@ -586,6 +617,7 @@ impl Link {
         if !self.has_conn {
             return;
         }
+        self.race();
         self.conn.pump();
         if self.targets[0].kind != .Relay {
             if !self.transport_up && self.conn.established() {

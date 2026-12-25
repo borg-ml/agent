@@ -6,7 +6,7 @@ use sha256;
 use ui_window;
 use ui_geometry;
 use ui_glass;
-
+use ui_motion;
 use ui_transcript;
 
 fn request(id: &[u8], blob: &[u8]) -> borg_proto::Status![]u8 {
@@ -20,6 +20,42 @@ fn request(id: &[u8], blob: &[u8]) -> borg_proto::Status![]u8 {
     b.bytes().to_vec()
 }
 
+// A phone's hold on the open image: how much it is magnified over its fitted size and where its
+// middle is from the window's, each on its way to a goal.
+$copy struct Lens {
+    zoom: f64 = 1.0, x: f64 = 0.0, y: f64 = 0.0,
+    to_zoom: f64 = 1.0, to_x: f64 = 0.0, to_y: f64 = 0.0,
+    gliding: bool = false, dragging: bool = false,
+    ticks: u64 = 0, tap_ms: u64 = 0, tap_x: f64 = 0.0, tap_y: f64 = 0.0,
+    pinch_x: f64 = 0.0, pinch_y: f64 = 0.0
+}
+
+const ZOOM_MAX: f64 = 8.0;
+
+impl Lens {
+    fn glide(&mut self, zoom: f64, x: f64, y: f64) {
+        self.to_zoom = zoom;
+        self.to_x = x;
+        self.to_y = y;
+        self.gliding = true;
+        self.ticks = ui_window::ticks();
+    }
+
+    // The nearest place that leaves no gap beside an image that could fill it.
+    fn held_in(&self, zoom: f64, x: f64, y: f64, w: &ui_window::Window, size: (f64, f64)) -> (f64, f64) {
+        max_x := ((size.0 * zoom - w.width.f64()) / 2.0).max(0.0);
+        max_y := ((size.1 * zoom - w.height.f64()) / 2.0).max(0.0);
+        (x.clamp(-max_x, max_x), y.clamp(-max_y, max_y))
+    }
+
+    // Magnifies by `to / zoom` about a point of the window, which stays where it is.
+    fn about(&self, w: &ui_window::Window, to: f64, px: f64, py: f64) -> (f64, f64) {
+        cx := px - w.width.f64() / 2.0;
+        cy := py - w.height.f64() / 2.0;
+        (cx - (cx - self.x) * to / self.zoom, cy - (cy - self.y) * to / self.zoom)
+    }
+}
+
 struct Entry { blob: [32]u8, image: ui_window::Image }
 
 // One request at a time. Keep misses in the same small LRU to avoid
@@ -29,6 +65,8 @@ pub struct Cache {
     pub preview: u64 = 0,
     large: ui_window::Image? = None,
     actual: bool = false,
+    lens: Lens = Lens { .. },
+    size: (f64, f64) = (0.0, 0.0),
     can_pan_x: bool = false,
     dx: i64 = 0,
     dy: i64 = 0,
@@ -47,6 +85,7 @@ impl Cache {
     pub fn new() -> Cache { Cache { entries: [], id: [], data: [], .. } }
 
     pub fn reset(&mut self) {
+        self.lens = Lens { .. };
         if Some(image) := self.large { image.release(); }
         self.large = None;
         self.preview = 0;
@@ -129,6 +168,105 @@ impl Cache {
         if self.id.len() == 0 { self.large = Some(ui_window::Image::missing()); }
     }
 
+    pub fn gliding(&self) -> bool { self.lens.gliding }
+
+    pub fn animate(&mut self) -> bool {
+        l := &mut self.lens;
+        if !l.gliding { return false; }
+        now := ui_window::ticks();
+        k := 1.0 - (-(now.saturating_sub(l.ticks)).f64() / 1000000000.0 * 16.0).exp();
+        l.ticks = now;
+        l.zoom += (l.to_zoom - l.zoom) * k;
+        l.x += (l.to_x - l.x) * k;
+        l.y += (l.to_y - l.y) * k;
+        if (l.to_zoom - l.zoom).abs() < 0.002 && (l.to_x - l.x).abs() < 0.4 && (l.to_y - l.y).abs() < 0.4 {
+            l.zoom = l.to_zoom;
+            l.x = l.to_x;
+            l.y = l.to_y;
+            l.gliding = false;
+        }
+        true
+    }
+
+    // Two fingers: the image spreads with them and follows them.
+    pub fn pinch(&mut self, w: &ui_window::Window, e: &ui_window::Event) {
+        px := e.x.f64();
+        py := e.y.f64();
+        size := self.size;
+        l := &mut self.lens;
+        l.gliding = false;
+        l.dragging = false;
+        if e.finger == ui_motion::FINGER_END {
+            to := l.zoom.clamp(1.0, ZOOM_MAX * 0.75);
+            (ax, ay) := l.about(w, to, l.pinch_x, l.pinch_y);
+            (x, y) := l.held_in(to, ax, ay, w, size);
+            l.glide(to, x, y);
+            return;
+        }
+        if e.finger == 0 {
+            to := (l.zoom * e.finger_x.f64()).clamp(0.6, ZOOM_MAX);
+            (x, y) := l.about(w, to, l.pinch_x, l.pinch_y);
+            l.x = x + px - l.pinch_x;
+            l.y = y + py - l.pinch_y;
+            l.zoom = to;
+        }
+        l.pinch_x = px;
+        l.pinch_y = py;
+    }
+
+    // One finger moves a magnified image. A fitted one follows it sideways to its neighbours and down
+    // to be put away. Returns the step to a neighbour.
+    pub fn finger(&mut self, w: &ui_window::Window, e: &ui_window::Event) -> i64 {
+        size := self.size;
+        l := &mut self.lens;
+        if l.zoom > 1.01 {
+            if e.finger == ui_motion::FINGER_END { return 0; }
+            l.gliding = false;
+            (x, y) := l.held_in(l.zoom, l.x - e.finger_x.f64(), l.y - e.finger_y.f64(), w, size);
+            if e.finger == ui_motion::FINGER_FLING && x == l.x && y == l.y { w.stop_scroll(); }
+            l.x = x;
+            l.y = y;
+            return 0;
+        }
+        if e.finger == ui_motion::FINGER_DRAG {
+            l.gliding = false;
+            l.dragging = true;
+            l.x -= e.finger_x.f64();
+            l.y -= e.finger_y.f64();
+            return 0;
+        }
+        w.stop_scroll();
+        if !l.dragging { return 0; }
+        l.dragging = false;
+        // A flick counts for the way it was going.
+        x := l.x - e.finger_x.f64() * 6.0;
+        y := l.y - e.finger_y.f64() * 6.0;
+        if y > 120.0 && y > x.abs() { self.reset(); return 0; }
+        far := w.width.f64() * 0.22;
+        if x < -far && self.next_rect.w > 0 { return 1; }
+        if x > far && self.prev_rect.w > 0 { return -1; }
+        l.glide(1.0, 0.0, 0.0);
+        0
+    }
+
+    // A second tap in the same place magnifies there, or goes back to the whole image.
+    pub fn tap(&mut self, w: &ui_window::Window, x: f64, y: f64) {
+        now := net_tunnel::now_ms();
+        size := self.size;
+        l := &mut self.lens;
+        if now > l.tap_ms + 320 || (x - l.tap_x).abs() > 40.0 || (y - l.tap_y).abs() > 40.0 {
+            l.tap_ms = now;
+            l.tap_x = x;
+            l.tap_y = y;
+            return;
+        }
+        l.tap_ms = 0;
+        if l.zoom > 1.01 { l.glide(1.0, 0.0, 0.0); return; }
+        (ax, ay) := l.about(w, 2.5, x, y);
+        (tx, ty) := l.held_in(2.5, ax, ay, w, size);
+        l.glide(2.5, tx, ty);
+    }
+
     pub fn key(&mut self, code: u32) {
         if code == 41 { self.reset(); return; }
         if code == 44 { self.actual = !self.actual; }
@@ -162,11 +300,20 @@ impl Cache {
         caption := if msg.text.len() == 0 { "Image" } else { &msg.text };
         w.begin("Borg image");
         w.set_layer(0);
-        w.fill_alpha(ui_geometry::Rect { x: 0, y: 0, w: w.width + 1, h: w.height + 1 }, 0x0b090b, 0.72);
+        w.fill_alpha(ui_geometry::Rect { x: 0, y: 0, w: w.width + 1, h: w.height + 1 }, 0x0b090b, if ui_window::phone() { 1.0 } else { 0.72 });
 
         self.can_pan_x = false;
         mut hint := if total > 1 { "Loading image…   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Loading image…   ·   Esc Back" };
-        if Some(image) := self.large {
+        if ui_window::phone() {
+            shown := if self.large.is_some() { self.large } else { self.find(self.blob) };
+            hint = if self.large.is_none() { "Loading image…" } else { "" };
+            if Some(image) := shown {
+                if w.drawable(image) {
+                    self.size = w.fitted(image);
+                    w.zoomed(image, self.lens.zoom, self.lens.x, self.lens.y);
+                } else { hint = "Image unavailable"; }
+            }
+        } else if Some(image) := self.large {
             self.can_pan_x = w.inspect_can_pan_x(image);
             hint = if !w.inspect(image, self.actual, &mut self.dx, &mut self.dy) {
                 if total > 1 { "Image unavailable   ·   ←/→ Prev/Next   ·   Esc Back" } else { "Image unavailable   ·   Esc Back" }
@@ -185,7 +332,6 @@ impl Cache {
             }
         }
 
-        if ui_window::phone() { hint = if self.large.is_none() { "Loading image…" } else if self.actual { "Tap to fit" } else { "Tap for full size" }; }
         (px, py) := w.pointer_pos();
         has_ptr := px > 0.0 && py > 0.0;
         hdr_r := ui_geometry::Rect { x: 16, y: 10, w: (w.width - 32).max(200), h: 46 };
@@ -206,8 +352,10 @@ impl Cache {
         if hov_z || self.actual {
             w.pill(self.zoom_rect, 0xffffff, if hov_z { 0.14 } else { 0.08 }, 0xffffff, if hov_z { 0.09 } else { 0.05 }, 0xffffff, if hov_z { 0.28 } else { 0.16 });
         }
-        w.label(self.zoom_rect.x + 11, 38, zw - 12, z_lbl, if hov_z || self.actual { 0xfaf4f1 } else { 0xcac0c4 }, 13.0, 540.0);
-        w.describe(.Button, z_lbl, "", self.actual, self.zoom_rect.x, self.zoom_rect.y, self.zoom_rect.w, self.zoom_rect.h);
+        if ui_window::phone() { self.zoom_rect = ui_geometry::Rect { x: hdr_r.x + hdr_r.w - 6, y: 18, w: 0, h: 30 }; }
+        else { w.label(self.zoom_rect.x + 11, 38, zw - 12, z_lbl, if hov_z || self.actual { 0xfaf4f1 } else { 0xcac0c4 }, 13.0, 540.0);
+            w.describe(.Button, z_lbl, "", self.actual, self.zoom_rect.x, self.zoom_rect.y, self.zoom_rect.w, self.zoom_rect.h);
+        }
 
         self.prev_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
         self.next_rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 };
@@ -247,6 +395,7 @@ impl Cache {
         w.label(cap_x, 38, cap_w, caption, 0xf2e9e7, 14.5, 540.0);
         w.describe(.Heading, caption, "", false, cap_x, 18, cap_w, 28);
 
+        if hint.len() == 0 { w.present(); return; }
         hw := w.label_width(hint, 12.5, 440.0) ?? 260;
         hx := ((w.width - hw) / 2).max(24);
         w.describe(.Status, hint, "", true, hx, w.height - 34, hw + 8, 22);

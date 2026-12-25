@@ -1133,7 +1133,8 @@ fn send_subscribe(c: &mut Client, sidx: u64, want_snapshot: bool, from_seq: u64)
     r.set_want_snapshot(&mut b, want_snapshot).ignore();
     r.set_has_from_seq(&mut b, !want_snapshot || (from_seq != 0)).ignore();
     r.set_from_seq(&mut b, from_seq).ignore();
-    r.set_max_blocks(&mut b, c.page_blocks).ignore();
+    // The first page is a short one: it is what opening a session waits for.
+    r.set_max_blocks(&mut b, (c.page_blocks + 1) / 2).ignore();
     rc := push_built(c, &mut b, borg_proto::Kind::SubscribeSession.u8());
     if rc != BORG_CLIENT_OK {
         return rc;
@@ -4222,6 +4223,16 @@ pub extern "C" as "borg_client_unsubscribe" fn borg_client_unsubscribe(c_addr: u
         _ := sync_set(c, sidx, BORG_SYNC_DETACHED, 0);
     }
     rc
+}
+
+// A cache reopened by a new run keeps its sessions and blocks, not what the last one was sending
+// or following.
+pub extern "C" as "borg_client_forget_intent" fn borg_client_forget_intent(c_addr: u64) {
+    if c_addr == 0 { return; }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    _ := db_exec(c, unsafe { "DELETE FROM outbox; UPDATE sessions SET subscribed=0;".cstr() });
+    for i in c.sess.len() { c.sess[i].subscribed = false; }
 }
 
 // Blocks to take of a session at a time, 0 for all of them. `borg_client_load_older` gets the rest.

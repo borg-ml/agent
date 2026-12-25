@@ -6,6 +6,7 @@ use fs;
 use json;
 use net_tunnel;
 use host;
+use ui_motion;
 use ui_window;
 use ui_glass;
 use ui_type;
@@ -209,8 +210,11 @@ fn draw_restart(w: &mut ui_window::Window, right: i64, y: i64, shown: f64) -> ui
     r
 }
 
+// How far a list of `count` rows scrolls.
+fn list_travel(count: u64, row_h: i64, height: i64) -> f64 { (count.i64() * row_h - (height - 118)).max(0).f64() }
+
 fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_switch::Search,
-    settings: &mut ui_settings::Settings, keys: ui_switch::Keys, first: u64, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64) -> ui_rows::View {
+    settings: &mut ui_settings::Settings, keys: ui_switch::Keys, first: u64, pane: &ui_motion::Pane, glow: ui_glass::GlowState, sel_y: &mut f64, dt: f64) -> ui_rows::View {
     width := w.width;
     height := w.height;
     if search.open { search.refresh(app); }
@@ -224,18 +228,21 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     list_w := if split { ((total_w * 50) / 100).min(700) } else { (width - 48).min(900) };
     list_x := if split { total_x } else { (width - list_w) / 2 };
     row_h: i64 = if actions { 46 } else { 62 };
-    list := ui_rows::reveal(rect(list_x, 72, list_w, height - 118), row_h, count, first, cursor);
+    touch := ui_window::phone();
+    at := pane.shown().min(list_travel(count, row_h, height) + 200.0);
+    list := if touch { ui_rows::scrolled(rect(list_x, 72, list_w, height - 118), row_h, count, at.floor().i64()) }
+        else { ui_rows::reveal(rect(list_x, 72, list_w, height - 118), row_h, count, first, cursor) };
 
     w.glow(rect(0, 0, width, height), glow, 0.50);
     (px, py) := w.pointer_pos();
     has_ptr := px > 0.0 && py > 0.0;
-    hov_idx := if has_ptr && py > 62.0 { ui_rows::hit(list, px.i64(), py.i64()) } else { None };
+    hov_idx := if has_ptr && py > 62.0 && !touch { ui_rows::hit(list, px.i64(), py.i64()) } else { None };
     now_ms := net_tunnel::wall_ms();
     if (search.open || app.online) && count == 0 {
         w.label(list_x + 18, 112, list_w - 36, if search.open { "No matches" } else { (if ui_window::phone() { "No sessions yet." } else { "No local sessions yet." }) }, MUTED, 14.5, 400.0);
     }
     // Crisp 85ms critically-damped glide for the active selection card & accent bar
-    if count > 0 && cursor >= list.first && cursor < list.end {
+    if count > 0 && cursor >= list.first && cursor < list.end && !touch {
         if Some(cr) := ui_rows::row(list, cursor) {
             tgt := (cr.y + 2).f64();
             if sel_y.* < 0.0 || dt <= 0.0 || (tgt - sel_y.*).abs() > 360.0 {
@@ -253,6 +260,10 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
     }
     // Text sits above the selection's glass.
     w.set_layer(1);
+    if touch {
+        w.clip_rows(64, height - 110);
+        w.nudge(at.floor() - at);
+    }
     for i in list.first..list.end {
         index := if search.open { search.hits[i] } else { i };
         r := ui_rows::row(list, i) ?? continue;
@@ -297,7 +308,7 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         }
         room := (right_edge - (r.x + 18)).max(80);
         title_s := ui_window::ellipsis(w, &full_title(&row.title), room, 14.5, 550.0);
-        w.label(r.x + 18, r.y + 26, room, &title_s, if i == cursor { 0xffffff } else { TEXT }, 14.5, 550.0);
+        w.label(r.x + 18, r.y + 26, room, &title_s, if i == cursor && !touch { 0xffffff } else { TEXT }, 14.5, 550.0);
         if has_app {
             w.label(r.x + 18, r.y + 46, r.w - 36, "Approval requested  ·  Open chat to review", GOLD, 12.5, 550.0);
         } else {
@@ -311,6 +322,10 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
                 w.label(r.x + 18 + cw + 12, r.y + 46, tail_w, &tail, 0x857a7f, 12.5, 400.0);
             }
         }
+    }
+    if touch {
+        w.nudge(0.0);
+        w.unclip();
     }
     // Whisper-thin 3px scroll indicator when session list overflows
     shown_cnt := list.end - list.first;
@@ -667,6 +682,8 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
     mut viewer := client_html::new();
     mut closing := false;
     mut list := ui_rows::reveal(rect(0, 0, 0, 0), 1, 0, 0, 0);
+    // Where a finger has scrolled the list to.
+    mut pane := ui_motion::pane();
     mut mode_glow := ui_glass::mode_glow();
     mut last_glow_ns := ui_window::ticks();
     mut glow_state := mode_glow.advance(0.0, true);
@@ -761,7 +778,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 app.dirty = true;
             } else if reading && !editing { drafts[draft].attach(app, &path); }
         }
-        if !reading && (app.take_created() || (opening && app.online && app.cursor < app.rows.len())) {
+        if !reading && (app.take_created() || (opening && (app.online || ui_window::phone()) && app.cursor < app.rows.len())) {
             reading = true;
             last_hover_key = 0;
             team_pop.close();
@@ -781,7 +798,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         problem := viewer.poll();
         if problem.len() > 0 { app.error = problem.to_string(); app.dirty = true; }
         if w.requested() { app.dirty = true; }
-        if reader.animate() { app.dirty = true; }
+        if reader.animate() || pane.rubber.relax(ui_window::ticks()) || app.images.animate() { app.dirty = true; }
         if reading && reader.near_start && ui_window::phone() { app.load_older(); }
         if terminal.pump() { app.dirty = true; }
         cur_mode := detect_mode(app, consent.serial);
@@ -999,7 +1016,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 }
                 if w.present() { terminal.resume_chat(); }
             } else {
-                list = draw(w, app, &mut search, &mut settings, keys, list.first, glow_state, &mut list_sel_y, dt);
+                list = draw(w, app, &mut search, &mut settings, keys, list.first, &pane, glow_state, &mut list_sel_y, dt);
                 wide := w.width >= 1140 && !search.open;
                 corner_x := if wide { settings_button(w.width).x - 8 } else { w.width - 16 };
                 corner_y := if wide { 12.i64() } else { w.height - 48 };
@@ -1011,7 +1028,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         // Keep animations silky at 60fps ONLY while actively settling, 0% CPU when idle!
         mut list_anim := false;
-        if (!reading || search.open) && list_sel_y >= 0.0 {
+        if (!reading || search.open) && list_sel_y >= 0.0 && !ui_window::phone() {
             cur_c := if search.open { search.cursor } else { app.cursor };
             if Some(cr) := ui_rows::row(list, cur_c) {
                 if ((cr.y + 2).f64() - list_sel_y).abs() > 0.6 { list_anim = true; }
@@ -1028,7 +1045,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         spinner_anim := (reading && (app.running || app.compacting || app.transcript.has_active_tool() || app.transcript.has_active_compaction() || !app.live)) || resume_running;
         pulse_anim := reading && app.dict_state == 1;
-        anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active();
+        anim_active := picker.animating() || goal_pop.animating() || plan_pop.animating() || bg_pop.animating() || settings.animating() || team_pop.animating() || reader.chevron_animating() || list_anim || w.fading || mode_glow.active() || pane.rubber.active() || app.images.gliding();
         if anim_active || reader.moving() { app.dirty = true; }
         ms := if batching { 0.i32() }
             else if reader.moving() || terminal.busy() { app.wait_ms().min(12) }
@@ -1198,12 +1215,20 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             continue;
         }
         if app.images.preview != 0 {
+            if e.kind == 0x404 { app.images.pinch(w, &e); app.dirty = true; continue; }
+            if e.kind == 0x403 && e.finger != 0 {
+                step := app.images.finger(w, &e);
+                if step != 0 { app.step_image(step); }
+                app.dirty = true;
+                continue;
+            }
             if e.kind == 0x401 && (e.code & 255) == 1 && w.coordinates(&mut e) {
                 cx := e.x.i64();
                 cy := e.y.i64();
                 if ui_geometry::contains(app.images.back_rect, cx, cy) { app.images.reset(); }
                 else if ui_geometry::contains(app.images.prev_rect, cx, cy) { app.step_image(-1); }
                 else if ui_geometry::contains(app.images.next_rect, cx, cy) { app.step_image(1); }
+                else if ui_window::phone() { app.images.tap(w, e.x.f64(), e.y.f64()); }
                 else if ui_geometry::contains(app.images.zoom_rect, cx, cy) || cy >= 64 { app.images.key(44); }
                 app.dirty = true;
             }
@@ -1296,7 +1321,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 act = settings.click(e.x.i64(), e.y.i64(), app);
                 app.dirty = true;
             } else if e.kind == 0x403 {
-                delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
+                delta := w.scrolled(&e, 36.0, false);
                 if settings.wheel(delta) { app.dirty = true; }
             } else if e.kind == 0x300 {
                 act = settings.key(e.code);
@@ -1339,7 +1364,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         if reading && picker.open() && !search.open && !editing {
             if e.kind == 0x403 {
-                delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
+                delta := if picker.by_pixel() { w.scrolled(&e, 3.0, false) } else { w.scrolled(&e, 60.0, true) };
                 if picker.wheel(delta) { app.dirty = true; }
                 continue;
             }
@@ -1383,7 +1408,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if reading && plan_pop.open() && !search.open && !editing {
             if e.kind == 0x403 {
                 (mx, my) := w.pointer_pos();
-                delta := if e.y.to_bits() == 1 { -e.x.f64() } else { e.x.f64() };
+                delta := if e.finger != 0 { -w.scrolled(&e, 24.0, true) } else if e.y.to_bits() == 1 { -e.x.f64() } else { e.x.f64() };
                 if plan_pop.wheel(mx.i64(), my.i64(), delta) { app.dirty = true; }
                 continue;
             }
@@ -1408,7 +1433,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         if reading && bg_pop.open() && !search.open && !editing && !picker.open() && !goal_pop.open() && !plan_pop.open() {
             if e.kind == 0x403 {
                 (mx, my) := w.pointer_pos();
-                delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
+                delta := w.scrolled(&e, 24.0, true);
                 if bg_pop.wheel(mx.i64(), my.i64(), delta.round().i64()) { app.dirty = true; }
                 continue;
             }
@@ -1432,6 +1457,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
         }
         mut action := Action::Idle;
         if search.open {
+            if e.kind == 0x403 && e.finger != 0 {
+                if pane.finger(e.finger_y.f64(), e.finger, list_travel(search.hits.len(), if search.actions.len() > 0 { 46 } else { 62 }, w.height), ui_window::ticks()) { w.stop_scroll(); }
+                app.dirty = true;
+                continue;
+            }
             if e.kind == 0x403 {
                 delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
                 if delta > 0.0 && search.cursor + 1 < search.hits.len() { search.cursor += 1; app.dirty = true; }
@@ -1445,7 +1475,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 data := ui_window::input(e);
                 if marked {
                     if search.query.mark(&data.bytes) { search.clause = data.clause; }
-                } else { search.query.insert(&data.bytes); search.cursor = 0; }
+                } else { search.query.insert(&data.bytes); search.cursor = 0; pane = ui_motion::pane(); }
                 continue;
             }
             if search.query.marked().len() != 0 {
@@ -1760,9 +1790,16 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
                 if e.kind == 0x402 { reader.dragging = false; }
                 continue;
             }
+            if e.kind == 0x403 && e.finger != 0 && !team_pop.contains(w.pointer_pos().0.i64(), w.pointer_pos().1.i64()) {
+                rows_d := if drafts[draft].wheel(w.pointer_pos().0.i64(), w.pointer_pos().1.i64(), 0.0) { w.scrolled(&e, 22.0, true) } else { 0.0 };
+                if rows_d != 0.0 { _ := drafts[draft].wheel(w.pointer_pos().0.i64(), w.pointer_pos().1.i64(), rows_d); }
+                else if !drafts[draft].wheel(w.pointer_pos().0.i64(), w.pointer_pos().1.i64(), 0.0) { reader.finger(w, &e, &app.transcript); }
+                app.dirty = true;
+                continue;
+            }
             if e.kind == 0x403 {
                 // Wheel vertical delta overlays button.x; direction overlays button.y.
-                delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
+                delta := w.scrolled(&e, 40.0, true);
                 (mpx, mpy) := w.pointer_pos();
                 if team_pop.contains(mpx.i64(), mpy.i64()) {
                     if team_pop.wheel(delta) { app.dirty = true; }
@@ -2097,6 +2134,11 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             if e.code == 40 && app.online && app.cursor < app.rows.len() { opening = true; }
             app.dirty = true;
         }
+        if e.kind == 0x403 && e.finger != 0 {
+            if pane.finger(e.finger_y.f64(), e.finger, list_travel(app.rows.len(), 62, w.height), ui_window::ticks()) { w.stop_scroll(); }
+            app.dirty = true;
+            continue;
+        }
         if e.kind == 0x403 {
             delta := if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() };
             if delta > 0.0 && app.cursor + 1 < app.rows.len() { app.cursor += 1; last_hover_key = 0; app.dirty = true; }
@@ -2129,7 +2171,7 @@ fn browse(w: &mut ui_window::Window, app: &mut ui_sessions::Browser, store: &mut
             } else if Some(i) := ui_rows::hit(list, cx, cy) {
                 app.cursor = i;
                 app.dirty = true;
-                opening = app.online;
+                opening = app.online || ui_window::phone();
             }
         }
     }

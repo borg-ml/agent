@@ -502,6 +502,8 @@ impl Picker {
         false
     }
 
+    pub fn by_pixel(&self) -> bool { self.kind == .Model }
+
     pub fn wheel(&mut self, delta: f64) -> bool {
         if self.kind == .Model {
             if Some(m) := &self.menu {

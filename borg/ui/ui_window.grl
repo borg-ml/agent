@@ -5,6 +5,7 @@ use strings;
 use ffi_media;
 use ui_geometry;
 use ui_glass;
+use ui_motion;
 use ui_type;
 use ui_bidi;
 use ui_fonts;
@@ -62,6 +63,7 @@ extern "C" lib "grail_wl" fn gui_wl_reexec(restore_path: CPtr);
     extern "C" lib "grail_wl" fn gui_wl_origin_x(w: u64) -> f32;
     extern "C" lib "grail_wl" fn gui_wl_origin_y(w: u64) -> f32;
     extern "C" lib "grail_wl" fn gui_wl_below(w: u64) -> f32;
+    extern "C" lib "grail_wl" fn gui_wl_stop_scroll(w: u64);
     extern "C" lib "grail_wl" fn gui_wl_generation(w: u64) -> u32;
     extern "C" lib "grail_wl" fn gui_wl_take_resumed(w: u64) -> i32;
     extern "C" lib "grail_wl" fn gui_wl_take_link(w: u64, out: CMutPtr, cap: u64) -> u64;
@@ -267,7 +269,11 @@ $c pub struct Event {
     down: u8,
     pub repeat: u8,
     preedit_start: i32,
-    preedit_end: i32
+    preedit_end: i32,
+    // A phone's scroll (0x403): the finger's travel in logical pixels and its phase, 0 for a wheel.
+    pub finger_x: f32 = 0.0,
+    pub finger_y: f32 = 0.0,
+    pub finger: u8 = 0
 }
 
 $copy pub struct Preedit { pub start: u64 = 0, pub end: u64 = 0 }
@@ -288,7 +294,7 @@ fn translate_event(raw: &WlEvent) -> Event {
     mut e := Event {
         kind: 0, reserved: 0, timestamp: raw.timestamp_ns, window: 1,
         device: 0, code: 0, x: 0.0, y: 0.0, down: 0, repeat: 0,
-        preedit_start: raw.preedit_start, preedit_end: raw.preedit_end
+        preedit_start: raw.preedit_start, preedit_end: raw.preedit_end, ..
     };
     if raw.kind == 1 { e.kind = 0x100; }
     else if raw.kind == 2 { e.kind = 0x206; }
@@ -319,6 +325,18 @@ fn translate_event(raw: &WlEvent) -> Event {
         // Wayland dy > 0 scrolls down; borg_ui expects e.x = -delta (notches), e.y bits = direction (0).
         e.x = -raw.y / 15.0;
         e.y = f32::from_bits(0);
+        if phone() {
+            e.finger = if (raw.flags & 8) != 0 { ui_motion::FINGER_END } else if (raw.flags & 16) != 0 { ui_motion::FINGER_DRAG } else { ui_motion::FINGER_FLING };
+            e.finger_x = raw.x;
+            e.finger_y = raw.y;
+        }
+    } else if raw.kind == 12 {
+        // Two fingers: between them at x, y; `finger_x` is what they spread by.
+        e.kind = 0x404;
+        e.x = raw.x;
+        e.y = raw.y;
+        e.finger = if (raw.flags & 1) != 0 { ui_motion::FINGER_DRAG } else if (raw.flags & 2) != 0 { ui_motion::FINGER_END } else { 0 };
+        e.finger_x = f32::from_bits(raw.code);
     } else if raw.kind == 10 {
         e.kind = 0x20f;
     } else if raw.kind == 11 {
@@ -484,6 +502,7 @@ pub struct Window {
     stale: bool = false,
     editor: ui_geometry::Rect = ui_geometry::Rect { x: 0, y: 0, w: 0, h: 0 },
     keyboard_on: bool = false,
+    finger_rest: f64 = 0.0,
     access: ui_access::Bridge?,
     pub accessible: bool = false,
     contrast: bool = false,
@@ -837,6 +856,25 @@ impl Window {
 
     // A phone has no keys until its keyboard is up: a tap in the editor raises it and one
     // elsewhere puts it away.
+    // A scroll in units of `px` pixels for a list that moves by the pixel or, with `whole`, by the row.
+    pub fn scrolled(&mut self, e: &Event, px: f64, whole: bool) -> f64 {
+        if e.finger == 0 { return if e.y.to_bits() == 1 { e.x.f64() } else { -e.x.f64() }; }
+        if e.finger == ui_motion::FINGER_END { self.finger_rest = 0.0; return 0.0; }
+        self.finger_rest += e.finger_y.f64() / px;
+        n := if whole { self.finger_rest.trunc() } else { self.finger_rest };
+        self.finger_rest -= n;
+        n
+    }
+
+    pub fn stop_scroll(&self) { @if target.env != .host { unsafe { gui_wl_stop_scroll(self.wl); } } }
+
+    // Draws what follows `dy` logical pixels lower, to the screen's pixel. 0 ends it.
+    pub fn nudge(&self, dy: f64) {
+        @if target.env != .host {
+            unsafe { gui_vk_set_origin(self.vk, gui_wl_origin_x(self.wl), gui_wl_origin_y(self.wl) + (dy * self.scale).round().f32()); }
+        }
+    }
+
     pub fn tapped(&mut self, e: &Event) {
         @if target.env != .host {
             if e.kind != 0x401 { return; }
@@ -1543,7 +1581,7 @@ impl Window {
         mut rows := ffi_media::U32Out { val: 0 };
         unsafe {
             if ffi_media::borg_img_decode(bytes, &mut src) != 0 { return Image { .. }; }
-            rc := ffi_media::borg_img_fit(src, if large { 2560 } else { 1024 }, if large { 1600 } else { 480 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
+            rc := ffi_media::borg_img_fit(src, if !large { 1024 } else if phone() { 3072 } else { 2560 }, if !large { 480 } else if phone() { 3072 } else { 1600 }, 1, 1, .Box, &mut fit, &mut cols, &mut rows);
             ffi_media::borg_img_free(&mut src);
             if rc != 0 { return Image { .. }; }
             width := fit.width;
@@ -1594,6 +1632,35 @@ impl Window {
                 cx, cy, cw, ch, u0, v0, u1, v1, image.texture, 0xffffff, 1.0, 1, 1);
         }
         true
+    }
+
+    // An image at `zoom` times its fitted size, its middle (dx, dy) from the window's. Edge to edge.
+    pub fn fitted(&self, image: Image) -> (f64, f64) {
+        s := (self.width.f64() / image.width.f64().max(1.0)).min((self.height - 108).f64() / image.height.f64().max(1.0));
+        (image.width.f64() * s, image.height.f64() * s)
+    }
+
+    pub fn drawable(&self, image: Image) -> bool { image.texture != 0 }
+
+    pub fn zoomed(&self, image: Image, zoom: f64, dx: f64, dy: f64) {
+        if image.texture == 0 { return; }
+        (fw, fh) := self.fitted(image);
+        s := self.scale;
+        iw := fw * zoom * s;
+        ih := fh * zoom * s;
+        x := (self.width.f64() / 2.0 + dx) * s - iw / 2.0;
+        y := (self.height.f64() / 2.0 + dy) * s - ih / 2.0;
+        // Only the part in the window: a quad many windows wide loses precision.
+        x0 := x.max(-64.0 * s);
+        y0 := y.max(-96.0 * s);
+        x1 := (x + iw).min((self.width.f64() + 64.0) * s);
+        y1 := (y + ih).min((self.height.f64() + 96.0) * s);
+        if x1 <= x0 || y1 <= y0 { return; }
+        unsafe {
+            gui_vk_push_glyph(self.vk, self.layer, x0.f32(), y0.f32(), (x1 - x0).f32(), (y1 - y0).f32(),
+                (-64.0 * s).f32(), (-96.0 * s).f32(), ((self.width.f64() + 128.0) * s).f32(), ((self.height.f64() + 192.0) * s).f32(),
+                ((x0 - x) / iw).f32(), ((y0 - y) / ih).f32(), ((x1 - x) / iw).f32(), ((y1 - y) / ih).f32(), image.texture, 0xffffff, 1.0, 1, 0);
+        }
     }
 
     pub fn picture(&self, image: Image, x: i64, y: i64, width: i64, height: i64, bottom: i64) {
@@ -1765,7 +1832,7 @@ pub fn wait(ms: i32) -> Event? {
         rc := gui_wl_wait_event(wl, &mut raw, ms);
         if rc < 0 {
             return Some(Event { kind: 0x100, reserved: 0, timestamp: ticks(), window: 1,
-                device: 0, code: 0, x: 0.0, y: 0.0, down: 0, repeat: 0, preedit_start: 0, preedit_end: 0 });
+                device: 0, code: 0, x: 0.0, y: 0.0, down: 0, repeat: 0, preedit_start: 0, preedit_end: 0, .. });
         }
         if rc == 0 { return None; }
         Some(translate_event(&raw))

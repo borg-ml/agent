@@ -166,6 +166,7 @@ pub struct Browser {
     echo_after: u64 = 0,
     echo_until: u64 = 0,
     queued_texts: []string = [],
+    gone: []borg_types::Uuid = [],
     pub dict_state: u8 = 0,
     pub dict_enabled: bool = false,
     pub dict_ready: bool = false,
@@ -354,6 +355,7 @@ impl Browser {
             rows: []Row(), billing: "".to_string(), transcript: ui_transcript::Transcript::new(), error: "".to_string(), active: borg_types::Uuid::nil(),
             accounts: ui_accounts::new(), provider: "".to_string(), account_id: [0; 16], account_method: "".to_string(),
             account_buf: []u8(), account_total: 0, account_waiting: false, account_due: 0, account_deadline: 0, login_due: 0, .. };
+        if ui_window::phone() { _ := b.refresh(); }
         // Fast local IPC handshake burst (~2-5ms) so first frame paints already connected!
         for step in 20 {
             if !b.pump() { break; }
@@ -747,6 +749,14 @@ impl Browser {
         res := doc.get("result") ?? return;
         arr := res.as_array() ?? return;
         mut changed := false;
+        if ui_window::phone() {
+            // Kept from an earlier start, and deleted on the computer since.
+            mut there := []string();
+            for it in arr { if Some(v) := it.get("session_id") { if Some(t) := v.as_str() { there.push(t.to_string()); } } }
+            self.gone = [];
+            for r in &self.rows { mut found := false; name := r.id.format(); for h in &there { if h == name { found = true; break; } } if !found { self.gone.push(r.id); } }
+            if self.gone.len() > 0 { _ := self.refresh(); }
+        }
         for it in arr {
             sid_s := match it.get("session_id") { Some(v) => v.as_str() ?? "", None => "" };
             if sid_s.len() == 0 { continue; }
@@ -2385,7 +2395,7 @@ impl Browser {
     }
 
     pub fn resume(&mut self) -> bool {
-        if self.pending || !self.online || self.cursor >= self.rows.len() { return true; }
+        if self.pending || (!self.online && !ui_window::phone()) || self.cursor >= self.rows.len() { return true; }
         id := self.rows[self.cursor].id;
         if self.active.eq(&id) { return true; }
         self.images.reset();
@@ -2422,6 +2432,8 @@ impl Browser {
         self.echo = None;
         self.queued_texts = [];
         self.transcript.clear();
+        // What was here last time shows at once; the rest follows.
+        if ui_window::phone() { _ := self.transcript.load(c, &id); }
         self.team.clear();
         self.root_session = id;
         self.director_session = id;
@@ -2441,6 +2453,11 @@ impl Browser {
         true
     }
 
+    fn is_gone(&self, id: &borg_types::Uuid) -> bool {
+        for g in &self.gone { if g.eq(id) { return true; } }
+        false
+    }
+
     // Welcome streams summaries. Read the engine's ordered view once per batch.
     fn refresh(&mut self) -> bool {
         mut ptr: CPtr = CPtr::null();
@@ -2454,7 +2471,7 @@ impl Browser {
         prev_rows := mem::replace(&mut self.rows, []Row());
         self.cursor = 0;
         for row in &cached {
-            if row.archived != 0 || row.summary_len == 0 { continue; }
+            if row.archived != 0 || row.summary_len == 0 || self.is_gone(&borg_types::Uuid { bytes: row.session_id }) { continue; }
             data := unsafe { row.summary.to_vec<u8>(row.summary_len) };
             id := borg_types::Uuid { bytes: row.session_id };
             if Some(mut item) := summary(&data, id) {

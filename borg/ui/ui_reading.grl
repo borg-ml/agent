@@ -156,6 +156,9 @@ pub struct Reader {
     group_scrolls: []GroupScroll = [],
     group_boxes: []GroupBox = [],
     tool_scrolls: []GroupScroll = [],
+    rubber: ui_motion::Rubber = ui_motion::rubber(),
+    // Scrolled past an end since the last frame.
+    excess: f64 = 0.0,
     // The first messages held are close: time to fetch the ones before them.
     pub near_start: bool = false,
     tool_boxes: []ToolBox = [],
@@ -539,7 +542,8 @@ fn append_inner(rows: &mut []Row, w: &mut ui_window::Window, t: &ui_transcript::
             head_blk := t.view(grp_start).block_id;
             n_act := grp_end - grp_start;
             pos := idx - grp_start;
-            win_vis := n_act.min(ACTION_VIEWPORT_MAX);
+            // Lists do not scroll inside the page under a finger.
+            win_vis := if ui_window::phone() { n_act } else { n_act.min(ACTION_VIEWPORT_MAX) };
             max_off := n_act - win_vis;
             off := group_scroll_offset(scrolls, head_blk, max_off);
             grp_tag_head = head_blk;
@@ -1413,6 +1417,15 @@ fn append_inspector_prose(rows: &mut []Row, w: &mut ui_window::Window, block_id:
 impl Reader {
     pub fn interrupt(&mut self) { self.spring = ui_motion::rest(); }
 
+    // A finger's scroll. A tool's output box under it takes the movement first.
+    pub fn finger(&mut self, w: &ui_window::Window, e: &ui_window::Event, t: &ui_transcript::Transcript) {
+        now := ui_window::ticks();
+        dy := self.rubber.give(e.finger_y.f64(), e.finger, now);
+        if dy == 0.0 { return; }
+        (x, y) := w.pointer_pos();
+        _ := self.wheel_at(x.i64(), y.i64(), dy / 72.0, true, t);
+    }
+
     pub fn open_tool(&mut self, block_id: u64, running: bool) {
         if block_id == 0 { return; }
         if self.focused_tool == 0 {
@@ -1454,7 +1467,7 @@ impl Reader {
         true
     }
     pub fn moving(&self) -> bool {
-        self.spring.active()
+        self.spring.active() || self.rubber.active()
     }
 
     pub fn wheel_at(&mut self, x: i64, y: i64, delta: f64, reduced: bool, t: &ui_transcript::Transcript) -> bool {
@@ -1626,6 +1639,7 @@ impl Reader {
     }
 
     pub fn animate(&mut self) -> bool {
+        if self.rubber.relax(ui_window::ticks()) { return true; }
         if !self.spring.active() { return false; }
         now := ui_window::ticks();
         dt := (now - self.last).f64() / 1000000000.0;
@@ -1638,8 +1652,14 @@ impl Reader {
         total := delta + self.residual;
         whole := total.round().i64();
         self.residual = total - whole.f64();
-        if whole == 0 { return false; }
-        if self.follow && whole > 0 { self.interrupt(); return false; }
+        if self.follow && total > 0.0 {
+            // Already at the end.
+            self.residual = 0.0;
+            self.excess += total;
+            self.interrupt();
+            return ui_window::phone();
+        }
+        if whole == 0 { return ui_window::phone() && delta != 0.0; }
         self.px_delta += whole;
         true
     }
@@ -1959,6 +1979,8 @@ impl Reader {
                     for r in batch { previous.push(r); }
                     batch = previous;
                 } else {
+                    self.excess += p.f64();
+                    self.residual = 0.0;
                     p = 0;
                     self.interrupt();
                     break;
@@ -3013,6 +3035,12 @@ impl Reader {
         // Single continuous transcript pass from y=12..bottom so content runs seamlessly behind the
         // Liquid Glass header lip (visible curved refraction + smooth edge dissolve y=54..72!)
         // while keeping bottom card borders completely unclipped above the composer UI.
+        if ui_window::phone() {
+            if self.rubber.pull(self.excess) { w.stop_scroll(); }
+            self.excess = 0.0;
+            if self.follow && self.residual > 0.0 { self.residual = 0.0; }
+            w.nudge(self.rubber.over - self.residual);
+        }
         w.clip_rows(0, bottom.max(1));
 
         // Pass 1: Track bounded scrollable action boxes (spanning expanded & Pi-stream rows too) & draw subtle Code/Output surfaces
@@ -3385,6 +3413,7 @@ impl Reader {
             }
         }
         w.set_text_alpha(1.0);
+        if ui_window::phone() { w.nudge(0.0); }
         w.unclip();
 
         // Interactive right-edge scrollbar track & draggable thumb when transcript overflows
