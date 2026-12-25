@@ -27316,7 +27316,23 @@ fn active_billing_label(provider: &[u8], lanes: &json::Value) -> string {
     "".to_string()
 }
 
-// The local time's offset from UTC (`$TZ`, else /etc/localtime), for quota reset times.
+@if target.os == .windows {
+    $c struct FileTime { low: u32, high: u32 }
+    extern "C" lib "kernel32" fn GetSystemTimeAsFileTime(out: &mut FileTime);
+    extern "C" lib "kernel32" fn FileTimeToLocalFileTime(utc: &mut FileTime, out: &mut FileTime) -> i32;
+    // Windows has no /etc/localtime. Both times count 100 ns units.
+    fn system_offset_s() -> i64 {
+        mut utc := FileTime { low: 0, high: 0 };
+        mut here := FileTime { low: 0, high: 0 };
+        unsafe {
+            GetSystemTimeAsFileTime(&mut utc);
+            if FileTimeToLocalFileTime(&mut utc, &mut here) == 0 { return 0; }
+        }
+        ((here.high.i64() - utc.high.i64()) * 4294967296 + here.low.i64() - utc.low.i64()) / 10000000
+    }
+}
+
+// The local time's offset from UTC (`$TZ`, else the system's zone), for quota reset times.
 fn utc_offset_s() -> i64 {
     now := (wall_ms() / 1000).i64();
     zone := env_or(b"TZ");
@@ -27329,9 +27345,13 @@ fn utc_offset_s() -> i64 {
             return z.offset_at(now);
         }
     }
-    raw := read_file(b"/etc/localtime") ?? return 0;
-    z := tz::parse(&raw) ?? return 0;
-    z.offset_at(now)
+    @if target.os == .windows {
+        return system_offset_s();
+    } else {
+        raw := read_file(b"/etc/localtime") ?? return 0;
+        z := tz::parse(&raw) ?? return 0;
+        return z.offset_at(now);
+    }
 }
 
 fn clone_custom(cp: &borg_config::CustomProvider) -> borg_config::CustomProvider {
