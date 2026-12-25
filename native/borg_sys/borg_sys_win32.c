@@ -99,7 +99,8 @@ uint32_t borg_sys_abi_version(void) { return BORG_SYS_ABI_VERSION; }
 static int is_socket(BorgFd fd) {
     if (fd <= 2) return 0;
     int type = 0, len = sizeof(type);
-    return getsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_TYPE, (char *)&type, &len) == 0;
+    return getsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_TYPE, (char *)&type, &len) == 0 &&
+           !GetNamedPipeInfo(H(fd), NULL, NULL, NULL, NULL); /* a reused handle: see borg_libc_win32.c */
 }
 
 int borg_fd_close(BorgFd fd) {

@@ -277,9 +277,12 @@ static HANDLE handle(int fd) {
     if ((unsigned)fd < 3) return GetStdHandle(STD_INPUT_HANDLE - (DWORD)fd);
     return (HANDLE)(intptr_t)fd;
 }
+/* Winsock can still answer for a socket whose handle was closed and given to a
+ * pipe. Ask the pipe itself before treating it as a socket. */
 static int is_socket(int fd) {
     int type, len = sizeof(type);
-    return fd > 2 && !getsockopt(SOCK(fd), SOL_SOCKET, SO_TYPE, (char *)&type, &len);
+    return fd > 2 && !getsockopt(SOCK(fd), SOL_SOCKET, SO_TYPE, (char *)&type, &len) &&
+           !GetNamedPipeInfo((HANDLE)(intptr_t)fd, NULL, NULL, NULL, NULL);
 }
 
 POSIX(close);
