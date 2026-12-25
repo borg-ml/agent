@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.12)
+## Unreleased (since 0.29.0)
+
+## 0.29.0 (2026-12-25)
 
 - `search_files` now runs on its own cancellable worker thread with a 30s timeout so a massive directory search never freezes `borgd` or blocks turn cancellation/steering (#8).
 - Windows fixes: load Segoe UI Symbol for ticks and status glyphs (#6), report local UTC offset via `FileTimeToLocalFileTime` (#7), open OAuth/external links with `rundll32 url.dll,FileProtocolHandler` instead of Explorer (#9), fix Claude named login lock paths and `net_tunnel` connections for logins/usage checks (#10), and accept drag-and-drop files when the window is unfocused (#11).
