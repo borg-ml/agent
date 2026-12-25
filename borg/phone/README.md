@@ -1,5 +1,8 @@
 # Borg on phones
 
+The latest Android build: <https://github.com/borg-ml/agent/releases/download/android/borg-android.apk>.
+`android/publish.sh FILE.apk` replaces it.
+
 The Android and iOS apps are the desktop GUI (`borg/ui`) as a library, with a remote connection
 instead of the local socket and a screen to pair (`ui_pair`). `client_host` keeps the pairing,
 `client_link` is the transport the TUI and desktop share, and grail-ui has the window layers

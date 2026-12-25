@@ -72,6 +72,8 @@ cp "$here/icon.png" "$work/res/mipmap-xxxhdpi/icon.png"
 "$tools/d8" --release --lib "$jar" --min-api 30 --output "$stage" "$work"/classes/ml/grail/ui/*.class
 (cd "$stage" && zip -qr "$work/unaligned.apk" classes.dex lib)
 "$tools/zipalign" -f -P 16 4 "$work/unaligned.apk" "$out"
+own=$HOME/.local/share/borg-android/app-key.jks # the published app's, where there is one
+[[ -n ${BORG_KEYSTORE:-} || ! -f $own ]] || BORG_KEYSTORE=$own
 key=${BORG_KEYSTORE:-$work/debug.jks}; pass=${BORG_KEYSTORE_PASS:-android}
 if [[ -z ${BORG_KEYSTORE:-} && ! -f $key ]]; then
     "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$key" -storepass "$pass" -alias borg -keyalg RSA -dname CN=borg-debug -validity 10000 2>/dev/null
