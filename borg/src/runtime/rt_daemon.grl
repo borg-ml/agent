@@ -2837,8 +2837,12 @@ pub struct Daemon {
     // so warm and per-session `agy acp` processes do not keep using a cached previous account.
     acp_auth_gen: u64,
     acp_auth_sig: string,
-    // The Google account agy is signed in to, as last asked.
-    gemini_account: string?,
+    // The Google accounts agy can run as, the one new turns use, and the home folder of a sign-in
+    // under way. The user's own agy login has the home "".
+    gemini_logins: []GeminiLogin,
+    gemini_home: string,
+    gemini_pending: string,
+    gemini_reads: []GeminiRead,
     gemini_asked_ms: u64,
     // Non-blocking child process reaper, async `agent_mcp.call` cells, and paired-peer remote execs.
     reaping: []ReapingProc,
@@ -2887,6 +2891,14 @@ struct WarmAcp {
     skills_sig: string,
     started_ms: u64
 }
+
+struct GeminiLogin { home: string, email: string }
+
+struct GeminiRead { home: string, email: string, child: prov_router::Child, deadline_ms: u64 }
+
+// Makes the home an extra Google account runs in: the user's own by links, but for what holds agy's
+// login, so commands agy runs still find their files.
+const GEMINI_HOME_SCRIPT: &static str = "umask 077; mkdir -p \"$1/.gemini\" \"$1/.config\"; for f in \"$HOME\"/.[!.]* \"$HOME\"/* \"$HOME\"/.config/*; do case \"$f\" in \"$HOME/.gemini\"|\"$HOME/.config\"|\"$HOME/.config/antigravity\") continue;; esac; t=\"$1${f#\"$HOME\"}\"; [ -e \"$f\" ] && [ ! -e \"$t\" ] && ln -sn \"$f\" \"$t\"; done; [ -e \"$1/.gemini/config\" ] || ln -sn \"$HOME/.gemini/config\" \"$1/.gemini/config\"; true";
 
 struct LoginSpent {
     lane: string,
@@ -3540,7 +3552,10 @@ impl Daemon {
             warm_acp_pending_full: false,
             acp_auth_gen: 1,
             acp_auth_sig: "".to_string(),
-            gemini_account: None,
+            gemini_logins: []GeminiLogin(),
+            gemini_home: "".to_string(),
+            gemini_pending: "".to_string(),
+            gemini_reads: []GeminiRead(),
             gemini_asked_ms: 0,
             reaping: []ReapingProc(),
             mcp_cells: []PendingMcpCell(),
@@ -3562,6 +3577,16 @@ impl Daemon {
             boot_resume_end: 0
         };
         d.init_self_update();
+        // A chosen extra account stands from the first turn; agy itself is only asked when needed.
+        chosen := (fs::read(f"{d.gemini_dir()}/active".bytes()) ?? []u8()).trim().to_vec();
+        if chosen.len() > 0 {
+            if Ok(entries) := fs::read_dir(d.gemini_dir().bytes()) {
+                for e in entries {
+                    home := e.path.to_text_lossy();
+                    if (fs::read(f"{home}/account".bytes()) ?? []u8()).trim() == chosen { d.gemini_home = home; }
+                }
+            }
+        }
         d.acp_auth_sig = d.antigravity_auth_sig();
         match d.boot() {
             Err(e) => {
@@ -5360,6 +5385,7 @@ impl Daemon {
                 timeout = timeout.min(wait);
             }
         }
+        if self.gemini_reads.len() > 0 { timeout = timeout.min(100); }
         for q in &self.quota_reads {
             fd := q.stream.poll_fd();
             if fd >= 0 { fds.push(fd); ev.push(q.stream.poll_events()); }
@@ -5403,6 +5429,7 @@ impl Daemon {
         self.step_warm_acp();
         self.step_cache_warming();
         self.step_quota_reads();
+        self.step_gemini_usage();
         self.step_bg_compactions();
         self.step_usage_limit_resumes();
         self.step_bg_shells();
@@ -11215,6 +11242,9 @@ impl Daemon {
         is_quota := prov_router::quota_exhausted(code);
         is_rate_limit := (code == b"rate_limit_error") || (code == b"rate_limit_exceeded") || (code == b"http_429");
         if !acp && (is_quota || is_rate_limit) && self.switch_spent_login(si, why, retry_after_secs, is_quota) {
+            return;
+        }
+        if acp && is_quota && self.switch_spent_gemini(si, why, retry_after_secs) {
             return;
         }
         // A content refusal is the answer, not a fault of the model to route around.
@@ -19176,12 +19206,198 @@ impl Daemon {
         "".to_string()
     }
 
-    // Asks agy who is signed in, at most once a minute.
+    fn gemini_dir(&self) -> string { f"{self.cfg.data_dir}/gemini" }
+
+    // Lists the Google accounts, at most once a minute.
     fn ask_gemini_account(&mut self) {
         now := mono_ms();
         if (self.gemini_asked_ms != 0) && (now < self.gemini_asked_ms + 60000) { return; }
         self.gemini_asked_ms = now;
-        self.gemini_account = prov_login::antigravity_account();
+        mut logins := []GeminiLogin();
+        if Some(email) := prov_login::antigravity_account("") { logins.push(GeminiLogin { home: "".to_string(), email }); }
+        dir := self.gemini_dir();
+        if Ok(entries) := fs::read_dir(dir.bytes()) {
+            for e in entries {
+                home := e.path.to_text_lossy();
+                email := (fs::read(f"{home}/account".bytes()) ?? continue).trim().to_text_lossy();
+                if email.len() > 0 { logins.push(GeminiLogin { home, email }); }
+            }
+        }
+        self.gemini_logins = logins;
+        chosen := (fs::read(f"{dir}/active".bytes()) ?? []u8()).trim().to_text_lossy();
+        mut home := if self.gemini_logins.len() > 0 { self.gemini_logins[0].home.to_string() } else { "".to_string() };
+        for l in &self.gemini_logins { if l.email == chosen { home = l.home.to_string(); break; } }
+        self.gemini_home = home;
+    }
+
+    fn gemini_email(&self) -> string {
+        for l in &self.gemini_logins { if l.home == self.gemini_home { return l.email.to_string(); } }
+        "".to_string()
+    }
+
+    // New turns run as this account. Its conversations are its own, so sessions replay theirs.
+    fn use_gemini_login(&mut self, email: &[u8]) -> bool {
+        mut home: string? = None;
+        for l in &self.gemini_logins { if l.email.bytes() == email { home = Some(l.home.to_string()); } }
+        next := home ?? return false;
+        fs::create_dir_all(self.gemini_dir().bytes()) ?? ();
+        fs::write(f"{self.gemini_dir()}/active".bytes(), email) ?? ();
+        if next == self.gemini_home { return true; }
+        self.gemini_home = next;
+        self.refresh_acp_auth(true);
+        for si in self.sessions.len() {
+            if self.is_acp(si) && !self.is_muse(si) { self.clear_acp_resume(si); }
+        }
+        gid := prov_auth::lane_id(.Gemini);
+        if Some(ui) := self.find_usage_idx(gid.bytes(), email) {
+            (data, at) := (prov_types::json_clone(&self.usage[ui].data), self.usage[ui].fetched_ms);
+            self.record_usage_ok(gid.bytes(), b"", data, at);
+        }
+        true
+    }
+
+    // Where a sign-in goes: agy's own login when it has none, a home of its own for one more.
+    fn begin_gemini_login(&mut self) {
+        self.drop_gemini_pending();
+        self.gemini_asked_ms = 0;
+        self.ask_gemini_account();
+        mut own := false;
+        for l in &self.gemini_logins { if l.home.len() == 0 { own = true; } }
+        if own {
+            home := f"{self.gemini_dir()}/{prov_auth::now_ms()}";
+            process::run(&[]([]u8)[b"sh".to_vec(), b"-c".to_vec(), GEMINI_HOME_SCRIPT.bytes().to_vec(), b"sh".to_vec(), home.bytes().to_vec()]).ignore();
+            self.gemini_pending = home;
+        }
+        self.login.gemini_home = self.gemini_pending.to_string();
+    }
+
+    fn drop_gemini_home(&self, home: &str) {
+        // Links inside go, not what they lead to.
+        if home.bytes().starts_with(f"{self.gemini_dir()}/".bytes()) {
+            process::run(&[]([]u8)[b"rm".to_vec(), b"-rf".to_vec(), b"--".to_vec(), home.bytes().to_vec()]).ignore();
+        }
+    }
+
+    fn drop_gemini_pending(&mut self) {
+        home := mem::replace(&mut self.gemini_pending, "".to_string());
+        if home.len() > 0 { self.drop_gemini_home(&home); }
+    }
+
+    // A finished sign-in: names its account, replaces an older login of the same one, and uses it.
+    fn finish_gemini_login(&mut self) {
+        home := mem::replace(&mut self.gemini_pending, "".to_string());
+        mut email := prov_login::antigravity_account(&home) ?? "".to_string();
+        if home.len() > 0 {
+            mut own := false;
+            mut old := []string();
+            for l in &self.gemini_logins {
+                if l.email == email { if l.home.len() == 0 { own = true; } else { old.push(l.home.to_string()); } }
+            }
+            if own || (email.len() == 0) { self.drop_gemini_home(&home); }
+            else {
+                fs::write(f"{home}/account".bytes(), email.bytes()) ?? ();
+                for o in &old { self.drop_gemini_home(o); }
+            }
+        }
+        self.gemini_asked_ms = 0;
+        self.ask_gemini_account();
+        if email.len() > 0 { _ := self.use_gemini_login(email.bytes()); }
+        self.refresh_acp_auth(true);
+    }
+
+    fn remove_gemini_login(&mut self, email: &[u8]) -> DaemonError!() {
+        mut found: string? = None;
+        for l in &self.gemini_logins { if l.email.bytes() == email { found = Some(l.home.to_string()); } }
+        Some(home) := found else { return derr(b"That Google account is not signed in"); };
+        if home.len() == 0 { return derr(b"This is agy's own login. Run `agy logout` in a terminal to remove it."); }
+        self.drop_gemini_home(&home);
+        self.gemini_asked_ms = 0;
+        was := home == self.gemini_home;
+        self.ask_gemini_account();
+        if was { self.refresh_acp_auth(true); }
+        ()
+    }
+
+    // Reads every account's limits in the background; one read takes seconds.
+    fn read_gemini_usage(&mut self) {
+        now := prov_auth::now_ms();
+        gid := prov_auth::lane_id(.Gemini);
+        if self.gemini_reads.len() > 0 { return; }
+        for l in &self.gemini_logins {
+            if Some(i) := self.find_usage_idx(gid.bytes(), l.email.bytes()) {
+                if now < self.usage[i].attempted_ms + 60000 { continue; }
+            }
+            child := prov_login::start_antigravity_usage(&l.home) ?? continue;
+            self.gemini_reads.push(GeminiRead { home: l.home.to_string(), email: l.email.to_string(), child, deadline_ms: mono_ms() + 10000 });
+        }
+    }
+
+    fn step_gemini_usage(&mut self) {
+        mut i := self.gemini_reads.len();
+        while i > 0 {
+            i -= 1;
+            exit := self.gemini_reads[i].child.poll_exit();
+            mut doc: json::Value? = None;
+            loop {
+                got := self.gemini_reads[i].child.read_line_nowait() ?? None;
+                Some(line) := got else { break; };
+                doc = prov_login::antigravity_usage_line(line.bytes());
+                if doc.is_some() { break; }
+            }
+            ended := exit.is_some() || (mono_ms() >= self.gemini_reads[i].deadline_ms);
+            if doc.is_none() && !ended { continue; }
+            mut r := self.gemini_reads.remove(i);
+            r.child.close(100);
+            gid := prov_auth::lane_id(.Gemini);
+            now := prov_auth::now_ms();
+            active := r.home == self.gemini_home;
+            match doc {
+                Some(v) => {
+                    norm := normalize_usage(gid.bytes(), &v, now);
+                    if active { self.record_usage_ok(gid.bytes(), b"", prov_types::json_clone(&norm), now); }
+                    self.record_usage_ok(gid.bytes(), r.email.bytes(), norm, now);
+                },
+                None => {
+                    self.record_usage_err(gid.bytes(), r.email.bytes(), b"Limits unavailable; sign in to this account again", now);
+                }
+            }
+        }
+    }
+
+    // A spent Gemini limit moves the turn to another Google account before the fallback chain.
+    fn switch_spent_gemini(&mut self, si: u64, why: &[u8], retry_after_secs: u64) -> bool {
+        if self.is_muse(si) { return false; }
+        auth := self.auth() ?? return false;
+        if auth.account_strategy(.Gemini) == .Manual { return false; }
+        self.ask_gemini_account();
+        now := prov_auth::now_ms();
+        gid := prov_auth::lane_id(.Gemini).to_string();
+        spent := self.gemini_email();
+        mut kept := []LoginSpent();
+        for l in mem::replace(&mut self.login_spent, []LoginSpent()) {
+            if (l.until_ms > now) && !((l.lane == gid) && (l.account == spent)) { kept.push(l); }
+        }
+        wait_s := if retry_after_secs > 0 { retry_after_secs.min(604800) } else { 3600 };
+        kept.push(LoginSpent { lane: gid.to_string(), account: spent.to_string(), until_ms: now + wait_s * 1000 });
+        self.login_spent = kept;
+        mut next := "".to_string();
+        for l in &self.gemini_logins {
+            mut free := l.email != spent;
+            for p in &self.login_spent { if (p.lane == gid) && (p.account == l.email) { free = false; } }
+            if free { next = l.email.to_string(); break; }
+        }
+        if next.len() == 0 { return false; }
+        self.drop_step(si);
+        if self.sessions[si].acp.len() > 0 {
+            mut proc := self.sessions[si].acp.remove(0);
+            self.close_acp_async(&mut proc);
+        }
+        if !self.use_gemini_login(next.bytes()) { return false; }
+        self.reset_session_route(si);
+        turn := self.sessions[si].turn.id;
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"Gemini login {spent} is out of quota ({why.to_text_lossy()}); continuing this turn on {next}".bytes(), b"login_switch");
+        self.handoff_turn_to_acp(si, b"", &[]prov_types::ContentPart(), true);
+        true
     }
 
     // Detects Antigravity/Gemini credential changes (or forces invalidation after `login.start`
@@ -19278,7 +19494,7 @@ impl Daemon {
             }
         }
         argv := self.acp_argv(full);
-        mut proc := match prov_router::spawn_acp(&argv, target_cwd.bytes(), prov_acp::antigravity()) {
+        mut proc := match prov_router::spawn_acp(&argv, target_cwd.bytes(), prov_acp::antigravity(), prov_login::antigravity_env(&self.gemini_home)) {
             Ok(p) => p,
             Err(e) => {
                 self.warm_acp_unavailable = true;
@@ -20139,7 +20355,7 @@ impl Daemon {
                 } else {
                     argv = self.acp_argv(full);
                 }
-                mut proc := match prov_router::spawn_acp(&argv, &cwd, vendor) {
+                mut proc := match prov_router::spawn_acp(&argv, &cwd, vendor, prov_login::antigravity_env(if self.is_muse(si) { "" } else { &self.gemini_home })) {
                     Ok(p) => p,
                     Err(e) => {
                         return derr(f"ACP agent: {e.message}".bytes());
@@ -23663,9 +23879,7 @@ impl Daemon {
             if jget_str(&v, b"type") == "succeeded" {
                 if Some(lane) := prov_auth::parse_lane(self.login_lane.bytes()) {
                     if lane == .Gemini {
-                        self.refresh_acp_auth(true);
-                        self.gemini_asked_ms = 0;
-                        self.ask_gemini_account();
+                        self.finish_gemini_login();
                     }
                     name := if self.login_account.len() == 0 { "default".to_string() } else { self.login_account.bytes().to_text_lossy() };
                     self.forget_limits(lane, name.bytes());
@@ -24151,11 +24365,12 @@ impl Daemon {
                             accounts.push(jobj(am));
                         }
                     }
-                    if (id == "google") && (accounts.len() == 0) {
-                        if Some(who) := &self.gemini_account {
-                            mut am := []json::Member[jm("kind", jstr(b"subscription")), jm("name", jstr(who.bytes())), jm("active", jbool(true))];
+                    if id == "google" {
+                        for l in &self.gemini_logins {
+                            mut am := []json::Member[jm("kind", jstr(b"subscription")), jm("name", jstr(l.email.bytes())), jm("active", jbool(l.home == self.gemini_home))];
+                            for r in &self.gemini_reads { if r.home == l.home { am.push(jm("reading_usage", jbool(true))); } }
                             for u in &self.usage {
-                                if (u.lane == id) && (u.account.len() == 0) {
+                                if (u.lane == id) && (u.account == l.email) {
                                     am.push(jm("usage", prov_types::json_clone(&u.data)));
                                     am.push(jm("usage_fetched_ms", jint(u.fetched_ms)));
                                     if u.error.len() > 0 { am.push(jm("stale_error", jstr(u.error.bytes()))); }
@@ -24214,7 +24429,7 @@ impl Daemon {
             Ok(a) => []json::Member[jm("lanes", self.lanes_json(&a)), jm("custom_providers", self.custom_providers_json(&a))],
             Err(e) => []json::Member[jm("lanes", json::Value::Array([]json::Value())), jm("custom_providers", json::Value::Array([]json::Value())), jm("error", jstr(e.message.bytes()))]
         };
-        ms.push(jm("usage_pending", jbool(self.quota_reads.len() > 0)));
+        ms.push(jm("usage_pending", jbool((self.quota_reads.len() > 0) || (self.gemini_reads.len() > 0))));
         if Some(r) := report {
             ms.push(jm("report", r));
         }
@@ -25087,6 +25302,11 @@ impl Daemon {
         } else if prov_auth::key_registry(lane, .Subscription).len() == 0 && (method == b"accounts.add_key") {
             kind = .ApiKey;
         }
+        if (lane == .Gemini) && (method == b"accounts.switch") {
+            if !self.use_gemini_login(account.bytes()) { return derr(b"That Google account is not signed in"); }
+            return ();
+        }
+        if (lane == .Gemini) && (method == b"accounts.remove") { return self.remove_gemini_login(account.bytes()); }
         if method == b"accounts.switch" {
             return auth_ok(auth.switch_account(lane, kind, account.bytes(), now));
         }
@@ -25309,7 +25529,7 @@ impl Daemon {
                     }
                 }
             }
-            fetched := prov_login::fetch_antigravity_usage();
+            fetched := prov_login::fetch_antigravity_usage(&self.gemini_home);
             match fetched {
                 Ok(data) => {
                     norm := normalize_usage(id.bytes(), &data, now);
@@ -26199,6 +26419,7 @@ impl Daemon {
         if method == b"login.start" {
             lane := jget_str(params, b"lane");
             account := jget_str(params, b"account");
+            if prov_auth::parse_lane(lane.bytes()) == Some(prov_auth::Lane::Gemini) { self.begin_gemini_login(); }
             events := match self.login.start(lane.bytes(), account.bytes(), now) {
                 Ok(ev) => ev,
                 Err(e) => {
@@ -26230,6 +26451,7 @@ impl Daemon {
         if method == b"login.cancel" {
             if self.login.active_lane().len() > 0 {
                 self.login.cancel();
+                self.drop_gemini_pending();
                 self.login_events.push(jobj([]json::Member[jm("type", jstr(b"cancelled")), jm("text", jstr(b"Sign-in cancelled."))]));
             }
             return jobj([]json::Member[jm("ok", jbool(true))]);
@@ -26238,9 +26460,7 @@ impl Daemon {
             if jget_bool(params, b"compare") {
                 // Gemini has one CLI login rather than named HTTP subscriptions.
                 self.ask_gemini_account();
-                if self.quota_reads.len() == 0 && self.gemini_account.is_some() {
-                    self.fetch_usage(b"gemini", b"", false) ?? ();
-                }
+                self.read_gemini_usage();
                 self.compare_quota()?;
                 return self.accounts_json();
             }
@@ -26713,6 +26933,7 @@ impl Daemon {
             rp := self.reaping.remove(0);
             tool_builtins::terminate(&rp.proc, 200);
         }
+        for r in &mut self.gemini_reads { r.child.close(100); }
         for q in &mut self.quota_reads { q.stream.close(); }
         self.http_pool.close();
         while self.cua.len() > 0 {

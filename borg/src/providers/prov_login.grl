@@ -963,11 +963,27 @@ pub fn fetch_opencode_go_usage(api_key: &[u8], base: &[u8]) -> prov_auth::AuthEr
     json_answer(fetch("GET", &url, go_headers(api_key), "", "OpenCode Go usage")?, "OpenCode Go usage")
 }
 
+// What `agy` runs with. API keys go, so the subscription login answers. `agy` holds one login per
+// home folder and prefers the system keyring over it, so a further account has a home of its own and
+// no keyring in reach; "" is the user's own login.
+pub fn antigravity_env(home: &str) -> ([]string, []string) {
+    mut keys := []string["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string()];
+    mut vals := []string["".to_string(), "".to_string()];
+    if home.len() > 0 {
+        keys.push("HOME".to_string());
+        vals.push(home.to_string());
+        keys.push("XDG_CONFIG_HOME".to_string());
+        vals.push(f"{home}/.config");
+        keys.push("DBUS_SESSION_BUS_ADDRESS".to_string());
+        vals.push("unix:path=/dev/null".to_string());
+    }
+    (keys, vals)
+}
+
 // The Google account `agy` is signed in to, or None.
-pub fn antigravity_account() -> string? {
+pub fn antigravity_account(home: &str) -> string? {
     argv := []string["agy".to_string(), "login".to_string(), "--status".to_string()];
-    keys := []string["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string()];
-    vals := []string["".to_string(), "".to_string()];
+    (keys, vals) := antigravity_env(home);
     mut child := prov_router::spawn_child_env(&argv, "", &keys, &vals) ?? return None;
     deadline := host::now_ms() + 3000;
     mut who: string? = None;
@@ -990,60 +1006,40 @@ pub fn antigravity_account() -> string? {
 
 // Gemini quota from the official Antigravity CLI (`agy usage --json`), read within 10 s with
 // API keys removed so the subscription login answers.
-pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
-    unavailable := "Antigravity usage is unavailable; run agy login on this host";
-    mut argv := []string();
-    argv.push("agy".to_string());
-    argv.push("usage".to_string());
-    argv.push("--json".to_string());
-    mut keys := []string();
-    keys.push("GEMINI_API_KEY".to_string());
-    keys.push("GOOGLE_API_KEY".to_string());
-    mut vals := []string();
-    vals.push("".to_string());
-    vals.push("".to_string());
-    mut child := match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
+pub fn start_antigravity_usage(home: &str) -> prov_auth::AuthError!prov_router::Child {
+    argv := []string["agy".to_string(), "usage".to_string(), "--json".to_string()];
+    (keys, vals) := antigravity_env(home);
+    match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
         Ok(c) => c,
-        Err(e) => {
-            return prov_auth::AuthError::Io("start agy; install the official Antigravity CLI".to_string());
-        }
-    };
+        Err(_) => { return prov_auth::AuthError::Io("start agy; install the official Antigravity CLI".to_string()); }
+    }
+}
+
+// One line of its output: the report, or None for anything else.
+pub fn antigravity_usage_line(line: &[u8]) -> json::Value? {
+    v := prov_types::parse_json(line.trim())?;
+    cmd := v.get("command")?;
+    if (prov_types::text_of(&v, "status") != "SUCCESS") || (prov_types::text_of(cmd, "name") != "usage") { return None; }
+    Some(v)
+}
+
+pub fn fetch_antigravity_usage(home: &str) -> prov_auth::AuthError!json::Value {
+    mut child := start_antigravity_usage(home)?;
     deadline := host::now_ms() + 10000;
     mut doc: json::Value? = None;
     while doc.is_none() {
         now := host::now_ms();
-        if now >= deadline {
-            break;
-        }
+        if now >= deadline { break; }
         match child.read_line(deadline - now) {
-            Ok(line) => {
-                if Some(v) := prov_types::parse_json(line.bytes().trim()) {
-                    if prov_types::is_object(&v) {
-                        doc = Some(v);
-                    }
-                }
-            },
-            Err(e) => {
-                break;
-            }
+            Ok(line) => { doc = antigravity_usage_line(line.bytes()); },
+            Err(_) => { break; }
         }
     }
-    code := child.close(2000);
-    Some(v) := doc else {
-        return prov_auth::AuthError::Io(unavailable.to_string());
-    };
-    if (code != 0) && (code != -1) {
-        return prov_auth::AuthError::Io(unavailable.to_string());
+    child.close(2000);
+    match doc {
+        Some(v) => v,
+        None => { return prov_auth::AuthError::Io("Antigravity usage is unavailable; sign in to Gemini again".to_string()); }
     }
-    mut name := "".to_string();
-    if Some(cmd) := v.get("command") {
-        name = prov_types::text_of(cmd, "name");
-    }
-    if (prov_types::text_of(&v, "status").bytes() != "SUCCESS".bytes())
-        || (name.bytes() != "usage".bytes()) {
-        return prov_auth::AuthError::Io(unavailable.to_string());
-    }
-    v
 }
 
 // Muse quota from the Muse CLI (`muse usage --json`), read within 10 s.
@@ -1296,22 +1292,13 @@ fn vendor_login_argv(lane: prov_auth::Lane) -> ([]string)? {
     Some(argv)
 }
 
-fn begin_vendor_login(lane: prov_auth::Lane) -> prov_auth::AuthError!VendorCliLogin {
+fn begin_vendor_login(lane: prov_auth::Lane, gemini_home: &str) -> prov_auth::AuthError!VendorCliLogin {
     Some(argv) := vendor_login_argv(lane) else {
         return prov_auth::AuthError::Invalid(
             f"{prov_auth::lane_label(lane)} is not signed in through its CLI"
         );
     };
-    // Antigravity must sign in to the subscription, never pick up an API key from the
-    // environment.
-    mut keys := []string();
-    mut vals := []string();
-    if lane == .Gemini {
-        keys.push("GEMINI_API_KEY".to_string());
-        keys.push("GOOGLE_API_KEY".to_string());
-        vals.push("".to_string());
-        vals.push("".to_string());
-    }
+    (keys, vals) := if lane == .Gemini { antigravity_env(gemini_home) } else { ([]string(), []string()) };
     match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
         Ok(c) => {
             return VendorCliLogin { lane, child: c };
@@ -1434,6 +1421,8 @@ fn connected(what: &[u8], account: &[u8]) -> LoginEvent {
 // Runs at most one sign-in. `start` begins one, `poll` advances it with the current time,
 // `submit_code` takes text the user pasted, `cancel` abandons it; each answers the events to show.
 pub struct LoginManager {
+    // The home a Gemini sign-in is saved in, "" for the user's own.
+    pub gemini_home: string,
     env: prov_auth::EnvVars,
     base: string,
     active: Active,
@@ -1443,7 +1432,7 @@ pub struct LoginManager {
 impl LoginManager {
     // `base` rebases every endpoint ("" = production).
     pub fn new(env: prov_auth::EnvVars, base: &[u8]) -> LoginManager {
-        LoginManager { env, base: base.to_text_lossy(), active: .Idle, lane: .Claude }
+        LoginManager { gemini_home: "".to_string(), env, base: base.to_text_lossy(), active: .Idle, lane: .Claude }
     }
 
     fn auth(&self) -> prov_auth::AuthError!prov_auth::AuthManager {
@@ -1521,7 +1510,7 @@ impl LoginManager {
                 self.active = .MistralVibe(login);
             },
             .Gemini | .Grok | .Muse => {
-                login := begin_vendor_login(lane)?;
+                login := begin_vendor_login(lane, &self.gemini_home)?;
                 events.push(
                     status(
                         &f"Starting the {prov_auth::lane_label(lane)} sign-in.",

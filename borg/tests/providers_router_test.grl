@@ -540,8 +540,7 @@ fn acp_suite(t: &mut Suite, root: &[u8]) {
     mut acp := prov_router::spawn_acp(
         &acp_argv(root, "permission"),
         &cwd,
-        prov_acp::antigravity()
-    ).expect("spawn_acp succeeds");
+        prov_acp::antigravity(), ([]string(), []string())).expect("spawn_acp succeeds");
     match acp.setup("2.0.0", &cwd, &mcp_servers(), "Be terse.", "gemini-3-pro-high", 15000) {
         Err(e) => {
             t.check(false, &f"acp setup: {e.message}");
@@ -565,8 +564,7 @@ fn acp_suite(t: &mut Suite, root: &[u8]) {
     mut steer := prov_router::spawn_acp(
         &acp_argv(root, "cancel-omit-history"),
         &cwd,
-        prov_acp::antigravity()
-    ).expect("spawn_acp succeeds");
+        prov_acp::antigravity(), ([]string(), []string())).expect("spawn_acp succeeds");
     steer.setup("2.0.0", &cwd, &mcp_servers(), "", "", 15000).expect("setup succeeds");
     steer.prompt("summarize the workspace").expect("prompt succeeds");
     first := acp_drive(&mut steer, "build is green.", true);

@@ -5,7 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.28.10)
 - Restart UI in `borg-ui` takes one click with a popover open, and an attached image comes back with the draft. It used to only close the popover, or refuse until the image was removed.
-- Signing in to Gemini works while a Google account is already signed in, which `agy` used to refuse; the new account replaces it. Accounts shows the Google account with its limits, where it said "not connected".
+- Signing in to Gemini works while a Google account is already signed in, which `agy` used to refuse. Accounts shows the Google account with its limits, where it said "not connected".
+- Gemini takes several Google accounts. Accounts lists each with its limits to use or remove, and when one runs out during a turn the turn continues on another, unless switching is set to manual.
 - After a session moves from Gemini to another model, that model sees Borg's tools by their own names. It used to copy Gemini's `call_mcp_tool` wrapper, which is now also understood.
 - Goal and Subagent popovers (and their statusline/header controls) now match the rest of `borg-ui`'s frosted dark glass style; long goals wrap completely and can be scrolled or clicked to expand.
 - Scrolling in the phone app moves with the finger, pixel for pixel, slows down as the system's own lists do, and resists and springs back at the ends. The session list scrolls instead of stepping through its rows. A tap that stops a fling is not a tap on what is under it.

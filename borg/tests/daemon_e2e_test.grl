@@ -1299,6 +1299,40 @@ fn send_steer(c: &mut Client, d: &mut rt_daemon::Daemon, sid: &[u8], text: &[u8]
     ack_status(spin_until_ack(c, d, &cmd, 15000))
 }
 
+// The Google accounts listed, the one in use marked with a star.
+fn agy_accounts(r: &mut Rpc, c: &mut Client, d: &mut rt_daemon::Daemon) -> string {
+    v := rpc_call(r, c, d, 901, "accounts.list", rt_daemon::jobj([]json::Member()));
+    mut names := []string();
+    lanes := ((v.get("result") ?? return "no result".to_string()).get("lanes") ?? return "no lanes".to_string()).as_array() ?? return "".to_string();
+    for l in lanes {
+        if (l.get("lane") ?? continue).as_str() ?? "" != "google" { continue; }
+        for a in (l.get("accounts") ?? continue).as_array() ?? continue {
+            on := (a.get("active") ?? continue).as_bool() ?? false;
+            who := (a.get("name") ?? continue).as_str() ?? "";
+            names.push(f"{who}{if on { "*" } else { "" }}");
+        }
+    }
+    mut out := "".to_string();
+    for k, n in &names { if k > 0 { out.append(" "); } out.append(n); }
+    out
+}
+
+fn agy_sign_in(r: &mut Rpc, c: &mut Client, d: &mut rt_daemon::Daemon, who: &str) -> string {
+    _ := rpc_call(r, c, d, 902, "login.start", json::parse("{\"lane\":\"gemini\"}") ?? panic("params"));
+    mut seen := "".to_string();
+    mut sent := false;
+    end := now() + 8000;
+    while !contains(seen.bytes(), b"succeeded") && !contains(seen.bytes(), b"failed") && now() < end {
+        d.step(20);
+        seen.append(&json::to_text(&rpc_call(r, c, d, 903, "login.poll", rt_daemon::jobj([]json::Member()))));
+        if !sent && contains(seen.bytes(), b"accounts.google.com") {
+            sent = true;
+            _ := rpc_call(r, c, d, 904, "login.code", rt_daemon::jobj([]json::Member[rt_daemon::jm("code", rt_daemon::jstr(who.bytes()))]));
+        }
+    }
+    seen
+}
+
 fn test_acp_vendor_transitions(t: &mut Tally, mock: &str) {
     root := tmp_root("acp_vendor_trans");
     rr := absolute(repo_root().bytes());
@@ -1308,7 +1342,7 @@ fn test_acp_vendor_transitions(t: &mut Tally, mock: &str) {
     agy_rec := f"{root}/agy.ndjson";
     muse_sh := f"#!/bin/sh\nexec python3 {rr}/tools/mock_providers/mock_acp.py acp --vendor muse --record {muse_rec}\n";
     // Signed in, as agy is when someone comes to change the account: only `agy login` starts over.
-    agy_sh := f"#!/bin/sh\ncase \"$*\" in\n'login --status') echo \"Signed in as $(cat {root}/who) (Google OAuth).\"; exit 0;;\n'login --no-browser') echo 'Open this URL in a browser to sign in with Google:'; echo; echo '  https://accounts.google.com/o/oauth2/auth?x=1'; echo; echo 'Paste the authorization code (or full callback URL) and press Enter:'; read code; [ \"$code\" = 4/good ] || exit 1; echo second@example.com > {root}/who; exit 0;;\n*--login*) echo \"Error: unified Google session is active; run 'agy login' to sign in again\" >&2; exit 1;;\nusage*) exit 1;;\nesac\nexec python3 {rr}/tools/mock_providers/mock_acp.py acp --record {agy_rec}\n";
+    agy_sh := f"#!/bin/sh\nw={root}/who; [ \"$DBUS_SESSION_BUS_ADDRESS\" = unix:path=/dev/null ] && w=$HOME/.agy-who\ncase \"$*\" in\n'login --status') [ -f $w ] || exit 1; echo \"Signed in as $(cat $w) (Google OAuth).\"; exit 0;;\n'login --no-browser') echo 'Open this URL in a browser to sign in with Google:'; echo; echo '  https://accounts.google.com/o/oauth2/auth?x=1'; echo; echo 'Paste the authorization code (or full callback URL) and press Enter:'; read code; echo $code > $w; exit 0;;\n*--login*) echo \"Error: unified Google session is active; run 'agy login' to sign in again\" >&2; exit 1;;\nusage*) echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[]}}}}}}'; exit 0;;\nesac\nif [ -f {root}/spent ] && [ \"$(cat $w)\" = \"$(cat {root}/spent)\" ]; then python3 {rr}/tools/mock_providers/mock_acp.py acp | sed -u 's/Mock/⚠ Individual quota reached. Resets in 4h5m26s./; /agent_message_chunk/{{/quota reached/!d}}'; exit; fi\nexec python3 {rr}/tools/mock_providers/mock_acp.py acp --record {agy_rec}\n";
     fs::write(f"{root}/who".bytes(), b"first@example.com\n") ?? panic("write mock account");
     fs::write(f"{bin_dir}/muse".bytes(), muse_sh.bytes()) ?? panic("write mock muse");
     fs::write(f"{bin_dir}/agy".bytes(), agy_sh.bytes()) ?? panic("write mock agy");
@@ -1329,21 +1363,34 @@ fn test_acp_vendor_transitions(t: &mut Tally, mock: &str) {
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "acp_trans: client online");
 
-    // 0. The accounts list names agy's account, and signing in replaces it.
+    // 0. The accounts list names agy's account. A sign-in while it is there adds another one.
     mut rl := rpc_open(&f"{root}/run/borgd.sock");
-    before_l := json::to_text(&(rpc_call(&mut rl, &mut c, &mut d, 901, "accounts.list", json::parse("{}") ?? panic("params"))));
-    check(t, contains(before_l.bytes(), b"first@example.com"), "acp_trans: the Google account agy holds is listed");
-    _ := rpc_call(&mut rl, &mut c, &mut d, 902, "login.start", json::parse("{\"lane\":\"gemini\"}") ?? panic("params"));
-    mut seen_l := "".to_string();
-    mut end_l := now() + 5000;
-    while !contains(seen_l.bytes(), b"accounts.google.com") && now() < end_l { d.step(20); seen_l.append(&json::to_text(&(rpc_call(&mut rl, &mut c, &mut d, 903, "login.poll", json::parse("{}") ?? panic("params"))))); }
-    check(t, contains(seen_l.bytes(), b"accounts.google.com"), f"acp_trans: signing in while signed in gives a link ({seen_l})");
-    _ := rpc_call(&mut rl, &mut c, &mut d, 904, "login.code", json::parse("{\"code\":\"4/good\"}") ?? panic("params"));
-    end_l = now() + 5000;
-    while !contains(seen_l.bytes(), b"succeeded") && now() < end_l { d.step(20); seen_l.append(&json::to_text(&(rpc_call(&mut rl, &mut c, &mut d, 905, "login.poll", json::parse("{}") ?? panic("params"))))); }
-    after_l := json::to_text(&(rpc_call(&mut rl, &mut c, &mut d, 906, "accounts.list", json::parse("{}") ?? panic("params"))));
-    check(t, contains(after_l.bytes(), b"second@example.com") && !contains(after_l.bytes(), b"first@example.com"), f"acp_trans: the new account is listed at once ({seen_l})");
-
+    list := agy_accounts(&mut rl, &mut c, &mut d);
+    check(t, list == "first@example.com*", f"acp_trans: the Google account agy holds is listed ({list})");
+    seen_l := agy_sign_in(&mut rl, &mut c, &mut d, "second@example.com");
+    check(t, contains(seen_l.bytes(), b"accounts.google.com") && contains(seen_l.bytes(), b"succeeded"), f"acp_trans: signing in while signed in works ({seen_l})");
+    list2 := agy_accounts(&mut rl, &mut c, &mut d);
+    check(t, list2 == "first@example.com second@example.com*", f"acp_trans: both accounts stay, the new one in use ({list2})");
+    _ := agy_sign_in(&mut rl, &mut c, &mut d, "second@example.com");
+    list3 := agy_accounts(&mut rl, &mut c, &mut d);
+    check(t, list3 == "first@example.com second@example.com*", f"acp_trans: signing in to the same account again replaces it ({list3})");
+    _ := rpc_call(&mut rl, &mut c, &mut d, 910, "accounts.switch", json::parse("{\"lane\":\"gemini\",\"account\":\"first@example.com\"}") ?? panic("params"));
+    list4 := agy_accounts(&mut rl, &mut c, &mut d);
+    check(t, list4 == "first@example.com* second@example.com", f"acp_trans: switching picks the account ({list4})");
+    // The first runs out during a turn: the second answers it.
+    fs::write(f"{root}/spent".bytes(), b"first@example.com\n") ?? panic("write spent");
+    sid0 := create_session(&mut c, &mut d, &f"{root}/ws", "gemini", "gemini-4-neon");
+    si0 := d.session_index(&sid0) ?? 0;
+    subscribe(&mut c, &mut d, &sid0);
+    send_prompt(&mut c, &sid0, b"SPENT_ACCOUNT_MARKER");
+    check(t, spin_until_idle(&mut c, &mut d, si0, 20000), "acp_trans: the turn on a spent account ends");
+    t0 := commit_texts(&c);
+    list5 := agy_accounts(&mut rl, &mut c, &mut d);
+    check(t, contains(&t0, b"Mock Antigravity reply to:") && list5 == "first@example.com second@example.com*", f"acp_trans: a spent account hands the turn to the next ({list5}) {t0.to_text_lossy()}");
+    _ := rpc_call(&mut rl, &mut c, &mut d, 911, "accounts.remove", json::parse("{\"lane\":\"gemini\",\"account\":\"second@example.com\"}") ?? panic("params"));
+    list6 := agy_accounts(&mut rl, &mut c, &mut d);
+    check(t, list6 == "first@example.com*", f"acp_trans: a removed account is gone ({list6})");
+    fs::remove_file(f"{root}/spent".bytes()) ?? ();
     unsafe { ffi_sys::borg_fd_close(rl.fd); }
 
     // 1. Thread starts on Muse, then switches idle Muse -> Gemini -> Muse -> active steer within Muse.

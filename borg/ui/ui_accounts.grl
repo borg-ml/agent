@@ -2475,7 +2475,7 @@ impl Accounts {
             lane := &self.lanes[self.lane];
             mut bx: i64 = 24;
             can_sign := !lane.custom && signin_supported(&lane.id);
-            if can_sign { bx = button(w, &mut btns, bx, 122, if lane.accounts.len() == 0 { "Sign in" } else if lane.id == "google" { "Change account" } else { "Add login" }, 1, 4, 0, NO_ROW); }
+            if can_sign { bx = button(w, &mut btns, bx, 122, if lane.accounts.len() == 0 { "Sign in" } else { "Add login" }, 1, 4, 0, NO_ROW); }
             if add_key_kind(lane).len() > 0 { bx = button(w, &mut btns, bx, 122, "Add key", if can_sign { 0 } else { 1 }, 14, 0, NO_ROW); }
             if !lane.custom && lane.strategy.len() > 0 && lane.accounts.len() > 0 {
                 bx = button(w, &mut btns, bx, 122, &f"Switching: {strategy_label(&lane.strategy)}", 0, 22, 0, NO_ROW);
