@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.28.10)
+## Unreleased (since 0.28.11)
+
+## 0.28.11 (2026-12-25)
 - Restart UI in `borg-ui` takes one click with a popover open, and an attached image comes back with the draft. It used to only close the popover, or refuse until the image was removed.
 - Signing in to Gemini works while a Google account is already signed in, which `agy` used to refuse. Accounts shows the Google account with its limits, where it said "not connected".
 - Gemini takes several Google accounts. Accounts lists each with its limits to use or remove, and when one runs out during a turn the turn continues on another, unless switching is set to manual.
