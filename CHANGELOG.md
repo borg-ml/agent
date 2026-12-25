@@ -1,17 +1,14 @@
-## Unreleased
-
-- Fixed a `borg-ui` crash (`arithmetic overflow` in `ui_reading::Reader::hover_key`) when moving the pointer over a queued/waiting user message whose synthetic `block_id` (`WAITING_ID`) sits near `u64::MAX`.
-- Redesigned the Accounts & usage page in `borg-ui`: removed capsule pill clutter in favour of flat hairline buttons, borderless secondary actions, and inline status labels; switched quota meters to a responsive 2-column grid with sleek 3px bars so long labels (`Gemini · 5-hour`, `Claude/GPT · Weekly`) never truncate; and surfaced reset countdowns on every quota row, the provider header, and the provider sidebar.
-- Accounts sign-in code input now uses a real single-line editor (`ui_edit::Editor`) with a visible caret, text selection (`Ctrl+A`), horizontal scrolling for long callback URLs, click/double-click caret placement, inline `Paste` and `Clear` buttons, key-repeat support on editing/navigation keys, and permissive paste shortcuts (`Ctrl+V`, `Ctrl+Shift+V`, `Super+V`, `Shift+Insert`, plus `Numpad Enter` to submit).
-- Switched the `Approval` bottom aurora glow and composer tint in `borg-ui` / `grail-ui` from amber to deep blue (`0x2563eb` / `0x1e3a8a`).
-- Polished `borg-ui` composer dock spacing and symmetry: balanced vertical margins above and below the input pill, matched all three inner circular buttons (attach, dictation, send/stop) to concentric `32×32` sizing, aligned status-row spinners/dots and the footer settings cog to the text optical center, tightened running-timer width buckets, and anchored center footer hints to the dock's true midpoint.
-
 # Changelog
 
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
 ## Unreleased (since 0.28.11)
+- Fixed a `borg-ui` crash (`arithmetic overflow` in `ui_reading::Reader::hover_key`) when moving the pointer over a queued/waiting user message whose synthetic `block_id` (`WAITING_ID`) sits near `u64::MAX`.
+- Redesigned the Accounts & usage page in `borg-ui`: removed capsule pill clutter in favour of flat hairline buttons, borderless secondary actions, and inline status labels; switched quota meters to a responsive 2-column grid with sleek 3px bars so long labels (`Gemini · 5-hour`, `Claude/GPT · Weekly`) never truncate; and surfaced reset countdowns on every quota row, the provider header, and the provider sidebar.
+- Accounts sign-in code input now uses a real single-line editor (`ui_edit::Editor`) with a visible caret, text selection (`Ctrl+A`), horizontal scrolling for long callback URLs, click/double-click caret placement, inline `Paste` and `Clear` buttons, key-repeat support on editing/navigation keys, and permissive paste shortcuts (`Ctrl+V`, `Ctrl+Shift+V`, `Super+V`, `Shift+Insert`, plus `Numpad Enter` to submit).
+- Switched the `Approval` bottom aurora glow and composer tint in `borg-ui` / `grail-ui` from amber to deep blue (`0x2563eb` / `0x1e3a8a`).
+- Polished `borg-ui` composer dock spacing and symmetry: balanced vertical margins above and below the input pill, matched all three inner circular buttons (attach, dictation, send/stop) to concentric `32×32` sizing, aligned status-row spinners/dots and the footer settings cog to the text optical center, tightened running-timer width buckets, and anchored center footer hints to the dock's true midpoint.
 
 ## 0.28.11 (2026-12-25)
 - Restart UI in `borg-ui` takes one click with a popover open, and an attached image comes back with the draft. It used to only close the popover, or refuse until the image was removed.
