@@ -9,6 +9,7 @@ use ffi_push;
 use ffi_sys;
 use fs;
 use net_tunnel;
+@if target.env != .host { use ui_window; }
 
 // The host a graphical client is attached to: this computer's daemon, or, on a phone, a computer
 // paired by its `borg-pair://` code. A pairing is one directory: `device.key` (this device),
@@ -31,9 +32,38 @@ pub struct Pending { device: []u8, psk: []u8, routes: [][]u8 }
 fn wipe(b: &mut []u8) { for i in b.len() { b[i] = 0; } }
 
 fn file(name: &[u8]) -> []u8 { fs::join(&borg_paths::config_dir(), name).bytes }
-fn read(name: &[u8]) -> []u8 { fs::read(&file(name)) ?? [] }
+
+fn is_secret(name: &[u8]) -> bool { name == b"device.key" || name == b"psk" }
+
+fn read(name: &[u8]) -> []u8 {
+    @if target.env != .host {
+        if is_secret(name) {
+            if Some(v) := ui_window::secret_get(name) {
+                if v.len() > 0 { return v; }
+            }
+            // One-time seamless migration from legacy plaintext file into iOS Keychain / Android Keystore.
+            legacy := fs::read(&file(name)) ?? [];
+            if legacy.len() > 0 {
+                if ui_window::secret_set(name, &legacy) {
+                    fs::remove_file(&file(name)).ignore();
+                }
+                return legacy;
+            }
+            return [];
+        }
+    }
+    fs::read(&file(name)) ?? []
+}
 
 fn write(name: &[u8], data: &[u8]) -> bool {
+    @if target.env != .host {
+        if is_secret(name) {
+            if ui_window::secret_set(name, data) {
+                fs::remove_file(&file(name)).ignore();
+                return true;
+            }
+        }
+    }
     unsafe {
         ffi_sys::borg_fs_mkdir_p(cstring(&borg_paths::config_dir()).cstr(), 0o700);
         ffi_sys::borg_fs_write_atomic(cstring(&file(name)).cstr(), data, 0o600) == 0
@@ -226,5 +256,6 @@ pub fn remember_route(label: &str) {
 
 pub fn forget() {
     drop_cache();
+    @if target.env != .host { ui_window::secret_del(b"psk"); }
     for name in [b"psk".to_vec(), b"host.pub".to_vec(), b"routes".to_vec(), b"label".to_vec(), b"last_route".to_vec()] { fs::remove_file(&file(&name)).ignore(); }
 }

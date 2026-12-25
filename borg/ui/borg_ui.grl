@@ -50,7 +50,8 @@ fn rect(x: i64, y: i64, width: i64, height: i64) -> ui_geometry::Rect {
 }
 
 fn new_button(width: i64) -> ui_geometry::Rect {
-    rect(width - 16 - 156, 12, 156, 36)
+    bw: i64 = if ui_window::phone() { 124 } else { 156 };
+    rect(width - 16 - bw, 12, bw, 36)
 }
 
 fn accounts_button(width: i64) -> ui_geometry::Rect {
@@ -496,9 +497,15 @@ fn draw(w: &mut ui_window::Window, app: &ui_sessions::Browser, search: &mut ui_s
         hover_new := w.glass_pill(button, if ready { 0xf27d24 } else { 0xffffff }, 1.0) && ready;
         if ready {
             w.describe(.Button, "+ New session Ctrl+N", "", count == 0, button.x, button.y, button.w, button.h);
-            w.label(button.x + 16, 36, 14, "+", 0xf5a255, 14.5, 620.0);
-            w.label(button.x + 30, 35, 94, "New session", if hover_new { 0xffffff } else { 0xf6ede8 }, 13.0, 560.0);
-            if !ui_window::phone() {
+            if ui_window::phone() {
+                lw := w.label_width("New session", 13.0, 560.0) ?? 78;
+                total := 14 + lw;
+                sx := button.x + (button.w - total) / 2;
+                w.label(sx, 36, 14, "+", 0xf5a255, 14.5, 620.0);
+                w.label(sx + 14, 35, lw + 4, "New session", if hover_new { 0xffffff } else { 0xf6ede8 }, 13.0, 560.0);
+            } else {
+                w.label(button.x + 16, 36, 14, "+", 0xf5a255, 14.5, 620.0);
+                w.label(button.x + 30, 35, 94, "New session", if hover_new { 0xffffff } else { 0xf6ede8 }, 13.0, 560.0);
                 kw := w.label_width("^N", 11.5, 500.0) ?? 18;
                 w.label(button.x + button.w - kw - 16, 35, kw + 4, "^N", 0xb8a8ae, 11.5, 500.0);
             }

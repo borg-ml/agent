@@ -141,6 +141,7 @@ pub struct Browser {
     pub live: bool = false,
     pub auth_blocked: bool = false,
     pub unpair_requested: bool = false,
+    last_push_token: string = "".to_string(),
     pub link_state: u32 = 0,
     pub running: bool = false,
     pub compacting: bool = false,
@@ -2593,7 +2594,25 @@ impl Browser {
         80
     }
 
+    fn sync_push_token(&mut self) {
+        @if target.env != .host {
+            if !self.online || self.client == 0 { return; }
+            (prov, tok) := ui_window::push_token();
+            if prov == 0 || tok.len() == 0 || tok == self.last_push_token { return; }
+            mut cmd := []u8[0; 16];
+            app_id := ffi_client::cstring(b"ml.borg.app");
+            rc := unsafe {
+                ffi_client::borg_client_register_push_token(self.client, prov, tok.bytes(), app_id.cptr(), 0, net_tunnel::now_ms(), cmd.cptr_mut())
+            };
+            if rc == 0 {
+                self.last_push_token = tok;
+                self.link.note("Registered native push token");
+            }
+        }
+    }
+
     pub fn pump(&mut self) -> bool {
+        if self.online { self.sync_push_token(); }
         if self.client == 0 || self.unpair_requested { return false; }
         now := net_tunnel::now_ms();
         c := self.client;
@@ -2650,6 +2669,8 @@ impl Browser {
                     client_host::remember_route(&self.link.active_route_label);
                     self.approvals.clear();
                     self.online = true;
+                    self.last_push_token = "".to_string();
+                    self.sync_push_token();
                     self.list_loaded = false;
                     self.list_due = 0;
                     if self.accounts.open && !self.account_waiting {

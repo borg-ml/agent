@@ -21,11 +21,6 @@ readonly RELEASE_FILES=(
   borg/src/tools/tool_mcp.grl
   borg/src/tui/tui_widgets.grl
   packages/borg-client-ts/package.json
-  mobile/package.json
-  mobile/app.config.ts
-  mobile/modules/borg-native-client/package.json
-  mobile/src/context/BorgProvider.tsx
-  mobile/modules/borg-native-client/ios/BorgNativeClient.podspec
 )
 
 die() {
@@ -162,31 +157,6 @@ replacements = [
     (
         "packages/borg-client-ts/package.json",
         r'(?m)^(\s*"version":\s*")([^"]+)(",)$',
-        rf'\g<1>{target}\g<3>',
-    ),
-    (
-        "mobile/package.json",
-        r'(?m)^(\s*"version":\s*")([^"]+)(",)$',
-        rf'\g<1>{target}\g<3>',
-    ),
-    (
-        "mobile/app.config.ts",
-        r'(?m)^(\s*version:\s*")([^"]+)(",)$',
-        rf'\g<1>{target}\g<3>',
-    ),
-    (
-        "mobile/modules/borg-native-client/package.json",
-        r'(?m)^(\s*"version":\s*")([^"]+)(",)$',
-        rf'\g<1>{target}\g<3>',
-    ),
-    (
-        "mobile/src/context/BorgProvider.tsx",
-        r'(?m)^(const CLIENT_VERSION = "borg-mobile/)([^"]+)(";)$',
-        rf'\g<1>{target}\g<3>',
-    ),
-    (
-        "mobile/modules/borg-native-client/ios/BorgNativeClient.podspec",
-        r'(?m)^(\s*s\.version\s*=\s*")([^"]+)(")$',
         rf'\g<1>{target}\g<3>',
     ),
 ]

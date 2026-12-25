@@ -201,8 +201,13 @@ impl FcmClient {
 // ---- Payloads -------------------------------------------------------------------------------
 
 // APNs body: wake the app's extension; the only Borg data is the sealed blob.
-fn apns_payload(wake_b64: &[u8]) -> []u8 {
-    mut out := own(b"{\"aps\":{\"mutable-content\":1,\"content-available\":1},\"borg_wake\":\"");
+// Apple requires `aps.alert` when `apns-push-type: alert` (high priority) and forbids it for `background`.
+fn apns_payload(wake_b64: &[u8], high_priority: bool) -> []u8 {
+    mut out := if high_priority {
+        own(b"{\"aps\":{\"alert\":{\"title\":\"Borg\",\"body\":\"Activity requires attention\"},\"mutable-content\":1,\"content-available\":1},\"borg_wake\":\"")
+    } else {
+        own(b"{\"aps\":{\"content-available\":1},\"borg_wake\":\"")
+    };
     out.append(wake_b64);
     out.append(b"\"}");
     out
@@ -311,7 +316,7 @@ fn apns_request(authority: &[u8], device_token: &[u8], jwt: &[u8], topic: &[u8],
         net_http::Header::new(b"apns-priority", priority),
         net_http::Header::new(b"content-type", b"application/json")
     ];
-    h2_request(b"POST", authority, path[..], &hs, apns_payload(wake_b64)[..])
+    h2_request(b"POST", authority, path[..], &hs, apns_payload(wake_b64, high_priority)[..])
 }
 
 // RFC 7541 static table entries whose name (and value) a peer may reference.

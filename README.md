@@ -121,7 +121,7 @@ This is separate from the agent SDK's path-based `borg.show_image`.
 | `native/` | C11 native substrate (`borg_crypto`, `borg_tls`, `borg_store`, `borg_client`, `borg_sys`, `borg_media`, `borg_push`, `borg_capture_wl`, `borg_display_ffi`, `borg_cua_helpers`) |
 | `proto/` | Cap'n Proto v2 wire schema (`borg_proto_v2.capnp`) and zero-dependency codecs (C11, Grail, TypeScript, Swift 6, Kotlin) |
 | `packages/borg-client-ts/` | Shared `@borg/client` pure-TypeScript Hybrid PQC + IndexedDB client used by web and mobile |
-| `mobile/` | Expo / React Native mobile app and C++17 JSI TurboModule bindings |
+| `borg/phone/` | Native Android & iOS Borg app (Grail + Vulkan/Metal) |
 | `python/` | Persistent Python Code Mode runtime worker |
 | `tools/` | Cap'n Proto codegen (`gen_capnp.py`), mock providers, and companion utilities |
 | `tests/` | Multi-binary E2E and bad-network chaos test suites |

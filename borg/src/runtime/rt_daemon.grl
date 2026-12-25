@@ -2179,8 +2179,26 @@ pub struct RecoveryRecord {
 
 struct PushTask {
     job: net_push::HttpsJob,
-    wake: u64
+    wake: u64,
+    device_id: []u8,
+    blob: []u8,
+    attempts: u64,
+    expires_ms: u64
 }
+
+struct WakeRetry {
+    device_id: []u8,
+    blob: []u8,
+    wake: u64,
+    attempts: u64,
+    next_try_ms: u64,
+    expires_ms: u64
+}
+
+const DIRECT_IDLE_REAP_MS: u64 = 90000;
+const WAKE_MAX_RETRIES: u64 = 3;
+const WAKE_RETRY_WINDOW_MS: u64 = 60000;
+const MAX_WAKE_RETRIES: u64 = 64;
 
 // ---- Relay link -------------------------------------------------------------------------------
 
@@ -2771,6 +2789,7 @@ pub struct Daemon {
     dict_rec: string,
     dict_level_ms: u64,
     pushes: []PushTask,
+    wake_retries: []WakeRetry,
     pub wakes: []WakeRecord,
     pub recovered: []RecoveryRecord,
     uploads: []Upload,
@@ -3510,6 +3529,7 @@ impl Daemon {
             dict_rec: "".to_string(),
             dict_level_ms: 0,
             pushes: []PushTask(),
+            wake_retries: []WakeRetry(),
             wakes: []WakeRecord(),
             recovered: []RecoveryRecord(),
             uploads: []Upload(),
@@ -5909,9 +5929,14 @@ impl Daemon {
                 self.feed_bytes(i, &data);
             }
         }
-        // Bound unauthenticated direct TLS handshakes to 15 s (mitigates slowloris).
-        if (self.conns[i].wire == Wire::Direct) && !self.conns[i].welcomed && (now.saturating_sub(self.conns[i].accepted_ms) > 15000) {
-            self.conns[i].closed = true;
+        // Bound unauthenticated direct TLS handshakes to 15 s (mitigates slowloris),
+        // and reap silent welcomed direct peers after 90 s so backgrounded phones receive push wakes.
+        if self.conns[i].wire == Wire::Direct {
+            if !self.conns[i].welcomed && (now.saturating_sub(self.conns[i].accepted_ms) > 15000) {
+                self.conns[i].closed = true;
+            } else if self.conns[i].welcomed && (now.saturating_sub(self.conns[i].last_rx_ms) > DIRECT_IDLE_REAP_MS) {
+                self.conns[i].closed = true;
+            }
         }
         if self.conns[i].conn.is_dead() {
             self.conns[i].closed = true;
@@ -21378,11 +21403,23 @@ impl Daemon {
                 }
             };
             self.wakes.push(WakeRecord { device_id: self.devices[k].device_id.clone(), kind, blob: blob.clone(), status: 0, sent: false });
-            self.dispatch_wake(k, &blob, self.wakes.len() - 1);
+            self.dispatch_wake(k, &blob, self.wakes.len() - 1, 0, mono_ms() + WAKE_RETRY_WINDOW_MS);
         }
     }
 
-    fn dispatch_wake(&mut self, dk: u64, blob: &[u8], wake: u64) {
+    fn queue_wake_retry(&mut self, device_id: []u8, blob: []u8, wake: u64, attempts: u64, expires_ms: u64) {
+        now := mono_ms();
+        if (attempts >= WAKE_MAX_RETRIES) || (now >= expires_ms) || (self.wake_retries.len() >= MAX_WAKE_RETRIES) {
+            return;
+        }
+        if self.device_attached(&device_id) {
+            return;
+        }
+        delay := 2000 << attempts;
+        self.wake_retries.push(WakeRetry { device_id, blob, wake, attempts: attempts + 1, next_try_ms: now + delay, expires_ms });
+    }
+
+    fn dispatch_wake(&mut self, dk: u64, blob: &[u8], wake: u64, attempts: u64, expires_ms: u64) {
         mut url := self.cfg.push_url.bytes().to_vec();
         if url.len() == 0 {
             url = self.cfg.relay_url.bytes().to_vec();
@@ -21403,11 +21440,14 @@ impl Daemon {
         if !ep.tls {
             return;
         }
+        dev_id := self.devices[dk].device_id.clone();
         match net_push::HttpsJob::start(&pe, false, req, 10000) {
             Ok(j) => {
-                self.pushes.push(PushTask { job: j, wake });
+                self.pushes.push(PushTask { job: j, wake, device_id: dev_id, blob: own(blob), attempts, expires_ms });
             },
-            Err(e) => {}
+            Err(_e) => {
+                self.queue_wake_retry(dev_id, own(blob), wake, attempts, expires_ms);
+            }
         }
     }
 
@@ -21421,8 +21461,28 @@ impl Daemon {
                     self.wakes[t.wake].status = t.job.status;
                     self.wakes[t.wake].sent = t.job.ok;
                 }
+                transient := (t.job.status == 0) || (t.job.status == 429) || (t.job.status >= 500);
+                if !t.job.ok && transient {
+                    self.queue_wake_retry(t.device_id, t.blob, t.wake, t.attempts, t.expires_ms);
+                }
             } else {
                 i += 1;
+            }
+        }
+        now := mono_ms();
+        mut ri: u64 = 0;
+        while ri < self.wake_retries.len() {
+            if now >= self.wake_retries[ri].expires_ms || self.device_attached(&self.wake_retries[ri].device_id) {
+                self.wake_retries.remove(ri);
+            } else if now >= self.wake_retries[ri].next_try_ms {
+                r := self.wake_retries.remove(ri);
+                if Some(dk) := self.find_device(&r.device_id) {
+                    if self.devices[dk].push_token.len() > 0 {
+                        self.dispatch_wake(dk, &r.blob, r.wake, r.attempts, r.expires_ms);
+                    }
+                }
+            } else {
+                ri += 1;
             }
         }
     }

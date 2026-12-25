@@ -194,7 +194,7 @@ their starting login, key and custom endpoint.
   Published cells can be edited with F5, reviewed with Ctrl+Enter, run once by
   a second F5, and stopped with Ctrl+Shift+.; paired remote clients require the
   host opt-in `borg up --remote-cells` (default off).
-- **Mobile (`mobile/`):** **Accounts & usage** from the inbox header reads the
+- **Mobile (`borg/phone/`):** **Accounts & usage** from the inbox header reads the
   same `accounts.list` / `usage.fetch` daemon state, switches through
   `accounts.switch` / `accounts.custom_key.switch`, offers the same
   switching-policy cycle through `accounts.strategy`, removes saved logins

@@ -15,8 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  client-ts-and-mobile:
-    name: "@borg/client & mobile"
+  client-ts:
+    name: "@borg/client"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -29,9 +29,6 @@ jobs:
         run: |
           bun test
           bunx tsc --noEmit
-      - name: Test mobile client layer
-        working-directory: mobile
-        run: bun test
 
   native-c11:
     name: native C11 substrate

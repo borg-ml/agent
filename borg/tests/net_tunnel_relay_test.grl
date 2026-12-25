@@ -929,7 +929,7 @@ impl MockApns {
         mut ok := (header_of(hs, b":method") == b"POST") && (header_of(hs, b":path") == path) && (header_of(hs, b":scheme") == b"https");
         ok = ok && (header_of(hs, b":authority") == b"127.0.0.1") && (jwt_ok == 0) && (header_of(hs, b"apns-topic") == b"dev.borg.app");
         ok = ok && (header_of(hs, b"apns-push-type") == b"alert") && (header_of(hs, b"apns-priority") == b"10");
-        ok = ok && (json_field(&v, b"aps", b"mutable-content") == b"1") && (json_field(&v, b"aps", b"content-available") == b"1") && (wake.len() == 118);
+        ok = ok && (json_field(&v, b"aps", b"mutable-content") == b"1") && (json_field(&v, b"aps", b"content-available") == b"1") && contains(body[..], b"\"alert\"") && (wake.len() == 118);
         match net_push::open_wake(self.psk[..], self.device[..], wake[..]) {
             Err(e) => {
                 ok = false;
